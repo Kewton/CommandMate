@@ -37,7 +37,7 @@ import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import { worktreeApi } from '@/lib/api-client';
 import { handoffApi } from '@/lib/handoff/screen-client';
 import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/lib/new-task/send-new-task';
-import { sendNotice } from '../../../../scripts/flow/relay-io.mjs';
+import { classifySendAnswer as copyClassify, sendNotice } from '../../../../scripts/flow/relay-io.mjs';
 import {
   JSON_TYPE,
   K1_EXTRA_ROWS,
@@ -48,7 +48,7 @@ import {
   type TransportRow,
   type Wire,
 } from './send-answer-rows';
-import { SEND_POST_SITES, readersOfSites, type SendReaderId } from './send-post-sites-k1';
+import { SEND_POST_SITES, readersOfSites, type AllowedSendPostSite, type SendReaderId } from './send-post-sites-k1';
 
 // ---------------------------------------------------------------------------
 // Rows
@@ -175,15 +175,23 @@ const ROLES = {
   instances: [{ instanceId: 'claude', cliToolId: 'claude', application: { launched: { sessionGeneration: 'gen-1', injectionFingerprint: 'fp-1' } } }],
 };
 
-/** R5: the relay watch's notice (`sendNotice` → `sendAnswerOutcome`), the server a fake `fetch`. */
+/**
+ * R5: the relay watch's notice (`sendNotice` → `sendAnswerOutcome`), the server a fake `fetch`.
+ * Its row (#4638 review b P3, disposition 5): `sendAnswerOutcome` gives no row, so the row is the one
+ * relay-io's copy of the canon gives for the answer as the fake server served it (status, content-type,
+ * text off the `Response`), and the copy's fact must be the notice's — so the R5 cell compares a row.
+ */
 const readR5: Reader = async (row) => {
   let posts = 0;
+  const served: { answer?: { status: number; contentType: string | null; bodyText: string } } = {};
   const fakeFetch = async (url: string, init: RequestInit): Promise<Response> => {
     if (url.endsWith('/instances/roles')) return new Response(JSON.stringify(ROLES), { status: 200, headers: { 'content-type': JSON_TYPE } });
     if (init.method === 'POST' && url.endsWith(`/api/worktrees/${PM.worktreeId}/send`)) {
       posts += 1;
       if (row.kind === 'error') throw row.transport.cliError;
-      return toWireResponse(row.answer);
+      const response = toWireResponse(row.answer);
+      served.answer = { status: response.status, contentType: response.headers.get('content-type'), bodyText: await response.clone().text() };
+      return response;
     }
     return new Response(JSON.stringify({ error: 'nf' }), { status: 404 });
   };
@@ -191,7 +199,11 @@ const readR5: Reader = async (row) => {
   expect(posts, 'one POST per notice').toBe(1);
   const fact = result.outcome;
   if (fact !== 'sent' && fact !== 'not_sent' && fact !== 'unknown') throw new Error(`no outcome: ${JSON.stringify(result)}`);
-  return { fact, ...(result.why !== undefined ? { why: result.why } : {}) };
+  const copied = (row.kind === 'error'
+    ? copyClassify({ kind: 'error', error: row.transport.cliError })
+    : copyClassify({ kind: 'response', ...served.answer! })) as { fact: SendFact; row: SendAnswerRow };
+  expect(copied.fact, "the copy's fact is the notice's").toBe(fact);
+  return { fact, row: copied.row, ...(result.why !== undefined ? { why: result.why } : {}) };
 };
 
 /** The columns that read an answer of a `/send` POST, by the allowlist's reader id. */
@@ -239,6 +251,15 @@ const D_ROWS: Record<string, DRow> = {
   "2xx S3 ask only, sendState 'not_sent'": {
     id: 'D6', readers: SCREEN_LIKE, fact: 'unknown',
     why: 'as above; unknown is the safer side of not_sent',
+  },
+  // #4638 review b P2-1 (disposition 2): U1 by the ask alone. The screen reads the sendOutcome, as it always does.
+  "extra U1 409 sendOutcome not_sent, ask.sendState 'sent'": {
+    id: 'D6', readers: SCREEN_LIKE, fact: 'not_sent',
+    why: 'the screen never sends an ask, so its answers never carry one: it reads the sendOutcome alone (the server answers an ask only to a request with an askId)',
+  },
+  "extra U1 409 sendOutcome not_sent, ask.sendState 'send_unknown'": {
+    id: 'D6', readers: SCREEN_LIKE, fact: 'not_sent',
+    why: 'as above',
   },
   "extra N8 409 ask.sendState 'not_sent' without sendOutcome": {
     id: 'D6', readers: SCREEN_LIKE, fact: 'unknown',
@@ -356,6 +377,21 @@ describe('[#4638 K1] the table is whole', () => {
     expect(COLUMNS).toEqual([...new Set(SEND_POST_SITES.map((site) => site.reader))]);
     expect(Object.keys(POST_READERS).sort()).toEqual([...COLUMNS].sort());
     expect([...COLUMNS, ...NON_POST_READERS]).toEqual(['R1', 'R2', 'R3', 'R4', 'R5', 'R6']);
+  });
+
+  it('one column per allowlisted site: a second /send POST of a reader that has a column is red (#4638 review b P3)', () => {
+    const oneReaderPerSite = (sites: readonly AllowedSendPostSite[]): boolean => new Set(sites.map((site) => site.reader)).size === sites.length;
+    expect(oneReaderPerSite(SEND_POST_SITES), 'each site its own reader id (its own column)').toBe(true);
+    expect(COLUMNS).toHaveLength(SEND_POST_SITES.length);
+    // Positive control: a new R2 site (another function of the screen) adds no column, so it is red here.
+    expect(oneReaderPerSite([...SEND_POST_SITES, { ...SEND_POST_SITES[1]!, fn: 'sendAgain' }])).toBe(false);
+  });
+
+  it('each extra row is named by the canon row it falls into (#4638 review a P3-5)', () => {
+    const misnamed = EXTRA_ROWS
+      .filter((e) => !e.name.startsWith(`${canon({ key: e.name, kind: 'response', answer: e.answer }).row} `))
+      .map((e) => e.name);
+    expect(misnamed).toEqual([]);
   });
 
   it('every D row names a row of the table and readers that are columns', () => {

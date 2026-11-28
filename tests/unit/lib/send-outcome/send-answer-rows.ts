@@ -240,4 +240,13 @@ export const K1_EXTRA_ROWS: Array<{ name: string; answer: Wire }> = [
   { name: 'N6 403 AUTH_REQUIRED (code on the other status)', answer: jsonWire(403, { error: 'x', code: 'AUTH_REQUIRED' }) },
   { name: "N8 409 ask.sendState 'not_sent' without sendOutcome", answer: jsonWire(409, { error: 'x', ask: { sendState: 'not_sent' } }) },
   { name: "U1 500 ask.sendState 'sent' without sendOutcome", answer: jsonWire(500, { error: 'x', ask: { sendState: 'sent' } }) },
+  // #4638 review b P2-1 (M14): sendOutcome not_sent that the ask disagrees with — the weaker reading (unknown) wins.
+  {
+    name: "U1 409 sendOutcome not_sent, ask.sendState 'sent'",
+    answer: jsonWire(409, { error: 'x', code: 'X', sendOutcome: 'not_sent', ask: { sendState: 'sent' } }),
+  },
+  {
+    name: "U1 409 sendOutcome not_sent, ask.sendState 'send_unknown'",
+    answer: jsonWire(409, { error: 'x', code: 'X', sendOutcome: 'not_sent', ask: { sendState: 'send_unknown' } }),
+  },
 ];

@@ -76,6 +76,23 @@ describe('[#4638 K1-I3] negative control first: a new /send POST turns the guard
     expect(compare(scanSendPostSites(treeWith({ [file]: text })))).toEqual({ unlisted: [key], missing: [] });
   });
 
+  // #4638 review a P2-2・b P3 (disposition 3): the ordinary ways to write the POST, each red too.
+  it.each([
+    ['an absolute URL literal (scheme://host before the path)', 'scripts/abs.mjs', 'export async function ping(port, id) { return fetch(`http://localhost:${port}/api/worktrees/${id}/send`, { method: "POST" }); }', 'scripts/abs.mjs#ping fetch(…/send)'],
+    ['new URL(…) as the request', 'src/lib/via-url.ts', 'export async function viaUrl(id: string, base: string) { return fetch(new URL(`/api/worktrees/${id}/send`, base), { method: "POST" }); }', 'src/lib/via-url.ts#viaUrl new URL(…/send)'],
+    ['a local const just before the call', 'src/lib/via-const.ts', 'export async function viaConst(id: string) { const url = `/api/worktrees/${id}/send`; return fetch(url, { method: "POST" }); }', 'src/lib/via-const.ts#viaConst <literal>(…/send)'],
+    ['an options object { url: … }', 'src/lib/via-options.ts', 'export async function viaOptions(id: string) { return request({ url: `/api/worktrees/${id}/send`, method: "POST" }); }', 'src/lib/via-options.ts#viaOptions request(…/send)'],
+  ])('%s', (_name, file, text, key) => {
+    expect(compare(scanSendPostSites(treeWith({ [file]: text })))).toEqual({ unlisted: [key], missing: [] });
+  });
+
+  it('the URL rule, by text: a scheme://host before the path is allowed (#4638 disposition 3)', () => {
+    expect(['http://localhost:${}/api/worktrees/${}/send', 'https://example.test/api/worktrees/x/send?a=1', 'http://127.0.0.1:3000/send'].map(isSendUrlText))
+      .toEqual([true, true, true]);
+    expect(['http://localhost:${}/api/worktrees/${}/sends', 'https://example.test/send/x', 'http://send', 'mailto:send'].map(isSendUrlText))
+      .toEqual([false, false, false, false]);
+  });
+
   it('a site moved into another function is red too (the function names the site)', () => {
     const base = treeWith({
       'src/lib/api-client.ts': 'export const worktreeApi = { sendOther: async (id: string) => fetchApi(`/api/worktrees/${id}/send`, {}) };',
