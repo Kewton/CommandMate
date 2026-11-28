@@ -16,7 +16,7 @@
 - **連鎖の禁止**（`RELAY_CHAIN_BLOCKED`）: 親を探す `findParentRelayHops` は `relay:<id>` の行だけを読む。B の依頼はその key を持たないので見えない
 - **深さの上限**（`MAX_RELAY_HOPS`）: 同じ理由で `parentHops` が null になり、B → C は常に hops 1 になる
 
-本番の実測では、PM → リーダーの relay に答える途中でリーダーがワーカーへ開いた relay が 1 件あり、それは hops 1 で記録されていた。
+実際の運用でも、PM → リーダーの relay に答える途中でリーダーがワーカーへ開いた relay が hops 1 で記録されていた（設計第 2 版 §1.4 の観測。ここに件数は写さない）。
 
 ## 2. 受け手の側の親（`findRequestParent`）
 
@@ -102,17 +102,13 @@ computeParentHops(db, B) = max(findParentRelayHops(db, B), findRequestParent(db,
 
 ## 5. `openedBy`（公開の入口）
 
-`POST /api/relays` の任意の欄 `{ worktreeId, instanceId }`。ログにだけ使い、判定にも行にも使わない。形が違う・無い body は **今と同じ応答**（400 にしない。設計 I-API、Issue B4）。
+`POST /api/relays` の任意の欄 `{ worktreeId, instanceId }`。ログにだけ使い、判定にも行にも使わない。形が違う・無い body は **今と同じ応答**（400 にしない。設計 I-API、Issue B4）。形の確認は route が `WORKTREE_ID_PATTERN` と `isValidInstanceId`（必須の端と同じ規則）で行い、合わない値は欄が無いのと同じに倒す。
 
-CLI（`registerRelay`、`send --reply-to` と `ask --async` が通る）は、自分の identity が **起動行の環境**（`CM_WORKTREE_ID` / `CM_INSTANCE_ID` / `CM_CLI_TOOL` と `CM_AGENT_*`）から読めるときだけ載せる。読めなければ載せず、body は今と同じ。
+値は **CLI がすでに解決したもの**だけを使う（レビュー a P2-4・P2-5）。`--reply-to self` は「このコマンドが動いているセッション」を唯一名指しする指定で、`resolveRelayEndpoint` がそれを解決済み。`registerRelay` はその結果（`from` に付く印）から `openedBy` を作るだけで、環境変数も `whoami` も tmux も読み直さない — relay の作成に I/O を足さず、「私は誰か」の第 2 の権威を作らない。
 
-**tmux のセッション名からは読まない**（`resolveSessionIdentity` に `TMUX` を渡さない）。理由:
+self でない `--reply-to <worktree>@<instance>` は、そもそも **別のセッションの名前**なので `openedBy` を載せない（載せればコマンドが持っていない事実を主張することになる）。そのとき body は今と同じ。
 
-- `send --reply-to` の経路で tmux の subprocess と `/api/worktrees` が増える
-- 答えるのが「CommandMate が起動したセッション」ではなく「今いる tmux」になり、試験や人の tmux で body が変わる
-- この欄は何も決めない注記なので、不確かな値を載せるより載せない方がよい
-
-既知の穴として残るもの: claude のように identity を tmux の名前だけに持つセッションは `openedBy` を送らない（ログは `openedBy: null`）。
+この形で残る穴: 明示の `--reply-to` で他人の `from` を名指しした場合、サーバーはそのセッションの履歴を読むので L6 の件数は `openedBy` からは数えられない。`--reply-to self` の relay はすべて `openedBy = from` になる。
 
 ## 6. 不変条件（PR1 で守る）
 
@@ -135,7 +131,7 @@ CLI（`registerRelay`、`send --reply-to` と `ask --async` が通る）は、�
 ## 8. 既知の制限（PR2 の後に効くもの。設計 §3）
 
 - **L1** 人以外の普通の行（flow tick・relay なしの send・背景の知らせ）でも連鎖が切れる。`normal` の行に送り手が無い
-- **L2** 親の relay が期限で閉じた後も B のターンが続く場合、その後の relay は親なし
+- **L2** 親の relay が期限で閉じた後も B のターンが続く場合、その後の relay は親なし。**期限を過ぎた `pending` の行は、掃除が走るまで候補に残る**（`listOpenRelaysTo` は `state` だけを見て `expires_at` を見ない）。期限ちょうどの行が親として読まれうるのはこのため（レビュー a P3-3）
 - **L3** 判定不能（§2 の indeterminate）は親なし
 - **L4**（未確認）`respond`・Auto-Yes の応答が B の user 行として書かれるなら連鎖を切る
 - **L5** 依頼と同じ本文を人が打ち直した行は echo と区別できない

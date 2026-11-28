@@ -35,7 +35,6 @@ import {
   getMessagesAfterRowId,
   parseRelayRequestId,
   relayRequestId,
-  type ChatMessageWithRowId,
 } from '@/lib/db/chat-db';
 import { normalizeUserTurnContent } from '@/lib/history/user-turn-recorder';
 import type { ChatMessage } from '@/types/models';
@@ -347,7 +346,19 @@ export interface RequestParentObservation {
 const RELAY_SYSTEM_PREFIX = 'relay-sys:';
 
 /**
+ * How much of a row's `request_id` the observation keeps (Issue #4492, review a
+ * P3-5). A namespace, not an id: enough to name the producer, never the key.
+ */
+const REQUEST_ID_PREFIX_MAX_CHARS = 32;
+
+/**
  * The three-token description of a row (Issue #4492): never its body.
+ *
+ * `requestIdPrefix` is cut at {@link REQUEST_ID_PREFIX_MAX_CHARS} rather than at
+ * its first `:`: a producer's namespace can contain a colon of its own, and a
+ * prefix that ran to the end of a long key would put most of a key into the log
+ * (review a P3-5). Thirty-two characters is longer than every producer's
+ * namespace the server writes (`relay-sys:` is the longest at 10).
  *
  * @param message - The row that ended the scan
  */
@@ -358,10 +369,11 @@ function describeRow(message: ChatMessage): RequestParentBrokenBy {
     : content.startsWith('<task-notification>')
       ? 'task-notification'
       : 'other';
-  const colon = message.requestId?.indexOf(':') ?? -1;
   return {
     messageType: message.messageType,
-    requestIdPrefix: colon > 0 ? message.requestId!.slice(0, colon + 1) : null,
+    requestIdPrefix: message.requestId
+      ? message.requestId.slice(0, REQUEST_ID_PREFIX_MAX_CHARS)
+      : null,
     headKind,
   };
 }
@@ -393,6 +405,21 @@ function isOwnRelayRow(
 }
 
 /**
+ * The token the observation reports a throw as (Issue #4492, review a P3-6).
+ *
+ * Not the exception's message: a SQLite error quotes the statement, and a
+ * statement quotes the row's values — a body ends up in the server's log, which
+ * is the one thing this observation promises never to do. The name and where it
+ * was thrown name the fault without quoting it; the full error is still in the
+ * throw for anyone who can attach a debugger, and the relay's own answer does
+ * not depend on which read failed.
+ */
+function errorToken(error: unknown, where: string): string {
+  const name = error instanceof Error ? error.name : typeof error;
+  return `${name}@${where}`;
+}
+
+/**
  * The parent a session has on the RECEIVING side: the relay opened TO `from`
  * whose request this session is still answering (Issue #4492, 案 R, design §2.1).
  *
@@ -403,9 +430,10 @@ function isOwnRelayRow(
  * requester-side lookup, which reads `relay:<id>` keys, cannot see it. Measured
  * on production: a leader answering the PM's relay opened a relay to a worker
  * and it was recorded at `hops = 1`, outside both the chain rule and the depth
- * ceiling. This lookup starts from the other end: the bound relays the ledger
- * says are open TO `from`, each with the rowid of the input row its send wrote,
- * and asks whether anything the session itself did not write came after it.
+ * ceiling (the `cffc1564` row). This lookup starts from the other end: the bound
+ * relays the ledger says are open TO `from`, each with the rowid of the input row
+ * its send wrote, and asks whether anything the session itself did not write came
+ * after it.
  *
  * ## The scan
  *
@@ -431,11 +459,17 @@ function isOwnRelayRow(
  *
  * ## How the answer is chosen
  *
- * Every candidate is evaluated. Among those still `answering`, the one whose
- * request row has the largest rowid wins — the latest request is the one being
- * answered. Two candidates whose request bodies are the same cannot be told
- * apart by content, so the larger `hops` is taken: of two readings of the same
- * request, the deeper is the one that would under-count a chain the least.
+ * Every candidate is evaluated. Among those still `answering`, one is chosen **in
+ * the order the pseudocode states**, and this is the part a reader should not
+ * have to guess at (Issue #4492, review a P2-2):
+ *
+ *  1. the one whose request row has the LARGEST rowid — the latest request is the
+ *     one being answered;
+ *  2. where two candidates point at the same request row — or at two requests
+ *     carrying the same body, which is the same tie the design names — the larger
+ *     `hops`;
+ *  3. where they are still equal, the earlier one in the ledger's own order
+ *     (oldest first), so the answer never depends on Map iteration order.
  *
  * ## Failing open
  *
@@ -445,6 +479,27 @@ function isOwnRelayRow(
  * still opened; this lookup must never be the reason an ordinary first
  * delegation is refused.
  *
+ * ## Two layers of catch, and why the inner one is the important one
+ *
+ * The outer catch is for the SETUP reads (`listOpenRelaysTo`, the binding reads
+ * that collect `openInputIds`): if the ledger cannot be listed at all, nothing
+ * can be said about any candidate, and the answer is
+ * `{ parentHops: null, results: [indeterminate('error')] }` — one synthetic row,
+ * not an empty list that would read as "no candidates".
+ *
+ * Everything after that is inside a per-candidate try (review a P2-2): the
+ * request row's read, the range read, AND the scan itself — including
+ * `isOwnRelayRow`, which reads the ledger a second time. One candidate's read
+ * failing must not lose the others' answers, and it must not leave a half-scanned
+ * candidate at `answering` (which `parentHops` would then report as a parent).
+ *
+ * ## No logging here
+ *
+ * This function writes nothing and logs nothing (review a P2-1): `error` is
+ * returned, and `openRelay`'s one `relay-request-parent` line carries it. A
+ * second warn from this layer would both duplicate that line and break the
+ * promise that `judgeRelayCreation` has no log of its own.
+ *
  * **Observation only in PR1** (I8): nothing here is passed to
  * `decideRelayCreation`, and no row is written from it.
  */
@@ -452,78 +507,87 @@ export function findRequestParent(
   db: Database.Database,
   from: RelayEndpoint
 ): RequestParentObservation {
-  const resolved = resolveRelaySession(db, from);
-  const session = { instanceId: from.instanceId, cliToolId: resolved.cliToolId };
   const results: RequestParentCandidate[] = [];
   let error: string | null = null;
+
+  let resolved: ReturnType<typeof resolveRelaySession>;
+  let candidates: SessionRelay[];
+  let openInputIds: Set<string>;
   try {
+    resolved = resolveRelaySession(db, from);
     // Every open relay TO this session is reported on, legacy ones included: the
     // log's reader wants to know which candidates exist and why each was passed
     // over, and folding "legacy" into "no candidates" would hide the fact that the
     // receiving side could not read anything at all.
-    const candidates = listOpenRelaysTo(db, from);
-    const openInputIds = new Set<string>();
+    candidates = listOpenRelaysTo(db, from);
+    openInputIds = new Set<string>();
     for (const relay of candidates) {
       if (relay.bindMode !== 'bound') continue;
       const binding = getRelayBinding(db, relay.id);
       if (binding?.inputMessageId) openInputIds.add(binding.inputMessageId);
     }
-
-    for (const relay of candidates) {
-      const base = {
-        relayId: relay.id,
-        relayState: relay.state,
-        sendState: relay.sendState,
-        bindMode: relay.bindMode,
-        hops: relay.hops,
-      };
-      // A legacy row carries no send state at all; every bound one starts `awaiting`.
-      if (relay.bindMode !== 'bound') {
-        results.push({ ...base, state: 'indeterminate', reason: 'legacy', requestRowId: null });
-        continue;
-      }
-      if (relay.sendState !== 'sent') {
-        results.push({
-          ...base,
+  } catch (setupError: unknown) {
+    return {
+      parentHops: null,
+      parentRelayId: null,
+      results: [
+        {
+          relayId: '',
+          relayState: 'unknown',
           state: 'indeterminate',
-          reason:
-            relay.sendState === 'failed' || relay.sendState === 'unknown' || relay.sendState === 'input_started'
-              ? relay.sendState
-              : 'awaiting',
+          sendState: null,
+          bindMode: 'unknown',
+          hops: 0,
+          reason: 'error',
           requestRowId: null,
-        });
+        },
+      ],
+      error: errorToken(setupError, 'list'),
+    };
+  }
+  const session = { instanceId: from.instanceId, cliToolId: resolved.cliToolId };
+
+  for (const relay of candidates) {
+    const base = {
+      relayId: relay.id,
+      relayState: relay.state,
+      sendState: relay.sendState,
+      bindMode: relay.bindMode,
+      hops: relay.hops,
+    };
+    // A legacy row carries no send state at all; every bound one starts `awaiting`.
+    if (relay.bindMode !== 'bound') {
+      results.push({ ...base, state: 'indeterminate', reason: 'legacy', requestRowId: null });
+      continue;
+    }
+    if (relay.sendState !== 'sent') {
+      results.push({
+        ...base,
+        state: 'indeterminate',
+        reason:
+          relay.sendState === 'failed' || relay.sendState === 'unknown' || relay.sendState === 'input_started'
+            ? relay.sendState
+            : 'awaiting',
+        requestRowId: null,
+      });
+      continue;
+    }
+
+    let requestRowId: number | null = null;
+    try {
+      const inputMessageId = getRelayBinding(db, relay.id)?.inputMessageId ?? null;
+      if (!inputMessageId) {
+        results.push({ ...base, state: 'indeterminate', reason: 'awaiting', requestRowId: null });
         continue;
       }
-
-      // One candidate's read throwing does not lose the others: the scan fails
-      // open per candidate, and the first error is what the log carries.
-      let requestRow: ChatMessageWithRowId | null;
-      try {
-        const inputMessageId = getRelayBinding(db, relay.id)?.inputMessageId ?? null;
-        if (!inputMessageId) {
-          results.push({ ...base, state: 'indeterminate', reason: 'awaiting', requestRowId: null });
-          continue;
-        }
-        requestRow = getActiveMessageWithRowId(db, inputMessageId);
-        if (!requestRow) {
-          results.push({ ...base, state: 'indeterminate', reason: 'input_row_missing', requestRowId: null });
-          continue;
-        }
-      } catch (readError) {
-        error ??= readError instanceof Error ? readError.message : String(readError);
-        results.push({ ...base, state: 'indeterminate', reason: 'error', requestRowId: null });
+      const requestRow = getActiveMessageWithRowId(db, inputMessageId);
+      if (!requestRow) {
+        results.push({ ...base, state: 'indeterminate', reason: 'input_row_missing', requestRowId: null });
         continue;
       }
+      requestRowId = requestRow.rowid;
 
-      let rows: ChatMessageWithRowId[];
-      try {
-        rows = getMessagesAfterRowId(db, from.worktreeId, requestRow.rowid, RELAY_PARENT_SCAN_LIMIT + 1);
-      } catch (readError) {
-        error ??= readError instanceof Error ? readError.message : String(readError);
-        results.push({ ...base, state: 'indeterminate', reason: 'error', requestRowId: requestRow.rowid });
-        continue;
-      }
-
+      const rows = getMessagesAfterRowId(db, from.worktreeId, requestRow.rowid, RELAY_PARENT_SCAN_LIMIT + 1);
       let anchor = requestRow.message;
       let state: RequestParentCandidate['state'] =
         rows.length > RELAY_PARENT_SCAN_LIMIT ? 'indeterminate' : 'answering';
@@ -570,32 +634,28 @@ export function findRequestParent(
         requestRowId: requestRow.rowid,
         ...(brokenBy ? { brokenBy } : {}),
       });
+    } catch (candidateError: unknown) {
+      // The scan itself is inside the try: a ledger read from `isOwnRelayRow` that
+      // throws leaves this candidate indeterminate, never half-answered.
+      error ??= errorToken(candidateError, 'candidate') + `:${relay.id}`;
+      results.push({ ...base, state: 'indeterminate', reason: 'error', requestRowId });
     }
-  } catch (error_: unknown) {
-    // The setup reads (the roster, the ledger) threw: nothing could be read at all.
-    error ??= error_ instanceof Error ? error_.message : String(error_);
-  }
-  if (error !== null) {
-    logger.warn('relay-request-parent-lookup-failed', {
-      worktreeId: from.worktreeId,
-      instanceId: from.instanceId,
-      error,
-    });
   }
 
   const answering = results.filter((candidate) => candidate.state === 'answering');
   if (answering.length === 0) {
     return { parentHops: null, parentRelayId: null, results, error };
   }
-  // The latest request is the one being answered; two readings of the SAME
-  // request cannot be told apart by content, so of those the deeper hops wins
-  // (design §2.1) — and the id reported is the one whose hops were taken.
-  const best = answering.reduce((chosen, candidate) => {
-    const chosenRow = chosen.requestRowId ?? -1;
+  // The pseudocode's order, made explicit: largest request rowid first, then the
+  // larger hops for readings of the same request, then the ledger's own order.
+  let best = answering[0];
+  for (const candidate of answering.slice(1)) {
+    const chosenRow = best.requestRowId ?? -1;
     const candidateRow = candidate.requestRowId ?? -1;
-    if (candidateRow !== chosenRow) return candidateRow > chosenRow ? candidate : chosen;
-    return candidate.hops > chosen.hops ? candidate : chosen;
-  });
+    if (candidateRow > chosenRow) best = candidate;
+    else if (candidateRow === chosenRow && candidate.hops > best.hops) best = candidate;
+    // Equal on both: `best` stays, which is the earlier row in the ledger's order.
+  }
   return { parentHops: best.hops, parentRelayId: best.relayId, results, error };
 }
 
@@ -939,9 +999,11 @@ function logRequestParent(input: OpenRelayInput, observation: RelayRequestParent
     });
   } catch (error) {
     try {
+      // Issue #4492 (review a P3-6): the same token, never the message — this is
+      // still the server's log, and the rule does not depend on which throw it is.
       logger.warn('relay-request-parent-log-failed', {
         from: `${input.from.worktreeId}/${input.from.instanceId}`,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorToken(error, 'log'),
       });
     } catch {
       // A logger that throws twice leaves nothing to report to.

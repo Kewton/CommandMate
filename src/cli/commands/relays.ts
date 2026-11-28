@@ -38,7 +38,7 @@ import type {
   RelayResolveResponse,
   RelayView,
 } from '../types/api-responses';
-import { ApiClient, ApiError, isValidWorktreeId, rethrowIfDeadlineExceeded } from '../utils/api-client';
+import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
 import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import { resolveSessionTarget } from '../utils/session-target';
 import { paneCaptureCommand } from '../utils/follow-up-command';
@@ -86,6 +86,15 @@ export interface RelayEndpointArg {
   cliToolId?: string;
 }
 
+/**
+ * The `--reply-to` values that mean "the session running this command" — the ones
+ * whose `from` this CLI resolved for itself, and so the only ones where
+ * {@link RelayEndpointArg.cliToolId} may label `openedBy` (Issue #4492).
+ */
+export function isSelfSelector(spec: string): boolean {
+  return SELF_SELECTORS.has(spec.trim().toLowerCase());
+}
+
 /** The text `--reply-to` is documented with, shared by `send` and `ask`. */
 export const REPLY_TO_OPTION_DESCRIPTION =
   'Deliver the target\'s reply to this session when it finishes: '
@@ -110,14 +119,16 @@ export async function resolveRelayEndpoint(
   client: ApiClient,
   spec: string
 ): Promise<RelayEndpointArg> {
-  if (SELF_SELECTORS.has(spec.trim().toLowerCase())) {
+  if (isSelfSelector(spec)) {
     const identity = await resolveSessionIdentity(client);
     if (!identity) {
       console.error(NOT_IN_SESSION_MESSAGE);
       console.error('  --reply-to self needs an identity; name the session explicitly instead.');
       process.exit(ExitCode.CONFIG_ERROR);
     }
-    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId };
+    // Issue #4492: the session this command IS, marked as such — the one case where
+    // the relay's `from` is the command's own opener and may be reported as `openedBy`.
+    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId, cliToolId: identity.cliToolId };
   }
 
   const at = spec.indexOf('@');
@@ -212,57 +223,35 @@ export const LEGACY_RELAY_NOTICE =
   + 'the reply is taken from the first turn that ends after the relay was opened.';
 
 /**
- * Issue #4492 PR1: the session that is opening the relay, when this process can
- * tell — `whoami`'s reading of its own launch line, sent as `openedBy`.
+ * Issue #4492 PR1: who is opening the relay, for the server's observation log —
+ * derived from what this command ALREADY resolved, never read afresh.
  *
- * Why it exists at all: the server computes an observation of "is the opener
+ * Why the field exists: the server computes an observation of "is the opener
  * answering a relayed request?", and its only source for that is the history of
  * the session the request NAMES as `from`. With `--reply-to <worktree>@<instance>`
- * the command can open a relay in another session's name, and then the server is
+ * a command can open a relay in another session's name, and then the server is
  * reading the wrong history. `openedBy` lets its log say so (design §4.3, L6).
  *
- * ## The environment only, with `TMUX` withheld
+ * ## Where the value comes from
  *
- * `resolveSessionIdentity` asks tmux before it reads anything else, and its tmux
- * branch reads `/api/worktrees` and guesses a `-<n>` suffix from what that list
- * contains. Both are wrong here:
+ * Only `--reply-to self` names the session this command is running in, and that
+ * case has already resolved it ({@link resolveRelayEndpoint}): the marker it puts
+ * on `from` ({@link RelayEndpointArg.cliToolId}) is the only thing read here. No
+ * environment is consulted, no `whoami` is run, no request is made (review a
+ * P2-4 / P2-5): a relay creation must not gain I/O, and a value read a second way
+ * is a second authority over "who am I".
  *
- *  - a relay creation would gain a subprocess and a request — `send --reply-to`
- *    opens one on its hot path, and `ask` may open several;
- *  - the answer would depend on the tmux session the command happens to be in
- *    rather than on the one CommandMate launched, so a test (or a person's own
- *    tmux) would see a body the server never sees;
- *  - an unreliable answer here is worse than none: this field decides nothing,
- *    it only labels the observation, and a wrong label would misread the L6
- *    count it exists for.
+ * Everything else is left out: an explicit `--reply-to <worktree>@<instance>` is
+ * some other session's name by construction, and turning it into `openedBy` would
+ * assert a fact the command does not have. The body is then byte for byte what it
+ * was, and an older server sees no change.
  *
- * What that leaves out, explicitly: an agent whose identity is only in the tmux
- * session name (claude, which carries no launch-line environment) sends no
- * `openedBy`. Its relays are opened as they always were, and the log says
- * `openedBy: null`. That is the documented gap, not an oversight.
- *
- * Undefined when nothing establishes an identity — an ordinary shell, or the
- * verification gates' `CM_WORKTREE_ID` alone, which names a worktree but no
- * session. Then the body is exactly what it was, and an older server sees no change.
- *
- * Best effort by contract (I-CLI): a failure here must not stop a relay, so
- * every error reads as "no identity". Not `--reply-to self`'s resolution — that
- * one exits 2 when it cannot name a session, because the relay cannot be opened
- * without it; this one is a note and is simply left out.
- *
- * @param client - API client, for the environment path's own use (see above: no tmux, no list)
+ * Best effort by contract (I-CLI): the field decides nothing, so its absence is
+ * never an error.
  */
-async function readOpenedBy(client: ApiClient): Promise<{ worktreeId: string; instanceId: string } | undefined> {
-  try {
-    const identity = await resolveSessionIdentity(client, { ...process.env, TMUX: undefined });
-    if (!identity) return undefined;
-    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId };
-  } catch (error) {
-    // Issue #3983: a command deadline is not "no identity" — it stays exit 124, as
-    // every other read on `wait` / `ask` / `verify`'s paths does.
-    rethrowIfDeadlineExceeded(error);
-    return undefined;
-  }
+function openedByOf(from: RelayEndpointArg): { worktreeId: string; instanceId: string } | undefined {
+  if (from.cliToolId === undefined) return undefined;
+  return { worktreeId: from.worktreeId, instanceId: from.instanceId };
 }
 
 /**
@@ -289,10 +278,13 @@ export async function registerRelay(
 ): Promise<RegisteredRelay> {
   try {
     // Issue #4492 PR1: who is opening it, for the server's observation log; absent
-    // when this process cannot say, and then the body is byte for byte what it was.
-    const openedBy = await readOpenedBy(client);
+    // when this command did not resolve the opener itself, and then the body is
+    // byte for byte what it was.
+    const openedBy = openedByOf(input.from);
     const response = await client.post<RelayCreateResponse>('/api/relays', {
-      from: input.from,
+      // Named field by field rather than spreading `from`: `cliToolId` on it is this
+      // command's own marker for "self", not an endpoint field (Issue #4492).
+      from: { worktreeId: input.from.worktreeId, instanceId: input.from.instanceId },
       to: input.to,
       allowRelayChain: input.allowRelayChain === true,
       bind: true,

@@ -160,26 +160,89 @@ function requestParentLines(): Array<Record<string, unknown>> {
     .map((entry) => (entry.data ?? {}) as Record<string, unknown>);
 }
 
-/** The rows this creation wrote, without the ids that differ per run. */
-function writtenRows(): string {
+/**
+ * The rows one creation ADDED (review r1 §1-8): the relay FROM B to `to`, and the
+ * system line in B's own worktree — the requester's transcript is where the line
+ * goes, not the worker's.
+ *
+ * Keyed by rowid, not by text: two variants write the SAME line text, so "the
+ * rows that were not there before" cannot be answered by comparing strings.
+ * Both tables have a rowid, and both are read in it.
+ */
+function addedByCreation(before: RowsSnapshot): string {
   const relays = (
     db
       .prepare(
         `SELECT from_worktree_id AS fw, from_instance_id AS fi, to_worktree_id AS tw, to_instance_id AS ti,
                 state, hops, bind_mode, send_state
-         FROM session_relays WHERE from_worktree_id = ? AND from_instance_id = ?`
+         FROM session_relays
+         WHERE rowid > ? AND from_worktree_id = ? AND from_instance_id = ?`
       )
-      .all(C.worktreeId, C.instanceId) as Record<string, unknown>[]
-  ).map((row) => JSON.stringify(row));
+      .all(before.relayRowId, B.worktreeId, B.instanceId) as Record<string, unknown>[]
+  // `tw` is the variant's own direction; every other column must match.
+  ).map((row) => JSON.stringify({ ...row, tw: '«endpoint»' }));
   const lines = (
     db
       .prepare(
         `SELECT content, request_id FROM chat_messages
-         WHERE worktree_id = ? AND request_id LIKE 'relay-sys:%' ORDER BY content`
+         WHERE rowid > ? AND worktree_id = ? AND request_id LIKE 'relay-sys:%'
+         ORDER BY rowid`
       )
-      .all(C.worktreeId) as Record<string, unknown>[]
-  ).map((row) => JSON.stringify(row));
+      .all(before.chatRowId, B.worktreeId) as Array<{ content: string; request_id: string }>
+  ).map((row) => anonymize(JSON.stringify(row)));
   return JSON.stringify({ relays, lines });
+}
+
+/** The highest rowid in each table: where the next creation's rows begin. */
+interface RowsSnapshot {
+  relayRowId: number;
+  chatRowId: number;
+}
+
+function snapshotRows(): RowsSnapshot {
+  const relay = db.prepare(`SELECT COALESCE(MAX(rowid), 0) AS rowId FROM session_relays`).get() as {
+    rowId: number;
+  };
+  const chat = db.prepare(`SELECT COALESCE(MAX(rowid), 0) AS rowId FROM chat_messages`).get() as {
+    rowId: number;
+  };
+  return { relayRowId: relay.rowId, chatRowId: chat.rowId };
+}
+
+/** Every minted id and expiry turned into one token, so runs are comparable. */
+function anonymize(text: string): string {
+  return text
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '«id»')
+    .replace(/"(expiresAt|createdAt|updatedAt|boundaryAt|at)":\d+/g, '"$1":«at»')
+    .replace(/"expires_at":\d+/g, '"expires_at":«at»');
+}
+
+/**
+ * A creation answer with its relay's minted fields anonymized (review r1 §1-8).
+ *
+ * Walked as data, not string-replaced: a time becomes a token and an id becomes
+ * a token, and both stay JSON values, so the comparison is of shapes rather than
+ * of regular expressions.
+ */
+function anonymizeAnswer(body: Record<string, unknown>): unknown {
+  return anonymizeValue(body);
+}
+
+function anonymizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(anonymizeValue);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, entry]) => {
+        if (key === 'id' || key.endsWith('Id')) {
+          // A null id (a relay nothing has happened to yet) stays null.
+          return [key, entry === null ? null : '«id»'];
+        }
+        if (key.endsWith('At')) return [key, entry === null ? null : '«at»'];
+        return [key, anonymizeValue(entry)];
+      })
+    );
+  }
+  return value;
 }
 
 beforeEach(async () => {
@@ -207,7 +270,34 @@ describe('D1 through the route: the observation is logged, the answer is unchang
     const response = await postRelay({ from: B, to: C });
 
     expect(response.status).toBe(201);
-    const body = (await response.json()) as { relay: { hops: number; bindMode: string } };
+    const body = (await response.json()) as Record<string, unknown> & {
+      relay: Record<string, unknown> & { hops: number; bindMode: string };
+    };
+    // Review r1 §1-8: the answer's shape is the one it always was. The observation
+    // adds no key to it — not `withRequestParent`, not `openedBy`.
+    expect(Object.keys(body).sort()).toEqual(['bindMode', 'relay']);
+    expect(Object.keys(body.relay).sort()).toEqual([
+      'bindMode',
+      'boundaryKind',
+      'createdAt',
+      'deliveredAt',
+      'deliveryHold',
+      'expiresAt',
+      'from',
+      'holdReason',
+      'hops',
+      'id',
+      'inputBoundaryAt',
+      'obsState',
+      'overlap',
+      'pendingKind',
+      'sendState',
+      'sentRequestId',
+      'state',
+      'to',
+      'turnOpenAtSend',
+      'updatedAt',
+    ]);
     expect(body.relay.hops).toBe(1);
     expect(body.relay.bindMode).toBe('legacy');
     const lines = requestParentLines();
@@ -269,18 +359,35 @@ describe('I-API: openedBy is optional, and a malformed one is not an error (#449
         `INSERT INTO worktrees (id, name, path, cli_tool_id, updated_at) VALUES (?, ?, ?, ?, ?)`
       ).run(target.worktreeId, target.worktreeId, path.join(tmpDir, `path-${target.worktreeId}`), 'copilot', NOW);
 
+      const before = snapshotRows();
       const response = await postRelay({ from: B, to: target, ...(openedBy === undefined ? {} : { openedBy }) });
       const body = (await response.json()) as Record<string, unknown>;
-      answers.push({ status: response.status, body: { ...body, relay: { ...(body.relay as object), id: 'ignored' } } });
-      rows.push(writtenRows());
+      // The same request, answered the same way: the ANSWERS equal each other, ids
+      // and times aside — not merely "each says hops 1". The relay each carries
+      // differs only in `to`, which is the variant's own target.
+      answers.push({
+        status: response.status,
+        // `to` is the variant's own direction, so it is the one field normalized
+        // to a token — everything else must match the other variants exactly.
+        body: anonymizeAnswer({
+          ...body,
+          relay: { ...(body.relay as Record<string, unknown>), to: '«endpoint»' },
+        }),
+      });
+      rows.push(addedByCreation(before));
     }
 
     for (const answer of answers) {
       expect(answer.status).toBe(201);
-      expect((answer.body as { relay: { hops: number } }).relay.hops).toBe(1);
     }
-    // Every variant wrote exactly one row of the same shape, and one system line.
-    expect(new Set(rows).size).toBe(1);
+    for (const answer of answers.slice(1)) {
+      expect(answer).toEqual(answers[0]);
+    }
+    // Every variant wrote the same row of the same shape, in B's own transcript.
+    for (const row of rows.slice(1)) {
+      expect(row).toBe(rows[0]);
+    }
+    expect(JSON.parse(rows[0])).toMatchObject({ relays: [expect.anything()], lines: [expect.anything()] });
 
     // The log is the one place `openedBy` lands: the well formed variant names it, the rest say null.
     const lines = requestParentLines();

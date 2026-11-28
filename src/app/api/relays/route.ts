@@ -35,6 +35,7 @@ import { listClosedBlockedRelays, withLastDeliveryBlocks } from '@/lib/relay/rel
 import { resolveRelayTtlMs } from '@/lib/relay/relay-policy';
 import { isCliToolType, isValidInstanceId, type CLIToolType } from '@/lib/cli-tools/types';
 import { canonicalWorktreeId } from '@/lib/git/git-route-worktree';
+import { WORKTREE_ID_PATTERN } from '@/lib/security/path-validator';
 import { createLogger } from '@/lib/logger';
 import { readJsonObjectBody } from '@/lib/api/read-json-body';
 import { toolPolicyDetail } from '@/app/api/worktrees/[id]/send/send-tool-policy';
@@ -99,16 +100,20 @@ function readRequestedCliTool(value: RelayEndpointBody | undefined): CLIToolType
 /**
  * Issue #4492 PR1: the optional `openedBy`, or undefined.
  *
- * Undefined for anything that is not a well-formed endpoint — a missing field, a
- * wrong type, an empty id — and never a 400: the field is a note in a log, and a
- * caller that cannot fill it in (an older CLI, a script) must go on opening the
- * relay as it always has (I-API, issue #4492 B4). Nothing here is trusted
- * either: it is compared with `from` and written to the log, never judged.
+ * Undefined for anything that is not a well-formed worktree id plus instance id
+ * — a missing field, a wrong type, an empty or malformed id (review a P3-4: the
+ * same `isValidWorktreeId` / `isValidInstanceId` the required ends are checked
+ * with) — and never a 400: the field is a note in a log, and a caller that cannot
+ * fill it in (an older CLI, a script) must go on opening the relay as it always
+ * has (I-API, issue #4492 B4). Nothing here is trusted either: it is compared
+ * with `from` and written to the log, never judged.
  */
 function readOpenedBy(value: RelayEndpointBody | undefined): { worktreeId: string; instanceId: string } | undefined {
   if (!value || typeof value.worktreeId !== 'string' || typeof value.instanceId !== 'string') return undefined;
   const worktreeId = value.worktreeId.trim();
-  if (worktreeId === '' || !isValidInstanceId(value.instanceId)) return undefined;
+  // Issue #4492 (review a P3-4): the server's own shapes, the ones the required
+  // ends and every other route check a worktree id and an instance id with.
+  if (!WORKTREE_ID_PATTERN.test(worktreeId) || !isValidInstanceId(value.instanceId)) return undefined;
   return { worktreeId: canonicalWorktreeId(worktreeId), instanceId: value.instanceId };
 }
 
