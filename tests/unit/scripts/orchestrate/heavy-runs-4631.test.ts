@@ -1024,6 +1024,26 @@ describe('表 L: a child the tests start does not wait on heavy runs (#4544 PR-c
       else process.env[NO_WAIT_ENV] = before;
     }
   });
+
+  it('L4b: the pure side never reads the env — with it set, waitForNoHeavy and main(wait) still poll', async () => {
+    // What keeps the entry the only reader: a `waitForNoHeavy` or `main` that read the env would
+    // make every call path (a tool's own `main`, a test's direct call) skip, not only the entry.
+    const { waitForNoHeavy, main } = await loadHeavy();
+    const before = process.env[NO_WAIT_ENV];
+    process.env[NO_WAIT_ENV] = '1';
+    try {
+      const m = fakeMachine([BUSY, IDLE]);
+      expect(waitForNoHeavy({ ...m.deps })).toMatchObject({ reads: 2, unreadable: null });
+      expect(m.err).toHaveLength(1);
+      expect(m.err[0]).toContain('waiting');
+      const entry = fakeMachine([BUSY, IDLE]);
+      expect(main(['wait'], entry.deps)).toBe(0);
+      expect(entry.sleeps).toEqual([15_000]);
+    } finally {
+      if (before === undefined) delete process.env[NO_WAIT_ENV];
+      else process.env[NO_WAIT_ENV] = before;
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
