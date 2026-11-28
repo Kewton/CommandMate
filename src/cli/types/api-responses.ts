@@ -2529,6 +2529,12 @@ export interface TaskContractView {
       /** Machine-wide lock the gate holds while it runs (Issue #1771). */
       mutex?: string;
     }>;
+    /**
+     * Who runs the gates (Issue #4653): `agent` or `sender`. Absent when the
+     * contract omitted it (read as `agent`), on tasks recorded before #4653 and
+     * on responses from an older server.
+     */
+    runBy?: 'agent' | 'sender';
   };
   autoYes: { mode: string | null; allowPromptTypes: string[]; denyPatterns: string[] };
   success: { requireWorkEvidence: boolean; requireScopeClean: boolean };
