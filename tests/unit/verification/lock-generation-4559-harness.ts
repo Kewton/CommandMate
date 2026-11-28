@@ -10,10 +10,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
+import { keptDeadPid } from '@tests/helpers/dead-pid';
 
 export const REPO = path.resolve(__dirname, '../../..');
 export const CORE = path.join(REPO, 'scripts/orchestrate/machine-lock-sync.mjs');
@@ -46,13 +47,8 @@ export function lockOf(root: string): { root: string; lockPath: string; queue: s
   return { root, lockPath: path.join(root, 'x.lock'), queue: path.join(root, 'x.queue'), genDir: path.join(root, 'x.gen') };
 }
 
-let dead: number | null = null;
-/** A pid that existed and has exited (reaped): kill -0 answers ESRCH. */
-export function deadPid(): number {
-  if (dead !== null) return dead;
-  dead = Number(String(spawnSync('sh', ['-c', 'echo $$']).stdout).trim());
-  return dead;
-}
+/** A pid that existed and has exited (reaped): kill -0 answers ESRCH — kept, and re-checked on every call (#4544). */
+export const deadPid = keptDeadPid();
 
 export const genDirName = (n: number): string => lockSync.genName(n);
 
