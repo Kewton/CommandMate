@@ -20,25 +20,25 @@
 
 ## 2. 受け手の側の親（`findRequestParent`）
 
-B へ開いている relay（`session_relays.to_* = B`、開いている状態）を候補にし、それぞれが **B のどの依頼に答える途中か** を読む。
+B へ開いている **bound** の relay（`session_relays.to_* = B`、開いている状態、`bind_mode = 'bound'`）を候補にし、それぞれが **B のどの依頼に答える途中か** を読む。legacy の relay は依頼の行を記録しないので候補にせず、`results` にも載せない（設計 §2.1。PM 11-29）。
 
 ```
 findRequestParent(db, B):
-  session = resolveRelaySession(db, B)            // 履歴の行の絞り（instance・tool）
-  candidates = listOpenRelaysTo(db, B)            // 開いている relay（pending・prompt）
-  openInputIds = { R.input_message_id }           // bound の候補が持つ依頼の行
+  tool = resolveSessionTarget(B).cliToolId        // 履歴の行の絞り（instance・tool）。失敗は error（claude に倒さない）
+  candidates = listOpenRelaysTo(db, B) で bind_mode = 'bound'   // 開いている relay（pending・prompt）
+  openInputIds = { R.input_message_id }           // 候補が持つ依頼の行
   for R in candidates:
-    R が legacy                    → indeterminate('legacy')
     R.send_state ≠ 'sent'          → indeterminate(R.send_state)   // awaiting・input_started・failed・unknown
-    R.input_message_id が無い       → indeterminate('awaiting')
+    R.input_message_id が無い       → indeterminate('sent')         // 設計どおり理由は R.send_state
     依頼の行（row0）が無い/archived → indeterminate('input_row_missing')
     rows = getMessagesAfterRowId(B.worktreeId, row0.rowid, 501)    // rowid の昇順、読む行の上限 500
     anchor = row0; state = 'answering'
     for row in rows（古い順）:
       archived / assistant / B 以外の instance・tool → skip
       message_type = 'relay':
-        B 自身の relay の返事・知らせ → anchor = row; continue      // B のサブ作業。錨を進める
-        その他                        → broken('other_relay')
+        key が無い、または key（relay:<id>・relay-sys:<id>:…）の relay の from = B
+                                      → anchor = row; continue      // B のサブ作業。錨を進める
+        その他                        → broken('other_relay')      // 他人の relay の system line も含む
       row.id ∈ openInputIds          → broken('other_input')        // 後の依頼が届いた
       isEchoOfRelayRow(row, anchor)  → continue                     // 直前の錨の echo
       その他                          → broken('ordinary_row')       // 人・tick・relay なしの send
@@ -53,6 +53,7 @@ findRequestParent(db, B):
 - **echo は直前の錨にだけ照合する**。錨は依頼の行から始まり、B 自身の relay の返事・知らせの行で進む。これが無いと、B の返事の echo が「人の行」に見えて親が消える
 - **別の開いた relay の依頼の行は echo と見ない**。本文が同じでも、後続の依頼の証拠として切る
 - **B 以外（instance・tool が違う）の行と assistant の行は数えない**。worktree を共有する別セッションの行を混ぜない
+- **同点の決め方**: 設計の「同じ本文で区別できない複数は hops の最大」は、「row0 の rowid が同じ（1 つの依頼の行を 2 本の relay が結んだ）なら hops の大きい方」と読み替える。rowid の順で最大を選ぶ以上、違う 2 行が同点になることは無く、同点が実際に起きるのは 1 つの行を 2 本が共有する形だけだから（PM 11-29）。それでも同じなら台帳の順（作成の古い順）の先
 - **読む行の上限は 500**（`RELAY_PARENT_SCAN_LIMIT`）。501 行目まで読めたら「上限に当たった」＝ indeterminate で、親にはしない（打ち切った先に切る行があるかもしれないため）
 
 ### 2.1 状態の語
@@ -63,9 +64,9 @@ findRequestParent(db, B):
 |---|---|---|
 | `answering` | 依頼に答える途中（親の候補） | null |
 | `broken` | 後続の行で切れた | `ordinary_row`・`other_relay`・`other_input` |
-| `indeterminate` | 判定できない（親にしない） | `legacy`・`awaiting`・`input_started`・`failed`・`unknown`・`input_row_missing`・`scan_limit`・`error` |
+| `indeterminate` | 判定できない（親にしない） | `awaiting`・`input_started`・`failed`・`unknown`・`sent`（依頼の行の id が無い）・`input_row_missing`・`scan_limit`・`error` |
 
-`broken` のときは `brokenBy: { messageType, requestIdPrefix, headKind }` を残す。`headKind` は本文の先頭が `[from `・`<task-notification>`・その他 の 3 種だけ。**本文はログに残さない**（設計 §4.3、opus P3-B6）。
+`broken` のときは `brokenBy: { messageType, requestIdPrefix, headKind }` を残す。`requestIdPrefix` は `request_id` の先頭 32 文字（最初の `:` までではない）。`headKind` は本文の先頭が `[from `・`<task-notification>`・その他 の 3 種だけ。**本文はログに残さない**（設計 §4.3、opus P3-B6）。
 
 ## 3. 依頼元の側との合わせ方（`computeParentHops`）
 
@@ -81,7 +82,7 @@ computeParentHops(db, B) = max(findParentRelayHops(db, B), findRequestParent(db,
 
 `judgeRelayCreation` は `ok: true` の側に観測の値を足して返す（形は `RelayRequestParentObservation`）。`openRelay` が判定の後に **1 回だけ** 出す。拒否のときも許可のときも出す（拒否こそ観測の対象）。`RELAY_WORKTREE_NOT_FOUND` のときは観測しない（ログ無し）。
 
-`judgeRelayCreation` は書かず・ログも出さない（その JSDoc の約束）。ログの失敗は握りつぶし、relay の作成・応答・ledger・system line を変えない。
+`judgeRelayCreation` は書かず・ログも出さない（その JSDoc の約束）。`findRequestParent` も warn を出さず、失敗は `error` に返すだけ（B の tool の解決が失敗しても claude に倒さず `error`。依頼元の側の既存の warn の回数は変わらない）。2 つの判定（`current` と `withRequestParent`）は同じ `openBetween`・`replyRounds`・tool を使い、違うのは親だけ。ログの失敗は握りつぶし、relay の作成・応答・ledger・system line を変えない。
 
 欄（設計 §4.3）:
 
@@ -93,9 +94,9 @@ computeParentHops(db, B) = max(findParentRelayHops(db, B), findRequestParent(db,
 | `withRequestParent` | 同じ入力で親だけ `computeParentHops` の値に替えた判定 `{ code, hops, reason }` |
 | `parentRelayId` | 受け手の側が読んだ親 |
 | `requesterSide` | 依頼元の側の値（`findParentRelayHops`） |
-| `candidateCount` | 受け手の側が見た候補の数 |
+| `candidateCount` | 受け手の側が見た候補（bound）の数。設定の段の失敗では 1（合成の行） |
 | `results` | 候補ごとの `state`・`reason`・`sendState`・`bindMode`・`hops`・`brokenBy` |
-| `error` | 読みが throw したときの文言（既に fail-open） |
+| `error` | 読みが throw したときの印 `<例外の名前>@<場所>`（`resolve`・`list`・`candidate:<relayId>`）。例外の文言は載せない（SQLite の文言は文と値を引用するため）。既に fail-open |
 | `enforced` | `false`（PR1 は判定に使っていないことを、読み手が推測しなくて済むように） |
 
 `withRequestParent.reason` は 4 種: `chain`（旗で外れる）・`depth`（`MAX_RELAY_HOPS`）・`rounds`（往復の上限。同じコードを共有する）・`null`（親に原因の無い拒否）。
@@ -104,11 +105,11 @@ computeParentHops(db, B) = max(findParentRelayHops(db, B), findRequestParent(db,
 
 `POST /api/relays` の任意の欄 `{ worktreeId, instanceId }`。ログにだけ使い、判定にも行にも使わない。形が違う・無い body は **今と同じ応答**（400 にしない。設計 I-API、Issue B4）。形の確認は route が `WORKTREE_ID_PATTERN` と `isValidInstanceId`（必須の端と同じ規則）で行い、合わない値は欄が無いのと同じに倒す。
 
-値は **CLI がすでに解決したもの**だけを使う（レビュー a P2-4・P2-5）。`--reply-to self` は「このコマンドが動いているセッション」を唯一名指しする指定で、`resolveRelayEndpoint` がそれを解決済み。`registerRelay` はその結果（`from` に付く印）から `openedBy` を作るだけで、環境変数も `whoami` も tmux も読み直さない — relay の作成に I/O を足さず、「私は誰か」の第 2 の権威を作らない。
+値は **CLI がすでに解決したもの**だけを使う（レビュー a P2-4・P2-5）。`--reply-to self` は「このコマンドが動いているセッション」を唯一名指しする指定で、`resolveRelayEndpoint` がそれを解決済み。`registerRelay` はその結果（`from` に付く CLI 内だけの印 `isSelf`。送らない）から `openedBy` を作るだけで、環境変数も `whoami` も tmux も読み直さない — relay の作成に I/O を足さず、「私は誰か」の第 2 の権威を作らない。
 
 self でない `--reply-to <worktree>@<instance>` は、そもそも **別のセッションの名前**なので `openedBy` を載せない（載せればコマンドが持っていない事実を主張することになる）。そのとき body は今と同じ。
 
-この形で残る穴: 明示の `--reply-to` で他人の `from` を名指しした場合、サーバーはそのセッションの履歴を読むので L6 の件数は `openedBy` からは数えられない。`--reply-to self` の relay はすべて `openedBy = from` になる。
+**今の作りでは `openedBy` は「`from` が self だった」の印**: CLI からの作成で `openedBy` が載るのは `--reply-to self` のときだけで、そのとき必ず `openedBy = from`。明示の `--reply-to` では載らない（null）。したがって L6（`from` が他人のセッション）の件数は `openedBy ≠ from` からは数えられず、「`openedBy` が null の作成」の中に含まれる（その全部が L6 ではない）。CLI 以外の呼び手が別の値を載せた場合だけ `openedBy ≠ from` になりうる。
 
 ## 6. 不変条件（PR1 で守る）
 
@@ -135,10 +136,10 @@ self でない `--reply-to <worktree>@<instance>` は、そもそも **別のセ
 - **L3** 判定不能（§2 の indeterminate）は親なし
 - **L4**（未確認）`respond`・Auto-Yes の応答が B の user 行として書かれるなら連鎖を切る
 - **L5** 依頼と同じ本文を人が打ち直した行は echo と区別できない
-- **L6** `--reply-to <worktree>@<instance>` で `from` を他人のセッションにすると、B の「答える途中」は見ない。観測の `openedBy ≠ from` がその件数の手がかり（判定には使わない。偽れる値なので補いにとどまる）
+- **L6** `--reply-to <worktree>@<instance>` で `from` を他人のセッションにすると、B の「答える途中」は見ない。今の CLI はその形で `openedBy` を載せないので、観測で見えるのは「`openedBy` が null の作成」の数まで（§5。`openedBy` は self の印で、`openedBy ≠ from` は CLI からは起きない。判定には使わない）
 
 ## 9. 試験
 
-- `tests/unit/lib/relay/relay-request-parent-4492.test.ts`: 表の試験（D1・D3・D4・D5・D6・D6b・D7・D7b・D8・D9・D10・D15・D16）、500/501、例外の注入、I8（観測あり・読みが throw・親なし・ログが throw の 4 通り）、`EXPLAIN QUERY PLAN` と 1 回の所要
+- `tests/unit/lib/relay/relay-request-parent-4492.test.ts`: 名前つきの行（D1・D3・D4・D5・D6・D6b・D7・D7b・D8・D9・D10・D15・D16）と、生成した 4 つの表（候補の状態・依頼の後の行の形・読む行の上限・読みの例外）。表は軸の直積で作り、行ごとに試験の中の参照の実装（設計 §2.1 を平データの上に書いたもの。製品も DB も呼ばない）と突き合わせる。各軸の各値が少なくとも 1 行で答えを変えること、注入した読みが実際に呼ばれたこと、製品の答えが全部同じでないことも断言する。I8（観測あり・親なし・各読みが throw・ログが throw）、`EXPLAIN QUERY PLAN` と 1 回の所要
 - `tests/integration/relay-request-parent-route-4492.test.ts`: 実の `POST /api/relays` で D1 の形、`openedBy` の 3 種（無い・正しい・形違い）で応答と行が同じ
 - `tests/unit/cli/commands/relays-opened-by-4492.test.ts`: `openedBy` が載る／載らないの条件と、出力・exit が変わらないこと

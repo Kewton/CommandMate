@@ -84,12 +84,18 @@ export interface RelayEndpointArg {
    * `POST /api/relays` judges rule 0 by for an ad-hoc instance. An older server ignores it.
    */
   cliToolId?: string;
+  /**
+   * Issue #4492: set by {@link resolveRelayEndpoint} on `--reply-to self` only — this
+   * end IS the session running the command, so it may be reported as `openedBy`.
+   * This CLI's own marker: never sent (every body names an endpoint field by field).
+   */
+  isSelf?: true;
 }
 
 /**
  * The `--reply-to` values that mean "the session running this command" — the ones
- * whose `from` this CLI resolved for itself, and so the only ones where
- * {@link RelayEndpointArg.cliToolId} may label `openedBy` (Issue #4492).
+ * whose `from` this CLI resolved for itself, and so the only ones marked
+ * {@link RelayEndpointArg.isSelf} (Issue #4492).
  */
 export function isSelfSelector(spec: string): boolean {
   return SELF_SELECTORS.has(spec.trim().toLowerCase());
@@ -128,7 +134,7 @@ export async function resolveRelayEndpoint(
     }
     // Issue #4492: the session this command IS, marked as such — the one case where
     // the relay's `from` is the command's own opener and may be reported as `openedBy`.
-    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId, cliToolId: identity.cliToolId };
+    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId, isSelf: true };
   }
 
   const at = spec.indexOf('@');
@@ -236,7 +242,7 @@ export const LEGACY_RELAY_NOTICE =
  *
  * Only `--reply-to self` names the session this command is running in, and that
  * case has already resolved it ({@link resolveRelayEndpoint}): the marker it puts
- * on `from` ({@link RelayEndpointArg.cliToolId}) is the only thing read here. No
+ * on `from` ({@link RelayEndpointArg.isSelf}) is the only thing read here. No
  * environment is consulted, no `whoami` is run, no request is made (review a
  * P2-4 / P2-5): a relay creation must not gain I/O, and a value read a second way
  * is a second authority over "who am I".
@@ -250,7 +256,7 @@ export const LEGACY_RELAY_NOTICE =
  * never an error.
  */
 function openedByOf(from: RelayEndpointArg): { worktreeId: string; instanceId: string } | undefined {
-  if (from.cliToolId === undefined) return undefined;
+  if (from.isSelf !== true) return undefined;
   return { worktreeId: from.worktreeId, instanceId: from.instanceId };
 }
 
@@ -282,8 +288,8 @@ export async function registerRelay(
     // byte for byte what it was.
     const openedBy = openedByOf(input.from);
     const response = await client.post<RelayCreateResponse>('/api/relays', {
-      // Named field by field rather than spreading `from`: `cliToolId` on it is this
-      // command's own marker for "self", not an endpoint field (Issue #4492).
+      // Named field by field rather than spreading `from`: `isSelf` on it is this
+      // command's own marker, not an endpoint field (Issue #4492).
       from: { worktreeId: input.from.worktreeId, instanceId: input.from.instanceId },
       to: input.to,
       allowRelayChain: input.allowRelayChain === true,

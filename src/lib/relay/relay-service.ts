@@ -34,6 +34,7 @@ import {
   getMessages,
   getMessagesAfterRowId,
   parseRelayRequestId,
+  RELAY_SYSTEM_REQUEST_ID_PREFIX,
   relayRequestId,
 } from '@/lib/db/chat-db';
 import { normalizeUserTurnContent } from '@/lib/history/user-turn-recorder';
@@ -42,6 +43,7 @@ import {
   isOpenRelayState,
   type RelayEndpoint,
   type RelayHoldAction,
+  type RelaySendState,
   type SessionRelay,
   type SessionRelaySummary,
 } from '@/lib/relay/types';
@@ -61,6 +63,7 @@ import {
   resolveRelayEndpointTool,
   resolveRelaySession,
 } from '@/lib/relay/relay-session-ref';
+import { resolveSessionTarget } from '@/lib/session/resolve-session-target';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { writeRelaySystemLine } from '@/lib/relay/relay-system-line';
 import { readUsageDeclaration } from '@/lib/tool-policy/declaration';
@@ -276,13 +279,12 @@ export const RELAY_PARENT_SCAN_LIMIT = 500;
 
 /** Why one candidate could not be answered (Issue #4492, design §2.2). */
 export type RequestParentIndeterminateReason =
-  /** The send never settled: `awaiting`, `input_started`, `failed`, `unknown`, or no bind. */
-  | 'awaiting'
-  | 'input_started'
-  | 'failed'
-  | 'unknown'
-  /** `bind_mode: 'legacy'` — nothing recorded where its input began. */
-  | 'legacy'
+  /**
+   * The relay's own `send_state` (design §2.1: `reason = R.send_state`): `awaiting`,
+   * `input_started`, `failed`, `unknown` — and `sent` for a send that settled
+   * without recording its input row, which is the same "nothing to start from".
+   */
+  | RelaySendState
   /** `input_message_id` names no active row (deleted, archived, or never written). */
   | 'input_row_missing'
   /** The scan hit {@link RELAY_PARENT_SCAN_LIMIT} with rows left over. */
@@ -308,7 +310,10 @@ export type RequestParentBrokenReason =
  */
 export interface RequestParentBrokenBy {
   messageType: string;
-  /** The `request_id` up to its first `:`, or null when it had none. */
+  /**
+   * The first {@link REQUEST_ID_PREFIX_MAX_CHARS} characters of the row's
+   * `request_id`, or null when it had none — a length, not "up to the first `:`".
+   */
   requestIdPrefix: string | null;
   /** `from` for `[from …]`, `task-notification` for `<task-notification>`, else `other`. */
   headKind: 'from' | 'task-notification' | 'other';
@@ -317,7 +322,7 @@ export interface RequestParentBrokenBy {
 /** One candidate relay, and what the scan found (Issue #4492). */
 export interface RequestParentCandidate {
   relayId: string;
-  /** The ledger's own state: `pending` or `prompt`. */
+  /** The ledger's own state: `pending` or `prompt` (`unknown` on the setup-error row). */
   relayState: string;
   /** What the scan found: answering, broken (with what broke it), or indeterminate (with why). */
   state: 'answering' | 'broken' | 'indeterminate';
@@ -336,18 +341,20 @@ export interface RequestParentObservation {
   /** The parent's `hops`, or null when nothing is being answered. */
   parentHops: number | null;
   parentRelayId: string | null;
-  /** Every candidate, in the order the ledger lists them. */
+  /**
+   * Every candidate — every open `bound` relay to the session — in the order the
+   * ledger lists them. A legacy relay is not a candidate (design §2.1) and is not
+   * listed. On a setup failure, one synthetic `indeterminate('error')` row.
+   */
   results: RequestParentCandidate[];
-  /** The first read's error, when one threw. */
+  /** The first read's error token (`<Name>@<where>`), when one threw. */
   error: string | null;
 }
 
-/** The tag in front of a row the receiving side's own relay delivered. */
-const RELAY_SYSTEM_PREFIX = 'relay-sys:';
-
 /**
  * How much of a row's `request_id` the observation keeps (Issue #4492, review a
- * P3-5). A namespace, not an id: enough to name the producer, never the key.
+ * P3-5): the first 32 characters. Enough to name the producer's namespace; a
+ * `relay:<uuid>` key keeps 26 of its id's 36 characters, never the whole key.
  */
 const REQUEST_ID_PREFIX_MAX_CHARS = 32;
 
@@ -384,12 +391,27 @@ function isSameSession(message: ChatMessage, sync: { instanceId: string; cliTool
 }
 
 /**
- * Whether `requestId` names a relay this session itself opened (its reply), or a
- * relay system line about one (its notice) — the rows #4420 established are B's
- * own work, not a request to B.
+ * The relay a `relay` row names: `relay:<id>` (a delivery) or
+ * `relay-sys:<id>:<kind>[:<scope>]` (a system line about it), else null.
+ */
+function relayIdOfRow(requestId: string): string | null {
+  const delivered = parseRelayRequestId(requestId);
+  if (delivered) return delivered;
+  if (!requestId.startsWith(RELAY_SYSTEM_REQUEST_ID_PREFIX)) return null;
+  const id = requestId.slice(RELAY_SYSTEM_REQUEST_ID_PREFIX.length).split(':')[0];
+  return id === '' ? null : id;
+}
+
+/**
+ * Whether a `relay` row is this session's own sub-work (design §2.1): the reply to,
+ * or a notice about, a relay this session itself opened (`rel.from = B`), or a
+ * notice with no key at all — the rows #4420 established are B's own work, not a
+ * request to B.
  *
- * A `relay` row with no key at all is a prompt notice (Issue #4082 writes those
- * keyed `relay-sys:`, but a delivery's own row may carry none), so it is B's too.
+ * A `relay-sys:` key is read for the relay it names, like a `relay:` key (Issue
+ * #4492, PM 11-29): a system line about somebody else's relay is not B's notice,
+ * and is cut like any other relay row. A key that names no relay the ledger holds,
+ * or that is neither shape, is not B's either.
  */
 function isOwnRelayRow(
   db: Database.Database,
@@ -397,11 +419,26 @@ function isOwnRelayRow(
   requestId: string | undefined
 ): boolean {
   if (!requestId) return true;
-  if (requestId.startsWith(RELAY_SYSTEM_PREFIX)) return true;
-  const relayId = parseRelayRequestId(requestId);
+  const relayId = relayIdOfRow(requestId);
   if (!relayId) return false;
   const relay = getRelayById(db, relayId);
   return relay !== null && isSameEndpoint(relay.from, from);
+}
+
+/**
+ * The tool the session's rows are written under, or a throw (Issue #4492, review
+ * a P2-1).
+ *
+ * The same authority {@link resolveRelaySession} asks (`resolveSessionTarget`),
+ * without its catch: that one answers `claude` when the roster cannot be read and
+ * warns, which is right for a display line and wrong here — a codex session read
+ * as claude has none of its rows counted, and the scan would report `answering`
+ * for a request it never looked past. Here a throw is a throw, and the caller
+ * reports it as `indeterminate('error')`. No warn: the requester-side lookup's own
+ * resolve already warns once for the same failure, and this lookup logs nothing.
+ */
+function readSessionToolStrict(db: Database.Database, from: RelayEndpoint): CLIToolType {
+  return resolveSessionTarget(db, from.worktreeId, { instanceId: from.instanceId }).cliToolId;
 }
 
 /**
@@ -427,25 +464,32 @@ function errorToken(error: unknown, where: string): string {
  *
  * A request arrives at B as an ORDINARY user row — `relay-delivery` writes a
  * `relay:<id>` row only for the *reply* it delivers back to A — so the
- * requester-side lookup, which reads `relay:<id>` keys, cannot see it. Measured
- * on production: a leader answering the PM's relay opened a relay to a worker
- * and it was recorded at `hops = 1`, outside both the chain rule and the depth
- * ceiling (the `cffc1564` row). This lookup starts from the other end: the bound
- * relays the ledger says are open TO `from`, each with the rowid of the input row
- * its send wrote, and asks whether anything the session itself did not write came
- * after it.
+ * requester-side lookup, which reads `relay:<id>` keys, cannot see it: a leader
+ * answering the PM's relay that opened a relay to a worker was recorded at
+ * `hops = 1`, outside both the chain rule and the depth ceiling (design §1.4).
+ * This lookup starts from the other end: the bound relays the ledger says are
+ * open TO `from`, each with the id of the input row its send wrote, and asks
+ * whether anything the session itself did not write came after it.
+ *
+ * ## The candidates
+ *
+ * Every open relay to `from` whose `bind_mode` is `bound` (design §2.1). A legacy
+ * relay recorded nothing about where its input began, so it is not a candidate and
+ * is not listed (PM 11-29). A bound one that is not `sent`, or is `sent` without an
+ * input row id, is `indeterminate` with its own `send_state` as the reason.
  *
  * ## The scan
  *
  * For each candidate that is `sent` with an `input_message_id`, read the rows of
  * the worktree after that request, oldest insertion first (rowid, never the
  * timestamp: a pulled transcript row and the row written after it can carry
- * their times either way round). A row that is not this session's, or is an
- * assistant row, or is archived, is skipped. Then:
+ * their times either way round). A row that is not this session's (instance and
+ * tool), or is an assistant row, or is archived, is skipped. Then:
  *
- *  - a `relay` row that is this session's own reply or notice (keyed
- *    `relay-sys:`, or naming a relay whose `from` is this session) becomes the
- *    new ANCHOR: it is B's own sub-work, and what follows it may be its echo;
+ *  - a `relay` row that is this session's own reply or notice (no key, or a
+ *    `relay:` / `relay-sys:` key naming a relay whose `from` is this session)
+ *    becomes the new ANCHOR: it is B's own sub-work, and what follows it may be
+ *    its echo. Any other `relay` row ends the scan (`other_relay`);
  *  - another open relay's request row ends the scan (`other_input`): a later
  *    request arrived, so this one was answered;
  *  - an echo of the anchor is skipped (the same rule as #2387 / #4420 I8,
@@ -459,46 +503,44 @@ function errorToken(error: unknown, where: string): string {
  *
  * ## How the answer is chosen
  *
- * Every candidate is evaluated. Among those still `answering`, one is chosen **in
- * the order the pseudocode states**, and this is the part a reader should not
- * have to guess at (Issue #4492, review a P2-2):
+ * Among the candidates still `answering`:
  *
  *  1. the one whose request row has the LARGEST rowid — the latest request is the
  *     one being answered;
- *  2. where two candidates point at the same request row — or at two requests
- *     carrying the same body, which is the same tie the design names — the larger
+ *  2. where two candidates point at the SAME request row (one row bound by two
+ *     relays: the design's "the same body, not told apart", read as the one tie a
+ *     rowid order can have — two different rows never share a rowid), the larger
  *     `hops`;
  *  3. where they are still equal, the earlier one in the ledger's own order
- *     (oldest first), so the answer never depends on Map iteration order.
+ *     (oldest first).
  *
  * ## Failing open
  *
- * Anything unanswerable is no parent (I4): a send that has not settled
- * (`awaiting`, `input_started`, `failed`, `unknown`), a legacy relay, a request
+ * Anything unanswerable is no parent (I4): a send that has not settled, a request
  * row that is gone or archived, a scan over its cap, and any throw. The relay is
- * still opened; this lookup must never be the reason an ordinary first
- * delegation is refused.
+ * still opened; this lookup must never be the reason an ordinary first delegation
+ * is refused.
  *
- * ## Two layers of catch, and why the inner one is the important one
+ * ## Two layers of catch
  *
- * The outer catch is for the SETUP reads (`listOpenRelaysTo`, the binding reads
- * that collect `openInputIds`): if the ledger cannot be listed at all, nothing
- * can be said about any candidate, and the answer is
+ * The SETUP reads — the session's tool ({@link readSessionToolStrict}),
+ * `listOpenRelaysTo`, the binding reads that collect `openInputIds` — fail the
+ * whole answer: nothing can be said about any candidate, and the answer is
  * `{ parentHops: null, results: [indeterminate('error')] }` — one synthetic row,
- * not an empty list that would read as "no candidates".
+ * not an empty list that would read as "no candidates" — with `error`
+ * `<Name>@resolve` or `<Name>@list`.
  *
- * Everything after that is inside a per-candidate try (review a P2-2): the
+ * Everything after that is inside a per-candidate try: the binding read, the
  * request row's read, the range read, AND the scan itself — including
  * `isOwnRelayRow`, which reads the ledger a second time. One candidate's read
- * failing must not lose the others' answers, and it must not leave a half-scanned
- * candidate at `answering` (which `parentHops` would then report as a parent).
+ * failing leaves that candidate `indeterminate('error')` (`error`
+ * `<Name>@candidate:<relayId>`, the first one), never half-answered, and the
+ * others' answers stand.
  *
  * ## No logging here
  *
  * This function writes nothing and logs nothing (review a P2-1): `error` is
- * returned, and `openRelay`'s one `relay-request-parent` line carries it. A
- * second warn from this layer would both duplicate that line and break the
- * promise that `judgeRelayCreation` has no log of its own.
+ * returned, and `openRelay`'s one `relay-request-parent` line carries it.
  *
  * **Observation only in PR1** (I8): nothing here is passed to
  * `decideRelayCreation`, and no row is written from it.
@@ -510,19 +552,16 @@ export function findRequestParent(
   const results: RequestParentCandidate[] = [];
   let error: string | null = null;
 
-  let resolved: ReturnType<typeof resolveRelaySession>;
+  let cliToolId: CLIToolType;
   let candidates: SessionRelay[];
   let openInputIds: Set<string>;
+  let stage: 'resolve' | 'list' = 'resolve';
   try {
-    resolved = resolveRelaySession(db, from);
-    // Every open relay TO this session is reported on, legacy ones included: the
-    // log's reader wants to know which candidates exist and why each was passed
-    // over, and folding "legacy" into "no candidates" would hide the fact that the
-    // receiving side could not read anything at all.
-    candidates = listOpenRelaysTo(db, from);
+    cliToolId = readSessionToolStrict(db, from);
+    stage = 'list';
+    candidates = listOpenRelaysTo(db, from).filter((relay) => relay.bindMode === 'bound');
     openInputIds = new Set<string>();
     for (const relay of candidates) {
-      if (relay.bindMode !== 'bound') continue;
       const binding = getRelayBinding(db, relay.id);
       if (binding?.inputMessageId) openInputIds.add(binding.inputMessageId);
     }
@@ -542,10 +581,10 @@ export function findRequestParent(
           requestRowId: null,
         },
       ],
-      error: errorToken(setupError, 'list'),
+      error: errorToken(setupError, stage),
     };
   }
-  const session = { instanceId: from.instanceId, cliToolId: resolved.cliToolId };
+  const session = { instanceId: from.instanceId, cliToolId };
 
   for (const relay of candidates) {
     const base = {
@@ -555,21 +594,9 @@ export function findRequestParent(
       bindMode: relay.bindMode,
       hops: relay.hops,
     };
-    // A legacy row carries no send state at all; every bound one starts `awaiting`.
-    if (relay.bindMode !== 'bound') {
-      results.push({ ...base, state: 'indeterminate', reason: 'legacy', requestRowId: null });
-      continue;
-    }
     if (relay.sendState !== 'sent') {
-      results.push({
-        ...base,
-        state: 'indeterminate',
-        reason:
-          relay.sendState === 'failed' || relay.sendState === 'unknown' || relay.sendState === 'input_started'
-            ? relay.sendState
-            : 'awaiting',
-        requestRowId: null,
-      });
+      // Every bound row starts `awaiting`; a null here is that state, unwritten.
+      results.push({ ...base, state: 'indeterminate', reason: relay.sendState ?? 'awaiting', requestRowId: null });
       continue;
     }
 
@@ -577,7 +604,8 @@ export function findRequestParent(
     try {
       const inputMessageId = getRelayBinding(db, relay.id)?.inputMessageId ?? null;
       if (!inputMessageId) {
-        results.push({ ...base, state: 'indeterminate', reason: 'awaiting', requestRowId: null });
+        // Design §2.1: `reason = R.send_state` — `sent`, with nothing to start from.
+        results.push({ ...base, state: 'indeterminate', reason: 'sent', requestRowId: null });
         continue;
       }
       const requestRow = getActiveMessageWithRowId(db, inputMessageId);
@@ -646,15 +674,14 @@ export function findRequestParent(
   if (answering.length === 0) {
     return { parentHops: null, parentRelayId: null, results, error };
   }
-  // The pseudocode's order, made explicit: largest request rowid first, then the
-  // larger hops for readings of the same request, then the ledger's own order.
+  // Largest request rowid first, then the larger hops for two relays bound to the
+  // same row, then the ledger's own order (`best` stays on a full tie).
   let best = answering[0];
   for (const candidate of answering.slice(1)) {
     const chosenRow = best.requestRowId ?? -1;
     const candidateRow = candidate.requestRowId ?? -1;
     if (candidateRow > chosenRow) best = candidate;
     else if (candidateRow === chosenRow && candidate.hops > best.hops) best = candidate;
-    // Equal on both: `best` stays, which is the earlier row in the ledger's order.
   }
   return { parentHops: best.hops, parentRelayId: best.relayId, results, error };
 }
@@ -891,12 +918,16 @@ export function judgeRelayCreation(
   // it always was. The receiving side is read BESIDE it, and the judgment it would
   // give is computed but not returned as the verdict.
   const leading = findParentRelayHops(db, input.from);
+  // Read once and handed to both judgments (review a P3): the observation's
+  // judgment must differ from the verdict in the parent alone, and a second read
+  // would be a second input (and a throw outside the observation's own catch).
+  const openBetween = countOpenRelaysBetween(db, input.from, input.to);
   const verdict = decideRelayCreation({
     from: input.from,
     to: input.to,
     parentHops: leading,
     allowRelayChain: input.allowRelayChain === true,
-    openBetween: countOpenRelaysBetween(db, input.from, input.to),
+    openBetween,
     replyRounds: rounds.count,
     tools,
   });
@@ -906,7 +937,7 @@ export function judgeRelayCreation(
     to: input.to,
     parentHops: computation.parentHops,
     allowRelayChain: input.allowRelayChain === true,
-    openBetween: countOpenRelaysBetween(db, input.from, input.to),
+    openBetween,
     replyRounds: rounds.count,
     tools,
   });
