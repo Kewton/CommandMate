@@ -912,3 +912,47 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
     expect(calls).toEqual([]);
   });
 });
+
+/**
+ * Issue #4638 K1-I2 (k1-send-answer-readers.md §4-1, §9 Y5): the watch's automatic resend goes only
+ * from an answer that says nothing was typed (`not_sent` by the canon, `classifySendAnswer`). From an
+ * answer the canon reads as unknown it is never resent. Two ticks on a fake clock, the notice's
+ * answer from a fake server through the real `sendNotice`; counted by the POSTs to `/send`.
+ * Red before the fix: `sendAnswerOutcome` reads a 4xx with JSON and no `sendOutcome` as not_sent.
+ */
+describe('[#4638 K1-I2] the watch does not resend a notice from an unknown answer', () => {
+  const sendRoute = '/api/worktrees/mycodebranchdesk/send';
+  /** The POSTs over two ticks: each notify child is the real `sendNotice` against the fake server (one POST each). */
+  async function postsOverTwoTicks(answer: () => Response): Promise<number> {
+    let posts = 0;
+    const fetchFake = async (url: string, init: RequestInit) => {
+      if (url.endsWith('/instances/roles')) return new Response(JSON.stringify(ROLES_OK['/api/worktrees/mycodebranchdesk/instances/roles']), { status: 200 });
+      if (init.method === 'POST' && url.endsWith(sendRoute)) {
+        posts += 1;
+        return answer();
+      }
+      return new Response(JSON.stringify({ error: 'nf' }), { status: 404 });
+    };
+    const child = await sendNotice({ pm: PM, text: 'x' }, { fetch: fetchFake as never, env: {} });
+    expect(posts).toBe(1);
+    const w = world({ notify: ok(`${JSON.stringify(child)}\n`) });
+    const held = relay({ id: R2, deliveryHold: { state: 'uncertain', payloadId: 'p1', reason: 'timeout' } });
+    w.tick(AT - 15 * MIN, snapshot({ held: [held] }));
+    w.tick(AT, snapshot({ held: [held] }));
+    return notices(w).length;
+  }
+  const j = (status: number, body: unknown) => () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  it.each([
+    ['409 RELAY_BIND_CONFLICT without sendOutcome (canon N4 unknown)', j(409, { error: 'relay reserved', code: 'RELAY_BIND_CONFLICT' })],
+    ['400 JSON { error } only (canon U2 unknown)', j(400, { error: 'bad request' })],
+    ['409 JSON with an unknown code (canon U2 unknown)', j(409, { error: 'x', code: 'SOMETHING_ELSE' })],
+    ['500 sendOutcome unknown (canon U1 unknown)', j(500, { error: 'x', sendOutcome: 'unknown' })],
+  ])('%s: told once, not sent again on the next tick', async (_name, answer) => {
+    expect(await postsOverTwoTicks(answer)).toBe(1);
+  });
+
+  it('(positive control) 409 with sendOutcome not_sent (canon N1): nothing typed, sent again on the next tick', async () => {
+    expect(await postsOverTwoTicks(j(409, { error: 'gone', code: 'ROLE_CONDITION_UNMET', sendOutcome: 'not_sent' }))).toBe(2);
+  });
+});

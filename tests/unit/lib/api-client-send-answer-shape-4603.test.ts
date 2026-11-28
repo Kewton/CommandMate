@@ -29,8 +29,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, worktreeApi } from '@/lib/api-client';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
-import { classifySendAnswer, type SendAnswerRow, type SendFact } from '@/lib/send-outcome/classify-send-answer';
+import { classifySendAnswer, type SendFact } from '@/lib/send-outcome/classify-send-answer';
 import { getSendTimeoutMs } from '@/config/api-timeout-config';
+import { J, MSG, Q1_ROWS, enc, toWireResponse, wire, type Q1Row, type Wire } from './send-outcome/send-answer-rows';
 
 const JSON_TYPE = 'application/json; charset=utf-8';
 
@@ -175,33 +176,6 @@ describe('[#4603 r2 T6] the error the send throws on D2–D4 keeps the 2xx statu
 // r3 (#4603): compared by the shape of what the send gives, not by one bit of its reader.
 // ---------------------------------------------------------------------------
 
-const enc = new TextEncoder();
-const ROW_TS = '2026-11-27T00:00:00.000Z';
-const MSG = { id: 'm', role: 'user', content: 'x', timestamp: ROW_TS };
-
-interface Wire {
-  status: number;
-  contentType: string | null;
-  body: string;
-  redirectedToLogin?: boolean;
-}
-
-function wire(status: number, contentType: string | null, body: unknown, extra?: Partial<Wire>): Wire {
-  return { status, contentType, body: typeof body === 'string' ? body : JSON.stringify(body), ...extra };
-}
-
-/** The `Response` a stubbed `fetch` hands the send: no content-type → bytes (so none is implied). */
-function toWireResponse(answer: Wire): Response {
-  const headers = answer.contentType === null ? undefined : { 'content-type': answer.contentType };
-  const body = answer.body.length === 0 ? null : answer.contentType === null ? enc.encode(answer.body) : answer.body;
-  const response = new Response(body, { status: answer.status, headers });
-  if (answer.redirectedToLogin) {
-    Object.defineProperty(response, 'redirected', { value: true });
-    Object.defineProperty(response, 'url', { value: 'http://localhost/login?redirect=%2F' });
-  }
-  return response;
-}
-
 interface Shape {
   name: unknown;
   message: unknown;
@@ -226,77 +200,6 @@ async function screenRead(response: () => Response | Promise<Response>): Promise
     return { fact: isSendOutcomeUnknown(error) ? 'unknown' : 'not_sent', error };
   }
 }
-
-/** A row on which the two readers are meant to (D6) or known to (#4632) differ. */
-type Mark = { intended: string } | { todo: string };
-
-interface Q1Row {
-  name: string;
-  answer: Wire;
-  /** The CLI's reading (pinned, so a change on that side shows up here too). */
-  cli: SendFact;
-  cliRow: SendAnswerRow;
-  /** The screen's, only on a marked row (otherwise it is `cli`). */
-  screen?: 'sent' | 'unknown';
-  mark?: Mark;
-}
-
-const J = JSON_TYPE;
-
-const Q1_ROWS: Q1Row[] = [
-  // ChatMessage, by `sendOutcome`
-  { name: 'S1 ChatMessage', answer: wire(201, J, MSG), cli: 'sent', cliRow: 'S1' },
-  { name: "S1 ChatMessage, sendOutcome 'sent'", answer: wire(201, J, { ...MSG, sendOutcome: 'sent' }), cli: 'sent', cliRow: 'S1' },
-  { name: "S2 ChatMessage, sendOutcome 'unknown'", answer: wire(201, J, { ...MSG, sendOutcome: 'unknown' }), cli: 'sent', cliRow: 'S2' },
-  // #4632: the screen reads the same table now, so these four are filled (no longer todo).
-  {
-    name: "ChatMessage, sendOutcome 'not_sent'", answer: wire(201, J, { ...MSG, sendOutcome: 'not_sent' }),
-    cli: 'unknown', cliRow: 'S4',
-  },
-  {
-    name: 'ChatMessage, sendOutcome not one of the three', answer: wire(201, J, { ...MSG, sendOutcome: 'maybe' }),
-    cli: 'unknown', cliRow: 'S4',
-  },
-  // ChatMessage with an `ask`
-  { name: "ChatMessage + ask.sendState 'sent'", answer: wire(201, J, { ...MSG, ask: { sendState: 'sent' } }), cli: 'sent', cliRow: 'S1' },
-  {
-    name: "ChatMessage + ask.sendState 'not_sent'", answer: wire(201, J, { ...MSG, ask: { sendState: 'not_sent' } }),
-    cli: 'unknown', cliRow: 'S1',
-  },
-  {
-    name: "ChatMessage + ask.sendState 'send_unknown'", answer: wire(201, J, { ...MSG, ask: { sendState: 'send_unknown' } }),
-    cli: 'unknown', cliRow: 'S1',
-  },
-  // `ask` only
-  {
-    name: "S3 ask only, sendState 'sent'", answer: wire(201, J, { ask: { sendState: 'sent' } }),
-    cli: 'sent', cliRow: 'S3', screen: 'unknown',
-    mark: { intended: 'D6: the screen resolves on a ChatMessage only (human decision a); the screen never sends an ask' },
-  },
-  { name: "S3 ask only, sendState 'not_sent'", answer: wire(201, J, { ask: { sendState: 'not_sent' } }), cli: 'not_sent', cliRow: 'S3', screen: 'unknown',
-    mark: { intended: 'D6: the screen resolves on a ChatMessage only; unknown is the safer side of not_sent' } },
-  // Not a ChatMessage (S4): not JSON, empty, does not parse, another shape
-  { name: 'D2 HTML 200', answer: wire(200, 'text/html; charset=utf-8', '<html>proxy</html>'), cli: 'unknown', cliRow: 'S4' },
-  { name: 'D2 text/plain 201', answer: wire(201, 'text/plain', 'created'), cli: 'unknown', cliRow: 'S4' },
-  { name: 'D2 a ChatMessage served as text/plain', answer: wire(201, 'text/plain', MSG), cli: 'unknown', cliRow: 'S4' },
-  { name: 'D3 empty application/json', answer: wire(201, J, ''), cli: 'unknown', cliRow: 'S4' },
-  { name: 'D3 application/json that does not parse', answer: wire(201, J, '{"id":'), cli: 'unknown', cliRow: 'S4' },
-  { name: 'D4 {}', answer: wire(201, J, {}), cli: 'unknown', cliRow: 'S4' },
-  { name: '{ id } only', answer: wire(201, J, { id: 'm' }), cli: 'unknown', cliRow: 'S4' },
-  { name: "role 'assistant'", answer: wire(201, J, { ...MSG, role: 'assistant' }), cli: 'unknown', cliRow: 'S4' },
-  { name: "id ''", answer: wire(201, J, { ...MSG, id: '' }), cli: 'unknown', cliRow: 'S4' },
-  { name: 'an array of ChatMessages', answer: wire(201, J, [MSG]), cli: 'unknown', cliRow: 'S4' },
-  { name: 'null', answer: wire(201, J, null), cli: 'unknown', cliRow: 'S4' },
-  { name: '204 with no body', answer: wire(204, null, ''), cli: 'unknown', cliRow: 'S4' },
-  // The CLI's media-type rule (`isJsonType`), each with a ChatMessage body
-  { name: 'CT none', answer: wire(201, null, MSG), cli: 'unknown', cliRow: 'S4' },
-  { name: 'CT text/plain; profile="application/json"', answer: wire(201, 'text/plain; profile="application/json"', MSG), cli: 'unknown', cliRow: 'S4' },
-  { name: 'CT application/json-seq', answer: wire(201, 'application/json-seq', MSG), cli: 'unknown', cliRow: 'S4' },
-  { name: 'CT application/jsonx', answer: wire(201, 'application/jsonx', MSG), cli: 'unknown', cliRow: 'S4' },
-  { name: 'CT application/problem+json', answer: wire(201, 'application/problem+json', MSG), cli: 'sent', cliRow: 'S1' },
-  { name: 'CT APPLICATION/JSON', answer: wire(201, 'APPLICATION/JSON', MSG), cli: 'sent', cliRow: 'S1' },
-  { name: 'CT " application/json ;charset=utf-8"', answer: wire(201, ' application/json ;charset=utf-8', MSG), cli: 'sent', cliRow: 'S1' },
-];
 
 function expectedScreen(row: Q1Row): 'sent' | 'unknown' {
   if (row.mark) return row.screen!;
