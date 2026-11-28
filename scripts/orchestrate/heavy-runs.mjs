@@ -52,6 +52,14 @@
  * The tools that start a heavy run inside (wait-verify, precheck, merge-pr, merge-train) wait with
  * {@link heavyWaiter}, given to their `main` only from their own `isMain` entry (I6): a `main` called
  * without it (a test) neither reads `ps` nor waits.
+ *
+ * CM_HEAVY_RUNS_NO_WAIT=1 (Issue #4544 PR-c) makes that wait a no-op, saying once on stderr that it
+ * skipped. It is read only by the real entries — `heavyWaiter()` and this file's own `isMain` `wait`
+ * — and only at exactly `1`; `waitForNoHeavy`, `main` and `count` never read it. It exists for a test
+ * that starts a tool as a child (a child is its own `isMain`, so it would otherwise wait on the
+ * machine's heavy runs, including fakes the test left in a temp directory) — a request, a person or
+ * a tool's own call must not set it. It is the test child's only: a person's or an agent's steps
+ * never name it.
  */
 
 import path from 'node:path';
@@ -279,14 +287,46 @@ function sleepReal(ms) {
 }
 
 /**
+ * The env that turns the real wait into a no-op (Issue #4544 PR-c): a test's child sets it.
+ * A constant of this module only: tests/helpers/orchestrate-tool-child.ts holds the same name, and
+ * L1 (a child that skips) plus the source match the tests read keep the two from drifting apart.
+ */
+const NO_WAIT_ENV = 'CM_HEAVY_RUNS_NO_WAIT';
+
+/**
+ * Whether the real entry must not wait: the one env is exactly `1`. Anything else — unset, `0`,
+ * `true`, empty — waits as before, so a mistake in the value fails toward waiting.
+ */
+function skipWaitRequested() {
+  return process.env[NO_WAIT_ENV] === '1';
+}
+
+/**
+ * The answer a skipped wait gives, after saying once that it skipped. Nothing is read: no `ps`, no
+ * sleep, and none of `waitForNoHeavy`'s `waiting …s for …` line.
+ *
+ * @param {string} label what the caller would have waited for
+ * @param {(line: string) => void} error where the one line goes (the caller's own sink)
+ */
+function skippedWait(label, error) {
+  error(`${label}: heavy-run wait skipped (${NO_WAIT_ENV}=1)`);
+  return { waitedMs: 0, reads: 0, unreadable: null };
+}
+
+/**
  * The wait a tool's `isMain` entry gives its `main` as `deps.waitHeavy` (I6): real `ps`, real sleep,
- * this process and its ancestors left out.
+ * this process and its ancestors left out. With {@link NO_WAIT_ENV} set to `1` it returns at once
+ * without reading anything (Issue #4544 PR-c), for the test children that would otherwise count the
+ * machine's own heavy runs.
  *
  * @param {{ label?: string, error?: (line: string) => void, precheckPeers?: boolean }} [options]
  * @returns {() => { waitedMs: number, reads: number, unreadable: string | null }}
  */
 export function heavyWaiter({ label = 'heavy-runs', error = (line) => console.error(line), precheckPeers = true } = {}) {
-  return () => waitForNoHeavy({ readPs: readPsReal, sleep: sleepReal, now: () => Date.now(), error, selfPid: process.pid, label, precheckPeers });
+  return () => {
+    if (skipWaitRequested()) return skippedWait(label, error);
+    return waitForNoHeavy({ readPs: readPsReal, sleep: sleepReal, now: () => Date.now(), error, selfPid: process.pid, label, precheckPeers });
+  };
 }
 
 const USAGE = 'usage: node scripts/orchestrate/heavy-runs.mjs <count|wait>';
@@ -300,7 +340,9 @@ const USAGE = 'usage: node scripts/orchestrate/heavy-runs.mjs <count|wait>';
  *   selfPid?: number | null,
  *   log?: (line: string) => void,
  *   error?: (line: string) => void,
- * }} [deps] the real ones only from the entry below; without `readPs` (and, for wait, `sleep`) nothing is read (exit 2)
+ *   skipWait?: boolean,
+ * }} [deps] the real ones only from the entry below; without `readPs` (and, for wait, `sleep`) nothing is read (exit 2).
+ *   `skipWait` is the entry's answer to {@link NO_WAIT_ENV}: `main` reads no env itself, it is told.
  * @returns {number} exit code: count 0 none / 1 some; wait 0; 2 usage or no reader / unreadable table
  */
 export function main(argv, deps = {}) {
@@ -326,6 +368,10 @@ export function main(argv, deps = {}) {
     for (const run of runs) log(formatRun(run));
     return runs.length === 0 ? 0 : 1;
   }
+  if (deps.skipWait) {
+    skippedWait('heavy-runs', error);
+    return 0;
+  }
   const waited = waitForNoHeavy({
     readPs: deps.readPs,
     sleep: deps.sleep,
@@ -338,5 +384,5 @@ export function main(argv, deps = {}) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exit(main(process.argv.slice(2), { readPs: readPsReal, sleep: sleepReal, now: () => Date.now(), selfPid: process.pid }));
+  process.exit(main(process.argv.slice(2), { readPs: readPsReal, sleep: sleepReal, now: () => Date.now(), selfPid: process.pid, skipWait: skipWaitRequested() }));
 }

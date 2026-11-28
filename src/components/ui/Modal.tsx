@@ -16,6 +16,7 @@ import { Z_INDEX } from '@/config/z-index';
 import { EXIT_ANIMATION_DURATION_MS } from '@/config/ui-feedback-config';
 import { useExitAnimation } from '@/hooks/useExitAnimation';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { useBodyScrollLock } from '@/hooks/useBodyScrollLock';
 import { cn } from '@/lib/utils/cn';
 import { isEscapeNoLayerClosed } from '@/lib/escape-key';
 
@@ -103,18 +104,10 @@ export function Modal({
     return () => document.removeEventListener('keydown', handleEscape);
   }, [isOpen, onClose, disableClose]);
 
-  // Prevent body scroll when modal is open
-  useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = 'unset';
-    }
-
-    return () => {
-      document.body.style.overflow = 'unset';
-    };
-  }, [isOpen]);
+  // Prevent body scroll when modal is open. [Issue #4424] Counted with the
+  // other owners of the body lock — a Modal mounted while closed leaves the
+  // body alone instead of unlocking it under an open modal.
+  useBodyScrollLock(isOpen);
 
   if (!shouldRender) return null;
 

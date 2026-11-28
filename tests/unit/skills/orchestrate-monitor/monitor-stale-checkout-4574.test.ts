@@ -38,6 +38,7 @@ import {
   REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
+import { toolChildEnv } from '@tests/helpers/orchestrate-tool-child';
 import * as waitVerify from '../../../../scripts/orchestrate/wait-verify.mjs';
 
 const ROOT = process.cwd();
@@ -183,7 +184,7 @@ function runTool(tool: Tool, gitDir: string | null, gitMode: 'real' | 'fail' = '
       encoding: 'utf8',
       timeout: HARD_TIMEOUT_MS,
       cwd: os.tmpdir(),
-      env: childEnv({ ...extra, PATH: `${recorder.bin}:${process.env.PATH ?? ''}` }),
+      env: toolChildEnv(childEnv({ ...extra, PATH: `${recorder.bin}:${process.env.PATH ?? ''}` })),
     });
   }
   assertSubprocessCompleted(proc, 'monitor-stale-checkout-4574.test.ts');
