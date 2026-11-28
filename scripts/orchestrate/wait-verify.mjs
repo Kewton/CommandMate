@@ -524,7 +524,30 @@ export function tryLogFile(logFile, attempt) {
  * no blanks: a reply marker and two blanks before `DONE:` is not a DONE here, as
  * it is not one for the monitor.
  */
-export const DONE_LINE_RE = /^DONE:[ \t]+#[0-9]+[ \t]+([0-9a-f]{7,40})[ \t]+verify[ \t]+exit[ \t]+[0-9]+[ \t]*$/;
+export const DONE_LINE_HEAD = 'DONE:';
+export const DONE_LINE_VERDICT = 'verify exit';
+export const DONE_LINE_RE = buildDoneLineRe(DONE_LINE_HEAD, DONE_LINE_VERDICT);
+
+/** The return line the goal asks for, with the `<sha>` / `<n>` placeholders: `DONE: #<issue> <sha> verify exit <n>`. */
+export function doneLineForm(issue) {
+  return `${DONE_LINE_HEAD} #${issue} <sha> ${DONE_LINE_VERDICT} <n>`;
+}
+
+/**
+ * The one builder of DONE_LINE_RE (#4653): `<head> #<N> <sha> <verdict> <n>`, the
+ * blank class `[ \t]` throughout (between the verdict's words too), as before and
+ * as the monitor. DONE_LINE_HEAD / DONE_LINE_VERDICT are also what the goal
+ * template's return line is filled from (contract.mjs), so the line a worker is
+ * asked to print and the shape the readers accept have one source — the goal used
+ * to spell the line out itself (#4574 drifted the two). The words are not changed:
+ * monitor-lib.sh `ML_DONE_LINE_RE`, the replies already recorded and the docs read
+ * them as they are.
+ */
+function buildDoneLineRe(head, verdict) {
+  const blank = '[ \\t]';
+  const words = (text) => text.split(' ').map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join(`${blank}+`);
+  return new RegExp(`^${words(head)}${blank}+#[0-9]+${blank}+([0-9a-f]{7,40})${blank}+${words(verdict)}${blank}+[0-9]+${blank}*$`);
+}
 
 /**
  * The shape-outside ending, `IMPL_COMPLETED[ head=<hex>]`, after
