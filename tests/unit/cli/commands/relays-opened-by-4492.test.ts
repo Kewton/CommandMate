@@ -233,6 +233,34 @@ describe('the relay creation carries who opened it, when it can be read (I-CLI, 
     expect(relayCall(calls)?.body).not.toHaveProperty('openedBy');
   });
 
+  it('an identity that exists only in the tmux session name is left out, and costs no extra request', async () => {
+    // The deliberate gap: the field is read from the launch-line environment only,
+    // so a claude session (which carries none) is not read from tmux. The relay
+    // creation makes no `/api/worktrees` call of its own.
+    process.env.TMUX = '/tmp/tmux-0/default,1,0';
+    const calls = mockRoutes();
+
+    await runSend(['wt-b', 'do the thing', '--reply-to', 'wt-a@claude']);
+
+    expect(relayCall(calls)?.body).not.toHaveProperty('openedBy');
+    expect(calls.some((call) => call.url.includes('/api/worktrees?'))).toBe(false);
+  });
+
+  it('the launch-line correlation variables count, as whoami reads them', async () => {
+    // The `CM_AGENT_*` spelling the server puts on an agent's launch line.
+    process.env.CM_AGENT_WORKTREE_ID = ME;
+    process.env.CM_AGENT_INSTANCE_ID = 'codex-2';
+    process.env.CM_AGENT_TOOL = 'codex';
+    const calls = mockRoutes();
+
+    await runSend(['wt-b', 'do the thing', '--reply-to', 'wt-a@claude']);
+
+    expect((relayCall(calls)?.body as Record<string, unknown>).openedBy).toEqual({
+      worktreeId: ME,
+      instanceId: 'codex-2',
+    });
+  });
+
   it('the output and the exit code are the same with and without the field', async () => {
     process.env.CM_WORKTREE_ID = ME;
     process.env.CM_INSTANCE_ID = MY_INSTANCE;

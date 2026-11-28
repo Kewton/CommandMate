@@ -284,7 +284,7 @@ function deliveredRow(
   return { relay, messageId: message.id };
 }
 
-type ResultRow = { relayId: string; state: string; reason: string | null; brokenBy: unknown };
+type ResultRow = { relayId: string; state: string; reason: string | null; brokenBy?: unknown };
 
 function stateOf(results: ResultRow[], relayId: string) {
   const found = results.find((candidate) => candidate.relayId === relayId);
@@ -512,20 +512,16 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
 
     expect(found.parentRelayId).toBe(earlier.id);
     expect(found.parentHops).toBe(2);
-    expect(stateOf(found.results, later.id)).toEqual({ state: 'answering', reason: null });
+    // The first one's "later row" is the second request: it was answered.
+    expect(stateOf(found.results, later.id)).toEqual({ state: 'broken', reason: 'other_input' });
+    expect(stateOf(found.results, earlier.id)).toEqual({ state: 'answering', reason: null });
 
-    // Same body on both: the pair cannot be told apart, so the larger hops answers.
+    // Two relays pointing at the SAME request row (a re-send bound twice): the
+    // requests cannot be told apart at all, so the larger hops answers.
     resetData();
-    const sameA = boundRelay(A, B, {
-      hops: 1,
-      inputMessageId: requestRow({ content: 'identical' }),
-      now: NOW - 5_000,
-    });
-    const sameB = boundRelay(A, B, {
-      hops: 3,
-      inputMessageId: requestRow({ content: 'identical' }),
-      now: NOW - 4_000,
-    });
+    const sharedRequest = requestRow({ content: 'identical' });
+    const sameA = boundRelay(A, B, { hops: 1, inputMessageId: sharedRequest, now: NOW - 5_000 });
+    const sameB = boundRelay(A, B, { hops: 3, inputMessageId: sharedRequest, now: NOW - 4_000 });
 
     const tied = findRequestParent(db, B);
 
@@ -535,6 +531,8 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
   });
 
   it('D7: time does not order the rows — a later timestamp on an earlier rowid does not win', () => {
+    // The first request's row carries a LATER timestamp than the second's, but an
+    // earlier rowid. Insertion order is the order; the timestamps say the opposite.
     const first = boundRelay(A, B, {
       hops: 1,
       inputMessageId: requestRow({ content: 'older rowid', at: NOW + 50_000 }),
@@ -550,7 +548,8 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
 
     expect(found.parentRelayId).toBe(second.id);
     expect(found.parentHops).toBe(2);
-    expect(stateOf(found.results, first.id)).toEqual({ state: 'answering', reason: null });
+    // The older rowid was answered by the newer request, as an insertion order says.
+    expect(stateOf(found.results, first.id)).toEqual({ state: 'broken', reason: 'other_input' });
   });
 
   it('D7b: a later request\'s own input row is evidence, not an echo of this one', () => {
@@ -593,7 +592,7 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
     // newest user row: that is the requester's parent.
     const request = requestRow();
     const receiverSide = boundRelay(A, B, { hops: 1, inputMessageId: request, now: NOW - 5_000 });
-    deliveredRow(C, 3, { at: NOW - 100 });
+    deliveredRow(C, 3, { at: NOW + 100 });
 
     const both = computeParentHops(db, B);
     expect(both.requesterSide).toBe(3);
@@ -712,7 +711,7 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
 
     const plan = db
       .prepare(`EXPLAIN QUERY PLAN ${RELAY_PARENT_RANGE_SQL}`)
-      .all(B.worktreeId, 0, 501) as Array<{ detail: string }>;
+      .all({ worktreeId: B.worktreeId, afterRowId: 0, limit: 501 }) as Array<{ detail: string }>;
     const detail = plan.map((row) => row.detail).join('\n');
 
     expect(detail).toContain('idx_chat_messages_worktree');
@@ -835,22 +834,36 @@ describe('the observation the creation carries (#4492 §4.3)', () => {
 });
 
 describe('I8: the observation changes no answer, no row and no line (#4492)', () => {
-  /** One scenario built three ways, compared byte for byte. */
+  /**
+   * One scenario built three ways, compared row for row.
+   *
+   * The relay ids and the system line's key are minted per run, so the snapshot
+   * replaces each UUID with `«relay»`: "the same ledger and the same transcript"
+   * is the claim, not "the same random ids".
+   */
   function runWith(
     mode: 'observing' | 'reads-throw' | 'no-parent',
-    allowed: boolean
+    refused: boolean
   ): { answer: unknown; data: string; systemLines: string[] } {
     resetData();
-    if (mode === 'no-parent') {
-      // The observation runs and names no parent: the relay is still awaiting its send.
-      requestRow();
-      boundRelay(A, B, { sendState: 'input_started' });
-    } else {
-      boundRelay(A, B, { hops: 1, inputMessageId: requestRow() });
+    if (mode !== 'no-parent') boundRelay(A, B, { hops: 1, inputMessageId: requestRow() });
+    if (refused) {
+      // A refusal the present rules give, so `current` is a refusal too: the
+      // round-trip ceiling (the flag does not lift it).
+      for (let index = 0; index < MAX_RELAY_ROUNDS; index += 1) {
+        const relay = createRelay(db, {
+          from: B,
+          to: C,
+          hops: 1,
+          expiresAt: NOW + DAY_MS,
+          now: NOW - RELAY_ROUNDS_WINDOW_MS / 2,
+        });
+        markRelayDelivered(db, relay.id, relayRequestId(relay.id), NOW - 1_000);
+      }
     }
     if (mode === 'reads-throw') inject.rangeReadThrows = true;
 
-    const result = openRelay(db, { from: B, to: C, allowRelayChain: allowed, now: NOW + 1_000 });
+    const result = openRelay(db, { from: B, to: C, now: NOW + 1_000 });
 
     const systemLines = (
       db
@@ -858,45 +871,57 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
           `SELECT content, request_id FROM chat_messages WHERE request_id LIKE 'relay-sys:%' ORDER BY content`
         )
         .all() as Array<{ content: string; request_id: string }>
-    ).map((row) => `${row.request_id}|${row.content}`);
+    ).map((row) => anonymize(`${row.request_id}|${row.content}`));
 
-    return { answer: answerOf(result), data: dataSnapshot(), systemLines };
+    return { answer: answerOf(result), data: anonymize(dataSnapshot()), systemLines };
   }
 
-  it('an allowed creation is the same three ways', () => {
+  /** Every minted id and expiry turned into one token, so runs are comparable. */
+  function anonymize(snapshot: string): string {
+    return snapshot
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '«id»')
+      .replace(/"expires_at":\d+/g, '"expires_at":«at»');
+  }
+
+  it('a refused creation is the same three ways, and writes nothing', () => {
     const observing = runWith('observing', true);
     const throwing = runWith('reads-throw', true);
     const control = runWith('no-parent', true);
 
-    expect(throwing.answer).toEqual(observing.answer);
-    expect(throwing.data).toBe(observing.data);
-    expect(throwing.systemLines).toEqual(observing.systemLines);
-    expect(throwing.systemLines).toHaveLength(1);
-    expect(control.answer).toEqual(observing.answer);
-    expect(control.data).toBe(observing.data);
-    expect(control.systemLines).toEqual(observing.systemLines);
-  });
-
-  it('a refused creation is the same three ways', () => {
-    const observing = runWith('observing', false);
-    const throwing = runWith('reads-throw', false);
-
-    expect(observing.answer).toMatchObject({ ok: false, code: 'RELAY_CHAIN_BLOCKED' });
+    expect(observing.answer).toMatchObject({ ok: false, code: 'RELAY_HOPS_EXCEEDED' });
     expect(throwing.answer).toEqual(observing.answer);
     expect(throwing.data).toBe(observing.data);
     expect(throwing.systemLines).toEqual([]);
+    expect(observing.systemLines).toEqual([]);
+    expect(control.answer).toEqual(observing.answer);
+  });
+
+  it('an allowed creation is the same three ways, and writes one system line', () => {
+    const observing = runWith('observing', false);
+    const throwing = runWith('reads-throw', false);
+    const control = runWith('no-parent', false);
+
+    expect(observing.answer).toMatchObject({ ok: true });
+    expect(throwing.answer).toEqual(observing.answer);
+    expect(throwing.data).toBe(observing.data);
+    expect(throwing.systemLines).toHaveLength(1);
+    expect(throwing.systemLines).toEqual(observing.systemLines);
+    expect(control.answer).toEqual(observing.answer);
+    expect(control.systemLines).toEqual(observing.systemLines);
+    // The control's own rows are the ones the observing run has, plus no request row.
+    expect(control.data).not.toBe(observing.data);
   });
 
   it('a line that cannot be logged changes nothing either', () => {
-    const quiet = runWith('observing', true);
+    const quiet = runWith('observing', false);
     resetData();
     boundRelay(A, B, { hops: 1, inputMessageId: requestRow() });
     inject.requestParentLogThrows = true;
 
-    const result = openRelay(db, { from: B, to: C, allowRelayChain: true, now: NOW + 1_000 });
+    const result = openRelay(db, { from: B, to: C, now: NOW + 1_000 });
 
     expect(answerOf(result)).toEqual(quiet.answer);
-    expect(dataSnapshot()).toBe(quiet.data);
+    expect(anonymize(dataSnapshot())).toBe(quiet.data);
   });
 });
 

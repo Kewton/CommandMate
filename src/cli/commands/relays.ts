@@ -212,6 +212,57 @@ export const LEGACY_RELAY_NOTICE =
   + 'the reply is taken from the first turn that ends after the relay was opened.';
 
 /**
+ * Issue #4492 PR1: the session that is opening the relay, when this process can
+ * tell — `whoami`'s reading of its own launch line, sent as `openedBy`.
+ *
+ * Why it exists at all: the server computes an observation of "is the opener
+ * answering a relayed request?", and its only source for that is the history of
+ * the session the request NAMES as `from`. With `--reply-to <worktree>@<instance>`
+ * the command can open a relay in another session's name, and then the server is
+ * reading the wrong history. `openedBy` lets its log say so (design §4.3, L6).
+ *
+ * ## The environment only, with `TMUX` withheld
+ *
+ * `resolveSessionIdentity` asks tmux before it reads anything else, and its tmux
+ * branch reads `/api/worktrees` and guesses a `-<n>` suffix from what that list
+ * contains. Both are wrong here:
+ *
+ *  - a relay creation would gain a subprocess and a request — `send --reply-to`
+ *    opens one on its hot path, and `ask` may open several;
+ *  - the answer would depend on the tmux session the command happens to be in
+ *    rather than on the one CommandMate launched, so a test (or a person's own
+ *    tmux) would see a body the server never sees;
+ *  - an unreliable answer here is worse than none: this field decides nothing,
+ *    it only labels the observation, and a wrong label would misread the L6
+ *    count it exists for.
+ *
+ * What that leaves out, explicitly: an agent whose identity is only in the tmux
+ * session name (claude, which carries no launch-line environment) sends no
+ * `openedBy`. Its relays are opened as they always were, and the log says
+ * `openedBy: null`. That is the documented gap, not an oversight.
+ *
+ * Undefined when nothing establishes an identity — an ordinary shell, or the
+ * verification gates' `CM_WORKTREE_ID` alone, which names a worktree but no
+ * session. Then the body is exactly what it was, and an older server sees no change.
+ *
+ * Best effort by contract (I-CLI): a failure here must not stop a relay, so
+ * every error reads as "no identity". Not `--reply-to self`'s resolution — that
+ * one exits 2 when it cannot name a session, because the relay cannot be opened
+ * without it; this one is a note and is simply left out.
+ *
+ * @param client - API client, for the environment path's own use (see above: no tmux, no list)
+ */
+async function readOpenedBy(client: ApiClient): Promise<{ worktreeId: string; instanceId: string } | undefined> {
+  try {
+    const identity = await resolveSessionIdentity(client, { ...process.env, TMUX: undefined });
+    if (!identity) return undefined;
+    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Open a relay, printing the server's own refusal and exiting 2 on one.
  *
  * Exit 2 and not a bespoke code: every refusal is a decision the operator can
@@ -234,11 +285,15 @@ export async function registerRelay(
   input: RegisterRelayInput
 ): Promise<RegisteredRelay> {
   try {
+    // Issue #4492 PR1: who is opening it, for the server's observation log; absent
+    // when this process cannot say, and then the body is byte for byte what it was.
+    const openedBy = await readOpenedBy(client);
     const response = await client.post<RelayCreateResponse>('/api/relays', {
       from: input.from,
       to: input.to,
       allowRelayChain: input.allowRelayChain === true,
       bind: true,
+      ...(openedBy ? { openedBy } : {}),
     });
     const bound = (response.bindMode ?? response.relay.bindMode) === 'bound';
     if (!bound) console.error(LEGACY_RELAY_NOTICE);

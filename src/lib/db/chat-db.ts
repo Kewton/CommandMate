@@ -1096,6 +1096,124 @@ export function createModelChangeMessage(
 }
 
 // ===========================================================================
+// Rowid-ordered reads for the receiving-side parent lookup (Issue #4492)
+// ===========================================================================
+
+/**
+ * A chat row with the rowid SQLite assigned it.
+ *
+ * `rowid` is the insertion order of `chat_messages` — the one order the
+ * receiving-side parent lookup may use (Issue #4492, design §2.1). A timestamp
+ * is what the transcript reader copies off the agent's own file, and it can sit
+ * on either side of the row written after it: a send's user row is written after
+ * the body was typed, and a pulled transcript row carries the agent's time. So
+ * "the rows after this request" is `rowid > ?`, never `timestamp > ?`.
+ */
+export interface ChatMessageWithRowId {
+  rowid: number;
+  message: ChatMessage;
+}
+
+/** The columns every rowid read returns, with the rowid in front. */
+const ROWID_SELECT_COLS = `SELECT rowid AS rowid, id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived`;
+
+type ChatMessageRowWithRowId = ChatMessageRow & { rowid: number };
+
+function mapChatMessageWithRowId(row: ChatMessageRowWithRowId): ChatMessageWithRowId {
+  return { rowid: row.rowid, message: mapChatMessage(row) };
+}
+
+/**
+ * One active row by id, with its rowid (Issue #4492).
+ *
+ * `getMessageById` answers the row but not its place in the insertion order, and
+ * the receiving-side lookup needs both: the request a relay delivered is the
+ * rowid every "later" row is measured from. `ACTIVE_FILTER` applies — an
+ * archived request is out of the History the asker can see, and a lookup that
+ * still answered from it would read a conversation nobody has in front of them.
+ *
+ * @returns The row and its rowid, or null when there is no active row under `messageId`
+ */
+export function getActiveMessageWithRowId(
+  db: Database.Database,
+  messageId: string
+): ChatMessageWithRowId | null {
+  const stmt = db.prepare(`
+    ${ROWID_SELECT_COLS}
+    FROM chat_messages
+    WHERE id = ? ${ACTIVE_FILTER}
+  `);
+
+  const row = stmt.get(messageId) as ChatMessageRowWithRowId | undefined;
+  return row ? mapChatMessageWithRowId(row) : null;
+}
+
+/**
+ * The read behind the receiving-side scan (Issue #4492, design §2.1): every row
+ * of `worktreeId` inserted after `afterRowId`, oldest insertion first.
+ *
+ * Exported for the suite that pins its query plan to `idx_chat_messages_worktree`
+ * (that index puts the rowid behind `worktree_id`, so this is one index range);
+ * parameters `@worktreeId`, `@afterRowId`, `@limit`.
+ *
+ * ## Why the whole worktree and not the instance
+ *
+ * The scan needs to see the rows of the OTHER sessions sharing the worktree: a
+ * row that belongs to another instance is what proves the asker has moved on,
+ * and a query that dropped them could not tell "nobody typed" from "somebody
+ * else typed". Which of the rows belong to the session is decided in JavaScript,
+ * with the same `COALESCE` expression every other reader uses
+ * ({@link mapChatMessage}), so the two agree about what "this instance" means.
+ *
+ * ## Why the cap is on rows READ
+ *
+ * `limit` bounds the rows this returns, not the rows of the session: a busy
+ * worktree can insert thousands of another instance's rows in one turn. The
+ * caller asks for one more than its own cap
+ * ({@link RELAY_PARENT_SCAN_LIMIT}) so it can tell "exactly the cap" from
+ * "more than the cap" — a scan that stopped early cannot answer "answering",
+ * because the row that would have broken it may be the next one.
+ *
+ * No filter on `archived`, either: an archived row still occupies its place in
+ * the order, and skipping it here would silently change what "the rows after the
+ * request" means. The caller skips archived rows its own way.
+ *
+ * @param worktreeId - The worktree whose rows to read
+ * @param afterRowId - Return rows strictly after this rowid
+ * @param limit - Maximum rows to return
+ * @returns The rows, ascending by rowid
+ */
+export function getMessagesAfterRowId(
+  db: Database.Database,
+  worktreeId: string,
+  afterRowId: number,
+  limit: number
+): ChatMessageWithRowId[] {
+  const stmt = db.prepare(RELAY_PARENT_RANGE_SQL);
+  const rows = stmt.all({
+    worktreeId,
+    afterRowId,
+    limit,
+  }) as ChatMessageRowWithRowId[];
+  return rows.map(mapChatMessageWithRowId);
+}
+
+/**
+ * The one statement behind {@link getMessagesAfterRowId} (Issue #4492).
+ *
+ * `ORDER BY rowid` is not decoration: it is the order the answer is stated in,
+ * and it is what lets SQLite walk the index instead of sorting. Exported so the
+ * suite can pin the query plan.
+ */
+export const RELAY_PARENT_RANGE_SQL = `
+  ${ROWID_SELECT_COLS}
+  FROM chat_messages
+  WHERE worktree_id = @worktreeId AND rowid > @afterRowId
+  ORDER BY rowid
+  LIMIT @limit
+`;
+
+// ===========================================================================
 // Relay rows (Issue #2377)
 // ===========================================================================
 

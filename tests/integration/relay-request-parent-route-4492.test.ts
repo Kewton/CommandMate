@@ -226,11 +226,11 @@ describe('D1 through the route: the observation is logged, the answer is unchang
   it('a refused request still gets the one line, naming the current refusal', async () => {
     arrivingRequest(1);
 
-    const response = await postRelay({ from: B, to: C, allowRelayChain: true, ttlMs: 1 });
-
-    // `allowRelayChain` lifts the chain rule; the ledger still refuses a 1ms TTL?
-    // No: the TTL is clamped. So the second request of the same direction is the refusal.
-    expect(response.status).toBe(201);
+    // The first one is allowed; the second distinguishes the two readings: the
+    // present rules refuse it for the duplicate direction, and the reading with
+    // the receiving-side parent refuses it earlier, for the chain.
+    const first = await postRelay({ from: B, to: C });
+    expect(first.status).toBe(201);
     const again = await postRelay({ from: B, to: C });
     expect(again.status).toBe(409);
     const body = (await again.json()) as { code: string };
@@ -239,7 +239,7 @@ describe('D1 through the route: the observation is logged, the answer is unchang
     expect(lines).toHaveLength(2);
     expect(lines[1]).toMatchObject({
       current: { code: 'RELAY_DUPLICATE_PENDING', hops: null },
-      withRequestParent: { code: 'RELAY_DUPLICATE_PENDING', hops: null, reason: null },
+      withRequestParent: { code: 'RELAY_CHAIN_BLOCKED', hops: null, reason: 'chain' },
     });
   });
 });
@@ -258,18 +258,16 @@ describe('I-API: openedBy is optional, and a malformed one is not an error (#449
     const rows: string[] = [];
 
     // Each variant creates its own direction, so the duplicate rule does not answer for them.
-    const targets = [
-      { worktreeId: 'wt-c', instanceId: 'copilot' },
-      { worktreeId: 'wt-d', instanceId: 'copilot' },
-      { worktreeId: 'wt-e', instanceId: 'copilot' },
-      { worktreeId: 'wt-f', instanceId: 'copilot' },
-      { worktreeId: 'wt-g', instanceId: 'copilot' },
-    ];
+    // (wt-c is the `to` of the later rows; these five are directions of their own.)
+    const targets = ['wt-t1', 'wt-t2', 'wt-t3', 'wt-t4', 'wt-t5'].map((worktreeId) => ({
+      worktreeId,
+      instanceId: 'copilot',
+    }));
     for (const [index, openedBy] of variants.entries()) {
       const target = targets[index];
       db.prepare(
         `INSERT INTO worktrees (id, name, path, cli_tool_id, updated_at) VALUES (?, ?, ?, ?, ?)`
-      ).run(target.worktreeId, target.worktreeId, path.join(tmpDir, target.worktreeId), 'copilot', NOW);
+      ).run(target.worktreeId, target.worktreeId, path.join(tmpDir, `path-${target.worktreeId}`), 'copilot', NOW);
 
       const response = await postRelay({ from: B, to: target, ...(openedBy === undefined ? {} : { openedBy }) });
       const body = (await response.json()) as Record<string, unknown>;
