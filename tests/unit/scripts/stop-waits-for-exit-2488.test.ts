@@ -92,19 +92,17 @@ const SHUTDOWN_MS = 3000;
  * `selfExitMs` makes it exit on its own, with no signal at all, which is how a
  * predecessor that is already on its way out is staged for the start scripts.
  *
- * `holdFile` (Issue #4544) turns the window into events the test can wait on.
- * On SIGTERM the fixture prints `closed` once the listening socket is closed,
- * and prints `exiting` right before it exits. It still exits no sooner than
- * `shutdownMs` after the signal, and also not while `holdFile` exists, so a
- * test reads "listener gone, process alive" while it holds the file instead of
- * at a wall-clock instant a loaded machine can miss. Without `holdFile` the
- * fixture is exactly what it was.
+ * Issue #4544: on SIGTERM the fixture prints `closed` once the listening
+ * socket is closed, and `exiting` right before it exits — events a test can
+ * wait on instead of a wall-clock instant a loaded machine can miss. `holdFile`
+ * keeps it from exiting while the file exists (never sooner than `shutdownMs`
+ * after the signal), so a test reads "listener gone, process alive" while it
+ * holds the file. Held or not, both go through the same close-then-wait code
+ * below; without `holdFile` the wait is just `shutdownMs`, as it always was.
  */
 const SLOW_EXIT_JS = [
   "const net = require('net');",
   'const shutdownMs = Number(process.argv[2]);',
-  '// Issue #4544: a loaded machine handling the signal late. 0 unless the variable is set.',
-  'const termDelayMs = Number(process.env.CM_4544_SIGTERM_DELAY_MS || 0);',
   "const listening = process.argv[3] === 'listen';",
   'const selfExitMs = Number(process.argv[4] ?? 0);',
   'const holdFile = process.argv[5];',
@@ -116,23 +114,19 @@ const SLOW_EXIT_JS = [
   '} else {',
   "  process.stdout.write('ready\\n');",
   '}',
-  'function onTerm() {',
+  "process.on('SIGTERM', () => {",
   '  if (shutdownMs < 0) return;',
   '  // Exactly server.ts: the listening socket goes first, the process later.',
   '  if (server) server.close();',
-  '  if (!holdFile) {',
-  '    setTimeout(() => process.exit(0), shutdownMs);',
-  '    return;',
-  '  }',
   "  process.stdout.write('closed\\n');",
+  '  // The same wait held or not: a held fixture also waits for holdFile to go.',
   '  const exitWhenReleased = () => {',
-  '    if (fs.existsSync(holdFile)) return setTimeout(exitWhenReleased, 20);',
+  '    if (holdFile && fs.existsSync(holdFile)) return setTimeout(exitWhenReleased, 20);',
   "    process.stdout.write('exiting\\n');",
   '    process.exit(0);',
   '  };',
   '  setTimeout(exitWhenReleased, shutdownMs);',
-  '}',
-  "process.on('SIGTERM', () => (termDelayMs > 0 ? setTimeout(onTerm, termDelayMs) : onTerm()));",
+  '});',
   'if (selfExitMs > 0) setTimeout(() => process.exit(0), selfExitMs);',
   'setInterval(() => {}, 1 << 30);',
 ].join('\n');
@@ -305,17 +299,6 @@ function makeSandbox(): string {
   // `npm start` stands in for the real one: it just stays up.
   fs.mkdirSync(path.join(sandbox, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(sandbox, 'bin/npm'), NPM_STUB, { mode: 0o755 });
-  // Issue #4544: a loaded machine's slow lsof, in front of the real one. Off
-  // unless the variable is set (seconds, e.g. 1.5).
-  const lsofDelay = process.env.CM_4544_LSOF_DELAY_S;
-  const realLsof = spawnSync('sh', ['-c', 'command -v lsof'], { encoding: 'utf8' }).stdout.trim();
-  if (lsofDelay && /^\d+(\.\d+)?$/.test(lsofDelay) && realLsof) {
-    fs.writeFileSync(
-      path.join(sandbox, 'bin/lsof'),
-      ['#!/bin/sh', `sleep ${lsofDelay}`, `exec ${realLsof} "$@"`, ''].join('\n'),
-      { mode: 0o755 }
-    );
-  }
   return sandbox;
 }
 
@@ -451,6 +434,10 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
     // (two lsof runs and a sleep 2) finishing inside the fixture's 3 seconds —
     // on a loaded machine it did not, the fixture had exited, and the control
     // went red for the wrong reason. afterAll reaps it with the other orphans.
+    // The hold stands in for the real 3-second window (server.ts waiting on
+    // open connections): by construction `alive` is true here, so what this
+    // control tells apart is the mutant's "✓ Application stopped" while the
+    // process is alive, against the real stop.sh, which waits it out above.
     const server = await startHeldSlowListener();
     await startClient(server.port);
 
