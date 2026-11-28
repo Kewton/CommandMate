@@ -450,6 +450,30 @@ describe('I-API: openedBy is optional, and a malformed one is not an error (#449
 
     expect(bodies[1]).toEqual(bodies[0]);
     expect(bodies[2]).toEqual(bodies[0]);
+    // Review b P3: the refusal's body is the shape it always was — the code and the
+    // sentence, nothing of the observation (no parent, no openedBy).
+    expect(Object.keys(bodies[0] as Record<string, unknown>).sort()).toEqual(['code', 'error']);
+  });
+
+  it('an openedBy with one well-formed id and one malformed is absent, either way round (review b P2-4 / MG)', async () => {
+    arrivingRequest(1);
+    const variants: Array<{ label: string; openedBy: unknown; logged: string | null }> = [
+      { label: 'both well formed', openedBy: { worktreeId: 'wt-a', instanceId: 'claude' }, logged: 'wt-a/claude' },
+      { label: 'a malformed instance id', openedBy: { worktreeId: 'wt-a', instanceId: 'not an id!' }, logged: null },
+      { label: 'a malformed worktree id', openedBy: { worktreeId: '../etc', instanceId: 'claude' }, logged: null },
+    ];
+    const targets = ['wt-u1', 'wt-u2', 'wt-u3'];
+    for (const [index, variant] of variants.entries()) {
+      const target = { worktreeId: targets[index], instanceId: 'copilot' };
+      db.prepare(
+        `INSERT INTO worktrees (id, name, path, cli_tool_id, updated_at) VALUES (?, ?, ?, ?, ?)`
+      ).run(target.worktreeId, target.worktreeId, path.join(tmpDir, `path-${target.worktreeId}`), 'copilot', NOW);
+
+      const response = await postRelay({ from: B, to: target, openedBy: variant.openedBy });
+
+      expect(response.status, variant.label).toBe(201);
+    }
+    expect(requestParentLines().map((line) => line.openedBy)).toEqual(variants.map((variant) => variant.logged));
   });
 
   it('the ledger and the system line do not carry openedBy', async () => {

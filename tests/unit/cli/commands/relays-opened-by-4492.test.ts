@@ -304,7 +304,7 @@ describe('the relay creation carries who opened it, when this command resolved t
 
   it('a refused relay keeps its exit code and its sentence, with the field on the body', async () => {
     asSelf();
-    mockRoutes([
+    const calls = mockRoutes([
       CAPABILITIES,
       resolveTarget('wt-b', 'codex', 'codex'),
       {
@@ -324,6 +324,11 @@ describe('the relay creation carries who opened it, when this command resolved t
 
     expect(code).toBe(ExitCode.CONFIG_ERROR);
     expect(said().stderr).toContain('arrived over a relay');
+    // Review b P3: the field really was on the body the server refused.
+    expect((relayCall(calls)?.body as Record<string, unknown>).openedBy).toEqual({
+      worktreeId: ME,
+      instanceId: MY_INSTANCE,
+    });
   });
 
   it('--reply-to self with no identity at all is exit 2 before any relay request', async () => {
