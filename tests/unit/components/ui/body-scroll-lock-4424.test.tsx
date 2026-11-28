@@ -19,30 +19,31 @@
  *     いる持ち主」の数を数え、1 以上なら `'hidden'`、0 なら初めの値。フックの
  *     実装も数えも呼ばない。
  *
- * (b) StrictMode。effect が 2 回走っても数えは 1 つ分で、unmount で初めの値に
+ * (b) 同じ持ち主の開閉の繰り返し（S9）。開く→閉じるを 3 回、回ごとに初めの値を
+ *     `'scroll'`・`'auto'`・`''` と替え、毎回その回の初めの値に戻ることを見る。
+ *     覚えた値が「最初のロックの前の値」に固定されていないこと（毎回取り直す
+ *     こと）を見る。
+ *
+ * (c) 3 つ重ね。Modal・FullScreenModal・Modal の 3 つを開き、上から 1 つずつ
+ *     閉じる。最後の 1 つが去るまで `'hidden'` のまま。
+ *
+ * (d) StrictMode。effect が 2 回走っても数えは 1 つ分で、unmount で初めの値に
  *     戻る（数えを 2 回数えると、1 回の unmount では 0 に戻らない）。
  *
- * (c) 静的ガード。`src/` の下（フック自身を除く）に body の `overflow` を書く
+ * (e) 静的ガード。`src/` の下（フック自身を除く）に body の `overflow` を書く
  *     所が無い。陰性対照（代入を含む文字列は違反として見つける）を先に確かめる。
  *
- * (d) `FileViewer` は統一の画面のとき `isUnifiedEditable && isOpen` でフックを
- *     呼ぶ（統一の画面は Modal に代わる自前の全画面面なので、ロックも自前で
- *     取る）。
+ * (f) `FileViewer` の統一の画面が**振る舞いとして** 1 つの持ち主になること。
+ *     Modal を開いたまま統合画面を開き、**Modal を先に閉じて** `'hidden'` が
+ *     残ることを見る（統合画面がロックを取っていなければ、ここで外れる）。
  *
- * ## フックのモジュールを import しない理由
+ * (g) `disableClose` の Modal も持ち主として数えること。
  *
- * 直す前の製品には `src/hooks/useBodyScrollLock.ts` が無い。import すると
- * vite が transform の時点でファイルごと落とし、「どの行が赤か」が見えなく
- * なる（この試験の赤は行の単位で読む）。だから挙動は製品の部品（Modal /
- * FullScreenModal）越しにだけ見て、数えは製品の振る舞いとして見る。
+ * ## 試験の間で数えを残さない
  *
- * ## 直す前の赤
- *
- * 表の全行（4 組 × 8 列 × 2 初期値 = 64）、StrictMode の 2 行、静的ガードの
- * 2 行（src の走査・FileViewer の読み）、FileViewer の統合画面の 1 行で、
- * 計 69。旧実装は閉じる時に「初めの値」ではなく文字列 `'unset'` を書くので、
- * 初期値 `''` の行も `'scroll'` の行も同じように外れる。陰性対照（静的ガード
- * が代入を見つけること）だけが直す前から緑で、これは道具の効き目を見る行。
+ * 数えはモジュールの状態なので、`afterEach` で `cleanup()` の後に
+ * `getBodyScrollLockOwnersForTest()` が 0 であることを断言する（body を書き
+ * 戻す前に）。1 つでも残れば次の試験の初めの値の断言が外れる。
  *
  * @vitest-environment jsdom
  */
@@ -55,6 +56,7 @@ import path from 'path';
 import { Modal } from '@/components/ui/Modal';
 import { FullScreenModal } from '@/components/common/FullScreenModal';
 import { FileViewer } from '@/components/worktree/FileViewer';
+import { getBodyScrollLockOwnersForTest } from '@/hooks/useBodyScrollLock';
 
 // ---------------------------------------------------------------------------
 // 持ち主の表 (a)
@@ -176,13 +178,26 @@ const rows = PAIRS.flatMap(([xKind, yKind]) =>
   )
 );
 
+/** `it.each` は名前を切るので、行そのものを名前として渡す（重複も許さない）。 */
+const tableRows: Array<readonly [string, (typeof rows)[number]]> = rows.map(
+  (row) => [row.label, row] as const
+);
+
 describe('body のスクロールのロックは開いている持ち主の数で決まる (Issue #4424)', () => {
   afterEach(() => {
     cleanup();
+    // 数えを残したまま次の試験へ行かない（body を書き戻す前に見る）。
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
     document.body.style.overflow = '';
   });
 
-  it.each(rows)('$label', ({ scenario, xKind, yKind, initialValue }) => {
+  it('表の行の名前はすべて一意（切り詰めて同じ名前にならない）', () => {
+    expect(new Set(rows.map((row) => row.label)).size).toBe(rows.length);
+    expect(rows.length).toBeGreaterThan(0);
+  });
+
+  it.each(tableRows)('%s', (_label, row) => {
+    const { scenario, xKind, yKind, initialValue } = row;
     document.body.style.overflow = initialValue;
 
     let x: Slot = { kind: xKind, open: false, mounted: true, ...scenario.initial.x };
@@ -210,12 +225,139 @@ describe('body のスクロールのロックは開いている持ち主の数�
 });
 
 // ---------------------------------------------------------------------------
-// StrictMode (b)
+// S9: 同じ持ち主の開閉を 3 回 (b)
+// ---------------------------------------------------------------------------
+
+const ROUND_INITIAL_VALUES = ['scroll', 'auto', ''] as const;
+
+describe('同じ持ち主の開閉を繰り返しても、毎回その回の初めの値に戻る (Issue #4424)', () => {
+  afterEach(() => {
+    cleanup();
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
+    document.body.style.overflow = '';
+  });
+
+  function Owner({ kind, open }: { kind: OwnerKind; open: boolean }) {
+    const content = <p>content</p>;
+    return kind === 'Modal' ? (
+      <Modal isOpen={open} onClose={noop} title="Reopen">
+        {content}
+      </Modal>
+    ) : (
+      <FullScreenModal isOpen={open} onClose={noop} title="Reopen">
+        {content}
+      </FullScreenModal>
+    );
+  }
+
+  it.each([['Modal'], ['FullScreenModal']] as const)(
+    'S9 %s を開く → 閉じる を 3 回（初めの値 scroll → auto → 空）',
+    (kind) => {
+      const view = render(<Owner kind={kind} open={false} />);
+
+      for (const initialValue of ROUND_INITIAL_VALUES) {
+        document.body.style.overflow = initialValue;
+        // どの回も「誰も開いていない」状態から始まる。
+        expect(document.body.style.overflow).toBe(initialValue);
+
+        view.rerender(<Owner kind={kind} open />);
+        expect(document.body.style.overflow).toBe('hidden');
+
+        view.rerender(<Owner kind={kind} open={false} />);
+        // 覚えた値が最初のロックの前の値に固定されていたら、ここで前の回の値になる。
+        expect(document.body.style.overflow).toBe(initialValue);
+      }
+
+      view.unmount();
+    }
+  );
+
+  it('S9 StrictMode: 開く → 閉じる を 3 回（初めの値 auto → 空 → scroll）', () => {
+    const view = render(
+      <React.StrictMode>
+        <Owner kind="Modal" open={false} />
+      </React.StrictMode>
+    );
+
+    for (const initialValue of ['auto', '', 'scroll'] as const) {
+      document.body.style.overflow = initialValue;
+
+      view.rerender(
+        <React.StrictMode>
+          <Owner kind="Modal" open />
+        </React.StrictMode>
+      );
+      expect(document.body.style.overflow).toBe('hidden');
+
+      view.rerender(
+        <React.StrictMode>
+          <Owner kind="Modal" open={false} />
+        </React.StrictMode>
+      );
+      expect(document.body.style.overflow).toBe(initialValue);
+    }
+
+    view.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3 つ重ね (c)
+// ---------------------------------------------------------------------------
+
+describe('3 つ重ねても、最後の 1 つが去るまでロックは残る (Issue #4424)', () => {
+  afterEach(() => {
+    cleanup();
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
+    document.body.style.overflow = '';
+  });
+
+  it('Modal・FullScreenModal・Modal を開き、上から 1 つずつ閉じる', () => {
+    document.body.style.overflow = 'scroll';
+
+    function Stack({ opened }: { opened: number }) {
+      return (
+        <>
+          <Modal isOpen={opened >= 1} onClose={noop} title="First">
+            <p>first</p>
+          </Modal>
+          <FullScreenModal isOpen={opened >= 2} onClose={noop} title="Second">
+            <p>second</p>
+          </FullScreenModal>
+          <Modal isOpen={opened >= 3} onClose={noop} title="Third">
+            <p>third</p>
+          </Modal>
+        </>
+      );
+    }
+
+    const view = render(<Stack opened={0} />);
+    expect(document.body.style.overflow).toBe('scroll');
+
+    view.rerender(<Stack opened={3} />);
+    expect(document.body.style.overflow).toBe('hidden');
+
+    view.rerender(<Stack opened={2} />);
+    expect(document.body.style.overflow).toBe('hidden');
+
+    view.rerender(<Stack opened={1} />);
+    expect(document.body.style.overflow).toBe('hidden');
+
+    view.rerender(<Stack opened={0} />);
+    expect(document.body.style.overflow).toBe('scroll');
+
+    view.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// StrictMode (d)
 // ---------------------------------------------------------------------------
 
 describe('StrictMode の下でも数えは 1 つ分 (Issue #4424)', () => {
   afterEach(() => {
     cleanup();
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
     document.body.style.overflow = '';
   });
 
@@ -231,6 +373,7 @@ describe('StrictMode の下でも数えは 1 つ分 (Issue #4424)', () => {
     );
 
     expect(document.body.style.overflow).toBe('hidden');
+    expect(getBodyScrollLockOwnersForTest()).toBe(1);
 
     view.unmount();
 
@@ -250,15 +393,52 @@ describe('StrictMode の下でも数えは 1 つ分 (Issue #4424)', () => {
     );
 
     expect(document.body.style.overflow).toBe('scroll');
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
   });
 });
 
 // ---------------------------------------------------------------------------
-// 静的ガード (c)
+// disableClose (g)
+// ---------------------------------------------------------------------------
+
+describe('disableClose の Modal も持ち主として数える (Issue #4424)', () => {
+  afterEach(() => {
+    cleanup();
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
+    document.body.style.overflow = '';
+  });
+
+  it('開いている間は hidden、閉じたら初めの値に戻る', () => {
+    document.body.style.overflow = 'auto';
+
+    function LocklessModal({ open }: { open: boolean }) {
+      return (
+        <Modal isOpen={open} onClose={noop} title="No close" disableClose>
+          <p>content</p>
+        </Modal>
+      );
+    }
+
+    const view = render(<LocklessModal open={false} />);
+    expect(document.body.style.overflow).toBe('auto');
+
+    view.rerender(<LocklessModal open />);
+    expect(document.body.style.overflow).toBe('hidden');
+
+    view.rerender(<LocklessModal open={false} />);
+    expect(document.body.style.overflow).toBe('auto');
+
+    view.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 静的ガード (e)
 // ---------------------------------------------------------------------------
 
 const SRC = path.join(process.cwd(), 'src');
 const HOOK_FILE = path.join(SRC, 'hooks', 'useBodyScrollLock.ts');
+const MODAL_FILE = path.join(SRC, 'components', 'ui', 'Modal.tsx');
 
 function sourceFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
@@ -275,14 +455,28 @@ function stripComments(source: string): string {
     .replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
 }
 
+/**
+ * body の `overflow`（とその軸）を書く形。
+ *
+ * 範囲の外（文字列の照合では拾えないので、ここでは見ない）:
+ * - 別名 `const s = document.body.style; s.overflow = …`
+ * - 分割代入 `const { overflow } = document.body.style; …`
+ */
 const OVERFLOW_WRITES = [
-  /\b(?:body|document\.body|document\.documentElement)\s*\.\s*style\s*\.\s*overflow\s*=(?!=)/,
-  /\.\s*setProperty\s*\(\s*['"`]overflow['"`]/,
-  /\.\s*removeProperty\s*\(\s*['"`]overflow['"`]/,
+  // body.style.overflow = / overflowX = / overflowY = / ||= / &&= / ??=
+  /\b(?:body|document\.body|document\.documentElement)\s*\.\s*style\s*\.\s*overflow(?:X|Y)?\s*(?:=(?!=)|\|\|=|&&=|\?\?=)/,
+  // body.style['overflow'] = / style["overflowY"] ||= など
+  /\.\s*style\s*\[\s*['"`]overflow(?:X|Y)?['"`]\s*\]\s*(?:=(?!=)|\|\|=|&&=|\?\?=)/,
+  /\.\s*setProperty\s*\(\s*['"`]overflow(?:X|Y)?['"`]/,
+  /\.\s*removeProperty\s*\(\s*['"`]overflow(?:X|Y)?['"`]/,
+  // style.cssText = '…'
+  /\.\s*cssText\s*(?:=(?!=)|\|\|=|&&=|\?\?=)/,
+  // Object.assign(document.body.style, { overflow: … })
+  /Object\s*\.\s*assign\s*\(\s*(?:document\s*\.\s*)?body\s*\.\s*style\b/,
 ];
 
 /** `source` で body の overflow を書いている行（1 始まり）。 */
-export function overflowWrites(source: string): number[] {
+function overflowWrites(source: string): number[] {
   const code = stripComments(source);
   return code
     .split('\n')
@@ -292,19 +486,41 @@ export function overflowWrites(source: string): number[] {
 }
 
 describe('body の overflow を書く所はフックの中だけ (Issue #4424)', () => {
-  it('(陰性対照) 代入・setProperty・removeProperty を見つけ、読むだけとコメントは見つけない', () => {
+  it('(陰性対照) 代入の各形を見つけ、読むだけとコメントは見つけない', () => {
+    // 見つける形
     expect(overflowWrites("document.body.style.overflow = 'hidden';")).toEqual([1]);
+    expect(overflowWrites("document.body.style.overflowX = 'hidden';")).toEqual([1]);
+    expect(overflowWrites("document.body.style.overflowY ??= 'hidden';")).toEqual([1]);
+    expect(overflowWrites("document.body.style.overflow ||= 'hidden';")).toEqual([1]);
+    expect(overflowWrites("document.body.style.overflow &&= 'hidden';")).toEqual([1]);
+    expect(overflowWrites("document.body.style['overflow'] = 'hidden';")).toEqual([1]);
+    expect(overflowWrites('document.body.style["overflowY"] = "hidden";')).toEqual([1]);
     expect(overflowWrites("document.body.style.setProperty('overflow', 'hidden');")).toEqual([1]);
     expect(overflowWrites("document.body.style.removeProperty('overflow');")).toEqual([1]);
+    expect(overflowWrites("document.body.style.cssText = 'overflow: hidden';")).toEqual([1]);
+    expect(
+      overflowWrites('Object.assign(document.body.style, { overflow: "hidden" });')
+    ).toEqual([1]);
+
+    // 見つけない形（読むだけ・比較・コメント）
     expect(overflowWrites('document.body.style.overflow')).toEqual([]);
     expect(overflowWrites('const saved = document.body.style.overflow;')).toEqual([]);
+    expect(overflowWrites("if (document.body.style.overflow === 'hidden') {}")).toEqual([]);
+    expect(overflowWrites("if (document.body.style.overflow !== 'hidden') {}")).toEqual([]);
+    expect(overflowWrites('const { overflowX } = style;')).toEqual([]);
+    expect(overflowWrites("if (getComputedStyle(el).overflowX !== 'visible') continue;")).toEqual([]);
     expect(overflowWrites("// document.body.style.overflow = 'hidden';")).toEqual([]);
     expect(overflowWrites("/* document.body.style.overflow = 'hidden'; */")).toEqual([]);
-    expect(overflowWrites("if (document.body.style.overflow === 'hidden') {}")).toEqual([]);
   });
 
   it('src の下（フック自身を除く）に body の overflow を書く所が無い', () => {
-    const offenders = sourceFiles(SRC)
+    const files = sourceFiles(SRC);
+
+    // 走査が空でないこと（パスや読み取りが壊れたら「違反 0」で緑になる）。
+    expect(files).toContain(MODAL_FILE);
+    expect(files).toContain(HOOK_FILE);
+
+    const offenders = files
       .filter((file) => file !== HOOK_FILE)
       .flatMap((file) =>
         overflowWrites(readFileSync(file, 'utf8')).map(
@@ -316,23 +532,25 @@ describe('body の overflow を書く所はフックの中だけ (Issue #4424)',
   });
 
   it('FileViewer は統一の画面のとき、フックに isUnifiedEditable && isOpen を渡す', () => {
-    const source = readFileSync(
-      path.join(SRC, 'components', 'worktree', 'FileViewer.tsx'),
-      'utf8'
+    const source = stripComments(
+      readFileSync(path.join(SRC, 'components', 'worktree', 'FileViewer.tsx'), 'utf8')
     );
 
-    expect(source).toContain('useBodyScrollLock(isUnifiedEditable && isOpen)');
+    expect(source).toMatch(
+      /useBodyScrollLock\s*\(\s*isUnifiedEditable\s*&&\s*isOpen\s*\)/
+    );
   });
 });
 
 // ---------------------------------------------------------------------------
-// FileViewer の統合画面 (d) — 既存の全画面面が Modal のロックを引き取る形
+// FileViewer の統合画面 (f) — 振る舞いとして 1 つの持ち主になる
 // ---------------------------------------------------------------------------
 
 describe('FileViewer の統合画面も 1 つの持ち主として数える (Issue #4424)', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    expect(getBodyScrollLockOwnersForTest()).toBe(0);
     document.body.style.overflow = '';
   });
 
@@ -349,14 +567,14 @@ describe('FileViewer の統合画面も 1 つの持ち主として数える (Iss
     vi.stubGlobal('fetch', fetchMock);
   }
 
-  it('Modal を開いたまま統合画面を開いて閉じても、Modal のロックは残る', async () => {
+  it('Modal を先に閉じても、統合画面が開いている間は hidden のまま', async () => {
     stubMarkdownFile();
     document.body.style.overflow = 'scroll';
 
-    function Host({ fileOpen }: { fileOpen: boolean }) {
+    function Host({ modalOpen, fileOpen }: { modalOpen: boolean; fileOpen: boolean }) {
       return (
         <>
-          <Modal isOpen onClose={noop} title="Outer">
+          <Modal isOpen={modalOpen} onClose={noop} title="Outer">
             <p>outer</p>
           </Modal>
           <FileViewer
@@ -369,20 +587,21 @@ describe('FileViewer の統合画面も 1 つの持ち主として数える (Iss
       );
     }
 
-    const view = render(<Host fileOpen={false} />);
+    // Modal を開く → 統合画面を開く → Modal を閉じる（ここで hidden）→ 統合画面を閉じる。
+    const view = render(<Host modalOpen fileOpen={false} />);
     expect(document.body.style.overflow).toBe('hidden');
 
-    view.rerender(<Host fileOpen />);
+    view.rerender(<Host modalOpen fileOpen />);
     await screen.findByTestId('markdown-file-screen');
+
+    view.rerender(<Host modalOpen={false} fileOpen />);
+    // 統合画面がロックを取っていなければ、Modal の closed で 'scroll' に戻る。
     expect(document.body.style.overflow).toBe('hidden');
 
-    view.rerender(<Host fileOpen={false} />);
+    view.rerender(<Host modalOpen={false} fileOpen={false} />);
     await waitFor(() => expect(screen.queryByTestId('markdown-file-screen')).toBeNull());
-
-    // Modal は開いたままなので、閉じたのは統合画面の 1 つ分だけ。
-    expect(document.body.style.overflow).toBe('hidden');
-
-    cleanup();
     expect(document.body.style.overflow).toBe('scroll');
+
+    view.unmount();
   });
 });

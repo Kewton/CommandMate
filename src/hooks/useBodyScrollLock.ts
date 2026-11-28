@@ -67,4 +67,7 @@ export function useBodyScrollLock(active: boolean): void {
   }, [active]);
 }
 
-export default useBodyScrollLock;
+/** The number of owners holding the lock. 試験のため（製品の呼び手は使わない）。 */
+export function getBodyScrollLockOwnersForTest(): number {
+  return owners;
+}
