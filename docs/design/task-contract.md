@@ -923,8 +923,12 @@ integration 側の `records a baseline from verify.gates: [env-clean] with both 
 送り手が返しの後に `wait --verify` を流し、goal はワーカーに重いコマンドを禁じる）は次の行になる:
 
 ```
-- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（あなたはこれらを実行しない）: npm run lint / npx tsc --noEmit
+- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（ゲートとしてはあなたは実行しない。自己確認はタスクの手順のコマンドだけ）: npm run lint / npx tsc --noEmit
 ```
+
+「実行しない」はゲートとしての走りに限る。列の `npm run lint`・`npx tsc --noEmit` は goal（`templates/goal.md` の 4、
+`contract.mjs` の `WORKER_SELF_CHECK_COMMANDS`）がワーカーに自己確認として使えと言うコマンドでもあり、限らずに
+「これらを実行しない」と書くと同じ本文の中で逆向きに食い違う（#4653 のレビュー）。
 
 コマンドの列はどちらも同じ `resolveGateCommands` から作るので、下の不変条件（前文と裁定が食い違わない）は
 `sender` でも保たれる。分けた理由は、1 通の送信の本文の中で前文が「成功すること」と言い、goal が

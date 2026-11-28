@@ -88,6 +88,18 @@ export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
   'npx vitest run tests/unit',
   'node scripts/run-related-unit-tests.mjs',
 ]);
+/**
+ * The commands goal.md step 4 tells a worker to use for its self-check (#4653) — the
+ * one source; filled into `{{SELF_CHECK_COMMANDS}}`. Several of them (lint,
+ * typecheck) are also gates the sender runs, which is why the product's sender row
+ * says 「ゲートとしてはあなたは実行しない」 and not a bare "do not run these"; the
+ * coherence test reads this list to check that.
+ */
+export const WORKER_SELF_CHECK_COMMANDS = Object.freeze([
+  'npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs',
+  'npm run lint',
+  'npx tsc --noEmit',
+]);
 /** 2-4-3: a refactor is judged by lint / typecheck locally; the full suite runs in the PR's CI. */
 export const REFACTOR_DEFAULT_GATES = ['lint', 'typecheck'];
 /**
@@ -880,6 +892,7 @@ export function renderGoal(config) {
     FRAGMENT_RULES: fragmentRules,
     CHANGELOG_SECTION: sectionLines.join('\n'),
     COMMIT_PREFIX: prefix,
+    SELF_CHECK_COMMANDS: WORKER_SELF_CHECK_COMMANDS.map((command) => `\`${command}\``).join('、'),
     FULL_SUITE_COMMAND: WORKER_FORBIDDEN_COMMANDS[0],
     ALSO_FORBIDDEN_COMMANDS: WORKER_FORBIDDEN_COMMANDS.slice(1)
       .map((command) => `\`${command}\``)

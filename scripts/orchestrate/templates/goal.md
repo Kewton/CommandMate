@@ -4,7 +4,7 @@
 #! `{{REFACTOR_RULES}}` には kind: refactor のときだけ refactor-rules.md（2-4-3 の整理の決まり）が入る。
 #! `{{FIXTURE_RULE}}` には scope が tests/fixtures/ の下に当たるときだけ fixture 走査テストの登録の文が入る（#4015）。
 #! `{{ROUTES}}` には設定に routes があるときだけ経路表と割込み表が入る（#3884）。無ければ行ごと消え、goal は変わらない。
-#! 4 の禁止のコマンド（`{{FULL_SUITE_COMMAND}}`・`{{ALSO_FORBIDDEN_COMMANDS}}`）は contract.mjs の WORKER_FORBIDDEN_COMMANDS、締めの行（`{{DONE_LINE}}`・`{{DONE_VERDICT}}`）は wait-verify.mjs の DONE_LINE_RE と同じ語から入る。ここに字で書かない（#4653）。
+#! 4 の自己確認のコマンド（`{{SELF_CHECK_COMMANDS}}`）は contract.mjs の WORKER_SELF_CHECK_COMMANDS、禁止のコマンド（`{{FULL_SUITE_COMMAND}}`・`{{ALSO_FORBIDDEN_COMMANDS}}`）は WORKER_FORBIDDEN_COMMANDS、締めの行（`{{DONE_LINE}}`・`{{DONE_VERDICT}}`）は wait-verify.mjs の DONE_LINE_RE と同じ語から入る。ここに字で書かない（#4653）。
 #! `{{ISSUE_BODY}}` には Issue 本文（事象 / 原因 / 確定仕様 / 受入基準）が入る。原因は file:line つきで書かれていること。
 {{ISSUE_URL}} を実装する（{{KIND_LABEL}}）。
 スラッシュコマンドは使わず、このメッセージの手順どおりに直接実装すること。
@@ -19,10 +19,10 @@
 2. 先に失敗するテストを書き、それから直す。陽性対照（直す前の実装で落ちる）と陰性対照（今までどおりの動きは変わらない）を置く。
    対照は実リポジトリのファイルを書き換えずに示す（`os.tmpdir()` 配下に `fs.mkdtempSync` で作り、`afterEach` で必ず削除する）。
 3. **対になる場所を自分で探す。** 同じ処理の写し（PC とスマホ、チャット面とターミナル、ルートどうし、ツールごとの実装、同じ関数を別の関数越しに呼ぶ経路）、型の写し（`src/cli/types/`）、説明（`docs/` の ja と en、コメント）、古い動きを固定しているテスト。直した理由が、同じ場所の別の条件にも当てはまらないかも見る。scope の中なら一緒に直す。scope の外なら直さず、コミットメッセージ本文に「本文に無い指摘: <file>:<line> <内容>」と書く。探した結果は、見つからなかったときも「探した対象と、無かったこと」を本文に書く。文面・エラーを変えたら、`git grep -l '<変える前の文面>' -- tests/integration tests/e2e` で固定しているテストも探す（docs/orchestrate/contract.md#2-4-文面を変える契約と-integration）。
-4. 確認に使うコマンドは `npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs`、`npm run lint`、`npx tsc --noEmit` だけにする（**ガードのテスト `tests/unit/guards` は必ず含める**）。
+4. 確認に使うコマンドは {{SELF_CHECK_COMMANDS}} だけにする（**ガードのテスト `tests/unit/guards` は必ず含める**）。
    テスト全体（`{{FULL_SUITE_COMMAND}}`）は実行しないこと。全体は検証ゲートか CI が実行する。
    {{ALSO_FORBIDDEN_COMMANDS}} も同じ扱い（同じマシンでほかの検証が動いていて、負荷で互いに落ちる）。
-#! <差し替えてよいのは「テストの共通設定・ヘルパーを変える」「広い範囲の rename」など、対のテストでは破損が見えない Issue だけ。**Issue の受入基準に `npm run test:unit` と書いてあることは差し替えの理由にならない**（orchestrate.md 2-4-2 の「差し替えの条件」を参照）。差し替えるときは、生成した goal のこの手順を手で直し、契約の gates を unit にする>
+#! <差し替えてよいのは「テストの共通設定・ヘルパーを変える」「広い範囲の rename」など、対のテストでは破損が見えない Issue だけ。**Issue の受入基準に `npm run test:unit` と書いてあることは差し替えの理由にならない**（orchestrate.md 2-4-2 の「差し替えの条件」を参照）。差し替えるときは、生成した goal のこの手順を手で直し、契約の gates を unit にする。gates を unit にしても runBy は sender のまま（流すのは送り手）>
 5. コマンドはすべてフォアグラウンドで実行し、終わるまで待ってから次へ進む。
 
 ## 作業ルール（厳守）

@@ -57,10 +57,13 @@ const COMMIT_EXPECTED_LINE =
 /**
  * The gate row under `verify.runBy: sender` (#4653): the same commands, read as the
  * verdict the sender reaches after the return rather than as commands the agent
- * must make succeed.
+ * must make succeed. 「実行しない」 is scoped to the gate run: the list holds
+ * commands such as `npm run lint` / `npx tsc --noEmit` that the task's own steps
+ * ask the agent to use as its self-check, and an unscoped "you do not run these"
+ * would contradict them in the same message (review s14-a P1).
  */
 const SENDER_RUNS_GATES_HEAD =
-  '- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（あなたはこれらを実行しない）: ';
+  '- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（ゲートとしてはあなたは実行しない。自己確認はタスクの手順のコマンドだけ）: ';
 
 /** Named so a failing gate can say which declaration put it there. */
 export const REQUIRE_COMMIT_SOURCE_CONFIG = `options.requireCommit (${VERIFY_CONFIG_RELATIVE_PATH})`;
