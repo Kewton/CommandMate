@@ -1049,7 +1049,7 @@ describe('表 L: a child the tests start does not wait on heavy runs (#4544 PR-c
     expect(elapsed).toBeLessThan(SKIP_TIMEOUT_MS);
   });
 
-  it('L2 (I1): with no env the same child still waits — it is closed only when its waiting line comes', async () => {
+  it('L2 (I1): with no env the same child still waits — the fake heavy run holds it past its timeout', async () => {
     startFakeHeavyRun();
     const probe = await runWaitingChild(toolChildEnv(process.env, { noWait: null }), WAIT_CAP_MS);
     // `exited` false = it was still waiting when the test closed it; true would mean it ended by itself.
