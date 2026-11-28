@@ -623,3 +623,57 @@ describe('loadTaskContract', () => {
     }
   });
 });
+
+/**
+ * Issue #4653: `verify.runBy` says who runs the gates — `agent` (the default)
+ * or `sender`. Omitting it must keep every contract written before the field
+ * existed on the agent reading; anything else is refused like every other
+ * closed-set value in v1 (`autoYes.mode`), so a typo cannot quietly become a
+ * contract that tells the agent the wrong party runs its gates.
+ */
+describe('parseTaskContract — verify.runBy (Issue #4653)', () => {
+  /** Read through a cast: the field is what #4653 adds to TaskContractVerify. */
+  const runByOf = (contract: ReturnType<typeof parseTaskContract>): unknown =>
+    (contract.verify as { runBy?: unknown }).runBy;
+
+  it('reads an omitted runBy as the agent (never as sender), with or without a verify block', () => {
+    for (const yaml of [MINIMAL, `${MINIMAL}verify:\n  gates: [lint]\n`]) {
+      const runBy = runByOf(parseTaskContract(yaml, 'task.yaml'));
+      expect([undefined, 'agent']).toContain(runBy);
+    }
+  });
+
+  it('accepts runBy: agent', () => {
+    const contract = parseTaskContract(`${MINIMAL}verify:\n  gates: [lint]\n  runBy: agent\n`, 'task.yaml');
+    expect(runByOf(contract)).toBe('agent');
+    expect(contract.verify.gates).toEqual(['lint']);
+  });
+
+  it('accepts runBy: sender, next to gates and gateDefinitions', () => {
+    const contract = parseTaskContract(
+      `${MINIMAL}verify:\n  gates: [lint, repro]\n  gateDefinitions:\n    - id: repro\n      command: "sh repro.sh"\n  runBy: sender\n`,
+      'task.yaml'
+    );
+    expect(runByOf(contract)).toBe('sender');
+    expect(contract.verify.gates).toEqual(['lint', 'repro']);
+  });
+
+  it('rejects any other value, naming the field and the value it got', () => {
+    expect(issuesOf(`${MINIMAL}verify:\n  runBy: everyone\n`)).toContain(
+      'verify.runBy: must be one of agent, sender (got "everyone")'
+    );
+    // No case folding: `Sender` is a different word, as `Safe` is for autoYes.mode.
+    expect(issuesOf(`${MINIMAL}verify:\n  runBy: Sender\n`)).toContain(
+      'verify.runBy: must be one of agent, sender (got "Sender")'
+    );
+    expect(issuesOf(`${MINIMAL}verify:\n  runBy: true\n`)).toContain(
+      'verify.runBy: must be one of agent, sender (got true)'
+    );
+  });
+
+  it('keeps rejecting a misspelled key next to it (the verify block stays a closed set)', () => {
+    expect(issuesOf(`${MINIMAL}verify:\n  runby: sender\n`)).toContain(
+      'verify: unknown key "runby" (v1 is a closed set)'
+    );
+  });
+});
