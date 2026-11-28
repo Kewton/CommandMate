@@ -17,8 +17,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { deadPid } from '@tests/helpers/dead-pid';
 import {
   LOCK_OWNER_FILE,
   acquireLock,
@@ -39,11 +39,6 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
-
-/** A pid that existed and has exited: the review that held the lock was killed. */
-function deadPid(): number {
-  return spawnSync(process.execPath, ['-e', '']).pid as number;
-}
 
 function write(dir: string, owner: Owner) {
   fs.mkdirSync(dir, { recursive: true });

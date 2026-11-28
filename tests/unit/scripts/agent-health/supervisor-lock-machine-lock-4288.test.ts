@@ -43,6 +43,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { deadPid } from '@tests/helpers/dead-pid';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const MACHINE_LOCK_SH = path.join(REPO_ROOT, 'scripts/lib/machine-lock.sh');
@@ -1311,12 +1312,6 @@ function liveProcess(): number {
   const c = spawn('sleep', ['600'], { stdio: 'ignore' });
   children.push(c);
   return c.pid as number;
-}
-
-/** A pid that is gone (a child waited for). */
-function deadPid(): number {
-  const r = spawnSync('bash', ['-c', 'echo $$']);
-  return Number(r.stdout.toString().trim());
 }
 
 interface RecordOpts {
