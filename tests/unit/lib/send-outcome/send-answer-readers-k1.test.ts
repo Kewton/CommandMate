@@ -19,8 +19,10 @@
  * checks the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
  * #4638's own row (the terminal pane, k1 step 5, S15) is a todo too.
  *
- * Red on purpose before the fix (k1 §9 Y5): the R5 cells — `sendAnswerOutcome` reads a 2xx as sent
- * whatever its shape, and a 4xx with JSON but no `sendOutcome` as not_sent.
+ * Red before the fix (k1 §9 Y5, 8fbe42f45): the R5 cells — `sendAnswerOutcome` read a 2xx as sent
+ * whatever its shape, and a 4xx with JSON but no `sendOutcome` as not_sent. Since #4638's second
+ * commit it reads by relay-io's JS copy of the canon (form (b)), pinned to the canon row by row in
+ * `tests/unit/scripts/flow/relay-io-classify-copy-4638.test.ts`.
  *
  * @vitest-environment node
  */
@@ -38,6 +40,7 @@ import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/li
 import { sendNotice } from '../../../../scripts/flow/relay-io.mjs';
 import {
   JSON_TYPE,
+  K1_EXTRA_ROWS,
   Q1_ROWS,
   TRANSPORT_ROWS,
   WIRE_ROWS,
@@ -56,16 +59,8 @@ type Row =
   | { key: string; kind: 'response'; answer: Wire }
   | { key: string; kind: 'error'; transport: TransportRow };
 
-const json = (status: number, body: unknown): Wire => ({ status, contentType: JSON_TYPE, body: JSON.stringify(body) });
-
-/** §2.2 rows neither shared table has. */
-const EXTRA_ROWS: Array<{ name: string; answer: Wire }> = [
-  { name: 'N5 409 PROMPT_WAITING without sendOutcome', answer: json(409, { error: 'x', code: 'PROMPT_WAITING' }) },
-  { name: 'N5 503 ROSTER_CHANGED without sendOutcome', answer: json(503, { error: 'x', code: 'ROSTER_CHANGED' }) },
-  { name: 'N6 403 AUTH_REQUIRED (code on the other status)', answer: json(403, { error: 'x', code: 'AUTH_REQUIRED' }) },
-  { name: "N8 409 ask.sendState 'not_sent' without sendOutcome", answer: json(409, { error: 'x', ask: { sendState: 'not_sent' } }) },
-  { name: "U1 500 ask.sendState 'sent' without sendOutcome", answer: json(500, { error: 'x', ask: { sendState: 'sent' } }) },
-];
+/** §2.2 rows neither shared table has (in `send-answer-rows.ts`, shared with relay-io's copy table, #4638). */
+const EXTRA_ROWS = K1_EXTRA_ROWS;
 
 const ROWS: Row[] = [
   ...WIRE_ROWS.map((w): Row => ({

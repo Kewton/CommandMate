@@ -109,16 +109,26 @@ function client(input, deps) {
       });
     } catch (e) {
       const name = e instanceof Error ? e.name : '';
-      return { ok: false, why: name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'server-down' };
+      // `error`: what the request threw, kept for the send's reading (N7 is a refused connection only).
+      return { ok: false, why: name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'server-down', error: e };
+    }
+    // The body as text first, so the send's answer is read as it came off the wire (status,
+    // content-type, text); `body` is that text parsed, as `response.json()` gave it before.
+    let bodyText = '';
+    try {
+      bodyText = await response.text();
+    } catch {
+      bodyText = '';
     }
     let parsed = null;
     try {
-      parsed = await response.json();
+      parsed = JSON.parse(bodyText);
     } catch {
       parsed = null;
     }
-    if (!response.ok) return { ok: false, why: `http-${response.status}`, body: parsed };
-    return { ok: true, body: parsed };
+    const answer = { status: response.status, contentType: response.headers?.get?.('content-type') ?? null, bodyText };
+    if (!response.ok) return { ok: false, why: `http-${response.status}`, body: parsed, answer };
+    return { ok: true, body: parsed, answer };
   };
 }
 
@@ -253,31 +263,192 @@ export async function sendNotice(input, deps = {}) {
 }
 
 /**
- * What the send API's answer says about the notice (design §5.2, the table). Only an answer
- * that says nothing was typed is `not_sent` (the watch sends it again on the next tick); a
- * send that may have reached the PM is `unknown` and never repeated.
- * - the API's own `sendOutcome` wins (`not_sent` / `unknown` / `sent`), whatever the status;
- * - no `sendOutcome`: a 4xx with a readable JSON body is a refusal before any key (the API
- *   records no attempt for those) → `not_sent`; a 5xx, an unreadable body, a timeout or no
- *   answer → `unknown`.
- * @param {{ ok: boolean, why?: string, body?: any }} sent
+ * What the send API's answer says about the notice (design §5.2; Issue #4638 K1-I1). Read by
+ * `classifySendAnswer` below — the canon's table (design send-outcome-4535 §2.2), so the watch
+ * reads an answer to the fact the CLI reads it to. Only `not_sent` (a typed refusal before any
+ * key, or a connection never made) is sent again on the next tick; everything else that is not
+ * `sent` is `unknown` and never repeated (K1-I2): a 2xx not shaped as the server's message, a
+ * 4xx/5xx without a typed refusal, a timeout or a dropped connection.
+ * `why` (when not sent): `answered` for a 2xx; else the answer's `code`, or `http-<status>`, or the
+ * request's own failure (`timeout` / `server-down`).
+ * @param {{ ok: boolean, why?: string, body?: any, answer?: { status: number, contentType: string | null, bodyText: string }, error?: unknown }} sent
  * @returns {{ outcome: 'sent' | 'not_sent' | 'unknown', why?: string }}
  */
 export function sendAnswerOutcome(sent) {
+  const classified = sent.answer
+    ? classifySendAnswer({ kind: 'response', ...sent.answer })
+    : classifySendAnswer({ kind: 'error', error: sent.error });
+  if (classified.fact === 'sent') return { outcome: 'sent' };
+  if (sent.ok) return { outcome: classified.fact, why: 'answered' };
   const body = sent.body && typeof sent.body === 'object' && !Array.isArray(sent.body) ? sent.body : null;
-  const said = body?.sendOutcome;
   const code = typeof body?.code === 'string' ? body.code : null;
-  if (sent.ok) {
-    if (said === 'not_sent' || said === 'unknown') return { outcome: said, why: 'answered' };
-    return { outcome: 'sent' };
-  }
-  const why = code ?? sent.why ?? 'unknown';
-  if (said === 'not_sent' || said === 'unknown') return { outcome: said, why };
-  if (said === 'sent') return { outcome: 'sent' };
-  const status = /^http-(\d{3})$/.exec(String(sent.why ?? ''));
-  if (status && Number(status[1]) >= 400 && Number(status[1]) < 500 && body !== null) return { outcome: 'not_sent', why };
-  return { outcome: 'unknown', why };
+  return { outcome: classified.fact, why: code ?? sent.why ?? 'unknown' };
 }
+
+// ---------------------------------------------------------------------------
+// classifySendAnswer — a JS copy of the canon (Issue #4638, form (b))
+// ---------------------------------------------------------------------------
+// 正本は src/lib/send-outcome/classify-send-answer.ts。ここを直すときは正本と同じ表で一致を確かめる（#4638）。
+// The canon is src/lib/send-outcome/classify-send-answer.ts. When this copy changes, check it
+// against the canon on the same table (tests/unit/scripts/flow/relay-io-classify-copy-4638.test.ts:
+// every row of send-answer-readers-k1, fact・row・relayOwned・consultRelay). This file imports
+// nothing outside scripts/flow and node: (lane b stands alone), so the canon cannot be imported.
+// BEGIN classifySendAnswer copy
+
+const RELAY_BIND_CONFLICT_CODE = 'RELAY_BIND_CONFLICT';
+const SEND_TARGET_CHANGED_CODE = 'SEND_TARGET_CHANGED';
+const TOOL_POLICY_DENIED_CODE = 'TOOL_POLICY_DENIED';
+
+/** N5: codes the send route answers only before the send service. */
+const PRE_SEND_REFUSAL_CODES = new Set([
+  'ASK_ID_CONFLICT',
+  'RELAY_BIND_INVALID',
+  'RELAY_BIND_FAILED',
+  'model_refused',
+  'INVALID_PATH',
+  'PROMPT_WAITING',
+  'session_owned_by_other_server',
+  'ROSTER_CHANGED',
+]);
+
+/** N5: the role refusals are told by prefix. */
+const PRE_SEND_REFUSAL_PREFIX = 'ROLE_';
+
+/** N6: the middleware's own refusals, before any route. */
+const MIDDLEWARE_REFUSAL_CODES = {
+  AUTH_REQUIRED: 401,
+  IP_DENIED: 403,
+};
+
+const MAX_CAUSE_DEPTH = 6;
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isJsonType(contentType) {
+  if (contentType === null) return false;
+  const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return mediaType === 'application/json' || mediaType.endsWith('+json');
+}
+
+function readJsonObject(input) {
+  if (!isJsonType(input.contentType) || input.bodyText.length === 0) return null;
+  try {
+    const parsed = JSON.parse(input.bodyText);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function asFact(value) {
+  return value === 'sent' || value === 'not_sent' || value === 'unknown' ? value : null;
+}
+
+function askFact(body) {
+  const ask = body.ask;
+  if (!isRecord(ask) || !('sendState' in ask)) return null;
+  if (ask.sendState === 'sent') return 'sent';
+  if (ask.sendState === 'not_sent') return 'not_sent';
+  return 'unknown';
+}
+
+function weaker(a, b) {
+  if (b === null || a === b) return a;
+  return 'unknown';
+}
+
+function isChatMessage(body) {
+  return typeof body.id === 'string' && body.id.length > 0 && body.role === 'user';
+}
+
+function result(fact, row, consultRelay = false) {
+  return { fact, row, relayOwned: true, consultRelay };
+}
+
+function classifySuccess(body) {
+  if (body === null) return result('unknown', 'S4', true);
+  const fromAsk = askFact(body);
+  if (isChatMessage(body)) {
+    const reported = body.sendOutcome;
+    if (reported === undefined || reported === 'sent') {
+      const fact = weaker('sent', fromAsk);
+      return result(fact, 'S1', fact === 'unknown');
+    }
+    if (reported === 'unknown') {
+      const fact = weaker('sent', fromAsk);
+      return result(fact, 'S2', fact === 'unknown');
+    }
+    return result('unknown', 'S4', true);
+  }
+  if (fromAsk !== null) return result(fromAsk, 'S3', fromAsk === 'unknown');
+  return result('unknown', 'S4', true);
+}
+
+function classifyRefusal(status, body) {
+  if (body === null) return result('unknown', 'U2', true);
+  const code = typeof body.code === 'string' ? body.code : null;
+
+  if (code === RELAY_BIND_CONFLICT_CODE) {
+    return { fact: 'unknown', row: 'N4', relayOwned: false, consultRelay: true };
+  }
+
+  const fromAsk = askFact(body);
+  if ('sendOutcome' in body) {
+    const reported = asFact(body.sendOutcome);
+    if (reported === null) return result('unknown', 'U2', true);
+    if (reported !== 'not_sent') return result('unknown', 'U1');
+    const fact = weaker('not_sent', fromAsk);
+    if (fact !== 'not_sent') return result('unknown', 'U1');
+    if (code === SEND_TARGET_CHANGED_CODE) return result('not_sent', 'N2');
+    if (code === TOOL_POLICY_DENIED_CODE) return result('not_sent', 'N3');
+    return result('not_sent', 'N1');
+  }
+
+  if (fromAsk === 'not_sent') return result('not_sent', 'N8');
+  if (fromAsk !== null) return result('unknown', 'U1');
+
+  if (code !== null && MIDDLEWARE_REFUSAL_CODES[code] === status) return result('not_sent', 'N6');
+  if (code !== null && status >= 400 && status < 600
+    && (PRE_SEND_REFUSAL_CODES.has(code) || code.startsWith(PRE_SEND_REFUSAL_PREFIX))) {
+    return result('not_sent', 'N5');
+  }
+  return result('unknown', 'U2', true);
+}
+
+/** Whether an error is a refused TCP connection: nothing reached the far end (N7). */
+export function isConnectionRefused(error) {
+  const seen = new Set();
+  let current = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current !== null && typeof current === 'object'; depth += 1) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    const node = current;
+    if (Array.isArray(node.errors)) {
+      return node.errors.length > 0 && node.errors.every((inner) => isConnectionRefused(inner));
+    }
+    if (node.code === 'ECONNREFUSED') return true;
+    current = node.cause;
+  }
+  return false;
+}
+
+/**
+ * Classify one answer of `POST /api/worktrees/:id/send` (the canon's §2.2).
+ * @param {{ kind: 'response', status: number, contentType: string | null, bodyText: string } | { kind: 'error', error: unknown }} input
+ * @returns {{ fact: 'sent' | 'not_sent' | 'unknown', row: string, relayOwned: boolean, consultRelay: boolean }}
+ */
+export function classifySendAnswer(input) {
+  if (input.kind === 'error') {
+    return isConnectionRefused(input.error) ? result('not_sent', 'N7') : result('unknown', 'U3', true);
+  }
+  const body = readJsonObject(input);
+  if (input.status >= 200 && input.status < 300) return classifySuccess(body);
+  return classifyRefusal(input.status, body);
+}
+
+// END classifySendAnswer copy
 
 async function cli(argv) {
   const [action, json] = argv;
