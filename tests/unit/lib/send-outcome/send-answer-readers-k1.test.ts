@@ -15,7 +15,8 @@
  *   (or the D row's fact). Never a single true/false.
  *
  * This unit (S14 #2 t1) makes R1・R2・R5 green. R3・R4 cells that disagree today are `it.todo`,
- * each naming its expected fact and the unit that fixes it (R3: #4638 unit #3, R4: unit #4); a test
+ * each naming its expected fact and the unit that fixes it (R3: #4638 unit #3 — its 2xx cells are real
+ * rows since that unit's first commit, red until its fix; R4: unit #4); a test
  * checks the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
  * #4638's own row (the terminal pane, k1 step 5, S15) is a todo too.
  *
@@ -278,33 +279,13 @@ function expected(row: Row, reader: SendReaderId): { fact: SendFact; row?: SendA
 // ---------------------------------------------------------------------------
 
 /**
- * R3 (New task dialog): every 2xx is `{ ok: true }` today (k1 §9 Y3) — 20 rows the canon reads unknown (S4, and S1 with
- * an `ask` that is not sent) and the 2 D6 rows. Expected: unknown. Fixed by #4638 unit #3.
+ * R3 (New task dialog): #4638 unit #3 makes its 2xx cells real rows (red until `interpretSendResponse`
+ * reads a 2xx by `classifySendAnswer`, S1/S2 only sent). Every R3 todo was a 2xx (k1 §9 Y3: 20 rows the
+ * canon reads unknown — S4, and S1 with an `ask` that is not sent — and the 2 D6 rows), so none is left;
+ * the R3 entry stays so the "exactly today's disagreements" check keeps a row for R3 (expected: none).
+ * No non-2xx R3 cell differs today (C9・C10 read them as the canon), so no R3 todo is named outside the 2xx.
  */
-const TODO_R3: readonly string[] = [
-  "2xx { id } only",
-  "2xx 204 with no body",
-  "2xx an array of ChatMessages",
-  "2xx ChatMessage + ask.sendState 'not_sent'",
-  "2xx ChatMessage + ask.sendState 'send_unknown'",
-  "2xx ChatMessage, sendOutcome 'not_sent'",
-  "2xx ChatMessage, sendOutcome not one of the three",
-  "2xx CT application/json-seq",
-  "2xx CT application/jsonx",
-  "2xx CT none",
-  "2xx CT text/plain; profile=\"application/json\"",
-  "2xx D2 a ChatMessage served as text/plain",
-  "2xx D2 HTML 200",
-  "2xx D2 text/plain 201",
-  "2xx D3 application/json that does not parse",
-  "2xx D3 empty application/json",
-  "2xx D4 {}",
-  "2xx id ''",
-  "2xx null",
-  "2xx role 'assistant'",
-  "2xx S3 ask only, sendState 'not_sent'",
-  "2xx S3 ask only, sendState 'sent'",
-];
+const TODO_R3: readonly string[] = [];
 
 /**
  * R4 (hand-off): a non-2xx and a transport failure are a plain failure (`not_sent`), resent at once (k1 §10-2, #4632
