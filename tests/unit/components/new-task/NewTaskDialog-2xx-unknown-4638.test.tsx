@@ -8,6 +8,8 @@
  * Red before the fix: `interpretSendResponse` returns `{ ok: true }` for every 2xx (k1 §9 Y3), so the
  * dialog closes and toasts "sent" on these answers.
  *
+ * The confirm's "yes" sends the same text exactly once more (one more POST).
+ *
  * Negative control (unchanged): S1 / S2 close the dialog with the "sent" toast, after one POST; a
  * typed `not_sent` refusal is sent again on the next press without a question.
  *
@@ -140,6 +142,25 @@ describe('[#4638 R3] NewTaskDialog — a 2xx that is not a ChatMessage is not "s
     fireEvent.keyDown(screen.getByTestId('new-task-message'), { key: 'Enter', ctrlKey: true });
     expect(await screen.findByTestId('new-task-resend-confirm')).toBeInTheDocument();
     expect(sendCalls()).toHaveLength(1);
+  });
+});
+
+describe('[#4638 R3] NewTaskDialog — "yes" after an unknown 2xx sends exactly once more', () => {
+  it.each(UNKNOWN_2XX)('%s: the confirm\'s "yes" adds exactly one POST, and a sent answer closes the dialog', async (name) => {
+    server.answers = [() => toWireResponse(row(name)), () => toWireResponse(row('S1 ChatMessage'))];
+    renderShell();
+    await openAndType('did it arrive');
+    fireEvent.click(screen.getByTestId('new-task-send'));
+    await waitFor(() => expect(screen.getByTestId('new-task-error')).toHaveAttribute('data-kind', 'unknown'));
+    expect(sendCalls()).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId('new-task-send'));
+    expect(await screen.findByTestId('new-task-resend-confirm')).toBeInTheDocument();
+    expect(sendCalls()).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('new-task-resend-confirm-yes'));
+    await waitFor(() => expect(sendCalls()).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByTestId('new-task-dialog')).toBeNull());
+    expect(sendCalls()).toHaveLength(2);
   });
 });
 

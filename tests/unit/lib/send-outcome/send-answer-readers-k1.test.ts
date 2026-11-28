@@ -14,10 +14,10 @@
  *   when it gives one, and a reason when it did not say sent — against the canon's `fact` and `row`
  *   (or the D row's fact). Never a single true/false.
  *
- * This unit (S14 #2 t1) makes R1・R2・R5 green. R3・R4 cells that disagree today are `it.todo`,
- * each naming its expected fact and the unit that fixes it (R3: #4638 unit #3 — its 2xx cells are real
- * rows since that unit's first commit, red until its fix; R4: unit #4); a test
- * checks the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
+ * R1・R2・R5 are green since S14 #2 t1, and R3 since #4638 unit #3 (its 2xx is read by the canon:
+ * every R3 cell is a real row, `TODO_R3` is empty). R4 cells that disagree today are `it.todo`, each
+ * naming its expected fact and the unit that fixes it (unit #4); a test checks the todo list is
+ * exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
  * #4638's own row (the terminal pane, k1 step 5, S15) is a todo too.
  *
  * Red before the fix (k1 §9 Y5, 8fbe42f45): the R5 cells — `sendAnswerOutcome` read a 2xx as sent

@@ -367,9 +367,16 @@ describe('[#4638 R3] the New task dialog reads the send’s 2xx (Q1_ROWS) as the
     expect(dialogFact(await readDialog(toWireResponse(row.answer)))).toBe(want);
   });
 
-  it('positive control: a reader that takes every 2xx as sent (the dialog before #4638 R3) disagrees on D2–D4', () => {
-    const anyOk = (row: Q1Row): SendFact => (row.answer.status >= 200 && row.answer.status < 300 ? 'sent' : 'unknown');
-    const disagree = Q1_ROWS.filter((row) => anyOk(row) !== dialogExpected2xx(row)).map((row) => row.name);
+  // Through the product: the dialog before #4638 R3 is today's `interpretSendResponse` with its 2xx
+  // read put back to "every 2xx not redirected is sent". The two disagree on D2–D4 only while the
+  // product reads the 2xx by the canon — a revert of the fix makes them agree, and this goes red.
+  it('positive control: the dialog before #4638 R3 (every 2xx sent) disagrees with the dialog now on D2–D4', async () => {
+    const before: DialogRead = async (response) => (response.ok && !response.redirected ? { ok: true } : readDialog(response));
+    const disagree: string[] = [];
+    for (const row of Q1_ROWS) {
+      const now = dialogFact(await readDialog(toWireResponse(row.answer)));
+      if (dialogFact(await before(toWireResponse(row.answer))) !== now) disagree.push(row.name);
+    }
     expect(disagree).toEqual(expect.arrayContaining(['D2 text/plain 201', 'D3 empty application/json', 'D4 {}']));
     expect(disagree).not.toContain('S1 ChatMessage');
   });
