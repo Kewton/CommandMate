@@ -95,6 +95,8 @@ const SHUTDOWN_MS = 3000;
 const SLOW_EXIT_JS = [
   "const net = require('net');",
   'const shutdownMs = Number(process.argv[2]);',
+  '// Issue #4544: a loaded machine handling the signal late. 0 unless the variable is set.',
+  'const termDelayMs = Number(process.env.CM_4544_SIGTERM_DELAY_MS || 0);',
   "const listening = process.argv[3] === 'listen';",
   'const selfExitMs = Number(process.argv[4] ?? 0);',
   'let server = null;',
@@ -104,12 +106,13 @@ const SLOW_EXIT_JS = [
   '} else {',
   "  process.stdout.write('ready\\n');",
   '}',
-  "process.on('SIGTERM', () => {",
+  'function onTerm() {',
   '  if (shutdownMs < 0) return;',
   '  // Exactly server.ts: the listening socket goes first, the process later.',
   '  if (server) server.close();',
   '  setTimeout(() => process.exit(0), shutdownMs);',
-  '});',
+  '}',
+  "process.on('SIGTERM', () => (termDelayMs > 0 ? setTimeout(onTerm, termDelayMs) : onTerm()));",
   'if (selfExitMs > 0) setTimeout(() => process.exit(0), selfExitMs);',
   'setInterval(() => {}, 1 << 30);',
 ].join('\n');
@@ -241,6 +244,17 @@ function makeSandbox(): string {
   // `npm start` stands in for the real one: it just stays up.
   fs.mkdirSync(path.join(sandbox, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(sandbox, 'bin/npm'), NPM_STUB, { mode: 0o755 });
+  // Issue #4544: a loaded machine's slow lsof, in front of the real one. Off
+  // unless the variable is set (seconds, e.g. 1.5).
+  const lsofDelay = process.env.CM_4544_LSOF_DELAY_S;
+  const realLsof = spawnSync('sh', ['-c', 'command -v lsof'], { encoding: 'utf8' }).stdout.trim();
+  if (lsofDelay && /^\d+(\.\d+)?$/.test(lsofDelay) && realLsof) {
+    fs.writeFileSync(
+      path.join(sandbox, 'bin/lsof'),
+      ['#!/bin/sh', `sleep ${lsofDelay}`, `exec ${realLsof} "$@"`, ''].join('\n'),
+      { mode: 0o755 }
+    );
+  }
   return sandbox;
 }
 

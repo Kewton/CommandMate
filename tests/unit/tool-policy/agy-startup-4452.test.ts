@@ -49,6 +49,13 @@ const SERVER_MODULES = [...new Set(SERVER_SOURCE.match(/'\.\/src\/[^']+'/g) ?? [
   quoted.slice(1, -1)
 );
 
+/**
+ * Issue #4544: a stand-in for a loaded machine — a wait before the modules are
+ * loaded, as long as a slowed-down parse would take. Off unless the variable is
+ * set; the mutation runs set it (e.g. 4500) to show where the budget is spent.
+ */
+const LOAD_DELAY_MS = Number(process.env.CM_4544_IMPORT_DELAY_MS ?? 0);
+
 let fake: FakeAgyPath;
 
 function clearAllCaches(): void {
@@ -84,6 +91,7 @@ describe('[#4452] server startup', () => {
 
   it('4452: loading every module server.ts loads starts agy 0 times', async () => {
     expect(SERVER_MODULES.length).toBeGreaterThan(10);
+    if (LOAD_DELAY_MS > 0) await new Promise((resolve) => setTimeout(resolve, LOAD_DELAY_MS));
     for (const specifier of SERVER_MODULES) {
       await import(/* @vite-ignore */ path.join(process.cwd(), specifier));
     }
