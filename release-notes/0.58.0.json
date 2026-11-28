@@ -1,0 +1,24 @@
+{
+  "version": "0.58.0",
+  "date": "2026-11-29",
+  "highlight": {
+    "ja": "下書きの本文と印を一緒に保存するようにし、2 つのタブで同じ下書きを扱っても確認なしに送らないようにしました。",
+    "en": "A draft's text and its marks are now saved together, so working on the same draft in two tabs no longer sends it without confirmation."
+  },
+  "added": [],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "2 つのタブで同じ下書きを扱うとき、宛先が替わった本文を確認なしに送りうる問題を直しました。",
+      "en": "Fixed a draft whose destination changed possibly being sent without confirmation when the same draft was open in two tabs."
+    },
+    {
+      "ja": "保存の空きが足りないとき、2 つのタブで送るたびに確認が出続ける問題を直しました。",
+      "en": "Fixed the confirmation appearing on every send in two tabs when browser storage was nearly full."
+    },
+    {
+      "ja": "引き継ぎの画面で、届いたか分からない送信を送り直す前に確かめるようにしました。",
+      "en": "In the handoff dialog, you are now asked to check before resending a message that may or may not have arrived."
+    }
+  ]
+}
