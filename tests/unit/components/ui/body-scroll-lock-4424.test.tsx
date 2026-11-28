@@ -32,6 +32,8 @@
  *
  * (e) 静的ガード。`src/` の下（フック自身を除く）に body の `overflow` を書く
  *     所が無い。陰性対照（代入を含む文字列は違反として見つける）を先に確かめる。
+ *     同じ describe で、試験用の読みの口（`getBodyScrollLockOwnersForTest`）が
+ *     フックのファイル以外に出てこないことも縛る（製品から呼べないこと）。
  *
  * (f) `FileViewer` の統一の画面が**振る舞いとして** 1 つの持ち主になること。
  *     Modal を開いたまま統合画面を開き、**Modal を先に閉じて** `'hidden'` が
@@ -485,6 +487,20 @@ function overflowWrites(source: string): number[] {
     );
 }
 
+/**
+ * The test-only reader the hook exports. 製品のコードから呼んではいけないので、
+ * フックのファイル以外にこの名前が出てきたら赤にする（下の 2 行）。
+ */
+const TEST_ONLY_READER = 'getBodyScrollLockOwnersForTest';
+
+/** `source` で `name`（識別子として）が出てくる行（1 始まり）。 */
+function nameUses(source: string, name: string): number[] {
+  const code = stripComments(source);
+  return code
+    .split('\n')
+    .flatMap((line, index) => (new RegExp(`\\b${name}\\b`).test(line) ? [index + 1] : []));
+}
+
 describe('body の overflow を書く所はフックの中だけ (Issue #4424)', () => {
   it('(陰性対照) 代入の各形を見つけ、読むだけとコメントは見つけない', () => {
     // 見つける形
@@ -539,6 +555,30 @@ describe('body の overflow を書く所はフックの中だけ (Issue #4424)',
     expect(source).toMatch(
       /useBodyScrollLock\s*\(\s*isUnifiedEditable\s*&&\s*isOpen\s*\)/
     );
+  });
+
+  it('試験用の読みの口はフックの外から呼ばれない', () => {
+    // (陰性対照) 名前の出現は見つけ、部分一致とコメントは見つけない。
+    expect(nameUses(`const n = ${TEST_ONLY_READER}();`, TEST_ONLY_READER)).toEqual([1]);
+    expect(
+      nameUses(`import { ${TEST_ONLY_READER} } from '@/hooks/useBodyScrollLock';`, TEST_ONLY_READER)
+    ).toEqual([1]);
+    expect(nameUses(`// ${TEST_ONLY_READER}()`, TEST_ONLY_READER)).toEqual([]);
+    expect(nameUses(`${TEST_ONLY_READER}Alias()`, TEST_ONLY_READER)).toEqual([]);
+
+    const hookSource = readFileSync(HOOK_FILE, 'utf8');
+    // 口はフックに在る（読み取りが壊れたら「出現 0」で緑になる）。
+    expect(nameUses(hookSource, TEST_ONLY_READER).length).toBeGreaterThan(0);
+
+    const offenders = sourceFiles(SRC)
+      .filter((file) => file !== HOOK_FILE)
+      .flatMap((file) =>
+        nameUses(readFileSync(file, 'utf8'), TEST_ONLY_READER).map(
+          (line) => `${path.relative(process.cwd(), file)}:${line}`
+        )
+      );
+
+    expect(offenders).toEqual([]);
   });
 });
 
