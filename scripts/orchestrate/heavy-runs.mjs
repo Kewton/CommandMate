@@ -58,7 +58,8 @@
  * — and only at exactly `1`; `waitForNoHeavy`, `main` and `count` never read it. It exists for a test
  * that starts a tool as a child (a child is its own `isMain`, so it would otherwise wait on the
  * machine's heavy runs, including fakes the test left in a temp directory) — a request, a person or
- * a tool's own call must not set it.
+ * a tool's own call must not set it. It is the test child's only: a person's or an agent's steps
+ * never name it.
  */
 
 import path from 'node:path';
@@ -285,8 +286,12 @@ function sleepReal(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** The env that turns the real wait into a no-op (Issue #4544 PR-c): a test's child sets it. */
-export const NO_WAIT_ENV = 'CM_HEAVY_RUNS_NO_WAIT';
+/**
+ * The env that turns the real wait into a no-op (Issue #4544 PR-c): a test's child sets it.
+ * A constant of this module only: tests/helpers/orchestrate-tool-child.ts holds the same name, and
+ * L1 (a child that skips) plus the source match the tests read keep the two from drifting apart.
+ */
+const NO_WAIT_ENV = 'CM_HEAVY_RUNS_NO_WAIT';
 
 /**
  * Whether the real entry must not wait: the one env is exactly `1`. Anything else — unset, `0`,
