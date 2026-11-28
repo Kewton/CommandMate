@@ -36,7 +36,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { mkdtempSync } from 'fs';
+import { mkdtempSync, rmSync } from 'fs';
+import { randomBytes } from 'crypto';
 import { tmpdir } from 'os';
 import path from 'path';
 import { TUI_PANE_HEIGHT, TUI_PANE_WIDTH } from '@/config/tmux-pane-config';
@@ -45,8 +46,18 @@ import { removeTempDir } from '@tests/helpers/temp-dir';
 
 const execFileAsync = promisify(execFile);
 
-/** Socket name of this file's private tmux server. Never `default`. */
-const SOCKET = 'cm2317-live-test';
+/**
+ * Socket name of this file's private tmux server. Never `default`.
+ *
+ * Issue #4424 (3): unique per run (pid + random), as #4413 made
+ * tmux-history-limit.live.test.ts. A fixed name let two runs at once — two
+ * worktrees, a verify gate beside a hand run — share one server: one run's
+ * kill-server took the other's sessions away mid-assertion. Unique sockets are
+ * also enough for HOLDER_SESSION and TEST_SESSIONS, whose names then only have
+ * to be unique on this run's own server. The socket file is removed in afterAll,
+ * so per-run names do not pile up in tmux's socket directory.
+ */
+const SOCKET = `cm2317-live-${process.pid}-${randomBytes(4).toString('hex')}`;
 
 /** Keeps the private server alive between tests so `-L` never races startup. */
 const HOLDER_SESSION = 'cm2317-holder';
@@ -57,6 +68,8 @@ const TEST_SESSIONS = ['mcbd-claude-cm2317b', 'mcbd-claude-cm2317d', 'mcbd-claud
 let tmuxAvailable = false;
 let workDir: string | undefined;
 let previousTmux: string | undefined;
+/** The private server's socket file, as beforeAll read and checked it. */
+let socketPath: string | undefined;
 
 /** Runs tmux against THIS FILE'S server. Never resolves to the ambient one. */
 async function tmuxctl(args: string[]): Promise<string> {
@@ -115,14 +128,12 @@ beforeAll(async () => {
 
   workDir = mkdtempSync(path.join(tmpdir(), 'cm-2317-work-'));
 
-  // A leftover server from an aborted run would carry stale options into these
-  // assertions. `-L` makes this reachable only on the private socket.
-  await execFileAsync('tmux', ['-L', SOCKET, 'kill-server'], { timeout: 5000 }).catch(
-    () => undefined,
-  );
+  // No leftover server to clear first: SOCKET is new to this run (Issue #4424),
+  // so an aborted run's server cannot carry stale options into these assertions,
+  // and a kill-server here could only ever have hit another live run.
 
   await tmuxctl(['new-session', '-d', '-s', HOLDER_SESSION, '-c', workDir, '-x', '80', '-y', '24']);
-  const socketPath = await tmuxctl(['display-message', '-p', '#{socket_path}']);
+  socketPath = await tmuxctl(['display-message', '-p', '#{socket_path}']);
   const serverPid = await tmuxctl(['display-message', '-p', '#{pid}']);
 
   // Belt for the `-L` braces: if the socket ever resolved to `default`, the
@@ -143,6 +154,9 @@ afterAll(async () => {
   await execFileAsync('tmux', ['-L', SOCKET, 'kill-server'], { timeout: 5000 }).catch(
     () => undefined,
   );
+  // Issue #4424: drop this run's socket file. Only a path that beforeAll read off
+  // the private server and checked to end in this run's unique name.
+  if (socketPath?.endsWith(`/${SOCKET}`)) rmSync(socketPath, { force: true });
 
   if (previousTmux === undefined) delete process.env.TMUX;
   else process.env.TMUX = previousTmux;

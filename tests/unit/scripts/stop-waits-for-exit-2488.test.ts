@@ -85,12 +85,20 @@ const SHUTDOWN_MS = 3000;
 // =============================================================================
 
 /**
- * `slow-exit.js <shutdownMs> <listen|nolisten> [selfExitMs]`
+ * `slow-exit.js <shutdownMs> <listen|nolisten> [selfExitMs] [holdFile]`
  *
  * server.ts's shutdown timing with nothing else in it. `shutdownMs < 0` is a
  * process that ignores SIGTERM outright — the case the SIGKILL fallback is for.
  * `selfExitMs` makes it exit on its own, with no signal at all, which is how a
  * predecessor that is already on its way out is staged for the start scripts.
+ *
+ * `holdFile` (Issue #4544) turns the window into events the test can wait on.
+ * On SIGTERM the fixture prints `closed` once the listening socket is closed,
+ * and prints `exiting` right before it exits. It still exits no sooner than
+ * `shutdownMs` after the signal, and also not while `holdFile` exists, so a
+ * test reads "listener gone, process alive" while it holds the file instead of
+ * at a wall-clock instant a loaded machine can miss. Without `holdFile` the
+ * fixture is exactly what it was.
  */
 const SLOW_EXIT_JS = [
   "const net = require('net');",
@@ -99,6 +107,8 @@ const SLOW_EXIT_JS = [
   'const termDelayMs = Number(process.env.CM_4544_SIGTERM_DELAY_MS || 0);',
   "const listening = process.argv[3] === 'listen';",
   'const selfExitMs = Number(process.argv[4] ?? 0);',
+  'const holdFile = process.argv[5];',
+  "const fs = require('fs');",
   'let server = null;',
   'if (listening) {',
   "  server = net.createServer((socket) => socket.on('error', () => {}));",
@@ -110,7 +120,17 @@ const SLOW_EXIT_JS = [
   '  if (shutdownMs < 0) return;',
   '  // Exactly server.ts: the listening socket goes first, the process later.',
   '  if (server) server.close();',
-  '  setTimeout(() => process.exit(0), shutdownMs);',
+  '  if (!holdFile) {',
+  '    setTimeout(() => process.exit(0), shutdownMs);',
+  '    return;',
+  '  }',
+  "  process.stdout.write('closed\\n');",
+  '  const exitWhenReleased = () => {',
+  '    if (fs.existsSync(holdFile)) return setTimeout(exitWhenReleased, 20);',
+  "    process.stdout.write('exiting\\n');",
+  '    process.exit(0);',
+  '  };',
+  '  setTimeout(exitWhenReleased, shutdownMs);',
   '}',
   "process.on('SIGTERM', () => (termDelayMs > 0 ? setTimeout(onTerm, termDelayMs) : onTerm()));",
   'if (selfExitMs > 0) setTimeout(() => process.exit(0), selfExitMs);',
@@ -175,6 +195,44 @@ function launchOrphan(args: string[]): { pid: number; out: string } {
   return { pid, out };
 }
 
+/**
+ * Issue #4544: waits until `file` has a line that is exactly `line` — an event
+ * the held fixture prints. The bound is only a bound: on a loaded machine the
+ * event comes late, not never.
+ */
+async function lineOf(file: string, line: string, label: string, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const text = fs.readFileSync(file, 'utf8');
+    if (text.split('\n').some((l) => l.trim() === line)) return;
+    if (Date.now() > deadline) throw new Error(`${label}: no "${line}" within ${timeoutMs}ms: ${text}`);
+    await sleep(20);
+  }
+}
+
+/** Issue #4544: polls `done` until it holds or the bound passes; the caller asserts. */
+async function until(done: () => boolean, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!done() && Date.now() <= deadline) await sleep(20);
+}
+
+/**
+ * Issue #4544: a held slow listener (see `holdFile` on SLOW_EXIT_JS) and the
+ * handle to let it go. `release()` only removes the hold; the fixture still
+ * waits out `shutdownMs` from the signal.
+ */
+async function startHeldSlowListener(): Promise<{
+  pid: number;
+  port: number;
+  out: string;
+  release: () => void;
+}> {
+  const holdFile = path.join(fixtureDir, `hold-${launched + 1}`);
+  fs.writeFileSync(holdFile, '');
+  const server = await startSlowListener(SHUTDOWN_MS, ['0', holdFile]);
+  return { ...server, release: () => fs.rmSync(holdFile, { force: true }) };
+}
+
 /** Waits for `launch.sh`'s child to announce itself, and returns that first line. */
 async function firstLineOf(file: string, label: string, timeoutMs = 15_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -188,12 +246,15 @@ async function firstLineOf(file: string, label: string, timeoutMs = 15_000): Pro
 }
 
 /** A listening orphan that exits `shutdownMs` after SIGTERM. */
-async function startSlowListener(shutdownMs = SHUTDOWN_MS): Promise<{ pid: number; port: number }> {
-  const { pid, out } = launchOrphan([String(shutdownMs), 'listen']);
+async function startSlowListener(
+  shutdownMs = SHUTDOWN_MS,
+  extraArgs: string[] = [] // Issue #4544: `[selfExitMs, holdFile]` for startHeldSlowListener
+): Promise<{ pid: number; port: number; out: string }> {
+  const { pid, out } = launchOrphan([String(shutdownMs), 'listen', ...extraArgs]);
   const line = await firstLineOf(out, 'slow listener');
   const port = Number(line.replace(/^port /, ''));
   expect(port).toBeGreaterThan(0);
-  return { pid, port };
+  return { pid, port, out };
 }
 
 /** A child process holding a connection to `port` — the browser tab of #2473. */
@@ -326,18 +387,26 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
   it('the fixture reproduces the incident: the listener is gone while the process is not', async () => {
     // The pre-condition every assertion below depends on. Without it a stop
     // script that returned instantly would look correct.
-    const server = await startSlowListener();
+    //
+    // Issue #4544: read by events, not by the wall clock. It used to sleep 2000
+    // (what stop.sh used to wait before declaring success) and then 1500 more;
+    // on a loaded machine the fixture's exit or the lsof below ran past those
+    // instants and the test went red with nothing wrong. The fixture is held,
+    // so "listener gone, process alive" is read while it cannot have exited.
+    const server = await startHeldSlowListener();
     await startClient(server.port);
     expect(listenPidsOn(server.port)).toEqual([server.pid]);
 
     process.kill(server.pid, 'SIGTERM');
-    await sleep(2000); // what stop.sh used to wait before declaring success
+    await lineOf(server.out, 'closed', 'held slow listener');
 
     expect(listenPidsOn(server.port)).toEqual([]);
     expect(alive(server.pid), 'the process outlives its listening socket').toBe(true);
 
-    // And it does go, on its own, at the 3-second mark.
-    await sleep(1500);
+    // And it does go, on its own (no second signal), once its 3 seconds are up.
+    server.release();
+    await lineOf(server.out, 'exiting', 'held slow listener');
+    await until(() => !alive(server.pid));
     expect(alive(server.pid)).toBe(false);
   });
 
@@ -378,7 +447,11 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
     expect(mutated, 'the mutation did not land').not.toBe(original);
     fs.writeFileSync(path.join(sandbox, 'scripts/stop.mutant.sh'), mutated);
 
-    const server = await startSlowListener();
+    // Issue #4544: held, so "still running" below does not depend on the mutant
+    // (two lsof runs and a sleep 2) finishing inside the fixture's 3 seconds —
+    // on a loaded machine it did not, the fixture had exited, and the control
+    // went red for the wrong reason. afterAll reaps it with the other orphans.
+    const server = await startHeldSlowListener();
     await startClient(server.port);
 
     const result = runScript(sandbox, 'bash scripts/stop.mutant.sh', { CM_PORT: String(server.port) });

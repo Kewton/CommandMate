@@ -56,6 +56,9 @@ const SERVER_MODULES = [...new Set(SERVER_SOURCE.match(/'\.\/src\/[^']+'/g) ?? [
  */
 const LOAD_DELAY_MS = Number(process.env.CM_4544_IMPORT_DELAY_MS ?? 0);
 
+/** Issue #4544: the bound for loading server.ts's whole module graph (see the it). */
+const SERVER_MODULE_LOAD_TIMEOUT_MS = 30_000;
+
 let fake: FakeAgyPath;
 
 function clearAllCaches(): void {
@@ -89,6 +92,14 @@ describe('[#4452] server startup', () => {
     }
   });
 
+  // Issue #4544: the budget of THIS it is the load of every module server.ts
+  // names — the whole server's module graph transformed and evaluated, which is
+  // the thing under test and cannot be made smaller without testing less. Alone
+  // it takes a few seconds; with the machine loaded (an unrelated verify beside
+  // it, load ~25) the parse alone ran past vitest's default 5000 ms. #4469 met
+  // the same timeout in two scanning guards by removing parses they repeated
+  // for nothing; this one repeats none, so it takes the other road #4469 named:
+  // a timeout sized to the scan. A hang still fails, at this bound.
   it('4452: loading every module server.ts loads starts agy 0 times', async () => {
     expect(SERVER_MODULES.length).toBeGreaterThan(10);
     if (LOAD_DELAY_MS > 0) await new Promise((resolve) => setTimeout(resolve, LOAD_DELAY_MS));
@@ -98,7 +109,7 @@ describe('[#4452] server startup', () => {
     await settleBackgroundProbes();
 
     expect(fake.callsOf('agy')).toEqual([]);
-  });
+  }, SERVER_MODULE_LOAD_TIMEOUT_MS);
 
   it('4452: the first requests after a start (pane poll, palette, versions, ask, status) start agy 0 times', async () => {
     const request = { nextUrl: { searchParams: new URLSearchParams() } } as unknown as NextRequest;
