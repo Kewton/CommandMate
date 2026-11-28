@@ -28,6 +28,7 @@ import {
   runOuter,
 } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { acquireMachineLockSync, lockPathOf } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
+import { toolChildEnv } from '@tests/helpers/orchestrate-tool-child';
 import { HEAD_A, type Check, fakeGit, openPr } from './pr-fake';
 import { mutatedSync } from '../../verification/lock-4288-harness';
 
@@ -481,8 +482,7 @@ describe('S3 (review 2, finding 3): the inner process keeps the parent\'s enviro
   });
 
   it('the real command goes through the inner process (a usage error is its exit 2)', () => {
-    const env = { ...process.env };
-    delete env[INNER_ENV];
+    const env = toolChildEnv(process.env, { omit: [INNER_ENV] });
     const r = spawnSync(process.execPath, [SCRIPT, '--run-dir', runDir, '--issues', ISSUES, '--queue', 'x'], { encoding: 'utf8', env });
     expect(r.status).toBe(2);
     expect(r.stderr).toContain('is not <issue>[/<item>][@<pr>]');
