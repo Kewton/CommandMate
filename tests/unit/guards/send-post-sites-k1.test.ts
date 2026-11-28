@@ -4,8 +4,9 @@
  * the word. A new one is red until its row says which reader reads its answer; the K1 readers' table
  * (`tests/unit/lib/send-outcome/send-answer-readers-k1.test.ts`) then has a column for it.
  *
- * Range: this keeps out the call someone adds by accident. A URL hidden on purpose (string
- * concatenation, a constant kept away from the call, config) is out of range — see
+ * Range: this keeps out the call someone adds by accident — every string or template literal is
+ * read, with a `scheme://host` before the path allowed (#4638 review a P2-2). A URL hidden on
+ * purpose (string concatenation, a function that returns it, config) is out of range — see
  * `tests/unit/lib/send-outcome/send-post-sites-k1.ts`.
  *
  * @vitest-environment node

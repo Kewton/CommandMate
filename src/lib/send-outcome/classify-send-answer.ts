@@ -62,9 +62,9 @@ const TOOL_POLICY_DENIED_CODE = 'TOOL_POLICY_DENIED';
  * N5: codes the send route answers only before the send service, so a server
  * older than the route's `sendOutcome: 'not_sent'` rule (design §2.4) still
  * proves nothing was typed with them. Not `RELAY_BIND_CONFLICT` (N4), and not a
- * bare 400/404 without a code.
+ * bare 400/404 without a code. Exported for relay-io's copy table (#4638), which makes a row per code.
  */
-const PRE_SEND_REFUSAL_CODES: ReadonlySet<string> = new Set([
+export const PRE_SEND_REFUSAL_CODES: ReadonlySet<string> = new Set([
   'ASK_ID_CONFLICT',
   'RELAY_BIND_INVALID',
   'RELAY_BIND_FAILED',
@@ -76,7 +76,7 @@ const PRE_SEND_REFUSAL_CODES: ReadonlySet<string> = new Set([
 ]);
 
 /** N5: the role refusals (`ROLE_CONDITION_UNMET` and its neighbours) are told by prefix. */
-const PRE_SEND_REFUSAL_PREFIX = 'ROLE_';
+export const PRE_SEND_REFUSAL_PREFIX = 'ROLE_';
 
 /** N6: the middleware's own refusals, before any route (design C12). */
 const MIDDLEWARE_REFUSAL_CODES: Readonly<Record<string, number>> = {

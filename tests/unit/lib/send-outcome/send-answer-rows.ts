@@ -237,7 +237,7 @@ const jsonWire = (status: number, body: unknown): Wire => ({ status, contentType
 export const K1_EXTRA_ROWS: Array<{ name: string; answer: Wire }> = [
   { name: 'N5 409 PROMPT_WAITING without sendOutcome', answer: jsonWire(409, { error: 'x', code: 'PROMPT_WAITING' }) },
   { name: 'N5 503 ROSTER_CHANGED without sendOutcome', answer: jsonWire(503, { error: 'x', code: 'ROSTER_CHANGED' }) },
-  { name: 'N6 403 AUTH_REQUIRED (code on the other status)', answer: jsonWire(403, { error: 'x', code: 'AUTH_REQUIRED' }) },
+  { name: 'U2 403 AUTH_REQUIRED (code on the wrong status)', answer: jsonWire(403, { error: 'x', code: 'AUTH_REQUIRED' }) },
   { name: "N8 409 ask.sendState 'not_sent' without sendOutcome", answer: jsonWire(409, { error: 'x', ask: { sendState: 'not_sent' } }) },
   { name: "U1 500 ask.sendState 'sent' without sendOutcome", answer: jsonWire(500, { error: 'x', ask: { sendState: 'sent' } }) },
   // #4638 review b P2-1 (M14): sendOutcome not_sent that the ask disagrees with — the weaker reading (unknown) wins.

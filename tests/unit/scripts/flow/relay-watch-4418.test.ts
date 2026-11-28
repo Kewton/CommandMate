@@ -827,6 +827,7 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
       ['500 with no body', { __status: 500, raw: '' }, { outcome: 'unknown', why: 'http-500' }],
       ['502 with an unreadable body', { __status: 502, raw: '<html>bad gateway</html>' }, { outcome: 'unknown', why: 'http-502' }],
       ['409 with an unreadable body', { __status: 409, raw: 'conflict' }, { outcome: 'unknown', why: 'http-409' }],
+      // #4638 review b P3: unknown because this body is not a ChatMessage (canon S4); the server's own shape (ChatMessage + unknown) is S2 → sent.
       ['200 with sendOutcome unknown', { __status: 200, body: { sendOutcome: 'unknown' } }, { outcome: 'unknown', why: 'answered' }],
       ['409 role_condition_unmet with sendOutcome not_sent', { __status: 409, body: { code: 'role_condition_unmet', sendOutcome: 'not_sent' } }, { outcome: 'not_sent', why: 'role_condition_unmet' }],
       ['500 with sendOutcome not_sent', { __status: 500, body: { error: 'x', sendOutcome: 'not_sent' } }, { outcome: 'not_sent', why: 'http-500' }],

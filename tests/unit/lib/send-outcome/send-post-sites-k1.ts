@@ -4,21 +4,25 @@
  *
  * ## What counts as a site
  *
- * A call (`f(…)`, `a.b(…)`) with an argument — in any position: `fetch(url)` / `call(url)` take it
- * first, relay-io's `call('POST', url)` and the CLI's `postOnce(client, url)` second — that is a
- * string or template literal whose text, with each `${…}` read as `${}`, starts with `/` or `${}`
- * and whose last path segment is `send` (a query after it is allowed). So
- * `` `/api/worktrees/${id}/send` `` and `` `${base}/send` `` are sites; `createLogger('api/send')`,
- * a comment and a JSDoc are not.
+ * Every string or template literal in the file (#4638 review a P2-2: not only a call's argument)
+ * whose text, with each `${…}` read as `${}`, is a path whose last segment is `send` (a query after
+ * it is allowed), starting with `/`, `${}` or a `scheme://host[:port]`. So
+ * `` `/api/worktrees/${id}/send` ``, `` `${base}/send` `` and
+ * `` `http://localhost:${port}/api/worktrees/${id}/send` `` are sites, written as a call's argument
+ * (`fetch(url)`, relay-io's `call('POST', url)`, the CLI's `postOnce(client, url)`), inside
+ * `new URL(…)`, in an options object (`request({ url: … })`) or in a local const before the call;
+ * `createLogger('api/send')`, a comment and a JSDoc are not.
  *
  * A site is named by the innermost named function it sits in (a function or method declaration,
- * or the variable / property an arrow or function expression is given to); `<module>` otherwise.
+ * or the variable / property an arrow or function expression is given to; `<module>` otherwise),
+ * and by the innermost call or `new` whose arguments hold the literal (`fetch`, `new URL`,
+ * `request`); `<literal>` when there is none in that function (a local const).
  *
  * ## Out of range (on purpose)
  *
  * This keeps out the call someone *adds by accident*. A URL hidden on purpose — built by string
- * concatenation, kept in a variable or constant away from the call, or read from config — is not
- * seen. That is not what this guard is for.
+ * concatenation, returned by a function that makes it, or read from config — is not seen. That is
+ * not what this guard is for.
  *
  * The K1 readers' table (`send-answer-readers-k1.test.ts`) takes its columns from
  * {@link SEND_POST_SITES}: a reader added here gets a column there, not by hand.
@@ -105,7 +109,7 @@ function literalText(node: ts.Node): string | null {
   return null;
 }
 
-const SEND_URL = /^(?:\/|\$\{\})(?:.*\/)?send(?:\?.*)?$/;
+const SEND_URL = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*|\$\{\})?(?:\/.*)?\/send(?:\?.*)?$/;
 
 /** Whether a literal's text is a `/send` URL (see the module comment). */
 export function isSendUrlText(text: string): boolean {
@@ -136,17 +140,32 @@ function enclosingName(node: ts.Node): string {
   return '<module>';
 }
 
+function isFunctionLike(node: ts.Node): boolean {
+  return ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isArrowFunction(node)
+    || ts.isFunctionExpression(node) || ts.isConstructorDeclaration(node) || ts.isAccessor(node);
+}
+
+/** The innermost call or `new` whose arguments hold `node`, within its function; `<literal>` without one. */
+function holdingCall(node: ts.Node, source: ts.SourceFile): string {
+  let child: ts.Node = node;
+  for (let current: ts.Node | undefined = node.parent; current && !isFunctionLike(current); current = current.parent) {
+    if ((ts.isCallExpression(current) || ts.isNewExpression(current)) && (current.arguments ?? []).some((arg) => arg === child)) {
+      const callee = current.expression.getText(source);
+      return ts.isNewExpression(current) ? `new ${callee}` : callee;
+    }
+    child = current;
+  }
+  return '<literal>';
+}
+
 /** The `/send` POST sites in one source text. */
 export function sendPostSitesIn(file: string, text: string): SendPostSite[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
   const found: SendPostSite[] = [];
   const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node)) {
-      const hit = node.arguments.some((arg) => {
-        const literal = literalText(arg);
-        return literal !== null && isSendUrlText(literal);
-      });
-      if (hit) found.push({ file, fn: enclosingName(node), callee: node.expression.getText(source) });
+    const literal = literalText(node);
+    if (literal !== null && isSendUrlText(literal)) {
+      found.push({ file, fn: enclosingName(node), callee: holdingCall(node, source) });
     }
     ts.forEachChild(node, visit);
   };

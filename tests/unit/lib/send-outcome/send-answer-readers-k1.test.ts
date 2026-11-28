@@ -240,7 +240,7 @@ const D_ROWS: Record<string, DRow> = {
     id: 'D1', readers: SCREEN_LIKE, fact: 'unknown',
     why: 'as above; a 5xx without sendOutcome is unknown on the screen (C10)',
   },
-  'extra N6 403 AUTH_REQUIRED (code on the other status)': {
+  'extra U2 403 AUTH_REQUIRED (code on the wrong status)': {
     id: 'D5', readers: SCREEN_LIKE, fact: 'not_sent',
     why: 'the screen reads the middleware code alone; the middleware never answers this pair',
   },
