@@ -2112,6 +2112,24 @@ describe('the rows review b found unbound (#4492, opus brief §3)', () => {
     expect(line.parentRelayId).not.toBeNull();
   });
 
+  it('the would-be judgment counts the same open relays the judgment did (one read, review a P3)', () => {
+    // B → C is already open: the present rules refuse the second for the duplicate
+    // direction. With the receiving-side parent and the flag the observation refuses
+    // it for the same reason — `openBetween` is an input of both, read once.
+    boundRelay(A, B, { hops: 1, inputMessageId: requestRow() });
+    const first = openRelay(db, { from: B, to: C, allowRelayChain: true, now: NOW + 1_000 });
+    expect(first.ok).toBe(true);
+    logs.entries.length = 0;
+
+    const again = openRelay(db, { from: B, to: C, allowRelayChain: true, now: NOW + 2_000 });
+
+    expect(again.ok).toBe(false);
+    const line = requestParentLog();
+    expect(line.current).toEqual({ code: 'RELAY_DUPLICATE_PENDING', hops: null });
+    expect(line.withRequestParent).toEqual({ code: 'RELAY_DUPLICATE_PENDING', hops: null, reason: null });
+    expect(line.parentRelayId).not.toBeNull();
+  });
+
   it('a session whose tool cannot be resolved is not read as claude: the answer is error (review a P2-1)', () => {
     // B is codex and has moved on (a person typed). Read as claude, none of its
     // rows would be counted and the stale request would read as `answering`.
