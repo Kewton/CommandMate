@@ -22,8 +22,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { NO_WAIT_ENV, toolChildEnv } from '@tests/helpers/orchestrate-tool-child';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import { HEAVY_TEST_FILES, main as precheckMain } from '../../../../scripts/orchestrate/precheck.mjs';
@@ -50,6 +51,7 @@ interface HeavyModule {
     argv: string[],
     deps?: { readPs?: () => PsRead; sleep?: (ms: number) => void; now?: () => number; selfPid?: number | null; log?: (l: string) => void; error?: (l: string) => void }
   ) => number;
+  heavyWaiter: (options?: { label?: string; error?: (line: string) => void; precheckPeers?: boolean }) => () => { waitedMs: number; reads: number; unreadable: string | null };
   POLL_MS: number;
   NOTICE_MS: number;
   PS_ARGS: string[];
@@ -884,5 +886,382 @@ describe('表 K: the role by the script position, not by a word in the args (#46
         asOther: [],
       });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 表 L: a child the tests start does not wait on heavy runs (#4544 PR-c)
+// ---------------------------------------------------------------------------
+
+/**
+ * A tool started with `spawnSync` / `spawn` is its own `isMain`, so it takes the real wait of
+ * heavy-runs.mjs. Inside vitest that wait counts the sibling workers and any heavy run a test left
+ * in a temp directory: #4651's acceptance watched it count a test's fake `next build` and wait about
+ * 16 s. The fix is one env the real entries read (`CM_HEAVY_RUNS_NO_WAIT=1`), given to every such
+ * child by tests/helpers/orchestrate-tool-child.ts. These rows fix both sides:
+ *   L1  the child with the helper env does not wait, and says once that it skipped;
+ *   L2  I1: the same child with no env still waits (it is killed at the test's own timeout);
+ *   L3  I1: a value that is not `1` (`0`, empty) waits as well;
+ *   L4  the entry a tool gives its `main` (`heavyWaiter`) reads the same env and never reads `ps`.
+ * What it does not prove: that a real heavy run is absent. The fake heavy run is a `node …vitest`
+ * row this test starts and kills (`finally` / `afterEach`), so the wait has something to count.
+ */
+const HEAVY_SCRIPT = path.join(REPO_ROOT, 'scripts/orchestrate/heavy-runs.mjs');
+/** Longer than a skipped wait could ever take, shorter than the first 15 s poll a real wait sleeps. */
+const SKIP_TIMEOUT_MS = 6_000;
+/** Longer than a read of `ps`, shorter than one poll: a child still waiting is killed here. */
+const WAIT_TIMEOUT_MS = 4_000;
+
+const fakeHeavy: ChildProcess[] = [];
+afterEach(() => {
+  for (const child of fakeHeavy.splice(0)) {
+    for (const target of [child.pid ? -child.pid : 0, child.pid ?? 0]) {
+      try {
+        if (target) process.kill(target, 'SIGKILL');
+      } catch {
+        // gone already
+      }
+    }
+  }
+});
+
+const syncSleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * A heavy run the real `ps` counts, in the shape the brief names: a `node <tmp>/node_modules/.bin/
+ * vitest run` this test starts, detached so it is not the child waiter's ancestor. It only sleeps,
+ * so it lives a few seconds at most (killed in afterEach).
+ *
+ * Started as bare `node`, not `process.execPath`: macOS cuts `comm` to 16 characters, so a
+ * `/opt/homebrew/…` path reads as `/opt/homebrew/Ce…` and `isHeavyRow` (which matches `node` by
+ * base name) does not count it — a wait against that row would return at once and this test would
+ * pass without ever exercising the wait.
+ */
+function startFakeHeavyRun(): void {
+  const bin = path.join(tmp, 'fake-heavy', 'node_modules', '.bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const script = path.join(bin, 'vitest');
+  fs.writeFileSync(script, 'setTimeout(() => {}, 8000);\n');
+  const child = spawn('node', [script, 'run'], { detached: true, stdio: 'ignore' });
+  child.unref();
+  fakeHeavy.push(child);
+  // The row exists once node has exec'd; a `wait` that reads `ps` in the same instant must see it.
+  for (let tries = 0; tries < 200; tries++) {
+    const table = spawnSync('ps', PS_ARGS_LABELED, { encoding: 'utf8' }).stdout ?? '';
+    if (table.split('\n').some((line) => Number(line.trim().split(/\s+/)[0]) === child.pid)) return;
+    syncSleep(5);
+  }
+  throw new Error('the fake heavy run never showed up in ps');
+}
+
+/** `pid` and `args` only: enough to see the row, and no comm to misread. */
+const PS_ARGS_LABELED = ['-axo', 'pid=,args='];
+
+const waitingLines = (stderr: string | null): string[] =>
+  (stderr ?? '').split('\n').filter((line) => /waiting \d+s for \d+ heavy run\(s\)/.test(line));
+
+const skippedLines = (stderr: string | null): string[] =>
+  (stderr ?? '').split('\n').filter((line) => line.includes('heavy-run wait skipped'));
+
+describe('表 L: a child the tests start does not wait on heavy runs (#4544 PR-c)', () => {
+  it('L1: the helper env makes the wait return at once, with one skip line and no waiting line', () => {
+    startFakeHeavyRun();
+    const started = Date.now();
+    const r = spawnSync(process.execPath, [HEAVY_SCRIPT, 'wait'], {
+      encoding: 'utf8',
+      timeout: SKIP_TIMEOUT_MS,
+      env: toolChildEnv(process.env),
+    });
+    const elapsed = Date.now() - started;
+
+    expect(r.signal, `the child was still waiting when its ${SKIP_TIMEOUT_MS}ms guard fired`).toBeNull();
+    expect(r.status).toBe(0);
+    expect(waitingLines(r.stderr)).toEqual([]);
+    const skipped = skippedLines(r.stderr);
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0]).toContain(`${NO_WAIT_ENV}=1`);
+    expect(elapsed).toBeLessThan(SKIP_TIMEOUT_MS);
+  });
+
+  it('L2 (I1): with no env the same child still waits — the fake heavy run holds it past its timeout', () => {
+    startFakeHeavyRun();
+    const r = spawnSync(process.execPath, [HEAVY_SCRIPT, 'wait'], {
+      encoding: 'utf8',
+      timeout: WAIT_TIMEOUT_MS,
+      env: toolChildEnv(process.env, { noWait: null }),
+    });
+    expect(r.signal).toBeTruthy();
+    expect(waitingLines(r.stderr).length).toBeGreaterThanOrEqual(1);
+    expect(skippedLines(r.stderr)).toEqual([]);
+  });
+
+  // L3: the mark turns the wait off only at exactly `1`; `0` and empty are "not asked".
+  it.each([['a value of 0', '0'], ['an empty value', '']])('L3 (I1): %s still waits', (_name, value) => {
+    startFakeHeavyRun();
+    const r = spawnSync(process.execPath, [HEAVY_SCRIPT, 'wait'], {
+      encoding: 'utf8',
+      timeout: WAIT_TIMEOUT_MS,
+      env: toolChildEnv(process.env, { noWait: value }),
+    });
+    expect(r.signal).toBeTruthy();
+    expect(waitingLines(r.stderr).length).toBeGreaterThanOrEqual(1);
+    expect(skippedLines(r.stderr)).toEqual([]);
+  });
+
+  it('L4: heavyWaiter (what an entry gives its main) reads the env and returns without reading ps', async () => {
+    const { heavyWaiter } = await loadHeavy();
+    const lines: string[] = [];
+    const before = process.env[NO_WAIT_ENV];
+    process.env[NO_WAIT_ENV] = '1';
+    try {
+      const waited = heavyWaiter({ label: 'x', error: (line: string) => lines.push(line) })();
+      expect(waited).toEqual({ waitedMs: 0, reads: 0, unreadable: null });
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('x: heavy-run wait skipped');
+      expect(lines[0]).toContain(`${NO_WAIT_ENV}=1`);
+    } finally {
+      if (before === undefined) delete process.env[NO_WAIT_ENV];
+      else process.env[NO_WAIT_ENV] = before;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 表 L: the static count — every child that starts one of the five tools goes through the helper
+// ---------------------------------------------------------------------------
+
+const TOOL_FIVE = ['merge-pr', 'merge-train', 'precheck', 'wait-verify', 'heavy-runs'];
+
+/** The tool a text names, if any (`path.join(REPO, 'scripts/orchestrate/merge-pr.mjs')`). */
+function toolIn(text: string): string | null {
+  const m = /scripts\/orchestrate\/(merge-pr|merge-train|precheck|wait-verify|heavy-runs)\.mjs/.exec(text);
+  return m ? m[1] : null;
+}
+
+/**
+ * `source` with everything but code blanked out (string and template bodies, and comments, become
+ * spaces; length and offsets are kept). A scan over this text cannot read a `spawnSync(` written in a
+ * comment or inside a test's own fixture string as a real call — this file has both, and without the
+ * mask they read as unhelped children of tools.
+ */
+function codeOnly(source: string): string {
+  const out = source.split('');
+  let i = 0;
+  let quote: string | null = null;
+  let line = false;
+  let block = false;
+  while (i < source.length) {
+    const c = source[i];
+    const n = source[i + 1];
+    const blank = () => {
+      out[i] = c === '\n' ? '\n' : ' ';
+    };
+    if (line) {
+      if (c === '\n') line = false;
+      else blank();
+      i++;
+    } else if (block) {
+      if (c === '*' && n === '/') {
+        out[i] = ' ';
+        out[i + 1] = ' ';
+        block = false;
+        i += 2;
+      } else {
+        blank();
+        i++;
+      }
+    } else if (quote) {
+      if (c === '\\') {
+        blank();
+        if (i + 1 < source.length) out[i + 1] = ' ';
+        i += 2;
+      } else {
+        blank();
+        if (c === quote) quote = null;
+        i++;
+      }
+    } else if (c === '/' && n === '/') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      line = true;
+      i += 2;
+    } else if (c === '/' && n === '*') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      block = true;
+      i += 2;
+    } else if (c === '"' || c === "'" || c === '`') {
+      out[i] = ' ';
+      quote = c;
+      i++;
+    } else i++;
+  }
+  return out.join('');
+}
+
+/** The text of the call whose `(` is at `from`, up to its matching `)` (offsets from `source`). */
+function callText(source: string, from: number): string {
+  let depth = 1;
+  let i = from;
+  let quote: string | null = null;
+  let line = false;
+  let block = false;
+  while (i < source.length && depth > 0) {
+    const c = source[i];
+    const n = source[i + 1];
+    if (line) {
+      if (c === '\n') line = false;
+      i++;
+    } else if (block) {
+      if (c === '*' && n === '/') {
+        block = false;
+        i += 2;
+      } else i++;
+    } else if (quote) {
+      if (c === '\\') i += 2;
+      else {
+        if (c === quote) quote = null;
+        i++;
+      }
+    } else if (c === '/' && n === '/') {
+      line = true;
+      i += 2;
+    } else if (c === '/' && n === '*') {
+      block = true;
+      i += 2;
+    } else if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      i++;
+    } else {
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      i++;
+    }
+  }
+  return source.slice(from, i - 1);
+}
+
+type Declaration = { name: string; value: string };
+
+/**
+ * The declarations whose value is exactly one path (`path.join(…)`) or one string literal, read
+ * from code positions only. `const block = find('…/precheck.mjs')` is not one: the value is a call
+ * whose result is unknown, and counting it would make the scan say "a child" for a file that never
+ * starts one.
+ */
+function pathDeclarations(source: string): Declaration[] {
+  const code = codeOnly(source);
+  const out: Declaration[] = [];
+  for (const m of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*/g)) {
+    const at = (m.index ?? 0) + m[0].length;
+    if (source.startsWith('path.join(', at)) {
+      out.push({ name: m[1], value: callText(source, at + 'path.join('.length) });
+    } else if (source[at] === '"' || source[at] === "'") {
+      const end = source.indexOf(source[at], at + 1);
+      if (end > at) out.push({ name: m[1], value: source.slice(at, end + 1) });
+    }
+  }
+  return out;
+}
+
+interface ToolChildSite {
+  tool: string;
+  starter: string;
+  guarded: boolean;
+}
+
+/**
+ * Every place a test file gives one of the five tool scripts to `spawn*` / `exec*`, and whether that
+ * call gets the helper's env. A path named directly in the call counts; so does one held in a
+ * module-level path declaration (`const SCRIPT = path.join(REPO, '…/merge-pr.mjs')`), which is why
+ * the scan follows names at all. The env counts when the call passes `toolChildEnv(…)` itself or
+ * `env: <name>` where `<name>` was declared as one. Over-inclusive on purpose: a call that merely
+ * names such a declaration counts too (the monitor's `tool === 'contract.mjs' ? CONTRACT :
+ * WAIT_VERIFY` is the wait-verify child it may become).
+ */
+function toolChildSites(source: string): ToolChildSite[] {
+  const code = codeOnly(source);
+  const paths = pathDeclarations(source).filter((d) => toolIn(d.value));
+  const helpers = helperNames(source);
+  const helperCall = new RegExp(`\\b(?:${helpers.join('|')})\\s*\\(`);
+  // `const env = toolChildEnv(…)`: a call that passes `env: env` is helped on the line above.
+  const envVars = new Set(
+    [...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]*)/g)]
+      .filter((m) => helperCall.test(m[2]))
+      .map((m) => m[1]),
+  );
+  const out: ToolChildSite[] = [];
+  for (const m of code.matchAll(/(?<![\w$.])(spawnSync|spawn|execFileSync|execFile|execSync|exec)\s*\(/g)) {
+    const args = callText(source, (m.index ?? 0) + m[0].length);
+    const named = paths.find((d) => new RegExp(`\\b${d.name}\\b`).test(args));
+    const tool = toolIn(args) ?? (named ? toolIn(named.value) : null);
+    if (!tool) continue;
+    // `env: env`, or the shorthand `{ …, env }`.
+    const envName = /\benv\s*:\s*([A-Za-z_$][\w$]*)/.exec(args)?.[1]
+      ?? (/(?:^|[,{]\s*)env\s*(?=[,}])/.test(args) ? 'env' : undefined);
+    const guarded = helperCall.test(args) || (envName !== undefined && envVars.has(envName));
+    out.push({ tool, starter: m[1], guarded });
+  }
+  return out;
+}
+
+/** The helper's exported name, and whatever a file renames it to on import. */
+function helperNames(source: string): string[] {
+  const names = ['toolChildEnv'];
+  const imports = /import\s*\{([^}]*)\}\s*from\s*['"][^'"]*orchestrate-tool-child['"]/g;
+  for (const m of source.matchAll(imports)) {
+    const alias = /\btoolChildEnv\s+as\s+([A-Za-z_$][\w$]*)/.exec(m[1]);
+    if (alias) names.push(alias[1]);
+  }
+  return names;
+}
+
+/** The `tests/` sources a spawn can be written in (the fixtures' own data is not test code). */
+function testSources(dir = path.join(REPO_ROOT, 'tests')): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== 'fixtures' && entry.name !== 'node_modules') out.push(...testSources(p));
+    } else if (/\.(ts|mjs)$/.test(entry.name)) out.push(p);
+  }
+  return out;
+}
+
+describe('表 L: the static count of tool children (#4544 PR-c 4)', () => {
+  it('every test that starts one of the five tools as a child passes the helper env', () => {
+    const sites: { file: string; site: ToolChildSite }[] = [];
+    for (const file of testSources()) {
+      for (const site of toolChildSites(fs.readFileSync(file, 'utf8'))) {
+        sites.push({ file: path.relative(REPO_ROOT, file), site });
+      }
+    }
+    const unguarded = sites.filter((s) => !s.site.guarded).map((s) => `${s.file}: ${s.site.starter} of ${s.site.tool}`);
+    expect(unguarded).toEqual([]);
+    // Today the two the brief names — the queue's real merge-pr and the monitor's wait-verify — plus
+    // this file's own `heavy-runs.mjs wait` children. Fewer would mean the count stopped looking.
+    expect(sites.length).toBeGreaterThanOrEqual(2);
+    expect([...new Set(sites.map((s) => s.site.tool))]).toEqual(expect.arrayContaining(['merge-pr', 'wait-verify', 'heavy-runs']));
+  });
+
+  it('the count is not vacuous: an unhelped spawn of each of the five is a finding', () => {
+    for (const tool of TOOL_FIVE) {
+      const source = [
+        `const SCRIPT = path.join(REPO, 'scripts/orchestrate/${tool}.mjs');`,
+        "const r = spawnSync(process.execPath, [SCRIPT, '--x'], { encoding: 'utf8' });",
+        '',
+      ].join('\n');
+      expect(toolChildSites(source), tool).toEqual([{ tool, starter: 'spawnSync', guarded: false }]);
+    }
+    // ...and the helped form is not flagged, so the rule is about the env and nothing else.
+    const helped = [
+      "const SCRIPT = path.join(REPO, 'scripts/orchestrate/precheck.mjs');",
+      'const r = spawnSync(process.execPath, [SCRIPT], { env: toolChildEnv(process.env) });',
+      '',
+    ].join('\n');
+    expect(toolChildSites(helped)).toEqual([{ tool: 'precheck', starter: 'spawnSync', guarded: true }]);
+    // A binding that is not a single path (a comment or a string that merely mentions the tool) is
+    // not counted, so the count cannot be widened into "every file that says the word".
+    expect(toolChildSites("const block = find('scripts/orchestrate/precheck.mjs');\nspawnSync('bash', ['-n'], { input: block });\n")).toEqual([]);
   });
 });
