@@ -23,6 +23,7 @@ import {
   MAX_PATTERN_LENGTH,
   MAX_TITLE_LENGTH,
   PROMPT_TYPES,
+  resolveVerifyRunBy,
 } from '@/lib/tasks/contract-parser';
 import { DEFAULT_TIMEOUT_SEC, RESERVED_GATE_IDS } from '@/lib/verification/verify-config';
 import { removeTempDir } from '@tests/helpers/temp-dir';
@@ -675,5 +676,27 @@ describe('parseTaskContract — verify.runBy (Issue #4653)', () => {
     expect(issuesOf(`${MINIMAL}verify:\n  runby: sender\n`)).toContain(
       'verify: unknown key "runby" (v1 is a closed set)'
     );
+  });
+});
+
+/**
+ * Issue #4653 (s14 t3, review b P3): an omitted runBy is not stored — the default is
+ * resolved by `resolveVerifyRunBy` on read, as docs/design/task-contract.md says —
+ * and `runBy: ~` / `runBy: null` read as omitted.
+ */
+describe('parseTaskContract — verify.runBy omitted is not stored (Issue #4653)', () => {
+  it('leaves runBy out of the parse result when the contract omits it, with or without a verify block', () => {
+    for (const yaml of [MINIMAL, `${MINIMAL}verify:\n  gates: [lint]\n`]) {
+      const verify = parseTaskContract(yaml, 'task.yaml').verify;
+      expect('runBy' in verify, yaml).toBe(false);
+      expect(resolveVerifyRunBy(verify)).toBe('agent');
+    }
+  });
+
+  it.each(['~', 'null'])('reads runBy: %s as omitted (not stored, no issue)', (value) => {
+    const verify = parseTaskContract(`${MINIMAL}verify:\n  gates: [lint]\n  runBy: ${value}\n`, 'task.yaml').verify;
+    expect('runBy' in verify).toBe(false);
+    expect(verify.gates).toEqual(['lint']);
+    expect(resolveVerifyRunBy(verify)).toBe('agent');
   });
 });

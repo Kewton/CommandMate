@@ -517,3 +517,35 @@ describe('verify.runBy: the two forms of the completion row (Issue #4653)', () =
     );
   });
 });
+
+/**
+ * Issue #4653 (s14 t3, reviews a P1 / b P2·P3): the rows the runBy change wrote or
+ * moved, pinned to the character. Two words alone let a sender row that says
+ * 「実行しないが、すべて通ること」 through, and a substring of the no-gates row let
+ * one character of it change.
+ */
+describe('verify.runBy: the gate rows to the character (Issue #4653)', () => {
+  const SENDER_ROW =
+    '- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（ゲートとしてはあなたは実行しない。自己確認はタスクの手順のコマンドだけ）: ' +
+    'work-evidence（commit または未 commit の変更が存在すること） / scope（変更ファイルが scope.allow の内側に収まっていること） / ' +
+    'npm run lint / npm run test:unit';
+  const NO_GATES_ROW = '- 完了条件: .commandmate/verify.yaml に検証ゲートが宣言されていないため、検証コマンドは無い';
+
+  /** The preamble rows, one per line. */
+  const rowsOf = (message: string): string[] => message.slice(0, message.indexOf('\n\n## タスク\n')).split('\n');
+
+  it('runBy: sender writes the whole gate row: the sender runs the gates, the agent keeps its self-check', () => {
+    const sender = contract('verify:\n  gates: [lint, unit]\n  runBy: sender\n');
+    expect(rowsOf(composeContractMessage(sender, CONFIG))).toContain(SENDER_ROW);
+  });
+
+  it('runBy: sender with no gates declared writes the same no-gates row as the agent', () => {
+    const sender = contract('verify:\n  runBy: sender\n');
+    expect(rowsOf(composeContractMessage(sender, null))).toContain(NO_GATES_ROW);
+    expect(composeContractMessage(sender, null)).toBe(composeContractMessage(contract(), null));
+  });
+
+  it('a contract without runBy and no gates declared writes the whole no-gates row', () => {
+    expect(rowsOf(composeContractMessage(contract(), null))).toContain(NO_GATES_ROW);
+  });
+});
