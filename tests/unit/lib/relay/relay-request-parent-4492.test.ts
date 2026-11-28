@@ -35,9 +35,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const inject = vi.hoisted(() => ({
   rowReadThrows: false,
   rangeReadThrows: false,
-  listThrows: false,
   bindingThrows: false,
-  relayReadThrows: false,
+  /** How often each of the three flags above actually threw (T4 for the old I8 rows). */
+  thrown: { row: 0, range: 0, binding: 0 } as Record<string, number>,
+  /** Every caller's `resolveSessionTarget` throws — the judgment's own included (warn order). */
+  resolveEverywhere: false,
   listReturnsEmpty: false,
   requestParentLogThrows: false,
   /**
@@ -93,12 +95,18 @@ vi.mock('@/lib/db/chat-db', async (importOriginal) => {
     ...actual,
     getActiveMessageWithRowId: (...args: Parameters<typeof actual.getActiveMessageWithRowId>) => {
       if (gate.hit('row0')) throw new Error('request row read injected');
-      if (inject.rowReadThrows) throw new Error('request row read injected');
+      if (inject.rowReadThrows) {
+        inject.thrown.row += 1;
+        throw new Error('request row read injected');
+      }
       return actual.getActiveMessageWithRowId(...args);
     },
     getMessagesAfterRowId: (...args: Parameters<typeof actual.getMessagesAfterRowId>) => {
       if (gate.hit('range')) throw new Error('range read injected');
-      if (inject.rangeReadThrows) throw new Error('range read injected');
+      if (inject.rangeReadThrows) {
+        inject.thrown.range += 1;
+        throw new Error('range read injected');
+      }
       return actual.getMessagesAfterRowId(...args);
     },
   };
@@ -110,19 +118,20 @@ vi.mock('@/lib/db/relay-db', async (importOriginal) => {
     ...actual,
     listOpenRelaysTo: (...args: Parameters<typeof actual.listOpenRelaysTo>) => {
       if (gate.hit('list')) throw new Error('candidate list injected');
-      if (inject.listThrows) throw new Error('candidate list injected');
       // "The observation finds no parent, over the same rows": no candidates at all.
       if (inject.listReturnsEmpty) return [];
       return actual.listOpenRelaysTo(...args);
     },
     getRelayBinding: (...args: Parameters<typeof actual.getRelayBinding>) => {
       if (gate.hit('binding')) throw new Error('binding read injected');
-      if (inject.bindingThrows) throw new Error('binding read injected');
+      if (inject.bindingThrows) {
+        inject.thrown.binding += 1;
+        throw new Error('binding read injected');
+      }
       return actual.getRelayBinding(...args);
     },
     getRelayById: (...args: Parameters<typeof actual.getRelayById>) => {
       if (gate.hit('relayById')) throw new Error('relay read injected');
-      if (inject.relayReadThrows) throw new Error('relay read injected');
       return actual.getRelayById(...args);
     },
   };
@@ -133,6 +142,7 @@ vi.mock('@/lib/session/resolve-session-target', async (importOriginal) => {
   return {
     ...actual,
     resolveSessionTarget: (...args: Parameters<typeof actual.resolveSessionTarget>) => {
+      if (inject.resolveEverywhere) throw new Error('session resolve injected everywhere');
       if (gate.hit('resolve')) throw new Error('session resolve injected');
       return actual.resolveSessionTarget(...args);
     },
@@ -394,9 +404,9 @@ function allLogs(): typeof logs.entries {
 function clearInjections(): void {
   inject.rowReadThrows = false;
   inject.rangeReadThrows = false;
-  inject.listThrows = false;
   inject.bindingThrows = false;
-  inject.relayReadThrows = false;
+  inject.resolveEverywhere = false;
+  for (const key of Object.keys(inject.thrown)) inject.thrown[key] = 0;
   inject.listReturnsEmpty = false;
   inject.requestParentLogThrows = false;
   inject.point = null;
@@ -1070,7 +1080,7 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
   }
 
   /** What to make the observation's reads do; nothing changes the seeded rows. */
-  type Scenario = { break?: 'range' | 'row' | 'list' | 'binding' | 'relay' | 'log' };
+  type Scenario = { break?: 'range' | 'row' | 'list' | 'binding' | 'log' };
 
   function run(refused: boolean, allowRelayChain: boolean, scenario: Scenario) {
     seedScenario(refused, allowRelayChain);
@@ -1081,10 +1091,10 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
     if (scenario.break === 'range') inject.rangeReadThrows = true;
     if (scenario.break === 'row') inject.rowReadThrows = true;
     if (scenario.break === 'binding') inject.bindingThrows = true;
-    if (scenario.break === 'relay') inject.relayReadThrows = true;
     if (scenario.break === 'log') inject.requestParentLogThrows = true;
 
     const result = openRelay(db, { from: B, to: C, allowRelayChain, now: NOW + 1_000 });
+    const thrown = { ...inject.thrown };
 
     const systemLines = (
       db
@@ -1100,6 +1110,7 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
       systemLines,
       // N0: the run's own observation line, so the control can be shown to be one.
       line: requestParentLog(),
+      thrown,
       // The observation's own lines, by level: judgeRelayCreation owes none at all.
       warns: logs.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.action),
       infos: logs.entries.filter((entry) => entry.level === 'info').map((entry) => entry.action),
@@ -1113,8 +1124,14 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
   ])('%s: same answer, same rows, same system lines however the observation reads', (label, refused, allow) => {
     const observing = run(refused, allow, {});
     const noParent = run(refused, allow, { break: 'list' });
-    for (const broken of ['range', 'row', 'binding', 'relay', 'log'] as const) {
+    // o-r1 §1-1: the `relay` injection this list once had never reached the ledger
+    // read (no relay row in this scenario) and is gone; the new I8 below injects it
+    // where it is reached. Every injection left is asserted to have thrown (T4).
+    for (const broken of ['range', 'row', 'binding', 'log'] as const) {
       const other = run(refused, allow, { break: broken });
+      if (broken !== 'log') {
+        expect(other.thrown[broken], `${label}: ${broken} was read and threw`).toBeGreaterThanOrEqual(1);
+      }
 
       expect(other.answer, `${label}: answer with ${broken} broken`).toEqual(observing.answer);
       expect(other.data, `${label}: rows with ${broken} broken`).toBe(observing.data);
@@ -1221,6 +1238,8 @@ interface WorldRow {
   instanceId: string;
   cliToolId: string;
   archived: boolean;
+  /** Its rowid when read back from a database; else its place in `rows` (1-based). */
+  rowid?: number;
 }
 
 interface World {
@@ -1244,6 +1263,12 @@ interface RefCandidate {
   relay: string;
   state: 'answering' | 'broken' | 'indeterminate';
   reason: string | null;
+  /** The ledger's columns the log carries per candidate (o-r1 §1-2). */
+  sendState: string | null;
+  bindMode: string;
+  hops: number;
+  /** The request row's rowid, once it was read. */
+  requestRowId: number | null;
   brokenBy?: RefBrokenBy;
 }
 
@@ -1294,8 +1319,11 @@ function describeWorldRow(row: WorldRow): RefBrokenBy {
 
 /** Design §2.1 `findRequestParent(db, B)`, line by line, over a {@link World}. */
 function reference(world: World, injected: InjectPoint | null = null): RefAnswer {
+  // One synthetic row stands for "nothing could be read" (§2.4: results = [indeterminate('error')]).
   const setupError = (where: string): RefAnswer => ({
-    results: [{ relay: '', state: 'indeterminate', reason: 'error' }],
+    results: [
+      { relay: '', state: 'indeterminate', reason: 'error', sendState: null, bindMode: 'unknown', hops: 0, requestRowId: null },
+    ],
     parentHops: null,
     parent: null,
     error: `Error@${where}`,
@@ -1311,41 +1339,53 @@ function reference(world: World, injected: InjectPoint | null = null): RefAnswer
     )
     .sort((left, right) => left.createdAt - right.createdAt);
   // openInputIds = { R.input_message_id | R ∈ candidates, R.input_message_id がある }
+  // The binding is read here, to build the candidates' set of input rows — a read of
+  // the CANDIDATE LIST, not of one candidate — so its failure is the setup's failure
+  // (PM 11-29, o-r1 §1-3): `results: [indeterminate('error')]`, like the list itself.
   if (injected === 'binding' && candidates.length > 0) return setupError('list');
   const openInputIds = new Set(candidates.map((relay) => relay.inputRow).filter((key): key is string => key !== null));
-  const rowidOf = (row: WorldRow): number => world.rows.indexOf(row) + 1;
+  const rowidOf = (row: WorldRow): number => row.rowid ?? world.rows.indexOf(row) + 1;
 
   const results: RefCandidate[] = [];
   const answering: Array<{ relay: WorldRelay; rowid: number }> = [];
   let error: string | null = null;
   for (const relay of candidates) {
-    const failed = (): void => {
+    const base = { relay: relay.key, sendState: relay.sendState, bindMode: relay.bindMode, hops: relay.hops };
+    // The FIRST failing candidate names the error (o-r1 §1-5): later ones do not overwrite it.
+    const failed = (requestRowId: number | null): void => {
       error ??= `Error@candidate:${relay.key}`;
-      results.push({ relay: relay.key, state: 'indeterminate', reason: 'error' });
+      results.push({ ...base, state: 'indeterminate', reason: 'error', requestRowId });
     };
     // if R.send_state ≠ 'sent' or R.input_message_id が無い: indeterminate(R, R.send_state)
     if (relay.sendState !== 'sent' || relay.inputRow === null) {
-      results.push({ relay: relay.key, state: 'indeterminate', reason: relay.sendState });
+      results.push({ ...base, state: 'indeterminate', reason: relay.sendState, requestRowId: null });
       continue;
     }
     // row0 = … WHERE id = R.input_message_id AND 有効（archived でない）
     if (injected === 'row0') {
-      failed();
+      failed(null);
       continue;
     }
     const row0 = world.rows.find((row) => row.key === relay.inputRow && !row.archived);
     if (!row0) {
-      results.push({ relay: relay.key, state: 'indeterminate', reason: 'input_row_missing' });
+      results.push({ ...base, state: 'indeterminate', reason: 'input_row_missing', requestRowId: null });
       continue;
     }
     // rows = … WHERE worktree_id = B AND rowid > row0.rowid ORDER BY rowid LIMIT 501
     if (injected === 'range') {
-      failed();
+      failed(rowidOf(row0));
       continue;
     }
     const rows = world.rows
       .filter((row) => row.worktreeId === world.self.worktreeId && rowidOf(row) > rowidOf(row0))
       .slice(0, DESIGN_SCAN_LIMIT + 1);
+    // if rows が 501 行: indeterminate('scan_limit') — checked BEFORE the scan, not after
+    // it (PM 11-29, o-r1 §1-4): the answer is `scan_limit` whatever the rows say, so
+    // they are not read, and a read the scan would have made cannot fail it.
+    if (rows.length > DESIGN_SCAN_LIMIT) {
+      results.push({ ...base, state: 'indeterminate', reason: 'scan_limit', requestRowId: rowidOf(row0) });
+      continue;
+    }
     let anchor = row0;
     let state: RefCandidate['state'] = 'answering';
     let reason: string | null = null;
@@ -1391,16 +1431,10 @@ function reference(world: World, injected: InjectPoint | null = null): RefAnswer
       break;
     }
     if (threw) {
-      failed();
+      failed(rowidOf(row0));
       continue;
     }
-    // if rows が 501 行: indeterminate('scan_limit')
-    if (rows.length > DESIGN_SCAN_LIMIT) {
-      state = 'indeterminate';
-      reason = 'scan_limit';
-      brokenBy = undefined;
-    }
-    results.push({ relay: relay.key, state, reason, ...(brokenBy ? { brokenBy } : {}) });
+    results.push({ ...base, state, reason, requestRowId: rowidOf(row0), ...(brokenBy ? { brokenBy } : {}) });
     if (state === 'answering') answering.push({ relay, rowid: rowidOf(row0) });
   }
 
@@ -1614,6 +1648,10 @@ function productAnswer(found: ReturnType<typeof findRequestParent>, world: World
       relay: key(candidate.relayId) ?? '',
       state: candidate.state,
       reason: candidate.reason,
+      sendState: candidate.sendState,
+      bindMode: candidate.bindMode,
+      hops: candidate.hops,
+      requestRowId: candidate.requestRowId,
       ...(candidate.brokenBy ? { brokenBy: candidate.brokenBy } : {}),
     })),
     parentHops: found.parentHops,
@@ -1640,11 +1678,12 @@ function worldFromDb(): World {
   const rows = (
     db
       .prepare(
-        `SELECT id, worktree_id, role, message_type, request_id, content, timestamp, instance_id,
+        `SELECT rowid AS rowid, id, worktree_id, role, message_type, request_id, content, timestamp, instance_id,
                 cli_tool_id, archived
          FROM chat_messages ORDER BY rowid`
       )
       .all() as Array<{
+      rowid: number;
       id: string;
       worktree_id: string;
       role: 'user' | 'assistant';
@@ -1667,6 +1706,7 @@ function worldFromDb(): World {
     instanceId: row.instance_id ?? row.cli_tool_id ?? 'claude',
     cliToolId: row.cli_tool_id ?? 'claude',
     archived: row.archived === 1,
+    rowid: row.rowid,
   }));
   const relays = (
     db
@@ -2196,6 +2236,67 @@ describe('the rows review b found unbound (#4492, opus brief §3)', () => {
   });
 });
 
+describe('the cap, the first error and the order of the existing warnings (#4492, o-r1)', () => {
+  it('the cap is looked at before the scan: a throw the scan would have hit does not happen (o-r1 §1-4)', () => {
+    // 501 rows after the request, one of them a relay row of somebody else's relay
+    // (its read is the one made to throw). The cap answers first; the read is never made.
+    const over: World = scanWorld({ read: 501, filler: 'otherInstance', last: 'otherInstance' });
+    over.rows.splice(200, 0, bRow('relay-row', NOW + 150, { messageType: 'relay', requestId: `relay:${RELAY_ID.other}` }));
+    over.rows.pop();
+    over.relays.push(
+      worldRelay('other', { from: C, state: 'delivered', bindMode: 'legacy', sendState: null, inputRow: null, hops: 3 })
+    );
+    const product = runWorld(over, 'relayById');
+    expect(product).toEqual(reference(over, 'relayById'));
+    expect(product.results[0]).toMatchObject({ state: 'indeterminate', reason: 'scan_limit' });
+    expect(product.error).toBeNull();
+    // Not reached, deliberately: this row pins the order, so the injection's silence IS the claim.
+    expect(inject.calls.relayById).toBe(0);
+
+    // The control, one row fewer: the same relay row is read, and the throw is reached (T4).
+    const under: World = { ...over, rows: over.rows.slice(0, -1) };
+    const read = runWorld(under, 'relayById');
+    expect(read).toEqual(reference(under, 'relayById'));
+    expect(inject.calls.relayById).toBeGreaterThanOrEqual(1);
+    expect(read.results[0]).toMatchObject({ state: 'indeterminate', reason: 'error' });
+  });
+
+  it('two candidates failing: the error names the first one (o-r1 §1-5)', () => {
+    const world: World = {
+      self: B,
+      selfTool: 'codex',
+      rows: [bRow('row0', NOW), bRow('row1', NOW + 1, { instanceId: 'codex-2' })],
+      relays: [
+        worldRelay('R', { createdAt: NOW - 5_000 }),
+        worldRelay('R2', { from: D, inputRow: 'row1', hops: 2, createdAt: NOW - 4_000 }),
+      ],
+    };
+    const product = runWorld(world, 'range');
+    expect(inject.calls.range).toBe(2);
+    expect(product).toEqual(reference(world, 'range'));
+    expect(product.results.map((candidate) => candidate.reason)).toEqual(['error', 'error']);
+    expect(product.error).toBe('Error@candidate:R');
+  });
+
+  it('the existing warnings come in develop\'s order: parent lookup, then the ends\' tools (o-r1 §2-1)', () => {
+    // Every resolve throws — the judgment's own as well — so each existing reader warns.
+    boundRelay(A, B, { inputMessageId: requestRow() });
+    inject.resolveEverywhere = true;
+
+    openRelay(db, { from: B, to: C, now: NOW + 1_000 });
+
+    expect(logs.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.action)).toEqual([
+      // findParentRelayHops → resolveRelaySession (the observation's own strict read adds none)
+      'relay-session-resolve-failed',
+      // rule 0: the from end, and the to end twice (#4496)
+      'relay-endpoint-tool-unreadable',
+      'relay-endpoint-tool-unreadable',
+      'relay-endpoint-tool-unreadable',
+    ]);
+    expect(requestParentLog().error).toBe('Error@resolve');
+  });
+});
+
 describe('I8 with every read of the observation throwing, one at a time (#4492, opus brief §3-4)', () => {
   type Variant = 'observing' | 'noParent' | InjectPoint | 'log';
 
@@ -2257,9 +2358,13 @@ describe('I8 with every read of the observation throwing, one at a time (#4492, 
     expect(observing.warns).toEqual([]);
     expect(observing.systemLines).toHaveLength(refused ? 0 : 1);
 
+    expect(observing.line.enforced, label).toBe(false);
+    expect(observing.line.candidateCount, label).toBe(1);
     for (const variant of ['noParent', 'resolve', 'list', 'binding', 'row0', 'range', 'relayById', 'log'] as const) {
       const other = run(refused, allow, variant);
       const what = `${label}: ${variant}`;
+      // o-r1 §1-2: PR1 says on every line that it judged nothing.
+      expect(other.line.enforced, what).toBe(false);
       expect(other.answer, what).toEqual(observing.answer);
       expect(other.data, what).toBe(observing.data);
       expect(other.systemLines, what).toEqual(observing.systemLines);
@@ -2284,6 +2389,11 @@ describe('I8 with every read of the observation throwing, one at a time (#4492, 
       // T4: this read was made by the observation, and its failure is on the line (MF).
       expect(other.calls[variant], what).toBeGreaterThanOrEqual(1);
       expect(other.line.error, what).toBe(expectedError(variant, other.relayId));
+      // A setup failure is one synthetic candidate, and the count says so (o-r1 §1-2).
+      if (variant === 'resolve' || variant === 'list' || variant === 'binding') {
+        expect(other.line.candidateCount, what).toBe(1);
+        expect(other.line.results, what).toEqual([expect.objectContaining({ relayId: '', reason: 'error' })]);
+      }
       expect(other.line.parentRelayId, what).toBeNull();
       expect((other.line.withRequestParent as { code: unknown }).code, what).toBe(
         (observing.line.current as { code: unknown }).code
