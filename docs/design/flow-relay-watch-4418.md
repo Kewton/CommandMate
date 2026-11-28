@@ -75,20 +75,23 @@ relayWatch:
 
 - 問題: `isRunning` を読んでから送るまでに PM が止まると、素の `POST /send` は停止中のセッションを起動する（`src/app/api/worktrees/[id]/send/route.ts` の `if (!running)` → `startSessionForSend`）
 - 既存の API だけで閉じる経路: send の `expectedRole: { injectionFingerprint, sessionGeneration }`（#4116。何も保存しない条件）。`sessionGeneration` を付けた送信は、PM が動いていなければ起動の**前**に `refuseGonePinnedProcess` が 409 `role_condition_unmet` で断り（何も打たず、起動もしない）、別の世代に入れ替わっていれば最初のキーの直前（`roleConditionBoundary`）で断る
-- 手順（`relay-io.mjs notify`）: `GET /api/worktrees/:pm/instances/roles` で PM の `application.launched`（今の世代と一致するときだけ返る起動の記録）を読み、その `sessionGeneration`・`injectionFingerprint` を `expectedRole` に入れて送る。409 等は `not_sent`（次の tick で再送）
+- 手順（`relay-io.mjs notify`）: `GET /api/worktrees/:pm/instances/roles` で PM の `application.launched`（今の世代と一致するときだけ返る起動の記録）を読み、その `sessionGeneration`・`injectionFingerprint` を `expectedRole` に入れて送る。断りの答えの分け方は下の「送信の結果の分け方」（#4638: 型つきの断りだけ `not_sent` で次の tick で再送）
 - claude だけに送る: claude の送信（`sendMessageToClaude`）はセッションを起動・再起動しない。ほかの多くの tool の送信は `requireSession({ relaunch: true })` で、route の確認とサービスの間に tool が終わると再起動しうる（キーは打たれないが起動は起きる）。そのため PM の tool が claude でなければ送らない（`pm-tool-not-pinnable`）
 - 送らない（`not_sent`、次の tick で再び試す）とき: roles API が読めない（`pin-<why>`）・PM が roster に無い・`launched` が無い（`pm-launch-unknown`。**サーバーの再起動の後は、PM を CommandMate から起動し直すまで知らせは届かない**。記録には残る）・PM の役割の設定が起動時と変わった（サーバーが 409 で断る。PM を起動し直すまで届かない）
-- **送信の結果の分け方**（Codex 再レビュー P2。`relay-io.mjs` の `sendAnswerOutcome`）: API が明示した結果を尊重する。「何も打っていない」と API が言うときだけ `not_sent`（次の tick で再送）にし、届いたかもしれない送信は `unknown`（送ったものとして繰り返さない）にする。send API は記録した試行の失敗に `sendOutcome` を付ける（`route.ts` の `unboundSendOutcome`: 試行が `not-sent` なら `not_sent`、それ以外は `unknown`）。試行を記録しない断り（入力の誤りの 400 など）には付けない
+- **送信の結果の分け方**（Codex 再レビュー P2、#4638 で正本の読みに替えた。`relay-io.mjs` の `sendAnswerOutcome`）: `/send` の答えは CLI と同じ正本 `classifySendAnswer`（`src/lib/send-outcome/classify-send-answer.ts`、設計 `send-outcome-4535.md` §2.2）の JS の写し（`relay-io.mjs` の BEGIN/END の間。`tests/unit/scripts/flow/relay-io-classify-copy-4638.test.ts` が正本と行ごとに一致を固定）で読む。正本が `not_sent`（何も打っていない証拠がある）と読む答えだけ次の tick で再送し、`unknown`（届いたかもしれない）は送ったものとして繰り返さない（#4638 K1-I2）。表の括弧は正本の行
 
 | API の答え | 分け方 | 理由 |
 |---|---|---|
-| 2xx（`sendOutcome` 無し・`sent`） | `sent` | 送った |
-| 状態によらず `sendOutcome: "not_sent"`（例: 409 `role_condition_unmet`。PM が止まった・入れ替わった） | `not_sent`・再送 | API が何も打っていないと言う |
-| 状態によらず `sendOutcome: "unknown"`（例: 500。本文を打った後の確認に失敗） | `unknown`・再送しない | 届いたかもしれない |
-| 4xx・読める JSON の本文・`sendOutcome` 無し（入力の誤り・見つからない・認証） | `not_sent`・再送 | キーより前の断り（試行を記録しない） |
-| 5xx・`sendOutcome` 無し（本文が無い・読めないを含む） | `unknown`・再送しない | 何が起きたか分からない |
-| 本文が読めない 4xx（間の proxy 等） | `unknown`・再送しない | API の答えと確かめられない |
-| 時間切れ・接続できない・子の失敗 | `unknown`（子の失敗は `fail`）・再送しない | 届いたかもしれない |
+| 2xx・JSON・本文がサーバーのメッセージ（`id`・`role: "user"`）、`sendOutcome` 無し・`sent`・`unknown`（S1・S2） | `sent` | 打った |
+| 2xx でメッセージの形でない（`{ success: true }`・空・HTML・JSON でない等。S4）、または `ask` と食い違う | `unknown`・再送しない | 打ったと確かめられない |
+| 2xx 以外・JSON・`sendOutcome: "not_sent"`（N1〜N3。例: 409 `role_condition_unmet`。PM が止まった・入れ替わった）。`ask` が食い違えば U1 で `unknown` | `not_sent`・再送 | API が何も打っていないと言う |
+| 2xx 以外・`sendOutcome: "unknown"`／`"sent"`（U1。例: 500。本文を打った後の確認に失敗） | `unknown`・再送しない | 届いたかもしれない |
+| 409 `RELAY_BIND_CONFLICT`（N4） | `unknown`・再送しない | 別の写しの依頼が relay を持つ |
+| 4xx・5xx・JSON・`sendOutcome` 無しで、route がサービスの前だけで返す code（N5: `PRE_SEND_REFUSAL_CODES`〔例: 503 `ROSTER_CHANGED`・409 `PROMPT_WAITING`〕と大文字の `ROLE_` の接頭辞） | `not_sent`・再送 | 古いサーバーでも何も打っていない |
+| 401 `AUTH_REQUIRED`・403 `IP_DENIED`（N6。middleware が route の前で断る） | `not_sent`・再送 | route に届いていない |
+| それ以外の 2xx でない答え（U2: 型の無い 400 `{ error }`・小文字の `role_condition_unmet`・知らない code・本文が無い／読めない／JSON でない） | `unknown`・再送しない | 何も打っていないと確かめられない |
+| 接続の拒否（N7: ECONNREFUSED。IPv4・IPv6 の両方が拒否の AggregateError を含む） | `not_sent`・再送 | HTTP が始まっていない |
+| 時間切れ・接続の途中の切断・ほかの投げ（U3）、子の失敗 | `unknown`（子の失敗は `fail`）・再送しない | 届いたかもしれない |
 | POST の前に止めたもの（roles が読めない・`launched` 無し・claude 以外・roster に無い） | `not_sent`・再送 | POST していない |
 
 - 本体（API・relay・DB）は変えていない。この保証は上の既存の振る舞いに依る。試験はその振る舞いの置き場所（route の順序・send-role の条件・claude の送信）を読んで、変わったら落ちるようにした
