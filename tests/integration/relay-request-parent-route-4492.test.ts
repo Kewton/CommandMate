@@ -399,6 +399,39 @@ describe('I-API: openedBy is optional, and a malformed one is not an error (#449
     expect(lines[4].openedBy).toBeNull();
   });
 
+  it('openedBy is a note, not the relay\'s `from`: a different session there changes nothing (review r1 N3/O7)', async () => {
+    const arriving = arrivingRequest(1);
+
+    // The opener names a session that is NOT the requester. If the route ever read
+    // `openedBy` as `from` (O7), the ledger row, the direction and the observation
+    // would all change; it must do none of them.
+    const response = await postRelay({
+      from: B,
+      to: C,
+      openedBy: { worktreeId: A.worktreeId, instanceId: A.instanceId },
+    });
+
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { relay: { from: { worktreeId: string; instanceId: string } } };
+    expect(body.relay.from).toEqual(B);
+    const row = db
+      .prepare(
+        `SELECT from_worktree_id, from_instance_id FROM session_relays
+         WHERE to_worktree_id = ? AND to_instance_id = ?`
+      )
+      .get(C.worktreeId, C.instanceId) as { from_worktree_id: string; from_instance_id: string };
+    expect(row).toEqual({ from_worktree_id: B.worktreeId, from_instance_id: B.instanceId });
+    const lines = requestParentLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      from: `${B.worktreeId}/${B.instanceId}`,
+      to: `${C.worktreeId}/${C.instanceId}`,
+      // The receiving side read B's history, and B is answering: parent found.
+      parentRelayId: arriving.relayId,
+      openedBy: `${A.worktreeId}/${A.instanceId}`,
+    });
+  });
+
   it('a refused request answers 409 whatever openedBy it carried', async () => {
     arrivingRequest(1);
     const first = await postRelay({ from: B, to: C });

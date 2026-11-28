@@ -23,8 +23,25 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * `tmux display-message` answers a CommandMate session name, and nothing else is
+ * a real subprocess. The identity a `--reply-to self` resolves then comes from
+ * the session-name path, which is the one that asks the server a question.
+ */
+const fakeTmux = vi.hoisted(() => ({ name: 'mcbd-0a1b2c3d-claude-wt-me' }));
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    spawnSync: ((command: string, args: string[]) =>
+      command === 'tmux' && args[0] === 'display-message'
+        ? { status: 0, stdout: `${fakeTmux.name}\n`, stderr: '', pid: 1, output: [], signal: null }
+        : { status: 1, stdout: '', stderr: '', pid: 1, output: [], signal: null }) as unknown as typeof actual.spawnSync,
+  };
+});
 import { restoreFetch } from '../../../helpers/mock-api';
-import { ExitCode } from '../../../../src/cli/types';
+import { ExitCode, WaitExitCode } from '../../../../src/cli/types';
 
 const mockExit = vi.spyOn(process, 'exit').mockImplementation((() => {}) as never);
 const mockConsoleLog = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -317,4 +334,37 @@ describe('the relay creation carries who opened it, when this command resolved t
     expect(code).toBe(ExitCode.CONFIG_ERROR);
     expect(calls.some((call) => call.url.includes('/api/relays'))).toBe(false);
   });
+
+  it('a deadline while `self` is being resolved stays exit 124, and is not read as "no identity" (review a P1)', async () => {
+    // Without `CM_*`, `--reply-to self` reads the tmux session name and then asks
+    // for the worktree list to split a `-<n>` suffix. Here that list never
+    // answers and the command's deadline ends it. A catch that swallowed the
+    // deadline would answer "not inside a session" (exit 2) and send no relay —
+    // the wrong verdict about the wrong thing.
+    process.env.TMUX = '1';
+
+    global.fetch = vi.fn((url: string) => {
+      if (String(url).includes('/api/capabilities')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          redirected: false,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: () => Promise.resolve({ serverVersion: '0.0.0-test', capabilities: ['resolve-session-target'] }),
+          text: () => Promise.resolve('{}'),
+        } as unknown as Response);
+      }
+      // Neither the worktree list nor anything else ever answers.
+      return new Promise(() => undefined);
+    }) as unknown as typeof fetch;
+
+    const { createAskCommand } = await import('../../../../src/cli/commands/ask');
+    const code = await runUntilExit(async () => {
+      await createAskCommand().parseAsync([
+        'node', 'ask', 'wt-b', 'do the thing', '--async', '--reply-to', 'self', '--timeout', '1',
+      ]);
+    });
+
+    expect(code).toBe(WaitExitCode.TIMEOUT);
+  }, 20_000);
 });
