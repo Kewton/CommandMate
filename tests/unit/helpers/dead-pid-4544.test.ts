@@ -74,17 +74,22 @@ describe('deadPid() hands out a pid that answers ESRCH (#4544 PR-b)', () => {
     expect(probed.length).toBe(DEAD_PID_TRIES);
   });
 
-  it('D4: a kept value is re-checked on every call and replaced once it reads alive', () => {
+  it('D4: a kept value is checked for ESRCH once, when first handed out, and never replaced after', () => {
+    let first: number | null = null;
+    const staged = stageAlive((pid) => {
+      if (first === null) first = pid;
+      return pid === first;
+    });
     const kept = keptDeadPid();
     const a = kept();
-    expect(kept()).toBe(a);
-    const { probed } = stageAlive((pid) => pid === a);
-    const b = kept();
-    expect(probed[0]).toBe(a);
-    expect(b).not.toBe(a);
-    expect(probe(b)).toBe('ESRCH');
+    expect(staged.probed.length).toBe(2);
+    expect(a).toBe(staged.probed[1]);
+    expect(probe(a)).toBe('ESRCH');
     vi.restoreAllMocks();
-    expect(kept()).toBe(b);
+    const later = stageAlive((pid) => pid === a);
+    expect(kept()).toBe(a);
+    expect(kept()).toBe(a);
+    expect(later.probed).toEqual([]);
   });
 
   it('D4 (apart): two kept values are separate, as the two harnesses that keep one were', () => {
@@ -96,8 +101,20 @@ describe('deadPid() hands out a pid that answers ESRCH (#4544 PR-b)', () => {
   });
 });
 
-/** The places that define a function named deadPid: `function deadPid` or `const|let deadPid = (…) =>` / `= function`. */
-const DEFINITION = /\bfunction\s+deadPid\b|\b(?:const|let|var)\s+deadPid\s*(?::[^=]*)?=\s*(?:\(|function\b|async\b)/;
+/**
+ * The places that define deadPid: `function deadPid`; `const|let|var deadPid = (…) =>` / `= function`, with or
+ * without a type (`const deadPid: () => number = () => …`); a method (`deadPid() {`, `static deadPid(): number {`);
+ * a property or class field (`deadPid: () => …`, `deadPid = () => …`). A kept value (`= keptDeadPid()`), a
+ * re-export, a call and a shorthand `{ deadPid }` are not definitions.
+ */
+const DEFINITION = new RegExp(
+  [
+    String.raw`\bfunction\s+deadPid\b`,
+    String.raw`\bdeadPid\s*(?::(?:[^=;]|=>)*)?=(?!>)\s*(?:\(|function\b|async\b)`,
+    String.raw`^\s*(?:(?:public|private|protected|static|async|readonly|override)\s+)*deadPid\s*\([^)]*\)\s*(?::[^{;]*)?\{`,
+    String.raw`(?<!\b(?:const|let|var)\s+)\bdeadPid\s*:\s*(?:\(|function\b|async\b)`,
+  ].join('|'),
+);
 
 function definitionsIn(files: Record<string, string>): string[] {
   const hits: string[] = [];
@@ -133,6 +150,12 @@ describe('deadPid is defined in one place in tests (#4544 PR-b S1)', () => {
     expect(definitionsIn(files)).toEqual([]);
     expect(definitionsIn({ ...files, 'c.ts': 'function deadPid(): number {\n  return 1;\n}' })).toEqual(['c.ts:1']);
     expect(definitionsIn({ 'd.ts': 'const deadPid = (): number => 1;' })).toEqual(['d.ts:1']);
+    expect(definitionsIn({ 'e.ts': 'const deadPid: () => number = () => 1;' })).toEqual(['e.ts:1']);
+    expect(definitionsIn({ 'f.ts': 'const h = {\n  deadPid() {\n    return 1;\n  },\n};' })).toEqual(['f.ts:2']);
+    expect(definitionsIn({ 'g.ts': 'class H {\n  static deadPid(): number {\n    return 1;\n  }\n}' })).toEqual(['g.ts:2']);
+    expect(definitionsIn({ 'h.ts': 'const h = { deadPid: () => 1 };' })).toEqual(['h.ts:1']);
+    expect(definitionsIn({ 'i.ts': 'class H {\n  deadPid = (): number => 1;\n}' })).toEqual(['i.ts:2']);
+    expect(definitionsIn({ 'j.ts': 'const deadPid: () => number = keptDeadPid();\ndeadPid();\nconst h = { deadPid };\nif (x === deadPid()) {' })).toEqual([]);
   });
 
   it('S1: the only definition of deadPid under tests/ is the helper\'s', () => {
