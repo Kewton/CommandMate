@@ -170,10 +170,7 @@ export async function take(impl: Impl, root: string, name: string, given: TakeOp
 }
 
 /** A pid that existed and has exited. */
-export function deadPid(): number {
-  const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
-  return Number(r.stdout);
-}
+export { deadPid } from '@tests/helpers/dead-pid';
 
 /** Whether a process group still has a member (kill -0 -<pgid> succeeds). */
 export function groupAlive(pgid: number): boolean {

@@ -6,8 +6,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
+import { keptDeadPid } from '@tests/helpers/dead-pid';
 
 export const REPO = path.resolve(__dirname, '../../..');
 export const VERIFY_RUN = path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh');
@@ -27,14 +28,8 @@ export function cleanRoots(): void {
   for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true });
 }
 
-let dead: number | null = null;
-/** A pid that existed and has exited (reaped): kill -0 answers ESRCH. */
-export function deadPid(): number {
-  if (dead !== null) return dead;
-  const r = spawnSync('sh', ['-c', 'echo $$']);
-  dead = Number(String(r.stdout).trim());
-  return dead;
-}
+/** A pid that existed and has exited (reaped): kill -0 answers ESRCH — kept, and re-checked on every call (#4544). */
+export const deadPid = keptDeadPid();
 
 export function writeOwner(lockPath: string, record: Record<string, unknown>): void {
   fs.mkdirSync(lockPath, { recursive: true });
