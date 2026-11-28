@@ -445,13 +445,18 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
   });
 
   it('D6: every way a candidate is indeterminate, with its own reason', () => {
+    // The table's axis: every RelaySendState but `sent`, and both RelayBindModes.
+    // The list is the type's own, so a value added to the union fails to compile
+    // here rather than going unexercised.
     const missing = boundRelay(A, B, { sendState: 'sent', inputMessageId: 'no-such-row' });
     const archived = boundRelay(A, B, { inputMessageId: requestRow({ archived: true }) });
-    // A bound send still typing, one whose outcome is not known, one whose send failed.
-    const typing = boundRelay(A, B, { sendState: 'input_started' });
-    const notKnown = boundRelay(A, B, { sendState: 'unknown' });
-    const failed = boundRelay(A, B, { sendState: 'failed' });
-    // A relay nothing tied to a send, and one still waiting for one.
+    const bySendState = new Map<Exclude<RelaySendState, 'sent' | 'awaiting'>, SessionRelay>();
+    for (const sendState of RELAY_SEND_STATES) {
+      if (sendState === 'sent') continue;
+      if (sendState === 'awaiting') continue;
+      bySendState.set(sendState, boundRelay(A, B, { sendState }));
+    }
+    // A relay nothing tied to a send (`legacy`), and one still waiting for one (`awaiting`).
     const legacy = legacyRelay(A, B);
     const awaiting = createRelay(db, {
       from: A,
@@ -461,6 +466,7 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
       now: NOW - 1_000,
       bindMode: 'bound',
     });
+    expect(RELAY_BIND_MODES).toEqual(['legacy', 'bound']);
 
     const found = findRequestParent(db, B);
 
@@ -468,9 +474,9 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
     expect(found.parentRelayId).toBeNull();
     expect(stateOf(found.results, missing.id)).toEqual({ state: 'indeterminate', reason: 'input_row_missing' });
     expect(stateOf(found.results, archived.id)).toEqual({ state: 'indeterminate', reason: 'input_row_missing' });
-    expect(stateOf(found.results, typing.id)).toEqual({ state: 'indeterminate', reason: 'input_started' });
-    expect(stateOf(found.results, notKnown.id)).toEqual({ state: 'indeterminate', reason: 'unknown' });
-    expect(stateOf(found.results, failed.id)).toEqual({ state: 'indeterminate', reason: 'failed' });
+    for (const [sendState, relay] of bySendState) {
+      expect(stateOf(found.results, relay.id)).toEqual({ state: 'indeterminate', reason: sendState });
+    }
     expect(stateOf(found.results, legacy.id)).toEqual({ state: 'indeterminate', reason: 'legacy' });
     expect(stateOf(found.results, awaiting.id)).toEqual({ state: 'indeterminate', reason: 'awaiting' });
   });
@@ -631,6 +637,37 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
     expect(line.parentRelayId).toBeNull();
     expect((line.withRequestParent as { code: string | null }).code).toBeNull();
     expect(findRequestParent(db, C).results.some((candidate) => candidate.relayId === relay.id)).toBe(false);
+  });
+
+  it('D16: a row of any message type is described by its type, never by its words', () => {
+    // The table's other axis: every MessageType, as a row of this session that is
+    // not a relay and not the anchor. All of them break the scan (that is L1 for
+    // the ones that are not a person's), and the answer keeps only three tokens.
+    for (const messageType of MESSAGE_TYPES) {
+      resetData();
+      const relay = boundRelay(A, B, { inputMessageId: requestRow() });
+      rowAfter(NOW + 10_000, {
+        messageType,
+        content: 'a row nobody keyed, with words the log must not keep',
+        ...(messageType === 'relay' ? { requestId: undefined } : {}),
+      });
+
+      const found = findRequestParent(db, B);
+      const candidate = found.results.find((entry) => entry.relayId === relay.id);
+
+      if (messageType === 'relay') {
+        // A `relay` row with no key is this session's own notice: an anchor, not a break.
+        expect(candidate?.state).toBe('answering');
+      } else {
+        expect(found.parentHops).toBeNull();
+        expect(candidate?.brokenBy).toEqual({
+          messageType,
+          requestIdPrefix: null,
+          headKind: 'other',
+        });
+      }
+      expect(JSON.stringify(found)).not.toContain('words the log must not keep');
+    }
   });
 
   it('D16: the head of the row that broke it tells a tick, a send and a notice apart', () => {

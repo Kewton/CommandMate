@@ -38,7 +38,7 @@ import type {
   RelayResolveResponse,
   RelayView,
 } from '../types/api-responses';
-import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
+import { ApiClient, ApiError, isValidWorktreeId, rethrowIfDeadlineExceeded } from '../utils/api-client';
 import { TOKEN_WARNING, handleCommandError } from '../utils/command-helpers';
 import { resolveSessionTarget } from '../utils/session-target';
 import { paneCaptureCommand } from '../utils/follow-up-command';
@@ -257,7 +257,10 @@ async function readOpenedBy(client: ApiClient): Promise<{ worktreeId: string; in
     const identity = await resolveSessionIdentity(client, { ...process.env, TMUX: undefined });
     if (!identity) return undefined;
     return { worktreeId: identity.worktreeId, instanceId: identity.instanceId };
-  } catch {
+  } catch (error) {
+    // Issue #3983: a command deadline is not "no identity" — it stays exit 124, as
+    // every other read on `wait` / `ask` / `verify`'s paths does.
+    rethrowIfDeadlineExceeded(error);
     return undefined;
   }
 }
