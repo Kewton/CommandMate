@@ -40,6 +40,7 @@ import { encodePathForUrl } from '@/lib/url-path-encoder';
 import { useInlinedHtmlImages } from '@/hooks/useInlinedHtmlImages';
 import { useFileContentSearch } from '@/hooks/useFileContentSearch';
 import { useCopyFeedback } from '@/hooks/useCopyFeedback';
+import { useBodyScrollLock } from '@/hooks/useBodyScrollLock';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage } from '@/lib/handoff/page-owner';
 import hljs from 'highlight.js';
@@ -685,14 +686,8 @@ export const FileViewer = memo(function FileViewer({ isOpen, onClose, worktreeId
   }, [isMarkdown, activeMode, sourceText]);
 
   // The unified screen replaces Modal, so it takes over the body scroll lock.
-  useEffect(() => {
-    if (!isUnifiedEditable || !isOpen) return;
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = previous;
-    };
-  }, [isUnifiedEditable, isOpen]);
+  // [Issue #4424] Counted with the other owners of the body lock, like Modal.
+  useBodyScrollLock(isUnifiedEditable && isOpen);
 
   const codeViewData = useMemo(() => {
     if (!content || sourceText === undefined || content.isImage || content.isVideo || content.isHtml || content.isPdf) {

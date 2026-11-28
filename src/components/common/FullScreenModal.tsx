@@ -19,6 +19,7 @@ import { createPortal } from 'react-dom';
 import { useTranslations } from 'next-intl';
 import { X } from 'lucide-react';
 import { Z_INDEX } from '@/config/z-index';
+import { useBodyScrollLock } from '@/hooks/useBodyScrollLock';
 
 export interface FullScreenModalProps {
   isOpen: boolean;
@@ -51,17 +52,9 @@ export function FullScreenModal({
     return () => document.removeEventListener('keydown', handleEscape);
   }, [isOpen, onClose]);
 
-  // Prevent body scroll while the modal is open.
-  useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = 'unset';
-    }
-    return () => {
-      document.body.style.overflow = 'unset';
-    };
-  }, [isOpen]);
+  // Prevent body scroll while the modal is open. [Issue #4424] Counted with the
+  // other owners of the body lock, like ui/Modal.
+  useBodyScrollLock(isOpen);
 
   // Follow the visual viewport so the keyboard never overlaps the sticky footer.
   useEffect(() => {
