@@ -1098,6 +1098,8 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
       answer: answerOf(result),
       data: anonymize(dataSnapshot()),
       systemLines,
+      // N0: the run's own observation line, so the control can be shown to be one.
+      line: requestParentLog(),
       // The observation's own lines, by level: judgeRelayCreation owes none at all.
       warns: logs.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.action),
       infos: logs.entries.filter((entry) => entry.level === 'info').map((entry) => entry.action),
@@ -1117,6 +1119,22 @@ describe('I8: the observation changes no answer, no row and no line (#4492)', ()
       expect(other.answer, `${label}: answer with ${broken} broken`).toEqual(observing.answer);
       expect(other.data, `${label}: rows with ${broken} broken`).toBe(observing.data);
       expect(other.systemLines, `${label}: system lines with ${broken} broken`).toEqual(observing.systemLines);
+    }
+
+    // N0 (o-r1 §0): the control has a positive control of its own — the observing
+    // run read a parent, the control's observation really read none, and the
+    // judgment it would have given is a different one. Without this, an emptied
+    // list that did not empty anything would compare a run with itself.
+    expect(observing.line.parentRelayId, `${label}: observing reads a parent`).not.toBeNull();
+    expect(noParent.line.parentRelayId, `${label}: the control reads none`).toBeNull();
+    expect(noParent.line.withRequestParent, `${label}: the control would judge otherwise`).not.toEqual(
+      observing.line.withRequestParent
+    );
+    if (!allow) {
+      expect((observing.line.withRequestParent as { code: unknown }).code).toBe('RELAY_CHAIN_BLOCKED');
+      expect((noParent.line.withRequestParent as { code: unknown }).code).toBe(
+        (observing.line.current as { code: unknown }).code
+      );
     }
 
     // The control names no parent and still answers exactly the same.
@@ -2249,7 +2267,20 @@ describe('I8 with every read of the observation throwing, one at a time (#4492, 
       expect(other.warns, what).toEqual(variant === 'log' ? ['relay-request-parent-log-failed'] : []);
       // The line still says what the present rules did, and names no parent.
       expect(other.line.current, what).toEqual(observing.line.current);
-      if (variant === 'noParent' || variant === 'log') continue;
+      if (variant === 'noParent') {
+        // N0 (o-r1 §0): the control's positive control — it really read no parent,
+        // and the judgment it would have given differs from the observing run's.
+        expect(other.line.parentRelayId, what).toBeNull();
+        expect(other.line.withRequestParent, what).not.toEqual(observing.line.withRequestParent);
+        if (!allow) {
+          expect((observing.line.withRequestParent as { code: unknown }).code, what).toBe('RELAY_CHAIN_BLOCKED');
+          expect((other.line.withRequestParent as { code: unknown }).code, what).toBe(
+            (observing.line.current as { code: unknown }).code
+          );
+        }
+        continue;
+      }
+      if (variant === 'log') continue;
       // T4: this read was made by the observation, and its failure is on the line (MF).
       expect(other.calls[variant], what).toBeGreaterThanOrEqual(1);
       expect(other.line.error, what).toBe(expectedError(variant, other.relayId));
