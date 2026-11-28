@@ -365,7 +365,7 @@ const REQUEST_ID_PREFIX_MAX_CHARS = 32;
  * its first `:`: a producer's namespace can contain a colon of its own, and a
  * prefix that ran to the end of a long key would put most of a key into the log
  * (review a P3-5). Thirty-two characters is longer than every producer's
- * namespace the server writes (`relay-sys:` is the longest at 10).
+ * namespace the server writes.
  *
  * @param message - The row that ended the scan
  */
@@ -900,6 +900,16 @@ export function judgeRelayCreation(
   const now = input.now ?? Date.now();
   // Issue #4420: the pace of round trips, from the ledger (one COUNT).
   const rounds = countRecentReplyRounds(db, input.from, now);
+  // Issue #4492 PR1 (I8): the requester-side parent the judgment uses is the one
+  // it always was. The receiving side is read BESIDE it, and the judgment it would
+  // give is computed but not returned as the verdict.
+  const leading = findParentRelayHops(db, input.from);
+  // Read once and handed to both judgments (review a P3): the observation's
+  // judgment must differ from the verdict in the parent alone, and a second read
+  // would be a second input (and a throw outside the observation's own catch).
+  const openBetween = countOpenRelaysBetween(db, input.from, input.to);
+  // In develop's order (o-r1 §2-1): the parent, the open relays, then the ends' tools —
+  // the order the existing readers' warnings have always come in.
   // Issue #4437: rule 0 — each end's tool by the resolver the send route and
   // the delivery use, and the declaration as stated (no credentials read).
   // Issue #4496: the `to` end with the tool the send asked for (the one typed into
@@ -914,14 +924,6 @@ export function judgeRelayCreation(
     ],
     declaration: readUsageDeclaration(),
   };
-  // Issue #4492 PR1 (I8): the requester-side parent the judgment uses is the one
-  // it always was. The receiving side is read BESIDE it, and the judgment it would
-  // give is computed but not returned as the verdict.
-  const leading = findParentRelayHops(db, input.from);
-  // Read once and handed to both judgments (review a P3): the observation's
-  // judgment must differ from the verdict in the parent alone, and a second read
-  // would be a second input (and a throw outside the observation's own catch).
-  const openBetween = countOpenRelaysBetween(db, input.from, input.to);
   const verdict = decideRelayCreation({
     from: input.from,
     to: input.to,

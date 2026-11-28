@@ -101,18 +101,18 @@ function readRequestedCliTool(value: RelayEndpointBody | undefined): CLIToolType
  * Issue #4492 PR1: the optional `openedBy`, or undefined.
  *
  * Undefined for anything that is not a well-formed worktree id plus instance id
- * — a missing field, a wrong type, an empty or malformed id (review a P3-4: the
- * same `isValidWorktreeId` / `isValidInstanceId` the required ends are checked
- * with) — and never a 400: the field is a note in a log, and a caller that cannot
- * fill it in (an older CLI, a script) must go on opening the relay as it always
- * has (I-API, issue #4492 B4). Nothing here is trusted either: it is compared
- * with `from` and written to the log, never judged.
+ * — a missing field, a wrong type, an empty or malformed id (review a P3-4:
+ * `WORKTREE_ID_PATTERN` for the worktree id, `isValidInstanceId` for the
+ * instance id) — and never a 400: the field is a note in a log, and a caller that
+ * cannot fill it in (an older CLI, a script) must go on opening the relay as it
+ * always has (I-API, issue #4492 B4). Nothing here is trusted either: it is only
+ * written to the observation log — never judged, never stored, never answered.
  */
 function readOpenedBy(value: RelayEndpointBody | undefined): { worktreeId: string; instanceId: string } | undefined {
   if (!value || typeof value.worktreeId !== 'string' || typeof value.instanceId !== 'string') return undefined;
   const worktreeId = value.worktreeId.trim();
-  // Issue #4492 (review a P3-4): the server's own shapes, the ones the required
-  // ends and every other route check a worktree id and an instance id with.
+  // Issue #4492 (review a P3-4): the server's own shapes for a worktree id and an
+  // instance id. Unlike `from`/`to`, no worktree lookup and no 400.
   if (!WORKTREE_ID_PATTERN.test(worktreeId) || !isValidInstanceId(value.instanceId)) return undefined;
   return { worktreeId: canonicalWorktreeId(worktreeId), instanceId: value.instanceId };
 }

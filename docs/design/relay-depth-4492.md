@@ -26,12 +26,13 @@ B へ開いている **bound** の relay（`session_relays.to_* = B`、開いて
 findRequestParent(db, B):
   tool = resolveSessionTarget(B).cliToolId        // 履歴の行の絞り（instance・tool）。失敗は error（claude に倒さない）
   candidates = listOpenRelaysTo(db, B) で bind_mode = 'bound'   // 開いている relay（pending・prompt）
-  openInputIds = { R.input_message_id }           // 候補が持つ依頼の行
+  openInputIds = { R.input_message_id }           // 候補が持つ依頼の行（binding を候補ごとに読む。失敗は設定の段の error）
   for R in candidates:
     R.send_state ≠ 'sent'          → indeterminate(R.send_state)   // awaiting・input_started・failed・unknown
     R.input_message_id が無い       → indeterminate('sent')         // 設計どおり理由は R.send_state
     依頼の行（row0）が無い/archived → indeterminate('input_row_missing')
     rows = getMessagesAfterRowId(B.worktreeId, row0.rowid, 501)    // rowid の昇順、読む行の上限 500
+    rows が 501 行                    → indeterminate('scan_limit')  // 走査の前に見る（下の読み替え）
     anchor = row0; state = 'answering'
     for row in rows（古い順）:
       archived / assistant / B 以外の instance・tool → skip
@@ -42,7 +43,6 @@ findRequestParent(db, B):
       row.id ∈ openInputIds          → broken('other_input')        // 後の依頼が届いた
       isEchoOfRelayRow(row, anchor)  → continue                     // 直前の錨の echo
       その他                          → broken('ordinary_row')       // 人・tick・relay なしの send
-    rows が 501 行                    → indeterminate('scan_limit')
   答える途中（answering）が無い        → parentHops = null
   最も row0.rowid が大きい候補が親。rowid が同じなら hops の大きい方
 ```
@@ -55,6 +55,8 @@ findRequestParent(db, B):
 - **B 以外（instance・tool が違う）の行と assistant の行は数えない**。worktree を共有する別セッションの行を混ぜない
 - **同点の決め方**: 設計の「同じ本文で区別できない複数は hops の最大」は、「row0 の rowid が同じ（1 つの依頼の行を 2 本の relay が結んだ）なら hops の大きい方」と読み替える。rowid の順で最大を選ぶ以上、違う 2 行が同点になることは無く、同点が実際に起きるのは 1 つの行を 2 本が共有する形だけだから（PM 11-29）。それでも同じなら台帳の順（作成の古い順）の先
 - **読む行の上限は 500**（`RELAY_PARENT_SCAN_LIMIT`）。501 行目まで読めたら「上限に当たった」＝ indeterminate で、親にはしない（打ち切った先に切る行があるかもしれないため）
+- **上限は走査の前に見る**（読み替え。PM 11-29）: 設計の疑似コードは走査の後に「501 行なら indeterminate」と書くが、答えは行の中身によらず `scan_limit` なので、501 行なら走査しない。そのため走査の中の読み（relay の行の `getRelayById`）が投げても `error` にならず `scan_limit` のまま
+- **binding の失敗は設定の段の失敗**（読み替え。PM 11-29）: `openInputIds` を作る binding の読みは候補の並びを作る読みで、候補ごとの読みではない。投げれば `results: [indeterminate('error')]`（印 `@list`）で、どの候補の答えも出さない
 
 ### 2.1 状態の語
 
@@ -96,14 +98,14 @@ computeParentHops(db, B) = max(findParentRelayHops(db, B), findRequestParent(db,
 | `requesterSide` | 依頼元の側の値（`findParentRelayHops`） |
 | `candidateCount` | 受け手の側が見た候補（bound）の数。設定の段の失敗では 1（合成の行） |
 | `results` | 候補ごとの `state`・`reason`・`sendState`・`bindMode`・`hops`・`brokenBy` |
-| `error` | 読みが throw したときの印 `<例外の名前>@<場所>`（`resolve`・`list`・`candidate:<relayId>`）。例外の文言は載せない（SQLite の文言は文と値を引用するため）。既に fail-open |
+| `error` | 読みが throw したときの印 `<例外の名前>@<場所>`（`resolve`・`list`・`candidate:<relayId>`）。**最初の 1 つだけ**（候補が 2 本失敗しても、先の候補の印）。例外の文言は載せない（SQLite の文言は文と値を引用するため）。既に fail-open |
 | `enforced` | `false`（PR1 は判定に使っていないことを、読み手が推測しなくて済むように） |
 
 `withRequestParent.reason` は 4 種: `chain`（旗で外れる）・`depth`（`MAX_RELAY_HOPS`）・`rounds`（往復の上限。同じコードを共有する）・`null`（親に原因の無い拒否）。
 
 ## 5. `openedBy`（公開の入口）
 
-`POST /api/relays` の任意の欄 `{ worktreeId, instanceId }`。ログにだけ使い、判定にも行にも使わない。形が違う・無い body は **今と同じ応答**（400 にしない。設計 I-API、Issue B4）。形の確認は route が `WORKTREE_ID_PATTERN` と `isValidInstanceId`（必須の端と同じ規則）で行い、合わない値は欄が無いのと同じに倒す。
+`POST /api/relays` の任意の欄 `{ worktreeId, instanceId }`。ログにだけ使い、判定にも行にも使わない。形が違う・無い body は **今と同じ応答**（400 にしない。設計 I-API、Issue B4）。形の確認は route が worktree id を `WORKTREE_ID_PATTERN`、instance id を `isValidInstanceId` で行い（`from`・`to` と違い worktree の有無は見ない）、合わない値は欄が無いのと同じに倒す。値はログに出すだけで、`from` と比べることも、判定・行・応答に使うこともしない。
 
 値は **CLI がすでに解決したもの**だけを使う（レビュー a P2-4・P2-5）。`--reply-to self` は「このコマンドが動いているセッション」を唯一名指しする指定で、`resolveRelayEndpoint` がそれを解決済み。`registerRelay` はその結果（`from` に付く CLI 内だけの印 `isSelf`。送らない）から `openedBy` を作るだけで、環境変数も `whoami` も tmux も読み直さない — relay の作成に I/O を足さず、「私は誰か」の第 2 の権威を作らない。
 
@@ -113,10 +115,10 @@ self でない `--reply-to <worktree>@<instance>` は、そもそも **別のセ
 
 ## 6. 不変条件（PR1 で守る）
 
-- **I8**: 観測があってもなくても、観測の計算が throw しても、判定・応答・ledger の行・hops・system line は同じ。既存のログも同じ
+- **I8**: 観測があってもなくても、観測の計算が throw しても、判定・応答・ledger の行・hops・system line は同じ。既存のログも同じ（出る順も develop と同じ: 依頼元の側の親 → 開いている relay の数 → 両端の tool。o-r1 §2-1）
 - **I-API**: `openedBy` が無い・形が違う body は今と同じ応答。古い CLI からの作成も今どおり
 - **I-CLI**: CLI の出力・exit は変わらない。identity が取れなければ `openedBy` を載せない
-- **I4**: 判定不能・例外は親なし（fail-open）。`findRequestParent` は全体を try/catch で包み、候補ごとの読みも個別に倒す（1 つの候補の失敗でほかを失わない）
+- **I4**: 判定不能・例外は親なし（fail-open）。`findRequestParent` の catch は 2 段: 設定の段（B の tool・候補の一覧・binding）の失敗は `results: [indeterminate('error')]`、候補ごとの読み（依頼の行・範囲・走査の中の台帳の読み）の失敗はその候補だけ `indeterminate('error')`（1 つの候補の失敗でほかを失わない）。binding は設定の段に入る（候補の並びを作る読みのため。PM 11-29）
 - **I5**: `MAX_RELAY_HOPS`・往復の上限・期限・`--allow-relay-chain`・拒否のコードと exit は変えない
 - **I6**: `judgeRelayCreation`・`openRelay` は 1 本の同期の区間のまま（await を入れない）。走査は候補ごとに読む行の総数 500 で切る
 - **I7**: `findParentRelayHops` とその試験は変えない
