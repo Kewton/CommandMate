@@ -93,7 +93,7 @@ describe('contract shape', () => {
 
   it('omits gateDefinitions when unit-related is not a gate', () => {
     const doc = buildContract(normalizeConfig({ ...base, gates: ['lint', 'typecheck', 'unit'] }));
-    expect(doc.verify).toEqual({ gates: ['lint', 'typecheck', 'unit'] });
+    expect(doc.verify).toEqual({ gates: ['lint', 'typecheck', 'unit'], runBy: 'sender' });
   });
 
   it('writes the goal as a literal block', () => {
@@ -516,7 +516,7 @@ describe('refactor rules (2-4-3, moved to templates/refactor-rules.md)', () => {
   it('defaults a refactor to lint / typecheck (the full suite runs in the PR CI)', () => {
     const contract = buildContract(normalizeConfig(refactor));
     expect(REFACTOR_DEFAULT_GATES).toEqual(['lint', 'typecheck']);
-    expect(contract.verify).toEqual({ gates: ['lint', 'typecheck'] });
+    expect(contract.verify).toEqual({ gates: ['lint', 'typecheck'], runBy: 'sender' });
     expect(buildContract(normalizeConfig({ ...refactor, gates: ['lint', 'typecheck', 'unit'] })).verify.gates).toEqual([
       'lint',
       'typecheck',

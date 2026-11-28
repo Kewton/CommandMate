@@ -23,7 +23,7 @@ import {
   type VerifyGate,
 } from '@/lib/verification/verify-config';
 import { resolveRequireEnvClean } from '@/lib/verification/env-clean-gate';
-import type { TaskContract } from './contract-parser';
+import { resolveVerifyRunBy, type TaskContract } from './contract-parser';
 
 /**
  * How the built-in gates read in the preamble; they run git plumbing, not shell
@@ -53,6 +53,14 @@ const COMMIT_REQUIRED_LINE =
 const COMMIT_EXPECTED_LINE =
   '- 作業完了後は commit すること（ただし work-evidence は未 commit の変更も作業証跡として' +
   '認めるため、commit の有無そのものは検査されない）';
+
+/**
+ * The gate row under `verify.runBy: sender` (#4653): the same commands, read as the
+ * verdict the sender reaches after the return rather than as commands the agent
+ * must make succeed.
+ */
+const SENDER_RUNS_GATES_HEAD =
+  '- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（あなたはこれらを実行しない）: ';
 
 /** Named so a failing gate can say which declaration put it there. */
 export const REQUIRE_COMMIT_SOURCE_CONFIG = `options.requireCommit (${VERIFY_CONFIG_RELATIVE_PATH})`;
@@ -339,12 +347,21 @@ export function composeContractMessage(
     resolveRequireCommit(contract, config).required ? COMMIT_REQUIRED_LINE : COMMIT_EXPECTED_LINE
   );
 
+  // Only this row depends on who runs the gates (#4653). The command list is the
+  // same `resolveGateCommands` either way, so the row still names exactly what the
+  // run will execute (§5) — under `sender` it just stops telling the agent to run
+  // it, which is what made the preamble and the /orchestrate goal (which forbids
+  // the heavy gates) contradict each other in one message (#4651).
   const commands = resolveGateCommands(contract, config);
-  lines.push(
-    commands.length > 0
-      ? `- 完了条件: 次の検証コマンドがすべて成功すること: ${commands.join(' / ')}`
-      : `- 完了条件: ${VERIFY_CONFIG_RELATIVE_PATH} に検証ゲートが宣言されていないため、検証コマンドは無い`
-  );
+  if (commands.length === 0) {
+    lines.push(
+      `- 完了条件: ${VERIFY_CONFIG_RELATIVE_PATH} に検証ゲートが宣言されていないため、検証コマンドは無い`
+    );
+  } else if (resolveVerifyRunBy(contract.verify) === 'sender') {
+    lines.push(`${SENDER_RUNS_GATES_HEAD}${commands.join(' / ')}`);
+  } else {
+    lines.push(`- 完了条件: 次の検証コマンドがすべて成功すること: ${commands.join(' / ')}`);
+  }
 
   return `${lines.join('\n')}\n\n## タスク\n${contract.goal}`;
 }

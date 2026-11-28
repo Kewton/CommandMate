@@ -49,7 +49,7 @@ import YAML from 'yaml';
 import { SECTION_ORDER } from '../changelog-fragments.mjs';
 import { ITEM_PATTERN } from './execution-key.mjs';
 import { classifyChanges } from '../run-related-unit-tests.mjs';
-import { staleCheckoutWarning } from './wait-verify.mjs';
+import { DONE_LINE_VERDICT, doneLineForm, staleCheckoutWarning } from './wait-verify.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const TEMPLATE_DIR = path.join(HERE, 'templates');
@@ -70,6 +70,24 @@ const ISOLATION_SECTIONS = { tmux: '2-5', server: '2-6' };
 export const REPO_URL = 'https://github.com/Kewton/CommandMate';
 export const SHARED_FILES = ['CHANGELOG.md', 'docs/module-reference.md'];
 export const DEFAULT_GATES = ['lint', 'typecheck', 'unit-related'];
+/**
+ * Who runs a generated contract's gates (#4653): always the sender — the
+ * orchestrator runs `wait --verify` after the return, and the goal forbids the
+ * worker the heavy commands below. Written into the contract so the product's
+ * preamble says the same (`verify.runBy`, docs/design/task-contract.md §2).
+ */
+export const CONTRACT_RUN_BY = 'sender';
+/**
+ * The commands goal.md step 4 tells a worker not to run (#4653) — the one source;
+ * the template is filled from it (`{{FULL_SUITE_COMMAND}}` is the first, the rest
+ * go to `{{ALSO_FORBIDDEN_COMMANDS}}`) instead of spelling them out. The coherence
+ * test reads it to check that no preamble row asks one of them to succeed.
+ */
+export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
+  'npm run test:unit',
+  'npx vitest run tests/unit',
+  'node scripts/run-related-unit-tests.mjs',
+]);
 /** 2-4-3: a refactor is judged by lint / typecheck locally; the full suite runs in the PR's CI. */
 export const REFACTOR_DEFAULT_GATES = ['lint', 'typecheck'];
 /**
@@ -862,6 +880,13 @@ export function renderGoal(config) {
     FRAGMENT_RULES: fragmentRules,
     CHANGELOG_SECTION: sectionLines.join('\n'),
     COMMIT_PREFIX: prefix,
+    FULL_SUITE_COMMAND: WORKER_FORBIDDEN_COMMANDS[0],
+    ALSO_FORBIDDEN_COMMANDS: WORKER_FORBIDDEN_COMMANDS.slice(1)
+      .map((command) => `\`${command}\``)
+      .join(' と '),
+    // The return line's words come from wait-verify, whose DONE_LINE_RE is built from them (#4653).
+    DONE_VERDICT: `${DONE_LINE_VERDICT} <n>`,
+    DONE_LINE: doneLineForm(config.issue),
     ISSUE: String(config.issue),
   }).trim();
 
@@ -875,9 +900,10 @@ export function renderGoal(config) {
 
 /** The contract as a plain object, in the key order of docs/design/task-contract.md. */
 export function buildContract(config) {
-  /** @type {{ gates: string[], gateDefinitions?: Array<typeof UNIT_RELATED_GATE> }} */
+  /** @type {{ gates: string[], gateDefinitions?: Array<typeof UNIT_RELATED_GATE>, runBy: string }} */
   const verify = { gates: config.gates };
   if (config.gates.includes('unit-related')) verify.gateDefinitions = [{ ...UNIT_RELATED_GATE }];
+  verify.runBy = CONTRACT_RUN_BY;
   return {
     version: 1,
     title: `Issue #${config.issue}: ${config.title}`, // length checked in normalizeConfig

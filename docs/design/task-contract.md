@@ -34,6 +34,7 @@ scope:
   deny: []
 verify:
   gates: [lint, typecheck, unit]   # verify.yaml のゲート id を参照。省略時: 全ゲート
+  runBy: agent                     # agent | sender（省略時: agent。ゲートを誰が流すか。§2.3・§5）
 autoYes:
   mode: safe                       # off | safe | allow-listed（省略時: 従来動作 = ポリシー制約なし）
   allowPromptTypes: [yes_no]       # mode=allow-listed 時に有効
@@ -348,6 +349,7 @@ globstar が 0 セグメントにマッチしない、括弧を文字クラス�
 |---|---|---|---|
 | `gates` | list of string | `null`（= 全ゲート） | 各要素は `verify.yaml` の `gates[].id` 形式。空リストは契約エラー。最大 32 件 |
 | `gateDefinitions` | list of `{id, command, timeoutSec, mutex, retryOnFail, flakyIsPass}` | `[]` | 形も検証も `verify.yaml` の `gates[]` と同一（Issue #1791）。`mutex` は任意（Issue #1771）、`retryOnFail` / `flakyIsPass` も任意（Issue #1772）。最大 32 件 |
+| `runBy` | `agent` \| `sender` | 省略（= `agent`） | ゲートを誰が流すか（Issue #4653）。ほかの値は契約エラー `verify.runBy: must be one of agent, sender (got …)`（大小文字は区別）。パース結果には書かれた時だけ入り、既定は読む側の `resolveVerifyRunBy` が解く（#4653 以前の `tasks.contract_json` も同じ読み）。変わるのは前文のゲートの行の文だけで、ゲートの選択と裁定（`selectGates`）は変わらない（§5） |
 
 `gates: []`（空リスト）は「ゲートなしで合格させる」という意味になりうるため**エラー**にする。
 「全部走らせる」は `verify` キー自体の省略、または `verify.gates` の省略で表す。
@@ -914,6 +916,20 @@ integration 側の `records a baseline from verify.gates: [env-clean] with both 
 
 前文の「完了条件」行は `verify.yaml` の `gates[].command` を解決して**実コマンド**で書く。
 ゲート id だけを渡してもエージェントは何が走るのか分からず、契約の意味が伝わらない。
+
+**ゲートの行は `verify.runBy`（§2.3）で 2 通りに分かれる**（Issue #4653）。`agent`（省略時。一般の
+利用者がエージェント自身に完了条件を確かめさせる使い方）は上の「完了条件: 次の検証コマンドがすべて
+成功すること: …」で、#4653 以前と 1 字も同じ。`sender`（`/orchestrate` の `contract.mjs` が常に書く。
+送り手が返しの後に `wait --verify` を流し、goal はワーカーに重いコマンドを禁じる）は次の行になる:
+
+```
+- 完了の裁定: 返しの後に送り手が次の検証ゲートを流す（あなたはこれらを実行しない）: npm run lint / npx tsc --noEmit
+```
+
+コマンドの列はどちらも同じ `resolveGateCommands` から作るので、下の不変条件（前文と裁定が食い違わない）は
+`sender` でも保たれる。分けた理由は、1 通の送信の本文の中で前文が「成功すること」と言い、goal が
+「実行しない」と言うコマンドが同じだったこと（#4651）。合わさった本文は
+`tests/unit/scripts/orchestrate/contract-message-goal-coherence.test.ts` が実の雛形・実の verify.yaml で確かめる。
 
 **commit の行は宣言ではなく裁定の写しである**（Issue #1642）。上の「必ず commit すること
 （未 commit の作業は未完了とみなされる）」が出るのは §2.5 の OR が true のとき**だけ**で、
