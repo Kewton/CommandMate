@@ -115,7 +115,7 @@ import { SessionStartingNotice } from '@/components/worktree/SessionStartingNoti
 import { SelectionListKeys } from '@/components/worktree/SelectionListKeys';
 import { isPlanReviewUp, readSelectionListFrame } from '@/lib/session/selection-list-ops';
 import { MessageInput } from '@/components/worktree/MessageInput';
-import { AutoYesToggle } from '@/components/worktree/AutoYesToggle';
+import { AutoYesToggle, type AutoYesInstanceState } from '@/components/worktree/AutoYesToggle';
 import { StatusDot } from '@/components/ui';
 import { useTerminalPanePolling } from '@/hooks/useTerminalPanePolling';
 import {
@@ -134,7 +134,7 @@ import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
 import { useToast } from '@/components/common/Toast';
 import { useAttachmentNotReturnedNotice } from '@/hooks/useOptimisticPaneMessages';
 import { usePendingConnectivity } from '@/hooks/usePendingConnectivity';
-import { useSessionTileAutoYes } from '@/hooks/useSessionTileAutoYes';
+import { readTileAutoYes, useSessionTileAutoYes } from '@/hooks/useSessionTileAutoYes';
 import {
   SESSION_TILE_HISTORY_PANE_STORAGE_KEYS,
   useHistoryPaneState,
@@ -766,6 +766,17 @@ function SessionTileCard({
     cliToolId,
     instanceId: resolvedInstanceId,
   });
+  // Issue #4481: the row's Auto-Yes state of every instance, for the toggle —
+  // the tile switches instances in place, and a change of one not shown (CLI,
+  // API, another tab) drops its refusal. Read as the hook reads the row.
+  const instanceAutoYes = useMemo(() => {
+    const out: Record<string, AutoYesInstanceState> = {};
+    for (const inst of instances) {
+      const s = readTileAutoYes(worktree, inst.id);
+      out[inst.id] = { cliToolId: inst.cliTool, enabled: s.enabled, expiresAt: s.enabled ? s.expiresAt : null };
+    }
+    return out;
+  }, [instances, worktree]);
 
   // The same projection MobileTerminalTab builds, field for field: these are the
   // flags ChatSurface gates the in-flight bubble, the "session ended" label and
@@ -1155,6 +1166,7 @@ function SessionTileCard({
                 // Issue #4456: the tile switches instances in place; a refusal belongs to one.
                 worktreeId={worktree.id}
                 instanceId={resolvedInstanceId}
+                instanceAutoYes={instanceAutoYes}
               />
             }
           />

@@ -78,7 +78,7 @@ import { UPLOADABLE_EXTENSIONS } from '@/config/uploadable-extensions';
 import { deriveCliStatus, isUnclassifiedCliStatus } from '@/types/sidebar';
 import { getCliToolDisplayName, type AgentInstance, type CLIToolType } from '@/lib/cli-tools/types';
 import type { SessionKillTarget } from '@/types/terminal-split-pane';
-import type { AutoYesToggleParams } from '@/components/worktree/AutoYesToggle';
+import type { AutoYesToggleParams, AutoYesInstanceState } from '@/components/worktree/AutoYesToggle';
 import type { ShowToast } from '@/types/markdown-editor';
 import type { Worktree, FileContent } from '@/types/models';
 import type { AutoYesInstanceSummary } from '@/types/auto-yes';
@@ -456,6 +456,22 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
   );
 
   /**
+   * Issue #4481: the Auto-Yes state of every instance, for each pane's toggle.
+   * A pane switches its instance in place, so its toggle keeps a refusal per
+   * instance; this lets a change of an instance the pane does not show (CLI,
+   * API, another tab) drop that instance's refusal.
+   */
+  const autoYesInstances = useMemo(() => {
+    const out: Record<string, AutoYesInstanceState> = {};
+    for (const inst of instances) {
+      const s = autoYesStateMap.get(inst.id);
+      const on = s?.enabled === true;
+      out[inst.id] = { cliToolId: inst.cliTool, enabled: on, expiresAt: on ? s?.expiresAt ?? null : null };
+    }
+    return out;
+  }, [instances, autoYesStateMap]);
+
+  /**
    * Issue #2042: instanceId -> what that instance's agent says about its session.
    *
    * Collected from the splits rather than fetched here, because the only server
@@ -739,6 +755,9 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
           }}
           autoYesBlockedByContract={paneAutoYesBlockedByContract}
           autoYesReleasedByRestart={paneAutoYesReleasedByRestart}
+          // Issue #4481: every instance's state, so the pane's toggle drops the
+          // refusal of an instance it does not show when that one changes.
+          autoYesInstances={autoYesInstances}
           autoYesAnswerMode={paneAutoYesAnswerMode}
           // Issue #756: History domain group. Issue #744: embedded per-split
           // HistoryPane. Each split fetches its OWN cliToolId's messages
@@ -782,6 +801,7 @@ export const WorktreeDetailDesktop = memo(function WorktreeDetailDesktop({
       worktreeId,
       pendingInsertTextMap,
       autoYesStateMap,
+      autoYesInstances,
       handleInsertConsumed,
       onMessageSent,
       lastAutoResponse,

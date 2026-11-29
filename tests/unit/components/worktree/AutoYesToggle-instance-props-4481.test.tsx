@@ -118,7 +118,8 @@ interface Recorded {
   worktreeId?: string;
   instanceId?: string;
   cliToolName?: string;
-  instanceAutoYes?: unknown;
+  enabled?: boolean;
+  instanceAutoYes?: Record<string, { cliToolId: string; enabled: boolean; expiresAt: number | null }>;
 }
 const recorder = vi.hoisted(() => ({ props: [] as Recorded[], mounts: 0 }));
 vi.mock('@/components/worktree/AutoYesToggle', async () => {
@@ -129,6 +130,7 @@ vi.mock('@/components/worktree/AutoYesToggle', async () => {
         worktreeId: p.worktreeId,
         instanceId: p.instanceId,
         cliToolName: p.cliToolName,
+        enabled: p.enabled,
         instanceAutoYes: p.instanceAutoYes,
       });
       ReactMod.useEffect(() => {
@@ -160,12 +162,15 @@ vi.mock('@/hooks/useSplitMessages', () => ({
 
 import { WorktreeDetailRefactored } from '@/components/worktree/WorktreeDetailRefactored';
 import { TerminalSplitPaneContent } from '@/components/worktree/TerminalSplitPaneContent';
+import { AUTO_YES_CONTRACT_REFRESH_MS } from '@/hooks/useWorktreeDetailController';
 import { SessionTile } from '@/components/sessions/SessionTile';
 import { AutoYesToggle as RecordedToggle } from '@/components/worktree/AutoYesToggle';
 import type { Worktree } from '@/types/models';
 
 const WORKTREE_ID = 'wt-4481';
 const EXPIRES = Date.now() + 3_600_000;
+/** The fake server's Auto-Yes state per instance; tests flip it between re-reads. */
+let serverStates: Record<string, { enabled: boolean; expiresAt: number | null }>;
 const INSTANCES: AgentInstance[] = [
   { id: 'claude', cliTool: 'claude', alias: 'Claude One', order: 0 },
   { id: 'claude-b', cliTool: 'claude', alias: 'Claude Two', order: 1 },
@@ -188,6 +193,8 @@ function installFetch(): void {
     vi.fn((url: string) => {
       const u = String(url);
       if (u.includes('/current-output')) {
+        const id = new URL(u, 'http://localhost').searchParams.get('instanceId') ?? 'claude';
+        const st = serverStates[id] ?? { enabled: false, expiresAt: null };
         return Promise.resolve(
           jsonResponse({
             isRunning: true,
@@ -200,17 +207,14 @@ function installFetch(): void {
             isUnclassifiedActive: false,
             isPromptWaiting: false,
             promptData: null,
-            autoYes: { enabled: false, expiresAt: null, lastSuppression: null },
+            autoYes: { ...st, lastSuppression: null },
           }),
         );
       }
       if (u.includes('/auto-yes')) {
         return Promise.resolve(
           jsonResponse({
-            instances: {
-              claude: { enabled: false, expiresAt: null },
-              'claude-b': { enabled: true, expiresAt: EXPIRES },
-            },
+            instances: { ...serverStates },
           }),
         );
       }
@@ -241,6 +245,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   window.history.replaceState({}, '', `/worktrees/${WORKTREE_ID}`);
   recorder.props = [];
+  serverStates = { claude: { enabled: false, expiresAt: null }, 'claude-b': { enabled: true, expiresAt: EXPIRES } };
   recorder.mounts = 0;
   useTerminalPanePollingMock.mockReturnValue({
     terminal: {
@@ -370,15 +375,56 @@ describe('[#4481] the phone composer hands the active instance to AutoYesToggle,
     expectAllSince(from, 'claude');
     expect(recorder.mounts).toBe(mountsBefore);
   });
+});
 
-  it('hands the Auto-Yes states of all the worktree\'s instances, also the one not shown (r1)', async () => {
+/**
+ * r1 (after the PM's 16:0x note): the phone composer and the PC split hand the
+ * toggle the states of all the worktree's instances (`instanceAutoYes`). T9: in
+ * every recorded render the shown instance's entry agrees with the `enabled`
+ * the toggle is given in that same render — a map one render late, or another
+ * instance's state, breaks that — and a re-read of the map reaches it.
+ */
+describe.each([
+  ['the phone composer', true],
+  ['the PC split', false],
+] as const)('[#4481] %s hands instanceAutoYes', (_label, mobile) => {
+  beforeEach(() => {
+    viewport.mobile = mobile;
+  });
+
+  function expectConsistentSince(from: number): void {
+    const since = recorder.props.slice(from);
+    expect(since.length).toBeGreaterThan(0);
+    for (const p of since) {
+      expect(p.instanceAutoYes, `render of ${p.instanceId}`).toBeDefined();
+      expect(p.instanceAutoYes?.[p.instanceId ?? '']?.enabled, `render of ${p.instanceId}`).toBe(p.enabled ?? false);
+    }
+  }
+
+  it('hands every instance\'s state, the one not shown included, and follows a re-read (r1)', async () => {
     render(<WorktreeDetailRefactored worktreeId={WORKTREE_ID} />);
     await settle();
-    await screen.findByTestId('auto-yes-toggle-recorder');
-    expect(lastProps().instanceId).toBe('claude');
-    expect(recorder.props[recorder.props.length - 1].instanceAutoYes).toEqual({
+    await screen.findAllByTestId('auto-yes-toggle-recorder');
+    const shown = recorder.props.filter((p) => p.instanceId === 'claude');
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown[shown.length - 1].instanceAutoYes).toEqual({
       claude: { cliToolId: 'claude', enabled: false, expiresAt: null },
       'claude-b': { cliToolId: 'claude', enabled: true, expiresAt: EXPIRES },
+    });
+    expectConsistentSince(0);
+
+    // Another tab turns the shown instance ON and the other one OFF; the next re-read brings both.
+    serverStates = { claude: { enabled: true, expiresAt: EXPIRES }, 'claude-b': { enabled: false, expiresAt: null } };
+    const from = recorder.props.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(AUTO_YES_CONTRACT_REFRESH_MS);
+    });
+    await settle();
+    expectConsistentSince(from);
+    const last = recorder.props.filter((p) => p.instanceId === 'claude').at(-1);
+    expect(last?.instanceAutoYes).toEqual({
+      claude: { cliToolId: 'claude', enabled: true, expiresAt: EXPIRES },
+      'claude-b': { cliToolId: 'claude', enabled: false, expiresAt: null },
     });
   });
 });

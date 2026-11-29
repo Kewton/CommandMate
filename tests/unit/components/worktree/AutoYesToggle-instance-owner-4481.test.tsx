@@ -22,7 +22,7 @@
 import React from 'react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { act, cleanup, fireEvent, render } from '@testing-library/react';
-import { AutoYesToggle, type AutoYesToggleParams } from '@/components/worktree/AutoYesToggle';
+import { AutoYesToggle, type AutoYesInstanceState, type AutoYesToggleParams } from '@/components/worktree/AutoYesToggle';
 import { ToolPolicyRefusalError } from '@/lib/tool-policy/refusal-view';
 
 const NOTICE = 'auto-yes-tool-policy-refusal';
@@ -291,13 +291,9 @@ const B_PROPS: Record<Rel, TargetProps> = {
   'tool-given': { worktreeId: 'wt-1', instanceId: 'antigravity', cliToolName: 'claude' },
 };
 
-/** r1: the per-instance states the parent hands (the shape the product takes in step 2). */
-interface InstanceAutoYes {
-  cliToolId: string;
-  enabled: boolean;
-  expiresAt: number | null;
-}
-type StateProps = { instanceAutoYes?: Readonly<Record<string, InstanceAutoYes>> };
+/** r1: the per-instance states the parent hands (`instanceAutoYes`). */
+type InstanceAutoYes = AutoYesInstanceState;
+type StateProps = Pick<React.ComponentProps<typeof AutoYesToggle>, 'instanceAutoYes'>;
 
 interface Call {
   from: Target;

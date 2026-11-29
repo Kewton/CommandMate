@@ -21,6 +21,10 @@
  *   the target shown always owns what is shown: an answer goes to the target that
  *   asked (whatever is shown when it arrives), coming back to a target shows its
  *   refusal again, and a request held for one target does not hold another's switch.
+ *   The parent may hand the Auto-Yes states of all the instances of the worktree
+ *   (`instanceAutoYes`), so a change of an instance not shown (CLI, API, another
+ *   tab) also drops that instance's refusal; without it a change the toggle never
+ *   sees is noticed only when the instance is shown again in another state.
  */
 
 'use client';
@@ -103,15 +107,35 @@ export interface AutoYesToggleProps {
    */
   worktreeId?: string;
   instanceId?: string;
+  /**
+   * Issue #4481: the Auto-Yes state of every instance of `worktreeId`, keyed by
+   * instance id (the shown one included; its own state is still `enabled` /
+   * `expiresAt`). Lets a change of an instance not shown drop the refusal it
+   * owns. Optional: omitted, only the shown instance's changes are seen.
+   */
+  instanceAutoYes?: Readonly<Record<string, AutoYesInstanceState>>;
 }
 
 /**
+ * Issue #4481: one instance's Auto-Yes state, as `instanceAutoYes` carries it.
+ * The callers build it inline (a type-only import): many tests replace this
+ * module with a stub that has no other export.
+ */
+export interface AutoYesInstanceState {
+  cliToolId: string;
+  enabled: boolean;
+  expiresAt: number | null;
+}
+
+
+/**
  * Issue #4481: what the toggle keeps for one target (worktree, instance, agent).
- * `shownEnabled` is the ON/OFF last shown for it; `generation` moves on each
- * change of it (#4456); `refusal` answers its last enabling (#4436).
+ * `knownEnabled` is the ON/OFF last known for it (shown, or handed in
+ * `instanceAutoYes`); `generation` moves on each change of it (#4456);
+ * `refusal` answers its last enabling (#4436).
  */
 interface TargetRow {
-  shownEnabled: boolean;
+  knownEnabled: boolean;
   generation: number;
   toggling: boolean;
   refusal: ToolPolicyRefusalView | null;
@@ -119,22 +143,31 @@ interface TargetRow {
 
 const EMPTY_TARGETS: ReadonlyMap<string, TargetRow> = new Map();
 
-/** The row of `key` as shown with `shownEnabled`: a new row, or the next generation without its refusal. */
-function withShownState(
+const targetKeyOf = (worktreeId: string | undefined, instanceId: string | undefined, cliTool: string | undefined): string =>
+  JSON.stringify([worktreeId ?? '', instanceId ?? '', cliTool ?? '']);
+
+/**
+ * `prev` with each `[key, enabled]` known: a new row, or — when the ON/OFF
+ * differs from the one known — the next generation without its refusal.
+ * `prev` itself when nothing changes.
+ */
+function withKnownStates(
   prev: ReadonlyMap<string, TargetRow>,
-  key: string,
-  shownEnabled: boolean,
+  known: ReadonlyArray<readonly [string, boolean]>,
 ): ReadonlyMap<string, TargetRow> {
-  const r = prev.get(key);
-  if (r !== undefined && r.shownEnabled === shownEnabled) return prev;
-  const next = new Map(prev);
-  next.set(
-    key,
-    r === undefined
-      ? { shownEnabled, generation: 0, toggling: false, refusal: null }
-      : { ...r, shownEnabled, generation: r.generation + 1, refusal: null },
-  );
-  return next;
+  let next: Map<string, TargetRow> | null = null;
+  for (const [key, knownEnabled] of known) {
+    const r = (next ?? prev).get(key);
+    if (r !== undefined && r.knownEnabled === knownEnabled) continue;
+    next ??= new Map(prev);
+    next.set(
+      key,
+      r === undefined
+        ? { knownEnabled, generation: 0, toggling: false, refusal: null }
+        : { ...r, knownEnabled, generation: r.generation + 1, refusal: null },
+    );
+  }
+  return next ?? prev;
 }
 
 /** `prev` with the row of `key` patched; a row never shown is left alone. */
@@ -163,6 +196,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   answerMode,
   worktreeId,
   instanceId,
+  instanceAutoYes,
 }: AutoYesToggleProps) {
   const t = useTranslations('autoYes');
   const [timeRemaining, setTimeRemaining] = useState<string>('');
@@ -218,27 +252,38 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   // countdown already ran out would show it ON for that one render, and the
   // target's row would take it for an ON/OFF change and drop its refusal — so
   // an expiry already past reads as OFF from the first render too.
-  const pastExpiry = enabled && expiresAt !== null && expiresAt - Date.now() <= 0;
+  const now = Date.now();
+  const pastExpiry = enabled && expiresAt !== null && expiresAt - now <= 0;
   const displayEnabled = enabled && !hasExpired && !pastExpiry;
 
   // Issue #4481 (K8-I3): one row per target (worktree, instance, agent). The
   // parents switch the instance in place, so the rows outlive a switch.
-  const targetKey = JSON.stringify([worktreeId ?? '', instanceId ?? '', cliToolName ?? '']);
+  const targetKey = targetKeyOf(worktreeId, instanceId, cliToolName);
   const [targets, setTargets] = useState<ReadonlyMap<string, TargetRow>>(EMPTY_TARGETS);
-  // Issue #4456: a row's generation moves on each change of its shown ON/OFF
+  // Issue #4456: a row's generation moves on each change of its known ON/OFF
   // (`displayEnabled`, not `enabled`: a poll catching up with a local expiry,
   // #959, changes nothing on screen and must not drop a refusal given since),
   // also one first seen on coming back to the target; that drops the row's
-  // refusal. Adjusted during render (not in an effect) so no frame shows a
-  // refusal of a state since left.
-  const shownRow = targets.get(targetKey);
-  const rowIsCurrent = shownRow !== undefined && shownRow.shownEnabled === displayEnabled;
-  if (!rowIsCurrent) setTargets((prev) => withShownState(prev, targetKey, displayEnabled));
-  const toggling = rowIsCurrent ? shownRow.toggling : false;
-  const refusal = rowIsCurrent ? shownRow.refusal : null;
+  // refusal. Issue #4481: the instances not shown are known from
+  // `instanceAutoYes` (an expiry already past reads as OFF there too).
+  // Adjusted during render (not in an effect) so no frame shows a refusal of a
+  // state since left.
+  const known: Array<readonly [string, boolean]> = [[targetKey, displayEnabled]];
+  if (instanceAutoYes) {
+    for (const [id, s] of Object.entries(instanceAutoYes)) {
+      const key = targetKeyOf(worktreeId, id, s.cliToolId);
+      if (key === targetKey) continue;
+      known.push([key, s.enabled && !(s.expiresAt !== null && s.expiresAt - now <= 0)]);
+    }
+  }
+  const reconciled = withKnownStates(targets, known);
+  if (reconciled !== targets) setTargets((prev) => withKnownStates(prev, known));
+  const shownRow = reconciled.get(targetKey);
+  const toggling = shownRow?.toggling ?? false;
+  const refusal = shownRow?.refusal ?? null;
   // Read when a request starts (outside any render): the generation now shown.
   const generationRef = useRef(0);
-  generationRef.current = rowIsCurrent ? shownRow.generation : 0;
+  generationRef.current = shownRow?.generation ?? 0;
 
   const handleToggle = useCallback(() => {
     const key = targetKey;
