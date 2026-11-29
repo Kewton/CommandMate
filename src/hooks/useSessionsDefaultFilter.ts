@@ -15,7 +15,9 @@
  * Invariants (each has a test in tests/unit/hooks/useSessionsDefaultFilter-4388.test.ts):
  * - I1: a change the user makes before the default arrives is not overwritten by it.
  * - I2: the default is applied once, after the role list is settled. When roles
- *   cannot be read, stored roles are kept as they are (not reported as deleted).
+ *   cannot be read, stored roles are kept as they are (not reported as deleted) —
+ *   or, once a list was read, solved against the last list read plus the list the
+ *   page still shows; the apply and `defaults` always use the same list (#4443).
  * - I3: a failed save changes neither the condition nor the default; of
  *   overlapping saves only the latest request's result is adopted.
  * - I3' / I3'': saves are serial — the next PUT goes out only after the previous
@@ -212,8 +214,9 @@ export function sendSerially<T>(key: string, send: () => Promise<T>): Promise<Se
 }
 
 /**
- * Tests only: forget every lane (with its last success and its waiters), so one test's
- * unanswered save does not hold the next.
+ * Tests only: empty the map of lanes, so one test's unanswered save does not hold the
+ * next (a later call starts on a new lane with no last success). A lane already taken
+ * out of the map is not touched: a read waiting on it wakes when its send answers.
  */
 export function resetSessionsDefaultFilterSaveQueueForTests(): void {
   saveLanes.clear();
@@ -237,7 +240,6 @@ export function useSessionsDefaultFilter({
   const applied = useRef(false);
   /** Number of the latest save clicked on this mount: only its outcome is shown (I3). */
   const saveSeq = useRef(0);
-  const savedOnce = useRef(false);
   const applyRef = useRef(apply);
   applyRef.current = apply;
 
@@ -260,9 +262,7 @@ export function useSessionsDefaultFilter({
       // A PUT still out (or waiting) may be handled after this GET: wait for it to answer.
       await whenLaneIdle(lane);
       if (!active) return;
-      // A save that already succeeded is newer than this read.
-      if (savedOnce.current) return;
-      // A write of ours that answered after the GET went out is at least as new as its
+      // A write of ours (this mount's own saves included) that answered after the GET went out is at least as new as its
       // answer; a failed one wrote nothing (I3). Otherwise the GET is the latest.
       const own = lane.lastSuccess;
       if (own && own.answered > answeredAtRead) {
@@ -282,7 +282,19 @@ export function useSessionsDefaultFilter({
     if (rolesReadiness === 'ready' && existingRoleIds) setKnownRoleIds([...existingRoleIds]);
   }, [rolesReadiness, existingRoleIds]);
 
-  // I1 / I2 / I4: apply the default once, after the role list has settled.
+  const roleIdsForDefault = rolesReadiness === 'ready' && existingRoleIds ? existingRoleIds : knownRoleIds;
+  // I2 (#4443): the list used is the one passed now only when it was read now; otherwise
+  // it is the remembered one, which decides nothing is deleted (a role the page still
+  // lists is kept). Asked of the list used (not of rolesReadiness again), so whatever
+  // picks the list also decides the notice.
+  const rolesReadNow = roleIdsForDefault !== null && roleIdsForDefault === existingRoleIds;
+  const roleIdsToKeep = useMemo<readonly string[] | null>(() => {
+    if (rolesReadNow || !roleIdsForDefault || !existingRoleIds) return roleIdsForDefault;
+    return [...new Set([...roleIdsForDefault, ...existingRoleIds])];
+  }, [rolesReadNow, roleIdsForDefault, existingRoleIds]);
+
+  // I1 / I2 / I4: apply the default once, after the role list has settled, solved
+  // against the same list as `defaults` (so it is not "different" right after it).
   useEffect(() => {
     if (applied.current || stored === undefined) return;
     if (stored === null) {
@@ -292,22 +304,13 @@ export function useSessionsDefaultFilter({
     if (rolesReadiness === 'loading') return;
     applied.current = true;
     if (touched.current) return;
-    if (rolesReadiness === 'ready' && existingRoleIds) {
-      applyRef.current(resolveDefault(stored, existingRoleIds));
+    if (roleIdsToKeep) {
+      applyRef.current(resolveDefault(stored, roleIdsToKeep));
     } else {
-      // Roles unknown: keep the stored roles; nothing is reported as deleted.
+      // No role list was ever read: keep the stored roles; nothing is reported as deleted.
       applyRef.current(copyCondition(stored));
     }
-  }, [stored, rolesReadiness, existingRoleIds]);
-
-  const roleIdsForDefault = rolesReadiness === 'ready' && existingRoleIds ? existingRoleIds : knownRoleIds;
-  // I2 (#4443): falling back on the remembered list means the roles cannot be read now.
-  // Then that list decides nothing is deleted, and a role the page still lists is kept.
-  const rolesReadNow = roleIdsForDefault !== knownRoleIds;
-  const roleIdsToKeep = useMemo<readonly string[] | null>(() => {
-    if (rolesReadNow || !roleIdsForDefault || !existingRoleIds) return roleIdsForDefault;
-    return [...new Set([...roleIdsForDefault, ...existingRoleIds])];
-  }, [rolesReadNow, roleIdsForDefault, existingRoleIds]);
+  }, [stored, rolesReadiness, roleIdsToKeep]);
 
   const defaults = useMemo<SessionsFilterCondition | null>(() => {
     if (!stored) return null;
@@ -357,7 +360,6 @@ export function useSessionsDefaultFilter({
     if (!mounted.current || result.status === 'superseded') return;
     if (result.status === 'fulfilled') {
       // Answers come in the order sent, so this is the server's latest write.
-      savedOnce.current = true;
       setStored(copyCondition(result.value.filter));
     }
     if (seq !== saveSeq.current) return; // a later click on this page shows its own outcome
