@@ -24,6 +24,11 @@
  *   leaving the page and coming back; another destination is never held back.
  *   So within one tab the server's last write is the default this page shows.
  *   (Two tabs saving at once are out of scope: that needs a version on the server.)
+ * - K8-I2 (#4442): the read reads this tab's own writes. A GET made while a PUT to the
+ *   same place is out (or waiting), even one sent by an earlier visit, waits for the lane
+ *   to empty; if one of our writes succeeded after the GET went out, its value is the
+ *   default, otherwise the GET's. A failed write is never taken (I3). The lane keeps its
+ *   write generation (`answered`) and its last success for this.
  * - I4: nothing saved / the read failed → the page is left as it is (no filter).
  * - I5: `differs` is `differsFromDefault(current, default)` and nothing else.
  * - I6 / I6': "every chosen role was deleted" is not "no role chosen": when nothing
@@ -46,7 +51,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, SESSIONS_DEFAULT_FILTER_PATH, sessionsApi } from '@/lib/api-client';
 import { applySessionsDefaultFilter, differsFromDefault } from '@/lib/sessions-default-filter';
 import { compileBranchPattern, hasRoleCondition } from '@/lib/sessions-filter';
-import type { SessionsFilterCondition } from '@/types/sessions-default-filter';
+import type { SessionsDefaultFilterResponse, SessionsFilterCondition } from '@/types/sessions-default-filter';
 
 /**
  * Whether the role list can be used to tell a deleted role.
@@ -138,10 +143,25 @@ interface SaveJob {
 interface SaveLane {
   busy: boolean;
   pending: SaveJob | null;
+  /** How many sends of this lane have answered (success or failure): the lane's write generation. */
+  answered: number;
+  /** K8-I2: the last send that succeeded, with the generation it answered at. A failure never lands here (I3). */
+  lastSuccess: { answered: number; value: unknown } | null;
+  /** Called once the lane has nothing out and nothing waiting. */
+  idleWaiters: Array<() => void>;
 }
 
 /** I3'': one lane per destination, outside any mount, so a remounted page still waits. */
 const saveLanes = new Map<string, SaveLane>();
+
+function laneOf(key: string): SaveLane {
+  let lane = saveLanes.get(key);
+  if (!lane) {
+    lane = { busy: false, pending: null, answered: 0, lastSuccess: null, idleWaiters: [] };
+    saveLanes.set(key, lane);
+  }
+  return lane;
+}
 
 async function drainLane(lane: SaveLane, first: SaveJob): Promise<void> {
   lane.busy = true;
@@ -153,11 +173,21 @@ async function drainLane(lane: SaveLane, first: SaveJob): Promise<void> {
     } catch (reason) {
       result = { status: 'rejected', reason };
     }
+    lane.answered += 1;
+    if (result.status === 'fulfilled') lane.lastSuccess = { answered: lane.answered, value: result.value };
     job.settle(result);
     job = lane.pending;
     lane.pending = null;
   }
   lane.busy = false;
+  const waiters = lane.idleWaiters.splice(0);
+  for (const wake of waiters) wake();
+}
+
+/** Resolves once `lane` has no send out and none waiting (at once when it is idle already). */
+function whenLaneIdle(lane: SaveLane): Promise<void> {
+  if (!lane.busy) return Promise.resolve();
+  return new Promise((resolve) => lane.idleWaiters.push(resolve));
 }
 
 /**
@@ -166,12 +196,7 @@ async function drainLane(lane: SaveLane, first: SaveJob): Promise<void> {
  * never wait for each other.
  */
 export function sendSerially<T>(key: string, send: () => Promise<T>): Promise<SerialSaveResult<T>> {
-  let lane = saveLanes.get(key);
-  if (!lane) {
-    lane = { busy: false, pending: null };
-    saveLanes.set(key, lane);
-  }
-  const target = lane;
+  const target = laneOf(key);
   return new Promise<SerialSaveResult<T>>((resolve) => {
     const job: SaveJob = { send, settle: (r) => resolve(r as SerialSaveResult<T>) };
     if (target.busy) {
@@ -183,7 +208,10 @@ export function sendSerially<T>(key: string, send: () => Promise<T>): Promise<Se
   });
 }
 
-/** Tests only: forget every lane, so one test's unanswered save does not hold the next. */
+/**
+ * Tests only: forget every lane (with its last success and its waiters), so one test's
+ * unanswered save does not hold the next.
+ */
 export function resetSessionsDefaultFilterSaveQueueForTests(): void {
   saveLanes.clear();
 }
@@ -214,6 +242,10 @@ export function useSessionsDefaultFilter({
     mounted.current = true;
     // I7: this effect's own flag — a later run (StrictMode) makes this reply stale.
     let active = true;
+    // K8-I2: the read must see this tab's own writes to the same place, even one an
+    // earlier visit sent. Note how many of them had answered when the GET went out.
+    const lane = laneOf(SESSIONS_DEFAULT_FILTER_PATH);
+    const answeredAtRead = lane.answered;
     void (async () => {
       let next: SessionsFilterCondition | null;
       try {
@@ -222,9 +254,17 @@ export function useSessionsDefaultFilter({
       } catch {
         next = null; // I4: a failed read filters nothing.
       }
+      // A PUT still out (or waiting) may be handled after this GET: wait for it to answer.
+      await whenLaneIdle(lane);
       if (!active) return;
       // A save that already succeeded is newer than this read.
       if (savedOnce.current) return;
+      // A write of ours that answered after the GET went out is at least as new as its
+      // answer; a failed one wrote nothing (I3). Otherwise the GET is the latest.
+      const own = lane.lastSuccess;
+      if (own && own.answered > answeredAtRead) {
+        next = copyCondition((own.value as SessionsDefaultFilterResponse).filter);
+      }
       setStored(next);
     })();
     return () => {
