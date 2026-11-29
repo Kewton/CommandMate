@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { sendNewTask, withinDeadline, type SendNewTaskInput } from '@/lib/new-task/send-new-task';
 import { getSendTimeoutMs, resolveDefaultTimeoutMs } from '@/config/api-timeout-config';
-import { jsonResponse } from './new-task-fixtures';
+import { jsonResponse, SENT_MESSAGE } from './new-task-fixtures';
 
 const HOUR = 3_600_000;
 
@@ -94,7 +94,7 @@ describe('[#3511] sendNewTask — a body that never finishes', () => {
 
   it('answers at once and leaves no timer behind when the bodies arrive (negative control)', async () => {
     const request = vi.fn(async (url: string) =>
-      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 123 }) : jsonResponse({ id: 'm1' }, 201),
+      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 123 }) : jsonResponse(SENT_MESSAGE, 201),
     );
     const promise = sendNewTask(input(HOUR), request);
     expect(await settleAfter(promise, 0)).toBe(true);
@@ -125,7 +125,7 @@ describe('[#3563] sendNewTask — an Auto-Yes expiry is never guessed', () => {
 
   it('treats a 2xx without a readable expiry as unknown and still sends', async () => {
     const request = vi.fn(async (url: string) =>
-      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true }) : jsonResponse({ id: 'm1' }, 201),
+      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true }) : jsonResponse(SENT_MESSAGE, 201),
     );
     const result = await sendNewTask(input(HOUR), request);
     expect(result).toEqual({ ok: true, autoYesStateUnknown: true });
@@ -133,7 +133,7 @@ describe('[#3563] sendNewTask — an Auto-Yes expiry is never guessed', () => {
 
   it('keeps the server-reported expiry as confirmed (negative control)', async () => {
     const request = vi.fn(async (url: string) =>
-      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 42 }) : jsonResponse({ id: 'm1' }, 201),
+      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 42 }) : jsonResponse(SENT_MESSAGE, 201),
     );
     const result = await sendNewTask(input(HOUR), request);
     expect(result).toEqual({ ok: true, armedAutoYes: { enabled: true, expiresAt: 42 } });
@@ -143,7 +143,7 @@ describe('[#3563] sendNewTask — an Auto-Yes expiry is never guessed', () => {
     const calls: string[] = [];
     const request = vi.fn(async (url: string) => {
       calls.push(url);
-      return url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 7 }) : jsonResponse({ id: 'm1' }, 201);
+      return url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 7 }) : jsonResponse(SENT_MESSAGE, 201);
     });
     // The dialog records nothing as armed after an unknown result, so it passes the chosen duration again.
     await sendNewTask(input(HOUR), request);

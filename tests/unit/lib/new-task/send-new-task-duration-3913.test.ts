@@ -8,7 +8,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { sendNewTask, type SendNewTaskInput } from '@/lib/new-task/send-new-task';
-import { jsonResponse } from './new-task-fixtures';
+import { jsonResponse, SENT_MESSAGE } from './new-task-fixtures';
 
 const HOUR = 3_600_000;
 
@@ -21,7 +21,7 @@ describe('[#3913] sendNewTask — 5h / 24h', () => {
     const calls: Array<{ url: string; body: unknown }> = [];
     const request = vi.fn(async (url: string, init?: RequestInit) => {
       calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-      return url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 1 + ms }) : jsonResponse({ id: 'm1' }, 201);
+      return url.endsWith('/auto-yes') ? jsonResponse({ enabled: true, expiresAt: 1 + ms }) : jsonResponse(SENT_MESSAGE, 201);
     });
 
     const result = await sendNewTask(input(ms), request);
@@ -33,7 +33,7 @@ describe('[#3913] sendNewTask — 5h / 24h', () => {
 
   it('a 24h arm answered without an expiry is unknown, not now + 24h', async () => {
     const request = vi.fn(async (url: string) =>
-      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true }) : jsonResponse({ id: 'm1' }, 201),
+      url.endsWith('/auto-yes') ? jsonResponse({ enabled: true }) : jsonResponse(SENT_MESSAGE, 201),
     );
     expect(await sendNewTask(input(24 * HOUR as SendNewTaskInput['autoYesDuration']), request)).toEqual({
       ok: true,
@@ -42,7 +42,7 @@ describe('[#3913] sendNewTask — 5h / 24h', () => {
   });
 
   it('touches no Auto-Yes when nothing was picked (negative control)', async () => {
-    const request = vi.fn(async (_url: string) => jsonResponse({ id: 'm1' }, 201));
+    const request = vi.fn(async (_url: string) => jsonResponse(SENT_MESSAGE, 201));
     await sendNewTask(input(null), request);
     expect(request).toHaveBeenCalledTimes(1);
     expect(String(request.mock.calls[0][0])).toBe('/api/worktrees/wt/send');

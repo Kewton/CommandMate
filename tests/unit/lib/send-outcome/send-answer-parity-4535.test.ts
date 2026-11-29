@@ -51,7 +51,7 @@ import { ApiError, worktreeApi } from '@/lib/api-client';
 import { handoffApi } from '@/lib/handoff/screen-client';
 import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/lib/new-task/send-new-task';
 import {
-  HTML_TYPE, JSON_TYPE, TRANSPORT_ROWS, WIRE_ROWS, json, page, type WireAnswer,
+  HTML_TYPE, JSON_TYPE, Q1_ROWS, TRANSPORT_ROWS, WIRE_ROWS, json, page, toWireResponse, type Q1Row, type WireAnswer,
 } from './send-answer-rows';
 
 /** A row on which the CLI and the screen are meant to disagree, with each reader's answer. */
@@ -346,6 +346,39 @@ describe('[#4535 INV-S3 r5] the New task dialog reads the same answers to the sa
       'U2 400 JSON without code ({ error } only)',
       'U2 409 JSON with an unknown code',
     ]));
+  });
+});
+
+/**
+ * Issue #4638 R3 (k1-send-answer-readers.md §10-2, K1-I1): the dialog's 2xx, row by row — the shared
+ * 2xx table (`Q1_ROWS`, D2–D6 among them) read as the screen's composer reads it (#4603): `sent` only
+ * for the CLI's S1 / S2, every other 2xx `unknown` (D6, an `ask`-only 2xx, the one intended difference,
+ * as on the composer and the hand-off). Red before the fix: every 2xx is `{ ok: true }` (k1 §9 Y3).
+ */
+function dialogExpected2xx(row: Q1Row): SendFact {
+  if (row.mark) return row.screen!;
+  return row.cli === 'sent' ? 'sent' : 'unknown';
+}
+
+describe('[#4638 R3] the New task dialog reads the send’s 2xx (Q1_ROWS) as the composer does: sent only on S1 / S2', () => {
+  it.each(Q1_ROWS.map((row) => [`${row.cliRow} ${row.name}`, row] as const))('%s', async (_name, row) => {
+    const want = dialogExpected2xx(row);
+    if (want === 'sent') expect(['S1', 'S2'], 'sent only on a ChatMessage row').toContain(row.cliRow);
+    expect(dialogFact(await readDialog(toWireResponse(row.answer)))).toBe(want);
+  });
+
+  // Through the product: the dialog before #4638 R3 is today's `interpretSendResponse` with its 2xx
+  // read put back to "every 2xx not redirected is sent". The two disagree on D2–D4 only while the
+  // product reads the 2xx by the canon — a revert of the fix makes them agree, and this goes red.
+  it('positive control: the dialog before #4638 R3 (every 2xx sent) disagrees with the dialog now on D2–D4', async () => {
+    const before: DialogRead = async (response) => (response.ok && !response.redirected ? { ok: true } : readDialog(response));
+    const disagree: string[] = [];
+    for (const row of Q1_ROWS) {
+      const now = dialogFact(await readDialog(toWireResponse(row.answer)));
+      if (dialogFact(await before(toWireResponse(row.answer))) !== now) disagree.push(row.name);
+    }
+    expect(disagree).toEqual(expect.arrayContaining(['D2 text/plain 201', 'D3 empty application/json', 'D4 {}']));
+    expect(disagree).not.toContain('S1 ChatMessage');
   });
 });
 

@@ -35,6 +35,7 @@ import { listClosedBlockedRelays, withLastDeliveryBlocks } from '@/lib/relay/rel
 import { resolveRelayTtlMs } from '@/lib/relay/relay-policy';
 import { isCliToolType, isValidInstanceId, type CLIToolType } from '@/lib/cli-tools/types';
 import { canonicalWorktreeId } from '@/lib/git/git-route-worktree';
+import { WORKTREE_ID_PATTERN } from '@/lib/security/path-validator';
 import { createLogger } from '@/lib/logger';
 import { readJsonObjectBody } from '@/lib/api/read-json-body';
 import { toolPolicyDetail } from '@/app/api/worktrees/[id]/send/send-tool-policy';
@@ -62,6 +63,12 @@ interface CreateRelayBody {
   ttlMs?: unknown;
   /** Issue #3957: `true` from a CLI that will pass the relay id to its send. */
   bind?: unknown;
+  /**
+   * Issue #4492 PR1: who opened the relay — the CLI sends it on `--reply-to self`
+   * only, as the `from` it resolved itself. Written to the `relay-request-parent`
+   * observation line only.
+   */
+  openedBy?: RelayEndpointBody;
 }
 
 /** Validate one endpoint, canonicalising the worktree id the way sends do. */
@@ -89,6 +96,26 @@ function readRequestedCliTool(value: RelayEndpointBody | undefined): CLIToolType
   const raw = value?.cliToolId;
   if (raw === undefined) return undefined;
   return typeof raw === 'string' && isCliToolType(raw) ? raw : null;
+}
+
+/**
+ * Issue #4492 PR1: the optional `openedBy`, or undefined.
+ *
+ * Undefined for anything that is not a well-formed worktree id plus instance id
+ * — a missing field, a wrong type, an empty or malformed id (review a P3-4:
+ * `WORKTREE_ID_PATTERN` for the worktree id, `isValidInstanceId` for the
+ * instance id) — and never a 400: the field is a note in a log, and a caller that
+ * cannot fill it in (an older CLI, a script) must go on opening the relay as it
+ * always has (I-API, issue #4492 B4). Nothing here is trusted either: it is only
+ * written to the observation log — never judged, never stored, never answered.
+ */
+function readOpenedBy(value: RelayEndpointBody | undefined): { worktreeId: string; instanceId: string } | undefined {
+  if (!value || typeof value.worktreeId !== 'string' || typeof value.instanceId !== 'string') return undefined;
+  const worktreeId = value.worktreeId.trim();
+  // Issue #4492 (review a P3-4): the server's own shapes for a worktree id and an
+  // instance id. Unlike `from`/`to`, no worktree lookup and no 400.
+  if (!WORKTREE_ID_PATTERN.test(worktreeId) || !isValidInstanceId(value.instanceId)) return undefined;
+  return { worktreeId: canonicalWorktreeId(worktreeId), instanceId: value.instanceId };
 }
 
 export async function GET(request: NextRequest) {
@@ -205,6 +232,9 @@ export async function POST(request: NextRequest) {
       ttlMs,
       bind: body.bind === true,
       toCliToolId,
+      // Issue #4492 PR1: the observation line's only extra input, and the ledger's
+      // and the answer's none at all (a malformed one reads as absent).
+      openedBy: readOpenedBy(body.openedBy),
     });
 
     if (!result.ok) {

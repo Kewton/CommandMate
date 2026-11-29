@@ -32,6 +32,7 @@ import {
   buildRepositories,
   buildWorktrees,
   jsonResponse,
+  SENT_MESSAGE,
 } from '../../lib/new-task/new-task-fixtures';
 
 const server = vi.hoisted(() => ({
@@ -95,7 +96,7 @@ beforeEach(() => {
   window.localStorage.clear();
   nav.push.mockClear();
   server.calls = [];
-  server.send = { status: 201, body: { id: 'm1' } };
+  server.send = { status: 201, body: SENT_MESSAGE };
   server.sendGate = null;
   server.worktrees = null;
   vi.stubGlobal(
