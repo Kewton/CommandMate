@@ -76,10 +76,21 @@ describe('[#4034] sendNewTask keeps its own deadline over the transport', () => 
     });
   });
 
-  it('a send that succeeded never reads its body, so nothing is left running', async () => {
+  it('a 2xx send whose body stalls is unknown at the send timeout, and leaves nothing running', async () => {
+    const timeout = getSendTimeoutMs();
     mockFetch.mockImplementation(async () => stalledBody(201));
 
-    await expect(sendNewTask(input(null))).resolves.toEqual({ ok: true });
+    const promise = sendNewTask(input(null));
+    await vi.advanceTimersByTimeAsync(timeout);
+
+    // Issue #4638 R3 (K1-I1): a 2xx is read by its body (`classifySendAnswer`, S1 / S2 only sent), so
+    // the body is read inside the send's deadline; one that never arrives is unknown, as the 409 above.
+    await expect(promise).resolves.toEqual({
+      ok: false,
+      kind: 'unknown',
+      status: 0,
+      detail: `Request timed out after ${timeout}ms`,
+    });
     expect(vi.getTimerCount()).toBe(0);
   });
 });

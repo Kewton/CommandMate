@@ -83,7 +83,7 @@ import { AppShell } from '@/components/layout/AppShell';
 import { ToastProvider } from '@/components/common/Toast';
 import { useNewTask } from '@/contexts/NewTaskContext';
 import { pushRecentTarget } from '@/lib/new-task/recent-targets';
-import { buildRepositories, buildWorktrees, jsonResponse } from '../../lib/new-task/new-task-fixtures';
+import { SENT_MESSAGE, buildRepositories, buildWorktrees, jsonResponse } from '../../lib/new-task/new-task-fixtures';
 
 const sendCalls: Array<{ url: string; body: unknown }> = [];
 
@@ -128,7 +128,7 @@ beforeEach(() => {
       }
       if (url.endsWith('/send')) {
         sendCalls.push({ url, body: JSON.parse(String(init?.body)) });
-        return jsonResponse({ id: 'm1' }, 201);
+        return jsonResponse(SENT_MESSAGE, 201);
       }
       return jsonResponse({}, 404);
     }),

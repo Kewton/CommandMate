@@ -26,7 +26,7 @@ import { NewTaskDialogHost } from '@/components/new-task/NewTaskDialogHost';
 import { ToastProvider } from '@/components/common/Toast';
 import { useNewTaskScreenTarget } from '@/hooks/useNewTaskScreenTarget';
 import { getSendTimeoutMs } from '@/config/api-timeout-config';
-import { buildRepositories, buildWorktrees, jsonResponse } from '../../lib/new-task/new-task-fixtures';
+import { buildRepositories, buildWorktrees, jsonResponse, SENT_MESSAGE } from '../../lib/new-task/new-task-fixtures';
 
 const server = vi.hoisted(() => ({
   answers: [] as Array<{ status: number; body: unknown }>,
@@ -82,7 +82,7 @@ beforeEach(() => {
         return jsonResponse({ worktrees: buildWorktrees(), repositories: buildRepositories() });
       }
       if (url.endsWith('/send')) {
-        const answer = server.answers.shift() ?? { status: 201, body: { id: 'm1' } };
+        const answer = server.answers.shift() ?? { status: 201, body: SENT_MESSAGE };
         return jsonResponse(answer.body, answer.status);
       }
       return jsonResponse({}, 404);
