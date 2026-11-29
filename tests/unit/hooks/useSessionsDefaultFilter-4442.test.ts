@@ -628,6 +628,9 @@ const ROLE_SEQUENCES = {
   // The list shown narrows while the roles cannot be read.
   'loading>ready[A,B]>unavailable[A]': [L, ready('A', 'B'), unavailable(['A'])],
   'loading>ready[A]>ready[A,B]>unavailable(null)': [L, ready('A'), ready('A', 'B'), unavailable(null)],
+  // The page still passes the very list it read last, but the roles cannot be read now:
+  // equal content is not "read now" (only the readiness says that).
+  'loading>ready[A,B]>unavailable[A,B]': [L, ready('A', 'B'), unavailable(['A', 'B'])],
   'loading>unavailable(null)': [L, unavailable(null)],
   'loading>ready[A]>loading[A,B]': [L, ready('A'), { readiness: 'loading', ids: ['A', 'B'] }],
 } as const satisfies Record<string, readonly RolesState[]>;
@@ -772,9 +775,9 @@ async function playB(r: RowB): Promise<ObservationB> {
 
 describe('[#4443] the table of the notice once roles cannot be read (T1)', () => {
   it('has one row per point of the product, with unique names', () => {
-    expect(productSize(AXES_B)).toBe(192);
+    expect(productSize(AXES_B)).toBe(216);
     expect(TABLE_B.rows).toHaveLength(productSize(AXES_B) - TABLE_B.excludedCount);
-    expect(TABLE_B.rows).toHaveLength(192);
+    expect(TABLE_B.rows).toHaveLength(216);
     expect(TABLE_B.duplicateNames).toEqual([]);
   });
 
