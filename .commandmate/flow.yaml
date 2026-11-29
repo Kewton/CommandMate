@@ -1,10 +1,10 @@
 # Flow settings for this repository (scripts/flow/config.mjs, docs/design/flow-wip-4368.md §7).
 # wip.total: upper bound on unmerged branches (worktree branches + open PRs to the base).
 # Advisory only: `node scripts/orchestrate/flow-wip.mjs check` exits 60 when the count reaches it.
-# 4 = 人の決定 11-29: PC の負荷を下げる
+# 2 = 人の決定 11-29 15:5x: これから 24 時間（11-30 15:5x まで）PC の負荷を下げる。後に 4 へ戻す
 version: 1
 wip:
-  total: 4
+  total: 2
 # relayWatch (#4418, docs/design/flow-relay-watch-4418.md): tick watches the PM's requests.
 # pm: the PM's session. receivers: the sessions only the PM sends to (docs/orchestrate/team.md §1・§2:
 # the judge claude-2 and the dev leader claude-3). A request there with no relay, a relay pending
