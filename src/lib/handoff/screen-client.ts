@@ -64,6 +64,12 @@ export type HandoffResult<T> =
        * redirect (with `expired`), and a send with no answer (an abort, the 30 s timeout, a drop).
        */
       outcome?: 'unknown';
+      /**
+       * Issue #4638 R4 (review s14): the text's send never left — the device was offline (N7). Not
+       * sent (resent at once), and not a send that left either: the caller keeps what it knew before
+       * (the dialog's unknown mark stays, as for the gate's refusal).
+       */
+      notLeft?: true;
       code?: string;
       body?: Record<string, unknown>;
       /** Issue #4345 1b: the answer was the session's expiry and the registry took it for `owner`. */
@@ -114,8 +120,13 @@ function beginOwnedRequest(owner: HandoffRequestOwner, kind: HandoffPageRequestK
  * that does not say `not_sent`, the `/login` redirect and a request with no answer (an abort, the 30 s
  * timeout, a dropped connection: U3) are `outcome: 'unknown'`. Not sent stays a plain failure: a typed
  * `not_sent`, the middleware's typed 401 / 403, and the device offline before the request left (N7,
- * `navigator.onLine === false`, as the composer's `fetchApi`). Without it (every other hand-off call)
- * all of this is read as before.
+ * `navigator.onLine === false`, as the composer's `fetchApi`; `notLeft: true`). Without it (every
+ * other hand-off call) all of this is read as before.
+ * Review s14 (a P3-1): with the composer's reading comes its intended difference D5 — the
+ * middleware's code alone is not sent even on the other status (403 `AUTH_REQUIRED`, 401
+ * `IP_DENIED`), and a status outside 4xx / 5xx is not unknown, where the CLI's table reads U2. Our
+ * middleware never answers those pairs (only a proxy's page could); the parity table names D5 for
+ * the hand-off too (`send-answer-parity-4535.test.ts`).
  */
 type ReadHandoffOk<T> = (response: Response) => Promise<HandoffResult<T>>;
 
@@ -151,7 +162,7 @@ async function call<T>(
     throw error;
   }
   // Issue #4638 R4 (N7): a send never leaves while the device is offline — not sent, so resent at once.
-  if (readOk && deviceOffline()) return { ok: false, status: 0 };
+  if (readOk && deviceOffline()) return { ok: false, status: 0, notLeft: true };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HANDOFF_SCREEN_TIMEOUT_MS);
   try {

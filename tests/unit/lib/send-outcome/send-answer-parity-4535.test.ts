@@ -431,6 +431,10 @@ describe('[#4632] the hand-off text send reads a 2xx to the CLI’s fact (D6 an 
  * `sendOutcome` (C10), N4 / U1, the `/login` redirect, an abort, a dropped connection and the 30 s
  * timeout are `outcome: 'unknown'`; a typed `not_sent` 4xx / 5xx and the device being offline (the
  * screen's one N7) stay not sent — resent at once, as before.
+ * Review s14 (a P3-1, disposition 4): the hand-off carries the composer's intended differences too,
+ * D5 included — a middleware code on the other status (403 `AUTH_REQUIRED`) is not sent for the
+ * hand-off as for the composer, where the CLI reads U2 (the `INTENDED_DIVERGENCES` rows below). Our
+ * middleware never answers that pair; the reading is not changed.
  * Red before the fix: every non-2xx and `{ ok: false, status: 0 }` is a plain failure (not_sent).
  */
 
