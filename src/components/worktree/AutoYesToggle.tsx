@@ -17,6 +17,10 @@
  *   the request started in: a change of either (an instance switch, ON/OFF by the
  *   CLI, the API or another tab) drops it, and an answer that arrives after such
  *   a change is not shown. A new refusal for the same target is shown as before.
+ * Issue #4481 (K8-I3): the refusal and the in-flight mark are kept per target, so
+ *   the target shown always owns what is shown: an answer goes to the target that
+ *   asked (whatever is shown when it arrives), coming back to a target shows its
+ *   refusal again, and a request held for one target does not hold another's switch.
  */
 
 'use client';
@@ -101,6 +105,51 @@ export interface AutoYesToggleProps {
   instanceId?: string;
 }
 
+/**
+ * Issue #4481: what the toggle keeps for one target (worktree, instance, agent).
+ * `shownEnabled` is the ON/OFF last shown for it; `generation` moves on each
+ * change of it (#4456); `refusal` answers its last enabling (#4436).
+ */
+interface TargetRow {
+  shownEnabled: boolean;
+  generation: number;
+  toggling: boolean;
+  refusal: ToolPolicyRefusalView | null;
+}
+
+const EMPTY_TARGETS: ReadonlyMap<string, TargetRow> = new Map();
+
+/** The row of `key` as shown with `shownEnabled`: a new row, or the next generation without its refusal. */
+function withShownState(
+  prev: ReadonlyMap<string, TargetRow>,
+  key: string,
+  shownEnabled: boolean,
+): ReadonlyMap<string, TargetRow> {
+  const r = prev.get(key);
+  if (r !== undefined && r.shownEnabled === shownEnabled) return prev;
+  const next = new Map(prev);
+  next.set(
+    key,
+    r === undefined
+      ? { shownEnabled, generation: 0, toggling: false, refusal: null }
+      : { ...r, shownEnabled, generation: r.generation + 1, refusal: null },
+  );
+  return next;
+}
+
+/** `prev` with the row of `key` patched; a row never shown is left alone. */
+function patchRow(
+  prev: ReadonlyMap<string, TargetRow>,
+  key: string,
+  patch: Partial<Pick<TargetRow, 'toggling' | 'refusal'>>,
+): ReadonlyMap<string, TargetRow> {
+  const r = prev.get(key);
+  if (r === undefined) return prev;
+  const next = new Map(prev);
+  next.set(key, { ...r, ...patch });
+  return next;
+}
+
 export const AutoYesToggle = memo(function AutoYesToggle({
   enabled,
   expiresAt,
@@ -117,10 +166,7 @@ export const AutoYesToggle = memo(function AutoYesToggle({
 }: AutoYesToggleProps) {
   const t = useTranslations('autoYes');
   const [timeRemaining, setTimeRemaining] = useState<string>('');
-  const [toggling, setToggling] = useState(false);
   const [showConfirmDialog, setShowConfirmDialog] = useState(false);
-  // Issue #4436: the refusal of the last enabling, until the next attempt.
-  const [refusal, setRefusal] = useState<ToolPolicyRefusalView | null>(null);
   // Issue #959: latch that flips the UI to OFF the instant the countdown hits
   // 00:00, so the toggle no longer shows ON while the server-side state catches
   // up on the next poll.
@@ -167,53 +213,67 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   // Issue #959: the UI presents as OFF the moment the countdown expires, even
   // before the parent's polled `enabled` prop catches up. Derive a single source
   // of truth so the visual state, click behaviour and countdown all agree.
-  const displayEnabled = enabled && !hasExpired;
+  // Issue #4481: the latch is the component's, not the target's, and is reset by
+  // the countdown effect only after a render. Coming back to a target whose
+  // countdown already ran out would show it ON for that one render, and the
+  // target's row would take it for an ON/OFF change and drop its refusal — so
+  // an expiry already past reads as OFF from the first render too.
+  const pastExpiry = enabled && expiresAt !== null && expiresAt - Date.now() <= 0;
+  const displayEnabled = enabled && !hasExpired && !pastExpiry;
 
-  // Issue #4456: the target and the shown state a refusal belongs to. Keyed on
-  // `displayEnabled` (not `enabled`): a poll catching up with a local expiry
-  // (#959) changes nothing on screen and must not drop a refusal given since.
-  // Each change of the key starts a new generation; adjusted during render (not
-  // in an effect) so no frame shows a refusal of a target or state since left.
-  const refusalKey = JSON.stringify([worktreeId ?? '', instanceId ?? '', cliToolName ?? '', displayEnabled]);
-  const [refusalScope, setRefusalScope] = useState({ key: refusalKey, generation: 0 });
-  if (refusalScope.key !== refusalKey) {
-    setRefusalScope({ key: refusalKey, generation: refusalScope.generation + 1 });
-    if (refusal !== null) setRefusal(null);
-  }
-  // Read when an answer arrives (outside any render): the generation now shown.
-  const refusalGenerationRef = useRef(refusalScope.generation);
-  refusalGenerationRef.current = refusalScope.generation;
+  // Issue #4481 (K8-I3): one row per target (worktree, instance, agent). The
+  // parents switch the instance in place, so the rows outlive a switch.
+  const targetKey = JSON.stringify([worktreeId ?? '', instanceId ?? '', cliToolName ?? '']);
+  const [targets, setTargets] = useState<ReadonlyMap<string, TargetRow>>(EMPTY_TARGETS);
+  // Issue #4456: a row's generation moves on each change of its shown ON/OFF
+  // (`displayEnabled`, not `enabled`: a poll catching up with a local expiry,
+  // #959, changes nothing on screen and must not drop a refusal given since),
+  // also one first seen on coming back to the target; that drops the row's
+  // refusal. Adjusted during render (not in an effect) so no frame shows a
+  // refusal of a state since left.
+  const shownRow = targets.get(targetKey);
+  const rowIsCurrent = shownRow !== undefined && shownRow.shownEnabled === displayEnabled;
+  if (!rowIsCurrent) setTargets((prev) => withShownState(prev, targetKey, displayEnabled));
+  const toggling = rowIsCurrent ? shownRow.toggling : false;
+  const refusal = rowIsCurrent ? shownRow.refusal : null;
+  // Read when a request starts (outside any render): the generation now shown.
+  const generationRef = useRef(0);
+  generationRef.current = rowIsCurrent ? shownRow.generation : 0;
 
   const handleToggle = useCallback(() => {
+    const key = targetKey;
     if (displayEnabled) {
       // OFF: execute directly
-      setToggling(true);
-      onToggle({ enabled: false }).finally(() => setToggling(false));
+      setTargets((prev) => patchRow(prev, key, { toggling: true }));
+      onToggle({ enabled: false }).finally(() => setTargets((prev) => patchRow(prev, key, { toggling: false })));
     } else {
       // ON: show confirmation dialog
-      setRefusal(null);
+      setTargets((prev) => patchRow(prev, key, { refusal: null }));
       setShowConfirmDialog(true);
     }
-  }, [displayEnabled, onToggle]);
+  }, [displayEnabled, onToggle, targetKey]);
 
   const handleConfirm = useCallback((duration: AutoYesDuration, stopPattern?: string, chosenMode?: AutoYesAnswerMode) => {
     setShowConfirmDialog(false);
-    setToggling(true);
+    // Issue #4481: the request belongs to the target shown now; its answer goes
+    // to that row, whatever is shown when it arrives.
+    const key = targetKey;
+    // Issue #4456: the generation this request started in; a refusal answering it
+    // is kept only while that target's shown state has not changed since.
+    const startedIn = generationRef.current;
+    setTargets((prev) => patchRow(prev, key, { toggling: true, refusal: null }));
     // Issue #3863: the dialog names a mode only when it is not the default, and
     // so does this call (an omitted `answerMode` is the default).
-    setRefusal(null);
-    // Issue #4456: the generation this request started in; a refusal answering it
-    // is kept only while the same target and state are still shown.
-    const startedIn = refusalGenerationRef.current;
     onToggle({ enabled: true, duration, stopPattern, ...(chosenMode ? { answerMode: chosenMode } : {}) })
       .catch((err: unknown) => {
         // Only a tool-policy refusal is shown; any other rejection is logged, not shown.
         if (err instanceof ToolPolicyRefusalError) {
-          if (refusalGenerationRef.current === startedIn) setRefusal(err.view);
+          const view = err.view;
+          setTargets((prev) => (prev.get(key)?.generation === startedIn ? patchRow(prev, key, { refusal: view }) : prev));
         } else console.error('[AutoYesToggle] Error toggling auto-yes:', err);
       })
-      .finally(() => setToggling(false));
-  }, [onToggle]);
+      .finally(() => setTargets((prev) => patchRow(prev, key, { toggling: false })));
+  }, [onToggle, targetKey]);
 
   const handleCancel = useCallback(() => {
     setShowConfirmDialog(false);
