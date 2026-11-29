@@ -301,8 +301,9 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * ②: send the request's text to the agent, for the opening `of` (its worktree and target).
    * Not once the opening closed or a cancel started (pr2e, PM P3-2): checked before the text goes.
    * Issue #4632 (review s13 P3-3): `confirmed` — the press went through the unknown's confirmation
-   * row. Only a send that actually left clears the "unknown" mark; a gate refusal (`refused`) and an
-   * early return (no send at all) leave it, so the next press asks again.
+   * row. Only a send that actually left clears the "unknown" mark; a gate refusal (`refused`), an
+   * early return (no send at all) and (Issue #4638 R4, review s14) the offline stop (`notLeft`) leave
+   * it, so the next press asks again.
    */
   const sendText = useCallback(
     async (of: HandoffOpening, requestIdToSend: string, body: string, confirmed = false) => {
@@ -327,7 +328,8 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
         const recordOwner = operation ? (operation.record() ?? registration) : registration;
         // Issue #4632: a 2xx that does not say whether the text arrived is kept as an unknown, not
         // as a failure: the server records `send-failed` (its `sendState`), and the opening remembers
-        // that a second send must be confirmed first.
+        // that a second send must be confirmed first. Issue #4638 R4: so is a non-2xx that does not
+        // say `not_sent`, the `/login` redirect and a send with no answer (`sendText` reads them).
         const outcomeUnknown = !sent.ok && sent.outcome === 'unknown';
         const marked = sent.ok
           ? await handoffApi.sent(of.worktreeId, requestIdToSend, recordOwner)
@@ -337,7 +339,7 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
         // confirmed send actually left (this point is past the gate).
         if (sent.ok) patchHandoffOpening(of.token, { textOutcomeUnknown: false });
         else if (outcomeUnknown) patchHandoffOpening(of.token, { textOutcomeUnknown: true });
-        else if (confirmed) patchHandoffOpening(of.token, { textOutcomeUnknown: false });
+        else if (confirmed && !sent.notLeft) patchHandoffOpening(of.token, { textOutcomeUnknown: false });
         if (isLiveHandoffOpening(of.token)) {
           setNotice(
             sent.ok

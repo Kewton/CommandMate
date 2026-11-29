@@ -67,7 +67,7 @@ export const SEND_POST_SITES: readonly AllowedSendPostSite[] = [
   },
   {
     reader: 'R4', file: 'src/lib/handoff/screen-client.ts', fn: 'sendText', callee: 'call',
-    what: "the hand-off dialog: `handoffApi.sendText` (2xx by #4632's reader, the rest by `call`)",
+    what: "the hand-off dialog: `handoffApi.sendText` (2xx by #4632's reader, the rest by `call` as the composer: `isSendOutcomeUnknown`, #4638 R4)",
   },
   {
     reader: 'R5', file: 'scripts/flow/relay-io.mjs', fn: 'sendNotice', callee: 'call',

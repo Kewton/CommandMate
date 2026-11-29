@@ -5,9 +5,11 @@
  *   through `handoffApi.sendText`, compared by shape: a sent row is `{ ok: true, status, body }`
  *   (S1 / S2 only), every other 2xx is `{ ok: false, status, outcome: 'unknown' }`. The row count is
  *   fixed so a thinned table is red.
- * - INV-H2: the non-2xx, the `/login` redirect, a transport failure and the gate's refusal are
- *   exactly what they were before this change (literal shapes, the refusal by its own shape too). A
- *   2xx whose body is cut or stalled is INV-H1's (追記 4: the CLI's U3, `outcome: 'unknown'`).
+ * - INV-H2: the non-2xx, the `/login` redirect, a transport failure and the gate's refusal, by
+ *   literal shapes (the refusal by its own shape too). Issue #4638 R4 (PM's permission): what does
+ *   not say not sent — N4, U1, U2, the `/login` redirect (with `expired`), a rejected fetch — carries
+ *   `outcome: 'unknown'`; the typed `not_sent` (N1) and the middleware's N6 are the shapes they were.
+ *   A 2xx whose body is cut or stalled is INV-H1's (追記 4: the CLI's U3, `outcome: 'unknown'`).
  *
  * @vitest-environment node
  */
@@ -162,35 +164,35 @@ describe('[#4632 INV-H1] the hand-off text send reads each 2xx as the CLI does, 
   });
 });
 
-describe('[#4632 INV-H2] the non-2xx, the redirect, the transport failure and the refusal are unchanged', () => {
+describe('[#4632 INV-H2 / #4638 R4] the non-2xx, the redirect and the transport failure are unknown unless they say not sent; the refusal is unchanged', () => {
   it.each([
     ['N1 400 JSON', wire(400, J, { error: 'model refused', code: 'model_refused', sendOutcome: 'not_sent' }),
       { ok: false, status: 400, code: 'model_refused', body: { error: 'model refused', code: 'model_refused', sendOutcome: 'not_sent' } }],
     ['N4 409 JSON', wire(409, J, { error: 'relay reserved', code: 'RELAY_BIND_CONFLICT' }),
-      { ok: false, status: 409, code: 'RELAY_BIND_CONFLICT', body: { error: 'relay reserved', code: 'RELAY_BIND_CONFLICT' } }],
+      { ok: false, status: 409, code: 'RELAY_BIND_CONFLICT', body: { error: 'relay reserved', code: 'RELAY_BIND_CONFLICT' }, outcome: 'unknown' }],
     ['U1 500 JSON', wire(500, J, { error: 'x', sendOutcome: 'unknown' }),
-      { ok: false, status: 500, body: { error: 'x', sendOutcome: 'unknown' } }],
+      { ok: false, status: 500, body: { error: 'x', sendOutcome: 'unknown' }, outcome: 'unknown' }],
     ['U2 502 HTML', wire(502, 'text/html; charset=utf-8', '<html>Bad Gateway</html>'),
-      { ok: false, status: 502, body: {} }],
+      { ok: false, status: 502, body: {}, outcome: 'unknown' }],
     ['N6 401 JSON', wire(401, J, { error: 'Unauthorized', code: 'AUTH_REQUIRED' }),
       { ok: false, status: 401, code: 'AUTH_REQUIRED', body: { error: 'Unauthorized', code: 'AUTH_REQUIRED' } }],
     ['U2 405 no body, no content-type', wire(405, null, ''),
-      { ok: false, status: 405, body: {} }],
-  ] as Array<[string, Wire, unknown]>)('%s: the same shape as before #4632', async (_name, answer, expected) => {
+      { ok: false, status: 405, body: {}, outcome: 'unknown' }],
+  ] as Array<[string, Wire, unknown]>)('%s: the shape before #4632, with outcome unknown unless it says not sent', async (_name, answer, expected) => {
     expect(await sendTextFor(answer)).toEqual(expected);
   });
 
-  it('the /login redirect (200 HTML) is the expiry, never a success', async () => {
+  it('the /login redirect (200 HTML) is the expiry, never a success, and its send is unknown', async () => {
     const result = await sendTextFor(wire(200, 'text/html; charset=utf-8', '<html>login</html>', { redirectedToLogin: true }));
-    expect(result).toEqual({ ok: false, status: 401, expired: false });
+    expect(result).toEqual({ ok: false, status: 401, expired: false, outcome: 'unknown' });
   });
 
-  it('a rejected fetch is { ok: false, status: 0 }', async () => {
+  it("a rejected fetch is { ok: false, status: 0, outcome: 'unknown' }", async () => {
     vi.stubGlobal('fetch', vi.fn(async () => {
       throw new TypeError('Failed to fetch');
     }));
     const result = await handoffApi.sendText('wt-1', 'hello', { cliToolId: 'claude', instanceId: 'claude' });
-    expect(result).toEqual({ ok: false, status: 0 });
+    expect(result).toEqual({ ok: false, status: 0, outcome: 'unknown' });
   });
 
   it('the gate’s refusal is the refused error, with nothing sent', async () => {
