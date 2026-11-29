@@ -19,6 +19,7 @@ import type { SendOrigin } from '@/lib/tool-policy/policy';
 import { readBodyOrigin } from './send-tool-policy';
 import { readTaskTarget } from './task-target';
 import { ASK_PROTOCOL_VERSION } from '@/types/ask-correlation';
+import { isSendOperationKey, type SendOperationKey } from '@/types/send-operation-key';
 import {
   validateCopilotModelName,
   validateAntigravityModelName,
@@ -99,7 +100,18 @@ export interface SendMessageRequest extends SendRoleRequest {
    * default resolved again; a body naming another target is 400 `task_target_mismatch`.
    */
   taskId?: unknown;
+  /**
+   * Issue #4673: this send operation's key (`types/send-operation-key`, `/^[A-Za-z0-9_-]{16,128}$/`).
+   * The same key again in the same worktree is not typed again: it is answered with the first
+   * one's answer (`replayed: true`), and another body under it is 409
+   * `SEND_OPERATION_KEY_CONFLICT` (`lib/session/send-operation-keys`). Absent, the send is as
+   * before. Anything but a key of that shape is 400 with nothing recorded.
+   */
+  operationKey?: unknown;
 }
+
+/** Issue #4673: the 400 for a malformed `operationKey`. */
+export const OPERATION_KEY_FIELD_INVALID = 'operationKey must be a string of 16-128 characters: A-Z a-z 0-9 _ -';
 
 /** Issue #4344: the 400 for a malformed `ask`. */
 export const ASK_FIELD_INVALID = 'ask must be { id: <uuid>, protocol: 1 }';
@@ -186,6 +198,8 @@ export interface ValidatedSendRequest {
   target: SessionTarget;
   /** Issue #4437: `body.origin` read (`legacy` when absent). */
   origin: SendOrigin;
+  /** Issue #4673: `body.operationKey`, validated; undefined when the request named none. */
+  operationKey: SendOperationKey | undefined;
 }
 
 /**
@@ -233,6 +247,10 @@ export function validateSendRequest(
   const origin = readBodyOrigin(body.origin);
   if (!origin.ok) {
     return { ok: false, response: NextResponse.json({ error: origin.error }, { status: 400 }) };
+  }
+  // Issue #4673: the operation key's shape, before anything is resolved (nothing recorded).
+  if (body.operationKey !== undefined && !isSendOperationKey(body.operationKey)) {
+    return { ok: false, response: NextResponse.json({ error: OPERATION_KEY_FIELD_INVALID }, { status: 400 }) };
   }
   const strictBrief = isStrictBriefChoice(body);
   if (strictBrief && isSlashCommandBody(trimmedContent)) {
@@ -313,6 +331,7 @@ export function validateSendRequest(
       instanceId,
       target: resolution.target,
       origin: origin.origin,
+      operationKey: body.operationKey as SendOperationKey | undefined,
     },
   };
 }

@@ -366,7 +366,7 @@ describe('[#2357] tapping the row opens the model picker', () => {
     });
 
     expect(posts()).toEqual([
-      { url: `/api/worktrees/${WORKTREE_ID}/send`, body: { content: '/model', cliToolId: 'claude' } },
+      { url: `/api/worktrees/${WORKTREE_ID}/send`, body: { content: '/model', cliToolId: 'claude', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) } },
     ]);
     expect(refreshMock).not.toHaveBeenCalled();
     await act(async () => {
@@ -383,7 +383,7 @@ describe('[#2357] tapping the row opens the model picker', () => {
     });
     expect(posts()[0]).toEqual({
       url: `/api/worktrees/${WORKTREE_ID}/send`,
-      body: { content: '/model', cliToolId: 'codex', instanceId: 'codex-2' },
+      body: { content: '/model', cliToolId: 'codex', instanceId: 'codex-2', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) },
     });
   });
 

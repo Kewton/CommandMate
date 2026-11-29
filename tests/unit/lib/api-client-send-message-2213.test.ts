@@ -92,6 +92,7 @@ describe('[#2213] worktreeApi.sendMessage', () => {
       cliToolId: 'codex',
       instanceId: 'codex-3',
       imagePath: '.commandmate/attachments/1-a.png',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -101,7 +102,7 @@ describe('[#2213] worktreeApi.sendMessage', () => {
     await worktreeApi.sendMessage('wt-1', 'bare');
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(String(init.body))).toEqual({ content: 'bare' });
+    expect(JSON.parse(String(init.body))).toEqual({ content: 'bare', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 });
 

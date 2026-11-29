@@ -102,6 +102,14 @@ import { getLaunchRoleEvidence } from '@/lib/session/role-launch';
 import { planAskForSend, settleAskSend } from '@/lib/ask/ask-send';
 import type { AskSendAnswer } from '@/types/ask-correlation';
 import type { StoredRoleState } from '@/types/agent-roles';
+import {
+  claimSendOperation,
+  replayedSendAnswer,
+  sendOperationFingerprint,
+  type SendOperationAnswer,
+  type SendOperationClaim,
+} from '@/lib/session/send-operation-keys';
+import { SEND_OPERATION_IN_PROGRESS_CODE, SEND_OPERATION_KEY_CONFLICT_CODE } from '@/types/send-operation-key';
 
 const logger = createLogger('api/send');
 
@@ -117,11 +125,88 @@ export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const ask: RouteAskState = { askId: null, answer: null, delivering: false, notTyped: false, turnOpenAtSend: null };
+  const operation: RouteOperationState = { first: null, answered: false };
+  let response: NextResponse | undefined;
+  try {
+    response = await answerSend(request, context, ask, operation);
+    return response;
+  } finally {
+    // Issue #4673 (design §2-5): the key this request took is finished with its final answer —
+    // kept, or freed when it proves nothing was typed. With none (the wrapper threw), a request
+    // that entered the send service is kept as unknown; one that did not is freed.
+    // Guarded: finishing the key must never replace this request's own answer or error.
+    if (operation.first) {
+      try {
+        operation.first.finish(response ? await readAnswer(response) : unansweredSendOperation(ask.delivering));
+      } catch (error) {
+        logger.error('send-operation-finish-failed', { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  }
+}
+
+/** Issue #4673 (design §2-5, E3): what a first request that ended with no answer is kept as. */
+function unansweredSendOperation(serviceEntered: boolean): SendOperationAnswer {
+  return {
+    status: 500,
+    body: { error: 'Failed to send message', sendOutcome: serviceEntered ? 'unknown' : 'not_sent' },
+  };
+}
+
+/**
+ * Issue #4673 (design §2-4): the answer of a request whose key was not its own to take — another
+ * body under it (409, not sent), the first one's answer (`replayed`), or the first one still in
+ * flight past the wait (409, unknown). Nothing of the flow runs for it.
+ */
+async function answerClaimedOperation(
+  claim: Exclude<SendOperationClaim, { kind: 'first' } | { kind: 'untracked' }>,
+): Promise<NextResponse> {
+  if (claim.kind === 'conflict') {
+    return NextResponse.json(
+      {
+        error: 'This operationKey was used for another message or another agent; nothing was sent',
+        code: SEND_OPERATION_KEY_CONFLICT_CODE,
+        sendOutcome: 'not_sent',
+      },
+      { status: 409 },
+    );
+  }
+  const answer = claim.kind === 'replay' ? claim.answer : await claim.answer;
+  if (!answer) {
+    return NextResponse.json(
+      {
+        error: 'The first request of this operationKey has not answered yet; whether it was sent is not known',
+        code: SEND_OPERATION_IN_PROGRESS_CODE,
+        sendOutcome: 'unknown',
+      },
+      { status: 409 },
+    );
+  }
+  const replayed = replayedSendAnswer(answer);
+  return NextResponse.json(replayed.body, { status: replayed.status });
+}
+
+/** Issue #4673: the key this request took (its first), and whether the key itself answered it. */
+interface RouteOperationState {
+  first: Extract<SendOperationClaim, { kind: 'first' }> | null;
+  /** The answer is the key's (a replay, a conflict, a wait run out): final as it is. */
+  answered: boolean;
+}
+
+async function answerSend(
+  request: NextRequest,
+  context: { params: Promise<{ id: string }> },
+  ask: RouteAskState,
+  operation: RouteOperationState,
+): Promise<NextResponse> {
   const relay: RouteRelayState = { binding: null, attempt: null, sent: null };
   const role: RouteRoleState = { settings: null };
   const brief: RouteBriefState = { report: null };
-  const ask: RouteAskState = { askId: null, answer: null, delivering: false, notTyped: false, turnOpenAtSend: null };
-  const sendAnswer = await handleSend(request, context, relay, role, brief, ask);
+  const sendAnswer = await handleSend(request, context, relay, role, brief, ask, operation);
+  // Issue #4673 (design §2-4): a replay is the first one's final answer already. Passed through
+  // the wrapper again it would gain a `not_sent` this request has no record for.
+  if (operation.answered) return sendAnswer;
   // Issue #4344: a reserved ask learns how its send ended, and every answer after
   // the field was read says what became of it. No `ask`, nothing added.
   const answered = ask.answer ? await withBody(sendAnswer, { ask: settleRouteAsk(ask, relay) }) : sendAnswer;
@@ -278,8 +363,9 @@ async function handleSend(
   relay: RouteRelayState,
   role: RouteRoleState,
   brief: RouteBriefState,
-  ask: RouteAskState
-) {
+  ask: RouteAskState,
+  operation: RouteOperationState,
+): Promise<NextResponse> {
   // Issue #4065: the input generation counter at the request's outermost
   // entry, before the body is read and before every wait below. A refusal of
   // this request — here or in the send service — carries it, so it does not
@@ -314,6 +400,26 @@ async function handleSend(
     if (!validated.ok) return validated.response;
     const { trimmedContent, requestedCliToolId, instanceId, target } = validated.value;
     const cliToolId = target.cliToolId;
+    // Issue #4673 (design §2-3): the operation key, taken here — after the body and its
+    // destination, before the pin, the reservations, the records and every wait. No `await`
+    // between the look and the take.
+    if (validated.value.operationKey !== undefined) {
+      const fields: Record<string, unknown> = { ...body };
+      delete fields.operationKey;
+      const claim = claimSendOperation(
+        { worktreeId: id, operationKey: validated.value.operationKey },
+        sendOperationFingerprint({
+          body: { ...fields, content: trimmedContent },
+          target: { cliToolId, instanceId: instanceId ?? cliToolId },
+        }),
+      );
+      if (claim.kind === 'first') {
+        operation.first = claim;
+      } else if (claim.kind !== 'untracked') {
+        operation.answered = true;
+        return answerClaimedOperation(claim);
+      }
+    }
     // Issue #4224 (step 2): the instance's lifetime, in the stretch it is resolved in.
     const briefPin = pinBriefRequest(db, briefWorktreePin, instanceId ?? cliToolId);
     // Issue #4116: in the same step as the resolution, before anything waits.

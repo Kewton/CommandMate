@@ -51,6 +51,7 @@ const PIN_TABLE: Record<string, { retries: boolean }> = {
   'src/lib/handoff/preview.ts:handoffStartPreview': { retries: false },
   'src/app/api/worktrees/[id]/send/route.ts:POST': { retries: false },
   'src/app/api/worktrees/[id]/send/route.ts:handleSend': { retries: false },
+  'src/app/api/worktrees/[id]/send/route.ts:answerSend': { retries: false },
   'src/lib/brief/service.ts:briefForRoute': { retries: false },
 };
 
