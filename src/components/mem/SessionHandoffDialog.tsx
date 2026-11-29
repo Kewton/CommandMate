@@ -327,7 +327,8 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
         const recordOwner = operation ? (operation.record() ?? registration) : registration;
         // Issue #4632: a 2xx that does not say whether the text arrived is kept as an unknown, not
         // as a failure: the server records `send-failed` (its `sendState`), and the opening remembers
-        // that a second send must be confirmed first.
+        // that a second send must be confirmed first. Issue #4638 R4: so is a non-2xx that does not
+        // say `not_sent`, the `/login` redirect and a send with no answer (`sendText` reads them).
         const outcomeUnknown = !sent.ok && sent.outcome === 'unknown';
         const marked = sent.ok
           ? await handoffApi.sent(of.worktreeId, requestIdToSend, recordOwner)

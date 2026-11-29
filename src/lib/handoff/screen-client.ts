@@ -3,7 +3,9 @@
  * §7.2). Every write carries the screen's mark; the CLI has no copy of this (it has
  * `propose` and `done` only). Answers a result rather than throwing: status 0 is a
  * result that is not known (a timeout, a lost connection), which the screen keeps and
- * sends again as it was (rule (4), §2.4.1). Nothing here reaches the database or `fs`.
+ * sends again as it was (rule (4), §2.4.1); Issue #4638 R4: for the text's send (`sendText`) it is
+ * `outcome: 'unknown'`, and the dialog asks before sending it again. Nothing here reaches the
+ * database or `fs`.
  *
  * Issue #4345 1b: every request takes the page registration that owns it (`owner`, the dialog's
  * `registration` — the page that shows the dialog, never one looked up from the request's
@@ -37,6 +39,7 @@ import {
   type HandoffPageRequestKind,
 } from '@/lib/handoff/page-registration';
 import { classifySendAnswer } from '@/lib/send-outcome/classify-send-answer';
+import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import type {
   HandoffCreateResponse,
   HandoffDecideResponse,
@@ -57,6 +60,8 @@ export type HandoffResult<T> =
        * read `unknown`: D2–D4, an `ask`-only answer, or a ChatMessage whose `sendOutcome` /
        * `ask.sendState` says otherwise). Not a failure: the caller keeps it and asks before a
        * second send (`mem.handoff.sendUnknown`). The record is still `send-failed`.
+       * Issue #4638 R4: so is a non-2xx of the send that does not say `not_sent`, the `/login`
+       * redirect (with `expired`), and a send with no answer (an abort, the 30 s timeout, a drop).
        */
       outcome?: 'unknown';
       code?: string;
@@ -102,9 +107,32 @@ function beginOwnedRequest(owner: HandoffRequestOwner, kind: HandoffPageRequestK
 /**
  * Issue #4632: the 2xx reader a caller may hand over (`sendText` only, as #4603's `fetchApi` takes
  * `readOk`). Without it every 2xx is read as before; with it the caller decides whether the 2xx is a
- * success. A body-read failure still leaves through the catch as `{ ok: false, status: 0 }`.
+ * success.
+ * Issue #4638 R4 (K1-I1): with it, the answer is a send's (`/send`), so the rest of it is read as the
+ * screen's composer reads it (`isSendOutcomeUnknown`, the CLI's table `classifySendAnswer` with the
+ * screen's intended differences D1・D5・D6, pinned by `send-answer-parity-4535.test.ts`): a non-2xx
+ * that does not say `not_sent`, the `/login` redirect and a request with no answer (an abort, the 30 s
+ * timeout, a dropped connection: U3) are `outcome: 'unknown'`. Not sent stays a plain failure: a typed
+ * `not_sent`, the middleware's typed 401 / 403, and the device offline before the request left (N7,
+ * `navigator.onLine === false`, as the composer's `fetchApi`). Without it (every other hand-off call)
+ * all of this is read as before.
  */
 type ReadHandoffOk<T> = (response: Response) => Promise<HandoffResult<T>>;
+
+/** Issue #4638 R4: a send's non-2xx, read as the composer reads its `ApiError` (`isSendOutcomeUnknown`). */
+function sendAnswerUnknown(status: number, data: Record<string, unknown>): boolean {
+  return isSendOutcomeUnknown({ kind: 'http', status, data });
+}
+
+/** Issue #4638 R4: whether an answer was served as JSON, as the composer's `fetchApi` tells it. */
+function servedAsJson(response: Response): boolean {
+  return (response.headers?.get('content-type') ?? '').includes('application/json');
+}
+
+/** Issue #4638 R4 (N7): the device says it is offline — the composer's `offline`, refused before it left. */
+function deviceOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
 
 async function call<T>(
   url: string,
@@ -122,6 +150,8 @@ async function call<T>(
     if (isHandoffPageOperationRefused(error)) return { ok: false, refused: error };
     throw error;
   }
+  // Issue #4638 R4 (N7): a send never leaves while the device is offline — not sent, so resent at once.
+  if (readOk && deviceOffline()) return { ok: false, status: 0 };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HANDOFF_SCREEN_TIMEOUT_MS);
   try {
@@ -131,7 +161,10 @@ async function call<T>(
     const expired = reportHandoffPageResponse(authRequest, response);
     // The middleware's redirect to /login (followed by `fetch`, a 200 of HTML): the expiry, never a
     // success with an empty body. Its body is not read.
-    if (response.redirected && isHandoffAuthExpiry(response)) return { ok: false, status: 401, expired };
+    // Issue #4638 R4: a send's redirect is also unknown (the composer's 401 without a code, C10).
+    if (response.redirected && isHandoffAuthExpiry(response)) {
+      return { ok: false, status: 401, expired, ...(readOk ? { outcome: 'unknown' as const } : {}) };
+    }
     // Issue #4632: the caller's own reading of a 2xx (the text's send), before the shared JSON read.
     if (response.ok && readOk) return await readOk(response);
     let body: Record<string, unknown> = {};
@@ -141,14 +174,22 @@ async function call<T>(
       body = {};
     }
     if (response.ok && body.ok !== false) return { ok: true, status: response.status, body: body as T };
+    const status = response.status ?? 0;
+    // Issue #4638 R4: a send's non-2xx that does not say `not_sent` may have been typed.
+    // Its body counts only when it was served as JSON (the composer's `fetchApi` reads no other).
+    const unknown = readOk !== undefined && sendAnswerUnknown(status, servedAsJson(response) ? body : {});
     return {
       ok: false,
-      status: response.status ?? 0,
+      status,
       code: typeof body.code === 'string' ? body.code : undefined,
       body,
+      ...(unknown ? { outcome: 'unknown' as const } : {}),
       ...(expired ? { expired } : {}),
     };
   } catch {
+    // Issue #4638 R4: a send with no answer (aborted, timed out, dropped: the composer's `aborted` /
+    // `timeout` / `network`) may have reached the server.
+    if (readOk) return { ok: false, status: 0, outcome: 'unknown' };
     return { ok: false, status: 0 };
   } finally {
     clearTimeout(timer);
@@ -202,8 +243,10 @@ export const handoffApi = {
    * The request's text, sent as any message of the screen is (the send route), with
    * `brief: 'skip'`: a conversation that ends gets no brief and its boundary stays (§4.2).
    * Issue #4632: its 2xx is read with the CLI's own table (`classifySendAnswer`): `sent` only for
-   * S1 / S2; every other 2xx is `{ ok: false, status, outcome: 'unknown' }`. The non-2xx, the
-   * `/login` redirect, a transport failure and the gate's refusal are read as before.
+   * S1 / S2; every other 2xx is `{ ok: false, status, outcome: 'unknown' }`.
+   * Issue #4638 R4: the non-2xx, the `/login` redirect and a transport failure are read as the
+   * composer reads them ({@link ReadHandoffOk}): `outcome: 'unknown'` unless they say not sent. The
+   * gate's refusal is read as before.
    */
   sendText: (worktreeId: string, text: string, target: { cliToolId: string; instanceId: string }, owner?: HandoffRequestOwner) =>
     call<unknown>(

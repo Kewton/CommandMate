@@ -153,8 +153,13 @@ const readR3: Reader = async (row) => {
   return dialogAnswer(await interpretSendResponse(toWireResponse(row.answer), { modelRequested: false }));
 };
 
-/** R4: the hand-off dialog's text send (`handoffApi.sendText`). */
+/**
+ * R4: the hand-off dialog's text send (`handoffApi.sendText`). N7 (the screen's `offline`): the device
+ * says it is offline (`navigator.onLine === false`), as the composer reads it — undone with the fetch
+ * stub (`withFetch`) and by the `afterEach`.
+ */
 const readR4: Reader = async (row) => {
+  if (row.kind === 'error' && row.transport.screenError.kind === 'offline') vi.stubGlobal('navigator', { onLine: false });
   const answer = row.kind === 'error'
     ? () => {
       throw browserFetchError(row.transport);
