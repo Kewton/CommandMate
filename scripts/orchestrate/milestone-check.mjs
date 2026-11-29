@@ -65,6 +65,7 @@ export const KIND_ORDER = [
   'M3-awaiting-accept',
   'M4-previous-sprint',
   'M5-closed-leftover',
+  'M5-count-mismatch',
   'M5-empty-previous',
   'M6-unrecorded-move',
 ];
@@ -520,12 +521,14 @@ const compareRows = (a, b) => {
  * @param {{ currentTitle: string, prevTitles: Set<string>, issueMap: Map<number, IssueRow>,
  *   worktreeKinds: Map<number, Set<string>>, worktreePathOf: Map<number, string>,
  *   openPrOf: Map<number, number>, planKeys: Set<number> | null, mergedClosing: Map<number, number[]>,
- *   closedWithOpen: MilestoneRow[], emptyPrev: MilestoneRow[],
+ *   closedWithOpen: Array<{ title: string, listOpen: number }>,
+ *   countMismatch: Array<{ title: string, openIssues: number, listOpen: number }>,
+ *   emptyPrev: Array<{ title: string }>,
  *   moves: Array<{ issue: number, event: string, milestone: string | null, createdAt: string }> }} input
  * @returns {Row[]}
  */
 export function judge(input) {
-  const { currentTitle, prevTitles, issueMap, worktreeKinds, worktreePathOf, openPrOf, planKeys, mergedClosing, closedWithOpen, emptyPrev, moves } = input;
+  const { currentTitle, prevTitles, issueMap, worktreeKinds, worktreePathOf, openPrOf, planKeys, mergedClosing, closedWithOpen, countMismatch, emptyPrev, moves } = input;
   // Two questions, two answers (design §2.2・§3.2). "Started" is work already on disk (a branch
   // with or without commits, or an open PR): it moves an Issue out of M2 and into summary 進行中.
   // A plan lane is where the Issue was assigned, not work that started, so it is M1 evidence
@@ -573,7 +576,10 @@ export function judge(input) {
     }
     if (prevTitles.has(milestone)) rows.push(row('M4-previous-sprint', 'drift', n, `Milestone ${label(milestone)}`));
   }
-  for (const milestone of closedWithOpen) rows.push(row('M5-closed-leftover', 'drift', null, `${milestone.title}: ${milestone.openIssues} open issue(s)`));
+  // M5 reads the list it already has; the count column only corroborates (#4642 PR-1b).
+  // `gh issue list` does not return PRs, so an open PR alone is a mismatch, never a leftover.
+  for (const milestone of closedWithOpen) rows.push(row('M5-closed-leftover', 'drift', null, `${milestone.title}: ${milestone.listOpen} open issue(s)`));
+  for (const milestone of countMismatch) rows.push(row('M5-count-mismatch', 'info', null, `${milestone.title}: open_issues ${milestone.openIssues} but ${milestone.listOpen} open issue(s) listed`));
   for (const milestone of emptyPrev) rows.push(row('M5-empty-previous', 'info', null, `${milestone.title}: no open issue (release pending)`));
   for (const move of moves) rows.push(row('M6-unrecorded-move', 'drift', move.issue, `${move.event} ${label(move.milestone)} @ ${move.createdAt}`));
   return rows.sort(compareRows);
@@ -623,7 +629,9 @@ function runMain(argv, deps, stdout, stderr) {
   const unknownExit = (source, reason, milestoneTitle) => {
     const unknown = [`${source} (${reason})`];
     stderr(`milestone-check: cannot judge ${source}: ${reason}. Do not read this as "no drift"; check ${source} and run ${command} again.`);
-    if (wantMd) stdout(`> 不完全: ${unknown.join('; ')}`);
+    // `--md` keeps its shape even when the read that failed is the milestones one: the
+    // first line and the five headings are fixed (design §5, #4642 PR-1b F3).
+    if (wantMd) stdout(renderMdSkeleton({ currentTitle: milestoneTitle ?? '—', unknown, history }));
     else emit({ ok: false, complete: false, milestone: milestoneTitle === undefined ? null : { current: milestoneTitle, previous: [] }, rows: [], unknown, keyless: [], observedFrom, observedTo: iso(wallNow), ...(command === 'summary' ? { summary: emptyGroups() } : {}) });
     return EXIT_UNKNOWN;
   };
@@ -704,11 +712,15 @@ function runMain(argv, deps, stdout, stderr) {
   const currentNum = sprintNumber(current.title);
   const prevSprints = currentNum === null ? [] : milestones.filter((m) => m.state === 'open' && sprintNumber(m.title) !== null && sprintNumber(m.title) < currentNum);
   const laterSprints = currentNum === null ? [] : milestones.filter((m) => m.state === 'open' && sprintNumber(m.title) !== null && sprintNumber(m.title) > currentNum);
-  const closedWithOpen = milestones.filter((m) => m.state === 'closed' && m.openIssues >= 1);
+  // Every closed Milestone's list is read: the list, not the count column, decides M5
+  // (#4642 PR-1b). The count column is kept only to report a mismatch.
+  const closedMilestones = milestones.filter((m) => m.state === 'closed');
 
   /** @type {Map<number, IssueRow>} */
   const issueMap = new Map();
-  for (const milestone of [current, ...prevSprints, ...laterSprints, ...closedWithOpen]) {
+  /** Milestones whose whole list was read (a truncated or failed list cannot judge M5). */
+  const listedTitles = new Set();
+  for (const milestone of [current, ...prevSprints, ...laterSprints, ...closedMilestones]) {
     const name = `gh issue list ${milestone.title}`;
     const answer = gh(['issue', 'list', '--repo', repo, '--milestone', milestone.title, '--state', 'all', '--json', 'number,state,title,labels,closedAt', '--limit', String(ISSUE_LIMIT)]);
     if (answer.status !== 'ok') {
@@ -721,6 +733,7 @@ function runMain(argv, deps, stdout, stderr) {
       continue;
     }
     if (rows.length >= ISSUE_LIMIT) unknown.push(`${name} (truncated)`);
+    else listedTitles.add(milestone.title);
     for (const issue of rows) issueMap.set(issue.number, { ...issue, milestone: milestone.title });
   }
 
@@ -837,9 +850,14 @@ function runMain(argv, deps, stdout, stderr) {
   }
 
   // M6: moves that the roadmap Issue's last comment does not cover (design §3.6).
-  /** @type {Array<{ issue: number, event: string, milestone: string | null, createdAt: string }>} */
+  /** @type {Array<{ issue: number, event: string, milestone: string | null, createdAt: string, from: string | null, to: string | null }>} */
   const moves = [];
   const prevTitles = new Set(prevSprints.map((m) => m.title));
+  const laterTitles = new Set(laterSprints.map((m) => m.title));
+  // The timeline of an Issue is read wherever the Issue is now: current, a previous
+  // Sprint, or a later Sprint. The last is what makes a current→later move visible
+  // (#4642 PR-1b, F2); the Issue's current Milestone no longer hides the move.
+  const watchedTitles = new Set([current.title, ...prevTitles, ...laterTitles]);
   if (history && roadmapIssue !== null) {
     const view = gh(['issue', 'view', String(roadmapIssue), '--repo', repo, '--json', 'comments']);
     let lastCommentAt = null;
@@ -856,7 +874,7 @@ function runMain(argv, deps, stdout, stderr) {
     if (roadmapOk) {
       const past = lastCommentAt === null ? '' : lastCommentAt;
       for (const issue of issueMap.values()) {
-        if (issue.milestone !== current.title && !prevTitles.has(issue.milestone ?? '')) continue;
+        if (!watchedTitles.has(issue.milestone ?? '')) continue;
         const name = `gh api timeline #${issue.number}`;
         const answer = gh(['api', '--paginate', `repos/${repo}/issues/${issue.number}/timeline?per_page=100`]);
         if (answer.status !== 'ok') {
@@ -868,17 +886,68 @@ function runMain(argv, deps, stdout, stderr) {
           unknown.push(`${name} (shape)`);
           continue;
         }
+        // Pair the milestone events into moves: a `demilestoned` followed by the next
+        // `milestoned` is one move between two Milestones. A lone `milestoned` came from
+        // no Milestone and a lone `demilestoned` went to none — neither is a move we report
+        // (the known limitation, K12 Q1).
+        /** @type {Array<{ from: string | null, to: string | null,
+         *   demilestoned?: { event: string, createdAt: string | null, milestone: string | null },
+         *   milestoned?: { event: string, createdAt: string | null, milestone: string | null } }>} */
+        const timelineMoves = [];
+        /** @type {{ event: string, createdAt: string | null, milestone: string | null } | null} */
+        let pending = null;
         for (const event of events) {
-          if (event.event !== 'milestoned' && event.event !== 'demilestoned') continue;
+          if (event.event === 'demilestoned') {
+            if (pending !== null) timelineMoves.push({ from: pending.milestone, to: null, demilestoned: pending });
+            pending = event;
+          } else if (pending !== null) {
+            timelineMoves.push({ from: pending.milestone, to: event.milestone, demilestoned: pending, milestoned: event });
+            pending = null;
+          } else {
+            timelineMoves.push({ from: null, to: event.milestone, milestoned: event });
+          }
+        }
+        if (pending !== null) timelineMoves.push({ from: pending.milestone, to: null, demilestoned: pending });
+        for (const move of timelineMoves) {
+          // Only a move that touches the current Sprint is reported (#4642 PR-1b, F4).
+          if (move.from !== current.title && move.to !== current.title) continue;
+          if (move.from === null || move.to === null) continue;
+          // One move, one row: the end of the move that faces the current Sprint.
+          const facing = move.to === current.title ? move.milestoned : move.demilestoned;
+          if (facing === undefined) continue;
           // A move with no timestamp cannot be shown to be before the record, so it is reported.
-          if (past !== '' && event.createdAt !== null && event.createdAt <= past) continue;
-          moves.push({ issue: issue.number, event: event.event, milestone: event.milestone, createdAt: event.createdAt ?? '(no time)' });
+          if (past !== '' && facing.createdAt !== null && facing.createdAt <= past) continue;
+          moves.push({ issue: issue.number, event: facing.event, milestone: facing.milestone, createdAt: facing.createdAt ?? '(no time)', from: move.from, to: move.to });
         }
       }
     }
   }
 
-  const rows = judge({ currentTitle, prevTitles, issueMap, worktreeKinds, worktreePathOf, openPrOf, planKeys, mergedClosing, closedWithOpen, emptyPrev: prevSprints.filter((m) => m.openIssues === 0), moves });
+  // The list is the judgement source for M5; the count column is only a comparison
+  // (#4642 PR-1b). A list that failed or was truncated is already `unknown`, so it is
+  // not judged rather than reading as empty.
+  const listOpenCount = (title) => {
+    let open = 0;
+    for (const issue of issueMap.values()) if (issue.milestone === title && issue.state === 'OPEN') open++;
+    return open;
+  };
+  /** @type {Array<{ title: string, listOpen: number }>} */
+  const closedWithOpen = [];
+  /** @type {Array<{ title: string, openIssues: number, listOpen: number }>} */
+  const countMismatch = [];
+  for (const milestone of closedMilestones) {
+    if (!listedTitles.has(milestone.title)) continue;
+    const listOpen = listOpenCount(milestone.title);
+    if (listOpen >= 1) closedWithOpen.push({ title: milestone.title, listOpen });
+    if (milestone.openIssues !== listOpen) countMismatch.push({ title: milestone.title, openIssues: milestone.openIssues, listOpen });
+  }
+  /** @type {Array<{ title: string }>} */
+  const emptyPrev = [];
+  for (const milestone of prevSprints) {
+    if (listedTitles.has(milestone.title) && listOpenCount(milestone.title) === 0) emptyPrev.push({ title: milestone.title });
+  }
+
+  const rows = judge({ currentTitle, prevTitles, issueMap, worktreeKinds, worktreePathOf, openPrOf, planKeys, mergedClosing, closedWithOpen, countMismatch, emptyPrev, moves });
   const complete = unknown.length === 0;
 
   // The five groups of summary (design §5).
@@ -893,7 +962,11 @@ function runMain(argv, deps, stdout, stderr) {
     done: currentIssues.filter((issue) => issue.state === 'CLOSED').map(itemOf),
     inProgress: currentIssues.filter((issue) => issue.state === 'OPEN' && hasWork(issue.number)).map(itemOf),
     remaining: currentIssues.filter((issue) => issue.state === 'OPEN' && !hasWork(issue.number)).map(itemOf),
-    deferred: history ? moves.filter((move) => move.event === 'demilestoned' && move.milestone === current.title).map((move) => ({ issue: move.issue, title: issueMap.get(move.issue)?.title ?? `issue ${move.issue}`, at: move.createdAt })) : [],
+    deferred: history
+      ? moves
+        .filter((move) => move.from === current.title && move.to !== null && laterTitles.has(move.to))
+        .map((move) => ({ issue: move.issue, title: issueMap.get(move.issue)?.title ?? `issue ${move.issue}`, at: move.createdAt }))
+      : [],
     drift: rows.filter((r) => r.severity === 'drift'),
   };
 
@@ -920,6 +993,21 @@ function runMain(argv, deps, stdout, stderr) {
 
 function formatRow(r) {
   return r.issue === null ? `${r.severity} ${r.kind} — ${r.detail}` : `${r.severity} ${r.kind} #${r.issue} — ${r.detail}`;
+}
+
+/**
+ * The `--md` shape when a read failed before any group could be built (design §5): the
+ * first line, `> 不完全:` right after it, then the five headings in their fixed order.
+ * The counts are `-` because they are not known.
+ */
+function renderMdSkeleton({ currentTitle, unknown, history }) {
+  const lines = [`## Milestone ${currentTitle}（-/- 完了）`];
+  if (unknown.length > 0) lines.push(`> 不完全: ${unknown.join('; ')}`);
+  for (const title of ['完了', '進行中', '残り']) lines.push(`### ${title}（-）`, '- （読めていない）');
+  if (history) lines.push('### 先送り（-）', '- （読めていない）');
+  else lines.push('### 先送り（0）', '- （履歴を読んでいない）');
+  lines.push('### ずれ（-）', '- （読めていない）');
+  return lines.join('\n');
 }
 
 function renderMd({ currentTitle, currentIssues, groups, unknown, history }) {

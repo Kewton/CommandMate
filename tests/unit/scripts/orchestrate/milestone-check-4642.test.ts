@@ -383,9 +383,11 @@ function t1World(state: State, milestone: MilestoneAxis, evidence: Evidence): Wo
   const inClosed = milestone === 'closed';
   const title = inCurrent ? 'Sprint 13' : inPrev ? 'Sprint 12' : inLater ? 'Sprint 14' : inClosed ? 'Sprint 7' : null;
   const issues: IssueRow[] = [{ number: 500, state, title: 'five hundred', milestone: title }];
-  // A closed Milestone with one open issue is read so M5 can be judged (design §3.5).
+  // A closed Milestone with an open issue is read so M5 can be judged (design §3.5).
+  // Since #4642 PR-1b the list decides, so the count column matches the OPEN rows the
+  // list really holds (the subject #500 when OPEN, plus #997).
   const closedIssues: IssueRow[] = inClosed ? [{ number: 997, state: 'OPEN', title: 'stays open', milestone: 'Sprint 7' }] : [];
-  const closedOpen = inClosed ? 1 : 0;
+  const closedOpen = inClosed ? (state === 'OPEN' ? 2 : 1) : 0;
   const worktrees: Wt[] = [];
   const prs: PrRow[] = [];
   const revList: Record<string, number | 'fail' | 'timeout'> = {};
@@ -1256,8 +1258,8 @@ function m5World(count: number, listOpen: number): World {
 }
 
 /** The two M5 kinds of a closed Milestone, in the design table's order (M5-empty-previous excluded). */
-function m5Rows(r: { json: any }): Array<[M5Kind, string]> {
-  return (r.json.rows as Array<Triple & { kind: M5Kind }>)
+function m5Rows(rows: Triple[]): Array<[M5Kind, string]> {
+  return (rows as Array<Triple & { kind: M5Kind }>)
     .filter((x) => x.kind === 'M5-closed-leftover' || x.kind === 'M5-count-mismatch')
     .map((x) => [x.kind, x.severity]);
 }
@@ -1277,7 +1279,7 @@ describe('T9 M5: the list decides, the count only corroborates (#4642 PR-1b)', (
 
   it.each(cells)('%s', async (_name, count, listOpen, expected, exit) => {
     const r = await runCli(m5World(count, listOpen), ['check', '--json', '--no-history']);
-    expect(m5Rows(r)).toEqual(expected);
+    expect(m5Rows(r.json.rows)).toEqual(expected);
     expect(r.code).toBe(exit);
   });
 
@@ -1463,8 +1465,8 @@ function m6World(cell: MoveCell, commentAt: string): World {
   });
 }
 
-function m6Rows(r: { json: any }): Array<Triple & { detail: string }> {
-  return (r.json.rows as Array<Triple & { detail: string }>).filter((x) => x.kind === 'M6-unrecorded-move');
+function m6Rows(rows: Array<Triple & { detail: string }>): Array<Triple & { detail: string }> {
+  return rows.filter((x) => x.kind === 'M6-unrecorded-move');
 }
 
 function moveCellOf(direction: MoveDirection): MoveCell {
@@ -1486,7 +1488,7 @@ describe('T10 M6: only the moves that touch the current Sprint are reported (#46
 
   it.each(cases)('%s', async (_name, cell, commentAt) => {
     const r = await runCli(m6World(cell, commentAt), ['check', '--json']);
-    const m6 = m6Rows(r);
+    const m6 = m6Rows(r.json.rows);
     const expected = commentAt === AFTER_RECORD ? cell.expected : 0;
     expect(m6).toHaveLength(expected);
     if (expected === 0) return;
@@ -1518,13 +1520,13 @@ describe('T10b summary 先送り: a current→later Sprint move (#4642 PR-1b, F2
 describe('T10c the known limitation: moves from/to no Milestone are not reported (#4642 PR-1b, K12 Q1)', () => {
   it('current→none: the Issue is in no list, so its timeline is not even read', async () => {
     const r = await runCli(m6World(moveCellOf('current-to-none'), AFTER_RECORD), ['check', '--json']);
-    expect(m6Rows(r)).toEqual([]);
+    expect(m6Rows(r.json.rows)).toEqual([]);
     expect(r.calls.some((c) => c.args.join(' ').includes('/issues/700/timeline'))).toBe(false);
   });
 
   it('none→current: a lone milestoned current has no source Sprint', async () => {
     const r = await runCli(m6World(moveCellOf('none-to-current'), AFTER_RECORD), ['check', '--json']);
-    expect(m6Rows(r)).toEqual([]);
+    expect(m6Rows(r.json.rows)).toEqual([]);
     // The timeline is read (the Issue is in the current Sprint), but it is not a move pair.
     expect(r.calls.some((c) => c.args.join(' ').includes('/issues/700/timeline'))).toBe(true);
   });
