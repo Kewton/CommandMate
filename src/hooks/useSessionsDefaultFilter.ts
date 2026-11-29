@@ -39,6 +39,9 @@
  * - I8: the deleted-role notice is derived every render — the ids of the current
  *   condition (and, while the page shows the default, of the saved default) that
  *   are not among the roles that exist. It is not a separate state a save clears.
+ *   Only a list read now (`ready`) says a role does not exist: while the roles are
+ *   unavailable or loading there is no notice, and the default keeps a role that is
+ *   on the last list read or on the list the page still shows (#4443).
  * - I7: a GET is guarded by its own effect's flag; an older reply (StrictMode
  *   runs the effect twice) is dropped, success or failure.
  *
@@ -274,9 +277,9 @@ export function useSessionsDefaultFilter({
   }, []);
 
   // Remember the last role list that could be read, so a later failed re-read
-  // does not make the default look different.
+  // does not make the default look different. A copy, so it is never the list passed now.
   useEffect(() => {
-    if (rolesReadiness === 'ready' && existingRoleIds) setKnownRoleIds(existingRoleIds);
+    if (rolesReadiness === 'ready' && existingRoleIds) setKnownRoleIds([...existingRoleIds]);
   }, [rolesReadiness, existingRoleIds]);
 
   // I1 / I2 / I4: apply the default once, after the role list has settled.
@@ -298,22 +301,30 @@ export function useSessionsDefaultFilter({
   }, [stored, rolesReadiness, existingRoleIds]);
 
   const roleIdsForDefault = rolesReadiness === 'ready' && existingRoleIds ? existingRoleIds : knownRoleIds;
+  // I2 (#4443): falling back on the remembered list means the roles cannot be read now.
+  // Then that list decides nothing is deleted, and a role the page still lists is kept.
+  const rolesReadNow = roleIdsForDefault !== knownRoleIds;
+  const roleIdsToKeep = useMemo<readonly string[] | null>(() => {
+    if (rolesReadNow || !roleIdsForDefault || !existingRoleIds) return roleIdsForDefault;
+    return [...new Set([...roleIdsForDefault, ...existingRoleIds])];
+  }, [rolesReadNow, roleIdsForDefault, existingRoleIds]);
 
   const defaults = useMemo<SessionsFilterCondition | null>(() => {
     if (!stored) return null;
-    return roleIdsForDefault ? resolveDefault(stored, roleIdsForDefault) : stored;
-  }, [stored, roleIdsForDefault]);
+    return roleIdsToKeep ? resolveDefault(stored, roleIdsToKeep) : stored;
+  }, [stored, roleIdsToKeep]);
 
   // I5: the mark is this function's answer and nothing else.
   const differs = differsFromDefault(current, defaults);
 
   // I8: derived every render, never stored apart from the condition.
   const droppedRoleIds = useMemo(() => {
-    if (!roleIdsForDefault) return []; // I2: roles never read — nothing is "deleted".
+    // I2: only a list read now says a role is gone — not while unreadable or loading (#4443).
+    if (!roleIdsForDefault || !rolesReadNow) return [];
     const ids = new Set(missingRoleIds(current.roleIds, roleIdsForDefault));
     if (stored && !differs) for (const id of missingRoleIds(stored.roleIds, roleIdsForDefault)) ids.add(id);
     return [...ids];
-  }, [current.roleIds, stored, differs, roleIdsForDefault]);
+  }, [current.roleIds, stored, differs, roleIdsForDefault, rolesReadNow]);
 
   const noteUserChange = useCallback(() => {
     touched.current = true;
@@ -326,12 +337,12 @@ export function useSessionsDefaultFilter({
     touched.current = true;
     setSaved(false);
     setSaveError(null);
-    if (roleIdsForDefault) {
-      applyRef.current(resolveDefault(stored, roleIdsForDefault));
+    if (roleIdsToKeep) {
+      applyRef.current(resolveDefault(stored, roleIdsToKeep));
     } else {
       applyRef.current(copyCondition(stored));
     }
-  }, [stored, roleIdsForDefault]);
+  }, [stored, roleIdsToKeep]);
 
   const saveAsDefault = useCallback(async () => {
     const seq = ++saveSeq.current;
