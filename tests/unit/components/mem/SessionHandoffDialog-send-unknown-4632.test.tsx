@@ -4,8 +4,9 @@
  *
  * D4 (`201 {}`): the server records `send-failed` once, the notice is `sendUnknown`, the first press
  * of "send the request again" sends nothing and shows the confirmation row, "I checked — send again"
- * sends once, and "Cancel" sends nothing. A plain failure (500) still sends at once on the first
- * press (the old behaviour).
+ * sends once, and "Cancel" sends nothing. Issue #4638 R4 (human answer K1 Q4): a 500 that does not
+ * say `not_sent` (U2) is unknown too (asks first); a typed `not_sent` 5xx still sends at once on the
+ * first press.
  *
  * Review s13 P2-1 / P3-3 / P3-5: the flag is the page's memory per request id (not the opening's),
  * so another opening started in between does not lose it; it is cleared only once a send actually
@@ -29,7 +30,7 @@ import { handoffApi } from '@/lib/handoff/screen-client';
 import { HandoffPageOperationRefusedError } from '@/lib/handoff/page-registration';
 import type { HandoffReadResponse, HandoffRequestView } from '@/lib/handoff/types';
 
-type SendAnswer = 'unknown' | 'failure' | 'sent';
+type SendAnswer = 'unknown' | 'failure' | 'notSent' | 'sent';
 
 let answer: SendAnswer;
 /** The answers of the sends after the first (the last one repeats). */
@@ -72,6 +73,7 @@ beforeEach(() => {
       const given = sends === 1 ? answer : (nextAnswers[sends - 2] ?? answer);
       if (given === 'unknown') return json(201, {});
       if (given === 'failure') return json(500, { error: 'boom' });
+      if (given === 'notSent') return json(503, { error: 'x', code: 'SESSION_START_FAILED', sendOutcome: 'not_sent' });
       return json(201, { id: 'm1', role: 'user', content: 'the request text', timestamp: '2026-11-10T00:00:00.000Z' });
     }
     if (path === '/mem/handoff/requests' && method === 'POST') {
@@ -141,11 +143,22 @@ describe('[#4632 INV-H3] a 2xx whose outcome is unknown asks before sending the 
     await waitFor(() => expect(screen.queryByTestId('handoff-resend-unknown-confirm')).toBeNull());
   });
 
-  // Note (review s13 P3-1, out of #4632's scope): a 500 is still a plain failure here (POST 1 on the
-  // first press), while the CLI reads a 5xx as U2 unknown. This pins today's behaviour; changing it
-  // is another Issue (S14's "not known" state).
-  it('a plain failure (500) still sends at once on the first press, with sendFailed', async () => {
+  // Issue #4638 R4 (review s13 P3-1; human answer K1 Q4): a 500 that does not say `not_sent` is the
+  // CLI's U2 — unknown, so the first press asks (POST 0), as for a 2xx that says nothing.
+  it('a 500 that does not say not_sent (U2) is unknown too: the first press asks (POST 0), with sendUnknown', async () => {
     answer = 'failure';
+    renderDialog();
+    await waitFor(() => expect(sends).toBe(1));
+    await waitFor(() => expect(failedRecords).toBe(1));
+    await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain('届いたか分かりません'));
+
+    press('handoff-resend-text');
+    expect(screen.getByTestId('handoff-resend-unknown-confirm')).toBeInTheDocument();
+    expect(sends).toBe(1);
+  });
+
+  it('a typed not_sent 503 still sends at once on the first press, with sendFailed', async () => {
+    answer = 'notSent';
     renderDialog();
     await waitFor(() => expect(sends).toBe(1));
     await waitFor(() => expect(failedRecords).toBe(1));
@@ -182,8 +195,8 @@ describe('[#4632 INV-H3 / review P3-5] the flag the page keeps per request id', 
     expect(sends).toBe(2);
   });
 
-  it('an S1 answer clears the flag: the next failure (500) sends at once on the first press', async () => {
-    nextAnswers = ['sent', 'failure'];
+  it('an S1 answer clears the flag: the next press after a later failure sends at once (its typed not_sent 503 is sendFailed)', async () => {
+    nextAnswers = ['sent', 'notSent'];
     await sentUnknown();
     // The first resend is answered S1 (sent): the mark goes, and the request is `sent`.
     press('handoff-resend-text');
@@ -198,10 +211,11 @@ describe('[#4632 INV-H3 / review P3-5] the flag the page keeps per request id', 
     press('handoff-reload');
     await waitFor(() => expect(screen.getByTestId('handoff-resend-text')).toBeInTheDocument());
 
-    // A plain failure is not unknown: the first press sends at once.
+    // The flag cleared by S1, the first press sends at once; its typed not_sent answer is not unknown.
     press('handoff-resend-text');
     await waitFor(() => expect(sends).toBe(3));
     expect(screen.queryByTestId('handoff-resend-unknown-confirm')).toBeNull();
+    await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain('送れませんでした'));
   });
 
   it('a remount (PC ↔ phone) keeps the flag: the first press asks again', async () => {
