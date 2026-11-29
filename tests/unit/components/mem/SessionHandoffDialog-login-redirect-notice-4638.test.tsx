@@ -30,9 +30,11 @@ vi.mock('next-intl', async () => {
   const { createRealIntlMock } = await import('@tests/helpers/real-intl');
   return createRealIntlMock('ja');
 });
+/** The path the host reads (R4b: the terminal route and back unmounts and draws the dialog again). */
+let pathname = '/worktrees/wt-a';
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), back: vi.fn(), forward: vi.fn(), refresh: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
-  usePathname: () => '/worktrees/wt-a',
+  usePathname: () => pathname,
   useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => false, MOBILE_BREAKPOINT: 768 }));
@@ -75,6 +77,13 @@ let detailQueue: Array<(status: number) => void>;
 let request: HandoffRequestView;
 /** The request's read answered by a 401 (the expiry from another call than `/send`). */
 let readExpired: boolean;
+/** R4b: the `send-failed` record's answer held until released (the redraw before the record lands). */
+let failedHeld: boolean;
+let failedQueue: Array<() => void>;
+/** R4b: the `send-failed` record answered by a 401 (the record left into the expired session). */
+let failedExpired: boolean;
+/** R4b: the request's state the `send-failed` record answers with (the agent moved on meanwhile). */
+let failedState: HandoffRequestView['state'];
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const view = (): HandoffReadResponse => ({ ok: true, request: { ...request }, proposals: [], direct: [] });
@@ -107,6 +116,11 @@ beforeEach(() => {
   detailQueued = false;
   detailQueue = [];
   readExpired = false;
+  failedHeld = false;
+  failedQueue = [];
+  failedExpired = false;
+  failedState = 'awaiting_agent';
+  pathname = '/worktrees/wt-a';
   request = {
     id: 'r1', worktreeId: A, instanceId: 'claude', cliToolId: 'claude', branch: 'feat/x', detached: false,
     state: 'awaiting_agent', sendState: 'unsent', endForced: false, endToken: null, outcome: null, outcomeReason: null,
@@ -126,8 +140,13 @@ beforeEach(() => {
     if (rest === '/mem/handoff/requests' && method === 'POST') return json(201, { ...view(), text: 'the request text' });
     if (rest === '/mem/handoff/requests/r1/send-failed') {
       failedRecords += 1;
-      request = { ...request, sendState: 'failed' };
-      return json(200, view());
+      const answer = (): Response => {
+        if (failedExpired) return json(401, { error: 'unauthorized' });
+        request = { ...request, sendState: 'failed', state: failedState };
+        return json(200, view());
+      };
+      if (failedHeld) return new Promise<Response>((resolve) => failedQueue.push(() => resolve(answer())));
+      return answer();
     }
     if (rest === '/mem/handoff/requests/r1/sent') {
       sentRecords += 1;
@@ -150,6 +169,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const release of detailQueue.splice(0)) release(200);
+  for (const release of failedQueue.splice(0)) release();
   cleanup();
   publishMemWriteLock('mem-items', null);
   resetHandoffStoreForTests();
@@ -302,5 +322,121 @@ describe('[#4638 R4 TC7] the redrawn notice is read from the opening\'s mark onl
     expect(sends).toBe(2);
     expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(false);
     expect(screen.queryByTestId('handoff-notice')).toBeNull();
+  });
+});
+
+describe('[#4638 R4b review s14] the redrawn notice: the send in flight, the request\'s state, the role, the record\'s 401, a route away and back', () => {
+  it('(1) the /login redirect, the send-failed record held until after the recovery: once it lands, sendUnknown; the first press asks (POST 0)', async () => {
+    sendAnswer = 'login-redirect';
+    failedHeld = true;
+    render(
+      <>
+        <Page />
+        <HandoffDialogHost />
+      </>,
+    );
+    await waitFor(() => expect(page.loading).toBe(false));
+    await act(async () => {
+      await page.openEnd(TARGET);
+    });
+    await waitFor(() => expect(sends).toBe(1));
+    await waitFor(() => expect(failedQueue.length).toBe(1));
+    expect(handoffRegistrySnapshot().authExpired).toBe(true);
+    expect(dialog()).toBeNull();
+    // The record has not landed: the send is still in flight, the mark not yet set.
+    expect(handoffStoreSnapshot().opening?.textSending).toBe(true);
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(false);
+    await recover();
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    // Drawn again while the send is in flight: no notice yet.
+    expect(screen.queryByTestId('handoff-notice')).toBeNull();
+    await act(async () => {
+      for (const release of failedQueue.splice(0)) release();
+    });
+    await settle();
+    expect(handoffStoreSnapshot().opening?.textSending).toBe(false);
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(true);
+    await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain(UNKNOWN));
+    await waitFor(() => expect(screen.getByTestId('handoff-resend-text')).not.toBeDisabled());
+    press('handoff-resend-text');
+    expect(screen.getByTestId('handoff-resend-unknown-confirm')).toBeInTheDocument();
+    await settle();
+    expect(sends).toBe(1);
+  });
+
+  it('(2) the /login redirect, the request no longer awaiting_agent when drawn again (the mark set): no notice', async () => {
+    failedState = 'reviewing';
+    sendAnswer = 'login-redirect';
+    await openEnd();
+    expect(dialog()).toBeNull();
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(true);
+    expect(handoffStoreSnapshot().opening?.view?.request.state).toBe('reviewing');
+    await recover();
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(screen.queryByTestId('handoff-notice')).toBeNull();
+  });
+
+  it.each([
+    ['the redirect to /login (TC7)', 'login-redirect'],
+    ['a 401 (the same expiry, same place)', 'unauthorized'],
+  ] as Array<[string, SendAnswer]>)('(3) %s: the redrawn notice is an alert (role="alert")', async (_name, expiry) => {
+    await expiredThenRedrawn(expiry);
+    const notice = screen.getByTestId('handoff-notice');
+    expect(notice.textContent).toContain(UNKNOWN);
+    expect(notice.getAttribute('role')).toBe('alert');
+  });
+
+  it('(5) the /login redirect, the send-failed record answered by a 401 in the expiry: drawn again, sendUnknown; the first press asks (POST 0)', async () => {
+    failedExpired = true;
+    sendAnswer = 'login-redirect';
+    await openEnd();
+    expect(failedRecords).toBe(1);
+    expect(dialog()).toBeNull();
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(true);
+    await recover();
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain(UNKNOWN));
+    await waitFor(() => expect(screen.getByTestId('handoff-resend-text')).not.toBeDisabled());
+    press('handoff-resend-text');
+    expect(screen.getByTestId('handoff-resend-unknown-confirm')).toBeInTheDocument();
+    await settle();
+    expect(sends).toBe(1);
+  });
+
+  it('(6) a 500 { error } (the mark set, no expiry), then the terminal route and back: the dialog drawn again shows sendUnknown', async () => {
+    sendAnswer = 'server500';
+    const drawn = render(
+      <>
+        <Page />
+        <HandoffDialogHost />
+      </>,
+    );
+    await waitFor(() => expect(page.loading).toBe(false));
+    await act(async () => {
+      await page.openEnd(TARGET);
+    });
+    await waitFor(() => expect(failedRecords).toBe(1));
+    await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain(UNKNOWN));
+    const token = handoffStoreSnapshot().opening?.token;
+    pathname = '/worktrees/wt-a/terminal';
+    drawn.rerender(
+      <>
+        <Page />
+        <HandoffDialogHost />
+      </>,
+    );
+    await settle();
+    expect(dialog()).toBeNull();
+    pathname = '/worktrees/wt-a';
+    drawn.rerender(
+      <>
+        <Page />
+        <HandoffDialogHost />
+      </>,
+    );
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(handoffStoreSnapshot().opening?.token).toBe(token);
+    expect(screen.getByTestId('handoff-notice').textContent).toContain(UNKNOWN);
+    expect(sends).toBe(1);
   });
 });
