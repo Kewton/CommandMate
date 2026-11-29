@@ -746,9 +746,11 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
       if (!key) return new Response(JSON.stringify({ error: 'nf' }), { status: 404 });
       const value = routes[key] as { __status?: number; body?: unknown; raw?: string };
       if (value && typeof value === 'object' && '__status' in value) {
-        return new Response(value.raw !== undefined ? value.raw : JSON.stringify(value.body), { status: value.__status });
+        if (value.raw !== undefined) return new Response(value.raw, { status: value.__status });
+        // #4638: JSON as the real server serves it (the canon reads a body only when it is served as JSON).
+        return new Response(JSON.stringify(value.body), { status: value.__status, headers: { 'content-type': 'application/json' } });
       }
-      return new Response(JSON.stringify(routes[key]), { status: 200 });
+      return new Response(JSON.stringify(routes[key]), { status: 200, headers: { 'content-type': 'application/json' } });
     };
   }
 
@@ -788,7 +790,8 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
 
   it('notify: one POST to the PM send API, one line', async () => {
     const seen: Array<{ url: string; init: RequestInit }> = [];
-    const result = await sendNotice({ pm: PM, text: 'a\nb' }, { fetch: fakeFetch({ ...ROLES_OK, '/api/worktrees/mycodebranchdesk/send': { sendOutcome: 'sent' } }, seen) as never, env: { CM_PORT: '3015' } });
+    // #4638: the 200 in the real server's shape (a ChatMessage); `{ sendOutcome }` alone is the canon's S4 unknown.
+    const result = await sendNotice({ pm: PM, text: 'a\nb' }, { fetch: fakeFetch({ ...ROLES_OK, '/api/worktrees/mycodebranchdesk/send': { id: 'm1', role: 'user', content: 'a b', sendOutcome: 'sent' } }, seen) as never, env: { CM_PORT: '3015' } });
     expect(result).toEqual({ outcome: 'sent' });
     const posts = seen.filter((c) => c.init.method === 'POST');
     expect(posts).toHaveLength(1);
@@ -814,7 +817,8 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
         { pm: PM, text: 'x' },
         { fetch: fakeFetch({ ...ROLES_OK, '/api/worktrees/mycodebranchdesk/send': { __status: 409, body: { error: 'gone', code: 'role_condition_unmet' } } }, seen) as never, env: {} },
       );
-      expect(result).toEqual({ outcome: 'not_sent', why: 'role_condition_unmet' });
+      // #4638 (PM 11-29): the canon reads this 409 without sendOutcome as U2 (its ROLE_ prefix is upper case only).
+      expect(result).toEqual({ outcome: 'unknown', why: 'role_condition_unmet' });
     });
 
     // design §5.2 table: only an answer saying nothing was typed is sent again.
@@ -823,11 +827,12 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
       ['500 with no body', { __status: 500, raw: '' }, { outcome: 'unknown', why: 'http-500' }],
       ['502 with an unreadable body', { __status: 502, raw: '<html>bad gateway</html>' }, { outcome: 'unknown', why: 'http-502' }],
       ['409 with an unreadable body', { __status: 409, raw: 'conflict' }, { outcome: 'unknown', why: 'http-409' }],
+      // #4638 review b P3: unknown because this body is not a ChatMessage (canon S4); the server's own shape (ChatMessage + unknown) is S2 → sent.
       ['200 with sendOutcome unknown', { __status: 200, body: { sendOutcome: 'unknown' } }, { outcome: 'unknown', why: 'answered' }],
       ['409 role_condition_unmet with sendOutcome not_sent', { __status: 409, body: { code: 'role_condition_unmet', sendOutcome: 'not_sent' } }, { outcome: 'not_sent', why: 'role_condition_unmet' }],
       ['500 with sendOutcome not_sent', { __status: 500, body: { error: 'x', sendOutcome: 'not_sent' } }, { outcome: 'not_sent', why: 'http-500' }],
-      ['400 validation (no attempt recorded)', { __status: 400, body: { error: 'bad' } }, { outcome: 'not_sent', why: 'http-400' }],
-      ['200 sent', { __status: 200, body: { success: true } }, { outcome: 'sent' }],
+      ['400 validation (no attempt recorded)', { __status: 400, body: { error: 'bad' } }, { outcome: 'unknown', why: 'http-400' }], // #4638: canon U2
+      ['200 sent', { __status: 200, body: { success: true } }, { outcome: 'unknown', why: 'answered' }], // #4638: canon S4 (not a ChatMessage)
     ])('send answer %s', async (_name, answer, expected) => {
       const seen: Array<{ url: string; init: RequestInit }> = [];
       const result = await sendNotice({ pm: PM, text: 'x' }, { fetch: fakeFetch({ ...ROLES_OK, '/api/worktrees/mycodebranchdesk/send': answer }, seen) as never, env: {} });
@@ -910,5 +915,73 @@ describe('#4418 relay-io.mjs (fake fetch, no server)', () => {
       expect(runBounded(cmd, args, { deadlineMono: 1e9, capMs: 1000 })).toEqual({ status: 'refused', called: false });
     }
     expect(calls).toEqual([]);
+  });
+});
+
+/**
+ * Issue #4638 K1-I2 (k1-send-answer-readers.md §4-1, §9 Y5): the watch's automatic resend goes only
+ * from an answer that says nothing was typed (`not_sent` by the canon, `classifySendAnswer`). From an
+ * answer the canon reads as unknown it is never resent. Two ticks on a fake clock, the notice's
+ * answer from a fake server through the real `sendNotice`; counted by the POSTs to `/send`.
+ * Red before the fix: `sendAnswerOutcome` reads a 4xx with JSON and no `sendOutcome` as not_sent.
+ */
+describe('[#4638 K1-I2] the watch does not resend a notice from an unknown answer', () => {
+  const sendRoute = '/api/worktrees/mycodebranchdesk/send';
+  /** The POSTs over two ticks: each notify child is the real `sendNotice` against the fake server (one POST each). */
+  async function postsOverTwoTicks(answer: () => Response): Promise<number> {
+    let posts = 0;
+    const fetchFake = async (url: string, init: RequestInit) => {
+      if (url.endsWith('/instances/roles')) return new Response(JSON.stringify(ROLES_OK['/api/worktrees/mycodebranchdesk/instances/roles']), { status: 200 });
+      if (init.method === 'POST' && url.endsWith(sendRoute)) {
+        posts += 1;
+        return answer();
+      }
+      return new Response(JSON.stringify({ error: 'nf' }), { status: 404 });
+    };
+    const child = await sendNotice({ pm: PM, text: 'x' }, { fetch: fetchFake as never, env: {} });
+    expect(posts).toBe(1);
+    const w = world({ notify: ok(`${JSON.stringify(child)}\n`) });
+    const held = relay({ id: R2, deliveryHold: { state: 'uncertain', payloadId: 'p1', reason: 'timeout' } });
+    w.tick(AT - 15 * MIN, snapshot({ held: [held] }));
+    w.tick(AT, snapshot({ held: [held] }));
+    return notices(w).length;
+  }
+  const j = (status: number, body: unknown) => () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  it.each([
+    ['409 RELAY_BIND_CONFLICT without sendOutcome (canon N4 unknown)', j(409, { error: 'relay reserved', code: 'RELAY_BIND_CONFLICT' })],
+    ['400 JSON { error } only (canon U2 unknown)', j(400, { error: 'bad request' })],
+    ['409 JSON with an unknown code (canon U2 unknown)', j(409, { error: 'x', code: 'SOMETHING_ELSE' })],
+    ['500 sendOutcome unknown (canon U1 unknown)', j(500, { error: 'x', sendOutcome: 'unknown' })],
+  ])('%s: told once, not sent again on the next tick', async (_name, answer) => {
+    expect(await postsOverTwoTicks(answer)).toBe(1);
+  });
+
+  it('(positive control) 409 with sendOutcome not_sent (canon N1): nothing typed, sent again on the next tick', async () => {
+    expect(await postsOverTwoTicks(j(409, { error: 'gone', code: 'ROLE_CONDITION_UNMET', sendOutcome: 'not_sent' }))).toBe(2);
+  });
+
+  // PM 11-29: N5 and N7 read as the canon reads them (not_sent → sent again); only those. An answer that
+  // cannot be read, or a request that may have reached the server (a timeout, a dropped connection), stays unknown.
+  const refused = () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:3000'), { code: 'ECONNREFUSED' }) });
+  };
+  const dropped = () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('other side closed'), { code: 'ECONNRESET' }) });
+  };
+  const timedOut = () => {
+    throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  };
+  const raw = (status: number, contentType: string | null, body: string) => () => new Response(body, { status, headers: contentType ? { 'content-type': contentType } : {} });
+  it.each([
+    ['(positive control) 503 ROSTER_CHANGED without sendOutcome (canon N5 not_sent)', j(503, { error: 'x', code: 'ROSTER_CHANGED' }), 2],
+    ['(positive control) the connection refused (canon N7 not_sent)', refused, 2],
+    ['the connection dropped in flight (canon U3 unknown)', dropped, 1],
+    ['the request timed out (canon U3 unknown)', timedOut, 1],
+    ['503 ROSTER_CHANGED served as text/plain (canon U2 unknown: not read)', raw(503, 'text/plain', JSON.stringify({ code: 'ROSTER_CHANGED' })), 1],
+    ['503 JSON that does not parse (canon U2 unknown)', raw(503, 'application/json', '{"code":'), 1],
+    ['201 {} (canon S4 unknown: not the server\'s message)', j(201, {}), 1],
+  ])('N5・N7 by the canon: %s', async (_name, answer, times) => {
+    expect(await postsOverTwoTicks(answer)).toBe(times);
   });
 });

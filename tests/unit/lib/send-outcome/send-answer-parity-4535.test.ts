@@ -50,115 +50,9 @@ import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import { ApiError, worktreeApi } from '@/lib/api-client';
 import { handoffApi } from '@/lib/handoff/screen-client';
 import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/lib/new-task/send-new-task';
-
-const JSON_TYPE = 'application/json; charset=utf-8';
-const HTML_TYPE = 'text/html; charset=utf-8';
-
-/** One answer of `/send`, as it comes off the wire. */
-interface WireAnswer {
-  /** The row of design §2.2 it falls into. */
-  row: string;
-  name: string;
-  status: number;
-  contentType: string | null;
-  body: string;
-  /** `fetch` followed the auth middleware's 307 to `/login` (the screen's `detectAuthRedirect`). */
-  redirectedToLogin?: boolean;
-}
-
-function json(row: string, name: string, status: number, body: unknown): WireAnswer {
-  return { row, name, status, contentType: JSON_TYPE, body: JSON.stringify(body) };
-}
-
-function page(row: string, name: string, status: number, contentType: string | null, body: string): WireAnswer {
-  return { row, name, status, contentType, body };
-}
-
-/** Every failed answer the screen can receive, by design §2.2 (the route's shapes after PR-A2). */
-const WIRE_ROWS: WireAnswer[] = [
-  // N1–N3: the route's typed refusals before anything was typed.
-  json('N1', '400 sendOutcome not_sent', 400, { error: 'model refused', code: 'model_refused', sendOutcome: 'not_sent' }),
-  json('N1', '404 sendOutcome not_sent (no code)', 404, { error: 'Worktree not found', sendOutcome: 'not_sent' }),
-  json('N1', '503 sendOutcome not_sent', 503, { error: 'x', code: 'SESSION_START_FAILED', sendOutcome: 'not_sent' }),
-  json('N2', '409 SEND_TARGET_CHANGED not_sent', 409, {
-    error: 'target changed', code: 'SEND_TARGET_CHANGED', reason: 'target-gone', sendOutcome: 'not_sent',
-  }),
-  json('N3', '409 TOOL_POLICY_DENIED not_sent', 409, { error: 'denied', code: 'TOOL_POLICY_DENIED', sendOutcome: 'not_sent' }),
-  // N4: another copy reserved the relay — unknown, with or without the A2 `sendOutcome`.
-  json('N4', '409 RELAY_BIND_CONFLICT sendOutcome unknown (after A2)', 409, {
-    error: 'relay reserved', code: 'RELAY_BIND_CONFLICT', sendOutcome: 'unknown',
-  }),
-  json('N4', '409 RELAY_BIND_CONFLICT without sendOutcome', 409, { error: 'relay reserved', code: 'RELAY_BIND_CONFLICT' }),
-  // N6: the middleware's typed refusals before any route (C12).
-  json('N6', '401 AUTH_REQUIRED', 401, { error: 'Unauthorized', code: 'AUTH_REQUIRED' }),
-  json('N6', '403 IP_DENIED', 403, { error: 'Forbidden', code: 'IP_DENIED' }),
-  // U1: a failed answer that says the text may be in.
-  json('U1', '500 sendOutcome unknown', 500, { error: 'x', sendOutcome: 'unknown' }),
-  json('U1', '500 sendOutcome sent (a failed answer that typed)', 500, { error: 'x', sendOutcome: 'sent' }),
-  json('U1', '409 sendOutcome unknown (the fence, #4534)', 409, { error: 'x', code: 'SEND_TARGET_CHANGED', sendOutcome: 'unknown' }),
-  // U2: anything else that is not a 2xx.
-  page('U2', '502 bare HTML page (a proxy)', 502, HTML_TYPE, '<html>Bad Gateway</html>'),
-  page('U2', '504 bare text page (a tunnel)', 504, 'text/plain', 'Gateway Timeout'),
-  page('U2', '404 bare HTML page', 404, HTML_TYPE, '<html>Not Found</html>'),
-  page('U2', '408 bare HTML page', 408, HTML_TYPE, '<html>Request Timeout</html>'),
-  page('U2', '405 empty body, no content-type', 405, null, ''),
-  page('U2', '400 not_sent JSON served as text/plain', 400, 'text/plain', JSON.stringify({ sendOutcome: 'not_sent' })),
-  page('U2', '401 AUTH_REQUIRED served as HTML', 401, HTML_TYPE, '<html>AUTH_REQUIRED</html>'),
-  json('U2', '400 JSON without code ({ error } only)', 400, { error: 'bad request' }),
-  json('U2', '409 JSON with an unknown code', 409, { error: 'x', code: 'SOMETHING_ELSE' }),
-  json('U2', '500 JSON without sendOutcome', 500, { error: 'Internal Server Error' }),
-  json('U2', '502 JSON without sendOutcome', 502, { error: 'bad gateway' }),
-  json('U2', '400 sendOutcome that is not one of the three', 400, { error: 'x', sendOutcome: 'maybe' }),
-  json('U2', '500 sendOutcome that is not one of the three', 500, { error: 'x', sendOutcome: 'maybe' }),
-  json('U2', '500 AUTH_REQUIRED on the wrong status', 500, { error: 'x', code: 'AUTH_REQUIRED' }),
-  // U2: the session start's 503s without sendOutcome (human decision on C10: unknown on both sides).
-  json('U2', '503 SESSION_STARTING without sendOutcome', 503, { error: 'starting', code: 'SESSION_STARTING' }),
-  json('U2', '503 SESSION_START_FAILED without sendOutcome', 503, { error: 'failed', code: 'SESSION_START_FAILED' }),
-  json('U2', '503 SESSION_START_UNAVAILABLE without sendOutcome', 503, { error: 'unavailable', code: 'SESSION_START_UNAVAILABLE' }),
-  // The auth middleware's 307 to /login, followed: the CLI reads the 200 page (S4), the screen its 401.
-  { ...page('S4', '200 /login page after the auth redirect', 200, HTML_TYPE, '<html>login</html>'), redirectedToLogin: true },
-];
-
-/** A failure with no answer: what the CLI's request threw, and the `ApiError` the screen's threw. */
-interface TransportRow {
-  row: string;
-  name: string;
-  cliError: unknown;
-  screenError: ApiError;
-}
-
-/** The socket error `fetch` wraps, wrapped again by the CLI's api-client. */
-function cliTransportError(code: string): Error {
-  const socket = Object.assign(new Error(`connect ${code} 127.0.0.1:1`), { code });
-  return new Error('request failed', { cause: new TypeError('fetch failed', { cause: socket }) });
-}
-
-const TRANSPORT_ROWS: TransportRow[] = [
-  {
-    row: 'N7',
-    name: 'refused before it was sent (CLI ECONNREFUSED ↔ screen offline)',
-    cliError: cliTransportError('ECONNREFUSED'),
-    screenError: new ApiError('No network connection', 0, undefined, 'offline'),
-  },
-  {
-    row: 'U3',
-    name: 'connection dropped (CLI ECONNRESET ↔ screen network)',
-    cliError: cliTransportError('ECONNRESET'),
-    screenError: new ApiError('Failed to fetch', 0, new TypeError('Failed to fetch'), 'network'),
-  },
-  {
-    row: 'U3',
-    name: 'timed out (CLI deadline ↔ screen timeout)',
-    cliError: Object.assign(new Error('Request timed out after 30000ms'), { name: 'DeadlineExceededError' }),
-    screenError: new ApiError('Request timed out after 30000ms', 0, undefined, 'timeout'),
-  },
-  {
-    row: 'U3',
-    name: 'aborted in flight (CLI AbortError ↔ screen aborted)',
-    cliError: Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }),
-    screenError: new ApiError('Request aborted', 0, undefined, 'aborted'),
-  },
-];
+import {
+  HTML_TYPE, JSON_TYPE, Q1_ROWS, TRANSPORT_ROWS, WIRE_ROWS, json, page, toWireResponse, type Q1Row, type WireAnswer,
+} from './send-answer-rows';
 
 /** A row on which the CLI and the screen are meant to disagree, with each reader's answer. */
 interface IntendedDivergence {
@@ -452,6 +346,39 @@ describe('[#4535 INV-S3 r5] the New task dialog reads the same answers to the sa
       'U2 400 JSON without code ({ error } only)',
       'U2 409 JSON with an unknown code',
     ]));
+  });
+});
+
+/**
+ * Issue #4638 R3 (k1-send-answer-readers.md §10-2, K1-I1): the dialog's 2xx, row by row — the shared
+ * 2xx table (`Q1_ROWS`, D2–D6 among them) read as the screen's composer reads it (#4603): `sent` only
+ * for the CLI's S1 / S2, every other 2xx `unknown` (D6, an `ask`-only 2xx, the one intended difference,
+ * as on the composer and the hand-off). Red before the fix: every 2xx is `{ ok: true }` (k1 §9 Y3).
+ */
+function dialogExpected2xx(row: Q1Row): SendFact {
+  if (row.mark) return row.screen!;
+  return row.cli === 'sent' ? 'sent' : 'unknown';
+}
+
+describe('[#4638 R3] the New task dialog reads the send’s 2xx (Q1_ROWS) as the composer does: sent only on S1 / S2', () => {
+  it.each(Q1_ROWS.map((row) => [`${row.cliRow} ${row.name}`, row] as const))('%s', async (_name, row) => {
+    const want = dialogExpected2xx(row);
+    if (want === 'sent') expect(['S1', 'S2'], 'sent only on a ChatMessage row').toContain(row.cliRow);
+    expect(dialogFact(await readDialog(toWireResponse(row.answer)))).toBe(want);
+  });
+
+  // Through the product: the dialog before #4638 R3 is today's `interpretSendResponse` with its 2xx
+  // read put back to "every 2xx not redirected is sent". The two disagree on D2–D4 only while the
+  // product reads the 2xx by the canon — a revert of the fix makes them agree, and this goes red.
+  it('positive control: the dialog before #4638 R3 (every 2xx sent) disagrees with the dialog now on D2–D4', async () => {
+    const before: DialogRead = async (response) => (response.ok && !response.redirected ? { ok: true } : readDialog(response));
+    const disagree: string[] = [];
+    for (const row of Q1_ROWS) {
+      const now = dialogFact(await readDialog(toWireResponse(row.answer)));
+      if (dialogFact(await before(toWireResponse(row.answer))) !== now) disagree.push(row.name);
+    }
+    expect(disagree).toEqual(expect.arrayContaining(['D2 text/plain 201', 'D3 empty application/json', 'D4 {}']));
+    expect(disagree).not.toContain('S1 ChatMessage');
   });
 });
 

@@ -14,8 +14,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { deadPid } from '@tests/helpers/dead-pid';
 import {
   ASK_TIMEOUT_SEC,
   LOCK_MAX_WAIT_SEC,
@@ -85,12 +85,6 @@ function go() {
 function holdLock(owner: { pid: number; host: string; startedAt: string }) {
   fs.mkdirSync(lock, { recursive: true });
   fs.writeFileSync(path.join(lock, LOCK_OWNER_FILE), JSON.stringify(owner));
-}
-
-/** A pid that existed and has exited: the review that held the lock was killed. */
-function deadPid(): number {
-  const child = spawnSync(process.execPath, ['-e', '']);
-  return child.pid as number;
 }
 
 describe('the reviewer lock names its owner (#3633 C)', () => {

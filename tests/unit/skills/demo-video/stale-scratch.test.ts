@@ -4,19 +4,19 @@
  *
  * @vitest-environment node
  */
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { deadPid } from '@tests/helpers/dead-pid';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 import { isStaleScratchDir, scratchDirPid, sweepStaleScratchDirs } from './stale-scratch';
 
-/** A pid that really existed and has exited (spawnSync waits for the child). */
-function deadPid(): number {
-  const child = spawnSync(process.execPath, ['-e', '']);
-  expect(child.pid).toBeGreaterThan(0);
-  return child.pid as number;
+/** A pid that really existed and has exited (the shared deadPid() of #4544, its pid re-checked to answer ESRCH). */
+function reapedPid(): number {
+  const pid = deadPid();
+  expect(pid).toBeGreaterThan(0);
+  return pid;
 }
 
 describe('scratchDirPid', () => {
@@ -36,7 +36,7 @@ describe('isStaleScratchDir', () => {
   });
 
   it('is true for an exited pid', () => {
-    expect(isStaleScratchDir(`.commandmate-demo-vitest-${deadPid()}`)).toBe(true);
+    expect(isStaleScratchDir(`.commandmate-demo-vitest-${reapedPid()}`)).toBe(true);
   });
 });
 
@@ -49,7 +49,7 @@ describe('sweepStaleScratchDirs', () => {
   afterEach(() => removeTempDir(home));
 
   it('removes dead-pid dirs and keeps live-pid and differently named ones', () => {
-    const dead = `.commandmate-demo-vitest-${deadPid()}`;
+    const dead = `.commandmate-demo-vitest-${reapedPid()}`;
     const live = `.commandmate-demo-vitest-${process.pid}`;
     const other = '.commandmate-demo-vitest-notapid';
     const unrelated = '.commandmate-demo';
