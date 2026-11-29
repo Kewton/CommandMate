@@ -434,6 +434,9 @@ describe('[#4632] the hand-off text send reads a 2xx to the CLI’s fact (D6 an 
  * Red before the fix: every non-2xx and `{ ok: false, status: 0 }` is a plain failure (not_sent).
  */
 
+/** The last `fetch` stub {@link handoffTransportFact} put in place (its calls outlive the unstub). */
+let transportFetch: ReturnType<typeof vi.fn> | undefined;
+
 /** The hand-off text send's fact for a failure with no answer (its own `fetch` / `navigator` stubs). */
 async function handoffTransportFact(row: TransportRow): Promise<SendFact> {
   const kind = row.screenError.kind;
@@ -455,10 +458,11 @@ async function handoffTransportFact(row: TransportRow): Promise<SendFact> {
     }
     // The device says it is offline (the screen's `kind: 'offline'`): a browser's `fetch` rejects as on a drop.
     if (kind === 'offline') vi.stubGlobal('navigator', { onLine: false });
-    vi.stubGlobal('fetch', vi.fn(async () => {
+    transportFetch = vi.fn(async () => {
       if (kind === 'aborted') throw new DOMException('The operation was aborted.', 'AbortError');
       throw new TypeError('Failed to fetch');
-    }));
+    });
+    vi.stubGlobal('fetch', transportFetch);
     return await read();
   } finally {
     vi.useRealTimers();
@@ -508,7 +512,11 @@ describe('[#4638 R4] (negative controls) what was not sent stays not sent, what 
 
   it('N7 (the device offline): not_sent', async () => {
     const offline = TRANSPORT_ROWS.find((row) => row.row === 'N7')!;
+    transportFetch = undefined;
     expect(await handoffTransportFact(offline)).toBe('not_sent');
+    // Review s14 (disposition 2): not sent only because the request never left — no `fetch` at all.
+    expect(transportFetch).toBeDefined();
+    expect(transportFetch!).not.toHaveBeenCalled();
   });
 
   it('S1 201 ChatMessage: sent', async () => {

@@ -9,7 +9,12 @@
  * - Positive controls (as before): a typed `not_sent` 4xx / 5xx and the device being offline (N7) are
  *   not sent — `sendFailed`, and the first press sends at once with no confirmation row.
  *
- * Red before the fix: the three unknown cases are a plain failure, resent at once.
+ * - Review s14 (disposition 2): offline, nothing reaches the server — no `/send` POST at all.
+ * - Review s14 (disposition 1): the offline stop after a confirmation sends nothing, so it keeps the
+ *   mark ("only a send that actually left clears it"): back online, the next press asks again.
+ *
+ * Red before the fix: the three unknown cases are a plain failure, resent at once. The offline stop's
+ * mark: red at 33d5498dd (the stop cleared it).
  *
  * @vitest-environment jsdom
  */
@@ -154,11 +159,39 @@ describe('[#4638 R4] (positive controls) what says it was not sent is resent at 
     await waitFor(() => expect(sendText).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(failedRecords).toBe(1));
     await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain('送れませんでした'));
+    // Review s14 (disposition 2): offline is not sent only because nothing left — no `/send` POST.
+    expect(sends).toBe(given === 'offline' ? 0 : 1);
 
     press('handoff-resend-text');
     await waitFor(() => expect(sendText).toHaveBeenCalledTimes(2));
     expect(screen.queryByTestId('handoff-resend-unknown-confirm')).toBeNull();
-    // The typed refusals reached the server; offline may fail before it (either way, no confirmation).
-    if (given !== 'offline') expect(sends).toBe(2);
+    // The typed refusals reached the server; offline never does.
+    expect(sends).toBe(given === 'offline' ? 0 : 2);
+  });
+});
+
+describe('[#4638 R4 review s14] the offline stop after a confirmation sends nothing, so the unknown mark stays', () => {
+  it('500 (unknown) → offline, confirm → nothing sent → online again → the next press asks (POST 0)', async () => {
+    answer = 'server500';
+    const onLine = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true);
+    renderDialog();
+    await waitFor(() => expect(sends).toBe(1));
+    await waitFor(() => expect(failedRecords).toBe(1));
+    await waitFor(() => expect(screen.getByTestId('handoff-notice').textContent).toContain('届いたか分かりません'));
+
+    // Offline: the person confirms, and the send stops before it leaves (no `/send` POST).
+    onLine.mockReturnValue(false);
+    press('handoff-resend-text');
+    expect(screen.getByTestId('handoff-resend-unknown-confirm')).toBeInTheDocument();
+    press('handoff-resend-unknown-yes');
+    await waitFor(() => expect(failedRecords).toBe(2));
+    expect(sends).toBe(1);
+    await waitFor(() => expect(screen.getByTestId('handoff-resend-text')).not.toBeDisabled());
+
+    // Back online: the first send's outcome is still unknown, so the next press asks first.
+    onLine.mockReturnValue(true);
+    press('handoff-resend-text');
+    expect(screen.getByTestId('handoff-resend-unknown-confirm')).toBeInTheDocument();
+    expect(sends).toBe(1);
   });
 });
