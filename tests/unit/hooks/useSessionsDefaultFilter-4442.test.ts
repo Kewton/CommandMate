@@ -24,9 +24,9 @@
  * - I3: a failed save's value is never taken.
  * - I2 (#4443): only a list read now says a role does not exist.
  *
- * Out of scope (K8 Q1 (b)): telling another tab's write apart from ours. A value written
- * by someone else is only used where the tab can tell its order (the rows of
- * `EXCLUSIONS_A` say where it cannot).
+ * Out of scope (K8 Q1 (b)): telling another tab's write apart from ours. Where the tab
+ * cannot tell whether someone else's E came after our write (`ambiguousA`), the row only
+ * asserts "our write or the newer E — never D, never a failed value".
  *
  * @vitest-environment jsdom
  */
@@ -254,8 +254,8 @@ const AXES_A = {
   result: ['ok', 'last-500', 'last-400', 'first-500'] as const satisfies readonly string[],
   /** When the page was left: before any PUT answered, after PUT#1's answer and before PUT#2's, or after all. */
   leave: ['before-any', 'between', 'after-all'] as const satisfies readonly string[],
-  /** T6: the order the server handles the new visit's GET in, against the PUTs still out. */
-  serverOrder: ['get-before-puts', 'get-after-puts'] as const satisfies readonly string[],
+  /** T6: the order the server handles the new visit's GET in, against the PUTs still out (between = after PUT#1, before PUT#2). */
+  serverOrder: ['get-before-puts', 'get-between-puts', 'get-after-puts'] as const satisfies readonly string[],
   /** T6: the order the answers arrive in, against the PUTs still out. */
   delivery: ['get-answer-first', 'put-answer-first'] as const satisfies readonly string[],
   /** What else the server saw: nothing, or someone else wrote E just before it handled the GET. */
@@ -267,6 +267,9 @@ type RowA = RowOf<typeof AXES_A>;
 const answeredBeforeLeaving = (r: RowA): number[] =>
   r.leave === 'after-all' ? [0, 1].slice(0, r.saves) : r.leave === 'between' ? [0] : [];
 const stillOut = (r: RowA): number[] => [0, 1].slice(0, r.saves).filter((i) => !answeredBeforeLeaving(r).includes(i));
+/** How many of the PUTs still out the server handles before the GET. */
+const handledBeforeGet = (r: RowA): number =>
+  r.serverOrder === 'get-before-puts' ? 0 : r.serverOrder === 'get-between-puts' ? 1 : stillOut(r).length;
 
 const EXCLUSIONS_A: readonly Exclusion<RowA>[] = [
   {
@@ -289,16 +292,18 @@ const EXCLUSIONS_A: readonly Exclusion<RowA>[] = [
     reason: 'every PUT answered before the next GET was sent: the server handled them first and their answers came first',
   },
   {
-    when: (r) => r.get === 'E' && r.serverOrder === 'get-after-puts' && stillOut(r).length > 0,
-    reason: 'E written after a PUT still out was handled: the tab cannot tell that order (another tab is K8 Q1 (b), out of scope)',
+    when: (r) => r.serverOrder === 'get-between-puts' && stillOut(r).length !== 2,
+    reason: '"between PUT#1 and PUT#2" on the server needs both PUTs still out',
   },
   {
-    when: (r) => r.saves === 2 && r.leave === 'before-any' && r.serverOrder === 'get-after-puts' && r.delivery === 'get-answer-first',
+    when: (r) => r.delivery === 'get-answer-first' && handledBeforeGet(r) === 2,
     reason: 'PUT#2 goes out only after PUT#1 answered, so a GET handled after PUT#2 cannot answer before PUT#1 did',
   },
 ];
 
 const TABLE_A = buildTable(AXES_A, EXCLUSIONS_A);
+/** Rows left: the product (432) less the excluded ones (320), fixed so a change of the exclusions shows. */
+const ROWS_A = 112;
 
 /** The values each save of the earlier visit sends: A1, then A2. */
 const saveValues = (r: RowA): string[] => ['A1', 'A2'].slice(0, r.saves);
@@ -328,16 +333,26 @@ function referenceA(r: RowA): ObservationA {
   const own = (i: number): Step => ({ kind: 'own', i });
   const other: Step[] = r.get === 'E' ? [{ kind: 'other' }] : [];
   const read: Step = { kind: 'read' };
-  const later = stillOut(r).map(own);
-  const steps: Step[] = [
-    ...answeredBeforeLeaving(r).map(own),
-    ...(r.serverOrder === 'get-before-puts' ? [...other, read, ...later] : [...later, ...other, read]),
-  ];
+  const out = stillOut(r).map(own);
+  const k = handledBeforeGet(r);
+  const steps: Step[] = [...answeredBeforeLeaving(r).map(own), ...out.slice(0, k), ...other, read, ...out.slice(k)];
   let server = 'D';
+  /** Our last success among the PUTs still out that the server handled before E. */
+  let ownBeforeE: string | null = null;
+  let lastOutSuccess: string | null = null;
   for (const s of steps) {
-    if (s.kind === 'own' && saveSucceeds(r, s.i)) server = saveValues(r)[s.i];
-    if (s.kind === 'other') server = 'E';
+    if (s.kind === 'own' && saveSucceeds(r, s.i)) {
+      server = saveValues(r)[s.i];
+      if (stillOut(r).includes(s.i)) lastOutSuccess = server;
+    }
+    if (s.kind === 'other') {
+      server = 'E';
+      ownBeforeE = lastOutSuccess;
+    }
   }
+  // Out of scope (K8 Q1 (b)): E came after a write of ours that answered after the GET went
+  // out — the tab cannot order them. Either our write or the newer E; never D, never a failure.
+  if (server === 'E' && ownBeforeE !== null) server = [ownBeforeE, 'E'].sort().join('|');
   return {
     applied: [cond({ branchPattern: server })],
     defaults: server,
@@ -360,12 +375,12 @@ const NEUTRAL_A: RowA = {
 const SAME_A: readonly SameDeclaration<RowA>[] = [
   {
     axis: 'leave',
-    reason: 'K8-I2: where the server handled our writes before the read, leaving before or after their answers does not change what the next visit shows',
-    within: (r) => r.serverOrder === 'get-after-puts',
+    reason: 'K8-I2: where the server handled our writes before the read and nobody else wrote, leaving before or after their answers does not change what the next visit shows',
+    within: (r) => r.serverOrder === 'get-after-puts' && r.get === 'server',
   },
   {
     axis: 'serverOrder',
-    reason: 'K8-I2: with no other writer, the read sees our last successful write whether the server handled it before or after the GET',
+    reason: 'K8-I2: with no other writer, the read sees our last successful write whether the server handled it before, between or after the GET',
     within: (r) => r.get === 'server',
   },
   {
@@ -378,6 +393,19 @@ const SAME_A: readonly SameDeclaration<RowA>[] = [
     reason: "I3': the last save decides; a failed earlier one is replaced by the later success",
   },
 ];
+/** True when the reference accepts either of two values (the K8 Q1 (b) rows). */
+const ambiguousA = (r: RowA): boolean => referenceA(r).defaults?.includes('|') ?? false;
+/** Such a row: an observed value in the accepted set is written as the set, anything else is left to fail. */
+function normalizeA(r: RowA, o: ObservationA): ObservationA {
+  const accepted = referenceA(r).defaults;
+  if (!ambiguousA(r) || o.defaults === null || !accepted!.split('|').includes(o.defaults)) return o;
+  const shown = o.defaults;
+  return {
+    ...o,
+    defaults: accepted,
+    applied: o.applied.map((c) => (c.branchPattern === shown ? { ...c, branchPattern: accepted! } : c)),
+  };
+}
 /** 400 and 500 are told apart only on the page that saved (its saveError), never on the next visit. */
 const EQUIV_A = { axis: 'result', a: 'last-400', b: 'last-500' } as const;
 
@@ -431,35 +459,31 @@ async function playA(r: RowA): Promise<{ observed: ObservationA; getValue: strin
   // Coming back.
   const second = setup(roles);
   const out = stillOut(r);
-  if (r.serverOrder === 'get-before-puts' && r.delivery === 'get-answer-first') {
+  const k = handledBeforeGet(r);
+  if (r.delivery === 'get-answer-first') {
+    // The GET's answer comes before every PUT's: the ones handled before it answer after it
+    // (at most one, EXCLUSIONS_A), then the rest are handled and answer.
+    expect(k).toBeLessThanOrEqual(1);
+    for (const i of out.slice(0, k)) handlePut(i);
     handleGet(1);
     await deliverGet(1);
-    for (const i of out) {
+    for (const i of out.slice(0, k)) await deliverPut(i);
+    for (const i of out.slice(k)) {
       handlePut(i);
       await deliverPut(i);
     }
-  } else if (r.serverOrder === 'get-before-puts') {
-    // The GET was handled first (it says what the server held then), its answer comes last.
-    handleGet(1);
-    for (const i of out) {
-      handlePut(i);
-      await deliverPut(i);
-    }
-    await deliverGet(1);
-  } else if (r.delivery === 'put-answer-first') {
-    for (const i of out) {
-      handlePut(i);
-      await deliverPut(i);
-    }
-    handleGet(1);
-    await deliverGet(1);
   } else {
-    // get-after-puts, the GET's answer first: one PUT is out (EXCLUSIONS_A).
-    expect(out).toHaveLength(1);
-    for (const i of out) handlePut(i);
+    // Every PUT's answer comes before the GET's, whenever the server handled the GET.
+    for (const i of out.slice(0, k)) {
+      handlePut(i);
+      await deliverPut(i);
+    }
     handleGet(1);
+    for (const i of out.slice(k)) {
+      handlePut(i);
+      await deliverPut(i);
+    }
     await deliverGet(1);
-    for (const i of out) await deliverPut(i);
   }
   const df = second.result.current.df;
   return {
@@ -493,11 +517,11 @@ function expectReplyOrder(r: RowA) {
   // T6: the GET answers with what the server held when it handled it, not when the answer arrives.
   expect(log[get2Answered].replace('answered', 'handled')).toBe(log[get2Handled]);
   for (const i of answeredBeforeLeaving(r)) expect(at(`put#${i + 1} answered`)).toBeLessThan(get2Sent);
-  for (const i of stillOut(r)) {
+  for (const [j, i] of stillOut(r).entries()) {
     const handled = at(`put#${i + 1} handled`);
     const answered = at(`put#${i + 1} answered`);
     expect(answered).toBeGreaterThan(get2Sent);
-    if (r.serverOrder === 'get-before-puts') expect(handled).toBeGreaterThan(get2Handled);
+    if (j >= handledBeforeGet(r)) expect(handled).toBeGreaterThan(get2Handled);
     else expect(handled).toBeLessThan(get2Handled);
     if (r.delivery === 'get-answer-first') expect(answered).toBeGreaterThan(get2Answered);
     else expect(answered).toBeLessThan(get2Answered);
@@ -514,8 +538,9 @@ describe('[#4442] the table of the read on coming back (T1)', () => {
     const excluded = TABLE_A.product.filter((r) => EXCLUSIONS_A.some((x) => x.when(r))).length;
     expect(TABLE_A.product).toHaveLength(productSize(AXES_A));
     expect(TABLE_A.rows).toHaveLength(productSize(AXES_A) - excluded);
-    expect(productSize(AXES_A)).toBe(288);
-    expect(TABLE_A.rows).toHaveLength(78);
+    expect(productSize(AXES_A)).toBe(432);
+    expect(TABLE_A.rows).toHaveLength(ROWS_A);
+    expect(TABLE_A.rows.filter(ambiguousA).length).toBeGreaterThan(0);
     expect(TABLE_A.duplicateNames).toEqual([]);
     expect(TABLE_A.unusedExclusions).toEqual([]);
   });
@@ -546,14 +571,18 @@ describe('[#4442] coming back to /sessions sees the earlier visit\'s save (K8-I2
   for (const { name, row } of TABLE_A.named) {
     it(name, async () => {
       const { observed: o, getValue } = await playA(row);
-      observed.set(name, o);
+      observed.set(name, normalizeA(row, o));
       expectReplyOrder(row);
       if (row.saves === 0) {
         // N0: the control really is "nothing in the queue" — no PUT, and the GET's value is taken.
         expect(putCalls).toHaveLength(0);
         expect(o.defaults).toBe(getValue);
       }
-      expect(o).toEqual(referenceA(row));
+      if (ambiguousA(row)) {
+        // K8 Q1 (b): our write or the newer E, never D and never a failed value.
+        expect(['D', ...saveValues(row).filter((_, i) => !saveSucceeds(row, i))]).not.toContain(o.defaults);
+      }
+      expect(normalizeA(row, o)).toEqual(referenceA(row));
     });
   }
 
@@ -618,6 +647,8 @@ const L: RolesState = { readiness: 'loading', ids: null };
 const ready = (...ids: string[]): RolesState => ({ readiness: 'ready', ids });
 const unavailable = (ids: readonly string[] | null): RolesState => ({ readiness: 'unavailable', ids });
 
+/** One array passed twice (same reference), as the page does when a poll fails. */
+const ONE_LIST_A: readonly string[] = ['A'];
 /** The role states the page passes, in order (the page starts on `loading`). */
 const ROLE_SEQUENCES = {
   'loading>ready[A]': [L, ready('A')],
@@ -633,6 +664,14 @@ const ROLE_SEQUENCES = {
   'loading>ready[A,B]>unavailable[A,B]': [L, ready('A', 'B'), unavailable(['A', 'B'])],
   'loading>unavailable(null)': [L, unavailable(null)],
   'loading>ready[A]>loading[A,B]': [L, ready('A'), { readiness: 'loading', ids: ['A', 'B'] }],
+  // A failed poll on the real page: useSessionsRoles keeps `roles` and page.tsx's useMemo
+  // passes the very same array again, now with `unavailable`.
+  'loading>ready[A]>unavailable[same A]': [L, { readiness: 'ready', ids: ONE_LIST_A }, { readiness: 'unavailable', ids: ONE_LIST_A }],
+  // `ready` with no list: nothing was read now.
+  'loading>ready[A]>ready(null)': [L, ready('A'), { readiness: 'ready', ids: null }],
+  // r2 (a P3-2): B is on neither list; the default arrives while the roles cannot be read
+  // (getAt=mid), then the roles are read again and B is there.
+  'loading>ready[A]>unavailable[A]>ready[A,B]': [L, ready('A'), unavailable(['A']), ready('A', 'B')],
 } as const satisfies Record<string, readonly RolesState[]>;
 
 /** The saved defaults: none, `x` + B, no branch + B (the I6 path), `x` + A and the deleted X. */
@@ -648,11 +687,21 @@ const AXES_B = {
   /** The role the user picks last (the page's condition is the default's branch, or `x`, + this role). */
   pick: ['A', 'B', 'C'] as const satisfies readonly string[],
   stored: Object.keys(STORED) as Array<keyof typeof STORED>,
-  /** When the GET answers: while the roles are still loading, or after every role state. */
-  getAt: ['first', 'last'] as const satisfies readonly string[],
+  /** When the GET answers: while the roles are still loading, before the last role state, or after every one. */
+  getAt: ['first', 'mid', 'last'] as const satisfies readonly string[],
 } as const;
 type RowB = RowOf<typeof AXES_B>;
-const EXCLUSIONS_B: readonly Exclusion<RowB>[] = [];
+const EXCLUSIONS_B: readonly Exclusion<RowB>[] = [
+  {
+    when: (r) => r.getAt === 'mid' && ROLE_SEQUENCES[r.roles].length < 3,
+    reason: 'two role states (loading, then one): "before the last state" is the same moment as "while loading"',
+  },
+];
+/** The answer comes after role state `getIndexB(r)` (0 = while loading). */
+const getIndexB = (r: RowB): number => {
+  const n = ROLE_SEQUENCES[r.roles].length;
+  return r.getAt === 'first' ? 0 : r.getAt === 'mid' ? n - 2 : n - 1;
+};
 const TABLE_B = buildTable(AXES_B, EXCLUSIONS_B);
 
 const storedOf = (r: RowB): SessionsFilterCondition | null => STORED[r.stored];
@@ -667,6 +716,8 @@ interface SnapshotB {
 interface ObservationB {
   /** T7: each apply with what the page showed right after it (before the user's change). */
   atApply: SnapshotB[];
+  /** After every role state and before the user's pick. */
+  beforePick: { current: SessionsFilterCondition; differs: boolean; dropped: string[] };
   dropped: string[];
   defaults: SessionsFilterCondition | null;
   differs: boolean;
@@ -675,9 +726,11 @@ interface ObservationB {
 
 /**
  * T2: the reference, from I2 (extended by #4443) / I5 / I6 / I8 only.
- * - Only a list read now (`ready`) says a role does not exist. While roles cannot be
- *   read, a role on the list the page still shows, or on the last list that was read,
- *   is not deleted; with no list ever read, nothing is deleted (stored roles as they are).
+ * - Only a list read now (`ready` with a list) says a role does not exist. While roles
+ *   cannot be read, a role on the list the page still shows, or on the last list that was
+ *   read, is not deleted; with no list ever read, nothing is deleted (stored roles as they
+ *   are). A default applied while the roles cannot be read keeps its own roles (it is
+ *   not judged deleted then), until a list is read again (r2, PM 11-29).
  * - The default is applied once, when it is known and the roles are not loading, solved
  *   against that same rule — so right after it the page is not "different".
  * - The notice is the current condition's ids (and the default's while the page shows
@@ -686,12 +739,14 @@ interface ObservationB {
 function referenceB(r: RowB): ObservationB {
   const seq: readonly RolesState[] = ROLE_SEQUENCES[r.roles];
   const s = storedOf(r);
+  let keepStored = false;
   const view = (upTo: number) => {
     const seen = seq.slice(0, upTo + 1);
     const last = seen[seen.length - 1];
-    const lastRead = [...seen].reverse().find((x) => x.readiness === 'ready')?.ids ?? null;
+    const lastRead = [...seen].reverse().find((x) => x.readiness === 'ready' && x.ids !== null)?.ids ?? null;
     const readNow = last.readiness === 'ready' ? last.ids : null;
-    return { last, readNow, notDeleted: readNow ?? (lastRead ? [...lastRead, ...(last.ids ?? [])] : null) };
+    const keep = keepStored && s ? s.roleIds : [];
+    return { last, readNow, notDeleted: readNow ?? (lastRead ? [...lastRead, ...(last.ids ?? []), ...keep] : null) };
   };
   const solve = (notDeleted: readonly string[] | null): SessionsFilterCondition | null => {
     if (!s || !notDeleted) return s;
@@ -718,21 +773,28 @@ function referenceB(r: RowB): ObservationB {
   };
 
   // Where the default is applied: the first state that is not loading once the GET answered.
-  const getIndex = r.getAt === 'first' ? 0 : seq.length - 1;
+  const getIndex = getIndexB(r);
   const applyIndex = seq.findIndex((x, i) => i >= getIndex && x.readiness !== 'loading');
   const atApply: SnapshotB[] = [];
+  let shown: SessionsFilterCondition = EMPTY;
   if (s && applyIndex >= 0) {
+    // Applied while nothing is read now (but a list was read before): its roles are kept.
+    keepStored = view(applyIndex).readNow === null && view(applyIndex).notDeleted !== null;
     const v = view(applyIndex);
     const applied = solve(v.notDeleted)!;
+    shown = applied;
     const differs = differsFrom(applied, solve(v.notDeleted));
     atApply.push({ applied: sortedRoles(applied), differs, dropped: notice(v.readNow, applied, differs) });
   }
   const v = view(seq.length - 1);
   const defaults = solve(v.notDeleted);
+  const shownDiffers = differsFrom(shown, defaults);
+  const beforePick = { current: sortedRoles(shown), differs: shownDiffers, dropped: notice(v.readNow, shown, shownDiffers) };
   const current = pickedOf(r);
   const differs = differsFrom(current, defaults);
   return {
     atApply,
+    beforePick,
     dropped: notice(v.readNow, current, differs),
     defaults: defaults && sortedRoles(defaults),
     differs,
@@ -759,13 +821,23 @@ async function playB(r: RowB): Promise<ObservationB> {
     }
   };
   const answerGet = () => step('get#1 answered', () => getCalls[0].resolve(s ? configured(s) : notConfigured()));
-  if (r.getAt === 'first') await answerGet();
-  for (const [i, state] of seq.slice(1).entries()) await step(`roles#${i + 1}`, () => rerender(toProps(state)));
-  if (r.getAt === 'last') await answerGet();
+  const getIndex = getIndexB(r);
+  if (getIndex === 0) await answerGet();
+  for (const [i, state] of seq.slice(1).entries()) {
+    await step(`roles#${i + 1}`, () => rerender(toProps(state)));
+    if (i + 1 === getIndex) await answerGet();
+  }
+  const before = result.current;
+  const beforePick = {
+    current: sortedRoles(before.current),
+    differs: before.df.differs,
+    dropped: [...before.df.droppedRoleIds].sort(),
+  };
   act(() => result.current.userSets(pickedOf(r)));
   const df = result.current.df;
   return {
     atApply,
+    beforePick,
     dropped: [...df.droppedRoleIds].sort(),
     defaults: df.defaults && sortedRoles(df.defaults),
     differs: df.differs,
@@ -775,9 +847,11 @@ async function playB(r: RowB): Promise<ObservationB> {
 
 describe('[#4443] the table of the notice once roles cannot be read (T1)', () => {
   it('has one row per point of the product, with unique names', () => {
-    expect(productSize(AXES_B)).toBe(216);
+    expect(productSize(AXES_B)).toBe(432);
     expect(TABLE_B.rows).toHaveLength(productSize(AXES_B) - TABLE_B.excludedCount);
-    expect(TABLE_B.rows).toHaveLength(216);
+    expect(TABLE_B.excludedCount).toBe(24);
+    expect(TABLE_B.rows).toHaveLength(408);
+    expect(TABLE_B.unusedExclusions).toEqual([]);
     expect(TABLE_B.duplicateNames).toEqual([]);
   });
 
@@ -795,6 +869,14 @@ describe('[#4443] the table of the notice once roles cannot be read (T1)', () =>
     // I8: the page shows the default, so the default's deleted X is in the notice too.
     expect(referenceB({ roles: 'loading>ready[A]', pick: 'A', stored: 'x+A,X', getAt: 'first' }).dropped).toEqual(['X']);
   });
+
+  it('r2 (a P3-2): a default with a role on neither list, arriving while unreadable, is applied whole and matches once B is read', () => {
+    const row: RowB = { roles: 'loading>ready[A]>unavailable[A]>ready[A,B]', pick: 'B', stored: 'x+B', getAt: 'mid' };
+    const o = referenceB(row);
+    expect(o.atApply).toEqual([{ applied: cond({ branchPattern: 'x', roleIds: ['B'] }), differs: false, dropped: [] }]);
+    expect(o.beforePick).toEqual({ current: cond({ branchPattern: 'x', roleIds: ['B'] }), differs: false, dropped: [] });
+    expect(TABLE_B.named.map((n) => n.name)).toContain(rowName(AXES_B, row));
+  });
 });
 
 describe('[#4443] a role is not reported deleted from a list that was not read now (I2)', () => {
@@ -810,7 +892,7 @@ describe('[#4443] a role is not reported deleted from a list that was not read n
       const getAt = steps.indexOf('get#1 answered');
       const roleSteps = steps.length - 1;
       expect(roleSteps).toBe(ROLE_SEQUENCES[row.roles].length - 1);
-      expect(getAt).toBe(row.getAt === 'first' ? 0 : roleSteps);
+      expect(getAt).toBe(getIndexB(row));
       // N0: with nothing saved there is no default and nothing is applied.
       if (row.stored === 'none') {
         expect(o.defaults).toBeNull();
