@@ -95,13 +95,13 @@ export interface OpenRelayInput {
    */
   toCliToolId?: CLIToolType;
   /**
-   * Issue #4492 PR1: the session that ran the command, when the caller could
-   * read its own identity (the CLI's `whoami`). Used in the `relay-request-parent`
-   * observation line only — never in the judgment, the ledger row or the answer —
-   * and only to compare against `from` (design §4.3, known limit L6: a
-   * `--reply-to <worktree>@<instance>` makes the two differ, and then the
-   * receiving-side lookup is reading another session's history). A value the
-   * caller made up is not verified: this is a note in a log, not an authorization.
+   * Issue #4492 PR1: who opened the relay, when the caller knows it. The CLI sends
+   * it on `--reply-to self` only, built from the `from` it resolved itself (the
+   * `isSelf` marker in `relays.ts`), so from the CLI it is always `from` — "this
+   * relay's `from` was the command's own session" (docs/design/relay-depth-4492.md
+   * §5). The server only writes it to the `relay-request-parent` line: it is never
+   * judged, stored, answered or compared with anything. A value a caller made up is
+   * not verified: this is a note in a log, not an authorization.
    */
   openedBy?: RelayEndpoint;
 }

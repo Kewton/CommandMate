@@ -97,7 +97,7 @@ computeParentHops(db, B) = max(findParentRelayHops(db, B), findRequestParent(db,
 | `parentRelayId` | 受け手の側が読んだ親 |
 | `requesterSide` | 依頼元の側の値（`findParentRelayHops`） |
 | `candidateCount` | 受け手の側が見た候補（bound）の数。設定の段の失敗では 1（合成の行） |
-| `results` | 候補ごとの `state`・`reason`・`sendState`・`bindMode`・`hops`・`brokenBy` |
+| `results` | 候補ごとの `relayId`・`relayState`（台帳の状態）・`state`・`reason`・`sendState`・`bindMode`・`hops`・`requestRowId`（依頼の行を読んだ後だけ）・`brokenBy` |
 | `error` | 読みが throw したときの印 `<例外の名前>@<場所>`（`resolve`・`list`・`candidate:<relayId>`）。**最初の 1 つだけ**（候補が 2 本失敗しても、先の候補の印）。例外の文言は載せない（SQLite の文言は文と値を引用するため）。既に fail-open |
 | `enforced` | `false`（PR1 は判定に使っていないことを、読み手が推測しなくて済むように） |
 

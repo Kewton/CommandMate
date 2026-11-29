@@ -64,8 +64,9 @@ interface CreateRelayBody {
   /** Issue #3957: `true` from a CLI that will pass the relay id to its send. */
   bind?: unknown;
   /**
-   * Issue #4492 PR1: the session that ran the command, as its own `whoami` read it.
-   * For the `relay-request-parent` observation line only.
+   * Issue #4492 PR1: who opened the relay — the CLI sends it on `--reply-to self`
+   * only, as the `from` it resolved itself. Written to the `relay-request-parent`
+   * observation line only.
    */
   openedBy?: RelayEndpointBody;
 }
