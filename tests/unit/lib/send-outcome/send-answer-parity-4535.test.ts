@@ -48,10 +48,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { classifySendAnswer, type SendFact } from '@/lib/send-outcome/classify-send-answer';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import { ApiError, worktreeApi } from '@/lib/api-client';
-import { handoffApi } from '@/lib/handoff/screen-client';
+import { handoffApi, HANDOFF_SCREEN_TIMEOUT_MS } from '@/lib/handoff/screen-client';
 import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/lib/new-task/send-new-task';
 import {
-  HTML_TYPE, JSON_TYPE, Q1_ROWS, TRANSPORT_ROWS, WIRE_ROWS, json, page, toWireResponse, type Q1Row, type WireAnswer,
+  HTML_TYPE, JSON_TYPE, Q1_ROWS, TRANSPORT_ROWS, WIRE_ROWS, json, page, toWireResponse, type Q1Row, type TransportRow, type WireAnswer,
 } from './send-answer-rows';
 
 /** A row on which the CLI and the screen are meant to disagree, with each reader's answer. */
@@ -421,5 +421,97 @@ describe('[#4632] the hand-off text send reads a 2xx to the CLI’s fact (D6 an 
     expect(HANDOFF_2XX.filter((row) => row.d6).map((row) => row.answer.name)).toEqual([
       "201 ask only (sendState 'sent'), no ChatMessage",
     ]);
+  });
+});
+
+/**
+ * Issue #4638 R4 (k1-send-answer-readers.md §10-2, K1-I1・K1-I2): the hand-off text send reads the
+ * non-2xx and the transport failures as the screen's composer does (so as the CLI on the table, D1 and
+ * D5 the composer's intended differences). A 5xx that does not say `not_sent` (U2), a 4xx without a
+ * `sendOutcome` (C10), N4 / U1, the `/login` redirect, an abort, a dropped connection and the 30 s
+ * timeout are `outcome: 'unknown'`; a typed `not_sent` 4xx / 5xx and the device being offline (the
+ * screen's one N7) stay not sent — resent at once, as before.
+ * Red before the fix: every non-2xx and `{ ok: false, status: 0 }` is a plain failure (not_sent).
+ */
+
+/** The hand-off text send's fact for a failure with no answer (its own `fetch` / `navigator` stubs). */
+async function handoffTransportFact(row: TransportRow): Promise<SendFact> {
+  const kind = row.screenError.kind;
+  const read = async (): Promise<SendFact> => {
+    const result = await handoffApi.sendText('wt-1', 'hello', { cliToolId: 'claude', instanceId: 'claude' });
+    if (result.ok) return 'sent';
+    return result.outcome === 'unknown' ? 'unknown' : 'not_sent';
+  };
+  try {
+    if (kind === 'timeout') {
+      // The send's own 30 s deadline: `fetch` hangs until the send's signal aborts it.
+      vi.useFakeTimers();
+      vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')));
+      })));
+      const pending = read();
+      await vi.advanceTimersByTimeAsync(HANDOFF_SCREEN_TIMEOUT_MS);
+      return await pending;
+    }
+    // The device says it is offline (the screen's `kind: 'offline'`): a browser's `fetch` rejects as on a drop.
+    if (kind === 'offline') vi.stubGlobal('navigator', { onLine: false });
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (kind === 'aborted') throw new DOMException('The operation was aborted.', 'AbortError');
+      throw new TypeError('Failed to fetch');
+    }));
+    return await read();
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+}
+
+/** The composer's fact for one failed answer (the screen's own send, `isSendOutcomeUnknown`). */
+async function composerFact(answer: WireAnswer): Promise<SendFact> {
+  const error = await screenErrorFor(answer);
+  return error === null ? 'sent' : screenFact(isSendOutcomeUnknown, error);
+}
+
+describe('[#4638 R4] the hand-off text send reads the non-2xx (WIRE_ROWS) as the composer does', () => {
+  it.each(WIRE_ROWS.map((answer) => [`${answer.row} ${answer.name}`, answer] as const))('%s', async (_name, answer) => {
+    const want = await composerFact(answer);
+    expect(want, 'the composer reads it as the CLI').toBe(readCli(answer));
+    expect(await handoffFact(answer)).toBe(want);
+  });
+
+  it.each(INTENDED_DIVERGENCES.map((d) => [`${d.id} ${d.answer.row} ${d.answer.name}`, d] as const))(
+    '%s: as the composer',
+    async (_name, d) => {
+      expect(await handoffFact(d.answer)).toBe(d.screen);
+    },
+  );
+});
+
+describe('[#4638 R4] the hand-off text send reads a transport failure (TRANSPORT_ROWS) as the composer does', () => {
+  it.each(TRANSPORT_ROWS.map((row) => [`${row.row} ${row.name}`, row] as const))('%s', async (_name, row) => {
+    const want = screenFact(isSendOutcomeUnknown, row.screenError);
+    expect(want, "the composer's fact is the CLI's").toBe(classifySendAnswer({ kind: 'error', error: row.cliError }).fact);
+    expect(await handoffTransportFact(row)).toBe(want);
+  });
+});
+
+describe('[#4638 R4] (negative controls) what was not sent stays not sent, what was sent stays sent', () => {
+  const NOT_SENT = WIRE_ROWS.filter((answer) => ['N1', 'N2', 'N3', 'N6'].includes(answer.row));
+
+  it('the table has typed not_sent 4xx and 5xx and the middleware refusals among the rows', () => {
+    expect(NOT_SENT.map((answer) => answer.status).sort()).toEqual([400, 401, 403, 404, 409, 409, 503]);
+  });
+
+  it.each(NOT_SENT.map((answer) => [`${answer.row} ${answer.name}`, answer] as const))('%s: not_sent', async (_name, answer) => {
+    expect(await handoffFact(answer)).toBe('not_sent');
+  });
+
+  it('N7 (the device offline): not_sent', async () => {
+    const offline = TRANSPORT_ROWS.find((row) => row.row === 'N7')!;
+    expect(await handoffTransportFact(offline)).toBe('not_sent');
+  });
+
+  it('S1 201 ChatMessage: sent', async () => {
+    expect(await handoffFact(json('S1', '201 ChatMessage', 201, { id: 'm', role: 'user', content: 'x' }))).toBe('sent');
   });
 });

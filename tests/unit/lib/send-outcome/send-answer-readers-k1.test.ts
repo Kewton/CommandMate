@@ -15,9 +15,9 @@
  *   (or the D row's fact). Never a single true/false.
  *
  * R1・R2・R5 are green since S14 #2 t1, and R3 since #4638 unit #3 (its 2xx is read by the canon:
- * every R3 cell is a real row, `TODO_R3` is empty). R4 cells that disagree today are `it.todo`, each
- * naming its expected fact and the unit that fixes it (unit #4); a test checks the todo list is
- * exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
+ * every R3 cell is a real row, `TODO_R3` is empty). R4's non-2xx and transport cells are real rows
+ * since #4638 unit #4 (red until `sendText` reads them by the canon; `TODO_R4` is empty); a test checks
+ * the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
  * #4638's own row (the terminal pane, k1 step 5, S15) is a todo too.
  *
  * Red before the fix (k1 §9 Y5, 8fbe42f45): the R5 cells — `sendAnswerOutcome` read a 2xx as sent
@@ -288,42 +288,14 @@ function expected(row: Row, reader: SendReaderId): { fact: SendFact; row?: SendA
 const TODO_R3: readonly string[] = [];
 
 /**
- * R4 (hand-off): a non-2xx and a transport failure are a plain failure (`not_sent`), resent at once (k1 §10-2, #4632
- * review P3-1) — every row the canon or its D row reads unknown (N4, U1, U2, the /login redirect, D1, the N8 of D6,
- * U3). Expected: unknown. Fixed by #4638 unit #4.
+ * R4 (hand-off): #4638 unit #4 makes its non-2xx and transport cells real rows (red until `sendText`
+ * reads them by the canon: a non-2xx the canon or its D row reads unknown — N4, U1, U2, the /login
+ * redirect, D1, the N8 of D6 — and the abort / drop / 30 s timeout (U3) are `outcome: 'unknown'`;
+ * a typed `not_sent` and N7 stay not sent). Before it, those 30 cells were todo (a plain failure,
+ * resent at once: k1 §10-2, #4632 review P3-1). None is left; the R4 entry stays so the
+ * "exactly today's disagreements" check keeps a row for R4 (expected: none).
  */
-const TODO_R4: readonly string[] = [
-  "extra N5 409 PROMPT_WAITING without sendOutcome",
-  "extra N5 503 ROSTER_CHANGED without sendOutcome",
-  "extra N8 409 ask.sendState 'not_sent' without sendOutcome",
-  "extra U1 500 ask.sendState 'sent' without sendOutcome",
-  "transport U3 aborted in flight (CLI AbortError ↔ screen aborted)",
-  "transport U3 connection dropped (CLI ECONNRESET ↔ screen network)",
-  "transport U3 timed out (CLI deadline ↔ screen timeout)",
-  "wire N4 409 RELAY_BIND_CONFLICT sendOutcome unknown (after A2)",
-  "wire N4 409 RELAY_BIND_CONFLICT without sendOutcome",
-  "wire S4 200 /login page after the auth redirect",
-  "wire U1 409 sendOutcome unknown (the fence, #4534)",
-  "wire U1 500 sendOutcome sent (a failed answer that typed)",
-  "wire U1 500 sendOutcome unknown",
-  "wire U2 400 JSON without code ({ error } only)",
-  "wire U2 400 not_sent JSON served as text/plain",
-  "wire U2 400 sendOutcome that is not one of the three",
-  "wire U2 401 AUTH_REQUIRED served as HTML",
-  "wire U2 404 bare HTML page",
-  "wire U2 405 empty body, no content-type",
-  "wire U2 408 bare HTML page",
-  "wire U2 409 JSON with an unknown code",
-  "wire U2 500 AUTH_REQUIRED on the wrong status",
-  "wire U2 500 JSON without sendOutcome",
-  "wire U2 500 sendOutcome that is not one of the three",
-  "wire U2 502 bare HTML page (a proxy)",
-  "wire U2 502 JSON without sendOutcome",
-  "wire U2 503 SESSION_START_FAILED without sendOutcome",
-  "wire U2 503 SESSION_START_UNAVAILABLE without sendOutcome",
-  "wire U2 503 SESSION_STARTING without sendOutcome",
-  "wire U2 504 bare text page (a tunnel)",
-];
+const TODO_R4: readonly string[] = [];
 
 const TODO: Partial<Record<SendReaderId, { cells: readonly string[]; unit: string }>> = {
   R3: { cells: TODO_R3, unit: '#4638 unit #3 (R3: the 2xx read by classifySendAnswer, S1/S2 only sent)' },
