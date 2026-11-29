@@ -18,6 +18,8 @@
  *   cannot be read, stored roles are kept as they are (not reported as deleted) —
  *   or, once a list was read, solved against the last list read plus the list the
  *   page still shows; the apply and `defaults` always use the same list (#4443).
+ *   A default applied while the roles cannot be read keeps its own roles too, so a
+ *   role made elsewhere after the last read does not fall out of it.
  * - I3: a failed save changes neither the condition nor the default; of
  *   overlapping saves only the latest request's result is adopted.
  * - I3' / I3'': saves are serial — the next PUT goes out only after the previous
@@ -231,6 +233,12 @@ export function useSessionsDefaultFilter({
   /** undefined = still reading; null = nothing saved or the read failed (I4). */
   const [stored, setStored] = useState<SessionsFilterCondition | null | undefined>(undefined);
   const [knownRoleIds, setKnownRoleIds] = useState<readonly string[] | null>(null);
+  /**
+   * I2 (r2): the default was applied while the roles could not be read (against the
+   * remembered list), so its own roles were not judged deleted — and are not later either,
+   * until a list is read again.
+   */
+  const [keepStoredRoles, setKeepStoredRoles] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<SessionsDefaultSaveError | null>(null);
@@ -289,9 +297,10 @@ export function useSessionsDefaultFilter({
   // picks the list also decides the notice.
   const rolesReadNow = roleIdsForDefault !== null && roleIdsForDefault === existingRoleIds;
   const roleIdsToKeep = useMemo<readonly string[] | null>(() => {
-    if (rolesReadNow || !roleIdsForDefault || !existingRoleIds) return roleIdsForDefault;
-    return [...new Set([...roleIdsForDefault, ...existingRoleIds])];
-  }, [rolesReadNow, roleIdsForDefault, existingRoleIds]);
+    if (rolesReadNow || !roleIdsForDefault) return roleIdsForDefault;
+    const kept = keepStoredRoles && stored ? stored.roleIds : [];
+    return [...new Set([...roleIdsForDefault, ...(existingRoleIds ?? []), ...kept])];
+  }, [rolesReadNow, roleIdsForDefault, existingRoleIds, keepStoredRoles, stored]);
 
   // I1 / I2 / I4: apply the default once, after the role list has settled, solved
   // against the same list as `defaults` (so it is not "different" right after it).
@@ -303,14 +312,17 @@ export function useSessionsDefaultFilter({
     }
     if (rolesReadiness === 'loading') return;
     applied.current = true;
+    // Applied against the remembered list: the default's own roles are not judged deleted.
+    const keepRoles = !rolesReadNow && roleIdsToKeep !== null;
+    if (keepRoles) setKeepStoredRoles(true);
     if (touched.current) return;
     if (roleIdsToKeep) {
-      applyRef.current(resolveDefault(stored, roleIdsToKeep));
+      applyRef.current(resolveDefault(stored, keepRoles ? [...roleIdsToKeep, ...stored.roleIds] : roleIdsToKeep));
     } else {
       // No role list was ever read: keep the stored roles; nothing is reported as deleted.
       applyRef.current(copyCondition(stored));
     }
-  }, [stored, rolesReadiness, roleIdsToKeep]);
+  }, [stored, rolesReadiness, rolesReadNow, roleIdsToKeep]);
 
   const defaults = useMemo<SessionsFilterCondition | null>(() => {
     if (!stored) return null;
