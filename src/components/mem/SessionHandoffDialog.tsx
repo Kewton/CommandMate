@@ -186,7 +186,6 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
   const actionable = registration === undefined || handoffPageMayStart(registration, registry);
   /** The same, read now (after an await): never the render's value. */
   const registered = useCallback((): boolean => registration === undefined || handoffPageMayStart(registration), [registration]);
-  const [notice, setNotice] = useState<Notice>(null);
   /**
    * Issue #4345 1c 再指示 2 (K1): an operation pressed now — the token the gate reads (this dialog's
    * registration, fixed at the press). Its record capability lets the records of what it sent leave
@@ -229,13 +228,29 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * this instance's state does not outlive that.
    */
   const [localFor, setLocalFor] = useState<HandoffOpeningToken | null>(token);
+  /**
+   * Issue #4638 R4 TC7: the notice an opening is first seen with by this instance. An opening drawn
+   * again (already made before this instance saw it: the `/send`'s expiry unmounted the dialog and
+   * the recovery draws it again) whose request's text may have arrived shows `sendUnknown` — read
+   * from the one fact, the opening's `textOutcomeUnknown` (the store), not from a second mark. An
+   * opening made by this instance (`created` not `done` yet) and a dialog that stays drawn keep the
+   * notice its own sends set (unchanged).
+   */
+  const noticeOnSight = (of: HandoffOpening | null): Notice =>
+    of !== null && of.created === 'done' && of.textOutcomeUnknown && !of.textSending && of.view?.request.state === 'awaiting_agent'
+      ? { tone: 'alert', text: t('mem.handoff.sendUnknown') }
+      : null;
+  const [notice, setNotice] = useState<Notice>(() => noticeOnSight(opening));
   /** Issue #4632: the unknown send's confirmation row is asked for (a press on "send again"). */
   const [confirmResend, setConfirmResend] = useState(false);
   if (token !== null && token !== localFor) {
     setLocalFor(token);
+    const seen = noticeOnSight(opening);
     if (localFor !== null) {
-      setNotice(null);
+      setNotice(seen);
       setConfirmResend(false);
+    } else if (seen !== null) {
+      setNotice(seen);
     }
   }
   /**

@@ -73,6 +73,8 @@ let failedRecords: number;
 let detailQueued: boolean;
 let detailQueue: Array<(status: number) => void>;
 let request: HandoffRequestView;
+/** The request's read answered by a 401 (the expiry from another call than `/send`). */
+let readExpired: boolean;
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const view = (): HandoffReadResponse => ({ ok: true, request: { ...request }, proposals: [], direct: [] });
@@ -104,6 +106,7 @@ beforeEach(() => {
   failedRecords = 0;
   detailQueued = false;
   detailQueue = [];
+  readExpired = false;
   request = {
     id: 'r1', worktreeId: A, instanceId: 'claude', cliToolId: 'claude', branch: 'feat/x', detached: false,
     state: 'awaiting_agent', sendState: 'unsent', endForced: false, endToken: null, outcome: null, outcomeReason: null,
@@ -131,7 +134,7 @@ beforeEach(() => {
       request = { ...request, sendState: 'sent' };
       return json(200, view());
     }
-    if (rest.startsWith('/mem/handoff/requests/r1')) return json(200, view());
+    if (rest.startsWith('/mem/handoff/requests/r1')) return readExpired && method === 'GET' ? json(401, { error: 'unauthorized' }) : json(200, view());
     if (rest.startsWith('/current-output')) return json(200, { isRunning: false });
     if (rest.startsWith('/messages')) return json(200, []);
     if (rest.startsWith('/auto-yes')) return json(200, { instances: {} });
@@ -267,5 +270,37 @@ describe('[#4638 R4 TC7] (positive controls) no redraw: as now', () => {
     expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(false);
     expect(screen.queryByTestId('handoff-notice')).toBeNull();
     expect(screen.queryByTestId('handoff-resend-text')).toBeNull();
+  });
+});
+
+describe('[#4638 R4 TC7] the redrawn notice is read from the opening\'s mark only, and goes as now', () => {
+  it('an opening without the mark (an S1 2xx), expired by another call and drawn again: no notice', async () => {
+    sendAnswer = 's1';
+    await openEnd();
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(false);
+    const token = handoffStoreSnapshot().opening?.token;
+    readExpired = true;
+    press('handoff-reload');
+    await waitFor(() => expect(handoffRegistrySnapshot().authExpired).toBe(true));
+    expect(dialog()).toBeNull();
+    readExpired = false;
+    await recover();
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(handoffStoreSnapshot().opening?.token).toBe(token);
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(false);
+    expect(screen.queryByTestId('handoff-notice')).toBeNull();
+  });
+
+  it('the redirect to /login, drawn again, then a confirmed send answered S1: the mark and the notice go', async () => {
+    await expiredThenRedrawn('login-redirect');
+    expect(screen.getByTestId('handoff-notice').textContent).toContain(UNKNOWN);
+    sendAnswer = 's1';
+    press('handoff-resend-text');
+    press('handoff-resend-unknown-yes');
+    await waitFor(() => expect(sentRecords).toBe(1));
+    await settle();
+    expect(sends).toBe(2);
+    expect(handoffStoreSnapshot().opening?.textOutcomeUnknown).toBe(false);
+    expect(screen.queryByTestId('handoff-notice')).toBeNull();
   });
 });
