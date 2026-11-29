@@ -182,6 +182,7 @@ interface SendParams {
   cliToolId: string;
   instanceId?: string;
   onAttempt?: (attempt: { state: string; reason: string }) => void;
+  inputBoundary?: { beforeInput: (at: Date, kind: 'input_start' | 'dispatch') => void };
 }
 
 type SendResult = Record<string, unknown>;
@@ -639,6 +640,11 @@ describe('[#4673 I2 E4] T-R13b: the second request reaches no pin, no ask or rel
   it('settled: nothing of the flow runs for the second; one ask row, the relay bound to the first message', async () => {
     setAskVersionProbeForTest(ASK_PROBE);
     const body = { ...bodyWithAskAndRelay(), operationKey: newKey() };
+    // The sender records the bound relay's input boundary, as the real one does before the first key.
+    sendUserMessage.mockImplementationOnce(async (_db: unknown, p: SendParams) => {
+      p.inputBoundary?.beforeInput(new Date(), 'input_start');
+      return typed(p);
+    });
     const first = await post(body);
     expect(first.status).toBe(201);
     clearSteps();

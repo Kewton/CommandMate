@@ -531,7 +531,7 @@ for (const viewport of [
     test('the request’s text goes through the send route with brief: skip; every write has the screen mark', async ({ context, page }) => {
       const server = await stubServer(context);
       await openHandoff(page, server);
-      expect(server.sends).toEqual([{ content: HANDOFF_TEXT, cliToolId: 'claude', instanceId: 'claude', brief: 'skip' }]);
+      expect(server.sends).toEqual([{ content: HANDOFF_TEXT, cliToolId: 'claude', instanceId: 'claude', brief: 'skip', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
       expect(server.writes.map((write) => [write.path, write.mark])).toEqual([
         ['', 'screen'],
         [`/${RID}/sent`, 'screen'],

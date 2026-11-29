@@ -248,6 +248,19 @@ sequenceDiagram
    - If not found, executes UC-2 (lazy startup flow, described below).
 3. Sends the message to Claude CLI with `tmux send-keys -t cw_{worktreeId} "<message>" C-m`.
 4. API responds immediately with 202 (Accepted). The UI displays the user's message plus a "Sending..." bubble.
+5. The send operation key (Issue #4673): the screen's three entries (the composer's `worktreeApi.sendMessage`,
+   the New task dialog's `sendNewTask`, the hand-off's `handoffApi.sendText`) put one optional body field
+   `operationKey` (`/^[A-Za-z0-9_-]{16,128}$/`, `src/types/send-operation-key.ts`) on each call, so a copy the
+   browser's network layer resends with the same body is not typed again. The route takes the key by
+   `(worktreeId, operationKey)` right after the body is validated and its destination resolved, with no
+   `await` in between (`src/lib/session/send-operation-keys.ts`). A second request is answered: once the first
+   settled, with the first one's answer plus `replayed: true` (a 2xx as 200); while it is in flight, by waiting
+   for it and answering the same way (up to `getSendTimeoutMs()`; past it, 409 `code: SEND_OPERATION_IN_PROGRESS`,
+   `sendOutcome: unknown`); with another body or destination, 409 `code: SEND_OPERATION_KEY_CONFLICT`,
+   `sendOutcome: not_sent` (nothing typed). A first answer that typed nothing (`not_sent`) frees the key for the
+   next request. A malformed key is 400. A request with no key (the CLI, the relay notice, Timer) is answered as
+   before. The keys are kept in the process's memory only (10 minutes after they settled, 1000 at most) and
+   **a server restart forgets them** (a known limit).
 
 ### 5.3 Stop Hook Processing Flow (Claude → API → Logs/DB)
 

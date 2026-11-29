@@ -27,6 +27,7 @@ import {
 import { reportServerReachability } from '@/hooks/useConnectivity';
 import { discardBody, hasWatchableBody, withBodyDeadline } from '@/lib/api-client-body-deadline';
 import { classifySendAnswer } from '@/lib/send-outcome/classify-send-answer';
+import { newSendOperationKey, type SendOperationKey } from '@/types/send-operation-key';
 
 /**
  * Repository summary from API
@@ -800,11 +801,23 @@ export const worktreeApi = {
   async sendMessage(
     id: string,
     content: string,
-    options?: { cliToolId?: CLIToolType; instanceId?: string; imagePath?: string } & SendBriefChoice,
+    options?: {
+      cliToolId?: CLIToolType;
+      instanceId?: string;
+      imagePath?: string;
+      /** Issue #4673: this send's key; omitted, a new one is made for this call. */
+      operationKey?: SendOperationKey;
+    } & SendBriefChoice,
     // Issue #4345 1c: the response's observer (the hand-off page's gateway), before the body is read.
     request?: ApiResponseObserver
   ): Promise<ChatMessage & { brief?: SendBriefReport }> {
-    const body: { content: string; cliToolId?: string; instanceId?: string; imagePath?: string } & SendBriefChoice = { content };
+    const body: {
+      content: string;
+      cliToolId?: string;
+      instanceId?: string;
+      imagePath?: string;
+      operationKey?: SendOperationKey;
+    } & SendBriefChoice = { content };
     if (options?.cliToolId) {
       body.cliToolId = options.cliToolId;
     }
@@ -820,6 +833,11 @@ export const worktreeApi = {
     if (options?.brief) body.brief = options.brief;
     if (options?.briefDetail) body.briefDetail = options.briefDetail;
     if (options?.briefBoundary) body.briefBoundary = options.briefBoundary;
+    // Issue #4673: one key per call (one press): a resend by the browser's network layer carries
+    // the same body and so the same key, and the server types it once. A resend after the
+    // "did it arrive?" check calls this again: a new key. POST is never retried here, so one call
+    // is one request.
+    body.operationKey = options?.operationKey ?? newSendOperationKey();
     const created = await fetchApi<ChatMessage & { brief?: SendBriefReport }>(`/api/worktrees/${id}/send`, {
       method: 'POST',
       body: JSON.stringify(body),
