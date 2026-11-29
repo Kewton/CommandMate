@@ -30,6 +30,7 @@ import { DEFAULT_AUTO_YES_ANSWER_MODE, type AutoYesAnswerMode } from '@/types/au
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { NewTaskTarget } from './recent-targets';
 import { classifySendAnswer } from '@/lib/send-outcome/classify-send-answer';
+import { newSendOperationKey, type SendOperationKey } from '@/types/send-operation-key';
 import {
   readSendTargetChangedBody,
   type SendTargetChangedReason,
@@ -251,6 +252,8 @@ export interface SendNewTaskInput {
    * and the dialog's list may predate another tab arming it.
    */
   autoYesAnswerMode?: AutoYesAnswerMode;
+  /** Issue #4673: the `/send`'s key; omitted, a new one is made for this call (not the Auto-Yes POST's). */
+  operationKey?: SendOperationKey;
 }
 
 type Request = (url: string, options?: ApiRequestOptions) => Promise<Response>;
@@ -357,6 +360,9 @@ export async function sendNewTask(
   const model = input.model?.trim() || undefined;
   // With no session the server launches the agent inside this request (Issue #3194).
   const sendTimeoutMs = getSendTimeoutMs();
+  // Issue #4673: one key per call (one press, or the confirmed resend): the same request resent by
+  // the browser carries it, and the server types it once.
+  const operationKey = input.operationKey ?? newSendOperationKey();
   try {
     return withArmed(
       await withinDeadline(async () => {
@@ -368,6 +374,7 @@ export async function sendNewTask(
             cliToolId,
             instanceId: target.instanceId,
             ...(model ? { model } : {}),
+            operationKey,
           }),
           timeoutMs: sendTimeoutMs,
         });

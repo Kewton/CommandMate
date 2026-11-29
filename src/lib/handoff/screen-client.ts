@@ -39,6 +39,7 @@ import {
   type HandoffPageRequestKind,
 } from '@/lib/handoff/page-registration';
 import { classifySendAnswer } from '@/lib/send-outcome/classify-send-answer';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import type {
   HandoffCreateResponse,
@@ -265,7 +266,14 @@ export const handoffApi = {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text, cliToolId: target.cliToolId, instanceId: target.instanceId, brief: 'skip' }),
+        // Issue #4673: one key per call — the first send and a confirmed resend are two calls.
+        body: JSON.stringify({
+          content: text,
+          cliToolId: target.cliToolId,
+          instanceId: target.instanceId,
+          brief: 'skip',
+          operationKey: newSendOperationKey(),
+        }),
       },
       owner,
       'operation',

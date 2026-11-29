@@ -242,7 +242,7 @@ describe('[#3511] New task on the worktree screen', () => {
     fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
 
     await waitFor(() => expect(nav.push).toHaveBeenCalledWith(`/worktrees/${WORKTREE_ID}?instance=codex`));
-    expect(sendBodies).toEqual([{ content: 'Fix the flaky test', cliToolId: 'codex', instanceId: 'codex' }]);
+    expect(sendBodies).toEqual([{ content: 'Fix the flaky test', cliToolId: 'codex', instanceId: 'codex', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
     await waitFor(() => expect(screen.queryByTestId('new-task-dialog')).toBeNull());
     // The pushed URL selects the sent instance (a fresh request token).
     await waitFor(() =>

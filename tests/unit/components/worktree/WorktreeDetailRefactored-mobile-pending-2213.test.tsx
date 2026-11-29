@@ -297,7 +297,7 @@ describe('[#2213] mobile screen: composer send → pending row on the chat surfa
     // opening a path of its own.
     expect(sendCalls).toHaveLength(1);
     expect(sendCalls[0].url).toBe(`/api/worktrees/${WORKTREE_ID}/send`);
-    expect(sendCalls[0].body).toEqual({ content: 'deploy please', cliToolId: 'claude' });
+    expect(sendCalls[0].body).toEqual({ content: 'deploy please', cliToolId: 'claude', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
 
     await act(async () => {
       resolveSend?.();

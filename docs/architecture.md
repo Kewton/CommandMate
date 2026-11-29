@@ -379,6 +379,17 @@ sequenceDiagram
 1. ルート（HTTP 層）: 本文検証・サイズ上限・`imagePath` 検証・(tool, instance) 解決
    （`resolve-session-target`）・CLI ツールの可用性確認・セッション起動。
    ダイアログ待機中は **409 ＋ `code: PROMPT_WAITING`** で断る。
+1. 送信の操作の鍵（Issue #4673）: 画面の 3 つの入口（入力欄の `worktreeApi.sendMessage`・新しいタスクの
+   `sendNewTask`・引き継ぎの `handoffApi.sendText`）は、呼び出しごとに本文の任意の欄 `operationKey`
+   （`/^[A-Za-z0-9_-]{16,128}$/`、`src/types/send-operation-key.ts`）を 1 つ付ける。ブラウザの網の層が
+   同じ本文で送り直した 2 本目は打たれない。ルートは本文の検証と宛先の解決の直後に、`await` を挟まず
+   `(worktreeId, operationKey)` で鍵を取る（`src/lib/session/send-operation-keys.ts`）。2 本目の答えは:
+   1 回目が済んでいれば 1 回目の答えに `replayed: true`（2xx は 200）、処理中なら 1 回目を待って同じ形
+   （上限は `getSendTimeoutMs()`。超えたら 409 `code: SEND_OPERATION_IN_PROGRESS`・`sendOutcome: unknown`）、
+   本文・宛先が違えば 409 `code: SEND_OPERATION_KEY_CONFLICT`・`sendOutcome: not_sent`（打たない）。
+   1 回目が打っていない答え（`not_sent`）で終われば、その後の同じ鍵は新しい 1 回目になる。形の違う鍵は 400。
+   鍵の無い要求（CLI・relay の通知・Timer）は今までどおり。覚えはプロセスのメモリだけ（済みから 10 分・
+   1000 件）で、**サーバーを再起動すると消える**（既知の制限）。
 1. `sendUserMessage()`（`src/lib/session/send-user-message.ts`）が
    前回応答の確定 → 重複ガード → `ICLITool.sendMessage()` → `chat_messages` への
    user 行 INSERT → `broadcastMessage('message')` → `startPolling()` を順に行う。

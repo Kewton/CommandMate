@@ -239,7 +239,7 @@ describe('[#3511] NewTaskDialog — sending', () => {
       {
         url: '/api/worktrees/wt-a-main/send',
         method: 'POST',
-        body: { content: 'Review the diff', cliToolId: 'codex', instanceId: 'codex-2' },
+        body: { content: 'Review the diff', cliToolId: 'codex', instanceId: 'codex-2', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) },
       },
     ]);
     expect(screen.queryByTestId('new-task-dialog')).toBeNull();
@@ -306,7 +306,7 @@ describe('[#3511] NewTaskDialog — sending', () => {
     fireEvent.click(screen.getByTestId('new-task-send'));
 
     await waitFor(() => expect(sendCalls()).toHaveLength(1));
-    expect(sendCalls()[0].body).toEqual({ content: 'go', cliToolId: 'claude', instanceId: 'claude', model: 'sonnet' });
+    expect(sendCalls()[0].body).toEqual({ content: 'go', cliToolId: 'claude', instanceId: 'claude', model: 'sonnet', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   const failures: Array<[string, Answer, string, string | null]> = [

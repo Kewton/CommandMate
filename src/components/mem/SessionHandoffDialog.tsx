@@ -157,6 +157,28 @@ const NO_CHOICES: Readonly<Record<string, HandoffChoice>> = {};
 type Notice = { tone: 'status' | 'alert'; text: string } | null;
 
 /**
+ * Issue #4638 R4 TC7: the notice an opening is seen with by an instance that did not make it or send
+ * for it — a new mount of an opening already made (the `/send`'s expiry unmounted the dialog and the
+ * recovery draws it again, or a route away and back), and the end of a send another instance issued.
+ * A request whose text may have arrived shows `sendUnknown` — read from the one fact, the opening's
+ * `textOutcomeUnknown` (the store), not from a second mark; none while a send is in flight or once
+ * the request no longer waits for the agent. An opening made by the drawn instance and a dialog that
+ * stays drawn keep the notice its own sends set (unchanged).
+ *
+ * Named differences (R4b, review s14 7・8), the mark's fact on a new mount: after the offline stop
+ * that followed a confirmation (TC12: the live dialog says `sendFailed`, the mark stays) a remount
+ * says `sendUnknown`; an opening picked up with 409 `request_open` whose request carries the mark
+ * shows no notice in the instance that made the opening (as before), and `sendUnknown` on a remount.
+ * `created === 'done'` is kept although implied by `view` (a view is only set with or after
+ * `done`; review s14 9): it names that only an opening already made is read.
+ */
+function noticeOnSight(of: HandoffOpening | null, t: (key: string) => string): Notice {
+  return of !== null && of.created === 'done' && of.textOutcomeUnknown && !of.textSending && of.view?.request.state === 'awaiting_agent'
+    ? { tone: 'alert', text: t('mem.handoff.sendUnknown') }
+    : null;
+}
+
+/**
  * The rule for closing lives in `@/lib/handoff/close-rule` (pr2d): every path that makes this
  * dialog go away — the person's, the cancel's answer, the plain stop's end, the page's switch
  * of worktree and its other "end" — asks it. Re-exported for the screens that read it here.
@@ -186,7 +208,6 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
   const actionable = registration === undefined || handoffPageMayStart(registration, registry);
   /** The same, read now (after an await): never the render's value. */
   const registered = useCallback((): boolean => registration === undefined || handoffPageMayStart(registration), [registration]);
-  const [notice, setNotice] = useState<Notice>(null);
   /**
    * Issue #4345 1c 再指示 2 (K1): an operation pressed now — the token the gate reads (this dialog's
    * registration, fixed at the press). Its record capability lets the records of what it sent leave
@@ -229,8 +250,14 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * this instance's state does not outlive that.
    */
   const [localFor, setLocalFor] = useState<HandoffOpeningToken | null>(token);
+  const [notice, setNotice] = useState<Notice>(() => noticeOnSight(opening, t));
   /** Issue #4632: the unknown send's confirmation row is asked for (a press on "send again"). */
   const [confirmResend, setConfirmResend] = useState(false);
+  // Issue #4638 R4b (review s14 4, M8・M9): a token newly shown by a drawn instance is always an
+  // opening begun while this instance is drawn (`created: 'no'`: `beginHandoffOpening` makes every
+  // opening fresh, and the store's commit draws it at once), so its notice on sight is none — the
+  // block keeps its form before the fix. An opening already made is only first seen by a new mount
+  // (the `useState` above).
   if (token !== null && token !== localFor) {
     setLocalFor(token);
     if (localFor !== null) {
@@ -238,6 +265,32 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
       setConfirmResend(false);
     }
   }
+  /**
+   * Issue #4638 R4b (review s14 1, M3): the token of the opening this instance's own `sendText` last
+   * sent for, and the send in flight this instance saw (whose it was). A send this instance did not
+   * issue (made by an instance unmounted since: the `/send`'s expiry unmounted it before its record
+   * landed, and the recovery drew this one while `textSending` was still true) writes its notice on
+   * the unmounted instance; once it ends here (`textSending` true → false) the notice is read again
+   * from the opening's mark by the same rule as on sight. This instance's own send keeps writing its
+   * notice itself (`sendText`: the offline stop's `sendFailed`, TC12, is never overwritten).
+   */
+  const ownSendRef = useRef<HandoffOpeningToken | null>(null);
+  const sendSeenRef = useRef<{ token: HandoffOpeningToken; own: boolean } | null>(null);
+  useEffect(() => {
+    if (token === null) {
+      sendSeenRef.current = null;
+      return;
+    }
+    if (textSending) {
+      if (sendSeenRef.current?.token !== token) sendSeenRef.current = { token, own: ownSendRef.current === token };
+      return;
+    }
+    const seenSend = sendSeenRef.current;
+    sendSeenRef.current = null;
+    if (seenSend === null || seenSend.token !== token || seenSend.own) return;
+    const seen = noticeOnSight(opening, t);
+    if (seen !== null) setNotice(seen);
+  }, [opening, t, textSending, token]);
   /**
    * The worktree the dialog was opened for (pr2d). The page keeps the dialog over a switch of
    * worktree while it holds something; on another worktree's page it is "foreign": its request
@@ -308,6 +361,8 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
   const sendText = useCallback(
     async (of: HandoffOpening, requestIdToSend: string, body: string, confirmed = false) => {
       if (!handoffTextSendable(of.token)) return;
+      // Issue #4638 R4b: this instance's own send (its notice is written below, not read again on its end).
+      ownSendRef.current = of.token;
       // Issue #4345 1b 再指示 1: held by the opening until the send is recorded (a remount meanwhile
       // offers no "send again" and `handoffTextSendable` refuses a second send).
       patchHandoffOpening(of.token, { textSending: true });
