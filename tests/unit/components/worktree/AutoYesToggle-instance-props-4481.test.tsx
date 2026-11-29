@@ -5,9 +5,16 @@
  * re-created, so the refusal and in-flight mark it keeps per target (#4481)
  * survive a switch and come back.
  *
+ * r1 (T9): every render recorded after a switch carries the new instance (not
+ * only the last one), the mount counter has its positive control, and the
+ * phone composer and the Sessions tile also hand the toggle the Auto-Yes states
+ * of all their instances (`instanceAutoYes`), so a change of an instance the
+ * toggle does not show still reaches the refusal it owns.
+ *
  * `AutoYesToggle` is replaced by a recorder of its props and of its mounts; the
  * composer (`MessageInput`) by a stand-in that draws the slot it is handed.
- * Harness copied from `WorktreeDetailRefactored-auto-yes-answer-mode-3863.test.tsx`.
+ * Harness copied from `WorktreeDetailRefactored-auto-yes-answer-mode-3863.test.tsx`
+ * (the tile's part from `session-tile-auto-yes-tool-policy-4456.test.tsx`).
  *
  * @vitest-environment jsdom
  */
@@ -111,13 +118,19 @@ interface Recorded {
   worktreeId?: string;
   instanceId?: string;
   cliToolName?: string;
+  instanceAutoYes?: unknown;
 }
 const recorder = vi.hoisted(() => ({ props: [] as Recorded[], mounts: 0 }));
 vi.mock('@/components/worktree/AutoYesToggle', async () => {
   const ReactMod = await import('react');
   return {
     AutoYesToggle: (p: Recorded) => {
-      recorder.props.push({ worktreeId: p.worktreeId, instanceId: p.instanceId, cliToolName: p.cliToolName });
+      recorder.props.push({
+        worktreeId: p.worktreeId,
+        instanceId: p.instanceId,
+        cliToolName: p.cliToolName,
+        instanceAutoYes: p.instanceAutoYes,
+      });
       ReactMod.useEffect(() => {
         recorder.mounts += 1;
       }, []);
@@ -135,6 +148,11 @@ vi.mock('@/hooks/useTerminalPanePolling', () => ({
   UNCLASSIFIED_CONFIRMATION_COUNT: 2,
   UNCLASSIFIED_CONFIRMATION_DELAY_MS: 500,
 }));
+vi.mock('next/link', () => ({
+  default: ({ children, href, ...props }: { children: React.ReactNode; href: string; [key: string]: unknown }) =>
+    React.createElement('a', { href, ...props }, children),
+}));
+
 vi.mock('@/hooks/useSplitMessages', () => ({
   useSplitMessages: useSplitMessagesMock,
   SPLIT_MESSAGES_POLL_INTERVAL_MS: 5000,
@@ -142,8 +160,12 @@ vi.mock('@/hooks/useSplitMessages', () => ({
 
 import { WorktreeDetailRefactored } from '@/components/worktree/WorktreeDetailRefactored';
 import { TerminalSplitPaneContent } from '@/components/worktree/TerminalSplitPaneContent';
+import { SessionTile } from '@/components/sessions/SessionTile';
+import { AutoYesToggle as RecordedToggle } from '@/components/worktree/AutoYesToggle';
+import type { Worktree } from '@/types/models';
 
 const WORKTREE_ID = 'wt-4481';
+const EXPIRES = Date.now() + 3_600_000;
 const INSTANCES: AgentInstance[] = [
   { id: 'claude', cliTool: 'claude', alias: 'Claude One', order: 0 },
   { id: 'claude-b', cliTool: 'claude', alias: 'Claude Two', order: 1 },
@@ -187,7 +209,7 @@ function installFetch(): void {
           jsonResponse({
             instances: {
               claude: { enabled: false, expiresAt: null },
-              'claude-b': { enabled: false, expiresAt: null },
+              'claude-b': { enabled: true, expiresAt: EXPIRES },
             },
           }),
         );
@@ -259,7 +281,29 @@ async function settle(): Promise<void> {
   });
 }
 
-const lastProps = (): Recorded => recorder.props[recorder.props.length - 1];
+const lastProps = (): Recorded => {
+  const p = recorder.props[recorder.props.length - 1];
+  return { worktreeId: p.worktreeId, instanceId: p.instanceId, cliToolName: p.cliToolName };
+};
+/** T9: every render recorded since `from` (not only the last) names `instanceId`. */
+function expectAllSince(from: number, instanceId: string): void {
+  const since = recorder.props.slice(from);
+  expect(since.length).toBeGreaterThan(0);
+  expect(since.map((p) => p.instanceId)).toEqual(since.map(() => instanceId));
+}
+
+describe('[#4481] the mount counter of the recorder (T9 positive control)', () => {
+  it('counts a re-creation (another key) as a second mount, and a re-render as none', () => {
+    const el = (key: string) => (
+      <RecordedToggle key={key} enabled={false} expiresAt={null} onToggle={() => Promise.resolve()} instanceId={key} />
+    );
+    const { rerender } = render(el('one'));
+    rerender(el('one'));
+    expect(recorder.mounts).toBe(1);
+    rerender(el('two'));
+    expect(recorder.mounts).toBe(2);
+  });
+});
 
 describe('[#4481] the PC split hands its instance to AutoYesToggle, in place', () => {
   function split(cliToolId: CLIToolType, instanceId?: string): React.ReactElement {
@@ -283,12 +327,15 @@ describe('[#4481] the PC split hands its instance to AutoYesToggle, in place', (
     await settle();
     expect(lastProps()).toEqual({ worktreeId: WORKTREE_ID, instanceId: 'claude', cliToolName: 'claude' });
 
+    let from = recorder.props.length;
     rerender(split('claude', 'claude-b'));
     await settle();
     expect(lastProps()).toEqual({ worktreeId: WORKTREE_ID, instanceId: 'claude-b', cliToolName: 'claude' });
+    expectAllSince(from, 'claude-b');
+    from = recorder.props.length;
     rerender(split('claude', 'claude'));
     await settle();
-    expect(lastProps().instanceId).toBe('claude');
+    expectAllSince(from, 'claude');
     expect(recorder.mounts).toBe(1);
   });
 
@@ -311,13 +358,64 @@ describe('[#4481] the phone composer hands the active instance to AutoYesToggle,
     expect(lastProps()).toEqual({ worktreeId: WORKTREE_ID, instanceId: 'claude', cliToolName: 'claude' });
     const mountsBefore = recorder.mounts;
 
+    let from = recorder.props.length;
     fireEvent.click(screen.getByRole('button', { name: /Claude Two/ }));
     await settle();
     expect(lastProps()).toEqual({ worktreeId: WORKTREE_ID, instanceId: 'claude-b', cliToolName: 'claude' });
+    expectAllSince(from, 'claude-b');
 
+    from = recorder.props.length;
     fireEvent.click(screen.getByRole('button', { name: /Claude One/ }));
     await settle();
-    expect(lastProps().instanceId).toBe('claude');
+    expectAllSince(from, 'claude');
     expect(recorder.mounts).toBe(mountsBefore);
+  });
+
+  it('hands the Auto-Yes states of all the worktree\'s instances, also the one not shown (r1)', async () => {
+    render(<WorktreeDetailRefactored worktreeId={WORKTREE_ID} />);
+    await settle();
+    await screen.findByTestId('auto-yes-toggle-recorder');
+    expect(lastProps().instanceId).toBe('claude');
+    expect(recorder.props[recorder.props.length - 1].instanceAutoYes).toEqual({
+      claude: { cliToolId: 'claude', enabled: false, expiresAt: null },
+      'claude-b': { cliToolId: 'claude', enabled: true, expiresAt: EXPIRES },
+    });
+  });
+});
+
+describe('[#4481] the Sessions tile hands its instance and the states of all its instances to AutoYesToggle', () => {
+  const ONLINE = { offline: false, reachable: true };
+  const TILE_EXPIRES = Date.now() + 7_200_000;
+  function tileWorktree(): Worktree {
+    return {
+      id: 'wt-tile',
+      name: 'feature/tile',
+      branch: 'feature/4481',
+      path: '/path/to/wt',
+      repositoryPath: '/path/to/repo',
+      repositoryName: 'MyRepo',
+      agentInstances: [
+        { id: 'antigravity', cliTool: 'antigravity', alias: '', order: 0 },
+        { id: 'antigravity-2', cliTool: 'antigravity', alias: '', order: 1 },
+      ],
+      autoYesByInstance: { 'antigravity-2': { enabled: true, expiresAt: TILE_EXPIRES } },
+    } as unknown as Worktree;
+  }
+
+  it('follows the tile\'s instance switch in every render, in place, and hands instanceAutoYes (r1)', async () => {
+    render(<SessionTile worktree={tileWorktree()} enabled connectivity={ONLINE} />);
+    await settle();
+    await screen.findByTestId('auto-yes-toggle-recorder');
+    expect(lastProps()).toEqual({ worktreeId: 'wt-tile', instanceId: 'antigravity', cliToolName: 'antigravity' });
+    const mountsBefore = recorder.mounts;
+    const from = recorder.props.length;
+    fireEvent.change(screen.getByTestId('session-tile-instance-wt-tile'), { target: { value: 'antigravity-2' } });
+    await settle();
+    expectAllSince(from, 'antigravity-2');
+    expect(recorder.mounts).toBe(mountsBefore);
+    expect(recorder.props[recorder.props.length - 1].instanceAutoYes).toEqual({
+      antigravity: { cliToolId: 'antigravity', enabled: false, expiresAt: null },
+      'antigravity-2': { cliToolId: 'antigravity', enabled: true, expiresAt: TILE_EXPIRES },
+    });
   });
 });
