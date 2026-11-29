@@ -434,7 +434,7 @@ describe('AutoYesToggle (#4481): the shown target owns its refusal and in-flight
       expect(d.pendingCount()).toBe(0);
     }
     // A failure that is not a refusal is logged, never shown.
-    const logged = (errorSpy.current?.mock.calls ?? []).filter((c) => String(c[0]).includes('[AutoYesToggle]'));
+    const logged = (errorSpy.current?.mock.calls ?? []).filter((c: unknown[]) => String(c[0]).includes('[AutoYesToggle]'));
     expect(logged).toHaveLength(r.answer === 'otherError' ? 1 : 0);
   });
 
