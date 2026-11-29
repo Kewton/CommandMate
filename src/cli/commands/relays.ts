@@ -84,6 +84,21 @@ export interface RelayEndpointArg {
    * `POST /api/relays` judges rule 0 by for an ad-hoc instance. An older server ignores it.
    */
   cliToolId?: string;
+  /**
+   * Issue #4492: set by {@link resolveRelayEndpoint} on `--reply-to self` only — this
+   * end IS the session running the command, so it may be reported as `openedBy`.
+   * This CLI's own marker: never sent (every body names an endpoint field by field).
+   */
+  isSelf?: true;
+}
+
+/**
+ * The `--reply-to` values that mean "the session running this command" — the ones
+ * whose `from` this CLI resolved for itself, and so the only ones marked
+ * {@link RelayEndpointArg.isSelf} (Issue #4492).
+ */
+export function isSelfSelector(spec: string): boolean {
+  return SELF_SELECTORS.has(spec.trim().toLowerCase());
 }
 
 /** The text `--reply-to` is documented with, shared by `send` and `ask`. */
@@ -110,14 +125,16 @@ export async function resolveRelayEndpoint(
   client: ApiClient,
   spec: string
 ): Promise<RelayEndpointArg> {
-  if (SELF_SELECTORS.has(spec.trim().toLowerCase())) {
+  if (isSelfSelector(spec)) {
     const identity = await resolveSessionIdentity(client);
     if (!identity) {
       console.error(NOT_IN_SESSION_MESSAGE);
       console.error('  --reply-to self needs an identity; name the session explicitly instead.');
       process.exit(ExitCode.CONFIG_ERROR);
     }
-    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId };
+    // Issue #4492: the session this command IS, marked as such — the one case where
+    // the relay's `from` is the command's own opener and may be reported as `openedBy`.
+    return { worktreeId: identity.worktreeId, instanceId: identity.instanceId, isSelf: true };
   }
 
   const at = spec.indexOf('@');
@@ -212,6 +229,38 @@ export const LEGACY_RELAY_NOTICE =
   + 'the reply is taken from the first turn that ends after the relay was opened.';
 
 /**
+ * Issue #4492 PR1: who is opening the relay, for the server's observation log —
+ * derived from what this command ALREADY resolved, never read afresh.
+ *
+ * Why the field exists: the server computes an observation of "is the opener
+ * answering a relayed request?", and its only source for that is the history of
+ * the session the request NAMES as `from`. With `--reply-to <worktree>@<instance>`
+ * a command can open a relay in another session's name, and then the server is
+ * reading the wrong history. `openedBy` lets its log say so (design §4.3, L6).
+ *
+ * ## Where the value comes from
+ *
+ * Only `--reply-to self` names the session this command is running in, and that
+ * case has already resolved it ({@link resolveRelayEndpoint}): the marker it puts
+ * on `from` ({@link RelayEndpointArg.isSelf}) is the only thing read here. No
+ * environment is consulted, no `whoami` is run, no request is made (review a
+ * P2-4 / P2-5): a relay creation must not gain I/O, and a value read a second way
+ * is a second authority over "who am I".
+ *
+ * Everything else is left out: an explicit `--reply-to <worktree>@<instance>` is
+ * some other session's name by construction, and turning it into `openedBy` would
+ * assert a fact the command does not have. The body is then byte for byte what it
+ * was, and an older server sees no change.
+ *
+ * Best effort by contract (I-CLI): the field decides nothing, so its absence is
+ * never an error.
+ */
+function openedByOf(from: RelayEndpointArg): { worktreeId: string; instanceId: string } | undefined {
+  if (from.isSelf !== true) return undefined;
+  return { worktreeId: from.worktreeId, instanceId: from.instanceId };
+}
+
+/**
  * Open a relay, printing the server's own refusal and exiting 2 on one.
  *
  * Exit 2 and not a bespoke code: every refusal is a decision the operator can
@@ -234,11 +283,18 @@ export async function registerRelay(
   input: RegisterRelayInput
 ): Promise<RegisteredRelay> {
   try {
+    // Issue #4492 PR1: who is opening it, for the server's observation log; absent
+    // when this command did not resolve the opener itself, and then the body is
+    // byte for byte what it was.
+    const openedBy = openedByOf(input.from);
     const response = await client.post<RelayCreateResponse>('/api/relays', {
-      from: input.from,
+      // Named field by field rather than spreading `from`: `isSelf` on it is this
+      // command's own marker, not an endpoint field (Issue #4492).
+      from: { worktreeId: input.from.worktreeId, instanceId: input.from.instanceId },
       to: input.to,
       allowRelayChain: input.allowRelayChain === true,
       bind: true,
+      ...(openedBy ? { openedBy } : {}),
     });
     const bound = (response.bindMode ?? response.relay.bindMode) === 'bound';
     if (!bound) console.error(LEGACY_RELAY_NOTICE);
