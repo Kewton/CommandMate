@@ -1143,6 +1143,19 @@ describe('T7 today’s drift (Sprint 12/13 fixture)', () => {
     expect(m6?.detail).toContain('milestoned');
   });
 
+  it('M6 (the original lone `milestoned <current>` shape): again one move into current (review P2-1)', async () => {
+    const w = t7World();
+    w.roadmapComments = ['2026-11-27T15:30:00Z'];
+    // The shape this file used before #4642 PR-1b: one `milestoned` into the current
+    // Sprint with no `demilestoned` before it. It is a move from no Milestone and is
+    // reported again (the pair shapes above stay as the real #4604 timeline).
+    w.timeline = { 4604: [{ event: 'milestoned', created_at: '2026-11-27T15:34:00Z', milestone: 'Sprint 13' }] };
+    const r = await runCli(w, ['check', '--json']);
+    const m6 = (r.json.rows as Array<Triple & { detail: string }>).find((x) => x.kind === 'M6-unrecorded-move' && x.issue === 4604);
+    expect(m6).toBeDefined();
+    expect(m6?.detail).toContain('milestoned Sprint 13');
+  });
+
   it('M6: a move before #4461’s last comment is not reported; a comment after it makes it M6', async () => {
     const before = await runCli(t7World(), ['check', '--json']);
     expect((before.json.rows as Triple[]).some((x) => x.kind === 'M6-unrecorded-move')).toBe(false);
@@ -1419,10 +1432,14 @@ const MOVE_CELLS: MoveCell[] = [
     events: [{ event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 13' }],
   },
   {
-    // A lone `milestoned` has no source Sprint, so it is not a move between Milestones.
+    // A lone `milestoned current` is the most common unrecorded scope change: the Issue
+    // was created (or picked up) right into the current Sprint. The Issue is in current's
+    // list, so its timeline is read and the move is reported (review P2-1, K12 Q1 keeps
+    // only current→none as the known limitation).
     direction: 'none-to-current',
     final: 'Sprint 13',
-    expected: 0,
+    expected: 1,
+    facing: 'milestoned Sprint 13',
     events: [{ event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 13' }],
   },
   {
@@ -1498,6 +1515,22 @@ describe('T10 M6: only the moves that touch the current Sprint are reported (#46
     expect(m6[0].detail).toContain(MOVED_AT);
     expect(r.code).toBe(62);
   });
+
+  it('same created_at: a demilestoned returned after its milestoned is read demilestoned-first (review P3-1)', async () => {
+    const w = m6World(moveCellOf('current-to-prev'), AFTER_RECORD);
+    // Both events of one move carry the same time; the API may return them in either
+    // order. Left as is, the lone `milestoned Sprint 12` would be read as a move into a
+    // previous Sprint (neither end is current) and the pair would be lost.
+    w.timeline = { 700: [
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 12' },
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 13' },
+    ] };
+    const r = await runCli(w, ['check', '--json']);
+    const m6 = m6Rows(r.json.rows);
+    expect(m6).toHaveLength(1);
+    expect(m6[0].issue).toBe(700);
+    expect(m6[0].detail).toContain('demilestoned Sprint 13');
+  });
 });
 
 describe('T10b summary 先送り: a current→later Sprint move (#4642 PR-1b, F2)', () => {
@@ -1515,19 +1548,46 @@ describe('T10b summary 先送り: a current→later Sprint move (#4642 PR-1b, F2
     const before = await runCli(m6World(moveCellOf('current-to-later'), BEFORE_RECORD), ['summary', '--json']);
     expect(before.json.summary.deferred).toEqual([]);
   });
+
+  it('an Issue moved current→later→current is not 先送り (it is in current now) (review P3-2)', async () => {
+    const root = repoWith(DEFAULT_YAML);
+    const returnedAt = '2026-11-27T16:00:00Z';
+    const w = world(root, {
+      milestones: ['Sprint 11', 'Sprint 12', 'Sprint 13', 'Sprint 14', 'Sprint 15'].map((title) => ({
+        title,
+        state: 'open' as const,
+        open: title === 'Sprint 13' ? 1 : 0,
+      })),
+      issues: [{ number: 700, state: 'OPEN', title: 'back', milestone: 'Sprint 13' }],
+      timeline: { 700: [
+        { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 13' },
+        { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 14' },
+        { event: 'demilestoned', created_at: returnedAt, milestone: 'Sprint 14' },
+        { event: 'milestoned', created_at: returnedAt, milestone: 'Sprint 13' },
+      ] },
+      roadmapComments: [AFTER_RECORD],
+    });
+    const r = await runCli(w, ['summary', '--json']);
+    // The current→later move is still an unrecorded move (M6), but the Issue is back in
+    // current, so it is not something sent to a later Sprint.
+    expect(r.json.summary.deferred).toEqual([]);
+  });
 });
 
-describe('T10c the known limitation: moves from/to no Milestone are not reported (#4642 PR-1b, K12 Q1)', () => {
+describe('T10c moves that touch no Milestone: out is the known limitation, in is reported (#4642 PR-1b, review P2-1)', () => {
   it('current→none: the Issue is in no list, so its timeline is not even read', async () => {
     const r = await runCli(m6World(moveCellOf('current-to-none'), AFTER_RECORD), ['check', '--json']);
     expect(m6Rows(r.json.rows)).toEqual([]);
     expect(r.calls.some((c) => c.args.join(' ').includes('/issues/700/timeline'))).toBe(false);
   });
 
-  it('none→current: a lone milestoned current has no source Sprint', async () => {
+  it('none→current: a lone milestoned current is one move into current', async () => {
     const r = await runCli(m6World(moveCellOf('none-to-current'), AFTER_RECORD), ['check', '--json']);
-    expect(m6Rows(r.json.rows)).toEqual([]);
-    // The timeline is read (the Issue is in the current Sprint), but it is not a move pair.
+    const m6 = m6Rows(r.json.rows);
+    expect(m6).toHaveLength(1);
+    expect(m6[0].issue).toBe(700);
+    expect(m6[0].detail).toContain('milestoned Sprint 13');
+    // The timeline is read (the Issue is in the current Sprint), which is why it is seen.
     expect(r.calls.some((c) => c.args.join(' ').includes('/issues/700/timeline'))).toBe(true);
   });
 });
