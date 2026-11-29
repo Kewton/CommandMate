@@ -134,7 +134,7 @@ import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
 import { useToast } from '@/components/common/Toast';
 import { useAttachmentNotReturnedNotice } from '@/hooks/useOptimisticPaneMessages';
 import { usePendingConnectivity } from '@/hooks/usePendingConnectivity';
-import { readTileAutoYes, useSessionTileAutoYes } from '@/hooks/useSessionTileAutoYes';
+import { readTileAutoYes, tileAutoYesSource, useSessionTileAutoYes } from '@/hooks/useSessionTileAutoYes';
 import {
   SESSION_TILE_HISTORY_PANE_STORAGE_KEYS,
   useHistoryPaneState,
@@ -771,9 +771,11 @@ function SessionTileCard({
   // API, another tab) drops its refusal. Read as the hook reads the row.
   const instanceAutoYes = useMemo(() => {
     const out: Record<string, AutoYesInstanceState> = {};
+    // Issue #4481 (iii): a list read brings a new map (a copied row keeps it).
+    const readToken = tileAutoYesSource(worktree);
     for (const inst of instances) {
       const s = readTileAutoYes(worktree, inst.id);
-      out[inst.id] = { cliToolId: inst.cliTool, enabled: s.enabled, expiresAt: s.enabled ? s.expiresAt : null };
+      out[inst.id] = { cliToolId: inst.cliTool, enabled: s.enabled, expiresAt: s.enabled ? s.expiresAt : null, readToken };
     }
     return out;
   }, [instances, worktree]);

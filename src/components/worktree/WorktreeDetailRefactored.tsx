@@ -434,7 +434,14 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
     for (const inst of agentInstances) {
       const s = autoYesStateMap.get(inst.id);
       const on = s?.enabled === true;
-      out[inst.id] = { cliToolId: inst.cliTool, enabled: on, expiresAt: on ? s?.expiresAt ?? null : null };
+      out[inst.id] = {
+        cliToolId: inst.cliTool,
+        enabled: on,
+        expiresAt: on ? s?.expiresAt ?? null : null,
+        // Issue #4481 (iii): the map's entry is replaced on each read of this
+        // instance (the shown one's poll, the 12 s whole read, a toggle's answer).
+        ...(s ? { readToken: s } : {}),
+      };
     }
     return out;
   }, [agentInstances, autoYesStateMap]);

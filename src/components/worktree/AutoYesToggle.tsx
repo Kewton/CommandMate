@@ -23,8 +23,11 @@
  *   refusal again, and a request held for one target does not hold another's switch.
  *   The parent may hand the Auto-Yes states of all the instances of the worktree
  *   (`instanceAutoYes`), so a change of an instance not shown (CLI, API, another
- *   tab) also drops that instance's refusal; without it a change the toggle never
- *   sees is noticed only when the instance is shown again in another state.
+ *   tab) also drops that instance's refusal. Coming back to a target, its refusal
+ *   is shown again only when the parent read that target's state after the
+ *   refusal (its entry's `readToken` moved); otherwise — and always without
+ *   `instanceAutoYes` — it is dropped (human answer (iii): when it is not known
+ *   whether the refusal still stands, drop it).
  */
 
 'use client';
@@ -123,6 +126,12 @@ export interface AutoYesToggleProps {
  */
 export interface AutoYesInstanceState {
   cliToolId: string;
+  /**
+   * Issue #4481 (iii): an object the parent replaces each time it reads this
+   * instance's state (the same object = not read since). Optional: omitted, no
+   * read is ever known and a refusal is dropped on coming back.
+   */
+  readToken?: object;
   enabled: boolean;
   expiresAt: number | null;
 }
@@ -139,6 +148,17 @@ interface TargetRow {
   generation: number;
   toggling: boolean;
   refusal: ToolPolicyRefusalView | null;
+  /** Issue #4481 (iii): the last `readToken` known for the target, and the one known when its refusal arrived. */
+  lastToken: object | undefined;
+  refusalToken: object | undefined;
+}
+
+/** What one render knows of a target: its ON/OFF, and its entry's read token when it has an entry. */
+interface KnownState {
+  key: string;
+  enabled: boolean;
+  hasEntry: boolean;
+  token: object | undefined;
 }
 
 const EMPTY_TARGETS: ReadonlyMap<string, TargetRow> = new Map();
@@ -147,34 +167,49 @@ const targetKeyOf = (worktreeId: string | undefined, instanceId: string | undefi
   JSON.stringify([worktreeId ?? '', instanceId ?? '', cliTool ?? '']);
 
 /**
- * `prev` with each `[key, enabled]` known: a new row, or — when the ON/OFF
- * differs from the one known — the next generation without its refusal.
- * `prev` itself when nothing changes.
+ * `prev` with each known state: a new row; or — when the ON/OFF differs from
+ * the one known — the next generation without its refusal; or the new read
+ * token. `prev` itself when nothing changes.
  */
 function withKnownStates(
   prev: ReadonlyMap<string, TargetRow>,
-  known: ReadonlyArray<readonly [string, boolean]>,
+  known: readonly KnownState[],
 ): ReadonlyMap<string, TargetRow> {
   let next: Map<string, TargetRow> | null = null;
-  for (const [key, knownEnabled] of known) {
-    const r = (next ?? prev).get(key);
-    if (r !== undefined && r.knownEnabled === knownEnabled) continue;
+  for (const k of known) {
+    const r = (next ?? prev).get(k.key);
+    const lastToken = k.hasEntry ? k.token : r?.lastToken;
+    if (r !== undefined && r.knownEnabled === k.enabled && r.lastToken === lastToken) continue;
     next ??= new Map(prev);
     next.set(
-      key,
+      k.key,
       r === undefined
-        ? { knownEnabled, generation: 0, toggling: false, refusal: null }
-        : { ...r, knownEnabled, generation: r.generation + 1, refusal: null },
+        ? { knownEnabled: k.enabled, generation: 0, toggling: false, refusal: null, lastToken, refusalToken: undefined }
+        : r.knownEnabled !== k.enabled
+          ? { ...r, knownEnabled: k.enabled, generation: r.generation + 1, refusal: null, lastToken }
+          : { ...r, lastToken },
     );
   }
   return next ?? prev;
+}
+
+/**
+ * Issue #4481 (iii): `prev` with the refusal of `key` dropped unless the parent
+ * read that target since the refusal (no token known counts as not read).
+ */
+function withoutUnconfirmedRefusal(prev: ReadonlyMap<string, TargetRow>, key: string): ReadonlyMap<string, TargetRow> {
+  const r = prev.get(key);
+  if (r === undefined || r.refusal === null || r.lastToken !== r.refusalToken) return prev;
+  const next = new Map(prev);
+  next.set(key, { ...r, refusal: null });
+  return next;
 }
 
 /** `prev` with the row of `key` patched; a row never shown is left alone. */
 function patchRow(
   prev: ReadonlyMap<string, TargetRow>,
   key: string,
-  patch: Partial<Pick<TargetRow, 'toggling' | 'refusal'>>,
+  patch: Partial<Pick<TargetRow, 'toggling' | 'refusal' | 'refusalToken'>>,
 ): ReadonlyMap<string, TargetRow> {
   const r = prev.get(key);
   if (r === undefined) return prev;
@@ -268,16 +303,36 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   // `instanceAutoYes` (an expiry already past reads as OFF there too).
   // Adjusted during render (not in an effect) so no frame shows a refusal of a
   // state since left.
-  const known: Array<readonly [string, boolean]> = [[targetKey, displayEnabled]];
+  // The shown target's ON/OFF is `displayEnabled`, never its own entry (r2: the
+  // entry may lag, e.g. a tile's row behind its hook's override); the entry
+  // still brings its read token.
+  const own = instanceAutoYes
+    ? Object.entries(instanceAutoYes).find(([id, s]) => targetKeyOf(worktreeId, id, s.cliToolId) === targetKey)?.[1]
+    : undefined;
+  const known: KnownState[] = [{ key: targetKey, enabled: displayEnabled, hasEntry: own !== undefined, token: own?.readToken }];
   if (instanceAutoYes) {
     for (const [id, s] of Object.entries(instanceAutoYes)) {
       const key = targetKeyOf(worktreeId, id, s.cliToolId);
       if (key === targetKey) continue;
-      known.push([key, s.enabled && !(s.expiresAt !== null && s.expiresAt - now <= 0)]);
+      known.push({
+        key,
+        enabled: s.enabled && !(s.expiresAt !== null && s.expiresAt - now <= 0),
+        hasEntry: true,
+        token: s.readToken,
+      });
     }
   }
-  const reconciled = withKnownStates(targets, known);
-  if (reconciled !== targets) setTargets((prev) => withKnownStates(prev, known));
+  // Issue #4481 (iii): on coming back to a target (a target other than the one
+  // shown in the last render), its refusal stays only if the parent read it since.
+  const [lastShownKey, setLastShownKey] = useState<string | null>(null);
+  const cameBack = lastShownKey !== null && lastShownKey !== targetKey;
+  if (lastShownKey !== targetKey) setLastShownKey(targetKey);
+  const reconcile = (prev: ReadonlyMap<string, TargetRow>): ReadonlyMap<string, TargetRow> => {
+    const r = withKnownStates(prev, known);
+    return cameBack ? withoutUnconfirmedRefusal(r, targetKey) : r;
+  };
+  const reconciled = reconcile(targets);
+  if (reconciled !== targets) setTargets(reconcile);
   const shownRow = reconciled.get(targetKey);
   const toggling = shownRow?.toggling ?? false;
   const refusal = shownRow?.refusal ?? null;
@@ -314,7 +369,11 @@ export const AutoYesToggle = memo(function AutoYesToggle({
         // Only a tool-policy refusal is shown; any other rejection is logged, not shown.
         if (err instanceof ToolPolicyRefusalError) {
           const view = err.view;
-          setTargets((prev) => (prev.get(key)?.generation === startedIn ? patchRow(prev, key, { refusal: view }) : prev));
+          setTargets((prev) => {
+            const r = prev.get(key);
+            // (iii): the refusal remembers the read it was given after.
+            return r?.generation === startedIn ? patchRow(prev, key, { refusal: view, refusalToken: r.lastToken }) : prev;
+          });
         } else console.error('[AutoYesToggle] Error toggling auto-yes:', err);
       })
       .finally(() => setTargets((prev) => patchRow(prev, key, { toggling: false })));
