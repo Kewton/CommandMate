@@ -46,7 +46,7 @@ import { WorktreeDetailDesktop } from '@/components/worktree/WorktreeDetailDeskt
 import { UPLOADABLE_EXTENSIONS } from '@/config/uploadable-extensions';
 import { Modal } from '@/components/ui/Modal';
 import type { SessionKillTarget } from '@/types/terminal-split-pane';
-import { AutoYesToggle } from '@/components/worktree/AutoYesToggle';
+import { AutoYesToggle, type AutoYesInstanceState } from '@/components/worktree/AutoYesToggle';
 import { AgentModeControl } from '@/components/worktree/AgentModeControl';
 import { BranchMismatchAlert } from '@/components/worktree/BranchMismatchAlert';
 import { getCliToolDisplayName, getInstanceLabel, getActiveInstanceLabel, type CLIToolType } from '@/lib/cli-tools/types';
@@ -426,6 +426,25 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
     worktreeStatus,
     handoffOwner,
   } = useWorktreeDetailController({ worktreeId });
+
+  // Issue #4481: the Auto-Yes state of every instance, for the phone toggle — a
+  // change of an instance not shown (CLI, API, another tab) drops its refusal.
+  const instanceAutoYes = useMemo(() => {
+    const out: Record<string, AutoYesInstanceState> = {};
+    for (const inst of agentInstances) {
+      const s = autoYesStateMap.get(inst.id);
+      const on = s?.enabled === true;
+      out[inst.id] = {
+        cliToolId: inst.cliTool,
+        enabled: on,
+        expiresAt: on ? s?.expiresAt ?? null : null,
+        // Issue #4481 (iii): the map's entry is replaced on each read of this
+        // instance (the shown one's poll, the 12 s whole read, a toggle's answer).
+        ...(s ? { readToken: s } : {}),
+      };
+    }
+    return out;
+  }, [agentInstances, autoYesStateMap]);
 
   // Issue #3511: New task opened on this screen starts on this worktree and
   // the agent selected here. Both layouts, one report: `activeInstanceId` is
@@ -1286,6 +1305,7 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
                       // Issue #4456: a refusal belongs to the active instance.
                       worktreeId={worktreeId}
                       instanceId={activeInstanceId}
+                      instanceAutoYes={instanceAutoYes}
                     />
                   }
                   // Issue #3999: no send into the active instance's plan review.
