@@ -427,3 +427,136 @@ describe('[#4442] the table checks catch a broken table', () => {
     expect(checkNotFlat(TABLE_A.rows.map(() => referenceA(NEUTRAL_A)))).toEqual(['every row observes the same']);
   });
 });
+
+// ============================================================================
+// (b) #4443: the deleted-role notice and the default once the roles cannot be read
+// ============================================================================
+
+type RolesState = { readiness: SessionsRolesReadiness; ids: readonly string[] | null };
+const L: RolesState = { readiness: 'loading', ids: null };
+const ready = (...ids: string[]): RolesState => ({ readiness: 'ready', ids });
+const unavailable = (ids: readonly string[] | null): RolesState => ({ readiness: 'unavailable', ids });
+
+/** The role states the page passes, in order (the page starts on `loading`). */
+const ROLE_SEQUENCES = {
+  'loading>ready[A]': [L, ready('A')],
+  'loading>ready[A]>ready[A,B]': [L, ready('A'), ready('A', 'B')],
+  // #4443: the list now shows B, but the instance roles could not be read.
+  'loading>ready[A]>unavailable[A,B]': [L, ready('A'), unavailable(['A', 'B'])],
+  'loading>ready[A,B]>unavailable(null)': [L, ready('A', 'B'), unavailable(null)],
+  'loading>unavailable(null)': [L, unavailable(null)],
+  'loading>ready[A]>loading[A,B]': [L, ready('A'), { readiness: 'loading', ids: ['A', 'B'] }],
+} as const satisfies Record<string, readonly RolesState[]>;
+
+const AXES_B = {
+  roles: Object.keys(ROLE_SEQUENCES) as Array<keyof typeof ROLE_SEQUENCES>,
+  /** The role the user picks last (the page's condition is `branch x` + this role). */
+  pick: ['A', 'B', 'C'] as const satisfies readonly string[],
+  /** The saved default: none, or `branch x` + role B. */
+  stored: ['none', 'x+B'] as const satisfies readonly string[],
+} as const;
+type RowB = RowOf<typeof AXES_B>;
+const EXCLUSIONS_B: readonly Exclusion<RowB>[] = [];
+const TABLE_B = buildTable(AXES_B, EXCLUSIONS_B);
+
+const storedOf = (r: RowB): SessionsFilterCondition | null =>
+  r.stored === 'none' ? null : cond({ branchPattern: 'x', roleIds: ['B'] });
+const pickedOf = (r: RowB): SessionsFilterCondition => cond({ branchPattern: 'x', roleIds: [r.pick] });
+
+/**
+ * T2: the reference, from I2 (extended by #4443) / I5 / I6 / I8 only.
+ * - Only a list read now (`ready`) says a role does not exist. While roles cannot be
+ *   read, a role on the list the page still shows, or on the last list that was read,
+ *   is not deleted; nothing is reported as deleted.
+ * - The notice is the current condition's ids (and the default's while the page shows
+ *   it) missing from the list read now.
+ */
+function referenceB(r: RowB) {
+  const seq: readonly RolesState[] = ROLE_SEQUENCES[r.roles];
+  const last = seq[seq.length - 1];
+  const lastRead = [...seq].reverse().find((s) => s.readiness === 'ready')?.ids ?? null;
+  const readNow = last.readiness === 'ready' ? last.ids : null;
+  const notDeleted = readNow ?? (lastRead ? [...lastRead, ...(last.ids ?? [])] : null);
+  const s = storedOf(r);
+  let defaults: SessionsFilterCondition | null = s;
+  if (s && notDeleted) {
+    const kept = s.roleIds.filter((id) => notDeleted.includes(id));
+    const nothingLeft = kept.length === 0 && s.branchPattern.trim() === '' && !s.includeNoRole && !s.includeAmbiguous;
+    defaults = { ...s, roleIds: kept.length < s.roleIds.length && nothingLeft ? [...s.roleIds] : kept };
+  }
+  const current = pickedOf(r);
+  const base = defaults ?? EMPTY;
+  const differs =
+    current.branchPattern !== base.branchPattern ||
+    current.includeNoRole !== base.includeNoRole ||
+    current.includeAmbiguous !== base.includeAmbiguous ||
+    [...current.roleIds].sort().join() !== [...new Set(base.roleIds)].sort().join();
+  const notice = new Set<string>();
+  if (readNow) {
+    for (const id of current.roleIds) if (!readNow.includes(id)) notice.add(id);
+    if (s && !differs) for (const id of s.roleIds) if (!readNow.includes(id)) notice.add(id);
+  }
+  return { dropped: [...notice].sort(), defaults: defaults && { ...defaults, roleIds: [...defaults.roleIds].sort() }, differs };
+}
+type ObservationB = ReturnType<typeof referenceB>;
+
+const NEUTRAL_B: RowB = { roles: 'loading>ready[A]', pick: 'A', stored: 'none' };
+
+async function playB(r: RowB): Promise<{ observed: ObservationB; hasDefault: boolean; applied: number }> {
+  const seq: readonly RolesState[] = ROLE_SEQUENCES[r.roles];
+  const toProps = (s: RolesState): Props => ({ rolesReadiness: s.readiness, existingRoleIds: s.ids });
+  const { result, rerender, applied } = setup(toProps(seq[0]));
+  const s = storedOf(r);
+  await act(async () => getCalls[0].resolve(s ? configured(s) : notConfigured()));
+  for (const state of seq.slice(1)) await act(async () => rerender(toProps(state)));
+  act(() => result.current.userSets(pickedOf(r)));
+  const df = result.current.df;
+  return {
+    hasDefault: df.hasDefault,
+    applied: applied.length,
+    observed: {
+      dropped: [...df.droppedRoleIds].sort(),
+      defaults: df.defaults && { ...df.defaults, roleIds: [...df.defaults.roleIds].sort() },
+      differs: df.differs,
+    },
+  };
+}
+
+describe('[#4443] the table of the notice once roles cannot be read (T1)', () => {
+  it('has one row per point of the product, with unique names', () => {
+    expect(TABLE_B.rows).toHaveLength(productSize(AXES_B) - 0);
+    expect(TABLE_B.rows).toHaveLength(36);
+    expect(new Set(TABLE_B.named.map((n) => n.name)).size).toBe(TABLE_B.rows.length);
+  });
+
+  it('T3: every axis value changes the reference answer', () => {
+    expect(checkAxesMatter(AXES_B, TABLE_B.rows, NEUTRAL_B, referenceB, {})).toEqual([]);
+  });
+
+  it('T5: the reference answers are not the same in every row', () => {
+    expect(checkNotFlat(TABLE_B.rows.map(referenceB))).toEqual([]);
+  });
+});
+
+describe('[#4443] a role is not reported deleted from a list that was not read now (I2)', () => {
+  const observed: ObservationB[] = [];
+
+  for (const { name, row } of TABLE_B.named) {
+    it(name, async () => {
+      const { observed: o, hasDefault, applied } = await playB(row);
+      observed.push(o);
+      // T4: the one GET was answered and taken: a default is known exactly when one was saved,
+      // and it was applied once (when the roles settled) — or not at all when none was saved (N0).
+      expect(getCalls).toHaveLength(1);
+      expect(hasDefault).toBe(row.stored !== 'none');
+      expect(applied).toBe(row.stored === 'none' ? 0 : 1);
+      if (row.stored === 'none') expect(o.defaults).toBeNull();
+      expect(o).toEqual(referenceB(row));
+    });
+  }
+
+  it('T5: the observations differ between rows (the table is not blind)', () => {
+    expect(observed).toHaveLength(TABLE_B.rows.length);
+    expect(checkNotFlat(observed)).toEqual([]);
+  });
+});
