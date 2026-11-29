@@ -241,7 +241,18 @@ const saveSucceeds = (r: RowA, i: number): boolean => (i === r.saves - 1 ? r.res
  * GET. Every write of ours was sent before the read, so by K8-I2 the page shows what the
  * server holds once all of them are handled — no write comes after the read in these rows.
  */
-function referenceA(r: RowA) {
+interface ObservationA {
+  defaults: string | null;
+  hasDefault: boolean;
+  differs: boolean;
+  firstApplied: string | null;
+  applyCount: number;
+  saved: boolean;
+  puts: number;
+  gets: number;
+}
+
+function referenceA(r: RowA): ObservationA {
   type Step = { kind: 'own'; value: string; ok: boolean } | { kind: 'other' } | { kind: 'read' };
   const own: Step[] = saveValues(r).map((value, i) => ({ kind: 'own', value, ok: saveSucceeds(r, i) }));
   const other: Step[] = r.get === 'E' ? [{ kind: 'other' }] : [];
@@ -264,7 +275,6 @@ function referenceA(r: RowA) {
     gets: 2,
   };
 }
-type ObservationA = ReturnType<typeof referenceA>;
 
 const NEUTRAL_A: RowA = { saves: 0, result: 'ok', leave: 'after-answer', order: 'put-first', get: 'server' };
 const SAME_A: Partial<Record<keyof typeof AXES_A, string>> = {
@@ -324,10 +334,10 @@ async function playA(r: RowA): Promise<{ observed: ObservationA; getValue: strin
   return {
     getValue,
     observed: {
-      defaults: df.defaults?.branchPattern ?? (null as unknown as string),
+      defaults: df.defaults?.branchPattern ?? null,
       hasDefault: df.hasDefault,
       differs: df.differs,
-      firstApplied: second.applied[0]?.branchPattern ?? (null as unknown as string),
+      firstApplied: second.applied[0]?.branchPattern ?? null,
       applyCount: second.applied.length,
       saved: df.saved,
       puts: putCalls.length,
