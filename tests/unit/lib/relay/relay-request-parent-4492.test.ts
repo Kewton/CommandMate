@@ -40,6 +40,8 @@ const inject = vi.hoisted(() => ({
   thrown: { row: 0, range: 0, binding: 0 } as Record<string, number>,
   /** Every caller's `resolveSessionTarget` throws — the judgment's own included (warn order). */
   resolveEverywhere: false,
+  /** `countOpenRelaysBetween` throws (the warn-order row pins where it is read). */
+  countOpenThrows: false,
   listReturnsEmpty: false,
   requestParentLogThrows: false,
   /**
@@ -129,6 +131,10 @@ vi.mock('@/lib/db/relay-db', async (importOriginal) => {
         throw new Error('binding read injected');
       }
       return actual.getRelayBinding(...args);
+    },
+    countOpenRelaysBetween: (...args: Parameters<typeof actual.countOpenRelaysBetween>) => {
+      if (inject.countOpenThrows) throw new Error('open relay count injected');
+      return actual.countOpenRelaysBetween(...args);
     },
     getRelayById: (...args: Parameters<typeof actual.getRelayById>) => {
       if (gate.hit('relayById')) throw new Error('relay read injected');
@@ -406,6 +412,7 @@ function clearInjections(): void {
   inject.rangeReadThrows = false;
   inject.bindingThrows = false;
   inject.resolveEverywhere = false;
+  inject.countOpenThrows = false;
   for (const key of Object.keys(inject.thrown)) inject.thrown[key] = 0;
   inject.listReturnsEmpty = false;
   inject.requestParentLogThrows = false;
@@ -612,6 +619,8 @@ describe('findRequestParent: the parent on the receiving side (#4492 §2.1)', ()
     inject.rowReadThrows = true;
     const found = findRequestParent(db, B);
 
+    // T4 (o-r2 §3): the injected read was made and threw.
+    expect(inject.thrown.row).toBeGreaterThanOrEqual(1);
     expect(found.parentHops).toBeNull();
     // Issue #4492 (review a P3-6): a token, not the exception's message — the
     // message of a database error quotes the statement and its values.
@@ -1263,7 +1272,8 @@ interface RefCandidate {
   relay: string;
   state: 'answering' | 'broken' | 'indeterminate';
   reason: string | null;
-  /** The ledger's columns the log carries per candidate (o-r1 §1-2). */
+  /** The ledger's columns the log carries per candidate (o-r1 §1-2, o-r2 §2): its state as it is. */
+  relayState: string;
   sendState: string | null;
   bindMode: string;
   hops: number;
@@ -1322,7 +1332,16 @@ function reference(world: World, injected: InjectPoint | null = null): RefAnswer
   // One synthetic row stands for "nothing could be read" (§2.4: results = [indeterminate('error')]).
   const setupError = (where: string): RefAnswer => ({
     results: [
-      { relay: '', state: 'indeterminate', reason: 'error', sendState: null, bindMode: 'unknown', hops: 0, requestRowId: null },
+      {
+        relay: '',
+        relayState: 'unknown',
+        state: 'indeterminate',
+        reason: 'error',
+        sendState: null,
+        bindMode: 'unknown',
+        hops: 0,
+        requestRowId: null,
+      },
     ],
     parentHops: null,
     parent: null,
@@ -1350,7 +1369,13 @@ function reference(world: World, injected: InjectPoint | null = null): RefAnswer
   const answering: Array<{ relay: WorldRelay; rowid: number }> = [];
   let error: string | null = null;
   for (const relay of candidates) {
-    const base = { relay: relay.key, sendState: relay.sendState, bindMode: relay.bindMode, hops: relay.hops };
+    const base = {
+      relay: relay.key,
+      relayState: relay.state,
+      sendState: relay.sendState,
+      bindMode: relay.bindMode,
+      hops: relay.hops,
+    };
     // The FIRST failing candidate names the error (o-r1 §1-5): later ones do not overwrite it.
     const failed = (requestRowId: number | null): void => {
       error ??= `Error@candidate:${relay.key}`;
@@ -1646,6 +1671,7 @@ function productAnswer(found: ReturnType<typeof findRequestParent>, world: World
   return {
     results: found.results.map((candidate) => ({
       relay: key(candidate.relayId) ?? '',
+      relayState: candidate.relayState,
       state: candidate.state,
       reason: candidate.reason,
       sendState: candidate.sendState,
@@ -1770,9 +1796,8 @@ const CANDIDATE_TABLE: TableSpec<{
         + 'bind mode is the only thing it differs in',
     },
   ],
-  sameAsNeutral: [
-    { axis: 'relayState', value: 'prompt', why: 'pending and prompt are both open; design §2.1 reads them alike' },
-  ],
+  // No `sameAsNeutral` for `prompt` any more (o-r2 §2): each candidate carries its
+  // ledger state, so pending and prompt are told apart on every open row.
 };
 
 function candidateWorld(row: TableRow<typeof CANDIDATE_TABLE.axes>): World {
@@ -2278,6 +2303,20 @@ describe('the cap, the first error and the order of the existing warnings (#4492
     expect(product.error).toBe('Error@candidate:R');
   });
 
+  it('the open relays are counted before the ends\' tools are read: a count that throws leaves no tool warning (o-r2 §4)', () => {
+    // develop reads the parent, then the open relays, then the tools. A count that
+    // throws ends the judgment there: the parent lookup has warned, no tool has.
+    boundRelay(A, B, { inputMessageId: requestRow() });
+    inject.resolveEverywhere = true;
+    inject.countOpenThrows = true;
+
+    expect(() => openRelay(db, { from: B, to: C, now: NOW + 1_000 })).toThrow('open relay count injected');
+
+    expect(logs.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.action)).toEqual([
+      'relay-session-resolve-failed',
+    ]);
+  });
+
   it('the existing warnings come in develop\'s order: parent lookup, then the ends\' tools (o-r1 §2-1)', () => {
     // Every resolve throws — the judgment's own as well — so each existing reader warns.
     boundRelay(A, B, { inputMessageId: requestRow() });
@@ -2294,6 +2333,28 @@ describe('the cap, the first error and the order of the existing warnings (#4492
       'relay-endpoint-tool-unreadable',
     ]);
     expect(requestParentLog().error).toBe('Error@resolve');
+  });
+});
+
+describe('the line carries the candidates as the lookup answered them (#4492, o-r2 §1)', () => {
+  it('D1: `results` on the line is findRequestParent\'s, field for field, and the reference\'s', () => {
+    const request = requestRow();
+    boundRelay(A, B, { hops: 1, inputMessageId: request });
+    // A second, unsettled candidate, so more than one shape is on the line.
+    boundRelay(D, B, { hops: 2, sendState: 'unknown', now: NOW - 500 });
+
+    const result = openRelay(db, { from: B, to: C, now: NOW + 1_000 });
+
+    expect(result.ok).toBe(true);
+    const line = requestParentLog();
+    const found = findRequestParent(db, B);
+    expect(line.results).toEqual(found.results);
+    expect(line.candidateCount).toBe(2);
+    // And against the reference, read back as data (the B→C relay is not to B).
+    const world = worldFromDb();
+    expect(productAnswer({ ...found, results: line.results as typeof found.results }, world)).toEqual(
+      reference(world)
+    );
   });
 });
 
