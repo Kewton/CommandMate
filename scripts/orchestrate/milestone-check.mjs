@@ -886,17 +886,33 @@ function runMain(argv, deps, stdout, stderr) {
           unknown.push(`${name} (shape)`);
           continue;
         }
+        // The timeline comes back oldest first, but the two events of one move share a
+        // `created_at` and may be returned in either order; read a `demilestoned` before
+        // its `milestoned` so the pair is one move in the right direction (review P3-1).
+        // A move without a time sorts to the front, where a lone `demilestoned` (the start
+        // of a move) is harmless.
+        const ordered = events
+          .map((event, index) => ({ event, index }))
+          .sort((a, b) => {
+            const at = a.event.createdAt ?? '';
+            const bt = b.event.createdAt ?? '';
+            if (at !== bt) return at < bt ? -1 : 1;
+            const ak = a.event.event === 'demilestoned' ? 0 : 1;
+            const bk = b.event.event === 'demilestoned' ? 0 : 1;
+            return ak !== bk ? ak - bk : a.index - b.index;
+          })
+          .map(({ event }) => event);
         // Pair the milestone events into moves: a `demilestoned` followed by the next
-        // `milestoned` is one move between two Milestones. A lone `milestoned` came from
-        // no Milestone and a lone `demilestoned` went to none — neither is a move we report
-        // (the known limitation, K12 Q1).
+        // `milestoned` is one move between two Milestones. A lone `milestoned` is a move
+        // from no Milestone and a lone `demilestoned` a move to none; which of those are
+        // reported is decided against the current Sprint below.
         /** @type {Array<{ from: string | null, to: string | null,
          *   demilestoned?: { event: string, createdAt: string | null, milestone: string | null },
          *   milestoned?: { event: string, createdAt: string | null, milestone: string | null } }>} */
         const timelineMoves = [];
         /** @type {{ event: string, createdAt: string | null, milestone: string | null } | null} */
         let pending = null;
-        for (const event of events) {
+        for (const event of ordered) {
           if (event.event === 'demilestoned') {
             if (pending !== null) timelineMoves.push({ from: pending.milestone, to: null, demilestoned: pending });
             pending = event;
@@ -911,7 +927,12 @@ function runMain(argv, deps, stdout, stderr) {
         for (const move of timelineMoves) {
           // Only a move that touches the current Sprint is reported (#4642 PR-1b, F4).
           if (move.from !== current.title && move.to !== current.title) continue;
-          if (move.from === null || move.to === null) continue;
+          // A move out to no Milestone (`to === null`) is the known limitation: the Issue
+          // leaves every read list, so its timeline is never reached (K12 Q1). A move in
+          // from no Milestone (`from === null`) is reported: the Issue is in current's
+          // list, so its timeline is read, and a lone `milestoned current` is the most
+          // common scope change with no roadmap record (review P2-1).
+          if (move.to === null) continue;
           // One move, one row: the end of the move that faces the current Sprint.
           const facing = move.to === current.title ? move.milestoned : move.demilestoned;
           if (facing === undefined) continue;
@@ -958,13 +979,16 @@ function runMain(argv, deps, stdout, stderr) {
   const whereOf = (n) => (worktreePathOf.get(n) ?? (openPrOf.has(n) ? `PR #${openPrOf.get(n)}` : planKeys !== null && planKeys.has(n) ? 'plan' : '—'));
   const itemOf = (issue) => ({ issue: issue.number, title: issue.title, where: whereOf(issue.number) });
   const currentIssues = [...issueMap.values()].filter((issue) => issue.milestone === current.title).sort((a, b) => a.number - b.number);
+  // An Issue moved out to a later Sprint and back is in current now: the move out is still
+  // an M6 row, but it is not work sent away (review P3-2).
+  const inCurrentNow = new Set(currentIssues.map((issue) => issue.number));
   const groups = {
     done: currentIssues.filter((issue) => issue.state === 'CLOSED').map(itemOf),
     inProgress: currentIssues.filter((issue) => issue.state === 'OPEN' && hasWork(issue.number)).map(itemOf),
     remaining: currentIssues.filter((issue) => issue.state === 'OPEN' && !hasWork(issue.number)).map(itemOf),
     deferred: history
       ? moves
-        .filter((move) => move.from === current.title && move.to !== null && laterTitles.has(move.to))
+        .filter((move) => move.from === current.title && move.to !== null && laterTitles.has(move.to) && !inCurrentNow.has(move.issue))
         .map((move) => ({ issue: move.issue, title: issueMap.get(move.issue)?.title ?? `issue ${move.issue}`, at: move.createdAt }))
       : [],
     drift: rows.filter((r) => r.severity === 'drift'),
