@@ -80,6 +80,15 @@ export const WIRE_ROWS: WireAnswer[] = [
   json('U2', '503 SESSION_STARTING without sendOutcome', 503, { error: 'starting', code: 'SESSION_STARTING' }),
   json('U2', '503 SESSION_START_FAILED without sendOutcome', 503, { error: 'failed', code: 'SESSION_START_FAILED' }),
   json('U2', '503 SESSION_START_UNAVAILABLE without sendOutcome', 503, { error: 'unavailable', code: 'SESSION_START_UNAVAILABLE' }),
+  // Issue #4673 (design v2 §3 A2〜A4): the answers of a `/send` whose `operationKey` was seen before.
+  // Each carries its own `sendOutcome` (or is the first one's answer again), so each falls on a row
+  // above — none is a new code for `PRE_SEND_REFUSAL_CODES`. The two `not_sent` ones (A3, A4's
+  // PROMPT_WAITING) are in `K1_EXTRA_ROWS`: the typed not_sent rows of this table are pinned by status.
+  json('U1', '409 SEND_OPERATION_IN_PROGRESS sendOutcome unknown (#4673 A2)', 409, {
+    error: 'the same send is still in progress', code: 'SEND_OPERATION_IN_PROGRESS', sendOutcome: 'unknown',
+  }),
+  json('U1', '500 sendOutcome unknown, replayed (#4673 A4)', 500, { error: 'x', sendOutcome: 'unknown', replayed: true }),
+  json('U2', '500 JSON without sendOutcome, replayed (#4673 A4)', 500, { error: 'Internal Server Error', replayed: true }),
   // The auth middleware's 307 to /login, followed: the CLI reads the 200 page (S4), the screen its 401.
   { ...page('S4', '200 /login page after the auth redirect', 200, HTML_TYPE, '<html>login</html>'), redirectedToLogin: true },
 ];
@@ -186,6 +195,8 @@ export const Q1_ROWS: Q1Row[] = [
     name: 'ChatMessage, sendOutcome not one of the three', answer: wire(201, J, { ...MSG, sendOutcome: 'maybe' }),
     cli: 'unknown', cliRow: 'S4',
   },
+  // Issue #4673 (design v2 §3 A1): a settled 201 answered again — 200, the same body, `replayed: true`.
+  { name: '200 ChatMessage, replayed: true (#4673 A1)', answer: wire(200, J, { ...MSG, replayed: true }), cli: 'sent', cliRow: 'S1' },
   // ChatMessage with an `ask`
   { name: "ChatMessage + ask.sendState 'sent'", answer: wire(201, J, { ...MSG, ask: { sendState: 'sent' } }), cli: 'sent', cliRow: 'S1' },
   {
@@ -240,6 +251,15 @@ export const K1_EXTRA_ROWS: Array<{ name: string; answer: Wire }> = [
   { name: 'U2 403 AUTH_REQUIRED (code on the wrong status)', answer: jsonWire(403, { error: 'x', code: 'AUTH_REQUIRED' }) },
   { name: "N8 409 ask.sendState 'not_sent' without sendOutcome", answer: jsonWire(409, { error: 'x', ask: { sendState: 'not_sent' } }) },
   { name: "U1 500 ask.sendState 'sent' without sendOutcome", answer: jsonWire(500, { error: 'x', ask: { sendState: 'sent' } }) },
+  // Issue #4673 (design v2 §3 A3・A4): the `not_sent` answers of a `/send` whose `operationKey` was seen before.
+  {
+    name: 'N1 409 SEND_OPERATION_KEY_CONFLICT sendOutcome not_sent (#4673 A3)',
+    answer: jsonWire(409, { error: 'the key names another send', code: 'SEND_OPERATION_KEY_CONFLICT', sendOutcome: 'not_sent' }),
+  },
+  {
+    name: 'N1 409 PROMPT_WAITING sendOutcome not_sent, replayed (#4673 A4)',
+    answer: jsonWire(409, { error: 'x', code: 'PROMPT_WAITING', sendOutcome: 'not_sent', replayed: true }),
+  },
   // #4638 review b P2-1 (M14): sendOutcome not_sent that the ask disagrees with — the weaker reading (unknown) wins.
   {
     name: "U1 409 sendOutcome not_sent, ask.sendState 'sent'",
