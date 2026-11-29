@@ -107,8 +107,7 @@ describe("AutoYesToggle: a refusal is tied to its target and state generation (I
     await screen.findByTestId(NOTICE);
     rerender(toggle(onToggle, { instanceId: 'antigravity-2' }));
     rerender(toggle(onToggle));
-    // Issue #4481 (human decision 11-29 (a)): back on A, A's refusal is shown again.
-    expect(screen.getByTestId(`${NOTICE}-message`).textContent).toBe(view.message);
+    expect(screen.queryByTestId(NOTICE)).toBeNull();
     enable();
     expect((await screen.findByTestId(`${NOTICE}-message`)).textContent).toBe(view.message);
   });

@@ -20,9 +20,12 @@
  */
 
 import React from 'react';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { AgentInstance, CLIToolType } from '@/lib/cli-tools/types';
+import { installRadixJsdomPolyfills } from '@tests/helpers/radix-jsdom';
+
+beforeAll(() => installRadixJsdomPolyfills());
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({
@@ -119,7 +122,8 @@ interface Recorded {
   instanceId?: string;
   cliToolName?: string;
   enabled?: boolean;
-  instanceAutoYes?: Record<string, { cliToolId: string; enabled: boolean; expiresAt: number | null }>;
+  instanceAutoYes?: Record<string, { cliToolId: string; enabled: boolean; expiresAt: number | null; readToken?: object }>;
+  onToggle?: (p: { enabled: boolean; duration?: number }) => Promise<void>;
 }
 const recorder = vi.hoisted(() => ({ props: [] as Recorded[], mounts: 0 }));
 vi.mock('@/components/worktree/AutoYesToggle', async () => {
@@ -132,6 +136,7 @@ vi.mock('@/components/worktree/AutoYesToggle', async () => {
         cliToolName: p.cliToolName,
         enabled: p.enabled,
         instanceAutoYes: p.instanceAutoYes,
+        onToggle: p.onToggle,
       });
       ReactMod.useEffect(() => {
         recorder.mounts += 1;
@@ -190,10 +195,16 @@ function jsonResponse(body: unknown, status = 200): Response {
 function installFetch(): void {
   vi.stubGlobal(
     'fetch',
-    vi.fn((url: string) => {
+    vi.fn((url: string, init?: RequestInit) => {
       const u = String(url);
+      if (u.includes('/auto-yes') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { enabled?: boolean };
+        const on = body.enabled === true;
+        return Promise.resolve(jsonResponse({ enabled: on, expiresAt: on ? EXPIRES : null }));
+      }
       if (u.includes('/current-output')) {
-        const id = new URL(u, 'http://localhost').searchParams.get('instanceId') ?? 'claude';
+        const q = new URL(u, 'http://localhost').searchParams;
+        const id = q.get('instance') ?? q.get('instanceId') ?? 'claude';
         const st = serverStates[id] ?? { enabled: false, expiresAt: null };
         return Promise.resolve(
           jsonResponse({
@@ -377,12 +388,66 @@ describe('[#4481] the phone composer hands the active instance to AutoYesToggle,
   });
 });
 
+/** The entries without their read tokens (the values a test names). */
+function values(m: Recorded['instanceAutoYes']): Record<string, { cliToolId: string; enabled: boolean; expiresAt: number | null }> | undefined {
+  if (!m) return undefined;
+  return Object.fromEntries(
+    Object.entries(m).map(([id, e]) => [id, { cliToolId: e.cliToolId, enabled: e.enabled, expiresAt: e.expiresAt }]),
+  );
+}
+
 /**
- * r1 (after the PM's 16:0x note): the phone composer and the PC split hand the
- * toggle the states of all the worktree's instances (`instanceAutoYes`). T9: in
- * every recorded render the shown instance's entry agrees with the `enabled`
- * the toggle is given in that same render — a map one render late, or another
- * instance's state, breaks that — and a re-read of the map reaches it.
+ * T9 (r2): every render recorded since `from` carries `instanceId`, the map with
+ * `expected` values, and — for the ids in `newTokens` — a read token other than
+ * the one in `before` (a read happened); for the others, the same token.
+ */
+function expectEveryRenderSince(
+  from: number,
+  instanceId: string,
+  expected: ReturnType<typeof values>,
+  before?: Recorded['instanceAutoYes'],
+  newTokens: readonly string[] = [],
+  tokens = true,
+): void {
+  const since = recorder.props.slice(from);
+  expect(since.length).toBeGreaterThan(0);
+  for (const [i, p] of since.entries()) {
+    expect(p.instanceId, `render ${i}`).toBe(instanceId);
+    expect(values(p.instanceAutoYes), `render ${i}`).toEqual(expected);
+    for (const id of tokens ? Object.keys(expected ?? {}) : []) {
+      const token = p.instanceAutoYes?.[id]?.readToken;
+      expect(token, `render ${i} ${id}`).toBeTypeOf('object');
+      if (before) {
+        if (newTokens.includes(id)) expect(token, `render ${i} ${id} read again`).not.toBe(before[id]?.readToken);
+        else expect(token, `render ${i} ${id} not read`).toBe(before[id]?.readToken);
+      }
+    }
+  }
+}
+
+describe('[#4481] the T9 helper itself (positive control)', () => {
+  it('fails on one render left behind, on a stale value and on a token that did not move', () => {
+    const tokA = {};
+    const map = (on: boolean, t: object) => ({ claude: { cliToolId: 'claude', enabled: on, expiresAt: null, readToken: t } });
+    recorder.props = [
+      { instanceId: 'old', instanceAutoYes: map(false, tokA) },
+      { instanceId: 'new', instanceAutoYes: map(true, {}) },
+    ];
+    expect(() => expectEveryRenderSince(0, 'new', values(map(true, {})))).toThrow();
+    recorder.props = [{ instanceId: 'new', instanceAutoYes: map(false, {}) }];
+    expect(() => expectEveryRenderSince(0, 'new', values(map(true, {})))).toThrow();
+    recorder.props = [{ instanceId: 'new', instanceAutoYes: map(true, tokA) }];
+    expect(() => expectEveryRenderSince(0, 'new', values(map(true, {})), map(false, tokA), ['claude'])).toThrow();
+    expect(() => expectEveryRenderSince(0, 'new', values(map(true, {})), map(false, tokA))).not.toThrow();
+  });
+});
+
+/**
+ * r1/r2: the phone composer and the PC split hand the toggle the states of all
+ * the worktree's instances (`instanceAutoYes`), each with a read token that
+ * moves when the parent reads that instance. T9: after a switch of the shown
+ * instance and after a re-read of the map, every render carries the new
+ * instance, the new values and new tokens, and the toggle is not re-created.
  */
 describe.each([
   ['the phone composer', true],
@@ -392,47 +457,69 @@ describe.each([
     viewport.mobile = mobile;
   });
 
-  function expectConsistentSince(from: number): void {
-    const since = recorder.props.slice(from);
-    expect(since.length).toBeGreaterThan(0);
-    for (const p of since) {
-      expect(p.instanceAutoYes, `render of ${p.instanceId}`).toBeDefined();
-      expect(p.instanceAutoYes?.[p.instanceId ?? '']?.enabled, `render of ${p.instanceId}`).toBe(p.enabled ?? false);
+  async function switchTo(label: string): Promise<void> {
+    if (mobile) {
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(label) }));
+    } else {
+      fireEvent.keyDown(screen.getByTestId('cli-selector-0'), { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('menuitemradio', { name: label }));
     }
+    await settle();
   }
 
-  it('hands every instance\'s state, the one not shown included, and follows a re-read (r1)', async () => {
+  it.each([
+    ['values, instance and mount', false],
+    ['read tokens (r2)', true],
+  ] as const)('a switch and a re-read reach every render, in place: %s', async (_what, tokens) => {
     render(<WorktreeDetailRefactored worktreeId={WORKTREE_ID} />);
     await settle();
     await screen.findAllByTestId('auto-yes-toggle-recorder');
-    const shown = recorder.props.filter((p) => p.instanceId === 'claude');
-    expect(shown.length).toBeGreaterThan(0);
-    expect(shown[shown.length - 1].instanceAutoYes).toEqual({
+    const first = {
       claude: { cliToolId: 'claude', enabled: false, expiresAt: null },
       'claude-b': { cliToolId: 'claude', enabled: true, expiresAt: EXPIRES },
-    });
-    expectConsistentSince(0);
+    };
+    expect(lastProps().instanceId).toBe('claude');
+    expect(values(recorder.props.at(-1)?.instanceAutoYes)).toEqual(first);
+    const mounts = recorder.mounts;
 
-    // Another tab turns the shown instance ON and the other one OFF; the next re-read brings both.
+    // The switch: every render after it names the new instance; the values stay.
+    let from = recorder.props.length;
+    await switchTo('Claude Two');
+    expectEveryRenderSince(from, 'claude-b', first, undefined, [], tokens);
+    expect(recorder.mounts).toBe(mounts);
+
+    // The re-read: another tab turned claude ON and claude-b OFF; the 12 s read brings both.
     serverStates = { claude: { enabled: true, expiresAt: EXPIRES }, 'claude-b': { enabled: false, expiresAt: null } };
-    const from = recorder.props.length;
+    const before = recorder.props.at(-1)?.instanceAutoYes;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(AUTO_YES_CONTRACT_REFRESH_MS);
     });
+    from = recorder.props.findIndex(
+      (p, i) => i >= from && values(p.instanceAutoYes)?.claude?.enabled === true,
+    );
+    expect(from).toBeGreaterThanOrEqual(0);
     await settle();
-    expectConsistentSince(from);
-    const last = recorder.props.filter((p) => p.instanceId === 'claude').at(-1);
-    expect(last?.instanceAutoYes).toEqual({
-      claude: { cliToolId: 'claude', enabled: true, expiresAt: EXPIRES },
-      'claude-b': { cliToolId: 'claude', enabled: false, expiresAt: null },
-    });
+    expectEveryRenderSince(
+      from,
+      'claude-b',
+      {
+        claude: { cliToolId: 'claude', enabled: true, expiresAt: EXPIRES },
+        'claude-b': { cliToolId: 'claude', enabled: false, expiresAt: null },
+      },
+      before,
+      ['claude', 'claude-b'],
+      tokens,
+    );
+    // The shown instance's entry agrees with the enabled it is given (no render late).
+    for (const p of recorder.props.slice(from)) expect(p.enabled ?? false).toBe(p.instanceAutoYes?.[p.instanceId ?? '']?.enabled);
+    expect(recorder.mounts).toBe(mounts);
   });
 });
 
 describe('[#4481] the Sessions tile hands its instance and the states of all its instances to AutoYesToggle', () => {
   const ONLINE = { offline: false, reachable: true };
   const TILE_EXPIRES = Date.now() + 7_200_000;
-  function tileWorktree(): Worktree {
+  function tileWorktree(autoYesByInstance: Record<string, { enabled: boolean; expiresAt: number | null }>): Worktree {
     return {
       id: 'wt-tile',
       name: 'feature/tile',
@@ -444,24 +531,68 @@ describe('[#4481] the Sessions tile hands its instance and the states of all its
         { id: 'antigravity', cliTool: 'antigravity', alias: '', order: 0 },
         { id: 'antigravity-2', cliTool: 'antigravity', alias: '', order: 1 },
       ],
-      autoYesByInstance: { 'antigravity-2': { enabled: true, expiresAt: TILE_EXPIRES } },
+      autoYesByInstance,
     } as unknown as Worktree;
   }
+  const ROW1 = { 'antigravity-2': { enabled: true, expiresAt: TILE_EXPIRES } };
+  const VALUES1 = {
+    antigravity: { cliToolId: 'antigravity', enabled: false, expiresAt: null },
+    'antigravity-2': { cliToolId: 'antigravity', enabled: true, expiresAt: TILE_EXPIRES },
+  };
 
-  it('follows the tile\'s instance switch in every render, in place, and hands instanceAutoYes (r1)', async () => {
-    render(<SessionTile worktree={tileWorktree()} enabled connectivity={ONLINE} />);
+  it.each([
+    ['values, instance and mount', false],
+    ['read tokens (r2)', true],
+  ] as const)('a switch and a list re-read reach every render, in place: %s', async (_what, tokens) => {
+    const { rerender } = render(<SessionTile worktree={tileWorktree(ROW1)} enabled connectivity={ONLINE} />);
     await settle();
     await screen.findByTestId('auto-yes-toggle-recorder');
     expect(lastProps()).toEqual({ worktreeId: 'wt-tile', instanceId: 'antigravity', cliToolName: 'antigravity' });
-    const mountsBefore = recorder.mounts;
-    const from = recorder.props.length;
+    expect(values(recorder.props.at(-1)?.instanceAutoYes)).toEqual(VALUES1);
+    const mounts = recorder.mounts;
+
+    let from = recorder.props.length;
+    const beforeSwitch = recorder.props.at(-1)?.instanceAutoYes;
     fireEvent.change(screen.getByTestId('session-tile-instance-wt-tile'), { target: { value: 'antigravity-2' } });
     await settle();
-    expectAllSince(from, 'antigravity-2');
-    expect(recorder.mounts).toBe(mountsBefore);
-    expect(recorder.props[recorder.props.length - 1].instanceAutoYes).toEqual({
-      antigravity: { cliToolId: 'antigravity', enabled: false, expiresAt: null },
-      'antigravity-2': { cliToolId: 'antigravity', enabled: true, expiresAt: TILE_EXPIRES },
+    // A switch is not a read: same values, same tokens.
+    expectEveryRenderSince(from, 'antigravity-2', VALUES1, beforeSwitch, [], tokens);
+    expect(recorder.mounts).toBe(mounts);
+
+    // The list is read again: antigravity is ON now, antigravity-2 OFF.
+    from = recorder.props.length;
+    const beforeRead = recorder.props.at(-1)?.instanceAutoYes;
+    rerender(
+      <SessionTile worktree={tileWorktree({ antigravity: { enabled: true, expiresAt: TILE_EXPIRES } })} enabled connectivity={ONLINE} />,
+    );
+    await settle();
+    expectEveryRenderSince(
+      from,
+      'antigravity-2',
+      {
+        antigravity: { cliToolId: 'antigravity', enabled: true, expiresAt: TILE_EXPIRES },
+        'antigravity-2': { cliToolId: 'antigravity', enabled: false, expiresAt: null },
+      },
+      beforeRead,
+      ['antigravity', 'antigravity-2'],
+      tokens,
+    );
+    expect(recorder.mounts).toBe(mounts);
+  });
+
+  it('r2: right after the tile turns its instance ON, `enabled` (the hook\'s override) and the row\'s entry disagree', async () => {
+    render(<SessionTile worktree={tileWorktree({})} enabled connectivity={ONLINE} />);
+    await settle();
+    await screen.findByTestId('auto-yes-toggle-recorder');
+    const toggle = recorder.props.at(-1)?.onToggle;
+    expect(toggle).toBeTypeOf('function');
+    await act(async () => {
+      await toggle!({ enabled: true, duration: 3_600_000 });
     });
+    await settle();
+    const p = recorder.props.at(-1)!;
+    expect(p.instanceId).toBe('antigravity');
+    expect(p.enabled).toBe(true);
+    expect(p.instanceAutoYes?.antigravity?.enabled).toBe(false);
   });
 });
