@@ -319,6 +319,7 @@ const KIND_ORDER = [
   'M3-awaiting-accept',
   'M4-previous-sprint',
   'M5-closed-leftover',
+  'M5-count-mismatch',
   'M5-empty-previous',
   'M6-unrecorded-move',
 ];
@@ -1007,7 +1008,9 @@ function t7World(current = 'Sprint 13'): World {
     { number: 4650, state: 'OPEN', title: 'unstarted', milestone: 'Sprint 13' },
   ];
   const s14: IssueRow[] = [{ number: 4594, state: 'OPEN', title: 'accepted', milestone: 'Sprint 14' }];
-  const s7: IssueRow[] = [{ number: 700, state: 'OPEN', title: 'old', milestone: 'Sprint 7' }];
+  // Sprint 7 is the real shape: it is closed, its `open_issues` column says 1, but its
+  // issue list has no OPEN issue (the 1 is an open PR, which `gh issue list` does not
+  // return). The list decides, so this is a count mismatch, not a leftover (#4642 PR-1b).
   const worktrees: Wt[] = [
     // #4604: fresh branch under Sprint 12 (lane A)
     { path: wtPath(root, 'commandmate-issue-4604-s13'), branch: 'fix/4604-one-value' },
@@ -1031,11 +1034,16 @@ function t7World(current = 'Sprint 13'): World {
       { title: 'Sprint 15', state: 'open', open: 0 },
       { title: 'Sprint 7', state: 'closed', open: 1 },
     ],
-    issues: [...s12, ...s13, ...s14, ...s7],
+    issues: [...s12, ...s13, ...s14],
     worktrees,
     prs,
     revList: { 'feature/4546-pr3': 3, 'fix/4604-one-value': 0 },
-    timeline: { 4604: [{ event: 'milestoned', created_at: '2026-11-27T15:34:00Z', milestone: 'Sprint 13' }] },
+    // The real #4604 move out of Sprint 12 and into the current Sprint 13: two events,
+    // one move. Later Sprint issues are read too since #4642 PR-1b.
+    timeline: { 4604: [
+      { event: 'demilestoned', created_at: '2026-11-27T15:34:00Z', milestone: 'Sprint 12' },
+      { event: 'milestoned', created_at: '2026-11-27T15:34:00Z', milestone: 'Sprint 13' },
+    ] },
     roadmapComments: ['2026-11-27T15:43:00Z'],
   });
 }
@@ -1057,11 +1065,16 @@ describe('T7 today’s drift (Sprint 12/13 fixture)', () => {
   });
 
   it('Sprint 7 (closed) with one open issue is M5-closed-leftover', async () => {
+    // The name is the original row; since #4642 PR-1b the list decides, and the real
+    // Sprint 7 shape (count 1, list 0) is a count mismatch, not a leftover.
     const r = await runCli(t7World(), ['check', '--json', '--no-history']);
-    const m5 = (r.json.rows as Array<Triple & { detail: string }>).find((x) => x.kind === 'M5-closed-leftover');
+    const rows = r.json.rows as Array<Triple & { detail: string }>;
+    const m5 = rows.find((x) => x.kind === 'M5-count-mismatch');
     expect(m5).toBeDefined();
+    expect(m5?.severity).toBe('info');
     expect(m5?.detail).toContain('Sprint 7');
     expect(m5?.detail).toContain('1');
+    expect(rows.some((x) => x.kind === 'M5-closed-leftover')).toBe(false);
   });
 
   it('#4594 is M1b (merged residue, Sprint 14), not M3', async () => {
@@ -1079,11 +1092,14 @@ describe('T7 today’s drift (Sprint 12/13 fixture)', () => {
   });
 
   it('M6 (real REST shape, copied from #4604): the time is `created_at`, so the record date decides', async () => {
-    // The two lines the leader read from the real timeline of #4604 (2026-11-27): a move into
-    // Sprint 12, then one into Sprint 13. The fake answers the same REST shape.
+    // The lines the leader read from the real timeline of #4604 (2026-11-27): a move into
+    // Sprint 12, then out of it. #4604 is now in Sprint 13, so the move into the current
+    // Sprint closes the pair (`demilestoned` + `milestoned`); the fake answers the same
+    // REST shape. Since #4642 PR-1b M6 pairs the two events into one move.
     const realLines = [
       { event: 'milestoned', created_at: '2026-11-26T15:52:44Z', milestone: { title: 'Sprint 12' } },
       { event: 'demilestoned', created_at: '2026-11-27T15:34:28Z', milestone: { title: 'Sprint 12' } },
+      { event: 'milestoned', created_at: '2026-11-27T15:34:28Z', milestone: { title: 'Sprint 13' } },
     ];
     // #4604 sits in the current Sprint, so its timeline is read (M6's range, design §3).
     const sprints = () => ({ milestones: [
@@ -1112,7 +1128,11 @@ describe('T7 today’s drift (Sprint 12/13 fixture)', () => {
   it('M6 (two pages): a `--paginate` answer of two concatenated arrays reads as one list', async () => {
     const w = t7World();
     w.roadmapComments = ['2026-11-27T15:30:00Z'];
-    const page1 = JSON.stringify([{ event: 'labeled' }]);
+    // A move into the current Sprint needs both events (the pair is one move, #4642 PR-1b).
+    const page1 = JSON.stringify([
+      { event: 'labeled' },
+      { event: 'demilestoned', created_at: '2026-11-27T15:34:00Z', milestone: { title: 'Sprint 12' } },
+    ]);
     const page2 = JSON.stringify([{ event: 'milestoned', created_at: '2026-11-27T15:34:00Z', milestone: { title: 'Sprint 13' } }]);
     w.override = { [`gh api --paginate repos/${REPO}/issues/4604/timeline?per_page=100`]: { status: 0, stdout: `${page1}${page2}` } };
     const r = await runCli(w, ['check', '--json']);
@@ -1206,5 +1226,388 @@ describe('T8 the deadline', () => {
     });
     expect(r.code).toBe(61);
     expect(r.json.complete).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T9: M5 judges the list; the count column only corroborates (#4642 PR-1b, K12 4-3)
+// ---------------------------------------------------------------------------
+
+type M5Kind = 'M5-closed-leftover' | 'M5-count-mismatch';
+
+/** current Sprint 13, previous Sprint 12, and a closed Sprint 7 with `count` / `listOpen`. */
+function m5World(count: number, listOpen: number): World {
+  const root = repoWith(DEFAULT_YAML);
+  const issues: IssueRow[] = Array.from({ length: listOpen }, (_, i) => ({
+    number: 700 + i,
+    state: 'OPEN' as const,
+    title: `sprint 7 open ${i}`,
+    milestone: 'Sprint 7',
+  }));
+  return world(root, {
+    milestones: [
+      { title: 'Sprint 13', state: 'open', open: 0 },
+      { title: 'Sprint 12', state: 'open', open: 0 },
+      { title: 'Sprint 7', state: 'closed', open: count },
+    ],
+    issues,
+    roadmapComments: [],
+  });
+}
+
+/** The two M5 kinds of a closed Milestone, in the design table's order (M5-empty-previous excluded). */
+function m5Rows(r: { json: any }): Array<[M5Kind, string]> {
+  return (r.json.rows as Array<Triple & { kind: M5Kind }>)
+    .filter((x) => x.kind === 'M5-closed-leftover' || x.kind === 'M5-count-mismatch')
+    .map((x) => [x.kind, x.severity]);
+}
+
+describe('T9 M5: the list decides, the count only corroborates (#4642 PR-1b)', () => {
+  // closed Milestone × the count column (0 / 1) × the list's OPEN issues (0 / 1).
+  const cells: Array<[string, number, number, Array<[M5Kind, string]>, number]> = [
+    ['count 0 / list OPEN 0', 0, 0, [], 0],
+    ['count 0 / list OPEN 1', 0, 1, [['M5-closed-leftover', 'drift'], ['M5-count-mismatch', 'info']], 62],
+    ['count 1 / list OPEN 0', 1, 0, [['M5-count-mismatch', 'info']], 0],
+    ['count 1 / list OPEN 1', 1, 1, [['M5-closed-leftover', 'drift']], 62],
+  ];
+
+  it('has the four rows of the table (anti-vacuity)', () => {
+    expect(cells).toHaveLength(4);
+  });
+
+  it.each(cells)('%s', async (_name, count, listOpen, expected, exit) => {
+    const r = await runCli(m5World(count, listOpen), ['check', '--json', '--no-history']);
+    expect(m5Rows(r)).toEqual(expected);
+    expect(r.code).toBe(exit);
+  });
+
+  it('the mismatch row carries both the count column and the list count', async () => {
+    const r = await runCli(m5World(1, 0), ['check', '--json', '--no-history']);
+    const mismatch = (r.json.rows as Array<Triple & { detail: string }>).find((x) => x.kind === 'M5-count-mismatch');
+    expect(mismatch?.severity).toBe('info');
+    expect(mismatch?.detail).toContain('open_issues 1');
+    expect(mismatch?.detail).toContain('0 open issue(s) listed');
+  });
+
+  it('a closed Milestone with an OPEN issue in its list is M5-closed-leftover (drift), counted from the list', async () => {
+    const r = await runCli(m5World(1, 1), ['check', '--json', '--no-history']);
+    const leftover = (r.json.rows as Array<Triple & { detail: string }>).find((x) => x.kind === 'M5-closed-leftover');
+    expect(leftover?.severity).toBe('drift');
+    expect(leftover?.detail).toContain('Sprint 7');
+    expect(leftover?.detail).toContain('1 open issue(s)');
+  });
+
+  it('the real Sprint 7 shape (count 1, list 0) is not drift', async () => {
+    const r = await runCli(m5World(1, 0), ['check', '--json', '--no-history']);
+    expect((r.json.rows as Triple[]).some((x) => x.kind === 'M5-closed-leftover')).toBe(false);
+    expect(r.code).toBe(0);
+  });
+});
+
+/** current Sprint 13 and the previous Sprint 12 (count column 0) with `listOpen` OPEN issues. */
+function prevSprintWorld(listOpen: number): World {
+  const root = repoWith(DEFAULT_YAML);
+  const issues: IssueRow[] = Array.from({ length: listOpen }, (_, i) => ({
+    number: 800 + i,
+    state: 'OPEN' as const,
+    title: `sprint 12 open ${i}`,
+    milestone: 'Sprint 12',
+  }));
+  return world(root, {
+    milestones: [
+      { title: 'Sprint 13', state: 'open', open: 0 },
+      { title: 'Sprint 12', state: 'open', open: 0 },
+      { title: 'Sprint 7', state: 'closed', open: 0 },
+    ],
+    issues,
+    roadmapComments: [],
+  });
+}
+
+describe('T9b M5-empty-previous is judged by the list too (#4642 PR-1b, Y2)', () => {
+  it('list OPEN 0 → info; list OPEN 1 → no row', async () => {
+    const empty = await runCli(prevSprintWorld(0), ['check', '--json', '--no-history']);
+    const rows = (empty.json.rows as Triple[]).filter((x) => x.kind === 'M5-empty-previous');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].severity).toBe('info');
+
+    // The count column says 0, but the list has an OPEN issue: the list wins (Y2).
+    const busy = await runCli(prevSprintWorld(1), ['check', '--json', '--no-history']);
+    expect((busy.json.rows as Triple[]).some((x) => x.kind === 'M5-empty-previous')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T10: M6 reports the moves that touch the current Sprint (#4642 PR-1b, F4)
+// ---------------------------------------------------------------------------
+
+type MoveDirection =
+  | 'prev-to-current'
+  | 'later-to-current'
+  | 'current-to-prev'
+  | 'current-to-later'
+  | 'current-to-none'
+  | 'none-to-current'
+  | 'prev-to-prev'
+  | 'later-to-later';
+
+interface MoveCell {
+  direction: MoveDirection;
+  /** The Issue's Milestone now; null is no Milestone. */
+  final: string | null;
+  /** The timeline, in order: a `demilestoned` + the next `milestoned` is one move. */
+  events: Array<{ event: 'milestoned' | 'demilestoned'; created_at: string; milestone: string }>;
+  /** M6 rows expected when the move is after the roadmap's last comment. */
+  expected: 0 | 1;
+  /** The substring the one row's detail must carry. */
+  facing?: string;
+}
+
+const MOVED_AT = '2026-11-27T15:34:00Z';
+/** The move (15:34) is after the record when the last comment is earlier. */
+const AFTER_RECORD = '2026-11-27T15:30:00Z';
+const BEFORE_RECORD = '2026-11-27T15:43:00Z';
+
+const MOVE_CELLS: MoveCell[] = [
+  {
+    direction: 'prev-to-current',
+    final: 'Sprint 13',
+    expected: 1,
+    facing: 'milestoned Sprint 13',
+    events: [
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 12' },
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 13' },
+    ],
+  },
+  {
+    direction: 'later-to-current',
+    final: 'Sprint 13',
+    expected: 1,
+    facing: 'milestoned Sprint 13',
+    events: [
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 14' },
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 13' },
+    ],
+  },
+  {
+    direction: 'current-to-prev',
+    final: 'Sprint 12',
+    expected: 1,
+    facing: 'demilestoned Sprint 13',
+    events: [
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 13' },
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 12' },
+    ],
+  },
+  {
+    direction: 'current-to-later',
+    final: 'Sprint 14',
+    expected: 1,
+    facing: 'demilestoned Sprint 13',
+    events: [
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 13' },
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 14' },
+    ],
+  },
+  {
+    // A move to no Milestone leaves the Issue in no read list; its timeline is never read.
+    direction: 'current-to-none',
+    final: null,
+    expected: 0,
+    events: [{ event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 13' }],
+  },
+  {
+    // A lone `milestoned` has no source Sprint, so it is not a move between Milestones.
+    direction: 'none-to-current',
+    final: 'Sprint 13',
+    expected: 0,
+    events: [{ event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 13' }],
+  },
+  {
+    // A move that does not touch the current Sprint is not reported.
+    direction: 'prev-to-prev',
+    final: 'Sprint 12',
+    expected: 0,
+    events: [
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 11' },
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 12' },
+    ],
+  },
+  {
+    direction: 'later-to-later',
+    final: 'Sprint 14',
+    expected: 0,
+    events: [
+      { event: 'demilestoned', created_at: MOVED_AT, milestone: 'Sprint 15' },
+      { event: 'milestoned', created_at: MOVED_AT, milestone: 'Sprint 14' },
+    ],
+  },
+];
+
+/** current Sprint 13, the open previous 11/12 and later 14/15, one Issue #700 moving. */
+function m6World(cell: MoveCell, commentAt: string): World {
+  const root = repoWith(DEFAULT_YAML);
+  const issues: IssueRow[] = cell.final === null
+    ? []
+    : [{ number: 700, state: 'OPEN', title: 'moved', milestone: cell.final }];
+  const countOf = (title: string) => issues.filter((i) => i.milestone === title).length;
+  return world(root, {
+    milestones: ['Sprint 11', 'Sprint 12', 'Sprint 13', 'Sprint 14', 'Sprint 15'].map((title) => ({
+      title,
+      state: 'open' as const,
+      open: countOf(title),
+    })),
+    issues,
+    timeline: { 700: cell.events },
+    roadmapComments: [commentAt],
+  });
+}
+
+function m6Rows(r: { json: any }): Array<Triple & { detail: string }> {
+  return (r.json.rows as Array<Triple & { detail: string }>).filter((x) => x.kind === 'M6-unrecorded-move');
+}
+
+function moveCellOf(direction: MoveDirection): MoveCell {
+  const found = MOVE_CELLS.find((c) => c.direction === direction);
+  if (found === undefined) throw new Error(`no move cell for ${direction}`);
+  return found;
+}
+
+describe('T10 M6: only the moves that touch the current Sprint are reported (#4642 PR-1b, F4)', () => {
+  const cases: Array<[string, MoveCell, string]> = [];
+  for (const cell of MOVE_CELLS) {
+    cases.push([`${cell.direction} / after the record`, cell, AFTER_RECORD]);
+    cases.push([`${cell.direction} / before the record`, cell, BEFORE_RECORD]);
+  }
+
+  it('has every direction of the table (anti-vacuity)', () => {
+    expect(new Set(MOVE_CELLS.map((c) => c.direction)).size).toBe(8);
+  });
+
+  it.each(cases)('%s', async (_name, cell, commentAt) => {
+    const r = await runCli(m6World(cell, commentAt), ['check', '--json']);
+    const m6 = m6Rows(r);
+    const expected = commentAt === AFTER_RECORD ? cell.expected : 0;
+    expect(m6).toHaveLength(expected);
+    if (expected === 0) return;
+    expect(m6[0].issue).toBe(700);
+    expect(m6[0].severity).toBe('drift');
+    expect(m6[0].detail).toContain(cell.facing ?? '');
+    expect(m6[0].detail).toContain(MOVED_AT);
+    expect(r.code).toBe(62);
+  });
+});
+
+describe('T10b summary 先送り: a current→later Sprint move (#4642 PR-1b, F2)', () => {
+  it('a current→later move is 先送り; a current→prev move is not', async () => {
+    const later = await runCli(m6World(moveCellOf('current-to-later'), AFTER_RECORD), ['summary', '--json']);
+    const deferred = later.json.summary.deferred as Array<{ issue: number; at: string }>;
+    expect(deferred.map((x) => x.issue)).toEqual([700]);
+    expect(deferred[0].at).toBe(MOVED_AT);
+
+    const prev = await runCli(m6World(moveCellOf('current-to-prev'), AFTER_RECORD), ['summary', '--json']);
+    expect(prev.json.summary.deferred).toEqual([]);
+  });
+
+  it('a move before the record is not 先送り', async () => {
+    const before = await runCli(m6World(moveCellOf('current-to-later'), BEFORE_RECORD), ['summary', '--json']);
+    expect(before.json.summary.deferred).toEqual([]);
+  });
+});
+
+describe('T10c the known limitation: moves from/to no Milestone are not reported (#4642 PR-1b, K12 Q1)', () => {
+  it('current→none: the Issue is in no list, so its timeline is not even read', async () => {
+    const r = await runCli(m6World(moveCellOf('current-to-none'), AFTER_RECORD), ['check', '--json']);
+    expect(m6Rows(r)).toEqual([]);
+    expect(r.calls.some((c) => c.args.join(' ').includes('/issues/700/timeline'))).toBe(false);
+  });
+
+  it('none→current: a lone milestoned current has no source Sprint', async () => {
+    const r = await runCli(m6World(moveCellOf('none-to-current'), AFTER_RECORD), ['check', '--json']);
+    expect(m6Rows(r)).toEqual([]);
+    // The timeline is read (the Issue is in the current Sprint), but it is not a move pair.
+    expect(r.calls.some((c) => c.args.join(' ').includes('/issues/700/timeline'))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T11: summary --md keeps its shape when a read fails (#4642 PR-1b, F3)
+// ---------------------------------------------------------------------------
+
+describe('T11 summary --md with a failed milestones read (#4642 PR-1b, F3)', () => {
+  function failedMilestonesWorld(): World {
+    const w = worldWith(DEFAULT_YAML, { milestones: [{ title: 'Sprint 13', state: 'open', open: 0 }], issues: [], roadmapComments: [] });
+    w.fail = { milestones: { status: 1, stdout: '', stderr: 'HTTP 502' } };
+    return w;
+  }
+
+  it('prints the first line, > 不完全: and the five headings in order, then exits 61', async () => {
+    const r = await runCli(failedMilestonesWorld(), ['summary', '--md', '--no-history']);
+    expect(r.code).toBe(61);
+    const lines = r.stdout.split('\n');
+    expect(lines[0]).toBe('## Milestone Sprint 13（-/- 完了）');
+    expect(lines[1]).toBe('> 不完全: gh api milestones (fail)');
+    expect(lines.filter((l) => l.startsWith('### '))).toEqual([
+      '### 完了（-）',
+      '### 進行中（-）',
+      '### 残り（-）',
+      '### 先送り（0）',
+      '### ずれ（-）',
+    ]);
+  });
+
+  it('with history on the 先送り heading is present too', async () => {
+    const r = await runCli(failedMilestonesWorld(), ['summary', '--md']);
+    expect(r.code).toBe(61);
+    expect(r.stdout.split('\n').filter((l) => l.startsWith('### '))).toContain('### 先送り（-）');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T12: the deadline covers the later Sprint timelines (#4642 PR-1b, F2)
+// ---------------------------------------------------------------------------
+
+describe('T12 the deadline covers the later Sprint timelines (#4642 PR-1b, F2)', () => {
+  it('a later Sprint timeline read that cannot finish within the deadline leaves the run unknown (61)', async () => {
+    const root = repoWith(DEFAULT_YAML);
+    const issues: IssueRow[] = [
+      { number: 500, state: 'OPEN', title: 'current', milestone: 'Sprint 13' },
+      ...Array.from({ length: 40 }, (_, i) => ({ number: 700 + i, state: 'OPEN' as const, title: `later ${i}`, milestone: 'Sprint 14' })),
+    ];
+    const timeline: World['timeline'] = {};
+    for (const issue of issues) timeline[issue.number] = [];
+    const w = world(root, {
+      milestones: [
+        { title: 'Sprint 13', state: 'open', open: 1 },
+        { title: 'Sprint 12', state: 'open', open: 0 },
+        { title: 'Sprint 14', state: 'open', open: 40 },
+      ],
+      issues,
+      timeline,
+      roadmapComments: [],
+    });
+    let now = 0;
+    const calls: Call[] = [];
+    const { main } = await tool();
+    const out: string[] = [];
+    const code = main(['check', '--json'], {
+      spawnSync: (cmd: string, args: string[], options: { cwd?: string; timeout?: number }) => {
+        calls.push({ cmd, args: [...args], cwd: options?.cwd, timeout: options?.timeout });
+        if (cmd === 'gh') now += 5_000;
+        return fakeSpawn(w, [])(cmd, args, options);
+      },
+      monoNow: () => now,
+      wallNow: () => WALL_NOW,
+      cwd: root,
+      env: {},
+      stdout: (l: string) => out.push(l),
+      stderr: () => undefined,
+    });
+    const json = JSON.parse(out[0]);
+    expect(code).toBe(61);
+    expect(json.complete).toBe(false);
+    expect(json.unknown.some((u: string) => u.includes('timeline') && u.includes('(timeout)'))).toBe(true);
+    // The later Sprint's timeline really was attempted before the deadline.
+    expect(calls.some((c) => /\/issues\/7\d\d\/timeline/.test(c.args.join(' ')))).toBe(true);
   });
 });
