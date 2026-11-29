@@ -135,8 +135,13 @@ export async function POST(
     // Issue #4673 (design §2-5): the key this request took is finished with its final answer —
     // kept, or freed when it proves nothing was typed. With none (the wrapper threw), a request
     // that entered the send service is kept as unknown; one that did not is freed.
+    // Guarded: finishing the key must never replace this request's own answer or error.
     if (operation.first) {
-      operation.first.finish(response ? await readAnswer(response) : unansweredSendOperation(ask.delivering));
+      try {
+        operation.first.finish(response ? await readAnswer(response) : unansweredSendOperation(ask.delivering));
+      } catch (error) {
+        logger.error('send-operation-finish-failed', { error: error instanceof Error ? error.message : String(error) });
+      }
     }
   }
 }

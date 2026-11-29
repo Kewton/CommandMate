@@ -42,4 +42,9 @@ describe('[#4673 §2-1] the send operation key type module', () => {
     for (const key of keys) expect(key).toMatch(SEND_OPERATION_KEY_PATTERN);
     expect(new Set(keys).size).toBe(keys.length);
   });
+
+  it('newSendOperationKey() is 16 random bytes: 32 lowercase hex characters', async () => {
+    const { newSendOperationKey } = await loadKeyModule();
+    for (let i = 0; i < 20; i += 1) expect(newSendOperationKey()).toMatch(/^[0-9a-f]{32}$/);
+  });
 });

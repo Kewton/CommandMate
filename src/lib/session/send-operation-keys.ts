@@ -155,13 +155,22 @@ function provesNotSent(answer: SendOperationAnswer): boolean {
   return classified.fact === 'not_sent';
 }
 
+/**
+ * Wait for the first one's answer. A waiter whose wait ran out leaves `entry.waiters` at once: a
+ * first that never finishes (a hung send) must not keep one closure for every resend it gets.
+ */
 function waitFor(entry: InFlightEntry): Promise<SendOperationAnswer | null> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(null), sendOperationWaitLimitMs());
-    entry.waiters.push((answer) => {
+    const waiter = (answer: SendOperationAnswer): void => {
       clearTimeout(timer);
       resolve(answer);
-    });
+    };
+    const timer = setTimeout(() => {
+      const at = entry.waiters.indexOf(waiter);
+      if (at !== -1) entry.waiters.splice(at, 1);
+      resolve(null);
+    }, sendOperationWaitLimitMs());
+    entry.waiters.push(waiter);
   });
 }
 
@@ -211,6 +220,12 @@ export function claimSendOperation(
 export function replayedSendAnswer(answer: SendOperationAnswer): SendOperationAnswer {
   const ok = answer.status >= 200 && answer.status < 300;
   return { status: ok ? 200 : answer.status, body: { ...answer.body, replayed: true } };
+}
+
+/** Tests only: how many requests are waiting on the key's first one (0 when it is not in flight). */
+export function sendOperationWaiterCountForTest(scope: { worktreeId: string; operationKey: SendOperationKey }): number {
+  const found = entries.get(scopeOf(scope.worktreeId, scope.operationKey));
+  return found?.state === 'in_flight' ? found.waiters.length : 0;
 }
 
 /** Tests only: forget every key. */

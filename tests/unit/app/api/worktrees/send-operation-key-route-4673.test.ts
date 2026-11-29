@@ -793,6 +793,18 @@ describe('[#4673 I5] T-R15: the key does not stop other worktrees, and does not 
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
   });
 
+  it('the same worktree and tool, codex then codex-2 with the same key: the second is 409 KEY_CONFLICT, not typed', async () => {
+    const key = newKey();
+    const a = await post({ ...BODY, cliToolId: 'codex', instanceId: 'codex', operationKey: key });
+    const b = await post({ ...BODY, cliToolId: 'codex', instanceId: 'codex-2', operationKey: key });
+
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(409);
+    expect(b.body).toMatchObject({ code: 'SEND_OPERATION_KEY_CONFLICT', sendOutcome: 'not_sent' });
+    expect(b.body).not.toHaveProperty('replayed');
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('(control) the same worktree, two instances, two keys: both typed', async () => {
     const a = await post({ ...BODY, operationKey: newKey() });
     const b = await post({ ...BODY, cliToolId: 'codex', operationKey: newKey() });
