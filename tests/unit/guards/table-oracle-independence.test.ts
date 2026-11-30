@@ -49,8 +49,15 @@
  * (`import('@/lib/' + name)`), an alias chain hidden behind arithmetic, a file
  * git does not track (never scanned), and `import { A }` where `A` is in fact
  * only a type (this guard cannot know, so it stays conservative — write
- * `import type`). A helper imported with a `.js` specifier that names a `.ts`
- * file (`./helper.js` → `helper.ts`) is not followed. G3: a scan that read zero
+ * `import type`). A `.js` specifier is read as the `.ts` it names (`./helper.js`
+ * → `helper.ts`), for following a helper and for recognising the mouth or an
+ * `*.oracle` module; a bare `@` is `src` (the alias itself). Also not chased:
+ * the mouth re-exported through a barrel (`export { defineTableTest } from …`
+ * in another helper — G4 recognises only a direct import of
+ * `tests/helpers/table-test`); a helper outside `tests/` (`scripts/` and the
+ * like) is not followed, so a `src/` value reached through it is not seen; and
+ * G4 judges names by their import, not by scope, so a local that shadows an
+ * imported `*.oracle` name is not told apart from it. G3: a scan that read zero
  * files is itself red, so a broken glob cannot make every claim true for the
  * wrong reason.
  *
@@ -154,9 +161,17 @@ export function importEdges(fileName: string, source: string): ImportEdge[] {
   return edges;
 }
 
-/** Apply TypeScript's extension / index resolution to a specifier-derived path. */
+/**
+ * Apply TypeScript's extension / index resolution to a specifier-derived path. A
+ * `.js` / `.jsx` specifier names the `.ts` / `.tsx` it is emitted from (the
+ * ESM-style spelling), so the suffix is dropped and the `.ts` forms are tried.
+ */
 function resolveModulePath(base: string): string | null {
-  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, join(base, 'index.ts'), join(base, 'index.tsx')]) {
+  const emitted = /\.jsx?$/.exec(base);
+  const stem = emitted ? base.slice(0, -emitted[0].length) : null;
+  const candidates = [base, `${base}.ts`, `${base}.tsx`, join(base, 'index.ts'), join(base, 'index.tsx')];
+  if (stem !== null) candidates.push(`${stem}.ts`, `${stem}.tsx`);
+  for (const candidate of candidates) {
     if (/\.tsx?$/.test(candidate) && existsSync(candidate) && statSync(candidate).isFile()) return candidate;
   }
   return null;
@@ -169,6 +184,7 @@ function resolveModulePath(base: string): string | null {
  * `tests/` file to follow.
  */
 export function resolveEdge(specifier: string, fromFile: string): string | null {
+  if (specifier === '@') return resolveModulePath(SRC_DIR);
   if (specifier.startsWith('@/')) return resolveModulePath(join(SRC_DIR, specifier.slice(2)));
   if (specifier.startsWith('@tests/')) return resolveModulePath(join(TESTS_DIR, specifier.slice(7)));
   if (specifier.startsWith('.')) return resolveModulePath(resolve(dirname(fromFile), specifier));
@@ -220,6 +236,10 @@ function edgeTarget(specifier: string, fromFile: string, resolver: (s: string, f
       resolved: resolver(specifier, fromFile),
       namesSource: true,
     };
+  }
+  // A bare `@` is the alias itself: vitest.config.ts resolves it to `src`.
+  if (specifier === '@') {
+    return { named: 'src', resolved: resolver(specifier, fromFile), namesSource: true };
   }
   if (specifier === 'src' || specifier.startsWith('src/')) {
     return { named: specifier, resolved: resolver(specifier, fromFile), namesSource: true };
@@ -365,7 +385,7 @@ export function valueBindings(file: string, source: string): ValueBinding[] {
 }
 
 function resolvesToMouth(specifier: string, fromFile: string, resolver: (s: string, f: string) => string | null): boolean {
-  if (specifier === '@tests/helpers/table-test') return true;
+  if (specifier === '@tests/helpers/table-test' || specifier === '@tests/helpers/table-test.js') return true;
   const target = resolver(specifier, fromFile);
   return target !== null && target === MOUTH_FILE;
 }

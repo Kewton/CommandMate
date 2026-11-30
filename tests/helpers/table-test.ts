@@ -124,14 +124,32 @@ export interface TableRegister {
   it: (name: string, body: (ctx: TableTestContext) => unknown) => void;
 }
 
-const VITEST_REGISTER: TableRegister = {
-  describe: (name, body) => {
-    describe(name, body);
-  },
-  it: (name, body) => {
-    it(name, (ctx) => body(ctx) as void | Promise<void>);
-  },
-};
+/** The two vitest calls the default register is made from (a test passes a recorder). */
+export interface VitestApi {
+  describe: (name: string, body: () => void) => void;
+  it: (name: string, fn: (ctx: TableTestContext) => unknown) => void;
+}
+
+/**
+ * The default register over `api`: `describe` is vitest's own, and every body is
+ * handed to `it` as the function vitest awaits — called with the context vitest
+ * gives (so `ctx.skip` is the real one) and its promise returned, never dropped.
+ * A test of the mouth hands this a recorder instead of vitest and runs what it
+ * records; {@link VITEST_REGISTER} is this over vitest itself.
+ */
+export function createVitestRegister(api: VitestApi): TableRegister {
+  return {
+    describe: (name, body) => {
+      api.describe(name, body);
+    },
+    it: (name, body) => {
+      api.it(name, (ctx) => body(ctx));
+    },
+  };
+}
+
+/** The register {@link defineTableTest} uses when none is given. */
+export const VITEST_REGISTER: TableRegister = createVitestRegister({ describe, it });
 
 export interface TableHandle extends BuiltTable {
   /** Every `it` the mouth registered: the rows, then the vacuity check. */
