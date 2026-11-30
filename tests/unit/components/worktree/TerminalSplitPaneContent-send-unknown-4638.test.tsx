@@ -1153,3 +1153,385 @@ describe('[#4638 S15 T14] the delivery lets go only its own entry', () => {
     expect(confirmRow()).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// S15 t3 (reinstruct-4638-term-s15-t3.md, enabler-4638-samekind.md §3, I-2′): a confirmation is for the
+// one entry asked about ({its key, text, target}) and the one send it was given for. Red before the fix
+// (3fc48ac7b): the yes is one true/false of the composer (`resendConfirmedRef`), the delivery lets go on
+// the sending split's key only, and the note of a confirmed resend is a module Set that outlives its row.
+// ---------------------------------------------------------------------------
+
+/** A start preview read held until the test lets it go (one read). */
+function heldPreview(): (value: unknown) => Promise<void> {
+  let resolve: ((value: unknown) => void) | null = null;
+  fetchStartPreviewMock.mockImplementationOnce(() => new Promise((r) => { resolve = r; }));
+  return async (value) => {
+    await act(async () => {
+      resolve!(value);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+  };
+}
+
+/** A and B both unknown for the same To (R-b's setup), from split 0's composer. */
+async function bothUnknown(): Promise<void> {
+  const first = held();
+  const second = held();
+  queue.push(first.answer, second.answer);
+  await send(A);
+  await send(B);
+  await waitFor(() => expect(posts).toHaveLength(2));
+  await first.settle(u1);
+  await second.settle(u1);
+  expect(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }, { text: B, target: TARGET_CLAUDE }]);
+}
+
+/** The plan review's flag, set from the test (the pane's own frame is not drawn here). */
+const planReview = { set: null as ((value: boolean) => void) | null };
+/** The pane layer and the composer with the props `TerminalSplitPaneContent` passes, and a plan review flag. */
+function PlanPane() {
+  const [active, setActive] = useState(false);
+  planReview.set = setActive;
+  const args = {
+    worktreeId: WT,
+    serverMessages: [],
+    onSent: () => undefined,
+    retargetDraftKey: getSplitDraftKey(WT, 0),
+    recordUnknownMarks: true,
+  } as UseOptimisticPaneMessagesArgs;
+  const { sendOptimistic } = useOptimisticPaneMessages(args);
+  const surface = { paneUnknownMarks: true } as Record<string, unknown>;
+  return (
+    <div data-testid="split-composer-0">
+      <MessageInput
+        worktreeId={WT}
+        splitIndex={0}
+        cliToolId="claude"
+        instanceId="claude"
+        isSessionRunning
+        onMessageSent={() => undefined}
+        onOptimisticSend={sendOptimistic}
+        planReviewActive={active}
+        {...surface}
+      />
+    </div>
+  );
+}
+
+function setPlanReview(value: boolean): void {
+  act(() => planReview.set!(value));
+}
+
+/**
+ * The ways a confirmed resend of A returns before it is handed over (MessageInput's early returns after
+ * `holdsUnconfirmedResend`). `ask` brings A's question up; `yesThenReturn` presses ［送り直す］ and makes
+ * the send return early. Nothing is sent by either.
+ */
+interface EarlyReturn {
+  name: string;
+  mount: () => Promise<void>;
+  ask: () => Promise<void>;
+  yesThenReturn: () => Promise<void>;
+}
+const mountPane = async () => {
+  await renderPane();
+};
+const askA = async () => {
+  await send(A);
+  expect(confirmRow(), 'A is asked').not.toBeNull();
+};
+const EARLY_RETURNS: EarlyReturn[] = [
+  {
+    name: 'the start preview read fails',
+    mount: mountPane,
+    ask: askA,
+    yesThenReturn: async () => {
+      fetchStartPreviewMock.mockResolvedValue(null);
+      await pressYes();
+      expect(composer().getByTestId('session-start-brief-check-failed')).toBeInTheDocument();
+      fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
+    },
+  },
+  {
+    name: 'the text is edited while the preview is read',
+    mount: mountPane,
+    ask: askA,
+    yesThenReturn: async () => {
+      const release = heldPreview();
+      await pressYes();
+      type(B);
+      await release(NOT_SHOWN);
+    },
+  },
+  {
+    name: 'the brief question opens and is closed',
+    mount: mountPane,
+    ask: askA,
+    yesThenReturn: async () => {
+      fetchStartPreviewMock.mockResolvedValue(SHOWN);
+      await pressYes();
+      const panel = await screen.findByTestId('modal-panel');
+      expect(within(panel).getByTestId('session-start-brief-dialog')).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(panel.querySelector('button[aria-label]') as HTMLButtonElement);
+      });
+      await flush();
+      expect(screen.queryByTestId('session-start-brief-dialog')).toBeNull();
+      fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
+    },
+  },
+  {
+    name: 'the retarget question is cancelled',
+    mount: mountPane,
+    ask: async () => {
+      // The fence's text handed back with a tag naming another target: after the yes, the To is asked.
+      act(() => {
+        returnRetargetedText(getSplitDraftKey(WT, 0), { text: A, tag: newRetargetTag({ instanceId: 'codex', cliToolId: 'codex' }) });
+      });
+      await flush();
+      expect(textarea().value).toBe(A);
+      await pressEnter();
+      expect(confirmRow(), 'A is asked').not.toBeNull();
+    },
+    yesThenReturn: async () => {
+      await pressYes();
+      expect(composer().getByTestId('message-input-retarget-confirm')).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(composer().getByTestId('message-input-retarget-confirm-no'));
+      });
+      await flush();
+    },
+  },
+  {
+    name: 'a plan review begins while the preview is read',
+    mount: async () => {
+      render(<PlanPane />);
+      await flush();
+    },
+    ask: askA,
+    yesThenReturn: async () => {
+      const release = heldPreview();
+      await pressYes();
+      setPlanReview(true);
+      await release(NOT_SHOWN);
+      setPlanReview(false);
+      await flush();
+    },
+  },
+];
+
+describe('[#4638 S15 t3 T-α・I-2′ 1・2] the yes for A is for A’s one send: an early return lets it go (μ1・μ2・μ3・μ3′)', () => {
+  it.each(EARLY_RETURNS.flatMap((r) => [[r.name, 'B', r], [r.name, 'A', r]] as const))(
+    '%s, then Enter of %s (also unknown): the question is seen, POST +0',
+    async (_name, which, early) => {
+      await early.mount();
+      await bothUnknown();
+      await early.ask();
+      await early.yesThenReturn();
+      expect(posts, 'the early return sent nothing').toHaveLength(2);
+      const next = which === 'A' ? A : B;
+      type(next);
+      await pressEnter();
+      expect(confirmRow(), `${next} is asked`).not.toBeNull();
+      expect(confirmRow()).toHaveTextContent(JA.resendConfirm);
+      expect(posts, `${next} is not POSTed without its own question`).toHaveLength(2);
+    },
+  );
+
+  it('(control) the same early return, then a text with no entry (C): sent at once', async () => {
+    await renderPane();
+    await bothUnknown();
+    await askA();
+    await EARLY_RETURNS[0]!.yesThenReturn();
+    queue.push(s1('a third text'));
+    await send('a third text');
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(confirmRow()).toBeNull();
+  });
+
+  it('(control) no early return: A’s confirmed resend is sent once (+1, new key); then B is asked', async () => {
+    await renderPane();
+    await bothUnknown();
+    await askA();
+    queue.push(s1(A));
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(posts[2]!.content).toBe(A);
+    expect(new Set(posts.map((p) => p.operationKey)).size).toBe(3);
+    await send(B);
+    expect(confirmRow(), 'B is asked').not.toBeNull();
+    expect(posts).toHaveLength(3);
+  });
+});
+
+describe('[#4638 S15 t3 T-α′・I-2′ 1] an awaited mark X and a pane entry B in one key: the yes for X does not pass B (μ4)', () => {
+  it('B unknown (pane), X unknown (the brief choice, awaited) → X asked, ［送り直す］, the preview fails → B: asked, POST +0', async () => {
+    const X = 'the awaited text';
+    await renderPane();
+    queue.push(u1);
+    await send(B);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush();
+    expect(paneEntries()).toEqual([{ text: B, target: TARGET_CLAUDE }]);
+    // X through the brief choice (the awaited road): its unknown is the draft's awaited mark.
+    fetchStartPreviewMock.mockResolvedValue(SHOWN);
+    queue.push(u1);
+    await send(X);
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('session-start-brief-decline'));
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect(textarea().value).toBe(X);
+    expect(paneEntries()).toEqual([{ text: B, target: TARGET_CLAUDE }]);
+    // X asked (the awaited mark), yes, and the send returns early.
+    fetchStartPreviewMock.mockResolvedValue(null);
+    await pressEnter();
+    expect(confirmRow(), 'X is asked').not.toBeNull();
+    await pressYes();
+    expect(posts).toHaveLength(2);
+    fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
+    type(B);
+    await pressEnter();
+    expect(confirmRow(), 'B is asked').not.toBeNull();
+    expect(posts, 'B is not POSTed without its own question').toHaveLength(2);
+  });
+});
+
+describe('[#4638 S15 t3 T-β・I-2′ 3] a confirmed resend from another split lets go the entry in the key that holds it (μ5・μ6)', () => {
+  async function renderTwo() {
+    const view = render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    return view;
+  }
+
+  it('split 0’s A unknown; split 0 drawn again (no row); split 1 asks about A, ［送り直す］ S1 → split 0’s entry goes; split 0’s next A is sent at once', async () => {
+    const first = await renderTwo();
+    await sentUnknown(A);
+    expect(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    first.unmount();
+    await flush();
+    await renderTwo();
+    expectNoticeFor(A, 0);
+    await send(A, 1);
+    expect(confirmRow(1), 'split 1 asks').not.toBeNull();
+    expect(posts).toHaveLength(1);
+    queue.push(s1(A));
+    await pressYes(1);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect(paneEntries(0), 'the entry is let go where it is held').toEqual([]);
+    expect(paneEntries(1)).toEqual([]);
+    expect(notice(0)).toBeNull();
+    queue.push(s1(A));
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(confirmRow(0)).toBeNull();
+  });
+});
+
+const roleRefused = () => json(409, { error: 'role refused', code: 'ROLE_LAUNCH_REFUSED', roleRefusal: 'not-confirmed', sendOutcome: 'not_sent' });
+const fenceNotSent = () => json(409, { error: 'target changed', code: 'SEND_TARGET_CHANGED', reason: 'target-gone', sendOutcome: 'not_sent' });
+const n1NotSent = () => json(400, { error: 'model refused', code: 'model_refused', sendOutcome: 'not_sent' });
+
+/** How a confirmed resend of A ends without arriving (asked and ［送り直す］ pressed on the terminal surface). */
+const UNARRIVED_ENDINGS: Array<[string, () => Promise<void>]> = [
+  ['its answer is N1 400 not_sent (the row fails: error)', async () => {
+    queue.push(n1NotSent);
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+  }],
+  ['the role refusal (409 roleRefusal, the text back)', async () => {
+    queue.push(roleRefused);
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+  }],
+  ['the fence’s 409 SEND_TARGET_CHANGED not_sent (the text handed back)', async () => {
+    queue.push(fenceNotSent);
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+  }],
+  ['held offline (queued), its row discarded and the text back', async () => {
+    goOffline();
+    await pressYes();
+    expect(posts).toHaveLength(1);
+    await toggleSurface();
+    const queuedRow = screen.getAllByTestId(`row-${A}`).find((r) => r.getAttribute('data-optimistic') !== 'unknown');
+    expect(queuedRow).toBeDefined();
+    await act(async () => {
+      fireEvent.click(within(queuedRow!).getByTestId(`discard-${A}`));
+    });
+    await flush();
+    await toggleSurface();
+    goOnline();
+    await flush(400);
+    expect(posts).toHaveLength(1);
+  }],
+];
+
+describe('[#4638 S15 t3 T-γ・I-2′ 3] a confirmed resend that ends without arriving takes its yes with it (μ7)', () => {
+  it.each(UNARRIVED_ENDINGS)('%s; then the chat surface sends A (S1): the entry stays (R-j (3)); back, A is asked', async (_name, end) => {
+    await renderPane();
+    await sentUnknown(A);
+    await send(A);
+    expect(confirmRow()).not.toBeNull();
+    await end();
+    const before = posts.length;
+    await toggleSurface();
+    type(A);
+    queue.push(s1(A));
+    await pressEnter();
+    // A text the fence handed back asks about its To first; answered yes (the To is not what is tested).
+    const band = composer().queryByTestId('message-input-retarget-confirm-yes');
+    if (band) {
+      await act(async () => {
+        fireEvent.click(band);
+      });
+      await flush();
+    }
+    await waitFor(() => expect(posts).toHaveLength(before + 1));
+    await flush();
+    expect(paneEntries(), 'an unconfirmed delivery while A’s first row is unknown').toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    await toggleSurface();
+    expectNoticeFor(A);
+    type(A);
+    await pressEnter();
+    expect(confirmRow(), 'A is asked').not.toBeNull();
+    expect(posts).toHaveLength(before + 1);
+  });
+});
+
+describe('[#4638 S15 t3 T-δ・I-2′ 4] the confirmed resend through the brief choice (the awaited road) lets the entry go on S1 (μ8)', () => {
+  it('A unknown → A asked → ［送り直す］ → the brief question → a choice, S1: the entry goes; the next A is sent at once', async () => {
+    await renderPane();
+    await sentUnknown(A);
+    await send(A);
+    expect(confirmRow()).not.toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(SHOWN);
+    await pressYes();
+    expect(posts).toHaveLength(1);
+    queue.push(s1(A));
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('session-start-brief-decline'));
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect(posts[1]!.operationKey).not.toBe(posts[0]!.operationKey);
+    expect(paneEntries(), 'the confirmed resend arrived').toEqual([]);
+    expect(notice()).toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
+    queue.push(s1(A));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(confirmRow()).toBeNull();
+  });
+});
