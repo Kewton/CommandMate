@@ -71,16 +71,20 @@ export async function POST(
   const body = parsedBody.body;
 
   const operation: KeyRouteOperationState = { first: null };
-  let response: NextResponse;
+  let response: NextResponse | undefined;
   try {
-    response = await answerDirectInput(id, body, operation);
-  } catch (error) {
-    logger.error('direct-input-api-error:', { error: error instanceof Error ? error.message : String(error) });
-    response = NextResponse.json({ error: 'Failed to send direct input to terminal' }, { status: 500 });
+    try {
+      response = await answerDirectInput(id, body, operation);
+    } catch (error) {
+      logger.error('direct-input-api-error:', { error: error instanceof Error ? error.message : String(error) });
+      response = NextResponse.json({ error: 'Failed to send direct input to terminal' }, { status: 500 });
+    }
+    return response;
+  } finally {
+    // Issue #4684: the key this request took is kept with its final answer — also when making
+    // the answer threw (none, then: kept as a 500 whose delivery is unknown).
+    await finishRouteOperation(operation, response);
   }
-  // Issue #4684: the key this request took is kept with its final answer.
-  await finishRouteOperation(operation, response);
-  return response;
 }
 
 async function answerDirectInput(

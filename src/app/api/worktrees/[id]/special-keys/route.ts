@@ -70,20 +70,24 @@ export async function POST(
   const body = parsed.body;
 
   const operation: KeyRouteOperationState = { first: null };
-  let response: NextResponse;
+  let response: NextResponse | undefined;
   try {
-    response = await answerSpecialKeys(id, body, operation);
-  } catch (error) {
-    // Fixed-string error response [DR4-003] - no internal details exposed
-    logger.error('special-keys-api-error:', { error: error instanceof Error ? error.message : String(error) });
-    response = NextResponse.json(
-      { error: 'Failed to send special keys to terminal' },
-      { status: 500 }
-    );
+    try {
+      response = await answerSpecialKeys(id, body, operation);
+    } catch (error) {
+      // Fixed-string error response [DR4-003] - no internal details exposed
+      logger.error('special-keys-api-error:', { error: error instanceof Error ? error.message : String(error) });
+      response = NextResponse.json(
+        { error: 'Failed to send special keys to terminal' },
+        { status: 500 }
+      );
+    }
+    return response;
+  } finally {
+    // Issue #4684: the key this request took is kept with its final answer — also when making
+    // the answer threw (none, then: kept as a 500 whose delivery is unknown).
+    await finishRouteOperation(operation, response);
   }
-  // Issue #4684: the key this request took is kept with its final answer.
-  await finishRouteOperation(operation, response);
-  return response;
 }
 
 async function answerSpecialKeys(

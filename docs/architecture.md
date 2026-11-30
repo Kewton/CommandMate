@@ -399,7 +399,8 @@ sequenceDiagram
    `SEND_OPERATION_KEY_CONFLICT`（`not_sent`、打たない）。鍵は本文と宛先の確かめの直後、方針・ownership・打鍵より
    前に取り、2 本目の答えは `/send` と同じ形（`replayed: true`・409 `SEND_OPERATION_IN_PROGRESS`）。**`/send` と
    違い、1 回目が打っていない答え（409 foreign・409 方針・404）でも鍵を手放さない**（`keepWhenNotSent`）ので、
-   2 本目はその答えの再掲になる。`/interrupt` は宛先を解決した後・宛先ごとの `isRunning` より前に取り、2 本目は
+   2 本目はその答えの再掲になる。1 回目が答えを作れずに終わっても、鍵は POST の `finally` で 500
+   `sendOutcome: unknown` として終える（処理中に残さない）。`/interrupt` は宛先を解決した後・宛先ごとの `isRunning` より前に取り、2 本目は
    `isRunning` を読まない。指紋は本文と route だけ（解決した宛先は入れない）。鍵の無い要求（CLI の
    `commandmate interrupt`・古い画面）は今までどおり。打鍵が続くと、`/send` の済みの鍵が 10 分より早く古い順に
    消えうる（既知の制限）。

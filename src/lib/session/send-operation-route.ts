@@ -121,22 +121,40 @@ export interface KeyRouteOperationState {
   first: Extract<SendOperationClaim, { kind: 'first' }> | null;
 }
 
+/** Issue #4684: what a first request is kept as when it ended with no answer that can be read. */
+const UNANSWERED_ROUTE_OPERATION: SendOperationAnswer = {
+  status: 500,
+  body: { error: 'The request ended with no answer', sendOutcome: 'unknown' },
+};
+
 /**
  * Issue #4684 (design §3-2): finish the key a key route's request took with its final answer. No
- * first, nothing to do. Never throws: finishing the key must not replace the request's answer.
- * A request with no answer (none is expected: the route's catch always makes one) is kept as a
- * 500 whose delivery is unknown.
+ * first, nothing to do. The routes call it from `finally`, so it runs also when making the answer
+ * threw (`response` is then `undefined`). Never throws: finishing the key must not replace the
+ * request's answer. A request with no answer, or one whose answer cannot be read, is kept as a 500
+ * whose delivery is unknown — the key always settles, and no resend waits on it for nothing.
  */
 export async function finishRouteOperation(
   operation: KeyRouteOperationState,
   response: Response | undefined,
 ): Promise<void> {
-  if (!operation.first) return;
+  const first = operation.first;
+  if (!first) return;
+  let answer: SendOperationAnswer = UNANSWERED_ROUTE_OPERATION;
+  let readFailure: { error: unknown } | null = null;
+  if (response) {
+    try {
+      answer = await readAnswer(response);
+    } catch (error) {
+      readFailure = { error };
+    }
+  }
   try {
-    const answer: SendOperationAnswer = response
-      ? await readAnswer(response)
-      : { status: 500, body: { error: 'The request ended with no answer', sendOutcome: 'unknown' } };
-    operation.first.finish(answer);
+    first.finish(answer);
+    if (readFailure) {
+      const { error } = readFailure;
+      logger.error('send-operation-answer-unreadable', { error: error instanceof Error ? error.message : String(error) });
+    }
   } catch (error) {
     logger.error('send-operation-finish-failed', { error: error instanceof Error ? error.message : String(error) });
   }

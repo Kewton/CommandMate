@@ -176,3 +176,63 @@ describe('[#4684 §4] T-H1: the new answers are read as today (negative control)
     expect(result.current.error).toBe(DIRECT_INPUT_ERROR_KEY);
   });
 });
+
+// ---------------------------------------------------------------------------
+// t3 (review b P2, E14; enabler-repro-4684-r1 §4 R1〜R4): a press after a failed request is a new key.
+// The first request may have typed before its answer was lost; the human's next press must reach
+// the pane, so it must not carry the failed request's key (the server would replay that answer).
+// ---------------------------------------------------------------------------
+
+const FAILED_FIRSTS = [
+  ['a network failure (R1)', (call: PendingCall) => call.fail()],
+  ['a 500 (R2)', (call: PendingCall) => call.settle({ ok: false, status: 500, body: { error: 'x' } })],
+  ['a 409 SEND_OPERATION_IN_PROGRESS (R3)', (call: PendingCall) => call.settle({
+    ok: false,
+    status: 409,
+    body: { error: 'x', code: 'SEND_OPERATION_IN_PROGRESS', sendOutcome: 'unknown' },
+  })],
+] as const;
+
+const FAILED_ROWS = INSTANCES.flatMap(([instance, instanceId]) =>
+  FAILED_FIRSTS.map(([failure, end]) => [instance, failure, instanceId, end] as const));
+
+describe('[#4684 I1] t3: the press after a failed request carries a new key (E14)', () => {
+  it.each(FAILED_ROWS)('%s, after %s: the next send is another request with another key, the same events', async (_instance, _failure, instanceId, end) => {
+    const { result } = renderHook(() => useDirectInput(WORKTREE_ID, 'claude', instanceId));
+
+    act(() => result.current.send([{ type: 'key', key: 'Enter' }]));
+    await act(async () => end(calls[0]));
+    expect(result.current.error).toBe(DIRECT_INPUT_ERROR_KEY);
+
+    act(() => result.current.send([{ type: 'key', key: 'Enter' }]));
+    await act(async () => calls[1].settle());
+
+    expect(calls).toHaveLength(2);
+    const [a, b] = calls.map((call) => call.body);
+    expect(a.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).not.toBe(a.operationKey);
+    expect(b.events).toEqual(a.events);
+  });
+
+  it.each(FAILED_ROWS)('%s, after %s through sendAndWait (R4): the resend of the same event is another key', async (_instance, _failure, instanceId, end) => {
+    const { result } = renderHook(() => useDirectInput(WORKTREE_ID, 'claude', instanceId));
+
+    let first: Promise<boolean> | undefined;
+    act(() => { first = result.current.sendAndWait([{ type: 'key', key: 'Enter' }]); });
+    await act(async () => end(calls[0]));
+    await expect(first).resolves.toBe(false);
+
+    let second: Promise<boolean> | undefined;
+    act(() => { second = result.current.sendAndWait([{ type: 'key', key: 'Enter' }]); });
+    await act(async () => calls[1].settle());
+    await expect(second).resolves.toBe(true);
+
+    expect(calls).toHaveLength(2);
+    const [a, b] = calls.map((call) => call.body);
+    expect(a.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).not.toBe(a.operationKey);
+    expect(b.events).toEqual(a.events);
+  });
+});

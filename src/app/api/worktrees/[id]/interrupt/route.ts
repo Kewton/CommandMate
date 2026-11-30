@@ -58,21 +58,25 @@ export async function POST(
   log.info('interrupt:request');
 
   const operation: KeyRouteOperationState = { first: null };
-  let response: NextResponse;
+  let response: NextResponse | undefined;
   try {
-    response = await answerInterrupt(request, worktreeId, log, operation);
-  } catch (error: unknown) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    log.error('interrupt:error', { error: errorMessage });
+    try {
+      response = await answerInterrupt(request, worktreeId, log, operation);
+    } catch (error: unknown) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      log.error('interrupt:error', { error: errorMessage });
 
-    response = NextResponse.json(
-      { error: 'Failed to send interrupt' },
-      { status: 500 }
-    );
+      response = NextResponse.json(
+        { error: 'Failed to send interrupt' },
+        { status: 500 }
+      );
+    }
+    return response;
+  } finally {
+    // Issue #4684: the key this request took is kept with its final answer — also when making
+    // the answer threw (none, then: kept as a 500 whose delivery is unknown).
+    await finishRouteOperation(operation, response);
   }
-  // Issue #4684: the key this request took is kept with its final answer.
-  await finishRouteOperation(operation, response);
-  return response;
 }
 
 async function answerInterrupt(

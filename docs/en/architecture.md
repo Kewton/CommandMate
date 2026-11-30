@@ -271,7 +271,9 @@ sequenceDiagram
    The key is taken right after the body and the destination are checked, before the policy, the ownership and
    the typing, and a second request is answered as on `/send` (`replayed: true`, 409 `SEND_OPERATION_IN_PROGRESS`).
    **Unlike `/send`, a first answer that typed nothing (409 foreign, 409 policy, 404) keeps the key**
-   (`keepWhenNotSent`): the second request is that answer again. `/interrupt` takes it after resolving its
+   (`keepWhenNotSent`): the second request is that answer again. A first that ends with no answer it could make
+   still settles the key in the POST's `finally`, as a 500 with `sendOutcome: unknown` (never left in flight).
+   `/interrupt` takes it after resolving its
    targets and before any target's `isRunning`; the second request reads no `isRunning`, and the fingerprint is the
    body and the route only (not the resolved targets). A request with no key (the CLI's `commandmate interrupt`,
    an older screen) is answered as before. Steady typing can push `/send`'s settled keys out sooner than

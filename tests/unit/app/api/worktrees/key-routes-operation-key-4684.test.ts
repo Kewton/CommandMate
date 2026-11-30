@@ -27,7 +27,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import type { NextRequest } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { upsertWorktree, addAgentInstance } from '@/lib/db';
 import { getSendTimeoutMs } from '@/config/api-timeout-config';
@@ -141,7 +141,8 @@ import { setMockDb } from '@/lib/db/db-instance';
 import { findToolPolicyDenial } from '@/app/api/worktrees/[id]/send/send-tool-policy';
 import { broadcastTerminalSnapshotAfterInteraction } from '@/lib/realtime/terminal-broadcast';
 import { clearSendAttempts } from '@/lib/session/send-attempt-state';
-import { clearSendOperationKeys } from '@/lib/session/send-operation-keys';
+import { claimSendOperation, clearSendOperationKeys, SEND_OPERATION_KEYS_MAX } from '@/lib/session/send-operation-keys';
+import { finishRouteOperation } from '@/lib/session/send-operation-route';
 import { setAskVersionProbeForTest } from '@/lib/ask/ask-correlation';
 
 let db: Database.Database;
@@ -826,5 +827,127 @@ describe('[#4684 I4] T-S5: /send\'s fingerprint', () => {
     const source = readFileSync(join(REPO_ROOT, 'src/app/api/worktrees/[id]/send/route.ts'), 'utf8');
 
     expect(source).toMatch(/\brouteOperationFingerprint\(\s*'send'\s*,/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// t3 (review b P3 P05・P12, F09, F13, A12; review a P3): the rows the review found unbound
+// ---------------------------------------------------------------------------
+
+type RefusalCase = readonly [Route, string, Record<string, unknown>, string, Answer];
+
+const REFUSED_BEFORE_THE_KEY: RefusalCase[] = [
+  ['direct-input', 'an unknown worktree (404)', ROUTES['direct-input'].body, 'wt-4684-ghost',
+    { status: 404, body: { error: 'Worktree not found' } }],
+  ['special-keys', 'an unknown worktree (404)', ROUTES['special-keys'].body, 'wt-4684-ghost',
+    { status: 404, body: { error: 'Worktree not found' } }],
+  ['interrupt', 'an unknown worktree (404)', ROUTES.interrupt.body, 'wt-4684-ghost',
+    { status: 404, body: { error: "Worktree 'wt-4684-ghost' not found" } }],
+  ['interrupt', 'an instance that resolves to no CLI tool (400)', { instanceId: 'ghost-1' }, WT,
+    { status: 400, body: { error: 'Could not resolve CLI tool for the specified instance. Provide cliToolId.' } }],
+];
+
+describe('[#4684 I2] t3 (P05・P12): a refusal before the key is taken keeps nothing; the resend is refused again, not replayed', () => {
+  it.each(REFUSED_BEFORE_THE_KEY)('/%s — %s: the same answer twice, no replayed, nothing kept or typed', async (route, _name, body, worktreeId, expected) => {
+    const key = newKey();
+    const before = keysInMemory();
+
+    const first = await post(route, { ...body, operationKey: key }, worktreeId);
+    expect(keysInMemory()).toBe(before);
+    const second = await post(route, { ...body, operationKey: key }, worktreeId);
+
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+    expect(keysInMemory()).toBe(before);
+    expect(ROUTES[route].typings()).toBe(0);
+  });
+});
+
+describe('[#4684 I2] t3 (F09, E5): /interrupt\'s fingerprint has no resolved targets', () => {
+  it('the roster grows between the first and its resend: the resend is 200 { ...first, replayed: true }, interrupted once', async () => {
+    const key = newKey();
+    const first = await post('interrupt', { cliToolId: 'claude', operationKey: key });
+    expect(first).toEqual({ status: 200, body: ROUTES.interrupt.typedAnswer });
+
+    addAgentInstance(db, WT, { id: 'claude-2', cliTool: 'claude', alias: '', order: 1 } as never);
+    const second = await post('interrupt', { cliToolId: 'claude', operationKey: key });
+
+    expect(second).toEqual({ status: 200, body: { ...first.body, replayed: true } });
+    expect(interrupt).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('[#4684 I2] t3 (F13): the body\'s origin is in the fingerprint', () => {
+  it.each(ROUTE_NAMES)('/%s — the same key, then the same body with origin: \'agent\': 409 KEY_CONFLICT not_sent, typed once', async (route) => {
+    const key = newKey();
+    expect((await post(route, { ...ROUTES[route].body, operationKey: key })).status).toBe(200);
+
+    const second = await post(route, { ...ROUTES[route].body, origin: 'agent', operationKey: key });
+
+    expect(second).toEqual({ status: 409, body: CONFLICT_ANSWER });
+    expect(ROUTES[route].typings()).toBe(1);
+  });
+});
+
+describe('[#4684 I1・I3] t3 (A12): with the memory full of keys in flight, a keyed press is typed as a keyless one', () => {
+  it.each(ROUTE_NAMES)('/%s — 1000 keys in flight: a new key is typed once, today\'s answer (no replayed), not kept', async (route) => {
+    for (let i = 0; i < SEND_OPERATION_KEYS_MAX; i += 1) {
+      expect(claimSendOperation({ worktreeId: WT_OTHER, operationKey: newKey() }, 'fp-4684').kind).toBe('first');
+    }
+    expect(keysInMemory()).toBe(SEND_OPERATION_KEYS_MAX);
+
+    const keyed = await post(route, { ...ROUTES[route].body, operationKey: newKey() });
+
+    expect(keyed).toEqual({ status: 200, body: ROUTES[route].typedAnswer });
+    expect(ROUTES[route].typings()).toBe(1);
+    expect(keysInMemory()).toBe(SEND_OPERATION_KEYS_MAX);
+  });
+});
+
+describe('[#4684 I2] t3 (review a P3): the key a request took is finished even when its answer cannot be made', () => {
+  it.each(ROUTE_NAMES)('/%s — the typing throws and so does the catch\'s answer: the resend is replayed 500 unknown at once, typed once', async (route) => {
+    const original = NextResponse.json.bind(NextResponse);
+    const jsonSpy = vi.spyOn(NextResponse, 'json').mockImplementation(((body: unknown, init?: ResponseInit) => {
+      if ((body as { error?: unknown } | null)?.error === ROUTES[route].thrownAnswer.error) {
+        throw new Error('the answer could not be made');
+      }
+      return original(body as never, init);
+    }) as typeof NextResponse.json);
+    ROUTES[route].typing.mockImplementationOnce(async () => { throw new Error('tmux went away'); });
+    useFakeClock();
+    const key = newKey();
+
+    const first = post(route, { ...ROUTES[route].body, operationKey: key });
+    const firstFailure = first.then(() => null, (error: unknown) => error);
+    await advance(0);
+    expect(await firstFailure).toBeInstanceOf(Error);
+    jsonSpy.mockRestore();
+
+    const second = track(post(route, { ...ROUTES[route].body, operationKey: key }));
+    await advance(0);
+    expect(second.done()).toBe(true);
+    expect(await second.promise).toEqual({
+      status: 500,
+      body: { error: 'The request ended with no answer', sendOutcome: 'unknown', replayed: true },
+    });
+    expect(ROUTES[route].typing).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishRouteOperation: an answer that cannot be read finishes the key as a 500 unknown', async () => {
+    const claim = claimSendOperation({ worktreeId: WT, operationKey: newKey() }, 'fp-4684-unreadable', { keepWhenNotSent: true });
+    if (claim.kind !== 'first') throw new Error(`expected a first, got ${claim.kind}`);
+    const finish = vi.spyOn(claim, 'finish');
+    // `readAnswer` reads the body from a copy inside its own try; what is left to throw is the status.
+    const unreadable = {
+      get status(): number { throw new Error('the answer went away'); },
+      clone: () => new Response('{}'),
+    } as unknown as Response;
+
+    await expect(finishRouteOperation({ first: claim }, unreadable)).resolves.toBeUndefined();
+
+    expect(finish).toHaveBeenCalledWith({
+      status: 500,
+      body: { error: 'The request ended with no answer', sendOutcome: 'unknown' },
+    });
   });
 });

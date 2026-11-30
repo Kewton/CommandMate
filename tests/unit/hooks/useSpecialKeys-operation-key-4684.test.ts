@@ -100,3 +100,42 @@ describe('[#4684 I1] one call is one fetch, also when it fails (negative control
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// t3 (review b P2, E22; enabler-repro-4684-r1 §4 R8〜R10): a call after the first one's answer
+// (or failure) has landed is a new key too — not only two calls in a row.
+// ---------------------------------------------------------------------------
+
+/** Let the first call's `.then` / `.catch` run before the next call. */
+const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+const LANDED_FIRSTS = [
+  ['a network failure, after its .catch ran (R8)', () => fetchMock.mockRejectedValueOnce(new Error('network down')), true],
+  ['a 200, after its .then ran (R9)', () => {}, false],
+  ['a 500, after its .then ran (R10)', () => fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ error: 'x' }) } as Response), false],
+] as const;
+
+const LANDED_ROWS = INSTANCES.flatMap(([instance, instanceId]) =>
+  LANDED_FIRSTS.map(([first, arm, logged]) => [instance, first, instanceId, arm, logged] as const));
+
+describe('[#4684 I1] t3: the call after the first one landed carries a new key (E22)', () => {
+  it.each(LANDED_ROWS)('%s, %s: the next call is another request with another key, the same keys', async (_instance, _first, instanceId, arm, logged) => {
+    arm();
+    const { result } = renderHook(() => useSpecialKeys(WORKTREE_ID, 'claude', instanceId));
+
+    act(() => result.current(['C-c']));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await flush();
+    if (logged) expect(console.error).toHaveBeenCalled();
+    else expect(console.error).not.toHaveBeenCalled();
+
+    act(() => result.current(['C-c']));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const [a, b] = bodies();
+    expect(a.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).not.toBe(a.operationKey);
+    expect(b.keys).toEqual(a.keys);
+  });
+});

@@ -143,3 +143,44 @@ describe('[#4684 §4] T-H2: a replayed 200 is read as today (negative control)',
     expect(console.error).toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// t3 (review b P2, E23; enabler-repro-4684-r1 §4 R5〜R7): the press after a failed press is a new key.
+// ---------------------------------------------------------------------------
+
+const FAILED_PRESSES = [
+  ['a 500 (R5)', () => fetchMock.mockResolvedValueOnce({ ok: false, status: 500, statusText: 'x', json: async () => ({ error: 'x' }) } as Response)],
+  ['a network failure (R6)', () => fetchMock.mockRejectedValueOnce(new Error('network down'))],
+  ['a 409 SEND_OPERATION_IN_PROGRESS (R7)', () => fetchMock.mockResolvedValueOnce({
+    ok: false,
+    status: 409,
+    statusText: 'Conflict',
+    json: async () => ({ error: 'x', code: 'SEND_OPERATION_IN_PROGRESS', sendOutcome: 'unknown' }),
+  } as Response)],
+] as const;
+
+const FAILED_PRESS_ROWS = INSTANCES.flatMap(([instance, instanceId]) =>
+  FAILED_PRESSES.map(([failure, arm]) => [instance, failure, instanceId, arm] as const));
+
+describe('[#4684 I1] t3: the press after a failed press carries a new key (E23)', () => {
+  it.each(FAILED_PRESS_ROWS)('%s, after %s: the next press (1 s later) is another request with another key, the same body', async (_instance, _failure, instanceId, arm) => {
+    arm();
+    render(<InterruptButton worktreeId="wt-4684" cliToolId="claude" instanceId={instanceId} />);
+
+    press();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await settled();
+    now += 1_000;
+    press();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await settled();
+
+    const [a, b] = bodies();
+    expect(a.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).not.toBe(a.operationKey);
+    const { operationKey: _a, ...restA } = a;
+    const { operationKey: _b, ...restB } = b;
+    expect(restB).toEqual(restA);
+  });
+});

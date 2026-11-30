@@ -9,8 +9,7 @@
  * without duplicating the fetch logic (DRY).
  *
  * Issue #869: `instanceId` is included only when it differs from the primary
- * instance (`=== cliToolId`), preserving byte-for-byte the pre-#869 request body
- * for every primary-instance send.
+ * instance (`=== cliToolId`): the primary instance sends no `instanceId`.
  *
  * Issue #4684: every call carries a new `operationKey` (#4673's key), so the server types one
  * press once even when the browser's network layer resends its POST.
