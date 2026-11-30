@@ -258,6 +258,18 @@ export interface SendUnknownEntry {
   via?: 'pane';
 }
 
+/**
+ * Issue #4638 S15 t3 (I-2′): the person's yes to sending again the text of the one "did it arrive?" item a
+ * composer asked about — the draft `key` that holds it (its split's; another split's is read only), its
+ * `text` and its `target`. Held by that composer only until the send it was given for is handed over (it
+ * then goes with that send's row) or returns early; never kept anywhere else.
+ */
+export interface ConfirmedSendUnknown {
+  key: string;
+  text: string;
+  target: string;
+}
+
 /** Issue #4638: what {@link writeSendUnknownMark} is asked to do to a draft's set. */
 export type SendMarkChange =
   /** The awaited road's mark (null: it goes); the pane's entries stay. */
@@ -630,22 +642,6 @@ export function writeSendUnknownMark(draftKey: string, change: SendMarkChange | 
   const entries = readDraft(draftKey).sendEntries;
   sendMarkListeners.get(draftKey)?.forEach((listener) => listener(entries, marks));
   return marks;
-}
-
-/**
- * Issue #4638: the person confirmed sending again the text of a pane entry (`target` and `text`), and that
- * send was handed to the pane's optimistic layer — this page only (a reload asks again). Its delivery lets
- * the entry go even while the row it asked about is still unknown (R4 TC12: the confirmed resend is what
- * the entry waits for); an unconfirmed delivery of the same text (the chat surface) does not.
- */
-const confirmedPaneResends = new Set<string>();
-const confirmedPaneResendKey = (target: string, text: string): string => `${target}\u0000${text}`;
-export function notePaneResendConfirmed(target: string, text: string): void {
-  confirmedPaneResends.add(confirmedPaneResendKey(target, text));
-}
-/** Issue #4638: whether a confirmed resend of `text` to `target` was noted — and it is taken (once). */
-export function takePaneResendConfirmed(target: string, text: string): boolean {
-  return confirmedPaneResends.delete(confirmedPaneResendKey(target, text));
 }
 
 /**

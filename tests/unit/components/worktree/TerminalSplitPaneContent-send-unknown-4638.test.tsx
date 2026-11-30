@@ -1364,6 +1364,80 @@ describe('[#4638 S15 t3 T-α・I-2′ 1・2] the yes for A is for A’s one send
   });
 });
 
+describe('[#4638 S15 t3 T-α・I-2′ 1・2] the yes names the item asked about, and lives only while its send does (μ1・μ3・μ4, stage 2)', () => {
+  it('split 1 asks about split 0’s A; split 1’s own A turns unknown meanwhile; ［送り直す］: the item found first is another — asked again, POST +0', async () => {
+    render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    const own = held();
+    queue.push(own.answer);
+    await send(A, 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    queue.push(u1);
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    await send(A, 1);
+    expect(confirmRow(1), 'split 1 asks about split 0’s A').not.toBeNull();
+    await own.settle(u1);
+    expect(paneEntries(1)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    await pressYes(1);
+    expect(confirmRow(1), 'split 1’s own A is another item: asked').not.toBeNull();
+    expect(posts).toHaveLength(2);
+    await expectAskedThenOneMore(A, 1);
+  });
+
+  it('the To question up with A’s yes; the text edited to B and back to A; the To’s ［はい］: A is asked again, POST +0', async () => {
+    await renderPane();
+    await sentUnknown(A);
+    act(() => {
+      returnRetargetedText(getSplitDraftKey(WT, 0), { text: A, tag: newRetargetTag({ instanceId: 'codex', cliToolId: 'codex' }) });
+    });
+    await flush();
+    await pressEnter();
+    expect(confirmRow()).not.toBeNull();
+    await pressYes();
+    expect(composer().getByTestId('message-input-retarget-confirm')).toBeInTheDocument();
+    type(B);
+    await flush();
+    type(A);
+    await flush();
+    await act(async () => {
+      fireEvent.click(composer().getByTestId('message-input-retarget-confirm-yes'));
+    });
+    await flush();
+    expect(confirmRow(), 'the edit let the yes go: A is asked').not.toBeNull();
+    expect(posts).toHaveLength(1);
+  });
+
+  it('(control) the To question up with A’s yes, no edit; the To’s ［はい］: the yes goes on with this send — sent once (+1, new key)', async () => {
+    await renderPane();
+    await sentUnknown(A);
+    act(() => {
+      returnRetargetedText(getSplitDraftKey(WT, 0), { text: A, tag: newRetargetTag({ instanceId: 'codex', cliToolId: 'codex' }) });
+    });
+    await flush();
+    await pressEnter();
+    await pressYes();
+    queue.push(s1(A));
+    await act(async () => {
+      fireEvent.click(composer().getByTestId('message-input-retarget-confirm-yes'));
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush(50);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.operationKey).not.toBe(posts[0]!.operationKey);
+    expect(confirmRow()).toBeNull();
+    expect(paneEntries(), 'the confirmed resend arrived').toEqual([]);
+  });
+});
+
 describe('[#4638 S15 t3 T-α′・I-2′ 1] an awaited mark X and a pane entry B in one key: the yes for X does not pass B (μ4)', () => {
   it('B unknown (pane), X unknown (the brief choice, awaited) → X asked, ［送り直す］, the preview fails → B: asked, POST +0', async () => {
     const X = 'the awaited text';

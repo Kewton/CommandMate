@@ -3,6 +3,7 @@ import { useTranslations } from 'next-intl';
 import {
   usePendingMessages,
   isSendOutcomeUnknown,
+  type OptimisticResendOf,
   type OptimisticSendOptions,
   type UsePendingMessagesResult,
 } from '@/hooks/usePendingMessages';
@@ -19,7 +20,6 @@ import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
 import {
   returnRetargetedText,
   sendUnknownMarkTarget,
-  takePaneResendConfirmed,
   writeSendUnknownMark,
   type RetargetedText,
 } from '@/lib/drafts/message-draft';
@@ -125,19 +125,25 @@ export function useOptimisticPaneMessages({
     (content: string, options: OptimisticSendOptions) => {
       if (markKey === undefined) return;
       const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
-      // A confirmed resend that did not arrive is unknown again: the next one asks again.
-      takePaneResendConfirmed(target, content);
+      // A confirmed resend that did not arrive is unknown again: its yes went with its row (the next asks).
       writeSendUnknownMark(markKey, { add: { text: content, target, via: 'pane' } });
     },
     [markKey, worktreeId],
   );
   const onDelivered = useCallback(
-    (content: string, options: OptimisticSendOptions, { liveSame }: { liveSame: boolean }) => {
+    (content: string, options: OptimisticSendOptions, { liveSame, resendOf }: { liveSame: boolean; resendOf?: OptimisticResendOf }) => {
       if (markKey === undefined) return;
       const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
-      const confirmed = takePaneResendConfirmed(target, content);
-      if (liveSame && !confirmed) return;
-      writeSendUnknownMark(markKey, { release: { text: content, target, via: 'pane' } });
+      const entry = { text: content, target, via: 'pane' as const };
+      // Issue #4638 S15 t3 (I-2′ 3): the person's confirmed resend of the item asked about arrived — the
+      // item goes from the key that holds it (another split's too: P2), and from this split's own.
+      if (resendOf !== undefined && resendOf.text === content && resendOf.target === target) {
+        writeSendUnknownMark(resendOf.key, { release: entry });
+        if (resendOf.key !== markKey) writeSendUnknownMark(markKey, { release: entry });
+        return;
+      }
+      if (liveSame) return;
+      writeSendUnknownMark(markKey, { release: entry });
     },
     [markKey, worktreeId],
   );

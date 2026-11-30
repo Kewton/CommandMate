@@ -434,11 +434,21 @@ const ROAD_TABLE: RoadRow[] = [
     ops: [],
   },
   {
-    writer: '#4503 の印 (writeSendUnknownMark: sendMark)',
+    // Issue #4638 S15 (change C, the person's yes 11-30 14:36): the set's writers — the composer's awaited
+    // mark (`markSendUnknown`) and its release of a confirmed brief-choice resend's item (`writeSendMark`),
+    // and the pane layer's add / release (`useOptimisticPaneMessages`: its own key and, for a confirmed
+    // resend, the key that holds the item — another split's too) — all reach the composers showing the
+    // draft through this one in-page notice (`subscribeSendMark` → `holdMarks`).
+    writer: '#4503・#4638 の印 (writeSendUnknownMark: sendMark — set / add / release, any key)',
     site: { file: LIB, line: /writeRetarget\(draftKey, \{ kind: 'sendMark'/ },
-    road: 'markSendUnknown (no return, its own memory)',
-    needs: ['generation'],
-    carries: () => assignedParts(blockAfter(source(MI), /const markSendUnknown = useCallback\(/)),
+    road: 'the in-page notice (subscribeSendMark)',
+    needs: ['generation', 'tags'],
+    // What the notice hands the composers and what the composer's listener holds (`holdMarks`): both.
+    carries: () => {
+      const told = partsOf(noticeArgs('writeSendUnknownMark'));
+      const listener = blockAfter(source(MI), /subscribeSendMark\(draftKey, \(/);
+      return partsOf(listener.match(/holdMarks\(draftKey, ([^)]*)\)/)?.[1] ?? '').filter((part) => told.includes(part));
+    },
     ops: [],
   },
   {

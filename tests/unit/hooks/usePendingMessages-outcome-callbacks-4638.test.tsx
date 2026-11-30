@@ -270,3 +270,60 @@ describe('[#4638 S15 R-g] React StrictMode: each callback once, no warning (P2-1
     expect(errors).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * Issue #4638 S15 t3 (I-2′ 3, reinstruct-4638-term-s15-t3.md T-γ's endings the face cannot make): the yes of a
+ * confirmed resend (`options.resendOf`) goes with its row — never into what is sent, told with that row's
+ * delivery only, and gone when the row ends another way: the caller's gate hold (`SEND_HELD_BY_GATE`) and the
+ * page's not-sent refusal (`isNotSent`). A later unconfirmed row of the same text is told without it (μ7).
+ */
+describe('[#4638 S15 t3 T-γ・I-2′ 3] the yes of a confirmed resend lives and goes with its row', () => {
+  const YES = { key: 'draft-split-0', text: 'hello', target: 'w1\u0000claude' };
+  const RESEND: OptimisticSendOptions = { ...OPTIONS, resendOf: YES };
+
+  it('the row’s S1: onDelivered tells its yes; what is sent carries none', async () => {
+    const onDelivered = vi.fn();
+    const sendFn = vi.fn(async (content: string) => created(content));
+    const { result } = renderPending(sendFn, { onDelivered });
+    act(() => result.current.sendOptimistic('hello', RESEND));
+    await flush();
+    expect(sendFn.mock.calls).toEqual([['hello', OPTIONS]]);
+    expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: false, resendOf: YES }]]);
+  });
+
+  it('the row’s echo (still sending): onDelivered tells its yes', async () => {
+    const onDelivered = vi.fn();
+    const { sendFn } = deferredSend();
+    const { result, rerender } = renderPending(sendFn, { onDelivered });
+    act(() => result.current.sendOptimistic('hello', RESEND));
+    await flush();
+    rerender({ serverMessages: [echo('hello', 'srv-1')], connectivity: ONLINE });
+    await flush();
+    expect(onDelivered.mock.calls).toEqual([['hello', OPTIONS, { liveSame: false, resendOf: YES }]]);
+  });
+
+  it.each([
+    ['the caller’s gate holds it (SEND_HELD_BY_GATE)', { sendNotSent: 'held' as const }, {}],
+    ['the page’s gate refuses it (isNotSent)', 'refused', { isNotSent: (e: unknown) => e === 'refused', onNotSent: () => undefined }],
+  ])('%s; then an unconfirmed row of the same text arrives: told without a yes', async (_name, first, extra) => {
+    const onDelivered = vi.fn();
+    let call = 0;
+    const sendFn = vi.fn(async (content: string) => {
+      call += 1;
+      if (call === 1) {
+        if (first === 'refused') throw first;
+        return first;
+      }
+      return created(content);
+    });
+    const { result } = renderPending(sendFn, { onDelivered }, extra as Partial<UsePendingMessagesOptions>);
+    act(() => result.current.sendOptimistic('hello', RESEND));
+    await flush();
+    expect(onDelivered).not.toHaveBeenCalled();
+    act(() => result.current.sendOptimistic('hello', OPTIONS));
+    await flush();
+    expect(onDelivered.mock.calls).toHaveLength(1);
+    expect(onDelivered.mock.calls[0]![2]).not.toHaveProperty('resendOf', YES);
+    expect((onDelivered.mock.calls[0]![2] as { resendOf?: unknown }).resendOf).toBeUndefined();
+  });
+});
