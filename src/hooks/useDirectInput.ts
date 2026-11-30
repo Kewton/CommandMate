@@ -52,6 +52,7 @@ import { NAV_KEY_REFRESH_DELAY_MS } from '@/config/ui-feedback-config';
 import { MAX_DIRECT_INPUT_EVENTS, type DirectInputEvent } from '@/types/direct-input';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage, isHandoffPageOperationRefused } from '@/lib/handoff/page-owner';
+import { newSendOperationKey } from '@/types/send-operation-key';
 
 /**
  * The single message a failure produces, as an i18n key under the `worktree`
@@ -156,12 +157,16 @@ export function useDirectInput(
       if (batch.length === 0) return;
       inFlightRef.current = true;
 
-      // Issue #869's body shape, byte-for-byte: the primary instance sends no
-      // `instanceId` at all.
+      // Issue #869: the primary instance sends no `instanceId` at all.
+      // Issue #4684: one request, one key — made here, for this batch, so a resend of this
+      // request by the browser's network layer carries it, and the next batch has its own.
       const events = batch.map((entry) => entry.event);
-      const body = instanceId && instanceId !== cliToolId
-        ? { cliToolId, events, instanceId }
-        : { cliToolId, events };
+      const body = {
+        cliToolId,
+        events,
+        ...(instanceId && instanceId !== cliToolId ? { instanceId } : {}),
+        operationKey: newSendOperationKey(),
+      };
 
       // Issue #4345 1c 再指示 1: the 401 reaches the gateway before the status is folded.
       fetchForHandoffPage(handoffOwner, `/api/worktrees/${encodeURIComponent(worktreeId)}/direct-input`, {

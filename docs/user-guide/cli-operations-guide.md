@@ -346,6 +346,8 @@ CLI は送り手の種類を次の順に読み、最初に当たったものを�
 
 > **API の打鍵の入口（Issue #4480）**: CLI のコマンドからは使いませんが、pane に打つ API の `POST /api/worktrees/<id>/terminal`（`send` として判定）・`/direct-input`（任意の文字列を打てるので `send`）・`/special-keys`（`respond`）も、本文の `origin` で同じ表に聞きます。`origin` の無い要求（画面）と `terminal` は今までどおり通り、申告の無いサーバーで antigravity に `session`・`agent`・`schedule`・`unknown`（と知らない文字列）からの要求は、何も打たず（`/terminal` は antigravity の再起動もせず）409 `TOOL_POLICY_DENIED`（`sendOutcome: "not_sent"`。`/send` と同じ本文）で断ります。`origin` が文字列でないと 400 です。
 
+> **打鍵の API の送信の操作の鍵（Issue #4684）**: `POST /api/worktrees/<id>/direct-input`・`/special-keys`・`/interrupt` の本文は、`/send` と同じ任意の欄 `operationKey`（`/^[A-Za-z0-9_-]{16,128}$/`）を取ります。同じ worktree で同じ鍵の 2 本目は打たず、1 回目の答えに `replayed: true` を付けて返します（2xx は 200。1 回目が処理中なら待ち、待ち切れたら 409 `code: SEND_OPERATION_IN_PROGRESS`・`sendOutcome: "unknown"`）。1 回目が打っていない答え（409・404）でも同じ答えの再掲になります。別の本文・別の宛先・別の route（`/send` を含む）の同じ鍵は 409 `code: SEND_OPERATION_KEY_CONFLICT`・`sendOutcome: "not_sent"` で何も打ちません。形の違う鍵は 400 です。`commandmate interrupt` は鍵を送らず、答えは今までどおりです。覚えはサーバーのメモリだけで、再起動で消えます。
+
 > **注意**: #4449 より前のサーバーに新しい CLI でつなぐと、書き込みの API が方針を判定しないため、断られる送信でもタスクやロールの設定が書かれてから `/send` が 409（exit 33）で断ることがあります。CLI とサーバーは同じ版にそろえてください。
 
 断られたときの stderr の 1 行目は `Error [TOOL_POLICY_DENIED]: <理由>`（relay は `Error [RELAY_TOOL_POLICY_DENIED]: …`）、2 行目は規約と FAQ のリンク、続いて解除の方法と、何も打っていないこと（`sent: false`）です。`--token` の警告などはその後に出ます。`ask --json` と厳格モードの `respond --json` は、stdout に `{ worktreeId, instanceId, cliToolId, "sent": false, "refusal": { code, reason, operation, origin, message, links, unlock } }`（relay は `refusal.endpoint` も）を 1 つ出します。exit 33 は送り直しても同じ結果です。再送・再指示はせず、人に申告の要否を伺います（[exit code ごとの対処](../orchestrate/exit-codes.md)）。

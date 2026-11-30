@@ -410,7 +410,7 @@ export const STAGE_2_LEDGER: readonly LedgerRow[] = [
   },
   {
     file: 'src/app/api/worktrees/[id]/special-keys/route.ts',
-    site: 'POST',
+    site: 'answerSpecialKeys',
     callee: 'sendSpecialKeysAndInvalidate',
     kind: 'decided-outside',
     reason: 'A person’s `special-keys` (the unsent bar’s Run among them): neither refused nor held, by #3952’s decision.',

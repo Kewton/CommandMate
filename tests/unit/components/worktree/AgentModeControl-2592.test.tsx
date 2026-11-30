@@ -97,7 +97,7 @@ describe('[#2592] the gate refuses every frame that is not at rest', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('/api/worktrees/w-1/special-keys');
-    expect(JSON.parse(String(init.body))).toEqual({ cliToolId: 'claude', keys: ['BTab'] });
+    expect(JSON.parse(String(init.body))).toEqual({ cliToolId: 'claude', keys: ['BTab'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   /**
@@ -144,6 +144,7 @@ describe('[#2592] the gate refuses every frame that is not at rest', () => {
       cliToolId: 'claude',
       keys: ['BTab'],
       instanceId: 'claude-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -153,7 +154,7 @@ describe('[#2592] the gate refuses every frame that is not at rest', () => {
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(String(init.body))).toEqual({ cliToolId: 'claude', keys: ['BTab'] });
+    expect(JSON.parse(String(init.body))).toEqual({ cliToolId: 'claude', keys: ['BTab'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 });
 

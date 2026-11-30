@@ -127,6 +127,7 @@ describe('OpencodeQuickKeys sends the measured key sequences (Issue #2046)', () 
       cliToolId: 'opencode',
       keys: ['C-p'],
       instanceId: 'opencode-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
     unmount();
 
@@ -136,6 +137,7 @@ describe('OpencodeQuickKeys sends the measured key sequences (Issue #2046)', () 
     expect(JSON.parse(String(fetchMock.mock.calls[1][1].body))).toEqual({
       cliToolId: 'opencode',
       keys: ['C-p'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });
@@ -238,6 +240,7 @@ describe('Issue #2046 acceptance: the shared navigation surfaces did not change'
     expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
       cliToolId: 'claude',
       keys: ['Up'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -249,6 +252,7 @@ describe('Issue #2046 acceptance: the shared navigation surfaces did not change'
     expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
       cliToolId: 'codex',
       keys: ['q'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 

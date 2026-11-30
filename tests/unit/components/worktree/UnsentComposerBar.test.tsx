@@ -71,7 +71,7 @@ describe('UnsentComposerBar (Issue #1879)', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('/api/worktrees/w-1/special-keys');
     expect(init.method).toBe('POST');
-    expect(JSON.parse(init.body as string)).toEqual({ cliToolId: 'claude', keys: ['Enter'] });
+    expect(JSON.parse(init.body as string)).toEqual({ cliToolId: 'claude', keys: ['Enter'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   it('targets a non-primary instance when one is given', async () => {
@@ -92,6 +92,7 @@ describe('UnsentComposerBar (Issue #1879)', () => {
       cliToolId: 'claude',
       keys: ['Enter'],
       instanceId: 'claude-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 

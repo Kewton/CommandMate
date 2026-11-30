@@ -261,6 +261,23 @@ sequenceDiagram
    next request. A malformed key is 400. A request with no key (the CLI, the relay notice, Timer) is answered as
    before. The keys are kept in the process's memory only (10 minutes after they settled, 1000 at most) and
    **a server restart forgets them** (a known limit).
+6. The key on the three typing routes (Issue #4684): `POST /api/worktrees/:id/direct-input`, `/special-keys` and
+   `/interrupt` take the same optional body field `operationKey` (the same type, shape and `newSendOperationKey()`).
+   The screen's entries (`useDirectInput`'s `run()`, the function `useSpecialKeys` returns, `InterruptButton`'s
+   `handleInterrupt`) make one key per call, so two presses still arrive twice (`Ctrl-C` twice, repeated Enter).
+   The memory is `/send`'s one (the 1000 keys and the 10 minutes are shared), and the fingerprint carries the
+   route's name (`routeOperationFingerprint` in `src/lib/session/send-operation-route.ts`; `/send` calls it with
+   `'send'`), so the same key on another route is 409 `SEND_OPERATION_KEY_CONFLICT` (`not_sent`, nothing typed).
+   The key is taken right after the body and the destination are checked, before the policy, the ownership and
+   the typing, and a second request is answered as on `/send` (`replayed: true`, 409 `SEND_OPERATION_IN_PROGRESS`).
+   **Unlike `/send`, a first answer that typed nothing (409 foreign, 409 policy, 404) keeps the key**
+   (`keepWhenNotSent`): the second request is that answer again. A first that ends with no answer it could make
+   still settles the key in the POST's `finally`, as a 500 with `sendOutcome: unknown` (never left in flight).
+   `/interrupt` takes it after resolving its
+   targets and before any target's `isRunning`; the second request reads no `isRunning`, and the fingerprint is the
+   body and the route only (not the resolved targets). A request with no key (the CLI's `commandmate interrupt`,
+   an older screen) is answered as before. Steady typing can push `/send`'s settled keys out sooner than
+   10 minutes, oldest first (a known limit).
 
 ### 5.3 Stop Hook Processing Flow (Claude → API → Logs/DB)
 

@@ -96,6 +96,7 @@ describe('[#2766] the request body', () => {
     expect(calls[0].body).toEqual({
       cliToolId: 'command-code',
       events: [{ type: 'key', key: 'C-a' }],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
     await act(async () => calls[0].settle());
   });
@@ -106,7 +107,7 @@ describe('[#2766] the request body', () => {
     const primary = renderHook(() => useDirectInput(WORKTREE_ID, 'command-code', 'command-code'));
     act(() => primary.result.current.send([{ type: 'text', text: 'a' }]));
     expect(calls[0].body.instanceId).toBeUndefined();
-    expect(Object.keys(calls[0].body).sort()).toEqual(['cliToolId', 'events']);
+    expect(Object.keys(calls[0].body).sort()).toEqual(['cliToolId', 'events', 'operationKey']);
     await act(async () => calls[0].settle());
 
     const secondary = renderHook(() => useDirectInput(WORKTREE_ID, 'command-code', 'command-code-2'));
