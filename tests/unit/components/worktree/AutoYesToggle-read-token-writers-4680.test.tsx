@@ -39,7 +39,7 @@ import { installRadixJsdomPolyfills } from '@tests/helpers/radix-jsdom';
 import type { AgentInstance } from '@/lib/cli-tools/types';
 import type { Worktree } from '@/types/models';
 import {
-  movedFor,
+  tokenWritersOracle,
   type Observed,
   type TokenObservation,
   type WriterRow,
@@ -490,7 +490,7 @@ defineTableTest<TokenObservation>({
       reason: '一式の読みを伴わずに別の instance の entry だけを替える道は、保留の GET でしか作れず不安定',
     },
   ],
-  oracle: (row: TableRow) => movedFor(row as unknown as WriterRow),
+  oracle: tokenWritersOracle,
   run: (row: TableRow) => {
     const r = row as unknown as WriterRow;
     return r.writer === 'Z3' ? runTile(r) : runRefactored(r);

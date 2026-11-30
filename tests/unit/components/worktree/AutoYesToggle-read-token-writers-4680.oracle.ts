@@ -106,3 +106,12 @@ export interface TokenObservation {
 export function movedFor(row: WriterRow): TokenObservation {
   return { moved: tokenMovesIn(row, row.observed) };
 }
+
+/**
+ * Table B's `oracle`: the row as the mouth hands it (a bare record), read as a
+ * {@link WriterRow}. The mouth's `oracle` field must be an imported NAME (G4), so
+ * the call site writes this one rather than a lambda.
+ */
+export function tokenWritersOracle(row: Record<string, unknown>): TokenObservation {
+  return movedFor(row as unknown as WriterRow);
+}
