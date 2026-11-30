@@ -36,3 +36,12 @@ export function fixtureOracle(row: TableRow): string {
   return row.viewer === 'file' ? 'file viewer' : 'nothing';
 }
 
+
+/**
+ * An oracle that answers every row the same. Only a table that declares its
+ * other values `alike` (with a reason) can be built on it, and then every row
+ * observes the same thing — the vacuity check's positive control.
+ */
+export function sameAnswerOracle(_row: TableRow): string {
+  return 'same';
+}

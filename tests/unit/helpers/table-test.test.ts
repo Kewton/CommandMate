@@ -18,10 +18,21 @@
  *
  * The row cases call the pure core (`buildTable`, `checkObservations`,
  * `assertRow`, `vacuityDecision`) directly, which is why those do not have to
- * import vitest beyond `expect`. `defineTableTest` itself is exercised once,
+ * import vitest beyond `expect`. `defineTableTest` itself is exercised on two
+ * paths. The default registration (vitest's own `describe` / `it`) runs once,
  * through the pass-through table, at collection time — a `describe()` cannot be
- * registered from inside a running `it()` — and once with a deficient table, to
- * prove it throws during collection instead of swallowing the defect.
+ * registered from inside a running `it()` — and later `it`s read what it did:
+ * the `run` spy's calls (count and arguments, in row order) and every collected
+ * task's `result.state` (rows and the vacuity `it` must all be `pass`). A
+ * substitute registration (`defineTableTest(spec, register)`) records the bodies
+ * instead, and a real `it` runs them: a row whose `run` disagrees with its
+ * `oracle` rejects with the `expect` failure, a table whose rows all observed
+ * the same thing makes the vacuity body throw `vacuous-observation` (the only
+ * place an empty vacuity body, or one that never checks, turns red), a differing
+ * table passes, a partly-run table skips with the counts, and a deficient table
+ * throws out of `defineTableTest` having registered nothing and called nothing.
+ * What (iii) does not see — a default path whose bodies differ from the
+ * substitute path's — is what the default-path reads above see.
  *
  * A table is checked before `run` is called (T2 / T3): the spies below prove
  * `buildTable` reaches neither `run` nor anything but `oracle`.
@@ -40,9 +51,10 @@ import {
   VACUOUS_OBSERVATION_IT_NAME,
   type AxisSpec,
   type Observation,
+  type TableRow,
   type TableSpec,
 } from '@tests/helpers/table-test';
-import { fixtureLabel, fixtureOracle } from './table-test-fixture.oracle';
+import { fixtureLabel, fixtureOracle, sameAnswerOracle } from './table-test-fixture.oracle';
 
 /** The oracle the axis-discrimination controls use: only `flag` changes it. */
 function flagOracle(row: Record<string, unknown>): string {
@@ -217,6 +229,12 @@ describe('missing tables are each red with their own kind, before run, on 1/2/3 
     });
     expect(error.kind).toBe('exclude-without-reason');
     expect(error.detail).toContain('no reason');
+  });
+
+  it('alike-without-reason: the detail names the axis and the value, literally', () => {
+    const error = buildError(defectSpec('alike-without-reason', 1));
+    expect(error.kind).toBe('alike-without-reason');
+    expect(error.detail).toBe('a0="on" is alike without a reason');
   });
 
   it('neutral-not-in-values: the detail names the value that is missing', () => {
@@ -398,6 +416,31 @@ describe('discrimination reads the oracle only (T3)', () => {
     expect(error.detail).toContain('gate="on" has no comparable row');
   });
 
+  it('a value that differs only from its excluded neutral counterpart is red, and that counterpart never reaches the oracle', () => {
+    // `gate=on` answers differently from `gate=off` only in the rows the
+    // exclusion drops, so there is nothing to compare. The oracle throws on an
+    // excluded row: handing it one would surface as a raw Error, not the kind.
+    const oracle = vi.fn((row: TableRow) => {
+      if (row.gate === 'off') throw new Error(`the oracle was handed an excluded row: ${JSON.stringify(row)}`);
+      return `${String(row.other)}:${String(row.gate)}`;
+    });
+    const error = buildError({
+      name: 'excluded-counterpart',
+      axes: {
+        other: { values: ['x', 'y'], neutral: 'x' },
+        gate: { values: ['off', 'on'], neutral: 'off' },
+      },
+      exclude: [{ when: (row) => row.gate === 'off', reason: 'the gate-off rows are covered elsewhere' }],
+      oracle,
+      run: () => 'unused',
+    });
+    expect(error.kind).toBe('value-not-discriminated');
+    expect(error.detail).toBe('gate="on" has no comparable row');
+    // `other=y` was judged against `other=x` (both kept); no excluded row was asked.
+    expect(oracle).toHaveBeenCalled();
+    expect(oracle.mock.calls.map(([row]) => row)).not.toContainEqual(expect.objectContaining({ gate: 'off' }));
+  });
+
   it('negative control: the same value declared alike with a reason passes', () => {
     const built = buildTable({
       name: 'file-viewer-alike',
@@ -457,6 +500,18 @@ describe('assertRow and vacuityDecision are the mouth`s row and skip decisions',
         2
       )
     ).toThrow(TableSpecError);
+    try {
+      vacuityDecision(
+        [
+          { row: { a: 0 }, observation: 'same' },
+          { row: { a: 1 }, observation: 'same' },
+        ],
+        2
+      );
+    } catch (error) {
+      expect((error as TableSpecError).kind).toBe('vacuous-observation');
+    }
+    expect.assertions(2);
   });
 
   it('vacuityDecision passes a complete table whose observations differ', () => {
@@ -472,6 +527,13 @@ describe('assertRow and vacuityDecision are the mouth`s row and skip decisions',
   });
 });
 
+/**
+ * The pass-through table's product: answers what the oracle answers, and
+ * records every call so a later `it` can hold the calls to the rows (i).
+ */
+const passThroughRun = vi.fn((row: TableRow) => fixtureOracle(row));
+let passThroughHandle: ReturnType<typeof defineTableTest> | null = null;
+
 describe('pass-through: the mouth registers rows and a vacuity it', () => {
   const handle = defineTableTest({
     name: 'pass-through',
@@ -481,8 +543,9 @@ describe('pass-through: the mouth registers rows and a vacuity it', () => {
     },
     exclude: [{ when: (row) => row.layer === 'outside' && row.viewer === 'file', reason: 'undisplayable pair' }],
     oracle: fixtureOracle,
-    run: fixtureOracle,
+    run: passThroughRun,
   });
+  passThroughHandle = handle;
 
   it('the handle holds rows = product - excluded, and itNames ends with the vacuity it', () => {
     expect(handle.total).toBe(4);
@@ -507,6 +570,28 @@ describe('pass-through: the mouth registered exactly the rows and the vacuity it
   it('the vacuity it is named so a reader sees what it asserts', () => {
     expect(VACUOUS_OBSERVATION_IT_NAME).toContain('not all deeply equal');
   });
+
+  it('(i) run was called once per row, with each row, in row order', () => {
+    expect(passThroughHandle).not.toBeNull();
+    const rows = (passThroughHandle as NonNullable<typeof passThroughHandle>).rows;
+    // The fixture oracle answers every row differently, so a row body that
+    // compared the wrong row (or the oracle with itself) cannot pass by luck.
+    expect(new Set(rows.map(fixtureOracle)).size).toBe(rows.length);
+    expect(passThroughRun).toHaveBeenCalledTimes(rows.length);
+    expect(passThroughRun.mock.calls).toStrictEqual(rows.map((row) => [row]));
+  });
+
+  it('(ii) every row task and the vacuity task passed (a skip or no result is red)', (ctx) => {
+    const tasks = suiteTasks(ctx.task.file as unknown as TaskNode, 'pass-through');
+    expect(tasks).not.toBeNull();
+    const states = (tasks as TaskNode[]).map((task) => ({ name: task.name, state: task.result?.state ?? 'no result' }));
+    expect(states).toEqual([
+      { name: 'layer=outside, viewer=none', state: 'pass' },
+      { name: 'layer=inside, viewer=none', state: 'pass' },
+      { name: 'layer=inside, viewer=file', state: 'pass' },
+      { name: 'observed rows are not all deeply equal (layer x viewer)', state: 'pass' },
+    ]);
+  });
 });
 
 /** A vitest task tree node, as much of it as these tests read. */
@@ -514,16 +599,23 @@ interface TaskNode {
   name: string;
   type: string;
   tasks?: TaskNode[];
+  result?: { state?: string };
+}
+
+/** The tasks of the suite called `name` anywhere under `root`. */
+function suiteTasks(root: TaskNode, name: string): TaskNode[] | null {
+  if (root.type === 'suite' && root.name === name && root.tasks) return root.tasks;
+  for (const child of root.tasks ?? []) {
+    const found = suiteTasks(child, name);
+    if (found !== null) return found;
+  }
+  return null;
 }
 
 /** Names of the tasks of the suite called `name` anywhere under `root`. */
 function suiteTitles(root: TaskNode, name: string): string[] | null {
-  if (root.type === 'suite' && root.name === name && root.tasks) return root.tasks.map((task) => task.name);
-  for (const child of root.tasks ?? []) {
-    const found = suiteTitles(child, name);
-    if (found !== null) return found;
-  }
-  return null;
+  const tasks = suiteTasks(root, name);
+  return tasks === null ? null : tasks.map((task) => task.name);
 }
 
 describe('a deficient table throws during collection instead of registering', () => {
@@ -551,5 +643,195 @@ describe('a deficient table throws during collection instead of registering', ()
   it('the defect is thrown with its kind and the product was never called', () => {
     expect(collected.kind).toBe('empty-table');
     expect(collected.runCalls).toBe(0);
+  });
+});
+
+/** What the fake `ctx.skip` throws — like vitest's own, it does not return. */
+class SkipSignal extends Error {
+  constructor(readonly note: string | undefined) {
+    super(`skipped: ${String(note)}`);
+    this.name = 'SkipSignal';
+  }
+}
+
+/** The context a recorded body is run with: only `skip`, as a spy that throws. */
+interface FakeContext {
+  skip: ReturnType<typeof vi.fn<(note?: string) => never>>;
+}
+
+function fakeContext(): FakeContext {
+  return {
+    skip: vi.fn<(note?: string) => never>((note?: string) => {
+      throw new SkipSignal(note);
+    }),
+  };
+}
+
+interface RecordedIt {
+  name: string;
+  body: (ctx: FakeContext) => unknown;
+}
+
+/**
+ * A substitute registration: `describe` records its name and runs its body at
+ * once (as collection does), `it` records the name and the body without running
+ * it. The bodies are then run by hand inside a real `it`.
+ */
+function recordingRegister(): {
+  describes: string[];
+  its: RecordedIt[];
+  register: { describe: (name: string, body: () => void) => void; it: (name: string, body: (ctx: FakeContext) => unknown) => void };
+} {
+  const describes: string[] = [];
+  const its: RecordedIt[] = [];
+  return {
+    describes,
+    its,
+    register: {
+      describe: (name, body) => {
+        describes.push(name);
+        body();
+      },
+      it: (name, body) => {
+        its.push({ name, body });
+      },
+    },
+  };
+}
+
+/** Run a recorded body as a promise, whether it is sync or async. */
+function runBody(recorded: RecordedIt, ctx: FakeContext = fakeContext()): Promise<unknown> {
+  return Promise.resolve().then(() => recorded.body(ctx));
+}
+
+const PASS_THROUGH_AXES = {
+  layer: { values: ['outside', 'inside'], neutral: 'outside', label: fixtureLabel },
+  viewer: { values: ['none', 'file'], neutral: 'none', label: fixtureLabel },
+} satisfies Record<string, AxisSpec>;
+
+const PASS_THROUGH_EXCLUDE = [
+  { when: (row: TableRow) => row.layer === 'outside' && row.viewer === 'file', reason: 'undisplayable pair' },
+];
+
+describe('a substitute register: the recorded bodies hold the rows and the vacuity check', () => {
+  it('(iii-a) a row whose run disagrees with its oracle rejects with the expect failure', async () => {
+    const recorder = recordingRegister();
+    const handle = defineTableTest(
+      {
+        name: 'run-disagrees',
+        axes: PASS_THROUGH_AXES,
+        exclude: PASS_THROUGH_EXCLUDE,
+        oracle: fixtureOracle,
+        run: () => 'not what the oracle says',
+      },
+      recorder.register
+    );
+    expect(recorder.describes).toEqual(['run-disagrees']);
+    expect(recorder.its.map((entry) => entry.name)).toEqual(handle.itNames);
+    const rows = recorder.its.slice(0, -1);
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      const failure = await runBody(row).then(
+        () => null,
+        (error: unknown) => error
+      );
+      expect(failure).not.toBeNull();
+      expect(failure).not.toBeInstanceOf(TableSpecError);
+      expect(failure).toMatchObject({ name: 'AssertionError' });
+    }
+  });
+
+  it('(iii-b) a table whose rows all observed the same thing makes the vacuity body throw, without skipping', async () => {
+    const recorder = recordingRegister();
+    defineTableTest(
+      {
+        name: 'all-alike',
+        axes: {
+          flag: {
+            values: ['off', 'on'],
+            neutral: 'off',
+            alike: [{ value: 'on', reason: 'declared identical, so only the observations can say the table is empty' }],
+          },
+        },
+        oracle: sameAnswerOracle,
+        run: sameAnswerOracle,
+      },
+      recorder.register
+    );
+    expect(recorder.its).toHaveLength(3);
+    const vacuity = recorder.its[recorder.its.length - 1];
+    for (const row of recorder.its.slice(0, -1)) await expect(runBody(row)).resolves.toBeUndefined();
+    const ctx = fakeContext();
+    const failure = await runBody(vacuity, ctx).then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(TableSpecError);
+    expect((failure as TableSpecError).kind).toBe('vacuous-observation');
+    expect(ctx.skip).not.toHaveBeenCalled();
+  });
+
+  it('(iii-c) observations that differ pass the vacuity body, without skipping', async () => {
+    const recorder = recordingRegister();
+    defineTableTest(
+      {
+        name: 'differing',
+        axes: PASS_THROUGH_AXES,
+        exclude: PASS_THROUGH_EXCLUDE,
+        oracle: fixtureOracle,
+        run: fixtureOracle,
+      },
+      recorder.register
+    );
+    expect(recorder.its).toHaveLength(4);
+    for (const row of recorder.its.slice(0, -1)) await expect(runBody(row)).resolves.toBeUndefined();
+    const ctx = fakeContext();
+    await expect(runBody(recorder.its[3], ctx)).resolves.toBeUndefined();
+    expect(ctx.skip).not.toHaveBeenCalled();
+  });
+
+  it('(iii-c) after only one row ran, the vacuity body skips and says how partial', async () => {
+    const recorder = recordingRegister();
+    defineTableTest(
+      {
+        name: 'partly-run',
+        axes: PASS_THROUGH_AXES,
+        exclude: PASS_THROUGH_EXCLUDE,
+        oracle: fixtureOracle,
+        run: fixtureOracle,
+      },
+      recorder.register
+    );
+    expect(recorder.its).toHaveLength(4);
+    await expect(runBody(recorder.its[0])).resolves.toBeUndefined();
+    const ctx = fakeContext();
+    await expect(runBody(recorder.its[3], ctx)).rejects.toBeInstanceOf(SkipSignal);
+    expect(ctx.skip).toHaveBeenCalledTimes(1);
+    expect(ctx.skip).toHaveBeenCalledWith('3 行中 1 行だけ観測（-t の絞りか失敗の行）');
+  });
+
+  it('(iv) a deficient table throws out of defineTableTest, registers nothing and never calls run', () => {
+    const recorder = recordingRegister();
+    const run = vi.fn((row: TableRow) => fixtureOracle(row));
+    let thrown: unknown = null;
+    try {
+      defineTableTest(
+        {
+          name: 'deficient-with-register',
+          axes: PASS_THROUGH_AXES,
+          exclude: [{ when: () => true, reason: 'every row is covered elsewhere' }],
+          oracle: fixtureOracle,
+          run,
+        },
+        recorder.register
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(TableSpecError);
+    expect((thrown as TableSpecError).kind).toBe('empty-table');
+    expect(recorder.describes).toEqual([]);
+    expect(recorder.its).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
   });
 });

@@ -36,7 +36,11 @@
  * from a module under `tests/` whose file ends in `.oracle`, or a member of a
  * namespace import from such a module. A call with no `oracle`, an inline
  * function, a local name, a name from another module, or a `.oracle` outside
- * `tests/` (`@/x.oracle`) is red. A scan that found no caller is red.
+ * `tests/` (`@/x.oracle`) is red. So is a spec that is not an object literal
+ * (`defineTableTest(spec)`), or one whose spread may carry `oracle` (a spread
+ * after the `oracle` property, or a spread with no `oracle` property). A
+ * namespace call (`tt.defineTableTest(…)`) is a caller too. A scan that found
+ * no caller is red.
  *
  * ## Out of scope
  *
@@ -45,15 +49,18 @@
  * (`import('@/lib/' + name)`), an alias chain hidden behind arithmetic, a file
  * git does not track (never scanned), and `import { A }` where `A` is in fact
  * only a type (this guard cannot know, so it stays conservative — write
- * `import type`). G3: a scan that read zero files is itself red, so a broken
- * glob cannot make every claim true for the wrong reason.
+ * `import type`). A helper imported with a `.js` specifier that names a `.ts`
+ * file (`./helper.js` → `helper.ts`) is not followed. G3: a scan that read zero
+ * files is itself red, so a broken glob cannot make every claim true for the
+ * wrong reason.
  *
  * @vitest-environment node
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 
@@ -541,6 +548,8 @@ describe('oracle independence — detector control (literal sources)', () => {
       red: true,
       target: 'src/x.json',
     },
+    { title: "a bare relative `'../../src'` is under src/", source: "import x from '../../src';", red: true, target: 'src' },
+    { title: "exactly `'src'` is under src/", source: "import x from 'src';", red: true, target: 'src' },
     { title: '`import { type A, b } from @/`', source: "import { type A, b } from '@/lib/auto-yes-state';", red: true },
     { title: '`import type { A } from @/`', source: "import type { A } from '@/lib/auto-yes-state';", red: false },
     { title: '`import { type A } from @/`', source: "import { type A } from '@/lib/auto-yes-state';", red: false },
@@ -621,72 +630,108 @@ describe('G4 detector control — the oracle must come from *.oracle', () => {
     return null;
   };
 
-  const CASES: readonly { title: string; source: string; red: boolean }[] = [
+  const IMPORT_MOUTH = "import { defineTableTest } from '@tests/helpers/table-test';\n";
+  const IMPORT_ORACLE = "import { fixtureOracle } from './fixture.oracle';\n";
+
+  /** A caller source, and the violation it must produce (`null`: none). */
+  const CASES: readonly {
+    title: string;
+    source: string;
+    file?: string;
+    violation: { oracle: string | null; reason: string } | null;
+  }[] = [
     {
       title: 'a name imported from *.oracle is green',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { fixtureOracle } from './fixture.oracle';\ndefineTableTest({ oracle: fixtureOracle, run: fixtureOracle });",
-      red: false,
+      source: `${IMPORT_MOUTH}${IMPORT_ORACLE}defineTableTest({ oracle: fixtureOracle, run: fixtureOracle });`,
+      violation: null,
     },
     {
       title: 'the `{ oracle }` shorthand from *.oracle is green',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { oracle } from './fixture.oracle';\ndefineTableTest({ oracle });",
-      red: false,
+      source: `${IMPORT_MOUTH}import { oracle } from './fixture.oracle';\ndefineTableTest({ oracle });`,
+      violation: null,
     },
     {
       title: 'a namespace member from *.oracle is green',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nimport * as fixture from './fixture.oracle';\ndefineTableTest({ oracle: fixture.fixtureOracle });",
-      red: false,
+      source: `${IMPORT_MOUTH}import * as fixture from './fixture.oracle';\ndefineTableTest({ oracle: fixture.fixtureOracle });`,
+      violation: null,
+    },
+    {
+      title: 'a spread before the oracle property cannot carry it (green)',
+      source: `${IMPORT_MOUTH}${IMPORT_ORACLE}const base = { run: fixtureOracle };\ndefineTableTest({ ...base, oracle: fixtureOracle });`,
+      violation: null,
+    },
+    {
+      title: 'a second argument is not the spec (green)',
+      source: `${IMPORT_MOUTH}${IMPORT_ORACLE}defineTableTest({ oracle: fixtureOracle, run: fixtureOracle }, register);`,
+      violation: null,
     },
     {
       title: 'an alias of defineTableTest is still a caller (inline oracle)',
-      source:
-        "import { defineTableTest as dtt } from '@tests/helpers/table-test';\ndtt({ oracle: (row) => row });",
-      red: true,
+      source: "import { defineTableTest as dtt } from '@tests/helpers/table-test';\ndtt({ oracle: (row) => row });",
+      violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
+    },
+    {
+      title: 'a namespace call of the mouth is still a caller (inline oracle)',
+      source: "import * as tt from '@tests/helpers/table-test';\ntt.defineTableTest({ oracle: (row) => row });",
+      violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
+    },
+    {
+      title: 'a .tsx caller with JSX and an inline oracle is red',
+      file: join(TESTS_DIR, 'unit', 'helpers', 'sample.test.tsx'),
+      source: `${IMPORT_MOUTH}const view = <div className="x">{'shown'}</div>;\ndefineTableTest({ oracle: (row) => row, run: () => view });`,
+      violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
     },
     {
       title: 'an inline function is red',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\ndefineTableTest({ oracle: (row) => row });",
-      red: true,
+      source: `${IMPORT_MOUTH}defineTableTest({ oracle: (row) => row });`,
+      violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
     },
     {
       title: 'a name from a module that is not *.oracle is red',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { helper } from './notoracle';\ndefineTableTest({ oracle: helper });",
-      red: true,
+      source: `${IMPORT_MOUTH}import { helper } from './notoracle';\ndefineTableTest({ oracle: helper });`,
+      violation: { oracle: 'helper', reason: 'oracle helper is not imported from *.oracle under tests/' },
     },
     {
       title: 'a local name is red',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nconst helper = (row: unknown) => row;\ndefineTableTest({ oracle: helper });",
-      red: true,
+      source: `${IMPORT_MOUTH}const helper = (row: unknown) => row;\ndefineTableTest({ oracle: helper });`,
+      violation: { oracle: 'helper', reason: 'oracle helper is not imported' },
     },
     {
       title: 'no oracle field is red',
-      source: "import { defineTableTest } from '@tests/helpers/table-test';\ndefineTableTest({ run: () => 1 });",
-      red: true,
+      source: `${IMPORT_MOUTH}defineTableTest({ run: () => 1 });`,
+      violation: { oracle: null, reason: 'no oracle field' },
     },
     {
       title: 'a *.oracle outside tests/ is red',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { x } from '@/x.oracle';\ndefineTableTest({ oracle: x });",
-      red: true,
+      source: `${IMPORT_MOUTH}import { x } from '@/x.oracle';\ndefineTableTest({ oracle: x });`,
+      violation: { oracle: 'x', reason: 'oracle x is not imported from *.oracle under tests/' },
     },
     {
       title: 'a type-only import is not a value binding (red)',
-      source:
-        "import { defineTableTest } from '@tests/helpers/table-test';\nimport type { fixtureOracle } from './fixture.oracle';\ndefineTableTest({ oracle: fixtureOracle });",
-      red: true,
+      source: `${IMPORT_MOUTH}import type { fixtureOracle } from './fixture.oracle';\ndefineTableTest({ oracle: fixtureOracle });`,
+      violation: { oracle: 'fixtureOracle', reason: 'oracle fixtureOracle is not imported' },
+    },
+    {
+      title: 'a spec that is not an object literal is red, even if it holds an *.oracle name',
+      source: `${IMPORT_MOUTH}${IMPORT_ORACLE}const spec = { oracle: fixtureOracle, run: fixtureOracle };\ndefineTableTest(spec);`,
+      violation: { oracle: null, reason: 'spec is not an object literal' },
+    },
+    {
+      title: 'a spread after the oracle property may replace it (red)',
+      source: `${IMPORT_MOUTH}${IMPORT_ORACLE}const overrides = { oracle: (row: unknown) => row };\ndefineTableTest({ oracle: fixtureOracle, ...overrides });`,
+      violation: { oracle: null, reason: 'spec has a spread that may carry oracle' },
+    },
+    {
+      title: 'a spread with no oracle property may carry it (red)',
+      source: `${IMPORT_MOUTH}const base = { oracle: (row: unknown) => row };\ndefineTableTest({ ...base, run: () => 1 });`,
+      violation: { oracle: null, reason: 'spec has a spread that may carry oracle' },
     },
   ];
 
-  it.each(CASES)('$title', ({ source, red }) => {
-    const violations = oracleFieldViolations([{ file: callerFile, source }], resolveLiteral);
-    expect(violations.length > 0).toBe(red);
-    if (red) expect(violations).toHaveLength(1);
+  it.each(CASES)('$title', ({ source, file, violation }) => {
+    const caller = file ?? callerFile;
+    const violations = oracleFieldViolations([{ file: caller, source }], resolveLiteral);
+    expect(violations).toEqual(violation === null ? [] : [{ file: repoRelative(caller), ...violation }]);
   });
 
   it('judges each call, not only the last one in a file', () => {
@@ -697,6 +742,39 @@ describe('G4 detector control — the oracle must come from *.oracle', () => {
     const violations = oracleFieldViolations([{ file: callerFile, source }], resolveLiteral);
     expect(violations).toHaveLength(1);
     expect(violations[0].reason).toBe('oracle is not a name');
+  });
+});
+
+describe('the oracle pathspec reaches tests/ itself and below, and nothing else', () => {
+  let root: string | null = null;
+
+  afterEach(() => {
+    if (root !== null) rmSync(root, { recursive: true, force: true });
+    root = null;
+  });
+
+  it('a tests/ top-level *.oracle.ts and a nested one are read; .tsx, non-oracle and src/ are not', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'table-oracle-pathspec-'));
+    root = dir;
+    for (const rel of [
+      'tests/top.oracle.ts',
+      'tests/unit/deep/nested.oracle.ts',
+      'tests/unit/not-an-oracle.ts',
+      'tests/unit/view.oracle.tsx',
+      'src/lib/product.oracle.ts',
+    ]) {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      writeFileSync(join(dir, rel), 'export const x = 1;\n');
+    }
+    // A git hook's GIT_DIR / GIT_INDEX_FILE would point these at the real repo.
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
+    execFileSync('git', ['init', '-q'], { cwd: dir, env });
+    execFileSync('git', ['add', '-A'], { cwd: dir, env });
+    expect(trackedOracleFiles(dir).map((file) => relative(dir, file).split(sep).join('/'))).toEqual([
+      'tests/top.oracle.ts',
+      'tests/unit/deep/nested.oracle.ts',
+    ]);
   });
 });
 
