@@ -32,7 +32,18 @@
  * table passes, a partly-run table skips with the counts, and a deficient table
  * throws out of `defineTableTest` having registered nothing and called nothing.
  * What (iii) does not see — a default path whose bodies differ from the
- * substitute path's — is what the default-path reads above see.
+ * substitute path's — is held on the default path itself, and only because the
+ * pass-through `run` is async with a real timer (i'): a row `it` that does not
+ * await its body would finish before `run` resolves, so the vacuity `it` would
+ * read a partial table and skip, and (ii) turns red. With a synchronous `run`
+ * that difference is invisible, which is how an un-awaited body once stayed
+ * green. Two more reads pin the default path directly: its bodies are taken out
+ * of `createVitestRegister` (the same factory `VITEST_REGISTER` is made from)
+ * and run by hand, where a wrong async answer must reject and a partial table
+ * must skip through the `ctx` it was handed (ii'); and `VITEST_REGISTER` itself
+ * registers two probes at collection time — one calls `ctx.skip('probe')`, one
+ * sets a mark after a timer — whose task states, note and mark a later `it`
+ * reads (v).
  *
  * A table is checked before `run` is called (T2 / T3): the spies below prove
  * `buildTable` reaches neither `run` nor anything but `oracle`.
@@ -40,15 +51,17 @@
  * @vitest-environment node
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   assertRow,
   buildTable,
   checkObservations,
+  createVitestRegister,
   defineTableTest,
   TableSpecError,
   vacuityDecision,
   VACUOUS_OBSERVATION_IT_NAME,
+  VITEST_REGISTER,
   type AxisSpec,
   type Observation,
   type TableRow,
@@ -527,11 +540,22 @@ describe('assertRow and vacuityDecision are the mouth`s row and skip decisions',
   });
 });
 
+/** A real timer: a body that does not await its `run` finishes before this does. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * The pass-through table's product: answers what the oracle answers, and
- * records every call so a later `it` can hold the calls to the rows (i).
+ * The pass-through table's product: answers what the oracle answers after a
+ * real timer, and records every call so a later `it` can hold the calls to the
+ * rows (i). It is async on purpose (i'): a row `it` that does not await its
+ * body passes before the answer exists, and the vacuity `it` then sees fewer
+ * observations than rows and skips — which (ii) reads as red.
  */
-const passThroughRun = vi.fn((row: TableRow) => fixtureOracle(row));
+const passThroughRun = vi.fn(async (row: TableRow) => {
+  await sleep(5);
+  return fixtureOracle(row);
+});
 let passThroughHandle: ReturnType<typeof defineTableTest> | null = null;
 
 describe('pass-through: the mouth registers rows and a vacuity it', () => {
@@ -599,7 +623,7 @@ interface TaskNode {
   name: string;
   type: string;
   tasks?: TaskNode[];
-  result?: { state?: string };
+  result?: { state?: string; note?: string };
 }
 
 /** The tasks of the suite called `name` anywhere under `root`. */
@@ -833,5 +857,114 @@ describe('a substitute register: the recorded bodies hold the rows and the vacui
     expect(recorder.describes).toEqual([]);
     expect(recorder.its).toEqual([]);
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe("(ii') the default register's bodies, taken out and run by hand", () => {
+  it('a wrong async answer rejects through the default body, and a partial table skips through the ctx it was handed', async () => {
+    const describes: string[] = [];
+    const its: { name: string; fn: (ctx: FakeContext) => unknown }[] = [];
+    // The same factory VITEST_REGISTER is made from, handed a recorder in place
+    // of vitest's describe / it: what it records is what vitest would be given.
+    const register = createVitestRegister({
+      describe: (name, body) => {
+        describes.push(name);
+        body();
+      },
+      it: (name, fn) => {
+        its.push({ name, fn });
+      },
+    });
+    const run = vi.fn(async (row: TableRow) => {
+      await sleep(5);
+      return row.layer === 'inside' && row.viewer === 'file' ? 'not what the oracle says' : fixtureOracle(row);
+    });
+    const handle = defineTableTest(
+      {
+        name: 'async-wrong-through-default',
+        axes: PASS_THROUGH_AXES,
+        exclude: PASS_THROUGH_EXCLUDE,
+        oracle: fixtureOracle,
+        run,
+      },
+      register
+    );
+    expect(describes).toEqual(['async-wrong-through-default']);
+    expect(its.map((entry) => entry.name)).toEqual(handle.itNames);
+
+    const outcomes: { name: string; outcome: string }[] = [];
+    for (const entry of its.slice(0, -1)) {
+      const settled = await Promise.resolve()
+        .then(() => entry.fn(fakeContext()))
+        .then(
+          () => 'resolved',
+          (error: unknown) => (error instanceof Error ? error.name : String(error))
+        );
+      outcomes.push({ name: entry.name, outcome: settled });
+    }
+    expect(outcomes).toEqual([
+      { name: 'layer=outside, viewer=none', outcome: 'resolved' },
+      { name: 'layer=inside, viewer=none', outcome: 'resolved' },
+      { name: 'layer=inside, viewer=file', outcome: 'AssertionError' },
+    ]);
+    expect(run).toHaveBeenCalledTimes(3);
+
+    // The failed row observed nothing, so the vacuity body must skip — through
+    // the ctx the default body was handed, not one of its own.
+    const ctx = fakeContext();
+    await expect(Promise.resolve().then(() => its[3].fn(ctx))).rejects.toBeInstanceOf(SkipSignal);
+    expect(ctx.skip).toHaveBeenCalledTimes(1);
+    expect(ctx.skip).toHaveBeenCalledWith('3 行中 2 行だけ観測（-t の絞りか失敗の行）');
+  });
+});
+
+/** What the two probes below leave behind for (v) to read. */
+const probe: { registrationError: unknown; marked: boolean; markedAtFinish: boolean | null } = {
+  registrationError: null,
+  marked: false,
+  markedAtFinish: null,
+};
+const PROBE_SUITE = 'default register probes';
+const PROBE_SKIP = 'probe: ctx.skip is the real one';
+const PROBE_TIMER = 'probe: the body is awaited past a timer';
+
+// (v) VITEST_REGISTER itself, at collection time. A registration that throws is
+// kept for (v) to report instead of breaking the whole file's collection.
+try {
+  VITEST_REGISTER.describe(PROBE_SUITE, () => {
+    VITEST_REGISTER.it(PROBE_SKIP, (ctx) => {
+      ctx.skip('probe');
+    });
+    VITEST_REGISTER.it(PROBE_TIMER, async () => {
+      // Registered before the first await, so it fires when vitest decides the
+      // task is over — before the mark if the body was not awaited.
+      onTestFinished(() => {
+        probe.markedAtFinish = probe.marked;
+      });
+      await sleep(5);
+      probe.marked = true;
+    });
+  });
+} catch (error) {
+  probe.registrationError = error;
+}
+
+describe('(v) the default register hands vitest the body to await, with the real ctx', () => {
+  it('the skip probe skipped with its note, and the timer probe passed only after its mark', (ctx) => {
+    expect(probe.registrationError).toBeNull();
+    const tasks = suiteTasks(ctx.task.file as unknown as TaskNode, PROBE_SUITE);
+    expect(tasks).not.toBeNull();
+    expect(
+      (tasks as TaskNode[]).map((task) => ({
+        name: task.name,
+        state: task.result?.state ?? 'no result',
+        note: task.result?.note,
+      }))
+    ).toEqual([
+      { name: PROBE_SKIP, state: 'skip', note: 'probe' },
+      { name: PROBE_TIMER, state: 'pass', note: undefined },
+    ]);
+    expect(probe.marked).toBe(true);
+    expect(probe.markedAtFinish).toBe(true);
   });
 });

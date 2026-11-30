@@ -571,9 +571,15 @@ describe('oracle independence — detector control (literal sources)', () => {
     },
     {
       title: '`@/…js` — a file that is not here',
+      source: "import x from '@/lib/does-not-exist.js';",
+      red: true,
+      target: 'src/lib/does-not-exist.js',
+    },
+    {
+      title: '`@/…js` naming a .ts by its emitted name is red, and resolves to that .ts',
       source: "import x from '@/lib/auto-yes-state.js';",
       red: true,
-      target: 'src/lib/auto-yes-state.js',
+      target: 'src/lib/auto-yes-state.ts',
     },
     {
       title: '`@/…` — a path that never existed',
@@ -589,6 +595,12 @@ describe('oracle independence — detector control (literal sources)', () => {
     },
     { title: "a bare relative `'../../src'` is under src/", source: "import x from '../../src';", red: true, target: 'src' },
     { title: "exactly `'src'` is under src/", source: "import x from 'src';", red: true, target: 'src' },
+    {
+      title: "a bare `'@'` is under src/ (vitest.config.ts aliases it to src)",
+      source: "import x from '@';",
+      red: true,
+      target: 'src',
+    },
     { title: '`import { type A, b } from @/`', source: "import { type A, b } from '@/lib/auto-yes-state';", red: true },
     { title: '`import type { A } from @/`', source: "import type { A } from '@/lib/auto-yes-state';", red: false },
     { title: '`import { type A } from @/`', source: "import { type A } from '@/lib/auto-yes-state';", red: false },
@@ -635,6 +647,18 @@ describe('oracle independence — detector control (literal sources)', () => {
     // `@/lib/db/db-migrations` for its value.
     const entry = join(TESTS_DIR, 'unit', 'guards', 'sample.oracle.ts');
     const violations = oracleImportViolations(entry, "import { x } from '@tests/helpers/migrated-file-db';");
+    expect(violations).toEqual([
+      {
+        file: 'tests/helpers/migrated-file-db.ts',
+        specifier: '@/lib/db/db-migrations',
+        target: 'src/lib/db/db-migrations.ts',
+      },
+    ]);
+  });
+
+  it('the real resolver follows a `.js`-named @tests/ helper to its .ts and into src/', () => {
+    const entry = join(TESTS_DIR, 'unit', 'guards', 'sample.oracle.ts');
+    const violations = oracleImportViolations(entry, "import { x } from '@tests/helpers/migrated-file-db.js';");
     expect(violations).toEqual([
       {
         file: 'tests/helpers/migrated-file-db.ts',
@@ -789,6 +813,34 @@ describe('G4 detector control — the oracle must come from *.oracle', () => {
     const violations = oracleFieldViolations([{ file: callerFile, source }], resolveLiteral);
     expect(violations).toHaveLength(1);
     expect(violations[0].reason).toBe('oracle is not a name');
+  });
+});
+
+describe('G4 sees the mouth and the oracle through a `.js` specifier (the real resolver)', () => {
+  const callerFile = join(TESTS_DIR, 'unit', 'helpers', 'sample.test.ts');
+
+  it('resolveEdge reads `.js` as the .ts it names', () => {
+    expect(resolveEdge('./table-test-fixture.oracle.js', callerFile)).toBe(
+      join(TESTS_DIR, 'unit', 'helpers', 'table-test-fixture.oracle.ts')
+    );
+    expect(resolveEdge('@tests/helpers/table-test.js', callerFile)).toBe(MOUTH_FILE);
+  });
+
+  it.each(["'@tests/helpers/table-test.js'", "'../../helpers/table-test.js'"])(
+    'the mouth imported as %s is a caller (inline oracle is red)',
+    (specifier) => {
+      const source = `import { defineTableTest } from ${specifier};\ndefineTableTest({ oracle: (row) => row });`;
+      expect(oracleFieldViolations([{ file: callerFile, source }])).toEqual([
+        { file: repoRelative(callerFile), oracle: '(row) => row', reason: 'oracle is not a name' },
+      ]);
+    }
+  );
+
+  it('an oracle imported from `./x.oracle.js` is from *.oracle (green)', () => {
+    const source =
+      "import { defineTableTest } from '@tests/helpers/table-test.js';\nimport { fixtureOracle } from './table-test-fixture.oracle.js';\ndefineTableTest({ oracle: fixtureOracle });";
+    expect(tableTestCallers(callerFile, source)).toHaveLength(1);
+    expect(oracleFieldViolations([{ file: callerFile, source }])).toEqual([]);
   });
 });
 
