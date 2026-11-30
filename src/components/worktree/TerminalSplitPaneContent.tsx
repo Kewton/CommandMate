@@ -597,6 +597,9 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     // Issue #4535 r7 (INV-V2a): a send the fence stopped goes back into THIS split's composer's draft
     // with its tag (the same split `onHistoryInsertToMessage` inserts into).
     retargetDraftKey: getSplitDraftKey(worktreeId, splitIndex),
+    // Issue #4638: a send whose answer leaves its outcome unknown is kept in that draft's value (its
+    // [terminal] surface shows no row: the composer shows it and asks before the same text goes again).
+    recordUnknownMarks: true,
   });
 
   // Issue #744: History visible/width. MVP keeps this common across splits
@@ -1270,6 +1273,9 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
             // Issue #1121: delegate the send to the optimistic layer so a pending
             // bubble appears in this split's history immediately.
             onOptimisticSend={sendOptimistic}
+            // Issue #4638: on the [terminal] surface (no row in view) the composer shows the sends whose
+            // answer left their outcome unknown and asks before the same text goes again.
+            paneUnknownMarks={!isChatSurface}
             cliToolId={cliToolId}
             instanceId={resolvedInstanceId}
             isSessionRunning={terminal.isRunning}

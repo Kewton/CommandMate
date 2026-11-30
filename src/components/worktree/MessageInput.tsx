@@ -67,8 +67,11 @@ import {
   readRetargetStore,
   readRetargetUnstorable,
   readSendUnknownMark,
+  readPaneUnknownMarks,
   retargetYesCovers,
+  sendUnknownMarkTarget,
   subscribeRetargetedText,
+  subscribeSendMark,
   writeRetarget,
   writeSendUnknownMark,
   type DraftOp,
@@ -77,8 +80,11 @@ import {
   type RetargetTag,
   type RetargetTarget,
   type RetargetWriteResult,
+  type SendUnknownEntry,
+  type ConfirmedSendUnknown,
   type SendUnknownMark,
 } from '@/lib/drafts/message-draft';
+import { MAX_SPLITS } from '@/config/terminal-split-config';
 
 export interface MessageInputProps {
   worktreeId: string;
@@ -161,7 +167,7 @@ export interface MessageInputProps {
    */
   onOptimisticSend?: (
     content: string,
-    options: { cliToolId: CLIToolType; instanceId?: string; imagePath?: string },
+    options: { cliToolId: CLIToolType; instanceId?: string; imagePath?: string; resendOf?: ConfirmedSendUnknown },
   ) => void;
   /**
    * Issue #2592: the agent's permission-mode control, rendered in the existing
@@ -248,6 +254,15 @@ export interface MessageInputProps {
    * its key and whether it went in. The tile moves a draft only once its latest text is stored.
    */
   onPreviousDraftSaved?: (key: string, written: boolean) => void;
+  /**
+   * Issue #4638: this composer is the PC split's on its [terminal] surface — the surface whose
+   * optimistic sends leave no row in view. It shows the pane entries of its draft's "did it arrive?" set
+   * for its To (the text, also with the composer empty) and asks before the same text goes again to the
+   * same To — this draft's entries and the same worktree's other splits' (read only). False (default:
+   * the chat surface, the phone, the tile, the awaited composer): the pane entries are not shown, not
+   * asked about, not touched — as before.
+   */
+  paneUnknownMarks?: boolean;
 }
 
 /**
@@ -408,7 +423,7 @@ interface OwnDraftWrite {
   marks: RetargetStoreRead | undefined;
 }
 
-export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved }: MessageInputProps) {
+export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved, paneUnknownMarks = false }: MessageInputProps) {
   const t = useTranslations('worktree');
   const tc = useTranslations('common');
   const [sending, setSending] = useState(false);
@@ -561,7 +576,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // composer is still mounted and still on the same worktree/instance. A send attempt has its own
   // number: a target change, an unmount or a newer attempt makes the older one's answer void.
   const briefInstance = instanceId || cliToolId || 'claude';
-  const previewKey = `${worktreeId}\u0000${briefInstance}`;
+  // Issue #4638: the same make as an entry's target (`sendUnknownMarkTarget`).
+  const previewKey = sendUnknownMarkTarget(worktreeId, briefInstance);
   const startPreviewRef = useRef<{ key: string; at: number; value: StartPreviewResponse | null } | null>(null);
   const previewSeqRef = useRef(0);
   const previewAdoptedSeqRef = useRef(0);
@@ -592,14 +608,24 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // whose outcome is unknown. The draft stays (if it really did not arrive, the text is not lost); the
   // next send of that same text to that same target asks first. Editing it makes it another send.
   // The mark is stored with the draft (`SendUnknownMark`); `unknownMark` is the one of the draft on
-  // screen. `resendConfirmed`: the person said to send it again (this mount only — a reload asks again).
+  // screen. `confirmedFor` (Issue #4638 S15 t3, I-2′): the person said to send again the one item asked
+  // about ({its key, text, target}) — for that one send only (this mount only — a reload asks again).
   const [unknownMark, setUnknownMark] = useState<SendUnknownMark | null>(null);
+  // Issue #4638: the pane entries of the draft `key` (its value's "did it arrive?" set, `via: 'pane'`) —
+  // made from the value only (the restore, the page's notice, the read when a send asks); never written
+  // back. `paneAsk`: the entry the question up now is about (it may be another split's, read only);
+  // `askedRef`: the item the question up now is about (its key — another split's too — text and target).
+  const [paneMarks, setPaneMarks] = useState<{ key: string; entries: SendUnknownEntry[] }>({ key: '', entries: [] });
+  const [paneAsk, setPaneAsk] = useState<SendUnknownEntry | null>(null);
+  const askedRef = useRef<ConfirmedSendUnknown | null>(null);
+  const paneUnknownMarksRef = useRef(paneUnknownMarks);
+  paneUnknownMarksRef.current = paneUnknownMarks;
   const [confirmingResend, setConfirmingResend] = useState(false);
-  const [resendConfirmed, setResendConfirmed] = useState(false);
-  const resendConfirmedRef = useRef(false);
-  const setResendConfirmedBoth = useCallback((value: boolean) => {
-    resendConfirmedRef.current = value;
-    setResendConfirmed(value);
+  const [confirmedFor, setConfirmedFor] = useState<ConfirmedSendUnknown | null>(null);
+  const confirmedForRef = useRef<ConfirmedSendUnknown | null>(null);
+  const setConfirmedForBoth = useCallback((value: ConfirmedSendUnknown | null) => {
+    confirmedForRef.current = value;
+    setConfirmedFor(value);
   }, []);
   // Issue #4535 (段 2 §3.2, S2-Q5 (b)): this composer holds a text the send fence handed back, and its
   // To is not the target it was going to — the question before it is sent here (`retargetAsk`), and
@@ -676,7 +702,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     return () => {
       // Issue #4503: the mark stays with the draft; a question or a confirmation was for this target.
       setConfirmingResend(false);
-      setResendConfirmedBoth(false);
+      setConfirmedForBoth(null);
       // The target changes (or the composer goes): a send waiting on the old target's preview is void.
       sendAttemptRef.current += 1;
       briefCheckingRef.current = false;
@@ -686,7 +712,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // next target's draft — the `/sessions` tile switches instances under the same composer.
       setBriefAsk(null);
     };
-  }, [previewKey, setResendConfirmedBoth]);
+  }, [previewKey, setConfirmedForBoth]);
   useEffect(() => {
     return () => {
       // Issue #4535: the yes to sending a handed-back text here was for this To — Issue #4607 r3: the
@@ -700,7 +726,10 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   }, [sendTargetKey]);
   useEffect(() => {
     messageRef.current = message;
-  }, [message]);
+    // Issue #4638 S15 t3 (I-2′ 2): the yes is for the text it was given for — an edit lets it go.
+    const yes = confirmedForRef.current;
+    if (yes !== null && message.trim() !== yes.text) setConfirmedForBoth(null);
+  }, [message, setConfirmedForBoth]);
   // G-PR6 (codex P2-1・P2-5): what a send waiting on its preview checks again after the wait —
   // the attached image (removed, replaced, added) and a plan review that began meanwhile.
   const attachedImagePathRef = useRef<string | null>(null);
@@ -715,20 +744,45 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * Another text is another send: the mark goes. Another target keeps it (it is that target's).
    * The attached image is not compared: the text alone may already be in the session.
    */
-  const holdsUnconfirmedResend = useCallback((text: string): boolean => {
+  const holdsUnconfirmedResend = useCallback((text: string, yes: ConfirmedSendUnknown | null): boolean => {
     const key = draftKeyRef.current;
+    const target = previewKeyRef.current;
+    // Issue #4638 S15 t3 (I-2′ 1): the yes this send carries passes only the item it was given for — the
+    // same key, text and target, decided here with the values the send hands over (never a true/false).
+    const yesFor = (itemKey: string): boolean => yes !== null && yes.key === itemKey && yes.text === text && yes.target === target;
+    const ask = (item: ConfirmedSendUnknown, entry: SendUnknownEntry | null): true => {
+      askedRef.current = item;
+      setPaneAsk(entry);
+      setConfirmingResend(true);
+      return true;
+    };
     const mark = readSendUnknownMark(key);
-    if (!mark) return false;
-    if (mark.text !== text) {
+    if (mark && mark.text !== text) {
       // Issue #4604 S13: the send that follows lets the mark go with the text (one write).
       setUnknownMark(null);
-      setResendConfirmedBoth(false);
-      return false;
+    } else if (mark && mark.target === target && !yesFor(key)) {
+      return ask({ key, text, target }, null);
     }
-    if (mark.target !== previewKeyRef.current || resendConfirmedRef.current) return false;
-    setConfirmingResend(true);
-    return true;
-  }, [setResendConfirmedBoth]);
+    // Issue #4638: the [terminal] surface's optimistic sends — this draft's pane entries and the same
+    // worktree's other splits' (read only: I-5). Another text is another send, and its entry stays (it
+    // waits for its own delivery). Read from the store, so an entry another tab or a composer drawn
+    // before wrote is asked about too; what is found is held here first, so the question is seen.
+    // The first item found (this key, then the splits in order) is the one asked about and the one a yes
+    // passes — the same store gives the same item, so one yes never asks twice.
+    if (!paneUnknownMarksRef.current) return false;
+    const own = readPaneUnknownMarks(key);
+    setPaneMarks({ key, entries: own });
+    let foundKey = key;
+    let found = own.find((entry) => entry.text === text && entry.target === target);
+    for (let i = 0; found === undefined && i < MAX_SPLITS; i += 1) {
+      const other = getSplitDraftKey(worktreeId, i);
+      if (other === key) continue;
+      foundKey = other;
+      found = readPaneUnknownMarks(other).find((entry) => entry.text === text && entry.target === target);
+    }
+    if (found === undefined || yesFor(foundKey)) return false;
+    return ask({ key: foundKey, text, target }, found);
+  }, [worktreeId]);
   /**
    * Issue #4535 r7: this composer's tags for the draft `key` (none while they are another draft's).
    * Issue #4604 (W-1): `key` is the key of the text being sent (`draft.key`), never a passive copy.
@@ -896,11 +950,17 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     if (original === null || refusal.reason === 'worktree-gone') return;
     keepRetargetTag(key, newRetargetTag({ instanceId: original.instanceId, cliToolId: original.cliToolId }));
   }, [t, keepRetargetTag, onSendTargetChanged]);
+  /**
+   * Issue #4503・#4638: this composer writes a draft's "did it arrive?" set at two points, both calling
+   * `writeSendUnknownMark` directly — its awaited mark here (`{set}`), and the release of the item a confirmed
+   * resend through the brief choice was asked about (`{release}`, S15 t3, I-2′ 4: in the key that holds it).
+   * The composers showing that draft hear it through the page's notice (`subscribeSendMark` → `holdMarks`).
+   */
   const markSendUnknown = useCallback((key: string, text: string, target: string) => {
     const mark = { text, target };
     // Issue #4604 S13 (記憶は値から): a mark written over a value that could not be read makes it "unknown" of
     // a new generation — held here, as the value says (this composer shows the text).
-    const marks = writeSendUnknownMark(key, mark);
+    const marks = writeSendUnknownMark(key, { set: mark });
     if (marks.kind === 'unknown' && draftKeyRef.current === key && heldUnknownOf(key) === null) {
       retargetUnknownRef.current = { key, generation: marks.generation };
     }
@@ -908,8 +968,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     if (draftKeyRef.current === key) setUnknownMark(mark);
     setError(null);
     setConfirmingResend(false);
-    setResendConfirmedBoth(false);
-  }, [setResendConfirmedBoth, heldUnknownOf]);
+    setConfirmedForBoth(null);
+  }, [setConfirmedForBoth, heldUnknownOf]);
   useEffect(() => {
     planReviewActiveRef.current = !!planReviewActive;
   }, [planReviewActive]);
@@ -1025,15 +1085,17 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
               : null;
     // Issue #4503: the draft's mark comes back with it (a question or a confirmation does not).
     setUnknownMark(stored.sendMark);
+    // Issue #4638: and its pane entries (made from the value).
+    setPaneMarks({ key: draftKey, entries: stored.sendEntries.filter((entry) => entry.via === 'pane') });
     setConfirmingResend(false);
-    setResendConfirmedBoth(false);
+    setConfirmedForBoth(null);
     return () => {
       if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
       draftSaveTimerRef.current = null;
     };
   // `notify` / `saveHeldDraft` are read at the switch only (a new toast surface is not a switch).
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, draftScope, worktreeId, splitIndex, setResendConfirmedBoth]);
+  }, [draftKey, draftScope, worktreeId, splitIndex, setConfirmedForBoth]);
 
   // Issue #4419: text the `/sessions` tile put back into this key's stored draft (a 409 for an
   // instance its own composer is not showing) reaches this composer too when it shows that key —
@@ -1052,6 +1114,19 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         }
         // Issue #4604: into this key's text only (a text of another key is not touched).
         setDraft((prev) => (prev.key === draftKey ? { key: draftKey, text: appendDraftText(prev.text, text) } : prev));
+      }),
+    [draftKey, holdMarks],
+  );
+
+  // Issue #4638 (design §3-2 (d)): a write of this draft's "did it arrive?" set — the pane layer's entry
+  // for an unknown answer (also one that came while this composer was drawn again, or before the person
+  // typed the text again), its release on delivery. Its pane entries are held as the value holds them,
+  // and its marks (記憶は値から). A question up stays (the entry it is about is not this notice's to drop).
+  useEffect(
+    () =>
+      subscribeSendMark(draftKey, (entries, marks) => {
+        holdMarks(draftKey, marks);
+        setPaneMarks({ key: draftKey, entries: entries.filter((entry) => entry.via === 'pane') });
       }),
     [draftKey, holdMarks],
   );
@@ -1137,9 +1212,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const removed = releaseSentTags(draftKey, ids, seen);
     // Issue #4503: the draft went — so does its mark (nothing is left to send again).
     setUnknownMark(null);
-    setResendConfirmedBoth(false);
+    setConfirmedForBoth(null);
     return removed;
-  }, [draftKey, setResendConfirmedBoth, releaseSentTags]);
+  }, [draftKey, setConfirmedForBoth, releaseSentTags]);
 
   /**
    * Issue #4419: an awaited send was taken. When the composer still shows the draft it sent, clear
@@ -1226,6 +1301,11 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const yesTarget = retargetUnreadableYesRef.current;
     retargetUnreadableYesRef.current = null;
     const unreadableYes = yesTarget !== null && yesTarget.target === sendTargetKey ? yesTarget : null;
+    // Issue #4638 S15 t3 (I-2′ 2): the yes to sending an unknown item again is for this one send — taken
+    // here, so whatever stops it before the hand-off lets it go (the next send asks again, the same text
+    // too); given back only to a question this send opens (the brief, the To), which carries it on.
+    const yes = confirmedForRef.current;
+    if (yes !== null) setConfirmedForBoth(null);
     if (isComposing || (!message.trim() && !attachedImage) || sending) {
       return;
     }
@@ -1246,9 +1326,12 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     }
     // Issue #4503: the same draft as a send whose outcome is unknown — ask before anything is sent
     // (Enter and the button both come through here; the brief choice is reached only from here).
-    if (holdsUnconfirmedResend(message.trim())) return;
+    if (holdsUnconfirmedResend(message.trim(), yes)) return;
     // Issue #4535: a text the send fence handed back, and the To is not its target — ask first.
-    if (holdsRetargetedSend(unreadableYes, draft.key) === null) return;
+    if (holdsRetargetedSend(unreadableYes, draft.key) === null) {
+      if (yes !== null) setConfirmedForBoth(yes);
+      return;
+    }
     // Issue #4345 1c 再指示 1: a send of a worktree page starts only while the page's registration
     // (fixed now) may start — not once a 401 was taken (the registry's expiry). Nothing is sent and
     // the draft stays; checked again after the preview's await below. Outside a page: as before.
@@ -1313,6 +1396,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       }
       if (read.value.show) {
         retargetUnreadableYesRef.current = unreadableYes;
+        if (yes !== null) setConfirmedForBoth(yes);
         setBriefAsk({ preview: read.value, notice: null });
         return;
       }
@@ -1330,7 +1414,11 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       const gate = checkGate(draft.key, unreadableYes);
       if (gate === null) return;
       setError(null);
-      onOptimisticSend(trimmed, options);
+      // Issue #4638: the person's yes to sending an item's text again goes with this send — on its row
+      // (S15 t3, I-2′ 3): its delivery lets the item go from the key that holds it (R4 TC12); until then,
+      // and if the row ends another way, the item stays.
+      const resendOf = yes !== null && yes.text === trimmed && yes.target === previewKey ? yes : null;
+      onOptimisticSend(trimmed, resendOf !== null ? { ...options, resendOf } : options);
       setMessage('');
       setIsFreeInputMode(false);
       resetAfterSend();
@@ -1384,7 +1472,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     } finally {
       setSending(false);
     }
-  }, [isComposing, message, draft.key, attachedImage, sending, cliToolId, instanceId, onMessageSent, resetAfterSend, clearStoredDraft, clearSentDraft, draftKey, isProcessing, showToast, onOptimisticSend, planReviewActive, readStartPreview, afterSendStartPreview, handoffOwner, describeSendError, holdsUnconfirmedResend, holdsRetargetedSend, checkGate, postThroughGate, markSendUnknown, noteFenceRefusal, previewKey, sendTargetKey, setMessage, sendBlockedReason]);
+  }, [isComposing, message, draft.key, attachedImage, sending, cliToolId, instanceId, onMessageSent, resetAfterSend, clearStoredDraft, clearSentDraft, draftKey, isProcessing, showToast, onOptimisticSend, planReviewActive, readStartPreview, afterSendStartPreview, handoffOwner, describeSendError, holdsUnconfirmedResend, holdsRetargetedSend, checkGate, postThroughGate, markSendUnknown, noteFenceRefusal, previewKey, sendTargetKey, setMessage, sendBlockedReason, setConfirmedForBoth]);
 
   /**
    * Issue #4227 G-PR3 (G-3, design §3.2・§3.2.1): send the draft with the person's choice for the
@@ -1398,6 +1486,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const yesTarget = retargetUnreadableYesRef.current;
     retargetUnreadableYesRef.current = null;
     const unreadableYes = yesTarget !== null && yesTarget.target === sendTargetKey ? yesTarget : null;
+    // Issue #4638 S15 t3 (I-2′ 4): see the plain send (the yes it carried to this choice is taken here).
+    const yes = confirmedForRef.current;
+    if (yes !== null) setConfirmedForBoth(null);
     const asked = briefAsk;
     if (!asked || briefSending) return;
     // Issue #4345 1c 再指示 1: see the plain send (nothing is sent, the draft and the question stay).
@@ -1413,11 +1504,12 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       return;
     }
     // Issue #4503: see the plain send (the question first; nothing is sent).
-    if (holdsUnconfirmedResend(trimmed)) {
+    if (holdsUnconfirmedResend(trimmed, yes)) {
       setBriefAsk(null);
       return;
     }
     if (holdsRetargetedSend(unreadableYes, draft.key) === null) {
+      if (yes !== null) setConfirmedForBoth(yes);
       setBriefAsk(null);
       return;
     }
@@ -1446,6 +1538,11 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // Issue #4419: a switch meanwhile already closed the question (the previewKey change).
       // Issue #4604 S13: the text and the marks its send lets go — one write.
       const cleared = clearSentDraft(sentKey, sentImagePath, posted.gate);
+      // Issue #4638 S15 t3 (I-2′ 4): a confirmed resend of a pane item arrived through the choice — the
+      // item goes from the key that holds it (nothing is written when it is not there).
+      if (yes !== null && yes.text === trimmed && yes.target === previewKey) {
+        writeSendUnknownMark(yes.key, { release: { text: yes.text, target: yes.target, via: 'pane' } });
+      }
       if (cleared.onScreen) setBriefAsk(null);
       if (created?.brief?.state === 'consumed') showToast?.(tc('mem.startBrief.consumed'), 'info');
       else if (isProcessing) showToast?.(QUEUED_BUSY_TOAST_MESSAGE, 'warning');
@@ -1467,6 +1564,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
           setBriefAsk(null);
           setBriefCheckFailed(true);
         } else if (fresh.show) {
+          // Issue #4638 S15 t3: asked again for this same send — the yes it carried goes on with it.
+          if (yes !== null) setConfirmedForBoth(yes);
           setBriefAsk({ preview: fresh, notice });
         } else {
           // Nothing to ask any more (used up, or the branch changed): the draft stays for a plain send.
@@ -1488,14 +1587,15 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       setBriefSending(false);
       setSending(false);
     }
-  }, [sendBlockedReason, briefAsk, briefSending, message, draft.key, attachedImage, cliToolId, instanceId, clearSentDraft, draftKey, showToast, tc, isProcessing, onMessageSent, refreshStartPreview, readStartPreview, handoffOwner, describeSendError, holdsUnconfirmedResend, holdsRetargetedSend, postThroughGate, markSendUnknown, noteFenceRefusal, previewKey, sendTargetKey]);
+  }, [sendBlockedReason, briefAsk, briefSending, message, draft.key, attachedImage, cliToolId, instanceId, clearSentDraft, draftKey, showToast, tc, isProcessing, onMessageSent, refreshStartPreview, readStartPreview, handoffOwner, describeSendError, holdsUnconfirmedResend, holdsRetargetedSend, postThroughGate, markSendUnknown, noteFenceRefusal, previewKey, sendTargetKey, setConfirmedForBoth]);
 
   /** Issue #4503: the person confirmed sending the same draft again — a new send. */
   const confirmResend = useCallback(() => {
     setConfirmingResend(false);
-    setResendConfirmedBoth(true);
+    // Issue #4638 S15 t3 (I-2′): the yes names the item the question was about.
+    setConfirmedForBoth(askedRef.current);
     void submitMessage();
-  }, [submitMessage, setResendConfirmedBoth]);
+  }, [submitMessage, setConfirmedForBoth]);
   const cancelResend = useCallback(() => {
     setConfirmingResend(false);
   }, []);
@@ -1517,19 +1617,35 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   /** Issue #4535: no — nothing is sent, the draft stays. */
   const cancelRetarget = useCallback(() => {
     setRetargetAsk(null);
-  }, []);
+    // Issue #4638 S15 t3 (I-2′ 2): the send it carried a yes for is not made — the yes goes.
+    setConfirmedForBoth(null);
+  }, [setConfirmedForBoth]);
   // Issue #4503: the notice belongs to the draft on screen, while it still is that send's text and
   // target (an edit hides it; the mark goes at the next send), until the person confirmed.
   const sendUnknownShown =
-    unknownMark !== null && !resendConfirmed && unknownMark.target === previewKey && message.trim() === unknownMark.text;
+    unknownMark !== null &&
+    !(confirmedFor !== null && confirmedFor.key === draftKey && confirmedFor.text === unknownMark.text && confirmedFor.target === unknownMark.target) &&
+    unknownMark.target === previewKey &&
+    message.trim() === unknownMark.text;
+  // Issue #4638: on the [terminal] surface, the pane entries for this To — with their text, also while the
+  // composer is empty or holds another text — and the entry the question up is about (another split's too).
+  const paneUnknownShown: SendUnknownEntry[] = [];
+  if (paneUnknownMarks) {
+    if (paneMarks.key === draftKey) paneUnknownShown.push(...paneMarks.entries.filter((entry) => entry.target === previewKey));
+    if (confirmingResend && paneAsk !== null && paneAsk.target === previewKey && !paneUnknownShown.some((entry) => entry.text === paneAsk.text)) {
+      paneUnknownShown.push(paneAsk);
+    }
+  }
 
   const closeBriefAsk = useCallback(() => {
     if (briefSending) return;
+    // Issue #4638 S15 t3 (I-2′ 2): the send it carried a yes for is not made — the yes goes.
+    setConfirmedForBoth(null);
     // Nothing is sent; the draft (text and image) stays in the composer.
     // Issue #4607: nor is a yes to a store that cannot be read kept for a later send.
     retargetUnreadableYesRef.current = null;
     setBriefAsk(null);
-  }, [briefSending]);
+  }, [briefSending, setConfirmedForBoth]);
 
   const handleSubmit = useCallback(async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -1753,7 +1869,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       )}
 
       {/* Issue #4503: an awaited send whose outcome is unknown — check before sending again. */}
-      {sendUnknownShown && (
+      {(sendUnknownShown || paneUnknownShown.length > 0) && (
         <div
           data-testid="message-input-send-unknown"
           role="status"
@@ -1761,8 +1877,14 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         >
           <span className="font-medium">{t('conversation.sendUnknown.status')}</span>{' '}
           {t('conversation.sendUnknown.guidance')}
+          {/* Issue #4638: the [terminal] surface's sends whose answer said nobody knows — the text of each. */}
+          {paneUnknownShown.map((entry) => (
+            <span key={entry.text} data-testid="message-input-send-unknown-text" className="block whitespace-pre-wrap break-words">
+              {t('conversation.sendUnknown.lastText', { text: entry.text })}
+            </span>
+          ))}
           {/* Issue #4535 r5: the send fence said why (its `unknown`). */}
-          {unknownReason !== null && unknownReason.key === draftKey && unknownReason.text === unknownMark?.text && (
+          {sendUnknownShown && unknownReason !== null && unknownReason.key === draftKey && unknownReason.text === unknownMark?.text && (
             <span data-testid="message-input-send-unknown-reason" className="block">
               {unknownReason.reason}
             </span>
