@@ -11,10 +11,12 @@
  * plain stop's end) both decide the close after an await; the person's own `close` decides it
  * synchronously and is kept as its own negative control below.
  *
- * The expectation is a reference implementation written from I1–I3 here, never read from the
- * product (the product is imported only to draw it).
+ * The table is written through the mouth `defineTableTest` (`tests/helpers/table-test.ts`), and the
+ * expectation is an independent reference implementation in
+ * `./SessionHandoffDialog-stale-onclose-4424.oracle.ts`, never read from the product (the product
+ * is imported only to draw it).
  *
- * Axes (direct product, no exclusions: 2 × 5 = 10 rows):
+ * Axes (direct product, no exclusions: 2 × 5 × 2 = 20 rows):
  * - `path`: `cancel-answer` | `plain-stop-done` (the two close decisions after an await).
  * - `held`: what happened before the answer —
  *   `none` (nothing; the negative control: it closes with the same `onClose`),
@@ -23,14 +25,17 @@
  *   that has published nothing: the old one must not be called either),
  *   `new-opening` (another opening began: another token — I2, nothing closes),
  *   `reopened` (this opening was hidden and the same target opened again: another token — I2).
+ * - `start`: the `onClose` the close was begun with — `orig` (the page's own) | `inert` (`NO_CLOSE`).
+ *   It decides `held=none`; the rerender of `new-onclose` / `no-close` replaces it.
  *
  * Observed per row: how many times each of the three `onClose`s was called, whether the shown
  * opening ended closed, which answer ran exactly once (`cancel` / `stop` — the injection's positive
- * control, with the order close-after-answer asserted below), and whether a notice is shown.
+ * control, with the order close-after-answer asserted in every row), and whether a notice is shown.
  *
- * Red before the fix: `new-onclose` and `no-close` rows of both paths (4 rows) call the old
- * `onClose`. The other six rows are the negative controls (same `onClose`; another token) and stay
- * green.
+ * Red before the fix: `new-onclose` and `no-close` rows begun with `orig` (4 rows) and `new-onclose`
+ * rows begun with `inert` (2 rows) — 6 of 20 — call the captured `onClose` instead of the
+ * answer-time one. The other 14 rows are the negative controls (same `onClose`; another token) and
+ * stay green.
  *
  * @vitest-environment jsdom
  */
@@ -44,6 +49,8 @@ vi.mock('next-intl', async () => {
   return createRealIntlMock('ja');
 });
 
+import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
+import { staleOnCloseOracle, type StaleHeld, type StalePath, type StaleSeen, type StaleStart } from './SessionHandoffDialog-stale-onclose-4424.oracle';
 import { SessionHandoffDialog } from '@/components/mem/SessionHandoffDialog';
 import {
   beginHandoffOpening,
@@ -58,49 +65,9 @@ import type { HandoffReadResponse, HandoffRequestView } from '@/lib/handoff/type
 const A = 'wt-1';
 const TARGET = { cliToolId: 'claude', instanceId: 'claude', label: 'Claude' };
 
-type Path = 'cancel-answer' | 'plain-stop-done';
-type Held = 'none' | 'new-onclose' | 'no-close' | 'new-opening' | 'reopened';
-
-const PATHS: readonly Path[] = ['cancel-answer', 'plain-stop-done'];
-const HELDS: readonly Held[] = ['none', 'new-onclose', 'no-close', 'new-opening', 'reopened'];
-const ROWS: readonly { path: Path; held: Held }[] = PATHS.flatMap((path) => HELDS.map((held) => ({ path, held })));
-
-/** What one row observes. */
-interface Seen {
-  /** Calls of the `onClose` the first render was given. */
-  old: number;
-  /** Calls of the `onClose` a rerender handed (the finding's row). */
-  next: number;
-  /** Calls of the inert close a rerender handed (the host's `NO_CLOSE`). */
-  inert: number;
-  /** The shown opening ended closed (the close was decided and it was the current one). */
-  closed: boolean;
-  /** The answer that ran exactly once before anything was closed: the injection's control. */
-  answer: 'cancel' | 'stop' | 'none';
-  /** A notice is shown (`role=status|alert`). */
-  notice: boolean;
-}
-
-/**
- * The independent answer, from I1–I3 only. `path` says which answer ran; `held` says whether the
- * opening the close was started for is still the current one and which `onClose` is current when
- * the close is decided.
- */
-function oracle(path: Path, held: Held): Seen {
-  const answer: Seen['answer'] = path === 'cancel-answer' ? 'cancel' : 'stop';
-  // Another token: nothing is closed (I2).
-  if (held === 'new-opening' || held === 'reopened') return { old: 0, next: 0, inert: 0, closed: false, answer, notice: false };
-  // Same opening: the close is decided, and the one called is the onClose of the answer-time render (I1).
-  const current = held === 'none' ? 'old' : held === 'new-onclose' ? 'next' : 'inert';
-  return {
-    old: current === 'old' ? 1 : 0,
-    next: current === 'next' ? 1 : 0,
-    inert: current === 'inert' ? 1 : 0,
-    closed: true,
-    answer,
-    notice: false,
-  };
-}
+const PATHS: readonly StalePath[] = ['cancel-answer', 'plain-stop-done'];
+const HELDS: readonly StaleHeld[] = ['none', 'new-onclose', 'no-close', 'new-opening', 'reopened'];
+const STARTS: readonly StaleStart[] = ['orig', 'inert'];
 
 const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -182,7 +149,11 @@ afterEach(() => {
 
 const settle = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 
-async function run(path: Path, held: Held): Promise<Seen> {
+/** One row: press the path's closing operation, hold its answer, let `held` happen, answer it. */
+async function runRow(row: TableRow): Promise<StaleSeen> {
+  const path = row.path as StalePath;
+  const held = row.held as StaleHeld;
+  const start = row.start as StaleStart;
   const opened = seedOpening(path === 'cancel-answer' ? 'cancel' : 'plain');
   const oldClose = vi.fn(() => {
     events.push('close:old');
@@ -206,7 +177,8 @@ async function run(path: Path, held: Held): Promise<Seen> {
     <SessionHandoffDialog isOpen worktreeId={A} target={TARGET} onClose={onClose} onStop={onStop} />
   );
 
-  const ui = render(dialog(oldClose));
+  const firstClose = start === 'inert' ? inertClose : oldClose;
+  const ui = render(dialog(firstClose));
   await screen.findByTestId('handoff-dialog');
   fireEvent.click(screen.getByTestId(path === 'cancel-answer' ? 'handoff-cancel' : 'handoff-plain-stop'));
   await waitFor(() => expect(path === 'cancel-answer' ? releaseCancel : releaseStop).not.toBeNull());
@@ -236,6 +208,13 @@ async function run(path: Path, held: Held): Promise<Seen> {
   });
   await settle();
 
+  // The injection ran exactly once: the held answer is the one this row's close waited for.
+  expect(events.filter((event) => event === (path === 'cancel-answer' ? 'cancel:start' : 'stop:start'))).toHaveLength(1);
+  // Anything closed was closed after the answer (the close is the continuation of that await).
+  const answerAt = events.indexOf(path === 'cancel-answer' ? 'cancel:end' : 'stop:end');
+  const closeAt = events.findIndex((event) => event.startsWith('close:'));
+  if (closeAt !== -1) expect(closeAt).toBeGreaterThan(answerAt);
+
   return {
     old: oldClose.mock.calls.length,
     next: nextClose.mock.calls.length,
@@ -246,19 +225,19 @@ async function run(path: Path, held: Held): Promise<Seen> {
   };
 }
 
-describe('[#4424 item 2] the close decided after an await × what happened before the answer', () => {
-  it.each(ROWS)('path=$path held=$held', async ({ path, held }) => {
-    const seen = await run(path, held);
-    const expected = oracle(path, held);
-    // The injection ran exactly once: the held answer is the one this row's close waited for.
-    expect(events.filter((event) => event === (path === 'cancel-answer' ? 'cancel:start' : 'stop:start'))).toHaveLength(1);
-    expect(seen.answer).toBe(expected.answer);
-    // Anything closed was closed after the answer (the close is the continuation of that await).
-    const answerAt = events.indexOf(expected.answer === 'cancel' ? 'cancel:end' : 'stop:end');
-    const closeAt = events.findIndex((event) => event.startsWith('close:'));
-    if (closeAt !== -1) expect(closeAt).toBeGreaterThan(answerAt);
-    expect(seen).toStrictEqual(expected);
-  });
+defineTableTest<StaleSeen>({
+  name: '[#4424 item 2] the close decided after an await × what happened before the answer × the props it began with',
+  axes: {
+    path: { values: PATHS, neutral: 'cancel-answer' },
+    held: { values: HELDS, neutral: 'none' },
+    start: {
+      values: STARTS,
+      neutral: 'orig',
+      label: (value) => (value === 'orig' ? 'orig-onClose' : 'inert-NO_CLOSE'),
+    },
+  },
+  oracle: staleOnCloseOracle,
+  run: runRow,
 });
 
 /**
