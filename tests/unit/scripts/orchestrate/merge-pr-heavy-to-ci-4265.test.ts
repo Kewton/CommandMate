@@ -195,14 +195,15 @@ describe('a HEAD whose heavy steps were left to CI waits for CI Unit Tests witho
     expect(ci.note).toContain('unit=pass');
   });
 
-  it('without a refresh, the worker verify ran the full unit: Unit Tests is not waited for, as before — negative control', () => {
+  it('without a refresh, the worker verify ran the full unit: Unit Tests is waited for too, by the default that waits for every check (#4666)', () => {
     recordWork();
     appendRecord(runDir, '3477', { issue: 3477, stage: 'verify', result: 'ok', head: HEAD_A, note: FULL_UNIT });
     const fake = fakeGit({ prs: [openPr()], behind: false, checks: [unitPending] });
-    expect(runMerge(fake, heavyLock(true), '--ci-timeout', '60').code).toBe(0);
-    expect(fake.ghCalls('pr merge')[0].args).toContain(HEAD_A);
-    const ci = readRecords(runDir, '3477').records.filter((r: { stage: string }) => r.stage === 'ci').at(-1);
-    expect(ci.note).toContain('unit=-');
+    const { code, err } = runMerge(fake, heavyLock(true), '--ci-timeout', '60');
+    expect(code).toBe(124);
+    expect(err).toContain('(waiting for Unit Tests)');
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(readRecords(runDir, '3477').records.filter((r: { stage: string; result: string }) => r.stage === 'ci' && r.result === 'ok')).toEqual([]);
   });
 });
 

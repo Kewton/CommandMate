@@ -243,12 +243,16 @@ describe('main: stops before merging', () => {
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 
-  it('does not wait for Build when the precheck of this HEAD has build=ok', () => {
+  it('waits for Build by default even when the precheck of this HEAD has build=ok (#4666: the default waits for every check)', () => {
     // #3477 review 3c-2: build=ok counts only with build-cli and build-server, CI's Build job one for one.
+    // #4666 B1: that waiver acted only without --last; the default now waits for every check.
     recordReady(HEAD_A, { verifyNote: 'exit=0(passed) passed=lint,typecheck,unit failed=-' });
     appendRecord(runDir, '3477', { issue: 3477, stage: 'precheck', result: 'ok', head: HEAD_A, note: 'tsc=ok build=ok build-cli=ok build-server=ok' });
     const fake = fakeGit({ prs: [openPr()], checks: [[pending('Build'), pass('Lint')]] });
-    expect(runMain(fake).code).toBe(0);
+    const { code, err } = runMain(fake, '--ci-timeout', '60');
+    expect(code).toBe(124);
+    expect(err).toContain('(waiting for Build)');
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 
   it('waits for Build when the precheck built only the Next.js part (build=ok alone)', () => {
@@ -260,15 +264,20 @@ describe('main: stops before merging', () => {
     expect(err).toContain('waiting for Build');
   });
 
-  it('waits for Unit Tests on a refactor contract (lint / typecheck only), and not after a full unit gate', () => {
+  it('waits for Unit Tests on a refactor contract (lint / typecheck only), and by default after a full unit gate too (#4666)', () => {
     // #3477 review 3c-1: 2-4-3 says a refactor merges after CI's Unit Tests passes.
     recordReady(HEAD_A, { verifyNote: 'exit=0(passed) passed=work-evidence,scope,lint,typecheck failed=-' });
     const refactor = fakeGit({ prs: [openPr()], checks: [[pass('Build'), pending('Unit Tests')]] });
     const { code, err } = runMain(refactor, '--ci-timeout', '60');
     expect(code).toBe(124);
     expect(err).toContain('waiting for Unit Tests');
+    // #4666 B2: the full unit gate's waiver acted only without --last; the default now waits for every check.
     recordReady(HEAD_A, { verifyNote: 'exit=0(passed) passed=lint,typecheck,unit failed=-' });
-    expect(runMain(fakeGit({ prs: [openPr()], checks: [[pass('Build'), pending('Unit Tests')]] })).code).toBe(0);
+    const full = fakeGit({ prs: [openPr()], checks: [[pass('Build'), pending('Unit Tests')]] });
+    const afterFull = runMain(full, '--ci-timeout', '60');
+    expect(afterFull.code).toBe(124);
+    expect(afterFull.err).toContain('(waiting for Unit Tests)');
+    expect(full.ghCalls('pr merge')).toHaveLength(0);
   });
 
   it('a contract-defined unit gate does not stand in for CI Unit Tests', () => {
@@ -536,11 +545,13 @@ describe('main: merges once', () => {
     const FULL = { verifyNote: 'exit=0(passed) passed=lint,typecheck,unit failed=-', precheckNote: 'tsc=ok build=ok build-cli=ok build-server=ok' };
     const allPending = LAST_REQUIRED_CHECKS.map(pending);
 
-    it('without --last, a full unit gate and a --build precheck do not wait: the path that rule replaces', () => {
+    it('without --last, a full unit gate and a --build precheck wait for every check too: #4666 removed the path that rule replaced', () => {
       recordReady(HEAD_A, FULL);
       const fake = fakeGit({ prs: [openPr()], checks: [allPending] });
-      expect(runMain(fake).code).toBe(0);
-      expect(fake.ghCalls('pr merge')).toHaveLength(1);
+      const { code, err } = runMain(fake, '--ci-timeout', '60');
+      expect(code).toBe(124);
+      expect(err).toContain(`(waiting for ${LAST_REQUIRED_CHECKS.join(', ')})`);
+      expect(fake.ghCalls('pr merge')).toHaveLength(0);
     });
 
     it('with --last, the same PR waits for every check and does not merge', () => {
@@ -589,10 +600,14 @@ describe('main: merges once', () => {
       expect(fake.ghCalls('pr merge')).toHaveLength(1);
     });
 
-    it('without --last, a check that is not registered is not waited for, as before', () => {
+    it('without --last, a check that is not registered is waited for too (#4666)', () => {
       recordReady(HEAD_A, FULL);
       const fake = fakeGit({ prs: [openPr()], checks: [[pass('Lint')]] });
-      expect(runMain(fake).code).toBe(0);
+      const { code, err } = runMain(fake, '--ci-timeout', '60');
+      expect(code).toBe(124);
+      expect(err).toContain('Build (not registered)');
+      expect(err).toContain('E2E Tests (not registered)');
+      expect(fake.ghCalls('pr merge')).toHaveLength(0);
     });
   });
 });

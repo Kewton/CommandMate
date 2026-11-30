@@ -482,7 +482,7 @@ describe('item 4: merge-pr の待機', () => {
       const fake = fakeGit({ prs: [openPr()], checks: [[], [], [pending('Build')]] });
       const { code, err, clock } = runMain(fake.run, '--ci-timeout', '120', '--poll', '30');
       expect(code).toBe(124);
-      expect(err).toContain('CI did not settle within 120s (waiting for Build, Unit Tests)');
+      expect(err).toContain('CI did not settle within 120s (waiting for Build)');
       // Two looks without a check, then 120s from the first one with a check.
       expect(clock - Date.UTC(2026, 10, 5, 3, 0)).toBe(180_000);
     });

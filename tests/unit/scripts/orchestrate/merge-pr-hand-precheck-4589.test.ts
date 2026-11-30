@@ -167,13 +167,14 @@ describe('merge-pr\'s CI wait reads the tool precheck (#4589 M5)', () => {
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 
-  it('negative control: a tool record that built like CI still waives Build', () => {
+  it('a tool record that built like CI no longer waives Build: the default waits for every check (#4666)', () => {
     recordWork(HEAD_A, FULL_UNIT);
     appendTool(HEAD_A, 'tsc=ok build=ok build-cli=ok build-server=ok related=ok tests=ok');
     const fake = fakeGit({ prs: [openPr()], checks: [[pass('Lint'), pending('Build'), pass('Unit Tests')]] });
     const r = runMerge(fake, '--ci-timeout', '60');
-    expect(r.code, r.err).toBe(0);
-    expect(fake.ghCalls('pr merge')).toHaveLength(1);
+    expect(r.code, r.err).toBe(124);
+    expect(r.err).toContain('(waiting for Build)');
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 });
 

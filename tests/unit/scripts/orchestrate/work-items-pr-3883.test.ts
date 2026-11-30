@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { main as runLog, readRecords, summarize } from '../../../../scripts/orchestrate/run-log.mjs';
 import { main as precheck } from '../../../../scripts/orchestrate/precheck.mjs';
 import { main as publish } from '../../../../scripts/orchestrate/publish-pr.mjs';
-import { main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { moduleReferenceBackup } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { DEVELOP, HEAD_A, HEAD_B, type Check, type Pr, fakeGit } from './pr-fake';
 
@@ -41,6 +41,8 @@ afterEach(() => {
 });
 
 const pass = (name: string): Check => ({ name, bucket: 'pass', link: 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1' });
+/** The whole CI passed, except the checks named, which have not registered (#4666: merge-pr waits for every check). */
+const ciWithout = (...absent: string[]): Check[] => LAST_REQUIRED_CHECKS.filter((name) => !absent.includes(name)).map(pass);
 
 /** One GitHub for both PRs: the PR list is shared, each worktree is its own branch and HEAD. */
 function twoWorktrees() {
@@ -98,7 +100,7 @@ const records = () => readRecords(runDir, ISSUE).records;
 const silent = (l: string) => void l;
 
 describe('two PRs of one Issue, interleaved, each on its own records (#3883)', () => {
-  it('precheck → publish → merge of each PR: neither stops on the other’s records, nor passes on them', () => {
+  it('precheck → publish → merge of each PR: neither stops on the other’s records, nor passes on them — and by default each waits for every check (#4666)', () => {
     const { fakes, syncOpen } = twoWorktrees();
 
     // d1's checks first, then d2's at its own HEAD — d2's are the Issue's latest records.
@@ -127,31 +129,33 @@ describe('two PRs of one Issue, interleaved, each on its own records (#3883)', (
 
     // merge d1: its verification ran unit-related, so it waits for `Unit Tests` —
     // d2's full `unit` gate does not stand for it.
-    fakes.d1.state.checks = [[pass('Lint'), pass('Build')]];
+    fakes.d1.state.checks = [ciWithout('Unit Tests')];
     const waiting = call(merge, fakes.d1, [...common('d1'), '--item', 'd1', '--ci-timeout', '0']);
     expect(waiting.code).toBe(124);
     expect(waiting.err).toMatch(/waiting for Unit Tests/);
 
-    fakes.d1.state.checks = [[pass('Lint'), pass('Build'), pass('Unit Tests')]];
+    fakes.d1.state.checks = [ciWithout()];
     expect(call(merge, fakes.d1, [...common('d1'), '--item', 'd1']).code).toBe(0);
     // One PR of two does not close the Issue.
     expect(fakes.d1.ghCalls('issue')).toEqual([]);
 
-    // merge d2 after d1's merge: d2 is not done by d1's merge=ok, and it closes the Issue when asked.
-    fakes.d2.state.checks = [[pass('Lint'), pass('Build')]];
-    const merged2 = call(merge, fakes.d2, [...common('d2'), '--item', 'd2', '--close', ISSUE]);
-    expect(merged2.err).toBe('');
-    expect(merged2.code).toBe(0);
-    expect(fakes.d2.state.issueState).toBe('CLOSED');
+    // merge d2 after d1's merge: d2 is not done by d1's merge=ok. Its full `unit` gate no longer spares
+    // the wait for `Unit Tests` (#4666: the default waits for every check), so it does not merge or close.
+    fakes.d2.state.checks = [ciWithout('Unit Tests')];
+    const merged2 = call(merge, fakes.d2, [...common('d2'), '--item', 'd2', '--close', ISSUE, '--ci-timeout', '0']);
+    expect(merged2.err).toContain('(waiting for Unit Tests (not registered))');
+    expect(merged2.code).toBe(124);
+    expect(fakes.d2.state.issueState).toBe('OPEN');
 
     // Every record of the publishing scripts carries its work item; status resumes each one to the end.
     const byItem = (item: string) => records().filter((r) => r.item === item).map((r) => `${r.stage}=${r.result}`);
     expect(byItem('d1')).toEqual(['verify=ok', 'review=ok', 'findings=ok', 'precheck=ok', 'precheck=ok', 'pr=ok', 'ci=ok', 'merge=ok']);
-    expect(byItem('d2')).toEqual(['verify=ok', 'review=ok', 'findings=ok', 'precheck=ok', 'pr=ok', 'ci=ok', 'merge=ok']);
+    expect(byItem('d2')).toEqual(['verify=ok', 'review=ok', 'findings=ok', 'precheck=ok', 'pr=ok']);
     expect(records().every((r) => r.item === 'd1' || r.item === 'd2')).toBe(true);
     expect(summarize(records()).map((s) => [s.item ?? null, s.reached, s.next])).toEqual([
       ['d1', 'merge', null],
-      ['d2', 'merge', null],
+      // d2 is not merged (#4666): without merge=ok, status reads it from the first stage this test never wrote.
+      ['d2', null, 'contract'],
     ]);
   });
 
