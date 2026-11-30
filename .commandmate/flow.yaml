@@ -1,10 +1,10 @@
 # Flow settings for this repository (scripts/flow/config.mjs, docs/design/flow-wip-4368.md §7).
 # wip.total: upper bound on unmerged branches (worktree branches + open PRs to the base).
 # Advisory only: `node scripts/orchestrate/flow-wip.mjs check` exits 60 when the count reaches it.
-# 2 = 人の決定 11-29 15:5x: これから 24 時間（11-30 15:5x まで）PC の負荷を下げる。後に 4 へ戻す
+# 4 = 人の決定 11-30 Q3: 人の決定 11-29 15:32 の 24 時間（11-30 15:32 まで WIP 2 で PC の負荷を下げた）が終わり、4 に戻す
 version: 1
 wip:
-  total: 2
+  total: 4
 # relayWatch (#4418, docs/design/flow-relay-watch-4418.md): tick watches the PM's requests.
 # pm: the PM's session. receivers: the sessions only the PM sends to (docs/orchestrate/team.md §1・§2:
 # the judge claude-2 and the dev leader claude-3). A request there with no relay, a relay pending
@@ -26,6 +26,6 @@ relayWatch:
 # Issue whose last comment records moves (M6); mergedWindowDays is how many days of merged PRs
 # count as "just merged" (default 14).
 milestone:
-  current: "Sprint 14"
+  current: "Sprint 15"
   roadmapIssue: 4461
   mergedWindowDays: 14
