@@ -82,7 +82,6 @@ import {
   type RetargetWriteResult,
   type SendUnknownEntry,
   type ConfirmedSendUnknown,
-  type SendMarkChange,
   type SendUnknownMark,
 } from '@/lib/drafts/message-draft';
 import { MAX_SPLITS } from '@/config/terminal-split-config';
@@ -952,17 +951,16 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     keepRetargetTag(key, newRetargetTag({ instanceId: original.instanceId, cliToolId: original.cliToolId }));
   }, [t, keepRetargetTag, onSendTargetChanged]);
   /**
-   * Issue #4503・#4638: this composer's one write of a draft's "did it arrive?" set — its awaited mark
-   * (`markSendUnknown`), or the release of the item a confirmed resend through the brief choice was asked
-   * about (S15 t3, I-2′ 4: in the key that holds it). The composers showing that draft hear it through the
-   * page's notice (`subscribeSendMark` → `holdMarks`).
+   * Issue #4503・#4638: this composer writes a draft's "did it arrive?" set at two points, both calling
+   * `writeSendUnknownMark` directly — its awaited mark here (`{set}`), and the release of the item a confirmed
+   * resend through the brief choice was asked about (`{release}`, S15 t3, I-2′ 4: in the key that holds it).
+   * The composers showing that draft hear it through the page's notice (`subscribeSendMark` → `holdMarks`).
    */
-  const writeSendMark = useCallback((key: string, change: SendMarkChange): RetargetStoreRead => writeSendUnknownMark(key, change), []);
   const markSendUnknown = useCallback((key: string, text: string, target: string) => {
     const mark = { text, target };
     // Issue #4604 S13 (記憶は値から): a mark written over a value that could not be read makes it "unknown" of
     // a new generation — held here, as the value says (this composer shows the text).
-    const marks = writeSendMark(key, { set: mark });
+    const marks = writeSendUnknownMark(key, { set: mark });
     if (marks.kind === 'unknown' && draftKeyRef.current === key && heldUnknownOf(key) === null) {
       retargetUnknownRef.current = { key, generation: marks.generation };
     }
@@ -971,7 +969,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     setError(null);
     setConfirmingResend(false);
     setConfirmedForBoth(null);
-  }, [setConfirmedForBoth, heldUnknownOf, writeSendMark]);
+  }, [setConfirmedForBoth, heldUnknownOf]);
   useEffect(() => {
     planReviewActiveRef.current = !!planReviewActive;
   }, [planReviewActive]);
@@ -1543,7 +1541,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // Issue #4638 S15 t3 (I-2′ 4): a confirmed resend of a pane item arrived through the choice — the
       // item goes from the key that holds it (nothing is written when it is not there).
       if (yes !== null && yes.text === trimmed && yes.target === previewKey) {
-        writeSendMark(yes.key, { release: { text: yes.text, target: yes.target, via: 'pane' } });
+        writeSendUnknownMark(yes.key, { release: { text: yes.text, target: yes.target, via: 'pane' } });
       }
       if (cleared.onScreen) setBriefAsk(null);
       if (created?.brief?.state === 'consumed') showToast?.(tc('mem.startBrief.consumed'), 'info');
@@ -1589,7 +1587,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       setBriefSending(false);
       setSending(false);
     }
-  }, [sendBlockedReason, briefAsk, briefSending, message, draft.key, attachedImage, cliToolId, instanceId, clearSentDraft, draftKey, showToast, tc, isProcessing, onMessageSent, refreshStartPreview, readStartPreview, handoffOwner, describeSendError, holdsUnconfirmedResend, holdsRetargetedSend, postThroughGate, markSendUnknown, noteFenceRefusal, previewKey, sendTargetKey, setConfirmedForBoth, writeSendMark]);
+  }, [sendBlockedReason, briefAsk, briefSending, message, draft.key, attachedImage, cliToolId, instanceId, clearSentDraft, draftKey, showToast, tc, isProcessing, onMessageSent, refreshStartPreview, readStartPreview, handoffOwner, describeSendError, holdsUnconfirmedResend, holdsRetargetedSend, postThroughGate, markSendUnknown, noteFenceRefusal, previewKey, sendTargetKey, setConfirmedForBoth]);
 
   /** Issue #4503: the person confirmed sending the same draft again — a new send. */
   const confirmResend = useCallback(() => {
