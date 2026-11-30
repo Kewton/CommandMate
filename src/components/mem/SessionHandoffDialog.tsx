@@ -57,7 +57,7 @@
  */
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslations } from 'next-intl';
 import { Button, Modal } from '@/components/ui';
 import { useIsMobile } from '@/hooks/useIsMobile';
@@ -634,6 +634,8 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * is the opening the work was started for — after an await another may have begun, and then
    * nothing is closed (`stale`). No opening yet (`null`, before the store has one for the target):
    * the page closes it, asking the rule itself. The guard `handoff-close-paths-4227` keeps it the only one.
+   * Issue #4424 (I1): the `onClose` it calls is the one of the committed render when the close is
+   * decided — the continuation reads `closeBy` from {@link closeByRef}, not the render that pressed.
    */
   const closeBy = useCallback(
     (of: HandoffOpeningToken | null, path: HandoffClosePath): 'closed' | 'refused' | 'stale' => {
@@ -648,6 +650,18 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
     },
     [onClose, t]
   );
+  /**
+   * Issue #4424 (I1): a close decided after an await runs in the function that started it, so it
+   * would otherwise call that press's `closeBy` and, with it, that press's `onClose`. The `closeBy`
+   * of the committed render — the one shown, whose `onClose` is the current props — is held here and
+   * read when the close is decided. Written in the commit (a layout effect, every commit), never
+   * while rendering: a render that is not committed (a suspended transition, a discarded one) hands
+   * nothing (I1'). The opening's token still decides `stale` (I2) and the rule is unchanged (I3).
+   */
+  const closeByRef = useRef(closeBy);
+  useLayoutEffect(() => {
+    closeByRef.current = closeBy;
+  });
 
   /**
    * The person's ways of closing (Esc, ×, the backdrop, "cancel the end", "close", "keep the
@@ -658,6 +672,10 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
   const requestClose = useCallback(
     async (how: 'cancel' | 'close') => {
       const of = token;
+      // Issue #4424 (I1): the committed render's `closeBy`, read at the press; the cancel's answer
+      // below reads it again once the props may have changed. Kept as a local `closeBy` so the call
+      // sites name their path as `closeBy(of, '<path>')` (the guard handoff-close-paths-4227).
+      let closeBy = closeByRef.current;
       // Issue #4317 PR1: ×, Escape, the backdrop and the buttons alike — no close nor cancel starts.
       if (!registered()) return;
       if (how === 'close' || !view || !['awaiting_agent', 'reviewing', 'applying', 'ending'].includes(view.request.state)) {
@@ -683,9 +701,11 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
       }
       // Not refused while no decide can start after the cancel; kept for the rule's sake. pr2f:
       // the opening the cancel was sent for — another begun meanwhile is neither closed nor read.
+      // Issue #4424 (I1): the committed render's `closeBy` — the props may have been replaced meanwhile.
+      closeBy = closeByRef.current;
       if (closeBy(of, 'cancel-answer') === 'refused') await reload();
     },
-    [closeBy, forWorktree, registered, registration, reload, t, token, view]
+    [forWorktree, registered, registration, reload, t, token, view]
   );
 
   /**
@@ -797,8 +817,10 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
       patchHandoffOpening(of, { plainStopped: true });
       return;
     }
+    // Issue #4424 (I1): the committed render's `closeBy` — the props may have been replaced meanwhile.
+    const closeBy = closeByRef.current;
     if (closeBy(of, 'plain-stop-done') === 'refused') patchHandoffOpening(of, { plainStopped: true });
-  }, [closeBy, foreign, forWorktree, onStop, registered, stopped, t, token]);
+  }, [foreign, forWorktree, onStop, registered, stopped, t, token]);
 
   if (!isOpen || !target) return null;
 
