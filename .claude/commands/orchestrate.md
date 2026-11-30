@@ -1104,7 +1104,7 @@ precheck の引数・再利用・取り込んだ HEAD の重い段を CI に任�
 
 ```bash
 node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" \
-  --issue "$issue" --worktree "$WT_DIR"            # 最後の 1 本は --last。Issue を閉じないときは --close -
+  --issue "$issue" --worktree "$WT_DIR"            # 全チェックを待つ（--last も同じ）。閉じないときは --close -
 echo "exit=$?"   # 0 → マージ済み / 1 → 出力を読む / 2 → ツリーが汚れている / 3 → 保留 / 4 → develop が進んだ（3・4 は再実行で続きから） / 124 → --register-timeout か --ci-timeout 切れ、マージのロック待ち切れ
 node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" --queue "$MERGE_ISSUES"  # 4245,3883/d1,3883@3889
 ```
@@ -1121,7 +1121,7 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 
 上記が通れば**フル CI の完走を待たずにマージしてよい**。develop 側の CI が安全網になる。**最後の 1 本だけ**はフル CI を待つ。
 
-**利用者の許可の条件が「CI が通れば」の run では、どの PR にも `--last` を付けて全チェックの合格を待つ**（全 `bucket` が `pass` か `skipping`・`ci-pr.yml` の全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。根拠: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
+**merge-pr は既定でどの PR も全チェックの合格を待つ**（「CI が通れば」の run も同じ。`--last` は付けても同じ。全 `bucket` が `pass` か `skipping`・全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。正本: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
 
 **例外:** 契約の `gates` が `unit-related` の PR は、CI の `Unit Tests` が `pass` になってからマージする。整理の契約（`lint`・`typecheck` だけ、2-4-3）も同じ。また、CI の `Build` のチェックも `pass` になってからマージする（`build=ok` の precheck があれば待たない）。
 

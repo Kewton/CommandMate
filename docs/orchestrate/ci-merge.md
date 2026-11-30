@@ -210,20 +210,19 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
 
 ## 6-2 「CI が通れば」の許可と全チェックの合格
 
-`--last` なしの `merge-pr.mjs` は、全 `unit` の検証と `--build` の precheck がある PR の `Build` も `Unit Tests` も待たない（取り込み後に重い段を CI に任せた HEAD の `Unit Tests` は待つ。下の「6-2 取り込み後の重い段」）。設計どおりだが、利用者の許可の「CI が通れば」とは食い違う。
+**`merge-pr.mjs` は既定で CI の全チェックの合格を待つ**（11-29 の人の決定、#4666。下の決定 89aee71f と「`--last` を付ける」規則を置き換える）。1 本の呼び出しも `--queue` のどの entry も同じで、`LAST_REQUIRED_CHECKS` の全部の登録と、全 `bucket` が `pass` か `skipping` になるのを待つ。`--last` は受けて何もしない（今までの呼び出しをそのまま通すため）。待つ範囲を狭める形（オプション・環境変数）は無い。この段落が正本で、ほかの文書の `--last` の説明はここを指す。
+develop への全マージが E2E の分だけ長くなる。全 `unit` の検証・`--build` の precheck による `Build`・`Unit Tests` の免除（下の「6-2 Unit Tests と Build を待つ例外」）は、全チェックを待つので効かなくなった。
+
+以下は #4666 の前の経緯。`--last` なしの `merge-pr.mjs` は、全 `unit` の検証と `--build` の precheck がある PR の `Build` も `Unit Tests` も待たなかった。利用者の許可の「CI が通れば」とは食い違っていた。
 実例（#4135）: PR #4125 を、開いて 22 秒でマージした（`checks=pending:16`）。push の CI は後で全 17 ジョブ合格で、結果として害は無かった。
 
-決定: `merge-pr` にオプションは足さない。全チェックを待つ経路は既存の `--last` で足りるので、許可の条件が「CI が通れば」の run ではどの PR にも付ける規則にする。
-
-`--last` なしの待ちの範囲（決定 89aee71f）: 待つのは `Build` と `Unit Tests` だけ（それぞれ下の「6-2 Unit Tests と Build を待つ例外」の条件のとき）で、E2E などほかのチェックの `pending` は待たない。**E2E を含む全チェックの合格が条件のマージには、`--last` を付ける。**
+その後の決定（#4135 の「どの PR にも `--last` を付ける」、決定 89aee71f の「`--last` なしは `Build`・`Unit Tests` だけを待つ」）は、付け忘れで CI の途中にマージする道を残したので、上の既定に置き換えた（docs/orchestrate/history.md）。
 
 全チェックの合格は `judgeChecks` の判定そのもの: すべての `bucket` が `pass` か `skipping`。`skipping` は CI が条件で飛ばしたジョブで、待っても結果は変わらないので合格に数える。`pending` は待ち、`fail` / `cancel` はマージしない。
 
-`gh pr checks` は登録済みのチェックしか返さない。登録済みが全部合格でも CI の完走とは限らないので、`--last` は `LAST_REQUIRED_CHECKS` のすべてが登録されるまで待つ。一覧は `.github/workflows/ci-pr.yml` の全ジョブ（matrix の展開後の `Unit Tests (shard 1/4)`〜`(4/4)` と `E2E Tests (shard 1/2)`・`(2/2)` を含む 19 件。`Unit Tests`・`E2E Tests` は shard をまとめる集約ジョブ）で、ジョブを足す・名前を変えるときは一覧も直す。食い違うと `merge-pr.test.ts` が両方向で落ちる。一覧に無いチェック（ほかのワークフローなど）は、登録されてから完了を待つ。`--last` なしは未登録を待たない（今までどおり）。
+`gh pr checks` は登録済みのチェックしか返さない。登録済みが全部合格でも CI の完走とは限らないので、merge-pr は `LAST_REQUIRED_CHECKS` のすべてが登録されるまで待つ。一覧は `.github/workflows/ci-pr.yml` の全ジョブ（matrix の展開後の `Unit Tests (shard 1/4)`〜`(4/4)` と `E2E Tests (shard 1/2)`・`(2/2)` を含む 19 件。`Unit Tests`・`E2E Tests` は shard をまとめる集約ジョブ）で、ジョブを足す・名前を変えるときは一覧も直す。食い違うと `merge-pr.test.ts` が両方向で落ちる。一覧に無いチェック（ほかのワークフローなど）は、登録されてから完了を待つ。
 
 対象は `ci-pr.yml` だけでよい（#4148 で見送り。追跡は不要）。PR に対して走るほかのワークフローは `cancel-pr-runs-on-close.yml` だけで、PR を閉じたとき（`types: [closed]`）にしか動かない。`pages.yml` は main への push、`publish.yml` はリリースで走る。PR の開いている間に別のワークフローを足すと `merge-pr.test.ts` が落ちるので、そのときに一覧へ足すかを決める。
-
-`--last` なしの merge-pr は E2E の `pending` を待たないので、develop の push run は見て初めて安全網になる。マージのたびに `gh run list --branch develop --event push --limit 3` の結論を見て、failure なら次のマージの前に原因の PR を特定する。UI・レイアウト・testid を変える PR は E2E でしか壊れが出ないことが多い。UI の Epic では各 PR を `--last` でマージするか、契約に関係する e2e spec を `npx playwright test <files>` で走らせてよいと書く（`playwright.config.ts` は専用ポートで本番に触れない）。
 
 ## 6-2 gh pr merge --auto を使わない
 
@@ -270,6 +269,7 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
 ただし重い段を CI に任せた HEAD（precheck の記録に `<段>=ci` がある HEAD）は、`--last` の有無によらず CI の `Unit Tests` が `pass` に
 なるまでマージしない。ワーカーの検証がテスト全体を通していても、それは取り込む前の作業 HEAD の tree で、取り込んだ HEAD の組み合わせを
 手元で見たテストは無いため（`--last` なしで全 `unit` の検証がある PR でも `Unit Tests` を待たない、の例外。記録の `ci` は `unit=pass`）。
+#4666 から merge-pr は既定で全チェックを待つので、この例外を含めて待つ範囲は上の「6-2 「CI が通れば」の許可と全チェックの合格」のとおり。
 
 次の precheck は今までどおり `cpu.heavy` を取り、待ち切ったら exit 3（保留）になる:
 
@@ -301,7 +301,7 @@ node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$D
   （止まった列を同じ引数で流し直すと、マージ済みの entry は飛ばされる）。
 - **旧い run の同じ Issue の 2 本**（work item の無い記録が 2 つの PR を指す形）は `3883@3889,3883@3895` と PR を名指す。PR が違えば別の entry で、
   Issue を閉じるのは**その Issue の最後の entry だけ**（それより前は閉じない）。work item の entry は閉じない（1 本の呼び出しと同じ規則）。
-- **`--last`**: 付けると全 entry（「CI が通れば」の run）、付けなければ最後の entry だけ。**`--close -`**: 全 entry で閉じない。
+- **待つ範囲**: どの entry も全チェックを待つ（上の「6-2 「CI が通れば」の許可と全チェックの合格」。`--last` は付けても同じ）。**`--close -`**: 全 entry で閉じない。
 - **やり直し**（entry ごと）: exit 3（precheck の保留）は 60 秒おいて 2 回まで、exit 4（CI 待ちの間に develop が進んだ）はすぐに 5 回まで。
   それ以外の非 0（1・2・124）と、上限を超えた 3・4 は**列を止め**、後ろの entry は流さない（記録は `waiting` のまま）。列の exit は止めた entry の exit。
 - **マージのロック**: 1 本の呼び出しも列も、base ごとのロック `merge.<owner>.<repo>.<base>`（例 `merge.Kewton.CommandMate.develop`、
@@ -488,6 +488,8 @@ fold や develop の取り込みで work HEAD と異なるときも、CI 待ち�
 書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR が今の HEAD を指しているか、`pr merge` は PR が `MERGED` で head が今の HEAD か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る前に試行番号が読めなかったときは受理と判断しない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいない（または確かめる読み取りも失敗した）ときは `— not sent again; it did not go through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
 
 ## 6-2 Unit Tests と Build を待つ例外
+
+#4666 から merge-pr は既定で全チェックを待つ（正本: 上の「6-2 「CI が通れば」の許可と全チェックの合格」）。下の「待たなくてよい」の免除は全チェックを待たない形の上でだけ効いた規則で、今は効かない（`Build`・`Unit Tests` も含めて待つ）。
 
 **例外: 契約の `gates` が `unit-related` の PR は、CI の `Unit Tests` が `pass` になってからマージする**（#2639）。
 ローカルの裁定がテスト全体を含まないため。整理の契約（`lint`・`typecheck` だけ、2-4-3）も同じ。`merge-pr.mjs` は、検証が verify.yaml の `unit`

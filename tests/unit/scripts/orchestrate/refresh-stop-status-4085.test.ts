@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendRecord, readRecords, summarize } from '../../../../scripts/orchestrate/run-log.mjs';
-import { main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { DEVELOP, HEAD_A, HEAD_M, fakeGit, openPr } from './pr-fake';
 
 const W = HEAD_A;
@@ -27,6 +27,8 @@ const M = HEAD_M; // what the fake's `git merge` makes on W and develop
 const ISSUE = 3477;
 const FULL_UNIT = 'exit=0(passed) passed=lint,typecheck,unit failed=-';
 const PASS = (name: string) => ({ name, bucket: 'pass' });
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: { name: string; bucket: string }[]): { name: string; bucket: string }[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
 
 let tmp: string;
 let runDir: string;
@@ -73,7 +75,7 @@ function behindW(extra: Parameters<typeof fakeGit>[0] = {}) {
     commitFiles: { [W]: ['src/a.ts'] },
     changed: ['src/a.ts'],
     prs: [openPr({ headRefOid: W })],
-    checks: [[PASS('Lint'), PASS('Build')]],
+    checks: [fillCi([PASS('Lint'), PASS('Build')])],
     ...extra,
   });
 }

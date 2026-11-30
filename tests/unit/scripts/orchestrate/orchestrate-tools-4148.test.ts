@@ -18,7 +18,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse, stringify } from 'yaml';
 import { cliTypesNote, fullUnitNote, fullUnitPattern, normalizeConfig } from '../../../../scripts/orchestrate/contract.mjs';
-import { main as mergeMain, parseArgs, validate } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as mergeMain, parseArgs, validate } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { checkPlan } from '../../../../scripts/orchestrate/plan-check.mjs';
 import { appendRecord, envCleanShared, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { envCleanItems } from '../../../../scripts/orchestrate/wait-verify.mjs';
@@ -301,7 +301,9 @@ describe('item 3: src/cli/types/** を対で入れる', () => {
 describe('item 4: merge-pr の待機', () => {
   const pass = (name: string): Check => ({ name, bucket: 'pass', link: 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1' });
   const pending = (name: string): Check => ({ ...pass(name), bucket: 'pending' });
-  const GREEN = [pass('Lint'), pass('Build'), pass('Unit Tests')];
+  /** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+  const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map(pass)];
+  const GREEN = fillCi([pass('Lint'), pass('Build'), pass('Unit Tests')]);
   const argv = (...extra: string[]) => ['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', worktree, ...extra];
 
   function ready() {
@@ -330,7 +332,7 @@ describe('item 4: merge-pr の待機', () => {
   describe('develop moved during the wait', () => {
     it('stops with exit 4 before merging when the base moves after the refresh (positive control)', () => {
       ready();
-      const fake = fakeGit({ prs: [openPr()], checks: [[pending('Build')], GREEN] });
+      const fake = fakeGit({ prs: [openPr()], checks: [fillCi([pending('Build')]), GREEN] });
       const run: Run = (command, args, opts) => {
         // A PR merged while the first look was out: the next fetch sees the new develop.
         if (command === 'gh' && args[0] === 'pr' && args[1] === 'checks') fake.state.behind = true;
@@ -430,7 +432,7 @@ describe('item 4: merge-pr の待機', () => {
 
     it('negative control: a base that stayed merges as before', () => {
       ready();
-      const fake = fakeGit({ prs: [openPr()], checks: [[pending('Build')], GREEN] });
+      const fake = fakeGit({ prs: [openPr()], checks: [fillCi([pending('Build')]), GREEN] });
       expect(runMain(fake.run).code).toBe(0);
       expect(fake.ghCalls('pr merge')).toHaveLength(1);
       expect(fake.gitCalls('fetch').length).toBeGreaterThanOrEqual(2);
@@ -479,7 +481,7 @@ describe('item 4: merge-pr の待機', () => {
 
     it('--ci-timeout runs from the first check', () => {
       ready();
-      const fake = fakeGit({ prs: [openPr()], checks: [[], [], [pending('Build')]] });
+      const fake = fakeGit({ prs: [openPr()], checks: [[], [], fillCi([pending('Build')])] });
       const { code, err, clock } = runMain(fake.run, '--ci-timeout', '120', '--poll', '30');
       expect(code).toBe(124);
       expect(err).toContain('CI did not settle within 120s (waiting for Build)');
