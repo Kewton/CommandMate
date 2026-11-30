@@ -968,3 +968,54 @@ describe('(v) the default register hands vitest the body to await, with the real
     expect(probe.markedAtFinish).toBe(true);
   });
 });
+
+// (vi) The default argument itself. Every path above either hands
+// defineTableTest a register or reads VITEST_REGISTER on its own, so none of
+// them sees what defineTableTest falls back to when given none. A default that
+// is some other object over vitest's own `it` — one that drops the ctx, or hands
+// a skip that does nothing — would still register and pass the rows. So the
+// spy sits on VITEST_REGISTER.it while the mouth's suite is collected, and the
+// names it was called with must be exactly the handle's itNames.
+//
+// vitest runs a describe's body after the enclosing body returns, so the
+// mouth's `register.it` calls happen when its suite is collected, after
+// defineTableTest has returned. The spy is therefore read and restored in the
+// next sibling describe's body (collected right after the mouth's suite), in a
+// finally; a defineTableTest that throws restores it at once.
+describe('(vi) with no register given, the mouth registers through VITEST_REGISTER.it', () => {
+  const itSpy = vi.spyOn(VITEST_REGISTER, 'it');
+  const seen: { registrationError: unknown; names: unknown[] | null; restored: boolean } = {
+    registrationError: null,
+    names: null,
+    restored: false,
+  };
+  let handle: ReturnType<typeof defineTableTest> | null = null;
+  try {
+    handle = defineTableTest({
+      name: 'default register: through VITEST_REGISTER.it',
+      axes: PASS_THROUGH_AXES,
+      exclude: PASS_THROUGH_EXCLUDE,
+      oracle: fixtureOracle,
+      run: (row) => fixtureOracle(row),
+    });
+  } catch (error) {
+    seen.registrationError = error;
+    itSpy.mockRestore();
+  }
+
+  describe('read and restore the spy', () => {
+    try {
+      seen.names = itSpy.mock.calls.map((call) => call[0]);
+    } finally {
+      itSpy.mockRestore();
+      seen.restored = !vi.isMockFunction(VITEST_REGISTER.it);
+    }
+
+    it('the spy saw exactly the row its and the vacuity it, in order, and was restored', () => {
+      expect(seen.registrationError).toBeNull();
+      expect(handle).not.toBeNull();
+      expect(seen.names).toEqual((handle as NonNullable<typeof handle>).itNames);
+      expect(seen.restored).toBe(true);
+    });
+  });
+});

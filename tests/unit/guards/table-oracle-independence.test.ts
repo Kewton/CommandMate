@@ -57,7 +57,12 @@
  * `tests/helpers/table-test`); a helper outside `tests/` (`scripts/` and the
  * like) is not followed, so a `src/` value reached through it is not seen; and
  * G4 judges names by their import, not by scope, so a local that shadows an
- * imported `*.oracle` name is not told apart from it. G3: a scan that read zero
+ * imported `*.oracle` name is not told apart from it.
+ * G4 does not see the mouth taken by `const { defineTableTest } = await import(<mouth>)`.
+ * G4 does not read `const f = defineTableTest; f({…})` as a call of the mouth.
+ * A real `.mjs` / `.js` / `.cjs` helper under `tests/` is not followed (only `.ts` / `.tsx` resolve).
+ * A factory-less `vi.mock('@/…')` (automock loads the module) is not read as an edge.
+ * G3: a scan that read zero
  * files is itself red, so a broken glob cannot make every claim true for the
  * wrong reason.
  *
