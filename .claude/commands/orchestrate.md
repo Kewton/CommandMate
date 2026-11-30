@@ -1119,11 +1119,11 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 
 根拠: docs/orchestrate/ci-merge.md#6-2-コメントの中の衝突マーカーの実例
 
-上記が通れば**フル CI の完走を待たずにマージしてよい**。develop 側の CI が安全網になる。**最後の 1 本だけ**はフル CI を待つ。
+上記が通っても、マージは**どの PR もフル CI の完走を待つ**（merge-pr の既定。正本: ci-merge.md 6-2）。
 
 **merge-pr は既定でどの PR も全チェックの合格を待つ**（「CI が通れば」の run も同じ。`--last` は付けても同じ。全 `bucket` が `pass` か `skipping`・全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。正本: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
 
-**例外:** 契約の `gates` が `unit-related` の PR は、CI の `Unit Tests` が `pass` になってからマージする。整理の契約（`lint`・`typecheck` だけ、2-4-3）も同じ。また、CI の `Build` のチェックも `pass` になってからマージする（`build=ok` の precheck があれば待たない）。
+**#4666 の前の例外（今は効かない、正本は ci-merge.md 6-2）:** 契約の `gates` が `unit-related` の PR は、CI の `Unit Tests` が `pass` になってからマージする。整理の契約（`lint`・`typecheck` だけ、2-4-3）も同じ。また、CI の `Build` のチェックも `pass` になってからマージする（`build=ok` の precheck があれば待たない）。
 
 根拠: docs/orchestrate/ci-merge.md#6-2-unit-tests-と-build-を待つ例外
 
@@ -1141,14 +1141,13 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 `merge-pr.mjs`（`--queue` は entry ごと）がこの判定を行う（落ちたジョブは HEAD ごとに 1 回だけ `gh run rerun --failed` で再実行し、それでも落ちればマージしない）。
 
 既存の揺れは 2 回目で再実行をやめ担当を決める（根拠: docs/orchestrate/ci-merge.md#6-3-既存の揺れが再発したときの担当）。
-`pending` の扱いは 6-2 に従う: **6-2 のローカルゲート（refresh → マーカー走査 → `tsc` →
-影響テスト）を通していれば `pending` は待たなくてよい**。develop 側の CI が安全網になるからで、
-**最後の 1 本だけ**（と 6-2 の「CI が通れば」の run の全 PR）は全チェックの合格を待つ。
+`pending` の扱いは 6-2 に従う: **`pending` のチェックはマージしない（決着まで待つ）**。
+6-2 のローカルゲート（refresh → マーカー走査 → `tsc` → 影響テスト）を通していても同じで、どの PR も全チェックの合格を待つ。
 
-`unit-related` で裁定した PR（と、テスト全体を通していない整理の PR）では、`Unit Tests` のチェックが `pass` になってからマージする（6-2 の例外）。
-`Build` のチェックも `pass` になってからマージする（6-2 の例外。マージする HEAD の precheck の記録に `build=ok`（と `build-cli=ok`・`build-server=ok`）があるときだけ、その `pending` は待たなくてよい）。
+**#4666 の前の例外（今は効かない、正本は ci-merge.md 6-2）:** `unit-related` で裁定した PR（と、テスト全体を通していない整理の PR）では、`Unit Tests` のチェックが `pass` になってからマージする（6-2 の例外）。
+`Build` のチェックも `pass` になってからマージする（6-2 の例外。マージする HEAD の precheck の記録に `build=ok`（と `build-cli=ok`・`build-server=ok`）があるときだけ、その `pending` を待たずにマージした）。
 
-`merge-pr.mjs` が `Build` について見る条件は次と同じ（手で確かめるときもこれを使う）:
+#4666 の前に `merge-pr.mjs` が `Build` について見た条件:
 
 ```bash
 # Build が pass か、マージする HEAD に build=ok の precheck の記録があるか。どちらも無ければマージしない
