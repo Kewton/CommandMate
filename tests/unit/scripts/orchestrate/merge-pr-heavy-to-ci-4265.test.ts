@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendRecord, readRecords, summarize, unmetStage } from '../../../../scripts/orchestrate/run-log.mjs';
-import { main } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import {
   EXIT_HELD,
   HEAVY_TEST_FILES,
@@ -45,7 +45,9 @@ afterEach(() => {
 const RUN_LINK = 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1';
 const pass = (name: string): Check => ({ name, bucket: 'pass', link: RUN_LINK });
 const pending = (name: string): Check => ({ name, bucket: 'pending', link: RUN_LINK });
-const GREEN = [pass('Lint'), pass('Build'), pass('Unit Tests')];
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map(pass)];
+const GREEN = fillCi([pass('Lint'), pass('Build'), pass('Unit Tests')]);
 const OPTS = 'opts=base:origin/develop,kind:-,metrics:false,allow-removed:false,build:false';
 const manyTests = Array.from({ length: HEAVY_TEST_FILES }, (_, i) => `tests/unit/many/t${i}.test.ts`);
 
@@ -100,7 +102,7 @@ describe('merge-pr after its own refresh leaves the heavy steps to CI (#4265)', 
     recordWork();
     const lock = heavyLock(false);
     // The CI of the refreshed HEAD is pending at the first look: merge-pr waits for it.
-    const fake = fakeGit({ prs: [openPr()], behind: true, checks: [[pass('Lint'), pending('Build')], GREEN] });
+    const fake = fakeGit({ prs: [openPr()], behind: true, checks: [fillCi([pass('Lint'), pending('Build')]), GREEN] });
     const { code, err, out } = runMerge(fake, lock);
     expect(err).not.toContain('on hold');
     expect(code).toBe(0);
@@ -172,7 +174,7 @@ describe('merge-pr after its own refresh leaves the heavy steps to CI (#4265)', 
 
 describe('a HEAD whose heavy steps were left to CI waits for CI Unit Tests without --last (#4265)', () => {
   const FULL_UNIT = 'exit=0(passed) passed=lint,typecheck,unit failed=-';
-  const unitPending = [pass('Lint'), pass('Build'), pending('Unit Tests')];
+  const unitPending = fillCi([pass('Lint'), pass('Build'), pending('Unit Tests')]);
 
   it('refreshed, heavy steps left to CI, no --last, the worker verify ran the full unit: does not merge while Unit Tests is pending — positive control', () => {
     recordWork();
@@ -195,14 +197,15 @@ describe('a HEAD whose heavy steps were left to CI waits for CI Unit Tests witho
     expect(ci.note).toContain('unit=pass');
   });
 
-  it('without a refresh, the worker verify ran the full unit: Unit Tests is not waited for, as before — negative control', () => {
+  it('without a refresh, the worker verify ran the full unit: Unit Tests is waited for too, by the default that waits for every check (#4666)', () => {
     recordWork();
     appendRecord(runDir, '3477', { issue: 3477, stage: 'verify', result: 'ok', head: HEAD_A, note: FULL_UNIT });
     const fake = fakeGit({ prs: [openPr()], behind: false, checks: [unitPending] });
-    expect(runMerge(fake, heavyLock(true), '--ci-timeout', '60').code).toBe(0);
-    expect(fake.ghCalls('pr merge')[0].args).toContain(HEAD_A);
-    const ci = readRecords(runDir, '3477').records.filter((r: { stage: string }) => r.stage === 'ci').at(-1);
-    expect(ci.note).toContain('unit=-');
+    const { code, err } = runMerge(fake, heavyLock(true), '--ci-timeout', '60');
+    expect(code).toBe(124);
+    expect(err).toContain('(waiting for Unit Tests)');
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(readRecords(runDir, '3477').records.filter((r: { stage: string; result: string }) => r.stage === 'ci' && r.result === 'ok')).toEqual([]);
   });
 });
 

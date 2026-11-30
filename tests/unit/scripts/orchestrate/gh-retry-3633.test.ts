@@ -26,9 +26,12 @@ import {
   isTransientGhFailure,
   withGhRetry,
 } from '../../../../scripts/orchestrate/pr-common.mjs';
-import { main as mergeMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as mergeMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as publishMain } from '../../../../scripts/orchestrate/publish-pr.mjs';
-import { HEAD_A, fakeGit, openPr } from './pr-fake';
+import { HEAD_A, type Check, fakeGit, openPr } from './pr-fake';
+
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
 
 type Out = { status: number; stdout: string; stderr: string };
 const ok = (stdout = '{}'): Out => ({ status: 0, stdout, stderr: '' });
@@ -276,7 +279,7 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
   }
 
   it('merge-pr: a 504 on gh pr view is asked again and the PR is merged', () => {
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Build', bucket: 'pass' }, { name: 'Lint', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }]] });
+    const fake = fakeGit({ prs: [openPr()], checks: [fillCi([{ name: 'Build', bucket: 'pass' }, { name: 'Lint', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }])] });
     const d = deps(flaky(fake, 'pr view', GATEWAY_TIMEOUT, 2));
     expect(mergeMain(argv(), d.deps)).toBe(0);
     expect(fake.ghCalls('pr merge')).toHaveLength(1);
@@ -312,7 +315,7 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
     };
   }
 
-  const GREEN_CHECKS = [{ name: 'Build', bucket: 'pass' }, { name: 'Lint', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }];
+  const GREEN_CHECKS = fillCi([{ name: 'Build', bucket: 'pass' }, { name: 'Lint', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }]);
   const RUN_LINK = 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1';
 
   it('publish-pr: pr create answered 504 but opened: not sent again, recorded as opened', () => {

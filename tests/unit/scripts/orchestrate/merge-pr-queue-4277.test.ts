@@ -244,7 +244,7 @@ describe('--queue: one PR at a time (acceptance: the queue)', () => {
       },
     });
     expect(r.code, r.err).toBe(0);
-    expect(calls).toEqual(['4245', '4257', '4257', '4243:last', '4243:last']);
+    expect(calls).toEqual(['4245:last', '4257:last', '4257:last', '4243:last', '4243:last']);
     expect(r.slept).toEqual([60000]);
     const notes = readRecords(runDir, ISSUES).logRecords.map((x: { note: string }) => x.note);
     expect(notes.some((n: string) => n.includes('state=retry') && n.includes('exit=3 next-in=60s'))).toBe(true);

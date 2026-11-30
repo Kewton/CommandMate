@@ -20,8 +20,11 @@ import { FOLLOWS_HEAD, manifestHash, takeManifest, verifyEnvState } from '../../
 import { missingRecords } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { main as precheck } from '../../../../scripts/orchestrate/precheck.mjs';
 import { main as publish } from '../../../../scripts/orchestrate/publish-pr.mjs';
-import { main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
+
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: { name: string; bucket: string }[]): { name: string; bucket: string }[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
 
 const KEY = '3477:3477:t-1:a1';
 let tmp: string;
@@ -183,7 +186,7 @@ describe('publish / merge: a verify of another environment is a missing verify',
   function mergeNow() {
     const out: string[] = [];
     const err: string[] = [];
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }]] });
+    const fake = fakeGit({ prs: [openPr()], checks: [fillCi([{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }])] });
     const code = merge(['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', worktree], {
       run: fake.run, home, sleep: () => {}, now: () => new Date(Date.UTC(2026, 9, 25, 3, 0)),
       findTestsNaming: () => [], log: (l: string) => out.push(l), error: (l: string) => err.push(l),
@@ -297,7 +300,7 @@ describe('a precheck is tied to the environment it ran in (#3883 N9)', () => {
     recordVerify();
     const prechecks = () => allRecords().filter((r) => r.stage === 'precheck');
     const out: string[] = [];
-    const fake = fakeGit({ prs: [openPr()], checks: [[{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }]] });
+    const fake = fakeGit({ prs: [openPr()], checks: [fillCi([{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }])] });
     const code = merge(['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', worktree], {
       run: fake.run, home, sleep: () => {}, now: () => new Date(Date.UTC(2026, 9, 25, 3, 0)),
       findTestsNaming: () => [], log: (l: string) => out.push(l), error: (l: string) => out.push(l),
@@ -311,7 +314,7 @@ describe('a precheck is tied to the environment it ran in (#3883 N9)', () => {
 });
 
 describe('merge after a refresh: a dependencies-only difference waits for the precheck of the new HEAD (#3883 N10)', () => {
-  const GREEN = [{ name: 'Lint', bucket: 'pass' as const }, { name: 'Build', bucket: 'pass' as const }, { name: 'Unit Tests', bucket: 'pass' as const }];
+  const GREEN = fillCi([{ name: 'Lint', bucket: 'pass' as const }, { name: 'Build', bucket: 'pass' as const }, { name: 'Unit Tests', bucket: 'pass' as const }]);
   /**
    * H (HEAD_A): verify, review, findings and a precheck pass. R (HEAD_B, a merge of develop on H): the lockfile
    * changed and R's precheck failed once. `change` moves something else too before the retry.

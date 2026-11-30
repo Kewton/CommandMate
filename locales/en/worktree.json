@@ -64,6 +64,7 @@
     "sendHeld": "Not sent (the target changed). It can be retried after the roster is read again",
     "sendUnknown": {
       "status": "Not sure whether this arrived",
+      "lastText": "The text sent: {text}",
       "guidance": "Part or all of it may have arrived. Check the terminal, then send it again only if needed",
       "awaiting": "Waiting for the answer… (it may already have arrived)",
       "checkTerminal": "Check the terminal",

@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { main as mergeMain, runsStillGoing } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as mergeMain, runsStillGoing } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { isTransientPushFailure, pushHead, setUpstream } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { main as publishMain } from '../../../../scripts/orchestrate/publish-pr.mjs';
 import { appendRecord, envCleanItemsNote, envCleanShared, formatEnvCleanShared, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
@@ -28,7 +28,9 @@ const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const RUN_A = 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1';
 const RUN_B = 'https://github.com/Kewton/CommandMate/actions/runs/777/job/1';
 const check = (name: string, bucket: string, link = RUN_A): Check => ({ name, bucket, link });
-const GREEN = [check('Lint', 'pass'), check('Build', 'pass'), check('Unit Tests', 'pass')];
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((c) => c.name === name)).map((name: string) => check(name, 'pass'))];
+const GREEN = fillCi([check('Lint', 'pass'), check('Build', 'pass'), check('Unit Tests', 'pass')]);
 
 let tmp: string;
 let runDir: string;
@@ -82,10 +84,10 @@ function merge(fake: Fake, extra: string[] = [], onSleep: (look: number) => void
 const ciNotes = () => readRecords(runDir, '3477').records.filter((r) => r.stage === 'ci').map((r) => r.note ?? '');
 
 describe('item 2: 落ちたジョブの再実行は run の完走を待つ', () => {
-  const going = [check('Integration Tests', 'fail'), check('Unit Tests', 'pending'), check('Lint', 'pass')];
-  const finished = [check('Integration Tests', 'fail'), check('Unit Tests', 'pass'), check('Lint', 'pass')];
-  const rerunning = [check('Integration Tests', 'pending'), check('Unit Tests', 'pass'), check('Lint', 'pass')];
-  const allGreen = [check('Integration Tests', 'pass'), ...GREEN.slice(0, 2), check('Unit Tests', 'pass')];
+  const going = fillCi([check('Integration Tests', 'fail'), check('Unit Tests', 'pending'), check('Lint', 'pass')]);
+  const finished = fillCi([check('Integration Tests', 'fail'), check('Unit Tests', 'pass'), check('Lint', 'pass')]);
+  const rerunning = fillCi([check('Integration Tests', 'pending'), check('Unit Tests', 'pass'), check('Lint', 'pass')]);
+  const allGreen = fillCi([check('Integration Tests', 'pass'), ...GREEN.slice(0, 2), check('Unit Tests', 'pass')]);
 
   it('names only the failed runs that still have a pending check', () => {
     expect(runsStillGoing(going, ['555'])).toEqual(['555']);
