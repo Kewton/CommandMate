@@ -31,11 +31,10 @@ import {
 } from '@/components/worktree/AutoYesToggle';
 import { ToolPolicyRefusalError } from '@/lib/tool-policy/refusal-view';
 import {
-  disabledBeforeAnswer,
-  shownAtAnswerOf,
-  shownRefusalOf,
+  expectedObservation,
   type Answer,
   type Back,
+  type Observed,
   type ReadAt,
   type ReadTimingRow,
   type ShownRefusal,
@@ -43,7 +42,6 @@ import {
 } from './AutoYesToggle-read-timing-4680.oracle';
 
 const NOTICE = 'auto-yes-tool-policy-refusal';
-const FAR = Date.now() + 3_600_000;
 
 /** R and O are two instances of one worktree (the parents hand every one of them). */
 const PROPS: Record<Target, { worktreeId: string; instanceId: string; cliToolName: string }> = {
@@ -67,19 +65,6 @@ function refusalIn(container: HTMLElement): ShownRefusal {
   if (message === MESSAGE.R) return 'R';
   if (message === MESSAGE.O) return 'O';
   return `unknown refusal: ${message}`;
-}
-
-/** What one row observes of the product. */
-interface Observed {
-  /** The refusal shown by the last render. */
-  shownRefusal: ShownRefusal;
-  /** The refusal shown by the render right after the answer. */
-  shownAtAnswer: ShownRefusal;
-  /** The shown switch is held right before the answer lands. */
-  disabledBeforeAnswer: boolean;
-  /** The last shown switch's own state. */
-  disabled: boolean;
-  checked: boolean;
 }
 
 /**
@@ -233,18 +218,8 @@ defineTableTest<Observed>({
     shownAtAnswer: { values: targets, neutral: 'R' },
     back: { values: backs, neutral: 'away-and-back' },
   },
-  oracle: (row: TableRow): Observed => {
-    const r = row as ReadTimingRow;
-    // Only the refusal the shown switch's own state (always OFF here) lets through.
-    return {
-      shownRefusal: shownRefusalOf(r),
-      shownAtAnswer: shownAtAnswerOf(r),
-      disabledBeforeAnswer: disabledBeforeAnswer(r),
-      disabled: false,
-      checked: false,
-    };
-  },
-  run: (row: TableRow) => runRow(row as ReadTimingRow),
+  oracle: expectedObservation,
+  run: (row: TableRow) => runRow(row as unknown as ReadTimingRow),
 });
 
 describe('AutoYesToggle (#4680 P2-1): the harness is not blind', () => {

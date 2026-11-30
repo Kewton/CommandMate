@@ -35,8 +35,11 @@ export interface ReadTimingRow {
   back: Back;
 }
 
-/** The refusal the last render shows: whose it is, or none. */
-export type ShownRefusal = Target | null;
+/**
+ * The refusal the last render shows: whose it is, none, or a refusal whose sentence names
+ * neither instance (what the harness reports as its own miss).
+ */
+export type ShownRefusal = Target | null | string;
 
 /**
  * The refusal visible in the last render of the row, from the axes alone.
@@ -68,4 +71,33 @@ export function shownAtAnswerOf(row: ReadTimingRow): ShownRefusal {
  */
 export function disabledBeforeAnswer(row: ReadTimingRow): boolean {
   return row.shownAtAnswer === 'R';
+}
+
+/** What one row of table A observes of the product. */
+export interface Observed {
+  /** The refusal shown by the last render. */
+  shownRefusal: ShownRefusal;
+  /** The refusal shown by the render right after the answer. */
+  shownAtAnswer: ShownRefusal;
+  /** The shown switch is held right before the answer lands. */
+  disabledBeforeAnswer: boolean;
+  /** The last shown switch's own state (the shown instance is OFF throughout). */
+  disabled: boolean;
+  checked: boolean;
+}
+
+/**
+ * Table A's expectation for a row: the three readings above, and the switch's
+ * own state, which stays OFF and released because the shown instance is never
+ * armed (the request is R's, and its refusal leaves it OFF).
+ */
+export function expectedObservation(row: Record<string, unknown>): Observed {
+  const r = row as unknown as ReadTimingRow;
+  return {
+    shownRefusal: shownRefusalOf(r),
+    shownAtAnswer: shownAtAnswerOf(r),
+    disabledBeforeAnswer: disabledBeforeAnswer(r),
+    disabled: false,
+    checked: false,
+  };
 }
