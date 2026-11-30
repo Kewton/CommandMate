@@ -203,6 +203,7 @@ test.describe('Issue #2799: the phone direct-input keyboard', () => {
         { type: 'key', key: 'Down' },
         { type: 'key', key: 'C-a' },
       ],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
     await expect(page.getByTestId('direct-input-chip')).toHaveCount(0);
   });

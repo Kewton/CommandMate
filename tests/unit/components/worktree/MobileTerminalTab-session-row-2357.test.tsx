@@ -396,7 +396,7 @@ describe('[#2357] tapping the row opens the model picker', () => {
     expect(posts()).toEqual([
       {
         url: `/api/worktrees/${WORKTREE_ID}/special-keys`,
-        body: { cliToolId: 'opencode', keys: [OPENCODE_LEADER_KEY, 'm'] },
+        body: { cliToolId: 'opencode', keys: [OPENCODE_LEADER_KEY, 'm'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) },
       },
     ]);
   });

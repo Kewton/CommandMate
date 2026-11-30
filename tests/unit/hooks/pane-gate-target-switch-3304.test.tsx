@@ -443,7 +443,7 @@ describe.each(SURFACES)('[#3304] %s: 対象を切り替えた直後のモード�
 
     await waitFor(() => expect(gate()).toEqual({ pressable: true, mode: 'plan', chip: true }));
     fireEvent.click(button());
-    await waitFor(() => expect(server.specialKeys).toEqual([{ cliToolId: 'codex', keys: ['BTab'] }]));
+    await waitFor(() => expect(server.specialKeys).toEqual([{ cliToolId: 'codex', keys: ['BTab'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]));
   });
 
   it('切り替え先の最初の応答が許可ダイアログなら、届いた後も押せない', async () => {
@@ -563,7 +563,7 @@ describe('[#3641] キーを送ったテストの後始末', () => {
     await waitFor(() => expect(gate()).toEqual({ pressable: true, mode: 'plan', chip: true }));
     server.live.clear();
     fireEvent.click(button());
-    await waitFor(() => expect(server.specialKeys).toEqual([{ cliToolId: 'codex', keys: ['BTab'] }]));
+    await waitFor(() => expect(server.specialKeys).toEqual([{ cliToolId: 'codex', keys: ['BTab'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]));
     const thisTestsRequests = server.pending;
 
     await settleTest();

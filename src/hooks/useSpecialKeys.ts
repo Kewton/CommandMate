@@ -11,6 +11,9 @@
  * Issue #869: `instanceId` is included only when it differs from the primary
  * instance (`=== cliToolId`), preserving byte-for-byte the pre-#869 request body
  * for every primary-instance send.
+ *
+ * Issue #4684: every call carries a new `operationKey` (#4673's key), so the server types one
+ * press once even when the browser's network layer resends its POST.
  */
 
 import { useCallback } from 'react';
@@ -24,6 +27,7 @@ import {
   isHandoffPageOperationRefused,
   type HandoffPageOperation,
 } from '@/lib/handoff/page-owner';
+import { newSendOperationKey } from '@/types/send-operation-key';
 
 /**
  * Returns a stable `sendKeys(keys)` callback that POSTs the given tmux key names
@@ -44,9 +48,13 @@ export function useSpecialKeys(
   return useCallback(
     (keys: string[], operation?: HandoffPageOperation) => {
       const pressed = operation ?? beginHandoffPageOperation(handoffOwner);
-      const body = instanceId && instanceId !== cliToolId
-        ? { cliToolId, keys, instanceId }
-        : { cliToolId, keys };
+      // Issue #4684: one call, one key (a press): a resend of this request carries it.
+      const body = {
+        cliToolId,
+        keys,
+        ...(instanceId && instanceId !== cliToolId ? { instanceId } : {}),
+        operationKey: newSendOperationKey(),
+      };
       // Issue #4345 1c 再指示 1: the 401 reaches the gateway before the status is folded.
       fetchForHandoffPage(handoffOwner, `/api/worktrees/${encodeURIComponent(worktreeId)}/special-keys`, {
         method: 'POST',

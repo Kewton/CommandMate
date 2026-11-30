@@ -23,6 +23,12 @@
  * Issue #4480: asks the tool policy (#4437) as a `respond` (these keys answer the
  * tool's dialogs and pickers) with the body's `origin`, before the session is
  * read or typed into. The screen sends no origin (`legacy`) and goes through.
+ *
+ * Issue #4684: the body's optional `operationKey` (#4673's key, one per press) is taken right
+ * after the body and the worktree are checked, before the policy, the session and the typing —
+ * with no `await` between. The same key again is not typed: it is answered with the first one's
+ * answer (`replayed: true`; a 2xx as 200), or 409 `SEND_OPERATION_IN_PROGRESS` past the wait.
+ * The key is kept even when the first typed nothing. A body with no key is answered as before.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -37,6 +43,15 @@ import { createLogger } from '@/lib/logger';
 import { broadcastTerminalSnapshotAfterInteraction } from '@/lib/realtime/terminal-broadcast';
 import { canonicalWorktreeId } from '@/lib/git/git-route-worktree';
 import { findToolPolicyDenial, readBodyOrigin, toolPolicyDeniedResponse } from '../send/send-tool-policy';
+import { claimSendOperation } from '@/lib/session/send-operation-keys';
+import {
+  answerClaimedOperation,
+  finishRouteOperation,
+  readOperationKeyField,
+  routeOperationFingerprint,
+  withoutOperationKey,
+  type KeyRouteOperationState,
+} from '@/lib/session/send-operation-route';
 
 const logger = createLogger('api/special-keys');
 
@@ -54,112 +69,144 @@ export async function POST(
   if (!parsed.ok) return parsed.response;
   const body = parsed.body;
 
+  const operation: KeyRouteOperationState = { first: null };
+  let response: NextResponse;
   try {
-    const { cliToolId, keys, instanceId, origin: rawOrigin, originEvidence } = body;
-
-    // 1. cliToolId validation (isCliToolType)
-    if (!cliToolId || typeof cliToolId !== 'string' || !isCliToolType(cliToolId)) {
-      return NextResponse.json(
-        { error: 'Invalid cliToolId parameter' },
-        { status: 400 }
-      );
-    }
-
-    // Issue #868: optional instanceId selects a specific agent instance (defaults
-    // to the primary). Validate format since it is embedded in the session name.
-    if (instanceId !== undefined && (typeof instanceId !== 'string' || !isValidInstanceId(instanceId))) {
-      return NextResponse.json(
-        { error: 'Invalid instanceId parameter' },
-        { status: 400 }
-      );
-    }
-
-    // 2. keys type validation [DR4-004]
-    if (!Array.isArray(keys) || keys.length === 0 || !keys.every((k: unknown) => typeof k === 'string')) {
-      return NextResponse.json(
-        { error: 'Invalid keys parameter' },
-        { status: 400 }
-      );
-    }
-
-    // 3. keys content validation (isAllowedSpecialKey, MAX_KEYS_LENGTH) [DR2-004]
-    //    isAllowedSpecialKey covers the requested tool's published vocabulary
-    //    (Issue #2046) and the tmux transport allow-list (Issue #2032), so both a
-    //    key this tool does not publish and a key the transport cannot deliver
-    //    stop at 400 rather than reaching the send.
-    if (keys.length > MAX_KEYS_LENGTH) {
-      return NextResponse.json(
-        { error: 'Invalid keys parameter' },
-        { status: 400 }
-      );
-    }
-
-    const manager = CLIToolManager.getInstance();
-    const cliTool = manager.getTool(cliToolId);
-    const { keys: toolVocabulary } = cliTool.navigationKeys();
-
-    for (const key of keys) {
-      if (!isAllowedSpecialKey(key, toolVocabulary)) {
-        return NextResponse.json(
-          { error: 'Invalid special key' },
-          { status: 400 }
-        );
-      }
-    }
-
-    // Issue #4480: who started the request, read as `/send` reads it.
-    const origin = readBodyOrigin(rawOrigin);
-    if (!origin.ok) {
-      return NextResponse.json({ error: origin.error }, { status: 400 });
-    }
-
-    // 4. DB existence check
-    const db = getDbInstance();
-    const worktree = getWorktreeById(db, id);
-    if (!worktree) {
-      return NextResponse.json(
-        { error: 'Worktree not found' },
-        { status: 404 }
-      );
-    }
-
-    // Issue #4480: the tool policy, before the session is read or typed into.
-    const toolPolicyDenial = findToolPolicyDenial({
-      tool: cliToolId,
-      operation: 'respond',
-      origin: origin.origin,
-      originEvidence,
-      worktreeId: id,
-      instanceId: instanceId as string | undefined,
-    });
-    if (toolPolicyDenial) return toolPolicyDeniedResponse(toolPolicyDenial);
-
-    // 5. Session existence check
-    const sessionName = cliTool.getSessionName(id, instanceId);
-
-    // Issue #2865: a same-named session another CommandMate server created is not ours.
-    const ownership = await checkSessionOwnership(sessionName, worktree.path);
-    if (ownership.verdict === 'foreign') {
-      return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
-    }
-    if (ownership.verdict === 'absent') {
-      return NextResponse.json(
-        { error: 'Session not found' },
-        { status: 404 }
-      );
-    }
-
-    // 6. Send special keys and invalidate cache [DR1-003]
-    await sendSpecialKeysAndInvalidate(sessionName, keys);
-    void broadcastTerminalSnapshotAfterInteraction(id, cliToolId, instanceId as string | undefined);
-
-    return NextResponse.json({ success: true });
+    response = await answerSpecialKeys(id, body, operation);
   } catch (error) {
     // Fixed-string error response [DR4-003] - no internal details exposed
     logger.error('special-keys-api-error:', { error: error instanceof Error ? error.message : String(error) });
-    return NextResponse.json(
+    response = NextResponse.json(
       { error: 'Failed to send special keys to terminal' },
       { status: 500 }
     );
   }
+  // Issue #4684: the key this request took is kept with its final answer.
+  await finishRouteOperation(operation, response);
+  return response;
+}
+
+async function answerSpecialKeys(
+  id: string,
+  body: Record<string, unknown>,
+  operation: KeyRouteOperationState,
+): Promise<NextResponse> {
+  const { cliToolId, keys, instanceId, origin: rawOrigin, originEvidence } = body;
+
+  // 1. cliToolId validation (isCliToolType)
+  if (!cliToolId || typeof cliToolId !== 'string' || !isCliToolType(cliToolId)) {
+    return NextResponse.json(
+      { error: 'Invalid cliToolId parameter' },
+      { status: 400 }
+    );
+  }
+
+  // Issue #868: optional instanceId selects a specific agent instance (defaults
+  // to the primary). Validate format since it is embedded in the session name.
+  if (instanceId !== undefined && (typeof instanceId !== 'string' || !isValidInstanceId(instanceId))) {
+    return NextResponse.json(
+      { error: 'Invalid instanceId parameter' },
+      { status: 400 }
+    );
+  }
+
+  // 2. keys type validation [DR4-004]
+  if (!Array.isArray(keys) || keys.length === 0 || !keys.every((k: unknown) => typeof k === 'string')) {
+    return NextResponse.json(
+      { error: 'Invalid keys parameter' },
+      { status: 400 }
+    );
+  }
+
+  // 3. keys content validation (isAllowedSpecialKey, MAX_KEYS_LENGTH) [DR2-004]
+  //    isAllowedSpecialKey covers the requested tool's published vocabulary
+  //    (Issue #2046) and the tmux transport allow-list (Issue #2032), so both a
+  //    key this tool does not publish and a key the transport cannot deliver
+  //    stop at 400 rather than reaching the send.
+  if (keys.length > MAX_KEYS_LENGTH) {
+    return NextResponse.json(
+      { error: 'Invalid keys parameter' },
+      { status: 400 }
+    );
+  }
+
+  const manager = CLIToolManager.getInstance();
+  const cliTool = manager.getTool(cliToolId);
+  const { keys: toolVocabulary } = cliTool.navigationKeys();
+
+  for (const key of keys) {
+    if (!isAllowedSpecialKey(key, toolVocabulary)) {
+      return NextResponse.json(
+        { error: 'Invalid special key' },
+        { status: 400 }
+      );
+    }
+  }
+
+  // Issue #4480: who started the request, read as `/send` reads it.
+  const origin = readBodyOrigin(rawOrigin);
+  if (!origin.ok) {
+    return NextResponse.json({ error: origin.error }, { status: 400 });
+  }
+
+  // Issue #4684: the key's shape, before anything is read (nothing kept).
+  const operationKey = readOperationKeyField(body);
+  if (!operationKey.ok) return operationKey.response;
+
+  // 4. DB existence check
+  const db = getDbInstance();
+  const worktree = getWorktreeById(db, id);
+  if (!worktree) {
+    return NextResponse.json(
+      { error: 'Worktree not found' },
+      { status: 404 }
+    );
+  }
+
+  // Issue #4684: the key, taken here — after the body and the worktree, before the policy, the
+  // session, the typing. No `await` between the look and the take.
+  if (operationKey.operationKey !== undefined) {
+    const claim = claimSendOperation(
+      { worktreeId: id, operationKey: operationKey.operationKey },
+      routeOperationFingerprint('special-keys', withoutOperationKey(body), {
+        cliToolId,
+        instanceId: instanceId ?? cliToolId,
+      }),
+      { keepWhenNotSent: true },
+    );
+    if (claim.kind === 'first') operation.first = claim;
+    else if (claim.kind !== 'untracked') return answerClaimedOperation(claim);
+  }
+
+  // Issue #4480: the tool policy, before the session is read or typed into.
+  const toolPolicyDenial = findToolPolicyDenial({
+    tool: cliToolId,
+    operation: 'respond',
+    origin: origin.origin,
+    originEvidence,
+    worktreeId: id,
+    instanceId: instanceId as string | undefined,
+  });
+  if (toolPolicyDenial) return toolPolicyDeniedResponse(toolPolicyDenial);
+
+  // 5. Session existence check
+  const sessionName = cliTool.getSessionName(id, instanceId);
+
+  // Issue #2865: a same-named session another CommandMate server created is not ours.
+  const ownership = await checkSessionOwnership(sessionName, worktree.path);
+  if (ownership.verdict === 'foreign') {
+    return NextResponse.json(foreignSessionErrorBody(sessionName, ownership.sessionPath), { status: 409 });
+  }
+  if (ownership.verdict === 'absent') {
+    return NextResponse.json(
+      { error: 'Session not found' },
+      { status: 404 }
+    );
+  }
+
+  // 6. Send special keys and invalidate cache [DR1-003]
+  await sendSpecialKeysAndInvalidate(sessionName, keys);
+  void broadcastTerminalSnapshotAfterInteraction(id, cliToolId, instanceId as string | undefined);
+
+  return NextResponse.json({ success: true });
 }

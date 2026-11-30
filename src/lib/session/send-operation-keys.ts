@@ -18,6 +18,9 @@
  *
  * A first answer that proves nothing was typed (`classifySendAnswer`'s `not_sent`, the readers'
  * own table) frees the key once the waiters have it: the request after them is a new first.
+ * Issue #4684: the key routes (`/direct-input`, `/special-keys`, `/interrupt`) claim with
+ * `{ keepWhenNotSent: true }` and keep such a first too (the human's decision 11-30); `/send`
+ * passes nothing and keeps the rule above.
  *
  * In memory on `globalThis`, as `send-attempt-state`: a settled key is kept
  * {@link SEND_OPERATION_SETTLED_TTL_MS} from when it settled, and at most
@@ -174,6 +177,12 @@ function waitFor(entry: InFlightEntry): Promise<SendOperationAnswer | null> {
   });
 }
 
+/** Issue #4684: how a first is finished. */
+export interface ClaimSendOperationOptions {
+  /** Keep the first one's answer even when it proves nothing was typed (the key routes). */
+  keepWhenNotSent?: boolean;
+}
+
 /**
  * Take the key, or say what it already is. Synchronous — no `await` between the look and the
  * take, so two requests of one key at once see one first.
@@ -181,6 +190,7 @@ function waitFor(entry: InFlightEntry): Promise<SendOperationAnswer | null> {
 export function claimSendOperation(
   scope: { worktreeId: string; operationKey: SendOperationKey },
   fingerprint: string,
+  options: ClaimSendOperationOptions = {},
 ): SendOperationClaim {
   const now = Date.now();
   pruneExpired(now);
@@ -207,7 +217,7 @@ export function claimSendOperation(
       const waiters = entry.waiters.splice(0);
       if (entries.get(at) === entry) {
         entries.delete(at);
-        if (!provesNotSent(answer)) {
+        if (options.keepWhenNotSent === true || !provesNotSent(answer)) {
           entries.set(at, { state: 'settled', fingerprint, answer, settledAt: Date.now() });
         }
       }

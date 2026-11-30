@@ -52,7 +52,7 @@ describe('InterruptButton', () => {
     clickInterrupt();
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(getRequestBody()).toEqual({ cliToolId: 'claude', instanceId: 'claude-2' });
+    expect(getRequestBody()).toEqual({ cliToolId: 'claude', instanceId: 'claude-2', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   it('sends only { cliToolId } for the primary instance (instanceId === cliToolId)', async () => {
@@ -67,7 +67,7 @@ describe('InterruptButton', () => {
     clickInterrupt();
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(getRequestBody()).toEqual({ cliToolId: 'claude' });
+    expect(getRequestBody()).toEqual({ cliToolId: 'claude', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   it('sends only { cliToolId } when instanceId is omitted (backward compatible)', async () => {
@@ -81,7 +81,7 @@ describe('InterruptButton', () => {
     clickInterrupt();
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(getRequestBody()).toEqual({ cliToolId: 'claude' });
+    expect(getRequestBody()).toEqual({ cliToolId: 'claude', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   it('does not leak another instance id: alias B targets only its own instance', async () => {

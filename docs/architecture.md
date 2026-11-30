@@ -390,6 +390,19 @@ sequenceDiagram
    1 回目が打っていない答え（`not_sent`）で終われば、その後の同じ鍵は新しい 1 回目になる。形の違う鍵は 400。
    鍵の無い要求（CLI・relay の通知・Timer）は今までどおり。覚えはプロセスのメモリだけ（済みから 10 分・
    1000 件）で、**サーバーを再起動すると消える**（既知の制限）。
+1. 打鍵の 3 route への広げ（Issue #4684）: `POST /api/worktrees/:id/direct-input`・`/special-keys`・`/interrupt`
+   の本文にも任意の欄 `operationKey`（同じ型・形・作り方 `newSendOperationKey()`）がある。画面の入口
+   （`useDirectInput` の `run()`・`useSpecialKeys` が返す関数・`InterruptButton` の `handleInterrupt`）は呼び出し
+   ごとに鍵を 1 つ作るので、人が 2 回押せば 2 回届く（`Ctrl-C` の 2 回・Enter の連打は今どおり）。覚えは `/send`
+   と同じ 1 つ（上限 1000・期限 10 分を共有）で、指紋に route の名を入れる（`src/lib/session/send-operation-route.ts`
+   の `routeOperationFingerprint`。`/send` も `'send'` で呼ぶ）ので、別の route の同じ鍵は 409
+   `SEND_OPERATION_KEY_CONFLICT`（`not_sent`、打たない）。鍵は本文と宛先の確かめの直後、方針・ownership・打鍵より
+   前に取り、2 本目の答えは `/send` と同じ形（`replayed: true`・409 `SEND_OPERATION_IN_PROGRESS`）。**`/send` と
+   違い、1 回目が打っていない答え（409 foreign・409 方針・404）でも鍵を手放さない**（`keepWhenNotSent`）ので、
+   2 本目はその答えの再掲になる。`/interrupt` は宛先を解決した後・宛先ごとの `isRunning` より前に取り、2 本目は
+   `isRunning` を読まない。指紋は本文と route だけ（解決した宛先は入れない）。鍵の無い要求（CLI の
+   `commandmate interrupt`・古い画面）は今までどおり。打鍵が続くと、`/send` の済みの鍵が 10 分より早く古い順に
+   消えうる（既知の制限）。
 1. `sendUserMessage()`（`src/lib/session/send-user-message.ts`）が
    前回応答の確定 → 重複ガード → `ICLITool.sendMessage()` → `chat_messages` への
    user 行 INSERT → `broadcastMessage('message')` → `startPolling()` を順に行う。
