@@ -254,6 +254,7 @@ describe.each([
       cliToolId: 'command-code',
       keys: [key === 'Escape' ? 'Escape' : key],
       instanceId: INSTANCE_ID,
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });

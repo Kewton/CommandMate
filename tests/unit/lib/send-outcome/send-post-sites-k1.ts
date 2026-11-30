@@ -109,11 +109,24 @@ function literalText(node: ts.Node): string | null {
   return null;
 }
 
-const SEND_URL = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*|\$\{\})?(?:\/.*)?\/send(?:\?.*)?$/;
+/**
+ * Issue #4684 (design v2 §5, Q6): the URL rule with the route's last segment as an argument, so the
+ * key routes' guard (`tests/unit/guards/key-route-post-sites-4684.test.ts`) reads the same syntax.
+ * `/send` is `segment = 'send'`: its rule is the one K1 fixed, unchanged.
+ */
+function routeUrlPattern(segment: string): RegExp {
+  const escaped = segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\/[^/]*|\\$\\{\\})?(?:\\/.*)?\\/${escaped}(?:\\?.*)?$`);
+}
+
+/** Whether a literal's text is a URL whose last segment is `segment` (see the module comment). */
+export function isRouteUrlText(text: string, segment: string): boolean {
+  return routeUrlPattern(segment).test(text);
+}
 
 /** Whether a literal's text is a `/send` URL (see the module comment). */
 export function isSendUrlText(text: string): boolean {
-  return SEND_URL.test(text);
+  return isRouteUrlText(text, 'send');
 }
 
 function nameOf(node: ts.Node | undefined): string | null {
@@ -140,7 +153,8 @@ function enclosingName(node: ts.Node): string {
   return '<module>';
 }
 
-function isFunctionLike(node: ts.Node): boolean {
+/** Function-like nodes, a name or not (an arrow given to `useCallback` included). */
+export function isFunctionLike(node: ts.Node): boolean {
   return ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isArrowFunction(node)
     || ts.isFunctionExpression(node) || ts.isConstructorDeclaration(node) || ts.isAccessor(node);
 }
@@ -158,14 +172,27 @@ function holdingCall(node: ts.Node, source: ts.SourceFile): string {
   return '<literal>';
 }
 
-/** The `/send` POST sites in one source text. */
-export function sendPostSitesIn(file: string, text: string): SendPostSite[] {
+/** A POST site of one of the routes scanned for (Issue #4684): the route's last segment too. */
+export interface RoutePostSite extends SendPostSite {
+  route: string;
+}
+
+/** A site with the literal it was read off and its source (the key routes' guard reads the syntax around it). */
+export interface RoutePostSiteNode {
+  site: RoutePostSite;
+  literal: ts.Node;
+  source: ts.SourceFile;
+}
+
+/** The POST sites of the routes `segments` in one source text, with their literal nodes. */
+export function routePostSiteNodesIn(file: string, text: string, segments: readonly string[]): RoutePostSiteNode[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
-  const found: SendPostSite[] = [];
+  const found: RoutePostSiteNode[] = [];
   const visit = (node: ts.Node): void => {
     const literal = literalText(node);
-    if (literal !== null && isSendUrlText(literal)) {
-      found.push({ file, fn: enclosingName(node), callee: holdingCall(node, source) });
+    const route = literal === null ? undefined : segments.find((segment) => isRouteUrlText(literal, segment));
+    if (route !== undefined) {
+      found.push({ site: { file, fn: enclosingName(node), callee: holdingCall(node, source), route }, literal: node, source });
     }
     ts.forEachChild(node, visit);
   };
@@ -173,12 +200,22 @@ export function sendPostSitesIn(file: string, text: string): SendPostSite[] {
   return found;
 }
 
+/** The POST sites of the routes `segments` in one source text. */
+export function routePostSitesIn(file: string, text: string, segments: readonly string[]): RoutePostSite[] {
+  return routePostSiteNodesIn(file, text, segments).map((found) => found.site);
+}
+
+/** The `/send` POST sites in one source text. */
+export function sendPostSitesIn(file: string, text: string): SendPostSite[] {
+  return routePostSitesIn(file, text, ['send']).map(({ file: at, fn, callee }) => ({ file: at, fn, callee }));
+}
+
 function toPosix(path: string): string {
   return path.split(sep).join('/');
 }
 
-/** The `/send` POST sites under `roots` (relative to `base`), files sorted. */
-export function scanSendPostSites(base: string, roots: readonly string[] = SEND_POST_SCAN_ROOTS): SendPostSite[] {
+/** The scanned files under `roots` (relative to `base`): repo-relative path and text, sorted. */
+export function scannedFiles(base: string, roots: readonly string[] = SEND_POST_SCAN_ROOTS): Array<{ file: string; text: string }> {
   const files: string[] = [];
   for (const root of roots) {
     walkTree(join(base, root), (full: string, name: string, stat: Stats) => {
@@ -187,9 +224,12 @@ export function scanSendPostSites(base: string, roots: readonly string[] = SEND_
       return undefined;
     }, { followSymlinks: false });
   }
-  return files
-    .sort()
-    .flatMap((full) => sendPostSitesIn(toPosix(relative(base, full)), readFileSync(full, 'utf8')));
+  return files.sort().map((full) => ({ file: toPosix(relative(base, full)), text: readFileSync(full, 'utf8') }));
+}
+
+/** The `/send` POST sites under `roots` (relative to `base`), files sorted. */
+export function scanSendPostSites(base: string, roots: readonly string[] = SEND_POST_SCAN_ROOTS): SendPostSite[] {
+  return scannedFiles(base, roots).flatMap(({ file, text }) => sendPostSitesIn(file, text));
 }
 
 /** The one key a site is compared by. */

@@ -169,7 +169,7 @@ describe.each(SURFACES)('Issue #3927: the unsent bar on the %s', (_surface, rend
     expect(screen.getByTestId('unsent-composer-text')).toHaveTextContent('row 1: old');
     fireEvent.click(screen.getByRole('button', { name: 'worktree.unsentComposer.run' }));
 
-    await waitFor(() => expect(specialKeyPosts()).toEqual([{ cliToolId: 'codex', keys: ['Enter'] }]));
+    await waitFor(() => expect(specialKeyPosts()).toEqual([{ cliToolId: 'codex', keys: ['Enter'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]));
   });
 
   it('negative: a claude composer still shows the bar', async () => {

@@ -376,6 +376,7 @@ describe('[#2254] the answer keys reach /special-keys verbatim', () => {
       keys: ['2'],
       // Issue #869: a non-primary instance names itself.
       instanceId: 'claude-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 

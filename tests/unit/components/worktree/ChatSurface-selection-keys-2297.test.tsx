@@ -209,6 +209,7 @@ describe('[#2297] A. claude /model gets both halves of its own footer', () => {
     expect(JSON.parse((init as RequestInit).body as string)).toEqual({
       cliToolId: 'claude',
       keys: [SESSION_SCOPE_KEY],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -230,6 +231,7 @@ describe('[#2297] A. claude /model gets both halves of its own footer', () => {
       cliToolId: 'claude',
       keys: [SESSION_SCOPE_KEY],
       instanceId: 'claude-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 

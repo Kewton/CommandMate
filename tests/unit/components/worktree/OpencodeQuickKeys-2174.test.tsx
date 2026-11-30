@@ -239,6 +239,7 @@ describe('OpencodeQuickKeys press feedback is otherwise unchanged (Issue #2174)'
     expect(JSON.parse(String(init.body))).toEqual({
       cliToolId: 'opencode',
       keys: ['C-x', 'a'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });

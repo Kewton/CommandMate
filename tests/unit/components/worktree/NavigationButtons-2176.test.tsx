@@ -257,6 +257,7 @@ describe('NavigationButtons press feedback is otherwise unchanged (Issue #2176)'
       cliToolId: 'codex',
       keys: ['Escape'],
       instanceId: 'codex-3',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });

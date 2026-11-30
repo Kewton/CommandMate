@@ -374,7 +374,7 @@ describe('[#2799] entering and leaving', () => {
       fireEvent.click(screen.getByTestId('direct-input-send'));
     });
     expect(directInputPosts).toEqual([
-      { cliToolId: 'claude', events: [{ type: 'key', key: 'Escape' }, { type: 'key', key: 'Down' }] },
+      { cliToolId: 'claude', events: [{ type: 'key', key: 'Escape' }, { type: 'key', key: 'Down' }], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) },
     ]);
   });
 

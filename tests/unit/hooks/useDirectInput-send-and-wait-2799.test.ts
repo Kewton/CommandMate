@@ -78,7 +78,7 @@ describe('[#2799] sendAndWait', () => {
       verdict = result.current.sendAndWait(events);
     });
     expect(calls).toHaveLength(1);
-    expect(calls[0].body).toEqual({ cliToolId: 'claude', events });
+    expect(calls[0].body).toEqual({ cliToolId: 'claude', events, operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
     expect(result.current.isSending).toBe(true);
     expect((await peek(verdict)).settled).toBe(false);
 

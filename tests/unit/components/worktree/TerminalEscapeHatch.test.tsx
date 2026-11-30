@@ -63,6 +63,7 @@ describe('TerminalEscapeHatch', () => {
     expect(JSON.parse((options as RequestInit).body as string)).toEqual({
       cliToolId: 'claude',
       keys: [expectedKey],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -72,6 +73,6 @@ describe('TerminalEscapeHatch', () => {
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
-    expect(body).toEqual({ cliToolId: 'codex', keys: ['q'], instanceId: 'codex-3' });
+    expect(body).toEqual({ cliToolId: 'codex', keys: ['q'], instanceId: 'codex-3', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 });

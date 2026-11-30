@@ -104,12 +104,15 @@ import type { AskSendAnswer } from '@/types/ask-correlation';
 import type { StoredRoleState } from '@/types/agent-roles';
 import {
   claimSendOperation,
-  replayedSendAnswer,
-  sendOperationFingerprint,
   type SendOperationAnswer,
   type SendOperationClaim,
 } from '@/lib/session/send-operation-keys';
-import { SEND_OPERATION_IN_PROGRESS_CODE, SEND_OPERATION_KEY_CONFLICT_CODE } from '@/types/send-operation-key';
+import {
+  answerClaimedOperation,
+  readAnswer,
+  routeOperationFingerprint,
+  withoutOperationKey,
+} from '@/lib/session/send-operation-route';
 
 const logger = createLogger('api/send');
 
@@ -154,38 +157,8 @@ function unansweredSendOperation(serviceEntered: boolean): SendOperationAnswer {
   };
 }
 
-/**
- * Issue #4673 (design §2-4): the answer of a request whose key was not its own to take — another
- * body under it (409, not sent), the first one's answer (`replayed`), or the first one still in
- * flight past the wait (409, unknown). Nothing of the flow runs for it.
- */
-async function answerClaimedOperation(
-  claim: Exclude<SendOperationClaim, { kind: 'first' } | { kind: 'untracked' }>,
-): Promise<NextResponse> {
-  if (claim.kind === 'conflict') {
-    return NextResponse.json(
-      {
-        error: 'This operationKey was used for another message or another agent; nothing was sent',
-        code: SEND_OPERATION_KEY_CONFLICT_CODE,
-        sendOutcome: 'not_sent',
-      },
-      { status: 409 },
-    );
-  }
-  const answer = claim.kind === 'replay' ? claim.answer : await claim.answer;
-  if (!answer) {
-    return NextResponse.json(
-      {
-        error: 'The first request of this operationKey has not answered yet; whether it was sent is not known',
-        code: SEND_OPERATION_IN_PROGRESS_CODE,
-        sendOutcome: 'unknown',
-      },
-      { status: 409 },
-    );
-  }
-  const replayed = replayedSendAnswer(answer);
-  return NextResponse.json(replayed.body, { status: replayed.status });
-}
+// Issue #4684: `answerClaimedOperation` and `readAnswer` live in `lib/session/send-operation-route`,
+// shared with the key routes.
 
 /** Issue #4673: the key this request took (its first), and whether the key itself answered it. */
 interface RouteOperationState {
@@ -261,18 +234,6 @@ async function answerSend(
 /** Issue #4535 (C4): what the request did before its answer, for {@link preflightSendOutcome}. */
 function preflightState(relay: RouteRelayState, ask: RouteAskState): PreflightSendState {
   return { attemptRecorded: relay.attempt !== null, serviceEntered: ask.delivering, stoppedBeforeKeys: ask.notTyped };
-}
-
-/** The answer's status and JSON body, read from a copy (the answer itself is kept as is). */
-async function readAnswer(response: Response): Promise<{ status: number; body: Record<string, unknown> }> {
-  let body: Record<string, unknown> = {};
-  try {
-    const parsed: unknown = await response.clone().json();
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
-  } catch {
-    // Every answer of this route is JSON; an unreadable one is read as an empty body.
-  }
-  return { status: response.status, body };
 }
 
 /**
@@ -404,13 +365,13 @@ async function handleSend(
     // destination, before the pin, the reservations, the records and every wait. No `await`
     // between the look and the take.
     if (validated.value.operationKey !== undefined) {
-      const fields: Record<string, unknown> = { ...body };
-      delete fields.operationKey;
+      // Issue #4684 (Q3): through the shared fingerprint, with this route's name.
+      const fields = withoutOperationKey(body as unknown as Record<string, unknown>);
       const claim = claimSendOperation(
         { worktreeId: id, operationKey: validated.value.operationKey },
-        sendOperationFingerprint({
-          body: { ...fields, content: trimmedContent },
-          target: { cliToolId, instanceId: instanceId ?? cliToolId },
+        routeOperationFingerprint('send', { ...fields, content: trimmedContent }, {
+          cliToolId,
+          instanceId: instanceId ?? cliToolId,
         }),
       );
       if (claim.kind === 'first') {

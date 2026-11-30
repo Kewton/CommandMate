@@ -64,7 +64,7 @@ describe('[#3038] AgentModeControl on opencode-v2', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('/api/worktrees/w-1/special-keys');
-    expect(JSON.parse(String(init.body))).toEqual({ cliToolId: 'opencode-v2', keys: ['BTab'] });
+    expect(JSON.parse(String(init.body))).toEqual({ cliToolId: 'opencode-v2', keys: ['BTab'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   it.each([

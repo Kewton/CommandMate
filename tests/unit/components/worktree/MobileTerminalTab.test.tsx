@@ -111,6 +111,7 @@ describe('MobileTerminalTab navigation hatch (Issue #1494 / #1496)', () => {
     expect(JSON.parse((options as RequestInit).body as string)).toEqual({
       cliToolId: 'claude',
       keys: ['Right'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });
@@ -177,6 +178,7 @@ describe('MobileTerminalTab unsent-input bar (Issue #1879)', () => {
     expect(JSON.parse((options as RequestInit).body as string)).toEqual({
       cliToolId: 'claude',
       keys: ['Enter'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -354,6 +356,7 @@ describe('MobileTerminalTab opencode quick keys (Issue #2046, folded by #2106)',
     expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
       cliToolId: 'opencode',
       keys: ['C-x', 'a'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });
