@@ -289,6 +289,7 @@ const MEMORY_POINTS: Record<string, Record<string, number>> = {
     'appendToStoredDraft → draftAppendListeners': 1,
     'moveDraft → draftAppendListeners': 1,
     'returnRetargetedText → retargetedTextListeners': 1,
+    'writeSendUnknownMark → sendMarkListeners': 1,
     'unstorable.set': 2,
     'unstorable.delete': 2,
   },

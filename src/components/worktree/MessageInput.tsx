@@ -67,8 +67,12 @@ import {
   readRetargetStore,
   readRetargetUnstorable,
   readSendUnknownMark,
+  notePaneResendConfirmed,
+  readPaneUnknownMarks,
   retargetYesCovers,
+  sendUnknownMarkTarget,
   subscribeRetargetedText,
+  subscribeSendMark,
   writeRetarget,
   writeSendUnknownMark,
   type DraftOp,
@@ -77,8 +81,10 @@ import {
   type RetargetTag,
   type RetargetTarget,
   type RetargetWriteResult,
+  type SendUnknownEntry,
   type SendUnknownMark,
 } from '@/lib/drafts/message-draft';
+import { MAX_SPLITS } from '@/config/terminal-split-config';
 
 export interface MessageInputProps {
   worktreeId: string;
@@ -248,6 +254,15 @@ export interface MessageInputProps {
    * its key and whether it went in. The tile moves a draft only once its latest text is stored.
    */
   onPreviousDraftSaved?: (key: string, written: boolean) => void;
+  /**
+   * Issue #4638: this composer is the PC split's on its [terminal] surface — the surface whose
+   * optimistic sends leave no row in view. It shows the pane entries of its draft's "did it arrive?" set
+   * for its To (the text, also with the composer empty) and asks before the same text goes again to the
+   * same To — this draft's entries and the same worktree's other splits' (read only). False (default:
+   * the chat surface, the phone, the tile, the awaited composer): the pane entries are not shown, not
+   * asked about, not touched — as before.
+   */
+  paneUnknownMarks?: boolean;
 }
 
 /**
@@ -408,7 +423,7 @@ interface OwnDraftWrite {
   marks: RetargetStoreRead | undefined;
 }
 
-export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved }: MessageInputProps) {
+export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved, paneUnknownMarks = false }: MessageInputProps) {
   const t = useTranslations('worktree');
   const tc = useTranslations('common');
   const [sending, setSending] = useState(false);
@@ -561,7 +576,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // composer is still mounted and still on the same worktree/instance. A send attempt has its own
   // number: a target change, an unmount or a newer attempt makes the older one's answer void.
   const briefInstance = instanceId || cliToolId || 'claude';
-  const previewKey = `${worktreeId}\u0000${briefInstance}`;
+  // Issue #4638: the same make as an entry's target (`sendUnknownMarkTarget`).
+  const previewKey = sendUnknownMarkTarget(worktreeId, briefInstance);
   const startPreviewRef = useRef<{ key: string; at: number; value: StartPreviewResponse | null } | null>(null);
   const previewSeqRef = useRef(0);
   const previewAdoptedSeqRef = useRef(0);
@@ -594,6 +610,14 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // The mark is stored with the draft (`SendUnknownMark`); `unknownMark` is the one of the draft on
   // screen. `resendConfirmed`: the person said to send it again (this mount only — a reload asks again).
   const [unknownMark, setUnknownMark] = useState<SendUnknownMark | null>(null);
+  // Issue #4638: the pane entries of the draft `key` (its value's "did it arrive?" set, `via: 'pane'`) —
+  // made from the value only (the restore, the page's notice, the read when a send asks); never written
+  // back. `paneAsk`: the entry the question up now is about (it may be another split's, read only).
+  const [paneMarks, setPaneMarks] = useState<{ key: string; entries: SendUnknownEntry[] }>({ key: '', entries: [] });
+  const [paneAsk, setPaneAsk] = useState<SendUnknownEntry | null>(null);
+  const paneAskRef = useRef<SendUnknownEntry | null>(null);
+  const paneUnknownMarksRef = useRef(paneUnknownMarks);
+  paneUnknownMarksRef.current = paneUnknownMarks;
   const [confirmingResend, setConfirmingResend] = useState(false);
   const [resendConfirmed, setResendConfirmed] = useState(false);
   const resendConfirmedRef = useRef(false);
@@ -717,18 +741,38 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    */
   const holdsUnconfirmedResend = useCallback((text: string): boolean => {
     const key = draftKeyRef.current;
+    const confirmed = resendConfirmedRef.current;
     const mark = readSendUnknownMark(key);
-    if (!mark) return false;
-    if (mark.text !== text) {
+    if (mark && mark.text !== text) {
       // Issue #4604 S13: the send that follows lets the mark go with the text (one write).
       setUnknownMark(null);
       setResendConfirmedBoth(false);
-      return false;
+    } else if (mark && mark.target === previewKeyRef.current && !confirmed) {
+      paneAskRef.current = null;
+      setPaneAsk(null);
+      setConfirmingResend(true);
+      return true;
     }
-    if (mark.target !== previewKeyRef.current || resendConfirmedRef.current) return false;
+    // Issue #4638: the [terminal] surface's optimistic sends — this draft's pane entries and the same
+    // worktree's other splits' (read only: I-5). Another text is another send, and its entry stays (it
+    // waits for its own delivery). Read from the store, so an entry another tab or a composer drawn
+    // before wrote is asked about too; what is found is held here first, so the question is seen.
+    if (!paneUnknownMarksRef.current || confirmed) return false;
+    const target = previewKeyRef.current;
+    const own = readPaneUnknownMarks(key);
+    setPaneMarks({ key, entries: own });
+    let found = own.find((entry) => entry.text === text && entry.target === target);
+    for (let i = 0; found === undefined && i < MAX_SPLITS; i += 1) {
+      const other = getSplitDraftKey(worktreeId, i);
+      if (other === key) continue;
+      found = readPaneUnknownMarks(other).find((entry) => entry.text === text && entry.target === target);
+    }
+    if (found === undefined) return false;
+    paneAskRef.current = found;
+    setPaneAsk(found);
     setConfirmingResend(true);
     return true;
-  }, [setResendConfirmedBoth]);
+  }, [setResendConfirmedBoth, worktreeId]);
   /**
    * Issue #4535 r7: this composer's tags for the draft `key` (none while they are another draft's).
    * Issue #4604 (W-1): `key` is the key of the text being sent (`draft.key`), never a passive copy.
@@ -1025,6 +1069,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
               : null;
     // Issue #4503: the draft's mark comes back with it (a question or a confirmation does not).
     setUnknownMark(stored.sendMark);
+    // Issue #4638: and its pane entries (made from the value).
+    setPaneMarks({ key: draftKey, entries: stored.sendEntries.filter((entry) => entry.via === 'pane') });
     setConfirmingResend(false);
     setResendConfirmedBoth(false);
     return () => {
@@ -1052,6 +1098,19 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         }
         // Issue #4604: into this key's text only (a text of another key is not touched).
         setDraft((prev) => (prev.key === draftKey ? { key: draftKey, text: appendDraftText(prev.text, text) } : prev));
+      }),
+    [draftKey, holdMarks],
+  );
+
+  // Issue #4638 (design §3-2 (d)): a write of this draft's "did it arrive?" set — the pane layer's entry
+  // for an unknown answer (also one that came while this composer was drawn again, or before the person
+  // typed the text again), its release on delivery. Its pane entries are held as the value holds them,
+  // and its marks (記憶は値から). A question up stays (the entry it is about is not this notice's to drop).
+  useEffect(
+    () =>
+      subscribeSendMark(draftKey, (entries, marks) => {
+        holdMarks(draftKey, marks);
+        setPaneMarks({ key: draftKey, entries: entries.filter((entry) => entry.via === 'pane') });
       }),
     [draftKey, holdMarks],
   );
@@ -1330,6 +1389,13 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       const gate = checkGate(draft.key, unreadableYes);
       if (gate === null) return;
       setError(null);
+      // Issue #4638: the person's yes to sending a pane entry's text again goes with this send — its
+      // delivery lets the entry go (R4 TC12); until then the entry stays.
+      const asked = paneAskRef.current;
+      paneAskRef.current = null;
+      if (resendConfirmedRef.current && asked !== null && asked.text === trimmed && asked.target === previewKey) {
+        notePaneResendConfirmed(asked.target, asked.text);
+      }
       onOptimisticSend(trimmed, options);
       setMessage('');
       setIsFreeInputMode(false);
@@ -1522,6 +1588,15 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // target (an edit hides it; the mark goes at the next send), until the person confirmed.
   const sendUnknownShown =
     unknownMark !== null && !resendConfirmed && unknownMark.target === previewKey && message.trim() === unknownMark.text;
+  // Issue #4638: on the [terminal] surface, the pane entries for this To — with their text, also while the
+  // composer is empty or holds another text — and the entry the question up is about (another split's too).
+  const paneUnknownShown: SendUnknownEntry[] = [];
+  if (paneUnknownMarks) {
+    if (paneMarks.key === draftKey) paneUnknownShown.push(...paneMarks.entries.filter((entry) => entry.target === previewKey));
+    if (confirmingResend && paneAsk !== null && paneAsk.target === previewKey && !paneUnknownShown.some((entry) => entry.text === paneAsk.text)) {
+      paneUnknownShown.push(paneAsk);
+    }
+  }
 
   const closeBriefAsk = useCallback(() => {
     if (briefSending) return;
@@ -1753,7 +1828,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       )}
 
       {/* Issue #4503: an awaited send whose outcome is unknown — check before sending again. */}
-      {sendUnknownShown && (
+      {(sendUnknownShown || paneUnknownShown.length > 0) && (
         <div
           data-testid="message-input-send-unknown"
           role="status"
@@ -1761,8 +1836,14 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         >
           <span className="font-medium">{t('conversation.sendUnknown.status')}</span>{' '}
           {t('conversation.sendUnknown.guidance')}
+          {/* Issue #4638: the [terminal] surface's sends whose answer said nobody knows — the text of each. */}
+          {paneUnknownShown.map((entry) => (
+            <span key={entry.text} data-testid="message-input-send-unknown-text" className="block whitespace-pre-wrap break-words">
+              {t('conversation.sendUnknown.lastText', { text: entry.text })}
+            </span>
+          ))}
           {/* Issue #4535 r5: the send fence said why (its `unknown`). */}
-          {unknownReason !== null && unknownReason.key === draftKey && unknownReason.text === unknownMark?.text && (
+          {sendUnknownShown && unknownReason !== null && unknownReason.key === draftKey && unknownReason.text === unknownMark?.text && (
             <span data-testid="message-input-send-unknown-reason" className="block">
               {unknownReason.reason}
             </span>

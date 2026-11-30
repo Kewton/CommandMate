@@ -16,7 +16,13 @@ import { isHandoffPageOperationRefused, sendMessageForHandoffPage } from '@/lib/
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import type { ChatMessage } from '@/types/models';
 import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
-import { returnRetargetedText, type RetargetedText } from '@/lib/drafts/message-draft';
+import {
+  returnRetargetedText,
+  sendUnknownMarkTarget,
+  takePaneResendConfirmed,
+  writeSendUnknownMark,
+  type RetargetedText,
+} from '@/lib/drafts/message-draft';
 
 export interface UseOptimisticPaneMessagesArgs {
   worktreeId: string;
@@ -36,6 +42,14 @@ export interface UseOptimisticPaneMessagesArgs {
    * Omitted: a fence's text is not handed back.
    */
   retargetDraftKey?: string;
+  /**
+   * Issue #4638: a send whose answer leaves its outcome unknown is kept as an entry of the draft
+   * `retargetDraftKey`'s "did it arrive?" set (`{ text, target }`, `via: 'pane'`), outside the mount, and
+   * let go once that text arrives there (no other live row of it, or the person's confirmed resend of it
+   * arrived). The PC split only (its [terminal] surface shows the entries and asks before the same text
+   * goes again); the phone does not pass it (its chat surface shows the row). Omitted: nothing is written.
+   */
+  recordUnknownMarks?: boolean;
 }
 
 /**
@@ -58,6 +72,7 @@ export function useOptimisticPaneMessages({
   onSent,
   onNotSent,
   retargetDraftKey,
+  recordUnknownMarks = false,
 }: UseOptimisticPaneMessagesArgs): UsePendingMessagesResult {
   // Issue #4345 1c: the worktree page's registration holder (PC split, phone). Each send — a resend
   // included — is owned by the registration held when it leaves; its 401 reaches the gateway before
@@ -103,6 +118,29 @@ export function useOptimisticPaneMessages({
   const { readRoleRefusal, onRoleRefused, readTargetChanged, onTargetChanged, onTargetChangedDiscard } =
     useSendRefusalNotice(onNotSent, returnRetargeted);
   const onAttachmentNotReturned = useAttachmentNotReturnedNotice();
+  // Issue #4638: the fact goes into this split's draft value only (one place, one write); the composers
+  // read it from there (this split's, and the same worktree's other splits when they ask).
+  const markKey = recordUnknownMarks ? retargetDraftKey : undefined;
+  const onOutcomeUnknown = useCallback(
+    (content: string, options: OptimisticSendOptions) => {
+      if (markKey === undefined) return;
+      const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
+      // A confirmed resend that did not arrive is unknown again: the next one asks again.
+      takePaneResendConfirmed(target, content);
+      writeSendUnknownMark(markKey, { add: { text: content, target, via: 'pane' } });
+    },
+    [markKey, worktreeId],
+  );
+  const onDelivered = useCallback(
+    (content: string, options: OptimisticSendOptions, { liveSame }: { liveSame: boolean }) => {
+      if (markKey === undefined) return;
+      const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
+      const confirmed = takePaneResendConfirmed(target, content);
+      if (liveSame && !confirmed) return;
+      writeSendUnknownMark(markKey, { release: { text: content, target, via: 'pane' } });
+    },
+    [markKey, worktreeId],
+  );
   return usePendingMessages({
     worktreeId,
     serverMessages,
@@ -121,6 +159,8 @@ export function useOptimisticPaneMessages({
     isOutcomeUnknown: isSendOutcomeUnknown,
     holdInFlightOnTimeout: true,
     onAttachmentNotReturned,
+    onOutcomeUnknown: markKey === undefined ? undefined : onOutcomeUnknown,
+    onDelivered: markKey === undefined ? undefined : onDelivered,
   });
 }
 

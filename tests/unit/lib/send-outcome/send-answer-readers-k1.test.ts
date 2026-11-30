@@ -18,7 +18,8 @@
  * every R3 cell is a real row, `TODO_R3` is empty). R4's non-2xx and transport cells are real rows
  * since #4638 unit #4 (red until `sendText` reads them by the canon; `TODO_R4` is empty); a test checks
  * the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
- * #4638's own row (the terminal pane, k1 step 5, S15) is a todo too.
+ * #4638's own row (the terminal pane, k1 step 5) is a real row since S15: the R2 rows read unknown are the
+ * pane table's (`TerminalSplitPaneContent-send-unknown-4638.test.tsx`, every row and Enter's representatives).
  *
  * Red before the fix (k1 §9 Y5, 8fbe42f45): the R5 cells — `sendAnswerOutcome` read a 2xx as sent
  * whatever its shape, and a 4xx with JSON but no `sendOutcome` as not_sent. Since #4638's second
@@ -28,6 +29,8 @@
  * @vitest-environment node
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type SendAnswerRow, type SendFact } from '@/lib/send-outcome/classify-send-answer';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
@@ -321,8 +324,22 @@ describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s
 });
 
 describe('[#4638] the terminal pane: after an unknown answer, the same text is not sent again unasked', () => {
-  it.todo(
+  it(
     'PC [terminal] pane × optimistic send × unknown answer (2xx D2–D6, 500 sendOutcome unknown) × Enter with the same text '
-    + '→ 0 POST before a confirmation (today 1, no confirmation) — k1 §4-5 step 5 (sendMark on the draft value, after #4604), S15',
+    + '→ 0 POST before a confirmation — k1 §4-5 step 5 (sendMark on the draft value, after #4604)',
+    async () => {
+      // The pane layer's unknown branch takes what R2 reads: every row whose R2 fact is unknown reads so.
+      const unknownRows = ROWS.filter((row) => expected(row, 'R2').fact === 'unknown');
+      expect(unknownRows.length).toBeGreaterThan(0);
+      for (const row of unknownRows) expect((await readR2(row)).fact, row.key).toBe('unknown');
+      // The pane table drives every K1 row through the real pane (T1) and Enter's representatives —
+      // U1 500, D4 201 {}, U3 dropped — to a seen question, 0 POST, ［送り直す］ exactly +1 (T2).
+      const pane = readFileSync(join(process.cwd(), 'tests/unit/components/worktree/TerminalSplitPaneContent-send-unknown-4638.test.tsx'), 'utf8');
+      expect(pane).toMatch(/it\.each\(ROWS\.map\(/);
+      for (const named of ["['U1 500 sendOutcome:unknown', u1]", "['D4 201 {}', d4]", "['U3 the connection dropped', dropped]", "('E1 Enter (%s)'"]) {
+        expect(pane, named).toContain(named);
+      }
+      expect(pane).toMatch(/async function expectAskedThenOneMore\(/);
+    },
   );
 });
