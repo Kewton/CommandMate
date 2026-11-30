@@ -29,16 +29,10 @@
  *      so a rerun after a crash does not re-run it again), once its run has finished:
  *      GitHub refuses a run still going, and an early failure is always inside one (#4162).
  *      That wait is under --ci-timeout, and a base or PR head that moves during it stops
- *      the run; `Build` is `pass`
- *      unless the precheck of this HEAD built what the CI `Build` builds
- *      (`build`, `build-cli`, `build-server` all `ok`); `Unit Tests` is `pass`
- *      unless the verification passed verify.yaml's full `unit` gate — a
- *      `unit-related` or a refactor contract (lint / typecheck only) waits for
- *      it (2-4-3, 6-2), and `--unit-related` forces the wait; with `--last`
- *      every check is `pass` or `skipping` and LAST_REQUIRED_CHECKS have registered
- *      (6-2: the last PR, and every PR of a run whose permission says "if CI passes",
- *      waits for the full CI; `gh pr checks` lists only what has registered).
- *      Anything else `pending` is not waited for. --register-timeout bounds the time until this
+ *      the run; every check is `pass` or `skipping` and LAST_REQUIRED_CHECKS have registered
+ *      (`gh pr checks` lists only what has registered). This is the default of every call, a
+ *      `--queue` entry included; `--last` is accepted and changes nothing, and there is no form
+ *      that waits for less (#4666, docs/orchestrate/ci-merge.md 6-2). --register-timeout bounds the time until this
  *      HEAD has any check at all, and --ci-timeout runs from then (#4148). Every look fetches
  *      the base after reading the checks: a base that moved during the wait, that read included, stops
  *      the run with exit 4, because this HEAD no longer is the combination that would land (a rerun
@@ -144,7 +138,7 @@ export const INNER_ENV = 'CM_MERGE_PR_INNER';
 export const BUILD_CHECK = 'Build';
 export const UNIT_CHECK = 'Unit Tests';
 /**
- * What `--last` waits to see registered: every job of .github/workflows/ci-pr.yml, a matrix
+ * What every merge waits to see registered (#4666: the default; `--last` is the same): every job of .github/workflows/ci-pr.yml, a matrix
  * expanded, because `gh pr checks` lists only what has registered and a job registered late
  * would otherwise be merged past (#4135). merge-pr.test.ts fails when this and the workflow differ.
  */
@@ -236,7 +230,7 @@ export function ranFullUnit(verifyRecord) {
 
 /**
  * Whether a precheck record left a heavy step to the PR's CI (`<step>=ci`, `--heavy-to-ci`, #4265).
- * Such a HEAD waits for CI's `Unit Tests` with or without `--last`: no local run tested its tree.
+ * Such a HEAD waits for CI's `Unit Tests`: no local run tested its tree.
  */
 export function leftHeavyToCi(precheckRecord) {
   if (!precheckRecord) return false;
@@ -308,6 +302,7 @@ export function parseQueue(text) {
   }
   return { entries };
 }
+/** `--last` sets what is already the default (#4666): accepted so the callers that name it keep working. */
 const SWITCHES = { '--last': 'last', '--unit-related': 'unitRelated' };
 
 /** The merge lock of a base (#4277): `merge.<owner>.<repo>.<base>` in the lock name's alphabet, 64 characters at most. */
@@ -321,7 +316,8 @@ export function parseArgs(argv) {
   const options = {
     base: DEFAULT_BASE_BRANCH,
     repo: DEFAULT_REPO,
-    last: false,
+    // Every merge waits for the whole CI (#4666, ci-merge.md 6-2); nothing turns it off.
+    last: true,
     unitRelated: false,
     ciTimeout: String(DEFAULT_CI_TIMEOUT_SEC),
     registerTimeout: String(DEFAULT_REGISTER_TIMEOUT_SEC),
@@ -1098,7 +1094,6 @@ export function runQueue(o, deps) {
       order = assignClose(order, o.close);
     }
 
-    const lastIndex = order.length - 1;
     for (const [index, entry] of order.entries()) {
       const tries = { [HELD_EXIT]: 0, [BASE_MOVED_EXIT]: 0 };
       for (let attempt = 1; ; attempt++) {
@@ -1111,7 +1106,7 @@ export function runQueue(o, deps) {
           pr: String(entry.pr),
           branch: entry.branch ?? undefined,
           close: entry.close,
-          last: o.last || index === lastIndex,
+          last: o.last,
         };
         const code = (deps.mergeOne ?? mergeOne)(options, {
           ...deps,

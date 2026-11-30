@@ -24,8 +24,14 @@ import { manifestHash, takeManifest } from '../../../../scripts/orchestrate/env-
 import { mergeOwnFiles, missingRecords, workHeadOf, workHeads } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { main as precheck } from '../../../../scripts/orchestrate/precheck.mjs';
 import { main as publish, prTitle, withIssueNumber } from '../../../../scripts/orchestrate/publish-pr.mjs';
-import { main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { LAST_REQUIRED_CHECKS, main as merge } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { DEVELOP, HEAD_A, HEAD_B, HEAD_M, MERGE_TREE, fakeGit, openPr } from './pr-fake';
+
+/**
+ * The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check).
+ * `unregistered` stays out, as a check the test leaves unregistered on purpose.
+ */
+const fillCi = (checks: { name: string; bucket: string }[], unregistered: string[] = []): { name: string; bucket: string }[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !unregistered.includes(name) && !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
 
 const W = HEAD_A;
 const X = HEAD_B;
@@ -471,7 +477,7 @@ describe('merge-pr over the worker’s merge (#4076)', () => {
   it('reads M’s verify for the first look and for whether to wait for Unit Tests', () => {
     recordWork(MERGE, { note: FULL_UNIT });
     recordPrecheck(MERGE);
-    const fake = workerMerge({ prs: [openPr({ headRefOid: MERGE })], checks: [[PASS('Lint'), PASS('Build')]] });
+    const fake = workerMerge({ prs: [openPr({ headRefOid: MERGE })], checks: [fillCi([PASS('Lint'), PASS('Build')])] });
     const r = runMerge(fake);
     expect(r.code, r.out).toBe(0);
     expect(fake.ghCalls('pr merge')).toHaveLength(1);
@@ -482,7 +488,7 @@ describe('merge-pr over the worker’s merge (#4076)', () => {
     recordWork(W, { note: FULL_UNIT });
     recordWork(MERGE, { note: UNIT_RELATED });
     recordPrecheck(MERGE);
-    const fake = workerMerge({ prs: [openPr({ headRefOid: MERGE })], checks: [[PASS('Lint'), PASS('Build')]] });
+    const fake = workerMerge({ prs: [openPr({ headRefOid: MERGE })], checks: [fillCi([PASS('Lint'), PASS('Build')], ['Unit Tests'])] });
     const r = runMerge(fake, '--ci-timeout', '0');
     expect(r.code).toBe(124);
     expect(r.out).toMatch(/waiting for Unit Tests/);
@@ -494,7 +500,7 @@ describe('merge-pr over the worker’s merge (#4076)', () => {
     recordPrecheck(W);
     recordWork(MERGE, { verify: 'fail' });
     recordPrecheck(MERGE);
-    const fake = workerMerge({ prs: [openPr({ headRefOid: MERGE })], checks: [[PASS('Lint'), PASS('Build'), PASS('Unit Tests')]] });
+    const fake = workerMerge({ prs: [openPr({ headRefOid: MERGE })], checks: [fillCi([PASS('Lint'), PASS('Build'), PASS('Unit Tests')])] });
     const r = runMerge(fake);
     expect(r.code).toBe(1);
     expect(r.out).toContain('verify: fail at 5555555');
@@ -523,7 +529,7 @@ describe('merge-pr over the worker’s merge (#4076)', () => {
         commitFiles: { [W]: ['src/a.ts'], [MERGE]: ['src/a.ts'] },
         changed: ['src/a.ts'],
         prs: [openPr({ headRefOid: REFRESH })],
-        checks: [[PASS('Lint'), PASS('Build'), PASS('Unit Tests')]],
+        checks: [fillCi([PASS('Lint'), PASS('Build'), PASS('Unit Tests')])],
       });
     }
     const lockfile = () => fs.writeFileSync(path.join(worktree, 'package-lock.json'), '{"lockfileVersion":3,"changed":true}\n');
@@ -576,7 +582,7 @@ describe('merge-pr: a refresh whose own change cannot be told (review #4076b P2)
       commitFiles: { [W]: ['src/a.ts'] },
       changed: ['src/a.ts'],
       prs: [openPr({ headRefOid: W })],
-      checks: [[PASS('Lint'), PASS('Build')]],
+      checks: [fillCi([PASS('Lint'), PASS('Build')])],
       ...extra,
     });
   }
