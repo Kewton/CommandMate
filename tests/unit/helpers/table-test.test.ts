@@ -34,20 +34,7 @@ import {
   type AxisSpec,
   type TableSpec,
 } from '@tests/helpers/table-test';
-
-/*
- * Commit 1 of the contract carries the tests only, so the pass-through fixture
- * oracle does not exist yet: this file keeps its own copy for now, and commit 2
- * swaps it for the `table-test-fixture.oracle.ts` import.
- */
-function fixtureLabel(value: unknown): string {
-  return String(value);
-}
-
-function fixtureOracle(row: Record<string, unknown>): string {
-  if (row.layer === 'outside') return 'outer modal';
-  return row.viewer === 'file' ? 'file viewer' : 'nothing';
-}
+import { fixtureLabel, fixtureOracle } from './table-test-fixture.oracle';
 
 /** The oracle the axis-discrimination controls use: only `flag` changes it. */
 function flagOracle(row: Record<string, unknown>): string {
@@ -206,7 +193,7 @@ describe('missing tables are each red with their own kind, before run', () => {
       run,
     });
     expect(error.kind).toBe('value-not-discriminated');
-    expect(error.detail).toContain('inert=bar');
+    expect(error.detail).toContain('inert="bar"');
     expect(run).not.toHaveBeenCalled();
   });
 
