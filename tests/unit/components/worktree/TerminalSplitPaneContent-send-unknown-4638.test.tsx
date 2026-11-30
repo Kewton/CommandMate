@@ -1609,3 +1609,196 @@ describe('[#4638 S15 t3 T-δ・I-2′ 4] the confirmed resend through the brief 
     expect(confirmRow()).toBeNull();
   });
 });
+
+// ---------------------------------------------------------------------------
+// S15 t5 (reinstruct-4638-term-s15-t5.md, review-4638-s15-b.md): the four survivors bound — V02 (a
+// sub-instance's entry is written for its own To), S07 (the brief choice takes the yes, also when it
+// stops early), R16 (the brief choice lets go in the key that holds the item), R08 (a confirmed resend
+// of another split's item also lets go this split's own entry).
+// ---------------------------------------------------------------------------
+
+const TARGET_CLAUDE_2 = `${WT}\u0000claude-2`;
+
+describe('[#4638 S15 t5 V02・I-1・I-2] a split whose To is a sub-instance (claude-2): its unknown is its own To’s', () => {
+  it('A unknown on claude-2: the notice with A; Enter of A asks, POST +0; ［送り直す］ +1 (new key, claude-2); delivered: the entry goes', async () => {
+    await renderPane({ instanceId: 'claude-2' });
+    await sentUnknown(A);
+    expect(posts[0]!.instanceId).toBe('claude-2');
+    expect(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE_2 }]);
+    expectNoticeFor(A);
+    await send(A);
+    await expectAskedThenOneMore(A);
+    expect(posts.at(-1)!.instanceId).toBe('claude-2');
+    await flush();
+    expect(paneEntries(), 'the confirmed resend arrived').toEqual([]);
+    expect(notice()).toBeNull();
+    queue.push(s1(A));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(confirmRow()).toBeNull();
+  });
+
+  it('(control) a split of the primary instance of the same worktree: claude-2’s unknown A is not asked about; sent at once', async () => {
+    render(
+      <>
+        <Pane splitIndex={0} instanceId="claude-2" />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    await sentUnknown(A);
+    expect(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE_2 }]);
+    expect(notice(1)).toBeNull();
+    queue.push(s1(A));
+    await send(A, 1);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(confirmRow(1)).toBeNull();
+    expect(posts[1]!.instanceId).toBeUndefined();
+  });
+});
+
+/** How the brief choice of a confirmed resend of A ends without sending it (the yes it took must go). */
+const BRIEF_CHOICE_ENDINGS: Array<[string, SendAnswer]> = [
+  ['N1 400 not_sent', n1NotSent],
+  ['the role refusal (409 roleRefusal)', roleRefused],
+];
+
+describe('[#4638 S15 t5 S07・I-2′ 2] the brief choice takes the yes it was carried: a choice that does not send lets it go', () => {
+  it.each(BRIEF_CHOICE_ENDINGS)('A unknown → ［送り直す］ → the brief question → a choice answered %s; Enter of A: the question is seen, POST +0', async (_name, answer) => {
+    await renderPane();
+    await sentUnknown(A);
+    await send(A);
+    expect(confirmRow()).not.toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(SHOWN);
+    await pressYes();
+    expect(posts).toHaveLength(1);
+    queue.push(answer);
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('session-start-brief-decline'));
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect(screen.queryByTestId('session-start-brief-decline'), 'the choice is made: the question closed').toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
+    if (textarea().value !== A) type(A);
+    await pressEnter();
+    // A text handed back asks about its To first; answered yes (the To is not what is tested).
+    const band = composer().queryByTestId('message-input-retarget-confirm-yes');
+    if (band) {
+      await act(async () => {
+        fireEvent.click(band);
+      });
+      await flush();
+    }
+    expect(confirmRow(), 'A is asked').not.toBeNull();
+    expect(confirmRow()).toHaveTextContent(JA.resendConfirm);
+    expect(posts, 'A is not POSTed without its own question').toHaveLength(2);
+  });
+});
+
+describe('[#4638 S15 t5 R16・I-2′ 4] the brief choice lets go the item in the key that holds it (another split’s)', () => {
+  it('split 0’s A unknown; split 1 asks about it → ［送り直す］ → the brief question → a choice, S1: split 0’s entry goes; split 0’s next A is sent at once', async () => {
+    const twoSplits = () => (
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>
+    );
+    const first = render(twoSplits());
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    await sentUnknown(A);
+    expect(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    first.unmount();
+    await flush();
+    render(twoSplits());
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    await send(A, 1);
+    expect(confirmRow(1), 'split 1 asks').not.toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(SHOWN);
+    await pressYes(1);
+    expect(posts).toHaveLength(1);
+    queue.push(s1(A));
+    await act(async () => {
+      fireEvent.click(await screen.findByTestId('session-start-brief-decline'));
+    });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect(posts[1]!.operationKey).not.toBe(posts[0]!.operationKey);
+    expect(paneEntries(0), 'the entry is let go where it is held').toEqual([]);
+    expect(paneEntries(1)).toEqual([]);
+    expect(notice(0)).toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
+    queue.push(s1(A));
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(confirmRow(0)).toBeNull();
+  });
+});
+
+describe('[#4638 S15 t5 R08・I-2′ 3] a confirmed resend of another split’s item, delivered: this split’s own entry of it goes too', () => {
+  async function renderTwo(): Promise<void> {
+    render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+  }
+
+  it('split 1 confirms split 0’s A; while it is on its way another tab writes A into split 1’s value (no live row of A in split 1); S1: both entries go', async () => {
+    await renderTwo();
+    await sentUnknown(A);
+    await send(A, 1);
+    expect(confirmRow(1), 'split 1 asks about split 0’s A').not.toBeNull();
+    const resend = held();
+    queue.push(resend.answer);
+    await pressYes(1);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    const valueKey = getDraftValueKey(getSplitDraftKey(WT, 1));
+    const newValue = JSON.stringify({ v: 1, text: '', tags: [], unknown: null, sendMark: [{ text: A, target: TARGET_CLAUDE, via: 'pane' }] });
+    act(() => {
+      window.localStorage.setItem(valueKey, newValue);
+      window.dispatchEvent(new StorageEvent('storage', { key: valueKey, newValue, oldValue: null, storageArea: window.localStorage }));
+    });
+    await flush();
+    expect(paneEntries(1)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    await resend.settle(s1(A));
+    await flush();
+    expect(paneEntries(0), 'the item asked about goes where it is held').toEqual([]);
+    expect(paneEntries(1), 'this split’s own entry of the same text and To goes too').toEqual([]);
+    queue.push(s1(A));
+    await send(A, 1);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(confirmRow(1)).toBeNull();
+  });
+
+  it('(control) split 1’s own earlier A still on its way at the delivery, answered unknown after it: its entry is written and stays; A is asked', async () => {
+    await renderTwo();
+    const own = held();
+    queue.push(own.answer);
+    await send(A, 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    queue.push(u1);
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    await send(A, 1);
+    expect(confirmRow(1), 'split 1 asks about split 0’s A').not.toBeNull();
+    queue.push(s1(A));
+    await pressYes(1);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    await flush();
+    expect(paneEntries(0)).toEqual([]);
+    await own.settle(u1);
+    expect(paneEntries(1), 'the live row’s unknown came after the delivery: it stays').toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    expectNoticeFor(A, 1);
+    await send(A, 1);
+    expect(confirmRow(1), 'A is asked').not.toBeNull();
+    expect(posts).toHaveLength(3);
+  });
+});
