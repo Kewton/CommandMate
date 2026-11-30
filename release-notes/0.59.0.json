@@ -1,0 +1,52 @@
+{
+  "version": "0.59.0",
+  "date": "2026-12-01",
+  "highlight": {
+    "ja": "1 回押した送信やキー入力が、ブラウザの送り直しで 2 回届くことが無くなりました。届いたか分からないときは、同じ本文を送り直す前に確かめるようになりました。",
+    "en": "A message or key you send once is no longer delivered twice when the browser retries the request. When delivery is uncertain, you are now asked before the same text is sent again."
+  },
+  "added": [],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "1 回押した送信が、ブラウザの送り直しで 2 回打ち込まれる問題を直しました。",
+      "en": "Fixed a message sent once being typed twice when the browser retried the request."
+    },
+    {
+      "ja": "Enter・特殊キー・中断のボタンが、ブラウザの送り直しで 2 回打たれる問題を直しました。",
+      "en": "Fixed Enter, special keys and the interrupt button being pressed twice when the browser retried the request."
+    },
+    {
+      "ja": "ターミナルの面で送った本文が届いたか分からないとき、そのことを本文つきで表示し、同じ本文の送り直しの前に確かめるようにしました。",
+      "en": "On the terminal view, a message whose delivery is uncertain is now shown with its text, and sending the same text again asks you first."
+    },
+    {
+      "ja": "新しいタスクと引き継ぎのダイアログが、届いたか分からない送信を「送れた」や「送れなかった」と表示する問題を直しました。",
+      "en": "Fixed the new task and handoff dialogs reporting an uncertain send as sent or as failed."
+    },
+    {
+      "ja": "見張りの知らせが、届いたかもしれない送信を届かなかったと読んで送り直す問題を直しました。",
+      "en": "Fixed watcher notifications resending a message that may already have been delivered."
+    },
+    {
+      "ja": "閉じたダイアログが、開いている別のダイアログの背景のスクロールの固定を外す問題を直しました。",
+      "en": "Fixed a closed dialog releasing the background scroll lock of another open dialog."
+    },
+    {
+      "ja": "引き継ぎのダイアログが、待った後に閉じるとき古い閉じ方を使う問題を直しました。",
+      "en": "Fixed the handoff dialog using an outdated close action when it closed after waiting."
+    },
+    {
+      "ja": "Auto-Yes の切替で、別のセッションを見て戻ると拒否の理由が消える問題と、送信中に別のセッションの切替を押せない問題を直しました。",
+      "en": "Fixed the Auto-Yes refusal reason disappearing after switching sessions and back, and other sessions' toggles being blocked while one was sending."
+    },
+    {
+      "ja": "Sessions の既定の保存中に画面を離れて戻ると、古い既定が表示される問題を直しました。",
+      "en": "Fixed Sessions showing an old default when you left and came back while the default was being saved."
+    },
+    {
+      "ja": "ロールの一覧が一時的に読めない間、削除されたロールの案内が誤って出る問題を直しました。",
+      "en": "Fixed a deleted role notice appearing by mistake while the role list could not be loaded."
+    }
+  ]
+}
