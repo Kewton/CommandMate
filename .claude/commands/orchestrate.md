@@ -1144,8 +1144,7 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 `pending` の扱いは 6-2 に従う: **`pending` のチェックはマージしない（決着まで待つ）**。
 6-2 のローカルゲート（refresh → マーカー走査 → `tsc` → 影響テスト）を通していても同じで、どの PR も全チェックの合格を待つ。
 
-**#4666 の前の例外（今は効かない、正本は ci-merge.md 6-2）:** `unit-related` で裁定した PR（と、テスト全体を通していない整理の PR）では、`Unit Tests` のチェックが `pass` になってからマージする（6-2 の例外）。
-`Build` のチェックも `pass` になってからマージする（6-2 の例外。マージする HEAD の precheck の記録に `build=ok`（と `build-cli=ok`・`build-server=ok`）があるときだけ、その `pending` を待たずにマージした）。
+**#4666 の前の例外（今は効かない、正本は ci-merge.md 6-2）:** `unit-related` で裁定した PR（と、テスト全体を通していない整理の PR）では、`Unit Tests` のチェックが `pass` になってからマージする（6-2 の例外）。`Build` のチェックも `pass` になってからマージする（6-2 の例外。マージする HEAD の precheck の記録に `build=ok`（と `build-cli=ok`・`build-server=ok`）があるときだけ、その `pending` を待たずにマージした）。
 
 #4666 の前に `merge-pr.mjs` が `Build` について見た条件:
 

@@ -8,7 +8,13 @@
  *   - `parseArgs` starts its options with `last: true`;
  *   - no `last: false` is written anywhere (no form that does not wait);
  *   - `--queue` hands each entry `last: o.last` — not `|| index === lastIndex`, which once made
- *     only the queue's last entry wait.
+ *     only the queue's last entry wait;
+ *   - no file imports `judgeChecks` under another name (or the whole module as a namespace), so the
+ *     list of call sites above, which looks for the bare name, sees every call.
+ *
+ * And, run rather than read (review of #4666, I7): `parseArgs` itself never answers `last: false` —
+ * a flag that would turn the wait off is an unknown argument, `--last` given twice is still `true`,
+ * and no `CM_MERGE_PR*` environment variable changes it.
  *
  * Out of scope: this keeps an accidental default from coming back. A deliberately disguised one (a
  * value computed at run time, a property name built from strings) is not something it chases.
@@ -20,6 +26,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { parseArgs } from '../../../../scripts/orchestrate/merge-pr.mjs';
 
 const DIR = path.resolve(__dirname, '../../../../scripts/orchestrate');
 const FILES = fs.readdirSync(DIR).filter((name) => name.endsWith('.mjs')).sort();
@@ -126,6 +133,24 @@ function queueEntryLast(sf: ts.SourceFile): string | null {
   return fn ? lastOf(objectOfVariable(fn, 'options')) : null;
 }
 
+/** `import { judgeChecks as <other> }` and `import * as <ns> from './merge-pr.mjs'`: ways to call it the bare-name list would miss. */
+function judgeChecksAliases(file: string, sf: ts.SourceFile): string[] {
+  const found: string[] = [];
+  walk(sf, (node) => {
+    if (!ts.isImportDeclaration(node) || !node.importClause?.namedBindings) return;
+    const bindings = node.importClause.namedBindings;
+    const from = ts.isStringLiteral(node.moduleSpecifier) ? node.moduleSpecifier.text : '';
+    if (ts.isNamespaceImport(bindings)) {
+      if (/(^|\/)merge-pr\.mjs$/.test(from)) found.push(`${file}: * as ${bindings.name.text}`);
+      return;
+    }
+    for (const element of bindings.elements) {
+      if ((element.propertyName?.text ?? element.name.text) === 'judgeChecks' && element.propertyName) found.push(`${file}: judgeChecks as ${element.name.text}`);
+    }
+  });
+  return found;
+}
+
 const MERGE_PR = sourceOf('merge-pr.mjs');
 
 describe('the paths that decide what merge-pr waits for (#4666, read from the syntax tree)', () => {
@@ -153,6 +178,48 @@ describe('the paths that decide what merge-pr waits for (#4666, read from the sy
   it('no script under scripts/orchestrate writes last: false (I7)', () => {
     expect(FILES.flatMap((file) => lastFalseLiterals(file, sourceOf(file)))).toEqual([]);
   });
+
+  it('no script imports judgeChecks under another name or merge-pr.mjs as a namespace', () => {
+    expect(FILES.flatMap((file) => judgeChecksAliases(file, sourceOf(file)))).toEqual([]);
+  });
+});
+
+describe('parseArgs never answers last: false, whatever the arguments (I2, I7; run, not read)', () => {
+  const single = ['--run-dir', 'r', '--issues', '1', '--issue', '1', '--worktree', '/w'];
+  const queue = ['--run-dir', 'r', '--issues', '1,2', '--queue', '1,2'];
+
+  it.each(['--no-last', '--fast', '--no-wait', '--last=false'])('%s is an unknown argument, not a way to stop waiting', (flag) => {
+    expect(parseArgs([...single, flag]).error).toMatch(/unknown or incomplete argument/);
+  });
+
+  it.each([
+    { call: 'no flag', argv: single },
+    { call: '--last', argv: [...single, '--last'] },
+    { call: '--last twice (not a toggle)', argv: [...single, '--last', '--last'] },
+    { call: '--queue', argv: queue },
+    { call: '--queue --last', argv: [...queue, '--last'] },
+  ])('$call: last is true', ({ argv }) => {
+    const parsed = parseArgs(argv);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.options?.last).toBe(true);
+  });
+
+  it('a CM_MERGE_PR* environment variable does not change it', () => {
+    const names = ['CM_MERGE_PR_LAST', 'CM_MERGE_PR_NO_WAIT', 'CM_MERGE_PR_FAST', 'CM_MERGE_PR_INNER'];
+    const saved = new Map(names.map((name) => [name, process.env[name]]));
+    try {
+      for (const value of ['0', 'false', '1']) {
+        for (const name of names) process.env[name] = value;
+        expect(parseArgs(single).options?.last, value).toBe(true);
+        expect(parseArgs(queue).options?.last, value).toBe(true);
+      }
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
 });
 
 describe('positive controls: each reader sees what it is there to see, in a written source', () => {
@@ -172,6 +239,14 @@ describe('positive controls: each reader sees what it is there to see, in a writ
   it('a queue that forces only its last entry is read as such', () => {
     const text = 'export function runQueue(o) {\n  const lastIndex = 2;\n  for (const [index] of [1].entries()) {\n    const options = { ...o, last: o.last || index === lastIndex };\n  }\n}';
     expect(queueEntryLast(parse('x.mjs', text))).toBe('o.last || index === lastIndex');
+  });
+
+  it.each([
+    { what: 'a renamed import', text: "import { judgeChecks as judge } from './merge-pr.mjs';", found: ['x.mjs: judgeChecks as judge'] },
+    { what: 'a namespace import', text: "import * as mp from './merge-pr.mjs';", found: ['x.mjs: * as mp'] },
+    { what: 'the bare import is not one', text: "import { judgeChecks, parseArgs as p } from './merge-pr.mjs';", found: [] },
+  ])('judgeChecks under another name — $what', ({ text, found }) => {
+    expect(judgeChecksAliases('x.mjs', parse('x.mjs', text))).toEqual(found);
   });
 
   it('a call of judgeChecks is found in place and through a const, and a new one is counted', () => {
