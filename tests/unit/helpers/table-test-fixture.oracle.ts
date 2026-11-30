@@ -8,9 +8,9 @@
  * read (G3: an empty scan is red).
  *
  * The shape is deliberately the #4424 FileViewer one: while an outer modal is
- * open, the FileViewer's own value cannot change what is shown, so the
- * "outside" rows are alike. That is declared here with a reason rather than
- * left as a silent non-discriminating value.
+ * open, the FileViewer's own value cannot change what is shown. `layer=inside`
+ * does discriminate `viewer`, so this oracle needs no `alike`; the guard's own
+ * controls cover the value that is alike on purpose.
  */
 
 import type { TableRow } from '@tests/helpers/table-test';
@@ -35,3 +35,4 @@ export function fixtureOracle(row: TableRow): string {
   if (row.layer === 'outside') return 'outer modal';
   return row.viewer === 'file' ? 'file viewer' : 'nothing';
 }
+

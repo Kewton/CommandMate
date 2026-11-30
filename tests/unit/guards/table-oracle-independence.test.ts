@@ -18,18 +18,35 @@
  * regex, because a regex sees `import type` and `import { type A }` as the same
  * text it sees a value import.
  *
- * Reaching is *transitive*: `@/` aliases, relative paths and `src/…` specifiers
- * are resolved, and a value import of another file under `tests/` is followed
- * with the same rule (a helper one module away that imports `src/` is red too).
- * Package specifiers (`node:`, `vitest`, …) are not followed.
+ * A specifier that *names* `src/` is red whether or not the file happens to
+ * exist: `@/…` and `src/…` are red on the prefix alone (`.json`, `.js`, a path
+ * that does not exist — a future file is the accident this guard is for), and a
+ * relative specifier is red when `resolve(dirname(from), spec)` lands under
+ * `src/`. Disk resolution is used only to decide which `tests/` file to follow
+ * next.
+ *
+ * Reaching is *transitive*: a value import of another file under `tests/` is
+ * followed with the same rule (a helper one module away that imports `src/` is
+ * red too). Package specifiers (`node:`, `vitest`, …) are not followed.
+ *
+ * ## G4: a caller must import its oracle from `*.oracle`
+ *
+ * Every call of the mouth (`defineTableTest`, and any alias imported from it) is
+ * judged one call at a time: its `oracle` must be a name bound by a value import
+ * from a module under `tests/` whose file ends in `.oracle`, or a member of a
+ * namespace import from such a module. A call with no `oracle`, an inline
+ * function, a local name, a name from another module, or a `.oracle` outside
+ * `tests/` (`@/x.oracle`) is red. A scan that found no caller is red.
  *
  * ## Out of scope
  *
- * This catches "a reference added by accident". A specifier assembled from
- * strings (`import('@/lib/' + name)`), or an alias chain hidden behind
- * arithmetic, is deliberately not chased. G3: a scan that read zero files is
- * itself red, so a broken glob cannot make every claim true for the wrong
- * reason.
+ * This catches "a reference added by accident". Deliberately hidden forms are
+ * deliberately not chased: a specifier assembled from strings
+ * (`import('@/lib/' + name)`), an alias chain hidden behind arithmetic, a file
+ * git does not track (never scanned), and `import { A }` where `A` is in fact
+ * only a type (this guard cannot know, so it stays conservative — write
+ * `import type`). G3: a scan that read zero files is itself red, so a broken
+ * glob cannot make every claim true for the wrong reason.
  *
  * @vitest-environment node
  */
@@ -43,6 +60,7 @@ import ts from 'typescript';
 const REPO_ROOT = process.cwd();
 const SRC_DIR = join(REPO_ROOT, 'src');
 const TESTS_DIR = join(REPO_ROOT, 'tests');
+const MOUTH_FILE = join(TESTS_DIR, 'helpers', 'table-test.ts');
 
 /** A pointer from one file to the module it loads, plus whether it is value-only. */
 export interface ImportEdge {
@@ -70,10 +88,13 @@ export function isTypeOnlyExport(node: ts.ExportDeclaration): boolean {
   return clause.elements.length > 0 && clause.elements.every((element) => element.isTypeOnly);
 }
 
+const MODULE_MOCKING_METHODS = new Set(['importActual', 'importMock', 'requireActual']);
+
 /**
  * Every module-loading edge of a file, read off its syntax tree: `import … from`,
- * a side-effect `import 'x'`, `export … from`, `import('x')`, `require('x')` and
- * `vi.importActual('x')`. Pure, so the detector can be held to literal sources.
+ * a side-effect `import 'x'`, `export … from`, `import x = require('x')`,
+ * `import('x')`, `require('x')`, and `vi.importActual` / `vi.importMock` /
+ * `vi.requireActual`. Pure, so the detector can be held to literal sources.
  */
 export function importEdges(fileName: string, source: string): ImportEdge[] {
   const sf = ts.createSourceFile(
@@ -91,6 +112,15 @@ export function importEdges(fileName: string, source: string): ImportEdge[] {
       return;
     }
     if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      node.moduleReference.expression !== undefined &&
+      ts.isStringLiteralLike(node.moduleReference.expression)
+    ) {
+      edges.push({ specifier: node.moduleReference.expression.text, typeOnly: node.isTypeOnly });
+      return;
+    }
+    if (
       ts.isExportDeclaration(node) &&
       node.moduleSpecifier !== undefined &&
       ts.isStringLiteral(node.moduleSpecifier)
@@ -102,12 +132,12 @@ export function importEdges(fileName: string, source: string): ImportEdge[] {
       const [first] = node.arguments;
       const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
       const requireCall = ts.isIdentifier(node.expression) && node.expression.text === 'require';
-      const importActual =
+      const mockingCall =
         ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === 'importActual' &&
+        MODULE_MOCKING_METHODS.has(node.expression.name.text) &&
         ts.isIdentifier(node.expression.expression) &&
         node.expression.expression.text === 'vi';
-      if ((dynamicImport || requireCall || importActual) && first && ts.isStringLiteralLike(first)) {
+      if ((dynamicImport || requireCall || mockingCall) && first && ts.isStringLiteralLike(first)) {
         edges.push({ specifier: first.text, typeOnly: false });
       }
     }
@@ -125,7 +155,12 @@ function resolveModulePath(base: string): string | null {
   return null;
 }
 
-/** The resolver the real scan uses: alias / relative / `src/` specifiers on disk. */
+/**
+ * The resolver the real scan uses: `@/`, `@tests/`, relative and `src/`
+ * specifiers on disk. A specifier naming a file that does not exist answers
+ * `null` — the prefix judgement does not need disk; this only decides which
+ * `tests/` file to follow.
+ */
 export function resolveEdge(specifier: string, fromFile: string): string | null {
   if (specifier.startsWith('@/')) return resolveModulePath(join(SRC_DIR, specifier.slice(2)));
   if (specifier.startsWith('@tests/')) return resolveModulePath(join(TESTS_DIR, specifier.slice(7)));
@@ -139,7 +174,7 @@ export interface OracleViolation {
   file: string;
   /** The specifier it wrote. */
   specifier: string;
-  /** The path the specifier resolves to. */
+  /** The path the specifier names, repo-relative. */
   target: string;
 }
 
@@ -159,6 +194,42 @@ function readOrNull(file: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Where a value specifier points, judged by name first and by disk second. */
+interface EdgeTarget {
+  /** Repo-relative path the specifier names. */
+  named: string;
+  /** Absolute path when it resolves to a file on disk (for following). */
+  resolved: string | null;
+  /** The specifier itself names a `src/` path (prefix or lexical relative). */
+  namesSource: boolean;
+}
+
+function edgeTarget(specifier: string, fromFile: string, resolver: (s: string, f: string) => string | null): EdgeTarget {
+  if (specifier.startsWith('@/')) {
+    return {
+      named: repoRelative(join(SRC_DIR, specifier.slice(2))),
+      resolved: resolver(specifier, fromFile),
+      namesSource: true,
+    };
+  }
+  if (specifier.startsWith('src/')) {
+    return { named: specifier, resolved: resolver(specifier, fromFile), namesSource: true };
+  }
+  if (specifier.startsWith('.')) {
+    const absolute = resolve(dirname(fromFile), specifier);
+    return {
+      named: repoRelative(absolute),
+      resolved: resolver(specifier, fromFile),
+      namesSource: isUnder(SRC_DIR, absolute),
+    };
+  }
+  if (specifier.startsWith('@tests/')) {
+    const absolute = join(TESTS_DIR, specifier.slice(7));
+    return { named: repoRelative(absolute), resolved: resolver(specifier, fromFile), namesSource: false };
+  }
+  return { named: specifier, resolved: resolver(specifier, fromFile), namesSource: false };
 }
 
 /**
@@ -184,15 +255,19 @@ export function oracleImportViolations(
 
     for (const edge of importEdges(current.path, current.text)) {
       if (edge.typeOnly) continue;
-      const target = resolver(edge.specifier, current.path);
-      if (!target) continue;
-      if (isUnder(SRC_DIR, target)) {
-        violations.push({ file: repoRelative(current.path), specifier: edge.specifier, target: repoRelative(target) });
+      const target = edgeTarget(edge.specifier, current.path, resolver);
+      if (target.namesSource || (target.resolved !== null && isUnder(SRC_DIR, target.resolved))) {
+        violations.push({
+          file: repoRelative(current.path),
+          specifier: edge.specifier,
+          target: target.resolved !== null ? repoRelative(target.resolved) : target.named,
+        });
         continue;
       }
-      if (isUnder(TESTS_DIR, target) && !seen.has(target)) {
-        const next = read(target);
-        if (next !== null) queue.push({ path: target, text: next });
+      const next = target.resolved;
+      if (next !== null && isUnder(TESTS_DIR, next) && !seen.has(next)) {
+        const text = read(next);
+        if (text !== null) queue.push({ path: next, text });
       }
     }
   }
@@ -201,101 +276,271 @@ export function oracleImportViolations(
 
 /** Every `tests/**\/*.oracle.ts` git tracks, absolute and sorted. */
 export function trackedOracleFiles(): string[] {
-  return execFileSync('git', ['ls-files', '-z', 'tests/**/*.oracle.ts'], { cwd: REPO_ROOT, encoding: 'utf-8' })
+  return execFileSync('git', ['ls-files', '-z', '--', ':(glob)tests/**/*.oracle.ts'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf-8',
+  })
     .split('\0')
     .filter(Boolean)
     .map((rel) => join(REPO_ROOT, rel))
     .sort();
 }
 
-/** Files that call `defineTableTest(`, and the `oracle` they hand it, if any. */
-export interface TableTestCaller {
-  file: string;
-  /** `oracle: <name>` the call wrote, or null when there is no `oracle` property. */
-  oracleName: string | null;
+/** Every `tests/**\/*.{ts,tsx}` git tracks, absolute and sorted. */
+export function trackedTestFiles(): string[] {
+  return execFileSync(
+    'git',
+    ['ls-files', '-z', '--', ':(glob)tests/**/*.ts', ':(glob)tests/**/*.tsx'],
+    { cwd: REPO_ROOT, encoding: 'utf-8' }
+  )
+    .split('\0')
+    .filter(Boolean)
+    .map((rel) => join(REPO_ROOT, rel))
+    .sort();
 }
 
-export function tableTestCallers(files: readonly string[], read: (path: string) => string): TableTestCaller[] {
-  const callers: TableTestCaller[] = [];
-  for (const file of files) {
-    const source = read(file);
-    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
-    let found = false;
-    let oracleName: string | null = null;
-    const visit = (node: ts.Node): void => {
-      if (
-        ts.isCallExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === 'defineTableTest' &&
-        node.arguments.length > 0 &&
-        ts.isObjectLiteralExpression(node.arguments[0])
-      ) {
-        found = true;
-        for (const property of node.arguments[0].properties) {
-          if (
-            ts.isPropertyAssignment(property) &&
-            ts.isIdentifier(property.name) &&
-            property.name.text === 'oracle' &&
-            ts.isIdentifier(property.initializer)
-          ) {
-            oracleName = property.initializer.text;
-          }
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
-    if (found) callers.push({ file: repoRelative(file), oracleName });
-  }
-  return callers;
+function createSourceFile(file: string, source: string): ts.SourceFile {
+  return ts.createSourceFile(
+    file,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  );
 }
 
-/** Names imported from a module whose specifier ends in `.oracle`. */
-export function oracleImportedNames(file: string, source: string): Set<string> {
-  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
-  const names = new Set<string>();
+/** A name a file binds from a value import. */
+interface ValueBinding {
+  /** Local name the file writes. */
+  local: string;
+  /** The name the source module exports (differs when aliased). */
+  imported: string;
+  /** The module it came from. */
+  specifier: string;
+  /** `import * as local` (a member access is judged by its property). */
+  namespace: boolean;
+}
+
+/** Every name a value import binds, `import type` and `import { type A }` excluded. */
+export function valueBindings(file: string, source: string): ValueBinding[] {
+  const sf = createSourceFile(file, source);
+  const bindings: ValueBinding[] = [];
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      if (!node.moduleSpecifier.text.endsWith('.oracle')) return;
-      const bindings = node.importClause?.namedBindings;
-      if (bindings && ts.isNamedImports(bindings)) {
-        for (const element of bindings.elements) names.add(element.name.text);
+      const specifier = node.moduleSpecifier.text;
+      const clause = node.importClause;
+      if (clause?.isTypeOnly) return;
+      const defaultName = clause?.name;
+      if (defaultName) {
+        bindings.push({ local: defaultName.text, imported: 'default', specifier, namespace: false });
       }
+      const named = clause?.namedBindings;
+      if (named && ts.isNamespaceImport(named)) {
+        bindings.push({ local: named.name.text, imported: '*', specifier, namespace: true });
+      } else if (named && ts.isNamedImports(named)) {
+        for (const element of named.elements) {
+          if (element.isTypeOnly) continue;
+          bindings.push({
+            local: element.name.text,
+            imported: (element.propertyName ?? element.name).text,
+            specifier,
+            namespace: false,
+          });
+        }
+      }
+      return;
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return names;
+  return bindings;
+}
+
+function resolvesToMouth(specifier: string, fromFile: string, resolver: (s: string, f: string) => string | null): boolean {
+  if (specifier === '@tests/helpers/table-test') return true;
+  const target = resolver(specifier, fromFile);
+  return target !== null && target === MOUTH_FILE;
 }
 
 /**
- * The brief excludes two files from G4: the mouth's own definition and the
- * mouth's own test (its `defineTableTest` calls are the pass-through and the
- * positive controls, which build their oracle inline by design).
+ * Local names `file` gave to the mouth's `defineTableTest` — an alias included
+ * (`import { defineTableTest as dtt }`). A namespace import is not a caller
+ * here: the brief's shape is the named import, and G4 reads `defineTableTest`.
  */
-const G4_EXEMPT = new Set(['tests/helpers/table-test.ts', 'tests/unit/helpers/table-test.test.ts']);
+export function mouthCalleeNames(
+  file: string,
+  source: string,
+  resolver: (s: string, f: string) => string | null = resolveEdge
+): Set<string> {
+  const names = new Set<string>();
+  for (const binding of valueBindings(file, source)) {
+    if (binding.namespace) continue;
+    if (binding.imported !== 'defineTableTest') continue;
+    if (!resolvesToMouth(binding.specifier, file, resolver)) continue;
+    names.add(binding.local);
+  }
+  return names;
+}
 
-function trackedFilesUnder(pattern: string): string[] {
-  return execFileSync('git', ['ls-files', '-z', pattern], { cwd: REPO_ROOT, encoding: 'utf-8' })
-    .split('\0')
-    .filter(Boolean)
-    .map((rel) => join(REPO_ROOT, rel))
-    .sort();
+/** One `defineTableTest` call, and the expression it wrote for `oracle`. */
+export interface TableTestCaller {
+  file: string;
+  /** `oracle: <…>` — its text, or `null` when the property is absent. */
+  oracle: string | null;
+  /** The name (or `ns.name`) the property wrote, when it wrote one. */
+  oracleName: string | null;
+}
+
+/** Every `defineTableTest(…)` call in `file` (aliases included), one entry each. */
+export function tableTestCallers(
+  file: string,
+  source: string,
+  resolver: (s: string, f: string) => string | null = resolveEdge
+): TableTestCaller[] {
+  const sf = createSourceFile(file, source);
+  const callees = mouthCalleeNames(file, source, resolver);
+  const callers: TableTestCaller[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      callees.has(node.expression.text) &&
+      node.arguments.length > 0 &&
+      ts.isObjectLiteralExpression(node.arguments[0])
+    ) {
+      const spec = node.arguments[0];
+      let oracle: string | null = null;
+      let oracleName: string | null = null;
+      for (const property of spec.properties) {
+        // `{ oracle }` — a shorthand writes the identifier as both key and value.
+        if (ts.isShorthandPropertyAssignment(property) && property.name.text === 'oracle') {
+          oracle = property.getText(sf);
+          oracleName = property.name.text;
+          break;
+        }
+        if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name)) continue;
+        if (property.name.text !== 'oracle') continue;
+        oracle = property.initializer.getText(sf);
+        if (ts.isIdentifier(property.initializer)) oracleName = property.initializer.text;
+        else if (
+          ts.isPropertyAccessExpression(property.initializer) &&
+          ts.isIdentifier(property.initializer.expression)
+        ) {
+          oracleName = `${property.initializer.expression.text}.${property.initializer.name.text}`;
+        }
+        break;
+      }
+      callers.push({ file: repoRelative(file), oracle, oracleName });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return callers;
+}
+
+export interface OracleFieldViolation {
+  /** Repo-relative file holding the call. */
+  file: string;
+  /** The `oracle` text, or `null` when absent. */
+  oracle: string | null;
+  /** Why the call is red. */
+  reason: string;
+}
+
+/**
+ * G4 over literal sources: each `defineTableTest(…)` call's `oracle` must be a
+ * name bound by a value import from a `tests/` module ending in `.oracle`, or a
+ * member of a namespace import from one. One violation per offending call.
+ */
+export function oracleFieldViolations(
+  files: readonly { file: string; source: string }[],
+  resolver: (s: string, f: string) => string | null = resolveEdge
+): OracleFieldViolation[] {
+  const violations: OracleFieldViolation[] = [];
+  for (const { file, source } of files) {
+    const bindings = valueBindings(file, source);
+    const byLocal = new Map(bindings.map((binding) => [binding.local, binding]));
+    for (const caller of tableTestCallers(file, source, resolver)) {
+      const oracle = caller.oracle;
+      if (oracle === null) {
+        violations.push({ file: caller.file, oracle, reason: 'no oracle field' });
+        continue;
+      }
+      if (caller.oracleName === null) {
+        violations.push({ file: caller.file, oracle, reason: 'oracle is not a name' });
+        continue;
+      }
+      const [head, member] = caller.oracleName.split('.');
+      const binding = byLocal.get(head);
+      if (binding === undefined) {
+        violations.push({ file: caller.file, oracle, reason: `oracle ${head} is not imported` });
+        continue;
+      }
+      if (member !== undefined && !binding.namespace) {
+        violations.push({ file: caller.file, oracle, reason: `${head} is not a namespace import` });
+        continue;
+      }
+      if (binding.namespace && member === undefined) {
+        violations.push({ file: caller.file, oracle, reason: `${head} is a namespace, not a name` });
+        continue;
+      }
+      const target = resolver(binding.specifier, file);
+      const fromOracle =
+        target !== null && isUnder(TESTS_DIR, target) && target.endsWith('.oracle.ts');
+      if (!fromOracle) {
+        violations.push({
+          file: caller.file,
+          oracle,
+          reason: `oracle ${caller.oracleName} is not imported from *.oracle under tests/`,
+        });
+      }
+    }
+  }
+  return violations;
 }
 
 describe('oracle independence — detector control (literal sources)', () => {
   const oracleFile = join(TESTS_DIR, 'unit', 'sample.oracle.ts');
+  const relativeSrc = '../../src/x.json';
 
   /** A source and whether a value edge to `src/` must be found. */
-  const CASES: readonly { title: string; source: string; red: boolean }[] = [
+  const CASES: readonly { title: string; source: string; red: boolean; target?: string }[] = [
     { title: '`import { x } from @/`', source: "import { x } from '@/lib/auto-yes-state';", red: true },
     { title: '`import x from ../../src/`', source: "import x from '../../src/lib/auto-yes-state';", red: true },
-    { title: '`import … from src/`', source: "import x from 'src/lib/auto-yes-state';", red: true },
+    { title: '`import x from src/`', source: "import x from 'src/lib/auto-yes-state';", red: true },
     { title: '`export { x } from @/`', source: "export { x } from '@/lib/auto-yes-state';", red: true },
+    { title: "`export * from '@/…'`", source: "export * from '@/lib/auto-yes-state';", red: true },
     { title: "`import '@/lib/…'`", source: "import '@/lib/auto-yes-state';", red: true },
     { title: "`await import('@/lib/…')`", source: "await import('@/lib/auto-yes-state');", red: true },
     { title: "`require('@/lib/…')`", source: "require('@/lib/auto-yes-state');", red: true },
+    { title: '`import x = require("@/…")`', source: "import x = require('@/lib/auto-yes-state');", red: true },
     { title: "`vi.importActual('@/lib/…')`", source: "await vi.importActual('@/lib/auto-yes-state');", red: true },
+    { title: "`vi.importMock('@/lib/…')`", source: "await vi.importMock('@/lib/auto-yes-state');", red: true },
+    { title: "`vi.requireActual('@/lib/…')`", source: "await vi.requireActual('@/lib/auto-yes-state');", red: true },
+    {
+      title: '`@/…json` — a file that is not here',
+      source: "import catalog from '@/config/slash-commands-catalog.json';",
+      red: true,
+      target: 'src/config/slash-commands-catalog.json',
+    },
+    {
+      title: '`@/…js` — a file that is not here',
+      source: "import x from '@/lib/auto-yes-state.js';",
+      red: true,
+      target: 'src/lib/auto-yes-state.js',
+    },
+    {
+      title: '`@/…` — a path that never existed',
+      source: "import x from '@/lib/does-not-exist';",
+      red: true,
+      target: 'src/lib/does-not-exist',
+    },
+    {
+      title: 'a relative path into `src/` that is not here',
+      source: `import x from '${relativeSrc}';`,
+      red: true,
+      target: 'src/x.json',
+    },
     { title: '`import { type A, b } from @/`', source: "import { type A, b } from '@/lib/auto-yes-state';", red: true },
     { title: '`import type { A } from @/`', source: "import type { A } from '@/lib/auto-yes-state';", red: false },
     { title: '`import { type A } from @/`', source: "import { type A } from '@/lib/auto-yes-state';", red: false },
@@ -304,11 +549,15 @@ describe('oracle independence — detector control (literal sources)', () => {
     { title: "`import … from 'node:path'`", source: "import { join } from 'node:path';", red: false },
   ];
 
-  it.each(CASES)('$title', ({ source, red }) => {
+  it.each(CASES)('$title', ({ source, red, target }) => {
     const violations = oracleImportViolations(oracleFile, source);
     if (red) {
       expect(violations).toEqual([
-        { file: repoRelative(oracleFile), specifier: importEdges(oracleFile, source)[0].specifier, target: 'src/lib/auto-yes-state.ts' },
+        {
+          file: repoRelative(oracleFile),
+          specifier: importEdges(oracleFile, source)[0].specifier,
+          target: target ?? 'src/lib/auto-yes-state.ts',
+        },
       ]);
     } else {
       expect(violations).toEqual([]);
@@ -332,13 +581,122 @@ describe('oracle independence — detector control (literal sources)', () => {
     ]);
   });
 
+  it('the real resolver follows an @tests/ helper transitively into src/', () => {
+    // No injected resolver and no injected reader: `@tests/` is resolved on
+    // disk, and the helper read from it is a real tracked file that imports
+    // `@/lib/db/db-migrations` for its value.
+    const entry = join(TESTS_DIR, 'unit', 'guards', 'sample.oracle.ts');
+    const violations = oracleImportViolations(entry, "import { x } from '@tests/helpers/migrated-file-db';");
+    expect(violations).toEqual([
+      {
+        file: 'tests/helpers/migrated-file-db.ts',
+        specifier: '@/lib/db/db-migrations',
+        target: 'src/lib/db/db-migrations.ts',
+      },
+    ]);
+  });
+
   it('a tests helper that reaches nothing in src/ is green', () => {
     const helper = join(TESTS_DIR, 'unit', 'guards', 'sample-helper.ts');
     const entry = join(TESTS_DIR, 'unit', 'guards', 'sample.oracle.ts');
-    const violations = oracleImportViolations(entry, "import { helper } from './sample-helper';", (specifier) =>
-      specifier === './sample-helper' ? helper : null
-    , () => "import { join } from 'node:path';");
+    const violations = oracleImportViolations(
+      entry,
+      "import { helper } from './sample-helper';",
+      (specifier) => (specifier === './sample-helper' ? helper : null),
+      () => "import { join } from 'node:path';"
+    );
     expect(violations).toEqual([]);
+  });
+});
+
+describe('G4 detector control — the oracle must come from *.oracle', () => {
+  const callerFile = join(TESTS_DIR, 'unit', 'helpers', 'sample.test.ts');
+  const oracleUnderTests = join(TESTS_DIR, 'unit', 'helpers', 'fixture.oracle.ts');
+  const oracleUnderSrc = join(SRC_DIR, 'x.oracle.ts');
+
+  const resolveLiteral = (specifier: string): string | null => {
+    if (specifier === './fixture.oracle') return oracleUnderTests;
+    if (specifier === '@/x.oracle') return oracleUnderSrc;
+    if (specifier === './notoracle') return join(TESTS_DIR, 'unit', 'helpers', 'notoracle.ts');
+    return null;
+  };
+
+  const CASES: readonly { title: string; source: string; red: boolean }[] = [
+    {
+      title: 'a name imported from *.oracle is green',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { fixtureOracle } from './fixture.oracle';\ndefineTableTest({ oracle: fixtureOracle, run: fixtureOracle });",
+      red: false,
+    },
+    {
+      title: 'the `{ oracle }` shorthand from *.oracle is green',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { oracle } from './fixture.oracle';\ndefineTableTest({ oracle });",
+      red: false,
+    },
+    {
+      title: 'a namespace member from *.oracle is green',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nimport * as fixture from './fixture.oracle';\ndefineTableTest({ oracle: fixture.fixtureOracle });",
+      red: false,
+    },
+    {
+      title: 'an alias of defineTableTest is still a caller (inline oracle)',
+      source:
+        "import { defineTableTest as dtt } from '@tests/helpers/table-test';\ndtt({ oracle: (row) => row });",
+      red: true,
+    },
+    {
+      title: 'an inline function is red',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\ndefineTableTest({ oracle: (row) => row });",
+      red: true,
+    },
+    {
+      title: 'a name from a module that is not *.oracle is red',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { helper } from './notoracle';\ndefineTableTest({ oracle: helper });",
+      red: true,
+    },
+    {
+      title: 'a local name is red',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nconst helper = (row: unknown) => row;\ndefineTableTest({ oracle: helper });",
+      red: true,
+    },
+    {
+      title: 'no oracle field is red',
+      source: "import { defineTableTest } from '@tests/helpers/table-test';\ndefineTableTest({ run: () => 1 });",
+      red: true,
+    },
+    {
+      title: 'a *.oracle outside tests/ is red',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nimport { x } from '@/x.oracle';\ndefineTableTest({ oracle: x });",
+      red: true,
+    },
+    {
+      title: 'a type-only import is not a value binding (red)',
+      source:
+        "import { defineTableTest } from '@tests/helpers/table-test';\nimport type { fixtureOracle } from './fixture.oracle';\ndefineTableTest({ oracle: fixtureOracle });",
+      red: true,
+    },
+  ];
+
+  it.each(CASES)('$title', ({ source, red }) => {
+    const violations = oracleFieldViolations([{ file: callerFile, source }], resolveLiteral);
+    expect(violations.length > 0).toBe(red);
+    if (red) expect(violations).toHaveLength(1);
+  });
+
+  it('judges each call, not only the last one in a file', () => {
+    // The offender is FIRST: a detector that keeps only the last call sees the
+    // green one and passes.
+    const source =
+      "import { defineTableTest } from '@tests/helpers/table-test';\nimport { fixtureOracle } from './fixture.oracle';\ndefineTableTest({ oracle: (row) => row });\ndefineTableTest({ oracle: fixtureOracle });";
+    const violations = oracleFieldViolations([{ file: callerFile, source }], resolveLiteral);
+    expect(violations).toHaveLength(1);
+    expect(violations[0].reason).toBe('oracle is not a name');
   });
 });
 
@@ -355,16 +713,19 @@ describe('oracle independence — the real scan', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('a caller of defineTableTest imports its oracle from *.oracle', () => {
-    const callers = tableTestCallers(
-      trackedFilesUnder('tests/**/*.ts').filter((f) => !G4_EXEMPT.has(repoRelative(f))),
-      (file) => readFileSync(file, 'utf-8')
-    );
-    const offenders = callers.filter((caller) => {
-      if (caller.oracleName === null) return true;
-      const file = join(REPO_ROOT, caller.file);
-      return !oracleImportedNames(file, readFileSync(file, 'utf-8')).has(caller.oracleName);
-    });
-    expect(offenders).toEqual([]);
+  it('every caller of defineTableTest imports its oracle from *.oracle (and some exist)', () => {
+    const files = trackedTestFiles();
+    expect(files.length).toBeGreaterThan(0);
+    // A file can only call the mouth if it names it: the import clause has
+    // `defineTableTest` (aliased or not) and the specifier holds `table-test`.
+    // This is a prefilter, not the judgement — the judgement is the AST below,
+    // and a file without either string cannot bind the mouth at all.
+    const sources = files
+      .map((file) => ({ file, source: readFileSync(file, 'utf-8') }))
+      .filter(({ source }) => source.includes('defineTableTest') && source.includes('table-test'));
+    expect(sources.length).toBeGreaterThan(0);
+    const callers = sources.flatMap(({ file, source }) => tableTestCallers(file, source));
+    expect(callers.length).toBeGreaterThan(0);
+    expect(oracleFieldViolations(sources)).toEqual([]);
   });
 });

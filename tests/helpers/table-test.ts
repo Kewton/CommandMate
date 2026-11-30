@@ -16,15 +16,19 @@
  *   - the row count is `product - excluded`, decided before anything runs;
  *   - every defect of the *table* is a {@link TableSpecError} thrown by
  *     `buildTable`, so it fails before the product under test is called;
- *   - discrimination is read from the oracle only, never from the product;
+ *   - discrimination is read from the oracle only, never from the product. Each
+ *     axis value is judged on its own: some kept row holding it must answer
+ *     differently from its neutral counterpart, and the counterpart must not be
+ *     excluded (an excluded pair is not compared, and its oracle is not called);
  *   - after all rows ran, one extra `it` asserts the observations are not all
  *     deeply equal ({@link checkObservations}); with `-t` running only a part of
  *     the table that extra `it` skips and says so.
  *
- * The pure core (`buildTable`, `checkObservations`) does not import vitest, so
- * the mouth's own tests can call it directly. Only {@link defineTableTest}
- * registers tests, and it takes `describe`/`it`/`expect` from vitest rather
- * than the globals (it must not change any global state, nor `tests/setup.ts`).
+ * The pure core (`buildTable`, `checkObservations`, `assertRow`,
+ * `vacuityDecision`) does not have to import vitest beyond `expect`; the mouth's
+ * own tests call it directly. Only {@link defineTableTest} registers tests, and
+ * it takes `describe`/`it`/`expect` from vitest rather than the globals (it must
+ * not change any global state, nor `tests/setup.ts`).
  *
  * ## Out of scope
  *
@@ -32,9 +36,6 @@
  * hides an import (a specifier built from strings, an alias chain) is not
  * something a static guard catches, and the guard says so in its header.
  */
-
-import { isDeepStrictEqual } from 'node:util';
-import { describe, expect, it } from 'vitest';
 
 export type TableRow = Record<string, unknown>;
 
@@ -47,7 +48,7 @@ export interface AlikeSpec {
 export interface AxisSpec {
   values: readonly unknown[];
   neutral: unknown;
-  /** Row-name fragment for a value. Defaults to its JSON form. */
+  /** Row-name fragment for a value. Defaults to its JSON form, else `String`. */
   label?: (value: unknown) => string;
   /** Values that are allowed not to be discriminated, each with a reason. */
   alike?: readonly AlikeSpec[];
@@ -113,172 +114,48 @@ export interface TableHandle extends BuiltTable {
 /** The extra `it` the mouth places after the rows. */
 export const VACUOUS_OBSERVATION_IT_NAME = 'observed rows are not all deeply equal';
 
-function labelOf(axis: AxisSpec, value: unknown): string {
-  return axis.label ? axis.label(value) : JSON.stringify(value);
-}
-
-function rowName(axes: Record<string, AxisSpec>, row: TableRow): string {
-  return Object.keys(axes)
-    .map((name) => `${name}=${labelOf(axes[name], row[name])}`)
-    .join(', ');
-}
-
-/** Cartesian product in axis declaration order and value order. */
-function product(axes: Record<string, AxisSpec>): TableRow[] {
-  let rows: TableRow[] = [{}];
-  for (const [name, axis] of Object.entries(axes)) {
-    const grown: TableRow[] = [];
-    for (const row of rows) {
-      for (const value of axis.values) grown.push({ ...row, [name]: value });
-    }
-    rows = grown;
-  }
-  return rows;
-}
-
-function assertReasons(spec: TableSpec<unknown>): void {
-  for (const exclusion of spec.exclude ?? []) {
-    if (!exclusion.reason || exclusion.reason.trim() === '') {
-      throw new TableSpecError('exclude-without-reason', 'an exclusion has no reason');
-    }
-  }
-  for (const [name, axis] of Object.entries(spec.axes)) {
-    for (const alike of axis.alike ?? []) {
-      if (!alike.reason || alike.reason.trim() === '') {
-        throw new TableSpecError(
-          'alike-without-reason',
-          `${name}=${labelOf(axis, alike.value)} is alike without a reason`
-        );
-      }
-    }
-  }
-}
-
-function assertNeutrals(spec: TableSpec<unknown>): void {
-  for (const [name, axis] of Object.entries(spec.axes)) {
-    if (!axis.values.some((value) => isDeepStrictEqual(value, axis.neutral))) {
-      throw new TableSpecError(
-        'neutral-not-in-values',
-        `${name}: neutral ${labelOf(axis, axis.neutral)} is not among its values`
-      );
-    }
-  }
-}
-
-function assertUniqueNames(axes: Record<string, AxisSpec>, rows: TableRow[]): string[] {
-  const names: string[] = [];
-  const seen = new Set<string>();
-  for (const row of rows) {
-    const name = rowName(axes, row);
-    if (seen.has(name)) throw new TableSpecError('duplicate-row-name', name);
-    seen.add(name);
-    names.push(name);
-  }
-  return names;
-}
-
 /**
- * Every value other than the neutral one must change the oracle's answer in at
- * least one kept row, unless it is declared alike with a reason. The oracle is
- * the only thing called here — the product under test is not.
+ * The default row-name fragment: the JSON form, falling back to `String` for
+ * values JSON cannot write (`undefined`, a function, a symbol, a bigint, a
+ * cycle). `JSON.stringify` returning `undefined` is the same miss as throwing.
  */
-function assertDiscriminated(spec: TableSpec<unknown>, rows: TableRow[]): void {
-  for (const [name, axis] of Object.entries(spec.axes)) {
-    for (const value of axis.values) {
-      if (isDeepStrictEqual(value, axis.neutral)) continue;
-      if ((axis.alike ?? []).some((alike) => isDeepStrictEqual(alike.value, value))) continue;
 
-      const holding = rows.filter((row) => isDeepStrictEqual(row[name], value));
-      // A value every row of which the exclusions dropped has no row to check;
-      // the exclusion's reason is where that story is told.
-      if (holding.length === 0) continue;
-      const unchanged = holding.every((row) =>
-        isDeepStrictEqual(spec.oracle(row), spec.oracle({ ...row, [name]: axis.neutral }))
-      );
-      if (unchanged) {
-        throw new TableSpecError(
-          'value-not-discriminated',
-          `${name}=${labelOf(axis, value)} never changes the oracle`
-        );
-      }
-    }
-  }
+function notImplemented(part: string): never {
+  throw new Error(`defineTableTest: ${part} is filled in by the next commit`);
 }
 
-/**
- * Build and validate the table. Throws {@link TableSpecError} for every defect
- * except `vacuous-observation` (which needs the observations). The order is the
- * one the brief lists: reasons, neutrals, empty, duplicate names, discrimination.
- */
-export function buildTable<O>(spec: TableSpec<O>): BuiltTable {
-  assertReasons(spec as TableSpec<unknown>);
-  assertNeutrals(spec as TableSpec<unknown>);
-
-  const all = product(spec.axes);
-  const kept = all.filter((row) => !(spec.exclude ?? []).some((exclusion) => exclusion.when(row)));
-  if (kept.length === 0) {
-    throw new TableSpecError('empty-table', `all ${all.length} rows are excluded`);
-  }
-
-  const names = assertUniqueNames(spec.axes, kept);
-  assertDiscriminated(spec as TableSpec<unknown>, kept);
-
-  return { rows: kept, names, total: all.length, excluded: all.length - kept.length };
+export function buildTable<O>(_spec: TableSpec<O>): BuiltTable {
+  return notImplemented('buildTable');
 }
 
-/**
- * Throws `vacuous-observation` when two or more observations are all deeply
- * equal — a table whose every row observed the same thing discriminates nothing.
- */
-export function checkObservations(observations: readonly Observation[]): void {
-  if (observations.length < 2) return;
-  const first = observations[0].observation;
-  if (observations.every((entry) => isDeepStrictEqual(entry.observation, first))) {
-    throw new TableSpecError(
-      'vacuous-observation',
-      `${observations.length} rows all observed ${JSON.stringify(first)}`
-    );
-  }
+export function checkObservations(_observations: readonly Observation[]): void {
+  notImplemented('checkObservations');
 }
 
-/**
- * Register the table's tests: one `it` per row (`run` against `oracle`), then
- * one `it` that asserts the observations are not all equal. The table is built
- * here, before any `it` is registered, so a deficient table throws during
- * collection and `run` is never reached — and so the returned handle is
- * populated for a caller that inspects it.
- */
-export function defineTableTest<O>(spec: TableSpec<O>): TableHandle {
-  const observations: Observation[] = [];
-  const vacuousItName = `${VACUOUS_OBSERVATION_IT_NAME} (${Object.keys(spec.axes).join(' x ')})`;
-  const built = buildTable(spec);
-  const itNames = [...built.names];
+export async function assertRow<O>(
+  _run: (row: TableRow) => O | Promise<O>,
+  _oracle: (row: TableRow) => O,
+  _row: TableRow
+): Promise<O> {
+  return notImplemented('assertRow');
+}
 
-  describe(spec.name, () => {
-    for (const [index, name] of built.names.entries()) {
-      const row = built.rows[index];
-      it(name, async () => {
-        const actual = await spec.run(row);
-        expect(actual).toEqual(spec.oracle(row));
-        observations.push({ row, observation: actual });
-      });
-    }
+export interface VacuitySkip {
+  skip: true;
+  reason: string;
+}
 
-    it(vacuousItName, (ctx) => {
-      if (observations.length < built.rows.length) {
-        ctx.skip(`only ${observations.length} of ${built.rows.length} rows ran`);
-        return;
-      }
-      checkObservations(observations);
-    });
-  });
+export interface VacuityChecked {
+  skip: false;
+}
 
-  return {
-    rows: built.rows,
-    names: built.names,
-    total: built.total,
-    excluded: built.excluded,
-    itNames,
-    vacuousItName,
-  };
+export function vacuityDecision(
+  _observations: readonly Observation[],
+  _total: number
+): VacuitySkip | VacuityChecked {
+  return notImplemented('vacuityDecision');
+}
+
+export function defineTableTest<O>(_spec: TableSpec<O>): TableHandle {
+  return notImplemented('the mouth');
 }

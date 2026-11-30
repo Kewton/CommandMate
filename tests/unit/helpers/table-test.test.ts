@@ -8,15 +8,20 @@
  *     `kind` and a `detail` naming the axis or value — the assertions read the
  *     literals, never "it threw something";
  *   - the discrimination check has a positive control from #4424's FileViewer
- *     shape (rows where an outer Modal hides everything, so the viewer's value
- *     makes no difference) and a negative one (`alike` with a reason);
+ *     shape (an outer Modal hides everything, so the viewer's value makes no
+ *     difference), and every comparable pairing has its own control: a value
+ *     whose rows are all excluded, a value whose neutral counterpart is all
+ *     excluded, some value that discriminates and some that does not;
  *   - one pass-through table (`table-test-fixture.oracle.ts`) makes the mouth
- *     register the row `it`s and the trailing vacuity `it`.
+ *     register the row `it`s and the trailing vacuity `it`, and the collected
+ *     task list is held to exactly those names.
  *
- * The row cases call the pure core (`buildTable`, `checkObservations`) directly,
- * which is why those do not import vitest. `defineTableTest` itself is exercised
- * once, through the pass-through table, at collection time — a `describe()`
- * cannot be registered from inside a running `it()`.
+ * The row cases call the pure core (`buildTable`, `checkObservations`,
+ * `assertRow`, `vacuityDecision`) directly, which is why those do not have to
+ * import vitest beyond `expect`. `defineTableTest` itself is exercised once,
+ * through the pass-through table, at collection time — a `describe()` cannot be
+ * registered from inside a running `it()` — and once with a deficient table, to
+ * prove it throws during collection instead of swallowing the defect.
  *
  * A table is checked before `run` is called (T2 / T3): the spies below prove
  * `buildTable` reaches neither `run` nor anything but `oracle`.
@@ -26,12 +31,15 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import {
+  assertRow,
   buildTable,
   checkObservations,
   defineTableTest,
   TableSpecError,
+  vacuityDecision,
   VACUOUS_OBSERVATION_IT_NAME,
   type AxisSpec,
+  type Observation,
   type TableSpec,
 } from '@tests/helpers/table-test';
 import { fixtureLabel, fixtureOracle } from './table-test-fixture.oracle';
@@ -75,36 +83,129 @@ describe('a correct table is green and rows = product - excluded (T1)', () => {
   });
 
   it.each([1, 2, 3])('%i axes: rows = product - excluded, with one exclusion', (count) => {
+    // Three values so the excluded row is not the only row of its value. A
+    // single axis has exactly one row per value, so excluding one removes that
+    // value entirely — `alike` with a reason is the mouth's own way of saying
+    // "there is no row to judge here", and lets the count still be checked.
+    const axes: Record<string, AxisSpec> = {};
+    for (let i = 0; i < count; i++) axes[`a${i}`] = { values: ['off', 'mid', 'on'], neutral: 'off' };
+    if (count === 1) axes.a0 = { ...axes.a0, alike: [{ value: 'mid', reason: 'its only row is excluded' }] };
     const built = buildTable({
       name: 'excluded',
-      axes: twoValuedAxes(count),
-      exclude: [
-        { when: (row) => Object.values(row).every((value) => value === 'on'), reason: 'already covered' },
-      ],
+      axes,
+      exclude: [{ when: (row) => Object.values(row).every((value) => value === 'mid'), reason: 'already covered' }],
       oracle: (row) => Object.values(row).join(':'),
       run: (row) => Object.values(row).join(':'),
     });
-    expect(built.total).toBe(2 ** count);
+    expect(built.total).toBe(3 ** count);
     expect(built.excluded).toBe(1);
-    expect(built.rows).toHaveLength(2 ** count - 1);
+    expect(built.rows).toHaveLength(3 ** count - 1);
     expect(built.rows).toHaveLength(built.total - built.excluded);
+  });
+
+  it('names the rows in axis order and value order, joined per axis', () => {
+    const built = buildTable({
+      name: 'order',
+      axes: {
+        first: { values: ['x', 'y'], neutral: 'x' },
+        second: { values: [1, 2], neutral: 1 },
+      },
+      oracle: (row) => `${String(row.first)}${String(row.second)}`,
+      run: () => 'unused',
+    });
+    expect(built.names).toEqual(['first="x", second=1', 'first="x", second=2', 'first="y", second=1', 'first="y", second=2']);
+  });
+
+  it('defaults the label to the JSON form of an object value', () => {
+    const built = buildTable({
+      name: 'json-label',
+      axes: { flag: { values: [{ mode: 'off' }, { mode: 'on' }], neutral: { mode: 'off' } } },
+      oracle: (row) => JSON.stringify(row.flag),
+      run: () => 'unused',
+    });
+    expect(built.names).toEqual(['flag={"mode":"off"}', 'flag={"mode":"on"}']);
+  });
+
+  it('falls back to String for a value JSON cannot write', () => {
+    const built = buildTable({
+      name: 'bigint-label',
+      axes: { v: { values: [0n, 1n], neutral: 0n } },
+      oracle: (row) => String(row.v),
+      run: () => 'unused',
+    });
+    expect(built.names).toEqual(['v=0', 'v=1']);
+  });
+
+  it('falls back to String when JSON.stringify answers undefined', () => {
+    const built = buildTable({
+      name: 'undefined-label',
+      axes: { v: { values: [undefined, 'x'], neutral: undefined } },
+      oracle: (row) => (row.v === undefined ? 'u' : String(row.v)),
+      run: () => 'unused',
+    });
+    expect(built.names).toEqual(['v=undefined', 'v="x"']);
   });
 });
 
-describe('missing tables are each red with their own kind, before run', () => {
-  it('exclude-without-reason: a blank reason', () => {
-    const run = vi.fn(() => 'x');
-    const error = buildError({
-      name: 'exclude-without-reason',
-      axes: { flag: { values: ['off', 'on'], neutral: 'off' } },
-      exclude: [{ when: () => false, reason: '   ' }],
-      oracle: flagOracle,
-      run,
-    });
-    expect(error.kind).toBe('exclude-without-reason');
-    expect(error.detail).toContain('no reason');
-    expect(run).not.toHaveBeenCalled();
-  });
+/** The spec for a named defect, on `count` axes. */
+function defectSpec(defect: string, count: number): TableSpec<unknown> {
+  const axes = twoValuedAxes(count);
+  const last = `a${count - 1}`;
+  switch (defect) {
+    case 'exclude-without-reason':
+      return { name: defect, axes, exclude: [{ when: () => false, reason: '  ' }], oracle: flagOracle, run: () => 'x' };
+    case 'alike-without-reason':
+      return {
+        name: defect,
+        axes: { ...axes, [last]: { ...axes[last], alike: [{ value: 'on', reason: '\t ' }] } },
+        oracle: flagOracle,
+        run: () => 'x',
+      };
+    case 'neutral-not-in-values':
+      return { name: defect, axes: { ...axes, [last]: { ...axes[last], neutral: 'nope' } }, oracle: flagOracle, run: () => 'x' };
+    case 'duplicate-row-name':
+      return {
+        name: defect,
+        axes: { ...axes, [last]: { ...axes[last], label: () => '' } },
+        oracle: (row) => Object.values(row).join(':'),
+        run: () => 'x',
+      };
+    case 'value-not-discriminated':
+      return { name: defect, axes, oracle: () => 'constant', run: () => 'x' };
+    case 'empty-table':
+      return {
+        name: defect,
+        axes,
+        exclude: [{ when: () => true, reason: 'everything is covered elsewhere' }],
+        oracle: flagOracle,
+        run: () => 'x',
+      };
+    default:
+      throw new Error(`no defect named ${defect}`);
+  }
+}
+
+describe('missing tables are each red with their own kind, before run, on 1/2/3 axes', () => {
+  const DEFECTS = [
+    'exclude-without-reason',
+    'alike-without-reason',
+    'neutral-not-in-values',
+    'duplicate-row-name',
+    'value-not-discriminated',
+    'empty-table',
+  ] as const;
+
+  it.each(DEFECTS.flatMap((defect) => [1, 2, 3].map((count) => ({ defect, count }))))(
+    '$defect ($count axes)',
+    ({ defect, count }) => {
+      const spec = defectSpec(defect, count);
+      const run = vi.fn(spec.run as () => string);
+      const error = buildError({ ...spec, run });
+      expect(error.kind).toBe(defect);
+      expect(error.detail.trim()).not.toBe('');
+      expect(run).not.toHaveBeenCalled();
+    }
+  );
 
   it('exclude-without-reason: a missing reason', () => {
     const error = buildError({
@@ -115,59 +216,22 @@ describe('missing tables are each red with their own kind, before run', () => {
       run: () => 'x',
     });
     expect(error.kind).toBe('exclude-without-reason');
+    expect(error.detail).toContain('no reason');
   });
 
-  it('alike-without-reason', () => {
-    const run = vi.fn(() => 'x');
-    const error = buildError({
-      name: 'alike-without-reason',
-      axes: { flag: { values: ['off', 'on'], neutral: 'off', alike: [{ value: 'on', reason: '' }] } },
-      oracle: flagOracle,
-      run,
-    });
-    expect(error.kind).toBe('alike-without-reason');
-    expect(error.detail).toContain('flag');
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('neutral-not-in-values (1-axis)', () => {
-    const run = vi.fn(() => 'x');
+  it('neutral-not-in-values: the detail names the value that is missing', () => {
     const error = buildError({
       name: 'neutral-not-in-values',
-      axes: { flag: { values: ['off', 'on'], neutral: 'unknown' } },
+      axes: { flag: { values: ['off', 'on'], neutral: 'nope' } },
       oracle: flagOracle,
-      run,
-    });
-    expect(error.kind).toBe('neutral-not-in-values');
-    expect(error.detail).toContain('flag');
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('neutral-not-in-values (3-axis)', () => {
-    const error = buildError({
-      name: 'neutral-not-in-values',
-      axes: { ...twoValuedAxes(2), a2: { values: ['off', 'on'], neutral: 'nope' } },
-      oracle: (row) => Object.values(row).join(':'),
       run: () => 'x',
     });
     expect(error.kind).toBe('neutral-not-in-values');
-    expect(error.detail).toContain('a2');
+    expect(error.detail).toContain('flag');
+    expect(error.detail).toContain('nope');
   });
 
-  it('duplicate-row-name: both values label the same', () => {
-    const run = vi.fn(() => 'x');
-    const error = buildError({
-      name: 'duplicate-row-name',
-      axes: { flag: { values: ['off', 'on'], neutral: 'off', label: () => 'same' } },
-      oracle: flagOracle,
-      run,
-    });
-    expect(error.kind).toBe('duplicate-row-name');
-    expect(error.detail).toContain('same');
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('duplicate-row-name: a collision only across a second axis (3-axis)', () => {
+  it('duplicate-row-name: the detail names the collided row (3 axes)', () => {
     const error = buildError({
       name: 'duplicate-row-name',
       axes: {
@@ -179,36 +243,13 @@ describe('missing tables are each red with their own kind, before run', () => {
       run: () => 'x',
     });
     expect(error.kind).toBe('duplicate-row-name');
+    expect(error.detail).toContain('a2=');
   });
 
-  it('value-not-discriminated: an inert axis', () => {
-    const run = vi.fn(() => 'x');
-    const error = buildError({
-      name: 'value-not-discriminated',
-      axes: {
-        flag: { values: ['off', 'on'], neutral: 'off' },
-        inert: { values: ['nav', 'bar'], neutral: 'nav' },
-      },
-      oracle: flagOracle,
-      run,
-    });
-    expect(error.kind).toBe('value-not-discriminated');
-    expect(error.detail).toContain('inert="bar"');
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('empty-table: every row excluded', () => {
-    const run = vi.fn(() => 'x');
-    const error = buildError({
-      name: 'empty-table',
-      axes: { flag: { values: ['off', 'on'], neutral: 'off' } },
-      exclude: [{ when: () => true, reason: 'everything is covered elsewhere' }],
-      oracle: flagOracle,
-      run,
-    });
+  it('empty-table: the detail counts every row', () => {
+    const error = buildError(defectSpec('empty-table', 2));
     expect(error.kind).toBe('empty-table');
-    expect(error.detail).toContain('2 rows');
-    expect(run).not.toHaveBeenCalled();
+    expect(error.detail).toContain('4 rows');
   });
 });
 
@@ -220,6 +261,14 @@ describe('vacuous observations are red with their own kind', () => {
     ]);
     expect(error.kind).toBe('vacuous-observation');
     expect(error.detail).toContain('same');
+  });
+
+  it.each([2, 3])('%i identical rows are all vacuous', (rows) => {
+    const observations = Array.from({ length: rows }, (_, index) => ({
+      row: { flag: index },
+      observation: { shown: 'same' },
+    }));
+    expect(buildErrorTableObservations(observations).kind).toBe('vacuous-observation');
   });
 
   it('a single row is never vacuous', () => {
@@ -237,7 +286,7 @@ describe('vacuous observations are red with their own kind', () => {
 });
 
 /** `checkObservations`, returning the error it must throw. */
-function buildErrorTableObservations(observations: { row: Record<string, unknown>; observation: unknown }[]): TableSpecError {
+function buildErrorTableObservations(observations: Observation[]): TableSpecError {
   try {
     checkObservations(observations);
   } catch (error) {
@@ -248,29 +297,112 @@ function buildErrorTableObservations(observations: { row: Record<string, unknown
 }
 
 describe('discrimination reads the oracle only (T3)', () => {
-  it('positive control: a value hidden by an outer Modal is flagged', () => {
-    // The #4424 shape: while the outer modal is open, nothing inside renders,
-    // so `viewer` makes no difference on the "outside" rows.
+  it('positive control: the #4424 FileViewer behind an outer Modal is flagged', () => {
+    // The #4424 shape: only `layer=outside` rows exist, and the outer modal
+    // hides the viewer, so `viewer=file` answers exactly like `viewer=none`.
     const error = buildError({
       name: 'file-viewer-behind-modal',
       axes: {
-        layer: { values: ['outside', 'inside'], neutral: 'outside' },
+        layer: { values: ['outside'], neutral: 'outside' },
         viewer: { values: ['none', 'file'], neutral: 'none', label: fixtureLabel },
       },
-      // `layer` is visible (inside renders), `viewer` is not: the viewer value
-      // changes nothing this oracle reads, on any row.
-      oracle: (row) => (row.layer === 'inside' ? 'inner' : 'outer modal'),
+      oracle: fixtureOracle,
       run: () => 'unused',
     });
     expect(error.kind).toBe('value-not-discriminated');
     expect(error.detail).toContain('viewer=file');
   });
 
+  it('both layers and no alike: the viewer discriminates inside, so the table is green', () => {
+    const built = buildTable({
+      name: 'file-viewer-both-layers',
+      axes: {
+        layer: { values: ['outside', 'inside'], neutral: 'outside', label: fixtureLabel },
+        viewer: { values: ['none', 'file'], neutral: 'none', label: fixtureLabel },
+      },
+      oracle: fixtureOracle,
+      run: () => 'unused',
+    });
+    expect(built.rows).toHaveLength(4);
+  });
+
+  it('judges each value on its own: b discriminates while c does not', () => {
+    const error = buildError({
+      name: 'partial-discrimination',
+      axes: { a: { values: ['a', 'b', 'c'], neutral: 'a' } },
+      oracle: (row) => (row.a === 'b' ? 'B' : 'A'),
+      run: () => 'unused',
+    });
+    expect(error.kind).toBe('value-not-discriminated');
+    expect(error.detail).toContain('a="c"');
+  });
+
+  it('alike names only the value it names: b is excused, c is still red', () => {
+    const error = buildError({
+      name: 'alike-one-value',
+      axes: {
+        a: {
+          values: ['a', 'b', 'c'],
+          neutral: 'a',
+          alike: [{ value: 'b', reason: 'declared identical on purpose' }],
+        },
+      },
+      oracle: (row) => (row.a === 'b' ? 'B' : 'A'),
+      run: () => 'unused',
+    });
+    expect(error.kind).toBe('value-not-discriminated');
+    expect(error.detail).toContain('a="c"');
+    expect(error.detail).not.toContain('a="b"');
+  });
+
+  it('object answers: a non-discriminating value is red (kills a === comparison)', () => {
+    const error = buildError({
+      name: 'object-answers',
+      axes: { layer: { values: ['outside', 'inside'], neutral: 'outside' } },
+      // A fresh object with the same shape every call: `===` against the
+      // neutral row's answer sees two different objects and calls this
+      // "different", so only a deep comparison catches it.
+      oracle: () => ({ shown: 'shown' }),
+      run: () => 'unused',
+    });
+    expect(error.kind).toBe('value-not-discriminated');
+    expect(error.detail).toContain('layer="inside"');
+  });
+
+  it('a value whose kept rows are none has no row to compare (no kept row)', () => {
+    const error = buildError({
+      name: 'no-kept-row',
+      axes: {
+        gate: { values: ['off', 'on'], neutral: 'off' },
+        other: { values: ['x', 'y'], neutral: 'x' },
+      },
+      // Every gate=on row is excluded, and `other` discriminates so that gate
+      // is the only defect.
+      exclude: [{ when: (row) => row.gate === 'on', reason: 'covered elsewhere' }],
+      oracle: (row) => `${String(row.gate)}:${String(row.other)}`,
+      run: () => 'unused',
+    });
+    expect(error.kind).toBe('value-not-discriminated');
+    expect(error.detail).toContain('gate="on" has no kept row');
+  });
+
+  it('a value whose neutral counterparts are all excluded has nothing to compare (no comparable row)', () => {
+    const error = buildError({
+      name: 'no-comparable-row',
+      axes: { gate: { values: ['off', 'on'], neutral: 'off' } },
+      exclude: [{ when: (row) => row.gate === 'off', reason: 'the neutral rows are covered elsewhere' }],
+      oracle: (row) => String(row.gate),
+      run: () => 'unused',
+    });
+    expect(error.kind).toBe('value-not-discriminated');
+    expect(error.detail).toContain('gate="on" has no comparable row');
+  });
+
   it('negative control: the same value declared alike with a reason passes', () => {
     const built = buildTable({
       name: 'file-viewer-alike',
       axes: {
-        layer: { values: ['outside', 'inside'], neutral: 'outside' },
+        layer: { values: ['outside'], neutral: 'outside' },
         viewer: {
           values: ['none', 'file'],
           neutral: 'none',
@@ -278,10 +410,10 @@ describe('discrimination reads the oracle only (T3)', () => {
           alike: [{ value: 'file', reason: 'the outer modal hides the viewer; #4424' }],
         },
       },
-      oracle: (row) => (row.layer === 'inside' ? 'inner' : 'outer modal'),
+      oracle: fixtureOracle,
       run: () => 'unused',
     });
-    expect(built.rows).toHaveLength(4);
+    expect(built.rows).toHaveLength(2);
   });
 
   it('calls the oracle, never the product, while checking discrimination', () => {
@@ -298,36 +430,126 @@ describe('discrimination reads the oracle only (T3)', () => {
   });
 });
 
+describe('assertRow and vacuityDecision are the mouth`s row and skip decisions', () => {
+  it('assertRow throws when run and oracle disagree, and passes them through when they agree', async () => {
+    await expect(assertRow(() => 'actual', () => 'expected', {})).rejects.toThrow();
+    await expect(assertRow(() => { return { shown: true }; }, () => { return { shown: true }; }, {})).resolves.toEqual({
+      shown: true,
+    });
+    await expect(assertRow(() => [1, 2], () => [1, 2], {})).resolves.toEqual([1, 2]);
+    // `toEqual` would call these equal; the mouth's deep strictness must not.
+    await expect(assertRow(() => ({ a: undefined }), () => ({}), {})).rejects.toThrow();
+    await expect(assertRow(() => [1, undefined], () => [1], {})).rejects.toThrow();
+  });
+
+  it('vacuityDecision skips a partial table and says how partial', () => {
+    const decision = vacuityDecision([{ row: {}, observation: 'same' }], 3);
+    expect(decision).toEqual({ skip: true, reason: expect.stringContaining('3 行中 1 行だけ観測') });
+  });
+
+  it('vacuityDecision throws vacuous-observation for a complete, all-equal table', () => {
+    expect(() =>
+      vacuityDecision(
+        [
+          { row: { a: 0 }, observation: 'same' },
+          { row: { a: 1 }, observation: 'same' },
+        ],
+        2
+      )
+    ).toThrow(TableSpecError);
+  });
+
+  it('vacuityDecision passes a complete table whose observations differ', () => {
+    expect(
+      vacuityDecision(
+        [
+          { row: { a: 0 }, observation: 'zero' },
+          { row: { a: 1 }, observation: 'one' },
+        ],
+        2
+      )
+    ).toEqual({ skip: false });
+  });
+});
+
 describe('pass-through: the mouth registers rows and a vacuity it', () => {
   const handle = defineTableTest({
     name: 'pass-through',
     axes: {
       layer: { values: ['outside', 'inside'], neutral: 'outside', label: fixtureLabel },
-      viewer: {
-        values: ['none', 'file'],
-        neutral: 'none',
-        label: fixtureLabel,
-        alike: [{ value: 'file', reason: 'only changes the answer inside the modal; #4424' }],
-      },
+      viewer: { values: ['none', 'file'], neutral: 'none', label: fixtureLabel },
     },
     exclude: [{ when: (row) => row.layer === 'outside' && row.viewer === 'file', reason: 'undisplayable pair' }],
     oracle: fixtureOracle,
     run: fixtureOracle,
   });
 
-  it('registered one it per kept row, plus the vacuity it', () => {
+  it('the handle holds rows = product - excluded, and itNames ends with the vacuity it', () => {
     expect(handle.total).toBe(4);
     expect(handle.excluded).toBe(1);
     expect(handle.rows).toHaveLength(3);
-    expect(handle.itNames).toEqual(handle.names);
-    expect(handle.vacuousItName).toContain(VACUOUS_OBSERVATION_IT_NAME);
+    expect(handle.itNames).toEqual([...handle.names, handle.vacuousItName]);
   });
+});
 
-  it('names every row from all axes', () => {
-    expect(handle.names).toEqual([
+describe('pass-through: the mouth registered exactly the rows and the vacuity it', () => {
+  it('collected task names are the rows, then the vacuity it', (ctx) => {
+    const titles = suiteTitles(ctx.task.file as unknown as TaskNode, 'pass-through');
+    expect(titles).not.toBeNull();
+    expect(titles).toEqual([
       'layer=outside, viewer=none',
       'layer=inside, viewer=none',
       'layer=inside, viewer=file',
+      'observed rows are not all deeply equal (layer x viewer)',
     ]);
+  });
+
+  it('the vacuity it is named so a reader sees what it asserts', () => {
+    expect(VACUOUS_OBSERVATION_IT_NAME).toContain('not all deeply equal');
+  });
+});
+
+/** A vitest task tree node, as much of it as these tests read. */
+interface TaskNode {
+  name: string;
+  type: string;
+  tasks?: TaskNode[];
+}
+
+/** Names of the tasks of the suite called `name` anywhere under `root`. */
+function suiteTitles(root: TaskNode, name: string): string[] | null {
+  if (root.type === 'suite' && root.name === name && root.tasks) return root.tasks.map((task) => task.name);
+  for (const child of root.tasks ?? []) {
+    const found = suiteTitles(child, name);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+describe('a deficient table throws during collection instead of registering', () => {
+  const collected: { kind?: string; runCalls?: number } = {};
+
+  {
+    const run = vi.fn(() => 'x');
+    try {
+      defineTableTest({
+        name: 'deficient-during-collection',
+        axes: { flag: { values: ['off', 'on'], neutral: 'off' } },
+        exclude: [{ when: () => true, reason: 'every row is covered elsewhere' }],
+        // Imported from `*.oracle` because this file is a G4 caller too, and a
+        // deficient table never reaches it anyway (it throws while building).
+        oracle: fixtureOracle,
+        run,
+      });
+    } catch (error) {
+      expect(error).toBeInstanceOf(TableSpecError);
+      collected.kind = (error as TableSpecError).kind;
+    }
+    collected.runCalls = run.mock.calls.length;
+  }
+
+  it('the defect is thrown with its kind and the product was never called', () => {
+    expect(collected.kind).toBe('empty-table');
+    expect(collected.runCalls).toBe(0);
   });
 });
