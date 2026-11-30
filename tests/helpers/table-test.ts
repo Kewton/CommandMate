@@ -108,6 +108,31 @@ export interface BuiltTable {
   excluded: number;
 }
 
+/** The context a registered body is handed: only `skip` is read. */
+export interface TableTestContext {
+  skip: (note?: string) => void;
+}
+
+/**
+ * Where the mouth registers. The default is vitest's own `describe` / `it`; a
+ * test of the mouth passes a substitute that records the bodies and runs them
+ * inside a real `it`. Only these two calls are made, so the globals are never
+ * touched (T4).
+ */
+export interface TableRegister {
+  describe: (name: string, body: () => void) => void;
+  it: (name: string, body: (ctx: TableTestContext) => unknown) => void;
+}
+
+const VITEST_REGISTER: TableRegister = {
+  describe: (name, body) => {
+    describe(name, body);
+  },
+  it: (name, body) => {
+    it(name, (ctx) => body(ctx) as void | Promise<void>);
+  },
+};
+
 export interface TableHandle extends BuiltTable {
   /** Every `it` the mouth registered: the rows, then the vacuity check. */
   itNames: string[];
@@ -319,24 +344,25 @@ export function vacuityDecision(
  * one `it` that asserts the observations are not all equal. The table is built
  * here, before any `it` is registered, so a deficient table throws during
  * collection and `run` is never reached — and so the returned handle is
- * populated for a caller that inspects it.
+ * populated for a caller that inspects it. `register` defaults to vitest; it is
+ * the only thing a substitute changes.
  */
-export function defineTableTest<O>(spec: TableSpec<O>): TableHandle {
+export function defineTableTest<O>(spec: TableSpec<O>, register: TableRegister = VITEST_REGISTER): TableHandle {
   const observations: Observation[] = [];
   const vacuousItName = `${VACUOUS_OBSERVATION_IT_NAME} (${Object.keys(spec.axes).join(' x ')})`;
   const built = buildTable(spec);
   const itNames = [...built.names, vacuousItName];
 
-  describe(spec.name, () => {
+  register.describe(spec.name, () => {
     for (const [index, name] of built.names.entries()) {
       const row = built.rows[index];
-      it(name, async () => {
+      register.it(name, async () => {
         const actual = await assertRow(spec.run, spec.oracle, row);
         observations.push({ row, observation: actual });
       });
     }
 
-    it(vacuousItName, (ctx) => {
+    register.it(vacuousItName, (ctx) => {
       const decision = vacuityDecision(observations, built.rows.length);
       if (decision.skip) ctx.skip(decision.reason);
     });

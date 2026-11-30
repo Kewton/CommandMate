@@ -221,7 +221,7 @@ function edgeTarget(specifier: string, fromFile: string, resolver: (s: string, f
       namesSource: true,
     };
   }
-  if (specifier.startsWith('src/')) {
+  if (specifier === 'src' || specifier.startsWith('src/')) {
     return { named: specifier, resolved: resolver(specifier, fromFile), namesSource: true };
   }
   if (specifier.startsWith('.')) {
@@ -229,7 +229,8 @@ function edgeTarget(specifier: string, fromFile: string, resolver: (s: string, f
     return {
       named: repoRelative(absolute),
       resolved: resolver(specifier, fromFile),
-      namesSource: isUnder(SRC_DIR, absolute),
+      // `src` itself names its index as much as `src/x` names x.
+      namesSource: absolute === SRC_DIR || isUnder(SRC_DIR, absolute),
     };
   }
   if (specifier.startsWith('@tests/')) {
@@ -281,28 +282,28 @@ export function oracleImportViolations(
   return violations;
 }
 
-/** Every `tests/**\/*.oracle.ts` git tracks, absolute and sorted. */
-export function trackedOracleFiles(): string[] {
+/** Every `tests/**\/*.oracle.ts` git tracks under `root`, absolute and sorted. */
+export function trackedOracleFiles(root: string = REPO_ROOT): string[] {
   return execFileSync('git', ['ls-files', '-z', '--', ':(glob)tests/**/*.oracle.ts'], {
-    cwd: REPO_ROOT,
+    cwd: root,
     encoding: 'utf-8',
   })
     .split('\0')
     .filter(Boolean)
-    .map((rel) => join(REPO_ROOT, rel))
+    .map((rel) => join(root, rel))
     .sort();
 }
 
-/** Every `tests/**\/*.{ts,tsx}` git tracks, absolute and sorted. */
-export function trackedTestFiles(): string[] {
+/** Every `tests/**\/*.{ts,tsx}` git tracks under `root`, absolute and sorted. */
+export function trackedTestFiles(root: string = REPO_ROOT): string[] {
   return execFileSync(
     'git',
     ['ls-files', '-z', '--', ':(glob)tests/**/*.ts', ':(glob)tests/**/*.tsx'],
-    { cwd: REPO_ROOT, encoding: 'utf-8' }
+    { cwd: root, encoding: 'utf-8' }
   )
     .split('\0')
     .filter(Boolean)
-    .map((rel) => join(REPO_ROOT, rel))
+    .map((rel) => join(root, rel))
     .sort();
 }
 
@@ -370,23 +371,23 @@ function resolvesToMouth(specifier: string, fromFile: string, resolver: (s: stri
 }
 
 /**
- * Local names `file` gave to the mouth's `defineTableTest` — an alias included
- * (`import { defineTableTest as dtt }`). A namespace import is not a caller
- * here: the brief's shape is the named import, and G4 reads `defineTableTest`.
+ * How `file` can name the mouth's `defineTableTest`: the local names of a named
+ * import (an alias included, `import { defineTableTest as dtt }`), and the
+ * namespaces of `import * as tt` (called as `tt.defineTableTest`).
  */
 export function mouthCalleeNames(
   file: string,
   source: string,
   resolver: (s: string, f: string) => string | null = resolveEdge
-): Set<string> {
+): { names: Set<string>; namespaces: Set<string> } {
   const names = new Set<string>();
+  const namespaces = new Set<string>();
   for (const binding of valueBindings(file, source)) {
-    if (binding.namespace) continue;
-    if (binding.imported !== 'defineTableTest') continue;
     if (!resolvesToMouth(binding.specifier, file, resolver)) continue;
-    names.add(binding.local);
+    if (binding.namespace) namespaces.add(binding.local);
+    else if (binding.imported === 'defineTableTest') names.add(binding.local);
   }
-  return names;
+  return { names, namespaces };
 }
 
 /** One `defineTableTest` call, and the expression it wrote for `oracle`. */
@@ -396,6 +397,24 @@ export interface TableTestCaller {
   oracle: string | null;
   /** The name (or `ns.name`) the property wrote, when it wrote one. */
   oracleName: string | null;
+  /**
+   * Why the spec itself cannot be judged, or `null`: it is not an object
+   * literal, or a spread in it may carry `oracle` (after the property, or with
+   * no property at all).
+   */
+  specDefect: string | null;
+}
+
+/** Is `call` a call of the mouth, by a named import or through a namespace? */
+function callsMouth(call: ts.CallExpression, callees: { names: Set<string>; namespaces: Set<string> }): boolean {
+  const callee = call.expression;
+  if (ts.isIdentifier(callee)) return callees.names.has(callee.text);
+  return (
+    ts.isPropertyAccessExpression(callee) &&
+    ts.isIdentifier(callee.expression) &&
+    callees.namespaces.has(callee.expression.text) &&
+    callee.name.text === 'defineTableTest'
+  );
 }
 
 /** Every `defineTableTest(…)` call in `file` (aliases included), one entry each. */
@@ -408,36 +427,52 @@ export function tableTestCallers(
   const callees = mouthCalleeNames(file, source, resolver);
   const callers: TableTestCaller[] = [];
   const visit = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      callees.has(node.expression.text) &&
-      node.arguments.length > 0 &&
-      ts.isObjectLiteralExpression(node.arguments[0])
-    ) {
-      const spec = node.arguments[0];
-      let oracle: string | null = null;
-      let oracleName: string | null = null;
-      for (const property of spec.properties) {
-        // `{ oracle }` — a shorthand writes the identifier as both key and value.
-        if (ts.isShorthandPropertyAssignment(property) && property.name.text === 'oracle') {
-          oracle = property.getText(sf);
-          oracleName = property.name.text;
-          break;
+    if (ts.isCallExpression(node) && callsMouth(node, callees)) {
+      const [spec] = node.arguments;
+      if (spec === undefined || !ts.isObjectLiteralExpression(spec)) {
+        callers.push({ file: repoRelative(file), oracle: null, oracleName: null, specDefect: 'spec is not an object literal' });
+      } else {
+        let oracle: string | null = null;
+        let oracleName: string | null = null;
+        let oracleAt = -1;
+        let lastSpreadAt = -1;
+        spec.properties.forEach((property, index) => {
+          if (ts.isSpreadAssignment(property)) {
+            lastSpreadAt = index;
+            return;
+          }
+          // `{ oracle }` — a shorthand writes the identifier as both key and value.
+          if (ts.isShorthandPropertyAssignment(property) && property.name.text === 'oracle') {
+            oracle = property.getText(sf);
+            oracleName = property.name.text;
+            oracleAt = index;
+            return;
+          }
+          if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name)) return;
+          if (property.name.text !== 'oracle') return;
+          oracle = property.initializer.getText(sf);
+          oracleName = null;
+          oracleAt = index;
+          if (ts.isIdentifier(property.initializer)) oracleName = property.initializer.text;
+          else if (
+            ts.isPropertyAccessExpression(property.initializer) &&
+            ts.isIdentifier(property.initializer.expression)
+          ) {
+            oracleName = `${property.initializer.expression.text}.${property.initializer.name.text}`;
+          }
+        });
+        // A spread after the (last) `oracle` property, or with none, may carry it.
+        if (lastSpreadAt > oracleAt) {
+          callers.push({
+            file: repoRelative(file),
+            oracle: null,
+            oracleName: null,
+            specDefect: 'spec has a spread that may carry oracle',
+          });
+        } else {
+          callers.push({ file: repoRelative(file), oracle, oracleName, specDefect: null });
         }
-        if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name)) continue;
-        if (property.name.text !== 'oracle') continue;
-        oracle = property.initializer.getText(sf);
-        if (ts.isIdentifier(property.initializer)) oracleName = property.initializer.text;
-        else if (
-          ts.isPropertyAccessExpression(property.initializer) &&
-          ts.isIdentifier(property.initializer.expression)
-        ) {
-          oracleName = `${property.initializer.expression.text}.${property.initializer.name.text}`;
-        }
-        break;
       }
-      callers.push({ file: repoRelative(file), oracle, oracleName });
     }
     ts.forEachChild(node, visit);
   };
@@ -469,6 +504,10 @@ export function oracleFieldViolations(
     const byLocal = new Map(bindings.map((binding) => [binding.local, binding]));
     for (const caller of tableTestCallers(file, source, resolver)) {
       const oracle = caller.oracle;
+      if (caller.specDefect !== null) {
+        violations.push({ file: caller.file, oracle, reason: caller.specDefect });
+        continue;
+      }
       if (oracle === null) {
         violations.push({ file: caller.file, oracle, reason: 'no oracle field' });
         continue;
@@ -682,6 +721,14 @@ describe('G4 detector control — the oracle must come from *.oracle', () => {
       violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
     },
     {
+      // Read as plain TS, a call inside a JSX child is not even a call: only a
+      // .tsx parse finds it (kills "parse every caller as TS").
+      title: 'a .tsx caller inside a JSX child is red (only a TSX parse finds the call)',
+      file: join(TESTS_DIR, 'unit', 'helpers', 'sample.test.tsx'),
+      source: `${IMPORT_MOUTH}const view = <section>{defineTableTest({ oracle: (row) => row })}</section>;`,
+      violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
+    },
+    {
       title: 'an inline function is red',
       source: `${IMPORT_MOUTH}defineTableTest({ oracle: (row) => row });`,
       violation: { oracle: '(row) => row', reason: 'oracle is not a name' },
@@ -771,9 +818,14 @@ describe('the oracle pathspec reaches tests/ itself and below, and nothing else'
     for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
     execFileSync('git', ['init', '-q'], { cwd: dir, env });
     execFileSync('git', ['add', '-A'], { cwd: dir, env });
-    expect(trackedOracleFiles(dir).map((file) => relative(dir, file).split(sep).join('/'))).toEqual([
+    const rel = (file: string): string => relative(dir, file).split(sep).join('/');
+    expect(trackedOracleFiles(dir).map(rel)).toEqual(['tests/top.oracle.ts', 'tests/unit/deep/nested.oracle.ts']);
+    // G4's caller scan reads .tsx too, and nothing outside tests/.
+    expect(trackedTestFiles(dir).map(rel)).toEqual([
       'tests/top.oracle.ts',
       'tests/unit/deep/nested.oracle.ts',
+      'tests/unit/not-an-oracle.ts',
+      'tests/unit/view.oracle.tsx',
     ]);
   });
 });
