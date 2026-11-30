@@ -18,7 +18,8 @@
  * every R3 cell is a real row, `TODO_R3` is empty). R4's non-2xx and transport cells are real rows
  * since #4638 unit #4 (red until `sendText` reads them by the canon; `TODO_R4` is empty); a test checks
  * the todo list is exactly today's disagreements. R6 is a todo (its unit is undecided, k1 Q2).
- * #4638's own row (the terminal pane, k1 step 5, S15) is a todo too.
+ * #4638's own row (the terminal pane, k1 step 5) is a real row since S15: the R2 rows read unknown are the
+ * pane table's (`TerminalSplitPaneContent-send-unknown-4638.test.tsx`, every row and Enter's representatives).
  *
  * Red before the fix (k1 §9 Y5, 8fbe42f45): the R5 cells — `sendAnswerOutcome` read a 2xx as sent
  * whatever its shape, and a 4xx with JSON but no `sendOutcome` as not_sent. Since #4638's second
@@ -28,12 +29,10 @@
  * @vitest-environment node
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  classifySendAnswer,
-  type SendAnswerRow,
-  type SendFact,
-} from '@/lib/send-outcome/classify-send-answer';
+import { type SendAnswerRow, type SendFact } from '@/lib/send-outcome/classify-send-answer';
 import { isSendOutcomeUnknown } from '@/hooks/usePendingMessages';
 import { worktreeApi } from '@/lib/api-client';
 import { handoffApi } from '@/lib/handoff/screen-client';
@@ -41,47 +40,20 @@ import { interpretSendResponse, sendNewTask, type NewTaskSendResult } from '@/li
 import { classifySendAnswer as copyClassify, sendNotice } from '../../../../scripts/flow/relay-io.mjs';
 import {
   JSON_TYPE,
-  K1_EXTRA_ROWS,
   Q1_ROWS,
   TRANSPORT_ROWS,
   WIRE_ROWS,
   toWireResponse,
   type TransportRow,
-  type Wire,
 } from './send-answer-rows';
 import { SEND_POST_SITES, readersOfSites, type AllowedSendPostSite, type SendReaderId } from './send-post-sites-k1';
+import { D_ROWS, EXTRA_ROWS, ROWS, canon, expected, type Row } from './send-answer-table-k1';
 
 // ---------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------
 
-/** One row: an answer off the wire, or a request that threw. */
-type Row =
-  | { key: string; kind: 'response'; answer: Wire }
-  | { key: string; kind: 'error'; transport: TransportRow };
-
-/** §2.2 rows neither shared table has (in `send-answer-rows.ts`, shared with relay-io's copy table, #4638). */
-const EXTRA_ROWS = K1_EXTRA_ROWS;
-
-const ROWS: Row[] = [
-  ...WIRE_ROWS.map((w): Row => ({
-    key: `wire ${w.row} ${w.name}`,
-    kind: 'response',
-    answer: { status: w.status, contentType: w.contentType, body: w.body, redirectedToLogin: w.redirectedToLogin },
-  })),
-  ...Q1_ROWS.map((q): Row => ({ key: `2xx ${q.name}`, kind: 'response', answer: q.answer })),
-  ...EXTRA_ROWS.map((e): Row => ({ key: `extra ${e.name}`, kind: 'response', answer: e.answer })),
-  ...TRANSPORT_ROWS.map((t): Row => ({ key: `transport ${t.row} ${t.name}`, kind: 'error', transport: t })),
-];
-
-function canon(row: Row): { fact: SendFact; row: SendAnswerRow } {
-  const classified = row.kind === 'error'
-    ? classifySendAnswer({ kind: 'error', error: row.transport.cliError })
-    : classifySendAnswer({
-      kind: 'response', status: row.answer.status, contentType: row.answer.contentType, bodyText: row.answer.body,
-    });
-  return { fact: classified.fact, row: classified.row };
-}
+// The rows (`ROWS`, `EXTRA_ROWS`) and `canon` are in `send-answer-table-k1.ts` (shared with #4638 S15's pane table).
 
 // ---------------------------------------------------------------------------
 // Readers (columns)
@@ -227,57 +199,7 @@ const COLUMNS: SendReaderId[] = readersOfSites();
 // The expected fact per cell: the canon's, or a named D row
 // ---------------------------------------------------------------------------
 
-/** An intended difference, by row key and the readers it applies to. */
-interface DRow {
-  id: string;
-  readers: readonly SendReaderId[];
-  fact: SendFact;
-  why: string;
-}
-
-const SCREEN_LIKE: readonly SendReaderId[] = ['R2', 'R3', 'R4'];
-
-const D_ROWS: Record<string, DRow> = {
-  'extra N5 409 PROMPT_WAITING without sendOutcome': {
-    id: 'D1', readers: SCREEN_LIKE, fact: 'unknown',
-    why: "the screen talks to its own origin's server, which puts sendOutcome on these (N1); C10 reads a 4xx without it as unknown",
-  },
-  'extra N5 503 ROSTER_CHANGED without sendOutcome': {
-    id: 'D1', readers: SCREEN_LIKE, fact: 'unknown',
-    why: 'as above; a 5xx without sendOutcome is unknown on the screen (C10)',
-  },
-  'extra U2 403 AUTH_REQUIRED (code on the wrong status)': {
-    id: 'D5', readers: SCREEN_LIKE, fact: 'not_sent',
-    why: 'the screen reads the middleware code alone; the middleware never answers this pair',
-  },
-  "2xx S3 ask only, sendState 'sent'": {
-    id: 'D6', readers: SCREEN_LIKE, fact: 'unknown',
-    why: 'the screen resolves on a ChatMessage only (human decision a, #4603); the screen never sends an ask',
-  },
-  "2xx S3 ask only, sendState 'not_sent'": {
-    id: 'D6', readers: SCREEN_LIKE, fact: 'unknown',
-    why: 'as above; unknown is the safer side of not_sent',
-  },
-  // #4638 review b P2-1 (disposition 2): U1 by the ask alone. The screen reads the sendOutcome, as it always does.
-  "extra U1 409 sendOutcome not_sent, ask.sendState 'sent'": {
-    id: 'D6', readers: SCREEN_LIKE, fact: 'not_sent',
-    why: 'the screen never sends an ask, so its answers never carry one: it reads the sendOutcome alone (the server answers an ask only to a request with an askId)',
-  },
-  "extra U1 409 sendOutcome not_sent, ask.sendState 'send_unknown'": {
-    id: 'D6', readers: SCREEN_LIKE, fact: 'not_sent',
-    why: 'as above',
-  },
-  "extra N8 409 ask.sendState 'not_sent' without sendOutcome": {
-    id: 'D6', readers: SCREEN_LIKE, fact: 'unknown',
-    why: 'the screen never sends an ask, so its answers never carry one (the parity table leaves N8 out for this)',
-  },
-};
-
-function expected(row: Row, reader: SendReaderId): { fact: SendFact; row?: SendAnswerRow; d?: DRow } {
-  const d = D_ROWS[row.key];
-  if (d && d.readers.includes(reader)) return { fact: d.fact, d };
-  return canon(row);
-}
+// The D rows and `expected` are in `send-answer-table-k1.ts` (shared with #4638 S15's pane table).
 
 // ---------------------------------------------------------------------------
 // Cells left for later units (todo), by reader → row keys
@@ -402,8 +324,22 @@ describe('[#4638 K1] R6, the timer (no /send POST: it reads the send service’s
 });
 
 describe('[#4638] the terminal pane: after an unknown answer, the same text is not sent again unasked', () => {
-  it.todo(
+  it(
     'PC [terminal] pane × optimistic send × unknown answer (2xx D2–D6, 500 sendOutcome unknown) × Enter with the same text '
-    + '→ 0 POST before a confirmation (today 1, no confirmation) — k1 §4-5 step 5 (sendMark on the draft value, after #4604), S15',
+    + '→ 0 POST before a confirmation — k1 §4-5 step 5 (sendMark on the draft value, after #4604)',
+    async () => {
+      // The pane layer's unknown branch takes what R2 reads: every row whose R2 fact is unknown reads so.
+      const unknownRows = ROWS.filter((row) => expected(row, 'R2').fact === 'unknown');
+      expect(unknownRows.length).toBeGreaterThan(0);
+      for (const row of unknownRows) expect((await readR2(row)).fact, row.key).toBe('unknown');
+      // The pane table drives every K1 row through the real pane (T1) and Enter's representatives —
+      // U1 500, D4 201 {}, U3 dropped — to a seen question, 0 POST, ［送り直す］ exactly +1 (T2).
+      const pane = readFileSync(join(process.cwd(), 'tests/unit/components/worktree/TerminalSplitPaneContent-send-unknown-4638.test.tsx'), 'utf8');
+      expect(pane).toMatch(/it\.each\(ROWS\.map\(/);
+      for (const named of ["['U1 500 sendOutcome:unknown', u1]", "['D4 201 {}', d4]", "['U3 the connection dropped', dropped]", "('E1 Enter (%s)'"]) {
+        expect(pane, named).toContain(named);
+      }
+      expect(pane).toMatch(/async function expectAskedThenOneMore\(/);
+    },
   );
 });
