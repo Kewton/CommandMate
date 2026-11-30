@@ -34,7 +34,7 @@
 import React from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render, screen } from '@testing-library/react';
-import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
+import { buildTable, defineTableTest, type AxisSpec, type ExcludeSpec, type TableRow } from '@tests/helpers/table-test';
 import { installRadixJsdomPolyfills } from '@tests/helpers/radix-jsdom';
 import type { AgentInstance } from '@/lib/cli-tools/types';
 import type { Worktree } from '@/types/models';
@@ -439,10 +439,8 @@ async function runTile(row: WriterRow): Promise<TokenObservation> {
 // The table: writer × event × observed
 // ---------------------------------------------------------------------------
 
-defineTableTest<TokenObservation>({
-  name: 'AutoYesToggle (#4680 P2-2/P2-3): each writer replaces exactly the instances its read touched',
-  axes: {
-    writer: {
+const AXES: Record<'writer' | 'event' | 'observed', AxisSpec> = {
+  writer: {
       values: ['Z1', 'Z2', 'Z3'] as const,
       neutral: 'Z1',
       // E1: the invariant holds for every writer (the rule never names one). Z2
@@ -474,8 +472,9 @@ defineTableTest<TokenObservation>({
       ],
     },
     observed: { values: ['shown', 'other'] as const, neutral: 'shown' },
-  },
-  exclude: [
+};
+
+const EXCLUDE: readonly ExcludeSpec[] = [
     {
       when: (r) => (r.writer === 'Z1' || r.writer === 'Z2') && r.event === 'row-copy',
       reason: 'Z1・Z2 は一覧の行を持たない',
@@ -489,7 +488,12 @@ defineTableTest<TokenObservation>({
       when: (r) => r.event === 'read-other',
       reason: '一式の読みを伴わずに別の instance の entry だけを替える道は、保留の GET でしか作れず不安定',
     },
-  ],
+];
+
+defineTableTest<TokenObservation>({
+  name: 'AutoYesToggle (#4680 P2-2/P2-3): each writer replaces exactly the instances its read touched',
+  axes: AXES,
+  exclude: EXCLUDE,
   oracle: tokenWritersOracle,
   run: (row: TableRow) => {
     const r = row as unknown as WriterRow;
@@ -515,10 +519,39 @@ describe('AutoYesToggle (#4680 P2-2/P2-3): the harness is not blind', () => {
     expect(copy.moved).toBe(false);
   });
 
-  it('the exclusion set is the product minus what the writers cannot do', () => {
-    // 3 writers × 5 events × 2 observed = 30; Z1/Z2 × row-copy (2 × 2 = 4),
-    // Z3 × read-shown/read-other (1 × 2 × 2 = 4) are excluded: 30 − 8 = 22.
-    const all = 3 * 5 * 2;
-    expect(all - 8).toBe(22);
+  it('the built table keeps 18 rows, and its 12 exclusions fall into the three reasons', () => {
+    // The table B spec's OWN axes and exclusions (the same constants the mouth is
+    // given): 3 writers × 5 events × 2 observed = 30 rows, 30 − 12 = 18 kept.
+    // This builds the table instead of repeating its arithmetic.
+    const built = buildTable<TokenObservation>({
+      name: 'count',
+      axes: AXES,
+      exclude: EXCLUDE,
+      oracle: tokenWritersOracle,
+      run: (row) => tokenWritersOracle(row),
+    });
+    expect(built.total).toBe(30);
+    expect(built.rows).toHaveLength(18);
+    expect(built.names).toHaveLength(18);
+    expect(built.excluded).toBe(12);
+
+    // Every excluded row is dropped by the FIRST reason that covers it: Z1/Z2 ×
+    // row-copy (2 × 2 = 4), Z3 × read-shown/read-other (1 × 2 × 2 = 4, so Z3's
+    // read-other counts here) and Z1/Z2 × read-other (2 × 2 = 4).
+    const product: TableRow[] = [];
+    for (const writer of AXES.writer.values)
+      for (const event of AXES.event.values)
+        for (const observed of AXES.observed.values) product.push({ writer, event, observed });
+    const byReason = new Map<string, TableRow[]>();
+    for (const row of product) {
+      const hit = EXCLUDE.find((exclusion) => exclusion.when(row));
+      if (hit === undefined) continue;
+      byReason.set(hit.reason, [...(byReason.get(hit.reason) ?? []), row]);
+    }
+    expect(byReason.size).toBe(3);
+    expect([...byReason.values()].map((rows) => rows.length)).toEqual([4, 4, 4]);
+    expect(byReason.get('Z1・Z2 は一覧の行を持たない')).toHaveLength(4);
+    expect(byReason.get('タイルの印は一覧の読みだけで動く（useSessionTileAutoYes の注）。1 件の読みの口は印に届かない')).toHaveLength(4);
+    expect(byReason.get('一式の読みを伴わずに別の instance の entry だけを替える道は、保留の GET でしか作れず不安定')).toHaveLength(4);
   });
 });
