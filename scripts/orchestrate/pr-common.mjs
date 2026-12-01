@@ -18,6 +18,7 @@ import { itemOf, latestByStage, precheckFor, unmetStage, verifiedAt } from './ru
 import { IGNORED_DIRTY, dirtyPaths } from './dirty-tree.mjs';
 import { itemProblem, workItemName } from './execution-key.mjs';
 import { FOLLOWS_HEAD, verifyEnvState } from './env-manifest.mjs';
+import { readSidecar, sidecarHash } from './table-contract.mjs';
 
 export { IGNORED_DIRTY, dirtyPaths };
 
@@ -360,6 +361,42 @@ export function workHeadOf(run, worktree, head, context) {
   return heads[heads.length - 1] ?? head;
 }
 
+/** The `table:` value of a precheck record's options token (precheck.mjs), or null without one. */
+function recordedTableHash(record) {
+  const token = String(record?.note ?? '').split(/\s+/).find((part) => part.startsWith('opts='));
+  const pair = token?.slice('opts='.length).split(',').find((part) => part.startsWith('table:'));
+  return pair ? pair.slice('table:'.length) : null;
+}
+
+/** The hash of `worktree`'s sidecar of `issue` now: null without one, 'unreadable' for one that is not JSON. */
+function currentTableHash(worktree, issue) {
+  try {
+    const sidecar = readSidecar(worktree, issue);
+    return sidecar === null ? null : sidecarHash(sidecar);
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/**
+ * Whether a precheck record was taken with another table contract than `worktree`'s sidecar of
+ * `issue` now (#4664 I9): the `table:` of its options token against the sidecar's hash, either
+ * absent counting as none. File system only, never git. An unreadable sidecar is stale (fail-closed).
+ */
+export function tableStale(record, worktree, issue) {
+  return recordedTableHash(record) !== currentTableHash(worktree, issue);
+}
+
+/** The reason of `worktree`'s waiver (`risk: { none }` in the sidecar of `issue`), on one line; null without one. */
+export function tableWaiver(worktree, issue) {
+  try {
+    const reason = readSidecar(worktree, issue)?.risk?.none;
+    return typeof reason === 'string' && reason.trim() !== '' ? reason.replace(/\s+/g, ' ').trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * What the run record lacks at `{ head, workHead }`: REQUIRED_RECORDS judged by
  * run-log.mjs `unmetStage`, so a publish stops exactly where `status` says the
@@ -378,6 +415,9 @@ export function workHeadOf(run, worktree, head, context) {
  * manifest is `same` now, or it is a record from before H-8) — that precheck
  * checked the code with them. A record without `env=` (taken before H-8) is
  * used as before and `env.warn` says so.
+ *
+ * With `env`, a passed precheck taken with another table contract than the worktree's sidecar now
+ * (#4664, tableStale) is a missing precheck too.
  *
  * With `env.defer` (merge-pr.mjs, #3883 N10), a verify of an earlier HEAD that
  * differs from now only in those inputs, with no such precheck yet, is handed
@@ -402,6 +442,11 @@ export function missingRecords(records, issue, heads, item, env) {
   return REQUIRED_RECORDS.map(({ stage, why }) => {
     const reason = unmetStage(stage, stages[stage], heads);
     if (reason) return `${reason} (${why})`;
+    if (stage === 'precheck' && where && tableStale(stages.precheck, env.worktree, issue)) {
+      const was = recordedTableHash(stages.precheck) ?? 'none';
+      const now = currentTableHash(env.worktree, issue) ?? 'none';
+      return `precheck: the table contract changed since ${was} (now ${now}); precheck again (${why})`;
+    }
     if (!ENV_BOUND_STAGES.includes(stage) || !where) return null;
     const record = stages[stage];
     const coveredByPrecheck = stage === 'verify' && record.head !== heads.head && precheckNow;

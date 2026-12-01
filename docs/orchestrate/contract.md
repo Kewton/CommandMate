@@ -354,4 +354,6 @@ table:
 - 5 領域の正は `scripts/orchestrate/table-contract.mjs` の `RISK_AREAS`（名前。team.md と一致を試験で縛る）と `AREA_PATHS`（パス。広く取る）。中身の印（`send-keys`・`sendKeys(`・DB の書き込みの `.prepare(`・`db.exec(`・`acquire…Lock`）を持つファイルは、`AREA_PATHS` に当たるか、理由つきの `AREA_EXCLUSIONS` に載る（`tests/unit/guards/area-paths-markers-4664.test.ts`）
 - `--worktree` を付けた生成は（`--stdout`・`--out` でも）、その木の `.commandmate/tasks/table-<issue>.json`（sidecar。git は無視する）を書き直すか、何も無ければ消す。`--worktree` の無い生成は sidecar に触れず、stderr で言う。scope が 5 領域に当たるのに `risk` が無い設定も stderr に出す（止めない。判定は変えたファイルで行う）。これらの行の頭は `contract: table: #<N>:` で、`contract: note:` ではない（`note:` の出た item を直列・波に 2 本までにする規則（plan-check.md 1-4）は試験の広がりのため。表の行は試験を広げない）
 - `table.test`・`table.oracle` に `..` の区間は書けない（`tests/**` の scope の内側でも理由つきで止まる）
-- 照合は `table-contract.mjs` の `judgeTable` 1 つ。枝の根に印のファイル `scripts/orchestrate/table-gate.json` がある枝だけを裁く。precheck への配線と印は #4664 PR-2b で入る。それまで判定は 1 つも変わらない
+- 照合は `table-contract.mjs` の `judgeTable` 1 つ。precheck の段 `table`（ci-merge.md 6-1-1）が、枝の根（`<base>..HEAD` の first-parent の最初の merge でないコミットの親）に印のファイル `scripts/orchestrate/table-gate.json` がある枝だけを裁く（#4664 PR-2b。それより前に始めた枝は refresh しても今どおり）。5 領域を変えて表の契約も `risk.none` も無ければ落ちる。根を git が読めない（shallow など）・枝に merge でないコミットが無い・sidecar の形が違う・照合が投げた、はどれも落ちる（通さない）
+- 書き手の名前は語として出る必要がある（`dbx` は `db` の名前にならない）。test が oracle を `import type` やコメントの中だけで名指すのは import に数えない
+- `--worktree` つきの生成は、sidecar を契約の出力の前に書く。書けない（`--worktree` が無い・`.commandmate/tasks` を作れない）ときは何も出さずに exit 1

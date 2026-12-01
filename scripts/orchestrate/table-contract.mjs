@@ -15,10 +15,10 @@
  * - `judgeTable`: the one judge. `requireReason`: the one reason check (routes, `risk.none`,
  *   `table-change:`).
  *
- * Nothing calls `judgeTable` in PR-2a: precheck is wired in PR-2b, which also adds the marker
- * `TABLE_GATE_MARKER`. A branch whose root has no marker is never judged (I4), so merging 2a
- * changes no verdict. The judge runs nothing itself — git, the working tree and the import graph
- * come in through its input (I6); this module spawns no process and does not import contract.mjs.
+ * precheck.mjs calls `judgeTable` (`judgeTableAt`, PR-2b), which also added the marker
+ * `TABLE_GATE_MARKER`. A branch whose root has no marker is never judged (I4). The judge runs
+ * nothing itself — git, the working tree and the import graph come in through its input (I6);
+ * this module spawns no process and does not import contract.mjs.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -221,14 +221,130 @@ export function importClosure(start, importsOf) {
 }
 
 const lines = (text) => text.split('\n').map((line) => line.trim()).filter(Boolean);
+const AREA_IDS = Object.keys(RISK_AREAS);
+const SIDECAR_TEST = /^tests\/[^\s]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const SIDECAR_ORACLE = /^tests\/[^\s]+\.oracle\.tsx?$/;
+/** The longest writers.grep contract.mjs accepts. */
+const MAX_GREP_LENGTH = 200;
+const isMapping = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const climbs = (file) => file.split('/').includes('..');
+
+/**
+ * Whether a regular expression has a repeated group whose body repeats or alternates (`(a+)+`,
+ * `([a-z]*)*`, `(a|aa)+`): the shapes that backtrack exponentially on a near miss. Read from the
+ * source text; a character class and an escape are skipped. Errs on the refusing side.
+ */
+export function backtracksBadly(source) {
+  /** @type {Array<{ risky: boolean }>} */
+  const stack = [];
+  let lastClosed = null;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') {
+      i += 1;
+      lastClosed = null;
+      continue;
+    }
+    if (ch === '[') {
+      for (i += 1; i < source.length && source[i] !== ']'; i++) if (source[i] === '\\') i += 1;
+      lastClosed = null;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ risky: false });
+      lastClosed = null;
+      continue;
+    }
+    if (ch === ')') {
+      lastClosed = stack.pop() ?? null;
+      continue;
+    }
+    const repeats = ch === '*' || ch === '+' || (ch === '{' && /^\{\d*,?\d*\}/.test(source.slice(i)));
+    if (repeats && lastClosed?.risky) return true;
+    if (repeats || ch === '|') {
+      for (const group of stack) group.risky = true;
+    }
+    if (repeats && lastClosed) {
+      // A repeated group makes every group around it risky too.
+      for (const group of stack) group.risky = true;
+    }
+    lastClosed = null;
+  }
+  return false;
+}
+
+/**
+ * What is wrong with a sidecar's shape — the one contract.mjs writes (`risk` null, `{ areas }` or
+ * `{ none }`; `table` null or `{ test, oracle, writers }`) — or null when nothing is (F4). A hand
+ * edit can put anything there; the judge never runs a path or a pattern it has not checked here.
+ */
+export function sidecarShapeProblem(sidecar) {
+  if (!isMapping(sidecar)) return 'the sidecar is not a mapping';
+  if (sidecar.item !== undefined && sidecar.item !== null && typeof sidecar.item !== 'string') return 'item is not a string';
+  const { risk, table } = sidecar;
+  if (risk !== undefined && risk !== null) {
+    if (!isMapping(risk)) return 'risk is not { areas } nor { none }';
+    const keys = Object.keys(risk);
+    if (keys.length === 1 && keys[0] === 'none') {
+      if (typeof risk.none !== 'string') return 'risk.none is not a string';
+    } else if (keys.length === 1 && keys[0] === 'areas') {
+      if (!Array.isArray(risk.areas) || risk.areas.length === 0) return 'risk.areas is not a non-empty list';
+      const bad = risk.areas.filter((id) => typeof id !== 'string' || !AREA_IDS.includes(id));
+      if (bad.length > 0) return `risk.areas names no area: ${bad.map(String).join(', ')}`;
+    } else {
+      return `risk has the keys ${keys.join(', ') || '(none)'}, not areas or none`;
+    }
+  }
+  if (table !== undefined && table !== null) {
+    if (!isMapping(table)) return 'table is not a mapping { test, oracle, writers }';
+    if (typeof table.test !== 'string' || !SIDECAR_TEST.test(table.test) || climbs(table.test)) return `table.test is not a test file under tests/ (${String(table.test)})`;
+    if (typeof table.oracle !== 'string' || !SIDECAR_ORACLE.test(table.oracle) || climbs(table.oracle)) {
+      return `table.oracle is not a tests/…/*.oracle.ts file (${String(table.oracle)})`;
+    }
+    const writers = table.writers;
+    if (writers !== undefined && writers !== null) {
+      if (!isMapping(writers)) return 'table.writers is not a mapping { grep, under }';
+      if (typeof writers.grep !== 'string' || writers.grep === '' || writers.grep.length > MAX_GREP_LENGTH) {
+        return `table.writers.grep is not a regular expression of 1〜${MAX_GREP_LENGTH} characters`;
+      }
+      try {
+        new RegExp(writers.grep);
+      } catch (error) {
+        return `table.writers.grep is not a JS regular expression (${error.message})`;
+      }
+      if (backtracksBadly(writers.grep)) return `table.writers.grep /${writers.grep}/ repeats a group that repeats or alternates (it can backtrack for ever)`;
+      if (typeof writers.under !== 'string' || writers.under === '' || writers.under.startsWith('/') || climbs(writers.under)) {
+        return `table.writers.under is not a directory relative to the worktree root (${String(writers.under)})`;
+      }
+    }
+  }
+  return null;
+}
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const withoutExtension = (file) => file.replace(/\.[cm]?[jt]sx?$/, '');
 const TRAILER = /^table-change:(.*)$/m;
 
-/** The specifiers a test file loads, resolved against its directory (`@tests/` is tests/). */
+/** `text` without its comments (block comments, and line comments that start a line). */
+const withoutComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, '');
+
+/**
+ * The specifiers a test file loads as values, resolved against its directory (`@tests/` is tests/).
+ * `import type …`, a clause of `type` specifiers only and a commented-out line load nothing (F8).
+ */
 function specifiersOf(file, text) {
   const found = [];
-  for (const match of text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"]([^'"]+)['"]/g)) {
-    const spec = match[1];
+  const code = withoutComments(text);
+  const specs = [];
+  for (const match of code.matchAll(/\bimport\s+(type\s+)?([\w$*\s{},]*?)\s*\bfrom\s*['"]([^'"]+)['"]/g)) {
+    if (match[1]) continue;
+    const clause = match[2].trim();
+    const braces = /^\{([^}]*)\}$/.exec(clause);
+    const named = braces ? braces[1].split(',').map((part) => part.trim()).filter(Boolean) : [];
+    if (braces && named.length > 0 && named.every((part) => /^type\s/.test(part))) continue;
+    specs.push(match[3]);
+  }
+  for (const match of code.matchAll(/(?:\bimport\s*\(\s*|\bimport\s+|\bexport\s+[\w$*\s{},]*?\bfrom\s*)['"]([^'"]+)['"]/g)) specs.push(match[1]);
+  for (const spec of specs) {
     if (spec.startsWith('@tests/')) found.push(`tests/${spec.slice('@tests/'.length)}`);
     else if (spec.startsWith('.')) found.push(path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)));
   }
@@ -268,13 +384,31 @@ export function judgeTable(input) {
     return done('not-applicable');
   }
   const own = lines(git(['rev-list', '--reverse', '--first-parent', '--no-merges', `${base}..HEAD`]));
-  if (own.length === 0) return done('not-applicable');
+  if (own.length === 0) {
+    // F6: the work came in by merges only — there is no root to read, so nothing says it is old.
+    fail('no-own-commit', `${base}..HEAD に first-parent の merge でないコミットが無い（枝の根を決められない）。作業は枝に直にコミットする`);
+    return done('fail');
+  }
   const first = own[0];
+  let rootListing;
   try {
-    git(['cat-file', '-e', `${first}^:${TABLE_GATE_MARKER}`]);
-  } catch {
-    // The branch started before the marker: a refresh merge does not move its root (I4).
-    return done('not-applicable');
+    rootListing = git(['ls-tree', '--name-only', `${first}^`, '--', TABLE_GATE_MARKER]);
+  } catch (error) {
+    // F5: a root git cannot read (a shallow boundary, the first commit of the repository) is not "no marker".
+    const why = error instanceof Error ? error.message.split('\n')[0] : String(error);
+    fail('root-unreadable', `枝の根 ${first}^ を git が読めない（shallow など）。根の印を確かめられない: ${why}`);
+    return done('fail');
+  }
+  // The branch started before the marker: a refresh merge does not move its root (I4).
+  if (!lines(rootListing).includes(TABLE_GATE_MARKER)) return done('not-applicable');
+
+  // 2b. The sidecar is the shape contract.mjs writes (F4): nothing below runs a path or a pattern it has not checked.
+  if (sidecar !== null) {
+    const problem = sidecarShapeProblem(sidecar);
+    if (problem !== null) {
+      fail('sidecar-malformed', `sidecar の形が違う（${problem}）。設定から --worktree つきで生成し直す`);
+      return done('fail');
+    }
   }
 
   // 3. A sidecar of another work item.
@@ -388,9 +522,11 @@ function checkTable({ readFile, listFiles, importsOf, git }, table, first, fail)
     const tracked = listFiles('');
     const name = (file) => withoutExtension(path.posix.basename(file));
     const texts = `${testText ?? ''}\n${oracleText ?? ''}`;
+    // F7: a name counts as a word of its own, not inside a longer one (`db` in `dbx-store`).
+    const asWord = (word) => new RegExp(`(?:^|[^\\w$-])${escapeRegExp(word)}(?=$|[^\\w$-])`).test(texts);
     for (const hit of hits) {
       const unique = tracked.filter((file) => name(file) === name(hit)).length <= 1;
-      const named = unique ? texts.includes(name(hit)) : texts.includes(hit);
+      const named = unique ? asWord(name(hit)) : texts.includes(hit);
       if (!named) {
         fail('writer-unnamed', `書き手 ${hit} が表の試験にも oracle にも出ない（${unique ? `名前 ${name(hit)}` : 'パス'}で書く）`);
       }

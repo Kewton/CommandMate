@@ -65,6 +65,7 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
   同じ HEAD の `verify=ok` が通した verify.yaml のゲートのうち、同じ確認になるもの（`lint` → ESLint、`typecheck` → tsc、`lint-sh` → lint-sh）の段も走らせない。
   契約が定義したゲート（`<id>@contract`）と、テストのゲート（`unit` / `unit-related`。選ぶテストが違う）は、どの段の代わりにもならない
 - 関係するテストは `tests/unit` に限る（`vitest related --dir tests/unit`）。integration / e2e は CI が見る
+- 段 `table`（#4664）: 根に `scripts/orchestrate/table-gate.json` のある枝で、5 領域の変更か sidecar の宣言があるときだけ最後に足す（git とファイルの読みだけ。`--heavy-to-ci` でも走る）。note は `table=ok|fail`、免除は `table-waiver=<理由の sha 12 字>`。sidecar があれば引数の token の最後に `,table:<hash>` が付き、sidecar が変わると再利用しない。merge-pr は同じ比べで precheck を走らせ直し、publish-pr は不足と言い、免除の理由を PR 本文の最後に写す。merge-train は表を裁かない（contract.md「2-4 表の契約」）
 
 - 作業ツリーに契約（`.commandmate/tasks/`）と `dev-reports/` 以外の変更があると、その HEAD の結果にならないので exit 2 で止まる
 - 関係するテスト・テストの段が広いときは `cpu.heavy` を取ってから走らせる（#3884。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。

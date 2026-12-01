@@ -830,11 +830,23 @@ export function tableNotes(config, { worktree } = {}) {
   return notes;
 }
 
-/** Write or remove `<worktree>`'s sidecar of the config's issue (only a generation given --worktree calls this). */
+/**
+ * Write or remove `<worktree>`'s sidecar of the config's issue (only a generation given --worktree
+ * calls this, before it writes the contract out: F9). A sidecar is never written into a worktree that
+ * does not exist (a mistyped --worktree is not made); a failure throws with `sidecar` in its message.
+ */
 export function syncTableSidecar(config, worktree) {
   const sidecar = tableSidecar(config);
-  if (sidecar) writeSidecar(worktree, sidecar);
-  else removeSidecar(worktree, config.issue);
+  const at = `contract: table: #${config.issue}:`;
+  if (sidecar && !fs.existsSync(worktree)) {
+    throw new Error(`${at} sidecar not written: --worktree ${worktree} does not exist`);
+  }
+  try {
+    if (sidecar) writeSidecar(worktree, sidecar);
+    else removeSidecar(worktree, config.issue);
+  } catch (error) {
+    throw new Error(`${at} sidecar not ${sidecar ? 'written' : 'removed'} in ${worktree}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function extraTokens(value, name, known, problems) {
@@ -1124,17 +1136,30 @@ export function contractPath(worktree, config) {
  * @param {{ configFile: string, worktree?: string, out?: string, force?: boolean }} options
  * @returns {{ path: string, status: 'written' | 'unchanged' }}
  */
-export function writeContract({ configFile, worktree = process.cwd(), out, force = false }) {
+export function writeContract(options) {
+  const planned = planContract(options);
+  if (planned.status === 'unchanged') return { path: planned.path, status: 'unchanged' };
+  fs.mkdirSync(path.dirname(planned.path), { recursive: true });
+  fs.writeFileSync(planned.path, planned.text);
+  return { path: planned.path, status: 'written' };
+}
+
+/**
+ * Where writeContract writes and what, or the error it would stop with — nothing is written. `generate`
+ * asks this before it syncs the sidecar (#4664 F9), so a refused contract leaves the sidecar as it was.
+ *
+ * @param {{ configFile: string, worktree?: string, out?: string, force?: boolean }} options
+ * @returns {{ path: string, text: string, status: 'write' | 'unchanged' }}
+ */
+function planContract({ configFile, worktree = process.cwd(), out, force = false }) {
   const config = loadConfig(configFile, { worktree });
   const text = contractYaml(config);
   const target = out ? path.resolve(out) : contractPath(worktree, config);
   if (fs.existsSync(target)) {
-    if (fs.readFileSync(target, 'utf8') === text) return { path: target, status: 'unchanged' };
+    if (fs.readFileSync(target, 'utf8') === text) return { path: target, text, status: 'unchanged' };
     if (!force) throw new Error(`${target} already exists with a different contract (pass --force to replace it)`);
   }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, text);
-  return { path: target, status: 'written' };
+  return { path: target, text, status: 'write' };
 }
 
 const USAGE =
@@ -1168,14 +1193,16 @@ function main(argv) {
     for (const note of [fullUnitNote(config), cliTypesNote(config), ...tableNotes(config, { worktree: options.worktree })]) {
       if (note) console.error(note);
     }
+    // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output —
+    // before the output (F9): a sync that fails exits 1 with nothing written out, never after a printed contract.
+    if (!options.stdout) planContract(options);
+    if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
     if (options.stdout) {
       process.stdout.write(contractYaml(loadConfig(options.configFile, { worktree: options.worktree })));
     } else {
       const result = writeContract(options);
       console.log(`contract ${result.status}: ${result.path}`);
     }
-    // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output.
-    if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
     return 0;
   } catch (error) {
     console.error(error.message);

@@ -114,6 +114,7 @@ import {
   lines,
   markerFiles,
   missingRecords,
+  tableStale,
   prsOfBranch,
   pushHead,
   withGhRetry,
@@ -587,6 +588,8 @@ export function mergeOne(o, deps) {
       unmetStage('precheck', headPrecheck, { head, workHead }) ||
       precheckEnv?.state === 'changed' ||
       precheckEnv?.state === 'missing' ||
+      // Taken with another table contract than the sidecar now (#4664 I9): fs only, no git.
+      (headPrecheck && tableStale(headPrecheck, o.worktree, issue)) ||
       deferred.length > 0
     ) {
       // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge

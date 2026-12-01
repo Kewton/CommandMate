@@ -65,6 +65,7 @@ import {
   itemOption,
   refersToIssue,
   siblingPrNumbers,
+  tableWaiver,
   pushHead,
   setUpstream,
   withGhRetry,
@@ -119,6 +120,11 @@ export function prNumberFromUrl(text) {
   return match ? Number(match[1]) : null;
 }
 
+/** The PR body's line for a waiver of the table contract (#4664). */
+export function waiverLine(reason) {
+  return `表の契約の免除（#4664）: ${reason}`;
+}
+
 /** The default PR body: the HEAD commit's body, and the Issue (develop PRs do not close it; merge-pr.mjs does). */
 export function defaultBody(commitBody, issue) {
   return `${commitBody.trim()}\n\nRefs #${issue}\n`.replace(/^\n+/, '');
@@ -152,7 +158,7 @@ export function prTitle(run, o, issue) {
 
 /**
  * @param {string[]} argv
- * @param {{ run?: typeof defaultRun, sleep?: (ms: number) => void, now?: () => Date, log?: (line: string) => void, error?: (line: string) => void }} [deps]
+ * @param {{ run?: typeof defaultRun, sleep?: (ms: number) => void, now?: () => Date, log?: (line: string) => void, error?: (line: string) => void, home?: string }} [deps]
  * @returns {number} exit code
  */
 export function main(argv, deps = {}) {
@@ -265,10 +271,13 @@ export function main(argv, deps = {}) {
 
     let bodyFile = o.bodyFile;
     let tmpDir = null;
-    if (!bodyFile) {
+    // A waiver of the table contract is read by the reviewer in the PR (#4664): its reason is the body's last line.
+    const waiver = tableWaiver(o.worktree, issue);
+    if (!bodyFile || waiver !== null) {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-publish-pr-'));
+      const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8') : defaultBody(git(run, o.worktree, ['log', '-1', '--format=%b', head]), issue);
       bodyFile = path.join(tmpDir, 'body.md');
-      fs.writeFileSync(bodyFile, defaultBody(git(run, o.worktree, ['log', '-1', '--format=%b', head]), issue));
+      fs.writeFileSync(bodyFile, waiver === null ? body : `${body.replace(/\n*$/, '\n')}\n${waiverLine(waiver)}\n`);
     }
     try {
       // Sent once: a 5xx may still have opened it, so it is read back instead of sent again (#3633 D).
