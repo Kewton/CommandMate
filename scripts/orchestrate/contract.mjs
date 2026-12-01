@@ -50,6 +50,8 @@ import { SECTION_ORDER } from '../changelog-fragments.mjs';
 import { ITEM_PATTERN } from './execution-key.mjs';
 import { classifyChanges } from '../run-related-unit-tests.mjs';
 import { DONE_LINE_VERDICT, doneLineForm, staleCheckoutWarning } from './wait-verify.mjs';
+import { MAX_BRACE_EXPANSIONS, expandBraces, hasBalancedBraces, matchesPath, segmentMatches } from './glob-path.mjs';
+import { AREA_PATHS, RISK_AREAS, areasOf, removeSidecar, requireReason, sidecarPath, writeSidecar } from './table-contract.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const TEMPLATE_DIR = path.join(HERE, 'templates');
@@ -269,59 +271,6 @@ export function cliTypesNote(config) {
 /** Whether the scope reaches `tests/fixtures/` (the scanning tests have to be told about a new fixture, #4000). */
 /** Root files `npm run build:server` compiles or is configured by; everything else it reads is under src/. */
 const SERVER_BUILD_ROOT_FILES = ['server.ts', 'tsconfig.server.json', 'tsconfig.base.json'];
-const MAX_BRACE_EXPANSIONS = 1024;
-
-/**
- * `{a,b}` written out, nested too, or null past the limit. Unbalanced braces are literal,
- * as in the scope gate (src/lib/verification/scope-gate-glob.ts).
- */
-function expandBraces(pattern) {
-  const done = [];
-  const queue = [pattern];
-  while (queue.length > 0) {
-    const current = queue.pop();
-    const open = current.indexOf('{');
-    let depth = 0;
-    let close = -1;
-    const commas = [];
-    for (let i = open; open !== -1 && i < current.length; i++) {
-      if (current[i] === '{') depth += 1;
-      else if (current[i] === '}' && --depth === 0) {
-        close = i;
-        break;
-      } else if (current[i] === ',' && depth === 1) commas.push(i);
-    }
-    if (close === -1) {
-      done.push(current);
-    } else {
-      const cuts = [open, ...commas, close];
-      for (let i = 0; i < cuts.length - 1; i++) {
-        queue.push(`${current.slice(0, open)}${current.slice(cuts[i] + 1, cuts[i + 1])}${current.slice(close + 1)}`);
-      }
-    }
-    if (done.length + queue.length > MAX_BRACE_EXPANSIONS) return null;
-  }
-  return done;
-}
-
-function hasBalancedBraces(pattern) {
-  let depth = 0;
-  for (const char of pattern) {
-    if (char === '{') depth += 1;
-    else if (char === '}' && --depth < 0) return false;
-  }
-  return depth === 0;
-}
-
-/** One path segment of a scope glob, with `*` and `?` as the scope gate reads them. */
-function segmentMatches(segment, name) {
-  const source = segment.replace(/\*+|\?|[.+^${}()|[\]\\]/g, (token) => {
-    if (token[0] === '*') return '[^/]*';
-    return token === '?' ? '[^/]' : `\\${token}`;
-  });
-  return new RegExp(`^${source}$`).test(name);
-}
-
 /**
  * Whether a scope reaches what `npm run build:server` compiles or is configured by (#4135),
  * in the meaning the scope gate gives a pattern: `src`, `src/` and `src/**` are the same,
@@ -644,6 +593,8 @@ export function normalizeConfig(raw, options = {}) {
   }
 
   const routes = raw.routes === undefined ? null : normalizeRoutes(raw.routes, problems);
+  const risk = normalizeRisk(raw.risk, raw.table, problems);
+  const table = raw.table === undefined ? null : normalizeTable(raw.table, scope, options.worktree, problems);
 
   if (problems.length > 0) throw new ContractConfigError(problems);
   return {
@@ -667,7 +618,213 @@ export function normalizeConfig(raw, options = {}) {
     isolatedLiveCheck,
     mergesCopies,
     routes,
+    risk,
+    table,
   };
+}
+
+const AREA_IDS = Object.keys(RISK_AREAS);
+const TABLE_TEST = /^tests\/[^\s]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const TABLE_ORACLE = /^tests\/[^\s]+\.oracle\.tsx?$/;
+/** Where the table contract is written up for the worker and the reviewer. */
+const TABLE_DOC = 'docs/orchestrate/contract.md「表の契約」';
+
+/**
+ * `risk` (#4664): the five-area ids the change declares, `[send, …]`, or `{ none: "<reason>" }`
+ * for a change that hits an area by accident. Only a config that writes `risk` is checked here.
+ *
+ * @returns {{ areas: string[] } | { none: string } | null}
+ */
+function normalizeRisk(value, tableValue, problems) {
+  if (value === undefined) {
+    if (tableValue !== undefined) problems.push(`table: needs risk: [<area>…] (one of ${AREA_IDS.join(' / ')})`);
+    return null;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) problems.push(`risk: at least one area (one of ${AREA_IDS.join(' / ')}), or { none: "<reason>" }`);
+    const bad = value.filter((id) => typeof id !== 'string' || !AREA_IDS.includes(id));
+    for (const id of bad) problems.push(`risk: "${id}" is not an area (one of ${AREA_IDS.join(' / ')})`);
+    if (tableValue === undefined) problems.push(`risk: [${value.join(', ')}] requires table { test, oracle } (${TABLE_DOC})`);
+    return { areas: [...new Set(value)] };
+  }
+  if (value !== null && typeof value === 'object' && Object.keys(value).length === 1 && 'none' in value) {
+    const reason = requireReason(value.none, 'risk.none: the reason must be a non-empty string', problems);
+    return { none: reason ?? '' };
+  }
+  problems.push(`risk: must be a list of areas (one of ${AREA_IDS.join(' / ')}) or { none: "<reason>" }`);
+  return null;
+}
+
+/** Files under `<worktree>/<under>` (fs, without node_modules and .git), repository-relative. */
+function filesUnder(worktree, under) {
+  const found = [];
+  const walk = (rel) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(worktree, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const next = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(next);
+      else if (entry.isFile()) found.push(next);
+    }
+  };
+  walk(under.replace(/\/+$/, ''));
+  return found;
+}
+
+/**
+ * `table` (#4664): the table test, its oracle and optionally the writers the test must name.
+ *
+ * @returns {{ test: string, oracle: string, writers: { grep: string, under: string } | null } | null}
+ */
+function normalizeTable(value, scope, worktree, problems) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    problems.push('table: must be a mapping { test, oracle, writers? }');
+    return null;
+  }
+  for (const key of Object.keys(value)) {
+    if (!['test', 'oracle', 'writers'].includes(key)) problems.push(`table.${key}: unknown key (one of test / oracle / writers)`);
+  }
+  const inScope = (file) => scope.some((pattern) => matchesPath(pattern, file));
+  const file = (name, pattern, what) => {
+    const got = value[name];
+    if (typeof got !== 'string' || !pattern.test(got)) {
+      problems.push(`table.${name}: must be ${what} (got ${got})`);
+      return '';
+    }
+    if (!inScope(got)) problems.push(`table.${name}: ${got} is outside the scope`);
+    return got;
+  };
+  const test = file('test', TABLE_TEST, 'a test file under tests/');
+  const oracle = file('oracle', TABLE_ORACLE, 'a tests/…/*.oracle.ts file');
+
+  let writers = null;
+  if (value.writers !== undefined && value.writers !== null) {
+    const raw = value.writers;
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      problems.push('table.writers: must be a mapping { grep, under }');
+    } else {
+      const under = raw.under === undefined ? 'src' : raw.under;
+      let pattern = null;
+      if (typeof raw.grep !== 'string' || raw.grep === '' || raw.grep.length > MAX_PATTERN_LENGTH) {
+        problems.push(`table.writers.grep: a JS regular expression of 1〜${MAX_PATTERN_LENGTH} characters`);
+      } else {
+        try {
+          pattern = new RegExp(raw.grep);
+        } catch (error) {
+          problems.push(`table.writers.grep: not a JS regular expression (${error.message})`);
+        }
+      }
+      if (typeof under !== 'string' || under === '' || under.startsWith('/') || under.split('/').includes('..')) {
+        problems.push(`table.writers.under: a directory relative to the worktree root (got ${raw.under})`);
+      } else if (pattern !== null) {
+        writers = { grep: raw.grep, under };
+        if (worktree !== undefined) {
+          const hit = filesUnder(worktree, under).some((rel) => {
+            try {
+              return pattern.test(fs.readFileSync(path.join(worktree, rel), 'utf8'));
+            } catch {
+              return false;
+            }
+          });
+          if (!hit) problems.push(`table.writers: /${raw.grep}/ hits no file under ${under} in ${worktree}`);
+        }
+      }
+    }
+  }
+  return { test, oracle, writers };
+}
+
+/** A path a glob stands for, its wildcards written as `x` (`a/**` → `a/x/x.ts`). */
+function sampleOf(alternative) {
+  const trimmed = alternative.replace(/\/+$/, '');
+  const sample = trimmed.replace(/\*+|\?/g, 'x');
+  return trimmed.split('/').pop().includes('.') ? sample : `${sample}/x.ts`;
+}
+
+const alternativesOf = (pattern) => (hasBalancedBraces(pattern) ? expandBraces(pattern) : [pattern]) ?? [pattern];
+
+/**
+ * The areas a scope reaches (#4664): a pattern reaches an area when a path it stands for is in the
+ * area, or a path the area stands for is in the pattern. A plan note only — the judge reads the
+ * files a branch changed, never the scope.
+ *
+ * @returns {Array<{ area: string, pattern: string }>}
+ */
+export function scopeAreas(scope) {
+  const found = [];
+  for (const pattern of scope) {
+    const samples = alternativesOf(pattern).map(sampleOf);
+    for (const area of AREA_IDS) {
+      const reached =
+        samples.some((sample) => areasOf([sample]).has(area)) ||
+        AREA_PATHS[area].some((areaPattern) => alternativesOf(areaPattern).some((alt) => matchesPath(pattern, sampleOf(alt))));
+      if (reached) found.push({ area, pattern });
+    }
+  }
+  return found;
+}
+
+/** The goal's table section (≤ 3 lines under the heading), or '' for a config without `risk`. */
+export function tableSection(config) {
+  if (!config.risk) return '';
+  if ('none' in config.risk) {
+    return ['', `## 表の契約（免除。${TABLE_DOC}）`, `- 5 領域に当たるが、表の契約を免除する。理由: ${config.risk.none}`].join('\n');
+  }
+  const lines = [
+    '',
+    `## 表の契約（risk: ${config.risk.areas.join(', ')}。${TABLE_DOC}）`,
+    `- 表の試験 \`${config.table.test}\` と oracle \`${config.table.oracle}\` だけの 1 コミットを先に作る（下の「コミットは 1 つ」より優先）。`,
+    '- その後で oracle と、oracle が tests/ の中で import するファイルを変えるコミットは、本文に `table-change: <行・理由>` を書く。',
+  ];
+  if (config.table.writers) {
+    lines.push(`- \`${config.table.writers.under}\` の下で /${config.table.writers.grep}/ に当たる各ファイルの名前（一意でなければパス）を、試験か oracle に書く。`);
+  }
+  return lines.join('\n');
+}
+
+/** The sidecar contract.mjs writes for a config, or null when it declares nothing and its scope reaches no area. */
+export function tableSidecar(config) {
+  const areas = scopeAreas(config.scope);
+  if (areas.length === 0 && !config.risk && !config.table) return null;
+  return {
+    version: 1,
+    issue: config.issue,
+    key: config.key,
+    item: config.item,
+    scopeAreas: areas,
+    risk: config.risk,
+    table: config.table,
+  };
+}
+
+/** The `table:` notes of `generate` (a scope in an area with no risk; what was not done without --worktree). */
+export function tableNotes(config, { worktree } = {}) {
+  const notes = [];
+  const at = `contract: note: #${config.issue}: table:`;
+  const sidecar = tableSidecar(config);
+  if (sidecar && !config.risk && sidecar.scopeAreas.length > 0) {
+    const reached = sidecar.scopeAreas.map(({ area, pattern }) => `${area} ← "${pattern}"`).join(', ');
+    notes.push(
+      `${at} the scope reaches the five areas of team.md §6-2 (${reached}) — if the change does, write risk + table (or risk.none + reason) in the config (${TABLE_DOC}); a scope alone stops nothing`
+    );
+  }
+  if (worktree === undefined) {
+    if (sidecar) notes.push(`${at} sidecar not updated (no --worktree) — generate with --worktree to write ${sidecarPath('<worktree>', config.issue)}`);
+    if (config.table?.writers) notes.push(`${at} writers /${config.table.writers.grep}/ were not looked up (no --worktree)`);
+  }
+  return notes;
+}
+
+/** Write or remove `<worktree>`'s sidecar of the config's issue (only a generation given --worktree calls this). */
+export function syncTableSidecar(config, worktree) {
+  const sidecar = tableSidecar(config);
+  if (sidecar) writeSidecar(worktree, sidecar);
+  else removeSidecar(worktree, config.issue);
 }
 
 function extraTokens(value, name, known, problems) {
@@ -689,8 +846,10 @@ function reasonMap(value, name, known, problems) {
   const reasons = {};
   for (const [key, reason] of Object.entries(value)) {
     if (!known.includes(key)) problems.push(`${name}: unknown "${key}" (one of ${known.join(' / ')})`);
-    else if (typeof reason !== 'string' || reason.trim() === '') problems.push(`${name}.${key}: the reason must be a non-empty string`);
-    else reasons[key] = reason.trim();
+    else {
+      const trimmed = requireReason(reason, `${name}.${key}: the reason must be a non-empty string`, problems);
+      if (trimmed !== null) reasons[key] = trimmed;
+    }
   }
   return reasons;
 }
@@ -746,8 +905,9 @@ export function normalizeRoutes(raw, problems) {
     const hasReason = cell.excluded !== undefined;
     if (hasTests === hasReason) return problems.push(`${at}: ${name} needs exactly one of tests / excluded`);
     if (hasReason) {
-      if (typeof cell.excluded !== 'string' || cell.excluded.trim() === '') return problems.push(`${at}: ${name} excluded needs a reason`);
-      cells.push({ row, column, excluded: cell.excluded.trim() });
+      const excluded = requireReason(cell.excluded, `${at}: ${name} excluded needs a reason`, problems);
+      if (excluded === null) return;
+      cells.push({ row, column, excluded });
       return;
     }
     const tests = stringList(cell.tests, `${at}.tests`, problems);
@@ -884,6 +1044,7 @@ export function renderGoal(config) {
     DECISIONS: decisions,
     ISSUE_BODY: issueBody,
     ROUTES: config.routes ? routesSection(config.routes) : '',
+    TABLE: tableSection(config),
     SCOPE: config.scope.join(', '),
     TIER_RULE: config.model === 'sonnet' ? `- ${SONNET_RULE}` : '',
     PROCESS_RULE: processRule(config),
@@ -994,15 +1155,17 @@ function main(argv) {
   }
   try {
     const config = loadConfig(options.configFile, { worktree: options.worktree });
-    for (const note of [fullUnitNote(config), cliTypesNote(config)]) {
+    for (const note of [fullUnitNote(config), cliTypesNote(config), ...tableNotes(config, { worktree: options.worktree })]) {
       if (note) console.error(note);
     }
     if (options.stdout) {
       process.stdout.write(contractYaml(loadConfig(options.configFile, { worktree: options.worktree })));
-      return 0;
+    } else {
+      const result = writeContract(options);
+      console.log(`contract ${result.status}: ${result.path}`);
     }
-    const result = writeContract(options);
-    console.log(`contract ${result.status}: ${result.path}`);
+    // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output.
+    if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
     return 0;
   } catch (error) {
     console.error(error.message);

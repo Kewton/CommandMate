@@ -336,3 +336,21 @@ Issue 本文の原因が実測していない仮説なら、goal に「本文の
 7. **レビューの依頼文にも同じ範囲を書く。** Codex の再レビューの brief に範囲を書き、範囲外の回避は P3（記録だけ）として扱うよう頼む。範囲内で同じ種類が 2 回出たら直しを送らず STOP（team.md §6 の 6）
 
 同じ種類の指摘の一覧は `workspace/orchestration/same-kind-findings.md`（リーダーは依頼文を書く前に読む）。根拠: 段 6 の L0・L4（`workspace/orchestration/runs/2026-11-17/lead-return-s6.md` の静的ガードの節。追跡されない置き場所で、main のチェックアウトにしか無い）。
+
+## 2-4 表の契約（risk・table）
+
+#4664。team.md §6 の 2 の 5 領域（送信の経路と relay・ロック・データ・公開の API と CLI の契約・ゲートと検証の定義）に触れる変更は、契約の設定に表の契約を書く。
+
+```yaml
+risk: [gate]                  # 5 領域の id（send / lock / data / public-contract / gate）。または risk: { none: "<理由>" }
+table:
+  test: tests/unit/…-<N>.test.ts       # defineTableTest で書く表の試験（scope の内側）
+  oracle: tests/unit/…-<N>.oracle.ts   # 期待の読み（src を import しない。scope の内側）
+  writers: { grep: "…", under: src }   # 任意。当たる各ファイルの名前（一意でなければパス）を試験か oracle に書く
+```
+
+- 欄を書いた設定だけを確かめる（書かない設定の生成は今と同じ）。`risk` のリストには `table` が要る。`risk.none` の理由は空にできない（routes の理由と同じ `requireReason`）。`writers` は `--worktree` があるとき当たりが 0 件なら止まる
+- goal には `## 表の契約` の節（見出し＋3 行以内）が入る: 表の試験と oracle だけの 1 コミットを先に作る（作業ルールの「コミットは 1 つ」より優先）。その後で oracle と、oracle が tests/ の中で import するファイルを変えるコミットは、本文に `table-change: <行・理由>` を書く。免除なら理由
+- 5 領域の正は `scripts/orchestrate/table-contract.mjs` の `RISK_AREAS`（名前。team.md と一致を試験で縛る）と `AREA_PATHS`（パス。広く取る）。中身の印（`send-keys`・`sendKeys(`・DB の書き込みの `.prepare(`・`db.exec(`・`acquire…Lock`）を持つファイルは、`AREA_PATHS` に当たるか、理由つきの `AREA_EXCLUSIONS` に載る（`tests/unit/guards/area-paths-markers-4664.test.ts`）
+- `--worktree` を付けた生成は（`--stdout`・`--out` でも）、その木の `.commandmate/tasks/table-<issue>.json`（sidecar。git は無視する）を書き直すか、何も無ければ消す。`--worktree` の無い生成は sidecar に触れず、note で言う。scope が 5 領域に当たるのに `risk` が無い設定は note を出す（止めない。判定は変えたファイルで行う）
+- 照合は `table-contract.mjs` の `judgeTable` 1 つ。枝の根に印のファイル `scripts/orchestrate/table-gate.json` がある枝だけを裁く。precheck への配線と印は #4664 PR-2b で入る。それまで判定は 1 つも変わらない
