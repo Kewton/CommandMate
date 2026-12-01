@@ -22,6 +22,7 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { matchesPath } from './glob-path.mjs';
 
@@ -119,6 +120,13 @@ export const AREA_EXCLUSIONS = Object.freeze({
 
 /** The file whose presence at a branch's root turns the judge on (PR-2b adds it; I4). */
 export const TABLE_GATE_MARKER = 'scripts/orchestrate/table-gate.json';
+
+/**
+ * The hash a sidecar that is not JSON stands for (I-A): precheck writes it in its options token and
+ * pr-common.mjs tableStale reads it, so a record taken with an unreadable sidecar is held to the same
+ * unreadable sidecar — not stale for ever, not equal to a readable one.
+ */
+export const UNREADABLE_SIDECAR = 'unreadable';
 
 /**
  * The one reason check: a non-blank string, returned trimmed. Anything else pushes `message`
@@ -324,27 +332,72 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const withoutExtension = (file) => file.replace(/\.[cm]?[jt]sx?$/, '');
 const TRAILER = /^table-change:(.*)$/m;
 
-/** `text` without its comments (block comments, and line comments that start a line). */
-const withoutComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, '');
+const requireHere = createRequire(import.meta.url);
+/** @type {typeof import('typescript') | undefined} */
+let typescript;
 
 /**
- * The specifiers a test file loads as values, resolved against its directory (`@tests/` is tests/).
- * `import type …`, a clause of `type` specifiers only and a commented-out line load nothing (F8).
+ * The module specifiers `text` (the file `file`) loads at run time, read from TypeScript's syntax
+ * tree (I-B; the reading of tests/unit/guards/route-tmux-reach.ts analyseSource): a value import
+ * (a bare `import '<spec>'` too), `export … from` / `export * from`, `import x = require('<spec>')`,
+ * and a call `import('<spec>')` / `require('<spec>')` of a string literal. An `import type`, a clause
+ * of `type` specifiers only (no default), `export type … from`, `export { type X } from`,
+ * `import type x = require(…)`, a comment, a string and a template are not loads. Without
+ * `typescript` it throws: the judge fails rather than guess (I-A).
+ *
+ * @param {string} file repository-relative, for the script kind
+ * @param {string} text
+ * @returns {string[]}
  */
-function specifiersOf(file, text) {
-  const found = [];
-  const code = withoutComments(text);
+export function valueSpecifiers(file, text) {
+  typescript ??= requireHere('typescript');
+  const ts = typescript;
+  const kind = /\.tsx$/.test(file) ? ts.ScriptKind.TSX : /\.[cm]?jsx?$/.test(file) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, kind);
+  /** @type {string[]} */
   const specs = [];
-  for (const match of code.matchAll(/\bimport\s+(type\s+)?([\w$*\s{},]*?)\s*\bfrom\s*['"]([^'"]+)['"]/g)) {
-    if (match[1]) continue;
-    const clause = match[2].trim();
-    const braces = /^\{([^}]*)\}$/.exec(clause);
-    const named = braces ? braces[1].split(',').map((part) => part.trim()).filter(Boolean) : [];
-    if (braces && named.length > 0 && named.every((part) => /^type\s/.test(part))) continue;
-    specs.push(match[3]);
-  }
-  for (const match of code.matchAll(/(?:\bimport\s*\(\s*|\bimport\s+|\bexport\s+[\w$*\s{},]*?\bfrom\s*)['"]([^'"]+)['"]/g)) specs.push(match[1]);
-  for (const spec of specs) {
+  const typeOnlyImport = (node) => {
+    const clause = node.importClause;
+    if (!clause) return false;
+    if (clause.isTypeOnly) return true;
+    const bindings = clause.namedBindings;
+    return !clause.name && bindings !== undefined && ts.isNamedImports(bindings) && bindings.elements.length > 0 && bindings.elements.every((e) => e.isTypeOnly);
+  };
+  const typeOnlyExport = (node) => {
+    if (node.isTypeOnly) return true;
+    const clause = node.exportClause;
+    return clause !== undefined && ts.isNamedExports(clause) && clause.elements.length > 0 && clause.elements.every((e) => e.isTypeOnly);
+  };
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node)) {
+      if (ts.isStringLiteral(node.moduleSpecifier) && !typeOnlyImport(node)) specs.push(node.moduleSpecifier.text);
+      return;
+    }
+    if (ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier) && !typeOnlyExport(node)) specs.push(node.moduleSpecifier.text);
+      return;
+    }
+    if (ts.isImportEqualsDeclaration(node)) {
+      const ref = node.moduleReference;
+      if (!node.isTypeOnly && ts.isExternalModuleReference(ref) && ref.expression && ts.isStringLiteral(ref.expression)) specs.push(ref.expression.text);
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      const [first] = node.arguments;
+      const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if ((dynamicImport || isRequire) && first && ts.isStringLiteralLike(first)) specs.push(first.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return specs;
+}
+
+/** The files under tests/ a test file loads (valueSpecifiers), resolved against its directory (`@tests/` is tests/), without extension. */
+function loadedTestFiles(file, text) {
+  const found = [];
+  for (const spec of valueSpecifiers(file, text)) {
     if (spec.startsWith('@tests/')) found.push(`tests/${spec.slice('@tests/'.length)}`);
     else if (spec.startsWith('.')) found.push(path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)));
   }
@@ -372,8 +425,15 @@ export function judgeTable(input) {
   const risk = sidecar?.risk ?? null;
   const table = sidecar?.table ?? null;
 
+  // I-A: a sidecar of a broken shape is never "nothing declared".
+  const shapeProblem = sidecar === null ? null : sidecarShapeProblem(sidecar);
+  const malformed = () => {
+    fail('sidecar-malformed', `sidecar の形が違う（${shapeProblem}）。設定から --worktree つきで生成し直す`);
+    return done('fail');
+  };
+
   // 1. Nothing in the five areas and nothing declared: today's verdict (I1).
-  if (areas.length === 0 && !risk && !table) return done('not-applicable');
+  if (areas.length === 0 && !risk && !table && shapeProblem === null) return done('not-applicable');
 
   // 2. The marker. Without it in HEAD, git is never read (the root is an ancestor of HEAD).
   if (readFile(TABLE_GATE_MARKER) === null) {
@@ -399,17 +459,12 @@ export function judgeTable(input) {
     fail('root-unreadable', `枝の根 ${first}^ を git が読めない（shallow など）。根の印を確かめられない: ${why}`);
     return done('fail');
   }
-  // The branch started before the marker: a refresh merge does not move its root (I4).
-  if (!lines(rootListing).includes(TABLE_GATE_MARKER)) return done('not-applicable');
+  // The branch started before the marker: a refresh merge does not move its root (I4) — but with the
+  // marker in HEAD a broken sidecar is still a fail (I-A).
+  if (!lines(rootListing).includes(TABLE_GATE_MARKER)) return shapeProblem === null ? done('not-applicable') : malformed();
 
   // 2b. The sidecar is the shape contract.mjs writes (F4): nothing below runs a path or a pattern it has not checked.
-  if (sidecar !== null) {
-    const problem = sidecarShapeProblem(sidecar);
-    if (problem !== null) {
-      fail('sidecar-malformed', `sidecar の形が違う（${problem}）。設定から --worktree つきで生成し直す`);
-      return done('fail');
-    }
-  }
+  if (shapeProblem !== null) return malformed();
 
   // 3. A sidecar of another work item.
   if (sidecar && sidecar.item !== null && sidecar.item !== undefined && sidecar.item !== item) {
@@ -461,7 +516,7 @@ function checkTable({ readFile, listFiles, importsOf, git }, table, first, fail)
     fail('test-missing', `表の試験 ${table.test} が HEAD に無い`);
   } else {
     if (!/\bdefineTableTest\s*\(/.test(testText)) fail('test-no-mouth', `${table.test} が defineTableTest を呼んでいない`);
-    if (!specifiersOf(table.test, testText).includes(withoutExtension(table.oracle))) {
+    if (!loadedTestFiles(table.test, testText).includes(withoutExtension(table.oracle))) {
       fail('test-no-oracle-import', `${table.test} が ${table.oracle} を import していない`);
     }
   }

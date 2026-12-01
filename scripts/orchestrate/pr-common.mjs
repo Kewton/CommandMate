@@ -18,7 +18,7 @@ import { itemOf, latestByStage, precheckFor, unmetStage, verifiedAt } from './ru
 import { IGNORED_DIRTY, dirtyPaths } from './dirty-tree.mjs';
 import { itemProblem, workItemName } from './execution-key.mjs';
 import { FOLLOWS_HEAD, verifyEnvState } from './env-manifest.mjs';
-import { readSidecar, sidecarHash } from './table-contract.mjs';
+import { UNREADABLE_SIDECAR, readSidecar, sidecarHash } from './table-contract.mjs';
 
 export { IGNORED_DIRTY, dirtyPaths };
 
@@ -368,20 +368,22 @@ function recordedTableHash(record) {
   return pair ? pair.slice('table:'.length) : null;
 }
 
-/** The hash of `worktree`'s sidecar of `issue` now: null without one, 'unreadable' for one that is not JSON. */
+/** The hash of `worktree`'s sidecar of `issue` now: null without one, UNREADABLE_SIDECAR for one that is not JSON. */
 function currentTableHash(worktree, issue) {
   try {
     const sidecar = readSidecar(worktree, issue);
     return sidecar === null ? null : sidecarHash(sidecar);
   } catch {
-    return 'unreadable';
+    return UNREADABLE_SIDECAR;
   }
 }
 
 /**
  * Whether a precheck record was taken with another table contract than `worktree`'s sidecar of
  * `issue` now (#4664 I9): the `table:` of its options token against the sidecar's hash, either
- * absent counting as none. File system only, never git. An unreadable sidecar is stale (fail-closed).
+ * absent counting as none. File system only, never git. An unreadable sidecar is stale against any
+ * record but one precheck took with that unreadable sidecar (`table:unreadable`, a not-applicable
+ * judgement: I-A), so R6 does not stop for ever on a branch without the marker.
  */
 export function tableStale(record, worktree, issue) {
   return recordedTableHash(record) !== currentTableHash(worktree, issue);

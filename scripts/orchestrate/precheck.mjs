@@ -85,7 +85,7 @@ import { allocateLog, executionKey, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest, verifyEnvState } from './env-manifest.mjs';
 import { LOCK_POLL_MS, acquireMachineLockSync as acquireTicketedLockSync } from './machine-lock-sync.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
-import { TABLE_GATE_MARKER, judgeTable, readSidecar, sidecarHash } from './table-contract.mjs';
+import { TABLE_GATE_MARKER, UNREADABLE_SIDECAR, judgeTable, readSidecar, sidecarHash, valueSpecifiers } from './table-contract.mjs';
 import { staleCheckoutWarning } from './wait-verify.mjs';
 
 export const DEFAULT_BASE = 'origin/develop';
@@ -333,9 +333,10 @@ function resolveModule(from, specifier, known) {
 }
 
 /**
- * The value imports of a file of `worktree`, as repository paths (#4664 R9): the edges
- * estimateRelatedTests follows — runtimeReferences (type-only declarations are no edges) resolved by
- * resolveModule against the code files under src / scripts / tests. A file that cannot be read has none.
+ * The value imports of a file of `worktree`, as repository paths (#4664 R9): table-contract.mjs
+ * valueSpecifiers (TypeScript's syntax tree: type-only declarations, comments and strings are no
+ * edges; I-B) resolved by resolveModule against the code files under src / scripts / tests. A file
+ * that cannot be read throws (I-A): a closure with a hole is never read as a closure without edges.
  *
  * @param {string} worktree
  * @returns {(file: string) => string[]}
@@ -347,12 +348,12 @@ export function valueImportsOf(worktree) {
     let text;
     try {
       text = fs.readFileSync(path.join(worktree, file), 'utf8');
-    } catch {
-      return [];
+    } catch (error) {
+      throw new Error(`the closure's ${file} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
     }
     const edges = [];
-    for (const match of runtimeReferences(text, file).matchAll(MODULE_REFERENCE)) {
-      const target = resolveModule(file, match[2], known);
+    for (const specifier of valueSpecifiers(file, text)) {
+      const target = resolveModule(file, specifier, known);
       if (target !== null && target !== file && !edges.includes(target)) edges.push(target);
     }
     return edges;
@@ -362,9 +363,12 @@ export function valueImportsOf(worktree) {
 /**
  * The table contract judged on `worktree` (#4664): table-contract.mjs judgeTable with the sidecar
  * of `issue`, git through `run`, the working tree (HEAD: precheck refuses a dirty tree), the tracked
- * files and valueImportsOf. It never throws: a sidecar that is not JSON is `sidecar-unreadable` on a
- * branch with the marker in HEAD (without it, not judged: I4), and a judge that throws is
- * `judge-error` — both a fail (F4). `hash` is the sidecar's (sidecarHash), null without one.
+ * files and valueImportsOf. It never throws. I-A: on a branch with the marker — in HEAD, or deleted
+ * by the branch — an input that cannot be read is a fail: a sidecar that is not JSON
+ * (`sidecar-unreadable`; with the marker deleted, `marker-deleted` too) and a judge that throws
+ * (`judge-error`: git, the closure). Without the marker in HEAD and not deleted it is not-applicable
+ * (I4). `hash` is the sidecar's (sidecarHash), UNREADABLE_SIDECAR for one that is not JSON, null
+ * without one.
  *
  * @param {{ run?: typeof defaultRun, worktree: string, base: string, issue: number, item: string | null,
  *   changed: string[], deleted: string[] }} input
@@ -377,40 +381,43 @@ export function judgeTableAt({ run = defaultRun, worktree, base, issue, item, ch
       return null;
     }
   };
-  const failed = (code, error, hash) => ({
-    verdict: 'fail',
-    reasons: [{ code, message: error instanceof Error ? error.message : String(error) }],
-    areas: [],
-    hash,
-  });
+  const marked = readFile(TABLE_GATE_MARKER) !== null || deleted.includes(TABLE_GATE_MARKER);
+  const why = (error) => (error instanceof Error ? error.message : String(error));
+  const input = {
+    base,
+    changed,
+    deleted,
+    item,
+    readFile,
+    listFiles: (under) => {
+      const out = run('git', ['-C', worktree, 'ls-files', '-z', '--', ...(under === '' || under === '.' ? [] : [under])]);
+      if (out.status !== 0) throw new Error(`git ls-files ${under} failed: ${out.stderr.trim()}`);
+      return out.stdout.split('\0').filter(Boolean);
+    },
+    importsOf: valueImportsOf(worktree),
+    git: (args) => git(run, worktree, args),
+  };
+  const judged = (sidecar, hash, extra = []) => {
+    try {
+      const result = judgeTable({ ...input, sidecar });
+      if (extra.length === 0) return { ...result, hash };
+      return { ...result, verdict: 'fail', reasons: [...result.reasons, ...extra], hash };
+    } catch (error) {
+      if (!marked) return { verdict: 'not-applicable', reasons: [], areas: [], hash };
+      return { verdict: 'fail', reasons: [...extra, { code: 'judge-error', message: why(error) }], areas: [], hash };
+    }
+  };
   let sidecar;
   try {
     sidecar = readSidecar(worktree, issue);
   } catch (error) {
-    if (readFile(TABLE_GATE_MARKER) === null) return { verdict: 'not-applicable', reasons: [], areas: [], hash: null };
-    return failed('sidecar-unreadable', `the sidecar of #${issue} cannot be read: ${error instanceof Error ? error.message : String(error)}`, null);
+    if (!marked) return { verdict: 'not-applicable', reasons: [], areas: [], hash: UNREADABLE_SIDECAR };
+    const unreadable = { code: 'sidecar-unreadable', message: `the sidecar of #${issue} cannot be read: ${why(error)}` };
+    // The marker deleted: judged without the sidecar, so the deletion is named (b-P2-1).
+    if (readFile(TABLE_GATE_MARKER) === null) return judged(null, UNREADABLE_SIDECAR, [unreadable]);
+    return { verdict: 'fail', reasons: [unreadable], areas: [], hash: UNREADABLE_SIDECAR };
   }
-  const hash = sidecar === null ? null : sidecarHash(sidecar);
-  try {
-    const result = judgeTable({
-      base,
-      changed,
-      deleted,
-      item,
-      sidecar,
-      readFile,
-      listFiles: (under) => {
-        const out = run('git', ['-C', worktree, 'ls-files', '-z', '--', ...(under === '' || under === '.' ? [] : [under])]);
-        if (out.status !== 0) throw new Error(`git ls-files ${under} failed: ${out.stderr.trim()}`);
-        return out.stdout.split('\0').filter(Boolean);
-      },
-      importsOf: valueImportsOf(worktree),
-      git: (args) => git(run, worktree, args),
-    });
-    return { ...result, hash };
-  } catch (error) {
-    return failed('judge-error', error, hash);
-  }
+  return judged(sidecar, sidecar === null ? null : sidecarHash(sidecar));
 }
 
 /**
@@ -979,12 +986,22 @@ export function main(argv, deps = {}) {
   }
 }
 
+/**
+ * The entry's first line on stderr when this checkout is behind origin/develop (#4664, as contract.mjs
+ * #4574): an old checkout's precheck does not know the table step.
+ *
+ * @param {string} here
+ * @param {{ stale?: (dir: string, opts: { tool: string }) => string | null, error?: (line: string) => void }} [deps]
+ */
+export function warnStaleCheckout(here, { stale = staleCheckoutWarning, error = (line) => console.error(line) } = {}) {
+  const line = stale(here, { tool: 'precheck.mjs' });
+  if (line) error(line);
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 if (isMain) {
-  // First on stderr when this checkout is behind origin/develop (#4664, as contract.mjs #4574): an old
-  // checkout's precheck does not know the table step.
-  const stale = staleCheckoutWarning(HERE, { tool: 'precheck.mjs' });
-  if (stale) console.error(stale);
+  // First on stderr when this checkout is behind origin/develop (#4664, as contract.mjs #4574).
+  warnStaleCheckout(HERE, { stale: (dir) => staleCheckoutWarning(dir, { tool: 'precheck.mjs' }) });
   process.exit(main(process.argv.slice(2), { waitHeavy: heavyWaiter({ label: 'precheck', precheckPeers: false }) }));
 }
