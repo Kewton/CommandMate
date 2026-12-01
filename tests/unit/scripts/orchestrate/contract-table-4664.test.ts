@@ -12,7 +12,10 @@
  *   generation prints `note:` in series, two to a wave (orchestrate.md, plan-check.md 1-4), for a
  *   suite that widens; a table line does not widen the tests.
  *
- * Nothing reads the sidecar in 2a (precheck is PR-2b). Every directory is under os.tmpdir().
+ * precheck reads the sidecar from PR-2b. F9 (PR-2b): the sidecar is synced before anything is
+ * written out, so a sync that fails (a --worktree that does not exist, a tasks directory that
+ * cannot be made) exits 1 with nothing on stdout and no contract file — never a contract printed
+ * and then exit 1. Every directory is under os.tmpdir().
  *
  * @vitest-environment node
  */
@@ -316,5 +319,56 @@ describe('G8: only --worktree touches the sidecar, whatever the output', () => {
     expect(fs.existsSync(path.join(cwd, '.commandmate', 'tasks', 'table-4664.json'))).toBe(false);
     expect(run.stderr).toMatch(/sidecar/);
     expect(run.stderr).toMatch(/--worktree/);
+  });
+});
+
+describe('F9: the sidecar is synced before the contract is written out', () => {
+  /** A worktree whose `.commandmate/tasks` cannot be a directory (a file is in the way). */
+  function blocked(): string {
+    const wt = tempDir();
+    fs.mkdirSync(path.join(wt, '.commandmate'), { recursive: true });
+    fs.writeFileSync(path.join(wt, '.commandmate', 'tasks'), 'not a directory\n');
+    return wt;
+  }
+
+  it('positive: --stdout --worktree whose sidecar cannot be written — exit 1, nothing on stdout, the reason on stderr', () => {
+    const wt = blocked();
+    const run = generate(withTable, ['--worktree', wt, '--stdout'], wt);
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toMatch(/sidecar/);
+  });
+
+  it('positive: --out --worktree whose sidecar cannot be written — exit 1, no contract file', () => {
+    const wt = blocked();
+    const out = path.join(tempDir(), 'c.yaml');
+    const run = generate(withTable, ['--worktree', wt, '--out', out], wt);
+    expect(run.status).toBe(1);
+    expect(fs.existsSync(out)).toBe(false);
+    expect(run.stdout).not.toMatch(/contract written/);
+  });
+
+  it('positive: --stdout --worktree that does not exist — exit 1, nothing on stdout, and the directory is not made', () => {
+    const missing = path.join(tempDir(), 'no-such-worktree');
+    const run = generate(withTable, ['--worktree', missing, '--stdout'], missing);
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('');
+    expect(fs.existsSync(missing)).toBe(false);
+  });
+
+  it('negative: a worktree that can hold the sidecar — exit 0, the YAML on stdout, the sidecar written', () => {
+    const wt = tempDir();
+    const run = generate(withTable, ['--worktree', wt, '--stdout'], wt);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(contractYaml(normalizeConfig(withTable)));
+    expect(fs.existsSync(run.sidecar)).toBe(true);
+  });
+
+  it('negative: a config with no sidecar to write and a --worktree that does not exist — exit 0 as today, nothing made', () => {
+    const missing = path.join(tempDir(), 'no-such-worktree');
+    const run = generate({ ...base, scope: ['docs/x/**'] }, ['--worktree', missing, '--stdout'], missing);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(contractYaml(normalizeConfig({ ...base, scope: ['docs/x/**'] })));
+    expect(fs.existsSync(missing)).toBe(false);
   });
 });

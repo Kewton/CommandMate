@@ -15,10 +15,15 @@
  *
  * The git the judge sees is a model of a small history (`fakeGit`). It answers only the calls
  * listed there, spelled exactly; any other call throws, so a judge that reads git in another way
- * fails here rather than passing on a guess. In 2a nothing calls the judge (the marker file does
- * not exist and precheck is not wired: PR-2b), which the last block pins: the marker is absent,
- * no file under scripts/, src/ or bin/ but table-contract.mjs names `judgeTable`, and only
- * contract.mjs imports table-contract.mjs (PR-2b widens the last two when it wires precheck).
+ * fails here rather than passing on a guess. PR-2b adds the marker file and wires precheck, which
+ * the last block pins: the marker is in the repository, `judgeTable` is named only by
+ * table-contract.mjs and precheck.mjs, and table-contract.mjs is imported by contract.mjs,
+ * precheck.mjs and pr-common.mjs.
+ *
+ * PR-2b's rows (carry-4664-pr2b.md): F4 a sidecar of a broken shape (and a writers.grep that would
+ * backtrack for ever) is a fail, never an exception or a hang; F5 a root git cannot read is a fail,
+ * not not-applicable; F6 a branch with no non-merge commit of its own is a fail; F7 a writer's name
+ * counts as a whole word only; F8 `import type` and a comment do not import the oracle.
  *
  * AREA_PATHS is held glob by glob to AREA_PATH_ROWS of the oracle (written by hand): each glob's
  * own path lands in the expected areas, only that glob of its area reaches it, and the oracle has
@@ -100,14 +105,18 @@ interface Commit {
 interface Branch {
   /** First-parent order, oldest first. */
   commits: Commit[];
-  rootMarker: boolean;
+  /** The marker at the root; 'unreadable': git cannot read the root (a shallow boundary, no parent). */
+  rootMarker: boolean | 'unreadable';
 }
 
 /**
  * The git calls a judge may make, spelled exactly:
  *
  *   rev-list --reverse --first-parent --no-merges <base>..HEAD      the branch's own commits
- *   cat-file -e <first>^:<marker>                                    the marker at the root
+ *   cat-file -e <first>^:<marker>                                    the marker at the root (2a)
+ *   ls-tree --name-only <first>^ -- <marker>                         the marker at the root: a line
+ *                                                                    when there, empty when not,
+ *                                                                    a failure when the root is unreadable
  *   diff-tree --no-commit-id --name-only -r <first>                  the first commit's files
  *   log --first-parent --no-merges --format=%H <first>..HEAD -- <p…> later commits on the closure
  *   log -1 --format=%B <sha>                                         a commit's body
@@ -119,7 +128,7 @@ interface Branch {
 function fakeGit(branch: Branch) {
   const calls: string[][] = [];
   const ordinary = branch.commits.filter((commit) => commit.parents === 1);
-  const first = ordinary[0];
+  const first = ordinary[0] as Commit | undefined;
   const after = (sha: string) => branch.commits.slice(branch.commits.findIndex((commit) => commit.sha === sha) + 1);
   const same = (args: string[], expected: string[]) => args.length === expected.length && args.every((a, i) => a === expected[i]);
   const git = (args: string[]): string => {
@@ -127,9 +136,15 @@ function fakeGit(branch: Branch) {
     if (same(args, ['rev-list', '--reverse', '--first-parent', '--no-merges', `${BASE}..HEAD`])) {
       return ordinary.map((commit) => `${commit.sha}\n`).join('');
     }
+    if (!first) throw new Error(`fake git: no non-merge commit to answer git ${args.join(' ')}`);
     if (same(args, ['cat-file', '-e', `${first.sha}^:${TABLE_GATE_MARKER}`])) {
+      if (branch.rootMarker === 'unreadable') throw new Error(`fatal: Not a valid object name ${first.sha}^`);
       if (branch.rootMarker) return '';
       throw new Error(`fatal: path '${TABLE_GATE_MARKER}' does not exist in '${first.sha}^'`);
+    }
+    if (same(args, ['ls-tree', '--name-only', `${first.sha}^`, '--', TABLE_GATE_MARKER])) {
+      if (branch.rootMarker === 'unreadable') throw new Error(`fatal: Not a valid object name ${first.sha}^`);
+      return branch.rootMarker ? `${TABLE_GATE_MARKER}\n` : '';
     }
     if (same(args, ['diff-tree', '--no-commit-id', '--name-only', '-r', first.sha])) {
       return first.files.map((file) => `${file}\n`).join('');
@@ -178,6 +193,28 @@ const TEST_TEXT: Record<TestFile, string | null> = {
     "import { oracle } from './other.oracle';",
     "defineTableTest({ name: 't', axes: {}, oracle, run: () => 0 });",
   ].join('\n'),
+  // F8: the oracle's types only; the expectation is the test's own.
+  'type-import-only': [
+    "import { defineTableTest } from '@tests/helpers/table-test';",
+    "import type { Row } from './t-4664.oracle';",
+    "defineTableTest({ name: 't', axes: {}, oracle: (row: Row) => 0, run: () => 0 });",
+  ].join('\n'),
+  'type-specifiers-only': [
+    "import { defineTableTest } from '@tests/helpers/table-test';",
+    "import { type Row } from './t-4664.oracle';",
+    "defineTableTest({ name: 't', axes: {}, oracle: (row: Row) => 0, run: () => 0 });",
+  ].join('\n'),
+  'commented-import': [
+    "import { defineTableTest } from '@tests/helpers/table-test';",
+    "// import { oracle } from './t-4664.oracle';",
+    "defineTableTest({ name: 't', axes: {}, oracle: () => 0, run: () => 0 });",
+  ].join('\n'),
+  // F8 negative: a value beside a type imports the oracle.
+  'mixed-type-value': [
+    "import { defineTableTest } from '@tests/helpers/table-test';",
+    "import { type Row, oracle } from './t-4664.oracle';",
+    "defineTableTest({ name: 't', axes: {}, oracle: (row: Row) => oracle(row), run: () => 0 });",
+  ].join('\n'),
 };
 
 const ORACLE_BASE = "import { ROWS } from './rows';\nexport const oracle = () => ROWS.length;";
@@ -211,6 +248,12 @@ function writersFixture(writers: Writers): WritersFixture {
       };
     case 'none-hit':
       return { writers: grep, files: { 'src/lib/db/reader.ts': 'readFileSync(file);' }, oracleText: ORACLE_BASE };
+    // F7: `db` (unique among the tracked files) appears only inside a longer word.
+    case 'partial-name':
+      return { writers: grep, files: { 'src/lib/db/db.ts': 'fs.writeFileSync(file, data);' }, oracleText: `${ORACLE_BASE}\n// writers: dbx-store` };
+    // F7 negative: the short name as a word of its own.
+    case 'exact-short-name':
+      return { writers: grep, files: { 'src/lib/db/db.ts': 'fs.writeFileSync(file, data);' }, oracleText: `${ORACLE_BASE}\n// writers: db` };
   }
 }
 
@@ -256,6 +299,8 @@ interface Scenario {
   branch: Branch;
   test: TestFile;
   writers: Writers;
+  /** More files of the working tree (tracked). */
+  files?: Record<string, string>;
 }
 
 function judge(scenario: Scenario) {
@@ -267,6 +312,7 @@ function judge(scenario: Scenario) {
     'src/lib/session/y.ts': 'export const y = 1;',
     'src/components/x.tsx': 'export const X = 1;',
     ...fixture.files,
+    ...(scenario.files ?? {}),
   };
   const testText = TEST_TEXT[scenario.test];
   if (testText !== null) texts[TEST] = testText;
@@ -331,6 +377,11 @@ function sidecarOf(decl: Decl, item: Item, extra: Record<string, unknown> = {}):
       base.risk = { areas: ['data', 'send'] };
       base.table = TABLE;
       break;
+    // F4: not a shape contract.mjs writes.
+    case 'malformed':
+      base.risk = { areas: ['data'] };
+      base.table = true;
+      break;
   }
   return { ...base, ...extra };
 }
@@ -345,6 +396,9 @@ const CHANGED_FILES: Record<Changed, { changed: string[]; deleted: string[] }> =
 
 const label = (value: unknown) => String(value);
 
+/** F6: the branch's first-parent line is one merge (the work came in by `git merge --no-ff`). */
+const MERGE_ONLY: Commit = { sha: sha(5), parents: 2, files: [DATA_FILE], body: "Merge branch 'work'" };
+
 // ---------------------------------------------------------------------------
 // Table A — is the branch judged, and did it declare?
 // ---------------------------------------------------------------------------
@@ -353,9 +407,9 @@ defineTableTest<TableObservation>({
   name: 'judgeTable: changed files × marker × sidecar × --item (#4664 J1〜J13, J20)',
   axes: {
     changed: { values: ['ui', 'data', 'data+send', 'api-send', 'marker-deleted'], neutral: 'ui', label },
-    marker: { values: ['head+root', 'head-only', 'neither'], neutral: 'head+root', label },
+    marker: { values: ['head+root', 'head-only', 'neither', 'head+root-unreadable', 'head+no-own'], neutral: 'head+root', label },
     decl: {
-      values: ['none', 'scope-only', 'waiver', 'waiver-blank', 'risk-data-no-table', 'risk-data', 'risk-data-send'],
+      values: ['none', 'scope-only', 'waiver', 'waiver-blank', 'risk-data-no-table', 'risk-data', 'risk-data-send', 'malformed'],
       neutral: 'none',
       label,
     },
@@ -375,7 +429,10 @@ defineTableTest<TableObservation>({
       item: 'pr2',
       sidecar: sidecarOf(row.decl as Decl, row.item as Item),
       headMarker: marker !== 'neither' && row.changed !== 'marker-deleted',
-      branch: { commits: history('tests-only', 'none'), rootMarker: marker === 'head+root' },
+      branch: {
+        commits: marker === 'head+no-own' ? [MERGE_ONLY] : history('tests-only', 'none'),
+        rootMarker: marker === 'head+root' ? true : marker === 'head+root-unreadable' ? 'unreadable' : false,
+      },
       test: 'ok',
       writers: 'null',
     });
@@ -390,7 +447,12 @@ defineTableTest<TableObservation>({
 defineTableTest<TableObservation>({
   name: 'judgeTable: the table check — test × first commit × later commits × writers (#4664 J13〜J19, (i))',
   axes: {
-    test: { values: ['ok', 'absent', 'no-mouth', 'no-oracle-import'], neutral: 'ok', label },
+    test: {
+      values: ['ok', 'absent', 'no-mouth', 'no-oracle-import', 'type-import-only', 'type-specifiers-only', 'commented-import', 'mixed-type-value'],
+      neutral: 'ok',
+      label,
+      alike: [{ value: 'mixed-type-value', reason: 'F8 陰性: 型の横に値を import していれば oracle を import している' }],
+    },
     first: { values: ['tests-only', 'with-src'], neutral: 'tests-only', label },
     later: {
       values: ['none', 'oracle-no-trailer', 'oracle-trailer', 'oracle-blank-trailer', 'helper-no-trailer', 'merge-as-parent', 'merge-hand-edit'],
@@ -402,10 +464,13 @@ defineTableTest<TableObservation>({
       ],
     },
     writers: {
-      values: ['null', 'all-named', 'one-unnamed', 'route-word-only', 'none-hit'],
+      values: ['null', 'all-named', 'one-unnamed', 'route-word-only', 'none-hit', 'partial-name', 'exact-short-name'],
       neutral: 'null',
       label,
-      alike: [{ value: 'all-named', reason: 'J16: 当たりが全部名前つきなら writers の無い表と同じく ok' }],
+      alike: [
+        { value: 'all-named', reason: 'J16: 当たりが全部名前つきなら writers の無い表と同じく ok' },
+        { value: 'exact-short-name', reason: 'F7 陰性: 短い名前でも語として出ていれば名前つき' },
+      ],
     },
   },
   oracle: tableCheckOracle,
@@ -666,10 +731,10 @@ describe('the sidecar', () => {
   });
 });
 
-describe('2a changes no verdict (I4, I6)', () => {
-  it('the marker is scripts/orchestrate/table-gate.json and is not in the repository (PR-2b adds it)', () => {
+describe('2b wires the judge (I4, I6)', () => {
+  it('the marker scripts/orchestrate/table-gate.json is in the repository (PR-2b adds it)', () => {
     expect(TABLE_GATE_MARKER).toBe('scripts/orchestrate/table-gate.json');
-    expect(fs.existsSync(path.join(REPO_ROOT, TABLE_GATE_MARKER))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(REPO_ROOT, TABLE_GATE_MARKER), 'utf8'))).toEqual({ version: 1, since: '#4664 PR-2b' });
   });
 
   it('table-contract.mjs runs nothing itself: git comes in through the caller (no child_process)', () => {
@@ -678,7 +743,7 @@ describe('2a changes no verdict (I4, I6)', () => {
     expect(source).not.toMatch(/from '\.\/contract\.mjs'/);
   });
 
-  it('nothing calls the judge yet: only table-contract.mjs names judgeTable, only contract.mjs imports table-contract.mjs', () => {
+  it('precheck calls the judge: judgeTable is named by table-contract.mjs and precheck.mjs only; contract.mjs, precheck.mjs and pr-common.mjs import table-contract.mjs', () => {
     const files: string[] = [];
     const walk = (rel: string) => {
       for (const entry of fs.readdirSync(path.join(REPO_ROOT, rel), { withFileTypes: true })) {
@@ -690,7 +755,95 @@ describe('2a changes no verdict (I4, I6)', () => {
     };
     for (const root of ['scripts', 'src', 'bin']) walk(root);
     const text = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
-    expect(files.filter((file) => /\bjudgeTable\b/.test(text(file)))).toEqual(['scripts/orchestrate/table-contract.mjs']);
-    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file)))).toEqual(['scripts/orchestrate/contract.mjs']);
+    expect(files.filter((file) => /\bjudgeTable\b/.test(text(file))).sort()).toEqual([
+      'scripts/orchestrate/precheck.mjs',
+      'scripts/orchestrate/table-contract.mjs',
+    ]);
+    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file))).sort()).toEqual([
+      'scripts/orchestrate/contract.mjs',
+      'scripts/orchestrate/pr-common.mjs',
+      'scripts/orchestrate/precheck.mjs',
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F4: a sidecar of a shape contract.mjs never writes is a fail — not an exception, not a hang
+// ---------------------------------------------------------------------------
+
+describe('F4: the sidecar\'s shape is checked before it is used', () => {
+  const malformed: Array<[string, Record<string, unknown>]> = [
+    ['table is not a mapping', { risk: { areas: ['data'] }, table: true }],
+    ['table.test is not a path', { risk: { areas: ['data'] }, table: { test: 1, oracle: ORACLE, writers: null } }],
+    ['table.oracle is missing', { risk: { areas: ['data'] }, table: { test: TEST, writers: null } }],
+    ['table.test climbs out with ..', { risk: { areas: ['data'] }, table: { test: 'tests/../src/x.test.ts', oracle: ORACLE, writers: null } }],
+    ['risk is a string', { risk: 'data', table: TABLE }],
+    ['risk.areas is not a list', { risk: { areas: 'data' }, table: TABLE }],
+    ['risk.areas names no area', { risk: { areas: ['nope'] }, table: TABLE }],
+    ['risk has both areas and none', { risk: { areas: ['data'], none: '理由' }, table: TABLE }],
+    ['writers.grep is not a regular expression', { risk: { areas: ['data'] }, table: { ...TABLE, writers: { grep: '(', under: 'src' } } }],
+    ['writers.grep is longer than 200 characters', { risk: { areas: ['data'] }, table: { ...TABLE, writers: { grep: 'a'.repeat(201), under: 'src' } } }],
+    ['writers.under climbs out', { risk: { areas: ['data'] }, table: { ...TABLE, writers: { grep: 'x', under: '../src' } } }],
+  ];
+  for (const [what, fields] of malformed) {
+    it(`${what}: fail sidecar-malformed, no exception`, () => {
+      let outcome: ReturnType<typeof judge> | undefined;
+      expect(() => {
+        outcome = judge(declared({ sidecar: { ...sidecarOf('risk-data', 'null'), ...fields } }));
+      }).not.toThrow();
+      expect(outcome!.result.verdict).toBe('fail');
+      expect(observe(outcome!.result, outcome!.calls).codes).toEqual(['sidecar-malformed']);
+    });
+  }
+
+  // A pattern with nested quantifiers backtracks exponentially on a near miss: the judge must not run it.
+  for (const grep of ['(a+)+$', '([a-z]*)*$', '(a|aa)+$']) {
+    it(`writers.grep ${grep} (catastrophic backtracking): fail sidecar-malformed without running it`, () => {
+      const scenario = declared({
+        sidecar: sidecarOf('risk-data', 'null', { table: { ...TABLE, writers: { grep, under: 'src' } } }),
+        files: { 'src/lib/db/near-miss.ts': `${'a'.repeat(22)}!` },
+      });
+      const { result, calls } = judge(scenario);
+      expect(result.verdict).toBe('fail');
+      expect(observe(result, calls).codes).toEqual(['sidecar-malformed']);
+    }, 20_000);
+  }
+
+  it('a sidecar that is not an object (a list): fail sidecar-malformed', () => {
+    const { result } = judge(declared({ sidecar: [] as unknown as Record<string, unknown> }));
+    expect(result.verdict).toBe('fail');
+    expect(result.reasons.map((reason: { code: string }) => reason.code)).toEqual(['sidecar-malformed']);
+  });
+
+  it('negative: the sidecar contract.mjs writes (risk areas, table with writers) is not malformed', () => {
+    const writers = { grep: 'writeFileSync\\(', under: 'src' };
+    const { result } = judge(declared({ writers: 'all-named', sidecar: sidecarOf('risk-data', 'null', { table: { ...TABLE, writers } }) }));
+    expect(result).toMatchObject({ verdict: 'ok', reasons: [] });
+  });
+
+  it('negative: a waiver sidecar (risk.none, table null) is not malformed', () => {
+    expect(judge(declared({ sidecar: sidecarOf('waiver', 'null') })).result.verdict).toBe('ok');
+  });
+
+  it('negative (I4): a malformed sidecar on a branch whose root has no marker is not judged', () => {
+    const { result } = judge(declared({ sidecar: { ...sidecarOf('risk-data', 'null'), table: true }, branch: { commits: history('tests-only', 'none'), rootMarker: false } }));
+    expect(result.verdict).toBe('not-applicable');
+  });
+
+  it('the reason names what is wrong in the sidecar', () => {
+    expect(messages(declared({ sidecar: { ...sidecarOf('risk-data', 'null'), table: true } }))).toMatch(/table/);
+  });
+});
+
+describe('F5 / F6: the root, said in the reasons', () => {
+  it('F5: an unreadable root names the first commit', () => {
+    const text = messages(declared({ branch: { commits: history('tests-only', 'none'), rootMarker: 'unreadable' } }));
+    expect(text).toContain(sha(1));
+  });
+
+  it('F6: a branch of merges only says that it has no commit of its own', () => {
+    const { result } = judge(declared({ branch: { commits: [MERGE_ONLY], rootMarker: true } }));
+    expect(result.verdict).toBe('fail');
+    expect(result.reasons.map((reason: { code: string }) => reason.code)).toEqual(['no-own-commit']);
   });
 });

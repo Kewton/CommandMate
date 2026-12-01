@@ -1,5 +1,5 @@
 /**
- * The reference reading of `judgeTable` (Issue #4664 PR-2a).
+ * The reference reading of `judgeTable` (Issue #4664 PR-2a; the rows of F4〜F8 are PR-2b's).
  *
  * It imports nothing from scripts/ or src/: the areas of the fixture files and the order of the
  * checks are written out here as the design states them (design-4664-pr2.md r2 §3-3, §3-4) —
@@ -7,8 +7,12 @@
  *   1. no changed file in the five areas, and no `risk` / `table` in the sidecar → not-applicable;
  *   2. the marker (`scripts/orchestrate/table-gate.json`) is not in the working tree (= HEAD):
  *      deleting it is a fail, otherwise not-applicable — decided without git. With the marker in
- *      HEAD, git is read for the branch's root (the first parent of its first non-merge commit);
- *      no marker there → not-applicable (I4);
+ *      HEAD, git is read for the branch's root (the first parent of its first non-merge commit):
+ *      no non-merge commit on the first-parent line → fail `no-own-commit` (F6); a root git cannot
+ *      read (a shallow boundary, no parent) → fail `root-unreadable` (F5); no marker there →
+ *      not-applicable (I4);
+ *   2b. a sidecar whose shape is not the one contract.mjs writes (`table: true`, a writers.grep that
+ *      is not a short, safe regular expression, …) → fail `sidecar-malformed` (F4);
  *   3. a sidecar whose `item` is set and differs from `--item` → fail `other-item`;
  *   4. a changed file in the five areas and no sidecar / no `risk` → fail `no-contract`;
  *   5. `risk.none` with a reason → ok and waived; a blank reason → fail `blank-waiver`;
@@ -16,7 +20,9 @@
  *      `table` → `no-table` (both are collected, the step fails if either is there);
  *   7. the table itself: every finding is collected (`test-missing`, `test-no-mouth`,
  *      `test-no-oracle-import`, `first-commit`, `table-change-missing`, `table-change-blank`,
- *      `writer-unnamed`, `writers-none`).
+ *      `writer-unnamed`, `writers-none`). The test imports the oracle only by a value import — an
+ *      `import type`, a clause of type specifiers only, a commented-out line do not count (F8); a
+ *      writer's name counts only as a whole word, not inside a longer one (F7).
  *
  * A step that fails stops the judgement; a later step adds nothing.
  */
@@ -36,7 +42,7 @@ export interface TableObservation {
 }
 
 export type Changed = 'ui' | 'data' | 'data+send' | 'api-send' | 'marker-deleted';
-export type Marker = 'head+root' | 'head-only' | 'neither';
+export type Marker = 'head+root' | 'head-only' | 'neither' | 'head+root-unreadable' | 'head+no-own';
 export type Decl =
   | 'none'
   | 'scope-only'
@@ -44,7 +50,8 @@ export type Decl =
   | 'waiver-blank'
   | 'risk-data-no-table'
   | 'risk-data'
-  | 'risk-data-send';
+  | 'risk-data-send'
+  | 'malformed';
 export type Item = 'null' | 'same' | 'other';
 
 /**
@@ -94,7 +101,13 @@ export function applicabilityOracle(row: TableRow): TableObservation {
     if (changed === 'marker-deleted') return observed('fail', ['marker-deleted'], areas, false);
     return observed('not-applicable', [], areas, false);
   }
+  // F6: no non-merge commit of its own — the root cannot be found.
+  if (marker === 'head+no-own') return observed('fail', ['no-own-commit'], areas, true);
+  // F5: the root is there but git cannot read it.
+  if (marker === 'head+root-unreadable') return observed('fail', ['root-unreadable'], areas, true);
   if (marker !== 'head+root') return observed('not-applicable', [], areas, true);
+  // 2b (F4)
+  if (decl === 'malformed') return observed('fail', ['sidecar-malformed'], areas, true);
   // 3
   const sidecar = decl !== 'none';
   if (sidecar && item === 'other') return observed('fail', ['other-item'], areas, true);
@@ -113,7 +126,15 @@ export function applicabilityOracle(row: TableRow): TableObservation {
   return observed('ok', [], areas, true);
 }
 
-export type TestFile = 'ok' | 'absent' | 'no-mouth' | 'no-oracle-import';
+export type TestFile =
+  | 'ok'
+  | 'absent'
+  | 'no-mouth'
+  | 'no-oracle-import'
+  | 'type-import-only'
+  | 'type-specifiers-only'
+  | 'commented-import'
+  | 'mixed-type-value';
 export type FirstCommit = 'tests-only' | 'with-src';
 export type Later =
   | 'none'
@@ -123,14 +144,16 @@ export type Later =
   | 'helper-no-trailer'
   | 'merge-as-parent'
   | 'merge-hand-edit';
-export type Writers = 'null' | 'all-named' | 'one-unnamed' | 'route-word-only' | 'none-hit';
+export type Writers = 'null' | 'all-named' | 'one-unnamed' | 'route-word-only' | 'none-hit' | 'partial-name' | 'exact-short-name';
 
 /**
  * Table B: the table check (step 7) on a branch that changed `src/lib/db/x.ts` and declared
  * `risk: [data]` with a table. Every finding of step 7 is collected, so each axis adds its own:
  *
  *   - test: absent → `test-missing`; no `defineTableTest(` → `test-no-mouth`; does not import the
- *     oracle → `test-no-oracle-import`;
+ *     oracle → `test-no-oracle-import`, and so does a test that names the oracle only in
+ *     `import type`, in a clause of type specifiers only, or in a comment (F8); a clause with a
+ *     value beside a type (`{ type Row, oracle }`) imports it;
  *   - the first commit must change files under tests/ only, the test and the oracle among them;
  *   - a later non-merge commit that changes the oracle, or a tests/ file the oracle imports (the
  *     closure), needs `table-change: <reason>` in its body (blank → `table-change-blank`); a merge
@@ -138,14 +161,17 @@ export type Writers = 'null' | 'all-named' | 'one-unnamed' | 'route-word-only' |
  *     body has none;
  *   - every file `writers.grep` hits under `under` must be named in the test or the oracle: by its
  *     basename when that is unique among the tracked files, by its path otherwise. No hit at all
- *     is `writers-none`.
+ *     is `writers-none`. The name counts as a whole word only: `dbx-store` does not name `db.ts`
+ *     (F7), `db` does.
  */
 export function tableCheckOracle(row: TableRow): TableObservation {
   const codes: string[] = [];
   const test = row.test as TestFile;
   if (test === 'absent') codes.push('test-missing');
   if (test === 'no-mouth') codes.push('test-no-mouth');
-  if (test === 'no-oracle-import') codes.push('test-no-oracle-import');
+  if (test === 'no-oracle-import' || test === 'type-import-only' || test === 'type-specifiers-only' || test === 'commented-import') {
+    codes.push('test-no-oracle-import');
+  }
 
   if ((row.first as FirstCommit) === 'with-src') codes.push('first-commit');
 
@@ -156,7 +182,7 @@ export function tableCheckOracle(row: TableRow): TableObservation {
   if (later === 'oracle-blank-trailer') codes.push('table-change-blank');
 
   const writers = row.writers as Writers;
-  if (writers === 'one-unnamed' || writers === 'route-word-only') codes.push('writer-unnamed');
+  if (writers === 'one-unnamed' || writers === 'route-word-only' || writers === 'partial-name') codes.push('writer-unnamed');
   if (writers === 'none-hit') codes.push('writers-none');
 
   return observed(codes.length > 0 ? 'fail' : 'ok', codes, ['data'], true);
