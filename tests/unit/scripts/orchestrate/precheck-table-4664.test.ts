@@ -26,6 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { STEPS, main, parseNote } from '../../../../scripts/orchestrate/precheck.mjs';
+import * as precheckModule from '../../../../scripts/orchestrate/precheck.mjs';
 import { TABLE_GATE_MARKER, sidecarHash } from '../../../../scripts/orchestrate/table-contract.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
@@ -283,6 +284,13 @@ describe('judged: the step table (M2〜M4, M9)', () => {
     expect(r.checks.every((check) => /^(node scripts\/changelog-fragments\.mjs|npx eslint|npx tsc|npx vitest)/.test(check))).toBe(true);
   });
 
+  it('M3 (I6, P3-4): the table step adds no command — the checks equal those of the same branch with table: false', () => {
+    const judged = precheck(tableFirst());
+    const unjudged = precheck(tableFirst(), [], { table: false });
+    expect(parseNote(judged.note).table).toBe('ok');
+    expect(judged.checks).toEqual(unjudged.checks);
+  });
+
   it('M4: a waiver — table=ok and table-waiver=<12 hex of the reason>, which parseNote does not read as a step', () => {
     const repo = repoFrom({ marker: true });
     commit(repo, { [DATA]: 'export const x = 1;\n' }, 'feat: data');
@@ -368,5 +376,20 @@ describe('M17: the entry warns from a stale checkout, as contract.mjs does', () 
     const source = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate/precheck.mjs'), 'utf8');
     const entry = source.slice(source.lastIndexOf('const isMain'));
     expect(entry).toMatch(/staleCheckoutWarning\([^)]*tool: 'precheck\.mjs'/);
+  });
+
+  it('P3-1 (M18): the warning reaches stderr — warnStaleCheckout hands staleCheckoutWarning\'s line to error, and the entry calls it', () => {
+    const warn = (precheckModule as Record<string, unknown>).warnStaleCheckout as
+      | ((here: string, deps: { stale: (dir: string, opts: { tool: string }) => string | null; error: (line: string) => void }) => void)
+      | undefined;
+    expect(typeof warn).toBe('function');
+    const printed: string[] = [];
+    warn!('/here', { stale: (dir, opts) => `stale ${dir} ${opts.tool}`, error: (line) => printed.push(line) });
+    expect(printed).toEqual(['stale /here precheck.mjs']);
+    const quiet: string[] = [];
+    warn!('/here', { stale: () => null, error: (line) => quiet.push(line) });
+    expect(quiet).toEqual([]);
+    const source = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate/precheck.mjs'), 'utf8');
+    expect(source.slice(source.lastIndexOf('const isMain'))).toMatch(/warnStaleCheckout\(HERE/);
   });
 });

@@ -12,7 +12,11 @@
  *      read (a shallow boundary, no parent) → fail `root-unreadable` (F5); no marker there →
  *      not-applicable (I4);
  *   2b. a sidecar whose shape is not the one contract.mjs writes (`table: true`, a writers.grep that
- *      is not a short, safe regular expression, …) → fail `sidecar-malformed` (F4);
+ *      is not a short, safe regular expression, a list instead of a mapping, …) → fail
+ *      `sidecar-malformed` (F4). I-A (re-instruction r2): with the marker in HEAD this holds also
+ *      where the root has no marker, and a broken sidecar is never step 1's "nothing declared" —
+ *      not-applicable is left for a branch with the marker in neither HEAD nor the root (and not
+ *      deleted), and for a change in no area with no sidecar;
  *   3. a sidecar whose `item` is set and differs from `--item` → fail `other-item`;
  *   4. a changed file in the five areas and no sidecar / no `risk` → fail `no-contract`;
  *   5. `risk.none` with a reason → ok and waived; a blank reason → fail `blank-waiver`;
@@ -51,7 +55,8 @@ export type Decl =
   | 'risk-data-no-table'
   | 'risk-data'
   | 'risk-data-send'
-  | 'malformed';
+  | 'malformed'
+  | 'not-mapping';
 export type Item = 'null' | 'same' | 'other';
 
 /**
@@ -92,9 +97,11 @@ export function applicabilityOracle(row: TableRow): TableObservation {
   const item = row.item as Item;
   const areas = CHANGED_AREAS[changed];
   const declares = decl !== 'none' && decl !== 'scope-only';
+  // I-A: a sidecar of a broken shape is never "nothing declared".
+  const broken = decl === 'malformed' || decl === 'not-mapping';
 
   // 1
-  if (areas.length === 0 && !declares) return observed('not-applicable', [], areas, false);
+  if (areas.length === 0 && !declares && !broken) return observed('not-applicable', [], areas, false);
   // 2: deleting the marker leaves HEAD without it whatever the axis says.
   const headMarker = changed !== 'marker-deleted' && marker !== 'neither';
   if (!headMarker) {
@@ -105,9 +112,10 @@ export function applicabilityOracle(row: TableRow): TableObservation {
   if (marker === 'head+no-own') return observed('fail', ['no-own-commit'], areas, true);
   // F5: the root is there but git cannot read it.
   if (marker === 'head+root-unreadable') return observed('fail', ['root-unreadable'], areas, true);
-  if (marker !== 'head+root') return observed('not-applicable', [], areas, true);
+  // I-A: the marker in HEAD — a broken sidecar is a fail even where the root has no marker.
+  if (marker !== 'head+root') return broken ? observed('fail', ['sidecar-malformed'], areas, true) : observed('not-applicable', [], areas, true);
   // 2b (F4)
-  if (decl === 'malformed') return observed('fail', ['sidecar-malformed'], areas, true);
+  if (broken) return observed('fail', ['sidecar-malformed'], areas, true);
   // 3
   const sidecar = decl !== 'none';
   if (sidecar && item === 'other') return observed('fail', ['other-item'], areas, true);
@@ -273,3 +281,150 @@ export const AREA_PATH_ROWS: AreaPathRow[] = [
   { area: 'gate', pattern: 'package.json', file: 'package.json', areas: ['gate'] },
   { area: 'gate', pattern: '.claude/commands/orchestrate.md', file: '.claude/commands/orchestrate.md', areas: ['gate'] },
 ];
+
+// ---------------------------------------------------------------------------
+// I-A (re-instruction r2): inputs that cannot be read, on a real repository
+// ---------------------------------------------------------------------------
+
+/**
+ * One input the judgement reads, broken (or not): the sidecar (absent, not JSON, of another shape),
+ * the root (a shallow boundary), the marker (deleted — alone, and with a sidecar that is not JSON:
+ * b-P2-1), git (its first call of the judge fails), the closure (a file of it cannot be read) and the
+ * judge (a git call in the middle of the table check fails).
+ */
+export type BrokenInput =
+  | 'none'
+  | 'sidecar-absent'
+  | 'sidecar-not-json'
+  | 'sidecar-shape'
+  | 'root-unreadable'
+  | 'marker-deleted'
+  | 'marker-deleted+not-json'
+  | 'git-fails'
+  | 'closure-unreadable'
+  | 'judge-throws';
+/** The marker in HEAD and at the branch's root: `head-only` is a branch from before 2b, refreshed. */
+export type MarkerAt = 'head+root' | 'head-only' | 'neither';
+/** Where the verdict is used: precheck's table step, merge-pr's R2, publish-pr's R6. */
+export type GateStage = 'precheck' | 'merge-pr-r2' | 'publish-pr-r6';
+
+/** What a stage does with the branch: whether it lets it through, and the table step it acted on. */
+export interface GateObservation {
+  pass: boolean;
+  /** The step `table` of the precheck record the stage acted on; '-' when the step is not there. */
+  table: 'ok' | 'fail' | '-';
+}
+
+/** The inputs merge-pr R2 and publish-pr R6 do not read (they compare the sidecar's hash only). */
+export const NOT_READ_BY_STAGES: readonly BrokenInput[] = ['root-unreadable', 'git-fails', 'closure-unreadable', 'judge-throws'];
+
+/**
+ * The fixture: a branch that put the table first, then changed `src/lib/db/x.ts`, with a sidecar
+ * declaring `risk: [data]` and the table — ok when judged. I-A:
+ *
+ *   - the marker deleted (with any sidecar) → fail;
+ *   - the marker in HEAD and at the root → every broken input is a fail; the absent sidecar too, as
+ *     the change is in an area (`no-contract`);
+ *   - the marker in HEAD only (I4: the root decides) → a sidecar that cannot be read or is of another
+ *     shape, a root git cannot read, git failing — all read before the root's answer — are a fail;
+ *     an absent sidecar is today's not-applicable (I4), and the closure and the table check, never
+ *     read on such a branch, change nothing;
+ *   - the marker in neither (and not deleted) → not-applicable, whatever is broken.
+ *
+ * merge-pr R2 and publish-pr R6 hold a precheck record to the sidecar now: a record taken before the
+ * input broke is never used for a sidecar that differs (absent, unreadable, another shape) or for a
+ * HEAD it was not taken on (the deletion is a commit). They run (R2) or ask for (R6, then published
+ * again) the precheck, and act on its answer — the same answer as precheck's. A not-applicable
+ * judgement of an unreadable sidecar (the marker in neither) is not stale for ever: R6 lets it
+ * through as precheck did.
+ */
+export function gateOracle(row: TableRow): GateObservation {
+  const input = row.input as BrokenInput;
+  const marker = row.marker as MarkerAt;
+  const pass = (table: GateObservation['table']): GateObservation => ({ pass: table !== 'fail', table });
+
+  if (input === 'marker-deleted' || input === 'marker-deleted+not-json') return pass('fail');
+  if (marker === 'neither') return pass('-');
+  if (marker === 'head+root') return pass(input === 'none' ? 'ok' : 'fail');
+  // head-only
+  if (input === 'sidecar-not-json' || input === 'sidecar-shape' || input === 'root-unreadable' || input === 'git-fails') return pass('fail');
+  return pass('-');
+}
+
+// ---------------------------------------------------------------------------
+// I-B (re-instruction r2): how a reference is written, read from the syntax tree
+// ---------------------------------------------------------------------------
+
+/** One way a file names another (`<spec>`: the oracle from the test, or rows.ts from the oracle). */
+export type ImportForm =
+  | 'import-named'
+  | 'import-default'
+  | 'import-namespace'
+  | 'import-side-effect'
+  | 'import-mixed-type-value'
+  | 'export-named-from'
+  | 'export-star-from'
+  | 'export-star-as-from'
+  | 'dynamic-import'
+  | 'require'
+  | 'import-equals-require'
+  | 'none'
+  | 'import-type'
+  | 'import-type-specifiers'
+  | 'import-type-equals-require'
+  | 'export-type-from'
+  | 'export-type-specifiers-from'
+  | 'export-type-star-from'
+  | 'line-comment'
+  | 'block-comment'
+  | 'midline-comment'
+  | 'string-literal'
+  | 'template-literal'
+  | 'dynamic-import-non-literal';
+/** The file named: the oracle (from the test) or a helper the oracle imports (the closure's edge). */
+export type ImportTarget = 'oracle' | 'helper';
+
+/**
+ * The forms that load the file at run time (I-B): a value import (named, default, namespace, a bare
+ * `import '<spec>'`, a clause with a value beside a type), `export … from` and `export * from`, a
+ * dynamic `import('<spec>')` of a string literal, `require('<spec>')` and `import x = require(…)`.
+ */
+export const VALUE_FORMS: readonly ImportForm[] = [
+  'import-named',
+  'import-default',
+  'import-namespace',
+  'import-side-effect',
+  'import-mixed-type-value',
+  'export-named-from',
+  'export-star-from',
+  'export-star-as-from',
+  'dynamic-import',
+  'require',
+  'import-equals-require',
+];
+
+/** The judge's answer on one form. */
+export interface ImportObservation {
+  verdict: 'ok' | 'fail';
+  codes: string[];
+}
+
+/**
+ * A branch with the marker, the table first, then `src/lib/db/x.ts`, `risk: [data]` and the table.
+ * Only the one line naming the target changes:
+ *
+ *   - target oracle: the test names the oracle in `form` and takes its expectation from its own
+ *     `() => 0` otherwise. A form of VALUE_FORMS imports the oracle (ok); any other — a type, a
+ *     comment anywhere on a line, a string or a template, a specifier that is not a literal — does
+ *     not (`test-no-oracle-import`);
+ *   - target helper: the oracle names `rows.ts` in `form`, and a later commit changes rows.ts with no
+ *     `table-change:`. A form of VALUE_FORMS puts rows.ts in the closure (`table-change-missing`);
+ *     any other does not, and the branch is ok.
+ */
+export function importFormOracle(row: TableRow): ImportObservation {
+  const loads = VALUE_FORMS.includes(row.form as ImportForm);
+  if ((row.target as ImportTarget) === 'oracle') {
+    return loads ? { verdict: 'ok', codes: [] } : { verdict: 'fail', codes: ['test-no-oracle-import'] };
+  }
+  return loads ? { verdict: 'fail', codes: ['table-change-missing'] } : { verdict: 'ok', codes: [] };
+}

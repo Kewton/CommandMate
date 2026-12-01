@@ -382,6 +382,9 @@ function sidecarOf(decl: Decl, item: Item, extra: Record<string, unknown> = {}):
       base.risk = { areas: ['data'] };
       base.table = true;
       break;
+    // I-A: not even a mapping — no risk, no table to read, and still not "nothing declared".
+    case 'not-mapping':
+      return [] as unknown as Record<string, unknown>;
   }
   return { ...base, ...extra };
 }
@@ -409,7 +412,7 @@ defineTableTest<TableObservation>({
     changed: { values: ['ui', 'data', 'data+send', 'api-send', 'marker-deleted'], neutral: 'ui', label },
     marker: { values: ['head+root', 'head-only', 'neither', 'head+root-unreadable', 'head+no-own'], neutral: 'head+root', label },
     decl: {
-      values: ['none', 'scope-only', 'waiver', 'waiver-blank', 'risk-data-no-table', 'risk-data', 'risk-data-send', 'malformed'],
+      values: ['none', 'scope-only', 'waiver', 'waiver-blank', 'risk-data-no-table', 'risk-data', 'risk-data-send', 'malformed', 'not-mapping'],
       neutral: 'none',
       label,
     },
@@ -825,8 +828,19 @@ describe('F4: the sidecar\'s shape is checked before it is used', () => {
     expect(judge(declared({ sidecar: sidecarOf('waiver', 'null') })).result.verdict).toBe('ok');
   });
 
-  it('negative (I4): a malformed sidecar on a branch whose root has no marker is not judged', () => {
+  it('I-A (r2; was the I4 negative): a malformed sidecar with the marker in HEAD and none at the root is a fail', () => {
     const { result } = judge(declared({ sidecar: { ...sidecarOf('risk-data', 'null'), table: true }, branch: { commits: history('tests-only', 'none'), rootMarker: false } }));
+    expect(result.verdict).toBe('fail');
+    expect(result.reasons.map((reason: { code: string }) => reason.code)).toEqual(['sidecar-malformed']);
+  });
+
+  it('negative (I4): a well-formed sidecar on the same branch is not judged', () => {
+    const { result } = judge(declared({ branch: { commits: history('tests-only', 'none'), rootMarker: false } }));
+    expect(result.verdict).toBe('not-applicable');
+  });
+
+  it('negative (I-A): a malformed sidecar with the marker in neither HEAD nor the root is not judged', () => {
+    const { result } = judge(declared({ sidecar: { ...sidecarOf('risk-data', 'null'), table: true }, headMarker: false, branch: { commits: history('tests-only', 'none'), rootMarker: false } }));
     expect(result.verdict).toBe('not-applicable');
   });
 
