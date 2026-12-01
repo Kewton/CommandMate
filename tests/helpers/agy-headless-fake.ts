@@ -94,12 +94,11 @@ export async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promi
   }
 }
 
-/** A pid that is not alive any more (a node that exited). */
-export function deadPid(): number {
-  const result = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
-  if (typeof result.pid !== 'number') throw new Error('could not start a node to take a dead pid from');
-  return result.pid;
-}
+/**
+ * A pid that is not alive any more: the one definition in tests/helpers/dead-pid.ts (#4544),
+ * re-exported so the callers of this harness keep their import.
+ */
+export { deadPid } from './dead-pid';
 
 /** A long-lived node process (a stand-in for a previous run's agy). */
 export function spawnLiveProcess(): { pid: number } {
