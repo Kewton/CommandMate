@@ -26,7 +26,11 @@
  * `setImmediate`; the positive control and the `waitForModalSettled` tests do
  * hold, and assert what they held (a slice is queued, and releasing it is what
  * attaches the listener / lets the wait resolve), so the file cannot go green on
- * an emulation that did nothing.
+ * an emulation that did nothing. In the positive control the `waitFor(panel in
+ * the DOM)` returns at once because the window is already made — it only shows
+ * that such a DOM-only wait hands control back inside the window; that the drain
+ * can come before the Scheduler's slice is #4413's CI record and the helper's
+ * note, kept as the premise, not proven here.
  *
  * @vitest-environment jsdom
  */
@@ -38,7 +42,7 @@ interface ModalSchedulerControl {
   hold(): void;
   /** Stop queueing: later slices pass through to the real `setImmediate`. */
   release(): void;
-  /** Drop whatever is queued and stop holding (from `afterEach`). */
+  /** Stop holding and run whatever is queued, so the Scheduler settles (from `afterEach`). */
   reset(): void;
   /** How many held slices are waiting to run. */
   queued(): number;
@@ -71,8 +75,15 @@ const modalScheduler: ModalSchedulerControl = vi.hoisted(() => {
       holding = false;
     },
     reset: () => {
+      // Never drop held slices: the Scheduler is mid-work-loop while a slice is
+      // queued (`isMessageLoopRunning` stays true), so discarding it leaves the
+      // loop stopped and every later slice of the file stuck (#4680 review P2-2).
+      // Release first, then run them, so the file's remaining tests flow as usual.
       holding = false;
-      queue.length = 0;
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (next) realSetImmediate(next);
+      }
     },
     queued: () => queue.length,
     pumpOne: () => {
@@ -222,16 +233,25 @@ async function waitForQueuedSlice(): Promise<void> {
  * commit slices until the panel is in the DOM, leaving the passive-effect slice
  * — the one that adds Modal's Escape listener — queued. That is the window a
  * loaded machine reaches by chance; here it is reached on every machine.
+ *
+ * The window is asserted, not assumed: the panel must be committed and NOT yet
+ * settled (the listener is still held). If the commit never reaches the DOM, this
+ * throws rather than handing back a window with no panel — otherwise a test that
+ * starts here and "does not resolve while held" would pass for the wrong reason
+ * (nothing to find), hiding the mutation it is meant to catch (#4680 review P2-1).
  */
 async function openAndHoldEffects(props: { autoFocusInside?: boolean } = {}): Promise<HTMLElement> {
   modalScheduler.hold();
   const opener = renderAndOpen(props);
   await waitForQueuedSlice();
   for (let attempt = 0; attempt < 20 && screen.queryByTestId('modal-panel') === null; attempt += 1) {
-    if (modalScheduler.queued() === 0) await waitForQueuedSlice();
+    if (modalScheduler.queued() === 0) throw new Error('the Scheduler stopped before the panel was committed');
     modalScheduler.pumpOne();
     await modalScheduler.tick();
   }
+  const panel = screen.queryByTestId('modal-panel');
+  if (panel === null) throw new Error('the panel was never committed while the effects were held');
+  if (isModalSettled(panel)) throw new Error('the modal settled while the effects were supposedly still held');
   return opener;
 }
 
@@ -242,8 +262,11 @@ async function releaseAndPump(): Promise<void> {
   await modalScheduler.tick();
 }
 
-afterEach(() => {
+afterEach(async () => {
+  // Drained, not dropped (see reset): one tick runs the released slices before
+  // RTL unmounts, so a test that failed mid-hold cannot stall the file's loop.
   modalScheduler.reset();
+  await modalScheduler.tick();
   onClose.mockClear();
   outerOnClose.mockClear();
 });
