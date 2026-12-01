@@ -1,0 +1,399 @@
+/**
+ * The table contract of the five high-risk areas, and its one judge (Issue #4664 PR-2a).
+ *
+ * docs/orchestrate/team.md §6-2 says a change to one of five areas — the send path and relay,
+ * locks, data (migrations, DB writes), the public API and CLI contract, the gate and verification
+ * definitions — is written from the start as invariants + a table test of every combination,
+ * red first. This module is the code's copy of that rule:
+ *
+ * - `RISK_AREAS`: the five names, as team.md writes them (I7: a docs test binds the two);
+ * - `AREA_PATHS`: the five as paths (Q1 of 12-01: wide). `AREA_EXCLUSIONS`: files that carry a
+ *   marker of an area (`sendKeys(`, a DB write, `acquire…Lock`) but are deliberately outside it,
+ *   each with a reason (I8: a guard test binds the two to the tree);
+ * - the sidecar `<worktree>/.commandmate/tasks/table-<issue>.json` contract.mjs writes from a
+ *   config's `risk` / `table` (git ignores it);
+ * - `judgeTable`: the one judge. `requireReason`: the one reason check (routes, `risk.none`,
+ *   `table-change:`).
+ *
+ * Nothing calls `judgeTable` in PR-2a: precheck is wired in PR-2b, which also adds the marker
+ * `TABLE_GATE_MARKER`. A branch whose root has no marker is never judged (I4), so merging 2a
+ * changes no verdict. The judge runs nothing itself — git, the working tree and the import graph
+ * come in through its input (I6); this module spawns no process and does not import contract.mjs.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { matchesPath } from './glob-path.mjs';
+
+/** The five areas of team.md §6-2, in its order and its words (I7). */
+export const RISK_AREAS = Object.freeze({
+  send: '送信の経路と relay',
+  lock: 'ロック',
+  data: 'データ（migration・DB の書き込み）',
+  'public-contract': '公開の API と CLI の契約',
+  gate: 'ゲートと検証の定義',
+});
+
+/**
+ * The five areas as scope globs (read as the scope gate reads them: `[` `]` literal). Wide on
+ * purpose (human decision 12-01 Q1); a change that hits one by accident declares
+ * `risk: { none: "<reason>" }`.
+ */
+export const AREA_PATHS = Object.freeze({
+  send: [
+    'src/lib/session/**',
+    'src/lib/tmux/**',
+    'src/lib/relay/**',
+    'src/lib/send-outcome/**',
+    'src/lib/cli-tools/**',
+    'src/lib/polling/**',
+    'src/lib/prompt-answer-sender.ts',
+    'src/lib/session-key-sender.ts',
+    'src/lib/timer-manager.ts',
+    'src/app/api/worktrees/[id]/{send,direct-input,special-keys,interrupt,respond,prompt-response,terminal}/**',
+    'src/hooks/{useSpecialKeys,useDirectInput}.ts',
+    'src/types/{terminal-keys,cli-tool-contracts}.ts',
+  ],
+  lock: [
+    '**/*-lock.{ts,tsx,mjs,sh}',
+    '**/*-lock-*.{ts,mjs}',
+    '**/machine-lock*',
+    'src/lib/updates/**',
+    'scripts/flow/flow.mjs',
+  ],
+  data: [
+    'src/lib/db/**',
+    'src/lib/job-executor.ts',
+    'src/lib/mem/**',
+    'src/lib/push/{delivery-health,prompt-card-state}.ts',
+    'src/lib/schedule-manager.ts',
+    'src/lib/skills/{installed-state,operation-audit}.ts',
+    'src/lib/cron-parser.ts',
+    'scripts/init-and-migrate.ts',
+    'scripts/migrate-*.ts',
+    'scripts/clean-duplicate-messages.ts',
+    'scripts/cleanup-startup-banner-rows.mjs',
+    'scripts/history/**',
+  ],
+  'public-contract': [
+    'src/app/api/**',
+    'src/cli/**',
+    'bin/**',
+    'src/types/**',
+    'src/lib/ws-server.ts',
+    'src/lib/realtime/**',
+    'src/lib/tasks/contract-parser.ts',
+  ],
+  gate: [
+    '.commandmate/verify.yaml',
+    '.github/workflows/**',
+    'src/lib/verification/**',
+    'scripts/orchestrate/**',
+    'scripts/{run-related-unit-tests,changelog-fragments,count-suppressions,run-lint-sh-if-changed,check-claudemd-size}.mjs',
+    'tests/unit/guards/**',
+    'tests/helpers/table-test.ts',
+    'eslint.config.*',
+    'tsconfig*.json',
+    'vitest.config.*',
+    'package.json',
+    '.claude/commands/orchestrate.md',
+  ],
+});
+
+/**
+ * Files that carry an area's marker but are outside AREA_PATHS on purpose (I8). Read by the guard
+ * tests/unit/guards/area-paths-markers-4664.test.ts only; a pattern here never removes a file
+ * from an area.
+ */
+export const AREA_EXCLUSIONS = Object.freeze({
+  'src/components/worktree/{NavigationButtons,UnsentComposerBar}.tsx':
+    '画面が送信の API を呼ぶだけ。打鍵は API の側（src/app/api/worktrees/[id]/… と src/lib/session）で send に当たる',
+  'src/config/cli-tool-timing-config.ts': '待ち時間の定数。send-keys の語はコメントの中だけ',
+  'src/lib/hooks/**': '生成する hook の設定の文字列の中の語。tmux へは打たない',
+  'src/lib/history/user-turn-recorder.ts': '記録の分類のコメントの中の語（tmux send-keys を打つ外のスクリプトの話）。打鍵はしない',
+  'scripts/agent-health/**': '日次の確認の道具（隔離の tmux に打つ）。製品の送信の経路でない',
+  'scripts/canary/**': 'canary の道具（隔離の tmux に打つ）。製品の送信の経路でない',
+  'scripts/spike/**': '実験のスクリプト。製品の経路でない',
+  'scripts/measure-tile-polling/**': '計測の道具（計測用の DB に行を入れる）。製品の DB の書き込みの経路でない',
+});
+
+/** The file whose presence at a branch's root turns the judge on (PR-2b adds it; I4). */
+export const TABLE_GATE_MARKER = 'scripts/orchestrate/table-gate.json';
+
+/**
+ * The one reason check: a non-blank string, returned trimmed. Anything else pushes `message`
+ * once and returns null.
+ *
+ * @param {unknown} value
+ * @param {string} message
+ * @param {string[]} problems
+ * @returns {string | null}
+ */
+export function requireReason(value, message, problems) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    problems.push(message);
+    return null;
+  }
+  return value.trim();
+}
+
+/**
+ * The areas `files` hit, in RISK_AREAS order; only areas with a hit are keys.
+ *
+ * @param {string[]} files repository-relative POSIX paths
+ * @returns {Map<string, string[]>}
+ */
+export function areasOf(files) {
+  /** @type {Map<string, string[]>} */
+  const areas = new Map();
+  for (const area of Object.keys(RISK_AREAS)) {
+    const hit = files.filter((file) => AREA_PATHS[area].some((pattern) => matchesPath(pattern, file)));
+    if (hit.length > 0) areas.set(area, hit);
+  }
+  return areas;
+}
+
+/** @param {string} worktree @param {number | string} issue */
+export function sidecarPath(worktree, issue) {
+  return path.join(worktree, '.commandmate', 'tasks', `table-${issue}.json`);
+}
+
+/** The sidecar, or null when there is none. An unreadable one throws (fail-closed for a reader). */
+export function readSidecar(worktree, issue) {
+  const file = sidecarPath(worktree, issue);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/** @param {string} worktree @param {{ issue: number }} sidecar */
+export function writeSidecar(worktree, sidecar) {
+  const file = sidecarPath(worktree, sidecar.issue);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(sidecar, null, 2)}\n`);
+  return file;
+}
+
+/** Remove the sidecar of `issue`; an absent one is not an error. */
+export function removeSidecar(worktree, issue) {
+  fs.rmSync(sidecarPath(worktree, issue), { force: true });
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * 12 hex characters of the fields the judge reads (`item`, `risk`, `table`, `scopeAreas`). `key`
+ * only names the contract in logs, so a re-instruction (r2 → r3) keeps the hash.
+ */
+export function sidecarHash(sidecar) {
+  const judged = {
+    item: sidecar?.item ?? null,
+    risk: sidecar?.risk ?? null,
+    table: sidecar?.table ?? null,
+    scopeAreas: sidecar?.scopeAreas ?? null,
+  };
+  return crypto.createHash('sha256').update(canonical(judged)).digest('hex').slice(0, 12);
+}
+
+/**
+ * `start` and every file under tests/ it reaches by `importsOf` (value imports, already resolved
+ * to repository paths), transitively; `start` first.
+ *
+ * @param {string} start
+ * @param {(file: string) => string[]} importsOf
+ */
+export function importClosure(start, importsOf) {
+  const seen = [start];
+  for (let i = 0; i < seen.length; i++) {
+    for (const next of importsOf(seen[i])) {
+      if (next.startsWith('tests/') && !seen.includes(next)) seen.push(next);
+    }
+  }
+  return seen;
+}
+
+const lines = (text) => text.split('\n').map((line) => line.trim()).filter(Boolean);
+const withoutExtension = (file) => file.replace(/\.[cm]?[jt]sx?$/, '');
+const TRAILER = /^table-change:(.*)$/m;
+
+/** The specifiers a test file loads, resolved against its directory (`@tests/` is tests/). */
+function specifiersOf(file, text) {
+  const found = [];
+  for (const match of text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"]([^'"]+)['"]/g)) {
+    const spec = match[1];
+    if (spec.startsWith('@tests/')) found.push(`tests/${spec.slice('@tests/'.length)}`);
+    else if (spec.startsWith('.')) found.push(path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)));
+  }
+  return found.map(withoutExtension);
+}
+
+/**
+ * Judge a branch against its table contract.
+ *
+ * @param {{ base: string, changed: string[], deleted: string[], item: string | null,
+ *   sidecar: Record<string, any> | null,
+ *   readFile: (file: string) => string | null, listFiles: (under: string) => string[],
+ *   importsOf: (file: string) => string[], git: (args: string[]) => string }} input
+ * @returns {{ verdict: 'not-applicable' | 'ok' | 'fail', reasons: Array<{ code: string, message: string }>,
+ *   waived?: string, areas: string[] }}
+ */
+export function judgeTable(input) {
+  const { base, changed = [], deleted = [], item = null, sidecar = null, readFile, git } = input;
+  const areaMap = areasOf([...changed, ...deleted]);
+  const areas = [...areaMap.keys()];
+  /** @type {Array<{ code: string, message: string }>} */
+  const reasons = [];
+  const done = (verdict, extra = {}) => ({ verdict, reasons, areas, ...extra });
+  const fail = (code, message) => reasons.push({ code, message });
+  const risk = sidecar?.risk ?? null;
+  const table = sidecar?.table ?? null;
+
+  // 1. Nothing in the five areas and nothing declared: today's verdict (I1).
+  if (areas.length === 0 && !risk && !table) return done('not-applicable');
+
+  // 2. The marker. Without it in HEAD, git is never read (the root is an ancestor of HEAD).
+  if (readFile(TABLE_GATE_MARKER) === null) {
+    if (deleted.includes(TABLE_GATE_MARKER)) {
+      fail('marker-deleted', `${TABLE_GATE_MARKER} を消している（表の契約の照合の印。ゲートの定義の変更）`);
+      return done('fail');
+    }
+    return done('not-applicable');
+  }
+  const own = lines(git(['rev-list', '--reverse', '--first-parent', '--no-merges', `${base}..HEAD`]));
+  if (own.length === 0) return done('not-applicable');
+  const first = own[0];
+  try {
+    git(['cat-file', '-e', `${first}^:${TABLE_GATE_MARKER}`]);
+  } catch {
+    // The branch started before the marker: a refresh merge does not move its root (I4).
+    return done('not-applicable');
+  }
+
+  // 3. A sidecar of another work item.
+  if (sidecar && sidecar.item !== null && sidecar.item !== undefined && sidecar.item !== item) {
+    fail('other-item', `別の work item の表の契約（sidecar の item ${sidecar.item}、--item ${item ?? '(無し)'}）`);
+    return done('fail');
+  }
+
+  // 4. A change in an area with no table contract.
+  if (areas.length > 0 && !risk) {
+    for (const [area, files] of areaMap) {
+      for (const file of files) {
+        fail(
+          'no-contract',
+          `${file} は ${area}（${RISK_AREAS[area]}）。表の契約が無い。設定に risk と table（または risk.none と理由）を書いて --worktree つきで生成し直す`
+        );
+      }
+    }
+    return done('fail');
+  }
+
+  // 5. A waiver.
+  if (risk && typeof risk === 'object' && 'none' in risk) {
+    const problems = [];
+    const reason = requireReason(risk.none, 'risk.none: 免除の理由が空', problems);
+    if (reason === null) {
+      fail('blank-waiver', problems[0]);
+      return done('fail');
+    }
+    return done('ok', { waived: reason });
+  }
+
+  // 6. The declared areas cover the change, and there is a table.
+  const declared = Array.isArray(risk?.areas) ? risk.areas : [];
+  for (const area of areas) {
+    if (!declared.includes(area)) fail('area-not-declared', `${areaMap.get(area).join(', ')} は ${area} に当たるが risk に無い`);
+  }
+  if (!table) fail('no-table', `risk [${declared.join(', ')}] requires table`);
+  if (reasons.length > 0) return done('fail');
+
+  // 7. The table itself.
+  checkTable(input, table, first, fail);
+  return done(reasons.length > 0 ? 'fail' : 'ok');
+}
+
+function checkTable({ readFile, listFiles, importsOf, git }, table, first, fail) {
+  const testText = readFile(table.test);
+  const oracleText = readFile(table.oracle);
+  if (testText === null) {
+    fail('test-missing', `表の試験 ${table.test} が HEAD に無い`);
+  } else {
+    if (!/\bdefineTableTest\s*\(/.test(testText)) fail('test-no-mouth', `${table.test} が defineTableTest を呼んでいない`);
+    if (!specifiersOf(table.test, testText).includes(withoutExtension(table.oracle))) {
+      fail('test-no-oracle-import', `${table.test} が ${table.oracle} を import していない`);
+    }
+  }
+  if (oracleText === null) fail('oracle-missing', `oracle ${table.oracle} が HEAD に無い`);
+
+  // (i) The first commit is the table alone.
+  const firstFiles = lines(git(['diff-tree', '--no-commit-id', '--name-only', '-r', first]));
+  const outside = firstFiles.filter((file) => !file.startsWith('tests/'));
+  const missing = [table.test, table.oracle].filter((file) => !firstFiles.includes(file));
+  if (outside.length > 0 || missing.length > 0) {
+    const what = [outside.length > 0 ? `tests/ の外 ${outside.join(', ')}` : null, missing.length > 0 ? `${missing.join(', ')} が無い` : null]
+      .filter(Boolean)
+      .join('、');
+    fail('first-commit', `1 コミット目 ${first} は表の試験だけのコミットでない（${what}）`);
+  }
+
+  // (i) Later changes to the oracle's closure carry `table-change: <reason>`.
+  const closure = oracleText === null ? [table.oracle] : importClosure(table.oracle, importsOf);
+  const trailer = (sha, why) => {
+    const body = git(['log', '-1', '--format=%B', sha]);
+    const match = TRAILER.exec(body);
+    if (!match) {
+      fail('table-change-missing', `${closure.join(', ')} を ${sha} が変えた（${why}）のに本文に table-change: が無い`);
+      return;
+    }
+    const problems = [];
+    if (requireReason(match[1], `${sha} の table-change: の理由が空`, problems) === null) fail('table-change-blank', problems[0]);
+  };
+  for (const sha of lines(git(['log', '--first-parent', '--no-merges', '--format=%H', `${first}..HEAD`, '--', ...closure]))) {
+    trailer(sha, 'コミット');
+  }
+  const blob = (rev) => {
+    try {
+      return git(['rev-parse', '--verify', '--quiet', rev]).trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  for (const merge of lines(git(['rev-list', '--first-parent', '--merges', `${first}..HEAD`]))) {
+    const edited = closure.some((file) => {
+      const own = blob(`${merge}:${file}`);
+      return own !== blob(`${merge}^1:${file}`) && own !== blob(`${merge}^2:${file}`);
+    });
+    if (edited) trailer(merge, 'merge で両方の親と違う');
+  }
+
+  // (ii') Every writer is named in the test or the oracle.
+  if (table.writers) {
+    const pattern = new RegExp(table.writers.grep);
+    const hits = listFiles(table.writers.under).filter((file) => {
+      const text = readFile(file);
+      return text !== null && pattern.test(text);
+    });
+    if (hits.length === 0) {
+      fail('writers-none', `writers の grep /${table.writers.grep}/ が ${table.writers.under} の下で 1 件も当たらない`);
+      return;
+    }
+    const tracked = listFiles('');
+    const name = (file) => withoutExtension(path.posix.basename(file));
+    const texts = `${testText ?? ''}\n${oracleText ?? ''}`;
+    for (const hit of hits) {
+      const unique = tracked.filter((file) => name(file) === name(hit)).length <= 1;
+      const named = unique ? texts.includes(name(hit)) : texts.includes(hit);
+      if (!named) {
+        fail('writer-unnamed', `書き手 ${hit} が表の試験にも oracle にも出ない（${unique ? `名前 ${name(hit)}` : 'パス'}で書く）`);
+      }
+    }
+  }
+}
