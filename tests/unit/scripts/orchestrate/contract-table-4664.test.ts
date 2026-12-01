@@ -7,13 +7,17 @@
  * - The sidecar `<worktree>/.commandmate/tasks/table-<issue>.json` is written or removed only by a
  *   generation that was given `--worktree` — with `--stdout` and `--out` too. Without
  *   `--worktree` nothing is touched and a note says so.
- * - The scope × AREA_PATHS overlap is a note on stderr only; it never stops a generation.
+ * - The scope × AREA_PATHS overlap is a note on stderr only; it never stops a generation. Its
+ *   lines start `contract: table: #<N>:`, never `contract: note:` — the runbook puts an item whose
+ *   generation prints `note:` in series, two to a wave (orchestrate.md, plan-check.md 1-4), for a
+ *   suite that widens; a table line does not widen the tests.
  *
  * Nothing reads the sidecar in 2a (precheck is PR-2b). Every directory is under os.tmpdir().
  *
  * @vitest-environment node
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,11 +97,27 @@ function generate(config: Record<string, unknown>, args: string[], wt: string): 
 }
 
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'));
-const tableNotes = (stderr: string) => stderr.split('\n').filter((line) => /^contract: note: #4664: table: /.test(line));
+const tableNotes = (stderr: string) => stderr.split('\n').filter((line) => /^contract: table: #4664: /.test(line));
+const noteLines = (stderr: string) => stderr.split('\n').filter((line) => /^contract: note:/.test(line));
+
+/**
+ * sha256 of `contractYaml(normalizeConfig(base))` and of the same with scope ['docs/x/**'], taken
+ * from develop (b63301a33, before PR-2a) — I1: a config without risk / table generates what it did.
+ */
+const DEVELOP_YAML_SHA = {
+  base: 'b5d9850a1f0a3ad0baf2dd541761b5eca3bde93d2c32e62a94d533065531d4b3',
+  docs: '6b41334f5b92656a00f3fb94ce88d841352096fcc2d678149b53b284927b0404',
+};
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 describe('G1 / I1 / I5: a config with no risk and no table', () => {
   it('normalizes to risk: null, table: null', () => {
     expect(normalizeConfig(base)).toMatchObject({ risk: null, table: null });
+  });
+
+  it('generates the YAML develop generated, character for character (the golden of develop)', () => {
+    expect(sha256(contractYaml(normalizeConfig(base)))).toBe(DEVELOP_YAML_SHA.base);
+    expect(sha256(contractYaml(normalizeConfig({ ...base, scope: ['docs/x/**'] })))).toBe(DEVELOP_YAML_SHA.docs);
   });
 
   it('has no table section and no gap where the placeholder was', () => {
@@ -146,6 +166,18 @@ describe('G2: a scope that reaches an area is a note, never a stop', () => {
       table: null,
     });
   });
+
+  it('the table lines are not `contract: note:` lines (they do not put the item in series)', () => {
+    const run = generate({ ...withTable, scope: ['src/lib/db/**', 'tests/unit/scripts/orchestrate/**'] }, ['--stdout'], tempDir());
+    expect(run.status).toBe(0);
+    expect(tableNotes(run.stderr).length).toBeGreaterThan(0);
+    expect(noteLines(run.stderr)).toEqual([]);
+    const noRisk = generate({ ...base, scope: ['src/lib/db/**'] }, ['--stdout'], tempDir());
+    expect(noRisk.status).toBe(0);
+    expect(tableNotes(noRisk.stderr).some((line) => line.includes('data ← "src/lib/db/**"'))).toBe(true);
+    expect(noteLines(noRisk.stderr)).toEqual([]);
+    expect(noRisk.stderr.split('\n').filter((line) => /^contract: note:.*table/.test(line))).toEqual([]);
+  });
 });
 
 describe('G3〜G6: the fields are checked only when written', () => {
@@ -166,6 +198,16 @@ describe('G3〜G6: the fields are checked only when written', () => {
     expect(problems({ ...withTable, table: { test: TEST, oracle: 'tests/unit/scripts/orchestrate/x-4664.ts' } }).join('\n')).toContain('table.oracle');
     expect(problems({ ...withTable, table: { test: 'tests/unit/scripts/orchestrate/x-4664.ts', oracle: ORACLE } }).join('\n')).toContain('table.test');
     expect(problems({ ...withTable, table: { oracle: ORACLE } }).join('\n')).toContain('table.test');
+  });
+
+  it('G5: a test or an oracle path with ".." is refused with its reason, even inside a tests/** scope', () => {
+    const scope = ['tests/**'];
+    const up = problems({ ...withTable, scope, table: { test: 'tests/../src/lib/x-4664.test.ts', oracle: 'tests/unit/x-4664.oracle.ts' } });
+    expect(up).toEqual(['table.test: must not escape the worktree root with ".." (got "tests/../src/lib/x-4664.test.ts")']);
+    const upOracle = problems({ ...withTable, scope, table: { test: 'tests/unit/x-4664.test.ts', oracle: 'tests/unit/../../x-4664.oracle.ts' } });
+    expect(upOracle).toEqual(['table.oracle: must not escape the worktree root with ".." (got "tests/unit/../../x-4664.oracle.ts")']);
+    expect(problems({ ...withTable, scope, table: { test: 'tests/unit/x-4664.test.ts', oracle: 'tests/unit/x-4664.oracle.ts' } })).toEqual([]);
+    expect(problems({ ...withTable, scope, table: { test: 'tests/unit/a..b-4664.test.ts', oracle: 'tests/unit/x-4664.oracle.ts' } })).toEqual([]);
   });
 
   it('G5: writers.grep must be a JS regular expression of at most 200 characters', () => {
@@ -205,6 +247,17 @@ describe('G7 / G9 / G10: the goal', () => {
     expect(section.length - 1).toBeLessThanOrEqual(3);
     const text = section.join('\n');
     for (const word of [TEST, ORACLE, 'table-change:', 'docs/orchestrate/contract.md']) expect(text).toContain(word);
+  });
+
+  it('G7: with writers, the section names the regular expression and the directory, still at most 3 lines', () => {
+    const config = normalizeConfig({ ...withTable, table: { test: TEST, oracle: ORACLE, writers: { grep: 'writeFileSync\\(', under: 'src/lib' } } });
+    const section = tableSection(renderGoal(config));
+    expect(section.length - 1).toBeLessThanOrEqual(3);
+    const line = section.find((l) => l.includes('/writeFileSync\\(/'));
+    expect(line).toBeDefined();
+    expect(line).toContain('`src/lib`');
+    expect(line).toMatch(/名前.*試験か oracle に書く/);
+    expect(tableSection(renderGoal(normalizeConfig(withTable))).some((l) => l.includes('試験か oracle に書く'))).toBe(false);
   });
 
   it('G9: a waiver puts its reason in the section', () => {

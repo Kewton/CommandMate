@@ -161,3 +161,89 @@ export function tableCheckOracle(row: TableRow): TableObservation {
 
   return observed(codes.length > 0 ? 'fail' : 'ok', codes, ['data'], true);
 }
+
+/** One glob of AREA_PATHS, written out by hand, with a path only that glob of its area reaches. */
+export interface AreaPathRow {
+  /** The area the glob is listed under. */
+  area: string;
+  /** The glob, character for character as AREA_PATHS should hold it. */
+  pattern: string;
+  /** A path that, of the globs of `area`, only `pattern` reaches. */
+  file: string;
+  /** Every area the path is in, sorted (a path can sit in two areas). */
+  areas: string[];
+}
+
+/**
+ * Every glob of AREA_PATHS, by hand from the design's table (§3-1, Q1 of 12-01: wide) and the
+ * additions of PR-2a (the lock of scripts/flow/flow.mjs; the data writes of cron-parser and
+ * operation-audit). One row per glob — a glob removed from AREA_PATHS, or mistyped, leaves its
+ * row's path outside the area, and a glob added there without a row here breaks the count.
+ * Globs without a content marker (realtime, ws-server, bin, contract-parser, tsconfig) are here
+ * too: the guard of I8 sees only files that carry a marker.
+ */
+export const AREA_PATH_ROWS: AreaPathRow[] = [
+  { area: 'send', pattern: 'src/lib/session/**', file: 'src/lib/session/claude-session.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/tmux/**', file: 'src/lib/tmux/key-sequence.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/relay/**', file: 'src/lib/relay/relay-delivery.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/send-outcome/**', file: 'src/lib/send-outcome/classify-send-answer.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/cli-tools/**', file: 'src/lib/cli-tools/codex.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/polling/**', file: 'src/lib/polling/auto-yes-manager.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/prompt-answer-sender.ts', file: 'src/lib/prompt-answer-sender.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/session-key-sender.ts', file: 'src/lib/session-key-sender.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/lib/timer-manager.ts', file: 'src/lib/timer-manager.ts', areas: ['send'] },
+  {
+    area: 'send',
+    pattern: 'src/app/api/worktrees/[id]/{send,direct-input,special-keys,interrupt,respond,prompt-response,terminal}/**',
+    file: 'src/app/api/worktrees/[id]/terminal/route.ts',
+    areas: ['public-contract', 'send'],
+  },
+  { area: 'send', pattern: 'src/hooks/{useSpecialKeys,useDirectInput}.ts', file: 'src/hooks/useDirectInput.ts', areas: ['send'] },
+  { area: 'send', pattern: 'src/types/{terminal-keys,cli-tool-contracts}.ts', file: 'src/types/terminal-keys.ts', areas: ['public-contract', 'send'] },
+
+  { area: 'lock', pattern: '**/*-lock.{ts,tsx,mjs,sh}', file: 'scripts/uat/run-lock.sh', areas: ['lock'] },
+  { area: 'lock', pattern: '**/*-lock-*.{ts,mjs}', file: 'src/lib/run-lock-holder.ts', areas: ['lock'] },
+  // `**` reaching zero directories: a lock file at the repository root.
+  { area: 'lock', pattern: '**/machine-lock*', file: 'machine-lock.json', areas: ['lock'] },
+  { area: 'lock', pattern: 'src/lib/updates/**', file: 'src/lib/updates/x.ts', areas: ['lock'] },
+  { area: 'lock', pattern: 'scripts/flow/flow.mjs', file: 'scripts/flow/flow.mjs', areas: ['lock'] },
+
+  { area: 'data', pattern: 'src/lib/db/**', file: 'src/lib/db/migrations.ts', areas: ['data'] },
+  { area: 'data', pattern: 'src/lib/job-executor.ts', file: 'src/lib/job-executor.ts', areas: ['data'] },
+  { area: 'data', pattern: 'src/lib/mem/**', file: 'src/lib/mem/service.ts', areas: ['data'] },
+  { area: 'data', pattern: 'src/lib/push/{delivery-health,prompt-card-state}.ts', file: 'src/lib/push/prompt-card-state.ts', areas: ['data'] },
+  { area: 'data', pattern: 'src/lib/schedule-manager.ts', file: 'src/lib/schedule-manager.ts', areas: ['data'] },
+  { area: 'data', pattern: 'src/lib/skills/{installed-state,operation-audit}.ts', file: 'src/lib/skills/operation-audit.ts', areas: ['data'] },
+  { area: 'data', pattern: 'src/lib/cron-parser.ts', file: 'src/lib/cron-parser.ts', areas: ['data'] },
+  { area: 'data', pattern: 'scripts/init-and-migrate.ts', file: 'scripts/init-and-migrate.ts', areas: ['data'] },
+  { area: 'data', pattern: 'scripts/migrate-*.ts', file: 'scripts/migrate-x.ts', areas: ['data'] },
+  { area: 'data', pattern: 'scripts/clean-duplicate-messages.ts', file: 'scripts/clean-duplicate-messages.ts', areas: ['data'] },
+  { area: 'data', pattern: 'scripts/cleanup-startup-banner-rows.mjs', file: 'scripts/cleanup-startup-banner-rows.mjs', areas: ['data'] },
+  { area: 'data', pattern: 'scripts/history/**', file: 'scripts/history/dedupe-pasted-user-rows.ts', areas: ['data'] },
+
+  { area: 'public-contract', pattern: 'src/app/api/**', file: 'src/app/api/worktrees/[id]/files/route.ts', areas: ['public-contract'] },
+  { area: 'public-contract', pattern: 'src/cli/**', file: 'src/cli/commands/send.ts', areas: ['public-contract'] },
+  { area: 'public-contract', pattern: 'bin/**', file: 'bin/commandmate.js', areas: ['public-contract'] },
+  { area: 'public-contract', pattern: 'src/types/**', file: 'src/types/models.ts', areas: ['public-contract'] },
+  { area: 'public-contract', pattern: 'src/lib/ws-server.ts', file: 'src/lib/ws-server.ts', areas: ['public-contract'] },
+  { area: 'public-contract', pattern: 'src/lib/realtime/**', file: 'src/lib/realtime/terminal-broadcast.ts', areas: ['public-contract'] },
+  { area: 'public-contract', pattern: 'src/lib/tasks/contract-parser.ts', file: 'src/lib/tasks/contract-parser.ts', areas: ['public-contract'] },
+
+  { area: 'gate', pattern: '.commandmate/verify.yaml', file: '.commandmate/verify.yaml', areas: ['gate'] },
+  { area: 'gate', pattern: '.github/workflows/**', file: '.github/workflows/ci-pr.yml', areas: ['gate'] },
+  { area: 'gate', pattern: 'src/lib/verification/**', file: 'src/lib/verification/scope-gate-glob.ts', areas: ['gate'] },
+  { area: 'gate', pattern: 'scripts/orchestrate/**', file: 'scripts/orchestrate/precheck.mjs', areas: ['gate'] },
+  {
+    area: 'gate',
+    pattern: 'scripts/{run-related-unit-tests,changelog-fragments,count-suppressions,run-lint-sh-if-changed,check-claudemd-size}.mjs',
+    file: 'scripts/count-suppressions.mjs',
+    areas: ['gate'],
+  },
+  { area: 'gate', pattern: 'tests/unit/guards/**', file: 'tests/unit/guards/x.test.ts', areas: ['gate'] },
+  { area: 'gate', pattern: 'tests/helpers/table-test.ts', file: 'tests/helpers/table-test.ts', areas: ['gate'] },
+  { area: 'gate', pattern: 'eslint.config.*', file: 'eslint.config.mjs', areas: ['gate'] },
+  { area: 'gate', pattern: 'tsconfig*.json', file: 'tsconfig.server.json', areas: ['gate'] },
+  { area: 'gate', pattern: 'vitest.config.*', file: 'vitest.config.ts', areas: ['gate'] },
+  { area: 'gate', pattern: 'package.json', file: 'package.json', areas: ['gate'] },
+  { area: 'gate', pattern: '.claude/commands/orchestrate.md', file: '.claude/commands/orchestrate.md', areas: ['gate'] },
+];

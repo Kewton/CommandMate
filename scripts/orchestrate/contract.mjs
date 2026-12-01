@@ -696,6 +696,11 @@ function normalizeTable(value, scope, worktree, problems) {
       problems.push(`table.${name}: must be ${what} (got ${got})`);
       return '';
     }
+    // `tests/**` reaches a `..` segment too, so a path that climbs out of tests/ would pass the scope.
+    if (got.split('/').includes('..')) {
+      problems.push(`table.${name}: must not escape the worktree root with ".." (got "${got}")`);
+      return '';
+    }
     if (!inScope(got)) problems.push(`table.${name}: ${got} is outside the scope`);
     return got;
   };
@@ -802,10 +807,15 @@ export function tableSidecar(config) {
   };
 }
 
-/** The `table:` notes of `generate` (a scope in an area with no risk; what was not done without --worktree). */
+/**
+ * The `table:` lines of `generate` (a scope in an area with no risk; what was not done without
+ * --worktree). They start `contract: table:`, not `contract: note:`: the runbook puts an item
+ * whose generation prints `note:` in series (orchestrate.md, plan-check.md 1-4), and these lines
+ * do not widen its tests.
+ */
 export function tableNotes(config, { worktree } = {}) {
   const notes = [];
-  const at = `contract: note: #${config.issue}: table:`;
+  const at = `contract: table: #${config.issue}:`;
   const sidecar = tableSidecar(config);
   if (sidecar && !config.risk && sidecar.scopeAreas.length > 0) {
     const reached = sidecar.scopeAreas.map(({ area, pattern }) => `${area} ← "${pattern}"`).join(', ');

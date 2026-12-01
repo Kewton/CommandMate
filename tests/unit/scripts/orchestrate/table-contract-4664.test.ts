@@ -16,7 +16,13 @@
  * The git the judge sees is a model of a small history (`fakeGit`). It answers only the calls
  * listed there, spelled exactly; any other call throws, so a judge that reads git in another way
  * fails here rather than passing on a guess. In 2a nothing calls the judge (the marker file does
- * not exist and precheck is not wired: PR-2b), which the last block pins.
+ * not exist and precheck is not wired: PR-2b), which the last block pins: the marker is absent,
+ * no file under scripts/, src/ or bin/ but table-contract.mjs names `judgeTable`, and only
+ * contract.mjs imports table-contract.mjs (PR-2b widens the last two when it wires precheck).
+ *
+ * AREA_PATHS is held glob by glob to AREA_PATH_ROWS of the oracle (written by hand): each glob's
+ * own path lands in the expected areas, only that glob of its area reaches it, and the oracle has
+ * as many rows as AREA_PATHS has globs.
  *
  * Every directory is under os.tmpdir() and removed after each test.
  *
@@ -54,6 +60,7 @@ import {
   type TableObservation,
   type TestFile,
   type Writers,
+  AREA_PATH_ROWS,
   applicabilityOracle,
   tableCheckOracle,
 } from './table-contract-4664.oracle';
@@ -557,6 +564,29 @@ describe('RISK_AREAS and AREA_PATHS', () => {
   }
 });
 
+describe('AREA_PATHS glob by glob (AREA_PATH_ROWS, written by hand in the oracle)', () => {
+  const globs = Object.entries(AREA_PATHS as Record<string, readonly string[]>).flatMap(([area, patterns]) =>
+    patterns.map((pattern) => `${area}\t${pattern}`)
+  );
+
+  it('the oracle has one row per glob of AREA_PATHS (a glob added without a row, or a row without its glob, is red)', () => {
+    expect(AREA_PATH_ROWS).toHaveLength(globs.length);
+    expect(new Set(AREA_PATH_ROWS.map((row) => `${row.area}\t${row.pattern}`)).size).toBe(AREA_PATH_ROWS.length);
+    for (const area of Object.keys(RISK_AREAS)) {
+      expect(AREA_PATH_ROWS.filter((row) => row.area === area)).toHaveLength((AREA_PATHS as Record<string, readonly string[]>)[area].length);
+    }
+  });
+
+  for (const row of AREA_PATH_ROWS) {
+    it(`${row.area}: ${row.pattern} — ${row.file} → ${row.areas.join(', ')}, reached by that glob alone`, () => {
+      const map = areasOf([row.file]);
+      expect([...map.keys()].sort()).toEqual(row.areas);
+      const reaching = ((AREA_PATHS as Record<string, readonly string[]>)[row.area] ?? []).filter((pattern) => matchesPath(pattern, row.file));
+      expect(reaching).toEqual([row.pattern]);
+    });
+  }
+});
+
 describe('glob-path: matchesPath reads a pattern as the scope gate does', () => {
   const cases: Array<[string, string]> = [
     ['src/lib/db/**', 'src/lib/db/x.ts'],
@@ -572,6 +602,12 @@ describe('glob-path: matchesPath reads a pattern as the scope gate does', () => 
     ['tsconfig*.json', 'tsconfig.server.json'],
     ['src/{a', 'src/{a'],
     ['scripts/?.mjs', 'scripts/a.mjs'],
+    // `**` reaching zero directories, in more than one place of a pattern.
+    ['**/machine-lock*', 'machine-lock.json'],
+    ['**/*-lock-*.{ts,mjs}', 'x-lock-y.mjs'],
+    ['a/**/b.ts', 'a/b.ts'],
+    ['src/**/x.ts', 'src/x.ts'],
+    ['a/**/b.ts', 'ab.ts'],
   ];
   for (const [pattern, file] of cases) {
     it(`${pattern} vs ${file}: same verdict as ScopeMatcher`, () => {
@@ -640,5 +676,21 @@ describe('2a changes no verdict (I4, I6)', () => {
     const source = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate/table-contract.mjs'), 'utf8');
     expect(source).not.toMatch(/child_process/);
     expect(source).not.toMatch(/from '\.\/contract\.mjs'/);
+  });
+
+  it('nothing calls the judge yet: only table-contract.mjs names judgeTable, only contract.mjs imports table-contract.mjs', () => {
+    const files: string[] = [];
+    const walk = (rel: string) => {
+      for (const entry of fs.readdirSync(path.join(REPO_ROOT, rel), { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+        const next = `${rel}/${entry.name}`;
+        if (entry.isDirectory()) walk(next);
+        else if (/\.(?:[cm]?[jt]sx?)$/.test(entry.name)) files.push(next);
+      }
+    };
+    for (const root of ['scripts', 'src', 'bin']) walk(root);
+    const text = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
+    expect(files.filter((file) => /\bjudgeTable\b/.test(text(file)))).toEqual(['scripts/orchestrate/table-contract.mjs']);
+    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file)))).toEqual(['scripts/orchestrate/contract.mjs']);
   });
 });
