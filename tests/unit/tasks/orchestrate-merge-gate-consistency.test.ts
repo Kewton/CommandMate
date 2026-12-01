@@ -19,6 +19,10 @@
  *
  * ## Why a test rather than trusting the edit
  *
+ * #4666 turned the direction around: merge-pr now waits for every check on every
+ * PR by default, so 6-2 and 6-3 must both say `pending` is waited for (the old
+ * "do not wait, except the last PR" wording is now the stale clause).
+ *
  * Prose contradictions do not fail anything. This file is executed by an LLM,
  * so a stale clause is a live defect with no other detector — the same reason
  * tests/unit/tasks/orchestrate-changelog-fragment-example.test.ts pins 2-4-1's
@@ -70,25 +74,27 @@ describe('/orchestrate: the merge gate says one thing (Issue #2330)', () => {
     expect(body).toMatch(/push run/);
   });
 
-  it('6-3 no longer says `pending` is something to wait for', () => {
+  it('6-3 says `pending` is waited for, as 6-2 does (#4666)', () => {
     const body = section('6-3');
     expect(
       body,
-      '6-3 must not reinstate the wait that 6-2 removes; see the header of this file.'
-    ).not.toMatch(/`pending`\s*は待ち/);
+      '6-3 must say a `pending` check blocks the merge until it settles, as 6-2 does; see the header of this file.'
+    ).toMatch(/`pending`[^。]*マージしない/);
     // …and must not restate it in the stricter form it used to carry, which
     // rejects `pending` by implication.
     expect(body).not.toMatch(/1 つでも\s*`pass`\s*以外/);
   });
 
-  it('6-3 restates 6-2’s exception explicitly, including the last PR', () => {
+  it('6-3 points at 6-2 and says every PR waits for the whole CI (#4666)', () => {
     const body = section('6-3');
     expect(body).toMatch(/`pending`/);
     expect(body).toMatch(/6-2/);
-    expect(body).toMatch(/待たなくてよい/);
-    // The one case that still waits, in both sections, worded the same way.
-    expect(body).toMatch(/最後の 1 本だけ/);
-    expect(section('6-2')).toMatch(/最後の 1 本だけ/);
+    expect(body).not.toMatch(/待たなくてよい/);
+    // Every PR waits, in both sections; the old "only the last PR" wording is gone.
+    expect(body).toMatch(/どの PR も全チェックの合格を待つ/);
+    expect(section('6-2')).toMatch(/どの PR もフル CI の完走を待つ/);
+    expect(body).not.toMatch(/最後の 1 本だけ/);
+    expect(section('6-2')).not.toMatch(/最後の 1 本だけ/);
   });
 
   it('6-3 still rejects `fail` and `cancel` as merge blockers', () => {

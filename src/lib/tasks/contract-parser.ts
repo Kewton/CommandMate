@@ -66,6 +66,22 @@ const PROMPT_TYPE_KEYS: Record<PromptType, true> = {
 
 export const PROMPT_TYPES = Object.keys(PROMPT_TYPE_KEYS) as PromptType[];
 
+/**
+ * Who runs the contract's gates (Issue #4653).
+ *
+ * `agent` — the agent itself, before it reports done (the default, and the only
+ * reading before the field existed). `sender` — the party that sent the
+ * contract, after the agent returns (what /orchestrate's contracts write: the
+ * worker must not run the heavy gates itself). The gates and the verdict are the
+ * same either way; only the sentence the agent reads changes.
+ */
+export const VERIFY_RUN_BY_VALUES = ['agent', 'sender'] as const;
+
+export type VerifyRunBy = (typeof VERIFY_RUN_BY_VALUES)[number];
+
+/** What an omitted `verify.runBy` means. Resolved by {@link resolveVerifyRunBy}, never stored. */
+export const DEFAULT_VERIFY_RUN_BY: VerifyRunBy = 'agent';
+
 export interface TaskContractScope {
   /** Glob patterns, relative to the worktree root, that may be changed. */
   allow: string[];
@@ -97,6 +113,25 @@ export interface TaskContractVerify {
    * Empty when the contract defines none, which is the ordinary case.
    */
   gateDefinitions: VerifyGate[];
+  /**
+   * Who runs the gates (Issue #4653). Left `undefined` when the contract omits
+   * it — the parse result does not fill in the default, so a contract written
+   * before the field existed, a `tasks.contract_json` row snapshotted then, and
+   * a contract that omits it today all read the same. Read it through
+   * {@link resolveVerifyRunBy}.
+   */
+  runBy?: VerifyRunBy;
+}
+
+/**
+ * Who runs this contract's gates, with the default applied (Issue #4653).
+ *
+ * The one place the default is resolved, in the same shape as
+ * `contractGateDefinitions`: `contract` also arrives from `tasks.contract_json`,
+ * where a row written before the field existed has no `runBy` at all.
+ */
+export function resolveVerifyRunBy(verify: Pick<TaskContractVerify, 'runBy'>): VerifyRunBy {
+  return verify.runBy ?? DEFAULT_VERIFY_RUN_BY;
 }
 
 export interface TaskContractAutoYes {
@@ -184,7 +219,7 @@ export const MAX_ALLOW_PROMPT_TYPES = 16;
 
 const TOP_LEVEL_KEYS = ['version', 'title', 'goal', 'scope', 'verify', 'autoYes', 'success'];
 const SCOPE_KEYS = ['allow', 'deny'];
-const VERIFY_KEYS = ['gates', 'gateDefinitions'];
+const VERIFY_KEYS = ['gates', 'gateDefinitions', 'runBy'];
 const AUTO_YES_KEYS = ['mode', 'allowPromptTypes', 'denyPatterns'];
 const SUCCESS_KEYS = [
   'requireWorkEvidence',
@@ -355,6 +390,23 @@ function validateGateDefinitions(value: unknown, issues: string[]): VerifyGate[]
   return validateGateEntries(value, 'verify.gateDefinitions', issues);
 }
 
+/**
+ * Validate `verify.runBy` (Issue #4653): a closed set like `autoYes.mode`, with no
+ * case folding, so a typo cannot quietly tell the agent the wrong party runs
+ * its gates. `undefined` (omitted, or null) leaves the default to
+ * {@link resolveVerifyRunBy}.
+ */
+function validateRunBy(value: unknown, issues: string[]): VerifyRunBy | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !(VERIFY_RUN_BY_VALUES as readonly string[]).includes(value)) {
+    issues.push(
+      `verify.runBy: must be one of ${VERIFY_RUN_BY_VALUES.join(', ')} (got ${describe(value)})`
+    );
+    return undefined;
+  }
+  return value as VerifyRunBy;
+}
+
 function validateVerify(value: unknown, issues: string[]): TaskContractVerify {
   const empty = (): TaskContractVerify => ({ gates: null, gateDefinitions: [] });
   if (value === undefined || value === null) return empty();
@@ -366,9 +418,13 @@ function validateVerify(value: unknown, issues: string[]): TaskContractVerify {
   collectUnknownKeys(value, VERIFY_KEYS, 'verify', issues);
 
   const gateDefinitions = validateGateDefinitions(value.gateDefinitions, issues);
+  const runBy = validateRunBy(value.runBy, issues);
+  // `runBy` is only present when the contract wrote it, so a contract that omits
+  // it parses to exactly what it parsed to before #4653.
   const withDefinitions = (gates: string[] | null): TaskContractVerify => ({
     gates,
     gateDefinitions,
+    ...(runBy !== undefined ? { runBy } : {}),
   });
 
   if (value.gates === undefined || value.gates === null) return withDefinitions(null);

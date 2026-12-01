@@ -1482,6 +1482,7 @@ describe('TerminalSplitPaneContent', () => {
         expect(JSON.parse(posted[0][1].body as string)).toEqual({
           cliToolId: 'claude',
           keys: ['Enter'],
+          operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
         });
       });
     });

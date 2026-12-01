@@ -17,6 +17,17 @@
  *   the request started in: a change of either (an instance switch, ON/OFF by the
  *   CLI, the API or another tab) drops it, and an answer that arrives after such
  *   a change is not shown. A new refusal for the same target is shown as before.
+ * Issue #4481 (K8-I3): the refusal and the in-flight mark are kept per target, so
+ *   the target shown always owns what is shown: an answer goes to the target that
+ *   asked (whatever is shown when it arrives), coming back to a target shows its
+ *   refusal again, and a request held for one target does not hold another's switch.
+ *   The parent may hand the Auto-Yes states of all the instances of the worktree
+ *   (`instanceAutoYes`), so a change of an instance not shown (CLI, API, another
+ *   tab) also drops that instance's refusal. Coming back to a target, its refusal
+ *   is shown again only when the parent read that target's state after the
+ *   refusal (its entry's `readToken` moved); otherwise — and always without
+ *   `instanceAutoYes` — it is dropped (human answer (iii): when it is not known
+ *   whether the refusal still stands, drop it).
  */
 
 'use client';
@@ -99,6 +110,112 @@ export interface AutoYesToggleProps {
    */
   worktreeId?: string;
   instanceId?: string;
+  /**
+   * Issue #4481: the Auto-Yes state of every instance of `worktreeId`, keyed by
+   * instance id (the shown one included; its own state is still `enabled` /
+   * `expiresAt`). Lets a change of an instance not shown drop the refusal it
+   * owns. Optional: omitted, only the shown instance's changes are seen.
+   */
+  instanceAutoYes?: Readonly<Record<string, AutoYesInstanceState>>;
+}
+
+/**
+ * Issue #4481: one instance's Auto-Yes state, as `instanceAutoYes` carries it.
+ * The callers build it inline (a type-only import): many tests replace this
+ * module with a stub that has no other export.
+ */
+export interface AutoYesInstanceState {
+  cliToolId: string;
+  /**
+   * Issue #4481 (iii): an object the parent replaces each time it reads this
+   * instance's state (the same object = not read since). Optional: omitted, no
+   * read is ever known and a refusal is dropped on coming back.
+   */
+  readToken?: object;
+  enabled: boolean;
+  expiresAt: number | null;
+}
+
+
+/**
+ * Issue #4481: what the toggle keeps for one target (worktree, instance, agent).
+ * `knownEnabled` is the ON/OFF last known for it (shown, or handed in
+ * `instanceAutoYes`); `generation` moves on each change of it (#4456);
+ * `refusal` answers its last enabling (#4436).
+ */
+interface TargetRow {
+  knownEnabled: boolean;
+  generation: number;
+  toggling: boolean;
+  refusal: ToolPolicyRefusalView | null;
+  /** Issue #4481 (iii): the last `readToken` known for the target, and the one known when its refusal arrived. */
+  lastToken: object | undefined;
+  refusalToken: object | undefined;
+}
+
+/** What one render knows of a target: its ON/OFF, and its entry's read token when it has an entry. */
+interface KnownState {
+  key: string;
+  enabled: boolean;
+  hasEntry: boolean;
+  token: object | undefined;
+}
+
+const EMPTY_TARGETS: ReadonlyMap<string, TargetRow> = new Map();
+
+const targetKeyOf = (worktreeId: string | undefined, instanceId: string | undefined, cliTool: string | undefined): string =>
+  JSON.stringify([worktreeId ?? '', instanceId ?? '', cliTool ?? '']);
+
+/**
+ * `prev` with each known state: a new row; or — when the ON/OFF differs from
+ * the one known — the next generation without its refusal; or the new read
+ * token. `prev` itself when nothing changes.
+ */
+function withKnownStates(
+  prev: ReadonlyMap<string, TargetRow>,
+  known: readonly KnownState[],
+): ReadonlyMap<string, TargetRow> {
+  let next: Map<string, TargetRow> | null = null;
+  for (const k of known) {
+    const r = (next ?? prev).get(k.key);
+    const lastToken = k.hasEntry ? k.token : r?.lastToken;
+    if (r !== undefined && r.knownEnabled === k.enabled && r.lastToken === lastToken) continue;
+    next ??= new Map(prev);
+    next.set(
+      k.key,
+      r === undefined
+        ? { knownEnabled: k.enabled, generation: 0, toggling: false, refusal: null, lastToken, refusalToken: undefined }
+        : r.knownEnabled !== k.enabled
+          ? { ...r, knownEnabled: k.enabled, generation: r.generation + 1, refusal: null, lastToken }
+          : { ...r, lastToken },
+    );
+  }
+  return next ?? prev;
+}
+
+/**
+ * Issue #4481 (iii): `prev` with the refusal of `key` dropped unless the parent
+ * read that target since the refusal (no token known counts as not read).
+ */
+function withoutUnconfirmedRefusal(prev: ReadonlyMap<string, TargetRow>, key: string): ReadonlyMap<string, TargetRow> {
+  const r = prev.get(key);
+  if (r === undefined || r.refusal === null || r.lastToken !== r.refusalToken) return prev;
+  const next = new Map(prev);
+  next.set(key, { ...r, refusal: null });
+  return next;
+}
+
+/** `prev` with the row of `key` patched; a row never shown is left alone. */
+function patchRow(
+  prev: ReadonlyMap<string, TargetRow>,
+  key: string,
+  patch: Partial<Pick<TargetRow, 'toggling' | 'refusal' | 'refusalToken'>>,
+): ReadonlyMap<string, TargetRow> {
+  const r = prev.get(key);
+  if (r === undefined) return prev;
+  const next = new Map(prev);
+  next.set(key, { ...r, ...patch });
+  return next;
 }
 
 export const AutoYesToggle = memo(function AutoYesToggle({
@@ -114,13 +231,11 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   answerMode,
   worktreeId,
   instanceId,
+  instanceAutoYes,
 }: AutoYesToggleProps) {
   const t = useTranslations('autoYes');
   const [timeRemaining, setTimeRemaining] = useState<string>('');
-  const [toggling, setToggling] = useState(false);
   const [showConfirmDialog, setShowConfirmDialog] = useState(false);
-  // Issue #4436: the refusal of the last enabling, until the next attempt.
-  const [refusal, setRefusal] = useState<ToolPolicyRefusalView | null>(null);
   // Issue #959: latch that flips the UI to OFF the instant the countdown hits
   // 00:00, so the toggle no longer shows ON while the server-side state catches
   // up on the next poll.
@@ -167,53 +282,102 @@ export const AutoYesToggle = memo(function AutoYesToggle({
   // Issue #959: the UI presents as OFF the moment the countdown expires, even
   // before the parent's polled `enabled` prop catches up. Derive a single source
   // of truth so the visual state, click behaviour and countdown all agree.
-  const displayEnabled = enabled && !hasExpired;
+  // Issue #4481: the latch is the component's, not the target's, and is reset by
+  // the countdown effect only after a render. Coming back to a target whose
+  // countdown already ran out would show it ON for that one render, and the
+  // target's row would take it for an ON/OFF change and drop its refusal — so
+  // an expiry already past reads as OFF from the first render too.
+  const now = Date.now();
+  const pastExpiry = enabled && expiresAt !== null && expiresAt - now <= 0;
+  const displayEnabled = enabled && !hasExpired && !pastExpiry;
 
-  // Issue #4456: the target and the shown state a refusal belongs to. Keyed on
-  // `displayEnabled` (not `enabled`): a poll catching up with a local expiry
-  // (#959) changes nothing on screen and must not drop a refusal given since.
-  // Each change of the key starts a new generation; adjusted during render (not
-  // in an effect) so no frame shows a refusal of a target or state since left.
-  const refusalKey = JSON.stringify([worktreeId ?? '', instanceId ?? '', cliToolName ?? '', displayEnabled]);
-  const [refusalScope, setRefusalScope] = useState({ key: refusalKey, generation: 0 });
-  if (refusalScope.key !== refusalKey) {
-    setRefusalScope({ key: refusalKey, generation: refusalScope.generation + 1 });
-    if (refusal !== null) setRefusal(null);
+  // Issue #4481 (K8-I3): one row per target (worktree, instance, agent). The
+  // parents switch the instance in place, so the rows outlive a switch.
+  const targetKey = targetKeyOf(worktreeId, instanceId, cliToolName);
+  const [targets, setTargets] = useState<ReadonlyMap<string, TargetRow>>(EMPTY_TARGETS);
+  // Issue #4456: a row's generation moves on each change of its known ON/OFF
+  // (`displayEnabled`, not `enabled`: a poll catching up with a local expiry,
+  // #959, changes nothing on screen and must not drop a refusal given since),
+  // also one first seen on coming back to the target; that drops the row's
+  // refusal. Issue #4481: the instances not shown are known from
+  // `instanceAutoYes` (an expiry already past reads as OFF there too).
+  // Adjusted during render (not in an effect) so no frame shows a refusal of a
+  // state since left.
+  // The shown target's ON/OFF is `displayEnabled`, never its own entry (r2: the
+  // entry may lag, e.g. a tile's row behind its hook's override); the entry
+  // still brings its read token.
+  const own = instanceAutoYes
+    ? Object.entries(instanceAutoYes).find(([id, s]) => targetKeyOf(worktreeId, id, s.cliToolId) === targetKey)?.[1]
+    : undefined;
+  const known: KnownState[] = [{ key: targetKey, enabled: displayEnabled, hasEntry: own !== undefined, token: own?.readToken }];
+  if (instanceAutoYes) {
+    for (const [id, s] of Object.entries(instanceAutoYes)) {
+      const key = targetKeyOf(worktreeId, id, s.cliToolId);
+      if (key === targetKey) continue;
+      known.push({
+        key,
+        enabled: s.enabled && !(s.expiresAt !== null && s.expiresAt - now <= 0),
+        hasEntry: true,
+        token: s.readToken,
+      });
+    }
   }
-  // Read when an answer arrives (outside any render): the generation now shown.
-  const refusalGenerationRef = useRef(refusalScope.generation);
-  refusalGenerationRef.current = refusalScope.generation;
+  // Issue #4481 (iii): on coming back to a target (a target other than the one
+  // shown in the last render), its refusal stays only if the parent read it since.
+  const [lastShownKey, setLastShownKey] = useState<string | null>(null);
+  const cameBack = lastShownKey !== null && lastShownKey !== targetKey;
+  if (lastShownKey !== targetKey) setLastShownKey(targetKey);
+  const reconcile = (prev: ReadonlyMap<string, TargetRow>): ReadonlyMap<string, TargetRow> => {
+    const r = withKnownStates(prev, known);
+    return cameBack ? withoutUnconfirmedRefusal(r, targetKey) : r;
+  };
+  const reconciled = reconcile(targets);
+  if (reconciled !== targets) setTargets(reconcile);
+  const shownRow = reconciled.get(targetKey);
+  const toggling = shownRow?.toggling ?? false;
+  const refusal = shownRow?.refusal ?? null;
+  // Read when a request starts (outside any render): the generation now shown.
+  const generationRef = useRef(0);
+  generationRef.current = shownRow?.generation ?? 0;
 
   const handleToggle = useCallback(() => {
+    const key = targetKey;
     if (displayEnabled) {
       // OFF: execute directly
-      setToggling(true);
-      onToggle({ enabled: false }).finally(() => setToggling(false));
+      setTargets((prev) => patchRow(prev, key, { toggling: true }));
+      onToggle({ enabled: false }).finally(() => setTargets((prev) => patchRow(prev, key, { toggling: false })));
     } else {
       // ON: show confirmation dialog
-      setRefusal(null);
+      setTargets((prev) => patchRow(prev, key, { refusal: null }));
       setShowConfirmDialog(true);
     }
-  }, [displayEnabled, onToggle]);
+  }, [displayEnabled, onToggle, targetKey]);
 
   const handleConfirm = useCallback((duration: AutoYesDuration, stopPattern?: string, chosenMode?: AutoYesAnswerMode) => {
     setShowConfirmDialog(false);
-    setToggling(true);
+    // Issue #4481: the request belongs to the target shown now; its answer goes
+    // to that row, whatever is shown when it arrives.
+    const key = targetKey;
+    // Issue #4456: the generation this request started in; a refusal answering it
+    // is kept only while that target's shown state has not changed since.
+    const startedIn = generationRef.current;
+    setTargets((prev) => patchRow(prev, key, { toggling: true, refusal: null }));
     // Issue #3863: the dialog names a mode only when it is not the default, and
     // so does this call (an omitted `answerMode` is the default).
-    setRefusal(null);
-    // Issue #4456: the generation this request started in; a refusal answering it
-    // is kept only while the same target and state are still shown.
-    const startedIn = refusalGenerationRef.current;
     onToggle({ enabled: true, duration, stopPattern, ...(chosenMode ? { answerMode: chosenMode } : {}) })
       .catch((err: unknown) => {
         // Only a tool-policy refusal is shown; any other rejection is logged, not shown.
         if (err instanceof ToolPolicyRefusalError) {
-          if (refusalGenerationRef.current === startedIn) setRefusal(err.view);
+          const view = err.view;
+          setTargets((prev) => {
+            const r = prev.get(key);
+            // (iii): the refusal remembers the read it was given after.
+            return r?.generation === startedIn ? patchRow(prev, key, { refusal: view, refusalToken: r.lastToken }) : prev;
+          });
         } else console.error('[AutoYesToggle] Error toggling auto-yes:', err);
       })
-      .finally(() => setToggling(false));
-  }, [onToggle]);
+      .finally(() => setTargets((prev) => patchRow(prev, key, { toggling: false })));
+  }, [onToggle, targetKey]);
 
   const handleCancel = useCallback(() => {
     setShowConfirmDialog(false);

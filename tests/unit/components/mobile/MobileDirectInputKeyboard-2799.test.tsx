@@ -194,6 +194,7 @@ describe('[#2799 §3] special keys stage their vocabulary key', () => {
     expect(calls[0].body).toEqual({
       cliToolId: 'claude',
       events: CASES.map(([, k]) => ({ type: 'key', key: k })),
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
     await act(async () => calls[0].settle());
   });

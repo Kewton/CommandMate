@@ -10,7 +10,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { sendNewTask, type SendNewTaskInput } from '@/lib/new-task/send-new-task';
-import { jsonResponse } from './new-task-fixtures';
+import { jsonResponse, SENT_MESSAGE } from './new-task-fixtures';
 
 const HOUR = 3_600_000;
 
@@ -28,7 +28,7 @@ function fakeRequest() {
   return vi.fn(async (url: string) =>
     url.endsWith('/auto-yes')
       ? jsonResponse({ enabled: true, expiresAt: 123, answerMode: 'careful' })
-      : jsonResponse({ id: 'm1' }, 201),
+      : jsonResponse(SENT_MESSAGE, 201),
   );
 }
 

@@ -83,7 +83,7 @@ import { AppShell } from '@/components/layout/AppShell';
 import { ToastProvider } from '@/components/common/Toast';
 import { useNewTask } from '@/contexts/NewTaskContext';
 import { pushRecentTarget } from '@/lib/new-task/recent-targets';
-import { buildRepositories, buildWorktrees, jsonResponse } from '../../lib/new-task/new-task-fixtures';
+import { SENT_MESSAGE, buildRepositories, buildWorktrees, jsonResponse } from '../../lib/new-task/new-task-fixtures';
 
 const sendCalls: Array<{ url: string; body: unknown }> = [];
 
@@ -128,7 +128,7 @@ beforeEach(() => {
       }
       if (url.endsWith('/send')) {
         sendCalls.push({ url, body: JSON.parse(String(init?.body)) });
-        return jsonResponse({ id: 'm1' }, 201);
+        return jsonResponse(SENT_MESSAGE, 201);
       }
       return jsonResponse({}, 404);
     }),
@@ -163,7 +163,7 @@ describe('[#3511] AppShell mounts New task on the list screens', () => {
     expect(sendCalls).toEqual([
       {
         url: '/api/worktrees/wt-a-main/send',
-        body: { content: 'Summarize the open PRs', cliToolId: 'codex', instanceId: 'codex-2' },
+        body: { content: 'Summarize the open PRs', cliToolId: 'codex', instanceId: 'codex-2', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) },
       },
     ]);
     expect(screen.queryByTestId('new-task-dialog')).toBeNull();

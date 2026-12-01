@@ -249,6 +249,7 @@ describe('[#2369] B. the panel gets one button and neither full pad', () => {
     expect(JSON.parse((init as RequestInit).body as string)).toEqual({
       cliToolId: 'command-code',
       keys: ['Escape'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 
@@ -261,6 +262,7 @@ describe('[#2369] B. the panel gets one button and neither full pad', () => {
       cliToolId: 'command-code',
       keys: ['Escape'],
       instanceId: 'command-code-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 

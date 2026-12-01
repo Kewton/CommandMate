@@ -43,7 +43,9 @@ const ISSUE = 3477;
 const OTHER_ISSUE = 3478;
 const OTHER_ITEM = 'd1';
 const REPO = path.resolve(__dirname, '../../../..');
-const GREEN: Check[] = [{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }];
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
+const GREEN: Check[] = fillCi([{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }]);
 const short = (sha: string) => sha.slice(0, 7);
 
 let tmp: string;
@@ -504,22 +506,23 @@ describe('R4: merge-pr\'s CI wait reads the tool line of the HEAD, not a later h
   const pass = (name: string): Check => ({ name, bucket: 'pass' });
   const pending = (name: string): Check => ({ name, bucket: 'pending' });
 
-  it('R4-build: a tool line that built like CI, then a hand line without build= — Build is not waited for', () => {
+  it('R4-build: a tool line that built like CI, then a hand line without build= — Build is waited for all the same, by the default that waits for every check (#4666)', () => {
     recordWork('P=W', FULL_UNIT);
     writeLine('P=W', { n: 1, writer: 'tool', result: 'ok', head: 'P' }, 'tsc=ok build=ok build-cli=ok build-server=ok related=ok tests=ok');
     writeLine('P=W', { n: 2, writer: 'hand', result: 'ok', head: 'P' }, 'leader note tsc=ok');
-    const fake = treeOf('P=W', { checks: [[pass('Lint'), pending('Build'), pass('Unit Tests')]] });
+    const fake = treeOf('P=W', { checks: [fillCi([pass('Lint'), pending('Build'), pass('Unit Tests')])] });
     const r = runMerge(fake, undefined, ['--ci-timeout', '60']);
     expect(r.prechecks).toHaveLength(0);
-    expect(r.code, r.err).toBe(0);
-    expect(fake.ghCalls('pr merge')).toHaveLength(1);
+    expect(r.code, r.err).toBe(124);
+    expect(r.err).toContain('(waiting for Build)');
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 
   it('R4-unit: a tool line that left the tests to CI, then a hand line saying they ran — Unit Tests is waited for', () => {
     recordWork('P=W', FULL_UNIT);
     writeLine('P=W', { n: 1, writer: 'tool', result: 'ok', head: 'P' }, 'tsc=ok build=ok build-cli=ok build-server=ok related=ci tests=ci');
     writeLine('P=W', { n: 2, writer: 'hand', result: 'ok', head: 'P' }, 'leader note build=ok build-cli=ok build-server=ok related=ok tests=ok');
-    const fake = treeOf('P=W', { checks: [[pass('Lint'), pass('Build'), pending('Unit Tests')]] });
+    const fake = treeOf('P=W', { checks: [fillCi([pass('Lint'), pass('Build'), pending('Unit Tests')])] });
     const r = runMerge(fake, undefined, ['--ci-timeout', '60']);
     expect(r.prechecks).toHaveLength(0);
     expect(r.code, r.err).toBe(124);

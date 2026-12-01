@@ -19,6 +19,7 @@ import type { CLIToolType } from '@/lib/cli-tools/types';
 import { Spinner } from '@/components/ui/Spinner';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import { fetchForHandoffPage, isHandoffPageOperationRefused } from '@/lib/handoff/page-owner';
+import { newSendOperationKey } from '@/types/send-operation-key';
 
 export interface InterruptButtonProps {
   worktreeId: string;
@@ -79,11 +80,14 @@ export const InterruptButton = memo(function InterruptButton({
     setIsLoading(true);
     try {
       // Issue #901: include instanceId so interrupt targets only this split's
-      // session. The primary instance (`=== cliToolId` or omitted) keeps sending
-      // `{ cliToolId }` only, preserving the CLI broadcast behavior.
-      const body = instanceId && instanceId !== cliToolId
-        ? { cliToolId, instanceId }
-        : { cliToolId };
+      // session. The primary instance (`=== cliToolId` or omitted) sends no
+      // `instanceId`, preserving the CLI broadcast behavior.
+      // Issue #4684: one press, one key: a resend of this request carries it.
+      const body = {
+        cliToolId,
+        ...(instanceId && instanceId !== cliToolId ? { instanceId } : {}),
+        operationKey: newSendOperationKey(),
+      };
       // Issue #4345 1c 再指示 1: the 401 reaches the gateway before the status is folded.
       const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/interrupt`, {
         method: 'POST',

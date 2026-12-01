@@ -55,5 +55,6 @@ codex（gpt-6.2-sol）には `/effort` が無い（送ると `Unrecognized comma
 
 - 決定 4c98e7a4: 推論の強さ（審判 high など）を §11 の 1 に反映した（#4460）。行き先は `path:docs/orchestrate/team.md`
 - 決定 89aee71f: `merge-pr` は `--last` が無いと `Build`・`Unit Tests` だけを待つ（それぞれ例外の条件のとき）。E2E を含む全チェックの合格が条件のマージには `--last` を付ける。中身は ci-merge.md の「6-2 「CI が通れば」の許可と全チェックの合格」に反映した（#4460）。この決定の行き先は `path:docs/orchestrate/`（ディレクトリ）で画面から記録できないため、人が行き先を `.md` のファイルに直すか、PM が人へ伝えて閉じ方を決める
+  - 11-29 の人の決定で置き換え（#4666）: merge-pr は既定で全チェックを待ち、`--last` は受けて何もしない。正本は ci-merge.md の同じ節
 
 - 決定 c31c6c68: codex は high のまま、高リスクのレビューは Claude opus を 1 本足す（§11 の 1 に反映。develop へ直接、人 11-19 の許可）

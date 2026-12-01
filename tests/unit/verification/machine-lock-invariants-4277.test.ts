@@ -28,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { acquireMachineLock, machineLockPath } from '@/lib/verification/machine-lock';
+import { deadPid } from '@tests/helpers/dead-pid';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import { acquireMachineLockSync as precheckAcquire } from '../../../scripts/orchestrate/precheck.mjs';
 
@@ -203,12 +204,6 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10000): Promise<voi
 
 const liveTicketOf = (name: string, pid: number) =>
   lockSync.listQueue(lockSync.queueDirOf(root, name)).some((e: { ticket: { pid?: number; done?: boolean } | null }) => e.ticket?.pid === pid && e.ticket.done !== true);
-
-/** A pid that existed and has exited. */
-function deadPid(): number {
-  const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
-  return Number(r.stdout);
-}
 
 function writeTicket(name: string, n: number, ticket: Record<string, unknown>): string {
   const dir = lockSync.queueDirOf(root, name);

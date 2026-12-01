@@ -146,7 +146,7 @@ import { NewTaskProvider } from '@/contexts/NewTaskContext';
 import { NewTaskDialogHost } from '@/components/new-task/NewTaskDialogHost';
 import { ToastProvider } from '@/components/common/Toast';
 import { RECENT_TARGETS_STORAGE_KEY } from '@/lib/new-task/recent-targets';
-import { jsonResponse } from '../../lib/new-task/new-task-fixtures';
+import { jsonResponse, SENT_MESSAGE } from '../../lib/new-task/new-task-fixtures';
 
 const WORKTREE_ID = 'wt-3511-screen';
 
@@ -188,7 +188,7 @@ beforeEach(() => {
       if (path === `/api/worktrees/${WORKTREE_ID}`) return jsonResponse(WORKTREE);
       if (path === `/api/worktrees/${WORKTREE_ID}/send`) {
         sendBodies.push(JSON.parse(String(init?.body)));
-        return jsonResponse({ id: 'm1' }, 201);
+        return jsonResponse(SENT_MESSAGE, 201);
       }
       if (path.endsWith('/messages')) return jsonResponse([]);
       return jsonResponse({ items: [] });
@@ -242,7 +242,7 @@ describe('[#3511] New task on the worktree screen', () => {
     fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
 
     await waitFor(() => expect(nav.push).toHaveBeenCalledWith(`/worktrees/${WORKTREE_ID}?instance=codex`));
-    expect(sendBodies).toEqual([{ content: 'Fix the flaky test', cliToolId: 'codex', instanceId: 'codex' }]);
+    expect(sendBodies).toEqual([{ content: 'Fix the flaky test', cliToolId: 'codex', instanceId: 'codex', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
     await waitFor(() => expect(screen.queryByTestId('new-task-dialog')).toBeNull());
     // The pushed URL selects the sent instance (a fresh request token).
     await waitFor(() =>

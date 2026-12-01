@@ -26,7 +26,9 @@ const ISSUE = 3477;
 /** precheck.mjs's own note: an env= whose manifest is not in the run directory (`missing`), and its options. */
 const TOOL_NOTE = 'tsc=ok tests=ok env=0123456789ab opts=base:origin/develop,kind:refactor,metrics:false,allow-removed:true,build:false';
 const HAND_NOTE = 'leader note: precheck passed (same as the tool) opts=base:origin/develop,kind:-,metrics:false,allow-removed:false,build:false';
-const GREEN: Check[] = [{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }];
+/** The checks as written, with every other check of the whole CI passed (#4666: merge-pr waits for every check). */
+const fillCi = (checks: Check[]): Check[] => [...checks, ...LAST_REQUIRED_CHECKS.filter((name: string) => !checks.some((check) => check.name === name)).map((name: string) => ({ name, bucket: 'pass' }))];
+const GREEN: Check[] = fillCi([{ name: 'Lint', bucket: 'pass' }, { name: 'Build', bucket: 'pass' }, { name: 'Unit Tests', bucket: 'pass' }]);
 
 let tmp: string;
 let runDir: string;
@@ -150,7 +152,7 @@ describe('merge-pr\'s CI wait reads the tool precheck (#4589 M5)', () => {
     recordWork(HEAD_A, FULL_UNIT);
     appendTool(HEAD_A, TOOL_NO_BUILD);
     appendByHand(HEAD_A, HAND_BUILT);
-    const fake = fakeGit({ prs: [openPr()], checks: [[pass('Lint'), pending('Build'), pass('Unit Tests')]] });
+    const fake = fakeGit({ prs: [openPr()], checks: [fillCi([pass('Lint'), pending('Build'), pass('Unit Tests')])] });
     const r = runMerge(fake, '--ci-timeout', '60');
     expect(r.prechecks).toHaveLength(0);
     expect(r.code, r.err).toBe(124);
@@ -161,19 +163,20 @@ describe('merge-pr\'s CI wait reads the tool precheck (#4589 M5)', () => {
     recordWork(HEAD_A, FULL_UNIT);
     appendTool(HEAD_A, TOOL_NO_BUILD);
     appendByHand(HEAD_A, HAND_BUILT);
-    const fake = fakeGit({ prs: [openPr()], checks: [[pass('Lint'), pass('Build'), pending('Unit Tests')]] });
+    const fake = fakeGit({ prs: [openPr()], checks: [fillCi([pass('Lint'), pass('Build'), pending('Unit Tests')])] });
     const r = runMerge(fake, '--ci-timeout', '60');
     expect(r.code, r.err).toBe(124);
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 
-  it('negative control: a tool record that built like CI still waives Build', () => {
+  it('a tool record that built like CI no longer waives Build: the default waits for every check (#4666)', () => {
     recordWork(HEAD_A, FULL_UNIT);
     appendTool(HEAD_A, 'tsc=ok build=ok build-cli=ok build-server=ok related=ok tests=ok');
-    const fake = fakeGit({ prs: [openPr()], checks: [[pass('Lint'), pending('Build'), pass('Unit Tests')]] });
+    const fake = fakeGit({ prs: [openPr()], checks: [fillCi([pass('Lint'), pending('Build'), pass('Unit Tests')])] });
     const r = runMerge(fake, '--ci-timeout', '60');
-    expect(r.code, r.err).toBe(0);
-    expect(fake.ghCalls('pr merge')).toHaveLength(1);
+    expect(r.code, r.err).toBe(124);
+    expect(r.err).toContain('(waiting for Build)');
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
   });
 });
 

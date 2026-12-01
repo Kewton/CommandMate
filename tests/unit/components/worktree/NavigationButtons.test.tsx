@@ -61,7 +61,7 @@ describe('NavigationButtons', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe('/api/worktrees/w-1/special-keys');
-    expect(JSON.parse((options as RequestInit).body as string)).toEqual({ cliToolId: 'codex', keys: ['q'] });
+    expect(JSON.parse((options as RequestInit).body as string)).toEqual({ cliToolId: 'codex', keys: ['q'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 
   it('includes instanceId in the body for a non-primary instance (Issue #869)', async () => {
@@ -70,6 +70,6 @@ describe('NavigationButtons', () => {
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const body = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
-    expect(body).toEqual({ cliToolId: 'codex', keys: ['PageUp'], instanceId: 'codex-2' });
+    expect(body).toEqual({ cliToolId: 'codex', keys: ['PageUp'], instanceId: 'codex-2', operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) });
   });
 });

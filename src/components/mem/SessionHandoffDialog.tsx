@@ -57,7 +57,7 @@
  */
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslations } from 'next-intl';
 import { Button, Modal } from '@/components/ui';
 import { useIsMobile } from '@/hooks/useIsMobile';
@@ -157,6 +157,28 @@ const NO_CHOICES: Readonly<Record<string, HandoffChoice>> = {};
 type Notice = { tone: 'status' | 'alert'; text: string } | null;
 
 /**
+ * Issue #4638 R4 TC7: the notice an opening is seen with by an instance that did not make it or send
+ * for it — a new mount of an opening already made (the `/send`'s expiry unmounted the dialog and the
+ * recovery draws it again, or a route away and back), and the end of a send another instance issued.
+ * A request whose text may have arrived shows `sendUnknown` — read from the one fact, the opening's
+ * `textOutcomeUnknown` (the store), not from a second mark; none while a send is in flight or once
+ * the request no longer waits for the agent. An opening made by the drawn instance and a dialog that
+ * stays drawn keep the notice its own sends set (unchanged).
+ *
+ * Named differences (R4b, review s14 7・8), the mark's fact on a new mount: after the offline stop
+ * that followed a confirmation (TC12: the live dialog says `sendFailed`, the mark stays) a remount
+ * says `sendUnknown`; an opening picked up with 409 `request_open` whose request carries the mark
+ * shows no notice in the instance that made the opening (as before), and `sendUnknown` on a remount.
+ * `created === 'done'` is kept although implied by `view` (a view is only set with or after
+ * `done`; review s14 9): it names that only an opening already made is read.
+ */
+function noticeOnSight(of: HandoffOpening | null, t: (key: string) => string): Notice {
+  return of !== null && of.created === 'done' && of.textOutcomeUnknown && !of.textSending && of.view?.request.state === 'awaiting_agent'
+    ? { tone: 'alert', text: t('mem.handoff.sendUnknown') }
+    : null;
+}
+
+/**
  * The rule for closing lives in `@/lib/handoff/close-rule` (pr2d): every path that makes this
  * dialog go away — the person's, the cancel's answer, the plain stop's end, the page's switch
  * of worktree and its other "end" — asks it. Re-exported for the screens that read it here.
@@ -186,7 +208,6 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
   const actionable = registration === undefined || handoffPageMayStart(registration, registry);
   /** The same, read now (after an await): never the render's value. */
   const registered = useCallback((): boolean => registration === undefined || handoffPageMayStart(registration), [registration]);
-  const [notice, setNotice] = useState<Notice>(null);
   /**
    * Issue #4345 1c 再指示 2 (K1): an operation pressed now — the token the gate reads (this dialog's
    * registration, fixed at the press). Its record capability lets the records of what it sent leave
@@ -229,8 +250,14 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * this instance's state does not outlive that.
    */
   const [localFor, setLocalFor] = useState<HandoffOpeningToken | null>(token);
+  const [notice, setNotice] = useState<Notice>(() => noticeOnSight(opening, t));
   /** Issue #4632: the unknown send's confirmation row is asked for (a press on "send again"). */
   const [confirmResend, setConfirmResend] = useState(false);
+  // Issue #4638 R4b (review s14 4, M8・M9): a token newly shown by a drawn instance is always an
+  // opening begun while this instance is drawn (`created: 'no'`: `beginHandoffOpening` makes every
+  // opening fresh, and the store's commit draws it at once), so its notice on sight is none — the
+  // block keeps its form before the fix. An opening already made is only first seen by a new mount
+  // (the `useState` above).
   if (token !== null && token !== localFor) {
     setLocalFor(token);
     if (localFor !== null) {
@@ -238,6 +265,32 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
       setConfirmResend(false);
     }
   }
+  /**
+   * Issue #4638 R4b (review s14 1, M3): the token of the opening this instance's own `sendText` last
+   * sent for, and the send in flight this instance saw (whose it was). A send this instance did not
+   * issue (made by an instance unmounted since: the `/send`'s expiry unmounted it before its record
+   * landed, and the recovery drew this one while `textSending` was still true) writes its notice on
+   * the unmounted instance; once it ends here (`textSending` true → false) the notice is read again
+   * from the opening's mark by the same rule as on sight. This instance's own send keeps writing its
+   * notice itself (`sendText`: the offline stop's `sendFailed`, TC12, is never overwritten).
+   */
+  const ownSendRef = useRef<HandoffOpeningToken | null>(null);
+  const sendSeenRef = useRef<{ token: HandoffOpeningToken; own: boolean } | null>(null);
+  useEffect(() => {
+    if (token === null) {
+      sendSeenRef.current = null;
+      return;
+    }
+    if (textSending) {
+      if (sendSeenRef.current?.token !== token) sendSeenRef.current = { token, own: ownSendRef.current === token };
+      return;
+    }
+    const seenSend = sendSeenRef.current;
+    sendSeenRef.current = null;
+    if (seenSend === null || seenSend.token !== token || seenSend.own) return;
+    const seen = noticeOnSight(opening, t);
+    if (seen !== null) setNotice(seen);
+  }, [opening, t, textSending, token]);
   /**
    * The worktree the dialog was opened for (pr2d). The page keeps the dialog over a switch of
    * worktree while it holds something; on another worktree's page it is "foreign": its request
@@ -301,12 +354,15 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * ②: send the request's text to the agent, for the opening `of` (its worktree and target).
    * Not once the opening closed or a cancel started (pr2e, PM P3-2): checked before the text goes.
    * Issue #4632 (review s13 P3-3): `confirmed` — the press went through the unknown's confirmation
-   * row. Only a send that actually left clears the "unknown" mark; a gate refusal (`refused`) and an
-   * early return (no send at all) leave it, so the next press asks again.
+   * row. Only a send that actually left clears the "unknown" mark; a gate refusal (`refused`), an
+   * early return (no send at all) and (Issue #4638 R4, review s14) the offline stop (`notLeft`) leave
+   * it, so the next press asks again.
    */
   const sendText = useCallback(
     async (of: HandoffOpening, requestIdToSend: string, body: string, confirmed = false) => {
       if (!handoffTextSendable(of.token)) return;
+      // Issue #4638 R4b: this instance's own send (its notice is written below, not read again on its end).
+      ownSendRef.current = of.token;
       // Issue #4345 1b 再指示 1: held by the opening until the send is recorded (a remount meanwhile
       // offers no "send again" and `handoffTextSendable` refuses a second send).
       patchHandoffOpening(of.token, { textSending: true });
@@ -327,7 +383,8 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
         const recordOwner = operation ? (operation.record() ?? registration) : registration;
         // Issue #4632: a 2xx that does not say whether the text arrived is kept as an unknown, not
         // as a failure: the server records `send-failed` (its `sendState`), and the opening remembers
-        // that a second send must be confirmed first.
+        // that a second send must be confirmed first. Issue #4638 R4: so is a non-2xx that does not
+        // say `not_sent`, the `/login` redirect and a send with no answer (`sendText` reads them).
         const outcomeUnknown = !sent.ok && sent.outcome === 'unknown';
         const marked = sent.ok
           ? await handoffApi.sent(of.worktreeId, requestIdToSend, recordOwner)
@@ -337,7 +394,7 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
         // confirmed send actually left (this point is past the gate).
         if (sent.ok) patchHandoffOpening(of.token, { textOutcomeUnknown: false });
         else if (outcomeUnknown) patchHandoffOpening(of.token, { textOutcomeUnknown: true });
-        else if (confirmed) patchHandoffOpening(of.token, { textOutcomeUnknown: false });
+        else if (confirmed && !sent.notLeft) patchHandoffOpening(of.token, { textOutcomeUnknown: false });
         if (isLiveHandoffOpening(of.token)) {
           setNotice(
             sent.ok
@@ -577,6 +634,8 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
    * is the opening the work was started for — after an await another may have begun, and then
    * nothing is closed (`stale`). No opening yet (`null`, before the store has one for the target):
    * the page closes it, asking the rule itself. The guard `handoff-close-paths-4227` keeps it the only one.
+   * Issue #4424 (I1): the `onClose` it calls is the one of the committed render when the close is
+   * decided — the continuation reads `closeBy` from {@link closeByRef}, not the render that pressed.
    */
   const closeBy = useCallback(
     (of: HandoffOpeningToken | null, path: HandoffClosePath): 'closed' | 'refused' | 'stale' => {
@@ -591,6 +650,18 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
     },
     [onClose, t]
   );
+  /**
+   * Issue #4424 (I1): a close decided after an await runs in the function that started it, so it
+   * would otherwise call that press's `closeBy` and, with it, that press's `onClose`. The `closeBy`
+   * of the committed render — the one shown, whose `onClose` is the current props — is held here and
+   * read when the close is decided. Written in the commit (a layout effect, every commit), never
+   * while rendering: a render that is not committed (a suspended transition, a discarded one) hands
+   * nothing (I1'). The opening's token still decides `stale` (I2) and the rule is unchanged (I3).
+   */
+  const closeByRef = useRef(closeBy);
+  useLayoutEffect(() => {
+    closeByRef.current = closeBy;
+  });
 
   /**
    * The person's ways of closing (Esc, ×, the backdrop, "cancel the end", "close", "keep the
@@ -601,6 +672,10 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
   const requestClose = useCallback(
     async (how: 'cancel' | 'close') => {
       const of = token;
+      // Issue #4424 (I1): the committed render's `closeBy`, read at the press; the cancel's answer
+      // below reads it again once the props may have changed. Kept as a local `closeBy` so the call
+      // sites name their path as `closeBy(of, '<path>')` (the guard handoff-close-paths-4227).
+      let closeBy = closeByRef.current;
       // Issue #4317 PR1: ×, Escape, the backdrop and the buttons alike — no close nor cancel starts.
       if (!registered()) return;
       if (how === 'close' || !view || !['awaiting_agent', 'reviewing', 'applying', 'ending'].includes(view.request.state)) {
@@ -626,9 +701,11 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
       }
       // Not refused while no decide can start after the cancel; kept for the rule's sake. pr2f:
       // the opening the cancel was sent for — another begun meanwhile is neither closed nor read.
+      // Issue #4424 (I1): the committed render's `closeBy` — the props may have been replaced meanwhile.
+      closeBy = closeByRef.current;
       if (closeBy(of, 'cancel-answer') === 'refused') await reload();
     },
-    [closeBy, forWorktree, registered, registration, reload, t, token, view]
+    [forWorktree, registered, registration, reload, t, token, view]
   );
 
   /**
@@ -740,8 +817,10 @@ export function SessionHandoffDialog({ isOpen, worktreeId, target, onClose, onSt
       patchHandoffOpening(of, { plainStopped: true });
       return;
     }
+    // Issue #4424 (I1): the committed render's `closeBy` — the props may have been replaced meanwhile.
+    const closeBy = closeByRef.current;
     if (closeBy(of, 'plain-stop-done') === 'refused') patchHandoffOpening(of, { plainStopped: true });
-  }, [closeBy, foreign, forWorktree, onStop, registered, stopped, t, token]);
+  }, [foreign, forWorktree, onStop, registered, stopped, t, token]);
 
   if (!isOpen || !target) return null;
 

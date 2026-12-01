@@ -23,6 +23,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'fs';
 import path from 'path';
+import { buildContract, normalizeConfig } from '../../../scripts/orchestrate/contract.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const ORCHESTRATE_PATH = '.claude/commands/orchestrate.md';
@@ -66,7 +67,12 @@ describe('[#2781] 2-4-2: the goal template still defaults to "do not run the ful
   });
 
   it('keeps the default instruction verbatim', () => {
-    expect(body).toContain('テスト全体（`npm run test:unit`）は実行しないこと。全体は検証ゲートか CI が実行する。');
+    // Since #4653 the template fills the command in from WORKER_FORBIDDEN_COMMANDS,
+    // so the sentence is read from the goal a worker is actually sent.
+    const goal = buildContract(
+      normalizeConfig({ issue: 2781, title: 't', kind: 'bug', agent: 'claude', model: 'opus', scope: ['src/lib/x.ts'] })
+    ).goal;
+    expect(goal).toContain('テスト全体（`npm run test:unit`）は実行しないこと。全体は検証ゲートか CI が実行する。');
   });
 
   // The sentence has to be in BOTH places: inside the template's escape-hatch

@@ -247,6 +247,47 @@ export interface SendUnknownMark {
 }
 
 /**
+ * Issue #4638: one entry of a draft's "did it arrive?" set (its value's `sendMark` column) — a send of
+ * `text` to `target` ({@link sendUnknownMarkTarget}) whose outcome nobody knows. No `via`: the awaited
+ * road's mark (#4503, at most one per draft); `via: 'pane'`: the PC split's optimistic send (the terminal
+ * surface, at most {@link PANE_UNKNOWN_MARKS_MAX} per draft, the oldest going first).
+ */
+export interface SendUnknownEntry {
+  text: string;
+  target: string;
+  via?: 'pane';
+}
+
+/**
+ * Issue #4638 S15 t3 (I-2′): the person's yes to sending again the text of the one "did it arrive?" item a
+ * composer asked about — the draft `key` that holds it (its split's; another split's is read only), its
+ * `text` and its `target`. Held by that composer only until the send it was given for is handed over (it
+ * then goes with that send's row) or returns early; never kept anywhere else.
+ */
+export interface ConfirmedSendUnknown {
+  key: string;
+  text: string;
+  target: string;
+}
+
+/** Issue #4638: what {@link writeSendUnknownMark} is asked to do to a draft's set. */
+export type SendMarkChange =
+  /** The awaited road's mark (null: it goes); the pane's entries stay. */
+  | { set: SendUnknownMark | null }
+  /** A pane entry comes in (the same one is one entry). */
+  | { add: SendUnknownEntry }
+  /** A pane entry goes (it arrived); nothing is written when it is not there. */
+  | { release: SendUnknownEntry };
+
+/** Issue #4638: the pane entries one draft holds at most (design §9 Q2: the oldest goes first). */
+export const PANE_UNKNOWN_MARKS_MAX = 8;
+
+/** Issue #4638: the target of an entry — the worktree and the instance (the composer's `previewKey`). */
+export function sendUnknownMarkTarget(worktreeId: string, instance: string): string {
+  return `${worktreeId}\u0000${instance}`;
+}
+
+/**
  * Issue #4604 S13: what {@link writeRetarget} is asked to do to a draft's one value — an op on its marks
  * ({@link RetargetOp}), or one of the composer's and the lib's writes of the whole value.
  */
@@ -263,8 +304,8 @@ export type DraftOp =
   | { kind: 'sent'; ids: readonly string[]; seen: readonly string[] | null }
   /** A text appended to the draft (a fence's handed-back text with its tags, or the tile's 409 text). */
   | { kind: 'append'; text: string; tags: readonly RetargetTag[] }
-  /** Issue #4503: the draft's send-unknown mark (null: it goes). */
-  | { kind: 'sendMark'; mark: SendUnknownMark | null }
+  /** Issue #4503: the draft's send-unknown mark. Issue #4638: a change of its set (the awaited mark, a pane entry). */
+  | { kind: 'sendMark'; change: SendMarkChange }
   /** The composer's restore: nothing changes — the keys of before are folded into the value, if any. */
   | { kind: 'restore' };
 
@@ -347,8 +388,10 @@ export interface DraftRead {
   textKnown: boolean;
   /** Its marks, in the five shapes. */
   marks: RetargetStoreRead;
-  /** Its #4503 mark. */
+  /** Its #4503 mark (the awaited road's entry). */
   sendMark: SendUnknownMark | null;
+  /** Issue #4638: every entry of its "did it arrive?" set (the awaited mark, the pane's entries), in order. */
+  sendEntries: SendUnknownEntry[];
   /** Whether the one value is stored (or a value that cannot be read). */
   value: boolean;
   /** The keys of before that hold something (read only while no value is stored; the next write folds them). */
@@ -359,15 +402,85 @@ interface DraftValue {
   text: string;
   tags: RetargetTag[];
   unknown: string | null;
-  sendMark: SendUnknownMark | null;
+  /** Issue #4638: the `sendMark` column as a set (#4503's one mark is its awaited entry). */
+  sendMark: SendUnknownEntry[];
 }
 
-const EMPTY_VALUE: DraftValue = { text: '', tags: [], unknown: null, sendMark: null };
+const EMPTY_VALUE: DraftValue = { text: '', tags: [], unknown: null, sendMark: [] };
 
 function parseSendUnknownMark(value: unknown): SendUnknownMark | null {
   if (typeof value !== 'object' || value === null) return null;
   const { text, target } = value as { text?: unknown; target?: unknown };
   return typeof text === 'string' && typeof target === 'string' ? { text, target } : null;
+}
+
+/** Issue #4638: one entry of the set's array (null: not one — the value is junk). */
+function parseSendUnknownEntry(value: unknown): SendUnknownEntry | null {
+  const mark = Array.isArray(value) ? null : parseSendUnknownMark(value);
+  if (mark === null) return null;
+  const via = (value as { via?: unknown }).via;
+  if (via === undefined) return mark;
+  return via === 'pane' ? { ...mark, via: 'pane' } : null;
+}
+
+/**
+ * Issue #4638: the `sendMark` column in its three shapes — null (no entry), one object (the awaited
+ * road's mark, as #4503 wrote it), an array of entries. Null: not one of them (the value is junk).
+ */
+function parseSendMarkColumn(value: unknown): SendUnknownEntry[] | null {
+  if (value === null) return [];
+  if (!Array.isArray(value)) {
+    const mark = parseSendUnknownMark(value);
+    return mark === null ? null : [mark];
+  }
+  const entries: SendUnknownEntry[] = [];
+  for (const item of value) {
+    const entry = parseSendUnknownEntry(item);
+    if (entry === null) return null;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+/**
+ * Issue #4638: the column as it is written — no entry: null; the awaited road's one mark alone: the one
+ * object of #4503 (the same string); anything else: the array of entries.
+ */
+function encodeSendMarkColumn(entries: readonly SendUnknownEntry[]): SendUnknownMark | SendUnknownEntry[] | null {
+  if (entries.length === 0) return null;
+  if (entries.length === 1 && entries[0]!.via === undefined) return { text: entries[0]!.text, target: entries[0]!.target };
+  return entries.map((entry) => (entry.via === 'pane' ? { text: entry.text, target: entry.target, via: 'pane' as const } : { text: entry.text, target: entry.target }));
+}
+
+const awaitedOf = (entries: readonly SendUnknownEntry[]): SendUnknownMark | null => {
+  const found = entries.find((entry) => entry.via === undefined);
+  return found === undefined ? null : { text: found.text, target: found.target };
+};
+const isPaneEntry = (entry: SendUnknownEntry): boolean => entry.via === 'pane';
+const sameEntry = (a: SendUnknownEntry, b: SendUnknownEntry): boolean => a.text === b.text && a.target === b.target && a.via === b.via;
+
+/**
+ * Issue #4638 (design §3-2 (c)): the set after `change` — the awaited road holds at most one (a new one
+ * replaces it, first in the set); the same pane entry is one; at most {@link PANE_UNKNOWN_MARKS_MAX} pane
+ * entries (the oldest goes); a release lets only that pane entry go (the awaited mark of the same text is
+ * another road's).
+ */
+function nextSendMarks(prev: readonly SendUnknownEntry[], change: SendMarkChange): SendUnknownEntry[] {
+  if ('set' in change) {
+    const panes = prev.filter(isPaneEntry);
+    return change.set === null ? panes : [{ text: change.set.text, target: change.set.target }, ...panes];
+  }
+  if ('add' in change) {
+    const entry: SendUnknownEntry = { text: change.add.text, target: change.add.target, via: 'pane' };
+    if (prev.some((cur) => sameEntry(cur, entry))) return [...prev];
+    const next = [...prev, entry];
+    const panes = next.filter(isPaneEntry);
+    if (panes.length <= PANE_UNKNOWN_MARKS_MAX) return next;
+    const oldest = panes[0]!;
+    return next.filter((cur) => cur !== oldest);
+  }
+  const gone: SendUnknownEntry = { text: change.release.text, target: change.release.target, via: 'pane' };
+  return prev.filter((cur) => !sameEntry(cur, gone));
 }
 
 /** Issue #4604 S13: a raw `<draftKey>:value`, or null when it is not one (junk). */
@@ -382,8 +495,9 @@ function parseDraftValue(raw: string): DraftValue | null {
   const { v, text, tags, unknown, sendMark } = parsed as { v?: unknown; text?: unknown; tags?: unknown; unknown?: unknown; sendMark?: unknown };
   if (v !== 1 || typeof text !== 'string' || !Array.isArray(tags) || !tags.every(isRetargetTag)) return null;
   if (unknown !== null && (typeof unknown !== 'string' || unknown === '')) return null;
-  if (sendMark !== null && parseSendUnknownMark(sendMark) === null) return null;
-  return { text, tags, unknown, sendMark: sendMark === null ? null : parseSendUnknownMark(sendMark) };
+  const entries = parseSendMarkColumn(sendMark);
+  if (entries === null) return null;
+  return { text, tags, unknown, sendMark: entries };
 }
 
 function marksOfValue(value: DraftValue): RetargetStoreRead {
@@ -392,11 +506,11 @@ function marksOfValue(value: DraftValue): RetargetStoreRead {
 }
 
 function encodeDraftValue(value: DraftValue): string {
-  return JSON.stringify({ v: 1, text: value.text, tags: value.tags, unknown: value.unknown, sendMark: value.sendMark });
+  return JSON.stringify({ v: 1, text: value.text, tags: value.tags, unknown: value.unknown, sendMark: encodeSendMarkColumn(value.sendMark) });
 }
 
 const isEmptyValue = (value: DraftValue): boolean =>
-  value.text === '' && value.tags.length === 0 && value.unknown === null && value.sendMark === null;
+  value.text === '' && value.tags.length === 0 && value.unknown === null && value.sendMark.length === 0;
 
 /**
  * Issue #4604 S13 (accept r1c F1): the marks of a raw `<draftKey>:value` (a `StorageEvent`'s `newValue`:
@@ -430,12 +544,12 @@ export function readDraft(draftKey: string, env: RetargetEnv = {}): DraftRead {
   try {
     raw = storage.getItem(getDraftValueKey(draftKey));
   } catch {
-    return { text: '', textKnown: false, marks: { kind: 'throws' }, sendMark: null, value: true, legacy: [] };
+    return { text: '', textKnown: false, marks: { kind: 'throws' }, sendMark: null, sendEntries: [], value: true, legacy: [] };
   }
   if (raw !== null) {
     const value = parseDraftValue(raw);
-    if (value === null) return { text: '', textKnown: true, marks: { kind: 'junk' }, sendMark: null, value: true, legacy: [] };
-    return { text: value.text, textKnown: true, marks: marksOfValue(value), sendMark: value.sendMark, value: true, legacy: [] };
+    if (value === null) return { text: '', textKnown: true, marks: { kind: 'junk' }, sendMark: null, sendEntries: [], value: true, legacy: [] };
+    return { text: value.text, textKnown: true, marks: marksOfValue(value), sendMark: awaitedOf(value.sendMark), sendEntries: value.sendMark, value: true, legacy: [] };
   }
   const legacy: string[] = [];
   let text = '';
@@ -475,23 +589,59 @@ export function readDraft(draftKey: string, env: RetargetEnv = {}): DraftRead {
   } catch {
     /* no mark known */
   }
-  return { text, textKnown, marks, sendMark, value: false, legacy };
+  return { text, textKnown, marks, sendMark, sendEntries: sendMark === null ? [] : [sendMark], value: false, legacy };
 }
 
-/** Issue #4503: a draft's send-unknown mark (from its value). */
+/** Issue #4503: a draft's send-unknown mark (from its value) — the awaited road's entry. */
 export function readSendUnknownMark(draftKey: string): SendUnknownMark | null {
   return readDraft(draftKey).sendMark;
 }
+
+/** Issue #4638: the pane entries of a draft's "did it arrive?" set (from its value), in order. */
+export function readPaneUnknownMarks(draftKey: string): SendUnknownEntry[] {
+  return readDraft(draftKey).sendEntries.filter(isPaneEntry);
+}
+
+/**
+ * Issue #4638 (design §3-2 (d)): a composer showing `draftKey` hears every write of its "did it arrive?"
+ * set — the entries the value holds after it, and its marks (記憶は値から). Returns the unsubscribe.
+ */
+type SendMarkListener = (entries: readonly SendUnknownEntry[], marks?: RetargetStoreRead) => void;
+const sendMarkListeners = new Map<string, Set<SendMarkListener>>();
+export function subscribeSendMark(draftKey: string, listener: SendMarkListener): () => void {
+  let listeners = sendMarkListeners.get(draftKey);
+  if (!listeners) {
+    listeners = new Set();
+    sendMarkListeners.set(draftKey, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = sendMarkListeners.get(draftKey);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) sendMarkListeners.delete(draftKey);
+  };
+}
+
+const isSendMarkChange = (value: SendMarkChange | SendUnknownMark): value is SendMarkChange =>
+  'set' in value || 'add' in value || 'release' in value;
 
 /**
  * Issue #4503: set (or let go, null) a draft's send-unknown mark — one write of its value. Issue #4604 S13:
  * returns the marks the value holds after it (a mark written over a value that could not be read makes it
  * "unknown" of a new generation — the composer holds it: 記憶は値から).
+ * Issue #4638: a change of the draft's set ({@link SendMarkChange}; the call of before, `(key, mark | null)`,
+ * is `{ set: mark }`). The composers showing the draft hear the entries the value holds after it — also when
+ * nothing was written (the value already held it: a composer drawn again since still takes it).
  */
-export function writeSendUnknownMark(draftKey: string, mark: SendUnknownMark | null): RetargetStoreRead {
+export function writeSendUnknownMark(draftKey: string, change: SendMarkChange | SendUnknownMark | null): RetargetStoreRead {
+  const asked: SendMarkChange = change === null ? { set: null } : isSendMarkChange(change) ? change : { set: change };
   const outcome: NonNullable<RetargetEnv['outcome']> = { written: false };
-  writeRetarget(draftKey, { kind: 'sendMark', mark }, { outcome });
-  return outcome.marks ?? heldMarksOf(draftKey, readRetargetStore(draftKey));
+  writeRetarget(draftKey, { kind: 'sendMark', change: asked }, { outcome });
+  const marks = outcome.marks ?? heldMarksOf(draftKey, readRetargetStore(draftKey));
+  const entries = readDraft(draftKey).sendEntries;
+  sendMarkListeners.get(draftKey)?.forEach((listener) => listener(entries, marks));
+  return marks;
 }
 
 /**
@@ -668,18 +818,22 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
           : op.kind === 'moveIn' && op.text
             ? appendDraftText(prev.text, op.text)
             : prev.text;
-  const sendMark = op.kind === 'sent' ? null : op.kind === 'sendMark' ? op.mark : prev.sendMark;
+  const prevSendMarks = prev.sendEntries;
+  // Issue #4638: a send lets go the awaited road's mark (the text it was) — the pane's entries stay
+  // (they wait for their own delivery, A → B → A).
+  const sendMark =
+    op.kind === 'sent' ? prevSendMarks.filter(isPaneEntry) : op.kind === 'sendMark' ? nextSendMarks(prevSendMarks, op.change) : prevSendMarks;
   // Whether anything is asked to change (a marks op whose table writes nothing, over what cannot be read
   // too, writes nothing: junk is never let go).
   const asked =
     (transition !== null && transition.next !== null) ||
     text !== prev.text ||
-    JSON.stringify(sendMark) !== JSON.stringify(prev.sendMark) ||
+    JSON.stringify(encodeSendMarkColumn(sendMark)) !== JSON.stringify(encodeSendMarkColumn(prevSendMarks)) ||
     (op.kind === 'restore' && prev.legacy.length > 0);
   // What could not be read is not written over as known (V2-A・N-10): "unknown" of a new generation.
   if (asked && unreadable && marks.unknown === null) marks = { tags: marks.tags, unknown: newGeneration() };
   const next: DraftValue = { text, tags: marks.tags, unknown: marks.unknown, sendMark };
-  const prevValue: DraftValue = { text: prev.text, tags: prevMarks.tags, unknown: prevMarks.unknown, sendMark: prev.sendMark };
+  const prevValue: DraftValue = { text: prev.text, tags: prevMarks.tags, unknown: prevMarks.unknown, sendMark: prevSendMarks };
   const marksChange = unreadable || JSON.stringify([next.tags, next.unknown]) !== JSON.stringify([prevValue.tags, prevValue.unknown]);
   const told = (): RetargetWriteResult => (next.unknown !== null || unstorable.has(draftKey) ? 'unknown-stored' : 'stored');
   /**

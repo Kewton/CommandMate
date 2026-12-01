@@ -93,7 +93,7 @@ import { HistoryPane, splitHistorySlotId } from '@/components/worktree/HistoryPa
 import { ChatSurface, isChatCardSelectionListOpen } from '@/components/worktree/ChatSurface';
 import { useChatSurfaceLiveState } from '@/hooks/useChatSurfaceLiveState';
 import { PaneResizer } from '@/components/worktree/PaneResizer';
-import { AutoYesToggle } from '@/components/worktree/AutoYesToggle';
+import { AutoYesToggle, type AutoYesInstanceState } from '@/components/worktree/AutoYesToggle';
 import type { AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import { useTerminalPanePolling } from '@/hooks/useTerminalPanePolling';
 import { useSplitMessages } from '@/hooks/useSplitMessages';
@@ -235,6 +235,14 @@ export interface TerminalSplitPaneContentProps extends TerminalSplitPaneCoreProp
    * for the same reason as `autoYesBlockedByContract`.
    */
   autoYesAnswerMode?: AutoYesAnswerMode;
+  /**
+   * Issue #4481: the Auto-Yes state of every instance of the worktree, handed
+   * to the toggle as `instanceAutoYes` (the pane switches its instance in
+   * place). A sibling of `autoYes` for the same reason as
+   * `autoYesBlockedByContract`. Optional: omitted, the toggle sees only this
+   * pane's instance.
+   */
+  autoYesInstances?: Readonly<Record<string, AutoYesInstanceState>>;
   /** History domain group (Issue #756). Optional; pre-#744 callers omit it. */
   history?: HistoryPaneProps;
   /**
@@ -332,6 +340,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   autoYesBlockedByContract = false,
   autoYesReleasedByRestart = false,
   autoYesAnswerMode,
+  autoYesInstances,
   history,
   onDropInstance,
   draggedInstanceId,
@@ -588,6 +597,9 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     // Issue #4535 r7 (INV-V2a): a send the fence stopped goes back into THIS split's composer's draft
     // with its tag (the same split `onHistoryInsertToMessage` inserts into).
     retargetDraftKey: getSplitDraftKey(worktreeId, splitIndex),
+    // Issue #4638: a send whose answer leaves its outcome unknown is kept in that draft's value (its
+    // [terminal] surface shows no row: the composer shows it and asks before the same text goes again).
+    recordUnknownMarks: true,
   });
 
   // Issue #744: History visible/width. MVP keeps this common across splits
@@ -1261,6 +1273,9 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
             // Issue #1121: delegate the send to the optimistic layer so a pending
             // bubble appears in this split's history immediately.
             onOptimisticSend={sendOptimistic}
+            // Issue #4638: on the [terminal] surface (no row in view) the composer shows the sends whose
+            // answer left their outcome unknown and asks before the same text goes again.
+            paneUnknownMarks={!isChatSurface}
             cliToolId={cliToolId}
             instanceId={resolvedInstanceId}
             isSessionRunning={terminal.isRunning}
@@ -1332,6 +1347,7 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
                 // Issue #4456: a refusal belongs to this pane's instance.
                 worktreeId={worktreeId}
                 instanceId={resolvedInstanceId}
+                instanceAutoYes={autoYesInstances}
               />
             }
             // Issue #2766 / #2797: the direct-input toggle, in the toolbar's end

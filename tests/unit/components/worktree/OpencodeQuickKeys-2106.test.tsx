@@ -139,6 +139,7 @@ describe('OpencodeQuickKeys collapsible: opening changes nothing but visibility 
     expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
       cliToolId: 'opencode',
       keys: ['C-x', 'a'],
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 

@@ -248,6 +248,36 @@ sequenceDiagram
    - If not found, executes UC-2 (lazy startup flow, described below).
 3. Sends the message to Claude CLI with `tmux send-keys -t cw_{worktreeId} "<message>" C-m`.
 4. API responds immediately with 202 (Accepted). The UI displays the user's message plus a "Sending..." bubble.
+5. The send operation key (Issue #4673): the screen's three entries (the composer's `worktreeApi.sendMessage`,
+   the New task dialog's `sendNewTask`, the hand-off's `handoffApi.sendText`) put one optional body field
+   `operationKey` (`/^[A-Za-z0-9_-]{16,128}$/`, `src/types/send-operation-key.ts`) on each call, so a copy the
+   browser's network layer resends with the same body is not typed again. The route takes the key by
+   `(worktreeId, operationKey)` right after the body is validated and its destination resolved, with no
+   `await` in between (`src/lib/session/send-operation-keys.ts`). A second request is answered: once the first
+   settled, with the first one's answer plus `replayed: true` (a 2xx as 200); while it is in flight, by waiting
+   for it and answering the same way (up to `getSendTimeoutMs()`; past it, 409 `code: SEND_OPERATION_IN_PROGRESS`,
+   `sendOutcome: unknown`); with another body or destination, 409 `code: SEND_OPERATION_KEY_CONFLICT`,
+   `sendOutcome: not_sent` (nothing typed). A first answer that typed nothing (`not_sent`) frees the key for the
+   next request. A malformed key is 400. A request with no key (the CLI, the relay notice, Timer) is answered as
+   before. The keys are kept in the process's memory only (10 minutes after they settled, 1000 at most) and
+   **a server restart forgets them** (a known limit).
+6. The key on the three typing routes (Issue #4684): `POST /api/worktrees/:id/direct-input`, `/special-keys` and
+   `/interrupt` take the same optional body field `operationKey` (the same type, shape and `newSendOperationKey()`).
+   The screen's entries (`useDirectInput`'s `run()`, the function `useSpecialKeys` returns, `InterruptButton`'s
+   `handleInterrupt`) make one key per call, so two presses still arrive twice (`Ctrl-C` twice, repeated Enter).
+   The memory is `/send`'s one (the 1000 keys and the 10 minutes are shared), and the fingerprint carries the
+   route's name (`routeOperationFingerprint` in `src/lib/session/send-operation-route.ts`; `/send` calls it with
+   `'send'`), so the same key on another route is 409 `SEND_OPERATION_KEY_CONFLICT` (`not_sent`, nothing typed).
+   The key is taken right after the body and the destination are checked, before the policy, the ownership and
+   the typing, and a second request is answered as on `/send` (`replayed: true`, 409 `SEND_OPERATION_IN_PROGRESS`).
+   **Unlike `/send`, a first answer that typed nothing (409 foreign, 409 policy, 404) keeps the key**
+   (`keepWhenNotSent`): the second request is that answer again. A first that ends with no answer it could make
+   still settles the key in the POST's `finally`, as a 500 with `sendOutcome: unknown` (never left in flight).
+   `/interrupt` takes it after resolving its
+   targets and before any target's `isRunning`; the second request reads no `isRunning`, and the fingerprint is the
+   body and the route only (not the resolved targets). A request with no key (the CLI's `commandmate interrupt`,
+   an older screen) is answered as before. Steady typing can push `/send`'s settled keys out sooner than
+   10 minutes, oldest first (a known limit).
 
 ### 5.3 Stop Hook Processing Flow (Claude → API → Logs/DB)
 

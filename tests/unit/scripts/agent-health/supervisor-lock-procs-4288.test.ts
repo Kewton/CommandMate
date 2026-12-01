@@ -25,11 +25,12 @@
  * to see it, standing for a stall past the deadline + 60 s), and every budget is 0 (one round). The polls
  * below only wait for a file or an exit, bounded by a count.
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { deadPid } from '@tests/helpers/dead-pid';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const LIB_SH = path.join(REPO_ROOT, 'scripts/agent-health/product/lib.sh');
@@ -172,11 +173,6 @@ const ownerToken = (run: Run): string => {
   return (/^token=(.*)$/m.exec(fs.readFileSync(f, 'utf8')) ?? ['', ''])[1];
 };
 const goneDirs = (run: Run): string[] => fs.readdirSync(run.base).filter((n) => n.startsWith('supervisor.lock.gone-'));
-
-/** A pid that has exited (and been reaped): the holder of a lock it left behind. */
-function deadPid(): number {
-  return Number(spawnSync('/bin/bash', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim());
-}
 
 function writeDeadHolder(run: Run): void {
   fs.mkdirSync(path.join(run.base, 'supervisor.lock'));

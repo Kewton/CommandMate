@@ -82,3 +82,17 @@ export function jsonResponse(body: unknown, status = 200, url = 'http://localhos
     text: () => Promise.resolve(JSON.stringify(body)),
   } as unknown as Response;
 }
+
+/**
+ * The send route's 201 body: the `ChatMessage` it stored (Issue #4638 R3). The dialog reads a 2xx of
+ * `/send` by `classifySendAnswer`, where only this shape (S1) is "sent"; a bare `{ id }` or `{}` is
+ * S4 (unknown).
+ */
+export const SENT_MESSAGE = {
+  id: 'm1',
+  worktreeId: 'wt-a-main',
+  role: 'user',
+  content: 'hello',
+  timestamp: '2026-01-01T00:00:00.000Z',
+  messageType: 'normal',
+} as const;

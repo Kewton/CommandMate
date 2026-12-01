@@ -235,6 +235,7 @@ describe('[#2254] the phone’s dialog card', () => {
       cliToolId: 'claude',
       keys: ['1'],
       instanceId: 'claude-3',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
   });
 });

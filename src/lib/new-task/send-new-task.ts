@@ -29,6 +29,8 @@ import type { AutoYesDuration } from '@/config/auto-yes-config';
 import { DEFAULT_AUTO_YES_ANSWER_MODE, type AutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { NewTaskTarget } from './recent-targets';
+import { classifySendAnswer } from '@/lib/send-outcome/classify-send-answer';
+import { newSendOperationKey, type SendOperationKey } from '@/types/send-operation-key';
 import {
   readSendTargetChangedBody,
   type SendTargetChangedReason,
@@ -168,13 +170,35 @@ async function readErrorBody(response: Response): Promise<ErrorBody> {
  */
 const REFUSED_BEFORE_ROUTE_CODES: ReadonlySet<string> = new Set(['AUTH_REQUIRED', 'IP_DENIED']);
 
+/**
+ * Issue #4638 R3 (K1-I1): a 2xx of `/send` is read by the CLI's own table (`classifySendAnswer`), the
+ * same rule as the hand-off dialog (#4632, `screen-client.ts` `sendText`): sent only for S1 / S2 (a
+ * ChatMessage the route answered). Any other 2xx — not JSON, an empty or unparsable body, `{}`, a
+ * body without `role`, an `ask` that is not sent — may or may not be in the session: `unknown`, the
+ * path #4535 built (the dialog shows the unknown notice and asks before the same text goes again).
+ * The body is read inside the send's deadline ({@link withinDeadline} in {@link sendNewTask}); a body
+ * that fails while it is read (cut off) is the CLI's U3 — `unknown` too.
+ */
+async function readSuccessAnswer(response: Response): Promise<NewTaskSendResult> {
+  const unknown: NewTaskSendResult = { ok: false, kind: 'unknown', status: response.status, detail: null };
+  const contentType = response.headers?.get('content-type') ?? null;
+  let bodyText: string;
+  try {
+    bodyText = await response.text();
+  } catch {
+    return unknown;
+  }
+  const { fact, row } = classifySendAnswer({ kind: 'response', status: response.status, contentType, bodyText });
+  return fact === 'sent' && (row === 'S1' || row === 'S2') ? { ok: true } : unknown;
+}
+
 /** Classify the send route's answer. */
 export async function interpretSendResponse(
   response: Response,
   { modelRequested }: { modelRequested: boolean },
 ): Promise<NewTaskSendResult> {
   // A 200 that arrived through a redirect is the login page, not the route.
-  if (response.ok && !response.redirected) return { ok: true };
+  if (response.ok && !response.redirected) return readSuccessAnswer(response);
   const { status } = response;
   const { error, code, sendOutcome, body } = await readErrorBody(response);
   const fence = readSendTargetChangedBody(status, body);
@@ -228,6 +252,8 @@ export interface SendNewTaskInput {
    * and the dialog's list may predate another tab arming it.
    */
   autoYesAnswerMode?: AutoYesAnswerMode;
+  /** Issue #4673: the `/send`'s key; omitted, a new one is made for this call (not the Auto-Yes POST's). */
+  operationKey?: SendOperationKey;
 }
 
 type Request = (url: string, options?: ApiRequestOptions) => Promise<Response>;
@@ -334,6 +360,9 @@ export async function sendNewTask(
   const model = input.model?.trim() || undefined;
   // With no session the server launches the agent inside this request (Issue #3194).
   const sendTimeoutMs = getSendTimeoutMs();
+  // Issue #4673: one key per call (one press, or the confirmed resend): the same request resent by
+  // the browser carries it, and the server types it once.
+  const operationKey = input.operationKey ?? newSendOperationKey();
   try {
     return withArmed(
       await withinDeadline(async () => {
@@ -345,6 +374,7 @@ export async function sendNewTask(
             cliToolId,
             instanceId: target.instanceId,
             ...(model ? { model } : {}),
+            operationKey,
           }),
           timeoutMs: sendTimeoutMs,
         });

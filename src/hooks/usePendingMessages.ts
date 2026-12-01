@@ -142,6 +142,19 @@ export interface OptimisticSendOptions {
   cliToolId: CLIToolType;
   instanceId?: string;
   imagePath?: string;
+  /**
+   * Issue #4638 S15 t3 (I-2′): this send is the person's confirmed resend of the one "did it arrive?" item
+   * a composer asked about ({its draft key, text, target}). Not sent to the server: the row takes it
+   * ({@link PendingMessage.resendOf}) and its delivery hands it to {@link UsePendingMessagesOptions.onDelivered}.
+   */
+  resendOf?: OptimisticResendOf;
+}
+
+/** Issue #4638 S15 t3: the item a confirmed resend was asked about (see `ConfirmedSendUnknown`). */
+export interface OptimisticResendOf {
+  key: string;
+  text: string;
+  target: string;
 }
 
 export type SendFn = (
@@ -228,6 +241,11 @@ export interface PendingMessage {
    * `holdInFlightOnTimeout`). Paired with `status: 'sending'`: the row waits for the answer.
    */
   awaitingResponse?: boolean;
+  /**
+   * Issue #4638 S15 t3 (I-2′ 3): the yes this row was sent with (a confirmed resend) — it lives and goes
+   * with the row (not sent, failed, discarded, unknown again: never told on), and its delivery tells it.
+   */
+  resendOf?: OptimisticResendOf;
 }
 
 /**
@@ -336,6 +354,38 @@ export interface UsePendingMessagesOptions {
    * `onRoleRefused` returning true) but its attached image could not go with it — for the screen to say so.
    */
   onAttachmentNotReturned?: (imagePath: string) => void;
+  /**
+   * Issue #4638: the answer of a row's latest attempt says nobody knows whether it arrived
+   * ({@link isOutcomeUnknown}) — once per answer, outside the state's updater. Not for the clock's
+   * unknown (a 201 whose echo did not come: its answer said it arrived), a not-sent answer, or an older
+   * attempt's late answer. Omitted: nothing is told.
+   */
+  onOutcomeUnknown?: (content: string, options: OptimisticSendOptions) => void;
+  /**
+   * Issue #4638: the text arrived — the send resolved (S1・S2), or the echo took a row still `sending` or
+   * `unknown`. `liveSame`: another row of the same text to the same target is still live (`sending` —
+   * parked included — or `unknown`), so what waits for that text must not be let go yet. Omitted: nothing
+   * is told.
+   */
+  onDelivered?: (
+    content: string,
+    options: OptimisticSendOptions,
+    info: { liveSame: boolean; resendOf?: OptimisticResendOf },
+  ) => void;
+}
+
+/** Issue #4638: the target a row went to (its instance, else its tool) — what "the same send" compares. */
+const rowTarget = (options: OptimisticSendOptions): string => options.instanceId ?? options.cliToolId;
+
+/**
+ * Issue #4638: whether a row other than `gone` (the rows that arrived) of `content` to `target` is still
+ * live — on its way (`sending`, parked included) or `unknown`.
+ */
+function hasLiveSame(rows: readonly PendingMessage[], content: string, options: OptimisticSendOptions, gone: ReadonlySet<string>): boolean {
+  const target = rowTarget(options);
+  return rows.some(
+    (p) => !gone.has(p.tempId) && p.content === content && rowTarget(p.options) === target && (p.status === 'sending' || p.status === 'unknown'),
+  );
 }
 
 export interface UsePendingMessagesResult {
@@ -471,6 +521,8 @@ export function usePendingMessages({
   isOutcomeUnknown,
   holdInFlightOnTimeout = false,
   onAttachmentNotReturned,
+  onOutcomeUnknown,
+  onDelivered,
 }: UsePendingMessagesOptions): UsePendingMessagesResult {
   const [pending, setPending] = useState<PendingMessage[]>([]);
 
@@ -509,6 +561,10 @@ export function usePendingMessages({
   holdInFlightOnTimeoutRef.current = holdInFlightOnTimeout;
   const onAttachmentNotReturnedRef = useRef(onAttachmentNotReturned);
   onAttachmentNotReturnedRef.current = onAttachmentNotReturned;
+  const onOutcomeUnknownRef = useRef(onOutcomeUnknown);
+  onOutcomeUnknownRef.current = onOutcomeUnknown;
+  const onDeliveredRef = useRef(onDelivered);
+  onDeliveredRef.current = onDelivered;
 
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
@@ -718,6 +774,11 @@ export function usePendingMessages({
           ),
         );
         if (waited) startTimer(p.tempId);
+        // Issue #4638: it arrived (S1・S2) — told once, outside the updater (this attempt is the row's latest).
+        onDeliveredRef.current?.(p.content, p.options, {
+          liveSame: hasLiveSame(pendingRef.current, p.content, p.options, new Set([p.tempId])),
+          resendOf: p.resendOf,
+        });
         void onSentRef.current?.();
         // Stays 'sending' until the server echo reconciles it (or the timeout
         // fires as a fallback if the echo never arrives).
@@ -796,6 +857,8 @@ export function usePendingMessages({
         // Issue #4503: nobody knows whether it arrived — not a failure, and nothing to retry.
         if (isOutcomeUnknownRef.current?.(error)) {
           settleUnknown(p.tempId);
+          // Issue #4638: told once, outside the updater (the row's latest attempt: checked above).
+          onOutcomeUnknownRef.current?.(p.content, p.options);
           return;
         }
         failPending(p.tempId);
@@ -810,12 +873,15 @@ export function usePendingMessages({
   );
 
   const sendOptimistic = useCallback(
-    (content: string, options: OptimisticSendOptions) => {
+    (content: string, sendOptions: OptimisticSendOptions) => {
       const tempId = `pending-${seqRef.current++}`;
+      // Issue #4638 S15 t3: the yes goes on the row, not into what is sent.
+      const { resendOf, ...options } = sendOptions;
       const p: PendingMessage = {
         tempId,
         content,
         options,
+        ...(resendOf ? { resendOf } : {}),
         timestamp: new Date(),
         status: 'sending',
         baselineUserIds: userMessageIds(serverMessagesRef.current),
@@ -909,6 +975,15 @@ export function usePendingMessages({
     consumedServerIdsRef.current = nextConsumed;
 
     if (reconciledTempIds.size === 0) return;
+    // Issue #4638: a row still `sending` or `unknown` that its echo took — its text arrived. Told outside
+    // the updater, once per row (an echo is consumed once).
+    for (const p of prev) {
+      if (!reconciledTempIds.has(p.tempId) || (p.status !== 'sending' && p.status !== 'unknown')) continue;
+      onDeliveredRef.current?.(p.content, p.options, {
+        liveSame: hasLiveSame(prev, p.content, p.options, reconciledTempIds),
+        resendOf: p.resendOf,
+      });
+    }
     reconciledTempIds.forEach((id) => reconciledTempIdsRef.current.add(id));
     reconciledTempIds.forEach(clearTimer);
     reconciledTempIds.forEach((id) => attemptsRef.current.delete(id));

@@ -550,7 +550,7 @@ describe('[#3305] ターミナル面の claude /model: セッションだけに�
 
     fireEvent.click(await within(scope).findByTestId('selection-commit-session'));
 
-    expect(keyPosts).toEqual([{ cliToolId: 'claude', keys: [SESSION_SCOPE_KEY] }]);
+    expect(keyPosts).toEqual([{ cliToolId: 'claude', keys: [SESSION_SCOPE_KEY], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
   });
 
   it.each(TERMINAL_SURFACES)('$name: 「既定に設定」は `Enter` を送る', async ({ mount }) => {
@@ -558,7 +558,7 @@ describe('[#3305] ターミナル面の claude /model: セッションだけに�
 
     fireEvent.click(await within(scope).findByTestId('selection-commit-default'));
 
-    expect(keyPosts).toEqual([{ cliToolId: 'claude', keys: ['Enter'] }]);
+    expect(keyPosts).toEqual([{ cliToolId: 'claude', keys: ['Enter'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
   });
 
   it.each(TERMINAL_SURFACES)('$name: 注意文が出る', async ({ mount }) => {
@@ -705,7 +705,7 @@ describe('[#3305] スマホのドック: 画面の poll の応答だけで決ま
     expect(numbers).toHaveAttribute('data-option-count', '7');
 
     fireEvent.click(within(numbers).getByTestId('selection-number-key-7'));
-    expect(keyPosts).toEqual([{ cliToolId: 'codex', keys: ['7'] }]);
+    expect(keyPosts).toEqual([{ cliToolId: 'codex', keys: ['7'], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
   });
 });
 
@@ -741,7 +741,7 @@ describe('[#3305] スマホのドック: ターミナル以外のタブへ移っ
 
     // 押せば、ここからもセッションだけに適用できる。
     fireEvent.click(within(scope).getByTestId('selection-commit-session'));
-    expect(keyPosts).toEqual([{ cliToolId: 'claude', keys: [SESSION_SCOPE_KEY] }]);
+    expect(keyPosts).toEqual([{ cliToolId: 'claude', keys: [SESSION_SCOPE_KEY], operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/) }]);
   });
 
   it('番号つきの一覧（codex の /model）も、History へ移って番号キーが残る', async () => {
