@@ -945,6 +945,7 @@ Issues #2376 / #2377).
 ```bash
 commandmate ask <worktree-id> "<request>" --instance <id> [--timeout <seconds>] [--json]
 commandmate ask <worktree-id> "<request>" --instance <id> --async [--reply-to <target>] [--allow-relay-chain]
+commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --headless [--timeout <seconds>] [--json]
 ```
 
 | Option | Description |
@@ -957,6 +958,7 @@ commandmate ask <worktree-id> "<request>" --instance <id> --async [--reply-to <t
 | `--reply-to <target>` | Where an `--async` reply goes: `<worktree-id>[@<instance-id\|alias>]`, or `self` (the session running the command; the default) |
 | `--allow-relay-chain` | Permit a relay opened while answering a relayed message (refused by default; chains stop at 3 hops). The next request after the reply to a relay you opened is not counted as a chain. But once the requesting session has received 10 replies to its own relays within the last 30 minutes, its next relay is refused with `RELAY_HOPS_EXCEEDED` (neither this flag nor a line typed by a person lifts it; it opens again once fewer than 10 replies remain within the last 30 minutes — later than 30 minutes after the oldest one if more than 10 are in the window. If it is urgent, ask with `send` without `--reply-to`) |
 | `--token <token>` | Auth token |
+| `--headless` | **Antigravity instances only.** The CLI process itself starts `agy -p "<request>"` once in the worktree and prints its answer (nothing is typed into a session's tmux). Allowed only when the origin is terminal, session or agent (the usage declaration `CM_ANTIGRAVITY_USAGE` is not read), one run at a time on this machine, 60 s after the previous run. Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain` (exit 2). See "Asking agy headless" below |
 
 There is deliberately **no `--auto-yes`**: turning another session's Auto-Yes on is a decision about that session's guard
 rails, not part of asking it a question.
@@ -971,6 +973,31 @@ rails, not part of asking it a question.
 The stdout of `--async` is the relay ID alone (`--json`: `worktreeId` / `instanceId` / `cliToolId` / `relayId` / `mode: "async"`).
 See the open ones with [`commandmate relays`](#commandmate-relays); withdraw one with `relays cancel`.
 Do **not** answer another session's confirmation dialog with `respond` on its behalf (a wrong number picks the default).
+
+### Asking agy headless (`--headless`, Issue #4698)
+
+This is the one way an AI (a CommandMate session or an agent) may ask antigravity (the guard refuses a tmux `send` / `ask` with exit 33, and that refusal's stderr points here).
+`commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --headless` has the CLI process itself start `agy -p "<request>"` once in the worktree and print its answer on stdout. Nothing is typed into a session; the server is only read.
+
+When it may run (if any of these fails, nothing is started):
+
+- The target is an **antigravity instance** (any other tool is exit 2), and the worktree's path is a directory on this machine (exit 2)
+- The origin is **terminal, session or agent** (anything else is exit 33 `TOOL_POLICY_DENIED`). The origin is what the CLI reads from its own environment; the usage declaration `CM_ANTIGRAVITY_USAGE` is **not** read
+- Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain`. An empty message, one starting with `-`, or one over 10000 characters is refused, never cut (all exit 2)
+- **One run at a time** on this machine (exit 35 `HEADLESS_BUSY` while the previous run, or the agy it started, is alive), and **60 s** after the later of the previous run's start and end (exit 35 `HEADLESS_COOLDOWN`). Do not retry in a loop
+
+Past `--timeout`, agy and its process group are stopped: exit 124. `--json` prints `{worktreeId, instanceId, cliToolId, headless: true, output, exitCode}`.
+
+Exit codes:
+
+- `0`: agy exited 0. Stdout is its answer (0 even when empty)
+- `2`: A bad argument or target (the conditions above). Nothing was started
+- `33`: **TOOL POLICY DENIED**: the headless guard refused the origin. Nothing was started
+- `35`: **HEADLESS_BUSY / HEADLESS_COOLDOWN**: the seat is taken, or the previous run was under 60 s ago. Nothing was started; wait, then ask once
+- `36`: **HEADLESS_FAILED**: agy exited non-zero (its code and tail on stderr), or could not be started (`agy` not on PATH)
+- `124`: `--timeout` stopped agy
+
+The guard runs inside the CLI (an `agy -p` typed by hand does not pass through it): it guards against accidents and does not guarantee compliance with the terms.
 
 ### Output
 

@@ -218,6 +218,13 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           is typed into --reply-to's composer when the turn ends.
     --reply-to <target>   <worktree-id>[@<instance-id|alias>], or 'self' (default)
     --allow-relay-chain   Permit a relay opened while answering a relayed message
+    --headless            antigravity only (Issue #4698): run 'agy -p "<request>"' once
+                          from this CLI in the worktree and print its answer; nothing is
+                          typed into a session. The one way an AI may ask agy. Not with
+                          --agent / --async / --reply-to / --allow-relay-chain (exit 2);
+                          a request starting with '-' or over 10000 chars is exit 2.
+                          --json: worktreeId, instanceId, cliToolId, headless, output,
+                          exitCode. Exit 0 with an empty stdout = agy printed nothing
   There is no --auto-yes on purpose. Wait ('ask') when the reply is your next step;
   'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes are
   wait's (0 / 10 / 21 / 124) plus:
@@ -233,6 +240,12 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                         the message was not delivered (409 SEND_TARGET_CHANGED with
                         sendOutcome=not_sent only). Read the roster again, then ask again.
                         sendOutcome=unknown is 99: check the pane before asking again
+    35  HEADLESS BUSY / COOLDOWN  --headless only: nothing was started. Another headless
+                        run (or the agy it started) is still running (HEADLESS_BUSY), or
+                        the last one was under 60 s ago (HEADLESS_COOLDOWN). Do not retry
+                        in a loop: wait, and keep runs at least 60 s apart
+    36  HEADLESS FAILED  --headless only: agy exited non-zero (its code on stderr line 1)
+                        or could not be started (agy not on PATH)
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
   The reply is read by the ask's own id (Issue #4344): printed only when the
   server ties it to this ask (attribution.state "matched"; claude and codex).
@@ -774,6 +787,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   34  SEND TARGET CHANGED - The target changed (or could not be confirmed) mid-send and the message was not
                          delivered (send, ask: 409 SEND_TARGET_CHANGED with sendOutcome=not_sent only).
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
+  35  HEADLESS NOT STARTED - ask --headless started nothing: the seat is taken (HEADLESS_BUSY) or the last run was
+                         under 60 s ago (HEADLESS_COOLDOWN). Do not retry in a loop: wait, at least 60 s apart
+  36  HEADLESS FAILED  - ask --headless: agy exited non-zero or could not be started (HEADLESS_FAILED)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
 

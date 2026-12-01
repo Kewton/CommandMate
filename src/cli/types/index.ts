@@ -744,6 +744,19 @@ export const SendTargetExitCode = {
 } as const;
 export type SendTargetExitCode = typeof SendTargetExitCode[keyof typeof SendTargetExitCode];
 
+/**
+ * What `ask --headless` (Issue #4698: the CLI starts one `agy -p` itself) ends in
+ * besides 0 / 2 / 33 / 124. 35 and 36 because 30-34 are taken and 40 / 41 are the
+ * strict `respond`'s.
+ */
+export const HeadlessExitCode = {
+  /** Nothing was started: the seat is taken (`HEADLESS_BUSY`: another run, or the agy it started, is still running) or the last run was less than 60 s ago (`HEADLESS_COOLDOWN`). Do not retry in a loop: wait, at least 60 s apart. */
+  NOT_STARTED: 35,
+  /** agy ran and exited non-zero, was stopped by a signal or wrote too much, or could not be started (`agy` not on PATH) (`HEADLESS_FAILED`). */
+  FAILED: 36,
+} as const;
+export type HeadlessExitCode = typeof HeadlessExitCode[keyof typeof HeadlessExitCode];
+
 /** Shared by every `roles` subcommand (Issue #4116). */
 export interface RolesOptions {
   json?: boolean;

@@ -246,7 +246,10 @@ function relayRefusalSentence(payload: ToolPolicyDeniedResponse, detail: string)
 
 /**
  * The stderr lines: the reason first (`Error [<code>]: <sentence>`), the terms and the
- * FAQ second, then how to lift it and what was (not) done.
+ * FAQ second, then how to lift it and what was (not) done. A send / ask refused from
+ * a session or an agent ends with the shared module's pointer to `ask --headless`
+ * (Issue #4698 §2-1: an AI reads the CLI's stderr, not the web UI); no other refusal
+ * has that line.
  */
 export function formatToolPolicyDenialLines(error: ToolPolicyDeniedError): string[] {
   const lines = denialLines(error.policy);
@@ -267,6 +270,8 @@ export function formatToolPolicyDenialLines(error: ToolPolicyDeniedError): strin
     `${what} Refused: tool=${tool} operation=${operation} origin=${origin}. Sending it again is refused the same way. `
       + 'The sender kind is what this CLI read from its own environment: a guard against accidental use, '
       + 'not a guarantee of compliance with the terms.',
+    // The shared sentence's lines after the terms and the FAQ: only the headless pointer.
+    ...lines.slice(4),
   ];
 }
 

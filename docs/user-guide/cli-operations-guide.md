@@ -1142,6 +1142,7 @@ Issue #2376 / #2377）。
 ```bash
 commandmate ask <worktree-id> "<依頼>" --instance <id> [--timeout <秒>] [--json]
 commandmate ask <worktree-id> "<依頼>" --instance <id> --async [--reply-to <target>] [--allow-relay-chain]
+commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> --headless [--timeout <秒>] [--json]
 ```
 
 | オプション | 説明 |
@@ -1154,6 +1155,7 @@ commandmate ask <worktree-id> "<依頼>" --instance <id> --async [--reply-to <ta
 | `--reply-to <target>` | `--async` の返答の届け先: `<worktree-id>[@<instance-id\|alias>]`、または `self`（このコマンドを実行しているセッション。既定） |
 | `--allow-relay-chain` | relay された依頼に答える途中で開く relay を許可（既定は拒否。連鎖は 3 ホップで止まる）。自分が開いた relay の返事を受けた後の次の依頼は連鎖に数えない。ただし依頼元のセッションが直近 30 分に受け取った自分の relay の返事が 10 本に届くと、次の relay は `RELAY_HOPS_EXCEEDED` で断られる（この旗や人の 1 行では解けない。直近 30 分の返事が 10 本未満に減ると開ける（窓の中が 10 本を超えていれば、最も古い返事から 30 分よりさらに後）。急ぐときは `--reply-to` を付けない `send` で頼む） |
 | `--token <token>` | 認証トークン |
+| `--headless` | **antigravity の instance だけ**。CLI のプロセスが `agy -p "<依頼>"` を worktree で 1 回起こし、その返答を出す（セッションの tmux には何も打たない）。使えるのは起点が terminal・session・agent のときだけ（申告 `CM_ANTIGRAVITY_USAGE` は見ない）、マシンで同時 1 本、前の実行から 60 秒あける。`--agent`・`--async`・`--reply-to`・`--allow-relay-chain` とは組めない（exit 2）。下の「agy へ headless で頼む」 |
 
 `--auto-yes` は**意図的にありません**。他のセッションの Auto-Yes を入れるのは、そのセッションの安全柵の判断であり、質問の一部では
 ありません。
@@ -1168,6 +1170,31 @@ commandmate ask <worktree-id> "<依頼>" --instance <id> --async [--reply-to <ta
 `--async` の標準出力は relay ID だけです（`--json` では `worktreeId` / `instanceId` / `cliToolId` / `relayId` / `mode: "async"`）。
 未解決の relay は [`commandmate relays`](#commandmate-relays) で見て、取り下げは `relays cancel` です。
 別のセッションの確認ダイアログには、`respond` で**代わりに答えない**でください（番号を取り違えると既定が選ばれます）。
+
+### agy へ headless で頼む（`--headless`、Issue #4698）
+
+AI（CommandMate のセッション・エージェント）から antigravity へ頼めるのは、この 1 経路だけです（tmux の `send`・`ask` は柵が exit 33 で断り、その断りの stderr がこの経路を案内します）。
+`commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> --headless` は、CLI のプロセスが自分で `agy -p "<依頼>"` を worktree で 1 回だけ起こし、返答を標準出力に出します。セッションには何も打たず、サーバーは読むだけです。
+
+使える条件（どれかが外れると何も起こしません）:
+
+- 宛先が **antigravity の instance** であること（ほかの tool は exit 2）。worktree のパスがこのマシンのディレクトリであること（exit 2）
+- 起点が **terminal・session・agent** のどれかであること（それ以外は exit 33 `TOOL_POLICY_DENIED`）。起点は CLI が自分の環境から読むもので、申告 `CM_ANTIGRAVITY_USAGE` は**読みません**
+- `--agent`・`--async`・`--reply-to`・`--allow-relay-chain` を付けないこと。本文が空・`-` で始まる・10000 字を超えるものは切らずに断ります（どれも exit 2）
+- このマシンで**同時に 1 本**だけ（前の実行や、それが起こした agy が生きていれば exit 35 `HEADLESS_BUSY`）、前の実行の始まりと終わりの遅い方から **60 秒**あけること（exit 35 `HEADLESS_COOLDOWN`）。ループで打ち直さないでください
+
+`--timeout` を過ぎると agy とそのプロセスの群れを止めて exit 124 です。`--json` は `{worktreeId, instanceId, cliToolId, headless: true, output, exitCode}` です。
+
+終了コード:
+
+- `0`: agy が 0 で終わった。stdout が返答（空でも 0）
+- `2`: 引数・宛先の誤り（上の条件）。何も起こしていない
+- `33`: **TOOL POLICY DENIED**: headless の柵が起点を断った。何も起こしていない
+- `35`: **HEADLESS_BUSY / HEADLESS_COOLDOWN**: 席が埋まっている、または前の実行から 60 秒経っていない。何も起こしていない。待ってから 1 回だけ打つ
+- `36`: **HEADLESS_FAILED**: agy が 0 以外で終わった（stderr に終了コードと末尾）、または起こせなかった（PATH に `agy` が無い）
+- `124`: `--timeout` で agy を止めた
+
+柵は CLI の中で動きます（手で打つ `agy -p` は通りません）。うっかりの防ぎであり、規約の遵守を保証するものではありません。
 
 ### 出力
 

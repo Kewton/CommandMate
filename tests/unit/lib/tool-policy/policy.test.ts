@@ -229,7 +229,7 @@ describe('tool-policy (#4436)', () => {
     expect(ANTIGRAVITY_CONSUMER_TERMS).toBe('ANTIGRAVITY_CONSUMER_TERMS');
     expect(ANTIGRAVITY_TERMS_URL).toBe('https://antigravity.google/terms');
     expect(ANTIGRAVITY_FAQ_URL).toBe('https://antigravity.google/docs/faq');
-    expect(ANTIGRAVITY_TERMS_CHECKED_AT).toBe('2026-11-16');
+    expect(ANTIGRAVITY_TERMS_CHECKED_AT).toBe('2026-12-01');
     expect(TOOL_POLICY_DENIED_MESSAGE).toMatch(/antigravity/);
     expect(TOOL_POLICY_DENIED_MESSAGE).toMatch(/Nothing was typed/);
   });

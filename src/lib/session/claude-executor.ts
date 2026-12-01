@@ -15,7 +15,7 @@
  * - Validates cliToolId against ALLOWED_CLI_TOOLS whitelist [SEC-001]
  */
 
-import { execFile } from 'child_process';
+import { execToolProcess } from './exec-tool-process';
 import {
   CLAUDE_UAT_SETTING_SOURCES,
   isUatIsolationEnabled,
@@ -1028,14 +1028,16 @@ export async function executeClaudeCommand(
   };
 
   return new Promise<ExecutionResult>((resolve) => {
-    const child = execFile(
+    // Issue #4698: the execFile itself (and the stdin close) is execToolProcess's, shared
+    // with the CLI's headless agy run; the argv and the handling below stay here.
+    const child = execToolProcess(
       command,
       args,
       {
         cwd,
         env,
         maxBuffer: MAX_OUTPUT_SIZE,
-        timeout: options?.timeoutMs ?? EXECUTION_TIMEOUT_MS,
+        timeoutMs: options?.timeoutMs ?? EXECUTION_TIMEOUT_MS,
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -1177,9 +1179,6 @@ export async function executeClaudeCommand(
         });
       }
     );
-
-    // Close stdin immediately to prevent hanging on yes/no prompts
-    child.stdin?.end();
 
     // Return the child process PID for tracking
     if (child.pid) {

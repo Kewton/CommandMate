@@ -55,7 +55,13 @@ export const ANTIGRAVITY_TERMS_URL = 'https://antigravity.google/terms';
 export const ANTIGRAVITY_FAQ_URL = 'https://antigravity.google/docs/faq';
 
 /** Date the terms and FAQ wording were checked. */
-export const ANTIGRAVITY_TERMS_CHECKED_AT = '2026-11-16';
+export const ANTIGRAVITY_TERMS_CHECKED_AT = '2026-12-01';
+
+/**
+ * The least time between two headless agy runs on this machine (Issue #4698): from the
+ * later of the previous run's start and end. A constant, not a setting.
+ */
+export const AGY_HEADLESS_MIN_INTERVAL_MS = 60_000;
 
 /** One English sentence for the `error` of the API and the CLI. */
 export const TOOL_POLICY_DENIED_MESSAGE =
@@ -83,6 +89,12 @@ interface ToolRestriction {
   readonly unlockedBy: readonly UsageDeclaration[];
   /** Origins still allowed per operation while restricted (empty = refused from any origin). */
   readonly allowedOrigins: Readonly<Record<ToolOperation, readonly SendOrigin[]>>;
+  /**
+   * Origins allowed per operation on the headless path (`ask --headless`, one `agy -p`
+   * run started by the CLI itself, Issue #4698). Read by the headless decision only;
+   * no declaration lifts or widens it.
+   */
+  readonly headlessOrigins: Readonly<Record<ToolOperation, readonly SendOrigin[]>>;
 }
 
 const HUMAN_ORIGINS: readonly SendOrigin[] = Object.freeze(['legacy', 'terminal'] as const);
@@ -96,6 +108,16 @@ const ANTIGRAVITY_RESTRICTION: ToolRestriction = Object.freeze({
     ask: HUMAN_ORIGINS,
     respond: HUMAN_ORIGINS,
     relay: HUMAN_ORIGINS,
+    schedule: Object.freeze([] as SendOrigin[]),
+    'auto-yes': Object.freeze([] as SendOrigin[]),
+  }),
+  // Issue #4698: only one ask, from a person in a terminal or from an AI (session /
+  // agent). `legacy` is not here: the web UI has no headless mouth.
+  headlessOrigins: Object.freeze({
+    send: Object.freeze([] as SendOrigin[]),
+    ask: Object.freeze(['terminal', 'session', 'agent'] as SendOrigin[]),
+    respond: Object.freeze([] as SendOrigin[]),
+    relay: Object.freeze([] as SendOrigin[]),
     schedule: Object.freeze([] as SendOrigin[]),
     'auto-yes': Object.freeze([] as SendOrigin[]),
   }),
@@ -157,15 +179,59 @@ export function decideToolPolicy({ tool, operation, origin, declaration }: ToolP
   };
 }
 
+/** Input of {@link decideHeadlessToolPolicy}: no declaration (Issue #4698 §12 Q5). */
+export interface HeadlessToolPolicyInput {
+  tool: CLIToolType;
+  operation: ToolOperation;
+  origin: SendOrigin;
+}
+
+/**
+ * Decide whether `tool` may be driven on the headless path (`ask --headless`: the CLI
+ * starts one `agy -p` itself, Issue #4698) for `operation` from `origin`.
+ *
+ * The usage declaration is not read (§12 Q5): every row is judged as `personal`, so a
+ * refusal names `personal`. Those who declared `api-key` / `enterprise` keep the tmux
+ * path and Schedules. The tmux decision above is a separate function over a separate
+ * column of the table, so neither path can borrow the other's cells.
+ */
+export function decideHeadlessToolPolicy({ tool, operation, origin }: HeadlessToolPolicyInput): ToolPolicyDecision {
+  const restriction = TOOL_POLICY_TABLE[tool] ?? null;
+  if (restriction === null) return { allowed: true };
+  if (restriction.headlessOrigins[operation].includes(origin)) return { allowed: true };
+  return {
+    allowed: false,
+    code: TOOL_POLICY_DENIED,
+    reason: restriction.reason,
+    tool,
+    operation,
+    origin,
+    declaration: 'personal',
+    links: { terms: restriction.links.terms, faq: restriction.links.faq },
+  };
+}
+
+/**
+ * Whether a refusal is a tmux send / ask from an AI (`session` / `agent`): the one case
+ * the headless path answers, so its message points there (Issue #4698 §2-1).
+ */
+function pointsToHeadless(operation: ToolOperation, origin: SendOrigin): boolean {
+  return (operation === 'send' || operation === 'ask') && (origin === 'session' || origin === 'agent');
+}
+
 /** Human-readable message for a refusal (empty string when allowed). Not legal advice. */
 export function formatToolPolicyDenial(decision: ToolPolicyDecision, locale: 'ja' | 'en'): string {
   if (decision.allowed) return '';
+  const headless = pointsToHeadless(decision.operation, decision.origin);
   if (locale === 'ja') {
     return [
       '個人向けプランの Antigravity を CommandMate 経由で無人・エージェント起点で使うことは、Google Antigravity 追加利用規約 6 条と FAQ で制限されているため、実行しませんでした（何も打っていません）。',
       `API キーまたは企業向けプランで使っている場合は、${USAGE_DECLARATION_ENV}=api-key（または ${USAGE_DECLARATION_ENV}=enterprise）を設定し、サーバーを再起動してください。`,
       `規約: ${decision.links.terms}`,
       `FAQ: ${decision.links.faq}`,
+      ...(headless
+        ? ['AI からの依頼は ask --headless を使ってください: `commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> --headless`（agy -p を 1 回だけ起動し、その返答を返します）。']
+        : []),
     ].join('\n');
   }
   return [
@@ -173,5 +239,8 @@ export function formatToolPolicyDenial(decision: ToolPolicyDecision, locale: 'ja
     `If you use an API key or an enterprise plan, set ${USAGE_DECLARATION_ENV}=api-key (or ${USAGE_DECLARATION_ENV}=enterprise) and restart the server.`,
     `Terms: ${decision.links.terms}`,
     `FAQ: ${decision.links.faq}`,
+    ...(headless
+      ? ['For a request from an AI, use ask --headless: `commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --headless` (it starts agy -p once and prints its answer).']
+      : []),
   ].join('\n');
 }

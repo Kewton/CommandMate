@@ -78,6 +78,7 @@ const SANITIZED_CHILD_CALL_SITES: readonly string[] = [
   'src/lib/slash-command-catalog.ts',
   'src/lib/detection/version-probes.ts',
   'src/lib/session/claude-executor.ts',
+  'src/lib/antigravity/headless-run.ts',
 ];
 
 /** What a call site would have to name in order to care about the port. */
@@ -157,7 +158,8 @@ describe('the sanitized-child call sites are indifferent to it (Issue #2403)', (
       );
     }
     // 6 -> 5: Issue #2655 deleted `src/lib/assistant/non-interactive-runner.ts`.
-    expect(SANITIZED_CHILD_CALL_SITES).toHaveLength(5);
+    // 5 -> 6: Issue #4698 added `src/lib/antigravity/headless-run.ts` (`agy -p`).
+    expect(SANITIZED_CHILD_CALL_SITES).toHaveLength(6);
   });
 
   it.each(SANITIZED_CHILD_CALL_SITES)('%s reads no port from the environment', (relativePath) => {

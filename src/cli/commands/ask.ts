@@ -85,6 +85,7 @@ import {
   reportToolPolicyDenial,
 } from '../utils/tool-policy-failure';
 import { installSendOrigin } from '../utils/send-origin';
+import { HEADLESS_DASH_MESSAGE_ERROR, isHeadlessDashMessage, runHeadlessAsk } from './ask-headless';
 
 /** Default `--timeout`, in seconds. Matches the GUI's delegation brief. */
 const DEFAULT_ASK_TIMEOUT_SECONDS = 1800;
@@ -143,6 +144,8 @@ interface AskOptions {
   replyTo?: string;
   /** Issue #2377: permit a relay opened while answering a relayed message. */
   allowRelayChain?: boolean;
+  /** Issue #4698: start `agy -p` from this CLI instead of typing into a session. */
+  headless?: boolean;
 }
 
 /**
@@ -484,6 +487,26 @@ export function createAskCommand(): Command {
     .option('--reply-to <target>', REPLY_TO_OPTION_DESCRIPTION)
     .option('--allow-relay-chain', ALLOW_RELAY_CHAIN_DESCRIPTION)
     .option('--token <token>', TOKEN_WARNING)
+    .option(
+      '--headless',
+      'antigravity only: run `agy -p "<message>"` once from this CLI in the worktree and print its answer '
+      + '(nothing is typed into a session). The one way an AI may ask agy'
+    )
+    // Issue #4698: a headless message starting with '-' is read by commander as an unknown
+    // option; it is a usage error of --headless (exit 2), said in this command's own words.
+    // Every other parse error keeps commander's line and exit.
+    .configureOutput({
+      outputError: (text, write) => {
+        if (isHeadlessDashMessage(cmd.args, cmd.getOptionValue('headless') === true)) return;
+        write(text);
+      },
+    })
+    .exitOverride((error) => {
+      if (error.code === 'commander.unknownOption' && isHeadlessDashMessage(cmd.args, cmd.getOptionValue('headless') === true)) {
+        console.error(HEADLESS_DASH_MESSAGE_ERROR);
+        process.exit(ExitCode.CONFIG_ERROR);
+      }
+    })
     .addHelpText('after', `
 --async is the same delegation without the block (Issue #2377). Nothing waits,
 stdout is the relay id, and when the other session finishes CommandMate puts
@@ -560,11 +583,32 @@ Exit 33 (Issue #4437): refused by the tool policy, nothing was typed and no rela
 was opened. --json prints {worktreeId, instanceId, cliToolId, "sent": false,
 "refusal": {code, reason, operation, origin, message, links, unlock}} on stdout.
 Do not ask again: the answer is the same until the server declares its usage.
+
+--headless (Issue #4698, antigravity only): \`ask <id> "<request>" --instance <agy>
+--headless\` starts \`agy -p "<request>"\` once from this CLI, in the worktree, and
+prints its answer. Nothing is typed into a session and the server is only read.
+Allowed from a terminal, a CommandMate session or an AI agent; the usage
+declaration is not read. One run at a time on this machine, at least 60 s apart.
+Not with --agent, --async, --reply-to or --allow-relay-chain (exit 2); a message
+starting with "-" or over 10000 characters is refused (exit 2). --timeout stops agy
+and its process group (124). --json prints {worktreeId, instanceId, cliToolId,
+headless: true, output, exitCode}. Exit 0 with an empty stdout means agy printed
+nothing. Besides 0 / 2 / 33 / 124:
+  35   nothing was started: another run (or the agy it started) is still running
+       (HEADLESS_BUSY), or the last run was under 60 s ago (HEADLESS_COOLDOWN).
+       Do not retry in a loop; wait, and keep runs at least 60 s apart
+  36   HEADLESS_FAILED: agy exited non-zero (its code on stderr) or could not be
+       started (agy not on PATH)
 `)
     .action(async (worktreeId: string, message: string, options: AskOptions) => {
       // Issue #3983: `--timeout` counts from here, the resolution and the send
       // included.
       const commandStartedAt = Date.now();
+      // Issue #4698: the headless branch has its own steps (no send, no relay, no wait).
+      if (options.headless) {
+        await runHeadlessAsk(worktreeId, message, options, { startedAt: commandStartedAt, parseTimeout });
+        return;
+      }
       // Issue #4437: the target a refusal's --json names, once it is resolved.
       let refusedTarget: { instanceId?: string; cliToolId?: string } = {};
       try {
