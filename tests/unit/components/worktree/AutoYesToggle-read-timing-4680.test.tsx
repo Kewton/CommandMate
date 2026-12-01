@@ -92,7 +92,8 @@ function deferred() {
 
 /**
  * What one row's harness observes: the oracle's `Observed`, plus the harness's own
- * positive control (how many requests it started, how many answers are still held).
+ * positive control — how many requests it started, and how many it left unsettled
+ * (0 while no request begins after the row's answer).
  */
 interface HarnessObservation extends Observed {
   toggleCalls: number;
@@ -192,8 +193,10 @@ async function runRow(row: ReadTimingRow): Promise<HarnessObservation> {
     disabledBeforeAnswer,
     disabled: sw().disabled,
     checked: sw().getAttribute('aria-checked') === 'true',
-    // Positive control of the harness itself: R's request started once, and
-    // nothing it asked for is still held (the row settled every answer it made).
+    // Positive control of the harness itself: R's request started exactly once.
+    // `stillHeld` is what the row forgot to settle — the row only ever asks after
+    // its answer landed (the last `splice` is its own), so it reads 0 unless a
+    // request started after that answer; it is not "every answer was settled".
     toggleCalls: d.onToggle.mock.calls.length,
     stillHeld: d.heldCount(),
   };
