@@ -4,30 +4,89 @@
  * Sidebar-settings-modal-2709 "returns focus to the menu button" failed on CI
  * three times (#3674, #3867, #4413) with `expected <div data-state="open" …> to
  * be null`. Its modal opens from SettingsMenu's `queueMicrotask(openSettings)`,
- * outside act(), so React's Scheduler commits the panel in one macrotask and
+ * outside act(), so React's Scheduler commits the panel in one deadline and
  * runs Modal's passive effects (focus trap, the Escape listener on `document`,
  * the scroll lock) in a later one. `waitFor(panel in the DOM)` can hand control
- * back in between: when the machine is loaded its 0 ms drain timer fires before
- * the Scheduler's next `setImmediate`. The Escape then finds no listener and is
- * lost for good.
+ * back in between: the Scheduler yields after a commit (`requestPaint()` makes
+ * `shouldYieldToHost()` true) and re-enters through `setImmediate`, so the
+ * passive effects are always a second slice. When the machine is loaded, the
+ * test's own drain gets to run before that second slice; the Escape then finds
+ * no listener and is lost for good.
  *
- * Load is emulated deterministically: every `setImmediate` (the Scheduler's
- * channel under Node) is pushed 3 ms later, so the Scheduler's next slice
- * always comes after that drain — what a busy CPU does by chance. It must be in
- * place before react-dom's scheduler module reads `setImmediate`, hence
- * `vi.hoisted`; the first test checks that it took effect (the CI failure
- * reproduces), so the file cannot go green on an emulation that did nothing.
+ * This was emulated with a 3 ms delay on `setImmediate`, which the Scheduler's
+ * next slice beat only when the machine was idle enough — the very race the
+ * file is about, reintroduced into the test (#4680: it failed twice on CI). It
+ * is now emulated by *order*, not time: `setImmediate` (the Scheduler's channel
+ * under Node) feeds a queue this file drains by hand. A test `hold()`s the
+ * queue, runs the commit slice, and only then `pump`s the passive one, so the
+ * window between "panel in the DOM" and "Modal listens" exists on every machine
+ * at the same point — no timer to be beaten. It must be in place before
+ * react-dom's scheduler module reads `setImmediate`, hence `vi.hoisted`.
+ * Without an explicit hold the queue passes straight through to the real
+ * `setImmediate`; the positive control and the `waitForModalSettled` tests do
+ * hold, and assert what they held (a slice is queued, and releasing it is what
+ * attaches the listener / lets the wait resolve), so the file cannot go green on
+ * an emulation that did nothing.
  *
  * @vitest-environment jsdom
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-vi.hoisted(() => {
-  const realSetTimeout = globalThis.setTimeout;
-  const delayed = (fn: (...args: unknown[]) => void, ...args: unknown[]) =>
-    realSetTimeout(() => fn(...args), 3);
-  (globalThis as { setImmediate: unknown }).setImmediate = delayed;
+interface ModalSchedulerControl {
+  /** Start queueing Scheduler slices instead of running them. */
+  hold(): void;
+  /** Stop queueing: later slices pass through to the real `setImmediate`. */
+  release(): void;
+  /** Drop whatever is queued and stop holding (from `afterEach`). */
+  reset(): void;
+  /** How many held slices are waiting to run. */
+  queued(): number;
+  /** Run the oldest held slice on the real `setImmediate`. */
+  pumpOne(): void;
+  /** Run every held slice on the real `setImmediate`, oldest first. */
+  pumpAll(): void;
+  /** Resolves on a real macrotask, after anything already scheduled. */
+  tick(): Promise<void>;
+}
+
+const modalScheduler: ModalSchedulerControl = vi.hoisted(() => {
+  type Slice = () => void;
+  const realSetImmediate = globalThis.setImmediate as (slice: Slice) => unknown;
+  const queue: Slice[] = [];
+  let holding = false;
+  const shim = (slice: (...args: unknown[]) => void, ...args: unknown[]) => {
+    if (holding) {
+      queue.push(() => slice(...args));
+      return;
+    }
+    realSetImmediate(() => slice(...args));
+  };
+  (globalThis as { setImmediate: unknown }).setImmediate = shim;
+  return {
+    hold: () => {
+      holding = true;
+    },
+    release: () => {
+      holding = false;
+    },
+    reset: () => {
+      holding = false;
+      queue.length = 0;
+    },
+    queued: () => queue.length,
+    pumpOne: () => {
+      const next = queue.shift();
+      if (next) realSetImmediate(next);
+    },
+    pumpAll: () => {
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (next) realSetImmediate(next);
+      }
+    },
+    tick: () => new Promise<void>((resolve) => realSetImmediate(() => resolve())),
+  };
 });
 
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
@@ -145,20 +204,70 @@ function atPanelCommit<T>(read: (panel: HTMLElement) => T, contentTestId?: strin
   });
 }
 
+/**
+ * Resolves once the Scheduler has a slice waiting in the held queue — i.e. after
+ * the deferred open's 0 ms timeout and its microtask have run. Uses real timers
+ * only, so it is not itself held.
+ */
+async function waitForQueuedSlice(): Promise<void> {
+  for (let attempt = 0; attempt < 2000; attempt += 1) {
+    if (modalScheduler.queued() > 0) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error('the Scheduler never queued a slice');
+}
+
+/**
+ * Opens the modal the deferred way (outside act()) and runs the Scheduler's
+ * commit slices until the panel is in the DOM, leaving the passive-effect slice
+ * — the one that adds Modal's Escape listener — queued. That is the window a
+ * loaded machine reaches by chance; here it is reached on every machine.
+ */
+async function openAndHoldEffects(props: { autoFocusInside?: boolean } = {}): Promise<HTMLElement> {
+  modalScheduler.hold();
+  const opener = renderAndOpen(props);
+  await waitForQueuedSlice();
+  for (let attempt = 0; attempt < 20 && screen.queryByTestId('modal-panel') === null; attempt += 1) {
+    if (modalScheduler.queued() === 0) await waitForQueuedSlice();
+    modalScheduler.pumpOne();
+    await modalScheduler.tick();
+  }
+  return opener;
+}
+
+/** Release the queue and run everything still held; new slices pass straight through. */
+async function releaseAndPump(): Promise<void> {
+  modalScheduler.release();
+  modalScheduler.pumpAll();
+  await modalScheduler.tick();
+}
+
 afterEach(() => {
+  modalScheduler.reset();
   onClose.mockClear();
   outerOnClose.mockClear();
 });
 
 describe('Modal opened outside act() under load (Issue #4413)', () => {
   it('positive control: waiting for the panel alone loses the Escape — the CI failure', async () => {
-    expect(String(globalThis.setImmediate)).toContain('realSetTimeout');
-    const opener = renderAndOpen();
+    const opener = await openAndHoldEffects();
 
-    // The wait the three earlier fixes kept.
+    // The wait the three earlier fixes kept: it resolves on the DOM alone. The
+    // panel is committed, so it returns at once — but Modal's passive slice (the
+    // Escape listener) is still held, exactly the window a loaded machine hands
+    // control back in.
     await waitFor(() => expect(screen.getByTestId('modal-panel')).toBeInTheDocument());
+    expect(modalScheduler.queued()).toBeGreaterThanOrEqual(1);
+    expect(document.activeElement).toBe(opener);
+
     const focusStillOnOpener = document.activeElement === opener;
-    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' }); // no listener yet — lost for good
+
+    // Release the slice: Modal's effects run and the listener goes up (the scroll
+    // lock is its last effect, so `isModalSettled` proves the listener is there).
+    // No second Escape is sent, so a handled one would still have closed it.
+    await releaseAndPump();
+    expect(isModalSettled(screen.getByTestId('modal-panel'))).toBe(true);
 
     // Well past the exit window: a handled Escape would have unmounted it.
     await new Promise((resolve) => setTimeout(resolve, EXIT_ANIMATION_DURATION_MS * 2));
@@ -186,9 +295,22 @@ describe('Modal opened outside act() under load (Issue #4413)', () => {
   });
 
   it('waitForModalSettled holds the Escape until Modal listens; focus goes back to the opener', async () => {
-    const opener = renderAndOpen();
+    const opener = await openAndHoldEffects();
 
-    const panel = await waitForModalSettled();
+    // Starts while the passive slice is held: it must not resolve yet.
+    const waiting = waitForModalSettled();
+    let resolved = false;
+    void waiting.then(() => {
+      resolved = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(resolved).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(modalScheduler.queued()).toBeGreaterThanOrEqual(1);
+
+    // Release it: the listener goes up and the wait resolves to the settled panel.
+    await releaseAndPump();
+    const panel = await waiting;
     expect(document.activeElement).toBe(panel);
     fireEvent.keyDown(document, { key: 'Escape' });
 
@@ -198,9 +320,21 @@ describe('Modal opened outside act() under load (Issue #4413)', () => {
   });
 
   it('waitForModalSettled also covers a modal whose child takes focus itself', async () => {
-    renderAndOpen({ autoFocusInside: true });
+    await openAndHoldEffects({ autoFocusInside: true });
 
-    await waitForModalSettled({ contentTestId: 'inside' });
+    // The child's autoFocus put focus inside during the commit; the listener is
+    // still held, so the wait must not resolve on that focus alone.
+    const waiting = waitForModalSettled({ contentTestId: 'inside' });
+    let resolved = false;
+    void waiting.then(() => {
+      resolved = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(resolved).toBe(false);
+    expect(modalScheduler.queued()).toBeGreaterThanOrEqual(1);
+
+    await releaseAndPump();
+    await waiting;
     expect(document.activeElement).toBe(screen.getByTestId('inside'));
     fireEvent.keyDown(document, { key: 'Escape' });
 
