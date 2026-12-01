@@ -12,10 +12,7 @@
  *
  *   - a single-instance read replaces THAT instance's entry object and no other
  *     (Z1/Z2: the current-output poll of the pane the writer shows; Z3 has no
- *     such read — its token moves only on a list read). `read-other` is in this
- *     table's axes but excluded for every writer (see the test: Z1/Z2 cannot
- *     make a single write of the instance they do not show without the whole
- *     GET following it, and Z3 has no single-instance read at all);
+ *     such read — its token moves only on a list read);
  *   - a whole read (Z1/Z2: the 12 s `GET /auto-yes`; Z3: a new list row) replaces
  *     EVERY instance's entry object;
  *   - a re-render with no read, and a copied row, replace none: the token object
@@ -65,7 +62,7 @@ export function writerAt(path: string): ReadTokenWriter | undefined {
 }
 
 export type Writer = ReadTokenWriter['id'];
-export type Event = 'rerender' | 'read-shown' | 'read-other' | 'read-whole' | 'row-copy';
+export type Event = 'rerender' | 'read-shown' | 'read-whole' | 'row-copy';
 /** Which instance's token the row looks at: the one the writer shows, or the other one. */
 export type Observed = 'shown' | 'other';
 
@@ -86,7 +83,6 @@ export interface WriterRow {
 export function tokenMovesIn(row: WriterRow, observed: Observed): boolean {
   if (row.event === 'read-whole') return true;
   if (row.event === 'read-shown') return observed === 'shown';
-  if (row.event === 'read-other') return observed === 'other';
   return false;
 }
 

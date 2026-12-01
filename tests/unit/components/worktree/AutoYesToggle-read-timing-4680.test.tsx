@@ -90,7 +90,16 @@ function deferred() {
   };
 }
 
-async function runRow(row: ReadTimingRow): Promise<Observed> {
+/**
+ * What one row's harness observes: the oracle's `Observed`, plus the harness's own
+ * positive control (how many requests it started, how many answers are still held).
+ */
+interface HarnessObservation extends Observed {
+  toggleCalls: number;
+  stillHeld: number;
+}
+
+async function runRow(row: ReadTimingRow): Promise<HarnessObservation> {
   const d = deferred();
   // `R`'s entry is the one the shown instance's own `enabled` prop agrees with;
   // `O`'s is what the parent says about the instance it does not show.
@@ -183,6 +192,10 @@ async function runRow(row: ReadTimingRow): Promise<Observed> {
     disabledBeforeAnswer,
     disabled: sw().disabled,
     checked: sw().getAttribute('aria-checked') === 'true',
+    // Positive control of the harness itself: R's request started once, and
+    // nothing it asked for is still held (the row settled every answer it made).
+    toggleCalls: d.onToggle.mock.calls.length,
+    stillHeld: d.heldCount(),
   };
 }
 
@@ -204,12 +217,10 @@ defineTableTest<Observed>({
       values: readAts,
       neutral: 'after-answer',
       // A read before the request and one between the request and its answer are
-      // both "before the refusal" (iii drops the refusal for both); the axis
-      // keeps them apart only to drive the product at those two moments.
-      alike: [
-        { value: 'before-request', reason: '拒否より前の読みは (iii) で捨てる側。この値は X1・X5 を落とすための行' },
-        { value: 'between', reason: '拒否より前の読みは (iii) で捨てる側。この値は X1・X5 を落とすための行' },
-      ],
+      // both "before the refusal" (iii drops the refusal for both). They are NOT
+      // the same answer as `after-answer`: only a read after the answer keeps the
+      // refusal, so `before-request` and `between` drop it (and that is exactly
+      // what the mouth's discrimination check reads — X1 and X5 fail here).
     },
     readOf: {
       values: targets,
@@ -219,18 +230,35 @@ defineTableTest<Observed>({
     back: { values: backs, neutral: 'away-and-back' },
   },
   oracle: expectedObservation,
-  run: (row: TableRow) => runRow(row as unknown as ReadTimingRow),
+  run: async (row: TableRow) => {
+    // The table's observation is the oracle's `Observed`; the harness control
+    // fields (`toggleCalls`, `stillHeld`) are asserted in its own `it`.
+    const observed = await runRow(row as unknown as ReadTimingRow);
+    return {
+      shownRefusal: observed.shownRefusal,
+      shownAtAnswer: observed.shownAtAnswer,
+      disabledBeforeAnswer: observed.disabledBeforeAnswer,
+      disabled: observed.disabled,
+      checked: observed.checked,
+    };
+  },
 });
 
 describe('AutoYesToggle (#4680 P2-1): the harness is not blind', () => {
-  it('the injected answer is used: the request starts once, and the deferred settles once', async () => {
+  it('the request starts once and nothing stays held; a refusal shows, a success does not', async () => {
     const observed = await runRow({
       answer: 'refusal', readAt: 'none', readOf: 'R', shownAtAnswer: 'R', back: 'stay',
     });
-    // Positive control: without a refusal on screen the row observes nothing of it.
+    // Positive control of the injected request: one call, and the held answer was
+    // settled (nothing left holding the switch).
+    expect(observed.toggleCalls).toBe(1);
+    expect(observed.stillHeld).toBe(0);
+    // Positive control of the refusal: it is on screen after the answer.
     expect(observed.shownAtAnswer).toBe('R');
     cleanup();
     const ok = await runRow({ answer: 'success', readAt: 'none', readOf: 'R', shownAtAnswer: 'R', back: 'stay' });
+    expect(ok.toggleCalls).toBe(1);
+    expect(ok.stillHeld).toBe(0);
     expect(ok.shownAtAnswer).toBeNull();
   });
 

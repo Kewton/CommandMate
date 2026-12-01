@@ -15,12 +15,12 @@
  *   - read-whole — the 12 s `GET /auto-yes` (Z1, Z2) / a new list row (Z3);
  *   - row-copy   — a copied row that is not a read (Z3; Z1/Z2 hold no row).
  *
- * `read-other` (a single write of the instance a writer does NOT show) sits on
- * the `event` axis but is excluded for every writer: the only way to make one is
- * to hold the 12 s whole GET and land a request's answer after a switch, and two
- * rebuilds of it stayed unstable (`lead-answer-4680-s1a.md` 3). C1/C2/C8 are
- * still caught on `read-shown × observed=other` (E6): there, "hand the whole map
- * one token" writes the other instance's entry too, and the row sees it.
+ * The rows are 3 writers × 4 events × 2 observed = 24, 24 − 6 excluded = 18.
+ * C1/C2/C8 land on `read-shown × observed=other` (E6): there, "hand the whole
+ * map one token" writes the other instance's entry too, and the row sees it. A
+ * single write of the instance a writer does NOT show (controller `:2058`, the
+ * POST's answer) is NOT bound here — it can only be made by holding the 12 s GET
+ * across a switch, and two rebuilds stayed unstable (Issue #4680: 未縛).
  *
  * The writers are the three places in `src/**` that write a `readToken`
  * property: the phone composer (Z1), the PC split (Z2), a Sessions tile (Z3).
@@ -398,7 +398,10 @@ async function runTile(row: WriterRow): Promise<TokenObservation> {
   const SHOWN_T = 'antigravity';
   const OTHER_T = 'antigravity-2';
   const ROW = { [OTHER_T]: { enabled: true, expiresAt: EXPIRES } };
-  const { rerender } = render(<SessionTile worktree={tileWorktree(ROW)} enabled connectivity={ONLINE} />);
+  // ONE worktree object for the whole row, so `rerender` is a re-render with no
+  // new row (a pure, read-less render) and not also a copy (that is `row-copy`).
+  const worktree = tileWorktree(ROW);
+  const { rerender } = render(<SessionTile worktree={worktree} enabled connectivity={ONLINE} />);
   await settle();
   await screen.findByTestId('auto-yes-recorder');
   const mountsBefore = recorder.mounts;
@@ -407,8 +410,9 @@ async function runTile(row: WriterRow): Promise<TokenObservation> {
   const before = recorder.props.length;
   switch (row.event) {
     case 'rerender': {
-      // `connectivity` is not the map: the tile re-renders, the list is not read.
-      rerender(<SessionTile worktree={tileWorktree(ROW)} enabled connectivity={{ offline: false, reachable: false }} />);
+      // `connectivity` is not the map, and the row is the same object: the tile
+      // re-renders, the list is not read and no map object is replaced.
+      rerender(<SessionTile worktree={worktree} enabled connectivity={{ offline: false, reachable: false }} />);
       await settle();
       break;
     }
@@ -420,8 +424,7 @@ async function runTile(row: WriterRow): Promise<TokenObservation> {
     }
     case 'row-copy': {
       // A copied row keeps the map object by reference: not a read (#3863).
-      const row = tileWorktree(ROW);
-      rerender(<SessionTile worktree={{ ...row }} enabled connectivity={ONLINE} />);
+      rerender(<SessionTile worktree={{ ...worktree }} enabled connectivity={ONLINE} />);
       await settle();
       break;
     }
@@ -452,24 +455,11 @@ const AXES: Record<'writer' | 'event' | 'observed', AxisSpec> = {
       ],
     },
     event: {
-      values: ['rerender', 'read-shown', 'read-other', 'read-whole', 'row-copy'] as const,
+      // A re-render with no read and a copied row replace no entry (the token
+      // object is the same one), while `read-shown` and `read-whole` do — so all
+      // four change the oracle, and the mouth's discrimination check covers each.
+      values: ['rerender', 'read-shown', 'read-whole', 'row-copy'] as const,
       neutral: 'read-whole',
-      alike: [
-        {
-          value: 'rerender',
-          reason: 'reads の無い描き直しはマップを書かない（動かない）。C3・C4 を落とす行',
-        },
-        {
-          value: 'row-copy',
-          reason: '写した行は autoYesByInstance の同じ object を保つので読みではない（動かない）。C5 を落とす行',
-        },
-        {
-          value: 'read-other',
-          reason:
-            'C1・C2・C8 は read-shown × observed=other で落ちる（E6）。1 件だけ別の instance を読む道は一式の GET を' +
-            '保留にして作るしかなく、2 回作り直しても観測が揺れたので除外に回した（lead-answer-4680-s1a.md 3）',
-        },
-      ],
     },
     observed: { values: ['shown', 'other'] as const, neutral: 'shown' },
 };
@@ -480,13 +470,8 @@ const EXCLUDE: readonly ExcludeSpec[] = [
       reason: 'Z1・Z2 は一覧の行を持たない',
     },
     {
-      when: (r) => r.writer === 'Z3' && (r.event === 'read-shown' || r.event === 'read-other'),
+      when: (r) => r.writer === 'Z3' && r.event === 'read-shown',
       reason: 'タイルの印は一覧の読みだけで動く（useSessionTileAutoYes の注）。1 件の読みの口は印に届かない',
-    },
-    {
-      // The leader's fallback (lead-answer-4680-s1a.md 3): 2 回で安定しなければ除外＋alike。
-      when: (r) => r.event === 'read-other',
-      reason: '一式の読みを伴わずに別の instance の entry だけを替える道は、保留の GET でしか作れず不安定',
     },
 ];
 
@@ -519,9 +504,9 @@ describe('AutoYesToggle (#4680 P2-2/P2-3): the harness is not blind', () => {
     expect(copy.moved).toBe(false);
   });
 
-  it('the built table keeps 18 rows, and its 12 exclusions fall into the three reasons', () => {
+  it('the built table keeps 18 rows, and its 6 exclusions fall into the two reasons', () => {
     // The table B spec's OWN axes and exclusions (the same constants the mouth is
-    // given): 3 writers × 5 events × 2 observed = 30 rows, 30 − 12 = 18 kept.
+    // given): 3 writers × 4 events × 2 observed = 24 rows, 24 − 6 = 18 kept.
     // This builds the table instead of repeating its arithmetic.
     const built = buildTable<TokenObservation>({
       name: 'count',
@@ -530,14 +515,14 @@ describe('AutoYesToggle (#4680 P2-2/P2-3): the harness is not blind', () => {
       oracle: tokenWritersOracle,
       run: (row) => tokenWritersOracle(row),
     });
-    expect(built.total).toBe(30);
+    expect(built.total).toBe(24);
     expect(built.rows).toHaveLength(18);
     expect(built.names).toHaveLength(18);
-    expect(built.excluded).toBe(12);
+    expect(built.excluded).toBe(6);
 
     // Every excluded row is dropped by the FIRST reason that covers it: Z1/Z2 ×
-    // row-copy (2 × 2 = 4), Z3 × read-shown/read-other (1 × 2 × 2 = 4, so Z3's
-    // read-other counts here) and Z1/Z2 × read-other (2 × 2 = 4).
+    // row-copy (2 × 2 = 4) and Z3 × read-shown (1 × 2 = 2) — 6 in all, in two
+    // reasons of 4 and 2.
     const product: TableRow[] = [];
     for (const writer of AXES.writer.values)
       for (const event of AXES.event.values)
@@ -548,10 +533,8 @@ describe('AutoYesToggle (#4680 P2-2/P2-3): the harness is not blind', () => {
       if (hit === undefined) continue;
       byReason.set(hit.reason, [...(byReason.get(hit.reason) ?? []), row]);
     }
-    expect(byReason.size).toBe(3);
-    expect([...byReason.values()].map((rows) => rows.length)).toEqual([4, 4, 4]);
+    expect(byReason.size).toBe(2);
     expect(byReason.get('Z1・Z2 は一覧の行を持たない')).toHaveLength(4);
-    expect(byReason.get('タイルの印は一覧の読みだけで動く（useSessionTileAutoYes の注）。1 件の読みの口は印に届かない')).toHaveLength(4);
-    expect(byReason.get('一式の読みを伴わずに別の instance の entry だけを替える道は、保留の GET でしか作れず不安定')).toHaveLength(4);
+    expect(byReason.get('タイルの印は一覧の読みだけで動く（useSessionTileAutoYes の注）。1 件の読みの口は印に届かない')).toHaveLength(2);
   });
 });

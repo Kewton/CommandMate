@@ -15,8 +15,8 @@
  *      it and drops the refusal (X1, X5). "After the refusal" is `after-answer`
  *      only;
  *   4. a read of O says nothing about R's refusal;
- *   5. the shown instance's switch is held (`disabled`) from the answer until the
- *      shown instance is left — R's request holds R's switch, never O's.
+ *   5. R's switch is held (`disabled`) while the answer is still in flight, and
+ *      only while R is the one shown: R's request holds R's switch, never O's.
  *
  * The answer is a symbol (`'R' | 'O' | null`), so the test can compare it with
  * the product's DOM without either naming a sentence (E8).
