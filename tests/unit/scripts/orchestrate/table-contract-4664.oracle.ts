@@ -315,28 +315,33 @@ export interface GateObservation {
   table: 'ok' | 'fail' | '-';
 }
 
-/** The inputs merge-pr R2 and publish-pr R6 do not read (they compare the sidecar's hash only). */
-export const NOT_READ_BY_STAGES: readonly BrokenInput[] = ['root-unreadable', 'git-fails', 'closure-unreadable', 'judge-throws'];
+/**
+ * The inputs merge-pr R2 and publish-pr R6 do not read. r3 (§3, P1-1): none — both judge the table
+ * again where they stand (pr-common.mjs tableRecheck) besides comparing the sidecar's hash, so every
+ * row of the gate table is kept. table-change: r2 left root-unreadable, git-fails, closure-unreadable
+ * and judge-throws out of R2・R6.
+ */
+export const NOT_READ_BY_STAGES: readonly BrokenInput[] = [];
 
 /**
  * The fixture: a branch that put the table first, then changed `src/lib/db/x.ts`, with a sidecar
  * declaring `risk: [data]` and the table — ok when judged. I-A:
  *
  *   - the marker deleted (with any sidecar) → fail;
- *   - the marker in HEAD and at the root → every broken input is a fail; the absent sidecar too, as
- *     the change is in an area (`no-contract`);
+ *   - the marker in HEAD and at the root → every broken input of steps 1〜6 is a fail; the absent
+ *     sidecar too, as the change is in an area (`no-contract`). r3 (human decision (b)): the table
+ *     check (step 7) is a note, never the verdict — a closure that cannot be read and a git call of
+ *     the table check that fails leave the verdict ok (the note says `unknown`);
  *   - the marker in HEAD only (I4: the root decides) → a sidecar that cannot be read or is of another
  *     shape, a root git cannot read, git failing — all read before the root's answer — are a fail;
  *     an absent sidecar is today's not-applicable (I4), and the closure and the table check, never
  *     read on such a branch, change nothing;
  *   - the marker in neither (and not deleted) → not-applicable, whatever is broken.
  *
- * merge-pr R2 and publish-pr R6 hold a precheck record to the sidecar now: a record taken before the
- * input broke is never used for a sidecar that differs (absent, unreadable, another shape) or for a
- * HEAD it was not taken on (the deletion is a commit). They run (R2) or ask for (R6, then published
- * again) the precheck, and act on its answer — the same answer as precheck's. A not-applicable
- * judgement of an unreadable sidecar (the marker in neither) is not stale for ever: R6 lets it
- * through as precheck did.
+ * merge-pr R2 and publish-pr R6 hold a precheck record to the sidecar now and judge the table again
+ * where they stand (r3 §3): a record taken before the input broke is never used for a sidecar that
+ * differs or for a judgement that fails now. They run (R2) or ask for (R6, then published again) the
+ * precheck, and act on its answer — the same answer as precheck's.
  */
 export function gateOracle(row: TableRow): GateObservation {
   const input = row.input as BrokenInput;
@@ -345,7 +350,8 @@ export function gateOracle(row: TableRow): GateObservation {
 
   if (input === 'marker-deleted' || input === 'marker-deleted+not-json') return pass('fail');
   if (marker === 'neither') return pass('-');
-  if (marker === 'head+root') return pass(input === 'none' ? 'ok' : 'fail');
+  // table-change: r3 (b) — closure-unreadable and judge-throws break step 7 only, a note now.
+  if (marker === 'head+root') return pass(input === 'none' || input === 'closure-unreadable' || input === 'judge-throws' ? 'ok' : 'fail');
   // head-only
   if (input === 'sidecar-not-json' || input === 'sidecar-shape' || input === 'root-unreadable' || input === 'git-fails') return pass('fail');
   return pass('-');
@@ -403,10 +409,18 @@ export const VALUE_FORMS: readonly ImportForm[] = [
   'import-equals-require',
 ];
 
-/** The judge's answer on one form. */
+/** The state of one note of the table check (step 7; r3: a note, never the verdict). '-': no such note. */
+export type NoteState = 'ok' | 'ng' | 'unknown' | '-';
+
+/**
+ * The judge's answer on one form. table-change: r3 (b) — step 7 is a note, so the form is observed
+ * on the notes `test` (the test imports the oracle) and `table-change` (the closure), the verdict
+ * staying ok; r2 read the same on the verdict's codes.
+ */
 export interface ImportObservation {
   verdict: 'ok' | 'fail';
-  codes: string[];
+  test: NoteState;
+  tableChange: NoteState;
 }
 
 /**
@@ -414,17 +428,181 @@ export interface ImportObservation {
  * Only the one line naming the target changes:
  *
  *   - target oracle: the test names the oracle in `form` and takes its expectation from its own
- *     `() => 0` otherwise. A form of VALUE_FORMS imports the oracle (ok); any other — a type, a
- *     comment anywhere on a line, a string or a template, a specifier that is not a literal — does
- *     not (`test-no-oracle-import`);
+ *     `() => 0` otherwise. A form of VALUE_FORMS imports the oracle (note `test` ok); any other — a
+ *     type, a comment anywhere on a line, a string or a template, a specifier that is not a literal —
+ *     does not (note `test` ng);
  *   - target helper: the oracle names `rows.ts` in `form`, and a later commit changes rows.ts with no
- *     `table-change:`. A form of VALUE_FORMS puts rows.ts in the closure (`table-change-missing`);
- *     any other does not, and the branch is ok.
+ *     `table-change:`. A form of VALUE_FORMS puts rows.ts in the closure (note `table-change` ng);
+ *     any other does not (ok).
+ *
+ * The verdict is ok on every row (I-B is read by the notes; r3 (b)).
  */
 export function importFormOracle(row: TableRow): ImportObservation {
   const loads = VALUE_FORMS.includes(row.form as ImportForm);
   if ((row.target as ImportTarget) === 'oracle') {
-    return loads ? { verdict: 'ok', codes: [] } : { verdict: 'fail', codes: ['test-no-oracle-import'] };
+    return { verdict: 'ok', test: loads ? 'ok' : 'ng', tableChange: 'ok' };
   }
-  return loads ? { verdict: 'fail', codes: ['table-change-missing'] } : { verdict: 'ok', codes: [] };
+  return { verdict: 'ok', test: 'ok', tableChange: loads ? 'ng' : 'ok' };
+}
+
+// ---------------------------------------------------------------------------
+// I-A r3 (human decision 12-02 (b)): the read layer table-read.mjs — absent / read / unreadable
+// (design-4664-pr2b-r3-readlayer.md §1, §2, §5, r3.1 P2-5, r3.2)
+// ---------------------------------------------------------------------------
+
+/**
+ * One fault of an input the judgement reads, on the fixture of gateOracle (the table first, then
+ * `src/lib/db/x.ts`, the sidecar declaring `risk: [data]` and the table). The number is the row of
+ * §5 (P2-5: a row of claude-12's review r3.1 P2-5; r3.2: of the PM's disposition).
+ */
+export type ReadFault =
+  | 'none'
+  | 'marker-ls-tree-128' // §5 #1: git ls-tree of HEAD's marker exits 128
+  | 'marker-symlink-dangling' // #2, #3: a commit turns the marker into a link to nothing (T, mode 120000)
+  | 'marker-symlink-readable' // P2-5 (c5 C5): the marker a link to a file that reads
+  | 'marker-tree' // P2-5: HEAD's marker is a directory (table-gate.json/x)
+  | 'marker-gitlink' // P2-5: HEAD's marker is a gitlink (160000)
+  | 'marker-deleted' // #4
+  | 'orchestrate-dir-symlink' // P2-5: scripts/orchestrate turned into a link (the marker comes in as D)
+  | 'rev-list-128' // #6
+  | 'rev-list-empty' // P2-5: rev-list exits 0 with nothing
+  | 'root-ls-tree-128' // #7: the root's ls-tree exits 128 (shallow)
+  | 'diff-128' // #19
+  | 'diff-spawn-enoent' // #19: the spawn of git fails
+  | 'diff-unpaired' // P2-5: the NUL list does not pair
+  | 'diff-status-U' // P2-5
+  | 'diff-status-X' // P2-5
+  | 'worktree-marker-eacces' // r3.2 #31 / P2-5: git has the blob, the working tree's marker is mode 000
+  | 'worktree-marker-eacces+sidecar-absent' // r3.2 #31: … and no sidecar
+  | 'sidecar-absent' // #8 (head-only), no-contract (head+root)
+  | 'sidecar-not-json' // #9
+  | 'sidecar-null' // #10
+  | 'sidecar-list' // P2-5
+  | 'sidecar-empty-object' // #11
+  | 'sidecar-version-2' // #12
+  | 'sidecar-other-issue' // #13
+  | 'sidecar-extra-key' // r3.1 P2-4: a key contract.mjs never writes
+  | 'sidecar-extra-writers-key' // r3.1 P2-4 / P3-6: an extra key inside table.writers
+  | 'sidecar-mode-000' // #14
+  | 'sidecar-parent-mode-000' // #15
+  | 'sidecar-dangling-symlink' // #16
+  | 'sidecar-symlink-readable' // #17
+  | 'sidecar-directory' // #18
+  | 'sidecar-commandmate-file' // P2-5: `.commandmate` is a file (ENOTDIR)
+  | 'sidecar-tasks-dangling-symlink' // r3.1 P2-5 (P3-2): `.commandmate/tasks` a link to nothing
+  | 'sidecar-commandmate-dangling-symlink'; // r3.1 P2-5 (P3-2): `.commandmate` a link to nothing
+
+/** The marker in HEAD and at the root, or in HEAD only (a branch from before 2b, refreshed). */
+export type ReadMarker = 'head+root' | 'head-only';
+
+/** What judgeTableAt answers: the verdict and its reason codes (sorted, each once). */
+export interface ReadObservation {
+  verdict: 'not-applicable' | 'ok' | 'fail';
+  codes: string[];
+}
+
+/** HEAD's marker cannot be read by git (§1: exit≠0, mode 120000, a tree, a commit). */
+const MARKER_UNREADABLE: readonly ReadFault[] = ['marker-ls-tree-128', 'marker-symlink-dangling', 'marker-symlink-readable', 'marker-tree', 'marker-gitlink'];
+/** The branch's changes cannot be read (§1: exit≠0, a spawn that fails, no pairs, a status not A C M T D). */
+const DIFF_UNREADABLE: readonly ReadFault[] = ['diff-128', 'diff-spawn-enoent', 'diff-unpaired', 'diff-status-U', 'diff-status-X'];
+/** The sidecar cannot be read (§1: an lstat error other than ENOENT on any component, a link, a directory, not JSON). */
+const SIDECAR_UNREADABLE: readonly ReadFault[] = [
+  'sidecar-not-json',
+  'sidecar-mode-000',
+  'sidecar-parent-mode-000',
+  'sidecar-dangling-symlink',
+  'sidecar-symlink-readable',
+  'sidecar-directory',
+  'sidecar-commandmate-file',
+  'sidecar-tasks-dangling-symlink',
+  'sidecar-commandmate-dangling-symlink',
+];
+/** The sidecar is JSON of another shape (§1, r3.1 P2-4: version 1, this issue, the known keys only). */
+const SIDECAR_MALFORMED: readonly ReadFault[] = [
+  'sidecar-null',
+  'sidecar-list',
+  'sidecar-empty-object',
+  'sidecar-version-2',
+  'sidecar-other-issue',
+  'sidecar-extra-key',
+  'sidecar-extra-writers-key',
+];
+
+/**
+ * judgeTableAt on the read layer (design §2), in its order:
+ *
+ *   1. HEAD's marker and the branch's changes are read first; either unreadable → fail
+ *      `marker-unreadable` / `diff-unreadable` (the marker first: P3-4 fixes #3 to marker-unreadable);
+ *   2. the marker absent in HEAD (git says so: exit 0, nothing listed) → a D of it in the changes is
+ *      `marker-deleted`; otherwise not-applicable (I4);
+ *   3. the branch's own commits: unreadable → `own-unreadable`, none → `no-own-commit`; the root
+ *      (`own[0]^`) git cannot read → `root-unreadable`;
+ *   4. the marker in HEAD only: the sidecar unreadable / malformed → fail; absent or read →
+ *      not-applicable (I4);
+ *   5. the root has it: the sidecar unreadable / malformed → fail; absent → steps 1〜6 of judgeTable
+ *      with no sidecar (`no-contract`: the change is in data); read → ok.
+ *
+ * The working tree's marker is never read (r3.2 #31): mode 000 on it changes nothing.
+ */
+export function readLayerOracle(row: TableRow): ReadObservation {
+  const fault = row.fault as ReadFault;
+  const marker = row.marker as ReadMarker;
+  const fail = (code: string): ReadObservation => ({ verdict: 'fail', codes: [code] });
+
+  if (MARKER_UNREADABLE.includes(fault)) return fail('marker-unreadable');
+  if (DIFF_UNREADABLE.includes(fault)) return fail('diff-unreadable');
+  if (fault === 'marker-deleted' || fault === 'orchestrate-dir-symlink') return fail('marker-deleted');
+  if (fault === 'rev-list-128') return fail('own-unreadable');
+  if (fault === 'rev-list-empty') return fail('no-own-commit');
+  if (fault === 'root-ls-tree-128') return fail('root-unreadable');
+
+  const sidecar = SIDECAR_UNREADABLE.includes(fault)
+    ? 'unreadable'
+    : SIDECAR_MALFORMED.includes(fault)
+      ? 'malformed'
+      : fault === 'sidecar-absent' || fault === 'worktree-marker-eacces+sidecar-absent'
+        ? 'absent'
+        : 'read';
+  if (sidecar === 'unreadable') return fail('sidecar-unreadable');
+  if (sidecar === 'malformed') return fail('sidecar-malformed');
+  if (marker === 'head-only') return { verdict: 'not-applicable', codes: [] };
+  if (sidecar === 'absent') return fail('no-contract');
+  return { verdict: 'ok', codes: [] };
+}
+
+/** How the changed file is named (§5 #20〜#22): plainly, in Japanese, with a space, `"` and a newline, or a T only. */
+export type PathForm = 'plain' | 'japanese' | 'space-quote-newline' | 'typechange';
+/** In an area (src/lib/db/) or outside every area (src/components/; §5 #23). */
+export type PathWhere = 'area' | 'outside';
+
+/**
+ * §5 #20〜#23: the marker at the root, no sidecar, one commit changing one file. git quotes a path
+ * with a byte outside ASCII, `"` or a newline (core.quotePath), and a T (a file turned into a link)
+ * is not among ACMR — the read layer reads `-z --name-status` and keeps T, so the name never decides:
+ * in an area it is `no-contract`, outside every area not-applicable (no table step).
+ */
+export function pathOracle(row: TableRow): ReadObservation {
+  return (row.where as PathWhere) === 'area' ? { verdict: 'fail', codes: ['no-contract'] } : { verdict: 'not-applicable', codes: [] };
+}
+
+/** Where a record of the table is used again (§3 P1-1): precheck's own reuse, merge-pr, publish-pr. */
+export type ReuseStage = 'precheck-r1' | 'merge-pr-r2' | 'publish-pr-r6';
+/** After an ok record of HEAD: nothing changes (§5 #27), or the root's read breaks (#24〜#26). */
+export type ReuseAfter = 'healthy' | 'root-breaks';
+
+/** Whether the stage lets the branch through, whether a precheck ran again, and the table step of HEAD's latest precheck record. */
+export interface ReuseObservation {
+  pass: boolean;
+  ran: boolean;
+  table: 'ok' | 'fail' | '-';
+}
+
+/**
+ * §3 (P1-1): the table is judged again at every use. A healthy branch's ok record is used as it is
+ * (R1 reused, #27; R2 and R6 run nothing). When the judgement fails now — the root's read broke after
+ * the ok record (#24〜#26) — the record's ok never covers it: precheck runs, records `table=fail` and
+ * exits 1; R2 and R6 do not let the branch through on the old record.
+ */
+export function reuseOracle(row: TableRow): ReuseObservation {
+  return (row.after as ReuseAfter) === 'healthy' ? { pass: true, ran: false, table: 'ok' } : { pass: false, ran: true, table: 'fail' };
 }

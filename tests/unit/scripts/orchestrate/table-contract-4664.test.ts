@@ -758,14 +758,17 @@ describe('2b wires the judge (I4, I6)', () => {
     };
     for (const root of ['scripts', 'src', 'bin']) walk(root);
     const text = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
+    // table-change: r3 — judgeTableAt (the caller of the judge) is the read layer's; precheck.mjs re-exports it.
     expect(files.filter((file) => /\bjudgeTable\b/.test(text(file))).sort()).toEqual([
-      'scripts/orchestrate/precheck.mjs',
       'scripts/orchestrate/table-contract.mjs',
+      'scripts/orchestrate/table-read.mjs',
     ]);
+    // table-change: r3 — the read layer table-read.mjs imports the judge (the marker, the sidecar's path and shape).
     expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file))).sort()).toEqual([
       'scripts/orchestrate/contract.mjs',
       'scripts/orchestrate/pr-common.mjs',
       'scripts/orchestrate/precheck.mjs',
+      'scripts/orchestrate/table-read.mjs',
     ]);
   });
 });
@@ -859,5 +862,65 @@ describe('F5 / F6: the root, said in the reasons', () => {
     const { result } = judge(declared({ branch: { commits: [MERGE_ONLY], rootMarker: true } }));
     expect(result.verdict).toBe('fail');
     expect(result.reasons.map((reason: { code: string }) => reason.code)).toEqual(['no-own-commit']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// r3 (P1-2 of r3.1, r3.2 (4)): through 'contract', steps 1〜6 take values only
+// ---------------------------------------------------------------------------
+
+describe('r3: judgeTable(input, { through: \'contract\' }) — steps 1〜6 on values, no reader handed in', () => {
+  type Through = (input: Record<string, unknown>, options: { through: 'contract' }) => { verdict: string; reasons: Array<{ code: string }>; waived?: string };
+  const through = (input: Record<string, unknown>) => (judgeTable as unknown as Through)(input, { through: 'contract' });
+  const codesOf = (result: { reasons: Array<{ code: string }> }) => [...new Set(result.reasons.map((reason) => reason.code))].sort();
+  const RISKED = { version: 1, issue: 4664, key: 'k', item: null, scopeAreas: [], risk: { areas: ['data'] }, table: TABLE };
+
+  it('a data change, no sidecar: fail no-contract — without readFile, git, listFiles or importsOf', () => {
+    const result = through({ changed: [DATA_FILE], deleted: [], item: null, sidecar: null });
+    expect(result.verdict).toBe('fail');
+    expect(codesOf(result)).toEqual(['no-contract']);
+  });
+
+  it('the change in no area and nothing declared: not-applicable (step 1)', () => {
+    expect(through({ changed: ['src/components/x.tsx'], deleted: [], item: null, sidecar: null }).verdict).toBe('not-applicable');
+  });
+
+  it('risk and table declared: ok — step 7 is not run (a note is the read layer\'s, tableNotes)', () => {
+    expect(through({ changed: [DATA_FILE], deleted: [], item: null, sidecar: RISKED })).toMatchObject({ verdict: 'ok', reasons: [] });
+  });
+
+  it('another item: fail other-item; a blank waiver: fail blank-waiver; risk without table: fail no-table; an area not declared: area-not-declared', () => {
+    expect(codesOf(through({ changed: [DATA_FILE], deleted: [], item: 'pr2', sidecar: { ...RISKED, item: 'pr1' } }))).toEqual(['other-item']);
+    expect(codesOf(through({ changed: [DATA_FILE], deleted: [], item: null, sidecar: { ...RISKED, risk: { none: '  ' }, table: null } }))).toEqual(['blank-waiver']);
+    expect(codesOf(through({ changed: [DATA_FILE], deleted: [], item: null, sidecar: { ...RISKED, table: null } }))).toEqual(['no-table']);
+    expect(codesOf(through({ changed: [DATA_FILE, 'src/lib/session/x.ts'], deleted: [], item: null, sidecar: RISKED }))).toEqual(['area-not-declared']);
+  });
+
+  it('a waiver with its reason: ok and waived', () => {
+    expect(through({ changed: [DATA_FILE], deleted: [], item: null, sidecar: { ...RISKED, risk: { none: '理由' }, table: null } })).toMatchObject({ verdict: 'ok', waived: '理由' });
+  });
+
+  it('a malformed sidecar: fail sidecar-malformed (the shape is checked here too)', () => {
+    expect(codesOf(through({ changed: [DATA_FILE], deleted: [], item: null, sidecar: { ...RISKED, table: true } }))).toEqual(['sidecar-malformed']);
+  });
+
+  it('readers handed in anyway are never called (the marker, the root and step 7 are not this path\'s)', () => {
+    const calls: string[] = [];
+    const spy = (name: string) => (...args: unknown[]) => {
+      calls.push(`${name} ${JSON.stringify(args)}`);
+      throw new Error(`${name} called`);
+    };
+    const result = through({
+      changed: [DATA_FILE],
+      deleted: [],
+      item: null,
+      sidecar: RISKED,
+      readFile: spy('readFile'),
+      git: spy('git'),
+      listFiles: spy('listFiles'),
+      importsOf: spy('importsOf'),
+    });
+    expect(calls).toEqual([]);
+    expect(result.verdict).toBe('ok');
   });
 });

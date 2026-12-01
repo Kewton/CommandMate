@@ -249,7 +249,7 @@ function runPublish(extra: string[] = []) {
     error: (l: string) => err.push(l),
     home,
   });
-  return { code, err: err.join('\n'), bodies };
+  return { code, err: err.join('\n'), bodies, fake };
 }
 
 const lastLine = (text: string) => text.trimEnd().split('\n').at(-1);
@@ -319,5 +319,50 @@ describe('M16: merge-train hands precheck table: false', () => {
       common: 1,
       publish: 0,
     });
+  });
+});
+
+describe('r3 (human decision 12-02 (b)): the waiver and the hash read through the read layer (P2-3, P3-3; design §5 #28)', () => {
+  it('#28: a sidecar that is not JSON — publish stops before the push, naming the sidecar; no PR', () => {
+    recordWork(',table:unreadable');
+    writeSidecar('{ "version": 1, ');
+    const r = runPublish();
+    expect(r.code).not.toBe(0);
+    expect(r.fake.gitCalls('push')).toEqual([]);
+    expect(r.bodies).toEqual([]);
+    expect(r.err).toMatch(/sidecar/);
+  });
+
+  it('#28 (P2-5 of r3.1): a sidecar of another shape (JSON null) — publish stops before the push; no PR', () => {
+    recordWork(',table:malformed');
+    writeSidecar('null');
+    const r = runPublish();
+    expect(r.code).not.toBe(0);
+    expect(r.fake.gitCalls('push')).toEqual([]);
+    expect(r.bodies).toEqual([]);
+    expect(r.err).toMatch(/sidecar/);
+  });
+
+  it('negative: a waiver that reads — pushed and published, the reason the body\'s last line (M14 as before)', () => {
+    recordWork(`,table:${sidecarHash(WAIVED)}`);
+    writeSidecar(WAIVED);
+    const r = runPublish();
+    expect(r.code, r.err).toBe(0);
+    expect(r.fake.gitCalls('push')).toHaveLength(1);
+    expect(lastLine(r.bodies[0])).toBe(`表の契約の免除（#4664）: ${WAIVER_REASON}`);
+  });
+
+  it('P3-3: a record taken with a malformed sidecar (table:malformed) is not stale against the same malformed sidecar, and is against one that reads', () => {
+    recordWork(',table:malformed');
+    writeSidecar('null');
+    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(false);
+    writeSidecar(DECLARED);
+    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
+  });
+
+  it('P3-3: a malformed sidecar is not the hash of an empty one — {} and null are not equal to no sidecar, nor to a sidecar of four nulls', () => {
+    recordWork(`,table:${sidecarHash({})}`);
+    writeSidecar('{}');
+    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
   });
 });

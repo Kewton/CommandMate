@@ -372,3 +372,47 @@ describe('F9: the sidecar is synced before the contract is written out', () => {
     expect(fs.existsSync(missing)).toBe(false);
   });
 });
+
+describe('P2-5 (a2, r3.1): a contract that cannot be written out puts the sidecar back', () => {
+  /** An --out whose directory cannot be made (a file is in the way): planContract passes, the write fails. */
+  function unwritableOut(): string {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, 'blocker'), 'a file, not a directory\n');
+    return path.join(dir, 'blocker', 'c.yaml');
+  }
+
+  it('positive: an old sidecar, a generation whose --out fails — exit 1, the old sidecar byte for byte', () => {
+    const wt = tempDir();
+    expect(generate(waived, ['--worktree', wt, '--stdout'], wt).status).toBe(0);
+    const sidecar = path.join(wt, '.commandmate', 'tasks', 'table-4664.json');
+    const before = fs.readFileSync(sidecar, 'utf8');
+    const run = generate(withTable, ['--worktree', wt, '--out', unwritableOut()], wt);
+    expect(run.status).toBe(1);
+    expect(fs.readFileSync(sidecar, 'utf8')).toBe(before);
+  });
+
+  it('positive: no sidecar before, a generation whose --out fails — exit 1, still no sidecar', () => {
+    const wt = tempDir();
+    const run = generate(withTable, ['--worktree', wt, '--out', unwritableOut()], wt);
+    expect(run.status).toBe(1);
+    expect(fs.existsSync(run.sidecar)).toBe(false);
+  });
+
+  it('positive: an old sidecar, a config with no table (the sync removes it), --out fails — exit 1, the old sidecar is back', () => {
+    const wt = tempDir();
+    expect(generate(withTable, ['--worktree', wt, '--stdout'], wt).status).toBe(0);
+    const sidecar = path.join(wt, '.commandmate', 'tasks', 'table-4664.json');
+    const before = fs.readFileSync(sidecar, 'utf8');
+    const run = generate({ ...base, scope: ['docs/x/**'] }, ['--worktree', wt, '--out', unwritableOut()], wt);
+    expect(run.status).toBe(1);
+    expect(fs.readFileSync(sidecar, 'utf8')).toBe(before);
+  });
+
+  it('negative: an --out that can be written — exit 0, the new sidecar', () => {
+    const wt = tempDir();
+    expect(generate(waived, ['--worktree', wt, '--stdout'], wt).status).toBe(0);
+    const run = generate(withTable, ['--worktree', wt, '--out', path.join(tempDir(), 'c.yaml')], wt);
+    expect(run.status).toBe(0);
+    expect(readJson(run.sidecar)).toMatchObject({ risk: { areas: ['gate'] }, table: { test: TEST, oracle: ORACLE } });
+  });
+});

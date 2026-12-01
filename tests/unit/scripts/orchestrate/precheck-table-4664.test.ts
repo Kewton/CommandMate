@@ -52,12 +52,20 @@ function tempDir(): string {
 
 describe('M1 (I1, I4): the harness of precheck.test.ts — nothing of develop moves', () => {
   const HEAD = 'a'.repeat(40);
-  /** The git calls develop (a627fa429, before PR-2b) makes for this harness, in order. */
+  /**
+   * The git calls develop (a627fa429, before PR-2b) makes for this harness, in order — and, after its
+   * two diffs, the two reads of the table's read layer (r3 §1: the marker by ls-tree, the changes by
+   * `diff -z --name-status`). table-change: r3 reads the marker by git, not by the working tree, so
+   * the calls of a branch without the marker gain those two (r2 read nothing); the checks, the note
+   * and the exit stay develop's (I1).
+   */
   const DEVELOP_GIT_CALLS = [
     ['-C', '/wt', 'rev-parse', 'HEAD'],
     ['-C', '/wt', 'status', '--porcelain', '-z'],
     ['-C', '/wt', 'diff', '--name-only', '--no-renames', '--diff-filter=ACMR', 'origin/develop...HEAD'],
     ['-C', '/wt', 'diff', '--name-only', '--no-renames', '--diff-filter=D', 'origin/develop...HEAD'],
+    ['-C', '/wt', 'ls-tree', '-z', 'HEAD', '--', 'scripts/orchestrate/table-gate.json'],
+    ['-C', '/wt', '-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', 'origin/develop...HEAD'],
     ['-C', '/wt', 'log', '--first-parent', '--format=%H %P', '-n', '50', HEAD],
     ['-C', '/wt', 'diff-tree', '--no-commit-id', '--name-only', '-r', HEAD],
     ['-C', '/wt', 'diff', '--unified=0', '--no-color', 'origin/develop...HEAD', '--', 'tests'],
@@ -75,6 +83,9 @@ describe('M1 (I1, I4): the harness of precheck.test.ts — nothing of develop mo
       calls.push([command, ...args]);
       if (command === 'git') {
         const sub = args.slice(2);
+        // The read layer (r3): no marker in HEAD (ls-tree lists nothing), the changes as NUL pairs.
+        if (sub[0] === 'ls-tree') return { status: 0, stdout: '', stderr: '' };
+        if (sub.includes('-z') && sub.includes('--name-status')) return { status: 0, stdout: changed.map((file) => `M\0${file}\0`).join(''), stderr: '' };
         if (sub[0] === 'rev-parse') return { status: 0, stdout: `${HEAD}\n`, stderr: '' };
         if (sub[0] === 'status') return { status: 0, stdout: '', stderr: '' };
         if (sub.includes('--diff-filter=ACMR')) return { status: 0, stdout: changed.join('\n'), stderr: '' };
@@ -391,5 +402,83 @@ describe('M17: the entry warns from a stale checkout, as contract.mjs does', () 
     expect(quiet).toEqual([]);
     const source = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate/precheck.mjs'), 'utf8');
     expect(source.slice(source.lastIndexOf('const isMain'))).toMatch(/warnStaleCheckout\(HERE/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------- r3
+
+describe('r3 (human decision 12-02 (b)): the read layer at precheck\'s table step', () => {
+  it('P2-5 (I1, a2 P3-1): no marker, real git, no sidecar — the steps, the options, the note and the exit of table: false (develop\'s)', () => {
+    const repo = repoFrom({ marker: false });
+    commit(repo, { [DATA]: 'export const x = 1;\n' }, 'feat: data');
+    const judged = precheck(repo);
+    const twin = repoFrom({ marker: false });
+    commit(twin, { [DATA]: 'export const x = 1;\n' }, 'feat: data');
+    const unjudged = precheck(twin, [], { table: false });
+    expect(judged.code).toBe(unjudged.code);
+    expect(stepsOf(judged.note)).toEqual(stepsOf(unjudged.note));
+    expect(optsOf(judged.note)).toBe(optsOf(unjudged.note));
+    const withoutKeys = (note: string) => note.replace(/ key=\S+/, '').replace(/ env=\S+/, '');
+    expect(withoutKeys(judged.note)).toBe(withoutKeys(unjudged.note));
+    expect(judged.checks).toEqual(unjudged.checks);
+  });
+
+  it('§2.6: a note of the table check that is ng goes to the log under ## table notes, never to the record\'s note, and does not fail', () => {
+    const repo = tableFirst();
+    commit(repo, { [ORACLE]: 'export const oracle = () => 2;\n' }, 'fix: the expectation, no trailer');
+    const r = precheck(repo);
+    expect(r.code, r.err).toBe(0);
+    expect(parseNote(r.note).table).toBe('ok');
+    expect(r.note).not.toMatch(/notes|table-change|\bng\b|unknown/);
+    const log = logOf(r.runDir);
+    expect(log).toMatch(/\n## table notes/);
+    expect(log.slice(log.indexOf('## table notes'))).toMatch(/table-change.*\bng\b/);
+  });
+
+  it('§2.6 (#29): a note that cannot be read is unknown in the log, never ok', () => {
+    const repo = tableFirst();
+    commit(repo, { [ORACLE]: 'export const oracle = () => 2;\n' }, 'fix: the expectation, no trailer');
+    const logFails = (command: string, args: string[], opts: { cwd?: string } = {}) => {
+      if (command === 'git' && args.includes('log') && args.includes('--no-merges') && args.includes('--format=%H')) {
+        return { status: 128, stdout: '', stderr: 'fatal: injected' };
+      }
+      if (command === 'git') {
+        const out = spawnSync('git', args, { cwd: opts.cwd, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } });
+        return { status: out.status ?? 1, stdout: out.stdout ?? '', stderr: out.stderr ?? '' };
+      }
+      return { status: 0, stdout: `${command} ok\n`, stderr: '' };
+    };
+    const r = precheck(repo, [], { run: logFails });
+    expect(r.code, r.err).toBe(0);
+    expect(parseNote(r.note).table).toBe('ok');
+    const notes = logOf(r.runDir).split('## table notes')[1] ?? '';
+    expect(notes).toMatch(/table-change.*\bunknown\b/);
+    expect(notes).not.toMatch(/table-change.*\bok\b/);
+  });
+
+  it('P3-3: a sidecar of another shape on a judged branch — table=fail, the options end ,table:malformed', () => {
+    const repo = tableFirst();
+    sidecar(repo, 'null');
+    const r = precheck(repo);
+    expect(r.code).toBe(1);
+    expect(parseNote(r.note).table).toBe('fail');
+    expect(optsOf(r.note).endsWith(',table:malformed')).toBe(true);
+  });
+
+  it('§3 R1 (#24): an ok record of HEAD, then the root cannot be read — exit 1, table=fail recorded, not reused', () => {
+    const repo = tableFirst();
+    expect(precheck(repo).code).toBe(0);
+    const rootFails = (command: string, args: string[], opts: { cwd?: string } = {}) => {
+      if (command === 'git' && args.includes('ls-tree') && args.some((arg) => arg.endsWith('^'))) return { status: 128, stdout: '', stderr: 'fatal: shallow' };
+      if (command === 'git') {
+        const out = spawnSync('git', args, { cwd: opts.cwd, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } });
+        return { status: out.status ?? 1, stdout: out.stdout ?? '', stderr: out.stderr ?? '' };
+      }
+      return { status: 0, stdout: `${command} ok\n`, stderr: '' };
+    };
+    const again = precheck(repo, [], { run: rootFails });
+    expect(again.out).not.toMatch(/reused: ok at /);
+    expect(again.code).toBe(1);
+    expect(parseNote(again.note).table).toBe('fail');
   });
 });
