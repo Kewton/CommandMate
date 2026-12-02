@@ -12,7 +12,7 @@
  */
 export interface ToolPolicyDetailResponse {
   tool: string;
-  /** `send` | `ask` | `respond` | `relay`. */
+  /** `send` | `ask` | `respond` | `relay`; `ask-headless` only from the CLI's own refusal (Issue #4698). */
   operation: string;
   /** The origin the server read: `terminal` | `session` | `agent` | `schedule` | `unknown` | `relay` | `legacy`. */
   origin: string;

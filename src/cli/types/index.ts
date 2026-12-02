@@ -744,6 +744,17 @@ export const SendTargetExitCode = {
 } as const;
 export type SendTargetExitCode = typeof SendTargetExitCode[keyof typeof SendTargetExitCode];
 
+/**
+ * What `ask --headless` ends in when it did not start agy because another headless run
+ * holds the machine lock `agy-headless` (Issue #4698). 35 because 30-34 are taken. It
+ * does not wait: nothing was started, ask again once the other run has ended.
+ */
+export const HeadlessExitCode = {
+  /** Another `ask --headless` is running on this machine; nothing was started. */
+  BUSY: 35,
+} as const;
+export type HeadlessExitCode = typeof HeadlessExitCode[keyof typeof HeadlessExitCode];
+
 /** Shared by every `roles` subcommand (Issue #4116). */
 export interface RolesOptions {
   json?: boolean;
