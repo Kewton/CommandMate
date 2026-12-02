@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-03
+
+> **Highlight**: Antigravity（agy）に、tmux のセッションへ打たずに 1 回だけ頼める `commandmate ask --headless` を足したリリース（#4698）。CLI が worktree のディレクトリで agy の公式 headless（`agy -p … --output-format json`）を 1 回起こして答えを返し、マシンの錠で同時に 1 本だけに絞り、`--timeout` を過ぎたら agy のプロセスグループごと止めてから返る。Schedule と起点の分からない呼び手からは exit 33 で拒み、tmux の `send`・`ask`・`respond`・relay・Schedule・Auto-Yes の判定は変えていない。
+
+### Added
+
+- **feat(cli): `ask --headless` で agy の公式 headless（`agy -p`）に 1 回頼めるようにする** (#4698): `commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> --headless [--mode plan|accept-edits] [--conversation <id>] [--timeout <秒>] [--json]` は、tmux のセッションへ打たず、送り・状態の操作の API を呼ばずに（サーバーへは読みだけで、宛先の解決と一覧。旧 worktree ID のときは正規の ID の読みも）、CLI が worktree のディレクトリで `agy -p "<依頼>" --output-format json` を 1 回起こし、`response` を stdout に、`conversation: <id>` を stderr に出す（`--json` は `{response, conversationId, exitCode}`。`--conversation` で続きを頼める）。柵は tool policy の操作 `ask-headless` を 1 つ足しただけで、antigravity へは端末と AI のセッション（CommandMate のセッション・Claude Code）から許し、Schedule（`CM_RUN_ORIGIN=schedule`）と起点の分からない呼び手は exit 33（申告 `CM_ANTIGRAVITY_USAGE` は読まず個人向けプランとして判定するので、申告では外れない）。宛先は名簿の id・alias か主 instance の `antigravity` だけで、名簿に無い id を worktree の既定の道具が agy と答えただけなら exit 2。tmux の `send`・`ask`・`respond`・relay・Schedule・Auto-Yes の判定は 1 セルも変えていない。守りは 2 つだけ: マシンの錠 `agy-headless` を待たずに取り、別の 1 本が動いていれば新しい exit 35（`HeadlessExitCode.BUSY`、agy は起こさない）、`--timeout`（1〜86400 秒）を過ぎると agy のプロセスグループ全体に SIGTERM・5 秒の猶予の後に残っていれば SIGKILL を送り、群れが消えた（`kill(-pgid, 0)` が ESRCH）のを見てから錠を放して exit 124（止める間のシグナルは自動停止の最中の 1 度目を含めて残りの猶予を飛ばして SIGKILL へ。通常稼働中の 1 度目は猶予を取る。SIGKILL の後も消えたのを見られなければ「止められなかった」と stderr に書き exit 1、錠は放す（放せなかったときはそうと言わず、次の 1 本が回収を試み、錠を読めなければ exit 1 で知らせると書く）。止められなかった案内は `ps -A -o pid,pgid,command`（端末から切り離した agy も出す）で PGID の行がまだ agy か確かめてから `kill -KILL` を勧める。読みで `--timeout` を使い切ったら agy を起こさずに 124）。agy が自分で終わった後も群れに残ったものを同じ止め方で片付けてから返り、答えは agy の終了コードと JSON のまま。出力はパイプへ書き終えてから終わる。agy が 0 以外で終わった・JSON を読めない・錠を読めない・群れを止められないときは exit 1（`--json` の `exitCode` に agy の値）。`--mode` は `plan`・`accept-edits` だけ（`auto` は exit 2）、`--agent`・`--async`・`--reply-to`・`--allow-relay-chain` とは組めず、`-` で始まる本文・10,000 字を超える本文は exit 2。agy の子の環境は `CM_RUN_ORIGIN=schedule` を持ち `TMUX`・`CM_WORKTREE_ID`・`CM_HOOK_*` を持たない。既知の限界: CLI が SIGKILL されると agy の群れが残りうる（錠は回収されるので次の 1 本が並びうる）・SIGKILL が効かない群れは止められない・群れは PGID の番号でだけ見るので番号の再利用を区別できない。
+
 ## [0.60.1] - 2026-12-02
 
 > **Highlight**: 送信の「1 回押したら 1 回届く」をプロンプトの答えにも広げたリリース。ブラウザの網の層が同じ本文で黙って送り直したプロンプトの答え（`/prompt-response`・`/respond`）の 2 本目を、送信の操作の鍵 `operationKey` で止め、1 回目の答えを返すようにした（#4684。0.59.0 の `/send` と打鍵の 3 route に続く）。あわせて開発の流れの `milestone.current` を Sprint 16 にした（#4713）。
