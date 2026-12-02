@@ -578,10 +578,13 @@ Do not ask again: the answer is the same until the server declares its usage.
 [--conversation <id>]\` once in the worktree's directory; nothing is typed into a
 session. stdout is agy's response, stderr names \`conversation: <id>\` (pass it
 to --conversation to continue); --json prints {response, conversationId, exitCode}.
-Unlike the tmux ask, it is allowed from a terminal, a CommandMate session and an
-AI agent, whatever the usage declaration, and refused from a Schedule run (33).
-One run per machine: another one running is exit 35 at once. Exit 1 when agy
-exits non-zero, 124 past --timeout (agy's whole process group is stopped).
+Unlike the tmux ask, it is allowed from a terminal and an AI session (a
+CommandMate session, Claude Code), whatever the usage declaration, and refused
+from a Schedule run or an unknown origin (33, not lifted by any declaration).
+Exits: 35 another run holds the machine lock (nothing started); 1 agy exited
+non-zero, its JSON or the lock could not be read; 124 --timeout ran out, before
+agy started (nothing started) or while it ran (its whole group stopped); 129 /
+130 / 143 on SIGHUP / SIGINT / SIGTERM (the group stopped). --timeout: 1-86400.
 `)
     .action(async (worktreeId: string, message: string, options: AskOptions) => {
       // Issue #4698: the headless run is its own path, before anything of the tmux ask

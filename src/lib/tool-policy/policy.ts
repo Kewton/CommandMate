@@ -103,7 +103,8 @@ const ANTIGRAVITY_RESTRICTION: ToolRestriction = Object.freeze({
     schedule: Object.freeze([] as SendOrigin[]),
     'auto-yes': Object.freeze([] as SendOrigin[]),
     // Issue #4698: the official headless run, also from a CommandMate session or an AI
-    // agent; never from a Schedule run (the child it starts carries that origin).
+    // agent. Like every cell here it binds `personal` only (api-key / enterprise lift it);
+    // the CLI always judges it as `personal`, which is what refuses a Schedule run.
     'ask-headless': Object.freeze(['terminal', 'session', 'agent'] as const),
   }),
 });

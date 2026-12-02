@@ -91,3 +91,24 @@ describe('decideToolPolicy: the tmux operations are unchanged (Issue #4698 #12 c
     expect(allowed).toEqual(TMUX_ALLOWED[operation]);
   });
 });
+
+/** Independent oracle of the whole 'ask-headless' row: api-key and enterprise lift it everywhere. */
+const DECLARATIONS: readonly UsageDeclaration[] = ['personal', 'api-key', 'enterprise'];
+function headlessAllowed(origin: SendOrigin, declaration: UsageDeclaration): boolean {
+  return declaration !== 'personal' || HEADLESS_ALLOWED.includes(origin);
+}
+
+describe("decideToolPolicy: 'ask-headless' × 8 origins × 3 declarations (Issue #4698 review K10)", () => {
+  const cells = ORIGINS.flatMap((origin) => DECLARATIONS.map((declaration) => [origin, declaration] as const));
+  it.each(cells)('antigravity ask-headless from %s, %s', (origin, declaration) => {
+    const decision = decideToolPolicy({ tool: 'antigravity', operation: ASK_HEADLESS, origin, declaration });
+    expect(decision.allowed).toBe(headlessAllowed(origin, declaration));
+  });
+
+  it('the table refuses a Schedule run only under personal: the CLI must judge as personal (see ask-headless-4698 #10, K10)', () => {
+    const schedule = DECLARATIONS.map(
+      (declaration) => decideToolPolicy({ tool: 'antigravity', operation: ASK_HEADLESS, origin: 'schedule', declaration }).allowed
+    );
+    expect(schedule).toEqual([false, true, true]);
+  });
+});

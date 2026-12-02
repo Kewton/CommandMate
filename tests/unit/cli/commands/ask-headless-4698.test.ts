@@ -25,6 +25,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -139,13 +140,18 @@ const AS = '\x1f';
  *   success  prints the JSON agy prints for -p --output-format json, exit 0
  *   fail     prints to stderr, exit 3
  *   notjson  prints text that is not JSON, exit 0
- *   sleep    sleeps 2s, then as success
+ *   gate     waits for the file `gate` the test creates (no time window), then as success
  *   hang     starts a grandchild that ignores TERM, ignores TERM itself, sleeps 60s
+ *   orphan   starts a grandchild that ignores TERM and holds no stdio, sleeps 60s (review K1)
+ *   linger   starts a grandchild that ignores TERM and holds stdout, then as success (review K2)
+ *   big      prints a success JSON whose response is 1,000,000 "a" (review K3)
+ *   flood    as orphan, then writes 17,000,000 bytes to stdout (past the 16 MB limit)
  */
 function fakeAgyScript(logPath: string): string {
   return [
     '#!/bin/sh',
     `LOG='${logPath}'`,
+    `GATE='${path.join(path.dirname(logPath), 'gate')}'`,
     'pgid=$(ps -o pgid= -p $$ | tr -d " ")',
     'hooks=$(env | grep "^CM_HOOK_" | cut -d= -f1 | tr "\\n" ",")',
     `printf '%s${FS}%s${FS}%s${FS}%s${FS}%s${FS}%s${FS}%s${FS}' "$$" "$pgid" "$(pwd -P)" "\${CM_RUN_ORIGIN-<unset>}" "\${TMUX+set}" "\${CM_WORKTREE_ID+set}" "$hooks" >> "$LOG"`,
@@ -155,8 +161,12 @@ function fakeAgyScript(logPath: string): string {
     'case "$FAKE_AGY_MODE" in',
     '  fail) echo "agy failed on purpose" >&2; exit 3 ;;',
     '  notjson) echo "not json at all"; exit 0 ;;',
-    '  sleep) sleep 2; echo "$OK"; exit 0 ;;',
+    '  gate) while [ ! -f "$GATE" ]; do sleep 0.05; done; echo "$OK"; exit 0 ;;',
     '  hang) sh -c \'trap "" TERM; sleep 60\' & trap "" TERM; sleep 60; exit 0 ;;',
+    '  orphan) ( trap "" TERM; exec sleep 60 ) </dev/null >/dev/null 2>&1 & sleep 60; exit 0 ;;',
+    '  linger) ( trap "" TERM; exec sleep 60 ) & echo "$OK"; exit 0 ;;',
+    `  big) printf '{"conversation_id":"${CONVERSATION}","status":"SUCCESS","response":"'; head -c 1000000 /dev/zero | tr '\\000' a; printf '"}\\n'; exit 0 ;;`,
+    '  flood) ( trap "" TERM; exec sleep 60 ) </dev/null >/dev/null 2>&1 & head -c 17000000 /dev/zero; sleep 60; exit 0 ;;',
     '  *) echo "$OK"; exit 0 ;;',
     'esac',
     '',
@@ -244,8 +254,14 @@ function respond(status: number, data: unknown): Response {
   } as unknown as Response;
 }
 
-/** `cliToolId` is what resolve-target answers for `--instance`. */
-function mockServer(cliToolId = 'antigravity'): void {
+/** A historical id of WT: the list does not hold it, cli-reference turns it into WT (review K6). */
+const WT_OLD = 'wt-g-old';
+
+/**
+ * `cliToolId` / `resolvedBy` / `instanceId` are what resolve-target answers for
+ * `--instance` (any worktree id).
+ */
+function mockServer(cliToolId = 'antigravity', resolvedBy = 'primary', instanceId: string = cliToolId): void {
   calls = [];
   global.fetch = vi.fn((input: unknown, init?: RequestInit) => {
     const url = String(input);
@@ -255,8 +271,11 @@ function mockServer(cliToolId = 'antigravity'): void {
     if (method === 'GET' && pathname === '/api/capabilities') {
       return Promise.resolve(respond(200, { serverVersion: '0.0.0-test', capabilities: ['resolve-session-target'] }));
     }
-    if (method === 'GET' && pathname === `/api/worktrees/${WT}/resolve-target`) {
-      return Promise.resolve(respond(200, { cliToolId, instanceId: cliToolId, resolvedBy: 'server', conflict: null }));
+    if (method === 'GET' && /^\/api\/worktrees\/[^/]+\/resolve-target$/.test(pathname)) {
+      return Promise.resolve(respond(200, { cliToolId, instanceId, resolvedBy, conflict: null }));
+    }
+    if (method === 'GET' && pathname === `/api/worktrees/${WT_OLD}/cli-reference`) {
+      return Promise.resolve(respond(200, { binary: 'commandmate', worktreeId: WT, portPrefix: null }));
     }
     if (method === 'GET' && pathname === '/api/worktrees') {
       return Promise.resolve(respond(200, {
@@ -468,7 +487,8 @@ describe('ask --headless: timeout and the machine lock (Issue #4698 #5, #6)', ()
 
   it('#6 a second ask while the first runs: exit 35 without waiting, one launch in all, no ticket left', async () => {
     asAgent();
-    vi.stubEnv('FAKE_AGY_MODE', 'sleep');
+    // The first one waits for a file this test creates, not for a time (review K12).
+    vi.stubEnv('FAKE_AGY_MODE', 'gate');
     const first = runAsk(HEADLESS);
     expect(await waitFor(() => launches().length === 1, 10_000)).toBe(true);
 
@@ -479,6 +499,7 @@ describe('ask --headless: timeout and the machine lock (Issue #4698 #5, #6)', ()
     expect(launches()).toHaveLength(1);
     expect(queueTickets()).toEqual([]);
 
+    fs.writeFileSync(path.join(sandbox.root, 'gate'), '');
     expect(await first).toBe(0);
     expect(launches()).toHaveLength(1);
     expect(lockHeld()).toBe(false);
@@ -676,6 +697,285 @@ describe('ask --headless: bounds the cases above do not pin (Issue #4698 t2)', (
       seams.agyHeadlessRunSeams.killGraceMs = savedGrace;
     }
   }, 90_000);
+});
+
+// ---------------------------------------------------------------------------
+// Review r1 (lead-disposition-4698-lite-r1): K1–K7, K10–K12
+// ---------------------------------------------------------------------------
+
+/** The test-only grace, set for one describe. */
+async function shortGrace(ms: number): Promise<() => void> {
+  const seams = (await import(/* @vite-ignore */ RUN_MODULE)) as { agyHeadlessRunSeams: { killGraceMs: number } };
+  const saved = seams.agyHeadlessRunSeams.killGraceMs;
+  seams.agyHeadlessRunSeams.killGraceMs = ms;
+  return () => {
+    seams.agyHeadlessRunSeams.killGraceMs = saved;
+  };
+}
+
+describe('review K1: the group is ended (TERM, grace, KILL) before the run answers', () => {
+  let restoreGrace: () => void = () => {};
+  beforeEach(async () => {
+    restoreGrace = await shortGrace(300);
+  });
+  afterEach(() => restoreGrace());
+
+  it.each([
+    ['orphan', 'the deadline', 'timedOut'],
+    ['flood', 'the output limit', 'overflow'],
+  ] as const)('K1 %s past %s: when runAgyHeadless answers, a TERM-ignoring grandchild without stdio is gone (ESRCH)', async (mode, _what, flag) => {
+    vi.stubEnv('FAKE_AGY_MODE', mode);
+    const { runAgyHeadless } = (await import(/* @vite-ignore */ RUN_MODULE)) as {
+      runAgyHeadless: (o: { cwd: string; args: string[]; timeoutMs: number }) => Promise<Record<string, unknown>>;
+    };
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ['-p', 'hello', '--output-format', 'json'], timeoutMs: 1000 });
+    const runs = launches();
+    expect(runs).toHaveLength(1);
+    // Read at once, no waiting: the KILL must have been sent before the answer.
+    const gone = groupGone(runs[0].pgid);
+    startedGroups.add(runs[0].pgid);
+    expect(run[flag]).toBe(true);
+    expect(gone).toBe(true);
+  }, 30_000);
+
+  it('K1 through the CLI: exit 124, the group is gone and the lock released when ask returns', async () => {
+    asAgent();
+    vi.stubEnv('FAKE_AGY_MODE', 'orphan');
+    const code = await runAsk([...HEADLESS, '--timeout', '1']);
+    const runs = launches();
+    const gone = groupGone(runs[0].pgid);
+    startedGroups.add(runs[0].pgid);
+    expect(code).toBe(124);
+    expect(gone).toBe(true);
+    expect(lockHeld()).toBe(false);
+  }, 30_000);
+});
+
+describe('review K2: agy answered and exited; a TERM-ignoring grandchild holds stdout', () => {
+  let restoreGrace: () => void = () => {};
+  beforeEach(async () => {
+    restoreGrace = await shortGrace(300);
+  });
+  afterEach(() => restoreGrace());
+
+  it('K2 exit 0 with the response within the grace, not 124 at --timeout; the group is gone', async () => {
+    asAgent();
+    vi.stubEnv('FAKE_AGY_MODE', 'linger');
+    const startedAt = Date.now();
+    const code = await runAsk([...HEADLESS, '--timeout', '20']);
+    const elapsed = Date.now() - startedAt;
+    const runs = launches();
+    const gone = groupGone(runs[0].pgid);
+    startedGroups.add(runs[0].pgid);
+
+    expect(code).toBe(0);
+    expect(stdoutText().trim()).toBe(RESPONSE);
+    expect(elapsed).toBeLessThan(10_000);
+    expect(gone).toBe(true);
+    expect(lockHeld()).toBe(false);
+  }, 60_000);
+});
+
+describe('review K3: the answer is written out before the CLI exits (a real process, a slow pipe)', () => {
+  /** Runs `ask` in another node process: real process.exit, real stdout pipe, fetch stubbed there. */
+  function runCliProcess(argv: string[]): Promise<{ code: number | null; stdout: string }> {
+    const runner = path.join(sandbox.root, 'runner.mts');
+    fs.writeFileSync(runner, [
+      "import path from 'node:path';",
+      'const [repo, wt, dir, ...argv] = process.argv.slice(2);',
+      'const json = (data) => new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });',
+      'globalThis.fetch = async (input) => {',
+      '  const { pathname } = new URL(String(input));',
+      "  if (pathname === '/api/capabilities') return json({ serverVersion: '0.0.0-test', capabilities: ['resolve-session-target'] });",
+      "  if (pathname.endsWith('/resolve-target')) return json({ cliToolId: 'antigravity', instanceId: 'antigravity', resolvedBy: 'primary', conflict: null });",
+      "  if (pathname === '/api/worktrees') return json({ worktrees: [{ id: wt, name: 'g', path: dir }], repositories: [] });",
+      "  throw new Error('unexpected request ' + pathname);",
+      '};',
+      "const { createAskCommand } = await import(path.join(repo, 'src/cli/commands/ask.ts'));",
+      "await createAskCommand().parseAsync(['node', 'ask', ...argv]);",
+      '',
+    ].join('\n'));
+    return new Promise((resolve) => {
+      const child = spawn(process.execPath, ['--import', 'tsx', runner, REPO, WT, sandbox.worktreeDir, ...argv], {
+        cwd: REPO,
+        env: { ...process.env, CLAUDECODE: '1', FAKE_AGY_MODE: 'big' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const chunks: Buffer[] = [];
+      // A slow reader: nothing is read for the first 500 ms, then a chunk every 5 ms.
+      child.stdout.pause();
+      setTimeout(() => {
+        child.stdout.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+          child.stdout.pause();
+          setTimeout(() => child.stdout.resume(), 5);
+        });
+        child.stdout.resume();
+      }, 500);
+      child.stderr.resume();
+      child.on('close', (code) => resolve({ code, stdout: Buffer.concat(chunks).toString('utf8') }));
+    });
+  }
+
+  it('K3 text: every byte of a 1,000,000-character response reaches the pipe, exit 0', async () => {
+    const { code, stdout } = await runCliProcess(HEADLESS);
+    expect(code).toBe(0);
+    expect(stdout.length).toBe(1_000_001);
+    expect(stdout).toBe(`${'a'.repeat(1_000_000)}\n`);
+  }, 60_000);
+
+  it('K3 --json: the whole JSON reaches the pipe and parses, exit 0', async () => {
+    const { code, stdout } = await runCliProcess([...HEADLESS, '--json']);
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ response: 'a'.repeat(1_000_000), conversationId: CONVERSATION, exitCode: 0 });
+  }, 60_000);
+});
+
+describe('review K4: --timeout has a ceiling, and a used-up --timeout starts nothing', () => {
+  it('K4 --timeout 86401: exit 2, nothing launched, no request', async () => {
+    asAgent();
+    const code = await runAsk([...HEADLESS, '--timeout', '86401']);
+    expect(code).toBe(2);
+    expect(launches()).toHaveLength(0);
+    expect(calls).toEqual([]);
+  });
+
+  it('K4 --timeout 86400 is accepted (boundary)', async () => {
+    asAgent();
+    const code = await runAsk([...HEADLESS, '--timeout', '86400']);
+    expect(code).toBe(0);
+    expect(launches()).toHaveLength(1);
+  });
+
+  it('K4 the reads end past --timeout: exit 124, nothing launched, lock released', async () => {
+    asAgent();
+    const realNow = Date.now.bind(Date);
+    let skew = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + skew);
+    const inner = global.fetch;
+    global.fetch = (async (input: unknown, init?: RequestInit) => {
+      const response = await inner(input as string, init);
+      if (new URL(String(input)).pathname !== '/api/worktrees') return response;
+      // The list's body is read in time; only then does the clock pass the 2 s deadline.
+      const body = await response.json();
+      return { ...response, ok: true, status: 200, headers: response.headers, json: async () => { skew = 5_000; return body; } } as unknown as Response;
+    }) as typeof fetch;
+    try {
+      const code = await runAsk([...HEADLESS, '--timeout', '2']);
+      expect(code).toBe(124);
+      // A fake killed at once may die before it logs, so the line says whether agy was started.
+      expect(stderrLines()).toContain('Timeout: --timeout 2s ran out before agy was started. Nothing was started.');
+      expect(launches()).toHaveLength(0);
+      expect(lockHeld()).toBe(false);
+      expect(queueTickets()).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
+describe('review K5: the target must be an antigravity instance the caller named', () => {
+  it.each([
+    ['the primary antigravity', 'antigravity', 'primary', 'antigravity'],
+    ['a roster id', 'agy-2', 'roster', 'agy-2'],
+    ['a roster alias', 'Agy 2', 'roster', 'agy-2'],
+  ])('K5 %s: one launch', async (_name, selector, resolvedBy, instanceId) => {
+    asAgent();
+    mockServer('antigravity', resolvedBy, instanceId);
+    const code = await runAsk([WT, 'hello', '--instance', selector, '--headless']);
+    expect(code).toBe(0);
+    expect(launches()).toHaveLength(1);
+  });
+
+  it('K5 an id nobody registered, answered by the worktree default antigravity: exit 2, nothing launched, no lock file', async () => {
+    asAgent();
+    mockServer('antigravity', 'worktree-default', 'nobody-1');
+    const code = await runAsk([WT, 'hello', '--instance', 'nobody-1', '--headless']);
+    expect(code).toBe(2);
+    expect(launches()).toHaveLength(0);
+    expect(lockFiles()).toEqual([]);
+  });
+});
+
+describe('review K6: a historical worktree id runs in the same directory', () => {
+  it.each([WT, WT_OLD])('K6 %s: one launch in the worktree directory', async (id) => {
+    asAgent();
+    const code = await runAsk([id, 'hello', '--instance', 'antigravity', '--headless']);
+    expect(code).toBe(0);
+    const runs = launches();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].cwd).toBe(fs.realpathSync(sandbox.worktreeDir));
+  });
+});
+
+describe('review K7: a lock that cannot be read is not "another run"', () => {
+  it('K7 an unreadable lock dir: exit 1 with the reason, not 35; nothing launched', async () => {
+    asAgent();
+    const lockDir = path.join(sandbox.lockRoot, `${LOCK_NAME}.lock`);
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.chmodSync(lockDir, 0o000);
+    try {
+      const code = await runAsk(HEADLESS);
+      expect(code).toBe(1);
+      expect(stderrLines().join('\n')).toMatch(/could not be read \(EACCES at /);
+      expect(launches()).toHaveLength(0);
+    } finally {
+      fs.chmodSync(lockDir, 0o700);
+    }
+  });
+});
+
+describe('review K10, K11: the fence from the CLI', () => {
+  it('K10 CM_RUN_ORIGIN=x with CM_ANTIGRAVITY_USAGE=enterprise: still 33 (the CLI judges as personal)', async () => {
+    vi.stubEnv('CM_RUN_ORIGIN', 'x');
+    vi.stubEnv('CM_ANTIGRAVITY_USAGE', 'enterprise');
+    const code = await runAsk(HEADLESS);
+    expect(code).toBe(33);
+    expect(calls).toEqual([]);
+    expect(launches()).toHaveLength(0);
+  });
+
+  it('K11 the refusal names the AI sessions it allows, not "an AI agent"', async () => {
+    vi.stubEnv('CM_RUN_ORIGIN', 'x');
+    const code = await runAsk(HEADLESS);
+    expect(code).toBe(33);
+    const all = stderrLines().join('\n');
+    expect(all).toContain('a terminal or an AI session (a CommandMate session, Claude Code)');
+    expect(all).not.toContain('or an AI agent');
+  });
+});
+
+describe('review K12: spawn failure and the output limit through the CLI', () => {
+  let restoreGrace: () => void = () => {};
+  beforeEach(async () => {
+    restoreGrace = await shortGrace(300);
+  });
+  afterEach(() => restoreGrace());
+
+  it('K12 agy not on PATH: exit 1, "could not be started", lock released', async () => {
+    asAgent();
+    const empty = path.join(sandbox.root, 'empty-bin');
+    fs.mkdirSync(empty);
+    vi.stubEnv('PATH', empty);
+    const code = await runAsk(HEADLESS);
+    expect(code).toBe(1);
+    expect(stderrLines().join('\n')).toContain('Error: agy could not be started: spawn agy ENOENT');
+    expect(lockHeld()).toBe(false);
+    expect(queueTickets()).toEqual([]);
+  });
+
+  it('K12 past 16 MB of output: exit 1, the group is gone and the lock released when ask returns', async () => {
+    asAgent();
+    vi.stubEnv('FAKE_AGY_MODE', 'flood');
+    const code = await runAsk(HEADLESS);
+    const runs = launches();
+    const gone = groupGone(runs[0].pgid);
+    startedGroups.add(runs[0].pgid);
+    expect(code).toBe(1);
+    expect(stderrLines()).toContain("Error: agy wrote more output than ask --headless keeps; its process group was stopped.");
+    expect(gone).toBe(true);
+    expect(lockHeld()).toBe(false);
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------------------

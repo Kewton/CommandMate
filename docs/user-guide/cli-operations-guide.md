@@ -320,7 +320,7 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 
 **Antigravity への送信の柵（既定）** — 利用形態を申告していないあいだ、antigravity の instance への `send`・`ask`・`respond`（厳格モードを含む）は、CommandMate のセッションの中・Schedule・AI エージェントの中・起点の分からない呼び出し（端末の無い実行など）から送られたものを、何も打たずに断ります（exit 33）。antigravity を端点にする relay（`send --reply-to`・`ask --async`）も作れません（exit 33。relay のほかの拒否の exit 2 とは別）。画面と、端末で人が打つコマンドは今までどおり送れます。名簿に無い instance をアドホックに指定した relay（`send --agent antigravity --instance <名簿に無い id> --reply-to …`）も、端末からを含め `--agent` の tool で判定して断ります（Issue #4496。以前は worktree の既定の tool で判定したため、端末からは relay が開いて打鍵まで進み exit 0 でした。今は exit 33。tool を決められない端も断ります）。名簿に無い端は、`--agent` の tool と、配送が使う worktree の既定の tool の両方で判定するので、既定が antigravity の worktree へは `--agent claude` のアドホックでも relay を作れません（exit 33）。
 
-例外は `ask --headless`（Issue #4698）だけです。tmux へ打たず CLI が公式の `agy -p` を 1 回起こすもので、申告に関係なく端末・CommandMate のセッション・AI エージェントからは許し、Schedule と起点の分からない呼び出しは断ります（[headless の ask](#headless-の-ask--headlessissue-4698)）。
+例外は `ask --headless`（Issue #4698）だけです。tmux へ打たず CLI が公式の `agy -p` を 1 回起こすもので、申告に関係なく端末と AI のセッション（CommandMate のセッション・Claude Code）からは許し、Schedule と起点の分からない呼び出しは断ります（[headless の ask](#headless-の-ask--headlessissue-4698)）。
 
 **CLI の利用上の注意（#4438）**: `instances <worktree-id> add --agent antigravity` と、antigravity の instance への `send`・`ask`・`respond` は、利用上の注意と規約・FAQ のリンクを **stderr だけ**に出します（stdout と `--json` には混ぜません。拒否のときは拒否の理由の行などの後）。出すのは CLI の環境（記録 `antigravity-notice.json` の置き場所。グローバル install なら `~/.commandmate`、ローカル実行（リポジトリの checkout から）なら CLI のパッケージの根で、作業中のディレクトリ（cwd）を基準には決めません）ごとに初めての 1 回で、規約の確認日が変わると再び出ます。記録を読めないとき・書けないときは出して続け、結果と exit は変わりません。
 
@@ -1199,19 +1199,29 @@ commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> -
 
 ### headless の ask（`--headless`、Issue #4698）
 
-`--headless` は既定で agy（antigravity の instance）の宛先だけに使えます。CLI がサーバーへ何も書かずに、worktree のディレクトリで
+`--headless` は既定で agy（antigravity の instance）の宛先だけに使えます（名簿の id・alias か主 instance の `antigravity`。名簿に無い id を worktree の既定の道具が agy と答えただけなら exit 2）。CLI は送り・状態の操作の API を呼ばず（サーバーへは読みだけで、宛先の解決と一覧。旧 worktree ID のときは正規の ID の読みも）、worktree のディレクトリで
 `agy -p "<依頼>" --output-format json [--mode plan|accept-edits] [--conversation <id>]` を 1 回起こし、標準出力に agy の `response`、
 stderr に `conversation: <id>` を 1 行出します（`--conversation <id>` で続きを頼めます）。`--json` は `{response, conversationId, exitCode}` です。
 柵の条件: antigravity への送信は AI の起点（CommandMate のセッション・AI エージェント）からは断られますが、その中で **headless の ask だけは**
-端末・CommandMate のセッション・AI エージェントから許します（申告 `CM_ANTIGRAVITY_USAGE` は読まず、常に個人向けプランとして判定）。
+端末と AI のセッション（CommandMate のセッション・Claude Code）から許します（申告 `CM_ANTIGRAVITY_USAGE` は読まず、常に個人向けプランとして判定）。
 Schedule の実行（`CM_RUN_ORIGIN=schedule`）と起点の分からない呼び手は断ります（exit 33。何も起こさない）。tmux の `send`・`ask`・`respond`・relay・Schedule・Auto-Yes の柵は今のままです。
 agy の子プロセスは `CM_RUN_ORIGIN=schedule` を持つので、agy の中から `commandmate` で agy へ頼み直すことはできません。
 `--agent`・`--async`・`--reply-to`・`--allow-relay-chain` とは組めず、`-` で始まる本文と 10,000 字を超える本文は exit 2 です。
 
 - **同時に 1 本**: マシンの錠 `agy-headless` を待たずに取ります。別の `ask --headless` が動いていれば **exit 35**（何も起こさない。終わってから頼み直す）
-- **時間切れ**: `--timeout`（既定 1800 秒）を過ぎると agy のプロセスグループ全体に SIGTERM、5 秒後に SIGKILL を送り、exit 124
+- **時間切れ**: `--timeout`（既定 1800 秒、1〜86400）を過ぎると agy のプロセスグループ全体に SIGTERM、5 秒の猶予の後に残っていれば SIGKILL を送り、群れが消えてから錠を放して exit 124。agy が自分で終わった後も、群れに残ったものを同じ止め方で片付けてから返す（答えは agy の終了コードと JSON のまま）
 - agy が 0 以外で終わった、または JSON を読めなかったときは exit 1（`--json` の `exitCode` に agy の値）
 - 既知の限界: CLI が SIGKILL されると agy の群れが残ることがあり、錠は回収されるため次の 1 本が並んで動きうる
+
+headless の終了コード（tmux の `ask` の下の表とは別の意味のものがある）:
+
+- **0**: agy が答えた。stdout が `response`
+- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった（理由は stderr）。→ stderr を読む
+- **2**: 引数エラー、宛先が agy の instance でない。何も起こしていない。→ 引数・`--instance` を直す
+- **33**: 起点が Schedule か分からない。**申告と無関係**（`CM_ANTIGRAVITY_USAGE` では外れない）。何も起こしていない。→ 端末か AI のセッションから頼む
+- **35**: 別の `ask --headless` が錠を持っている。何も起こしていない。→ 終わってから頼み直す
+- **124**: `--timeout` 切れ。stderr が「ran out before agy was started」なら**起こしていない**（読みで使い切った）。「did not finish within」なら agy の群れを止めた。→ `--timeout` を見直して頼み直す（`capture` では見えない）
+- **129 / 130 / 143**: CLI が SIGHUP / SIGINT / SIGTERM を受け、agy の群れを止めた
 
 ### 返答はこの依頼の ID で読む（Issue #4344）
 
@@ -1267,11 +1277,11 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 | 11 | **UPSTREAM_FAULT**: ターンが走らなかった。stderr と `--json` に `id=…`（`ask` は常に `failOnUpstreamFault: true`）。`id=context-limit` は文脈上限で、`instances <id> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別のインスタンス・モデルへ送る（#3936） | 時間を置くか送り先を変えて再送 |
 | 21 | 動いているセッションが無い | `instances <id>` で roster を確認 |
 | 32 | **ROLE NOT_SENT**: ロールの条件を満たさず、本文を入力していない | ロールの設定を見直す |
-| 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal` | 再送しない。人に申告の要否を伺う。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
+| 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
 | 34 | **SEND TARGET CHANGED**: 送信の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（`sendOutcome: not_sent`。[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） | 名簿を読み直して送り直す。`sendOutcome: unknown` は 99（先に pane を確かめる） |
 | 35 | **HEADLESS BUSY**（`--headless` だけ）: 別の `ask --headless` が動いている。agy は起こしていない | 終わってから頼み直す（ループで叩かない） |
 | 99 | 予期しないエラー | — |
-| 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` では agy のプロセスグループを止めた | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない** |
+| 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない** |
 
 ### 関連する節
 
@@ -4807,7 +4817,7 @@ commandmate ls --token your-token
 | コード | 定数名 | 意味 |
 |:------:|--------|------|
 | 0 | SUCCESS | 正常完了 |
-| 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`） |
+| 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`）／`ask --headless` の agy の失敗・錠を読めない（[headless の ask](#headless-の-ask--headlessissue-4698)） |
 | 2 | CONFIG_ERROR | バリデーションエラー（不正なagent, duration等）／更新フローの無いツール（`agents update`） |
 | 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`） |
 | 3 | NOT_IN_SESSION | エージェントセッションの外から実行した（`whoami` / `peers`）。`start` 系の START_FAILED とは別の意味 |
@@ -4823,7 +4833,7 @@ commandmate ls --token your-token
 | 35 | HEADLESS BUSY | `ask --headless` の時、別の `ask --headless` がマシンの錠 `agy-headless` を持っている。agy は起こしていない。終わってから頼み直す（[headless の ask](#headless-の-ask--headlessissue-4698)） |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
-| 124 | TIMEOUT | waitのタイムアウト |
+| 124 | TIMEOUT | waitのタイムアウト（`ask --headless` は agy を起こす前か実行中か、[headless の ask](#headless-の-ask--headlessissue-4698)） |
 
 ---
 
