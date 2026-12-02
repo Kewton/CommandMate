@@ -68,13 +68,13 @@ export function buildAgyHeadlessEnv(): NodeJS.ProcessEnv {
 
 /** The lock taken, who holds it, or why it could not be read (K7: not "another run"). */
 export type AgyHeadlessLock =
-  | { acquired: true; release: () => void }
+  | { acquired: true; release: () => boolean }
   | { acquired: false; heldBy: string | null; unreadable: string | null };
 
 /**
  * Take the machine lock `agy-headless` without waiting. `release` is called once, in a
  * `finally`: anything but `released` (a throw, `deferred`, ...) is said on stderr and left
- * to the next taker, which recovers a dead holder's lock.
+ * to the next taker, which recovers a dead holder's lock. Whether it was `released`.
  */
 export function takeAgyHeadlessLock(): AgyHeadlessLock {
   const handle = acquireMachineLockSync(AGY_HEADLESS_LOCK_NAME, {
@@ -91,24 +91,25 @@ export function takeAgyHeadlessLock(): AgyHeadlessLock {
     const { unknown } = handle;
     return { acquired: false, heldBy: handle.heldBy ?? null, unreadable: unknown ? `${unknown.code} at ${unknown.path}` : null };
   }
-  let released = false;
+  let released: boolean | null = null;
   return {
     acquired: true,
     release: () => {
-      if (released) return;
-      released = true;
+      if (released !== null) return released;
       let outcome: unknown;
       try {
         outcome = handle.release();
       } catch (error) {
         outcome = (error as Error).message;
       }
-      if (outcome !== 'released') {
+      released = outcome === 'released';
+      if (!released) {
         console.error(
           `Warning: the lock ${AGY_HEADLESS_LOCK_NAME} was not released (${String(outcome)}); `
           + 'the next ask --headless recovers it.',
         );
       }
+      return released;
     },
   };
 }
@@ -151,7 +152,7 @@ function groupGone(pgid: number): boolean {
 
 /**
  * Wait until the group is seen gone, `ms` have passed on the monotonic clock, or
- * `hurried()` (a second signal); whether it was seen gone.
+ * `hurried()` (a signal while stopping); whether it was seen gone.
  */
 async function watchGroup(pgid: number, ms: number, hurried: () => boolean = () => false): Promise<boolean> {
   const until = performance.now() + ms;
@@ -184,8 +185,9 @@ const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGH
 /**
  * Start agy once. When agy exits, at the deadline, on a signal or past the output limit, its
  * group is ended (TERM, the grace, KILL, the grace) and the answer comes only once the group
- * is seen gone or that has run out — `groupGone` says which. A second signal skips the rest
- * of the TERM grace. Once the group is gone its pipes get `drainMs` more (a grandchild
+ * is seen gone or that has run out — `groupGone` says which. A signal while stopping (an
+ * automatic stop included; the first while running takes the grace) skips the rest of the
+ * TERM grace, not the look after KILL. Once the group is gone its pipes get `drainMs` more (a grandchild
  * outside it may hold them); otherwise none. Never rejects: every way it ends is in the answer.
  */
 export function runAgyHeadless(options: {
@@ -247,7 +249,7 @@ export function runAgyHeadless(options: {
 
     function onSignal(signal: NodeJS.Signals): void {
       if (run.interrupted === null) run.interrupted = signal;
-      // A second signal while stopping: on to the KILL (its look is not skipped).
+      // A signal while stopping (an automatic stop too): on to the KILL (its look is not skipped).
       if (ending) hurry = true;
       end();
     }

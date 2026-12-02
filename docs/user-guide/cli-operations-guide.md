@@ -1209,10 +1209,10 @@ agy の子プロセスは `CM_RUN_ORIGIN=schedule` を持つので、agy の中�
 `--agent`・`--async`・`--reply-to`・`--allow-relay-chain` とは組めず、`-` で始まる本文と 10,000 字を超える本文は exit 2 です。
 
 - **同時に 1 本**: マシンの錠 `agy-headless` を待たずに取ります。別の `ask --headless` が動いていれば **exit 35**（何も起こさない。終わってから頼み直す）
-- **時間切れ**: `--timeout`（既定 1800 秒、1〜86400）を過ぎると agy のプロセスグループ全体に SIGTERM、5 秒の猶予の後に残っていれば SIGKILL を送り、群れが消えた（`kill(-pgid, 0)` が ESRCH）のを見てから錠を放して exit 124。agy が自分で終わった後も、群れに残ったものを同じ止め方で片付けてから返す（答えは agy の終了コードと JSON のまま）。止める間にもう 1 度 Ctrl-C を押すと残りの猶予を飛ばして SIGKILL へ進む。SIGKILL の後も 5 秒のうちに群れが消えたのを見られなければ、stderr に「could not stop agy's process group (pgid N)」と書いて exit 1（錠は放す。原因によらず 1）
+- **時間切れ**: `--timeout`（既定 1800 秒、1〜86400）を過ぎると agy のプロセスグループ全体に SIGTERM、5 秒の猶予の後に残っていれば SIGKILL を送り、群れが消えた（`kill(-pgid, 0)` が ESRCH）のを見てから錠を放して exit 124。agy が自分で終わった後も、群れに残ったものを同じ止め方で片付けてから返す（答えは agy の終了コードと JSON のまま）。止める間（時間切れ・出力超過・agy が終わった後の片付けといった自動停止の最中を含む）に Ctrl-C などのシグナルが届くと、1 度目でも残りの猶予を飛ばして SIGKILL へ進む（通常稼働中の 1 度目は猶予を取って止め始め、2 度目で飛ばす。SIGKILL の後の見張りは飛ばさない）。SIGKILL の後も 5 秒のうちに群れが消えたのを見られなければ、stderr に「could not stop agy's process group (pgid N)」と書いて exit 1（錠は放す。原因によらず 1。錠の解放が `released` でなかったときは「The lock is released」と書かず、次の `ask --headless` が回収すると書く）
 - agy が 0 以外で終わった、または JSON を読めなかったときは exit 1（`--json` の `exitCode` に agy の値）
 - 既知の限界: CLI が SIGKILL されると agy の群れが残ることがあり、錠は回収されるため次の 1 本が並んで動きうる
-- 既知の限界: SIGKILL が効かない群れ（EPERM・割り込めない待ち）は止められない。上の exit 1 で知らせ、錠は放すので次の 1 本が並びうる（`kill -KILL -<pgid>` で止めてから頼む）
+- 既知の限界: SIGKILL が効かない群れ（EPERM・割り込めない待ち）は止められない。上の exit 1 で知らせ、錠は放すので次の 1 本が並びうる（その群れがまだ agy か — `ps -o pid,pgid,command` で PGID が `<pgid>` の行を見る — 確かめてから `kill -KILL -<pgid>` で止め、頼み直す。下の PGID の再利用があるため番号だけで送らない）
 - 既知の限界: 群れを見るのは PGID の番号だけで、群れが消えた後に同じ番号が別の群れに使われると区別できない
 
 headless の終了コード（tmux の `ask` の下の表とは別の意味のものがある）:

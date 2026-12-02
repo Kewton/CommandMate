@@ -196,8 +196,8 @@ function namesAgy(target: CliSessionTarget | null): boolean {
   return target?.cliToolId === HEADLESS_TOOL && target.resolvedBy !== 'worktree-default' && target.resolvedBy !== 'fallback';
 }
 
-/** Print the run's answer and exit. Called with the lock released. */
-async function report(run: AgyHeadlessRun, timeoutSeconds: number, json: boolean | undefined): Promise<void> {
+/** Print the run's answer and exit. Called once the lock's release was tried (`lockReleased`: it said `released`). */
+async function report(run: AgyHeadlessRun, timeoutSeconds: number, json: boolean | undefined, lockReleased: boolean): Promise<void> {
   const answer: AgyHeadlessAnswer | null = run.spawnError ? null : parseAgyHeadlessOutput(run.stdout);
   // The first that holds. "Stopped" (and 0 / 124 / 128+n) only once the group was seen gone
   // (review r2 R1); a run never started had no group, so it says neither.
@@ -205,7 +205,8 @@ async function report(run: AgyHeadlessRun, timeoutSeconds: number, json: boolean
     [run.spawnError, () => [`Error: agy could not be started: ${run.spawnError?.message}`], AGY_FAILED_EXIT],
     [!run.groupGone, () => [
       `Error: could not stop agy's process group (pgid ${run.pgid}): it was still there after SIGTERM and SIGKILL. `
-      + `The lock is released; end it yourself (kill -KILL -${run.pgid}) before the next ask --headless.`,
+      + `${lockReleased ? 'The lock is released' : 'The next ask --headless recovers the lock'}; before the next one, check that the `
+      + `rows of PGID ${run.pgid} in ps -o pid,pgid,command are still agy (a PGID can be reused), then end them (kill -KILL -${run.pgid}).`,
     ], AGY_FAILED_EXIT],
     [run.interrupted, () => [`Error: interrupted by ${run.interrupted}; agy's process group was stopped.`], SIGNAL_EXITS[run.interrupted ?? ''] ?? ExitCode.UNEXPECTED_ERROR],
     [run.timedOut, () => [`Timeout: agy did not finish within ${timeoutSeconds}s; its process group was stopped.`], WaitExitCode.TIMEOUT],
@@ -290,6 +291,7 @@ export async function runHeadlessAsk(worktreeId: string, message: string, option
     return;
   }
   let run: AgyHeadlessRun | null = null;
+  let lockReleased = false;
   try {
     // The reads may have used up --timeout: then nothing is started (K4).
     const timeoutMs = deadlineAt - Date.now();
@@ -301,12 +303,12 @@ export async function runHeadlessAsk(worktreeId: string, message: string, option
       });
     }
   } finally {
-    lock.release();
+    lockReleased = lock.release();
   }
   if (run === null) {
     console.error(`Timeout: --timeout ${checked.timeoutSeconds}s ran out before agy was started. Nothing was started.`);
     await exitFlushed(WaitExitCode.TIMEOUT);
     return;
   }
-  await report(run, checked.timeoutSeconds, options.json);
+  await report(run, checked.timeoutSeconds, options.json, lockReleased);
 }
