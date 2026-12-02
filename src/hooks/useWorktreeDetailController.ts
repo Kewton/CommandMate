@@ -49,6 +49,7 @@ import { useConfirm } from '@/components/ui/ConfirmDialog';
 import { useAutoYes } from '@/hooks/useAutoYes';
 import type { AutoYesDecisionPublished } from '@/types/auto-yes-decision';
 import { buildPromptResponseBody } from '@/lib/prompt-response-body-builder';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
   readPromptResponseReply,
@@ -1946,7 +1947,9 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
+            // Issue #4684 PR2: a new key for each press (each call); the network's own resend of this
+            // request carries the same body, so the same key, and the server answers it with this one's.
+            body: JSON.stringify({ ...requestBody, operationKey: newSendOperationKey() }),
           },
           handoffPageOperationOptions(operation),
         );

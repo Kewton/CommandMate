@@ -26,6 +26,6 @@ relayWatch:
 # Issue whose last comment records moves (M6); mergedWindowDays is how many days of merged PRs
 # count as "just merged" (default 14).
 milestone:
-  current: "Sprint 15"
+  current: "Sprint 16"
   roadmapIssue: 4461
   mergedWindowDays: 14

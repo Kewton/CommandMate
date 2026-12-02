@@ -1,0 +1,16 @@
+{
+  "version": "0.60.1",
+  "date": "2026-12-02",
+  "highlight": {
+    "ja": "プロンプトへの答えが、接続の送り直しで 2 回届かないようにしました。",
+    "en": "Answers to prompts are no longer delivered twice when the connection silently resends them."
+  },
+  "added": [],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "プロンプトへの答えを 1 回押しただけなのに、接続の送り直しで 2 回届くことがある問題を直しました。",
+      "en": "Fixed a single answer to a prompt sometimes being delivered twice when the browser silently resent it."
+    }
+  ]
+}

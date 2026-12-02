@@ -52,6 +52,7 @@ import { useCallback, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { readPromptResponseReply } from '@/lib/prompt-response-outcome';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import {
   beginHandoffPageOperation,
@@ -156,7 +157,11 @@ export function PlanReviewControls({
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(buildPlanReviewRequestBody(action, cliToolId, comment, instanceId)),
+            // Issue #4684 PR2: a new key for each press; the network's own resend carries the same key.
+            body: JSON.stringify({
+              ...buildPlanReviewRequestBody(action, cliToolId, comment, instanceId),
+              operationKey: newSendOperationKey(),
+            }),
           },
           handoffPageOperationOptions(operation),
         );
