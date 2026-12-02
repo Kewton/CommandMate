@@ -1501,6 +1501,7 @@ describe('review r3 T2・T3: "could not stop" says what happened to the lock and
     expect(stderr.join('\n')).toContain("could not stop agy's process group");
     expect(stderr.join('\n')).not.toContain('The lock is released');
     expect(notReleased(stderr)).toHaveLength(1);
+    expect(notReleased(stderr)[0]).toContain('cannot remove');
   }, 30_000);
 
   it('T2 control: release answers released: exit 1, "could not stop" says "The lock is released", nothing about "was not released"', async () => {
@@ -1517,7 +1518,7 @@ describe('review r3 T2・T3: "could not stop" says what happened to the lock and
     const { stderr } = await askUnstoppable(() => {});
     const advice = stderr.find((line) => line.includes("could not stop agy's process group")) ?? '';
 
-    expect(advice).toContain('ps -o pid,pgid,command');
-    expect(advice.indexOf('ps -o pid,pgid,command')).toBeLessThan(advice.indexOf('kill -KILL -'));
+    expect(advice).toContain('ps -A -o pid,pgid,command');
+    expect(advice.indexOf('ps -A -o pid,pgid,command')).toBeLessThan(advice.indexOf('kill -KILL -'));
   }, 30_000);
 });

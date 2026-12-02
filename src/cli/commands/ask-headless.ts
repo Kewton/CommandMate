@@ -205,8 +205,8 @@ async function report(run: AgyHeadlessRun, timeoutSeconds: number, json: boolean
     [run.spawnError, () => [`Error: agy could not be started: ${run.spawnError?.message}`], AGY_FAILED_EXIT],
     [!run.groupGone, () => [
       `Error: could not stop agy's process group (pgid ${run.pgid}): it was still there after SIGTERM and SIGKILL. `
-      + `${lockReleased ? 'The lock is released' : 'The next ask --headless recovers the lock'}; before the next one, check that the `
-      + `rows of PGID ${run.pgid} in ps -o pid,pgid,command are still agy (a PGID can be reused), then end them (kill -KILL -${run.pgid}).`,
+      + `${lockReleased ? 'The lock is released' : 'The lock was not released: the next ask --headless tries to recover it and exits 1 if it cannot read it'}; before the next one, check that the `
+      + `rows of PGID ${run.pgid} in ps -A -o pid,pgid,command are still agy (a PGID can be reused), then end them (kill -KILL -${run.pgid}).`,
     ], AGY_FAILED_EXIT],
     [run.interrupted, () => [`Error: interrupted by ${run.interrupted}; agy's process group was stopped.`], SIGNAL_EXITS[run.interrupted ?? ''] ?? ExitCode.UNEXPECTED_ERROR],
     [run.timedOut, () => [`Timeout: agy did not finish within ${timeoutSeconds}s; its process group was stopped.`], WaitExitCode.TIMEOUT],

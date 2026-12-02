@@ -106,7 +106,7 @@ export function takeAgyHeadlessLock(): AgyHeadlessLock {
       if (!released) {
         console.error(
           `Warning: the lock ${AGY_HEADLESS_LOCK_NAME} was not released (${String(outcome)}); `
-          + 'the next ask --headless recovers it.',
+          + 'the next ask --headless tries to recover it and exits 1 if it cannot read it.',
         );
       }
       return released;

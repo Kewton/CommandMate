@@ -30,7 +30,7 @@ describe('takeAgyHeadlessLock: what release answers (review K7)', () => {
     expect(lock.acquired).toBe(true);
     if (lock.acquired) lock.release();
     expect(mockError.mock.calls.map((c) => String(c[0]))).toEqual([
-      `Warning: the lock agy-headless was not released (${outcome}); the next ask --headless recovers it.`,
+      `Warning: the lock agy-headless was not released (${outcome}); the next ask --headless tries to recover it and exits 1 if it cannot read it.`,
     ]);
   });
 
@@ -39,7 +39,7 @@ describe('takeAgyHeadlessLock: what release answers (review K7)', () => {
     const lock = takeAgyHeadlessLock();
     if (lock.acquired) lock.release();
     expect(mockError.mock.calls.map((c) => String(c[0]))).toEqual([
-      'Warning: the lock agy-headless was not released (EIO: boom); the next ask --headless recovers it.',
+      'Warning: the lock agy-headless was not released (EIO: boom); the next ask --headless tries to recover it and exits 1 if it cannot read it.',
     ]);
   });
 
