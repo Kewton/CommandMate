@@ -950,7 +950,7 @@ describe('T6 summary --md (the fixed five headings, in order)', () => {
       `- #11 wip — ${here11}`,
       '### 残り（1）',
       '- #12 todo — —',
-      '### 先送り（0）',
+      '### 先送り（-）',
       '- （履歴を読んでいない）',
       '### ずれ（1）',
       `- drift M1 #14 — Milestone Sprint 14; worktree ${here14}`,
@@ -976,7 +976,7 @@ describe('T6 summary --md (the fixed five headings, in order)', () => {
       '### 完了（0）',
       '### 進行中（0）',
       '### 残り（0）',
-      '### 先送り（0）',
+      '### 先送り（-）',
       '### ずれ（0）',
     ]);
   });
@@ -1613,7 +1613,7 @@ describe('T11 summary --md with a failed milestones read (#4642 PR-1b, F3)', () 
       '### 完了（-）',
       '### 進行中（-）',
       '### 残り（-）',
-      '### 先送り（0）',
+      '### 先送り（-）',
       '### ずれ（-）',
     ]);
   });
@@ -1671,5 +1671,59 @@ describe('T12 the deadline covers the later Sprint timelines (#4642 PR-1b, F2)',
     expect(json.unknown.some((u: string) => u.includes('timeline') && u.includes('(timeout)'))).toBe(true);
     // The later Sprint's timeline really was attempted before the deadline.
     expect(calls.some((c) => /\/issues\/7\d\d\/timeline/.test(c.args.join(' ')))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T13: the 先送り count is `-` when it is not known (#4642 B4, O1)
+// ---------------------------------------------------------------------------
+
+describe('T13 the 先送り count is - when it is not known (#4642 B4, O1)', () => {
+  function failedMilestonesWorld(): World {
+    const w = worldWith(DEFAULT_YAML, { milestones: [{ title: 'Sprint 13', state: 'open', open: 0 }], issues: [], roadmapComments: [] });
+    w.fail = { milestones: { status: 1, stdout: '', stderr: 'HTTP 502' } };
+    return w;
+  }
+  function deferredLines(stdout: string): string[] {
+    const lines = stdout.split('\n');
+    const at = lines.findIndex((l) => l.startsWith('### 先送り'));
+    return at < 0 ? [] : lines.slice(at, at + 2);
+  }
+  const shapes: Array<{ name: string; world: () => World; argv: string[]; code: number; expected: string[] }> = [
+    {
+      name: 'skeleton x --no-history',
+      world: failedMilestonesWorld,
+      argv: ['summary', '--md', '--no-history'],
+      code: 61,
+      expected: ['### 先送り（-）', '- （履歴を読んでいない）'],
+    },
+    {
+      name: 'skeleton x history',
+      world: failedMilestonesWorld,
+      argv: ['summary', '--md'],
+      code: 61,
+      expected: ['### 先送り（-）', '- （読めていない）'],
+    },
+    {
+      name: 'success x --no-history',
+      world: t6World,
+      argv: ['summary', '--md', '--no-history'],
+      code: 0,
+      expected: ['### 先送り（-）', '- （履歴を読んでいない）'],
+    },
+  ];
+  for (const shape of shapes) {
+    it(`${shape.name}: the 先送り heading says -, never 0`, async () => {
+      const r = await runCli(shape.world(), shape.argv);
+      expect(r.code).toBe(shape.code);
+      expect(deferredLines(r.stdout)).toEqual(shape.expected);
+      expect(r.stdout).not.toContain('### 先送り（0）');
+    });
+  }
+
+  it('summary --json still reports deferred as [] with --no-history (shape unchanged)', async () => {
+    const r = await runCli(t6World(), ['summary', '--json', '--no-history']);
+    expect(r.code).toBe(0);
+    expect(r.json.summary.deferred).toEqual([]);
   });
 });
