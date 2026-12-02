@@ -10,6 +10,7 @@ hook のインスタンス取り違え）。`scripts/agent-health/run.ts` は、
 - 実エージェントを起動し、1 ツールあたり最大 3 回モデルを呼ぶ（費用がかかる）。
 - 起動して確かめるのは上の 6 ツール（`CM_ANTIGRAVITY_USAGE` の申告が無いと antigravity を除く 5 ツール。下の `--tools`、#4436）。CommandMate が対応しているほかの 3 ツール（gemini・vibe-local・copilot）も、
   レポートの行として `version` だけを毎朝読む（下の「version だけを読むツール」、Issue #3313）。
+- headless の ask（`ask --headless`、#4698）も agent-health は使わない（agy は申告が無ければ上のとおり確かめる対象から外したまま）。
 
 ## 何を確かめるか
 

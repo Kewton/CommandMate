@@ -218,6 +218,13 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           is typed into --reply-to's composer when the turn ends.
     --reply-to <target>   <worktree-id>[@<instance-id|alias>], or 'self' (default)
     --allow-relay-chain   Permit a relay opened while answering a relayed message
+    --headless            agy (an antigravity instance) only, Issue #4698: nothing is
+                          typed into tmux; the CLI runs the official 'agy -p' once in
+                          the worktree's directory. The one way an AI agent may ask agy
+                          (one task per request; never a relay or a per-turn loop). One
+                          at a time (35 when another runs); refused from a Schedule run
+                          or an unknown origin (33). Not with --agent / --async / --reply-to.
+                          Guide: "Headless ask" in docs/en/user-guide/cli-operations-guide.md
   There is no --auto-yes on purpose. Wait ('ask') when the reply is your next step;
   'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes are
   wait's (0 / 10 / 21 / 124) plus:
@@ -228,11 +235,15 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     33  TOOL POLICY DENIED  the send or the --async relay to antigravity was refused by
                         the tool policy (no usage declaration); nothing was typed.
                         stderr line 1 'Error [TOOL_POLICY_DENIED]: ...'; --json has
-                        "sent": false and "refusal". Do not ask again: tell a person
+                        "sent": false and "refusal". Do not ask again: tell a person.
+                        With --headless: started from a Schedule run or an unknown
+                        origin, not about the declaration; nothing was started
     34  SEND TARGET CHANGED  the target changed (or could not be confirmed) mid-send and
                         the message was not delivered (409 SEND_TARGET_CHANGED with
                         sendOutcome=not_sent only). Read the roster again, then ask again.
                         sendOutcome=unknown is 99: check the pane before asking again
+    35  HEADLESS BUSY   --headless only: another 'ask --headless' holds the machine
+                        lock; agy was not started. Ask again once it has ended (no loop)
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
   The reply is read by the ask's own id (Issue #4344): printed only when the
   server ties it to this ask (attribution.state "matched"; claude and codex).
@@ -770,10 +781,13 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   32  ROLE NOT_SENT    - The role condition does not hold or its start was refused; nothing typed (send, ask)
   33  TOOL POLICY DENIED - Refused by the tool policy (antigravity without a usage declaration, Issue #4437);
                          nothing typed, no relay opened (send, ask, respond, --reply-to / --async).
-                         Sending again gives the same answer: do not resend, ask a person
+                         Sending again gives the same answer: do not resend, ask a person.
+                         ask --headless: a Schedule run or an unknown origin (not the declaration)
   34  SEND TARGET CHANGED - The target changed (or could not be confirmed) mid-send and the message was not
                          delivered (send, ask: 409 SEND_TARGET_CHANGED with sendOutcome=not_sent only).
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
+  35  HEADLESS BUSY    - ask --headless: another 'ask --headless' holds the machine lock; agy was not started.
+                         Ask again once it has ended (Issue #4698)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
 

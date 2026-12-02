@@ -99,8 +99,8 @@
 - 返しはファイルに書くだけで終えない。依頼文に返し方があればそれに従い、無ければ依頼元へ `commandmate send <worktree-id> "<その 1 行>" --instance <依頼元>` で一言送る（依頼元は依頼文か、届いた行の先頭の `[from …]` で分かる）
 - mem が on のブランチでは、依頼を受けたら `commandmate mem now "<何をしているか・誰に何を返すか>"` を置き換える。会話の要約（compaction）の後は、続ける前に `commandmate brief` と自分の `now` を読み直す
 
-## Antigravity（agy）の扱い（2026-11-16 人の決定。Google Antigravity 追加規約 6 条・公式 FAQ。私たちのサインインは個人向けプラン）
-- AI から agy へ依頼しない: `send`・`ask`・`respond`・relay・`/orchestrate` の宛先に antigravity を選ばない。Schedule・日次サマリー・agent-health の対象にしない。antigravity の instance に Auto-Yes を入れない。`agy --version` などの読み取りも AI からは実行しない
-- agy の動きを確かめる試験は偽の agy（隔離のサーバー）で行う。本物が要る場面は、人に端末で手で行ってもらい、結果を受け取る
-- 製品側の既定の拒否は Issue で進める。それまでは運用でこの決まりを守る
+## Antigravity（agy）の扱い（2026-12-01・02 人の決定。#4698）
+- AI から agy へ頼むのは `commandmate ask <wt> "<依頼>" --instance <agy> --headless` だけ（作業の単位で 1 回・同時 1 本）。tmux への `send`・`ask`・`respond`・relay・`/orchestrate`、Schedule・日次サマリー・agent-health・Auto-Yes の対象、`agy` の直接の起動（`--version` も）はしない
+- 守る条件と人の担当は [antigravity.md](../antigravity.md) の冒頭。試験は偽の agy（本物が要る場面は人が端末で手で行い、結果を受け取る）
+- 製品の柵（#4437・#4698）が tmux の道を断る。headless の ask だけが例外
 
