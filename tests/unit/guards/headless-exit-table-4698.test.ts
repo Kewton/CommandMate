@@ -110,3 +110,83 @@ describe('the headless exits: one source, every full table (codex r3 P3-2)', () 
     expect(found['agent-operations']).toHaveLength(1);
   });
 });
+
+/**
+ * t7 (codex r4 P3-3): the value, the NAME and the meaning together. A markdown row's second cell is
+ * the name; the agent guide's entry reads `<code> <name> - <meaning>`. 33's two contracts are two
+ * entries (both named TOOL POLICY DENIED): each must be found with its own meaning. And no row of a
+ * code only `--headless` has (35, 36, 128+n) may carry another name.
+ */
+const HEADLESS_ONLY = new Set(['35', '36', '128+n']);
+
+/** The name a row carries: the markdown second cell, or the guide's words between the code and ` - `. */
+function nameOf(code: string, row: string, table: 'markdown' | 'guide'): string {
+  if (table === 'markdown') return row.split('|')[2]?.trim() ?? '';
+  return squash(row).slice(code.length).split(' - ')[0]?.trim() ?? '';
+}
+
+function misnamed(rows: Array<[string, string]>, language: 'en' | 'ja', table: 'markdown' | 'guide'): string[] {
+  const out: string[] = [];
+  for (const entry of TABLE) {
+    const own = rows.filter(([code, row]) => code === entry.code && row.includes(squash(entry[language])));
+    if (own.length > 0 && !own.some(([code, row]) => nameOf(code, row, table) === entry.name)) out.push(`${entry.code}: named ${own.map(([code, row]) => nameOf(code, row, table)).join(' / ')}, not ${entry.name}`);
+  }
+  for (const [code, row] of rows) {
+    if (!HEADLESS_ONLY.has(code)) continue;
+    const expected = TABLE.find((entry) => entry.code === code)?.name;
+    if (expected !== undefined && nameOf(code, row, table) !== expected) out.push(`${code}: a row named ${nameOf(code, row, table)}`);
+  }
+  return out;
+}
+
+const names = (ja: string, en: string, guide: string): Record<string, string[]> => ({
+  ja: misnamed(markdownRows(section(ja, '## 全終了コード一覧')), 'ja', 'markdown'),
+  en: misnamed(markdownRows(section(en, '## Exit Codes', true)), 'en', 'markdown'),
+  'agent-operations': misnamed(guideRows(section(guide, '## All Exit Codes')), 'en', 'guide'),
+});
+
+describe('t7: the value, the name and the meaning together (codex r4 P3-3)', () => {
+  it('every table names each entry as the source does', () => {
+    expect(names(readFileSync(JA, 'utf8'), readFileSync(EN, 'utf8'), AGENT_OPERATIONS_GUIDE)).toEqual({ ja: [], en: [], 'agent-operations': [] });
+  });
+
+  it('negative control: a copy of each table with 36\'s name swapped is red, and only that', () => {
+    const swap = (text: string): string => {
+      const copy = path.join(dir, `swap-${Math.random().toString(36).slice(2)}.md`);
+      writeFileSync(copy, text.replace('| 36 | HEADLESS_FAILED |', '| 36 | HEADLESS_BUSY |').replace('  36  HEADLESS_FAILED - ', '  36  HEADLESS_BUSY - '));
+      return readFileSync(copy, 'utf8');
+    };
+    const found = names(swap(readFileSync(JA, 'utf8')), swap(readFileSync(EN, 'utf8')), swap(AGENT_OPERATIONS_GUIDE));
+    for (const table of ['ja', 'en', 'agent-operations']) {
+      expect(found[table].length).toBeGreaterThan(0);
+      expect(found[table].every((line) => line.startsWith('36:'))).toBe(true);
+    }
+  });
+
+  it('negative control: 33\'s headless contract under the plain name of another code is red (the two contracts apart)', () => {
+    const copy = path.join(dir, 'guide-33.md');
+    writeFileSync(copy, AGENT_OPERATIONS_GUIDE.replace('  33  TOOL POLICY DENIED - ask --headless:', '  33  TIMEOUT - ask --headless:'));
+    expect(names(readFileSync(JA, 'utf8'), readFileSync(EN, 'utf8'), readFileSync(copy, 'utf8'))['agent-operations']).toEqual(['33: named TIMEOUT, not TOOL POLICY DENIED']);
+  });
+});
+
+describe('t7: what the rows say (opus r4 P3, codex r4 P2-2)', () => {
+  const entry = (code: string, nth = 0): Row => TABLE.filter((e) => e.code === code)[nth];
+
+  it('(red) 35: COOLDOWN is waited out; a line that says to tell a person does not clear by waiting', () => {
+    expect(entry('35').en).toMatch(/HEADLESS_COOLDOWN.*wait/i);
+    expect(entry('35').en).toContain('does not clear by waiting');
+    expect(entry('35').ja).toContain('待っても消えない');
+  });
+
+  it('(red) 124: a --timeout that ran out before the line to agy does not start the 60 s interval', () => {
+    expect(entry('124').en).toContain('does not start the 60 s interval');
+    expect(entry('124').ja).toContain('60 秒の間隔を始めない');
+  });
+
+  it('(red) the agent guide\'s generic 33 line points at the headless rows (not a second explanation)', () => {
+    const lines = section(AGENT_OPERATIONS_GUIDE, '## All Exit Codes');
+    const generic = guideRows(lines).find(([code, row]) => code === '33' && !row.includes('ask --headless') && !row.includes('ask (without --headless)'));
+    expect(generic?.[1]).toContain('--headless');
+  });
+});

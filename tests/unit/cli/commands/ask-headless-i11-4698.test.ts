@@ -501,3 +501,105 @@ describe('I11 on the wire: at most one request reaches the server, and nothing c
     expect({ outcome, exit }).toEqual({ outcome: 'answered', exit: 124 });
   });
 });
+
+/**
+ * I11 on the wire, the fourth time (t7, pm-answer-4698-t5-r3 「r4 の STOP への答え」; codex r4 P1-1,
+ * enabler-4698-transport): undici's `fetch` resends a body-less GET answered 421 on a new
+ * connection, `redirect: 'manual'` or not. The headless read is therefore ONE `node:http` request
+ * (`ApiClient.getOnce`, `agent: false`), every status answered as it is and judged by the CLI, no
+ * automatic follow or resend. The server here counts TCP connections (`connection`) and HTTP
+ * requests (`request`) apart; anything but resolve-target is answered by the real routes, so a
+ * second request shows in the watch too. `fetch` is wrapped by a plain counting function (not a
+ * mock): the headless path calls it 0 times.
+ *
+ * Which rows carry the negative control against fccdac8ee (its `fetch`): 421 (two HTTP requests and
+ * two TCP connections), 407 (undici makes it a network error: exit 1, not the status' 99) and every
+ * row's `fetch` count (1, not 0). 401 / 408 / the closed connections are one request under fetch too:
+ * they are not "fixed" by this change, they pin that node:http keeps them so.
+ */
+describe('I11 on the wire, the fourth time: one node:http request whatever the answer (t7)', () => {
+  type Mode = '200' | '421' | '401' | '407' | '408' | 'close-on-accept' | 'close-mid-response';
+  let wire: string[] = [];
+  let tcp = 0;
+  let mode: Mode = '200';
+  let fetchCalls = 0;
+  let httpServer: import('node:http').Server | null = null;
+  let realFetch: typeof fetch;
+
+  beforeEach(async () => {
+    const { restoreFetch } = await import('../../../helpers/mock-api');
+    restoreFetch();
+    realFetch = globalThis.fetch;
+    fetchCalls = 0;
+    globalThis.fetch = ((...a: Parameters<typeof fetch>) => {
+      fetchCalls += 1;
+      return realFetch(...a);
+    }) as typeof fetch;
+    const http = await import('node:http');
+    wire = [];
+    tcp = 0;
+    mode = '200';
+    httpServer = http.createServer((req, res) => {
+      wire.push(`${req.method} ${req.url}`);
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const resolving = url.pathname.endsWith('/resolve-target');
+      if (resolving && mode === 'close-mid-response') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '1000' });
+        res.write('{"cliToolId":"anti');
+        setTimeout(() => res.socket?.destroy(), 20);
+        return;
+      }
+      if (resolving && mode !== '200') {
+        res.writeHead(Number(mode), { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `answered ${mode}` }));
+        return;
+      }
+      void dispatch(`http://127.0.0.1:3999${req.url}`, { method: req.method, headers: req.headers as Record<string, string> }).then(async (answer) => {
+        res.writeHead(answer.status, { 'Content-Type': 'application/json' });
+        res.end(await answer.text());
+      });
+    });
+    httpServer.on('connection', (socket) => {
+      tcp += 1;
+      if (mode === 'close-on-accept') socket.destroy();
+    });
+    await new Promise<void>((resolve) => httpServer?.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as import('node:net').AddressInfo).port;
+    if (port === 3000) throw new Error('the ephemeral port came out as 3000');
+    vi.stubEnv('CM_PORT', String(port));
+    vi.stubEnv('CM_BIND', '127.0.0.1');
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = realFetch;
+    httpServer?.closeAllConnections();
+    await new Promise<void>((resolve) => (httpServer ? httpServer.close(() => resolve()) : resolve()));
+    httpServer = null;
+  });
+
+  const READ = `GET /api/worktrees/${WT}/resolve-target?instance=agy&with=path`;
+  const rows: Array<{ name: string; mode: Mode; exit: number; agy: number; http: string[] }> = [
+    { name: '(red: fetch 1) 200: the one read on node:http, then the run', mode: '200', exit: 0, agy: 1, http: [READ] },
+    { name: '(red) 421: answered as it is (99), not resent — one request, one connection', mode: '421', exit: 99, agy: 0, http: [READ] },
+    { name: '(red: fetch 1) 401: answered as it is (2)', mode: '401', exit: 2, agy: 0, http: [READ] },
+    { name: '(red) 407: answered as it is (99), not a network error', mode: '407', exit: 99, agy: 0, http: [READ] },
+    { name: '(red: fetch 1) 408: answered as it is (99), not resent', mode: '408', exit: 99, agy: 0, http: [READ] },
+    { name: '(red: fetch 1) closed on accept: a network failure (1), no request, one connection', mode: 'close-on-accept', exit: 1, agy: 0, http: [] },
+    { name: '(red: fetch 1) closed in the middle of the answer: a network failure (1), not resent', mode: 'close-mid-response', exit: 1, agy: 0, http: [READ] },
+  ];
+
+  it.each(rows)('$name', async (row) => {
+    mode = row.mode;
+    const before = watch();
+    const result = await runAsk(args(WT, 'agy'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect({ exit: result.exit, http: wire, tcp, fetchCalls, changed: changes(before, watch()) }).toEqual({
+      exit: row.exit,
+      http: row.http,
+      tcp: 1,
+      fetchCalls: 0,
+      changed: [],
+    });
+    expect(launchesOf(env.ctrl)).toHaveLength(row.agy);
+  });
+});

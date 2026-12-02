@@ -394,7 +394,8 @@ describe('I11-c: resolve-target\'s GET reaches no writer (rca-4698-r2 §1-3 (c))
 
 describe('I11-a・b: the CLI makes the one read, after the policy (rca-4698-r2 §1-3 (a))', () => {
   const source = (text?: string): ts.SourceFile => ts.createSourceFile(CLI, text ?? readFileSync(CLI, 'utf8'), ts.ScriptTarget.Latest, true);
-  const API_METHODS = new Set(['get', 'post', 'patch', 'put', 'delete', 'rawGet']);
+  // t7: `getOnce` (the one node:http request, I11 the fourth time) is an ApiClient method too
+  const API_METHODS = new Set(['get', 'post', 'patch', 'put', 'delete', 'rawGet', 'getOnce']);
 
   function clientCalls(file: ts.SourceFile): string[] {
     const program = programWith([CLI], { [CLI]: file.getFullText() });
@@ -446,5 +447,16 @@ describe('I11-a・b: the CLI makes the one read, after the policy (rca-4698-r2 �
       "async function listAgain(reader: ApiClient): Promise<unknown> {\n  return reader.get('/api/worktrees?includeStatus=0');\n}\n\nexport async function runHeadlessAsk(",
     );
     expect(clientCalls(source(text))).toHaveLength(clientCalls(source()).length + 1);
+  });
+
+  it('(red) t7 (I11 the fourth time): the one call is getOnce (node:http), not get (fetch); no fetch( of its own', () => {
+    const calls = clientCalls(source());
+    expect(calls.map((call) => /^\w+\.(\w+)/.exec(call)?.[1])).toEqual(['getOnce']);
+    expect(/(^|[^\w.])fetch\(/m.test(readFileSync(CLI, 'utf8'))).toBe(false);
+  });
+
+  it('positive control (t7): the read through get (fetch) instead is red', () => {
+    const text = readFileSync(CLI, 'utf8').replace(/\.getOnce</, '.get<');
+    expect(clientCalls(source(text)).map((call) => /^\w+\.(\w+)/.exec(call)?.[1])).not.toEqual(['getOnce']);
   });
 });

@@ -87,6 +87,9 @@ function asyncChildren(overrides: Record<string, string>): string[] {
       if (/^(node:)?child_process$/.test(spec)) {
         const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : undefined;
         if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+        // t7 (codex r4 P3-1): a default import (`import cp from 'node:child_process'`) is the module too
+        const defaultName = ts.isImportDeclaration(statement) ? statement.importClause?.name : undefined;
+        if (defaultName) namespaces.add(defaultName.text);
         if (bindings && ts.isNamedImports(bindings)) {
           for (const element of bindings.elements) named.set(element.name.text, (element.propertyName ?? element.name).text);
         }
@@ -236,5 +239,178 @@ describe('(C) S8: the read\'s one clock (codex r3 P2-2・P3-1)', () => {
   it('positive control: ask.ts handing Date.now() as the monotonic start is red', () => {
     const overrides = changed(ASK, (text) => text.replace(/startedAtMonotonic: [^,}]+/, 'startedAtMonotonic: Date.now()'));
     expect(readClock(overrides)).toEqual(expect.arrayContaining(['ask.ts: startedAtMonotonic is not monotonicNow()']));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// t7 (codex r4 P3-1, opus r4 P3): the entrances of the headless path
+// ---------------------------------------------------------------------------
+
+const INDEX = path.join(ROOT, 'src/cli/index.ts');
+const API_CLIENT = path.join(ROOT, 'src/cli/utils/api-client.ts');
+const HTTP_ONCE = path.join(LIB, 'headless-http.ts');
+
+const isFunctionLike = (node: ts.Node): boolean =>
+  ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)
+  || ts.isConstructorDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
+
+/** The child_process bindings of `source`: named (local → api) and the module's own names (namespace, default). */
+function childBindings(source: ts.SourceFile): { named: Map<string, string>; modules: Set<string> } {
+  const named = new Map<string, string>();
+  const modules = new Set<string>();
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/^(node:)?child_process$/.test(statement.moduleSpecifier.text)) continue;
+    const clause = statement.importClause;
+    if (clause?.name) modules.add(clause.name.text);
+    const bindings = clause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) modules.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) for (const element of bindings.elements) named.set(element.name.text, (element.propertyName ?? element.name).text);
+  }
+  return { named, modules };
+}
+
+/**
+ * (D) Over the import closure of the CLI's entry (`src/cli/index.ts`: every command, `ask.ts` and the
+ * headless branch included), an asynchronous child started at module level — outside every function,
+ * so run on import, before any command's action — is a child the headless CLI would hold besides the
+ * sentry. Today: none.
+ */
+function moduleLevelChildren(overrides: Record<string, string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const queue = [INDEX];
+  while (queue.length > 0) {
+    const file = queue.shift() as string;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const source = ts.createSourceFile(file, overrides[file] ?? readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    for (const statement of source.statements) {
+      if (!(ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) || !statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+      const typeOnly = ts.isImportDeclaration(statement) ? statement.importClause?.isTypeOnly === true : statement.isTypeOnly;
+      if (typeOnly) continue;
+      const target = resolveImport(file, statement.moduleSpecifier.text);
+      if (target && /\.tsx?$/.test(target)) queue.push(target);
+    }
+    const { named, modules } = childBindings(source);
+    walk(source, (node) => {
+      if (!ts.isCallExpression(node)) return;
+      const callee = node.expression;
+      let api: string | null = null;
+      if (ts.isIdentifier(callee) && named.has(callee.text)) api = named.get(callee.text) as string;
+      if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && modules.has(callee.expression.text)) api = callee.name.text;
+      if (api === null || !ASYNC_CHILD.has(api)) return;
+      for (let c: ts.Node | undefined = node.parent; c; c = c.parent) if (isFunctionLike(c)) return;
+      out.push(`${rel(file)}:${api}`);
+    });
+  }
+  return out.sort();
+}
+
+/**
+ * (E) `ask.ts`'s action before its headless branch: the statements ahead of `if (options.headless)`
+ * call nothing but `Date.now()` (the plain ask's start, not handed to the headless branch), and the
+ * branch calls `runHeadlessAsk` and `monotonicNow` only.
+ */
+function beforeHeadlessBranch(overrides: Record<string, string>): string[] {
+  const out: string[] = [];
+  const ask = ts.createSourceFile(ASK, overrides[ASK] ?? readFileSync(ASK, 'utf8'), ts.ScriptTarget.Latest, true);
+  let branch: ts.IfStatement | undefined;
+  walk(ask, (node) => {
+    if (ts.isIfStatement(node) && /^options\.headless$/.test(node.expression.getText())) branch = branch ?? node;
+  });
+  if (!branch || !ts.isBlock(branch.parent)) return ['ask.ts: no `if (options.headless)` branch in a block'];
+  const block = branch.parent;
+  const calls = (node: ts.Node): string[] => {
+    const found: string[] = [];
+    walk(node, (n) => {
+      if (ts.isCallExpression(n)) found.push(n.expression.getText());
+      if (ts.isNewExpression(n)) found.push(`new ${n.expression.getText()}`);
+    });
+    return found;
+  };
+  for (const statement of block.statements) {
+    if (statement === branch) break;
+    for (const callee of calls(statement)) if (callee !== 'Date.now') out.push(`ask.ts: ${callee}( before the headless branch`);
+  }
+  for (const callee of calls(branch.thenStatement)) if (callee !== 'runHeadlessAsk' && callee !== 'monotonicNow') out.push(`ask.ts: ${callee}( in the headless branch`);
+  return out;
+}
+
+/**
+ * (F) The read's transport keeps no clock of its own (S8): `ApiClient.getOnce` and every function of
+ * `headless-http.ts` read no wall clock (`Date.now`, `new Date()`), no epoch deadline of the client
+ * (`deadlineAt`, `startDeadline`, `withDeadline`), call no `fetch(`, and give node:http no idle
+ * `timeout` option (a socket's silence is not the command's deadline).
+ */
+function transportClock(overrides: Record<string, string>): string[] {
+  const out: string[] = [];
+  const check = (label: string, node: ts.Node): void => {
+    walk(node, (n) => {
+      if (ts.isCallExpression(n) && n.expression.getText() === 'Date.now') out.push(`${label}: Date.now(`);
+      if (ts.isNewExpression(n) && n.expression.getText() === 'Date' && (n.arguments?.length ?? 0) === 0) out.push(`${label}: new Date()`);
+      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'fetch') out.push(`${label}: fetch(`);
+      if (ts.isPropertyAccessExpression(n) && ['deadlineAt', 'startDeadline', 'withDeadline'].includes(n.name.text)) out.push(`${label}: ${n.name.text}`);
+      if (ts.isPropertyAssignment(n) && n.name.getText() === 'timeout') out.push(`${label}: a timeout option`);
+    });
+  };
+  const client = ts.createSourceFile(API_CLIENT, overrides[API_CLIENT] ?? readFileSync(API_CLIENT, 'utf8'), ts.ScriptTarget.Latest, true);
+  let method: ts.MethodDeclaration | undefined;
+  walk(client, (n) => {
+    if (ts.isMethodDeclaration(n) && n.name.getText() === 'getOnce') method = n;
+  });
+  if (!method) out.push('api-client.ts: no getOnce');
+  else check('api-client.ts#getOnce', method);
+  if (!existsSync(HTTP_ONCE) && !overrides[HTTP_ONCE]) out.push('headless-http.ts: missing');
+  else check('headless-http.ts', ts.createSourceFile(HTTP_ONCE, overrides[HTTP_ONCE] ?? readFileSync(HTTP_ONCE, 'utf8'), ts.ScriptTarget.Latest, true));
+  return out;
+}
+
+describe('(A) t7: a default import of child_process is the module too (codex r4 P3-1)', () => {
+  it('positive control: a default-imported spawn in headless-run is a second child', () => {
+    const overrides = changed(RUN, (text) => `import childProcess from 'node:child_process';\n${text}\nexport function lookLater(): void { childProcess.spawn('/usr/bin/pgrep', ['-g', '1']); }\n`);
+    expect(asyncChildren(overrides)).toContain('src/lib/antigravity/headless-run.ts#lookLater:spawn');
+  });
+});
+
+describe('(D) t7: no asynchronous child on import, over the CLI\'s whole closure (codex r4 P3-1, opus r4 P3)', () => {
+  it('today: none', () => {
+    expect(moduleLevelChildren({})).toEqual([]);
+  });
+
+  it('positive control: a default-imported spawn at ask.ts\'s module level is red', () => {
+    const overrides = changed(ASK, (text) => `import childProcess from 'node:child_process';\n${text}\nchildProcess.spawn('/bin/true');\n`);
+    expect(moduleLevelChildren(overrides)).toContain('src/cli/commands/ask.ts:spawn');
+  });
+
+  it('negative control: the same spawn inside a function is not on import', () => {
+    const overrides = changed(ASK, (text) => `import childProcess from 'node:child_process';\n${text}\nexport function later(): void { childProcess.spawn('/bin/true'); }\n`);
+    expect(moduleLevelChildren(overrides)).toEqual([]);
+  });
+});
+
+describe('(E) t7: nothing runs in ask.ts\'s action before the headless branch but Date.now (codex r4 P3-1)', () => {
+  it('today: none', () => {
+    expect(beforeHeadlessBranch({})).toEqual([]);
+  });
+
+  it('positive control: a call before the branch is red', () => {
+    const overrides = changed(ASK, (text) => text.replace('const commandStartedAt = Date.now();', 'const commandStartedAt = Date.now();\n      installSendOrigin();'));
+    expect(beforeHeadlessBranch(overrides)).toContain('ask.ts: installSendOrigin( before the headless branch');
+  });
+});
+
+describe('(F) t7: the read\'s transport has no clock of its own (S8; codex r4 P3-1)', () => {
+  it('(red) today: getOnce and headless-http read no wall clock, no epoch deadline, no fetch, no idle timeout', () => {
+    expect(transportClock({})).toEqual([]);
+  });
+
+  it('positive control: getOnce bounded by the client\'s epoch deadline is red', () => {
+    const overrides = changed(API_CLIENT, (text) => text.replace(/(async getOnce<T>\([^)]*\)[^{]*\{)/, '$1\n    void this.startDeadline();'));
+    expect(transportClock(overrides)).toContain('api-client.ts#getOnce: startDeadline');
+  });
+
+  it('positive control: an idle timeout or Date.now in headless-http is red', () => {
+    const overrides = { [HTTP_ONCE]: 'export function late(): number { const options = { timeout: 5 }; return Date.now() + options.timeout; }\n' };
+    expect(transportClock(overrides)).toEqual(expect.arrayContaining(['headless-http.ts: Date.now(', 'headless-http.ts: a timeout option']));
   });
 });
