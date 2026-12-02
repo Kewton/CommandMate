@@ -37,6 +37,11 @@ export interface WorktreeItem {
   id: string;
   name: string;
   /**
+   * Mirrors: src/types/models.ts Worktree.path — the worktree's directory. Read by
+   * `ask --headless` (Issue #4698) as agy's cwd; optional for the readers before it.
+   */
+  path?: string;
+  /**
    * Mirrors: src/types/models.ts Worktree.branch (Issue #1003).
    * Git branch captured at sync time — a distinct concept from
    * gitStatus.currentBranch (live) and initialBranch (session start); it lags a

@@ -18,8 +18,12 @@
 
 import type { CLIToolType } from '../cli-tools/types';
 
-/** Operations the policy decides on. */
-export type ToolOperation = 'send' | 'ask' | 'respond' | 'relay' | 'schedule' | 'auto-yes';
+/**
+ * Operations the policy decides on. `ask-headless` (Issue #4698) is the CLI's
+ * `ask --headless`: one official `agy -p` run the CLI starts itself, with nothing typed
+ * into a tmux session. No route produces it; only the CLI decides on it.
+ */
+export type ToolOperation = 'send' | 'ask' | 'respond' | 'relay' | 'schedule' | 'auto-yes' | 'ask-headless';
 
 /**
  * Who started the operation. `legacy` = no origin in the request (web UI, older CLI);
@@ -98,6 +102,9 @@ const ANTIGRAVITY_RESTRICTION: ToolRestriction = Object.freeze({
     relay: HUMAN_ORIGINS,
     schedule: Object.freeze([] as SendOrigin[]),
     'auto-yes': Object.freeze([] as SendOrigin[]),
+    // Issue #4698: the official headless run, also from a CommandMate session or an AI
+    // agent; never from a Schedule run (the child it starts carries that origin).
+    'ask-headless': Object.freeze(['terminal', 'session', 'agent'] as const),
   }),
 });
 

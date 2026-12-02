@@ -193,9 +193,16 @@ function lockFiles(): string[] {
 function lockHeld(): boolean {
   return fs.existsSync(path.join(sandbox.lockRoot, `${LOCK_NAME}.lock`));
 }
+/**
+ * Tickets still in use (not `done`). The lock core keeps the largest used ticket on
+ * purpose (#4559: it is what makes a late ticket withdraw), so a used one is not counted.
+ */
 function queueTickets(): string[] {
   const dir = path.join(sandbox.lockRoot, `${LOCK_NAME}.queue`);
-  return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((name) => (JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as { done?: boolean }).done !== true);
 }
 
 function groupGone(pgid: number): boolean {
@@ -643,6 +650,32 @@ describe('ask --headless: the child env (Issue #4698 #15)', () => {
     expect(runs[0].worktreeIdVar).toBe('');
     expect(runs[0].hookKeys).toEqual([]);
   });
+});
+
+// ---------------------------------------------------------------------------
+// t2 additions: what the cases above let through (found by mutation, Issue #4698 t2)
+// ---------------------------------------------------------------------------
+
+describe('ask --headless: bounds the cases above do not pin (Issue #4698 t2)', () => {
+  it('#5 bound: past --timeout the run returns within the grace, not when the group ends by itself', async () => {
+    asAgent();
+    vi.stubEnv('FAKE_AGY_MODE', 'hang');
+    const seams = (await import(/* @vite-ignore */ RUN_MODULE)) as { agyHeadlessRunSeams: { killGraceMs: number } };
+    const savedGrace = seams.agyHeadlessRunSeams.killGraceMs;
+    seams.agyHeadlessRunSeams.killGraceMs = 300;
+    try {
+      const startedAt = Date.now();
+      const code = await runAsk([...HEADLESS, '--timeout', '1']);
+      const elapsed = Date.now() - startedAt;
+
+      expect(code).toBe(124);
+      // 1 s of --timeout + 0.3 s of grace; the fake sleeps 60 s if only its leader is stopped.
+      expect(elapsed).toBeLessThan(5000);
+      for (const run of launches()) startedGroups.add(run.pgid);
+    } finally {
+      seams.agyHeadlessRunSeams.killGraceMs = savedGrace;
+    }
+  }, 90_000);
 });
 
 // ---------------------------------------------------------------------------

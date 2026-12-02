@@ -327,6 +327,8 @@ commandmate send "$WT" "Quick check" --agent codex --instance codex-3 --register
 
 **Guard on sends to Antigravity (default)** — Until you declare how you use Antigravity, `send`, `ask` and `respond` (strict mode included) to an antigravity instance are refused before anything is typed (exit 33) when they come from inside a CommandMate session, a Schedule run, an AI agent, or a caller whose origin cannot be told (for example, no terminal). Relays with antigravity at either end (`send --reply-to`, `ask --async`) cannot be opened (exit 33, apart from the other relay refusals' exit 2). Sends from the web UI and commands a person types in a terminal work as before. A relay to an ad-hoc instance (`send --agent antigravity --instance <id not on the roster> --reply-to …`) is judged by the `--agent` tool and refused too, from a terminal as well (Issue #4496: it used to be judged by the worktree's default tool, so from a terminal the relay opened and the message was typed, exit 0; it is now exit 33, and an end whose tool cannot be determined is refused). An ad-hoc end is judged both by the `--agent` tool and by the worktree's default tool the delivery uses, so a relay to a worktree whose default is antigravity cannot be opened even with an ad-hoc `--agent claude` (exit 33).
 
+The one exception is `ask --headless` (Issue #4698): nothing is typed into tmux; the CLI starts the official `agy -p` once. Whatever the declaration, it is allowed from a terminal, a CommandMate session and an AI agent, and refused from a Schedule run and a caller of unknown origin ([Headless ask](#headless-ask---headless-issue-4698)).
+
 **CLI usage notice (#4438)**: `instances <worktree-id> add --agent antigravity` and `send`, `ask` and `respond` to an antigravity instance print the usage notice with the terms and FAQ links on **stderr only** (never stdout or `--json`; after a refusal's reason lines when refused). It shows the first time per CLI environment (where the record `antigravity-notice.json` lives: `~/.commandmate` for a global install, or the CLI package's root for a local run from a checkout of the repository; the place is not decided by the working directory (cwd)) and again when the terms' check date changes. If the record cannot be read or written it shows the notice and goes on; the result and exit code do not change.
 
 This guard exists to avoid running into Section 6 of the Google Antigravity Additional Terms and the FAQ by accident. The kind of sender is what the CLI reads from its own environment; the server cannot verify it. Calling the API directly, changing the environment, or using an older CLI gets past it. **It does not guarantee compliance with the terms.** If you use Antigravity with an API key or an enterprise plan, set the server's environment variable `CM_ANTIGRAVITY_USAGE` to `api-key` or `enterprise` and restart the server to lift the guard (CommandMate does not read credentials; it takes the declaration as given; setting it where you type the CLI has no effect). Terms: https://antigravity.google/terms · FAQ: https://antigravity.google/docs/faq (as of 2026-11-16). This is not legal advice.
@@ -947,6 +949,7 @@ Issues #2376 / #2377).
 ```bash
 commandmate ask <worktree-id> "<request>" --instance <id> [--timeout <seconds>] [--json]
 commandmate ask <worktree-id> "<request>" --instance <id> --async [--reply-to <target>] [--allow-relay-chain]
+commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --headless [--mode plan|accept-edits] [--conversation <id>] [--timeout <seconds>] [--json]
 ```
 
 | Option | Description |
@@ -959,6 +962,9 @@ commandmate ask <worktree-id> "<request>" --instance <id> --async [--reply-to <t
 | `--reply-to <target>` | Where an `--async` reply goes: `<worktree-id>[@<instance-id\|alias>]`, or `self` (the session running the command; the default) |
 | `--allow-relay-chain` | Permit a relay opened while answering a relayed message (refused by default; chains stop at 3 hops). The next request after the reply to a relay you opened is not counted as a chain. But once the requesting session has received 10 replies to its own relays within the last 30 minutes, its next relay is refused with `RELAY_HOPS_EXCEEDED` (neither this flag nor a line typed by a person lifts it; it opens again once fewer than 10 replies remain within the last 30 minutes — later than 30 minutes after the oldest one if more than 10 are in the window. If it is urgent, ask with `send` without `--reply-to`) |
 | `--token <token>` | Auth token |
+| `--headless` | antigravity only. Nothing is typed into a session: the CLI starts `agy -p` once in the worktree's directory (see "Headless ask" below) |
+| `--mode <mode>` | With `--headless` only. agy's `--mode` (`plan` / `accept-edits`; `auto` is not usable on this account: exit 2) |
+| `--conversation <id>` | With `--headless` only. The agy conversation to continue (the `conversation: <id>` of the previous stderr) |
 
 There is deliberately **no `--auto-yes`**: turning another session's Auto-Yes on is a decision about that session's guard
 rails, not part of asking it a question.
@@ -993,6 +999,22 @@ Stdout is the reply body. `--json` has this shape:
 
 `source` is `history` (the ledger tied the reply to this ask) / `none` (the reply was not collected). `overlapped` appears only when an overlap was found
 ([Do not stack `ask`s on one instance (Issue #3955)](#commandmate-wait)). On an upstream fault (exit 11), `--json` carries `upstreamFault`.
+
+### Headless ask (`--headless`, Issue #4698)
+
+`--headless` addresses agy (an antigravity instance) only, by default. The CLI writes nothing to the server: it starts
+`agy -p "<request>" --output-format json [--mode plan|accept-edits] [--conversation <id>]` once in the worktree's directory, prints agy's `response`
+on stdout and one `conversation: <id>` line on stderr (continue with `--conversation <id>`). `--json` prints `{response, conversationId, exitCode}`.
+The guard's condition: sends to antigravity from an AI origin (a CommandMate session, an AI agent) are refused, and of them **only the headless ask** is
+allowed from a terminal, a CommandMate session and an AI agent (the `CM_ANTIGRAVITY_USAGE` declaration is not read; it is always judged as a personal plan).
+A Schedule run (`CM_RUN_ORIGIN=schedule`) and a caller of unknown origin are refused (exit 33; nothing is started). The tmux `send`, `ask`, `respond`, relay, Schedule and Auto-Yes guards are unchanged.
+agy's child process carries `CM_RUN_ORIGIN=schedule`, so agy cannot ask agy again through `commandmate`.
+It does not combine with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain`; a body starting with `-` or over 10,000 characters is exit 2.
+
+- **One at a time**: the machine lock `agy-headless` is taken without waiting. When another `ask --headless` is running it is **exit 35** (nothing started; ask again once it has ended)
+- **Timeout**: past `--timeout` (default 1800 s) agy's whole process group gets SIGTERM, then SIGKILL 5 s later, and the exit is 124
+- agy exiting non-zero, or JSON that cannot be read, is exit 1 (`--json`'s `exitCode` carries agy's value)
+- Known limit: when the CLI is SIGKILLed, agy's process group may be left running; the lock is recovered, so the next run may overlap it
 
 ### The reply is read by this ask's id (Issue #4344)
 
@@ -1037,7 +1059,7 @@ The chat History does not show the id line.
 
 ### Exit codes
 
-`wait`'s exit codes, plus 11, 32, 33 and 34 that `ask` adds.
+`wait`'s exit codes, plus 11, 32, 33, 34 and 35 that `ask` adds.
 
 | Code | Meaning | Next action |
 |:----:|---------|-------------|
@@ -1050,8 +1072,9 @@ The chat History does not show the id line.
 | 32 | **ROLE NOT_SENT**: the role condition does not hold; the body was not typed | Review the role settings |
 | 33 | **TOOL POLICY DENIED**: the guard refused a send or an `--async` relay to antigravity; nothing was typed ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). `--json` has `sent: false` and `refusal` | Do not resend; ask a person whether a declaration is needed. `auto-yes --enable` refusals are also 33 |
 | 34 | **SEND TARGET CHANGED**: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (`sendOutcome: not_sent`; [When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) | Read the roster again, then ask again. `sendOutcome: unknown` is 99 (check the pane first) |
+| 35 | **HEADLESS BUSY** (`--headless` only): another `ask --headless` is running; agy was not started | Ask again once it has ended (do not retry in a loop) |
 | 99 | Unexpected error | — |
-| 124 | Timed out. When the send itself returned past the deadline, the message **was sent** (stderr says so) | Look with `capture <id> --instance <id> --pane --tail 80`; **do not resend** |
+| 124 | Timed out. When the send itself returned past the deadline, the message **was sent** (stderr says so). With `--headless`, agy's process group was stopped | Look with `capture <id> --instance <id> --pane --tail 80`; **do not resend** |
 
 ### Related sections
 
@@ -3777,6 +3800,7 @@ commandmate ls --token your-token
 | 32 | ROLE NOT_SENT | The role condition does not hold, or the start was refused because of its role; the body was not typed (`send` / `ask`) |
 | 33 | TOOL POLICY DENIED | Refused by the tool usage policy; nothing was typed (`send` / `ask` / `respond` and relay creation: `TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`, see [Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). Sending again gives the same result. A `send` refused this way (with `--auto-yes` too) writes no `--register` instance, no `--role` setting and no `--contract` task either (the write itself is refused, Issue #4449), except that with `--reply-to`, if the target changes mid-send, the task (or the role setting or roster entry) may be written and then the relay refused (the task is marked `failed`; nothing typed; a known limitation, to be fixed in Issue #4466). A refused `auto-yes --enable` (Auto-Yes is not enabled; [`commandmate auto-yes`](#commandmate-auto-yes)) is also 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask`: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (409 `SEND_TARGET_CHANGED` with `sendOutcome: not_sent` only; `unknown` is 99). Read the roster again, then send it again ([When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) |
+| 35 | HEADLESS BUSY | `ask --headless`: another `ask --headless` holds the machine lock `agy-headless`; agy was not started. Ask again once it has ended ([Headless ask](#headless-ask---headless-issue-4698)) |
 | 50–57 | MEM | Refusals of `mem` (50 disabled / 51 version_conflict / 52 target not found / 53 ambiguous / 54 duplicate_key / 55 not_owner, state_forbids / 56 limit_exceeded), and a prompt from `mem check --suggest` (57); see the exit codes of [commandmate mem](#commandmate-mem). `send --note` refused by mem ends in 50–56 too |
 | 99 | UNEXPECTED_ERROR | Unexpected error / resource not found |
 | 124 | TIMEOUT | Wait timeout exceeded |
