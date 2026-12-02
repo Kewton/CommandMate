@@ -1,0 +1,16 @@
+{
+  "version": "0.61.0",
+  "date": "2026-12-03",
+  "highlight": {
+    "ja": "Antigravity に、端末のセッションを使わずに 1 回だけ頼めるようになりました。",
+    "en": "You can now ask Antigravity a single question without going through its terminal session."
+  },
+  "added": [
+    {
+      "ja": "CLI の ask に headless の指定を足し、Antigravity の公式の headless で 1 回頼んで答えを受け取れるようになりました。",
+      "en": "The CLI ask command can now use Antigravity's official headless mode to send one request and return its answer."
+    }
+  ],
+  "improved": [],
+  "fixed": []
+}
