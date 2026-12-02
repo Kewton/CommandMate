@@ -109,6 +109,7 @@ describe('codex P2-5: the JSON of a refusal before agy', () => {
 
 describe('codex P3-2: agy on the PATH as spawn finds it', () => {
   it('a relative PATH entry is looked up from the worktree (the child\'s cwd)', async () => {
+    fs.mkdirSync(path.join(env.worktree, 'rel-bin'));
     writeFakeAgy(path.join(env.worktree, 'rel-bin'), env.ctrl);
     vi.stubEnv('PATH', 'rel-bin');
     const result = await runAsk(headlessArgs('x'));

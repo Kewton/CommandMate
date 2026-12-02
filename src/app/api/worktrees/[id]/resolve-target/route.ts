@@ -22,6 +22,11 @@
  * there — and until now it reached nothing. The stage is last on purpose: every
  * request that resolved before this Issue resolves to the same answer, byte for
  * byte, because it never gets here.
+ *
+ * Issue #4698 (rca-4698-r2 §1-3 (c)): `?with=path` is an opt-in for `ask --headless`, which
+ * must read the worktree's directory without a read that writes state. With it, the answer
+ * adds `worktreeId` (the canonical id) and `worktreePath` (the row this route already read).
+ * Without it the answer is as before, byte for byte; nothing else is called either way.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -65,6 +70,10 @@ export interface ResolveTargetResponse {
   resolvedBy: SessionTargetResolvedBy;
   /** Null rather than absent so the field is always readable. */
   conflict: SessionTargetConflict | null;
+  /** Only with `?with=path` (Issue #4698): the canonical worktree id. */
+  worktreeId?: string;
+  /** Only with `?with=path` (Issue #4698): the worktree row's path. */
+  worktreePath?: string;
 }
 
 /**
@@ -201,7 +210,8 @@ export async function GET(
     const db = getDbInstance();
     // The roster lookup is scoped to this worktree, so a 404 here is what stops
     // an instance id from resolving against somebody else's worktree.
-    if (!getWorktreeById(db, id)) {
+    const worktree = getWorktreeById(db, id);
+    if (!worktree) {
       return NextResponse.json(
         { error: `Worktree '${id}' not found` },
         { status: 404 }
@@ -271,6 +281,10 @@ export async function GET(
       resolvedBy: target.resolvedBy,
       conflict: target.conflict ?? null,
     };
+    if (url.searchParams.get('with') === 'path') {
+      body.worktreeId = id;
+      body.worktreePath = worktree.path;
+    }
     return NextResponse.json(body, { status: 200 });
   } catch (error: unknown) {
     logger.error('error-resolving-session-target:', {

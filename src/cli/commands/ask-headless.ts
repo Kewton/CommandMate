@@ -4,40 +4,44 @@
  *
  * The one way an AI may hand agy a request: this CLI process starts `agy -p <request>`
  * itself, once, in the worktree, and prints the answer. No HTTP route starts it and
- * nothing is typed into a tmux session; the server is only read, through two reads that
- * observe no session (`resolve-target`, and the worktree list with `?includeStatus=0`:
- * `GET /api/worktrees/:id` probes every instance and may mark a pending prompt answered,
- * rca §2 #3). In order, stopping at the first refusal:
+ * nothing is typed into a tmux session. The server is read once, and only after the tool
+ * policy allowed the run: `GET /api/worktrees/:id/resolve-target?instance=…&with=path`
+ * (the roster, the worktree row; it observes no session and writes nothing — I11, the
+ * static guard `headless-read-no-write-4698`). In order, stopping at the first refusal:
  *
  *   1. the arguments (exit 2): a flag `--headless` does not combine with (`--agent`,
  *      `--async`, `--reply-to`, `--allow-relay-chain`), an empty message, one that
  *      starts with `-`, one over 10000 characters (never cut), `--timeout` over 3600;
- *   2. the target (exit 2): an antigravity instance ON THE ROSTER (or the primary
- *      `antigravity`) — an id the server only resolved by the worktree's default is
- *      refused (rca §2 #8) — whose worktree's path is a directory here;
- *   3. the tool policy's headless column (exit 33 `TOOL_POLICY_DENIED`): only from a
- *      terminal, a CommandMate session or an AI agent. The usage declaration is not read;
+ *   2. the tool policy's headless column (exit 33 `TOOL_POLICY_DENIED`): only from a
+ *      terminal, a CommandMate session or an AI agent. The usage declaration is not read,
+ *      and nothing is sent to the server (the JSON's `instanceId` is null: not resolved);
+ *   3. the target (exit 2), the one read: an antigravity instance ON THE ROSTER (or the
+ *      primary `antigravity`) — an id the server only resolved by the worktree's default is
+ *      refused (rca §2 #8) — whose worktree's path is a directory here. A server that does
+ *      not answer the path is older than this CLI (exit 2; nothing else is read);
  *   4. the seat (exit 35 `HEADLESS_BUSY`): the machine lock `agy-headless`, taken without
- *      waiting. It is held by agy's process group until that group is gone;
+ *      waiting. It is held by agy's process group (its sentry's) until that group is gone;
  *   5. the interval (exit 35 `HEADLESS_COOLDOWN`): from the state file only — 60 s after
  *      the last run's end; a start without an end counts as running until its limit;
  *   6. the run (`headless-run.ts`): exit 0 with agy's answer, 36 `HEADLESS_FAILED` (agy
  *      exited non-zero, could not be started, wrote too much, was killed, or the seat had
  *      to be kept: its group was not seen gone, the end not recorded, the release refused),
- *      124 on `--timeout`, 128+n `HEADLESS_INTERRUPTED` when this CLI got signal n.
+ *      124 on `--timeout` (also when it runs out before agy started, with `--json`'s JSON),
+ *      128+n `HEADLESS_INTERRUPTED` when this CLI got signal n.
  *
  * A refusal starts nothing, keeps no lock, leaves the state file and the notice's record
  * as they were, and changes nothing on the server (I11). The first stderr line is this
- * command's own: `Error [CODE]: …`, or — once agy was let run — the line naming its
- * process group and how to stop it. Every way out sets `process.exitCode` and returns:
- * the process ends once stdout is written (never cut by `process.exit`).
+ * command's own: `Error [CODE]: …`, or — once the line to the sentry was written — the
+ * line naming agy's process group and how to stop it. Every way out sets
+ * `process.exitCode` and returns: the process ends once stdout is written (never cut by
+ * `process.exit`), and nothing of the run keeps it alive.
  *
  * @module cli/commands/ask-headless
  */
 
 import { constants as osConstants } from 'node:os';
 import { ExitCode, HeadlessExitCode, ToolPolicyExitCode, WaitExitCode } from '../types';
-import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
+import { ApiClient, ApiError, isDeadlineExceeded, isValidWorktreeId } from '../utils/api-client';
 import { handleCommandError } from '../utils/command-helpers';
 import { INSTANCE_SELECTOR_ERROR, isInstanceSelector } from './instances';
 import { pendingAntigravityNotice } from '../utils/antigravity-notice';
@@ -53,15 +57,18 @@ import {
 import {
   AGY_HEADLESS_MAX_TIMEOUT_SECONDS,
   acquireAgyHeadlessLock,
+  agyHeadlessGenPath,
   agyHeadlessLockPath,
   agyHeadlessStatePath,
   headlessIntervalVerdict,
   headlessNow,
   headlessSeatPort,
   isDirectoryHere,
+  monotonicNow,
   readAgyHeadlessState,
   resolveOnPath,
   seatFreed,
+  type AgyHeadlessHolder,
   type AgyHeadlessSeat,
 } from '../../lib/antigravity/headless-lock';
 import {
@@ -206,7 +213,7 @@ function checkArguments(out: Output, worktreeId: string, message: string, option
   return true;
 }
 
-type Target = { worktreeId: string; instanceId: string | undefined; json?: boolean };
+type Target = { worktreeId: string; instanceId: string | null; json?: boolean };
 
 /** The refusal of the headless policy: exit 33. */
 function reportHeadlessDenial(out: Output, decision: Exclude<ToolPolicyDecision, { allowed: true }>, target: Target): void {
@@ -299,6 +306,21 @@ function intervalRefusal(now: number): { code: typeof HEADLESS_BUSY | typeof HEA
   }
 }
 
+/**
+ * The seat held by another run (35). The holder is recorded by number only: a number the
+ * probe answers alive may be another process that got the same pid / process group after
+ * the run ended (opus r2 P2-1, codex r2 P3-1), so a person is told where the holder is
+ * recorded and how to look, and that the number alone does not prove it.
+ */
+function busySentence(heldBy: string | null, holder: AgyHeadlessHolder | null): string {
+  const lock = agyHeadlessLockPath();
+  const group = holder?.pgid ?? holder?.pid ?? null;
+  return `Another headless agy run holds the seat on this machine${heldBy ? ` (${heldBy})` : ''}; it frees once that run's process group is gone. `
+    + `The holder is recorded in ${lock}/owner and ${agyHeadlessGenPath()}/g*/owner.*${group !== null ? `; its process group was ${group}: pgrep -l -g ${group}` : '; look with pgrep -l -g <its pgid>'}. `
+    + 'A process on that number may be another one that got the same number after the run ended: the same number alone does not show it is that run. '
+    + `If it does not clear, tell a person to look (an earlier run killed with SIGKILL leaves its record there).`;
+}
+
 /** Release a seat that never reached agy; a release that did not free it is said (the exit stays). */
 function releaseUnused(out: Output, seat: AgyHeadlessSeat): void {
   const result = seat.release();
@@ -333,8 +355,11 @@ async function runWithSeat(
     process.on('exit', onExit);
     added.push(['exit', onExit]);
     const pgid = run.pid;
+    // codex r2 P2-2: said only once the line to the sentry was written (onStarted)
     void run.onStarted.then(() => {
-      console.error(`agy started: pid ${pgid}, process group ${pgid}. To stop it and everything it started: kill -TERM -${pgid}`);
+      console.error(
+        `agy started: process group ${pgid} (its sentry, pid ${pgid}, holds the seat). To stop it and everything it started: kill -TERM -${pgid}; if anything is left: kill -KILL -${pgid}`,
+      );
     });
   }
   try {
@@ -357,11 +382,15 @@ function seatKeptLine(result: AgyHeadlessResult, pgid: number | undefined): stri
   if (result.seatKept === 'group') {
     const seen = result.group.state === 'unknown' ? `could not be observed (${result.group.code ?? 'unknown'})` : 'is still there';
     return `Error [${HEADLESS_FAILED}]: agy's process group ${group} ${seen} after SIGTERM and SIGKILL; the seat stays with it and the next run is refused until it is gone. `
-      + `A person can look with: ps -o pid,pgid,command -g ${group}`;
+      + `A person can look with: pgrep -l -g ${group}`;
   }
   if (result.seatKept === 'end-record') {
     return `Error [${HEADLESS_FAILED}]: the end of the run could not be recorded (${result.recordError ?? 'unknown error'}); the seat is kept. `
       + 'The next run recovers it, and counts this run as running until its limit.';
+  }
+  if (result.seatKept === 'release' && result.release === 'deferred') {
+    // opus r2 P3: the hand-off stopped half-way; the <lock> still names this CLI
+    return `Error [${HEADLESS_FAILED}]: the seat could not be released (deferred); the seat stays with this CLI's own record and is free once this CLI has exited (the next run recovers it).`;
   }
   if (result.seatKept === 'release') {
     return `Error [${HEADLESS_FAILED}]: the seat could not be released (${result.release ?? 'not released'}); it is kept with agy's process group ${group}.`;
@@ -411,7 +440,9 @@ function reportRun(
   if (run.interrupted) {
     code = signalExitCode(run.interrupted);
     jsonCode = HEADLESS_INTERRUPTED;
-    lines.push(`Error [${HEADLESS_INTERRUPTED}]: this CLI got ${run.interrupted}; agy's process group was stopped. Exit ${code} (128 + the signal's number).`);
+    // codex r2 P2-1: what is said of the group is what was seen of it
+    const group = result.group.state === 'gone' ? "agy's process group was stopped" : "agy's process group was signalled but not seen gone";
+    lines.push(`Error [${HEADLESS_INTERRUPTED}]: this CLI got ${run.interrupted}; ${group}. Exit ${code} (128 + the signal's number).`);
     if (kept) lines.push(kept);
   } else if (kept) {
     code = HeadlessExitCode.FAILED;
@@ -447,22 +478,33 @@ function reportRun(
   process.exitCode = code;
 }
 
-/** `GET /api/worktrees/:id/resolve-target` (reads the worktree row and the roster; observes no session). */
+/** `GET /api/worktrees/:id/resolve-target?…&with=path` (the roster and the worktree row; observes no session, writes nothing). */
 interface ResolveTargetAnswer {
   cliToolId?: string;
   instanceId?: string;
   resolvedBy?: string;
+  worktreeId?: string;
+  worktreePath?: string;
 }
 
+/** The line for a server that does not answer the path (older than this CLI). */
+export const HEADLESS_OLD_SERVER_ERROR =
+  'Error: --headless: the server did not answer the worktree\'s path (resolve-target with=path); it is older than this CLI. Update and restart the server. Nothing was started.';
+
 /**
- * The instance, read without observing any session: an antigravity instance on the
- * roster (or the primary `antigravity`). Null once it has answered (exit 2).
+ * The target, in the one read (I11-b): an antigravity instance on the roster (or the
+ * primary `antigravity`) and the worktree's path. Null once it has answered (exit 2).
  */
-async function resolveHeadlessInstance(reader: ApiClient, out: Output, worktreeId: string, selector: string): Promise<string | null> {
+async function resolveHeadlessTarget(
+  reader: ApiClient,
+  out: Output,
+  worktreeId: string,
+  selector: string,
+): Promise<{ instanceId: string; cwd: string } | null> {
   let answer: ResolveTargetAnswer;
   try {
     answer = await reader.get<ResolveTargetAnswer>(
-      `/api/worktrees/${encodeURIComponent(worktreeId)}/resolve-target?instance=${encodeURIComponent(selector)}`,
+      `/api/worktrees/${encodeURIComponent(worktreeId)}/resolve-target?instance=${encodeURIComponent(selector)}&with=path`,
     );
   } catch (error) {
     if (error instanceof ApiError && error.apiCode === AMBIGUOUS_INSTANCE_ALIAS_CODE) {
@@ -487,14 +529,11 @@ async function resolveHeadlessInstance(reader: ApiClient, out: Output, worktreeI
     );
     return null;
   }
-  return instanceId;
-}
-
-/** The worktree's path from the list without status (`?includeStatus=0`: no session is probed). */
-async function worktreePathOf(reader: ApiClient, worktreeId: string): Promise<string> {
-  const list = await reader.get<{ worktrees?: Array<{ id?: unknown; path?: unknown }> }>('/api/worktrees?includeStatus=0');
-  const row = (Array.isArray(list?.worktrees) ? list.worktrees : []).find((entry) => entry?.id === worktreeId);
-  return typeof row?.path === 'string' ? row.path : '';
+  if (typeof answer.worktreeId !== 'string' || typeof answer.worktreePath !== 'string') {
+    argumentError(out, HEADLESS_OLD_SERVER_ERROR);
+    return null;
+  }
+  return { instanceId, cwd: answer.worktreePath };
 }
 
 /**
@@ -505,37 +544,39 @@ export async function runHeadlessAsk(
   worktreeId: string,
   message: string,
   options: HeadlessAskOptions,
-  context: { startedAt: number; parseTimeout: (raw: string | undefined) => number },
+  context: { startedAt: number; startedAtMonotonic?: number; parseTimeout: (raw: string | undefined) => number },
 ): Promise<void> {
   const out: Output = { held: [] };
+  const startedAtMonotonic = context.startedAtMonotonic ?? monotonicNow();
+  let target: Target = { worktreeId, instanceId: null, json: options.json };
+  let timeoutSeconds = 0;
   try {
     if (!checkArguments(out, worktreeId, message, options)) return;
-    const timeoutSeconds = context.parseTimeout(options.timeout);
+    timeoutSeconds = context.parseTimeout(options.timeout);
     if (timeoutSeconds > AGY_HEADLESS_MAX_TIMEOUT_SECONDS) {
       argumentError(out, `Error: --headless: --timeout is at most ${AGY_HEADLESS_MAX_TIMEOUT_SECONDS} seconds. Nothing was started.`);
       return;
     }
-    const deadlineAt = context.startedAt + timeoutSeconds * 1000;
-    const client = new ApiClient({ token: options.token, onWarning: (line) => out.held.push(line) });
 
-    // 2. The target: two reads that observe no session, bounded by --timeout.
-    const reader = client.withDeadline(deadlineAt);
-    const instanceId = await resolveHeadlessInstance(reader, out, worktreeId, options.instance as string);
-    if (instanceId === null) return;
-    const target: Target = { worktreeId, instanceId, json: options.json };
-    const notice = pendingAntigravityNotice(HEADLESS_TOOL);
-    if (notice) out.held.push(...notice.lines);
-    const cwd = await worktreePathOf(reader, worktreeId);
-    if (!isDirectoryHere(cwd)) {
-      argumentError(out, `Error: --headless: the worktree's path (${cwd || 'none'}) is not a directory on this machine. Nothing was started.`);
-      return;
-    }
-
-    // 3. The headless column of the tool policy; the declaration is not read.
+    // 2. The headless column of the tool policy, before anything is sent; the declaration is not read.
     const origin = resolveSendOrigin().origin;
     const decision = decideHeadlessToolPolicy({ tool: HEADLESS_TOOL, operation: 'ask', origin });
     if (!decision.allowed) {
       reportHeadlessDenial(out, decision, target);
+      return;
+    }
+
+    // 3. The target: the one read, bounded by --timeout.
+    const deadlineAt = context.startedAt + timeoutSeconds * 1000;
+    const client = new ApiClient({ token: options.token, onWarning: (line) => out.held.push(line) });
+    const located = await resolveHeadlessTarget(client.withDeadline(deadlineAt), out, worktreeId, options.instance as string);
+    if (located === null) return;
+    const { instanceId, cwd } = located;
+    target = { worktreeId, instanceId, json: options.json };
+    const notice = pendingAntigravityNotice(HEADLESS_TOOL);
+    if (notice) out.held.push(...notice.lines);
+    if (!isDirectoryHere(cwd)) {
+      argumentError(out, `Error: --headless: the worktree's path (${cwd || 'none'}) is not a directory on this machine. Nothing was started.`);
       return;
     }
 
@@ -547,8 +588,7 @@ export async function runHeadlessAsk(
         HEADLESS_BUSY,
         lock.unknown
           ? `The seat of headless agy runs on this machine (${agyHeadlessLockPath()}) could not be read.`
-          : `Another headless agy run holds the seat on this machine${lock.heldBy ? ` (${lock.heldBy})` : ''}; it frees once that run's process group is gone. `
-            + `If it does not clear and no agy is running, a person should look at ${agyHeadlessLockPath()}.`,
+          : busySentence(lock.heldBy, lock.holder),
         target,
         { warnings: lock.warnings },
       );
@@ -569,7 +609,8 @@ export async function runHeadlessAsk(
       return;
     }
 
-    const remaining = deadlineAt - Date.now();
+    // S8: the time left is measured on the monotonic clock
+    const remaining = timeoutSeconds * 1000 - (monotonicNow() - startedAtMonotonic);
     if (remaining <= 0) {
       releaseUnused(out, lock);
       finish(out, WaitExitCode.TIMEOUT, [`Timeout: ${timeoutSeconds}s ran out before agy was started. Nothing was started.`], options.json
@@ -578,8 +619,8 @@ export async function runHeadlessAsk(
       return;
     }
 
-    // agy on the child's PATH, as the sentry's exec would find it; none: nothing is started or recorded.
-    const agyPath = resolveOnPath(AGY_COMMAND, buildAgyHeadlessEnv().PATH);
+    // agy on the child's PATH, as the spawn finds it (a relative entry from the worktree); none: nothing is started or recorded.
+    const agyPath = resolveOnPath(AGY_COMMAND, buildAgyHeadlessEnv().PATH, cwd);
     if (agyPath === null) {
       releaseUnused(out, lock);
       finish(out, HeadlessExitCode.FAILED, [`Error [${HEADLESS_FAILED}]: agy could not be started (not found on PATH); is agy on PATH? Nothing ran.`], options.json
@@ -593,6 +634,13 @@ export async function runHeadlessAsk(
     const run = await runWithSeat(lock, message, cwd, remaining, agyPath);
     reportRun(out, run, target, timeoutSeconds, lock.warnings);
   } catch (error) {
+    if (isDeadlineExceeded(error)) {
+      // codex r2 P2-5: the server did not answer before --timeout: 124, with the JSON
+      finish(out, WaitExitCode.TIMEOUT, [`Timeout: ${timeoutSeconds}s ran out before agy was started (the server did not answer in time). Nothing was started.`], options.json
+        ? { worktreeId, instanceId: target.instanceId, cliToolId: HEADLESS_TOOL, headless: true, started: false, code: 'TIMEOUT' }
+        : undefined);
+      return;
+    }
     flushHeld(out);
     handleCommandError(error);
   }

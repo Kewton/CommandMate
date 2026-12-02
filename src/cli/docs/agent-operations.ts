@@ -223,14 +223,20 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           typed into a session. The one way an AI may ask agy. The
                           instance: an antigravity instance on the roster, or
                           'antigravity' (else exit 2). Origin terminal / session /
-                          agent only (else 33). Not with --agent / --async / --reply-to /
-                          --allow-relay-chain (exit 2); a request starting with '-' or
-                          over 10000 chars, or --timeout over 3600, is exit 2; put the
-                          options first and the request after '--'. Once agy runs,
-                          stderr line 1 names its process group (kill -TERM -<pgid>).
+                          agent only (else 33, decided before any request to the
+                          server). Then one read: resolve-target with=path (a server
+                          that does not answer the path is too old: exit 2). Not with
+                          --agent / --async / --reply-to / --allow-relay-chain (exit 2);
+                          a request starting with '-' or over 10000 chars, or --timeout
+                          over 3600, is exit 2; put the options first and the request
+                          after '--'. Once agy was let run, stderr line 1 names its
+                          process group, led by a sentry that holds the seat
+                          (kill -TERM -<pgid>, then kill -KILL -<pgid>).
                           --json: worktreeId, instanceId, cliToolId, headless, output,
                           exitCode (+ code on 36 / 124 / 128+n); not started: started:
-                          false, code. Exit 0 with an empty stdout = agy printed nothing
+                          false, code (33: instanceId null, refusal instead of code;
+                          exit 2 prints no JSON). Exit 0 with an empty stdout = agy
+                          printed nothing
   There is no --auto-yes on purpose. Wait ('ask') when the reply is your next step;
   'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes are
   wait's (0 / 10 / 21 / 124) plus:
@@ -251,13 +257,20 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                         the last run ended under 60 s ago or has no recorded end
                         (HEADLESS_COOLDOWN). Do not retry in a loop: wait. A line ending
                         'tell a person' (a broken or future state file) does not clear
-                        by waiting: tell a person
+                        by waiting: tell a person. The holder is known by number only
+                        (pid / pgid, recorded in the lock's owner files): the same
+                        number alone does not show it is that run; look with
+                        pgrep -l -g <pgid> and tell a person if it does not clear
     36  HEADLESS_FAILED  --headless only: agy exited non-zero, could not be started (not
                         on PATH), wrote over 10 MB, was killed, or the seat was kept (its
                         process group not seen gone, the end not recorded, the release
                         refused; stderr names the group)
+    124 TIMEOUT          --headless: --timeout stopped agy, or ran out before agy was
+                        started (the server did not answer; nothing was started;
+                        --json: started false, code TIMEOUT)
     128+n HEADLESS_INTERRUPTED  --headless only: this CLI got signal n (HUP 129, INT 130,
-                        QUIT 131, TERM 143); agy's process group was stopped
+                        QUIT 131, TERM 143); agy's process group was stopped (or the
+                        line says it was not seen gone, and the seat is kept)
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
   The reply is read by the ask's own id (Issue #4344): printed only when the
   server ties it to this ask (attribution.state "matched"; claude and codex).

@@ -598,37 +598,44 @@ Do not ask again: the answer is the same until the server declares its usage.
 
 --headless (Issue #4698, antigravity only): \`ask <id> "<request>" --instance <agy>
 --headless\` starts \`agy -p "<request>"\` once from this CLI, in the worktree, and
-prints its answer. Nothing is typed into a session; the server is only read
-(resolve-target and the worktree list without status). The instance must be an
-antigravity instance on the roster, or 'antigravity' (else exit 2). Allowed from a
-terminal, a CommandMate session or an AI agent (else 33); the usage declaration is
-not read. One run at a time on this machine (per agy process group), at least 60 s
-apart. Not with --agent, --async, --reply-to or --allow-relay-chain (exit 2); a
-message starting with "-" or over 10000 characters is refused (exit 2); put the
-options first and the message after \`--\`. --timeout is at most 3600 (124 when it
-runs out). Once agy runs, stderr line 1 names its process group and how to stop it
-(kill -TERM -<pgid>). Every end stops agy's whole process group; the seat is freed
-only once the group is gone. --json: {worktreeId, instanceId, cliToolId, headless:
-true, output, exitCode} (plus "code" on 36 / 124 / 128+n); before agy ran:
-{..., started: false, code} (33 adds "refusal"). Besides 0 / 2 / 33 / 124:
+prints its answer. Nothing is typed into a session. Allowed from a terminal, a
+CommandMate session or an AI agent (else 33, decided before anything is sent to the
+server); the usage declaration is not read. Then the server is read once
+(resolve-target with=path: the roster and the worktree's path; a server that does not
+answer the path is older than this CLI, exit 2). The instance must be an antigravity
+instance on the roster, or 'antigravity' (else exit 2). One run at a time on this
+machine (per agy process group), at least 60 s apart. Not with --agent, --async,
+--reply-to or --allow-relay-chain (exit 2); a message starting with "-" or over 10000
+characters is refused (exit 2); put the options first and the message after \`--\`.
+--timeout is at most 3600 (124 when it runs out, before agy started too). Once agy
+was let run, stderr line 1 names its process group, led by a sentry that holds the
+seat (kill -TERM -<pgid>, then kill -KILL -<pgid>). Every end stops agy's whole
+process group; the seat is freed only once the group is gone. --json: {worktreeId,
+instanceId, cliToolId, headless: true, output, exitCode} (plus "code" on 36 / 124 /
+128+n); before agy ran: {..., started: false, code} (33: instanceId null and
+"refusal" instead of "code"); exit 2 prints no JSON. Besides 0 / 2 / 33 / 124:
   35   nothing was started: the seat is held by another run's process group
        (HEADLESS_BUSY), or the last run was under 60 s ago or has no recorded end
        (HEADLESS_COOLDOWN). Do not retry in a loop; wait. A line ending "tell a
-       person" (a broken state file, a time in the future) does not clear by waiting
+       person" (a broken state file, a time in the future) does not clear by waiting.
+       The holder is recorded by number: the same number alone does not show it is
+       that run (pids and groups are reused)
   36   HEADLESS_FAILED: agy exited non-zero, could not be started (not on PATH),
        wrote over 10 MB (stdout and stderr together), was killed, or the seat was
        kept (its process group was not seen gone, the run's end not recorded, the
        release refused)
   128+n  HEADLESS_INTERRUPTED: this CLI got signal n (HUP 129, INT 130, QUIT 131,
-       TERM 143); agy's process group was stopped
+       TERM 143); agy's process group was stopped (or said not seen gone)
 `)
     .action(async (worktreeId: string, message: string, options: AskOptions) => {
       // Issue #3983: `--timeout` counts from here, the resolution and the send
       // included.
       const commandStartedAt = Date.now();
+      // Issue #4698 (S8): the headless run measures what is left on the monotonic clock.
+      const commandStartedAtMonotonic = performance.now();
       // Issue #4698: the headless branch has its own steps (no send, no relay, no wait).
       if (options.headless) {
-        await runHeadlessAsk(worktreeId, message, options, { startedAt: commandStartedAt, parseTimeout });
+        await runHeadlessAsk(worktreeId, message, options, { startedAt: commandStartedAt, startedAtMonotonic: commandStartedAtMonotonic, parseTimeout });
         return;
       }
       // Issue #4437: the target a refusal's --json names, once it is resolved.

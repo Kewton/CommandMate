@@ -1176,21 +1176,27 @@ commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> -
 AI（CommandMate のセッション・エージェント）から antigravity へ頼めるのは、この 1 経路だけです（tmux の `send`・`ask` は柵が exit 33 で断り、その断りの stderr がこの経路を案内します）。
 `commandmate ask <worktree-id> "<依頼>" --instance <antigravity の instance> --headless` は、CLI のプロセスが自分で `agy -p "<依頼>"` を worktree で 1 回だけ起こし、返答を標準出力に出します。セッションには何も打たず、サーバーは読むだけです。
 
+確かめる順は、引数（exit 2）→ 起点の柵（exit 33）→ 宛先の読み（exit 2）→ 席（exit 35）→ 間隔（exit 35）→ 起動です。柵はサーバーへ何も送る前に決まるので、33 のときサーバーへの要求は 0 本です。
+
 使える条件（どれかが外れると何も起こしません）:
 
-- 宛先が **roster 上の antigravity の instance**（その alias でもよい）か、tool 名の `antigravity` であること。roster に無い ID（worktree の既定ツールで解かれたもの）・ほかの tool は exit 2。worktree のパスがこのマシンのディレクトリであること（exit 2）。宛先と cwd は、セッションを観測しない読み（`resolve-target` と `?includeStatus=0` の一覧）で得ます
+- 宛先が **roster 上の antigravity の instance**（その alias でもよい）か、tool 名の `antigravity` であること。roster に無い ID（worktree の既定ツールで解かれたもの）・ほかの tool は exit 2。worktree のパスがこのマシンのディレクトリであること（exit 2）。宛先と cwd は、セッションを観測せず何も書かない 1 本の読み `GET /api/worktrees/:id/resolve-target?instance=…&with=path` で得ます（`with=path` のときだけ答えに `worktreeId`・`worktreePath` が付く）。パスを答えないサーバーは CLI より古いので、exit 2（サーバーを更新して再起動。一覧など別の読みには落ちません）
 - 起点が **terminal・session・agent** のどれかであること（それ以外は exit 33 `TOOL_POLICY_DENIED`）。起点は CLI が自分の環境から読むもので、申告 `CM_ANTIGRAVITY_USAGE` は**読みません**
 - `--agent`・`--async`・`--reply-to`・`--allow-relay-chain` を付けないこと。本文が空・`-` で始まる・10000 字を超えるものは切らずに断ります。`--timeout` は 3600 秒まで。どれも exit 2。ask の旗と同じ綴りの本文は旗として読まれるので、旗を先に書き、本文は `--` の後に置きます（`ask <id> --instance agy --headless -- "<依頼>"`）
 - このマシンで**同時に 1 本**だけ。席（マシンのロック `agy-headless`）は起こした agy の**プロセスグループ**が持ち、その群れが消えた（`kill(-pgid, 0)` が ESRCH）ときにだけ空きます（埋まっていれば exit 35 `HEADLESS_BUSY`）。前の実行の終わりから **60 秒**あけること。終わりの記録が無い開始は、その上限（開始＋3600 秒＋猶予）まで実行中とみなします（exit 35 `HEADLESS_COOLDOWN`）。ループで打ち直さないでください
 
-agy を起こした直後、stderr の 1 行目に `agy started: pid N, process group N. To stop it and everything it started: kill -TERM -N` を出します。どの終わり方（正常・0 以外・`--timeout`・出力超過・CLI への信号）でも、agy の群れ全体に SIGTERM、猶予 3 秒の後に SIGKILL を送り、群れが消えたのを見てから終わりを記録して席を放します。`--timeout` を過ぎたら、その後 agy が 0 で終わっても exit 124 です。
+agy は番人（`/bin/sh`）の子として起きます。番人は新しいプロセスグループの長で、`exec` せず群れに残り、TERM・INT・HUP を無視し、CLI が書く 1 行を待ってから agy（信号の扱いは既定に戻す）を起こし、agy の終了コードを CLI へ返し、その後は CLI の SIGKILL まで残ります。CLI は番人がまだ回収されていない（番号 P が番人のもの）間だけ `kill(-P, …)` を送り、番人が先に消えたら番号には何も送らず観測だけします。
+
+番人への 1 行を書けた後に、stderr の 1 行目に `agy started: process group P (its sentry, pid P, holds the seat). To stop it and everything it started: kill -TERM -P; if anything is left: kill -KILL -P` を出します（書けなかったら agy は起きておらず、この行は出ません）。どの終わり方（正常・0 以外・`--timeout`・出力超過・CLI への信号）でも、群れ全体に SIGTERM、猶予 3 秒（`pgrep -g` で番人だけになったらそこで打ち切る）の後に SIGKILL を送り、群れが消えたのを見てから終わりを記録して席を放します。待ち時間は単調時計で測ります。`--timeout` を過ぎたら、その後 agy が 0 で終わっても exit 124 です。
 
 `--json` の形:
 
 - 成功: `{worktreeId, instanceId, cliToolId, headless: true, output, exitCode}`
 - agy が動いた後の失敗（36・124・128+n）: 上に `code`（`HEADLESS_FAILED`・`TIMEOUT`・`HEADLESS_INTERRUPTED`）を足したもの
 - agy を起こす前の断り（35・36・124）: `{worktreeId, instanceId, cliToolId, headless: true, started: false, code}`
-- 33: `{…, headless: true, started: false, refusal: {code, reason, operation, origin, message, links}}`
+- `--timeout` が agy を起こす前（サーバーが答えない間など）に尽きた 124: `{worktreeId, instanceId: null, cliToolId, headless: true, started: false, code: "TIMEOUT"}`（宛先を読む前なら `instanceId` は null）
+- 33: `{worktreeId, instanceId: null, cliToolId, headless: true, started: false, refusal: {code, reason, operation, origin, message, links}}`。宛先を読む前に断るので `instanceId` は常に null で、`code` ではなく `refusal` です（通常の ask の 33 の形とは別）
+- 2: JSON は出しません（stderr だけ）
 
 終了コード:
 
@@ -1199,13 +1205,16 @@ agy を起こした直後、stderr の 1 行目に `agy started: pid N, process 
 - `33`: **TOOL POLICY DENIED**: headless の柵が起点を断った。何も起こしていない
 - `35`: **HEADLESS_BUSY / HEADLESS_COOLDOWN**: 席がほかの実行の群れに持たれている、または前の実行から 60 秒経っていない（終わりの記録が無い）。何も起こしていない。待ってから 1 回だけ打つ。行末が「tell a person」のもの（state ファイルが読めない・壊れている・古い版の形・60 秒を超えて未来の時刻）は待っても消えません。人が確かめ、案内の `rm <ファイル>` で消します
 - `36`: **HEADLESS_FAILED**: agy が 0 以外で終わった（stderr に終了コードと末尾）、起こせなかった（PATH に `agy` が無い）、出力が多すぎた（stdout と stderr の合算 10 MB）、外から殺された、または席を保った（群れが消えたのを見られなかった・終わりを記録できなかった・放せなかった。stderr にプロセスグループを出します）
-- `124`: `--timeout` で agy を止めた
-- `128+n`: **HEADLESS_INTERRUPTED**: CLI が信号 n を受けた（HUP 129・INT 130・QUIT 131・TERM 143）。agy の群れを止めてから終わる
+- `124`: `--timeout` で agy を止めた。agy を起こす前に尽きたとき（サーバーが期限までに答えない）も 124 で、何も起こしていない
+- `128+n`: **HEADLESS_INTERRUPTED**: CLI が信号 n を受けた（HUP 129・INT 130・QUIT 131・TERM 143）。agy の群れを止めてから終わる。群れが消えたのを見られなかったときは、そう書き、席を保った行（36 と同じ文）が続く
 
 既知の限界:
 
 - 同時 1 本は **agy のプロセスグループの単位**です。孫が `setsid`・`setpgid` で群れを抜けると、席の外で動き続けます
-- CLI が SIGKILL されると agy は走り続けます（席は群れが持つので、次の実行は群れが消えるまで exit 35）。止めるには 1 行目の `kill -TERM -<pgid>`
+- CLI が SIGKILL されると agy は走り続けます（席は群れが持つので、次の実行は群れが消えるまで exit 35）。止めるには 1 行目の `kill -TERM -<pgid>`、残れば `kill -KILL -<pgid>`。席の持ち主は `<ロックの root>/agy-headless.lock/owner` と `agy-headless.gen/g*/owner.*` に pid・pgid で記録されています。見るには `pgrep -l -g <pgid>`
+- 席の持ち主は**番号**（pid・プロセスグループ）でしか分かりません。前の実行が終わった後で別のプロセスが同じ番号を得ていると、席は持たれたまま（exit 35）に見えます。35 の行は記録の場所と `pgrep -l -g` を示し、同じ番号だけではその実行だとは言えないことを書きます。消えなければ人が確かめます
+- agy の終了コードは番人のシェルの `$?` で受けます。128 を超える値は信号（128+n）と読みます（agy が自分で 129 以上で終わった場合と区別できません）
+- state ファイルは名前が無い（`lstat` が ENOENT）ときだけ「記録なし」です。リンク・ディレクトリ・FIFO などの通常ファイルでないものは信用できない（人の処置の 35）
 - 壁時計が前へずれると間隔が縮みます（席には影響しません）。後ろへ 60 秒を超えてずれると、人の処置の 35 になります
 - PR-1 の時点では使用通知の文は旧い立場のままです（PR-3 で直します）
 

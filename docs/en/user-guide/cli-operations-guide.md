@@ -979,21 +979,27 @@ Do **not** answer another session's confirmation dialog with `respond` on its be
 This is the one way an AI (a CommandMate session or an agent) may ask antigravity (the guard refuses a tmux `send` / `ask` with exit 33, and that refusal's stderr points here).
 `commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --headless` has the CLI process itself start `agy -p "<request>"` once in the worktree and print its answer on stdout. Nothing is typed into a session; the server is only read.
 
+The checks run in this order: the arguments (exit 2) → the origin guard (exit 33) → the target read (exit 2) → the seat (exit 35) → the interval (exit 35) → the start. The guard is decided before anything is sent to the server, so a 33 sends no request at all.
+
 When it may run (if any of these fails, nothing is started):
 
-- The target is an **antigravity instance on the roster** (or its alias), or the tool name `antigravity`. An id not on the roster (one the server only resolved by the worktree's default tool) and any other tool are exit 2, and so is a worktree path that is not a directory on this machine. The target and the cwd come from reads that observe no session (`resolve-target` and the list with `?includeStatus=0`)
+- The target is an **antigravity instance on the roster** (or its alias), or the tool name `antigravity`. An id not on the roster (one the server only resolved by the worktree's default tool) and any other tool are exit 2, and so is a worktree path that is not a directory on this machine. The target and the cwd come from one read that observes no session and writes nothing: `GET /api/worktrees/:id/resolve-target?instance=…&with=path` (only with `with=path` does the answer add `worktreeId` and `worktreePath`). A server that does not answer the path is older than the CLI: exit 2 (update and restart the server; the CLI never falls back to another read such as the list)
 - The origin is **terminal, session or agent** (anything else is exit 33 `TOOL_POLICY_DENIED`). The origin is what the CLI reads from its own environment; the usage declaration `CM_ANTIGRAVITY_USAGE` is **not** read
 - Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain`. An empty message, one starting with `-`, or one over 10000 characters is refused, never cut; `--timeout` is at most 3600 s. All exit 2. A message spelled like one of ask's flags is read as that flag: put the options first and the message after `--` (`ask <id> --instance agy --headless -- "<request>"`)
 - **One run at a time** on this machine. The seat (the machine lock `agy-headless`) is held by the **process group** of the agy it started, and frees only once that group is gone (`kill(-pgid, 0)` answers ESRCH); while it is held: exit 35 `HEADLESS_BUSY`. **60 s** after the previous run's end; a start with no recorded end counts as running until its limit (start + 3600 s + grace): exit 35 `HEADLESS_COOLDOWN`. Do not retry in a loop
 
-Right after agy is started, stderr line 1 is `agy started: pid N, process group N. To stop it and everything it started: kill -TERM -N`. Every way a run ends (normally, non-zero, `--timeout`, too much output, a signal to the CLI) sends SIGTERM to agy's whole process group, SIGKILL after a 3 s grace, and records the end and frees the seat only once the group is seen gone. Past `--timeout` it is exit 124 even when agy then exits 0.
+agy starts as the child of a sentry (`/bin/sh`). The sentry leads a new process group and does not `exec`: it stays in the group, ignores TERM, INT and HUP, waits for the one line the CLI writes, starts agy (with the signals' default restored), hands agy's exit code back to the CLI, and then stays until the CLI's SIGKILL. The CLI sends `kill(-P, …)` only while the sentry has not been reaped (the number P is still the sentry's); once the sentry is gone first, nothing is sent to the number, it is only observed.
+
+Once the line to the sentry was written, stderr line 1 is `agy started: process group P (its sentry, pid P, holds the seat). To stop it and everything it started: kill -TERM -P; if anything is left: kill -KILL -P` (if it could not be written, agy was not started and there is no such line). Every way a run ends (normally, non-zero, `--timeout`, too much output, a signal to the CLI) sends SIGTERM to the whole group, SIGKILL after a 3 s grace (cut short once `pgrep -g` lists the sentry alone), and records the end and frees the seat only once the group is seen gone. The waits are measured on the monotonic clock. Past `--timeout` it is exit 124 even when agy then exits 0.
 
 `--json` shapes:
 
 - Success: `{worktreeId, instanceId, cliToolId, headless: true, output, exitCode}`
 - A failure after agy ran (36, 124, 128+n): the same plus `code` (`HEADLESS_FAILED`, `TIMEOUT`, `HEADLESS_INTERRUPTED`)
 - A refusal before agy ran (35, 36, 124): `{worktreeId, instanceId, cliToolId, headless: true, started: false, code}`
-- 33: `{…, headless: true, started: false, refusal: {code, reason, operation, origin, message, links}}`
+- 124 when `--timeout` ran out before agy started (e.g. the server did not answer): `{worktreeId, instanceId: null, cliToolId, headless: true, started: false, code: "TIMEOUT"}` (`instanceId` is null before the target was read)
+- 33: `{worktreeId, instanceId: null, cliToolId, headless: true, started: false, refusal: {code, reason, operation, origin, message, links}}`. Refused before the target is read, so `instanceId` is always null, and it has `refusal`, not `code` (not the shape of a normal ask's 33)
+- 2: no JSON (stderr only)
 
 Exit codes:
 
@@ -1002,13 +1008,16 @@ Exit codes:
 - `33`: **TOOL POLICY DENIED**: the headless guard refused the origin. Nothing was started
 - `35`: **HEADLESS_BUSY / HEADLESS_COOLDOWN**: the seat is held by another run's process group, or the previous run was under 60 s ago (or has no recorded end). Nothing was started; wait, then ask once. A line ending "tell a person" (a state file that cannot be read, is broken, has an earlier version's shape, or a time over 60 s in the future) does not clear by waiting: a person checks and removes the file with the `rm <file>` it names
 - `36`: **HEADLESS_FAILED**: agy exited non-zero (its code and tail on stderr), could not be started (`agy` not on PATH), wrote too much (10 MB of stdout and stderr together), was killed from outside, or the seat was kept (its process group was not seen gone, the end could not be recorded, or the release was refused; stderr names the process group)
-- `124`: `--timeout` stopped agy
-- `128+n`: **HEADLESS_INTERRUPTED**: the CLI got signal n (HUP 129, INT 130, QUIT 131, TERM 143); agy's process group is stopped first
+- `124`: `--timeout` stopped agy. Also 124 when it ran out before agy was started (the server did not answer in time); then nothing was started
+- `128+n`: **HEADLESS_INTERRUPTED**: the CLI got signal n (HUP 129, INT 130, QUIT 131, TERM 143); agy's process group is stopped first. When the group could not be seen gone it says so, followed by the kept-seat line (the same as 36)
 
 Known limits:
 
 - One run at a time is **per agy process group**: a grandchild that leaves it with `setsid` / `setpgid` runs on outside the seat
-- When the CLI is SIGKILLed, agy runs on (the seat stays with its group, so the next run is exit 35 until the group is gone). Stop it with line 1's `kill -TERM -<pgid>`
+- When the CLI is SIGKILLed, agy runs on (the seat stays with its group, so the next run is exit 35 until the group is gone). Stop it with line 1's `kill -TERM -<pgid>`, then `kill -KILL -<pgid>` if anything is left. The seat's holder is recorded by pid and pgid in `<lock root>/agy-headless.lock/owner` and `agy-headless.gen/g*/owner.*`; look with `pgrep -l -g <pgid>`
+- The seat's holder is known by **number** only (pid, process group). If another process got the same number after the earlier run ended, the seat looks held (exit 35). The 35 line names where the holder is recorded and `pgrep -l -g`, and says the same number alone does not show it is that run; if it does not clear, a person checks
+- agy's exit code comes back as the sentry shell's `$?`: a value over 128 is read as a signal (128+n), which cannot be told apart from agy exiting 129 or more by itself
+- The state file is "no record" only when its name is absent (`lstat` ENOENT). A link, a directory, a FIFO or anything else that is not a regular file cannot be trusted (the 35 a person clears)
 - A wall clock that jumps forward shortens the interval (the seat is not affected); one that jumps back more than 60 s gives the 35 a person has to clear
 - As of PR-1 the usage notice still says the earlier stance (PR-3 fixes it)
 

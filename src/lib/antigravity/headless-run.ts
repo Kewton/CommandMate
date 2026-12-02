@@ -8,27 +8,39 @@
  *
  * ## The sentry, and "write before it moves" (S4)
  *
- * The child is a sentry, `/bin/sh -c 'read _ && exec "$0" "$@" </dev/null' <agy> -p <message>`,
+ * The child is a sentry, `/bin/sh -c` {@link AGY_HEADLESS_SENTRY_SCRIPT} `<agy> -p <message>`,
  * started detached: it leads a new process group (pgid = its pid) and waits on `read`
  * before agy has run a single instruction. The message reaches agy through `"$@"`, never
  * as shell text. Only once the seat is handed to that group (`handOff`) and the start is
- * recorded does the CLI write the one line `read` waits for; `exec` then makes agy the
- * same pid and the leader of the same group (agy itself is not changed, its stdin is
- * `/dev/null`). Either failing: no line is written, the group is stopped, agy ran 0 times.
- * A CLI killed before the line closes the pipe: `read` fails and agy never starts.
+ * recorded does the CLI write the one line `read` waits for. Either failing: no line is
+ * written, the group is stopped, agy ran 0 times. A CLI killed before the line closes the
+ * pipe: `read` fails and agy never starts.
+ *
+ * ## The sentry holds the number (S7, rca-4698-r2 §2-3)
+ *
+ * The sentry does not `exec`: it stays the group's leader and starts agy as its child, in a
+ * subshell that first restores the default handling of TERM / INT / HUP (the sentry itself
+ * ignores them; agy is not changed and does not ignore them). agy's exit status comes back
+ * on fd 3; the sentry then waits on its stdin, which the CLI keeps open, so it ends only by
+ * the CLI's SIGKILL to the group (or its stdin's EOF: the CLI is gone). While the sentry's
+ * `'exit'` has not come, Node has not reaped it, so the number P is its pid and `-P` its
+ * group: {@link sendToOwnGroup} — the only sender of the group's signals — sends only then.
+ * After the KILL nothing is ever sent to the number again, only observed (S2・S3).
  *
  * ## One way to stop (S5)
  *
- * However a run ends — agy exits (0 or not), its stdio closes, it writes more than
+ * However a run ends — agy exits (0 or not), it writes more than
  * {@link AGY_HEADLESS_MAX_COMBINED_OUTPUT}, `--timeout`, a signal to the CLI — it goes
- * through {@link drainGroup}: SIGTERM to the group, the grace, SIGKILL to the group,
- * then wait for `kill(-pgid, 0)` to answer ESRCH (the core's observer: EPERM and any
- * other failure are "unknown", never "gone"). The end of a run is the child's `'exit'`;
- * `'close'` only ends the collection of its output. The seat is released only after the
- * group was seen gone and the end recorded; otherwise it stays with the group (S1・S3).
- * Inside `process.on('exit')` nothing can be awaited: {@link drainGroupNow} sends SIGTERM
- * and SIGKILL to the group and returns — the seat stays with the group, and the next take
- * recovers it once the group is gone.
+ * through {@link drainGroup}: SIGTERM to the group (the sentry ignores it), the grace,
+ * SIGKILL to the group (the sentry included), then wait for `kill(-pgid, 0)` to answer
+ * ESRCH (the core's observer: EPERM and any other failure are "unknown", never "gone").
+ * The waits are on the monotonic clock (S8). The end of agy is its status on fd 3 (or the
+ * sentry's `'exit'`); `'close'` only ends the collection of the output. The seat is released
+ * only after the group was seen gone and the end recorded; otherwise it stays with the
+ * group (S1・S3). Inside `process.on('exit')` nothing can be awaited: {@link drainGroupNow}
+ * sends SIGTERM and SIGKILL through {@link sendToOwnGroup} and returns — the seat stays with
+ * the group, and the next take recovers it once the group is gone. Once the run is over the
+ * sentry's handle and pipes no longer keep the CLI alive (codex r2 P2-1).
  *
  * ## The child's environment (§11-6)
  *
@@ -45,12 +57,14 @@
  * @module lib/antigravity/headless-run
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { constants as osConstants } from 'node:os';
+import type { Readable, Writable } from 'node:stream';
 import * as core from '../verification/machine-lock-sync-core.generated';
 import { sanitizeEnvForChildProcess } from '../security/env-sanitizer';
 import { stripAnsi } from '../detection/ansi';
 import { RUN_ORIGIN_ENV } from '../tool-policy/policy';
-import { agyHeadlessSeams, seatFreed, type AgyHeadlessReleaseResult, type AgyHeadlessSeatPort } from './headless-lock';
+import { agyHeadlessSeams, monotonicNow, seatFreed, type AgyHeadlessReleaseResult, type AgyHeadlessSeatPort } from './headless-lock';
 
 /** agy's executable, looked up on the child's PATH. */
 export const AGY_COMMAND = 'agy';
@@ -76,8 +90,14 @@ export const AGY_HEADLESS_STDERR_TAIL_LINES = 20;
 /** The sentry's shell, by absolute path (never the PATH's `sh`). */
 export const AGY_HEADLESS_SENTRY_SHELL = '/bin/sh';
 
-/** The sentry: wait for one line, then become agy (`$0` agy, `$@` its argv). */
-export const AGY_HEADLESS_SENTRY_SCRIPT = 'read _ && exec "$0" "$@" </dev/null';
+/**
+ * The sentry (S7): ignore TERM / INT / HUP; keep its own stderr off agy's (fd 4 is agy's);
+ * wait for one line (EOF: end, agy never ran); run agy (`$0`, argv `$@`) as a child with the
+ * signals' default restored, stdin `/dev/null`, without fd 3 / 4; write agy's status to fd 3;
+ * then wait on stdin until the CLI's SIGKILL (or EOF).
+ */
+export const AGY_HEADLESS_SENTRY_SCRIPT =
+  'trap "" TERM INT HUP; exec 4>&2 2>/dev/null; read _ || exit 0; ( trap - TERM INT HUP; exec "$0" "$@" </dev/null 2>&4 3>&- 4>&- ); echo "$?" >&3; exec 3>&-; read _; exit 0';
 
 /**
  * The variables naming the session that asked: dropped from the child, which is not
@@ -126,6 +146,8 @@ export interface AgyHeadlessDeps {
   kill: (target: number, signal: NodeJS.Signals) => void;
   /** `kill(-pgid, 0)`, three-valued. */
   observeGroup: (pgid: number) => GroupObservation;
+  /** The pids in the group (`pgrep -g`), or null when that could not be read. Only shortens the grace. */
+  listGroup?: (pgid: number) => number[] | null;
   startSteps: readonly AgyHeadlessStartStep[];
   endSteps: readonly AgyHeadlessEndStep[];
 }
@@ -140,6 +162,7 @@ export function defaultAgyHeadlessDeps(): AgyHeadlessDeps {
       process.kill(target, signal);
     },
     observeGroup: (pgid) => observer.group('drain-group', pgid),
+    listGroup: listGroupMembers,
     startSteps: AGY_HEADLESS_START_STEPS,
     endSteps: AGY_HEADLESS_END_STEPS,
   };
@@ -147,48 +170,84 @@ export function defaultAgyHeadlessDeps(): AgyHeadlessDeps {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-function sendToGroup(deps: AgyHeadlessDeps, pgid: number, signal: NodeJS.Signals): void {
+/** `pgrep -g <pgid>`: the members' pids ([] when none), or null when pgrep could not answer. */
+export function listGroupMembers(pgid: number): number[] | null {
+  const answer = spawnSync('/usr/bin/pgrep', ['-g', String(pgid)], { encoding: 'utf8', timeout: 2_000 });
+  if (answer.error || answer.status === null) return null;
+  if (answer.status === 1) return [];
+  if (answer.status !== 0) return null;
+  return answer.stdout.split('\n').map((line) => Number(line.trim())).filter((pid) => Number.isInteger(pid) && pid > 0);
+}
+
+/** The sentry as the stop reads it: its pid, and whether its `'exit'` came (a ChildProcess is one). */
+export interface AgyHeadlessSentry {
+  pid: number;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | string | null;
+}
+
+/**
+ * The only sender of the group's signals (S7): `kill(-P, signal)` only while the sentry's
+ * `'exit'` has not come (its `exitCode` and `signalCode` both null — Node has not reaped
+ * it, so P is still its pid and `-P` its group). Answers whether it sent.
+ */
+export function sendToOwnGroup(sentry: AgyHeadlessSentry, signal: NodeJS.Signals, deps: Pick<AgyHeadlessDeps, 'kill'>): boolean {
+  if (sentry.exitCode !== null || sentry.signalCode !== null) return false;
   try {
-    deps.kill(-pgid, signal);
+    deps.kill(-sentry.pid, signal);
   } catch {
     // ESRCH: gone already; EPERM and the rest: the observation says so
   }
+  return true;
 }
 
-/** Poll the group until it is gone or `ms` ran out; the last observation. */
-async function waitGroupGone(pgid: number, ms: number, deps: AgyHeadlessDeps): Promise<GroupObservation> {
-  const until = Date.now() + ms;
+/**
+ * Poll the group until it is gone or `ms` ran out on the monotonic clock (S8); the last
+ * observation. `sentryAlone`: the grace may end early once `pgrep` lists the sentry and
+ * nothing else (nothing of agy is left to stop gently; the sentry, blocked on its stdin,
+ * starts nothing more).
+ */
+async function waitGroupGone(pgid: number, ms: number, deps: AgyHeadlessDeps, sentryAlone = false): Promise<GroupObservation> {
+  const until = monotonicNow() + ms;
   for (;;) {
     const seen = deps.observeGroup(pgid);
-    if (seen.state === 'gone' || Date.now() >= until) return seen;
+    if (seen.state === 'gone' || monotonicNow() >= until) return seen;
+    if (sentryAlone && deps.listGroup) {
+      const members = deps.listGroup(pgid);
+      if (members !== null && members.length === 1 && members[0] === pgid) return seen;
+    }
     await sleep(agyHeadlessSeams.timing.pollMs);
   }
 }
 
 /**
- * The one way a run is stopped (S5): SIGTERM to the group, wait up to the grace for it
- * to be gone, SIGKILL to the group, wait up to the settle. Answers the last observation:
- * `gone` only on ESRCH. The child's own `'exit'` is reaped by node meanwhile (a leader
- * that is not reaped is still a member).
+ * The one way a run is stopped (S5・S7): SIGTERM to the group (the sentry ignores it), wait
+ * up to the grace for the group to be gone (or for `pgrep` to list the sentry alone), SIGKILL to the group (only while the sentry is
+ * held), then wait up to the settle. Answers the last observation: `gone` only on ESRCH.
+ * The sentry's own `'exit'` is reaped by node meanwhile (a leader not reaped is still a member).
  */
-export async function drainGroup(pgid: number, deps: AgyHeadlessDeps = defaultAgyHeadlessDeps()): Promise<GroupObservation> {
+export async function drainGroup(sentry: AgyHeadlessSentry, deps: AgyHeadlessDeps = defaultAgyHeadlessDeps()): Promise<GroupObservation> {
   const { graceMs, settleMs } = agyHeadlessSeams.timing;
-  sendToGroup(deps, pgid, 'SIGTERM');
-  const first = await waitGroupGone(pgid, graceMs, deps);
+  sendToOwnGroup(sentry, 'SIGTERM', deps);
+  const first = await waitGroupGone(sentry.pid, graceMs, deps, true);
   if (first.state === 'gone') return first;
-  sendToGroup(deps, pgid, 'SIGKILL');
-  return waitGroupGone(pgid, settleMs, deps);
+  sendToOwnGroup(sentry, 'SIGKILL', deps);
+  return waitGroupGone(sentry.pid, settleMs, deps);
 }
 
-/** Inside `process.on('exit')`: SIGTERM and SIGKILL to the group, nothing awaited, nothing released. */
-export function drainGroupNow(pgid: number, deps: Pick<AgyHeadlessDeps, 'kill'> = defaultAgyHeadlessDeps()): void {
-  for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-    try {
-      deps.kill(-pgid, signal);
-    } catch {
-      // gone already
-    }
+/** Inside `process.on('exit')`: SIGTERM and SIGKILL through {@link sendToOwnGroup}; nothing awaited, nothing released. */
+export function drainGroupNow(sentry: AgyHeadlessSentry, deps: Pick<AgyHeadlessDeps, 'kill'> = defaultAgyHeadlessDeps()): void {
+  for (const signal of ['SIGTERM', 'SIGKILL'] as const) sendToOwnGroup(sentry, signal, deps);
+}
+
+/** agy's end as the sentry wrote it on fd 3: a code, or the signal of a status over 128. */
+function agyEndOf(status: number | null): { code: number | null; signal: NodeJS.Signals | null } {
+  if (status === null) return { code: null, signal: null };
+  if (status > 128) {
+    const name = Object.entries(osConstants.signals).find(([, number]) => number === status - 128)?.[0];
+    if (name) return { code: null, signal: name as NodeJS.Signals };
   }
+  return { code: status, signal: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +307,7 @@ export interface AgyHeadlessResult {
 
 /** A run in progress. */
 export interface AgyHeadlessRun {
-  /** The sentry's pid (= agy's, = the group's id), or undefined when it could not be started. */
+  /** The sentry's pid (= the group's id; agy is its child), or undefined when it could not be started. */
   pid: number | undefined;
   /** Stop the run because the CLI was signalled (the stop is {@link drainGroup}). */
   stop: (signal: NodeJS.Signals) => void;
@@ -286,7 +345,8 @@ export function startAgyHeadless(
       cwd: options.cwd,
       env: buildAgyHeadlessEnv(),
       detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      // 0: the line (kept open until the KILL), 1 / 2: agy's output, 3: agy's exit status
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
     });
   } catch (error) {
     spawnError = error instanceof Error ? error.message : String(error);
@@ -325,7 +385,6 @@ export function startAgyHeadless(
       };
     }
     const proc = child;
-    const pgid = pid;
     proc.on('error', () => {});
     let exit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
     const exited = new Promise<void>((resolve) => {
@@ -350,11 +409,21 @@ export function startAgyHeadless(
     };
     proc.stdout?.on('data', collect(out));
     proc.stderr?.on('data', collect(err));
-    let sentryLost = false;
-    proc.stdin?.on('error', () => {
-      sentryLost = true;
+    const line = proc.stdin as Writable | null;
+    line?.on('error', () => {});
+    // agy's status: the sentry writes it on fd 3 and closes it (agy and its brood never hold fd 3)
+    const statusPipe = (proc.stdio[3] ?? null) as Readable | null;
+    let statusText = '';
+    const agyEnded = new Promise<void>((resolve) => {
+      if (statusPipe === null) return;
+      statusPipe.on('error', () => resolve());
+      statusPipe.on('data', (chunk: Buffer) => {
+        statusText += chunk.toString('utf8');
+      });
+      statusPipe.once('end', () => resolve());
+      statusPipe.once('close', () => resolve());
     });
-    seams.onStep?.('spawned');
+    seams.onStep?.('spawned', pid);
 
     let notStarted: AgyHeadlessNotStarted | null = null;
     let started = false;
@@ -363,7 +432,7 @@ export function startAgyHeadless(
     for (const step of deps.startSteps) {
       if (notStarted !== null) break;
       if (step === 'hand-off') {
-        if (!options.seat.handOff(pid, pgid)) notStarted = 'hand-off';
+        if (!options.seat.handOff(pid, pid)) notStarted = 'hand-off';
         else seams.onStep?.('handed-off');
       } else if (step === 'record-start') {
         const failed = options.seat.recordStart();
@@ -375,10 +444,21 @@ export function startAgyHeadless(
           seams.onStep?.('start-recorded');
         }
       } else {
-        proc.stdin?.end('go\n');
-        started = true;
-        seams.onStep?.('signalled');
-        markStarted();
+        // codex r2 P2-2: agy was let run only once the line was written (EPIPE: the sentry was gone)
+        const wrote = await new Promise<boolean>((resolve) => {
+          if (line === null || line.destroyed || !line.writable) {
+            resolve(false);
+            return;
+          }
+          line.write('go\n', (error) => resolve(!error));
+        });
+        if (!wrote) {
+          notStarted = 'sentry';
+        } else {
+          started = true;
+          seams.onStep?.('signalled');
+          markStarted();
+        }
       }
     }
 
@@ -390,7 +470,7 @@ export function startAgyHeadless(
           trigger('timeout');
         }, options.timeoutMs);
       }
-      await Promise.race([exited, triggered]);
+      await Promise.race([agyEnded, exited, triggered]);
     }
     if (timer) clearTimeout(timer);
 
@@ -399,7 +479,7 @@ export function startAgyHeadless(
     let release: AgyHeadlessReleaseResult | null = null;
     for (const step of deps.endSteps) {
       if (step === 'drain') {
-        group = await drainGroup(pgid, deps);
+        group = await drainGroup(proc as AgyHeadlessSentry, deps);
         drained = true;
       } else if (step === 'record-end') {
         if (!startRecorded || (group !== null && group.state !== 'gone')) continue;
@@ -417,19 +497,19 @@ export function startAgyHeadless(
 
     // The output: the pipes close once every holder is gone; never waited on past that.
     await Promise.race([closed, sleep(seen.state === 'gone' ? 500 : 50)]);
-    proc.stdout?.destroy();
-    proc.stderr?.destroy();
-    proc.stdin?.destroy();
-    if (sentryLost) started = false;
-    if (started === false && notStarted === null) notStarted = 'sentry';
+    // codex r2 P2-1: the sentry's handle and pipes no longer keep this process alive
+    for (const stream of proc.stdio) stream?.destroy();
+    proc.unref();
 
     const ended = exit as { code: number | null; signal: NodeJS.Signals | null } | null;
+    const status = /^\d+$/.test(statusText.trim()) ? Number(statusText.trim()) : null;
+    const agy = status !== null ? agyEndOf(status) : { code: null, signal: ended?.signal ?? null };
     let end: AgyHeadlessEnd = 'exited';
     if (notStarted !== null) end = 'not-started';
     else if (outputLimit) end = 'output-limit';
     else if (timedOut) end = 'timed-out';
     else if (stoppedBy !== null) end = 'stopped';
-    else if (ended?.signal) end = 'signaled';
+    else if (agy.signal) end = 'signaled';
 
     let seatKept: AgyHeadlessSeatKept | null = null;
     if (seen.state !== 'gone') seatKept = 'group';
@@ -440,8 +520,8 @@ export function startAgyHeadless(
       end,
       started,
       notStarted,
-      exitCode: ended?.code ?? null,
-      signal: ended?.signal ?? null,
+      exitCode: agy.code,
+      signal: agy.signal,
       stdout: stripAnsi(Buffer.concat(out).toString('utf8')),
       stderr: stripAnsi(Buffer.concat(err).toString('utf8')),
       error: null,
@@ -459,7 +539,7 @@ export function startAgyHeadless(
       trigger('stop');
     },
     stopNow: () => {
-      if (!drained && typeof pid === 'number') drainGroupNow(pid, deps);
+      if (!drained && child !== null && typeof pid === 'number') drainGroupNow(child as AgyHeadlessSentry, deps);
     },
     onStarted,
     done,

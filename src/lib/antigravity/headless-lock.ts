@@ -17,7 +17,10 @@
  * `down`): the holder's own `release()` answers `needs-head` once the recorded pid is not
  * this process. {@link AgyHeadlessSeat.release} does both and answers the result:
  * `released` / `missing` free the seat ({@link seatFreed}); `deferred`, `unknown`, `kept`,
- * `not-head` keep it.
+ * `not-head` keep it. A `kept` whose `<lock>` now names a token that is none of this run's is
+ * answered `taken`: another CLI recovered the seat (its take judged this run's holding dead —
+ * the release is only called once the group was seen gone) and holds it now. The seat is no
+ * longer this run's to keep, so `taken` counts as freed (opus r2 P3-2).
  *
  * The root is `machineLockRootOf(process.env)` only (`CM_VERIFY_LOCK_ROOT`, else
  * `~/.commandmate/locks`): the core picks the generation chain from the environment's
@@ -29,9 +32,17 @@
  * longest `--timeout` + the stop's grace), `endedAt` (written once the group was seen
  * gone). Nothing else: a record with another field (an earlier version's `childPid`
  * included), without `startedAt`, or with an end before its start cannot be trusted and
- * is answered as such ({@link readAgyHeadlessState}); only ENOENT is "no record".
+ * is answered as such ({@link readAgyHeadlessState}). "No record" is the NAME's absence
+ * only (S3', rca-4698-r2 §2-3): `lstat` ENOENT. A name that is there but is not a regular
+ * file read whole — a link (dangling or not), a directory, a FIFO — cannot be trusted.
  * {@link headlessIntervalVerdict} reads it with nothing else: a start without an end is
  * taken as running until `max(limitAt, start + the bound of today)`.
+ *
+ * ## The clocks (S8)
+ *
+ * The records and the interval read the wall clock ({@link headlessNow}) and nothing else
+ * does; every wait inside a run (the grace, the settle, the time left before agy starts) is
+ * measured on the monotonic clock ({@link monotonicNow}).
  *
  * ## Test seams
  *
@@ -76,10 +87,12 @@ export interface AgyHeadlessSeams {
   writeStateFile?: (file: string, text: string, kind: 'start' | 'end') => void;
   /** Stands in for the clock the records and the interval read. */
   now?: () => number;
+  /** Stands in for the monotonic clock of the waits (ms). */
+  monotonic?: () => number;
   /** Stands in for the core's `releaseAsHead`. */
   releaseAsHead?: (lockPath: string, tokens: string[]) => { result: string };
-  /** Told each step of a run (`spawned`, `handed-off`, `start-recorded`, `signalled`). */
-  onStep?: (step: string) => void;
+  /** Told each step of a run (`spawned` with the sentry's pid, `handed-off`, `start-recorded`, `signalled`). */
+  onStep?: (step: string, pid?: number) => void;
 }
 
 /** The test seams; the product leaves them as they are. */
@@ -87,17 +100,22 @@ export const agyHeadlessSeams: AgyHeadlessSeams = {
   timing: { graceMs: AGY_HEADLESS_GRACE_MS, settleMs: AGY_HEADLESS_SETTLE_MS, pollMs: 25 },
 };
 
-/** The clock of the records and the interval. */
+/** The clock of the records and the interval (the only wall clock read here, S8). */
 export function headlessNow(): number {
   return agyHeadlessSeams.now ? agyHeadlessSeams.now() : Date.now();
 }
 
-/** What a release answered (the core's words). */
-export type AgyHeadlessReleaseResult = 'released' | 'missing' | 'deferred' | 'unknown' | 'kept' | 'not-head' | 'none';
+/** The clock of every wait inside a run: monotonic, ms (S8). */
+export function monotonicNow(): number {
+  return agyHeadlessSeams.monotonic ? agyHeadlessSeams.monotonic() : performance.now();
+}
 
-/** Whether a release freed the seat: `released` and `missing` only. */
+/** What a release answered (the core's words, and `taken`: see the module's header). */
+export type AgyHeadlessReleaseResult = 'released' | 'missing' | 'taken' | 'deferred' | 'unknown' | 'kept' | 'not-head' | 'none';
+
+/** Whether a release freed the seat: `released`, `missing` and `taken` only. */
 export function seatFreed(result: AgyHeadlessReleaseResult | null): boolean {
-  return result === 'released' || result === 'missing';
+  return result === 'released' || result === 'missing' || result === 'taken';
 }
 
 /** A held seat. */
@@ -119,8 +137,16 @@ export interface AgyHeadlessSeat {
   release: () => AgyHeadlessReleaseResult;
 }
 
+/** The holder of a seat that was not taken, as recorded (the generation's, else the `<lock>`'s). */
+export interface AgyHeadlessHolder {
+  pid: number | null;
+  pgid: number | null;
+}
+
 /** A take of the lock: held, or not. */
-export type AgyHeadlessLock = AgyHeadlessSeat | { acquired: false; heldBy: string | null; unknown: boolean; warnings: string[] };
+export type AgyHeadlessLock =
+  | AgyHeadlessSeat
+  | { acquired: false; heldBy: string | null; holder: AgyHeadlessHolder | null; unknown: boolean; warnings: string[] };
 
 /** The lock root, from the environment only. */
 function lockRoot(): string {
@@ -135,6 +161,24 @@ export function agyHeadlessStatePath(): string {
 /** `<root>/agy-headless.lock`. */
 export function agyHeadlessLockPath(): string {
   return path.join(lockRoot(), `${AGY_HEADLESS_LOCK_NAME}.lock`);
+}
+
+/** The lock's generation chain, where the core records each holder (`<dir>/g<N>/owner.*`). */
+export function agyHeadlessGenPath(): string {
+  const chosen = core.resolveGenDir(agyHeadlessLockPath(), process.env) as { genDir?: string };
+  return chosen.genDir ?? path.join(lockRoot(), `${AGY_HEADLESS_LOCK_NAME}.gen`);
+}
+
+const recordedNumber = (value: unknown): number | null => (typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null);
+
+/** The recorded holder (read only; null when nothing can be read). */
+function recordedHolder(lockPath: string): AgyHeadlessHolder | null {
+  try {
+    const record = core.readHolder(lockPath) as { pid?: unknown; pgid?: unknown } | null;
+    return record ? { pid: recordedNumber(record.pid), pgid: recordedNumber(record.pgid) } : null;
+  } catch {
+    return null;
+  }
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -165,7 +209,13 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
     handOff: (pid: number, pgid: number) => { ok: boolean; token?: string; stage?: string };
   };
   if (!result.acquired) {
-    return { acquired: false, heldBy: result.heldBy ?? null, unknown: result.unknown !== undefined, warnings };
+    return {
+      acquired: false,
+      heldBy: result.heldBy ?? null,
+      holder: result.unknown !== undefined ? null : recordedHolder(result.path),
+      unknown: result.unknown !== undefined,
+      warnings,
+    };
   }
   const token = result.token ?? '';
   const handed: string[] = [];
@@ -200,6 +250,10 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
           ? agyHeadlessSeams.releaseAsHead(result.path, tokens)
           : (core.releaseAsHead(result.path, tokens, { warn, ...(hooks ? { hooks } : {}) }) as { result: string });
         outcome = head.result as AgyHeadlessReleaseResult;
+        if (outcome === 'kept') {
+          const now = core.readOwner(result.path) as { token?: string } | null;
+          if (now && typeof now.token === 'string' && !tokens.includes(now.token)) outcome = 'taken';
+        }
       } catch (error) {
         warn(`agy-headless release as the head failed: ${errorText(error)}`);
         outcome = 'unknown';
@@ -233,15 +287,51 @@ const LEGACY_FIELDS = ['childPid', 'childStartedAt'];
 /** A limit further than this past its start is not one this CLI wrote. */
 const MOST_LIMIT_MS = 24 * 3_600_000;
 
-/** Read the state file. ENOENT is "no record"; anything that is not a whole record is unreadable. */
+/** What a name that is not a regular file is, for the reason. */
+function kindOf(stat: fs.Stats): string {
+  if (stat.isSymbolicLink()) return 'a symbolic link';
+  if (stat.isDirectory()) return 'a directory';
+  if (stat.isFIFO()) return 'a FIFO';
+  if (stat.isSocket()) return 'a socket';
+  return 'a device or another kind of file';
+}
+
+/**
+ * Read the state file (S3'). "No record" is the name's absence only (`lstat` ENOENT). A name
+ * that is not a regular file, a file that changed between the `lstat` and the open, and any
+ * other failure are unreadable; so is anything that is not a whole record. Opened with
+ * `O_NOFOLLOW | O_NONBLOCK`: a link is not followed, a FIFO does not hold the read.
+ */
 export function readAgyHeadlessState(): AgyHeadlessStateRead {
-  let text: string;
+  const file = agyHeadlessStatePath();
+  let named: fs.Stats;
   try {
-    text = fs.readFileSync(agyHeadlessStatePath(), 'utf8');
+    named = fs.lstatSync(file);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { kind: 'none' };
     return { kind: 'unreadable', reason: `cannot read it (${code ?? 'unknown error'})` };
+  }
+  if (!named.isFile()) return { kind: 'unreadable', reason: `it is not a regular file (${kindOf(named)})` };
+  let text: string;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
+      return { kind: 'unreadable', reason: 'it changed while it was read' };
+    }
+    text = fs.readFileSync(fd, 'utf8');
+  } catch (error) {
+    return { kind: 'unreadable', reason: `cannot read it (${(error as NodeJS.ErrnoException).code ?? 'unknown error'})` };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // closed already
+      }
+    }
   }
   let parsed: unknown;
   try {
@@ -379,13 +469,14 @@ export function isDirectoryHere(dir: string): boolean {
 }
 
 /**
- * The executable `command` names on `pathValue` (the child's PATH), as `execvp` would
- * find it: the first regular file the user may execute; null when there is none. Empty
- * entries (the cwd) are skipped.
+ * The executable `command` names on `pathValue` (the child's PATH), as the spawn before the
+ * sentry found it (libuv's `execvp` in the child, after its `chdir` to `cwd`; codex r2 P3-2):
+ * the first regular file the user may execute; null when there is none. A relative entry is
+ * taken from `cwd` (the worktree), an empty one is `cwd` itself. The answer is absolute.
  */
-export function resolveOnPath(command: string, pathValue: string | undefined): string | null {
-  for (const dir of (pathValue ?? '').split(path.delimiter)) {
-    if (dir === '' || !path.isAbsolute(dir)) continue;
+export function resolveOnPath(command: string, pathValue: string | undefined, cwd: string): string | null {
+  for (const entry of (pathValue ?? '').split(path.delimiter)) {
+    const dir = path.resolve(cwd, entry === '' ? '.' : entry);
     const candidate = path.join(dir, command);
     try {
       if (!fs.statSync(candidate).isFile()) continue;
