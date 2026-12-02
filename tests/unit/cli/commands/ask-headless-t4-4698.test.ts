@@ -100,7 +100,10 @@ describe('the target is read without observing a session (rca §2 #3・#8)', () 
   it('#3 negative control: the allow-list refuses the status read and the list with status', () => {
     expect(isAllowedHeadlessRead({ method: 'GET', path: `/api/worktrees/${WT}`, search: '' }, WT)).toBe(false);
     expect(isAllowedHeadlessRead({ method: 'GET', path: '/api/worktrees', search: '' }, WT)).toBe(false);
-    expect(isAllowedHeadlessRead({ method: 'GET', path: '/api/worktrees', search: '?includeStatus=0' }, WT)).toBe(true);
+    // #4698 t5 (I11-b, rca-4698-r2 §1-4): the list without status rewrites expired Auto-Yes; only resolve-target with=path is allowed.
+    expect(isAllowedHeadlessRead({ method: 'GET', path: '/api/worktrees', search: '?includeStatus=0' }, WT)).toBe(false);
+    expect(isAllowedHeadlessRead({ method: 'GET', path: `/api/worktrees/${WT}/resolve-target`, search: '?instance=agy' }, WT)).toBe(false);
+    expect(isAllowedHeadlessRead({ method: 'GET', path: `/api/worktrees/${WT}/resolve-target`, search: '?instance=agy&with=path' }, WT)).toBe(true);
   });
 });
 
@@ -251,9 +254,9 @@ describe('arguments under --headless are exit 2 (disposition 採用)', () => {
 describe('a run (rca §1-2, c12 P2-5)', () => {
   it('stderr line 1 names agy\'s process group and how to stop it', async () => {
     const result = await runAsk(headlessArgs(MESSAGE));
-    const pid = launchesOf(env.ctrl)[0]?.pid;
+    const pgid = launchesOf(env.ctrl)[0]?.pgid;
     expect(result.exit).toBe(0);
-    expect(result.head).toBe(`agy started: pid ${pid}, process group ${pid}. To stop it and everything it started: kill -TERM -${pid}`);
+    expect(result.head).toBe(`agy started: process group ${pgid} (its sentry, pid ${pgid}, holds the seat). To stop it and everything it started: kill -TERM -${pgid}; if anything is left: kill -KILL -${pgid}`);
   });
 
   it('--timeout is its own exit: agy exiting 0 on the stop\'s SIGTERM is still 124 (JSON code TIMEOUT)', async () => {

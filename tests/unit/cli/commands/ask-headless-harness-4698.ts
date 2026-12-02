@@ -95,11 +95,24 @@ export interface FakeServer {
   /** alias → roster instance id. */
   aliases: Record<string, string>;
   worktreePath: string;
+  /** An older server (no `worktreeId` / `worktreePath` on `with=path`). */
+  oldServer: boolean;
+  /** Earlier worktree ids that answer for {@link WT}. */
+  history: string[];
   requests: FakeRequest[];
 }
 
 export const env: HeadlessEnv = { home: '', lockRoot: '', bin: '', ctrl: '', worktree: '', path: '' };
-export const server: FakeServer = { tool: 'antigravity', roster: {}, defaultTool: 'antigravity', aliases: {}, worktreePath: '', requests: [] };
+export const server: FakeServer = {
+  tool: 'antigravity',
+  roster: {},
+  defaultTool: 'antigravity',
+  aliases: {},
+  worktreePath: '',
+  oldServer: false,
+  history: [],
+  requests: [],
+};
 
 function installServer(): void {
   global.fetch = vi.fn((input: unknown, init?: RequestInit) => {
@@ -112,6 +125,8 @@ function installServer(): void {
       roster: { ...server.roster, [INSTANCE]: server.tool },
       defaultTool: server.defaultTool,
       aliases: server.aliases,
+      oldServer: server.oldServer,
+      history: server.history,
     };
     return Promise.resolve(fakeResponse(answerFakeRequest(config, method, url)));
   }) as unknown as typeof fetch;
@@ -177,6 +192,8 @@ export function installHeadlessHarness(): void {
     server.defaultTool = 'antigravity';
     server.aliases = {};
     server.worktreePath = env.worktree;
+    server.oldServer = false;
+    server.history = [];
     server.requests = [];
     installServer();
 

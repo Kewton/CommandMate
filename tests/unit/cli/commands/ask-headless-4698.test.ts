@@ -98,7 +98,9 @@ describe('I6: the child is `agy -p <message>`, in the worktree (#4698 §2-4)', (
     expect(launches).toHaveLength(1);
     expect(launches[0].argv).toStrictEqual(['-p', MESSAGE]);
     expect(fs.realpathSync(launches[0].cwd)).toBe(env.worktree);
-    expect(launches[0].pgid).toBe(launches[0].pid);
+    // #4698 t5 (S7, rca-4698-r2 §2-3): agy is the sentry's child in the sentry's group, no longer its leader.
+    expect(launches[0].pgid).not.toBe(launches[0].pid);
+    expect(launches[0].pgid).toBeGreaterThan(0);
     expect(result.exit).toBe(0);
     expect(result.stdout.trimEnd()).toBe('ok');
     expect(writes()).toEqual([]);
@@ -211,8 +213,8 @@ describe('the answer (#4698 §1-8・§11-7・§11-9)', () => {
     const result = await runAsk(headlessArgs(MESSAGE));
     expect(result.exit).toBe(36);
     // #4698 t4 (rca-4698-ab §1-2): once agy was let run, line 1 names its process group; the failure follows it.
-    const pgid = launchesOf(env.ctrl)[0]?.pid;
-    expect(result.head).toBe(`agy started: pid ${pgid}, process group ${pgid}. To stop it and everything it started: kill -TERM -${pgid}`);
+    const pgid = launchesOf(env.ctrl)[0]?.pgid;
+    expect(result.head).toBe(`agy started: process group ${pgid} (its sentry, pid ${pgid}, holds the seat). To stop it and everything it started: kill -TERM -${pgid}; if anything is left: kill -KILL -${pgid}`);
     expect(result.stderrLines[1]).toMatch(/^Error \[HEADLESS_FAILED\]: .*\b3\b/);
     expect(launchesOf(env.ctrl)).toHaveLength(1);
   });

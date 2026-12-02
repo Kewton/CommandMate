@@ -191,6 +191,8 @@ describe('ask --headless: the server\'s state is the same before and after (I11,
     expect(serverState()).toEqual(before);
     expect(requests.filter((request) => request.path === `/api/worktrees/${WT}`)).toEqual([]);
     expect(requests.filter((request) => !isAllowedHeadlessRead(request, WT))).toEqual([]);
-    expect(requests.length).toBeGreaterThan(0);
+    // #4698 t5 (I11-a, rca-4698-r2 §1-3 (a)): 33 is decided before any request.
+    if (exit === 33) expect(requests).toEqual([]);
+    else expect(requests.length).toBeGreaterThan(0);
   });
 });

@@ -135,11 +135,16 @@ function firstSeams(fault: string): Record<string, unknown> {
 /** A second CLI (another process): what it answered, and whether it started agy. */
 async function second(places: CliPlaces): Promise<{ outcome: CliOutcome; started: boolean }> {
   const before = launchesOf(ctrl).length;
-  const outcome = await startHeadlessCli(places, ARGS).done;
+  const cli = startHeadlessCli(places, ARGS);
+  trackPid(cli.pid);
+  const outcome = await cli.done;
   const started = launchesOf(ctrl).length > before;
   for (const launch of launchesOf(ctrl).slice(before)) {
     trackPid(launch.pid);
-    await waitFor(() => !groupAlive(launch.pid), 5_000);
+    // #4698 t5 (S7): the group is the sentry's (launch.pgid), agy is its child
+    const group = launch.pgid ?? launch.pid;
+    trackPid(group);
+    await waitFor(() => !groupAlive(group), 5_000);
   }
   return { outcome, started };
 }
@@ -211,10 +216,13 @@ async function runFirst(end: string, brood: string, fault: string, killAt: strin
   void first.done.then(() => {
     finished = true;
   });
-  const pgidOf = (): number | null => launchesOf(ctrl)[0]?.pid ?? null;
+  // #4698 t5 (S7): the group the CLI names is the sentry's, recorded by the fake as its pgid
+  const pgidOf = (): number | null => launchesOf(ctrl)[0]?.pgid ?? null;
   const watch = watchSeat(places.lockRoot, pgidOf);
 
   let during: 'busy' | 'n/a' = 'n/a';
+  // codex r2 P3-3: the seat's watch is stopped on every way out (an assertion or a rejection included)
+  try {
   if (killAt) {
     expect(await waitFor(() => fs.existsSync(pauseFile), 10_000)).toBe(true);
     if (killAt === 'signalled') await waitFor(() => launchesOf(ctrl).length > 0, 5_000);
@@ -225,13 +233,20 @@ async function runFirst(end: string, brood: string, fault: string, killAt: strin
     await waitFor(() => finished || launchesOf(ctrl).length > 0, 10_000);
     if (launchesOf(ctrl).length > 0 && !finished) {
       const probe = await second(places);
-      if (firstErrorCode(probe.outcome.stderrLines) === 'HEADLESS_BUSY' && !probe.started) during = 'busy';
+      // codex r2 P3-3: the second CLI's 35 by its number, not only its line
+      if (probe.outcome.code === 35 && firstErrorCode(probe.outcome.stderrLines) === 'HEADLESS_BUSY' && !probe.started) during = 'busy';
     }
     if (end === 'normal-0' || end === 'normal-nonzero' || end === 'leader-close' || end === 'output-limit') releaseFake(ctrl);
     else if (end === 'SIGHUP' || end === 'SIGINT' || end === 'SIGTERM') process.kill(first.pid, end);
     else if (end === 'process-exit') fs.writeFileSync(exitFile, '');
     else if (end === 'cli-sigkill') process.kill(first.pid, 'SIGKILL');
-    await Promise.race([first.done, new Promise((resolve) => setTimeout(resolve, 20_000))]);
+    // codex r2 P3-3: the race's timer is cleared once the CLI is done
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([first.done, new Promise((resolve) => (timer = setTimeout(resolve, 20_000)))]).finally(() => clearTimeout(timer));
+  }
+  } catch (error) {
+    watch.stop();
+    throw error;
   }
   const launches = launchesOf(ctrl).length;
   const outcome = finished || killAt || end === 'cli-sigkill' ? await first.done : null;
@@ -315,19 +330,27 @@ describe('macOS: the sentry\'s exec keeps agy the leader of the sentry\'s group 
     trackPid(first.pid);
     expect(await waitFor(() => launchesOf(ctrl).length === 1, 10_000)).toBe(true);
     const launch = launchesOf(ctrl)[0];
-    const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,sess=', '-p', `${launch.pid},${launch.grandchildPid},${first.pid}`], { encoding: 'utf8' });
+    // #4698 t5 (S7, rca-4698-r2 §2-3): the sentry does not exec; it leads the group and agy is its child.
+    const group = launch.pgid as number;
+    const ps = spawnSync('/bin/ps', ['-o', 'pid=,pgid=,sess=', '-p', `${group},${launch.pid},${launch.grandchildPid},${first.pid}`], { encoding: 'utf8' });
+    // codex r2 P3-3: ps answered, and every pid has its row
+    expect(ps.status).toBe(0);
     const rows = String(ps.stdout).trim().split('\n').map((line) => line.trim().split(/\s+/));
     const of = (pid: number): string[] | undefined => rows.find((cells) => Number(cells[0]) === pid);
-    expect(launch.pgid).toBe(launch.pid);
-    expect(of(launch.grandchildPid as number)?.[1]).toBe(String(launch.pid));
-    expect(of(launch.grandchildPid as number)?.[2]).toBe(of(launch.pid)?.[2]);
-    expect(of(first.pid)?.[1]).not.toBe(String(launch.pid));
+    for (const pid of [group, launch.pid, launch.grandchildPid as number, first.pid]) expect(of(pid)).toBeDefined();
+    expect(launch.pgid).not.toBe(launch.pid);
+    expect(of(launch.pid)?.[1]).toBe(String(group));
+    expect(of(launch.grandchildPid as number)?.[1]).toBe(String(group));
+    expect(of(launch.grandchildPid as number)?.[2]).toBe(of(group)?.[2]);
+    expect(of(first.pid)?.[1]).not.toBe(String(group));
 
     fs.writeFileSync(exitFile, '');
     const outcome = await first.done;
     expect(outcome.code).toBe(7);
-    expect(outcome.stderrLines[0]).toBe(`agy started: pid ${launch.pid}, process group ${launch.pid}. To stop it and everything it started: kill -TERM -${launch.pid}`);
-    expect(await waitFor(() => !groupAlive(launch.pid) && !pidAlive(launch.grandchildPid as number), 3_000)).toBe(true);
+    expect(outcome.stderrLines[0]).toBe(
+      `agy started: process group ${group} (its sentry, pid ${group}, holds the seat). To stop it and everything it started: kill -TERM -${group}; if anything is left: kill -KILL -${group}`,
+    );
+    expect(await waitFor(() => !groupAlive(group) && !pidAlive(launch.pid) && !pidAlive(launch.grandchildPid as number), 3_000)).toBe(true);
   });
 });
 
