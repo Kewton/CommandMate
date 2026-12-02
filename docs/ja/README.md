@@ -171,7 +171,17 @@ commandmate start --daemon
 - Schedule や日次サマリーで agy を動かす
 - agy に Auto-Yes を使う
 
-2026-12-01 に規約と FAQ が更新された（確かめた日 2026-12-01。リンクは上の 2 つ）。今の 6 条は "running the unmodified Antigravity harness through its supported interfaces"（改変しない Antigravity のハーネスを、サポートされたインターフェースを通して動かすこと）を許し、その例に "calling it as a tool or subagent from another harness"（別のハーネスからツール・サブエージェントとして呼ぶこと）と "using the Antigravity CLI in headless mode"（headless モードの CLI を使うこと）を挙げる。FAQ は、改変しない Antigravity CLI を headless モード（`agy -p`）で動かすことと、別のハーネスからツール・サブエージェントとして呼ぶことを "permitted under our Terms of Service" と答えている。今の 6 条では、違反の扱いは Antigravity へのアクセスの停止で、再開を申し立てる道があり、Google アカウント全体には影響しない、と書かれている（"suspension of your Antigravity access with an appeal path for re-enablement"・"no impact on your broader Google account"）。0.61.0 から、CommandMate が AI エージェントに許す agy への依頼は `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` の 1 つだけ。公式の `agy -p` を 1 回、同時に 1 本だけ起こし、Schedule からは断る（[headless の ask](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)）。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）。agy の端末の画面へ AI から打ち込む道は、上のとおり断ったまま。依頼は作業の単位で 1 回にし（ループにしない・返答を別のエージェントの毎ターンの推論に使わない・ほかの人に agy を操作させない）、使う前に今の規約と FAQ を自分で確かめてほしい。
+今の 6 条と FAQ の原文（英語の抜粋）:
+
+> "running the unmodified Antigravity harness through its supported interfaces" … "calling it as a tool or subagent from another harness" … "using the Antigravity CLI in headless mode" … "Violations may result in suspension of your Antigravity access with an appeal path for re-enablement." … "no impact on your broader Google account"
+> — Google Antigravity Additional Terms of Service, Section 6
+>
+> "Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)" … "calling it as a tool or subagent from another harness" … "permitted under our Terms of Service"
+> — Google Antigravity FAQ, "Can I use Antigravity CLI headless mode from another harness or share accounts?"
+
+出典: [規約](https://antigravity.google/terms)・[FAQ](https://antigravity.google/docs/faq)（確かめた日 2026-12-01）。
+
+0.61.0 から、CommandMate が AI エージェントに許す agy への依頼は `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` の 1 つだけ。公式の `agy -p` を 1 回、同時に 1 本だけ起こし、Schedule からは断る（[headless の ask](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)）。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）。使い始める前に、人が agy の設定で Interactions を改善に使わせない。agy の端末の画面へ AI から打ち込む道は、上のとおり断ったまま。依頼は作業の単位で 1 回にし（ループにしない・返答を別のエージェントの毎ターンの推論に使わない・ほかの人に agy を操作させない）、使う前に今の規約と FAQ を自分で確かめてほしい。
 
 人が自分で起動して入力する使い方が規約の範囲内かについて、Google による明示の確認は無い。自動化には Gemini の API キーか Gemini Enterprise を使う。そう使っていることは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して CommandMate に伝える（未設定は個人向けプランとして扱う）。サーバーは起動時に読むので、変えたらサーバーを再起動する（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効かない。この設定は利用者の自己申告で、CommandMate は資格情報を読んで確かめない。agy の認証情報を読むことも、転送することもない。規約: https://antigravity.google/terms ／ FAQ: https://antigravity.google/docs/faq （2026-11-16 時点）。これは法的な助言ではない。
 

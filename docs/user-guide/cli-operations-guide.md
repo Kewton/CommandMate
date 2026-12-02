@@ -324,12 +324,20 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 
 **CLI の利用上の注意（#4438）**: `instances <worktree-id> add --agent antigravity` と、antigravity の instance への `send`・`ask`・`respond` は、利用上の注意と規約・FAQ のリンクを **stderr だけ**に出します（stdout と `--json` には混ぜません。拒否のときは拒否の理由の行などの後）。出すのは CLI の環境（記録 `antigravity-notice.json` の置き場所。グローバル install なら `~/.commandmate`、ローカル実行（リポジトリの checkout から）なら CLI のパッケージの根で、作業中のディレクトリ（cwd）を基準には決めません）ごとに初めての 1 回で、規約の確認日が変わると再び出ます。記録を読めないとき・書けないときは出して続け、結果と exit は変わりません。
 
-この柵は、Google Antigravity の追加利用規約 6 条と FAQ にうっかり触れないためのものです。送り手の種類は CLI が自分の環境から申告するもので、サーバーは確かめられません。API を直接呼ぶ・環境を変える・古い CLI を使うと、柵を通れてしまいます。**規約を守っていることの保証ではありません。** API キーや企業向けで使う場合は、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定してサーバーを再起動すると解けます（CommandMate は資格情報を読まず、申告のまま扱います。CLI を打つ側の環境に設定しても効きません）。規約: https://antigravity.google/terms ／ FAQ: https://antigravity.google/docs/faq （2026-11-16 時点。法的な助言ではありません）
+この柵は、Google Antigravity の追加利用規約 6 条と FAQ にうっかり触れないためのものです。送り手の種類は CLI が自分の環境から申告するもので、サーバーは確かめられません。API を直接呼ぶ・環境を変える・古い CLI を使うと、柵を通れてしまいます。**規約を守っていることの保証ではありません。** API キーや企業向けで使う場合は、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定してサーバーを再起動すると解けます（CommandMate は資格情報を読まず、申告のまま扱います。CLI を打つ側の環境に設定しても効きません）。規約: https://antigravity.google/terms ／ FAQ: https://antigravity.google/docs/faq （2026-11-16 時点の規約による注意。今の原文は下に引く。法的な助言ではありません）
 
-2026-12-01 に規約と FAQ が更新されました（確かめた日 2026-12-01。リンクは上の 2 つ）。今の 6 条は "running the unmodified Antigravity harness through its supported interfaces"（改変しない Antigravity のハーネスを、サポートされたインターフェースを通して動かすこと）を許し、その例に "calling it as a tool or subagent from another harness"（別のハーネスからツール・サブエージェントとして呼ぶこと）と "using the Antigravity CLI in headless mode"（headless モードの CLI を使うこと）を挙げます。FAQ は、改変しない Antigravity CLI を headless モード（`agy -p`）で動かすことと、別のハーネスからツール・サブエージェントとして呼ぶことを "permitted under our Terms of Service" と答えています。今の 6 条では、違反の扱いは Antigravity へのアクセスの停止で、再開を申し立てる道があり、Google アカウント全体には影響しない、と書かれています（"suspension of your Antigravity access with an appeal path for re-enablement"・"no impact on your broader Google account"）。使う前に今の規約と FAQ を自分で確かめてください。
+今の 6 条と FAQ の原文（英語の抜粋）:
+
+> "running the unmodified Antigravity harness through its supported interfaces" … "calling it as a tool or subagent from another harness" … "using the Antigravity CLI in headless mode" … "Violations may result in suspension of your Antigravity access with an appeal path for re-enablement." … "no impact on your broader Google account"
+> — Google Antigravity Additional Terms of Service, Section 6
+>
+> "Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)" … "calling it as a tool or subagent from another harness" … "permitted under our Terms of Service"
+> — Google Antigravity FAQ, "Can I use Antigravity CLI headless mode from another harness or share accounts?"
+
+出典: [規約](https://antigravity.google/terms)・[FAQ](https://antigravity.google/docs/faq)（確かめた日 2026-12-01）。使う前に今の規約と FAQ を自分で確かめてください。
 
 - **申告で変わる製品の柵**: 上の柵（antigravity の instance への `send`・`ask`・`respond` と relay の拒否）と、Schedule・日次サマリー・Auto-Yes の拒否（#4436）は、`CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を申告すると解けます。`ask --headless` は申告に関係なく、端末と AI のセッションから許し、Schedule と起点の分からない呼び出しは断ります
-- **申告で変わらない運用の決まり**: CommandMate が AI に許すのは `ask --headless` だけで、申告があっても tmux の対話を AI から打つ道は使いません。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）
+- **申告で変わらない運用の決まり**: CommandMate が AI に許すのは `ask --headless` だけで、申告があっても tmux の対話を AI から打つ道は使いません。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）。使い始める前に、人が agy の設定で Interactions を改善に使わせない。
 
 CLI は送り手の種類を次の順に読み、最初に当たったものを本文の `origin` に付けます（記録用の `originEvidence` も。判定はサーバーの表）。上書きの旗はありません（AI が使えば柵が無くなるため）。
 

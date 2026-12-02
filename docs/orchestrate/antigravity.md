@@ -4,9 +4,17 @@
 
 元の場所: [team.md](team.md) の「Antigravity の扱い」（#4546 で移した）。ここが運用の決まりの正。ロール・AGENTS.md・skill はここを指す。
 
-出どころ: 2026-12-01 の Google Antigravity の規約・FAQ の更新（https://antigravity.google/terms ・ https://antigravity.google/docs/faq 。今の 6 条は "running the unmodified Antigravity harness through its supported interfaces" を許し、その例に別のハーネスからツール・サブエージェントとして呼ぶことと headless モードの CLI を挙げる。FAQ は、改変しない CLI を headless モード（`agy -p`）で動かすことと、別のハーネスからツール・サブエージェントとして呼ぶことを "permitted under our Terms of Service" と答える。違反の扱いは Antigravity へのアクセスの停止（再開の申し立ての道あり・Google アカウント全体には影響しない）。確かめた日 2026-12-01）と、人の決定（2026-12-01・12-02、Issue #4698）。
+出どころ: Google Antigravity の規約 6 条と FAQ（原文の英語の抜粋を下に引く。訳・要約はしない）と、人の決定（2026-12-01・12-02、Issue #4698）。
 
-- **許す口は 1 つ**: AI（PM・ジャッジ・リーダー・ワーカー・イネーブラー）から agy へ頼めるのは `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` だけ。依頼は作業の単位で 1 回、同時に 1 本（マシンの錠。動いていれば exit 35 で、終わってから頼み直す）。使い方は [CLI 運用ガイドの「headless の ask」](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)
+> "running the unmodified Antigravity harness through its supported interfaces" … "calling it as a tool or subagent from another harness" … "using the Antigravity CLI in headless mode" … "Violations may result in suspension of your Antigravity access with an appeal path for re-enablement." … "no impact on your broader Google account"
+> — Google Antigravity Additional Terms of Service, Section 6
+>
+> "Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)" … "calling it as a tool or subagent from another harness" … "permitted under our Terms of Service"
+> — Google Antigravity FAQ, "Can I use Antigravity CLI headless mode from another harness or share accounts?"
+
+出典: [規約](https://antigravity.google/terms)・[FAQ](https://antigravity.google/docs/faq)（確かめた日 2026-12-01）。この引用が正。README 日英・CLI 運用ガイド日英の柵の節・team-setup は 1 字も変えずに写す（tests/unit/docs/agy-terms-quote-4698.test.ts）。規約・FAQ の中身を引用の外で言い換えない。
+
+- **許す口は 1 つ**: AI（PM・ジャッジ・リーダー・ワーカー・イネーブラー）から agy へ頼めるのは `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` だけ。依頼は作業の単位で 1 回、同時に 1 本（マシンの錠。動いていれば、終わってから頼み直す）。使い方と終了コードは [CLI 運用ガイドの「headless の ask」](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)
 - **最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）**（Issue #4698 の「守る条件」）
 - **使い始める前に（人の手順）**: agy の設定で Interactions を Google の改善に使わせない設定にする（規約 §5、人の決定 QG）
 - **今までどおり AI からしないこと**: tmux の対話への `send`・`ask`・`respond`・relay、`/orchestrate` の宛先に antigravity を選ぶこと。Schedule・日次サマリー・agent-health の対象にすること。antigravity の instance に Auto-Yes を入れること。`agy` を直接起こすこと（`agy --version` などの読み取りも）

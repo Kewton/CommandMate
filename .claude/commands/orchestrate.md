@@ -856,12 +856,12 @@ commandmatedev verify show "$RUN_ID" --json | jq '.gates[] | select(.status != "
 
 exit 20 を受けたら docs/orchestrate/exit-codes.md#3-4-20-の対応 を読み、その判定（ワーカー起因・ワーカー起因ではない 3 つの形・合図の前に始まった検証）で、再指示するか、オーケストレーターの裁定で合格として扱うかを決める。
 
-ワーカー起因なら、失敗ゲートと `logTail` を添えて同じ worker に再指示する（契約は据え置き。再送は素の send でよく、
-`--instance "$AGENT"` を付ける）。再指示は **同一 worktree につき最大2回**。
-3回目に到達したら、**Command Code 担当は 3-5 の手順で Claude（opus）に上げる**。**Claude（sonnet）担当は 3-5b の手順で opus に上げる**（3-5 の代わりに sonnet にした場合も同じ）。**Claude（opus）担当は** worker を止め、ユーザーに判断を仰ぐ。
+ワーカー起因なら、失敗ゲートと `logTail` を添えて同じ worker に再指示する（契約は据え置き。再送は素の send に
+`--instance "$AGENT"` を付ける。Antigravity は AI 対象外。人に返す（:225））。再指示は **同一 worktree につき最大2回**。
+3回目なら、**Command Code 担当は 3-5 の手順で Claude（opus）に上げる**。**Claude（sonnet）担当は 3-5b の手順で opus に上げる**（3-5 の代わりに sonnet にした場合も同じ）。**Claude（opus）担当は** worker を止め、ユーザーに判断を仰ぐ。
 
 **再指示の後の裁定は `wait --verify` ではなく、`wait` → `verify --task` の 2 段で行う。** 担当によらず `wait-verify.mjs` で行う
-（Command Code・Antigravity（AI 対象外）は、再指示の送信後の完了の合図を確かめてから検証する）。
+（Command Code は再指示の送信後の完了の合図を確かめてから検証する）。
 
 ```bash
 SENT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # 再指示の send の直前に取る
