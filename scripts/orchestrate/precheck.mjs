@@ -16,14 +16,17 @@
  *   build-server   npm run build:server ┘ build-server all ok stands in for it (6-2 / 6-3)
  *   related        npx vitest related --run --dir tests/unit <changed src/scripts code>
  *   tests          npx vitest run <changed tests> <tests naming a changed path> tests/unit/guards tests/unit/docs
- *   table          the table contract of the five high-risk areas (#4664, table-contract.mjs judgeTable):
+ *   table          the table contract of the five high-risk areas (#4664, table-read.mjs judgeTableAt):
  *                  added after every other step only when the branch is judged — the marker
  *                  scripts/orchestrate/table-gate.json at its root, and a change in the five areas or a
- *                  declaration in the sidecar. Internal: git and file reads only. `table=ok|fail`; a
+ *                  declaration in the sidecar. Internal: git and file reads only, through the read
+ *                  layer (an input that cannot be read is a fail, never "absent"). `table=ok|fail`; a
  *                  waiver adds `table-waiver=<sha256 of the reason, 12>`, and the options token ends
- *                  `,table:<sidecar hash>` whenever the worktree has a sidecar (merge-pr / publish-pr
- *                  compare it with the sidecar now, pr-common.mjs tableStale). merge-train passes
- *                  `table: false`: the train judges no table.
+ *                  `,table:<sidecar hash | unreadable | malformed>` whenever the worktree has a sidecar
+ *                  (merge-pr / publish-pr compare it with the sidecar now, pr-common.mjs tableStale).
+ *                  The table check itself (step 7) goes to the log under `## table notes` and never
+ *                  fails the step. An ok record is never reused over a table that fails now (R1).
+ *                  merge-train passes `table: false`: the train judges no table.
  *
  * A wide `related` / `tests` step runs under the machine-wide `cpu.heavy` lock
  * the verify gates `unit` / `integration` / `unit-related` hold (Issue #3884
@@ -85,7 +88,8 @@ import { allocateLog, executionKey, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest, verifyEnvState } from './env-manifest.mjs';
 import { LOCK_POLL_MS, acquireMachineLockSync as acquireTicketedLockSync } from './machine-lock-sync.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
-import { TABLE_GATE_MARKER, UNREADABLE_SIDECAR, judgeTable, readSidecar, sidecarHash, valueSpecifiers } from './table-contract.mjs';
+import { valueSpecifiers } from './table-contract.mjs';
+import { GRAPH_ROOTS, GRAPH_SKIP_DIRS, judgeTableAt, resolveModule } from './table-read.mjs';
 import { staleCheckoutWarning } from './wait-verify.mjs';
 
 export const DEFAULT_BASE = 'origin/develop';
@@ -183,9 +187,8 @@ function sourceSpecifiers(file) {
   return specifiers;
 }
 
-/** Where the import graph of estimateRelatedTests is read: the code a unit test can reach. */
-const GRAPH_ROOTS = ['src', 'scripts', 'tests'];
-const GRAPH_SKIP_DIRS = new Set(['node_modules', '.next', 'dist', 'e2e', 'fixtures']);
+// Where the import graph of estimateRelatedTests is read (GRAPH_ROOTS, GRAPH_SKIP_DIRS) and how a
+// specifier resolves (resolveModule): table-read.mjs, whose closure of a table's oracle reads the same.
 /** A static or dynamic module reference: `from '…'`, `import '…'`, `import('…')`, `require('…')`, `vi.mock('…')`. */
 const MODULE_REFERENCE = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\bvi\.(?:mock|doMock|importActual)\s*\(\s*)(['"`])([^'"`\n]+)\1/g;
 /** Files whose import declarations can be type-only. */
@@ -285,13 +288,6 @@ function runtimeReferences(text, file) {
   return out;
 }
 
-const RESOLVE_SUFFIXES = ['', '.ts', '.tsx', '.js', '.mjs', '.cjs', '.jsx', '/index.ts', '/index.tsx', '/index.js', '/index.mjs'];
-/** The tsconfig `paths` (and vitest `alias`) of this repository. */
-const PATH_ALIASES = [
-  ['@/', 'src/'],
-  ['@tests/', 'tests/'],
-];
-
 /** Every code file under GRAPH_ROOTS, repo-relative with `/`. */
 function listGraphFiles(worktree) {
   const files = [];
@@ -311,25 +307,6 @@ function listGraphFiles(worktree) {
   };
   for (const root of GRAPH_ROOTS) walk(path.join(worktree, root));
   return files;
-}
-
-/** The repo file `specifier` (written in `from`) names, or null for a package or a file outside the graph. */
-function resolveModule(from, specifier, known) {
-  let target = null;
-  for (const [alias, dir] of PATH_ALIASES) {
-    if (specifier.startsWith(alias)) target = dir + specifier.slice(alias.length);
-  }
-  if (target === null && specifier.startsWith('.')) target = path.posix.join(path.posix.dirname(from), specifier);
-  if (target === null) return null;
-  target = path.posix.normalize(target.split('?')[0]);
-  // ESM TypeScript names `./x.js` for x.ts.
-  const stems = [target, target.replace(/\.(?:[cm]?js|jsx)$/, '')];
-  for (const stem of stems) {
-    for (const suffix of RESOLVE_SUFFIXES) {
-      if (known.has(stem + suffix)) return stem + suffix;
-    }
-  }
-  return null;
 }
 
 /**
@@ -360,65 +337,8 @@ export function valueImportsOf(worktree) {
   };
 }
 
-/**
- * The table contract judged on `worktree` (#4664): table-contract.mjs judgeTable with the sidecar
- * of `issue`, git through `run`, the working tree (HEAD: precheck refuses a dirty tree), the tracked
- * files and valueImportsOf. It never throws. I-A: on a branch with the marker — in HEAD, or deleted
- * by the branch — an input that cannot be read is a fail: a sidecar that is not JSON
- * (`sidecar-unreadable`; with the marker deleted, `marker-deleted` too) and a judge that throws
- * (`judge-error`: git, the closure). Without the marker in HEAD and not deleted it is not-applicable
- * (I4). `hash` is the sidecar's (sidecarHash), UNREADABLE_SIDECAR for one that is not JSON, null
- * without one.
- *
- * @param {{ run?: typeof defaultRun, worktree: string, base: string, issue: number, item: string | null,
- *   changed: string[], deleted: string[] }} input
- */
-export function judgeTableAt({ run = defaultRun, worktree, base, issue, item, changed, deleted }) {
-  const readFile = (file) => {
-    try {
-      return fs.readFileSync(path.join(worktree, file), 'utf8');
-    } catch {
-      return null;
-    }
-  };
-  const marked = readFile(TABLE_GATE_MARKER) !== null || deleted.includes(TABLE_GATE_MARKER);
-  const why = (error) => (error instanceof Error ? error.message : String(error));
-  const input = {
-    base,
-    changed,
-    deleted,
-    item,
-    readFile,
-    listFiles: (under) => {
-      const out = run('git', ['-C', worktree, 'ls-files', '-z', '--', ...(under === '' || under === '.' ? [] : [under])]);
-      if (out.status !== 0) throw new Error(`git ls-files ${under} failed: ${out.stderr.trim()}`);
-      return out.stdout.split('\0').filter(Boolean);
-    },
-    importsOf: valueImportsOf(worktree),
-    git: (args) => git(run, worktree, args),
-  };
-  const judged = (sidecar, hash, extra = []) => {
-    try {
-      const result = judgeTable({ ...input, sidecar });
-      if (extra.length === 0) return { ...result, hash };
-      return { ...result, verdict: 'fail', reasons: [...result.reasons, ...extra], hash };
-    } catch (error) {
-      if (!marked) return { verdict: 'not-applicable', reasons: [], areas: [], hash };
-      return { verdict: 'fail', reasons: [...extra, { code: 'judge-error', message: why(error) }], areas: [], hash };
-    }
-  };
-  let sidecar;
-  try {
-    sidecar = readSidecar(worktree, issue);
-  } catch (error) {
-    if (!marked) return { verdict: 'not-applicable', reasons: [], areas: [], hash: UNREADABLE_SIDECAR };
-    const unreadable = { code: 'sidecar-unreadable', message: `the sidecar of #${issue} cannot be read: ${why(error)}` };
-    // The marker deleted: judged without the sidecar, so the deletion is named (b-P2-1).
-    if (readFile(TABLE_GATE_MARKER) === null) return judged(null, UNREADABLE_SIDECAR, [unreadable]);
-    return { verdict: 'fail', reasons: [unreadable], areas: [], hash: UNREADABLE_SIDECAR };
-  }
-  return judged(sidecar, sidecar === null ? null : sidecarHash(sidecar));
-}
+/** The table contract judged on a worktree through the read layer (#4664 PR-2b r3): table-read.mjs. */
+export { judgeTableAt } from './table-read.mjs';
 
 /**
  * How many unit test files `vitest related` will run for `sources` (Issue #3884
@@ -788,8 +708,9 @@ export function main(argv, deps = {}) {
         relatedTests: estimateRelated(o.worktree, changed.filter((file) => RELATED_SOURCE.test(file))),
       }
     );
-    // The table contract (#4664): judged only on a branch whose root has the marker. git and file reads only.
-    const table = deps.table === false ? null : judgeTableAt({ run, worktree: o.worktree, base: o.base, issue, item, changed, deleted });
+    // The table contract (#4664): judged only on a branch whose root has the marker, every time (R1).
+    // The read layer reads its own inputs (git and file reads only), never the lists above.
+    const table = deps.table === false ? null : judgeTableAt({ run, worktree: o.worktree, base: o.base, issue, item });
     const judged = table !== null && table.verdict !== 'not-applicable';
     if (judged) plan.table = { command: null, reason: 'internal' };
     const steps = [...STEPS, ...OPTIONAL_STEPS.filter((step) => plan[step]), ...(judged ? ['table'] : [])];
@@ -809,7 +730,10 @@ export function main(argv, deps = {}) {
       // precheck.mjs's own latest record of this HEAD, never a line added by hand (#4614 run-log.mjs precheckFor).
       // precheck-reader: R1
       const previous = precheckFor(records, { issue, item, role: 'gate', head });
-      if (previous && previous.result === 'ok') {
+      // An ok record never covers a table that fails now (#4664 r3 §3 P1-1): judged above, every time.
+      if (previous && previous.result === 'ok' && table?.verdict === 'fail') {
+        log(`precheck ${name}: the ok record at ${short} is not reused — the table contract fails now (${[...new Set(table.reasons.map((reason) => reason.code))].join(',')})`);
+      } else if (previous && previous.result === 'ok') {
         const done = parseNote(previous.note);
         // A step left to CI counts as done only for another --heavy-to-ci precheck (#4265).
         const missing = toRun.filter((step) => done[step] !== 'ok' && !(o.heavyToCi && plan[step].heavy && done[step] === TO_CI));
@@ -872,6 +796,11 @@ export function main(argv, deps = {}) {
         results[step] = table.verdict === 'fail' ? 'fail' : 'ok';
         const found = [...table.reasons.map((reason) => `${reason.code}: ${reason.message}`), ...(table.waived ? [`waived: ${table.waived}`] : [])];
         fs.appendFileSync(logFile, `\n## table (${table.verdict}; areas ${table.areas.join(',') || '-'})\n${found.join('\n')}\n`);
+        // The table check (step 7) is a note, never the verdict (#4664 r3 (b)): the log only, not the record.
+        if (table.notes.length > 0) {
+          const notes = table.notes.map((tableNote) => [`${tableNote.code}: ${tableNote.state}`, ...tableNote.details.map((detail) => `  ${detail}`)].join('\n'));
+          fs.appendFileSync(logFile, `\n## table notes (the table check; not the verdict)\n${notes.join('\n')}\n`);
+        }
         const why = table.waived ? 'waived' : table.reasons.length > 0 ? [...new Set(table.reasons.map((reason) => reason.code))].join(',') : 'the table contract holds';
         log(`  ${step} ${results[step]} (${why})`);
         continue;

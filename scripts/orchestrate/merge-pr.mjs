@@ -114,6 +114,7 @@ import {
   lines,
   markerFiles,
   missingRecords,
+  tableRecheck,
   tableStale,
   prsOfBranch,
   pushHead,
@@ -521,9 +522,10 @@ export function mergeOne(o, deps) {
     // A verify of an earlier HEAD that differs only in the dependencies waits for step 4's precheck (#3883 N10).
     const deferred = [];
     const problems = [
+      // `precheck:` and `table:` are step 4's: it runs the precheck again (R2; #4664 r3 §3).
       ...missingRecords(records, issue, { head, workHead }, item, {
-        ...envWhere, warn: log, defer: (reason) => deferred.push(reason),
-      }).filter((reason) => !reason.startsWith('precheck:')),
+        ...envWhere, warn: log, defer: (reason) => deferred.push(reason), run,
+      }).filter((reason) => !reason.startsWith('precheck:') && !reason.startsWith('table:')),
       ...fragmentProblems(run, { worktree: o.worktree, runDir: o.runDir, issue, baseRef, item }),
     ];
     if (problems.length > 0) {
@@ -553,8 +555,8 @@ export function mergeOne(o, deps) {
       // `status` would judge them; the deferred verify is the one of this work HEAD.
       deferred.length = 0;
       const again = missingRecords(records, issue, { head, workHead }, item, {
-        ...envWhere, warn: log, defer: (reason) => deferred.push(reason),
-      }).filter((reason) => !reason.startsWith('precheck:'));
+        ...envWhere, warn: log, defer: (reason) => deferred.push(reason), run,
+      }).filter((reason) => !reason.startsWith('precheck:') && !reason.startsWith('table:'));
       if (again.length > 0) {
         // The stop is recorded at the HEADs computed here (#4085): without it `status` (headsOf,
         // which reads only the record) keeps W and points past M's own verify. The work HEAD is
@@ -588,8 +590,10 @@ export function mergeOne(o, deps) {
       unmetStage('precheck', headPrecheck, { head, workHead }) ||
       precheckEnv?.state === 'changed' ||
       precheckEnv?.state === 'missing' ||
-      // Taken with another table contract than the sidecar now (#4664 I9): fs only, no git.
+      // Taken with another table contract than the sidecar now (#4664 I9), or a table that fails now
+      // (r3 §3 P1-1: judged again here, on the record's own base) — a record's table=ok never covers it.
       (headPrecheck && tableStale(headPrecheck, o.worktree, issue)) ||
+      (headPrecheck && tableRecheck(headPrecheck, { run, worktree: o.worktree, issue, item }) !== null) ||
       deferred.length > 0
     ) {
       // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge
@@ -635,7 +639,7 @@ export function mergeOne(o, deps) {
     if (deferred.length > 0) {
       // The precheck of this HEAD passed in this environment: the verify's environment is judged again, now without deferring.
       records = readRecords(o.runDir, o.issues).records;
-      const still = missingRecords(records, issue, { head, workHead }, item, { ...envWhere, warn: log }).filter((reason) => reason.startsWith('verify:'));
+      const still = missingRecords(records, issue, { head, workHead }, item, { ...envWhere, warn: log, run }).filter((reason) => reason.startsWith('verify:'));
       if (still.length > 0) {
         error(`merge #${issue} ${head.slice(0, 7)}: not merged — after the precheck the run record still lacks:\n  ${still.join('\n  ')}`);
         return 1;

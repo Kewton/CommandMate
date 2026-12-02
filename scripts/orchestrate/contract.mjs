@@ -834,6 +834,12 @@ export function tableNotes(config, { worktree } = {}) {
  * Write or remove `<worktree>`'s sidecar of the config's issue (only a generation given --worktree
  * calls this, before it writes the contract out: F9). A sidecar is never written into a worktree that
  * does not exist (a mistyped --worktree is not made); a failure throws with `sidecar` in its message.
+ *
+ * It returns `restore`, which puts back the sidecar that was there before (its bytes), or removes the
+ * new one when there was none: main calls it when the contract cannot be written out after the sync
+ * (#4664 r3.1 P2-5), so a failed generation leaves the worktree's table contract as it was.
+ *
+ * @returns {() => void}
  */
 export function syncTableSidecar(config, worktree) {
   const sidecar = tableSidecar(config);
@@ -841,12 +847,30 @@ export function syncTableSidecar(config, worktree) {
   if (sidecar && !fs.existsSync(worktree)) {
     throw new Error(`${at} sidecar not written: --worktree ${worktree} does not exist`);
   }
+  const file = sidecarPath(worktree, config.issue);
+  let before = null;
+  try {
+    // Only a regular file is kept to restore: contract.mjs writes nothing else there.
+    if (fs.lstatSync(file).isFile()) before = fs.readFileSync(file);
+  } catch (error) {
+    if (!(error && typeof error === 'object' && error.code === 'ENOENT')) {
+      throw new Error(`${at} sidecar not ${sidecar ? 'written' : 'removed'} in ${worktree}: the one there cannot be read (${error instanceof Error ? error.message : String(error)})`);
+    }
+  }
   try {
     if (sidecar) writeSidecar(worktree, sidecar);
     else removeSidecar(worktree, config.issue);
   } catch (error) {
     throw new Error(`${at} sidecar not ${sidecar ? 'written' : 'removed'} in ${worktree}: ${error instanceof Error ? error.message : String(error)}`);
   }
+  return () => {
+    if (before === null) {
+      fs.rmSync(file, { force: true });
+      return;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, before);
+  };
 }
 
 function extraTokens(value, name, known, problems) {
@@ -1196,12 +1220,18 @@ function main(argv) {
     // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output —
     // before the output (F9): a sync that fails exits 1 with nothing written out, never after a printed contract.
     if (!options.stdout) planContract(options);
-    if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
-    if (options.stdout) {
-      process.stdout.write(contractYaml(loadConfig(options.configFile, { worktree: options.worktree })));
-    } else {
-      const result = writeContract(options);
-      console.log(`contract ${result.status}: ${result.path}`);
+    const restore = options.worktree !== undefined ? syncTableSidecar(config, options.worktree) : null;
+    try {
+      if (options.stdout) {
+        process.stdout.write(contractYaml(loadConfig(options.configFile, { worktree: options.worktree })));
+      } else {
+        const result = writeContract(options);
+        console.log(`contract ${result.status}: ${result.path}`);
+      }
+    } catch (error) {
+      // The contract was not written out: the sidecar goes back to what it was (#4664 r3.1 P2-5).
+      restore?.();
+      throw error;
     }
     return 0;
   } catch (error) {

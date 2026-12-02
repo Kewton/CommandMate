@@ -15,10 +15,14 @@
  * - `judgeTable`: the one judge. `requireReason`: the one reason check (routes, `risk.none`,
  *   `table-change:`).
  *
- * precheck.mjs calls `judgeTable` (`judgeTableAt`, PR-2b), which also added the marker
- * `TABLE_GATE_MARKER`. A branch whose root has no marker is never judged (I4). The judge runs
- * nothing itself — git, the working tree and the import graph come in through its input (I6);
- * this module spawns no process and does not import contract.mjs.
+ * table-read.mjs `judgeTableAt` (PR-2b r3, re-exported by precheck.mjs) reads every input of the
+ * judgement — the marker `TABLE_GATE_MARKER`, the branch's changes and commits, the sidecar — as
+ * absent / read / unreadable, and hands the values here: `judgeTable(input, { through: 'contract' })`
+ * judges steps 1〜6 (whether a change in the five areas has its table contract; the only verdict),
+ * `tableNotes(facts)` turns the table check (step 7) into notes that never fail (human decision
+ * 12-02 (b)). A branch whose root has no marker is never judged (I4). The judge runs nothing itself
+ * and reads nothing: this module spawns no process and does not import contract.mjs. judgeTable's
+ * default (no `through`) is PR-2a's, kept for its tests: steps 1〜7 with readers handed in.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -407,15 +411,32 @@ function loadedTestFiles(file, text) {
 /**
  * Judge a branch against its table contract.
  *
- * @param {{ base: string, changed: string[], deleted: string[], item: string | null,
- *   sidecar: Record<string, any> | null,
- *   readFile: (file: string) => string | null, listFiles: (under: string) => string[],
- *   importsOf: (file: string) => string[], git: (args: string[]) => string }} input
+ * `{ through: 'contract' }` (the gate, table-read.mjs judgeTableAt): steps 1〜6 on values — the
+ * changed and deleted files, the item and the sidecar (null without one). The marker, the root and
+ * step 7 are the read layer's; nothing is read here and no reader is called, whatever the input
+ * carries (r3.1 P1-2, r3.2 (4)).
+ *
+ * Without it (PR-2a's tests): judgeWithReaders, steps 1〜7 with `readFile`, `git`, `listFiles` and
+ * `importsOf` handed in.
+ *
+ * @param {{ base?: string, changed?: string[], deleted?: string[], item?: string | null,
+ *   sidecar?: Record<string, any> | null, readFile?: (file: string) => string | null,
+ *   listFiles?: (under: string) => string[], importsOf?: (file: string) => string[],
+ *   git?: (args: string[]) => string }} input
+ * @param {{ through?: 'contract' }} [options]
  * @returns {{ verdict: 'not-applicable' | 'ok' | 'fail', reasons: Array<{ code: string, message: string }>,
  *   waived?: string, areas: string[] }}
  */
-export function judgeTable(input) {
-  const { base, changed = [], deleted = [], item = null, sidecar = null, readFile, git } = input;
+export function judgeTable(input, { through } = {}) {
+  if (through !== 'contract') return judgeWithReaders(input);
+  return judgeOnValues(input);
+}
+
+/**
+ * Steps 1 and 2b〜6 on values: not-applicable only at step 1 (no change in the five areas and
+ * nothing declared); a sidecar of a broken shape is never "nothing declared" (I-A).
+ */
+function judgeOnValues({ changed = [], deleted = [], item = null, sidecar = null }) {
   const areaMap = areasOf([...changed, ...deleted]);
   const areas = [...areaMap.keys()];
   /** @type {Array<{ code: string, message: string }>} */
@@ -424,47 +445,16 @@ export function judgeTable(input) {
   const fail = (code, message) => reasons.push({ code, message });
   const risk = sidecar?.risk ?? null;
   const table = sidecar?.table ?? null;
-
-  // I-A: a sidecar of a broken shape is never "nothing declared".
   const shapeProblem = sidecar === null ? null : sidecarShapeProblem(sidecar);
-  const malformed = () => {
-    fail('sidecar-malformed', `sidecar の形が違う（${shapeProblem}）。設定から --worktree つきで生成し直す`);
-    return done('fail');
-  };
 
   // 1. Nothing in the five areas and nothing declared: today's verdict (I1).
   if (areas.length === 0 && !risk && !table && shapeProblem === null) return done('not-applicable');
 
-  // 2. The marker. Without it in HEAD, git is never read (the root is an ancestor of HEAD).
-  if (readFile(TABLE_GATE_MARKER) === null) {
-    if (deleted.includes(TABLE_GATE_MARKER)) {
-      fail('marker-deleted', `${TABLE_GATE_MARKER} を消している（表の契約の照合の印。ゲートの定義の変更）`);
-      return done('fail');
-    }
-    return done('not-applicable');
-  }
-  const own = lines(git(['rev-list', '--reverse', '--first-parent', '--no-merges', `${base}..HEAD`]));
-  if (own.length === 0) {
-    // F6: the work came in by merges only — there is no root to read, so nothing says it is old.
-    fail('no-own-commit', `${base}..HEAD に first-parent の merge でないコミットが無い（枝の根を決められない）。作業は枝に直にコミットする`);
-    return done('fail');
-  }
-  const first = own[0];
-  let rootListing;
-  try {
-    rootListing = git(['ls-tree', '--name-only', `${first}^`, '--', TABLE_GATE_MARKER]);
-  } catch (error) {
-    // F5: a root git cannot read (a shallow boundary, the first commit of the repository) is not "no marker".
-    const why = error instanceof Error ? error.message.split('\n')[0] : String(error);
-    fail('root-unreadable', `枝の根 ${first}^ を git が読めない（shallow など）。根の印を確かめられない: ${why}`);
-    return done('fail');
-  }
-  // The branch started before the marker: a refresh merge does not move its root (I4) — but with the
-  // marker in HEAD a broken sidecar is still a fail (I-A).
-  if (!lines(rootListing).includes(TABLE_GATE_MARKER)) return shapeProblem === null ? done('not-applicable') : malformed();
-
   // 2b. The sidecar is the shape contract.mjs writes (F4): nothing below runs a path or a pattern it has not checked.
-  if (shapeProblem !== null) return malformed();
+  if (shapeProblem !== null) {
+    fail('sidecar-malformed', `sidecar の形が違う（${shapeProblem}）。設定から --worktree つきで生成し直す`);
+    return done('fail');
+  }
 
   // 3. A sidecar of another work item.
   if (sidecar && sidecar.item !== null && sidecar.item !== undefined && sidecar.item !== item) {
@@ -502,52 +492,63 @@ export function judgeTable(input) {
     if (!declared.includes(area)) fail('area-not-declared', `${areaMap.get(area).join(', ')} は ${area} に当たるが risk に無い`);
   }
   if (!table) fail('no-table', `risk [${declared.join(', ')}] requires table`);
-  if (reasons.length > 0) return done('fail');
-
-  // 7. The table itself.
-  checkTable(input, table, first, fail);
   return done(reasons.length > 0 ? 'fail' : 'ok');
 }
 
-function checkTable({ readFile, listFiles, importsOf, git }, table, first, fail) {
-  const testText = readFile(table.test);
-  const oracleText = readFile(table.oracle);
-  if (testText === null) {
-    fail('test-missing', `表の試験 ${table.test} が HEAD に無い`);
-  } else {
-    if (!/\bdefineTableTest\s*\(/.test(testText)) fail('test-no-mouth', `${table.test} が defineTableTest を呼んでいない`);
-    if (!loadedTestFiles(table.test, testText).includes(withoutExtension(table.oracle))) {
-      fail('test-no-oracle-import', `${table.test} が ${table.oracle} を import していない`);
-    }
-  }
-  if (oracleText === null) fail('oracle-missing', `oracle ${table.oracle} が HEAD に無い`);
+/**
+ * PR-2a's judgement (judgeTable without `through`), kept for its tests: the marker in the working
+ * tree by `readFile`, the root by `git`, then steps 2b〜6 (judgeOnValues) and the table check
+ * (step 7) as a verdict, on facts read by the readers handed in. A reader that throws throws here.
+ * The gate never comes here (table-read.mjs passes `through: 'contract'`; a guard holds every call).
+ */
+function judgeWithReaders(input) {
+  const { base, deleted = [], sidecar = null, readFile, git } = input;
+  const onValues = judgeOnValues(input);
+  if (onValues.verdict === 'not-applicable') return onValues;
+  const { areas } = onValues;
+  const failed = (code, message) => ({ verdict: 'fail', reasons: [{ code, message }], areas });
 
-  // (i) The first commit is the table alone.
-  const firstFiles = lines(git(['diff-tree', '--no-commit-id', '--name-only', '-r', first]));
-  const outside = firstFiles.filter((file) => !file.startsWith('tests/'));
-  const missing = [table.test, table.oracle].filter((file) => !firstFiles.includes(file));
-  if (outside.length > 0 || missing.length > 0) {
-    const what = [outside.length > 0 ? `tests/ の外 ${outside.join(', ')}` : null, missing.length > 0 ? `${missing.join(', ')} が無い` : null]
-      .filter(Boolean)
-      .join('、');
-    fail('first-commit', `1 コミット目 ${first} は表の試験だけのコミットでない（${what}）`);
+  // 2. The marker. Without it in HEAD, git is never read (the root is an ancestor of HEAD).
+  if (readFile(TABLE_GATE_MARKER) === null) {
+    if (deleted.includes(TABLE_GATE_MARKER)) return failed('marker-deleted', `${TABLE_GATE_MARKER} を消している（表の契約の照合の印。ゲートの定義の変更）`);
+    return { verdict: 'not-applicable', reasons: [], areas };
   }
+  const own = lines(git(['rev-list', '--reverse', '--first-parent', '--no-merges', `${base}..HEAD`]));
+  if (own.length === 0) {
+    // F6: the work came in by merges only — there is no root to read, so nothing says it is old.
+    return failed('no-own-commit', `${base}..HEAD に first-parent の merge でないコミットが無い（枝の根を決められない）。作業は枝に直にコミットする`);
+  }
+  const first = own[0];
+  let rootListing;
+  try {
+    rootListing = git(['ls-tree', '--name-only', `${first}^`, '--', TABLE_GATE_MARKER]);
+  } catch (error) {
+    // F5: a root git cannot read (a shallow boundary, the first commit of the repository) is not "no marker".
+    const why = error instanceof Error ? error.message.split('\n')[0] : String(error);
+    return failed('root-unreadable', `枝の根 ${first}^ を git が読めない（shallow など）。根の印を確かめられない: ${why}`);
+  }
+  // The branch started before the marker: a refresh merge does not move its root (I4) — but with the
+  // marker in HEAD a broken sidecar is still a fail (I-A).
+  if (!lines(rootListing).includes(TABLE_GATE_MARKER)) {
+    return sidecar === null || sidecarShapeProblem(sidecar) === null ? { verdict: 'not-applicable', reasons: [], areas } : onValues;
+  }
+  if (onValues.verdict !== 'ok' || onValues.waived !== undefined) return onValues;
 
-  // (i) Later changes to the oracle's closure carry `table-change: <reason>`.
-  const closure = oracleText === null ? [table.oracle] : importClosure(table.oracle, importsOf);
-  const trailer = (sha, why) => {
-    const body = git(['log', '-1', '--format=%B', sha]);
-    const match = TRAILER.exec(body);
-    if (!match) {
-      fail('table-change-missing', `${closure.join(', ')} を ${sha} が変えた（${why}）のに本文に table-change: が無い`);
-      return;
-    }
-    const problems = [];
-    if (requireReason(match[1], `${sha} の table-change: の理由が空`, problems) === null) fail('table-change-blank', problems[0]);
+  // 7. The table itself, a verdict here (PR-2a).
+  const table = sidecar.table;
+  const read = (value) => ({ state: 'read', value });
+  const text = (file) => {
+    const found = readFile(file);
+    return found === null ? { state: 'absent' } : read(found);
   };
-  for (const sha of lines(git(['log', '--first-parent', '--no-merges', '--format=%H', `${first}..HEAD`, '--', ...closure]))) {
-    trailer(sha, 'コミット');
-  }
+  const test = text(table.test);
+  const oracle = text(table.oracle);
+  const firstFiles = read(lines(git(['diff-tree', '--no-commit-id', '--name-only', '-r', first])));
+  const closure = oracle.state === 'read' ? importClosure(table.oracle, input.importsOf) : [table.oracle];
+  const changers = lines(git(['log', '--first-parent', '--no-merges', '--format=%H', `${first}..HEAD`, '--', ...closure])).map((sha) => ({
+    sha,
+    body: git(['log', '-1', '--format=%B', sha]),
+  }));
   const blob = (rev) => {
     try {
       return git(['rev-parse', '--verify', '--quiet', rev]).trim() || null;
@@ -555,36 +556,157 @@ function checkTable({ readFile, listFiles, importsOf, git }, table, first, fail)
       return null;
     }
   };
+  const merges = [];
   for (const merge of lines(git(['rev-list', '--first-parent', '--merges', `${first}..HEAD`]))) {
     const edited = closure.some((file) => {
-      const own = blob(`${merge}:${file}`);
-      return own !== blob(`${merge}^1:${file}`) && own !== blob(`${merge}^2:${file}`);
+      const ownBlob = blob(`${merge}:${file}`);
+      return ownBlob !== blob(`${merge}^1:${file}`) && ownBlob !== blob(`${merge}^2:${file}`);
     });
-    if (edited) trailer(merge, 'merge で両方の親と違う');
+    if (edited) merges.push({ sha: merge, body: git(['log', '-1', '--format=%B', merge]) });
+  }
+  let writers = null;
+  if (table.writers) {
+    const pattern = new RegExp(table.writers.grep);
+    const hits = input.listFiles(table.writers.under).filter((file) => {
+      const found = readFile(file);
+      return found !== null && pattern.test(found);
+    });
+    writers = read({ hits, tracked: hits.length > 0 ? input.listFiles('') : [] });
+  }
+  const reasons = checkTable({ table, first, test, oracle, firstFiles, closure: read(closure), changers: read(changers), merges: read(merges), writers });
+  return { ...onValues, verdict: reasons.length > 0 ? 'fail' : 'ok', reasons };
+}
+
+/**
+ * @typedef {{ state: 'absent' } | { state: 'read', value: any } | { state: 'unreadable', why: string }} Fact
+ * @typedef {{ table: { test: string, oracle: string, writers?: { grep: string, under: string } | null },
+ *   first: string, test: Fact, oracle: Fact, firstFiles: Fact, closure: Fact, changers: Fact, merges: Fact,
+ *   writers: Fact | null }} TableFacts
+ *   test / oracle: the text at HEAD (absent: not there); firstFiles: what the first commit changed;
+ *   closure: the oracle and the tests/ files it loads; changers: the non-merge commits that changed
+ *   the closure after the first, with their bodies; merges: the merges whose closure differs from
+ *   both parents, with their bodies; writers: the files writers.grep hits under writers.under and the
+ *   tracked files (null without writers).
+ */
+
+/** The table check (step 7) on facts, as notes: each `ok`, `ng` (with its reasons) or `unknown` (a fact could not be read). */
+function tableFindings(facts) {
+  const { table, first } = facts;
+  const unknown = (...inputs) => {
+    const why = inputs.filter((fact) => fact && fact.state === 'unreadable').map((fact) => fact.why);
+    return { state: 'unknown', reasons: [], why };
+  };
+  const judged = (reasons) => ({ state: reasons.length > 0 ? 'ng' : 'ok', reasons, why: [] });
+  const finding = (code, message) => ({ code, message });
+  /** @type {Record<string, { state: 'ok' | 'ng' | 'unknown', reasons: Array<{ code: string, message: string }>, why: string[] }>} */
+  const notes = {};
+
+  // test: there, calls defineTableTest, loads the oracle (a value import: F8, I-B).
+  if (facts.test.state === 'unreadable') notes.test = unknown(facts.test);
+  else if (facts.test.state === 'absent') notes.test = judged([finding('test-missing', `表の試験 ${table.test} が HEAD に無い`)]);
+  else {
+    const reasons = [];
+    if (!/\bdefineTableTest\s*\(/.test(facts.test.value)) reasons.push(finding('test-no-mouth', `${table.test} が defineTableTest を呼んでいない`));
+    let loaded = null;
+    try {
+      loaded = loadedTestFiles(table.test, facts.test.value);
+    } catch (error) {
+      notes.test = { state: 'unknown', reasons: [], why: [`the imports of ${table.test} cannot be read: ${error instanceof Error ? error.message : String(error)}`] };
+    }
+    if (loaded !== null) {
+      if (!loaded.includes(withoutExtension(table.oracle))) reasons.push(finding('test-no-oracle-import', `${table.test} が ${table.oracle} を import していない`));
+      notes.test = judged(reasons);
+    }
+  }
+
+  // oracle: there.
+  if (facts.oracle.state === 'unreadable') notes.oracle = unknown(facts.oracle);
+  else notes.oracle = judged(facts.oracle.state === 'absent' ? [finding('oracle-missing', `oracle ${table.oracle} が HEAD に無い`)] : []);
+
+  // (i) The first commit is the table alone.
+  if (facts.firstFiles.state !== 'read') notes['first-commit'] = unknown(facts.firstFiles);
+  else {
+    const firstFiles = facts.firstFiles.value;
+    const outside = firstFiles.filter((file) => !file.startsWith('tests/'));
+    const missing = [table.test, table.oracle].filter((file) => !firstFiles.includes(file));
+    const reasons = [];
+    if (outside.length > 0 || missing.length > 0) {
+      const what = [outside.length > 0 ? `tests/ の外 ${outside.join(', ')}` : null, missing.length > 0 ? `${missing.join(', ')} が無い` : null]
+        .filter(Boolean)
+        .join('、');
+      reasons.push(finding('first-commit', `1 コミット目 ${first} は表の試験だけのコミットでない（${what}）`));
+    }
+    notes['first-commit'] = judged(reasons);
+  }
+
+  // (i) Later changes to the oracle's closure carry `table-change: <reason>`: the commits, then the merges.
+  const trailer = (closure, sha, body, why) => {
+    const match = TRAILER.exec(body);
+    if (!match) return [finding('table-change-missing', `${closure.join(', ')} を ${sha} が変えた（${why}）のに本文に table-change: が無い`)];
+    const problems = [];
+    if (requireReason(match[1], `${sha} の table-change: の理由が空`, problems) === null) return [finding('table-change-blank', problems[0])];
+    return [];
+  };
+  for (const [code, fact, why] of [
+    ['table-change', facts.changers, 'コミット'],
+    ['merge', facts.merges, 'merge で両方の親と違う'],
+  ]) {
+    if (facts.closure.state !== 'read' || fact.state !== 'read') notes[code] = unknown(facts.closure, fact);
+    else notes[code] = judged(fact.value.flatMap(({ sha, body }) => trailer(facts.closure.value, sha, body, why)));
   }
 
   // (ii') Every writer is named in the test or the oracle.
-  if (table.writers) {
-    const pattern = new RegExp(table.writers.grep);
-    const hits = listFiles(table.writers.under).filter((file) => {
-      const text = readFile(file);
-      return text !== null && pattern.test(text);
-    });
-    if (hits.length === 0) {
-      fail('writers-none', `writers の grep /${table.writers.grep}/ が ${table.writers.under} の下で 1 件も当たらない`);
-      return;
-    }
-    const tracked = listFiles('');
-    const name = (file) => withoutExtension(path.posix.basename(file));
-    const texts = `${testText ?? ''}\n${oracleText ?? ''}`;
-    // F7: a name counts as a word of its own, not inside a longer one (`db` in `dbx-store`).
-    const asWord = (word) => new RegExp(`(?:^|[^\\w$-])${escapeRegExp(word)}(?=$|[^\\w$-])`).test(texts);
-    for (const hit of hits) {
-      const unique = tracked.filter((file) => name(file) === name(hit)).length <= 1;
-      const named = unique ? asWord(name(hit)) : texts.includes(hit);
-      if (!named) {
-        fail('writer-unnamed', `書き手 ${hit} が表の試験にも oracle にも出ない（${unique ? `名前 ${name(hit)}` : 'パス'}で書く）`);
+  if (facts.writers !== null && table.writers) {
+    if (facts.writers.state !== 'read') notes.writers = unknown(facts.writers);
+    else {
+      const { hits, tracked } = facts.writers.value;
+      const reasons = [];
+      if (hits.length === 0) {
+        reasons.push(finding('writers-none', `writers の grep /${table.writers.grep}/ が ${table.writers.under} の下で 1 件も当たらない`));
+      } else {
+        const name = (file) => withoutExtension(path.posix.basename(file));
+        const texts = `${facts.test.state === 'read' ? facts.test.value : ''}\n${facts.oracle.state === 'read' ? facts.oracle.value : ''}`;
+        // F7: a name counts as a word of its own, not inside a longer one (`db` in `dbx-store`).
+        const asWord = (word) => new RegExp(`(?:^|[^\\w$-])${escapeRegExp(word)}(?=$|[^\\w$-])`).test(texts);
+        for (const hit of hits) {
+          const unique = tracked.filter((file) => name(file) === name(hit)).length <= 1;
+          const named = unique ? asWord(name(hit)) : texts.includes(hit);
+          if (!named) reasons.push(finding('writer-unnamed', `書き手 ${hit} が表の試験にも oracle にも出ない（${unique ? `名前 ${name(hit)}` : 'パス'}で書く）`));
+        }
       }
+      notes.writers = judged(reasons);
     }
   }
+  return notes;
+}
+
+/**
+ * The table check (step 7) as PR-2a's verdict: every finding of tableFindings, in its order. A fact
+ * that could not be read throws (the default judgeTable is fail-closed by its caller's catch).
+ *
+ * @param {TableFacts} facts
+ * @returns {Array<{ code: string, message: string }>}
+ */
+function checkTable(facts) {
+  const notes = tableFindings(facts);
+  const unread = Object.entries(notes).filter(([, note]) => note.state === 'unknown');
+  if (unread.length > 0) throw new Error(unread.map(([code, note]) => `${code}: ${note.why.join('; ')}`).join('; '));
+  return Object.values(notes).flatMap((note) => note.reasons);
+}
+
+/**
+ * The table check (step 7) as notes, never the verdict (human decision 12-02 (b)): one per check —
+ * `test`, `oracle`, `first-commit`, `table-change`, `merge`, and `writers` when the table names
+ * writers — each `ok`, `ng` (its findings in `details`) or `unknown` (a fact could not be read: never
+ * ok). table-read.mjs judgeTableAt reads the facts. It does not throw.
+ *
+ * @param {TableFacts} facts
+ * @returns {Array<{ code: string, state: 'ok' | 'ng' | 'unknown', details: string[] }>}
+ */
+export function tableNotes(facts) {
+  return Object.entries(tableFindings(facts)).map(([code, note]) => ({
+    code,
+    state: note.state,
+    details: note.state === 'unknown' ? note.why : note.reasons.map((reason) => `${reason.code}: ${reason.message}`),
+  }));
 }

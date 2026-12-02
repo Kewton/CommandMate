@@ -133,6 +133,12 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
       }
       if (verb === 'config') return state.configFails ? failed('error: could not lock config file') : ok();
       if (verb === 'ls-remote') return ok(`${state.remoteHead}\t${sub[sub.length - 1]}\n`);
+      // The table gate's read layer (#4664 PR-2b r3): no marker in HEAD (ls-tree lists nothing), and the
+      // branch's changes as `diff -z --name-status` NUL pairs.
+      if (verb === 'ls-tree') return ok('');
+      if (verb === '-c' && sub.includes('diff') && sub.includes('-z') && sub.includes('--name-status')) {
+        return ok(state.changed.map((file) => `M\0${file}\0`).join(''));
+      }
       throw new Error(`unexpected git ${sub.join(' ')}`);
     }
     if (command === 'gh') {

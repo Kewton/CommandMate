@@ -66,6 +66,9 @@ function harness({
         // workHeadOf (pr-common.mjs): HEAD is the worker's own commit.
         if (sub[0] === 'log' && sub.includes('--first-parent')) return { status: 0, stdout: `${head} ${'f'.repeat(40)}\n`, stderr: '' };
         if (sub[0] === 'diff-tree') return { status: 0, stdout: `${changed[0] ?? 'src/a.ts'}\n`, stderr: '' };
+        // The table gate's read layer (#4664 PR-2b r3): no marker in HEAD, the changes as NUL pairs.
+        if (sub[0] === 'ls-tree') return { status: 0, stdout: '', stderr: '' };
+        if (sub.includes('-z') && sub.includes('--name-status')) return { status: 0, stdout: [...changed.map((file) => `M\0${file}\0`), ...deleted.map((file) => `D\0${file}\0`)].join(''), stderr: '' };
         throw new Error(`unexpected git ${sub.join(' ')}`);
       }
       const name = `${command} ${args.slice(0, 2).join(' ')}`;

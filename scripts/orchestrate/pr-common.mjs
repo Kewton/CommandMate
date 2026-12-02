@@ -18,7 +18,8 @@ import { itemOf, latestByStage, precheckFor, unmetStage, verifiedAt } from './ru
 import { IGNORED_DIRTY, dirtyPaths } from './dirty-tree.mjs';
 import { itemProblem, workItemName } from './execution-key.mjs';
 import { FOLLOWS_HEAD, verifyEnvState } from './env-manifest.mjs';
-import { UNREADABLE_SIDECAR, readSidecar, sidecarHash } from './table-contract.mjs';
+import { sidecarHash } from './table-contract.mjs';
+import { judgeTableAt, readSidecarFile } from './table-read.mjs';
 
 export { IGNORED_DIRTY, dirtyPaths };
 
@@ -361,42 +362,74 @@ export function workHeadOf(run, worktree, head, context) {
   return heads[heads.length - 1] ?? head;
 }
 
-/** The `table:` value of a precheck record's options token (precheck.mjs), or null without one. */
-function recordedTableHash(record) {
+/** The value of `name` in a precheck record's options token (`opts=base:…,table:…`), or null without it. */
+function recordedOption(record, name) {
   const token = String(record?.note ?? '').split(/\s+/).find((part) => part.startsWith('opts='));
-  const pair = token?.slice('opts='.length).split(',').find((part) => part.startsWith('table:'));
-  return pair ? pair.slice('table:'.length) : null;
+  const pair = token?.slice('opts='.length).split(',').find((part) => part.startsWith(`${name}:`));
+  return pair ? pair.slice(name.length + 1) : null;
 }
 
-/** The hash of `worktree`'s sidecar of `issue` now: null without one, UNREADABLE_SIDECAR for one that is not JSON. */
-function currentTableHash(worktree, issue) {
-  try {
-    const sidecar = readSidecar(worktree, issue);
-    return sidecar === null ? null : sidecarHash(sidecar);
-  } catch {
-    return UNREADABLE_SIDECAR;
-  }
+/** The `table:` value of a precheck record's options token (precheck.mjs), or null without one. */
+function recordedTableHash(record) {
+  return recordedOption(record, 'table');
+}
+
+/**
+ * The options token's value for `worktree`'s sidecar of `issue` now, read by the read layer
+ * (table-read.mjs readSidecarFile): its sidecarHash, `unreadable`, `malformed`, or null without one.
+ */
+export function currentTableHash(worktree, issue) {
+  const sidecar = readSidecarFile(worktree, issue);
+  if (sidecar.state === 'read') return sidecarHash(sidecar.value);
+  if (sidecar.state === 'absent') return null;
+  return sidecar.state;
 }
 
 /**
  * Whether a precheck record was taken with another table contract than `worktree`'s sidecar of
- * `issue` now (#4664 I9): the `table:` of its options token against the sidecar's hash, either
- * absent counting as none. File system only, never git. An unreadable sidecar is stale against any
- * record but one precheck took with that unreadable sidecar (`table:unreadable`, a not-applicable
- * judgement: I-A), so R6 does not stop for ever on a branch without the marker.
+ * `issue` now (#4664 I9): the `table:` of its options token against the sidecar's token now, either
+ * absent counting as none. File system only, never git. A sidecar that cannot be read (`unreadable`)
+ * or is of another shape (`malformed`) is stale against any record but one precheck took with the
+ * same (a not-applicable judgement: I-A, P3-3), so R6 does not stop for ever on a branch without the
+ * marker.
  */
 export function tableStale(record, worktree, issue) {
   return recordedTableHash(record) !== currentTableHash(worktree, issue);
 }
 
-/** The reason of `worktree`'s waiver (`risk: { none }` in the sidecar of `issue`), on one line; null without one. */
+/**
+ * The table judged again where merge-pr (R2) and publish-pr (R6) stand (#4664 r3 §3 P1-1): a record's
+ * `table=ok` never covers a judgement that fails now. table-read.mjs judgeTableAt on the base of the
+ * record's own options (P2-2; precheck's default without one). null when it does not fail, else the
+ * reason, starting `table: ` (never `precheck: `, which merge-train drops: #30b).
+ *
+ * @param {{ note?: string } | null | undefined} record the precheck record of HEAD
+ * @param {{ run: Function, worktree: string, issue: number, item?: string | null }} where
+ * @returns {string | null}
+ */
+export function tableRecheck(record, { run, worktree, issue, item = null }) {
+  const base = recordedOption(record, 'base') ?? 'origin/develop';
+  const judged = judgeTableAt({ run, worktree, base, issue, item });
+  if (judged.verdict !== 'fail') return null;
+  const codes = [...new Set(judged.reasons.map((reason) => reason.code))].join(',');
+  return `table: the table contract fails now on ${base}...HEAD (${codes}: ${judged.reasons[0]?.message ?? ''}); precheck again`;
+}
+
+/**
+ * The waiver of `worktree`'s table contract (`risk: { none }` in the sidecar of `issue`), read by the
+ * read layer before anything is pushed (#4664 r3 §3, P2-3): `reason` on one line, or null without a
+ * waiver; `problem` when the sidecar cannot be read or is of another shape — publish stops then
+ * rather than open a PR whose body leaves a waiver out.
+ *
+ * @returns {{ reason: string | null, problem: string | null }}
+ */
 export function tableWaiver(worktree, issue) {
-  try {
-    const reason = readSidecar(worktree, issue)?.risk?.none;
-    return typeof reason === 'string' && reason.trim() !== '' ? reason.replace(/\s+/g, ' ').trim() : null;
-  } catch {
-    return null;
+  const sidecar = readSidecarFile(worktree, issue);
+  if (sidecar.state === 'unreadable' || sidecar.state === 'malformed') {
+    return { reason: null, problem: `the table contract's sidecar of #${issue} is ${sidecar.state}: ${sidecar.why}` };
   }
+  const reason = sidecar.state === 'read' ? sidecar.value.risk?.none : null;
+  return { reason: typeof reason === 'string' && reason.trim() !== '' ? reason.replace(/\s+/g, ' ').trim() : null, problem: null };
 }
 
 /**
@@ -419,7 +452,9 @@ export function tableWaiver(worktree, issue) {
  * used as before and `env.warn` says so.
  *
  * With `env`, a passed precheck taken with another table contract than the worktree's sidecar now
- * (#4664, tableStale) is a missing precheck too.
+ * (#4664, tableStale) is a missing precheck too. With `env.run` (publish-pr, merge-pr) the table is
+ * also judged again where it stands (tableRecheck, #4664 r3 §3): one that fails now is a reason
+ * `table: …`. `env.table === false` (merge-train) judges no table.
  *
  * With `env.defer` (merge-pr.mjs, #3883 N10), a verify of an earlier HEAD that
  * differs from now only in those inputs, with no such precheck yet, is handed
@@ -427,7 +462,8 @@ export function tableWaiver(worktree, issue) {
  * the current HEAD first and asks again without `defer`. Any other difference
  * (the models, the local settings, `node_modules`'s location) is still missing.
  *
- * @param {{ runDir: string, worktree: string, home: string, warn?: (line: string) => void, defer?: (reason: string) => void }} [env]
+ * @param {{ runDir: string, worktree: string, home: string, warn?: (line: string) => void, defer?: (reason: string) => void,
+ *   run?: Function, table?: boolean }} [env]
  */
 export function missingRecords(records, issue, heads, item, env) {
   const stages = latestByStage(records, issue, item);
@@ -448,6 +484,10 @@ export function missingRecords(records, issue, heads, item, env) {
       const was = recordedTableHash(stages.precheck) ?? 'none';
       const now = currentTableHash(env.worktree, issue) ?? 'none';
       return `precheck: the table contract changed since ${was} (now ${now}); precheck again (${why})`;
+    }
+    if (stage === 'precheck' && where && env.run && env.table !== false) {
+      const table = tableRecheck(stages.precheck, { run: env.run, worktree: env.worktree, issue, item: item ?? null });
+      if (table) return `${table} (${why})`;
     }
     if (!ENV_BOUND_STAGES.includes(stage) || !where) return null;
     const record = stages[stage];

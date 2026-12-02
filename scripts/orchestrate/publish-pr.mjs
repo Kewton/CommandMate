@@ -216,9 +216,14 @@ export function main(argv, deps = {}) {
     }
 
     const markers = markerFiles(run, o.worktree);
+    // A waiver of the table contract is read by the reviewer in the PR (#4664): read before anything is
+    // pushed — a sidecar that cannot be read or is of another shape stops here (r3 §3, P2-3).
+    const waiver = tableWaiver(o.worktree, issue);
     const problems = [
-      ...missingRecords(records, issue, { head, workHead }, item, { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir(), warn: log }),
+      // R6 judges the table again where it stands (run; #4664 r3 §3).
+      ...missingRecords(records, issue, { head, workHead }, item, { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir(), warn: log, run }),
       ...(markers.length > 0 ? [`conflict markers in ${markers.join(', ')} (6-2)`] : []),
+      ...(waiver.problem ? [`${waiver.problem} — generate the contract again with --worktree (6-1)`] : []),
       ...fragmentProblems(run, { worktree: o.worktree, runDir: o.runDir, issue, baseRef, item }),
     ];
     if (!open && !o.allowOtherPr) {
@@ -271,13 +276,12 @@ export function main(argv, deps = {}) {
 
     let bodyFile = o.bodyFile;
     let tmpDir = null;
-    // A waiver of the table contract is read by the reviewer in the PR (#4664): its reason is the body's last line.
-    const waiver = tableWaiver(o.worktree, issue);
-    if (!bodyFile || waiver !== null) {
+    // The waiver's reason (read above, before the push) is the body's last line (#4664).
+    if (!bodyFile || waiver.reason !== null) {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-publish-pr-'));
       const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8') : defaultBody(git(run, o.worktree, ['log', '-1', '--format=%b', head]), issue);
       bodyFile = path.join(tmpDir, 'body.md');
-      fs.writeFileSync(bodyFile, waiver === null ? body : `${body.replace(/\n*$/, '\n')}\n${waiverLine(waiver)}\n`);
+      fs.writeFileSync(bodyFile, waiver.reason === null ? body : `${body.replace(/\n*$/, '\n')}\n${waiverLine(waiver.reason)}\n`);
     }
     try {
       // Sent once: a 5xx may still have opened it, so it is read back instead of sent again (#3633 D).

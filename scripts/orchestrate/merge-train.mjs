@@ -513,9 +513,9 @@ export function classifyEntries(o, deps) {
     const issue = entry.issue;
     const item = entry.item;
     const workHead = workHeadOf(run, worktree, head, { records, issue, item });
-    const missing = missingRecords(records, issue, { head, workHead }, item, {
-      runDir: o.runDir, worktree, home, warn: () => {},
-    }).filter((why) => !why.startsWith('precheck:'));
+    // The train judges no table contract (#4664 r3 §3, PM 12-02 (2)): no run, and table: false.
+    const missing = missingRecords(records, issue, { head, workHead }, item, { runDir: o.runDir, worktree, home, warn: () => undefined, table: false })
+      .filter((why) => !why.startsWith('precheck:'));
     if (missing.length > 0) {
       drop(`records-missing=${missing.map((why) => why.split(':')[0]).join(',')}`);
       continue;

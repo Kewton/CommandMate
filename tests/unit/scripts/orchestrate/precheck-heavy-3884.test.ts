@@ -198,6 +198,9 @@ function harness({ naming = [] as string[], changed = ['scripts/orchestrate/prec
         if (sub.includes('--unified=0')) return { status: 0, stdout: '', stderr: '' };
         if (sub[0] === 'log' && sub.includes('--first-parent')) return { status: 0, stdout: `${HEAD_A} ${'f'.repeat(40)}\n`, stderr: '' };
         if (sub[0] === 'diff-tree') return { status: 0, stdout: `${changed[0]}\n`, stderr: '' };
+        // The table gate's read layer (#4664 PR-2b r3): no marker in HEAD, the changes as NUL pairs.
+        if (sub[0] === 'ls-tree') return { status: 0, stdout: '', stderr: '' };
+        if (sub.includes('-z') && sub.includes('--name-status')) return { status: 0, stdout: changed.map((file) => `M\0${file}\0`).join(''), stderr: '' };
         throw new Error(`unexpected git ${sub.join(' ')}`);
       }
       events.push(`run ${command} ${args.slice(0, 2).join(' ')}`);
