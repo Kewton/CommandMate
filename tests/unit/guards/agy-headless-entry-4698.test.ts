@@ -211,7 +211,8 @@ describe('the repository (#4698 I14・I6・I7)', () => {
   });
 
   it(`I14-b: ${EXEC_NAME} is referenced by its own file, claude-executor.ts and the headless run file only`, () => {
-    expect(filesReferencing(files, EXEC_NAME)).toEqual([EXECUTOR_FILE, EXEC_FILE, RUN_FILE].sort());
+    // #4698 t4: the headless run starts its own sentry (rca-4698-ab §1-2) and no longer uses execToolProcess.
+    expect(filesReferencing(files, EXEC_NAME)).toEqual([EXECUTOR_FILE, EXEC_FILE].sort());
   });
 
   it(`I14-b: in claude-executor.ts, ${EXEC_NAME} is used inside executeClaudeCommand only`, () => {
@@ -302,5 +303,33 @@ describe('negative controls: the judges see the careless forms (#4698)', () => {
       expect(headlessFileFindings({ path: RUN_FILE, text }, false), text).toEqual(expected);
     }
     expect(headlessFileFindings({ path: LOCK_FILE, text: "import fs from 'node:fs';" }, true)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// I14-d (#4698 t4, disposition 採用): the run's entry and the CLI branch's entry
+// ---------------------------------------------------------------------------
+
+const ASK_FILE = 'src/cli/commands/ask.ts';
+/** Who may reference each entry: the run only from the CLI branch, the branch only from `ask`. */
+const ENTRY_REFERRERS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['startAgyHeadless', [CLI_BRANCH_FILE, RUN_FILE]],
+  ['runHeadlessAsk', [ASK_FILE, CLI_BRANCH_FILE]],
+];
+
+describe('I14-d: startAgyHeadless and runHeadlessAsk are referenced by their fixed files only (#4698 t4)', () => {
+  const files = trackedSources();
+
+  it.each(ENTRY_REFERRERS)('%s', (name, referrers) => {
+    expect(filesReferencing(files, name)).toEqual([...referrers].sort());
+  });
+
+  it.each(ENTRY_REFERRERS)('negative control: a third src file referencing %s is red', (name, referrers) => {
+    const third: SourceFile = {
+      path: 'src/lib/schedule/sneaky.ts',
+      text: `import { ${name} } from '../antigravity/headless-run';\nexport const go = () => ${name}('x' as never, {} as never, {} as never);\n`,
+    };
+    expect(filesReferencing([...files, third], name)).not.toEqual([...referrers].sort());
+    expect(filesReferencing([...files, third], name)).toContain(third.path);
   });
 });

@@ -3,10 +3,11 @@
  *
  * The CLI runs in this process (`createAskCommand().parseAsync`). What is faked:
  *
- *  - the server: `global.fetch` answers the read-only GETs the headless branch may
- *    make (the capability probe, `resolve-target`, the worktree, the ask capabilities)
- *    and records every request; any other method is recorded and answered 500, so a
- *    write shows up as `writes` (design §1-2: zero writes to the server);
+ *  - the server: `global.fetch` answers through `tests/helpers/agy-headless-fake-server.ts`
+ *    (the roster, the list without status, the single worktree, …) and records every
+ *    request with its query; any other method is recorded and answered 500, so a write
+ *    shows up as `writes` (design §1-2: zero writes to the server), and a read that
+ *    observes sessions shows up in `requests` (rca-4698-ab §2 #3);
  *  - agy: the fake of `tests/helpers/agy-headless-fake.ts`, first on `PATH`;
  *  - `process.exit`: throws {@link ExitSignal}, so a run stops where a real one would.
  *
@@ -23,6 +24,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { keepOffTheRealServer } from '../../../helpers/mock-api';
+import { answerFakeRequest, fakeResponse, type FakeRequest } from '../../../helpers/agy-headless-fake-server';
 import {
   killStarted,
   makeTempDir,
@@ -84,43 +86,34 @@ export interface HeadlessEnv {
 
 /** What the fake server answers, changeable per test. */
 export interface FakeServer {
+  /** The tool the roster's row {@link INSTANCE} names. */
   tool: string;
+  /** Roster rows besides {@link INSTANCE}. */
+  roster: Record<string, string>;
+  /** The worktree's default tool (an id not on the roster resolves to it). */
+  defaultTool: string;
+  /** alias → roster instance id. */
+  aliases: Record<string, string>;
   worktreePath: string;
-  requests: { method: string; path: string }[];
+  requests: FakeRequest[];
 }
 
 export const env: HeadlessEnv = { home: '', lockRoot: '', bin: '', ctrl: '', worktree: '', path: '' };
-export const server: FakeServer = { tool: 'antigravity', worktreePath: '', requests: [] };
-
-const json = (data: unknown, status = 200): Response =>
-  ({
-    ok: status >= 200 && status < 300,
-    status,
-    redirected: false,
-    headers: new Headers({ 'content-type': 'application/json' }),
-    json: () => Promise.resolve(data),
-    text: () => Promise.resolve(JSON.stringify(data)),
-  }) as unknown as Response;
+export const server: FakeServer = { tool: 'antigravity', roster: {}, defaultTool: 'antigravity', aliases: {}, worktreePath: '', requests: [] };
 
 function installServer(): void {
   global.fetch = vi.fn((input: unknown, init?: RequestInit) => {
     const url = new URL(String(input), 'http://127.0.0.1');
     const method = (init?.method ?? 'GET').toUpperCase();
-    server.requests.push({ method, path: url.pathname });
-    if (method !== 'GET') return Promise.resolve(json({ error: 'the headless path writes nothing' }, 500));
-    if (url.pathname === '/api/capabilities') {
-      return Promise.resolve(json({ serverVersion: '0.0.0-test', capabilities: ['resolve-session-target'] }));
-    }
-    if (url.pathname === `/api/worktrees/${WT}/resolve-target`) {
-      return Promise.resolve(json({ cliToolId: server.tool, instanceId: INSTANCE, resolvedBy: 'roster', conflict: null }));
-    }
-    if (url.pathname === `/api/worktrees/${WT}`) {
-      return Promise.resolve(json({ id: WT, name: WT, path: server.worktreePath, cliToolId: server.tool }));
-    }
-    if (url.pathname === '/api/asks/capabilities') {
-      return Promise.resolve(json({ protocol: 1, tools: { antigravity: false } }));
-    }
-    return Promise.resolve(json({ error: `not faked: ${url.pathname}` }, 404));
+    server.requests.push({ method, path: url.pathname, search: url.search });
+    const config = {
+      worktreeId: WT,
+      worktreePath: server.worktreePath,
+      roster: { ...server.roster, [INSTANCE]: server.tool },
+      defaultTool: server.defaultTool,
+      aliases: server.aliases,
+    };
+    return Promise.resolve(fakeResponse(answerFakeRequest(config, method, url)));
   }) as unknown as typeof fetch;
 }
 
@@ -180,6 +173,9 @@ export function installHeadlessHarness(): void {
     setOrigin('agent');
 
     server.tool = 'antigravity';
+    server.roster = {};
+    server.defaultTool = 'antigravity';
+    server.aliases = {};
     server.worktreePath = env.worktree;
     server.requests = [];
     installServer();
@@ -256,7 +252,7 @@ export function headCode(line: string | null): string | null {
 }
 
 /** Requests that were not GETs. */
-export function writes(): { method: string; path: string }[] {
+export function writes(): FakeRequest[] {
   return server.requests.filter((request) => request.method !== 'GET');
 }
 

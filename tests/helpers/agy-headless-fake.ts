@@ -113,6 +113,31 @@ export function spawnLiveProcess(): { pid: number } {
 // The fake agy
 // ---------------------------------------------------------------------------
 
+/**
+ * The shape of the fake's process group (rca-4698-ab §1-4 `brood`): no grandchild, or one
+ * grandchild in the fake's own group that obeys or ignores SIGTERM (and SIGHUP / SIGINT)
+ * and closes or holds the fake's stdout / stderr.
+ */
+export type FakeBrood =
+  | 'leader-only'
+  | 'grandchild-obeys-TERM'
+  | 'grandchild-ignores-TERM'
+  | 'grandchild-closes-stdio'
+  | 'grandchild-holds-stdio';
+
+/** What the leader does once it may end (at once, or after `release` when `block`). */
+export type FakeEnd =
+  /** Exit with `exit` (default 0). */
+  | 'exit'
+  /** Close stdout and stderr, then exit with `exit` 200 ms later. */
+  | 'close-then-exit'
+  /** Write 11 MB to stdout, then never end. */
+  | 'flood'
+  /** Never end. */
+  | 'hang'
+  /** Never end by itself; exit 0 on SIGTERM (a run stopped by --timeout whose agy then exits 0). */
+  | 'exit-0-on-TERM';
+
 /** What the fake does on its next start (read on each start). */
 export interface FakeAgyMode {
   /** Exit code (default 0). */
@@ -123,10 +148,13 @@ export interface FakeAgyMode {
   stderr?: string;
   /** Wait until the test writes `release` in the control directory. */
   block?: boolean;
-  /** Start a grandchild (in the fake's own process group) and record its pid. */
+  /** Start a grandchild that closes stdio and obeys SIGTERM (= brood `grandchild-closes-stdio`). */
   grandchild?: boolean;
+  /** The group's shape (wins over `grandchild`). */
+  brood?: FakeBrood;
+  /** How the leader ends (default `exit`). */
+  end?: FakeEnd;
 }
-
 /** One start of the fake, as it recorded itself. */
 export interface FakeLaunch {
   argv: string[];
@@ -136,6 +164,8 @@ export interface FakeLaunch {
   /** The fake's process group (equal to `pid` when it was started detached). */
   pgid: number | null;
   grandchildPid: number | null;
+  /** The sid of the leader (`ps -o sess=`), as text. */
+  sess: string | null;
 }
 
 /**
@@ -153,34 +183,63 @@ const cp = require('child_process');
 const CTRL = ${JSON.stringify(ctrlDir)};
 let mode = {};
 try { mode = JSON.parse(fs.readFileSync(path.join(CTRL, 'mode.json'), 'utf8')); } catch { mode = {}; }
+const brood = mode.brood || (mode.grandchild ? 'grandchild-closes-stdio' : 'leader-only');
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 let grandchildPid = null;
-if (mode.grandchild) {
-  const g = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+if (brood !== 'leader-only') {
+  const ignores = brood === 'grandchild-ignores-TERM' || brood === 'grandchild-holds-stdio';
+  const holds = brood === 'grandchild-obeys-TERM' || brood === 'grandchild-holds-stdio';
+  const ready = path.join(CTRL, 'grandchild-' + process.pid + '.ready');
+  const body = (ignores ? "for (const s of ['SIGTERM','SIGHUP','SIGINT']) process.on(s, () => {});" : '')
+    + 'require("fs").writeFileSync(' + JSON.stringify(ready) + ', String(process.pid)); setInterval(() => {}, 1000);';
+  const g = cp.spawn(process.execPath, ['-e', body], { stdio: holds ? ['ignore', 'inherit', 'inherit'] : 'ignore' });
   grandchildPid = g.pid;
   g.unref();
+  for (let i = 0; i < 250 && !fs.existsSync(ready); i++) sleepMs(20);
 }
 let pgid = null;
+let sess = null;
 try {
-  const ps = cp.spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' });
-  const n = Number(String(ps.stdout || '').trim());
+  const ps = cp.spawnSync('/bin/ps', ['-o', 'pgid=,sess=', '-p', String(process.pid)], { encoding: 'utf8' });
+  const parts = String(ps.stdout || '').trim().split(/\\s+/);
+  const n = Number(parts[0]);
   pgid = Number.isInteger(n) && n > 0 ? n : null;
+  sess = parts[1] === undefined ? null : parts[1];
 } catch { pgid = null; }
-const record = { argv: process.argv.slice(2), cwd: process.cwd(), env: process.env, pid: process.pid, pgid, grandchildPid };
+const record = { argv: process.argv.slice(2), cwd: process.cwd(), env: process.env, pid: process.pid, pgid, grandchildPid, sess };
 const tmp = path.join(CTRL, '.launch-' + process.pid + '.tmp');
 fs.writeFileSync(tmp, JSON.stringify(record));
 fs.renameSync(tmp, path.join(CTRL, 'launch-' + Date.now() + '-' + process.pid + '.json'));
 if (mode.stdout) process.stdout.write(mode.stdout);
 if (mode.stderr) process.stderr.write(mode.stderr);
 const code = typeof mode.exit === 'number' ? mode.exit : 0;
+const end = () => {
+  const how = mode.end || 'exit';
+  if (how === 'hang') { setInterval(() => {}, 1000); return; }
+  if (how === 'exit-0-on-TERM') { process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000); return; }
+  if (how === 'flood') {
+    const chunk = 'x'.repeat(1024 * 1024);
+    for (let i = 0; i < 11; i++) process.stdout.write(chunk);
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (how === 'close-then-exit') {
+    try { fs.closeSync(1); } catch {}
+    try { fs.closeSync(2); } catch {}
+    setTimeout(() => process.exit(code), 200);
+    return;
+  }
+  process.exitCode = code;
+};
 if (mode.block) {
   const timer = setInterval(() => {
     if (fs.existsSync(path.join(CTRL, 'release'))) {
       clearInterval(timer);
-      process.exitCode = code;
+      end();
     }
   }, 20);
 } else {
-  process.exitCode = code;
+  end();
 }
 `;
   fs.writeFileSync(file, script, { mode: 0o755 });
@@ -282,12 +341,13 @@ export function stateTextOf(root: string): string | null {
   }
 }
 
-/** The state file's record (design §11-2). */
+/** The state file's record (rca-4698-ab §1: start, limit, end; `childPid` is an earlier version's). */
 export interface AgyHeadlessState {
+  startedAt?: number;
+  limitAt?: number;
+  endedAt?: number;
   childPid?: number;
   childStartedAt?: number;
-  startedAt?: number;
-  endedAt?: number;
 }
 
 /** Write the state file as a previous run would have left it. */
@@ -343,4 +403,58 @@ export function makeDeadHolder(root: string): { pid: number; token: string } {
     throw new Error(`the dead holder did not take the lock: ${result.stdout} ${result.stderr}`);
   }
   return { pid: result.pid, token: answer.token };
+}
+
+/**
+ * A lock handed off (the core's D4) to `pid` and its group `pgid` by a process that then
+ * exited without releasing: what a CLI killed after its hand-off leaves (rca-4698-ab §1-2).
+ */
+export function makeHandedOffLock(root: string, pid: number, pgid: number): { token: string } {
+  const script = `
+const lk = await import(${JSON.stringify(LOCK_SYNC)});
+const r = lk.acquireMachineLockSync(${JSON.stringify(AGY_LOCK_NAME)}, { root: ${JSON.stringify(root)}, timeoutMs: 0 });
+const h = r.acquired ? r.handOff(${pid}, ${pgid}) : { ok: false };
+process.stdout.write(JSON.stringify({ acquired: r.acquired, ok: h.ok, token: h.token ?? null }) + '\\n');
+`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, CM_VERIFY_LOCK_ROOT: root },
+    encoding: 'utf8',
+  });
+  const answer = JSON.parse(String(result.stdout).trim()) as { acquired: boolean; ok: boolean; token: string | null };
+  if (!answer.acquired || !answer.ok || !answer.token) throw new Error(`the hand-off was not made: ${result.stdout} ${result.stderr}`);
+  return { token: answer.token };
+}
+
+/** A live process leading its own group (pid = pgid), killed by {@link killStarted}. */
+export function spawnLiveGroup(): { pid: number } {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true });
+  child.unref();
+  startedChildren.push(child);
+  trackPid(child.pid);
+  if (typeof child.pid !== 'number') throw new Error('could not start a live group');
+  return { pid: child.pid };
+}
+
+/** Whether any process is left in the group `pgid` (EPERM counts as alive). */
+export function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/** The lock's owner record with its pgid, or null. */
+export function ownerRecordOf(root: string): { pid?: number; pgid?: number; token?: string } | null {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(lockDirOf(root), 'owner'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the lock leaves a trace: its directory, a ticket in its queue, an owner. */
+export function lockTracesOf(root: string): { lockDir: boolean; tickets: number; owner: boolean } {
+  return { lockDir: fs.existsSync(lockDirOf(root)), tickets: ticketsOf(root).length, owner: ownerOf(root) !== null };
 }

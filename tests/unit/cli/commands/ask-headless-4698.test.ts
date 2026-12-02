@@ -210,7 +210,10 @@ describe('the answer (#4698 §1-8・§11-7・§11-9)', () => {
     setFakeMode(env.ctrl, { exit: 3, stdout: 'partial' });
     const result = await runAsk(headlessArgs(MESSAGE));
     expect(result.exit).toBe(36);
-    expect(result.head).toMatch(/^Error \[HEADLESS_FAILED\]: .*\b3\b/);
+    // #4698 t4 (rca-4698-ab §1-2): once agy was let run, line 1 names its process group; the failure follows it.
+    const pgid = launchesOf(env.ctrl)[0]?.pid;
+    expect(result.head).toBe(`agy started: pid ${pgid}, process group ${pgid}. To stop it and everything it started: kill -TERM -${pgid}`);
+    expect(result.stderrLines[1]).toMatch(/^Error \[HEADLESS_FAILED\]: .*\b3\b/);
     expect(launchesOf(env.ctrl)).toHaveLength(1);
   });
 

@@ -22,7 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  AGY_HEADLESS_MAX_BUFFER,
+  AGY_HEADLESS_MAX_COMBINED_OUTPUT,
   AGY_HEADLESS_MAX_MESSAGE_LENGTH,
   AGY_HEADLESS_MAX_PRINTED_OUTPUT,
   lastLines,
@@ -71,7 +71,7 @@ describe('the restated numbers equal the Schedule executor\'s (#4698 §11-9)', (
   it('message length, buffer and printed output', () => {
     expect({
       message: AGY_HEADLESS_MAX_MESSAGE_LENGTH,
-      buffer: AGY_HEADLESS_MAX_BUFFER,
+      buffer: AGY_HEADLESS_MAX_COMBINED_OUTPUT,
       printed: AGY_HEADLESS_MAX_PRINTED_OUTPUT,
     }).toEqual({ message: MAX_MESSAGE_LENGTH, buffer: MAX_OUTPUT_SIZE, printed: MAX_STORED_OUTPUT_SIZE });
   });
@@ -85,6 +85,18 @@ describe('the restated numbers equal the Schedule executor\'s (#4698 §11-9)', (
     const over = printableOutput('a'.repeat(AGY_HEADLESS_MAX_PRINTED_OUTPUT + 1));
     expect({ length: over.output.length, truncated: over.truncated }).toEqual({ length: AGY_HEADLESS_MAX_PRINTED_OUTPUT, truncated: true });
     expect(lastLines('1\n\n2\n3\n', 2)).toEqual(['2', '3']);
+  });
+
+  it('printableOutput never cuts inside a character: an incomplete UTF-8 sequence at the cut is dropped (#4698)', () => {
+    // 'あ' is 3 bytes: one ASCII byte first puts every character across the 100 KB line.
+    const text = `a${'あ'.repeat(AGY_HEADLESS_MAX_PRINTED_OUTPUT)}`;
+    const cut = printableOutput(text);
+    expect(cut.truncated).toBe(true);
+    expect(cut.output).not.toContain('\uFFFD');
+    expect(Buffer.byteLength(cut.output, 'utf-8')).toBeLessThanOrEqual(AGY_HEADLESS_MAX_PRINTED_OUTPUT);
+    expect(Buffer.byteLength(cut.output, 'utf-8')).toBeGreaterThan(AGY_HEADLESS_MAX_PRINTED_OUTPUT - 3);
+    // negative control: an ASCII text is cut at the limit itself
+    expect(printableOutput('b'.repeat(AGY_HEADLESS_MAX_PRINTED_OUTPUT + 5)).output).toHaveLength(AGY_HEADLESS_MAX_PRINTED_OUTPUT);
   });
 });
 

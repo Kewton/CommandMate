@@ -4,9 +4,9 @@
  *  - the seat table (§4-2): policy (allow / deny) × lock (empty / held by a live
  *    process / owner gone but its agy alive / owner and agy gone) × interval (no
  *    record / 59 s / 60 s) × message (plain / starting with `-`) = 48 rows;
- *  - the holder table (I8, §11-2): the lock's owner alive or gone × the recorded agy
- *    alive with the same start time, its pid reused by another process, or gone = 6
- *    rows;
+ *  - the holder table (I8, §11-2): the lock's owner alive or gone × the agy it handed
+ *    the lock to alive, its pid reused by another process, or gone = 6 rows (#4698 t4:
+ *    the seat reads no start times, so a reused pid holds it like agy's);
  *  - the flag table (I10, §11-7): each of `ask`'s flags next to `--instance agy
  *    --headless` = 8 rows (`--instance` is in every row).
  *
@@ -26,8 +26,8 @@ import {
   deadPid,
   launchesOf,
   liveTicketsOf,
-  makeDeadHolder,
-  processStartMsOf,
+  makeHandedOffLock,
+  spawnLiveGroup,
   spawnLiveHolder,
   spawnLiveProcess,
   stateTextOf,
@@ -67,22 +67,28 @@ const LONG_AGO_MS = 600_000;
 const ownLiveTickets = (): number =>
   liveTicketsOf(env.lockRoot).filter((entry) => entry.ticket === null || entry.ticket.pid === process.pid).length;
 
-/** Put the lock and the state file where the row says, the interval's times last. */
+/**
+ * Put the lock and the state file where the row says, the interval's times last.
+ * #4698 t4 (rca-4698-ab §1-2): an owner gone whose agy is alive / gone is a lock handed off
+ * to agy's group (the core's D4) by a CLI that exited; the state file holds start and end
+ * times only (an earlier version's `childPid` record is unreadable now).
+ */
 async function prepareSeat(lock: string, interval: string): Promise<void> {
   if (lock === 'held') await spawnLiveHolder(env.lockRoot);
-  if (lock === 'gone-owner-child-alive' || lock === 'gone-owner-child-gone') makeDeadHolder(env.lockRoot);
-
-  let child: { childPid: number; childStartedAt: number } | null = null;
   if (lock === 'gone-owner-child-alive') {
-    const live = spawnLiveProcess();
-    child = { childPid: live.pid, childStartedAt: (await processStartMsOf(live.pid)) ?? Date.now() };
+    const live = spawnLiveGroup();
+    makeHandedOffLock(env.lockRoot, live.pid, live.pid);
   }
-  if (lock === 'gone-owner-child-gone') child = { childPid: deadPid(), childStartedAt: Date.now() - LONG_AGO_MS };
+  if (lock === 'gone-owner-child-gone') {
+    const dead = deadPid();
+    makeHandedOffLock(env.lockRoot, dead, dead);
+  }
 
   const now = Date.now();
   const at = interval === '59s' ? now - 59_000 : interval === '60s' ? now - 60_000 : null;
-  if (at !== null) writeState(env.lockRoot, { ...(child ?? {}), startedAt: at, ...(child ? {} : { endedAt: at }) });
-  else if (child) writeState(env.lockRoot, { ...child, startedAt: now - LONG_AGO_MS });
+  if (at !== null) writeState(env.lockRoot, { startedAt: at, endedAt: at });
+  else if (lock === 'gone-owner-child-alive') writeState(env.lockRoot, { startedAt: now - LONG_AGO_MS });
+  else if (lock === 'gone-owner-child-gone') writeState(env.lockRoot, { startedAt: now - LONG_AGO_MS, endedAt: now - LONG_AGO_MS });
 }
 
 const seat = defineTableTest<SeatObservation>({
@@ -125,26 +131,18 @@ const holder = defineTableTest<HolderObservation>({
     child: {
       values: CHILDREN,
       neutral: 'gone',
-      alike: [{ value: 'alive-pid-reused', reason: '§11-2: 開始の時刻が合わない pid は別のプロセス（子は死んでいるのと同じ）' }],
     },
   },
   oracle: expectedHolder,
   run: async (row: TableRow) => {
+    // #4698 t4 (rca-4698-ab §1-2): the agy a run started holds the seat through the hand-off (pid = pgid); a pid
+    // reused by another process (one that leads no group) answers alive all the same: the seat reads no start times.
     if (row.owner === 'alive') await spawnLiveHolder(env.lockRoot);
-    else makeDeadHolder(env.lockRoot);
-
     let childPid: number;
-    let childStartedAt: number;
-    if (row.child === 'gone') {
-      childPid = deadPid();
-      childStartedAt = Date.now() - LONG_AGO_MS;
-    } else {
-      const live = spawnLiveProcess();
-      childPid = live.pid;
-      const started = (await processStartMsOf(live.pid)) ?? Date.now();
-      childStartedAt = row.child === 'alive' ? started : started - 3_600_000;
-    }
-    writeState(env.lockRoot, { childPid, childStartedAt, startedAt: Date.now() - LONG_AGO_MS });
+    if (row.child === 'gone') childPid = deadPid();
+    else childPid = row.child === 'alive' ? spawnLiveGroup().pid : spawnLiveProcess().pid;
+    if (row.owner === 'gone') makeHandedOffLock(env.lockRoot, childPid, childPid);
+    writeState(env.lockRoot, { startedAt: Date.now() - LONG_AGO_MS, endedAt: Date.now() - LONG_AGO_MS });
 
     const result = await runAsk(headlessArgs('summarize README.md'));
     return {

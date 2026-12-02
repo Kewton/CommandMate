@@ -77,7 +77,8 @@ export const CHILDREN = ['alive', 'alive-pid-reused', 'gone'] as const;
 /** I8: the lock's owner alive or gone × the recorded agy alive (same start), its pid reused, or gone. */
 export function expectedHolder(row: Record<string, unknown>): HolderObservation {
   if (row.owner === 'alive') return { exit: EXIT.seat, launches: 0, head: 'HEADLESS_BUSY' };
-  if (row.child === 'alive') return { exit: EXIT.seat, launches: 0, head: 'HEADLESS_BUSY' };
+  // #4698 t4 (rca-4698-ab S1・S2): any pid or group member that answers alive holds the seat; start times are not read.
+  if (row.child === 'alive' || row.child === 'alive-pid-reused') return { exit: EXIT.seat, launches: 0, head: 'HEADLESS_BUSY' };
   return { exit: EXIT.ok, launches: 1, head: null };
 }
 
