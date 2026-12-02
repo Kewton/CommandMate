@@ -146,12 +146,14 @@ const AS = '\x1f';
  *   linger   starts a grandchild that ignores TERM and holds stdout, then as success (review K2)
  *   big      prints a success JSON whose response is 1,000,000 "a" (review K3)
  *   flood    as orphan, then writes 17,000,000 bytes to stdout (past the 16 MB limit)
+ *   escape   starts a grandchild that leaves the group (setsid) holding stdout, then as success (r2 R2)
  */
 function fakeAgyScript(logPath: string): string {
   return [
     '#!/bin/sh',
     `LOG='${logPath}'`,
     `GATE='${path.join(path.dirname(logPath), 'gate')}'`,
+    `ESCAPED='${path.join(path.dirname(logPath), 'escaped.pid')}'`,
     'pgid=$(ps -o pgid= -p $$ | tr -d " ")',
     'hooks=$(env | grep "^CM_HOOK_" | cut -d= -f1 | tr "\\n" ",")',
     `printf '%s${FS}%s${FS}%s${FS}%s${FS}%s${FS}%s${FS}%s${FS}' "$$" "$pgid" "$(pwd -P)" "\${CM_RUN_ORIGIN-<unset>}" "\${TMUX+set}" "\${CM_WORKTREE_ID+set}" "$hooks" >> "$LOG"`,
@@ -167,6 +169,10 @@ function fakeAgyScript(logPath: string): string {
     '  linger) ( trap "" TERM; exec sleep 60 ) & echo "$OK"; exit 0 ;;',
     `  big) printf '{"conversation_id":"${CONVERSATION}","status":"SUCCESS","response":"'; head -c 1000000 /dev/zero | tr '\\000' a; printf '"}\\n'; exit 0 ;;`,
     '  flood) ( trap "" TERM; exec sleep 60 ) </dev/null >/dev/null 2>&1 & head -c 17000000 /dev/zero; sleep 60; exit 0 ;;',
+    // macOS has no setsid command: perl's POSIX::setsid (enabler-4698-lite-stop-paths S3).
+    // It writes its pid once it has left the group, and agy exits only after that.
+    '  escape) ESCAPED="$ESCAPED" perl -MPOSIX -e \'POSIX::setsid(); open(F, ">", $ENV{ESCAPED}); print F $$; close F; sleep 30\' &'
+      + ' while [ ! -s "$ESCAPED" ]; do sleep 0.05; done; echo "$OK"; exit 0 ;;',
     '  *) echo "$OK"; exit 0 ;;',
     'esac',
     '',
@@ -1022,5 +1028,411 @@ describe('ask --headless: static checks of the new sources (Issue #4698 #9, #16)
     const file = path.join(REPO, relative);
     expect(fs.existsSync(file)).toBe(true);
     expect(staticViolations(fs.readFileSync(file, 'utf8'))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review r2 (lead-disposition-4698-lite-r2, enabler-4698-lite-stop-paths): one invariant
+// over every way the run is stopped. runAgyHeadless answers only once the group is seen
+// gone (kill(-pgid, 0) is ESRCH) or the stop deadline (TERM grace + KILL grace, on the
+// monotonic clock) has run out, and says which in `groupGone`. The CLI says the group was
+// stopped, and exits 0 / 124 / 128+n, only when `groupGone`; otherwise stderr says it
+// could not be stopped and the exit is 1. A second signal while stopping skips the rest of
+// the TERM grace. Real children and the fake agy throughout; no fake clock. Where KILL
+// cannot take effect, the seam `agyHeadlessRunSeams.kill` stands in for process.kill.
+// ---------------------------------------------------------------------------
+
+type KillSeam = (pid: number, signal: NodeJS.Signals | 0) => void;
+interface RunSeams {
+  killGraceMs: number;
+  drainMs?: number;
+  kill?: KillSeam;
+}
+interface RunModule {
+  agyHeadlessRunSeams: RunSeams;
+  runAgyHeadless: (o: { cwd: string; args: string[]; timeoutMs: number }) => Promise<Record<string, unknown>>;
+}
+const ARGS = ['-p', 'hello', '--output-format', 'json'];
+
+async function runModule(): Promise<RunModule> {
+  return (await import(/* @vite-ignore */ RUN_MODULE)) as RunModule;
+}
+
+/** Patch the seams for one test; the returned function puts back exactly what was there. */
+async function patchSeams(patch: Partial<RunSeams>): Promise<() => void> {
+  const { agyHeadlessRunSeams: seams } = await runModule();
+  const saved = { ...seams };
+  Object.assign(seams, patch);
+  return () => {
+    for (const key of Object.keys(seams) as Array<keyof RunSeams>) {
+      if (!(key in saved)) delete seams[key];
+    }
+    Object.assign(seams, saved);
+  };
+}
+
+function errno(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`kill ${code}`), { code });
+}
+
+/** A kill seam that records every call and answers the group's 0 / KILL by `mode`. */
+function killSeam(mode: 'real' | 'eperm' | 'alive', calls: Array<[number, NodeJS.Signals | 0]>): KillSeam {
+  return (pid, signal) => {
+    calls.push([pid, signal]);
+    if (pid < 0 && mode === 'eperm' && (signal === 0 || signal === 'SIGKILL')) throw errno('EPERM');
+    if (pid < 0 && mode === 'alive' && signal === 0) return;
+    process.kill(pid, signal);
+  };
+}
+
+/** Kill the grandchild that left the group (mode `escape`), if it was started. */
+function killEscaped(): void {
+  const file = path.join(sandbox.root, 'escaped.pid');
+  if (!fs.existsSync(file)) return;
+  const pid = Number(fs.readFileSync(file, 'utf8').trim());
+  if (pid > 1) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // gone already
+    }
+  }
+}
+
+describe('review r2 S1–S6, S9–S10: runAgyHeadless answers with groupGone, observed', () => {
+  let restore: () => void = () => {};
+  afterEach(() => {
+    restore();
+    restore = () => {};
+    killEscaped();
+  });
+
+  it('S1 the deadline, a TERM-ignoring grandchild: groupGone true, ESRCH at the answer, within timeout + grace + ε', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'hang');
+    restore = await patchSeams({ killGraceMs: 300 });
+    const { runAgyHeadless } = await runModule();
+    const startedAt = performance.now();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 1000 });
+    const elapsed = performance.now() - startedAt;
+    const [launch] = launches();
+    const gone = groupGone(launch.pgid);
+    startedGroups.add(launch.pgid);
+
+    expect(run.timedOut).toBe(true);
+    expect(run.groupGone).toBe(true);
+    expect(gone).toBe(true);
+    expect(elapsed).toBeLessThan(1000 + 300 + 1500);
+  }, 30_000);
+
+  it('S2 agy exits 0, a TERM-ignoring grandchild holds stdout: groupGone true, ESRCH, the answer read', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'linger');
+    restore = await patchSeams({ killGraceMs: 300 });
+    const { runAgyHeadless } = await runModule();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 20_000 });
+    const [launch] = launches();
+    const gone = groupGone(launch.pgid);
+    startedGroups.add(launch.pgid);
+
+    expect(run.exitCode).toBe(0);
+    expect(run.groupGone).toBe(true);
+    expect(gone).toBe(true);
+    expect(JSON.parse(String(run.stdout))).toMatchObject({ response: RESPONSE });
+  }, 30_000);
+
+  it('S3 agy exits 0, a grandchild outside the group holds stdout: the answer does not wait a grace for the pipe', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'escape');
+    restore = await patchSeams({ killGraceMs: 2000 });
+    const { runAgyHeadless } = await runModule();
+    const startedAt = performance.now();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 20_000 });
+    const elapsed = performance.now() - startedAt;
+
+    expect(fs.existsSync(path.join(sandbox.root, 'escaped.pid'))).toBe(true);
+    expect(run.exitCode).toBe(0);
+    expect(run.groupGone).toBe(true);
+    expect(JSON.parse(String(run.stdout))).toMatchObject({ response: RESPONSE });
+    // The fake starts and exits at once; the 2000 ms grace is not waited on the pipe.
+    expect(elapsed).toBeLessThan(1500);
+  }, 30_000);
+
+  it('S4 agy writes 1 MB of JSON and exits at once: all of it is read (the short drain does not cut it)', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'big');
+    restore = await patchSeams({ killGraceMs: 300 });
+    const { runAgyHeadless } = await runModule();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 20_000 });
+
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(String(run.stdout))).toEqual({ conversation_id: CONVERSATION, status: 'SUCCESS', response: 'a'.repeat(1_000_000) });
+  }, 30_000);
+
+  it('S5 past the output limit, a TERM-ignoring grandchild: groupGone true, ESRCH at the answer', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'flood');
+    restore = await patchSeams({ killGraceMs: 300 });
+    const { runAgyHeadless } = await runModule();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 20_000 });
+    const [launch] = launches();
+    const gone = groupGone(launch.pgid);
+    startedGroups.add(launch.pgid);
+
+    expect(run.overflow).toBe(true);
+    expect(run.groupGone).toBe(true);
+    expect(gone).toBe(true);
+  }, 30_000);
+
+  it('S6 agy cannot be started: no signal sent, the listeners are back as they were, groupGone false', async () => {
+    const empty = path.join(sandbox.root, 'empty-bin');
+    fs.mkdirSync(empty);
+    vi.stubEnv('PATH', empty);
+    const calls: Array<[number, NodeJS.Signals | 0]> = [];
+    restore = await patchSeams({ killGraceMs: 300, kill: killSeam('real', calls) });
+    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+    const before = signals.map((signal) => process.listenerCount(signal));
+    const { runAgyHeadless } = await runModule();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 20_000 });
+
+    expect(String((run.spawnError as Error | null)?.message)).toContain('ENOENT');
+    expect(run.groupGone).toBe(false);
+    expect(calls).toEqual([]);
+    expect(signals.map((signal) => process.listenerCount(signal))).toEqual(before);
+  });
+
+  it('S9 KILL fails with EPERM and the group cannot be seen gone: groupGone false within TERM grace + KILL grace + ε', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'hang');
+    const calls: Array<[number, NodeJS.Signals | 0]> = [];
+    restore = await patchSeams({ killGraceMs: 300, kill: killSeam('eperm', calls) });
+    const { runAgyHeadless } = await runModule();
+    const startedAt = performance.now();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 500 });
+    const elapsed = performance.now() - startedAt;
+    for (const launch of launches()) startedGroups.add(launch.pgid);
+
+    expect(run.timedOut).toBe(true);
+    expect(run.groupGone).toBe(false);
+    const sent = calls.filter(([pid, signal]) => pid < 0 && signal !== 0).map(([, signal]) => signal);
+    expect(sent).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(elapsed).toBeLessThan(500 + 300 + 300 + 1500);
+  }, 30_000);
+
+  it('S10 the group answers kill(-pgid, 0) to the end: groupGone false within TERM grace + KILL grace + ε', async () => {
+    vi.stubEnv('FAKE_AGY_MODE', 'hang');
+    const calls: Array<[number, NodeJS.Signals | 0]> = [];
+    restore = await patchSeams({ killGraceMs: 300, kill: killSeam('alive', calls) });
+    const { runAgyHeadless } = await runModule();
+    const startedAt = performance.now();
+    const run = await runAgyHeadless({ cwd: sandbox.worktreeDir, args: ARGS, timeoutMs: 500 });
+    const elapsed = performance.now() - startedAt;
+    for (const launch of launches()) startedGroups.add(launch.pgid);
+
+    expect(run.timedOut).toBe(true);
+    expect(run.groupGone).toBe(false);
+    expect(calls.some(([pid, signal]) => pid < 0 && signal === 0)).toBe(true);
+    expect(elapsed).toBeLessThan(500 + 300 + 300 + 1500);
+  }, 30_000);
+});
+
+describe('review r2 S6–S9 through the CLI: a real process, real signals, real exit', () => {
+  interface CliRun {
+    code: number | null;
+    stdout: string;
+    stderr: string;
+    /** performance.now() when the process closed. */
+    closedAt: number;
+  }
+
+  /**
+   * Runs `ask` in another node process (as K3). `env` sets the seams there:
+   * T_GRACE_MS, T_KILL (`eperm`), T_KILL_LOG (one `<signal> <lock held>` line per kill call),
+   * T_SIGINT_IN_SPAWN_WINDOW (the SIGINT listener is called the moment it is added).
+   */
+  function startCli(argv: string[], env: Record<string, string>): { child: ReturnType<typeof spawn>; done: Promise<CliRun> } {
+    const runner = path.join(sandbox.root, 'runner-r2.mts');
+    fs.writeFileSync(runner, [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      'const [repo, wt, dir, ...argv] = process.argv.slice(2);',
+      'const json = (data) => new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });',
+      'globalThis.fetch = async (input) => {',
+      '  const { pathname } = new URL(String(input));',
+      "  if (pathname === '/api/capabilities') return json({ serverVersion: '0.0.0-test', capabilities: ['resolve-session-target'] });",
+      "  if (pathname.endsWith('/resolve-target')) return json({ cliToolId: 'antigravity', instanceId: 'antigravity', resolvedBy: 'primary', conflict: null });",
+      "  if (pathname === '/api/worktrees') return json({ worktrees: [{ id: wt, name: 'g', path: dir }], repositories: [] });",
+      "  throw new Error('unexpected request ' + pathname);",
+      '};',
+      "const { agyHeadlessRunSeams: seams } = await import(path.join(repo, 'src/cli/utils/agy-headless-run.ts'));",
+      'if (process.env.T_GRACE_MS) seams.killGraceMs = Number(process.env.T_GRACE_MS);',
+      'if (process.env.T_KILL_LOG) {',
+      "  const lock = path.join(process.env.CM_VERIFY_LOCK_ROOT, 'agy-headless.lock');",
+      '  seams.kill = (pid, signal) => {',
+      "    fs.appendFileSync(process.env.T_KILL_LOG, `${pid < 0 ? 'group' : 'pid'} ${signal} ${fs.existsSync(lock)}\\n`);",
+      "    if (pid < 0 && process.env.T_KILL === 'eperm' && (signal === 0 || signal === 'SIGKILL')) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });",
+      '    process.kill(pid, signal);',
+      '  };',
+      '}',
+      'if (process.env.T_SIGINT_IN_SPAWN_WINDOW) {',
+      '  const on = process.on.bind(process);',
+      '  let armed = true;',
+      '  process.on = (event, listener) => {',
+      '    const result = on(event, listener);',
+      "    if (armed && event === 'SIGINT' && String(new Error().stack).includes('agy-headless-run')) {",
+      '      armed = false;',
+      "      listener('SIGINT');",
+      '    }',
+      '    return result;',
+      '  };',
+      '}',
+      "const { createAskCommand } = await import(path.join(repo, 'src/cli/commands/ask.ts'));",
+      "await createAskCommand().parseAsync(['node', 'ask', ...argv]);",
+      '',
+    ].join('\n'));
+    const child = spawn(process.execPath, ['--import', 'tsx', runner, REPO, WT, sandbox.worktreeDir, ...argv], {
+      cwd: REPO,
+      env: { ...process.env, CLAUDECODE: '1', ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => out.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
+    const done = new Promise<CliRun>((resolve) => {
+      child.on('close', (code) => resolve({
+        code,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+        closedAt: performance.now(),
+      }));
+    });
+    return { child, done };
+  }
+
+  it('S7 one SIGINT while agy runs: exit 130, the group is gone and the lock released when the CLI has exited', async () => {
+    const { child, done } = startCli([...HEADLESS, '--timeout', '60'], { FAKE_AGY_MODE: 'hang', T_GRACE_MS: '300' });
+    expect(await waitFor(() => launches().length === 1, 20_000)).toBe(true);
+    const [launch] = launches();
+    startedGroups.add(launch.pgid);
+    child.kill('SIGINT');
+    const result = await done;
+
+    expect(result.code).toBe(130);
+    expect(groupGone(launch.pgid)).toBe(true);
+    expect(lockHeld()).toBe(false);
+    expect(result.stderr).toContain("Error: interrupted by SIGINT; agy's process group was stopped.");
+  }, 60_000);
+
+  it('S8 a second SIGINT while stopping skips the rest of the TERM grace: back within 1500 ms, exit 130, the group is gone', async () => {
+    const { child, done } = startCli([...HEADLESS, '--timeout', '60'], { FAKE_AGY_MODE: 'hang', T_GRACE_MS: '3000' });
+    expect(await waitFor(() => launches().length === 1, 20_000)).toBe(true);
+    const [launch] = launches();
+    startedGroups.add(launch.pgid);
+    const firstAt = performance.now();
+    child.kill('SIGINT');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    child.kill('SIGINT');
+    const result = await done;
+
+    expect(result.code).toBe(130);
+    expect(result.closedAt - firstAt).toBeLessThan(1500);
+    expect(groupGone(launch.pgid)).toBe(true);
+    expect(lockHeld()).toBe(false);
+  }, 60_000);
+
+  it('S9 KILL fails with EPERM: stderr says the group could not be stopped, exit 1 (not 124), the lock held while stopping', async () => {
+    const killLog = path.join(sandbox.root, 'kill.log');
+    const { done } = startCli([...HEADLESS, '--timeout', '1'], {
+      FAKE_AGY_MODE: 'hang', T_GRACE_MS: '300', T_KILL: 'eperm', T_KILL_LOG: killLog,
+    });
+    const result = await done;
+    for (const launch of launches()) startedGroups.add(launch.pgid);
+    const kills = fs.readFileSync(killLog, 'utf8').split('\n').filter(Boolean);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/could not stop agy's process group \(pgid \d+\)/);
+    expect(result.stderr).not.toContain('was stopped');
+    expect(kills).toContain('group SIGKILL true');
+    expect(kills.every((line) => line.endsWith(' true'))).toBe(true);
+    // The PM decision (12-02 23:32): the lock is released all the same.
+    expect(lockHeld()).toBe(false);
+  }, 60_000);
+
+  it('S6 a SIGINT while agy is failing to start: "could not be started", exit 1, never "stopped"', async () => {
+    const empty = path.join(sandbox.root, 'empty-bin');
+    fs.mkdirSync(empty);
+    // node itself is started by its absolute path; only agy is looked up on PATH.
+    const { done } = startCli(HEADLESS, { PATH: empty, T_SIGINT_IN_SPAWN_WINDOW: '1' });
+    const result = await done;
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Error: agy could not be started: spawn agy ENOENT');
+    expect(result.stderr).not.toContain('stopped');
+    expect(lockHeld()).toBe(false);
+  }, 60_000);
+});
+
+describe('review r2 S11: the stop deadline is measured on the monotonic clock', () => {
+  /** Wall-clock reads in a source, and whether it uses performance.now. */
+  function clockViolations(source: string): string[] {
+    const found: string[] = [];
+    if (/\bDate\.now\s*\(/.test(source) || /\bnew\s+Date\s*\(\s*\)/.test(source)) found.push('wall clock');
+    if (!/\bperformance\.now\s*\(/.test(source)) found.push('no performance.now');
+    return found;
+  }
+  let scratch: string | null = null;
+  afterEach(() => {
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+    scratch = null;
+  });
+
+  it('negative control: the check goes red on temp files that read the wall clock or not the monotonic one', () => {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-4698-clock-'));
+    const samples: Array<[string, string[]]> = [
+      ['const until = Date.now() + ms;\nconst t = performance.now();\n', ['wall clock']],
+      ['const at = new Date();\nconst t = performance.now();\n', ['wall clock']],
+      ['const until = ms;\n', ['no performance.now']],
+      ['const until = performance.now() + ms;\n', []],
+    ];
+    for (const [index, [text, expected]] of samples.entries()) {
+      const file = path.join(scratch, `clock-${index}.ts`);
+      fs.writeFileSync(file, text);
+      expect(clockViolations(fs.readFileSync(file, 'utf8'))).toEqual(expected);
+    }
+  });
+
+  it('src/cli/utils/agy-headless-run.ts reads no wall clock and uses performance.now', () => {
+    expect(clockViolations(fs.readFileSync(RUN_MODULE, 'utf8'))).toEqual([]);
+  });
+});
+
+describe('review r2 R4: an alias two roster rows answer to is exit 2 with the candidates', () => {
+  const AMBIGUOUS = {
+    error: "Instance 'Agy' matches 2 roster entries. Name one by its instance id.",
+    code: 'ambiguous_instance_alias',
+    issues: ['agy-1 (antigravity) — alias "Agy"', 'agy-2 (antigravity) — alias "Agy"'],
+  };
+
+  it('R4 two rows: exit 2, the server line and both candidates on stderr, nothing launched, no lock file', async () => {
+    asAgent();
+    const inner = global.fetch;
+    global.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (/\/resolve-target$/.test(new URL(String(input)).pathname)) {
+        calls.push({ url: String(input), method: 'GET' });
+        return respond(409, AMBIGUOUS);
+      }
+      return inner(input as string, init);
+    }) as typeof fetch;
+    const code = await runAsk([WT, 'hello', '--instance', 'Agy', '--headless']);
+
+    expect(code).toBe(2);
+    const lines = stderrLines();
+    expect(lines).toContain(`Error: ${AMBIGUOUS.error}`);
+    for (const candidate of AMBIGUOUS.issues) expect(lines).toContain(`  - ${candidate}`);
+    expect(launches()).toHaveLength(0);
+    expect(lockFiles()).toEqual([]);
+  });
+
+  it('R4 control: one row answers to the alias: exit 0, one launch', async () => {
+    asAgent();
+    mockServer('antigravity', 'roster', 'agy-1');
+    const code = await runAsk([WT, 'hello', '--instance', 'Agy', '--headless']);
+    expect(code).toBe(0);
+    expect(launches()).toHaveLength(1);
   });
 });
