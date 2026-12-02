@@ -274,6 +274,7 @@ import { useWorktreeDetailController } from '@/hooks/useWorktreeDetailController
 import { withToolDecisionLabels } from '@/components/worktree/prompt-decision-id';
 import { readDecisionId } from '@/lib/session/prompt-view';
 import { buildDecisionRespondBody } from '@/lib/prompt-response-body-builder';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
   readPromptResponseReply,
@@ -695,9 +696,11 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(
-              buildDecisionRespondBody(mobilePromptDecisionId, answer, activeCliTab, activeInstanceId),
-            ),
+            // Issue #4684 PR2: a new key for each press; the network's own resend carries the same key.
+            body: JSON.stringify({
+              ...buildDecisionRespondBody(mobilePromptDecisionId, answer, activeCliTab, activeInstanceId),
+              operationKey: newSendOperationKey(),
+            }),
           },
           handoffPageOperationOptions(operation),
         );

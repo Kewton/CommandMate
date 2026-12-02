@@ -12,6 +12,7 @@ import fs from 'fs';
 import path from 'path';
 import type { ChatMessage } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { SEND_OPERATION_KEY_PATTERN } from '@/types/send-operation-key';
 
 vi.mock('@/components/worktree/ChatTranscript', () => ({
   ChatTranscript: ({ messages }: { messages: Array<{ id: string }> }) => (
@@ -122,6 +123,7 @@ describe('[#2762] Plan review の承認ボタン（#3139 で確認つきの Plan
       planReviewAction: 'approve',
       cliTool: 'command-code',
       instanceId: 'command-code-2',
+      operationKey: expect.stringMatching(SEND_OPERATION_KEY_PATTERN),
     });
   });
 
