@@ -282,7 +282,7 @@ export class ApiClient {
    * reads `signal.aborted` to tell the two apart. Omitted, the request is as
    * before (no `signal` key on the fetch init). #4698: `init.redirect` likewise ('manual': a 30x is an ApiError).
    */
-  async get<T>(path: string, init?: { signal?: AbortSignal; redirect?: RequestRedirect }): Promise<T> {
+  async get<T>(path: string, init?: { signal?: AbortSignal; redirect?: 'follow' | 'manual' | 'error' }): Promise<T> {
     // Issue #3983: a client with a deadline bounds the request and its body.
     const deadline = this.startDeadline(init?.signal);
     const signal = deadline ? deadline.signal : init?.signal;
