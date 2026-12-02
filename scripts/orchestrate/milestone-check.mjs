@@ -1022,14 +1022,15 @@ function formatRow(r) {
 /**
  * The `--md` shape when a read failed before any group could be built (design §5): the
  * first line, `> 不完全:` right after it, then the five headings in their fixed order.
- * The counts are `-` because they are not known.
+ * The counts are `-` because they are not known — 先送り included when the history is not
+ * read (`--no-history`): a `0` there would say "nothing was deferred" (#4642 B4, O1).
  */
 function renderMdSkeleton({ currentTitle, unknown, history }) {
   const lines = [`## Milestone ${currentTitle}（-/- 完了）`];
   if (unknown.length > 0) lines.push(`> 不完全: ${unknown.join('; ')}`);
   for (const title of ['完了', '進行中', '残り']) lines.push(`### ${title}（-）`, '- （読めていない）');
   if (history) lines.push('### 先送り（-）', '- （読めていない）');
-  else lines.push('### 先送り（0）', '- （履歴を読んでいない）');
+  else lines.push('### 先送り（-）', '- （履歴を読んでいない）');
   lines.push('### ずれ（-）', '- （読めていない）');
   return lines.join('\n');
 }
@@ -1045,7 +1046,8 @@ function renderMd({ currentTitle, currentIssues, groups, unknown, history }) {
   section('進行中', groups.inProgress, (item) => `- #${item.issue} ${item.title} — ${item.where}`);
   section('残り', groups.remaining, (item) => `- #${item.issue} ${item.title} — ${item.where}`);
   if (history) section('先送り', groups.deferred, (item) => `- #${item.issue} ${item.title} — ${item.at}`);
-  else lines.push('### 先送り（0）', '- （履歴を読んでいない）');
+  // Not read, so not known: `-`, as in the skeleton (#4642 B4, O1). `--json` keeps `deferred: []`.
+  else lines.push('### 先送り（-）', '- （履歴を読んでいない）');
   section('ずれ', groups.drift, (item) => (item.issue === null ? `- ${item.severity} ${item.kind} — ${item.detail}` : `- ${item.severity} ${item.kind} #${item.issue} — ${item.detail}`));
   return lines.join('\n');
 }
