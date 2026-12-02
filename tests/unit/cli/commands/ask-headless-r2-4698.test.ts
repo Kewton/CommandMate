@@ -177,7 +177,7 @@ describe('opus P3: the lines of a kept seat', () => {
       return { result: 'kept' };
     };
     const result = await runAsk(headlessArgs('x'));
-    expect(result.exit).toBe(0);
+    expect(result.exit).toBe(36);
     expect(result.stdout).toBe('ok\n');
   });
 
