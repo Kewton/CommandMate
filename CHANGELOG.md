@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.60.1] - 2026-12-02
+
+> **Highlight**: 送信の「1 回押したら 1 回届く」をプロンプトの答えにも広げたリリース。ブラウザの網の層が同じ本文で黙って送り直したプロンプトの答え（`/prompt-response`・`/respond`）の 2 本目を、送信の操作の鍵 `operationKey` で止め、1 回目の答えを返すようにした（#4684。0.59.0 の `/send` と打鍵の 3 route に続く）。あわせて開発の流れの `milestone.current` を Sprint 16 にした（#4713）。
+
+### Changed
+
+- **chore(flow): `.commandmate/flow.yaml` の `milestone.current` を Sprint 16 にする** (#4713): S15 を閉じる人の決定 12-02 の S16 への移し（docs/orchestrate/milestone.md「承認の日の移しと途中の替え」の 2）。`node scripts/orchestrate/milestone-check.mjs check` は読み取り専用の助言で、`wip.total` と道具・試験・ゲートは変えない。
+
+### Fixed
+
+- **fix(send): プロンプトの答え（`/prompt-response`・`/respond`）の同じ押しの送り直しが 2 回届く問題を修正** (#4684): #4673 の送信の操作の鍵 `operationKey` を、プロンプトの答えの 2 route と、それを呼ぶ画面の 4 つの送る関数（`useWorktreeDetailController`・`TerminalSplitPaneContent` の `handlePromptRespond`、`WorktreeDetailRefactored` の `handleMobilePromptRespond`、`PlanReviewControls` の `post`）に広げた。画面は押すたびに新しい鍵を作るので、人が 2 回答えれば 2 回とも今の流れに入る。ブラウザの網の層が同じ本文で送り直した 2 本目は打たず、1 回目の答えに `replayed: true` を付けて返す（処理中なら待ち、`getSendTimeoutMs()` を過ぎたら 409 `SEND_OPERATION_IN_PROGRESS`・`sendOutcome: unknown`）。鍵は本文だけの確かめの直後・最初の `await` の前に取るので、2 本目は方針・ownership・帳簿（#3820）・Auto-Yes の印（#3821）・画面の確かめ・`answered`・`answersInFlight`（#3975）のどれにも触らない（`/respond` は `messageId`・`decisionId`・id なしの 3 つの形に分かれる前で取る）。指紋は route の名と本文で、別の route（`/send`・打鍵の 3 route を含む）や別の本文の同じ鍵は 409 `SEND_OPERATION_KEY_CONFLICT`・`not_sent` で打たない。打鍵の 3 route と同じく、1 回目が打っていない答えでも鍵を手放さず再掲する。画面は 409 `SEND_OPERATION_IN_PROGRESS` を「途中まで届いたかも。画面を見てから答え直す」の知らせで出す。鍵の無い要求（CLI の `commandmate respond`・古い画面）と `/prompt-response/strict` は今までどおり。覚えはプロセスのメモリだけで、再起動で消える（#4673 と同じ既知の制限）。
+
 ## [0.60.0] - 2026-12-02
 
 > **Highlight**: 試験と開発の段取りを固めた、製品（`src/`）の動きを変えないリリース。#4481 の Auto-Yes の拒否の表示を、読み直しの印の作り手 3 つと要求から答えの間の読みの表（64 行と 18 行）と静的ガードで縛り、CI で 2 回赤になった #4413 の陽性の対照を時間ではなく順番で作り直した（#4680）。契約に高リスクの 5 領域の表の契約（`risk`・`table`）と照合の関数 `judgeTable` を足した（判定はまだ変えない。#4664）。`milestone-check` の `--no-history` の先送りの件数を `（-）` にした（#4642）。あわせて、開発用の依存（eslint の下）の `cross-spawn` を 7.1.2 へ上げ、Security Audit の critical（GHSA-ghv9-86vm-4v8m）を閉じた（package-lock.json だけ。#4680 の PR）。
