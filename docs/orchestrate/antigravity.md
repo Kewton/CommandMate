@@ -4,9 +4,11 @@
 
 元の場所: [team.md](team.md) の「Antigravity の扱い」（#4546 で移した）。ここが運用の決まりの正。ロール・AGENTS.md・skill はここを指す。
 
-出どころ: 2026-12-01 の Google Antigravity の規約・FAQ の更新（https://antigravity.google/terms ・ https://antigravity.google/docs/faq 。改変しない agy を別のハーネスからツール・サブエージェントとして呼ぶこと、headless の CLI（`agy -p`）が "permitted under our Terms of Service" と書かれた。確かめた日 2026-12-01）と、人の決定（2026-12-01・12-02、Issue #4698）。
+出どころ: 2026-12-01 の Google Antigravity の規約・FAQ の更新（https://antigravity.google/terms ・ https://antigravity.google/docs/faq 。今の 6 条は "running the unmodified Antigravity harness through its supported interfaces" を許し、その例に別のハーネスからツール・サブエージェントとして呼ぶことと headless モードの CLI を挙げる。FAQ は、改変しない CLI を headless モード（`agy -p`）で動かすことと、別のハーネスからツール・サブエージェントとして呼ぶことを "permitted under our Terms of Service" と答える。違反の扱いは Antigravity へのアクセスの停止（再開の申し立ての道あり・Google アカウント全体には影響しない）。確かめた日 2026-12-01）と、人の決定（2026-12-01・12-02、Issue #4698）。
 
 - **許す口は 1 つ**: AI（PM・ジャッジ・リーダー・ワーカー・イネーブラー）から agy へ頼めるのは `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` だけ。依頼は作業の単位で 1 回、同時に 1 本（マシンの錠。動いていれば exit 35 で、終わってから頼み直す）。使い方は [CLI 運用ガイドの「headless の ask」](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)
+- **最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）**（Issue #4698 の「守る条件」）
+- **使い始める前に（人の手順）**: agy の設定で Interactions を Google の改善に使わせない設定にする（規約 §5、人の決定 QG）
 - **今までどおり AI からしないこと**: tmux の対話への `send`・`ask`・`respond`・relay、`/orchestrate` の宛先に antigravity を選ぶこと。Schedule・日次サマリー・agent-health の対象にすること。antigravity の instance に Auto-Yes を入れること。`agy` を直接起こすこと（`agy --version` などの読み取りも）
 - **守る条件**（Issue #4698 の「守る条件」）:
   - 改変しない公式の agy だけを使う。agy の設定で許可の確認を外さない（`--dangerously-skip-permissions` を使わない）
@@ -16,7 +18,7 @@
   - 量: 同時 1 本。週の利用上限を超えない
   - `CM_ANTIGRAVITY_USAGE=api-key` を事実と違う申告で入れない
   - 確かめた日を記録し、範囲を広げる前に規約と FAQ を取り直す
-- **人の担当**: agy の設定で Interactions を Google の改善に使わせない設定にする（規約 §5）。規約の全文をブラウザーで照合する
+- **人の担当**: 使い始める前に、agy の設定で Interactions を Google の改善に使わせない設定にする（規約 §5。上の「使い始める前に」）。規約の全文をブラウザーで照合する
 - agy の動きの試験は偽の agy（隔離のサーバー）で行う。本物が要る場面は人が端末で手で行い、結果を渡す
 - 製品の柵（#4437・#4698）が、tmux の道への AI からの送信を断る。headless の ask だけがその例外
 - 経緯: 2026-11-16 の人の決定では、当時の規約 6 条・FAQ を理由に AI から agy を一切使わないとしていた。12-01 の更新を受けて、上の 1 つの口だけを開いた

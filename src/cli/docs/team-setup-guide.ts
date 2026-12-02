@@ -49,15 +49,15 @@ Whatever phase you are in, ask before any of these:
 
 ### Antigravity (agy)
 
-Section 6 of the Google Antigravity Additional Terms of Service (https://antigravity.google/terms) and the official FAQ (https://antigravity.google/docs/faq) restrict using Antigravity through third-party software or coding agents on consumer plans. A breach can lead to account suspension. So in this team:
+Section 6 of the Google Antigravity Additional Terms of Service (https://antigravity.google/terms) and the official FAQ (https://antigravity.google/docs/faq) restrict using Antigravity through third-party software or coding agents on consumer plans. A breach can lead to account suspension. (This caution dates from the terms as of 2026-11-16; the current wording is quoted below.) So in this team:
 
-- No AI agent sends, asks, responds or relays to agy (\`commandmate send\`, \`ask\`, \`respond\`, \`--reply-to\`). That includes you.
-- The one exception: \`commandmate ask <worktree-id> "<task>" --instance <agy-instance> --headless\` (Issue #4698). Nothing is typed into agy's terminal session: the CLI runs the official \`agy -p\` once. One task per request and one at a time (exit 35 while another runs: ask again once it has ended, not over and over). Do not feed its answers into every turn of another agent.
+- No AI agent sends, asks, responds or relays to agy through its terminal session (\`commandmate send\`, \`ask\`, \`respond\`, \`--reply-to\`). That includes you.
+- The one exception: \`commandmate ask <worktree-id> "<task>" --instance <agy-instance> --headless\` (Issue #4698). Nothing is typed into agy's terminal session: the CLI runs the official \`agy -p\` once. One task per request and one at a time (exit 35 while another runs: ask again once it has ended, not over and over). Do not feed its answers into every turn of another agent. At first, only \`ask --headless\` while a person is watching (not for unattended runs, Schedules, Auto-Yes or relays).
 - Never turn on Auto Yes for agy.
 - Antigravity is never given a role that an AI agent drives: not PM, development lead, worker, reviewer or judge. It does not appear in the team table below.
 - Do not run \`agy\` yourself, not even \`agy --version\`. Ask the person whether they have it instead.
 
-The terms and the FAQ were updated on 2026-12-01: calling the unmodified agy from another harness and its headless CLI (\`agy -p\`) are described there as "permitted under our Terms of Service" (checked 2026-12-01, at the two links above). CommandMate lets an AI agent use only \`ask --headless\`; agy's terminal session stays closed to AI agents. Check the current terms and FAQ yourself before using it.
+The terms and the FAQ were updated on 2026-12-01 (checked 2026-12-01, at the two links above). Section 6 now permits "running the unmodified Antigravity harness through its supported interfaces", and gives as examples "calling it as a tool or subagent from another harness" and "using the Antigravity CLI in headless mode". The FAQ answers that running the unmodified Antigravity CLI in headless mode (\`agy -p\`) and calling it as a tool or subagent from another harness are "permitted under our Terms of Service". Under the current Section 6, violations may result in "suspension of your Antigravity access with an appeal path for re-enablement", with "no impact on your broader Google account". Of these, CommandMate lets an AI agent use only \`ask --headless\`; agy's terminal session stays closed to AI agents. Check the current terms and FAQ yourself before using it.
 
 If the person uses Antigravity, they type into it themselves. CommandMate refuses a send to agy from an agent with exit 33 unless the server declares an API-key or enterprise use; do not try to get around that refusal. This is not legal advice.
 
@@ -428,7 +428,8 @@ A Skill marked high-risk also needs \`--ack-risk <skill-id>@<version>\`: explain
 
 ## Antigravity
 
-- No agent sends, asks, responds or relays to Antigravity (agy), and Auto Yes is never turned on for it (Google Antigravity Additional Terms of Service, Section 6: https://antigravity.google/terms).
+- No agent sends, asks, responds or relays to Antigravity (agy) through its terminal session, and Auto Yes is never turned on for it (Google Antigravity Additional Terms of Service, Section 6: https://antigravity.google/terms).
+- The one exception: \`commandmate ask <worktree-id> "<task>" --instance <agy-instance> --headless\` runs the official \`agy -p\` once. One task per request, one at a time; do not feed its answers into every turn of another agent. At first, only \`ask --headless\` while a person is watching (not for unattended runs, Schedules, Auto-Yes or relays).
 \`\`\`
 
 Commit the instructions file to \`<base-branch>\` after the person agrees, so new worktrees have it.

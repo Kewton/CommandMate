@@ -861,7 +861,7 @@ exit 20 を受けたら docs/orchestrate/exit-codes.md#3-4-20-の対応 を読�
 3回目に到達したら、**Command Code 担当は 3-5 の手順で Claude（opus）に上げる**。**Claude（sonnet）担当は 3-5b の手順で opus に上げる**（3-5 の代わりに sonnet にした場合も同じ）。**Claude（opus）担当は** worker を止め、ユーザーに判断を仰ぐ。
 
 **再指示の後の裁定は `wait --verify` ではなく、`wait` → `verify --task` の 2 段で行う。** 担当によらず `wait-verify.mjs` で行う
-（Command Code・Antigravity は、再指示の送信より後の完了の合図を確かめてから検証する）。
+（Command Code・Antigravity（AI 対象外）は、再指示の送信後の完了の合図を確かめてから検証する）。
 
 ```bash
 SENT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # 再指示の send の直前に取る

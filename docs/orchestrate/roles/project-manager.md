@@ -130,7 +130,8 @@
 - 同じ画面・同じファイルを書く Issue は、計画の段階で 1 人のワーカーに 1 本の PR（Issue ごとにコミットを分ける）としてまとめる。直列にするのは、まとめると PR が大きすぎるときと、前のマージの後でないと書けないときだけ。別のファイルを書くもの（API など）は並行のまま
 
 ## Antigravity（agy）の扱い（2026-12-01・02 人の決定。#4698）
-- AI から agy へ頼むのは `commandmate ask <wt> "<依頼>" --instance <agy> --headless` だけ（作業の単位で 1 回・同時 1 本）。tmux への `send`・`ask`・`respond`・relay・`/orchestrate`、Schedule・日次サマリー・agent-health・Auto-Yes の対象、`agy` の直接の起動（`--version` も）はしない
-- 守る条件と人の担当は [antigravity.md](../antigravity.md) の冒頭。試験は偽の agy（本物が要る場面は人が端末で手で行い、結果を受け取る）
+- AI から agy へ頼むのは `commandmate ask <wt> "<依頼>" --instance <agy> --headless` だけ（作業の単位で 1 回・同時 1 本）。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）
+- tmux への `send`・`ask`・`respond`・relay・`/orchestrate`、日次サマリー・agent-health の対象、`agy` の直接の起動（`--version` も）はしない
+- Interactions を改善に使わせない設定は使い始める前に（人の手順）。守る条件・試験（偽の agy）は [antigravity.md](../antigravity.md) の冒頭
 - 製品の柵（#4437・#4698）が tmux の道を断る。headless の ask だけが例外
 

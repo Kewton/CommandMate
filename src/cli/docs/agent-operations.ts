@@ -211,9 +211,10 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   send + wait + read the reply, in one command. Name the target with --instance
   alone (--agent is for an instance the roster does not know).
     --timeout <seconds>   Maximum wait for the reply (default 1800)
-    --json                worktreeId, instanceId, cliToolId, source (history|none),
-                          reply (null when not collected), askId, attribution
-                          {state, reason, notified}, overlapped (only when true)
+    --json                An ask typed into tmux (not --headless): worktreeId,
+                          instanceId, cliToolId, source (history|none), reply (null when
+                          not collected), askId, attribution {state, reason, notified},
+                          overlapped (only when true). --headless prints another shape
     --async               Do not wait: register a relay, print its id, exit 0. The reply
                           is typed into --reply-to's composer when the turn ends.
     --reply-to <target>   <worktree-id>[@<instance-id|alias>], or 'self' (default)
@@ -223,10 +224,19 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           the worktree's directory. The one way an AI agent may ask agy
                           (one task per request; never a relay or a per-turn loop). One
                           at a time (35 when another runs); refused from a Schedule run
-                          or an unknown origin (33). Not with --agent / --async / --reply-to.
+                          or an unknown origin (33). Not with --agent / --async / --reply-to
+                          / --allow-relay-chain. At first, only 'ask --headless' while a
+                          person is watching (not for unattended runs, Schedules, Auto-Yes
+                          or relays). Its --json is agy's answer, {response, conversationId,
+                          exitCode} (exitCode is agy's own); no reply / askId / attribution
+                          and no relay ledger. Its exits: 0 answered; 1 agy failed, could
+                          not start, or its answer could not be read; 124 timeout;
+                          129 / 130 / 143 interrupted (SIGHUP / SIGINT / SIGTERM);
+                          33 and 35 below.
                           Guide: "Headless ask" in docs/en/user-guide/cli-operations-guide.md
   There is no --auto-yes on purpose. Wait ('ask') when the reply is your next step;
-  'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes are
+  'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes of an
+  ask typed into tmux (--headless has its own, listed above) are
   wait's (0 / 10 / 21 / 124) plus:
     11  UPSTREAM_FAULT  the turn never ran (ask always uses failOnUpstreamFault);
                         id=context-limit: 'instances <id> kill <instance>' and ask again;
@@ -245,8 +255,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     35  HEADLESS BUSY   --headless only: another 'ask --headless' holds the machine
                         lock; agy was not started. Ask again once it has ended (no loop)
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
-  The reply is read by the ask's own id (Issue #4344): printed only when the
-  server ties it to this ask (attribution.state "matched"; claude and codex).
+  The reply of an ask typed into tmux (not --headless) is read by the ask's own id
+  (Issue #4344): printed only when the server ties it to this ask
+  (attribution.state "matched"; claude and codex).
   Otherwise exit 0, empty stdout, reply null and one 'reply not collected' line
   on stderr (unavailable: tool_unsupported / server_unsupported / slash_command;
   ambiguous; unmatched). The pane is never read for a reply.
@@ -492,6 +503,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
          (read from the 500's reason on a server declaring prompt-answer-reason; older: the error text)
 
   Strict mode (Issue #3756) -- answer only the screen you observed:
+    (A person's step: an AI agent does not respond to agy's screen;
+    docs/orchestrate/antigravity.md.)
     commandmate prompt <id> --instance antigravity --json      # kind, token, approvalTarget
     commandmate respond <id> "Yes" --instance antigravity \\
       --expect-screen antigravity-trust --observation <token> \\

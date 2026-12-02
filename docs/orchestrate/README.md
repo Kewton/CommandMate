@@ -100,7 +100,7 @@
 - [difficulty.md](difficulty.md) — 難易度の判定（1-2b）の根拠・易しい bug の速い道（team.md §6-10）
 - [trials.md](trials.md) — 試行中の段（事前レビュー・整合性レビュー）
 - [switching.md](switching.md) — 担当の切り替え
-- [command-code.md](command-code.md)・[antigravity.md](antigravity.md) — 担当ごとの運用メモ（antigravity.md の冒頭は、私たちの運用で AI から使わない方針）
+- [command-code.md](command-code.md)・[antigravity.md](antigravity.md) — 担当ごとの運用メモ（antigravity.md の冒頭は、私たちの運用の決まりの正: AI から agy へ頼めるのは `ask --headless` だけ。最初は人が見ている間だけ）
 - [refactor.md](refactor.md) — 整理の Issue
 - [report.md](report.md) — 完了報告
 

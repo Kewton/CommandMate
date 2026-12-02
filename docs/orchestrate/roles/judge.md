@@ -100,7 +100,8 @@
 - mem が on のブランチでは、依頼を受けたら `commandmate mem now "<何をしているか・誰に何を返すか>"` を置き換える。会話の要約（compaction）の後は、続ける前に `commandmate brief` と自分の `now` を読み直す
 
 ## Antigravity（agy）の扱い（2026-12-01・02 人の決定。#4698）
-- AI から agy へ頼むのは `commandmate ask <wt> "<依頼>" --instance <agy> --headless` だけ（作業の単位で 1 回・同時 1 本）。tmux への `send`・`ask`・`respond`・relay・`/orchestrate`、Schedule・日次サマリー・agent-health・Auto-Yes の対象、`agy` の直接の起動（`--version` も）はしない
-- 守る条件と人の担当は [antigravity.md](../antigravity.md) の冒頭。試験は偽の agy（本物が要る場面は人が端末で手で行い、結果を受け取る）
+- AI から agy へ頼むのは `commandmate ask <wt> "<依頼>" --instance <agy> --headless` だけ（作業の単位で 1 回・同時 1 本）。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）
+- tmux への `send`・`ask`・`respond`・relay・`/orchestrate`、日次サマリー・agent-health の対象、`agy` の直接の起動（`--version` も）はしない
+- Interactions を改善に使わせない設定は使い始める前に（人の手順）。守る条件・試験（偽の agy）は [antigravity.md](../antigravity.md) の冒頭
 - 製品の柵（#4437・#4698）が tmux の道を断る。headless の ask だけが例外
 
