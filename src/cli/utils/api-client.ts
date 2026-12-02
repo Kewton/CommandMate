@@ -280,9 +280,9 @@ export class ApiClient {
    * Issue #3956: `init.signal` bounds the request; an aborted one throws an
    * `ApiError` like any other network failure, so a caller that set a deadline
    * reads `signal.aborted` to tell the two apart. Omitted, the request is as
-   * before (no `signal` key on the fetch init).
+   * before (no `signal` key on the fetch init). #4698: `init.redirect` likewise ('manual': a 30x is an ApiError).
    */
-  async get<T>(path: string, init?: { signal?: AbortSignal }): Promise<T> {
+  async get<T>(path: string, init?: { signal?: AbortSignal; redirect?: RequestRedirect }): Promise<T> {
     // Issue #3983: a client with a deadline bounds the request and its body.
     const deadline = this.startDeadline(init?.signal);
     const signal = deadline ? deadline.signal : init?.signal;
@@ -291,6 +291,7 @@ export class ApiClient {
         method: 'GET',
         headers: this.getHeaders(),
         ...(signal ? { signal } : {}),
+        ...(init?.redirect ? { redirect: init.redirect } : {}),
       }));
 
       if (!response.ok) {

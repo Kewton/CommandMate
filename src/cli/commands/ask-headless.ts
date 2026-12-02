@@ -7,7 +7,11 @@
  * nothing is typed into a tmux session. The server is read once, and only after the tool
  * policy allowed the run: `GET /api/worktrees/:id/resolve-target?instance=…&with=path`
  * (the roster, the worktree row; it observes no session and writes nothing — I11, the
- * static guard `headless-read-no-write-4698`). In order, stopping at the first refusal:
+ * static guard `headless-read-no-write-4698`). That one request is all that reaches the
+ * server: a redirect is not followed (`redirect: 'manual'`; a 30x is exit 2, its Location is
+ * not requested — t6, codex r3 P1-1), and the read is bounded by the command's one monotonic
+ * deadline (S8), not the client's wall-clock `withDeadline`. In order, stopping at the first
+ * refusal:
  *
  *   1. the arguments (exit 2): a flag `--headless` does not combine with (`--agent`,
  *      `--async`, `--reply-to`, `--allow-relay-chain`), an empty message, one that
@@ -41,7 +45,7 @@
 
 import { constants as osConstants } from 'node:os';
 import { ExitCode, HeadlessExitCode, ToolPolicyExitCode, WaitExitCode } from '../types';
-import { ApiClient, ApiError, isDeadlineExceeded, isValidWorktreeId } from '../utils/api-client';
+import { ApiClient, ApiError, DeadlineExceededError, isDeadlineExceeded, isValidWorktreeId } from '../utils/api-client';
 import { handleCommandError } from '../utils/command-helpers';
 import { INSTANCE_SELECTOR_ERROR, isInstanceSelector } from './instances';
 import { pendingAntigravityNotice } from '../utils/antigravity-notice';
@@ -64,12 +68,14 @@ import {
   headlessNow,
   headlessSeatPort,
   isDirectoryHere,
+  monotonicDeadline,
   monotonicNow,
   readAgyHeadlessState,
   resolveOnPath,
   seatFreed,
   type AgyHeadlessHolder,
   type AgyHeadlessSeat,
+  type MonotonicDeadline,
 } from '../../lib/antigravity/headless-lock';
 import {
   AGY_COMMAND,
@@ -314,9 +320,13 @@ function intervalRefusal(now: number): { code: typeof HEADLESS_BUSY | typeof HEA
  */
 function busySentence(heldBy: string | null, holder: AgyHeadlessHolder | null): string {
   const lock = agyHeadlessLockPath();
-  const group = holder?.pgid ?? holder?.pid ?? null;
+  // opus r3 P3: `g*/owner*` names the first owner (`owner`) and the hand-offs (`owner.h<k>`); a
+  // holder recorded without a group is said so — its pid does not lead a group of its own.
+  let where = '; look with pgrep -l -g <its pgid>';
+  if (holder?.pgid != null) where = `; its process group was ${holder.pgid}: pgrep -l -g ${holder.pgid}`;
+  else if (holder?.pid != null) where = `; its process group is not recorded (pid ${holder.pid}: ps -o pid,pgid,command -p ${holder.pid})`;
   return `Another headless agy run holds the seat on this machine${heldBy ? ` (${heldBy})` : ''}; it frees once that run's process group is gone. `
-    + `The holder is recorded in ${lock}/owner and ${agyHeadlessGenPath()}/g*/owner.*${group !== null ? `; its process group was ${group}: pgrep -l -g ${group}` : '; look with pgrep -l -g <its pgid>'}. `
+    + `The holder is recorded in ${lock}/owner and ${agyHeadlessGenPath()}/g*/owner*${where}. `
     + 'A process on that number may be another one that got the same number after the run ended: the same number alone does not show it is that run. '
     + `If it does not clear, tell a person to look (an earlier run killed with SIGKILL leaves its record there).`;
 }
@@ -336,11 +346,12 @@ async function runWithSeat(
   seat: AgyHeadlessSeat,
   message: string,
   cwd: string,
-  timeoutMs: number,
+  deadline: MonotonicDeadline,
   agyPath: string,
 ): Promise<{ result: AgyHeadlessResult; interrupted: NodeJS.Signals | null; pid: number | undefined }> {
   let interrupted: NodeJS.Signals | null = null;
-  const run = startAgyHeadless(message, { cwd, timeoutMs, agyPath, seat: headlessSeatPort(seat, headlessNow()) });
+  const timeoutMs = Math.max(1, Math.ceil(deadline.remainingMs()));
+  const run = startAgyHeadless(message, { cwd, timeoutMs, agyPath, seat: headlessSeatPort(seat, headlessNow()), deadline });
   const onSignal = (signal: NodeJS.Signals): void => {
     interrupted = interrupted ?? signal;
     run.stop(signal);
@@ -376,21 +387,37 @@ function signalExitCode(signal: NodeJS.Signals): number {
   return 128 + (typeof number === 'number' ? number : 15);
 }
 
+/**
+ * What was done to agy's process group, as a clause (codex r3 P2-4): the signals sent, a send
+ * that failed (nothing more was sent), or nothing sent (its sentry was gone first: only observed).
+ */
+export function stopClause(result: Pick<AgyHeadlessResult, 'stop' | 'stopError'>): string {
+  if (result.stop === 'failed') return `the signals to it could not be sent (${result.stopError ?? 'unknown'}); nothing more was sent, it was only observed`;
+  if (result.stop === 'observed') return 'nothing was sent to it (its sentry was gone first; it was only observed)';
+  return 'after SIGTERM and SIGKILL';
+}
+
 /** The line saying why the seat was kept, or null. */
 function seatKeptLine(result: AgyHeadlessResult, pgid: number | undefined): string | null {
   const group = typeof pgid === 'number' ? `${pgid}` : '?';
   if (result.seatKept === 'group') {
     const seen = result.group.state === 'unknown' ? `could not be observed (${result.group.code ?? 'unknown'})` : 'is still there';
-    return `Error [${HEADLESS_FAILED}]: agy's process group ${group} ${seen} after SIGTERM and SIGKILL; the seat stays with it and the next run is refused until it is gone. `
+    return `Error [${HEADLESS_FAILED}]: agy's process group ${group} ${seen}; ${stopClause(result)}. The seat stays with it and the next run is refused until it is gone. `
       + `A person can look with: pgrep -l -g ${group}`;
   }
   if (result.seatKept === 'end-record') {
     return `Error [${HEADLESS_FAILED}]: the end of the run could not be recorded (${result.recordError ?? 'unknown error'}); the seat is kept. `
       + 'The next run recovers it, and counts this run as running until its limit.';
   }
-  if (result.seatKept === 'release' && result.release === 'deferred') {
-    // opus r2 P3: the hand-off stopped half-way; the <lock> still names this CLI
+  if (result.seatKept === 'release' && result.release === 'deferred' && result.notStarted === 'hand-off') {
+    // opus r2 P3: the hand-off stopped half-way (T0 was checked); the <lock> still names this CLI
     return `Error [${HEADLESS_FAILED}]: the seat could not be released (deferred); the seat stays with this CLI's own record and is free once this CLI has exited (the next run recovers it).`;
+  }
+  if (result.seatKept === 'release' && result.release === 'deferred') {
+    // pm §3 (codex r3 P2-3): any other deferred (a number reused, an observation unknown, the
+    // generation's end not written) is not known to free when this CLI exits: kept, a person looks
+    return `Error [${HEADLESS_FAILED}]: the seat could not be released (deferred); it is kept, and whether it frees once this CLI has exited cannot be told from here. `
+      + `If the next run is refused, tell a person to look (${agyHeadlessLockPath()}/owner, ${agyHeadlessGenPath()}/g*/owner*).`;
   }
   if (result.seatKept === 'release') {
     return `Error [${HEADLESS_FAILED}]: the seat could not be released (${result.release ?? 'not released'}); it is kept with agy's process group ${group}.`;
@@ -404,6 +431,7 @@ function failureLine(result: AgyHeadlessResult): string | null {
     case 'spawn-failed':
       return `Error [${HEADLESS_FAILED}]: agy could not be started (${result.error ?? 'unknown error'}). Nothing ran.`;
     case 'not-started':
+      if (result.notStarted === 'deadline') return null;
       if (result.notStarted === 'hand-off') return `Error [${HEADLESS_FAILED}]: the seat could not be handed to agy's process group; agy was not started.`;
       if (result.notStarted === 'record-start') {
         return `Error [${HEADLESS_FAILED}]: the start of the run could not be recorded (${result.recordError ?? 'unknown error'}); agy was not started.`;
@@ -437,12 +465,13 @@ function reportRun(
   const failed = failureLine(result);
   let code: number = ExitCode.SUCCESS;
   let jsonCode: string | null = null;
+  const ranOut = result.end === 'not-started' && result.notStarted === 'deadline';
   if (run.interrupted) {
     code = signalExitCode(run.interrupted);
     jsonCode = HEADLESS_INTERRUPTED;
-    // codex r2 P2-1: what is said of the group is what was seen of it
-    const group = result.group.state === 'gone' ? "agy's process group was stopped" : "agy's process group was signalled but not seen gone";
-    lines.push(`Error [${HEADLESS_INTERRUPTED}]: this CLI got ${run.interrupted}; ${group}. Exit ${code} (128 + the signal's number).`);
+    // codex r2 P2-1 / r3 P2-4: what is said of the group is what was done to it and seen of it
+    const seen = result.group.state === 'gone' ? 'seen gone' : 'not seen gone';
+    lines.push(`Error [${HEADLESS_INTERRUPTED}]: this CLI got ${run.interrupted}; agy's process group was ${seen}, ${stopClause(result)}. Exit ${code} (128 + the signal's number).`);
     if (kept) lines.push(kept);
   } else if (kept) {
     code = HeadlessExitCode.FAILED;
@@ -450,6 +479,12 @@ function reportRun(
     lines.push(kept);
     if (failed) lines.push(failed);
     if (result.end === 'timed-out') lines.push(`Timeout: agy did not finish within ${timeoutSeconds}s.`);
+    if (ranOut) lines.push(`Timeout: ${timeoutSeconds}s ran out before agy was started. Nothing was started.`);
+  } else if (ranOut) {
+    // S8 (codex r3 P2-2): the deadline ran out right before the line to the sentry
+    code = WaitExitCode.TIMEOUT;
+    jsonCode = 'TIMEOUT';
+    lines.push(`Timeout: ${timeoutSeconds}s ran out before agy was started. Nothing was started.`);
   } else if (result.end === 'timed-out') {
     code = WaitExitCode.TIMEOUT;
     jsonCode = 'TIMEOUT';
@@ -487,6 +522,11 @@ interface ResolveTargetAnswer {
   worktreePath?: string;
 }
 
+/** The line for a redirect from resolve-target (not followed: I11 on the wire, codex r3 P1-1). */
+export function headlessRedirectError(status: number): string {
+  return `Error: --headless: the server answered resolve-target with a redirect (${status}); it is not followed (nothing else is requested). Check CM_PORT / the server's address. Nothing was started.`;
+}
+
 /** The line for a server that does not answer the path (older than this CLI). */
 export const HEADLESS_OLD_SERVER_ERROR =
   'Error: --headless: the server did not answer the worktree\'s path (resolve-target with=path); it is older than this CLI. Update and restart the server. Nothing was started.';
@@ -494,19 +534,42 @@ export const HEADLESS_OLD_SERVER_ERROR =
 /**
  * The target, in the one read (I11-b): an antigravity instance on the roster (or the
  * primary `antigravity`) and the worktree's path. Null once it has answered (exit 2).
+ *
+ * One request on the wire (t6, codex r3 P1-1): `redirect: 'manual'`, a 30x is exit 2 and its
+ * Location is never requested. Bounded by `deadline` (S8): an abort at what is left of it, timed
+ * by the event loop's monotonic clock; past it: {@link DeadlineExceededError} (124).
  */
 async function resolveHeadlessTarget(
   reader: ApiClient,
   out: Output,
   worktreeId: string,
   selector: string,
+  deadline: MonotonicDeadline,
 ): Promise<{ instanceId: string; cwd: string } | null> {
   let answer: ResolveTargetAnswer;
+  const left = deadline.remainingMs();
+  if (left <= 0) throw new DeadlineExceededError();
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), Math.ceil(left));
+  timer.unref?.();
+  // the abort also ends the wait itself (a transport that does not honour the signal)
+  const ranOut = new Promise<never>((_resolve, reject) => {
+    abort.signal.addEventListener('abort', () => reject(new DeadlineExceededError()), { once: true });
+  });
   try {
-    answer = await reader.get<ResolveTargetAnswer>(
-      `/api/worktrees/${encodeURIComponent(worktreeId)}/resolve-target?instance=${encodeURIComponent(selector)}&with=path`,
-    );
+    answer = await Promise.race([
+      reader.get<ResolveTargetAnswer>(
+        `/api/worktrees/${encodeURIComponent(worktreeId)}/resolve-target?instance=${encodeURIComponent(selector)}&with=path`,
+        { signal: abort.signal, redirect: 'manual' },
+      ),
+      ranOut,
+    ]);
   } catch (error) {
+    if (abort.signal.aborted) throw new DeadlineExceededError();
+    if (error instanceof ApiError && typeof error.statusCode === 'number' && error.statusCode >= 300 && error.statusCode < 400) {
+      argumentError(out, headlessRedirectError(error.statusCode));
+      return null;
+    }
     if (error instanceof ApiError && error.apiCode === AMBIGUOUS_INSTANCE_ALIAS_CODE) {
       argumentError(out, [
         `Error: ${error.payload?.error ?? `--instance '${selector}' is ambiguous.`}`,
@@ -515,6 +578,8 @@ async function resolveHeadlessTarget(
       return null;
     }
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
   const instanceId = answer?.instanceId ?? selector;
   if (answer?.cliToolId !== HEADLESS_TOOL) {
@@ -544,7 +609,11 @@ export async function runHeadlessAsk(
   worktreeId: string,
   message: string,
   options: HeadlessAskOptions,
-  context: { startedAt: number; startedAtMonotonic?: number; parseTimeout: (raw: string | undefined) => number },
+  /**
+   * `startedAtMonotonic`: when the command started, on {@link monotonicNow} (S8: every budget of
+   * the run counts from it). `startedAt` (the wall clock) is not read for any budget.
+   */
+  context: { startedAt?: number; startedAtMonotonic?: number; parseTimeout: (raw: string | undefined) => number },
 ): Promise<void> {
   const out: Output = { held: [] };
   const startedAtMonotonic = context.startedAtMonotonic ?? monotonicNow();
@@ -566,10 +635,10 @@ export async function runHeadlessAsk(
       return;
     }
 
-    // 3. The target: the one read, bounded by --timeout.
-    const deadlineAt = context.startedAt + timeoutSeconds * 1000;
+    // 3. The target: the one read, bounded by --timeout on the one monotonic deadline (S8).
+    const deadline = monotonicDeadline(timeoutSeconds * 1000, startedAtMonotonic);
     const client = new ApiClient({ token: options.token, onWarning: (line) => out.held.push(line) });
-    const located = await resolveHeadlessTarget(client.withDeadline(deadlineAt), out, worktreeId, options.instance as string);
+    const located = await resolveHeadlessTarget(client, out, worktreeId, options.instance as string, deadline);
     if (located === null) return;
     const { instanceId, cwd } = located;
     target = { worktreeId, instanceId, json: options.json };
@@ -609,9 +678,8 @@ export async function runHeadlessAsk(
       return;
     }
 
-    // S8: the time left is measured on the monotonic clock
-    const remaining = timeoutSeconds * 1000 - (monotonicNow() - startedAtMonotonic);
-    if (remaining <= 0) {
+    // S8: the time left is measured on the one monotonic deadline (and again right before the line)
+    if (deadline.remainingMs() <= 0) {
       releaseUnused(out, lock);
       finish(out, WaitExitCode.TIMEOUT, [`Timeout: ${timeoutSeconds}s ran out before agy was started. Nothing was started.`], options.json
         ? { worktreeId, instanceId, cliToolId: HEADLESS_TOOL, headless: true, started: false, code: 'TIMEOUT' }
@@ -631,7 +699,7 @@ export async function runHeadlessAsk(
 
     // 6. The run. The notice counts as shown from here.
     notice?.record();
-    const run = await runWithSeat(lock, message, cwd, remaining, agyPath);
+    const run = await runWithSeat(lock, message, cwd, deadline, agyPath);
     reportRun(out, run, target, timeoutSeconds, lock.warnings);
   } catch (error) {
     if (isDeadlineExceeded(error)) {

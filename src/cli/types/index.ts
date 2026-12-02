@@ -764,6 +764,60 @@ export const HeadlessExitCode = {
 } as const;
 export type HeadlessExitCode = typeof HeadlessExitCode[keyof typeof HeadlessExitCode];
 
+/** One row of {@link HEADLESS_EXIT_TABLE}: the code, its name, and its meaning in English and Japanese. */
+export interface HeadlessExitRow {
+  code: string;
+  name: string;
+  en: string;
+  ja: string;
+}
+
+/**
+ * The exits of `ask --headless` beside 0 and 2, with their meaning: the one source (Issue #4698
+ * t6, codex r3 P3-2). Every full exit table — the ja / en CLI guides and `commandmate docs
+ * --section agent-operations` — carries each row word for word (the guard
+ * `tests/unit/guards/headless-exit-table-4698.test.ts`). 33 has two contracts: the plain `ask`'s
+ * and the headless one.
+ */
+export const HEADLESS_EXIT_TABLE: readonly HeadlessExitRow[] = [
+  {
+    code: '33',
+    name: 'TOOL POLICY DENIED',
+    en: 'ask (without --headless): refused by the tool policy after the usage declaration was read; nothing typed; JSON sent:false',
+    ja: 'ask（--headless なし）: 利用申告を読んだうえで方針が断った。何も打っていない。JSON は sent:false',
+  },
+  {
+    code: '33',
+    name: 'TOOL POLICY DENIED',
+    en: 'ask --headless: refused at the start by the headless column of the tool policy (only a terminal, a CommandMate session or an AI agent); the usage declaration is not read and nothing is sent to the server; JSON started:false, refusal, instanceId:null',
+    ja: 'ask --headless: 方針の headless の列が起点で断った（端末・CommandMate のセッション・AI エージェントからだけ）。利用申告は読まず、サーバーへは何も送らない。JSON は started:false・refusal・instanceId:null',
+  },
+  {
+    code: '35',
+    name: 'HEADLESS_BUSY / HEADLESS_COOLDOWN',
+    en: "ask --headless started nothing: the seat is held by another run's agy process group, or the last run ended under 60 s ago or has no recorded end; do not retry in a loop",
+    ja: 'ask --headless は何も起こしていない: 席を別の実行の agy のプロセスグループが持っている、または前の実行の終わりから 60 秒未満か終わりの記録が無い。ループで再試行しない',
+  },
+  {
+    code: '36',
+    name: 'HEADLESS_FAILED',
+    en: 'ask --headless: agy exited non-zero, could not be started, wrote too much or was killed, or the seat was kept (its process group not seen gone, the end not recorded, the release refused)',
+    ja: 'ask --headless: agy が 0 以外で終わった・起こせなかった・出力が多すぎた・殺された、または席を保った（プロセスグループが消えたと見えない・終わりを記録できない・解放が断られた）',
+  },
+  {
+    code: '124',
+    name: 'TIMEOUT',
+    en: "ask --headless: --timeout ran out before agy started (JSON started:false, code TIMEOUT; instanceId null when the target was not resolved yet, else the resolved one) or while it ran (agy's process group was stopped)",
+    ja: 'ask --headless: agy を起こす前に --timeout が尽きた（JSON は started:false・code TIMEOUT。instanceId は宛先を解く前なら null、解いた後なら解いた instance）、または実行中に尽きた（agy のプロセスグループを止めた）',
+  },
+  {
+    code: '128+n',
+    name: 'HEADLESS_INTERRUPTED',
+    en: "ask --headless: this CLI got signal n (HUP 129, INT 130, QUIT 131, TERM 143); the line says what was sent to agy's process group and what was seen of it",
+    ja: 'ask --headless: この CLI がシグナル n を受けた（HUP 129・INT 130・QUIT 131・TERM 143）。agy のプロセスグループに何を送り、何が見えたかを行で言う',
+  },
+];
+
 /** Shared by every `roles` subcommand (Issue #4116). */
 export interface RolesOptions {
   json?: boolean;

@@ -1211,7 +1211,7 @@ agy は番人（`/bin/sh`）の子として起きます。番人は新しいプ�
 既知の限界:
 
 - 同時 1 本は **agy のプロセスグループの単位**です。孫が `setsid`・`setpgid` で群れを抜けると、席の外で動き続けます
-- CLI が SIGKILL されると agy は走り続けます（席は群れが持つので、次の実行は群れが消えるまで exit 35）。止めるには 1 行目の `kill -TERM -<pgid>`、残れば `kill -KILL -<pgid>`。席の持ち主は `<ロックの root>/agy-headless.lock/owner` と `agy-headless.gen/g*/owner.*` に pid・pgid で記録されています。見るには `pgrep -l -g <pgid>`
+- CLI が SIGKILL されると agy は走り続けます（席は群れが持つので、次の実行は群れが消えるまで exit 35）。止めるには 1 行目の `kill -TERM -<pgid>`、残れば `kill -KILL -<pgid>`。席の持ち主は `<ロックの root>/agy-headless.lock/owner` と `agy-headless.gen/g*/owner*` に pid・pgid で記録されています。見るには `pgrep -l -g <pgid>`
 - 席の持ち主は**番号**（pid・プロセスグループ）でしか分かりません。前の実行が終わった後で別のプロセスが同じ番号を得ていると、席は持たれたまま（exit 35）に見えます。35 の行は記録の場所と `pgrep -l -g` を示し、同じ番号だけではその実行だとは言えないことを書きます。消えなければ人が確かめます
 - agy の終了コードは番人のシェルの `$?` で受けます。128 を超える値は信号（128+n）と読みます（agy が自分で 129 以上で終わった場合と区別できません）
 - state ファイルは名前が無い（`lstat` が ENOENT）ときだけ「記録なし」です。リンク・ディレクトリ・FIFO などの通常ファイルでないものは信用できない（人の処置の 35）
@@ -4844,11 +4844,15 @@ commandmate ls --token your-token
 | 30 | NO_ACTIVE_SESSIONS | interruptの対象となる稼働中セッションが無い |
 | 31 | ROLE CONFLICT | ロールや名簿の競合（`name_conflict` / `name_changed` / `version_conflict` / `role_in_use` / `instance_exists` / `roster_changed`）。何も変更・送信していない。ロールを付けない `instances add` / `remove` / `alias` でも出る。例外: `remove --kill` はセッションが停止済みのことがある |
 | 32 | ROLE NOT_SENT | ロールの条件を満たさない、またはロールのために起動を拒否。本文は入力していない（`send` / `ask`） |
-| 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |
+| 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33。ask（--headless なし）: 利用申告を読んだうえで方針が断った。何も打っていない。JSON は sent:false。ask --headless: 方針の headless の列が起点で断った（端末・CommandMate のセッション・AI エージェントからだけ）。利用申告は読まず、サーバーへは何も送らない。JSON は started:false・refusal・instanceId:null |
 | 34 | SEND TARGET CHANGED | `send` / `ask` の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（409 `SEND_TARGET_CHANGED` で `sendOutcome: not_sent` のときだけ。`unknown` は 99）。名簿を読み直して送り直せる（[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） |
+| 35 | HEADLESS_BUSY / HEADLESS_COOLDOWN | ask --headless は何も起こしていない: 席を別の実行の agy のプロセスグループが持っている、または前の実行の終わりから 60 秒未満か終わりの記録が無い。ループで再試行しない |
+| 36 | HEADLESS_FAILED | ask --headless: agy が 0 以外で終わった・起こせなかった・出力が多すぎた・殺された、または席を保った（プロセスグループが消えたと見えない・終わりを記録できない・解放が断られた） |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
 | 124 | TIMEOUT | waitのタイムアウト |
+| 124 | TIMEOUT | ask --headless: agy を起こす前に --timeout が尽きた（JSON は started:false・code TIMEOUT。instanceId は宛先を解く前なら null、解いた後なら解いた instance）、または実行中に尽きた（agy のプロセスグループを止めた） |
+| 128+n | HEADLESS_INTERRUPTED | ask --headless: この CLI がシグナル n を受けた（HUP 129・INT 130・QUIT 131・TERM 143）。agy のプロセスグループに何を送り、何が見えたかを行で言う |
 
 ---
 

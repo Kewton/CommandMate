@@ -92,7 +92,13 @@ describe('codex r3 P2-4: what the CLI says of its stop', () => {
       expect(line).not.toContain('after SIGTERM and SIGKILL');
       expect(line).toContain(`pgrep -l -g ${pgid}`);
     } finally {
-      if (typeof pgid === 'number' && groupAlive(pgid)) process.kill(-pgid, 'SIGKILL');
+      if (typeof pgid === 'number' && groupAlive(pgid)) {
+        try {
+          process.kill(-pgid, 'SIGKILL');
+        } catch {
+          // gone, or only zombies left (macOS answers EPERM)
+        }
+      }
     }
   });
 

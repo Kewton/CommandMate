@@ -269,8 +269,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                         started (the server did not answer; nothing was started;
                         --json: started false, code TIMEOUT)
     128+n HEADLESS_INTERRUPTED  --headless only: this CLI got signal n (HUP 129, INT 130,
-                        QUIT 131, TERM 143); agy's process group was stopped (or the
-                        line says it was not seen gone, and the seat is kept)
+                        QUIT 131, TERM 143); the line says what was sent to agy's
+                        process group (sent / could not be sent / only observed) and
+                        whether it was seen gone (if not, the seat is kept)
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
   The reply is read by the ask's own id (Issue #4344): printed only when the
   server ties it to this ask (attribution.state "matched"; claude and codex).
@@ -809,16 +810,27 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   33  TOOL POLICY DENIED - Refused by the tool policy (antigravity without a usage declaration, Issue #4437);
                          nothing typed, no relay opened (send, ask, respond, --reply-to / --async).
                          Sending again gives the same answer: do not resend, ask a person
+  33  TOOL POLICY DENIED - ask (without --headless): refused by the tool policy after the usage declaration was
+                         read; nothing typed; JSON sent:false
+  33  TOOL POLICY DENIED - ask --headless: refused at the start by the headless column of the tool policy (only
+                         a terminal, a CommandMate session or an AI agent); the usage declaration is not read
+                         and nothing is sent to the server; JSON started:false, refusal, instanceId:null
   34  SEND TARGET CHANGED - The target changed (or could not be confirmed) mid-send and the message was not
                          delivered (send, ask: 409 SEND_TARGET_CHANGED with sendOutcome=not_sent only).
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
   35  HEADLESS_BUSY / HEADLESS_COOLDOWN - ask --headless started nothing: the seat is held by another run's agy
-                         process group (HEADLESS_BUSY) or the last run ended under 60 s ago / has no recorded end
-                         (HEADLESS_COOLDOWN). Do not retry in a loop: wait. "tell a person" lines do not clear by waiting
-  36  HEADLESS FAILED  - ask --headless: agy exited non-zero, could not be started, wrote too much, was killed, or
-                         the seat was kept (process group not seen gone / end not recorded / release refused)
+                         process group, or the last run ended under 60 s ago or has no recorded end; do not
+                         retry in a loop
+  36  HEADLESS_FAILED - ask --headless: agy exited non-zero, could not be started, wrote too much or was killed,
+                         or the seat was kept (its process group not seen gone, the end not recorded, the
+                         release refused)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
+  124 TIMEOUT - ask --headless: --timeout ran out before agy started (JSON started:false, code TIMEOUT;
+                         instanceId null when the target was not resolved yet, else the resolved one) or while
+                         it ran (agy's process group was stopped)
+  128+n HEADLESS_INTERRUPTED - ask --headless: this CLI got signal n (HUP 129, INT 130, QUIT 131, TERM 143); the
+                         line says what was sent to agy's process group and what was seen of it
 
   When one 'wait' covers several worktrees, the reported code is the highest
   priority one observed: 10 > 20 > 21 > 124.

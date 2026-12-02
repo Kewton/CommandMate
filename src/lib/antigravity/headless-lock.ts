@@ -42,7 +42,12 @@
  *
  * The records and the interval read the wall clock ({@link headlessNow}) and nothing else
  * does; every wait inside a run (the grace, the settle, the time left before agy starts) is
- * measured on the monotonic clock ({@link monotonicNow}).
+ * measured on the monotonic clock ({@link monotonicNow}). A budget is one
+ * {@link monotonicDeadline}: the command's `--timeout` (the server's read, the check right
+ * before the line to the sentry, the run) and D5's turn as the queue's head (t6, codex r3
+ * P2-2). The core's head wait reads the wall clock (its ticket carries wall-clock times for
+ * the other waiters, and stays so); the release bounds it from outside on the monotonic clock
+ * ({@link releaseAsHeadWithin}).
  *
  * ## Test seams
  *
@@ -80,7 +85,7 @@ export const AGY_HEADLESS_RUN_BOUND_MS =
 /** The test seams (see the module's header). */
 export interface AgyHeadlessSeams {
   /** The stop's waits; the poll of the group. */
-  timing: { graceMs: number; settleMs: number; pollMs: number };
+  timing: { graceMs: number; settleMs: number; pollMs: number; headMs?: number };
   /** Handed to the core (`hooks.fault`, `hooks.kill`, …): the take, the release and the stop's observation. */
   coreHooks?: Record<string, unknown>;
   /** Stands in for the state file's write (may throw). */
@@ -89,6 +94,8 @@ export interface AgyHeadlessSeams {
   now?: () => number;
   /** Stands in for the monotonic clock of the waits (ms). */
   monotonic?: () => number;
+  /** Stands in for `process.kill` of the group's TERM / KILL (may throw). */
+  sendSignal?: (target: number, signal: NodeJS.Signals) => void;
   /** Stands in for the core's `releaseAsHead`. */
   releaseAsHead?: (lockPath: string, tokens: string[]) => { result: string };
   /** Told each step of a run (`spawned` with the sentry's pid, `handed-off`, `start-recorded`, `signalled`). */
@@ -108,6 +115,50 @@ export function headlessNow(): number {
 /** The clock of every wait inside a run: monotonic, ms (S8). */
 export function monotonicNow(): number {
   return agyHeadlessSeams.monotonic ? agyHeadlessSeams.monotonic() : performance.now();
+}
+
+/** A budget on the monotonic clock (S8): what is left of `ms` since `startedAt`. */
+export interface MonotonicDeadline {
+  /** ms left (0 or less: spent). */
+  remainingMs: () => number;
+}
+
+/** The one shape of a budget (S8): `ms` from `startedAt` (default: now), on {@link monotonicNow} only. */
+export function monotonicDeadline(ms: number, startedAt: number = monotonicNow()): MonotonicDeadline {
+  return { remainingMs: () => ms - (monotonicNow() - startedAt) };
+}
+
+/** Thrown by the head's sleep once the monotonic budget is spent (it ends the core's wait). */
+class HeadBudgetSpent extends Error {}
+
+/**
+ * The core's D5 (`releaseAsHead`) with its turn bounded on the monotonic clock (S8, codex r3
+ * P2-2): the core is given what is left as its `timeoutMs` and a `sleep` that ends the wait
+ * once the budget is spent (the core marks its ticket done on the way out); a `not-head` that
+ * came early (the wall clock jumped forward) is tried again while the budget lasts. Nothing of
+ * the core is changed: its ticket keeps the wall clock's times the other waiters judge.
+ */
+export function releaseAsHeadWithin(lockPath: string, tokens: string[], options: { warn: (line: string) => void; hooks?: Record<string, unknown> }): { result: string } {
+  const budget = monotonicDeadline(agyHeadlessSeams.timing.headMs ?? (core.HEAD_BUDGET_MS as number));
+  const sleep = (ms: number): void => {
+    const left = budget.remainingMs();
+    if (left <= 0) throw new HeadBudgetSpent();
+    core.sleepSync(Math.max(1, Math.min(ms, left)));
+  };
+  for (;;) {
+    const left = budget.remainingMs();
+    if (left <= 0) return { result: 'not-head' };
+    let answer: { result: string };
+    try {
+      answer = core.releaseAsHead(lockPath, tokens, { ...options, timeoutMs: Math.ceil(left), sleep }) as { result: string };
+    } catch (error) {
+      if (error instanceof HeadBudgetSpent) return { result: 'not-head' };
+      throw error;
+    }
+    const rest = budget.remainingMs();
+    if (answer.result !== 'not-head' || rest <= 0) return answer;
+    core.sleepSync(Math.max(1, Math.min(agyHeadlessSeams.timing.pollMs, rest)));
+  }
 }
 
 /** What a release answered (the core's words, and `taken`: see the module's header). */
@@ -248,7 +299,7 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
       try {
         const head = agyHeadlessSeams.releaseAsHead
           ? agyHeadlessSeams.releaseAsHead(result.path, tokens)
-          : (core.releaseAsHead(result.path, tokens, { warn, ...(hooks ? { hooks } : {}) }) as { result: string });
+          : releaseAsHeadWithin(result.path, tokens, { warn, ...(hooks ? { hooks } : {}) });
         outcome = head.result as AgyHeadlessReleaseResult;
         if (outcome === 'kept') {
           const now = core.readOwner(result.path) as { token?: string } | null;

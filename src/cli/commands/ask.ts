@@ -85,6 +85,7 @@ import {
   reportToolPolicyDenial,
 } from '../utils/tool-policy-failure';
 import { installSendOrigin } from '../utils/send-origin';
+import { monotonicNow } from '../../lib/antigravity/headless-lock';
 import {
   headlessParseErrorLine,
   isHeadlessRequested,
@@ -625,17 +626,17 @@ instanceId, cliToolId, headless: true, output, exitCode} (plus "code" on 36 / 12
        kept (its process group was not seen gone, the run's end not recorded, the
        release refused)
   128+n  HEADLESS_INTERRUPTED: this CLI got signal n (HUP 129, INT 130, QUIT 131,
-       TERM 143); agy's process group was stopped (or said not seen gone)
+       TERM 143); the line says what was sent to agy's process group (sent /
+       could not be sent / only observed) and whether it was seen gone
 `)
     .action(async (worktreeId: string, message: string, options: AskOptions) => {
       // Issue #3983: `--timeout` counts from here, the resolution and the send
       // included.
       const commandStartedAt = Date.now();
-      // Issue #4698 (S8): the headless run measures what is left on the monotonic clock.
-      const commandStartedAtMonotonic = performance.now();
-      // Issue #4698: the headless branch has its own steps (no send, no relay, no wait).
+      // Issue #4698: the headless branch has its own steps (no send, no relay, no wait). S8: every
+      // budget of it counts on the monotonic clock from here (the guard agy-headless-owner-4698).
       if (options.headless) {
-        await runHeadlessAsk(worktreeId, message, options, { startedAt: commandStartedAt, startedAtMonotonic: commandStartedAtMonotonic, parseTimeout });
+        await runHeadlessAsk(worktreeId, message, options, { startedAtMonotonic: monotonicNow(), parseTimeout });
         return;
       }
       // Issue #4437: the target a refusal's --json names, once it is resolved.
