@@ -26,7 +26,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   routePostSiteNodesIn,
-  scannedFiles,
   type RoutePostSite,
   type RoutePostSiteNode,
 } from '../lib/send-outcome/send-post-sites-k1';
@@ -34,6 +33,7 @@ import {
   judgeKey,
   KEY_SPREAD_AFTER,
   KEY_VALUE_NOT_NEW_CALL,
+  scanRouteSitesOnce,
 } from '../lib/send-outcome/route-post-site-judge';
 
 const REPO_ROOT = process.cwd();
@@ -120,14 +120,9 @@ function sitesIn(file: string, text: string): RoutePostSiteNode[] {
   return routePostSiteNodesIn(file, text, ANSWER_ROUTES);
 }
 
-let repositoryRead: RoutePostSiteNode[] | null = null;
-
 /** The repository's sites, read once; only a file whose text names a segment is parsed. */
 function repositorySites(): RoutePostSiteNode[] {
-  repositoryRead ??= scannedFiles(REPO_ROOT)
-    .filter(({ text }) => ANSWER_ROUTES.some((segment) => text.includes(segment)))
-    .flatMap(({ file, text }) => sitesIn(file, text));
-  return repositoryRead;
+  return scanRouteSitesOnce(REPO_ROOT, ANSWER_ROUTES);
 }
 
 /** The judge of the only site in a text held in memory. */

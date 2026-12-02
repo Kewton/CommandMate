@@ -17,15 +17,41 @@
  * a branch of a conditional that is the call's argument (the split's one fetch for both routes); PR1's
  * three sites have none, so their judgement is unchanged.
  *
- * PR2's first commit (tests only) adds this module for T-G2; T-G1 (`key-route-post-sites-4684`) still
- * holds its own copy of 1・2 and moves onto this module in the second commit (design §5, §8: one
- * judge for both guards).
+ * The one judge of both guards: T-G1 (`key-route-post-sites-4684`, PR1's three routes) and T-G2
+ * (`prompt-answer-post-sites-4684`, PR2's two) — design §5, §8.
  *
- * Out of range, as K1's: a URL built by concatenation or returned by a helper is not seen.
+ * {@link scanRouteSitesOnce} reads the repository for a set of segments once per test file (the
+ * T-G1 slowness, design §8: the scan was read four times, every file parsed), and parses only the
+ * files whose text names one of the segments. Out of range, as K1's: a URL built by concatenation
+ * or returned by a helper is not seen, nor one whose segment is written with escapes.
  */
 
 import ts from 'typescript';
-import { isFunctionLike, type RoutePostSiteNode } from './send-post-sites-k1';
+import {
+  isFunctionLike,
+  routePostSiteNodesIn,
+  scannedFiles,
+  type RoutePostSiteNode,
+} from './send-post-sites-k1';
+
+const scans = new Map<string, RoutePostSiteNode[]>();
+
+/**
+ * The POST sites of the routes `segments` under `base`'s scanned roots, read once per segment set
+ * (per test file: vitest gives each file its own module). Only a file whose text names a segment is
+ * parsed — a file that does not cannot hold a literal whose last segment is one of them.
+ */
+export function scanRouteSitesOnce(base: string, segments: readonly string[]): RoutePostSiteNode[] {
+  const at = `${base}\0${segments.join('\0')}`;
+  let found = scans.get(at);
+  if (!found) {
+    found = scannedFiles(base)
+      .filter(({ text }) => segments.some((segment) => text.includes(segment)))
+      .flatMap(({ file, text }) => routePostSiteNodesIn(file, text, segments));
+    scans.set(at, found);
+  }
+  return found;
+}
 
 /** The judge's answer: whether the site carries a new key per call, and the reason when it does not. */
 export interface KeyJudgement {
@@ -87,7 +113,7 @@ function isNewKeyCall(node: ts.Node, source: ts.SourceFile): boolean {
 }
 
 /** §5's 1 and 2 (PR1's T-G1, unchanged). */
-export function judgeKeyPr1(found: RoutePostSiteNode): KeyJudgement {
+function judgeKeyPr1(found: RoutePostSiteNode): KeyJudgement {
   const literal = requestBodyLiteral(found);
   if (typeof literal === 'string') return { carries: false, reason: literal };
   if (!propertyNamed(literal, 'operationKey')) return { carries: false, reason: 'the body literal has no operationKey field' };

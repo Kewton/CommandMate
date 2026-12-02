@@ -404,6 +404,21 @@ sequenceDiagram
    `isRunning` を読まない。指紋は本文と route だけ（解決した宛先は入れない）。鍵の無い要求（CLI の
    `commandmate interrupt`・古い画面）は今までどおり。打鍵が続くと、`/send` の済みの鍵が 10 分より早く古い順に
    消えうる（既知の制限）。
+1. プロンプトの答えの 2 route への広げ（Issue #4684 PR2）: `POST /api/worktrees/:id/prompt-response`・`/respond`
+   の本文にも任意の欄 `operationKey`（同じ型・形・`newSendOperationKey()`）がある。画面の 4 つの送る関数
+   （`useWorktreeDetailController` と `TerminalSplitPaneContent` の `handlePromptRespond`・`WorktreeDetailRefactored`
+   の `handleMobilePromptRespond`・`PlanReviewControls` の `post`）は呼び出しごとに鍵を 1 つ作る。指紋は route の名
+   （`'prompt-response'`・`'respond'`）と `operationKey` を抜いた本文だけ（解決した宛先は入れない）で、覚えは
+   `/send` と同じ 1 つ。鍵は `/prompt-response` では worktree の行の確かめの後、`/respond` では `answer`・`origin` の
+   確かめの後で 3 つの形（`messageId`・`decisionId`・id なし）に分かれる前に、`await` を挟まず取る。だから同じ鍵の
+   2 本目は方針・ownership・`isRunning`・帳簿（#3820）・Auto-Yes の印（#3821）・画面の確かめ・`answered`・
+   `answersInFlight`（#3975）のどれにも触らず、1 回目の答えの再掲（`replayed: true`）か 409 になる。打鍵の 3 route
+   と同じく 1 回目が打っていない答えでも鍵を手放さない（`keepWhenNotSent`）。POST の本体は共有の口
+   `answerWithRouteOperation`（`send-operation-route.ts`）に渡し、その `finally` で鍵を終える。`/respond` は worktree id
+   の形を確かめないので、形の違う id では鍵を取らず今の流れにする。画面の読み手（`readPromptResponseReply`）は
+   409 `SEND_OPERATION_IN_PROGRESS` を「途中まで届いたかも」（`partial`）と読む。鍵の無い要求（CLI の
+   `commandmate respond`・古い画面）と `/prompt-response/strict`（CLI だけが呼び、自分の `operationId` で重複を
+   止める）は今までどおり。
 1. `sendUserMessage()`（`src/lib/session/send-user-message.ts`）が
    前回応答の確定 → 重複ガード → `ICLITool.sendMessage()` → `chat_messages` への
    user 行 INSERT → `broadcastMessage('message')` → `startPolling()` を順に行う。
