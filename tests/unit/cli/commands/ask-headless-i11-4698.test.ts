@@ -388,3 +388,116 @@ describe('the API: without `with` the route answers as before (rca-4698-r2 §1-6
     expect(await get('?instance=agy&with=other')).toEqual({ status: 200, text: '{"cliToolId":"antigravity","instanceId":"agy","resolvedBy":"roster","conflict":null}' });
   });
 });
+
+/**
+ * I11 on the wire (t6, pm-answer-4698-t5-r3 §1; codex r3 P1-1): the invariant is the requests that
+ * REACH the server — not the calls the CLI makes. A real HTTP server on 127.0.0.1 and an ephemeral
+ * port (never 3000) answers resolve-target as the row says: 200 (the real route), a 307 / 301 / 308
+ * whose Location is the list (`GET /api/worktrees?includeStatus=0`, t4's read that rewrites the
+ * expired grant), or no answer at all. Whatever reaches it is counted, and anything other than
+ * resolve-target is answered by the real routes, so a followed redirect shows in the watch. The
+ * CLI dials it with the real `fetch` (the fence of tests/setup.ts lets an ephemeral port through).
+ * 597ffe626 follows the redirects: two requests and the grant rewritten (red).
+ */
+describe('I11 on the wire: at most one request reaches the server, and nothing changes (t6)', () => {
+  type Mode = '200' | '307' | '301' | '308' | 'silent';
+  let wire: string[] = [];
+  let mode: Mode = '200';
+  let httpServer: import('node:http').Server | null = null;
+  const held: import('node:http').ServerResponse[] = [];
+
+  beforeEach(async () => {
+    const { restoreFetch } = await import('../../../helpers/mock-api');
+    restoreFetch();
+    const http = await import('node:http');
+    wire = [];
+    mode = '200';
+    httpServer = http.createServer((req, res) => {
+      wire.push(`${req.method} ${req.url}`);
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const resolving = url.pathname.endsWith('/resolve-target');
+      if (resolving && mode === 'silent') {
+        held.push(res);
+        return;
+      }
+      if (resolving && mode !== '200') {
+        res.writeHead(Number(mode), { Location: '/api/worktrees?includeStatus=0', 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      void dispatch(`http://127.0.0.1:3999${req.url}`, { method: req.method, headers: req.headers as Record<string, string> }).then(async (answer) => {
+        res.writeHead(answer.status, { 'Content-Type': 'application/json' });
+        res.end(await answer.text());
+      });
+    });
+    await new Promise<void>((resolve) => httpServer?.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as import('node:net').AddressInfo).port;
+    if (port === 3000) throw new Error('the ephemeral port came out as 3000');
+    vi.stubEnv('CM_PORT', String(port));
+    vi.stubEnv('CM_BIND', '127.0.0.1');
+  });
+
+  afterEach(async () => {
+    for (const res of held.splice(0)) res.destroy();
+    httpServer?.closeAllConnections();
+    await new Promise<void>((resolve) => (httpServer ? httpServer.close(() => resolve()) : resolve()));
+    httpServer = null;
+  });
+
+  const rows: Array<{ name: string; mode: Mode; exit: number; agy: number; extra?: string[] }> = [
+    { name: '200: the one read, then the run', mode: '200', exit: 0, agy: 1 },
+    { name: '(red) 307 to the list: exit 2, the Location is not followed', mode: '307', exit: 2, agy: 0 },
+    { name: '(red) 301 to the list: exit 2, the Location is not followed', mode: '301', exit: 2, agy: 0 },
+    { name: '(red) 308 to the list: exit 2, the Location is not followed', mode: '308', exit: 2, agy: 0 },
+    { name: 'no answer: 124 at --timeout (opus r3 P3: the pre-start 124 row)', mode: 'silent', exit: 124, agy: 0, extra: ['--timeout', '1'] },
+  ];
+
+  it.each(rows)('$name', async (row) => {
+    mode = row.mode;
+    const before = watch();
+    const result = await runAsk([...args(WT, 'agy'), ...(row.extra ?? [])]);
+    expect({ exit: result.exit, wire, changed: changes(before, watch()) }).toEqual({
+      exit: row.exit,
+      wire: [`GET /api/worktrees/${WT}/resolve-target?instance=agy&with=path`],
+      changed: [],
+    });
+    expect(launchesOf(env.ctrl)).toHaveLength(row.agy);
+    if (row.mode !== '200' && row.mode !== 'silent') {
+      expect(result.head).toMatch(new RegExp(`^Error: --headless: the server answered resolve-target with a redirect \\(${row.mode}`));
+    }
+  });
+
+  it('(red) the wall clock an hour ahead of the command\'s start: the read still has its --timeout (S8)', async () => {
+    const { runHeadlessAsk } = await import('../../../../src/cli/commands/ask-headless');
+    const { monotonicNow } = await import('@/lib/antigravity/headless-lock');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const startedAtMonotonic = monotonicNow();
+    await runHeadlessAsk(WT, 'summarize README.md', { instance: 'agy', headless: true, timeout: '30' }, {
+      startedAt: Date.now() - HOUR,
+      startedAtMonotonic,
+      parseTimeout: (raw) => Number(raw),
+    });
+    const exit = process.exitCode;
+    process.exitCode = undefined;
+    expect({ exit, wire }).toEqual({ exit: 0, wire: [`GET /api/worktrees/${WT}/resolve-target?instance=agy&with=path`] });
+  });
+
+  it('(red) the wall clock an hour behind the command\'s start, the server silent: 124 at --timeout, not an hour later (S8)', async () => {
+    const { runHeadlessAsk } = await import('../../../../src/cli/commands/ask-headless');
+    const { monotonicNow } = await import('@/lib/antigravity/headless-lock');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mode = 'silent';
+    const startedAtMonotonic = monotonicNow();
+    const outcome = await Promise.race([
+      runHeadlessAsk(WT, 'summarize README.md', { instance: 'agy', headless: true, timeout: '1' }, {
+        startedAt: Date.now() + HOUR,
+        startedAtMonotonic,
+        parseTimeout: (raw) => Number(raw),
+      }).then(() => 'answered'),
+      new Promise((resolve) => setTimeout(() => resolve('hung'), 4_000)),
+    ]);
+    const exit = process.exitCode;
+    process.exitCode = undefined;
+    expect({ outcome, exit }).toEqual({ outcome: 'answered', exit: 124 });
+  });
+});

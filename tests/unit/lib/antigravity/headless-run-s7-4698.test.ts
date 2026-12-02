@@ -91,7 +91,7 @@ function fakeDeps(sentry: FakeSentry, sent: Sent[], observe: (n: number) => Grou
 }
 
 /** S7's judge: every signal to the group was sent while P was held. */
-const judgeS7 = (sent: Sent[]): string[] => sent.filter((s) => s.target < 0 && !s.held).map((s) => `S7: ${s.signal} to ${s.target} after the sentry's exit`);
+const judgeS7 = (sent: Sent[]): string[] => sent.filter((s) => (!Number.isInteger(s.target) || s.target < 0) && !s.held).map((s) => `S7: ${s.signal} to ${s.target} after the sentry's exit`);
 
 /** fa83674db's drain (the negative control): TERM, then KILL when alive, to the number, unconditionally. */
 async function oldDrain(pgid: number, deps: AgyHeadlessDeps): Promise<GroupObservation> {

@@ -19,7 +19,9 @@
  *      `decideHeadlessToolPolicy(` comes before `new ApiClient(`.
  *
  * What this guarantees, and what not (as #4226's guard says it): direct calls and references,
- * import aliases, namespace members, module-level variables whose initializer is a call (the
+ * import aliases (an fs writer under another name included, t6), namespace members, assignments to
+ * a module-level variable or through its properties and `++` / `--` on one, a Map / Set write
+ * through a property of a module-level variable (t6, codex r3 P3-1), module-level variables whose initializer is a call (the
  * initializer is followed), methods of object literals inside a reached function (the
  * function's whole body is read, nested functions included). Not followed: dynamic calls
  * (computed names, `.call` / `.apply`, lookups by string), a function handed as a value and
@@ -216,6 +218,34 @@ function walkFrom(program: ts.Program, entryFile: string, entryName: string): Wa
 const WRITE_SQL = /\b(INSERT|UPDATE|DELETE|REPLACE)\b/i;
 const FS_WRITE = /\b(write\w*|append\w*|rename\w*|unlink\w*|mkdir\w*|rm|rmSync|rmdir\w*|copyFile\w*|symlink\w*|truncate\w*|chmod\w*)$/;
 
+/** The name an identifier has in `fs` / `fs/promises` when it was imported from there (under any name), else null. */
+function nodeFsName(checker: ts.TypeChecker, id: ts.Identifier): string | null {
+  const local = checker.getSymbolAtLocation(id);
+  if (!local || !(local.flags & ts.SymbolFlags.Alias)) return null;
+  const decl = local.declarations?.[0];
+  if (!decl || !ts.isImportSpecifier(decl)) return null;
+  const spec = decl.parent.parent.parent.moduleSpecifier;
+  if (!ts.isStringLiteral(spec) || !/^(node:)?fs(\/promises)?$/.test(spec.text)) return null;
+  return (decl.propertyName ?? decl.name).text;
+}
+
+/**
+ * The module-level variable an expression writes through (`x`, `x.p`, `x.p.q`, `x[i]`), or null —
+ * a local, a parameter, `this` or anything declared inside the reached body `within` is not one.
+ */
+function moduleRoot(checker: ts.TypeChecker, target: ts.Expression, within: ts.Node): string | null {
+  let root: ts.Expression = target;
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root) || ts.isNonNullExpression(root)) root = root.expression;
+  if (!ts.isIdentifier(root)) return null;
+  let symbol = checker.getSymbolAtLocation(root);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  const decl = symbol?.declarations?.[0];
+  if (!decl || !ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) || !ts.isVariableStatement(decl.parent.parent)) return null;
+  if (!ts.isSourceFile(decl.parent.parent.parent)) return null;
+  if (decl.getSourceFile() === within.getSourceFile() && decl.pos >= within.pos && decl.end <= within.end) return null;
+  return root.text;
+}
+
 /** The writes found in one reached body, as `file#name: what`. */
 function writersIn(checker: ts.TypeChecker, key: string, node: Body): string[] {
   const out: string[] = [];
@@ -238,6 +268,28 @@ function writersIn(checker: ts.TypeChecker, key: string, node: Body): string[] {
     }
     if (ts.isCallExpression(child) && ts.isIdentifier(child.expression) && /^(writeFile|writeFileSync|appendFile|appendFileSync|renameSync|unlinkSync|mkdirSync|rmSync)$/.test(child.expression.text)) {
       out.push(`${key}: ${child.expression.text}(`);
+    }
+    // t6 (codex r3 P3-1): an fs writer imported under another name (`import { writeFileSync as keep }`).
+    if (ts.isCallExpression(child) && ts.isIdentifier(child.expression)) {
+      const original = nodeFsName(checker, child.expression);
+      if (original !== null && original !== child.expression.text && FS_WRITE.test(original)) out.push(`${key}: ${child.expression.text}( (fs ${original})`);
+    }
+    // t6 (codex r3 P3-1, opus r3 P3): an assignment to a module-level variable or to a property of one
+    // (`x = …`, `x += …`, `obj.p = …`, `x++`), and a Map / Set write through a property of one (`state.map.set(`).
+    if (ts.isBinaryExpression(child) && child.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && child.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const root = moduleRoot(checker, child.left, node);
+      if (root !== null && !allowed.includes(root)) out.push(`${key}: ${child.left.getText()} ${child.operatorToken.getText()}`);
+    }
+    if ((ts.isPrefixUnaryExpression(child) || ts.isPostfixUnaryExpression(child)) && (child.operator === ts.SyntaxKind.PlusPlusToken || child.operator === ts.SyntaxKind.MinusMinusToken)) {
+      const root = moduleRoot(checker, child.operand, node);
+      if (root !== null && !allowed.includes(root)) out.push(`${key}: ${child.getText()}`);
+    }
+    if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) && ['set', 'delete', 'clear', 'add'].includes(child.expression.name.text)) {
+      const receiver = child.expression.expression;
+      if (ts.isPropertyAccessExpression(receiver)) {
+        const root = moduleRoot(checker, receiver, node);
+        if (root !== null && !allowed.includes(root)) out.push(`${key}: ${receiver.getText()}.${child.expression.name.text}(`);
+      }
     }
     ts.forEachChild(child, visit);
   };
@@ -307,6 +359,31 @@ describe('I11-c: resolve-target\'s GET reaches no writer (rca-4698-r2 §1-3 (c))
     const verdict = judge(ROUTE, overrides);
     expect(verdict.writers.some((line) => line.startsWith('src/app/api/worktrees/[id]/resolve-target/route.ts#GET: prepare('))).toBe(true);
     expect(verdict.writers).toContain('src/app/api/worktrees/[id]/resolve-target/route.ts#GET: .run(');
+  });
+
+  it('positive control (t6, codex r3 P3-1): an fs writer imported under another name is red', () => {
+    const overrides = changed(ROUTE, (text) =>
+      text
+        .replace("import { createLogger } from '@/lib/logger';", "import { createLogger } from '@/lib/logger';\nimport { writeFileSync as keepNote } from 'fs';")
+        .replace('    const db = getDbInstance();', "    keepNote('/nonexistent/x', id);\n    const db = getDbInstance();"),
+    );
+    expect(judge(ROUTE, overrides).writers).toContain('src/app/api/worktrees/[id]/resolve-target/route.ts#GET: keepNote( (fs writeFileSync)');
+  });
+
+  it('positive control (t6, codex r3 P3-1・opus r3 P3): an assignment to a module variable, ++ on one and a Map write through its property are red', () => {
+    const overrides = changed(ROUTE, (text) =>
+      text
+        .replace("import { createLogger } from '@/lib/logger';", "import { createLogger } from '@/lib/logger';\nlet lastSeen = '';\nlet reads = 0;\nconst memo = { byId: new Map<string, number>() };")
+        .replace('    const db = getDbInstance();', "    lastSeen = id;\n    reads++;\n    memo.byId.set(id, reads);\n    const db = getDbInstance();"),
+    );
+    const writers = judge(ROUTE, overrides).writers;
+    expect(writers).toEqual(
+      expect.arrayContaining([
+        'src/app/api/worktrees/[id]/resolve-target/route.ts#GET: lastSeen =',
+        'src/app/api/worktrees/[id]/resolve-target/route.ts#GET: reads++',
+        'src/app/api/worktrees/[id]/resolve-target/route.ts#GET: memo.byId.set(',
+      ]),
+    );
   });
 
   it('positive control: the worktree list\'s GET (t4\'s read) as the entry is red', () => {

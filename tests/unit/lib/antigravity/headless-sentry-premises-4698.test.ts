@@ -174,3 +174,52 @@ describe('(iii) while the sentry lives, -P is its own group', () => {
     await new Promise<void>((resolve) => sentry.once('exit', () => resolve()));
   });
 });
+
+/**
+ * t6 (opus r3 P3): (i) with the SHIPPED script, and an agy that does not install a handler of its
+ * own (a `/bin/sh` loop of `sleep`, no `trap`): an ignored TERM would be inherited and the loop would
+ * outlive the TERM. The status on fd 3 is 143 (128 + TERM) before any KILL.
+ */
+describe('(i) with the shipped AGY_HEADLESS_SENTRY_SCRIPT (opus r3 P3)', () => {
+  it('a trap-less agy (sleep loop) ends on the group\'s SIGTERM: fd 3 says 143, no KILL sent', async () => {
+    const { AGY_HEADLESS_SENTRY_SCRIPT, AGY_HEADLESS_SENTRY_SHELL } = await import('@/lib/antigravity/headless-run');
+    const agy = path.join(dir, 'agy-sleeps');
+    fs.writeFileSync(agy, '#!/bin/sh\nwhile :; do sleep 1; done\n', { mode: 0o755 });
+    const child = spawn(AGY_HEADLESS_SENTRY_SHELL, ['-c', AGY_HEADLESS_SENTRY_SCRIPT, agy, '-p', 'x'], {
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore', 'pipe'],
+    });
+    started.push(child);
+    let status = '';
+    const statusDone = new Promise<void>((resolve) => {
+      const fd3 = child.stdio[3] as NodeJS.ReadableStream;
+      fd3.on('data', (chunk: Buffer) => {
+        status += chunk.toString('utf8');
+      });
+      fd3.on('end', () => resolve());
+      fd3.on('error', () => resolve());
+    });
+    child.stdin?.write('go\n');
+    await sleep(300);
+    process.kill(-(child.pid as number), 'SIGTERM');
+    const outcome = await Promise.race([statusDone.then(() => 'ended'), sleep(3_000).then(() => 'hung')]);
+    expect(outcome).toBe('ended');
+    expect(status.trim()).toBe('143');
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
+  });
+});
+
+/**
+ * t6 (opus r3 P3): the stop reads the group with `/usr/bin/pgrep` and the brood rows with `/bin/ps`
+ * (procps on Linux). A runner without them would turn rows red for another reason: say it plainly.
+ */
+describe('the tools the stop and the rows read (opus r3 P3: procps on Linux)', () => {
+  it.each([
+    ['/usr/bin/pgrep', ['-f', 'node']],
+    ['/bin/ps', ['-o', 'pid=', '-p', String(process.pid)]],
+  ])('%s is there and answers', (tool, args) => {
+    expect(fs.existsSync(tool), `${tool} is missing: install procps (Linux) — the headless stop and these rows read it`).toBe(true);
+    expect(execFileSync(tool, args, { encoding: 'utf8' }).trim().length, `${tool} answered nothing`).toBeGreaterThan(0);
+  });
+});
