@@ -42,6 +42,17 @@ const DECISION_NOT_FOUND = 'decision_not_found';
  */
 export const ANSWER_INPUT_LOST_REASON = 'answer_input_lost';
 
+/**
+ * Issue #4684 PR2 (Q10): the `code` of the 409 a resend of a press gets when the
+ * press's first request is still running past the wait (`getSendTimeoutMs()`):
+ * whether that first one typed the answer is not known, and it may be typing it
+ * still. Read as part-way (`partial`), so the user looks before answering again —
+ * on a 409 only (review a P3-2: the same code on another status is not this answer).
+ * Restated from `@/types/send-operation-key` (`SEND_OPERATION_IN_PROGRESS_CODE`);
+ * a unit test keeps the two equal.
+ */
+export const SEND_OPERATION_IN_PROGRESS_REPLY_CODE = 'SEND_OPERATION_IN_PROGRESS';
+
 /** The fields of a reply body this module reads. */
 interface PromptResponseReplyBody {
   success?: unknown;
@@ -62,8 +73,9 @@ export interface PromptResponseReply {
    * Issue #4031: a `failed` answer that was stopped part-way — the reply says
    * `reason: answer_input_lost` and `keysSent: true` — so some of its keys may
    * be on the pane. Answering again blindly could type them twice; the user is
-   * told to look first ({@link PROMPT_RESPONSE_PARTIAL_NOTICE}). False for
-   * every other reply.
+   * told to look first ({@link PROMPT_RESPONSE_PARTIAL_NOTICE}). Issue #4684
+   * PR2: also a 409 `SEND_OPERATION_IN_PROGRESS` (the press's first request is
+   * still running past the wait). False for every other reply.
    */
   partial: boolean;
 }
@@ -88,7 +100,8 @@ export async function readPromptResponseReply(response: Response): Promise<Promp
   }
   const names = fields.code === DECISION_NOT_FOUND || fields.reason === DECISION_NOT_FOUND;
   if (response.status === 404 && names) return { outcome: 'refused', body, partial: false };
-  const partial = fields.reason === ANSWER_INPUT_LOST_REASON && fields.keysSent === true;
+  const partial = (fields.reason === ANSWER_INPUT_LOST_REASON && fields.keysSent === true)
+    || (response.status === 409 && fields.code === SEND_OPERATION_IN_PROGRESS_REPLY_CODE);
   return { outcome: 'failed', body, partial };
 }
 

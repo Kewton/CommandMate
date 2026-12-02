@@ -112,6 +112,7 @@ import {
 } from '@/components/worktree/terminal-split-pane-content/pane-gates';
 import { buildComposerTarget } from '@/components/worktree/terminal-split-pane-content/composer-target';
 import { buildDecisionRespondBody, buildPromptResponseBody } from '@/lib/prompt-response-body-builder';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
   readPromptResponseReply,
@@ -701,7 +702,9 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
+            // Issue #4684 PR2: a new key for each press, in the one body both routes are sent — so
+            // neither route's branch can go without it. The network's own resend carries the same key.
+            body: JSON.stringify({ ...requestBody, operationKey: newSendOperationKey() }),
           },
           handoffPageOperationOptions(operation),
         );
