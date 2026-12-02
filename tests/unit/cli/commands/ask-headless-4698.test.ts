@@ -1436,3 +1436,88 @@ describe('review r2 R4: an alias two roster rows answer to is exit 2 with the ca
     expect(launches()).toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// r3 T2・T3 (review b r3 P2-2, P3-1): when the group could not be stopped, the stderr says
+// what happened to the lock (only "released" is "The lock is released"), and the advice to
+// end the group by its PGID asks to check that the PGID's rows are still agy first. The
+// group is kept "alive" by the kill seam (as S10); the real lock core is made to answer
+// `deferred` (an owner it cannot read) or to throw (a lock dir it cannot remove) by changing
+// permissions in the sandbox while the lock is held, put back before the sandbox goes.
+// ---------------------------------------------------------------------------
+
+describe('review r3 T2・T3: "could not stop" says what happened to the lock and to check the PGID', () => {
+  let restore: () => void = () => {};
+  const chmodded: Array<[string, number]> = [];
+  afterEach(() => {
+    restore();
+    restore = () => {};
+    for (const [file, mode] of chmodded.splice(0)) fs.chmodSync(file, mode);
+  });
+
+  /** ask through the CLI with the group never seen gone; `sabotage` runs once, the lock held. */
+  async function askUnstoppable(sabotage: () => void): Promise<{ code: number; stderr: string[] }> {
+    asAgent();
+    vi.stubEnv('FAKE_AGY_MODE', 'hang');
+    const calls: Array<[number, NodeJS.Signals | 0]> = [];
+    const alive = killSeam('alive', calls);
+    let done = false;
+    restore = await patchSeams({
+      killGraceMs: 300,
+      kill: (pid, signal) => {
+        if (!done) {
+          done = true;
+          expect(lockHeld()).toBe(true);
+          sabotage();
+        }
+        alive(pid, signal);
+      },
+    });
+    const code = await runAsk([...HEADLESS, '--timeout', '1']);
+    for (const launch of launches()) startedGroups.add(launch.pgid);
+    return { code, stderr: stderrLines() };
+  }
+  const lockDir = (): string => path.join(sandbox.lockRoot, `${LOCK_NAME}.lock`);
+  const chmod = (file: string, mode: number): void => {
+    chmodded.unshift([file, fs.statSync(file).mode & 0o777]);
+    fs.chmodSync(file, mode);
+  };
+  const notReleased = (lines: string[]): string[] => lines.filter((line) => line.includes(`the lock ${LOCK_NAME} was not released`));
+
+  it('T2 release answers deferred (an owner it cannot read): exit 1, "could not stop", never "The lock is released", "was not released" once', async () => {
+    const { code, stderr } = await askUnstoppable(() => chmod(path.join(lockDir(), 'owner'), 0o000));
+
+    expect(code).toBe(1);
+    expect(stderr.join('\n')).toContain("could not stop agy's process group");
+    expect(stderr.join('\n')).not.toContain('The lock is released');
+    expect(notReleased(stderr)).toHaveLength(1);
+    expect(notReleased(stderr)[0]).toContain('(deferred)');
+  }, 30_000);
+
+  it('T2 release throws (a lock dir it cannot remove): exit 1, "could not stop", never "The lock is released", "was not released" once', async () => {
+    const { code, stderr } = await askUnstoppable(() => chmod(sandbox.lockRoot, 0o555));
+
+    expect(code).toBe(1);
+    expect(stderr.join('\n')).toContain("could not stop agy's process group");
+    expect(stderr.join('\n')).not.toContain('The lock is released');
+    expect(notReleased(stderr)).toHaveLength(1);
+  }, 30_000);
+
+  it('T2 control: release answers released: exit 1, "could not stop" says "The lock is released", nothing about "was not released"', async () => {
+    const { code, stderr } = await askUnstoppable(() => {});
+
+    expect(code).toBe(1);
+    expect(stderr.join('\n')).toContain("could not stop agy's process group");
+    expect(stderr.join('\n')).toContain('The lock is released');
+    expect(notReleased(stderr)).toEqual([]);
+    expect(lockHeld()).toBe(false);
+  }, 30_000);
+
+  it('T3 the "could not stop" advice asks to check the PGID is still agy (ps -o pid,pgid,command) before kill -KILL', async () => {
+    const { stderr } = await askUnstoppable(() => {});
+    const advice = stderr.find((line) => line.includes("could not stop agy's process group")) ?? '';
+
+    expect(advice).toContain('ps -o pid,pgid,command');
+    expect(advice.indexOf('ps -o pid,pgid,command')).toBeLessThan(advice.indexOf('kill -KILL -'));
+  }, 30_000);
+});
