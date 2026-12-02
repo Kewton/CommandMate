@@ -7,15 +7,16 @@
  * `personal` (PM Q1; 33), both before any request; the target (2: an antigravity
  * instance the roster or its name gives, and the path from
  * `GET /api/worktrees?includeStatus=0`, bounded by `--timeout`); the machine lock (35, or
- * 1 when it cannot be read); the run (0 / 1 / 124 / 128+n). The lock is released before
- * any exit, and the exit waits for stdout and stderr to be written out (K3).
+ * 1 when it cannot be read); the run (0 / 1 / 124 / 128+n; 1 whenever agy's group could not be
+ * seen gone, review r2 R1). The lock is released before any exit, and the exit waits for
+ * stdout and stderr to be written out (K3).
  *
  * @module cli/commands/ask-headless
  */
 
 import { ExitCode, HeadlessExitCode, WaitExitCode } from '../types';
 import type { WorktreeListResponse } from '../types/api-responses';
-import { ApiClient, isValidWorktreeId } from '../utils/api-client';
+import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
 import { handleCommandError } from '../utils/command-helpers';
 import { INSTANCE_SELECTOR_ERROR, isInstanceSelector } from './instances';
 import { resolveSessionTarget, type CliSessionTarget } from '../utils/session-target';
@@ -52,6 +53,9 @@ const MAX_HEADLESS_TIMEOUT_SECONDS = 86_400;
 
 /** agy failed, its answer could not be read, or the lock could not be (PM Q5: never agy's own code, which may be 124 / 33 …). */
 const AGY_FAILED_EXIT = 1;
+
+/** The resolve-target 409 for an alias two roster rows answer to (as `resolveInstanceTarget` reads it). */
+const AMBIGUOUS_INSTANCE_ALIAS_CODE = 'ambiguous_instance_alias';
 
 /** Exit code of a CLI ended by a signal: 128 + its number. */
 const SIGNAL_EXITS: Readonly<Record<string, number>> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
@@ -195,61 +199,40 @@ function namesAgy(target: CliSessionTarget | null): boolean {
 /** Print the run's answer and exit. Called with the lock released. */
 async function report(run: AgyHeadlessRun, timeoutSeconds: number, json: boolean | undefined): Promise<void> {
   const answer: AgyHeadlessAnswer | null = run.spawnError ? null : parseAgyHeadlessOutput(run.stdout);
-  const printJson = (): void => {
-    if (json) {
-      console.log(JSON.stringify({
-        response: answer?.response ?? null,
-        conversationId: answer?.conversationId ?? null,
-        exitCode: run.exitCode,
-      }, null, 2));
-    }
-  };
-
-  if (run.interrupted) {
-    console.error(`Error: interrupted by ${run.interrupted}; agy's process group was stopped.`);
-    printJson();
-    await exitFlushed(SIGNAL_EXITS[run.interrupted] ?? ExitCode.UNEXPECTED_ERROR);
-    return;
+  // The first that holds. "Stopped" (and 0 / 124 / 128+n) only once the group was seen gone
+  // (review r2 R1); a run never started had no group, so it says neither.
+  const failures: ReadonlyArray<readonly [unknown, () => string[], number]> = [
+    [run.spawnError, () => [`Error: agy could not be started: ${run.spawnError?.message}`], AGY_FAILED_EXIT],
+    [!run.groupGone, () => [
+      `Error: could not stop agy's process group (pgid ${run.pgid}): it was still there after SIGTERM and SIGKILL. `
+      + `The lock is released; end it yourself (kill -KILL -${run.pgid}) before the next ask --headless.`,
+    ], AGY_FAILED_EXIT],
+    [run.interrupted, () => [`Error: interrupted by ${run.interrupted}; agy's process group was stopped.`], SIGNAL_EXITS[run.interrupted ?? ''] ?? ExitCode.UNEXPECTED_ERROR],
+    [run.timedOut, () => [`Timeout: agy did not finish within ${timeoutSeconds}s; its process group was stopped.`], WaitExitCode.TIMEOUT],
+    [run.overflow, () => ['Error: agy wrote more output than ask --headless keeps; its process group was stopped.'], AGY_FAILED_EXIT],
+    [run.exitCode !== 0, () => [
+      `Error: agy exited with ${run.exitCode === null ? `signal ${run.signal ?? 'unknown'}` : `code ${run.exitCode}`}.`,
+      ...lastLines(run.stderr).filter((line) => line !== ''),
+    ], AGY_FAILED_EXIT],
+    [answer === null, () => ['Error: could not read the JSON agy printed. The last lines of its stdout:', ...lastLines(run.stdout)], AGY_FAILED_EXIT],
+  ];
+  const failure = failures.find(([holds]) => Boolean(holds));
+  if (failure) {
+    for (const line of failure[1]()) console.error(line);
+  } else if (answer) {
+    if (answer.status !== null && answer.status !== 'SUCCESS') console.error(`Warning: agy reported status ${answer.status}.`);
+    if (answer.conversationId !== null) console.error(`conversation: ${answer.conversationId}`);
   }
-  if (run.timedOut) {
-    console.error(`Timeout: agy did not finish within ${timeoutSeconds}s; its process group was stopped.`);
-    printJson();
-    await exitFlushed(WaitExitCode.TIMEOUT);
-    return;
+  if (json) {
+    console.log(JSON.stringify({
+      response: answer?.response ?? null,
+      conversationId: answer?.conversationId ?? null,
+      exitCode: run.exitCode,
+    }, null, 2));
+  } else if (!failure) {
+    console.log(answer?.response);
   }
-  if (run.spawnError) {
-    console.error(`Error: agy could not be started: ${run.spawnError.message}`);
-    printJson();
-    await exitFlushed(AGY_FAILED_EXIT);
-    return;
-  }
-  if (run.overflow) {
-    console.error('Error: agy wrote more output than ask --headless keeps; its process group was stopped.');
-    printJson();
-    await exitFlushed(AGY_FAILED_EXIT);
-    return;
-  }
-  if (run.exitCode !== 0) {
-    console.error(`Error: agy exited with ${run.exitCode === null ? `signal ${run.signal ?? 'unknown'}` : `code ${run.exitCode}`}.`);
-    for (const line of lastLines(run.stderr)) if (line !== '') console.error(line);
-    printJson();
-    await exitFlushed(AGY_FAILED_EXIT);
-    return;
-  }
-  if (answer === null) {
-    console.error('Error: could not read the JSON agy printed. The last lines of its stdout:');
-    for (const line of lastLines(run.stdout)) console.error(line);
-    printJson();
-    await exitFlushed(AGY_FAILED_EXIT);
-    return;
-  }
-  if (answer.status !== null && answer.status !== 'SUCCESS') {
-    console.error(`Warning: agy reported status ${answer.status}.`);
-  }
-  if (answer.conversationId !== null) console.error(`conversation: ${answer.conversationId}`);
-  if (json) printJson();
-  else console.log(answer.response);
-  await exitFlushed(ExitCode.SUCCESS);
+  await exitFlushed(failure?.[2] ?? ExitCode.SUCCESS);
 }
 
 /** `ask --headless` (and `ask --mode` / `--conversation`, which it refuses without `--headless`). */
@@ -272,6 +255,12 @@ export async function runHeadlessAsk(worktreeId: string, message: string, option
     target = await resolveSessionTarget(client.withDeadline(deadlineAt), worktreeId, { instanceId: options.instance });
     if (namesAgy(target)) cwd = await readWorktreePath(client.withDeadline(deadlineAt), worktreeId);
   } catch (error) {
+    // Review r2 R4: as resolveInstanceTarget, exit 2 with every candidate, never a pick.
+    if (error instanceof ApiError && error.apiCode === AMBIGUOUS_INSTANCE_ALIAS_CODE) {
+      await argumentError(`Error: ${error.payload?.error ?? `--instance '${options.instance}' is ambiguous.`}`
+        + (error.payload?.issues ?? []).map((candidate) => `\n  - ${candidate}`).join(''));
+      return;
+    }
     handleCommandError(error);
   }
   if (!namesAgy(target)) {

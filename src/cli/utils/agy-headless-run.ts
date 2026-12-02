@@ -5,8 +5,9 @@
  * past which the whole group gets SIGTERM, then SIGKILL after `killGraceMs` (SIGINT /
  * SIGTERM / SIGHUP to this CLI, and agy's own exit, end the group the same way). The child's env is the
  * sanitized one without the asking session's identity, with `CM_RUN_ORIGIN=schedule`.
- * Known limit (PM Q2): a SIGKILLed CLI leaves agy's group running, and the recovered lock
- * lets the next run overlap it; a grandchild that leaves the group is not stopped.
+ * Known limits (PM Q2, review r2 R1・R6): a SIGKILLed CLI leaves agy's group running, and the
+ * recovered lock lets the next run overlap it; a grandchild that leaves the group is not
+ * stopped; a group KILL cannot end is reported, not waited on; a reused PGID is not told apart.
  *
  * @module cli/utils/agy-headless-run
  */
@@ -32,9 +33,16 @@ export const AGY_HEADLESS_MAX_MESSAGE_LENGTH = 10_000;
 /** The most output kept from agy (stdout and stderr together); past it the group is stopped. */
 export const AGY_HEADLESS_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
-/** Replaceable in tests: the grace between the group's SIGTERM and its SIGKILL. */
+/** Replaceable in tests. */
 export const agyHeadlessRunSeams = {
+  /** The grace between the group's SIGTERM and its SIGKILL, and after the SIGKILL. */
   killGraceMs: 5_000,
+  /** Once the group is gone, how long its pipes may stay open (a grandchild outside it). */
+  drainMs: 200,
+  /** Every signal to the group and every look at it go through here. */
+  kill: (pid: number, signal: NodeJS.Signals | 0): void => {
+    process.kill(pid, signal);
+  },
 };
 
 /** The variables naming the session that asked: the child is not that session. */
@@ -120,52 +128,65 @@ export interface AgyHeadlessRun {
   overflow: boolean;
   /** agy could not be started (ENOENT, a missing cwd, ...). */
   spawnError: Error | null;
-}
-
-/**
- * Signal the whole group led by `pgid`. A group already gone (ESRCH) is fine; any other
- * failure (EPERM on a group of zombies, on Darwin) is not thrown either.
- */
-function signalGroup(pgid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    // gone, or not ours to signal
-  }
+  /** agy's pid, the group's id; null when it never started. */
+  pgid: number | null;
+  /**
+   * The group was seen gone (ESRCH) before this answer. False when it was still there at the
+   * end of the stop deadline (KILL refused, an unkillable wait), or when agy never started.
+   */
+  groupGone: boolean;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Wait up to `ms` until nothing of the group led by `pgid` is left (ESRCH); whether it is gone. */
-async function groupEnded(pgid: number, ms: number): Promise<boolean> {
-  const until = Date.now() + ms;
+/** Whether nothing of the group led by `pgid` is left: ESRCH only (EPERM, or no error, is not gone). */
+function groupGone(pgid: number): boolean {
+  try {
+    agyHeadlessRunSeams.kill(-pgid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/**
+ * Wait until the group is seen gone, `ms` have passed on the monotonic clock, or
+ * `hurried()` (a second signal); whether it was seen gone.
+ */
+async function watchGroup(pgid: number, ms: number, hurried: () => boolean = () => false): Promise<boolean> {
+  const until = performance.now() + ms;
   for (;;) {
-    try {
-      process.kill(-pgid, 0);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
-    }
-    if (Date.now() >= until) return false;
+    if (groupGone(pgid)) return true;
+    if (hurried() || performance.now() >= until) return false;
     await sleep(20);
   }
 }
 
-/** SIGTERM to what is left of the group, then SIGKILL once the grace has passed (review K1, K2). */
-async function endGroup(pgid: number): Promise<void> {
-  if (await groupEnded(pgid, 0)) return;
-  signalGroup(pgid, 'SIGTERM');
-  if (await groupEnded(pgid, agyHeadlessRunSeams.killGraceMs)) return;
-  signalGroup(pgid, 'SIGKILL');
-  await groupEnded(pgid, agyHeadlessRunSeams.killGraceMs);
+/**
+ * The one owner of stopping the group (review r2 R1・R2・R3): SIGTERM, the grace (cut short
+ * by `hurried`), SIGKILL, the grace again. Whether the group was seen gone; a failed send
+ * (gone, EPERM) is not thrown, the look after it decides.
+ */
+async function endGroup(pgid: number, hurried: () => boolean): Promise<boolean> {
+  for (const [signal, cut] of [['SIGTERM', hurried], ['SIGKILL', undefined]] as const) {
+    try {
+      agyHeadlessRunSeams.kill(-pgid, signal);
+    } catch {
+      // gone, or not ours to signal: the look decides
+    }
+    if (await watchGroup(pgid, agyHeadlessRunSeams.killGraceMs, cut)) return true;
+  }
+  return false;
 }
 
 const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 /**
- * Start agy once. Answers only after its group is ended — when agy exits, at the deadline,
- * on a signal or past the output limit: TERM, the grace, KILL — so the lock is never
- * released with the group alive. Output pipes a grandchild outside the group still holds
- * are not waited on past one more grace. Never rejects: every way it ends is in the answer.
+ * Start agy once. When agy exits, at the deadline, on a signal or past the output limit, its
+ * group is ended (TERM, the grace, KILL, the grace) and the answer comes only once the group
+ * is seen gone or that has run out — `groupGone` says which. A second signal skips the rest
+ * of the TERM grace. Once the group is gone its pipes get `drainMs` more (a grandchild
+ * outside it may hold them); otherwise none. Never rejects: every way it ends is in the answer.
  */
 export function runAgyHeadless(options: {
   cwd: string;
@@ -186,9 +207,12 @@ export function runAgyHeadless(options: {
       interrupted: null,
       overflow: false,
       spawnError: null,
+      pgid: null,
+      groupGone: false,
     };
     let deadline: ReturnType<typeof setTimeout> | null = null;
     let ending = false;
+    let hurry = false;
 
     const child = spawn(AGY_COMMAND, [...options.args], {
       cwd: options.cwd,
@@ -197,6 +221,7 @@ export function runAgyHeadless(options: {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const closed = new Promise<void>((done) => child.once('close', () => done()));
+    run.pgid = child.pid ?? null;
 
     const finish = (): void => {
       for (const signal of FORWARDED_SIGNALS) process.removeListener(signal, onSignal);
@@ -212,8 +237,8 @@ export function runAgyHeadless(options: {
       if (deadline) clearTimeout(deadline);
       const pgid = child.pid;
       void (async () => {
-        await endGroup(pgid);
-        await Promise.race([closed, sleep(agyHeadlessRunSeams.killGraceMs)]);
+        run.groupGone = await endGroup(pgid, () => hurry);
+        await Promise.race([closed, sleep(run.groupGone ? agyHeadlessRunSeams.drainMs : 0)]);
         child.stdout?.destroy();
         child.stderr?.destroy();
         finish();
@@ -222,6 +247,8 @@ export function runAgyHeadless(options: {
 
     function onSignal(signal: NodeJS.Signals): void {
       if (run.interrupted === null) run.interrupted = signal;
+      // A second signal while stopping: on to the KILL (its look is not skipped).
+      if (ending) hurry = true;
       end();
     }
     for (const signal of FORWARDED_SIGNALS) process.on(signal, onSignal);

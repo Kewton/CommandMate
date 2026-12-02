@@ -1012,18 +1012,20 @@ agy's child process carries `CM_RUN_ORIGIN=schedule`, so agy cannot ask agy agai
 It does not combine with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain`; a body starting with `-` or over 10,000 characters is exit 2.
 
 - **One at a time**: the machine lock `agy-headless` is taken without waiting. When another `ask --headless` is running it is **exit 35** (nothing started; ask again once it has ended)
-- **Timeout**: past `--timeout` (default 1800 s, 1-86400) agy's whole process group gets SIGTERM, then SIGKILL if anything is left after a 5 s grace; the lock is released once the group is gone, and the exit is 124. After agy ends by itself, what it left in its group is ended the same way before the CLI returns (the answer stays agy's exit code and JSON)
+- **Timeout**: past `--timeout` (default 1800 s, 1-86400) agy's whole process group gets SIGTERM, then SIGKILL if anything is left after a 5 s grace; the lock is released once the group is seen gone (`kill(-pgid, 0)` is ESRCH), and the exit is 124. After agy ends by itself, what it left in its group is ended the same way before the CLI returns (the answer stays agy's exit code and JSON). A second Ctrl-C while stopping skips the rest of the grace and goes on to SIGKILL. When the group is still not seen gone 5 s after SIGKILL, stderr says "could not stop agy's process group (pgid N)" and the exit is 1 (the lock is released; 1 whatever the cause)
 - agy exiting non-zero, or JSON that cannot be read, is exit 1 (`--json`'s `exitCode` carries agy's value)
 - Known limit: when the CLI is SIGKILLed, agy's process group may be left running; the lock is recovered, so the next run may overlap it
+- Known limit: a group SIGKILL cannot end (EPERM, an uninterruptible wait) is not stopped. It is the exit 1 above and the lock is released, so the next run may overlap it (end it with `kill -KILL -<pgid>` before asking again)
+- Known limit: the group is watched by its PGID number only; once it is gone, the same number given to another group is not told apart
 
 Headless exit codes (some differ from the tmux `ask` table below):
 
 - **0**: agy answered; stdout is the `response`
-- **1**: agy exited non-zero (`--json`'s `exitCode` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, or the lock could not be read (stderr says which). → Read stderr
+- **1**: agy exited non-zero (`--json`'s `exitCode` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, or agy's group could not be stopped (stderr says which). → Read stderr
 - **2**: Bad arguments, or the target is not an agy instance; nothing was started. → Fix the arguments or `--instance`
 - **33**: The origin is a Schedule run or unknown. **Not about the declaration** (`CM_ANTIGRAVITY_USAGE` does not lift it); nothing was started. → Ask from a terminal or an AI session
 - **35**: Another `ask --headless` holds the lock; nothing was started. → Ask again once it has ended
-- **124**: `--timeout` ran out. When stderr says "ran out before agy was started", agy was **not started** (the reads used it up); "did not finish within" means agy's group was stopped. → Ask again with a fitting `--timeout` (`capture` shows nothing of it)
+- **124**: `--timeout` ran out. When stderr says "ran out before agy was started", agy was **not started** (the reads used it up); "did not finish within" means agy's group was stopped; "--timeout reached before the server answered" means it ran out while reading the target or the list, and agy was **not started**. → Ask again with a fitting `--timeout` (`capture` shows nothing of it)
 - **129 / 130 / 143**: The CLI got SIGHUP / SIGINT / SIGTERM and stopped agy's group
 
 ### The reply is read by this ask's id (Issue #4344)
@@ -1080,11 +1082,11 @@ The chat History does not show the id line.
 | 11 | **UPSTREAM_FAULT**: the turn never ran. stderr and `--json` carry `id=…` (`ask` always runs with `failOnUpstreamFault: true`). `id=context-limit`: the conversation is over the model's limit — `instances <id> kill <instance>` and ask again in a fresh session. `id=model-capacity`: send to another instance or model (#3936) | Wait a while or change the target, then ask again |
 | 21 | Nothing was running to ask | Check the roster with `instances <id>` |
 | 32 | **ROLE NOT_SENT**: the role condition does not hold; the body was not typed | Review the role settings |
-| 33 | **TOOL POLICY DENIED**: the guard refused a send or an `--async` relay to antigravity; nothing was typed ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). `--json` has `sent: false` and `refusal`. A `--headless` 33 is not about the declaration (the headless exit codes above) | Do not resend; ask a person whether a declaration is needed. `auto-yes --enable` refusals are also 33 |
+| 33 | **TOOL POLICY DENIED**: the guard refused a send or an `--async` relay to antigravity; nothing was typed ([Guard on sends to Antigravity](#guard-on-sends-to-antigravity-issue-4437)). `--json` has `sent: false` and `refusal`. A `--headless` 33 is not about the declaration (the headless exit codes above) | Do not resend; ask a person whether a declaration is needed (a `--headless` 33 is not lifted by a declaration: ask from a terminal or an AI session). `auto-yes --enable` refusals are also 33 |
 | 34 | **SEND TARGET CHANGED**: the target changed (or could not be confirmed) mid-send, so the send was stopped and the message was not delivered (`sendOutcome: not_sent`; [When the target changes mid-send](#when-the-target-changes-mid-send-issue-4534)) | Read the roster again, then ask again. `sendOutcome: unknown` is 99 (check the pane first) |
 | 35 | **HEADLESS BUSY** (`--headless` only): another `ask --headless` is running; agy was not started | Ask again once it has ended (do not retry in a loop) |
 | 99 | Unexpected error | — |
-| 124 | Timed out. When the send itself returned past the deadline, the message **was sent** (stderr says so). With `--headless`, see the headless exit codes above (stderr tells before start from while running) | Look with `capture <id> --instance <id> --pane --tail 80`; **do not resend** |
+| 124 | Timed out. When the send itself returned past the deadline, the message **was sent** (stderr says so). With `--headless`, see the headless exit codes above (stderr tells before start from while running) | Look with `capture <id> --instance <id> --pane --tail 80`; **do not resend** (`--headless` shows nothing in `capture`: follow the headless exit codes above) |
 
 ### Related sections
 
@@ -3795,7 +3797,7 @@ commandmate ls --token your-token
 | Code | Name | Meaning |
 |:----:|------|---------|
 | 0 | SUCCESS | Completed successfully |
-| 1 | DEPENDENCY_ERROR | Server not running / no usable remote provider (`remote`) / `ask --headless`: agy failed or the lock could not be read ([Headless ask](#headless-ask---headless-issue-4698)) |
+| 1 | DEPENDENCY_ERROR | Server not running / no usable remote provider (`remote`) / `ask --headless`: agy failed, the lock could not be read, or agy's group could not be stopped ([Headless ask](#headless-ask---headless-issue-4698)) |
 | 2 | CONFIG_ERROR | Validation error (invalid agent, duration, etc.) |
 | 3 | START_FAILED | Failed to start or verify the server (`start` / `update` / `remote`) |
 | 3 | NOT_IN_SESSION | Run from outside an agent session (`whoami` / `peers`); unrelated to START_FAILED |

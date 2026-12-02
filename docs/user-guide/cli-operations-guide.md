@@ -1209,18 +1209,20 @@ agy の子プロセスは `CM_RUN_ORIGIN=schedule` を持つので、agy の中�
 `--agent`・`--async`・`--reply-to`・`--allow-relay-chain` とは組めず、`-` で始まる本文と 10,000 字を超える本文は exit 2 です。
 
 - **同時に 1 本**: マシンの錠 `agy-headless` を待たずに取ります。別の `ask --headless` が動いていれば **exit 35**（何も起こさない。終わってから頼み直す）
-- **時間切れ**: `--timeout`（既定 1800 秒、1〜86400）を過ぎると agy のプロセスグループ全体に SIGTERM、5 秒の猶予の後に残っていれば SIGKILL を送り、群れが消えてから錠を放して exit 124。agy が自分で終わった後も、群れに残ったものを同じ止め方で片付けてから返す（答えは agy の終了コードと JSON のまま）
+- **時間切れ**: `--timeout`（既定 1800 秒、1〜86400）を過ぎると agy のプロセスグループ全体に SIGTERM、5 秒の猶予の後に残っていれば SIGKILL を送り、群れが消えた（`kill(-pgid, 0)` が ESRCH）のを見てから錠を放して exit 124。agy が自分で終わった後も、群れに残ったものを同じ止め方で片付けてから返す（答えは agy の終了コードと JSON のまま）。止める間にもう 1 度 Ctrl-C を押すと残りの猶予を飛ばして SIGKILL へ進む。SIGKILL の後も 5 秒のうちに群れが消えたのを見られなければ、stderr に「could not stop agy's process group (pgid N)」と書いて exit 1（錠は放す。原因によらず 1）
 - agy が 0 以外で終わった、または JSON を読めなかったときは exit 1（`--json` の `exitCode` に agy の値）
 - 既知の限界: CLI が SIGKILL されると agy の群れが残ることがあり、錠は回収されるため次の 1 本が並んで動きうる
+- 既知の限界: SIGKILL が効かない群れ（EPERM・割り込めない待ち）は止められない。上の exit 1 で知らせ、錠は放すので次の 1 本が並びうる（`kill -KILL -<pgid>` で止めてから頼む）
+- 既知の限界: 群れを見るのは PGID の番号だけで、群れが消えた後に同じ番号が別の群れに使われると区別できない
 
 headless の終了コード（tmux の `ask` の下の表とは別の意味のものがある）:
 
 - **0**: agy が答えた。stdout が `response`
-- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった（理由は stderr）。→ stderr を読む
+- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった・agy の群れを止められなかった（理由は stderr）。→ stderr を読む
 - **2**: 引数エラー、宛先が agy の instance でない。何も起こしていない。→ 引数・`--instance` を直す
 - **33**: 起点が Schedule か分からない。**申告と無関係**（`CM_ANTIGRAVITY_USAGE` では外れない）。何も起こしていない。→ 端末か AI のセッションから頼む
 - **35**: 別の `ask --headless` が錠を持っている。何も起こしていない。→ 終わってから頼み直す
-- **124**: `--timeout` 切れ。stderr が「ran out before agy was started」なら**起こしていない**（読みで使い切った）。「did not finish within」なら agy の群れを止めた。→ `--timeout` を見直して頼み直す（`capture` では見えない）
+- **124**: `--timeout` 切れ。stderr が「ran out before agy was started」なら**起こしていない**（読みで使い切った）。「did not finish within」なら agy の群れを止めた。「--timeout reached before the server answered」なら宛先・一覧の読みの途中で切れ、**起こしていない**。→ `--timeout` を見直して頼み直す（`capture` では見えない）
 - **129 / 130 / 143**: CLI が SIGHUP / SIGINT / SIGTERM を受け、agy の群れを止めた
 
 ### 返答はこの依頼の ID で読む（Issue #4344）
@@ -1277,11 +1279,11 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 | 11 | **UPSTREAM_FAULT**: ターンが走らなかった。stderr と `--json` に `id=…`（`ask` は常に `failOnUpstreamFault: true`）。`id=context-limit` は文脈上限で、`instances <id> kill <instance>` で新しいセッションにして送り直す。`id=model-capacity` は別のインスタンス・モデルへ送る（#3936） | 時間を置くか送り先を変えて再送 |
 | 21 | 動いているセッションが無い | `instances <id>` で roster を確認 |
 | 32 | **ROLE NOT_SENT**: ロールの条件を満たさず、本文を入力していない | ロールの設定を見直す |
-| 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
+| 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う（`--headless` の 33 は申告では外れない。端末か AI のセッションから頼む）。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
 | 34 | **SEND TARGET CHANGED**: 送信の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（`sendOutcome: not_sent`。[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） | 名簿を読み直して送り直す。`sendOutcome: unknown` は 99（先に pane を確かめる） |
 | 35 | **HEADLESS BUSY**（`--headless` だけ）: 別の `ask --headless` が動いている。agy は起こしていない | 終わってから頼み直す（ループで叩かない） |
 | 99 | 予期しないエラー | — |
-| 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない** |
+| 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない**（`--headless` は `capture` で見えない。上の headless の終了コードに従う） |
 
 ### 関連する節
 
@@ -4817,7 +4819,7 @@ commandmate ls --token your-token
 | コード | 定数名 | 意味 |
 |:------:|--------|------|
 | 0 | SUCCESS | 正常完了 |
-| 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`）／`ask --headless` の agy の失敗・錠を読めない（[headless の ask](#headless-の-ask--headlessissue-4698)） |
+| 1 | DEPENDENCY_ERROR | サーバー未起動等のインフラエラー／使える remote Provider が無い（`remote`）／`ask --headless` の agy の失敗・錠を読めない・agy の群れを止められない（[headless の ask](#headless-の-ask--headlessissue-4698)） |
 | 2 | CONFIG_ERROR | バリデーションエラー（不正なagent, duration等）／更新フローの無いツール（`agents update`） |
 | 3 | START_FAILED | サーバーの起動・起動後の確認に失敗（`start` / `update` / `remote`） |
 | 3 | NOT_IN_SESSION | エージェントセッションの外から実行した（`whoami` / `peers`）。`start` 系の START_FAILED とは別の意味 |
