@@ -92,4 +92,9 @@ describe('[#4684 PR2] T-H5: 409 SEND_OPERATION_IN_PROGRESS is "maybe part-way" (
     const other409 = await readPromptResponseReply(reply(409, { error: 'x', code: 'session_owned_by_other_server' }));
     expect([conflict.partial, other409.partial]).toEqual([false, false]);
   });
+
+  it.each([400, 404, 500, 503] as const)('the same code on a status that is not 409 (%s) is failed, not partial (review a P3-2)', async (status) => {
+    const read = await readPromptResponseReply(reply(status, IN_PROGRESS));
+    expect({ outcome: read.outcome, partial: read.partial }).toEqual({ outcome: 'failed', partial: false });
+  });
 });

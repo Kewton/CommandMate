@@ -161,7 +161,7 @@ vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
 vi.mock('@/lib/tasks/task-transition-service', () => ({ applyEventToActiveTask: vi.fn() }));
 
 import { runMigrations } from '@/lib/db/db-migrations';
-import { createMessage, upsertWorktree } from '@/lib/db';
+import { createMessage, getWorktreeById, upsertWorktree } from '@/lib/db';
 import { POST as promptResponseRoute } from '@/app/api/worktrees/[id]/prompt-response/route';
 import { POST as respondRoute } from '@/app/api/worktrees/[id]/respond/route';
 import {
@@ -699,6 +699,25 @@ describe('[#4684 PR2 I2] T-P4: the same key with another body on the same route 
     const second = await post(route, withKey({ ...body, ...change }, key));
 
     expect(second).toEqual({ status: 409, body: CONFLICT });
+    expect(deliveries()).toBe(1);
+  });
+});
+
+describe('[#4684 PR2 I2・Q6] T-P4b: the fingerprint holds no resolved destination (review b P2-1)', () => {
+  it('prompt-response, a body with no cliTool: the worktree\'s cliToolId changed between the first and its resend → the 200 replay, one delivery', async () => {
+    const key = newKey();
+    const { cliTool: _cliTool, ...body } = arrangeShape('pr:number');
+    expect(getWorktreeById(db, WT)?.cliToolId).toBe('opencode');
+
+    const first = await post('prompt-response', withKey(body, key));
+    const delivered = deliveries();
+    upsertWorktree(db, { ...worktree(WT), cliToolId: 'claude' });
+    expect(getWorktreeById(db, WT)?.cliToolId).toBe('claude');
+    const second = await post('prompt-response', withKey(body, key));
+
+    expect(first.status).toBe(200);
+    expect(delivered).toBe(1);
+    expect(second).toEqual({ status: 200, body: { ...first.body, replayed: true } });
     expect(deliveries()).toBe(1);
   });
 });

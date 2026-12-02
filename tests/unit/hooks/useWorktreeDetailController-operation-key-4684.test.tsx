@@ -196,6 +196,23 @@ describe('[#4684 PR2 I1] T-E4: one press, one request, one new operationKey', ()
     expect(b.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
     expect(b.operationKey).not.toBe(a.operationKey);
   });
+
+  it.each(DEVICES)('%s: one render\'s handlePromptRespond called twice (no render between) is two keys (review b P3-1)', async (on) => {
+    const hook = await renderController(on);
+    // The first render's function, kept: a key made per render (not per call) would be the same twice.
+    const respond = hook.result.current.handlePromptRespond;
+
+    await act(async () => {
+      await respond('1');
+      await respond('1');
+    });
+
+    const [a, b] = posted.map((p) => p.body);
+    expect(posted).toHaveLength(2);
+    expect(a.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).toMatch(SEND_OPERATION_KEY_PATTERN);
+    expect(b.operationKey).not.toBe(a.operationKey);
+  });
 });
 
 const FAILED_PRESSES = [

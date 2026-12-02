@@ -24,6 +24,10 @@
  * T-G1 slowness, design §8: the scan was read four times, every file parsed), and parses only the
  * files whose text names one of the segments. Out of range, as K1's: a URL built by concatenation
  * or returned by a helper is not seen, nor one whose segment is written with escapes.
+ *
+ * Read by name: `newSendOperationKey` is the callee's text. A local function of the same name, or another
+ * function imported `as newSendOperationKey`, is out of range (review b P3-2; T-E4's rows bind the key
+ * per press by behaviour).
  */
 
 import ts from 'typescript';

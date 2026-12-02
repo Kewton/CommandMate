@@ -46,7 +46,8 @@ export const ANSWER_INPUT_LOST_REASON = 'answer_input_lost';
  * Issue #4684 PR2 (Q10): the `code` of the 409 a resend of a press gets when the
  * press's first request is still running past the wait (`getSendTimeoutMs()`):
  * whether that first one typed the answer is not known, and it may be typing it
- * still. Read as part-way (`partial`), so the user looks before answering again.
+ * still. Read as part-way (`partial`), so the user looks before answering again —
+ * on a 409 only (review a P3-2: the same code on another status is not this answer).
  * Restated from `@/types/send-operation-key` (`SEND_OPERATION_IN_PROGRESS_CODE`);
  * a unit test keeps the two equal.
  */
@@ -100,7 +101,7 @@ export async function readPromptResponseReply(response: Response): Promise<Promp
   const names = fields.code === DECISION_NOT_FOUND || fields.reason === DECISION_NOT_FOUND;
   if (response.status === 404 && names) return { outcome: 'refused', body, partial: false };
   const partial = (fields.reason === ANSWER_INPUT_LOST_REASON && fields.keysSent === true)
-    || fields.code === SEND_OPERATION_IN_PROGRESS_REPLY_CODE;
+    || (response.status === 409 && fields.code === SEND_OPERATION_IN_PROGRESS_REPLY_CODE);
   return { outcome: 'failed', body, partial };
 }
 

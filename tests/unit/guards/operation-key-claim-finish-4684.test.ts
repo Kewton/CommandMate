@@ -7,7 +7,9 @@
  * table below, and each row is one of three shapes:
  *
  *  (i)   `wrap` — the call is inside the function handed to `answerWithRouteOperation(…)` (PR2's two
- *        routes: the shared mouth finishes the key in its own `finally`);
+ *        routes: the shared mouth finishes the key in its own `finally`), and that function puts the
+ *        claim in the state it handed the mouth (`<first argument>.first = <claim's variable>`;
+ *        review b P3-3);
  *  (ii)  `finally` — the chain of functions from the route's `POST` down to the claim: the first one's
  *        `try` calls the next one and its `finally` calls `finishRouteOperation(…)` (PR1's three routes);
  *  (iii) `own-finally` — `/send`'s own `finally` that calls `operation.first.finish(…)` (#4673 E3),
@@ -146,16 +148,42 @@ function containsCall(node: ts.Node, source: ts.SourceFile, test: (callee: strin
   return hit;
 }
 
-/** (i): the call sits in a function that is itself an argument of `answerWithRouteOperation(…)`. */
-function insideWrap(site: ClaimSite): boolean {
+/** (i): the function around the call that is itself an argument of `answerWithRouteOperation(…)`, and that call. */
+function wrapAround(site: ClaimSite): { fn: ts.Node; mouth: ts.CallExpression } | null {
   for (let current = site.call.parent; current; current = current.parent) {
     if (isFunctionLike(current) && current.parent && ts.isCallExpression(current.parent)
       && current.parent.arguments.some((arg) => arg === current)
       && calleeText(current.parent, site.source) === 'answerWithRouteOperation') {
-      return true;
+      return { fn: current, mouth: current.parent };
     }
   }
-  return false;
+  return null;
+}
+
+/**
+ * (i), review b P3-3: the same function puts the claim in the state the mouth finishes —
+ * `<the mouth's first argument>.first = <the claim's variable>` (an assignment, read off the syntax).
+ * Without it the mouth's `finally` has nothing to finish and the key stays in flight.
+ */
+function claimHandedToMouth(site: ClaimSite, wrap: { fn: ts.Node; mouth: ts.CallExpression }): boolean {
+  const state = wrap.mouth.arguments[0];
+  const holder = site.call.parent;
+  if (!state || !ts.isIdentifier(state) || !ts.isVariableDeclaration(holder) || !ts.isIdentifier(holder.name)) return false;
+  const claimName = holder.name.text;
+  let hit = false;
+  const visit = (node: ts.Node): void => {
+    if (hit) return;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isPropertyAccessExpression(node.left) && ts.isIdentifier(node.left.expression)
+      && node.left.expression.text === state.text && node.left.name.text === 'first'
+      && ts.isIdentifier(node.right) && node.right.text === claimName) {
+      hit = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(wrap.fn);
+  return hit;
 }
 
 /** (ii)・(iii): chain[0] has a `try` calling chain[1] whose `finally` finishes; each link calls the next. */
@@ -192,7 +220,11 @@ function finishedByChain(site: ClaimSite, chain: readonly string[], finisher: (c
 
 /** Why a claim site does not finish its key ('' when it does), by the row's shape. */
 function judgeClaim(site: ClaimSite, shape: ClaimShape): string {
-  if (shape.kind === 'wrap') return insideWrap(site) ? '' : 'the claim is not inside answerWithRouteOperation\'s function';
+  if (shape.kind === 'wrap') {
+    const wrap = wrapAround(site);
+    if (!wrap) return 'the claim is not inside answerWithRouteOperation\'s function';
+    return claimHandedToMouth(site, wrap) ? '' : 'the claim is not put in the mouth\'s <state>.first';
+  }
   if (shape.kind === 'finally') return finishedByChain(site, shape.chain, (callee) => callee === 'finishRouteOperation');
   return finishedByChain(site, shape.chain, (callee) => callee.endsWith('.finish'));
 }
@@ -276,6 +308,19 @@ describe('[#4684 PR2] T-G3: the judge, on texts held in memory (negative control
     const text = WRAPPED.replace('answerWithRouteOperation(operation,', 'runWithoutFinish(operation,');
     const [site] = claimSitesIn('src/app/api/x/route.ts', text);
     expect(judgeClaim(site, { kind: 'wrap' })).toBe('the claim is not inside answerWithRouteOperation\'s function');
+  });
+
+  it('(red) the claim not put in the mouth\'s state (`operation.first = claim` removed; review b P3-3)', () => {
+    const text = WRAPPED.replace("      if (claim.kind === 'first') operation.first = claim;\n", '');
+    expect(text).not.toContain('operation.first');
+    const [site] = claimSitesIn('src/app/api/x/route.ts', text);
+    expect(judgeClaim(site, { kind: 'wrap' })).toBe('the claim is not put in the mouth\'s <state>.first');
+  });
+
+  it('(red) the claim put in another state than the one handed to the mouth', () => {
+    const text = WRAPPED.replace('operation.first = claim;', 'other.first = claim;');
+    const [site] = claimSitesIn('src/app/api/x/route.ts', text);
+    expect(judgeClaim(site, { kind: 'wrap' })).toBe('the claim is not put in the mouth\'s <state>.first');
   });
 
   it('(red) a new route\'s claim is a site the table does not have', () => {
