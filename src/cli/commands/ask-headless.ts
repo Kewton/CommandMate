@@ -420,8 +420,8 @@ function seatKeptLine(result: AgyHeadlessResult, pgid: number | undefined): stri
       + `If the next run is refused, tell a person to look (${agyHeadlessLockPath()}/owner, ${agyHeadlessGenPath()}/g*/owner*).`;
   }
   if (result.seatKept === 'release' && result.release === 'kept') {
-    // pm §3: another record on the <lock>, but this run's generation is not shown ended (or could not be observed)
-    return `Error [${HEADLESS_FAILED}]: the seat could not be released (kept): the lock names another record, and this run's generation was not shown to be over; it is kept. `
+    // pm §3 (plan A): D5's `kept` is always kept — another record on the <lock> does not show this run's holding ended
+    return `Error [${HEADLESS_FAILED}]: the seat could not be released (kept): the lock names another record, and that this run's holding ended cannot be told from here; it is kept. `
       + `If the next run is refused, tell a person to look (${agyHeadlessLockPath()}/owner, ${agyHeadlessGenPath()}/g*/owner*).`;
   }
   if (result.seatKept === 'release') {

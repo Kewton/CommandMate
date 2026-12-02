@@ -168,7 +168,7 @@ describe('opus P3: the lines of a kept seat', () => {
     expect(launchesOf(env.ctrl)).toHaveLength(0);
   });
 
-  it('released "kept" because another CLI took the seat after the group was gone: 0, not 36', async () => {
+  it('released "kept" because another CLI\'s token is on the lock after the group was gone: 36 (the seat is kept)', async () => {
     setFakeMode(env.ctrl, { exit: 0, stdout: 'ok\n' });
     agyHeadlessSeams.releaseAsHead = (lockPath: string) => {
       const owner = path.join(lockPath, 'owner');

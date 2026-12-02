@@ -1,12 +1,12 @@
 /**
- * pm-answer-4698-t5-r3 §3 (codex r3 P2-3): a D5 release answered `kept` is counted free (`taken`)
- * only once the generation says so — this run's generation is over (its `end` is there, or it is
- * gone) and the `<lock>` names a later generation's holder. Another token on the `<lock>` alone
- * (the beacon) does not show the holding ended: the seat is kept (36). An observation of the
- * generation that fails keeps it too.
+ * pm-answer-4698-t5-r3 §3 (codex r3 P2-3) and its 12-02 note (plan A): a D5 release answered `kept`
+ * is always kept (36) — the beacon's other token alone, a later generation's holder with this run's
+ * generation not ended, the same with this run's generation ended (the known limit: a rare race,
+ * agy's success answered 36 with its stdout printed), and an observation of the chain that fails.
+ * Nothing reads the generation to free the seat (the core has no public question for its end).
  *
  * The D5 seam (`agyHeadlessSeams.releaseAsHead`) stands for the core and writes what another CLI's
- * take would have left; the release's own check of the generation is the code under test.
+ * take would have left.
  *
  * The rows marked (red) fail on 5c680b5e5 / e821ec02c (the beacon's token alone was `taken`).
  *
@@ -57,7 +57,7 @@ function anotherTook(options: { endMine: boolean; next: boolean }): { mine: () =
   return { mine: () => mine };
 }
 
-describe('pm §3: `taken` only on the generation, not on the beacon\'s token', () => {
+describe('pm §3 (plan A): a D5 `kept` is always kept', () => {
   it('(red) the beacon alone names another token (this run\'s generation not over): 36, the seat kept', async () => {
     setFakeMode(env.ctrl, { exit: 0, stdout: 'ok\n' });
     const took = anotherTook({ endMine: false, next: false });
@@ -78,12 +78,12 @@ describe('pm §3: `taken` only on the generation, not on the beacon\'s token', (
     expect(result.exit).toBe(36);
   });
 
-  it('this run\'s generation ended and another CLI took the next one: 0 (the seat is not this run\'s any more)', async () => {
+  it('(red) this run\'s generation ended and another CLI took the next one: 36 too (the known limit), agy\'s stdout printed', async () => {
     setFakeMode(env.ctrl, { exit: 0, stdout: 'ok\n' });
     const took = anotherTook({ endMine: true, next: true });
     const result = await runAsk(headlessArgs('x'));
     expect(took.mine()).not.toBeNull();
-    expect(result.exit).toBe(0);
+    expect(result.exit).toBe(36);
     expect(result.stdout).toBe('ok\n');
   });
 
