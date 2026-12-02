@@ -12,7 +12,7 @@ PR-3（画面・CLI の可視化の設計）は別。
 
 ## 1 不変条件
 
-- **I1 読み取り専用**: §4 の許可の表の外は `refused`（呼ばない）。書き込み・ロック・Milestone・ラベル・Issue の変更をしない。ファイルにも書かない（stdout・stderr だけ）。
+- **I1 読み取り専用**: §4 の許可の表の外は `refused`（呼ばない）。ただし識別の読み（`repo`・`base`）は `readFlowConfig`（`flow-wip.mjs` と共通の口）が行い、許可の表を通らない（意図。§4.1）。書き込み・ロック・Milestone・ラベル・Issue の変更をしない。ファイルにも書かない（stdout・stderr だけ）。
 - **I2 失敗を「ずれ無し」と読まない**: gh・git の失敗・時間切れ・JSON が読めない・件数が上限ちょうど（`--limit` と同じ数＝切れたと見なす）は、どれも判定できない（`complete: false`・exit 61・`unknown[]` に読みの名）。部分の結果で exit 0 を返さない。読めた分のずれの行は出してよいが exit は 61。
 - **I3 鍵なし**: 番号の取れない worktree（detached を含む）と開いた PR を黙って落とさない（`keyless[]`）。
 - **I4 今の Milestone は設定だけ**: `.commandmate/flow.yaml` の `milestone.current`。推さない（「open な Issue のある一番小さい Sprint」等は使わない）。
@@ -95,11 +95,22 @@ worktree のブランチを、次の順で 1 つに分ける:
 
 `repo`・`base` は `.commandmate/flow.yaml` の読み（`flow-wip.mjs` と同じ出どころ）。日付の窓は今日（注入できる時計）から `mergedWindowDays` 日前。
 
+### 4.1 識別の読み（`readFlowConfig`、flow-wip と共通の口。`isAllowedMilestoneCall` を通らない、意図）
+
+`repo`・`base` を決める識別の git の読みは、`scripts/flow/config.mjs` の `readFlowConfig` が `makeRunBounded({ run: spawn })` 越しに行う（`flow-wip.mjs` と同じ口。`milestone-check.mjs` 冒頭の注「Identification git (repo / base) is read through config.mjs's makeRunBounded」）。この経路は `isAllowedMilestoneCall` を通らない。これは意図した作りで、表の外の呼び出しではない。読むのは次の 4 つだけ（どれも読み取り専用）:
+
+- `git rev-parse --path-format=absolute --git-common-dir`（主の checkout の場所。上の表にもある）
+- `git remote get-url origin`（`flow.yaml` に `repo` が無いとき）
+- `git rev-parse --verify refs/remotes/origin/develop`（`flow.yaml` に `base` が無いとき）
+- `git symbolic-ref refs/remotes/origin/HEAD`（`refs/remotes/origin/develop` が無いとき）
+
+識別の読みを許可の表に通す作りの変更は、`flow-wip.mjs` と共通の口（`scripts/flow/`）に触るので、この文書の範囲の外（追跡）。
+
 ## 5 `summary`
 
-- 見出しは固定の 5 つ、この順: `完了`（current の CLOSED）／`進行中`（current の OPEN で作業が始まっている）／`残り`（current の OPEN で作業が始まっていない）／`先送り`（M6 の移動のうち **current から後の open な Sprint へ**送ったもの。timeline の `demilestoned current` と続く `milestoned <後の Sprint>` を 1 件にまとめる。今 current にある Issue（current→後→current と戻ったもの）は除く。`--no-history` なら「（履歴を読んでいない）」の 1 行）／`ずれ`（check の drift の行）。
+- 見出しは固定の 5 つ、この順: `完了`（current の CLOSED）／`進行中`（current の OPEN で作業が始まっている）／`残り`（current の OPEN で作業が始まっていない）／`先送り`（M6 の移動のうち **current から後の open な Sprint へ**送ったもの。timeline の `demilestoned current` と続く `milestoned <後の Sprint>` を 1 件にまとめる。今 current にある Issue（current→後→current と戻ったもの）は除く。`--no-history` なら見出しは `### 先送り（-）`（読んでいないので数を言わない。`0` にしない、#4642 B4）で、中身は「（履歴を読んでいない）」の 1 行。`--json` の `deferred` は `[]` のまま）／`ずれ`（check の drift の行）。
 - `--md` は既定（`--json` を付けないとき）。1 行目 `## Milestone <current>（<完了数>/<全数> 完了）`。各見出しは `### <名>（<数>）`、Issue ごとに `- #<N> <題> — <現在地>`（現在地: worktree のパス・`PR #<M>`・`plan`。無ければ `—`）。ずれの行は `- <severity> <kind> #<N> — <detail>`。
-- 判定できない入力があれば、1 行目の直後に `> 不完全: <理由>` を出し、exit 61。`--md` は exit 61・0 だけ（設定の誤りは 2）。**読めていない段階で終わる場合も形は同じ**（#4642 PR-1b F3）: 1 行目 `## Milestone <current>（-/- 完了）`、直後に `> 不完全:`、その後に 5 つの節の見出しを固定の順で出し、各節の中身は「（読めていない）」の 1 行（`先送り` は `--no-history` なら「（履歴を読んでいない）」）。件数は `-`。この骨組みは `git rev-parse` などの早い失敗でも出る。そのとき current の Milestone 名はまだ取れていないので、1 行目は `## Milestone —（-/- 完了）` になる（review P3-5）。
+- 判定できない入力があれば、1 行目の直後に `> 不完全: <理由>` を出し、exit 61。`--md` は exit 61・0 だけ（設定の誤りは 2）。**読めていない段階で終わる場合も形は同じ**（#4642 PR-1b F3）: 1 行目 `## Milestone <current>（-/- 完了）`、直後に `> 不完全:`、その後に 5 つの節の見出しを固定の順で出し、各節の中身は「（読めていない）」の 1 行（`先送り` は `--no-history` なら「（履歴を読んでいない）」）。件数は `-`（`先送り` も、`--no-history` でも `-`）。この骨組みは `git rev-parse` などの早い失敗でも出る。そのとき current の Milestone 名はまだ取れていないので、1 行目は `## Milestone —（-/- 完了）` になる（review P3-5）。
 - `--json` は check と同じ形に `summary: { done[], inProgress[], remaining[], deferred[], drift[] }` を足す（各 item は `{ issue, title, where }`、`deferred` は `{ issue, title, at }`）。
 
 ## 6 確かめたこと（試験の生成元）
@@ -118,6 +129,7 @@ worktree のブランチを、次の順で 1 つに分ける:
 - **T10 M6 の向きの表**（#4642 PR-1b、r2）: 前→current／後→current／current→前／current→後／current→なし／なし→current／前→前の別の Sprint／後→後の別の Sprint × 記録（最後のコメント）の前後。current に触る移動だけが 1 移動 1 行（`created_at` の時刻つき）。current→なし は「出ない」で固定し（既知の限界）、なし→current（単独の `milestoned current`）は 1 行で出す。同じ `created_at` の `demilestoned` と `milestoned` は、API が逆順で返しても `demilestoned` を先に並べてから対にする（P3-1）。`先送り` は current→後の Sprint だけで、今 current にある Issue（current→後→current と戻ったもの）は入れない（P3-2）。
 - **T11 `summary --md` の読み失敗**（#4642 PR-1b）: milestones の読みが失敗しても、1 行目の見出し・直後の `> 不完全:`・5 つの節の見出しの順を出し、exit 61。
 - **T12 期限**（#4642 PR-1b）: 後の Sprint の timeline を足した読みで締め切りを越えると `unknown`（exit 61）。部分の結果で 0 を返さない。
+- **T13 読んでいない `先送り` の件数**（#4642 B4、O1）: 骨組み×`--no-history`・骨組み×履歴あり・成功×`--no-history` の 3 つの形で、見出しが `### 先送り（-）`（`（0）` にしない）。`summary --json --no-history` の `deferred` は `[]` のまま。
 
 ## 7 この PR で決めたこと
 

@@ -4,6 +4,7 @@
 #! `{{REFACTOR_RULES}}` には kind: refactor のときだけ refactor-rules.md（2-4-3 の整理の決まり）が入る。
 #! `{{FIXTURE_RULE}}` には scope が tests/fixtures/ の下に当たるときだけ fixture 走査テストの登録の文が入る（#4015）。
 #! `{{ROUTES}}` には設定に routes があるときだけ経路表と割込み表が入る（#3884）。無ければ行ごと消え、goal は変わらない。
+#! `{{TABLE}}` には設定に risk があるときだけ表の契約の節（見出し＋3 行以内。中身は contract.mjs の tableSection）が入る（#4664）。無ければ行ごと消え、goal は変わらない。
 #! 4 の自己確認のコマンド（`{{SELF_CHECK_COMMANDS}}`）は contract.mjs の WORKER_SELF_CHECK_COMMANDS、禁止のコマンド（`{{FULL_SUITE_COMMAND}}`・`{{ALSO_FORBIDDEN_COMMANDS}}`）は WORKER_FORBIDDEN_COMMANDS、締めの行（`{{DONE_LINE}}`・`{{DONE_VERDICT}}`）は wait-verify.mjs の DONE_LINE_RE と同じ語から入る。ここに字で書かない（#4653）。
 #! `{{ISSUE_BODY}}` には Issue 本文（事象 / 原因 / 確定仕様 / 受入基準）が入る。原因は file:line つきで書かれていること。
 {{ISSUE_URL}} を実装する（{{KIND_LABEL}}）。
@@ -12,6 +13,7 @@
 {{DECISIONS}}
 {{ISSUE_BODY}}
 {{ROUTES}}
+{{TABLE}}
 
 ## 実装の進め方
 1. まず対象のコードを読み、上の説明が実コードと合っているか確かめる（行番号は古いことがある。名前で探す）。
