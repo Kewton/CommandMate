@@ -66,6 +66,9 @@ describe('pm §3: `taken` only on the generation, not on the beacon\'s token', (
     expect(result.exit).toBe(36);
     expect(result.stdout).toBe('ok\n');
     expect(result.stderrLines.join('\n')).toContain('HEADLESS_FAILED');
+    expect(result.stderrLines.join('\n')).toContain('the seat could not be released (kept)');
+    expect(result.stderrLines.join('\n')).toContain('tell a person');
+    expect(result.stderrLines.join('\n')).not.toContain('is free once this CLI has exited');
   });
 
   it('(red) the beacon names the next generation but this run\'s generation has no end: 36', async () => {

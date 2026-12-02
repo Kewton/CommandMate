@@ -17,10 +17,13 @@
  * `down`): the holder's own `release()` answers `needs-head` once the recorded pid is not
  * this process. {@link AgyHeadlessSeat.release} does both and answers the result:
  * `released` / `missing` free the seat ({@link seatFreed}); `deferred`, `unknown`, `kept`,
- * `not-head` keep it. A `kept` whose `<lock>` now names a token that is none of this run's is
- * answered `taken`: another CLI recovered the seat (its take judged this run's holding dead —
- * the release is only called once the group was seen gone) and holds it now. The seat is no
- * longer this run's to keep, so `taken` counts as freed (opus r2 P3-2).
+ * `not-head` keep it. A `kept` is answered `taken` (freed) only when the generation shows another
+ * CLI took the seat after this run's holding ended (pm-answer-4698-t5-r3 §3, codex r3 P2-3): the
+ * `<lock>` names a token that is none of this run's, recorded in a generation after this run's,
+ * and this run's generation is over — its `end` is there, or it is gone (removed below the
+ * largest). The beacon's token alone does not show that (a corrupt record, a successor put back,
+ * a holding not ended): kept. Any observation of the chain that fails: kept
+ * ({@link takenByGeneration}).
  *
  * The root is `machineLockRootOf(process.env)` only (`CM_VERIFY_LOCK_ROOT`, else
  * `~/.commandmate/locks`): the core picks the generation chain from the environment's
@@ -235,6 +238,30 @@ function recordedHolder(lockPath: string): AgyHeadlessHolder | null {
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
+ * Whether a D5 `kept` is another CLI's take after this run's holding ended (pm §3): the `<lock>`'s
+ * record names a token none of `tokens`, in a generation after `mine`, and generation `mine` is over
+ * (`end` there, or its directory gone). The beacon's token alone, an older record without a
+ * generation, `mine` not known, or an observation that fails (point `headless-taken-gen-end`, the
+ * chain's `gen-realpath`): false — the seat is kept.
+ */
+export function takenByGeneration(lockPath: string, tokens: string[], mine: number | null, hooks?: Record<string, unknown>): boolean {
+  if (mine === null) return false;
+  const now = core.readOwner(lockPath) as { token?: string; g?: unknown } | null;
+  if (!now || typeof now.token !== 'string' || tokens.includes(now.token)) return false;
+  const theirs = core.recordGen(now) as number | null;
+  if (theirs === null || theirs <= mine) return false;
+  const obs = core.makeObserver(hooks ?? {});
+  const chain = core.resolveGenDir(lockPath, process.env, obs) as { genDir?: string };
+  if (typeof chain.genDir !== 'string') return false;
+  const dir = path.join(chain.genDir, core.genName(mine) as string);
+  const end = obs.lstat('headless-taken-gen-end', path.join(dir, 'end')) as { state: string };
+  if (end.state === 'unknown') return false;
+  if (end.state !== 'absent') return true;
+  const gone = obs.lstat('headless-taken-gen-end', dir) as { state: string };
+  return gone.state === 'absent';
+}
+
+/**
  * Take `agy-headless` without waiting. Arguments are not read: the root is the
  * environment's. The core's warnings are handed back, so the caller's first stderr line
  * stays its own.
@@ -258,6 +285,7 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
     path: string;
     release: () => string;
     handOff: (pid: number, pgid: number) => { ok: boolean; token?: string; stage?: string };
+    gen?: number;
   };
   if (!result.acquired) {
     return {
@@ -302,8 +330,8 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
           : releaseAsHeadWithin(result.path, tokens, { warn, ...(hooks ? { hooks } : {}) });
         outcome = head.result as AgyHeadlessReleaseResult;
         if (outcome === 'kept') {
-          const now = core.readOwner(result.path) as { token?: string } | null;
-          if (now && typeof now.token === 'string' && !tokens.includes(now.token)) outcome = 'taken';
+          const mine = typeof result.gen === 'number' && Number.isInteger(result.gen) && result.gen > 0 ? result.gen : null;
+          if (takenByGeneration(result.path, tokens, mine, hooks)) outcome = 'taken';
         }
       } catch (error) {
         warn(`agy-headless release as the head failed: ${errorText(error)}`);
