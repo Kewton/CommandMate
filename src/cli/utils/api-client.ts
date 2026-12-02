@@ -16,19 +16,11 @@ import { ApiError, contentTypeOf, handleApiError } from './api-client-errors';
 import type { ApiErrorPayload, PostInit, WireAnswer } from './api-client-errors';
 import { DeadlineExceededError } from './api-client-deadline';
 import { ToolPolicyDeniedError, clientWarning, isToolPolicyRoute, toolPolicyDenialFromResponse } from './tool-policy-failure';
+import { sendOnce } from '../../lib/antigravity/headless-http';
 
-export {
-  ApiError,
-  FOREIGN_SESSION_ERROR_CODE,
-  foreignSessionMessage,
-  handleApiError,
-} from './api-client-errors';
+export { ApiError, FOREIGN_SESSION_ERROR_CODE, foreignSessionMessage, handleApiError } from './api-client-errors';
 export type { ApiErrorContext, ApiErrorPayload, ApiErrorResult, PostInit, WireAnswer } from './api-client-errors';
-export {
-  DeadlineExceededError,
-  isDeadlineExceeded,
-  rethrowIfDeadlineExceeded,
-} from './api-client-deadline';
+export { DeadlineExceededError, isDeadlineExceeded, rethrowIfDeadlineExceeded } from './api-client-deadline';
 
 /** Maximum stop-pattern length [SEC4-06] */
 export const MAX_STOP_PATTERN_LENGTH = 500;
@@ -119,10 +111,7 @@ function isLocalhost(url: string): boolean {
   }
 }
 
-/**
- * API Client for CLI HTTP communication.
- * Uses Node.js built-in fetch. Handles auth headers and error mapping.
- */
+/** API Client for CLI HTTP communication: Node.js built-in fetch (getOnce: node:http). Auth headers, error mapping. */
 export class ApiClient {
   private baseUrl: string;
   private token?: string;
@@ -317,6 +306,27 @@ export class ApiClient {
   }
 
   /**
+   * One GET on node:http (#4698 t7, I11): `sendOnce` (`agent: false`; never fetch — undici resends a body-less GET
+   * answered 421). Every status comes back as it is (a non-2xx is the ApiError `get` throws; nothing is followed or
+   * resent); bounded by `remainingMs` of the caller's monotonic deadline only (not `deadlineAt`, no wall clock).
+   */
+  async getOnce<T>(path: string, remainingMs: number): Promise<T> {
+    try {
+      const response = await sendOnce(`${this.baseUrl}${path}`, this.getHeaders(), remainingMs, () => new DeadlineExceededError(this.baseUrl));
+      if (!response.ok) {
+        const payload = await readErrorPayload(response);
+        const errResult = handleApiError(null, response.status, payload, { serverUrl: this.baseUrl });
+        throw new ApiError(errResult.message, errResult.exitCode, response.status, payload);
+      }
+      return (await response.json()) as T;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      const errResult = handleApiError(error);
+      throw new ApiError(errResult.message, errResult.exitCode, undefined, undefined, error);
+    }
+  }
+
+  /**
    * HTTP POST request
    * [DR1-05] Generic type parameter specified at call site
    *
@@ -355,15 +365,8 @@ export class ApiClient {
 }
 
 /** POST / PATCH / PUT / DELETE share everything but the method; an empty body (204) is `undefined`. */
-async function sendWithBody<T>(
-  baseUrl: string,
-  method: 'POST' | 'PATCH' | 'PUT' | 'DELETE',
-  headers: Record<string, string>,
-  path: string,
-  body?: unknown,
-  deadline?: RequestDeadline | null,
-  onAnswer?: (answer: WireAnswer) => void
-): Promise<T> {
+async function sendWithBody<T>(baseUrl: string, method: 'POST' | 'PATCH' | 'PUT' | 'DELETE', headers: Record<string, string>,
+  path: string, body?: unknown, deadline?: RequestDeadline | null, onAnswer?: (answer: WireAnswer) => void): Promise<T> {
   try {
     const response = await bounded(deadline, fetch(`${baseUrl}${path}`, {
       method,
@@ -458,11 +461,7 @@ interface RequestDeadline {
  * deadline may still bring the answer `verify` reports, Issue #1544). Beyond
  * what a timer can hold the request is left unbounded.
  */
-function startRequestDeadline(
-  deadlineAt: number,
-  serverUrl: string,
-  callerSignal?: AbortSignal,
-): RequestDeadline {
+function startRequestDeadline(deadlineAt: number, serverUrl: string, callerSignal?: AbortSignal): RequestDeadline {
   const controller = new AbortController();
   const fire = (): void => {
     if (!controller.signal.aborted) controller.abort(new DeadlineExceededError(serverUrl));

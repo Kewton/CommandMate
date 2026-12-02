@@ -8,9 +8,10 @@
  * policy allowed the run: `GET /api/worktrees/:id/resolve-target?instance=…&with=path`
  * (the roster, the worktree row; it observes no session and writes nothing — I11, the
  * static guard `headless-read-no-write-4698`). That one request is all that reaches the
- * server: a redirect is not followed (`redirect: 'manual'`; a 30x is exit 2, its Location is
- * not requested — t6, codex r3 P1-1), and the read is bounded by the command's one monotonic
- * deadline (S8), not the client's wall-clock `withDeadline`. In order, stopping at the first
+ * server: the read is `ApiClient.getOnce`, one node:http request (`agent: false`; t7: fetch
+ * resends a GET answered 421), every status as it is — a 30x is exit 2, its Location is not
+ * requested — and it is bounded by the command's one monotonic deadline (S8), not the client's
+ * wall-clock `withDeadline`; D5's turn at the release counts on the same deadline. In order, stopping at the first
  * refusal:
  *
  *   1. the arguments (exit 2): a flag `--headless` does not combine with (`--agent`,
@@ -351,7 +352,7 @@ async function runWithSeat(
 ): Promise<{ result: AgyHeadlessResult; interrupted: NodeJS.Signals | null; pid: number | undefined }> {
   let interrupted: NodeJS.Signals | null = null;
   const timeoutMs = Math.max(1, Math.ceil(deadline.remainingMs()));
-  const run = startAgyHeadless(message, { cwd, timeoutMs, agyPath, seat: headlessSeatPort(seat, headlessNow()), deadline });
+  const run = startAgyHeadless(message, { cwd, timeoutMs, agyPath, seat: headlessSeatPort(seat, headlessNow(), deadline), deadline });
   const onSignal = (signal: NodeJS.Signals): void => {
     interrupted = interrupted ?? signal;
     run.stop(signal);
@@ -388,12 +389,19 @@ function signalExitCode(signal: NodeJS.Signals): number {
 }
 
 /**
- * What was done to agy's process group, as a clause (codex r3 P2-4): the signals sent, a send
- * that failed (nothing more was sent), or nothing sent (its sentry was gone first: only observed).
+ * What was done to agy's process group, as a clause (codex r3 P2-4, r4 P3-2): each signal as it
+ * went — sent, its send failed (nothing more was sent), or nothing sent (only observed).
  */
-export function stopClause(result: Pick<AgyHeadlessResult, 'stop' | 'stopError'>): string {
-  if (result.stop === 'failed') return `the signals to it could not be sent (${result.stopError ?? 'unknown'}); nothing more was sent, it was only observed`;
+export function stopClause(result: Pick<AgyHeadlessResult, 'stop' | 'stopError' | 'signals'>): string {
+  const code = result.stopError ?? 'unknown';
+  const signals = result.signals;
   if (result.stop === 'observed') return 'nothing was sent to it (its sentry was gone first; it was only observed)';
+  if (result.stop === 'failed') {
+    if (signals?.term === 'sent' && signals.kill === 'failed') return `SIGTERM was sent; SIGKILL could not be sent (${code}); nothing more was sent, it was only observed`;
+    if (signals?.term === 'failed') return `SIGTERM could not be sent (${code}); nothing more was sent, it was only observed`;
+    return `the signals to it could not be sent (${code}); nothing more was sent, it was only observed`;
+  }
+  if (signals?.term === 'sent' && signals.kill === 'none') return 'after SIGTERM';
   return 'after SIGTERM and SIGKILL';
 }
 
@@ -409,8 +417,9 @@ function seatKeptLine(result: AgyHeadlessResult, pgid: number | undefined): stri
     return `Error [${HEADLESS_FAILED}]: the end of the run could not be recorded (${result.recordError ?? 'unknown error'}); the seat is kept. `
       + 'The next run recovers it, and counts this run as running until its limit.';
   }
-  if (result.seatKept === 'release' && result.release === 'deferred' && result.notStarted === 'hand-off') {
-    // opus r2 P3: the hand-off stopped half-way (T0 was checked); the <lock> still names this CLI
+  if (result.seatKept === 'release' && result.release === 'deferred' && result.notStarted === 'hand-off' && result.handOffStage === 'tmp') {
+    // opus r2 P3, codex r4 P2-4: only a hand-off stopped before the <lock> was rewritten (stage tmp: T0
+    // was checked) leaves the <lock> naming this CLI; a publish that went out (mv, verify) is not known to
     return `Error [${HEADLESS_FAILED}]: the seat could not be released (deferred); the seat stays with this CLI's own record and is free once this CLI has exited (the next run recovers it).`;
   }
   if (result.seatKept === 'release' && result.release === 'deferred') {
@@ -420,8 +429,8 @@ function seatKeptLine(result: AgyHeadlessResult, pgid: number | undefined): stri
       + `If the next run is refused, tell a person to look (${agyHeadlessLockPath()}/owner, ${agyHeadlessGenPath()}/g*/owner*).`;
   }
   if (result.seatKept === 'release' && result.release === 'kept') {
-    // pm §3 (plan A): D5's `kept` is always kept — another record on the <lock> does not show this run's holding ended
-    return `Error [${HEADLESS_FAILED}]: the seat could not be released (kept): the lock names another record, and that this run's holding ended cannot be told from here; it is kept. `
+    // pm §3 (plan A), codex r4 P2-4: D5's `kept` is always kept; whose record the <lock> names is not asserted
+    return `Error [${HEADLESS_FAILED}]: the seat could not be released (kept): that this run's holding ended cannot be told from here; it is kept. `
       + `If the next run is refused, tell a person to look (${agyHeadlessLockPath()}/owner, ${agyHeadlessGenPath()}/g*/owner*).`;
   }
   if (result.seatKept === 'release') {
@@ -443,7 +452,10 @@ function failureLine(result: AgyHeadlessResult): string | null {
       }
       return `Error [${HEADLESS_FAILED}]: the sentry was gone before agy was let run; agy was not started.`;
     case 'output-limit':
-      return `Error [${HEADLESS_FAILED}]: agy wrote more output than can be held (stdout and stderr together); it was stopped with its process group.`;
+      // codex r4 P3-2: "stopped" only once the group was seen gone
+      return result.group.state === 'gone'
+        ? `Error [${HEADLESS_FAILED}]: agy wrote more output than can be held (stdout and stderr together); it was stopped with its process group.`
+        : `Error [${HEADLESS_FAILED}]: agy wrote more output than can be held (stdout and stderr together); its process group: ${stopClause(result)}.`;
     case 'signaled':
       return `Error [${HEADLESS_FAILED}]: agy was stopped by ${result.signal ?? 'a signal'}.`;
     case 'stopped':
@@ -540,9 +552,9 @@ export const HEADLESS_OLD_SERVER_ERROR =
  * The target, in the one read (I11-b): an antigravity instance on the roster (or the
  * primary `antigravity`) and the worktree's path. Null once it has answered (exit 2).
  *
- * One request on the wire (t6, codex r3 P1-1): `redirect: 'manual'`, a 30x is exit 2 and its
- * Location is never requested. Bounded by `deadline` (S8): an abort at what is left of it, timed
- * by the event loop's monotonic clock; past it: {@link DeadlineExceededError} (124).
+ * One request on the wire (t7, I11 the fourth time): `getOnce` — node:http, nothing followed or
+ * resent; a 30x is exit 2 and its Location is never requested. Bounded by `deadline` (S8): what
+ * is left of it, timed by the event loop's monotonic clock; past it: {@link DeadlineExceededError} (124).
  */
 async function resolveHeadlessTarget(
   reader: ApiClient,
@@ -554,23 +566,13 @@ async function resolveHeadlessTarget(
   let answer: ResolveTargetAnswer;
   const left = deadline.remainingMs();
   if (left <= 0) throw new DeadlineExceededError();
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), Math.ceil(left));
-  timer.unref?.();
-  // the abort also ends the wait itself (a transport that does not honour the signal)
-  const ranOut = new Promise<never>((_resolve, reject) => {
-    abort.signal.addEventListener('abort', () => reject(new DeadlineExceededError()), { once: true });
-  });
   try {
-    answer = await Promise.race([
-      reader.get<ResolveTargetAnswer>(
-        `/api/worktrees/${encodeURIComponent(worktreeId)}/resolve-target?instance=${encodeURIComponent(selector)}&with=path`,
-        { signal: abort.signal, redirect: 'manual' },
-      ),
-      ranOut,
-    ]);
+    answer = await reader.getOnce<ResolveTargetAnswer>(
+      `/api/worktrees/${encodeURIComponent(worktreeId)}/resolve-target?instance=${encodeURIComponent(selector)}&with=path`,
+      left,
+    );
   } catch (error) {
-    if (abort.signal.aborted) throw new DeadlineExceededError();
+    if (isDeadlineExceeded(error)) throw new DeadlineExceededError();
     if (error instanceof ApiError && typeof error.statusCode === 'number' && error.statusCode >= 300 && error.statusCode < 400) {
       argumentError(out, headlessRedirectError(error.statusCode));
       return null;
@@ -583,8 +585,6 @@ async function resolveHeadlessTarget(
       return null;
     }
     throw error;
-  } finally {
-    clearTimeout(timer);
   }
   const instanceId = answer?.instanceId ?? selector;
   if (answer?.cliToolId !== HEADLESS_TOOL) {

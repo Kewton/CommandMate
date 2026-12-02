@@ -35,12 +35,16 @@ let tcp = 0;
 let requests: Array<{ method?: string; url?: string; authorization?: string; connection?: string }> = [];
 const sockets: Socket[] = [];
 let socketClosed = 0;
+/** Each test's own server: a socket of an earlier test closing late is not counted. */
+let generation = 0;
 
 beforeEach(async () => {
   mode = 'json';
   tcp = 0;
   requests = [];
   socketClosed = 0;
+  generation += 1;
+  const own = generation;
   server = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, connection: req.headers.connection });
     if (mode === 'silent') return;
@@ -67,7 +71,7 @@ beforeEach(async () => {
     tcp += 1;
     sockets.push(socket);
     socket.on('close', () => {
-      socketClosed += 1;
+      if (own === generation) socketClosed += 1;
     });
     if (mode === 'close-on-accept') socket.destroy();
   });

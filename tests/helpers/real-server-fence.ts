@@ -24,24 +24,24 @@
  * one hop at a time, and each `Location` is judged before it is requested;
  * `'manual'` and `'error'` go to the real `fetch` untouched.
  *
+ * ## node:http and node:https (Issue #4698 t7)
+ *
+ * The same rule stands in front of `request` and `get` of `node:http` and
+ * `node:https` ({@link installNodeHttpFence}, {@link fenceNodeHttp}): the URL
+ * the call would reach (a URL, options, or both, as node reads them) is judged
+ * by {@link fencedTarget}; a fenced one is refused unsent — the request emits
+ * `ECONNREFUSED` as a closed port does — and recorded with the fetch fence's
+ * refusals. The headless read (`ApiClient.getOnce`, `src/lib/antigravity/
+ * headless-http.ts`) and the clients below (`server-identity.ts`,
+ * `localhost-self-check.ts`, `cloudflare.ts`) go through it. A test that mocks
+ * `node:http` replaces it, as one that stubs `fetch` replaces the fetch fence.
+ *
  * ## What the fence does not see
  *
- * Only `fetch`. These other clients in `src/` bypass it, and none reaches the
- * real server from the unit suite today for the reason given (checked for
- * #4176; a new caller has to keep it true):
+ * `fetch`, `node:http` and `node:https` are fenced. These other clients in
+ * `src/` bypass it, and none reaches the real server from the unit suite today
+ * for the reason given (checked for #4176; a new caller has to keep it true):
  *
- * - `src/cli/utils/server-identity.ts` (`http.request` / `https.request`): the
- *   only unit test that runs it unmocked, `remote-publish-guard-3087.test.ts`,
- *   points it at servers it listens on with port 0; `remote.test.ts` and
- *   `remote-launch-env-1937.test.ts` mock the module.
- * - `src/lib/server/localhost-self-check.ts` (`http.request` /
- *   `https.request`): `localhost-self-check-2113.test.ts` probes its own
- *   port-0 servers (and port 1 with a server that throws before sending), and
- *   gives `runLocalhostSelfCheck` a stub `probe`; the two tests that run
- *   `server.ts`'s startup mock `http` / `https` without `request`.
- * - `src/lib/remote/cloudflare.ts` (`http.get` to the cloudflared metrics
- *   port): every unit test injects `fetchHostname`, and the port is a free one
- *   `findFreePort` picked, never 3000.
  * - `src/cli/utils/server-ready.ts` (`net.connect`, a TCP connect with no
  *   payload): the tests that reach it unmocked (`daemon-process-group-3087`)
  *   use a free port; the others mock `server-ready` or `DaemonManager`.
@@ -54,7 +54,11 @@
  * read.
  */
 
+import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { parse as parseDotenv } from 'dotenv';
 
 /** The port every reader falls back to when `CM_PORT` is unset. */
@@ -397,4 +401,149 @@ export function installRealServerFence(
     });
   }
   return ports;
+}
+
+// ---------------------------------------------------------------------------
+// node:http / node:https (Issue #4698 t7)
+// ---------------------------------------------------------------------------
+
+/** Marks a `request` / `get` {@link fenceNodeHttp} wrapped. */
+const FENCED_NODE_HTTP = Symbol.for('commandmate.test.realServerFenceNodeHttp');
+
+type NodeHttpFn = ((...args: unknown[]) => unknown) & { [FENCED_NODE_HTTP]?: true };
+
+/** The two functions of `node:http` / `node:https` a client calls. */
+export interface NodeHttpModule {
+  request: typeof http.request;
+  get: typeof http.get;
+}
+
+/** The URL a `request(url?, options?, callback?)` call would reach, as node reads its arguments. */
+export function nodeHttpUrlOf(args: readonly unknown[], protocol: 'http:' | 'https:'): string | undefined {
+  let base: URL | undefined;
+  let options: Record<string, unknown> = {};
+  const [first, second] = args;
+  if (typeof first === 'string' || first instanceof URL) {
+    try {
+      base = new URL(String(first));
+    } catch {
+      return undefined;
+    }
+    if (second !== null && typeof second === 'object') options = second as Record<string, unknown>;
+  } else if (first !== null && typeof first === 'object') {
+    options = first as Record<string, unknown>;
+  }
+  const scheme = typeof options.protocol === 'string' ? options.protocol : (base?.protocol ?? protocol);
+  const rawHost = (options.hostname ?? options.host ?? base?.hostname ?? 'localhost') as string;
+  const host = /^[^[].*:/.test(rawHost) ? `[${rawHost}]` : rawHost;
+  const defaultPort = typeof options.defaultPort === 'number' ? options.defaultPort : scheme === 'https:' ? 443 : 80;
+  const rawPort = options.port ?? (base && base.port !== '' ? base.port : undefined) ?? defaultPort;
+  const pathPart = typeof options.path === 'string' ? options.path : base ? `${base.pathname}${base.search}` : '/';
+  try {
+    return new URL(`${scheme}//${host}:${String(rawPort)}${pathPart}`).href;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A request the fence refused: nothing is dialled; it fails as a closed port does. */
+class RefusedClientRequest extends EventEmitter {
+  destroyed = false;
+  constructor(target: RefusedRequest) {
+    super();
+    const error = Object.assign(
+      new Error(`connect ECONNREFUSED 127.0.0.1:${target.port} (refused by tests/helpers/real-server-fence.ts, #4698)`),
+      { code: 'ECONNREFUSED', errno: -61, syscall: 'connect', address: '127.0.0.1', port: target.port },
+    );
+    setImmediate(() => {
+      this.emit('error', error);
+      this.emit('close');
+    });
+  }
+  write(): boolean {
+    return false;
+  }
+  end(): this {
+    return this;
+  }
+  destroy(): this {
+    this.destroyed = true;
+    return this;
+  }
+  abort(): void {
+    this.destroyed = true;
+  }
+  setTimeout(): this {
+    return this;
+  }
+  setNoDelay(): this {
+    return this;
+  }
+  setSocketKeepAlive(): this {
+    return this;
+  }
+  setHeader(): this {
+    return this;
+  }
+  getHeader(): undefined {
+    return undefined;
+  }
+  removeHeader(): void {}
+  flushHeaders(): void {}
+}
+
+/**
+ * Put the fetch fence's rule in front of `module.request` and `module.get` (in place): a call
+ * that would reach a fenced loopback port is refused unsent ({@link RefusedClientRequest}) and
+ * told to `onRefused`; anything else goes to the function it found there.
+ */
+export function fenceNodeHttp(
+  module: NodeHttpModule,
+  protocol: 'http:' | 'https:',
+  ports: readonly number[],
+  onRefused: (request: RefusedRequest) => void = () => {},
+): void {
+  for (const name of ['request', 'get'] as const) {
+    const real = module[name] as unknown as NodeHttpFn;
+    const fenced: NodeHttpFn = (...args: unknown[]) => {
+      const target = fencedTarget(nodeHttpUrlOf(args, protocol), ports);
+      if (target !== undefined) {
+        onRefused(target);
+        return new RefusedClientRequest(target);
+      }
+      return real(...args);
+    };
+    fenced[FENCED_NODE_HTTP] = true;
+    (module as unknown as Record<string, unknown>)[name] = fenced;
+  }
+}
+
+/** True when `fn` is a `request` / `get` {@link fenceNodeHttp} wrapped. */
+export function isFencedNodeHttp(fn: unknown): boolean {
+  return typeof fn === 'function' && (fn as NodeHttpFn)[FENCED_NODE_HTTP] === true;
+}
+
+/**
+ * Fence `node:http` and `node:https` of this worker with the ports and the record of
+ * {@link installRealServerFence} (called after it). Their ESM named exports are synced.
+ */
+export function installNodeHttpFence(
+  where: () => string = () => '',
+  target: Record<symbol, unknown> = globalThis as unknown as Record<symbol, unknown>,
+): void {
+  const ports = (target[FENCED_PORTS] as number[] | undefined) ?? [DEFAULT_SERVER_PORT];
+  if (target[REFUSED_REQUESTS] === undefined) target[REFUSED_REQUESTS] = [];
+  const refused = target[REFUSED_REQUESTS] as RefusedRequest[];
+  const onRefused = (request: RefusedRequest): void => {
+    refused.push(request);
+    const test = where();
+    process.stderr.write(
+      `[tests/setup] refused a node:http request to ${request.url}: port ${request.port} is the real server's (#4698)` +
+        `${test ? ` — ${test}` : ''}\n`,
+    );
+  };
+  // once per worker: a second setup run does not wrap again
+  if (!isFencedNodeHttp(http.request) || !isFencedNodeHttp(http.get)) fenceNodeHttp(http, 'http:', ports, onRefused);
+  if (!isFencedNodeHttp(https.request) || !isFencedNodeHttp(https.get)) fenceNodeHttp(https, 'https:', ports, onRefused);
+  syncBuiltinESMExports();
 }

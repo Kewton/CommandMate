@@ -9,7 +9,7 @@ import {
   REAL_SHELL_TEST_TIMEOUT_MS,
   startsRealSubprocess,
 } from './helpers/real-shell-budget';
-import { installRealServerFence, TEST_HOOK_HOST } from './helpers/real-server-fence';
+import { installNodeHttpFence, installRealServerFence, TEST_HOOK_HOST } from './helpers/real-server-fence';
 import {
   closeOpenTestDatabases,
   isolateTestDatabaseEnv,
@@ -324,9 +324,9 @@ delete process.env.CM_OPENCODE_LOCAL_PROVIDER_CONFIG;
 // running server's `CM_PORT=3000`, and removing it changes nothing, because
 // every reader falls back to 3000 — the same server. So the defaults are left
 // as CI has them and the fence goes in front of `fetch` (the CLI's `ApiClient`
-// and most of src/; `server-identity.ts`, `localhost-self-check.ts` and
-// `cloudflare.ts` use `http.request` / `http.get` and are not fenced — the
-// helper lists them and why no unit test reaches 3000 through them): a loopback
+// and most of src/) and, with the same rule, of `request` / `get` of `node:http`
+// and `node:https` (#4698 t7: the headless read, `server-identity.ts`,
+// `localhost-self-check.ts`, `cloudflare.ts`): a loopback
 // request to 3000, or to the `CM_PORT` / `MCBD_PORT` the suite was started
 // with, or to a port the client's `.env` names (read only), fails as a closed
 // port does on CI, unsent. Installed before the ports are removed, so it reads
@@ -349,6 +349,10 @@ installRealServerFence(
     return [state.testPath, state.currentTestName].filter(Boolean).join(' > ');
   }
 );
+installNodeHttpFence(() => {
+  const state = expect.getState();
+  return [state.testPath, state.currentTestName].filter(Boolean).join(' > ');
+});
 process.env.CM_HOST = TEST_HOOK_HOST;
 delete process.env.CM_PORT;
 delete process.env.MCBD_PORT;

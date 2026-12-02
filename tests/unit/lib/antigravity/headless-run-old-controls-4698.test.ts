@@ -1,10 +1,9 @@
 /**
  * The negative controls of S7 and S8 against fa83674db's OWN code (Issue #4698 t6, opus r3 P3:
  * "陰性の対照 2 行が fa83674db を呼ばない"). `headless-run-s7-4698.test.ts` judges a drain written in
- * the test; here the judge is run on fa83674db's `headless-run.ts` itself, taken with `git show`
- * into a `mkdtemp` directory (its relative imports pointed at this checkout's `src/lib`, its
- * `./headless-lock` at fa83674db's own, taken the same way) and imported from there. The
- * repository's files are not touched; the directory is removed after the file.
+ * the test; here the judge is run on fa83674db's own drain, kept word for word in
+ * `tests/fixtures/agy-headless-old-fa83674db/headless-run-drain.ts` (t7, opus r4 P1: `git show`
+ * at test time failed in a depth-1 clone, CI's checkout; the fixture needs no history).
  *
  *  - S7: the sentry died first (killed from outside). fa83674db's `drainGroup(pgid)` sends TERM
  *    (and KILL) to the number anyway — the judge names it.
@@ -14,15 +13,11 @@
  * @vitest-environment node
  */
 
-import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as oldDrain from '../../../fixtures/agy-headless-old-fa83674db/headless-run-drain';
 
 vi.setConfig({ testTimeout: 20_000 });
 
-const ROOT = process.cwd();
 const OLD = 'fa83674db';
 const P = 454_545;
 
@@ -34,25 +29,11 @@ interface OldLock {
   agyHeadlessSeams: { timing: { graceMs: number; settleMs: number; pollMs: number } };
 }
 
-let dir = '';
-let oldRun: OldRun;
-let oldLock: OldLock;
+const oldRun = oldDrain as unknown as OldRun;
+const oldLock = oldDrain as unknown as OldLock;
+const savedTiming = { ...oldLock.agyHeadlessSeams.timing };
 
-function take(file: string, rewrite: (text: string) => string): string {
-  const text = execFileSync('git', ['show', `${OLD}:src/lib/antigravity/${file}`], { cwd: ROOT, encoding: 'utf8' });
-  const out = path.join(dir, file);
-  fs.writeFileSync(out, rewrite(text));
-  return out;
-}
-
-const pointAtCheckout = (text: string): string => text.replace(/from '\.\.\/([^']+)'/g, (_m, spec: string) => `from '${path.join(ROOT, 'src/lib', spec)}'`);
-
-beforeAll(async () => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-agy-old-controls-4698-'));
-  const lockFile = take('headless-lock.ts', pointAtCheckout);
-  const runFile = take('headless-run.ts', (text) => pointAtCheckout(text).replace("from './headless-lock'", `from '${lockFile.replace(/\.ts$/, '')}'`));
-  oldLock = (await import(lockFile)) as OldLock;
-  oldRun = (await import(runFile)) as OldRun;
+beforeAll(() => {
   oldLock.agyHeadlessSeams.timing.graceMs = 100;
   oldLock.agyHeadlessSeams.timing.settleMs = 200;
   oldLock.agyHeadlessSeams.timing.pollMs = 1;
@@ -60,7 +41,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   vi.restoreAllMocks();
-  fs.rmSync(dir, { recursive: true, force: true });
+  Object.assign(oldLock.agyHeadlessSeams.timing, savedTiming);
 });
 
 interface Sent {

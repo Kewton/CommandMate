@@ -48,11 +48,12 @@
  * The records and the interval read the wall clock ({@link headlessNow}) and nothing else
  * does; every wait inside a run (the grace, the settle, the time left before agy starts) is
  * measured on the monotonic clock ({@link monotonicNow}). A budget is one
- * {@link monotonicDeadline}: the command's `--timeout` (the server's read, the check right
- * before the line to the sentry, the run) and D5's turn as the queue's head (t6, codex r3
- * P2-2). The core's head wait reads the wall clock (its ticket carries wall-clock times for
- * the other waiters, and stays so); the release bounds it from outside on the monotonic clock
- * ({@link releaseAsHeadWithin}).
+ * {@link monotonicDeadline}: the command's `--timeout` — the server's read, the check right
+ * before the line to the sentry, the run, and D5's turn as the queue's head (t7, codex r4 P2-1:
+ * the same deadline, not a budget of D5's own). Spent at the release: one attempt that does not
+ * wait (nobody ahead: released; a queue ahead: `not-head`, the seat kept). The core's head wait
+ * reads the wall clock (its ticket carries wall-clock times for the other waiters, and stays so);
+ * the release bounds it from outside on the monotonic clock ({@link releaseAsHeadWithin}).
  *
  * ## Test seams
  *
@@ -142,20 +143,29 @@ class HeadBudgetSpent extends Error {}
  * once the budget is spent (the core marks its ticket done on the way out); a `not-head` that
  * came early (the wall clock jumped forward) is tried again while the budget lasts. Nothing of
  * the core is changed: its ticket keeps the wall clock's times the other waiters judge.
+ *
+ * The budget is `options.deadline`, the command's one deadline (t7, codex r4 P2-1); a release
+ * without one (a test's) gets the core's own. Spent: one attempt with `timeoutMs: 0` — the core
+ * takes its ticket, answers at once when nobody is ahead, and never sleeps.
  */
-export function releaseAsHeadWithin(lockPath: string, tokens: string[], options: { warn: (line: string) => void; hooks?: Record<string, unknown> }): { result: string } {
-  const budget = monotonicDeadline(agyHeadlessSeams.timing.headMs ?? (core.HEAD_BUDGET_MS as number));
+export function releaseAsHeadWithin(
+  lockPath: string,
+  tokens: string[],
+  options: { warn: (line: string) => void; hooks?: Record<string, unknown>; deadline?: MonotonicDeadline },
+): { result: string } {
+  const { deadline, ...coreOptions } = options;
+  const budget = deadline ?? monotonicDeadline(agyHeadlessSeams.timing.headMs ?? (core.HEAD_BUDGET_MS as number));
   const sleep = (ms: number): void => {
     const left = budget.remainingMs();
     if (left <= 0) throw new HeadBudgetSpent();
     core.sleepSync(Math.max(1, Math.min(ms, left)));
   };
-  for (;;) {
+  for (let attempt = 0; ; attempt += 1) {
     const left = budget.remainingMs();
-    if (left <= 0) return { result: 'not-head' };
+    if (left <= 0 && attempt > 0) return { result: 'not-head' };
     let answer: { result: string };
     try {
-      answer = core.releaseAsHead(lockPath, tokens, { ...options, timeoutMs: Math.ceil(left), sleep }) as { result: string };
+      answer = core.releaseAsHead(lockPath, tokens, { ...coreOptions, timeoutMs: Math.max(0, Math.ceil(left)), sleep }) as { result: string };
     } catch (error) {
       if (error instanceof HeadBudgetSpent) return { result: 'not-head' };
       throw error;
@@ -187,10 +197,13 @@ export interface AgyHeadlessSeat {
   handOff: (pid: number, pgid: number) => { ok: boolean; stage?: string };
   /**
    * Release once: the holder's `release()`, then — when it answers `needs-head` (a
-   * hand-off was made) — `releaseAsHead` with every token. Answers the last result;
-   * a call after the first answers the same.
+   * hand-off was made) — `releaseAsHead` with every token, its turn bounded by `deadline`
+   * (the command's, S8; none: the core's own budget). Answers the last result; a call
+   * after the first answers the same.
    */
-  release: () => AgyHeadlessReleaseResult;
+  release: (deadline?: MonotonicDeadline) => AgyHeadlessReleaseResult;
+  /** The stage the last hand-off stopped at (the core's: `token`, `tmp`, `mv`, `verify`), or null. */
+  handOffStage?: () => string | null;
 }
 
 /** The holder of a seat that was not taken, as recorded (the generation's, else the `<lock>`'s). */
@@ -276,6 +289,7 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
   const token = result.token ?? '';
   const handed: string[] = [];
   let outcome: AgyHeadlessReleaseResult | null = null;
+  let stage: string | null = null;
   return {
     acquired: true,
     token,
@@ -284,9 +298,11 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
     handOff: (pid, pgid) => {
       const answer = result.handOff(pid, pgid);
       if (answer.token && !handed.includes(answer.token)) handed.push(answer.token);
+      stage = answer.ok === true ? null : (answer.stage ?? 'unknown');
       return { ok: answer.ok === true, stage: answer.stage };
     },
-    release: () => {
+    handOffStage: () => stage,
+    release: (deadline) => {
       if (outcome !== null) return outcome;
       let first: string;
       try {
@@ -304,7 +320,7 @@ export function acquireAgyHeadlessLock(): AgyHeadlessLock {
       try {
         const head = agyHeadlessSeams.releaseAsHead
           ? agyHeadlessSeams.releaseAsHead(result.path, tokens)
-          : releaseAsHeadWithin(result.path, tokens, { warn, ...(hooks ? { hooks } : {}) });
+          : releaseAsHeadWithin(result.path, tokens, { warn, ...(hooks ? { hooks } : {}), ...(deadline ? { deadline } : {}) });
         // pm §3 (plan A): a `kept` stays kept — never read as another CLI's take
         outcome = head.result as AgyHeadlessReleaseResult;
       } catch (error) {
@@ -326,6 +342,12 @@ export interface AgyHeadlessState {
   /** start + {@link AGY_HEADLESS_RUN_BOUND_MS} when it was written. */
   limitAt?: number;
   endedAt?: number;
+  /**
+   * `true` only with `endedAt`: the run ended without the line to the sentry written — its
+   * deadline ran out right before it (t7, codex r4 P2-2), agy ran 0 times. Such an end does not
+   * start the interval.
+   */
+  notStarted?: true;
 }
 
 /** What the state file says. */
@@ -403,7 +425,7 @@ export function readAgyHeadlessState(): AgyHeadlessStateRead {
       reason: `an earlier version wrote it (${legacy.join(', ')}): whether that run's agy is still running cannot be told from it`,
     };
   }
-  const unknownKey = Object.keys(record).find((key) => !(STATE_FIELDS as readonly string[]).includes(key));
+  const unknownKey = Object.keys(record).find((key) => !(STATE_FIELDS as readonly string[]).includes(key) && key !== 'notStarted');
   if (unknownKey !== undefined) return { kind: 'unreadable', reason: `it has a field this version does not write (${unknownKey})` };
   const values: Partial<Record<(typeof STATE_FIELDS)[number], number>> = {};
   for (const field of STATE_FIELDS) {
@@ -425,6 +447,10 @@ export function readAgyHeadlessState(): AgyHeadlessStateRead {
   if (values.endedAt !== undefined) {
     if (values.endedAt < values.startedAt) return { kind: 'unreadable', reason: 'it ends before it starts' };
     state.endedAt = values.endedAt;
+  }
+  if (record.notStarted !== undefined) {
+    if (record.notStarted !== true || state.endedAt === undefined) return { kind: 'unreadable', reason: 'its notStarted is not the mark of an end' };
+    state.notStarted = true;
   }
   return { kind: 'record', state, text };
 }
@@ -475,6 +501,8 @@ export function headlessIntervalVerdict(read: AgyHeadlessStateRead, now: number,
     const aheadMs = recorded - now;
     return { kind: 'future', aheadMs, human: aheadMs > minIntervalMs };
   }
+  // t7 (codex r4 P2-2): an end with the line never written ran nothing; the interval it would start is not one
+  if (read.state.notStarted === true) return { kind: 'clear' };
   if (endedAt === undefined) {
     const until = Math.max(limitAt ?? 0, startedAt + AGY_HEADLESS_RUN_BOUND_MS);
     if (now < until + minIntervalMs) return { kind: 'open', startedAt, until };
@@ -489,22 +517,29 @@ export function headlessIntervalVerdict(read: AgyHeadlessStateRead, now: number,
 export interface AgyHeadlessSeatPort {
   /** Hand the lock to the sentry's group; true when it holds. */
   handOff: (pid: number, pgid: number) => boolean;
+  /** The stage the hand-off stopped at, when it did not hold (`tmp`: the `<lock>` was not rewritten). */
+  handOffStage?: () => string | null;
   /** Write the start (`startedAt`, `limitAt`); null when written, else why not. */
   recordStart: () => string | null;
-  /** Write the end; null when written, else why not. */
-  recordEnd: () => string | null;
+  /** Write the end (`notStarted`: the line to the sentry was surely not written); null when written, else why not. */
+  recordEnd: (notStarted?: boolean) => string | null;
   /** Release the seat once. */
   release: () => AgyHeadlessReleaseResult;
 }
 
-/** The port of a held seat for one run starting at `startedAt`. */
-export function headlessSeatPort(seat: AgyHeadlessSeat, startedAt: number): AgyHeadlessSeatPort {
+/**
+ * The port of a held seat for one run starting at `startedAt`; `deadline` (the command's, S8)
+ * bounds the release's turn as the queue's head.
+ */
+export function headlessSeatPort(seat: AgyHeadlessSeat, startedAt: number, deadline?: MonotonicDeadline): AgyHeadlessSeatPort {
   const limitAt = startedAt + AGY_HEADLESS_RUN_BOUND_MS;
   return {
     handOff: (pid, pgid) => seat.handOff(pid, pgid).ok,
+    handOffStage: () => seat.handOffStage?.() ?? null,
     recordStart: () => tryWriteAgyHeadlessState({ startedAt, limitAt }, 'start'),
-    recordEnd: () => tryWriteAgyHeadlessState({ startedAt, limitAt, endedAt: Math.max(headlessNow(), startedAt) }, 'end'),
-    release: () => seat.release(),
+    recordEnd: (notStarted) =>
+      tryWriteAgyHeadlessState({ startedAt, limitAt, endedAt: Math.max(headlessNow(), startedAt), ...(notStarted === true ? { notStarted: true as const } : {}) }, 'end'),
+    release: () => seat.release(deadline),
   };
 }
 

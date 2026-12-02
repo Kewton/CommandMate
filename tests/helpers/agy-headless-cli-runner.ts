@@ -4,7 +4,8 @@
  *
  * Bundled with esbuild by `agy-headless-cli.ts` and run with plain node. It reads its
  * configuration (JSON) from `CM_TEST_HEADLESS_RUNNER`, replaces `global.fetch` with the
- * fake server of `agy-headless-fake-server.ts` (appending each request to a file), applies
+ * fake server of `agy-headless-fake-server.ts` (appending each request to a file) — and hands
+ * the headless read's one request (node:http since #4698 t7, `headless-http.ts`) to it — applies
  * the test seams of `headless-lock.ts` when this build has them (an older build has none:
  * the faults are then simply not there), and runs `createAskCommand().parseAsync`. It
  * never calls `process.exit` itself except on the `exitFile` (the `process-exit` row:
@@ -15,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createAskCommand } from '../../src/cli/commands/ask';
 import * as lockModule from '../../src/lib/antigravity/headless-lock';
+import { headlessHttpSeams } from '../../src/lib/antigravity/headless-http';
 import { answerFakeRequest, fakeResponse, type FakeServerConfig } from './agy-headless-fake-server';
 
 /** What the runner is told. */
@@ -58,6 +60,7 @@ global.fetch = ((input: unknown, init?: RequestInit) => {
   if (config.requestsFile) fs.appendFileSync(config.requestsFile, `${JSON.stringify({ method, path: url.pathname, search: url.search })}\n`);
   return Promise.resolve(fakeResponse(answerFakeRequest(config.server, method, url)));
 }) as typeof fetch;
+headlessHttpSeams.transport = (url, init) => global.fetch(url, init);
 
 const errnoError = (code: string): Error => Object.assign(new Error(`${code}: injected by the test`), { code });
 

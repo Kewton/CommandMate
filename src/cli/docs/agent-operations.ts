@@ -808,8 +808,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                          Plain instances add/remove/alias too. remove --kill may have stopped the session
   32  ROLE NOT_SENT    - The role condition does not hold or its start was refused; nothing typed (send, ask)
   33  TOOL POLICY DENIED - Refused by the tool policy (antigravity without a usage declaration, Issue #4437);
-                         nothing typed, no relay opened (send, ask, respond, --reply-to / --async).
-                         Sending again gives the same answer: do not resend, ask a person
+                         nothing typed, no relay opened (send, respond, --reply-to / --async; ask with and
+                         without --headless: the two rows below). Sending again gives the same answer: do
+                         not resend, ask a person
   33  TOOL POLICY DENIED - ask (without --headless): refused by the tool policy after the usage declaration was
                          read; nothing typed; JSON sent:false
   33  TOOL POLICY DENIED - ask --headless: refused at the start by the headless column of the tool policy (only
@@ -820,7 +821,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
   35  HEADLESS_BUSY / HEADLESS_COOLDOWN - ask --headless started nothing: the seat is held by another run's agy
                          process group, or the last run ended under 60 s ago or has no recorded end; do not
-                         retry in a loop
+                         retry in a loop; HEADLESS_COOLDOWN clears by waiting out the 60 s, but a line that
+                         says to tell a person does not clear by waiting
   36  HEADLESS_FAILED - ask --headless: agy exited non-zero, could not be started, wrote too much or was killed,
                          or the seat was kept (its process group not seen gone, the end not recorded, the
                          release refused)
@@ -828,7 +830,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   124 TIMEOUT          - Wait or verification timeout exceeded
   124 TIMEOUT - ask --headless: --timeout ran out before agy started (JSON started:false, code TIMEOUT;
                          instanceId null when the target was not resolved yet, else the resolved one) or while
-                         it ran (agy's process group was stopped)
+                         it ran (agy's process group was stopped); one that ran out before the line to agy does
+                         not start the 60 s interval
   128+n HEADLESS_INTERRUPTED - ask --headless: this CLI got signal n (HUP 129, INT 130, QUIT 131, TERM 143); the
                          line says what was sent to agy's process group and what was seen of it
 

@@ -235,6 +235,15 @@ interface GroupSendState {
   /** The code of a send that failed (`EPERM`, `ESRCH`, …): nothing is sent after it. */
   failed: string | null;
   sent: number;
+  /** t7 (codex r4 P3-2): SIGKILL went, and which signal's send failed. */
+  killSent: boolean;
+  failedSignal: NodeJS.Signals | null;
+}
+
+/** Each signal as it went (codex r4 P3-2): sent, its send failed, or not sent at all. */
+export interface AgyHeadlessSignals {
+  term: 'sent' | 'failed' | 'none';
+  kill: 'sent' | 'failed' | 'none';
 }
 
 const sendStates = new WeakMap<AgyHeadlessSentry, GroupSendState>();
@@ -242,7 +251,7 @@ const sendStates = new WeakMap<AgyHeadlessSentry, GroupSendState>();
 function sendStateOf(sentry: AgyHeadlessSentry): GroupSendState {
   let state = sendStates.get(sentry);
   if (state === undefined) {
-    state = { termSent: false, killEntered: false, failed: null, sent: 0 };
+    state = { termSent: false, killEntered: false, failed: null, sent: 0, killSent: false, failedSignal: null };
     sendStates.set(sentry, state);
   }
   return state;
@@ -254,6 +263,16 @@ export function groupSends(sentry: AgyHeadlessSentry): AgyHeadlessStopSends {
   if (state === undefined) return 'observed';
   if (state.failed !== null) return 'failed';
   return state.sent > 0 ? 'sent' : 'observed';
+}
+
+/** Each signal to the sentry's group as it went (codex r4 P3-2). */
+export function groupSignals(sentry: AgyHeadlessSentry): AgyHeadlessSignals {
+  const state = sendStates.get(sentry);
+  const of = (signal: NodeJS.Signals, sent: boolean): AgyHeadlessSignals['term'] => {
+    if (sent) return 'sent';
+    return state?.failedSignal === signal ? 'failed' : 'none';
+  };
+  return { term: of('SIGTERM', state?.termSent === true), kill: of('SIGKILL', state?.killSent === true) };
 }
 
 /** The code of the send that failed, or null. */
@@ -278,10 +297,12 @@ export function sendToOwnGroup(sentry: AgyHeadlessSentry, signal: NodeJS.Signals
   } catch (error) {
     // ESRCH, EPERM and the rest: not sent; from here on the group is only observed
     state.failed = (error as NodeJS.ErrnoException).code ?? 'unknown';
+    state.failedSignal = signal;
     return false;
   }
   state.sent += 1;
   if (signal === 'SIGTERM') state.termSent = true;
+  if (signal === 'SIGKILL') state.killSent = true;
   return true;
 }
 
@@ -404,6 +425,10 @@ export interface AgyHeadlessResult {
   stop: AgyHeadlessStopSends;
   /** The code of the send that failed, or null. */
   stopError: string | null;
+  /** Each signal as it went (codex r4 P3-2). */
+  signals?: AgyHeadlessSignals;
+  /** The stage the hand-off stopped at, when it did not hold (`tmp`: the `<lock>` still names T0). */
+  handOffStage?: string | null;
   /** Null when the seat was freed. */
   seatKept: AgyHeadlessSeatKept | null;
   release: AgyHeadlessReleaseResult | null;
@@ -603,14 +628,22 @@ export function startAgyHeadless(
         group = await drainGroup(proc as AgyHeadlessSentry, deps, { agyEnded: () => /^\d+$/.test(statusText.trim()) });
         drained = true;
         // opus r3 P3: the release waits for the sentry's own 'exit' (Node reaped it), within the
-        // settle; once it came, the group is observed one last time.
+        // settle; once it came, the group is observed one last time. t7 (codex r4 P2-3): both are
+        // the release's conditions. A sentry not reaped is still a member, so a `gone` read before
+        // its 'exit' is not trusted: the KILL step is taken (the sentry is still held, so -P is still
+        // its group; nothing once the KILL step was entered or a send failed), and an 'exit' that
+        // still does not come keeps the seat (the group unknown).
         if (group.state === 'gone' && !reaped.done) {
           await Promise.race([exited, sleep(seams.timing.settleMs)]);
-          if (reaped.done) group = deps.observeGroup(pid);
+          if (!reaped.done && sendToOwnGroup(proc as AgyHeadlessSentry, 'SIGKILL', deps)) {
+            await Promise.race([exited, sleep(seams.timing.settleMs)]);
+          }
+          group = reaped.done ? deps.observeGroup(pid) : { state: 'unknown', code: 'ENOTREAPED' };
         }
       } else if (step === 'record-end') {
         if (!startRecorded || (group !== null && group.state !== 'gone')) continue;
-        const failed = options.seat.recordEnd();
+        // t7 (codex r4 P2-2): the deadline ran out right before the line — surely not written, agy ran 0 times
+        const failed = notStarted === 'deadline' ? options.seat.recordEnd(true) : options.seat.recordEnd();
         if (failed !== null) {
           endFailed = true;
           recordError = failed;
@@ -655,6 +688,8 @@ export function startAgyHeadless(
       group: seen,
       stop: groupSends(proc as AgyHeadlessSentry),
       stopError: groupSendFailure(proc as AgyHeadlessSentry),
+      signals: groupSignals(proc as AgyHeadlessSentry),
+      handOffStage: notStarted === 'hand-off' ? (options.seat.handOffStage?.() ?? null) : null,
       seatKept,
       release,
       recordError,

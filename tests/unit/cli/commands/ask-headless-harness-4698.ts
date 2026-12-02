@@ -25,6 +25,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { keepOffTheRealServer } from '../../../helpers/mock-api';
 import { answerFakeRequest, fakeResponse, type FakeRequest } from '../../../helpers/agy-headless-fake-server';
+import { headlessHttpSeams, requestOnce } from '../../../../src/lib/antigravity/headless-http';
 import {
   killStarted,
   makeTempDir,
@@ -196,6 +197,10 @@ export function installHeadlessHarness(): void {
     server.history = [];
     server.requests = [];
     installServer();
+    // t7: the headless read is node:http (getOnce); while a test stands a stub in for `fetch`, the one
+    // request goes to that stub instead (the bound and the read of the body stay the product's). A test
+    // that restores the real fetch reaches its server through node:http itself.
+    headlessHttpSeams.transport = (url, init) => (vi.isMockFunction(global.fetch) ? global.fetch(url, init) : requestOnce(url, init));
 
     vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
       const resolved = typeof code === 'number' ? code : 0;
@@ -219,6 +224,7 @@ export function installHeadlessHarness(): void {
   });
 
   afterEach(() => {
+    delete headlessHttpSeams.transport;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     if (ttyDescriptor) Object.defineProperty(process.stdin, 'isTTY', ttyDescriptor);

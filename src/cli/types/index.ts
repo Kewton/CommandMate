@@ -795,8 +795,8 @@ export const HEADLESS_EXIT_TABLE: readonly HeadlessExitRow[] = [
   {
     code: '35',
     name: 'HEADLESS_BUSY / HEADLESS_COOLDOWN',
-    en: "ask --headless started nothing: the seat is held by another run's agy process group, or the last run ended under 60 s ago or has no recorded end; do not retry in a loop",
-    ja: 'ask --headless は何も起こしていない: 席を別の実行の agy のプロセスグループが持っている、または前の実行の終わりから 60 秒未満か終わりの記録が無い。ループで再試行しない',
+    en: "ask --headless started nothing: the seat is held by another run's agy process group, or the last run ended under 60 s ago or has no recorded end; do not retry in a loop; HEADLESS_COOLDOWN clears by waiting out the 60 s, but a line that says to tell a person does not clear by waiting",
+    ja: 'ask --headless は何も起こしていない: 席を別の実行の agy のプロセスグループが持っている、または前の実行の終わりから 60 秒未満か終わりの記録が無い。ループで再試行しない。HEADLESS_COOLDOWN は 60 秒待てば消えるが、人に伝えるよう言う行は待っても消えない',
   },
   {
     code: '36',
@@ -807,8 +807,8 @@ export const HEADLESS_EXIT_TABLE: readonly HeadlessExitRow[] = [
   {
     code: '124',
     name: 'TIMEOUT',
-    en: "ask --headless: --timeout ran out before agy started (JSON started:false, code TIMEOUT; instanceId null when the target was not resolved yet, else the resolved one) or while it ran (agy's process group was stopped)",
-    ja: 'ask --headless: agy を起こす前に --timeout が尽きた（JSON は started:false・code TIMEOUT。instanceId は宛先を解く前なら null、解いた後なら解いた instance）、または実行中に尽きた（agy のプロセスグループを止めた）',
+    en: "ask --headless: --timeout ran out before agy started (JSON started:false, code TIMEOUT; instanceId null when the target was not resolved yet, else the resolved one) or while it ran (agy's process group was stopped); one that ran out before the line to agy does not start the 60 s interval",
+    ja: 'ask --headless: agy を起こす前に --timeout が尽きた（JSON は started:false・code TIMEOUT。instanceId は宛先を解く前なら null、解いた後なら解いた instance）、または実行中に尽きた（agy のプロセスグループを止めた）。agy への行の前に尽きたときは 60 秒の間隔を始めない',
   },
   {
     code: '128+n',

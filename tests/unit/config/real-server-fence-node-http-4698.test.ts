@@ -98,11 +98,12 @@ describe('fenceNodeHttp: the fetch fence\'s rule on node:http (t7)', () => {
   it('(red) negative: an unfenced port is reached, through request and get', async () => {
     const refused: fence.RefusedRequest[] = [];
     const copy = fencedCopy([3000], refused);
-    const req = copy.request(`http://127.0.0.1:${port}/a`);
+    // agent:false — a kept-alive connection would make the two requests one connection
+    const req = copy.request(`http://127.0.0.1:${port}/a`, { agent: false });
     const settled = outcome(req);
     req.end();
     expect(await settled).toBe('200');
-    expect(await outcome(copy.get({ host: '127.0.0.1', port, path: '/b' }))).toBe('200');
+    expect(await outcome(copy.get({ host: '127.0.0.1', port, path: '/b', agent: false }))).toBe('200');
     expect(connections).toBe(2);
     expect(refused).toEqual([]);
   });

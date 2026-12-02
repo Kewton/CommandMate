@@ -4846,12 +4846,12 @@ commandmate ls --token your-token
 | 32 | ROLE NOT_SENT | ロールの条件を満たさない、またはロールのために起動を拒否。本文は入力していない（`send` / `ask`） |
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33。ask（--headless なし）: 利用申告を読んだうえで方針が断った。何も打っていない。JSON は sent:false。ask --headless: 方針の headless の列が起点で断った（端末・CommandMate のセッション・AI エージェントからだけ）。利用申告は読まず、サーバーへは何も送らない。JSON は started:false・refusal・instanceId:null |
 | 34 | SEND TARGET CHANGED | `send` / `ask` の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（409 `SEND_TARGET_CHANGED` で `sendOutcome: not_sent` のときだけ。`unknown` は 99）。名簿を読み直して送り直せる（[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） |
-| 35 | HEADLESS_BUSY / HEADLESS_COOLDOWN | ask --headless は何も起こしていない: 席を別の実行の agy のプロセスグループが持っている、または前の実行の終わりから 60 秒未満か終わりの記録が無い。ループで再試行しない |
+| 35 | HEADLESS_BUSY / HEADLESS_COOLDOWN | ask --headless は何も起こしていない: 席を別の実行の agy のプロセスグループが持っている、または前の実行の終わりから 60 秒未満か終わりの記録が無い。ループで再試行しない。HEADLESS_COOLDOWN は 60 秒待てば消えるが、人に伝えるよう言う行は待っても消えない |
 | 36 | HEADLESS_FAILED | ask --headless: agy が 0 以外で終わった・起こせなかった・出力が多すぎた・殺された、または席を保った（プロセスグループが消えたと見えない・終わりを記録できない・解放が断られた） |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
 | 124 | TIMEOUT | waitのタイムアウト |
-| 124 | TIMEOUT | ask --headless: agy を起こす前に --timeout が尽きた（JSON は started:false・code TIMEOUT。instanceId は宛先を解く前なら null、解いた後なら解いた instance）、または実行中に尽きた（agy のプロセスグループを止めた） |
+| 124 | TIMEOUT | ask --headless: agy を起こす前に --timeout が尽きた（JSON は started:false・code TIMEOUT。instanceId は宛先を解く前なら null、解いた後なら解いた instance）、または実行中に尽きた（agy のプロセスグループを止めた）。agy への行の前に尽きたときは 60 秒の間隔を始めない |
 | 128+n | HEADLESS_INTERRUPTED | ask --headless: この CLI がシグナル n を受けた（HUP 129・INT 130・QUIT 131・TERM 143）。agy のプロセスグループに何を送り、何が見えたかを行で言う |
 
 ---
