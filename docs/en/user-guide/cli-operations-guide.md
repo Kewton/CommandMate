@@ -958,7 +958,7 @@ commandmate ask <worktree-id> "<request>" --instance <antigravity instance> --he
 | `--reply-to <target>` | Where an `--async` reply goes: `<worktree-id>[@<instance-id\|alias>]`, or `self` (the session running the command; the default) |
 | `--allow-relay-chain` | Permit a relay opened while answering a relayed message (refused by default; chains stop at 3 hops). The next request after the reply to a relay you opened is not counted as a chain. But once the requesting session has received 10 replies to its own relays within the last 30 minutes, its next relay is refused with `RELAY_HOPS_EXCEEDED` (neither this flag nor a line typed by a person lifts it; it opens again once fewer than 10 replies remain within the last 30 minutes — later than 30 minutes after the oldest one if more than 10 are in the window. If it is urgent, ask with `send` without `--reply-to`) |
 | `--token <token>` | Auth token |
-| `--headless` | **Antigravity instances only.** The CLI process itself starts `agy -p "<request>"` once in the worktree and prints its answer (nothing is typed into a session's tmux). Allowed only when the origin is terminal, session or agent (the usage declaration `CM_ANTIGRAVITY_USAGE` is not read), one run at a time on this machine, 60 s after the previous run. Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain` (exit 2). See "Asking agy headless" below |
+| `--headless` | **Antigravity instances only.** The CLI process itself starts `agy -p "<request>"` once in the worktree and prints its answer (nothing is typed into a session's tmux). The target is an antigravity instance on the roster or `antigravity`. Allowed only when the origin is terminal, session or agent (the usage declaration `CM_ANTIGRAVITY_USAGE` is not read), one run at a time on this machine (per agy process group), 60 s after the previous run. Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain` (exit 2). See "Asking agy headless" below |
 
 There is deliberately **no `--auto-yes`**: turning another session's Auto-Yes on is a decision about that session's guard
 rails, not part of asking it a question.
@@ -981,21 +981,36 @@ This is the one way an AI (a CommandMate session or an agent) may ask antigravit
 
 When it may run (if any of these fails, nothing is started):
 
-- The target is an **antigravity instance** (any other tool is exit 2), and the worktree's path is a directory on this machine (exit 2)
+- The target is an **antigravity instance on the roster** (or its alias), or the tool name `antigravity`. An id not on the roster (one the server only resolved by the worktree's default tool) and any other tool are exit 2, and so is a worktree path that is not a directory on this machine. The target and the cwd come from reads that observe no session (`resolve-target` and the list with `?includeStatus=0`)
 - The origin is **terminal, session or agent** (anything else is exit 33 `TOOL_POLICY_DENIED`). The origin is what the CLI reads from its own environment; the usage declaration `CM_ANTIGRAVITY_USAGE` is **not** read
-- Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain`. An empty message, one starting with `-`, or one over 10000 characters is refused, never cut (all exit 2)
-- **One run at a time** on this machine (exit 35 `HEADLESS_BUSY` while the previous run, or the agy it started, is alive), and **60 s** after the later of the previous run's start and end (exit 35 `HEADLESS_COOLDOWN`). Do not retry in a loop
+- Not with `--agent`, `--async`, `--reply-to` or `--allow-relay-chain`. An empty message, one starting with `-`, or one over 10000 characters is refused, never cut; `--timeout` is at most 3600 s. All exit 2. A message spelled like one of ask's flags is read as that flag: put the options first and the message after `--` (`ask <id> --instance agy --headless -- "<request>"`)
+- **One run at a time** on this machine. The seat (the machine lock `agy-headless`) is held by the **process group** of the agy it started, and frees only once that group is gone (`kill(-pgid, 0)` answers ESRCH); while it is held: exit 35 `HEADLESS_BUSY`. **60 s** after the previous run's end; a start with no recorded end counts as running until its limit (start + 3600 s + grace): exit 35 `HEADLESS_COOLDOWN`. Do not retry in a loop
 
-Past `--timeout`, agy and its process group are stopped: exit 124. `--json` prints `{worktreeId, instanceId, cliToolId, headless: true, output, exitCode}`.
+Right after agy is started, stderr line 1 is `agy started: pid N, process group N. To stop it and everything it started: kill -TERM -N`. Every way a run ends (normally, non-zero, `--timeout`, too much output, a signal to the CLI) sends SIGTERM to agy's whole process group, SIGKILL after a 3 s grace, and records the end and frees the seat only once the group is seen gone. Past `--timeout` it is exit 124 even when agy then exits 0.
+
+`--json` shapes:
+
+- Success: `{worktreeId, instanceId, cliToolId, headless: true, output, exitCode}`
+- A failure after agy ran (36, 124, 128+n): the same plus `code` (`HEADLESS_FAILED`, `TIMEOUT`, `HEADLESS_INTERRUPTED`)
+- A refusal before agy ran (35, 36, 124): `{worktreeId, instanceId, cliToolId, headless: true, started: false, code}`
+- 33: `{…, headless: true, started: false, refusal: {code, reason, operation, origin, message, links}}`
 
 Exit codes:
 
 - `0`: agy exited 0. Stdout is its answer (0 even when empty)
 - `2`: A bad argument or target (the conditions above). Nothing was started
 - `33`: **TOOL POLICY DENIED**: the headless guard refused the origin. Nothing was started
-- `35`: **HEADLESS_BUSY / HEADLESS_COOLDOWN**: the seat is taken, or the previous run was under 60 s ago. Nothing was started; wait, then ask once
-- `36`: **HEADLESS_FAILED**: agy exited non-zero (its code and tail on stderr), or could not be started (`agy` not on PATH)
+- `35`: **HEADLESS_BUSY / HEADLESS_COOLDOWN**: the seat is held by another run's process group, or the previous run was under 60 s ago (or has no recorded end). Nothing was started; wait, then ask once. A line ending "tell a person" (a state file that cannot be read, is broken, has an earlier version's shape, or a time over 60 s in the future) does not clear by waiting: a person checks and removes the file with the `rm <file>` it names
+- `36`: **HEADLESS_FAILED**: agy exited non-zero (its code and tail on stderr), could not be started (`agy` not on PATH), wrote too much (10 MB of stdout and stderr together), was killed from outside, or the seat was kept (its process group was not seen gone, the end could not be recorded, or the release was refused; stderr names the process group)
 - `124`: `--timeout` stopped agy
+- `128+n`: **HEADLESS_INTERRUPTED**: the CLI got signal n (HUP 129, INT 130, QUIT 131, TERM 143); agy's process group is stopped first
+
+Known limits:
+
+- One run at a time is **per agy process group**: a grandchild that leaves it with `setsid` / `setpgid` runs on outside the seat
+- When the CLI is SIGKILLed, agy runs on (the seat stays with its group, so the next run is exit 35 until the group is gone). Stop it with line 1's `kill -TERM -<pgid>`
+- A wall clock that jumps forward shortens the interval (the seat is not affected); one that jumps back more than 60 s gives the 35 a person has to clear
+- As of PR-1 the usage notice still says the earlier stance (PR-3 fixes it)
 
 The guard runs inside the CLI (an `agy -p` typed by hand does not pass through it): it guards against accidents and does not guarantee compliance with the terms.
 

@@ -750,9 +750,16 @@ export type SendTargetExitCode = typeof SendTargetExitCode[keyof typeof SendTarg
  * strict `respond`'s.
  */
 export const HeadlessExitCode = {
-  /** Nothing was started: the seat is taken (`HEADLESS_BUSY`: another run, or the agy it started, is still running) or the last run was less than 60 s ago (`HEADLESS_COOLDOWN`). Do not retry in a loop: wait, at least 60 s apart. */
+  /**
+   * Nothing was started: the seat (held by another run's agy process group until it is gone) is taken
+   * (`HEADLESS_BUSY`), or the last run ended less than 60 s ago or has no recorded end (`HEADLESS_COOLDOWN`).
+   * Do not retry in a loop: wait. A broken state file or a time over 60 s in the future is a person's to clear.
+   */
   NOT_STARTED: 35,
-  /** agy ran and exited non-zero, was stopped by a signal or wrote too much, or could not be started (`agy` not on PATH) (`HEADLESS_FAILED`). */
+  /**
+   * `HEADLESS_FAILED`: agy exited non-zero, could not be started (`agy` not on PATH), wrote too much, was
+   * killed, or the seat was kept (its process group not seen gone, the end not recorded, the release refused).
+   */
   FAILED: 36,
 } as const;
 export type HeadlessExitCode = typeof HeadlessExitCode[keyof typeof HeadlessExitCode];

@@ -85,7 +85,14 @@ import {
   reportToolPolicyDenial,
 } from '../utils/tool-policy-failure';
 import { installSendOrigin } from '../utils/send-origin';
-import { HEADLESS_DASH_MESSAGE_ERROR, isHeadlessDashMessage, runHeadlessAsk } from './ask-headless';
+import {
+  headlessParseErrorLine,
+  isHeadlessRequested,
+  runHeadlessAsk,
+} from './ask-headless';
+
+/** commander's lines that {@link headlessParseErrorLine} replaces under --headless (Issue #4698). */
+const HEADLESS_PARSE_ERROR_TEXT = /unknown option|missing required argument|argument missing/;
 
 /** Default `--timeout`, in seconds. Matches the GUI's delegation brief. */
 const DEFAULT_ASK_TIMEOUT_SECONDS = 1800;
@@ -492,18 +499,23 @@ export function createAskCommand(): Command {
       'antigravity only: run `agy -p "<message>"` once from this CLI in the worktree and print its answer '
       + '(nothing is typed into a session). The one way an AI may ask agy'
     )
-    // Issue #4698: a headless message starting with '-' is read by commander as an unknown
-    // option; it is a usage error of --headless (exit 2), said in this command's own words.
-    // Every other parse error keeps commander's line and exit.
+    // Issue #4698: under --headless every commander parse error that concerns the message
+    // is a usage error of --headless (exit 2), said in this command's own words: a message
+    // starting with '-' (read as an unknown option), an unknown option (its name kept), a
+    // missing message (a known flag's name in its place is read as that flag). Every other
+    // parse error, and every error without --headless, keeps commander's line and exit.
     .configureOutput({
       outputError: (text, write) => {
-        if (isHeadlessDashMessage(cmd.args, cmd.getOptionValue('headless') === true)) return;
+        if (isHeadlessRequested(cmd.args, cmd.getOptionValue('headless') === true) && HEADLESS_PARSE_ERROR_TEXT.test(text)) return;
         write(text);
       },
     })
     .exitOverride((error) => {
-      if (error.code === 'commander.unknownOption' && isHeadlessDashMessage(cmd.args, cmd.getOptionValue('headless') === true)) {
-        console.error(HEADLESS_DASH_MESSAGE_ERROR);
+      if (!isHeadlessRequested(cmd.args, cmd.getOptionValue('headless') === true)) return;
+      const words = (cmd.parent as { rawArgs?: string[] } | null)?.rawArgs ?? (cmd as unknown as { rawArgs?: string[] }).rawArgs ?? [];
+      const line = headlessParseErrorLine(error.code, error.message, cmd.args[0], words);
+      if (line) {
+        console.error(line);
         process.exit(ExitCode.CONFIG_ERROR);
       }
     })
@@ -586,19 +598,29 @@ Do not ask again: the answer is the same until the server declares its usage.
 
 --headless (Issue #4698, antigravity only): \`ask <id> "<request>" --instance <agy>
 --headless\` starts \`agy -p "<request>"\` once from this CLI, in the worktree, and
-prints its answer. Nothing is typed into a session and the server is only read.
-Allowed from a terminal, a CommandMate session or an AI agent; the usage
-declaration is not read. One run at a time on this machine, at least 60 s apart.
-Not with --agent, --async, --reply-to or --allow-relay-chain (exit 2); a message
-starting with "-" or over 10000 characters is refused (exit 2). --timeout stops agy
-and its process group (124). --json prints {worktreeId, instanceId, cliToolId,
-headless: true, output, exitCode}. Exit 0 with an empty stdout means agy printed
-nothing. Besides 0 / 2 / 33 / 124:
-  35   nothing was started: another run (or the agy it started) is still running
-       (HEADLESS_BUSY), or the last run was under 60 s ago (HEADLESS_COOLDOWN).
-       Do not retry in a loop; wait, and keep runs at least 60 s apart
-  36   HEADLESS_FAILED: agy exited non-zero (its code on stderr) or could not be
-       started (agy not on PATH)
+prints its answer. Nothing is typed into a session; the server is only read
+(resolve-target and the worktree list without status). The instance must be an
+antigravity instance on the roster, or 'antigravity' (else exit 2). Allowed from a
+terminal, a CommandMate session or an AI agent (else 33); the usage declaration is
+not read. One run at a time on this machine (per agy process group), at least 60 s
+apart. Not with --agent, --async, --reply-to or --allow-relay-chain (exit 2); a
+message starting with "-" or over 10000 characters is refused (exit 2); put the
+options first and the message after \`--\`. --timeout is at most 3600 (124 when it
+runs out). Once agy runs, stderr line 1 names its process group and how to stop it
+(kill -TERM -<pgid>). Every end stops agy's whole process group; the seat is freed
+only once the group is gone. --json: {worktreeId, instanceId, cliToolId, headless:
+true, output, exitCode} (plus "code" on 36 / 124 / 128+n); before agy ran:
+{..., started: false, code} (33 adds "refusal"). Besides 0 / 2 / 33 / 124:
+  35   nothing was started: the seat is held by another run's process group
+       (HEADLESS_BUSY), or the last run was under 60 s ago or has no recorded end
+       (HEADLESS_COOLDOWN). Do not retry in a loop; wait. A line ending "tell a
+       person" (a broken state file, a time in the future) does not clear by waiting
+  36   HEADLESS_FAILED: agy exited non-zero, could not be started (not on PATH),
+       wrote over 10 MB (stdout and stderr together), was killed, or the seat was
+       kept (its process group was not seen gone, the run's end not recorded, the
+       release refused)
+  128+n  HEADLESS_INTERRUPTED: this CLI got signal n (HUP 129, INT 130, QUIT 131,
+       TERM 143); agy's process group was stopped
 `)
     .action(async (worktreeId: string, message: string, options: AskOptions) => {
       // Issue #3983: `--timeout` counts from here, the resolution and the send

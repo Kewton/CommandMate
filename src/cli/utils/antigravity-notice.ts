@@ -113,6 +113,23 @@ function record(): void {
 }
 
 /**
+ * The notice to say, without recording it yet (Issue #4698, `ask --headless`): the
+ * lines when `cliToolId` is antigravity and the notice was not shown for the current
+ * check date, and `record()` to call once the run is really going ahead. A refusal
+ * (exit 2 / 33 / 35) shows the lines and does not record them, so the notice is not
+ * taken as shown by a command that started nothing. Null when there is nothing to say.
+ */
+export function pendingAntigravityNotice(cliToolId: string | undefined): { lines: string[]; record: () => void } | null {
+  if (cliToolId !== 'antigravity') return null;
+  try {
+    if (alreadyShown()) return null;
+  } catch {
+    return null;
+  }
+  return { lines: antigravityNoticeLines(), record };
+}
+
+/**
  * Say the notice (stderr) when `cliToolId` is antigravity and it has not been said
  * for the current check date in this CLI environment; record that it was. Any other
  * tool: nothing is said and nothing is written. Returns whether it was said.

@@ -128,9 +128,10 @@ interface Outcome {
 async function runCase(c: Case, deps: AgyHeadlessDeps): Promise<Outcome> {
   setFakeMode(ctrl, c.mode);
   const log: PortLog = { events: [], groupAliveAtRelease: null };
-  let pgid: number | undefined;
-  const run = startAgyHeadless('summarize README.md', { cwd, timeoutMs: c.timeoutMs ?? 0, agyPath, seat: recordingPort(log, () => pgid, c.port) }, deps);
-  pgid = run.pid;
+  const group: { pgid?: number } = {};
+  const run = startAgyHeadless('summarize README.md', { cwd, timeoutMs: c.timeoutMs ?? 0, agyPath, seat: recordingPort(log, () => group.pgid, c.port) }, deps);
+  group.pgid = run.pid;
+  const pgid = run.pid;
   trackPid(run.pid);
   if (c.release) {
     await waitFor(() => launchesOf(ctrl).length > 0, 5_000);
