@@ -8,7 +8,7 @@ worktree `mycodebranchdesk` で動かす、このリポジトリの開発体制�
 | 役割 | インスタンス | ロール（CommandMate） | 仕事 |
 |---|---|---|---|
 | PM | `claude` | `project-manager` | 利用者の依頼をブリーフにし、開発リーダーに渡す。進みを見張り、承認の要るものだけ利用者に返す。受け入れはリリースごとに 1 回にまとめて依頼し、並行の本の分け・まとめの判定・main への PR からマージバックまでのマージの停止と再開を決める（§9） |
-| イネーブラー | `codex`（`codex-2`）。Codex の代わりは Claude 5（`--instance claude-5`）。Antigravity には AI から頼まない（下の「Antigravity の扱い」）（§6 の 7） | `enabler` | 設計の事前レビュー（2-4-4）・整合性レビュー（5-2b）・原因調査。読むだけ |
+| イネーブラー | `codex`（`codex-2`）。Codex の代わりは Claude 5（`--instance claude-5`）。Antigravity には AI から頼まない（例外は `ask --headless` だけ。tmux の send・ask・respond・relay は AI からしない。条件は下の「Antigravity の扱い」→ antigravity.md）（§6 の 7） | `enabler` | 設計の事前レビュー（2-4-4）・整合性レビュー（5-2b）・原因調査。読むだけ |
 | ジャッジ | `claude-2`（並行の本は新しいセッション） | `judge` | 統合した版の受け入れテスト・リグレッションテスト（UAT）。リリースごとに 1 回まとめ、独立した 2〜3 本に分けて並行し、主が結果をまとめて判定する（§9） |
 | 開発リーダー | `claude-3` | `dev-leader` | ブリーフを受けて `/orchestrate` を回す。難易度でワーカーを選ぶ。main への PR からマージバックまでのマージの停止に従い、差し戻しは持ち主として直す（§9・§10） |
 | ワーカー | Issue の worktree ごと | — | 易・中＝Command Code（#4238 のマージ後。中は 2026-11-19 から）、難＝Claude opus（Command Code がワーカー起因で 2 回不合格なら opus。sonnet は起動・送信で詰まったときの代わりだけ）。割合・回す条件・実験の枠は [command-code.md 1-2b](command-code.md#1-2b-command-code-に回す前提) |
@@ -150,5 +150,6 @@ mem は許可・決定・作業の状態・次の一手・人への質問の置�
 
 ## Antigravity の扱い
 
-方針は [antigravity.md](antigravity.md) の冒頭。
+AI（PM・ジャッジ・リーダー・ワーカー・イネーブラー）から agy へ頼めるのは `commandmate ask … --headless` の 1 つだけ。tmux の対話への send・ask・respond・relay は AI からしない。
+使ってよい条件（最初は人が見ている間だけ、など）と守る条件は [antigravity.md](antigravity.md) の冒頭が正。
 
