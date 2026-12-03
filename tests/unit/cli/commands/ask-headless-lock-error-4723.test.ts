@@ -8,14 +8,21 @@
  * One table (tests/helpers/table-test), one axis: the state of the lock before the ask. The
  * expectation is the oracle's (ask-headless-lock-error-4723.oracle.ts, which does not import
  * src/). Each row observes the exit code, stderr line by line (exact text, not a pattern),
- * the stack-frame lines, the fake agy's launches and whether the lock directory is left.
+ * the stack-frame lines, the fake agy's launches and whether the lock directory is left; the
+ * `root-not-writable` row also asks once more with the root writable again (review P3-1: the
+ * throw left nothing that keeps the next taker out).
  * `release()` itself is not spied (an ESM binding): whether the ask released what it took is
  * read from the lock directory left after it, and a release that failed would add its
  * warning line to stderr.
  *
  * A throw without `code` / `path` (`throw-no-code`) cannot come from the real core, which
- * throws errno errors: for that row only, the core's `acquireMachineLockSync` is replaced
- * through `vi.mock` (every other row goes to the real one).
+ * throws errno errors, and an EIO (`throw-eio`) cannot be made on purpose: for those rows only,
+ * the core's `acquireMachineLockSync` is replaced through `vi.mock` (every other row goes to
+ * the real one).
+ *
+ * The rows that make the lock unreadable with chmod are skipped, with the reason in their name,
+ * when the tests run as uid 0, which chmod does not stop (review P3-3; the same as
+ * tests/unit/db/pre-migration-backup-3985.test.ts's `it.skipIf(process.getuid?.() === 0)`).
  *
  * No real agy is ever started (a fake `agy` first on PATH, logging each launch); HOME and
  * CM_VERIFY_LOCK_ROOT are under a `fs.mkdtempSync` dir of `os.tmpdir()`, removed in
@@ -27,8 +34,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, vi } from 'vitest';
-import { defineTableTest, type TableRow } from '../../../helpers/table-test';
+import { afterEach, beforeEach, describe, it, vi } from 'vitest';
+import { createVitestRegister, defineTableTest, type TableRow } from '../../../helpers/table-test';
 import { keepOffTheRealServer, restoreFetch } from '../../../helpers/mock-api';
 import { acquireMachineLockSync } from '../../../../src/lib/verification/machine-lock-sync-core.generated';
 import { antigravityNoticeLines } from '../../../../src/cli/utils/antigravity-notice';
@@ -222,6 +229,9 @@ async function askWithLock(state: LockState): Promise<LockOutcome> {
       restore.push(lockDir);
     } else if (state === 'throw-no-code') {
       fakeAcquire.throws = new Error('the lock core failed\nwith a second line');
+    } else if (state === 'throw-eio') {
+      const queue = path.join(sandbox.lockRoot, `${LOCK_NAME}.queue`);
+      fakeAcquire.throws = Object.assign(new Error(`EIO: i/o error, mkdir '${queue}'`), { code: 'EIO', path: queue });
     } else if (state === 'root-not-writable') {
       fs.mkdirSync(sandbox.lockRoot, { recursive: true });
       fs.chmodSync(sandbox.lockRoot, 0o500);
@@ -229,19 +239,42 @@ async function askWithLock(state: LockState): Promise<LockOutcome> {
     }
     const exit = await runAsk();
     const stderr = stderrLines();
-    return {
+    const outcome: LockOutcome = {
       exit,
       stderr,
       stackLines: stderr.filter((line) => /^\s+at /.test(line)).length,
       launches: launches(),
       lockDirAfter: fs.existsSync(lockDir),
+      again: null,
     };
+    if (state === 'root-not-writable') {
+      // Review P3-1: the root writable again, the next ask must take the lock and start agy.
+      for (const dir of restore.splice(0)) fs.chmodSync(dir, 0o700);
+      exitCode = undefined;
+      outcome.again = { exit: await runAsk(), launches: launches() };
+    }
+    return outcome;
   } finally {
     for (const dir of restore) fs.chmodSync(dir, 0o700);
     fakeAcquire.throws = null;
     held?.release();
   }
 }
+
+/** The rows chmod makes unreadable: chmod does not stop uid 0, so they cannot be made there. */
+const CHMOD_ROWS: readonly LockState[] = ['unreadable-lock-dir', 'root-not-writable'];
+const AS_ROOT = process.getuid?.() === 0;
+const UID0_SKIP = ' — skipped: running as uid 0, which chmod does not keep out (review P3-3)';
+
+/** vitest's register, with the chmod rows `it.skip`ped (reason in the name) under uid 0. */
+const register = createVitestRegister({
+  describe,
+  it: (name, fn) => {
+    const chmodRow = CHMOD_ROWS.some((state) => name.includes(JSON.stringify(state)));
+    if (AS_ROOT && chmodRow) it.skip(`${name}${UID0_SKIP}`, fn);
+    else it(name, fn);
+  },
+});
 
 defineTableTest<LockOutcome>({
   name: 'ask --headless: every way the lock is not taken ends with its own lines, and agy is not started (Issue #4723)',
@@ -250,4 +283,4 @@ defineTableTest<LockOutcome>({
   },
   oracle: askHeadlessLockOracle,
   run: (row: TableRow) => askWithLock(row.lock as LockState),
-});
+}, register);

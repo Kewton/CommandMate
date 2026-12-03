@@ -583,8 +583,8 @@ CommandMate session, Claude Code), whatever the usage declaration, and refused
 from a Schedule run or an unknown origin (33, not lifted by any declaration).
 Exits: 35 another run holds the machine lock (nothing started); 1 agy exited
 non-zero, its JSON or the lock could not be read, or its group could not be stopped;
-also when the lock could not be taken (its root or queue not writable; stderr's
-second line says to check them with ls -la, then ask again);
+also when the lock could not be taken (its root or queue not writable; for a
+permission reason stderr's second line says to check them with ls -la, then ask again);
 124 --timeout ran out, before agy started (nothing started) or while it ran (its
 whole group stopped); 129/130/143 on SIGHUP/SIGINT/SIGTERM (the group stopped).
 --timeout: 1-86400.

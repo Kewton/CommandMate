@@ -7,7 +7,8 @@
  * `personal` (PM Q1; 33), both before any request; the target (2: an antigravity
  * instance the roster or its name gives, and the path from
  * `GET /api/worktrees?includeStatus=0`, bounded by `--timeout`); the machine lock (35, or
- * 1 when it cannot be read or taken, with a line on what to check: #4723); the run
+ * 1 when it cannot be read or taken, with a line on what to check — ls -la only for a permission
+ * reason: #4723); the run
  * (0 / 1 / 124 / 128+n; 1 whenever agy's group could not be seen gone, review r2 R1). The lock is released before any exit, and the exit waits for
  * stdout and stderr to be written out (K3).
  *
@@ -33,11 +34,12 @@ import {
   AGY_HEADLESS_MAX_MESSAGE_LENGTH,
   AGY_HEADLESS_MODES,
   agyHeadlessLockRoot,
+  attemptAgyHeadlessLock,
   buildAgyHeadlessArgs,
+  isAgyHeadlessLockPermissionCode,
   lastLines,
   parseAgyHeadlessOutput,
   runAgyHeadless,
-  takeAgyHeadlessLock,
   type AgyHeadlessAnswer,
   type AgyHeadlessMode,
   type AgyHeadlessRun,
@@ -277,12 +279,17 @@ export async function runHeadlessAsk(worktreeId: string, message: string, option
     return;
   }
 
-  const lock = takeAgyHeadlessLock();
+  const { lock, code: lockCode } = attemptAgyHeadlessLock();
   if (!lock.acquired) {
     if (lock.unreadable) {
       console.error(`Error: the lock ${AGY_HEADLESS_LOCK_NAME} could not be read (${lock.unreadable}). Nothing was started.`);
-      const root = agyHeadlessLockRoot();
-      console.error(`Check that ${root} and what is in it belong to you and are writable (ls -la ${root}), then ask again.`);
+      // #4723 review P3-2: ls -la only helps when the reason is a permission (EACCES / EPERM / EROFS).
+      if (isAgyHeadlessLockPermissionCode(lockCode)) {
+        const root = agyHeadlessLockRoot();
+        console.error(`Check that ${root} and what is in it belong to you and are writable (ls -la ${root}), then ask again.`);
+      } else {
+        console.error('If asking again gives the same error, report the line above with its reason.');
+      }
       await exitFlushed(AGY_FAILED_EXIT);
       return;
     }

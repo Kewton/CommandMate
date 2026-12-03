@@ -91,6 +91,26 @@ function thrownReason(error: unknown): string {
   return text.split('\n')[0] || 'unknown error';
 }
 
+/** The `code` of a thrown errno error, else null (#4723 review P3-2). */
+function thrownCode(error: unknown): string | null {
+  const { code } = (error ?? {}) as { code?: unknown };
+  return typeof code === 'string' && code !== '' ? code : null;
+}
+
+/** The errno codes that say the lock's root or what is in it is not the user's to write (#4723 review P3-2). */
+const LOCK_PERMISSION_CODES: ReadonlySet<string> = new Set(['EACCES', 'EPERM', 'EROFS']);
+
+/** Whether the code of a lock not read or taken is about permissions (EACCES / EPERM / EROFS). */
+export function isAgyHeadlessLockPermissionCode(code: string | null): boolean {
+  return code !== null && LOCK_PERMISSION_CODES.has(code);
+}
+
+/** {@link takeAgyHeadlessLock}'s answer, with the errno code of an `unreadable` lock (null when none). */
+export interface AgyHeadlessLockAttempt {
+  lock: AgyHeadlessLock;
+  code: string | null;
+}
+
 /**
  * Take the machine lock `agy-headless` without waiting; a lock core that throws is answered as
  * `unreadable` (#4723). `release` is called once, in a `finally`: anything but `released`
@@ -98,6 +118,15 @@ function thrownReason(error: unknown): string {
  * dead holder's lock. Whether it was `released`.
  */
 export function takeAgyHeadlessLock(): AgyHeadlessLock {
+  return attemptAgyHeadlessLock().lock;
+}
+
+/**
+ * {@link takeAgyHeadlessLock}, also answering the errno code it judged an `unreadable` lock by,
+ * so the caller can tell a permission from any other reason without reading the text back
+ * (#4723 review P3-2). The lock's shape is the same one `takeAgyHeadlessLock` answers.
+ */
+export function attemptAgyHeadlessLock(): AgyHeadlessLockAttempt {
   let handle: MachineLockHandle;
   // #4723: a throw (EACCES making the queue under a root it cannot write) is a lock that could
   // not be taken, said as K7's is — never Node's raw error. Only the acquire is caught.
@@ -108,14 +137,17 @@ export function takeAgyHeadlessLock(): AgyHeadlessLock {
       ownerFields: { label: AGY_HEADLESS_LOCK_NAME },
     } as Parameters<typeof acquireMachineLockSync>[1]) as MachineLockHandle;
   } catch (error) {
-    return { acquired: false, heldBy: null, unreadable: thrownReason(error) };
+    return { lock: { acquired: false, heldBy: null, unreadable: thrownReason(error) }, code: thrownCode(error) };
   }
   if (!handle.acquired) {
     const { unknown } = handle;
-    return { acquired: false, heldBy: handle.heldBy ?? null, unreadable: unknown ? `${unknown.code} at ${unknown.path}` : null };
+    return {
+      lock: { acquired: false, heldBy: handle.heldBy ?? null, unreadable: unknown ? `${unknown.code} at ${unknown.path}` : null },
+      code: unknown ? unknown.code : null,
+    };
   }
   let released: boolean | null = null;
-  return {
+  const lock: AgyHeadlessLock = {
     acquired: true,
     release: () => {
       if (released !== null) return released;
@@ -135,6 +167,7 @@ export function takeAgyHeadlessLock(): AgyHeadlessLock {
       return released;
     },
   };
+  return { lock, code: null };
 }
 
 /** How one run ended. */
