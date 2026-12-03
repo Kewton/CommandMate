@@ -139,7 +139,7 @@ export function checkOldRunLockPlace(dir: string, options: OldRunLockPlaceOption
   if (read.state !== 'record') return held(`cannot tell: point=old-place-owner path=${dir}/owner errno=${read.code}`);
   const state = holderState(read.owner, { host: os.hostname(), obs });
   if (state.state === 'gone') return { held: false };
-  if (state.state !== 'alive') return held(`cannot tell: point=${state.point} path=${read.owner.pid} errno=${state.code}`);
+  if (state.state !== 'alive') return held(`cannot tell: point=${state.point} path=${dir}/owner pid=${read.owner.pid} errno=${state.code}`);
   const owner = parseRunLockOwner(KV_CODEC.format(read.owner as Record<string, unknown>));
   if (!owner) return held(`${dir}/owner に pid= か token= が無い: 確かめて手で消す`);
   return held(`pid ${owner.pid}, ${owner.label}, ${owner.startedAt}${owner.runDir ? `, ${owner.runDir}` : ''}`);

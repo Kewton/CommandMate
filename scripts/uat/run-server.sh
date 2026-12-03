@@ -264,8 +264,9 @@ down_classify() {
     run_id=$(state_get "$state" run_id)
     lock_token=$(state_get "$state" lock_token)
     server_pid=$(state_get "$state" server_pid)
-    run_lock_begin "$(run_lock_dir)"
-    lock_obs_owner down-owner "$(run_lock_dir)"
+    state_lock_place "$state"
+    run_lock_begin "$STATE_LOCK_DIR"
+    lock_obs_owner down-owner "$STATE_LOCK_DIR"
     run_lock_end
     case "$LOB_CLASS" in
         missing)
@@ -310,7 +311,8 @@ down_procedure() {
     [ -n "$class" ] || class=$(down_classify "$state")
     case "$class" in
         t0-up-alive)
-            log "up (pid $(run_lock_field "$(run_lock_dir)" pid)) is still running and holds the lock: wait for it to finish, or stop it, then run down again"
+            state_lock_place "$state"
+            log "up (pid $(run_lock_field "$STATE_LOCK_DIR" pid)) is still running and holds the lock: wait for it to finish, or stop it, then run down again"
             DOWN_STATUS=stop-refused-lock
             return 1
             ;;
@@ -377,8 +379,10 @@ down_procedure() {
     DOWN_SERVER_STOPPED=1
     tokens="$run_id"
     [ -z "$lock_token" ] || tokens="$tokens $lock_token"
+    # The lock this run recorded (#4683 review P2-4), not the caller's run_lock_dir.
+    state_lock_place "$state"
     # shellcheck disable=SC2086 # the tokens are [A-Za-z0-9-]+
-    run_lock_release_as_head $tokens
+    run_lock_release_as_head --dir "$STATE_LOCK_DIR" $tokens
     case "$RUN_LOCK_RESULT" in
         released | missing)
             DOWN_STATUS=stopped
@@ -412,17 +416,37 @@ remove_socket_dir() {
     rm -rf "$dir"
 }
 
+# state_lock_place <state file> — the lock the run of <state file> took: its lock_dir (#4683), else — a state
+# written before #4683 — the caller's run_lock_dir (all a `down` can go by; the cleanup does not read a lock
+# for such a state, see leftover_holder). Sets STATE_LOCK_DIR and STATE_LOCK_RECORDED (1 when lock_dir is there).
+# The one place `down` (down_classify, down_procedure) and the cleanup decide where a run's lock is.
+STATE_LOCK_DIR=""
+STATE_LOCK_RECORDED=""
+state_lock_place() {
+    STATE_LOCK_DIR=$(state_get "$1" lock_dir)
+    if [ -n "$STATE_LOCK_DIR" ]; then
+        STATE_LOCK_RECORDED=1
+    else
+        STATE_LOCK_RECORDED=""
+        STATE_LOCK_DIR=$(run_lock_dir)
+    fi
+}
+
 # leftover_holder <state file> — whether the run that wrote <state file> still holds the lock it took
 # (#4683, I2). Taking the lock does not show that no live run is left: two callers whose TMPDIR differed took
-# two locks (11-30). So the lock the state recorded (lock_dir; the lock at run_lock_dir for a state written
-# before #4683) is read once, against the state's own tokens (run_id = T0 until the handover, lock_token = T1
-# from it, as down_classify reads them). Sets LEFTOVER_CLASS:
-#   old      the state has neither lock_dir nor lock_token (the form before #4288): judged as before
-#   live     the owner is under one of its tokens and alive (or a moved-aside record of it is): LEFTOVER_HOLDER
-#   gone     the owner is under one of its tokens and dead (pid, and the group it names)
-#   free     the lock is held under another token, or not held at all: the run no longer holds it
-#   unknown  the owner (or the listing beside it) cannot be read, or the holder cannot be observed: LEFTOVER_WHY
-# and LEFTOVER_LOCK (the lock read).
+# two locks (11-30). So the lock the state recorded (lock_dir) is read once, against the state's own tokens
+# (run_id = T0 until the handover, lock_token = T1 from it, as down_classify reads them). A state with
+# lock_token and no lock_dir (written between #4288 and #4683) names no lock: the lock at this caller's
+# run_lock_dir is the caller's own, so it is not read; the recorded server (its pid, and its group) decides.
+# Sets LEFTOVER_CLASS:
+#   old         the state has neither lock_dir nor lock_token (the form before #4288): judged as before
+#   unrecorded  lock_token, no lock_dir, and its server is alive or cannot be observed: LEFTOVER_WHY
+#   live        the owner is under one of its tokens and alive (or a moved-aside record of it is): LEFTOVER_HOLDER
+#   gone        the owner is under one of its tokens and dead (pid, and the group it names); or, without
+#               lock_dir, its server and its group are gone
+#   free        the lock is held under another token, or not held at all: the run no longer holds it
+#   unknown     the owner (or the listing beside it) cannot be read, or the holder cannot be observed: LEFTOVER_WHY
+# and LEFTOVER_LOCK (the lock, or the moved-aside record, read).
 LEFTOVER_CLASS=""
 LEFTOVER_LOCK=""
 LEFTOVER_HOLDER=""
@@ -430,24 +454,28 @@ LEFTOVER_WHY=""
 leftover_holder() {
     local state=$1 run_id lock_token lock_dir g
     LEFTOVER_CLASS=""
+    LEFTOVER_LOCK=""
     LEFTOVER_HOLDER=""
     LEFTOVER_WHY=""
     run_id=$(state_get "$state" run_id)
     lock_token=$(state_get "$state" lock_token)
-    lock_dir=$(state_get "$state" lock_dir)
-    if [ -z "$lock_dir" ] && [ -z "$lock_token" ]; then
-        LEFTOVER_CLASS=old
-        LEFTOVER_LOCK=""
+    state_lock_place "$state"
+    if [ -z "$STATE_LOCK_RECORDED" ]; then
+        if [ -z "$lock_token" ]; then
+            LEFTOVER_CLASS=old
+        else
+            leftover_unrecorded "$(state_get "$state" server_pid)"
+        fi
         return 0
     fi
-    [ -n "$lock_dir" ] || lock_dir=$(run_lock_dir)
+    lock_dir=$STATE_LOCK_DIR
     LEFTOVER_LOCK=$lock_dir
     run_lock_begin "$lock_dir"
     lock_obs_owner cleanup-owner "$lock_dir"
     case "$LOB_CLASS" in
         record)
             if leftover_token_is "$LOB_TOKEN" "$run_id" "$lock_token"; then
-                leftover_judge_record
+                leftover_judge_record "$lock_dir"
             else
                 LEFTOVER_CLASS=free
             fi
@@ -462,8 +490,9 @@ leftover_holder() {
                     case "$LOB_CLASS" in
                         record)
                             leftover_token_is "$LOB_TOKEN" "$run_id" "$lock_token" || continue
-                            leftover_judge_record
+                            leftover_judge_record "$g"
                             [ "$LEFTOVER_CLASS" = gone ] && LEFTOVER_CLASS=free
+                            [ "$LEFTOVER_CLASS" = live ] && LEFTOVER_LOCK=$g
                             ;;
                         missing) continue ;;
                         *) LEFTOVER_CLASS=unknown; LEFTOVER_WHY="point=cleanup-gone-owner path=$g/owner errno=${LOB_CODE:-EINVAL}" ;;
@@ -492,6 +521,33 @@ LH_EOF
     return 0
 }
 
+# leftover_unrecorded <server pid> — review P2-1: a state without lock_dir is judged by its server alone.
+# Gone only when the pid and the group it led are both gone (ESRCH); alive or unknown is not told (unrecorded).
+leftover_unrecorded() {
+    local pid=$1 st
+    case "$pid" in
+        '' | *[!0-9]*)
+            LEFTOVER_CLASS=unrecorded
+            LEFTOVER_WHY="its state has no lock_dir (written before #4683) and records no server pid"
+            return 0
+            ;;
+    esac
+    st=$(lock_obs_kill0 pid "$pid")
+    [ "$st" != gone ] || st=$(lock_group_state "$pid")
+    case "$st" in
+        gone) LEFTOVER_CLASS=gone ;;
+        alive)
+            LEFTOVER_CLASS=unrecorded
+            LEFTOVER_WHY="its state has no lock_dir (written before #4683) and its server pid $pid is alive"
+            ;;
+        *)
+            LEFTOVER_CLASS=unrecorded
+            st=${st#unknown:}
+            LEFTOVER_WHY="its state has no lock_dir (written before #4683) and its server pid $pid cannot be observed (point=${st%%:*} errno=${st##*:})"
+            ;;
+    esac
+}
+
 # leftover_token_is <owner token> <run id> <lock token> — 0 when the owner's token is one of the run's.
 leftover_token_is() {
     [ -n "$1" ] || return 1
@@ -499,7 +555,8 @@ leftover_token_is() {
     [ -n "$3" ] && [ "$1" = "$3" ]
 }
 
-# leftover_judge_record — LEFTOVER_CLASS live / gone / unknown for the record lock_obs_owner read last.
+# leftover_judge_record <lock dir> — LEFTOVER_CLASS live / gone / unknown for the record lock_obs_owner read
+# last from <lock dir>/owner.
 leftover_judge_record() {
     local st
     st=$(lock_record_state)
@@ -512,7 +569,7 @@ leftover_judge_record() {
         *)
             LEFTOVER_CLASS=unknown
             st=${st#unknown:}
-            LEFTOVER_WHY="point=${st%%:*} path=$LOB_PID errno=${st##*:}"
+            LEFTOVER_WHY="point=${st%%:*} path=$1/owner pid=$LOB_PID errno=${st##*:}"
             ;;
     esac
 }
@@ -523,8 +580,9 @@ leftover_judge_record() {
 # names a lock still held, alive, under that run's own token is a live run's and
 # is left alone, and one that cannot be told is left alone too (rc 1). Only a
 # run that no longer holds its lock — its lock held under another token or not
-# at all, or its holder dead — is stopped, and a state in the form before #4288
-# (no lock_dir, no lock_token) as before.
+# at all, or its holder dead — is stopped; a state without lock_dir (#4288〜#4683)
+# only when its server is gone; and a state in the form before #4288 (no lock_dir,
+# no lock_token) as before.
 cleanup_leftovers() {
     local dir run_dir state form rc=0
     for dir in "$SOCK_BASE"/cmuat-*-*; do
@@ -538,7 +596,7 @@ cleanup_leftovers() {
                     log "$dir is a live run's: its lock $LEFTOVER_LOCK is held by pid $LEFTOVER_HOLDER under the token it recorded: left alone"
                     continue
                     ;;
-                unknown)
+                unknown | unrecorded)
                     log "cannot tell whether $dir is a live run's: $LEFTOVER_WHY: left alone"
                     rc=1
                     continue
@@ -892,7 +950,7 @@ cmd_up() {
     trap 'exit 143' TERM
 
     if ! cleanup_leftovers; then
-        log "an earlier run's server could not be stopped safely; resolve it before starting another"
+        log "nothing was started: a socket directory could not be told to be a leftover, or a leftover's server could not be stopped safely (the lines above say which); resolve it before starting another"
         exit 1
     fi
 

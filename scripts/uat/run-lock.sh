@@ -138,7 +138,7 @@ run_lock_old_place_held() {
                     ;;
                 *)
                     st=${st#unknown:}
-                    why="cannot tell: point=${st%%:*} path=$LOB_PID errno=${st##*:}"
+                    why="cannot tell: point=${st%%:*} path=$dir/owner pid=$LOB_PID errno=${st##*:}"
                     ;;
             esac
             ;;
@@ -628,17 +628,22 @@ run_lock_release() {
     return "$rc"
 }
 
-# run_lock_release_as_head <token>... — D5: the release by someone who is not the holder (UAT's
-# `down`). Waits up to 10 s to be the head of the queue, then reads the owner once: a record under
-# one of the tokens whose holder (pid, and the group when it names one) is gone is removed.
+# run_lock_release_as_head [--dir <lock dir>] <token>... — D5: the release by someone who is not the
+# holder (UAT's `down`). Waits up to 10 s to be the head of the queue, then reads the owner once: a
+# record under one of the tokens whose holder (pid, and the group when it names one) is gone is removed.
+# --dir names the lock (the one a run recorded, #4683); without it, run_lock_dir's.
 # RUN_LOCK_RESULT: released | missing | deferred | kept | unknown | not-head. 0 for released /
 # missing.
 run_lock_release_as_head() {
-    local dir queue rc
+    local dir="" queue rc
     RUN_LOCK_ERROR=""
     RUN_LOCK_RESULT=""
     run_lock_require_loaded || return 1
-    dir=$(run_lock_dir)
+    if [ "${1:-}" = --dir ]; then
+        dir=${2:-}
+        shift 2 || shift
+    fi
+    [ -n "$dir" ] || dir=$(run_lock_dir)
     queue=$(machine_lock_queue_of "$dir")
     run_lock_begin "$dir"
     RUN_LOCK_RELEASING=1
