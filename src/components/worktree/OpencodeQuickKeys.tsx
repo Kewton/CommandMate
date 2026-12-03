@@ -163,9 +163,7 @@ import { OPENCODE_LEADER_KEY } from '@/types/terminal-keys';
 import { useSpecialKeys } from '@/hooks/useSpecialKeys';
 import { useKeyPressFeedback } from '@/hooks/useKeyPressFeedback';
 import { stripAnsi } from '@/lib/detection/ansi';
-import { normalizeTuiFrameForDetection } from '@/lib/detection/tui-detection-frame';
 import { findOpencodeV2DialogTitle } from '@/lib/detection/tools/opencode-v2/dialog-title';
-import { OPENCODE_V2_LIVE_REGION } from '@/lib/detection/tools/opencode-v2/live-region';
 import {
   useOpencodeQuickKeysDisclosure,
   type OpencodeQuickKeysLayout,
@@ -655,87 +653,24 @@ export function opencodeModelKeyBindings(
 }
 
 /**
- * The one key sequence the phone's model button must send for `cliToolId` over
- * `frame`, or `[]` when the caller's `/model` is the right answer (Issue
- * #4707-1).
+ * The one key sequence the phone's model button sends for `cliToolId`, or `[]`
+ * when the caller's `/model` is the right answer (Issue #4707-1).
  *
- * Read out of the tables this module already owns, so the phone cannot drift
- * from the card: {@link MODEL_KEYS_BY_TOOL} for a picker / palette (v2's keys
- * lead with the `Escape` that closes it, #2983), {@link GROUPS_BY_TOOL} for
- * v2's other screens (the same `models` chord without the `Escape`, which would
- * be an answer on the approval strip or the question form), and
- * {@link offersModelKeys} for the gate. No key is written here, and a tool with
- * no strip answers `[]`.
- *
- * ## OpenCode V2 decides the SCREEN in the product's own order (review P1-1)
- *
- * `frame` is the whole pane, history included, so a title-like history row
- * (`Commands        esc`) can sit above an approval strip or a question form the
- * pane is actually blocked on. Reading the title alone would then send the
- * `Escape`-led picker chord, and an `Escape` there ANSWERS the prompt (#2945).
- * The server's `opencodeV2StatusDetector.detectDialog` settles this by order —
- * permission, then question, then a title row — so this reads the same order
- * from the same measured declaration, {@link OPENCODE_V2_LIVE_REGION}'s
- * `dialogTop` marker (the `△ Permission required` / `┃  Questions` heading),
- * BEFORE {@link offersModelKeys} (the title row). When the heading is on the
- * pane the chord is the plain one, whatever title rows share it. The card
- * (`OpencodeModelKeys` / `offersModelKeys`) is deliberately left as it is: its
- * coexistence is tracked separately, not changed here.
- *
- * That order is applied for every tool the tables give a `models` key, not by
- * naming v2: v1's approval dialog does not draw the v2 heading (`Allow once
- * Allow always Reject`, no `△ Permission required`), so its marker never
- * matches a v1 frame and v1 keeps its unconditional chord (#2357) — no new
- * tool-id comparison is written to ask the question.
+ * Read out of {@link GROUPS_BY_TOOL} only — the tool's own strip's `models`
+ * entry, so the phone cannot drift from the footer: `ctrl+x m` for opencode
+ * (#2357) and for opencode-v2, nothing for a tool with no strip. It does NOT
+ * read the pane: v2's answer never leads with `Escape` (PM disposition, plan
+ * C), because an `Escape` answers the approval strip and the question form
+ * (#2945), and deciding "is a picker up?" here would copy the server's dialog
+ * detection into the browser. Known limit: with a picker / the palette already
+ * open, the `m` lands in its filter (#2983); the chat card's `Escape`-led keys
+ * are the way through a dialog.
  *
  * @param cliToolId - CLI tool identifier
- * @param frame - The pane the button acts on (v2 reads its dialog titles)
  * @returns Keys for one `/special-keys` request, or `[]` for `/model`
  */
-export function opencodeModelPickerKeys(
-  cliToolId: CLIToolType,
-  frame?: string | null,
-): readonly string[] {
-  const cardKeys = MODEL_KEYS_BY_TOOL[cliToolId];
-  if (cardKeys === undefined) return [];
-  const models = cardKeys.find((def) => def.id === 'models');
-  if (models === undefined) return [];
-
-  // The product's order: an answerable screen outranks a title row (P1-1), so
-  // its own heading is asked first. When it is on the pane the chord is the
-  // plain one whatever title rows share it.
-  if (opencodeV2AnswerableScreenOnPane(frame)) return plainModelsKeys(cliToolId);
-  if (offersModelKeys(cliToolId, frame)) return models.keys;
-  return plainModelsKeys(cliToolId);
-}
-
-/** A tool's `models` chord WITHOUT the Escape — the answerable screens' chord. */
-function plainModelsKeys(cliToolId: CLIToolType): readonly string[] {
-  const plain = GROUPS_BY_TOOL[cliToolId]?.flat().find((def) => def.id === 'models');
-  return plain === undefined ? [] : plain.keys;
-}
-
-/**
- * Whether an approval strip or question form is on `frame` (review P1-1),
- * browser-safely.
- *
- * This is the declaration the server's detection already locates its live
- * region with — `OPENCODE_V2_LIVE_REGION.dialogTop` matches the `△ Permission
- * required` and `┃  Questions` heading rows and nothing a picker draws — read
- * over the same `contentLines` `normalizeFrame` builds (ANSI stripped, TUI
- * frame compacted, trailing blank padding dropped). It is the answerable pair
- * the server decides BEFORE a title row, so the phone asks it first.
- *
- * @param frame - The raw pane (`capture-pane -e`)
- */
-function opencodeV2AnswerableScreenOnPane(frame: string | null | undefined): boolean {
-  const dialogTop = OPENCODE_V2_LIVE_REGION.dialogTop;
-  if (frame == null || dialogTop === undefined) return false;
-  const lines = normalizeTuiFrameForDetection(stripAnsi(frame)).split('\n');
-  let last = lines.length - 1;
-  while (last >= 0 && lines[last].trim() === '') last--;
-  const contentLines = lines.slice(0, last + 1);
-  return dialogTop.locate({ raw: frame, contentLines }) !== null;
+export function opencodeModelPickerKeys(cliToolId: CLIToolType): readonly string[] {
+  return GROUPS_BY_TOOL[cliToolId]?.flat().find((def) => def.id === 'models')?.keys ?? [];
 }
 
 export interface OpencodeModelKeysProps {

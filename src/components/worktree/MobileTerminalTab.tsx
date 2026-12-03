@@ -308,8 +308,8 @@ const MODEL_PICKER_COMMAND = '/model';
  *
  * Tapping the label opens the tool's model picker — `/model` through the
  * composer's own send path for every tool but opencode and opencode-v2, the
- * `ctrl+x m` chord for those two (#4707-1 reads v2's from the chat card's own
- * table) — after which the dialog card (#2254 / #2297) is the surface the
+ * `ctrl+x m` chord for those two (#4707-1 reads it from the quick-key strip's
+ * own table) — after which the dialog card (#2254 / #2297) is the surface the
  * choice is made on. Tapping the amber "changed" chip dismisses the
  * highlight and nothing else; it is a separate control so that noticing a
  * change cannot accidentally send a command.
@@ -633,7 +633,7 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
 
   // Opening the picker. opencode and opencode-v2 open theirs with a chord
   // through `/special-keys` (the same request their quick-keys `models` button
-  // posts; v2's keys come from the chat card's own table, #4707-1); every other
+  // posts; read from the strip's own table, #4707-1); every other
   // tool takes `/model` through the composer's own send path — the screen's
   // optimistic send while the chat surface is registered (so the bubble appears
   // in the transcript, #2213), the plain API otherwise. Either way the pane is
@@ -655,12 +655,11 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
     // tool's branch (OpenCode's chord included), and the press's token goes to the gate.
     const operation = beginHandoffPageOperation(handoffOwner);
     if (!operation.mayStart()) return;
-    // Issue #4707-1 (K13): the phone's model button sends the same chord the
-    // chat card does, decided by OpencodeQuickKeys' one table — v2's keys lead
-    // with the Escape that closes a picker, and its other screens get the same
-    // chord without one. Only a tool with no chord (claude, codex, …) reaches
-    // the `/model` branch below.
-    const pickerKeys = opencodeModelPickerKeys(cliToolId, terminal.output);
+    // Issue #4707-1 (K13): the phone's model button sends the tool's own strip
+    // chord, read from OpencodeQuickKeys' one table — never an Escape for v2
+    // (an answer on the approval strip / question form, #2945; PM plan C).
+    // Only a tool with no chord (claude, codex, …) reaches the `/model` branch.
+    const pickerKeys = opencodeModelPickerKeys(cliToolId);
     if (pickerKeys.length > 0) {
       sendPickerChord([...pickerKeys], operation);
       return;
@@ -680,7 +679,7 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
       refreshTimerRef.current = null;
       void refresh();
     }, NAV_KEY_REFRESH_DELAY_MS);
-  }, [cliToolId, instanceId, optimisticSend, refresh, sendPickerChord, worktreeId, handoffOwner, terminal.output]);
+  }, [cliToolId, instanceId, optimisticSend, refresh, sendPickerChord, worktreeId, handoffOwner]);
 
   // Issue #2193: one preference per worktree here (the phone shows one pane at
   // a time), against one per split on PC. SSR-safe default first, then the

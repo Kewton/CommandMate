@@ -7,7 +7,13 @@
  * table" is observed and not only "the table is right".
  *
  * Before the fix v2 fell through to `/model` (the Issue's R3), which is the red
- * this suite was committed with. The harness is the one
+ * this suite was committed with.
+ *
+ * PM disposition (12-04, plan C): the button sends NO `Escape` for v2 on any
+ * screen — the pane's frame is on the pane here, and the POST still carries the
+ * plain `['C-x', 'm']`. Known limit (accepted): with a picker / the palette
+ * open, the `m` lands in its filter (#2983); nothing is answered, and the chat
+ * card's `Escape`-led keys are the way through a dialog. The harness is the one
  * `MobileTerminalTab-session-row-2357.test.tsx` uses: the cache is the seam for
  * the model label, the pane poll is the seam for the frame.
  *
@@ -87,6 +93,8 @@ const read = (dir: string, name: string): string =>
 const V2_HOME = read('opencode-v2-model-keys-2983', 'home');
 /** `ctrl+x m` on the launch screen opened `Select model`. */
 const V2_PICKER = read('opencode-v2-model-keys-2983', 'select-model-ctrl-x-m');
+/** `ctrl+p` opened the `Commands` palette. */
+const V2_PALETTE = read('opencode-v2-model-keys-2983', 'commands-ctrl-p');
 /** #2945's approval strip: an Escape here is an answer. */
 const V2_APPROVAL = read('opencode-v2-live-2945', 'permission-required');
 /** #2945's question form: `esc dismiss` is an answer. */
@@ -197,7 +205,7 @@ async function pressModel(): Promise<void> {
 }
 
 describe('[#4707-1] the phone model button speaks opencode-v2’s chord, never /model', () => {
-  it('sends Escape-first ctrl+x m through /special-keys while a picker is up', async () => {
+  it('sends the bare ctrl+x m through /special-keys even while a picker is up (no Escape, plan C)', async () => {
     renderTab('opencode-v2', V2_PICKER);
     await pressModel();
 
@@ -206,7 +214,39 @@ describe('[#4707-1] the phone model button speaks opencode-v2’s chord, never /
         url: `/api/worktrees/${WORKTREE_ID}/special-keys`,
         body: {
           cliToolId: 'opencode-v2',
-          keys: ['Escape', 'C-x', 'm'],
+          keys: ['C-x', 'm'],
+          operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+        },
+      },
+    ]);
+  });
+
+  it('sends the bare chord while the Commands palette is up (no Escape, plan C)', async () => {
+    renderTab('opencode-v2', V2_PALETTE);
+    await pressModel();
+
+    expect(posts()).toEqual([
+      {
+        url: `/api/worktrees/${WORKTREE_ID}/special-keys`,
+        body: {
+          cliToolId: 'opencode-v2',
+          keys: ['C-x', 'm'],
+          operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+        },
+      },
+    ]);
+  });
+
+  it('sends no Escape on the question form and still does not send /model', async () => {
+    renderTab('opencode-v2', V2_QUESTION);
+    await pressModel();
+
+    expect(posts()).toEqual([
+      {
+        url: `/api/worktrees/${WORKTREE_ID}/special-keys`,
+        body: {
+          cliToolId: 'opencode-v2',
+          keys: ['C-x', 'm'],
           operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
         },
       },

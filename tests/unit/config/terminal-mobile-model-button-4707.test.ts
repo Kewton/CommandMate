@@ -8,9 +8,24 @@
  * and sent `/model` to everyone else, so opencode-v2 — which has no `/model`
  * and opens its picker with the same `ctrl+x m` chord as v1 — sent a slash
  * command (the Issue's R3). The chord itself already lived in
- * `OpencodeQuickKeys` (`MODEL_KEYS_BY_TOOL['opencode-v2']`, measured in #2983,
- * `Escape`-led while a picker is up), so the phone now reads that module's
- * `opencodeModelPickerKeys`.
+ * `OpencodeQuickKeys` (`V2_GROUPS`' `models` entry), so the phone now reads that
+ * module's `opencodeModelPickerKeys`, which only reads the strip's table.
+ *
+ * ## The invariant (PM disposition 12-04, plan C)
+ *
+ * The phone's button sends NO `Escape` for opencode-v2, on every screen. An
+ * `Escape` is an answer on the approval strip / question form (#2945), and an
+ * earlier version that decided "is a picker up?" in the browser re-derived the
+ * server's `detectDialog` with other markers and diverged from it twice (review
+ * P1-1, r2 P1-1). So the button does not read the screen at all: the screen
+ * axis below is held with the real fixtures to show the answer is the same
+ * plain chord on each one, and `MobileTerminalTab-model-button-4707.test.tsx`
+ * observes the same on the wire with the frame actually on the pane.
+ *
+ * Known limit (accepted): with a picker / the palette already open, the `m` of
+ * `ctrl+x m` lands in its filter (#2983's measurement). Nothing is answered;
+ * while a dialog is open the chat card's `Escape`-led model keys are the way
+ * through.
  *
  * ## Shape
  *
@@ -21,10 +36,9 @@
  * question form). Expectation comes from ONE oracle
  * (`./terminal-surface-4703.oracle`), which does not import `src/`.
  *
- * `approval` and `question` are declared `alike` home: v2 must send the same
- * non-Escape chord there, because an `Escape` is an ANSWER on those screens
- * (#2945). That sameness is the point, so it is named rather than left to go
- * unnoticed.
+ * Every non-home screen is declared `alike` home: v2 must send the same
+ * non-Escape chord there (plan C). That sameness is the point, so it is named
+ * rather than left to go unnoticed.
  *
  * ## Red before the fix
  *
@@ -84,8 +98,14 @@ function withTitleRow(frame: string): string {
 /** The tool axis: the two chord tools plus the `/model` neutral they differ from. */
 const MODEL_BUTTON_TOOLS = ['claude', 'opencode', 'opencode-v2'] as const;
 
+/**
+ * Typed with the frame as a second argument on purpose: the product reads no
+ * frame (plan C), but every call below still hands it the screen's real frame,
+ * so a later change that makes the answer depend on the pane again (and sends
+ * an `Escape` on some screen) turns these rows red.
+ */
 let opencodeModelPickerKeys:
-  | typeof import('@/components/worktree/OpencodeQuickKeys').opencodeModelPickerKeys
+  | ((cliToolId: CLIToolType, frame?: string | null) => readonly string[])
   | undefined;
 
 beforeAll(async () => {
@@ -108,6 +128,14 @@ defineTableTest<unknown>({
       // v2 sends the SAME no-Escape chord here as on home; Escape is an answer,
       // not a way out of a dialog (#2945). Named so the sameness is deliberate.
       alike: [
+        {
+          value: 'picker',
+          reason: 'PM plan C: the phone never sends Escape; known limit: m lands in the picker filter (#2983)',
+        },
+        {
+          value: 'palette',
+          reason: 'PM plan C: the phone never sends Escape; known limit: m lands in the Commands filter (#2983)',
+        },
         { value: 'approval', reason: 'v2 must not send Escape on the approval strip: it answers the prompt (#2945)' },
         { value: 'question', reason: 'v2 must not send Escape on the question form: esc dismiss is the answer (#2945)' },
         {
@@ -155,28 +183,15 @@ describe('the phone model button covers every tool and names its source (#4707-1
     }
   });
 
-  it('v2 leads with Escape only where a picker or the palette is actually on screen', () => {
-    const v2 = (screen: ModelButtonScreen): readonly string[] =>
-      opencodeModelPickerKeys!('opencode-v2', FRAME_OF[screen]);
-    expect(v2('picker')[0]).toBe('Escape');
-    expect(v2('palette')[0]).toBe('Escape');
-    for (const screen of ['home', 'approval', 'question'] as const) {
-      expect(v2(screen), screen).not.toContain('Escape');
-    }
-  });
-
-  it('v2 does not send Escape when a title-like row coexists with an approval / question (P1-1)', () => {
-    // The product decides the screen in one order (permission → question →
-    // picker). A `Commands        esc` row above an answerable screen must not
-    // re-label it as a picker: an Escape there answers the prompt (#2945).
-    for (const screen of ['approval-with-title', 'question-with-title'] as const) {
+  it('v2 sends no Escape on any screen (PM plan C invariant)', () => {
+    // Literal keys, every screen of the table: the plain models chord of
+    // V2_GROUPS, never an Escape (an answer on the approval strip / question
+    // form, #2945). Known limit: inside an open picker / palette the m lands in
+    // its filter (#2983); nothing is answered.
+    for (const screen of MODEL_BUTTON_SCREENS) {
       const keys = opencodeModelPickerKeys!('opencode-v2', FRAME_OF[screen]);
       expect(keys, screen).toEqual(['C-x', 'm']);
-      expect(keys, screen).not.toContain('Escape');
+      expect(keys.filter((key) => key === 'Escape'), screen).toHaveLength(0);
     }
-    // The picker / palette still lead with Escape with the title row present
-    // (they are a picker by their own title, not by the history row).
-    expect(opencodeModelPickerKeys!('opencode-v2', FRAME_OF.picker)[0]).toBe('Escape');
-    expect(opencodeModelPickerKeys!('opencode-v2', FRAME_OF.palette)[0]).toBe('Escape');
   });
 });

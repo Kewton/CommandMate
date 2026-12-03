@@ -199,10 +199,18 @@ export const V2_SHIPPED_COMPACTION = {
  *
  * `approval-with-title` / `question-with-title` are the review's P1-1 case: the
  * SAME approval strip or question form, with a title-like history row
- * (`Commands        esc`) sitting above it. The product decides the screen in
- * one order (permission → question → picker, `detect.ts` `detectDialog`); a
- * title row coexisting with an answerable screen must NOT turn the button's
- * chord into the `Escape`-led picker one — an `Escape` there is an answer.
+ * (`Commands        esc`) sitting above it.
+ *
+ * PM disposition (12-04, plan C): the phone's button never sends `Escape` for
+ * opencode-v2, on ANY of these screens, so it never has to tell them apart —
+ * an `Escape` is an answer on the approval strip / question form (#2945), and
+ * the button does not re-derive the server's `detectDialog` order in the
+ * browser. Every screen therefore expects the same plain chord.
+ *
+ * Known limit (accepted, #2983's measurement): with a picker / the palette
+ * already open, the `m` of `ctrl+x m` lands in its filter. Nothing is answered.
+ * While a dialog is open the chat card's `Escape`-led model keys are the way
+ * through.
  */
 export type ModelButtonScreen =
   | 'home'
@@ -234,7 +242,6 @@ export interface ModelButtonExpectation {
 
 const V2_FIXTURES = 'opencode-v2-model-keys-2983/opencode-v2-live-2945 (#2983, 2.0.18)';
 const V1_CHORD = ['C-x', 'm'] as const;
-const V2_ESCAPE_MODEL = ['Escape', 'C-x', 'm'] as const;
 
 /**
  * The expected phone-model-button answer of every tool on every screen
@@ -242,10 +249,11 @@ const V2_ESCAPE_MODEL = ['Escape', 'C-x', 'm'] as const;
  *
  * - opencode (V1): the measured chord `ctrl+x m`, whatever the screen — the
  *   behaviour #2357 shipped, unchanged.
- * - opencode-v2: `Escape` first while a picker / the palette is up (its keys do
- *   not reach through a dialog, #2983), the same chord WITHOUT the `Escape` on
- *   the home screen and on the approval strip / question form, where an
- *   `Escape` is an answer. `/model` is never sent for v2.
+ * - opencode-v2: its strip's plain `models` chord (`ctrl+x m`, no `Escape`) on
+ *   every screen (PM disposition, plan C): an `Escape` is an answer on the
+ *   approval strip / question form (#2945), and the phone does not read the
+ *   screen. `/model` is never sent for v2. Known limit: inside an open picker /
+ *   palette the `m` lands in the filter (#2983); nothing is answered.
  * - every other tool: `/model`, no chord.
  */
 export const MODEL_BUTTON_ORACLE: Readonly<Record<OracleTool, Record<ModelButtonScreen, ModelButtonExpectation>>> = {
@@ -272,14 +280,16 @@ export const MODEL_BUTTON_ORACLE: Readonly<Record<OracleTool, Record<ModelButton
       source: 'home.txt: no dialog, so no Escape; the models chord opens Select model (#2983)',
     },
     picker: {
-      keys: V2_ESCAPE_MODEL,
+      keys: V1_CHORD,
       sendsModelCommand: false,
-      source: 'select-model-ctrl-x-m.txt: ctrl+x m inside a picker types m, so Escape is sent first (#2983)',
+      source:
+        'select-model-ctrl-x-m.txt: PM plan C, never Escape on the phone; known limit: m lands in the picker filter (#2983), nothing answered',
     },
     palette: {
-      keys: V2_ESCAPE_MODEL,
+      keys: V1_CHORD,
       sendsModelCommand: false,
-      source: 'commands-ctrl-p.txt: ctrl+x m inside Commands types m into the filter, so Escape first (#2983)',
+      source:
+        'commands-ctrl-p.txt: PM plan C, never Escape on the phone; known limit: m lands in the Commands filter (#2983), nothing answered',
     },
     approval: {
       keys: V1_CHORD,
@@ -295,13 +305,13 @@ export const MODEL_BUTTON_ORACLE: Readonly<Record<OracleTool, Record<ModelButton
       keys: V1_CHORD,
       sendsModelCommand: false,
       source:
-        'P1-1: a title-like history row above the approval strip does not make it a picker; permission is decided first (detect.ts), so no Escape (#2945)',
+        'P1-1: a title-like history row above the approval strip changes nothing; the phone never sends Escape (PM plan C, #2945)',
     },
     'question-with-title': {
       keys: V1_CHORD,
       sendsModelCommand: false,
       source:
-        'P1-1: a title-like history row above the question form does not make it a picker; question is decided before a title (detect.ts), so no Escape (#2945)',
+        'P1-1: a title-like history row above the question form changes nothing; the phone never sends Escape (PM plan C, #2945)',
     },
   },
 };
