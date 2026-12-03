@@ -1514,7 +1514,7 @@ describe('review r3 T2・T3: "could not stop" says what happened to the lock and
     expect(lockHeld()).toBe(false);
   }, 30_000);
 
-  it('T3 the "could not stop" advice asks to check the PGID is still agy (ps -o pid,pgid,command) before kill -KILL', async () => {
+  it('T3 the "could not stop" advice asks to check the PGID is still agy (ps -A -o pid,pgid,command) before kill -KILL', async () => {
     const { stderr } = await askUnstoppable(() => {});
     const advice = stderr.find((line) => line.includes("could not stop agy's process group")) ?? '';
 

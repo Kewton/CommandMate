@@ -66,27 +66,50 @@ export function buildAgyHeadlessEnv(): NodeJS.ProcessEnv {
   return { ...env, [RUN_ORIGIN_ENV]: 'schedule' };
 }
 
-/** The lock taken, who holds it, or why it could not be read (K7: not "another run"). */
+/** The lock taken, who holds it, or why it could not be read or taken (K7, #4723: not "another run"). */
 export type AgyHeadlessLock =
   | { acquired: true; release: () => boolean }
   | { acquired: false; heldBy: string | null; unreadable: string | null };
 
+/** The directory the lock `agy-headless` is taken under (`CM_VERIFY_LOCK_ROOT`, else `~/.commandmate/locks`). */
+export function agyHeadlessLockRoot(): string {
+  return machineLockRootOf();
+}
+
+type MachineLockHandle = {
+  acquired: boolean;
+  heldBy?: string | null;
+  unknown?: { point: string; path: string; code: string };
+  release: () => unknown;
+};
+
+/** `<code> at <path>` of a thrown errno error, else the first line of what was thrown (#4723). */
+function thrownReason(error: unknown): string {
+  const { code, path } = (error ?? {}) as { code?: unknown; path?: unknown };
+  if (typeof code === 'string' && code !== '' && typeof path === 'string' && path !== '') return `${code} at ${path}`;
+  const text = error instanceof Error ? error.message : String(error);
+  return text.split('\n')[0] || 'unknown error';
+}
+
 /**
- * Take the machine lock `agy-headless` without waiting. `release` is called once, in a
- * `finally`: anything but `released` (a throw, `deferred`, ...) is said on stderr and left
- * to the next taker, which recovers a dead holder's lock. Whether it was `released`.
+ * Take the machine lock `agy-headless` without waiting; a lock core that throws is answered as
+ * `unreadable` (#4723). `release` is called once, in a `finally`: anything but `released`
+ * (a throw, `deferred`, ...) is said on stderr and left to the next taker, which recovers a
+ * dead holder's lock. Whether it was `released`.
  */
 export function takeAgyHeadlessLock(): AgyHeadlessLock {
-  const handle = acquireMachineLockSync(AGY_HEADLESS_LOCK_NAME, {
-    root: machineLockRootOf(),
-    timeoutMs: 0,
-    ownerFields: { label: AGY_HEADLESS_LOCK_NAME },
-  } as Parameters<typeof acquireMachineLockSync>[1]) as {
-    acquired: boolean;
-    heldBy?: string | null;
-    unknown?: { point: string; path: string; code: string };
-    release: () => unknown;
-  };
+  let handle: MachineLockHandle;
+  // #4723: a throw (EACCES making the queue under a root it cannot write) is a lock that could
+  // not be taken, said as K7's is — never Node's raw error. Only the acquire is caught.
+  try {
+    handle = acquireMachineLockSync(AGY_HEADLESS_LOCK_NAME, {
+      root: machineLockRootOf(),
+      timeoutMs: 0,
+      ownerFields: { label: AGY_HEADLESS_LOCK_NAME },
+    } as Parameters<typeof acquireMachineLockSync>[1]) as MachineLockHandle;
+  } catch (error) {
+    return { acquired: false, heldBy: null, unreadable: thrownReason(error) };
+  }
   if (!handle.acquired) {
     const { unknown } = handle;
     return { acquired: false, heldBy: handle.heldBy ?? null, unreadable: unknown ? `${unknown.code} at ${unknown.path}` : null };

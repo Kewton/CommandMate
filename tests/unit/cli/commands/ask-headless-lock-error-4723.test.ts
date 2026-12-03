@@ -13,9 +13,9 @@
  * read from the lock directory left after it, and a release that failed would add its
  * warning line to stderr.
  *
- * A throw without `code` / `path` is not a row: `takeAgyHeadlessLock` calls the lock core
- * directly (there is no seam to hand it a fake acquire), and the real core throws only
- * errno errors.
+ * A throw without `code` / `path` (`throw-no-code`) cannot come from the real core, which
+ * throws errno errors: for that row only, the core's `acquireMachineLockSync` is replaced
+ * through `vi.mock` (every other row goes to the real one).
  *
  * No real agy is ever started (a fake `agy` first on PATH, logging each launch); HOME and
  * CM_VERIFY_LOCK_ROOT are under a `fs.mkdtempSync` dir of `os.tmpdir()`, removed in
@@ -35,6 +35,19 @@ import { antigravityNoticeLines } from '../../../../src/cli/utils/antigravity-no
 import { LOCK_STATES, askHeadlessLockOracle, type LockOutcome, type LockState } from './ask-headless-lock-error-4723.oracle';
 
 keepOffTheRealServer();
+
+/** When set, the lock core's acquire throws it (the `throw-no-code` row); otherwise the real core. */
+const fakeAcquire = vi.hoisted(() => ({ throws: null as unknown }));
+vi.mock('../../../../src/lib/verification/machine-lock-sync-core.generated', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../../../src/lib/verification/machine-lock-sync-core.generated')>();
+  return {
+    ...real,
+    acquireMachineLockSync: (...args: Parameters<typeof real.acquireMachineLockSync>) => {
+      if (fakeAcquire.throws !== null) throw fakeAcquire.throws;
+      return real.acquireMachineLockSync(...args);
+    },
+  };
+});
 
 const LOCK_NAME = 'agy-headless';
 const WT = 'wt-4723';
@@ -207,6 +220,8 @@ async function askWithLock(state: LockState): Promise<LockOutcome> {
       fs.mkdirSync(lockDir, { recursive: true });
       fs.chmodSync(lockDir, 0o000);
       restore.push(lockDir);
+    } else if (state === 'throw-no-code') {
+      fakeAcquire.throws = new Error('the lock core failed\nwith a second line');
     } else if (state === 'root-not-writable') {
       fs.mkdirSync(sandbox.lockRoot, { recursive: true });
       fs.chmodSync(sandbox.lockRoot, 0o500);
@@ -223,6 +238,7 @@ async function askWithLock(state: LockState): Promise<LockOutcome> {
     };
   } finally {
     for (const dir of restore) fs.chmodSync(dir, 0o700);
+    fakeAcquire.throws = null;
     held?.release();
   }
 }
