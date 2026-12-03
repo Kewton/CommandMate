@@ -36,7 +36,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import * as runLock from '@/lib/agent-health/run-lock';
+import { checkOldRunLockPlace, oldRunLockDir, runLockDir } from '@/lib/agent-health/run-lock';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, assertSubprocessCompleted } from '@tests/helpers/real-shell-budget';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import { removeTempDir } from '@tests/helpers/temp-dir';
@@ -348,12 +348,7 @@ const asRow = <R>(row: TableRow): R => row as unknown as R;
 
 // ------------------------------------------------------------------ table P: the place (I1)
 
-/** I3's helpers, looked up by name: they come with the fix (until then a row reads them as missing). */
-const tsOld = (env: Record<string, string>): string => {
-  const fn = (runLock as unknown as Record<string, unknown>).oldRunLockDir as ((e: Record<string, string>) => string | null) | undefined;
-  if (typeof fn !== 'function') return '(oldRunLockDir missing)';
-  return fn(env) ?? '';
-};
+const tsOld = (env: Record<string, string>): string => oldRunLockDir(env) ?? '';
 
 defineTableTest<PlaceObservation>({
   name: '#4683 table P (I1): the lock\'s default place is /tmp/commandmate-run.lock in bash and TS, whatever TMPDIR is',
@@ -375,7 +370,7 @@ defineTableTest<PlaceObservation>({
       { PATH: process.env.PATH, HOME: '/nonexistent-4683', RUN_LOCK_SH, ...env }
     );
     const pick = (key: string) => result.stdout.split('\n').find((line) => line.startsWith(`${key}:`))?.slice(key.length + 1) ?? '';
-    return { bash: pick('DIR'), ts: runLock.runLockDir(env), bashOld: pick('OLD'), tsOld: tsOld(env) };
+    return { bash: pick('DIR'), ts: runLockDir(env), bashOld: pick('OLD'), tsOld: tsOld(env) };
   },
 });
 
@@ -477,8 +472,6 @@ defineTableTest<LeftoverObservation>({
 
 // ------------------------------------------------------------------ table M: the place before #4683 (I3)
 
-type OldCheck = { held: false } | { held: true; error: string };
-
 defineTableTest<MigrationObservation>({
   name: '#4683 table M (I3): a live or unreadable holder at the place before #4683 refuses the acquisition, and is left as it is',
   axes: {
@@ -510,15 +503,9 @@ defineTableTest<MigrationObservation>({
       refused = line.startsWith('HELD:');
       said = refused ? line.slice('HELD:'.length) : '';
     } else {
-      const fn = (runLock as unknown as Record<string, unknown>).checkOldRunLockPlace as ((dir: string) => OldCheck) | undefined;
-      if (typeof fn !== 'function') {
-        refused = false;
-        said = '(checkOldRunLockPlace missing)';
-      } else {
-        const answer = fn(old);
-        refused = answer.held;
-        said = answer.held ? answer.error : '';
-      }
+      const answer = checkOldRunLockPlace(old);
+      refused = answer.held;
+      said = answer.held ? answer.error : '';
     }
     said = said.split(old).join('<OLD>').split(runA).join('<RUN_A>').replace(new RegExp(`\\bpid ${holder}\\b`), 'pid <HOLDER>');
     let oldDir: string;

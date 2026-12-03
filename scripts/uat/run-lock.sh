@@ -91,6 +91,64 @@ run_lock_dir() {
     printf '%s/commandmate-run.lock\n' "$t"
 }
 
+# run_lock_old_place — the lock's place before #4683, ${TMPDIR:-/tmp}/commandmate-run.lock (without the
+# trailing slash), when it is another place than run_lock_dir's; nothing otherwise (CM_RUN_LOCK_DIR set, or
+# the same directory, /tmp and /private/tmp alike). A run of an older version may hold the lock there.
+run_lock_old_place() {
+    local t old cur pt pc
+    [ -z "${CM_RUN_LOCK_DIR:-}" ] || return 0
+    t="${TMPDIR:-/tmp}"
+    while [ "${#t}" -gt 1 ] && [ "${t%/}" != "$t" ]; do t="${t%/}"; done
+    [ "$t" != / ] || t=""
+    old="$t/commandmate-run.lock"
+    cur=$(run_lock_dir)
+    [ "$old" != "$cur" ] || return 0
+    pt=$(cd -P "${t:-/}" 2>/dev/null && pwd)
+    pc=$(cd -P "${cur%/*}" 2>/dev/null && pwd)
+    if [ -n "$pt" ] && [ "$pt" = "$pc" ] && [ "${old##*/}" = "${cur##*/}" ]; then
+        return 0
+    fi
+    printf '%s\n' "$old"
+}
+
+# run_lock_old_place_held <dir> — #4683 I3: 0 when the lock at <dir> (the place before #4683) has a holder
+# that is alive, or that cannot be read or observed (an unknown is never read as free); RUN_LOCK_ERROR then
+# says who, as `another run holds <dir> (…; its place before #4683)`. 1 when nobody holds it or its holder is
+# gone. Reads the owner once; never removes nor rewrites anything there (the older version's own head
+# recovers its lock).
+run_lock_old_place_held() {
+    local dir=$1 st text label since run_dir why
+    RUN_LOCK_HOLDER_RUN_DIR=""
+    run_lock_require_loaded || return 0
+    machine_lock_use_kv_codec
+    lock_obs_owner old-place-owner "$dir"
+    case "$LOB_CLASS" in
+        missing) return 1 ;;
+        record)
+            st=$(lock_record_state)
+            case "$st" in
+                gone) return 1 ;;
+                alive)
+                    text=${lob_out:-}
+                    label=$(run_lock_text_field "$text" label)
+                    since=$(run_lock_text_field "$text" started_at)
+                    run_dir=$(run_lock_text_field "$text" run_dir)
+                    RUN_LOCK_HOLDER_RUN_DIR=$run_dir
+                    why="pid $LOB_PID, label $label, since $since${run_dir:+, run dir $run_dir}"
+                    ;;
+                *)
+                    st=${st#unknown:}
+                    why="cannot tell: point=${st%%:*} path=$LOB_PID errno=${st##*:}"
+                    ;;
+            esac
+            ;;
+        corrupt) why="$dir/owner has no pid= or token=: check and remove $dir by hand" ;;
+        *) why="cannot tell: point=old-place-owner path=$dir/owner errno=$LOB_CODE" ;;
+    esac
+    RUN_LOCK_ERROR="another run holds $dir ($why; its place before #4683)"
+    return 0
+}
+
 # run_lock_field <lock dir> <key> — one value from the owner file, or nothing.
 run_lock_field() {
     [ -f "$1/owner" ] || return 0
@@ -339,7 +397,7 @@ RLI_EOF
 # server with run_lock_set_pid). A pid that is not $$ is refused by the section before anything is
 # made (PR1a-f I1-b); the message names the pid and this shell.
 run_lock_acquire() {
-    local label=${1:-} pid=${2:-} token=${3:-} run_dir=${4:-} dir queue rc
+    local label=${1:-} pid=${2:-} token=${3:-} run_dir=${4:-} dir queue rc old
     RUN_LOCK_ERROR=""
     RUN_LOCK_HOW=""
     RUN_LOCK_HOLDER_RUN_DIR=""
@@ -376,6 +434,13 @@ run_lock_acquire() {
                 fi
                 ;;
         esac
+    fi
+    # #4683 I3: while a run of an older version may hold the lock at its old place (TMPDIR's), it is not
+    # taken here: the two would both get in. An unknown there refuses too.
+    old=$(run_lock_old_place)
+    if [ -n "$old" ] && run_lock_old_place_held "$old"; then
+        run_lock_end
+        return 1
     fi
     LOCK_WANT_TOKEN=$token
     LOCK_OWNER_PID=$pid

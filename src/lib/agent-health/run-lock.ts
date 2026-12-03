@@ -93,6 +93,58 @@ export function runLockDir(env: RunLockEnv = process.env, tmpdir: string = os.tm
   return path.join(tmpdir, LOCK_NAME);
 }
 
+/** One directory spelled twice (`/tmp` and `/private/tmp`) is one place; a path that cannot be resolved is compared as spelled. */
+function samePlace(a: string, b: string): boolean {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * #4683 I3: the lock's place before #4683 — `<TMPDIR>/commandmate-run.lock`, TMPDIR read as `os.tmpdir()` reads it
+ * (TMPDIR, TMP, TEMP, else /tmp; trailing slashes dropped, as run_lock_old_place in scripts/uat/run-lock.sh) —
+ * when it is another place than {@link runLockDir}'s; null otherwise (CM_RUN_LOCK_DIR set, or the same directory).
+ */
+export function oldRunLockDir(env: RunLockEnv = process.env): string | null {
+  if (env[RUN_LOCK_DIR_ENV]) return null;
+  const tmp = (env.TMPDIR || env.TMP || env.TEMP || '/tmp').replace(/\/+$/, '');
+  const old = `${tmp}/${LOCK_NAME}`;
+  const current = runLockDir(env);
+  if (old === current) return null;
+  if (path.basename(old) === path.basename(current) && samePlace(path.dirname(old), path.dirname(current))) return null;
+  return old;
+}
+
+export type OldRunLockPlace = { held: false } | { held: true; error: string };
+
+export interface OldRunLockPlaceOptions {
+  isAlive?: (pid: number) => boolean;
+  kill?: (target: number, signal: number) => void;
+  fault?: (point: string, target: string) => string | null | undefined;
+}
+
+/**
+ * #4683 I3: whether a run of an older version holds the lock at its place before #4683 (`dir`). The owner is read
+ * once; a holder that is alive, or that cannot be read or observed, is held (an unknown is never free). Nothing
+ * there is removed or rewritten: the older version's own head recovers its lock.
+ */
+export function checkOldRunLockPlace(dir: string, options: OldRunLockPlaceOptions = {}): OldRunLockPlace {
+  const obs = makeObserver({ fault: options.fault, pidAlive: options.isAlive, kill: options.kill, codec: KV_CODEC });
+  const held = (why: string): OldRunLockPlace => ({ held: true, error: `別の実行がロックを持っている: ${dir}（${why}; #4683 より前の置き場）` });
+  const read = obs.owner('old-place-owner', dir);
+  if (read.state === 'missing') return { held: false };
+  if (read.state === 'corrupt') return held(`${dir}/owner に pid= か token= が無い: 確かめて手で消す`);
+  if (read.state !== 'record') return held(`cannot tell: point=old-place-owner path=${dir}/owner errno=${read.code}`);
+  const state = holderState(read.owner, { host: os.hostname(), obs });
+  if (state.state === 'gone') return { held: false };
+  if (state.state !== 'alive') return held(`cannot tell: point=${state.point} path=${read.owner.pid} errno=${state.code}`);
+  const owner = parseRunLockOwner(KV_CODEC.format(read.owner as Record<string, unknown>));
+  if (!owner) return held(`${dir}/owner に pid= か token= が無い: 確かめて手で消す`);
+  return held(`pid ${owner.pid}, ${owner.label}, ${owner.startedAt}${owner.runDir ? `, ${owner.runDir}` : ''}`);
+}
+
 /** Parses an owner file; null when it is missing or has no usable pid/token. */
 export function parseRunLockOwner(text: string | null): RunLockOwner | null {
   if (text === null) return null;
@@ -292,6 +344,13 @@ export function acquireRunLock(options: AcquireRunLockOptions): RunLockResult {
   const inherited = env[RUN_LOCK_TOKEN_ENV];
   if (inherited && TOKEN_PATTERN.test(inherited) && isInherited(dir, inherited, obs)) {
     return { ok: true, how: 'inherited', dir, token: inherited, release: () => 'none' };
+  }
+
+  // #4683 I3: a run of an older version may hold the lock at its old place (TMPDIR's): not taken while it does.
+  const old = oldRunLockDir(env);
+  if (old) {
+    const seen = checkOldRunLockPlace(old, { isAlive: options.isAlive, kill: options.kill, fault: options.fault });
+    if (seen.held) return fail(seen.error);
   }
 
   const asidesBefore = listAsides(dir);
