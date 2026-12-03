@@ -66,33 +66,88 @@ export function buildAgyHeadlessEnv(): NodeJS.ProcessEnv {
   return { ...env, [RUN_ORIGIN_ENV]: 'schedule' };
 }
 
-/** The lock taken, who holds it, or why it could not be read (K7: not "another run"). */
+/** The lock taken, who holds it, or why it could not be read or taken (K7, #4723: not "another run"). */
 export type AgyHeadlessLock =
   | { acquired: true; release: () => boolean }
   | { acquired: false; heldBy: string | null; unreadable: string | null };
 
+/** The directory the lock `agy-headless` is taken under (`CM_VERIFY_LOCK_ROOT`, else `~/.commandmate/locks`). */
+export function agyHeadlessLockRoot(): string {
+  return machineLockRootOf();
+}
+
+type MachineLockHandle = {
+  acquired: boolean;
+  heldBy?: string | null;
+  unknown?: { point: string; path: string; code: string };
+  release: () => unknown;
+};
+
+/** `<code> at <path>` of a thrown errno error, else the first line of what was thrown (#4723). */
+function thrownReason(error: unknown): string {
+  const { code, path } = (error ?? {}) as { code?: unknown; path?: unknown };
+  if (typeof code === 'string' && code !== '' && typeof path === 'string' && path !== '') return `${code} at ${path}`;
+  const text = error instanceof Error ? error.message : String(error);
+  return text.split('\n')[0] || 'unknown error';
+}
+
+/** The `code` of a thrown errno error, else null (#4723 review P3-2). */
+function thrownCode(error: unknown): string | null {
+  const { code } = (error ?? {}) as { code?: unknown };
+  return typeof code === 'string' && code !== '' ? code : null;
+}
+
+/** The errno codes that say the lock's root or what is in it is not the user's to write (#4723 review P3-2). */
+const LOCK_PERMISSION_CODES: ReadonlySet<string> = new Set(['EACCES', 'EPERM', 'EROFS']);
+
+/** Whether the code of a lock not read or taken is about permissions (EACCES / EPERM / EROFS). */
+export function isAgyHeadlessLockPermissionCode(code: string | null): boolean {
+  return code !== null && LOCK_PERMISSION_CODES.has(code);
+}
+
+/** {@link takeAgyHeadlessLock}'s answer, with the errno code of an `unreadable` lock (null when none). */
+export interface AgyHeadlessLockAttempt {
+  lock: AgyHeadlessLock;
+  code: string | null;
+}
+
 /**
- * Take the machine lock `agy-headless` without waiting. `release` is called once, in a
- * `finally`: anything but `released` (a throw, `deferred`, ...) is said on stderr and left
- * to the next taker, which recovers a dead holder's lock. Whether it was `released`.
+ * Take the machine lock `agy-headless` without waiting; a lock core that throws is answered as
+ * `unreadable` (#4723). `release` is called once, in a `finally`: anything but `released`
+ * (a throw, `deferred`, ...) is said on stderr and left to the next taker, which recovers a
+ * dead holder's lock. Whether it was `released`.
  */
 export function takeAgyHeadlessLock(): AgyHeadlessLock {
-  const handle = acquireMachineLockSync(AGY_HEADLESS_LOCK_NAME, {
-    root: machineLockRootOf(),
-    timeoutMs: 0,
-    ownerFields: { label: AGY_HEADLESS_LOCK_NAME },
-  } as Parameters<typeof acquireMachineLockSync>[1]) as {
-    acquired: boolean;
-    heldBy?: string | null;
-    unknown?: { point: string; path: string; code: string };
-    release: () => unknown;
-  };
+  return attemptAgyHeadlessLock().lock;
+}
+
+/**
+ * {@link takeAgyHeadlessLock}, also answering the errno code it judged an `unreadable` lock by,
+ * so the caller can tell a permission from any other reason without reading the text back
+ * (#4723 review P3-2). The lock's shape is the same one `takeAgyHeadlessLock` answers.
+ */
+export function attemptAgyHeadlessLock(): AgyHeadlessLockAttempt {
+  let handle: MachineLockHandle;
+  // #4723: a throw (EACCES making the queue under a root it cannot write) is a lock that could
+  // not be taken, said as K7's is — never Node's raw error. Only the acquire is caught.
+  try {
+    handle = acquireMachineLockSync(AGY_HEADLESS_LOCK_NAME, {
+      root: machineLockRootOf(),
+      timeoutMs: 0,
+      ownerFields: { label: AGY_HEADLESS_LOCK_NAME },
+    } as Parameters<typeof acquireMachineLockSync>[1]) as MachineLockHandle;
+  } catch (error) {
+    return { lock: { acquired: false, heldBy: null, unreadable: thrownReason(error) }, code: thrownCode(error) };
+  }
   if (!handle.acquired) {
     const { unknown } = handle;
-    return { acquired: false, heldBy: handle.heldBy ?? null, unreadable: unknown ? `${unknown.code} at ${unknown.path}` : null };
+    return {
+      lock: { acquired: false, heldBy: handle.heldBy ?? null, unreadable: unknown ? `${unknown.code} at ${unknown.path}` : null },
+      code: unknown ? unknown.code : null,
+    };
   }
   let released: boolean | null = null;
-  return {
+  const lock: AgyHeadlessLock = {
     acquired: true,
     release: () => {
       if (released !== null) return released;
@@ -112,6 +167,7 @@ export function takeAgyHeadlessLock(): AgyHeadlessLock {
       return released;
     },
   };
+  return { lock, code: null };
 }
 
 /** How one run ended. */

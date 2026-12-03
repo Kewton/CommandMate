@@ -1221,7 +1221,7 @@ agy の子プロセスは `CM_RUN_ORIGIN=schedule` を持つので、agy の中�
 headless の終了コード（tmux の `ask` の下の表とは別の意味のものがある）:
 
 - **0**: agy が答えた。stdout が `response`
-- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった・agy の群れを止められなかった（理由は stderr）。→ stderr を読む
+- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった・錠を取れなかった（錠の root・queue を書けない等）・agy の群れを止められなかった（理由は stderr）。→ stderr を読む（錠を読めなかった・取れなかった理由が権限（`EACCES`・`EPERM`・`EROFS`）のときは、stderr の 2 行目どおり錠の root とその中身の持ち主・書き込み権限を `ls -la <root>` で確かめてから頼み直す。ほかの理由のときの 2 行目は、頼み直しても同じなら 1 行目を理由ごと報告する案内）
 - **2**: 引数エラー、宛先が agy の instance でない。何も起こしていない。→ 引数・`--instance` を直す
 - **33**: 起点が Schedule か分からない。**申告と無関係**（`CM_ANTIGRAVITY_USAGE` では外れない）。何も起こしていない。→ 端末か AI のセッションから頼む
 - **35**: 別の `ask --headless` が錠を持っている。何も起こしていない。→ 終わってから頼み直す

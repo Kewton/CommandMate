@@ -470,12 +470,12 @@ describe('run-lock.sh (Issue #3359)', () => {
     expect(fs.existsSync(lockDir)).toBe(false);
   });
 
-  it('defaults to <TMPDIR>/commandmate-run.lock, the same place run-lock.ts uses', () => {
+  it('defaults to /tmp/commandmate-run.lock whatever TMPDIR is, the same place run-lock.ts uses', () => {
     const result = spawnSync('bash', ['-c', `. '${RUN_LOCK}'; run_lock_dir`], {
       env: { NODE_ENV: 'test', PATH: process.env.PATH ?? '', TMPDIR: `${root}/` },
       encoding: 'utf8',
       timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
     });
-    expect(result.stdout.trim()).toBe(path.join(root, 'commandmate-run.lock'));
+    expect(result.stdout.trim()).toBe('/tmp/commandmate-run.lock');
   });
 });

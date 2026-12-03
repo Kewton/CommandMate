@@ -25,9 +25,11 @@
 # never read as free. A lock whose owner is dead — its pid, and its process group when the
 # record names one — is taken over by the head alone.
 #
-# Where: $CM_RUN_LOCK_DIR, else <os.tmpdir()>/commandmate-run.lock (bash reads
-# os.tmpdir() as ${TMPDIR:-/tmp} without the trailing slash). Not under
-# ~/.commandmate, because the test suite works there.
+# Where: $CM_RUN_LOCK_DIR when it is not empty, else the one fixed path
+# /tmp/commandmate-run.lock (Issue #4683) — never TMPDIR / os.tmpdir(): macOS gives each
+# launchd job and shell its own TMPDIR, and two callers must meet at the same lock.
+# run_lock_dir below is the one place that decides it (run-lock.ts runLockDir is the TS
+# side). Not under ~/.commandmate, because the test suite works there.
 #
 # A nested caller (daily.sh runs run.ts) passes the lock down with CM_RUN_LOCK_TOKEN: a live
 # holder whose token matches is the caller's own parent (D8).
@@ -80,15 +82,14 @@ if [ -z "$RUN_LOCK_LOAD_ERROR" ]; then
     [ -n "$RUN_LOCK_OWNERLESS_GRACE_MS" ] || RUN_LOCK_LOAD_ERROR="$RUN_LOCK_MACHINE_LOCK_SH did not define LOCK_EMPTY_OWNER_GRACE_MS"
 fi
 
-# run_lock_dir — prints the lock directory.
+# run_lock_dir — prints the lock directory: a non-empty $CM_RUN_LOCK_DIR, else
+# /tmp/commandmate-run.lock whatever TMPDIR is (#4683).
 run_lock_dir() {
     if [ -n "${CM_RUN_LOCK_DIR:-}" ]; then
         printf '%s\n' "$CM_RUN_LOCK_DIR"
         return 0
     fi
-    local t="${TMPDIR:-/tmp}"
-    while [ "${#t}" -gt 1 ] && [ "${t%/}" != "$t" ]; do t="${t%/}"; done
-    printf '%s/commandmate-run.lock\n' "$t"
+    printf '%s\n' /tmp/commandmate-run.lock
 }
 
 # run_lock_old_place — the lock's place before #4683, ${TMPDIR:-/tmp}/commandmate-run.lock (without the

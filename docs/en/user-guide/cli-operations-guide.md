@@ -1024,7 +1024,7 @@ It does not combine with `--agent`, `--async`, `--reply-to` or `--allow-relay-ch
 Headless exit codes (some differ from the tmux `ask` table below):
 
 - **0**: agy answered; stdout is the `response`
-- **1**: agy exited non-zero (`--json`'s `exitCode` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, or agy's group could not be stopped (stderr says which). → Read stderr
+- **1**: agy exited non-zero (`--json`'s `exitCode` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, the lock could not be taken (its root or queue is not writable, for example), or agy's group could not be stopped (stderr says which). → Read stderr (when the lock could not be read or taken for a permission reason (`EACCES`, `EPERM`, `EROFS`), check, as stderr's second line says, that the lock's root and what is in it belong to you and are writable with `ls -la <root>`, then ask again; for any other reason the second line asks you to report the first line, with its reason, if asking again gives the same error)
 - **2**: Bad arguments, or the target is not an agy instance; nothing was started. → Fix the arguments or `--instance`
 - **33**: The origin is a Schedule run or unknown. **Not about the declaration** (`CM_ANTIGRAVITY_USAGE` does not lift it); nothing was started. → Ask from a terminal or an AI session
 - **35**: Another `ask --headless` holds the lock; nothing was started. → Ask again once it has ended
