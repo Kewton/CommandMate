@@ -257,7 +257,9 @@ export const CORRUPT_STATE_WHY = `its state has state_form=${STATE_FORM} but no 
 export const refusedLine = (pid: string): string =>
   `another run holds <LOCK_A> (pid ${pid}, label ${RECORD_LABEL}, since ${RECORD_SINCE}, run dir <RUN_A>)`;
 export const NOT_MADE_LINE = '<SOCK_A> was not made by this script: left alone';
-export const DOWN_REFUSED_LINE = 'up (pid <ASHELL>) is still running and holds the lock: wait for it to finish, or stop it, then run down again';
+/** down's refusal names the holder it judged by (the one read of the owner: team.md §6-2, J3), not a second read. */
+export const downRefusedLine = (holder: string): string =>
+  `up (pid ${holder}) is still running and holds the lock: wait for it to finish, or stop it, then run down again`;
 export const DOWN_KEPT_OTHER_LINE = 'the lock is held by another run (token): this run\'s server is stopped';
 export const DOWN_DEFERRED_LINE = 'the lock is kept: its holder (pid <SERVER>) or group is still there, or cannot be told';
 
@@ -418,7 +420,8 @@ export function expectedCross(input: Readonly<Record<string, unknown>>): Leftove
   const seen: OwnerSeen = atA ? ownerSeen(ownerSnap, row.life) : { kind: 'none', aside: EMPTY };
   const cls = downClass(stateSnap.keys, seen);
   if (cls === 't0-up-alive') {
-    return { b: 'down', said: [DOWN_REFUSED_LINE], status: 'stop-refused-lock', sockDir: sockObs(false), server: serverObs(false), rc: 1, lockBefore, lockAfter: symbolOf(then.owner) };
+    const holder = seen.kind === 'record' ? seen.holder : '?';
+    return { b: 'down', said: [downRefusedLine(holder)], status: 'stop-refused-lock', sockDir: sockObs(false), server: serverObs(false), rc: 1, lockBefore, lockAfter: symbolOf(then.owner) };
   }
   // The recorded server is stopped; the release as the head reads the owner again (A's step made).
   const tokens = stateSnap.keys.includes('lock_token') ? ['T0', 'T1'] : ['T0'];
