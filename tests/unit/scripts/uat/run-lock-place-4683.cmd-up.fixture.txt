@@ -1,0 +1,297 @@
+# Issue #4683: cmd_up of scripts/uat/run-server.sh in the versions before this PR, copied by
+# 'git show <sha>:scripts/uat/run-server.sh' (the function cmd_up only). The table reads the older
+# writers' steps from here; run-lock-place-4683.test.ts checks each copy against git when the object is there.
+=== 4288-4683 df14302a1af65042e21b8af79575ade49b132dad
+cmd_up() {
+    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v
+    # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
+    # so env sets the later value. Empty otherwise (the expansion below is the
+    # bash 3.2 `set -u` safe form of an empty array).
+    local own_home_env=()
+    # Test seams only, set across env -i (empty in production; ${arr[@]+...} is the bash 3.2 form).
+    local test_seams=()
+    if [ "$OWN_HOME" -eq 1 ]; then
+        isolation=own-home
+        own_home_env=(CM_UAT_ISOLATION=own-home "CM_UAT_DEDICATED_USER=$(id -un)")
+    fi
+    if [ -z "$PORT" ] || [ -z "$RUN_DIR" ]; then
+        log "up needs --port and --run-dir"
+        exit 2
+    fi
+    case "$PORT$WAIT_LISTEN" in
+        *[!0-9]*)
+            log "--port and --wait-listen must be numbers"
+            exit 2
+            ;;
+    esac
+    # Not a child of another run: a token left in the environment would "inherit" a live run's lock.
+    unset CM_RUN_LOCK_TOKEN
+    # Before anything is made or started (#3358).
+    decide_codex_home || exit 1
+    mkdir -p "$RUN_DIR" || exit 1
+    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
+
+    run_id="$(date -u +%y%m%d%H%M%S)-$(printf '%04x' $RANDOM)"
+    if ! run_lock_acquire uat $$ "$run_id" "$RUN_DIR"; then
+        if [ -n "$RUN_LOCK_HOLDER_RUN_DIR" ]; then
+            log "$RUN_LOCK_ERROR; stop it with: scripts/uat/run-server.sh down --run-dir $RUN_LOCK_HOLDER_RUN_DIR"
+        else
+            log "$RUN_LOCK_ERROR"
+        fi
+        exit 1
+    fi
+    UP_TOKEN="$run_id"
+    UP_PHASE=before-go
+    UP_CHILD_REAPED=0
+    UP_SERVER_PID=""
+    trap up_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if ! cleanup_leftovers; then
+        log "an earlier run's server could not be stopped safely; resolve it before starting another"
+        exit 1
+    fi
+
+    sock_dir="$SOCK_BASE/cmuat-$PORT-$run_id"
+    sock="$sock_dir/tmux.sock"
+    if [ "${#sock}" -gt $SOCK_PATH_MAX ]; then
+        log "socket path is ${#sock} bytes, over the $SOCK_PATH_MAX-byte limit: $sock"
+        exit 1
+    fi
+
+    UP_STATE="$RUN_DIR/$STATE_NAME"
+    rm -f "$UP_STATE"
+    state_set "$UP_STATE" run_id "$run_id"
+    state_set "$UP_STATE" port "$PORT"
+    state_set "$UP_STATE" run_dir "$RUN_DIR"
+    state_set "$UP_STATE" sock_dir "$sock_dir"
+    state_set "$UP_STATE" isolation "$isolation"
+    state_set "$UP_STATE" status starting
+
+    mkdir -p "$RUN_DIR/root" || exit 1
+    write_shared_record "$RUN_DIR/$SHARED_RECORD_NAME" || exit 1
+
+    mkdir -m 700 "$sock_dir" || exit 1
+    printf '%s\n' "$RUN_DIR" >"$sock_dir/run-dir" || exit 1
+    state_set "$UP_STATE" created "$sock_dir"
+
+    # The tmux server is started from the caller's normal environment: one born
+    # under `env -i` loses Keychain access and a claude session in it comes up
+    # logged out. Always -S: a bare tmux would reach the user's own server. Its
+    # environment is what a codex it launches inherits when hook setup fails and
+    # CommandMate leaves CODEX_HOME off the launch line, so it carries CH too.
+    CODEX_HOME="$CH" tmux -S "$sock" new-session -d -s keepalive 'sleep 86400' || exit 1
+    tmux_pid="$(tmux -S "$sock" display-message -p '#{pid}' 2>/dev/null)"
+    [ -n "$tmux_pid" ] || exit 1
+    state_set "$UP_STATE" tmux_pid "$tmux_pid"
+
+    cd "$REPO_ROOT" || exit 1
+    # The handover's signal (go) and receipt (ack) are named by this run: a second `up` on the same run dir
+    # (after `down`) never meets an earlier run's. Removed and seen absent before the fork, or nothing starts.
+    UP_GO="$RUN_DIR/handoff-$run_id.go"
+    UP_ACK="$RUN_DIR/handoff-$run_id.ack"
+    rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null
+    if [ -e "$UP_GO" ] || [ -e "$UP_ACK" ] || [ -L "$UP_GO" ] || [ -L "$UP_ACK" ]; then
+        fail_up "handoff-failed stage=arg"
+    fi
+    deadline=$(($(date +%s) + HANDOFF_WAIT_SEC))
+    for v in CM_VERIFY_TEST_HANDOFF CM_VERIFY_TEST_HANDOFF_DIR CM_VERIFY_TEST_OBS_FAULT CM_VERIFY_TEST_OBS_FAULT_FILE; do
+        [ -z "${!v+x}" ] || test_seams+=("$v=${!v}")
+    done
+    # The server is started as the leader of a group of its own (set -m) and waits for `go` before it
+    # execs: the lock's owner names that group first (run_lock_set_pid), then the signal is made.
+    set -m
+    # shellcheck disable=SC2016 # the child's script is single-quoted on purpose: its $1..$5 are the child's
+    env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" LOGNAME="${LOGNAME:-}" SHELL="${SHELL:-/bin/sh}" \
+        CODEX_HOME="$CH" LANG="${LANG:-en_US.UTF-8}" TERM="${TERM:-xterm-256color}" \
+        TMUX="$sock,$tmux_pid,0" \
+        NODE_ENV=production CM_PORT="$PORT" CM_BIND=127.0.0.1 CM_UAT_ISOLATION=1 \
+        ${own_home_env[@]+"${own_home_env[@]}"} \
+        CM_DB_PATH="$RUN_DIR/uat.db" CM_ROOT_DIR="$RUN_DIR/root" \
+        CM_OPENCODE_V2_DIR="$RUN_DIR/opencode-v2" CM_AGENT_HOOKS_DIR="$RUN_DIR/hooks" \
+        CM_AGENT_ROLE_ARTIFACTS_DIR="$RUN_DIR/agent-roles" \
+        CM_OPENCODE_SESSION_FILE="$RUN_DIR/opencode-sessions.json" \
+        CM_OPENCODE_PORT_FILE="$RUN_DIR/opencode-ports.json" \
+        ${test_seams[@]+"${test_seams[@]}"} \
+        nohup /bin/bash -c '. "$1" || exit 75; lock_child_wait "$2" "$3" "$4" "$5" || exit 75; unset CM_VERIFY_TEST_HANDOFF CM_VERIFY_TEST_HANDOFF_DIR CM_VERIFY_TEST_OBS_FAULT CM_VERIFY_TEST_OBS_FAULT_FILE; shift 6; exec "$@"' \
+        cm-uat-child "$REPO_ROOT/scripts/lib/machine-lock.sh" "$UP_GO" "$UP_ACK" "$deadline" "$$" -- node "$SERVER_ENTRY" >"$RUN_DIR/server.log" 2>&1 </dev/null &
+    UP_SERVER_PID=$!
+    set +m
+    if ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" ||
+        ! state_set "$UP_STATE" lock_token "$run_id-g$UP_SERVER_PID"; then
+        kill -s KILL "$UP_SERVER_PID" 2>/dev/null
+        wait "$UP_SERVER_PID" 2>/dev/null
+        UP_CHILD_REAPED=1
+        fail_up "state-write-failed"
+    fi
+    run_lock_set_pid "$run_id" "$UP_SERVER_PID" "$UP_SERVER_PID" "$UP_GO" || up_handoff_fail "$RUN_LOCK_STAGE"
+    UP_PHASE=after-go
+
+    # Record CM_DB_PATH as the running pid sees it, not as this script meant it.
+    db=""
+    i=0
+    while [ $i -lt 50 ] && [ -z "$db" ]; do
+        if up_server_ended; then
+            log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            exit 1
+        fi
+        db=$(env_value_of "$UP_SERVER_PID" CM_DB_PATH)
+        [ -n "$db" ] || sleep 0.1
+        i=$((i + 1))
+    done
+    case "$db" in
+        "$RUN_DIR"/*) ;;
+        *)
+            log "pid $UP_SERVER_PID has CM_DB_PATH='$db', not under $RUN_DIR"
+            exit 1
+            ;;
+    esac
+    state_set "$UP_STATE" db_path "$db"
+    i=0
+    while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID"; do
+        if up_server_ended; then
+            log "the server (pid $UP_SERVER_PID) exited before it listened on $PORT; see $RUN_DIR/server.log"
+            exit 1
+        fi
+        if [ $i -ge $((WAIT_LISTEN * 10)) ]; then
+            log "the server (pid $UP_SERVER_PID) did not listen on $PORT within $WAIT_LISTEN s"
+            exit 1
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    state_set "$UP_STATE" status up
+    UP_DONE=1
+    trap - EXIT INT TERM
+    rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null
+    log "up: run $run_id, pid $UP_SERVER_PID, port $PORT, tmux $sock"
+}
+=== pre-4288 626929aa5a99c818415d6e3561f6031c1388ad15
+cmd_up() {
+    local run_id sock_dir sock tmux_pid server_pid db i isolation=1
+    # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
+    # so env sets the later value. Empty otherwise (the expansion below is the
+    # bash 3.2 `set -u` safe form of an empty array).
+    local own_home_env=()
+    if [ "$OWN_HOME" -eq 1 ]; then
+        isolation=own-home
+        own_home_env=(CM_UAT_ISOLATION=own-home "CM_UAT_DEDICATED_USER=$(id -un)")
+    fi
+    if [ -z "$PORT" ] || [ -z "$RUN_DIR" ]; then
+        log "up needs --port and --run-dir"
+        exit 2
+    fi
+    case "$PORT$WAIT_LISTEN" in
+        *[!0-9]*)
+            log "--port and --wait-listen must be numbers"
+            exit 2
+            ;;
+    esac
+    # Before anything is made or started (#3358).
+    decide_codex_home || exit 1
+    mkdir -p "$RUN_DIR" || exit 1
+    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
+
+    run_id="$(date -u +%y%m%d%H%M%S)-$(printf '%04x' $RANDOM)"
+    if ! run_lock_acquire uat $$ "$run_id" "$RUN_DIR"; then
+        log "$RUN_LOCK_ERROR"
+        exit 1
+    fi
+    UP_TOKEN="$run_id"
+    trap up_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if ! cleanup_leftovers; then
+        log "an earlier run's server could not be stopped safely; resolve it before starting another"
+        exit 1
+    fi
+
+    sock_dir="$SOCK_BASE/cmuat-$PORT-$run_id"
+    sock="$sock_dir/tmux.sock"
+    if [ "${#sock}" -gt $SOCK_PATH_MAX ]; then
+        log "socket path is ${#sock} bytes, over the $SOCK_PATH_MAX-byte limit: $sock"
+        exit 1
+    fi
+
+    UP_STATE="$RUN_DIR/$STATE_NAME"
+    rm -f "$UP_STATE"
+    state_set "$UP_STATE" run_id "$run_id"
+    state_set "$UP_STATE" port "$PORT"
+    state_set "$UP_STATE" run_dir "$RUN_DIR"
+    state_set "$UP_STATE" sock_dir "$sock_dir"
+    state_set "$UP_STATE" isolation "$isolation"
+    state_set "$UP_STATE" status starting
+
+    mkdir -p "$RUN_DIR/root" || exit 1
+    write_shared_record "$RUN_DIR/$SHARED_RECORD_NAME" || exit 1
+
+    mkdir -m 700 "$sock_dir" || exit 1
+    printf '%s\n' "$RUN_DIR" >"$sock_dir/run-dir" || exit 1
+    state_set "$UP_STATE" created "$sock_dir"
+
+    # The tmux server is started from the caller's normal environment: one born
+    # under `env -i` loses Keychain access and a claude session in it comes up
+    # logged out. Always -S: a bare tmux would reach the user's own server. Its
+    # environment is what a codex it launches inherits when hook setup fails and
+    # CommandMate leaves CODEX_HOME off the launch line, so it carries CH too.
+    CODEX_HOME="$CH" tmux -S "$sock" new-session -d -s keepalive 'sleep 86400' || exit 1
+    tmux_pid="$(tmux -S "$sock" display-message -p '#{pid}' 2>/dev/null)"
+    [ -n "$tmux_pid" ] || exit 1
+    state_set "$UP_STATE" tmux_pid "$tmux_pid"
+
+    cd "$REPO_ROOT" || exit 1
+    env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" LOGNAME="${LOGNAME:-}" SHELL="${SHELL:-/bin/sh}" \
+        CODEX_HOME="$CH" LANG="${LANG:-en_US.UTF-8}" TERM="${TERM:-xterm-256color}" \
+        TMUX="$sock,$tmux_pid,0" \
+        NODE_ENV=production CM_PORT="$PORT" CM_BIND=127.0.0.1 CM_UAT_ISOLATION=1 \
+        ${own_home_env[@]+"${own_home_env[@]}"} \
+        CM_DB_PATH="$RUN_DIR/uat.db" CM_ROOT_DIR="$RUN_DIR/root" \
+        CM_OPENCODE_V2_DIR="$RUN_DIR/opencode-v2" CM_AGENT_HOOKS_DIR="$RUN_DIR/hooks" \
+        CM_AGENT_ROLE_ARTIFACTS_DIR="$RUN_DIR/agent-roles" \
+        CM_OPENCODE_SESSION_FILE="$RUN_DIR/opencode-sessions.json" \
+        CM_OPENCODE_PORT_FILE="$RUN_DIR/opencode-ports.json" \
+        nohup node "$SERVER_ENTRY" >"$RUN_DIR/server.log" 2>&1 </dev/null &
+    server_pid=$!
+    state_set "$UP_STATE" server_pid "$server_pid"
+    run_lock_set_pid "$run_id" "$server_pid" || exit 1
+
+    # Record CM_DB_PATH as the running pid sees it, not as this script meant it.
+    db=""
+    i=0
+    while [ $i -lt 50 ] && [ -z "$db" ]; do
+        if ! run_lock_pid_alive "$server_pid"; then
+            log "the server (pid $server_pid) exited at once; see $RUN_DIR/server.log"
+            exit 1
+        fi
+        db=$(env_value_of "$server_pid" CM_DB_PATH)
+        [ -n "$db" ] || sleep 0.1
+        i=$((i + 1))
+    done
+    case "$db" in
+        "$RUN_DIR"/*) ;;
+        *)
+            log "pid $server_pid has CM_DB_PATH='$db', not under $RUN_DIR"
+            exit 1
+            ;;
+    esac
+    state_set "$UP_STATE" db_path "$db"
+    i=0
+    while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$server_pid"; do
+        if ! run_lock_pid_alive "$server_pid"; then
+            log "the server (pid $server_pid) exited before it listened on $PORT; see $RUN_DIR/server.log"
+            exit 1
+        fi
+        if [ $i -ge $((WAIT_LISTEN * 10)) ]; then
+            log "the server (pid $server_pid) did not listen on $PORT within $WAIT_LISTEN s"
+            exit 1
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    state_set "$UP_STATE" status up
+    UP_DONE=1
+    trap - EXIT INT TERM
+    log "up: run $run_id, pid $server_pid, port $PORT, tmux $sock"
+}
