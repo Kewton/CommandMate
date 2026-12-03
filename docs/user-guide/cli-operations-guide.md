@@ -1284,7 +1284,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 | 32 | **ROLE NOT_SENT**: ロールの条件を満たさず、本文を入力していない | ロールの設定を見直す |
 | 33 | **TOOL POLICY DENIED**: antigravity への送信・relay（`--async`）を柵が断った。何も打っていない（[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。`--json` は `sent: false` と `refusal`。`--headless` の 33 は申告と無関係（上の headless の終了コード） | 再送しない。人に申告の要否を伺う（`--headless` の 33 は申告では外れない。端末か AI のセッションから頼む）。`auto-yes --enable` の拒否（stderr の 1 行目は `TOOL_POLICY_DENIED`。何も有効になっていない）も 33 |
 | 34 | **SEND TARGET CHANGED**: 送信の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（`sendOutcome: not_sent`。[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） | 名簿を読み直して送り直す。`sendOutcome: unknown` は 99（先に pane を確かめる） |
-| 35 | **HEADLESS BUSY**（`--headless` だけ）: 別の `ask --headless` が動いている。agy は起こしていない | 終わってから頼み直す（ループで叩かない） |
+| 35 | **HEADLESS BUSY**（`--headless` だけ）。意味は上の [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード | 上の headless の終了コードに従う |
 | 99 | 予期しないエラー | — |
 | 124 | タイムアウト。送信が期限を過ぎて返った場合は**送信済み**（stderr に出る）。`--headless` は上の headless の終了コード（起こす前と実行中を stderr で分ける） | `capture <id> --instance <id> --pane --tail 80` で見る。**再送しない**（`--headless` は `capture` で見えない。上の headless の終了コードに従う） |
 
@@ -4837,7 +4837,7 @@ commandmate ls --token your-token
 | 32 | ROLE NOT_SENT | ロールの条件を満たさない、またはロールのために起動を拒否。本文は入力していない（`send` / `ask`） |
 | 33 | TOOL POLICY DENIED | 方針（ツールの利用方針）による拒否。何も打っていない（`send` / `ask` / `respond` と relay の作成。`TOOL_POLICY_DENIED` / `RELAY_TOOL_POLICY_DENIED`。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)）。送り直しても同じ。`send` の（`--auto-yes` を伴う場合も含めて）`--register` の instance の登録・`--role` のロールの保存・`--contract` のタスクも書かれない（書き込みの要求そのものが断られる。Issue #4449）。ただし `--reply-to` を併用し、送信の途中で宛先が変わると、タスク（またはロールの設定・名簿の登録）が書かれた後で relay が断られることがある（タスクは `failed`。何も打っていない。既知の制限で、Issue #4466 で直します）。`auto-yes --enable` の拒否（Auto-Yes は有効にならない。[`commandmate auto-yes`](#commandmate-auto-yes)）も 33 |
 | 34 | SEND TARGET CHANGED | `send` / `ask` の途中で宛先が変わった（または確かめられなかった）ので止め、本文は届いていない（409 `SEND_TARGET_CHANGED` で `sendOutcome: not_sent` のときだけ。`unknown` は 99）。名簿を読み直して送り直せる（[送信の途中で宛先が変わったとき](#送信の途中で宛先が変わったときissue-4534)） |
-| 35 | HEADLESS BUSY | `ask --headless` の時、別の `ask --headless` がマシンの錠 `agy-headless` を持っている。agy は起こしていない。終わってから頼み直す（[headless の ask](#headless-の-ask--headlessissue-4698)） |
+| 35 | HEADLESS BUSY | `ask --headless` だけ。意味と次の手は [headless の ask](#headless-の-ask--headlessissue-4698) の終了コード |
 | 50〜57 | MEM | `mem` の拒否（50 disabled / 51 version_conflict / 52 対象不明 / 53 ambiguous / 54 duplicate_key / 55 not_owner・state_forbids / 56 limit_exceeded）と、`mem check --suggest` の促しあり（57）。[commandmate mem](#commandmate-mem) の終了コード。`send --note` を mem が断ったときも 50〜56 で終わる |
 | 99 | UNEXPECTED_ERROR | 予期しないエラー / リソース未検出 |
 | 124 | TIMEOUT | waitのタイムアウト（`ask --headless` は agy を起こす前か実行中か、[headless の ask](#headless-の-ask--headlessissue-4698)） |
