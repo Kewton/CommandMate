@@ -172,6 +172,7 @@ import {
   SESSION_TILE_TERMINAL_LAYOUT,
   getTerminalDisplayCompaction,
 } from '@/config/terminal-display-compaction';
+import { shouldDisableAutoFollow } from '@/config/terminal-surface-spec';
 import type { AgentInstance } from '@/lib/cli-tools/types';
 import { currentWorktreeFetchSeq, isWorktreeFetchedAfter } from '@/hooks/useWorktreesCache';
 import type { ChatMessage, Worktree } from '@/types/models';
@@ -878,10 +879,9 @@ function SessionTileCard({
     () => getTerminalDisplayCompaction(cliToolId),
     [cliToolId],
   );
-  // opencode / copilot draw their TUIs in the alternate screen with menus at the
-  // top; following the tail would scroll those out of view. Same rule as the
-  // worktree screen's split pane.
-  const disableAutoFollow = cliToolId === 'opencode' || cliToolId === 'copilot';
+  // Issue #4703 (K13): auto-follow is the same per-tool surface decision, read
+  // from one table so a new tool cannot fall through to "no" silently.
+  const disableAutoFollow = shouldDisableAutoFollow(cliToolId);
   const historyRegionId = sessionTileHistoryRegionId(worktree.id);
 
   const handleInstanceChange = useCallback((event: React.ChangeEvent<HTMLSelectElement>) => {
