@@ -4,15 +4,7 @@
 
 元の場所: [team.md](team.md) の「Antigravity の扱い」（#4546 で移した）。ここが運用の決まりの正。ロール・AGENTS.md・skill はここを指す。
 
-出どころ: Google Antigravity の規約 6 条と FAQ（原文の英語の抜粋を下に引く。訳・要約はしない）と、人の決定（2026-12-01・12-02、Issue #4698）。
-
-> "running the unmodified Antigravity harness through its supported interfaces" … "calling it as a tool or subagent from another harness" … "using the Antigravity CLI in headless mode" … "Violations may result in suspension of your Antigravity access with an appeal path for re-enablement." … "no impact on your broader Google account"
-> — Google Antigravity Additional Terms of Service, Section 6
->
-> "Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)" … "calling it as a tool or subagent from another harness" … "permitted under our Terms of Service"
-> — Google Antigravity FAQ, "Can I use Antigravity CLI headless mode from another harness or share accounts?"
-
-出典: [規約](https://antigravity.google/terms)・[FAQ](https://antigravity.google/docs/faq)（確かめた日 2026-12-01）。この引用が正。README 日英・CLI 運用ガイド日英の柵の節・team-setup は 1 字も変えずに写す（tests/unit/docs/agy-terms-quote-4698.test.ts）。規約・FAQ の中身を引用の外で言い換えない。
+出どころ: 人の決定（2026-12-01・12-02、Issue #4698）。2026-12-01 に規約と FAQ の更新を確かめた（記録 workspace/orchestration/runs/2026-11-30/s15/agy-terms-check.md）。規約: https://antigravity.google/terms ・FAQ: https://antigravity.google/docs/faq 。
 
 - **許す口は 1 つ**: AI（PM・ジャッジ・リーダー・ワーカー・イネーブラー）から agy へ頼めるのは `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` だけ。依頼は作業の単位で 1 回、同時に 1 本（マシンの錠。動いていれば、終わってから頼み直す）。使い方と終了コードは [CLI 運用ガイドの「headless の ask」](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)
 - **最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）**（Issue #4698 の「守る条件」）
@@ -29,7 +21,7 @@
 - **人の担当**: 使い始める前に、agy の設定で Interactions を Google の改善に使わせない設定にする（規約 §5。上の「使い始める前に」）。規約の全文をブラウザーで照合する
 - agy の動きの試験は偽の agy（隔離のサーバー）で行う。本物が要る場面は人が端末で手で行い、結果を渡す
 - 製品の柵（#4437・#4698）が、tmux の道への AI からの送信を断る。headless の ask だけがその例外
-- 経緯: 2026-11-16 の人の決定では、当時の規約 6 条・FAQ を理由に AI から agy を一切使わないとしていた。12-01 の更新を受けて、上の 1 つの口だけを開いた
+- 経緯: 2026-11-16 の人の決定では、当時の規約 6 条・FAQ を理由に AI から agy を一切使わないとしていた。人の決定（12-01・12-02）で、上の 1 つの口だけを開いた
 
 ## このメモについて
 

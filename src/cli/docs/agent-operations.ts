@@ -228,7 +228,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           / --allow-relay-chain. At first, only 'ask --headless' while a
                           person is watching (not for unattended runs, Schedules, Auto-Yes
                           or relays). Before the first use, a person sets agy not to use
-                          its Interactions for improvement. Its --json is agy's answer,
+                          its Interactions for improvement. Check the current Antigravity
+                          terms and FAQ yourself before using it. Its --json is agy's answer,
                           {response, conversationId, exitCode} (exitCode is agy's own); no
                           reply / askId / attribution and no relay ledger. Its exit codes:
                           the block below, copied from the guide.
@@ -798,12 +799,11 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   33  TOOL POLICY DENIED - Refused by the tool policy (antigravity without a usage declaration, Issue #4437);
                          nothing typed, no relay opened (send, ask, respond, --reply-to / --async).
                          Sending again gives the same answer: do not resend, ask a person.
-                         ask --headless: a Schedule run or an unknown origin (not the declaration)
+                         ask --headless: see Headless exit codes above
   34  SEND TARGET CHANGED - The target changed (or could not be confirmed) mid-send and the message was not
                          delivered (send, ask: 409 SEND_TARGET_CHANGED with sendOutcome=not_sent only).
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
-  35  HEADLESS BUSY    - ask --headless: another 'ask --headless' holds the machine lock; agy was not started.
-                         Ask again once it has ended (Issue #4698)
+  35  HEADLESS BUSY    - ask --headless: see Headless exit codes above (Issue #4698)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
 

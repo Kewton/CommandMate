@@ -165,21 +165,11 @@ commandmate start --daemon
 
 ## Antigravity（agy）を使う前に
 
-[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq) は、個人向けプラン（無料・Google AI Plus／Pro／Ultra）で、第三者のソフトウェアやコーディングエージェントを通して Antigravity を使うことを制限している。違反はアカウントの停止につながることがある（この注意は 2026-11-16 時点の規約によるもの。今の 6 条と FAQ の文は下に引く）。CommandMate では、個人向けプランのサインインで次のことをしないでほしい:
+[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq) は、個人向けプラン（無料・Google AI Plus／Pro／Ultra）で、第三者のソフトウェアやコーディングエージェントを通して Antigravity を使うことを制限している。違反はアカウントの停止につながることがある（この注意は 2026-11-16 時点の規約によるもの）。CommandMate では、個人向けプランのサインインで次のことをしないでほしい:
 
 - ほかの AI エージェントから agy へ依頼を送る（`send`・`ask`・relay・`/orchestrate`）
 - Schedule や日次サマリーで agy を動かす
 - agy に Auto-Yes を使う
-
-今の 6 条と FAQ の原文（英語の抜粋）:
-
-> "running the unmodified Antigravity harness through its supported interfaces" … "calling it as a tool or subagent from another harness" … "using the Antigravity CLI in headless mode" … "Violations may result in suspension of your Antigravity access with an appeal path for re-enablement." … "no impact on your broader Google account"
-> — Google Antigravity Additional Terms of Service, Section 6
->
-> "Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)" … "calling it as a tool or subagent from another harness" … "permitted under our Terms of Service"
-> — Google Antigravity FAQ, "Can I use Antigravity CLI headless mode from another harness or share accounts?"
-
-出典: [規約](https://antigravity.google/terms)・[FAQ](https://antigravity.google/docs/faq)（確かめた日 2026-12-01）。
 
 0.61.0 から、CommandMate が AI エージェントに許す agy への依頼は `commandmate ask <worktree-id> "<依頼>" --instance <agy の instance> --headless` の 1 つだけ。公式の `agy -p` を 1 回、同時に 1 本だけ起こし、Schedule からは断る（[headless の ask](../user-guide/cli-operations-guide.md#headless-の-ask--headlessissue-4698)）。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）。使い始める前に、人が agy の設定で Interactions を改善に使わせない。agy の端末の画面へ AI から打ち込む道は、上のとおり断ったまま。依頼は作業の単位で 1 回にし（ループにしない・返答を別のエージェントの毎ターンの推論に使わない・ほかの人に agy を操作させない）、使う前に今の規約と FAQ を自分で確かめてほしい。
 
