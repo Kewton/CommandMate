@@ -74,6 +74,31 @@ export const SYNC_STEPS: ReadonlyArray<string> = [
   '4. `node scripts/orchestrate/milestone-check.mjs check` が exit 0',
 ];
 
+/** The design doc whose §5 is the definition of the check (Issue #4642 PR-1). */
+const DESIGN = 'docs/design/milestone-check-4642.md';
+
+/** The two sentences added to the canon for #4642 B4 (O1, O2), read by the letter. */
+export const ADDED_CANON: ReadonlyArray<{ doc: string; sentence: string }> = [
+  {
+    doc: CANON,
+    sentence: '`summary --md` は、ずれがあっても exit 0 になる。ずれの有無は `check` の exit（62）で見る。',
+  },
+  {
+    doc: CANON,
+    sentence:
+      '骨組み（`> 不完全:` と 5 つの節の見出し）が出るのは識別の時間切れ・読みの失敗のときで、設定の誤り（git でない cwd を含む、exit 2）では stdout は空になる。',
+  },
+];
+
+/** The O2 sentence added to the design §5 (the same point, read by the letter). */
+export const ADDED_DESIGN: ReadonlyArray<{ doc: string; sentence: string }> = [
+  {
+    doc: DESIGN,
+    sentence:
+      '骨組みが出るのは識別の時間切れ・読みの失敗のときで、設定の誤り（git でない cwd を含む、exit 2）では stdout は空になる。',
+  },
+];
+
 /** The lines of one `## ` section (heading excluded); empty when the heading is missing. */
 export function sectionLines(text: string, heading: string): string[] {
   const lines = text.split('\n');
@@ -102,6 +127,14 @@ export function copiedTimePoints(rows: ReadonlyArray<Row>, docs: ReadonlyArray<{
     if (where.length !== 1 || where[0] !== r.doc) problems.push(`${r.when}: [${where.join(', ')}] (owner ${r.doc})`);
   }
   return problems;
+}
+
+/** `<doc>: <sentence>` for each added sentence whose document does not contain it. */
+export function missingSentences(
+  rows: ReadonlyArray<{ doc: string; sentence: string }>,
+  read: (doc: string) => string,
+): string[] {
+  return rows.filter((r) => !read(r.doc).includes(r.sentence)).map((r) => `${r.doc}: ${r.sentence}`);
 }
 
 /** T3: the numbered items of the section, compared with the steps in order. */
@@ -160,6 +193,20 @@ describe('milestone doc (#4642 PR-2): controls', () => {
     expect(syncStepProblems(swapped)).toHaveLength(2);
     expect(syncStepProblems(`${SYNC_SECTION}\n\n${SYNC_STEPS.slice(0, 3).join('\n')}\n`)).toContain('3 numbered items, expected 4');
   });
+
+  it('passes when every added sentence is present', () => {
+    const texts: Record<string, string> = {
+      [CANON]: ADDED_CANON.map((r) => r.sentence).join('\n'),
+      [DESIGN]: ADDED_DESIGN[0].sentence,
+    };
+    expect([...missingSentences(ADDED_CANON, (d) => texts[d]), ...missingSentences(ADDED_DESIGN, (d) => texts[d])]).toEqual([]);
+  });
+
+  it('fails when an added sentence is removed', () => {
+    const texts: Record<string, string> = { [CANON]: ADDED_CANON[1].sentence, [DESIGN]: '' };
+    expect(missingSentences(ADDED_CANON, (d) => texts[d])).toEqual([`${CANON}: ${ADDED_CANON[0].sentence}`]);
+    expect(missingSentences(ADDED_DESIGN, (d) => texts[d])).toEqual([`${DESIGN}: ${ADDED_DESIGN[0].sentence}`]);
+  });
 });
 
 describe('milestone doc (#4642 PR-2): this repository', () => {
@@ -177,5 +224,13 @@ describe('milestone doc (#4642 PR-2): this repository', () => {
 
   it('T3: the steps after an approval are the canon’s numbered items, in order', () => {
     expect(syncStepProblems(read(CANON))).toEqual([]);
+  });
+
+  it('O1/O2: the added sentences are written in milestone.md', () => {
+    expect(missingSentences(ADDED_CANON, read)).toEqual([]);
+  });
+
+  it('O2: the added sentence is written in the design §5', () => {
+    expect(missingSentences(ADDED_DESIGN, read)).toEqual([]);
   });
 });

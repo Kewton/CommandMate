@@ -40,6 +40,8 @@ team.md §13・PM のロールの報告と着手の確かめ・plan-check.md の
 - 人への区切りの報告の前（`summary --md` の出力を報告の頭に貼る。報告の形は [roles/project-manager.md](roles/project-manager.md#報告)）
 - 人の承認（「推奨で」を含む）の後、次のディスパッチの前（「承認の日の移し」の 1〜4 の後に、Milestone の位置と変えた差分を 1〜3 行で返す）
 
+`summary --md` は、ずれがあっても exit 0 になる。ずれの有無は `check` の exit（62）で見る。骨組み（`> 不完全:` と 5 つの節の見出し）が出るのは識別の時間切れ・読みの失敗のときで、設定の誤り（git でない cwd を含む、exit 2）では stdout は空になる。
+
 ## Sprint を閉じる条件
 
 次の 4 つがそろったら PM が Milestone を閉じ、#4461 にコメントする。
