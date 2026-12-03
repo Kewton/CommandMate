@@ -26,7 +26,9 @@
  * The allowlist is the sites that are NOT the display policy and are tracked by
  * their own Issues (K13 §3-1 #7-#17 etc.) or are V1-only by measurement. Sites
  * this Issue merged into the table (`disableAutoFollow` ×3, the roster's
- * subscription gate) are absent on purpose: a new one there is the regression.
+ * subscription gate) and #4707-1's phone model button (now
+ * `opencodeModelPickerKeys`, which reads the card's tables) are absent on
+ * purpose: a new one there is the regression.
  *
  * ## Out of scope
  *
@@ -133,13 +135,9 @@ export const ALLOWLIST: Readonly<Record<string, { count: number; reason: string 
     count: 2,
     reason: 'antigravity usage notice before launch + codex Enter behaviour; composer behaviour, not the frame surface',
   },
-  'src/components/worktree/MobileTerminalTab.tsx': {
-    count: 1,
-    reason: '#4707-1: the v1 model-picker chord; the v2 chord (MODEL_KEYS_BY_TOOL) is deferred to the leader — a written-down site, not the surface table',
-  },
   'src/components/worktree/OpencodeQuickKeys.tsx': {
     count: 1,
-    reason: '#2983: v2 model keys need a picker/palette on screen before an Escape-led key; measured keyboard behaviour, not the surface table',
+    reason: '#2983: v2 model keys need a picker/palette on screen before an Escape-led key; measured keyboard behaviour, not the surface table. #4707-1 reads it through opencodeModelPickerKeys, adding no new id comparison',
   },
   'src/components/worktree/OpencodeSessionControls.tsx': {
     count: 1,

@@ -652,6 +652,37 @@ export function opencodeModelKeyBindings(
   return (MODEL_KEYS_BY_TOOL[cliToolId] ?? []).map(({ id, keys }) => ({ id, keys }));
 }
 
+/**
+ * The one key sequence the phone's model button must send for `cliToolId` over
+ * `frame`, or `[]` when the caller's `/model` is the right answer (Issue
+ * #4707-1).
+ *
+ * Read out of the tables this module already owns, so the phone cannot drift
+ * from the card: {@link MODEL_KEYS_BY_TOOL} for a picker / palette (v2's keys
+ * lead with the `Escape` that closes it, #2983), {@link GROUPS_BY_TOOL} for
+ * v2's other screens (the same `models` chord without the `Escape`, which would
+ * be an answer on the approval strip or the question form), and
+ * {@link offersModelKeys} for the gate. No key is written here, and a tool with
+ * no strip answers `[]`.
+ *
+ * @param cliToolId - CLI tool identifier
+ * @param frame - The pane the button acts on (v2 reads its dialog title)
+ * @returns Keys for one `/special-keys` request, or `[]` for `/model`
+ */
+export function opencodeModelPickerKeys(
+  cliToolId: CLIToolType,
+  frame?: string | null,
+): readonly string[] {
+  const cardKeys = MODEL_KEYS_BY_TOOL[cliToolId];
+  if (cardKeys === undefined) return [];
+  const models = cardKeys.find((def) => def.id === 'models');
+  if (models === undefined) return [];
+  if (offersModelKeys(cliToolId, frame)) return models.keys;
+  const strip = GROUPS_BY_TOOL[cliToolId];
+  const plain = strip?.flat().find((def) => def.id === 'models');
+  return plain === undefined ? [] : plain.keys;
+}
+
 export interface OpencodeModelKeysProps {
   worktreeId: string;
   /**
