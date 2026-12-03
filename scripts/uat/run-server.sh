@@ -412,15 +412,139 @@ remove_socket_dir() {
     rm -rf "$dir"
 }
 
+# leftover_holder <state file> — whether the run that wrote <state file> still holds the lock it took
+# (#4683, I2). Taking the lock does not show that no live run is left: two callers whose TMPDIR differed took
+# two locks (11-30). So the lock the state recorded (lock_dir; the lock at run_lock_dir for a state written
+# before #4683) is read once, against the state's own tokens (run_id = T0 until the handover, lock_token = T1
+# from it, as down_classify reads them). Sets LEFTOVER_CLASS:
+#   old      the state has neither lock_dir nor lock_token (the form before #4288): judged as before
+#   live     the owner is under one of its tokens and alive (or a moved-aside record of it is): LEFTOVER_HOLDER
+#   gone     the owner is under one of its tokens and dead (pid, and the group it names)
+#   free     the lock is held under another token, or not held at all: the run no longer holds it
+#   unknown  the owner (or the listing beside it) cannot be read, or the holder cannot be observed: LEFTOVER_WHY
+# and LEFTOVER_LOCK (the lock read).
+LEFTOVER_CLASS=""
+LEFTOVER_LOCK=""
+LEFTOVER_HOLDER=""
+LEFTOVER_WHY=""
+leftover_holder() {
+    local state=$1 run_id lock_token lock_dir g
+    LEFTOVER_CLASS=""
+    LEFTOVER_HOLDER=""
+    LEFTOVER_WHY=""
+    run_id=$(state_get "$state" run_id)
+    lock_token=$(state_get "$state" lock_token)
+    lock_dir=$(state_get "$state" lock_dir)
+    if [ -z "$lock_dir" ] && [ -z "$lock_token" ]; then
+        LEFTOVER_CLASS=old
+        LEFTOVER_LOCK=""
+        return 0
+    fi
+    [ -n "$lock_dir" ] || lock_dir=$(run_lock_dir)
+    LEFTOVER_LOCK=$lock_dir
+    run_lock_begin "$lock_dir"
+    lock_obs_owner cleanup-owner "$lock_dir"
+    case "$LOB_CLASS" in
+        record)
+            if leftover_token_is "$LOB_TOKEN" "$run_id" "$lock_token"; then
+                leftover_judge_record
+            else
+                LEFTOVER_CLASS=free
+            fi
+            ;;
+        missing)
+            # A head recovering a lock moves it aside first: a live record of this run there is still its lock.
+            LEFTOVER_CLASS=free
+            if lock_gone_candidates cleanup-list "$lock_dir"; then
+                while IFS= read -r g; do
+                    [ -n "$g" ] || continue
+                    lock_obs_owner cleanup-gone-owner "$g"
+                    case "$LOB_CLASS" in
+                        record)
+                            leftover_token_is "$LOB_TOKEN" "$run_id" "$lock_token" || continue
+                            leftover_judge_record
+                            [ "$LEFTOVER_CLASS" = gone ] && LEFTOVER_CLASS=free
+                            ;;
+                        missing) continue ;;
+                        *) LEFTOVER_CLASS=unknown; LEFTOVER_WHY="point=cleanup-gone-owner path=$g/owner errno=${LOB_CODE:-EINVAL}" ;;
+                    esac
+                    [ "$LEFTOVER_CLASS" = free ] || break
+                done <<LH_EOF
+$LGC_LIST
+LH_EOF
+            else
+                LEFTOVER_CLASS=unknown
+                # LGC_* are set by the lock section's lock_gone_candidates when it answers 1
+                # shellcheck disable=SC2153
+                LEFTOVER_WHY="point=${LGC_POINT:-cleanup-list} path=${LGC_PATH:-${lock_dir%/*}} errno=${LGC_CODE:-EUNKNOWN}"
+            fi
+            ;;
+        corrupt)
+            LEFTOVER_CLASS=unknown
+            LEFTOVER_WHY="point=cleanup-owner path=$lock_dir/owner errno=EINVAL (no pid= or token=)"
+            ;;
+        *)
+            LEFTOVER_CLASS=unknown
+            LEFTOVER_WHY="point=cleanup-owner path=$lock_dir/owner errno=$LOB_CODE"
+            ;;
+    esac
+    run_lock_end
+    return 0
+}
+
+# leftover_token_is <owner token> <run id> <lock token> — 0 when the owner's token is one of the run's.
+leftover_token_is() {
+    [ -n "$1" ] || return 1
+    [ "$1" = "$2" ] && return 0
+    [ -n "$3" ] && [ "$1" = "$3" ]
+}
+
+# leftover_judge_record — LEFTOVER_CLASS live / gone / unknown for the record lock_obs_owner read last.
+leftover_judge_record() {
+    local st
+    st=$(lock_record_state)
+    case "$st" in
+        alive)
+            LEFTOVER_CLASS=live
+            LEFTOVER_HOLDER=$LOB_PID
+            ;;
+        gone) LEFTOVER_CLASS=gone ;;
+        *)
+            LEFTOVER_CLASS=unknown
+            st=${st#unknown:}
+            LEFTOVER_WHY="point=${st%%:*} path=$LOB_PID errno=${st##*:}"
+            ;;
+    esac
+}
+
 # cleanup_leftovers — what earlier runs left: their socket directories, and the
-# servers recorded in the state those point to. Called with the lock held, so
-# none of them belongs to a live run of this script.
+# servers recorded in the state those point to. Called with the lock held; that
+# alone does not make them leftovers (#4683): a socket directory whose state
+# names a lock still held, alive, under that run's own token is a live run's and
+# is left alone, and one that cannot be told is left alone too (rc 1). Only a
+# run that no longer holds its lock — its lock held under another token or not
+# at all, or its holder dead — is stopped, and a state in the form before #4288
+# (no lock_dir, no lock_token) as before.
 cleanup_leftovers() {
     local dir run_dir state form rc=0
     for dir in "$SOCK_BASE"/cmuat-*-*; do
         [ -d "$dir" ] && [ -O "$dir" ] && [ -f "$dir/run-dir" ] || continue
         run_dir=$(cat "$dir/run-dir")
         state="$run_dir/$STATE_NAME"
+        if [ -f "$state" ]; then
+            leftover_holder "$state"
+            case "$LEFTOVER_CLASS" in
+                live)
+                    log "$dir is a live run's: its lock $LEFTOVER_LOCK is held by pid $LEFTOVER_HOLDER under the token it recorded: left alone"
+                    continue
+                    ;;
+                unknown)
+                    log "cannot tell whether $dir is a live run's: $LEFTOVER_WHY: left alone"
+                    rc=1
+                    continue
+                    ;;
+            esac
+        fi
         log "leftover from an earlier run: $dir (run dir $run_dir)"
         if [ -f "$state" ]; then
             form=new
@@ -782,6 +906,8 @@ cmd_up() {
     UP_STATE="$RUN_DIR/$STATE_NAME"
     rm -f "$UP_STATE"
     state_set "$UP_STATE" run_id "$run_id"
+    # The lock this run took, before the socket directory is made: another run's cleanup reads it (#4683).
+    state_set "$UP_STATE" lock_dir "$(run_lock_dir)"
     state_set "$UP_STATE" port "$PORT"
     state_set "$UP_STATE" run_dir "$RUN_DIR"
     state_set "$UP_STATE" sock_dir "$sock_dir"
