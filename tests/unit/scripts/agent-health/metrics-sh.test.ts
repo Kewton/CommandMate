@@ -5,7 +5,8 @@
  *
  * A work clone under os.tmpdir() holds copies of both scripts and has no
  * `origin`, so the pull fails. daily.sh also needs scripts/uat/run-lock.sh
- * (Issue #3359); its lock lands under TMPDIR, which is the sandbox.
+ * (Issue #3359); its lock is CM_RUN_LOCK_DIR under the sandbox (the default,
+ * /tmp/commandmate-run.lock since #4683, is never taken here).
  */
 
 import { execFileSync, spawnSync } from 'child_process';
@@ -31,7 +32,7 @@ beforeEach(() => {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_TERMINAL_PROMPT: '0',
     TMPDIR: root,
-    CM_RUN_LOCK_DIR: '',
+    CM_RUN_LOCK_DIR: path.join(root, 'run.lock'),
     CM_RUN_LOCK_TOKEN: '',
   };
   fs.mkdirSync(path.join(work, 'scripts', 'agent-health'), { recursive: true });

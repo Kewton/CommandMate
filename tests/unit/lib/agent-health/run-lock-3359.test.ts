@@ -47,10 +47,10 @@ function writeOwner(pid: number, token: string, label = 'uat'): void {
 }
 
 describe('runLockDir', () => {
-  it('uses CM_RUN_LOCK_DIR, else <tmpdir>/commandmate-run.lock (never ~/.commandmate)', () => {
-    expect(runLockDir({ CM_RUN_LOCK_DIR: '/x/lock' }, '/t')).toBe('/x/lock');
-    expect(runLockDir({}, '/t')).toBe('/t/commandmate-run.lock');
-    expect(runLockDir({})).toBe(path.join(os.tmpdir(), 'commandmate-run.lock'));
+  it('uses CM_RUN_LOCK_DIR, else /tmp/commandmate-run.lock whatever os.tmpdir() is (never ~/.commandmate)', () => {
+    expect(runLockDir({ CM_RUN_LOCK_DIR: '/x/lock' })).toBe('/x/lock');
+    expect(runLockDir({ CM_RUN_LOCK_DIR: '' })).toBe('/tmp/commandmate-run.lock');
+    expect(runLockDir({})).toBe('/tmp/commandmate-run.lock');
   });
 });
 
