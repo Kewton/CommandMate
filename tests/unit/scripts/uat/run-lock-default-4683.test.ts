@@ -87,7 +87,7 @@ function rowEnv(row: TableRow): Record<string, string> {
 
 function bashRunLockDir(env: Record<string, string>): string {
   const result = spawnSync('bash', ['-c', `. '${RUN_LOCK}'; run_lock_dir`], {
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env },
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } as unknown as NodeJS.ProcessEnv,
     encoding: 'utf8',
     timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
   });

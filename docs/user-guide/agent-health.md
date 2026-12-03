@@ -324,7 +324,7 @@ fixture にするには足りない）。
 
 同時に 2 つ走らないよう、UAT（`scripts/uat/run-server.sh`）・`daily.sh`・手動の `run.ts` が共通のロックを取る（Issue #3359）。
 ロックは `mkdir` で作るディレクトリ（原子的。中の `owner` に pid・開始時刻・種類・token）で、場所は `$CM_RUN_LOCK_DIR`、
-無ければ `<os.tmpdir()>/commandmate-run.lock`（テストが触る `~/.commandmate/` には置かない）。`daily.sh` は同期の前に取り、
+空か無ければ `/tmp/commandmate-run.lock`（TMPDIR・`os.tmpdir()` によらず 1 か所。Issue #4683。テストが触る `~/.commandmate/` には置かない）。`daily.sh` は同期の前に取り、
 `run.ts` の終わりまで持つ（`run.ts` は `CM_RUN_LOCK_TOKEN` で受け継ぐ）。UAT は `up` の前から `down` の後まで持ち、
 その間の持ち主はサーバ（と、その専用のプロセスグループ）。持ち主が死んでいても、そのグループにまだ生きたプロセスが残っている間は
 ロックは取り直せず、断られる。前の run のサーバが残っている（`up` が断られる・`down` が `stop-refused` になる）ときは、

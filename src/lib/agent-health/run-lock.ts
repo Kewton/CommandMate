@@ -14,8 +14,10 @@
  * scripts/lib/machine-lock.sh, so an older reader's `sed -n 's/^pid=//p'`
  * still reads it.
  *
- * It lives in `$CM_RUN_LOCK_DIR`, else `<os.tmpdir()>/commandmate-run.lock` —
- * not under ~/.commandmate, where the test suite works. Its queue of tickets is
+ * It lives in `$CM_RUN_LOCK_DIR` when that is not empty, else the one fixed path
+ * `/tmp/commandmate-run.lock` (Issue #4683) — never `os.tmpdir()`, which macOS sets
+ * per launchd job and shell, so two callers would look at two locks. {@link runLockDir}
+ * is the one place that decides it; not under ~/.commandmate, where the test suite works. Its queue of tickets is
  * `<lock without .lock>.queue` beside it.
  *
  * A caller started by a holder (daily.sh runs run.ts) inherits the lock: the
@@ -45,7 +47,8 @@ import {
 
 export const RUN_LOCK_DIR_ENV = 'CM_RUN_LOCK_DIR';
 export const RUN_LOCK_TOKEN_ENV = 'CM_RUN_LOCK_TOKEN';
-const LOCK_NAME = 'commandmate-run.lock';
+/** The lock directory when `CM_RUN_LOCK_DIR` is unset or empty: fixed, not under `os.tmpdir()` (#4683). */
+export const DEFAULT_RUN_LOCK_DIR = '/tmp/commandmate-run.lock';
 /** The grace of an owner-less, empty `<lock>` before the head takes it out (D3): PR1a-f's constant (600000), never a value written here. */
 export const OWNERLESS_GRACE_MS: number = EMPTY_OWNER_GRACE_MS;
 /** Characters a token may have (I-8): the moved-aside record's name carries it, and readers accept only these. */
@@ -86,11 +89,11 @@ export interface AcquireRunLockOptions {
   now?: () => Date;
 }
 
-/** `$CM_RUN_LOCK_DIR`, else `<tmpdir>/commandmate-run.lock`. */
-export function runLockDir(env: RunLockEnv = process.env, tmpdir: string = os.tmpdir()): string {
+/** A non-empty `$CM_RUN_LOCK_DIR`, else {@link DEFAULT_RUN_LOCK_DIR} whatever TMPDIR is (#4683). */
+export function runLockDir(env: RunLockEnv = process.env): string {
   const configured = env[RUN_LOCK_DIR_ENV];
   if (configured) return configured;
-  return path.join(tmpdir, LOCK_NAME);
+  return DEFAULT_RUN_LOCK_DIR;
 }
 
 /** Parses an owner file; null when it is missing or has no usable pid/token. */
