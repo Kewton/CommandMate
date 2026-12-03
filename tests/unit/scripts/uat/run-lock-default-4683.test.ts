@@ -13,9 +13,11 @@
  * which does not import src/) — a red row's diff names the column that differed. Both columns
  * equal to the oracle is also K1 (bash and TS agree).
  *
- * K3: the table only asks for the path; nothing takes, makes or removes a lock. The last `it`
- * checks that the real `/tmp/commandmate-run.lock` is as it was when this file was collected
- * (there or not, and the same mtime).
+ * K3: the main ground is that the table only asks for the path — no row takes, makes or removes
+ * a lock. The before/after comparison is a supplement: the last `it` checks that the real
+ * `/tmp/commandmate-run.lock` is as it was when this file was collected (there or not, and the
+ * same mtime). Only ENOENT reads as "not there"; any other lstat error (EACCES, EIO …) is
+ * "could not observe" and makes that `it` red with the reason, never "not there".
  *
  * The sandbox is a `fs.mkdtempSync` dir under `os.tmpdir()`, removed in `afterAll`.
  *
@@ -43,16 +45,32 @@ import {
 
 const RUN_LOCK = path.resolve(__dirname, '../../../../scripts/uat/run-lock.sh');
 
-/** The real lock, as it was when this file was collected (K3). */
-function realLockState(): { exists: boolean; mtimeMs: number | null } {
+/** What one look at a path saw: there (with its mtime), not there (ENOENT only), or not observable. */
+type LockObservation =
+  | { exists: true; mtimeMs: number }
+  | { exists: false }
+  | { unobservable: string };
+
+/** Looks at `target` through `lstat`; an error other than ENOENT is never read as "not there". */
+function observeLock(target: string, lstat: (p: string) => fs.Stats = fs.lstatSync): LockObservation {
   try {
-    const st = fs.lstatSync(DEFAULT_RUN_LOCK_DIR);
-    return { exists: true, mtimeMs: st.mtimeMs };
-  } catch {
-    return { exists: false, mtimeMs: null };
+    return { exists: true, mtimeMs: lstat(target).mtimeMs };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { exists: false };
+    return { unobservable: `${code ?? 'no code'}: ${(error as Error).message}` };
   }
 }
-const realLockBefore = realLockState();
+
+/** The real lock, as it was when this file was collected (K3). */
+const realLockBefore = observeLock(DEFAULT_RUN_LOCK_DIR);
+
+/** Red with the reason when either look could not observe the lock. */
+function expectObserved(observation: LockObservation, when: string): void {
+  if ('unobservable' in observation) {
+    expect.fail(`could not observe ${DEFAULT_RUN_LOCK_DIR} ${when} (${observation.unobservable})`);
+  }
+}
 
 let sandbox = '';
 
@@ -132,6 +150,23 @@ defineTableTest<RunLockDirOutcome>({
 
 describe('the real /tmp/commandmate-run.lock (K3)', () => {
   it('is as it was before the table: there or not, and the same mtime', () => {
-    expect(realLockState()).toStrictEqual(realLockBefore);
+    const after = observeLock(DEFAULT_RUN_LOCK_DIR);
+    expectObserved(realLockBefore, 'before the table');
+    expectObserved(after, 'after the table');
+    expect(after).toStrictEqual(realLockBefore);
+  });
+
+  it('reads only ENOENT as "not there": EACCES / EIO are "could not observe" (negative control, no real path)', () => {
+    const throwing = (code: string) => (): fs.Stats => {
+      throw Object.assign(new Error(`${code}: injected`), { code });
+    };
+    const target = path.join(sandbox, 'never-made.lock');
+    expect(observeLock(target, throwing('ENOENT'))).toStrictEqual({ exists: false });
+    expect(observeLock(target, throwing('EACCES'))).toStrictEqual({ unobservable: 'EACCES: EACCES: injected' });
+    expect(observeLock(target, throwing('EIO'))).toStrictEqual({ unobservable: 'EIO: EIO: injected' });
+    expect(() => expectObserved({ unobservable: 'EACCES: injected' }, 'after the table')).toThrow(
+      /could not observe .* after the table \(EACCES: injected\)/
+    );
+    expect(() => expectObserved({ exists: false }, 'after the table')).not.toThrow();
   });
 });
