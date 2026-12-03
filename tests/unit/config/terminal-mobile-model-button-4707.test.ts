@@ -61,7 +61,25 @@ const FRAME_OF: Record<ModelButtonScreen, string> = {
   palette: read('opencode-v2-model-keys-2983', 'commands-ctrl-p'),
   approval: read('opencode-v2-live-2945', 'permission-required'),
   question: read('opencode-v2-live-2945', 'question'),
+  // P1-1: the same approval / question frames with a title-like history row
+  // (`Commands        esc`) inserted above them — the coexistence the review
+  // found, built from the committed fixtures rather than a new capture.
+  'approval-with-title': withTitleRow(read('opencode-v2-live-2945', 'permission-required')),
+  'question-with-title': withTitleRow(read('opencode-v2-live-2945', 'question')),
 };
+
+/**
+ * `frame` with a dialog-title-shaped row (`Commands        esc`, the row
+ * `findOpencodeV2DialogTitle` reads) inserted into its first blank line, ABOVE
+ * the approval strip / question form the frame already holds (review P1-1).
+ */
+function withTitleRow(frame: string): string {
+  const lines = frame.split('\n');
+  const blank = lines.findIndex((line) => line.trim() === '');
+  if (blank < 0) throw new Error('fixture has no blank line to hold the title row');
+  lines[blank] = '              Commands                                         esc';
+  return lines.join('\n');
+}
 
 /** The tool axis: the two chord tools plus the `/model` neutral they differ from. */
 const MODEL_BUTTON_TOOLS = ['claude', 'opencode', 'opencode-v2'] as const;
@@ -92,6 +110,14 @@ defineTableTest<unknown>({
       alike: [
         { value: 'approval', reason: 'v2 must not send Escape on the approval strip: it answers the prompt (#2945)' },
         { value: 'question', reason: 'v2 must not send Escape on the question form: esc dismiss is the answer (#2945)' },
+        {
+          value: 'approval-with-title',
+          reason: 'P1-1: a title-like history row beside the approval strip is not a picker; no Escape (#2945)',
+        },
+        {
+          value: 'question-with-title',
+          reason: 'P1-1: a title-like history row beside the question form is not a picker; no Escape (#2945)',
+        },
       ],
     },
   },
@@ -137,5 +163,20 @@ describe('the phone model button covers every tool and names its source (#4707-1
     for (const screen of ['home', 'approval', 'question'] as const) {
       expect(v2(screen), screen).not.toContain('Escape');
     }
+  });
+
+  it('v2 does not send Escape when a title-like row coexists with an approval / question (P1-1)', () => {
+    // The product decides the screen in one order (permission → question →
+    // picker). A `Commands        esc` row above an answerable screen must not
+    // re-label it as a picker: an Escape there answers the prompt (#2945).
+    for (const screen of ['approval-with-title', 'question-with-title'] as const) {
+      const keys = opencodeModelPickerKeys!('opencode-v2', FRAME_OF[screen]);
+      expect(keys, screen).toEqual(['C-x', 'm']);
+      expect(keys, screen).not.toContain('Escape');
+    }
+    // The picker / palette still lead with Escape with the title row present
+    // (they are a picker by their own title, not by the history row).
+    expect(opencodeModelPickerKeys!('opencode-v2', FRAME_OF.picker)[0]).toBe('Escape');
+    expect(opencodeModelPickerKeys!('opencode-v2', FRAME_OF.palette)[0]).toBe('Escape');
   });
 });

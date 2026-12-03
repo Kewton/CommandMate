@@ -89,6 +89,21 @@ const V2_HOME = read('opencode-v2-model-keys-2983', 'home');
 const V2_PICKER = read('opencode-v2-model-keys-2983', 'select-model-ctrl-x-m');
 /** #2945's approval strip: an Escape here is an answer. */
 const V2_APPROVAL = read('opencode-v2-live-2945', 'permission-required');
+/** #2945's question form: `esc dismiss` is an answer. */
+const V2_QUESTION = read('opencode-v2-live-2945', 'question');
+
+/**
+ * `frame` with a dialog-title-shaped history row (`Commands        esc`) above
+ * the screen it already holds (review P1-1). Built from the committed fixtures,
+ * not a new capture.
+ */
+function withTitleRow(frame: string): string {
+  const lines = frame.split('\n');
+  const blank = lines.findIndex((line) => line.trim() === '');
+  if (blank < 0) throw new Error('fixture has no blank line to hold the title row');
+  lines[blank] = '              Commands                                         esc';
+  return lines.join('\n');
+}
 
 const WORKTREE_ID = 'wt-4707-model';
 const EMPTY_SESSION: AgentSessionSnapshot = { session: null, context: null, diff: null };
@@ -216,6 +231,38 @@ describe('[#4707-1] the phone model button speaks opencode-v2’s chord, never /
 
   it('sends no Escape on the approval strip and still does not send /model', async () => {
     renderTab('opencode-v2', V2_APPROVAL);
+    await pressModel();
+
+    expect(posts()).toEqual([
+      {
+        url: `/api/worktrees/${WORKTREE_ID}/special-keys`,
+        body: {
+          cliToolId: 'opencode-v2',
+          keys: ['C-x', 'm'],
+          operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+        },
+      },
+    ]);
+  });
+
+  it('sends no Escape when a title-like history row sits above the approval strip (P1-1)', async () => {
+    renderTab('opencode-v2', withTitleRow(V2_APPROVAL));
+    await pressModel();
+
+    expect(posts()).toEqual([
+      {
+        url: `/api/worktrees/${WORKTREE_ID}/special-keys`,
+        body: {
+          cliToolId: 'opencode-v2',
+          keys: ['C-x', 'm'],
+          operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+        },
+      },
+    ]);
+  });
+
+  it('sends no Escape when a title-like history row sits above the question form (P1-1)', async () => {
+    renderTab('opencode-v2', withTitleRow(V2_QUESTION));
     await pressModel();
 
     expect(posts()).toEqual([

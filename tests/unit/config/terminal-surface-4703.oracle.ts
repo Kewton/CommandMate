@@ -196,8 +196,22 @@ export const V2_SHIPPED_COMPACTION = {
  * The screens the phone's model button can be pressed on (#4707-1), each named
  * by the fixture that shows it: the launch/home screen, a picker, the palette,
  * the approval strip and the question form.
+ *
+ * `approval-with-title` / `question-with-title` are the review's P1-1 case: the
+ * SAME approval strip or question form, with a title-like history row
+ * (`Commands        esc`) sitting above it. The product decides the screen in
+ * one order (permission → question → picker, `detect.ts` `detectDialog`); a
+ * title row coexisting with an answerable screen must NOT turn the button's
+ * chord into the `Escape`-led picker one — an `Escape` there is an answer.
  */
-export type ModelButtonScreen = 'home' | 'picker' | 'palette' | 'approval' | 'question';
+export type ModelButtonScreen =
+  | 'home'
+  | 'picker'
+  | 'palette'
+  | 'approval'
+  | 'question'
+  | 'approval-with-title'
+  | 'question-with-title';
 
 export const MODEL_BUTTON_SCREENS: readonly ModelButtonScreen[] = [
   'home',
@@ -205,6 +219,8 @@ export const MODEL_BUTTON_SCREENS: readonly ModelButtonScreen[] = [
   'palette',
   'approval',
   'question',
+  'approval-with-title',
+  'question-with-title',
 ];
 
 /** The one phone-model-button decision per (tool, screen), with its source. */
@@ -243,6 +259,8 @@ export const MODEL_BUTTON_ORACLE: Readonly<Record<OracleTool, Record<ModelButton
     palette: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
     approval: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
     question: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
+    'approval-with-title': { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord on every screen; ${V2_FIXTURES}` },
+    'question-with-title': { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord on every screen; ${V2_FIXTURES}` },
   },
   copilot: modelCommandTool('copilot'),
   antigravity: modelCommandTool('antigravity'),
@@ -272,6 +290,18 @@ export const MODEL_BUTTON_ORACLE: Readonly<Record<OracleTool, Record<ModelButton
       keys: V1_CHORD,
       sendsModelCommand: false,
       source: 'question.txt: esc dismiss is an answer on the question form (#2945), so no Escape',
+    },
+    'approval-with-title': {
+      keys: V1_CHORD,
+      sendsModelCommand: false,
+      source:
+        'P1-1: a title-like history row above the approval strip does not make it a picker; permission is decided first (detect.ts), so no Escape (#2945)',
+    },
+    'question-with-title': {
+      keys: V1_CHORD,
+      sendsModelCommand: false,
+      source:
+        'P1-1: a title-like history row above the question form does not make it a picker; question is decided before a title (detect.ts), so no Escape (#2945)',
     },
   },
 };
@@ -304,5 +334,7 @@ function modelCommandTool(tool: OracleTool): Record<ModelButtonScreen, ModelButt
     palette: expected('palette'),
     approval: expected('approval'),
     question: expected('question'),
+    'approval-with-title': expected('approval-with-title'),
+    'question-with-title': expected('question-with-title'),
   };
 }

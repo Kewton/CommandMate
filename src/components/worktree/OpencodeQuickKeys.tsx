@@ -163,7 +163,9 @@ import { OPENCODE_LEADER_KEY } from '@/types/terminal-keys';
 import { useSpecialKeys } from '@/hooks/useSpecialKeys';
 import { useKeyPressFeedback } from '@/hooks/useKeyPressFeedback';
 import { stripAnsi } from '@/lib/detection/ansi';
+import { normalizeTuiFrameForDetection } from '@/lib/detection/tui-detection-frame';
 import { findOpencodeV2DialogTitle } from '@/lib/detection/tools/opencode-v2/dialog-title';
+import { OPENCODE_V2_LIVE_REGION } from '@/lib/detection/tools/opencode-v2/live-region';
 import {
   useOpencodeQuickKeysDisclosure,
   type OpencodeQuickKeysLayout,
@@ -665,8 +667,29 @@ export function opencodeModelKeyBindings(
  * {@link offersModelKeys} for the gate. No key is written here, and a tool with
  * no strip answers `[]`.
  *
+ * ## OpenCode V2 decides the SCREEN in the product's own order (review P1-1)
+ *
+ * `frame` is the whole pane, history included, so a title-like history row
+ * (`Commands        esc`) can sit above an approval strip or a question form the
+ * pane is actually blocked on. Reading the title alone would then send the
+ * `Escape`-led picker chord, and an `Escape` there ANSWERS the prompt (#2945).
+ * The server's `opencodeV2StatusDetector.detectDialog` settles this by order —
+ * permission, then question, then a title row — so this reads the same order
+ * from the same measured declaration, {@link OPENCODE_V2_LIVE_REGION}'s
+ * `dialogTop` marker (the `△ Permission required` / `┃  Questions` heading),
+ * BEFORE {@link offersModelKeys} (the title row). When the heading is on the
+ * pane the chord is the plain one, whatever title rows share it. The card
+ * (`OpencodeModelKeys` / `offersModelKeys`) is deliberately left as it is: its
+ * coexistence is tracked separately, not changed here.
+ *
+ * That order is applied for every tool the tables give a `models` key, not by
+ * naming v2: v1's approval dialog does not draw the v2 heading (`Allow once
+ * Allow always Reject`, no `△ Permission required`), so its marker never
+ * matches a v1 frame and v1 keeps its unconditional chord (#2357) — no new
+ * tool-id comparison is written to ask the question.
+ *
  * @param cliToolId - CLI tool identifier
- * @param frame - The pane the button acts on (v2 reads its dialog title)
+ * @param frame - The pane the button acts on (v2 reads its dialog titles)
  * @returns Keys for one `/special-keys` request, or `[]` for `/model`
  */
 export function opencodeModelPickerKeys(
@@ -677,10 +700,42 @@ export function opencodeModelPickerKeys(
   if (cardKeys === undefined) return [];
   const models = cardKeys.find((def) => def.id === 'models');
   if (models === undefined) return [];
+
+  // The product's order: an answerable screen outranks a title row (P1-1), so
+  // its own heading is asked first. When it is on the pane the chord is the
+  // plain one whatever title rows share it.
+  if (opencodeV2AnswerableScreenOnPane(frame)) return plainModelsKeys(cliToolId);
   if (offersModelKeys(cliToolId, frame)) return models.keys;
-  const strip = GROUPS_BY_TOOL[cliToolId];
-  const plain = strip?.flat().find((def) => def.id === 'models');
+  return plainModelsKeys(cliToolId);
+}
+
+/** A tool's `models` chord WITHOUT the Escape — the answerable screens' chord. */
+function plainModelsKeys(cliToolId: CLIToolType): readonly string[] {
+  const plain = GROUPS_BY_TOOL[cliToolId]?.flat().find((def) => def.id === 'models');
   return plain === undefined ? [] : plain.keys;
+}
+
+/**
+ * Whether an approval strip or question form is on `frame` (review P1-1),
+ * browser-safely.
+ *
+ * This is the declaration the server's detection already locates its live
+ * region with — `OPENCODE_V2_LIVE_REGION.dialogTop` matches the `△ Permission
+ * required` and `┃  Questions` heading rows and nothing a picker draws — read
+ * over the same `contentLines` `normalizeFrame` builds (ANSI stripped, TUI
+ * frame compacted, trailing blank padding dropped). It is the answerable pair
+ * the server decides BEFORE a title row, so the phone asks it first.
+ *
+ * @param frame - The raw pane (`capture-pane -e`)
+ */
+function opencodeV2AnswerableScreenOnPane(frame: string | null | undefined): boolean {
+  const dialogTop = OPENCODE_V2_LIVE_REGION.dialogTop;
+  if (frame == null || dialogTop === undefined) return false;
+  const lines = normalizeTuiFrameForDetection(stripAnsi(frame)).split('\n');
+  let last = lines.length - 1;
+  while (last >= 0 && lines[last].trim() === '') last--;
+  const contentLines = lines.slice(0, last + 1);
+  return dialogTop.locate({ raw: frame, contentLines }) !== null;
 }
 
 export interface OpencodeModelKeysProps {
