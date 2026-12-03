@@ -1,0 +1,16 @@
+{
+  "version": "0.61.1",
+  "date": "2026-12-03",
+  "highlight": {
+    "ja": "Antigravity への 1 回の依頼が始められないとき、理由を 1 行で出すようにしました。",
+    "en": "When a one-off Antigravity request cannot start, the reason is now shown in one line."
+  },
+  "added": [],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "Antigravity への 1 回の依頼が始められないとき、内部のエラーの一覧ではなく理由を 1 行で出すようにしました。",
+      "en": "When a one-off Antigravity request cannot start, the CLI now prints the reason in one line instead of an internal error trace."
+    }
+  ]
+}
