@@ -41,6 +41,7 @@ import {
   renderTable,
   runCell,
   tableSleeper,
+  type CellRun,
   type OpRow,
   type TableScenario,
   type TableRow,
@@ -395,6 +396,19 @@ async function loadCopy(dir: string, source: string): Promise<typeof lockSync> {
   return (await import(/* @vite-ignore */ pathToFileURL(file).href)) as typeof lockSync;
 }
 const only = (fns: string[]) => Object.fromEntries(fns.map((f) => [f, TABLE_SCENARIOS[f]]));
+/**
+ * #4724: the table, its runs' roots removed as soon as it is made — inside the budget of the hook or `it` that made
+ * it. The rows are data (each run's answer and changes read when it ran); nothing after reads the disk. Left to the
+ * describe's afterAll, the roots of a whole table and of the self-tests' tables (thousands of directories) were removed
+ * in one 10 s hook, which took 20–26 s under a heavy run (Hook timed out in 10000ms).
+ */
+function tableOf(m: typeof lockSync, scenarios?: typeof TABLE_SCENARIOS): TableRow[] {
+  try {
+    return buildTable(m, scenarios);
+  } finally {
+    cleanAll();
+  }
+}
 /** A copy of the core with `from` (there once) replaced by `to`, loaded from a temporary directory. */
 async function brokenCopy(dir: string, edits: [string, string][]): Promise<typeof lockSync> {
   let core = read(CORE);
@@ -408,7 +422,7 @@ async function brokenCopy(dir: string, edits: [string, string][]): Promise<typeo
 describe('#4559 r7 §1 / r8 (2): the gate — the public functions × their points × each reach × resolved / absent / unknown', () => {
   let rows: TableRow[] = [];
   beforeAll(() => {
-    rows = buildTable(lockSync);
+    rows = tableOf(lockSync);
   }, 120000);
   afterAll(() => cleanAll());
 
@@ -484,7 +498,7 @@ describe('#4559 r7 §1 / r8 (2): the gate — the public functions × their poin
         ["    if (ctx.genUnknown) return deferredUnknown(ctx, ctx.genUnknown);\n", ''],
         ["  if (!ctx.genDir) return { state: 'unknown', unknown: ctx.genUnknown };\n", "  if (!ctx.genDir) return { state: 'none' };\n"],
       ]);
-      const breaks = gateBreaks(buildTable(m, only(['releaseAsHead'])));
+      const breaks = gateBreaks(tableOf(m, only(['releaseAsHead'])));
       for (const value of ['unknown', 'absent']) {
         expect(breaks.filter((b) => b.startsWith(`releaseAsHead live-handoff gen-realpath#1 ${value}: past the point: lock HC gone`)), value).toHaveLength(1);
       }
@@ -521,7 +535,7 @@ describe('#4559 r7 §1 / r8 (2): the gate — the public functions × their poin
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-gate-iii-'));
     try {
       const m = await brokenCopy(dir, [["      if (holder.state === 'unknown') return { state: 'unknown', unknown: { point: holder.point, path: genPath(g, listing.max), code: holder.code } };\n", '']]);
-      const breaks = gateBreaks(buildTable(m, only(['releaseAsHead'])));
+      const breaks = gateBreaks(tableOf(m, only(['releaseAsHead'])));
       expect(breaks.filter((b) => b.startsWith('releaseAsHead first-alive holder-pid#1 unknown: past the point: lock HB gone'))).toHaveLength(1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -533,7 +547,7 @@ describe('#4559 r7 §1 / r8 (2): the gate — the public functions × their poin
     try {
       // the observer asks the fault seam (the reach is counted) but drops its answer at the second reach of a point
       const m = await brokenCopy(dir, [['    const code = hooks.fault?.(point, String(target), count);\n', '    const asked = hooks.fault?.(point, String(target), count);\n    const code = count === 2 ? undefined : asked;\n']]);
-      const breaks = gateBreaks(buildTable(m, only(['releaseAsHead'])));
+      const breaks = gateBreaks(tableOf(m, only(['releaseAsHead'])));
       expect(breaks.filter((b) => b.startsWith('releaseAsHead dead-holding holder-read#2 unknown: advanced: released'))).toHaveLength(1);
       expect(breaks.filter((b) => b.startsWith('releaseAsHead dead-holding holder-read#1 unknown'))).toEqual([]);
     } finally {
@@ -562,7 +576,7 @@ describe('#4559 r8 (2): the gate counts — 711f50192\'s three ways to `released
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-gate-v-'));
       try {
         const m = await brokenCopy(dir, way.edits);
-        const breaks = gateBreaks(buildTable(m, only(['releaseAsHead'])));
+        const breaks = gateBreaks(tableOf(m, only(['releaseAsHead'])));
         expect(breaks.filter((b) => b === way.red)).toHaveLength(1);
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -573,7 +587,7 @@ describe('#4559 r8 (2): the gate counts — 711f50192\'s three ways to `released
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-gate-v-'));
     try {
       const m = await brokenCopy(dir, [NO_FINAL_CHECK, LINK_ENOENT_ENDED]);
-      expect(gateBreaks(buildTable(m, only(['releaseAsHead'])))).toContain('releaseAsHead dead-holding end-cleaned resolved: released without an end (lock T gone)');
+      expect(gateBreaks(tableOf(m, only(['releaseAsHead'])))).toContain('releaseAsHead dead-holding end-cleaned resolved: released without an end (lock T gone)');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -585,9 +599,9 @@ describe('#4559 r8 (4): the named answers and the readHolder rows can be red (b3
   it('self-test (vi): readHolder answering the generation\'s holder over fields it could not read is red; so is one that names nothing', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-gate-vi-'));
     try {
-      const advancing = gateBreaks(buildTable(await brokenCopy(dir, [['  if (fields.unknown) return { unknown: fields.unknown };\n', '']]), only(['readHolder'])));
+      const advancing = gateBreaks(tableOf(await brokenCopy(dir, [['  if (fields.unknown) return { unknown: fields.unknown };\n', '']]), only(['readHolder'])));
       for (const s of ['gen-and-lock', 'gen-and-lock genOnly']) expect(advancing, s).toContain(`readHolder ${s} gen-fields-read#1 unknown: advanced: holder D g=1`);
-      const silent = gateBreaks(buildTable(await brokenCopy(dir, [['  const named = (u) => warn(`machine-lock-unknown point=', '  const named = (u) => void u && warn(`machine-lock-unknown point=']]), only(['readHolder'])));
+      const silent = gateBreaks(tableOf(await brokenCopy(dir, [['  const named = (u) => warn(`machine-lock-unknown point=', '  const named = (u) => void u && warn(`machine-lock-unknown point=']]), only(['readHolder'])));
       for (const point of ['gen-realpath#1', 'gen-list#1', 'gen-end-read#1', 'holder-read#1', 'holder-read#2']) {
         expect(silent.filter((b) => b.startsWith(`readHolder gen-and-lock genOnly ${point} unknown: the answer holder null names nothing`)), point).toHaveLength(1);
       }
@@ -600,7 +614,7 @@ describe('#4559 r8 (4): the named answers and the readHolder rows can be red (b3
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-gate-vii-'));
     try {
       const m = await brokenCopy(dir, [["        if (group.state !== 'gone') return { result: 'deferred', line:", "        if (group.state === 'alive') return { result: 'deferred', line:"]]);
-      const breaks = gateBreaks(buildTable(m, only(['handle.release'])));
+      const breaks = gateBreaks(tableOf(m, only(['handle.release'])));
       expect(breaks.filter((b) => b.startsWith('handle.release handed-back group#1 unknown: advanced: released'))).toHaveLength(1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -613,6 +627,16 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
   let live = 0;
   let reused = 0;
   const sleepers: { kill: (s: NodeJS.Signals) => boolean }[] = [];
+  const all = (): [string, string, TableScenario][] => Object.entries(TABLE_SCENARIOS).flatMap(([fn, ss]) => Object.entries(ss).map(([name, s]) => [fn, name, s] as [string, string, TableScenario]));
+  /**
+   * #4724: every scenario's run with the dead records' pid exited (`exited`) and taken again by the live `reused`
+   * (`taken`), each run once, here: the comparison below and the seam's rows (read dead) and the control's seamed run
+   * read the same runs (the same scenario, live, plan and Life as each ran before). Run in the `it`s, two runs of
+   * every scenario sat on an `it` of 5 s (4.4 s under a heavy run) and the read-dead runs were made three times.
+   * The budget is the self-tests' (60 s): the runs took 0.4 s alone and 4.4 s under a heavy run.
+   */
+  const exited = new Map<string, CellRun>();
+  const taken = new Map<string, CellRun>();
   beforeAll(() => {
     const a = tableSleeper();
     sleepers.push(a.sleeper);
@@ -620,12 +644,24 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
     const b = spawn('sleep', ['300'], { detached: true, stdio: 'ignore' });
     sleepers.push(b);
     reused = b.pid as number;
-  });
+    try {
+      for (const [fn, name, s] of all()) {
+        exited.set(`${fn} ${name}`, runCell(lockSync, s, live, null, lifeOf(live, deadPid())));
+        taken.set(`${fn} ${name}`, runCell(lockSync, s, live, null, lifeOf(live, reused)));
+      }
+    } finally {
+      cleanAll();
+    }
+  }, 60000);
   afterAll(() => {
     for (const s of sleepers) s.kill('SIGKILL');
     cleanAll();
   });
-  const all = (): [string, string, TableScenario][] => Object.entries(TABLE_SCENARIOS).flatMap(([fn, ss]) => Object.entries(ss).map(([name, s]) => [fn, name, s] as [string, string, TableScenario]));
+  const runOf = (runs: Map<string, CellRun>, fn: string, name: string): CellRun => {
+    const run = runs.get(`${fn} ${name}`);
+    if (!run) throw new Error(`no run of ${fn} ${name}`);
+    return run;
+  };
   const facts = (r: { outcome: string; changes: string[] }): string => `${r.outcome}; ${r.changes.join(', ')}`;
   /** The scenarios whose dead records decide the answer: read dead, the function does what it exists for. */
   const DECIDED_BY_THE_DEAD: [string, string][] = [
@@ -643,11 +679,11 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
     expect(live).not.toBe(reused);
     expect(lockSync.pidAlive(reused), 'the reused pid is a live process').toBe(true);
     let compared = 0;
-    for (const [fn, name, s] of all()) {
-      const exited = runCell(lockSync, s, live, null, lifeOf(live, deadPid()));
-      const taken = runCell(lockSync, s, live, null, lifeOf(live, reused));
-      expect(facts(taken), `${fn} ${name}`).toBe(facts(exited));
-      expect([...taken.hits.entries()].sort(), `${fn} ${name}: the reaches`).toEqual([...exited.hits.entries()].sort());
+    for (const [fn, name] of all()) {
+      const was = runOf(exited, fn, name);
+      const now = runOf(taken, fn, name);
+      expect(facts(now), `${fn} ${name}`).toBe(facts(was));
+      expect([...now.hits.entries()].sort(), `${fn} ${name}: the reaches`).toEqual([...was.hits.entries()].sort());
       compared++;
     }
     expect(compared).toBe(all().length);
@@ -666,7 +702,7 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
     let decided = 0;
     for (const [fn, name] of DECIDED_BY_THE_DEAD) {
       const s = TABLE_SCENARIOS[fn][name];
-      const dead = runCell(lockSync, s, live, null, lifeOf(live, reused));
+      const dead = runOf(taken, fn, name);
       const alive = runCell(lockSync, s, live, null, lifeOf(live, reused, 'alive'));
       expect(dead.advanced, `${fn} ${name} read dead: ${dead.outcome}`).toBe(true);
       expect(alive.advanced, `${fn} ${name} read alive: ${alive.outcome}`).toBe(false);
@@ -687,7 +723,7 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
       },
     };
     const real = runCell(lockSync, unseamed, live, null, lifeOf(live, reused));
-    const seamed = runCell(lockSync, s, live, null, lifeOf(live, reused));
+    const seamed = runOf(taken, 'recoverIfDead', 'dead-group-holding');
     expect(seamed.outcome).toBe('removed');
     expect(real.outcome).not.toBe('removed');
     expect(real.hits.get('end-tmp') ?? 0, 'the real read does not reach end-tmp').toBe(0);
