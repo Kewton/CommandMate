@@ -94,6 +94,9 @@ import {
   isAgentSourceDegraded,
 } from '@/components/worktree/WorktreeDetailSubComponents';
 import { AGENT_SOURCE_POLL_INTERVAL_MS } from '@/config/agent-source-config';
+// Issue #4707-2 / #4703 (K13): which tools have a subscription source is one
+// table column; aliased so the local boolean below keeps its name.
+import { hasSubscriptionSource as toolHasSubscriptionSource } from '@/config/terminal-surface-spec';
 import { defaultAlias, nextInstanceId } from '@/components/worktree/AgentAddMenu';
 import { useAgentInstancesRoster, type RosterBuilder } from '@/hooks/useAgentInstancesRoster';
 import type { AgentEventSourceView, Worktree } from '@/types/models';
@@ -136,8 +139,9 @@ export interface AgentInstancesPaneProps {
    * a parent that already polls `sessionStatusByInstance` (the detail shells do,
    * for the header chip) can hand the same object down instead of paying for a
    * second request, and a test can drive the row without a network at all. When
-   * it is absent the pane reads for itself — **only if its roster contains an
-   * opencode instance**; see {@link useAgentSourceByInstance}.
+   * it is absent the pane reads for itself — **only if its roster contains a
+   * tool whose source is a subscription** (opencode / opencode-v2; see
+   * {@link useAgentSourceByInstance} and `hasSubscriptionSource`).
    */
   sourceByInstance?: Readonly<Partial<Record<string, AgentEventSourceView>>>;
   /**
@@ -201,9 +205,11 @@ export interface AgentInstancesPaneProps {
  * mobile through `NotesAndLogsPane` — neither of which threads the status map
  * down today. Reading it here keeps the wiring to one place instead of four, and
  * costs nothing on the rosters that cannot use it: **the effect returns before
- * touching the network unless an opencode instance is on the roster**, because
- * opencode is the only tool whose source can be degraded (every push source
- * answers "unknown" by construction — see `describeAgentEventSource`). A
+ * touching the network unless a subscription-source tool is on the roster**,
+ * because only a `pull` source can be degraded (every push source answers
+ * "unknown" by construction — see `describeAgentEventSource`). Issue #4707-2 /
+ * #4703 (K13): that tool set is the `hasSubscriptionSource` column of
+ * `terminal-surface-spec` (opencode, opencode-v2), not a named comparison. A
  * worktree of claude and codex panes issues zero requests, which is also what
  * keeps this Issue's "claude / codex は不変" criterion true of the request log
  * and not only of the pixels.
@@ -225,8 +231,10 @@ function useAgentSourceByInstance(
   // A primitive, not the array: `instances` is a fresh array on every render of
   // every parent, and depending on it directly would restart the interval each
   // time. What the effect actually depends on is whether there is anything to
-  // ask about.
-  const hasSubscriptionSource = instances.some((inst) => inst.cliTool === 'opencode');
+  // ask about. Issue #4707-2 / #4703 (K13): whether a tool HAS a subscription
+  // source is one table column, not a named comparison here — so opencode-v2,
+  // whose source is the same kind of pull stream, is read for too.
+  const hasSubscriptionSource = instances.some((inst) => toolHasSubscriptionSource(inst.cliTool));
 
   useEffect(() => {
     if (provided) return;
