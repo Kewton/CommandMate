@@ -229,7 +229,9 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
                           person is watching (not for unattended runs, Schedules, Auto-Yes
                           or relays). Before the first use, a person sets agy not to use
                           its Interactions for improvement. Check the current Antigravity
-                          terms and FAQ yourself before using it. Its --json is agy's answer,
+                          terms (https://antigravity.google/terms) and FAQ
+                          (https://antigravity.google/docs/faq) yourself before using it.
+                          Its --json is agy's answer,
                           {response, conversationId, exitCode} (exitCode is agy's own); no
                           reply / askId / attribution and no relay ledger. Its exit codes:
                           the block below, copied from the guide.
