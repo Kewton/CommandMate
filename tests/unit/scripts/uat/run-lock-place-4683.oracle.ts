@@ -88,6 +88,7 @@ export const preLine = (server: string): string =>
   unknownLine(`its state has no lock_dir (written before #4683) and its server pid ${server} is alive`);
 export const refusedLine = (pid: string): string =>
   `another run holds <LOCK_A> (pid ${pid}, label ${RECORD_LABEL}, since ${RECORD_SINCE}, run dir <RUN_A>)`;
+export const NOT_MADE_LINE = '<SOCK_A> was not made by this script: left alone';
 export const DOWN_REFUSED_LINE = 'up (pid <ASHELL>) is still running and holds the lock: wait for it to finish, or stop it, then run down again';
 
 function stopped(server: 'gone' | 'none', lock: LockSymbol): Omit<LeftoverObservation, 'b' | 'rc'> {
@@ -346,10 +347,11 @@ export function expectedCross(input: Readonly<Record<string, unknown>>): Leftove
   if (seen === 'T0' && holderAlive) {
     return { b: 'down', said: [DOWN_REFUSED_LINE], status: 'stop-refused-lock', sockDir: untouchedSock, server: serverNow, rc: 1, lockBefore: owner, lockAfter: owner };
   }
-  // Stopped (a live server is stopped, verified) and released as the head at the place read.
+  // Stopped (a live server is stopped, verified) and released as the head at the place read. A socket dir made
+  // but without run-dir yet is not this script's to remove_socket_dir (as before #4683).
   return {
     b: 'down',
-    said: [],
+    said: sockMade && !runDirFile ? [NOT_MADE_LINE] : [],
     status: 'stopped',
     sockDir: runDirFile ? 'removed' : untouchedSock,
     server: recorded ? 'gone' : 'none',
