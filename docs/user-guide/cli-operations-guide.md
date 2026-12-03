@@ -324,7 +324,10 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 
 **CLI の利用上の注意（#4438）**: `instances <worktree-id> add --agent antigravity` と、antigravity の instance への `send`・`ask`・`respond` は、利用上の注意と規約・FAQ のリンクを **stderr だけ**に出します（stdout と `--json` には混ぜません。拒否のときは拒否の理由の行などの後）。出すのは CLI の環境（記録 `antigravity-notice.json` の置き場所。グローバル install なら `~/.commandmate`、ローカル実行（リポジトリの checkout から）なら CLI のパッケージの根で、作業中のディレクトリ（cwd）を基準には決めません）ごとに初めての 1 回で、規約の確認日が変わると再び出ます。記録を読めないとき・書けないときは出して続け、結果と exit は変わりません。
 
-この柵は、Google Antigravity の追加利用規約 6 条と FAQ にうっかり触れないためのものです。送り手の種類は CLI が自分の環境から申告するもので、サーバーは確かめられません。API を直接呼ぶ・環境を変える・古い CLI を使うと、柵を通れてしまいます。**規約を守っていることの保証ではありません。** API キーや企業向けで使う場合は、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定してサーバーを再起動すると解けます（CommandMate は資格情報を読まず、申告のまま扱います。CLI を打つ側の環境に設定しても効きません）。規約: https://antigravity.google/terms ／ FAQ: https://antigravity.google/docs/faq （2026-11-16 時点。法的な助言ではありません）
+この柵は、Google Antigravity の追加利用規約 6 条と FAQ にうっかり触れないためのものです。送り手の種類は CLI が自分の環境から申告するもので、サーバーは確かめられません。API を直接呼ぶ・環境を変える・古い CLI を使うと、柵を通れてしまいます。**規約を守っていることの保証ではありません。** API キーや企業向けで使う場合は、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定してサーバーを再起動すると解けます（CommandMate は資格情報を読まず、申告のまま扱います。CLI を打つ側の環境に設定しても効きません）。規約: https://antigravity.google/terms ／ FAQ: https://antigravity.google/docs/faq （2026-11-16 時点の規約による注意。法的な助言ではありません）
+
+- **申告で変わる製品の柵**: 上の柵（antigravity の instance への `send`・`ask`・`respond` と relay の拒否）と、Schedule・日次サマリー・Auto-Yes の拒否（#4436）は、`CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を申告すると解けます。`ask --headless` は申告に関係なく、端末と AI のセッションから許し、Schedule と起点の分からない呼び出しは断ります
+- **申告で変わらない運用の決まり**: CommandMate が AI に許すのは `ask --headless` だけで、申告があっても tmux の対話を AI から打つ道は使いません。最初は、人が見ている間の `ask --headless` だけ（無人の実行・Schedule・Auto-Yes・relay には使わない）。使い始める前に、人が agy の設定で Interactions を改善に使わせない。使う前に今の規約と FAQ を自分で確かめてください。
 
 CLI は送り手の種類を次の順に読み、最初に当たったものを本文の `origin` に付けます（記録用の `originEvidence` も。判定はサーバーの表）。上書きの旗はありません（AI が使えば柵が無くなるため）。
 
@@ -1299,7 +1302,7 @@ ID を付けた依頼は必ず複数行になるため、`claude` のペイン�
 
 `ask --async` / `send --reply-to` が作った**待ち（relay）**を表示・取り下げ・保留の解決をします。
 
-> **Antigravity（agy）の注意（#4438）**: 個人向けプランのサインインの agy へ、ほかの AI エージェントから relay（`ask`・`send --reply-to`）で依頼を送らないでください。[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq)が、第三者のソフトウェアやエージェントを通して使うことを制限しています。API キーか Gemini Enterprise で使うときは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して申告します（未設定は個人向けプランとして扱います）。サーバーは起動時に読むので、変えたらサーバーを再起動します（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効きません。申告は利用者の自己申告で、CommandMate は資格情報を読んで確かめません。
+> **Antigravity（agy）の注意（#4438）**: 個人向けプランのサインインの agy へ、ほかの AI エージェントから relay（`ask`・`send --reply-to`）で依頼を送らないでください（AI から頼むなら [`ask --headless`](#headless-の-ask--headlessissue-4698)）。[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq)が、第三者のソフトウェアやエージェントを通して使うことを制限しています（2026-11-16 時点の規約による注意）。API キーか Gemini Enterprise で使うときは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して申告します（未設定は個人向けプランとして扱います）。サーバーは起動時に読むので、変えたらサーバーを再起動します（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効きません。申告は利用者の自己申告で、CommandMate は資格情報を読んで確かめません。
 
 > **#4437 から**: 申告の無いサーバーでは、antigravity を端点にする relay は作れません（exit 33、stderr の 1 行目は `Error [RELAY_TOOL_POLICY_DENIED]: …`。何も送っていません）。[Antigravity への送信の柵](#antigravity-への送信の柵issue-4437)を参照。
 
@@ -1486,6 +1489,8 @@ TUI にはハイライトされた選択肢がありますが、それがどれ�
 `--expect-screen <kind> --observation <token>` を付けると、サーバが**送る直前に取り直した画面**が
 `<kind>` のままで、[`commandmate prompt`](#commandmate-prompt) が出した観測トークンがまだ通るときだけ答えます。
 合わなければ**何も送らず** exit 40 です。
+
+人の手順。AI は agy の画面に respond しない（docs/orchestrate/antigravity.md）。
 
 ```bash
 commandmate prompt <worktree-id> --instance antigravity --json        # kind・選択肢・token・approvalTarget を読む
@@ -2146,7 +2151,7 @@ Auto-Yes を ON にする前から開いていた汎用の `(y/n)` を含む。�
 （実質 Yes/No＋allow-all の 3 択）なので、safe のままだと編集のたびにワーカーが停止します。
 無人で走らせる契約は `allow-listed` に広げ、危険操作は `denyPatterns` でエスカレートさせてください。
 
-> **Antigravity（agy）の注意（#4438）**: 無人の実行（契約のワーカー・Schedule・日次サマリー）に、個人向けプランのサインインの agy を使わないでください。[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq)が、第三者のアプリケーションから agy を動かすことを制限しています。#4436 が入った版では、申告が無いと antigravity の Schedule・日次サマリーは実行されません。API キーか Gemini Enterprise で使うときは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して申告します（未設定は個人向けプランとして扱います）。サーバーは起動時に読むので、変えたらサーバーを再起動します（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効きません。申告は利用者の自己申告で、CommandMate は資格情報を読んで確かめません。
+> **Antigravity（agy）の注意（#4438）**: 無人の実行（契約のワーカー・Schedule・日次サマリー）に、個人向けプランのサインインの agy を使わないでください（AI から頼めるのは [`ask --headless`](#headless-の-ask--headlessissue-4698) だけ。使ってよい条件は[送信の柵の運用の決まり](#antigravity-への送信の柵issue-4437)。Schedule からは断られます）。[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq)が、第三者のアプリケーションから agy を動かすことを制限しています（2026-11-16 時点の規約による注意）。#4436 が入った版では、申告が無いと antigravity の Schedule・日次サマリーは実行されません。API キーか Gemini Enterprise で使うときは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して申告します（未設定は個人向けプランとして扱います）。サーバーは起動時に読むので、変えたらサーバーを再起動します（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効きません。申告は利用者の自己申告で、CommandMate は資格情報を読んで確かめません。
 
 ```yaml
 autoYes:
@@ -3199,7 +3204,7 @@ tmux attach -t '=mcbd-claude-<worktree-id>:'
 
 Auto-Yes（確認プロンプト自動応答）を個別に制御します。
 
-> **Antigravity（agy）の注意（#4438）**: 個人向けプランのサインインの agy に Auto-Yes を使わないでください（人を外すと無人の実行になり、[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq)の制限に当たります）。#4436 が入った版では、申告が無いと antigravity の instance への有効化は断られます。API キーか Gemini Enterprise で使うときは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して申告します（未設定は個人向けプランとして扱います）。サーバーは起動時に読むので、変えたらサーバーを再起動します（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効きません。申告は利用者の自己申告で、CommandMate は資格情報を読んで確かめません。
+> **Antigravity（agy）の注意（#4438）**: 個人向けプランのサインインの agy に Auto-Yes を使わないでください（AI から頼むなら [`ask --headless`](#headless-の-ask--headlessissue-4698)）（人を外すと無人の実行になり、[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq)の制限に当たります。2026-11-16 時点の規約による注意）。#4436 が入った版では、申告が無いと antigravity の instance への有効化は断られます。API キーか Gemini Enterprise で使うときは、サーバーの環境変数 `CM_ANTIGRAVITY_USAGE` に `api-key` か `enterprise` を設定して申告します（未設定は個人向けプランとして扱います）。サーバーは起動時に読むので、変えたらサーバーを再起動します（`commandmate stop` のあと `commandmate start --daemon`）。`commandmate` の CLI を打つ側の環境に設定しても効きません。申告は利用者の自己申告で、CommandMate は資格情報を読んで確かめません。
 
 ### 使用方法
 

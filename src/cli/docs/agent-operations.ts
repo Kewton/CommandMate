@@ -211,15 +211,42 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   send + wait + read the reply, in one command. Name the target with --instance
   alone (--agent is for an instance the roster does not know).
     --timeout <seconds>   Maximum wait for the reply (default 1800)
-    --json                worktreeId, instanceId, cliToolId, source (history|none),
-                          reply (null when not collected), askId, attribution
-                          {state, reason, notified}, overlapped (only when true)
+    --json                An ask typed into tmux (not --headless): worktreeId,
+                          instanceId, cliToolId, source (history|none), reply (null when
+                          not collected), askId, attribution {state, reason, notified},
+                          overlapped (only when true). --headless prints another shape
     --async               Do not wait: register a relay, print its id, exit 0. The reply
                           is typed into --reply-to's composer when the turn ends.
     --reply-to <target>   <worktree-id>[@<instance-id|alias>], or 'self' (default)
     --allow-relay-chain   Permit a relay opened while answering a relayed message
+    --headless            agy (an antigravity instance) only, Issue #4698: nothing is
+                          typed into tmux; the CLI runs the official 'agy -p' once in
+                          the worktree's directory. The one way an AI agent may ask agy
+                          (one task per request; never a relay or a per-turn loop). One
+                          at a time; refused from a Schedule run or an unknown origin.
+                          Not with --agent / --async / --reply-to
+                          / --allow-relay-chain. At first, only 'ask --headless' while a
+                          person is watching (not for unattended runs, Schedules, Auto-Yes
+                          or relays). Before the first use, a person sets agy not to use
+                          its Interactions for improvement. Check the current Antigravity
+                          terms (https://antigravity.google/terms) and FAQ
+                          (https://antigravity.google/docs/faq) yourself before using it.
+                          Its --json is agy's answer,
+                          {response, conversationId, exitCode} (exitCode is agy's own); no
+                          reply / askId / attribution and no relay ledger. Its exit codes:
+                          the block below, copied from the guide.
+                          Guide: "Headless ask" in docs/en/user-guide/cli-operations-guide.md
+  Headless exit codes (some differ from the tmux \`ask\` table below):
+  - **0**: agy answered; stdout is the \`response\`
+  - **1**: agy exited non-zero (\`--json\`'s \`exitCode\` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, or agy's group could not be stopped (stderr says which). → Read stderr
+  - **2**: Bad arguments, or the target is not an agy instance; nothing was started. → Fix the arguments or \`--instance\`
+  - **33**: The origin is a Schedule run or unknown. **Not about the declaration** (\`CM_ANTIGRAVITY_USAGE\` does not lift it); nothing was started. → Ask from a terminal or an AI session
+  - **35**: Another \`ask --headless\` holds the lock; nothing was started. → Ask again once it has ended
+  - **124**: \`--timeout\` ran out. When stderr says "ran out before agy was started", agy was **not started** (the reads used it up); "did not finish within" means agy's group was stopped; "--timeout reached before the server answered" means it ran out while reading the target or the list, and agy was **not started**. → Ask again with a fitting \`--timeout\` (\`capture\` shows nothing of it)
+  - **129 / 130 / 143**: The CLI got SIGHUP / SIGINT / SIGTERM and stopped agy's group
   There is no --auto-yes on purpose. Wait ('ask') when the reply is your next step;
-  'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes are
+  'ask --async' (or 'send --reply-to') when you can end your turn. Exit codes of an
+  ask typed into tmux (--headless has its own, the block above) are
   wait's (0 / 10 / 21 / 124) plus:
     11  UPSTREAM_FAULT  the turn never ran (ask always uses failOnUpstreamFault);
                         id=context-limit: 'instances <id> kill <instance>' and ask again;
@@ -228,14 +255,15 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
     33  TOOL POLICY DENIED  the send or the --async relay to antigravity was refused by
                         the tool policy (no usage declaration); nothing was typed.
                         stderr line 1 'Error [TOOL_POLICY_DENIED]: ...'; --json has
-                        "sent": false and "refusal". Do not ask again: tell a person
+                        "sent": false and "refusal". Do not ask again: tell a person.
     34  SEND TARGET CHANGED  the target changed (or could not be confirmed) mid-send and
                         the message was not delivered (409 SEND_TARGET_CHANGED with
                         sendOutcome=not_sent only). Read the roster again, then ask again.
                         sendOutcome=unknown is 99: check the pane before asking again
     2   a relay refusal (reason on stderr), a bad argument, or the target is on a prompt
-  The reply is read by the ask's own id (Issue #4344): printed only when the
-  server ties it to this ask (attribution.state "matched"; claude and codex).
+  The reply of an ask typed into tmux (not --headless) is read by the ask's own id
+  (Issue #4344): printed only when the server ties it to this ask
+  (attribution.state "matched"; claude and codex).
   Otherwise exit 0, empty stdout, reply null and one 'reply not collected' line
   on stderr (unavailable: tool_unsupported / server_unsupported / slash_command;
   ambiguous; unmatched). The pane is never read for a reply.
@@ -481,6 +509,8 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
          (read from the 500's reason on a server declaring prompt-answer-reason; older: the error text)
 
   Strict mode (Issue #3756) -- answer only the screen you observed:
+    (A person's step: an AI agent does not respond to agy's screen;
+    docs/orchestrate/antigravity.md.)
     commandmate prompt <id> --instance antigravity --json      # kind, token, approvalTarget
     commandmate respond <id> "Yes" --instance antigravity \\
       --expect-screen antigravity-trust --observation <token> \\
@@ -770,10 +800,12 @@ These commands enable coding agents (Claude Code, Codex, etc.) to orchestrate ot
   32  ROLE NOT_SENT    - The role condition does not hold or its start was refused; nothing typed (send, ask)
   33  TOOL POLICY DENIED - Refused by the tool policy (antigravity without a usage declaration, Issue #4437);
                          nothing typed, no relay opened (send, ask, respond, --reply-to / --async).
-                         Sending again gives the same answer: do not resend, ask a person
+                         Sending again gives the same answer: do not resend, ask a person.
+                         ask --headless: see Headless exit codes above
   34  SEND TARGET CHANGED - The target changed (or could not be confirmed) mid-send and the message was not
                          delivered (send, ask: 409 SEND_TARGET_CHANGED with sendOutcome=not_sent only).
                          Read the roster again, then send again. sendOutcome=unknown is 99: check the pane first
+  35  HEADLESS BUSY    - ask --headless: see Headless exit codes above (Issue #4698)
   99  UNEXPECTED_ERROR - Unexpected error / resource not found / no verdict
   124 TIMEOUT          - Wait or verification timeout exceeded
 
