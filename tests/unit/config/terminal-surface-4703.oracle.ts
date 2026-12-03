@@ -191,3 +191,118 @@ export const V2_SHIPPED_COMPACTION = {
   preservePaintedPanelRows: false,
   mobileWrapMode: 'viewport',
 } as const;
+
+/**
+ * The screens the phone's model button can be pressed on (#4707-1), each named
+ * by the fixture that shows it: the launch/home screen, a picker, the palette,
+ * the approval strip and the question form.
+ */
+export type ModelButtonScreen = 'home' | 'picker' | 'palette' | 'approval' | 'question';
+
+export const MODEL_BUTTON_SCREENS: readonly ModelButtonScreen[] = [
+  'home',
+  'picker',
+  'palette',
+  'approval',
+  'question',
+];
+
+/** The one phone-model-button decision per (tool, screen), with its source. */
+export interface ModelButtonExpectation {
+  /** Keys sent in ONE `/special-keys` request; empty means `/model` is sent. */
+  keys: readonly string[];
+  /** True when the button sends `/model` instead of a chord. */
+  sendsModelCommand: boolean;
+  source: string;
+}
+
+const V2_FIXTURES = 'opencode-v2-model-keys-2983/opencode-v2-live-2945 (#2983, 2.0.18)';
+const V1_CHORD = ['C-x', 'm'] as const;
+const V2_ESCAPE_MODEL = ['Escape', 'C-x', 'm'] as const;
+
+/**
+ * The expected phone-model-button answer of every tool on every screen
+ * (#4707-1, K13 §3-1 #4).
+ *
+ * - opencode (V1): the measured chord `ctrl+x m`, whatever the screen — the
+ *   behaviour #2357 shipped, unchanged.
+ * - opencode-v2: `Escape` first while a picker / the palette is up (its keys do
+ *   not reach through a dialog, #2983), the same chord WITHOUT the `Escape` on
+ *   the home screen and on the approval strip / question form, where an
+ *   `Escape` is an answer. `/model` is never sent for v2.
+ * - every other tool: `/model`, no chord.
+ */
+export const MODEL_BUTTON_ORACLE: Readonly<Record<OracleTool, Record<ModelButtonScreen, ModelButtonExpectation>>> = {
+  claude: modelCommandTool('claude'),
+  codex: modelCommandTool('codex'),
+  gemini: modelCommandTool('gemini'),
+  'vibe-local': modelCommandTool('vibe-local'),
+  opencode: {
+    home: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
+    picker: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
+    palette: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
+    approval: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
+    question: { keys: V1_CHORD, sendsModelCommand: false, source: `#2357: v1's chord, unchanged; ${V2_FIXTURES}` },
+  },
+  copilot: modelCommandTool('copilot'),
+  antigravity: modelCommandTool('antigravity'),
+  'command-code': modelCommandTool('command-code'),
+  'opencode-v2': {
+    home: {
+      keys: V1_CHORD,
+      sendsModelCommand: false,
+      source: 'home.txt: no dialog, so no Escape; the models chord opens Select model (#2983)',
+    },
+    picker: {
+      keys: V2_ESCAPE_MODEL,
+      sendsModelCommand: false,
+      source: 'select-model-ctrl-x-m.txt: ctrl+x m inside a picker types m, so Escape is sent first (#2983)',
+    },
+    palette: {
+      keys: V2_ESCAPE_MODEL,
+      sendsModelCommand: false,
+      source: 'commands-ctrl-p.txt: ctrl+x m inside Commands types m into the filter, so Escape first (#2983)',
+    },
+    approval: {
+      keys: V1_CHORD,
+      sendsModelCommand: false,
+      source: 'permission-required.txt: Escape would be an answer on the approval strip (#2945), so none',
+    },
+    question: {
+      keys: V1_CHORD,
+      sendsModelCommand: false,
+      source: 'question.txt: esc dismiss is an answer on the question form (#2945), so no Escape',
+    },
+  },
+};
+
+/**
+ * The oracle the phone-model-button table reads (#4707-1): its expected
+ * `{ keys, sendsModelCommand }` for one (tool, screen) cell.
+ *
+ * @param row - A row carrying `tool` and `screen`
+ * @returns That cell's expected value
+ */
+export function modelButtonOracle(
+  row: { tool: OracleTool; screen: ModelButtonScreen } | Record<string, unknown>,
+): unknown {
+  const tool = (row as { tool: OracleTool }).tool;
+  const screen = (row as { screen: ModelButtonScreen }).screen;
+  const cell = MODEL_BUTTON_ORACLE[tool][screen];
+  return { keys: cell.keys, sendsModelCommand: cell.sendsModelCommand };
+}
+
+function modelCommandTool(tool: OracleTool): Record<ModelButtonScreen, ModelButtonExpectation> {
+  const expected = (screen: ModelButtonScreen): ModelButtonExpectation => ({
+    keys: [],
+    sendsModelCommand: true,
+    source: `${tool}'s composer takes /model; ${V2_FIXTURES} have no chord for it, screen ${screen}`,
+  });
+  return {
+    home: expected('home'),
+    picker: expected('picker'),
+    palette: expected('palette'),
+    approval: expected('approval'),
+    question: expected('question'),
+  };
+}
