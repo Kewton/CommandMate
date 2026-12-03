@@ -401,6 +401,7 @@ const only = (fns: string[]) => Object.fromEntries(fns.map((f) => [f, TABLE_SCEN
  * it. The rows are data (each run's answer and changes read when it ran); nothing after reads the disk. Left to the
  * describe's afterAll, the roots of a whole table and of the self-tests' tables (thousands of directories) were removed
  * in one 10 s hook, which took 20–26 s under a heavy run (Hook timed out in 10000ms).
+ * cleanAll removes every root and child of the harness: make none of the harness's children or roots before tableOf.
  */
 function tableOf(m: typeof lockSync, scenarios?: typeof TABLE_SCENARIOS): TableRow[] {
   try {
@@ -631,9 +632,9 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
   /**
    * #4724: every scenario's run with the dead records' pid exited (`exited`) and taken again by the live `reused`
    * (`taken`), each run once, here: the comparison below and the seam's rows (read dead) and the control's seamed run
-   * read the same runs (the same scenario, live, plan and Life as each ran before). Run in the `it`s, two runs of
-   * every scenario sat on an `it` of 5 s (4.4 s under a heavy run) and the read-dead runs were made three times.
-   * The budget is the self-tests' (60 s): the runs took 0.4 s alone and 4.4 s under a heavy run.
+   * read the same runs (the same scenario, live, plan and Life as each ran before). Run in the `it`s before, two runs
+   * of every scenario sat on an `it` of 5 s (that earlier `it` took 4.4 s under a heavy run) and the read-dead runs were
+   * made three times. This beforeAll took 0.5 s alone and 5.1 s under a heavy run; its budget is that 5.1 s × about 4.
    */
   const exited = new Map<string, CellRun>();
   const taken = new Map<string, CellRun>();
@@ -652,7 +653,7 @@ describe('#4559 r9: the gate\'s holders live and die by the test\'s seam (hooks.
     } finally {
       cleanAll();
     }
-  }, 60000);
+  }, 20000);
   afterAll(() => {
     for (const s of sleepers) s.kill('SIGKILL');
     cleanAll();
