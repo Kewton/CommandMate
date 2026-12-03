@@ -359,7 +359,7 @@ defineTableTest<PlaceObservation>({
     },
     configured: { values: ['unset', '/x/configured.lock'], neutral: 'unset' },
   },
-  oracle: (row) => expectedPlace(asRow<PlaceRow>(row)),
+  oracle: expectedPlace,
   run: (row) => {
     const r = asRow<PlaceRow>(row);
     const env: Record<string, string> = {};
@@ -387,7 +387,7 @@ defineTableTest<LeftoverObservation>({
     holder: { values: ['alive', 'dead'], neutral: 'alive' },
     token: { values: ['recorded', 'other'], neutral: 'recorded' },
   },
-  oracle: (row) => expectedCleanup(asRow<CleanupRow>(row)),
+  oracle: expectedCleanup,
   run: async (row) => {
     const r = asRow<CleanupRow>(row);
     const root = sandbox();
@@ -424,7 +424,7 @@ defineTableTest<LeftoverObservation>({
     },
     lock: { values: ['held-recorded', 'unreadable'], neutral: 'held-recorded' },
   },
-  oracle: (row) => expectedForm(asRow<FormRow>(row)),
+  oracle: expectedForm,
   run: async (row) => {
     const r = asRow<FormRow>(row);
     const root = sandbox();
@@ -450,7 +450,7 @@ defineTableTest<LeftoverObservation>({
     step: { values: [...CROSS_STEPS], neutral: 'state:status=up' },
     a: { values: ['alive', 'dead'], neutral: 'alive' },
   },
-  oracle: (row) => expectedCross(asRow<CrossRow>(row)),
+  oracle: expectedCross,
   run: async (row) => {
     const r = asRow<CrossRow>(row);
     const root = sandbox();
@@ -478,7 +478,7 @@ defineTableTest<MigrationObservation>({
     side: { values: ['bash', 'ts'], neutral: 'bash' },
     old: { values: ['none', 'alive', 'dead', 'unreadable'], neutral: 'none' },
   },
-  oracle: (row) => expectedMigration(asRow<MigrationRow>(row)),
+  oracle: expectedMigration,
   run: (row) => {
     const r = asRow<MigrationRow>(row);
     const root = sandbox();

@@ -2,6 +2,9 @@
  * Issue #4683 — the expected answers of run-lock-place-4683.test.ts, read from
  * the invariants alone (brief §1 I1〜I5, k7 §9-4). Nothing here imports src/.
  *
+ * Each expected* takes a table row as the table hands it (a record of the axes) and reads it as its
+ * row type, so a caller passes the function itself as `oracle` (the table guard's G4).
+ *
  * Placeholders in the strings (the test puts them in for the real values):
  *   <LOCK_A>  the lock the leftover's run took (and recorded as lock_dir)
  *   <SOCK_A>  the leftover's socket directory      <RUN_A>  its run dir
@@ -36,7 +39,8 @@ export interface PlaceObservation {
   tsOld: string;
 }
 
-export function expectedPlace(row: PlaceRow): PlaceObservation {
+export function expectedPlace(input: Readonly<Record<string, unknown>>): PlaceObservation {
+  const row = input as unknown as PlaceRow;
   const configured = row.configured === 'unset' ? null : row.configured;
   const place = configured ?? DEFAULT_PLACE;
   let old = '';
@@ -94,7 +98,8 @@ function stopped(server: 'gone' | 'none' = 'gone'): Omit<LeftoverObservation, 'b
   return { said: [LEFTOVER_LINE], status: 'cleaned', sockDir: 'removed', server };
 }
 
-export function expectedCleanup(row: CleanupRow): LeftoverObservation {
+export function expectedCleanup(input: Readonly<Record<string, unknown>>): LeftoverObservation {
+  const row = input as unknown as CleanupRow;
   const onePlace = row.place !== 'split';
   if (row.holder === 'alive') {
     // One place: whoever holds it alive keeps B out before anything is cleaned.
@@ -123,7 +128,8 @@ export interface FormRow {
   lock: LockSeen;
 }
 
-export function expectedForm(row: FormRow): LeftoverObservation {
+export function expectedForm(input: Readonly<Record<string, unknown>>): LeftoverObservation {
+  const row = input as unknown as FormRow;
   if (row.form === 'old') return { b: 'acquired', ...stopped(), rc: 0 };
   if (row.lock === 'held-recorded') {
     return { b: 'acquired', said: [keptLine('<OWNER>')], status: 'up', sockDir: 'kept', server: 'alive', rc: 0 };
@@ -171,7 +177,8 @@ export interface CrossRow {
 const at = (step: CrossStep): number => CROSS_STEPS.indexOf(step);
 export const writtenThrough = (step: CrossStep, write: CrossStep): boolean => at(step) >= at(write);
 
-export function expectedCross(row: CrossRow): LeftoverObservation {
+export function expectedCross(input: Readonly<Record<string, unknown>>): LeftoverObservation {
+  const row = input as unknown as CrossRow;
   const down = (DOWN_STEPS as readonly string[]).includes(row.step);
   const has = (write: CrossStep) => writtenThrough(row.step, write);
   const status = has('state:status=up') ? 'up' : has('state:status=starting') ? 'starting' : '';
@@ -205,7 +212,8 @@ export interface MigrationObservation {
   oldDir: 'untouched' | 'absent';
 }
 
-export function expectedMigration(row: MigrationRow): MigrationObservation {
+export function expectedMigration(input: Readonly<Record<string, unknown>>): MigrationObservation {
+  const row = input as unknown as MigrationRow;
   const oldDir = row.old === 'none' ? 'absent' : 'untouched';
   if (row.old === 'none' || row.old === 'dead') return { refused: false, said: '', oldDir };
   if (row.side === 'bash') {
