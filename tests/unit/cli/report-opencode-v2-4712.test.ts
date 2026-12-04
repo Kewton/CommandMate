@@ -69,25 +69,32 @@ describe('report generate --tool opencode-v2 (Issue #4712)', () => {
       { from: 'user' },
     );
 
-    expect(mockConsoleError).not.toHaveBeenCalledWith(
-      expect.stringContaining('Invalid tool'),
-    );
-    expect(mockExit).not.toHaveBeenCalled();
+    // The whole array of stderr calls: success prints nothing to stderr, so any
+    // further element (a warning, a refusal, the catch's own line) fails here.
+    expect(mockConsoleError.mock.calls).toEqual([]);
+    expect(mockExit.mock.calls).toEqual([]);
 
-    const calls = (global.fetch as ReturnType<typeof vi.fn>).mock.calls;
-    expect(calls).toHaveLength(1);
-    const [url, init] = calls[0] as [string, RequestInit];
-    expect(new URL(String(url)).pathname).toBe('/api/daily-summary');
-    expect(init.method).toBe('POST');
-    expect(JSON.parse(String(init.body))).toEqual({ date: '2026-08-25', tool: 'opencode-v2' });
+    // The whole array of requests, reduced to the observable parts: the
+    // pathname and the parsed body. `headers` (the auth header) and the origin
+    // are excluded on purpose — the first is transport, the second depends on
+    // the resolved base URL.
+    const calls = (
+      (global.fetch as ReturnType<typeof vi.fn>).mock.calls as [string, RequestInit][]
+    ).map(([url, init]) => [
+      new URL(String(url)).pathname,
+      { method: init.method, body: JSON.parse(String(init.body)) },
+    ]);
+    expect(calls).toEqual([
+      ['/api/daily-summary', { method: 'POST', body: { date: '2026-08-25', tool: 'opencode-v2' } }],
+    ]);
   });
 
   it('A3: an unknown tool is refused with CONFIG_ERROR and sends nothing', async () => {
     const { createReportCommand } = await import('@/cli/commands/report');
     // The real `process.exit` ends the command; the throwing mock models "does
     // not return". The command's own catch then calls exit again with 99, which
-    // a real process never reaches — so the meaningful observable is the *first*
-    // exit code (the refusal) and that no request left.
+    // a real process never reaches — so both calls are compared as a whole and
+    // the second one is named here as a mock-only artifact.
     await expect(
       createReportCommand().parseAsync(
         ['generate', '--date', '2026-08-25', '--tool', 'opencode-v3'],
@@ -95,12 +102,16 @@ describe('report generate --tool opencode-v2 (Issue #4712)', () => {
       ),
     ).rejects.toBeInstanceOf(ExitHalt);
 
-    expect(mockExit.mock.calls[0][0]).toBe(ExitCode.CONFIG_ERROR);
-    expect(mockExit).toHaveBeenCalledWith(ExitCode.CONFIG_ERROR);
-    expect(mockConsoleError).toHaveBeenCalledWith(
-      expect.stringContaining('Invalid tool'),
-    );
+    expect(mockExit.mock.calls).toEqual([[ExitCode.CONFIG_ERROR], [ExitCode.UNEXPECTED_ERROR]]);
+    // The first line is the refusal, in full; the second is the catch reporting
+    // the mocked exit that threw (a real process would already have ended).
+    expect(mockConsoleError.mock.calls).toEqual([
+      [
+        'Error: Invalid tool. Must be one of: claude, codex, copilot, antigravity, opencode, opencode-v2',
+      ],
+      ['Error: process.exit(2)'],
+    ]);
     // A refused tool must not reach the API.
-    expect((global.fetch as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(0);
+    expect((global.fetch as ReturnType<typeof vi.fn>).mock.calls).toEqual([]);
   });
 });

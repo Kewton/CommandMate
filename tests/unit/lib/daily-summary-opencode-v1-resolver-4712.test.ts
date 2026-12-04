@@ -61,7 +61,6 @@ vi.mock('@/lib/session/claude-executor', async (importOriginal) => {
 
 import {
   AGENT_COST_SECTION_HEADING,
-  OPENCODE_EXPORT_SECTION_HEADING,
   OPENCODE_EXPORT_TOTAL_BUDGET_MS,
   buildOpencodeExportSection,
   collectOpencodeExportEntries,
@@ -120,6 +119,17 @@ function noV1Warns(): number {
 function noV1WarnArgs(): unknown {
   const calls = noV1WarnCalls();
   return calls.length === 1 ? calls[0][1] : undefined;
+}
+
+/**
+ * The lines that open a Markdown section.
+ *
+ * Compared as the whole array so a section that should be absent cannot hide in
+ * the tail of a long body, and a section that should be present cannot be
+ * replaced by prose that merely mentions it.
+ */
+function headingLines(content: string): string[] {
+  return content.split('\n').filter((line) => line.startsWith('## '));
 }
 
 let db: Database.Database;
@@ -207,6 +217,9 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
 
   it('A7: sets the deadline before the resolver, so the probe time is charged to the budget', async () => {
     for (const id of ['ses_budget_a', 'ses_budget_b', 'ses_budget_c']) ledgerRow(id, 'opencode');
+    // A same-day V2 row: the export target is V1-only, so it must not add a
+    // spawn or change the skipped count.
+    ledgerRow('ses_v2_mixed', 'opencode-v2');
     let clock = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => clock);
     // The probe consumes the whole budget. If the deadline were set *after*
@@ -308,9 +321,14 @@ describe('generation survives a missing or failing resolver (Issue #4712)', () =
     const report = await generateDailySummary(db, { date: DATE, tool: 'claude' });
 
     expect(report.generatedByTool).toBe('claude');
-    expect(report.content.startsWith('A'.repeat(120))).toBe(true);
-    expect(report.content).toContain(AGENT_COST_SECTION_HEADING);
-    expect(report.content).not.toContain(OPENCODE_EXPORT_SECTION_HEADING);
+    // The answer part is the first 120 characters, exactly what the model
+    // stub returned. Everything after it (the appended sections) is excluded
+    // here on purpose and judged by the heading array below.
+    expect(report.content.slice(0, 120)).toBe('A'.repeat(120));
+    // The whole array of section headings: the cost section is the only one, so
+    // a change that always appends the export section shows up as an extra
+    // element rather than passing on a `not.toContain` elsewhere.
+    expect(headingLines(report.content)).toEqual([`${AGENT_COST_SECTION_HEADING} (${DATE})`]);
     expect(execFileMock).not.toHaveBeenCalled();
     expect(executeMock).toHaveBeenCalledTimes(1);
     expect(noV1Warns()).toBe(1);
@@ -323,6 +341,8 @@ describe('generation survives a missing or failing resolver (Issue #4712)', () =
 
   it('A9: a rejecting resolver still produces a report, without the section', async () => {
     ledgerRow(SESSION, 'opencode');
+    // Same-day V2 row, as in A8: `sessions` must stay at the V1 count (1).
+    ledgerRow('ses_v2_mixed', 'opencode-v2');
     resolverMock.mockRejectedValue(new Error('probe exploded'));
     seedMessage();
     stubExport();
@@ -330,7 +350,10 @@ describe('generation survives a missing or failing resolver (Issue #4712)', () =
     const report = await generateDailySummary(db, { date: DATE, tool: 'claude' });
 
     expect(report.generatedByTool).toBe('claude');
-    expect(report.content).not.toContain(OPENCODE_EXPORT_SECTION_HEADING);
+    // See A8: the answer part is the first 120 characters, and the heading
+    // array is the whole observable for the appended sections.
+    expect(report.content.slice(0, 120)).toBe('A'.repeat(120));
+    expect(headingLines(report.content)).toEqual([`${AGENT_COST_SECTION_HEADING} (${DATE})`]);
     expect(execFileMock).not.toHaveBeenCalled();
     expect(noV1Warns()).toBe(1);
     expect(noV1WarnArgs()).toEqual({
