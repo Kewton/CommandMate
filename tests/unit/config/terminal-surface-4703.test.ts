@@ -20,15 +20,13 @@
  * the `tool` axis declares them `alike` — a discrimination the table genuinely
  * cannot make, named rather than silently green.
  *
- * ## Q1 (unapproved) — the v2 compaction cells
+ * ## Q1 (approved 2026-12-04) — the v2 compaction cells
  *
- * The DESIRED opencode-v2 compaction is `true` / `true` / `frame`, measured like
- * V1 (K13 §3-2). It is NOT shipped yet: it would change the expectations of
- * `tests/unit/config/terminal-display-compaction-2049.test.ts` `:27-31` / `:35-53`,
- * which is the person's approval that is still pending. So those three cells pin
- * the SHIPPED value (`false` / `false` / `viewport`) and the oracle's `source`
- * says so by name. The two cells #4703 / #4707 DO fix — `disableAutoFollow` and
- * `hasSubscriptionSource` — expect `true`.
+ * The opencode-v2 compaction is `true` / `true` / `frame`, measured like V1
+ * (K13 §3-2) and approved with the `tests/unit/config/terminal-display-compaction-2049.test.ts`
+ * and `tests/unit/config/terminal-display-compaction-tile-2510.test.ts`
+ * expectations it changes. The two cells #4703 / #4707 fix — `disableAutoFollow`
+ * and `hasSubscriptionSource` — also expect `true`.
  *
  * @vitest-environment node
  */
@@ -111,13 +109,17 @@ describe('the table covers every declared tool and column, and every cell is sou
     }
   });
 
-  it('the shipped v2 compaction is pinned, so Q1 is a known open decision, not a silent default', () => {
+  it('pins the three approved v2 compaction cells, with K13 and the Q1 approval as their source', () => {
+    // Q1 was approved on 2026-12-04: v2 now compacts like V1, and this pins the
+    // approved values rather than leaving them to the product default.
     const v2 = TERMINAL_SURFACE_ORACLE['opencode-v2' as OracleTool];
-    expect(v2.compactTuiLayoutPadding.value).toBe(false);
-    expect(v2.preservePaintedPanelRows.value).toBe(false);
-    expect(v2.mobileWrapMode.value).toBe('viewport');
-    // The desired values are stated in the oracle's source so they are not lost.
-    expect(v2.mobileWrapMode.source).toContain('Q1');
+    expect(v2.compactTuiLayoutPadding.value).toBe(true);
+    expect(v2.preservePaintedPanelRows.value).toBe(true);
+    expect(v2.mobileWrapMode.value).toBe('frame');
+    // The measurement AND the approval behind the values are stated in the
+    // oracle's source: dropping either one has to make this red.
+    expect(v2.mobileWrapMode.source).toContain('K13');
+    expect(v2.mobileWrapMode.source).toContain('approved Q1');
   });
 });
 

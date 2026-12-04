@@ -76,15 +76,11 @@ const NONE = 'not in the compaction policy: no measurement justifies it (#2049 a
  * The expected surface of every tool.
  *
  * `opencode-v2` is the tool #4703/#4707 are about. Its compaction columns are
- * pinned at the SHIPPED value (`false` / `false` / `viewport`): the desired
- * `true` / `true` / `frame` (K13 §3-2 R1, fixtures
- * `tests/fixtures/opencode-v2-live-2934/boot-idle.txt` 200 rows with 189 blank,
- * and `opencode-v2-agent-mode-3038/session-palette.txt` painted bands) is NOT
- * taken yet because it would change the expectations of
- * `tests/unit/config/terminal-display-compaction-2049.test.ts` `:27-31` and
- * `:35-53`, which is the person's approval still pending (Q1). Its
- * `disableAutoFollow` and `hasSubscriptionSource` are the fixes that land in
- * #4703 / #4707-2.
+ * the same as V1's (`true` / `true` / `frame`), measured in K13 §3-2 R1
+ * (fixtures `tests/fixtures/opencode-v2-live-2934/boot-idle.txt` 200 rows with
+ * 189 blank, and `opencode-v2-agent-mode-3038/session-palette.txt` painted
+ * bands) and approved in Q1 (2026-12-04). Its `disableAutoFollow` and
+ * `hasSubscriptionSource` are the fixes that landed in #4703 / #4707-2.
  */
 export const TERMINAL_SURFACE_ORACLE: Readonly<Record<OracleTool, ToolExpectation>> = {
   claude: {
@@ -145,16 +141,16 @@ export const TERMINAL_SURFACE_ORACLE: Readonly<Record<OracleTool, ToolExpectatio
   },
   'opencode-v2': {
     compactTuiLayoutPadding: {
-      value: false,
-      source: 'SHIPPED now; desired true/frame — opencode-v2-live-2934 boot-idle 189/200 blank — held for Q1 (#4703)',
+      value: true,
+      source: 'true like V1 — opencode-v2-live-2934 boot-idle 189/200 blank (K13 §3-2, approved Q1 2026-12-04, #4703)',
     },
     preservePaintedPanelRows: {
-      value: false,
-      source: 'SHIPPED now; desired true — opencode-v2-agent-mode-3038 palette painted bands — held for Q1 (#4703)',
+      value: true,
+      source: 'true like V1 — opencode-v2-agent-mode-3038 palette painted bands (K13 §3-2, approved Q1 2026-12-04, #4703)',
     },
     mobileWrapMode: {
-      value: 'viewport',
-      source: 'SHIPPED now; desired frame — same 80-col pane as v1 (opencode-v2.ts resolveOpencodePaneWidthChecked) — held for Q1 (#4703)',
+      value: 'frame',
+      source: 'frame like V1 — same 80-col pane as v1 (K13 §3-2; opencode-v2.ts resolveOpencodePaneWidthChecked; approved Q1 2026-12-04, #4703)',
     },
     disableAutoFollow: { value: true, source: '#2934: same full-screen toolkit as v1 (alternate screen); #4703 fix' },
     hasSubscriptionSource: { value: true, source: '#1759: opencodeV2AgentEventSource is a definePullEventSource (sse); #4707-2 fix' },
@@ -172,25 +168,6 @@ export function terminalSurfaceOracle(row: { tool: OracleTool; column: SurfaceCo
   const column = (row as { column: SurfaceColumn }).column;
   return TERMINAL_SURFACE_ORACLE[tool][column].value;
 }
-
-/**
- * The DESIRED opencode-v2 compaction (K13 §3-2 R1), kept as data rather than an
- * assertion: it is not yet shipped because Q1 (changing the #2049 expectations)
- * is unapproved. The table's R1 control asserts the current shipped value and
- * names this as the value that waits for Q1.
- */
-export const V2_DESIRED_COMPACTION = {
-  compactTuiLayoutPadding: true,
-  preservePaintedPanelRows: true,
-  mobileWrapMode: 'frame',
-} as const;
-
-/** The shipped opencode-v2 compaction (what the product answers until Q1). */
-export const V2_SHIPPED_COMPACTION = {
-  compactTuiLayoutPadding: false,
-  preservePaintedPanelRows: false,
-  mobileWrapMode: 'viewport',
-} as const;
 
 /**
  * The screens the phone's model button can be pressed on (#4707-1), each named
