@@ -474,6 +474,13 @@ git diff origin/develop...HEAD -- 'tests/**' | grep -cE '^-\s*(it|describe|test)
 
 0 でなければ、差分を読んで意図を確かめる（名前の変更・移動なら理由が本文かコミットメッセージにあるか）。
 
+変更された既存のテスト（状態 M）も、同じタイミングで先に数を数え、要約で読まずに各ファイルの差分を読む（S17 の手当て 5。消えたテストの数え方は削除だけを見るので、既存のテストの意味が書き換わっていても 0 になる）:
+
+```bash
+# 状態 M（変更された既存の試験ファイル）の数
+git diff --name-status origin/develop...HEAD -- tests | awk '$1 == "M"' | wc -l
+```
+
 ## squash のコミットの題名
 
 `merge-pr.mjs` は `gh pr merge --squash --subject "<PR タイトル> (#<PR 番号>)"` で題名を渡す（タイトルが既に `(#<PR 番号>)` で終わるなら二重にしない）。
