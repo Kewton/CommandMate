@@ -176,6 +176,9 @@ export class PreflightChecker {
       'Codex CLI': 'Install with: npm install -g @openai/codex',
       'GitHub Copilot CLI': 'Install with: npm install -g @github/copilot',
       'OpenCode CLI': 'Install with: npm install -g opencode-ai',
+      // Issue #4712: V2 ships in the same package as V1 (`@opencode/cli`), and
+      // the generic fallback ("Please install OpenCode V2 CLI") does not say so.
+      'OpenCode V2 CLI': 'Install with: npm install -g @opencode/cli',
     };
 
     return hints[name] || `Please install ${name}`;
