@@ -42,6 +42,8 @@ export interface SuggestMaterials {
   conditions: ReadonlyMap<string, MemConditionView>;
   /** full: the caller's `now`, closed by its condition during this request, version checked. */
   closedNow: MemRecord | null;
+  /** full: decisions closed by their condition during this request, version checked (#4354 PR1c P2-1). */
+  closedDecisions?: readonly MemRecord[];
   /** full: results dropped because the item changed under the query (`version_changed`). */
   versionChanged: readonly MemSuggestSkipped[];
   /** How many `path:` evidence entries of an item are missing now. */
@@ -172,8 +174,8 @@ export function judgeSuggestions(m: SuggestMaterials): SuggestJudgement {
 
   // Issue #4354 PR1c (design §4.4): a grant (a marked expiry, no destination) is not "without a
   // destination"; one whose expiry has passed and is still open asks to be closed or extended.
-  const grantExpiry = (r: MemRecord): number | null => {
-    if (r.kind !== 'decision' || r.state !== 'open' || r.promoteTo !== null) return null;
+  const grantExpiry = (r: MemRecord, state = 'open'): number | null => {
+    if (r.kind !== 'decision' || r.state !== state || r.promoteTo !== null) return null;
     const condition = readStoredCloseWhen(r.closeWhen);
     return isMarkedExpiry(condition) ? condition.epochMs : null;
   };
@@ -193,10 +195,14 @@ export function judgeSuggestions(m: SuggestMaterials): SuggestJudgement {
     push(
       hitOf(
         'decision_grant_expired',
-        own.filter((r) => {
-          const expiry = grantExpiry(r);
-          return expiry !== null && m.now >= expiry;
-        }),
+        [
+          ...own.filter((r) => {
+            const expiry = grantExpiry(r);
+            return expiry !== null && m.now >= expiry;
+          }),
+          // One's own grants this check's evaluation closed by their expiry (codex r2 P2-1).
+          ...(m.closedDecisions ?? []).filter((r) => ownsOrPerson(m.caller, r) && grantExpiry(r, 'closed') !== null),
+        ],
         (r) => [r.id, r.version]
       )
     );
@@ -222,7 +228,7 @@ export const MEM_SUGGEST_MESSAGES: Readonly<Record<MemSuggestCode, { message: st
   evidence_missing: { message: 'evidence の path が今はありません。evidence を更新してください', command: 'commandmate mem list' },
   decision_no_destination: { message: '記録の行き先が無い decision があります。画面で行き先を確かめてください', command: null },
   decision_grant_expired: {
-    message: '期限を過ぎた許可（行き先の無い期限つきの decision）があります。閉じるか、期限を延ばしてください（作成から 7 日まで）',
+    message: '期限を過ぎた許可（行き先の無い期限つきの decision）を期限で閉じました。続けるなら新しく作ってください',
     command: 'commandmate mem list',
   },
 };

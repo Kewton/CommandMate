@@ -3024,7 +3024,7 @@ Conditions are **evaluated when read** (`mem list`, `mem check`, the brief); not
 | `ref_unknown` | A condition's reference is not found (`not_found` / `relay_not_found`; not with `--quiet`) |
 | `evidence_missing` | A `path:` of `evidence` is gone (a symbolic link counts as gone) |
 | `decision_no_destination` | An `open` decision has neither a destination (`promote_to`) nor an expiry (grants are left out) |
-| `decision_grant_expired` | A grant (an `open` decision with an expiry and no destination) is past its expiry; `mem list` closes it (not with `--quiet`; Issue #4354) |
+| `decision_grant_expired` | One's own grant (a decision with an expiry and no destination) is past its expiry; one this `check --suggest`'s evaluation closed by its expiry is named in the same answer. To go on, make a new one (not with `--quiet`; Issue #4354) |
 
 - It looks at items you wrote (the same incarnation of the instance; a rename of the worktree id keeps them) and items a person wrote on the screen. **It does not find an intention that should have been written and was not** (it sees the state of what is written, and an empty `now`)
 - What it prints is a fixed sentence per code with ids and versions; never an item's text or a branch name. `branch` in `--json` is replaced as the brief does (`null` for a branch with a secret-like value or invisible characters)

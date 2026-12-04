@@ -3883,7 +3883,7 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 | `ref_unknown` | 条件の参照先が見つからない（`not_found` / `relay_not_found`。`--quiet` では見ない） |
 | `evidence_missing` | `evidence` の `path:` が今は無い（symlink も無い扱い） |
 | `decision_no_destination` | `open` の decision に記録の行き先（`promote_to`）も期限も無い（許可は除く） |
-| `decision_grant_expired` | 期限を過ぎた許可（行き先が無く期限つきの `open` の decision）がある。`mem list` で閉じる（`--quiet` では見ない。Issue #4354） |
+| `decision_grant_expired` | 自分の許可（行き先が無く期限つきの decision）が期限を過ぎた。この `check --suggest` の評価が期限で閉じたものも同じ返しで出す。続けるなら新しく作る（`--quiet` では見ない。Issue #4354） |
 
 - 対象は、自分が作成者の項目（同じ instance の世代。作業木の ID を改名しても外れない）と、人が画面で書いた項目。**書くべきだったのに書かれていない意図までは見つけません**（書かれた項目の状態と、空の `now` だけを見る）
 - 出す文は code ごとの固定の文と ID・版だけで、項目の本文・ブランチ名は出しません。`--json` の `branch` は brief と同じ置き換え（秘密らしい・見えない文字を含むブランチは `null`）
