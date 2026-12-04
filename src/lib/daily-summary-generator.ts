@@ -334,11 +334,12 @@ export async function exportOpencodeSessionSummary(
   executable?: string
 ): Promise<OpencodeExportSummary | null> {
   // Issue #4712: `@opencode/cli` registers both `opencode` and `opencode2`, so
-  // the bare name may be V2, which may not accept the V1-only `export
-  // --sanitize` (V2 compatibility is unverified, #4741). Resolve a 1.x binary
-  // by its `--version` answer; when there is none, skip rather than hand a
-  // V1-only subcommand to V2. `collectOpencodeExportEntries` resolves once for
-  // the whole run and passes the path here; a direct call without one resolves.
+  // the bare name may be V2, which may not accept the `export --sanitize` used
+  // for V1 session writes (V2 compatibility is unverified, #4741). Resolve a
+  // 1.x binary by its `--version` answer; when there is none, skip rather than
+  // hand the V1 write path to V2. `collectOpencodeExportEntries` resolves once
+  // for the whole run and passes the path here; a direct call without one
+  // resolves.
   let command = executable;
   if (!command) {
     try {
@@ -512,9 +513,9 @@ export async function collectOpencodeExportEntries(
 
   // Issue #4712: resolve exactly once, before the loop. `@opencode/cli`
   // registers both `opencode` and `opencode2`, so the bare `opencode` name may
-  // be V2; the old `execFile('opencode', ...)` handed V2 the V1-only
-  // `export --sanitize` (V2 compatibility is unverified, #4741). When nothing
-  // on PATH answers 1.x, skip quietly — the
+  // be V2; the old `execFile('opencode', ...)` handed V2 the `export --sanitize`
+  // used for V1 session writes (V2 compatibility is unverified, #4741). When
+  // nothing on PATH answers 1.x, skip quietly — the
   // section is additive, and the export's ordinary failures already leave it out
   // without a report-level sentence.
   let executable: string | undefined;

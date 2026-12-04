@@ -4,9 +4,9 @@
  *
  * The pre-#4712 export called `execFile('opencode', ...)`, i.e. whatever
  * `opencode` PATH resolves to first. `@opencode/cli` registers both `opencode`
- * and `opencode2`, so on a machine that only has V2, the V1-only
- * `export --sanitize` was handed to V2. The fix resolves a 1.x executable first
- * and skips the section when there is none.
+ * and `opencode2`, so on a machine that only has V2, the `export --sanitize`
+ * used for V1 session writes was handed to V2. The fix resolves a 1.x
+ * executable first and skips the section when there is none.
  *
  * The resolver is mocked here; no `opencode` process is started, and nothing
  * under `$HOME` is read.
@@ -190,16 +190,19 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
     // One resolution for the whole run, before the loop.
     expect(resolverMock).toHaveBeenCalledTimes(1);
     expect(execFileMock).toHaveBeenCalledTimes(v1Ids.length);
-    for (const [file, args] of execFileMock.mock.calls as [string, string[]][]) {
-      expect(file).toBe(V1_PATH);
-      expect(file).not.toBe('opencode');
-      expect(args[0]).toBe('export');
-      expect(args[1]).toBe('--sanitize');
-      expect(v1Ids).toContain(args[2]);
-    }
-    // Every V1 row was exported exactly once.
-    const exportedIds = (execFileMock.mock.calls as [string, string[]][]).map(([, args]) => args[2]);
-    expect([...exportedIds].sort()).toEqual([...v1Ids].sort());
+    // Compare every call as a whole `[executable, argv]` pair. Comparing only
+    // the first few argv slots would let a trailing element through; the full
+    // array catches it. Both sides are ordered by session id so the ledger's
+    // own ordering cannot mask a difference.
+    const bySessionId = (a: [string, string[]], b: [string, string[]]) =>
+      String(a[1][2]).localeCompare(String(b[1][2]));
+    const calls = (execFileMock.mock.calls as [string, string[]][])
+      .map(([file, args]) => [file, args] as [string, string[]])
+      .sort(bySessionId);
+    const expected = v1Ids
+      .map((id) => [V1_PATH, ['export', '--sanitize', id]] as [string, string[]])
+      .sort(bySessionId);
+    expect(calls).toEqual(expected);
   });
 
   it('A7: sets the deadline before the resolver, so the probe time is charged to the budget', async () => {
@@ -225,6 +228,9 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
 
   it('A8: skips the export (0 spawns) and warns once with the V1 row count and reason', async () => {
     for (const id of ['ses_v1_a', 'ses_v1_b', 'ses_v1_c']) ledgerRow(id, 'opencode');
+    // A V2 row on the same day: `sessions` must count the V1 rows only, so a
+    // change that counts every opencode-family row reports 4 here.
+    ledgerRow('ses_v2_mixed', 'opencode-v2');
     resolverMock.mockResolvedValue(noV1Resolution());
     stubExport();
 
@@ -243,6 +249,8 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
 
   it('A9: a rejecting resolver is treated like "no 1.x", not as a failed report', async () => {
     for (const id of ['ses_v1_a', 'ses_v1_b', 'ses_v1_c']) ledgerRow(id, 'opencode');
+    // Same-day V2 row, as in A8: `sessions` must stay at the V1 count.
+    ledgerRow('ses_v2_mixed', 'opencode-v2');
     resolverMock.mockRejectedValue(new Error('probe exploded'));
     stubExport();
 
@@ -280,14 +288,19 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
     const { entries } = await collectOpencodeExportEntries(db, DATE);
 
     expect(entries).toEqual([]);
+    // Negative control for A8/A9: V2-only rows never reach the resolver and
+    // never warn — the no-V1 warning is for days that did have V1 rows.
     expect(resolverMock).not.toHaveBeenCalled();
     expect(execFileMock).not.toHaveBeenCalled();
+    expect(noV1Warns()).toBe(0);
   });
 });
 
 describe('generation survives a missing or failing resolver (Issue #4712)', () => {
   it('A8: a V1 row with no 1.x executable keeps the model body and cost section, 0 spawns', async () => {
     for (const id of ['ses_v1_a', 'ses_v1_b', 'ses_v1_c']) ledgerRow(id, 'opencode');
+    // Same-day V2 row: `sessions` must stay at the V1 count (3), not 4.
+    ledgerRow('ses_v2_mixed', 'opencode-v2');
     resolverMock.mockResolvedValue(noV1Resolution());
     seedMessage();
     stubExport();
