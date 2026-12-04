@@ -39,6 +39,7 @@ import {
   writeScreenNote,
   type MemActor,
   type MemDecisionTransition,
+  type MemItemPatch,
   type MemScope,
   type MemStoreFailure,
   type MemVersionedCloseTransition,
@@ -81,12 +82,16 @@ import type { QueryLimits } from './query-plan';
 import { presentMemItem, type MemRecord } from './present';
 import { withMemTarget, type MemTarget, type MemTargetDeps, type MemTargetResolved, type MemTargetSpec } from './target';
 import {
+  destinationRemoval,
   parseIsoWithOffset,
   validateEvidence,
   validateItemText,
   validateKey,
   validateMemFields,
   validateNowText,
+  validatePromoteTo,
+  validateQuote,
+  validateQuoteAt,
   validateReason,
   type MemFieldError,
 } from './validate';
@@ -500,17 +505,45 @@ export async function memUpdateItem(
   const ifVersion = body.ifVersion;
   const record = getMemRecord(db, itemId);
   if (!record) return memError('item_not_found');
-  const patch: { text?: string; closeWhen?: string | null; evidence?: string[] } = {};
+  const patch: MemItemPatch = {};
   if (body.text !== undefined) {
     const text = record.kind === 'now' ? validateNowText(body.text) : validateItemText(body.text);
     if (!text.ok) return fieldError(text.error);
     if (text.value.length === 0) return memError('invalid_request', { field: 'text' });
     patch.text = text.value;
   }
+  // Issue #4354 PR1b (design §4.4): the destination and the quote, checked by the creation's
+  // functions, in its order (text → the quote pair → evidence → promoteTo → closeWhen). Only
+  // `undefined` is "not given"; a `null` is given, and refused by its check.
+  const givesQuote = body.quote !== undefined;
+  const givesQuoteAt = body.quoteAt !== undefined;
+  if (record.kind !== 'decision' && (givesQuote || givesQuoteAt || body.promoteTo !== undefined)) {
+    // The three are a decision's only (design §4.4; re-instruction 1, codex P1-1): any other kind, `now`
+    // included, is refused before anything is written, naming the first one given.
+    return memError('invalid_request', { field: givesQuote ? 'quote' : givesQuoteAt ? 'quoteAt' : 'promoteTo' });
+  }
+  if (givesQuote !== givesQuoteAt) return memError('invalid_request', { field: givesQuote ? 'quoteAt' : 'quote' });
+  if (givesQuote) {
+    const quote = validateQuote(body.quote);
+    if (!quote.ok) return fieldError(quote.error);
+    const quoteAt = validateQuoteAt(body.quoteAt, deps.now?.() ?? Date.now());
+    if (!quoteAt.ok) return fieldError(quoteAt.error);
+    patch.quote = { text: quote.value, at: quoteAt.value };
+  }
   if (body.evidence !== undefined) {
     const evidence = validateEvidence(body.evidence, worktree.path);
     if (!evidence.ok) return fieldError(evidence.error);
     patch.evidence = evidence.value;
+  }
+  if (body.promoteTo !== undefined) {
+    // Taking the destination away is refused from the input alone (design §3.1, `destination_removal`).
+    const removal = destinationRemoval(body.promoteTo);
+    if (removal) return fieldError(removal);
+    const destination = validatePromoteTo(body.promoteTo, worktree.path);
+    if (!destination.ok) return fieldError(destination.error);
+    // Not reached (a null is refused as a removal above); it narrows the type for the store.
+    if (destination.value === null) return memError('invalid_promote_to', { field: 'promoteTo' });
+    patch.promoteTo = destination.value;
   }
   let draft: CloseWhenDraft | null = null;
   if (body.closeWhen !== undefined) {

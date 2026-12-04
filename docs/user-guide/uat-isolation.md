@@ -86,6 +86,7 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 - 対話（`init` など）は stdin が TTY のときだけ動く。パイプで流すと readline が EOF で先に閉じ、対話が途中で黙って終わる（`.env` が作られない）。本物の PTY が要るときは `expect` を使う。
 - `start` は、設定の `.env` の値をシェルの export に重ねて子のサーバーに渡す（dotenv はシェルの値を上書きしないが、子には `.env` が勝つ）。表示の URL と実際に待ち受けるポートが食い違いうるので、ポート・URL を触ったら `.env` とシェルの値をわざと食い違わせて実行し、`lsof -nP -iTCP:<port> -sTCP:LISTEN` で待ち受けを確かめる。
 - CLI を書き換えたら `npm run build:cli` する（`bin/commandmate.js` は `dist/` を読む）。
+- **`commandmate init --defaults` を作業木（リポジトリの中）の cwd で走らせない。** グローバルインストールでないときは `src/cli/utils/env-setup.ts` の `getEnvPath` が cwd の `.env` を返し、`init` がそこへ VAPID 鍵入りの `.env` を作る（作業木に書かれる）。cwd をリポジトリの外（run のディレクトリなど）にしてから走らせる。
 
 #### 公開版（npm）の CLI を測る
 

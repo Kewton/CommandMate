@@ -38,6 +38,7 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 - Do not use the global `commandmate` (another build, and it reads `~/.commandmate/.env`).
 - HOME is separated because the CLI may write `$HOME/.commandmate-security.log`, and the global CLI creates `$HOME/.commandmate/`.
 - There is no `--base-url` CLI option. The existing knobs for the target are `CM_PORT` and `CM_BIND` (an exported value outranks `.env`).
+- **Do not run `commandmate init --defaults` with the worktree (inside the repository) as the cwd.** When the install is not global, `getEnvPath` in `src/cli/utils/env-setup.ts` returns the cwd's `.env`, and `init` writes a VAPID-key `.env` there (into the worktree). Change the cwd to somewhere outside the repository (the run's directory, for example) before running it.
 
 ## Measurements (2026-10-05, claude 2.1.289 / codex-cli 0.160.0)
 

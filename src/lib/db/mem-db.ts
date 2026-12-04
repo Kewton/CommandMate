@@ -32,6 +32,7 @@ import { getInstanceIncarnation, getOrCreateWorktreeIncarnation, startInstanceIn
 import { MEM_SECRET_RULES_VERSION } from '@/lib/mem/secret-scan';
 import { findWithheld, type MemRecord } from '@/lib/mem/present';
 import { memTransition } from '@/lib/mem/transitions';
+import type { CheckedPromoteTo } from '@/lib/mem/validate';
 
 // ===========================================================================
 // Settings (§4・§9.4・§11.1)
@@ -846,6 +847,14 @@ export interface MemItemPatch {
   text?: string;
   closeWhen?: string | null;
   evidence?: string[];
+  /**
+   * Issue #4354 PR1b: a new destination, as `validatePromoteTo` checked it (never empty). Taking the
+   * destination away cannot be expressed: the service refuses it as `destination_removal` before the
+   * store, and an empty one forced past the type is refused here before anything is written.
+   */
+  promoteTo?: CheckedPromoteTo;
+  /** Issue #4354 PR1b: the quote and its time, checked, always as a pair. */
+  quote?: { text: string; at: number };
 }
 
 /**
@@ -888,6 +897,11 @@ export function updateMemItem(
   patch: MemItemPatch,
   now: number = Date.now()
 ): { ok: true; record: MemRecord } | MemStoreFailure {
+  // Issue #4354 PR1b: a destination is replaced, never removed. The type admits only a checked one;
+  // one forced past it (empty, or not a string) is a caller's bug, refused before anything is written.
+  if (patch.promoteTo !== undefined && (typeof patch.promoteTo !== 'string' || patch.promoteTo.length === 0)) {
+    throw new Error('updateMemItem: a destination cannot be removed');
+  }
   return db.transaction(() => {
     const current = getMemRecord(db, itemId);
     if (!current) return { ok: false as const, code: 'item_not_found' as const };
@@ -899,6 +913,9 @@ export function updateMemItem(
 
     const slot = findSlotByItem(db, itemId);
     if (slot) {
+      // A `now` slot has no destination nor quote. A branch the service never reaches (it refuses the new
+      // fields of anything but a decision first, `invalid_request`); kept as `state_forbids` for a direct call.
+      if (patch.promoteTo !== undefined || patch.quote !== undefined) return { ok: false as const, code: 'state_forbids' as const, current };
       const version = nextSlotVersion(db, slot.worktree_id, slot.instance_id);
       db.prepare(
         `UPDATE session_notes SET note = ?, mem_close_when = ?, mem_evidence = ?, updated_at = ?, version = ?, updated_by = ?,
@@ -918,12 +935,15 @@ export function updateMemItem(
     }
     const row = findItemRow(db, itemId)!;
     db.prepare(
-      `UPDATE mem_items SET text = ?, close_when = ?, evidence = ?, updated_at = ?, version = version + 1, updated_by = ?,
-         updated_by_instance = ?, checked_rules_version = ? WHERE id = ?`
+      `UPDATE mem_items SET text = ?, close_when = ?, evidence = ?, promote_to = ?, quote = ?, quote_at = ?, updated_at = ?,
+         version = version + 1, updated_by = ?, updated_by_instance = ?, checked_rules_version = ? WHERE id = ?`
     ).run(
       patch.text ?? row.text,
       patch.closeWhen !== undefined ? patch.closeWhen : row.close_when,
       patch.evidence !== undefined ? JSON.stringify(patch.evidence) : row.evidence,
+      patch.promoteTo ?? row.promote_to,
+      patch.quote ? patch.quote.text : row.quote,
+      patch.quote ? patch.quote.at : row.quote_at,
       now,
       actor.by,
       actor.by === 'agent' ? actor.instanceId : null,

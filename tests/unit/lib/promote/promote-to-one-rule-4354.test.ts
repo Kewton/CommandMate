@@ -281,7 +281,7 @@ describe('I-B3: a row written before is kept and shown with its reason; its appr
  * (`parsePromoteTo`), or writes to one (`claimPromoteOperation`, `writeDocBlock`, an `fs` write
  * under `src/lib/promote/`).
  */
-const SINKS = ['createMemItem', 'parsePromoteTo', 'claimPromoteOperation', 'writeDocBlock'];
+const SINKS = ['createMemItem', 'parsePromoteTo', 'claimPromoteOperation', 'writeDocBlock', 'updateMemItem'];
 const FS_SINK = /\b(?:writeSync|linkSync)\s*\(/;
 /** The calls that reach `checkPromoteToPath` (each is checked below to do so). */
 const GATES = ['validateMemFields', 'validatePromoteTo', 'checkDocPath', 'checkPromoteToPath', 'prepareScreenWrite'];
@@ -291,6 +291,7 @@ const DEFINITIONS = new Set(['src/lib/db/mem-db.ts', 'src/lib/db/mem-promote-db.
 /** The pinned entrances: `file#function` → the gate it calls. A new entrance fails until it has a row. */
 const ENTRANCES: Record<string, string> = {
   'src/lib/mem/service.ts#memAddItem': 'validateMemFields',
+  'src/lib/mem/service.ts#memUpdateItem': 'validatePromoteTo',
   'src/lib/mem/service.ts#memWriteFromScreen': 'prepareScreenWrite',
   'src/lib/promote/service.ts#promotePreview': 'validatePromoteTo',
   'src/lib/promote/service.ts#promoteApprove': 'checkDocPath',
