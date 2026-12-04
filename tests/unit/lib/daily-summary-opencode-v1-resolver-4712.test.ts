@@ -11,6 +11,10 @@
  * The resolver is mocked here; no `opencode` process is started, and nothing
  * under `$HOME` is read.
  *
+ * The success and warning cases use *several* V1 rows (with a V2 row mixed in)
+ * so a change that re-resolves per row, moves the deadline after the resolver,
+ * or miscounts `sessions` cannot stay green.
+ *
  * @vitest-environment node
  */
 
@@ -56,7 +60,9 @@ vi.mock('@/lib/session/claude-executor', async (importOriginal) => {
 });
 
 import {
+  AGENT_COST_SECTION_HEADING,
   OPENCODE_EXPORT_SECTION_HEADING,
+  OPENCODE_EXPORT_TOTAL_BUDGET_MS,
   buildOpencodeExportSection,
   collectOpencodeExportEntries,
   generateDailySummary,
@@ -65,6 +71,7 @@ import {
 const DATE = '2026-08-26';
 const SESSION = 'ses_fc36974d1ffeD1cvPY7zlYJnhs';
 const V1_PATH = '/opt/opencode-1/bin/opencode';
+const UNAVAILABLE_REASON = '`opencode` is OpenCode V2';
 const FIXTURE = join(process.cwd(), 'tests/fixtures/opencode-share-2051/export-sanitized.json');
 
 function sanitizedJson(): string {
@@ -101,8 +108,18 @@ function noV1Resolution() {
   };
 }
 
+function noV1WarnCalls(): unknown[][] {
+  return warnMock.mock.calls.filter(([action]) => action === 'opencode-export-no-v1');
+}
+
 function noV1Warns(): number {
-  return warnMock.mock.calls.filter(([action]) => action === 'opencode-export-no-v1').length;
+  return noV1WarnCalls().length;
+}
+
+/** The single `opencode-export-no-v1` payload, so its fields can be compared. */
+function noV1WarnArgs(): unknown {
+  const calls = noV1WarnCalls();
+  return calls.length === 1 ? calls[0][1] : undefined;
 }
 
 let db: Database.Database;
@@ -114,7 +131,7 @@ beforeEach(() => {
   warnMock.mockReset();
   executeMock.mockReset();
   executeMock.mockResolvedValue({ output: 'A'.repeat(120), exitCode: 0, status: 'completed' });
-  describeUnavailableMock.mockReturnValue('`opencode` is OpenCode V2');
+  describeUnavailableMock.mockReturnValue(UNAVAILABLE_REASON);
   globalThis.__dailySummaryGenerating = undefined;
 
   db = new Database(':memory:');
@@ -159,27 +176,55 @@ function seedMessage(): void {
 }
 
 describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #4712)', () => {
-  it('A7: exports through the resolved 1.x path, not the bare `opencode` name', async () => {
-    ledgerRow(SESSION, 'opencode');
+  it('A7: exports every V1 row through the resolved 1.x path, from one resolution', async () => {
+    const v1Ids = ['ses_v1_one', 'ses_v1_two', 'ses_v1_three'];
+    for (const id of v1Ids) ledgerRow(id, 'opencode');
+    // A V2 row on the same day, to prove the target stays V1-only.
+    ledgerRow('ses_v2_mixed', 'opencode-v2');
     resolverMock.mockResolvedValue(v1Resolution());
     stubExport();
 
     const { entries } = await collectOpencodeExportEntries(db, DATE);
 
-    expect(entries).toHaveLength(1);
+    expect(entries).toHaveLength(v1Ids.length);
     // One resolution for the whole run, before the loop.
     expect(resolverMock).toHaveBeenCalledTimes(1);
-    expect(execFileMock).toHaveBeenCalledTimes(1);
-    const [file, args] = execFileMock.mock.calls[0] as [string, string[]];
-    expect(file).toBe(V1_PATH);
-    expect(file).not.toBe('opencode');
-    expect(args).toEqual(['export', '--sanitize', SESSION]);
+    expect(execFileMock).toHaveBeenCalledTimes(v1Ids.length);
+    for (const [file, args] of execFileMock.mock.calls as [string, string[]][]) {
+      expect(file).toBe(V1_PATH);
+      expect(file).not.toBe('opencode');
+      expect(args[0]).toBe('export');
+      expect(args[1]).toBe('--sanitize');
+      expect(v1Ids).toContain(args[2]);
+    }
+    // Every V1 row was exported exactly once.
+    const exportedIds = (execFileMock.mock.calls as [string, string[]][]).map(([, args]) => args[2]);
+    expect([...exportedIds].sort()).toEqual([...v1Ids].sort());
   });
 
-  it('A8: skips the export (0 spawns) and warns once when no 1.x executable exists', async () => {
-    ledgerRow('ses_v1_a', 'opencode');
-    ledgerRow('ses_v1_b', 'opencode');
-    ledgerRow('ses_v1_c', 'opencode');
+  it('A7: sets the deadline before the resolver, so the probe time is charged to the budget', async () => {
+    for (const id of ['ses_budget_a', 'ses_budget_b', 'ses_budget_c']) ledgerRow(id, 'opencode');
+    let clock = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    // The probe consumes the whole budget. If the deadline were set *after*
+    // the resolver, the loop would still have a fresh budget and export rows.
+    resolverMock.mockImplementation(async () => {
+      clock += OPENCODE_EXPORT_TOTAL_BUDGET_MS;
+      return v1Resolution();
+    });
+    stubExport();
+
+    const { entries, skipped } = await collectOpencodeExportEntries(db, DATE);
+
+    expect(resolverMock).toHaveBeenCalledTimes(1);
+    expect(execFileMock).not.toHaveBeenCalled();
+    expect(entries).toEqual([]);
+    // All three are counted as skipped, not silently dropped.
+    expect(skipped).toBe(3);
+  });
+
+  it('A8: skips the export (0 spawns) and warns once with the V1 row count and reason', async () => {
+    for (const id of ['ses_v1_a', 'ses_v1_b', 'ses_v1_c']) ledgerRow(id, 'opencode');
     resolverMock.mockResolvedValue(noV1Resolution());
     stubExport();
 
@@ -189,10 +234,15 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
     expect(execFileMock).not.toHaveBeenCalled();
     expect(buildOpencodeExportSection(entries, new Map(), skipped)).toBeNull();
     expect(noV1Warns()).toBe(1);
+    expect(noV1WarnArgs()).toEqual({
+      date: DATE,
+      sessions: 3,
+      reason: UNAVAILABLE_REASON,
+    });
   });
 
   it('A9: a rejecting resolver is treated like "no 1.x", not as a failed report', async () => {
-    ledgerRow(SESSION, 'opencode');
+    for (const id of ['ses_v1_a', 'ses_v1_b', 'ses_v1_c']) ledgerRow(id, 'opencode');
     resolverMock.mockRejectedValue(new Error('probe exploded'));
     stubExport();
 
@@ -202,6 +252,11 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
     expect(execFileMock).not.toHaveBeenCalled();
     expect(buildOpencodeExportSection(entries, new Map(), skipped)).toBeNull();
     expect(noV1Warns()).toBe(1);
+    expect(noV1WarnArgs()).toEqual({
+      date: DATE,
+      sessions: 3,
+      reason: 'probe exploded',
+    });
   });
 
   it('A10: never calls the resolver when the day has no V1 sessions', async () => {
@@ -231,8 +286,8 @@ describe('collectOpencodeExportEntries resolves the OpenCode 1.x binary (Issue #
 });
 
 describe('generation survives a missing or failing resolver (Issue #4712)', () => {
-  it('A8: a V1 row with no 1.x executable still produces a report, without the section', async () => {
-    ledgerRow(SESSION, 'opencode');
+  it('A8: a V1 row with no 1.x executable keeps the model body and cost section, 0 spawns', async () => {
+    for (const id of ['ses_v1_a', 'ses_v1_b', 'ses_v1_c']) ledgerRow(id, 'opencode');
     resolverMock.mockResolvedValue(noV1Resolution());
     seedMessage();
     stubExport();
@@ -240,9 +295,17 @@ describe('generation survives a missing or failing resolver (Issue #4712)', () =
     const report = await generateDailySummary(db, { date: DATE, tool: 'claude' });
 
     expect(report.generatedByTool).toBe('claude');
+    expect(report.content.startsWith('A'.repeat(120))).toBe(true);
+    expect(report.content).toContain(AGENT_COST_SECTION_HEADING);
     expect(report.content).not.toContain(OPENCODE_EXPORT_SECTION_HEADING);
+    expect(execFileMock).not.toHaveBeenCalled();
     expect(executeMock).toHaveBeenCalledTimes(1);
     expect(noV1Warns()).toBe(1);
+    expect(noV1WarnArgs()).toEqual({
+      date: DATE,
+      sessions: 3,
+      reason: UNAVAILABLE_REASON,
+    });
   });
 
   it('A9: a rejecting resolver still produces a report, without the section', async () => {
@@ -257,5 +320,10 @@ describe('generation survives a missing or failing resolver (Issue #4712)', () =
     expect(report.content).not.toContain(OPENCODE_EXPORT_SECTION_HEADING);
     expect(execFileMock).not.toHaveBeenCalled();
     expect(noV1Warns()).toBe(1);
+    expect(noV1WarnArgs()).toEqual({
+      date: DATE,
+      sessions: 1,
+      reason: 'probe exploded',
+    });
   });
 });

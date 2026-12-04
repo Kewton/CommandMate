@@ -316,26 +316,28 @@ export interface OpencodeExportEntry {
  * The report then loses a row, which is the failure worth having.
  *
  * @param sessionId - `ses_…`, always passed; see {@link OPENCODE_EXPORT_TIMEOUT_MS}
- * @param executable - Absolute path of an OpenCode 1.x binary, as resolved by
- *   {@link resolveOpencodeV1Executable} (Issue #4712). Omitted only by callers
- *   that have not resolved one; this then resolves it, so a bare `opencode`
- *   name on `PATH` (which may be V2) is never launched directly.
  * @param cwd - Directory to run in. opencode resolves a session by id
  *   regardless of the working directory — measured, exporting a session
  *   belonging to one project from inside another — so this only decides which
  *   config applies
+ * @param executable - Absolute path of an OpenCode 1.x binary, as resolved by
+ *   {@link resolveOpencodeV1Executable} (Issue #4712). Kept as the third
+ *   argument so the documented second argument stays `cwd`. Omitted only by
+ *   callers that have not resolved one; this then resolves it, so a bare
+ *   `opencode` name on `PATH` (which may be V2) is never launched directly.
  * @returns The summary, or null when the export failed or failed the audit, or
  *   when no OpenCode 1.x executable could be found
  */
 export async function exportOpencodeSessionSummary(
   sessionId: string,
-  executable?: string,
-  cwd?: string
+  cwd?: string,
+  executable?: string
 ): Promise<OpencodeExportSummary | null> {
   // Issue #4712: `@opencode/cli` registers both `opencode` and `opencode2`, so
-  // the bare name may be V2, which has no `export --sanitize`. Resolve a 1.x
-  // binary by its `--version` answer; when there is none, skip rather than hand
-  // a V1-only subcommand to V2. `collectOpencodeExportEntries` resolves once for
+  // the bare name may be V2, which may not accept the V1-only `export
+  // --sanitize` (V2 compatibility is unverified, #4741). Resolve a 1.x binary
+  // by its `--version` answer; when there is none, skip rather than hand a
+  // V1-only subcommand to V2. `collectOpencodeExportEntries` resolves once for
   // the whole run and passes the path here; a direct call without one resolves.
   let command = executable;
   if (!command) {
@@ -511,7 +513,8 @@ export async function collectOpencodeExportEntries(
   // Issue #4712: resolve exactly once, before the loop. `@opencode/cli`
   // registers both `opencode` and `opencode2`, so the bare `opencode` name may
   // be V2; the old `execFile('opencode', ...)` handed V2 the V1-only
-  // `export --sanitize`. When nothing on PATH answers 1.x, skip quietly — the
+  // `export --sanitize` (V2 compatibility is unverified, #4741). When nothing
+  // on PATH answers 1.x, skip quietly — the
   // section is additive, and the export's ordinary failures already leave it out
   // without a report-level sentence.
   let executable: string | undefined;
@@ -548,7 +551,7 @@ export async function collectOpencodeExportEntries(
       logger.warn('opencode-export-budget-exhausted', { date, abandoned });
       break;
     }
-    const summary = await exportOpencodeSessionSummary(row.sessionId, executable);
+    const summary = await exportOpencodeSessionSummary(row.sessionId, undefined, executable);
     if (summary !== null) entries.push({ worktreeId: row.worktreeId, summary });
   }
   return { entries, skipped: skipped + abandoned };
