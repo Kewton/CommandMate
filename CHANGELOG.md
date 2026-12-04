@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.61.2] - 2026-12-04
+
+> **Highlight**: OpenCode V2（`opencode-v2`）が、V1 専用の分岐から漏れて「V1 でないツール」として扱われていた画面と日次レポートを直した。画面の扱いを全ツール 1 つの表に集約し、opencode-v2 は V1 と同じ全画面 TUI として空行の圧縮・パネル行の保持・モバイルの横幅固定・auto-follow の停止が効く（同じフィクスチャで空白の連続 94 行 → 2 行、V1 と一致）。モバイルのモデルのボタンは `ctrl+x m` を送り、日次レポートと `commandmate report --tool` で `opencode-v2` を選べる。
+
+### Changed
+
+- **chore(flow): `.commandmate/flow.yaml` の `milestone.current` を Sprint 17 にする** (#4737): S16 を閉じる人の決定 12-03（送りの表 Q3）の S17 への移し（docs/orchestrate/milestone.md「承認の日の移しと途中の替え」の 2）。`node scripts/orchestrate/milestone-check.mjs check` は読み取り専用の助言で、`wip.total` と道具・試験・ゲートは変えない。
+
+### Fixed
+
+- **fix(report): 日次レポートで `opencode-v2` を選べるようにし、V1 の `opencode` 書き出しを 1.x の実行ファイルに固定する** (#4712): `SUMMARY_ALLOWED_TOOLS`・CLI の `ALLOWED_TOOLS`・`POST /api/daily-summary` の許す値の末尾に `opencode-v2` を追加（既存の値・既定 `claude`・終了コード・応答の形は不変）。`opencode export --sanitize` は PATH の最初の `opencode` を起こしていたため、PATH の先頭で解決される `opencode` が V2 の場合（`@opencode/cli` は `opencode` と `opencode2` の両名を登録する）は V1 のセッションの書き出しに使う `export --sanitize` を V2 に投げていた（V2 での互換は未確認、#4741）。V1（`opencode`）の行があるときだけ `resolveOpencodeV1Executable()` をループ前に 1 回呼び、そのパスで書き出す。1.x が無い（または resolver が reject する）ときは書き出しを 0 回にして `opencode-export-no-v1` を 1 回 warn し、節を付けずに生成は成功のまま継続する。V2 のセッションは書き出しの対象外のまま。`commandmate init` の依存チェックに `opencode2`（`OpenCode V2 CLI`）を追加。Report タブの Model 入力欄の placeholder は、ツール ID を literal で比べる代わりに `SUMMARY_ALLOWED_TOOLS` の全ツール分の行を持つ `SUMMARY_MODEL_PLACEHOLDER_KEYS` から引くので、`opencode-v2` でも `provider/model` のヒントが出る（既存ツールのヒントの字は不変）。V2 のセッションの export 手段と本物の `opencode2` での生成確認は #4741。
+
+- **fix(terminal): 画面の能力を全ツール 1 つの表にし、OpenCode V2 の auto-follow・購読・単独ターミナル頁の漏れを修正** (#4703): ツールごとの画面の扱い（空行の圧縮・描画パネル行の保持・モバイルの折返し・auto-follow・購読の有無）を、`cliToolId === 'opencode'` の名前比較と「集合に入っている者だけ yes」の書き方から、`Readonly<Record<CLIToolType, TerminalSurfaceSpec>>`（`src/config/terminal-surface-spec.ts`）1 つに集約。各行に「測った出どころ（Issue・フィクスチャ）か未測定の理由」を必須にし、「入っていない＝no」の既定を無くした（新しいツールを足すと型で落ちる）。`getTerminalDisplayCompaction` は表を読むだけになり、`disableAutoFollow` の 3 つの写し（`SessionTile` / `TerminalSplitPaneContent` / `useWorktreeDetailController`）と `AgentInstancesPane` の購読ゲートは 1 つの関数に寄せた。**opencode-v2 は V1 と同じ全画面 TUI（`#2934`）なので**、auto-follow を止め、購読（pull/sse の source）を読むようにし、単独ターミナル頁のツール一覧に `OpenCode V2` を足した（`#4707` 項目 2・3）。**画面の振る舞いは opencode V1・claude・codex・gemini・copilot・antigravity・command-code・vibe-local で不変**（表の試験が全ツール × 全欄を直す前の値で固定）。opencode-v2 の圧縮 3 欄も V1 と同じ `true/true/frame` にした（`#2934` は同じ全画面ツールキット。`opencode-v2-live-2934` の起動直後は 200 行中 189 行が空、`opencode-v2-agent-mode-3038` のパレットは背景色の帯を描き、ペインは V1 と同じ 80 桁。12-04 の承認で `#2049` の試験の期待も v2 を足す向きに更新した）。あわせて `src/components`・`src/hooks`・`src/app` に新しい `cliToolId === '<ツール>'` の比較が増えたら落ちる静的ガードを追加（TypeScript の AST で、ツール ID の literal を相手にする `===`/`!==`/`==`/`!=`（左右・識別子名を問わず）・`switch` の `case`・配列/`Set` の `includes`/`has` を、型の包み（`as`・`satisfies`・括弧・`!`・`<T>x`）を外し、同じスコープの `const` の配列/`Set` も集合として読んで数え、ファイル＋囲む関数ごとの数と式の字面の理由つき許可リストに固定。目的はよくある形のうっかりで、別ファイルから import した集合・引数で渡す集合・動的な文字列・正規表現などは数えない既知の限界として試験の注に列挙）。モバイルのモデルのボタン（`#4707` 項目 1）は `cliToolId === 'opencode'` の分岐をやめ、`OpencodeQuickKeys` のクイックキーの表（`V2_GROUPS` などの `models`）から読むだけの `opencodeModelPickerKeys` に寄せた。opencode-v2 は `/model` を送らず、どの画面でも `Escape` 無しの `ctrl+x m` を 1 回の `/special-keys` で送る（承認の帯・質問の欄では `Escape` が答えになるため、画面を読み分けず一度も送らない）。（opencode V1・claude などの送信内容と、チャットのカードのモデルのキーは不変）
+
 ## [0.61.1] - 2026-12-03
 
 > **Highlight**: 0.61.0 の後の直しを集めた patch。`ask --headless` が錠を取れないとき Node の生の例外とスタックを出していたのを、錠を読めない時と同じ 1 行の理由と exit 1 に揃えた（#4723）。UAT・`daily.sh`・手動の `run.ts` が共有する実行の錠の既定の置き場を、TMPDIR によらず `/tmp/commandmate-run.lock` の 1 か所にした（#4683。切り替えの間、古い版が TMPDIR の錠で走っていると新しい版が古い run を止めうる既知の限界と、移行の手順を下の Fixed に書いた）。あわせて、AI から agy へ頼めるのは `ask --headless` だけという運用の決まりを文書に書いた（#4698）。

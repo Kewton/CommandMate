@@ -1,0 +1,44 @@
+{
+  "version": "0.61.2",
+  "date": "2026-12-04",
+  "highlight": {
+    "ja": "OpenCode V2 が、画面と日次レポートで OpenCode と同じように扱われるようになりました。",
+    "en": "OpenCode V2 is now handled like OpenCode in the terminal views and in daily reports."
+  },
+  "added": [],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "OpenCode V2 の画面で、大量の空白行が出たり、スマホで表示が折り返して崩れたりする問題を直しました。",
+      "en": "Fixed OpenCode V2 terminals showing long runs of blank lines and breaking their layout on phones."
+    },
+    {
+      "ja": "OpenCode V2 の画面が、出力のたびに勝手に最下部へスクロールする問題を直しました。",
+      "en": "Fixed OpenCode V2 terminals jumping to the bottom on every new output."
+    },
+    {
+      "ja": "スマホで OpenCode V2 のモデル変更ボタンを押すと、正しくモデルの選択画面が開くようになりました。",
+      "en": "The model button on phones now opens the model picker for OpenCode V2."
+    },
+    {
+      "ja": "エージェント一覧に、OpenCode V2 のイベントの接続状態が表示されるようになりました。",
+      "en": "The agent list now shows the event connection status for OpenCode V2."
+    },
+    {
+      "ja": "単独のターミナル画面で OpenCode V2 を選べるようになりました。",
+      "en": "OpenCode V2 can now be selected on the standalone terminal page."
+    },
+    {
+      "ja": "日次レポートの生成で OpenCode V2 を選べるようになりました。",
+      "en": "OpenCode V2 can now be chosen when generating a daily report."
+    },
+    {
+      "ja": "OpenCode V2 だけが入った環境で、OpenCode のセッションの書き出しが誤ったコマンドを送らないようにしました。",
+      "en": "Session export no longer sends an OpenCode 1.x command to OpenCode V2 when only V2 is installed."
+    },
+    {
+      "ja": "初期設定で、OpenCode V2 が入っているかと版を確かめられるようになりました。",
+      "en": "Setup now checks whether OpenCode V2 is installed and shows its version."
+    }
+  ]
+}
