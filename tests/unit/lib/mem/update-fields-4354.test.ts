@@ -229,17 +229,26 @@ async function makeItem(world: Database.Database, kind: Kind, state: State, dest
     if (made.status !== 201) throw new Error(`fixture now: ${JSON.stringify(made.body)}`);
     return (made.body as MemWriteResponse).item.id;
   }
+  // Issue #4354 PR1c (STOP 1 ①): a decision without a destination is a row written before PR1c (I6),
+  // which `mem add` refuses now. It is made with one, then the destination is taken away straight in
+  // the database (its version kept): the row a store before PR1c held, the axis `dest=none` as it was.
+  // 人の判断待ち（#4354 PR1c STOP 1 ②）: the rows change=closeWhen × kind=decision × dest=none ×
+  // state=open (api・cli・screen) are refused by PR1c as destination_required (design §3.1: a write that
+  // touches the condition is judged on the values after it); their expectation here is not changed
+  // until the answer comes, so they are red after PR1c's implementation.
+  const legacyDecision = kind === 'decision' && dest === 'none';
   const made = await memAddItem(world, WT, {
     instanceId: 'claude',
     kind,
     text: ORIGINAL_TEXT,
     // A `next` has no default condition (CLOSE_WHEN_DEFAULTS): `manual`, as the oracle reads it.
     ...(kind === 'next' ? { closeWhen: 'manual' } : {}),
-    ...(dest === 'none' ? {} : { promoteTo: 'issue:#3' }),
+    ...(dest === 'none' && !legacyDecision ? {} : { promoteTo: 'issue:#3' }),
     ...(dest === 'issue:#3+quote' ? { quote: OLD_QUOTE, quoteAt: OLD_QUOTE_AT } : {}),
   });
   if (made.status !== 201) throw new Error(`fixture add: ${JSON.stringify(made.body)}`);
   const id = (made.body as MemWriteResponse).item.id;
+  if (legacyDecision) world.prepare('UPDATE mem_items SET promote_to = NULL WHERE id = ?').run(id);
   if (state === 'recorded' || state === 'promoted') {
     // As the existing tests make them (evaluate-4222.test.ts): the screen path of #4225 is not the subject.
     setState(world, id, state, true);

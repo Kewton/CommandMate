@@ -3822,8 +3822,8 @@ commandmate roles default codex --repo . --role reviewer
 
 ```bash
 commandmate mem now "<text>" [--close-when <cond>] [--evidence <ref>]
-commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond>] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>] [--evidence <ref>] [--key <key>]
-commandmate mem update <id> --if-version <n> [--text … | --stdin] [--close-when …] [--evidence …] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>]
+commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond> | --expires-at <ts>] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>] [--evidence <ref>] [--key <key>]
+commandmate mem update <id> --if-version <n> [--text … | --stdin] [--close-when … | --expires-at <ts>] [--evidence …] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>]
 commandmate mem close <id> [--reason "<text>"]
 commandmate mem list [--all] [--branch <name>] [--json]
 commandmate mem check [--branch <name>] [--json]
@@ -3842,12 +3842,13 @@ commandmate mem decisions <itemId> [--worktree <id> | --repository <id>] [--effe
 mem add の --close-when は kind が waiting / next / external のとき必須（無いと終了コード 2 で、何も保存しない）。decision / note は省略できる。
 
 - `--close-when` を省略すると `now` → `replaced`、`note` → `manual`、`decision` → 反映（promote）まで閉じない
+- **decision には行き先か期限が要る**（Issue #4354、**Breaking**）：`--promote-to`（`issue:#N`・`pr:#N`・`path:docs/<name>.md`）も `--expires-at <オフセット付き ISO 8601>` も無い decision は exit 2（`destination_required`、`field=promoteTo`）で、何も保存しない。行き先が無く期限だけの decision を**許可**と呼ぶ。期限は作成から 5 分後〜7 日後（`update` で延ばしても作成から 7 日まで。外れると exit 2 `invalid_close_when`、`reason=expiry_out_of_range`）。期限を過ぎた許可は、次の `list`・`check`・brief で `condition`（終わりの理由 `time-passed`）として閉じる。行き先のある decision は期限が来ても閉じない（従来どおり未反映として残る）。`--expires-at` は `--close-when` と一緒に付けられず（exit 2 `invalid_request`、`field=expiresAt`）、decision 以外にも付けられない。期限を付けられるのは期限つきで作った decision だけで、ほかの decision の `update` に付けると exit 2（`invalid_close_when`、`reason=expiry_not_allowed`）。この規則は `add` と、行き先・条件・期限を変える `update` にだけ掛かり、これより前に保存された行き先の無い decision は本文だけの `update` なら今までどおり直せる。画面の追加と handoff は期限を送らない
 - `--close-when`：`manual` ・ `replaced`（now だけ）・ `issue:[host/owner/repo]#N` ・ `pr:[host/owner/repo]#N[?state=merged|closed]` ・ `branch:<name>?merged=<ref>[&scope=local|remote]` ・ `branch:<name>?deleted` ・ `relay:<id>` ・ `worktree:<id>` ・ `session:task:<id>` ・ `session:verify:<run id>` ・ `session:schedule:<実行ログ id>` ・ `at:<オフセット付き ISO 8601>`。`session:` は CommandMate が終わりを記録している 3 種類だけ（tmux のセッション名・PID は受けない）。`branch:…?deleted` も書いた時点の tip を保存する（ref が無ければ空）
 - `update` / `close` ができるのは作成した instance（同じ世代）と人（画面）だけ。instance を消して同じ ID で作り直すと別の世代になり、前の項目は変えられない（exit 55）
 - `update` の `--promote-to`・`--quote`・`--quote-at` は、承認の前に決定の行き先と引用を直す口（Issue #4354）。検査は `add` と同じ（`path:` は下の「自由入力の欄の検査」と同じ 1 つの検査を通る）。`--quote` と `--quote-at` は組で、片方だけは exit 2（`invalid_request`、`field` は欠けたほう）。**行き先は取り替えられるが外せない**：`--promote-to ''`（API の `promoteTo: ''`・`null`）は、今の行に行き先があるかどうかに関わらず exit 2（`invalid_promote_to`、`reason=destination_removal`）で、何も変えない。**この 3 つは decision だけの欄**で、ほかの kind（`now` を含む）に付けると exit 2（`invalid_request`、`field` は最初に与えた欄）で何も変えない（ほかの kind の `--text`・`--close-when`・`--evidence` は今までどおり直せる）。直せるのは `open` の decision だけ（`recorded`・`promoted`・`closed` は exit 55 `state_forbids`）。直すと版が 1 つ上がるので、直す前に作った承認の差分は使えなくなる（`reapproval_required`）。画面の編集はこの 3 つを送らない
 - `--key` を付けた `add` は、同じ key・同じ内容の再送で最初の項目を返す（`replayed: true`）。中身が違えば exit 54
 - `purge` は `--confirm` が無いと何も消さず、消える件数だけを出す。`recorded` / `promoted` の決定は `--include-decisions` が無いと対象にしない。**直近 24 時間に閉じた決定は、どの指定（`--include-decisions` を含む）でも消さず、件数にも入れない**（終わった許可・取り下げた決定を人が見られる窓。24 時間を過ぎると消せる。Issue #4354）。Agent のセッションの中からは断る（exit 55）
-- 件数の警告（`mem list` の `warnings`・`check --suggest` の `open_count`）の decision は、`open` と `recorded` だけを数える。`promoted`（反映済み）は数えない（Issue #4354）
+- 件数の警告（`mem list` の `warnings`・`check --suggest` の `open_count`）の decision は、`open` と `recorded` だけを数える。`promoted`（反映済み）と、期限を過ぎた許可（まだ閉じていなくても）は数えない（Issue #4354）
 - `mem list` の行の印：`expired` は decision の `at` の時刻を過ぎた（読むだけの時刻の比較で、閉じはしない）。`promote-to-refused:<理由>` は保存済みの行き先が使えない（下の「自由入力の欄の検査」。`--json` は `expired: true`・`promoteToRefusal`。Issue #4354）
 
 ### 閉じる条件の評価（Issue #4222）
@@ -3881,7 +3882,8 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 | `open_count` | ブランチの open の項目が警告の数に達した（`mem list` の警告と同じ式） |
 | `ref_unknown` | 条件の参照先が見つからない（`not_found` / `relay_not_found`。`--quiet` では見ない） |
 | `evidence_missing` | `evidence` の `path:` が今は無い（symlink も無い扱い） |
-| `decision_no_destination` | `open` の decision に記録の行き先（`promote_to`）が無い |
+| `decision_no_destination` | `open` の decision に記録の行き先（`promote_to`）も期限も無い（許可は除く） |
+| `decision_grant_expired` | 期限を過ぎた許可（行き先が無く期限つきの `open` の decision）がある。`mem list` で閉じる（Issue #4354） |
 
 - 対象は、自分が作成者の項目（同じ instance の世代。作業木の ID を改名しても外れない）と、人が画面で書いた項目。**書くべきだったのに書かれていない意図までは見つけません**（書かれた項目の状態と、空の `now` だけを見る）
 - 出す文は code ごとの固定の文と ID・版だけで、項目の本文・ブランチ名は出しません。`--json` の `branch` は brief と同じ置き換え（秘密らしい・見えない文字を含むブランチは `null`）
@@ -3902,7 +3904,7 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 |:------:|------|
 | 0 | 成功（`--key` の再送で既存を返したときも） |
 | 1 | サーバーに届かない |
-| 2 | 入力の不正（`invalid_close_when` / `control_char` / `secret_like` / `too_long` / `absolute_path` / `outside_repository` / `symlink` / `sensitive_path` / `invalid_evidence` / `invalid_promote_to` / `invalid_key` / `target_required` など）。何も保存していない |
+| 2 | 入力の不正（`invalid_close_when` / `control_char` / `secret_like` / `too_long` / `absolute_path` / `outside_repository` / `symlink` / `sensitive_path` / `invalid_evidence` / `invalid_promote_to` / `destination_required` / `invalid_key` / `target_required` など）。何も保存していない |
 | 50 | `disabled`：そのブランチの mode が `off` か `derived`。何も保存していない（`check` は照会もしない） |
 | 51 | `version_conflict`：`--if-version` が今の版と違う。今保存されている項目を返す |
 | 52 | `not_registered` / `item_not_found` / `instance_not_found` / `branch_unresolved` |

@@ -32,7 +32,8 @@ import { getInstanceIncarnation, getOrCreateWorktreeIncarnation, startInstanceIn
 import { MEM_SECRET_RULES_VERSION } from '@/lib/mem/secret-scan';
 import { findWithheld, type MemRecord } from '@/lib/mem/present';
 import { memTransition } from '@/lib/mem/transitions';
-import type { CheckedPromoteTo } from '@/lib/mem/validate';
+import { readStoredCloseWhen } from '@/lib/mem/close-when';
+import { checkDecisionDestinationRule, isMarkedExpiry, type CheckedPromoteTo, type MemExpiryRefusal } from '@/lib/mem/validate';
 
 // ===========================================================================
 // Settings (§4・§9.4・§11.1)
@@ -328,7 +329,10 @@ export type MemStoreFailure =
   | { ok: false; code: 'not_owner'; current: MemRecord }
   | { ok: false; code: 'state_forbids'; current: MemRecord }
   | { ok: false; code: 'duplicate_key'; itemId: string; version: number }
-  | { ok: false; code: 'limit_exceeded'; kind: MemKind; limit: number };
+  | { ok: false; code: 'limit_exceeded'; kind: MemKind; limit: number }
+  /** Issue #4354 PR1c: the rule of a decision's destination (`checkDecisionDestinationRule`), nothing written. */
+  | { ok: false; code: 'destination_required' }
+  | { ok: false; code: 'invalid_close_when'; reason: MemExpiryRefusal };
 
 interface ItemRow {
   id: string;
@@ -606,17 +610,35 @@ const scopeClause = (scope: MemScope, alias = ''): { sql: string; params: unknow
 };
 
 /**
+ * A grant whose expiry has come (Issue #4354 PR1c, design §3.4), in SQL: `open`, no destination, and
+ * a readable condition `{ schema: 1, type: 'at', expires: true, epochMs <= now }`. The CASE keeps an
+ * unreadable condition (`json_valid` false, or NULL) from being parsed at all, and the COALESCE turns
+ * a missing key into "not an expired grant", so such a row is counted. One `?`: the clock.
+ */
+const EXPIRED_GRANT_SQL = `(state = 'open' AND promote_to IS NULL AND COALESCE(CASE WHEN json_valid(close_when) THEN
+    json_extract(close_when, '$.schema') = 1 AND json_extract(close_when, '$.type') = 'at'
+    AND json_type(close_when, '$.expires') = 'true' AND json_extract(close_when, '$.epochMs') <= ?
+  ELSE 0 END, 0))`;
+
+/**
  * The open items of `kind` on the branch: the count of the warning and the limit (§8.3).
  *
  * Issue #4354 (design `mem-approval-4354.md` §3.3・§3.4): a `promoted` decision is reflected and
- * waits for nobody, so a decision counts only while `open` or `recorded`. Other kinds count every
- * state but `closed`, as before.
+ * waits for nobody, so a decision counts only while `open` or `recorded`; a grant whose expiry has
+ * come (PR1c) is not counted either, even before the evaluation closes it ({@link EXPIRED_GRANT_SQL},
+ * a comparison of the clock only). Other kinds count every state but `closed`, as before.
  */
-export function countOpenItems(db: Database.Database, scope: MemScope, kind: MemKind): number {
+export function countOpenItems(db: Database.Database, scope: MemScope, kind: MemKind, now: number = Date.now()): number {
   const where = scopeClause(scope);
-  const states = kind === 'decision' ? "state IN ('open','recorded')" : "state != 'closed'";
+  if (kind === 'decision') {
+    return (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM mem_items WHERE ${where.sql} AND kind = ? AND state IN ('open','recorded') AND NOT ${EXPIRED_GRANT_SQL}`)
+        .get(...where.params, kind, now) as { n: number }
+    ).n;
+  }
   return (
-    db.prepare(`SELECT COUNT(*) AS n FROM mem_items WHERE ${where.sql} AND kind = ? AND ${states}`).get(...where.params, kind) as {
+    db.prepare(`SELECT COUNT(*) AS n FROM mem_items WHERE ${where.sql} AND kind = ? AND state != 'closed'`).get(...where.params, kind) as {
       n: number;
     }
   ).n;
@@ -664,7 +686,17 @@ export function getMemRecord(db: Database.Database, id: string): MemRecord | nul
   return row ? recordFromItem(row) : null;
 }
 
-/** `mem add`: one item, with its key (§5.4) and the open limit (§8.1). */
+/** The store's answer for a refusal of {@link checkDecisionDestinationRule}. */
+function ruleFailure(refused: NonNullable<ReturnType<typeof checkDecisionDestinationRule>>): MemStoreFailure {
+  return refused.code === 'destination_required'
+    ? { ok: false, code: 'destination_required' }
+    : { ok: false, code: 'invalid_close_when', reason: refused.reason };
+}
+
+/**
+ * `mem add`: one item, with its key (§5.4) and the open limit (§8.1). A decision passes the rule of
+ * its destination first (Issue #4354 PR1c): a marked expiry in `input.closeWhen` is its `expiresAt`.
+ */
 export function createMemItem(
   db: Database.Database,
   actor: MemActor,
@@ -673,6 +705,17 @@ export function createMemItem(
   now: number = Date.now()
 ): { ok: true; record: MemRecord; replayed: boolean } | MemStoreFailure {
   return db.transaction(() => {
+    // Issue #4354 PR1c (design §3.1, I7): the rule of a decision's destination, first, before anything
+    // (the instance's incarnation included) is written.
+    if (input.kind === 'decision') {
+      const closeWhen = readStoredCloseWhen(input.closeWhen);
+      const refused = checkDecisionDestinationRule(
+        null,
+        { promoteTo: input.promoteTo, closeWhen, createdAt: now, touchesRule: true, expiresAtGiven: isMarkedExpiry(closeWhen) },
+        now
+      );
+      if (refused) return ruleFailure(refused);
+    }
     const settled = settleActorIncarnation(db, actor, now);
     if (!settled.ok) return { ok: false as const, code: 'instance_not_found' as const, reason: 'incarnation_changed' as const };
     const worktreeIncarnation = getOrCreateWorktreeIncarnation(db, actor.worktreeId, now);
@@ -711,7 +754,7 @@ export function createMemItem(
     }
 
     const limit = MEM_OPEN_LIMITS[input.kind].max;
-    if (limit !== null && countOpenItems(db, scope, input.kind) >= limit) {
+    if (limit !== null && countOpenItems(db, scope, input.kind, now) >= limit) {
       return { ok: false as const, code: 'limit_exceeded' as const, kind: input.kind, limit };
     }
 
@@ -934,6 +977,24 @@ export function updateMemItem(
       return { ok: true as const, record: recordFromSlot(findSlotByItem(db, itemId)!) };
     }
     const row = findItemRow(db, itemId)!;
+    if (current.kind === 'decision') {
+      // Issue #4354 PR1c (design §3.1, D2・I6): judged on the row read here and the values after the
+      // update, only when it touches the destination, the condition or the expiry. A marked expiry in
+      // `patch.closeWhen` is the update's `expiresAt` (`--close-when` never writes the mark).
+      const nextCloseWhen = patch.closeWhen !== undefined ? readStoredCloseWhen(patch.closeWhen) : readStoredCloseWhen(row.close_when);
+      const refused = checkDecisionDestinationRule(
+        { promoteTo: row.promote_to, closeWhen: readStoredCloseWhen(row.close_when), createdAt: row.created_at },
+        {
+          promoteTo: patch.promoteTo ?? row.promote_to,
+          closeWhen: nextCloseWhen,
+          createdAt: row.created_at,
+          touchesRule: patch.promoteTo !== undefined || patch.closeWhen !== undefined,
+          expiresAtGiven: patch.closeWhen !== undefined && isMarkedExpiry(nextCloseWhen),
+        },
+        now
+      );
+      if (refused) return ruleFailure(refused);
+    }
     db.prepare(
       `UPDATE mem_items SET text = ?, close_when = ?, evidence = ?, promote_to = ?, quote = ?, quote_at = ?, updated_at = ?,
          version = version + 1, updated_by = ?, updated_by_instance = ?, checked_rules_version = ? WHERE id = ?`
@@ -1158,6 +1219,10 @@ export function purgeMem(
  * `condition` transition closes (a decision only once promoted, §5). A `now` moves
  * out of its slot as `condition`. Runs inside the caller's transaction, which writes
  * the record and the notice with it (`mem-close-db.ts`). null when nothing was closed.
+ *
+ * Issue #4354 PR1c (design `mem-approval-4354.md` §3.2): a grant (a decision, `open`, no destination,
+ * a marked expiry) closes too (`expire`). The destination and the mark are read from the row here,
+ * apart from the version's check (A P2-6): a row given a destination without its version stays open.
  */
 export function closeMemItemByCondition(
   db: Database.Database,
@@ -1167,7 +1232,10 @@ export function closeMemItemByCondition(
 ): MemRecord | null {
   const current = getMemRecord(db, itemId);
   if (!current || current.version !== expected.version || current.closeWhen !== expected.closeWhen) return null;
-  if (!memTransition(current.kind, current.state, 'condition').ok) return null;
+  if (!memTransition(current.kind, current.state, 'condition').ok) {
+    const facts = { hasDestination: current.promoteTo !== null, markedExpiry: isMarkedExpiry(readStoredCloseWhen(current.closeWhen)) };
+    if (!memTransition(current.kind, current.state, 'expire', facts).ok) return null;
+  }
   const slot = findSlotByItem(db, itemId);
   if (slot) {
     archiveSlot(db, slot, 'condition', 'server', now);

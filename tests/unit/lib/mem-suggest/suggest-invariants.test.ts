@@ -301,8 +301,11 @@ describe('I-F2: 1,001 keys three times, and a restart', () => {
     for (const pair of pairs) {
       const root = path.join(w.dir, pair.worktreeId);
       writeFileSync(path.join(root, `ev-${pair.instanceId}.txt`), 'x');
+      // Issue #4354 PR1c: a decision is made with a destination or an expiry (design §3.1). A grant whose
+      // expiry has passed by the rounds keeps one decision prompt per pair (decision_grant_expired takes
+      // the place decision_no_destination had), so the keys stay 6 per pair.
       for (const [kind, extra] of [
-        ['decision', {}],
+        ['decision', { expiresAt: new Date(w.t + 60 * 60 * 1000).toISOString() }],
         ['next', { closeWhen: 'manual' }],
         ['note', { evidence: [`path:ev-${pair.instanceId}.txt`] }],
       ] as const) {
@@ -390,7 +393,8 @@ describe('I-F4: the awaits and what they ask', () => {
 describe('I-F7: what is shown carries no free input', () => {
   it('item text, a secret-like value, U+202E and a BOM never reach the answer; a secret-like branch is replaced', async () => {
     const marker = 'MARKER-4226-TEXT';
-    const decision = await addItem('decision');
+    // Issue #4354 PR1c: a decision is made with a destination (design §3.1).
+    const decision = await addItem('decision', { promoteTo: 'issue:#3' });
     await addItem('next', { closeWhen: 'manual', text: marker });
     // Stored as it is (the entrance refuses controls; a stored value is what the exit must not repeat).
     w.db.prepare('UPDATE mem_items SET text = ? WHERE id = ?').run(`${marker} \u202Eevil\uFEFF`, decision.id);
@@ -472,7 +476,7 @@ describe('I-F10: the rules read the store, not the list, and bind results by ver
   });
 
   it('(7) a decision updated to v2 while v1’s condition was asked: no unreflected prompt, version_changed', async () => {
-    const decision = await addItem('decision', { closeWhen: 'issue:#1' });
+    const decision = await addItem('decision', { closeWhen: 'issue:#1', promoteTo: 'issue:#3' });
     w.fake.handler = async () => {
       await memUpdateItem(w.db, 'wt-1', decision.id, { instanceId: 'claude', ifVersion: decision.version, closeWhen: 'issue:#2' }, w.deps());
       return issueClosed();

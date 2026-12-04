@@ -2963,8 +2963,8 @@ Off by default. The mode (`off` / `derived` / `on`) is set on **the "mem" of eac
 
 ```bash
 commandmate mem now "<text>" [--close-when <cond>] [--evidence <ref>]
-commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond>] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>] [--evidence <ref>] [--key <key>]
-commandmate mem update <id> --if-version <n> [--text … | --stdin] [--close-when …] [--evidence …] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>]
+commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond> | --expires-at <ts>] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>] [--evidence <ref>] [--key <key>]
+commandmate mem update <id> --if-version <n> [--text … | --stdin] [--close-when … | --expires-at <ts>] [--evidence …] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>]
 commandmate mem close <id> [--reason "<text>"]
 commandmate mem list [--all] [--branch <name>] [--json]
 commandmate mem check [--branch <name>] [--json]
@@ -2983,12 +2983,13 @@ commandmate mem decisions <itemId> [--worktree <id> | --repository <id>] [--effe
 --close-when of "mem add": required for kind waiting / next / external (without it: exit 2, nothing stored); optional for decision / note.
 
 - With `--close-when` omitted, `now` → `replaced`, `note` → `manual`, `decision` → open until promoted
+- **A decision needs a destination or an expiry** (Issue #4354, **Breaking**): a decision with neither `--promote-to` (`issue:#N`, `pr:#N`, `path:docs/<name>.md`) nor `--expires-at <ISO 8601 with an offset>` is refused with exit 2 (`destination_required`, `field=promoteTo`) and nothing is stored. A decision with an expiry and no destination is a **grant**. Its expiry is 5 minutes to 7 days after its creation (an `update` cannot push it past 7 days from the creation; outside, exit 2 `invalid_close_when`, `reason=expiry_out_of_range`). A grant past its expiry is closed by the next `list`, `check` or brief as `condition` (end reason `time-passed`); a decision with a destination is not closed by its expiry (it stays unreflected, as before). `--expires-at` is not given with `--close-when` (exit 2 `invalid_request`, `field=expiresAt`) nor to another kind. Only a decision made with an expiry takes a new one; on another decision's `update` it is exit 2 (`invalid_close_when`, `reason=expiry_not_allowed`). The rule applies to `add` and to an `update` that changes the destination, the condition or the expiry, so a decision stored without a destination before it is still edited as before by a text-only `update`. The screen's add and handoff send no expiry
 - `--close-when`: `manual` · `replaced` (now only) · `issue:[host/owner/repo]#N` · `pr:[host/owner/repo]#N[?state=merged|closed]` · `branch:<name>?merged=<ref>[&scope=local|remote]` · `branch:<name>?deleted` · `relay:<id>` · `worktree:<id>` · `session:task:<id>` · `session:verify:<run id>` · `session:schedule:<execution log id>` · `at:<ISO 8601 with an offset>`. `session:` takes only the three runs CommandMate records the end of (no tmux session name, no PID). `branch:…?deleted` also stores the tip at the time of writing (empty when the ref does not exist)
 - Only the instance that wrote an item (its same incarnation) and a person (on the screen) may `update` / `close` it. An instance removed and made again under the same id is another incarnation and cannot change the earlier items (exit 55)
 - `update`'s `--promote-to`, `--quote` and `--quote-at` correct a decision's destination and quote before it is approved (Issue #4354). They are checked as `add` checks them (a `path:` goes through the one check under "Checks on the free fields" below). `--quote` and `--quote-at` go together: one of them alone is exit 2 (`invalid_request`, `field` naming the missing one). **A destination can be replaced, not removed**: `--promote-to ''` (the API's `promoteTo: ''` or `null`) is exit 2 (`invalid_promote_to`, `reason=destination_removal`) whether or not the item has a destination now, and changes nothing. **The three are a decision's only**: on any other kind (`now` included) they are exit 2 (`invalid_request`, `field` naming the first one given) and nothing changes (another kind's `--text`, `--close-when` and `--evidence` are corrected as before). Only an `open` decision can be corrected (`recorded`, `promoted` and `closed` are exit 55 `state_forbids`). A correction raises the version by one, so an approval diff made before it can no longer be used (`reapproval_required`). The screen's edit does not send the three
 - `add` with `--key` answers the first item to a retry with the same key and content (`replayed: true`); different content is exit 54
 - `purge` deletes nothing without `--confirm` and shows the counts. Recorded / promoted decisions are left out unless `--include-decisions`. **A decision closed within the last 24 hours is never purged, whatever the options (`--include-decisions` too), and is not counted** (the window in which a person can see the grants that ended and the decisions withdrawn; it can be purged once 24 hours have passed. Issue #4354). Refused from inside an agent session (exit 55)
-- The warning counts (`mem list`'s `warnings`, `check --suggest`'s `open_count`) count a decision only while `open` or `recorded`; a `promoted` (reflected) one is not counted (Issue #4354)
+- The warning counts (`mem list`'s `warnings`, `check --suggest`'s `open_count`) count a decision only while `open` or `recorded`; a `promoted` (reflected) one and a grant past its expiry (closed or not yet) are not counted (Issue #4354)
 - Marks on a `mem list` line: `expired` — the time of a decision's `at` has passed (a comparison of times on reading; nothing is closed). `promote-to-refused:<reason>` — the stored destination cannot be used (see "Checks on the free fields"; `--json` carries `expired: true` and `promoteToRefusal`. Issue #4354)
 
 ### Evaluating the close conditions (Issue #4222)
@@ -3022,7 +3023,8 @@ Conditions are **evaluated when read** (`mem list`, `mem check`, the brief); not
 | `open_count` | The open items of the branch reached the warning count (the same formula as `mem list`'s warning) |
 | `ref_unknown` | A condition's reference is not found (`not_found` / `relay_not_found`; not with `--quiet`) |
 | `evidence_missing` | A `path:` of `evidence` is gone (a symbolic link counts as gone) |
-| `decision_no_destination` | An `open` decision has no destination (`promote_to`) |
+| `decision_no_destination` | An `open` decision has neither a destination (`promote_to`) nor an expiry (grants are left out) |
+| `decision_grant_expired` | A grant (an `open` decision with an expiry and no destination) is past its expiry; `mem list` closes it (Issue #4354) |
 
 - It looks at items you wrote (the same incarnation of the instance; a rename of the worktree id keeps them) and items a person wrote on the screen. **It does not find an intention that should have been written and was not** (it sees the state of what is written, and an empty `now`)
 - What it prints is a fixed sentence per code with ids and versions; never an item's text or a branch name. `branch` in `--json` is replaced as the brief does (`null` for a branch with a secret-like value or invisible characters)
@@ -3043,7 +3045,7 @@ Every free field (`text`, `quote`, `evidence`, `promote_to`, `reason`) is checke
 |:----:|---------|
 | 0 | Done (also a `--key` retry answering the existing item) |
 | 1 | The server cannot be reached |
-| 2 | Invalid input (`invalid_close_when` / `control_char` / `secret_like` / `too_long` / `absolute_path` / `outside_repository` / `symlink` / `sensitive_path` / `invalid_evidence` / `invalid_promote_to` / `invalid_key` / `target_required`, …); nothing stored |
+| 2 | Invalid input (`invalid_close_when` / `control_char` / `secret_like` / `too_long` / `absolute_path` / `outside_repository` / `symlink` / `sensitive_path` / `invalid_evidence` / `invalid_promote_to` / `destination_required` / `invalid_key` / `target_required`, …); nothing stored |
 | 50 | `disabled`: the branch's mode is `off` or `derived`; nothing stored (`check` asks nothing either) |
 | 51 | `version_conflict`: `--if-version` is not the current version; the stored item is returned |
 | 52 | `not_registered` / `item_not_found` / `instance_not_found` / `branch_unresolved` |

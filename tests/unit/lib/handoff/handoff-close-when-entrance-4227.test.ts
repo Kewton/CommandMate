@@ -66,7 +66,10 @@ const answerOf = (outcome: { status: number; body: unknown }): Answer => {
 async function bothAnswers(kind: string, closeWhen: string | undefined, url: string | null): Promise<{ propose: Answer; add: Answer }> {
   const deps = { ...w.deps(), git: { originUrl: async () => url, refTip: async () => SHA } };
   const created = { request: { id: await requestId() } };
-  const base = { instanceId: 'claude', kind, text: `t-${kind}`, ...(closeWhen === undefined ? {} : { closeWhen }) };
+  // Issue #4354 PR1c: a decision is made with a destination (a decision without one is refused by the
+  // store, design §3.1), so the two entrances are compared on the condition alone, as before.
+  const destination = kind === 'decision' ? { promoteTo: 'issue:#3' } : {};
+  const base = { instanceId: 'claude', kind, text: `t-${kind}`, ...destination, ...(closeWhen === undefined ? {} : { closeWhen }) };
   const propose = answerOf(await handoffPropose(w.db, WT, created.request.id, { op: 'add', ...base }, deps));
   const add = answerOf(await memAddItem(w.db, WT, base, deps));
   return { propose, add };

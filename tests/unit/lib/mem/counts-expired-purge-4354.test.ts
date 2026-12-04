@@ -95,7 +95,9 @@ afterEach(() => {
 
 describe('§3.3・§3.4: promoted is out of the open count', () => {
   it('a decision counts while open or recorded, not once promoted or closed', async () => {
-    const ids = [await add('decision'), await add('decision'), await add('decision'), await add('decision')];
+    // Issue #4354 PR1c: a decision is made with a destination (design §3.1).
+    const dest = { promoteTo: 'issue:#1' };
+    const ids = [await add('decision', dest), await add('decision', dest), await add('decision', dest), await add('decision', dest)];
     setState(ids[1], 'recorded');
     setState(ids[2], 'promoted');
     closeAt(ids[3], HOUR);
