@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * The mouth's own tests (Issue #4740 M3).
  *
@@ -11,12 +12,30 @@
  * cannot see (`.resolves` / `toThrow` wrapping a mutant's TypeError). The P2-1
  * cases check the undo from the outer it's `onTestFinished`.
  *
+ * The invariants are pinned by the `I-R` (undo registered before apply, no
+ * apply outside a test, the undo runs exactly once on every path) and `I-K`
+ * (a closed set of comparison failures; everything else, jest-dom's type
+ * errors included, is not-assertion) cases. The file runs in jsdom so that
+ * jest-dom's matchers meet real elements.
+ *
  * A failure of the mouth is never read as "it threw": {@link lipFailure} holds
  * the thrown value to `name === 'AssertionError'` and to the key words of the
  * message (the kind slug, the mutant's name, the check's name).
  */
 
-import { afterEach, assert, chai, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { getByTestId } from '@testing-library/dom';
+import {
+  afterEach,
+  assert,
+  beforeAll,
+  beforeEach,
+  chai,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import { getCurrentTest } from 'vitest/suite';
 import {
   expectKilledByAssertion,
@@ -552,5 +571,199 @@ describe('expectKilledByAssertion: what the mouth cannot tell apart (limit)', ()
       'add removed',
       'TypeError',
     );
+  });
+});
+
+describe('I-R: outside a test the mouth does not apply', () => {
+  const seen = { applies: 0, mark: 'original', err: undefined as unknown };
+  beforeAll(async () => {
+    seen.err = await expectKilledByAssertion({
+      mutant: {
+        name: 'applied in beforeAll',
+        apply: () => {
+          seen.applies += 1;
+          seen.mark = 'mutated';
+          return () => {
+            seen.mark = 'original';
+          };
+        },
+      },
+      killedBy: () => expect(seen.mark).toBe('original'),
+    }).then(
+      () => 'resolved',
+      (e: unknown) => e,
+    );
+  });
+
+  it('I-R: called from beforeAll it never applies and fails with its own AssertionError', () => {
+    expect({ applies: seen.applies, mark: seen.mark }).toEqual({ applies: 0, mark: 'original' });
+    expect(seen.err).toBeInstanceOf(Error);
+    const { name, message } = seen.err as Error;
+    expect(name).toBe('AssertionError');
+    expect(message).toContain('applied in beforeAll');
+    expect(message).toContain('not inside a test');
+  });
+});
+
+describe('I-R: after apply the undo runs exactly once on every path', () => {
+  type Box = { value: number; undos: number };
+  function boxMutant(box: Box, undoThrows = false): Mutant {
+    return {
+      name: 'box value 2',
+      apply: () => {
+        box.value = 2;
+        return () => {
+          box.value = 1;
+          box.undos += 1;
+          if (undoThrows) throw new Error('cannot restore');
+        };
+      },
+    };
+  }
+  const paths: Array<[string, (box: Box) => Partial<KilledByAssertionSpec>, boolean, string]> = [
+    ['killed', (box) => ({ killedBy: () => expect(box.value).toBe(1) }), false, 'resolved'],
+    [
+      'survived',
+      (box) => ({ killedBy: () => expect(typeof box.value).toBe('number') }),
+      false,
+      'survived',
+    ],
+    [
+      'not-assertion',
+      (box) => ({
+        killedBy: () => {
+          if (box.value === 2) throw new TypeError('t');
+        },
+      }),
+      false,
+      'not-assertion',
+    ],
+    [
+      'unreached failing',
+      (box) => ({
+        killedBy: () => expect(box.value).toBe(1),
+        unreached: [{ name: 'value is 1', check: () => expect(box.value).toBe(1) }],
+      }),
+      false,
+      'unreached',
+    ],
+    [
+      'undo throwing',
+      (box) => ({ killedBy: () => expect(box.value).toBe(1) }),
+      true,
+      'restore-failed',
+    ],
+  ];
+  it.each(paths)('I-R: the undo runs once after %s', async (_label, partial, undoThrows, kind) => {
+    const box: Box = { value: 1, undos: 0 };
+    // Registered before the mouth, so it runs after the mouth's own handler.
+    onTestFinished(() => {
+      expect(box).toEqual({ value: 1, undos: 1 });
+    });
+    const outcome = await expectKilledByAssertion({
+      mutant: boxMutant(box, undoThrows),
+      killedBy: () => undefined,
+      ...partial(box),
+    }).then(
+      () => 'resolved',
+      (e: unknown) => (e instanceof Error ? `${e.name} ${e.message}` : String(e)),
+    );
+    expect(outcome).toContain(kind);
+    expect(box).toEqual({ value: 1, undos: 1 });
+  });
+});
+
+describe('I-K: only the closed set counts as a comparison failure', () => {
+  class HtmlElementTypeError extends Error {}
+  class NodeTypeError extends Error {}
+  class ExtraTypeError extends TypeError {}
+  const renamed = Object.assign(new Error('renamed'), { name: 'ComparisonError' });
+  const caught = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (err) {
+      return err;
+    }
+    return 'no failure';
+  };
+  it.each([
+    ['AssertionError (chai)', new chai.AssertionError('x'), 'assertion'],
+    ['JestExtendError (expect.extend)', caught(() => probe(1).toBeKilledProbeSum(2)), 'assertion'],
+    [
+      'object matcherResult',
+      Object.assign(new Error('m'), { matcherResult: { pass: false } }),
+      'assertion',
+    ],
+    ['an HtmlElementTypeError-shaped Error', new HtmlElementTypeError('h'), 'other'],
+    ['a NodeTypeError-shaped Error', new NodeTypeError('n'), 'other'],
+    ['an Error renamed ComparisonError', renamed, 'other'],
+    ['a TypeError subclass', new ExtraTypeError('t'), 'other'],
+    ["jest-dom's toBeInTheDocument(null)", caught(() => expect(null).toBeInTheDocument()), 'other'],
+    [
+      "jest-dom's toHaveTextContent on a string",
+      caught(() => expect('str').toHaveTextContent('x')),
+      'other',
+    ],
+  ])('I-K: %s → %s', (_label, value, expected) => {
+    expect(isAssertionFailure(value) ? 'assertion' : 'other').toBe(expected);
+  });
+});
+
+describe('I-K: jest-dom through the mouth', () => {
+  let el: HTMLElement;
+  beforeEach(() => {
+    el = document.createElement('span');
+    el.dataset.testid = 'sum';
+    el.textContent = '3';
+    document.body.append(el);
+  });
+  afterEach(() => {
+    el.remove();
+  });
+  const elementRemoved: Mutant = {
+    name: 'sum element removed',
+    apply: () => {
+      el.remove();
+      return () => {
+        document.body.append(el);
+      };
+    },
+  };
+  const query = (): HTMLElement | null => document.querySelector('[data-testid="sum"]');
+
+  it('limit: toBeInTheDocument on a removed (null) element is not-assertion', async () => {
+    await lipFailure(
+      { mutant: elementRemoved, killedBy: () => expect(query()).toBeInTheDocument() },
+      'not-assertion',
+      'sum element removed',
+      'toBeInTheDocument',
+    );
+  });
+
+  it('positive: not.toBeNull first, then toBeInTheDocument, counts as killed', async () => {
+    await expectKilledByAssertion({
+      mutant: elementRemoved,
+      killedBy: () => {
+        const found = query();
+        expect(found).not.toBeNull();
+        expect(found).toBeInTheDocument();
+      },
+    });
+    expect(query()).toBe(el);
+  });
+
+  it('positive: getBy… then toHaveTextContent counts as killed', async () => {
+    await expectKilledByAssertion({
+      mutant: {
+        name: 'sum text -1',
+        apply: () => {
+          el.textContent = '-1';
+          return () => {
+            el.textContent = '3';
+          };
+        },
+      },
+      killedBy: () => expect(getByTestId(document.body, 'sum')).toHaveTextContent('3'),
+    });
   });
 });
