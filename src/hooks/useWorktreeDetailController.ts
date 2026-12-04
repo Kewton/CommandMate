@@ -49,6 +49,7 @@ import { useConfirm } from '@/components/ui/ConfirmDialog';
 import { useAutoYes } from '@/hooks/useAutoYes';
 import type { AutoYesDecisionPublished } from '@/types/auto-yes-decision';
 import { buildPromptResponseBody } from '@/lib/prompt-response-body-builder';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
   readPromptResponseReply,
@@ -64,6 +65,7 @@ import {
 import { useAppUpdate } from '@/contexts/AppUpdateContext';
 import { type AutoYesToggleParams } from '@/components/worktree/AutoYesToggle';
 import { isReleasedByRestart, type AutoYesStopReason } from '@/config/auto-yes-config';
+import { shouldDisableAutoFollow } from '@/config/terminal-surface-spec';
 import type { AutoYesInstanceSummary } from '@/types/auto-yes';
 import { parseToolPolicyRefusal, ToolPolicyRefusalError } from '@/lib/tool-policy/refusal-view';
 import { DEFAULT_AUTO_YES_ANSWER_MODE, isAutoYesAnswerMode } from '@/types/auto-yes-answer-mode';
@@ -1492,10 +1494,11 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
     }
   }, [displayedInstances, activeInstanceId, activeCliTab, setActiveCliTab]);
 
-  // Issue #379: Disable auto-follow for full-screen TUI tools (OpenCode, Copilot).
-  // These tools render in alternate screen mode where menus appear at the top.
-  // Auto-following new content to bottom would hide these menus.
-  const disableAutoFollow = activeCliTab === 'opencode' || activeCliTab === 'copilot';
+  // Issue #379 / #4703 (K13): disable auto-follow for full-screen TUI tools
+  // (OpenCode V1/V2, Copilot). These render in alternate screen mode where menus
+  // appear at the top; auto-following new content to bottom would hide them. The
+  // per-tool answer is one table column, not a named comparison here.
+  const disableAutoFollow = shouldDisableAutoFollow(activeCliTab);
 
   /**
    * Issue #869: Callback for AgentSettingsPane to update the agent instance
@@ -1946,7 +1949,9 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
+            // Issue #4684 PR2: a new key for each press (each call); the network's own resend of this
+            // request carries the same body, so the same key, and the server answers it with this one's.
+            body: JSON.stringify({ ...requestBody, operationKey: newSendOperationKey() }),
           },
           handoffPageOperationOptions(operation),
         );

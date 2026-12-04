@@ -16,6 +16,7 @@ import { render, screen, fireEvent, within, waitFor } from '@testing-library/rea
 import fs from 'fs';
 import path from 'path';
 import type { ChatMessage } from '@/types/models';
+import { SEND_OPERATION_KEY_PATTERN } from '@/types/send-operation-key';
 
 vi.mock('@/components/worktree/ChatTranscript', () => ({
   ChatTranscript: ({ messages }: { messages: Array<{ id: string }> }) => (
@@ -153,6 +154,7 @@ describe('[#3139] 各操作が正しい planReviewAction で API を呼ぶ', () 
       planReviewAction: 'comment',
       cliTool: 'command-code',
       answer: 'テストを先に書く手順にして',
+      operationKey: expect.stringMatching(SEND_OPERATION_KEY_PATTERN),
     });
     // ピン留めできたら欄は空に戻る。
     await waitFor(() =>
@@ -162,7 +164,7 @@ describe('[#3139] 各操作が正しい planReviewAction で API を呼ぶ', () 
     fireEvent.click(screen.getByTestId('plan-review-submit'));
 
     await waitFor(() => expect(promptResponseBodies()).toHaveLength(2));
-    expect(promptResponseBodies()[1]).toEqual({ planReviewAction: 'submit', cliTool: 'command-code' });
+    expect(promptResponseBodies()[1]).toEqual({ planReviewAction: 'submit', cliTool: 'command-code', operationKey: expect.stringMatching(SEND_OPERATION_KEY_PATTERN) });
   });
 
   it('承認は確認を挟む: 1 回目の押下では送らず、確認で approve を送る', async () => {
@@ -175,7 +177,7 @@ describe('[#3139] 各操作が正しい planReviewAction で API を呼ぶ', () 
     fireEvent.click(screen.getByTestId('plan-review-approve-confirm-yes'));
 
     await waitFor(() => expect(promptResponseBodies()).toHaveLength(1));
-    expect(promptResponseBodies()[0]).toEqual({ planReviewAction: 'approve', cliTool: 'command-code' });
+    expect(promptResponseBodies()[0]).toEqual({ planReviewAction: 'approve', cliTool: 'command-code', operationKey: expect.stringMatching(SEND_OPERATION_KEY_PATTERN) });
     expect(screen.queryByTestId('plan-review-approve-confirm')).not.toBeInTheDocument();
   });
 
@@ -195,7 +197,7 @@ describe('[#3139] 各操作が正しい planReviewAction で API を呼ぶ', () 
     fireEvent.click(screen.getByTestId('plan-review-cancel'));
 
     await waitFor(() => expect(promptResponseBodies()).toHaveLength(1));
-    expect(promptResponseBodies()[0]).toEqual({ planReviewAction: 'cancel', cliTool: 'command-code' });
+    expect(promptResponseBodies()[0]).toEqual({ planReviewAction: 'cancel', cliTool: 'command-code', operationKey: expect.stringMatching(SEND_OPERATION_KEY_PATTERN) });
   });
 });
 

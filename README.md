@@ -165,11 +165,13 @@ Every command and flag is in the [CLI Operations Guide](./docs/en/user-guide/cli
 
 ## Before you use Antigravity (agy)
 
-Section 6 of the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) and the [official FAQ](https://antigravity.google/docs/faq) restrict using Antigravity through third-party software or coding agents on consumer plans (Free, Google AI Plus, Pro and Ultra). A breach can lead to account suspension. With a consumer-plan sign-in, do not use CommandMate to:
+Section 6 of the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) and the [official FAQ](https://antigravity.google/docs/faq) restrict using Antigravity through third-party software or coding agents on consumer plans (Free, Google AI Plus, Pro and Ultra). A breach can lead to account suspension. (This caution dates from the terms as of 2026-11-16.) With a consumer-plan sign-in, do not use CommandMate to:
 
 - send tasks to agy from another AI agent (`send`, `ask`, relays, `/orchestrate`)
 - run agy from Schedules or the daily summary
 - turn on Auto-Yes for agy
+
+Since 0.61.0, CommandMate lets an AI agent ask agy in one way only: `commandmate ask <worktree-id> "<task>" --instance <agy instance> --headless`, which runs the official `agy -p` once, one at a time, and is refused from Schedules ([Headless ask](./docs/en/user-guide/cli-operations-guide.md#headless-ask---headless-issue-4698)). At first, only `ask --headless` while a person is watching (not for unattended runs, Schedules, Auto-Yes or relays). Before the first use, a person sets agy not to use its Interactions for improvement. Typing into agy's terminal session stays refused to AI agents, as above. Keep it to one task per request — no repeated retries, no feeding its answers into every turn of another agent, no letting other people drive your agy — and check the current terms and FAQ yourself before you use it.
 
 There is no explicit confirmation from Google on whether starting agy and typing into it yourself through CommandMate is within the terms. For automation, use a Gemini API key or Gemini Enterprise. To tell CommandMate you use agy that way, set the server's environment variable `CM_ANTIGRAVITY_USAGE` to `api-key` or `enterprise` (unset means a consumer plan). The server reads it only when it starts, so restart the server after changing it (`commandmate stop`, then `commandmate start --daemon`); setting it only in the environment where you run the `commandmate` CLI has no effect. The setting is your own declaration — CommandMate does not read your credentials to check it, and it never reads or forwards agy's credentials. Terms: https://antigravity.google/terms · FAQ: https://antigravity.google/docs/faq (as of 2026-11-16). This is not legal advice.
 

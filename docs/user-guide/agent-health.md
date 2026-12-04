@@ -10,6 +10,8 @@ hook のインスタンス取り違え）。`scripts/agent-health/run.ts` は、
 - 実エージェントを起動し、1 ツールあたり最大 3 回モデルを呼ぶ（費用がかかる）。
 - 起動して確かめるのは上の 6 ツール（`CM_ANTIGRAVITY_USAGE` の申告が無いと antigravity を除く 5 ツール。下の `--tools`、#4436）。CommandMate が対応しているほかの 3 ツール（gemini・vibe-local・copilot）も、
   レポートの行として `version` だけを毎朝読む（下の「version だけを読むツール」、Issue #3313）。
+- headless の ask（`ask --headless`、#4698）も agent-health は使わない（agy は申告が無ければ上のとおり確かめる対象から外したまま）。
+  AI から agy へ頼めるのは CLI の `ask --headless` だけ（[CLI 運用ガイドの「headless の ask」](./cli-operations-guide.md#headless-の-ask--headlessissue-4698)）。
 
 ## 何を確かめるか
 
@@ -322,7 +324,7 @@ fixture にするには足りない）。
 
 同時に 2 つ走らないよう、UAT（`scripts/uat/run-server.sh`）・`daily.sh`・手動の `run.ts` が共通のロックを取る（Issue #3359）。
 ロックは `mkdir` で作るディレクトリ（原子的。中の `owner` に pid・開始時刻・種類・token）で、場所は `$CM_RUN_LOCK_DIR`、
-無ければ `<os.tmpdir()>/commandmate-run.lock`（テストが触る `~/.commandmate/` には置かない）。`daily.sh` は同期の前に取り、
+空か無ければ `/tmp/commandmate-run.lock`（TMPDIR・`os.tmpdir()` によらず 1 か所。Issue #4683。テストが触る `~/.commandmate/` には置かない）。`daily.sh` は同期の前に取り、
 `run.ts` の終わりまで持つ（`run.ts` は `CM_RUN_LOCK_TOKEN` で受け継ぐ）。UAT は `up` の前から `down` の後まで持ち、
 その間の持ち主はサーバ（と、その専用のプロセスグループ）。持ち主が死んでいても、そのグループにまだ生きたプロセスが残っている間は
 ロックは取り直せず、断られる。前の run のサーバが残っている（`up` が断られる・`down` が `stop-refused` になる）ときは、
@@ -362,7 +364,7 @@ tmux -L cm-agent-health kill-server
 ## 毎日の自動実行（Schedule）
 
 - 確認専用の worktree（`../commandmate-agent-health`）に `docs/agent-health/CMATE.example.md` の中身を `CMATE.md` として置く。CommandMate の Schedule 機能が毎日 07:00 に Claude Code（`claude -p`）で `docs/agent-health/daily-triage-prompt.md` の手順を実行し、結果を Issue にする
-- Antigravity の Schedule は勧めない（#4438）。[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq) は、個人向けプランで第三者のアプリケーションから agy を動かすこと（`agy -p` を包む使い方）を制限している。#4436 が入った版では、利用形態の申告（`CM_ANTIGRAVITY_USAGE`）が無いと antigravity の Schedule は実行されずに止まる。以前の例のまま `CMATE.md` の CLI Tool が `antigravity` になっていれば `claude` に替える
+- Antigravity の Schedule は勧めない（#4438）。[Google Antigravity の追加利用規約](https://antigravity.google/terms) 6 条と[公式 FAQ](https://antigravity.google/docs/faq) は、個人向けプランで第三者のアプリケーションから agy を動かすこと（`agy -p` を包む使い方）を制限している（2026-11-16 時点の規約による注意）。#4436 が入った版では、利用形態の申告（`CM_ANTIGRAVITY_USAGE`）が無いと antigravity の Schedule は実行されずに止まる。以前の例のまま `CMATE.md` の CLI Tool が `antigravity` になっていれば `claude` に替える
 - この worktree は常駐用で、ブランチ `agent-health-runner`（upstream は `origin/develop`。独自の commit は持たない）を使う。develop は本体の作業ディレクトリで使っているため同じブランチは使えない。作り方: `git worktree add -b agent-health-runner ../commandmate-agent-health origin/develop` のあと `git -C ../commandmate-agent-health branch --set-upstream-to=origin/develop`、`npm install --include=dev`、リポジトリの同期
 - 依頼文は `bash scripts/agent-health/daily.sh --out <レポート>` を呼ぶだけ。`daily.sh` が同期（`git pull --ff-only origin develop`）・依存の更新（同期の前後で `package-lock.json` が変わったときだけ `npm install --include=dev`）・`run.ts` の実行をまとめて行い、標準出力に `AGENT_HEALTH_SYNC status=ok|failed …` を 1 行出す
 - 同期に失敗すると（追跡ファイルの未コミットの変更 `dirty-worktree`・`handoff-failed stage=<段>`（`run.ts` へのロックの引き渡しに失敗。子が受け取りの印を作れず `exec` の前に終わった場合は `stage=ack`）・`pull-failed: <git の最後の行>`・`npm-install-failed`・ほかの実行（UAT など）が共通のロックを持っている `run-locked: <持ち主>`）確認を実行せず、`completedAt` と `scriptErrors` を持ち `tools` が空の最小のレポートを書いて exit 2 になる（08:00 の見張り役が「実行されなかった」と取り違えないため）。同期の後で `run.ts` へ渡す前に `daily.sh` が INT／TERM／HUP／PIPE／QUIT で止められたときは、レポートを書かず `AGENT_HEALTH_SYNC status=failed reason=interrupted exit=<130|143|129|141|131> …` の 1 行だけを出す（終わり始めた後の 2 本目のシグナルは無視するので、行とロックの解放が途中で切れない。KILL は対象外）（`AGENT_HEALTH_SYNC` の行は 1 つの関数だけが出し、シグナルが行の出力と印の間に割り込むと同じ行が 2 本になりうる。同じ行の重複は 1 本と数える。status が食い違う 2 行は出ない）

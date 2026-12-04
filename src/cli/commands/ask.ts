@@ -3,6 +3,8 @@
  *
  *   commandmate ask <worktree-id> "<message>" [--instance <id|alias>]
  *                   [--agent <tool>] [--timeout <seconds>] [--json]
+ *   commandmate ask <worktree-id> "<message>" --instance <antigravity> --headless
+ *                   [--mode plan|accept-edits] [--conversation <id>]   (Issue #4698, ask-headless.ts)
  *
  * ## Why this exists next to send / wait / capture
  *
@@ -85,6 +87,7 @@ import {
   reportToolPolicyDenial,
 } from '../utils/tool-policy-failure';
 import { installSendOrigin } from '../utils/send-origin';
+import { isHeadlessAsk, runHeadlessAsk } from './ask-headless';
 
 /** Default `--timeout`, in seconds. Matches the GUI's delegation brief. */
 const DEFAULT_ASK_TIMEOUT_SECONDS = 1800;
@@ -143,6 +146,12 @@ interface AskOptions {
   replyTo?: string;
   /** Issue #2377: permit a relay opened while answering a relayed message. */
   allowRelayChain?: boolean;
+  /** Issue #4698: run agy's official headless mode here instead of typing into a session. */
+  headless?: boolean;
+  /** Issue #4698: agy's `--mode` (`--headless` only). */
+  mode?: string;
+  /** Issue #4698: agy's `--conversation` to continue (`--headless` only). */
+  conversation?: string;
 }
 
 /**
@@ -484,6 +493,9 @@ export function createAskCommand(): Command {
     .option('--reply-to <target>', REPLY_TO_OPTION_DESCRIPTION)
     .option('--allow-relay-chain', ALLOW_RELAY_CHAIN_DESCRIPTION)
     .option('--token <token>', TOKEN_WARNING)
+    .option('--headless', 'antigravity only: run agy -p here (once, in the worktree) instead of typing into its session')
+    .option('--mode <mode>', 'With --headless: agy\'s --mode, plan or accept-edits')
+    .option('--conversation <id>', 'With --headless: continue the agy conversation with this id')
     .addHelpText('after', `
 --async is the same delegation without the block (Issue #2377). Nothing waits,
 stdout is the relay id, and when the other session finishes CommandMate puts
@@ -560,8 +572,30 @@ Exit 33 (Issue #4437): refused by the tool policy, nothing was typed and no rela
 was opened. --json prints {worktreeId, instanceId, cliToolId, "sent": false,
 "refusal": {code, reason, operation, origin, message, links, unlock}} on stdout.
 Do not ask again: the answer is the same until the server declares its usage.
+
+--headless (Issue #4698), antigravity only: this CLI starts
+\`agy -p "<message>" --output-format json [--mode plan|accept-edits]
+[--conversation <id>]\` once in the worktree's directory; nothing is typed into a
+session. stdout is agy's response, stderr names \`conversation: <id>\` (pass it
+to --conversation to continue); --json prints {response, conversationId, exitCode}.
+Unlike the tmux ask, it is allowed from a terminal and an AI session (a
+CommandMate session, Claude Code), whatever the usage declaration, and refused
+from a Schedule run or an unknown origin (33, not lifted by any declaration).
+Exits: 35 another run holds the machine lock (nothing started); 1 agy exited
+non-zero, its JSON or the lock could not be read, or its group could not be stopped;
+also when the lock could not be taken (its root or queue not writable; for a
+permission reason stderr's second line says to check them with ls -la, then ask again);
+124 --timeout ran out, before agy started (nothing started) or while it ran (its
+whole group stopped); 129/130/143 on SIGHUP/SIGINT/SIGTERM (the group stopped).
+--timeout: 1-86400.
 `)
     .action(async (worktreeId: string, message: string, options: AskOptions) => {
+      // Issue #4698: the headless run is its own path, before anything of the tmux ask
+      // (no send origin installed, no request made before its fence).
+      if (isHeadlessAsk(options)) {
+        await runHeadlessAsk(worktreeId, message, options);
+        return;
+      }
       // Issue #3983: `--timeout` counts from here, the resolution and the send
       // included.
       const commandStartedAt = Date.now();

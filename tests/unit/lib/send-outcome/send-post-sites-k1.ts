@@ -109,14 +109,22 @@ function literalText(node: ts.Node): string | null {
   return null;
 }
 
+const routeUrlPatterns = new Map<string, RegExp>();
+
 /**
  * Issue #4684 (design v2 §5, Q6): the URL rule with the route's last segment as an argument, so the
  * key routes' guard (`tests/unit/guards/key-route-post-sites-4684.test.ts`) reads the same syntax.
  * `/send` is `segment = 'send'`: its rule is the one K1 fixed, unchanged.
  */
 function routeUrlPattern(segment: string): RegExp {
-  const escaped = segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\/[^/]*|\\$\\{\\})?(?:\\/.*)?\\/${escaped}(?:\\?.*)?$`);
+  // Issue #4684 PR2 (design §8): compiled once per segment, not once per literal.
+  let pattern = routeUrlPatterns.get(segment);
+  if (!pattern) {
+    const escaped = segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    pattern = new RegExp(`^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\/[^/]*|\\$\\{\\})?(?:\\/.*)?\\/${escaped}(?:\\?.*)?$`);
+    routeUrlPatterns.set(segment, pattern);
+  }
+  return pattern;
 }
 
 /** Whether a literal's text is a URL whose last segment is `segment` (see the module comment). */

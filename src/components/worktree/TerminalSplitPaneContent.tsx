@@ -68,6 +68,7 @@ import { TerminalSplitPane } from '@/components/worktree/TerminalSplitPane';
 import type { AgentSessionSnapshot } from '@/types/agent-session';
 import { TerminalDisplay } from '@/components/worktree/TerminalDisplay';
 import { getTerminalDisplayCompaction } from '@/config/terminal-display-compaction';
+import { shouldDisableAutoFollow } from '@/config/terminal-surface-spec';
 import { SelectionListKeys } from '@/components/worktree/SelectionListKeys';
 import { isPlanReviewUp, readSelectionListFrame } from '@/lib/session/selection-list-ops';
 import { TerminalEscapeHatch } from '@/components/worktree/TerminalEscapeHatch';
@@ -112,6 +113,7 @@ import {
 } from '@/components/worktree/terminal-split-pane-content/pane-gates';
 import { buildComposerTarget } from '@/components/worktree/terminal-split-pane-content/composer-target';
 import { buildDecisionRespondBody, buildPromptResponseBody } from '@/lib/prompt-response-body-builder';
+import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
   readPromptResponseReply,
@@ -622,9 +624,10 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
     [historyWidth, setHistoryWidth],
   );
 
-  // OpenCode / Copilot render TUIs in alternate screen mode; auto-following
-  // would hide the menus at the top of the screen.
-  const disableAutoFollow = cliToolId === 'opencode' || cliToolId === 'copilot';
+  // Issue #4703 (K13): auto-follow is a per-tool surface decision read from one
+  // table (opencode / copilot / opencode-v2 draw their TUIs in the alternate
+  // screen with menus at the top; following the tail would hide them).
+  const disableAutoFollow = shouldDisableAutoFollow(cliToolId);
 
   // Issue #1172 / #2049: several TUIs pin a tall pane and pad the layout with
   // hundreds of blank rows; compact them for display only (raw output
@@ -701,7 +704,9 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
+            // Issue #4684 PR2: a new key for each press, in the one body both routes are sent — so
+            // neither route's branch can go without it. The network's own resend carries the same key.
+            body: JSON.stringify({ ...requestBody, operationKey: newSendOperationKey() }),
           },
           handoffPageOperationOptions(operation),
         );

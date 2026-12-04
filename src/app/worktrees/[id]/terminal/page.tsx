@@ -56,6 +56,12 @@ export default function TerminalPage({
     // only showed up for someone typing the URL — which is exactly the operator
     // most likely to want a raw pane on an opencode session.
     { id: 'opencode', name: 'OpenCode', Icon: Code, color: 'bg-amber-600' },
+    // Issue #4707-3: opencode-v2 is a first-class CLI tool but was missing from
+    // this list, the same omission #2046 fixed for v1. This page is unlinked, so
+    // it only showed up for someone typing the URL. Q3: v2 only — the other
+    // unlisted tools (copilot / antigravity / command-code / vibe-local) are a
+    // separate, tracked change because adding them alters this list's shape.
+    { id: 'opencode-v2', name: 'OpenCode V2', Icon: Code, color: 'bg-orange-600' },
     { id: 'bash', name: 'Bash', Icon: SquareTerminal, color: 'bg-gray-600' },
   ];
 

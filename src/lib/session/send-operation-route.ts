@@ -11,6 +11,8 @@
  * - {@link finishRouteOperation}: the key routes finish their first request's key with its answer.
  *   They claim with `{ keepWhenNotSent: true }` (the human's decision 11-30): a first that typed
  *   nothing is kept too, and the resend of the same press is that answer again.
+ * - {@link answerWithRouteOperation}: the prompt-answer routes (`/prompt-response`, `/respond`)
+ *   hand their whole POST body to it, and it finishes the key in its own `finally`.
  */
 
 import { NextResponse } from 'next/server';
@@ -31,7 +33,13 @@ import {
 const logger = createLogger('send-operation-route');
 
 /** The routes that take a send operation key; the name goes into the fingerprint. */
-export type SendOperationRoute = 'send' | 'direct-input' | 'special-keys' | 'interrupt';
+export type SendOperationRoute =
+  | 'send'
+  | 'direct-input'
+  | 'special-keys'
+  | 'interrupt'
+  | 'prompt-response'
+  | 'respond';
 
 /** Issue #4673: the 400 for a malformed `operationKey`. */
 export const OPERATION_KEY_FIELD_INVALID = 'operationKey must be a string of 16-128 characters: A-Z a-z 0-9 _ -';
@@ -157,5 +165,25 @@ export async function finishRouteOperation(
     }
   } catch (error) {
     logger.error('send-operation-finish-failed', { error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/**
+ * Issue #4684 PR2 (design §2): run a prompt-answer route's request and finish the key it took
+ * (`operation.first`, set by `run` when it claims) with the final answer, in `finally` — also when
+ * `run` threw (kept then as a 500 whose delivery is unknown; the error goes out as it was). No
+ * catch here: the route's own catch makes its 500, as before. With no first, `run`'s answer goes
+ * out and nothing is kept.
+ */
+export async function answerWithRouteOperation(
+  operation: KeyRouteOperationState,
+  run: () => Promise<NextResponse>,
+): Promise<NextResponse> {
+  let response: NextResponse | undefined;
+  try {
+    response = await run();
+    return response;
+  } finally {
+    await finishRouteOperation(operation, response);
   }
 }

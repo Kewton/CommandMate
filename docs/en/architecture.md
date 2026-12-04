@@ -278,6 +278,23 @@ sequenceDiagram
    body and the route only (not the resolved targets). A request with no key (the CLI's `commandmate interrupt`,
    an older screen) is answered as before. Steady typing can push `/send`'s settled keys out sooner than
    10 minutes, oldest first (a known limit).
+7. The key on the two prompt-answer routes (Issue #4684 PR2): `POST /api/worktrees/:id/prompt-response` and
+   `/respond` take the same optional body field `operationKey` (the same type, shape and `newSendOperationKey()`).
+   The screen's four sending functions (`handlePromptRespond` in `useWorktreeDetailController` and
+   `TerminalSplitPaneContent`, `WorktreeDetailRefactored`'s `handleMobilePromptRespond`, `PlanReviewControls`'s
+   `post`) make one key per call. The fingerprint is the route's name (`'prompt-response'`, `'respond'`) and the
+   body without `operationKey` only (not the resolved destination), in `/send`'s one memory. The key is taken with
+   no `await` in between: on `/prompt-response` after the worktree row is checked, on `/respond` after the `answer`
+   and `origin` checks and before the three shapes (`messageId`, `decisionId`, neither) split. So a second request
+   of the key touches none of the policy, the ownership, `isRunning`, the ledger (#3820), Auto-Yes's hold (#3821),
+   the screen's check, `answered` or `answersInFlight` (#3975): it is the first one's answer again
+   (`replayed: true`) or a 409. As on the typing routes, a first answer that typed nothing keeps the key
+   (`keepWhenNotSent`). The POST's body is handed to the shared mouth `answerWithRouteOperation`
+   (`send-operation-route.ts`), whose `finally` settles the key. `/respond` does not check the worktree id's shape,
+   so an id of another shape takes no key and goes on as before. The screen's reader (`readPromptResponseReply`)
+   reads a 409 `SEND_OPERATION_IN_PROGRESS` as "maybe part-way" (`partial`). A request with no key (the CLI's
+   `commandmate respond`, an older screen) and `/prompt-response/strict` (called by the CLI only, which stops its
+   own duplicates by `operationId`) are answered as before.
 
 ### 5.3 Stop Hook Processing Flow (Claude → API → Logs/DB)
 

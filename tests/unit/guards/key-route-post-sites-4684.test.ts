@@ -15,20 +15,25 @@
  * the site set (the table's four rows) and the judge's controls (a)〜(g), on texts held in memory
  * (no file is written). A table for the B1 port (#4664 PR-1) to take over once it lands.
  *
- * Out of range, as K1's: a URL built by concatenation or returned by a helper is not seen.
+ * The judge is the one T-G2 shares (`tests/unit/lib/send-outcome/route-post-site-judge.ts`, PR2): its
+ * rule 3 (the field's value is `newSendOperationKey()` itself, no spread after it) is read only once
+ * 1 and 2 hold, so the reasons below are the ones they were; the three screen rows satisfy 3 too. The
+ * repository is read once for this file, and only files whose text names a segment are parsed
+ * (PR2, design §8: it was read four times, every file parsed, near the 5-second limit under load).
+ *
+ * Out of range, as K1's: a URL built by concatenation or returned by a helper is not seen, nor one
+ * whose segment is written with escapes.
  *
  * @vitest-environment node
  */
 
-import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import {
-  isFunctionLike,
   routePostSiteNodesIn,
-  scannedFiles,
   type RoutePostSite,
   type RoutePostSiteNode,
 } from '../lib/send-outcome/send-post-sites-k1';
+import { judgeKey, scanRouteSitesOnce } from '../lib/send-outcome/route-post-site-judge';
 
 const REPO_ROOT = process.cwd();
 const KEY_ROUTES = ['direct-input', 'special-keys', 'interrupt'] as const;
@@ -76,72 +81,13 @@ function compare(found: readonly RoutePostSite[]): { unlisted: string[]; missing
   };
 }
 
-function innermostFunction(node: ts.Node): ts.Node | undefined {
-  for (let current = node.parent; current; current = current.parent) {
-    if (isFunctionLike(current)) return current;
-  }
-  return undefined;
-}
-
-function propertyNamed(literal: ts.ObjectLiteralExpression, name: string): ts.ObjectLiteralElementLike | undefined {
-  return literal.properties.find((property) =>
-    (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
-    && ts.isIdentifier(property.name) && property.name.text === name);
-}
-
-/** The object literal `x` of `body: JSON.stringify(x)` in the request's options, or why there is none. */
-function requestBodyLiteral(found: RoutePostSiteNode): ts.ObjectLiteralExpression | string {
-  const call = found.literal.parent;
-  if (!call || !ts.isCallExpression(call)) return 'the URL is not a call\'s argument';
-  const at = call.arguments.findIndex((arg) => arg === found.literal);
-  const options = call.arguments[at + 1];
-  if (!options || !ts.isObjectLiteralExpression(options)) return 'no options object after the URL';
-  const body = propertyNamed(options, 'body');
-  if (!body || !ts.isPropertyAssignment(body)) return 'no body field';
-  const stringify = body.initializer;
-  if (!ts.isCallExpression(stringify) || stringify.expression.getText(found.source) !== 'JSON.stringify') {
-    return 'body is not JSON.stringify(…)';
-  }
-  const arg = stringify.arguments[0];
-  if (arg && ts.isObjectLiteralExpression(arg)) return arg;
-  if (arg && ts.isIdentifier(arg)) {
-    const range = innermostFunction(found.literal);
-    let held: ts.Expression | undefined;
-    const visit = (node: ts.Node): void => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === arg.text) held = node.initializer;
-      ts.forEachChild(node, visit);
-    };
-    if (range) visit(range);
-    if (held && ts.isObjectLiteralExpression(held)) return held;
-    return `${arg.text} is not an object literal`;
-  }
-  return 'body is not an object literal';
-}
-
-/** Whether the site's request carries a new key per call (§5's 1 and 2); the reason when it does not. */
-function judgeKey(found: RoutePostSiteNode): { carries: boolean; reason: string } {
-  const literal = requestBodyLiteral(found);
-  if (typeof literal === 'string') return { carries: false, reason: literal };
-  if (!propertyNamed(literal, 'operationKey')) return { carries: false, reason: 'the body literal has no operationKey field' };
-  const range = innermostFunction(found.literal);
-  if (!range) return { carries: false, reason: 'the URL is in no function' };
-  let made = false;
-  const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node) && node.expression.getText(found.source) === 'newSendOperationKey'
-      && innermostFunction(node) === range) made = true;
-    ts.forEachChild(node, visit);
-  };
-  visit(range);
-  if (!made) return { carries: false, reason: 'newSendOperationKey() is not called in the sending function' };
-  return { carries: true, reason: '' };
-}
-
 function sitesIn(file: string, text: string): RoutePostSiteNode[] {
   return routePostSiteNodesIn(file, text, KEY_ROUTES);
 }
 
+/** The repository's sites, read once for this file (only files that name a segment are parsed). */
 function repositorySites(): RoutePostSiteNode[] {
-  return scannedFiles(REPO_ROOT).flatMap(({ file, text }) => sitesIn(file, text));
+  return scanRouteSitesOnce(REPO_ROOT, KEY_ROUTES);
 }
 
 /** The judge of the only site in a text held in memory. */
