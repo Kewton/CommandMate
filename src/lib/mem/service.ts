@@ -517,8 +517,9 @@ export async function memUpdateItem(
   // `undefined` is "not given"; a `null` is given, and refused by its check.
   const givesQuote = body.quote !== undefined;
   const givesQuoteAt = body.quoteAt !== undefined;
-  if (record.kind === 'now' && (givesQuote || givesQuoteAt || body.promoteTo !== undefined)) {
-    // A `now` has neither (D4): refused before anything is written, naming the first one given.
+  if (record.kind !== 'decision' && (givesQuote || givesQuoteAt || body.promoteTo !== undefined)) {
+    // The three are a decision's only (design §4.4; re-instruction 1, codex P1-1): any other kind, `now`
+    // included, is refused before anything is written, naming the first one given.
     return memError('invalid_request', { field: givesQuote ? 'quote' : givesQuoteAt ? 'quoteAt' : 'promoteTo' });
   }
   if (givesQuote !== givesQuoteAt) return memError('invalid_request', { field: givesQuote ? 'quoteAt' : 'quote' });
@@ -540,6 +541,7 @@ export async function memUpdateItem(
     if (removal) return fieldError(removal);
     const destination = validatePromoteTo(body.promoteTo, worktree.path);
     if (!destination.ok) return fieldError(destination.error);
+    // Not reached (a null is refused as a removal above); it narrows the type for the store.
     if (destination.value === null) return memError('invalid_promote_to', { field: 'promoteTo' });
     patch.promoteTo = destination.value;
   }

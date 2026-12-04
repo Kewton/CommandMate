@@ -306,9 +306,18 @@ export function destinationRemoval(raw: unknown): MemFieldError | null {
   return raw === '' || raw === null ? { code: 'invalid_promote_to', field: 'promoteTo', reason: 'destination_removal' } : null;
 }
 
-export function validatePromoteTo(raw: unknown, root: string | null): MemFieldResult<string | null> {
+/**
+ * A destination {@link validatePromoteTo} checked (Issue #4354 PR1b, codex P2-7): never empty, its
+ * `path:` normalized and passed by `checkPromoteToPath`. The store's update takes only this, so a raw
+ * string — the empty one, which would remove the destination, included — does not type-check there.
+ */
+export type CheckedPromoteTo = string & { readonly __checkedPromoteTo: unique symbol };
+
+export function validatePromoteTo(raw: unknown, root: string | null): MemFieldResult<CheckedPromoteTo | null> {
   if (raw === undefined || raw === null) return { ok: true, value: null };
-  return validateStructured(raw, 'promoteTo', root);
+  const checked = validateStructured(raw, 'promoteTo', root);
+  if (!checked.ok) return checked;
+  return { ok: true, value: checked.value as CheckedPromoteTo };
 }
 
 /** What a write of an item carries once checked. */
