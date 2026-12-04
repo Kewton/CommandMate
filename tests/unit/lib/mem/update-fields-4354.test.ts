@@ -30,7 +30,7 @@ import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
-import { acceptedItemWrites, observe, refusalWrites, withLifetime, type WriteContract } from './db-diff-4354';
+import { acceptedWrites, both, instanceLifetimeWrite, observe, refusalWrites, worktreeLifetimeWrite, type WriteContract } from './db-diff-4354';
 import {
   ACTORS,
   CHANGES,
@@ -171,6 +171,9 @@ async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.D
   setMockDb(world);
   const repo = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
   world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(WT, WT, wt, root);
+  // A second registered worktree with no lifetime (#4354 PR1c re-instruction 2): a write of its lifetime is no contract's.
+  mkdirSync(path.join(dir, 'wt2'));
+  world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(`${WT}-2`, `${WT}-2`, path.join(dir, 'wt2'), root);
   setAgentInstances(world, WT, [
     { id: 'claude', cliTool: 'claude', alias: '', order: 0 },
     { id: 'codex', cliTool: 'codex', alias: '', order: 1 },
@@ -391,19 +394,50 @@ function storedOf(world: Database.Database, id: string, versionBefore: number, b
 }
 
 /**
- * K1 rewritten (#4354 PR1c re-instruction 1b, PM's decision Q2: the shared helper `db-diff-4354.ts`):
- * runs `send` between two images of the whole database. A refusal is counted by every row change it
- * left beyond its contract (any table, a write rolled back or of the same value, `total_changes()`);
- * an accepted update by the writes of the item's rows. The expectations are unchanged.
+ * K1 rewritten (#4354 PR1c re-instruction 1b・2, PM's decision Q2: the shared helper `db-diff-4354.ts`):
+ * runs `send` between two images of the whole database. The writes the contract allows are named
+ * before the call from the state before it (the worktree's lifetime when it has none, the instance's
+ * incarnation an accepted write settles, and `extra`). A refusal is counted by every row change beyond
+ * them (any table, a write rolled back or of the same value, `total_changes()`); an accepted update by
+ * the rest of `total_changes()` (the item's rows, and any row of a table not named). The expectations
+ * are unchanged.
  */
-async function counted<T>(send: () => Promise<T>, refused: (value: T) => boolean, contract: WriteContract = {}): Promise<{ value: T; writes: number }> {
-  const observed = await observe(db as Database.Database, send);
-  const full = withLifetime(observed.diff, contract);
-  return { value: observed.value, writes: refused(observed.value) ? refusalWrites(observed, full) : acceptedItemWrites(observed, full) };
+async function counted<T>(
+  send: () => Promise<T>,
+  refused: (value: T) => boolean,
+  extra: WriteContract = {},
+  acceptedExtra: WriteContract = {}
+): Promise<{ value: T; writes: number }> {
+  const world = db as Database.Database;
+  const lifetime = worktreeLifetimeWrite(world, WT);
+  const onRefusal = both(lifetime, extra);
+  const onAcceptance = both(lifetime, instanceLifetimeWrite(world, WT, 'claude'), extra, acceptedExtra);
+  const observed = await observe(world, send);
+  return { value: observed.value, writes: refused(observed.value) ? refusalWrites(observed, onRefusal) : acceptedWrites(observed, onAcceptance) };
 }
 
 /** A hand-off's approval claims the proposal and the request, then settles both (`handoff/decide.ts`). */
-const HANDOFF_WRITES: WriteContract = { tables: { mem_handoff_proposals: { changed: 1 }, mem_handoff_requests: { changed: 1 } }, rewrites: 2 };
+const handoffDecideWrites = (requestId: string, proposalId: string): WriteContract => ({
+  rows: [
+    {
+      table: 'mem_handoff_proposals',
+      op: 'changed',
+      key: { id: proposalId },
+      columns: ['state', 'state_reason', 'approved_fingerprint', 'applied_item_id', 'applied_version', 'decided_at', 'updated_at', 'apply_token'],
+    },
+    { table: 'mem_handoff_requests', op: 'changed', key: { id: requestId }, columns: ['version', 'updated_at'] },
+  ],
+  rewrites: 2,
+});
+
+/**
+ * A `now`'s accepted update: the slot's version (`session_note_versions`, its worktree and instance)
+ * moves with it — named from whether the slot has a version row before.
+ */
+function slotVersionWrite(world: Database.Database, instanceId: string): WriteContract {
+  const has = world.prepare('SELECT 1 FROM session_note_versions WHERE worktree_id = ? AND instance_id = ?').get(WT, instanceId) !== undefined;
+  return { rows: [{ table: 'session_note_versions', op: has ? 'changed' : 'added', key: { worktree_id: WT, instance_id: instanceId } }] };
+}
 
 async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
   const row = input as UpdateRow;
@@ -417,7 +451,12 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
   let answer: UpdateOutcome['answer'];
   let count: number;
   if (row.entrance === 'cli') {
-    const { value: answered, writes: n } = await counted(() => callCli(id, ifVersion, instanceId, row.change), (value) => value.exit !== 0);
+    const { value: answered, writes: n } = await counted(
+      () => callCli(id, ifVersion, instanceId, row.change),
+      (value) => value.exit !== 0,
+      {},
+      row.kind === 'now' ? slotVersionWrite(world, instanceId) : {}
+    );
     count = n;
     const failed = answered.exit !== 0;
     answer = {
@@ -432,7 +471,9 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
     const body = { instanceId, ifVersion, ...bodyOf(row.change) };
     const { value: answered, writes: n } = await counted(
       () => (row.entrance === 'api' ? callRoute(id, body) : memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body })),
-      (value) => value.status >= 400
+      (value) => value.status >= 400,
+      {},
+      row.kind === 'now' ? slotVersionWrite(world, instanceId) : {}
     );
     count = n;
     answer = answerOfBody(answered.status, answered.body as Record<string, unknown>);
@@ -524,7 +565,7 @@ async function runHandoff(input: Record<string, unknown>): Promise<HandoffOutcom
   const { value: decided, writes: n } = await counted(
     () => handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [] }),
     (value) => (value.body as HandoffDecideResponse).results?.[0]?.result !== 'applied',
-    HANDOFF_WRITES
+    proposal ? handoffDecideWrites(rid, proposal.id) : {}
   );
   const result = (decided.body as HandoffDecideResponse).results?.[0];
   return {

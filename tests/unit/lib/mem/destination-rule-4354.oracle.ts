@@ -833,14 +833,17 @@ export function pairOracle(input: TableRow): PairOutcome {
 }
 
 /**
- * The count reads the time as a number only (codex P2-2): an open decision without a destination, a
- * marked `at` whose `epochMs` is the number {@link EXPIRE_AT}, the JSON `false`, or a string, the
- * clock an hour after. `count`: `countOpenItems(decision)`; `check`: the write's evaluation.
+ * The count, the evaluation and a direct close read a stored expiry the same way (codex P2-2・r2
+ * P2-6, claude r2 P2): an open decision without a destination, a marked `at` stored as raw JSON, the
+ * clock an hour after {@link EXPIRE_AT}. Only `epochMs` a finite JSON number with `schema` the integer
+ * 1 is an expiry: `false`, a string, `-1e999` (read as -Infinity) and `schema: true` are not.
+ * `count`: `countOpenItems(decision)`; `check`: the write's evaluation; `direct`:
+ * `closeMemItemByCondition` with the stored version and condition.
  */
-export type EpochEntrance = 'count' | 'check';
-export type EpochValue = 'number' | 'false' | 'string';
-export const EPOCH_ENTRANCES: readonly EpochEntrance[] = ['count', 'check'];
-export const EPOCH_VALUES: readonly EpochValue[] = ['number', 'false', 'string'];
+export type EpochEntrance = 'count' | 'check' | 'direct';
+export type EpochValue = 'number' | 'false' | 'string' | 'neg-inf' | 'schema-true';
+export const EPOCH_ENTRANCES: readonly EpochEntrance[] = ['count', 'check', 'direct'];
+export const EPOCH_VALUES: readonly EpochValue[] = ['number', 'false', 'string', 'neg-inf', 'schema-true'];
 
 export interface EpochOutcome {
   count: number | null;
@@ -950,8 +953,13 @@ export function nextOracle(input: TableRow): NextOutcome {
  * expiry (`mem update --expires-at`, v + 1). The evaluation then closes nothing of it: `open`, v + 1,
  * the new expiry, no close record, no notice. `untouched`: the same evaluation closes it.
  */
-export type EvalRaceCase = 'untouched' | 'extended';
-export const EVAL_RACE_CASES: readonly EvalRaceCase[] = ['untouched', 'extended'];
+export type EvalRaceCase = 'untouched' | 'extended' | 'text-edited';
+/**
+ * `text-edited` (codex r2 P2-5 = claude r2 P3-5): the author changes the text only (v + 1), the
+ * expiry as it was and past: the evaluation's read of v closes nothing — `open`, v + 1, the same
+ * expiry, no close record, no notice.
+ */
+export const EVAL_RACE_CASES: readonly EvalRaceCase[] = ['untouched', 'extended', 'text-edited'];
 /** The extended expiry: a day after the clock (within the creation + 7 days). */
 export const EXTENDED_AT = EXPIRE_AT + HOUR + DAY;
 
@@ -964,9 +972,9 @@ export interface EvalRaceOutcome {
 }
 
 export function evalRaceOracle(input: TableRow): EvalRaceOutcome {
-  return input.case === 'extended'
-    ? { state: 'open', versionDelta: 1, epochMs: EXTENDED_AT, records: 0, notices: 0 }
-    : { state: 'closed', versionDelta: 1, epochMs: EXPIRE_AT, records: 1, notices: 1 };
+  if (input.case === 'extended') return { state: 'open', versionDelta: 1, epochMs: EXTENDED_AT, records: 0, notices: 0 };
+  if (input.case === 'text-edited') return { state: 'open', versionDelta: 1, epochMs: EXPIRE_AT, records: 0, notices: 0 };
+  return { state: 'closed', versionDelta: 1, epochMs: EXPIRE_AT, records: 1, notices: 1 };
 }
 
 /**
@@ -1001,4 +1009,75 @@ export interface GrantOutcome {
 
 export function grantOracle(input: TableRow): GrantOutcome {
   return { grantExpired: input.case === 'own-open' && input.mode === 'full' };
+}
+
+// ---------------------------------------------------------------------------
+// 9. The rows of the second review (re-instruction 2)
+// ---------------------------------------------------------------------------
+
+/**
+ * The row the rule judges is the one its transaction reads (codex r2 P2-5): when the store is entered
+ * (its transaction made) the grant's mark is taken away straight in the database (version kept); the
+ * update giving it a new expiry is then refused as for a decision without one (`expiry_not_allowed`),
+ * nothing written. `untouched`: the same update is taken.
+ */
+export type EntryCase = 'untouched' | 'mark-removed-at-entry';
+export const ENTRY_CASES: readonly EntryCase[] = ['untouched', 'mark-removed-at-entry'];
+
+export interface EntryOutcome {
+  status: number;
+  code: string | null;
+  reason: string | null;
+  writes: number;
+}
+
+export function entryOracle(input: TableRow): EntryOutcome {
+  return input.case === 'untouched'
+    ? { status: 201, code: null, reason: null, writes: 1 }
+    : { status: 400, code: 'invalid_close_when', reason: 'expiry_not_allowed', writes: 0 };
+}
+
+/**
+ * A key's retry by a derived primary that left the roster while the retry waited (claude r2 P3-6): the
+ * store asks the roster again before the key (`instance_not_found`, `incarnation_changed`), as before
+ * PR1c; `kept`: the same retry answers the first item (`replayed`).
+ */
+export type RosterCase = 'kept' | 'left-roster';
+export const ROSTER_CASES: readonly RosterCase[] = ['kept', 'left-roster'];
+
+export interface RosterOutcome {
+  status: number;
+  code: string | null;
+  reason: string | null;
+  replayed: boolean | null;
+  added: number;
+}
+
+export function rosterOracle(input: TableRow): RosterOutcome {
+  return input.case === 'kept'
+    ? { status: 200, code: null, reason: null, replayed: true, added: 0 }
+    : { status: 404, code: 'instance_not_found', reason: 'incarnation_changed', replayed: null, added: 0 };
+}
+
+/**
+ * A `worktree:<id>` condition names another worktree with no lifetime (re-instruction 2, claude r2
+ * P3-1): the condition's binding records that worktree's lifetime before the store answers — an
+ * existing write of the entrance, named in the contract (as Q1). With a stale `ifVersion` the update
+ * is refused (`version_conflict`) and nothing else is written; with the current one it is taken.
+ */
+export type OtherWorktreeCase = 'fresh-version' | 'stale-version';
+export const OTHER_WORKTREE_CASES: readonly OtherWorktreeCase[] = ['fresh-version', 'stale-version'];
+
+export interface OtherWorktreeOutcome {
+  status: number;
+  code: string | null;
+  /** The other worktree has its lifetime after the call. */
+  otherLifetime: boolean;
+  writes: number;
+}
+
+export function otherWorktreeOracle(input: TableRow): OtherWorktreeOutcome {
+  return input.case === 'fresh-version'
+    ? { status: 201, code: null, otherLifetime: true, writes: 1 }
+    : { status: 409, code: 'version_conflict', otherLifetime: true, writes: 0 };
 }

@@ -40,10 +40,28 @@ import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
-import { acceptedItemWrites, lifetimeOf, observe, refusalWrites, withLifetime, type LifetimeWrite, type WriteContract } from './db-diff-4354';
+import {
+  acceptedWrites,
+  both,
+  instanceLifetimeWrite,
+  lifetimeMade,
+  observe,
+  refusalWrites,
+  worktreeLifetimeWrite,
+  type WriteContract,
+} from './db-diff-4354';
 import { insertLegacyDecision } from './legacy-row-4354';
 import {
   CONDS,
+  ENTRY_CASES,
+  ROSTER_CASES,
+  OTHER_WORKTREE_CASES,
+  entryOracle,
+  rosterOracle,
+  otherWorktreeOracle,
+  type EntryOutcome,
+  type RosterOutcome,
+  type OtherWorktreeOutcome,
   BRIEF_CASES,
   DIRECT_TIMINGS,
   EPOCH_ENTRANCES,
@@ -250,22 +268,33 @@ function setClock(ms: number): void {
   Date.now = () => clock;
 }
 
+/** The requests that reached the routes (a refusal of the CLI's own never does). */
+let serverCalls = 0;
+
 /**
- * K1 (re-instruction 1・1b): run `send` between two images of the whole database. A refused answer is
- * counted by everything it left (any table, the schema, a write rolled back or of the same value)
- * beyond its contract — `lookupActor`'s record of the worktree's lifetime when it had none, and what
- * `contract` names; an accepted one by the writes of the item's rows. `lifetime`: whether the call
- * recorded the worktree's lifetime.
+ * K1 (re-instruction 1・1b・2): run `send` between two images of the whole database. The writes the
+ * contract allows are named before the call, from the state before it (`db-diff-4354.ts`): for a
+ * request that reaches the server, `lookupActor`'s record of the worktree's lifetime when it has none
+ * (PM's decision Q1); for an accepted one also the instance's incarnation the settle makes when it
+ * has none; and what `extra` names. A refusal is counted by everything beyond them; an accepted
+ * answer by the rest of `total_changes()` (the item's rows, and any row of a table not named).
+ * `lifetime`: whether the call recorded the worktree's lifetime.
  */
 async function counted<T>(
   send: () => Promise<T> | T,
   refused: (value: T) => boolean,
-  contract: WriteContract = {}
-): Promise<{ value: T; writes: number; lifetime: LifetimeWrite }> {
-  const observed = await observe(db as Database.Database, send);
-  const full = withLifetime(observed.diff, contract);
-  const writes = refused(observed.value) ? refusalWrites(observed, full) : acceptedItemWrites(observed, full);
-  return { value: observed.value, writes, lifetime: lifetimeOf(observed.diff) };
+  extra: { refused?: WriteContract; accepted?: WriteContract; cli?: boolean } = {}
+): Promise<{ value: T; writes: number; lifetime: 'added' | 'kept' }> {
+  const world = db as Database.Database;
+  const lifetime = worktreeLifetimeWrite(world, WT, clock);
+  const onRefusal = both(lifetime, extra.refused ?? {});
+  const onAcceptance = both(lifetime, instanceLifetimeWrite(world, WT, 'claude', clock), extra.accepted ?? {});
+  const calls = serverCalls;
+  const observed = await observe(world, send);
+  // The CLI refuses some inputs itself: then no request reaches the server, nor `lookupActor`.
+  const reached = extra.cli !== true || serverCalls > calls;
+  const writes = refused(observed.value) ? refusalWrites(observed, reached ? onRefusal : (extra.refused ?? {})) : acceptedWrites(observed, onAcceptance);
+  return { value: observed.value, writes, lifetime: lifetimeMade(observed, WT) };
 }
 
 /** An answer of the CLI, the API or the screen that refuses. */
@@ -273,10 +302,28 @@ const refusedAnswer = (answer: Answer): boolean => (answer.exit !== null && answ
 const refusedBody = (value: { status: number }): boolean => value.status >= 400;
 /**
  * What a hand-off's approval writes by contract, applied or refused by the store: it claims the
- * proposal and the request, then settles both (`handoff/decide.ts`): one row of each changed, each
- * written twice.
+ * proposal and the request, then settles both (`handoff/decide.ts`): the proposal's row and the
+ * request's changed, each written twice.
  */
-const HANDOFF_WRITES: WriteContract = { tables: { mem_handoff_proposals: { changed: 1 }, mem_handoff_requests: { changed: 1 } }, rewrites: 2 };
+const handoffDecideWrites = (requestId: string, proposalId: string): WriteContract => ({
+  rows: [
+    { table: 'mem_handoff_proposals', op: 'changed', key: { id: proposalId }, columns: HANDOFF_PROPOSAL_SETTLED },
+    { table: 'mem_handoff_requests', op: 'changed', key: { id: requestId }, columns: ['version', 'updated_at'] },
+  ],
+  rewrites: 2,
+});
+/** The columns of a proposal its approval settles (applied, or failed with its reason). */
+const HANDOFF_PROPOSAL_SETTLED = ['state', 'state_reason', 'approved_fingerprint', 'applied_item_id', 'applied_version', 'decided_at', 'updated_at', 'apply_token'];
+/** A hand-off's proposal taken: its row under its request, and the request's version. */
+const handoffProposeWrites = (requestId: string): WriteContract => ({
+  rows: [
+    { table: 'mem_handoff_proposals', op: 'added', key: { request_id: requestId } },
+    { table: 'mem_handoff_requests', op: 'changed', key: { id: requestId }, columns: ['version', 'updated_at'] },
+  ],
+});
+
+/** A second registered worktree, with no lifetime recorded (re-instruction 2, codex P2-2). */
+const WT2 = 'wt-4354-rule-2';
 
 async function freshWorld(options: { popup?: boolean; mode?: 'on' | 'off' | 'derived' } = {}): Promise<Database.Database> {
   dir = makeTempDir('mem-destination-rule-4354-');
@@ -291,6 +338,8 @@ async function freshWorld(options: { popup?: boolean; mode?: 'on' | 'off' | 'der
   setMockDb(world);
   repoId = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
   world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(WT, WT, wt, root);
+  mkdirSync(path.join(dir, 'wt2'));
+  world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(WT2, WT2, path.join(dir, 'wt2'), root);
   setAgentInstances(world, WT, [
     { id: 'claude', cliTool: 'claude', alias: '', order: 0 },
     { id: 'codex', cliTool: 'codex', alias: '', order: 1 },
@@ -374,6 +423,7 @@ function nextRequest(url: string, init: RequestInit): NextRequest {
 }
 
 async function callPost(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  serverCalls += 1;
   const response = await postItem(
     nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items`, {
       method: 'POST',
@@ -386,6 +436,7 @@ async function callPost(body: Record<string, unknown>): Promise<{ status: number
 }
 
 async function callPatch(itemId: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  serverCalls += 1;
   const response = await patchItem(
     nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items/${itemId}`, {
       method: 'PATCH',
@@ -459,7 +510,7 @@ function argvOf(body: Record<string, unknown>): string[] {
 }
 
 /** A hand-off from the screen: the request, the proposal, done, then the person's approval. */
-async function viaHandoff(world: Database.Database, proposal: Record<string, unknown>): Promise<{ answer: Answer; writes: number; lifetime: LifetimeWrite }> {
+async function viaHandoff(world: Database.Database, proposal: Record<string, unknown>): Promise<{ answer: Answer; writes: number; lifetime: 'added' | 'kept' }> {
   openBoundary(world, {
     worktreeId: WT,
     instanceId: 'claude',
@@ -472,11 +523,21 @@ async function viaHandoff(world: Database.Database, proposal: Record<string, unk
   const created = await handoffCreate(world, SCREEN, WT, { instanceId: 'claude' });
   if (created.status !== 201) throw new Error(`handoff create: ${JSON.stringify(created.body)}`);
   const rid = (created.body as HandoffCreateResponse).request.id;
-  const proposed = await handoffPropose(world, WT, rid, { instanceId: 'claude', ...proposal });
+  // The proposal inside the window (re-instruction 2, codex P2-4): its own contract, taken or refused.
+  const proposing = await counted(
+    () => handoffPropose(world, WT, rid, { instanceId: 'claude', ...proposal }),
+    (value) => value.status >= 400,
+    { accepted: handoffProposeWrites(rid) }
+  );
+  const proposed = proposing.value;
   const stored = (proposed.body as { proposal?: { id: string; fingerprint: string } }).proposal;
   if (proposed.status !== 201 || !stored) {
     const body = proposed.body as Record<string, unknown>;
-    return { answer: { ...NONE, status: proposed.status, result: 'refused', code: str(body.code), field: str(body.field), reason: str(body.reason) }, writes: 0, lifetime: 'kept' };
+    return {
+      answer: { ...NONE, status: proposed.status, result: 'refused', code: str(body.code), field: str(body.field), reason: str(body.reason) },
+      writes: proposing.writes,
+      lifetime: proposing.lifetime,
+    };
   }
   const done = await handoffDone(world, WT, rid, { instanceId: 'claude' });
   if (done.status !== 200) throw new Error(`handoff done: ${JSON.stringify(done.body)}`);
@@ -484,10 +545,15 @@ async function viaHandoff(world: Database.Database, proposal: Record<string, unk
   const { value: decided, writes: n, lifetime } = await counted(
     () => handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: [{ proposalId: stored.id, fingerprint: stored.fingerprint, action: 'approve' }] }),
     (value) => (value.body as HandoffDecideResponse).results?.[0]?.result !== 'applied',
-    HANDOFF_WRITES
+    { refused: handoffDecideWrites(rid, stored.id), accepted: handoffDecideWrites(rid, stored.id) }
   );
   const result = (decided.body as HandoffDecideResponse).results?.[0];
-  return { answer: { ...NONE, status: proposed.status, result: result?.result ?? `status ${decided.status}`, code: result?.code ?? null }, writes: n, lifetime };
+  return {
+    answer: { ...NONE, status: proposed.status, result: result?.result ?? `status ${decided.status}`, code: result?.code ?? null },
+    // The proposal's writes beyond its contract (0 by the tables) and the approval's.
+    writes: proposing.writes + n,
+    lifetime: proposing.lifetime === 'added' ? 'added' : lifetime,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -518,9 +584,9 @@ async function runCreate(input: Record<string, unknown>): Promise<CreateOutcome>
   const before = itemIds(world);
   let answer: Answer;
   let n: number;
-  let lifetime: LifetimeWrite;
+  let lifetime: 'added' | 'kept';
   if (row.entrance === 'cli') {
-    ({ value: answer, writes: n, lifetime } = await counted(() => callCli(['add', ...argvOf(body)]), refusedAnswer));
+    ({ value: answer, writes: n, lifetime } = await counted(() => callCli(['add', ...argvOf(body)]), refusedAnswer, { cli: true }));
   } else if (row.entrance === 'api') {
     const { value, writes: count, lifetime: made } = await counted(() => callPost({ instanceId: 'claude', ...body }), refusedBody);
     answer = answerOfBody(value.status, value.body);
@@ -600,7 +666,7 @@ async function runUpdate(input: Record<string, unknown>): Promise<UpdateOutcome>
   let answer: Answer;
   let n: number;
   if (row.entrance === 'cli') {
-    ({ value: answer, writes: n } = await counted(() => callCli(['update', id, '--if-version', String(read.version), ...argvOf(body)]), refusedAnswer));
+    ({ value: answer, writes: n } = await counted(() => callCli(['update', id, '--if-version', String(read.version), ...argvOf(body)]), refusedAnswer, { cli: true }));
   } else if (row.entrance === 'api') {
     const { value, writes: count } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion: read.version, ...body }), refusedBody);
     answer = answerOfBody(value.status, value.body);
@@ -1088,21 +1154,32 @@ async function runEpoch(input: Record<string, unknown>): Promise<EpochOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
-  const epochMs = input.epoch === 'number' ? EXPIRE_AT : input.epoch === 'false' ? false : 'soon';
+  // The stored JSON as raw text: `-1e999` has no `JSON.stringify` form (it reads as -Infinity).
+  const epochMs = { number: String(EXPIRE_AT), false: 'false', string: '"soon"', 'neg-inf': '-1e999', 'schema-true': String(EXPIRE_AT) }[input.epoch as string];
+  const schema = input.epoch === 'schema-true' ? 'true' : '1';
   world
     .prepare('UPDATE mem_items SET close_when = ? WHERE id = ?')
-    .run(JSON.stringify({ schema: 1, type: 'at', expires: true, epochMs, offset: '+00:00' }), id);
+    .run(`{"schema":${schema},"type":"at","expires":true,"epochMs":${epochMs},"offset":"+00:00"}`, id);
   setClock(EXPIRE_AT + HOUR);
   let count: number | null = null;
   if (input.entrance === 'count') count = countOpenItems(world, scopeOfWorld(), 'decision');
-  else await memCheck(world, { via: 'worktree', worktreeId: WT }, {}, expireDeps());
+  else if (input.entrance === 'check') await memCheck(world, { via: 'worktree', worktreeId: WT }, {}, expireDeps());
+  else {
+    const read = getMemRecord(world, id)!;
+    world.transaction(() => closeMemItemByCondition(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))();
+  }
   return { count, state: getMemRecord(world, id)!.state };
 }
 
 defineTableTest<EpochOutcome>({
   name: '[#4354 PR1c] the count reads the expiry as a number only, as the evaluation does (codex P2-2)',
   axes: {
-    entrance: { values: EPOCH_ENTRANCES, neutral: 'count', label: plainLabel },
+    entrance: {
+      values: EPOCH_ENTRANCES,
+      neutral: 'count',
+      label: plainLabel,
+      alike: [{ value: 'direct', reason: '直接の close は評価と同じ読み（codex r2 P2-6）。check と同じ答えであることを、同じ保存値の行で固定する' }],
+    },
     epoch: {
       values: EPOCH_VALUES,
       neutral: 'number',
@@ -1245,11 +1322,12 @@ async function runEvalRace(input: Record<string, unknown>): Promise<EvalRaceOutc
     evaluation: {
       now: () => clock,
       exec: async () => {
-        if (input.case === 'extended' && !extended) {
+        if (input.case !== 'untouched' && !extended) {
           extended = true;
-          // The grant's author extends it while the evaluation waits (the version + 1).
-          const updated = await memUpdateItem(world, WT, id, { instanceId: 'claude', ifVersion: read.version, expiresAt: iso(EXTENDED_AT) }, expireDeps());
-          if (updated.status !== 201) throw new Error(`extend: ${JSON.stringify(updated.body)}`);
+          // The grant's author extends it, or edits its text only, while the evaluation waits (v + 1).
+          const change = input.case === 'extended' ? { expiresAt: iso(EXTENDED_AT) } : { text: 'edited while the evaluation waited' };
+          const updated = await memUpdateItem(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...change }, expireDeps());
+          if (updated.status !== 201) throw new Error(`update during the evaluation: ${JSON.stringify(updated.body)}`);
         }
         return { code: 1, stdout: '', stderr: 'offline', timedOut: false, aborted: false, missing: false, overflow: false };
       },
@@ -1341,4 +1419,113 @@ defineTableTest<GrantOutcome>({
   },
   oracle: grantOracle,
   run: runGrant,
+});
+
+// ---------------------------------------------------------------------------
+// 9. The rows of the second review (re-instruction 2)
+// ---------------------------------------------------------------------------
+
+async function runEntry(input: Record<string, unknown>): Promise<EntryOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, prevShape('grant'));
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  if (input.case === 'mark-removed-at-entry') {
+    // The store's transaction is made when the store is entered: the mark goes there, version kept.
+    const transaction = world.transaction.bind(world);
+    let done = false;
+    (world as unknown as { transaction: typeof world.transaction }).transaction = ((fn: (...args: never[]) => unknown) => {
+      if (!done && /\bupdateMemItem\b/.test(new Error().stack ?? '')) {
+        done = true;
+        world.prepare('UPDATE mem_items SET close_when = ? WHERE id = ?').run(closeWhenJson(at(GRANT_EXPIRY, false)), id);
+      }
+      return transaction(fn);
+    }) as typeof world.transaction;
+  }
+  // The row's own change made here, at the store's entry (named: it is this row's input, not the call's).
+  const marked: WriteContract =
+    input.case === 'mark-removed-at-entry' ? { rows: [{ table: 'mem_items', op: 'changed', key: { id }, columns: ['close_when'] }] } : {};
+  const { value, writes: n } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion: read.version, expiresAt: iso(T1 + HOUR) }), refusedBody, {
+    refused: marked,
+  });
+  return { status: value.status, code: errorOf(value).code, reason: value.status >= 400 ? str(value.body.reason) : null, writes: n };
+}
+
+defineTableTest<EntryOutcome>({
+  name: '[#4354 PR1c] the rule judges the row its transaction reads: a mark taken away at the store’s entry is seen (codex r2 P2-5)',
+  axes: { case: { values: ENTRY_CASES, neutral: 'untouched', label: plainLabel } },
+  oracle: entryOracle,
+  run: runEntry,
+});
+
+async function runRoster(input: Record<string, unknown>): Promise<RosterOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  // WT2 has no roster: its primary is derived from its selected agents.
+  world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(JSON.stringify(['claude', 'codex']), WT2);
+  const body = { instanceId: 'claude', kind: 'note', text: ORIGINAL_TEXT, key: 'k-4354-roster' };
+  const first = await memAddItem(world, WT2, body, expireDeps());
+  if (first.status !== 201) throw new Error(`fixture add: ${JSON.stringify(first.body)}`);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let held = false;
+  const deps: MemServiceDeps = {
+    ...expireDeps(),
+    observe: async () => {
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      return { branch: BRANCH, detached: false, head: null, commonDir: '/c/.git', known: true };
+    },
+  };
+  const before = itemIds(world).length;
+  const pending = memAddItem(world, WT2, body, deps);
+  await Promise.resolve();
+  // While the retry waits, the worktree's agents change: claude is no longer its derived primary.
+  if (input.case === 'left-roster') world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(JSON.stringify(['codex', 'gemini']), WT2);
+  release();
+  const answer = await pending;
+  const answerBody = answer.body as Record<string, unknown>;
+  return {
+    status: answer.status,
+    code: answer.status >= 400 ? str(answerBody.code) : null,
+    reason: answer.status >= 400 ? str(answerBody.reason) : null,
+    replayed: answer.status < 300 ? answerBody.replayed === true : null,
+    added: itemIds(world).length - before,
+  };
+}
+
+defineTableTest<RosterOutcome>({
+  name: '[#4354 PR1c] a key’s retry by a derived primary that left the roster while it waited is refused before the key (claude r2 P3-6)',
+  axes: { case: { values: ROSTER_CASES, neutral: 'kept', label: plainLabel } },
+  oracle: rosterOracle,
+  run: runRoster,
+});
+
+async function runOtherWorktree(input: Record<string, unknown>): Promise<OtherWorktreeOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' }, expireDeps());
+  if (made.status !== 201) throw new Error(`fixture next: ${JSON.stringify(made.body)}`);
+  const id = (made.body as MemWriteResponse).item.id;
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  const ifVersion = input.case === 'stale-version' ? read.version + 7 : read.version;
+  // Named before the call, from the state before it: WT2's lifetime, which the binding records.
+  const other = worktreeLifetimeWrite(world, WT2, clock);
+  const { value, writes: n } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion, closeWhen: `worktree:${WT2}` }), refusedBody, {
+    refused: other,
+    accepted: other,
+  });
+  const otherLifetime = world.prepare('SELECT 1 FROM mem_worktree_incarnations WHERE worktree_id = ?').get(WT2) !== undefined;
+  return { status: value.status, code: errorOf(value).code, otherLifetime, writes: n };
+}
+
+defineTableTest<OtherWorktreeOutcome>({
+  name: '[#4354 PR1c] a worktree condition records the other worktree’s lifetime, named as the entrance’s write (claude r2 P3-1)',
+  axes: { case: { values: OTHER_WORKTREE_CASES, neutral: 'fresh-version', label: plainLabel } },
+  oracle: otherWorktreeOracle,
+  run: runOtherWorktree,
 });

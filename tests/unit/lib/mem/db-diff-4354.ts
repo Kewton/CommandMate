@@ -1,29 +1,32 @@
 /**
- * K1 of Issue #4354 PR1c, rewritten (re-instruction 1 and its addendum 1b, the PM's decision; the
- * enabler's survey `enabler-4354-k1-spy.md` §2・§3): what a refused write leaves behind is read off the
- * database itself, not off the SQL a spy saw.
+ * K1 of Issue #4354 PR1c (re-instruction 1・1b, and 2 for its boundary): what a write leaves behind is
+ * read off the database itself, against the writes its contract names.
+ *
+ * **The boundary (#4354 PR1c r2).** Only the writes of the same connection, run synchronously inside
+ * the window (and the queue let run once after it), are seen. A write deferred to a later turn
+ * (`setTimeout`, `setImmediate`), a TEMP table, another connection and the WAL are outside it: the
+ * product's write paths of mem and handoff have none of them, and `mem-write-boundary-4354.test.ts`
+ * holds that by the structure of the sources.
  *
  *   - {@link dbImage}: every row of every table (`sqlite_master`'s tables but `sqlite_%`, every column,
  *     keyed by rowid), the schema (`sqlite_master.sql`), `PRAGMA user_version`, and `total_changes()`
  *     — the rows every completed INSERT / UPDATE / DELETE changed on the connection, triggers and FK
  *     actions included, through `prepare`, `exec` or `pragma`, and never taken back by a rollback.
- *   - {@link diffImages}: the rows added, removed and changed per table, whether the schema or the
- *     user version moved, and the `total_changes()` delta.
- *   - {@link refusalWrites}: a refusal's diff must be exactly the writes its contract needs, each named
- *     by its table and its rows (`expect`), and the `total_changes()` delta must be the number of rows
- *     in the diff — so a write rolled back, a write of the same value, a write through `exec`, a
- *     schema change all count. What is left over is returned (a refusal's expectation is 0).
- *   - {@link acceptedItemWrites}: an accepted write is counted, as before, by the writes of the item's
- *     rows (`mem_items`, `session_notes`): the `total_changes()` delta less the rows the other tables'
- *     diff holds.
- *
- * The contract-required writes so far: `lookupActor` (`src/lib/mem/service.ts`) records the worktree's
- * lifetime (one row of `mem_worktree_incarnations`) at every write entrance that reaches it when the
- * worktree has none yet, before any rule (PM's decision Q1): see {@link withLifetime}; and a hand-off's
- * approval, its proposal and request ({@link WriteContract}).
+ *   - {@link RowWrite}: a write the contract allows, named before the call from the state before it
+ *     (its table, its key columns and values, and for a change the columns that may move) — never
+ *     picked from what the call did. {@link worktreeLifetimeWrite} and {@link instanceLifetimeWrite}
+ *     build the entrances' existing writes (PM's decision Q1) from whether the lifetime is there.
+ *   - {@link refusalWrites}: every named write must be there, exactly; what is left over (another
+ *     row, another table, the schema, the user version, and a `total_changes()` delta beyond the rows
+ *     the diff shows — a write rolled back or of the same value) is returned (expected 0).
+ *   - {@link acceptedWrites}: the same named writes must be there; the rest of the `total_changes()`
+ *     delta is returned — the item's rows (`mem_items`, `session_notes`) the table expects, and any
+ *     row of another table the contract does not name on top of them.
  */
 import type Database from 'better-sqlite3';
 import { expect } from 'vitest';
+
+type Row = Record<string, unknown>;
 
 export interface DbImage {
   tables: Record<string, Map<string, string>>;
@@ -38,12 +41,12 @@ export function dbImage(db: Database.Database): DbImage {
   const tables: Record<string, Map<string, string>> = {};
   for (const { name } of names) {
     const rows = new Map<string, string>();
-    let all: Array<Record<string, unknown>>;
+    let all: Row[];
     try {
-      all = db.prepare(`SELECT rowid AS "__rowid__", * FROM "${name}"`).all() as Array<Record<string, unknown>>;
+      all = db.prepare(`SELECT rowid AS "__rowid__", * FROM "${name}"`).all() as Row[];
     } catch {
       // A table WITHOUT ROWID: its rows are keyed by their content.
-      all = (db.prepare(`SELECT * FROM "${name}"`).all() as Array<Record<string, unknown>>).map((row) => ({ __rowid__: JSON.stringify(row), ...row }));
+      all = (db.prepare(`SELECT * FROM "${name}"`).all() as Row[]).map((row) => ({ __rowid__: JSON.stringify(row), ...row }));
     }
     for (const row of all) {
       const { __rowid__: key, ...rest } = row;
@@ -58,9 +61,9 @@ export function dbImage(db: Database.Database): DbImage {
 }
 
 export interface TableDiff {
-  added: number;
-  removed: number;
-  changed: number;
+  added: Row[];
+  removed: Row[];
+  changed: Array<{ before: Row; after: Row }>;
 }
 
 export interface DbDiff {
@@ -72,18 +75,20 @@ export interface DbDiff {
   changes: number;
 }
 
+const parse = (value: string): Row => JSON.parse(value) as Row;
+
 export function diffImages(before: DbImage, after: DbImage): DbDiff {
   const tables: Record<string, TableDiff> = {};
   for (const name of new Set([...Object.keys(before.tables), ...Object.keys(after.tables)])) {
     const a = before.tables[name] ?? new Map<string, string>();
     const b = after.tables[name] ?? new Map<string, string>();
-    const diff: TableDiff = { added: 0, removed: 0, changed: 0 };
+    const diff: TableDiff = { added: [], removed: [], changed: [] };
     for (const [key, value] of b) {
-      if (!a.has(key)) diff.added += 1;
-      else if (a.get(key) !== value) diff.changed += 1;
+      if (!a.has(key)) diff.added.push(parse(value));
+      else if (a.get(key) !== value) diff.changed.push({ before: parse(a.get(key) as string), after: parse(value) });
     }
-    for (const key of a.keys()) if (!b.has(key)) diff.removed += 1;
-    if (diff.added + diff.removed + diff.changed > 0) tables[name] = diff;
+    for (const [key, value] of a) if (!b.has(key)) diff.removed.push(parse(value));
+    if (diff.added.length + diff.removed.length + diff.changed.length > 0) tables[name] = diff;
   }
   return {
     tables,
@@ -93,17 +98,14 @@ export function diffImages(before: DbImage, after: DbImage): DbDiff {
   };
 }
 
-const rowsOf = (diff: TableDiff): number => diff.added + diff.removed + diff.changed;
+const rowsOf = (diff: TableDiff): number => diff.added.length + diff.removed.length + diff.changed.length;
 
 export interface Observed<T> {
   value: T;
   diff: DbDiff;
 }
 
-/**
- * Run `send` between two images of the database. The queue is let run once after it (a write left to
- * `setImmediate` or to a promise not awaited is inside the window).
- */
+/** Run `send` between two images of the database; the queue is let run once after it. */
 export async function observe<T>(db: Database.Database, send: () => Promise<T> | T): Promise<Observed<T>> {
   const before = dbImage(db);
   const value = await send();
@@ -112,71 +114,109 @@ export async function observe<T>(db: Database.Database, send: () => Promise<T> |
 }
 
 /**
- * What a call writes by contract, besides the item's rows: the rows each named table gains, loses or
- * changes, and `rewrites`, the row changes beyond them (a row written twice: a hand-off's approval
- * claims the proposal and the request, then settles them).
+ * One row a call writes by contract, named before the call: its table, what happens to it, the
+ * columns that find it (`key`, compared on the row after — before, for a removal), and for a change
+ * the columns that may move (every other column must be as it was).
  */
+export interface RowWrite {
+  table: string;
+  op: 'added' | 'changed' | 'removed';
+  key: Readonly<Row>;
+  columns?: readonly string[];
+}
+
 export interface WriteContract {
-  tables?: Readonly<Record<string, Partial<TableDiff>>>;
+  rows?: readonly RowWrite[];
+  /** Row changes beyond the diff's rows: a row written twice (a hand-off's claim, then its settle). */
   rewrites?: number;
 }
 
-/** `lookupActor`'s record of the worktree's lifetime, as the diff shows it. */
-export type LifetimeWrite = 'added' | 'kept' | 'other';
-
-export function lifetimeOf(diff: DbDiff): LifetimeWrite {
-  const table = diff.tables.mem_worktree_incarnations;
-  if (!table) return 'kept';
-  return table.added === 1 && table.removed === 0 && table.changed === 0 ? 'added' : 'other';
+/** The contracts of the steps of one call, in one. */
+export function both(...contracts: WriteContract[]): WriteContract {
+  return {
+    rows: contracts.flatMap((contract) => contract.rows ?? []),
+    rewrites: contracts.reduce((sum, contract) => sum + (contract.rewrites ?? 0), 0),
+  };
 }
 
 /**
- * The contract with `lookupActor`'s record of the worktree's lifetime (PM's decision Q1): one row of
- * `mem_worktree_incarnations` when the call made it (the table reads {@link lifetimeOf} as part of its
- * answer, so whether it may be made is the oracle's).
+ * `lookupActor`'s record of a worktree's lifetime (PM's decision Q1), and `bindCondition`'s for a
+ * `worktree:<id>` condition (re-instruction 2): one row of `mem_worktree_incarnations` for that
+ * worktree, made at `now`, when it has none before the call; nothing when it has one.
  */
-export function withLifetime(diff: DbDiff, contract: WriteContract = {}): WriteContract {
-  if (lifetimeOf(diff) !== 'added') return contract;
-  return { ...contract, tables: { ...(contract.tables ?? {}), mem_worktree_incarnations: { added: 1 } } };
+export function worktreeLifetimeWrite(db: Database.Database, worktreeId: string, now?: number): WriteContract {
+  const has = db.prepare('SELECT 1 FROM mem_worktree_incarnations WHERE worktree_id = ?').get(worktreeId) !== undefined;
+  const key = now === undefined ? { worktree_id: worktreeId } : { worktree_id: worktreeId, created_at: now };
+  return has ? {} : { rows: [{ table: 'mem_worktree_incarnations', op: 'added', key }] };
 }
 
+/** The settle of an accepted write: the instance's incarnation when it has none (a row older than v66). */
+export function instanceLifetimeWrite(db: Database.Database, worktreeId: string, instanceId: string, now?: number): WriteContract {
+  const has = db.prepare('SELECT 1 FROM mem_instance_incarnations WHERE worktree_id = ? AND instance_id = ?').get(worktreeId, instanceId) !== undefined;
+  const key = now === undefined ? { worktree_id: worktreeId, instance_id: instanceId } : { worktree_id: worktreeId, instance_id: instanceId, created_at: now };
+  return has ? {} : { rows: [{ table: 'mem_instance_incarnations', op: 'added', key }] };
+}
+
+const fits = (row: Row, key: Readonly<Row>): boolean => Object.entries(key).every(([column, value]) => row[column] === value);
+
 /**
- * The writes a refusal ran beyond its contract (expected 0 by the tables). The diff of the named
- * tables is expected exactly; every other table's rows, a schema or user-version change, and a
- * `total_changes()` delta other than the diff's rows plus the contract's rewrites (a write rolled
- * back, the same value written again) are returned.
+ * Match the contract's rows against the diff: each named row must be found once (an `expect`), and a
+ * change may move only its columns. Returns the rows of the diff no contract row names.
  */
-export function refusalWrites(observed: Pick<Observed<unknown>, 'diff'>, contract: WriteContract = {}): number {
-  const { diff } = observed;
-  const named: Record<string, TableDiff> = {};
-  const expected: Record<string, TableDiff> = {};
+function matchContract(diff: DbDiff, contract: WriteContract): number {
+  const left: Record<string, TableDiff> = {};
+  for (const [name, table] of Object.entries(diff.tables)) left[name] = { added: [...table.added], removed: [...table.removed], changed: [...table.changed] };
+  const missing: RowWrite[] = [];
+  for (const write of contract.rows ?? []) {
+    const table = left[write.table];
+    let found = -1;
+    if (table && write.op === 'added') found = table.added.findIndex((row) => fits(row, write.key));
+    if (table && write.op === 'removed') found = table.removed.findIndex((row) => fits(row, write.key));
+    if (table && write.op === 'changed') {
+      found = table.changed.findIndex(({ before, after }) => {
+        if (!fits(after, write.key)) return false;
+        if (!write.columns) return true;
+        return Object.keys(after).every((column) => write.columns?.includes(column) || before[column] === after[column]);
+      });
+    }
+    if (found === -1) missing.push(write);
+    else table[write.op].splice(found, 1);
+  }
+  expect(missing, 'the writes the contract names, each found in the whole database’s diff').toEqual([]);
   let stray = 0;
-  let diffRows = 0;
-  for (const [name, table] of Object.entries(diff.tables)) {
-    diffRows += rowsOf(table);
-    if (contract.tables && name in contract.tables) named[name] = table;
-    else stray += rowsOf(table);
-  }
-  for (const [name, table] of Object.entries(contract.tables ?? {})) {
-    const full = { added: 0, removed: 0, changed: 0, ...table };
-    if (rowsOf(full) > 0) expected[name] = full;
-  }
-  expect(named, 'the writes the refusal’s contract needs (the whole database compared)').toEqual(expected);
+  for (const table of Object.values(left)) stray += rowsOf(table);
   if (diff.schemaChanged) stray += 1;
   if (diff.userVersionChanged) stray += 1;
-  // A write the diff does not show (rolled back, or the same value written again).
-  stray += Math.abs(diff.changes - diffRows - (contract.rewrites ?? 0));
   return stray;
 }
 
+const diffRows = (diff: DbDiff): number => Object.values(diff.tables).reduce((sum, table) => sum + rowsOf(table), 0);
+
 /**
- * An accepted write: the `total_changes()` delta less the rows the other tables' diff holds and the
- * contract's rewrites — the writes of the item's rows (`mem_items`, `session_notes`).
+ * The writes a refusal ran beyond its contract (expected 0): rows no contract row names, a schema or
+ * user-version change, and a `total_changes()` delta beyond the diff's rows and the contract's
+ * rewrites (a write rolled back, the same value written again).
  */
-export function acceptedItemWrites(observed: Pick<Observed<unknown>, 'diff'>, contract: WriteContract = {}): number {
-  let other = 0;
-  for (const [name, table] of Object.entries(observed.diff.tables)) {
-    if (name !== 'mem_items' && name !== 'session_notes') other += rowsOf(table);
-  }
-  return observed.diff.changes - other - (contract.rewrites ?? 0);
+export function refusalWrites(observed: Pick<Observed<unknown>, 'diff'>, contract: WriteContract = {}): number {
+  const { diff } = observed;
+  const stray = matchContract(diff, contract);
+  return stray + Math.abs(diff.changes - diffRows(diff) - (contract.rewrites ?? 0));
+}
+
+/**
+ * An accepted write: the contract's rows must be there; returned is the `total_changes()` delta less
+ * them and the rewrites, plus a schema or user-version change — the writes of the item's rows, and of
+ * any row of a table the contract does not name.
+ */
+export function acceptedWrites(observed: Pick<Observed<unknown>, 'diff'>, contract: WriteContract = {}): number {
+  const { diff } = observed;
+  matchContract(diff, contract);
+  const named = (contract.rows ?? []).length;
+  return diff.changes - named - (contract.rewrites ?? 0) + (diff.schemaChanged ? 1 : 0) + (diff.userVersionChanged ? 1 : 0);
+}
+
+/** Whether the contract's `mem_worktree_incarnations` row for the worktree was made (the table's `lifetime`). */
+export function lifetimeMade(observed: Pick<Observed<unknown>, 'diff'>, worktreeId: string): 'added' | 'kept' {
+  const table = observed.diff.tables.mem_worktree_incarnations;
+  return table?.added.some((row) => row.worktree_id === worktreeId) ? 'added' : 'kept';
 }
