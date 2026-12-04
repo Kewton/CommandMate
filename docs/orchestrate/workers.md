@@ -287,6 +287,16 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 - **`echo` は `\n` を展開する**: ファイルの中身を変数に入れて `echo` すると行数が変わる。数えるときは直接パイプするか `printf '%s\n' "$M"` を使う
 - **日本語の直前の変数は `${VAR}`**: `$VAR` の直後に多バイト文字が来るとロケールによって変数名に食われ、`set -u` で落ちる（workflow の `run:` も同じ）。`bash -n` では出ない
 - **張った直後に 1 回読む**: 背景の待ち・Monitor は、起動の直後に出力を読み、エラー行や `failed` が無いことを確かめてから任せる
+- **自作の見張り・待ちのループは bash で走らせる**: 自作の見張り・待ちのループは bash（`#!/bin/bash` か `bash -c '…'`）で走らせる。S17 の実例: zsh では未引用の変数が語に分かれず、ループが即終了した
+
+  ```bash
+  #!/bin/bash
+  CMJS="$PWD/bin/commandmate.js"   # 開発版の CLI の絶対パス
+  WTS="wt-a wt-b"                  # 空白区切りの名前
+  for x in $WTS; do                # bash は未引用の $WTS を 2 語に分ける。zsh では 1 語のままで、存在しない名前を 1 回だけ待って終わる
+    node "$CMJS" wait "$x" --on-prompt human >> wait.log 2>&1
+  done
+  ```
 
 ## 3-3 ワーカーが動いている worktree で stash しない
 
