@@ -44,6 +44,18 @@ vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   return { ...actual, execFile: execFileMock };
 });
+// Issue #4712 (preparation only): the export now asks the resolver for an
+// OpenCode 1.x executable. Mock it so this suite never probes the developer's
+// real PATH; the cost section under test does not depend on the export.
+const resolveV1Mock = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/cli-tools/opencode-executable', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/cli-tools/opencode-executable')>();
+  return {
+    ...actual,
+    resolveOpencodeV1Executable: resolveV1Mock,
+    describeOpencodeV1Unavailable: () => null,
+  };
+});
 vi.mock('@/lib/session/claude-executor', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/session/claude-executor')>();
   return {
@@ -110,6 +122,8 @@ beforeEach(() => {
   db = openDb();
   execFileMock.mockReset();
   stubOpencodeExportMissing();
+  resolveV1Mock.mockReset();
+  resolveV1Mock.mockResolvedValue({ executable: null, probed: [] });
   mockExecuteClaudeCommand.mockReset();
   mockExecuteClaudeCommand.mockResolvedValue({
     output: 'A'.repeat(120),

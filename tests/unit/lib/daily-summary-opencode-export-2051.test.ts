@@ -31,6 +31,20 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...actual, execFile: execFileMock };
 });
 
+// Issue #4712: the export now resolves an OpenCode 1.x executable first. Mock
+// the resolver so its `--version` probes do not go through the `execFile` double
+// above (which would change the call-count expectations below and make the
+// answer depend on whether the developer's PATH has opencode at all).
+const resolverMock = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/cli-tools/opencode-executable', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/cli-tools/opencode-executable')>();
+  return {
+    ...actual,
+    resolveOpencodeV1Executable: resolverMock,
+    describeOpencodeV1Unavailable: () => null,
+  };
+});
+
 import {
   OPENCODE_EXPORT_MAX_SESSIONS,
   OPENCODE_EXPORT_SECTION_HEADING,
@@ -76,6 +90,11 @@ let db: Database.Database;
 
 beforeEach(() => {
   execFileMock.mockReset();
+  resolverMock.mockReset();
+  resolverMock.mockResolvedValue({
+    executable: { path: '/fake/bin/opencode', version: '1.18.22', generation: 'v1' },
+    probed: [],
+  });
   db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   runMigrations(db);
@@ -112,7 +131,9 @@ describe('exportOpencodeSessionSummary', () => {
     await exportOpencodeSessionSummary(SESSION);
 
     const [file, args] = execFileMock.mock.calls[0] as [string, string[]];
-    expect(file).toBe('opencode');
+    // Issue #4712: the resolved 1.x path, not the bare `opencode` name (which
+    // could be V2). D3 permits this one expectation change.
+    expect(file).toBe('/fake/bin/opencode');
     expect(args).toEqual(['export', '--sanitize', SESSION]);
   });
 
