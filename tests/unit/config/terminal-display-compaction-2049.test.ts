@@ -25,10 +25,10 @@ describe('Issue #2049: getTerminalDisplayCompaction', () => {
     }
   });
 
-  it('preserves painted panel rows for opencode only', () => {
+  it('preserves painted panel rows for opencode, command-code and opencode-v2', () => {
     for (const tool of CLI_TOOL_IDS) {
       expect(getTerminalDisplayCompaction(tool).preservePaintedPanelRows, tool).toBe(
-        tool === 'opencode' || tool === 'command-code',
+        tool === 'opencode' || tool === 'command-code' || tool === 'opencode-v2',
       );
     }
   });
@@ -39,6 +39,7 @@ describe('Issue #2049: getTerminalDisplayCompaction', () => {
         t !== 'claude' &&
         t !== 'codex' &&
         t !== 'opencode' &&
+        t !== 'opencode-v2' &&
         t !== 'antigravity' &&
         t !== 'command-code',
     );

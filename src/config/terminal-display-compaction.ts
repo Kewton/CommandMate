@@ -59,7 +59,7 @@ import { getTerminalSurfaceSpec } from './terminal-surface-spec';
  *
  * - `viewport` — the frame is re-wrapped at whatever width the phone happens to
  *   be. This is what every tool did before #2047 and what every tool except
- *   opencode still does.
+ *   opencode and opencode-v2 still does.
  * - `frame` — the frame keeps its OWN column count and the pane scrolls
  *   sideways instead. Rows stay aligned with each other, which is the only way a
  *   TUI's boxes, gutters and footers survive a 390 px screen — or, since #2510,
@@ -110,13 +110,13 @@ export interface TerminalDisplayCompaction {
  * The terminal layout of a `/sessions` tile (Issue #2510).
  *
  * **`frame` for every tool**, unlike the phone's per-tool `mobileWrapMode`. The
- * phone list is opencode-only because a 200-column claude frame on a 390px phone
- * is five screens of sideways scrolling, and re-wrapping is the lesser harm
- * there. A full-HD tile's terminal is 804px: the same frame is 1440px at the
- * compact density, under two region-widths, and in exchange the frame's rows
- * stay aligned — the horizontal rules around claude's input box span the full
- * 200 columns (`tests/fixtures/claude-live-2247/boot-banner.txt`), and at
- * ~95-111 columns each of them folds into two rows. The Issue's acceptance
+ * phone list covers only opencode and opencode-v2 because a 200-column claude
+ * frame on a 390px phone is five screens of sideways scrolling, and re-wrapping
+ * is the lesser harm there. A full-HD tile's terminal is 804px: the same frame
+ * is 1440px at the compact density, under two region-widths, and in exchange the
+ * frame's rows stay aligned — the horizontal rules around claude's input box
+ * span the full 200 columns (`tests/fixtures/claude-live-2247/boot-banner.txt`),
+ * and at ~95-111 columns each of them folds into two rows. The Issue's acceptance
  * condition is that the borders, gutters and footer survive, which only `frame`
  * guarantees.
  *

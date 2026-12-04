@@ -144,19 +144,17 @@ export const TERMINAL_SURFACE_SPECS: Readonly<Record<CLIToolType, TerminalSurfac
       'compact/painted: #4000 (top-anchored 200x1000; logo bands under ESC[48;5;60m, command-code-plan-review-4000). phone: not measured. source: push hook (#2251).',
   },
   'opencode-v2': {
-    // Q1 (person's approval, unapproved): the desired values are true / true /
-    // 'frame' — measured like V1 in K13 §3-2 (opencode-v2-live-2934 boot-idle 189
-    // of 200 blank; opencode-v2-agent-mode-3038 palette painted bands; the same
-    // 80-column pane as v1). They are NOT taken yet: they would change the
-    // expectations of tests/unit/config/terminal-display-compaction-2049.test.ts
-    // `:27-31` / `:35-53`, which must stay byte-for-byte as they are.
-    compactTuiLayoutPadding: false,
-    preservePaintedPanelRows: false,
-    mobileWrapMode: 'viewport',
+    // Approved in Q1 (2026-12-04): same values as V1 — measured in K13 §3-2
+    // (opencode-v2-live-2934 boot-idle 189 of 200 blank;
+    // opencode-v2-agent-mode-3038 palette painted bands; the same 80-column pane
+    // as v1).
+    compactTuiLayoutPadding: true,
+    preservePaintedPanelRows: true,
+    mobileWrapMode: 'frame',
     disableAutoFollow: true,
     hasSubscriptionSource: true,
     source:
-      'compact/painted/phone: SHIPPED as false/false/viewport; desired true/true/frame like V1 (#2934 same toolkit) held for Q1 (#4703). auto-follow: #2934 alternate screen, same as v1. source: pull sse (#1759, opencodeV2AgentEventSource).',
+      'compact/painted/phone: true/true/frame like V1 (#2934 same toolkit; opencode-v2-live-2934 boot-idle 189/200 blank, opencode-v2-agent-mode-3038 palette bands, same 80-column pane) — approved Q1 2026-12-04 (#4703). auto-follow: #2934 alternate screen, same as v1. source: pull sse (#1759, opencodeV2AgentEventSource).',
   },
 };
 

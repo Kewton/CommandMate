@@ -41,10 +41,11 @@ describe('Issue #2510: SESSION_TILE_TERMINAL_LAYOUT', () => {
 
   it('did not move the phone policy for any tool', () => {
     // The tile uses `frame` for every tool; the phone still does so for
-    // opencode only (#2047). The two must stay separate decisions.
+    // opencode and opencode-v2 only (#2047, #4703). The two must stay separate
+    // decisions.
     for (const tool of CLI_TOOL_IDS as readonly CLIToolType[]) {
       expect(getTerminalDisplayCompaction(tool).mobileWrapMode, tool).toBe(
-        tool === 'opencode' ? 'frame' : 'viewport',
+        tool === 'opencode' || tool === 'opencode-v2' ? 'frame' : 'viewport',
       );
     }
   });
