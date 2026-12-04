@@ -1,0 +1,1531 @@
+/**
+ * A decision needs a destination or a short expiry; an expired grant is closed by the write's
+ * evaluation only (Issue #4354 PR1c, design `docs/design/mem-approval-4354.md` §3.1・§3.2・§3.4・
+ * §4.4・§5). Its tables, every expectation from `destination-rule-4354.oracle.ts`:
+ *
+ *   1. the creation over four entrances — the CLI (commander's `mem add`, its body sent to the real
+ *      POST route), the API (the POST route → `memAddItem` in `service.ts`), the screen
+ *      (`memWriteFromScreen`'s add in `service.ts`) and the hand-off (a proposal, a person's approval,
+ *      its application through `memWriteFromScreen`) — all reaching the store's `createMemItem`
+ *      (`mem-db.ts`);
+ *   2. the update over the same four, reaching `updateMemItem` (`mem-db.ts`): stored rows made
+ *      straight in the database (the shapes a store before PR1c could hold), the clock six days after
+ *      their creation;
+ *   3. the race: the row the rule judges is the one read inside the store's transaction;
+ *   4. the expiry: who closes (the write's evaluation: `mem check`, `mem list`), who only reads
+ *      (`countOpenItems`, `presentMemItem`), and `closeMemItemByCondition` called straight;
+ *   5. the prompts (`judgeSuggestions`) and the count;
+ *   6. `checkDecisionDestinationRule`, pure;
+ *   8. the rows of the first review (a key's retry, the time of a direct close, the pair, the count's
+ *      reading of the time, the brief, I6 on list / close / purge, `memTransition`, a next's expiry,
+ *      the evaluation's race and transaction, whose prompt `decision_grant_expired` is).
+ *
+ * Each row reads the stored rows again (every column of the item's rows, before and after). A refusal
+ * is measured on the whole database (K1, `db-diff-4354.ts`): every table, the schema, `user_version`
+ * and `total_changes()` before and after; only the writes its contract names are allowed (the
+ * worktree's lifetime `lookupActor` makes when there is none, a handoff's failure records), so a
+ * write rolled back, written through `db.exec`, or the same value written again counts.
+ *
+ * Every database is in memory; every worktree lives in a `mkdtemp` sandbox under `os.tmpdir()`,
+ * removed after each test. git is replaced at its two modules, the clock at `Date.now`. Nothing
+ * reaches a server.
+ *
+ * @vitest-environment node
+ */
+import { afterAll, afterEach, beforeAll, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { mkdirSync } from 'fs';
+import path from 'path';
+import type { NextRequest } from 'next/server';
+import { runMigrations } from '@/lib/db/db-migrations';
+import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
+import { defineTableTest } from '@tests/helpers/table-test';
+import {
+  acceptedWrites,
+  both,
+  instanceLifetimeWrite,
+  lifetimeMade,
+  observe,
+  refusalWrites,
+  worktreeLifetimeWrite,
+  type WriteContract,
+} from './db-diff-4354';
+import { insertLegacyDecision } from './legacy-row-4354';
+import {
+  CONDS,
+  ENTRY_CASES,
+  ROSTER_CASES,
+  OTHER_WORKTREE_CASES,
+  entryOracle,
+  rosterOracle,
+  otherWorktreeOracle,
+  type EntryOutcome,
+  type RosterOutcome,
+  type OtherWorktreeOutcome,
+  BRIEF_CASES,
+  DIRECT_TIMINGS,
+  EPOCH_ENTRANCES,
+  EPOCH_VALUES,
+  EVAL_RACE_CASES,
+  EXTENDED_AT,
+  GRANT_CASES,
+  LEGACY_OPS,
+  LEGACY_SHAPES,
+  MINUTE,
+  NEXT_TOUCHES,
+  PAIR_CASES,
+  REPLAY_CASES,
+  SUGGEST_MODES,
+  TRANSITION_DESTS,
+  TRANSITION_KINDS,
+  TRANSITION_STATES,
+  TXN_CASES,
+  briefOracle,
+  directTimingOracle,
+  epochOracle,
+  evalRaceOracle,
+  grantOracle,
+  legacyOracle,
+  nextOracle,
+  pairOracle,
+  replayOracle,
+  transitionOracle,
+  txnOracle,
+  type BriefOutcome,
+  type DirectTimingOutcome,
+  type EpochOutcome,
+  type EvalRaceOutcome,
+  type GrantOutcome,
+  type LegacyOutcome,
+  type NextOutcome,
+  type PairOutcome,
+  type ReplayOutcome,
+  type TransitionOutcome,
+  type TxnOutcome,
+  CREATE_DESTS,
+  CREATE_ENTRANCES,
+  CREATE_KINDS,
+  DIRECT_CASES,
+  EXPIRE_AT,
+  EXPIRE_DESTS,
+  EXPIRE_ENTRANCES,
+  EXPIRE_STATES,
+  EXPIRIES,
+  GRANT_EXPIRY,
+  HANDOFF_TOUCHES,
+  HOUR,
+  JSONS,
+  LEGACY_AT,
+  LIFETIMES,
+  NO_CONDITION,
+  at,
+  MARKS,
+  MODES,
+  ORIGINAL_TEXT,
+  PREVS,
+  RACE_CASES,
+  RULE_CASE_NAMES,
+  RULE_CASES,
+  SCREEN_TOUCHES,
+  SUGGEST_CASES,
+  T0,
+  T1,
+  TIMINGS,
+  TOUCHES,
+  UPDATE_STATES,
+  condInput,
+  createExpiryInput,
+  createOracle,
+  directOracle,
+  expireOracle,
+  plainLabel,
+  prevShape,
+  raceOracle,
+  ruleOracle,
+  suggestOracle,
+  touchBody,
+  updateOracle,
+  type Answer,
+  type CreateOutcome,
+  type CreateRow,
+  type DirectOutcome,
+  type ExpireOutcome,
+  type ExpireRow,
+  type Prev,
+  type RaceOutcome,
+  type RuleOutcome,
+  type RuleRowSpec,
+  type StoredCondition,
+  type SuggestCase,
+  type SuggestOutcome,
+  type Touch,
+  type UpdateOutcome,
+  type UpdateRow,
+} from './destination-rule-4354.oracle';
+
+declare module '@/lib/db/db-instance' {
+  export function setMockDb(db: Database.Database): void;
+}
+
+vi.mock('@/lib/db/db-instance', () => {
+  let mockDb: Database.Database | null = null;
+  return {
+    getDbInstance: () => {
+      if (!mockDb) throw new Error('Mock database not initialized');
+      return mockDb;
+    },
+    setMockDb: (db: Database.Database) => {
+      mockDb = db;
+    },
+  };
+});
+vi.mock('@/lib/git/git-common-dir', () => ({
+  probeGitCommonDir: async () => ({ kind: 'repository', commonDir: '/c/.git' }),
+  resolveGitCommonDir: async () => '/c/.git',
+}));
+vi.mock('@/lib/mem/git-observe', () => ({
+  observeWorktreeHead: async () => ({ branch: 'main', detached: false, head: null, commonDir: '/c/.git', known: true }),
+  readOriginUrl: async () => 'git@github.com:o/r.git',
+  readRefTip: async () => null,
+}));
+vi.mock('@/lib/logger', () => ({
+  createLogger: () => {
+    const quiet = () => undefined;
+    return { info: quiet, warn: quiet, error: quiet, debug: quiet, withContext: () => ({}) };
+  },
+}));
+
+import { createRepository } from '@/lib/db/db-repository';
+import { setAgentInstances } from '@/lib/db/agent-instances-db';
+import { getOrCreateWorktreeIncarnation } from '@/lib/mem/incarnation';
+import { closeMemItemByCondition, countOpenItems, getMemRecord, getMemSettings, memRequestFingerprint, saveMemSettings, type MemScope } from '@/lib/db/mem-db';
+import { openBoundary, readInstanceLifetime } from '@/lib/db/session-brief-db';
+import { memAddItem, memCheck, memCloseItem, memList, memPurge, memUpdateItem, memWriteFromScreen, type MemServiceDeps } from '@/lib/mem/service';
+import { memTransition } from '@/lib/mem/transitions';
+import { readMemSource, type BriefSourceContext } from '@/lib/brief/sources';
+import type { MemTargetResolved } from '@/lib/mem/target';
+import { presentMemItem, type MemRecord } from '@/lib/mem/present';
+import { checkDecisionDestinationRule } from '@/lib/mem/validate';
+import { judgeSuggestions } from '@/lib/mem-suggest/rules';
+import { POST as postItem } from '@/app/api/worktrees/[id]/mem/items/route';
+import { PATCH as patchItem } from '@/app/api/worktrees/[id]/mem/items/[itemId]/route';
+import { SCREEN_CLIENT_HEADER } from '@/lib/security/screen-request';
+import { createMemCommand } from '@/cli/commands/mem';
+import { handoffCreate, handoffRead } from '@/lib/handoff/request';
+import { handoffDone, handoffPropose } from '@/lib/handoff/proposals';
+import { handoffDecide } from '@/lib/handoff/decide';
+import type { HandoffCreateResponse, HandoffDecideResponse, HandoffReadResponse } from '@/lib/handoff/types';
+import type { MemCheckResponse, MemCloseWhen, MemListResponse, MemWriteResponse } from '@/types/mem';
+
+const WT = 'wt-4354-rule';
+const BRANCH = 'main';
+const PORT = '39432';
+const SESSION_ENV = ['TMUX', 'TMUX_PANE', 'CM_WORKTREE_ID', 'CM_AGENT_WORKTREE_ID', 'CM_INSTANCE_ID', 'CM_AGENT_INSTANCE_ID', 'CM_CLI_TOOL', 'CM_AGENT_TOOL', 'CM_PORT'];
+const SCREEN = {
+  headers: new Headers({ [SCREEN_CLIENT_HEADER]: 'screen', origin: 'http://localhost:3000', host: 'localhost:3000' }),
+  url: 'http://localhost:3000/api/x',
+};
+
+let template: Buffer;
+let dir: string | null = null;
+let db: Database.Database | null = null;
+let repoId = '';
+let clock = T0;
+const savedEnv: Record<string, string | undefined> = {};
+const originalFetch = global.fetch;
+const originalDateNow = Date.now;
+
+beforeAll(() => {
+  const migrated = new Database(':memory:');
+  runMigrations(migrated);
+  template = migrated.serialize();
+  migrated.close();
+  for (const name of SESSION_ENV) savedEnv[name] = process.env[name];
+});
+
+afterEach(() => {
+  db?.close();
+  db = null;
+  if (dir) removeTempDir(dir);
+  dir = null;
+  global.fetch = originalFetch;
+  Date.now = originalDateNow;
+  vi.restoreAllMocks();
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
+afterAll(() => {
+  global.fetch = originalFetch;
+  Date.now = originalDateNow;
+});
+
+/** The clock every entrance reads (`Date.now`): set per row, never left running. */
+function setClock(ms: number): void {
+  clock = ms;
+  Date.now = () => clock;
+}
+
+/** The requests that reached the routes (a refusal of the CLI's own never does). */
+let serverCalls = 0;
+
+/**
+ * K1 (re-instruction 1・1b・2): run `send` between two images of the whole database. The writes the
+ * contract allows are named before the call, from the state before it (`db-diff-4354.ts`): for a
+ * request that reaches the server, `lookupActor`'s record of the worktree's lifetime when it has none
+ * (PM's decision Q1); for an accepted one also the instance's incarnation the settle makes when it
+ * has none; and what `extra` names. A refusal is counted by everything beyond them; an accepted
+ * answer by the rest of `total_changes()` (the item's rows, and any row of a table not named).
+ * `lifetime`: whether the call recorded the worktree's lifetime.
+ */
+async function counted<T>(
+  send: () => Promise<T> | T,
+  refused: (value: T) => boolean,
+  extra: { refused?: WriteContract; accepted?: WriteContract; cli?: boolean } = {}
+): Promise<{ value: T; writes: number; lifetime: 'added' | 'kept' }> {
+  const world = db as Database.Database;
+  const lifetime = worktreeLifetimeWrite(world, WT, clock);
+  const onRefusal = both(lifetime, extra.refused ?? {});
+  const onAcceptance = both(lifetime, instanceLifetimeWrite(world, WT, 'claude', clock), extra.accepted ?? {});
+  const calls = serverCalls;
+  const observed = await observe(world, send);
+  // The CLI refuses some inputs itself: then no request reaches the server, nor `lookupActor`.
+  const reached = extra.cli !== true || serverCalls > calls;
+  const writes = refused(observed.value) ? refusalWrites(observed, reached ? onRefusal : (extra.refused ?? {})) : acceptedWrites(observed, onAcceptance);
+  return { value: observed.value, writes, lifetime: lifetimeMade(observed, WT) };
+}
+
+/** An answer of the CLI, the API or the screen that refuses. */
+const refusedAnswer = (answer: Answer): boolean => (answer.exit !== null && answer.exit !== 0) || (answer.status !== null && answer.status >= 400);
+const refusedBody = (value: { status: number }): boolean => value.status >= 400;
+/**
+ * What a hand-off's approval writes by contract, applied or refused by the store: it claims the
+ * proposal and the request, then settles both (`handoff/decide.ts`): the proposal's row and the
+ * request's changed, each written twice.
+ */
+const handoffDecideWrites = (requestId: string, proposalId: string): WriteContract => ({
+  rows: [
+    { table: 'mem_handoff_proposals', op: 'changed', key: { id: proposalId }, columns: HANDOFF_PROPOSAL_SETTLED },
+    { table: 'mem_handoff_requests', op: 'changed', key: { id: requestId }, columns: ['version', 'updated_at'] },
+  ],
+  rewrites: 2,
+});
+/** The columns of a proposal its approval settles (applied, or failed with its reason). */
+const HANDOFF_PROPOSAL_SETTLED = ['state', 'state_reason', 'approved_fingerprint', 'applied_item_id', 'applied_version', 'decided_at', 'updated_at', 'apply_token'];
+/** A hand-off's proposal taken: its row under its request, and the request's version. */
+const handoffProposeWrites = (requestId: string): WriteContract => ({
+  rows: [
+    { table: 'mem_handoff_proposals', op: 'added', key: { request_id: requestId } },
+    { table: 'mem_handoff_requests', op: 'changed', key: { id: requestId }, columns: ['version', 'updated_at'] },
+  ],
+});
+
+/** A second registered worktree, with no lifetime recorded (re-instruction 2, codex P2-2). */
+const WT2 = 'wt-4354-rule-2';
+
+async function freshWorld(options: { popup?: boolean; mode?: 'on' | 'off' | 'derived' } = {}): Promise<Database.Database> {
+  dir = makeTempDir('mem-destination-rule-4354-');
+  const root = path.join(dir, 'root');
+  const wt = path.join(dir, 'wt');
+  mkdirSync(root);
+  mkdirSync(path.join(wt, 'docs'), { recursive: true });
+  const world = new Database(template);
+  world.pragma('foreign_keys = ON');
+  db = world;
+  const { setMockDb } = await import('@/lib/db/db-instance');
+  setMockDb(world);
+  repoId = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
+  world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(WT, WT, wt, root);
+  mkdirSync(path.join(dir, 'wt2'));
+  world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(WT2, WT2, path.join(dir, 'wt2'), root);
+  setAgentInstances(world, WT, [
+    { id: 'claude', cliTool: 'claude', alias: '', order: 0 },
+    { id: 'codex', cliTool: 'codex', alias: '', order: 1 },
+  ]);
+  setMode(world, repoId, options.mode ?? 'on', options.popup ?? false);
+  return world;
+}
+
+function setMode(world: Database.Database, repositoryId: string, mode: 'on' | 'off' | 'derived', popup = false): void {
+  const current = getMemSettings(world, repositoryId);
+  saveMemSettings(world, repositoryId, {
+    version: current.version,
+    features: popup ? { ...current.features, popup: true } : current.features,
+    rules: [{ match: 'glob', pattern: '**', mode }],
+  });
+}
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+function closeWhenJson(condition: StoredCondition): string | null {
+  if (condition.type === null) return null;
+  if (condition.type !== 'at') throw new Error(`fixture condition: ${condition.type}`);
+  const value: Record<string, unknown> = { schema: 1, type: 'at', epochMs: condition.epochMs, offset: '+00:00' };
+  if (condition.expires) value.expires = true;
+  return JSON.stringify(value);
+}
+
+function conditionOf(json: string | null): StoredCondition {
+  if (json === null) return NO_CONDITION;
+  const value = JSON.parse(json) as { type: string; expires?: unknown; epochMs?: unknown; schema?: unknown; offset?: unknown };
+  return {
+    type: value.type,
+    expires: value.expires === true,
+    epochMs: value.type === 'at' ? (value.epochMs as number) : null,
+    schema: typeof value.schema === 'number' ? value.schema : null,
+    offset: typeof value.offset === 'string' ? value.offset : null,
+  };
+}
+
+/**
+ * A stored decision of the shape, made straight in the database (I6: a row a store before PR1c could
+ * hold). `mem add` with a destination makes it (taken before and after PR1c); its columns are then
+ * set without its version.
+ */
+async function storedDecision(world: Database.Database, shape: { promoteTo: string | null; condition: StoredCondition }, state: string = 'open'): Promise<string> {
+  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'decision', text: ORIGINAL_TEXT, promoteTo: 'issue:#3' });
+  if (made.status !== 201) throw new Error(`fixture add: ${JSON.stringify(made.body)}`);
+  const id = (made.body as MemWriteResponse).item.id;
+  world
+    .prepare('UPDATE mem_items SET promote_to = ?, close_when = ?, state = ?, created_at = ?, updated_at = ? WHERE id = ?')
+    .run(shape.promoteTo, closeWhenJson(shape.condition), state, T0, T0, id);
+  return id;
+}
+
+/** Every column of the item's rows (the item, and a `now`'s slot). */
+function snapshot(world: Database.Database, id: string): string {
+  return JSON.stringify({
+    item: world.prepare('SELECT * FROM mem_items WHERE id = ?').get(id) ?? null,
+    slot: world.prepare('SELECT * FROM session_notes WHERE mem_item_id = ?').get(id) ?? null,
+  });
+}
+
+const str = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+const NONE: Answer = { status: null, exit: null, result: null, code: null, field: null, reason: null };
+
+function answerOfBody(status: number, payload: Record<string, unknown>): Answer {
+  const failed = status >= 400;
+  return {
+    ...NONE,
+    status,
+    code: failed ? str(payload.code) : null,
+    field: failed ? str(payload.field) : null,
+    reason: failed ? str(payload.reason) : null,
+  };
+}
+
+function nextRequest(url: string, init: RequestInit): NextRequest {
+  const request = new Request(url, init) as unknown as NextRequest;
+  Object.defineProperty(request, 'nextUrl', { value: new URL(url), configurable: true });
+  return request;
+}
+
+async function callPost(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  serverCalls += 1;
+  const response = await postItem(
+    nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', host: 'localhost:3000' },
+      body: JSON.stringify(body),
+    }),
+    { params: Promise.resolve({ id: WT }) }
+  );
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+async function callPatch(itemId: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  serverCalls += 1;
+  const response = await patchItem(
+    nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items/${itemId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', host: 'localhost:3000' },
+      body: JSON.stringify(body),
+    }),
+    { params: Promise.resolve({ id: WT, itemId }) }
+  );
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+}
+
+/** `commandmate mem …` with its body handed to the real POST / PATCH route. */
+async function callCli(argv: string[]): Promise<Answer> {
+  for (const name of SESSION_ENV) delete process.env[name];
+  process.env.CM_PORT = PORT;
+  const items = /\/api\/worktrees\/([^/]+)\/mem\/items$/;
+  const item = /\/api\/worktrees\/([^/]+)\/mem\/items\/([^/?]+)$/;
+  global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    let answered: { status: number; body: Record<string, unknown> } | null = null;
+    if (items.test(url.pathname) && init?.method === 'POST') answered = await callPost(body);
+    const match = item.exec(url.pathname);
+    if (match && init?.method === 'PATCH') answered = await callPatch(decodeURIComponent(match[2]), body);
+    if (!answered) answered = { status: 404, body: { ok: false, code: 'not_found', message: 'x' } };
+    return new Response(JSON.stringify(answered.body), { status: answered.status, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  let exit: number | null = null;
+  const stdout: string[] = [];
+  const spies = [
+    vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exit = code ?? 0;
+      throw new Error('process.exit');
+    }) as never),
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true),
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true),
+    vi.spyOn(console, 'error').mockImplementation(() => undefined),
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void stdout.push(args.join(' '))),
+  ];
+  try {
+    await createMemCommand().parseAsync(['node', 'mem', ...argv, '--worktree', WT, '--instance', 'claude', '--json']);
+  } catch (error) {
+    if ((error as Error).message !== 'process.exit') throw error;
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+    global.fetch = originalFetch;
+  }
+  let body: Record<string, unknown> = {};
+  try {
+    body = JSON.parse(stdout.join('\n')) as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+  const failed = exit !== 0;
+  return { ...NONE, exit, code: failed ? str(body.code) : null, field: failed ? str(body.field) : null, reason: failed ? str(body.reason) : null };
+}
+
+function argvOf(body: Record<string, unknown>): string[] {
+  const argv: string[] = [];
+  const flags: Array<[string, string]> = [
+    ['kind', '--kind'],
+    ['text', '--text'],
+    ['closeWhen', '--close-when'],
+    ['promoteTo', '--promote-to'],
+    ['expiresAt', '--expires-at'],
+    ['quote', '--quote'],
+    ['quoteAt', '--quote-at'],
+  ];
+  for (const [field, flag] of flags) if (typeof body[field] === 'string') argv.push(flag, body[field] as string);
+  return argv;
+}
+
+/** A hand-off from the screen: the request, the proposal, done, then the person's approval. */
+async function viaHandoff(world: Database.Database, proposal: Record<string, unknown>): Promise<{ answer: Answer; writes: number; lifetime: 'added' | 'kept' }> {
+  openBoundary(world, {
+    worktreeId: WT,
+    instanceId: 'claude',
+    cliToolId: 'claude',
+    lifetime: readInstanceLifetime(world, WT, 'claude'),
+    kind: 'launch',
+    evidence: 'launch',
+    openedAt: clock,
+  });
+  const created = await handoffCreate(world, SCREEN, WT, { instanceId: 'claude' });
+  if (created.status !== 201) throw new Error(`handoff create: ${JSON.stringify(created.body)}`);
+  const rid = (created.body as HandoffCreateResponse).request.id;
+  // The proposal inside the window (re-instruction 2, codex P2-4): its own contract, taken or refused.
+  const proposing = await counted(
+    () => handoffPropose(world, WT, rid, { instanceId: 'claude', ...proposal }),
+    (value) => value.status >= 400,
+    { accepted: handoffProposeWrites(rid) }
+  );
+  const proposed = proposing.value;
+  const stored = (proposed.body as { proposal?: { id: string; fingerprint: string } }).proposal;
+  if (proposed.status !== 201 || !stored) {
+    const body = proposed.body as Record<string, unknown>;
+    return {
+      answer: { ...NONE, status: proposed.status, result: 'refused', code: str(body.code), field: str(body.field), reason: str(body.reason) },
+      writes: proposing.writes,
+      lifetime: proposing.lifetime,
+    };
+  }
+  const done = await handoffDone(world, WT, rid, { instanceId: 'claude' });
+  if (done.status !== 200) throw new Error(`handoff done: ${JSON.stringify(done.body)}`);
+  const version = (handoffRead(world, WT, rid).body as HandoffReadResponse).request.version;
+  const { value: decided, writes: n, lifetime } = await counted(
+    () => handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: [{ proposalId: stored.id, fingerprint: stored.fingerprint, action: 'approve' }] }),
+    (value) => (value.body as HandoffDecideResponse).results?.[0]?.result !== 'applied',
+    { refused: handoffDecideWrites(rid, stored.id), accepted: handoffDecideWrites(rid, stored.id) }
+  );
+  const result = (decided.body as HandoffDecideResponse).results?.[0];
+  return {
+    answer: { ...NONE, status: proposed.status, result: result?.result ?? `status ${decided.status}`, code: result?.code ?? null },
+    // The proposal's writes beyond its contract (0 by the tables) and the approval's.
+    writes: proposing.writes + n,
+    lifetime: proposing.lifetime === 'added' ? 'added' : lifetime,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. The creation
+// ---------------------------------------------------------------------------
+
+function itemIds(world: Database.Database): string[] {
+  return (world.prepare('SELECT id FROM mem_items ORDER BY rowid').all() as Array<{ id: string }>).map((row) => row.id);
+}
+
+async function runCreate(input: Record<string, unknown>): Promise<CreateOutcome> {
+  const row = input as CreateRow;
+  setClock(T0);
+  const world = await freshWorld({ popup: row.entrance === 'handoff' });
+  // The axis of PM's decision Q1: whether the worktree's lifetime is recorded already (a write before).
+  if (row.lifetime === 'recorded') getOrCreateWorktreeIncarnation(world, WT, T0);
+  // A store before v66's rows: the roster's instances have no incarnation (the first write makes one).
+  if (row.lifetime === 'old-db') world.prepare('DELETE FROM mem_instance_incarnations WHERE worktree_id = ?').run(WT);
+  const expiresAt = createExpiryInput(row.expiry);
+  const closeWhen = condInput(row.cond, T0);
+  const body: Record<string, unknown> = {
+    kind: row.kind,
+    text: ORIGINAL_TEXT,
+    ...(row.dest === 'none' ? {} : { promoteTo: row.dest }),
+    ...(closeWhen !== null ? { closeWhen } : {}),
+    ...(expiresAt !== null ? { expiresAt } : {}),
+  };
+  const before = itemIds(world);
+  let answer: Answer;
+  let n: number;
+  let lifetime: 'added' | 'kept';
+  if (row.entrance === 'cli') {
+    ({ value: answer, writes: n, lifetime } = await counted(() => callCli(['add', ...argvOf(body)]), refusedAnswer, { cli: true }));
+  } else if (row.entrance === 'api') {
+    const { value, writes: count, lifetime: made } = await counted(() => callPost({ instanceId: 'claude', ...body }), refusedBody);
+    answer = answerOfBody(value.status, value.body);
+    n = count;
+    lifetime = made;
+  } else if (row.entrance === 'screen') {
+    const { value, writes: count, lifetime: made } = await counted(
+      () => memWriteFromScreen(world, SCREEN, WT, { op: 'add', author: 'human', body: { instanceId: 'claude', key: 'k-4354', expectBranch: BRANCH, ...body } }),
+      refusedBody
+    );
+    answer = answerOfBody(value.status, value.body as Record<string, unknown>);
+    n = count;
+    lifetime = made;
+  } else {
+    ({ answer, writes: n, lifetime } = await viaHandoff(world, { op: 'add', ...body }));
+  }
+  const added = itemIds(world).filter((id) => !before.includes(id));
+  const record = added.length === 1 ? getMemRecord(world, added[0]) : null;
+  return {
+    answer,
+    stored: record ? { kind: record.kind, state: record.state, promoteTo: record.promoteTo, condition: conditionOf(record.closeWhen) } : null,
+    added: added.length,
+    writes: n,
+    lifetime,
+  };
+}
+
+defineTableTest<CreateOutcome>({
+  name: '[#4354 PR1c] the creation: a decision needs a destination or a marked expiry in [now+5m, now+7d] (store, four entrances)',
+  axes: {
+    entrance: { values: CREATE_ENTRANCES, neutral: 'api', label: plainLabel },
+    kind: { values: CREATE_KINDS, neutral: 'decision', label: plainLabel },
+    dest: { values: CREATE_DESTS, neutral: 'none', label: plainLabel },
+    expiry: { values: EXPIRIES, neutral: 'none', label: plainLabel },
+    cond: { values: CONDS, neutral: 'none', label: plainLabel },
+    lifetime: {
+      values: LIFETIMES,
+      neutral: 'none',
+      label: plainLabel,
+      alike: [
+        {
+          value: 'old-db',
+          reason:
+            'instance の世代も無い旧 DB（codex P2-5 の入力）: 答えは none と同じ（断る行の書き込みは世代の記録の 1 行だけ）。判定の前に世代を INSERT する変異（K1 の負の対照 b）を赤にする',
+        },
+      ],
+    },
+  },
+  exclude: [
+    {
+      when: (row) => row.lifetime !== 'none' && (row.entrance === 'handoff' || row.cond !== 'none'),
+      reason:
+        'worktree の世代が既にある行（PM の決定 Q1 の軸）は、条件なしの全入口・kind・行き先・期限で見る。handoff は依頼を作るときに世代を記録するので軸が効かない（世代は常に既にある）',
+    },
+    { when: (row) => row.kind === 'next' && row.dest !== 'none', reason: '行き先は decision の欄。next の add の行き先の扱いは PR1c の範囲の外で変えない（K3 は行き先なしの next の行で見る）' },
+    { when: (row) => row.kind === 'next' && row.expiry !== 'none' && row.expiry !== '7d', reason: 'decision でない kind の expiresAt は値を問わず invalid_request（D3）。7d の 1 値で見る' },
+    { when: (row) => row.entrance === 'screen' && row.expiry !== 'none' && row.expiry !== '7d', reason: '画面は expiresAt を運ばない（読まない）。読まないことを 7d の 1 値で見る' },
+    { when: (row) => row.entrance === 'handoff' && row.expiry !== 'none', reason: 'handoff の提案は --expires-at を運ばない（brief D8・§0）' },
+  ],
+  oracle: createOracle,
+  run: runCreate,
+});
+
+// ---------------------------------------------------------------------------
+// 2. The update
+// ---------------------------------------------------------------------------
+
+async function runUpdate(input: Record<string, unknown>): Promise<UpdateOutcome> {
+  const row = input as UpdateRow;
+  setClock(T0);
+  const world = await freshWorld({ popup: row.entrance === 'handoff' });
+  const id = await storedDecision(world, prevShape(row.prev as Prev), row.state);
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  const before = snapshot(world, id);
+  const body = touchBody(row.touch as Touch);
+  let answer: Answer;
+  let n: number;
+  if (row.entrance === 'cli') {
+    ({ value: answer, writes: n } = await counted(() => callCli(['update', id, '--if-version', String(read.version), ...argvOf(body)]), refusedAnswer, { cli: true }));
+  } else if (row.entrance === 'api') {
+    const { value, writes: count } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion: read.version, ...body }), refusedBody);
+    answer = answerOfBody(value.status, value.body);
+    n = count;
+  } else if (row.entrance === 'screen') {
+    const { value, writes: count } = await counted(
+      () => memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body: { instanceId: 'claude', ifVersion: read.version, ...body } }),
+      refusedBody
+    );
+    answer = answerOfBody(value.status, value.body as Record<string, unknown>);
+    n = count;
+  } else {
+    ({ answer, writes: n } = await viaHandoff(world, { op: 'update', itemId: id, baseVersion: read.version, ...body }));
+  }
+  const after = getMemRecord(world, id)!;
+  return {
+    answer,
+    stored: {
+      promoteTo: after.promoteTo,
+      condition: conditionOf(after.closeWhen),
+      text: after.text,
+      quote: after.quote,
+      versionDelta: after.version - read.version,
+      unchanged: snapshot(world, id) === before,
+    },
+    writes: n,
+  };
+}
+
+defineTableTest<UpdateOutcome>({
+  name: '[#4354 PR1c] the update: judged on the values after it, only when it touches the destination, the condition or the expiry (store, four entrances)',
+  axes: {
+    entrance: { values: CREATE_ENTRANCES, neutral: 'api', label: plainLabel },
+    prev: { values: PREVS, neutral: 'grant', label: plainLabel },
+    touch: { values: TOUCHES, neutral: 'text', label: plainLabel },
+    state: { values: UPDATE_STATES, neutral: 'open', label: plainLabel },
+  },
+  exclude: [
+    { when: (row) => row.entrance === 'screen' && !SCREEN_TOUCHES.has(row.touch as Touch), reason: '画面の update が読むのは text・closeWhen（と evidence）。読まない欄は expiresAt の 1 値で見る' },
+    { when: (row) => row.entrance === 'handoff' && !HANDOFF_TOUCHES.has(row.touch as Touch), reason: 'handoff の update の提案が運ぶのは text・closeWhen（evidence）。expiresAt は足さない（brief D8）' },
+    { when: (row) => row.entrance === 'handoff' && row.state !== 'open', reason: 'handoff の提案は open の項目にだけ作れる（recorded の拒否は PR1b の handoff の表が見る）' },
+    {
+      when: (row) => row.state === 'recorded' && (row.entrance !== 'api' || !['text', 'expiresAt:+5m', 'closeWhen:issue:#9'].includes(row.touch as string)),
+      reason: 'recorded は規則より先に state_forbids（store の順）。API の 3 値で見る（PR1b の表が残りを見る）',
+    },
+  ],
+  oracle: updateOracle,
+  run: runUpdate,
+});
+
+// ---------------------------------------------------------------------------
+// 3. The race (#14)
+// ---------------------------------------------------------------------------
+
+async function runRace(input: Record<string, unknown>): Promise<RaceOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, prevShape('grant'));
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  const change = input.case as string;
+  const deps: MemServiceDeps = {
+    // The target's await: after the service read the row, before the store's transaction.
+    observe: async () => {
+      if (change === 'mark-removed') {
+        world.prepare('UPDATE mem_items SET close_when = ? WHERE id = ?').run(closeWhenJson(at(GRANT_EXPIRY, false)), id);
+      } else if (change === 'destination-added') {
+        world.prepare("UPDATE mem_items SET promote_to = 'issue:#3' WHERE id = ?").run(id);
+      }
+      return { branch: BRANCH, detached: false, head: null, commonDir: '/c/.git', known: true };
+    },
+  };
+  const body = change === 'destination-added' ? { closeWhen: 'issue:#9' } : { expiresAt: iso(T1 + 5 * 60 * 1000) };
+  const answered = await memUpdateItem(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...body }, deps);
+  const payload = answered.body as Record<string, unknown>;
+  const failed = answered.status >= 400;
+  return {
+    status: answered.status,
+    code: failed ? str(payload.code) : null,
+    reason: failed ? str(payload.reason) : null,
+    versionDelta: getMemRecord(world, id)!.version - read.version,
+  };
+}
+
+defineTableTest<RaceOutcome>({
+  name: '[#4354 PR1c] the rule judges the row read inside the store’s transaction, not the one the service read before its await',
+  axes: {
+    case: {
+      values: RACE_CASES,
+      neutral: 'untouched',
+      label: plainLabel,
+      alike: [{ value: 'destination-added', reason: '行き先が足された行は受ける（未接触と同じ答え）。サービスが先に読んだ行（行き先なし）で判定すると destination_required になるので、同じ答えであることが判定の場所を示す' }],
+    },
+  },
+  oracle: raceOracle,
+  run: runRace,
+});
+
+// ---------------------------------------------------------------------------
+// 4. The expiry
+// ---------------------------------------------------------------------------
+
+function expireDeps(): MemServiceDeps {
+  return {
+    resolveCommonDir: async () => '/c/.git',
+    pathExists: () => true,
+    observe: async () => ({ branch: BRANCH, detached: false, head: null, commonDir: '/c/.git', known: true }),
+    git: { originUrl: async () => 'git@github.com:o/r.git', refTip: async () => null },
+    now: () => clock,
+    evaluation: { exec: async () => ({ code: 1, stdout: '', stderr: 'no exec', timedOut: false, aborted: false, missing: false, overflow: false }), now: () => clock },
+  };
+}
+
+const scopeOfWorld = (): MemScope => ({ storageRepositoryId: repoId, readRepositoryIds: [repoId], branch: BRANCH, worktreeId: null });
+
+function expireJson(row: ExpireRow): string {
+  if (row.json === 'unreadable') return '{"schema":1,"type":"at",';
+  const value: Record<string, unknown> = { schema: row.json === 'schema2' ? 2 : 1, type: 'at', epochMs: EXPIRE_AT, offset: '+00:00' };
+  if (row.mark === 'marked') value.expires = true;
+  return JSON.stringify(value);
+}
+
+async function runExpire(input: Record<string, unknown>): Promise<ExpireOutcome> {
+  const row = input as ExpireRow;
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, { promoteTo: 'issue:#3', condition: NO_CONDITION }, row.state);
+  world.prepare('UPDATE mem_items SET promote_to = ?, close_when = ? WHERE id = ?').run(row.dest === 'none' ? null : row.dest, expireJson(row), id);
+  if (row.mode === 'off' || row.mode === 'derived') setMode(world, repoId, row.mode);
+  if (row.mode === 'ambiguous') {
+    // A second root of the same repository (the same common dir) whose settings differ.
+    const rootB = path.join(dir as string, 'root-b');
+    mkdirSync(rootB);
+    const other = createRepository(world, { name: 'repo-b', path: rootB, cloneSource: 'local' }).id;
+    setMode(world, other, 'off');
+  }
+  setClock(row.timing === 'before' ? EXPIRE_AT - HOUR : EXPIRE_AT + HOUR);
+  const read = getMemRecord(world, id)!;
+  let count: number | null = null;
+  let unreflected: boolean | null = null;
+  const spec = { via: 'worktree' as const, worktreeId: WT };
+  switch (row.entrance) {
+    case 'check': {
+      const checked = await memCheck(world, spec, {}, expireDeps());
+      const results = checked.status === 200 ? (checked.body as MemCheckResponse).results : [];
+      unreflected = results.find((result) => result.itemId === id)?.condition.unreflected === true;
+      break;
+    }
+    case 'list': {
+      const listed = await memList(world, spec, {}, expireDeps());
+      unreflected = listed.status === 200 ? (listed.body as MemListResponse).conditions?.[id]?.unreflected === true : false;
+      break;
+    }
+    case 'count':
+      count = countOpenItems(world, scopeOfWorld(), 'decision');
+      break;
+    case 'present':
+      presentMemItem(getMemRecord(world, id)!, { now: clock });
+      break;
+  }
+  const after = getMemRecord(world, id)!;
+  const record = world.prepare('SELECT end_reason, outcome FROM mem_close_records WHERE item_id = ?').get(id) as { end_reason: string; outcome: string } | undefined;
+  const notices = (world.prepare('SELECT COUNT(*) AS n FROM mem_notices WHERE item_id = ?').get(id) as { n: number }).n;
+  return {
+    state: after.state,
+    closeReason: after.closeReason,
+    endReason: record?.end_reason ?? null,
+    notices,
+    versionDelta: after.version - read.version,
+    count,
+    recordOutcome: record?.outcome ?? null,
+    unreflected,
+  };
+}
+
+defineTableTest<ExpireOutcome>({
+  name: '[#4354 PR1c] an expired grant is closed by the write’s evaluation only; a destination, an unmarked at, recorded, a mode not on or an unreadable condition never close it',
+  axes: {
+    entrance: {
+      values: EXPIRE_ENTRANCES,
+      neutral: 'check',
+      label: plainLabel,
+      alike: [{ value: 'list', reason: 'mem list も書き込みの評価の口（evaluateMemConditions、trigger list）。check と同じ答えであることを固定する' }],
+    },
+    state: { values: EXPIRE_STATES, neutral: 'open', label: plainLabel },
+    dest: { values: EXPIRE_DESTS, neutral: 'none', label: plainLabel },
+    mark: { values: MARKS, neutral: 'marked', label: plainLabel },
+    timing: { values: TIMINGS, neutral: 'after', label: plainLabel },
+    mode: { values: MODES, neutral: 'on', label: plainLabel },
+    json: { values: JSONS, neutral: 'ok', label: plainLabel },
+  },
+  exclude: [
+    {
+      when: (row) => (row.mode !== 'on' || row.json !== 'ok') && !(row.entrance === 'check' && row.state === 'open' && row.dest === 'none' && row.mark === 'marked'),
+      reason: 'mode と JSON の軸（I3）は、閉じうるただ 1 つの形（open・行き先なし・印つき）を check で見る。ほかの形は mode on・JSON ok の行が閉じないことを示す',
+    },
+  ],
+  oracle: expireOracle,
+  run: runExpire,
+});
+
+async function runDirect(input: Record<string, unknown>): Promise<DirectOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const name = input.case as string;
+  const marked = name !== 'unmarked';
+  const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, marked) }, name === 'recorded-grant' ? 'recorded' : 'open');
+  if (name === 'grant+promote_to') world.prepare("UPDATE mem_items SET promote_to = 'issue:#3' WHERE id = ?").run(id);
+  const read = getMemRecord(world, id)!;
+  const version = name === 'stale-version' ? read.version - 1 : read.version;
+  setClock(EXPIRE_AT + HOUR);
+  const closed = world.transaction(() => closeMemItemByCondition(world, id, { version, closeWhen: read.closeWhen }, clock))();
+  const after = getMemRecord(world, id)!;
+  return { closed: closed !== null, state: after.state, closeReason: after.closeReason };
+}
+
+defineTableTest<DirectOutcome>({
+  name: '[#4354 PR1c] closeMemItemByCondition (called straight): the destination, the mark and the state are checked apart from the version (A P2-6)',
+  axes: { case: { values: DIRECT_CASES, neutral: 'grant', label: plainLabel } },
+  oracle: directOracle,
+  run: runDirect,
+});
+
+// ---------------------------------------------------------------------------
+// 5. The prompts and the count
+// ---------------------------------------------------------------------------
+
+function suggestShape(name: SuggestCase): { promoteTo: string | null; condition: StoredCondition } {
+  switch (name) {
+    case 'legacy':
+      return { promoteTo: null, condition: NO_CONDITION };
+    case 'legacy-at':
+      return { promoteTo: null, condition: at(LEGACY_AT, false) };
+    case 'grant':
+      return { promoteTo: null, condition: at(GRANT_EXPIRY, true) };
+    case 'grant-expired':
+      return { promoteTo: null, condition: at(T1 - HOUR, true) };
+    case 'dest':
+      return { promoteTo: 'issue:#3', condition: NO_CONDITION };
+    case 'dest+expired':
+      return { promoteTo: 'issue:#3', condition: at(T1 - HOUR, true) };
+  }
+}
+
+async function runSuggest(input: Record<string, unknown>): Promise<SuggestOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, suggestShape(input.case as SuggestCase));
+  setClock(T1);
+  const record = getMemRecord(world, id) as MemRecord;
+  const judged = judgeSuggestions({
+    // The full list (`mem check --suggest`): decision_grant_expired is not quiet's (claude P2-2); the
+    // quiet side is the table of whose prompt it is (below).
+    full: true,
+    now: clock,
+    caller: { instanceId: 'claude', incarnation: record.owner.incarnation, onRoster: true },
+    slot: null,
+    items: [record],
+    openCounts: {},
+    conditions: new Map(),
+    closedNow: null,
+    versionChanged: [],
+    missingEvidence: () => 0,
+    withheld: () => false,
+  });
+  const codes = judged.hits.map((hit) => hit.code as string);
+  return {
+    noDestination: codes.includes('decision_no_destination'),
+    grantExpired: codes.includes('decision_grant_expired'),
+    count: countOpenItems(world, scopeOfWorld(), 'decision'),
+  };
+}
+
+defineTableTest<SuggestOutcome>({
+  name: '[#4354 PR1c] decision_no_destination holds without a destination or a marked expiry; decision_grant_expired and the count read the expired grant',
+  axes: {
+    case: {
+      values: SUGGEST_CASES,
+      neutral: 'legacy',
+      label: plainLabel,
+      alike: [{ value: 'legacy-at', reason: '印の無い at は期限ではない（I6）。行き先も印つきの期限も無い legacy と同じ答えであることを固定する' }],
+    },
+  },
+  oracle: suggestOracle,
+  run: runSuggest,
+});
+
+// ---------------------------------------------------------------------------
+// 6. checkDecisionDestinationRule, pure
+// ---------------------------------------------------------------------------
+
+function closeWhenOf(condition: StoredCondition): MemCloseWhen | null {
+  if (condition.type === null) return null;
+  if (condition.type === 'at') {
+    return { schema: 1, type: 'at', epochMs: condition.epochMs as number, offset: '+00:00', ...(condition.expires ? { expires: true as const } : {}) };
+  }
+  if (condition.type === 'issue') return { schema: 1, type: 'issue', host: 'github.com', owner: 'o', repo: 'r', number: 9 };
+  if (condition.type === 'pr') return { schema: 1, type: 'pr', host: 'github.com', owner: 'o', repo: 'r', number: 8, state: 'merged' };
+  return { schema: 1, type: 'branch', repositoryId: 'r', name: 'main', event: 'deleted', into: null, scope: 'local', tipAtCreate: '' };
+}
+
+const ruleRow = (spec: RuleRowSpec) => ({ promoteTo: spec.promoteTo, closeWhen: closeWhenOf(spec.condition), createdAt: spec.createdAt });
+
+function runRule(input: Record<string, unknown>): RuleOutcome {
+  const spec = RULE_CASES[String(input.case)];
+  const refused = checkDecisionDestinationRule(
+    spec.prev === null ? null : ruleRow(spec.prev),
+    { ...ruleRow(spec.next), touchesRule: spec.touchesRule, expiresAtGiven: spec.expiresAtGiven },
+    spec.now
+  );
+  return refused === null ? { code: null, field: null, reason: null } : { code: refused.code, field: refused.field, reason: refused.reason ?? null };
+}
+
+const SAME_AS_NONE = 'destination_required（行き先も印つきの期限も無い）。create:none と同じ答えであることを固定する';
+
+defineTableTest<RuleOutcome>({
+  name: '[#4354 PR1c] checkDecisionDestinationRule: the rows of design §3.1 and §5',
+  axes: {
+    case: {
+      values: RULE_CASE_NAMES,
+      neutral: 'create:none',
+      label: plainLabel,
+      alike: [
+        { value: 'create:at-unmarked', reason: `印の無い at（--close-when at:）は期限ではない（A P2-3）: ${SAME_AS_NONE}` },
+        { value: 'create:issue', reason: `許可の期限は時刻だけ（§2.4）: ${SAME_AS_NONE}` },
+        { value: 'create:pr', reason: `許可の期限は時刻だけ（§2.4）: ${SAME_AS_NONE}` },
+        { value: 'create:branch', reason: `許可の期限は時刻だけ（§2.4）: ${SAME_AS_NONE}` },
+        { value: 'update:grant-closeWhen-issue', reason: `条件を当てると印が外れる（D2、書いた後の値で判定）: ${SAME_AS_NONE}` },
+        { value: 'update:legacy-closeWhen-issue', reason: `規則の欄に触れる update は書いた後の値で判定（D2。#4354 PR1c STOP 1 ② 人の判断待ち）: ${SAME_AS_NONE}` },
+      ],
+    },
+  },
+  oracle: ruleOracle,
+  run: runRule,
+});
+
+// ---------------------------------------------------------------------------
+// 8. The rows of the first review (re-instruction 1)
+// ---------------------------------------------------------------------------
+
+const errorOf = (value: { status: number; body: Record<string, unknown> }) => ({
+  code: value.status >= 400 ? str(value.body.code) : null,
+  field: value.status >= 400 ? str(value.body.field) : null,
+});
+
+/** A `note` by claude: the template whose author's columns a decision before PR1c copies. */
+async function authorTemplate(world: Database.Database): Promise<string> {
+  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'note', text: 'template' });
+  if (made.status !== 201) throw new Error(`template: ${JSON.stringify(made.body)}`);
+  return (made.body as MemWriteResponse).item.id;
+}
+
+async function runReplay(input: Record<string, unknown>): Promise<ReplayOutcome> {
+  const name = input.case as string;
+  setClock(T0);
+  const world = await freshWorld();
+  const KEY = 'k-4354-replay';
+  const grant = { instanceId: 'claude', kind: 'decision', text: ORIGINAL_TEXT, expiresAt: iso(T0 + 5 * MINUTE), key: KEY };
+  let first: string;
+  let again: Record<string, unknown>;
+  if (name === 'legacy-replay') {
+    const template = await authorTemplate(world);
+    const owner = getMemRecord(world, template)!.owner;
+    // The fingerprint the same request had before PR1c (`createMemItem`'s fields; nothing else is read).
+    const fingerprint = memRequestFingerprint({
+      branch: BRANCH,
+      worktreeId: WT,
+      instanceId: 'claude',
+      incarnation: owner.incarnation,
+      kind: 'decision',
+      text: ORIGINAL_TEXT,
+      closeWhen: null,
+      promoteTo: null,
+      quote: null,
+      quoteAt: null,
+      evidence: [],
+    });
+    first = insertLegacyDecision(world, template, { text: ORIGINAL_TEXT, key: KEY, fingerprint, at: T0 });
+    again = { instanceId: 'claude', kind: 'decision', text: ORIGINAL_TEXT, key: KEY };
+  } else {
+    const made = await callPost(grant);
+    if (made.status !== 201) throw new Error(`fixture grant: ${JSON.stringify(made.body)}`);
+    first = (made.body.item as { id: string }).id;
+    again =
+      name === 'grant-replay'
+        ? grant
+        : name === 'conflict'
+          ? { ...grant, text: 'another text' }
+          : { instanceId: 'claude', kind: 'decision', text: 'a new decision', key: 'k-4354-new' };
+  }
+  setClock(T0 + 1000);
+  const before = snapshot(world, first);
+  const { value, writes: n } = await counted(() => callPost(again), refusedBody);
+  const item = value.body.item as { id?: string } | undefined;
+  return {
+    status: value.status,
+    ...errorOf(value),
+    replayed: value.status < 300 ? value.body.replayed === true : null,
+    sameId: item?.id === first,
+    rowUnchanged: snapshot(world, first) === before,
+    writes: n,
+  };
+}
+
+defineTableTest<ReplayOutcome>({
+  name: '[#4354 PR1c] a key’s retry: the key decides first (replayed / duplicate_key), the rule judges a new row only (codex P1-1)',
+  axes: {
+    case: {
+      values: REPLAY_CASES,
+      neutral: 'grant-replay',
+      label: plainLabel,
+      alike: [{ value: 'legacy-replay', reason: '行き先なしの旧行の同じ key・本文の再送も最初の項目を返す（I6）。期限つきの再送と同じ答えであることを固定する' }],
+    },
+  },
+  oracle: replayOracle,
+  run: runReplay,
+});
+
+async function runDirectTiming(input: Record<string, unknown>): Promise<DirectTimingOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
+  const read = getMemRecord(world, id)!;
+  const before = snapshot(world, id);
+  setClock(input.timing === 'after' ? EXPIRE_AT + HOUR : input.timing === 'exact' ? EXPIRE_AT : EXPIRE_AT - DAY_MS);
+  const closed = world.transaction(() => closeMemItemByCondition(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))();
+  return { closed: closed !== null, state: getMemRecord(world, id)!.state, unchanged: snapshot(world, id) === before };
+}
+
+const DAY_MS = 24 * HOUR;
+
+defineTableTest<DirectTimingOutcome>({
+  name: '[#4354 PR1c] closeMemItemByCondition (called straight) closes a grant only once its time has come (codex P1-2)',
+  axes: {
+    timing: {
+      values: DIRECT_TIMINGS,
+      neutral: 'after',
+      label: plainLabel,
+      alike: [{ value: 'exact', reason: '期限ちょうどは来た（decideAt と同じ now >= epochMs）。期限の後と同じ答えであることを固定する' }],
+    },
+  },
+  oracle: directTimingOracle,
+  run: runDirectTiming,
+});
+
+async function runPair(input: Record<string, unknown>): Promise<PairOutcome> {
+  const name = input.case as string;
+  setClock(T0);
+  const world = await freshWorld();
+  const extra = name.endsWith('+bogus') ? { closeWhen: 'bogus' } : name.endsWith('+closeWhen-null') ? { closeWhen: null } : {};
+  if (name.startsWith('add:')) {
+    const before = itemIds(world).length;
+    const { value, writes: n } = await counted(
+      () => callPost({ instanceId: 'claude', kind: 'decision', text: ORIGINAL_TEXT, expiresAt: iso(T0 + HOUR), ...extra }),
+      refusedBody
+    );
+    return { status: value.status, ...errorOf(value), written: itemIds(world).length > before, writes: n };
+  }
+  const id = await storedDecision(world, prevShape('grant'));
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  const before = snapshot(world, id);
+  const { value, writes: n } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion: read.version, expiresAt: iso(T1 + HOUR), ...extra }), refusedBody);
+  return { status: value.status, ...errorOf(value), written: snapshot(world, id) !== before, writes: n };
+}
+
+defineTableTest<PairOutcome>({
+  name: '[#4354 PR1c] expiresAt with closeWhen is one pair, judged before the condition’s syntax; null is "not given" on add only (codex P2-1, claude P3-2・P3-3)',
+  axes: {
+    case: {
+      values: PAIR_CASES,
+      neutral: 'add:expiresAt',
+      label: plainLabel,
+      alike: [
+        { value: 'add:expiresAt+closeWhen-null', reason: 'add の任意の欄の null は「与えていない」（expiresAt: null と同じ）。期限だけの add と同じ答えであることを固定する' },
+        { value: 'update:expiresAt', reason: '期限つきの decision の期限だけの update は受ける。add と同じ答え（書いた・書き込み 1 回）であることを固定する' },
+      ],
+    },
+  },
+  oracle: pairOracle,
+  run: runPair,
+});
+
+async function runEpoch(input: Record<string, unknown>): Promise<EpochOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
+  // The stored JSON as raw text: `-1e999` has no `JSON.stringify` form (it reads as -Infinity).
+  const epochMs = { number: String(EXPIRE_AT), false: 'false', string: '"soon"', 'neg-inf': '-1e999', 'schema-true': String(EXPIRE_AT) }[input.epoch as string];
+  const schema = input.epoch === 'schema-true' ? 'true' : '1';
+  world
+    .prepare('UPDATE mem_items SET close_when = ? WHERE id = ?')
+    .run(`{"schema":${schema},"type":"at","expires":true,"epochMs":${epochMs},"offset":"+00:00"}`, id);
+  setClock(EXPIRE_AT + HOUR);
+  let count: number | null = null;
+  if (input.entrance === 'count') count = countOpenItems(world, scopeOfWorld(), 'decision');
+  else if (input.entrance === 'check') await memCheck(world, { via: 'worktree', worktreeId: WT }, {}, expireDeps());
+  else {
+    const read = getMemRecord(world, id)!;
+    world.transaction(() => closeMemItemByCondition(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))();
+  }
+  return { count, state: getMemRecord(world, id)!.state };
+}
+
+defineTableTest<EpochOutcome>({
+  name: '[#4354 PR1c] the count reads the expiry as a number only, as the evaluation does (codex P2-2)',
+  axes: {
+    entrance: {
+      values: EPOCH_ENTRANCES,
+      neutral: 'count',
+      label: plainLabel,
+      alike: [{ value: 'direct', reason: '直接の close は評価と同じ読み（codex r2 P2-6）。check と同じ答えであることを、同じ保存値の行で固定する' }],
+    },
+    epoch: {
+      values: EPOCH_VALUES,
+      neutral: 'number',
+      label: plainLabel,
+      alike: [],
+    },
+  },
+  oracle: epochOracle,
+  run: runEpoch,
+});
+
+async function runBrief(input: Record<string, unknown>): Promise<BriefOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
+  setClock(input.case === 'grant-expired' ? EXPIRE_AT + HOUR : EXPIRE_AT - HOUR);
+  const target = { storageRepositoryId: repoId, readRepositoryIds: [repoId], branch: BRANCH, detached: false, worktree: { id: WT } } as unknown as MemTargetResolved;
+  const ctx = {
+    db: world,
+    worktreeId: WT,
+    instanceId: 'claude',
+    cliToolId: 'claude',
+    roster: [],
+    target,
+    now: clock,
+    readAll: 'x',
+    conditions: new Map(),
+    recipient: null,
+  } as unknown as BriefSourceContext;
+  const observed = await observe(world, () => readMemSource(ctx));
+  const entry = observed.value.items.find((item) => item.entry.id === id)?.entry;
+  return { expired: entry?.fields.expired === true, state: getMemRecord(world, id)!.state, writes: refusalWrites(observed) };
+}
+
+defineTableTest<BriefOutcome>({
+  name: '[#4354 PR1c] the brief’s read shows an expired grant and writes nothing (codex P2-3)',
+  axes: { case: { values: BRIEF_CASES, neutral: 'grant-expired', label: plainLabel } },
+  oracle: briefOracle,
+  run: runBrief,
+});
+
+async function runLegacy(input: Record<string, unknown>): Promise<LegacyOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const template = await authorTemplate(world);
+  const id = insertLegacyDecision(world, template, {
+    text: ORIGINAL_TEXT,
+    closeWhen: input.shape === 'legacy' ? null : closeWhenJson(at(LEGACY_AT, false)),
+    at: T0,
+  });
+  const stored = getMemRecord(world, id)!;
+  setClock(T1);
+  const spec = { via: 'worktree' as const, worktreeId: WT };
+  let listed: boolean | null = null;
+  if (input.op === 'list') {
+    const answer = await memList(world, spec, {}, expireDeps());
+    const items = answer.status === 200 ? (answer.body as MemListResponse).items : [];
+    listed = items.some((item) => item.id === id && item.version === stored.version);
+  } else {
+    const closed = await memCloseItem(world, WT, id, { instanceId: 'claude' }, expireDeps());
+    if (closed.status >= 300) throw new Error(`close: ${JSON.stringify(closed.body)}`);
+    if (input.op === 'purge') {
+      setClock(T1 + 25 * HOUR);
+      const purged = await memPurge(world, { ...spec, branch: BRANCH }, { closedOnly: true, kind: 'decision', confirm: true }, expireDeps());
+      if (purged.status !== 200) throw new Error(`purge: ${JSON.stringify(purged.body)}`);
+    }
+  }
+  const after = getMemRecord(world, id);
+  return { listed, state: after?.state ?? null, closeReason: after?.closeReason ?? null, gone: after === null };
+}
+
+defineTableTest<LegacyOutcome>({
+  name: '[#4354 PR1c] I6: a decision stored before PR1c without a destination is listed, closed by its author and purged as before (codex P2-4 = claude P2-4)',
+  axes: {
+    shape: {
+      values: LEGACY_SHAPES,
+      neutral: 'legacy',
+      label: plainLabel,
+      alike: [{ value: 'legacy-at', reason: '印の無い過去の at も期限ではない（I6）。条件なしの旧行と同じ答えであることを固定する' }],
+    },
+    op: { values: LEGACY_OPS, neutral: 'list', label: plainLabel },
+  },
+  oracle: legacyOracle,
+  run: runLegacy,
+});
+
+function runTransition(input: Record<string, unknown>): TransitionOutcome {
+  const result = memTransition(input.kind as never, input.state as never, 'expire', {
+    hasDestination: input.dest !== 'none',
+    markedExpiry: input.mark === 'marked',
+  });
+  return result.ok ? { ok: true, next: result.next, reason: result.reason ?? null } : { ok: false, next: null, reason: null };
+}
+
+defineTableTest<TransitionOutcome>({
+  name: '[#4354 PR1c] memTransition(kind, state, expire, facts): a decision, open, no destination, a marked expiry only (design §5, codex P2-8)',
+  axes: {
+    kind: { values: TRANSITION_KINDS, neutral: 'decision', label: plainLabel },
+    state: { values: TRANSITION_STATES, neutral: 'open', label: plainLabel },
+    dest: { values: TRANSITION_DESTS, neutral: 'none', label: plainLabel },
+    mark: { values: MARKS, neutral: 'marked', label: plainLabel },
+  },
+  exclude: [{ when: (row) => row.kind !== 'decision' && (row.state === 'recorded' || row.state === 'promoted'), reason: 'recorded・promoted は decision だけの状態' }],
+  oracle: transitionOracle,
+  run: runTransition,
+});
+
+async function runNext(input: Record<string, unknown>): Promise<NextOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' });
+  const id = (made.body as MemWriteResponse).item.id;
+  setClock(T0 + HOUR);
+  const read = getMemRecord(world, id)!;
+  const before = snapshot(world, id);
+  const body = input.touch === 'text' ? { text: 'a new text' } : { expiresAt: iso(T0 + 2 * HOUR) };
+  const { value, writes: n } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion: read.version, ...body }), refusedBody);
+  return { status: value.status, ...errorOf(value), unchanged: snapshot(world, id) === before, writes: n };
+}
+
+defineTableTest<NextOutcome>({
+  name: '[#4354 PR1c] an expiresAt given to a next’s update is refused, nothing written; its text is taken (codex P2-8)',
+  axes: { touch: { values: NEXT_TOUCHES, neutral: 'text', label: plainLabel } },
+  oracle: nextOracle,
+  run: runNext,
+});
+
+async function runEvalRace(input: Record<string, unknown>): Promise<EvalRaceOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
+  // Another item whose condition is asked of gh: the evaluation's await.
+  const other = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: 'waits on an issue', closeWhen: 'issue:#7' });
+  if (other.status !== 201) throw new Error(`fixture next: ${JSON.stringify(other.body)}`);
+  setClock(EXPIRE_AT + HOUR);
+  const read = getMemRecord(world, id)!;
+  let extended = false;
+  const deps: MemServiceDeps = {
+    ...expireDeps(),
+    evaluation: {
+      now: () => clock,
+      exec: async () => {
+        if (input.case !== 'untouched' && !extended) {
+          extended = true;
+          // The grant's author extends it, or edits its text only, while the evaluation waits (v + 1).
+          const change = input.case === 'extended' ? { expiresAt: iso(EXTENDED_AT) } : { text: 'edited while the evaluation waited' };
+          const updated = await memUpdateItem(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...change }, expireDeps());
+          if (updated.status !== 201) throw new Error(`update during the evaluation: ${JSON.stringify(updated.body)}`);
+        }
+        return { code: 1, stdout: '', stderr: 'offline', timedOut: false, aborted: false, missing: false, overflow: false };
+      },
+    },
+  };
+  await memCheck(world, { via: 'worktree', worktreeId: WT }, {}, deps);
+  const after = getMemRecord(world, id)!;
+  const records = (world.prepare('SELECT COUNT(*) AS n FROM mem_close_records WHERE item_id = ?').get(id) as { n: number }).n;
+  const notices = (world.prepare('SELECT COUNT(*) AS n FROM mem_notices WHERE item_id = ?').get(id) as { n: number }).n;
+  return { state: after.state, versionDelta: after.version - read.version, epochMs: conditionOf(after.closeWhen).epochMs, records, notices };
+}
+
+defineTableTest<EvalRaceOutcome>({
+  name: '[#4354 PR1c] a real update between the evaluation’s read and its close keeps the grant open (codex P2-9)',
+  axes: { case: { values: EVAL_RACE_CASES, neutral: 'untouched', label: plainLabel } },
+  oracle: evalRaceOracle,
+  run: runEvalRace,
+});
+
+async function runTxn(input: Record<string, unknown>): Promise<TxnOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, prevShape('grant'));
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  // Which reads and writes of the item's row ran with a transaction open (the order kept).
+  const events: Array<{ write: boolean; inTransaction: boolean }> = [];
+  const prepare = world.prepare.bind(world);
+  (world as unknown as { prepare: (sql: string) => Database.Statement }).prepare = (sql: string) => {
+    const statement = prepare(sql);
+    const read = /^\s*SELECT\b[\s\S]*\bFROM mem_items WHERE id = \?/i.test(sql);
+    const write = /^\s*UPDATE mem_items\b/i.test(sql);
+    if (read || write) {
+      for (const method of ['get', 'run'] as const) {
+        const original = (statement[method] as (...args: unknown[]) => unknown).bind(statement);
+        (statement as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (...args: unknown[]) => {
+          events.push({ write, inTransaction: world.inTransaction });
+          return original(...args);
+        };
+      }
+    }
+    return statement;
+  };
+  const body = input.case === 'refused' ? { closeWhen: 'issue:#9' } : { expiresAt: iso(T1 + HOUR) };
+  const answered = await callPatch(id, { instanceId: 'claude', ifVersion: read.version, ...body });
+  const firstWrite = events.findIndex((event) => event.write);
+  const decided = firstWrite === -1 ? events : events.slice(0, firstWrite);
+  return { status: answered.status, lastReadInTransaction: decided.length > 0 && decided[decided.length - 1].inTransaction };
+}
+
+defineTableTest<TxnOutcome>({
+  name: '[#4354 PR1c] the store reads the row it judges inside its transaction (codex P2-9)',
+  axes: { case: { values: TXN_CASES, neutral: 'refused', label: plainLabel } },
+  oracle: txnOracle,
+  run: runTxn,
+});
+
+async function runGrant(input: Record<string, unknown>): Promise<GrantOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, { promoteTo: null, condition: at(T1 - HOUR, true) }, input.case === 'recorded' ? 'recorded' : 'open');
+  if (input.case === 'closed') {
+    world.prepare("UPDATE mem_items SET state = 'closed', closed_at = ?, close_reason = 'withdrawn' WHERE id = ?").run(T0 + HOUR, id);
+  }
+  setClock(T1);
+  const record = getMemRecord(world, id) as MemRecord;
+  const callerId = input.case === 'other-caller' ? 'codex' : 'claude';
+  const judged = judgeSuggestions({
+    full: input.mode === 'full',
+    now: clock,
+    caller: { instanceId: callerId, incarnation: readInstanceLifetime(world, WT, callerId).incarnation, onRoster: true },
+    slot: null,
+    items: [record],
+    openCounts: {},
+    conditions: new Map(),
+    closedNow: null,
+    versionChanged: [],
+    missingEvidence: () => 0,
+    withheld: () => false,
+  });
+  return { grantExpired: judged.hits.some((hit) => hit.code === 'decision_grant_expired') };
+}
+
+defineTableTest<GrantOutcome>({
+  name: '[#4354 PR1c] decision_grant_expired: one’s own open grant past its expiry, in the full list only (codex P2-11, claude P2-2)',
+  axes: {
+    case: { values: GRANT_CASES, neutral: 'own-open', label: plainLabel },
+    mode: { values: SUGGEST_MODES, neutral: 'full', label: plainLabel },
+  },
+  oracle: grantOracle,
+  run: runGrant,
+});
+
+// ---------------------------------------------------------------------------
+// 9. The rows of the second review (re-instruction 2)
+// ---------------------------------------------------------------------------
+
+async function runEntry(input: Record<string, unknown>): Promise<EntryOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const id = await storedDecision(world, prevShape('grant'));
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  if (input.case === 'mark-removed-at-entry') {
+    // The store's transaction is made when the store is entered: the mark goes there, version kept.
+    const transaction = world.transaction.bind(world);
+    let done = false;
+    (world as unknown as { transaction: typeof world.transaction }).transaction = ((fn: (...args: never[]) => unknown) => {
+      if (!done && /\bupdateMemItem\b/.test(new Error().stack ?? '')) {
+        done = true;
+        world.prepare('UPDATE mem_items SET close_when = ? WHERE id = ?').run(closeWhenJson(at(GRANT_EXPIRY, false)), id);
+      }
+      return transaction(fn);
+    }) as typeof world.transaction;
+  }
+  // The row's own change made here, at the store's entry (named: it is this row's input, not the call's).
+  const marked: WriteContract =
+    input.case === 'mark-removed-at-entry' ? { rows: [{ table: 'mem_items', op: 'changed', key: { id }, columns: ['close_when'] }] } : {};
+  const { value, writes: n } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion: read.version, expiresAt: iso(T1 + HOUR) }), refusedBody, {
+    refused: marked,
+  });
+  return { status: value.status, code: errorOf(value).code, reason: value.status >= 400 ? str(value.body.reason) : null, writes: n };
+}
+
+defineTableTest<EntryOutcome>({
+  name: '[#4354 PR1c] the rule judges the row its transaction reads: a mark taken away at the store’s entry is seen (codex r2 P2-5)',
+  axes: { case: { values: ENTRY_CASES, neutral: 'untouched', label: plainLabel } },
+  oracle: entryOracle,
+  run: runEntry,
+});
+
+async function runRoster(input: Record<string, unknown>): Promise<RosterOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  // WT2 has no roster: its primary is derived from its selected agents.
+  world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(JSON.stringify(['claude', 'codex']), WT2);
+  const body = { instanceId: 'claude', kind: 'note', text: ORIGINAL_TEXT, key: 'k-4354-roster' };
+  const first = await memAddItem(world, WT2, body, expireDeps());
+  if (first.status !== 201) throw new Error(`fixture add: ${JSON.stringify(first.body)}`);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let held = false;
+  const deps: MemServiceDeps = {
+    ...expireDeps(),
+    observe: async () => {
+      if (!held) {
+        held = true;
+        await gate;
+      }
+      return { branch: BRANCH, detached: false, head: null, commonDir: '/c/.git', known: true };
+    },
+  };
+  const before = itemIds(world).length;
+  const pending = memAddItem(world, WT2, body, deps);
+  await Promise.resolve();
+  // While the retry waits, the worktree's agents change: claude is no longer its derived primary.
+  if (input.case === 'left-roster') world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(JSON.stringify(['codex', 'gemini']), WT2);
+  release();
+  const answer = await pending;
+  const answerBody = answer.body as Record<string, unknown>;
+  return {
+    status: answer.status,
+    code: answer.status >= 400 ? str(answerBody.code) : null,
+    reason: answer.status >= 400 ? str(answerBody.reason) : null,
+    replayed: answer.status < 300 ? answerBody.replayed === true : null,
+    added: itemIds(world).length - before,
+  };
+}
+
+defineTableTest<RosterOutcome>({
+  name: '[#4354 PR1c] a key’s retry by a derived primary that left the roster while it waited is refused before the key (claude r2 P3-6)',
+  axes: { case: { values: ROSTER_CASES, neutral: 'kept', label: plainLabel } },
+  oracle: rosterOracle,
+  run: runRoster,
+});
+
+async function runOtherWorktree(input: Record<string, unknown>): Promise<OtherWorktreeOutcome> {
+  setClock(T0);
+  const world = await freshWorld();
+  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' }, expireDeps());
+  if (made.status !== 201) throw new Error(`fixture next: ${JSON.stringify(made.body)}`);
+  const id = (made.body as MemWriteResponse).item.id;
+  setClock(T1);
+  const read = getMemRecord(world, id)!;
+  const ifVersion = input.case === 'stale-version' ? read.version + 7 : read.version;
+  // Named before the call, from the state before it: WT2's lifetime, which the binding records.
+  const other = worktreeLifetimeWrite(world, WT2, clock);
+  const { value, writes: n } = await counted(() => callPatch(id, { instanceId: 'claude', ifVersion, closeWhen: `worktree:${WT2}` }), refusedBody, {
+    refused: other,
+    accepted: other,
+  });
+  const otherLifetime = world.prepare('SELECT 1 FROM mem_worktree_incarnations WHERE worktree_id = ?').get(WT2) !== undefined;
+  return { status: value.status, code: errorOf(value).code, otherLifetime, writes: n };
+}
+
+defineTableTest<OtherWorktreeOutcome>({
+  name: '[#4354 PR1c] a worktree condition records the other worktree’s lifetime, named as the entrance’s write (claude r2 P3-1)',
+  axes: { case: { values: OTHER_WORKTREE_CASES, neutral: 'fresh-version', label: plainLabel } },
+  oracle: otherWorktreeOracle,
+  run: runOtherWorktree,
+});

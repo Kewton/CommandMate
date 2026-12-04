@@ -14,6 +14,7 @@ import { MEM_OPEN_LIMITS } from '@/lib/db/mem-db';
 import { readStoredCloseWhen } from '@/lib/mem/close-when';
 import type { MemRecord } from '@/lib/mem/present';
 import { memItemStaleness } from '@/lib/mem/staleness';
+import { isMarkedExpiry } from '@/lib/mem/validate';
 import type { MemConditionView, MemKind } from '@/types/mem';
 import { MEM_SUGGEST_CODES, type MemSuggestCode, type MemSuggestSkipped } from '@/types/mem-suggest';
 
@@ -41,6 +42,8 @@ export interface SuggestMaterials {
   conditions: ReadonlyMap<string, MemConditionView>;
   /** full: the caller's `now`, closed by its condition during this request, version checked. */
   closedNow: MemRecord | null;
+  /** full: decisions closed by their condition during this request, version checked (#4354 PR1c P2-1). */
+  closedDecisions?: readonly MemRecord[];
   /** full: results dropped because the item changed under the query (`version_changed`). */
   versionChanged: readonly MemSuggestSkipped[];
   /** How many `path:` evidence entries of an item are missing now. */
@@ -169,8 +172,41 @@ export function judgeSuggestions(m: SuggestMaterials): SuggestJudgement {
   }
   push(hitOf('evidence_missing', missing, (r) => [r.id, r.version, m.missingEvidence(r)]));
 
+  // Issue #4354 PR1c (design §4.4): a grant (a marked expiry, no destination) is not "without a
+  // destination"; one whose expiry has passed and is still open asks to be closed or extended.
+  const grantExpiry = (r: MemRecord, state = 'open'): number | null => {
+    if (r.kind !== 'decision' || r.state !== state || r.promoteTo !== null) return null;
+    const condition = readStoredCloseWhen(r.closeWhen);
+    return isMarkedExpiry(condition) ? condition.epochMs : null;
+  };
   evaluated.push('decision_no_destination');
-  push(hitOf('decision_no_destination', own.filter((r) => r.kind === 'decision' && r.state === 'open' && r.promoteTo === null), (r) => [r.id, r.version]));
+  push(
+    hitOf(
+      'decision_no_destination',
+      own.filter((r) => r.kind === 'decision' && r.state === 'open' && r.promoteTo === null && grantExpiry(r) === null),
+      (r) => [r.id, r.version]
+    )
+  );
+
+  // Issue #4354 PR1c (claude P2-2): the full list's only; quiet's line keeps its seven codes.
+  if (!m.full) skipped.push({ code: 'decision_grant_expired', reason: 'quiet_no_query' });
+  else {
+    evaluated.push('decision_grant_expired');
+    push(
+      hitOf(
+        'decision_grant_expired',
+        [
+          ...own.filter((r) => {
+            const expiry = grantExpiry(r);
+            return expiry !== null && m.now >= expiry;
+          }),
+          // One's own grants this check's evaluation closed by their expiry (codex r2 P2-1).
+          ...(m.closedDecisions ?? []).filter((r) => ownsOrPerson(m.caller, r) && grantExpiry(r, 'closed') !== null),
+        ],
+        (r) => [r.id, r.version]
+      )
+    );
+  }
 
   // Results dropped because the item changed under the query: never a prompt (§3.2).
   skipped.push(...m.versionChanged);
@@ -191,6 +227,10 @@ export const MEM_SUGGEST_MESSAGES: Readonly<Record<MemSuggestCode, { message: st
   ref_unknown: { message: '条件の参照先が見つかりません。条件を直すか close してください', command: 'commandmate mem list' },
   evidence_missing: { message: 'evidence の path が今はありません。evidence を更新してください', command: 'commandmate mem list' },
   decision_no_destination: { message: '記録の行き先が無い decision があります。画面で行き先を確かめてください', command: null },
+  decision_grant_expired: {
+    message: '期限を過ぎた許可（行き先の無い期限つきの decision）を期限で閉じました。続けるなら新しく作ってください',
+    command: 'commandmate mem list',
+  },
 };
 
 /** The byte bound of the quiet line (§3.4). */

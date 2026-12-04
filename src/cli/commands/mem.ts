@@ -2,8 +2,8 @@
  * mem Command - the typed items that carry a piece of work across sessions (Issue #4221).
  *
  *   commandmate mem now "<text>" [--close-when <cond>] [--evidence <ref>]
- *   commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond>] ...
- *   commandmate mem update <id> --if-version <n> [--text ... | --stdin] [--close-when ...] [--evidence ...]
+ *   commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond> | --expires-at <ts>] ...
+ *   commandmate mem update <id> --if-version <n> [--text ... | --stdin] [--close-when ... | --expires-at <ts>] [--evidence ...]
  *                          [--promote-to <dest>] [--quote <words> --quote-at <ts>]   (Issue #4354)
  *   commandmate mem close <id> [--reason "<text>"]
  *   commandmate mem list [--all] [--branch <name>] [--json]
@@ -65,12 +65,19 @@ Each one is met, not-met or unknown with a fixed reason; unknown (offline, 404, 
 permission, a timeout, the query budget, ...) never closes anything. A decision met
 before it is promoted stays open as "unreflected".
 
+A decision needs a destination (--promote-to issue:#N | pr:#N | path:docs/<name>.md)
+or an expiry (--expires-at <ISO 8601 with offset>): a decision with an expiry and no
+destination is a grant. A grant's expiry is 5 minutes to 7 days from now on add, and
+5 minutes from now to 7 days after its creation on update (a decision with a destination
+has no range), and it is closed (time-passed) by the first list / check / brief after it. An expiry is added only to a decision made with
+one, and never together with --close-when (Issue #4354).
+
 Exit codes:
   0   done (a --key retry answering the first item: replayed)
   1   the server is not running
   2   invalid input (nothing stored): invalid_close_when, control_char, secret_like,
       too_long, absolute_path, outside_repository, symlink, sensitive_path,
-      invalid_evidence, invalid_key, target_required, ...
+      invalid_evidence, invalid_key, target_required, destination_required, ...
   50  disabled: mode is off or derived for the branch; nothing stored
   51  version_conflict: --if-version is not current; the stored item is returned
   52  not_registered / item_not_found / instance_not_found / branch_unresolved
@@ -83,7 +90,8 @@ Exit codes:
 
 check --suggest (Issue #4226) applies the prompt rules to your own items and your
 now: a stale now, a decision not reflected, a manual item gone stale, too many open
-items, an evidence path that is gone, a decision with no destination. It does not
+items, an evidence path that is gone, a decision with no destination, a grant past its
+expiry. It does not
 find what should have been written and was not. With promptOnEvents off (the screen)
 it prompts nothing. --quiet prints only the prompts this instance has not been shown
 for the same state (one line, exit 0 whatever happens) and records them; the record
@@ -183,6 +191,26 @@ export const PROMOTE_TO_REFUSAL_HINTS: Readonly<Record<string, string>> = {
   destination_removal: 'A destination cannot be removed. Replace it with another one (--promote-to issue:#N, pr:#N or path:docs/<name>.md).',
 };
 
+/**
+ * Issue #4354 PR1c (design §3.1): what to type next when a decision's destination or expiry is
+ * refused, by the code (`destination_required`) or the reason of `invalid_close_when`.
+ */
+export const DESTINATION_RULE_HINTS: Readonly<Record<string, string>> = {
+  destination_required:
+    'A decision needs a destination or an expiry. For a decision, add --promote-to issue:#N (or pr:#N, path:<a .md under docs>); for a grant with an expiry, add --expires-at <ISO 8601> (within 7 days). A grant ends at a time only: write an issue / pr / branch condition as a time.',
+  expiry_out_of_range: "A grant's expiry must be at least 5 minutes from now and within 7 days of its creation.",
+  expiry_not_allowed:
+    'An expiry is given only to a decision made as a grant. If you need a grant, make a new one: mem add --kind decision --expires-at <ISO 8601>.',
+};
+
+function hintOf(body: Record<string, unknown>): string | undefined {
+  const reason = typeof body.reason === 'string' ? body.reason : undefined;
+  if (body.code === 'invalid_promote_to' && reason) return PROMOTE_TO_REFUSAL_HINTS[reason];
+  if (body.code === 'destination_required') return DESTINATION_RULE_HINTS.destination_required;
+  if (body.code === 'invalid_close_when' && reason) return DESTINATION_RULE_HINTS[reason];
+  return undefined;
+}
+
 function report(error: MemCliError, json: boolean | undefined): never {
   const body: Record<string, unknown> = { ...error.body, exitCode: error.exitCode };
   if (json) {
@@ -192,13 +220,20 @@ function report(error: MemCliError, json: boolean | undefined): never {
       .filter(Boolean)
       .join(' ');
     console.error(`Error: ${String(body.code)}: ${String(body.message ?? '')}${detail ? ` (${detail})` : ''}`);
-    const hint = body.code === 'invalid_promote_to' && typeof body.reason === 'string' ? PROMOTE_TO_REFUSAL_HINTS[body.reason] : undefined;
+    const hint = hintOf(body);
     if (hint) console.error(hint);
     if (body.code === 'version_conflict' && typeof body.currentVersion === 'number') {
       console.error(`Current version: ${body.currentVersion}`);
     }
   }
   process.exit(error.exitCode);
+}
+
+/** Issue #4354 PR1c: one condition per item — an expiry is not given with `--close-when` (exit 2, nothing sent). */
+function expiryUsage(options: { closeWhen?: string; expiresAt?: string }): void {
+  if (options.closeWhen !== undefined && options.expiresAt !== undefined) {
+    throw usage('invalid_request', 'Give one of --close-when or --expires-at', 'expiresAt');
+  }
 }
 
 function itemLine(item: MemItemView, condition?: MemConditionView): string {
@@ -450,6 +485,7 @@ export function createMemCommand(): Command {
       .option('--text <text>', 'The text')
       .option('--stdin', 'Read the text from stdin')
       .option('--close-when <cond>', closeWhenKindsText().option)
+      .option('--expires-at <ts>', "A decision's expiry (ISO 8601 with an offset): a grant when there is no destination, then 5 minutes to 7 days ahead")
       .option('--promote-to <dest>', 'Where a decision is to be recorded: path:<rel> | issue:#N | pr:#N')
       .option('--quote <words>', "An agent's quotation of what was said (with --quote-at)")
       .option('--quote-at <ts>', 'When it was said: ISO 8601 with an offset')
@@ -463,6 +499,7 @@ export function createMemCommand(): Command {
         text?: string;
         stdin?: boolean;
         closeWhen?: string;
+        expiresAt?: string;
         promoteTo?: string;
         quote?: string;
         quoteAt?: string;
@@ -474,6 +511,7 @@ export function createMemCommand(): Command {
         if ((options.text === undefined) === !options.stdin) {
           throw usage('invalid_request', 'Give exactly one of --text or --stdin', 'text');
         }
+        expiryUsage(options);
         const text = options.stdin ? readStdin() : options.text;
         const target = await writeTarget(client, options);
         const result = await client.post<MemWriteResponse>(`${wt(target.worktreeId)}/items`, {
@@ -481,6 +519,7 @@ export function createMemCommand(): Command {
           kind: options.kind,
           text,
           ...(options.closeWhen !== undefined ? { closeWhen: options.closeWhen } : {}),
+          ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
           ...(options.promoteTo !== undefined ? { promoteTo: options.promoteTo } : {}),
           ...(options.quote !== undefined ? { quote: options.quote } : {}),
           ...(options.quoteAt !== undefined ? { quoteAt: options.quoteAt } : {}),
@@ -500,6 +539,8 @@ export function createMemCommand(): Command {
       .option('--text <text>', 'The new text')
       .option('--stdin', 'Read the new text from stdin')
       .option('--close-when <cond>', 'The new condition')
+      // Issue #4354 PR1c: a grant's new expiry; whether this decision takes one is the server's rule.
+      .option('--expires-at <ts>', "A grant's new expiry (ISO 8601 with an offset; 5 minutes from now to 7 days after its creation)")
       .option('--evidence <ref>', 'The new evidence (repeatable; replaces the list)', collect)
       // Issue #4354 PR1b: sent as given; the server judges them (an empty destination is refused there).
       .option('--promote-to <dest>', 'Another destination: path:<rel> | issue:#N | pr:#N (it cannot be removed)')
@@ -514,6 +555,7 @@ export function createMemCommand(): Command {
         text?: string;
         stdin?: boolean;
         closeWhen?: string;
+        expiresAt?: string;
         evidence?: string[];
         promoteTo?: string;
         quote?: string;
@@ -522,6 +564,7 @@ export function createMemCommand(): Command {
     ) => {
       await run(options, async (client) => {
         if (options.text !== undefined && options.stdin) throw usage('invalid_request', 'Give one of --text or --stdin', 'text');
+        expiryUsage(options);
         const ifVersion = parseIfVersion(options.ifVersion);
         const text = options.stdin ? readStdin() : options.text;
         const target = await writeTarget(client, options);
@@ -530,6 +573,7 @@ export function createMemCommand(): Command {
           ifVersion,
           ...(text !== undefined ? { text } : {}),
           ...(options.closeWhen !== undefined ? { closeWhen: options.closeWhen } : {}),
+          ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
           ...(options.evidence ? { evidence: options.evidence } : {}),
           ...(options.promoteTo !== undefined ? { promoteTo: options.promoteTo } : {}),
           ...(options.quote !== undefined ? { quote: options.quote } : {}),

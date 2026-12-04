@@ -45,7 +45,8 @@ export type CloseWhenDraft =
   | { type: 'relay'; relayId: string }
   | { type: 'worktree'; worktreeId: string }
   | { type: 'session'; sessionId: string }
-  | { type: 'at'; epochMs: number; offset: string };
+  /** `expires`: the mark `--expires-at` sets (Issue #4354 PR1c); `--close-when at:` never does. */
+  | { type: 'at'; epochMs: number; offset: string; expires?: true };
 
 export type CloseWhenParse = { ok: true; draft: CloseWhenDraft } | { ok: false; reason: string };
 
@@ -160,6 +161,18 @@ function parseSyntax(raw: string): CloseWhenParse {
     default:
       return invalid('unknown_type');
   }
+}
+
+/**
+ * `--expires-at <ISO 8601>` (Issue #4354 PR1c, design §3.2): the time of a decision's expiry, read with
+ * the grammar of `at:` and marked `expires: true`. The range is the store's rule
+ * (`checkDecisionDestinationRule`), judged against the row in its transaction.
+ */
+export function parseExpiresAt(raw: unknown): CloseWhenParse {
+  if (typeof raw !== 'string' || raw.length === 0) return invalid('bad_time');
+  const parsed = parseSyntax(`at:${raw}`);
+  if (!parsed.ok || parsed.draft.type !== 'at') return invalid('bad_time');
+  return { ok: true, draft: { ...parsed.draft, expires: true } };
 }
 
 /** The namespaces of a `session:` id (Issue #4222, S1): the runs whose end is in the database. */
@@ -297,7 +310,10 @@ export function finalizeCloseWhen(
     case 'session':
       return { ok: true, value: { schema: 1, type: 'session', sessionId: draft.sessionId, sessionGeneration: binding.sessionGeneration } };
     case 'at':
-      return { ok: true, value: { schema: 1, type: 'at', epochMs: draft.epochMs, offset: draft.offset } };
+      return {
+        ok: true,
+        value: { schema: 1, type: 'at', epochMs: draft.epochMs, offset: draft.offset, ...(draft.expires ? { expires: true as const } : {}) },
+      };
   }
 }
 

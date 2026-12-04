@@ -419,7 +419,8 @@ describe('holding on (受入: on→off→on・purge・再起動)', () => {
   it('purge counts without --confirm, deletes with it, and keeps recorded decisions unless asked', async () => {
     on();
     const note = itemOf(await memAddItem(db, 'wt-1', { instanceId: 'claude', kind: 'note', text: 'n' }, deps()));
-    const decision = itemOf(await memAddItem(db, 'wt-1', { instanceId: 'claude', kind: 'decision', text: 'd' }, deps()));
+    // Issue #4354 PR1c: a decision is made with a destination (design §3.1).
+    const decision = itemOf(await memAddItem(db, 'wt-1', { instanceId: 'claude', kind: 'decision', text: 'd', promoteTo: 'issue:#1' }, deps()));
     db.prepare("UPDATE mem_items SET state = 'recorded' WHERE id = ?").run(decision.id);
     const dry = await memPurge(db, { via: 'repository', repositoryId: repoA, branch: 'feature/x' }, {}, deps());
     expect(dry.body).toEqual({ ok: true, dryRun: true, counts: { note: 1 } });
