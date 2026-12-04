@@ -384,7 +384,8 @@ export type MemExpiryRefusal = 'expiry_out_of_range' | 'expiry_not_allowed';
 
 /** Whether a stored condition is a marked expiry (`--expires-at`): an `at` with `expires: true`. */
 export function isMarkedExpiry(closeWhen: MemCloseWhen | null): closeWhen is Extract<MemCloseWhen, { type: 'at' }> {
-  return closeWhen !== null && closeWhen.type === 'at' && closeWhen.expires === true && typeof closeWhen.epochMs === 'number';
+  // A finite time only (#4354 PR1c r2, codex P2-6): a stored `-1e999` reads as -Infinity, no expiry.
+  return closeWhen !== null && closeWhen.type === 'at' && closeWhen.expires === true && Number.isFinite(closeWhen.epochMs);
 }
 
 /** A decision's row as {@link checkDecisionDestinationRule} reads it. */

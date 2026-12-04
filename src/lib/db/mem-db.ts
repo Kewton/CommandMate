@@ -628,14 +628,17 @@ const scopeClause = (scope: MemScope, alias = ''): { sql: string; params: unknow
 
 /**
  * A grant whose expiry has come (Issue #4354 PR1c, design §3.4), in SQL: `open`, no destination, and
- * a readable condition `{ schema: 1, type: 'at', expires: true, epochMs <= now }`, `epochMs` a JSON
- * number (as the evaluation reads it; codex P2-2). The CASE keeps an
+ * a readable condition `{ schema: 1, type: 'at', expires: true, epochMs <= now }`, `schema` the JSON
+ * integer 1 and `epochMs` a finite JSON number (`-1e999` reads as -Infinity: no expiry), as the
+ * evaluation reads it (codex P2-2, r2 P2-6; claude r2 P2). The CASE keeps an
  * unreadable condition (`json_valid` false, or NULL) from being parsed at all, and the COALESCE turns
  * a missing key into "not an expired grant", so such a row is counted. One `?`: the clock.
  */
 const EXPIRED_GRANT_SQL = `(state = 'open' AND promote_to IS NULL AND COALESCE(CASE WHEN json_valid(close_when) THEN
-    json_extract(close_when, '$.schema') = 1 AND json_extract(close_when, '$.type') = 'at'
+    json_type(close_when, '$.schema') = 'integer' AND json_extract(close_when, '$.schema') = 1
+    AND json_type(close_when, '$.type') = 'text' AND json_extract(close_when, '$.type') = 'at'
     AND json_type(close_when, '$.expires') = 'true' AND json_type(close_when, '$.epochMs') IN ('integer', 'real')
+    AND abs(json_extract(close_when, '$.epochMs')) <= 1.7976931348623157e308
     AND json_extract(close_when, '$.epochMs') <= ?
   ELSE 0 END, 0))`;
 
