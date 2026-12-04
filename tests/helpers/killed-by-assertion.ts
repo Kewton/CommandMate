@@ -6,7 +6,9 @@
  *      ctx, or vitest refusing it (inside a test hook), fails as `not inside a
  *      test` with nothing applied. The undo stays with this it, also under
  *      `it.concurrent`;
- *   1. baseline: unmutated, `killedBy` and every `unreached` are green;
+ *   1. baseline: unmutated, `killedBy` and every `unreached` are green. It runs
+ *      before the one-at-a-time check of step 2, so under a concurrent mouth's
+ *      mutant it can fail as `baseline … fails unmutated` (the safe side);
  *   2. `apply(defer)` hands each change's undo to `defer`, then makes the change.
  *      A throw, or no undo deferred, is `apply-failed`. One mutant at a time:
  *      while another mouth's mutant is applied (concurrent its share the state
@@ -108,6 +110,8 @@ export async function expectKilledByAssertion(
 ): Promise<void> {
   const { mutant, killedBy, unreached = [] } = spec;
   const undos: Undo[] = [];
+  // A copy per call: a refused mouth sharing the same Mutant value must not
+  // delete another mouth's entry when its own undo hook runs.
   const token: Mutant = { ...mutant };
   let ran = false;
   const runUndos = async (): Promise<unknown[]> => {

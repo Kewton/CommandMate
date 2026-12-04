@@ -16,7 +16,10 @@
  * The invariants are pinned by the `I-R` cases (the undo hook is bound to the
  * it's own ctx before anything runs; no ctx or a refusing ctx applies nothing;
  * the deferred undos run in reverse, each exactly once on every path, also
- * under `it.concurrent`) and the `I-K` cases (only AssertionError and
+ * under `it.concurrent`; one mutant at a time — while another mouth's mutant is
+ * applied, until its undos have finished, a mouth applies nothing and fails as
+ * `another mutant is applied`, a refused mouth never clears another's entry, and
+ * after every path the next mouth applies as usual) and the `I-K` cases (only AssertionError and
  * JestExtendError count; every other type, `matcherResult` included, is
  * not-assertion and the message names the type and the rewrite). The `limit`
  * cases pin what the mouth cannot see. The file runs in jsdom so jest-dom and
@@ -703,6 +706,98 @@ describe('I-R: the undo is bound to the it’s own ctx and runs exactly once', (
 });
 
 describe('I-R: one mutant at a time', () => {
+  /** A promise and the function that resolves it. */
+  const gate = (): { open: () => void; opened: Promise<void> } => {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { open, opened };
+  };
+
+  it('I-R: while the first mouth is still awaiting its undo, a second mouth is refused', async (ctx) => {
+    const one = freshBox();
+    const two = freshBox();
+    const undoStarted = gate();
+    const undoMayFinish = gate();
+    const first = expectKilledByAssertion(ctx, {
+      mutant: {
+        name: 'slow undo',
+        apply: (defer) => {
+          defer(async () => {
+            undoStarted.open();
+            await undoMayFinish.opened;
+            one.value = 1;
+            one.undone.push('value');
+          });
+          one.value = 2;
+        },
+      },
+      killedBy: () => expect(one.value).toBe(1),
+    });
+    void first.then(undefined, () => undoStarted.open());
+    await undoStarted.opened;
+    await lipFailure(
+      ctx,
+      { mutant: boxMutant(two, { name: 'mutant two' }), killedBy: () => expect(two.value).toBe(1) },
+      'another mutant is applied',
+      'mutant two',
+      'slow undo',
+    );
+    expect({ one: one.value, two }).toEqual({ one: 2, two: freshBox() });
+    undoMayFinish.open();
+    await first;
+    expect(one).toEqual({ value: 1, flag: 'off', undone: ['value'] });
+    await expectKilledByAssertion(ctx, {
+      mutant: boxMutant(two, { name: 'mutant two' }),
+      killedBy: () => expect(two.value).toBe(1),
+    });
+    expect(two.undone).toEqual(['flag', 'value']);
+  });
+
+  it('I-R: a refused mouth sharing the same Mutant value does not clear the applied one', async (ctx) => {
+    // One Mutant value used by three mouths (the usual module-level constant).
+    // B's ctx is a stand-in whose onTestFinished handler is run by hand: that
+    // is B's it ending while A's mutant is still applied.
+    const shared = freshBox();
+    const sharedMutant = boxMutant(shared, { name: 'shared' });
+    const aMayFinish = gate();
+    const aHangs = gate();
+    const a = expectKilledByAssertion(ctx, {
+      mutant: sharedMutant,
+      killedBy: async () => {
+        if (shared.value === 2) {
+          aHangs.open();
+          await aMayFinish.opened;
+        }
+        expect(shared.value).toBe(1);
+      },
+    });
+    void a.then(undefined, () => aHangs.open());
+    await aHangs.opened;
+    const bHooks: Array<() => unknown> = [];
+    const bCtx = { onTestFinished: (fn: () => unknown) => void bHooks.push(fn) };
+    // B's and C's checks do not read the shared box, so their baselines pass
+    // under A's mutant and they reach the one-at-a-time check.
+    const killedBy = (): void => undefined;
+    await lipFailure(
+      bCtx as unknown as TestContext,
+      { mutant: sharedMutant, killedBy },
+      'another mutant is applied',
+    );
+    for (const hook of bHooks) await hook();
+    await lipFailure(
+      ctx,
+      { mutant: sharedMutant, killedBy },
+      'another mutant is applied',
+      'shared',
+    );
+    expect({ value: shared.value, undone: shared.undone }).toEqual({ value: 2, undone: [] });
+    aMayFinish.open();
+    await a;
+    expect(shared.undone).toEqual(['flag', 'value']);
+  });
+
   it('I-R: while another mutant is applied, a second mouth applies nothing and fails', async (ctx) => {
     const one = freshBox();
     const two = freshBox();
