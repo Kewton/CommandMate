@@ -4,15 +4,19 @@
  * Each wrong implementation D1–D10 named in the Issue has a case here whose
  * name carries its D number; each was checked by temporarily changing the
  * mouth into that wrong form and watching the case go red on a comparison.
- * The positive controls (toBe / toEqual / toThrow / chai assert / async) go
- * through the same entry as the cases.
+ * The positive controls (toBe / toEqual / a caught throw / chai assert /
+ * async / an `expect.extend` matcher) go through the same entry as the cases;
+ * they extract the value before comparing, as the mouth's note asks, because
+ * they are the examples callers copy. The `limit` cases pin what the mouth
+ * cannot see (`.resolves` / `toThrow` wrapping a mutant's TypeError). The P2-1
+ * cases check the undo from the outer it's `onTestFinished`.
  *
  * A failure of the mouth is never read as "it threw": {@link lipFailure} holds
  * the thrown value to `name === 'AssertionError'` and to the key words of the
  * message (the kind slug, the mutant's name, the check's name).
  */
 
-import { afterEach, assert, chai, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, chai, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { getCurrentTest } from 'vitest/suite';
 import {
   expectKilledByAssertion,
@@ -50,7 +54,28 @@ function addMutant(name: string, impl: (a: number, b: number) => number): Mutant
 }
 
 const minus = addMutant('add returns a - b', (a, b) => a - b);
+const removed = addMutant('add removed', undefined as unknown as (a: number, b: number) => number);
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** Returns the thrown value when it is a `Kind`; anything else is thrown on, unwrapped. */
+function thrownOf<T>(Kind: new (...args: never[]) => T, run: () => unknown): T | undefined {
+  try {
+    run();
+  } catch (err) {
+    if (err instanceof Kind) return err;
+    throw err;
+  }
+  return undefined;
+}
+
+/** A matcher added by `expect.extend` (its failure is a JestExtendError, as jest-dom's are). */
+expect.extend({
+  toBeKilledProbeSum(received: number, expected: number) {
+    return { pass: received === expected, message: () => `sum ${received} is not ${expected}` };
+  },
+});
+const probe = (value: unknown) =>
+  expect(value) as unknown as { toBeKilledProbeSum: (expected: number) => void };
 
 /** The mouth must reject with its own AssertionError whose message holds every key word. */
 async function lipFailure(spec: KilledByAssertionSpec, ...words: string[]): Promise<string> {
@@ -70,14 +95,23 @@ describe('expectKilledByAssertion: positive controls (same entry)', () => {
     ['toBe', () => expect(target.add(1, 2)).toBe(3)],
     ['toEqual', () => expect({ sum: target.add(1, 2) }).toEqual({ sum: 3 })],
     [
-      'toThrow',
-      () =>
-        expect(() => {
+      'a caught RangeError (caught, then compared)',
+      () => {
+        const thrown = thrownOf(RangeError, () => {
           if (target.add(1, 2) === 3) throw new RangeError('three');
-        }).toThrow(RangeError),
+        });
+        expect(thrown).toBeInstanceOf(RangeError);
+      },
     ],
     ['chai assert.equal', () => assert.equal(target.add(1, 2), 3)],
-    ['async resolves.toBe', () => expect(Promise.resolve(target.add(1, 2))).resolves.toBe(3)],
+    [
+      'async (awaited, then compared)',
+      async () => {
+        const sum = await Promise.resolve(target.add(1, 2));
+        expect(sum).toBe(3);
+      },
+    ],
+    ['an expect.extend matcher', () => probe(target.add(1, 2)).toBeKilledProbeSum(3)],
   ])('%s failing under the mutant counts as killed', async (_label, killedBy) => {
     await expectKilledByAssertion({
       mutant: minus,
@@ -103,12 +137,21 @@ describe('expectKilledByAssertion: positive controls (same entry)', () => {
 });
 
 describe('isAssertionFailure', () => {
+  const extendFailure = (() => {
+    try {
+      probe(1).toBeKilledProbeSum(2);
+    } catch (err) {
+      return err;
+    }
+    return 'no failure';
+  })();
   const jestShaped = Object.assign(new Error('jest'), {
     matcherResult: { pass: false, message: '' },
   });
   it.each([
     ['chai AssertionError without a message', new chai.AssertionError(''), 'assertion'],
     ['jest-shaped matcherResult object', jestShaped, 'assertion'],
+    ['expect.extend matcher failure (JestExtendError)', extendFailure, 'assertion'],
     ['TypeError', new TypeError('x is not a function'), 'other'],
     ['plain Error saying "expected 1 to be 2"', new Error('expected 1 to be 2'), 'other'],
     [
@@ -127,7 +170,7 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
   it('D1: a TypeError under the mutant is not a kill', async () => {
     await lipFailure(
       {
-        mutant: addMutant('add removed', undefined as unknown as (a: number, b: number) => number),
+        mutant: removed,
         killedBy: () => expect(target.add(1, 2)).toBe(3),
       },
       'not-assertion',
@@ -351,10 +394,10 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
   });
 
   it.each([
-    ['after a kill', () => expect(target.add(1, 2)).toBe(3), ''],
+    ['after a kill', () => expect(target.add(1, 2)).toBe(3), 'none'],
     ['after a survival', () => expect(target.add(0, 0)).toBe(0), 'survived'],
   ])('D9: a restore that throws fails the mouth %s', async (_label, killedBy, earlier) => {
-    await lipFailure(
+    const message = await lipFailure(
       {
         mutant: {
           name: 'sticky',
@@ -370,8 +413,9 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
       'restore-failed',
       'sticky',
       'cannot restore',
-      earlier,
     );
+    // What the mouth adds after "before that:" is the failure 3–4 had; a kill has none.
+    expect(message.split('; before that: ')[1] ?? 'none').toContain(earlier);
   });
 
   it('D9: an async restore that rejects fails the mouth', async () => {
@@ -401,7 +445,7 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
     const task = getCurrentTest();
     expect(task?.result).toBeDefined();
     const result = task!.result!;
-    const saved = { state: result.state, errors: result.errors };
+    const saved = { state: result.state, errors: result.errors ? [...result.errors] : undefined };
     let recorded: unknown[] = [];
     let message = '';
     try {
@@ -414,11 +458,99 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
         'add returns a - b',
       );
     } finally {
-      recorded = (result.errors ?? []).map((e) => e.name);
+      recorded = (result.errors ?? []).slice(saved.errors?.length ?? 0).map((e) => e.name);
       result.state = saved.state;
       result.errors = saved.errors;
     }
     expect(recorded).toEqual(['AssertionError']);
     expect(message).not.toContain('not-assertion');
+  });
+});
+
+describe('expectKilledByAssertion: the undo also runs when the outer it finishes (P2-1)', () => {
+  // These use their own box, not `target`: afterEach resets `target` before
+  // onTestFinished runs, which would hide a missing undo. onTestFinished
+  // handlers run last-registered first, so a check registered before the mouth
+  // runs after the mouth's own handler.
+  function boxMutant(box: { mark: string; undos: number }): Mutant {
+    return {
+      name: 'box mutated',
+      apply: () => {
+        box.mark = 'mutated';
+        return () => {
+          box.mark = 'original';
+          box.undos += 1;
+        };
+      },
+    };
+  }
+
+  it('P2-1: a killedBy that never settles is undone when the outer it finishes', async () => {
+    const box = { mark: 'original', undos: 0 };
+    onTestFinished(() => {
+      expect(box).toEqual({ mark: 'original', undos: 1 });
+    });
+    const lip = expectKilledByAssertion({
+      mutant: boxMutant(box),
+      killedBy: () => (box.mark === 'mutated' ? new Promise<never>(() => {}) : undefined),
+    }).then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    // The short deadline outside the mouth stands in for the outer it's timeout.
+    const settled = await Promise.race([
+      lip,
+      new Promise<string>((resolve) => setTimeout(() => resolve('pending'), 50)),
+    ]);
+    expect({ settled, mark: box.mark, undos: box.undos }).toEqual({
+      settled: 'pending',
+      mark: 'mutated',
+      undos: 0,
+    });
+  });
+
+  it('P2-1: an undo that ran when the mouth settled does not run again at the end', async () => {
+    const box = { mark: 'original', undos: 0 };
+    onTestFinished(() => {
+      expect(box).toEqual({ mark: 'original', undos: 1 });
+    });
+    await expectKilledByAssertion({
+      mutant: boxMutant(box),
+      killedBy: () => expect(box.mark).toBe('original'),
+    });
+    expect(box).toEqual({ mark: 'original', undos: 1 });
+  });
+});
+
+describe('expectKilledByAssertion: what the mouth cannot tell apart (limit)', () => {
+  it.each([
+    ['.resolves', () => expect(Promise.resolve().then(() => target.add(1, 2))).resolves.toBe(3)],
+    [
+      'toThrow',
+      () =>
+        expect(() => {
+          if (target.add(1, 2) === 3) throw new RangeError('three');
+        }).toThrow(RangeError),
+    ],
+  ])('limit: through %s a TypeError from the mutant counts as killed', async (_label, killedBy) => {
+    await expectKilledByAssertion({ mutant: removed, killedBy });
+    expect(target.mark).toBe('original');
+  });
+
+  it('limit contrast: caught, then compared, the same TypeError is not-assertion', async () => {
+    await lipFailure(
+      {
+        mutant: removed,
+        killedBy: () => {
+          const thrown = thrownOf(RangeError, () => {
+            if (target.add(1, 2) === 3) throw new RangeError('three');
+          });
+          expect(thrown).toBeInstanceOf(RangeError);
+        },
+      },
+      'not-assertion',
+      'add removed',
+      'TypeError',
+    );
   });
 });
