@@ -264,9 +264,8 @@ A malformed value fails inside opencode with an opaque error — measured, an un
 bare model name produce the identical `UnknownError`, so CommandMate does not try to guess the shape
 and reject it here. Check the Execution Log for the result.
 
-> **Note:** opencode is not one of `commandmate report generate --tool`'s values
-> (`SUMMARY_ALLOWED_TOOLS` is claude / codex / copilot / antigravity). `--model` became available for
-> CMATE.md scheduled execution only.
+> **Note:** opencode became a value of `commandmate report generate --tool` (Issue #2044).
+> `SUMMARY_ALLOWED_TOOLS` is claude / codex / copilot / antigravity / opencode / opencode-v2, and the default is still `claude`.
 
 ### vibe-local
 

@@ -287,6 +287,16 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 - **`echo` は `\n` を展開する**: ファイルの中身を変数に入れて `echo` すると行数が変わる。数えるときは直接パイプするか `printf '%s\n' "$M"` を使う
 - **日本語の直前の変数は `${VAR}`**: `$VAR` の直後に多バイト文字が来るとロケールによって変数名に食われ、`set -u` で落ちる（workflow の `run:` も同じ）。`bash -n` では出ない
 - **張った直後に 1 回読む**: 背景の待ち・Monitor は、起動の直後に出力を読み、エラー行や `failed` が無いことを確かめてから任せる
+- **自作の見張り・待ちのループは bash で走らせる**: 自作の見張り・待ちのループは bash（`#!/bin/bash` か `bash -c '…'`）で走らせる。S17 の実例: zsh では未引用の変数が語に分かれず、ループが即終了した
+
+  ```bash
+  #!/bin/bash
+  CMJS="$PWD/bin/commandmate.js"   # 開発版の CLI の絶対パス
+  WTS="wt-a wt-b"                  # 空白区切りの名前
+  for x in $WTS; do                # bash は未引用の $WTS を 2 語に分ける。zsh では 1 語のままで、存在しない名前を 1 回だけ待って終わる
+    node "$CMJS" wait "$x" --on-prompt human >> wait.log 2>&1
+  done
+  ```
 
 ## 3-3 ワーカーが動いている worktree で stash しない
 
@@ -344,6 +354,7 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 - 依頼（ワーカー・イネーブラー・CI・レビュー）を送ったら、同じ手番で期限の無い完了の見張りを張り、返しが出たら終わる待ちにする。期限で切れる見張りを張り直す運用にしない。返しは 2 種類ある:
   - (1) **ワーカーの task の返しの行**: 契約の goal と同じ形 `DONE: #<N> <sha> verify exit <n>` / `WAIT: <理由>` / `STOP: <理由>`。行全体がこの形で、DONE の `<sha>` は今の HEAD を名指す。見張り（`orchestrate-monitor`）が拾うのはこの形だけ
   - (2) **イネーブラー・CI・レビューの返し**: 返しのファイルの `DONE:` 行（例 `DONE: changes-required P1=1 P2=1 P3=6`）。形は依頼文で決める。(1) の形ではないので、見張りの返しの行としては拾わない。返しのファイルか、依頼文で決めた形で待つ
+- (1) の形のうち、ワーカーへの brief（goal）の締めは `DONE:` を使う（wait-verify.mjs は DONE の行だけを読む）。止まるときだけ `STOP: <理由>`。`WAIT:` はリーダー → PM の間だけ（S17 の手当て 3）
 - 見張りが起きるのは 3 つ: (a) 返しの行、(b) 許可のプロンプト（画面が確認待ちで止まった）、(c) 新しいコミット。(b)(c) では終わらせず、人に返すか次の手を決める。`IMPL_COMPLETED` は**形の外の終わり方**で、見張りは `SHAPE_OUTSIDE` として知らせ、合格には数えない（#4532 より前に送った task のための古い合図で、待ちを終わらせる形ではない）
 - 読み方の細部: [workers.md](workers.md#3-2-完了の見張りが-pane-を読む細部)。画面が長く変わらなければ STALL として知らせる。依頼文の締めに「止まるときも `STOP: <理由>` と書く」を必ず入れる
 - 見張りの除外の規則を自作しない（雛形どおりに書いた本物の `DONE:` 行まで除いてしまう）。(1) の形は goal が決め、見張りはその形で絞る。(2) の形は依頼文で決める。見張りを張ったら、`DONE:` が既にある画面で一度鳴ることを確かめる

@@ -3242,8 +3242,8 @@ commandmate report metrics --json                  # JSON output
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--date <date>` | Target date (`YYYY-MM-DD`) | today |
-| `--tool <tool>` | AI tool to use (claude, codex, copilot, antigravity) | claude |
-| `--model <model>` | Model name (for copilot) | - |
+| `--tool <tool>` | AI tool to use (claude, codex, copilot, antigravity, opencode, opencode-v2) | claude |
+| `--model <model>` | Model name (copilot: the value of `--model`, opencode: `provider/model`) | - |
 | `--template <id>` | Template ID used as the instruction | - |
 | `--instruction <text>` | Custom instruction text (alternative to `--template`) | - |
 | `--token <token>` | Auth token (prefer the `CM_AUTH_TOKEN` env var) | - |
@@ -3258,7 +3258,13 @@ commandmate report metrics --json                  # JSON output
 | `--token <token>` | Auth token (prefer the `CM_AUTH_TOKEN` env var) | - |
 
 > **Note**: `--date` accepts only `YYYY-MM-DD`. An invalid format exits with code 2 (CONFIG_ERROR).
-> `--tool` must be one of claude / codex / copilot / antigravity, and `--days` must be at least 1.
+> `--tool` must be one of claude / codex / copilot / antigravity / opencode / opencode-v2, and `--days` must be at least 1.
+
+> **opencode (Issue #2044)**: `--tool opencode` runs `opencode run --format json`, and the
+> **text of the last assistant message** in the JSON event stream becomes the body. This is not
+> stripping `--format default`'s decoration: even a run that calls tools adopts the answer side,
+> not the "message that decided to call a tool". When you pass `--model`, write it as
+> `provider/model` (for example `github-copilot/claude-sonnet-4.6`).
 
 ### list Output Example
 
