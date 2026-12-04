@@ -35,8 +35,11 @@ export interface MemFieldError {
   field: string;
   rule?: string;
   limit?: number;
-  /** Issue #4354: why a promote destination is refused (`invalid_promote_to`). */
-  reason?: PromoteToPathRefusal;
+  /**
+   * Issue #4354: why a promote destination is refused (`invalid_promote_to`): a rule of the path
+   * (`checkPromoteToPath`), or an update that takes the destination away (`destination_removal`, PR1b).
+   */
+  reason?: PromoteToPathRefusal | 'destination_removal';
 }
 
 export type MemFieldResult<T> = { ok: true; value: T } | { ok: false; error: MemFieldError };
@@ -293,9 +296,28 @@ export function validateEvidence(raw: unknown, root: string | null): MemFieldRes
   return { ok: true, value: out };
 }
 
-export function validatePromoteTo(raw: unknown, root: string | null): MemFieldResult<string | null> {
+/**
+ * Issue #4354 PR1b (design §3.1, §4.4): an update that takes the destination away (`''` or `null`)
+ * is refused from the input alone, whatever the stored row holds — a destination is replaced, never
+ * removed. null: not a removal (`undefined`, not given, is not one either); the value then goes
+ * through {@link validatePromoteTo} as the creation's does.
+ */
+export function destinationRemoval(raw: unknown): MemFieldError | null {
+  return raw === '' || raw === null ? { code: 'invalid_promote_to', field: 'promoteTo', reason: 'destination_removal' } : null;
+}
+
+/**
+ * A destination {@link validatePromoteTo} checked (Issue #4354 PR1b, codex P2-7): never empty, its
+ * `path:` normalized and passed by `checkPromoteToPath`. The store's update takes only this, so a raw
+ * string — the empty one, which would remove the destination, included — does not type-check there.
+ */
+export type CheckedPromoteTo = string & { readonly __checkedPromoteTo: unique symbol };
+
+export function validatePromoteTo(raw: unknown, root: string | null): MemFieldResult<CheckedPromoteTo | null> {
   if (raw === undefined || raw === null) return { ok: true, value: null };
-  return validateStructured(raw, 'promoteTo', root);
+  const checked = validateStructured(raw, 'promoteTo', root);
+  if (!checked.ok) return checked;
+  return { ok: true, value: checked.value as CheckedPromoteTo };
 }
 
 /** What a write of an item carries once checked. */
