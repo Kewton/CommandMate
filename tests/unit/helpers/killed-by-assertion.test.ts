@@ -632,31 +632,57 @@ describe('I-R: the undo is bound to the it’s own ctx and runs exactly once', (
   });
 
   describe('I-R: two concurrent its keep their own undos', () => {
-    // A hangs under its mutant and finishes first; B started later and runs
-    // longer. An undo bound to "the current test" would land on B's end.
+    // The order is fixed by promises, not by the clock. A applies its mutant,
+    // hangs under it and ends; its undo can only come from A's own ctx. B waits
+    // for A's end (`aFinished`, resolved after A's own check) and then compares
+    // A's undos while B's mutant is still applied. Under concurrency B's
+    // runTest has started before A's body runs (vitest awaits the hooks first),
+    // so an undo bound to "the current test" would land on B: A's check and B's
+    // comparison go red. vitest puts every body and hook through maxConcurrency;
+    // with 1 slot (CI) A's body ends before B's begins and A's hooks queue behind
+    // B, so B must not wait for A there (it would hold the only slot): B waits
+    // only when A's body was still running as B's body began.
     const boxes = { a: freshBox(), b: freshBox() };
+    let aBodyDone = false;
+    let finishA!: () => void;
+    const aFinished = new Promise<void>((resolve) => {
+      finishA = resolve;
+    });
+    /** Runs the mouth on `box` with a killedBy that hangs under the mutant; resolves once it hangs. */
+    const hangUnderMutant = (ctx: TestContext, box: Box): Promise<void> =>
+      new Promise<void>((hung) => {
+        void expectKilledByAssertion(ctx, {
+          mutant: boxMutant(box),
+          killedBy: () => {
+            if (box.value !== 2) return undefined;
+            hung();
+            return new Promise<never>(() => {});
+          },
+        }).catch(() => undefined);
+      });
+
     it.concurrent('I-R: concurrent A is undone by the end of A', async (ctx) => {
       ctx.onTestFinished(() => {
-        ctx.expect(boxes.a).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
+        try {
+          ctx.expect(boxes.a).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
+        } finally {
+          finishA();
+        }
       });
-      void expectKilledByAssertion(ctx, {
-        mutant: boxMutant(boxes.a),
-        killedBy: () => hang(boxes.a),
-      }).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await hangUnderMutant(ctx, boxes.a);
       ctx.expect(boxes.a.value).toBe(2);
+      aBodyDone = true;
     });
     it.concurrent('I-R: concurrent B is undone by the end of B', async (ctx) => {
       ctx.onTestFinished(() => {
         ctx.expect(boxes.b).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
       });
-      await tick();
-      void expectKilledByAssertion(ctx, {
-        mutant: boxMutant(boxes.b),
-        killedBy: () => hang(boxes.b),
-      }).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 120));
-      ctx.expect({ a: boxes.a.undone, b: boxes.b.value }).toEqual({ a: ['flag', 'value'], b: 2 });
+      const overlapping = !aBodyDone;
+      await hangUnderMutant(ctx, boxes.b);
+      if (overlapping) await aFinished;
+      const seen = overlapping ? boxes.a.undone : 'serial';
+      const want = overlapping ? ['flag', 'value'] : 'serial';
+      ctx.expect({ a: seen, b: boxes.b.value }).toEqual({ a: want, b: 2 });
     });
   });
 });
