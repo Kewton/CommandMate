@@ -484,9 +484,12 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
 
 /** A box with two changes, each undo deferred before its change; records undo order. */
 type Box = { value: number; flag: string; undone: string[] };
-function boxMutant(box: Box, opts: { undoThrows?: boolean; secondThrows?: boolean } = {}): Mutant {
+function boxMutant(
+  box: Box,
+  opts: { undoThrows?: boolean; secondThrows?: boolean; name?: string } = {},
+): Mutant {
   return {
-    name: 'box value 2',
+    name: opts.name ?? 'box value 2',
     apply: (defer) => {
       defer(() => {
         box.value = 1;
@@ -633,32 +636,34 @@ describe('I-R: the undo is bound to the it’s own ctx and runs exactly once', (
 
   describe('I-R: two concurrent its keep their own undos', () => {
     // The order is fixed by promises, not by the clock. A applies its mutant,
-    // hangs under it and ends; its undo can only come from A's own ctx. B waits
-    // for A's end (`aFinished`, resolved after A's own check) and then compares
-    // A's undos while B's mutant is still applied. Under concurrency B's
-    // runTest has started before A's body runs (vitest awaits the hooks first),
-    // so an undo bound to "the current test" would land on B: A's check and B's
-    // comparison go red. vitest puts every body and hook through maxConcurrency;
-    // with 1 slot (CI) A's body ends before B's begins and A's hooks queue behind
-    // B, so B must not wait for A there (it would hold the only slot): B waits
-    // only when A's body was still running as B's body began.
+    // hangs under it and ends; its undo can only come from A's own ctx. Under
+    // concurrency B's runTest has started before A's body runs (vitest awaits
+    // the hooks first), so an undo bound to "the current test" would land on B.
+    // B applies only after A's end (`aFinished`, resolved after A's own check):
+    // two mutants at once are refused (`another mutant is applied`).
+    // vitest puts every body and hook through maxConcurrency; with 1 slot (CI)
+    // A's body ends before B's begins and A's hooks queue behind B, so B must not
+    // wait for A there (it would hold the only slot). There A's mutant is still
+    // applied while B runs, and B's mouth must refuse to apply.
     const boxes = { a: freshBox(), b: freshBox() };
     let aBodyDone = false;
     let finishA!: () => void;
     const aFinished = new Promise<void>((resolve) => {
       finishA = resolve;
     });
-    /** Runs the mouth on `box` with a killedBy that hangs under the mutant; resolves once it hangs. */
-    const hangUnderMutant = (ctx: TestContext, box: Box): Promise<void> =>
-      new Promise<void>((hung) => {
+    /** Runs the mouth with a killedBy that hangs under the mutant; resolves once it hangs or fails. */
+    const hangUnderMutant = (ctx: TestContext, box: Box, name: string): Promise<string> =>
+      new Promise<string>((settled) => {
         void expectKilledByAssertion(ctx, {
-          mutant: boxMutant(box),
+          mutant: boxMutant(box, { name }),
           killedBy: () => {
             if (box.value !== 2) return undefined;
-            hung();
+            settled('hung');
             return new Promise<never>(() => {});
           },
-        }).catch(() => undefined);
+        }).catch((e: unknown) =>
+          settled(e instanceof Error ? `${e.name} ${e.message}` : String(e)),
+        );
       });
 
     it.concurrent('I-R: concurrent A is undone by the end of A', async (ctx) => {
@@ -669,20 +674,118 @@ describe('I-R: the undo is bound to the it’s own ctx and runs exactly once', (
           finishA();
         }
       });
-      await hangUnderMutant(ctx, boxes.a);
+      ctx.expect(await hangUnderMutant(ctx, boxes.a, 'mutant A')).toBe('hung');
       ctx.expect(boxes.a.value).toBe(2);
       aBodyDone = true;
     });
     it.concurrent('I-R: concurrent B is undone by the end of B', async (ctx) => {
-      ctx.onTestFinished(() => {
-        ctx.expect(boxes.b).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
-      });
       const overlapping = !aBodyDone;
-      await hangUnderMutant(ctx, boxes.b);
+      ctx.onTestFinished(() => {
+        const undone = overlapping ? ['flag', 'value'] : [];
+        ctx.expect(boxes.b).toEqual({ value: 1, flag: 'off', undone });
+      });
       if (overlapping) await aFinished;
-      const seen = overlapping ? boxes.a.undone : 'serial';
-      const want = overlapping ? ['flag', 'value'] : 'serial';
-      ctx.expect({ a: seen, b: boxes.b.value }).toEqual({ a: want, b: 2 });
+      const outcome = await hangUnderMutant(ctx, boxes.b, 'mutant B');
+      if (overlapping) {
+        ctx.expect({ outcome, a: boxes.a.undone, b: boxes.b.value }).toEqual({
+          outcome: 'hung',
+          a: ['flag', 'value'],
+          b: 2,
+        });
+      } else {
+        ctx.expect(outcome).toContain('AssertionError');
+        ctx.expect(outcome).toContain('another mutant is applied');
+        ctx.expect(outcome).toContain('mutant A');
+        ctx.expect(boxes.b).toEqual(freshBox());
+      }
+    });
+  });
+});
+
+describe('I-R: one mutant at a time', () => {
+  it('I-R: while another mutant is applied, a second mouth applies nothing and fails', async (ctx) => {
+    const one = freshBox();
+    const two = freshBox();
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let hung!: () => void;
+    const oneHangs = new Promise<void>((resolve) => {
+      hung = resolve;
+    });
+    const first = expectKilledByAssertion(ctx, {
+      mutant: boxMutant(one, { name: 'mutant one' }),
+      killedBy: async () => {
+        if (one.value === 2) {
+          hung();
+          await released;
+        }
+        expect(one.value).toBe(1);
+      },
+    });
+    await oneHangs;
+    const message = await lipFailure(
+      ctx,
+      { mutant: boxMutant(two, { name: 'mutant two' }), killedBy: () => expect(two.value).toBe(1) },
+      'another mutant is applied',
+      'mutant two',
+      'mutant one',
+    );
+    expect(message).not.toContain('survived');
+    expect(two).toEqual(freshBox());
+    release();
+    await first;
+    expect(one).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
+    // With the first undone, the next mouth applies as usual.
+    await expectKilledByAssertion(ctx, {
+      mutant: boxMutant(two, { name: 'mutant two' }),
+      killedBy: () => expect(two.value).toBe(1),
+    });
+    expect(two).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
+  });
+
+  it('I-R: after an apply that threw, the next mouth applies as usual', async (ctx) => {
+    const box = freshBox();
+    await lipFailure(
+      ctx,
+      { mutant: boxMutant(box, { secondThrows: true }), killedBy: () => expect(box.value).toBe(1) },
+      'apply-failed',
+    );
+    const next = freshBox();
+    await expectKilledByAssertion(ctx, {
+      mutant: boxMutant(next, { name: 'next' }),
+      killedBy: () => expect(next.value).toBe(1),
+    });
+    expect(next.undone).toEqual(['flag', 'value']);
+  });
+
+  describe('I-R: after the timeout path the next mouth applies as usual', () => {
+    const stuck = freshBox();
+    it('I-R: a mouth left hanging under its mutant when the it ends', async (ctx) => {
+      let hung!: () => void;
+      const hangs = new Promise<void>((resolve) => {
+        hung = resolve;
+      });
+      void expectKilledByAssertion(ctx, {
+        mutant: boxMutant(stuck, { name: 'stuck' }),
+        killedBy: () => {
+          if (stuck.value !== 2) return undefined;
+          hung();
+          return new Promise<never>(() => {});
+        },
+      }).catch(() => undefined);
+      await hangs;
+      expect(stuck.value).toBe(2);
+    });
+    it('I-R: the next it applies as usual once the hanging mouth was undone', async (ctx) => {
+      expect(stuck).toEqual({ value: 1, flag: 'off', undone: ['flag', 'value'] });
+      const next = freshBox();
+      await expectKilledByAssertion(ctx, {
+        mutant: boxMutant(next, { name: 'next' }),
+        killedBy: () => expect(next.value).toBe(1),
+      });
+      expect(next.undone).toEqual(['flag', 'value']);
     });
   });
 });
