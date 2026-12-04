@@ -77,4 +77,5 @@
 - tmux への `send`・`ask`・`respond`・relay・`/orchestrate`、日次サマリー・agent-health の対象、`agy` の直接の起動（`--version` も）はしない
 - Interactions を改善に使わせない設定は使い始める前に（人の手順）。守る条件・試験（偽の agy）は [antigravity.md](../antigravity.md) の冒頭
 - 製品の柵（#4437・#4698）が tmux の道を断る。headless の ask だけが例外
+- 頼む仕事は高リスクの設計の独立したレビューと、見分けるべき誤った実装の一覧の下書きだけ（読むだけ・1 版に 1 回）。[antigravity.md](../antigravity.md) の「頼む仕事」
 
