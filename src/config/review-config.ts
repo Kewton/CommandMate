@@ -89,6 +89,32 @@ export const SUMMARY_GENERATION_TIMEOUT_MS = 60_000;
 export const SUMMARY_ALLOWED_TOOLS = ['claude', 'codex', 'copilot', 'antigravity', 'opencode', 'opencode-v2'] as const;
 export type SummaryAllowedTool = typeof SUMMARY_ALLOWED_TOOLS[number];
 
+/** The locale keys the Report tab's Model box picks between. */
+export type SummaryModelPlaceholderKey =
+  | 'report.modelPlaceholder'
+  | 'report.modelPlaceholderOpencode';
+
+/**
+ * The Model placeholder of the Report tab, one row per allowed tool.
+ *
+ * Issue #4712: the component used to choose this with
+ * `selectedTool === 'opencode'`, so `opencode-v2` — which takes `--model`
+ * (`TOOLS_WITH_MODEL_SUPPORT`) — showed the bare model-name hint. A
+ * `Record<SummaryAllowedTool, …>` makes every tool write its row (no "absent
+ * means default"): a tool added to {@link SUMMARY_ALLOWED_TOOLS} without a row
+ * stops the build, and the component never compares a tool id literal (#4703).
+ */
+export const SUMMARY_MODEL_PLACEHOLDER_KEYS: Readonly<
+  Record<SummaryAllowedTool, SummaryModelPlaceholderKey>
+> = {
+  claude: 'report.modelPlaceholder',
+  codex: 'report.modelPlaceholder',
+  copilot: 'report.modelPlaceholder',
+  antigravity: 'report.modelPlaceholder',
+  opencode: 'report.modelPlaceholderOpencode',
+  'opencode-v2': 'report.modelPlaceholderOpencode',
+};
+
 /**
  * Maximum character length for user instruction in summary generation.
  * Issue #612: Report UI improvements
