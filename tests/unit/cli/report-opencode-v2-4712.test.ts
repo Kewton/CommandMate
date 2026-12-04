@@ -12,6 +12,14 @@
  * past the exit and send a request, and the test could not tell whether a
  * rejected tool sent anything.
  *
+ * Invariants (PM 12-04, test discrimination): every observation is compared
+ * whole — `fetch`, `process.exit`, `console.error` and `console.log` as their
+ * entire `mock.calls`, the request body as the whole parsed JSON. The one
+ * reduction is named where it happens: each request is mapped to its pathname,
+ * method and parsed body (headers and origin are transport details). The
+ * positive (`opencode-v2`) and the look-alike negative (`opencode-v3`) go
+ * through the same `report generate` entry point.
+ *
  * @vitest-environment node
  */
 
@@ -73,6 +81,8 @@ describe('report generate --tool opencode-v2 (Issue #4712)', () => {
     // further element (a warning, a refusal, the catch's own line) fails here.
     expect(mockConsoleError.mock.calls).toEqual([]);
     expect(mockExit.mock.calls).toEqual([]);
+    // The whole stdout list: the saved report body, once.
+    expect(mockConsoleLog.mock.calls).toEqual([['hello-4712 report body']]);
 
     // The whole array of requests, reduced to the observable parts: the
     // pathname and the parsed body. `headers` (the auth header) and the origin
@@ -100,7 +110,7 @@ describe('report generate --tool opencode-v2 (Issue #4712)', () => {
         ['generate', '--date', '2026-08-25', '--tool', 'opencode-v3'],
         { from: 'user' },
       ),
-    ).rejects.toBeInstanceOf(ExitHalt);
+    ).rejects.toThrow(new ExitHalt(ExitCode.UNEXPECTED_ERROR));
 
     expect(mockExit.mock.calls).toEqual([[ExitCode.CONFIG_ERROR], [ExitCode.UNEXPECTED_ERROR]]);
     // The first line is the refusal, in full; the second is the catch reporting
@@ -111,7 +121,8 @@ describe('report generate --tool opencode-v2 (Issue #4712)', () => {
       ],
       ['Error: process.exit(2)'],
     ]);
-    // A refused tool must not reach the API.
+    // A refused tool must not reach the API, and prints nothing to stdout.
     expect((global.fetch as ReturnType<typeof vi.fn>).mock.calls).toEqual([]);
+    expect(mockConsoleLog.mock.calls).toEqual([]);
   });
 });

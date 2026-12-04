@@ -132,7 +132,9 @@ describe('exportOpencodeSessionSummary', () => {
 
     const [file, args] = execFileMock.mock.calls[0] as [string, string[]];
     // Issue #4712: the resolved 1.x path, not the bare `opencode` name (which
-    // could be V2). D3 permits this one expectation change.
+    // could be V2). D3 permits this one expectation change. The `calls[0]`
+    // index is this existing test's own shape and is left as it was; the
+    // whole-call comparison for #4712 is A7 in the resolver suite.
     expect(file).toBe('/fake/bin/opencode');
     expect(args).toEqual(['export', '--sanitize', SESSION]);
   });
