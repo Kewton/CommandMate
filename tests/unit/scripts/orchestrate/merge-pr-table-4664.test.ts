@@ -15,6 +15,11 @@
  *   - merge-train hands precheck `table: false`: the train never judges the table (M16; the precheck
  *     side is in precheck-table-4664.test.ts).
  *
+ * table-change: r4 §3.3 (Q1, Q2) — `tableStale`, M10 (R2 runs the precheck again) and M12 (R6 names a
+ * changed hash) are gone: precheck writes `,tin:<fingerprint>` and merge-pr / publish-pr compare it at
+ * each operation (pr-common.mjs assertTableInput; table-checkpoints-4664.test.ts goes through main). The
+ * rows kept here carry the fingerprint in their record (`tinToken`) where a sidecar is present.
+ *
  * No new `precheckFor` call is added (precheck-record-select-4617.test.ts keeps R1〜R6). `git` and
  * `gh` are the fake of ./pr-fake.ts; the run record, the worktree and HOME are under os.tmpdir().
  *
@@ -28,7 +33,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergeMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as publishMain } from '../../../../scripts/orchestrate/publish-pr.mjs';
-import { missingRecords, tableStale } from '../../../../scripts/orchestrate/pr-common.mjs';
+import { missingRecords } from '../../../../scripts/orchestrate/pr-common.mjs';
+import { readTableInput } from '../../../../scripts/orchestrate/table-read.mjs';
 import { sidecarHash } from '../../../../scripts/orchestrate/table-contract.mjs';
 import { HEAD_A, type Check, fakeGit, openPr } from './pr-fake';
 
@@ -93,74 +99,29 @@ function recordWork(token = '') {
   });
 }
 
+/**
+ * `,tin:<fingerprint>` of the table's input now, as precheck writes it (table-change: r4 Q2 — a record
+ * without it is let through only where the table's stage cannot act: no marker and no sidecar). Read
+ * through pr-fake's git at HEAD_A, the way merge-pr / publish-pr read it.
+ */
+function tinToken(): string {
+  const run = fakeGit().run as Parameters<typeof readTableInput>[0]['run'];
+  const input = readTableInput({ run, worktree, pin: { head: HEAD_A, baseOid: HEAD_A, baseRef: 'origin/develop' }, issue: ISSUE, item: null });
+  if (input.state !== 'read') throw new Error(`the table input does not read: ${input.why}`);
+  return `,tin:${input.tin}`;
+}
+
 const records = () => readRecords(runDir, String(ISSUE)).records;
-const precheckRecord = () => records().find((r: { stage: string }) => r.stage === 'precheck');
 const missing = () =>
   missingRecords(records(), ISSUE, { head: HEAD_A, workHead: HEAD_A }, null, { runDir, worktree, home, warn: () => {} });
 
-describe('tableStale (pr-common.mjs): the recorded hash against the sidecar now, fs only', () => {
-  it('no token, no sidecar: not stale (today)', () => {
-    recordWork();
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(false);
-  });
-
-  it('the token equals the sidecar now: not stale', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
-    writeSidecar(DECLARED);
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(false);
-  });
-
-  it('the sidecar differs only in key: not stale (the hash leaves key out)', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
-    writeSidecar({ ...DECLARED, key: '3477-x-r3' });
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(false);
-  });
-
-  it('no token, a sidecar now: stale', () => {
-    recordWork();
-    writeSidecar(DECLARED);
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
-  });
-
-  it('a token, no sidecar now: stale', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
-  });
-
-  it('a token, another sidecar now: stale', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
-    writeSidecar(WAIVED);
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
-  });
-
-  it('a sidecar that is not JSON: stale (fail-closed), no exception', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
-    writeSidecar('{ "version": ');
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
-  });
-
-  it('another issue\'s sidecar is not this one\'s', () => {
-    recordWork();
-    const other = path.join(worktree, '.commandmate', 'tasks', 'table-9999.json');
-    fs.mkdirSync(path.dirname(other), { recursive: true });
-    fs.writeFileSync(other, JSON.stringify({ ...DECLARED, issue: 9999 }));
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(false);
-  });
-});
+// table-change: r4 §3.3 — r3's tableStale (the sidecar's hash against the record, fs only) is gone with
+// the describe that held it: R2・R6 compare the fingerprint (tin) at each operation (assertTableInput;
+// table-checkpoints-4664.test.ts holds it through main).
 
 describe('R6 missingRecords (publish-pr, merge-pr, the train): M12 / M13', () => {
-  it('M12: the hash differs — a missing precheck naming both hashes', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
-    writeSidecar(WAIVED);
-    expect(missing()).toEqual([`precheck: the table contract changed since ${sidecarHash(DECLARED)} (now ${sidecarHash(WAIVED)}); precheck again (6-1-1)`]);
-  });
-
-  it('M12: a sidecar now and no token in the record — missing, the old one named as none', () => {
-    recordWork();
-    writeSidecar(DECLARED);
-    expect(missing()).toEqual([`precheck: the table contract changed since none (now ${sidecarHash(DECLARED)}); precheck again (6-1-1)`]);
-  });
-
+  // table-change: r4 §3.3 — r3's M12 (the hash differs → a missing precheck) is gone: missingRecords judges no table
+  // now; a fingerprint that differs stops the operation (`table: …`, assertTableInput).
   it('M13: no sidecar and no token — nothing missing (today)', () => {
     recordWork();
     expect(missing()).toEqual([]);
@@ -202,20 +163,8 @@ function runMerge(fake: ReturnType<typeof fakeGit>) {
 }
 
 describe('R2 merge-pr: the precheck runs again when the table contract changed (M10 / M11)', () => {
-  it('M10: an ok record without a token, a sidecar now — the precheck is run', () => {
-    recordWork();
-    writeSidecar(DECLARED);
-    const r = runMerge(fakeGit({ prs: [openPr()], checks: [GREEN] }));
-    expect(r.prechecks).toHaveLength(1);
-    expect(r.code, r.err).toBe(0);
-  });
-
-  it('M10: a token of another sidecar — the precheck is run', () => {
-    recordWork(`,table:${sidecarHash(WAIVED)}`);
-    writeSidecar(DECLARED);
-    expect(runMerge(fakeGit({ prs: [openPr()], checks: [GREEN] })).prechecks).toHaveLength(1);
-  });
-
+  // table-change: r4 §3.3 (Q1) — r3's M10 (R2 runs the precheck again for the table) is gone: R2 runs no precheck
+  // for a table reason; a fingerprint that differs stops (table-checkpoints-4664.test.ts).
   it('M11: no sidecar and no token — no precheck (today)', () => {
     recordWork();
     const r = runMerge(fakeGit({ prs: [openPr()], checks: [GREEN] }));
@@ -224,8 +173,9 @@ describe('R2 merge-pr: the precheck runs again when the table contract changed (
   });
 
   it('M11: the token equals the sidecar now — no precheck', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
     writeSidecar(DECLARED);
+    // table-change: r4 Q2 — the record carries the fingerprint precheck writes (`,tin:`); the expectation is r3's.
+    recordWork(`,table:${sidecarHash(DECLARED)}${tinToken()}`);
     const r = runMerge(fakeGit({ prs: [openPr()], checks: [GREEN] }));
     expect(r.prechecks).toHaveLength(0);
     expect(r.code, r.err).toBe(0);
@@ -256,8 +206,9 @@ const lastLine = (text: string) => text.trimEnd().split('\n').at(-1);
 
 describe('publish-pr: the waiver\'s reason in the PR body (M14 / M15)', () => {
   it('M14: a sidecar with risk.none — the default body ends with the reason', () => {
-    recordWork(`,table:${sidecarHash(WAIVED)}`);
     writeSidecar(WAIVED);
+    // table-change: r4 Q2 — the record carries the fingerprint precheck writes (`,tin:`); the expectation is r3's.
+    recordWork(`,table:${sidecarHash(WAIVED)}${tinToken()}`);
     const r = runPublish();
     expect(r.code, r.err).toBe(0);
     expect(r.bodies).toHaveLength(1);
@@ -266,8 +217,9 @@ describe('publish-pr: the waiver\'s reason in the PR body (M14 / M15)', () => {
   });
 
   it('M14: with --body-file — a copy ends with the reason, the given file is left as it was', () => {
-    recordWork(`,table:${sidecarHash(WAIVED)}`);
     writeSidecar(WAIVED);
+    // table-change: r4 Q2 — the record carries the fingerprint precheck writes (`,tin:`); the expectation is r3's.
+    recordWork(`,table:${sidecarHash(WAIVED)}${tinToken()}`);
     const given = path.join(tmp, 'body.md');
     fs.writeFileSync(given, '## 概要\n本文\n');
     const r = runPublish(['--body-file', given]);
@@ -286,8 +238,9 @@ describe('publish-pr: the waiver\'s reason in the PR body (M14 / M15)', () => {
   });
 
   it('M15: a sidecar with risk areas (no waiver) — the body of today', () => {
-    recordWork(`,table:${sidecarHash(DECLARED)}`);
     writeSidecar(DECLARED);
+    // table-change: r4 Q2 — the record carries the fingerprint precheck writes (`,tin:`); the expectation is r3's.
+    recordWork(`,table:${sidecarHash(DECLARED)}${tinToken()}`);
     const r = runPublish();
     expect(r.code, r.err).toBe(0);
     expect(r.bodies).toEqual([`body line\n\nRefs #${ISSUE}\n`]);
@@ -298,7 +251,9 @@ describe('publish-pr: the waiver\'s reason in the PR body (M14 / M15)', () => {
     writeSidecar(WAIVED);
     const r = runPublish();
     expect(r.code).toBe(1);
-    expect(r.err).toContain('precheck: the table contract changed since none');
+    // table-change: r4 Q2 (a) — a record without tin on a branch with a sidecar stops at the compare (`table: …`), not as R6's missing precheck.
+    expect(r.err).toContain('table: ');
+    expect(r.err).toContain('precheck again on origin/develop');
     expect(r.bodies).toEqual([]);
   });
 });
@@ -344,25 +299,13 @@ describe('r3 (human decision 12-02 (b)): the waiver and the hash read through th
   });
 
   it('negative: a waiver that reads — pushed and published, the reason the body\'s last line (M14 as before)', () => {
-    recordWork(`,table:${sidecarHash(WAIVED)}`);
     writeSidecar(WAIVED);
+    // table-change: r4 Q2 — the record carries the fingerprint precheck writes (`,tin:`); the expectation is r3's.
+    recordWork(`,table:${sidecarHash(WAIVED)}${tinToken()}`);
     const r = runPublish();
     expect(r.code, r.err).toBe(0);
     expect(r.fake.gitCalls('push')).toHaveLength(1);
     expect(lastLine(r.bodies[0])).toBe(`表の契約の免除（#4664）: ${WAIVER_REASON}`);
   });
 
-  it('P3-3: a record taken with a malformed sidecar (table:malformed) is not stale against the same malformed sidecar, and is against one that reads', () => {
-    recordWork(',table:malformed');
-    writeSidecar('null');
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(false);
-    writeSidecar(DECLARED);
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
-  });
-
-  it('P3-3: a malformed sidecar is not the hash of an empty one — {} and null are not equal to no sidecar, nor to a sidecar of four nulls', () => {
-    recordWork(`,table:${sidecarHash({})}`);
-    writeSidecar('{}');
-    expect(tableStale(precheckRecord(), worktree, ISSUE)).toBe(true);
-  });
 });

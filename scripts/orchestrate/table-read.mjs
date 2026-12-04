@@ -12,16 +12,22 @@
  *               parse. The sidecar has a fourth answer, `malformed`: JSON of another shape.
  *
  * No reader throws. git comes in through `run` (a test puts its faults in); the sidecar's file
- * system through `deps.fs`. `judgeTableAt` (re-exported by precheck.mjs; called by pr-common.mjs
- * tableRecheck for merge-pr R2 and publish-pr R6) reads the inputs and hands the values to
- * table-contract.mjs: `judgeTable(…, { through: 'contract' })` for the verdict (steps 1〜6), and
- * `tableNotes` for the table check (step 7), which is a note and never the verdict.
+ * system through `deps.fs`. Every git read names the OIDs of a pin (`{ head, baseOid, baseRef }`,
+ * resolved once by the command: pr-common.mjs resolvePin), never the symbolic HEAD (r4.2 §1).
+ * `readTableInput` reads the table's input once and decides its three values (read with the
+ * fingerprint `tin`, malformed, unreadable); `judgeTableAt` (re-exported by precheck.mjs, R1 only)
+ * judges those values — `judgeTable(…, { through: 'contract' })` for the verdict (steps 1〜6),
+ * `tableNotes` for the table check (step 7), a note and never the verdict. merge-pr (R2) and
+ * publish-pr (R6) judge nothing: pr-common.mjs assertTableInput compares the fingerprint at each
+ * operation with the one the precheck recorded (r4 §3).
  * tests/unit/guards/table-read-only-4664.test.ts holds the judging functions to reading through here.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TABLE_GATE_MARKER, areasOf, importClosure, judgeTable, sidecarHash, sidecarPath, sidecarShapeProblem, tableNotes, valueSpecifiers } from './table-contract.mjs';
+import { SIDECAR_SHAPE, checkShape, withNulls } from './table-shape.mjs';
 
 /** @template T @typedef {{ state: 'absent' } | { state: 'read', value: T } | { state: 'unreadable', why: string }} Read */
 
@@ -29,10 +35,6 @@ import { TABLE_GATE_MARKER, areasOf, importClosure, judgeTable, sidecarHash, sid
 const CHANGE_STATUSES = new Set(['A', 'C', 'M', 'T', 'D']);
 /** The blob modes the marker may have; a link (120000), a tree and a gitlink are not a marker that reads. */
 const MARKER_MODES = new Set(['100644', '100755']);
-/** The keys contract.mjs writes into a sidecar (r3.1 P2-4); risk, table and item may be left out. */
-const SIDECAR_KEYS = new Set(['version', 'issue', 'key', 'item', 'scopeAreas', 'risk', 'table']);
-const TABLE_KEYS = new Set(['test', 'oracle', 'writers']);
-const WRITERS_KEYS = new Set(['grep', 'under']);
 
 /** Where the import graph is read (precheck.mjs estimateRelatedTests and valueImportsOf too). */
 export const GRAPH_ROOTS = ['src', 'scripts', 'tests'];
@@ -135,24 +137,25 @@ export function readMarkerAt(run, worktree, rev) {
 
 /**
  * The branch's own commits, oldest first: `git rev-list --reverse --first-parent --no-merges
- * base..HEAD`. None is read `[]` (no-own-commit is the judge's), never absent.
+ * <base>..<head>`, both OIDs of the pin (r4.2 §1: never the symbolic HEAD). None is read `[]`
+ * (no-own-commit is the judge's), never absent.
  *
  * @returns {Read<string[]>}
  */
-export function readOwnCommits(run, worktree, base) {
-  return readGitLines(run, worktree, ['rev-list', '--reverse', '--first-parent', '--no-merges', `${base}..HEAD`]);
+export function readOwnCommits(run, worktree, base, head) {
+  return readGitLines(run, worktree, ['rev-list', '--reverse', '--first-parent', '--no-merges', `${base}..${head}`]);
 }
 
 /**
  * The branch's changes: `git -c core.quotePath=false diff -z --name-status --no-renames
- * base...HEAD`. read: the NUL pairs `<status>\0<path>`, status one of A C M T D, the path as git wrote
+ * <base>...<head>` on the pin's OIDs (r4.2 §1). read: the NUL pairs `<status>\0<path>`, status one of A C M T D, the path as git wrote
  * it (no quoting with -z); nothing changed is read `[]`. unreadable: an exit that is not 0, a list
  * that does not pair, another status (U X B R…), an empty path.
  *
  * @returns {Read<Array<{ path: string, status: string }>>}
  */
-export function readBranchChanges(run, worktree, base) {
-  const out = readGit(run, worktree, ['-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', `${base}...HEAD`]);
+export function readBranchChanges(run, worktree, base, head) {
+  const out = readGit(run, worktree, ['-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', `${base}...${head}`]);
   if (out.state !== 'read') return out;
   if (out.value === '') return { state: 'read', value: [] };
   if (!out.value.endsWith('\0')) return unreadable('git diff -z: the list does not end with NUL');
@@ -178,29 +181,15 @@ function readStat(fsx, full) {
   }
 }
 
-/** What is wrong with the shape of a sidecar read as JSON (r3.1 P2-4, P3-6), or null. */
-function sidecarFormProblem(value, issue) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return 'the sidecar is not a mapping';
-  const extra = Object.keys(value).filter((key) => !SIDECAR_KEYS.has(key));
-  if (extra.length > 0) return `keys contract.mjs never writes: ${extra.join(', ')}`;
-  if (value.version !== 1) return `version is ${JSON.stringify(value.version)}, not 1`;
+/**
+ * What is wrong with a sidecar read as JSON (r4 §2.3), or null: the one declaration
+ * (table-shape.mjs SIDECAR_SHAPE, which the writer is held to as well), this Issue's number, and the
+ * meaning the judge needs before it runs a path or a pattern (table-contract.mjs sidecarShapeProblem).
+ */
+function sidecarProblem(value, issue) {
+  const shape = checkShape(SIDECAR_SHAPE, value);
+  if (shape !== null) return shape;
   if (value.issue !== Number(issue)) return `issue is ${JSON.stringify(value.issue)}, not ${issue}`;
-  if (!Array.isArray(value.scopeAreas)) return 'scopeAreas is not a list';
-  const badArea = value.scopeAreas.find(
-    (entry) => entry === null || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).sort().join(',') !== 'area,pattern' ||
-      typeof entry.area !== 'string' || typeof entry.pattern !== 'string'
-  );
-  if (badArea !== undefined) return `scopeAreas has an entry that is not { area, pattern }: ${JSON.stringify(badArea)}`;
-  const table = value.table;
-  if (table !== null && table !== undefined && typeof table === 'object' && !Array.isArray(table)) {
-    const extraTable = Object.keys(table).filter((key) => !TABLE_KEYS.has(key));
-    if (extraTable.length > 0) return `table has keys contract.mjs never writes: ${extraTable.join(', ')}`;
-    const writers = table.writers;
-    if (writers !== null && writers !== undefined && typeof writers === 'object' && !Array.isArray(writers)) {
-      const extraWriters = Object.keys(writers).filter((key) => !WRITERS_KEYS.has(key));
-      if (extraWriters.length > 0) return `table.writers has keys contract.mjs never writes: ${extraWriters.join(', ')}`;
-    }
-  }
   return sidecarShapeProblem(value);
 }
 
@@ -208,10 +197,12 @@ function sidecarFormProblem(value, issue) {
  * `<worktree>/.commandmate/tasks/table-<issue>.json` (§1, r3.1 P2-4, P3-2, P3):
  *
  *   absent      lstat says ENOENT on `.commandmate`, `tasks` or the file;
- *   read        a regular file (opened with O_NOFOLLOW and fstat) that is JSON of the shape
- *               contract.mjs writes;
- *   malformed   JSON of another shape: `null`, a list, `{}`, version ≠ 1, another issue, a key
- *               contract.mjs never writes (in table and table.writers too), the shape judgeTable refuses;
+ *   read        a regular file (opened with O_NOFOLLOW and fstat) that is JSON of the declared shape
+ *               (table-shape.mjs SIDECAR_SHAPE); `item`, `risk`, `table` and `table.writers` left out
+ *               are handed back as null (r4.2 §3);
+ *   malformed   JSON of another shape: `null`, a list, `{}`, a required key missing or null, a value of
+ *               another type, a key the declaration does not name (at any depth), another issue, the
+ *               meaning judgeTable refuses;
  *   unreadable  any other lstat error, a component or the file that is a link (dangling or not) or not
  *               a directory / not a regular file, an open or a read that fails, text that is not JSON.
  *
@@ -253,9 +244,9 @@ export function readSidecarFile(worktree, issue, deps = {}) {
   } catch (error) {
     return unreadable(`${file} is not JSON: ${why(error)}`);
   }
-  const problem = sidecarFormProblem(value, issue);
+  const problem = sidecarProblem(value, issue);
   if (problem !== null) return { state: 'malformed', why: `${file}: ${problem}` };
-  return { state: 'read', value };
+  return { state: 'read', value: withNulls(SIDECAR_SHAPE, value) };
 }
 
 /** A file of the working tree (HEAD: precheck refuses a dirty tree) as text: absent only by lstat's ENOENT. */
@@ -325,8 +316,8 @@ function readBlobs(run, worktree, rev, files) {
 }
 
 /** The first-parent merges after `first` whose closure differs from both parents, with their bodies. */
-function readEditedMerges(run, worktree, first, closure) {
-  const merges = readGitLines(run, worktree, ['rev-list', '--first-parent', '--merges', `${first}..HEAD`]);
+function readEditedMerges(run, worktree, first, head, closure) {
+  const merges = readGitLines(run, worktree, ['rev-list', '--first-parent', '--merges', `${first}..${head}`]);
   if (merges.state !== 'read') return merges;
   const edited = [];
   for (const merge of merges.value) {
@@ -357,10 +348,10 @@ function readWriters(run, worktree, writers) {
 
 /**
  * The facts of the table check (step 7; table-contract.mjs TableFacts), each a Read: the test and
- * the oracle at HEAD, the first commit's files, the closure, the commits and merges that changed it
+ * the oracle in the working tree (precheck refuses a dirty one), the history up to the pin's head, the first commit's files, the closure, the commits and merges that changed it
  * with their bodies, the writers. A fact that cannot be read is unreadable: its note is `unknown`.
  */
-function readTableFacts(run, worktree, table, first) {
+function readTableFacts(run, worktree, table, first, head) {
   const test = readTreeText(worktree, table.test);
   const oracle = readTreeText(worktree, table.oracle);
   const firstFiles = readGitEntries(run, worktree, ['diff-tree', '-z', '--no-commit-id', '--name-only', '-r', first]);
@@ -368,9 +359,9 @@ function readTableFacts(run, worktree, table, first) {
   let changers = closure;
   let merges = closure;
   if (closure.state === 'read') {
-    const shas = readGitLines(run, worktree, ['log', '--first-parent', '--no-merges', '--format=%H', `${first}..HEAD`, '--', ...closure.value]);
+    const shas = readGitLines(run, worktree, ['log', '--first-parent', '--no-merges', '--format=%H', `${first}..${head}`, '--', ...closure.value]);
     changers = shas.state === 'read' ? readBodies(run, worktree, shas.value) : shas;
-    merges = readEditedMerges(run, worktree, first, closure.value);
+    merges = readEditedMerges(run, worktree, first, head, closure.value);
   }
   const writers = table.writers ? readWriters(run, worktree, table.writers) : null;
   return { table, first, test, oracle, firstFiles, closure, changers, merges, writers };
@@ -392,70 +383,153 @@ function judgeSafely(input) {
   }
 }
 
+/** `value` as one text whatever the order of its keys (the fingerprint's input). */
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+/** Whether `pin` names two commit OIDs and the ref the base was resolved from. */
+const isPin = (pin) =>
+  pin !== null && typeof pin === 'object' && /^[0-9a-f]{40,64}$/.test(String(pin.head)) && /^[0-9a-f]{40,64}$/.test(String(pin.baseOid)) &&
+  typeof pin.baseRef === 'string' && pin.baseRef !== '';
+
 /**
- * The table contract judged on `worktree` (#4664 PR-2b r3, design §2). It never throws.
+ * The table's input on the pin (#4664 PR-2b r4 §3, r4.1 P1-1, r4.2 §1〜§4): every value steps 1〜6
+ * read, read once, on the pin's OIDs — `pin.head`'s marker, the changes `<baseOid>...<head>`, the
+ * sidecar, and with the marker in `pin.head` the own commits `<baseOid>..<head>` and the root's
+ * marker (`<own[0]>^`). Its answer is one of three, decided here and nowhere else:
  *
- *   1. HEAD's marker (git) and the branch's changes are read; either unreadable → fail
- *      `marker-unreadable` / `diff-unreadable` — `root-unreadable` when the root git cannot read is
- *      why the changes cannot be read (a shallow boundary breaks base...HEAD too: F5).
- *   2. The marker absent in HEAD: a D (or T) of it among the changes → fail `marker-deleted`;
- *      otherwise not-applicable (I4) — reached only when git said there is none.
- *      A change in no area with nothing declared (no sidecar, or one with neither risk nor table) is
+ *   read        every read read; `tin` is the fingerprint (sha256) of the item, `pin.baseRef`,
+ *               `pin.head`, the two markers' states, the own commits, the changes `{ path, status }`
+ *               and the sidecar's state with the digest of its whole value — not the base's OID
+ *               (r4.2 §2: the base moving on is not a change of the input while the changes and the
+ *               own commits stay). Two reads with one `tin` are judged alike (the judge is a pure
+ *               function of these values and the item);
+ *   malformed   the sidecar is of another shape (no `tin`);
+ *   unreadable  any read that is not absent or read (no `tin`).
+ *
+ * `reads` holds each Read whatever the answer (judgeTableAt names the one that failed); `sidecar`
+ * the sidecar's value when it read, else null; `marks` (read only) the marker's states in `pin.head`
+ * and at the root and whether the branch deletes it — for pr-common.mjs tableActs, the one
+ * compatibility branch of a record without `tin`, never the verdict. Without the marker in `pin.head` the own commits and
+ * the root are not read (`null` in `reads`): the judge needs them only with it.
+ *
+ * @param {{ run?: typeof defaultRun, worktree: string, pin: { head: string, baseOid: string, baseRef: string },
+ *   issue: number, item?: string | null }} input
+ */
+export function readTableInput({ run = defaultRun, worktree, pin, issue, item = null }) {
+  const empty = { marker: null, changes: null, sidecar: null, own: null, root: null };
+  if (!isPin(pin)) return { ...unreadable(`the table is read on a pin of two commit OIDs and the base's ref, not ${JSON.stringify(pin)}`), reads: empty, sidecar: null };
+  const marker = readMarkerAt(run, worktree, pin.head);
+  const changes = readBranchChanges(run, worktree, pin.baseOid, pin.head);
+  const sidecar = readSidecarFile(worktree, issue);
+  const own = marker.state === 'read' ? readOwnCommits(run, worktree, pin.baseOid, pin.head) : null;
+  const root = own !== null && own.state === 'read' && own.value.length > 0 ? readMarkerAt(run, worktree, `${own.value[0]}^`) : null;
+  const reads = { marker, changes, sidecar, own, root };
+  const value = sidecar.state === 'read' ? sidecar.value : null;
+  const named = [
+    [`the marker at ${pin.head.slice(0, 7)}`, marker],
+    ['the changes', changes],
+    ['the own commits', own],
+    ['the root\'s marker', root],
+    [`the sidecar of #${issue}`, sidecar],
+  ];
+  const failed = named.find(([, one]) => one !== null && one.state === 'unreadable');
+  if (failed) return { state: 'unreadable', why: `${failed[0]}: ${failed[1].why}`, reads, sidecar: value };
+  if (sidecar.state === 'malformed') return { state: 'malformed', why: `the sidecar of #${issue}: ${sidecar.why}`, reads, sidecar: value };
+  const tin = sha256(
+    canonical({
+      item: item ?? null,
+      baseRef: pin.baseRef,
+      head: pin.head,
+      marker: marker.state,
+      root: root === null ? null : root.state,
+      own: own === null ? null : own.value,
+      changes: changes.value,
+      sidecar: sidecar.state === 'read' ? sha256(canonical(sidecar.value)) : sidecar.state,
+    })
+  );
+  const deleted = changes.value.some((change) => change.path === TABLE_GATE_MARKER && (change.status === 'D' || change.status === 'T'));
+  return { state: 'read', tin, reads, sidecar: value, marks: { head: marker.state, root: root === null ? null : root.state, deleted } };
+}
+
+/**
+ * The table contract judged on `worktree` at `pin` (#4664 PR-2b r3, r4.2 §4). It never throws. The
+ * inputs are readTableInput's (one read, the same values the fingerprint is made of):
+ *
+ *   1. `pin.head`'s marker or the changes unreadable → fail `marker-unreadable` / `diff-unreadable`
+ *      — `root-unreadable` when the root git cannot read is why the changes cannot be read (a
+ *      shallow boundary breaks base...head too: F5).
+ *   2. The marker absent in `pin.head` and a D (or T) of it among the changes → fail `marker-deleted`.
+ *   3. The sidecar unreadable / malformed → fail `sidecar-unreadable` / `sidecar-malformed`, whatever
+ *      the marker and the areas say (r4.2 §4, Q6: before any not-applicable).
+ *   4. The marker absent → not-applicable (I4) — reached only when git said there is none. A change
+ *      in no area with nothing declared (no sidecar, or one with neither risk nor table) is
  *      not-applicable here (step 1, I1).
- *   3. The own commits unreadable → fail `own-unreadable`; none → `no-own-commit`. The root
- *      (`own[0]^`)'s marker unreadable → fail `root-unreadable`.
- *   4. The sidecar unreadable / malformed → fail `sidecar-unreadable` / `sidecar-malformed`.
- *   5. The root without the marker (HEAD has it: a branch from before the gate) → not-applicable.
- *      With it, judgeTable steps 1〜6 on the values (`judge-error` if it throws).
+ *   5. The own commits unreadable → fail `own-unreadable`; none → `no-own-commit`. The root
+ *      (`own[0]^`)'s marker unreadable → fail `root-unreadable`; absent (a branch from before the
+ *      gate) → not-applicable. With it, judgeTable steps 1〜6 on the values (`judge-error` if it throws).
  *   6. On a verdict ok with a table (not a waiver), `notes`: the table check (step 7) as tableNotes —
  *      ok / ng / unknown, never the verdict.
  *
- * `hash` is the options token's value of the sidecar now (sidecarToken), whatever the verdict.
+ * `hash` is the options token's value of the sidecar now (sidecarToken), `tin` the fingerprint
+ * (null when the input is not read) and `input` readTableInput's answer, whatever the verdict.
  *
- * @param {{ run?: typeof defaultRun, worktree: string, base: string, issue: number, item: string | null }} input
+ * @param {{ run?: typeof defaultRun, worktree: string, base?: string, pin: { head: string, baseOid: string, baseRef: string },
+ *   issue: number, item: string | null }} input
  * @returns {{ verdict: 'not-applicable' | 'ok' | 'fail', reasons: Array<{ code: string, message: string }>,
- *   areas: string[], hash: string | null, waived?: string,
+ *   areas: string[], hash: string | null, tin: string | null, input: object, waived?: string,
  *   notes: Array<{ code: string, state: 'ok' | 'ng' | 'unknown', details: string[] }> }}
  */
-export function judgeTableAt({ run = defaultRun, worktree, base, issue, item = null }) {
-  const marker = readMarkerAt(run, worktree, 'HEAD');
-  const changes = readBranchChanges(run, worktree, base);
-  const sidecar = readSidecarFile(worktree, issue);
-  const hash = sidecarToken(sidecar);
-  const listed = changes.state === 'read' ? changes.value : [];
+export function judgeTableAt({ run = defaultRun, worktree, base, pin, issue, item = null }) {
+  const input = readTableInput({ run, worktree, pin, issue, item });
+  const range = `${pin?.baseRef ?? base}...${String(pin?.head ?? '?').slice(0, 7)}`;
+  const { marker, changes, sidecar, own } = input.reads;
+  const hash = sidecar === null ? null : sidecarToken(sidecar);
+  const tin = input.state === 'read' ? input.tin : null;
+  const listed = changes !== null && changes.state === 'read' ? changes.value : [];
   const changed = listed.filter((change) => change.status !== 'D').map((change) => change.path);
   const deleted = listed.filter((change) => change.status === 'D').map((change) => change.path);
   const areas = [...areasOf([...changed, ...deleted]).keys()];
-  const answer = (verdict, reasons = [], extra = {}) => ({ verdict, reasons, areas, hash, notes: [], ...extra });
+  const answer = (verdict, reasons = [], extra = {}) => ({ verdict, reasons, areas, hash, tin, input, notes: [], ...extra });
   const failed = (code, message) => answer('fail', [{ code, message }]);
   const rootUnreadable = (first, root) => failed('root-unreadable', `枝の根 ${first}^ を git が読めない（shallow など）。根の印を確かめられない: ${root.why}`);
 
-  if (marker.state === 'unreadable') return failed('marker-unreadable', `HEAD の ${TABLE_GATE_MARKER} を git で読めない（${marker.why}）`);
+  if (marker === null) return failed('pin-unreadable', `表の入力を読む pin が無い（${input.why}）`);
+  if (marker.state === 'unreadable') return failed('marker-unreadable', `${String(pin.head).slice(0, 7)} の ${TABLE_GATE_MARKER} を git で読めない（${marker.why}）`);
   if (changes.state === 'unreadable') {
-    // A shallow boundary at the branch's root breaks base...HEAD too: the root names the cause (F5).
-    const ownCommits = readOwnCommits(run, worktree, base);
+    // A shallow boundary at the branch's root breaks base...head too: the root names the cause (F5).
+    const ownCommits = own ?? readOwnCommits(run, worktree, pin.baseOid, pin.head);
     const rootMarker = ownCommits.state === 'read' && ownCommits.value.length > 0 ? readMarkerAt(run, worktree, `${ownCommits.value[0]}^`) : null;
     if (rootMarker !== null && rootMarker.state === 'unreadable') return rootUnreadable(ownCommits.value[0], rootMarker);
-    return failed('diff-unreadable', `${base}...HEAD の変更を git で読めない（${changes.why}）`);
+    return failed('diff-unreadable', `${range} の変更を git で読めない（${changes.why}）`);
   }
-  if (marker.state === 'absent') {
-    const gone = listed.some((change) => change.path === TABLE_GATE_MARKER && (change.status === 'D' || change.status === 'T'));
-    if (gone) return failed('marker-deleted', `${TABLE_GATE_MARKER} を消している（表の契約の照合の印。ゲートの定義の変更）`);
-    return answer('not-applicable');
+  if (marker.state === 'absent' && listed.some((change) => change.path === TABLE_GATE_MARKER && (change.status === 'D' || change.status === 'T'))) {
+    return failed('marker-deleted', `${TABLE_GATE_MARKER} を消している（表の契約の照合の印。ゲートの定義の変更）`);
   }
-  const declares = sidecar.state === 'read' && Boolean(sidecar.value.risk || sidecar.value.table);
-  if (areas.length === 0 && (sidecar.state === 'absent' || (sidecar.state === 'read' && !declares))) return answer('not-applicable');
-
-  const own = readOwnCommits(run, worktree, base);
-  if (own.state !== 'read') return failed('own-unreadable', `${base}..HEAD のコミットを git で読めない（${own.state === 'unreadable' ? own.why : own.state}）`);
-  if (own.value.length === 0) {
-    return failed('no-own-commit', `${base}..HEAD に first-parent の merge でないコミットが無い（枝の根を決められない）。作業は枝に直にコミットする`);
-  }
-  const first = own.value[0];
-  const root = readMarkerAt(run, worktree, `${first}^`);
-  if (root.state === 'unreadable') return rootUnreadable(first, root);
+  // r4.2 §4 (Q6): a sidecar that cannot be read or is of another shape fails whatever the marker and the areas say.
   if (sidecar.state === 'unreadable') return failed('sidecar-unreadable', `#${issue} の sidecar を読めない: ${sidecar.why}`);
   if (sidecar.state === 'malformed') return failed('sidecar-malformed', `#${issue} の sidecar の形が違う（${sidecar.why}）。設定から --worktree つきで生成し直す`);
+  if (marker.state === 'absent') return answer('not-applicable');
+  const declares = sidecar.state === 'read' && Boolean(sidecar.value.risk || sidecar.value.table);
+  if (areas.length === 0 && !declares) return answer('not-applicable');
+
+  if (own.state !== 'read') return failed('own-unreadable', `${pin.baseRef}..${String(pin.head).slice(0, 7)} のコミットを git で読めない（${own.state === 'unreadable' ? own.why : own.state}）`);
+  if (own.value.length === 0) {
+    return failed('no-own-commit', `${pin.baseRef}..${String(pin.head).slice(0, 7)} に first-parent の merge でないコミットが無い（枝の根を決められない）。作業は枝に直にコミットする`);
+  }
+  const first = own.value[0];
+  const root = input.reads.root;
+  if (root.state === 'unreadable') return rootUnreadable(first, root);
   if (root.state === 'absent') return answer('not-applicable');
 
   const judged = judgeSafely({ changed, deleted, item, sidecar: sidecar.state === 'read' ? sidecar.value : null });
@@ -464,5 +538,5 @@ export function judgeTableAt({ run = defaultRun, worktree, base, issue, item = n
   const extra = waived === undefined ? {} : { waived };
   const table = sidecar.state === 'read' ? sidecar.value.table : null;
   if (verdict !== 'ok' || waived !== undefined || !table) return answer(verdict, reasons, extra);
-  return answer(verdict, reasons, { ...extra, notes: tableNotes(readTableFacts(run, worktree, table, first)) });
+  return answer(verdict, reasons, { ...extra, notes: tableNotes(readTableFacts(run, worktree, table, first, pin.head)) });
 }

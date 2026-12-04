@@ -23,7 +23,12 @@
  *             root and the sidecar through table-read.mjs (absent / read / unreadable) — an input that
  *             cannot be read is a fail, never not-applicable; the table check (step 7) is a note
  *             (`notes`, ok / ng / unknown), never the verdict; a record's ok never covers a judgement
- *             that fails now (R1, R2, R6), and the train judges no table
+ *             that fails now (R1), and the train judges no table
+ *
+ *   r4        (table-change: r4 §3.3, Q1) judgeTableAt reads at the pin (`resolvePin`: HEAD and the base as
+ *             OIDs); merge-pr R2 and publish-pr R6 judge no table again — they compare the fingerprint at
+ *             each operation (table-checkpoints-4664.test.ts) — so r3's copies of R2・R6 here are gone, and
+ *             a sidecar that cannot be read or is of another shape fails whatever the marker (Q6)
  *
  * The working tree, HOME of git and every repository are under os.tmpdir() and removed after each
  * test. Nothing runs but git.
@@ -38,19 +43,17 @@ import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { judgeTableAt, main as precheckMain, parseNote, valueImportsOf } from '../../../../scripts/orchestrate/precheck.mjs';
 import { TABLE_GATE_MARKER, importClosure, sidecarHash } from '../../../../scripts/orchestrate/table-contract.mjs';
-import { appendRecord, precheckFor, readRecords, unmetStage } from '../../../../scripts/orchestrate/run-log.mjs';
+import { appendRecord, precheckFor, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import * as prCommon from '../../../../scripts/orchestrate/pr-common.mjs';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
   type BrokenInput,
   type GateObservation,
-  type GateStage,
   type ImportForm,
   type ImportObservation,
   type ImportTarget,
   type MarkerAt,
   type NoteState,
-  NOT_READ_BY_STAGES,
   type PathForm,
   type PathWhere,
   type ReadFault,
@@ -58,7 +61,6 @@ import {
   type ReadObservation,
   type ReuseAfter,
   type ReuseObservation,
-  type ReuseStage,
   VALUE_FORMS,
   gateOracle,
   importFormOracle,
@@ -67,7 +69,7 @@ import {
   reuseOracle,
 } from './table-contract-4664.oracle';
 
-const { missingRecords, tableStale } = prCommon;
+const { missingRecords } = prCommon;
 
 const GIT_ENV = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
 const ISSUE = 4664;
@@ -208,14 +210,26 @@ interface JudgeResult {
  * item — the changes and the marker come from the read layer, never from the caller. `changed` and
  * `deleted` are not handed over (table-change: r2 handed precheck's lists in).
  */
-const judgeAt = judgeTableAt as unknown as (input: { run: typeof run; worktree: string; base: string; issue: number; item: string | null }) => JudgeResult;
+const judgeAt = judgeTableAt as unknown as (input: {
+  run: typeof run;
+  worktree: string;
+  base: string;
+  pin: unknown;
+  issue: number;
+  item: string | null;
+}) => JudgeResult;
+/** pr-common.mjs resolvePin (r4.2 §1): HEAD and the base read once as OIDs, as precheck reads them. */
+const pinOf = prCommon.resolvePin as unknown as (using: typeof run, worktree: string, base: string) => unknown;
 
-function judge(repo: string, { base = 'develop', item = null as string | null, using = run } = {} as {
+function judge(repo: string, { base = 'develop', item = null as string | null, using = run, pinWith = using } = {} as {
   base?: string;
   item?: string | null;
   using?: typeof run;
+  /** The git the pin is resolved with (precheck resolves it before the table is read); `using` by default. */
+  pinWith?: typeof run;
 }): JudgeResult {
-  return judgeAt({ run: using, worktree: repo, base, issue: ISSUE, item });
+  // table-change: r4.2 §1 — judgeTableAt reads at the pin precheck resolves (never the symbolic HEAD).
+  return judgeAt({ run: using, worktree: repo, base, pin: pinOf(pinWith, repo, base), issue: ISSUE, item });
 }
 
 const codes = (result: { reasons: Array<{ code: string }> }) => [...new Set(result.reasons.map((r) => r.code))].sort();
@@ -406,7 +420,9 @@ describe('F4: the judge does not throw at its caller', () => {
       command === 'git' ? { status: 128, stdout: '', stderr: 'fatal: not a git repository' } : run(command, args);
     let result: ReturnType<typeof judge> | undefined;
     expect(() => {
-      result = judge(repo, { using: broken });
+      // table-change: r4.2 §1 — the pin is resolved before the judge (a git that cannot resolve it stops precheck
+      // there); the judge's own reads are the broken git's.
+      result = judge(repo, { using: broken, pinWith: run });
     }).not.toThrow();
     expect(result!.verdict).toBe('fail');
     expect(codes(result!)).toEqual(['marker-unreadable']);
@@ -580,42 +596,9 @@ const tableOf = (record: { note?: string } | null): GateObservation['table'] => 
   return step === 'ok' || step === 'fail' ? step : '-';
 };
 
-type TableRecheck = (record: unknown, where: { run: typeof run; worktree: string; issue: number; item: string | null }) => string | null;
-
-/**
- * pr-common.mjs tableRecheck (r3 §3, P1-1): the table judged again where R2 and R6 stand, on the base
- * of the record's own options (P2-2) — null when the record still holds, else a reason `table: …`.
- */
-function tableRecheck(): TableRecheck {
-  const found = (prCommon as Record<string, unknown>).tableRecheck;
-  if (typeof found !== 'function') throw new Error('pr-common.mjs has no tableRecheck (#4664 r3 §3: R2・R6 judge the table again)');
-  return found as TableRecheck;
-}
-
-/** merge-pr R2 (M10 / M11 hold its main to this): a precheck of HEAD that passed, is not stale and holds now is used, else run again. */
-function mergeR2(repo: string, input: BrokenInput): GateObservation {
-  return mergeR2With(repo, gateRun(input)).observation;
-}
-
-function mergeR2With(repo: string, using: typeof run): { observation: GateObservation; ran: boolean } {
-  const head = headOf(repo);
-  const record = gatePrecheckRecord(repo);
-  if (
-    record &&
-    !unmetStage('precheck', record, { head, workHead: head }) &&
-    !tableStale(record, repo, ISSUE) &&
-    tableRecheck()(record, { run: using, worktree: repo, issue: ISSUE, item: null }) === null
-  ) {
-    return { observation: { pass: true, table: tableOf(record) }, ran: false };
-  }
-  const { code } = precheckWith(repo, using);
-  return { observation: { pass: code === 0, table: tableOf(gatePrecheckRecord(repo)) }, ran: true };
-}
-
-/** publish-pr R6: missingRecords; a missing precheck is run again (the operator's step) and publish is asked again. */
-function publishR6(repo: string, input: BrokenInput): GateObservation {
-  return publishR6With(repo, gateRun(input)).observation;
-}
+// table-change: r4 §3.3 (Q1) — merge-pr R2 and publish-pr R6 judge no table again: they compare the
+// fingerprint (tin) at each operation (pr-common.mjs assertTableInput; table-checkpoints-4664.test.ts).
+// r3's copies of R2・R6 here (tableRecheck, mergeR2, publishR6) are gone with what they copied.
 
 /** The worker's stages of HEAD, as publish-pr reads them. */
 function recordStages(repo: string) {
@@ -623,20 +606,6 @@ function recordStages(repo: string) {
   for (const stage of ['verify', 'review', 'findings']) {
     appendRecord(`${repo}-runs`, String(ISSUE), { issue: ISSUE, stage, result: 'ok', head, note: stage === 'verify' ? 'exit=0(passed) passed=lint failed=-' : '' });
   }
-}
-
-function publishR6With(repo: string, using: typeof run): { observation: GateObservation; ran: boolean } {
-  const head = headOf(repo);
-  recordStages(repo);
-  // r3 §3: R6 is handed the run (P2-2); a table that fails now is `table: …`, a stale one `precheck: …`.
-  const env = { runDir: `${repo}-runs`, worktree: repo, home: `${repo}-home`, warn: () => {}, run: using };
-  const missing = () => missingRecords(gateRecords(repo), ISSUE, { head, workHead: head }, null, env) as string[];
-  let ran = false;
-  if (missing().some((reason) => reason.startsWith('precheck:') || reason.startsWith('table:'))) {
-    precheckWith(repo, using);
-    ran = true;
-  }
-  return { observation: { pass: missing().length === 0, table: tableOf(gatePrecheckRecord(repo)) }, ran };
 }
 
 defineTableTest<GateObservation>({
@@ -664,41 +633,22 @@ defineTableTest<GateObservation>({
       ],
     },
     marker: { values: ['head+root', 'head-only', 'neither'], neutral: 'head+root', label: String },
-    stage: {
-      values: ['precheck', 'merge-pr-r2', 'publish-pr-r6'],
-      neutral: 'precheck',
-      label: String,
-      alike: [
-        { value: 'merge-pr-r2', reason: 'R2 は sidecar の違う記録を使わず precheck を走らせ直し、その答えで決める（precheck と同じ答え）' },
-        { value: 'publish-pr-r6', reason: 'R6 は sidecar の違う記録を precheck の不足と読み、走らせ直した答えで通す（precheck と同じ答え）' },
-      ],
-    },
+    // table-change: r4 §3.3 (Q1) — R2・R6 judge no table: their rows are table-checkpoints-4664.test.ts's (the fingerprint at each operation).
+    stage: { values: ['precheck'], neutral: 'precheck', label: String },
   },
   exclude: [
     {
       when: (row) => row.marker === 'neither' && String(row.input).startsWith('marker-deleted'),
       reason: '印の無い木から印は消せない',
     },
-    {
-      // table-change: r3 §3 — R2・R6 judge again where they stand: NOT_READ_BY_STAGES is empty, every row is kept.
-      when: (row) => row.stage !== 'precheck' && NOT_READ_BY_STAGES.includes(row.input as BrokenInput),
-      reason: 'R2・R6 が読まない入力（r3 では無い。行を全部残す）',
-    },
   ],
   oracle: gateOracle,
   run: (row: TableRow) => {
     const input = row.input as BrokenInput;
-    const stage = row.stage as GateStage;
     const repo = gateBranch(row.marker as MarkerAt, input);
-    if (stage === 'precheck') {
-      breakInput(repo, input);
-      const { code } = gatePrecheck(repo, input);
-      return { pass: code === 0, table: tableOf(gatePrecheckRecord(repo)) };
-    }
-    // The stage's record was taken before the input broke.
-    gatePrecheck(repo, 'none');
     breakInput(repo, input);
-    return stage === 'merge-pr-r2' ? mergeR2(repo, input) : publishR6(repo, input);
+    const { code } = gatePrecheck(repo, input);
+    return { pass: code === 0, table: tableOf(gatePrecheckRecord(repo)) };
   },
 });
 
@@ -711,10 +661,13 @@ describe('I-A: what the judge says on b-P2-1 (the marker deleted, the sidecar no
     expect(codes(result)).toContain('marker-deleted');
   });
 
-  it('negative (P3-2): a branch from before the marker, a sidecar that is not JSON — not-applicable (I4)', () => {
+  // table-change: r4.2 §4 (Q6) — r3's 'negative (P3-2): … not-applicable (I4)' is replaced: the sidecar is read before the marker decides.
+  it('Q6: a branch from before the marker, a sidecar that is not JSON — fail sidecar-unreadable (r4.2 §4)', () => {
     const repo = gateBranch('neither', 'none');
     sidecar(repo, '{ "version": 1, ');
-    expect(judge(repo)).toMatchObject({ verdict: 'not-applicable', reasons: [] });
+    const result = judge(repo);
+    expect(result.verdict).toBe('fail');
+    expect(codes(result)).toEqual(['sidecar-unreadable']);
   });
 });
 
@@ -1099,15 +1052,8 @@ const preRecords = (repo: string) => gateRecords(repo).filter((record: { stage: 
 defineTableTest<ReuseObservation>({
   name: 'I-A r3 §3 (P1-1): a record of the table is never used over a judgement that fails now (design §5 #24〜#27)',
   axes: {
-    stage: {
-      values: ['precheck-r1', 'merge-pr-r2', 'publish-pr-r6'],
-      neutral: 'precheck-r1',
-      label: String,
-      alike: [
-        { value: 'merge-pr-r2', reason: 'R2 は記録を使う前に表をその場で判定し直し、fail なら precheck を走らせ直す（precheck と同じ答え）' },
-        { value: 'publish-pr-r6', reason: 'R6 は表をその場で判定し直し、fail を table: の不足として返す。走らせ直した precheck の答えで決まる（precheck と同じ答え）' },
-      ],
-    },
+    // table-change: r4 §3.3 (Q1) — R2・R6 judge no table again (they compare the fingerprint: table-checkpoints-4664.test.ts).
+    stage: { values: ['precheck-r1'], neutral: 'precheck-r1', label: String },
     after: { values: ['healthy', 'root-breaks'], neutral: 'healthy', label: String },
   },
   oracle: reuseOracle,
@@ -1117,13 +1063,7 @@ defineTableTest<ReuseObservation>({
     if (first.code !== 0) throw new Error(`the first precheck did not pass: ${first.err}`);
     const using = (row.after as ReuseAfter) === 'root-breaks' ? readRun('root-ls-tree-128') : healthy;
     const before = preRecords(repo);
-    const stage = row.stage as ReuseStage;
-    const pass =
-      stage === 'precheck-r1'
-        ? precheckWith(repo, using).code === 0
-        : stage === 'merge-pr-r2'
-          ? mergeR2With(repo, using).observation.pass
-          : publishR6With(repo, using).observation.pass;
+    const pass = precheckWith(repo, using).code === 0;
     return { pass, ran: preRecords(repo) > before, table: tableOf(gatePrecheckRecord(repo)) };
   },
 });
@@ -1136,24 +1076,8 @@ describe('I-A r3 §3 (P2-2): R2 and R6 judge on the record\'s own base; the trai
     return { repo, record: gatePrecheckRecord(repo) as { note: string; head: string } };
   }
 
-  it('tableRecheck: the record\'s base:develop holds (null); the same record naming a base git cannot read does not (table: …)', () => {
-    const { repo, record } = recorded();
-    expect(record.note).toContain('opts=base:develop,');
-    expect(tableRecheck()(record, { run, worktree: repo, issue: ISSUE, item: null })).toBeNull();
-    const elsewhere = { ...record, note: record.note.replace('opts=base:develop,', 'opts=base:no-such-base,') };
-    expect(tableRecheck()(elsewhere, { run, worktree: repo, issue: ISSUE, item: null })).toMatch(/^table: /);
-  });
-
-  it('#30b: R6 names a table that fails now `table: …` — not `precheck: …`, so the train\'s drop (startsWith precheck:) never takes it', () => {
-    const { repo, record } = recorded();
-    recordStages(repo);
-    const env = { runDir: `${repo}-runs`, worktree: repo, home: `${repo}-home`, warn: () => {}, run: readRun('root-ls-tree-128') };
-    const reasons = missingRecords(gateRecords(repo), ISSUE, { head: record.head, workHead: record.head }, null, env) as string[];
-    const table = reasons.filter((reason) => reason.startsWith('table:'));
-    expect(table).toHaveLength(1);
-    expect(reasons.filter((reason) => !reason.startsWith('precheck:'))).toEqual(table);
-  });
-
+  // table-change: r4 §3.3 (Q1) — r3's `tableRecheck` and #30b (R6's `table: …` reason) are gone: missingRecords
+  // judges no table for anyone now; R2・R6 compare the fingerprint at the operations (assertTableInput).
   it('#30: the train\'s missingRecords (table: false) judges no table — no table reason, whatever the table says now', () => {
     const { repo, record } = recorded();
     recordStages(repo);

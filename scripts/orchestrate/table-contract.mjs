@@ -126,9 +126,9 @@ export const AREA_EXCLUSIONS = Object.freeze({
 export const TABLE_GATE_MARKER = 'scripts/orchestrate/table-gate.json';
 
 /**
- * The hash a sidecar that is not JSON stands for (I-A): precheck writes it in its options token and
- * pr-common.mjs tableStale reads it, so a record taken with an unreadable sidecar is held to the same
- * unreadable sidecar — not stale for ever, not equal to a readable one.
+ * The value the options token's `table:` takes for a sidecar that is not JSON (I-A; precheck.mjs). Since
+ * r4 merge-pr and publish-pr compare the fingerprint `tin:` instead (pr-common.mjs assertTableInput); the
+ * token stays in the record as a name of the sidecar the precheck saw.
  */
 export const UNREADABLE_SIDECAR = 'unreadable';
 

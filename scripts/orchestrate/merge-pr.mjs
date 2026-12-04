@@ -114,8 +114,9 @@ import {
   lines,
   markerFiles,
   missingRecords,
-  tableRecheck,
-  tableStale,
+  assertTableInput,
+  recordedTin,
+  resolvePin,
   prsOfBranch,
   pushHead,
   withGhRetry,
@@ -468,7 +469,7 @@ export function mergeOne(o, deps) {
   try {
     const branch = o.branch ?? git(run, o.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
     const viewPr = (ref) =>
-      ghJson(run, ['pr', 'view', String(ref), '--repo', o.repo, '--json', 'number,state,headRefOid,url,headRefName,title']);
+      ghJson(run, ['pr', 'view', String(ref), '--repo', o.repo, '--json', 'number,state,headRefOid,url,headRefName,title,baseRefName']);
     let pr;
     if (o.pr) pr = viewPr(o.pr);
     else {
@@ -502,8 +503,11 @@ export function mergeOne(o, deps) {
       return 1;
     }
 
-    // 2. The tree is what the records and the PR describe.
-    let head = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
+    // 2. The tree is what the records and the PR describe. HEAD and the base are resolved once (#4664
+    //    r4.2 §1): what is recorded, compared, pushed and merged is pin.head (again only after this
+    //    run's own refresh below).
+    let pin = resolvePin(run, o.worktree, baseRef);
+    let head = pin.head;
     // The HEAD to publish as it stands, before step 4's refresh: the published HEAD the re-run's
     // options fall back to (#4617), the one the worker's or a fold's precheck ran on.
     const unrefreshedHead = head;
@@ -522,10 +526,10 @@ export function mergeOne(o, deps) {
     // A verify of an earlier HEAD that differs only in the dependencies waits for step 4's precheck (#3883 N10).
     const deferred = [];
     const problems = [
-      // `precheck:` and `table:` are step 4's: it runs the precheck again (R2; #4664 r3 §3).
+      // `precheck:` is step 4's: it runs the precheck again (R2).
       ...missingRecords(records, issue, { head, workHead }, item, {
-        ...envWhere, warn: log, defer: (reason) => deferred.push(reason), run,
-      }).filter((reason) => !reason.startsWith('precheck:') && !reason.startsWith('table:')),
+        ...envWhere, warn: log, defer: (reason) => deferred.push(reason),
+      }).filter((reason) => !reason.startsWith('precheck:')),
       ...fragmentProblems(run, { worktree: o.worktree, runDir: o.runDir, issue, baseRef, item }),
     ];
     if (problems.length > 0) {
@@ -547,7 +551,9 @@ export function mergeOne(o, deps) {
         return 1;
       }
       refreshed = true;
-      head = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
+      // The refresh is this run's own commit: the pin follows it, once (#4664 r4.2 §1).
+      pin = resolvePin(run, o.worktree, baseRef);
+      head = pin.head;
       // The work HEAD under the refresh, by the same rule: a refresh whose own change cannot be
       // judged (merge-tree failed) is its own work HEAD, not the one step 3 judged (#4076).
       workHead = workHeadOf(run, o.worktree, head, { records, issue, item });
@@ -555,8 +561,8 @@ export function mergeOne(o, deps) {
       // `status` would judge them; the deferred verify is the one of this work HEAD.
       deferred.length = 0;
       const again = missingRecords(records, issue, { head, workHead }, item, {
-        ...envWhere, warn: log, defer: (reason) => deferred.push(reason), run,
-      }).filter((reason) => !reason.startsWith('precheck:') && !reason.startsWith('table:'));
+        ...envWhere, warn: log, defer: (reason) => deferred.push(reason),
+      }).filter((reason) => !reason.startsWith('precheck:'));
       if (again.length > 0) {
         // The stop is recorded at the HEADs computed here (#4085): without it `status` (headsOf,
         // which reads only the record) keeps W and points past M's own verify. The work HEAD is
@@ -590,10 +596,8 @@ export function mergeOne(o, deps) {
       unmetStage('precheck', headPrecheck, { head, workHead }) ||
       precheckEnv?.state === 'changed' ||
       precheckEnv?.state === 'missing' ||
-      // Taken with another table contract than the sidecar now (#4664 I9), or a table that fails now
-      // (r3 §3 P1-1: judged again here, on the record's own base) — a record's table=ok never covers it.
-      (headPrecheck && tableStale(headPrecheck, o.worktree, issue)) ||
-      (headPrecheck && tableRecheck(headPrecheck, { run, worktree: o.worktree, issue, item }) !== null) ||
+      // The table is not a reason to run the precheck again here (#4664 r4 §3.3, Q1): its input is
+      // compared with the record below, and a difference stops for the operator to run it.
       deferred.length > 0
     ) {
       // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge
@@ -639,24 +643,45 @@ export function mergeOne(o, deps) {
     if (deferred.length > 0) {
       // The precheck of this HEAD passed in this environment: the verify's environment is judged again, now without deferring.
       records = readRecords(o.runDir, o.issues).records;
-      const still = missingRecords(records, issue, { head, workHead }, item, { ...envWhere, warn: log, run }).filter((reason) => reason.startsWith('verify:'));
+      const still = missingRecords(records, issue, { head, workHead }, item, { ...envWhere, warn: log }).filter((reason) => reason.startsWith('verify:'));
       if (still.length > 0) {
         error(`merge #${issue} ${head.slice(0, 7)}: not merged — after the precheck the run record still lacks:\n  ${still.join('\n  ')}`);
         return 1;
       }
     }
+    // The precheck record of the HEAD to merge, as it stands after step 4 (a push writes no record).
+    records = readRecords(o.runDir, o.issues).records;
+    // precheck-reader: R4
+    const headPrecheckNow = precheckFor(records, { issue, item, role: 'gate', head });
+
+    // R2 (#4664 r4 §3.3, r4.2 §1〜§2): the table input read again on the pin, held to that record, to
+    // HEAD and to the PR's base — before the push, before each retry of it, and before the merge. A
+    // difference stops here with nothing pushed; the precheck is not run again for it (Q1).
+    // The PR's base as GitHub says it now; only a record the table is compared with asks (a record
+    // without tin is answered by (a), which names no PR).
+    const prBaseNow = () => (recordedTin(headPrecheckNow) === null ? null : viewPr(pr.number).baseRefName ?? null);
+    const atStart = assertTableInput({ run, worktree: o.worktree, pin, issue, item, record: headPrecheckNow, prBase: pr.baseRefName ?? null });
+    if (atStart.problem) {
+      error(`merge #${issue} ${head.slice(0, 7)}: not pushed, not merged — ${atStart.problem}`);
+      return 1;
+    }
     if (head !== pr.headRefOid) {
       phase('push');
-      const push = pushHead(run, o.worktree, { branch, head, sleep, notice: error });
+      const push = pushHead(run, o.worktree, {
+        branch, head, sleep, notice: error,
+        // The PR is looked at again for its base before a retry (r4.2 §2), as before the merge.
+        beforeRetry: () => assertTableInput({ run, worktree: o.worktree, pin, issue, item, record: headPrecheckNow, prBase: prBaseNow() }).problem,
+      });
+      if (push.stopped) {
+        error(`merge #${issue} ${head.slice(0, 7)}: not pushed again, not merged — ${push.stderr}`);
+        return 1;
+      }
       if (push.status !== 0) throw new Error(`git push failed: ${(push.stderr || push.stdout).trim()}`);
       log(`merge #${issue}: refresh=${refreshed ? 'merged' : 'unpushed'} marker=ok precheck=ok; pushed ${head.slice(0, 7)}`);
     }
 
     // 5. The checks of this HEAD.
     phase('ci-wait');
-    records = readRecords(o.runDir, o.issues).records;
-    // precheck-reader: R4
-    const headPrecheckNow = precheckFor(records, { issue, item, role: 'gate', head });
     const needBuild = !builtLikeCi(headPrecheckNow);
     // The verify judged at the work HEAD (step 3, or again after the refresh): whether it ran the
     // full unit suite. A latest verify of another HEAD is not that one, and does not spare the wait (#4076).
@@ -794,6 +819,14 @@ export function mergeOne(o, deps) {
     // The squash commit is named after the PR (publish-pr titles it), also over
     // a fold or a refresh: the subject is the PR's own title, as read on the last look at it.
     const subject = squashSubject(title, pr.number);
+    // The last compare before the merge (#4664 r4 §3.4): after the CI wait, the PR looked at again for
+    // its base. The window between this compare and GitHub's merge is not closed (Q5: no merge is
+    // conditional on the base's OID; --match-head-commit pins the head only).
+    const beforeMerge = assertTableInput({ run, worktree: o.worktree, pin, issue, item, record: headPrecheckNow, prBase: prBaseNow() });
+    if (beforeMerge.problem) {
+      error(`merge #${issue} ${head.slice(0, 7)}: not merged — ${beforeMerge.problem}`);
+      return 1;
+    }
     phase('merge');
     const merged = ghWrite(run, [
       'pr', 'merge', String(pr.number), '--repo', o.repo, '--squash', '--match-head-commit', head,

@@ -336,12 +336,12 @@ export const NOT_READ_BY_STAGES: readonly BrokenInput[] = [];
  *     shape, a root git cannot read, git failing — all read before the root's answer — are a fail;
  *     an absent sidecar is today's not-applicable (I4), and the closure and the table check, never
  *     read on such a branch, change nothing;
- *   - the marker in neither (and not deleted) → not-applicable, whatever is broken.
+ *   - the marker in neither (and not deleted) → not-applicable, whatever is broken — but a sidecar
+ *     that cannot be read or is of another shape (table-change: r4.2 §4, Q6: a fail, whatever the marker).
  *
- * merge-pr R2 and publish-pr R6 hold a precheck record to the sidecar now and judge the table again
- * where they stand (r3 §3): a record taken before the input broke is never used for a sidecar that
- * differs or for a judgement that fails now. They run (R2) or ask for (R6, then published again) the
- * precheck, and act on its answer — the same answer as precheck's.
+ * table-change: r4 §3.3 (Q1) — the table is judged by precheck only; merge-pr R2 and publish-pr R6
+ * compare the fingerprint of the table's input at each operation (table-r4-4664.oracle.ts), so the
+ * stage here is precheck's.
  */
 export function gateOracle(row: TableRow): GateObservation {
   const input = row.input as BrokenInput;
@@ -349,11 +349,13 @@ export function gateOracle(row: TableRow): GateObservation {
   const pass = (table: GateObservation['table']): GateObservation => ({ pass: table !== 'fail', table });
 
   if (input === 'marker-deleted' || input === 'marker-deleted+not-json') return pass('fail');
+  // table-change: r4.2 §4 (Q6) — a sidecar that cannot be read or is of another shape is a fail whatever the marker says.
+  if (input === 'sidecar-not-json' || input === 'sidecar-shape') return pass('fail');
   if (marker === 'neither') return pass('-');
   // table-change: r3 (b) — closure-unreadable and judge-throws break step 7 only, a note now.
   if (marker === 'head+root') return pass(input === 'none' || input === 'closure-unreadable' || input === 'judge-throws' ? 'ok' : 'fail');
   // head-only
-  if (input === 'sidecar-not-json' || input === 'sidecar-shape' || input === 'root-unreadable' || input === 'git-fails') return pass('fail');
+  if (input === 'root-unreadable' || input === 'git-fails') return pass('fail');
   return pass('-');
 }
 

@@ -764,9 +764,9 @@ describe('2b wires the judge (I4, I6)', () => {
       'scripts/orchestrate/table-read.mjs',
     ]);
     // table-change: r3 — the read layer table-read.mjs imports the judge (the marker, the sidecar's path and shape).
+    // table-change: r4 §3.3 — pr-common.mjs no longer imports it: R2・R6 compare the fingerprint (no sidecarHash).
     expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file))).sort()).toEqual([
       'scripts/orchestrate/contract.mjs',
-      'scripts/orchestrate/pr-common.mjs',
       'scripts/orchestrate/precheck.mjs',
       'scripts/orchestrate/table-read.mjs',
     ]);

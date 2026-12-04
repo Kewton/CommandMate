@@ -65,6 +65,8 @@ import {
   itemOption,
   refersToIssue,
   siblingPrNumbers,
+  assertTableInput,
+  resolvePin,
   tableWaiver,
   pushHead,
   setUpstream,
@@ -184,7 +186,9 @@ export function main(argv, deps = {}) {
   const baseRef = `origin/${o.base}`;
 
   try {
-    const head = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
+    // HEAD and the base, resolved once (#4664 r4.2 §1): what is recorded, compared and pushed is pin.head.
+    const pin = resolvePin(run, o.worktree, baseRef);
+    const head = pin.head;
     const short = head.slice(0, 7);
     const dirty = dirtyPaths(run, o.worktree);
     if (dirty.length > 0) {
@@ -216,14 +220,13 @@ export function main(argv, deps = {}) {
     }
 
     const markers = markerFiles(run, o.worktree);
-    // A waiver of the table contract is read by the reviewer in the PR (#4664): read before anything is
-    // pushed — a sidecar that cannot be read or is of another shape stops here (r3 §3, P2-3).
-    const waiver = tableWaiver(o.worktree, issue);
+    // The precheck record R6 judges, which the table input is compared with below (#4664 r4 §3.3).
+    let precheck = null;
     const problems = [
-      // R6 judges the table again where it stands (run; #4664 r3 §3).
-      ...missingRecords(records, issue, { head, workHead }, item, { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir(), warn: log, run }),
+      ...missingRecords(records, issue, { head, workHead }, item, {
+        runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir(), warn: log, precheck: (record) => { precheck = record; },
+      }),
       ...(markers.length > 0 ? [`conflict markers in ${markers.join(', ')} (6-2)`] : []),
-      ...(waiver.problem ? [`${waiver.problem} — generate the contract again with --worktree (6-1)`] : []),
       ...fragmentProblems(run, { worktree: o.worktree, runDir: o.runDir, issue, baseRef, item }),
     ];
     if (!open && !o.allowOtherPr) {
@@ -253,6 +256,18 @@ export function main(argv, deps = {}) {
       title = named.title;
     }
 
+    // R6 (#4664 r4 §3.3, r4.2 §1〜§2): the table input is read again on the pin and compared with the
+    // precheck's record before anything is pushed — and again before each retry of the push and before
+    // `gh pr create`. The table is not judged here, and a stop runs no precheck (Q1).
+    // An open PR of the branch is held to the base it was judged on (r4.2 §2); a new one is opened with --base.
+    const atStart = assertTableInput({ run, worktree: o.worktree, pin, issue, item, record: precheck, prBase: open ? open.baseRefName ?? null : null });
+    if (atStart.problem) {
+      error(`publish #${issue} ${short}: not published — ${atStart.problem}`);
+      return 1;
+    }
+    // A waiver of the table contract is read by the reviewer in the PR (#4664): from the input just compared.
+    const waiver = tableWaiver(atStart.input);
+
     // dev-reports/ goes with the worktree; 6-4 folds this copy into the body later.
     const fragment = moduleReferenceFragment(o.worktree, issue);
     if (fs.existsSync(fragment)) {
@@ -260,7 +275,13 @@ export function main(argv, deps = {}) {
       fs.copyFileSync(fragment, moduleReferenceBackup(o.runDir, issue, item));
     }
 
-    const push = pushHead(run, o.worktree, { branch, head, sleep, notice: error });
+    const push = pushHead(run, o.worktree, {
+      branch, head, sleep, notice: error, beforeRetry: () => assertTableInput({ run, worktree: o.worktree, pin, issue, item, record: precheck }).problem,
+    });
+    if (push.stopped) {
+      error(`publish #${issue} ${short}: not pushed again — ${push.stderr}`);
+      return 1;
+    }
     if (push.status !== 0) {
       error(`publish #${issue}: git push failed: ${(push.stderr || push.stdout).trim()}`);
       return 1;
@@ -274,14 +295,21 @@ export function main(argv, deps = {}) {
       return 0;
     }
 
+    // The last compare before the PR is opened (#4664 r4 §3.4).
+    const beforeCreate = assertTableInput({ run, worktree: o.worktree, pin, issue, item, record: precheck });
+    if (beforeCreate.problem) {
+      error(`publish #${issue} ${short}: pushed, the PR not opened — ${beforeCreate.problem}`);
+      return 1;
+    }
+
     let bodyFile = o.bodyFile;
     let tmpDir = null;
     // The waiver's reason (read above, before the push) is the body's last line (#4664).
-    if (!bodyFile || waiver.reason !== null) {
+    if (!bodyFile || waiver !== null) {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-publish-pr-'));
       const body = bodyFile ? fs.readFileSync(bodyFile, 'utf8') : defaultBody(git(run, o.worktree, ['log', '-1', '--format=%b', head]), issue);
       bodyFile = path.join(tmpDir, 'body.md');
-      fs.writeFileSync(bodyFile, waiver.reason === null ? body : `${body.replace(/\n*$/, '\n')}\n${waiverLine(waiver.reason)}\n`);
+      fs.writeFileSync(bodyFile, waiver === null ? body : `${body.replace(/\n*$/, '\n')}\n${waiverLine(waiver)}\n`);
     }
     try {
       // Sent once: a 5xx may still have opened it, so it is read back instead of sent again (#3633 D).

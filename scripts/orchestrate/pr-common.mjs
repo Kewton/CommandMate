@@ -18,8 +18,7 @@ import { itemOf, latestByStage, precheckFor, unmetStage, verifiedAt } from './ru
 import { IGNORED_DIRTY, dirtyPaths } from './dirty-tree.mjs';
 import { itemProblem, workItemName } from './execution-key.mjs';
 import { FOLLOWS_HEAD, verifyEnvState } from './env-manifest.mjs';
-import { sidecarHash } from './table-contract.mjs';
-import { judgeTableAt, readSidecarFile } from './table-read.mjs';
+import { readTableInput } from './table-read.mjs';
 
 export { IGNORED_DIRTY, dirtyPaths };
 
@@ -219,12 +218,21 @@ export function isTransientPushFailure({ status, stdout, stderr }) {
  * The source is the SHA itself, never HEAD or a branch name: those are resolved by git when the
  * push runs, so a commit made meanwhile would go out in place of what was verified and recorded.
  *
+ * `beforeRetry` (#4664 r4.1 P1-2) is asked after the wait and before each try again: a line it
+ * answers is a stop — nothing more is sent, and the answer is a failure (`stopped: true`) whose
+ * stderr is that line. Without it every retry goes out as before.
+ *
  * @param {typeof defaultRun} run
  * @param {string} worktree
- * @param {{ branch: string, head: string, sleep?: (ms: number) => void, notice?: (line: string) => void }} options
+ * @param {{ branch: string, head: string, sleep?: (ms: number) => void, notice?: (line: string) => void,
+ *   beforeRetry?: () => string | null | undefined }} options
  */
-export function pushHead(run, worktree, { branch, head, sleep = defaultSleep, notice = (line) => console.error(line) }) {
+export function pushHead(run, worktree, { branch, head, sleep = defaultSleep, notice = (line) => console.error(line), beforeRetry }) {
   for (let attempt = 1; ; attempt++) {
+    if (attempt > 1 && beforeRetry) {
+      const stop = beforeRetry();
+      if (stop) return { status: 1, stdout: '', stderr: stop, stopped: true };
+    }
     const out = run('git', ['-C', worktree, 'push', 'origin', `${head}:refs/heads/${branch}`]);
     if (out.status === 0 || !isTransientPushFailure(out)) return out;
     const reason = `${out.stderr || out.stdout}`.trim().split('\n')[0];
@@ -362,74 +370,102 @@ export function workHeadOf(run, worktree, head, context) {
   return heads[heads.length - 1] ?? head;
 }
 
-/** The value of `name` in a precheck record's options token (`opts=base:…,table:…`), or null without it. */
+/** The value of `name` in a precheck record's options token (`opts=base:…,table:…,tin:…`), or null without it. */
 function recordedOption(record, name) {
   const token = String(record?.note ?? '').split(/\s+/).find((part) => part.startsWith('opts='));
   const pair = token?.slice('opts='.length).split(',').find((part) => part.startsWith(`${name}:`));
   return pair ? pair.slice(name.length + 1) : null;
 }
 
-/** The `table:` value of a precheck record's options token (precheck.mjs), or null without one. */
-function recordedTableHash(record) {
-  return recordedOption(record, 'table');
+/** The fingerprint of the table's input a precheck record was taken with (`,tin:<sha256>`; #4664 r4 Q2), or null without one. */
+export function recordedTin(record) {
+  return recordedOption(record, 'tin');
+}
+
+/** `rev` resolved to a commit OID (`git rev-parse --verify <rev>^{commit}`); throws when git cannot. */
+function commitOid(run, worktree, rev) {
+  return git(run, worktree, ['rev-parse', '--verify', `${rev}^{commit}`]).trim();
 }
 
 /**
- * The options token's value for `worktree`'s sidecar of `issue` now, read by the read layer
- * (table-read.mjs readSidecarFile): its sidecarHash, `unreadable`, `malformed`, or null without one.
- */
-export function currentTableHash(worktree, issue) {
-  const sidecar = readSidecarFile(worktree, issue);
-  if (sidecar.state === 'read') return sidecarHash(sidecar.value);
-  if (sidecar.state === 'absent') return null;
-  return sidecar.state;
-}
-
-/**
- * Whether a precheck record was taken with another table contract than `worktree`'s sidecar of
- * `issue` now (#4664 I9): the `table:` of its options token against the sidecar's token now, either
- * absent counting as none. File system only, never git. A sidecar that cannot be read (`unreadable`)
- * or is of another shape (`malformed`) is stale against any record but one precheck took with the
- * same (a not-applicable judgement: I-A, P3-3), so R6 does not stop for ever on a branch without the
- * marker.
- */
-export function tableStale(record, worktree, issue) {
-  return recordedTableHash(record) !== currentTableHash(worktree, issue);
-}
-
-/**
- * The table judged again where merge-pr (R2) and publish-pr (R6) stand (#4664 r3 §3 P1-1): a record's
- * `table=ok` never covers a judgement that fails now. table-read.mjs judgeTableAt on the base of the
- * record's own options (P2-2; precheck's default without one). null when it does not fail, else the
- * reason, starting `table: ` (never `precheck: `, which merge-train drops: #30b).
+ * The pin of a command (#4664 r4.2 §1): HEAD and the base, each resolved once to a commit OID. What
+ * the command records, compares, pushes and hands `gh pr merge --match-head-commit` is `head`; every
+ * read of the table is made on `head` and `baseOid` (table-read.mjs never names the symbolic HEAD).
+ * `baseRef` is the ref the base was resolved from (`origin/develop`). Throws when git cannot resolve
+ * either.
  *
- * @param {{ note?: string } | null | undefined} record the precheck record of HEAD
- * @param {{ run: Function, worktree: string, issue: number, item?: string | null }} where
+ * @returns {{ head: string, baseOid: string, baseRef: string }}
+ */
+export function resolvePin(run, worktree, baseRef) {
+  const head = commitOid(run, worktree, 'HEAD');
+  return { head, baseOid: commitOid(run, worktree, baseRef), baseRef };
+}
+
+/** The branch a ref names on the remote: `origin/develop` → `develop` (the one place the prefix is taken off). */
+export function branchOfRef(ref) {
+  return String(ref).replace(/^origin\//, '');
+}
+
+/**
+ * Whether the table's stage can act on this branch, for a precheck record without `tin` only (the
+ * human's answer (a) of 12-04): the marker in `pin.head` or at the root, the marker deleted by the
+ * branch, or a sidecar that is not absent. A table input that does not read is "cannot tell" — true,
+ * the stopping side. Used for that one branch of compatibility and never for the verdict (steps 1〜6
+ * are table-read.mjs judgeTableAt's).
+ */
+export function tableActs(input) {
+  if (input.state !== 'read') return true;
+  const { head, root, deleted } = input.marks;
+  return head !== 'absent' || (root !== null && root !== 'absent') || deleted || input.reads.sidecar.state !== 'absent';
+}
+
+/**
+ * The compare at one operation of merge-pr / publish-pr (#4664 r4 §3.3〜§3.4, r4.1 P1-2, r4.2 §1〜§2;
+ * a push — its first try and each retry —, `gh pr create`, `gh pr merge`): the table's input read
+ * again on the pin (table-read.mjs readTableInput) and held to the precheck's record.
+ *
+ *   - the record without `tin` (one taken before r4, or none): passes only on a branch where the
+ *     table's stage cannot act (tableActs; the human's answer (a)), else stops;
+ *   - otherwise HEAD read again must still be `pin.head`, the PR's base (`prBase`, when there is a PR)
+ *     must be `pin.baseRef`'s branch, and the fingerprint now must equal the record's. A difference,
+ *     or an input that does not read, stops.
+ *
+ * A stop is `problem`, a line starting `table: `; the caller writes it and does nothing after this
+ * point (no push, no PR, no merge, no ok record). The precheck is never run again for it (Q1): the
+ * operator runs it. `input` is the read (the waiver is taken from it: r4 §3.5). The table is not
+ * judged here.
+ *
+ * @param {{ run: Function, worktree: string, pin: { head: string, baseOid: string, baseRef: string }, issue: number,
+ *   item?: string | null, record: { note?: string } | null | undefined, prBase?: string | null }} expected
+ * @returns {{ problem: string | null, input: ReturnType<typeof readTableInput> }}
+ */
+export function assertTableInput({ run, worktree, pin, issue, item = null, record, prBase = null }) {
+  const input = readTableInput({ run, worktree, pin, issue, item });
+  const stop = (why) => ({ problem: `table: ${why}; precheck again on ${pin.baseRef}`, input });
+  const recorded = recordedTin(record);
+  if (recorded === null) {
+    if (!tableActs(input)) return { problem: null, input };
+    if (input.state !== 'read') return stop(`the table input is ${input.state} (${input.why}) and the precheck record has no tin`);
+    return stop(`the precheck record of ${pin.head.slice(0, 7)} has no tin (the fingerprint of the table input) and the table acts on this branch`);
+  }
+  const headNow = commitOid(run, worktree, 'HEAD');
+  if (headNow !== pin.head) return stop(`HEAD moved from ${pin.head.slice(0, 7)} to ${headNow.slice(0, 7)}`);
+  if (prBase !== null && prBase !== branchOfRef(pin.baseRef)) return stop(`the PR's base is ${prBase}, judged on ${pin.baseRef}`);
+  if (input.state !== 'read') return stop(`the table input is ${input.state} (${input.why})`);
+  if (input.tin !== recorded) return stop(`the table input changed since the precheck (${recorded.slice(0, 12)} → ${input.tin.slice(0, 12)})`);
+  return { problem: null, input };
+}
+
+/**
+ * The waiver of the table contract (`risk: { none }`) in the sidecar of a table input that read
+ * (assertTableInput's `input`; r4 §3.5: the value the fingerprint was made of, not a second read):
+ * the reason on one line, or null without a waiver.
+ *
  * @returns {string | null}
  */
-export function tableRecheck(record, { run, worktree, issue, item = null }) {
-  const base = recordedOption(record, 'base') ?? 'origin/develop';
-  const judged = judgeTableAt({ run, worktree, base, issue, item });
-  if (judged.verdict !== 'fail') return null;
-  const codes = [...new Set(judged.reasons.map((reason) => reason.code))].join(',');
-  return `table: the table contract fails now on ${base}...HEAD (${codes}: ${judged.reasons[0]?.message ?? ''}); precheck again`;
-}
-
-/**
- * The waiver of `worktree`'s table contract (`risk: { none }` in the sidecar of `issue`), read by the
- * read layer before anything is pushed (#4664 r3 §3, P2-3): `reason` on one line, or null without a
- * waiver; `problem` when the sidecar cannot be read or is of another shape — publish stops then
- * rather than open a PR whose body leaves a waiver out.
- *
- * @returns {{ reason: string | null, problem: string | null }}
- */
-export function tableWaiver(worktree, issue) {
-  const sidecar = readSidecarFile(worktree, issue);
-  if (sidecar.state === 'unreadable' || sidecar.state === 'malformed') {
-    return { reason: null, problem: `the table contract's sidecar of #${issue} is ${sidecar.state}: ${sidecar.why}` };
-  }
-  const reason = sidecar.state === 'read' ? sidecar.value.risk?.none : null;
-  return { reason: typeof reason === 'string' && reason.trim() !== '' ? reason.replace(/\s+/g, ' ').trim() : null, problem: null };
+export function tableWaiver(input) {
+  const reason = input.state === 'read' ? input.sidecar?.risk?.none : null;
+  return typeof reason === 'string' && reason.trim() !== '' ? reason.replace(/\s+/g, ' ').trim() : null;
 }
 
 /**
@@ -451,10 +487,10 @@ export function tableWaiver(worktree, issue) {
  * checked the code with them. A record without `env=` (taken before H-8) is
  * used as before and `env.warn` says so.
  *
- * With `env`, a passed precheck taken with another table contract than the worktree's sidecar now
- * (#4664, tableStale) is a missing precheck too. With `env.run` (publish-pr, merge-pr) the table is
- * also judged again where it stands (tableRecheck, #4664 r3 §3): one that fails now is a reason
- * `table: …`. `env.table === false` (merge-train) judges no table.
+ * The table contract is not read here (#4664 r4 §3.3): merge-pr and publish-pr compare the
+ * fingerprint of its input at each operation (assertTableInput); the train judges no table and says
+ * so with `env.table === false`. `env.precheck` is handed the precheck record judged here (R6), so
+ * publish-pr compares the fingerprint with the same record without picking one of its own.
  *
  * With `env.defer` (merge-pr.mjs, #3883 N10), a verify of an earlier HEAD that
  * differs from now only in those inputs, with no such precheck yet, is handed
@@ -463,7 +499,7 @@ export function tableWaiver(worktree, issue) {
  * (the models, the local settings, `node_modules`'s location) is still missing.
  *
  * @param {{ runDir: string, worktree: string, home: string, warn?: (line: string) => void, defer?: (reason: string) => void,
- *   run?: Function, table?: boolean }} [env]
+ *   table?: boolean, precheck?: (record: object | null) => void }} [env]
  */
 export function missingRecords(records, issue, heads, item, env) {
   const stages = latestByStage(records, issue, item);
@@ -471,6 +507,8 @@ export function missingRecords(records, issue, heads, item, env) {
   // hand (#4589) nor a later line of another HEAD (#4617 run-log.mjs precheckFor, role gate).
   // precheck-reader: R6
   const precheck = precheckFor(records, { issue, item, role: 'gate', head: heads.head });
+  // publish-pr compares the table input with this very record at its operations (#4664 r4 §3.3).
+  env?.precheck?.(precheck ?? null);
   if (precheck) stages.precheck = precheck;
   else delete stages.precheck;
   const where = env ? { runDir: env.runDir, worktree: env.worktree, home: env.home } : null;
@@ -480,15 +518,6 @@ export function missingRecords(records, issue, heads, item, env) {
   return REQUIRED_RECORDS.map(({ stage, why }) => {
     const reason = unmetStage(stage, stages[stage], heads);
     if (reason) return `${reason} (${why})`;
-    if (stage === 'precheck' && where && tableStale(stages.precheck, env.worktree, issue)) {
-      const was = recordedTableHash(stages.precheck) ?? 'none';
-      const now = currentTableHash(env.worktree, issue) ?? 'none';
-      return `precheck: the table contract changed since ${was} (now ${now}); precheck again (${why})`;
-    }
-    if (stage === 'precheck' && where && env.run && env.table !== false) {
-      const table = tableRecheck(stages.precheck, { run: env.run, worktree: env.worktree, issue, item: item ?? null });
-      if (table) return `${table} (${why})`;
-    }
     if (!ENV_BOUND_STAGES.includes(stage) || !where) return null;
     const record = stages[stage];
     const coveredByPrecheck = stage === 'verify' && record.head !== heads.head && precheckNow;

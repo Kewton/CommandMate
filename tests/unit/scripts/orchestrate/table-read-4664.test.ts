@@ -40,10 +40,14 @@ type Run = (command: string, args: string[], opts?: { cwd?: string }) => { statu
 
 interface TableRead {
   readMarkerAt: (run: Run, worktree: string, rev: string) => Read<'blob'>;
-  readOwnCommits: (run: Run, worktree: string, base: string) => Read<string[]>;
-  readBranchChanges: (run: Run, worktree: string, base: string) => Read<Array<{ path: string; status: string }>>;
+  // table-change: r4.2 §1 — the head is the pin's OID, handed in (table-read.mjs never names the symbolic HEAD).
+  readOwnCommits: (run: Run, worktree: string, base: string, head?: string) => Read<string[]>;
+  readBranchChanges: (run: Run, worktree: string, base: string, head?: string) => Read<Array<{ path: string; status: string }>>;
   readSidecarFile: (worktree: string, issue: number, deps?: { fs?: typeof fs }) => SidecarRead;
 }
+
+/** The pin's head the readers are handed (r4.2 §1). */
+const PIN_HEAD = '5'.repeat(40);
 
 /** table-read.mjs, loaded by its path (it is r3's step 2). */
 async function tableRead(): Promise<TableRead> {
@@ -126,8 +130,9 @@ describe('readOwnCommits: the first-parent, non-merge commits of base..HEAD, old
   it('asks git rev-list --reverse --first-parent --no-merges base..HEAD', async () => {
     const { readOwnCommits } = await tableRead();
     const { run, calls } = answering({ status: 0, stdout: '' });
-    readOwnCommits(run, WT, 'develop');
-    expect(calls).toEqual([['git', '-C', WT, 'rev-list', '--reverse', '--first-parent', '--no-merges', 'develop..HEAD']]);
+    // table-change: r4.2 §1 — base..<the pin's head>, never base..HEAD.
+    readOwnCommits(run, WT, 'develop', PIN_HEAD);
+    expect(calls).toEqual([['git', '-C', WT, 'rev-list', '--reverse', '--first-parent', '--no-merges', `develop..${PIN_HEAD}`]]);
   });
 
   it('exit 0 with commits → read, in order', async () => {
@@ -161,8 +166,9 @@ describe('readBranchChanges: base...HEAD by git diff -z --name-status --no-renam
   it('asks git -c core.quotePath=false diff -z --name-status --no-renames base...HEAD', async () => {
     const { readBranchChanges } = await tableRead();
     const { run, calls } = answering({ status: 0, stdout: '' });
-    readBranchChanges(run, WT, 'develop');
-    expect(calls).toEqual([['git', '-C', WT, '-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', 'develop...HEAD']]);
+    // table-change: r4.2 §1 — base...<the pin's head>, never base...HEAD.
+    readBranchChanges(run, WT, 'develop', PIN_HEAD);
+    expect(calls).toEqual([['git', '-C', WT, '-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', `develop...${PIN_HEAD}`]]);
   });
 
   it('NUL pairs of A C M T D → read, the names as git wrote them (a space, ", a newline, 日本語)', async () => {

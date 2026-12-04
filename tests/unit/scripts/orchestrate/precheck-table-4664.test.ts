@@ -59,13 +59,16 @@ describe('M1 (I1, I4): the harness of precheck.test.ts — nothing of develop mo
    * the calls of a branch without the marker gain those two (r2 read nothing); the checks, the note
    * and the exit stay develop's (I1).
    */
+  // table-change: r4.2 §1 — HEAD and the base are resolved once (`rev-parse --verify <rev>^{commit}`) and the
+  // table's reads name those OIDs (this fake answers every rev-parse with HEAD, so the base's OID is HEAD's too).
   const DEVELOP_GIT_CALLS = [
-    ['-C', '/wt', 'rev-parse', 'HEAD'],
+    ['-C', '/wt', 'rev-parse', '--verify', 'HEAD^{commit}'],
+    ['-C', '/wt', 'rev-parse', '--verify', 'origin/develop^{commit}'],
     ['-C', '/wt', 'status', '--porcelain', '-z'],
     ['-C', '/wt', 'diff', '--name-only', '--no-renames', '--diff-filter=ACMR', 'origin/develop...HEAD'],
     ['-C', '/wt', 'diff', '--name-only', '--no-renames', '--diff-filter=D', 'origin/develop...HEAD'],
-    ['-C', '/wt', 'ls-tree', '-z', 'HEAD', '--', 'scripts/orchestrate/table-gate.json'],
-    ['-C', '/wt', '-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', 'origin/develop...HEAD'],
+    ['-C', '/wt', 'ls-tree', '-z', HEAD, '--', 'scripts/orchestrate/table-gate.json'],
+    ['-C', '/wt', '-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', `${HEAD}...${HEAD}`],
     ['-C', '/wt', 'log', '--first-parent', '--format=%H %P', '-n', '50', HEAD],
     ['-C', '/wt', 'diff-tree', '--no-commit-id', '--name-only', '-r', HEAD],
     ['-C', '/wt', 'diff', '--unified=0', '--no-color', 'origin/develop...HEAD', '--', 'tests'],
@@ -286,7 +289,10 @@ describe('judged: the step table (M2〜M4, M9)', () => {
     expect(r.code, r.err).toBe(0);
     expect(parseNote(r.note).table).toBe('ok');
     expect(stepsOf(r.note)).toEqual([...STEPS, 'table']);
-    expect(optsOf(r.note)).toBe(`opts=base:develop,kind:-,metrics:false,allow-removed:false,build:false,table:${sidecarHash(DECLARED)}`);
+    // table-change: r4 Q2 — the fingerprint of the table's input (`,tin:<sha256>`) follows the sidecar's hash.
+    expect(optsOf(r.note)).toMatch(
+      new RegExp(`^opts=base:develop,kind:-,metrics:false,allow-removed:false,build:false,table:${sidecarHash(DECLARED)},tin:[0-9a-f]{64}$`)
+    );
   });
 
   it('M3: the table step runs nothing (no command beyond the checks of today)', () => {
@@ -312,7 +318,8 @@ describe('judged: the step table (M2〜M4, M9)', () => {
     expect(r.note).toContain(`table=ok table-waiver=${waiver}`);
     expect(parseNote(r.note)).toMatchObject({ table: 'ok' });
     expect(parseNote(r.note)).not.toHaveProperty('table-waiver');
-    expect(optsOf(r.note).endsWith(`,table:${sidecarHash(WAIVED)}`)).toBe(true);
+    // table-change: r4 Q2 — `,tin:<sha256>` follows the sidecar's hash.
+    expect(optsOf(r.note)).toMatch(new RegExp(`,table:${sidecarHash(WAIVED)},tin:[0-9a-f]{64}$`));
   });
 
   it('M9: --heavy-to-ci judges the table as always (table=ok, not ci)', () => {
@@ -339,17 +346,24 @@ describe('the reuse of precheck\'s own record (R1, I9: M6〜M8)', () => {
     const again = precheck(repo);
     expect(again.out).not.toMatch(/reused: ok at /);
     expect(again.checks.length).toBeGreaterThan(0);
-    expect(optsOf(again.note).endsWith(`,table:${sidecarHash(DECLARED)}`)).toBe(true);
+    // table-change: r4 Q2 — `,tin:<sha256>` follows the sidecar's hash.
+    expect(optsOf(again.note)).toMatch(new RegExp(`,table:${sidecarHash(DECLARED)},tin:[0-9a-f]{64}$`));
   });
 
-  it('M7: only the sidecar\'s key changed (a re-instruction r2 → r3) — reused', () => {
+  // table-change: r4 Q2 — r3's 'M7: only the sidecar's key changed (a re-instruction r2 → r3) — reused' is replaced:
+  // the fingerprint holds the sha256 of the whole sidecar (r4.2 §2), so a key that changed is another input.
+  it('M7 (r4 Q2): only the sidecar\'s key changed — not reused, the fingerprint is another', () => {
     const repo = tableFirst();
-    expect(precheck(repo).code).toBe(0);
+    const first = precheck(repo);
+    expect(first.code).toBe(0);
     sidecar(repo, { ...DECLARED, key: '4664-x-r3' });
     const again = precheck(repo);
-    expect(again.code).toBe(0);
-    expect(again.out).toMatch(/reused: ok at /);
-    expect(again.checks).toEqual([]);
+    expect(again.code, again.err).toBe(0);
+    expect(again.out).not.toMatch(/reused: ok at /);
+    expect(again.out).toMatch(/was taken on another fingerprint of the table input \(tin\)/);
+    const tinOf = (note: string) => /,tin:([0-9a-f]{64})/.exec(optsOf(note))?.[1];
+    expect(tinOf(again.note)).toBeDefined();
+    expect(tinOf(again.note)).not.toBe(tinOf(first.note));
   });
 
   it('M8: the sidecar\'s risk changed — not reused, judged again', () => {
@@ -360,7 +374,8 @@ describe('the reuse of precheck\'s own record (R1, I9: M6〜M8)', () => {
     const again = precheck(repo);
     expect(again.out).not.toMatch(/reused: ok at /);
     expect(again.code, again.err).toBe(0);
-    expect(optsOf(again.note).endsWith(`,table:${sidecarHash(changed)}`)).toBe(true);
+    // table-change: r4 Q2 — `,tin:<sha256>` follows the sidecar's hash.
+    expect(optsOf(again.note)).toMatch(new RegExp(`,table:${sidecarHash(changed)},tin:[0-9a-f]{64}$`));
   });
 });
 

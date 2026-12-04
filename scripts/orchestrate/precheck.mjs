@@ -21,12 +21,15 @@
  *                  scripts/orchestrate/table-gate.json at its root, and a change in the five areas or a
  *                  declaration in the sidecar. Internal: git and file reads only, through the read
  *                  layer (an input that cannot be read is a fail, never "absent"). `table=ok|fail`; a
- *                  waiver adds `table-waiver=<sha256 of the reason, 12>`, and the options token ends
- *                  `,table:<sidecar hash | unreadable | malformed>` whenever the worktree has a sidecar
- *                  (merge-pr / publish-pr compare it with the sidecar now, pr-common.mjs tableStale).
+ *                  waiver adds `table-waiver=<sha256 of the reason, 12>`. The options token ends
+ *                  `,table:<sidecar hash | unreadable | malformed>` whenever the worktree has a sidecar,
+ *                  and `,tin:<sha256>` — the fingerprint of the table's input read on the pin
+ *                  (table-read.mjs readTableInput; r4 Q2) — whenever that input reads: merge-pr and
+ *                  publish-pr compare it at each operation (pr-common.mjs assertTableInput). A sidecar
+ *                  that cannot be read or is of another shape fails whatever the marker says (Q6).
  *                  The table check itself (step 7) goes to the log under `## table notes` and never
- *                  fails the step. An ok record is never reused over a table that fails now (R1).
- *                  merge-train passes `table: false`: the train judges no table.
+ *                  fails the step. An ok record is never reused over a table that fails now, nor over
+ *                  another `tin` (R1). merge-train passes `table: false`: the train judges no table.
  *
  * A wide `related` / `tests` step runs under the machine-wide `cpu.heavy` lock
  * the verify gates `unit` / `integration` / `unit-related` hold (Issue #3884
@@ -82,7 +85,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, findLatest, precheckFor, readRecords } from './run-log.mjs';
-import { itemOption, workHeadOf } from './pr-common.mjs';
+import { itemOption, recordedTin, resolvePin, tableActs, workHeadOf } from './pr-common.mjs';
 import { dirtyPaths } from './dirty-tree.mjs';
 import { allocateLog, executionKey, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest, verifyEnvState } from './env-manifest.mjs';
@@ -686,7 +689,10 @@ export function main(argv, deps = {}) {
   const name = `#${issue}${item ? `/${item}` : ''}`;
 
   try {
-    const head = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
+    // HEAD and the base resolved once (#4664 r4.2 §1): the record names pin.head, and the table is read
+    // on the pin. The train (table: false) judges no table and reads HEAD as before.
+    const pin = deps.table === false ? null : resolvePin(run, o.worktree, o.base);
+    const head = pin ? pin.head : git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
     const short = head.slice(0, 7);
     const dirty = dirtyPaths(run, o.worktree);
     if (dirty.length > 0) {
@@ -710,13 +716,18 @@ export function main(argv, deps = {}) {
     );
     // The table contract (#4664): judged only on a branch whose root has the marker, every time (R1).
     // The read layer reads its own inputs (git and file reads only), never the lists above.
-    const table = deps.table === false ? null : judgeTableAt({ run, worktree: o.worktree, base: o.base, issue, item });
+    const table = pin === null ? null : judgeTableAt({ run, worktree: o.worktree, base: o.base, pin, issue, item });
     const judged = table !== null && table.verdict !== 'not-applicable';
     if (judged) plan.table = { command: null, reason: 'internal' };
     const steps = [...STEPS, ...OPTIONAL_STEPS.filter((step) => plan[step]), ...(judged ? ['table'] : [])];
     const toRun = steps.filter((step) => plan[step].command !== null || step === 'removed-tests' || step === 'table');
-    // The sidecar the result was judged with: R1 here, R2 (merge-pr) and R6 (pr-common tableStale) compare it.
-    const opts = `${optionsToken(o)}${table?.hash ? `,table:${table.hash}` : ''}`;
+    // The sidecar the result was judged with (`table:`), and the fingerprint of the table's input
+    // (`tin:`, #4664 r4 Q2) that merge-pr (R2) and publish-pr (R6) compare at their operations —
+    // written where the table's stage can act (pr-common.mjs tableActs). A branch where it cannot
+    // keeps the record of today: a record without `tin` is let through there and only there (the
+    // human's answer (a)), so leaving it out says the same and moves nothing of develop.
+    const tin = table?.tin && tableActs(table.input) ? table.tin : null;
+    const opts = `${optionsToken(o)}${table?.hash ? `,table:${table.hash}` : ''}${tin ? `,tin:${tin}` : ''}`;
 
     const { records } = readRecords(o.runDir, o.issues);
     const home = deps.home ?? os.homedir();
@@ -731,20 +742,27 @@ export function main(argv, deps = {}) {
       // precheck-reader: R1
       const previous = precheckFor(records, { issue, item, role: 'gate', head });
       // An ok record never covers a table that fails now (#4664 r3 §3 P1-1): judged above, every time.
+      // Nor one taken on another table input (r4 Q2): its `tin` must be the one now. A record without
+      // `tin` (before r4) is reused only where the table's stage cannot act (the human's answer (a)).
+      const tinThen = previous ? recordedTin(previous) : null;
+      const otherInput = table !== null && tinThen !== tin;
       if (previous && previous.result === 'ok' && table?.verdict === 'fail') {
         log(`precheck ${name}: the ok record at ${short} is not reused — the table contract fails now (${[...new Set(table.reasons.map((reason) => reason.code))].join(',')})`);
       } else if (previous && previous.result === 'ok') {
         const done = parseNote(previous.note);
         // A step left to CI counts as done only for another --heavy-to-ci precheck (#4265).
         const missing = toRun.filter((step) => done[step] !== 'ok' && !(o.heavyToCi && plan[step].heavy && done[step] === TO_CI));
-        const sameOptions = (previous.note ?? '').split(/\s+/).includes(opts);
+        // The fingerprint is held above; the other options are the token's.
+        const withoutTin = (token) => token.replace(/,tin:[0-9a-f]+/, '');
+        const sameOptions = (previous.note ?? '').split(/\s+/).map(withoutTin).includes(withoutTin(opts));
         // The result holds for the environment it was taken in (#3883 N9); one from before env= is reused with a warning.
         const env = verifyEnvState(previous, where);
         // And for the work HEAD it named: one an earlier rule chose (#4076: W under a merge whose
         // own change could not be judged) is written again, or `status` keeps reading it.
         const recordedWorkHead = previous.workHead ?? previous.head;
         const sameWorkHead = recordedWorkHead === workHead;
-        if (missing.length === 0 && sameOptions && sameWorkHead && env.state !== 'changed' && env.state !== 'missing') {
+        const sameEnv = env.state !== 'changed' && env.state !== 'missing';
+        if (missing.length === 0 && sameOptions && sameWorkHead && sameEnv && !otherInput) {
           if (env.state === 'unrecorded') log(`  warning: precheck at ${short}: ${env.detail}`);
           log(`precheck ${name} reused: ok at ${short} (${previous.at}) — pass --force to run again`);
           return 0;
@@ -755,7 +773,9 @@ export function main(argv, deps = {}) {
             ? `did not run ${missing.join(', ')}`
             : !sameWorkHead
               ? `named the work HEAD ${recordedWorkHead.slice(0, 7)}, now ${workHead.slice(0, 7)}`
-              : `was taken in another environment (${env.state} — ${env.detail})`;
+              : !sameEnv
+                ? `was taken in another environment (${env.state} — ${env.detail})`
+                : `was taken on ${tinThen === null ? 'no fingerprint' : 'another fingerprint'} of the table input (tin)`;
         log(`precheck ${name}: the ok record at ${short} ${why} — running`);
       }
     }

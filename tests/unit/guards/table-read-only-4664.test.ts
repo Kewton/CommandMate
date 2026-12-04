@@ -13,8 +13,9 @@
  * ## What this guard holds (an allow-list, read from TypeScript's syntax tree)
  *
  *   1. The judging functions — table-contract.mjs `judgeTable` / `checkTable` / `tableNotes`,
- *      table-read.mjs `judgeTableAt`, pr-common.mjs `tableStale` / `currentTableHash` /
- *      `tableWaiver` / `tableRecheck` — call nothing but: functions declared inside them, the
+ *      table-read.mjs `judgeTableAt`, pr-common.mjs `assertTableInput` / `tableActs` / `tableWaiver`
+ *      (table-change: r4 — R2・R6 compare the fingerprint; r3's `tableStale` / `currentTableHash` /
+ *      `tableRecheck` are gone) — call nothing but: functions declared inside them, the
  *      top-level functions of their own module (held to the same rule, transitively), the read
  *      layer's readers (table-read.mjs `read…`), the imports named below, and a few globals. No
  *      `fs` / `child_process` binding is named in them; no call is made by a name of the file
@@ -28,8 +29,9 @@
  *      writers (contract.mjs, table-contract.mjs writeSidecar / removeSidecar) are listed with their
  *      reasons. `readSidecar` (kept for develop's test of PR-2a) is named by nobody.
  *   4. Every production call of `judgeTable` passes `{ through: 'contract' }`; `judgeTableAt` is
- *      handed neither `changed` nor `deleted`; publish-pr and merge-pr hand `missingRecords` their
- *      `run` (R6 judges again), merge-train hands it `table: false` (the train judges no table).
+ *      handed neither `changed` nor `deleted`; publish-pr and merge-pr hand `missingRecords` no `run`
+ *      (table-change: r4 §3.3 — the table is compared at the operations, assertTableInput, never
+ *      judged again in missingRecords), merge-train hands it `table: false` (the train judges no table).
  *
  * Each rule has a positive control on a synthetic source and on a mutated copy of the real file: a
  * forbidden call put in, a `catch` that answers absent, an alias outside the function.
@@ -337,15 +339,20 @@ const READ_POLICY: Policy = {
   isReader,
 };
 
-/** pr-common.mjs: R2・R6's helpers take the read layer's answers. */
+/** pr-common.mjs: R2・R6's helpers take the read layer's answers (table-change: r4 — no table-contract.mjs import is left). */
 const PR_COMMON_POLICY: Policy = {
-  imports: { 'table-read.mjs': '*', 'table-contract.mjs': ['sidecarHash'] },
+  imports: { 'table-read.mjs': '*' },
+  exempt: {
+    // Q3 of r4.1 (human 12-04): at each operation HEAD is read again and only compared with pin.head; no verdict is made of it.
+    commitOid:
+      'r4.2 §1・Q3: 操作の点で HEAD を `rev-parse --verify HEAD^{commit}` で 1 回読み直し、pin.head と等しいかを比べるだけ（判定の段 1〜6 には使わない）。表の入力は readTableInput で読む',
+  },
 };
 
 const TARGETS: Array<{ file: string; names: readonly string[]; policy: Policy }> = [
   { file: `${ORCH}/table-contract.mjs`, names: ['judgeTable', 'checkTable', 'tableNotes'], policy: CONTRACT_POLICY },
   { file: `${ORCH}/table-read.mjs`, names: ['judgeTableAt'], policy: READ_POLICY },
-  { file: `${ORCH}/pr-common.mjs`, names: ['tableStale', 'currentTableHash', 'tableWaiver', 'tableRecheck'], policy: PR_COMMON_POLICY },
+  { file: `${ORCH}/pr-common.mjs`, names: ['assertTableInput', 'tableActs', 'tableWaiver'], policy: PR_COMMON_POLICY },
 ];
 
 /** Where TABLE_GATE_MARKER / sidecarPath may be named outside table-read.mjs: a writer, a definition, a message. */
@@ -610,6 +617,7 @@ function propertiesOf(mod: ModuleInfo, arg: ts.Expression | undefined): string[]
 }
 
 describe('4. the call sites: judgeTable through the contract, judgeTableAt without lists, R6 with its run', () => {
+  // table-change: r4 §3.3 — the describe's name is r3's; missingRecords is now handed no run (the its below).
   it('every call of judgeTable in scripts/ (but judgeWithReaders\'s) passes { through: \'contract\' }', () => {
     const offenders: string[] = [];
     let seen = 0;
@@ -657,13 +665,22 @@ describe('4. the call sites: judgeTable through the contract, judgeTableAt witho
   });
 
   for (const file of [`${ORCH}/publish-pr.mjs`, `${ORCH}/merge-pr.mjs`]) {
-    it(`${file}: every missingRecords call hands its run (R6 judges the table again)`, () => {
+    it(`${file}: no missingRecords call hands a run (r4 §3.3: R2・R6 compare the fingerprint at the operations, assertTableInput)`, () => {
       const mod = analyse(file, read(file));
       const calls = callsOf(mod, 'missingRecords');
       expect(calls.length).toBeGreaterThan(0);
-      for (const call of calls) expect(propertiesOf(mod, call.arguments[4])).toContain('run');
+      for (const call of calls) expect(propertiesOf(mod, call.arguments[4])).not.toContain('run');
+      expect(callsOf(mod, 'assertTableInput').length).toBeGreaterThan(0);
     });
   }
+
+  it('positive control: a copy of publish-pr.mjs whose missingRecords call hands its run again is seen', () => {
+    const file = `${ORCH}/publish-pr.mjs`;
+    const text = read(file).replace(/warn: log, precheck:/, 'warn: log, run, precheck:');
+    expect(text).not.toBe(read(file));
+    const mod = analyse(file, text);
+    expect(callsOf(mod, 'missingRecords').some((call) => propertiesOf(mod, call.arguments[4]).includes('run'))).toBe(true);
+  });
 
   it(`${ORCH}/merge-train.mjs: missingRecords is handed table: false (the train judges no table; PM 12-02 (2))`, () => {
     const file = `${ORCH}/merge-train.mjs`;
