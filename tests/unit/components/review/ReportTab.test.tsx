@@ -12,6 +12,12 @@ import React from 'react';
 // Mock review-config
 vi.mock('@/config/review-config', () => ({
   SUMMARY_ALLOWED_TOOLS: ['claude', 'codex', 'copilot'],
+  // Issue #4712: ReportTab reads its Model placeholder from this table.
+  SUMMARY_MODEL_PLACEHOLDER_KEYS: {
+    claude: 'report.modelPlaceholder',
+    codex: 'report.modelPlaceholder',
+    copilot: 'report.modelPlaceholder',
+  },
   MAX_USER_INSTRUCTION_LENGTH: 1000,
   MAX_TEMPLATES: 5,
   MAX_TEMPLATE_NAME_LENGTH: 100,

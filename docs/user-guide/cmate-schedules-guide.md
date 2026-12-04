@@ -292,7 +292,7 @@ CLI Tool 列は opencode に限り**フラグの並び**を受け付けます（
 > 設計上の理由は `docs/design/opencode-server-live-verification.md` §15.7 を参照してください。
 
 > **Note:** `commandmate report generate --tool` に opencode が入りました（Issue #2044）。
-> `SUMMARY_ALLOWED_TOOLS` は claude / codex / copilot / antigravity / opencode で、既定は `claude` のままです。
+> `SUMMARY_ALLOWED_TOOLS` は claude / codex / copilot / antigravity / opencode / opencode-v2 で、既定は `claude` のままです。
 
 ### vibe-local
 

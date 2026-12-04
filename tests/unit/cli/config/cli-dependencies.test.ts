@@ -135,12 +135,26 @@ describe('getOptionalDependencies', () => {
     expect(opencode?.required).toBe(false);
   });
 
+  // Issue #4712: `commandmate init` named `opencode` only, so a V2-only machine
+  // reported nothing for `opencode2`.
+  // Compared whole: both OpenCode rows, in order, every field. The filter by
+  // name prefix is the one narrowing — the other rows belong to their own
+  // Issues and are pinned by their own tests. The V1 row is the negative
+  // control (unchanged), and a duplicate or an extra field fails the array.
+  it('should include OpenCode V2 CLI as optional, probing `opencode2`', () => {
+    expect(DEPENDENCIES.filter(d => d.name.startsWith('OpenCode'))).toEqual([
+      { name: 'OpenCode CLI', command: 'opencode', versionArg: '--version', required: false },
+      { name: 'OpenCode V2 CLI', command: 'opencode2', versionArg: '--version', required: false },
+    ]);
+  });
+
   it('should keep every agent CLI optional so init cannot start failing on them', () => {
     const agentCliNames = [
       'Claude CLI',
       'gh CLI',
       'GitHub Copilot CLI',
       'OpenCode CLI',
+      'OpenCode V2 CLI',
       'Codex CLI',
       // Issue #2301
       'Gemini CLI',

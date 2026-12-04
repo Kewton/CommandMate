@@ -231,5 +231,26 @@ describe('PreflightChecker', () => {
       const hint = PreflightChecker.getInstallHint('unknown-dep');
       expect(hint).toContain('Please install');
     });
+
+    // Issue #4712: the generic fallback would say "Please install OpenCode V2
+    // CLI", which does not tell the reader the package.
+    // The whole hint, so a different package name (e.g. `@opencode/cli-typo`)
+    // is a string mismatch rather than a passing substring.
+    it('names @opencode/cli for OpenCode V2 CLI', () => {
+      expect(PreflightChecker.getInstallHint('OpenCode V2 CLI')).toEqual(
+        'Install with: npm install -g @opencode/cli'
+      );
+    });
+
+    // Negative controls on the same `getInstallHint`: the V1 row keeps its own
+    // package, and an unknown name still gets the generic fallback, whole.
+    it('keeps the V1 hint and the generic fallback unchanged (#4712 controls)', () => {
+      expect(PreflightChecker.getInstallHint('OpenCode CLI')).toEqual(
+        'Install with: npm install -g opencode-ai'
+      );
+      expect(PreflightChecker.getInstallHint('OpenCode V3 CLI')).toEqual(
+        'Please install OpenCode V3 CLI'
+      );
+    });
   });
 });

@@ -63,6 +63,16 @@ export const DEPENDENCIES: DependencyCheck[] = [
     versionArg: '--version',
     required: false,
   },
+  // Issue #4712: `@opencode/cli` registers both `opencode` and `opencode2`;
+  // `opencode2` is OpenCode V2's own binary (the V1 row above probes `opencode`,
+  // which on a V2-only machine is the V2 binary too). Without this row
+  // `commandmate init` said nothing about V2 even when it was installed.
+  {
+    name: 'OpenCode V2 CLI',
+    command: 'opencode2',
+    versionArg: '--version',
+    required: false,
+  },
   // Issue #2069: codex was the one agent CLI CommandMate drives that this list
   // never named, so `commandmate init` reported a version for claude, copilot
   // and opencode and said nothing at all about the tool most of this

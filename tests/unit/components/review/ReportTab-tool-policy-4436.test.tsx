@@ -10,6 +10,11 @@ import React from 'react';
 
 vi.mock('@/config/review-config', () => ({
   SUMMARY_ALLOWED_TOOLS: ['claude', 'antigravity'],
+  // Issue #4712: ReportTab reads its Model placeholder from this table.
+  SUMMARY_MODEL_PLACEHOLDER_KEYS: {
+    claude: 'report.modelPlaceholder',
+    antigravity: 'report.modelPlaceholder',
+  },
   MAX_USER_INSTRUCTION_LENGTH: 1000,
   MAX_TEMPLATES: 5,
   MAX_TEMPLATE_NAME_LENGTH: 100,

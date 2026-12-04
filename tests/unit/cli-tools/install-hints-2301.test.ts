@@ -283,6 +283,9 @@ describe('Issue #2301: init checks the binary the tool actually launches', () =>
     { row: 'Codex CLI', tool: () => new CodexTool() },
     { row: 'GitHub Copilot CLI', tool: () => new CopilotTool() },
     { row: 'OpenCode CLI', tool: () => new OpenCodeTool() },
+    // Issue #4712: V2's own binary. The V1 row probes `opencode`, which on a
+    // V2-only machine is V2 — this row is what names `opencode2`.
+    { row: 'OpenCode V2 CLI', tool: () => new OpenCodeV2Tool() },
     { row: 'Gemini CLI', tool: () => new GeminiTool() },
     { row: 'Antigravity CLI', tool: () => new AntigravityTool() },
     { row: 'Command Code CLI', tool: () => new CommandCodeTool() },

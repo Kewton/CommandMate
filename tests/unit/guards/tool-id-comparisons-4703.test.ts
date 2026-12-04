@@ -372,9 +372,6 @@ export const ALLOWLIST: Readonly<Record<string, readonly PinnedScope[]>> = {
   'src/components/new-task/NewTaskDialogParts.tsx': [
     { scope: 'ModelField', count: 1, sites: ["cliTool === 'copilot'"], reason: 'copilot has a switch-model hint and the others launch; a copy decision, tracked separately' },
   ],
-  'src/components/review/ReportTab.tsx': [
-    { scope: 'ReportTab', count: 1, sites: ["selectedTool === 'opencode'"], reason: '#4712: the review report selects a tool-specific transcript; feature branch, not the terminal surface (K13 §3-1 #11)' },
-  ],
   'src/components/roles/role-display.ts': [
     { scope: 'roleToolNoteKeys', count: 2, sites: ["cliToolId === 'opencode'", "cliToolId === 'opencode-v2'"], reason: 'K13 §3-1 #18: v1 and v2 each return their own role note by measurement (good example: both written)' },
   ],

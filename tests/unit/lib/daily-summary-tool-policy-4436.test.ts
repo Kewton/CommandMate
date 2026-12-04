@@ -173,3 +173,53 @@ describe('Issue #4436 I1a: the daily summary runs the tool it judged', () => {
     expect(mockExecuteClaudeCommand.mock.calls[0][2]).toBe('antigravity');
   });
 });
+
+/*
+ * Issue #4712 additions. Invariants (PM 12-04, test discrimination): each
+ * response body is compared whole with `toEqual` — only `createdAt` /
+ * `updatedAt` (wall-clock ISO strings) are matched by type — and the executor
+ * is compared as its whole `mock.calls`; the prompt (first argument) is matched
+ * by type because it is built from the chat messages and pinned elsewhere. The
+ * positive (`opencode-v2`) and the look-alike negative (`opencode-v3`) go
+ * through the same POST entry point on the same database.
+ */
+describe('Issue #4712: POST /api/daily-summary accepts opencode-v2', () => {
+  function post(body: unknown): Promise<Response> {
+    const request = new NextRequest('http://localhost:3000/api/daily-summary', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return POST(request) as Promise<Response>;
+  }
+
+  it('4712 A4/A5: opencode-v2 is not 400 and reaches the executor once', async () => {
+    const response = await post({ date: DATE, tool: 'opencode-v2' });
+
+    expect(response.status).toBe(200);
+    // No ledger rows today, so the saved body is exactly the model's answer.
+    expect(await response.json()).toEqual({
+      report: {
+        date: DATE,
+        content: 'A'.repeat(120),
+        generatedByTool: 'opencode-v2',
+        model: null,
+        createdAt: expect.any(String),
+        updatedAt: expect.any(String),
+      },
+      generated: true,
+    });
+    // 'default' is opencode-v2's schedule permission; 60 s the summary timeout.
+    expect(mockExecuteClaudeCommand.mock.calls).toEqual([
+      [expect.any(String), process.cwd(), 'opencode-v2', 'default', { timeoutMs: 60_000, model: undefined }],
+    ]);
+  });
+
+  it('4712: a made-up tool is still 400 and runs nothing', async () => {
+    const response = await post({ date: DATE, tool: 'opencode-v3' });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: 'Invalid tool. Allowed: claude, codex, copilot, antigravity, opencode, opencode-v2',
+    });
+    expect(mockExecuteClaudeCommand.mock.calls).toEqual([]);
+  });
+});

@@ -176,6 +176,11 @@ export class PreflightChecker {
       'Codex CLI': 'Install with: npm install -g @openai/codex',
       'GitHub Copilot CLI': 'Install with: npm install -g @github/copilot',
       'OpenCode CLI': 'Install with: npm install -g opencode-ai',
+      // Issue #4712: V2's distribution (`@opencode/cli`) registers both
+      // `opencode2` and `opencode`, while the V1 row above points at a
+      // different package (`opencode-ai`). The generic fallback ("Please
+      // install OpenCode V2 CLI") would not say which one to install.
+      'OpenCode V2 CLI': 'Install with: npm install -g @opencode/cli',
     };
 
     return hints[name] || `Please install ${name}`;

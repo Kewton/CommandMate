@@ -17,7 +17,12 @@ import { useTranslations } from 'next-intl';
 import ReportDatePicker from './ReportDatePicker';
 import { Button, Card, Input, RadioGroup, RadioGroupItem, Skeleton, Spinner, Textarea } from '@/components/ui';
 import { useConfirm } from '@/components/ui/ConfirmDialog';
-import { SUMMARY_ALLOWED_TOOLS, MAX_USER_INSTRUCTION_LENGTH } from '@/config/review-config';
+import {
+  SUMMARY_ALLOWED_TOOLS,
+  SUMMARY_MODEL_PLACEHOLDER_KEYS,
+  MAX_USER_INSTRUCTION_LENGTH,
+  type SummaryAllowedTool,
+} from '@/config/review-config';
 import { TOOLS_WITH_MODEL_SUPPORT } from '@/lib/cmate-cli-tool-parser';
 import { useReportGeneration } from '@/hooks/useReportGeneration';
 import { useGenerationStatus } from '@/hooks/useGenerationStatus';
@@ -82,6 +87,16 @@ export default function ReportTab() {
    * UI while the API happily accepted it.
    */
   const showModelInput = TOOLS_WITH_MODEL_SUPPORT.has(selectedTool);
+
+  /**
+   * Issue #4712: the placeholder comes from a table with a row per allowed tool
+   * rather than `selectedTool === 'opencode'`, which left opencode-v2 on the
+   * plain hint. `selectedTool` is the selector's value; a tool outside the
+   * allow-list cannot reach here, but the table read keeps the literal out of
+   * this file (#4703).
+   */
+  const modelPlaceholderKey =
+    SUMMARY_MODEL_PLACEHOLDER_KEYS[selectedTool as SummaryAllowedTool];
 
   const {
     mode,
@@ -253,11 +268,7 @@ export default function ReportTab() {
             <Input
               type="text"
               inputSize="sm"
-              placeholder={
-                selectedTool === 'opencode'
-                  ? t('report.modelPlaceholderOpencode')
-                  : t('report.modelPlaceholder')
-              }
+              placeholder={t(modelPlaceholderKey)}
               value={modelInput}
               onChange={(e) => setModelInput(e.target.value)}
               className="w-auto"

@@ -42,6 +42,10 @@ import { collectIssueInfos } from '@/lib/git/github-api';
 import { computeVibeMetrics, MS_PER_DAY } from '@/lib/metrics/vibe-metrics';
 import { withTimeout } from '@/lib/utils';
 import { OPENCODE_CLI_TOOL_ID } from '@/lib/hooks/sources/opencode/tool-id';
+import {
+  describeOpencodeV1Unavailable,
+  resolveOpencodeV1Executable,
+} from '@/lib/cli-tools/opencode-executable';
 import { CLI_TOOL_IDS, type CLIToolType } from '@/lib/cli-tools/types';
 import { decideToolPolicy, TOOL_POLICY_DENIED_MESSAGE, type ToolPolicyDecision } from '@/lib/tool-policy/policy';
 import { readUsageDeclaration } from '@/lib/tool-policy/declaration';
@@ -316,12 +320,36 @@ export interface OpencodeExportEntry {
  *   regardless of the working directory — measured, exporting a session
  *   belonging to one project from inside another — so this only decides which
  *   config applies
- * @returns The summary, or null when the export failed or failed the audit
+ * @param executable - Absolute path of an OpenCode 1.x binary, as resolved by
+ *   {@link resolveOpencodeV1Executable} (Issue #4712). Kept as the third
+ *   argument so the documented second argument stays `cwd`. Omitted only by
+ *   callers that have not resolved one; this then resolves it, so a bare
+ *   `opencode` name on `PATH` (which may be V2) is never launched directly.
+ * @returns The summary, or null when the export failed or failed the audit, or
+ *   when no OpenCode 1.x executable could be found
  */
 export async function exportOpencodeSessionSummary(
   sessionId: string,
-  cwd?: string
+  cwd?: string,
+  executable?: string
 ): Promise<OpencodeExportSummary | null> {
+  // Issue #4712: `@opencode/cli` registers both `opencode` and `opencode2`, so
+  // the bare name may be V2, which may not accept the `export --sanitize` used
+  // for V1 session writes (V2 compatibility is unverified, #4741). Resolve a
+  // 1.x binary by its `--version` answer; when there is none, skip rather than
+  // hand the V1 write path to V2. `collectOpencodeExportEntries` resolves once
+  // for the whole run and passes the path here; a direct call without one
+  // resolves.
+  let command = executable;
+  if (!command) {
+    try {
+      command = (await resolveOpencodeV1Executable()).executable?.path;
+    } catch {
+      command = undefined;
+    }
+  }
+  if (!command) return null;
+
   let stdout: string;
   try {
     // execFile, never exec: the session id reaches argv and a shell would give
@@ -334,7 +362,7 @@ export async function exportOpencodeSessionSummary(
     // buys nothing over the lines below.
     stdout = await new Promise<string>((resolve, reject) => {
       execFile(
-        'opencode',
+        command,
         ['export', '--sanitize', sessionId],
         {
           cwd,
@@ -469,11 +497,52 @@ export async function collectOpencodeExportEntries(
   const opencodeSessions = getAgentSessionCostsByDate(db, date).filter(
     (row) => row.cliToolId === OPENCODE_CLI_TOOL_ID
   );
+  // Issue #4712: no V1 rows means nothing to export, and the resolver must not
+  // run — its `--version` probes are the whole cost, and there is no reason to
+  // pay it for a day with no V1 sessions.
+  if (opencodeSessions.length === 0) {
+    return { entries: [], skipped: 0 };
+  }
+
   const selected = opencodeSessions.slice(0, OPENCODE_EXPORT_MAX_SESSIONS);
   const skipped = opencodeSessions.length - selected.length;
 
-  const entries: OpencodeExportEntry[] = [];
+  // Issue #4712: the deadline is set before the resolver runs, so the probe's
+  // time is charged against the section's budget rather than added on top of it.
   const deadline = Date.now() + OPENCODE_EXPORT_TOTAL_BUDGET_MS;
+
+  // Issue #4712: resolve exactly once, before the loop. `@opencode/cli`
+  // registers both `opencode` and `opencode2`, so the bare `opencode` name may
+  // be V2; the old `execFile('opencode', ...)` handed V2 the `export --sanitize`
+  // used for V1 session writes (V2 compatibility is unverified, #4741). When
+  // nothing on PATH answers 1.x, skip quietly — the
+  // section is additive, and the export's ordinary failures already leave it out
+  // without a report-level sentence.
+  let executable: string | undefined;
+  try {
+    const resolution = await resolveOpencodeV1Executable();
+    executable = resolution.executable?.path;
+    if (!executable) {
+      logger.warn('opencode-export-no-v1', {
+        date,
+        sessions: opencodeSessions.length,
+        reason: describeOpencodeV1Unavailable(resolution),
+      });
+    }
+  } catch (error) {
+    // The resolver promises never to reject; if that promise breaks, the report
+    // must still be generated (this section is optional).
+    logger.warn('opencode-export-no-v1', {
+      date,
+      sessions: opencodeSessions.length,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+  if (!executable) {
+    return { entries: [], skipped: 0 };
+  }
+
+  const entries: OpencodeExportEntry[] = [];
   let abandoned = 0;
   for (const [index, row] of selected.entries()) {
     if (Date.now() >= deadline) {
@@ -483,7 +552,7 @@ export async function collectOpencodeExportEntries(
       logger.warn('opencode-export-budget-exhausted', { date, abandoned });
       break;
     }
-    const summary = await exportOpencodeSessionSummary(row.sessionId);
+    const summary = await exportOpencodeSessionSummary(row.sessionId, undefined, executable);
     if (summary !== null) entries.push({ worktreeId: row.worktreeId, summary });
   }
   return { entries, skipped: skipped + abandoned };
