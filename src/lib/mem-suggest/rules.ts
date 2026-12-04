@@ -186,17 +186,21 @@ export function judgeSuggestions(m: SuggestMaterials): SuggestJudgement {
     )
   );
 
-  evaluated.push('decision_grant_expired');
-  push(
-    hitOf(
-      'decision_grant_expired',
-      own.filter((r) => {
-        const expiry = grantExpiry(r);
-        return expiry !== null && m.now >= expiry;
-      }),
-      (r) => [r.id, r.version]
-    )
-  );
+  // Issue #4354 PR1c (claude P2-2): the full list's only; quiet's line keeps its seven codes.
+  if (!m.full) skipped.push({ code: 'decision_grant_expired', reason: 'quiet_no_query' });
+  else {
+    evaluated.push('decision_grant_expired');
+    push(
+      hitOf(
+        'decision_grant_expired',
+        own.filter((r) => {
+          const expiry = grantExpiry(r);
+          return expiry !== null && m.now >= expiry;
+        }),
+        (r) => [r.id, r.version]
+      )
+    );
+  }
 
   // Results dropped because the item changed under the query: never a prompt (§3.2).
   skipped.push(...m.versionChanged);

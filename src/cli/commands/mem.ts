@@ -67,9 +67,9 @@ before it is promoted stays open as "unreflected".
 
 A decision needs a destination (--promote-to issue:#N | pr:#N | path:docs/<name>.md)
 or an expiry (--expires-at <ISO 8601 with offset>): a decision with an expiry and no
-destination is a grant. Its expiry is 5 minutes to 7 days from its creation (an update
-cannot push it past 7 days from the creation), and it is closed (time-passed) by the
-first list / check / brief after it. An expiry is added only to a decision made with
+destination is a grant. A grant's expiry is 5 minutes to 7 days from now on add, and
+5 minutes from now to 7 days after its creation on update (a decision with a destination
+has no range), and it is closed (time-passed) by the first list / check / brief after it. An expiry is added only to a decision made with
 one, and never together with --close-when (Issue #4354).
 
 Exit codes:
@@ -485,7 +485,7 @@ export function createMemCommand(): Command {
       .option('--text <text>', 'The text')
       .option('--stdin', 'Read the text from stdin')
       .option('--close-when <cond>', closeWhenKindsText().option)
-      .option('--expires-at <ts>', "A decision's expiry (ISO 8601 with an offset, 5 minutes to 7 days ahead): a grant when there is no destination")
+      .option('--expires-at <ts>', "A decision's expiry (ISO 8601 with an offset): a grant when there is no destination, then 5 minutes to 7 days ahead")
       .option('--promote-to <dest>', 'Where a decision is to be recorded: path:<rel> | issue:#N | pr:#N')
       .option('--quote <words>', "An agent's quotation of what was said (with --quote-at)")
       .option('--quote-at <ts>', 'When it was said: ISO 8601 with an offset')
@@ -540,7 +540,7 @@ export function createMemCommand(): Command {
       .option('--stdin', 'Read the new text from stdin')
       .option('--close-when <cond>', 'The new condition')
       // Issue #4354 PR1c: a grant's new expiry; whether this decision takes one is the server's rule.
-      .option('--expires-at <ts>', "A grant's new expiry (ISO 8601 with an offset; within 7 days of its creation)")
+      .option('--expires-at <ts>', "A grant's new expiry (ISO 8601 with an offset; 5 minutes from now to 7 days after its creation)")
       .option('--evidence <ref>', 'The new evidence (repeatable; replaces the list)', collect)
       // Issue #4354 PR1b: sent as given; the server judges them (an empty destination is refused there).
       .option('--promote-to <dest>', 'Another destination: path:<rel> | issue:#N | pr:#N (it cannot be removed)')

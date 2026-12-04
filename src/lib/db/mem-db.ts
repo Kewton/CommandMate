@@ -568,6 +568,23 @@ export function archiveNowSlots(
 }
 
 /**
+ * {@link settleActorIncarnation}'s answer read only (Issue #4354 PR1c, codex P1-1): the incarnation
+ * this write will carry when one stands already, `null` when the settle will make a new one (so no
+ * key of it can match yet), or a refusal. Nothing is written; the settle after it answers the same in
+ * the same transaction.
+ */
+function planActorIncarnation(db: Database.Database, actor: MemActor): { ok: true; incarnation: string | null } | { ok: false } {
+  if (actor.stillOnRoster && !actor.stillOnRoster()) return { ok: false };
+  const current = getInstanceIncarnation(db, actor.worktreeId, actor.instanceId);
+  if (actor.capturedIncarnation !== null) {
+    if (!current || current.incarnation !== actor.capturedIncarnation || current.cliToolId !== actor.cliToolId) return { ok: false };
+    return { ok: true, incarnation: current.incarnation };
+  }
+  if (current && current.cliToolId === actor.cliToolId) return { ok: false };
+  return { ok: true, incarnation: null };
+}
+
+/**
  * The actor's incarnation for this write, or a refusal (2nd review 3).
  *
  * The one read when the request arrived must still hold. When there was none
@@ -611,13 +628,15 @@ const scopeClause = (scope: MemScope, alias = ''): { sql: string; params: unknow
 
 /**
  * A grant whose expiry has come (Issue #4354 PR1c, design §3.4), in SQL: `open`, no destination, and
- * a readable condition `{ schema: 1, type: 'at', expires: true, epochMs <= now }`. The CASE keeps an
+ * a readable condition `{ schema: 1, type: 'at', expires: true, epochMs <= now }`, `epochMs` a JSON
+ * number (as the evaluation reads it; codex P2-2). The CASE keeps an
  * unreadable condition (`json_valid` false, or NULL) from being parsed at all, and the COALESCE turns
  * a missing key into "not an expired grant", so such a row is counted. One `?`: the clock.
  */
 const EXPIRED_GRANT_SQL = `(state = 'open' AND promote_to IS NULL AND COALESCE(CASE WHEN json_valid(close_when) THEN
     json_extract(close_when, '$.schema') = 1 AND json_extract(close_when, '$.type') = 'at'
-    AND json_type(close_when, '$.expires') = 'true' AND json_extract(close_when, '$.epochMs') <= ?
+    AND json_type(close_when, '$.expires') = 'true' AND json_type(close_when, '$.epochMs') IN ('integer', 'real')
+    AND json_extract(close_when, '$.epochMs') <= ?
   ELSE 0 END, 0))`;
 
 /**
@@ -695,7 +714,9 @@ function ruleFailure(refused: NonNullable<ReturnType<typeof checkDecisionDestina
 
 /**
  * `mem add`: one item, with its key (§5.4) and the open limit (§8.1). A decision passes the rule of
- * its destination first (Issue #4354 PR1c): a marked expiry in `input.closeWhen` is its `expiresAt`.
+ * its destination (Issue #4354 PR1c) after its key: a retry of a stored item is that item's answer
+ * (`replayed`, or `duplicate_key`), and only a new row is judged — before anything is written. A
+ * marked expiry in `input.closeWhen` is its `expiresAt`.
  */
 export function createMemItem(
   db: Database.Database,
@@ -705,7 +726,46 @@ export function createMemItem(
   now: number = Date.now()
 ): { ok: true; record: MemRecord; replayed: boolean } | MemStoreFailure {
   return db.transaction(() => {
-    // Issue #4354 PR1c (design §3.1, I7): the rule of a decision's destination, first, before anything
+    const incarnationChanged = { ok: false as const, code: 'instance_not_found' as const, reason: 'incarnation_changed' as const };
+    const planned = planActorIncarnation(db, actor);
+    if (!planned.ok) return incarnationChanged;
+    const fingerprintOf = (incarnation: string): string =>
+      // The repository is checked apart from the fingerprint, against every root that
+      // reads as this repository now: a root added since the first attempt must not
+      // turn a retry into another request (R9). The condition is fingerprinted as it
+      // was typed, because its stored form names the storage root and a branch tip.
+      memRequestFingerprint({
+        branch: scope.branch,
+        worktreeId: actor.worktreeId,
+        instanceId: actor.instanceId,
+        incarnation,
+        kind: input.kind,
+        text: input.text,
+        closeWhen: input.closeWhenInput,
+        promoteTo: input.promoteTo,
+        quote: input.quote,
+        quoteAt: input.quoteAt,
+        evidence: input.evidence,
+      });
+
+    // The key first (design §3.1, `mem-store-4221.md` §5.4; Issue #4354 PR1c, codex P1-1): a new
+    // incarnation (`planned.incarnation` null) has no key yet.
+    if (input.key !== null && planned.incarnation !== null) {
+      const existing = db
+        .prepare('SELECT * FROM mem_items WHERE origin_incarnation = ? AND idempotency_key = ?')
+        .get(planned.incarnation, input.key) as (ItemRow & { request_fingerprint: string }) | undefined;
+      if (existing) {
+        const sameRepository = (scope.readRepositoryIds.length > 0 ? scope.readRepositoryIds : [scope.storageRepositoryId]).includes(
+          existing.repository_id
+        );
+        if (sameRepository && existing.request_fingerprint === fingerprintOf(planned.incarnation)) {
+          return { ok: true as const, record: recordFromItem(existing), replayed: true };
+        }
+        return { ok: false as const, code: 'duplicate_key' as const, itemId: existing.id, version: existing.version };
+      }
+    }
+
+    // Issue #4354 PR1c (design §3.1, I7): the rule of a new decision's destination, before anything
     // (the instance's incarnation included) is written.
     if (input.kind === 'decision') {
       const closeWhen = readStoredCloseWhen(input.closeWhen);
@@ -717,41 +777,9 @@ export function createMemItem(
       if (refused) return ruleFailure(refused);
     }
     const settled = settleActorIncarnation(db, actor, now);
-    if (!settled.ok) return { ok: false as const, code: 'instance_not_found' as const, reason: 'incarnation_changed' as const };
+    if (!settled.ok) return incarnationChanged;
     const worktreeIncarnation = getOrCreateWorktreeIncarnation(db, actor.worktreeId, now);
-
-    let fingerprint: string | null = null;
-    if (input.key !== null) {
-      // The repository is checked apart from the fingerprint, against every root that
-      // reads as this repository now: a root added since the first attempt must not
-      // turn a retry into another request (R9). The condition is fingerprinted as it
-      // was typed, because its stored form names the storage root and a branch tip.
-      fingerprint = memRequestFingerprint({
-        branch: scope.branch,
-        worktreeId: actor.worktreeId,
-        instanceId: actor.instanceId,
-        incarnation: settled.incarnation,
-        kind: input.kind,
-        text: input.text,
-        closeWhen: input.closeWhenInput,
-        promoteTo: input.promoteTo,
-        quote: input.quote,
-        quoteAt: input.quoteAt,
-        evidence: input.evidence,
-      });
-      const existing = db
-        .prepare('SELECT * FROM mem_items WHERE origin_incarnation = ? AND idempotency_key = ?')
-        .get(settled.incarnation, input.key) as (ItemRow & { request_fingerprint: string }) | undefined;
-      if (existing) {
-        const sameRepository = (scope.readRepositoryIds.length > 0 ? scope.readRepositoryIds : [scope.storageRepositoryId]).includes(
-          existing.repository_id
-        );
-        if (sameRepository && existing.request_fingerprint === fingerprint) {
-          return { ok: true as const, record: recordFromItem(existing), replayed: true };
-        }
-        return { ok: false as const, code: 'duplicate_key' as const, itemId: existing.id, version: existing.version };
-      }
-    }
+    const fingerprint = input.key !== null ? fingerprintOf(settled.incarnation) : null;
 
     const limit = MEM_OPEN_LIMITS[input.kind].max;
     if (limit !== null && countOpenItems(db, scope, input.kind, now) >= limit) {
@@ -1235,6 +1263,10 @@ export function closeMemItemByCondition(
   if (!memTransition(current.kind, current.state, 'condition').ok) {
     const facts = { hasDestination: current.promoteTo !== null, markedExpiry: isMarkedExpiry(readStoredCloseWhen(current.closeWhen)) };
     if (!memTransition(current.kind, current.state, 'expire', facts).ok) return null;
+    // Issue #4354 PR1c (codex P1-2): the store asks the time itself — a grant closes once its expiry
+    // has come (`decideAt`'s reading, now >= epochMs), whoever calls it.
+    const expiry = readStoredCloseWhen(current.closeWhen);
+    if (!isMarkedExpiry(expiry) || now < expiry.epochMs) return null;
   }
   const slot = findSlotByItem(db, itemId);
   if (slot) {

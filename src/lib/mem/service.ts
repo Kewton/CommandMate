@@ -470,8 +470,13 @@ export async function memAddItem(
     if (!checked.ok) return fieldError(checked.error);
     key = checked.value;
   }
-  // Issue #4354 PR1c: a null `expiresAt` on add is "not given", as the other optional fields of add.
-  const expiry = readExpiresAt(kind, body.expiresAt === null ? { ...body, expiresAt: undefined } : body);
+  // Issue #4354 PR1c: a null `expiresAt` or `closeWhen` on add is "not given", as the other optional
+  // fields of add (codex P2-1): `closeWhen: null` with an expiry is the expiry alone.
+  const expiry = readExpiresAt(kind, {
+    ...body,
+    expiresAt: body.expiresAt === null ? undefined : body.expiresAt,
+    closeWhen: body.closeWhen === null ? undefined : body.closeWhen,
+  });
   if (!expiry.ok) return expiry.outcome;
   const draft = expiry.draft ? { ok: true as const, draft: expiry.draft } : parseCloseWhen(kind, body.closeWhen);
   if (!draft.ok) return memError('invalid_close_when', { field: 'closeWhen', reason: draft.reason });
@@ -573,6 +578,9 @@ export async function memUpdateItem(
     if (destination.value === null) return memError('invalid_promote_to', { field: 'promoteTo' });
     patch.promoteTo = destination.value;
   }
+  // Issue #4354 PR1c (codex P2-1): one condition per item — `expiresAt` with `closeWhen` (a `null`
+  // included: on update it is given) is refused as a pair before the condition's syntax is read.
+  if (givesExpiresAt && body.closeWhen !== undefined) return memError('invalid_request', { field: 'expiresAt' });
   let draft: CloseWhenDraft | null = null;
   if (body.closeWhen !== undefined) {
     const parsed = parseCloseWhen(record.kind, body.closeWhen);

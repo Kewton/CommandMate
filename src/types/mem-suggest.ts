@@ -38,9 +38,8 @@ export const MEM_SUGGEST_QUIET_CODES: readonly MemSuggestCode[] = [
   'open_count',
   'evidence_missing',
   'decision_no_destination',
-  // Issue #4354 PR1c: a comparison of the clock only. Known here so quiet keeps its record (a code
-  // missing from this list has its record dropped and would be prompted again on every quiet call).
-  'decision_grant_expired',
+  // Issue #4354 PR1c: `decision_grant_expired` is the full list's only (`mem check --suggest`; claude
+  // P2-2): quiet keeps its seven codes and its 280 bytes (`mem-prompt-4226.md` §3.2・§3.4).
 ];
 
 /** The point a quiet call was made at (`--hook <event>`). Logged and echoed; it changes no rule (§3.1). */
