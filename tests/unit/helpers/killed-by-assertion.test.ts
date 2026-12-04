@@ -375,7 +375,7 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
     expect(order).toEqual(['applied', 'restored', 'returned']);
   });
 
-  it.for([
+  it.for<[string, Mutant['apply']]>([
     [
       'sync throw',
       () => {
@@ -390,21 +390,18 @@ describe('expectKilledByAssertion: wrong implementations D1–D10', () => {
       },
     ],
     ['no undo deferred', () => undefined],
-  ] as const)(
-    'D8: an apply that does not land (%s) fails as not applied',
-    async ([, apply], ctx) => {
-      const message = await lipFailure(
-        ctx,
-        {
-          mutant: { name: 'broken apply', apply },
-          killedBy: () => expect(target.add(1, 2)).toBe(3),
-        },
-        'apply-failed',
-        'broken apply',
-      );
-      expect(message).not.toContain('survived');
-    },
-  );
+  ])('D8: an apply that does not land (%s) fails as not applied', async ([, apply], ctx) => {
+    const message = await lipFailure(
+      ctx,
+      {
+        mutant: { name: 'broken apply', apply },
+        killedBy: () => expect(target.add(1, 2)).toBe(3),
+      },
+      'apply-failed',
+      'broken apply',
+    );
+    expect(message).not.toContain('survived');
+  });
 
   it.for([
     ['after a kill', () => expect(target.add(1, 2)).toBe(3), 'none'],

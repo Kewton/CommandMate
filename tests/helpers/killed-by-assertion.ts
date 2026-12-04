@@ -1,90 +1,74 @@
 /**
  * One `it` that says a mutant was killed by a comparison (Issue #4740 M3).
  *
- * {@link expectKilledByAssertion} checks, in this order, inside the caller's it:
- *   1. baseline — without the mutant, `killedBy` and every `unreached` are green
- *      (a check that always fails would otherwise "kill" anything);
- *   2. `apply` lands the mutant and returns its undo; if it throws or returns no
- *      function the mouth fails as `apply-failed` — never as survived or killed;
- *   3. under the mutant `killedBy` must throw a comparison failure
- *      ({@link isAssertionFailure}); no throw is `survived`, anything else
- *      (TypeError, a thrown timeout or import Error, a string) is `not-assertion`.
- *      Only a timeout Error that reaches the mouth (e.g. from `vi.waitFor`) is
- *      read here; vitest's own test timeout never reaches the mouth;
+ * `await expectKilledByAssertion(ctx, spec)` with the it's own `ctx`. In order:
+ *   0. the undo hook goes on `ctx.onTestFinished` once, before anything runs; no
+ *      ctx, or vitest refusing it (inside a test hook), fails as `not inside a
+ *      test` with nothing applied. Bound to this test, so `it.concurrent` holds;
+ *   1. baseline: unmutated, `killedBy` and every `unreached` are green;
+ *   2. `apply(defer)` hands each change's undo to `defer`, then makes the change.
+ *      A throw, or no undo deferred, is `apply-failed`;
+ *   3. under the mutant `killedBy` throws a comparison failure; no throw is
+ *      `survived`, any other type `not-assertion` (naming the type and rewrite);
  *   4. under the mutant every `unreached` stays green;
- *   5. the undo runs once: right after 3–4 settle, or — when they never settle
- *      and the outer it times out — from `onTestFinished` at the end of the outer
- *      it. If it throws on the first path, `restore-failed` wins over 3–4.
- * Every step is awaited. The mouth fails with its own `expect.fail`: an
- * AssertionError naming the kind, the mutant and the check.
+ *   5. the deferred undos run in reverse, each exactly once, on every path: when
+ *      2–4 end, or from `ctx.onTestFinished` (after `afterEach`) if the it timed
+ *      out. A throwing undo is `restore-failed` and wins over 3–4.
+ * Failures are the mouth's own `expect.fail`. After a timeout the abandoned mouth
+ * may reject later; nothing stays applied. Checks count twice in expect.assertions.
  *
- * Extract the value, then compare (`const v = await f(); expect(v).toBe(1)`).
- * `.resolves` / `.rejects` / `toThrow` wrap whatever was thrown — a mutant's
- * TypeError too — into an AssertionError, so through them the mouth cannot tell
- * D1 apart (reading the message would be D6). Write `unreached` through the same
- * entry as `killedBy`, with an input the mutant must not reach.
+ * Counted ({@link isAssertionFailure}): an Error named `AssertionError` or of
+ * class `JestExtendError` (`expect.extend`, `pass: false`; matched by class name,
+ * not exported). Another type is not-assertion even for a real comparison: a
+ * false negative by design. Only counting a non-comparison as a kill is a defect.
  *
- * `killedBy` and `unreached` run twice (baseline, mutant); their `expect` calls
- * count toward the outer it's `expect.assertions(n)`.
- *
- * `expect.soft` is not counted (D10): checked on vitest 4.1, a failing soft
- * records an error on the running test and does not throw, so the mouth sees
- * `survived`. Counting it would mean reading the runner's private task state,
- * and the soft failure turns the outer it red anyway; use plain `expect`. The
- * mouth's own D10 case is a test: it puts the record back so its it stays green.
- *
+ * Limits. Rewrite: take the value out (`queryBy…`, a plain call), compare it with
+ * vitest's `expect`; if it can be null, `expect(x).not.toBeNull()` first.
+ * | jest-dom on a non-element (HtmlElementTypeError, NodeTypeError) | not-assertion |
+ * | `getBy…` / `findBy…` not finding (TestingLibraryElementError)   | not-assertion |
+ * | `waitFor` / `vi.waitFor` timing out                             | not-assertion |
+ * | `expect.soft` (records, does not throw; D10)                    | survived      |
+ * | snapshots: not usable (the checks run twice)                    | —             |
+ * | `toThrow`, `.resolves`, `.rejects`, try/catch in `toSatisfy`, a matcher
+ *   catching into `pass: false` wrap a TypeError | killed (unsafe side; avoid) |
  * Importing this file changes nothing: no globals, no `vi` defaults, no env.
  */
 
-import { expect, onTestFinished } from 'vitest';
-
-export interface Mutant {
-  /** What it breaks; shown in every failure message. */
-  name: string;
-  /** Lands the mutant; returns the undo (e.g. a spy's `mockRestore`). May be async. */
-  apply: () => Undo | Promise<Undo>;
-}
+import { expect, type TestContext } from 'vitest';
 
 export type Undo = () => void | Promise<void>;
 
+/** `name` is in every failure; `apply` defers each undo before its change. May be async. */
+export interface Mutant {
+  name: string;
+  apply: (defer: (undo: Undo) => void) => void | Promise<void>;
+}
+
 export interface KilledByAssertionSpec {
   mutant: Mutant;
-  /** Must fail on a comparison under the mutant. */
   killedBy: () => unknown;
-  /** Must stay green under the mutant (rows the mutant does not reach). */
   unreached?: ReadonlyArray<{ name: string; check: () => unknown }>;
 }
 
-/**
- * A comparison failure, decided by type and never by the message text: an
- * Error named `AssertionError` (vitest expect, chai assert), an Error of the
- * class `JestExtendError` (matchers added by `expect.extend`, jest-dom included;
- * `@vitest/expect` does not export the class, so it is matched by its class
- * name) or an Error carrying an object `matcherResult` (jest shape).
- */
+/** The closed set: an Error named `AssertionError` or of class `JestExtendError`. */
 export function isAssertionFailure(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
-  if (err.name === 'AssertionError') return true;
-  if (err.constructor?.name === 'JestExtendError') return true;
-  const matcherResult: unknown = (err as { matcherResult?: unknown }).matcherResult;
-  return typeof matcherResult === 'object' && matcherResult !== null;
+  return err.name === 'AssertionError' || err.constructor?.name === 'JestExtendError';
 }
 
 function describeThrown(err: unknown): string {
-  if (err instanceof Error) return `${err.name}: ${err.message}`;
-  if (typeof err === 'string') return `string: ${err}`;
-  try {
-    return `${typeof err}: ${JSON.stringify(err)}`;
-  } catch {
-    return typeof err;
-  }
+  if (!(err instanceof Error)) return typeof err === 'string' ? `string: ${err}` : typeof err;
+  const type = err.constructor?.name || err.name;
+  return `${type}${type === err.name ? '' : ` (name ${err.name})`}: ${err.message}`;
 }
 
-function fail(kind: string, mutant: Mutant, detail: string): never {
-  return expect.fail(`[expectKilledByAssertion] ${kind}: mutant "${mutant.name}" ${detail}`);
+const REWRITE =
+  'rewrite: take the value out (queryBy…), compare it with vitest expect; if it can be null, expect(x).not.toBeNull() first';
+
+function fail(kind: string, mutant: Mutant | undefined, detail: string): never {
+  return expect.fail(`[expectKilledByAssertion] ${kind}: mutant "${mutant?.name}" ${detail}`);
 }
 
-/** Runs `check`; returns what it threw, or `undefined` when it stayed green. */
 async function thrownBy(check: () => unknown): Promise<{ err: unknown } | undefined> {
   try {
     await check();
@@ -97,12 +81,9 @@ async function thrownBy(check: () => unknown): Promise<{ err: unknown } | undefi
 async function underMutant(spec: KilledByAssertionSpec): Promise<void> {
   const { mutant, killedBy, unreached = [] } = spec;
   const killed = await thrownBy(killedBy);
-  if (!killed) {
-    fail('survived', mutant, '— killedBy stayed green under the mutant (変異が生き残った)');
-  }
+  if (!killed) fail('survived', mutant, '— killedBy stayed green under the mutant (生き残った)');
   if (!isAssertionFailure(killed.err)) {
-    const detail = `— killedBy failed on ${describeThrown(killed.err)}, not on a comparison`;
-    fail('not-assertion', mutant, detail);
+    fail('not-assertion', mutant, `— killedBy failed on ${describeThrown(killed.err)}; ${REWRITE}`);
   }
   for (const { name, check } of unreached) {
     const thrown = await thrownBy(check);
@@ -112,38 +93,57 @@ async function underMutant(spec: KilledByAssertionSpec): Promise<void> {
   }
 }
 
-export async function expectKilledByAssertion(spec: KilledByAssertionSpec): Promise<void> {
+export async function expectKilledByAssertion(
+  ctx: Pick<TestContext, 'onTestFinished'>,
+  spec: KilledByAssertionSpec,
+): Promise<void> {
   const { mutant, killedBy, unreached = [] } = spec;
+  const undos: Undo[] = [];
+  let ran = false;
+  const runUndos = async (): Promise<unknown[]> => {
+    if (ran) return [];
+    ran = true;
+    const errors: unknown[] = [];
+    for (const undo of undos.reverse()) {
+      const thrown = await thrownBy(undo);
+      if (thrown) errors.push(thrown.err);
+    }
+    return errors;
+  };
+  try {
+    ctx.onTestFinished(async () => {
+      const errors = await runUndos();
+      if (errors.length > 0) throw errors[0];
+    });
+  } catch (err) {
+    fail(
+      'not inside a test',
+      mutant,
+      `— pass the it's ctx; nothing applied (${describeThrown(err)})`,
+    );
+  }
   for (const { name, check } of [{ name: 'killedBy', check: killedBy }, ...unreached]) {
     const thrown = await thrownBy(check);
     if (thrown) {
-      const detail = `— "${name}" fails without the mutant: ${describeThrown(thrown.err)}`;
-      fail('baseline', mutant, detail);
+      fail('baseline', mutant, `— "${name}" fails unmutated: ${describeThrown(thrown.err)}`);
     }
   }
-
-  let undo: unknown;
-  try {
-    undo = await mutant.apply();
-  } catch (err) {
-    fail('apply-failed', mutant, `— apply threw ${describeThrown(err)} (変異が当たらなかった)`);
-  }
-  if (typeof undo !== 'function') {
-    fail('apply-failed', mutant, `— apply returned ${typeof undo}, not an undo function`);
-  }
-  let undone = false;
-  const undoOnce = async (): Promise<void> => {
-    if (undone) return;
-    undone = true;
-    await (undo as Undo)();
+  const defer = (undo: Undo): void => {
+    if (ran) throw new Error('defer after the undos ran');
+    undos.push(undo);
   };
-  onTestFinished(undoOnce);
-
+  const applyThrew = await thrownBy(() => mutant.apply(defer));
+  if (applyThrew || undos.length === 0) {
+    const errors = await runUndos();
+    const why = applyThrew ? `apply threw ${describeThrown(applyThrew.err)}` : 'no undo deferred';
+    const undo = errors.length > 0 ? `; undo threw ${describeThrown(errors[0])}` : '';
+    fail('apply-failed', mutant, `— ${why} (変異が当たらなかった)${undo}`);
+  }
   const outcome = await thrownBy(() => underMutant(spec));
-  const restore = await thrownBy(undoOnce);
-  if (restore) {
+  const errors = await runUndos();
+  if (errors.length > 0) {
     const earlier = outcome ? `; before that: ${describeThrown(outcome.err)}` : '';
-    fail('restore-failed', mutant, `— undo threw ${describeThrown(restore.err)}${earlier}`);
+    fail('restore-failed', mutant, `— undo threw ${describeThrown(errors[0])}${earlier}`);
   }
   if (outcome) throw outcome.err;
 }
