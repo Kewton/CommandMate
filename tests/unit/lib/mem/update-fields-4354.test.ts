@@ -30,6 +30,7 @@ import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
+import { acceptedItemWrites, observe, refusalWrites, withLifetime, type WriteContract } from './db-diff-4354';
 import {
   ACTORS,
   CHANGES,
@@ -157,33 +158,6 @@ afterAll(() => {
   global.fetch = originalFetch;
 });
 
-/** Counts the writes of the item's rows while `on`: every run of an UPDATE / INSERT / DELETE of `mem_items` or `session_notes`. */
-interface WriteCounter {
-  on: boolean;
-  n: number;
-}
-
-const ITEM_WRITE = /^\s*(?:UPDATE|INSERT|DELETE|REPLACE)\b[\s\S]*\b(?:mem_items|session_notes)\b/i;
-
-function countWrites(world: Database.Database): WriteCounter {
-  const counter: WriteCounter = { on: false, n: 0 };
-  const prepare = world.prepare.bind(world);
-  (world as unknown as { prepare: (sql: string) => Database.Statement }).prepare = (sql: string) => {
-    const statement = prepare(sql);
-    if (ITEM_WRITE.test(sql)) {
-      const run = statement.run.bind(statement);
-      (statement as unknown as { run: (...args: unknown[]) => Database.RunResult }).run = (...args: unknown[]) => {
-        if (counter.on) counter.n += 1;
-        return run(...(args as []));
-      };
-    }
-    return statement;
-  };
-  return counter;
-}
-
-let writes: WriteCounter = { on: false, n: 0 };
-
 async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.Database> {
   dir = makeTempDir('mem-update-fields-4354-');
   const root = path.join(dir, 'root');
@@ -193,7 +167,6 @@ async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.D
   const world = new Database(template);
   world.pragma('foreign_keys = ON');
   db = world;
-  writes = countWrites(world);
   const { setMockDb } = await import('@/lib/db/db-instance');
   setMockDb(world);
   const repo = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
@@ -248,6 +221,8 @@ async function makeItem(world: Database.Database, kind: Kind, state: State, dest
   });
   if (made.status !== 201) throw new Error(`fixture add: ${JSON.stringify(made.body)}`);
   const id = (made.body as MemWriteResponse).item.id;
+  // A direct UPDATE (PM's approval, codex P2-10): the version is kept, so the version's check is the one a
+  // row written before PR1c meets, and the row is the one the store before PR1c held.
   if (legacyDecision) world.prepare('UPDATE mem_items SET promote_to = NULL WHERE id = ?').run(id);
   if (state === 'recorded' || state === 'promoted') {
     // As the existing tests make them (evaluate-4222.test.ts): the screen path of #4225 is not the subject.
@@ -415,16 +390,20 @@ function storedOf(world: Database.Database, id: string, versionBefore: number, b
   };
 }
 
-/** Runs `send` with the write counter on; the number of writes it ran. */
-async function counted<T>(send: () => Promise<T>): Promise<{ value: T; writes: number }> {
-  writes.n = 0;
-  writes.on = true;
-  try {
-    return { value: await send(), writes: writes.n };
-  } finally {
-    writes.on = false;
-  }
+/**
+ * K1 rewritten (#4354 PR1c re-instruction 1b, PM's decision Q2: the shared helper `db-diff-4354.ts`):
+ * runs `send` between two images of the whole database. A refusal is counted by every row change it
+ * left beyond its contract (any table, a write rolled back or of the same value, `total_changes()`);
+ * an accepted update by the writes of the item's rows. The expectations are unchanged.
+ */
+async function counted<T>(send: () => Promise<T>, refused: (value: T) => boolean, contract: WriteContract = {}): Promise<{ value: T; writes: number }> {
+  const observed = await observe(db as Database.Database, send);
+  const full = withLifetime(observed.diff, contract);
+  return { value: observed.value, writes: refused(observed.value) ? refusalWrites(observed, full) : acceptedItemWrites(observed, full) };
 }
+
+/** A hand-off's approval claims the proposal and the request, then settles both (`handoff/decide.ts`). */
+const HANDOFF_WRITES: WriteContract = { tables: { mem_handoff_proposals: { changed: 1 }, mem_handoff_requests: { changed: 1 } }, rewrites: 2 };
 
 async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
   const row = input as UpdateRow;
@@ -438,7 +417,7 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
   let answer: UpdateOutcome['answer'];
   let count: number;
   if (row.entrance === 'cli') {
-    const { value: answered, writes: n } = await counted(() => callCli(id, ifVersion, instanceId, row.change));
+    const { value: answered, writes: n } = await counted(() => callCli(id, ifVersion, instanceId, row.change), (value) => value.exit !== 0);
     count = n;
     const failed = answered.exit !== 0;
     answer = {
@@ -451,8 +430,9 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
     };
   } else {
     const body = { instanceId, ifVersion, ...bodyOf(row.change) };
-    const { value: answered, writes: n } = await counted(() =>
-      row.entrance === 'api' ? callRoute(id, body) : memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body })
+    const { value: answered, writes: n } = await counted(
+      () => (row.entrance === 'api' ? callRoute(id, body) : memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body })),
+      (value) => value.status >= 400
     );
     count = n;
     answer = answerOfBody(answered.status, answered.body as Record<string, unknown>);
@@ -501,7 +481,7 @@ async function runOrder(input: Record<string, unknown>): Promise<UpdateOutcome> 
   const ifVersion = ORDER_STALE.has(name) ? read.version + 7 : read.version;
   const instanceId = (spec.actor as Actor) === 'other-instance' ? 'codex' : 'claude';
   const before = snapshot(world, id);
-  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId, ifVersion, ...spec.body }));
+  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId, ifVersion, ...spec.body }), (value) => value.status >= 400);
   return { answer: answerOfBody(answered.status, answered.body), stored: storedOf(world, id, read.version, before), writes: n };
 }
 
@@ -541,8 +521,10 @@ async function runHandoff(input: Record<string, unknown>): Promise<HandoffOutcom
   setState(world, id, state, false);
   const before = snapshot(world, id);
   const version = (handoffRead(world, WT, rid).body as HandoffReadResponse).request.version;
-  const { value: decided, writes: n } = await counted(() =>
-    handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [] })
+  const { value: decided, writes: n } = await counted(
+    () => handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [] }),
+    (value) => (value.body as HandoffDecideResponse).results?.[0]?.result !== 'applied',
+    HANDOFF_WRITES
   );
   const result = (decided.body as HandoffDecideResponse).results?.[0];
   return {
@@ -586,7 +568,7 @@ async function runHeld(input: Record<string, unknown>): Promise<HeldOutcome> {
   const read = getMemRecord(world, id)!;
   const oldQuote = read.quote;
   const body = input.change === 'quote+quoteAt' ? { quote: QUOTE, quoteAt: QUOTE_AT } : { promoteTo: 'issue:#7' };
-  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }));
+  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }), (value) => value.status >= 400);
   const after = getMemRecord(world, id)!;
   const item = (answered.body as { item?: { withheld?: unknown } }).item;
   return {

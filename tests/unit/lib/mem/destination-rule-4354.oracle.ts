@@ -120,11 +120,17 @@ export interface StoredCondition {
   expires: boolean;
   /** The time of an `at`; null for any other type. */
   epochMs: number | null;
+  /** The stored JSON's `schema` (codex P2-5: compared on what is stored); null: no condition. */
+  schema: number | null;
+  /** The offset of an `at` as stored (`Z` is stored `+00:00`); null for any other type. */
+  offset: string | null;
 }
 
-const NO_CONDITION: StoredCondition = { type: null, expires: false, epochMs: null };
-const at = (epochMs: number, expires: boolean): StoredCondition => ({ type: 'at', expires, epochMs });
-const typed = (type: string): StoredCondition => ({ type, expires: false, epochMs: null });
+export const NO_CONDITION: StoredCondition = { type: null, expires: false, epochMs: null, schema: null, offset: null };
+export const at = (epochMs: number, expires: boolean, offset = '+00:00'): StoredCondition => ({ type: 'at', expires, epochMs, schema: 1, offset });
+const typed = (type: string): StoredCondition => ({ type, expires: false, epochMs: null, schema: 1, offset: null });
+/** The offset an `expiresAt` input is stored with: `Z` → `+00:00`; {@link Y2099} carries `+09:00`. */
+const offsetOfMs = (ms: number): string => (ms === Y2099_MS ? '+09:00' : '+00:00');
 
 // ---------------------------------------------------------------------------
 // 1. The creation (add) over the four entrances
@@ -140,6 +146,14 @@ export const CREATE_KINDS: readonly CreateKind[] = ['decision', 'next'];
 export const CREATE_DESTS: readonly CreateDest[] = ['none', 'issue:#3'];
 export const EXPIRIES: readonly Expiry[] = ['none', 'past', '4m', '5m', '7d', '7d+1m', '2099-01-01'];
 export const CONDS: readonly Cond[] = ['none', 'at', 'issue', 'pr', 'branch'];
+/**
+ * Whether the worktree's lifetime is recorded before the add (PM's decision Q1, re-instruction 1b):
+ * `lookupActor` records it at every write entrance that reaches the server (one row of
+ * `mem_worktree_incarnations`) when there is none — a write the contract needs, refusal or not.
+ */
+export type Lifetime = 'none' | 'recorded' | 'old-db';
+/** `old-db`: neither the worktree's lifetime nor the instance's incarnation (a store before v66's rows). */
+export const LIFETIMES: readonly Lifetime[] = ['none', 'recorded', 'old-db'];
 
 /** The `expiresAt` an expiry sends on creation (the clock is {@link T0}); null: not sent. */
 export function createExpiryInput(expiry: Expiry): string | null {
@@ -194,6 +208,7 @@ export interface CreateRow extends TableRow {
   dest: CreateDest;
   expiry: Expiry;
   cond: Cond;
+  lifetime: Lifetime;
 }
 
 export interface CreateOutcome {
@@ -202,8 +217,14 @@ export interface CreateOutcome {
   stored: { kind: string; state: string; promoteTo: string | null; condition: StoredCondition } | null;
   /** The rows of `mem_items` after minus before. */
   added: number;
-  /** The writes (UPDATE / INSERT / DELETE) of `mem_items` or `session_notes` the entrance ran. */
+  /**
+   * K1 (re-instruction 1・1b): a refusal — every row change on the whole database (any table, a write
+   * rolled back or of the same value, `total_changes()`) beyond its contract; an accepted write — the
+   * writes of the item's rows.
+   */
   writes: number;
+  /** The record of the worktree's lifetime the call made: `added` (one row), `kept` (none). */
+  lifetime: 'added' | 'kept' | 'other';
 }
 
 /** Whether a creation's expiry lies in `[T0 + 5 min, T0 + 7 days]` (D1). */
@@ -219,11 +240,16 @@ export function createOracle(input: TableRow): CreateOutcome {
   const row = input as CreateRow;
   // The screen and the hand-off carry no expiresAt: it is not read (D8).
   const expiry: Expiry = row.entrance === 'screen' || row.entrance === 'handoff' ? 'none' : row.expiry;
+  // The lifetime is recorded by the first thing the server does for a write (`lookupActor`), whatever
+  // the answer; the hand-off's request recorded it already, and the CLI sends nothing it refuses itself.
+  const reached = !(row.entrance === 'cli' && expiry !== 'none' && row.cond !== 'none');
+  const lifetime = row.lifetime !== 'recorded' && row.entrance !== 'handoff' && reached ? 'added' : 'kept';
   const fail = (refused: Refusal, proposalRefused = false): CreateOutcome => ({
     answer: answerOf(row.entrance, refused, proposalRefused),
     stored: null,
     added: 0,
     writes: 0,
+    lifetime,
   });
 
   // The fields, before the store.
@@ -237,7 +263,7 @@ export function createOracle(input: TableRow): CreateOutcome {
   // The store's rule (decision only).
   let condition = storedCond(row.cond, T0);
   if (row.kind === 'decision') {
-    if (expiry !== 'none') condition = at(createExpiryMs(expiry), true);
+    if (expiry !== 'none') condition = at(createExpiryMs(expiry), true, offsetOfMs(createExpiryMs(expiry)));
     if (row.dest === 'none') {
       if (expiry === 'none') return fail(DESTINATION_REQUIRED);
       if (!createExpiryInRange(expiry)) return fail(OUT_OF_RANGE);
@@ -248,6 +274,7 @@ export function createOracle(input: TableRow): CreateOutcome {
     stored: { kind: row.kind, state: 'open', promoteTo: row.dest === 'none' ? null : 'issue:#3', condition },
     added: 1,
     writes: 1,
+    lifetime,
   };
 }
 
@@ -429,7 +456,7 @@ export function updateOracle(input: TableRow): UpdateOutcome {
     if (expiry !== null) {
       // D3 (N2): an expiry goes only to a decision stored with a marked one.
       if (!shape.condition.expires) return fail(NOT_ALLOWED);
-      condition = at(expiry, true);
+      condition = at(expiry, true, offsetOfMs(expiry));
     }
     if (promoteTo === null) {
       if (!condition.expires) return fail(DESTINATION_REQUIRED);
@@ -520,6 +547,13 @@ export interface ExpireOutcome {
   versionDelta: number;
   /** `countOpenItems(decision)` for the `count` entrance; null for the others. */
   count: number | null;
+  /** The close record's `outcome` (codex P2-5: `time-passed` is `unknown`), or null. */
+  recordOutcome: string | null;
+  /**
+   * The write's evaluation shows the decision as met and not reflected (claude P3-5): `check` / `list`
+   * only (null for the reads). A destination keeps a met decision open as `unreflected`; a grant closes.
+   */
+  unreflected: boolean | null;
 }
 
 export function expireOracle(input: TableRow): ExpireOutcome {
@@ -536,6 +570,8 @@ export function expireOracle(input: TableRow): ExpireOutcome {
     notices: closes ? 1 : 0,
     versionDelta: closes ? 1 : 0,
     count: row.entrance === 'count' ? (row.state === 'promoted' || expiredGrant ? 0 : 1) : null,
+    recordOutcome: closes ? 'unknown' : null,
+    unreflected: writes ? evaluable && !closes && (row.state === 'open' || row.state === 'recorded') : null,
   };
 }
 
@@ -689,4 +725,280 @@ export function ruleOracle(input: TableRow): RuleOutcome {
   const expiry = spec.next.condition.epochMs as number;
   const ceiling = (spec.prev ?? spec.next).createdAt + 7 * DAY;
   return expiry < spec.now + 5 * MINUTE || expiry > ceiling ? asRule(OUT_OF_RANGE) : ACCEPT;
+}
+
+// ---------------------------------------------------------------------------
+// 8. The rows of the first review (re-instruction 1: codex P1-1・P1-2・P2-1〜P2-4・P2-8・P2-9・P2-11,
+//    claude P2-2・P3)
+// ---------------------------------------------------------------------------
+
+/**
+ * A key's retry (codex P1-1 = claude P2-3): the key's match decides first, the rule judges only a
+ * new row (design §3.1, the key of `mem-store-4221.md` §5.4). Through the API, at T0 + 1 s:
+ *
+ * - `grant-replay`: a grant made at T0 with `expiresAt = T0 + 5 min` and a key, sent again with the
+ *   same body (the same absolute expiry, now less than 5 minutes ahead) → the first item, `replayed`;
+ * - `legacy-replay`: a decision without a destination stored before PR1c with a key (direct INSERT,
+ *   its fingerprint the one that request has), the same body sent again → `replayed` (I6);
+ * - `conflict`: the key of the grant with another text and the same expiry → `duplicate_key` (409,
+ *   exit 54) as before, not the rule's refusal;
+ * - `new-refused`: a new key, no destination, no expiry → `destination_required`, nothing written.
+ */
+export type ReplayCase = 'grant-replay' | 'legacy-replay' | 'conflict' | 'new-refused';
+export const REPLAY_CASES: readonly ReplayCase[] = ['grant-replay', 'legacy-replay', 'conflict', 'new-refused'];
+
+export interface ReplayOutcome {
+  status: number;
+  code: string | null;
+  field: string | null;
+  replayed: boolean | null;
+  /** The answer's item is the stored one. */
+  sameId: boolean;
+  /** The stored item's row, every column, as before the retry. */
+  rowUnchanged: boolean;
+  /** K1: a refusal's writes beyond its contract; an accepted answer's writes of the item's rows. */
+  writes: number;
+}
+
+export function replayOracle(input: TableRow): ReplayOutcome {
+  switch (input.case as ReplayCase) {
+    case 'grant-replay':
+    case 'legacy-replay':
+      return { status: 200, code: null, field: null, replayed: true, sameId: true, rowUnchanged: true, writes: 0 };
+    case 'conflict':
+      return { status: 409, code: 'duplicate_key', field: null, replayed: null, sameId: false, rowUnchanged: true, writes: 0 };
+    case 'new-refused':
+      return { status: 400, code: 'destination_required', field: 'promoteTo', replayed: null, sameId: false, rowUnchanged: true, writes: 0 };
+  }
+}
+
+/**
+ * `closeMemItemByCondition` called straight on a grant (codex P1-2): the store asks the time itself.
+ * The grant's expiry is {@link EXPIRE_AT}; the store's clock an hour after, at it, or a day before.
+ */
+export type DirectTiming = 'after' | 'exact' | 'before';
+export const DIRECT_TIMINGS: readonly DirectTiming[] = ['after', 'exact', 'before'];
+
+export interface DirectTimingOutcome {
+  closed: boolean;
+  state: string;
+  /** Every column of the row as before. */
+  unchanged: boolean;
+}
+
+export function directTimingOracle(input: TableRow): DirectTimingOutcome {
+  // `decideAt`'s reading: the time has come when now >= epochMs.
+  return input.timing === 'before' ? { closed: false, state: 'open', unchanged: true } : { closed: true, state: 'closed', unchanged: false };
+}
+
+/**
+ * One condition per item, judged before the condition's syntax (codex P2-1, claude P3-2・P3-3): the
+ * API's add and update with `expiresAt` and `closeWhen`. On add a `null` of an optional field is "not
+ * given" (as `expiresAt: null`); on update a `null` is given (PR1b's reading), so it makes a pair.
+ */
+export type PairCase =
+  | 'add:expiresAt'
+  | 'add:expiresAt+closeWhen-null'
+  | 'add:expiresAt+bogus'
+  | 'update:expiresAt'
+  | 'update:expiresAt+bogus'
+  | 'update:expiresAt+closeWhen-null';
+export const PAIR_CASES: readonly PairCase[] = [
+  'add:expiresAt',
+  'add:expiresAt+closeWhen-null',
+  'add:expiresAt+bogus',
+  'update:expiresAt',
+  'update:expiresAt+bogus',
+  'update:expiresAt+closeWhen-null',
+];
+
+export interface PairOutcome {
+  status: number;
+  code: string | null;
+  field: string | null;
+  /** The item was stored (add) or changed (update). */
+  written: boolean;
+  writes: number;
+}
+
+export function pairOracle(input: TableRow): PairOutcome {
+  switch (input.case as PairCase) {
+    case 'add:expiresAt':
+    case 'add:expiresAt+closeWhen-null':
+    case 'update:expiresAt':
+      return { status: 201, code: null, field: null, written: true, writes: 1 };
+    default:
+      return { status: 400, code: 'invalid_request', field: 'expiresAt', written: false, writes: 0 };
+  }
+}
+
+/**
+ * The count reads the time as a number only (codex P2-2): an open decision without a destination, a
+ * marked `at` whose `epochMs` is the number {@link EXPIRE_AT}, the JSON `false`, or a string, the
+ * clock an hour after. `count`: `countOpenItems(decision)`; `check`: the write's evaluation.
+ */
+export type EpochEntrance = 'count' | 'check';
+export type EpochValue = 'number' | 'false' | 'string';
+export const EPOCH_ENTRANCES: readonly EpochEntrance[] = ['count', 'check'];
+export const EPOCH_VALUES: readonly EpochValue[] = ['number', 'false', 'string'];
+
+export interface EpochOutcome {
+  count: number | null;
+  state: string;
+}
+
+export function epochOracle(input: TableRow): EpochOutcome {
+  const expired = input.epoch === 'number';
+  if (input.entrance === 'count') return { count: expired ? 0 : 1, state: 'open' };
+  return { count: null, state: expired ? 'closed' : 'open' };
+}
+
+/**
+ * The brief's read of the mem (`readMemSource`) never closes (codex P2-3, design §0・§3.2・§6): an open
+ * grant past its expiry is shown `expired`, its row, version, close record and notices as they were,
+ * and the whole database unwritten; a grant before its expiry is not `expired`.
+ */
+export type BriefCase = 'grant-expired' | 'grant-fresh';
+export const BRIEF_CASES: readonly BriefCase[] = ['grant-expired', 'grant-fresh'];
+
+export interface BriefOutcome {
+  expired: boolean;
+  state: string;
+  /** Every row change on the whole database (K1's measure): 0. */
+  writes: number;
+}
+
+export function briefOracle(input: TableRow): BriefOutcome {
+  return { expired: input.case === 'grant-expired', state: 'open', writes: 0 };
+}
+
+/**
+ * I6 on the other ways (codex P2-4 = claude P2-4): a decision stored before PR1c without a destination
+ * (direct INSERT: no condition, or an unmarked `at` past) is listed with its id and version, its
+ * author's close withdraws it, and a person's purge 25 hours after deletes it.
+ */
+export type LegacyShape = 'legacy' | 'legacy-at';
+export type LegacyOp = 'list' | 'close' | 'purge';
+export const LEGACY_SHAPES: readonly LegacyShape[] = ['legacy', 'legacy-at'];
+export const LEGACY_OPS: readonly LegacyOp[] = ['list', 'close', 'purge'];
+
+export interface LegacyOutcome {
+  /** `list`: the item listed with its stored version; null for the others. */
+  listed: boolean | null;
+  /** The state after, or null when the row is gone. */
+  state: string | null;
+  closeReason: string | null;
+  gone: boolean;
+}
+
+export function legacyOracle(input: TableRow): LegacyOutcome {
+  switch (input.op as LegacyOp) {
+    case 'list':
+      return { listed: true, state: 'open', closeReason: null, gone: false };
+    case 'close':
+      return { listed: null, state: 'closed', closeReason: 'withdrawn', gone: false };
+    case 'purge':
+      return { listed: null, state: null, closeReason: null, gone: true };
+  }
+}
+
+/**
+ * Design §5's first row, pure (codex P2-8, claude P3-6): `memTransition(kind, state, 'expire', facts)`
+ * leads `open → closed` (`condition`) for a decision without a destination with a marked expiry only.
+ */
+export type TransitionKind = 'decision' | 'next' | 'waiting' | 'external' | 'note' | 'now';
+export type TransitionState = 'open' | 'recorded' | 'promoted' | 'closed';
+export const TRANSITION_KINDS: readonly TransitionKind[] = ['decision', 'next', 'waiting', 'external', 'note', 'now'];
+export const TRANSITION_STATES: readonly TransitionState[] = ['open', 'recorded', 'promoted', 'closed'];
+export const TRANSITION_DESTS: readonly ExpireDest[] = ['none', 'issue:#3'];
+
+export interface TransitionOutcome {
+  ok: boolean;
+  next: string | null;
+  reason: string | null;
+}
+
+export function transitionOracle(input: TableRow): TransitionOutcome {
+  const grant = input.kind === 'decision' && input.state === 'open' && input.dest === 'none' && input.mark === 'marked';
+  return grant ? { ok: true, next: 'closed', reason: 'condition' } : { ok: false, next: null, reason: null };
+}
+
+/**
+ * An `expiresAt` given to a `next` (`open`, `manual`) through the API's update (codex P2-8): refused
+ * (`invalid_request`, `field: expiresAt`), nothing written; its text is taken (the control).
+ */
+export type NextTouch = 'text' | 'expiresAt';
+export const NEXT_TOUCHES: readonly NextTouch[] = ['text', 'expiresAt'];
+
+export interface NextOutcome {
+  status: number;
+  code: string | null;
+  field: string | null;
+  unchanged: boolean;
+  writes: number;
+}
+
+export function nextOracle(input: TableRow): NextOutcome {
+  return input.touch === 'text'
+    ? { status: 201, code: null, field: null, unchanged: false, writes: 1 }
+    : { status: 400, code: 'invalid_request', field: 'expiresAt', unchanged: true, writes: 0 };
+}
+
+/**
+ * A real update between the evaluation's read and its close (codex P2-9): an expired grant read at
+ * version v by `mem check`; while the evaluation waits on another item's query, its author extends the
+ * expiry (`mem update --expires-at`, v + 1). The evaluation then closes nothing of it: `open`, v + 1,
+ * the new expiry, no close record, no notice. `untouched`: the same evaluation closes it.
+ */
+export type EvalRaceCase = 'untouched' | 'extended';
+export const EVAL_RACE_CASES: readonly EvalRaceCase[] = ['untouched', 'extended'];
+/** The extended expiry: a day after the clock (within the creation + 7 days). */
+export const EXTENDED_AT = EXPIRE_AT + HOUR + DAY;
+
+export interface EvalRaceOutcome {
+  state: string;
+  versionDelta: number;
+  epochMs: number | null;
+  records: number;
+  notices: number;
+}
+
+export function evalRaceOracle(input: TableRow): EvalRaceOutcome {
+  return input.case === 'extended'
+    ? { state: 'open', versionDelta: 1, epochMs: EXTENDED_AT, records: 0, notices: 0 }
+    : { state: 'closed', versionDelta: 1, epochMs: EXPIRE_AT, records: 1, notices: 1 };
+}
+
+/**
+ * The store's read of the row it judges is inside its transaction (codex P2-9): the last read of the
+ * item's row during the update ran with the transaction open, refused or not.
+ */
+export type TxnCase = 'refused' | 'accepted';
+export const TXN_CASES: readonly TxnCase[] = ['refused', 'accepted'];
+
+export interface TxnOutcome {
+  status: number;
+  lastReadInTransaction: boolean;
+}
+
+export function txnOracle(input: TableRow): TxnOutcome {
+  return { status: input.case === 'refused' ? 400 : 201, lastReadInTransaction: true };
+}
+
+/**
+ * Whose prompt `decision_grant_expired` is (codex P2-11) and where (claude P2-2): one's own `open` grant
+ * past its expiry, in the full list only (`mem check --suggest`); not quiet's line (it keeps its six
+ * codes and its 280 bytes), not another instance's (another incarnation), not `recorded`, not `closed`.
+ */
+export type GrantCase = 'own-open' | 'other-caller' | 'recorded' | 'closed';
+export type SuggestMode = 'full' | 'quiet';
+export const GRANT_CASES: readonly GrantCase[] = ['own-open', 'other-caller', 'recorded', 'closed'];
+export const SUGGEST_MODES: readonly SuggestMode[] = ['full', 'quiet'];
+
+export interface GrantOutcome {
+  grantExpired: boolean;
+}
+
+export function grantOracle(input: TableRow): GrantOutcome {
+  return { grantExpired: input.case === 'own-open' && input.mode === 'full' };
 }

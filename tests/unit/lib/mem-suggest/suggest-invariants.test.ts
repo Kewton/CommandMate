@@ -28,6 +28,7 @@ import { openMigratedFileDb } from '@tests/helpers/migrated-file-db';
 import type { MemListResponse, MemWriteResponse } from '@/types/mem';
 import type { MemSuggestResponse } from '@/types/mem-suggest';
 import { fail, ghPath, ok } from '../mem/mem-4222-harness';
+import { insertLegacyDecision } from '../mem/legacy-row-4354';
 import { BASE, DAY, SuggestWorld } from './suggest-harness';
 
 const w = new SuggestWorld();
@@ -301,17 +302,18 @@ describe('I-F2: 1,001 keys three times, and a restart', () => {
     for (const pair of pairs) {
       const root = path.join(w.dir, pair.worktreeId);
       writeFileSync(path.join(root, `ev-${pair.instanceId}.txt`), 'x');
-      // Issue #4354 PR1c: a decision is made with a destination or an expiry (design §3.1). A grant whose
-      // expiry has passed by the rounds keeps one decision prompt per pair (decision_grant_expired takes
-      // the place decision_no_destination had), so the keys stay 6 per pair.
+      let template = '';
       for (const [kind, extra] of [
-        ['decision', { expiresAt: new Date(w.t + 60 * 60 * 1000).toISOString() }],
         ['next', { closeWhen: 'manual' }],
         ['note', { evidence: [`path:ev-${pair.instanceId}.txt`] }],
       ] as const) {
         const added = await memAddItem(w.db, pair.worktreeId, { instanceId: pair.instanceId, kind, text: 'x', ...extra }, deps);
         expect(added.status, JSON.stringify(added.body)).toBeLessThan(300);
+        if (kind === 'next') template = (added.body as MemWriteResponse).item.id;
       }
+      // Issue #4354 PR1c: the pair's decision without a destination is a row stored before the rule (I6;
+      // the add refuses it now), made by a direct INSERT from the pair's own `next` (re-instruction 1, codex P2-10).
+      insertLegacyDecision(w.db, template, { text: 'x' });
       rmSync(path.join(root, `ev-${pair.instanceId}.txt`));
     }
     // open_count: 10 open `next` on every branch.
@@ -393,13 +395,19 @@ describe('I-F4: the awaits and what they ask', () => {
 describe('I-F7: what is shown carries no free input', () => {
   it('item text, a secret-like value, U+202E and a BOM never reach the answer; a secret-like branch is replaced', async () => {
     const marker = 'MARKER-4226-TEXT';
-    // Issue #4354 PR1c: a decision is made with a destination (design §3.1).
-    const decision = await addItem('decision', { promoteTo: 'issue:#3' });
-    await addItem('next', { closeWhen: 'manual', text: marker });
+    // Issue #4354 PR1c: the decision without a destination is a row stored before the rule (I6; the add
+    // refuses it now), made by a direct INSERT from its author's `next` (re-instruction 1, codex P2-10).
+    const next = await addItem('next', { closeWhen: 'manual', text: marker });
+    const decision = { id: insertLegacyDecision(w.db, next.id, { text: 'decision item' }) };
     // Stored as it is (the entrance refuses controls; a stored value is what the exit must not repeat).
     w.db.prepare('UPDATE mem_items SET text = ? WHERE id = ?').run(`${marker} \u202Eevil\uFEFF`, decision.id);
     w.t += 15 * DAY;
-    const full = JSON.stringify(bodyOf(await w.suggest(true)));
+    const shown = bodyOf(await w.suggest(true));
+    // The fixture's own check: the stored text is the one a prompt names (decision_no_destination, this id).
+    if (!shown.suggestions.some((hit) => hit.code === 'decision_no_destination' && hit.itemIds.includes(decision.id))) {
+      throw new Error(`fixture: no decision_no_destination for the legacy decision: ${JSON.stringify(shown.suggestions)}`);
+    }
+    const full = JSON.stringify(shown);
     const quiet = JSON.stringify(await w.quiet());
     for (const text of [full, quiet]) {
       expect(text).not.toContain(marker);
