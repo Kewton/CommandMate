@@ -1,16 +1,21 @@
 /**
  * `mem update` takes `--promote-to`・`--quote`・`--quote-at` (Issue #4354 PR1b, design
- * `docs/design/mem-approval-4354.md` §3.1 (update), §4.4, §7 PR1b). One table over three
- * entrances — the CLI (commander's `mem update`, its body sent to the real PATCH route), the API
- * (the PATCH route `src/app/api/worktrees/[id]/mem/items/[itemId]/route.ts` → `memUpdateItem` in
- * `src/lib/mem/service.ts`) and the screen (`memWriteFromScreen`'s update in
- * `src/lib/mem/service.ts`) — all of which reach the store's `updateMemItem`
- * (`src/lib/db/mem-db.ts`).
+ * `docs/design/mem-approval-4354.md` §3.1 (update), §4.4, §7 PR1b). Four tables:
  *
- * Each row makes the item in its state, sends the update, then reads the stored rows again:
- * the answer (exit or status, code, field, reason) and the row (`promote_to`, `quote`,
- * `quote_at`, `text`, `state`, condition, evidence, the version's change, and whether every column
- * of the item's rows is as it was) are held to `updateFieldsOracle` as a whole.
+ *   - the main table over three entrances — the CLI (commander's `mem update`, its body sent to the
+ *     real PATCH route), the API (the PATCH route `src/app/api/worktrees/[id]/mem/items/[itemId]/route.ts`
+ *     → `memUpdateItem` in `src/lib/mem/service.ts`) and the screen (`memWriteFromScreen`'s update in
+ *     `src/lib/mem/service.ts`) — all of which reach the store's `updateMemItem` (`src/lib/db/mem-db.ts`);
+ *   - the order of the refusals, with bodies wrong in more than one place (API);
+ *   - the hand-off's update (a proposal → the person's approval → its application, which goes
+ *     through `memWriteFromScreen`);
+ *   - the checked version with a withheld quote kept or replaced (API).
+ *
+ * Each row makes the item in its state, sends the update, then reads the stored rows again: the
+ * answer and the row (`promote_to`, `quote`, `quote_at`, `text`, `state`, the condition, evidence,
+ * the version's change, and whether every column of the item's rows is as it was) are held to the
+ * oracle as a whole, with the number of writes of the item's rows the entrance ran (a write rolled
+ * back counts: a refusal runs none).
  *
  * Every database is in memory; every worktree lives in a `mkdtemp` sandbox under `os.tmpdir()`,
  * removed after each test. git is replaced at its two modules. Nothing reaches a server.
@@ -30,17 +35,35 @@ import {
   CHANGES,
   DESTS,
   ENTRANCES,
+  HANDOFF_CHANGES,
   KINDS,
   NEW_CLOSE_WHEN,
   NEW_EVIDENCE,
   NEW_TEXT,
+  NULL_CHANGES,
+  OLD_QUOTE,
+  OLD_QUOTE_AT,
+  ORDER_CASE_NAMES,
+  ORDER_CASES,
+  ORDER_STALE,
   ORIGINAL_TEXT,
   QUOTE,
   QUOTE_AT,
+  RAW_QUOTE,
   STATES,
+  handoffUpdateOracle,
+  heldOracle,
   plainLabel,
   updateFieldsOracle,
+  updateOrderOracle,
+  type Actor,
   type Change,
+  type Dest,
+  type HandoffOutcome,
+  type HeldOutcome,
+  type Kind,
+  type State,
+  type Stored,
   type UpdateOutcome,
   type UpdateRow,
 } from './update-fields-4354.oracle';
@@ -80,10 +103,17 @@ vi.mock('@/lib/logger', () => ({
 import { createRepository } from '@/lib/db/db-repository';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import { getMemRecord, getMemSettings, saveMemSettings } from '@/lib/db/mem-db';
+import { openBoundary, readInstanceLifetime } from '@/lib/db/session-brief-db';
 import { memAddItem, memCloseItem, memWriteFromScreen, memWriteNow } from '@/lib/mem/service';
+import { presentMemItem } from '@/lib/mem/present';
+import { MEM_SECRET_RULES_VERSION } from '@/lib/mem/secret-scan';
 import { PATCH as patchItem } from '@/app/api/worktrees/[id]/mem/items/[itemId]/route';
 import { SCREEN_CLIENT_HEADER } from '@/lib/security/screen-request';
 import { createMemCommand } from '@/cli/commands/mem';
+import { handoffCreate, handoffRead } from '@/lib/handoff/request';
+import { handoffDone, handoffPropose } from '@/lib/handoff/proposals';
+import { handoffDecide } from '@/lib/handoff/decide';
+import type { HandoffCreateResponse, HandoffDecideResponse, HandoffReadResponse } from '@/lib/handoff/types';
 import type { MemWriteResponse } from '@/types/mem';
 
 const WT = 'wt-4354-update';
@@ -93,6 +123,8 @@ const SCREEN = {
   headers: new Headers({ [SCREEN_CLIENT_HEADER]: 'screen', origin: 'http://localhost:3000', host: 'localhost:3000' }),
   url: 'http://localhost:3000/api/x',
 };
+/** A quote the secret rules refuse (`github-token`); built here so the source holds no token. */
+const SECRET_QUOTE = `ghp_${'d'.repeat(36)}`;
 
 let template: Buffer;
 let dir: string | null = null;
@@ -125,7 +157,34 @@ afterAll(() => {
   global.fetch = originalFetch;
 });
 
-async function freshWorld(): Promise<Database.Database> {
+/** Counts the writes of the item's rows while `on`: every run of an UPDATE / INSERT / DELETE of `mem_items` or `session_notes`. */
+interface WriteCounter {
+  on: boolean;
+  n: number;
+}
+
+const ITEM_WRITE = /^\s*(?:UPDATE|INSERT|DELETE|REPLACE)\b[\s\S]*\b(?:mem_items|session_notes)\b/i;
+
+function countWrites(world: Database.Database): WriteCounter {
+  const counter: WriteCounter = { on: false, n: 0 };
+  const prepare = world.prepare.bind(world);
+  (world as unknown as { prepare: (sql: string) => Database.Statement }).prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (ITEM_WRITE.test(sql)) {
+      const run = statement.run.bind(statement);
+      (statement as unknown as { run: (...args: unknown[]) => Database.RunResult }).run = (...args: unknown[]) => {
+        if (counter.on) counter.n += 1;
+        return run(...(args as []));
+      };
+    }
+    return statement;
+  };
+  return counter;
+}
+
+let writes: WriteCounter = { on: false, n: 0 };
+
+async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.Database> {
   dir = makeTempDir('mem-update-fields-4354-');
   const root = path.join(dir, 'root');
   const wt = path.join(dir, 'wt');
@@ -134,6 +193,7 @@ async function freshWorld(): Promise<Database.Database> {
   const world = new Database(template);
   world.pragma('foreign_keys = ON');
   db = world;
+  writes = countWrites(world);
   const { setMockDb } = await import('@/lib/db/db-instance');
   setMockDb(world);
   const repo = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
@@ -143,31 +203,47 @@ async function freshWorld(): Promise<Database.Database> {
     { id: 'codex', cliTool: 'codex', alias: '', order: 1 },
   ]);
   const current = getMemSettings(world, repo);
-  saveMemSettings(world, repo, { version: current.version, features: current.features, rules: [{ match: 'glob', pattern: '**', mode: 'on' }] });
+  saveMemSettings(world, repo, {
+    version: current.version,
+    features: options.popup ? { ...current.features, popup: true } : current.features,
+    rules: [{ match: 'glob', pattern: '**', mode: 'on' }],
+  });
   return world;
 }
 
+/** Sets the state without the version (so the state is the one thing that differs). */
+function setState(world: Database.Database, id: string, state: State, bumpVersion: boolean): void {
+  if (state === 'open') return;
+  const bump = bumpVersion ? ', version = version + 1' : '';
+  if (state === 'closed') {
+    world.prepare(`UPDATE mem_items SET state = 'closed', closed_at = ?, close_reason = 'withdrawn'${bump} WHERE id = ?`).run(Date.now(), id);
+  } else {
+    world.prepare(`UPDATE mem_items SET state = ?${bump} WHERE id = ?`).run(state, id);
+  }
+}
+
 /** The item of the row, in its state; its id. */
-async function makeItem(world: Database.Database, row: UpdateRow): Promise<string> {
-  if (row.kind === 'now') {
+async function makeItem(world: Database.Database, kind: Kind, state: State, dest: Dest): Promise<string> {
+  if (kind === 'now') {
     const made = await memWriteNow(world, WT, { instanceId: 'claude', text: ORIGINAL_TEXT });
-    if (made.status !== 200 && made.status !== 201) throw new Error(`fixture now: ${JSON.stringify(made.body)}`);
+    if (made.status !== 201) throw new Error(`fixture now: ${JSON.stringify(made.body)}`);
     return (made.body as MemWriteResponse).item.id;
   }
   const made = await memAddItem(world, WT, {
     instanceId: 'claude',
-    kind: row.kind,
+    kind,
     text: ORIGINAL_TEXT,
     // A `next` has no default condition (CLOSE_WHEN_DEFAULTS): `manual`, as the oracle reads it.
-    ...(row.kind === 'next' ? { closeWhen: 'manual' } : {}),
-    ...(row.dest === 'none' ? {} : { promoteTo: row.dest }),
+    ...(kind === 'next' ? { closeWhen: 'manual' } : {}),
+    ...(dest === 'none' ? {} : { promoteTo: 'issue:#3' }),
+    ...(dest === 'issue:#3+quote' ? { quote: OLD_QUOTE, quoteAt: OLD_QUOTE_AT } : {}),
   });
   if (made.status !== 201) throw new Error(`fixture add: ${JSON.stringify(made.body)}`);
   const id = (made.body as MemWriteResponse).item.id;
-  if (row.state === 'recorded' || row.state === 'promoted') {
+  if (state === 'recorded' || state === 'promoted') {
     // As the existing tests make them (evaluate-4222.test.ts): the screen path of #4225 is not the subject.
-    world.prepare('UPDATE mem_items SET state = ?, version = version + 1 WHERE id = ?').run(row.state, id);
-  } else if (row.state === 'closed') {
+    setState(world, id, state, true);
+  } else if (state === 'closed') {
     const closed = await memCloseItem(world, WT, id, { instanceId: 'claude' });
     if (closed.status !== 201) throw new Error(`fixture close: ${JSON.stringify(closed.body)}`);
   }
@@ -190,18 +266,26 @@ function bodyOf(change: Change): Record<string, unknown> {
       return { promoteTo: null };
     case 'quote+quoteAt':
       return { quote: QUOTE, quoteAt: QUOTE_AT };
+    case 'quote-normalized':
+      return { quote: RAW_QUOTE, quoteAt: QUOTE_AT };
+    case 'quote-secret':
+      return { quote: SECRET_QUOTE, quoteAt: QUOTE_AT };
     case 'quote-only':
       return { quote: QUOTE };
     case 'quoteAt-only':
       return { quoteAt: QUOTE_AT };
     case 'quoteAt-future':
       return { quote: QUOTE, quoteAt: future };
+    case 'quote+quoteAt:null':
+      return { quote: QUOTE, quoteAt: null };
+    case 'quote:null+quoteAt:null':
+      return { quote: null, quoteAt: null };
     default:
       return { promoteTo: change.slice('promoteTo:'.length) };
   }
 }
 
-/** The same fields as `mem update` options (null has no CLI form: excluded from the table). */
+/** The same fields as `mem update` options (a `null` has no CLI form: excluded from the table). */
 function argvOf(change: Change): string[] {
   const body = bodyOf(change);
   const argv: string[] = [];
@@ -209,8 +293,8 @@ function argvOf(change: Change): string[] {
   if (body.closeWhen !== undefined) argv.push('--close-when', String(body.closeWhen));
   if (Array.isArray(body.evidence)) for (const entry of body.evidence) argv.push('--evidence', String(entry));
   if (typeof body.promoteTo === 'string') argv.push('--promote-to', body.promoteTo);
-  if (body.quote !== undefined) argv.push('--quote', String(body.quote));
-  if (body.quoteAt !== undefined) argv.push('--quote-at', String(body.quoteAt));
+  if (typeof body.quote === 'string') argv.push('--quote', body.quote);
+  if (typeof body.quoteAt === 'string') argv.push('--quote-at', body.quoteAt);
   return argv;
 }
 
@@ -286,27 +370,67 @@ async function callCli(itemId: string, ifVersion: number, instanceId: string, ch
 }
 
 /** Every column of the item's rows (the item, and a `now`'s slot). */
-function snapshot(world: Database.Database, id: string): unknown {
-  return {
+function snapshot(world: Database.Database, id: string): string {
+  return JSON.stringify({
     item: world.prepare('SELECT * FROM mem_items WHERE id = ?').get(id) ?? null,
     slot: world.prepare('SELECT * FROM session_notes WHERE mem_item_id = ?').get(id) ?? null,
-  };
+  });
 }
 
 const str = (value: unknown): string | null => (typeof value === 'string' ? value : null);
 
+function answerOfBody(status: number, payload: Record<string, unknown>): UpdateOutcome['answer'] {
+  const failed = status >= 400;
+  return {
+    status,
+    exit: null,
+    code: failed ? str(payload.code) : null,
+    field: failed ? str(payload.field) : null,
+    reason: failed ? str(payload.reason) : null,
+    rule: failed ? str(payload.rule) : null,
+  };
+}
+
+function storedOf(world: Database.Database, id: string, versionBefore: number, before: string): Stored {
+  const after = getMemRecord(world, id)!;
+  return {
+    promoteTo: after.promoteTo,
+    quote: after.quote,
+    quoteAt: after.quoteAt,
+    text: after.text,
+    state: after.state as State,
+    closeWhen: after.closeWhen === null ? null : (JSON.parse(after.closeWhen) as Record<string, unknown>),
+    evidence: after.evidence,
+    versionDelta: after.version - versionBefore,
+    unchanged: snapshot(world, id) === before,
+  };
+}
+
+/** Runs `send` with the write counter on; the number of writes it ran. */
+async function counted<T>(send: () => Promise<T>): Promise<{ value: T; writes: number }> {
+  writes.n = 0;
+  writes.on = true;
+  try {
+    return { value: await send(), writes: writes.n };
+  } finally {
+    writes.on = false;
+  }
+}
+
 async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
   const row = input as UpdateRow;
   const world = await freshWorld();
-  const id = await makeItem(world, row);
+  const id = await makeItem(world, row.kind, row.state, row.dest);
   const read = getMemRecord(world, id)!;
   const ifVersion = row.actor === 'stale-version' ? read.version + 7 : read.version;
   const instanceId = row.actor === 'other-instance' ? 'codex' : 'claude';
-  const before = JSON.stringify(snapshot(world, id));
+  const before = snapshot(world, id);
 
   let answer: UpdateOutcome['answer'];
+  let count: number;
   if (row.entrance === 'cli') {
-    const answered = await callCli(id, ifVersion, instanceId, row.change);
+    const { value: answered, writes: n } = await counted(() => callCli(id, ifVersion, instanceId, row.change));
+    count = n;
     const failed = answered.exit !== 0;
     answer = {
       status: null,
@@ -314,40 +438,17 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
       code: failed ? str(answered.body.code) : null,
       field: failed ? str(answered.body.field) : null,
       reason: failed ? str(answered.body.reason) : null,
+      rule: failed ? str(answered.body.rule) : null,
     };
   } else {
     const body = { instanceId, ifVersion, ...bodyOf(row.change) };
-    const answered =
-      row.entrance === 'api'
-        ? await callRoute(id, body)
-        : await memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body });
-    const payload = answered.body as Record<string, unknown>;
-    const failed = answered.status >= 400;
-    answer = {
-      status: answered.status,
-      exit: null,
-      code: failed ? str(payload.code) : null,
-      field: failed ? str(payload.field) : null,
-      reason: failed ? str(payload.reason) : null,
-    };
+    const { value: answered, writes: n } = await counted(() =>
+      row.entrance === 'api' ? callRoute(id, body) : memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body })
+    );
+    count = n;
+    answer = answerOfBody(answered.status, answered.body as Record<string, unknown>);
   }
-
-  const after = getMemRecord(world, id)!;
-  const closeWhen = after.closeWhen === null ? null : (JSON.parse(after.closeWhen) as { type?: string });
-  return {
-    answer,
-    stored: {
-      promoteTo: after.promoteTo,
-      quote: after.quote,
-      quoteAt: after.quoteAt,
-      text: after.text,
-      state: after.state,
-      closeWhenType: closeWhen?.type ?? null,
-      evidence: after.evidence,
-      versionDelta: after.version - read.version,
-      unchanged: JSON.stringify(snapshot(world, id)) === before,
-    },
-  };
+  return { answer, stored: storedOf(world, id, read.version, before), writes: count };
 }
 
 defineTableTest<UpdateOutcome>({
@@ -361,19 +462,142 @@ defineTableTest<UpdateOutcome>({
     actor: { values: ACTORS, neutral: 'author', label: plainLabel },
   },
   exclude: [
-    { when: (row) => row.entrance === 'cli' && row.change === 'promoteTo:null', reason: 'CLI からは null を送れない（--promote-to は文字列だけ。null は API の行が持つ）' },
+    { when: (row) => row.entrance === 'cli' && NULL_CHANGES.has(row.change as Change), reason: 'CLI からは null を送れない（--promote-to・--quote・--quote-at は文字列だけ。null は API の行が持つ）' },
     {
       when: (row) => row.kind !== 'decision' && (row.state === 'recorded' || row.state === 'promoted'),
       reason: 'recorded・promoted は decision だけの状態（transitions.ts）',
     },
     { when: (row) => row.kind === 'now' && row.state === 'closed', reason: 'now の close はスロットを畳む（#2427）。update できる now は open だけ' },
-    { when: (row) => row.kind === 'now' && row.dest !== 'none', reason: 'now は行き先を持てない（スロットに promote_to の欄が無い）' },
+    { when: (row) => row.kind === 'now' && row.dest !== 'none', reason: 'now は行き先も引用も持てない（スロットに promote_to・quote の欄が無い）' },
     {
-      when: (row) => row.actor !== 'author' && !(row.state === 'open' && row.kind === 'decision' && row.dest === 'issue:#3'),
-      reason: '持ち主でない・版の違う update（K6）は、行き先のある open の decision の 1 点で見る（状態・kind・行き先の軸とは独立）',
+      when: (row) => row.actor !== 'author' && !(row.state === 'open' && row.kind === 'decision' && row.dest === 'issue:#3+quote'),
+      reason: '持ち主でない・版の違う update（K6）は、行き先と引用のある open の decision の 1 点で見る（状態・kind・行き先の軸とは独立。store の拒否どうしの順は order の表）',
     },
     { when: (row) => row.entrance === 'screen' && row.actor === 'other-instance', reason: '画面の書き手は人で、持ち主の判定が無い（Epic #4220 D6）' },
   ],
   oracle: updateFieldsOracle,
   run: runRow,
+});
+
+// ---------------------------------------------------------------------------
+// The order of the refusals (codex P2-6 ＝ claude P2-3)
+// ---------------------------------------------------------------------------
+
+async function runOrder(input: Record<string, unknown>): Promise<UpdateOutcome> {
+  const name = String(input.case);
+  const spec = ORDER_CASES[name];
+  const world = await freshWorld();
+  const id = await makeItem(world, spec.kind, spec.state, spec.kind === 'decision' ? 'issue:#3+quote' : 'none');
+  const read = getMemRecord(world, id)!;
+  const ifVersion = ORDER_STALE.has(name) ? read.version + 7 : read.version;
+  const instanceId = (spec.actor as Actor) === 'other-instance' ? 'codex' : 'claude';
+  const before = snapshot(world, id);
+  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId, ifVersion, ...spec.body }));
+  return { answer: answerOfBody(answered.status, answered.body), stored: storedOf(world, id, read.version, before), writes: n };
+}
+
+defineTableTest<UpdateOutcome>({
+  name: '[#4354 PR1b] mem update: the first refusal of a body wrong in more than one place (API)',
+  axes: { case: { values: ORDER_CASE_NAMES, neutral: 'all-valid', label: plainLabel } },
+  oracle: updateOrderOracle,
+  run: runOrder,
+});
+
+// ---------------------------------------------------------------------------
+// The hand-off's update (codex P2-3)
+// ---------------------------------------------------------------------------
+
+async function runHandoff(input: Record<string, unknown>): Promise<HandoffOutcome> {
+  const state = input.state as State;
+  const change = input.change as Change;
+  const world = await freshWorld({ popup: true });
+  openBoundary(world, {
+    worktreeId: WT,
+    instanceId: 'claude',
+    cliToolId: 'claude',
+    lifetime: readInstanceLifetime(world, WT, 'claude'),
+    kind: 'launch',
+    evidence: 'launch',
+    openedAt: Date.now(),
+  });
+  const id = await makeItem(world, 'decision', 'open', 'issue:#3+quote');
+  const read = getMemRecord(world, id)!;
+  const created = await handoffCreate(world, SCREEN, WT, { instanceId: 'claude' });
+  if (created.status !== 201) throw new Error(`handoff create: ${JSON.stringify(created.body)}`);
+  const rid = (created.body as HandoffCreateResponse).request.id;
+  const proposed = await handoffPropose(world, WT, rid, { instanceId: 'claude', op: 'update', itemId: id, baseVersion: read.version, ...bodyOf(change), text: NEW_TEXT });
+  const proposal = (proposed.body as { proposal?: { id: string; fingerprint: string } }).proposal;
+  const done = await handoffDone(world, WT, rid, { instanceId: 'claude' });
+  if (done.status !== 200) throw new Error(`handoff done: ${JSON.stringify(done.body)}`);
+  setState(world, id, state, false);
+  const before = snapshot(world, id);
+  const version = (handoffRead(world, WT, rid).body as HandoffReadResponse).request.version;
+  const { value: decided, writes: n } = await counted(() =>
+    handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [] })
+  );
+  const result = (decided.body as HandoffDecideResponse).results?.[0];
+  return {
+    proposed: proposed.status,
+    result: result?.result ?? `status ${decided.status}`,
+    code: result?.code ?? null,
+    stored: storedOf(world, id, read.version, before),
+    writes: n,
+  };
+}
+
+defineTableTest<HandoffOutcome>({
+  name: '[#4354 PR1b] the hand-off’s update carries none of the new fields; the stored destination and quote stay',
+  axes: {
+    change: {
+      values: HANDOFF_CHANGES,
+      neutral: 'text',
+      label: plainLabel,
+      alike: HANDOFF_CHANGES.filter((change) => change !== 'text').map((value) => ({
+        value,
+        reason: 'handoff の提案は新しい欄を運ばない（設計 §4.4 が名指すのは mem update と API の patch だけ）。text だけの提案と同じ答えになることを固定する',
+      })),
+    },
+    state: { values: STATES, neutral: 'open', label: plainLabel },
+  },
+  oracle: handoffUpdateOracle,
+  run: runHandoff,
+});
+
+// ---------------------------------------------------------------------------
+// The checked version and the withheld quote (codex P2-5 ②③)
+// ---------------------------------------------------------------------------
+
+async function runHeld(input: Record<string, unknown>): Promise<HeldOutcome> {
+  const world = await freshWorld();
+  const id = await makeItem(world, 'decision', 'open', 'issue:#3+quote');
+  if (input.stored === 'withheld') {
+    // A quote stored before the current rules: they withhold it now (checked_rules_version 0).
+    world.prepare('UPDATE mem_items SET quote = ?, checked_rules_version = 0 WHERE id = ?').run(SECRET_QUOTE, id);
+  }
+  const read = getMemRecord(world, id)!;
+  const oldQuote = read.quote;
+  const body = input.change === 'quote+quoteAt' ? { quote: QUOTE, quoteAt: QUOTE_AT } : { promoteTo: 'issue:#7' };
+  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }));
+  const after = getMemRecord(world, id)!;
+  const item = (answered.body as { item?: { withheld?: unknown } }).item;
+  return {
+    status: answered.status,
+    versionDelta: after.version - read.version,
+    checkedCurrent: after.checkedRulesVersion === MEM_SECRET_RULES_VERSION,
+    returnedWithheld: item?.withheld !== undefined,
+    listedWithheld: presentMemItem(after).withheld !== undefined,
+    promoteTo: after.promoteTo,
+    quote: after.quote === oldQuote ? 'old' : 'new',
+    writes: n,
+  };
+}
+
+defineTableTest<HeldOutcome>({
+  name: '[#4354 PR1b] mem update keeps a withheld quote withheld; replacing it lets the checked version rise',
+  axes: {
+    stored: { values: ['clean', 'withheld'], neutral: 'clean', label: plainLabel },
+    change: { values: ['promoteTo:issue:#7', 'quote+quoteAt'], neutral: 'promoteTo:issue:#7', label: plainLabel },
+  },
+  oracle: heldOracle,
+  run: runHeld,
 });
