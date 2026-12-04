@@ -49,7 +49,9 @@ export function resolveCaptureSpec(cliToolId: CLIToolType): CaptureSpec {
 }
 
 function resolveStatusCaptureLines(cliToolId: CLIToolType): number {
-  if (cliToolId === 'opencode') return OPENCODE_PANE_HEIGHT;
+  // Issue #4738: v2's pane is created OPENCODE_PANE_HEIGHT rows tall
+  // (`opencode-v2.ts` windowHeight) in the alternate screen, exactly as v1's.
+  if (cliToolId === 'opencode' || cliToolId === 'opencode-v2') return OPENCODE_PANE_HEIGHT;
   if (cliToolId === 'gemini') return GEMINI_PANE_HEIGHT;
   return STATUS_DETECTION_CAPTURE_LINES;
 }
