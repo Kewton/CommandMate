@@ -39,6 +39,7 @@
     "docs/en/user-guide/cli-setup-guide.md",
     "docs/en/user-guide/agents-guide.md",
     "docs/en/user-guide/cmate-schedules-guide.md",
+    "docs/en/user-guide/mem-quick-start.md",
     "docs/en/architecture.md",
     "scripts/hooks/",
     "scripts/opencode-v2/",
