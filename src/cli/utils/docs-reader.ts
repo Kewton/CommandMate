@@ -31,6 +31,7 @@ export const SECTION_MAP: Record<string, string> = {
   'cli-setup': 'docs/en/user-guide/cli-setup-guide.md',
   'agents': 'docs/en/user-guide/agents-guide.md',
   'cmate-schedules': 'docs/en/user-guide/cmate-schedules-guide.md',
+  'mem': 'docs/en/user-guide/mem-quick-start.md',
   'architecture': 'docs/en/architecture.md',
   'readme': 'README.md',
 };
