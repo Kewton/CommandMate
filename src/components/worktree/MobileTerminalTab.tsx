@@ -104,7 +104,7 @@ import {
   OpencodeSidebarNotice,
   hasOpenCodeSidebarObstruction,
 } from '@/components/worktree/OpencodeSidebarNotice';
-import { OpencodeQuickKeys } from '@/components/worktree/OpencodeQuickKeys';
+import { OpencodeQuickKeys, opencodeModelPickerKeys } from '@/components/worktree/OpencodeQuickKeys';
 import {
   ChatSurface,
   isChatCardSelectionListOpen,
@@ -150,7 +150,6 @@ import {
 import { MobileSurfaceModeToggle } from '@/components/worktree/MobileSurfaceModeToggle';
 
 export { MODEL_CHANGE_HIGHLIGHT_MS };
-import { OPENCODE_LEADER_KEY } from '@/types/terminal-keys';
 import { NAV_KEY_REFRESH_DELAY_MS } from '@/config/ui-feedback-config';
 import { getTerminalDisplayCompaction } from '@/config/terminal-display-compaction';
 import { getMobileSurfaceModeStorageKey } from '@/config/surface-mode-config';
@@ -274,17 +273,7 @@ function useComposerTarget(
   }, [instances, instanceId, cliToolId, branchName, t]);
 }
 
-/**
- * The keys that open opencode's model picker (Issue #2357).
- *
- * opencode has no `/model` — its picker is the `ctrl+x m` leader chord, the
- * same two-entry request `OpencodeQuickKeys`'s `models` button sends. Every
- * other tool with a model to show (claude, codex, copilot, antigravity,
- * command-code) takes `/model` in its composer.
- */
-const OPENCODE_MODEL_PICKER_KEYS: readonly string[] = [OPENCODE_LEADER_KEY, 'm'];
-
-/** The slash command every non-opencode tool opens its picker with. */
+/** The slash command a tool without a model chord opens its picker with. */
 const MODEL_PICKER_COMMAND = '/model';
 
 /**
@@ -318,9 +307,10 @@ const MODEL_PICKER_COMMAND = '/model';
  * ## Two taps, two things
  *
  * Tapping the label opens the tool's model picker — `/model` through the
- * composer's own send path for every tool but opencode, the `ctrl+x m` chord
- * for opencode — after which the dialog card (#2254 / #2297) is the surface
- * the choice is made on. Tapping the amber "changed" chip dismisses the
+ * composer's own send path for every tool but opencode and opencode-v2, the
+ * `ctrl+x m` chord for those two (#4707-1 reads it from the quick-key strip's
+ * own table) — after which the dialog card (#2254 / #2297) is the surface the
+ * choice is made on. Tapping the amber "changed" chip dismisses the
  * highlight and nothing else; it is a separate control so that noticing a
  * change cannot accidentally send a command.
  */
@@ -641,11 +631,12 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
     resolvedInstanceId
   );
 
-  // Opening the picker. opencode's is a chord through `/special-keys` (the
-  // same request its quick-keys `models` button posts); every other tool takes
-  // `/model` through the composer's own send path — the screen's optimistic
-  // send while the chat surface is registered (so the bubble appears in the
-  // transcript, #2213), the plain API otherwise. Either way the pane is
+  // Opening the picker. opencode and opencode-v2 open theirs with a chord
+  // through `/special-keys` (the same request their quick-keys `models` button
+  // posts; read from the strip's own table, #4707-1); every other
+  // tool takes `/model` through the composer's own send path — the screen's
+  // optimistic send while the chat surface is registered (so the bubble appears
+  // in the transcript, #2213), the plain API otherwise. Either way the pane is
   // re-polled once tmux has had time to draw the picker, so the dialog card
   // (#2254) or the terminal shows it without waiting for the next tick.
   const sendPickerChord = useSpecialKeys(worktreeId, cliToolId, instanceId, refresh);
@@ -664,8 +655,13 @@ export const MobileTerminalTab = memo(function MobileTerminalTab({
     // tool's branch (OpenCode's chord included), and the press's token goes to the gate.
     const operation = beginHandoffPageOperation(handoffOwner);
     if (!operation.mayStart()) return;
-    if (cliToolId === 'opencode') {
-      sendPickerChord([...OPENCODE_MODEL_PICKER_KEYS], operation);
+    // Issue #4707-1 (K13): the phone's model button sends the tool's own strip
+    // chord, read from OpencodeQuickKeys' one table — never an Escape for v2
+    // (an answer on the approval strip / question form, #2945; PM plan C).
+    // Only a tool with no chord (claude, codex, …) reaches the `/model` branch.
+    const pickerKeys = opencodeModelPickerKeys(cliToolId);
+    if (pickerKeys.length > 0) {
+      sendPickerChord([...pickerKeys], operation);
       return;
     }
     const options: OptimisticSendOptions = { cliToolId, instanceId };

@@ -652,6 +652,27 @@ export function opencodeModelKeyBindings(
   return (MODEL_KEYS_BY_TOOL[cliToolId] ?? []).map(({ id, keys }) => ({ id, keys }));
 }
 
+/**
+ * The one key sequence the phone's model button sends for `cliToolId`, or `[]`
+ * when the caller's `/model` is the right answer (Issue #4707-1).
+ *
+ * Read out of {@link GROUPS_BY_TOOL} only — the tool's own strip's `models`
+ * entry, so the phone cannot drift from the footer: `ctrl+x m` for opencode
+ * (#2357) and for opencode-v2, nothing for a tool with no strip. It does NOT
+ * read the pane: v2's answer never leads with `Escape` (PM disposition, plan
+ * C), because an `Escape` answers the approval strip and the question form
+ * (#2945), and deciding "is a picker up?" here would copy the server's dialog
+ * detection into the browser. Known limit: with a picker / the palette already
+ * open, the `m` lands in its filter (#2983); the chat card's `Escape`-led keys
+ * are the way through a dialog.
+ *
+ * @param cliToolId - CLI tool identifier
+ * @returns Keys for one `/special-keys` request, or `[]` for `/model`
+ */
+export function opencodeModelPickerKeys(cliToolId: CLIToolType): readonly string[] {
+  return GROUPS_BY_TOOL[cliToolId]?.flat().find((def) => def.id === 'models')?.keys ?? [];
+}
+
 export interface OpencodeModelKeysProps {
   worktreeId: string;
   /**

@@ -4102,7 +4102,7 @@ commandmate report metrics --json                  # JSON出力
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
 | `--date <date>` | 対象日（`YYYY-MM-DD`） | 当日 |
-| `--tool <tool>` | 使用するAIツール（claude, codex, copilot, antigravity, opencode） | claude |
+| `--tool <tool>` | 使用するAIツール（claude, codex, copilot, antigravity, opencode, opencode-v2） | claude |
 | `--model <model>` | モデル名（copilot は `--model` の値、opencode は `provider/model`） | - |
 | `--template <id>` | テンプレートIDを指示文として使用 | - |
 | `--instruction <text>` | カスタム指示文（`--template` の代替） | - |
@@ -4118,7 +4118,7 @@ commandmate report metrics --json                  # JSON出力
 | `--token <token>` | 認証トークン（`CM_AUTH_TOKEN` 環境変数を推奨） | - |
 
 > **注意**: `--date` は `YYYY-MM-DD` 形式のみ受け付けます。不正な形式は `exit 2`（CONFIG_ERROR）になります。
-> `--tool` は claude / codex / copilot / antigravity / opencode のいずれか、`--days` は 1 以上を指定してください。
+> `--tool` は claude / codex / copilot / antigravity / opencode / opencode-v2 のいずれか、`--days` は 1 以上を指定してください。
 
 > **opencode（Issue #2044）**: `--tool opencode` は `opencode run --format json` で実行され、
 > JSON イベント列の**最後のアシスタントメッセージの text** が本文になります。

@@ -32,8 +32,9 @@ import { createSpinner } from '../utils/spinner';
  * which the server validates against. Duplicated rather than imported because
  * the CLI bundle does not pull `@/config` — the cost of that is this comment,
  * and `report-opencode-2044.test.ts` asserts the two lists still agree.
+ * Issue #4712 appends `opencode-v2` to mirror the server list.
  */
-const ALLOWED_TOOLS = ['claude', 'codex', 'copilot', 'antigravity', 'opencode'] as const;
+const ALLOWED_TOOLS = ['claude', 'codex', 'copilot', 'antigravity', 'opencode', 'opencode-v2'] as const;
 
 /** Validate YYYY-MM-DD date format (client-side) */
 function isValidDate(date: string): boolean {
