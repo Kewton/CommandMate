@@ -724,6 +724,8 @@ describe('I-R: one mutant at a time', () => {
         expect(one.value).toBe(1);
       },
     });
+    // If the first mouth fails instead of hanging, go on: `await first` reports it.
+    void first.then(undefined, () => hung());
     await oneHangs;
     const message = await lipFailure(
       ctx,

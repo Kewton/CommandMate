@@ -4,10 +4,13 @@
  * `await expectKilledByAssertion(ctx, spec)` with the it's own `ctx`. In order:
  *   0. the undo hook goes on `ctx.onTestFinished` once, before anything runs; no
  *      ctx, or vitest refusing it (inside a test hook), fails as `not inside a
- *      test` with nothing applied. Bound to this test, so `it.concurrent` holds;
+ *      test` with nothing applied. The undo stays with this it, also under
+ *      `it.concurrent`;
  *   1. baseline: unmutated, `killedBy` and every `unreached` are green;
  *   2. `apply(defer)` hands each change's undo to `defer`, then makes the change.
- *      A throw, or no undo deferred, is `apply-failed`;
+ *      A throw, or no undo deferred, is `apply-failed`. One mutant at a time:
+ *      while another mouth's mutant is applied (concurrent its share the state
+ *      a mutant changes), the mouth fails as `another mutant is applied`, unapplied;
  *   3. under the mutant `killedBy` throws a comparison failure; no throw is
  *      `survived`, any other type `not-assertion` (naming the type and rewrite);
  *   4. under the mutant every `unreached` stays green;
@@ -15,7 +18,9 @@
  *      2–4 end, or from `ctx.onTestFinished` (after `afterEach`) if the it timed
  *      out. A throwing undo is `restore-failed` and wins over 3–4.
  * Failures are the mouth's own `expect.fail`. After a timeout the abandoned mouth
- * may reject later; nothing stays applied. Checks count twice in expect.assertions.
+ * may reject later; nothing stays applied provided each change is made in sync
+ * right after its `defer` (an await between them can land the change after the
+ * undo). Checks count twice in expect.assertions.
  *
  * Counted ({@link isAssertionFailure}): an Error named `AssertionError` or of
  * class `JestExtendError` (`expect.extend`, `pass: false`; matched by class name,
@@ -26,11 +31,12 @@
  * vitest's `expect`; if it can be null, `expect(x).not.toBeNull()` first.
  * | jest-dom on a non-element (HtmlElementTypeError, NodeTypeError) | not-assertion |
  * | `getBy…` / `findBy…` not finding (TestingLibraryElementError)   | not-assertion |
- * | `waitFor` / `vi.waitFor` timing out                             | not-assertion |
+ * | `waitFor` / `vi.waitFor` timing out, no comparison failing inside | not-assertion |
  * | `expect.soft` (records, does not throw; D10)                    | survived      |
  * | snapshots: not usable (the checks run twice)                    | —             |
- * | `toThrow`, `.resolves`, `.rejects`, try/catch in `toSatisfy`, a matcher
- *   catching into `pass: false` wrap a TypeError | killed (unsafe side; avoid) |
+ * | `toThrow`, `.not.toThrow()`, `.resolves`, `.rejects`, any try/catch turning a
+ *   throw into `expect.fail` / `assert.fail` / `pass: false` (`toSatisfy`, a
+ *   matcher) wrap a TypeError | killed (unsafe side; avoid) |
  * Importing this file changes nothing: no globals, no `vi` defaults, no env.
  */
 
@@ -64,6 +70,9 @@ function describeThrown(err: unknown): string {
 
 const REWRITE =
   'rewrite: take the value out (queryBy…), compare it with vitest expect; if it can be null, expect(x).not.toBeNull() first';
+
+/** The mutants applied right now by any mouth (one at a time; see step 2). */
+const appliedNow = new Set<Mutant>();
 
 function fail(kind: string, mutant: Mutant | undefined, detail: string): never {
   return expect.fail(`[expectKilledByAssertion] ${kind}: mutant "${mutant?.name}" ${detail}`);
@@ -99,6 +108,7 @@ export async function expectKilledByAssertion(
 ): Promise<void> {
   const { mutant, killedBy, unreached = [] } = spec;
   const undos: Undo[] = [];
+  const token: Mutant = { ...mutant };
   let ran = false;
   const runUndos = async (): Promise<unknown[]> => {
     if (ran) return [];
@@ -108,6 +118,7 @@ export async function expectKilledByAssertion(
       const thrown = await thrownBy(undo);
       if (thrown) errors.push(thrown.err);
     }
+    appliedNow.delete(token);
     return errors;
   };
   try {
@@ -132,6 +143,11 @@ export async function expectKilledByAssertion(
     if (ran) throw new Error('defer after the undos ran');
     undos.push(undo);
   };
+  if (appliedNow.size > 0) {
+    const others = [...appliedNow].map((m) => m.name).join(', ');
+    fail('another mutant is applied', mutant, `— applied now: ${others}; nothing applied`);
+  }
+  appliedNow.add(token);
   const applyThrew = await thrownBy(() => mutant.apply(defer));
   if (applyThrew || undos.length === 0) {
     const errors = await runUndos();
