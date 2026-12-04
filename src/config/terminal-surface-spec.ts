@@ -29,8 +29,9 @@
  * {@link shouldDisableAutoFollow} / {@link hasSubscriptionSource} instead of
  * naming a tool.
  *
- * Not here: `resolveCaptureSpec(...).statusLines` (#4707-4, S18) — that is the
- * detection input, not display, and it lives in `src/lib/cli-tools/**`.
+ * Not here: `resolveCaptureSpec(...).statusLines` (#4707-4, S18; opencode-v2
+ * added there in #4738) — that is the detection input, not display, and it
+ * lives in `src/lib/cli-tools/capture-spec.ts`.
  *
  * @module config/terminal-surface-spec
  */
