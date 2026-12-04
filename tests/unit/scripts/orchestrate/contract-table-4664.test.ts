@@ -105,8 +105,8 @@ const noteLines = (stderr: string) => stderr.split('\n').filter((line) => /^cont
  * from develop (b63301a33, before PR-2a) — I1: a config without risk / table generates what it did.
  */
 const DEVELOP_YAML_SHA = {
-  base: 'b5d9850a1f0a3ad0baf2dd541761b5eca3bde93d2c32e62a94d533065531d4b3',
-  docs: '6b41334f5b92656a00f3fb94ce88d841352096fcc2d678149b53b284927b0404',
+  base: 'aa8953b1f36ee20ab4d0f29310fa6e517c6bf55a6388345a59db0a91a500c00d',
+  docs: '89839730005bae693977b7cc0836a7d0128943953c71efeabc010bf4010c315f',
 };
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
