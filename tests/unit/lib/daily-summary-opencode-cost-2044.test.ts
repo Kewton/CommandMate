@@ -126,7 +126,7 @@ afterEach(() => {
 describe('opencode is a report tool (Issue #2044)', () => {
   it('is in SUMMARY_ALLOWED_TOOLS, appended after the existing ids', () => {
     expect([...SUMMARY_ALLOWED_TOOLS]).toEqual([
-      'claude', 'codex', 'copilot', 'antigravity', 'opencode',
+      'claude', 'codex', 'copilot', 'antigravity', 'opencode', 'opencode-v2',
     ]);
   });
 

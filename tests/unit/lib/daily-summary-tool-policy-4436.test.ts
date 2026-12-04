@@ -173,3 +173,29 @@ describe('Issue #4436 I1a: the daily summary runs the tool it judged', () => {
     expect(mockExecuteClaudeCommand.mock.calls[0][2]).toBe('antigravity');
   });
 });
+
+describe('Issue #4712: POST /api/daily-summary accepts opencode-v2', () => {
+  function post(body: unknown): Promise<Response> {
+    const request = new NextRequest('http://localhost:3000/api/daily-summary', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return POST(request) as Promise<Response>;
+  }
+
+  it('4712 A4/A5: opencode-v2 is not 400 and reaches the executor once', async () => {
+    const response = await post({ date: DATE, tool: 'opencode-v2' });
+
+    expect(response.status).toBe(200);
+    const data = (await response.json()) as { report: { generatedByTool: string } };
+    expect(data.report.generatedByTool).toBe('opencode-v2');
+    expect(mockExecuteClaudeCommand).toHaveBeenCalledTimes(1);
+    expect(mockExecuteClaudeCommand.mock.calls[0][2]).toBe('opencode-v2');
+  });
+
+  it('4712: a made-up tool is still 400 and runs nothing', async () => {
+    const response = await post({ date: DATE, tool: 'opencode-v3' });
+    expect(response.status).toBe(400);
+    expect(mockExecuteClaudeCommand).not.toHaveBeenCalled();
+  });
+});

@@ -80,8 +80,13 @@ export const SUMMARY_GENERATION_TIMEOUT_MS = 60_000;
  * connect back to this list. `opencode run` has been non-interactive since
  * #379; what it lacked was a legible output format, which
  * `buildCliArgs()`'s `--format json` and `extractOpencodeFinalText()` supply.
+ *
+ * Issue #4712 appends `opencode-v2` after `opencode`, again **last**, for the
+ * same default-preserving reason. The `opencode-v2` id already runs
+ * `opencode2 run --standalone --format json` in `buildCliArgs()`; only the
+ * allow-list was missing it.
  */
-export const SUMMARY_ALLOWED_TOOLS = ['claude', 'codex', 'copilot', 'antigravity', 'opencode'] as const;
+export const SUMMARY_ALLOWED_TOOLS = ['claude', 'codex', 'copilot', 'antigravity', 'opencode', 'opencode-v2'] as const;
 export type SummaryAllowedTool = typeof SUMMARY_ALLOWED_TOOLS[number];
 
 /**
