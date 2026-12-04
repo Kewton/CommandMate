@@ -846,6 +846,13 @@ export interface MemItemPatch {
   text?: string;
   closeWhen?: string | null;
   evidence?: string[];
+  /**
+   * Issue #4354 PR1b: a new destination, checked. A string only: taking the destination away
+   * cannot be written (the service refuses it as `destination_removal` before the store).
+   */
+  promoteTo?: string;
+  /** Issue #4354 PR1b: the quote and its time, checked, always as a pair. */
+  quote?: { text: string; at: number };
 }
 
 /**
@@ -899,6 +906,8 @@ export function updateMemItem(
 
     const slot = findSlotByItem(db, itemId);
     if (slot) {
+      // A `now` slot has no destination nor quote; the service refuses them for a `now` (Issue #4354 D4).
+      if (patch.promoteTo !== undefined || patch.quote !== undefined) return { ok: false as const, code: 'state_forbids' as const, current };
       const version = nextSlotVersion(db, slot.worktree_id, slot.instance_id);
       db.prepare(
         `UPDATE session_notes SET note = ?, mem_close_when = ?, mem_evidence = ?, updated_at = ?, version = ?, updated_by = ?,
@@ -918,12 +927,15 @@ export function updateMemItem(
     }
     const row = findItemRow(db, itemId)!;
     db.prepare(
-      `UPDATE mem_items SET text = ?, close_when = ?, evidence = ?, updated_at = ?, version = version + 1, updated_by = ?,
-         updated_by_instance = ?, checked_rules_version = ? WHERE id = ?`
+      `UPDATE mem_items SET text = ?, close_when = ?, evidence = ?, promote_to = ?, quote = ?, quote_at = ?, updated_at = ?,
+         version = version + 1, updated_by = ?, updated_by_instance = ?, checked_rules_version = ? WHERE id = ?`
     ).run(
       patch.text ?? row.text,
       patch.closeWhen !== undefined ? patch.closeWhen : row.close_when,
       patch.evidence !== undefined ? JSON.stringify(patch.evidence) : row.evidence,
+      patch.promoteTo ?? row.promote_to,
+      patch.quote ? patch.quote.text : row.quote,
+      patch.quote ? patch.quote.at : row.quote_at,
       now,
       actor.by,
       actor.by === 'agent' ? actor.instanceId : null,

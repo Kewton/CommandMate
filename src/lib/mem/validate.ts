@@ -35,8 +35,11 @@ export interface MemFieldError {
   field: string;
   rule?: string;
   limit?: number;
-  /** Issue #4354: why a promote destination is refused (`invalid_promote_to`). */
-  reason?: PromoteToPathRefusal;
+  /**
+   * Issue #4354: why a promote destination is refused (`invalid_promote_to`): a rule of the path
+   * (`checkPromoteToPath`), or an update that takes the destination away (`destination_removal`, PR1b).
+   */
+  reason?: PromoteToPathRefusal | 'destination_removal';
 }
 
 export type MemFieldResult<T> = { ok: true; value: T } | { ok: false; error: MemFieldError };
@@ -291,6 +294,16 @@ export function validateEvidence(raw: unknown, root: string | null): MemFieldRes
     out.push(checked.value);
   }
   return { ok: true, value: out };
+}
+
+/**
+ * Issue #4354 PR1b (design §3.1, §4.4): an update that takes the destination away (`''` or `null`)
+ * is refused from the input alone, whatever the stored row holds — a destination is replaced, never
+ * removed. null: not a removal (`undefined`, not given, is not one either); the value then goes
+ * through {@link validatePromoteTo} as the creation's does.
+ */
+export function destinationRemoval(raw: unknown): MemFieldError | null {
+  return raw === '' || raw === null ? { code: 'invalid_promote_to', field: 'promoteTo', reason: 'destination_removal' } : null;
 }
 
 export function validatePromoteTo(raw: unknown, root: string | null): MemFieldResult<string | null> {

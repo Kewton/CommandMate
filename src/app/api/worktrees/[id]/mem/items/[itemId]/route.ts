@@ -1,5 +1,7 @@
 /**
- * `PATCH /api/worktrees/:id/mem/items/:itemId` — `{ instanceId, ifVersion, text?, closeWhen?, evidence? }`.
+ * `PATCH /api/worktrees/:id/mem/items/:itemId` — `{ instanceId, ifVersion, text?, closeWhen?, evidence?,
+ * promoteTo?, quote?, quoteAt? }` (the last three: Issue #4354 PR1b; a destination is replaced, never
+ * removed: `promoteTo: ''` or `null` is 400 `invalid_promote_to`, `reason: destination_removal`).
  * Only the author's incarnation may change it; a stale `ifVersion` is 409 with the
  * stored item. Mode `on` only. Issue #4221, design §3・§12.
  */
