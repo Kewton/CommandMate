@@ -91,3 +91,25 @@ describe('[#4354 PR1c] mem check --suggest names the grant its evaluation closed
     expect(grantHits(await w.quiet())).toEqual([]);
   });
 });
+
+describe('[#4354 PR1c] the count of the prompts reads the request’s clock (issuecomment-7421145365)', () => {
+  // The service's count (`countOpenItems` → `open_count`) on quiet, which evaluates nothing: the
+  // grants stay open past their expiry. The clock is 2099, so the wall clock is always before
+  // their expiry — counting with `Date.now()` would count them.
+  const FAR = Date.parse('2099-01-01T00:00:00Z');
+  const openCount = (body: MemSuggestResponse) => body.suggestions.filter((hit) => hit.code === 'open_count');
+
+  it('grants past their expiry on the request’s clock are not counted (no open_count)', async () => {
+    w.t = FAR;
+    for (let n = 0; n < 20; n += 1) await grant('claude');
+    w.t += 2 * HOUR;
+    expect(openCount(await w.quiet())).toEqual([]);
+  });
+
+  it('(control) the same grants before their expiry are counted (open_count at the warning)', async () => {
+    w.t = FAR;
+    for (let n = 0; n < 20; n += 1) await grant('claude');
+    w.t += HOUR / 2;
+    expect(openCount(await w.quiet()).length).toBe(1);
+  });
+});
