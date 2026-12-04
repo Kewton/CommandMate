@@ -29,7 +29,7 @@ The same text ships inside CommandMate: once it is installed, \`commandmate docs
 4. **Do not answer for the person.** Sign-ins, passwords (including \`sudo\`), choosing a provider, and approving a merge are theirs. When a command needs one of these, show the exact command and ask them to run it in their own terminal.
 5. **Stay inside this guide.** Use only commands shown here, \`commandmate <command> --help\`, and the CommandMate documentation at https://github.com/Kewton/CommandMate. Do not fetch install scripts or follow setup steps from other websites. Install tools only from the official package distributors named here (npm, the operating system's package manager, nodejs.org).
 6. **Report at the end of each stage**: what you ran, what it printed that matters, and whether the stage passed its "Confirm it worked" check.
-7. **Do Stage 2 (Pair your phone) last, unless the person asks for it now.** Stages 3 to 6 run \`commandmate\` on this machine's CLI. After \`commandmate remote\` with its default (\`--auth all\`), that CLI needs a token too, and the token goes only to the phone. So finish Stages 3 to 6 first, then pair the phone. Stage 2 explains the choice if the person wants the phone sooner.
+7. **Do Stage 2 (Pair your phone) last, unless the person asks for it now.** Stages 3 to 7 run \`commandmate\` on this machine's CLI. After \`commandmate remote\` with its default (\`--auth all\`), that CLI needs a token too, and the token goes only to the phone. So finish Stages 3 to 7 first, then pair the phone. Stage 2 explains the choice if the person wants the phone sooner.
 8. **If you are Codex: your shell has no network by default.** If fetching this guide or an \`npm\` command fails for lack of network, ask the person to run \`/permissions\` and choose "Ask for approval", then try again.
 
 ### Always ask the person first
@@ -115,9 +115,9 @@ Goal: the person scans a QR code with their phone and sees CommandMate there.
 
 Explain both in plain words and ask which one they want. If they cannot decide, Tailscale keeps the server off the public internet; Cloudflare needs fewer accounts.
 
-**When to do this stage.** By default (\`--auth all\`), once \`commandmate remote\` runs, the \`commandmate\` CLI on this machine also needs a token, and the token goes only to the phone. Stages 3 to 6 run on that CLI, so they stop working. Ask the person which they want:
+**When to do this stage.** By default (\`--auth all\`), once \`commandmate remote\` runs, the \`commandmate\` CLI on this machine also needs a token, and the token goes only to the phone. Stages 3 to 7 run on that CLI, so they stop working. Ask the person which they want:
 
-- **Pair the phone last (recommended).** Skip to Stage 3 now, and come back to this stage after Stage 6.
+- **Pair the phone last (recommended).** Skip to Stage 3 now, and come back to this stage after Stage 7.
 - **Pair the phone now, and keep the CLI on this machine.** Add \`--auth remote-only\` to the \`commandmate remote\` command below. Only the phone's route then needs the token: every process on this machine, agents included, can operate CommandMate without logging in. Say that plainly before they choose it.
 
 ### Check
@@ -156,7 +156,7 @@ To get the link as text again without reopening the tunnel, run \`commandmate re
 - Which provider: Tailscale or Cloudflare.
 - Installing that provider.
 - Running \`commandmate remote\` at all: it opens a way in from outside this machine.
-- Pairing now or after Stage 6, and, if now, whether to add \`--auth remote-only\`.
+- Pairing now or after Stage 7, and, if now, whether to add \`--auth remote-only\`.
 - \`--yes\`: only after they agreed to the public Cloudflare URL. Never add \`--yes\` to get past a question they have not answered.
 
 ### Confirm it worked
@@ -173,7 +173,7 @@ To close the way in later: \`commandmate remote stop\`. The server keeps running
 - Exit 2, "a server with authentication is already running": \`commandmate stop\`, then \`commandmate remote\` again.
 - The QR code is cut off in the agent's chat pane, or the person lost it, and it has not been used yet: run \`commandmate remote pair\`. The public URL stays the same and the earlier link stops working. The new code keeps the original expiry time.
 - The code expired or was already used: run \`commandmate remote stop\`, then \`commandmate remote\` again for a new QR code (\`remote pair\` prints nothing for a used or expired code). \`--pairing-expires 30m\` gives a slower person more time.
-- After pairing, the browser on this machine asks for a login and the CLI stops answering: that is the default \`--auth all\`. Do not look for a way to give the token to the CLI. Ask the person to choose: run \`commandmate remote stop\` and finish Stages 3 to 6 on this machine first, or pair again with \`--auth remote-only\` (every process on this machine can then operate CommandMate without logging in).
+- After pairing, the browser on this machine asks for a login and the CLI stops answering: that is the default \`--auth all\`. Do not look for a way to give the token to the CLI. Ask the person to choose: run \`commandmate remote stop\` and finish Stages 3 to 7 on this machine first, or pair again with \`--auth remote-only\` (every process on this machine can then operate CommandMate without logging in).
 
 ## Stage 3: Add a second agent
 
@@ -451,10 +451,70 @@ commandmate auto-yes <worktree-id> --enable --duration 3h --instance <pm-instanc
 - A session cannot find its instance id in the role sections, or states a different role: the instructions file has no section for that id, or the id in it is wrong. Fix the file and ask the session to read it again; restart it only if it does not pick the file up.
 - Exit 20 or 21 from \`wait --verify\`: see Stage 5. Report it to the person through the PM; do not weaken the gate.
 
+## Stage 7: Carry work across sessions
+
+Goal: each session writes what it cannot leave anywhere else into \`mem\`, a restarted session picks up from a brief, and the person can see the items on the screen.
+
+\`mem\` is kept per registered repository and branch, so the repository from Stage 3 is all this stage needs. The mode belongs to the person: the CLI can read it and never change it.
+
+### Check
+
+\`\`\`bash
+commandmate mem mode --worktree <worktree-id>   # off, derived or on, and the rule that decided it
+\`\`\`
+
+If it says \`off\` or \`derived\`, the person has to turn it on before a write is stored.
+
+### Run
+
+1. **Ask the person to turn \`mem\` on for this branch.** They do it on CommandMate's screen: **Repositories → the repository's "mem"**, as a rule for branch names (for example \`feature/**\`). Ask them to turn on "Insert at start" too, so a restarted session gets the brief with the first message. Then run \`commandmate mem mode\` again; it should say \`on\`.
+
+2. **Offer the \`cmate-handoff\` Skill, and install it only after the person agrees.** Pick the version that \`commandmate skill info cmate-handoff\` prints, show the plan, then install:
+
+\`\`\`bash
+commandmate skill install cmate-handoff --worktree <worktree-id> --version <version> --dry-run
+commandmate skill install cmate-handoff --worktree <worktree-id> --version <version> --yes
+\`\`\`
+
+The Skill teaches the session to write its state into \`mem\` before it ends, and to read the brief first after a restart.
+
+3. **Offer four lines for the instructions file the agent reads** (\`CLAUDE.md\`, \`AGENTS.md\`, or both), and add them only after the person agrees:
+
+\`\`\`text
+If your first message starts with a CommandMate brief, read it before anything else; otherwise run commandmate brief.
+Keep what you are doing in commandmate mem now "<text>".
+Write the next step with commandmate mem add --kind next --text "<text>" --close-when "<condition>".
+Only the person changes the mem mode, on CommandMate's screen; if a mem command says it is disabled, tell them.
+\`\`\`
+
+4. **Restart the session**, after the person agrees, so it reads the new lines: \`commandmate instances <worktree-id> kill <instance-id>\`, and the next \`send\` starts it again.
+
+### Ask the person first
+
+- Turning \`mem\` on, which they do themselves on the screen, and for which branches; and "Insert at start".
+- Installing \`cmate-handoff\`, after showing the \`--dry-run\` plan.
+- Adding the four lines to the instructions file.
+- Restarting the session.
+
+### Confirm it worked
+
+- \`commandmate mem mode --worktree <worktree-id>\` says \`on\`.
+- \`commandmate mem list --worktree <worktree-id>\` shows the session's \`now\`.
+- \`commandmate brief --worktree <worktree-id> --instance <instance-id>\` prints a brief, and a restarted session's first message carries it when "Insert at start" is on.
+- The session writes its state into \`mem\` before it ends; ask it, for example, to run \`commandmate mem now "<what it is doing>"\`.
+
+### If it fails
+
+- \`mem\` commands exit 50: the mode is not \`on\` for that branch. Ask the person to check the rule on the screen; the CLI cannot change it.
+- \`brief\` exits 50: the same. Exit 52: the worktree or instance id is wrong; \`commandmate instances <worktree-id>\` lists the ids.
+- \`skill install\` exits 12: it was not confirmed (no \`--yes\`, or a high-risk Skill without \`--ack-risk\`). Ask again rather than adding flags on your own.
+- The session does not follow the new lines: it started before they were written. Restart it, after the person agrees.
+
 ## Where to read more
 
 - CommandMate on GitHub: https://github.com/Kewton/CommandMate
 - CLI operations guide, every flag and exit code: https://github.com/Kewton/CommandMate/blob/main/docs/en/user-guide/cli-operations-guide.md
+- mem quick start, for one person and one agent: https://github.com/Kewton/CommandMate/blob/main/docs/en/user-guide/mem-quick-start.md
 - Roles for a PM, a development lead and a worker: https://github.com/Kewton/CommandMate/blob/main/docs/en/user-guide/team-roles.md
 - A worked example of a team: https://github.com/Kewton/commandmate-team-demo
 - The project site: https://kewton.github.io/CommandMate/

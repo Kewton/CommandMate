@@ -80,6 +80,12 @@ const PAIRS: ReadonlyArray<{ name: string; ja: string; en: string }> = [
     ja: 'docs/user-guide/team-roles.md',
     en: 'docs/en/user-guide/team-roles.md',
   },
+  {
+    // Issue #4422: the one-person mem quick start.
+    name: 'mem-quick-start',
+    ja: 'docs/user-guide/mem-quick-start.md',
+    en: 'docs/en/user-guide/mem-quick-start.md',
+  },
 ];
 
 /** Placeholders a translation must never ship with. */

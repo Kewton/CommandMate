@@ -58,7 +58,7 @@ describe('Stage 6 of the setup guide', () => {
 
   it('is the sixth stage, after Stage 5', () => {
     const titles = Array.from(SETUP_GUIDE.matchAll(/^## (Stage \d+): /gm), ([, t]) => t);
-    expect(titles).toEqual(['Stage 1', 'Stage 2', 'Stage 3', 'Stage 4', 'Stage 5', 'Stage 6']);
+    expect(titles).toEqual(['Stage 1', 'Stage 2', 'Stage 3', 'Stage 4', 'Stage 5', 'Stage 6', 'Stage 7']);
   });
 
   it('control: a guide without the merge default or the permission rules is caught', () => {
