@@ -135,7 +135,11 @@ describe('#4490 I7: the INSERT guards that replace the dropped foreign keys', ()
   });
   afterEach(() => db.close());
 
-  it.each(HISTORY)('%s.%s refuses a worktree that does not exist', (table, column) => {
+  // tasks / verification_runs never had a foreign key: their guard refuses only
+  // an ID the archive ledger names (案 C, pinned in worktree-history-4490.test.ts).
+  const REBUILT = HISTORY.filter(([table]) => table !== 'tasks' && table !== 'verification_runs');
+
+  it.each(REBUILT)('%s.%s refuses a worktree that does not exist', (table, column) => {
     insertHistory(db, 'live', '1');
     // Copy the live row, then point the guarded column at a worktree that is not there.
     const row = db.prepare(`SELECT * FROM "${table}" WHERE "${column}" = 'live' LIMIT 1`).get() as Record<string, unknown>;

@@ -37,9 +37,13 @@ import {
 import { syncWorktreesToDB, pruneStaleRepositoryWorktrees } from '@/lib/git/worktrees';
 import type { Worktree } from '@/types/models';
 import {
+  ORACLE_CASE_C,
+  ORACLE_CASE_C_POINTS,
+  ORACLE_CASE_C_TABLES,
   ORACLE_ENTRIES,
   ORACLE_LIFETIMES,
   oracleAfter,
+  type OracleCaseCPoint,
   type OracleContext,
   type OracleEntry,
   type OracleImage,
@@ -482,7 +486,16 @@ function renameLeftovers(db: Database.Database, children: Array<{ table: string;
   return out;
 }
 
-function runScenario(entry: OracleEntry): Scenario {
+interface EntryRun {
+  db: Database.Database;
+  before: OracleImage;
+  fixture: Fixture;
+  leftovers: Record<string, Set<number>> | undefined;
+  deletedRow: OracleRow | null;
+}
+
+/** Build the database for `entry`, write the fixtures, run the entry. The caller closes `db`. */
+function runEntry(entry: OracleEntry): EntryRun {
   const specs = worktreeSpecs(entry);
   const labels = specs.map((s) => s.id);
   let db: Database.Database;
@@ -531,7 +544,11 @@ function runScenario(entry: OracleEntry): Scenario {
       db.transaction(() => migrateWorktreeIdPreservingChildren(db, W, N))();
       break;
   }
+  return { db, before, fixture, leftovers, deletedRow };
+}
 
+function runScenario(entry: OracleEntry): Scenario {
+  const { db, before, fixture, leftovers, deletedRow } = runEntry(entry);
   const after = image(db);
   const archiveRow = (after.worktree_archives ?? []).find((row) => row.original_worktree_id === W);
   const ctx: OracleContext = {
@@ -661,3 +678,92 @@ for (const entry of ORACLE_ENTRIES) {
     });
   });
 }
+
+// ---------------------------------------------------------------------------
+// 案 C: the INSERT guard of tasks / verification_runs (design §4, PM 12-06)
+// ---------------------------------------------------------------------------
+
+/** An ID that neither `worktrees` nor the ledger ever held (C-3). */
+const NEVER = 'wt-never-existed';
+
+/** The database at `point`, W deleted (or, for `v73-q8`, left parentless and archived by v73). */
+function databaseAt(point: OracleCaseCPoint): { db: Database.Database; spec: WorktreeSpec } {
+  if (point === 'v73-q8') {
+    const db = new Database(':memory:');
+    runMigrationList(
+      db,
+      migrations.filter((m) => m.version <= 72)
+    );
+    // tasks has no foreign key at v72: a row of a worktree that is not there.
+    db.prepare(
+      `INSERT INTO tasks (id, worktree_id, cli_tool_id, title, goal, contract_json, status, created_at, updated_at)
+       VALUES ('task-q8', ?, 'claude', 't', 'g', '{}', 'succeeded', ?, ?)`
+    ).run(W, T0, T0);
+    runMigrations(db);
+    return { db, spec: worktreeSpecs('prune')[0] };
+  }
+  const { db } = runEntry(point);
+  // v52 leaves W's history parentless; v73's Q8 step archives it.
+  if (point === 'v52') runMigrations(db);
+  return { db, spec: worktreeSpecs(point).find((s) => s.id === W)! };
+}
+
+let caseCSeq = 0;
+
+/** INSERT one row of `table` naming `worktreeId`; what happened to it. */
+function insertOutcome(db: Database.Database, table: string, worktreeId: string): 'refused' | 'accepted' {
+  caseCSeq += 1;
+  try {
+    if (table === 'tasks') {
+      db.prepare(
+        `INSERT INTO tasks (id, worktree_id, cli_tool_id, title, goal, contract_json, status, created_at, updated_at)
+         VALUES (?, ?, 'claude', 't', 'g', '{}', 'pending', ?, ?)`
+      ).run(`task-case-c-${caseCSeq}`, worktreeId, T0, T0);
+    } else {
+      db.prepare(
+        `INSERT INTO verification_runs (worktree_id, trigger, status, started_at) VALUES (?, 'manual', 'running', ?)`
+      ).run(worktreeId, T0);
+    }
+    return 'accepted';
+  } catch (error) {
+    // Only the guard counts as a refusal; any other failure fails the test.
+    expect(String(error)).toMatch(/FOREIGN KEY constraint failed/);
+    return 'refused';
+  }
+}
+
+describe('#4490 案C: tasks / verification_runs refuse only an ID the ledger recorded as deleted', () => {
+  const rows = ORACLE_CASE_C_POINTS.flatMap((point) => ORACLE_CASE_C_TABLES.map((table) => [point, table] as const));
+
+  it.each(rows)('after %s: %s — C-1 / C-2 / C-3 as the oracle says', (point, table) => {
+    const { db, spec } = databaseAt(point);
+    try {
+      // The ledger row the guard reads: W, by its original ID (C-1's premise).
+      expect(
+        db.prepare('SELECT original_worktree_id AS id FROM worktree_archives WHERE original_worktree_id = ?').all(W)
+      ).toEqual([{ id: W }]);
+      expect(db.prepare('SELECT 1 FROM worktrees WHERE id = ?').get(W)).toBeUndefined();
+
+      const outcomes: Record<string, string> = {};
+      outcomes['C-1'] = insertOutcome(db, table, W);
+      outcomes['C-3'] = insertOutcome(db, table, NEVER);
+      insertWorktree(db, spec);
+      outcomes['C-2'] = insertOutcome(db, table, W);
+      expect(outcomes).toEqual(ORACLE_CASE_C);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(rows)('control: after %s, without the %s guard C-1 is accepted', (point, table) => {
+    const { db } = databaseAt(point);
+    try {
+      const trigger = `trg_v73_${table}_worktree_id_parent`;
+      expect(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(trigger)).toBeDefined();
+      db.exec(`DROP TRIGGER "${trigger}"`);
+      expect(insertOutcome(db, table, W)).toBe('accepted');
+    } finally {
+      db.close();
+    }
+  });
+});

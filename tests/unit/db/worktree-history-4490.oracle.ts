@@ -264,3 +264,31 @@ export function oracleAfter(before: OracleImage, ctx: OracleContext): OracleImag
   }
   return after;
 }
+
+// ---------------------------------------------------------------------------
+// 案 C (design §4 "消えた作業木への INSERT" / "変更（12-06…）", PM 12-06)
+// ---------------------------------------------------------------------------
+
+/**
+ * The two tables that never had a foreign key to `worktrees`. Their INSERT
+ * guard refuses only "no worktrees row ∧ the ledger names the ID".
+ */
+export const ORACLE_CASE_C_TABLES = ['tasks', 'verification_runs'] as const;
+
+/**
+ * Where the guard is probed: after each of the five delete entries (the `v52`
+ * point continues to v73, whose Q8 step archives the orphans v52 left), and
+ * after the Q8 step on a v72 database holding a parentless row.
+ */
+export const ORACLE_CASE_C_POINTS = [...ORACLE_ENTRIES, 'v73-q8'] as const;
+export type OracleCaseCPoint = (typeof ORACLE_CASE_C_POINTS)[number];
+
+/** The cases and the outcome of an INSERT naming the deleted worktree's ID. */
+export const ORACLE_CASE_C: Readonly<Record<'C-1' | 'C-2' | 'C-3', 'refused' | 'accepted'>> = {
+  /** The ledger names the ID and `worktrees` has no row for it. */
+  'C-1': 'refused',
+  /** The same path re-created: `worktrees` has the row again. */
+  'C-2': 'accepted',
+  /** An ID neither `worktrees` nor the ledger ever had (as on develop). */
+  'C-3': 'accepted',
+};

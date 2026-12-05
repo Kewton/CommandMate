@@ -16,10 +16,15 @@
  *    the nine, so `foreign_keys` stays on.
  * 4. Triggers, standing in for what the foreign keys did and adding the one
  *    rule they could not express:
- *    - BEFORE INSERT: the worktree (and for `execution_logs` the schedule) must
- *      exist — on the nine tables and on `tasks` / `verification_runs`, which
- *      never had a foreign key (P2-4). UPDATE is not guarded: re-pointing a row
- *      to its archive ID has to pass.
+ *    - BEFORE INSERT on the nine tables: the worktree (and for
+ *      `execution_logs` the schedule) must exist, as the foreign key required.
+ *    - BEFORE INSERT on `tasks` / `verification_runs`, which never had a
+ *      foreign key (P2-4, 案 C): refused only when the worktree is gone AND
+ *      the archive ledger names it (`original_worktree_id`) — a run or task
+ *      started for a worktree that a delete has just archived. An ID the ledger
+ *      never saw passes, as on develop (limit: an ID deleted before v73 with no
+ *      history left behind is not in the ledger).
+ *    - UPDATE is not guarded: re-pointing a row to its archive ID has to pass.
  *    - BEFORE UPDATE … RAISE(IGNORE) when the row is archived: an archived row
  *      is the record as it stood at the delete, and every later writer by id
  *      (a finishing gate, a timer that was mid-send, a cost upsert for the same
@@ -73,7 +78,10 @@ export const V73_REBUILT_TABLES: Readonly<Record<string, readonly DroppedForeign
   ask_correlations: [{ column: 'worktree_id', parent: 'worktrees' }],
 };
 
-/** Tables that never had a foreign key but get the INSERT guard (P2-4). */
+/**
+ * Tables that never had a foreign key but get an INSERT guard (P2-4): one that
+ * refuses only an ID the archive ledger recorded as deleted (案 C).
+ */
 const GUARDED_WITHOUT_FK: Readonly<Record<string, readonly string[]>> = {
   tasks: ['worktree_id'],
   verification_runs: ['worktree_id'],
@@ -174,14 +182,11 @@ function restoreForeignKeys(db: Database.Database, table: string): string {
   return `${sql.slice(0, close)}${clauses}\n${sql.slice(close)}`;
 }
 
-/** `NEW.<column>` names an existing worktree, for each guarded column. */
+/** `NEW.<column>` names an existing parent, on the nine rebuilt tables. */
 function parentGuards(): Array<{ table: string; column: string; parent: string }> {
   const guards: Array<{ table: string; column: string; parent: string }> = [];
   for (const [table, fks] of Object.entries(V73_REBUILT_TABLES)) {
     for (const fk of fks) guards.push({ table, column: fk.column, parent: fk.parent });
-  }
-  for (const [table, columns] of Object.entries(GUARDED_WITHOUT_FK)) {
-    for (const column of columns) guards.push({ table, column, parent: 'worktrees' });
   }
   return guards;
 }
@@ -201,6 +206,23 @@ function createTriggers(db: Database.Database): void {
         SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed: ${table}.${column} names no ${parent} row');
       END;
     `);
+  }
+
+  // INSERT on the two tables that never had a foreign key (案 C): refused only
+  // for a worktree that is gone and that the ledger recorded as deleted.
+  for (const [table, columns] of Object.entries(GUARDED_WITHOUT_FK)) {
+    for (const column of columns) {
+      db.exec(`
+        CREATE TRIGGER ${TRIGGER_PREFIX}${table}_${column}_parent
+        BEFORE INSERT ON ${table}
+        WHEN NEW.${column} IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM worktrees WHERE id = NEW.${column})
+          AND EXISTS (SELECT 1 FROM ${WORKTREE_ARCHIVES_TABLE} WHERE original_worktree_id = NEW.${column})
+        BEGIN
+          SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed: ${table}.${column} names a deleted worktree');
+        END;
+      `);
+    }
   }
 
   // UPDATE: an archived row is frozen (one trigger per table, every column).
