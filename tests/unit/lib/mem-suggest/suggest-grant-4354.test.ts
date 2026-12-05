@@ -17,7 +17,7 @@ import { formatQuietLine, MEM_SUGGEST_QUIET_LINE_MAX_BYTES } from '@/lib/mem-sug
 import { memAddItem } from '@/lib/mem/service';
 import type { MemWriteResponse } from '@/types/mem';
 import { MEM_SUGGEST_QUIET_CODES, type MemSuggestResponse } from '@/types/mem-suggest';
-import { SuggestWorld } from './suggest-harness';
+import { BASE as BASE_T, SuggestWorld } from './suggest-harness';
 
 const HOUR = 60 * 60 * 1000;
 const w = new SuggestWorld();
@@ -111,5 +111,92 @@ describe('[#4354 PR1c] the count of the prompts reads the request’s clock (iss
     for (let n = 0; n < 20; n += 1) await grant('claude');
     w.t += HOUR / 2;
     expect(openCount(await w.quiet()).length).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #4354 PR1c S19 §4 (r3 codex P2-1・P2-2 = claude P3-5・P3-4)
+// ---------------------------------------------------------------------------
+
+const SECOND = 1000;
+const CLOSED_WORDING = '期限を過ぎた許可（行き先の無い期限つきの decision）を期限で閉じました。続けるなら新しく作ってください';
+const OPEN_WORDING = '期限を過ぎた許可（行き先の無い期限つきの decision）がまだ開いています。続けるなら期限を延ばし、要らなければ close してください';
+const MIXED_WORDING =
+  '期限を過ぎた許可（行き先の無い期限つきの decision）があります。期限で閉じたものは続けるなら新しく作り、まだ開いているものは期限を延ばすか close してください';
+
+/** A grant whose expiry is `expiry` (made an hour before it). */
+async function grantAt(instanceId: string, expiry: number): Promise<string> {
+  const saved = w.t;
+  w.t = expiry - HOUR;
+  const id = await grant(instanceId);
+  w.t = saved;
+  return id;
+}
+
+const grantView = (body: MemSuggestResponse) => grantHits(body).map((hit) => ({ itemIds: hit.itemIds, message: hit.message, command: hit.command }));
+
+describe('[#4354 PR1c S19] decision_grant_expired says "closed" only of the rows closed when the check answers (r3 P2-1)', () => {
+  it('the expiry passes between the evaluation (W4: 1 s before) and the read (W5: 1 s after): open, named, not said closed', async () => {
+    const expiry = BASE_T + 3 * HOUR;
+    const id = await grantAt('claude', expiry);
+    w.t = expiry - SECOND;
+    w.inject = { at: 'W4', change: () => void (w.t = expiry + SECOND) };
+    const answered = await w.suggest(true);
+    expect(answered.status).toBe(200);
+    expect(grantView(answered.body as MemSuggestResponse)).toEqual([{ itemIds: [id], message: OPEN_WORDING, command: 'commandmate mem list' }]);
+    expect(getMemRecord(w.db, id)?.state).toBe('open');
+  });
+
+  it('one closed by the evaluation and one open past its expiry at the read: one hit, both ids, the wording of both', async () => {
+    const early = BASE_T + 3 * HOUR;
+    const late = early + 10 * SECOND;
+    const closed = await grantAt('claude', early);
+    const open = await grantAt('claude', late);
+    w.t = early + SECOND;
+    w.inject = { at: 'W4', change: () => void (w.t = late + SECOND) };
+    const answered = await w.suggest(true);
+    expect(grantView(answered.body as MemSuggestResponse)).toEqual([{ itemIds: [closed, open].sort(), message: MIXED_WORDING, command: 'commandmate mem list' }]);
+    expect([getMemRecord(w.db, closed)?.state, getMemRecord(w.db, open)?.state]).toEqual(['closed', 'open']);
+  });
+
+  it('(control) every named row closed by the evaluation: the wording says closed', async () => {
+    const expiry = BASE_T + 3 * HOUR;
+    const id = await grantAt('claude', expiry);
+    w.t = expiry + SECOND;
+    const answered = await w.suggest(true);
+    expect(grantView(answered.body as MemSuggestResponse)).toEqual([{ itemIds: [id], message: CLOSED_WORDING, command: 'commandmate mem list' }]);
+  });
+});
+
+describe('[#4354 PR1c S19] "grants this check closed" are the rows open before, ended by time-passed, same condition, version + 1 (r3 P2-2)', () => {
+  it('a stored promoted decision, no destination, marked, past its expiry: closed as before, not named', async () => {
+    const expiry = BASE_T + 3 * HOUR;
+    const id = await grantAt('claude', expiry);
+    w.db.prepare("UPDATE mem_items SET state = 'promoted' WHERE id = ?").run(id);
+    w.t = expiry + SECOND;
+    const answered = await w.suggest(true);
+    expect(answered.status).toBe(200);
+    expect(grantHits(answered.body as MemSuggestResponse)).toEqual([]);
+    expect(getMemRecord(w.db, id)).toMatchObject({ state: 'closed', closeReason: 'condition' });
+  });
+
+  it('the version moved once more after the evaluation (W4): not named, skipped as version_changed', async () => {
+    const expiry = BASE_T + 3 * HOUR;
+    const id = await grantAt('claude', expiry);
+    w.t = expiry + SECOND;
+    w.inject = { at: 'W4', change: () => void w.db.prepare('UPDATE mem_items SET version = version + 1 WHERE id = ?').run(id) };
+    const body = (await w.suggest(true)).body as MemSuggestResponse;
+    expect(grantHits(body)).toEqual([]);
+    expect(body.skipped).toContainEqual({ code: 'decision_unreflected', reason: 'version_changed', itemId: id });
+  });
+
+  it('a person’s grant (created_by human) closed by the evaluation is named to any caller (ownsOrPerson, as now)', async () => {
+    const expiry = BASE_T + 3 * HOUR;
+    const id = await grantAt('codex', expiry);
+    w.db.prepare("UPDATE mem_items SET created_by = 'human', updated_by = 'human' WHERE id = ?").run(id);
+    w.t = expiry + SECOND;
+    const answered = await w.suggest(true, 'claude');
+    expect(grantView(answered.body as MemSuggestResponse)).toEqual([{ itemIds: [id], message: CLOSED_WORDING, command: 'commandmate mem list' }]);
+    expect(getMemRecord(w.db, id)?.state).toBe('closed');
   });
 });

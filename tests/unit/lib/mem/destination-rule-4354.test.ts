@@ -1122,8 +1122,17 @@ async function runEpoch(input: Record<string, unknown>): Promise<EpochOutcome> {
   const world = await freshWorld();
   const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
   // The stored JSON as raw text: `-1e999` has no `JSON.stringify` form (it reads as -Infinity).
-  const epochMs = { number: String(EXPIRE_AT), false: 'false', string: '"soon"', 'neg-inf': '-1e999', 'schema-true': String(EXPIRE_AT) }[input.epoch as string];
-  const schema = input.epoch === 'schema-true' ? 'true' : '1';
+  const epochMs = {
+    number: String(EXPIRE_AT),
+    false: 'false',
+    string: '"soon"',
+    'neg-inf': '-1e999',
+    'schema-true': String(EXPIRE_AT),
+    'int64-min': '-9223372036854775808',
+    'int64-max': '9223372036854775807',
+    'schema-1.0': String(EXPIRE_AT),
+  }[input.epoch as string];
+  const schema = input.epoch === 'schema-true' ? 'true' : input.epoch === 'schema-1.0' ? '1.0' : '1';
   world
     .prepare('UPDATE mem_items SET close_when = ? WHERE id = ?')
     .run(`{"schema":${schema},"type":"at","expires":true,"epochMs":${epochMs},"offset":"+00:00"}`, id);
@@ -1151,7 +1160,10 @@ defineTableTest<EpochOutcome>({
       values: EPOCH_VALUES,
       neutral: 'number',
       label: plainLabel,
-      alike: [],
+      alike: [
+        { value: 'int64-min', reason: '保存済みの最小の 64 bit 整数は過去の有限の時刻（S19 §4 P2-3）。件数が abs で溢れず、number と同じ答えであることを 3 経路で固定する' },
+        { value: 'schema-1.0', reason: 'schema の 1.0 は数値の 1（JSON.parse と同じ読み、S19 §4 P2-3）。number と同じ答えであることを 3 経路で固定する' },
+      ],
     },
   },
   oracle: epochOracle,

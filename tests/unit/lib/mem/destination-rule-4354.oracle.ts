@@ -944,9 +944,14 @@ export function pairOracle(input: TableRow): PairOutcome {
  * `closeMemItemByCondition` with the stored version and condition.
  */
 export type EpochEntrance = 'count' | 'check' | 'direct';
-export type EpochValue = 'number' | 'false' | 'string' | 'neg-inf' | 'schema-true';
+export type EpochValue = 'number' | 'false' | 'string' | 'neg-inf' | 'schema-true' | 'int64-min' | 'int64-max' | 'schema-1.0';
 export const EPOCH_ENTRANCES: readonly EpochEntrance[] = ['count', 'check', 'direct'];
-export const EPOCH_VALUES: readonly EpochValue[] = ['number', 'false', 'string', 'neg-inf', 'schema-true'];
+/**
+ * S19 §4 (r3 codex P2-3): `int64-min` (-9223372036854775808, past: an expiry that has come — the count
+ * must not overflow on it), `int64-max` (9223372036854775807, ahead: not come), `schema-1.0` (the JSON
+ * number 1 written `1.0`: read as 1, as `JSON.parse` reads it — the same as `number`).
+ */
+export const EPOCH_VALUES: readonly EpochValue[] = ['number', 'false', 'string', 'neg-inf', 'schema-true', 'int64-min', 'int64-max', 'schema-1.0'];
 
 export interface EpochOutcome {
   count: number | null;
@@ -954,7 +959,8 @@ export interface EpochOutcome {
 }
 
 export function epochOracle(input: TableRow): EpochOutcome {
-  const expired = input.epoch === 'number';
+  // A finite number at or before the clock under the schema number 1 is an expiry that has come.
+  const expired = input.epoch === 'number' || input.epoch === 'int64-min' || input.epoch === 'schema-1.0';
   if (input.entrance === 'count') return { count: expired ? 0 : 1, state: 'open' };
   return { count: null, state: expired ? 'closed' : 'open' };
 }
