@@ -1,0 +1,29 @@
+{
+  "version": "0.61.3",
+  "date": "2026-12-05",
+  "highlight": {
+    "ja": "決定の行き先と引用を、承認の前に直せるようになりました。mem を始めるための入門ページも加わりました。",
+    "en": "You can now fix a decision's destination and quote before approving it, and a new getting-started page for mem has been added."
+  },
+  "added": [
+    {
+      "ja": "mem update で、決定の行き先と引用を承認の前に直せるようになりました。行き先を外す変更は断られます。",
+      "en": "mem update can now change a decision's destination and quote before approval. Removing the destination is refused."
+    },
+    {
+      "ja": "mem を 1 人とエージェント 1 つで始めるための入門ページを日英で追加しました。commandmate docs や setup ガイドから開けます。",
+      "en": "Added a getting-started page for using mem with one person and one agent, in English and Japanese, reachable from commandmate docs and the setup guide."
+    },
+    {
+      "ja": "Claude Code の /access をスラッシュコマンドの候補に追加しました。",
+      "en": "Added Claude Code's /access to the slash command suggestions."
+    }
+  ],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "OpenCode V2 の状態を読む行数を、画面の高さに合わせました。",
+      "en": "The number of lines read to detect OpenCode V2's status now matches its screen height."
+    }
+  ]
+}

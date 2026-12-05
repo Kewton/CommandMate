@@ -109,8 +109,10 @@ describe('captureSpec (Issue #1933 §10.12)', () => {
   it('asks for each tool the same number of rows the status helper used to', () => {
     expect(resolveCaptureSpec('opencode').statusLines).toBe(OPENCODE_PANE_HEIGHT);
     expect(resolveCaptureSpec('gemini').statusLines).toBe(GEMINI_PANE_HEIGHT);
+    // Issue #4738: v2 asks for its own pane height (same constant as v1).
+    expect(resolveCaptureSpec('opencode-v2').statusLines).toBe(OPENCODE_PANE_HEIGHT);
     for (const id of CLI_TOOL_IDS) {
-      if (id === 'opencode' || id === 'gemini') continue;
+      if (id === 'opencode' || id === 'gemini' || id === 'opencode-v2') continue;
       expect(resolveCaptureSpec(id).statusLines).toBe(STATUS_DETECTION_CAPTURE_LINES);
     }
   });

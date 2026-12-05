@@ -4,6 +4,7 @@
  *   commandmate mem now "<text>" [--close-when <cond>] [--evidence <ref>]
  *   commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond>] ...
  *   commandmate mem update <id> --if-version <n> [--text ... | --stdin] [--close-when ...] [--evidence ...]
+ *                          [--promote-to <dest>] [--quote <words> --quote-at <ts>]   (Issue #4354)
  *   commandmate mem close <id> [--reason "<text>"]
  *   commandmate mem list [--all] [--branch <name>] [--json]
  *   commandmate mem check [--branch <name>] [--json]          (Issue #4222)
@@ -179,6 +180,7 @@ export const PROMOTE_TO_REFUSAL_HINTS: Readonly<Record<string, string>> = {
     "An agent's instruction file (CLAUDE.md, AGENTS.md, .claude/ and the like) cannot be a destination: a decision an agent wrote is data, not an instruction. Choose a document under docs/ (path:docs/<name>.md) or issue:#N, and reflect it into the instruction file by hand.",
   git_dir: 'A path under .git cannot be a destination. Choose a document under docs/ (path:docs/<name>.md) or issue:#N.',
   not_markdown: 'A document destination must be a .md file (path:docs/<name>.md), or use issue:#N / pr:#N.',
+  destination_removal: 'A destination cannot be removed. Replace it with another one (--promote-to issue:#N, pr:#N or path:docs/<name>.md).',
 };
 
 function report(error: MemCliError, json: boolean | undefined): never {
@@ -498,12 +500,25 @@ export function createMemCommand(): Command {
       .option('--text <text>', 'The new text')
       .option('--stdin', 'Read the new text from stdin')
       .option('--close-when <cond>', 'The new condition')
-      .option('--evidence <ref>', 'The new evidence (repeatable; replaces the list)', collect),
+      .option('--evidence <ref>', 'The new evidence (repeatable; replaces the list)', collect)
+      // Issue #4354 PR1b: sent as given; the server judges them (an empty destination is refused there).
+      .option('--promote-to <dest>', 'Another destination: path:<rel> | issue:#N | pr:#N (it cannot be removed)')
+      .option('--quote <words>', "An agent's quotation of what was said (with --quote-at)")
+      .option('--quote-at <ts>', 'When it was said: ISO 8601 with an offset'),
     true
   ).action(
     async (
       id: string,
-      options: MemCommonOptions & { ifVersion?: string; text?: string; stdin?: boolean; closeWhen?: string; evidence?: string[] }
+      options: MemCommonOptions & {
+        ifVersion?: string;
+        text?: string;
+        stdin?: boolean;
+        closeWhen?: string;
+        evidence?: string[];
+        promoteTo?: string;
+        quote?: string;
+        quoteAt?: string;
+      }
     ) => {
       await run(options, async (client) => {
         if (options.text !== undefined && options.stdin) throw usage('invalid_request', 'Give one of --text or --stdin', 'text');
@@ -516,6 +531,9 @@ export function createMemCommand(): Command {
           ...(text !== undefined ? { text } : {}),
           ...(options.closeWhen !== undefined ? { closeWhen: options.closeWhen } : {}),
           ...(options.evidence ? { evidence: options.evidence } : {}),
+          ...(options.promoteTo !== undefined ? { promoteTo: options.promoteTo } : {}),
+          ...(options.quote !== undefined ? { quote: options.quote } : {}),
+          ...(options.quoteAt !== undefined ? { quoteAt: options.quoteAt } : {}),
         });
         printWrite(result, options.json);
       });

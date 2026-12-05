@@ -46,7 +46,7 @@ const SCRIPT = path.resolve(__dirname, '../../../../scripts/orchestrate/contract
  * `IMPL_COMPLETED` as a shape-outside ending, which it reports rather than
  * accepting — so the goal must end with this instruction, pinned verbatim.
  */
-const RETURN_LINE_TAIL = '手番の最後の行は `DONE: #3477 <sha> verify exit <n>`・`WAIT: <理由>`・`STOP: <理由>` のどれかにする（`IMPL_COMPLETED` だけの行は終わりの形にしない。待つ側は `IMPL_COMPLETED` を「形の外の終わり方」として検出して知らせる）。';
+const RETURN_LINE_TAIL = '手番の最後の行は `DONE: #3477 <sha> verify exit <n>` に固定する（止まるときだけ `STOP: <理由>` を書き、`WAIT:` は使わない — 待つ側の wait-verify.mjs は DONE の行しか読まず、`WAIT:` はリーダー → PM の間だけ。`IMPL_COMPLETED` だけの行は終わりの形にしない。待つ側は `IMPL_COMPLETED` を「形の外の終わり方」として検出して知らせる）。';
 
 const base = {
   issue: 3477,
