@@ -39,6 +39,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CLI_TOOL_IDS } from '@/lib/cli-tools/types';
+import { BOUNDARY_TOOLS } from '@/lib/session/session-boundary';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const MESSAGING_DOC = 'docs/design/public-messaging.md';
@@ -55,6 +57,12 @@ export interface DefaultOffFeature {
   mouth: RegExp[];
   /** Every pattern must match the same unit. */
   condition: RegExp[];
+  /**
+   * When this matches the unit, the mouth is not present. Used for a mention
+   * that a more specific feature owns (bare `brief` belongs to F2 only when the
+   * unit is not about the automatic injection, which is F3).
+   */
+  notWhen?: RegExp;
   /** A sentence that is a mouth without the condition (positive control). */
   sample: string;
   /** Text that, appended to `sample`, states the condition. */
@@ -69,7 +77,9 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
     id: 'F1',
     name: 'mem writes (mode `on` only; the default is `off`)',
     required: true,
-    mouth: [/commandmate mem\b|\bmem (?:now|add)\b|`mem`/],
+    mouth: [
+      /commandmate mem\b|\bmem (?:now|add)\b|`mem`|型付きの\s*`?mem`?|\btyped\s+(?:`mem`|mem)\b/,
+    ],
     condition: MEM_CONDITION,
     sample: 'Keep the state with `commandmate mem now "x"`.',
     fix: ' Writes only on a branch whose mem mode is `on` (the default is `off`).',
@@ -78,7 +88,12 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
     id: 'F2',
     name: 'commandmate brief (prints nothing while the mode is `off`)',
     required: true,
-    mouth: [/commandmate brief\b|`brief`/],
+    // #4587: a bare `brief` (no backticks, no command name) is the same mouth.
+    // A unit about the automatic injection belongs to F3, not here (notWhen).
+    mouth: [/commandmate brief\b|`brief`|(?<![`\w-])brief(?![`\w-])/i],
+    // The automatic injection is F3's mouth; a sentence about the brief reading
+    // or evaluating conditions is not a claim about what the command prints.
+    notWhen: /自動|automatic|inject|注入|評価|evaluat/i,
     condition: [/\bmode\b|モード/i, /`off`|exit 50/],
     sample: 'After a restart, `commandmate brief` hands it back.',
     fix: ' It prints nothing while the mem mode is `off` (exit 50).',
@@ -114,7 +129,11 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
     id: 'F6',
     name: 'commandmate remote public tunnel (needs approval)',
     required: true,
-    mouth: [/commandmate remote|--provider cloudflare|Cloudflare Quick Tunnel/i],
+    // #4587: a bare `Cloudflare` (no command name, no "--provider") is the same
+    // mouth. A unit that recommends third-party tunneling services is not this
+    // feature (notWhen).
+    mouth: [/commandmate remote|--provider cloudflare|Cloudflare Quick Tunnel|\bCloudflare\b/i],
+    notWhen: /tunneling service|トンネリングサービス/i,
     condition: [/承認|出す前に確認|asking before|asks? before|approv|--yes/i],
     sample: 'Run `commandmate remote` to pair your phone.',
     fix: ' A public tunnel starts only after you approve it.',
@@ -123,8 +142,13 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
     id: 'F7',
     name: 'remote --auth remote-only (the local listener goes without auth)',
     required: true,
+    // #4587: the word `token` alone used to count, so a unit that only said
+    // "requires the token" passed without stating the listener goes without
+    // auth. The condition must now say the auth is dropped.
     mouth: [/remote-only/],
-    condition: [/認証なし|トークンなし|トークンを求め|without (?:a )?token|without auth|unauthenticated|asks? for the token|token/i],
+    condition: [
+      /認証なし|トークンなし|トークンを求めず|トークンを要求しない|without (?:a )?(?:token|one|auth)|unauthenticated|no (?:auth|token)|does not require (?:a )?token/i,
+    ],
     sample: 'Use `--auth remote-only` for the phone.',
     fix: ' The local listener then goes without a token.',
   },
@@ -132,8 +156,13 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
     id: 'F8',
     name: 'push notifications (off until commandmate init sets them up)',
     required: true,
-    mouth: [/プッシュ通知|push 通知|push notification|web push|通知/i, /届|arriv|waiting|入力待ち|待って|tells you|shows up/i],
-    condition: [/commandmate init|有効にしたとき|when web push is (?:enabled|on)|VAPID/i],
+    // #4587: a push sentence without one of the old arrival verbs (e.g.
+    // "keep you posted") was missed; the delivery verb list is wider now.
+    mouth: [
+      /プッシュ通知|push 通知|push notification|web push|通知|\bpush\b|プッシュ/i,
+      /届|arriv|waiting|入力待ち|待って|tells? you|shows? up|keeps? you posted|reach|知らせ|deliver|works?/i,
+    ],
+    condition: [/commandmate init|有効にしたとき|when web push is (?:enabled|on)|once you turn on web push|VAPID|設定したとき/i],
     sample: 'A waiting agent reaches you as a push notification.',
     fix: ' Push works once `commandmate init` has set it up.',
   },
@@ -154,7 +183,15 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
       /Antigravity|\bagy\b/i,
       /レビュー|ワーカー|自動|送る|送り|\b(?:review(?:s|ed)?|REJECT|APPROVE|workers?|send|ask|automat\w*|Schedules?)\b/i,
     ],
-    condition: [/CM_ANTIGRAVITY_USAGE|個人向け|consumer|拒否|断ら|断る|refus|入れません|keeps Antigravity out/i],
+    // #4587: the old list counted `consumer` / `拒否` / `refus` on their own, so a
+    // unit that only said "refused" passed without naming the declaration that
+    // lifts the refusal. The condition must state that `CM_ANTIGRAVITY_USAGE`
+    // set to `api-key` or `enterprise` is what unlocks it (unset or `personal`
+    // remains refused). The README notice's own phrasing ("keeps Antigravity
+    // out", the ja team-setup line) is the same fact stated without the env var.
+    condition: [
+      /`?CM_ANTIGRAVITY_USAGE`?[^\n]{0,90}(?:api-key|enterprise)|(?:api-key|enterprise)[^\n]{0,60}`?CM_ANTIGRAVITY_USAGE`?|keeps Antigravity out|どのロールにも入れません/i,
+    ],
     sample: 'Antigravity reviews the work.',
     fix: ' Agents can send to it only when `CM_ANTIGRAVITY_USAGE` is `api-key` or `enterprise`.',
   },
@@ -288,6 +325,7 @@ export function findMissingConditions(
     for (const f of features) {
       if (!f.required) continue;
       if (!f.mouth.every((re) => re.test(unit.text))) continue;
+      if (f.notWhen && f.notWhen.test(unit.text)) continue;
       if (f.condition.every((re) => re.test(unit.text))) continue;
       missing.push({ id: f.id, mouth: f.name, line: unit.line, excerpt: unit.text.split('\n')[0].slice(0, 120) });
     }
@@ -395,6 +433,62 @@ describe('findMissingConditions (controls)', () => {
   });
 });
 
+/**
+ * Issue #4587 (P2-1): the mouths and conditions the first version of the
+ * registry left too narrow or too wide. Each case is a sentence the old
+ * registry would have passed (narrow mouth) or failed to look at (a condition
+ * word that passed on its own). The old text is written here, not read from the
+ * repo, so the same function shows the hole closing.
+ */
+describe('the registry catches the phrasings #4587 widened it for', () => {
+  it('F1: a bare "型付きの mem" (no command name, no backticks around mem)', () => {
+    const bad = '再起動しても、状態は型付きの mem に残ります。\n';
+    expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F1']);
+    const good = '再起動しても、状態は型付きの mem に残ります（書けるのは mem の mode が `on` のブランチで、既定は `off`）。\n';
+    expect(findMissingConditions(good)).toEqual([]);
+  });
+
+  it('F2: a bare `brief` with no command name and no backticks', () => {
+    const bad = 'The brief works.\n';
+    expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F2']);
+    const good = 'The brief prints nothing while the mem mode is `off` (exit 50).\n';
+    expect(findMissingConditions(good)).toEqual([]);
+  });
+
+  it('F2: a sentence about the automatic injection is left to F3, not read as F2', () => {
+    const automatic = 'An automatic brief goes in front of the send.\n';
+    expect(findMissingConditions(automatic).map((m) => m.id)).toEqual(['F3']);
+  });
+
+  it('F6: a bare "Cloudflare" with no command name and no "--provider"', () => {
+    const bad = 'It publishes the server through Cloudflare.\n';
+    expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F6']);
+    const good = 'It publishes the server through Cloudflare only after you approve it.\n';
+    expect(findMissingConditions(good)).toEqual([]);
+  });
+
+  it('F8: a push sentence without the old arrival verbs ("keep you posted")', () => {
+    const bad = 'We will keep you posted by push.\n';
+    expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F8']);
+    const good = 'We will keep you posted by push, once `commandmate init` has set it up.\n';
+    expect(findMissingConditions(good)).toEqual([]);
+  });
+
+  it('F7: "requires the token" used to pass on the word `token`; it no longer does', () => {
+    const bad = 'Use `--auth remote-only`; that listener still requires the token.\n';
+    expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F7']);
+    const good = 'Use `--auth remote-only`; the original listener then goes without a token.\n';
+    expect(findMissingConditions(good)).toEqual([]);
+  });
+
+  it('F10: "refused" / "consumer plan" alone used to pass; the declaration must be named', () => {
+    const bad = 'Antigravity reviews are refused on a consumer plan.\n';
+    expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F10']);
+    const good = 'Antigravity reviews are refused unless `CM_ANTIGRAVITY_USAGE` is `api-key` or `enterprise`.\n';
+    expect(findMissingConditions(good)).toEqual([]);
+  });
+});
+
 describe('every required row of the registry catches its own mouth (generated controls)', () => {
   const required = DEFAULT_OFF_FEATURES.filter((f) => f.required);
   const shapes: [string, (s: string) => string][] = [
@@ -434,5 +528,96 @@ describe('public docs state the enabling condition of default-off features (#456
   it.each(PUBLIC_DOCS)('%s', (rel) => {
     const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     expect(findMissingConditions(text)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #4587 (P3-2): the automatic brief injection runs for three tools only.
+// ---------------------------------------------------------------------------
+
+/**
+ * The unit that describes the automatic brief (`injectOnStart` is its condition,
+ * so a unit that states the feature names it). Checking the set of tool ids that
+ * unit names — not "somewhere in the document" — is what this Issue asks for.
+ */
+function autoBriefUnits(markdown: string): Unit[] {
+  return splitUnits(dropExcluded(markdown.split(/\r?\n/))).filter((unit) => /injectOnStart/.test(unit.text));
+}
+
+/** The CLI tool ids written as exact backtick tokens in `text` (order-independent). */
+export function cliToolIdsIn(text: string): Set<string> {
+  const ids = new Set<string>();
+  for (const match of text.matchAll(/`([^`\n]+)`/g)) {
+    if ((CLI_TOOL_IDS as readonly string[]).includes(match[1])) ids.add(match[1]);
+  }
+  return ids;
+}
+
+/** The §4 registry row and every public document (README / ja / concept / how-it-works). */
+export const AUTO_BRIEF_DOCS = [MESSAGING_DOC, ...PUBLIC_DOCS];
+
+/** The documents whose automatic-brief paragraph must exist (a deletion goes red). */
+const AUTO_BRIEF_REQUIRED_DOCS = [
+  MESSAGING_DOC,
+  'docs/concept.md',
+  'docs/en/concept.md',
+  'docs/user-guide/how-it-works.md',
+  'docs/en/user-guide/how-it-works.md',
+];
+
+describe('the automatic brief names the tools it works for (#4587 P3-2)', () => {
+  const boundary = [...BOUNDARY_TOOLS].sort();
+
+  it('finds an automatic-brief unit in every document that describes it', () => {
+    const found = AUTO_BRIEF_DOCS.filter(
+      (rel) => autoBriefUnits(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')).length > 0,
+    );
+    // Not an assertion that some phrase exists somewhere: the extractor must find
+    // the paragraph in each document the Issue names, or it would pass vacuously.
+    expect(found).toEqual(expect.arrayContaining(AUTO_BRIEF_REQUIRED_DOCS));
+  });
+
+  it.each(AUTO_BRIEF_DOCS)('%s: each automatic-brief unit names exactly BOUNDARY_TOOLS', (rel) => {
+    const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    for (const unit of autoBriefUnits(text)) {
+      expect([...cliToolIdsIn(unit.text)].sort(), `${rel}:${unit.line}`).toEqual(boundary);
+    }
+  });
+
+  describe('the extractor and the comparison (tmp controls)', () => {
+    let dir: string | undefined;
+    afterEach(() => {
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+      dir = undefined;
+    });
+
+    it('reads the set from BOUNDARY_TOOLS, and catches one tool too few or too many', () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-brief-4587-'));
+      const file = path.join(dir, 'doc.md');
+      const [first, second, third] = boundary;
+
+      const tooFew = `- Automatic brief: only when \`injectOnStart\` is on (\`${first}\` · \`${second}\`).\n`;
+      fs.writeFileSync(file, tooFew);
+      const [unitFew] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
+      expect([...cliToolIdsIn(unitFew.text)].sort()).not.toEqual(boundary);
+
+      const exact = `- Automatic brief: only when \`injectOnStart\` is on (\`${first}\` · \`${second}\` · \`${third}\`).\n`;
+      fs.writeFileSync(file, exact);
+      const [unitExact] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
+      expect([...cliToolIdsIn(unitExact.text)].sort()).toEqual(boundary);
+
+      const tooMany = `- Automatic brief: only when \`injectOnStart\` is on (\`${first}\` · \`${second}\` · \`${third}\` · \`${CLI_TOOL_IDS[2]}\`).\n`;
+      fs.writeFileSync(file, tooMany);
+      const [unitMany] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
+      expect([...cliToolIdsIn(unitMany.text)].sort()).not.toEqual(boundary);
+    });
+
+    it('does not count an agent instruction file name as the tool id', () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-brief-4587-'));
+      const file = path.join(dir, 'doc.md');
+      fs.writeFileSync(file, '- Automatic brief with `injectOnStart`; see `CLAUDE.md`.\n');
+      const [unit] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
+      expect([...cliToolIdsIn(unit.text)]).toEqual([]);
+    });
   });
 });

@@ -143,7 +143,7 @@ it is the condition that lets the centre hold. Three things hold that condition 
   short time away from the desk does not stop your judgement.
 - **A restart picks up where it left off** — instead of stretching one long chat by compacting it, the
   state goes into typed `mem` items (writable on a branch whose mem mode is `on`; the default is `off`; a closing condition goes in `--close-when` and is evaluated when the
-  item is read). After a restart, `commandmate brief` hands it back in one piece (`brief` too prints nothing while the mode is `off`; it is put in front of a send automatically only when the mode is `derived` or `on` and `injectOnStart` is turned on in the mem settings on the screen; it is off by default), so a session can be
+  item is read). After a restart, `commandmate brief` hands it back in one piece (`brief` too prints nothing while the mode is `off`; it is put in front of a send automatically only when the mode is `derived` or `on` and `injectOnStart` is turned on in the mem settings on the screen; it is off by default, and it works only for `claude`, `codex` and `command-code` — the other tools have no conversation boundary to observe), so a session can be
   restarted freely and its context kept fresh. A decision (also written only on a branch in mode `on`) reaches a document only through an approval on
   the screen, and never goes into an agent instruction file such as `CLAUDE.md` or `AGENTS.md`.
 - **A role is fixed when the session starts** — roles are defined with `commandmate roles`, and a
