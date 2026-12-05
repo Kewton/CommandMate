@@ -2,14 +2,19 @@
  * The release guide's manual quality gate must match release/SKILL.md Phase 2-3 (Issue #4528).
  *
  * The skill is the source of truth: `npm run lint` and `npx tsc --noEmit` are the only
- * commands run by hand, and the whole unit suite / E2E / build are decided by the release
- * PR's CI (never `npm run build` in the primary checkout). The guide used to keep
- * `npm run test:unit` and `npm run build` in its Preparation step, contradicting both the
- * skill and its own "do not build in the primary checkout" section.
+ * commands run by hand; the whole unit suite / E2E / build are decided by the release
+ * PR's CI (never `npm run build` in the primary checkout), and `commandmate verify` is
+ * unusable from the primary checkout (it skips every gate and exits 99). The guide's
+ * Preparation step 3 and its landing-page step (Step 3a) used to contradict that.
  *
- * The expected commands are parsed out of the skill rather than restated here, so the two
- * documents cannot drift while this test stays green. The prose conditions are checked by
- * the same sentences the skill uses (paragraph text, whitespace-normalised).
+ * The expected commands are never restated here: they are parsed out of the skill's
+ * 2-3 bash fence, and the prose conditions are the skill's own sentences (compared after
+ * dropping whitespace and emphasis marks). The guide must carry them; the skill must
+ * carry them too, so a stale golden fails instead of passing.
+ *
+ * Fences are counted by marker, not by language tag (`bash`, `sh`, no info, `~~~` all
+ * count as fences), so a guide cannot slip a second fence past the "exactly one bash
+ * fence" claim by relabelling it.
  *
  * @vitest-environment node
  */
@@ -37,36 +42,69 @@ function sectionBetween(content: string, start: string, end: string): string {
   return content.slice(from, to);
 }
 
-/** Every ```bash fenced block in `section`, as trimmed non-empty command lines. */
-function bashBlocks(section: string): string[][] {
-  const blocks: string[][] = [];
-  for (const match of section.matchAll(/```bash\n([\s\S]*?)```/g)) {
-    const lines = match[1]
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    if (lines.length > 0) blocks.push(lines);
-  }
-  return blocks;
+interface Fence {
+  /** The info string as written (`bash`, `sh`, `html`, ...); empty when untagged. */
+  info: string;
+  /** The body lines, untouched. */
+  lines: string[];
 }
 
-/** The single bash fence of a section, or fail loudly (0 or 2+ is a broken source). */
-function singleBashBlock(section: string, label: string): string[] {
-  const blocks = bashBlocks(section);
-  expect(blocks.length, `${label} must have exactly one bash fence`).toBe(1);
-  return blocks[0];
+/** Every fenced block in `markdown`, whatever its info string or marker (``` or ~~~). */
+function parseFences(markdown: string): Fence[] {
+  const lines = markdown.split('\n');
+  const fences: Fence[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^\s*(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+    if (!open) continue;
+    const marker = open[1];
+    const char = marker[0];
+    const info = open[2].trim();
+    const body: string[] = [];
+    i++;
+    while (i < lines.length) {
+      const close = /^\s*(`{3,}|~{3,})\s*$/.exec(lines[i]);
+      if (close && close[1][0] === char && close[1].length >= marker.length) break;
+      body.push(lines[i]);
+      i++;
+    }
+    fences.push({ info, lines: body });
+  }
+  return fences;
+}
+
+/** The non-empty, trimmed command lines of a fence. */
+function commandLines(fence: Fence): string[] {
+  return fence.lines.map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
 /**
- * Collapse whitespace and drop emphatic marks: line wrapping, alignment padding and
- * bold/code styling carry no meaning for the sentence comparison.
+ * The single fence of `section` that is tagged `bash`.
+ *
+ * The skill's 2-3 also carries an untagged sample-output block, so only the bash fences
+ * are candidates here; two bash fences would still be a broken source.
  */
-function normalize(text: string): string {
-  return text.replace(/[`*]/g, '').replace(/\s+/g, ' ').trim();
+function bashFence(section: string, label: string): Fence {
+  const bash = parseFences(section).filter((fence) => fence.info.split(/\s+/)[0] === 'bash');
+  expect(bash.length, `${label} must have exactly one bash fence`).toBe(1);
+  return bash[0];
 }
 
-function commandsOf(content: string, start: string, end: string): string[] {
-  return singleBashBlock(sectionBetween(content, start, end), start).map(normalize);
+/**
+ * The only fence in `section`, which must be bash.
+ *
+ * Every fence is counted whatever its marker or info string, so a guide section cannot
+ * hide a command fence behind `sh`, no info, or `~~~`; 0 or 2+ fences fails loudly.
+ */
+function onlyBashFence(section: string, label: string): Fence {
+  const fences = parseFences(section);
+  expect(fences.length, `${label} must have exactly one fence`).toBe(1);
+  expect(fences[0].info.split(/\s+/)[0], `${label} fence must be bash`).toBe('bash');
+  return fences[0];
+}
+
+/** Collapse whitespace and drop emphatic marks from one line (commands). */
+function normalize(text: string): string {
+  return text.replace(/[`*]/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /** For prose: line wrapping and every space are layout, so none of them may matter. */
@@ -80,60 +118,79 @@ const SKILL_GATES = sectionBetween(
   '### 2-4. コミット',
 );
 
-const JA_SECTION = sectionBetween(
-  read(GUIDE_JA),
-  '3. **品質チェックが全てパスすることを確認**',
-  '4. **main に未反映の変更が実際にあることを確認**',
-);
+const JA_ITEM3_START = '3. **品質チェックが全てパスすることを確認**';
+const JA_ITEM3_END = '4. **main に未反映の変更が実際にあることを確認**';
+const EN_ITEM3_START = '3. **Confirm all quality checks pass**';
+const EN_ITEM3_END = '4. **Confirm there are actually changes not yet on main**';
 
-const EN_SECTION = sectionBetween(
+const JA_SECTION = sectionBetween(read(GUIDE_JA), JA_ITEM3_START, JA_ITEM3_END);
+const EN_SECTION = sectionBetween(read(GUIDE_EN), EN_ITEM3_START, EN_ITEM3_END);
+
+const JA_STEP3A = sectionBetween(
+  read(GUIDE_JA),
+  '### Step 3a: LP の版行',
+  '### Step 3b:',
+);
+const EN_STEP3A = sectionBetween(
   read(GUIDE_EN),
-  '3. **Confirm all quality checks pass**',
-  '4. **Confirm there are actually changes not yet on main**',
+  '### Step 3a: The landing page',
+  '### Step 3b:',
 );
 
 /** The 2-3 conditions, copied from the skill; each must also exist in the skill itself. */
 const JA_CONDITIONS = [
+  '**`commandmate verify` もここでは使えない。**',
+  '`options.skipInPrimaryCheckout: true` は build だけを外すのではなく、**worktreePath がサーバプロセスの cwd と一致する場合に宣言ゲートをすべてスキップする run 単位のオプション**である（実測）:',
+  'したがって develop で `verify` を叩くと**何も検証されないまま exit 99 が返る**。',
   '**手動で以下の 2 つを回す。`npm run build` も `npm run test:unit`（unit 全体）も含めない。**',
+  '`> ファイル 2>&1; echo $?` の形を崩さないこと。`| grep` に繋ぐと exit code が grep のものに化け、失敗を成功として読む。',
+  '2 つとも 0 であること。1 つでも落ちたら修正してから進む（3 回失敗で中断）。',
   '**unit 全体の合否は、手元ではなくリリース PR の CI で裁定する。**',
-  'unit の全 shard と E2E の両 shard（shard 1/2・2/2）を含む全チェックが success であることを確かめる。',
+  '`ci-pr.yml` の `Unit Tests` は同じ全体を 4 分割（shard 1/4〜4/4）で流し、別マシンで走るので稼働サーバに影響しない。',
+  '手元で全体を回すと同じマシンのほかの検証と負荷で食い合う。',
+  'PR を作った後、3-2 で **unit の全 shard と E2E の両 shard（shard 1/2・2/2）を含む全チェックが success** であることを確かめる。',
   '1 つでも fail・cancel・未完なら、リリースの可否は出さない（関門は弱めない。手元の lint・typecheck の合格で CI の赤を覆さない）。',
   '**build の検証は CI に委ねる。**',
-  'どうしても手元で build を確認したい場合は**linked worktree を作ってそこで回す**（primary checkout では絶対に回さない）。',
+  'リリース PR の `ci-pr.yml` に Build ジョブがあり、別マシンで実行されるので稼働サーバに影響しない。',
+  'どうしても手元で build を確認したい場合は **linked worktree を作ってそこで回す**（primary checkout では絶対に回さない）。',
 ];
 
 describe('release guide quality gates match release/SKILL.md (#4528)', () => {
   it('G1: the skill declares at least one manual command', () => {
-    const expected = singleBashBlock(SKILL_GATES, 'SKILL.md 2-3').map(normalize);
-    expect(expected.length).toBeGreaterThan(0);
-    expect(expected).toEqual([
-      'npm run lint > /tmp/rel-lint.log 2>&1; echo "LINT=$?"',
-      'npx tsc --noEmit > /tmp/rel-tsc.log 2>&1; echo "TSC=$?"',
-    ]);
+    const extracted = commandLines(bashFence(SKILL_GATES, 'SKILL.md 2-3'));
+    expect(extracted.length).toBeGreaterThan(0);
   });
 
   it('G2: the JA guide runs the same commands, in the same order', () => {
-    const expected = singleBashBlock(SKILL_GATES, 'SKILL.md 2-3').map(normalize);
-    expect(commandsOf(read(GUIDE_JA), '3. **品質チェックが全てパスすることを確認**',
-      '4. **main に未反映の変更が実際にあることを確認**')).toEqual(expected);
+    const expected = commandLines(bashFence(SKILL_GATES, 'SKILL.md 2-3')).map(normalize);
+    expect(effectiveCommands(JA_SECTION, JA_ITEM3_START)).toEqual(expected);
   });
 
   it('G2: the EN guide runs the same commands, in the same order', () => {
-    const expected = singleBashBlock(SKILL_GATES, 'SKILL.md 2-3').map(normalize);
-    expect(commandsOf(read(GUIDE_EN), '3. **Confirm all quality checks pass**',
-      '4. **Confirm there are actually changes not yet on main**')).toEqual(expected);
+    const expected = commandLines(bashFence(SKILL_GATES, 'SKILL.md 2-3')).map(normalize);
+    expect(effectiveCommands(EN_SECTION, EN_ITEM3_START)).toEqual(expected);
   });
 
   it('G3: the JA guide fence no longer runs build or the whole unit suite', () => {
-    const commands = singleBashBlock(JA_SECTION, 'docs/release-guide.md item 3');
-    expect(commands.join('\n')).not.toMatch(/npm run build/);
-    expect(commands.join('\n')).not.toMatch(/npm run test:unit/);
+    const fence = onlyBashFence(JA_SECTION, 'docs/release-guide.md item 3');
+    expect(fence.lines.join('\n')).not.toMatch(/npm run build/);
+    expect(fence.lines.join('\n')).not.toMatch(/npm run test:unit/);
   });
 
   it('G3: the EN guide fence no longer runs build or the whole unit suite', () => {
-    const commands = singleBashBlock(EN_SECTION, 'docs/en/release-guide.md item 3');
-    expect(commands.join('\n')).not.toMatch(/npm run build/);
-    expect(commands.join('\n')).not.toMatch(/npm run test:unit/);
+    const fence = onlyBashFence(EN_SECTION, 'docs/en/release-guide.md item 3');
+    expect(fence.lines.join('\n')).not.toMatch(/npm run build/);
+    expect(fence.lines.join('\n')).not.toMatch(/npm run test:unit/);
+  });
+
+  it('G3: neither guide runs the whole unit suite anywhere', () => {
+    for (const doc of [GUIDE_JA, GUIDE_EN]) {
+      for (const fence of parseFences(read(doc))) {
+        expect(fence.lines.join('\n'), `${doc} fence tagged '${fence.info}'`).not.toMatch(
+          /npm run test:unit/,
+        );
+      }
+    }
   });
 
   it('G4: the JA guide carries the skill conditions verbatim', () => {
@@ -151,10 +208,25 @@ describe('release guide quality gates match release/SKILL.md (#4528)', () => {
     expect(en).toMatch(/allchecksaresuccess/i);
     expect(en).toMatch(/shard/i);
     expect(en).toMatch(/E2E/);
+    expect(en).toMatch(/fail,cancel,orunfinished/i);
     expect(en).toMatch(/linkedworktree/i);
-    expect(en).toMatch(/primarycheckout/i);
+    expect(en).toMatch(/never.{0,40}primarycheckout/i);
+    expect(en).toMatch(/commandmateverify/i);
+    expect(en).toMatch(/exit99/i);
+  });
+
+  it('G6: the landing-page step points at CI and never at a local unit run', () => {
+    for (const section of [JA_STEP3A, EN_STEP3A]) {
+      expect(squash(section)).toMatch(/UnitTests/);
+      expect(section).not.toContain('npm run test:unit');
+    }
   });
 });
+
+/** The command list of a guide section, ignoring how the fence is tagged. */
+function effectiveCommands(section: string, label: string): string[] {
+  return commandLines(onlyBashFence(section, label)).map(normalize);
+}
 
 describe('extraction controls (#4528)', () => {
   let dir: string | undefined;
@@ -170,7 +242,7 @@ describe('extraction controls (#4528)', () => {
     fs.writeFileSync(
       file,
       [
-        '3. **品質チェックが全てパスすることを確認**',
+        JA_ITEM3_START,
         '',
         '   ```bash',
         '   npm run lint',
@@ -179,17 +251,16 @@ describe('extraction controls (#4528)', () => {
         '   npm run build',
         '   ```',
         '',
-        '4. **main に未反映の変更が実際にあることを確認**',
+        JA_ITEM3_END,
         '',
       ].join('\n'),
     );
 
-    const extracted = commandsOf(
-      fs.readFileSync(file, 'utf8'),
-      '3. **品質チェックが全てパスすることを確認**',
-      '4. **main に未反映の変更が実際にあることを確認**',
+    const extracted = effectiveCommands(
+      sectionBetween(fs.readFileSync(file, 'utf8'), JA_ITEM3_START, JA_ITEM3_END),
+      JA_ITEM3_START,
     );
-    const expected = singleBashBlock(SKILL_GATES, 'SKILL.md 2-3').map(normalize);
+    const expected = commandLines(bashFence(SKILL_GATES, 'SKILL.md 2-3')).map(normalize);
 
     expect(extracted).not.toEqual(expected);
     expect(extracted).toHaveLength(4);
@@ -200,27 +271,40 @@ describe('extraction controls (#4528)', () => {
   it('negative control: the skill-shaped fence passes the comparison', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-guide-4528-'));
     const file = path.join(dir, 'new-guide.md');
-    const expected = singleBashBlock(SKILL_GATES, 'SKILL.md 2-3');
+    const expected = commandLines(bashFence(SKILL_GATES, 'SKILL.md 2-3'));
     fs.writeFileSync(
       file,
       [
-        '3. **品質チェックが全てパスすることを確認**',
+        JA_ITEM3_START,
         '',
         '   ```bash',
         ...expected.map((line) => `   ${line}`),
         '   ```',
         '',
-        '4. **main に未反映の変更が実際にあることを確認**',
+        JA_ITEM3_END,
         '',
       ].join('\n'),
     );
 
-    const extracted = commandsOf(
-      fs.readFileSync(file, 'utf8'),
-      '3. **品質チェックが全てパスすることを確認**',
-      '4. **main に未反映の変更が実際にあることを確認**',
+    const extracted = effectiveCommands(
+      sectionBetween(fs.readFileSync(file, 'utf8'), JA_ITEM3_START, JA_ITEM3_END),
+      JA_ITEM3_START,
     );
 
     expect(extracted).toEqual(expected.map(normalize));
+  });
+
+  it('counts untagged and `~~~` fences too, and rejects a non-bash fence', () => {
+    const sh = parseFences('```sh\nnpm run lint\n```\n');
+    expect(sh).toHaveLength(1);
+    expect(sh[0].info).toBe('sh');
+
+    const untagged = parseFences('```\nnpm run lint\n```\n');
+    expect(untagged).toHaveLength(1);
+    expect(untagged[0].info).toBe('');
+
+    const tilde = parseFences('~~~bash\nnpm run lint\n~~~\n');
+    expect(tilde).toHaveLength(1);
+    expect(tilde[0].info).toBe('bash');
   });
 });

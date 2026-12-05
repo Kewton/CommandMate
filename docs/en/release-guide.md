@@ -83,6 +83,8 @@ Merge main back into develop (-s ours, restores ancestry)
 
 3. **Confirm all quality checks pass**
 
+   **`commandmate verify` cannot be used here either.** `options.skipInPrimaryCheckout: true` does not just remove build; it is a **run-level option that skips every declared gate when worktreePath equals the server process's cwd** (measured): therefore running `verify` on develop returns **exit 99 with nothing verified**.
+
    **Run these two by hand. Do not include `npm run build` or `npm run test:unit` (the whole unit suite).**
 
    ```bash
@@ -207,7 +209,7 @@ The LP carries the release line as static markup, directly under the prereq line
 
 - Take the date from the `## [X.Y.Z] - YYYY-MM-DD` heading Step 3 wrote into CHANGELOG (do not re-derive it in JST — that would make two sources of truth)
 - `N` is the total number of Releases. Add the one you are about to create and round down to ten (`N+` is a lower-bound approximation)
-- `tests/unit/website/landing-page.test.ts` matches the version against `package.json`'s `version` and the date against the CHANGELOG heading, so forgetting this fails `npm run test:unit`
+- `tests/unit/website/landing-page.test.ts` matches the version against `package.json`'s `version` and the date against the CHANGELOG heading, so forgetting this fails the release PR's CI `Unit Tests` (do not run the whole unit suite locally; 2-3 = [Preparation step 3](#preparation) in this guide)
 - v0.51.0 missed this and had to be fixed after the fact (commit 418c9d22d)
 
 The commands themselves live in [step 2-2a of the `/release` skill](../../.claude/skills/release/SKILL.md), which is the source of truth.

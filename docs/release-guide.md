@@ -85,6 +85,8 @@ main を develop へマージバック（-s ours・祖先復元）
 
 3. **品質チェックが全てパスすることを確認**
 
+   **`commandmate verify` もここでは使えない。** `options.skipInPrimaryCheckout: true` は build だけを外すのではなく、**worktreePath がサーバプロセスの cwd と一致する場合に宣言ゲートをすべてスキップする run 単位のオプション**である（実測）: したがって develop で `verify` を叩くと**何も検証されないまま exit 99 が返る**。
+
    **手動で以下の 2 つを回す。`npm run build` も `npm run test:unit`（unit 全体）も含めない。**
 
    ```bash
@@ -220,7 +222,7 @@ LP には、prereq 行の下に版行が静的に書いてあります（Issue #
 
 - 日付は Step 3 で CHANGELOG に書いた `## [X.Y.Z] - YYYY-MM-DD` の見出しから取ります（JST で書き直さない。二重管理になる）
 - `N` は Release の総数です。これから作る今回の 1 本を足し、10 の位で切り捨てます（`N+` は下限の概数）
-- `tests/unit/website/landing-page.test.ts` が版を `package.json` の `version` と、日付を CHANGELOG の見出しと突き合わせるので、忘れると `npm run test:unit` が落ちます
+- `tests/unit/website/landing-page.test.ts` が版を `package.json` の `version` と、日付を CHANGELOG の見出しと突き合わせるので、書き換え忘れはリリース PR の CI の `Unit Tests` で落ちる（手元の unit 全体は回さない。2-3 = 本ガイドの[事前準備 3](#事前準備)）
 - v0.51.0 では上げ忘れ、後追いになりました（commit 418c9d22d）
 
 手順のコマンドは [`/release` スキルの 2-2a](../.claude/skills/release/SKILL.md) が正本です。
