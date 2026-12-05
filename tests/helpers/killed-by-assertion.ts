@@ -34,6 +34,7 @@
  * | jest-dom on a non-element (HtmlElementTypeError, NodeTypeError) | not-assertion |
  * | `getBy…` / `findBy…` not finding (TestingLibraryElementError)   | not-assertion |
  * | `waitFor` / `vi.waitFor` timing out, no comparison failing inside | not-assertion |
+ * | a plain Error with `matcherResult` — not named `AssertionError`, not of class `JestExtendError` (false negative by design) | not-assertion |
  * | `expect.soft` (records, does not throw; D10)                    | survived      |
  * | snapshots: not usable (the checks run twice)                    | —             |
  * | `toThrow`, `.not.toThrow()`, `.resolves`, `.rejects`, any try/catch turning a
