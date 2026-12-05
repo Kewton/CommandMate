@@ -466,14 +466,11 @@ export interface UpdateOutcome {
 export const ORIGINAL_TEXT = '元の本文';
 
 /**
- * #4354 PR1c STOP 1 ②（人の判断待ち）: `closeWhen` given to a decision with neither a destination nor
- * a marked expiry (`legacy`, `legacy-at`) is read here as the design reads it (§3.1: judged on the
- * values after the update, and only an update that does not touch the rule's fields is outside it,
- * D2): `destination_required`. The same reading for PR1b's table (`update-fields-4354.oracle.ts`,
- * change=closeWhen × kind=decision × dest=none × state=open) waits for a person's answer; if it is
- * otherwise, these rows change with it (`table-change`).
+ * #4354 PR1c STOP 1 ② (a person's answer, 12-05): `closeWhen` given to a decision with neither a
+ * destination nor a marked expiry (`legacy`, `legacy-at`) is judged on the values after the update
+ * (§3.1, D2): `destination_required` — here and in PR1b's table (`update-fields-4354.oracle.ts`).
  */
-export const PENDING_HUMAN_STOP1_2 = 'legacy × closeWhen';
+export const STOP1_2_ANSWER = 'legacy × closeWhen: destination_required';
 
 /** The update's expectation. */
 export function updateOracle(input: TableRow): UpdateOutcome {

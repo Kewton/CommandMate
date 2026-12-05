@@ -325,10 +325,22 @@ function acceptedEffects(kind: Kind, entrance: Entrance, fields: Partial<Stored>
   ];
 }
 
+/**
+ * The rule of a decision's destination (Issue #4354 PR1c, design §3.1, D2; STOP 1 ②, a person's answer
+ * 12-05), after the store's own refusals: an update that touches the condition of an open decision with
+ * no destination (and no marked expiry: this table has none) is judged on the values after it and
+ * refused, `destination_required` (400, exit 2), nothing written. Only `closeWhen` touches the rule here
+ * without giving a destination (a new destination is taken; its removal is refused before).
+ */
+function refusalOfRule(row: UpdateRow): Refusal | null {
+  if (row.kind !== 'decision' || row.dest !== 'none' || row.change !== 'closeWhen') return null;
+  return fieldRefusal('destination_required', 'promoteTo');
+}
+
 /** The expectation of one row of the main table. */
 export function updateFieldsOracle(input: TableRow): UpdateOutcome {
   const row = input as UpdateRow;
-  const refusal = refusalOfFields(row) ?? refusalOfStore(row);
+  const refusal = refusalOfFields(row) ?? refusalOfStore(row) ?? refusalOfRule(row);
   const answer = answerOf(row.entrance === 'cli', refusal);
   const old = before(row.kind, row.state, row.dest);
   if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0 };

@@ -959,7 +959,7 @@ defineTableTest<RuleOutcome>({
         { value: 'create:pr', reason: `許可の期限は時刻だけ（§2.4）: ${SAME_AS_NONE}` },
         { value: 'create:branch', reason: `許可の期限は時刻だけ（§2.4）: ${SAME_AS_NONE}` },
         { value: 'update:grant-closeWhen-issue', reason: `条件を当てると印が外れる（D2、書いた後の値で判定）: ${SAME_AS_NONE}` },
-        { value: 'update:legacy-closeWhen-issue', reason: `規則の欄に触れる update は書いた後の値で判定（D2。#4354 PR1c STOP 1 ② 人の判断待ち）: ${SAME_AS_NONE}` },
+        { value: 'update:legacy-closeWhen-issue', reason: `規則の欄に触れる update は書いた後の値で判定（D2。#4354 PR1c STOP 1 ② 人の答え 12-05）: ${SAME_AS_NONE}` },
       ],
     },
   },

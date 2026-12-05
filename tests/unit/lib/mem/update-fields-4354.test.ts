@@ -219,10 +219,8 @@ async function makeItem(world: Database.Database, kind: Kind, state: State, dest
   // Issue #4354 PR1c (STOP 1 ①): a decision without a destination is a row written before PR1c (I6),
   // which `mem add` refuses now. It is made with one, then the destination is taken away straight in
   // the database (its version kept): the row a store before PR1c held, the axis `dest=none` as it was.
-  // 人の判断待ち（#4354 PR1c STOP 1 ②）: the rows change=closeWhen × kind=decision × dest=none ×
-  // state=open (api・cli・screen) are refused by PR1c as destination_required (design §3.1: a write that
-  // touches the condition is judged on the values after it); their expectation here is not changed
-  // until the answer comes, so they are red after PR1c's implementation.
+  // #4354 PR1c STOP 1 ② (a person's answer, 12-05): the rows change=closeWhen × kind=decision × dest=none
+  // × state=open (api・cli・screen) are refused as destination_required (the oracle's `refusalOfRule`).
   const legacyDecision = kind === 'decision' && dest === 'none';
   const made = await memAddItem(world, WT, {
     instanceId: 'claude',
