@@ -14,8 +14,11 @@
  * Each row makes the item in its state, sends the update, then reads the stored rows again: the
  * answer and the row (`promote_to`, `quote`, `quote_at`, `text`, `state`, the condition, evidence,
  * the version's change, and whether every column of the item's rows is as it was) are held to the
- * oracle as a whole, with the number of writes of the item's rows the entrance ran (a write rolled
- * back counts: a refusal runs none).
+ * oracle as a whole. The whole database after the row is held to the image before it plus the
+ * oracle's effects (K1, #4354 PR1c S19, `db-diff-4354.ts`): one window per row (`runRow`, every step
+ * of the entrance inside it — the hand-off's request, proposal, done and approval), every column that
+ * moves with its value, and the connection's counter of changed rows equal to the effects plus the
+ * declared rewrites (a write rolled back or of the same value is red). The clock is fixed (`Date.now`).
  *
  * Every database is in memory; every worktree lives in a `mkdtemp` sandbox under `os.tmpdir()`,
  * removed after each test. git is replaced at its two modules. Nothing reaches a server.
@@ -30,8 +33,10 @@ import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
-import { acceptedWrites, both, instanceLifetimeWrite, observe, refusalWrites, worktreeLifetimeWrite, type WriteContract } from './db-diff-4354';
+import { expectDbAfter, inWindow, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
 import {
+  WT,
+  CLOCK,
   ACTORS,
   CHANGES,
   DESTS,
@@ -117,7 +122,6 @@ import { handoffDecide } from '@/lib/handoff/decide';
 import type { HandoffCreateResponse, HandoffDecideResponse, HandoffReadResponse } from '@/lib/handoff/types';
 import type { MemWriteResponse } from '@/types/mem';
 
-const WT = 'wt-4354-update';
 const PORT = '39431';
 const SESSION_ENV = ['TMUX', 'TMUX_PANE', 'CM_WORKTREE_ID', 'CM_AGENT_WORKTREE_ID', 'CM_INSTANCE_ID', 'CM_AGENT_INSTANCE_ID', 'CM_CLI_TOOL', 'CM_AGENT_TOOL', 'CM_PORT'];
 const SCREEN = {
@@ -132,6 +136,8 @@ let dir: string | null = null;
 let db: Database.Database | null = null;
 const savedEnv: Record<string, string | undefined> = {};
 const originalFetch = global.fetch;
+const originalDateNow = Date.now;
+let repoId = '';
 
 beforeAll(() => {
   const migrated = new Database(':memory:');
@@ -147,6 +153,7 @@ afterEach(() => {
   if (dir) removeTempDir(dir);
   dir = null;
   global.fetch = originalFetch;
+  Date.now = originalDateNow;
   vi.restoreAllMocks();
   for (const [name, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[name];
@@ -156,9 +163,12 @@ afterEach(() => {
 
 afterAll(() => {
   global.fetch = originalFetch;
+  Date.now = originalDateNow;
 });
 
 async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.Database> {
+  // The clock every entrance and fixture reads (#4354 PR1c S19: the effects name its values).
+  Date.now = () => CLOCK;
   dir = makeTempDir('mem-update-fields-4354-');
   const root = path.join(dir, 'root');
   const wt = path.join(dir, 'wt');
@@ -170,6 +180,7 @@ async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.D
   const { setMockDb } = await import('@/lib/db/db-instance');
   setMockDb(world);
   const repo = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
+  repoId = repo;
   world.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`).run(WT, WT, wt, root);
   // A second registered worktree with no lifetime (#4354 PR1c re-instruction 2): a write of its lifetime is no contract's.
   mkdirSync(path.join(dir, 'wt2'));
@@ -292,6 +303,7 @@ function nextRequest(url: string, init: RequestInit): NextRequest {
 }
 
 async function callRoute(itemId: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  inWindow('callRoute');
   const response = await patchItem(
     nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items/${itemId}`, {
       method: 'PATCH',
@@ -305,6 +317,7 @@ async function callRoute(itemId: string, body: Record<string, unknown>): Promise
 
 /** `commandmate mem update` with its body handed to the real PATCH route. */
 async function callCli(itemId: string, ifVersion: number, instanceId: string, change: Change): Promise<{ exit: number | null; body: Record<string, unknown> }> {
+  inWindow('callCli');
   for (const name of SESSION_ENV) delete process.env[name];
   process.env.CM_PORT = PORT;
   const route = /\/api\/worktrees\/([^/]+)\/mem\/items\/([^/?]+)$/;
@@ -394,52 +407,30 @@ function storedOf(world: Database.Database, id: string, versionBefore: number, b
 }
 
 /**
- * K1 rewritten (#4354 PR1c re-instruction 1b・2, PM's decision Q2: the shared helper `db-diff-4354.ts`):
- * runs `send` between two images of the whole database. The writes the contract allows are named
- * before the call from the state before it (the worktree's lifetime when it has none, the instance's
- * incarnation an accepted write settles, and `extra`). A refusal is counted by every row change beyond
- * them (any table, a write rolled back or of the same value, `total_changes()`); an accepted update by
- * the rest of `total_changes()` (the item's rows, and any row of a table not named). The expectations
- * are unchanged.
+ * K1 (#4354 PR1c S19, PM's decision Q2: the shared helper `db-diff-4354.ts`): the database after the
+ * row against the image before plus the oracle's effects. Bound here: `repo`, `item`, `wtInc` / `inc`
+ * (the incarnations as their rows hold them after the row), and a hand-off's ids.
  */
-async function counted<T>(
-  send: () => Promise<T>,
-  refused: (value: T) => boolean,
-  extra: WriteContract = {},
-  acceptedExtra: WriteContract = {}
-): Promise<{ value: T; writes: number }> {
-  const world = db as Database.Database;
-  const lifetime = worktreeLifetimeWrite(world, WT);
-  const onRefusal = both(lifetime, extra);
-  const onAcceptance = both(lifetime, instanceLifetimeWrite(world, WT, 'claude'), extra, acceptedExtra);
-  const observed = await observe(world, send);
-  return { value: observed.value, writes: refused(observed.value) ? refusalWrites(observed, onRefusal) : acceptedWrites(observed, onAcceptance) };
+function expectDb(world: Database.Database, run: RowRun<unknown>, expected: { effects: Effect[]; rewrites: number }, names: Record<string, unknown>): void {
+  const incarnation = (sql: string, ...args: unknown[]) => (world.prepare(sql).get(...args) as { incarnation: string } | undefined)?.incarnation;
+  const bindings = {
+    repo: repoId,
+    wtInc: incarnation('SELECT incarnation FROM mem_worktree_incarnations WHERE worktree_id = ?', WT),
+    inc: incarnation('SELECT incarnation FROM mem_instance_incarnations WHERE worktree_id = ? AND instance_id = ?', WT, 'claude'),
+    ...names,
+  };
+  expectDbAfter(run.before, run.after, resolveEffects(expected.effects, bindings), { rewrites: expected.rewrites });
 }
 
-/** A hand-off's approval claims the proposal and the request, then settles both (`handoff/decide.ts`). */
-const handoffDecideWrites = (requestId: string, proposalId: string): WriteContract => ({
-  rows: [
-    {
-      table: 'mem_handoff_proposals',
-      op: 'changed',
-      key: { id: proposalId },
-      columns: ['state', 'state_reason', 'approved_fingerprint', 'applied_item_id', 'applied_version', 'decided_at', 'updated_at', 'apply_token'],
-    },
-    { table: 'mem_handoff_requests', op: 'changed', key: { id: requestId }, columns: ['version', 'updated_at'] },
-  ],
-  rewrites: 2,
-});
+/** The screen's write and the hand-off's steps, as entrances of a row: inside its window. */
+const screenWrite = (world: Database.Database, input: Parameters<typeof memWriteFromScreen>[3]) => (inWindow('memWriteFromScreen'), memWriteFromScreen(world, SCREEN, WT, input));
+const hCreate: typeof handoffCreate = (...args) => (inWindow('handoffCreate'), handoffCreate(...args));
+const hPropose: typeof handoffPropose = (...args) => (inWindow('handoffPropose'), handoffPropose(...args));
+const hDone: typeof handoffDone = (...args) => (inWindow('handoffDone'), handoffDone(...args));
+const hRead: typeof handoffRead = (...args) => (inWindow('handoffRead'), handoffRead(...args));
+const hDecide: typeof handoffDecide = (...args) => (inWindow('handoffDecide'), handoffDecide(...args));
 
-/**
- * A `now`'s accepted update: the slot's version (`session_note_versions`, its worktree and instance)
- * moves with it — named from whether the slot has a version row before.
- */
-function slotVersionWrite(world: Database.Database, instanceId: string): WriteContract {
-  const has = world.prepare('SELECT 1 FROM session_note_versions WHERE worktree_id = ? AND instance_id = ?').get(WT, instanceId) !== undefined;
-  return { rows: [{ table: 'session_note_versions', op: has ? 'changed' : 'added', key: { worktree_id: WT, instance_id: instanceId } }] };
-}
-
-async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
+async function runMain(input: Record<string, unknown>, expected: UpdateOutcome): Promise<UpdateOutcome> {
   const row = input as UpdateRow;
   const world = await freshWorld();
   const id = await makeItem(world, row.kind, row.state, row.dest);
@@ -449,15 +440,10 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
   const before = snapshot(world, id);
 
   let answer: UpdateOutcome['answer'];
-  let count: number;
   if (row.entrance === 'cli') {
-    const { value: answered, writes: n } = await counted(
-      () => callCli(id, ifVersion, instanceId, row.change),
-      (value) => value.exit !== 0,
-      {},
-      row.kind === 'now' ? slotVersionWrite(world, instanceId) : {}
-    );
-    count = n;
+    const run = await runRow(world, () => callCli(id, ifVersion, instanceId, row.change));
+    expectDb(world, run, expected, { item: id });
+    const answered = run.value;
     const failed = answered.exit !== 0;
     answer = {
       status: null,
@@ -469,16 +455,11 @@ async function runRow(input: Record<string, unknown>): Promise<UpdateOutcome> {
     };
   } else {
     const body = { instanceId, ifVersion, ...bodyOf(row.change) };
-    const { value: answered, writes: n } = await counted(
-      () => (row.entrance === 'api' ? callRoute(id, body) : memWriteFromScreen(world, SCREEN, WT, { op: 'update', author: 'human', itemId: id, body })),
-      (value) => value.status >= 400,
-      {},
-      row.kind === 'now' ? slotVersionWrite(world, instanceId) : {}
-    );
-    count = n;
-    answer = answerOfBody(answered.status, answered.body as Record<string, unknown>);
+    const run = await runRow(world, () => (row.entrance === 'api' ? callRoute(id, body) : screenWrite(world, { op: 'update', author: 'human', itemId: id, body })));
+    expectDb(world, run, expected, { item: id });
+    answer = answerOfBody(run.value.status, run.value.body as Record<string, unknown>);
   }
-  return { answer, stored: storedOf(world, id, read.version, before), writes: count };
+  return { answer, stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites };
 }
 
 defineTableTest<UpdateOutcome>({
@@ -506,14 +487,15 @@ defineTableTest<UpdateOutcome>({
     { when: (row) => row.entrance === 'screen' && row.actor === 'other-instance', reason: '画面の書き手は人で、持ち主の判定が無い（Epic #4220 D6）' },
   ],
   oracle: updateFieldsOracle,
-  run: runRow,
+  // The run is handed the oracle's effects to hold the database to (`expectDbAfter`); the answer and the stored row are its own.
+  run: (row) => runMain(row, updateFieldsOracle(row)),
 });
 
 // ---------------------------------------------------------------------------
 // The order of the refusals (codex P2-6 ＝ claude P2-3)
 // ---------------------------------------------------------------------------
 
-async function runOrder(input: Record<string, unknown>): Promise<UpdateOutcome> {
+async function runOrder(input: Record<string, unknown>, expected: UpdateOutcome): Promise<UpdateOutcome> {
   const name = String(input.case);
   const spec = ORDER_CASES[name];
   const world = await freshWorld();
@@ -522,26 +504,27 @@ async function runOrder(input: Record<string, unknown>): Promise<UpdateOutcome> 
   const ifVersion = ORDER_STALE.has(name) ? read.version + 7 : read.version;
   const instanceId = (spec.actor as Actor) === 'other-instance' ? 'codex' : 'claude';
   const before = snapshot(world, id);
-  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId, ifVersion, ...spec.body }), (value) => value.status >= 400);
-  return { answer: answerOfBody(answered.status, answered.body), stored: storedOf(world, id, read.version, before), writes: n };
+  const run = await runRow(world, () => callRoute(id, { instanceId, ifVersion, ...spec.body }));
+  expectDb(world, run, expected, { item: id });
+  return { answer: answerOfBody(run.value.status, run.value.body), stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites };
 }
 
 defineTableTest<UpdateOutcome>({
   name: '[#4354 PR1b] mem update: the first refusal of a body wrong in more than one place (API)',
   axes: { case: { values: ORDER_CASE_NAMES, neutral: 'all-valid', label: plainLabel } },
   oracle: updateOrderOracle,
-  run: runOrder,
+  run: (row) => runOrder(row, updateOrderOracle(row)),
 });
 
 // ---------------------------------------------------------------------------
 // The hand-off's update (codex P2-3)
 // ---------------------------------------------------------------------------
 
-async function runHandoff(input: Record<string, unknown>): Promise<HandoffOutcome> {
+async function runHandoff(input: Record<string, unknown>, expected: HandoffOutcome): Promise<HandoffOutcome> {
   const state = input.state as State;
   const change = input.change as Change;
   const world = await freshWorld({ popup: true });
-  openBoundary(world, {
+  const boundary = openBoundary(world, {
     worktreeId: WT,
     instanceId: 'claude',
     cliToolId: 'claude',
@@ -549,31 +532,38 @@ async function runHandoff(input: Record<string, unknown>): Promise<HandoffOutcom
     kind: 'launch',
     evidence: 'launch',
     openedAt: Date.now(),
-  });
+  }).id;
   const id = await makeItem(world, 'decision', 'open', 'issue:#3+quote');
   const read = getMemRecord(world, id)!;
-  const created = await handoffCreate(world, SCREEN, WT, { instanceId: 'claude' });
-  if (created.status !== 201) throw new Error(`handoff create: ${JSON.stringify(created.body)}`);
-  const rid = (created.body as HandoffCreateResponse).request.id;
-  const proposed = await handoffPropose(world, WT, rid, { instanceId: 'claude', op: 'update', itemId: id, baseVersion: read.version, ...bodyOf(change), text: NEW_TEXT });
-  const proposal = (proposed.body as { proposal?: { id: string; fingerprint: string } }).proposal;
-  const done = await handoffDone(world, WT, rid, { instanceId: 'claude' });
-  if (done.status !== 200) throw new Error(`handoff done: ${JSON.stringify(done.body)}`);
-  setState(world, id, state, false);
-  const before = snapshot(world, id);
-  const version = (handoffRead(world, WT, rid).body as HandoffReadResponse).request.version;
-  const { value: decided, writes: n } = await counted(
-    () => handoffDecide(world, SCREEN, WT, rid, { ifVersion: version, decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [] }),
-    (value) => (value.body as HandoffDecideResponse).results?.[0]?.result !== 'applied',
-    proposal ? handoffDecideWrites(rid, proposal.id) : {}
-  );
-  const result = (decided.body as HandoffDecideResponse).results?.[0];
+  let before = '';
+  // Every step of the hand-off in the row's one window (#4354 PR1c S19, codex r3 P2-6): the request, the
+  // proposal, done, the state set straight while the proposal waits (the row's own input), the approval.
+  const run = await runRow(world, async () => {
+    const created = await hCreate(world, SCREEN, WT, { instanceId: 'claude' });
+    if (created.status !== 201) throw new Error(`handoff create: ${JSON.stringify(created.body)}`);
+    const rid = (created.body as HandoffCreateResponse).request.id;
+    const proposed = await hPropose(world, WT, rid, { instanceId: 'claude', op: 'update', itemId: id, baseVersion: read.version, ...bodyOf(change), text: NEW_TEXT });
+    const proposal = (proposed.body as { proposal?: { id: string; fingerprint: string } }).proposal;
+    const done = await hDone(world, WT, rid, { instanceId: 'claude' });
+    if (done.status !== 200) throw new Error(`handoff done: ${JSON.stringify(done.body)}`);
+    setState(world, id, state, false);
+    before = snapshot(world, id);
+    const version = (hRead(world, WT, rid).body as HandoffReadResponse).request.version;
+    const decided = await hDecide(world, SCREEN, WT, rid, {
+      ifVersion: version,
+      decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [],
+    });
+    return { proposed: proposed.status, decided, names: { request: rid, proposal: proposal?.id, fingerprint: proposal?.fingerprint } };
+  });
+  expectDb(world, run, expected, { item: id, boundary, ...run.value.names });
+  const result = (run.value.decided.body as HandoffDecideResponse).results?.[0];
   return {
-    proposed: proposed.status,
-    result: result?.result ?? `status ${decided.status}`,
+    proposed: run.value.proposed,
+    result: result?.result ?? `status ${run.value.decided.status}`,
     code: result?.code ?? null,
     stored: storedOf(world, id, read.version, before),
-    writes: n,
+    effects: expected.effects,
+    rewrites: expected.rewrites,
   };
 }
 
@@ -592,14 +582,14 @@ defineTableTest<HandoffOutcome>({
     state: { values: STATES, neutral: 'open', label: plainLabel },
   },
   oracle: handoffUpdateOracle,
-  run: runHandoff,
+  run: (row) => runHandoff(row, handoffUpdateOracle(row)),
 });
 
 // ---------------------------------------------------------------------------
 // The checked version and the withheld quote (codex P2-5 ②③)
 // ---------------------------------------------------------------------------
 
-async function runHeld(input: Record<string, unknown>): Promise<HeldOutcome> {
+async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): Promise<HeldOutcome> {
   const world = await freshWorld();
   const id = await makeItem(world, 'decision', 'open', 'issue:#3+quote');
   if (input.stored === 'withheld') {
@@ -609,7 +599,9 @@ async function runHeld(input: Record<string, unknown>): Promise<HeldOutcome> {
   const read = getMemRecord(world, id)!;
   const oldQuote = read.quote;
   const body = input.change === 'quote+quoteAt' ? { quote: QUOTE, quoteAt: QUOTE_AT } : { promoteTo: 'issue:#7' };
-  const { value: answered, writes: n } = await counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }), (value) => value.status >= 400);
+  const run = await runRow(world, () => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }));
+  expectDb(world, run, expected, { item: id });
+  const answered = run.value;
   const after = getMemRecord(world, id)!;
   const item = (answered.body as { item?: { withheld?: unknown } }).item;
   return {
@@ -620,7 +612,8 @@ async function runHeld(input: Record<string, unknown>): Promise<HeldOutcome> {
     listedWithheld: presentMemItem(after).withheld !== undefined,
     promoteTo: after.promoteTo,
     quote: after.quote === oldQuote ? 'old' : 'new',
-    writes: n,
+    effects: expected.effects,
+    rewrites: expected.rewrites,
   };
 }
 
@@ -631,5 +624,5 @@ defineTableTest<HeldOutcome>({
     change: { values: ['promoteTo:issue:#7', 'quote+quoteAt'], neutral: 'promoteTo:issue:#7', label: plainLabel },
   },
   oracle: heldOracle,
-  run: runHeld,
+  run: (row) => runHeld(row, heldOracle(row)),
 });

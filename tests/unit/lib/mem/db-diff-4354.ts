@@ -1,46 +1,52 @@
 /**
- * K1 of Issue #4354 PR1c (re-instruction 1・1b, and 2 for its boundary): what a write leaves behind is
- * read off the database itself, against the writes its contract names.
- *
- * **The boundary (#4354 PR1c r2).** Only the writes of the same connection, run synchronously inside
- * the window (and the queue let run once after it), are seen. A write deferred to a later turn
- * (`setTimeout`, `setImmediate`), a TEMP table, another connection and the WAL are outside it: the
- * product's write paths of mem and handoff have none of them, and `mem-write-boundary-4354.test.ts`
- * holds that by the structure of the sources.
+ * K1 of Issue #4354 PR1c (S19, the enabler's plan A): what a row leaves behind is the **whole database
+ * after it**, held to the image before it plus the effects its oracle names — never a count.
  *
  *   - {@link dbImage}: every row of every table (`sqlite_master`'s tables but `sqlite_%`, every column,
- *     keyed by rowid), the schema (`sqlite_master.sql`), `PRAGMA user_version`, and `total_changes()`
- *     — the rows every completed INSERT / UPDATE / DELETE changed on the connection, triggers and FK
- *     actions included, through `prepare`, `exec` or `pragma`, and never taken back by a rollback.
- *   - {@link RowWrite}: a write the contract allows, named before the call from the state before it
- *     (its table, its key columns and values, and for a change the columns that may move) — never
- *     picked from what the call did. {@link worktreeLifetimeWrite} and {@link instanceLifetimeWrite}
- *     build the entrances' existing writes (PM's decision Q1) from whether the lifetime is there.
- *   - {@link refusalWrites}: every named write must be there, exactly; what is left over (another
- *     row, another table, the schema, the user version, and a `total_changes()` delta beyond the rows
- *     the diff shows — a write rolled back or of the same value) is returned (expected 0).
- *   - {@link acceptedWrites}: the same named writes must be there; the rest of the `total_changes()`
- *     delta is returned — the item's rows (`mem_items`, `session_notes`) the table expects, and any
- *     row of another table the contract does not name on top of them.
+ *     keyed by rowid), the schema (`sqlite_master.sql`), `PRAGMA user_version`, and the connection's
+ *     counter of changed rows (every completed INSERT / UPDATE / DELETE, triggers and FK actions
+ *     included, through `prepare`, `exec` or `pragma`, never taken back by a rollback).
+ *   - {@link Effect}: one row the oracle says the row changes — its table, `added` / `changed` /
+ *     `removed`, the columns that find it (`key`) and the values of every column that moves (`values`;
+ *     for `added`, every column of the new row). A value is a literal, {@link ANY} (only in the columns
+ *     {@link ANY_COLUMNS} lists), a JSON value compared parsed ({@link json}), or a name bound from the
+ *     answer or from the state the fixture made ({@link bound}).
+ *   - {@link expectDbAfter}: the one comparison, for a refusal and an acceptance alike. The expected
+ *     image is the image before with the effects applied; the image after must equal it in every
+ *     table, row (a changed row keeps its rowid), column and value, in the schema and the user
+ *     version; and the counter's delta must be the number of effects plus the rewrites the row
+ *     declares (a row written twice: a hand-off's claim, then its settle). A refusal names no effect
+ *     (or only its contract's writes: the worktree's lifetime, a hand-off's records), so a write rolled
+ *     back, one of the same value, another table's row, or a row replaced under the same key is red.
+ *   - {@link runRow}: the one window of a row. The images are taken after the fixture and after `act`;
+ *     every step of the entrance (create, propose, done, approve; post, patch, the CLI) runs inside
+ *     `act`, and the test's entrance wrappers call {@link inWindow}, which throws outside it.
+ *
+ * **The boundary (#4354 PR1c r2, unchanged).** Only the writes of the same connection, run
+ * synchronously inside the window (and the queue let run once after it), are seen. A write deferred to
+ * a later turn, a TEMP table, another connection and the WAL are outside it: the product's write paths
+ * of mem and handoff have none of them, and `mem-write-boundary-4354.test.ts` holds that by the
+ * structure of the sources. Fake timers and TEMP tables (the enabler's item 5) are not taken.
  */
 import type Database from 'better-sqlite3';
+import { isDeepStrictEqual } from 'node:util';
 import { expect } from 'vitest';
 
 type Row = Record<string, unknown>;
 
 export interface DbImage {
-  tables: Record<string, Map<string, string>>;
+  tables: Record<string, Map<string, Row>>;
   schema: string;
   userVersion: number;
-  totalChanges: number;
+  counter: number;
 }
 
-/** Every table, every column (by rowid), the schema, the user version and `total_changes()`. */
+/** Every table, every column (by rowid), the schema, the user version and the counter of changed rows. */
 export function dbImage(db: Database.Database): DbImage {
   const names = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>;
-  const tables: Record<string, Map<string, string>> = {};
+  const tables: Record<string, Map<string, Row>> = {};
   for (const { name } of names) {
-    const rows = new Map<string, string>();
+    const rows = new Map<string, Row>();
     let all: Row[];
     try {
       all = db.prepare(`SELECT rowid AS "__rowid__", * FROM "${name}"`).all() as Row[];
@@ -50,173 +56,201 @@ export function dbImage(db: Database.Database): DbImage {
     }
     for (const row of all) {
       const { __rowid__: key, ...rest } = row;
-      rows.set(String(key), JSON.stringify(rest, (_k, v: unknown) => (Buffer.isBuffer(v) ? v.toString('hex') : v)));
+      rows.set(String(key), Object.fromEntries(Object.entries(rest).map(([column, value]) => [column, Buffer.isBuffer(value) ? value.toString('hex') : value])));
     }
     tables[name] = rows;
   }
   const schema = JSON.stringify(db.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all());
   const userVersion = db.pragma('user_version', { simple: true }) as number;
-  const totalChanges = (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
-  return { tables, schema, userVersion, totalChanges };
+  const counter = (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+  return { tables, schema, userVersion, counter };
 }
 
-export interface TableDiff {
-  added: Row[];
-  removed: Row[];
-  changed: Array<{ before: Row; after: Row }>;
-}
+// ---------------------------------------------------------------------------
+// The values of an effect
+// ---------------------------------------------------------------------------
 
-export interface DbDiff {
-  /** Only the tables with a difference. */
-  tables: Record<string, TableDiff>;
-  schemaChanged: boolean;
-  userVersionChanged: boolean;
-  /** The `total_changes()` delta. */
-  changes: number;
-}
-
-const parse = (value: string): Row => JSON.parse(value) as Row;
-
-export function diffImages(before: DbImage, after: DbImage): DbDiff {
-  const tables: Record<string, TableDiff> = {};
-  for (const name of new Set([...Object.keys(before.tables), ...Object.keys(after.tables)])) {
-    const a = before.tables[name] ?? new Map<string, string>();
-    const b = after.tables[name] ?? new Map<string, string>();
-    const diff: TableDiff = { added: [], removed: [], changed: [] };
-    for (const [key, value] of b) {
-      if (!a.has(key)) diff.added.push(parse(value));
-      else if (a.get(key) !== value) diff.changed.push({ before: parse(a.get(key) as string), after: parse(value) });
-    }
-    for (const [key, value] of a) if (!b.has(key)) diff.removed.push(parse(value));
-    if (diff.added.length + diff.removed.length + diff.changed.length > 0) tables[name] = diff;
-  }
-  return {
-    tables,
-    schemaChanged: before.schema !== after.schema,
-    userVersionChanged: before.userVersion !== after.userVersion,
-    changes: after.totalChanges - before.totalChanges,
-  };
-}
-
-const rowsOf = (diff: TableDiff): number => diff.added.length + diff.removed.length + diff.changed.length;
-
-export interface Observed<T> {
-  value: T;
-  diff: DbDiff;
-}
-
-/** Run `send` between two images of the database; the queue is let run once after it. */
-export async function observe<T>(db: Database.Database, send: () => Promise<T> | T): Promise<Observed<T>> {
-  const before = dbImage(db);
-  const value = await send();
-  await new Promise((resolve) => setImmediate(resolve));
-  return { value, diff: diffImages(before, dbImage(db)) };
-}
+/** A column whose value is free (checked to be a non-empty string): only in {@link ANY_COLUMNS}. */
+export const ANY = Object.freeze({ $any: true as const });
 
 /**
- * One row a call writes by contract, named before the call: its table, what happens to it, the
- * columns that find it (`key`, compared on the row after — before, for a removal), and for a change
- * the columns that may move (every other column must be as it was).
+ * The free columns, the one list (a column added here is a review item). Each is a random token the
+ * product makes and never answers, so no oracle can name its value:
+ *   - `mem_worktree_incarnations.incarnation`, `mem_instance_incarnations.incarnation`: `randomUUID()`
+ *     of a lifetime (`getOrCreateWorktreeIncarnation`, `startInstanceIncarnation`). Where another row
+ *     carries it (an item's `origin_*incarnation`, a request's `target_worktree_incarnation`), that
+ *     column is not free: it is bound to the value the lifetime's row holds after the row ({@link bound}).
+ *   - `mem_items.request_fingerprint`: the sha-256 of the request's fields, its incarnation (a random
+ *     token above) among them; only when the write has a key (otherwise it is `null`, named as such).
+ *     The key's retry table (`replay`) holds what it is for: the same request answers the same item.
  */
-export interface RowWrite {
+export const ANY_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  mem_worktree_incarnations: ['incarnation'],
+  mem_instance_incarnations: ['incarnation'],
+  mem_items: ['request_fingerprint'],
+};
+
+/** A JSON text compared parsed (key order is the serializer's). */
+export const json = (value: unknown) => ({ $json: value });
+
+/** A value bound by the run: from the answer (an item's id), or from the state its fixture made. */
+export const bound = (name: string, prefix = '', suffix = '') => ({ $: name, prefix, suffix });
+
+export type Cell = null | string | number | typeof ANY | { $json: unknown } | { $: string; prefix: string; suffix: string };
+
+export interface Effect {
   table: string;
   op: 'added' | 'changed' | 'removed';
-  key: Readonly<Row>;
-  columns?: readonly string[];
+  /** The columns that find the row (on the image before for a change or a removal). */
+  key: Readonly<Record<string, Cell>>;
+  /** Every column that moves; for `added`, every column of the new row but the key's. */
+  values?: Readonly<Record<string, Cell>>;
 }
 
-export interface WriteContract {
-  rows?: readonly RowWrite[];
-  /** Row changes beyond the diff's rows: a row written twice (a hand-off's claim, then its settle). */
+const isAny = (cell: unknown): boolean => typeof cell === 'object' && cell !== null && '$any' in cell;
+const isJson = (cell: unknown): cell is { $json: unknown } => typeof cell === 'object' && cell !== null && '$json' in cell;
+const isBound = (cell: unknown): cell is { $: string; prefix: string; suffix: string } => typeof cell === 'object' && cell !== null && '$' in cell;
+
+function resolveDeep(value: unknown, bindings: Readonly<Record<string, unknown>>): unknown {
+  if (isBound(value)) return resolveCell(value, bindings);
+  if (Array.isArray(value)) return value.map((entry) => resolveDeep(entry, bindings));
+  if (typeof value === 'object' && value !== null) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, resolveDeep(v, bindings)]));
+  return value;
+}
+
+function resolveCell(cell: Cell, bindings: Readonly<Record<string, unknown>>): Cell {
+  if (isJson(cell)) return { $json: resolveDeep(cell.$json, bindings) };
+  if (!isBound(cell)) return cell;
+  if (!(cell.$ in bindings) || bindings[cell.$] === undefined) throw new Error(`effect: the name ${cell.$} is not bound`);
+  const value = bindings[cell.$];
+  return cell.prefix === '' && cell.suffix === '' ? (value as Cell) : `${cell.prefix}${String(value)}${cell.suffix}`;
+}
+
+/** The effects with every bound name replaced by its value. */
+export function resolveEffects(effects: readonly Effect[], bindings: Readonly<Record<string, unknown>>): Effect[] {
+  const map = (cells: Readonly<Record<string, Cell>> | undefined) =>
+    cells === undefined ? undefined : Object.fromEntries(Object.entries(cells).map(([column, cell]) => [column, resolveCell(cell, bindings)]));
+  return effects.map((effect) => ({ table: effect.table, op: effect.op, key: map(effect.key) as Record<string, Cell>, values: map(effect.values) }));
+}
+
+function cellMatches(table: string, column: string, expected: unknown, actual: unknown, problems: string[]): boolean {
+  if (isAny(expected)) {
+    if (!(ANY_COLUMNS[table] ?? []).includes(column)) problems.push(`${table}.${column}: ANY outside ANY_COLUMNS`);
+    return typeof actual === 'string' && actual.length > 0;
+  }
+  if (isJson(expected)) {
+    if (typeof actual !== 'string') return false;
+    try {
+      return isDeepStrictEqual(JSON.parse(actual), expected.$json);
+    } catch {
+      return false;
+    }
+  }
+  if (isBound(expected)) throw new Error(`effect: ${table}.${column} is not resolved`);
+  return actual === expected;
+}
+
+function rowMatches(table: string, expected: Readonly<Record<string, unknown>>, actual: Row, problems: string[], whole: boolean): boolean {
+  if (whole) {
+    const a = Object.keys(actual).sort();
+    const e = Object.keys(expected).sort();
+    if (!isDeepStrictEqual(a, e)) return false;
+  }
+  return Object.entries(expected).every(([column, cell]) => column in actual && cellMatches(table, column, cell, actual[column], problems));
+}
+
+export interface DbAfterOptions {
+  /** Row changes beyond the effects: a row written twice in the window (each further write is one). */
   rewrites?: number;
 }
 
-/** The contracts of the steps of one call, in one. */
-export function both(...contracts: WriteContract[]): WriteContract {
-  return {
-    rows: contracts.flatMap((contract) => contract.rows ?? []),
-    rewrites: contracts.reduce((sum, contract) => sum + (contract.rewrites ?? 0), 0),
-  };
-}
-
 /**
- * `lookupActor`'s record of a worktree's lifetime (PM's decision Q1), and `bindCondition`'s for a
- * `worktree:<id>` condition (re-instruction 2): one row of `mem_worktree_incarnations` for that
- * worktree, made at `now`, when it has none before the call; nothing when it has one.
+ * The one comparison of a row (K1, S19): the image after equals the image before with the effects
+ * applied — every table, row, column and value, the schema, the user version — and the counter's delta
+ * is the number of effects plus the declared rewrites. A refusal and an acceptance go through it alike.
  */
-export function worktreeLifetimeWrite(db: Database.Database, worktreeId: string, now?: number): WriteContract {
-  const has = db.prepare('SELECT 1 FROM mem_worktree_incarnations WHERE worktree_id = ?').get(worktreeId) !== undefined;
-  const key = now === undefined ? { worktree_id: worktreeId } : { worktree_id: worktreeId, created_at: now };
-  return has ? {} : { rows: [{ table: 'mem_worktree_incarnations', op: 'added', key }] };
-}
-
-/** The settle of an accepted write: the instance's incarnation when it has none (a row older than v66). */
-export function instanceLifetimeWrite(db: Database.Database, worktreeId: string, instanceId: string, now?: number): WriteContract {
-  const has = db.prepare('SELECT 1 FROM mem_instance_incarnations WHERE worktree_id = ? AND instance_id = ?').get(worktreeId, instanceId) !== undefined;
-  const key = now === undefined ? { worktree_id: worktreeId, instance_id: instanceId } : { worktree_id: worktreeId, instance_id: instanceId, created_at: now };
-  return has ? {} : { rows: [{ table: 'mem_instance_incarnations', op: 'added', key }] };
-}
-
-const fits = (row: Row, key: Readonly<Row>): boolean => Object.entries(key).every(([column, value]) => row[column] === value);
-
-/**
- * Match the contract's rows against the diff: each named row must be found once (an `expect`), and a
- * change may move only its columns. Returns the rows of the diff no contract row names.
- */
-function matchContract(diff: DbDiff, contract: WriteContract): number {
-  const left: Record<string, TableDiff> = {};
-  for (const [name, table] of Object.entries(diff.tables)) left[name] = { added: [...table.added], removed: [...table.removed], changed: [...table.changed] };
-  const missing: RowWrite[] = [];
-  for (const write of contract.rows ?? []) {
-    const table = left[write.table];
-    let found = -1;
-    if (table && write.op === 'added') found = table.added.findIndex((row) => fits(row, write.key));
-    if (table && write.op === 'removed') found = table.removed.findIndex((row) => fits(row, write.key));
-    if (table && write.op === 'changed') {
-      found = table.changed.findIndex(({ before, after }) => {
-        if (!fits(after, write.key)) return false;
-        if (!write.columns) return true;
-        return Object.keys(after).every((column) => write.columns?.includes(column) || before[column] === after[column]);
-      });
-    }
-    if (found === -1) missing.push(write);
-    else table[write.op].splice(found, 1);
+export function expectDbAfter(before: DbImage, after: DbImage, effects: readonly Effect[], options: DbAfterOptions = {}): void {
+  const problems: string[] = [];
+  const tables = new Set([...Object.keys(before.tables), ...Object.keys(after.tables)]);
+  for (const effect of effects) {
+    if (!tables.has(effect.table)) problems.push(`effect on an unknown table ${effect.table}`);
   }
-  expect(missing, 'the writes the contract names, each found in the whole database’s diff').toEqual([]);
-  let stray = 0;
-  for (const table of Object.values(left)) stray += rowsOf(table);
-  if (diff.schemaChanged) stray += 1;
-  if (diff.userVersionChanged) stray += 1;
-  return stray;
+  for (const table of tables) {
+    const was = before.tables[table] ?? new Map<string, Row>();
+    const now = after.tables[table] ?? new Map<string, Row>();
+    const expected = new Map<string, Readonly<Record<string, unknown>>>(was);
+    const changedRowids = new Set<string>();
+    const added: Array<Readonly<Record<string, unknown>>> = [];
+    for (const effect of effects.filter((entry) => entry.table === table)) {
+      if (effect.op === 'added') {
+        added.push({ ...effect.key, ...(effect.values ?? {}) });
+        continue;
+      }
+      const found = [...was.entries()].filter(([, row]) => rowMatches(table, effect.key, row, problems, false));
+      if (found.length !== 1) {
+        problems.push(`${table}: ${effect.op} ${JSON.stringify(effect.key)} finds ${found.length} rows before`);
+        continue;
+      }
+      const [rowid, row] = found[0];
+      if (effect.op === 'removed') expected.delete(rowid);
+      else {
+        expected.set(rowid, { ...row, ...(effect.values ?? {}) });
+        changedRowids.add(rowid);
+      }
+    }
+    for (const [rowid, row] of expected) {
+      const actual = now.get(rowid);
+      if (!actual) {
+        problems.push(`${table}: row ${JSON.stringify(row)} is gone`);
+        continue;
+      }
+      const ok = changedRowids.has(rowid) ? rowMatches(table, row, actual, problems, true) : isDeepStrictEqual(row, actual);
+      if (!ok) problems.push(`${table}: row ${rowid} expected ${JSON.stringify(row)}, after ${JSON.stringify(actual)}`);
+    }
+    const left = [...now.entries()].filter(([rowid]) => !expected.has(rowid)).map(([, row]) => row);
+    for (const want of added) {
+      const index = left.findIndex((row) => rowMatches(table, want, row, problems, true));
+      if (index === -1) problems.push(`${table}: added ${JSON.stringify(want)} not found among ${JSON.stringify(left)}`);
+      else left.splice(index, 1);
+    }
+    for (const row of left) problems.push(`${table}: a row no effect names ${JSON.stringify(row)}`);
+  }
+  if (before.schema !== after.schema) problems.push('the schema changed');
+  if (before.userVersion !== after.userVersion) problems.push('the user version changed');
+  const delta = after.counter - before.counter;
+  const declared = effects.length + (options.rewrites ?? 0);
+  if (delta !== declared) problems.push(`changed rows ${delta}, the effects and rewrites name ${declared}`);
+  expect(problems, 'the database after the row: the image before plus the oracle’s effects').toEqual([]);
 }
 
-const diffRows = (diff: DbDiff): number => Object.values(diff.tables).reduce((sum, table) => sum + rowsOf(table), 0);
+// ---------------------------------------------------------------------------
+// The one window of a row
+// ---------------------------------------------------------------------------
 
-/**
- * The writes a refusal ran beyond its contract (expected 0): rows no contract row names, a schema or
- * user-version change, and a `total_changes()` delta beyond the diff's rows and the contract's
- * rewrites (a write rolled back, the same value written again).
- */
-export function refusalWrites(observed: Pick<Observed<unknown>, 'diff'>, contract: WriteContract = {}): number {
-  const { diff } = observed;
-  const stray = matchContract(diff, contract);
-  return stray + Math.abs(diff.changes - diffRows(diff) - (contract.rewrites ?? 0));
+let windowOpen = false;
+
+/** Called by every entrance wrapper of a test: an entrance step outside {@link runRow}'s `act` throws. */
+export function inWindow(entrance: string): void {
+  if (!windowOpen) throw new Error(`${entrance} called outside the row’s window (runRow’s act)`);
 }
 
-/**
- * An accepted write: the contract's rows must be there; returned is the `total_changes()` delta less
- * them and the rewrites, plus a schema or user-version change — the writes of the item's rows, and of
- * any row of a table the contract does not name.
- */
-export function acceptedWrites(observed: Pick<Observed<unknown>, 'diff'>, contract: WriteContract = {}): number {
-  const { diff } = observed;
-  matchContract(diff, contract);
-  const named = (contract.rows ?? []).length;
-  return diff.changes - named - (contract.rewrites ?? 0) + (diff.schemaChanged ? 1 : 0) + (diff.userVersionChanged ? 1 : 0);
+export interface RowRun<T> {
+  value: T;
+  before: DbImage;
+  after: DbImage;
 }
 
-/** Whether the contract's `mem_worktree_incarnations` row for the worktree was made (the table's `lifetime`). */
-export function lifetimeMade(observed: Pick<Observed<unknown>, 'diff'>, worktreeId: string): 'added' | 'kept' {
-  const table = observed.diff.tables.mem_worktree_incarnations;
-  return table?.added.some((row) => row.worktree_id === worktreeId) ? 'added' : 'kept';
+/** The row's one window: the image after the fixture, `act` (every step of the entrance), the queue let run once, the image after. */
+export async function runRow<T>(world: Database.Database, act: () => Promise<T> | T): Promise<RowRun<T>> {
+  if (windowOpen) throw new Error('runRow: a window is open already (one window per row)');
+  const before = dbImage(world);
+  windowOpen = true;
+  let value: T;
+  try {
+    value = await act();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    windowOpen = false;
+  }
+  return { value, before, after: dbImage(world) };
 }

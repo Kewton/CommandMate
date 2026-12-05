@@ -27,8 +27,11 @@
  *   - the screen and the hand-off carry no `expiresAt` (it is not read: the brief's D8 and §0); their
  *     add of a decision without a destination is refused by the store, and the hand-off shows the
  *     proposal as `failed` with the code (§3.1);
- *   - a refusal leaves every column of the item's rows as it was and runs no write of them at all,
- *     not even one rolled back (K1); an accepted write runs one;
+ *   - K1 (S19): the whole database after a row is the image before it plus the effects named here —
+ *     table, key, and the value of every column that moves (`effects-4354.ts`) — and the counter of
+ *     changed rows moves by the effects plus the declared rewrites. A refusal names none but its
+ *     contract's writes (the worktree's lifetime `lookupActor` records, PM's decision Q1; a
+ *     hand-off's request and proposal); an acceptance names the item's row with its values;
  *   - a stored row is never refused for what it already holds (I6・D7): reading it, listing it,
  *     closing it, purging it, or an update that does not touch the rule's fields;
  *   - an expired grant (a decision, `open`, no destination, a marked `at` whose time has come, the
@@ -49,6 +52,8 @@
  */
 
 import type { TableRow } from '@tests/helpers/table-test';
+import { bound, json, type Cell, type Effect } from './db-diff-4354';
+import { handoffEffects, instanceLifetimeAdded, itemAdded, itemChanged, worktreeLifetimeAdded } from './effects-4354';
 
 export const MINUTE = 60 * 1000;
 export const HOUR = 60 * MINUTE;
@@ -61,6 +66,10 @@ export const Y2099 = '2099-01-01T00:00:00+09:00';
 export const Y2099_MS = Date.parse(Y2099);
 /** The origin the mocked git answers (`git@github.com:o/r.git`). */
 export const ORIGIN = { host: 'github.com', owner: 'o', repo: 'r' } as const;
+/** The worktree of the tables, and the key the screen's add carries (shared with the test). */
+export const WT = 'wt-4354-rule';
+export const WT2 = 'wt-4354-rule-2';
+export const SCREEN_KEY = 'k-4354';
 
 /** Row-name fragment: the value as it is (no JSON quotes). */
 export const plainLabel = (value: unknown): string => String(value);
@@ -215,16 +224,14 @@ export interface CreateOutcome {
   answer: Answer;
   /** The item the write stored, read again; null when nothing was stored. */
   stored: { kind: string; state: string; promoteTo: string | null; condition: StoredCondition } | null;
-  /** The rows of `mem_items` after minus before. */
-  added: number;
   /**
-   * K1 (re-instruction 1・1b): a refusal — every row change on the whole database (any table, a write
-   * rolled back or of the same value, `total_changes()`) beyond its contract; an accepted write — the
-   * writes of the item's rows.
+   * K1 (S19): the rows the row changes on the whole database, every column that moves with its value
+   * (`db-diff-4354.ts`): a refusal names only its contract's writes (the worktree's lifetime
+   * `lookupActor` records, PM's decision Q1; a hand-off's request and proposal), an acceptance the item.
    */
-  writes: number;
-  /** The record of the worktree's lifetime the call made: `added` (one row), `kept` (none). */
-  lifetime: 'added' | 'kept' | 'other';
+  effects: Effect[];
+  /** The changes beyond the effects: a hand-off's request and proposal written again in the window. */
+  rewrites: number;
 }
 
 /** Whether a creation's expiry lies in `[T0 + 5 min, T0 + 7 days]` (D1). */
@@ -236,21 +243,46 @@ function createExpiryMs(expiry: Expiry): number {
   return Date.parse(createExpiryInput(expiry) as string);
 }
 
+/** The stored JSON of a condition (`mem-close-when-4222.md` §2.2), `number` the issue's or the PR's. */
+export function conditionJson(condition: StoredCondition, number?: number): Record<string, unknown> | null {
+  switch (condition.type) {
+    case null:
+      return null;
+    case 'at':
+      return { schema: 1, type: 'at', epochMs: condition.epochMs, offset: condition.offset, ...(condition.expires ? { expires: true } : {}) };
+    case 'issue':
+      return { schema: 1, type: 'issue', ...ORIGIN, number: number ?? 7 };
+    case 'pr':
+      return { schema: 1, type: 'pr', ...ORIGIN, number: number ?? 8, state: 'merged' };
+    case 'branch':
+      // `branch:main?deleted`: the storage root, no tip (the mocked git has none), local.
+      return { schema: 1, type: 'branch', repositoryId: bound('repo'), name: 'main', event: 'deleted', into: null, scope: 'local', tipAtCreate: '' };
+    default:
+      throw new Error(`conditionJson: ${condition.type}`);
+  }
+}
+
 export function createOracle(input: TableRow): CreateOutcome {
   const row = input as CreateRow;
   // The screen and the hand-off carry no expiresAt: it is not read (D8).
   const expiry: Expiry = row.entrance === 'screen' || row.entrance === 'handoff' ? 'none' : row.expiry;
   // The lifetime is recorded by the first thing the server does for a write (`lookupActor`), whatever
-  // the answer; the hand-off's request recorded it already, and the CLI sends nothing it refuses itself.
+  // the answer — for the hand-off by its request's creation, inside the row's window; the CLI sends
+  // nothing it refuses itself.
   const reached = !(row.entrance === 'cli' && expiry !== 'none' && row.cond !== 'none');
-  const lifetime = row.lifetime !== 'recorded' && row.entrance !== 'handoff' && reached ? 'added' : 'kept';
-  const fail = (refused: Refusal, proposalRefused = false): CreateOutcome => ({
-    answer: answerOf(row.entrance, refused, proposalRefused),
-    stored: null,
-    added: 0,
-    writes: 0,
-    lifetime,
-  });
+  const lifetime: Effect[] = row.lifetime !== 'recorded' && reached ? [worktreeLifetimeAdded(WT, T0)] : [];
+  const handoff = (proposal: Parameters<typeof handoffEffects>[0]['proposal'], outcome?: Parameters<typeof handoffEffects>[0]['outcome']) =>
+    handoffEffects({ worktreeId: WT, instanceId: 'claude', at: T0, proposal, outcome });
+  const payload = (): Record<string, unknown> => {
+    const closeWhen = condInput(row.cond, T0);
+    return { kind: row.kind, text: ORIGINAL_TEXT, ...(closeWhen !== null ? { closeWhen } : {}), ...(row.dest === 'none' ? {} : { promoteTo: row.dest }) };
+  };
+  const proposalOf = () => ({ op: 'add' as const, itemId: null, kind: row.kind, baseVersion: null, payload: payload() });
+  const fail = (refused: Refusal, proposalRefused = false): CreateOutcome => {
+    if (row.entrance !== 'handoff') return { answer: answerOf(row.entrance, refused, proposalRefused), stored: null, effects: lifetime, rewrites: 0 };
+    const run = proposalRefused ? handoff(null) : handoff(proposalOf(), { state: refused.exit === 55 || refused.exit === 51 ? 'conflict' : 'failed', reason: refused.code });
+    return { answer: answerOf(row.entrance, refused, proposalRefused), stored: null, effects: [...lifetime, ...run.effects], rewrites: run.rewrites };
+  };
 
   // The fields, before the store.
   if (expiry !== 'none' && row.kind !== 'decision') return fail(EXPIRES_REQUEST);
@@ -269,12 +301,28 @@ export function createOracle(input: TableRow): CreateOutcome {
       if (!createExpiryInRange(expiry)) return fail(OUT_OF_RANGE);
     }
   }
+  const promoteTo = row.dest === 'none' ? null : 'issue:#3';
+  const item = itemAdded({
+    worktreeId: WT,
+    kind: row.kind,
+    text: ORIGINAL_TEXT,
+    closeWhen: conditionJson(condition),
+    promoteTo,
+    by: row.entrance === 'screen' ? 'human' : 'agent',
+    instanceId: 'claude',
+    cliToolId: 'claude',
+    // The screen's add carries its key; a hand-off's is its proposal's revision (`decide.ts`).
+    key: row.entrance === 'screen' ? SCREEN_KEY : row.entrance === 'handoff' ? bound('proposal', 'handoff:', ':1') : null,
+    at: T0,
+  });
+  // A store before v66's rows: the instance's incarnation is made by the accepted write's settle.
+  const incarnation = row.lifetime === 'old-db' ? [instanceLifetimeAdded(WT, 'claude', 'claude', T0)] : [];
+  const run = row.entrance === 'handoff' ? handoff(proposalOf(), { state: 'applied', itemId: bound('item'), version: 1 }) : { effects: [], rewrites: 0 };
   return {
     answer: answerOf(row.entrance, null),
-    stored: { kind: row.kind, state: 'open', promoteTo: row.dest === 'none' ? null : 'issue:#3', condition },
-    added: 1,
-    writes: 1,
-    lifetime,
+    stored: { kind: row.kind, state: 'open', promoteTo, condition },
+    effects: [...lifetime, ...incarnation, item, ...run.effects],
+    rewrites: run.rewrites,
   };
 }
 
@@ -410,7 +458,9 @@ export interface UpdateRow extends TableRow {
 export interface UpdateOutcome {
   answer: Answer;
   stored: { promoteTo: string | null; condition: StoredCondition; text: string; quote: string | null; versionDelta: number; unchanged: boolean };
-  writes: number;
+  /** K1 (S19): the rows the row changes, with their values; a refusal names none but a hand-off's records. */
+  effects: Effect[];
+  rewrites: number;
 }
 
 export const ORIGINAL_TEXT = '元の本文';
@@ -432,7 +482,14 @@ export function updateOracle(input: TableRow): UpdateOutcome {
   const reads = (touch: Touch): boolean =>
     row.entrance === 'screen' ? touch === 'text' || touch.startsWith('closeWhen:') : true;
   const unchanged = { promoteTo: shape.promoteTo, condition: shape.condition, text: ORIGINAL_TEXT, quote: null, versionDelta: 0, unchanged: true };
-  const fail = (refused: Refusal): UpdateOutcome => ({ answer: answerOf(row.entrance, refused), stored: unchanged, writes: 0 });
+  const body = touchBody(row.touch);
+  const proposal = { op: 'update' as const, itemId: bound('item'), kind: 'decision', baseVersion: 1, payload: body };
+  const handoff = (outcome: Parameters<typeof handoffEffects>[0]['outcome']) =>
+    row.entrance === 'handoff' ? handoffEffects({ worktreeId: WT, instanceId: 'claude', at: T1, proposal, outcome }) : { effects: [], rewrites: 0 };
+  const fail = (refused: Refusal): UpdateOutcome => {
+    const run = handoff({ state: refused.exit === 55 || refused.exit === 51 ? 'conflict' : 'failed', reason: refused.code });
+    return { answer: answerOf(row.entrance, refused), stored: unchanged, effects: run.effects, rewrites: run.rewrites };
+  };
 
   // The fields, before the store.
   if (row.touch === 'expiresAt+closeWhen') return fail(EXPIRES_REQUEST);
@@ -445,6 +502,7 @@ export function updateOracle(input: TableRow): UpdateOutcome {
   let text = ORIGINAL_TEXT;
   let quote: string | null = null;
   const expiry = touch ? touchExpiryMs(touch) : null;
+  const written: Record<string, Cell> = {};
   if (touch === 'text') text = NEW_TEXT;
   if (touch === 'quote') quote = QUOTE;
   if (touch === 'promoteTo:issue:#7') promoteTo = 'issue:#7';
@@ -464,10 +522,24 @@ export function updateOracle(input: TableRow): UpdateOutcome {
       if (expiry !== null && (expiry < T1 + 5 * MINUTE || expiry > T0 + 7 * DAY)) return fail(OUT_OF_RANGE);
     }
   }
+  if (text !== ORIGINAL_TEXT) written.text = text;
+  if (quote !== null) {
+    written.quote = quote;
+    written.quote_at = Date.parse(QUOTE_AT);
+  }
+  if (promoteTo !== shape.promoteTo) written.promote_to = promoteTo;
+  if (condition !== shape.condition) {
+    const value = conditionJson(condition, 9);
+    written.close_when = value === null ? null : json(value);
+  }
+  // A person writes the screen's update and an approved proposal's (D6); the CLI and the API the agent.
+  const by = row.entrance === 'screen' || row.entrance === 'handoff' ? 'human' : 'agent';
+  const run = handoff({ state: 'applied', itemId: bound('item'), version: 2 });
   return {
     answer: answerOf(row.entrance, null),
     stored: { promoteTo, condition, text, quote, versionDelta: 1, unchanged: false },
-    writes: 1,
+    effects: [itemChanged({ values: written, version: 2, by, instanceId: 'claude', at: T1 }), ...run.effects],
+    rewrites: run.rewrites,
   };
 }
 
@@ -756,19 +828,19 @@ export interface ReplayOutcome {
   sameId: boolean;
   /** The stored item's row, every column, as before the retry. */
   rowUnchanged: boolean;
-  /** K1: a refusal's writes beyond its contract; an accepted answer's writes of the item's rows. */
-  writes: number;
+  /** K1 (S19): the rows the retry changes — none, whether it answers the first item or refuses. */
+  effects: Effect[];
 }
 
 export function replayOracle(input: TableRow): ReplayOutcome {
   switch (input.case as ReplayCase) {
     case 'grant-replay':
     case 'legacy-replay':
-      return { status: 200, code: null, field: null, replayed: true, sameId: true, rowUnchanged: true, writes: 0 };
+      return { status: 200, code: null, field: null, replayed: true, sameId: true, rowUnchanged: true, effects: [] };
     case 'conflict':
-      return { status: 409, code: 'duplicate_key', field: null, replayed: null, sameId: false, rowUnchanged: true, writes: 0 };
+      return { status: 409, code: 'duplicate_key', field: null, replayed: null, sameId: false, rowUnchanged: true, effects: [] };
     case 'new-refused':
-      return { status: 400, code: 'destination_required', field: 'promoteTo', replayed: null, sameId: false, rowUnchanged: true, writes: 0 };
+      return { status: 400, code: 'destination_required', field: 'promoteTo', replayed: null, sameId: false, rowUnchanged: true, effects: [] };
   }
 }
 
@@ -818,17 +890,51 @@ export interface PairOutcome {
   field: string | null;
   /** The item was stored (add) or changed (update). */
   written: boolean;
-  writes: number;
+  /**
+   * K1 (S19): an add reaches `lookupActor` in a world with no lifetime yet (its record, refused or
+   * not), and a taken one stores the grant; an update (the grant made by the fixture) changes it.
+   */
+  effects: Effect[];
 }
 
 export function pairOracle(input: TableRow): PairOutcome {
-  switch (input.case as PairCase) {
+  const name = input.case as PairCase;
+  const add = name.startsWith('add:');
+  const lifetime = add ? [worktreeLifetimeAdded(WT, T0)] : [];
+  switch (name) {
     case 'add:expiresAt':
     case 'add:expiresAt+closeWhen-null':
+      return {
+        status: 201,
+        code: null,
+        field: null,
+        written: true,
+        effects: [
+          ...lifetime,
+          itemAdded({
+            worktreeId: WT,
+            kind: 'decision',
+            text: ORIGINAL_TEXT,
+            closeWhen: conditionJson(at(T0 + HOUR, true)),
+            promoteTo: null,
+            by: 'agent',
+            instanceId: 'claude',
+            cliToolId: 'claude',
+            key: null,
+            at: T0,
+          }),
+        ],
+      };
     case 'update:expiresAt':
-      return { status: 201, code: null, field: null, written: true, writes: 1 };
+      return {
+        status: 201,
+        code: null,
+        field: null,
+        written: true,
+        effects: [itemChanged({ values: { close_when: json(conditionJson(at(T1 + HOUR, true))) }, version: 2, by: 'agent', instanceId: 'claude', at: T1 })],
+      };
     default:
-      return { status: 400, code: 'invalid_request', field: 'expiresAt', written: false, writes: 0 };
+      return { status: 400, code: 'invalid_request', field: 'expiresAt', written: false, effects: lifetime };
   }
 }
 
@@ -867,12 +973,12 @@ export const BRIEF_CASES: readonly BriefCase[] = ['grant-expired', 'grant-fresh'
 export interface BriefOutcome {
   expired: boolean;
   state: string;
-  /** Every row change on the whole database (K1's measure): 0. */
-  writes: number;
+  /** K1 (S19): the rows the read changes on the whole database — none. */
+  effects: Effect[];
 }
 
 export function briefOracle(input: TableRow): BriefOutcome {
-  return { expired: input.case === 'grant-expired', state: 'open', writes: 0 };
+  return { expired: input.case === 'grant-expired', state: 'open', effects: [] };
 }
 
 /**
@@ -938,14 +1044,24 @@ export interface NextOutcome {
   code: string | null;
   field: string | null;
   unchanged: boolean;
-  writes: number;
+  /** K1 (S19): the text taken changes the next (made at T0, updated an hour after); the refusal nothing. */
+  effects: Effect[];
 }
 
 export function nextOracle(input: TableRow): NextOutcome {
   return input.touch === 'text'
-    ? { status: 201, code: null, field: null, unchanged: false, writes: 1 }
-    : { status: 400, code: 'invalid_request', field: 'expiresAt', unchanged: true, writes: 0 };
+    ? {
+        status: 201,
+        code: null,
+        field: null,
+        unchanged: false,
+        effects: [itemChanged({ values: { text: NEXT_NEW_TEXT }, version: 2, by: 'agent', instanceId: 'claude', at: T0 + HOUR })],
+      }
+    : { status: 400, code: 'invalid_request', field: 'expiresAt', unchanged: true, effects: [] };
 }
+
+/** The text a next's update gives (shared with the test). */
+export const NEXT_NEW_TEXT = 'a new text';
 
 /**
  * A real update between the evaluation's read and its close (codex P2-9): an expired grant read at
@@ -1028,13 +1144,27 @@ export interface EntryOutcome {
   status: number;
   code: string | null;
   reason: string | null;
-  writes: number;
+  /**
+   * K1 (S19): the update taken writes the new expiry; the refused one nothing — the one change is the
+   * row's own input, the mark taken away at the store's entry (version kept).
+   */
+  effects: Effect[];
 }
 
 export function entryOracle(input: TableRow): EntryOutcome {
   return input.case === 'untouched'
-    ? { status: 201, code: null, reason: null, writes: 1 }
-    : { status: 400, code: 'invalid_close_when', reason: 'expiry_not_allowed', writes: 0 };
+    ? {
+        status: 201,
+        code: null,
+        reason: null,
+        effects: [itemChanged({ values: { close_when: json(conditionJson(at(T1 + HOUR, true))) }, version: 2, by: 'agent', instanceId: 'claude', at: T1 })],
+      }
+    : {
+        status: 400,
+        code: 'invalid_close_when',
+        reason: 'expiry_not_allowed',
+        effects: [{ table: 'mem_items', op: 'changed', key: { id: bound('item') }, values: { close_when: json(conditionJson(at(GRANT_EXPIRY, false))) } }],
+      };
 }
 
 /**
@@ -1073,11 +1203,30 @@ export interface OtherWorktreeOutcome {
   code: string | null;
   /** The other worktree has its lifetime after the call. */
   otherLifetime: boolean;
-  writes: number;
+  /**
+   * K1 (S19): the binding records WT2's lifetime (an existing write of the entrance, as Q1), refused or
+   * not; the update taken stores the condition naming it (`wt2Inc`: its incarnation as its row holds it).
+   */
+  effects: Effect[];
 }
 
 export function otherWorktreeOracle(input: TableRow): OtherWorktreeOutcome {
+  const lifetime = worktreeLifetimeAdded(WT2, T1);
   return input.case === 'fresh-version'
-    ? { status: 201, code: null, otherLifetime: true, writes: 1 }
-    : { status: 409, code: 'version_conflict', otherLifetime: true, writes: 0 };
+    ? {
+        status: 201,
+        code: null,
+        otherLifetime: true,
+        effects: [
+          lifetime,
+          itemChanged({
+            values: { close_when: json({ schema: 1, type: 'worktree', worktreeId: WT2, worktreeIncarnation: bound('wt2Inc') }) },
+            version: 2,
+            by: 'agent',
+            instanceId: 'claude',
+            at: T1,
+          }),
+        ],
+      }
+    : { status: 409, code: 'version_conflict', otherLifetime: true, effects: [lifetime] };
 }
