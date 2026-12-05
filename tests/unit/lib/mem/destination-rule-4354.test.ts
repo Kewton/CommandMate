@@ -20,13 +20,15 @@
  *      reading of the time, the brief, I6 on list / close / purge, `memTransition`, a next's expiry,
  *      the evaluation's race and transaction, whose prompt `decision_grant_expired` is).
  *
- * Each row reads the stored rows again (every column of the item's rows, before and after). The rows of
- * the entrances (1, 2, 8's key retry, pair, brief, next, 9's entry and other worktree) hold the whole
- * database after them (K1, S19, `db-diff-4354.ts`): one window per row (`runRow`: every step of the
- * entrance inside it, the wrappers throw outside it), and `expectDbAfter` — the image before plus the
- * oracle's effects (table, key, the value of every column that moves), the schema, `user_version`, and
- * the connection's counter of changed rows equal to the effects plus the declared rewrites. A refusal
- * and an acceptance go through the same comparison.
+ * Each row reads the stored rows again (every column of the item's rows, before and after). Every table
+ * that opens a database holds the whole database after its rows (K1, S19・S19-1, `db-diff-4354.ts`) but
+ * the exclusion list's (Rule・Transition: no database; Suggest・Grant: `judgeSuggestions` is pure): it is a
+ * `defineHeldTable` (`held-table-4354.ts`: one window per row, compared, nothing written after it), every
+ * stage of its entrance — a read too (`countOpenItems`, `presentMemItem`, `readMemSource`) — runs in the
+ * window (`runRow`; the entrances of `entrances-4354.ts` throw outside it, its fixtures inside it), and
+ * `expectDbAfter` holds the image before plus the oracle's effects (table, key, the value of every column
+ * that moves), the schema, `user_version`, and the connection's counter of changed rows equal to the
+ * effects plus the declared rewrites. A refusal and an acceptance go through the same comparison.
  *
  * Every database is in memory; every worktree lives in a `mkdtemp` sandbox under `os.tmpdir()`,
  * removed after each test. git is replaced at its two modules, the clock at `Date.now`. Nothing
@@ -42,7 +44,31 @@ import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
-import { expectDbAfter, inWindow, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
+import { expectDbAfter, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
+import { defineHeldTable } from './held-table-4354';
+import {
+  closeMemItemByConditionIn,
+  countOpenItemsIn,
+  forExcludedTable,
+  fx,
+  handoffCreateIn,
+  handoffDecideIn,
+  handoffDoneIn,
+  handoffProposeIn,
+  handoffReadIn,
+  memAddItemIn,
+  memCheckIn,
+  memCloseItemIn,
+  memCommandIn,
+  memListIn,
+  memPurgeIn,
+  memUpdateItemIn,
+  memWriteFromScreenIn as screenWriteIn,
+  patchItemIn,
+  postItemIn,
+  presentMemItemIn,
+  readMemSourceIn,
+} from './entrances-4354';
 import { insertLegacyDecision } from './legacy-row-4354';
 import {
   WT,
@@ -50,6 +76,11 @@ import {
   SCREEN_KEY,
   NEXT_NEW_TEXT,
   CONDS,
+  EPOCH_TEXT,
+  EVAL_RACE_TEXT,
+  ROSTER_LEFT_AGENTS,
+  epochSchemaText,
+  type EpochValue,
   ENTRY_CASES,
   ROSTER_CASES,
   OTHER_WORKTREE_CASES,
@@ -195,22 +226,16 @@ vi.mock('@/lib/logger', () => ({
 import { createRepository } from '@/lib/db/db-repository';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import { getOrCreateWorktreeIncarnation } from '@/lib/mem/incarnation';
-import { closeMemItemByCondition, countOpenItems, getMemRecord, getMemSettings, memRequestFingerprint, saveMemSettings, type MemScope } from '@/lib/db/mem-db';
+import { getMemRecord, getMemSettings, memRequestFingerprint, saveMemSettings, type MemScope } from '@/lib/db/mem-db';
 import { openBoundary, readInstanceLifetime } from '@/lib/db/session-brief-db';
-import { memAddItem, memCheck, memCloseItem, memList, memPurge, memUpdateItem, memWriteFromScreen, type MemServiceDeps } from '@/lib/mem/service';
+import type { MemServiceDeps } from '@/lib/mem/service';
 import { memTransition } from '@/lib/mem/transitions';
-import { readMemSource, type BriefSourceContext } from '@/lib/brief/sources';
+import type { BriefSourceContext } from '@/lib/brief/sources';
 import type { MemTargetResolved } from '@/lib/mem/target';
-import { presentMemItem, type MemRecord } from '@/lib/mem/present';
+import type { MemRecord } from '@/lib/mem/present';
 import { checkDecisionDestinationRule } from '@/lib/mem/validate';
 import { judgeSuggestions } from '@/lib/mem-suggest/rules';
-import { POST as postItem } from '@/app/api/worktrees/[id]/mem/items/route';
-import { PATCH as patchItem } from '@/app/api/worktrees/[id]/mem/items/[itemId]/route';
 import { SCREEN_CLIENT_HEADER } from '@/lib/security/screen-request';
-import { createMemCommand } from '@/cli/commands/mem';
-import { handoffCreate, handoffRead } from '@/lib/handoff/request';
-import { handoffDone, handoffPropose } from '@/lib/handoff/proposals';
-import { handoffDecide } from '@/lib/handoff/decide';
 import type { HandoffCreateResponse, HandoffDecideResponse, HandoffReadResponse } from '@/lib/handoff/types';
 import type { MemCheckResponse, MemCloseWhen, MemListResponse, MemWriteResponse } from '@/types/mem';
 
@@ -282,18 +307,15 @@ function expectDb(world: Database.Database, run: RowRun<unknown>, expected: { ef
   expectDbAfter(run.before, run.after, resolveEffects(expected.effects, bindings), { rewrites: expected.rewrites ?? 0 });
 }
 
-/** The screen's write, as an entrance of the row: inside its window. */
-const memWriteFromScreenIn = (world: Database.Database, input: Parameters<typeof memWriteFromScreen>[3]) => {
-  inWindow('memWriteFromScreen');
-  return memWriteFromScreen(world, SCREEN, WT, input);
-};
+/** The screen's write, as an entrance of the row: inside its window (`entrances-4354.ts`). */
+const memWriteFromScreenIn = (world: Database.Database, input: Parameters<typeof screenWriteIn>[3]) => screenWriteIn(world, SCREEN, WT, input);
 
-/** The entrance wrappers of the hand-off: every step inside the row's window. */
-const hCreate: typeof handoffCreate = (...args) => (inWindow('handoffCreate'), handoffCreate(...args));
-const hPropose: typeof handoffPropose = (...args) => (inWindow('handoffPropose'), handoffPropose(...args));
-const hDone: typeof handoffDone = (...args) => (inWindow('handoffDone'), handoffDone(...args));
-const hRead: typeof handoffRead = (...args) => (inWindow('handoffRead'), handoffRead(...args));
-const hDecide: typeof handoffDecide = (...args) => (inWindow('handoffDecide'), handoffDecide(...args));
+/** The entrances of the hand-off: every step inside the row's window. */
+const hCreate = handoffCreateIn;
+const hPropose = handoffProposeIn;
+const hDone = handoffDoneIn;
+const hRead = handoffReadIn;
+const hDecide = handoffDecideIn;
 
 
 async function freshWorld(options: { popup?: boolean; mode?: 'on' | 'off' | 'derived' } = {}): Promise<Database.Database> {
@@ -356,7 +378,7 @@ function conditionOf(json: string | null): StoredCondition {
  * set without its version.
  */
 async function storedDecision(world: Database.Database, shape: { promoteTo: string | null; condition: StoredCondition }, state: string = 'open'): Promise<string> {
-  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'decision', text: ORIGINAL_TEXT, promoteTo: 'issue:#3' });
+  const made = await fx.add(world, WT, { instanceId: 'claude', kind: 'decision', text: ORIGINAL_TEXT, promoteTo: 'issue:#3' });
   if (made.status !== 201) throw new Error(`fixture add: ${JSON.stringify(made.body)}`);
   const id = (made.body as MemWriteResponse).item.id;
   world
@@ -394,8 +416,7 @@ function nextRequest(url: string, init: RequestInit): NextRequest {
 }
 
 async function callPost(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
-  inWindow('callPost');
-  const response = await postItem(
+  const response = await postItemIn(
     nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', host: 'localhost:3000' },
@@ -407,8 +428,7 @@ async function callPost(body: Record<string, unknown>): Promise<{ status: number
 }
 
 async function callPatch(itemId: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
-  inWindow('callPatch');
-  const response = await patchItem(
+  const response = await patchItemIn(
     nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items/${itemId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', host: 'localhost:3000' },
@@ -421,7 +441,7 @@ async function callPatch(itemId: string, body: Record<string, unknown>): Promise
 
 /** `commandmate mem …` with its body handed to the real POST / PATCH route; the answer and the item it names. */
 async function callCli(argv: string[]): Promise<{ answer: Answer; itemId?: string }> {
-  inWindow('callCli');
+  const command = memCommandIn();
   for (const name of SESSION_ENV) delete process.env[name];
   process.env.CM_PORT = PORT;
   const items = /\/api\/worktrees\/([^/]+)\/mem\/items$/;
@@ -449,7 +469,7 @@ async function callCli(argv: string[]): Promise<{ answer: Answer; itemId?: strin
     vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void stdout.push(args.join(' '))),
   ];
   try {
-    await createMemCommand().parseAsync(['node', 'mem', ...argv, '--worktree', WT, '--instance', 'claude', '--json']);
+    await command.parseAsync(['node', 'mem', ...argv, '--worktree', WT, '--instance', 'claude', '--json']);
   } catch (error) {
     if ((error as Error).message !== 'process.exit') throw error;
   } finally {
@@ -580,7 +600,7 @@ async function runCreate(input: Record<string, unknown>, expected: CreateOutcome
   };
 }
 
-defineTableTest<CreateOutcome>({
+defineHeldTable<CreateOutcome>({
   name: '[#4354 PR1c] the creation: a decision needs a destination or a marked expiry in [now+5m, now+7d] (store, four entrances)',
   axes: {
     entrance: { values: CREATE_ENTRANCES, neutral: 'api', label: plainLabel },
@@ -660,7 +680,7 @@ async function runUpdate(input: Record<string, unknown>, expected: UpdateOutcome
   };
 }
 
-defineTableTest<UpdateOutcome>({
+defineHeldTable<UpdateOutcome>({
   name: '[#4354 PR1c] the update: judged on the values after it, only when it touches the destination, the condition or the expiry (store, four entrances)',
   axes: {
     entrance: { values: CREATE_ENTRANCES, neutral: 'api', label: plainLabel },
@@ -685,16 +705,20 @@ defineTableTest<UpdateOutcome>({
 // 3. The race (#14)
 // ---------------------------------------------------------------------------
 
-async function runRace(input: Record<string, unknown>): Promise<RaceOutcome> {
+async function runRace(input: Record<string, unknown>, expected: RaceOutcome): Promise<RaceOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const id = await storedDecision(world, prevShape('grant'));
   setClock(T1);
   const read = getMemRecord(world, id)!;
   const change = input.case as string;
+  let changed = false;
   const deps: MemServiceDeps = {
-    // The target's await: after the service read the row, before the store's transaction.
+    // The target's await: after the service read the row, before the store's transaction (the row's input,
+    // named by the oracle). Made once: the target observes the worktree more than once.
     observe: async () => {
+      if (changed) return { branch: BRANCH, detached: false, head: null, commonDir: '/c/.git', known: true };
+      changed = true;
       if (change === 'mark-removed') {
         world.prepare('UPDATE mem_items SET close_when = ? WHERE id = ?').run(closeWhenJson(at(GRANT_EXPIRY, false)), id);
       } else if (change === 'destination-added') {
@@ -704,18 +728,21 @@ async function runRace(input: Record<string, unknown>): Promise<RaceOutcome> {
     },
   };
   const body = change === 'destination-added' ? { closeWhen: 'issue:#9' } : { expiresAt: iso(T1 + 5 * 60 * 1000) };
-  const answered = await memUpdateItem(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...body }, deps);
-  const payload = answered.body as Record<string, unknown>;
-  const failed = answered.status >= 400;
+  const run = await runRow(world, () => memUpdateItemIn(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...body }, deps));
+  expectDb(world, run, expected, { item: id });
+  const payload = run.value.body as Record<string, unknown>;
+  const failed = run.value.status >= 400;
   return {
-    status: answered.status,
+    status: run.value.status,
     code: failed ? str(payload.code) : null,
     reason: failed ? str(payload.reason) : null,
     versionDelta: getMemRecord(world, id)!.version - read.version,
+    effects: expected.effects,
+    rewrites: expected.rewrites,
   };
 }
 
-defineTableTest<RaceOutcome>({
+defineHeldTable<RaceOutcome>({
   name: '[#4354 PR1c] the rule judges the row read inside the store’s transaction, not the one the service read before its await',
   axes: {
     case: {
@@ -726,7 +753,7 @@ defineTableTest<RaceOutcome>({
     },
   },
   oracle: raceOracle,
-  run: runRace,
+  run: (row) => runRace(row, raceOracle(row)),
 });
 
 // ---------------------------------------------------------------------------
@@ -753,7 +780,7 @@ function expireJson(row: ExpireRow): string {
   return JSON.stringify(value);
 }
 
-async function runExpire(input: Record<string, unknown>): Promise<ExpireOutcome> {
+async function runExpire(input: Record<string, unknown>, expected: ExpireOutcome): Promise<ExpireOutcome> {
   const row = input as ExpireRow;
   setClock(T0);
   const world = await freshWorld();
@@ -769,28 +796,27 @@ async function runExpire(input: Record<string, unknown>): Promise<ExpireOutcome>
   }
   setClock(row.timing === 'before' ? EXPIRE_AT - HOUR : EXPIRE_AT + HOUR);
   const read = getMemRecord(world, id)!;
-  let count: number | null = null;
-  let unreflected: boolean | null = null;
   const spec = { via: 'worktree' as const, worktreeId: WT };
-  switch (row.entrance) {
-    case 'check': {
-      const checked = await memCheck(world, spec, {}, expireDeps());
-      const results = checked.status === 200 ? (checked.body as MemCheckResponse).results : [];
-      unreflected = results.find((result) => result.itemId === id)?.condition.unreflected === true;
-      break;
+  // Every entrance in the row's window, the reads too (S19-1): a read is held to write nothing.
+  const run = await runRow(world, async (): Promise<{ count: number | null; unreflected: boolean | null }> => {
+    switch (row.entrance) {
+      case 'check': {
+        const checked = await memCheckIn(world, spec, {}, expireDeps());
+        const results = checked.status === 200 ? (checked.body as MemCheckResponse).results : [];
+        return { count: null, unreflected: results.find((result) => result.itemId === id)?.condition.unreflected === true };
+      }
+      case 'list': {
+        const listed = await memListIn(world, spec, {}, expireDeps());
+        return { count: null, unreflected: listed.status === 200 ? (listed.body as MemListResponse).conditions?.[id]?.unreflected === true : false };
+      }
+      case 'count':
+        return { count: countOpenItemsIn(world, scopeOfWorld(), 'decision'), unreflected: null };
+      case 'present':
+        presentMemItemIn(getMemRecord(world, id)!, { now: clock });
+        return { count: null, unreflected: null };
     }
-    case 'list': {
-      const listed = await memList(world, spec, {}, expireDeps());
-      unreflected = listed.status === 200 ? (listed.body as MemListResponse).conditions?.[id]?.unreflected === true : false;
-      break;
-    }
-    case 'count':
-      count = countOpenItems(world, scopeOfWorld(), 'decision');
-      break;
-    case 'present':
-      presentMemItem(getMemRecord(world, id)!, { now: clock });
-      break;
-  }
+  });
+  expectDb(world, run, expected, { item: id });
   const after = getMemRecord(world, id)!;
   const record = world.prepare('SELECT end_reason, outcome FROM mem_close_records WHERE item_id = ?').get(id) as { end_reason: string; outcome: string } | undefined;
   const notices = (world.prepare('SELECT COUNT(*) AS n FROM mem_notices WHERE item_id = ?').get(id) as { n: number }).n;
@@ -800,13 +826,14 @@ async function runExpire(input: Record<string, unknown>): Promise<ExpireOutcome>
     endReason: record?.end_reason ?? null,
     notices,
     versionDelta: after.version - read.version,
-    count,
+    count: run.value.count,
     recordOutcome: record?.outcome ?? null,
-    unreflected,
+    unreflected: run.value.unreflected,
+    effects: expected.effects,
   };
 }
 
-defineTableTest<ExpireOutcome>({
+defineHeldTable<ExpireOutcome>({
   name: '[#4354 PR1c] an expired grant is closed by the write’s evaluation only; a destination, an unmarked at, recorded, a mode not on or an unreadable condition never close it',
   axes: {
     entrance: {
@@ -829,10 +856,10 @@ defineTableTest<ExpireOutcome>({
     },
   ],
   oracle: expireOracle,
-  run: runExpire,
+  run: (row) => runExpire(row, expireOracle(row)),
 });
 
-async function runDirect(input: Record<string, unknown>): Promise<DirectOutcome> {
+async function runDirect(input: Record<string, unknown>, expected: DirectOutcome): Promise<DirectOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const name = input.case as string;
@@ -842,16 +869,17 @@ async function runDirect(input: Record<string, unknown>): Promise<DirectOutcome>
   const read = getMemRecord(world, id)!;
   const version = name === 'stale-version' ? read.version - 1 : read.version;
   setClock(EXPIRE_AT + HOUR);
-  const closed = world.transaction(() => closeMemItemByCondition(world, id, { version, closeWhen: read.closeWhen }, clock))();
+  const run = await runRow(world, () => world.transaction(() => closeMemItemByConditionIn(world, id, { version, closeWhen: read.closeWhen }, clock))());
+  expectDb(world, run, expected, { item: id });
   const after = getMemRecord(world, id)!;
-  return { closed: closed !== null, state: after.state, closeReason: after.closeReason };
+  return { closed: run.value !== null, state: after.state, closeReason: after.closeReason, effects: expected.effects };
 }
 
-defineTableTest<DirectOutcome>({
+defineHeldTable<DirectOutcome>({
   name: '[#4354 PR1c] closeMemItemByCondition (called straight): the destination, the mark and the state are checked apart from the version (A P2-6)',
   axes: { case: { values: DIRECT_CASES, neutral: 'grant', label: plainLabel } },
   oracle: directOracle,
-  run: runDirect,
+  run: (row) => runDirect(row, directOracle(row)),
 });
 
 // ---------------------------------------------------------------------------
@@ -900,7 +928,7 @@ async function runSuggest(input: Record<string, unknown>): Promise<SuggestOutcom
   return {
     noDestination: codes.includes('decision_no_destination'),
     grantExpired: codes.includes('decision_grant_expired'),
-    count: countOpenItems(world, scopeOfWorld(), 'decision'),
+    count: forExcludedTable.suggestCount(world, scopeOfWorld(), 'decision'),
   };
 }
 
@@ -978,7 +1006,7 @@ const errorOf = (value: { status: number; body: Record<string, unknown> }) => ({
 
 /** A `note` by claude: the template whose author's columns a decision before PR1c copies. */
 async function authorTemplate(world: Database.Database): Promise<string> {
-  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'note', text: 'template' });
+  const made = await fx.add(world, WT, { instanceId: 'claude', kind: 'note', text: 'template' });
   if (made.status !== 201) throw new Error(`template: ${JSON.stringify(made.body)}`);
   return (made.body as MemWriteResponse).item.id;
 }
@@ -1013,7 +1041,7 @@ async function runReplay(input: Record<string, unknown>, expected: ReplayOutcome
   } else {
     // The fixture through the service's add (the route's own body: the same fields), before the window.
     const { instanceId, ...fields } = grant;
-    const made = await memAddItem(world, WT, { instanceId, ...fields });
+    const made = await fx.add(world, WT, { instanceId, ...fields });
     if (made.status !== 201) throw new Error(`fixture grant: ${JSON.stringify(made.body)}`);
     first = (made.body as MemWriteResponse).item.id;
     again =
@@ -1041,7 +1069,7 @@ async function runReplay(input: Record<string, unknown>, expected: ReplayOutcome
   };
 }
 
-defineTableTest<ReplayOutcome>({
+defineHeldTable<ReplayOutcome>({
   name: '[#4354 PR1c] a key’s retry: the key decides first (replayed / duplicate_key), the rule judges a new row only (codex P1-1)',
   axes: {
     case: {
@@ -1061,20 +1089,21 @@ defineTableTest<ReplayOutcome>({
   run: (row) => runReplay(row, replayOracle(row)),
 });
 
-async function runDirectTiming(input: Record<string, unknown>): Promise<DirectTimingOutcome> {
+async function runDirectTiming(input: Record<string, unknown>, expected: DirectTimingOutcome): Promise<DirectTimingOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
   const read = getMemRecord(world, id)!;
   const before = snapshot(world, id);
   setClock(input.timing === 'after' ? EXPIRE_AT + HOUR : input.timing === 'exact' ? EXPIRE_AT : EXPIRE_AT - DAY_MS);
-  const closed = world.transaction(() => closeMemItemByCondition(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))();
-  return { closed: closed !== null, state: getMemRecord(world, id)!.state, unchanged: snapshot(world, id) === before };
+  const run = await runRow(world, () => world.transaction(() => closeMemItemByConditionIn(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))());
+  expectDb(world, run, expected, { item: id });
+  return { closed: run.value !== null, state: getMemRecord(world, id)!.state, unchanged: snapshot(world, id) === before, effects: expected.effects };
 }
 
 const DAY_MS = 24 * HOUR;
 
-defineTableTest<DirectTimingOutcome>({
+defineHeldTable<DirectTimingOutcome>({
   name: '[#4354 PR1c] closeMemItemByCondition (called straight) closes a grant only once its time has come (codex P1-2)',
   axes: {
     timing: {
@@ -1085,7 +1114,7 @@ defineTableTest<DirectTimingOutcome>({
     },
   },
   oracle: directTimingOracle,
-  run: runDirectTiming,
+  run: (row) => runDirectTiming(row, directTimingOracle(row)),
 });
 
 async function runPair(input: Record<string, unknown>, expected: PairOutcome): Promise<PairOutcome> {
@@ -1108,7 +1137,7 @@ async function runPair(input: Record<string, unknown>, expected: PairOutcome): P
   return { status: run.value.status, ...errorOf(run.value), written: snapshot(world, id) !== before, effects: expected.effects };
 }
 
-defineTableTest<PairOutcome>({
+defineHeldTable<PairOutcome>({
   name: '[#4354 PR1c] expiresAt with closeWhen is one pair, judged before the condition’s syntax; null is "not given" on add only (codex P2-1, claude P3-2・P3-3)',
   axes: {
     case: {
@@ -1125,37 +1154,29 @@ defineTableTest<PairOutcome>({
   run: (row) => runPair(row, pairOracle(row)),
 });
 
-async function runEpoch(input: Record<string, unknown>): Promise<EpochOutcome> {
+async function runEpoch(input: Record<string, unknown>, expected: EpochOutcome): Promise<EpochOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
   // The stored JSON as raw text: `-1e999` has no `JSON.stringify` form (it reads as -Infinity).
-  const epochMs = {
-    number: String(EXPIRE_AT),
-    false: 'false',
-    string: '"soon"',
-    'neg-inf': '-1e999',
-    'schema-true': String(EXPIRE_AT),
-    'int64-min': '-9223372036854775808',
-    'int64-max': '9223372036854775807',
-    'schema-1.0': String(EXPIRE_AT),
-  }[input.epoch as string];
-  const schema = input.epoch === 'schema-true' ? 'true' : input.epoch === 'schema-1.0' ? '1.0' : '1';
+  const epoch = input.epoch as EpochValue;
   world
     .prepare('UPDATE mem_items SET close_when = ? WHERE id = ?')
-    .run(`{"schema":${schema},"type":"at","expires":true,"epochMs":${epochMs},"offset":"+00:00"}`, id);
+    .run(`{"schema":${epochSchemaText(epoch)},"type":"at","expires":true,"epochMs":${EPOCH_TEXT[epoch]},"offset":"+00:00"}`, id);
   setClock(EXPIRE_AT + HOUR);
-  let count: number | null = null;
-  if (input.entrance === 'count') count = countOpenItems(world, scopeOfWorld(), 'decision');
-  else if (input.entrance === 'check') await memCheck(world, { via: 'worktree', worktreeId: WT }, {}, expireDeps());
-  else {
-    const read = getMemRecord(world, id)!;
-    world.transaction(() => closeMemItemByCondition(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))();
-  }
-  return { count, state: getMemRecord(world, id)!.state };
+  const read = getMemRecord(world, id)!;
+  // Every stage of the three ways in the row's window (S19-1): the count too.
+  const run = await runRow(world, async (): Promise<number | null> => {
+    if (input.entrance === 'count') return countOpenItemsIn(world, scopeOfWorld(), 'decision');
+    if (input.entrance === 'check') await memCheckIn(world, { via: 'worktree', worktreeId: WT }, {}, expireDeps());
+    else world.transaction(() => closeMemItemByConditionIn(world, id, { version: read.version, closeWhen: read.closeWhen }, clock))();
+    return null;
+  });
+  expectDb(world, run, expected, { item: id });
+  return { count: run.value, state: getMemRecord(world, id)!.state, effects: expected.effects };
 }
 
-defineTableTest<EpochOutcome>({
+defineHeldTable<EpochOutcome>({
   name: '[#4354 PR1c] the count reads the expiry as a number only, as the evaluation does (codex P2-2)',
   axes: {
     entrance: {
@@ -1175,7 +1196,7 @@ defineTableTest<EpochOutcome>({
     },
   },
   oracle: epochOracle,
-  run: runEpoch,
+  run: (row) => runEpoch(row, epochOracle(row)),
 });
 
 async function runBrief(input: Record<string, unknown>, expected: BriefOutcome): Promise<BriefOutcome> {
@@ -1196,20 +1217,20 @@ async function runBrief(input: Record<string, unknown>, expected: BriefOutcome):
     conditions: new Map(),
     recipient: null,
   } as unknown as BriefSourceContext;
-  const run = await runRow(world, () => readMemSource(ctx));
+  const run = await runRow(world, () => readMemSourceIn(ctx));
   expectDb(world, run, expected, { item: id });
   const entry = run.value.items.find((item) => item.entry.id === id)?.entry;
   return { expired: entry?.fields.expired === true, state: getMemRecord(world, id)!.state, effects: expected.effects };
 }
 
-defineTableTest<BriefOutcome>({
+defineHeldTable<BriefOutcome>({
   name: '[#4354 PR1c] the brief’s read shows an expired grant and writes nothing (codex P2-3)',
   axes: { case: { values: BRIEF_CASES, neutral: 'grant-expired', label: plainLabel } },
   oracle: briefOracle,
   run: (row) => runBrief(row, briefOracle(row)),
 });
 
-async function runLegacy(input: Record<string, unknown>): Promise<LegacyOutcome> {
+async function runLegacy(input: Record<string, unknown>, expected: LegacyOutcome): Promise<LegacyOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const template = await authorTemplate(world);
@@ -1221,25 +1242,28 @@ async function runLegacy(input: Record<string, unknown>): Promise<LegacyOutcome>
   const stored = getMemRecord(world, id)!;
   setClock(T1);
   const spec = { via: 'worktree' as const, worktreeId: WT };
-  let listed: boolean | null = null;
-  if (input.op === 'list') {
-    const answer = await memList(world, spec, {}, expireDeps());
-    const items = answer.status === 200 ? (answer.body as MemListResponse).items : [];
-    listed = items.some((item) => item.id === id && item.version === stored.version);
-  } else {
-    const closed = await memCloseItem(world, WT, id, { instanceId: 'claude' }, expireDeps());
+  // The list, or the close and the purge after it, in the row's one window (S19-1).
+  const run = await runRow(world, async (): Promise<boolean | null> => {
+    if (input.op === 'list') {
+      const answer = await memListIn(world, spec, {}, expireDeps());
+      const items = answer.status === 200 ? (answer.body as MemListResponse).items : [];
+      return items.some((item) => item.id === id && item.version === stored.version);
+    }
+    const closed = await memCloseItemIn(world, WT, id, { instanceId: 'claude' }, expireDeps());
     if (closed.status >= 300) throw new Error(`close: ${JSON.stringify(closed.body)}`);
     if (input.op === 'purge') {
       setClock(T1 + 25 * HOUR);
-      const purged = await memPurge(world, { ...spec, branch: BRANCH }, { closedOnly: true, kind: 'decision', confirm: true }, expireDeps());
+      const purged = await memPurgeIn(world, { ...spec, branch: BRANCH }, { closedOnly: true, kind: 'decision', confirm: true }, expireDeps());
       if (purged.status !== 200) throw new Error(`purge: ${JSON.stringify(purged.body)}`);
     }
-  }
+    return null;
+  });
+  expectDb(world, run, expected, { item: id });
   const after = getMemRecord(world, id);
-  return { listed, state: after?.state ?? null, closeReason: after?.closeReason ?? null, gone: after === null };
+  return { listed: run.value, state: after?.state ?? null, closeReason: after?.closeReason ?? null, gone: after === null, effects: expected.effects, rewrites: expected.rewrites };
 }
 
-defineTableTest<LegacyOutcome>({
+defineHeldTable<LegacyOutcome>({
   name: '[#4354 PR1c] I6: a decision stored before PR1c without a destination is listed, closed by its author and purged as before (codex P2-4 = claude P2-4)',
   axes: {
     shape: {
@@ -1251,7 +1275,7 @@ defineTableTest<LegacyOutcome>({
     op: { values: LEGACY_OPS, neutral: 'list', label: plainLabel },
   },
   oracle: legacyOracle,
-  run: runLegacy,
+  run: (row) => runLegacy(row, legacyOracle(row)),
 });
 
 function runTransition(input: Record<string, unknown>): TransitionOutcome {
@@ -1278,7 +1302,7 @@ defineTableTest<TransitionOutcome>({
 async function runNext(input: Record<string, unknown>, expected: NextOutcome): Promise<NextOutcome> {
   setClock(T0);
   const world = await freshWorld();
-  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' });
+  const made = await fx.add(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' });
   const id = (made.body as MemWriteResponse).item.id;
   setClock(T0 + HOUR);
   const read = getMemRecord(world, id)!;
@@ -1289,19 +1313,19 @@ async function runNext(input: Record<string, unknown>, expected: NextOutcome): P
   return { status: run.value.status, ...errorOf(run.value), unchanged: snapshot(world, id) === before, effects: expected.effects };
 }
 
-defineTableTest<NextOutcome>({
+defineHeldTable<NextOutcome>({
   name: '[#4354 PR1c] an expiresAt given to a next’s update is refused, nothing written; its text is taken (codex P2-8)',
   axes: { touch: { values: NEXT_TOUCHES, neutral: 'text', label: plainLabel } },
   oracle: nextOracle,
   run: (row) => runNext(row, nextOracle(row)),
 });
 
-async function runEvalRace(input: Record<string, unknown>): Promise<EvalRaceOutcome> {
+async function runEvalRace(input: Record<string, unknown>, expected: EvalRaceOutcome): Promise<EvalRaceOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const id = await storedDecision(world, { promoteTo: null, condition: at(EXPIRE_AT, true) });
   // Another item whose condition is asked of gh: the evaluation's await.
-  const other = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: 'waits on an issue', closeWhen: 'issue:#7' });
+  const other = await fx.add(world, WT, { instanceId: 'claude', kind: 'next', text: 'waits on an issue', closeWhen: 'issue:#7' });
   if (other.status !== 201) throw new Error(`fixture next: ${JSON.stringify(other.body)}`);
   setClock(EXPIRE_AT + HOUR);
   const read = getMemRecord(world, id)!;
@@ -1313,30 +1337,31 @@ async function runEvalRace(input: Record<string, unknown>): Promise<EvalRaceOutc
       exec: async () => {
         if (input.case !== 'untouched' && !extended) {
           extended = true;
-          // The grant's author extends it, or edits its text only, while the evaluation waits (v + 1).
-          const change = input.case === 'extended' ? { expiresAt: iso(EXTENDED_AT) } : { text: 'edited while the evaluation waited' };
-          const updated = await memUpdateItem(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...change }, expireDeps());
+          // The grant's author extends it, or edits its text only, while the evaluation waits (v + 1): inside the window.
+          const change = input.case === 'extended' ? { expiresAt: iso(EXTENDED_AT) } : { text: EVAL_RACE_TEXT };
+          const updated = await memUpdateItemIn(world, WT, id, { instanceId: 'claude', ifVersion: read.version, ...change }, expireDeps());
           if (updated.status !== 201) throw new Error(`update during the evaluation: ${JSON.stringify(updated.body)}`);
         }
         return { code: 1, stdout: '', stderr: 'offline', timedOut: false, aborted: false, missing: false, overflow: false };
       },
     },
   };
-  await memCheck(world, { via: 'worktree', worktreeId: WT }, {}, deps);
+  const run = await runRow(world, () => memCheckIn(world, { via: 'worktree', worktreeId: WT }, {}, deps));
+  expectDb(world, run, expected, { item: id });
   const after = getMemRecord(world, id)!;
   const records = (world.prepare('SELECT COUNT(*) AS n FROM mem_close_records WHERE item_id = ?').get(id) as { n: number }).n;
   const notices = (world.prepare('SELECT COUNT(*) AS n FROM mem_notices WHERE item_id = ?').get(id) as { n: number }).n;
-  return { state: after.state, versionDelta: after.version - read.version, epochMs: conditionOf(after.closeWhen).epochMs, records, notices };
+  return { state: after.state, versionDelta: after.version - read.version, epochMs: conditionOf(after.closeWhen).epochMs, records, notices, effects: expected.effects };
 }
 
-defineTableTest<EvalRaceOutcome>({
+defineHeldTable<EvalRaceOutcome>({
   name: '[#4354 PR1c] a real update between the evaluation’s read and its close keeps the grant open (codex P2-9)',
   axes: { case: { values: EVAL_RACE_CASES, neutral: 'untouched', label: plainLabel } },
   oracle: evalRaceOracle,
-  run: runEvalRace,
+  run: (row) => runEvalRace(row, evalRaceOracle(row)),
 });
 
-async function runTxn(input: Record<string, unknown>): Promise<TxnOutcome> {
+async function runTxn(input: Record<string, unknown>, expected: TxnOutcome): Promise<TxnOutcome> {
   setClock(T0);
   const world = await freshWorld();
   const id = await storedDecision(world, prevShape('grant'));
@@ -1361,18 +1386,19 @@ async function runTxn(input: Record<string, unknown>): Promise<TxnOutcome> {
     return statement;
   };
   const body = input.case === 'refused' ? { closeWhen: 'issue:#9' } : { expiresAt: iso(T1 + HOUR) };
-  // Through the route, in a window of its own (its subject is the order of the reads, not the rows after).
-  const answered = (await runRow(world, () => callPatch(id, { instanceId: 'claude', ifVersion: read.version, ...body }))).value;
+  // Through the route, in the row's window; its subject is the order of the reads, and the rows after are held too (S19-1).
+  const run = await runRow(world, () => callPatch(id, { instanceId: 'claude', ifVersion: read.version, ...body }));
+  expectDb(world, run, expected, { item: id });
   const firstWrite = events.findIndex((event) => event.write);
   const decided = firstWrite === -1 ? events : events.slice(0, firstWrite);
-  return { status: answered.status, lastReadInTransaction: decided.length > 0 && decided[decided.length - 1].inTransaction };
+  return { status: run.value.status, lastReadInTransaction: decided.length > 0 && decided[decided.length - 1].inTransaction, effects: expected.effects };
 }
 
-defineTableTest<TxnOutcome>({
+defineHeldTable<TxnOutcome>({
   name: '[#4354 PR1c] the store reads the row it judges inside its transaction (codex P2-9)',
   axes: { case: { values: TXN_CASES, neutral: 'refused', label: plainLabel } },
   oracle: txnOracle,
-  run: runTxn,
+  run: (row) => runTxn(row, txnOracle(row)),
 });
 
 async function runGrant(input: Record<string, unknown>): Promise<GrantOutcome> {
@@ -1440,20 +1466,20 @@ async function runEntry(input: Record<string, unknown>, expected: EntryOutcome):
   return { status: value.status, code: errorOf(value).code, reason: value.status >= 400 ? str(value.body.reason) : null, effects: expected.effects };
 }
 
-defineTableTest<EntryOutcome>({
+defineHeldTable<EntryOutcome>({
   name: '[#4354 PR1c] the rule judges the row its transaction reads: a mark taken away at the store’s entry is seen (codex r2 P2-5)',
   axes: { case: { values: ENTRY_CASES, neutral: 'untouched', label: plainLabel } },
   oracle: entryOracle,
   run: (row) => runEntry(row, entryOracle(row)),
 });
 
-async function runRoster(input: Record<string, unknown>): Promise<RosterOutcome> {
+async function runRoster(input: Record<string, unknown>, expected: RosterOutcome): Promise<RosterOutcome> {
   setClock(T0);
   const world = await freshWorld();
   // WT2 has no roster: its primary is derived from its selected agents.
   world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(JSON.stringify(['claude', 'codex']), WT2);
   const body = { instanceId: 'claude', kind: 'note', text: ORIGINAL_TEXT, key: 'k-4354-roster' };
-  const first = await memAddItem(world, WT2, body, expireDeps());
+  const first = await fx.add(world, WT2, body, expireDeps());
   if (first.status !== 201) throw new Error(`fixture add: ${JSON.stringify(first.body)}`);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => (release = resolve));
@@ -1469,12 +1495,16 @@ async function runRoster(input: Record<string, unknown>): Promise<RosterOutcome>
     },
   };
   const before = itemIds(world).length;
-  const pending = memAddItem(world, WT2, body, deps);
-  await Promise.resolve();
-  // While the retry waits, the worktree's agents change: claude is no longer its derived primary.
-  if (input.case === 'left-roster') world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(JSON.stringify(['codex', 'gemini']), WT2);
-  release();
-  const answer = await pending;
+  // The retry and the change of the agents while it waits (the row's input, named by the oracle), in one window.
+  const run = await runRow(world, async () => {
+    const pending = memAddItemIn(world, WT2, body, deps);
+    await Promise.resolve();
+    if (input.case === 'left-roster') world.prepare('UPDATE worktrees SET selected_agents = ? WHERE id = ?').run(ROSTER_LEFT_AGENTS, WT2);
+    release();
+    return pending;
+  });
+  expectDb(world, run, expected, { item: (first.body as MemWriteResponse).item.id });
+  const answer = run.value;
   const answerBody = answer.body as Record<string, unknown>;
   return {
     status: answer.status,
@@ -1482,20 +1512,21 @@ async function runRoster(input: Record<string, unknown>): Promise<RosterOutcome>
     reason: answer.status >= 400 ? str(answerBody.reason) : null,
     replayed: answer.status < 300 ? answerBody.replayed === true : null,
     added: itemIds(world).length - before,
+    effects: expected.effects,
   };
 }
 
-defineTableTest<RosterOutcome>({
+defineHeldTable<RosterOutcome>({
   name: '[#4354 PR1c] a key’s retry by a derived primary that left the roster while it waited is refused before the key (claude r2 P3-6)',
   axes: { case: { values: ROSTER_CASES, neutral: 'kept', label: plainLabel } },
   oracle: rosterOracle,
-  run: runRoster,
+  run: (row) => runRoster(row, rosterOracle(row)),
 });
 
 async function runOtherWorktree(input: Record<string, unknown>, expected: OtherWorktreeOutcome): Promise<OtherWorktreeOutcome> {
   setClock(T0);
   const world = await freshWorld();
-  const made = await memAddItem(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' }, expireDeps());
+  const made = await fx.add(world, WT, { instanceId: 'claude', kind: 'next', text: ORIGINAL_TEXT, closeWhen: 'manual' }, expireDeps());
   if (made.status !== 201) throw new Error(`fixture next: ${JSON.stringify(made.body)}`);
   const id = (made.body as MemWriteResponse).item.id;
   setClock(T1);
@@ -1507,7 +1538,7 @@ async function runOtherWorktree(input: Record<string, unknown>, expected: OtherW
   return { status: run.value.status, code: errorOf(run.value).code, otherLifetime, effects: expected.effects };
 }
 
-defineTableTest<OtherWorktreeOutcome>({
+defineHeldTable<OtherWorktreeOutcome>({
   name: '[#4354 PR1c] a worktree condition records the other worktree’s lifetime, named as the entrance’s write (claude r2 P3-1)',
   axes: { case: { values: OTHER_WORKTREE_CASES, neutral: 'fresh-version', label: plainLabel } },
   oracle: otherWorktreeOracle,

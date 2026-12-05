@@ -50,3 +50,85 @@ describe('[#4354 PR1c] mem・handoff write on the caller’s connection, synchro
     });
   });
 });
+
+/**
+ * S19-1 (r4 P2-1, the enabler's (4)): the three files K1 owns hold every row that opens a database
+ * through one held window, but the exclusion list's. By structure:
+ *   - H1: they import no entrance of mem or of a hand-off from the product — only `entrances-4354.ts`'s
+ *     wrapped ones (an entrance outside the window throws, a fixture inside it throws);
+ *   - H4: a raw `defineTableTest` or `it` is the exclusion list's only; every other table is
+ *     `defineHeldTable`, every other `it` `heldIt` (one window, compared, nothing after it: H3).
+ */
+const K1_FILES = {
+  'tests/unit/lib/mem/destination-rule-4354.test.ts': {
+    // Rule・Transition: no database. Suggest・Grant: `judgeSuggestions` is pure; the count's rows are Expire's and Epoch's.
+    tables: [
+      '[#4354 PR1c] checkDecisionDestinationRule: the rows of design §3.1 and §5',
+      '[#4354 PR1c] memTransition(kind, state, expire, facts): a decision, open, no destination, a marked expiry only (design §5, codex P2-8)',
+      '[#4354 PR1c] decision_no_destination holds without a destination or a marked expiry; decision_grant_expired and the count read the expired grant',
+      '[#4354 PR1c] decision_grant_expired: one’s own open grant past its expiry, in the full list only (codex P2-11, claude P2-2)',
+    ],
+    its: [] as string[],
+  },
+  'tests/unit/lib/mem/update-fields-4354.test.ts': { tables: [] as string[], its: [] as string[] },
+  'tests/unit/lib/mem-suggest/suggest-grant-4354.test.ts': {
+    tables: [] as string[],
+    // The pure two, and quiet's three (it evaluates and closes nothing).
+    its: [
+      'quiet’s codes are the seven it had; decision_grant_expired is not one of them',
+      'every quiet code at once, 999+ items: the line is within 280 bytes',
+      'quiet names none (it keeps its seven codes)',
+      'grants past their expiry on the request’s clock are not counted (no open_count)',
+      '(control) the same grants before their expiry are counted (open_count at the warning)',
+    ],
+  },
+} as const;
+
+/** The entrances, by the module they come from (`*` any value import of it). */
+const ENTRANCES: Record<string, readonly string[]> = {
+  '@/lib/mem/service': ['memAddItem', 'memWriteNow', 'memUpdateItem', 'memCloseItem', 'memCheck', 'memList', 'memPurge', 'memWriteFromScreen'],
+  '@/lib/brief/sources': ['readMemSource'],
+  '@/lib/db/mem-db': ['closeMemItemByCondition', 'countOpenItems'],
+  '@/lib/mem/present': ['presentMemItem'],
+  '@/lib/mem-suggest/service': ['memSuggest'],
+  '@/cli/commands/mem': ['createMemCommand'],
+  '@/lib/handoff/request': ['*'],
+  '@/lib/handoff/proposals': ['*'],
+  '@/lib/handoff/decide': ['*'],
+  '@/app/api/worktrees/[id]/mem/items/route': ['*'],
+  '@/app/api/worktrees/[id]/mem/items/[itemId]/route': ['*'],
+};
+
+function directEntrances(source: string): string[] {
+  const found: string[] = [];
+  for (const match of source.matchAll(/import\s+(type\s+)?\{([^}]*)\}\s+from\s+'([^']+)'/g)) {
+    if (match[1]) continue;
+    const names = ENTRANCES[match[3]];
+    if (!names) continue;
+    for (const raw of match[2].split(',').map((entry) => entry.trim()).filter(Boolean)) {
+      if (raw.startsWith('type ')) continue;
+      const name = raw.split(/\s+as\s+/)[0];
+      if (names.includes('*') || names.includes(name)) found.push(`${match[3]}:${name}`);
+    }
+  }
+  return found;
+}
+
+describe('[#4354 PR1c S19-1] the K1 files hold every row through one held window, but the exclusion list', () => {
+  for (const [file, allowed] of Object.entries(K1_FILES)) {
+    it(`${file}: no entrance imported from the product (H1)`, () => {
+      const source = readFileSync(file, 'utf8');
+      expect(directEntrances(source)).toEqual([]);
+      // The raw read the exclusion list may use, by its one table.
+      expect((source.match(/forExcludedTable\.\w+/g) ?? []).sort()).toEqual(file.endsWith('destination-rule-4354.test.ts') ? ['forExcludedTable.suggestCount'] : []);
+    });
+
+    it(`${file}: a raw table or it is the exclusion list’s only (H4)`, () => {
+      const source = readFileSync(file, 'utf8');
+      const tables = [...source.matchAll(/\bdefineTableTest(?:<[^>]*>)?\(\{\s*name:\s*'([^']*)'/g)].map((match) => match[1]);
+      const rawTables = (source.match(/\bdefineTableTest\b(?!')/g) ?? []).length - (source.match(/import \{ defineTableTest \}/g) ?? []).length;
+      const its = [...source.matchAll(/(?<![\w.])it\(\s*'([^']*)'/g)].map((match) => match[1]);
+      expect({ tables: tables.sort(), rawTables, its: its.sort() }).toEqual({ tables: [...allowed.tables].sort(), rawTables: allowed.tables.length, its: [...allowed.its].sort() });
+    });
+  }
+});

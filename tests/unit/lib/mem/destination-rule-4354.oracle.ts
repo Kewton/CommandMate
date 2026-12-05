@@ -31,7 +31,14 @@
  *     table, key, and the value of every column that moves (`effects-4354.ts`) — and the counter of
  *     changed rows moves by the effects plus the declared rewrites. A refusal names none but its
  *     contract's writes (the worktree's lifetime `lookupActor` records, PM's decision Q1; a
- *     hand-off's request and proposal); an acceptance names the item's row with its values;
+ *     hand-off's request and proposal); an acceptance names the item's row with its values. S19-1:
+ *     every table of the file that opens a database holds it so (the reads too, with no effect), but
+ *     the exclusion list's (Rule・Transition: no database; Suggest・Grant: `judgeSuggestions` is pure).
+ *     A close by condition names the item's row, its end record and its notice (`closedByCondition`);
+ *     a direct `closeMemItemByCondition` the item's row only. A row's own input written inside its
+ *     window (the race's change, the roster's change, an update while the evaluation waits) is named
+ *     as an effect, a row written twice by its last values and one rewrite. A statement that changes
+ *     no row is outside K1's promise here (only update-fields keeps develop's count of statements);
  *   - a stored row is never refused for what it already holds (I6・D7): reading it, listing it,
  *     closing it, purging it, or an update that does not touch the rule's fields;
  *   - an expired grant (a decision, `open`, no destination, a marked `at` whose time has come, the
@@ -53,7 +60,7 @@
 
 import type { TableRow } from '@tests/helpers/table-test';
 import { bound, json, type Cell, type Effect } from './db-diff-4354';
-import { handoffEffects, instanceLifetimeAdded, itemAdded, itemChanged, worktreeLifetimeAdded } from './effects-4354';
+import { closedByCondition, handoffEffects, instanceLifetimeAdded, itemAdded, itemChanged, itemClosedByCondition, worktreeLifetimeAdded } from './effects-4354';
 
 export const MINUTE = 60 * 1000;
 export const HOUR = 60 * MINUTE;
@@ -562,16 +569,37 @@ export interface RaceOutcome {
   code: string | null;
   reason: string | null;
   versionDelta: number;
+  /**
+   * K1 (S19-1): the row's own change made during the await (version kept) is its input, named here;
+   * the update taken writes its fields over it (the row written twice: one rewrite).
+   */
+  effects: Effect[];
+  rewrites: number;
 }
 
 export function raceOracle(input: TableRow): RaceOutcome {
+  const taken = (values: Record<string, Cell>) => itemChanged({ values, version: 2, by: 'agent', instanceId: 'claude', at: T1 });
   switch (input.case as RaceCase) {
     case 'untouched':
-      return { status: 201, code: null, reason: null, versionDelta: 1 };
+      return { status: 201, code: null, reason: null, versionDelta: 1, effects: [taken({ close_when: json(conditionJson(at(T1 + 5 * MINUTE, true))) })], rewrites: 0 };
     case 'mark-removed':
-      return { status: 400, code: 'invalid_close_when', reason: 'expiry_not_allowed', versionDelta: 0 };
+      return {
+        status: 400,
+        code: 'invalid_close_when',
+        reason: 'expiry_not_allowed',
+        versionDelta: 0,
+        effects: [{ table: 'mem_items', op: 'changed', key: { id: bound('item') }, values: { close_when: json(conditionJson(at(GRANT_EXPIRY, false))) } }],
+        rewrites: 0,
+      };
     case 'destination-added':
-      return { status: 201, code: null, reason: null, versionDelta: 1 };
+      return {
+        status: 201,
+        code: null,
+        reason: null,
+        versionDelta: 1,
+        effects: [taken({ promote_to: 'issue:#3', close_when: json(conditionJson(typed('issue'), 9)) })],
+        rewrites: 1,
+      };
   }
 }
 
@@ -623,6 +651,29 @@ export interface ExpireOutcome {
    * only (null for the reads). A destination keeps a met decision open as `unreflected`; a grant closes.
    */
   unreflected: boolean | null;
+  /** K1 (S19-1): a close names the item's row, its end record and its notice; anything else, none. */
+  effects: Effect[];
+}
+
+/** The evaluation's clock of the expiry tables: an hour after {@link EXPIRE_AT}. */
+export const EXPIRE_CLOCK = EXPIRE_AT + HOUR;
+
+/** A close by the write's evaluation of `mem check` / `mem list` (no instance given) at `at`. */
+export function evaluationClose(trigger: 'check' | 'list', condition: Record<string, unknown>, epochMs: number, at: number): Effect[] {
+  return closedByCondition({
+    evaluatedVersion: 1,
+    condition,
+    type: 'at',
+    // `mem-close-when-4222.md` §3.2: `{ source, observedAt, facts }`, the facts of §1's table (an `at`: its time).
+    observation: { source: 'at', observedAt: new Date(at).toISOString(), facts: { epochMs } },
+    endReason: 'time-passed',
+    outcome: 'unknown',
+    trigger,
+    triggeredBy: { worktreeId: WT, instanceId: null },
+    owner: { worktreeId: WT, instanceId: 'claude', cliToolId: 'claude' },
+    itemCreatedAt: T0,
+    at,
+  });
 }
 
 export function expireOracle(input: TableRow): ExpireOutcome {
@@ -641,6 +692,14 @@ export function expireOracle(input: TableRow): ExpireOutcome {
     count: row.entrance === 'count' ? (row.state === 'promoted' || expiredGrant ? 0 : 1) : null,
     recordOutcome: closes ? 'unknown' : null,
     unreflected: writes ? evaluable && !closes && (row.state === 'open' || row.state === 'recorded') : null,
+    effects: closes
+      ? evaluationClose(
+          row.entrance as 'check' | 'list',
+          { schema: 1, type: 'at', epochMs: EXPIRE_AT, offset: '+00:00', ...(row.mark === 'marked' ? { expires: true } : {}) },
+          EXPIRE_AT,
+          EXPIRE_CLOCK
+        )
+      : [],
   };
 }
 
@@ -662,11 +721,18 @@ export interface DirectOutcome {
   closed: boolean;
   state: string;
   closeReason: string | null;
+  /** K1 (S19-1): called straight, the close writes the item's row only (no record, no notice). */
+  effects: Effect[];
 }
 
 export function directOracle(input: TableRow): DirectOutcome {
   const closed = input.case === 'grant';
-  return { closed, state: closed ? 'closed' : input.case === 'recorded-grant' ? 'recorded' : 'open', closeReason: closed ? 'condition' : null };
+  return {
+    closed,
+    state: closed ? 'closed' : input.case === 'recorded-grant' ? 'recorded' : 'open',
+    closeReason: closed ? 'condition' : null,
+    effects: closed ? [itemClosedByCondition(2, EXPIRE_CLOCK)] : [],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -859,11 +925,14 @@ export interface DirectTimingOutcome {
   state: string;
   /** Every column of the row as before. */
   unchanged: boolean;
+  /** K1 (S19-1): the item's row closed at the store's clock, or nothing. */
+  effects: Effect[];
 }
 
 export function directTimingOracle(input: TableRow): DirectTimingOutcome {
   // `decideAt`'s reading: the time has come when now >= epochMs.
-  return input.timing === 'before' ? { closed: false, state: 'open', unchanged: true } : { closed: true, state: 'closed', unchanged: false };
+  if (input.timing === 'before') return { closed: false, state: 'open', unchanged: true, effects: [] };
+  return { closed: true, state: 'closed', unchanged: false, effects: [itemClosedByCondition(2, input.timing === 'exact' ? EXPIRE_AT : EXPIRE_CLOCK)] };
 }
 
 /**
@@ -962,13 +1031,35 @@ export const EPOCH_VALUES: readonly EpochValue[] = ['number', 'false', 'string',
 export interface EpochOutcome {
   count: number | null;
   state: string;
+  /** K1 (S19-1): the count writes nothing; the evaluation's close names its three rows, the direct close the item's. */
+  effects: Effect[];
 }
 
+/** The stored `epochMs` text of each value (raw JSON) and the number `JSON.parse` reads from it. */
+export const EPOCH_TEXT: Readonly<Record<EpochValue, string>> = {
+  number: String(EXPIRE_AT),
+  false: 'false',
+  string: '"soon"',
+  'neg-inf': '-1e999',
+  'schema-true': String(EXPIRE_AT),
+  'int64-min': '-9223372036854775808',
+  'int64-max': '9223372036854775807',
+  'schema-1.0': String(EXPIRE_AT),
+};
+export const epochSchemaText = (epoch: EpochValue): string => (epoch === 'schema-true' ? 'true' : epoch === 'schema-1.0' ? '1.0' : '1');
+
 export function epochOracle(input: TableRow): EpochOutcome {
+  const epoch = input.epoch as EpochValue;
   // A finite number at or before the clock under the schema number 1 is an expiry that has come.
-  const expired = input.epoch === 'number' || input.epoch === 'int64-min' || input.epoch === 'schema-1.0';
-  if (input.entrance === 'count') return { count: expired ? 0 : 1, state: 'open' };
-  return { count: null, state: expired ? 'closed' : 'open' };
+  const expired = epoch === 'number' || epoch === 'int64-min' || epoch === 'schema-1.0';
+  if (input.entrance === 'count') return { count: expired ? 0 : 1, state: 'open', effects: [] };
+  if (!expired) return { count: null, state: 'open', effects: [] };
+  const epochMs = JSON.parse(EPOCH_TEXT[epoch]) as number;
+  const effects =
+    input.entrance === 'check'
+      ? evaluationClose('check', { schema: 1, type: 'at', expires: true, epochMs, offset: '+00:00' }, epochMs, EXPIRE_CLOCK)
+      : [itemClosedByCondition(2, EXPIRE_CLOCK)];
+  return { count: null, state: 'closed', effects };
 }
 
 /**
@@ -1007,16 +1098,37 @@ export interface LegacyOutcome {
   state: string | null;
   closeReason: string | null;
   gone: boolean;
+  /**
+   * K1 (S19-1): the list writes nothing (a decision without a destination is never closed by its
+   * condition); the author's close writes the item's row (`withdrawn`, by the agent claude at T1); the
+   * purge, in the same window after the close, removes it (its close written first: one rewrite).
+   */
+  effects: Effect[];
+  rewrites: number;
 }
 
 export function legacyOracle(input: TableRow): LegacyOutcome {
   switch (input.op as LegacyOp) {
     case 'list':
-      return { listed: true, state: 'open', closeReason: null, gone: false };
+      return { listed: true, state: 'open', closeReason: null, gone: false, effects: [], rewrites: 0 };
     case 'close':
-      return { listed: null, state: 'closed', closeReason: 'withdrawn', gone: false };
+      return {
+        listed: null,
+        state: 'closed',
+        closeReason: 'withdrawn',
+        gone: false,
+        effects: [
+          {
+            table: 'mem_items',
+            op: 'changed',
+            key: { id: bound('item') },
+            values: { state: 'closed', closed_at: T1, close_reason: 'withdrawn', close_note: null, updated_at: T1, version: 2, updated_by: 'agent', updated_by_instance: 'claude' },
+          },
+        ],
+        rewrites: 0,
+      };
     case 'purge':
-      return { listed: null, state: null, closeReason: null, gone: true };
+      return { listed: null, state: null, closeReason: null, gone: true, effects: [{ table: 'mem_items', op: 'removed', key: { id: bound('item') } }], rewrites: 1 };
   }
 }
 
@@ -1094,12 +1206,27 @@ export interface EvalRaceOutcome {
   epochMs: number | null;
   records: number;
   notices: number;
+  /** K1 (S19-1): the author's update during the wait (the row's input, named), or the evaluation's close. */
+  effects: Effect[];
 }
 
+/** The text the author writes while the evaluation waits (`text-edited`). */
+export const EVAL_RACE_TEXT = 'edited while the evaluation waited';
+
 export function evalRaceOracle(input: TableRow): EvalRaceOutcome {
-  if (input.case === 'extended') return { state: 'open', versionDelta: 1, epochMs: EXTENDED_AT, records: 0, notices: 0 };
-  if (input.case === 'text-edited') return { state: 'open', versionDelta: 1, epochMs: EXPIRE_AT, records: 0, notices: 0 };
-  return { state: 'closed', versionDelta: 1, epochMs: EXPIRE_AT, records: 1, notices: 1 };
+  const updated = (values: Record<string, Cell>) => [itemChanged({ values, version: 2, by: 'agent', instanceId: 'claude', at: EXPIRE_CLOCK })];
+  if (input.case === 'extended') {
+    return { state: 'open', versionDelta: 1, epochMs: EXTENDED_AT, records: 0, notices: 0, effects: updated({ close_when: json(conditionJson(at(EXTENDED_AT, true))) }) };
+  }
+  if (input.case === 'text-edited') return { state: 'open', versionDelta: 1, epochMs: EXPIRE_AT, records: 0, notices: 0, effects: updated({ text: EVAL_RACE_TEXT }) };
+  return {
+    state: 'closed',
+    versionDelta: 1,
+    epochMs: EXPIRE_AT,
+    records: 1,
+    notices: 1,
+    effects: evaluationClose('check', conditionJson(at(EXPIRE_AT, true)) as Record<string, unknown>, EXPIRE_AT, EXPIRE_CLOCK),
+  };
 }
 
 /**
@@ -1112,10 +1239,17 @@ export const TXN_CASES: readonly TxnCase[] = ['refused', 'accepted'];
 export interface TxnOutcome {
   status: number;
   lastReadInTransaction: boolean;
+  /** K1 (S19-1): the refusal (a condition on a grant: destination_required) none; the expiry taken, the item's row. */
+  effects: Effect[];
 }
 
 export function txnOracle(input: TableRow): TxnOutcome {
-  return { status: input.case === 'refused' ? 400 : 201, lastReadInTransaction: true };
+  if (input.case === 'refused') return { status: 400, lastReadInTransaction: true, effects: [] };
+  return {
+    status: 201,
+    lastReadInTransaction: true,
+    effects: [itemChanged({ values: { close_when: json(conditionJson(at(T1 + HOUR, true))) }, version: 2, by: 'agent', instanceId: 'claude', at: T1 })],
+  };
 }
 
 /**
@@ -1190,12 +1324,27 @@ export interface RosterOutcome {
   reason: string | null;
   replayed: boolean | null;
   added: number;
+  /**
+   * K1 (S19-1): the retry writes nothing, answered or refused; the change of WT2's agents while it waits
+   * is the row's input, named (`worktrees.selected_agents`).
+   */
+  effects: Effect[];
 }
+
+/** WT2's agents after the change of `left-roster`: claude is no longer its derived primary. */
+export const ROSTER_LEFT_AGENTS = JSON.stringify(['codex', 'gemini']);
 
 export function rosterOracle(input: TableRow): RosterOutcome {
   return input.case === 'kept'
-    ? { status: 200, code: null, reason: null, replayed: true, added: 0 }
-    : { status: 404, code: 'instance_not_found', reason: 'incarnation_changed', replayed: null, added: 0 };
+    ? { status: 200, code: null, reason: null, replayed: true, added: 0, effects: [] }
+    : {
+        status: 404,
+        code: 'instance_not_found',
+        reason: 'incarnation_changed',
+        replayed: null,
+        added: 0,
+        effects: [{ table: 'worktrees', op: 'changed', key: { id: WT2 }, values: { selected_agents: ROSTER_LEFT_AGENTS } }],
+      };
 }
 
 /**

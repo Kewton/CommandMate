@@ -19,6 +19,9 @@
  * of the entrance inside it — the hand-off's request, proposal, done and approval), every column that
  * moves with its value, and the connection's counter of changed rows equal to the effects plus the
  * declared rewrites (a write rolled back or of the same value is red). The clock is fixed (`Date.now`).
+ * S19-1: the four tables are `defineHeldTable`s (`held-table-4354.ts`: one window, compared, nothing
+ * after it); the entrances come from `entrances-4354.ts` (they throw outside the window, the fixtures
+ * inside it); and develop's count of the item's write statements is kept beside K1 (`statementRuns`).
  *
  * Every database is in memory; every worktree lives in a `mkdtemp` sandbox under `os.tmpdir()`,
  * removed after each test. git is replaced at its two modules. Nothing reaches a server.
@@ -32,8 +35,20 @@ import path from 'path';
 import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
-import { defineTableTest } from '@tests/helpers/table-test';
-import { expectDbAfter, inWindow, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
+import { expectDbAfter, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
+import { defineHeldTable } from './held-table-4354';
+import {
+  fx,
+  handoffCreateIn,
+  handoffDecideIn,
+  handoffDoneIn,
+  handoffProposeIn,
+  handoffReadIn,
+  memCommandIn,
+  memWriteFromScreenIn,
+  patchItemIn,
+  presentMemItemIn,
+} from './entrances-4354';
 import {
   WT,
   CLOCK,
@@ -110,15 +125,8 @@ import { createRepository } from '@/lib/db/db-repository';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import { getMemRecord, getMemSettings, saveMemSettings } from '@/lib/db/mem-db';
 import { openBoundary, readInstanceLifetime } from '@/lib/db/session-brief-db';
-import { memAddItem, memCloseItem, memWriteFromScreen, memWriteNow } from '@/lib/mem/service';
-import { presentMemItem } from '@/lib/mem/present';
 import { MEM_SECRET_RULES_VERSION } from '@/lib/mem/secret-scan';
-import { PATCH as patchItem } from '@/app/api/worktrees/[id]/mem/items/[itemId]/route';
 import { SCREEN_CLIENT_HEADER } from '@/lib/security/screen-request';
-import { createMemCommand } from '@/cli/commands/mem';
-import { handoffCreate, handoffRead } from '@/lib/handoff/request';
-import { handoffDone, handoffPropose } from '@/lib/handoff/proposals';
-import { handoffDecide } from '@/lib/handoff/decide';
 import type { HandoffCreateResponse, HandoffDecideResponse, HandoffReadResponse } from '@/lib/handoff/types';
 import type { MemWriteResponse } from '@/types/mem';
 
@@ -255,7 +263,7 @@ function setState(world: Database.Database, id: string, state: State, bumpVersio
 /** The item of the row, in its state; its id. */
 async function makeItem(world: Database.Database, kind: Kind, state: State, dest: Dest): Promise<string> {
   if (kind === 'now') {
-    const made = await memWriteNow(world, WT, { instanceId: 'claude', text: ORIGINAL_TEXT });
+    const made = await fx.writeNow(world, WT, { instanceId: 'claude', text: ORIGINAL_TEXT });
     if (made.status !== 201) throw new Error(`fixture now: ${JSON.stringify(made.body)}`);
     return (made.body as MemWriteResponse).item.id;
   }
@@ -265,7 +273,7 @@ async function makeItem(world: Database.Database, kind: Kind, state: State, dest
   // #4354 PR1c STOP 1 ② (a person's answer, 12-05): the rows change=closeWhen × kind=decision × dest=none
   // × state=open (api・cli・screen) are refused as destination_required (the oracle's `refusalOfRule`).
   const legacyDecision = kind === 'decision' && dest === 'none';
-  const made = await memAddItem(world, WT, {
+  const made = await fx.add(world, WT, {
     instanceId: 'claude',
     kind,
     text: ORIGINAL_TEXT,
@@ -283,7 +291,7 @@ async function makeItem(world: Database.Database, kind: Kind, state: State, dest
     // As the existing tests make them (evaluate-4222.test.ts): the screen path of #4225 is not the subject.
     setState(world, id, state, true);
   } else if (state === 'closed') {
-    const closed = await memCloseItem(world, WT, id, { instanceId: 'claude' });
+    const closed = await fx.closeItem(world, WT, id, { instanceId: 'claude' });
     if (closed.status !== 201) throw new Error(`fixture close: ${JSON.stringify(closed.body)}`);
   }
   return id;
@@ -344,8 +352,7 @@ function nextRequest(url: string, init: RequestInit): NextRequest {
 }
 
 async function callRoute(itemId: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
-  inWindow('callRoute');
-  const response = await patchItem(
+  const response = await patchItemIn(
     nextRequest(`http://localhost:3000/api/worktrees/${WT}/mem/items/${itemId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', host: 'localhost:3000' },
@@ -358,7 +365,7 @@ async function callRoute(itemId: string, body: Record<string, unknown>): Promise
 
 /** `commandmate mem update` with its body handed to the real PATCH route. */
 async function callCli(itemId: string, ifVersion: number, instanceId: string, change: Change): Promise<{ exit: number | null; body: Record<string, unknown> }> {
-  inWindow('callCli');
+  const command = memCommandIn();
   for (const name of SESSION_ENV) delete process.env[name];
   process.env.CM_PORT = PORT;
   const route = /\/api\/worktrees\/([^/]+)\/mem\/items\/([^/?]+)$/;
@@ -381,7 +388,7 @@ async function callCli(itemId: string, ifVersion: number, instanceId: string, ch
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => void stdout.push(args.join(' ')));
   try {
-    await createMemCommand().parseAsync([
+    await command.parseAsync([
       'node',
       'mem',
       'update',
@@ -464,12 +471,12 @@ function expectDb(world: Database.Database, run: RowRun<unknown>, expected: { ef
 }
 
 /** The screen's write and the hand-off's steps, as entrances of a row: inside its window. */
-const screenWrite = (world: Database.Database, input: Parameters<typeof memWriteFromScreen>[3]) => (inWindow('memWriteFromScreen'), memWriteFromScreen(world, SCREEN, WT, input));
-const hCreate: typeof handoffCreate = (...args) => (inWindow('handoffCreate'), handoffCreate(...args));
-const hPropose: typeof handoffPropose = (...args) => (inWindow('handoffPropose'), handoffPropose(...args));
-const hDone: typeof handoffDone = (...args) => (inWindow('handoffDone'), handoffDone(...args));
-const hRead: typeof handoffRead = (...args) => (inWindow('handoffRead'), handoffRead(...args));
-const hDecide: typeof handoffDecide = (...args) => (inWindow('handoffDecide'), handoffDecide(...args));
+const screenWrite = (world: Database.Database, input: Parameters<typeof memWriteFromScreenIn>[3]) => memWriteFromScreenIn(world, SCREEN, WT, input);
+const hCreate = handoffCreateIn;
+const hPropose = handoffProposeIn;
+const hDone = handoffDoneIn;
+const hRead = handoffReadIn;
+const hDecide = handoffDecideIn;
 
 async function runMain(input: Record<string, unknown>, expected: UpdateOutcome): Promise<UpdateOutcome> {
   const row = input as UpdateRow;
@@ -506,7 +513,7 @@ async function runMain(input: Record<string, unknown>, expected: UpdateOutcome):
   return { answer, stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites, statementRuns };
 }
 
-defineTableTest<UpdateOutcome>({
+defineHeldTable<UpdateOutcome>({
   name: '[#4354 PR1b] mem update: promoteTo・quote・quoteAt over the CLI, the API and the screen (DB read again)',
   axes: {
     entrance: { values: ENTRANCES, neutral: 'api', label: plainLabel },
@@ -560,7 +567,7 @@ async function runOrder(input: Record<string, unknown>, expected: UpdateOutcome)
   };
 }
 
-defineTableTest<UpdateOutcome>({
+defineHeldTable<UpdateOutcome>({
   name: '[#4354 PR1b] mem update: the first refusal of a body wrong in more than one place (API)',
   axes: { case: { values: ORDER_CASE_NAMES, neutral: 'all-valid', label: plainLabel } },
   oracle: updateOrderOracle,
@@ -622,7 +629,7 @@ async function runHandoff(input: Record<string, unknown>, expected: HandoffOutco
   };
 }
 
-defineTableTest<HandoffOutcome>({
+defineHeldTable<HandoffOutcome>({
   name: '[#4354 PR1b] the hand-off’s update carries none of the new fields; the stored destination and quote stay',
   axes: {
     change: {
@@ -654,7 +661,11 @@ async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): P
   const read = getMemRecord(world, id)!;
   const oldQuote = read.quote;
   const body = input.change === 'quote+quoteAt' ? { quote: QUOTE, quoteAt: QUOTE_AT } : { promoteTo: 'issue:#7' };
-  const run = await runRow(world, () => counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body })));
+  // The update and the item as the listing presents it (a read entrance), in the row's window.
+  const run = await runRow(world, async () => {
+    const sent = await counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }));
+    return { ...sent, listed: presentMemItemIn(getMemRecord(world, id)!) };
+  });
   expectDb(world, run, expected, { item: id });
   const answered = run.value.value;
   const after = getMemRecord(world, id)!;
@@ -664,7 +675,7 @@ async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): P
     versionDelta: after.version - read.version,
     checkedCurrent: after.checkedRulesVersion === MEM_SECRET_RULES_VERSION,
     returnedWithheld: item?.withheld !== undefined,
-    listedWithheld: presentMemItem(after).withheld !== undefined,
+    listedWithheld: run.value.listed.withheld !== undefined,
     promoteTo: after.promoteTo,
     quote: after.quote === oldQuote ? 'old' : 'new',
     effects: expected.effects,
@@ -673,7 +684,7 @@ async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): P
   };
 }
 
-defineTableTest<HeldOutcome>({
+defineHeldTable<HeldOutcome>({
   name: '[#4354 PR1b] mem update keeps a withheld quote withheld; replacing it lets the checked version rise',
   axes: {
     stored: { values: ['clean', 'withheld'], neutral: 'clean', label: plainLabel },

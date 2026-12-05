@@ -201,3 +201,90 @@ export function handoffEffects(run: HandoffRun): { effects: Effect[]; rewrites: 
   };
   return { effects: [request, proposal], rewrites: 6 };
 }
+
+/**
+ * `closeMemItemByCondition` (`mem-db.ts`): the item `closed` by its condition at `at`, version + 1,
+ * written by the server (no instance). Called straight it leaves this row only.
+ */
+export const itemClosedByCondition = (version: number, at: number, id: Cell = bound('item')): Effect => ({
+  table: 'mem_items',
+  op: 'changed',
+  key: { id },
+  values: { state: 'closed', closed_at: at, close_reason: 'condition', updated_at: at, version, updated_by: 'server', updated_by_instance: null },
+});
+
+export interface ConditionClose {
+  /** The item's version the evaluation read (the version before the close). */
+  evaluatedVersion: number;
+  /** The stored condition, compared parsed (the record copies the item's text). */
+  condition: Record<string, unknown>;
+  type: string;
+  /** The observation the record keeps (`mem-close-when-4222.md` §3.2: `{ source, observedAt, facts }`). */
+  observation: unknown;
+  endReason: string;
+  outcome: 'success' | 'failure' | 'unknown';
+  trigger: 'list' | 'check' | 'brief' | 'preview';
+  triggeredBy: { worktreeId: string; instanceId: string | null } | null;
+  /** The item's owner, as its row holds it (the notice copies it). */
+  owner: { worktreeId: string; instanceId: string; cliToolId: string; worktreeInc?: Cell; inc?: Cell };
+  itemCreatedAt: number;
+  at: number;
+  id?: Cell;
+  /** The item's branch (the notice copies it); `main` by default. */
+  branch?: string;
+}
+
+/**
+ * The write's evaluation closing one item by its condition (`closeItemByCondition`, `mem-close-db.ts`,
+ * design `mem-close-when-4222.md` §3.2): the item's row (above), its end record and its notice, in one
+ * transaction. The notice's id is a random token ({@link ANY}); the retention's prune removes nothing here.
+ */
+export function closedByCondition(close: ConditionClose): Effect[] {
+  const id = close.id ?? bound('item');
+  return [
+    itemClosedByCondition(close.evaluatedVersion + 1, close.at, id),
+    {
+      table: 'mem_close_records',
+      op: 'added',
+      key: { item_id: id },
+      values: {
+        condition_json: json(close.condition),
+        condition_type: close.type,
+        evaluated_version: close.evaluatedVersion,
+        observation_json: json(close.observation),
+        end_reason: close.endReason,
+        outcome: close.outcome,
+        trigger: close.trigger,
+        triggered_by_worktree_ref: close.triggeredBy?.worktreeId ?? null,
+        triggered_by_instance_id: close.triggeredBy?.instanceId ?? null,
+        closed_at: close.at,
+      },
+    },
+    {
+      table: 'mem_notices',
+      op: 'added',
+      key: { item_id: id },
+      values: {
+        id: ANY,
+        repository_id: bound('repo'),
+        branch: close.branch ?? 'main',
+        origin_worktree_ref: close.owner.worktreeId,
+        origin_worktree_incarnation: close.owner.worktreeInc ?? bound('wtInc'),
+        origin_instance_id: close.owner.instanceId,
+        origin_cli_tool_id: close.owner.cliToolId,
+        origin_incarnation: close.owner.inc ?? bound('inc'),
+        item_created_at: close.itemCreatedAt,
+        state: 'pending',
+        attempt_id: null,
+        attempt_audience: null,
+        uncertain_count: 0,
+        acknowledged_at: null,
+        acknowledged_by: null,
+        acknowledged_instance_id: null,
+        acknowledged_incarnation: null,
+        version: 1,
+        created_at: close.at,
+      },
+    },
+  ];
+}

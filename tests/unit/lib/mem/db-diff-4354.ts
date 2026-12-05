@@ -85,11 +85,16 @@ export const ANY = Object.freeze({ $any: true as const });
  *     The key's retry table (`replay`, destination-rule-4354) holds what it is for: the same request
  *     answers the same item (`grant-replay`), and a request that differs in its text (`conflict`) or
  *     only in its expiry (`conflict-expiry`, S19-1 P2-2) is `duplicate_key`, nothing written.
+ *   - `mem_notices.id`: `randomUUID()` of the notice a close by condition leaves (`closeItemByCondition`
+ *     in `mem-close-db.ts`); no answer of the evaluation names it (`mem check` / `mem list` / the
+ *     prompts answer the item, never its notice). Every other column of the notice is named: the item
+ *     (`item_id`, the key), its owner's columns (`origin_*`, bound to the item's), its creation, `pending`.
  */
 export const ANY_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   mem_worktree_incarnations: ['incarnation'],
   mem_instance_incarnations: ['incarnation'],
   mem_items: ['request_fingerprint'],
+  mem_notices: ['id'],
 };
 
 /** A JSON text compared parsed (key order is the serializer's). */
@@ -222,6 +227,8 @@ export function expectDbAfter(before: DbImage, after: DbImage, effects: readonly
   const delta = after.counter - before.counter;
   const declared = effects.length + (options.rewrites ?? 0);
   if (delta !== declared) problems.push(`changed rows ${delta}, the effects and rewrites name ${declared}`);
+  const window = held?.find((entry) => entry.after === after);
+  if (window) window.compared = true;
   expect(problems, 'the database after the row: the image before plus the oracle’s effects').toEqual([]);
 }
 
@@ -234,6 +241,48 @@ let windowOpen = false;
 /** Called by every entrance wrapper of a test: an entrance step outside {@link runRow}'s `act` throws. */
 export function inWindow(entrance: string): void {
   if (!windowOpen) throw new Error(`${entrance} called outside the row’s window (runRow’s act)`);
+}
+
+/** Called by every fixture wrapper (`entrances-4354.ts` `fx`): a fixture step inside the window throws (S19-1 H2). */
+export function outsideWindow(fixture: string): void {
+  if (windowOpen) throw new Error(`${fixture} (a fixture) called inside the row’s window`);
+}
+
+/**
+ * The held rows (S19-1 H3): while a held row runs ({@link beginHeldRow} … {@link endHeldRow}, by
+ * `held-table-4354.ts`), every window {@link runRow} opens is noted, and {@link expectDbAfter} marks the
+ * window whose images it compared. At the end: one window, compared, and no row changed after it.
+ */
+interface HeldWindow {
+  world: Database.Database;
+  after: DbImage;
+  compared: boolean;
+}
+let held: HeldWindow[] | null = null;
+
+export function beginHeldRow(): void {
+  held = [];
+}
+
+export function endHeldRow(): void {
+  const windows = held;
+  held = null;
+  if (windows === null) throw new Error('endHeldRow without beginHeldRow');
+  const problems: string[] = [];
+  if (windows.length !== 1) problems.push(`the row opened ${windows.length} windows (one runRow per row)`);
+  windows.forEach((window, index) => {
+    if (!window.compared) problems.push(`window ${index + 1} was not compared (expectDbAfter)`);
+  });
+  const last = windows[windows.length - 1];
+  if (last && last.world.open) {
+    const counter = (last.world.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+    if (counter !== last.after.counter) problems.push(`${counter - last.after.counter} rows changed after the window`);
+  }
+  expect(problems, 'the held row: one window, compared, nothing written after it').toEqual([]);
+}
+
+export function abandonHeldRow(): void {
+  held = null;
 }
 
 export interface RowRun<T> {
@@ -254,5 +303,7 @@ export async function runRow<T>(world: Database.Database, act: () => Promise<T> 
   } finally {
     windowOpen = false;
   }
-  return { value, before, after: dbImage(world) };
+  const after = dbImage(world);
+  held?.push({ world, after, compared: false });
+  return { value, before, after };
 }
