@@ -27,6 +27,11 @@
  *
  * Skipped where tmux or lsof is absent.
  *
+ * Known limits (not fixed, not tested here): two calls that use the same run dir under two different
+ * locks at the same time are not excluded from each other. There are two windows: in `up`, between
+ * up_refuse_live_run_dir's judgement and its `rm -f` of the state; and in cleanup_leftovers, between
+ * the check that the state's run_id is the judged one and the `state_set status cleaned` that follows.
+ *
  * @vitest-environment node
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -79,6 +84,8 @@ process.stdout.write(String(c.pid) + '\\n', () => process.exit(0));
 `;
 
 let root = '';
+/** The run dirs a real `run-server.sh up` writes in this file (afterEach stops their servers). */
+const REAL_UP_RUN_DIRS = ['run1', 'run2', 'run3'];
 let listenJs = '';
 let idleJs = '';
 const children: ChildProcess[] = [];
@@ -130,13 +137,15 @@ afterEach(async () => {
         spawnSync('tmux', ['-S', path.join(root, name, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' });
       }
       const state = path.join(root, name, 'uat-run.state');
-      if (fs.existsSync(state)) {
-        fs.chmodSync(state, 0o600);
-        const pid = Number(readState(path.join(root, name)).server_pid);
-        if (pid > 0 && alive(pid)) {
-          killHard(pid, true);
-          killHard(pid, false);
-        }
+      if (fs.existsSync(state)) fs.chmodSync(state, 0o600);
+    }
+    // Only the server_pid a real `up` wrote: a hand-made state holds dead pids (deadPid()) that may be
+    // somebody else's by now, and its live processes are in children / extraPids already.
+    for (const name of REAL_UP_RUN_DIRS) {
+      const pid = Number(readState(path.join(root, name)).server_pid);
+      if (pid > 0 && alive(pid)) {
+        killHard(pid, true);
+        killHard(pid, false);
       }
     }
   }
@@ -366,7 +375,10 @@ describe.skipIf(!HAS_TOOLS)('cleanup_leftovers stops only a leftover whose owner
       leftover: {
         values: LEFTOVER_VALUES,
         neutral: 'server-dead',
-        alike: [{ value: 'up-only-dead', reason: 'a dead up with no server recorded is gone like a dead server (C5)' }],
+        alike: [
+          { value: 'up-only-dead', reason: 'a dead up with no server recorded is gone like a dead server (C5)' },
+          { value: 'up-pid-retired', reason: 'an emptied up_pid is no owner: a dead server is all there is (C5)' },
+        ],
       },
     },
     oracle: leftoverOracle,
@@ -376,6 +388,86 @@ describe.skipIf(!HAS_TOOLS)('cleanup_leftovers stops only a leftover whose owner
   it('C3: acts on what it judged — a state swapped for a live server after the judgement is not touched', async () => {
     const outcome = await swapAfterJudgement();
     expect(outcome).toStrictEqual(swapOracle());
+  });
+
+  it('up writes its own live up_pid before the socket directory exists, and empties it where it writes status=up', async () => {
+    // A `mkdir` on PATH that looks at the state when `up` makes the socket directory, then runs the real one.
+    const realMkdir = spawnSync('sh', ['-c', 'command -v mkdir'], { encoding: 'utf8' }).stdout.trim();
+    const stubDir = path.join(root, 'stub');
+    const log = path.join(root, 'mkdir.log');
+    const run3 = path.join(root, 'run3');
+    fs.mkdirSync(stubDir);
+    fs.writeFileSync(
+      path.join(stubDir, 'mkdir'),
+      [
+        '#!/bin/bash',
+        'for a in "$@"; do',
+        '  case "$a" in',
+        `    '${root}'/cmuat-*)`,
+        `      u=$(sed -n 's/^up_pid=//p' '${run3}/uat-run.state' 2>/dev/null | tail -n 1)`,
+        `      if [ -n "$u" ] && kill -0 "$u" 2>/dev/null; then echo "alive:$u" >> '${log}'; else echo "missing:$u" >> '${log}'; fi`,
+        '      ;;',
+        '  esac',
+        'done',
+        `exec '${realMkdir}' "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    const env = baseEnv('a', { PATH: `${stubDir}:${process.env.PATH ?? '/usr/bin:/bin'}` });
+    assertSandboxed(env);
+    const result = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', run3], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: 'utf8',
+      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+    });
+    assertSubprocessCompleted(result, 'run-server.sh up');
+    expect(result.status, result.stderr).toBe(0);
+    // The socket directory was made once, and at that moment the state named this `up` (alive) as up_pid.
+    expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toStrictEqual([`alive:${result.pid}`]);
+    const state = readState(run3);
+    expect(state.status).toBe('up');
+    // Retired with status=up: a reused pid must not keep a dead run's leftover alive.
+    expect(state.up_pid ?? '').toBe('');
+  });
+
+  it('up refuses, and writes nothing, when the state in its own run dir cannot be read', async () => {
+    const run3 = path.join(root, 'run3');
+    fs.mkdirSync(run3);
+    const file = path.join(run3, 'uat-run.state');
+    fs.writeFileSync(file, `run_id=${RUN_ID}\nstatus=up\n`);
+    fs.chmodSync(file, 0o000);
+
+    const up = runServer(['up', '--port', String(await freePort()), '--run-dir', run3], baseEnv('a'));
+
+    expect(up.status).toBe(1);
+    expect(classifyReason(up.stderr)).toBe('run-dir-live');
+    fs.chmodSync(file, 0o600);
+    expect(fs.readFileSync(file, 'utf8')).toBe(`run_id=${RUN_ID}\nstatus=up\n`);
+    expect(fs.existsSync(lockPath('a'))).toBe(false);
+  });
+
+  it('the refusal of a live run dir does not tell the caller to `down` it unconditionally', async () => {
+    const run1 = path.join(root, 'run1');
+    expect(runServer(['up', '--port', String(await freePort()), '--run-dir', run1], baseEnv('b')).status).toBe(0);
+
+    const up2 = runServer(['up', '--port', String(await freePort()), '--run-dir', run1], baseEnv('a'));
+
+    expect(up2.status).toBe(1);
+    const line = up2.stderr.split('\n').find((text) => text.includes('is not shown gone')) ?? '';
+    expect(line, up2.stderr).not.toBe('');
+    // The owner is alive: it reads as a run that may be live, perhaps under another lock.
+    expect(line).toContain('may be a live run');
+    expect(line).not.toMatch(/stop it with/);
+    // The first way out is another run dir; `down` comes after it, and only with its condition.
+    const another = line.indexOf('use another --run-dir');
+    expect(another).toBeGreaterThanOrEqual(0);
+    expect(another).toBeLessThan(line.indexOf('down --run-dir'));
+    const downs = line.match(/down --run-dir/g) ?? [];
+    const conditioned = line.match(/down --run-dir \S+ only if you know that run is yours/g) ?? [];
+    expect(downs.length).toBeGreaterThan(0);
+    expect(conditioned.length).toBe(downs.length);
   });
 });
 
@@ -446,6 +538,10 @@ async function leftover(shape: string): Promise<CleanupOutcome> {
     case 'up-only-alive':
       owner = startIdle();
       state = { up_pid: String(owner) };
+      break;
+    case 'up-pid-retired':
+      owner = deadPid();
+      state = { server_pid: String(owner), lock_token: `${RUN_ID}-g${owner}`, up_pid: '' };
       break;
     case 'up-only-dead':
       owner = deadPid();

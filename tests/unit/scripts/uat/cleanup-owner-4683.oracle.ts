@@ -104,7 +104,8 @@ export function cleanupTableOracle(row: Record<string, unknown>): CleanupOutcome
 // ------------------------------------------------------------------ table 2 (C2・C4)
 
 /**
- * The leftover's shape. All but the last two are made by hand and met by `run-server.sh cleanup`; the
+ * The leftover's shape (`up-pid-retired`: what a successful `up` leaves — status=up, up_pid emptied —
+ * once its server died). All but the last two are made by hand and met by `run-server.sh cleanup`; the
  * last two are a real `up` met by another one (another CM_RUN_LOCK_DIR, the same socket base).
  */
 export const LEFTOVER_VALUES: readonly string[] = [
@@ -112,6 +113,7 @@ export const LEFTOVER_VALUES: readonly string[] = [
   'server-alive',
   'up-only-alive',
   'up-only-dead',
+  'up-pid-retired',
   'no-owner-record',
   'pid-not-a-number',
   'pid-eperm',
@@ -127,7 +129,7 @@ export const LEFTOVER_VALUES: readonly string[] = [
 ];
 
 /** The shapes whose owners are all shown gone. */
-const STOPPED = new Set(['server-dead', 'up-only-dead']);
+const STOPPED = new Set(['server-dead', 'up-only-dead', 'up-pid-retired']);
 /** The shapes with a live process of their own (the owner column). */
 const LIVE_PROCESS = new Set(['server-alive', 'up-only-alive', 'group-member-alive', 'live-up-paused', 'second-up-same-run-dir']);
 

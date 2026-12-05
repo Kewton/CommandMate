@@ -23,8 +23,8 @@
 #     the next `up` (or `cleanup`) can find what a killed run left behind. It
 #     stops a leftover only when every owner the state records (server_pid, its
 #     group, and up_pid — the `up` writes its own pid before it makes the socket
-#     directory) is shown gone; anything alive, unknown or unreadable is kept and
-#     logged (#4683). Taking the lock says nothing about runs under another
+#     directory and empties it where it writes status=up) is shown gone; anything
+#     alive, unknown or unreadable is kept and logged, and is not a failure (#4683). Taking the lock says nothing about runs under another
 #     CM_RUN_LOCK_DIR, which share the socket base. An `up` whose --run-dir holds
 #     the state of such a run that has not ended refuses before it writes there.
 #   - The shared run lock (run-lock.sh, the machine-wide lock of scripts/lib/machine-lock.sh)
@@ -811,7 +811,11 @@ up_server_ended() {
 
 # up_refuse_live_run_dir — ends `up` (exit 1) when <run dir>/uat-run.state is there and records a run
 # that has not ended (status other than stopped / cleaned / failed) whose owners are not all shown gone,
-# or cannot be read (#4683 C4): a run under another lock must not lose its record.
+# or cannot be read (#4683 C4): a run under another lock must not lose its record. Such a run may be
+# live, so the message offers another --run-dir first and `down` only for a run known to be the caller's
+# (`down` stops a server it can verify whichever lock it ran under).
+# Known limit: two calls on the same run dir under two different locks at once are not excluded from each
+# other (the window between this judgement and the `rm -f` of the state in cmd_up).
 up_refuse_live_run_dir() {
     local state="$RUN_DIR/$STATE_NAME" copy status why=""
     [ -e "$state" ] || return 0
@@ -826,7 +830,7 @@ up_refuse_live_run_dir() {
         [ "$OJ_GONE" -eq 1 ] && return 0
         why="run $(text_get "$copy" run_id), status ${status:-?}: $OJ_WHY"
     fi
-    fail_up "the run dir $RUN_DIR holds the state of a run that is not shown gone ($why): stop it with: scripts/uat/run-server.sh down --run-dir $RUN_DIR, or use another --run-dir"
+    fail_up "the run dir $RUN_DIR holds the state of a run that is not shown gone ($why); it may be a live run, under this lock or another: use another --run-dir; run scripts/uat/run-server.sh down --run-dir $RUN_DIR only if you know that run is yours (down stops a server it can verify, whichever lock it ran under)"
 }
 
 cmd_up() {
@@ -875,10 +879,8 @@ cmd_up() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    if ! cleanup_leftovers; then
-        log "an earlier run's server could not be stopped safely; resolve it before starting another"
-        exit 1
-    fi
+    # What it keeps (alive, unknown, unreadable) is logged and is not a failure: it returns 0 (#4683).
+    cleanup_leftovers
 
     # C4 (#4683): this run dir's state may be another lock's live run. It is not removed nor written
     # unless that run ended (stopped / cleaned / failed) or its owners are all shown gone.
@@ -995,6 +997,9 @@ cmd_up() {
         sleep 0.1
         i=$((i + 1))
     done
+    # The `up` stops being an owner once the run is up (#4683): the server (and its group) is what keeps
+    # the run alive from here, and a reused pid must not keep a dead run's leftover.
+    state_set "$UP_STATE" up_pid ""
     state_set "$UP_STATE" status up
     UP_DONE=1
     trap - EXIT INT TERM
