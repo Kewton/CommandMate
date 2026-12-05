@@ -1863,7 +1863,7 @@ describe('Issue #3060: three levels and setup with your agent', () => {
     const stagesInGuide = Array.from(guide.matchAll(/^## Stage \d+: (.+)$/gm), ([, name]) => name);
     const stages = Array.from(section('setup').matchAll(/<li class="stage">([\s\S]*?)<\/li>/g), ([, inner]) => inner);
 
-    expect(stagesInGuide).toHaveLength(6);
+    expect(stagesInGuide).toHaveLength(7);
     expect(stages.map((stage) => text(/<h3>([\s\S]*?)<\/h3>/.exec(stage)?.[1] ?? ''))).toEqual(stagesInGuide);
     for (const stage of stages) {
       expect(text(stage)).toMatch(/Your agent checks:/);

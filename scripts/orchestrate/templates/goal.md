@@ -43,4 +43,4 @@
   `.commandmate/tasks/` と `dev-reports/` はコミットに含めない。`changelog.d/{{ISSUE}}.md` は実装と同じコミットに含める。
 - push と PR 作成はしない（オーケストレーターが行う）。
 - 下の締めの行の `{{DONE_VERDICT}}` の `<n>` は、自己確認（上の確認のコマンド: lint・lint:sh・tsc・vitest）の exit を数字で書く: 全部 0 なら `0`、どれか落ちたら `1`。`-` など数字でないものは使わない（待つ側は数字でない DONE の行を返しの行と読まない）。
-- 手番の最後の行は `{{DONE_LINE}}`・`WAIT: <理由>`・`STOP: <理由>` のどれかにする（`IMPL_COMPLETED` だけの行は終わりの形にしない。待つ側は `IMPL_COMPLETED` を「形の外の終わり方」として検出して知らせる）。
+- 手番の最後の行は `{{DONE_LINE}}` に固定する（止まるときだけ `STOP: <理由>` を書き、`WAIT:` は使わない — 待つ側の wait-verify.mjs は DONE の行しか読まず、`WAIT:` はリーダー → PM の間だけ。`IMPL_COMPLETED` だけの行は終わりの形にしない。待つ側は `IMPL_COMPLETED` を「形の外の終わり方」として検出して知らせる）。

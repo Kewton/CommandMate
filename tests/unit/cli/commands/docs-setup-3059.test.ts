@@ -109,6 +109,7 @@ describe('the setup guide has the shape the Issue asks for', () => {
       'Stage 4: Give your team a PM',
       "Stage 5: Let checks decide what's done",
       'Stage 6: Hand the work to a PM',
+      'Stage 7: Carry work across sessions',
     ]);
   });
 

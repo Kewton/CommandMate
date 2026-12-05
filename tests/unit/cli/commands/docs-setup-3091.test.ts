@@ -27,7 +27,7 @@ describe('the setup guide pairs the phone after the CLI stages', () => {
   it('tells the agent, up front, to do Stage 2 last and why', () => {
     expect(intro).toMatch(/Do Stage 2 \(Pair your phone\) last/);
     expect(intro).toContain('`--auth all`');
-    expect(intro).toMatch(/finish Stages 3 to 6 first, then pair the phone/);
+    expect(intro).toMatch(/finish Stages 3 to 7 first, then pair the phone/);
   });
 
   it('asks the person, inside Stage 2, when to pair and whether to use --auth remote-only', () => {

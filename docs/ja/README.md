@@ -194,6 +194,7 @@ commandmate start --daemon
 | [CommandMate のしくみ](../user-guide/how-it-works.md) | 長い版を Level 順に: Parallel・Delegate（契約・ゲート・Skill）・Manage・Next、続いて Anywhere・対応エージェント・セキュリティ・実測 |
 | [チュートリアル](../user-guide/tutorial.md) | サンプルリポジトリを fork し、タスク定義から、チェックに合格した成果物までを 15 分ほどで体験する |
 | [クイックスタート](../user-guide/quick-start.md) | どのエージェントでも回る「タスク定義を渡してチェックで確かめる」最小の流れと、5 分の開発フロー |
+| [mem クイックスタート](../user-guide/mem-quick-start.md) | `mem` の目的、有効にする方法、最初の 5 つのコマンド。書けるのは mem の mode が `on` のブランチだけで、既定は `off`。mode は画面で人が設定する |
 | [CLI セットアップガイド](../user-guide/cli-setup-guide.md) | インストール、`npx`、初期設定、アップデート、ソースからのビルド |
 | [CLI 操作ガイド](../user-guide/cli-operations-guide.md) | CLI からのセッション操作: タスク定義（実行契約）、チェック（検証ゲート）、Skill、エージェントインスタンス |
 | [Webアプリ操作ガイド](../user-guide/webapp-guide.md) | Web UI、スマホからのアクセス、アプリとしてのインストール（PWA）、プッシュ通知、対応ブラウザ |
