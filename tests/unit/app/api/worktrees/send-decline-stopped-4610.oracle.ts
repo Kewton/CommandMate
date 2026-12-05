@@ -35,7 +35,9 @@ export type Choice = 'decline' | 'full' | 'auto' | 'skip' | 'force';
  *  - `start-fails`: this request's launch opens its row, then the start throws;
  *  - `other-instance-in-launch`: inside this request's launch, another instance of the worktree
  *    (`codex-2`) opens its own launch row first; then this request's launch opens B (only the target
- *    instance's rows are this request's).
+ *    instance's rows are this request's);
+ *  - `other-worktree-in-launch`: inside this request's launch, the same instance id (`codex`) of
+ *    another worktree (`wt-other`) opens its launch row first; then this request's launch opens B.
  */
 export type Waker =
   | 'none'
@@ -48,7 +50,8 @@ export type Waker =
   | 'hook-opens'
   | 'late-launch'
   | 'start-fails'
-  | 'other-instance-in-launch';
+  | 'other-instance-in-launch'
+  | 'other-worktree-in-launch';
 /** A before the launch: `pending`, held by another send's claim, or used up (sent with a brief). */
 export type ABefore = 'pending' | 'claimed' | 'used';
 /**
@@ -74,6 +77,7 @@ export const WAKERS: readonly Waker[] = [
   'late-launch',
   'start-fails',
   'other-instance-in-launch',
+  'other-worktree-in-launch',
 ];
 export const A_BEFORE: readonly ABefore[] = ['pending', 'claimed', 'used'];
 export const B_AFTER: readonly BAfter[] = ['pending', 'used', 'claimed'];
@@ -81,6 +85,71 @@ export const B_AFTER: readonly BAfter[] = ['pending', 'used', 'claimed'];
 export const OTHER_BODY = 'other';
 /** The worktree's other instance (`other-instance-in-launch`). */
 export const OTHER_INSTANCE = 'codex-2';
+/** Another worktree (`other-worktree-in-launch`): its instance `codex` is not this request's target. */
+export const OTHER_WORKTREE = 'wt-other';
+
+/**
+ * T3 (the successor established, then a change): `decline`, this request's own launch opened B with A
+ * `pending` before it, so the plan takes B as the successor. Then, from the final reading's table
+ * (`session-brief-final-reading-4227`'s `CHANGES`, applied to B), while this request waits for the
+ * input lock after its plan:
+ *  - `none`: nothing (201, B `skipped(declined)`);
+ *  - `other_takes_b`: another send (`auto`) takes B and sends it with its brief → `claimed`;
+ *  - `seeded_claim`: another process's claim is put on B → `claimed`;
+ *  - `instance_remade`: the instance is deleted and made again under the same id → `incarnation_changed`;
+ *  - `a_to_b`: a new row C opens (B → C) → `superseded`;
+ *  - `mode_off` → `off`; `inject_off` → `disabled`; `membership` (HEAD moves) → `settings_changed`;
+ *  - `worktree_remade`: the worktree is deleted and made again under the same id → `worktree_changed`
+ *    (the delete takes the worktree's rows with it, A included: the 409's `boundary` is `null`).
+ * And two stops of the plan itself, after it took B:
+ *  - `inject_off_before`: `injectOnStart` is off before the request → `disabled`;
+ *  - `instance_remade_before_plan`: the instance is made again after the start, before the plan →
+ *    `incarnation_changed`.
+ * The 409 names A (`boundary`), whatever the reason (PM decision P2-2); nothing is typed for this
+ * request. `instance_remade*` rows run with `codex` on the worktree's roster (the rows record it).
+ */
+export type Change =
+  | 'none'
+  | 'other_takes_b'
+  | 'seeded_claim'
+  | 'instance_remade'
+  | 'a_to_b'
+  | 'mode_off'
+  | 'inject_off'
+  | 'membership'
+  | 'worktree_remade'
+  | 'inject_off_before'
+  | 'instance_remade_before_plan';
+export const CHANGES: readonly Change[] = [
+  'none',
+  'other_takes_b',
+  'seeded_claim',
+  'instance_remade',
+  'a_to_b',
+  'mode_off',
+  'inject_off',
+  'membership',
+  'worktree_remade',
+  'inject_off_before',
+  'instance_remade_before_plan',
+];
+/** Whether a change runs with `codex` on the roster (made again under the same id). */
+export function onRosterFor(change: Change): boolean {
+  return change === 'instance_remade' || change === 'instance_remade_before_plan';
+}
+/**
+ * Every reason the final reading's one predicate (and the plan's stops) can answer once the successor
+ * is taken (design §3.2, conditions 1〜5): the reasons T3's 409 rows must show, no more, no fewer.
+ */
+export const SUCCESSOR_ABORT_REASONS: readonly string[] = [
+  'worktree_changed',
+  'off',
+  'disabled',
+  'settings_changed',
+  'superseded',
+  'incarnation_changed',
+  'claimed',
+];
 export const OUTCOMES: readonly Outcome[] = ['sent', 'unknown', 'not_sent'];
 export const YES_NO: readonly YesNo[] = ['no', 'yes'];
 
@@ -95,7 +164,8 @@ export interface RowImage {
   worktreeId: string;
   instanceId: string;
   cliToolId: string;
-  instanceIncarnation: null;
+  /** `set`: an incarnation was recorded (the instance on the roster). */
+  instanceIncarnation: 'set' | null;
   onRoster: boolean;
   seq: number;
   kind: string;
@@ -109,8 +179,8 @@ export interface RowImage {
   resetSendToken: null;
   state: string;
   skipReason: string | null;
-  /** `token`: this send's (or the setup send's) claim; `other`: another live send's. */
-  claimToken: 'token' | 'other' | null;
+  /** `token`: this send's (or the setup send's) claim; `other`: another live send's; `seeded`: another process's. */
+  claimToken: 'token' | 'other' | 'seeded' | null;
   attempts: number;
   lastOutcome: string | null;
   briefBytes: number | null;
@@ -132,10 +202,10 @@ const UNKNOWN_ERROR =
 const NOT_SENT_ERROR =
   'Failed to send message to codex: load-buffer failed [send state: not-sent (paste-not-started): the message was not typed. CommandMate does not resend it; send it again once the input prompt is back (`commandmate prompt <worktree-id> --json` shows the screen and lastSend).]';
 
-function newRow(seq: number, kind: string, evidence: string, extra: Partial<RowImage> = {}, instanceId = 'codex'): RowImage {
+function newRow(seq: number, kind: string, evidence: string, extra: Partial<RowImage> = {}, instanceId = 'codex', worktreeId = WT): RowImage {
   return {
-    id: instanceId === 'codex' ? `#${seq}` : `${instanceId}#${seq}`,
-    worktreeId: WT,
+    id: worktreeId !== WT ? `${worktreeId}/${instanceId}#${seq}` : instanceId === 'codex' ? `#${seq}` : `${instanceId}#${seq}`,
+    worktreeId,
     instanceId,
     cliToolId: 'codex',
     instanceIncarnation: null,
@@ -176,6 +246,7 @@ function sentWithBrief(row: RowImage): void {
 }
 
 class Ledger {
+  constructor(private readonly onRoster: boolean) {}
   rows: RowImage[] = [];
   /** Rows of the worktree's other instance (observed after the target's). */
   others: RowImage[] = [];
@@ -193,7 +264,10 @@ class Ledger {
     for (const row of this.rows) {
       if (row.state === 'pending') Object.assign(row, { state: 'superseded', settledAt: 'set' });
     }
-    const row = newRow(this.rows.length + 1, kind, evidence, extra);
+    const row = newRow(this.rows.length + 1, kind, evidence, {
+      ...(this.onRoster ? { onRoster: true, instanceIncarnation: 'set' as const } : {}),
+      ...extra,
+    });
     this.rows.push(row);
     return row;
   }
@@ -204,6 +278,7 @@ export interface Row {
   waker: Waker;
   aBefore: ABefore;
   bAfter: BAfter;
+  change: Change;
   outcome: Outcome;
   relaunchInDelivery: YesNo;
 }
@@ -215,10 +290,11 @@ export function expectedObservation(input: Record<string, unknown>): Observation
     waker: input.waker as Waker,
     aBefore: (input.aBefore as ABefore | undefined) ?? 'pending',
     bAfter: (input.bAfter as BAfter | undefined) ?? 'pending',
+    change: (input.change as Change | undefined) ?? 'none',
     outcome: (input.outcome as Outcome | undefined) ?? 'sent',
     relaunchInDelivery: (input.relaunchInDelivery as YesNo | undefined) ?? 'no',
   };
-  const ledger = new Ledger();
+  const ledger = new Ledger(onRosterFor(row.change));
   const a = ledger.open('launch', 'launch');
   if (row.aBefore === 'used') sentWithBrief(a);
   if (row.aBefore === 'claimed') Object.assign(a, { state: 'claimed', claimToken: 'other' });
@@ -264,6 +340,10 @@ export function expectedObservation(input: Record<string, unknown>): Observation
       ledger.others.push(newRow(1, 'launch', 'launch', {}, OTHER_INSTANCE));
       ownLaunch();
       break;
+    case 'other-worktree-in-launch':
+      ledger.others.push(newRow(1, 'launch', 'launch', {}, 'codex', OTHER_WORKTREE));
+      ownLaunch();
+      break;
     case 'start-fails':
       ownLaunch();
       return { status: 500, json: { error: START_FAILED }, typed: [], rows: ledger.all() };
@@ -285,13 +365,52 @@ export function expectedObservation(input: Record<string, unknown>): Observation
   }
   const current = ledger.current();
   const briefed = `${FAKE_BRIEF}\n\n${BODY}`;
+  const refusedWith = (reason: string, boundary: { id: string; state: string } | null): Observation => ({
+    status: 409,
+    json: { code: 'brief_choice', reason, boundary, error: 'boundary_changed', sendOutcome: 'not_sent' },
+    typed: otherTyped,
+    rows: ledger.all(),
+  });
+
+  // T3: the plan's own stops after it took the successor, then the changes before the final reading.
+  if (row.change !== 'none') {
+    const aImage = (): { id: string; state: string } => ({ id: a.id, state: a.state });
+    switch (row.change) {
+      case 'instance_remade_before_plan':
+        return refusedWith('incarnation_changed', aImage());
+      case 'inject_off_before':
+        return refusedWith('disabled', aImage());
+      case 'worktree_remade':
+        ledger.rows = [];
+        ledger.others = ledger.others.filter((r) => r.worktreeId !== WT);
+        return refusedWith('worktree_changed', null);
+      case 'mode_off':
+        return refusedWith('off', aImage());
+      case 'inject_off':
+        return refusedWith('disabled', aImage());
+      case 'membership':
+        return refusedWith('settings_changed', aImage());
+      case 'a_to_b':
+        ledger.open('launch', 'launch');
+        return refusedWith('superseded', aImage());
+      case 'instance_remade':
+        return refusedWith('incarnation_changed', aImage());
+      case 'other_takes_b':
+        sentWithBrief(current);
+        otherTyped.push(`${FAKE_BRIEF}\n\n${OTHER_BODY}`);
+        return refusedWith('claimed', aImage());
+      case 'seeded_claim':
+        Object.assign(current, { state: 'claimed', claimToken: 'seeded' });
+        return refusedWith('claimed', aImage());
+    }
+  }
 
   if (strict) {
     // The other send's row is not `pending` at the plan: no successor, and A is not current.
     if (current !== shown || current.state === 'superseded') {
       return {
         status: 409,
-        json: { code: 'brief_choice', reason: 'superseded', boundary: { id: a.id, state: a.state }, error: 'boundary_changed' },
+        json: { code: 'brief_choice', reason: 'superseded', boundary: { id: a.id, state: a.state }, error: 'boundary_changed', sendOutcome: 'not_sent' },
         typed: otherTyped,
         rows: ledger.all(),
       };
@@ -299,7 +418,7 @@ export function expectedObservation(input: Record<string, unknown>): Observation
     if (current.state === 'claimed') {
       return {
         status: 409,
-        json: { code: 'brief_choice', reason: 'claimed', boundary: { id: a.id, state: a.state }, error: 'boundary_changed' },
+        json: { code: 'brief_choice', reason: 'claimed', boundary: { id: a.id, state: a.state }, error: 'boundary_changed', sendOutcome: 'not_sent' },
         typed: otherTyped,
         rows: ledger.all(),
       };
@@ -343,6 +462,11 @@ export function expectedObservation(input: Record<string, unknown>): Observation
   return row.outcome === 'sent'
     ? { status: 201, json: { brief: report }, typed: [...otherTyped, typedText], rows: ledger.all() }
     : { status: 500, json: { brief: report, error: UNKNOWN_ERROR }, typed: [...otherTyped, typedText], rows: ledger.all() };
+}
+
+/** T3's oracle: `decline`, own launch (`self`), A `pending`, the row's change. */
+export function expectedChangeObservation(input: Record<string, unknown>): Observation {
+  return expectedObservation({ ...input, choice: 'decline', waker: 'self', aBefore: 'pending', bAfter: 'pending' });
 }
 
 /** T2's oracle: `decline`, A `pending` before the launch, the row's outcome, relaunch and waker. */

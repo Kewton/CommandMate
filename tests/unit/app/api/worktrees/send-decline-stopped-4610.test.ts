@@ -29,8 +29,14 @@ import {
   B_AFTER,
   BODY,
   CHOICES,
+  CHANGES,
   OTHER_BODY,
   OTHER_INSTANCE,
+  OTHER_WORKTREE,
+  SUCCESSOR_ABORT_REASONS,
+  expectedChangeObservation,
+  onRosterFor,
+  type Change,
   OUTCOMES,
   WAKERS,
   YES_NO,
@@ -102,7 +108,9 @@ vi.mock('@/lib/git/git-utils', async (importOriginal) => ({
   getGitStatus: vi.fn(async () => ({ currentBranch: '(unknown)' })),
 }));
 
-import { WT, bindWorld, closeWorld, fakeProvider, hook, launch, makeWorld, rows, send, typed, type World } from '@tests/unit/lib/session/session-brief-4274-harness';
+import { WT, bindWorld, closeWorld, fakeProvider, hook, launch, makeWorld, rows, send, setMem, typed, type World } from '@tests/unit/lib/session/session-brief-4274-harness';
+import { recreateWorktree } from '@tests/unit/lib/session/brief-d2-4224-harness';
+import { addAgentInstance, removeAgentInstance } from '@/lib/db/agent-instances-db';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { POST as sendRoute } from '@/app/api/worktrees/[id]/send/route';
 import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
@@ -157,15 +165,22 @@ function image(all: BoundaryRow[]): RowImage[] {
   return all.map((r) => ({
     ...r,
     id: labelOf(r),
-    instanceIncarnation: r.instanceIncarnation as null,
+    instanceIncarnation: r.instanceIncarnation === null ? null : 'set',
     openedAt: typeof r.openedAt as 'number',
     settledAt: r.settledAt === null ? null : 'set',
-    claimToken: r.claimToken === null ? null : r.claimToken === 'other:token' ? 'other' : 'token',
+    claimToken:
+      r.claimToken === null ? null : r.claimToken === 'other:token' ? 'other' : r.claimToken === SEEDED_TOKEN ? 'seeded' : 'token',
     openedBySend: r.openedBySend === null ? null : 'token',
     resetSendToken: r.resetSendToken as null,
   }));
 }
 
+
+/** Another process's claim token (T3 `seeded_claim`: two servers on one DB). */
+const SEEDED_TOKEN = 'another-process:x';
+
+/** `codex` on the worktree's roster (T3 `instance_remade*`). */
+const rosterCodex = (): void => addAgentInstance(world.db, WT, { id: 'codex', cliTool: 'codex', alias: '', order: 0 });
 
 /** One row: A opened by a launch, the instance woken as `waker` says, the send as `choice` says. */
 async function run(row: Record<string, unknown>): Promise<Observation> {
@@ -175,7 +190,14 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
   const bAfter = (row.bAfter as string | undefined) ?? 'pending';
   const outcome = (row.outcome as string | undefined) ?? 'sent';
   const relaunchInDelivery = (row.relaunchInDelivery as string | undefined) ?? 'no';
+  const change = (row.change as Change | undefined) ?? 'none';
 
+  if (onRosterFor(change)) rosterCodex();
+  if (waker === 'other-worktree-in-launch') {
+    world.db
+      .prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`)
+      .run(OTHER_WORKTREE, OTHER_WORKTREE, `${world.wtPath}-other`, world.root);
+  }
   launch('codex');
   const a = rows(world, 'codex')[0].id;
   if (aBefore === 'used') await send('codex', 'first');
@@ -237,6 +259,11 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
           case 'start-fails':
             relaunch();
             throw new Error('boom');
+          case 'other-worktree-in-launch':
+            // Inside this launch's async context: the same instance id of another worktree first.
+            beginAgentSession({ worktreeId: OTHER_WORKTREE, cliToolId: 'codex' });
+            relaunch();
+            break;
           case 'other-instance-in-launch':
             // Inside this launch's async context: a row of the worktree's other instance first.
             beginAgentSession({ worktreeId: WT, cliToolId: 'codex', instanceId: OTHER_INSTANCE });
@@ -279,6 +306,61 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
       });
     }
   }
+  // T3: the plan's stops after it took B, and the changes made after the plan (the service saves the
+  // pending response right after its plan, before the input lock and the final reading).
+  if (change === 'inject_off_before') setMem(world, 'on', false);
+  if (change === 'instance_remade_before_plan') {
+    hoisted.afterStart = () => {
+      removeAgentInstance(world.db, WT, 'codex');
+      rosterCodex();
+    };
+  }
+  let changeSend: Promise<unknown> | null = null;
+  let kickChange: () => void = () => undefined;
+  if (change === 'other_takes_b') {
+    changeSend = new Promise<void>((resolve) => (kickChange = resolve)).then(() => send('codex', OTHER_BODY));
+  }
+  const afterPlan = (): Promise<void> | void => {
+    const b = rows(world, 'codex')[0].id;
+    switch (change) {
+      case 'other_takes_b':
+        kickChange();
+        return changeSend!.then(() => undefined);
+      case 'seeded_claim':
+        world.db.prepare("UPDATE session_brief_boundaries SET state = 'claimed', claim_token = ? WHERE id = ?").run(SEEDED_TOKEN, b);
+        return;
+      case 'instance_remade':
+        removeAgentInstance(world.db, WT, 'codex');
+        rosterCodex();
+        return;
+      case 'a_to_b':
+        launch('codex');
+        return;
+      case 'mode_off':
+        setMem(world, 'off', true);
+        return;
+      case 'inject_off':
+        setMem(world, 'on', false);
+        return;
+      case 'membership':
+        world.branch = 'feature/b';
+        return;
+      case 'worktree_remade':
+        recreateWorktree(world);
+        return;
+      default:
+        return;
+    }
+  };
+  if (['other_takes_b', 'seeded_claim', 'instance_remade', 'a_to_b', 'mode_off', 'inject_off', 'membership', 'worktree_remade'].includes(change)) {
+    let done = false;
+    vi.mocked(savePendingAssistantResponse).mockImplementation(async () => {
+      if (done) return null;
+      done = true;
+      await afterPlan();
+      return null;
+    });
+  }
   tool.sendMessage.mockImplementation(async (_wt: string, text: string) => {
     if (String(text).endsWith(OTHER_BODY)) {
       if (bAfter === 'claimed') await otherHeld;
@@ -302,6 +384,7 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
   if (other) await (other as Promise<void>).catch(() => undefined);
   releaseOther();
   if (otherSend) await otherSend;
+  if (changeSend) await changeSend;
 
   const all = allRows();
   const label = (id: unknown): unknown => {
@@ -310,7 +393,9 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
   };
   const raw = (await response.json()) as Record<string, unknown>;
   const json: Record<string, unknown> = {};
-  for (const key of ['code', 'reason', 'boundary', 'brief', 'error']) {
+  // A 409 is compared whole (every key the route answered); other answers by their brief's keys.
+  const keys = response.status === 409 ? Object.keys(raw) : ['code', 'reason', 'boundary', 'brief', 'error'];
+  for (const key of keys) {
     if (raw[key] === undefined) continue;
     const value = raw[key];
     json[key] =
@@ -356,6 +441,31 @@ defineTableTest<Observation>({
   run: (row) => run({ ...row, choice: 'decline', aBefore: 'pending' }),
 });
 
+/** T3's 409 reasons, as the rows actually answered (read at run time, not from the source). */
+const t3Reasons = new Set<string>();
+let t3Observed = 0;
+
+const t3 = defineTableTest<Observation>({
+  name: '[#4610 S1 P2-2・S6] T3: decline, the successor taken — then a change before the final reading (or a stop of the plan)',
+  axes: {
+    change: { values: CHANGES, neutral: 'none' },
+  },
+  oracle: expectedChangeObservation,
+  run: async (row) => {
+    const observed = await run({ ...row, choice: 'decline', waker: 'self', aBefore: 'pending', bAfter: 'pending' });
+    t3Observed += 1;
+    if (observed.status === 409) t3Reasons.add(String(observed.json.reason));
+    return observed;
+  },
+});
+
+describe('[#4610 S6] T3’s 409 rows answer exactly the predicate’s reasons', () => {
+  it('the reasons the successor rows returned are {worktree_changed, off, disabled, settings_changed, superseded, incarnation_changed, claimed}', (ctx) => {
+    if (t3Observed < t3.rows.length) ctx.skip(`${t3.rows.length} 行中 ${t3Observed} 行だけ観測（-t の絞りか失敗の行）`);
+    expect([...t3Reasons].sort()).toEqual([...SUCCESSOR_ABORT_REASONS].sort());
+  });
+});
+
 /** The route's call into the send service: the launch record it handed over (`briefLaunch`). */
 function handedLaunch(): unknown {
   const routeCalls = vi.mocked(sendUserMessage).mock.calls.filter(([, params]) => (params as { content?: string }).content === BODY);
@@ -363,13 +473,22 @@ function handedLaunch(): unknown {
   return (routeCalls[0][1] as { briefLaunch?: unknown }).briefLaunch;
 }
 
+/** The whole 409 body of a refused choice for A (A superseded): the route's answer, nothing else. */
+const refusedBody = (a: string): Record<string, unknown> => ({
+  error: 'boundary_changed',
+  code: 'brief_choice',
+  reason: 'superseded',
+  boundary: { id: a, state: 'superseded' },
+  sendOutcome: 'not_sent',
+});
+
 describe('[#4610 S5] the successor cannot be named from the request', () => {
   /**
    * A, then B opened by another launch before this request (the screen's preview of A is stale). The
    * body names the real A and B in every plausible key. `waker`: `none` (running: the route starts
    * nothing) or `reuse` (stopped: the route's start opens no row).
    */
-  async function namedInBody(waker: 'none' | 'reuse'): Promise<{ status: number; json: Record<string, unknown>; before: RowImage[]; after: RowImage[] }> {
+  async function namedInBody(waker: 'none' | 'reuse'): Promise<{ status: number; json: Record<string, unknown>; a: string; before: RowImage[]; after: RowImage[] }> {
     launch('codex');
     const a = rows(world, 'codex')[0].id;
     launch('codex');
@@ -399,13 +518,13 @@ describe('[#4610 S5] the successor cannot be named from the request', () => {
       launchSuccessor: b,
       briefSuccessor: b,
     });
-    return { status: response.status, json: (await response.json()) as Record<string, unknown>, before, after: image(allRows()) };
+    return { status: response.status, json: (await response.json()) as Record<string, unknown>, a, before, after: image(allRows()) };
   }
 
   it('running instance (the route starts nothing): 409 superseded, nothing typed, no row changed; the route hands the service no launch record', async () => {
     const observed = await namedInBody('none');
     expect(observed.status).toBe(409);
-    expect(observed.json).toMatchObject({ code: 'brief_choice', reason: 'superseded' });
+    expect(observed.json).toStrictEqual(refusedBody(observed.a));
     expect(typed(world, 'codex')).toEqual([]);
     expect(observed.after).toStrictEqual(observed.before);
     expect(handedLaunch()).toBeNull();
@@ -414,7 +533,7 @@ describe('[#4610 S5] the successor cannot be named from the request', () => {
   it('stopped instance whose start opened no row: 409 superseded, nothing typed, no row changed; the record handed over is the start’s (empty)', async () => {
     const observed = await namedInBody('reuse');
     expect(observed.status).toBe(409);
-    expect(observed.json).toMatchObject({ code: 'brief_choice', reason: 'superseded' });
+    expect(observed.json).toStrictEqual(refusedBody(observed.a));
     expect(typed(world, 'codex')).toEqual([]);
     expect(observed.after).toStrictEqual(observed.before);
     expect(handedLaunch()).toStrictEqual({ previous: null, openedIds: [] });
