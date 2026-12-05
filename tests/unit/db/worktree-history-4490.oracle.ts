@@ -105,6 +105,22 @@ export const ORACLE_TERMINALS: Readonly<Record<string, OracleTerminal>> = {
   },
 };
 
+/**
+ * v52 runs on a schema where `execution_logs.schedule_id` still declares
+ * `ON DELETE CASCADE` to `scheduled_executions` (v73 drops it). Deleting an
+ * orphaned schedule there would delete its (history) runs, so a state row a
+ * history row reaches through such a key stays until v73 (design §3 "v52 は
+ * history の表を消さない（その時点の schema でも例外にならない）").
+ */
+export const ORACLE_V52_CASCADE_PARENTS: ReadonlyArray<{
+  parent: string;
+  parentColumn: string;
+  child: string;
+  childColumn: string;
+}> = [
+  { parent: 'scheduled_executions', parentColumn: 'id', child: 'execution_logs', childColumn: 'schedule_id' },
+];
+
 /** The five entries that delete a worktree (design §3 入口 5). */
 export const ORACLE_ENTRIES = [
   'sync',
@@ -190,7 +206,19 @@ export function oracleAfter(before: OracleImage, ctx: OracleContext): OracleImag
         }
       }
 
-      if (lifetime === 'state') continue; // gone
+      if (lifetime === 'state') {
+        const heldByHistory =
+          !archives &&
+          ORACLE_V52_CASCADE_PARENTS.some(
+            (link) =>
+              link.parent === table &&
+              (before[link.child] ?? []).some(
+                (child) => child[link.childColumn] === row[link.parentColumn]
+              )
+          );
+        if (heldByHistory) out.push(row);
+        continue; // gone
+      }
       // history
       if (!archives) {
         out.push(row); // v52: left for v73

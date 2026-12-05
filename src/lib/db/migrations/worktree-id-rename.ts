@@ -21,6 +21,7 @@ import {
   getWriteGuardedTables,
   type WorktreeChildTable,
 } from './worktree-child-tables';
+import { retireWorktreeChildRows } from './worktree-archive';
 
 /** Whether `worktree_aliases` exists in this database. */
 function hasAliasTable(db: Database.Database): boolean {
@@ -73,29 +74,23 @@ export function recordWorktreeAliasRow(
 }
 
 /**
- * Delete every child row pointing at any of `worktreeIds`.
+ * Retire every child row pointing at any of `worktreeIds`, before the parent
+ * rows are deleted.
  *
- * Deliberately covers *all* deletable child tables, not just the FK-less ones:
- * doing so makes deletion correct even when `PRAGMA foreign_keys` is off, and
- * the extra statements against CASCADE tables remove rows that would have been
- * removed anyway. Append-only ledgers are skipped (see getWriteGuardedTables).
- * Must run before the parent row is deleted (Issue #1621).
+ * Issue #4490: "retire" is no longer "delete". `state` children are deleted
+ * (doing so for the CASCADE tables too keeps deletion correct when
+ * `PRAGMA foreign_keys` is off); `history` children stay, re-pointed to an
+ * archive ID with their in-flight columns closed; append-only ledgers are not
+ * written. See `retireWorktreeChildRows` in `worktree-archive.ts` (Issue #1621
+ * for the enumeration it walks).
  */
 export function deleteWorktreeChildRows(
   db: Database.Database,
   worktreeIds: string[],
-  children: WorktreeChildTable[] = getWorktreeChildTables(db)
+  children: WorktreeChildTable[] = getWorktreeChildTables(db),
+  now: number = Date.now()
 ): void {
-  if (worktreeIds.length === 0) return;
-
-  const { noDelete } = getWriteGuardedTables(db);
-  const placeholders = worktreeIds.map(() => '?').join(',');
-  for (const { table, column } of children) {
-    if (noDelete.has(table)) continue;
-    db.prepare(
-      `DELETE FROM "${table}" WHERE "${column}" IN (${placeholders})`
-    ).run(...worktreeIds);
-  }
+  retireWorktreeChildRows(db, worktreeIds, now, children);
 }
 
 /**
@@ -159,11 +154,13 @@ export function renameWorktreeIdPreservingChildren(
         `UPDATE OR IGNORE "${table}" SET "${column}" = ? WHERE "${column}" = ?`
       ).run(newId, oldId);
     }
-    // Conflicting leftovers are dropped explicitly rather than left to CASCADE:
+    // Conflicting leftovers are retired explicitly rather than left to CASCADE:
     // tables without a foreign key never cascade, so relying on the parent
-    // delete alone would strand their rows on a dead ID (#1621).
+    // delete alone would strand their rows on a dead ID (#1621). Issue #4490:
+    // a history leftover (a memo whose position the destination holds, a launch
+    // record of the same session) is kept under an archive of `oldId`.
     hooks.beforeDropLeftovers?.(oldId);
-    deleteWorktreeChildRows(db, [oldId], allChildren);
+    deleteWorktreeChildRows(db, [oldId], allChildren, now);
     db.prepare('DELETE FROM worktrees WHERE id = ?').run(oldId);
     recordWorktreeAliasRow(db, oldId, newId, now);
     return;
