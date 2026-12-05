@@ -266,8 +266,10 @@ and reject it here. Check the Execution Log for the result.
 
 #### opencode run options (Issue #2044)
 
-The CLI Tool column accepts a **flag list** for `opencode` and `opencode-v2` only (every other tool
-keeps the three tokens `<tool> --model <name>` as before; `TOOLS_WITH_RUN_OPTIONS`, Issue #2982).
+The CLI Tool column accepts a **flag list** for `opencode` and `opencode-v2` only. Apart from the flag
+list, `copilot`, `opencode` and `opencode-v2` are the three that accept `<tool> --model <name>`
+(`TOOLS_WITH_MODEL_SUPPORT`); any other tool cannot take an extra option at all
+(`TOOLS_WITH_RUN_OPTIONS`, Issue #2982).
 
 | Flag | What opencode receives | Example |
 |------|------------------------|---------|
@@ -297,6 +299,9 @@ keeps the three tokens `<tool> --model <name>` as before; `TOOLS_WITH_RUN_OPTION
 > resolved through its own path, and no other tool's launch arguments change.
 > The path is pinned by `tests/integration/schedule-opencode-run-options-2044.test.ts`; the design
 > rationale is in `docs/design/opencode-server-live-verification.md` §15.7.
+
+The `--variant` note and the arguments `opencode run` receives above are v1 (`opencode`)'s; for v2
+(`opencode-v2`), see [opencode-v2 run options](#opencode-v2-run-options-issue-2982).
 
 > **Note:** opencode became a value of `commandmate report generate --tool` (Issue #2044).
 > `SUMMARY_ALLOWED_TOOLS` is claude / codex / copilot / antigravity / opencode / opencode-v2, and the default is still `claude`.

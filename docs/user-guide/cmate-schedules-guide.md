@@ -262,8 +262,9 @@ CommandMate は書式を推測して拒否することはしません）。実�
 
 #### opencode の run オプション（Issue #2044）
 
-CLI Tool 列は `opencode` と `opencode-v2` に限り**フラグの並び**を受け付けます（他のツールは従来どおり
-`<tool> --model <name>` の 3 トークンのみ。`TOOLS_WITH_RUN_OPTIONS`、Issue #2982）。
+CLI Tool 列は `opencode` と `opencode-v2` に限り**フラグの並び**を受け付けます。フラグの並びの外では、
+`copilot` と `opencode` と `opencode-v2` の 3 つだけが `<tool> --model <name>` を受け付け（`TOOLS_WITH_MODEL_SUPPORT`）、
+残りのツールは追加の指定を書けません（`TOOLS_WITH_RUN_OPTIONS`、Issue #2982）。
 
 | フラグ | opencode 側 | 例 |
 |--------|-------------|-----|
@@ -290,6 +291,9 @@ CLI Tool 列は `opencode` と `opencode-v2` に限り**フラグの並び**を�
 > 従来どおり別経路で解決され、他のツールの起動引数も変わりません。
 > 経路の固定は `tests/integration/schedule-opencode-run-options-2044.test.ts`、
 > 設計上の理由は `docs/design/opencode-server-live-verification.md` §15.7 を参照してください。
+
+上の `--variant` と `opencode run` に渡る引数の話は v1（`opencode`）のもので、v2（`opencode-v2`）は
+[opencode-v2 の実行オプション](#opencode-v2-の実行オプションissue-2982) を見てください。
 
 > **Note:** `commandmate report generate --tool` に opencode が入りました（Issue #2044）。
 > `SUMMARY_ALLOWED_TOOLS` は claude / codex / copilot / antigravity / opencode / opencode-v2 で、既定は `claude` のままです。

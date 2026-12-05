@@ -12,7 +12,8 @@ This guide describes how to verify CommandMate's operation.
 4. [API Endpoint Testing](#api-endpoint-testing)
 5. [WebSocket Testing](#websocket-testing)
 6. [UI Verification](#ui-verification)
-7. [Troubleshooting](#troubleshooting)
+7. [Test Pitfalls](#test-pitfalls)
+8. [Troubleshooting](#troubleshooting)
 
 ## Environment Preparation
 
@@ -586,8 +587,8 @@ expected value → replace → confirm the old pattern is 0 and the new pattern 
 ### Verification with a real TUI and tmux
 
 - Only `tmux -L <dedicated socket>` isolates. Agents run inside a tmux pane, so `$TMUX` always
-  points at the production server, and environment variables that change to a temporary directory
-  are ignored. Do not run subcommands that stop the whole server without a socket ([contract.md
+  points at the production server, and environment variables that move the temporary directory are
+  ignored. Do not run subcommands that stop the whole server without a socket ([contract.md
   2-5](../../orchestrate/contract.md). `tests/unit/config/tmux-live-test-safety.test.ts` rejects the
   forbidden spellings in `tests/`, `scripts/`, `docs/`, `.claude/` and so on, so it also catches you
   when you write the procedure into a document)
@@ -616,8 +617,8 @@ expected value → replace → confirm the old pattern is 0 and the new pattern 
   on `No, exit`, and Enter as-is ends claude (the same reason `resolveClaudeTrustDialogKeys` reads the
   distance between the cursor and the `Yes` line from the screen). Check the cursor's line in the
   capture, move with Up/Down to `Yes, I trust this folder`, and confirm with Enter (the same
-  procedure as "tmux runs a private server in a normal environment" in
-  [uat-isolation.md](../user-guide/uat-isolation.md)). Do not send commands that change settings
+  procedure as "tmux runs a private server in a normal environment" in the ja guide,
+  [uat-isolation.md](../../user-guide/uat-isolation.md)). Do not send commands that change settings
   (`/model` and so on). While the dialog is up, the `send-keys` string appears nowhere and is eaten
 - A detection parser fixture built from the Issue's prose makes the fixture and the parser agree with
   each other, so both unit and e2e stay green while the real machine breaks (row order, CLI version
