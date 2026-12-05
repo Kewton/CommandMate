@@ -266,10 +266,11 @@ and reject it here. Check the Execution Log for the result.
 
 #### opencode run options (Issue #2044)
 
-The CLI Tool column accepts a **flag list** for `opencode` and `opencode-v2` only. Apart from the flag
-list, `copilot`, `opencode` and `opencode-v2` are the three that accept `<tool> --model <name>`
-(`TOOLS_WITH_MODEL_SUPPORT`); any other tool cannot take an extra option at all
+The CLI Tool column accepts a **flag list** for `opencode` and `opencode-v2` only
 (`TOOLS_WITH_RUN_OPTIONS`, Issue #2982).
+Outside the flag list, only `copilot` takes `<tool> --model <name>` in three tokens
+(`TOOLS_WITH_MODEL_SUPPORT`).
+Any other tool cannot take an extra option at all (`TOOLS_WITH_MODEL_SUPPORT`).
 
 | Flag | What opencode receives | Example |
 |------|------------------------|---------|

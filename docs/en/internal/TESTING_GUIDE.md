@@ -617,7 +617,7 @@ expected value → replace → confirm the old pattern is 0 and the new pattern 
   on `No, exit`, and Enter as-is ends claude (the same reason `resolveClaudeTrustDialogKeys` reads the
   distance between the cursor and the `Yes` line from the screen). Check the cursor's line in the
   capture, move with Up/Down to `Yes, I trust this folder`, and confirm with Enter (the same
-  procedure as "tmux runs a private server in a normal environment" in the ja guide,
+  procedure as the ja guide's section 「tmux は私設のサーバーを通常の環境で起こす」,
   [uat-isolation.md](../../user-guide/uat-isolation.md)). Do not send commands that change settings
   (`/model` and so on). While the dialog is up, the `send-keys` string appears nowhere and is eaten
 - A detection parser fixture built from the Issue's prose makes the fixture and the parser agree with

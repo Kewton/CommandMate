@@ -262,9 +262,9 @@ CommandMate は書式を推測して拒否することはしません）。実�
 
 #### opencode の run オプション（Issue #2044）
 
-CLI Tool 列は `opencode` と `opencode-v2` に限り**フラグの並び**を受け付けます。フラグの並びの外では、
-`copilot` と `opencode` と `opencode-v2` の 3 つだけが `<tool> --model <name>` を受け付け（`TOOLS_WITH_MODEL_SUPPORT`）、
-残りのツールは追加の指定を書けません（`TOOLS_WITH_RUN_OPTIONS`、Issue #2982）。
+CLI Tool 列は `opencode` と `opencode-v2` に限り**フラグの並び**を受け付けます（`TOOLS_WITH_RUN_OPTIONS`、Issue #2982）。
+フラグの並びの外で `<tool> --model <name>` の 3 トークンを受け付けるのは、`TOOLS_WITH_MODEL_SUPPORT` のうち `copilot` だけです。
+残りのツールは追加の指定を書けません（`TOOLS_WITH_MODEL_SUPPORT`）。
 
 | フラグ | opencode 側 | 例 |
 |--------|-------------|-----|

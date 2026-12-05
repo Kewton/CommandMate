@@ -1,16 +1,13 @@
 /**
  * The docs must say what the modules they describe actually do (Issues #4740, #4412).
  *
- * Every expected value is imported from the module that owns it (`resolveCaptureSpec()`,
- * `TOOLS_WITH_RUN_OPTIONS`, `TOOLS_WITH_MODEL_SUPPORT`, ...) and compared with the value taken out
- * of the prose, so a change in the source turns the doc red instead of a literal here going stale.
- * A translation is compared with the Japanese original (headings, fences, table cells, bullets),
- * not with a number written in this file.
- *
- * Every check is also run on the text before the fix (cced88ff8) and must say "broken" there —
- * through the same function and the same regular expression the real check uses — so a check that
- * always says "fine" cannot pass. Nothing under the repository is rewritten: the pre-fix text and
- * scratch input live in strings and in `os.tmpdir()` files removed in `afterEach`.
+ * The expected values come from the module that owns them (`resolveCaptureSpec()`,
+ * `TOOLS_WITH_RUN_OPTIONS`, `TOOLS_WITH_MODEL_SUPPORT`, ...), and a translation is compared with the
+ * Japanese original (headings, fences, table cells, bullets). Each check that this change fixes is
+ * also shown failing on a broken copy (a string or an `os.tmpdir()` file removed in `afterEach`),
+ * through the same function the real check uses, so a check that always says "fine" cannot pass.
+ * The pre-fix capture paragraph is the real text from `cced88ff8`. Nothing under the repository is
+ * rewritten.
  *
  * @vitest-environment node
  */
@@ -27,7 +24,6 @@ import { TOOLS_WITH_MODEL_SUPPORT, TOOLS_WITH_RUN_OPTIONS } from '@/lib/cmate-cl
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const read = (relative: string): string => fs.readFileSync(path.join(REPO_ROOT, relative), 'utf8');
 
-/** The constant each tool's `statusLines` comes from; every other tool falls to the shared one. */
 /** The `statusLines` of every tool in `CLI_TOOL_IDS`, from `resolveCaptureSpec()` itself. */
 const CAPTURE_SPEC = Object.fromEntries(
   CLI_TOOL_IDS.map((tool) => [tool, resolveCaptureSpec(tool).statusLines]),
@@ -66,19 +62,34 @@ function section(text: string, start: string, end: string): string {
   return text.slice(from, to);
 }
 
-/** Which of `ids` are named as a code span in `text`, in the order of `ids`. */
-function namedIn(ids: readonly string[], text: string): string[] {
-  return ids.filter((id) => text.includes('`' + id + '`'));
+/**
+ * The sentences of `text`, each kept whole across line wrapping.
+ *
+ * Japanese sentences end at `。` with no space after it; English ends at `. ` (a `.` inside a path or
+ * a version such as `§15.4` has no space after it and does not split).
+ */
+function sentences(text: string): string[] {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat
+    .split(/(?<=。)|(?<=\.)\s+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.length > 0);
 }
 
-/** The flag-list tools named in the run-options intro. */
-function flagListTools(text: string): string[] {
-  return namedIn([...TOOLS_WITH_RUN_OPTIONS], text);
+/** The single sentence in `text` that contains `marker`, or undefined. */
+function sentenceWith(text: string, marker: string): string | undefined {
+  return sentences(text).find((sentence) => sentence.includes(marker));
 }
 
-/** The `--model` tools named in the run-options intro (NOT limited to the flag list). */
-function modelTools(text: string): string[] {
-  return namedIn([...TOOLS_WITH_MODEL_SUPPORT], text);
+/**
+ * The `CLI_TOOL_IDS` members written as `` `id` `` inside `sentence`, as a sorted set.
+ *
+ * The whole set is collected — not "is this name present?" — so a missing name and an extra name
+ * both turn the comparison red. A missing sentence (undefined) is a failure on the caller's side.
+ */
+function toolsIn(sentence: string | undefined): string[] {
+  expect(sentence, 'the sentence was not found').toBeDefined();
+  return CLI_TOOL_IDS.filter((id) => sentence!.includes('`' + id + '`')).sort();
 }
 
 /** The `| cell |` bodies of every table row, separator rows dropped and cells trimmed. */
@@ -145,8 +156,7 @@ function capturePairs(text: string): Record<string, { constant: string; rows: nu
   const fallback = clauses.find((clause) => clause.tools.length === 0);
   const pairs: Record<string, { constant: string; rows: number }> = {};
   for (const tool of CLI_TOOL_IDS) {
-    const clause =
-      clauses.find((candidate) => candidate.tools.includes(tool)) ?? fallback;
+    const clause = clauses.find((candidate) => candidate.tools.includes(tool)) ?? fallback;
     if (clause) pairs[tool] = { constant: clause.constant, rows: clause.rows };
   }
   return pairs;
@@ -193,7 +203,15 @@ function githubSlug(heading: string): string {
     .replace(/\s+/g, '-');
 }
 
-/** The `##` headings in document order, with an emoji/marker prefix stripped (the ja TOC heads one). */
+/** The text of every `##` … `######` heading, in document order. */
+function headings(text: string): string[] {
+  return text
+    .split('\n')
+    .filter((line) => /^#{2,6} /.test(line))
+    .map((line) => line.replace(/^#{2,6} /, ''));
+}
+
+/** The `##` headings (after the leading emoji marker), in document order. */
 function h2Headings(text: string): string[] {
   return text
     .split('\n')
@@ -206,11 +224,24 @@ function tocEntries(text: string): string[] {
   return [...text.matchAll(/^\d+\.\s*\[[^\]]+\]\(#([^)]+)\)/gm)].map((match) => match[1]);
 }
 
-/** Whether `entries` appears in `sequence` in the same order (not necessarily adjacent). */
-function isSubsequence(entries: readonly string[], sequence: readonly string[]): boolean {
-  let i = 0;
-  for (const item of sequence) if (i < entries.length && item === entries[i]) i++;
-  return i === entries.length;
+/**
+ * The 1-based index of the `##` heading each TOC anchor points at.
+ *
+ * An anchor that resolves to no `##` heading is a broken link and fails the caller (the index would
+ * be -1). Comparing the index sequence with the ja one checks both order and which section is meant.
+ */
+function tocTargetIndexes(toc: readonly string[], headingsList: readonly string[]): number[] {
+  const slugs = headingsList.map(githubSlug);
+  return toc.map((anchor) => {
+    const index = slugs.indexOf(anchor);
+    expect(index, `TOC anchor #${anchor} matches no ## heading`).toBeGreaterThanOrEqual(0);
+    return index + 1;
+  });
+}
+
+/** Every `[...](#anchor)` link target in `text`. */
+function anchorTargets(text: string): string[] {
+  return [...text.matchAll(/\]\(#([^)]+)\)/g)].map((match) => match[1]);
 }
 
 /** The 5-1 `issue` row of the catalog-reconcile skill, if present. */
@@ -224,6 +255,10 @@ const SCHEDULES_EN = 'docs/en/user-guide/cmate-schedules-guide.md';
 const TESTING_JA = 'docs/internal/TESTING_GUIDE.md';
 const TESTING_EN = 'docs/en/internal/TESTING_GUIDE.md';
 
+/** The real paragraph at `cced88ff8:docs/design/multi-agent-state-architecture.md` (line 641). */
+const PRE_FIX_CAPTURE_PARAGRAPH =
+  '- **`captureSpec()` の消費者は 2 つある（DR3-014・#1933 で解消済み）**: `captureSessionOutput` に加えて **`src/lib/session/worktree-status-helper.ts`**（sidebar / 一覧 API の状態検出。`captureSessionOutput` を通らない）が「ツール別 capture 行数」を必要とする。初版はこれを同ファイル内の private な `getStatusCaptureLines`（opencode → `OPENCODE_PANE_HEIGHT` / gemini → `GEMINI_PANE_HEIGHT` / その他 → `STATUS_DETECTION_CAPTURE_LINES`）が第 2 の場所で決めていたが、**#1933 がこの関数を削除し、両消費者とも `resolveCaptureSpec()`（`src/lib/cli-tools/capture-spec.ts`）を読むようにした**ので、pane geometry の定義は 1 箇所になっている。';
+
 describe('capture rows name every tool with the constant resolveCaptureSpec gives it (#4740)', () => {
   const currentRule = (body: string): string => {
     const line = body.split('\n').find((candidate) => candidate.includes('の消費者は 2 つある'));
@@ -236,27 +271,65 @@ describe('capture rows name every tool with the constant resolveCaptureSpec give
     expect(capturePairs(currentRule(read(CAPTURE_ARCH_DOC)))).toEqual(expectedCapturePairs());
   });
 
-  it('positive control: the pre-fix rule (cced88ff8) fails the same comparison', () => {
-    const preFix =
-      '現在の `resolveCaptureSpec()` は opencode に `OPENCODE_PANE_HEIGHT`（200）、' +
-      'gemini に `GEMINI_PANE_HEIGHT`（200）、その他に `STATUS_DETECTION_CAPTURE_LINES`（1000）を返す。';
-    expect(capturePairs(preFix)).not.toEqual(expectedCapturePairs());
+  it('positive control: the real pre-fix paragraph (cced88ff8) fails on the missing opencode-v2', () => {
+    expect(capturePairs(PRE_FIX_CAPTURE_PARAGRAPH)).not.toEqual(expectedCapturePairs());
+    // The distinguishing gap this change fills is opencode-v2's clause.
+    expect(capturePairs(PRE_FIX_CAPTURE_PARAGRAPH)['opencode-v2']).toBeUndefined();
   });
 });
 
-describe('the schedules guide names every tool that takes a flag list (#4740)', () => {
-  it('the ja intro names exactly the TOOLS_WITH_RUN_OPTIONS members', () => {
-    const intro = section(
-      read(SCHEDULES_JA),
-      '#### opencode の run オプション（Issue #2044）',
-      '| フラグ |',
-    );
-    expect(flagListTools(intro)).toEqual([...TOOLS_WITH_RUN_OPTIONS]);
+describe('the run-options intro states the three ways a CLI Tool cell is written (#4740)', () => {
+  const jaIntro = (): string =>
+    section(read(SCHEDULES_JA), '#### opencode の run オプション（Issue #2044）', '| フラグ |');
+  const enIntro = (): string =>
+    section(read(SCHEDULES_EN), '#### opencode run options (Issue #2044)', '| Flag |');
+
+  /** (a) the flag-list sentence in either language. */
+  const jaFlag = (intro: string): string | undefined => sentenceWith(intro, 'フラグの並び');
+  const enFlag = (intro: string): string | undefined => sentenceWith(intro, 'flag list');
+  /** (b) the `--model` sentence in either language. */
+  const modelSentence = (intro: string): string | undefined => sentenceWith(intro, '--model');
+
+  /** (b) the tools that take `<tool> --model <name>` outside the flag list: the Set minus (a). */
+  const modelOnly = (): string[] =>
+    [...TOOLS_WITH_MODEL_SUPPORT].filter((tool) => !TOOLS_WITH_RUN_OPTIONS.has(tool)).sort();
+
+  it('the ja flag-list sentence names exactly TOOLS_WITH_RUN_OPTIONS', () => {
+    expect(toolsIn(jaFlag(jaIntro()))).toEqual([...TOOLS_WITH_RUN_OPTIONS].sort());
   });
 
-  it('positive control: the pre-fix ja sentence names opencode alone', () => {
-    const preFix = 'CLI Tool 列は `opencode` に限り**フラグの並び**を受け付けます。\n';
-    expect(flagListTools(preFix)).not.toEqual([...TOOLS_WITH_RUN_OPTIONS]);
+  it('the en flag-list sentence names exactly TOOLS_WITH_RUN_OPTIONS', () => {
+    expect(toolsIn(enFlag(enIntro()))).toEqual([...TOOLS_WITH_RUN_OPTIONS].sort());
+  });
+
+  it('the ja --model sentence names exactly the non-flag-list model tools', () => {
+    expect(toolsIn(modelSentence(jaIntro()))).toEqual(modelOnly());
+  });
+
+  it('the en --model sentence names exactly the non-flag-list model tools', () => {
+    expect(toolsIn(modelSentence(enIntro()))).toEqual(modelOnly());
+  });
+
+  // The five breakages named in the re-instruction, on strings (the working tree is untouched).
+  it('breakage: the ja flag sentence naming `opencode` alone goes red', () => {
+    const broken = sentences(
+      'CLI Tool 列は `opencode` に限り**フラグの並び**を受け付けます（`TOOLS_WITH_RUN_OPTIONS`、Issue #2982）。',
+    )[0];
+    expect(toolsIn(broken)).not.toEqual([...TOOLS_WITH_RUN_OPTIONS].sort());
+  });
+
+  it('breakage: the en flag sentence naming `opencode` and `gemini` goes red', () => {
+    const broken = sentences(
+      'The CLI Tool column accepts a **flag list** for `opencode` and `gemini` only (`TOOLS_WITH_RUN_OPTIONS`, Issue #2982).',
+    )[0];
+    expect(toolsIn(broken)).not.toEqual([...TOOLS_WITH_RUN_OPTIONS].sort());
+  });
+
+  it('breakage: the ja --model sentence with `claude` and `gemini` added goes red', () => {
+    const broken = sentences(
+      'フラグの並びの外で `<tool> --model <name>` の 3 トークンを受け付けるのは、`TOOLS_WITH_MODEL_SUPPORT` のうち `copilot` と `claude` と `gemini` だけです。',
+    )[0];
+    expect(toolsIn(broken)).not.toEqual(modelOnly());
   });
 });
 
@@ -266,54 +339,40 @@ describe('the en schedules guide carries the v1 run-options section like the ja 
   const en = (): string =>
     section(read(SCHEDULES_EN), '#### opencode run options (Issue #2044)', '### vibe-local');
 
-  it('names exactly the TOOLS_WITH_RUN_OPTIONS members', () => {
-    const intro = section(read(SCHEDULES_EN), '#### opencode run options (Issue #2044)', '| Flag |');
-    expect(flagListTools(intro)).toEqual([...TOOLS_WITH_RUN_OPTIONS]);
-  });
-
-  it('has the same code cells, headings, bullets and table rows as the ja section', () => {
+  it('has the same code cells, fences, headings, bullets and table rows as the ja section', () => {
     expect(codeCellSets(en())).toEqual(codeCellSets(ja()));
     expect({
       h4: headingCount(en(), 4),
+      fences: fenceLines(en()),
       bullets: bullets(en()),
       tableRows: tableRows(en()),
     }).toEqual({
       h4: headingCount(ja(), 4),
+      fences: fenceLines(ja()),
       bullets: bullets(ja()),
       tableRows: tableRows(ja()),
     });
   });
 
-  it('both sections tell the reader the variant note is v1 and point v2 to its own section', () => {
-    // The sentence names the v2 section, so a v1-only rule is not read as v2's.
-    expect(ja()).toContain('opencode-v2 の実行オプション');
-    expect(en()).toContain('opencode-v2 run options');
-  });
-});
-
-describe('both guides limit the other tools to <tool> --model <name> (#4740)', () => {
-  it('the ja section names exactly the TOOLS_WITH_MODEL_SUPPORT members', () => {
-    const intro = section(
-      read(SCHEDULES_JA),
-      '#### opencode の run オプション（Issue #2044）',
-      '| フラグ |',
-    );
-    expect(modelTools(intro)).toEqual([...TOOLS_WITH_MODEL_SUPPORT]);
+  it('breakage: adding one fence to the en v1 section goes red', () => {
+    const withFence = `${en()}\n\`\`\`text\n\`\`\`\n`;
+    expect(fenceLines(withFence)).not.toEqual(fenceLines(ja()));
   });
 
-  it('the en section names exactly the TOOLS_WITH_MODEL_SUPPORT members', () => {
-    const intro = section(
-      read(SCHEDULES_EN),
-      '#### opencode run options (Issue #2044)',
-      '| Flag |',
-    );
-    expect(modelTools(intro)).toEqual([...TOOLS_WITH_MODEL_SUPPORT]);
-  });
-
-  it('positive control: a sentence naming only the flag-list tools fails the same comparison', () => {
-    expect(modelTools('`opencode` と `opencode-v2` に限り**フラグの並び**')).not.toEqual([
-      ...TOOLS_WITH_MODEL_SUPPORT,
-    ]);
+  it('both v1 sections point at the v2 section through an anchor that exists as a heading', () => {
+    for (const [guide, body] of [
+      [SCHEDULES_JA, ja()],
+      [SCHEDULES_EN, en()],
+    ] as const) {
+      expect(body).toContain('opencode-v2');
+      const anchors = anchorTargets(body);
+      // The pointer sentence carries at least one anchor, and every anchor resolves to a heading.
+      expect(anchors.length).toBeGreaterThan(0);
+      const slugs = new Set(headings(read(guide)).map(githubSlug));
+      for (const anchor of anchors) {
+        expect(slugs.has(anchor), `anchor #${anchor} matches no heading in ${guide}`).toBe(true);
+      }
+    }
   });
 });
 
@@ -410,26 +469,23 @@ describe('the en internal guides and release guide match their ja originals (#44
   });
 });
 
-describe('the en TESTING_GUIDE table of contents lists its ## headings in order (#4412)', () => {
-  it('keeps the ja TOC’s entry count and links to ## headings in their order', () => {
+describe('the en TESTING_GUIDE table of contents lists the same ## headings as the ja one (#4412)', () => {
+  it('each entry points at the ## heading with the same number as in the ja TOC', () => {
     const ja = read(TESTING_JA);
     const en = read(TESTING_EN);
-    const jaHeadings = h2Headings(ja).map(githubSlug);
-    const enHeadings = h2Headings(en).map(githubSlug);
-    const enEntries = tocEntries(en);
-    // Every TOC link names a ## heading, in the order the headings appear.
-    expect(isSubsequence(enEntries, enHeadings)).toBe(true);
-    // Same number of entries as the ja TOC (which skips some ## headings too).
-    expect(enEntries.length).toEqual(tocEntries(ja).length);
-    // The new entry sits at the same position as the ja section it translates.
-    expect(enHeadings.indexOf('test-pitfalls')).toEqual(
-      jaHeadings.indexOf(githubSlug('テストの落とし穴')),
-    );
+    const jaIndexes = tocTargetIndexes(tocEntries(ja), h2Headings(ja));
+    const enIndexes = tocTargetIndexes(tocEntries(en), h2Headings(en));
+    // Every TOC link resolves to a real `##` heading, and the numbers match the ja TOC entry for entry.
+    expect(enIndexes).toEqual(jaIndexes);
+    // The new entry targets Test Pitfalls, which is a real `##` heading.
+    expect(h2Headings(en).map(githubSlug)).toContain('test-pitfalls');
   });
 
-  it('positive control: the pre-fix en TOC has one fewer entry than the ja TOC', () => {
-    const preFixToc = read(TESTING_EN).replace(/^\d+\. \[Test Pitfalls\]\(#test-pitfalls\)\n/m, '');
-    expect(tocEntries(preFixToc).length).not.toEqual(tocEntries(read(TESTING_JA)).length);
+  it('breakage: entry 8 pointing at #performance-checks goes red', () => {
+    const en = read(TESTING_EN).replace('(#troubleshooting)', '(#performance-checks)');
+    expect(tocTargetIndexes(tocEntries(en), h2Headings(en))).not.toEqual(
+      tocTargetIndexes(tocEntries(read(TESTING_JA)), h2Headings(read(TESTING_JA))),
+    );
   });
 });
 
@@ -466,13 +522,6 @@ describe('extraction controls (#4740)', () => {
     return fs.readFileSync(file, 'utf8');
   };
 
-  it('positive control: the pre-fix capture sentence names only opencode', () => {
-    const old =
-      '現在の `resolveCaptureSpec()` は opencode に `OPENCODE_PANE_HEIGHT`（200）、' +
-      'gemini に `GEMINI_PANE_HEIGHT`（200）、その他に `STATUS_DETECTION_CAPTURE_LINES`（1000）を返す。';
-    expect(capturePairs(tmp('old.md', old))).not.toEqual(expectedCapturePairs());
-  });
-
   it('negative control: the fixed capture sentence yields the source rows', () => {
     const fixed =
       '現在の `resolveCaptureSpec()` は `opencode` と `opencode-v2` に `OPENCODE_PANE_HEIGHT`（200）、' +
@@ -480,14 +529,9 @@ describe('extraction controls (#4740)', () => {
     expect(capturePairs(tmp('new.md', fixed))).toEqual(expectedCapturePairs());
   });
 
-  it('the model-tools reader splits the three ids and ignores the flag-list names', () => {
-    expect(modelTools('`copilot` と `opencode` と `opencode-v2` の 3 つだけ')).toEqual([
-      ...TOOLS_WITH_MODEL_SUPPORT,
-    ]);
-    // A sentence naming only the flag-list tools is missing `copilot`, so it is not the model set.
-    expect(modelTools('`opencode` と `opencode-v2` に限り**フラグの並び**')).not.toEqual([
-      ...TOOLS_WITH_MODEL_SUPPORT,
-    ]);
+  it('the models-only set is exactly the model tools outside the flag list (copilot)', () => {
+    const modelOnly = [...TOOLS_WITH_MODEL_SUPPORT].filter((tool) => !TOOLS_WITH_RUN_OPTIONS.has(tool));
+    expect(modelOnly.sort()).toEqual(['copilot']);
   });
 
   it('the TOC reader drops a removed entry', () => {
@@ -500,5 +544,10 @@ describe('extraction controls (#4740)', () => {
       ['--title "…"'],
       ['--agent', '--model'],
     ]);
+  });
+
+  it('the sentence reader splits on a full stop and keeps a wrapped sentence whole', () => {
+    expect(sentences('A row\nwraps here. Next one.')).toEqual(['A row wraps here.', 'Next one.']);
+    expect(sentences('あ。い。')).toEqual(['あ。', 'い。']);
   });
 });
