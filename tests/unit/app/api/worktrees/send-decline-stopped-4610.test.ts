@@ -348,11 +348,16 @@ async function run(row: Record<string, unknown>): Promise<Observation> {
       case 'worktree_remade':
         recreateWorktree(world);
         return;
+      case 'claimed_and_remade':
+        world.db.prepare("UPDATE session_brief_boundaries SET state = 'claimed', claim_token = ? WHERE id = ?").run(SEEDED_TOKEN, b);
+        removeAgentInstance(world.db, WT, 'codex');
+        rosterCodex();
+        return;
       default:
         return;
     }
   };
-  if (['other_takes_b', 'seeded_claim', 'instance_remade', 'a_to_b', 'mode_off', 'inject_off', 'membership', 'worktree_remade'].includes(change)) {
+  if (['other_takes_b', 'seeded_claim', 'instance_remade', 'a_to_b', 'mode_off', 'inject_off', 'membership', 'worktree_remade', 'claimed_and_remade'].includes(change)) {
     let done = false;
     vi.mocked(savePendingAssistantResponse).mockImplementation(async () => {
       if (done) return null;

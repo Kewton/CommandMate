@@ -100,7 +100,10 @@ export const OTHER_WORKTREE = 'wt-other';
  *  - `a_to_b`: a new row C opens (B → C) → `superseded`;
  *  - `mode_off` → `off`; `inject_off` → `disabled`; `membership` (HEAD moves) → `settings_changed`;
  *  - `worktree_remade`: the worktree is deleted and made again under the same id → `worktree_changed`
- *    (the delete takes the worktree's rows with it, A included: the 409's `boundary` is `null`).
+ *    (the delete takes the worktree's rows with it, A included: the 409's `boundary` is `null`);
+ *  - `claimed_and_remade`: both at once — another process's claim is put on B and the instance is
+ *    made again → `incarnation_changed` (the predicate reads the instance, condition 4, before the
+ *    row's state, condition 5).
  * And two stops of the plan itself, after it took B:
  *  - `inject_off_before`: `injectOnStart` is off before the request → `disabled`;
  *  - `instance_remade_before_plan`: the instance is made again after the start, before the plan →
@@ -118,6 +121,7 @@ export type Change =
   | 'inject_off'
   | 'membership'
   | 'worktree_remade'
+  | 'claimed_and_remade'
   | 'inject_off_before'
   | 'instance_remade_before_plan';
 export const CHANGES: readonly Change[] = [
@@ -130,12 +134,13 @@ export const CHANGES: readonly Change[] = [
   'inject_off',
   'membership',
   'worktree_remade',
+  'claimed_and_remade',
   'inject_off_before',
   'instance_remade_before_plan',
 ];
 /** Whether a change runs with `codex` on the roster (made again under the same id). */
 export function onRosterFor(change: Change): boolean {
-  return change === 'instance_remade' || change === 'instance_remade_before_plan';
+  return change === 'instance_remade' || change === 'instance_remade_before_plan' || change === 'claimed_and_remade';
 }
 /**
  * Every reason the final reading's one predicate (and the plan's stops) can answer once the successor
@@ -402,6 +407,9 @@ export function expectedObservation(input: Record<string, unknown>): Observation
       case 'seeded_claim':
         Object.assign(current, { state: 'claimed', claimToken: 'seeded' });
         return refusedWith('claimed', aImage());
+      case 'claimed_and_remade':
+        Object.assign(current, { state: 'claimed', claimToken: 'seeded' });
+        return refusedWith('incarnation_changed', aImage());
     }
   }
 
