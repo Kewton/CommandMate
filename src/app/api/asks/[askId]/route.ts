@@ -11,6 +11,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { readAskAttribution } from '@/lib/ask/ask-correlation';
 import { isAskId } from '@/lib/ask/envelope';
 import { refreshAskFromReader } from '@/lib/ask/ask-refresh';
@@ -30,6 +31,8 @@ export async function GET(
       return NextResponse.json({ error: 'Invalid ask ID format' }, { status: 400 });
     }
     const db = getDbInstance();
+    // Issue #4490: the ask of a deleted worktree is kept, not referenced (nor refreshed).
+    if (isArchivedRecord(db, 'ask', askId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
     const answer = await readAskAttribution(db, askId, (row) => refreshAskFromReader(db, row));
     if (!answer) {
       return NextResponse.json({ error: 'Ask not found' }, { status: 404 });

@@ -12,6 +12,7 @@
 
 import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
+import { liveWorktreeSql } from './migrations/worktree-archive';
 
 /**
  * Progress state of a worktree ToDo (Issue #1032).
@@ -230,6 +231,9 @@ export function updateTodo(
 
 /**
  * Delete a todo by ID.
+ *
+ * Issue #4490: a row of a deleted worktree (archive ID) is history; a delete by
+ * id does not reach it.
  */
 export function deleteTodo(
   db: Database.Database,
@@ -237,7 +241,7 @@ export function deleteTodo(
 ): void {
   const stmt = db.prepare(`
     DELETE FROM worktree_todos
-    WHERE id = ?
+    WHERE id = ? AND ${liveWorktreeSql('worktree_id')}
   `);
 
   stmt.run(todoId);

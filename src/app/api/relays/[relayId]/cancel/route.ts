@@ -10,6 +10,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { withdrawRelay } from '@/lib/relay/relay-service';
 import { createLogger } from '@/lib/logger';
 
@@ -28,8 +29,12 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid relay ID format' }, { status: 400 });
     }
 
-    const result = withdrawRelay(getDbInstance(), relayId);
+    const db = getDbInstance();
+    const result = withdrawRelay(db, relayId);
     if (!result.ok && result.reason === 'not_found') {
+      // Issue #4490: a relay of a deleted worktree reads as not found to the
+      // withdraw (nothing is written); the answer tells it apart.
+      if (isArchivedRecord(db, 'relay', relayId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
       return NextResponse.json({ error: 'Relay not found' }, { status: 404 });
     }
     if (!result.ok && result.reason === 'delivering') {

@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
+import { liveWorktreeSql } from './migrations/worktree-archive';
 import type { ChatMessage, MessageType, PromptAnsweredBy, PromptData } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { createLogger } from '@/lib/logger';
@@ -618,6 +619,9 @@ export function deleteAllMessages(
  * @param db - Database instance
  * @param messageId - ID of the message to delete
  * @returns True if a message was deleted, false otherwise
+ *
+ * Issue #4490: a row of a deleted worktree (archive ID) is history; a delete by
+ * id does not reach it.
  */
 export function deleteMessageById(
   db: Database.Database,
@@ -625,7 +629,7 @@ export function deleteMessageById(
 ): boolean {
   const stmt = db.prepare(`
     DELETE FROM chat_messages
-    WHERE id = ?
+    WHERE id = ? AND ${liveWorktreeSql('worktree_id')}
   `);
 
   const result = stmt.run(messageId);
