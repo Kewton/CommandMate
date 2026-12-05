@@ -20,8 +20,13 @@
 #     nothing and fails. It never looks a process up by the port alone: whoever
 #     else listens there is left alone.
 #   - The socket directory carries `run-dir`, a pointer back to the state, so
-#     the next `up` (or `cleanup`) can find what a killed run left behind and
-#     stop it the same verified way.
+#     the next `up` (or `cleanup`) can find what a killed run left behind. It
+#     stops a leftover only when every owner the state records (server_pid, its
+#     group, and up_pid — the `up` writes its own pid before it makes the socket
+#     directory) is shown gone; anything alive, unknown or unreadable is kept and
+#     logged (#4683). Taking the lock says nothing about runs under another
+#     CM_RUN_LOCK_DIR, which share the socket base. An `up` whose --run-dir holds
+#     the state of such a run that has not ended refuses before it writes there.
 #   - The shared run lock (run-lock.sh, the machine-wide lock of scripts/lib/machine-lock.sh)
 #     is taken before anything starts and released after the server is gone. The server is
 #     started as the leader of a process group of its own and waits for a signal; the lock's
@@ -412,31 +417,114 @@ remove_socket_dir() {
     rm -rf "$dir"
 }
 
-# cleanup_leftovers — what earlier runs left: their socket directories, and the
-# servers recorded in the state those point to. Called with the lock held, so
-# none of them belongs to a live run of this script.
+# text_get <state text> <key> — state_get over a copy of the state already read (the last value wins).
+text_get() {
+    printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -n 1
+}
+
+# owners_judge <state text> — judges the owners a state records, from a copy the caller read once
+# (#4683): its server_pid, that pid's process group (only in the new form, with lock_token), and the
+# up_pid of the `up` that wrote it. OJ_GONE=1 only when there is at least one owner recorded and every
+# one is gone (lock_obs_kill0 answers ESRCH); otherwise OJ_GONE=0 and OJ_WHY says what was alive, could
+# not be told (EPERM, EIO, a pid that is not a number; a zombie answers alive) or was not recorded.
+OJ_GONE=0
+OJ_WHY=""
+owners_judge() {
+    local text=$1 server_pid up_pid lock_token entry key pid kout n=0
+    OJ_GONE=0
+    OJ_WHY=""
+    server_pid=$(text_get "$text" server_pid)
+    up_pid=$(text_get "$text" up_pid)
+    lock_token=$(text_get "$text" lock_token)
+    for entry in "server_pid:$server_pid" "up_pid:$up_pid"; do
+        key=${entry%%:*}
+        pid=${entry#*:}
+        [ -n "$pid" ] || continue
+        n=$((n + 1))
+        case "$pid" in
+            *[!0-9]*)
+                OJ_WHY="$key '$pid' is not a pid"
+                return 0
+                ;;
+        esac
+        kout=$(lock_obs_kill0 pid "$pid")
+        if [ "$kout" != gone ]; then
+            OJ_WHY="$key $pid is $kout"
+            return 0
+        fi
+    done
+    if [ "$n" -eq 0 ]; then
+        OJ_WHY="no owner recorded (no server_pid, no up_pid)"
+        return 0
+    fi
+    if [ -n "$lock_token" ] && [ -n "$server_pid" ]; then
+        kout=$(lock_obs_kill0 group "-$server_pid")
+        if [ "$kout" != gone ]; then
+            OJ_WHY="process group $server_pid is $kout"
+            return 0
+        fi
+    fi
+    OJ_GONE=1
+}
+
+# cleanup_leftovers — what earlier runs left under the socket base: their socket directories (and the
+# private tmux servers in them), and the state those point to (#4683).
+#
+# Holding the lock does NOT mean every `cmuat-*` is dead: a run under another lock (another
+# CM_RUN_LOCK_DIR) shares the socket base. So a leftover is stopped — its tmux server killed, its
+# directory removed, its state `status=cleaned` — only when the state it points to records owners and
+# every one of them is gone (owners_judge). The state is read once and judged as that copy; nothing is
+# read again to decide what to act on, and no server is signalled (its owners are gone). `status=cleaned`
+# is written only while the state's run_id is still the one judged. Everything that cannot be read or
+# told is kept and logged with the directory to remove by hand: an owner alive or unknown, no owner
+# recorded, a `run-dir` pointer unreadable / empty / not absolute, a state missing or unreadable, a
+# state whose sock_dir names another directory (the run dir was used again). Kept is not a failure:
+# returns 0.
 cleanup_leftovers() {
-    local dir run_dir state form rc=0
+    local dir run_dir state copy why run_id
     for dir in "$SOCK_BASE"/cmuat-*-*; do
         [ -d "$dir" ] && [ -O "$dir" ] && [ -f "$dir/run-dir" ] || continue
-        run_dir=$(cat "$dir/run-dir")
-        state="$run_dir/$STATE_NAME"
-        log "leftover from an earlier run: $dir (run dir $run_dir)"
-        if [ -f "$state" ]; then
-            form=new
-            [ -n "$(state_get "$state" lock_token)" ] || form=old
-            if ! stop_recorded "$state" "$form"; then
-                log "could not stop the server of $run_dir: its socket directory is kept"
-                rc=1
-                continue
+        why=""
+        run_dir=""
+        state=""
+        copy=""
+        if ! run_dir=$(cat "$dir/run-dir" 2>/dev/null); then
+            why="its run-dir pointer cannot be read"
+        elif [ -z "$run_dir" ]; then
+            why="its run-dir pointer is empty"
+        else
+            case "$run_dir" in
+                /*) ;;
+                *) why="its run-dir pointer '$run_dir' is not an absolute path" ;;
+            esac
+        fi
+        if [ -z "$why" ]; then
+            state="$run_dir/$STATE_NAME"
+            if [ ! -f "$state" ]; then
+                why="no state at $state"
+            elif ! copy=$(cat "$state" 2>/dev/null); then
+                why="its state $state cannot be read"
+            elif [ "$(basename "$(text_get "$copy" sock_dir)")" != "$(basename "$dir")" ]; then
+                why="its state $state names another socket directory ($(text_get "$copy" sock_dir))"
+            else
+                owners_judge "$copy"
+                [ "$OJ_GONE" -eq 1 ] || why=$OJ_WHY
             fi
+        fi
+        if [ -n "$why" ]; then
+            log "leftover kept ($why): $dir (run dir ${run_dir:-?}); once its run is gone, remove it by hand: tmux -S $dir/tmux.sock kill-server; rm -rf $dir"
+            continue
+        fi
+        log "leftover stopped (every owner is gone): $dir (run dir $run_dir)"
+        remove_socket_dir "$dir"
+        run_id=$(text_get "$copy" run_id)
+        if [ -f "$state" ] && [ "$(state_get "$state" run_id)" = "$run_id" ]; then
             state_set "$state" status cleaned
         else
-            log "no state at $state: only its tmux server and socket directory are removed"
+            log "$state no longer records run ${run_id:-?}: its status is left as it is"
         fi
-        remove_socket_dir "$dir"
     done
-    return $rc
+    return 0
 }
 
 # ---------------------------------------------------------------- arguments
@@ -721,6 +809,26 @@ up_server_ended() {
     return 0
 }
 
+# up_refuse_live_run_dir — ends `up` (exit 1) when <run dir>/uat-run.state is there and records a run
+# that has not ended (status other than stopped / cleaned / failed) whose owners are not all shown gone,
+# or cannot be read (#4683 C4): a run under another lock must not lose its record.
+up_refuse_live_run_dir() {
+    local state="$RUN_DIR/$STATE_NAME" copy status why=""
+    [ -e "$state" ] || return 0
+    if ! copy=$(cat "$state" 2>/dev/null); then
+        why="it cannot be read"
+    else
+        status=$(text_get "$copy" status)
+        case "$status" in
+            stopped | cleaned | failed) return 0 ;;
+        esac
+        owners_judge "$copy"
+        [ "$OJ_GONE" -eq 1 ] && return 0
+        why="run $(text_get "$copy" run_id), status ${status:-?}: $OJ_WHY"
+    fi
+    fail_up "the run dir $RUN_DIR holds the state of a run that is not shown gone ($why): stop it with: scripts/uat/run-server.sh down --run-dir $RUN_DIR, or use another --run-dir"
+}
+
 cmd_up() {
     local run_id sock_dir sock tmux_pid db i isolation=1 deadline v
     # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
@@ -772,6 +880,10 @@ cmd_up() {
         exit 1
     fi
 
+    # C4 (#4683): this run dir's state may be another lock's live run. It is not removed nor written
+    # unless that run ended (stopped / cleaned / failed) or its owners are all shown gone.
+    up_refuse_live_run_dir
+
     sock_dir="$SOCK_BASE/cmuat-$PORT-$run_id"
     sock="$sock_dir/tmux.sock"
     if [ "${#sock}" -gt $SOCK_PATH_MAX ]; then
@@ -782,6 +894,9 @@ cmd_up() {
     UP_STATE="$RUN_DIR/$STATE_NAME"
     rm -f "$UP_STATE"
     state_set "$UP_STATE" run_id "$run_id"
+    # The `up` itself is an owner until the server is recorded (#4683): written before the socket
+    # directory, so a cleanup meeting that directory sees a live run and keeps it.
+    state_set "$UP_STATE" up_pid "$$"
     state_set "$UP_STATE" port "$PORT"
     state_set "$UP_STATE" run_dir "$RUN_DIR"
     state_set "$UP_STATE" sock_dir "$sock_dir"
