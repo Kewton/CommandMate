@@ -143,6 +143,94 @@ describe('the en schedules guide carries the v1 run-options section (#4740)', ()
   });
 });
 
+describe('the en internal guides and release guide match their ja originals (#4412)', () => {
+  const PAIRS = [
+    {
+      name: 'TESTING_GUIDE',
+      ja: 'docs/internal/TESTING_GUIDE.md',
+      en: 'docs/en/internal/TESTING_GUIDE.md',
+      section: {
+        jaStart: '## テストの落とし穴',
+        jaEnd: '## トラブルシューティング',
+        enStart: '## Test Pitfalls',
+        enEnd: '## Troubleshooting',
+      },
+    },
+    {
+      name: 'MANUAL_TESTING_GUIDE',
+      ja: 'docs/internal/MANUAL_TESTING_GUIDE.md',
+      en: 'docs/en/internal/MANUAL_TESTING_GUIDE.md',
+      section: {
+        jaStart: '## 実機の UAT の罠',
+        jaEnd: '## Next Steps (Phase 2)',
+        enStart: '## Real-Machine UAT Pitfalls',
+        enEnd: '## Next Steps (Phase 2)',
+      },
+    },
+    {
+      name: 'release-guide',
+      ja: 'docs/release-guide.md',
+      en: 'docs/en/release-guide.md',
+      section: {
+        jaStart: '5. **Vibe メトリクスを確認**',
+        jaEnd: '### Step 0.5',
+        enStart: '5. **Confirm the Vibe metrics**',
+        enEnd: '### Step 0.5',
+      },
+    },
+  ] as const;
+
+  for (const pair of PAIRS) {
+    it(`${pair.name}: the en document has the same heading skeleton as the ja one`, () => {
+      const ja = read(pair.ja);
+      const en = read(pair.en);
+      expect({
+        h2: headingCount(en, 2),
+        h3: headingCount(en, 3),
+        fences: fenceLines(en),
+        tableRows: tableRows(en),
+      }).toEqual({
+        h2: headingCount(ja, 2),
+        h3: headingCount(ja, 3),
+        fences: fenceLines(ja),
+        tableRows: tableRows(ja),
+      });
+    });
+
+    it(`${pair.name}: the translated section keeps the ja section's structure`, () => {
+      const ja = section(read(pair.ja), pair.section.jaStart, pair.section.jaEnd);
+      const en = section(read(pair.en), pair.section.enStart, pair.section.enEnd);
+      expect({
+        h3: headingCount(en, 3),
+        fences: fenceLines(en),
+        tableRows: tableRows(en),
+      }).toEqual({
+        h3: headingCount(ja, 3),
+        fences: fenceLines(ja),
+        tableRows: tableRows(ja),
+      });
+    });
+  }
+
+  it('the en release guide carries the "old version stays running" section (Issue #2271)', () => {
+    const ja = section(
+      read('docs/release-guide.md'),
+      '## リリースしても稼働サーバは旧版のまま（Issue #2271）',
+      '## Claude Code Skill',
+    );
+    const en = section(
+      read('docs/en/release-guide.md'),
+      '## Releases Leave the Running Server on the Old Version (Issue #2271)',
+      '## Releasing with the Claude Code Skill',
+    );
+    expect({ h3: headingCount(en, 3), tableRows: tableRows(en) }).toEqual({
+      h3: headingCount(ja, 3),
+      tableRows: tableRows(ja),
+    });
+    expect(en).toContain('#2271');
+  });
+});
+
 describe('extraction controls (#4740)', () => {
   let dir: string | undefined;
 

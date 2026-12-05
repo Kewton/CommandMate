@@ -328,7 +328,7 @@ v0.21.2 では `/sandbox-add-read-dir` の説明が `<absolute_path>` を含ん�
 また attestation の `issue` は正の整数でなければローダが拒否する。どの番号を書くかは、
 worker へ委任する前に決めて契約に書いておく（ローダは番号の意味を検証しない）。
 v0.21.2 では 6 件（`/btw` `/copy` `/ide` `/rename`
-`/stop` `/theme`）がこれに該当した。
+`/stop` `/theme`）がこの説明の衝突の分割に該当した。
 
 ```bash
 # 説明がコマンド名と同一になっていないか（衝突の残骸の検出）
@@ -549,7 +549,7 @@ catalog(tool) ≡ attested(tool) \ excluded(tool)
 | `version` | Phase 4-4 の「版は起動実体で採る」に従った版。`major.minor.patch` |
 | `observedAt` | **実際に読んだ日**（`YYYY-MM-DD`）。claude docs のように版固定できないソースでは、これだけが再現座標になる |
 | `source` | 同じ測定をもう一度やるための**指示**。引用ではない（20 文字未満はローダが弾く） |
-| `issue` | その読み取りを行った Issue 番号 |
+| `issue` | その読み取りを行った Issue 番号。正の整数でなければローダが拒否する（4-2 と同じ規則） |
 
 `commands` は「ソースが現に配っているコマンド」＝ **active かつ canonical な行だけ**。
 claude docs の表は履歴行（`Removed in vX`）と `Alias for /X` 行を含むが、それらはコマンドではない。
