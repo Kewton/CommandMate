@@ -90,6 +90,8 @@ import { verifyEnvState } from './env-manifest.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
 import { itemProblem } from './execution-key.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
+import { readTableInput } from './table-read.mjs';
+import { readSeal, sealPath, sealStep4 } from './table-seal.mjs';
 import {
   BUILD_STEPS,
   TO_CI,
@@ -427,6 +429,40 @@ export function main(argv, deps = {}) {
 }
 
 /**
+ * Step 4's decision: whether the precheck of `head` runs again, and the record its options come from
+ * (#4664 PR-2b α, r6.5 §1-4: one function, called before the wait and again after it on the record
+ * read again). The precheck is recorded per HEAD, so a HEAD pushed earlier (publish-pr.mjs after a
+ * refresh) is checked here too unless it already passed — in this environment (#3883 N9: precheck.mjs
+ * runs it again when the inputs moved).
+ *
+ * @param {object[]} records
+ * @param {{ issue: number, item: string | null, head: string, workHead: string, unrefreshedHead: string,
+ *   deferred: string[], where: { runDir: string, worktree: string, home: string } }} at
+ */
+function decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where }) {
+  // precheck.mjs's own latest record of this HEAD, never a line added by hand (#4589) nor one of
+  // another HEAD (#4617): the same line missingRecords judges (run-log.mjs precheckFor, role gate).
+  // precheck-reader: R2
+  const headPrecheck = precheckFor(records, { issue, item, role: 'gate', head });
+  const precheckEnv = headPrecheck ? verifyEnvState(headPrecheck, where) : null;
+  const rerun = Boolean(
+    unmetStage('precheck', headPrecheck, { head, workHead }) ||
+      precheckEnv?.state === 'changed' ||
+      precheckEnv?.state === 'missing' ||
+      deferred.length > 0
+  );
+  if (!rerun) return { rerun, headPrecheck, precheckEnv, workPrecheck: null };
+  // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge
+  // of develop on top made the precheck run on the published HEAD only, from that HEAD's — the
+  // HEAD before this run's refresh, which has no precheck yet — never another HEAD's, and of any
+  // result: the line the worker last ran (#4617 run-log.mjs precheckFor, role options).
+  // Without either the options would be guessed (kind lost → suppressions=skip): stop (#3527).
+  // precheck-reader: R3
+  const workPrecheck = precheckFor(records, { issue, item, role: 'options', head: unrefreshedHead, workHead });
+  return { rerun, headPrecheck, precheckEnv, workPrecheck };
+}
+
+/**
  * Steps 1-6 for one PR (`o` is parseArgs' single-PR options). The caller holds the merge lock;
  * `deps.phase` is told before each write outside (push, merge, close) and `deps.beforeWrite`
  * may stop the PR before anything is written (an unresolved write of another PR, #4277).
@@ -573,40 +609,64 @@ export function mergeOne(o, deps) {
       error(`merge #${issue}: conflict markers in ${markers.join(', ')} at ${head.slice(0, 7)} — not pushed`);
       return 1;
     }
-    // The precheck is recorded per HEAD, so a HEAD pushed earlier (publish-pr.mjs
-    // after a refresh) is checked here too unless it already passed — in this
-    // environment (#3883 N9: precheck.mjs runs it again when the inputs moved).
-    // precheck.mjs's own latest record of this HEAD, never a line added by hand (#4589) nor one of
-    // another HEAD (#4617): the same line missingRecords judges (run-log.mjs precheckFor, role gate).
-    // precheck-reader: R2
-    const headPrecheck = precheckFor(records, { issue, item, role: 'gate', head });
-    const precheckEnv = headPrecheck ? verifyEnvState(headPrecheck, { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir() }) : null;
+    // Whether the precheck runs again and with which options: one function, before the wait and
+    // after it (#4664 PR-2b α, r6.5 §1-4).
+    const step4Where = { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir() };
+    let decided = decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where: step4Where });
+    const precheckEnv = decided.precheckEnv;
     if (precheckEnv?.state === 'unrecorded') log(`merge #${issue}: warning: precheck at ${head.slice(0, 7)}: ${precheckEnv.detail}`);
     for (const reason of deferred) log(`merge #${issue}: ${reason}`);
-    if (
-      unmetStage('precheck', headPrecheck, { head, workHead }) ||
-      precheckEnv?.state === 'changed' ||
-      precheckEnv?.state === 'missing' ||
-      deferred.length > 0
-    ) {
-      // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge
-      // of develop on top made the precheck run on the published HEAD only, from that HEAD's — the
-      // HEAD before this run's refresh, which has no precheck yet — never another HEAD's, and of any
-      // result: the line the worker last ran (#4617 run-log.mjs precheckFor, role options).
-      // Without either the options would be guessed (kind lost → suppressions=skip): stop (#3527).
-      // precheck-reader: R3
-      const workPrecheck = precheckFor(records, { issue, item, role: 'options', head: unrefreshedHead, workHead });
-      if (!workPrecheck) {
-        error(`merge #${issue}: no precheck=ok record to take the options from (kind etc.) — run precheck.mjs on the work HEAD first; not pushed`);
-        return 1;
-      }
+    if (decided.rerun && !decided.workPrecheck) {
+      error(`merge #${issue}: no precheck=ok record to take the options from (kind etc.) — run precheck.mjs on the work HEAD first; not pushed`);
+      return 1;
+    }
+    if (decided.rerun) {
       phase('precheck');
       // No other heavy run on the machine before the precheck starts its own (#4631).
       deps.waitHeavy?.();
+      // After the wait (#4664 PR-2b α, r6.5 §1-4): (a) the HEAD is still the one decided on; (b) the
+      // record is read again and the decision made again (the same function); a decision not to run
+      // goes the way it goes before the wait (R-e 7: (c)(d) are not applied).
+      const headAfterWait = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
+      if (headAfterWait !== head) {
+        error(`merge #${issue}: HEAD moved from ${head.slice(0, 7)} to ${headAfterWait.slice(0, 7)} while the precheck waited — not pushed; run merge-pr again`);
+        return 1;
+      }
+      records = readRecords(o.runDir, o.issues).records;
+      decided = decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where: step4Where });
+      if (decided.rerun && !decided.workPrecheck) {
+        error(`merge #${issue}: no precheck=ok record to take the options from (kind etc.) — run precheck.mjs on the work HEAD first; not pushed`);
+        return 1;
+      }
+    }
+    if (decided.rerun) {
+      const precheckOptions = optionsFromNote(decided.workPrecheck.note, baseRef);
+      // (c)(d): the table's input and seal on the base the precheck will run on (R-e 6). The seal is
+      // compared, never judged (Q3, table-seal.mjs sealStep4): an input that does not read, a seal
+      // there that is not this input's acceptance (a rejection, another version of the judging code
+      // included: J), or the latest precheck of this HEAD saying table=fail stop here — the precheck
+      // is not run again by this command.
+      const precheckBase = precheckOptions[precheckOptions.indexOf('--base') + 1];
+      const tableStep = sealStep4({
+        input: readTableInput({ run, worktree: o.worktree, base: precheckBase, head, issue, item }),
+        issue,
+        item,
+        head,
+        baseRef: precheckBase,
+        seal: readSeal(sealPath(o.runDir, { issue, item, head })),
+        tableFail: parseNote(decided.headPrecheck?.note).table === 'fail',
+      });
+      if (tableStep === 'stop') {
+        error(
+          `merge #${issue}: the table contract of ${head.slice(0, 7)} stops step 4 (its input does not read, its seal is not this input's, or the precheck said table=fail) — ` +
+            `not pushed; run precheck.mjs on this HEAD by hand and read its table step`
+        );
+        return 1;
+      }
       const code = (deps.runPrecheck ?? runPrecheck)(
         [
           '--run-dir', o.runDir, '--issues', o.issues, '--issue', String(issue), '--worktree', o.worktree,
-          ...optionsFromNote(workPrecheck.note, baseRef),
+          ...precheckOptions,
           // The HEAD this run's refresh made: the heavy steps are the PR's CI's on this very HEAD,
           // which step 5 waits for before the merge — not cpu.heavy's here (#4265).
           ...(refreshed ? ['--heavy-to-ci'] : []),
