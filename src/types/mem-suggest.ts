@@ -24,6 +24,8 @@ export const MEM_SUGGEST_CODES = [
   'ref_unknown',
   'evidence_missing',
   'decision_no_destination',
+  /** Issue #4354 PR1c (design `mem-approval-4354.md` §4.4): one's own grant past its expiry, not closed yet. */
+  'decision_grant_expired',
 ] as const;
 export type MemSuggestCode = (typeof MEM_SUGGEST_CODES)[number];
 
@@ -36,6 +38,8 @@ export const MEM_SUGGEST_QUIET_CODES: readonly MemSuggestCode[] = [
   'open_count',
   'evidence_missing',
   'decision_no_destination',
+  // Issue #4354 PR1c: `decision_grant_expired` is the full list's only (`mem check --suggest`; claude
+  // P2-2): quiet keeps its seven codes and its 280 bytes (`mem-prompt-4226.md` §3.2・§3.4).
 ];
 
 /** The point a quiet call was made at (`--hook <event>`). Logged and echoed; it changes no rule (§3.1). */
