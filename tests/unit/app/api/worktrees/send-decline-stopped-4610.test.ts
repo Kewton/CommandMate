@@ -7,8 +7,10 @@
  * `pending` (brief-4610 §2 S1). Every other choice, waker and outcome is as before (S2〜S7).
  *
  * The table is the direct product (defineTableTest; oracle `./send-decline-stopped-4610.oracle`, which
- * names the ledger's writers): choice × waker × A before (T1), and decline's delivery outcome × the
- * delivery's own relaunch × waker (T2). Each row is the real route → the real send service → the real
+ * names the ledger's writers): choice × waker × A before × B before the plan (T1: another send uses
+ * or holds B after the start returned), and decline's delivery outcome × the delivery's own relaunch
+ * × waker (T2). The rows observed are every row of `session_brief_boundaries` (every worktree and
+ * instance). S5 names the real A and B in the body and reads what the route handed the service. Each row is the real route → the real send service → the real
  * ledger (a migrated file DB in a `mkdtemp` sandbox under `os.tmpdir()`, removed after each test,
  * `setBoundaryDatabaseForTest`). Fake: tmux ownership, the tool manager (a fake codex whose
  * `startSession` goes through the real `runSessionLaunch` and opens rows with the real
@@ -24,8 +26,11 @@ import type { NextRequest } from 'next/server';
 import { defineTableTest } from '@tests/helpers/table-test';
 import {
   A_BEFORE,
+  B_AFTER,
   BODY,
   CHOICES,
+  OTHER_BODY,
+  OTHER_INSTANCE,
   OUTCOMES,
   WAKERS,
   YES_NO,
@@ -35,7 +40,12 @@ import {
   type RowImage,
 } from './send-decline-stopped-4610.oracle';
 
-const hoisted = vi.hoisted(() => ({ afterStart: null as null | (() => void) }));
+const hoisted = vi.hoisted(() => ({
+  /** Called once by the start's broadcast (after the route's start returned). */
+  afterStart: null as null | (() => void),
+  /** Awaited once by the next worktree ownership check (the send service's, before its brief's plan). */
+  beforePlan: null as null | (() => Promise<void>),
+}));
 
 vi.mock('@/lib/logger', () => ({
   createLogger: () => {
@@ -44,8 +54,18 @@ vi.mock('@/lib/logger', () => ({
   },
 }));
 vi.mock('@/lib/cli-tools/worktree-session-ownership', () => ({
-  checkWorktreeSessionOwnership: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
+  checkWorktreeSessionOwnership: vi.fn(async () => {
+    const gate = hoisted.beforePlan;
+    hoisted.beforePlan = null;
+    if (gate) await gate();
+    return { verdict: 'owned', sessionPath: null };
+  }),
 }));
+// The real service, watched: what the route hands it (S5: `briefLaunch` comes from its own start only).
+vi.mock('@/lib/session/send-user-message', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/session/send-user-message')>();
+  return { ...actual, sendUserMessage: vi.fn(actual.sendUserMessage) };
+});
 vi.mock('@/lib/cli-tools/session-ownership', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/cli-tools/session-ownership')>()),
   checkSessionOwnership: vi.fn(async () => ({ verdict: 'owned', sessionPath: null })),
@@ -87,7 +107,9 @@ import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { POST as sendRoute } from '@/app/api/worktrees/[id]/send/route';
 import { beginAgentSession } from '@/lib/session/agent-session-lifecycle';
 import { runSessionLaunch } from '@/lib/session/session-launch-flight';
-import type { BoundaryRow } from '@/lib/db/session-brief-db';
+import { listRetainedBoundaries, type BoundaryRow } from '@/lib/db/session-brief-db';
+import { sendUserMessage } from '@/lib/session/send-user-message';
+import { savePendingAssistantResponse } from '@/lib/assistant-response-saver';
 
 let world: World;
 beforeEach(() => {
@@ -97,6 +119,9 @@ beforeEach(() => {
 });
 afterEach(() => {
   hoisted.afterStart = null;
+  hoisted.beforePlan = null;
+  vi.mocked(sendUserMessage).mockClear();
+  vi.mocked(savePendingAssistantResponse).mockReset().mockResolvedValue(null);
   closeWorld(world);
 });
 
@@ -113,10 +138,25 @@ function post(body: Record<string, unknown>): Promise<Response> {
 const relaunch = (): void => beginAgentSession({ worktreeId: WT, cliToolId: 'codex' });
 const tick = (ms = 5): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** Every row of `session_brief_boundaries` (every worktree, every instance): the target's first. */
+function allRows(): BoundaryRow[] {
+  const pairs = world.db
+    .prepare('SELECT DISTINCT worktree_id AS w, instance_id AS i FROM session_brief_boundaries ORDER BY worktree_id, instance_id')
+    .all() as { w: string; i: string }[];
+  const target = pairs.filter((p) => p.w === WT && p.i === 'codex');
+  const rest = pairs.filter((p) => !(p.w === WT && p.i === 'codex'));
+  return [...target, ...rest].flatMap((p) => listRetainedBoundaries(world.db, p.w, p.i).reverse());
+}
+
+function labelOf(r: BoundaryRow): string {
+  if (r.worktreeId !== WT) return `${r.worktreeId}/${r.instanceId}#${r.seq}`;
+  return r.instanceId === 'codex' ? `#${r.seq}` : `${r.instanceId}#${r.seq}`;
+}
+
 function image(all: BoundaryRow[]): RowImage[] {
   return all.map((r) => ({
     ...r,
-    id: `#${r.seq}`,
+    id: labelOf(r),
     instanceIncarnation: r.instanceIncarnation as null,
     openedAt: typeof r.openedAt as 'number',
     settledAt: r.settledAt === null ? null : 'set',
@@ -126,16 +166,13 @@ function image(all: BoundaryRow[]): RowImage[] {
   }));
 }
 
-interface Setup {
-  /** Extra keys on the request body (S5: none of them names the successor). */
-  extraBody?: (ids: { a: string }) => Record<string, unknown>;
-}
 
 /** One row: A opened by a launch, the instance woken as `waker` says, the send as `choice` says. */
-async function run(row: Record<string, unknown>, setup: Setup = {}): Promise<Observation> {
+async function run(row: Record<string, unknown>): Promise<Observation> {
   const choice = row.choice as string;
   const waker = row.waker as string;
   const aBefore = (row.aBefore as string | undefined) ?? 'pending';
+  const bAfter = (row.bAfter as string | undefined) ?? 'pending';
   const outcome = (row.outcome as string | undefined) ?? 'sent';
   const relaunchInDelivery = (row.relaunchInDelivery as string | undefined) ?? 'no';
 
@@ -200,6 +237,11 @@ async function run(row: Record<string, unknown>, setup: Setup = {}): Promise<Obs
           case 'start-fails':
             relaunch();
             throw new Error('boom');
+          case 'other-instance-in-launch':
+            // Inside this launch's async context: a row of the worktree's other instance first.
+            beginAgentSession({ worktreeId: WT, cliToolId: 'codex', instanceId: OTHER_INSTANCE });
+            relaunch();
+            break;
           default:
             break;
         }
@@ -207,7 +249,41 @@ async function run(row: Record<string, unknown>, setup: Setup = {}): Promise<Obs
       running = true;
     },
   });
-  tool.sendMessage.mockImplementation(async () => {
+  // `bAfter`: another send (`auto`) on B, after this request's start returned and before its plan.
+  // Its call is chained here, in the test's own async context (not this request's send ticket).
+  let otherSend: Promise<unknown> | null = null;
+  let releaseOther: () => void = () => undefined;
+  const otherHeld = new Promise<void>((resolve) => (releaseOther = resolve));
+  let kickOther: () => void = () => undefined;
+  if (bAfter !== 'pending') {
+    otherSend = new Promise<void>((resolve) => (kickOther = resolve)).then(() => send('codex', OTHER_BODY));
+    hoisted.afterStart = () => {
+      hoisted.beforePlan = async () => {
+        kickOther();
+        if (bAfter === 'used') {
+          await otherSend;
+          return;
+        }
+        // `claimed`: held while its body is being typed (a live claim of this process, under the
+        // instance's input lock).
+        for (let i = 0; i < 400 && rows(world, 'codex')[0]?.state !== 'claimed'; i++) await tick(1);
+      };
+    };
+    if (bAfter === 'claimed') {
+      // This request waits for the input lock the other send holds: its body is let go once this
+      // request has planned (the service saves the pending response right after the plan), so this
+      // request's plan read B held by the other's live claim.
+      vi.mocked(savePendingAssistantResponse).mockImplementation(async () => {
+        if (rows(world, 'codex')[0]?.state === 'claimed') releaseOther();
+        return null;
+      });
+    }
+  }
+  tool.sendMessage.mockImplementation(async (_wt: string, text: string) => {
+    if (String(text).endsWith(OTHER_BODY)) {
+      if (bAfter === 'claimed') await otherHeld;
+      return;
+    }
     // The delivery's own relaunch (an exited tool brought back inside the send: `auto_restart`).
     if (relaunchInDelivery === 'yes') relaunch();
     if (outcome === 'not_sent') {
@@ -218,17 +294,19 @@ async function run(row: Record<string, unknown>, setup: Setup = {}): Promise<Obs
     if (outcome === 'unknown') throw new Error('the pane answered something unexpected');
   });
 
-  const body: Record<string, unknown> = { content: BODY, cliToolId: 'codex', ...(setup.extraBody?.({ a }) ?? {}) };
+  const body: Record<string, unknown> = { content: BODY, cliToolId: 'codex' };
   if (choice === 'decline') Object.assign(body, { brief: 'decline', briefBoundary: a });
   if (choice === 'full') Object.assign(body, { briefDetail: 'full', briefBoundary: a });
   if (choice === 'skip' || choice === 'force') body.brief = choice;
   const response = await post(body);
   if (other) await (other as Promise<void>).catch(() => undefined);
+  releaseOther();
+  if (otherSend) await otherSend;
 
-  const all = rows(world, 'codex').reverse();
+  const all = allRows();
   const label = (id: unknown): unknown => {
     const found = all.find((r) => r.id === id);
-    return found ? `#${found.seq}` : id;
+    return found ? labelOf(found) : id;
   };
   const raw = (await response.json()) as Record<string, unknown>;
   const json: Record<string, unknown> = {};
@@ -246,16 +324,21 @@ async function run(row: Record<string, unknown>, setup: Setup = {}): Promise<Obs
 }
 
 defineTableTest<Observation>({
-  name: '[#4610 S1・S2・S4・S7] T1: the choice × who woke the instance × A before the launch',
+  name: '[#4610 S1・S2・S4・S7] T1: the choice × who woke the instance × A before the launch × B before the plan',
   axes: {
     choice: { values: CHOICES, neutral: 'decline' },
     waker: { values: WAKERS, neutral: 'self' },
     aBefore: { values: A_BEFORE, neutral: 'pending' },
+    bAfter: { values: B_AFTER, neutral: 'pending' },
   },
   exclude: [
     {
       when: (row) => row.aBefore !== 'pending' && row.waker !== 'self',
       reason: 'A held or used up before the launch matters where this request opens the row that could be its successor (`self`); the rest of the instance-as-current paths are session-brief-choice-4227',
+    },
+    {
+      when: (row) => row.bAfter !== 'pending' && (row.choice !== 'decline' || row.waker !== 'self' || row.aBefore !== 'pending'),
+      reason: 'B used or held by another send before the plan matters only where B would otherwise be the successor (decline, own launch, A pending); another choice on a used / held row is D1’s and session-brief-choice-4227’s',
     },
   ],
   oracle: expectedObservation,
@@ -273,14 +356,74 @@ defineTableTest<Observation>({
   run: (row) => run({ ...row, choice: 'decline', aBefore: 'pending' }),
 });
 
+/** The route's call into the send service: the launch record it handed over (`briefLaunch`). */
+function handedLaunch(): unknown {
+  const routeCalls = vi.mocked(sendUserMessage).mock.calls.filter(([, params]) => (params as { content?: string }).content === BODY);
+  expect(routeCalls).toHaveLength(1);
+  return (routeCalls[0][1] as { briefLaunch?: unknown }).briefLaunch;
+}
+
 describe('[#4610 S5] the successor cannot be named from the request', () => {
-  it('a body naming the joined launch’s row in any key is still 409 superseded (only the route’s own launch counts)', async () => {
-    const extra = (): Record<string, unknown> => {
-      // B does not exist yet when the body is built: every plausible key names "the row after A".
-      return { launchSuccessor: 'next', briefLaunch: { previous: { id: 'a', state: 'pending' }, openedIds: ['b'] }, launchBoundaries: ['b'] };
-    };
-    const observed = await run({ choice: 'decline', waker: 'joined' }, { extraBody: extra });
-    expect(observed).toStrictEqual(expectedObservation({ choice: 'decline', waker: 'joined' }));
+  /**
+   * A, then B opened by another launch before this request (the screen's preview of A is stale). The
+   * body names the real A and B in every plausible key. `waker`: `none` (running: the route starts
+   * nothing) or `reuse` (stopped: the route's start opens no row).
+   */
+  async function namedInBody(waker: 'none' | 'reuse'): Promise<{ status: number; json: Record<string, unknown>; before: RowImage[]; after: RowImage[] }> {
+    launch('codex');
+    const a = rows(world, 'codex')[0].id;
+    launch('codex');
+    const b = rows(world, 'codex')[0].id;
+    const tool = world.tools.codex;
+    let running = waker === 'none';
+    const name = resolveSessionName('codex', WT, undefined);
+    Object.assign(tool, {
+      id: 'codex',
+      getSessionName: (w: string, i?: string) => resolveSessionName('codex', w, i),
+      isRunning: async () => running,
+      startSession: async () => {
+        await runSessionLaunch(name, 'Codex', async () => undefined);
+        running = true;
+      },
+    });
+    tool.sendMessage.mockImplementation(async () => undefined);
+    const forged = { previous: { id: a, state: 'pending' }, openedIds: [b] };
+    const before = image(allRows());
+    const response = await post({
+      content: BODY,
+      cliToolId: 'codex',
+      brief: 'decline',
+      briefBoundary: a,
+      briefLaunch: forged,
+      launched: forged,
+      launchSuccessor: b,
+      briefSuccessor: b,
+    });
+    return { status: response.status, json: (await response.json()) as Record<string, unknown>, before, after: image(allRows()) };
+  }
+
+  it('running instance (the route starts nothing): 409 superseded, nothing typed, no row changed; the route hands the service no launch record', async () => {
+    const observed = await namedInBody('none');
     expect(observed.status).toBe(409);
+    expect(observed.json).toMatchObject({ code: 'brief_choice', reason: 'superseded' });
+    expect(typed(world, 'codex')).toEqual([]);
+    expect(observed.after).toStrictEqual(observed.before);
+    expect(handedLaunch()).toBeNull();
+  });
+
+  it('stopped instance whose start opened no row: 409 superseded, nothing typed, no row changed; the record handed over is the start’s (empty)', async () => {
+    const observed = await namedInBody('reuse');
+    expect(observed.status).toBe(409);
+    expect(observed.json).toMatchObject({ code: 'brief_choice', reason: 'superseded' });
+    expect(typed(world, 'codex')).toEqual([]);
+    expect(observed.after).toStrictEqual(observed.before);
+    expect(handedLaunch()).toStrictEqual({ previous: null, openedIds: [] });
+  });
+
+  it('control: the route’s own start — the record handed over is the one row it opened, with A pending before it', async () => {
+    const observed = await run({ choice: 'decline', waker: 'self' });
+    expect(observed.status).toBe(201);
+    const all = allRows();
+    expect(handedLaunch()).toStrictEqual({ previous: { id: all[0].id, state: 'pending' }, openedIds: [all[1].id] });
   });
 });

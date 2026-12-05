@@ -32,7 +32,10 @@ export type Choice = 'decline' | 'full' | 'auto' | 'skip' | 'force';
  *  - `hook-binds`: after this request's row, a `startup` hook binds its conversation to it;
  *  - `hook-opens`: after this request's row, a `/clear` hook opens another row;
  *  - `late-launch`: this request's start opens none, and a launch it scheduled fires after it returned;
- *  - `start-fails`: this request's launch opens its row, then the start throws.
+ *  - `start-fails`: this request's launch opens its row, then the start throws;
+ *  - `other-instance-in-launch`: inside this request's launch, another instance of the worktree
+ *    (`codex-2`) opens its own launch row first; then this request's launch opens B (only the target
+ *    instance's rows are this request's).
  */
 export type Waker =
   | 'none'
@@ -44,9 +47,16 @@ export type Waker =
   | 'hook-binds'
   | 'hook-opens'
   | 'late-launch'
-  | 'start-fails';
+  | 'start-fails'
+  | 'other-instance-in-launch';
 /** A before the launch: `pending`, held by another send's claim, or used up (sent with a brief). */
 export type ABefore = 'pending' | 'claimed' | 'used';
+/**
+ * B after this request's start returned and before its plan: still `pending`; used up by another
+ * send (`auto`, sent with its brief); or held by another send's live claim (its body typed once this
+ * request has answered). Either way the other send ends with B sent with its brief.
+ */
+export type BAfter = 'pending' | 'used' | 'claimed';
 /** How the delivery ended: the sender confirmed, threw after typing, or refused before any key. */
 export type Outcome = 'sent' | 'unknown' | 'not_sent';
 export type YesNo = 'no' | 'yes';
@@ -63,8 +73,14 @@ export const WAKERS: readonly Waker[] = [
   'hook-opens',
   'late-launch',
   'start-fails',
+  'other-instance-in-launch',
 ];
 export const A_BEFORE: readonly ABefore[] = ['pending', 'claimed', 'used'];
+export const B_AFTER: readonly BAfter[] = ['pending', 'used', 'claimed'];
+/** The other send's body (`bAfter` other than `pending`). */
+export const OTHER_BODY = 'other';
+/** The worktree's other instance (`other-instance-in-launch`). */
+export const OTHER_INSTANCE = 'codex-2';
 export const OUTCOMES: readonly Outcome[] = ['sent', 'unknown', 'not_sent'];
 export const YES_NO: readonly YesNo[] = ['no', 'yes'];
 
@@ -74,6 +90,7 @@ export const BODY = 'x';
 
 /** Every column of a row; ids as `#<seq>`, the volatile ones as what they are. */
 export interface RowImage {
+  /** `#<seq>` for the target instance (`codex`), `<instance>#<seq>` for another instance of the worktree. */
   id: string;
   worktreeId: string;
   instanceId: string;
@@ -115,11 +132,11 @@ const UNKNOWN_ERROR =
 const NOT_SENT_ERROR =
   'Failed to send message to codex: load-buffer failed [send state: not-sent (paste-not-started): the message was not typed. CommandMate does not resend it; send it again once the input prompt is back (`commandmate prompt <worktree-id> --json` shows the screen and lastSend).]';
 
-function newRow(seq: number, kind: string, evidence: string, extra: Partial<RowImage> = {}): RowImage {
+function newRow(seq: number, kind: string, evidence: string, extra: Partial<RowImage> = {}, instanceId = 'codex'): RowImage {
   return {
-    id: `#${seq}`,
+    id: instanceId === 'codex' ? `#${seq}` : `${instanceId}#${seq}`,
     worktreeId: WT,
-    instanceId: 'codex',
+    instanceId,
     cliToolId: 'codex',
     instanceIncarnation: null,
     onRoster: false,
@@ -160,6 +177,12 @@ function sentWithBrief(row: RowImage): void {
 
 class Ledger {
   rows: RowImage[] = [];
+  /** Rows of the worktree's other instance (observed after the target's). */
+  others: RowImage[] = [];
+
+  all(): RowImage[] {
+    return [...this.rows, ...this.others];
+  }
 
   current(): RowImage {
     return this.rows[this.rows.length - 1];
@@ -180,6 +203,7 @@ export interface Row {
   choice: Choice;
   waker: Waker;
   aBefore: ABefore;
+  bAfter: BAfter;
   outcome: Outcome;
   relaunchInDelivery: YesNo;
 }
@@ -190,6 +214,7 @@ export function expectedObservation(input: Record<string, unknown>): Observation
     choice: input.choice as Choice,
     waker: input.waker as Waker,
     aBefore: (input.aBefore as ABefore | undefined) ?? 'pending',
+    bAfter: (input.bAfter as BAfter | undefined) ?? 'pending',
     outcome: (input.outcome as Outcome | undefined) ?? 'sent',
     relaunchInDelivery: (input.relaunchInDelivery as YesNo | undefined) ?? 'no',
   };
@@ -235,9 +260,20 @@ export function expectedObservation(input: Record<string, unknown>): Observation
       ownLaunch();
       clearHook();
       break;
+    case 'other-instance-in-launch':
+      ledger.others.push(newRow(1, 'launch', 'launch', {}, OTHER_INSTANCE));
+      ownLaunch();
+      break;
     case 'start-fails':
       ownLaunch();
-      return { status: 500, json: { error: START_FAILED }, typed: [], rows: ledger.rows };
+      return { status: 500, json: { error: START_FAILED }, typed: [], rows: ledger.all() };
+  }
+
+  // Another send between this request's start and its plan, on the row then current (B).
+  const otherTyped: string[] = [];
+  if (row.bAfter !== 'pending') {
+    sentWithBrief(ledger.current());
+    otherTyped.push(`${FAKE_BRIEF}\n\n${OTHER_BODY}`);
   }
 
   const strict = row.choice === 'decline' || row.choice === 'full';
@@ -251,20 +287,21 @@ export function expectedObservation(input: Record<string, unknown>): Observation
   const briefed = `${FAKE_BRIEF}\n\n${BODY}`;
 
   if (strict) {
+    // The other send's row is not `pending` at the plan: no successor, and A is not current.
     if (current !== shown || current.state === 'superseded') {
       return {
         status: 409,
         json: { code: 'brief_choice', reason: 'superseded', boundary: { id: a.id, state: a.state }, error: 'boundary_changed' },
-        typed: [],
-        rows: ledger.rows,
+        typed: otherTyped,
+        rows: ledger.all(),
       };
     }
     if (current.state === 'claimed') {
       return {
         status: 409,
         json: { code: 'brief_choice', reason: 'claimed', boundary: { id: a.id, state: a.state }, error: 'boundary_changed' },
-        typed: [],
-        rows: ledger.rows,
+        typed: otherTyped,
+        rows: ledger.all(),
       };
     }
   }
@@ -276,12 +313,12 @@ export function expectedObservation(input: Record<string, unknown>): Observation
   if (row.relaunchInDelivery === 'yes') ledger.open('auto_restart', 'launch', { openedBySend: 'token' });
 
   if (row.choice === 'skip') {
-    return { status: 201, json: { brief: { state: 'skipped', reason: 'no_brief' } }, typed: [typedText], rows: ledger.rows };
+    return { status: 201, json: { brief: { state: 'skipped', reason: 'no_brief' } }, typed: [...otherTyped, typedText], rows: ledger.all() };
   }
   if (row.choice !== 'decline') {
     // `auto` / `full` / `force` (delivered: the table runs them with `sent` only).
     sentWithBrief(current);
-    return { status: 201, json: { brief: { state: 'attached', boundaryId: current.id } }, typed: [typedText], rows: ledger.rows };
+    return { status: 201, json: { brief: { state: 'attached', boundaryId: current.id } }, typed: [...otherTyped, typedText], rows: ledger.all() };
   }
   if (row.outcome === 'not_sent') {
     // `settleBoundaryClaim`: back to `pending` while it is the current row, else `superseded`.
@@ -296,16 +333,16 @@ export function expectedObservation(input: Record<string, unknown>): Observation
     return {
       status: 500,
       json: { brief: { state: 'not_sent', boundaryId: current.id }, error: NOT_SENT_ERROR },
-      typed: [typedText],
-      rows: ledger.rows,
+      typed: [...otherTyped, typedText],
+      rows: ledger.all(),
     };
   }
   // `sent` / `unknown`: used up as `skipped(declined)`; a relaunch row of the delivery stays pending.
   Object.assign(current, { state: 'skipped', skipReason: 'declined', claimToken: null, settledAt: 'set' });
   const report = { state: 'skipped', reason: 'declined', boundaryId: current.id };
   return row.outcome === 'sent'
-    ? { status: 201, json: { brief: report }, typed: [typedText], rows: ledger.rows }
-    : { status: 500, json: { brief: report, error: UNKNOWN_ERROR }, typed: [typedText], rows: ledger.rows };
+    ? { status: 201, json: { brief: report }, typed: [...otherTyped, typedText], rows: ledger.all() }
+    : { status: 500, json: { brief: report, error: UNKNOWN_ERROR }, typed: [...otherTyped, typedText], rows: ledger.all() };
 }
 
 /** T2's oracle: `decline`, A `pending` before the launch, the row's outcome, relaunch and waker. */
