@@ -128,7 +128,7 @@ CLI Tool列で `copilot --model <model-name>` と記述すると、スケジュ�
 | copilot-task | 0 9 * * * | コードを分析してください | copilot --model claude-opus-4.6 | true | allow-all-tools |
 ```
 
-モデル名は英数字・ハイフン・ドット・スラッシュ・コロンが使用可能で、先頭は英数字である必要があります（先頭 `-` は CLI オプションと紛れるため拒否）。**`--model` を書けるのは CLI Tool 列では copilot と opencode の 2 つだけ**で、他のツールに書いた場合は「無視される」のではなく**構文エラーになり、その行がスケジュールごとスキップされます**（`parseCliToolColumn` の `TOOLS_WITH_MODEL_SUPPORT`）。vibe-local のモデルは worktree の Agent 設定（DB）で決まります。antigravity の `--model` は表示名に空白を含むため CLI Tool 列では扱えず、`commandmate send --model` 側の担当です。
+モデル名は英数字・ハイフン・ドット・スラッシュ・コロンが使用可能で、先頭は英数字である必要があります（先頭 `-` は CLI オプションと紛れるため拒否）。**`--model` を書けるのは CLI Tool 列では copilot と opencode と opencode-v2 の 3 つだけ**で、他のツールに書いた場合は「無視される」のではなく**構文エラーになり、その行がスケジュールごとスキップされます**（`parseCliToolColumn` の `TOOLS_WITH_MODEL_SUPPORT`）。vibe-local のモデルは worktree の Agent 設定（DB）で決まります。antigravity の `--model` は表示名に空白を含むため CLI Tool 列では扱えず、`commandmate send --model` 側の担当です。
 
 ### antigravity（--dangerously-skip-permissions）
 
