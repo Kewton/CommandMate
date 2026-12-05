@@ -363,7 +363,7 @@ CMATE.mdの内容はCommandMateが自動的にバリデーションします。
 | Name | 1〜100文字、英数字・日本語・ハイフン・スペースのみ |
 | Cron | 5〜6フィールドの有効なcron式 |
 | Message | 空でないこと。最大10,000文字 |
-| CLI Tool | `claude`、`codex`、`gemini`、`vibe-local`、`opencode`、`copilot`、`antigravity`、`command-code` のいずれか。opencode のみ `--model` / `--agent` / `--variant` / `--continue` / `--title` を後置できる |
+| CLI Tool | `claude`、`codex`、`gemini`、`vibe-local`、`opencode`、`copilot`、`antigravity`、`command-code`、`opencode-v2` のいずれか（正本は `src/lib/cli-tools/types.ts` の `CLI_TOOL_IDS`）。`--model <model-name>` を書けるのは copilot・opencode・opencode-v2 のみ。`--agent` / `--variant` / `--continue` / `--title` は opencode・opencode-v2 のみで、opencode-v2 の `--variant` は `--model` と一緒のときだけ |
 | Permission | ツールごとの許可値一覧に一致すること |
 
 無効なエントリは警告ログとともにスキップされます。他の有効なエントリは正常に処理されます。
