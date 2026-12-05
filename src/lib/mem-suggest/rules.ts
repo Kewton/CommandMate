@@ -58,6 +58,8 @@ export interface SuggestHit {
   itemIds: string[];
   versions: number[];
   material: unknown;
+  /** The wording when it depends on the named rows (`decision_grant_expired` only); else the code's. */
+  message?: string;
 }
 
 export interface SuggestJudgement {
@@ -192,20 +194,16 @@ export function judgeSuggestions(m: SuggestMaterials): SuggestJudgement {
   if (!m.full) skipped.push({ code: 'decision_grant_expired', reason: 'quiet_no_query' });
   else {
     evaluated.push('decision_grant_expired');
-    push(
-      hitOf(
-        'decision_grant_expired',
-        [
-          ...own.filter((r) => {
-            const expiry = grantExpiry(r);
-            return expiry !== null && m.now >= expiry;
-          }),
-          // One's own grants this check's evaluation closed by their expiry (codex r2 P2-1).
-          ...(m.closedDecisions ?? []).filter((r) => ownsOrPerson(m.caller, r) && grantExpiry(r, 'closed') !== null),
-        ],
-        (r) => [r.id, r.version]
-      )
-    );
+    const stillOpen = own.filter((r) => {
+      const expiry = grantExpiry(r);
+      return expiry !== null && m.now >= expiry;
+    });
+    // One's own grants this check's evaluation closed by their expiry (codex r2 P2-1).
+    const closedByThis = (m.closedDecisions ?? []).filter((r) => ownsOrPerson(m.caller, r) && grantExpiry(r, 'closed') !== null);
+    const hit = hitOf('decision_grant_expired', [...stillOpen, ...closedByThis], (r) => [r.id, r.version, r.state]);
+    // "Closed" is said only of rows closed when the check answers (r3 P2-1): an open one past its
+    // expiry (it came between the evaluation and this read) is named without it.
+    if (hit) push({ ...hit, message: grantExpiredWording(closedByThis.length > 0, stillOpen.length > 0) });
   }
 
   // Results dropped because the item changed under the query: never a prompt (§3.2).
@@ -232,6 +230,17 @@ export const MEM_SUGGEST_MESSAGES: Readonly<Record<MemSuggestCode, { message: st
     command: 'commandmate mem list',
   },
 };
+
+/** `decision_grant_expired`'s wording by what its rows are (#4354 PR1c r3 P2-1); the code's own when all are closed. */
+export const MEM_GRANT_EXPIRED_OPEN_MESSAGE =
+  '期限を過ぎた許可（行き先の無い期限つきの decision）がまだ開いています。続けるなら期限を延ばし、要らなければ close してください';
+export const MEM_GRANT_EXPIRED_MIXED_MESSAGE =
+  '期限を過ぎた許可（行き先の無い期限つきの decision）があります。期限で閉じたものは続けるなら新しく作り、まだ開いているものは期限を延ばすか close してください';
+
+function grantExpiredWording(closed: boolean, open: boolean): string {
+  if (closed && open) return MEM_GRANT_EXPIRED_MIXED_MESSAGE;
+  return open ? MEM_GRANT_EXPIRED_OPEN_MESSAGE : MEM_SUGGEST_MESSAGES.decision_grant_expired.message;
+}
 
 /** The byte bound of the quiet line (§3.4). */
 export const MEM_SUGGEST_QUIET_LINE_MAX_BYTES = 280;

@@ -285,7 +285,10 @@ function bindConditions(db: Database.Database, before: Map<string, Copy>, result
       else if (was.kind === 'now') closedNow = record;
       else {
         usable.set(itemId, condition);
-        if (was.kind === 'decision') closedDecisions.push(record);
+        // A grant this evaluation closed by its expiry (#4354 PR1c r3 P2-2): open before, ended by
+        // `time-passed`, the same condition, version + 1 (above). A promoted decision closed by its
+        // condition is not one.
+        if (was.kind === 'decision' && was.state === 'open' && condition.reason === 'time-passed') closedDecisions.push(record);
       }
       continue;
     }
@@ -437,6 +440,7 @@ function closeRequest(closing: Closing, outcome: MemTarget): MemOutcome {
     fingerprint: valueOf(hit),
     shown: isShown(hit),
     ...MEM_SUGGEST_MESSAGES[hit.code],
+    ...(hit.message !== undefined ? { message: hit.message } : {}),
   }));
 
   if (fixed.full) {
