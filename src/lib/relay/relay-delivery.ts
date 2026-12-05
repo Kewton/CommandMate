@@ -72,6 +72,7 @@ import {
   type RelayPayloadAttemptRef,
 } from '@/lib/db/relay-db';
 import { getLatestOpenPromptMessage, relayRequestId } from '@/lib/db/chat-db';
+import { LIVE_RELAY_SQL } from '@/lib/db/relay-bind-db-base';
 import { resolveReadersLocale } from '@/lib/push/model-change-push-notifier';
 import { sendUserMessage } from '@/lib/session/send-user-message';
 import type { SendAttemptReason, SendAttemptState } from '@/lib/session/send-attempt-types';
@@ -885,7 +886,7 @@ function cancelOpenRelaysRefusedByToolPolicy(db: Database.Database): void {
     ids = (
       db
         .prepare(
-          `SELECT id FROM session_relays WHERE state IN (${OPEN_RELAY_STATES.map(() => '?').join(', ')}) ORDER BY created_at ASC`
+          `SELECT id FROM session_relays WHERE state IN (${OPEN_RELAY_STATES.map(() => '?').join(', ')}) AND ${LIVE_RELAY_SQL} ORDER BY created_at ASC`
         )
         .all(...OPEN_RELAY_STATES) as Array<{ id: string }>
     ).map((row) => row.id);

@@ -13,6 +13,7 @@ import type { RelayHoldAction, SessionRelay } from '@/lib/relay/types';
 import { isOpenRelayState } from '@/lib/relay/types';
 import { createLogger } from '@/lib/logger';
 import { getRelayById } from '@/lib/db/relay-db-base';
+import { LIVE_RELAY_SQL } from '@/lib/db/relay-bind-db-base';
 
 const logger = createLogger('relay-db');
 
@@ -144,7 +145,7 @@ function readResolvableHold(
   const row = db
     .prepare(`
         SELECT state, expires_at, pending_kind, payload_id, pending_reply, delivery_state, delivery_attempt_id
-        FROM session_relays WHERE id = ?
+        FROM session_relays WHERE id = ? AND ${LIVE_RELAY_SQL}
       `)
     .get(input.relayId) as HeldRow | undefined;
   if (!row) return refuse('not_found', `Relay '${input.relayId}' not found`);

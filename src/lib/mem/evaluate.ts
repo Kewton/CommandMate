@@ -25,6 +25,7 @@ import { closeItemByCondition, readScheduleRunStatus } from '@/lib/db/mem-close-
 import { listMem, type MemScope } from '@/lib/db/mem-db';
 import { getRelayById } from '@/lib/db/relay-db-base';
 import { getTask } from '@/lib/db/tasks-db';
+import { isArchivedWorktreeId } from '@/lib/db/migrations/worktree-archive';
 import { getVerificationRun } from '@/lib/db/verification-db';
 import type {
   MemCloseWhen,
@@ -377,6 +378,11 @@ async function evaluateBranchMerged(env: Env, condition: BranchCondition, view: 
   }
 }
 
+/** The record, or null when its worktree was deleted (archived, Issue #4490 §4b). */
+function liveOnly<T extends { worktreeId: string }>(record: T | null): T | null {
+  return record && !isArchivedWorktreeId(record.worktreeId) ? record : null;
+}
+
 async function evaluateOne(env: Env, candidate: Candidate): Promise<ConditionAnswer> {
   const condition = candidate.condition;
   if (!condition) return unknown('schema_unknown');
@@ -398,8 +404,12 @@ async function evaluateOne(env: Env, candidate: Candidate): Promise<ConditionAns
     case 'session': {
       const session = parseSessionId(condition.sessionId);
       if (!session) return unknown('session_kind_unknown');
-      if (session.kind === 'task') return decideTask(getTask(env.db, session.id)?.status ?? null);
-      if (session.kind === 'verify') return decideVerify(getVerificationRun(env.db, Number(session.id))?.status ?? null);
+      // Issue #4490: a task / run of a deleted worktree is read as gone (unknown):
+      // its `cancelled` is the delete's, not a verdict on the item's work.
+      if (session.kind === 'task') return decideTask(liveOnly(getTask(env.db, session.id))?.status ?? null);
+      if (session.kind === 'verify') {
+        return decideVerify(liveOnly(getVerificationRun(env.db, Number(session.id)))?.status ?? null);
+      }
       return decideSchedule(readScheduleRunStatus(env.db, session.id));
     }
     case 'at':
