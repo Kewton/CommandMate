@@ -34,6 +34,7 @@ import { getByTestId } from '@testing-library/dom';
 import {
   afterEach,
   assert,
+  beforeAll,
   beforeEach,
   chai,
   describe,
@@ -883,6 +884,104 @@ describe('I-R: one mutant at a time', () => {
         killedBy: () => expect(next.value).toBe(1),
       });
       expect(next.undone).toEqual(['flag', 'value']);
+    });
+  });
+});
+
+describe('I-R: a beforeAll ctx applies nothing', () => {
+  // vitest gives beforeAll the suite, which has no onTestFinished: the mouth must
+  // refuse as `not inside a test` before it touches the mutant.
+  const box = freshBox();
+  let message = '';
+  beforeAll(async ({}, suite) => {
+    message = await lipFailure(
+      suite as unknown as TestContext,
+      { mutant: boxMutant(box), killedBy: () => expect(box.value).toBe(1) },
+      'not inside a test',
+      'box value 2',
+    );
+  });
+
+  it('I-R: inside beforeAll the mouth fails as not inside a test and applies nothing', () => {
+    expect(message).toContain('not inside a test');
+    expect(box).toEqual(freshBox());
+  });
+});
+
+describe('I-R: an onTestFailed ctx applies nothing', () => {
+  // The it fails on purpose so vitest runs the handler; the handler only records,
+  // and the following it decides the colour (an it.fails would swallow a failed
+  // record inside the handler).
+  const box = freshBox();
+  let recorded = 'not run';
+  it.fails('I-R: an onTestFailed handler is refused (the it fails on purpose)', async (ctx) => {
+    ctx.onTestFailed(async (failedCtx) => {
+      recorded = await expectKilledByAssertion(failedCtx, {
+        mutant: boxMutant(box, { name: 'onTestFailed mutant' }),
+        killedBy: () => expect(box.value).toBe(1),
+      }).then(
+        () => 'resolved',
+        (e: unknown) => (e instanceof Error ? `${e.name} ${e.message}` : String(e)),
+      );
+    });
+    throw new Error('fail on purpose so onTestFailed runs');
+  });
+
+  it('I-R: the onTestFailed handler saw not inside a test and applied nothing', () => {
+    expect(recorded).toContain('not inside a test');
+    expect(recorded).toContain('onTestFailed mutant');
+    expect(box).toEqual(freshBox());
+  });
+});
+
+describe('I-R: a beforeEach ctx is accepted', () => {
+  // beforeEach receives the test's own context, where onTestFinished is the real
+  // one: the mouth applies, kills and undoes before the body runs.
+  const box = freshBox();
+  let outcome = 'not run';
+  beforeEach(async (ctx) => {
+    outcome = await expectKilledByAssertion(ctx, {
+      mutant: boxMutant(box, { name: 'beforeEach mutant' }),
+      killedBy: () => expect(box.value).toBe(1),
+    }).then(
+      () => 'resolved',
+      (e: unknown) => (e instanceof Error ? `${e.name} ${e.message}` : String(e)),
+    );
+  });
+
+  it('I-R: the beforeEach mouth resolved and left the box undone', () => {
+    expect({ outcome, box }).toEqual({
+      outcome: 'resolved',
+      box: { value: 1, flag: 'off', undone: ['flag', 'value'] },
+    });
+  });
+});
+
+describe('I-R: an afterEach ctx is accepted', () => {
+  // afterEach also receives the test's own context; onTestFinished still takes a
+  // hook there (the test's onFinished list runs after afterEach). The first it
+  // reads the state left by the previous it's afterEach, before this it's own
+  // afterEach runs.
+  const box = freshBox();
+  let outcome = 'not run';
+  afterEach(async (ctx) => {
+    outcome = await expectKilledByAssertion(ctx, {
+      mutant: boxMutant(box, { name: 'afterEach mutant' }),
+      killedBy: () => expect(box.value).toBe(1),
+    }).then(
+      () => 'resolved',
+      (e: unknown) => (e instanceof Error ? `${e.name} ${e.message}` : String(e)),
+    );
+  });
+
+  it('I-R: the afterEach mouth has not run yet when the first body runs', () => {
+    expect({ outcome, box }).toEqual({ outcome: 'not run', box: freshBox() });
+  });
+
+  it('I-R: the afterEach mouth resolved and left the box undone', () => {
+    expect({ outcome, box }).toEqual({
+      outcome: 'resolved',
+      box: { value: 1, flag: 'off', undone: ['flag', 'value'] },
     });
   });
 });

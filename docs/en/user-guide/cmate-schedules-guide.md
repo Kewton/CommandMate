@@ -264,6 +264,40 @@ A malformed value fails inside opencode with an opaque error — measured, an un
 bare model name produce the identical `UnknownError`, so CommandMate does not try to guess the shape
 and reject it here. Check the Execution Log for the result.
 
+#### opencode run options (Issue #2044)
+
+The CLI Tool column accepts a **flag list** for `opencode` and `opencode-v2` only (every other tool
+keeps the three tokens `<tool> --model <name>` as before; `TOOLS_WITH_RUN_OPTIONS`, Issue #2982).
+
+| Flag | What opencode receives | Example |
+|------|------------------------|---------|
+| `--model` / `-m` | `-m <provider/model>` | `--model github-copilot/claude-sonnet-4.6` |
+| `--agent` | `--agent <name>` | `--agent plan` |
+| `--variant` | `--variant <name>` (per-provider reasoning effort) | `--variant high` |
+| `--continue` / `-c` | `-c` (continue the most recent session) | `--continue` |
+| `--title` | `--title <text>` (session name) | `--title "nightly review"` |
+
+```markdown
+| nightly | 0 3 * * * | Review today's diff | opencode --agent plan --variant high | true | |
+```
+
+- Order is free, but **writing the same flag twice skips that row** (there is no way to tell which
+  value was meant).
+- A value-taking flag followed directly by another flag (`--agent --title x`) is an error too.
+- A `--title` that contains spaces is wrapped in `"…"` or `'…'`. `|` cannot be used because it
+  breaks the table.
+- `--agent` / `--variant` allow only alphanumerics and `.` `_` `-` (the first character must be
+  alphanumeric). `/` and `:` are not allowed.
+- Measured on opencode 1.18.22: `--agent plan --variant high --title …` is reflected in the
+  session (`docs/design/opencode-server-live-verification.md` §15.4).
+
+> **Wired through to scheduled execution (Issue #2044).** `executeSchedule()` resolves the CLI Tool
+> column through `resolveScheduleExecuteOptions()`, so the flags written here become the `opencode
+> run` arguments as-is. vibe-local's model (the worktree's Agent setting, i.e. the DB) is still
+> resolved through its own path, and no other tool's launch arguments change.
+> The path is pinned by `tests/integration/schedule-opencode-run-options-2044.test.ts`; the design
+> rationale is in `docs/design/opencode-server-live-verification.md` §15.7.
+
 > **Note:** opencode became a value of `commandmate report generate --tool` (Issue #2044).
 > `SUMMARY_ALLOWED_TOOLS` is claude / codex / copilot / antigravity / opencode / opencode-v2, and the default is still `claude`.
 

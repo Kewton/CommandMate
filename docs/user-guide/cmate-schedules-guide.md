@@ -262,8 +262,8 @@ CommandMate は書式を推測して拒否することはしません）。実�
 
 #### opencode の run オプション（Issue #2044）
 
-CLI Tool 列は opencode に限り**フラグの並び**を受け付けます（他のツールは従来どおり
-`<tool> --model <name>` の 3 トークンのみ）。
+CLI Tool 列は `opencode` と `opencode-v2` に限り**フラグの並び**を受け付けます（他のツールは従来どおり
+`<tool> --model <name>` の 3 トークンのみ。`TOOLS_WITH_RUN_OPTIONS`、Issue #2982）。
 
 | フラグ | opencode 側 | 例 |
 |--------|-------------|-----|
