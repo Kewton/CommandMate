@@ -91,7 +91,8 @@ function verdictOracle(row: FactsRow): { verdict: FactsObservation['verdict']; c
   return { verdict: 'ok', codes: [], waived: false };
 }
 
-export function factsOracle(row: FactsRow): FactsObservation {
+export function factsOracle(tableRow: Record<string, unknown>): FactsObservation {
+  const row = tableRow as unknown as FactsRow;
   const acts = actsOracle(row);
   let { verdict, codes, waived } = verdictOracle(row);
   if (verdict !== 'fail' && acts === 'unknown') {
@@ -157,7 +158,8 @@ export interface Step4Row {
   seal: Step4Seal;
 }
 
-export function step4Oracle(row: Step4Row): 'run' | 'stop' {
+export function step4Oracle(tableRow: Record<string, unknown>): 'run' | 'stop' {
+  const row = tableRow as unknown as Step4Row;
   if (row.input !== 'read') return 'stop';
   if (row.tableFail) return 'stop';
   if (row.seal === 'absent') return 'run';
@@ -174,7 +176,8 @@ export interface AllowsRow {
   seal: AllowsSeal;
 }
 
-export function allowsOracle(row: AllowsRow): boolean {
+export function allowsOracle(tableRow: Record<string, unknown>): boolean {
+  const row = tableRow as unknown as AllowsRow;
   if (row.kind === 'accept') return row.seal === 'accept';
   if (row.kind === 'delete') return row.seal === 'absent';
   return false;

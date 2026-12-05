@@ -691,6 +691,7 @@ describe('2a changes no verdict (I4, I6)', () => {
     for (const root of ['scripts', 'src', 'bin']) walk(root);
     const text = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
     expect(files.filter((file) => /\bjudgeTable\b/.test(text(file)))).toEqual(['scripts/orchestrate/table-contract.mjs']);
-    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file)))).toEqual(['scripts/orchestrate/contract.mjs']);
+    // #4664 PR-2b α (approved 12-05): table-notes.mjs reads the table check (step 7) through table-contract.mjs.
+    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file)))).toEqual(['scripts/orchestrate/contract.mjs', 'scripts/orchestrate/table-notes.mjs']);
   });
 });

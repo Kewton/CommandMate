@@ -110,7 +110,7 @@ const FACTS_AXES = {
 defineTableTest({
   name: 'Table F: judgeFacts and the kind sealFor writes (T5, r6.5 §1-1〜§1-3)',
   axes: FACTS_AXES,
-  oracle: (row: TableRow) => factsOracle(row as unknown as FactsRow),
+  oracle: factsOracle,
   run: async (row: TableRow) => {
     const facts = factsOf(row as unknown as FactsRow);
     const judged = (await loadJudge()).judgeFacts(facts);
@@ -246,7 +246,7 @@ defineTableTest({
       alike: [{ value: 'absent', reason: 'r6.5 §1-4 (d): table=fail でなく seal が無ければ今どおり走らせてよい — 一致と同じ run（止まるのは read でない・table=fail の行）' }],
     },
   },
-  oracle: (row: TableRow) => step4Oracle(row as unknown as Step4Row),
+  oracle: step4Oracle,
   run: async (row: TableRow) => (await loadSeal()).sealStep4(step4Args(row as unknown as Step4Row)),
 });
 
@@ -296,7 +296,7 @@ defineTableTest({
     kind: { values: ['accept', 'reject', 'delete'], neutral: 'accept' },
     seal: { values: ['accept', 'absent', 'unreadable', 'reject', 'other-judge', 'accept-newline'], neutral: 'accept' },
   },
-  oracle: (row: TableRow) => allowsOracle(row as unknown as AllowsRow),
+  oracle: allowsOracle,
   run: async (row: TableRow) => {
     const r = row as unknown as AllowsRow;
     return (await loadSeal()).sealAllows({ judged: null, write: writeOf(r.kind) }, allowsSealOf(r.seal));
