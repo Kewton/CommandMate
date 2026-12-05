@@ -26,7 +26,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { main } from '../../../../scripts/orchestrate/precheck.mjs';
 import { readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
-import { JUDGE } from '../../../../scripts/orchestrate/table-seal.mjs';
+import { JUDGE, applySeal } from '../../../../scripts/orchestrate/table-seal.mjs';
 import { acceptText, rejectText } from './table-seal-4664.oracle';
 
 const ISSUE = 4664;
@@ -162,6 +162,39 @@ describe('the table stage leaves its seal', () => {
     expect(lastNote()).toMatch(/ table=fail /);
     expect(main(argv(), harness(ACTS_FALSE).deps)).toBe(1);
     expect(lastNote()).toMatch(/ table=fail /);
+  });
+
+  it('P3-5: a write whose rename fails leaves no temporary file next to the seal', () => {
+    fs.mkdirSync(sealFile(), { recursive: true });
+    fs.writeFileSync(path.join(sealFile(), 'x'), '');
+    expect(main(argv(), harness(ACCEPTED).deps)).toBe(1);
+    expect(fs.readdirSync(path.dirname(sealFile()))).toEqual([path.basename(sealFile())]);
+  });
+
+  it('P3-5: the seal is written through a temporary file made exclusively (flag wx) and renamed onto the seal', () => {
+    const writes: Array<{ file: string; flag: unknown }> = [];
+    const renames: Array<[string, string]> = [];
+    const spy = {
+      ...fs,
+      writeFileSync: (file: string, data: string, options?: { flag?: string }) => {
+        writes.push({ file, flag: options?.flag });
+        return fs.writeFileSync(file, data, options);
+      },
+      renameSync: (from: string, to: string) => {
+        renames.push([from, to]);
+        return fs.renameSync(from, to);
+      },
+    };
+    const file = sealFile();
+    const r = applySeal({ file, sealed: { judged: null, write: { kind: 'reject', bytes: 'x' } }, input: { state: 'unreadable', why: 'x' }, fs: spy as unknown as typeof fs });
+    expect(r.step).toBe('fail');
+    expect(writes).toHaveLength(1);
+    expect(writes[0].flag).toBe('wx');
+    expect(writes[0].file).not.toBe(file);
+    expect(writes[0].file.startsWith(`${file}.`)).toBe(true);
+    expect(renames).toEqual([[writes[0].file, file]]);
+    expect(fs.readFileSync(file, 'utf8')).toBe('x');
+    expect(fs.readdirSync(path.dirname(file))).toEqual([path.basename(file)]);
   });
 
   it('merge-train (table: false) reads nothing of the table and touches no seal', () => {

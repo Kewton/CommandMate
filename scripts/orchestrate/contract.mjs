@@ -52,6 +52,7 @@ import { classifyChanges } from '../run-related-unit-tests.mjs';
 import { DONE_LINE_VERDICT, doneLineForm, staleCheckoutWarning } from './wait-verify.mjs';
 import { MAX_BRACE_EXPANSIONS, expandBraces, hasBalancedBraces, matchesPath, segmentMatches } from './glob-path.mjs';
 import { AREA_PATHS, RISK_AREAS, areasOf, removeSidecar, requireReason, sidecarPath, writeSidecar } from './table-contract.mjs';
+import { sidecarShapeProblem } from './table-judge.mjs';
 import { SIDECAR_SHAPE, checkShape } from './table-shape.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -796,8 +797,10 @@ export function tableSection(config) {
 /**
  * The sidecar contract.mjs writes for a config, or null when it declares nothing and its scope reaches
  * no area. What it writes is held to table-shape.mjs SIDECAR_SHAPE, the declaration the reader
- * (table-read.mjs readSidecarFile) checks against too (#4664 PR-2b α): one that leaves it throws, so a
- * generation never writes a sidecar the table stage would read as malformed.
+ * (table-read.mjs readSidecarFile) checks against too (#4664 PR-2b α), and to table-judge.mjs
+ * sidecarShapeProblem, the judge's own reading of its values (a writers.grep that backtracks badly
+ * included): one that fails either throws, so a generation never writes a sidecar the table stage
+ * would read as malformed.
  */
 export function tableSidecar(config) {
   const areas = scopeAreas(config.scope);
@@ -813,6 +816,8 @@ export function tableSidecar(config) {
   };
   const problem = checkShape(SIDECAR_SHAPE, sidecar);
   if (problem !== null) throw new Error(`contract: table: #${config.issue}: the sidecar is not of the declared shape (table-shape.mjs): ${problem}`);
+  const judged = sidecarShapeProblem(sidecar);
+  if (judged !== null) throw new Error(`contract: table: #${config.issue}: the table stage would read the sidecar as malformed (table-judge.mjs): ${judged}`);
   return sidecar;
 }
 

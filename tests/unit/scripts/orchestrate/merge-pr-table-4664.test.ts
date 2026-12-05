@@ -100,12 +100,12 @@ function runStep4({ unreadable = false, duringWait }: Run = {}) {
   return { code, fake, precheckRuns, out: out.join('\n'), err: err.join('\n') };
 }
 
-/** The acceptance of HEAD_M's input as the fake answers it, written by the oracle's hand. */
-function acceptanceOfM(judge = JUDGE as string): string {
+/** The acceptance of HEAD_M's input on `base` as the fake answers it, written by the oracle's hand. */
+function acceptanceOfM(judge = JUDGE as string, base = 'origin/develop'): string {
   const fake = fakeGit({ head: HEAD_M });
-  const input = readTableInput({ run: fake.run, worktree, base: 'origin/develop', head: HEAD_M, issue: ISSUE }) as { state: string; tin: string };
+  const input = readTableInput({ run: fake.run, worktree, base, head: HEAD_M, issue: ISSUE }) as { state: string; tin: string };
   expect(input.state).toBe('read');
-  return acceptText({ issue: ISSUE, item: null, head: HEAD_M, baseRef: 'origin/develop', tin: input.tin, judge });
+  return acceptText({ issue: ISSUE, item: null, head: HEAD_M, baseRef: base, tin: input.tin, judge });
 }
 
 function writeSeal(text: string) {
@@ -221,5 +221,54 @@ describe('step 4 after the wait: (a)(b)', () => {
     expect(r.code).toBe(0);
     expect(r.precheckRuns).toHaveLength(1);
     expect(r.precheckRuns[0].join(' ')).toContain('--kind bug');
+  });
+});
+
+describe('P2-1: (c)(d) read after the wait, not before it', () => {
+  it('no seal when the wait starts, the rejection written during it → stop, the precheck is not run', () => {
+    recordReady();
+    const r = runStep4({
+      duringWait: () => writeSeal(rejectText({ issue: ISSUE, item: null, head: HEAD_M })),
+    });
+    stopped(r);
+    expect(r.err).toContain('the table contract of ccccccc stops step 4');
+  });
+
+  it('no table=fail when the wait starts, a precheck of this HEAD with table=fail recorded during it → stop', () => {
+    recordReady();
+    const r = runStep4({
+      duringWait: () => {
+        appendRecord(runDir, String(ISSUE), { issue: ISSUE, stage: 'precheck', result: 'fail', head: HEAD_M, workHead: HEAD_A, note: 'tsc=ok tests=ok table=fail' });
+      },
+    });
+    stopped(r);
+    expect(r.err).toContain('the table contract of ccccccc stops step 4');
+  });
+
+  it('negative control: the rejection when the wait starts, the acceptance written during it → the precheck runs', () => {
+    recordReady();
+    writeSeal(rejectText({ issue: ISSUE, item: null, head: HEAD_M }));
+    const r = runStep4({ duringWait: () => writeSeal(acceptanceOfM()) });
+    expect(r.code).toBe(0);
+    expect(r.precheckRuns).toHaveLength(1);
+  });
+});
+
+describe('P3-1 (R-e 6): the seal is compared on the --base the precheck runs again with', () => {
+  const ON_MAIN = 'tsc=ok tests=ok opts=base:origin/main,kind:feature,metrics:false,allow-removed:false,build:false';
+
+  it('the record\'s base (origin/main, not origin/<PR base>): its acceptance → the precheck runs on that base', () => {
+    recordReady(ON_MAIN);
+    writeSeal(acceptanceOfM(JUDGE as string, 'origin/main'));
+    const r = runStep4();
+    expect(r.code).toBe(0);
+    expect(r.precheckRuns).toHaveLength(1);
+    expect(r.precheckRuns[0].join(' ')).toContain('--base origin/main');
+  });
+
+  it('the record\'s base is origin/main: the acceptance on origin/<PR base> → stop', () => {
+    recordReady(ON_MAIN);
+    writeSeal(acceptanceOfM(JUDGE as string, 'origin/develop'));
+    stopped(runStep4());
   });
 });
