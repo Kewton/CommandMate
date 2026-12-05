@@ -19,7 +19,7 @@
  * of the entrance inside it — the hand-off's request, proposal, done and approval), every column that
  * moves with its value, and the connection's counter of changed rows equal to the effects plus the
  * declared rewrites (a write rolled back or of the same value is red). The clock is fixed (`Date.now`).
- * S19-1: the four tables are `defineHeldTable`s (`held-table-4354.ts`: one window, compared, nothing
+ * S19-1: the four tables are held (`run: held(…)`, `held-table-4354.ts`: one window, compared, nothing
  * after it); the entrances come from `entrances-4354.ts` (they throw outside the window, the fixtures
  * inside it); and develop's count of the item's write statements is kept beside K1 (`statementRuns`).
  *
@@ -35,8 +35,9 @@ import path from 'path';
 import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
+import { defineTableTest } from '@tests/helpers/table-test';
 import { expectDbAfter, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
-import { defineHeldTable } from './held-table-4354';
+import { held } from './held-table-4354';
 import {
   fx,
   handoffCreateIn,
@@ -513,7 +514,7 @@ async function runMain(input: Record<string, unknown>, expected: UpdateOutcome):
   return { answer, stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites, statementRuns };
 }
 
-defineHeldTable<UpdateOutcome>({
+defineTableTest<UpdateOutcome>({
   name: '[#4354 PR1b] mem update: promoteTo・quote・quoteAt over the CLI, the API and the screen (DB read again)',
   axes: {
     entrance: { values: ENTRANCES, neutral: 'api', label: plainLabel },
@@ -539,7 +540,7 @@ defineHeldTable<UpdateOutcome>({
   ],
   oracle: updateFieldsOracle,
   // The run is handed the oracle's effects to hold the database to (`expectDbAfter`); the answer and the stored row are its own.
-  run: (row) => runMain(row, updateFieldsOracle(row)),
+  run: held((row) => runMain(row, updateFieldsOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -567,11 +568,11 @@ async function runOrder(input: Record<string, unknown>, expected: UpdateOutcome)
   };
 }
 
-defineHeldTable<UpdateOutcome>({
+defineTableTest<UpdateOutcome>({
   name: '[#4354 PR1b] mem update: the first refusal of a body wrong in more than one place (API)',
   axes: { case: { values: ORDER_CASE_NAMES, neutral: 'all-valid', label: plainLabel } },
   oracle: updateOrderOracle,
-  run: (row) => runOrder(row, updateOrderOracle(row)),
+  run: held((row) => runOrder(row, updateOrderOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -629,7 +630,7 @@ async function runHandoff(input: Record<string, unknown>, expected: HandoffOutco
   };
 }
 
-defineHeldTable<HandoffOutcome>({
+defineTableTest<HandoffOutcome>({
   name: '[#4354 PR1b] the hand-off’s update carries none of the new fields; the stored destination and quote stay',
   axes: {
     change: {
@@ -644,7 +645,7 @@ defineHeldTable<HandoffOutcome>({
     state: { values: STATES, neutral: 'open', label: plainLabel },
   },
   oracle: handoffUpdateOracle,
-  run: (row) => runHandoff(row, handoffUpdateOracle(row)),
+  run: held((row) => runHandoff(row, handoffUpdateOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -684,12 +685,12 @@ async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): P
   };
 }
 
-defineHeldTable<HeldOutcome>({
+defineTableTest<HeldOutcome>({
   name: '[#4354 PR1b] mem update keeps a withheld quote withheld; replacing it lets the checked version rise',
   axes: {
     stored: { values: ['clean', 'withheld'], neutral: 'clean', label: plainLabel },
     change: { values: ['promoteTo:issue:#7', 'quote+quoteAt'], neutral: 'promoteTo:issue:#7', label: plainLabel },
   },
   oracle: heldOracle,
-  run: (row) => runHeld(row, heldOracle(row)),
+  run: held((row) => runHeld(row, heldOracle(row))),
 });

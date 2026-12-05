@@ -23,7 +23,7 @@
  * Each row reads the stored rows again (every column of the item's rows, before and after). Every table
  * that opens a database holds the whole database after its rows (K1, S19・S19-1, `db-diff-4354.ts`) but
  * the exclusion list's (Rule・Transition: no database; Suggest・Grant: `judgeSuggestions` is pure): it is a
- * `defineHeldTable` (`held-table-4354.ts`: one window per row, compared, nothing written after it), every
+ * held table (`run: held(…)`, `held-table-4354.ts`: one window per row, compared, nothing after it), every
  * stage of its entrance — a read too (`countOpenItems`, `presentMemItem`, `readMemSource`) — runs in the
  * window (`runRow`; the entrances of `entrances-4354.ts` throw outside it, its fixtures inside it), and
  * `expectDbAfter` holds the image before plus the oracle's effects (table, key, the value of every column
@@ -45,7 +45,7 @@ import { runMigrations } from '@/lib/db/db-migrations';
 import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { expectDbAfter, resolveEffects, runRow, type Effect, type RowRun } from './db-diff-4354';
-import { defineHeldTable } from './held-table-4354';
+import { held } from './held-table-4354';
 import {
   closeMemItemByConditionIn,
   countOpenItemsIn,
@@ -600,7 +600,7 @@ async function runCreate(input: Record<string, unknown>, expected: CreateOutcome
   };
 }
 
-defineHeldTable<CreateOutcome>({
+defineTableTest<CreateOutcome>({
   name: '[#4354 PR1c] the creation: a decision needs a destination or a marked expiry in [now+5m, now+7d] (store, four entrances)',
   axes: {
     entrance: { values: CREATE_ENTRANCES, neutral: 'api', label: plainLabel },
@@ -634,7 +634,7 @@ defineHeldTable<CreateOutcome>({
   ],
   oracle: createOracle,
   // The run is handed the oracle's effects to hold the database to (`expectDbAfter`); the answer and the stored row are its own.
-  run: (row) => runCreate(row, createOracle(row)),
+  run: held((row) => runCreate(row, createOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -680,7 +680,7 @@ async function runUpdate(input: Record<string, unknown>, expected: UpdateOutcome
   };
 }
 
-defineHeldTable<UpdateOutcome>({
+defineTableTest<UpdateOutcome>({
   name: '[#4354 PR1c] the update: judged on the values after it, only when it touches the destination, the condition or the expiry (store, four entrances)',
   axes: {
     entrance: { values: CREATE_ENTRANCES, neutral: 'api', label: plainLabel },
@@ -698,7 +698,7 @@ defineHeldTable<UpdateOutcome>({
     },
   ],
   oracle: updateOracle,
-  run: (row) => runUpdate(row, updateOracle(row)),
+  run: held((row) => runUpdate(row, updateOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -742,7 +742,7 @@ async function runRace(input: Record<string, unknown>, expected: RaceOutcome): P
   };
 }
 
-defineHeldTable<RaceOutcome>({
+defineTableTest<RaceOutcome>({
   name: '[#4354 PR1c] the rule judges the row read inside the store’s transaction, not the one the service read before its await',
   axes: {
     case: {
@@ -753,7 +753,7 @@ defineHeldTable<RaceOutcome>({
     },
   },
   oracle: raceOracle,
-  run: (row) => runRace(row, raceOracle(row)),
+  run: held((row) => runRace(row, raceOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -833,7 +833,7 @@ async function runExpire(input: Record<string, unknown>, expected: ExpireOutcome
   };
 }
 
-defineHeldTable<ExpireOutcome>({
+defineTableTest<ExpireOutcome>({
   name: '[#4354 PR1c] an expired grant is closed by the write’s evaluation only; a destination, an unmarked at, recorded, a mode not on or an unreadable condition never close it',
   axes: {
     entrance: {
@@ -856,7 +856,7 @@ defineHeldTable<ExpireOutcome>({
     },
   ],
   oracle: expireOracle,
-  run: (row) => runExpire(row, expireOracle(row)),
+  run: held((row) => runExpire(row, expireOracle(row))),
 });
 
 async function runDirect(input: Record<string, unknown>, expected: DirectOutcome): Promise<DirectOutcome> {
@@ -875,11 +875,11 @@ async function runDirect(input: Record<string, unknown>, expected: DirectOutcome
   return { closed: run.value !== null, state: after.state, closeReason: after.closeReason, effects: expected.effects };
 }
 
-defineHeldTable<DirectOutcome>({
+defineTableTest<DirectOutcome>({
   name: '[#4354 PR1c] closeMemItemByCondition (called straight): the destination, the mark and the state are checked apart from the version (A P2-6)',
   axes: { case: { values: DIRECT_CASES, neutral: 'grant', label: plainLabel } },
   oracle: directOracle,
-  run: (row) => runDirect(row, directOracle(row)),
+  run: held((row) => runDirect(row, directOracle(row))),
 });
 
 // ---------------------------------------------------------------------------
@@ -1069,7 +1069,7 @@ async function runReplay(input: Record<string, unknown>, expected: ReplayOutcome
   };
 }
 
-defineHeldTable<ReplayOutcome>({
+defineTableTest<ReplayOutcome>({
   name: '[#4354 PR1c] a key’s retry: the key decides first (replayed / duplicate_key), the rule judges a new row only (codex P1-1)',
   axes: {
     case: {
@@ -1086,7 +1086,7 @@ defineHeldTable<ReplayOutcome>({
     },
   },
   oracle: replayOracle,
-  run: (row) => runReplay(row, replayOracle(row)),
+  run: held((row) => runReplay(row, replayOracle(row))),
 });
 
 async function runDirectTiming(input: Record<string, unknown>, expected: DirectTimingOutcome): Promise<DirectTimingOutcome> {
@@ -1103,7 +1103,7 @@ async function runDirectTiming(input: Record<string, unknown>, expected: DirectT
 
 const DAY_MS = 24 * HOUR;
 
-defineHeldTable<DirectTimingOutcome>({
+defineTableTest<DirectTimingOutcome>({
   name: '[#4354 PR1c] closeMemItemByCondition (called straight) closes a grant only once its time has come (codex P1-2)',
   axes: {
     timing: {
@@ -1114,7 +1114,7 @@ defineHeldTable<DirectTimingOutcome>({
     },
   },
   oracle: directTimingOracle,
-  run: (row) => runDirectTiming(row, directTimingOracle(row)),
+  run: held((row) => runDirectTiming(row, directTimingOracle(row))),
 });
 
 async function runPair(input: Record<string, unknown>, expected: PairOutcome): Promise<PairOutcome> {
@@ -1137,7 +1137,7 @@ async function runPair(input: Record<string, unknown>, expected: PairOutcome): P
   return { status: run.value.status, ...errorOf(run.value), written: snapshot(world, id) !== before, effects: expected.effects };
 }
 
-defineHeldTable<PairOutcome>({
+defineTableTest<PairOutcome>({
   name: '[#4354 PR1c] expiresAt with closeWhen is one pair, judged before the condition’s syntax; null is "not given" on add only (codex P2-1, claude P3-2・P3-3)',
   axes: {
     case: {
@@ -1151,7 +1151,7 @@ defineHeldTable<PairOutcome>({
     },
   },
   oracle: pairOracle,
-  run: (row) => runPair(row, pairOracle(row)),
+  run: held((row) => runPair(row, pairOracle(row))),
 });
 
 async function runEpoch(input: Record<string, unknown>, expected: EpochOutcome): Promise<EpochOutcome> {
@@ -1176,7 +1176,7 @@ async function runEpoch(input: Record<string, unknown>, expected: EpochOutcome):
   return { count: run.value, state: getMemRecord(world, id)!.state, effects: expected.effects };
 }
 
-defineHeldTable<EpochOutcome>({
+defineTableTest<EpochOutcome>({
   name: '[#4354 PR1c] the count reads the expiry as a number only, as the evaluation does (codex P2-2)',
   axes: {
     entrance: {
@@ -1196,7 +1196,7 @@ defineHeldTable<EpochOutcome>({
     },
   },
   oracle: epochOracle,
-  run: (row) => runEpoch(row, epochOracle(row)),
+  run: held((row) => runEpoch(row, epochOracle(row))),
 });
 
 async function runBrief(input: Record<string, unknown>, expected: BriefOutcome): Promise<BriefOutcome> {
@@ -1223,11 +1223,11 @@ async function runBrief(input: Record<string, unknown>, expected: BriefOutcome):
   return { expired: entry?.fields.expired === true, state: getMemRecord(world, id)!.state, effects: expected.effects };
 }
 
-defineHeldTable<BriefOutcome>({
+defineTableTest<BriefOutcome>({
   name: '[#4354 PR1c] the brief’s read shows an expired grant and writes nothing (codex P2-3)',
   axes: { case: { values: BRIEF_CASES, neutral: 'grant-expired', label: plainLabel } },
   oracle: briefOracle,
-  run: (row) => runBrief(row, briefOracle(row)),
+  run: held((row) => runBrief(row, briefOracle(row))),
 });
 
 async function runLegacy(input: Record<string, unknown>, expected: LegacyOutcome): Promise<LegacyOutcome> {
@@ -1263,7 +1263,7 @@ async function runLegacy(input: Record<string, unknown>, expected: LegacyOutcome
   return { listed: run.value, state: after?.state ?? null, closeReason: after?.closeReason ?? null, gone: after === null, effects: expected.effects, rewrites: expected.rewrites };
 }
 
-defineHeldTable<LegacyOutcome>({
+defineTableTest<LegacyOutcome>({
   name: '[#4354 PR1c] I6: a decision stored before PR1c without a destination is listed, closed by its author and purged as before (codex P2-4 = claude P2-4)',
   axes: {
     shape: {
@@ -1275,7 +1275,7 @@ defineHeldTable<LegacyOutcome>({
     op: { values: LEGACY_OPS, neutral: 'list', label: plainLabel },
   },
   oracle: legacyOracle,
-  run: (row) => runLegacy(row, legacyOracle(row)),
+  run: held((row) => runLegacy(row, legacyOracle(row))),
 });
 
 function runTransition(input: Record<string, unknown>): TransitionOutcome {
@@ -1313,11 +1313,11 @@ async function runNext(input: Record<string, unknown>, expected: NextOutcome): P
   return { status: run.value.status, ...errorOf(run.value), unchanged: snapshot(world, id) === before, effects: expected.effects };
 }
 
-defineHeldTable<NextOutcome>({
+defineTableTest<NextOutcome>({
   name: '[#4354 PR1c] an expiresAt given to a next’s update is refused, nothing written; its text is taken (codex P2-8)',
   axes: { touch: { values: NEXT_TOUCHES, neutral: 'text', label: plainLabel } },
   oracle: nextOracle,
-  run: (row) => runNext(row, nextOracle(row)),
+  run: held((row) => runNext(row, nextOracle(row))),
 });
 
 async function runEvalRace(input: Record<string, unknown>, expected: EvalRaceOutcome): Promise<EvalRaceOutcome> {
@@ -1354,11 +1354,11 @@ async function runEvalRace(input: Record<string, unknown>, expected: EvalRaceOut
   return { state: after.state, versionDelta: after.version - read.version, epochMs: conditionOf(after.closeWhen).epochMs, records, notices, effects: expected.effects };
 }
 
-defineHeldTable<EvalRaceOutcome>({
+defineTableTest<EvalRaceOutcome>({
   name: '[#4354 PR1c] a real update between the evaluation’s read and its close keeps the grant open (codex P2-9)',
   axes: { case: { values: EVAL_RACE_CASES, neutral: 'untouched', label: plainLabel } },
   oracle: evalRaceOracle,
-  run: (row) => runEvalRace(row, evalRaceOracle(row)),
+  run: held((row) => runEvalRace(row, evalRaceOracle(row))),
 });
 
 async function runTxn(input: Record<string, unknown>, expected: TxnOutcome): Promise<TxnOutcome> {
@@ -1394,11 +1394,11 @@ async function runTxn(input: Record<string, unknown>, expected: TxnOutcome): Pro
   return { status: run.value.status, lastReadInTransaction: decided.length > 0 && decided[decided.length - 1].inTransaction, effects: expected.effects };
 }
 
-defineHeldTable<TxnOutcome>({
+defineTableTest<TxnOutcome>({
   name: '[#4354 PR1c] the store reads the row it judges inside its transaction (codex P2-9)',
   axes: { case: { values: TXN_CASES, neutral: 'refused', label: plainLabel } },
   oracle: txnOracle,
-  run: (row) => runTxn(row, txnOracle(row)),
+  run: held((row) => runTxn(row, txnOracle(row))),
 });
 
 async function runGrant(input: Record<string, unknown>): Promise<GrantOutcome> {
@@ -1466,11 +1466,11 @@ async function runEntry(input: Record<string, unknown>, expected: EntryOutcome):
   return { status: value.status, code: errorOf(value).code, reason: value.status >= 400 ? str(value.body.reason) : null, effects: expected.effects };
 }
 
-defineHeldTable<EntryOutcome>({
+defineTableTest<EntryOutcome>({
   name: '[#4354 PR1c] the rule judges the row its transaction reads: a mark taken away at the store’s entry is seen (codex r2 P2-5)',
   axes: { case: { values: ENTRY_CASES, neutral: 'untouched', label: plainLabel } },
   oracle: entryOracle,
-  run: (row) => runEntry(row, entryOracle(row)),
+  run: held((row) => runEntry(row, entryOracle(row))),
 });
 
 async function runRoster(input: Record<string, unknown>, expected: RosterOutcome): Promise<RosterOutcome> {
@@ -1516,11 +1516,11 @@ async function runRoster(input: Record<string, unknown>, expected: RosterOutcome
   };
 }
 
-defineHeldTable<RosterOutcome>({
+defineTableTest<RosterOutcome>({
   name: '[#4354 PR1c] a key’s retry by a derived primary that left the roster while it waited is refused before the key (claude r2 P3-6)',
   axes: { case: { values: ROSTER_CASES, neutral: 'kept', label: plainLabel } },
   oracle: rosterOracle,
-  run: (row) => runRoster(row, rosterOracle(row)),
+  run: held((row) => runRoster(row, rosterOracle(row))),
 });
 
 async function runOtherWorktree(input: Record<string, unknown>, expected: OtherWorktreeOutcome): Promise<OtherWorktreeOutcome> {
@@ -1538,9 +1538,9 @@ async function runOtherWorktree(input: Record<string, unknown>, expected: OtherW
   return { status: run.value.status, code: errorOf(run.value).code, otherLifetime, effects: expected.effects };
 }
 
-defineHeldTable<OtherWorktreeOutcome>({
+defineTableTest<OtherWorktreeOutcome>({
   name: '[#4354 PR1c] a worktree condition records the other worktree’s lifetime, named as the entrance’s write (claude r2 P3-1)',
   axes: { case: { values: OTHER_WORKTREE_CASES, neutral: 'fresh-version', label: plainLabel } },
   oracle: otherWorktreeOracle,
-  run: (row) => runOtherWorktree(row, otherWorktreeOracle(row)),
+  run: held((row) => runOtherWorktree(row, otherWorktreeOracle(row))),
 });

@@ -56,8 +56,9 @@ describe('[#4354 PR1c] mem・handoff write on the caller’s connection, synchro
  * through one held window, but the exclusion list's. By structure:
  *   - H1: they import no entrance of mem or of a hand-off from the product — only `entrances-4354.ts`'s
  *     wrapped ones (an entrance outside the window throws, a fixture inside it throws);
- *   - H4: a raw `defineTableTest` or `it` is the exclusion list's only; every other table is
- *     `defineHeldTable`, every other `it` `heldIt` (one window, compared, nothing after it: H3).
+ *   - H4: a table whose `run` is not `held(…)`, or a plain `it`, is the exclusion list's only; every
+ *     other table's run is held, every other `it` a `heldIt` (one window, compared, nothing after it:
+ *     H3). The tables stay `defineTableTest` with their `*.oracle` import (table-oracle-independence).
  */
 const K1_FILES = {
   'tests/unit/lib/mem/destination-rule-4354.test.ts': {
@@ -125,10 +126,16 @@ describe('[#4354 PR1c S19-1] the K1 files hold every row through one held window
 
     it(`${file}: a raw table or it is the exclusion list’s only (H4)`, () => {
       const source = readFileSync(file, 'utf8');
-      const tables = [...source.matchAll(/\bdefineTableTest(?:<[^>]*>)?\(\{\s*name:\s*'([^']*)'/g)].map((match) => match[1]);
-      const rawTables = (source.match(/\bdefineTableTest\b(?!')/g) ?? []).length - (source.match(/import \{ defineTableTest \}/g) ?? []).length;
+      // Every call of defineTableTest, its name and whether its run is held.
+      const calls = source.split(/\bdefineTableTest(?:<[^>]*>)?\(/).slice(1);
+      const named = calls.map((body) => ({ name: /^\{\s*name:\s*'([^']*)'/.exec(body)?.[1] ?? null, held: /\n  run: held\(/.test(body.split(/\n\}\);/)[0]) }));
+      const tables = named.filter((call) => !call.held).map((call) => call.name);
       const its = [...source.matchAll(/(?<![\w.])it\(\s*'([^']*)'/g)].map((match) => match[1]);
-      expect({ tables: tables.sort(), rawTables, its: its.sort() }).toEqual({ tables: [...allowed.tables].sort(), rawTables: allowed.tables.length, its: [...allowed.its].sort() });
+      expect({ tables: tables.sort(), unnamed: named.filter((call) => call.name === null).length, its: its.sort() }).toEqual({
+        tables: [...allowed.tables].sort(),
+        unnamed: 0,
+        its: [...allowed.its].sort(),
+      });
     });
   }
 });
