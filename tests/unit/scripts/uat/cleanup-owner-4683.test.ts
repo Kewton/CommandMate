@@ -46,6 +46,7 @@ import {
   REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
+import { deadPid } from '@tests/helpers/dead-pid';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 import {
   GENERATION_VALUES,
@@ -134,7 +135,8 @@ afterEach(async () => {
   if (root && fs.existsSync(root)) {
     for (const name of fs.readdirSync(root)) {
       if (name.startsWith('cmuat-')) {
-        spawnSync('tmux', ['-S', path.join(root, name, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' });
+        const sock = path.join(root, name, 'tmux.sock');
+        spawnSync('tmux', ['-S', sock, 'kill-server'], { stdio: 'ignore' });
       }
       const state = path.join(root, name, 'uat-run.state');
       if (fs.existsSync(state)) fs.chmodSync(state, 0o600);
@@ -281,11 +283,6 @@ async function waitFor(check: () => boolean, ms = 10_000): Promise<boolean> {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return check();
-}
-
-/** A pid that was used and is gone (reaped). */
-function deadPid(): number {
-  return spawnSync(process.execPath, ['-e', '']).pid!;
 }
 
 /** A live process; `leader` makes it lead a group of its own, `db` sets its CM_DB_PATH. */

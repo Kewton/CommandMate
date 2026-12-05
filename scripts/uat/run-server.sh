@@ -481,7 +481,7 @@ owners_judge() {
 # state whose sock_dir names another directory (the run dir was used again). Kept is not a failure:
 # returns 0.
 cleanup_leftovers() {
-    local dir run_dir state copy why run_id
+    local dir run_dir state copy why run_id sock
     for dir in "$SOCK_BASE"/cmuat-*-*; do
         [ -d "$dir" ] && [ -O "$dir" ] && [ -f "$dir/run-dir" ] || continue
         why=""
@@ -512,7 +512,8 @@ cleanup_leftovers() {
             fi
         fi
         if [ -n "$why" ]; then
-            log "leftover kept ($why): $dir (run dir ${run_dir:-?}); once its run is gone, remove it by hand: tmux -S $dir/tmux.sock kill-server; rm -rf $dir"
+            sock="$dir/tmux.sock"
+            log "leftover kept ($why): $dir (run dir ${run_dir:-?}); once its run is gone, remove it by hand: tmux -S $sock kill-server; rm -rf $dir"
             continue
         fi
         log "leftover stopped (every owner is gone): $dir (run dir $run_dir)"
