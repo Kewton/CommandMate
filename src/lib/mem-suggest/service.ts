@@ -257,6 +257,8 @@ function copyOf(db: Database.Database, scope: MemScope, fixed: Fixed): Map<strin
 interface Conditions {
   usable: Map<string, MemConditionView>;
   closedNow: MemRecord | null;
+  /** Decisions this evaluation closed by their condition, version checked (#4354 PR1c: the rules pick the grants). */
+  closedDecisions: MemRecord[];
   changed: MemSuggestSkipped[];
 }
 
@@ -265,6 +267,7 @@ function bindConditions(db: Database.Database, before: Map<string, Copy>, result
   const usable = new Map<string, MemConditionView>();
   const changed: MemSuggestSkipped[] = [];
   let closedNow: MemRecord | null = null;
+  const closedDecisions: MemRecord[] = [];
   for (const [itemId, condition] of Object.entries(results)) {
     const was = before.get(itemId);
     const code: MemSuggestCode = was?.kind === 'now' ? 'now_condition_met' : was?.kind === 'decision' ? 'decision_unreflected' : 'ref_unknown';
@@ -280,13 +283,19 @@ function bindConditions(db: Database.Database, before: Map<string, Copy>, result
       const fits = byCondition && (was.kind === 'now' ? record.kind === 'now' && record.version === was.version : record.version === was.version + 1);
       if (!fits) changed.push({ code, reason: 'version_changed', itemId });
       else if (was.kind === 'now') closedNow = record;
-      else usable.set(itemId, condition);
+      else {
+        usable.set(itemId, condition);
+        // A grant this evaluation closed by its expiry (#4354 PR1c r3 P2-2): open before, ended by
+        // `time-passed`, the same condition, version + 1 (above). A promoted decision closed by its
+        // condition is not one.
+        if (was.kind === 'decision' && was.state === 'open' && condition.reason === 'time-passed') closedDecisions.push(record);
+      }
       continue;
     }
     if (record.version === was.version && sameCondition && record.state === was.state) usable.set(itemId, condition);
     else changed.push({ code, reason: 'version_changed', itemId });
   }
-  return { usable, closedNow, changed };
+  return { usable, closedNow, closedDecisions, changed };
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +375,7 @@ function closeRequest(closing: Closing, outcome: MemTarget): MemOutcome {
   }
   const moved = lifetimeMoved(db, fixed) ?? settingsMoved(db, target, registration);
   if (moved) return discard(fixed, target, moved);
-  let conditions: Conditions = { usable: new Map(), closedNow: null, changed: [] };
+  let conditions: Conditions = { usable: new Map(), closedNow: null, closedDecisions: [], changed: [] };
   if (opening) {
     if (opening.listed.status !== 200) {
       return discard(fixed, target, (opening.listed.body as { code?: MemErrorCode }).code === 'disabled' ? 'mode' : 'membership');
@@ -389,9 +398,9 @@ function closeRequest(closing: Closing, outcome: MemTarget): MemOutcome {
   const listedNow = listMem(db, scope);
   const lifetimeNow = fixed.instanceId === null ? null : readInstanceLifetime(db, fixed.worktreeId, fixed.instanceId);
   const slot = listedNow.now.find((entry) => entry.worktreeId === fixed.worktreeId && entry.instanceId === fixed.instanceId)?.record ?? null;
-  const openCounts: Partial<Record<Exclude<MemKind, 'now'>, number>> = {};
-  for (const kind of ['waiting', 'next', 'external', 'note', 'decision'] as const) openCounts[kind] = countOpenItems(db, scope, kind);
   const at = fixed.now();
+  const openCounts: Partial<Record<Exclude<MemKind, 'now'>, number>> = {};
+  for (const kind of ['waiting', 'next', 'external', 'note', 'decision'] as const) openCounts[kind] = countOpenItems(db, scope, kind, at);
   const judgement = judgeSuggestions({
     full: fixed.full,
     now: at,
@@ -404,6 +413,7 @@ function closeRequest(closing: Closing, outcome: MemTarget): MemOutcome {
     openCounts,
     conditions: conditions.usable,
     closedNow: conditions.closedNow,
+    closedDecisions: conditions.closedDecisions,
     versionChanged: conditions.changed,
     missingEvidence: (record) => missingEvidenceOf(fixed.worktreePath, record),
     withheld: (record) => presentMemItem(record, { now: at }).withheld !== undefined,
@@ -430,6 +440,7 @@ function closeRequest(closing: Closing, outcome: MemTarget): MemOutcome {
     fingerprint: valueOf(hit),
     shown: isShown(hit),
     ...MEM_SUGGEST_MESSAGES[hit.code],
+    ...(hit.message !== undefined ? { message: hit.message } : {}),
   }));
 
   if (fixed.full) {

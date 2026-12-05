@@ -347,6 +347,7 @@ A の mode の表（A §4）をそのまま使う：
 
 - decision の `open`・`recorded` は、条件が成立しても `memTransition('decision', state, 'condition')` が断るので閉じない［事実：`transitions.ts:49`］。評価の結果は `{result:'met', unreflected:true}` として list・check に出すだけで、DB に何も書かない（記録・知らせも作らない）。A の古さ（「未反映」、A §8.2）とは別の欄
 - `promoted` の decision は、成立で閉じ、記録と知らせを作る
+- 例外は**許可**（#4354 PR1c、`mem-approval-4354.md` §3.2）：`open` で行き先が無く、印のついた期限（`close_when` の `at` に `expires: true`）の decision は、期限が来た書き込みの評価で `memTransition(…, 'expire', facts)` を通って `condition`（終わりの理由 `time-passed`）で閉じる。印の無い `at`・行き先のある decision は従来どおり閉じない
 - **競合の決まり**：すべて項目の `version` で決める（A §3.2 の注と同じ）
   - B の close は、照会の前に固定した `version`・`close_when` が transaction の中で同じときだけ書く。E の承認（`open → recorded`・`recorded → promoted`・記録だけ）・人の取り下げ・`close_when` の更新は `version+1` するので、照会の `await` の間にそれらが入れば、B はその回は閉じない
   - E の書き込みは E が読んだ版を照合する。B が先に `promoted` の decision を閉じた後の E の書き込みは版の競合（409）。`closed` は終端（`transitions.ts:28`）なので開き直さない
@@ -443,7 +444,7 @@ DB を使う試験は `os.tmpdir()` の `mkdtempSync` の中の DB で、`afterE
 | 404・権限不足・offline・タイムアウト・回数の上限・削除の未同期で閉じない | `gh` の差し替えで 404・401・403・rate limit・接続の失敗・遅延（5 秒超）→ 不明、理由の語が §1.9 のとおり。issue の項目 10 件（番号がすべて違う）で上限 8 → 8 回だけ照会、2 件が `query_budget_exhausted` | 同じ番号の項目 3 件 → 照会 1 回で 3 件とも成立。worktree の DB の行が残るディスクの削除 → 不成立。local の追跡 ref が残る remote の削除 → `ls-remote` の答えで成立 |
 | relay の状態 × 保留 | §2 の表の全行を 1 つの表の試験で（`state` 5 × `deliveryHold` 3 × `pendingKind` 有無）。`uncertain` → 不明、`attempting` → 不成立、`expired`＋未配送の payload → 不成立 | `delivered`・保留なし → 成立（`success`）。`expired`・保留なし → 成立（`failure`） |
 | 生きているが止まっている／再起動の後の `session` | task `waiting_input`・`running`（rate limit を想定）→ 不成立。再起動を模して boot id を変えても task `running` → 不成立 | verify の `running` を `reconcileOrphanVerificationRuns` で `error` に閉じた後 → 成立（`failure`）。schedule の `recoverRunningLogs` の後 → 成立（`failure`）。名前空間の無い `session:run-42`（v66 の値）→ 不明 |
-| 未反映の decision・E との競合 | `open`・`recorded` の decision で条件が成立 → 閉じない、`unreflected:true`、記録 0 件。照会の `await` の間に decision を `promoted` にする（E の模擬：版 +1）→ その回は閉じない、次の評価で閉じる。B が閉じた後の E の版つき書き込み → 409 | `promoted` の decision → 成立で閉じ、記録と知らせが 1 件 |
+| 未反映の decision・E との競合 | `open`・`recorded` の decision（行き先あり、または印の無い条件）で条件が成立 → 閉じない、`unreflected:true`、記録 0 件（許可の期限切れは `destination-rule-4354` の表）。照会の `await` の間に decision を `promoted` にする（E の模擬：版 +1）→ その回は閉じない、次の評価で閉じる。B が閉じた後の E の版つき書き込み → 409 | `promoted` の decision → 成立で閉じ、記録と知らせが 1 件 |
 | 他の instance・`check`・preview が先でも作成者に 1 回だけ | 別の instance の brief の評価・`check`・preview が先に閉じる → 知らせは 1 件、`pending`。他の instance の `listMemNoticesFor` には出ない。作成者の brief で `reserve` → `settle('sent')` → 受領。その後の作成者の `listMemNoticesFor` は空。2 つの評価を同時に走らせても記録・知らせが 1 件 | 作成者の `check` だけでは受領にならない（次の brief で 1 回届く） |
 | 知らせの受取先 | 作成者の instance を roster から外す → 同じブランチで後から作った instance に `successor` で渡る、作成者より前から居る instance には渡らない。同じ instance ID を作り直す → 新しい世代は `creator` にならず `successor`。C が予算で省いた知らせ（ID を渡さない）→ `pending` のまま次の brief で出る。`settle('indeterminate')` → `pending`・`uncertain_count=1`。`reserve` の後に boot id を変える（再起動）→ 次の読みで `pending`・`uncertain_count+1` | `settle('sent')` の後は誰の一覧にも出ない。2 回目の `settle` は何もしない。受取先が無い → 画面の一覧に残り、人の引き取りで受領 |
 | `branch` | §9.2 | §9.2 |
@@ -503,7 +504,7 @@ DB を使う試験は `os.tmpdir()` の `mkdtempSync` の中の DB で、`afterE
 | A の worktree 条件は世代の存続で決める | `worktreeIncarnationAlive`（`incarnation.ts:102`）が世代で引く。fixture に `worktreeLifecycle`（改名 → not-met、削除・作り直し → met） | 一致。§1.7 |
 | A は session の世代を保存する | 常に `null`（A の I2、`service.ts` の `sessionGeneration: null`）。#4115 の世代はメモリと、ロールの設定があるときだけの `agent_role_launch_records`（`role-launch.ts:339` の早道） | 世代に頼らない名前空間（S1） |
 | relay の状態と `deliveryHold` | `RelayState` 5 つ（`types.ts:26`）、`RelayDeliveryState` 2 つ（`:107`） | 一致。§2 |
-| decision は promote 前に閉じない | `memTransition('decision', …, 'condition')` は `promoted` だけ通す（`transitions.ts:49`） | 一致。§5 |
+| decision は promote 前に閉じない | `memTransition('decision', …, 'condition')` は `promoted` だけ通す（`transitions.ts`）。#4354 PR1c で許可だけ `expire` で閉じる | 一致。§5 |
 | D の配送の結果 | D（#4224）は未実装。送信の到達確認の型は `SendAttemptState`（`send-attempt-types.ts:24`） | B は `SendAttemptState` を受ける口を用意する（§3.5） |
 
 ---
