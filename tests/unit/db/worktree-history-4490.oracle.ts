@@ -1,0 +1,238 @@
+/**
+ * Oracle of the table test `worktree-history-4490.test.ts` (Issue #4490 PR1,
+ * design `design-4490-pr1-v4.md` §1・§3・§8 I1〜I4).
+ *
+ * Written from the design, independently of the product: nothing here imports
+ * the product's registry (`WORKTREE_CHILD_LIFETIMES`) or its terminal rules.
+ * Given the image of the whole database before an entry ran, it answers the
+ * image the whole database must have after it.
+ *
+ * Expected effects of deleting a worktree W (entries sync / prune /
+ * repository-delete, and the leftovers of a rename collision):
+ *
+ * - `state` child rows of W are gone;
+ * - `history` child rows of W stay; their worktree column holds the archive ID
+ *   of W (`archived:<archive_id>`, `worktree_archives` gains one row for W),
+ *   and the terminal columns of a row still in flight are closed — nothing
+ *   else changes;
+ * - `ledger` rows are untouched;
+ * - `verification_gate_results` follow their run: a gate still `running` in a
+ *   run of W becomes `error` with `finished_at` = the delete time;
+ * - every other row of the database — including every row of the worktrees
+ *   that are not deleted — is unchanged.
+ *
+ * v52 (the orphan sweep, which runs only on a pre-v52 database) deletes the
+ * `state` orphans and leaves the `history` ones in place (v73 archives them).
+ */
+
+/** Lifetime of a worktree child `(table, column)` — design §1. */
+export type OracleLifetime = 'state' | 'history' | 'ledger';
+
+/** Every worktree child of the v73 schema, keyed `table.column` (design §1). */
+export const ORACLE_LIFETIMES: Readonly<Record<string, OracleLifetime>> = {
+  // history (§1)
+  'verification_runs.worktree_id': 'history',
+  'tasks.worktree_id': 'history',
+  'execution_logs.worktree_id': 'history',
+  'session_relays.from_worktree_id': 'history',
+  'session_relays.to_worktree_id': 'history',
+  'chat_messages.worktree_id': 'history',
+  'agent_session_costs.worktree_id': 'history',
+  'agent_role_launch_records.worktree_id': 'history',
+  'ask_correlations.worktree_id': 'history',
+  'worktree_memos.worktree_id': 'history',
+  'worktree_todos.worktree_id': 'history',
+  'timer_messages.worktree_id': 'history',
+  // ledger: unchanged (§1 skill_operations)
+  'skill_operations.worktree_id': 'ledger',
+  // state: goes with the worktree, as today (§1 "そのほかの子")
+  'scheduled_executions.worktree_id': 'state',
+  'session_states.worktree_id': 'state',
+  'agent_instances.worktree_id': 'state',
+  'skill_installations.worktree_id': 'state',
+  'worktree_aliases.worktree_id': 'state',
+  'opencode_instance_settings.worktree_id': 'state',
+  'session_notes.worktree_id': 'state',
+  'session_note_versions.worktree_id': 'state',
+  'agent_instance_roles.worktree_id': 'state',
+  'agent_instance_creation_keys.worktree_id': 'state',
+  'mem_instance_incarnations.worktree_id': 'state',
+  'mem_worktree_incarnations.worktree_id': 'state',
+  'session_brief_boundaries.worktree_id': 'state',
+  'suggestion_shown.worktree_id': 'state',
+};
+
+/** A row of the image: every column, plus `__rowid` where the table has one. */
+export type OracleRow = Record<string, unknown>;
+/** The image of a whole database: table name → rows in rowid order. */
+export type OracleImage = Record<string, OracleRow[]>;
+
+/**
+ * Terminal columns closed by a delete (design §1 "消すときに終端にする行").
+ * `open` is the predicate of a row still in flight; `close` the row after.
+ */
+export interface OracleTerminal {
+  open: (row: OracleRow) => boolean;
+  close: (row: OracleRow, deletedAt: number) => OracleRow;
+}
+
+export const ORACLE_TERMINALS: Readonly<Record<string, OracleTerminal>> = {
+  verification_runs: {
+    open: (row) => row.status === 'running',
+    close: (row, at) => ({ ...row, status: 'cancelled', finished_at: row.finished_at ?? at }),
+  },
+  tasks: {
+    open: (row) => ['pending', 'running', 'waiting_input', 'verifying'].includes(String(row.status)),
+    close: (row, at) => ({
+      ...row,
+      status: 'cancelled',
+      updated_at: at,
+      finished_at: row.finished_at ?? at,
+    }),
+  },
+  execution_logs: {
+    open: (row) => row.status === 'running',
+    close: (row, at) => ({ ...row, status: 'cancelled', completed_at: row.completed_at ?? at }),
+  },
+  session_relays: {
+    // The state only: payload, reply slot and delivery columns are the record.
+    open: (row) => row.state === 'pending' || row.state === 'prompt',
+    close: (row) => ({ ...row, state: 'cancelled' }),
+  },
+  timer_messages: {
+    open: (row) => row.status === 'pending' || row.status === 'sending',
+    close: (row) => ({ ...row, status: 'cancelled' }),
+  },
+};
+
+/** The five entries that delete a worktree (design §3 入口 5). */
+export const ORACLE_ENTRIES = [
+  'sync',
+  'prune',
+  'repository-delete',
+  'v52',
+  'rename-collision',
+] as const;
+export type OracleEntry = (typeof ORACLE_ENTRIES)[number];
+
+/** What the oracle needs to know about one run of an entry. */
+export interface OracleContext {
+  entry: OracleEntry;
+  /** The worktree whose rows the entry retires. */
+  deleted: string;
+  /** rename-collision: the destination ID. */
+  renamedTo?: string;
+  /**
+   * rename-collision: per table, the rowids of W's rows a move to the
+   * destination cannot take (a UNIQUE key the destination already holds).
+   * Computed by the test from SQLite's own uniqueness, not from the product.
+   */
+  leftovers?: Readonly<Record<string, ReadonlySet<number>>>;
+  /** The archive row created for `deleted`, read back from the database after. */
+  archive: { archiveId: number; deletedAt: number } | null;
+  /** The `worktrees` row of `deleted` before the entry (null when orphaned). */
+  deletedRow: OracleRow | null;
+}
+
+function clone(rows: OracleRow[] | undefined): OracleRow[] {
+  return (rows ?? []).map((row) => ({ ...row }));
+}
+
+/** The columns of `table` that hold a worktree, by lifetime. */
+function childColumns(table: string): Array<{ column: string; lifetime: OracleLifetime }> {
+  return Object.entries(ORACLE_LIFETIMES)
+    .filter(([key]) => key.startsWith(`${table}.`))
+    .map(([key, lifetime]) => ({ column: key.slice(table.length + 1), lifetime }));
+}
+
+/** The placeholder an archive ID is compared against when none was created. */
+export const MISSING_ARCHIVE_ID = 'archived:<no worktree_archives row>';
+
+/**
+ * The image after `ctx.entry` ran on a database whose image was `before`.
+ */
+export function oracleAfter(before: OracleImage, ctx: OracleContext): OracleImage {
+  const after: OracleImage = {};
+  const W = ctx.deleted;
+  const deletedAt = ctx.archive?.deletedAt ?? Number.NaN;
+  const archiveId = ctx.archive ? `archived:${ctx.archive.archiveId}` : MISSING_ARCHIVE_ID;
+  const archives = ctx.entry !== 'v52';
+
+  // Rows of W in a run of W that the delete reaches through the run.
+  const runsOfW = new Set<unknown>();
+
+  for (const [table, rows] of Object.entries(before)) {
+    const columns = childColumns(table);
+    if (columns.length === 0) {
+      after[table] = clone(rows);
+      continue;
+    }
+    const out: OracleRow[] = [];
+    for (const original of rows) {
+      const row = { ...original };
+      const owned = columns.filter(({ column }) => row[column] === W);
+      if (owned.length === 0) {
+        out.push(row);
+        continue;
+      }
+      const lifetime = owned[0].lifetime;
+      if (lifetime === 'ledger') {
+        out.push(row);
+        continue;
+      }
+
+      if (ctx.entry === 'rename-collision') {
+        const stays = ctx.leftovers?.[table]?.has(Number(row.__rowid)) ?? false;
+        if (!stays) {
+          for (const { column } of owned) row[column] = ctx.renamedTo;
+          out.push(row);
+          continue;
+        }
+      }
+
+      if (lifetime === 'state') continue; // gone
+      // history
+      if (!archives) {
+        out.push(row); // v52: left for v73
+        continue;
+      }
+      const terminal = ORACLE_TERMINALS[table];
+      const closed = terminal && terminal.open(row) ? terminal.close(row, deletedAt) : row;
+      for (const { column } of owned) closed[column] = archiveId;
+      if (table === 'verification_runs') runsOfW.add(closed.id);
+      out.push(closed);
+    }
+    after[table] = out;
+  }
+
+  if (archives && after.verification_gate_results) {
+    after.verification_gate_results = after.verification_gate_results.map((gate) =>
+      runsOfW.has(gate.run_id) && gate.status === 'running'
+        ? { ...gate, status: 'error', finished_at: gate.finished_at ?? deletedAt }
+        : gate
+    );
+  }
+
+  if (ctx.entry !== 'v52') {
+    after.worktrees = (after.worktrees ?? []).filter((row) => row.id !== W);
+    if (ctx.entry === 'rename-collision') {
+      // The retired ID keeps answering: an alias W → destination is recorded.
+      after.worktree_aliases = [
+        ...(after.worktree_aliases ?? []),
+        { old_id: W, worktree_id: ctx.renamedTo, created_at: '<any>' },
+      ];
+    }
+    after.worktree_archives = [
+      ...(after.worktree_archives ?? []),
+      {
+        archive_id: ctx.archive?.archiveId ?? '<missing>',
+        original_worktree_id: W,
+        path: ctx.deletedRow?.path ?? null,
+        branch: ctx.deletedRow?.branch ?? null,
+        repository_path: ctx.deletedRow?.repository_path ?? null,
+        deleted_at: ctx.archive?.deletedAt ?? '<missing>',
+      },
+    ];
+  }
+  return after;
+}
