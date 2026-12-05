@@ -173,7 +173,10 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
     // unit that only says "requires the token" is now rejected (P2-1).
     condition: [
       /認証なし|トークンなし|トークンを求め|without (?:a )?token|without auth|unauthenticated|asks? for the token|token/i,
-      /認証なし|トークンなし|トークンを求めず|without (?:a )?token|without auth|unauthenticated|no (?:auth|token)|does not require/i,
+      // #4587 narrowing, ANDed with the old: "does not require" must be followed by
+      // token/auth (not "a restart"), and "no auth/token" must be whole words (not
+      // "no authority"). Otherwise a unit that still asks for the token passes.
+      /認証なし|トークンなし|トークンを求めず|without (?:a )?token|without auth|unauthenticated|does not require (?:a )?(?:token|auth)|\bno (?:auth|token)\b/i,
     ],
     sample: 'Use `--auth remote-only` for the phone.',
     fix: ' The local listener then goes without a token.',
@@ -187,14 +190,17 @@ export const DEFAULT_OFF_FEATURES: DefaultOffFeature[] = [
       /プッシュ通知|push 通知|push notification|web push|通知/i,
       /届|arriv|waiting|入力待ち|待って|tells you|shows up/i,
     ],
-    // #4587: a push sentence whose delivery verb is not in the old list (e.g.
-    // "keep you posted", "Push works") was missed; this alternative adds them.
+    // #4587: a push sentence whose delivery signal is not in the old list (e.g.
+    // "keep you posted", "Push works", "sends a push", "included", "来ます") was
+    // missed; this alternative adds them. A `git push` is not about notifications,
+    // so it is excluded here only — the old mouth still matches its own sentences.
     widened: [
       {
         mouth: [
           /プッシュ通知|push 通知|push notification|web push|通知|\bpush\b|プッシュ/i,
-          /届|arriv|waiting|入力待ち|待って|tells? you|shows? up|keeps? you posted|reach|知らせ|deliver|\bworks?\b/i,
+          /届|arriv|waiting|入力待ち|待って|tells? you|shows? up|keeps? you posted|reach|知らせ|deliver|\bworks?\b|\bsends? (?:a |you )?push\b|your phone|\bincluded\b|来|受け取|使え/i,
         ],
+        notWhen: /\bgit\s+push\b/i,
       },
     ],
     condition: [/commandmate init|有効にしたとき|when web push is (?:enabled|on)|VAPID/i],
@@ -516,11 +522,33 @@ describe('the registry catches the phrasings #4587 widened it for', () => {
     expect(findMissingConditions(good)).toEqual([]);
   });
 
+  it.each([
+    'CommandMate sends a push to your phone.',
+    'Get a push on your phone.',
+    'Push notifications are included.',
+    'スマホにプッシュが来ます。',
+    'プッシュで受け取れます。',
+    'web push も使えます。',
+  ])('F8: a lone push sentence is caught: %s', (bad) => {
+    expect(findMissingConditions(`${bad}\n`).map((m) => m.id)).toEqual(['F8']);
+  });
+
+  it('F8: a `git push` sentence is not a notification mouth', () => {
+    expect(findMissingConditions('Run `git push` to publish the branch.\n')).toEqual([]);
+  });
+
   it('F7: "requires the token" used to pass on the word `token`; it no longer does', () => {
     const bad = 'Use `--auth remote-only`; that listener still requires the token.\n';
     expect(findMissingConditions(bad).map((m) => m.id)).toEqual(['F7']);
     const good = 'Use `--auth remote-only`; the original listener then goes without a token.\n';
     expect(findMissingConditions(good)).toEqual([]);
+  });
+
+  it.each([
+    'Use `--auth remote-only`; it does not require a restart, and still asks for the token.',
+    'Use `--auth remote-only`; the token is required, with no authority given to others.',
+  ])('F7: a sentence that still asks for the token is caught: %s', (bad) => {
+    expect(findMissingConditions(`${bad}\n`).map((m) => m.id)).toContain('F7');
   });
 
   it('F10: "refused" / "consumer plan" alone used to pass; the declaration must be named', () => {
@@ -595,6 +623,64 @@ export function cliToolIdsIn(text: string): Set<string> {
   return ids;
 }
 
+/** Split a table row into trimmed cells (a leading/trailing pipe is dropped). */
+function splitCells(line: string): string[] {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+}
+
+/** Header labels of the column that describes the feature (not the evidence/source column). */
+const DESCRIPTION_HEADERS = ['実装', '既定と、有効にする条件'];
+
+/**
+ * The description cell of the table row at `lines[idx]`, or null when it cannot
+ * be read. The §4 tables keep the tool names in the 根拠 (evidence) column too, so
+ * judging the whole row would pass even after the condition column lost them;
+ * the P3-2 check looks at this description cell only (#4587 reinstruct 2, P1).
+ */
+export function descriptionCellForRow(lines: string[], idx: number): string | null {
+  if (!ROW.test(lines[idx] ?? '')) return null;
+  let header = idx;
+  while (header - 1 >= 0 && ROW.test(lines[header - 1])) header -= 1;
+  const col = splitCells(lines[header]).findIndex((c) => DESCRIPTION_HEADERS.includes(c));
+  if (col < 0) return null;
+  return splitCells(lines[idx])[col] ?? null;
+}
+
+/** The unit text the P3-2 check compares: a table row's description cell, or the whole unit. */
+export function autoBriefCompareText(lines: string[], unit: Unit): string | null {
+  if (unit.kind !== 'row') return unit.text;
+  return descriptionCellForRow(lines, unit.line - 1);
+}
+
+export interface AutoBriefFailure {
+  line: number;
+  expected: string[];
+  got: string[] | null;
+}
+
+/**
+ * Every automatic-brief unit whose description does not name exactly `boundary`.
+ * A table row is judged on its description cell only: the §4 根拠 (evidence)
+ * column also holds the tool names, so judging the whole row would stay green
+ * even after the description lost them (#4587 reinstruct 2, P1). `got` is null
+ * when the description cannot be read, which counts as a failure.
+ */
+export function autoBriefFailures(
+  markdown: string,
+  boundary: readonly string[] = [...BOUNDARY_TOOLS],
+): AutoBriefFailure[] {
+  const lines = dropExcluded(markdown.split(/\r?\n/));
+  const expected = [...boundary].sort();
+  const failures: AutoBriefFailure[] = [];
+  for (const unit of autoBriefUnits(markdown)) {
+    const text = autoBriefCompareText(lines, unit);
+    const got = text === null ? null : [...cliToolIdsIn(text)].sort();
+    const ok = got !== null && got.length === expected.length && got.every((id, i) => id === expected[i]);
+    if (!ok) failures.push({ line: unit.line, expected, got });
+  }
+  return failures;
+}
+
 /** The §4 registry row and every public document (README / ja / concept / how-it-works). */
 export const AUTO_BRIEF_DOCS = [MESSAGING_DOC, ...PUBLIC_DOCS];
 
@@ -621,16 +707,78 @@ describe('the automatic brief names the tools it works for (#4587 P3-2)', () => 
 
   it.each(AUTO_BRIEF_DOCS)('%s: each automatic-brief unit names exactly BOUNDARY_TOOLS', (rel) => {
     const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    for (const unit of autoBriefUnits(text)) {
-      expect([...cliToolIdsIn(unit.text)].sort(), `${rel}:${unit.line}`).toEqual(boundary);
+    expect(autoBriefFailures(text), rel).toEqual([]);
+  });
+
+  it('judges the two §4 table rows on their description cell, not the whole row', () => {
+    const text = fs.readFileSync(path.join(REPO_ROOT, MESSAGING_DOC), 'utf8');
+    const lines = dropExcluded(text.split(/\r?\n/));
+    const rows = autoBriefUnits(text).filter((u) => u.kind === 'row');
+    expect(rows.length, `${MESSAGING_DOC}: the brief row and §4 F3 must both be rows`).toBeGreaterThanOrEqual(2);
+    for (const unit of rows) {
+      const cell = descriptionCellForRow(lines, unit.line - 1);
+      expect(cell, `${MESSAGING_DOC}:${unit.line} must have a description cell`).not.toBeNull();
+      expect([...cliToolIdsIn(cell!)].sort(), `${MESSAGING_DOC}:${unit.line}`).toEqual(boundary);
+      // The evidence column keeps all three too, so a whole-row check would pass
+      // even if the description lost them — that is the hole this guards.
+      expect([...cliToolIdsIn(unit.text)].sort(), `${MESSAGING_DOC}:${unit.line} evidence`).toEqual(boundary);
     }
   });
 
-  describe('the extractor and the comparison (tmp controls)', () => {
+  describe('the description-column check (tmp controls)', () => {
     let dir: string | undefined;
     afterEach(() => {
       if (dir) fs.rmSync(dir, { recursive: true, force: true });
       dir = undefined;
+    });
+
+    // The two table shapes that carry an automatic brief: the §3 claim table
+    // (description header 「実装」) and the §4 registry (「既定と、有効にする条件」).
+    // The row builder puts the description in the right cell and keeps the
+    // evidence cell that names all three tools.
+    const TABLES: [string, (desc: string, evidence: string) => string][] = [
+      [
+        'claim table',
+        (desc, evidence) => `| 主張 | 実装 | 根拠 |\n|---|---|---|\n| brief | ${desc} | ${evidence} |\n`,
+      ],
+      [
+        'registry table',
+        (desc, evidence) =>
+          `| ID | 機能 | 既定と、有効にする条件 | 公開面の扱い | 根拠 |\n|---|---|---|---|---|\n` +
+          `| F3 | brief の自動の注入 | ${desc} | 条件を書く | ${evidence} |\n`,
+      ],
+    ];
+
+    it.each(TABLES)('%s: red when the description loses or changes a tool, with the evidence kept', (_name, row) => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-brief-4587-'));
+      const file = path.join(dir, 'doc.md');
+      const [a, b, c] = boundary;
+      const three = `\`${a}\` ・ \`${b}\` ・ \`${c}\``;
+      const evidence = three;
+      const run = (desc: string): AutoBriefFailure[] => {
+        fs.writeFileSync(file, row(desc, evidence));
+        return autoBriefFailures(fs.readFileSync(file, 'utf8'));
+      };
+
+      const exact = `send への自動の注入は \`injectOnStart\` のときだけ。ツールは ${three}`;
+      expect(run(exact)).toEqual([]);
+
+      // A whole-row reading would pass on every broken row below, because the
+      // evidence column still names all three tools: prove that, then the fix.
+      const noTools = 'send への自動の注入は `injectOnStart` のときだけ。';
+      expect([...cliToolIdsIn(row(noTools, evidence))].sort(), 'whole row keeps the three (the old hole)').toEqual(boundary);
+      expect(run(noTools), 'removed from the description').not.toEqual([]);
+      expect(run(`${noTools}ツールは \`${a}\` ・ \`${b}\``), 'one tool fewer').not.toEqual([]);
+      expect(run(`${noTools}ツールは ${three} ・ \`${CLI_TOOL_IDS[2]}\``), 'one tool too many').not.toEqual([]);
+    });
+
+    it('counts an unreadable description cell as a failure', () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-brief-4587-'));
+      const file = path.join(dir, 'doc.md');
+      const [a, b, c] = boundary;
+      // A table with no description column at all.
+      fs.writeFileSync(file, `| 件名 | 根拠 |\n|---|---|\n| 自動の注入 \`injectOnStart\` | \`${a}\` ・ \`${b}\` ・ \`${c}\` |\n`);
+      expect(autoBriefFailures(fs.readFileSync(file, 'utf8'))).not.toEqual([]);
     });
 
     it('reads the set from BOUNDARY_TOOLS, and catches one tool too few or too many', () => {
@@ -638,20 +786,13 @@ describe('the automatic brief names the tools it works for (#4587 P3-2)', () => 
       const file = path.join(dir, 'doc.md');
       const [first, second, third] = boundary;
 
-      const tooFew = `- Automatic brief: only when \`injectOnStart\` is on (\`${first}\` · \`${second}\`).\n`;
-      fs.writeFileSync(file, tooFew);
-      const [unitFew] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
-      expect([...cliToolIdsIn(unitFew.text)].sort()).not.toEqual(boundary);
-
-      const exact = `- Automatic brief: only when \`injectOnStart\` is on (\`${first}\` · \`${second}\` · \`${third}\`).\n`;
-      fs.writeFileSync(file, exact);
-      const [unitExact] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
-      expect([...cliToolIdsIn(unitExact.text)].sort()).toEqual(boundary);
-
-      const tooMany = `- Automatic brief: only when \`injectOnStart\` is on (\`${first}\` · \`${second}\` · \`${third}\` · \`${CLI_TOOL_IDS[2]}\`).\n`;
-      fs.writeFileSync(file, tooMany);
-      const [unitMany] = autoBriefUnits(fs.readFileSync(file, 'utf8'));
-      expect([...cliToolIdsIn(unitMany.text)].sort()).not.toEqual(boundary);
+      const write = (tools: string): AutoBriefFailure[] => {
+        fs.writeFileSync(file, `- Automatic brief: only when \`injectOnStart\` is on (${tools}).\n`);
+        return autoBriefFailures(fs.readFileSync(file, 'utf8'));
+      };
+      expect(write(`\`${first}\` · \`${second}\``)).not.toEqual([]);
+      expect(write(`\`${first}\` · \`${second}\` · \`${third}\``)).toEqual([]);
+      expect(write(`\`${first}\` · \`${second}\` · \`${third}\` · \`${CLI_TOOL_IDS[2]}\``)).not.toEqual([]);
     });
 
     it('does not count an agent instruction file name as the tool id', () => {
@@ -787,6 +928,16 @@ function sameRegExp(a: RegExp, b: RegExp): boolean {
   return a.source === b.source && a.flags === b.flags;
 }
 
+/**
+ * Whether `next.mouth` is exactly the old `mouth`: same count, same order, same
+ * source and flags. `mouth` is an AND, so an added pattern narrows it; a
+ * containment check would not notice that (#4587 reinstruct 2, finding 2).
+ */
+export function mouthKeepsOld(old: OldFeature, next: DefaultOffFeature): boolean {
+  if (next.mouth.length !== old.mouth.length) return false;
+  return old.mouth.every((re, i) => sameRegExp(next.mouth[i], re));
+}
+
 function oldMouthPresent(f: OldFeature, text: string): boolean {
   return f.mouth.every((re) => re.test(text));
 }
@@ -815,17 +966,31 @@ const REGRESSED_SENTENCES: { id: string; text: string }[] = [
 describe('the registry is never looser than c34b16a14 (#4587 reinstruct)', () => {
   const newById = new Map(DEFAULT_OFF_FEATURES.map((f) => [f.id, f]));
 
-  it('keeps every old mouth pattern verbatim in `mouth`', () => {
+  it('keeps every old mouth exactly: same count, order, source and flags', () => {
+    // `mouth` is an AND, so adding one pattern narrows the mouth (a unit the old
+    // registry caught would be missed). Containment would miss that; compare the
+    // whole array position by position (#4587 reinstruct 2, finding 2).
     for (const old of OLD_REGISTRY_AT_c34b16a14) {
       const next = newById.get(old.id);
       expect(next, `missing ${old.id}`).toBeDefined();
-      for (const re of old.mouth) {
-        expect(
-          next!.mouth.some((r) => sameRegExp(r, re)),
-          `${old.id}: mouth must keep ${re} verbatim`,
-        ).toBe(true);
-      }
+      expect(mouthKeepsOld(old, next!), `${old.id}: mouth must keep the old array exactly`).toBe(true);
     }
+  });
+
+  it('catches an extra narrowing pattern in `mouth` (the F5 /^(?!.*agy)/ break)', () => {
+    // The break: an added lookahead narrows F5's mouth, so a unit the old
+    // registry flagged is missed. A containment comparison would still pass, so
+    // this guards the comparator itself, not just the live data.
+    const broken: DefaultOffFeature[] = DEFAULT_OFF_FEATURES.map((f) =>
+      f.id === 'F5' ? { ...f, mouth: [...f.mouth, /^(?!.*agy)/] } : f,
+    );
+    const old = OLD_REGISTRY_AT_c34b16a14.find((f) => f.id === 'F5')!;
+    const next = broken.find((f) => f.id === 'F5')!;
+    expect(mouthKeepsOld(old, next), 'the loose comparator must reject the break').toBe(false);
+    const unit = 'Auto Yes answers the prompts for agy.';
+    expect(oldMouthPresent(old, unit)).toBe(true);
+    expect(findMissingConditions(unit).map((m) => m.id), 'old registry catches it').toContain('F5');
+    expect(findMissingConditions(unit, broken).map((m) => m.id), 'narrowed away').not.toContain('F5');
   });
 
   it('keeps every old condition pattern verbatim, adding narrowing only (AND)', () => {
