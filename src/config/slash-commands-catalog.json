@@ -3998,6 +3998,16 @@
       ],
       "isStandard": true,
       "source": "standard"
+    },
+    {
+      "name": "access",
+      "descriptionKey": "slashCommands.descriptions.access",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
     }
   ]
 }
