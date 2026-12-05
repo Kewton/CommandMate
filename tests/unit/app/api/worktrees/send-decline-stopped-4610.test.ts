@@ -29,6 +29,7 @@ import {
   OUTCOMES,
   WAKERS,
   YES_NO,
+  expectedDeclineObservation,
   expectedObservation,
   type Observation,
   type RowImage,
@@ -268,7 +269,7 @@ defineTableTest<Observation>({
     relaunchInDelivery: { values: YES_NO, neutral: 'no' },
     waker: { values: ['none', 'self'], neutral: 'self' },
   },
-  oracle: (row) => expectedObservation({ ...row, choice: 'decline', aBefore: 'pending' }),
+  oracle: expectedDeclineObservation,
   run: (row) => run({ ...row, choice: 'decline', aBefore: 'pending' }),
 });
 

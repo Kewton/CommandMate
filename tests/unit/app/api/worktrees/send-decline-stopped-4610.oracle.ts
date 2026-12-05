@@ -307,3 +307,8 @@ export function expectedObservation(input: Record<string, unknown>): Observation
     ? { status: 201, json: { brief: report }, typed: [typedText], rows: ledger.rows }
     : { status: 500, json: { brief: report, error: UNKNOWN_ERROR }, typed: [typedText], rows: ledger.rows };
 }
+
+/** T2's oracle: `decline`, A `pending` before the launch, the row's outcome, relaunch and waker. */
+export function expectedDeclineObservation(input: Record<string, unknown>): Observation {
+  return expectedObservation({ ...input, choice: 'decline', aBefore: 'pending' });
+}
