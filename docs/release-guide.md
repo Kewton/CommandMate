@@ -85,12 +85,18 @@ main を develop へマージバック（-s ours・祖先復元）
 
 3. **品質チェックが全てパスすることを確認**
 
+   **手動で以下の 2 つを回す。`npm run build` も `npm run test:unit`（unit 全体）も含めない。**
+
    ```bash
-   npm run lint
-   npx tsc --noEmit
-   npm run test:unit
-   npm run build
+   npm run lint      > /tmp/rel-lint.log 2>&1; echo "LINT=$?"
+   npx tsc --noEmit  > /tmp/rel-tsc.log  2>&1; echo "TSC=$?"
    ```
+
+   `> ファイル 2>&1; echo $?` の形を崩さないこと。`| grep` に繋ぐと exit code が grep のものに化け、失敗を成功として読む。2 つとも 0 であること。1 つでも落ちたら修正してから進む（3 回失敗で中断）。
+
+   **unit 全体の合否は、手元ではなくリリース PR の CI で裁定する。** `ci-pr.yml` の `Unit Tests` は同じ全体を 4 分割（shard 1/4〜4/4）で流し、別マシンで走るので稼働サーバに影響しない。手元で全体を回すと同じマシンのほかの検証と負荷で食い合う。PR を作った後、3-2 で **unit の全 shard と E2E の両 shard（shard 1/2・2/2）を含む全チェックが success** であることを確かめる。1 つでも fail・cancel・未完なら、リリースの可否は出さない（関門は弱めない。手元の lint・typecheck の合格で CI の赤を覆さない）。本ガイドでは 3-2 が [Step 5](#step-5-リリース-prdevelop--main) にあたります。
+
+   **build の検証は CI に委ねる。** リリース PR の `ci-pr.yml` に Build ジョブがあり、別マシンで実行されるので稼働サーバに影響しない。どうしても手元で build を確認したい場合は **linked worktree を作ってそこで回す**（primary checkout では絶対に回さない）。
 
 4. **main に未反映の変更が実際にあることを確認**
 

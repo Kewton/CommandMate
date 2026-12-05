@@ -83,12 +83,18 @@ Merge main back into develop (-s ours, restores ancestry)
 
 3. **Confirm all quality checks pass**
 
+   **Run these two by hand. Do not include `npm run build` or `npm run test:unit` (the whole unit suite).**
+
    ```bash
-   npm run lint
-   npx tsc --noEmit
-   npm run test:unit
-   npm run build
+   npm run lint      > /tmp/rel-lint.log 2>&1; echo "LINT=$?"
+   npx tsc --noEmit  > /tmp/rel-tsc.log  2>&1; echo "TSC=$?"
    ```
+
+   Keep the `> file 2>&1; echo $?` shape. Piping into `grep` turns the exit code into grep's, so a failure reads as a success. Both must be 0; fix before moving on if either fails (abort after 3 failures).
+
+   **The verdict on the whole unit suite is decided by the release PR's CI, not locally.** `Unit Tests` in `ci-pr.yml` runs the same suite split into 4 shards (shard 1/4 to 4/4) on a different machine, so it does not affect the running server. Running the whole suite locally competes with the other checks on the same machine for load. After opening the PR, confirm in the step that corresponds to 3-2 here ([Step 5](#step-5-release-pr-develop--main)) that **all checks are success, including every unit shard and both E2E shards (shard 1/2 and 2/2)**. If even one is fail, cancel, or unfinished, do not give a verdict on the release (do not weaken the gate; a local lint/typecheck pass does not override red CI).
+
+   **Leave build verification to CI.** The release PR's `ci-pr.yml` has a Build job, and it runs on a different machine, so it does not affect the running server. If you truly must check the build by hand, **create a linked worktree and build there** (never in the primary checkout).
 
 4. **Confirm there are actually changes not yet on main**
 
