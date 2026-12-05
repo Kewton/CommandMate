@@ -3,8 +3,10 @@
  *
  * `await expectKilledByAssertion(ctx, spec)` with the it's own `ctx`. In order:
  *   0. the undo hook goes on `ctx.onTestFinished` once, before anything runs; no
- *      ctx, or vitest refusing it (inside a test hook), fails as `not inside a
- *      test` with nothing applied. The undo stays with this it, also under
+ *      ctx, or a place where vitest refuses `onTestFinished` (`beforeAll`, or the
+ *      body of an `onTestFinished` / `onTestFailed` handler), fails as `not
+ *      inside a test` with nothing applied. `beforeEach` / `afterEach` take it,
+ *      so passing their ctx works. The undo stays with this it, also under
  *      `it.concurrent`;
  *   1. baseline: unmutated, `killedBy` and every `unreached` are green. It runs
  *      before the one-at-a-time check of step 2, so under a concurrent mouth's
