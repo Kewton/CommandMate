@@ -813,8 +813,13 @@ export function ruleOracle(input: TableRow): RuleOutcome {
  *   exit 54) as before, not the rule's refusal;
  * - `new-refused`: a new key, no destination, no expiry → `destination_required`, nothing written.
  */
-export type ReplayCase = 'grant-replay' | 'legacy-replay' | 'conflict' | 'new-refused';
-export const REPLAY_CASES: readonly ReplayCase[] = ['grant-replay', 'legacy-replay', 'conflict', 'new-refused'];
+export type ReplayCase = 'grant-replay' | 'legacy-replay' | 'conflict' | 'conflict-expiry' | 'new-refused';
+/**
+ * `conflict-expiry` (S19-1, r4 P2-2): the key of the grant with the same text and another expiry in the
+ * range (T0 + 1 h) → `duplicate_key` (409, exit 54), nothing written: the request's fingerprint holds
+ * the expiry (changelog: "the same request's content, its expiry included").
+ */
+export const REPLAY_CASES: readonly ReplayCase[] = ['grant-replay', 'legacy-replay', 'conflict', 'conflict-expiry', 'new-refused'];
 
 export interface ReplayOutcome {
   status: number;
@@ -835,6 +840,7 @@ export function replayOracle(input: TableRow): ReplayOutcome {
     case 'legacy-replay':
       return { status: 200, code: null, field: null, replayed: true, sameId: true, rowUnchanged: true, effects: [] };
     case 'conflict':
+    case 'conflict-expiry':
       return { status: 409, code: 'duplicate_key', field: null, replayed: null, sameId: false, rowUnchanged: true, effects: [] };
     case 'new-refused':
       return { status: 400, code: 'destination_required', field: 'promoteTo', replayed: null, sameId: false, rowUnchanged: true, effects: [] };

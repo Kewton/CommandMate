@@ -1021,7 +1021,9 @@ async function runReplay(input: Record<string, unknown>, expected: ReplayOutcome
         ? grant
         : name === 'conflict'
           ? { ...grant, text: 'another text' }
-          : { instanceId: 'claude', kind: 'decision', text: 'a new decision', key: 'k-4354-new' };
+          : name === 'conflict-expiry'
+            ? { ...grant, expiresAt: iso(T0 + HOUR) }
+            : { instanceId: 'claude', kind: 'decision', text: 'a new decision', key: 'k-4354-new' };
   }
   setClock(T0 + 1000);
   const before = snapshot(world, first);
@@ -1046,7 +1048,13 @@ defineTableTest<ReplayOutcome>({
       values: REPLAY_CASES,
       neutral: 'grant-replay',
       label: plainLabel,
-      alike: [{ value: 'legacy-replay', reason: '行き先なしの旧行の同じ key・本文の再送も最初の項目を返す（I6）。期限つきの再送と同じ答えであることを固定する' }],
+      alike: [
+        { value: 'legacy-replay', reason: '行き先なしの旧行の同じ key・本文の再送も最初の項目を返す（I6）。期限つきの再送と同じ答えであることを固定する' },
+        {
+          value: 'conflict-expiry',
+          reason: '同じ key・同じ本文で期限だけ違う再送も duplicate_key（S19-1 r4 P2-2: fingerprint が期限を含む）。本文違いの conflict と同じ答えであることを固定する',
+        },
+      ],
     },
   },
   oracle: replayOracle,

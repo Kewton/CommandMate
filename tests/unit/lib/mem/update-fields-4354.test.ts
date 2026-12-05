@@ -166,6 +166,48 @@ afterAll(() => {
   Date.now = originalDateNow;
 });
 
+/**
+ * develop's count of the item's write statements (S19-1 r4 P2-3, PM's exception to S19 §2-3; the oracle's
+ * `statementRuns`): every run of an UPDATE / INSERT / DELETE / REPLACE of `mem_items` or `session_notes`
+ * while `on`, whatever rows it changed — a statement that changes no row is seen here, not by K1.
+ */
+interface WriteCounter {
+  on: boolean;
+  n: number;
+}
+
+const ITEM_WRITE = /^\s*(?:UPDATE|INSERT|DELETE|REPLACE)\b[\s\S]*\b(?:mem_items|session_notes)\b/i;
+
+function countWrites(world: Database.Database): WriteCounter {
+  const counter: WriteCounter = { on: false, n: 0 };
+  const prepare = world.prepare.bind(world);
+  (world as unknown as { prepare: (sql: string) => Database.Statement }).prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (ITEM_WRITE.test(sql)) {
+      const run = statement.run.bind(statement);
+      (statement as unknown as { run: (...args: unknown[]) => Database.RunResult }).run = (...args: unknown[]) => {
+        if (counter.on) counter.n += 1;
+        return run(...(args as []));
+      };
+    }
+    return statement;
+  };
+  return counter;
+}
+
+let writes: WriteCounter = { on: false, n: 0 };
+
+/** Runs `send` with the statement counter on (inside the row's window); the value and the statements it ran. */
+async function counted<T>(send: () => Promise<T>): Promise<{ value: T; statementRuns: number }> {
+  writes.n = 0;
+  writes.on = true;
+  try {
+    return { value: await send(), statementRuns: writes.n };
+  } finally {
+    writes.on = false;
+  }
+}
+
 async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.Database> {
   // The clock every entrance and fixture reads (#4354 PR1c S19: the effects name its values).
   Date.now = () => CLOCK;
@@ -177,6 +219,7 @@ async function freshWorld(options: { popup?: boolean } = {}): Promise<Database.D
   const world = new Database(template);
   world.pragma('foreign_keys = ON');
   db = world;
+  writes = countWrites(world);
   const { setMockDb } = await import('@/lib/db/db-instance');
   setMockDb(world);
   const repo = createRepository(world, { name: 'repo', path: root, cloneSource: 'local' }).id;
@@ -438,10 +481,12 @@ async function runMain(input: Record<string, unknown>, expected: UpdateOutcome):
   const before = snapshot(world, id);
 
   let answer: UpdateOutcome['answer'];
+  let statementRuns: number;
   if (row.entrance === 'cli') {
-    const run = await runRow(world, () => callCli(id, ifVersion, instanceId, row.change));
+    const run = await runRow(world, () => counted(() => callCli(id, ifVersion, instanceId, row.change)));
     expectDb(world, run, expected, { item: id });
-    const answered = run.value;
+    statementRuns = run.value.statementRuns;
+    const answered = run.value.value;
     const failed = answered.exit !== 0;
     answer = {
       status: null,
@@ -453,11 +498,12 @@ async function runMain(input: Record<string, unknown>, expected: UpdateOutcome):
     };
   } else {
     const body = { instanceId, ifVersion, ...bodyOf(row.change) };
-    const run = await runRow(world, () => (row.entrance === 'api' ? callRoute(id, body) : screenWrite(world, { op: 'update', author: 'human', itemId: id, body })));
+    const run = await runRow(world, () => counted(() => (row.entrance === 'api' ? callRoute(id, body) : screenWrite(world, { op: 'update', author: 'human', itemId: id, body }))));
     expectDb(world, run, expected, { item: id });
-    answer = answerOfBody(run.value.status, run.value.body as Record<string, unknown>);
+    statementRuns = run.value.statementRuns;
+    answer = answerOfBody(run.value.value.status, run.value.value.body as Record<string, unknown>);
   }
-  return { answer, stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites };
+  return { answer, stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites, statementRuns };
 }
 
 defineTableTest<UpdateOutcome>({
@@ -502,9 +548,16 @@ async function runOrder(input: Record<string, unknown>, expected: UpdateOutcome)
   const ifVersion = ORDER_STALE.has(name) ? read.version + 7 : read.version;
   const instanceId = (spec.actor as Actor) === 'other-instance' ? 'codex' : 'claude';
   const before = snapshot(world, id);
-  const run = await runRow(world, () => callRoute(id, { instanceId, ifVersion, ...spec.body }));
+  const run = await runRow(world, () => counted(() => callRoute(id, { instanceId, ifVersion, ...spec.body })));
   expectDb(world, run, expected, { item: id });
-  return { answer: answerOfBody(run.value.status, run.value.body), stored: storedOf(world, id, read.version, before), effects: expected.effects, rewrites: expected.rewrites };
+  const answered = run.value.value;
+  return {
+    answer: answerOfBody(answered.status, answered.body),
+    stored: storedOf(world, id, read.version, before),
+    effects: expected.effects,
+    rewrites: expected.rewrites,
+    statementRuns: run.value.statementRuns,
+  };
 }
 
 defineTableTest<UpdateOutcome>({
@@ -547,11 +600,14 @@ async function runHandoff(input: Record<string, unknown>, expected: HandoffOutco
     setState(world, id, state, false);
     before = snapshot(world, id);
     const version = (hRead(world, WT, rid).body as HandoffReadResponse).request.version;
-    const decided = await hDecide(world, SCREEN, WT, rid, {
-      ifVersion: version,
-      decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [],
-    });
-    return { proposed: proposed.status, decided, names: { request: rid, proposal: proposal?.id, fingerprint: proposal?.fingerprint } };
+    // develop's statement count: the approval only (not the state set straight before it).
+    const { value: decided, statementRuns } = await counted(() =>
+      hDecide(world, SCREEN, WT, rid, {
+        ifVersion: version,
+        decisions: proposal ? [{ proposalId: proposal.id, fingerprint: proposal.fingerprint, action: 'approve' }] : [],
+      })
+    );
+    return { proposed: proposed.status, decided, statementRuns, names: { request: rid, proposal: proposal?.id, fingerprint: proposal?.fingerprint } };
   });
   expectDb(world, run, expected, { item: id, boundary, ...run.value.names });
   const result = (run.value.decided.body as HandoffDecideResponse).results?.[0];
@@ -562,6 +618,7 @@ async function runHandoff(input: Record<string, unknown>, expected: HandoffOutco
     stored: storedOf(world, id, read.version, before),
     effects: expected.effects,
     rewrites: expected.rewrites,
+    statementRuns: run.value.statementRuns,
   };
 }
 
@@ -597,9 +654,9 @@ async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): P
   const read = getMemRecord(world, id)!;
   const oldQuote = read.quote;
   const body = input.change === 'quote+quoteAt' ? { quote: QUOTE, quoteAt: QUOTE_AT } : { promoteTo: 'issue:#7' };
-  const run = await runRow(world, () => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body }));
+  const run = await runRow(world, () => counted(() => callRoute(id, { instanceId: 'claude', ifVersion: read.version, ...body })));
   expectDb(world, run, expected, { item: id });
-  const answered = run.value;
+  const answered = run.value.value;
   const after = getMemRecord(world, id)!;
   const item = (answered.body as { item?: { withheld?: unknown } }).item;
   return {
@@ -612,6 +669,7 @@ async function runHeld(input: Record<string, unknown>, expected: HeldOutcome): P
     quote: after.quote === oldQuote ? 'old' : 'new',
     effects: expected.effects,
     rewrites: expected.rewrites,
+    statementRuns: run.value.statementRuns,
   };
 }
 

@@ -31,6 +31,12 @@
  *     `now`'s slot and its version ledger, `last_version` + 1, with it). The one exception is
  *     inherited: when a field left behind is withheld under the current rules, `settleCheckedVersion`
  *     writes the checked version back once more in the same transaction (one declared rewrite);
+ *   - `statementRuns` (S19-1, r4 P2-3; PM's exception to S19 §2-3 "remove `writes: number`"): develop's
+ *     expectation kept as it was — the runs of an UPDATE / INSERT / DELETE / REPLACE statement of
+ *     `mem_items` or `session_notes` by the entrance (the hand-off: its approval), whatever rows they
+ *     changed: a refusal runs none (not even one that changes no row), an acceptance one, a withheld
+ *     field kept two (the write back). It goes with K1's comparison (`expectDbAfter`), never instead of
+ *     it: K1 holds the rows, this the statements that changed none;
  *   - the screen's update (`memWriteFromScreen`, a person) and the hand-off's update (a proposal a
  *     person approves) do not carry the new fields: they are not read, the rest of the update is
  *     written as before and the stored destination and quote stay; the screen refuses a `now`
@@ -164,6 +170,8 @@ export interface UpdateOutcome {
   effects: Effect[];
   /** Changes beyond the effects (a withheld field's checked version written back). */
   rewrites: number;
+  /** develop's count of the item's write statements run (S19-1 P2-3, the header): 0 refused, 1 taken. */
+  statementRuns: number;
 }
 
 const isNewField = (change: Change): boolean => change.startsWith('promoteTo:') || change.startsWith('quote');
@@ -343,9 +351,9 @@ export function updateFieldsOracle(input: TableRow): UpdateOutcome {
   const refusal = refusalOfFields(row) ?? refusalOfStore(row) ?? refusalOfRule(row);
   const answer = answerOf(row.entrance === 'cli', refusal);
   const old = before(row.kind, row.state, row.dest);
-  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0 };
+  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0, statementRuns: 0 };
   const fields = written(row.entrance, row.change);
-  return { answer, stored: { ...old, ...fields, versionDelta: 1, unchanged: false }, effects: acceptedEffects(row.kind, row.entrance, fields), rewrites: 0 };
+  return { answer, stored: { ...old, ...fields, versionDelta: 1, unchanged: false }, effects: acceptedEffects(row.kind, row.entrance, fields), rewrites: 0, statementRuns: 1 };
 }
 
 /** Row-name fragment: the value as it is (no JSON quotes). */
@@ -425,13 +433,14 @@ export function updateOrderOracle(input: TableRow): UpdateOutcome {
   const refusal = ORDER_REFUSALS[name];
   const old = before(spec.kind, spec.state, spec.kind === 'decision' ? 'issue:#3+quote' : 'none');
   const answer = answerOf(false, refusal);
-  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0 };
+  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0, statementRuns: 0 };
   const fields = { text: NEW_TEXT, quote: QUOTE, quoteAt: Date.parse(QUOTE_AT), evidence: [NEW_EVIDENCE], promoteTo: 'issue:#7', closeWhen: ISSUE_9 };
   return {
     answer,
     stored: { ...old, ...fields, versionDelta: 1, unchanged: false },
     effects: acceptedEffects(spec.kind, 'api', fields),
     rewrites: 0,
+    statementRuns: 1,
   };
 }
 
@@ -455,6 +464,8 @@ export interface HandoffOutcome {
    */
   effects: Effect[];
   rewrites: number;
+  /** develop's count of the item's write statements the approval ran (S19-1 P2-3): 0 refused, 1 applied. */
+  statementRuns: number;
 }
 
 /**
@@ -482,6 +493,7 @@ export function handoffUpdateOracle(input: TableRow): HandoffOutcome {
       stored: { ...old, versionDelta: 0, unchanged: true },
       effects: [stateSet, ...settled.effects],
       rewrites: settled.rewrites,
+      statementRuns: 0,
     };
   }
   const applied = run({ state: 'applied', itemId: bound('item'), version: 2 });
@@ -493,6 +505,7 @@ export function handoffUpdateOracle(input: TableRow): HandoffOutcome {
     // An approved proposal's update is a person's (D6).
     effects: [itemChanged({ values: { text: NEW_TEXT }, version: 2, by: 'human', instanceId: 'claude', at: CLOCK }), ...applied.effects],
     rewrites: applied.rewrites,
+    statementRuns: 1,
   };
 }
 
@@ -517,6 +530,8 @@ export interface HeldOutcome {
   /** K1 (S19): the item's row with every moving column's value; a withheld quote kept: its checked version written back (one rewrite). */
   effects: Effect[];
   rewrites: number;
+  /** develop's count of the item's write statements (S19-1 P2-3): the update, and the write back when still withheld. */
+  statementRuns: number;
 }
 
 /**
@@ -549,5 +564,6 @@ export function heldOracle(input: TableRow): HeldOutcome {
       }),
     ],
     rewrites: stillHeld ? 1 : 0,
+    statementRuns: stillHeld ? 2 : 1,
   };
 }

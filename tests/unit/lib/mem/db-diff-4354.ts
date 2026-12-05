@@ -82,7 +82,9 @@ export const ANY = Object.freeze({ $any: true as const });
  *     column is not free: it is bound to the value the lifetime's row holds after the row ({@link bound}).
  *   - `mem_items.request_fingerprint`: the sha-256 of the request's fields, its incarnation (a random
  *     token above) among them; only when the write has a key (otherwise it is `null`, named as such).
- *     The key's retry table (`replay`) holds what it is for: the same request answers the same item.
+ *     The key's retry table (`replay`, destination-rule-4354) holds what it is for: the same request
+ *     answers the same item (`grant-replay`), and a request that differs in its text (`conflict`) or
+ *     only in its expiry (`conflict-expiry`, S19-1 P2-2) is `duplicate_key`, nothing written.
  */
 export const ANY_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   mem_worktree_incarnations: ['incarnation'],
