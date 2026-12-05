@@ -214,6 +214,21 @@ export function getWorktreeArchive(
 }
 
 /**
+ * How many worktree IDs one statement binds (r2 R5). The widest statement — a
+ * relay's two columns re-pointed by `CASE` — binds 6 per ID, so 500 keeps it
+ * at 3,000, far under SQLite's 32,766 variables. Every batch runs inside the
+ * caller's one transaction.
+ */
+export const WORKTREE_ID_BATCH = 500;
+
+/** `ids` cut into batches of {@link WORKTREE_ID_BATCH}. */
+export function inBatches<T>(ids: readonly T[]): T[][] {
+  const batches: T[][] = [];
+  for (let i = 0; i < ids.length; i += WORKTREE_ID_BATCH) batches.push(ids.slice(i, i + WORKTREE_ID_BATCH));
+  return batches;
+}
+
+/**
  * Retire the child rows of `worktreeIds` (§3), without touching the worktree
  * rows themselves. Caller supplies the transaction and deletes the parents.
  *
@@ -250,63 +265,68 @@ export function retireWorktreeChildRows(
   const state = children.filter(({ table, column }) => lifetimeOf(table, column) === 'state');
 
   if (canArchive) {
-    const ids = [...worktreeIds];
-    const inList = ids.map(() => '?').join(',');
     const byTable = new Map<string, string[]>();
     for (const { table, column } of history) {
       if (noUpdate.has(table)) continue;
       byTable.set(table, [...(byTable.get(table) ?? []), column]);
     }
+    const batches = inBatches(worktreeIds);
 
     // 1. Close what is still in flight. Done for every worktree before any row
     //    is re-pointed: an archived row is frozen by its own trigger (v73), so
     //    nothing may be written to it after step 2.
-    for (const rule of HISTORY_TERMINAL_RULES) {
-      const columns = byTable.get(rule.table);
-      if (!columns) continue;
-      const owned = columns.map((column) => `"${column}" IN (${inList})`).join(' OR ');
-      db.prepare(`UPDATE "${rule.table}" SET ${rule.set} WHERE (${owned}) AND ${rule.open}`).run(
-        { now },
-        ...columns.flatMap(() => ids)
-      );
-    }
-    // A gate still running inside a run of these worktrees: the run is closed
-    // above, and the reconciler only looks at running runs (P1-2 (c)).
-    if (byTable.has('verification_runs') && tableExists(db, 'verification_gate_results')) {
-      db.prepare(
-        `UPDATE verification_gate_results
-            SET status = 'error', finished_at = COALESCE(finished_at, @now)
-          WHERE status = 'running'
-            AND run_id IN (SELECT id FROM verification_runs WHERE worktree_id IN (${inList}))`
-      ).run({ now }, ...ids);
+    for (const ids of batches) {
+      const inList = ids.map(() => '?').join(',');
+      for (const rule of HISTORY_TERMINAL_RULES) {
+        const columns = byTable.get(rule.table);
+        if (!columns) continue;
+        const owned = columns.map((column) => `"${column}" IN (${inList})`).join(' OR ');
+        db.prepare(`UPDATE "${rule.table}" SET ${rule.set} WHERE (${owned}) AND ${rule.open}`).run(
+          { now },
+          ...columns.flatMap(() => ids)
+        );
+      }
+      // A gate still running inside a run of these worktrees: the run is closed
+      // above, and the reconciler only looks at running runs (P1-2 (c)).
+      if (byTable.has('verification_runs') && tableExists(db, 'verification_gate_results')) {
+        db.prepare(
+          `UPDATE verification_gate_results
+              SET status = 'error', finished_at = COALESCE(finished_at, @now)
+            WHERE status = 'running'
+              AND run_id IN (SELECT id FROM verification_runs WHERE worktree_id IN (${inList}))`
+        ).run({ now }, ...ids);
+      }
     }
 
-    // 2. Re-point the history rows to their archive: one statement per table,
-    //    so a relay whose two ends are both being deleted moves both at once.
-    for (const [table, columns] of byTable) {
-      const sets = columns
-        .map(
-          (column) =>
-            `"${column}" = CASE "${column}" ${ids.map(() => 'WHEN ? THEN ?').join(' ')} ELSE "${column}" END`
-        )
-        .join(', ');
-      const where = columns.map((column) => `"${column}" IN (${inList})`).join(' OR ');
-      const mapping = ids.flatMap((id) => [id, archives.get(id)!]);
-      db.prepare(`UPDATE "${table}" SET ${sets} WHERE ${where}`).run(
-        ...columns.flatMap(() => mapping),
-        ...columns.flatMap(() => ids)
-      );
+    // 2. Re-point the history rows to their archive: one statement per table
+    //    and batch, so a relay whose two ends are both in the batch moves both
+    //    at once (ends in different batches move one by one, which the relay's
+    //    frozen trigger allows for the end that is not yet archived, r2 R1).
+    for (const ids of batches) {
+      const inList = ids.map(() => '?').join(',');
+      for (const [table, columns] of byTable) {
+        const sets = columns
+          .map(
+            (column) =>
+              `"${column}" = CASE "${column}" ${ids.map(() => 'WHEN ? THEN ?').join(' ')} ELSE "${column}" END`
+          )
+          .join(', ');
+        const where = columns.map((column) => `"${column}" IN (${inList})`).join(' OR ');
+        const mapping = ids.flatMap((id) => [id, archives.get(id)!]);
+        db.prepare(`UPDATE "${table}" SET ${sets} WHERE ${where}`).run(
+          ...columns.flatMap(() => mapping),
+          ...columns.flatMap(() => ids)
+        );
+      }
     }
   }
 
   // 3. State goes, as before.
-  if (state.length > 0) {
-    const placeholders = worktreeIds.map(() => '?').join(',');
+  for (const ids of inBatches(worktreeIds)) {
+    const placeholders = ids.map(() => '?').join(',');
     for (const { table, column } of state) {
       if (noDelete.has(table)) continue;
-      db.prepare(`DELETE FROM "${table}" WHERE "${column}" IN (${placeholders})`).run(
-        ...worktreeIds
-      );
+      db.prepare(`DELETE FROM "${table}" WHERE "${column}" IN (${placeholders})`).run(...ids);
     }
   }
 

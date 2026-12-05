@@ -38,6 +38,11 @@
  *    sweeping history — move to an archive (path and branch unknown) so a
  *    worktree re-created under the same ID does not inherit them.
  *
+ * Up and down each compare the database's foreign-key violations before and
+ * after, row by row (table, rowid, parent, fkid): one they add fails them and
+ * the runner's transaction rolls everything back; one already there, in any
+ * table, does not (r2 R2).
+ *
  * `down` refuses once any archive exists: it would have to drop the rows that
  * now point at one. Without archives it restores the v72 shape (constraints
  * included); the only way back from a database with archives is the
@@ -191,9 +196,67 @@ function parentGuards(): Array<{ table: string; column: string; parent: string }
   return guards;
 }
 
+function archivedSql(column: string): string {
+  return `${column} LIKE '${ARCHIVED_WORKTREE_ID_PREFIX}%'`;
+}
+
+/**
+ * When an UPDATE of `table` is ignored. A row with one worktree column is
+ * frozen as soon as that column holds an archive ID. A row with several (a
+ * relay's `from_worktree_id` / `to_worktree_id`) is frozen as soon as any of
+ * them does, except for the one change the delete and the rename still have to
+ * make (r2 R1): moving a worktree column that is NOT archived (to an archive ID
+ * on a delete, to the new ID on a rename) while the archived columns and every
+ * other column stay as they are. An UPDATE that moves no live end (a relay
+ * with both ends archived, or a write of the same values) is still ignored, so
+ * a writer reading `changes` never sees an archived row as written. The other columns are listed from the schema
+ * at v73; a column a later migration adds must be added here too (the r2 test
+ * pins that every column is named).
+ */
+function frozenWhen(db: Database.Database, table: string, worktreeColumns: string[]): string {
+  const anyArchived = worktreeColumns.map((column) => archivedSql(`OLD.${column}`)).join(' OR ');
+  if (worktreeColumns.length < 2) return anyArchived;
+  const archivedEndsKept = worktreeColumns
+    .map((column) => `(NOT (${archivedSql(`OLD.${column}`)}) OR NEW."${column}" IS OLD."${column}")`)
+    .join(' AND ');
+  const othersKept = columnNames(db, table)
+    .filter((column) => !worktreeColumns.includes(column))
+    .map((column) => `NEW."${column}" IS OLD."${column}"`)
+    .join(' AND ');
+  const liveEndMoved = worktreeColumns
+    .map((column) => `(NOT (${archivedSql(`OLD.${column}`)}) AND NEW."${column}" IS NOT OLD."${column}")`)
+    .join(' OR ');
+  return `(${anyArchived}) AND NOT ((${liveEndMoved}) AND ${archivedEndsKept} AND ${othersKept})`;
+}
+
+/**
+ * r2 R2: the foreign-key violations of the whole database, one key per
+ * violating row (table, rowid, parent, fkid). v73 compares the set before and
+ * after: a violation already there (in any table) does not stop it; one it
+ * adds does, even when it also removes another (same count).
+ */
+export function foreignKeyViolationKeys(db: Database.Database): Set<string> {
+  const rows = db.prepare('PRAGMA foreign_key_check').all() as Array<{
+    table: string;
+    rowid: number | null;
+    parent: string;
+    fkid: number;
+  }>;
+  return new Set(rows.map((row) => JSON.stringify([row.table, row.rowid, row.parent, row.fkid])));
+}
+
+function assertNoAddedViolations(step: string, before: Set<string>, db: Database.Database): void {
+  const added = [...foreignKeyViolationKeys(db)].filter((key) => !before.has(key));
+  if (added.length > 0) {
+    throw new Error(
+      `v73 ${step} adds ${added.length} foreign key violation(s) [table, rowid, parent, fkid]: ` +
+        added.slice(0, 5).join(', ')
+    );
+  }
+}
+
 function createTriggers(db: Database.Database): void {
-  const archived = (column: string): string =>
-    `${column} LIKE '${ARCHIVED_WORKTREE_ID_PREFIX}%'`;
+  const archived = archivedSql;
 
   // INSERT: the parent must exist (what the foreign key did).
   for (const { table, column, parent } of parentGuards()) {
@@ -209,7 +272,10 @@ function createTriggers(db: Database.Database): void {
   }
 
   // INSERT on the two tables that never had a foreign key (案 C): refused only
-  // for a worktree that is gone and that the ledger recorded as deleted.
+  // for a worktree that is gone and that the ledger recorded as deleted, or
+  // whose ID has the archive shape (r2 R3: `archived:<n>` names no worktree and
+  // is in no ledger row's original_worktree_id, so the ledger test alone lets
+  // it through).
   for (const [table, columns] of Object.entries(GUARDED_WITHOUT_FK)) {
     for (const column of columns) {
       db.exec(`
@@ -217,13 +283,29 @@ function createTriggers(db: Database.Database): void {
         BEFORE INSERT ON ${table}
         WHEN NEW.${column} IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM worktrees WHERE id = NEW.${column})
-          AND EXISTS (SELECT 1 FROM ${WORKTREE_ARCHIVES_TABLE} WHERE original_worktree_id = NEW.${column})
+          AND (
+            ${archived(`NEW.${column}`)}
+            OR EXISTS (SELECT 1 FROM ${WORKTREE_ARCHIVES_TABLE} WHERE original_worktree_id = NEW.${column})
+          )
         BEGIN
           SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed: ${table}.${column} names a deleted worktree');
         END;
       `);
     }
   }
+
+  // r2 R4: a run naming a task of a deleted worktree. The worktree may have been
+  // re-created at the same path (same ID) while the run's base ref resolved, so
+  // the worktree guard above passes; the task's archive ID is what tells.
+  db.exec(`
+    CREATE TRIGGER ${TRIGGER_PREFIX}verification_runs_task_archived
+    BEFORE INSERT ON verification_runs
+    WHEN NEW.task_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM tasks WHERE id = NEW.task_id AND ${archived('worktree_id')})
+    BEGIN
+      SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed: verification_runs.task_id names a task of a deleted worktree');
+    END;
+  `);
 
   // UPDATE: an archived row is frozen (one trigger per table, every column).
   const frozen: Record<string, string[]> = {};
@@ -235,7 +317,7 @@ function createTriggers(db: Database.Database): void {
     db.exec(`
       CREATE TRIGGER ${TRIGGER_PREFIX}${table}_archived_frozen
       BEFORE UPDATE ON ${table}
-      WHEN ${columns.map((column) => archived(`OLD.${column}`)).join(' OR ')}
+      WHEN ${frozenWhen(db, table, columns)}
       BEGIN
         SELECT RAISE(IGNORE);
       END;
@@ -314,6 +396,8 @@ export const v73_migrations: Migration[] = [
         END;
       `);
 
+      const violationsBefore = foreignKeyViolationKeys(db);
+
       db.exec('ALTER TABLE execution_logs ADD COLUMN schedule_name TEXT');
       db.exec(`
         UPDATE execution_logs
@@ -329,10 +413,7 @@ export const v73_migrations: Migration[] = [
       createTriggers(db);
       archiveParentlessHistory(db, Date.now());
 
-      const violations = db.prepare('PRAGMA foreign_key_check').all();
-      if (violations.length > 0) {
-        throw new Error(`v73: foreign_key_check reports ${violations.length} violation(s)`);
-      }
+      assertNoAddedViolations('up', violationsBefore, db);
     },
     down: (db) => {
       const archives = db
@@ -346,6 +427,8 @@ export const v73_migrations: Migration[] = [
         );
       }
 
+      const violationsBefore = foreignKeyViolationKeys(db);
+
       const triggers = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?")
         .all(`${TRIGGER_PREFIX}%`) as Array<{ name: string }>;
@@ -356,6 +439,7 @@ export const v73_migrations: Migration[] = [
       }
       db.exec('ALTER TABLE execution_logs DROP COLUMN schedule_name');
       db.exec(`DROP TABLE ${WORKTREE_ARCHIVES_TABLE}`);
+      assertNoAddedViolations('down', violationsBefore, db);
     },
   },
 ];

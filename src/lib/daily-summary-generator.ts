@@ -656,13 +656,10 @@ export async function generateDailySummary(
     for (const wt of allWorktrees) {
       worktreeMap.set(wt.id, wt.name);
     }
-    // Issue #4490: a deleted worktree's records stay under an archive ID. They are
-    // still that day's work (messages, cost), shown by the branch the archive
-    // recorded with "（削除済み）", never as the raw `archived:<n>`.
-    // The cost section adds the IDs of its own rows below.
-    for (const [id, name] of archivedWorktreeNames(db, messages.map((message) => message.worktreeId))) {
-      worktreeMap.set(id, name);
-    }
+    // Issue #4490: the messages above leave a deleted worktree out, as before
+    // (getMessagesByDateRange reads live worktrees only, r2 R7). The cost
+    // section below still counts it, by the branch the archive recorded with
+    // "（削除済み）", never as the raw `archived:<n>`.
 
     // 3. Collect commit logs from valid repositories (Issue #627, #632)
     const allRepositories = getAllRepositories(db);

@@ -771,6 +771,10 @@ export interface GetMessagesByDateRangeOptions {
  *
  * Issue #607: Cross-worktree message retrieval for daily summary
  *
+ * Issue #4490: messages of a deleted worktree (archive ID) are left out, as
+ * before #4490 when they went with their worktree (the daily summary's input
+ * and the day's message count stay what they were).
+ *
  * @param db - Database instance
  * @param options - Date range and filter options
  * @returns ChatMessage[] sorted by timestamp ASC
@@ -785,6 +789,7 @@ export function getMessagesByDateRange(
     SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
     FROM chat_messages
     WHERE timestamp >= ? AND timestamp < ?
+      AND ${liveWorktreeSql('worktree_id')}
   `;
 
   if (!includeArchived) {

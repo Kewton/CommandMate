@@ -19,6 +19,7 @@ import type Database from 'better-sqlite3';
 import {
   getWorktreeChildTables,
   getWriteGuardedTables,
+  lifetimeOf,
   type WorktreeChildTable,
 } from './worktree-child-tables';
 import { retireWorktreeChildRows } from './worktree-archive';
@@ -94,6 +95,84 @@ export function deleteWorktreeChildRows(
 }
 
 /**
+ * r2 R6 (Issue #4490 P3-2): before the collision branch drops `oldId`'s state
+ * leftovers, move the history rows that reach a leftover through
+ * `ON DELETE CASCADE` onto its counterpart under `newId`.
+ *
+ * Only a database before v73 has such a key (`execution_logs.schedule_id` →
+ * `scheduled_executions`; v73 drops it), and only the v54/v55 renames run on
+ * one. There a schedule of `oldId` is a leftover because `newId` already has
+ * one of the same name (`UNIQUE(worktree_id, name)` makes `UPDATE OR IGNORE`
+ * skip it); deleting it — or the worktree row, which cascades to it — would
+ * delete its runs. The counterpart is the `newId` row that holds the same
+ * values on the other columns of that UNIQUE key. A leftover without one is
+ * left as it was. On a v73 database no history table declares such a key, so
+ * this does nothing.
+ */
+function repointHistoryOffCascadingLeftovers(
+  db: Database.Database,
+  oldId: string,
+  newId: string,
+  children: WorktreeChildTable[]
+): void {
+  const historyTables = [
+    ...new Set(
+      children
+        .filter(({ table, column }) => lifetimeOf(table, column) === 'history')
+        .map(({ table }) => table)
+    ),
+  ];
+  for (const { table, column } of children) {
+    if (lifetimeOf(table, column) !== 'state') continue;
+    const cascades = historyTables.flatMap((history) =>
+      (
+        db.prepare(`PRAGMA foreign_key_list("${history}")`).all() as Array<{
+          table: string;
+          from: string;
+          to: string | null;
+          on_delete: string;
+        }>
+      )
+        .filter((fk) => fk.table === table && fk.on_delete === 'CASCADE' && fk.to)
+        .map((fk) => ({ history, from: fk.from, to: fk.to as string }))
+    );
+    if (cascades.length === 0) continue;
+
+    const uniqueKeys = (
+      db.prepare(`PRAGMA index_list("${table}")`).all() as Array<{ name: string; unique: number }>
+    )
+      .filter((index) => index.unique === 1)
+      .map((index) =>
+        (db.prepare(`PRAGMA index_info("${index.name}")`).all() as Array<{ name: string | null }>).map(
+          (info) => info.name
+        )
+      )
+      .filter((names): names is string[] => names.every((name) => name !== null) && names.includes(column))
+      .map((names) => names.filter((name) => name !== column));
+
+    const leftovers = db.prepare(`SELECT * FROM "${table}" WHERE "${column}" = ?`).all(oldId) as Array<
+      Record<string, unknown>
+    >;
+    for (const leftover of leftovers) {
+      for (const others of uniqueKeys) {
+        const where = [`"${column}" = ?`, ...others.map((name) => `"${name}" IS ?`)].join(' AND ');
+        const counterpart = db
+          .prepare(`SELECT * FROM "${table}" WHERE ${where}`)
+          .get(newId, ...others.map((name) => leftover[name] as never)) as Record<string, unknown> | undefined;
+        if (!counterpart) continue;
+        for (const { history, from, to } of cascades) {
+          db.prepare(`UPDATE "${history}" SET "${from}" = ? WHERE "${from}" = ?`).run(
+            counterpart[to] as never,
+            leftover[to] as never
+          );
+        }
+        break;
+      }
+    }
+  }
+}
+
+/**
  * Rename a worktree row's primary key from `oldId` to `newId`, re-pointing every
  * child table's foreign key so no CASCADE deletion occurs. This is what makes a
  * same-directory branch switch preserve chat history and all related data
@@ -160,6 +239,7 @@ export function renameWorktreeIdPreservingChildren(
     // a history leftover (a memo whose position the destination holds, a launch
     // record of the same session) is kept under an archive of `oldId`.
     hooks.beforeDropLeftovers?.(oldId);
+    repointHistoryOffCascadingLeftovers(db, oldId, newId, allChildren);
     deleteWorktreeChildRows(db, [oldId], allChildren, now);
     db.prepare('DELETE FROM worktrees WHERE id = ?').run(oldId);
     recordWorktreeAliasRow(db, oldId, newId, now);

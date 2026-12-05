@@ -240,7 +240,7 @@ const SQL: Record<string, SqlTreatment> = {
   'src/lib/db/chat-db.ts::getLastMessage::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::deleteMessageById::chat_messages': 'live-filter',
   // The daily summary: that day's messages, archived ones shown with "（削除済み）" (§6).
-  'src/lib/db/chat-db.ts::getMessagesByDateRange::chat_messages': 'counts',
+  'src/lib/db/chat-db.ts::getMessagesByDateRange::chat_messages': 'live-filter',
   'src/lib/db/chat-db.ts::getMessageById::chat_messages': 'by-id',
   'src/lib/db/chat-db.ts::markPendingPromptsAsAnswered::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::recordAnsweredPrompt::chat_messages': 'live-id',

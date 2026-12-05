@@ -17,6 +17,7 @@ import {
   deleteWorktreeChildRows,
   renameWorktreeIdPreservingChildren,
 } from './migrations/worktree-id-rename';
+import { inBatches } from './migrations/worktree-archive';
 
 /**
  * Get latest user message per CLI tool for multiple worktrees (batch query)
@@ -946,14 +947,21 @@ export function getWorktreesByRepository(
  * @returns How many worktree rows were deleted
  */
 function deleteWorktreeRows(db: Database.Database, worktreeIds: string[]): number {
-  if (worktreeIds.length === 0) return 0;
+  // r2 R8: only IDs that have a worktree row are deleted — an archive (a ledger
+  // row) is the record of a worktree that existed, not of an ID someone named.
+  // r2 R5: every statement binds at most one batch of IDs (one transaction).
+  const select = db.prepare('SELECT id FROM worktrees WHERE id = ?');
+  const ids = [...new Set(worktreeIds)].filter((id) => select.get(id) !== undefined);
+  if (ids.length === 0) return 0;
   // Issue #4221: a `now` of mem outlives its slot (T2), so it moves to mem_items first.
-  archiveNowSlots(db, worktreeIds);
-  deleteWorktreeChildRows(db, worktreeIds);
-  const placeholders = worktreeIds.map(() => '?').join(',');
-  return db
-    .prepare(`DELETE FROM worktrees WHERE id IN (${placeholders})`)
-    .run(...worktreeIds).changes;
+  for (const batch of inBatches(ids)) archiveNowSlots(db, batch);
+  deleteWorktreeChildRows(db, ids);
+  let deleted = 0;
+  for (const batch of inBatches(ids)) {
+    const placeholders = batch.map(() => '?').join(',');
+    deleted += db.prepare(`DELETE FROM worktrees WHERE id IN (${placeholders})`).run(...batch).changes;
+  }
+  return deleted;
 }
 
 /**

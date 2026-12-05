@@ -292,3 +292,69 @@ export const ORACLE_CASE_C: Readonly<Record<'C-1' | 'C-2' | 'C-3', 'refused' | '
   /** An ID neither `worktrees` nor the ledger ever had (as on develop). */
   'C-3': 'accepted',
 };
+
+// ---------------------------------------------------------------------------
+// r2 (redirect-4490-r2.md: review-4490-code.md の処分)
+// ---------------------------------------------------------------------------
+
+/**
+ * R1: a relay A→B whose one end is already archived. Only the end that is not
+ * archived may move (to an archive ID on a delete, to the new ID on a rename);
+ * the archived end and every other column stay as they were after the first
+ * step. Each delete mints the next archive (`archived:1`, then `archived:2`).
+ */
+export const ORACLE_R1_SEQUENCES: ReadonlyArray<{
+  name: string;
+  from_worktree_id: string;
+  to_worktree_id: string;
+}> = [
+  { name: 'A 消→B 消', from_worktree_id: 'archived:1', to_worktree_id: 'archived:2' },
+  { name: 'B 消→A 消', from_worktree_id: 'archived:2', to_worktree_id: 'archived:1' },
+  { name: 'A 消→B 改名', from_worktree_id: 'archived:1', to_worktree_id: 'wt-b2' },
+  { name: 'A 消→B 改名の衝突', from_worktree_id: 'archived:1', to_worktree_id: 'wt-n' },
+  { name: 'B 消→A 改名', from_worktree_id: 'wt-a2', to_worktree_id: 'archived:1' },
+];
+
+/** R1: an UPDATE on a relay whose `from` end is archived (A deleted). */
+export const ORACLE_R1_UPDATES: Readonly<Record<string, 'ignored' | 'applied'>> = {
+  'a non-worktree column (state)': 'ignored',
+  'the archived end': 'ignored',
+  'the live end together with state': 'ignored',
+  'the live end alone': 'applied',
+};
+
+/** R2: v73 up / down and the foreign-key violations around it. */
+export const ORACLE_R2: Readonly<Record<string, 'applied' | 'refused'>> = {
+  'up: a violation already in an unrelated table': 'applied',
+  'up: a violation already on a foreign key v73 drops': 'applied',
+  'up: v73 adds a violation': 'refused',
+  'up: v73 adds one and removes one (same count)': 'refused',
+  'down: a violation already in an unrelated table': 'applied',
+  'down: restoring the foreign keys adds a violation': 'refused',
+};
+
+/** R3: an INSERT whose worktree column holds an archive-shaped ID. */
+export const ORACLE_R3: Readonly<Record<'existing archive' | 'no such archive', 'refused'>> = {
+  'existing archive': 'refused',
+  'no such archive': 'refused',
+};
+
+/** R4: a verification run naming a task (worktree W deleted and re-created at the same path). */
+export const ORACLE_R4: Readonly<Record<string, 'refused' | 'accepted'>> = {
+  'the task of the deleted W (archived)': 'refused',
+  'a task id that does not exist': 'accepted',
+  'a task of the live W': 'accepted',
+  'no task id': 'accepted',
+};
+
+/** R5: how many IDs one delete and one Q8 step take. */
+export const ORACLE_R5_IDS = 20_000;
+
+/** R6: execution logs left after a pre-v73 rename collision (2 of the old schedule + 1 of the new). */
+export const ORACLE_R6_EXECUTION_LOGS = ['log-new-1', 'log-old-1', 'log-old-2'];
+
+/** R7: the messages the daily summary reads for the day, after wt-gone was deleted. */
+export const ORACLE_R7_MESSAGES = ['msg-wt-live'];
+
+/** R8: ledger rows after deleting an ID `worktrees` does not have. */
+export const ORACLE_R8_LEDGER_ROWS = 0;
