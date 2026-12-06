@@ -929,8 +929,12 @@ describe('T7-1・W33・W34: the push gate again before a retry; a stop ends the 
     ['the base\'s OID not an OID', (w) => {
       w.opts.baseOid = 'garbage';
     }, false],
-    // S82 (T7-1, design §5 T7-1's materials): the sidecar is in the tin (acts false, no seal: G7 and R6 stop it).
-    ['the sidecar written (S82)', () => writeSidecar(), false],
+    // S82 (T7-1, design §5 T7-1's materials): the sidecar is in the tin. A sidecar makes actsOf true, so the seal is
+    // rewritten to accept the new input too (else G6 stops it first): only G7 / R6 can stop the retry.
+    ['the sidecar written and the seal rewritten to accept it (S82)', (w) => {
+      writeSidecar();
+      writeSeal(acceptance(w));
+    }, false],
   ];
   for (const [what, change, acts] of changes) {
     it(`S58・S59 (publish): ${what} during the push's 500 wait → not sent again, no create, no record`, () => {
@@ -2083,7 +2087,11 @@ describe('S73・S74 (I4-08・I4-09): the values written and the stops before the
 describe('G7 × op (S60・S81・S83・S84): after the push, the input changes (acts false, no seal) → the next gate stops', () => {
   const AFTER_PUSH: Array<[string, string, () => (w: World) => void]> = [
     ['S60・S81 (G7)', 'the changes', () => (x) => void (x.fake.state.changed = [...x.fake.state.changed, 'docs/other.md'])],
-    ['S83・S84 (T7-1 sidecar)', 'the sidecar', () => () => writeSidecar()],
+    // A sidecar makes actsOf true: the seal is rewritten to accept the new input, so G6 passes and G7 alone stops.
+    ['S83・S84 (T7-1 sidecar)', 'the sidecar (the seal rewritten to accept it)', () => (x) => {
+      writeSidecar();
+      writeSeal(acceptance(x));
+    }],
   ];
   const KINDS: Kind[] = GATE_OPS.map(([kind]) => kind);
   it('the rows are every kind × every change (not green on none)', () => {
@@ -2103,6 +2111,21 @@ describe('G7 × op (S60・S81・S83・S84): after the push, the input changes (a
         );
       });
     }
+  }
+});
+
+describe('G7 × op (push): a second push on one gate after the input changed stops at G7 (mutant G7-push)', () => {
+  for (const [kind] of GATE_OPS) {
+    it(`G7 (${kind}, the push op): push, the changes move, push again on the same gate → table: G7, one push written`, async () => {
+      ready();
+      const w = kind === 'publish' ? world() : pushMergeWorld();
+      const { tableGate } = await loadPermit();
+      const gate = tableGate({ run: w.run, sleep: () => {}, notice: () => {}, worktree, runDir, issues: ISSUES, repo: O.REPO, kind, pin: { issue: ISSUE, item: null, head: HEAD_A, baseRef: O.BASE_REF, branch: BRANCH }, target: { base: O.BASE, callerOpen: null, prNumber: O.PR_N } });
+      const first = Object.keys(gate.perform('push'));
+      w.fake.state.changed = [...w.fake.state.changed, 'docs/other.md'];
+      const second = gate.perform('push');
+      expect({ first, second: String(second.problem ?? Object.keys(second)).split(' ').slice(0, 2).join(' '), writes: w.writes() }).toEqual({ first: ['done', 'permit'], second: 'table: G7', writes: [O.pushWrite(HEAD_A)] });
+    });
   }
 });
 
