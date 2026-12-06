@@ -180,9 +180,18 @@ export async function DELETE(
       return NextResponse.json({ error: `Worktree '${id}' not found` }, { status: 404 });
     }
 
-    const result = db.prepare(
-      'DELETE FROM scheduled_executions WHERE id = ? AND worktree_id = ?'
-    ).run(scheduleId, id);
+    // Issue #4490: execution_logs no longer CASCADE from the schedule (a run is
+    // history and outlives a deleted worktree), so a person deleting a schedule
+    // deletes its runs here, in the same transaction — what the CASCADE did.
+    const result = db.transaction(() => {
+      const deleted = db.prepare(
+        'DELETE FROM scheduled_executions WHERE id = ? AND worktree_id = ?'
+      ).run(scheduleId, id);
+      if (deleted.changes > 0) {
+        db.prepare('DELETE FROM execution_logs WHERE schedule_id = ?').run(scheduleId);
+      }
+      return deleted;
+    })();
 
     if (result.changes === 0) {
       return NextResponse.json({ error: 'Schedule not found' }, { status: 404 });

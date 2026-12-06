@@ -19,6 +19,7 @@ import type {
   SessionRelay,
 } from '@/lib/relay/types';
 import { OPEN_RELAY_STATES, relayRequesterPaneCommand } from '@/lib/relay/types';
+import { liveRelaySql } from '@/lib/db/migrations/worktree-archive';
 
 /** Every column, in one place, so the readers cannot drift from each other. */
 export const RELAY_COLUMNS = `
@@ -120,6 +121,15 @@ export const KEEP_HELD_PAYLOAD_SET = `
   pending_body = CASE WHEN delivery_state IS NULL THEN NULL ELSE pending_body END,
   payload_id = CASE WHEN delivery_state IS NULL THEN NULL ELSE payload_id END
 `;
+
+/**
+ * Issue #4490: a relay with either end archived (its worktree was deleted) is
+ * the record of what was owed, frozen at the delete. Every read of the relay
+ * ledger for delivery, counting or display adds this predicate, so such a row
+ * is never listed, counted, delivered, recovered or resolved again (the one
+ * definition is `archivedRelaySql` in `worktree-archive.ts`).
+ */
+export const LIVE_RELAY_SQL = liveRelaySql();
 
 /** Placeholders for an `IN (…)` over the open states. */
 export const OPEN_STATE_PLACEHOLDERS = OPEN_RELAY_STATES.map(() => '?').join(', ');

@@ -33,6 +33,14 @@ import {
   getWorktreeChildTables,
   getDeletableWorktreeChildTables,
 } from '@/lib/db/migrations/worktree-child-tables';
+import { migrations } from '@/lib/db/migrations';
+import { runMigrations as runMigrationsUpTo } from '@/lib/db/migrations/runner';
+
+/** #4490: run the chain only as far as `version`, to look at the rows between v52 and v73. */
+function migrateThrough(db: Database.Database, version: number): void {
+  runMigrationsUpTo(db, migrations.filter((m) => m.version <= version));
+  expect(getCurrentVersion(db)).toBe(version);
+}
 
 const REPO = '/tmp/cm-1621/repo';
 
@@ -99,6 +107,22 @@ function worktreeIdsIn(db: Database.Database, table: string): string[] {
 
 function countIn(db: Database.Database, table: string): number {
   return (db.prepare(`SELECT COUNT(*) AS c FROM "${table}"`).get() as { c: number }).c;
+}
+
+/**
+ * #4490: the archive ID the delete (or v73's orphan move) gave `originalId`,
+ * read from the ledger. Exactly one archive per original ID here.
+ */
+function archiveIdOf(db: Database.Database, originalId: string): string {
+  const rows = db
+    .prepare('SELECT archive_id FROM worktree_archives WHERE original_worktree_id = ?')
+    .all(originalId) as Array<{ archive_id: number }>;
+  expect(rows).toHaveLength(1);
+  return `archived:${rows[0].archive_id}`;
+}
+
+function rowsOf(db: Database.Database, table: string, worktreeId: string): unknown[] {
+  return db.prepare(`SELECT * FROM "${table}" WHERE worktree_id = ? ORDER BY rowid`).all(worktreeId);
 }
 
 /** Every table the live schema declares a foreign key to `worktrees` from. */
@@ -195,15 +219,20 @@ describe('getWorktreeChildTables (Issue #1621)', () => {
     expect(keys).toContain('chat_messages.worktree_id');
   });
 
+  // #4490: the deletable set is state only — history children (tasks,
+  // verification_runs, chat_messages) are moved to `archived:<n>`, not deleted.
   it('excludes the append-only ledger from the deletable set only', () => {
     const all = getWorktreeChildTables(db).map((child) => child.table);
     const deletable = getDeletableWorktreeChildTables(db).map((child) => child.table);
 
     expect(all).toContain('skill_operations');
     expect(deletable).not.toContain('skill_operations');
-    expect(deletable).toContain('tasks');
-    expect(deletable).toContain('verification_runs');
-    expect(deletable).toContain('chat_messages');
+    for (const table of ['tasks', 'verification_runs', 'chat_messages']) {
+      expect(all).toContain(table);
+      expect(deletable).not.toContain(table);
+    }
+    expect(deletable).toContain('session_states');
+    expect(deletable).toContain('scheduled_executions');
   });
 });
 
@@ -298,43 +327,74 @@ describe('deleteWorktreesByIds (Issue #1621)', () => {
 
   afterEach(() => db.close());
 
+  // #4490: history rows are kept, moved to `archived:<n>`; the open task is cancelled.
   it('deletes rows in tables that declare no foreign key', () => {
     insertTask(db, 'task-1', 'wt-1');
     insertVerificationRun(db, 'wt-1');
+    insertTask(db, 'task-2', 'wt-2');
+    insertVerificationRun(db, 'wt-2');
+    const keptBefore = { tasks: rowsOf(db, 'tasks', 'wt-2'), runs: rowsOf(db, 'verification_runs', 'wt-2') };
 
     const result = deleteWorktreesByIds(db, ['wt-1']);
 
     expect(result).toEqual({ deletedCount: 1 });
-    expect(countIn(db, 'tasks')).toBe(0);
-    expect(countIn(db, 'verification_runs')).toBe(0);
+    const archived = archiveIdOf(db, 'wt-1');
+    expect(archived).toMatch(/^archived:\d+$/);
+    expect(db.prepare("SELECT id, worktree_id, status FROM tasks WHERE id = 'task-1'").all()).toEqual([
+      { id: 'task-1', worktree_id: archived, status: 'cancelled' },
+    ]);
+    expect(worktreeIdsIn(db, 'verification_runs')).toEqual([archived, 'wt-2']);
+    expect(countIn(db, 'tasks')).toBe(2);
+    expect(countIn(db, 'verification_runs')).toBe(2);
+    expect({ tasks: rowsOf(db, 'tasks', 'wt-2'), runs: rowsOf(db, 'verification_runs', 'wt-2') }).toEqual(keptBefore);
   });
 
+  // #4490: the run is kept under `archived:<n>`, so its gate results stay with it.
   it('takes grandchildren with it through the cascade they do declare', () => {
-    insertVerificationRun(db, 'wt-1');
-    expect(countIn(db, 'verification_gate_results')).toBe(1);
+    const runId = insertVerificationRun(db, 'wt-1');
+    const keptRunId = insertVerificationRun(db, 'wt-2');
+    expect(countIn(db, 'verification_gate_results')).toBe(2);
+    const gatesBefore = db.prepare('SELECT * FROM verification_gate_results ORDER BY id').all();
 
     deleteWorktreesByIds(db, ['wt-1']);
 
-    expect(countIn(db, 'verification_gate_results')).toBe(0);
+    expect(countIn(db, 'verification_gate_results')).toBe(2);
+    expect(db.prepare('SELECT * FROM verification_gate_results ORDER BY id').all()).toEqual(gatesBefore);
+    expect(db.prepare('SELECT worktree_id FROM verification_runs WHERE id = ?').get(runId)).toEqual({
+      worktree_id: archiveIdOf(db, 'wt-1'),
+    });
+    expect(db.prepare('SELECT worktree_id FROM verification_runs WHERE id = ?').get(keptRunId)).toEqual({
+      worktree_id: 'wt-2',
+    });
   });
 
+  // #4490: chat_messages is history — the message is kept under `archived:<n>`.
   it('still deletes foreign-key children', () => {
     insertChatMessage(db, 'msg-1', 'wt-1');
+    insertChatMessage(db, 'msg-2', 'wt-2');
+    const keptBefore = rowsOf(db, 'chat_messages', 'wt-2');
 
     deleteWorktreesByIds(db, ['wt-1']);
 
-    expect(countIn(db, 'chat_messages')).toBe(0);
+    expect(countIn(db, 'chat_messages')).toBe(2);
+    expect(db.prepare("SELECT worktree_id FROM chat_messages WHERE id = 'msg-1'").get()).toEqual({
+      worktree_id: archiveIdOf(db, 'wt-1'),
+    });
+    expect(rowsOf(db, 'chat_messages', 'wt-2')).toEqual(keptBefore);
   });
 
   it('leaves rows belonging to other worktrees', () => {
     insertTask(db, 'task-1', 'wt-1');
     insertTask(db, 'task-2', 'wt-2');
     insertChatMessage(db, 'msg-2', 'wt-2');
+    const keptBefore = { tasks: rowsOf(db, 'tasks', 'wt-2'), chat: rowsOf(db, 'chat_messages', 'wt-2') };
 
     deleteWorktreesByIds(db, ['wt-1']);
 
-    expect(worktreeIdsIn(db, 'tasks')).toEqual(['wt-2']);
+    // #4490: wt-1's task stays, under its archive ID; wt-2's rows are unchanged.
+    expect(worktreeIdsIn(db, 'tasks')).toEqual([archiveIdOf(db, 'wt-1'), 'wt-2']);
     expect(worktreeIdsIn(db, 'chat_messages')).toEqual(['wt-2']);
+    expect({ tasks: rowsOf(db, 'tasks', 'wt-2'), chat: rowsOf(db, 'chat_messages', 'wt-2') }).toEqual(keptBefore);
   });
 
   it('does not abort on the append-only ledger, and keeps its history', () => {
@@ -344,7 +404,9 @@ describe('deleteWorktreesByIds (Issue #1621)', () => {
     expect(() => deleteWorktreesByIds(db, ['wt-1'])).not.toThrow();
 
     expect(countIn(db, 'worktrees')).toBe(1);
-    expect(countIn(db, 'tasks')).toBe(0);
+    // #4490: the task is history — kept under the archive ID of wt-1.
+    expect(worktreeIdsIn(db, 'tasks')).toEqual([archiveIdOf(db, 'wt-1')]);
+    expect(countIn(db, 'tasks')).toBe(1);
     // The audit feed reads across every worktree, including deleted ones.
     expect(worktreeIdsIn(db, 'skill_operations')).toEqual(['wt-1']);
   });
@@ -378,12 +440,19 @@ describe('deleteRepositoryWorktrees (Issue #1621)', () => {
     insertVerificationRun(db, 'wt-1');
     insertChatMessage(db, 'msg-1', 'wt-1');
 
+    const keptBefore = rowsOf(db, 'tasks', 'wt-keep');
+
     const result = deleteRepositoryWorktrees(db, REPO);
 
     expect(result).toEqual({ deletedCount: 2 });
-    expect(worktreeIdsIn(db, 'tasks')).toEqual(['wt-keep']);
-    expect(countIn(db, 'verification_runs')).toBe(0);
-    expect(countIn(db, 'chat_messages')).toBe(0);
+    // #4490: the deleted worktrees' history stays, each under its own archive ID.
+    const archived1 = archiveIdOf(db, 'wt-1');
+    const archived2 = archiveIdOf(db, 'wt-2');
+    expect(archived1).not.toBe(archived2);
+    expect(worktreeIdsIn(db, 'tasks')).toEqual([archived1, archived2, 'wt-keep']);
+    expect(worktreeIdsIn(db, 'verification_runs')).toEqual([archived1]);
+    expect(worktreeIdsIn(db, 'chat_messages')).toEqual([archived1]);
+    expect(rowsOf(db, 'tasks', 'wt-keep')).toEqual(keptBefore);
   });
 
   it('is a no-op for a repository with no worktrees', () => {
@@ -424,15 +493,23 @@ describe('migration v52: orphaned worktree children (Issue #1621)', () => {
     expect(applied?.name).toBe('delete-orphaned-worktree-children');
   });
 
+  // #4490: v52 sweeps state orphans only; history orphans (tasks,
+  // verification_runs) stay through v52 and v73 moves them to `archived:<n>`.
   it('deletes rows pointing at a worktree that no longer exists', () => {
     insertWorktree(db, 'wt-live');
     insertTask(db, 'task-orphan', 'wt-gone');
     insertVerificationRun(db, 'wt-gone');
 
+    migrateThrough(db, 52);
+    expect(worktreeIdsIn(db, 'tasks')).toEqual(['wt-gone']);
+    expect(worktreeIdsIn(db, 'verification_runs')).toEqual(['wt-gone']);
+
     runMigrations(db);
 
-    expect(countIn(db, 'tasks')).toBe(0);
-    expect(countIn(db, 'verification_runs')).toBe(0);
+    const archived = archiveIdOf(db, 'wt-gone');
+    expect(archived).toMatch(/^archived:\d+$/);
+    expect(worktreeIdsIn(db, 'tasks')).toEqual([archived]);
+    expect(worktreeIdsIn(db, 'verification_runs')).toEqual([archived]);
   });
 
   it('keeps rows whose worktree is still present', () => {
@@ -442,21 +519,36 @@ describe('migration v52: orphaned worktree children (Issue #1621)', () => {
     insertChatMessage(db, 'msg-live', 'wt-live');
     insertVerificationRun(db, 'wt-live');
 
+    migrateThrough(db, 52);
+    // #4490: the orphaned task (history) survives v52 ...
+    expect(worktreeIdsIn(db, 'tasks')).toEqual(['wt-live', 'wt-gone']);
+
     runMigrations(db);
 
-    expect(worktreeIdsIn(db, 'tasks')).toEqual(['wt-live']);
+    // ... and v73 moves it to the archive ID; the live rows are untouched.
+    expect(worktreeIdsIn(db, 'tasks')).toEqual(['wt-live', archiveIdOf(db, 'wt-gone')]);
     expect(worktreeIdsIn(db, 'chat_messages')).toEqual(['wt-live']);
     expect(worktreeIdsIn(db, 'verification_runs')).toEqual(['wt-live']);
     expect(countIn(db, 'verification_gate_results')).toBe(1);
   });
 
+  // #4490: the orphaned run is history, so it and its gate results stay; v73
+  // moves the run to `archived:<n>`.
   it('takes the orphaned run gate results with it', () => {
-    insertVerificationRun(db, 'wt-gone');
+    const runId = insertVerificationRun(db, 'wt-gone');
+    expect(countIn(db, 'verification_gate_results')).toBe(1);
+    const gatesBefore = db.prepare('SELECT * FROM verification_gate_results').all();
+
+    migrateThrough(db, 52);
     expect(countIn(db, 'verification_gate_results')).toBe(1);
 
     runMigrations(db);
 
-    expect(countIn(db, 'verification_gate_results')).toBe(0);
+    expect(countIn(db, 'verification_gate_results')).toBe(1);
+    expect(db.prepare('SELECT * FROM verification_gate_results').all()).toEqual(gatesBefore);
+    expect(db.prepare('SELECT worktree_id FROM verification_runs WHERE id = ?').get(runId)).toEqual({
+      worktree_id: archiveIdOf(db, 'wt-gone'),
+    });
   });
 
   it('sweeps orphans out of foreign-key tables too', () => {
@@ -466,9 +558,15 @@ describe('migration v52: orphaned worktree children (Issue #1621)', () => {
     insertChatMessage(db, 'msg-orphan', 'wt-gone');
     db.pragma('foreign_keys = ON');
 
+    // #4490: chat_messages is history — the orphan survives v52 and v73 moves
+    // it to `archived:<n>`.
+    migrateThrough(db, 52);
+    expect(worktreeIdsIn(db, 'chat_messages')).toEqual(['wt-gone']);
+
     runMigrations(db);
 
-    expect(countIn(db, 'chat_messages')).toBe(0);
+    expect(countIn(db, 'chat_messages')).toBe(1);
+    expect(worktreeIdsIn(db, 'chat_messages')).toEqual([archiveIdOf(db, 'wt-gone')]);
   });
 
   it('does not touch the append-only ledger', () => {

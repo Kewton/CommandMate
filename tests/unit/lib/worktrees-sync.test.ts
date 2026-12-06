@@ -26,6 +26,7 @@ import {
   migrateWorktreeIdPreservingChildren,
 } from '@/lib/db';
 import { runMigrations } from '@/lib/db/db-migrations';
+import { lifetimeOf } from '@/lib/db/migrations/worktree-child-tables';
 import {
   syncWorktreesToDB,
   pruneStaleRepositoryWorktrees,
@@ -127,6 +128,36 @@ function countChildData(db: Database.Database, worktreeId: string): Record<strin
     counts[table] = row.c;
   }
   return counts;
+}
+
+/**
+ * #4490: of CHILD_TABLES, these are state and go with a deleted worktree; the
+ * rest are history and stay under its archive ID (`archived:<n>`).
+ */
+const STATE_CHILD_TABLES = ['agent_instances', 'session_states', 'scheduled_executions'];
+const HISTORY_CHILD_TABLES = CHILD_TABLES.filter((table) => !STATE_CHILD_TABLES.includes(table));
+
+/** #4490: the archive ID a delete gave `originalId`, read from the ledger (one archive). */
+function archiveIdOf(db: Database.Database, originalId: string): string {
+  const rows = db
+    .prepare('SELECT archive_id FROM worktree_archives WHERE original_worktree_id = ?')
+    .all(originalId) as Array<{ archive_id: number }>;
+  expect(rows).toHaveLength(1);
+  return `archived:${rows[0].archive_id}`;
+}
+
+/** #4490: what each CHILD_TABLES table holds for a deleted worktree: history under its archive ID, no state. */
+function expectArchivedChildData(db: Database.Database, originalId: string): void {
+  expect(HISTORY_CHILD_TABLES).toEqual(['chat_messages', 'worktree_memos', 'worktree_todos', 'timer_messages', 'execution_logs']);
+  for (const table of CHILD_TABLES) expect(lifetimeOf(table, 'worktree_id'), table).toBe(STATE_CHILD_TABLES.includes(table) ? 'state' : 'history');
+  const archived = archiveIdOf(db, originalId);
+  expect(archived).toMatch(/^archived:\d+$/);
+  const expected: Record<string, number> = {};
+  for (const table of CHILD_TABLES) expected[table] = HISTORY_CHILD_TABLES.includes(table) ? 1 : 0;
+  expect(countChildData(db, archived)).toEqual(expected);
+  const none: Record<string, number> = {};
+  for (const table of CHILD_TABLES) none[table] = 0;
+  expect(countChildData(db, originalId)).toEqual(none);
 }
 
 function totalChildRows(db: Database.Database): number {
@@ -246,14 +277,17 @@ describe('Issue #1151: branch-switch history preservation', () => {
 
       // `git worktree remove` deletes the feature directory. Next sync only
       // reports the develop path.
+      const developBefore = countChildData(db, 'anvil-develop');
       syncWorktreesToDB(db, [develop]);
 
-      // The removed worktree and its children are gone (CASCADE), develop's
-      // data is untouched.
+      // #4490: the removed worktree and its state children are gone; its history
+      // children stay under its archive ID. develop's data is untouched.
       expect(getWorktreeById(db, 'anvil-feature-z')).toBeNull();
       expect(countChildData(db, 'anvil-feature-z').chat_messages).toBe(0);
-      expect(totalChildRows(db)).toBe(CHILD_TABLES.length);
+      expect(totalChildRows(db)).toBe(CHILD_TABLES.length + HISTORY_CHILD_TABLES.length);
+      expectArchivedChildData(db, 'anvil-feature-z');
       expect(countChildData(db, 'anvil-develop').chat_messages).toBe(1);
+      expect(countChildData(db, 'anvil-develop')).toEqual(developBefore);
     });
 
     it('does not delete anything when the scan is empty (guard)', () => {
@@ -405,9 +439,11 @@ describe('Issue #1349: pruneStaleRepositoryWorktrees', () => {
 
     expect(deleted).toContain('r-main');
     expect(getWorktreeById(db, 'r-main')).toBeNull();
-    // Child data is CASCADE-deleted with the row.
+    // #4490: state children go with the row; history children stay under its
+    // archive ID.
     expect(countChildData(db, 'r-main').chat_messages).toBe(0);
-    expect(totalChildRows(db)).toBe(0);
+    expect(totalChildRows(db)).toBe(HISTORY_CHILD_TABLES.length);
+    expectArchivedChildData(db, 'r-main');
   });
 
   it('prunes when the directory exists but .git was removed (de-gitified)', () => {

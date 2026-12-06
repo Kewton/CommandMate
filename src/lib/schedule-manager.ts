@@ -224,9 +224,9 @@ function recordScheduleToolPolicyDenial(
     return false;
   }
   db.prepare(`
-    INSERT INTO execution_logs (id, schedule_id, worktree_id, message, result, exit_code, status, started_at, completed_at, created_at)
-    VALUES (?, ?, ?, ?, ?, NULL, 'failed', ?, ?, ?)
-  `).run(randomUUID(), state.scheduleId, state.worktreeId, state.entry.message, result, now, now, now);
+    INSERT INTO execution_logs (id, schedule_id, worktree_id, message, result, exit_code, status, started_at, completed_at, created_at, schedule_name)
+    VALUES (?, ?, ?, ?, ?, NULL, 'failed', ?, ?, ?, (SELECT name FROM scheduled_executions WHERE id = ?))
+  `).run(randomUUID(), state.scheduleId, state.worktreeId, state.entry.message, result, now, now, now, state.scheduleId);
   return true;
 }
 
