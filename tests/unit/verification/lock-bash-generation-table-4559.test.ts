@@ -25,7 +25,7 @@ import { keptDeadPid } from '../../helpers/dead-pid';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import * as tsCore from '../../../src/lib/verification/machine-lock-sync-core.generated';
 import { writeOut } from './lock-legacy-copies-4559-harness';
-import { IMPLS, PRE_EXCLUDED, ROW_IDS, bashGenOracle, type Impl, type Obs, type RowId } from './lock-bash-generation-table-4559.oracle';
+import { IMPLS, PRE_EXCLUDED, ROW_IDS, bashGenTableOracle, type Impl, type Obs, type RowId } from './lock-bash-generation-table-4559.oracle';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -226,9 +226,16 @@ function gensAt(genDir: string): GenView[] {
     });
 }
 const endOf = (genDir: string, n: number): string | null => gensAt(genDir).find((g) => g.name === G(n))?.end ?? null;
-/** The generation whose owner names `token` (the record's token, JSON or kv), or null. */
+/** The generation whose owner names `token` (the record's token, JSON or kv), or null. A tomb is not a holding: its
+ * token is its writer's (the recoverer's, §4.4), so a tomb never answers. */
 const genOfToken = (genDir: string, token: string): string | null =>
-  gensAt(genDir).find((g) => g.owner !== null && (g.owner.includes(`"token":"${token}"`) || g.owner.split('\n').includes(`token=${token}`)))?.name ?? null;
+  gensAt(genDir).find(
+    (g) =>
+      g.owner !== null &&
+      !g.owner.includes('"tomb":1') &&
+      !g.owner.split('\n').includes('tomb=1') &&
+      (g.owner.includes(`"token":"${token}"`) || g.owner.split('\n').includes(`token=${token}`)),
+  )?.name ?? null;
 
 const jsonRec = (r: { pid: number; token: string; g?: number; tomb?: 1; pgid?: number; v?: number | null }): string =>
   `${JSON.stringify({ pid: r.pid, host: HOST, token: r.token, acquiredAt: Date.now(), ...(r.pgid ? { pgid: r.pgid } : {}), ...(r.v === null ? {} : { v: r.v ?? 1 }), ...(r.g ? { g: r.g } : {}), ...(r.tomb ? { tomb: 1 } : {}) })}\n`;
@@ -407,7 +414,7 @@ const RUNS: Record<RowId, (impl: Impl) => Promise<Obs>> = {
       b.go('gen-postlist#1');
     }
     await b.exited;
-    return { rc: Number(outVars(b.out()).rc), g1end: endOf(chain, 1) };
+    return { rc: Number(outVars(b.out()).rc), gens: gensAt(chain).map((g) => g.name) };
   },
   async S13(impl) {
     const p = place('s13');
@@ -708,7 +715,8 @@ lock_release_held "$L"; echo "LRH=$LRH_RESULT"`,
     const until = '新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る';
     return {
       sameText: text('OLD-PUTBACK-OVERLAP').endsWith(until) && text('OLD-W-MV').endsWith(until),
-      open: rows.filter((r) => r[4] === 'open').map((r) => r[1]).sort(),
+      rows: rows.map((r) => r[1]).sort(),
+      oneState: new Set(rows.map((r) => r[4])).size === 1,
     };
   },
   async S36(impl) {
@@ -809,7 +817,7 @@ lock_release_as_head "$L" "$CM_VERIFY_LOCK_ROOT/k.queue" 2 "$T0" "$LHO_TOKEN"; e
   async S42(impl) {
     const p = place('s42');
     const r = await inherit(impl, p);
-    return { how: r.how, end: endOf(byPathChain(p, p.runLock), 1) };
+    return { how: r.how, end: r.end };
   },
   async S43(impl) {
     const p = place('s43');
@@ -826,7 +834,7 @@ lock_release_as_head "$L" "$CM_VERIFY_LOCK_ROOT/k.queue" 2 "$T0" "$LHO_TOKEN"; e
   async R1(impl) {
     const p = place('r1');
     const r = await inherit(impl, p);
-    return { how: r.how, gens: gensAt(byPathChain(p, p.runLock)).length };
+    return { how: r.how, gens: r.gens };
   },
   async R2(impl) {
     const p = place('r2');
@@ -853,7 +861,7 @@ lock_release_held "$L"; echo "FIRST=$LRH_RESULT"`,
       b.go('gen-postlist#1');
     }
     await b.exited;
-    return { gen: genOfToken(chain, outVars(b.out()).TOKEN), g1end: endOf(chain, 1) };
+    return { gen: genOfToken(chain, outVars(b.out()).TOKEN), gens: gensAt(chain).map((g) => g.name) };
   },
   async R4(impl) {
     const p = place('r4');
@@ -888,17 +896,22 @@ lock_release_held "$L"; echo "FIRST=$LRH_RESULT"`,
   },
 };
 
-/** run-lock's D8: the parent holds; a child under CM_RUN_LOCK_TOKEN inherits (and releases nothing of its own). */
-async function inherit(impl: Impl, p: Place): Promise<{ how: string }> {
+/** run-lock's D8: the parent holds; a child under CM_RUN_LOCK_TOKEN inherits (and releases nothing of its own) — the
+ * chain as the child leaves it, before the parent releases (its `end` then is the parent's). */
+async function inherit(impl: Impl, p: Place): Promise<{ how: string; end: string | null; gens: number }> {
   const b = startBash(impl, p, 'rl', 'run_lock_acquire parent $$ T0; echo "RC=$?"; lock_test_pause held; run_lock_release T0', { CM_VERIFY_TEST_HANDOFF: 'pause:held' });
   let how = '';
+  let end: string | null = null;
+  let gens = 0;
   if (await untilOr(b, () => b.reached('held'))) {
     const c = await runBash(impl, p, 'rl', 'run_lock_acquire child $$ T9; echo "HOW=$RUN_LOCK_HOW"; run_lock_release T9', { CM_RUN_LOCK_TOKEN: 'T0' });
     how = outVars(c.out).HOW ?? '';
+    end = endOf(byPathChain(p, p.runLock), 1);
+    gens = gensAt(byPathChain(p, p.runLock)).length;
     b.go('held');
   }
   await b.exited;
-  return { how };
+  return { how, end, gens };
 }
 
 defineTableTest<Obs>({
@@ -908,7 +921,7 @@ defineTableTest<Obs>({
     impl: { values: [...IMPLS], neutral: 'head' },
   },
   exclude: Object.entries(PRE_EXCLUDED).map(([id, reason]) => ({ when: (r: TableRow) => r.row === id && r.impl === 'pre', reason: reason as string })),
-  oracle: (r) => bashGenOracle(r.row as RowId, r.impl as Impl),
+  oracle: bashGenTableOracle,
   run: (r) => RUNS[r.row as RowId](r.impl as Impl),
 });
 

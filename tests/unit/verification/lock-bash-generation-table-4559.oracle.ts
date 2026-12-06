@@ -74,8 +74,9 @@ export function bashGenOracle(id: RowId, impl: Impl): Obs {
       return head ? { rc: 0, gen: G(1), mkdirReached: 2 } : { rc: 0, gen: null, mkdirReached: 0 };
     case 'S11':
       return head ? { rc: 0, gen: G(2), g1end: 'dead' } : { rc: 0, gen: null, g1end: null };
+    // S12: the own g1 withdrawn and, below the larger g2, collected (C1) — the next take met only g2 (busy).
     case 'S12':
-      return head ? { rc: 1, g1end: 'withdrawn' } : { rc: 0, g1end: null };
+      return head ? { rc: 1, gens: [G(2)] } : { rc: 0, gens: [] };
     case 'S13':
       return head ? { rc: 1, g1end: 'withdrawn', named: 'gen-postlist' } : { rc: 0, g1end: null, named: null };
     case 'S14':
@@ -136,9 +137,10 @@ export function bashGenOracle(id: RowId, impl: Impl): Obs {
     // S34: supervisor.lock's refusal names the generation's holder (pre: no chain, so it is taken).
     case 'S34':
       return head ? { kind: 'rec', label: 'sup-gen' } : { kind: '', label: '' };
-    // S35 (human decision 1): §6.5's OLD-PUTBACK-OVERLAP says what OLD-W-* say, and the six rows are open.
+    // S35 (human decision 1): §6.5's OLD-PUTBACK-OVERLAP says what OLD-W-* say, and the six rows have one state (open
+    // with the doc test's MIXED_ROWS, outside PR-3b: dev-reports/issue-4559-pr3b-unapplied.md).
     case 'S35':
-      return { sameText: true, open: ['OLD-PUTBACK-OVERLAP', 'OLD-W-APPEND', 'OLD-W-INODE', 'OLD-W-MV', 'OLD-W-RMRF', 'OLD-W-UNDO-CREATE'] };
+      return { sameText: true, rows: ['OLD-PUTBACK-OVERLAP', 'OLD-W-APPEND', 'OLD-W-INODE', 'OLD-W-MV', 'OLD-W-RMRF', 'OLD-W-UNDO-CREATE'], oneState: true };
     // S36 (I4): bash, the sync JS and the TS copy choose one chain for one lock.
     case 'S36':
       return head ? { sameDir: true, jsBusy: true, jsAfter: 2 } : { sameDir: false, jsBusy: true, jsAfter: 2 };
@@ -174,9 +176,9 @@ export function bashGenOracle(id: RowId, impl: Impl): Obs {
     // R2: lock_release_held twice (the call and the EXIT trap): one end.
     case 'R2':
       return head ? { first: 'released', second: 'none', endPuts: 1 } : { first: 'released', second: 'none', endPuts: 0 };
-    // R3: after a withdrawal the next try takes a new N, the previous one ended (withdrawn).
+    // R3: after a withdrawal the next try takes a new N (the withdrawn g1 collected below g2, C1).
     case 'R3':
-      return head ? { gen: G(3), g1end: 'withdrawn' } : { gen: null, g1end: null };
+      return head ? { gen: G(3), gens: [G(2), G(3)] } : { gen: null, gens: [] };
     // R4: a second release after another taker's acquisition does nothing.
     case 'R4':
       return head ? { second: 'none', bHeld: true, bGenOpen: true } : { second: 'none', bHeld: true, bGenOpen: false };
@@ -187,3 +189,6 @@ export function bashGenOracle(id: RowId, impl: Impl): Obs {
       throw new Error(`no oracle for ${String(id)}`);
   }
 }
+
+/** The oracle in the table's form (one row of the axes row × impl), by name for defineTableTest (guards/table-oracle-independence). */
+export const bashGenTableOracle = (r: Record<string, unknown>): Obs => bashGenOracle(r.row as RowId, r.impl as Impl);

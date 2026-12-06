@@ -600,8 +600,19 @@ fi
 # lock that differs in either respect is not a lock at all. `mkdir` is the
 # primitive because macOS ships no flock(1) and mkdir is atomic on every POSIX
 # filesystem — the same reason the TS implementation uses it.
+# #4559 PR-3b (S44): a CM_VERIFY_LOCK_ROOT of blanks only is no root (as machineLockRootOf trims it), and an unset
+# HOME is the passwd entry's home (bash's `~`, as os.homedir()): bash, the sync JS and TS choose one root, so one chain.
 LOCK_ROOT=${CM_VERIFY_LOCK_ROOT:-}
-if [ -z "$LOCK_ROOT" ]; then LOCK_ROOT="${HOME:-/tmp}/.commandmate/locks"; fi
+case "$LOCK_ROOT" in *[![:space:]]*) ;; *) LOCK_ROOT="";; esac
+if [ -z "$LOCK_ROOT" ]; then
+  if [ -n "${HOME:-}" ]; then
+    LOCK_ROOT="$HOME/.commandmate/locks"
+  else
+    LOCK_ROOT=~
+    case "$LOCK_ROOT" in /*) ;; *) LOCK_ROOT=/tmp;; esac
+    LOCK_ROOT="$LOCK_ROOT/.commandmate/locks"
+  fi
+fi
 # How often a waiter re-tries the claim. Matches DEFAULT_LOCK_POLL_INTERVAL_MS.
 LOCK_POLL_SEC=0.25
 # Grace period between SIGTERM and SIGKILL for a timed-out gate — and for a group the lock waits on
@@ -656,6 +667,38 @@ LOCK_GONE_PENDING=""
 LOCK_WARNED=""
 # The re-read unknowns this acquisition named (#4559): emptied by lock_acquire_path (set -u safe for D5 / D6).
 LOCK_REREAD_NAMED=""
+# The generation chain (#4559 PR-3b, docs/design/machine-lock-generation-4559.md §3–§6, the bash of PR-2's chain):
+#   LOCK_GEN_DIR / LOCK_GEN_TOKEN   the chain the generation functions work on and the token of their tmp / `end`
+#   LOCK_GEN_N                      the generation this acquisition took (until the <lock> is held or it gives up)
+#   LOCK_GEN_OWN                    a generation this acquisition made (mkdir) and has not answered for (I6)
+#   LOCK_GEN_AT                     the acquiredAt of the generation's owner (the <lock>'s record copies it)
+#   LOCK_HELD_GEN / _DIR / _PATH / _TOKEN   the generation of the held lock, its chain, the lock and its token
+#   LOCK_GEN_BEACON_DONE            the held lock's <lock> went and its `end` is still to be written
+#   LOCK_GEN_HANDED / LOCK_GEN_HANDOFFS     the hand-offs' tokens and their count (owner.h<k>)
+#   LOCK_GEN_HOLDER / _DESC         the record file and the "pid … on …" of the generation's holder this poll met
+#   LOCK_GEN_PENDING                an owner-less generation inside its grace this poll met
+#   LOCK_GEN_SELF                   D5: a record of this shell (main shell, its pid and host) is its own (§4.2)
+#   LOCK_GEN_JUDGING                a generation's record is judged: the observation points are holder-pid / holder-group
+LOCK_GEN_OWNERLESS_GRACE_MS=600000
+LOCK_GEN_TMP_MAX_AGE_MS=600000
+LOCK_GEN_DIR=""
+LOCK_GEN_TOKEN=""
+LOCK_GEN_N=""
+LOCK_GEN_OWN=""
+LOCK_GEN_AT=""
+LOCK_GEN_SERIAL=0
+LOCK_HELD_GEN=""
+LOCK_HELD_GEN_DIR=""
+LOCK_HELD_GEN_PATH=""
+LOCK_HELD_GEN_TOKEN=""
+LOCK_GEN_BEACON_DONE=""
+LOCK_GEN_HANDED=""
+LOCK_GEN_HANDOFFS=0
+LOCK_GEN_HOLDER=""
+LOCK_GEN_HOLDER_DESC=""
+LOCK_GEN_PENDING=""
+LOCK_GEN_SELF=""
+LOCK_GEN_JUDGING=""
 LOCK_TAB=$(printf '\t')
 # How long a gate's child waits for the signal that its group is on the owner record (§2.4).
 HANDOFF_WAIT_SEC=30
@@ -815,6 +858,9 @@ lock_errno_at() { # <index>
 # every call so a test can change it while a run waits) holds `<point>=<ERRNO>` or
 # `<point>@<substring of the target>=<ERRNO>` items, separated by blanks or newlines. A matching
 # observation fails with that errno and goes through the same classification as a real failure.
+# #4559 PR-3b: `<point>#<n>=<ERRNO>` fails the n-th observation of <point> only — counted with a line per
+# observation in CM_VERIFY_TEST_HANDOFF_DIR/<point>.obs (a file: an observation inside `$(…)` counts too), and only
+# while such an item names <point>.
 # Sets LTF_CODE (empty when nothing is injected).
 lock_test_obs_fault() { # <point> <target>
   LTF_CODE=""
@@ -823,10 +869,19 @@ lock_test_obs_fault() { # <point> <target>
     ltf_spec="$ltf_spec $(< "$CM_VERIFY_TEST_OBS_FAULT_FILE")"
   fi
   case "$ltf_spec" in *[!\ ]*) ;; *) return 0;; esac
+  ltf_n=""
+  case " $ltf_spec" in
+    *[[:space:]]"$1#"*)
+      if [ -n "${CM_VERIFY_TEST_HANDOFF_DIR:-}" ] && printf '.\n' >> "$CM_VERIFY_TEST_HANDOFF_DIR/$1.obs" 2>/dev/null; then
+        ltf_n=$(wc -l < "$CM_VERIFY_TEST_HANDOFF_DIR/$1.obs" 2>/dev/null) || ltf_n=""
+        ltf_n=${ltf_n//[!0-9]/}
+      fi;;
+  esac
   for ltf_item in $ltf_spec; do
     ltf_key=${ltf_item%%=*}
     case "$ltf_key" in
       "$1") LTF_CODE=${ltf_item#*=}; return 0;;
+      "$1#"*) if [ -n "$ltf_n" ] && [ "${ltf_key#"$1#"}" = "$ltf_n" ]; then LTF_CODE=${ltf_item#*=}; return 0; fi;;
       "$1@@"*) if [ "$2" = "${ltf_key#*@@}" ]; then LTF_CODE=${ltf_item#*=}; return 0; fi;;
       "$1@"*) case "$2" in *"${ltf_key#*@}"*) LTF_CODE=${ltf_item#*=}; return 0;; esac;;
     esac
@@ -932,6 +987,9 @@ lock_obs_lstat() { # <point> <path>
 # #4288 PR1a-f: LOB_EMPTY=1 when the owner read is of 0 bytes (corrupt: the head takes it out past
 # LOCK_EMPTY_OWNER_GRACE_MS, I4), LOB_V the writer's version (I9; empty on an older copy's record) and
 # LOB_STARTED_AT the kv record's started_at= (D7). Every one is emptied on every read (F40).
+# #4559 PR-3b: LOB_G the generation the record names ("g":N / g=N: digits above 0, else empty — an older
+# version's record) and LOB_TOMB 1 for a tomb (§4.4). lock_obs_owner reads <dir>/owner, or the record file given as
+# <file> (a generation's owner, owner.h<k>: lock_obs_record) — one reader for both.
 lock_obs_owner_fail() { # <errno>
   LOB_CLASS=unknown
   LOB_CODE=$1
@@ -943,22 +1001,28 @@ lock_obs_owner_fail() { # <errno>
   LOB_STARTED_AT=""
   LOB_V=""
   LOB_EMPTY=""
+  LOB_G=""
+  LOB_TOMB=""
 }
-lock_obs_owner() { # <point> <dir>
+lock_obs_record() { # <point> <file>
+  lock_obs_owner "$1" "" "$2"
+}
+lock_obs_owner() { # <point> <dir> [<file>]
+  lob_file=${3:-$2/owner}
   lock_obs_owner_fail ""
-  lock_test_obs_fault "$1" "$2/owner"
+  lock_test_obs_fault "$1" "$lob_file"
   if [ -n "$LTF_CODE" ]; then
     lob_out=$(lock_errno_text "$LTF_CODE")
     lob_rc=1
   else
     # The `.` keeps the trailing newlines `$(…)` would drop: an owner of only newlines is not of 0
     # bytes (corrupt and named, as the JS reads it; never I4's to take out).
-    lob_out=$(LC_ALL=C cat -- "$2/owner" 2>&1 && echo .)
+    lob_out=$(LC_ALL=C cat -- "$lob_file" 2>&1 && echo .)
     lob_rc=$?
   fi
   if [ "$lob_rc" -ne 0 ]; then
     LOB_CODE=$(lock_errno_of "$lob_out")
-    if [ "$LOB_CODE" = ENOENT ] && [ ! -L "$2/owner" ]; then LOB_CLASS=missing; fi
+    if [ "$LOB_CODE" = ENOENT ] && [ ! -L "$lob_file" ]; then LOB_CLASS=missing; fi
     return 0
   fi
   lob_out=${lob_out%.}
@@ -988,6 +1052,9 @@ lock_obs_owner() { # <point> <dir>
     LOB_LSTART=$LPO_LSTART
     LOB_STARTED_AT=${LPO_STARTED_AT:-}
     LOB_V=${LPO_V:-}
+    LOB_G=${LPO_G:-}
+    LOB_TOMB=${LPO_TOMB:-}
+    lock_obs_record_gen
     if [ -n "$LOB_PID" ] && [ -n "$LOB_TOKEN" ]; then LOB_CLASS=record; else LOB_CLASS=corrupt; fi
     return 0
   fi
@@ -996,8 +1063,18 @@ lock_obs_owner() { # <point> <dir>
   LOB_TOKEN=$(lock_json_text_field "$lob_out" token) || { lock_obs_owner_fail EUNKNOWN; return 0; }
   LOB_PGID=$(lock_json_text_field "$lob_out" pgid) || { lock_obs_owner_fail EUNKNOWN; return 0; }
   if ! LOB_V=$(lock_json_text_field "$lob_out" v); then lock_obs_owner_fail EUNKNOWN; return 0; fi
+  if ! LOB_G=$(lock_json_text_field "$lob_out" g); then lock_obs_owner_fail EUNKNOWN; return 0; fi
+  if ! LOB_TOMB=$(lock_json_text_field "$lob_out" tomb); then lock_obs_owner_fail EUNKNOWN; return 0; fi
+  lock_obs_record_gen
   if [ -n "$LOB_PID" ] && [ -n "$LOB_TOKEN" ]; then LOB_CLASS=record; else LOB_CLASS=corrupt; fi
   if [ "$LOB_CLASS" = record ] && ! lock_pgid_field_ok "$lob_out" "$LOB_PGID"; then lock_obs_owner_fail EINVAL; fi
+}
+
+# The generation and the tomb of the one read, as recordGen / isTomb read them: g digits above 0 (else empty),
+# tomb 1 / true (else empty). Pure.
+lock_obs_record_gen() {
+  case "$LOB_G" in ''|*[!0-9]*) LOB_G="";; *) if [ $(( 10#$LOB_G )) -gt 0 ]; then LOB_G=$(( 10#$LOB_G )); else LOB_G=""; fi;; esac
+  case "$LOB_TOMB" in 1|true) LOB_TOMB=1;; *) LOB_TOMB="";; esac
 }
 
 # A record's pgid as extracted: absent (no "pgid": key — an older record) or digits. Anything else
@@ -1018,16 +1095,20 @@ lock_pgid_field_ok() { # <record text> <extracted pgid>
 #   lock_parse_owner_text <text>  sets LPO_PID LPO_HOST LPO_TOKEN LPO_PGID LPO_LSTART (and, #4288
 #     PR1a-f, LPO_STARTED_AT LPO_V) from the one read; 0 = parsed, 1 = an extraction failed (unknown,
 #     EUNKNOWN), 2 = a pgid that is there and is not a number (unknown, EINVAL)
-#   lock_format_owner <pid> <token> <acquiredAt-ms> [<pgid>]  prints the record, with the writer's
+#   lock_format_owner <pid> <token> <acquiredAt-ms> [<pgid>] [<g>] [<tomb>]  prints the record, with the writer's
 #     version (`"v":1` / `v=1`, #4288 PR1a-f I9: published whole with link, the own pid, the rename undo)
 lock_parse_owner_text() { # <text>
   return 1
 }
-lock_format_owner() { # <pid> <token> <acquiredAt-ms> [<pgid>]
+# #4559 PR-3b: [<g>] the generation the record is of ("g":N), [<tomb>] non-empty for a tomb ("tomb":1).
+lock_format_owner() { # <pid> <token> <acquiredAt-ms> [<pgid>] [<g>] [<tomb>]
+  lfo_tail=""
+  if [ -n "${5:-}" ]; then lfo_tail=",\"g\":$5"; fi
+  if [ -n "${6:-}" ]; then lfo_tail="$lfo_tail,\"tomb\":1"; fi
   if [ -n "${4:-}" ]; then
-    printf '{"pid":%s,"host":"%s","token":"%s","acquiredAt":%s,"pgid":%s,"v":1}\n' "$1" "$LOCK_HOST" "$2" "$3" "$4"
+    printf '{"pid":%s,"host":"%s","token":"%s","acquiredAt":%s,"pgid":%s,"v":1%s}\n' "$1" "$LOCK_HOST" "$2" "$3" "$4" "$lfo_tail"
   else
-    printf '{"pid":%s,"host":"%s","token":"%s","acquiredAt":%s,"v":1}\n' "$1" "$LOCK_HOST" "$2" "$3"
+    printf '{"pid":%s,"host":"%s","token":"%s","acquiredAt":%s,"v":1%s}\n' "$1" "$LOCK_HOST" "$2" "$3" "$lfo_tail"
   fi
 }
 
@@ -1284,7 +1365,8 @@ lock_group_state() { # <pgid>
     *[!0-9]*) echo unknown:group:EINVAL; return 0;;
   esac
   [ "$1" -gt 1 ] || { echo gone; return 0; }
-  lock_obs_kill0 group "-$1"
+  # #4559 PR-3b: a generation's record is observed at its own point (holder-group), the <lock>'s at group.
+  if [ -n "$LOCK_GEN_JUDGING" ]; then lock_obs_kill0 holder-group "-$1"; else lock_obs_kill0 group "-$1"; fi
 }
 
 # A holder that named a process group (merge-pr's inner process, #4277; this runner's gate, #4288)
@@ -1300,7 +1382,8 @@ lock_group_is_empty() { # <pgid>
 # once. gone | alive | unknown:<point>:<errno>.
 lock_holder_state() { # <pid> <host> <pgid>
   if [ -z "$1" ] || [ "$2" != "$LOCK_HOST" ]; then echo alive; return 0; fi
-  lhs_p=$(lock_obs_kill0 pid "$1")
+  # #4559 PR-3b: a generation's record at holder-pid (genHolderState), the <lock>'s at pid.
+  if [ -n "$LOCK_GEN_JUDGING" ]; then lhs_p=$(lock_obs_kill0 holder-pid "$1"); else lhs_p=$(lock_obs_kill0 pid "$1"); fi
   if [ "$lhs_p" != gone ]; then echo "$lhs_p"; return 0; fi
   lock_group_state "$3"
 }
@@ -1972,15 +2055,831 @@ lock_note_legacy() { # <lock-path>
   [ -n "$LOB_V" ] || lock_warn_once "machine-lock-legacy-writer $1 pid=$LOB_PID"
 }
 
+# === The generation chain (#4559 PR-3b) =========================================================================
+# The bash of PR-2's chain (docs/design/machine-lock-generation-4559.md §3–§6; scripts/orchestrate/
+# machine-lock-sync.mjs is the reference): `<root>/<name>.gen/g<12 digits>` — one directory per holding, made with an
+# exclusive mkdir by the head of the queue — with `owner` (the holder's record, linked from a tmp of its own),
+# `owner.h<k>` (each hand-off's record), `fields` and `end` (`released` / `dead` / `withdrawn` and the token that
+# wrote it). A recoverer ends only the generation it judged (its `end`, linked: EEXIST when another already did), so
+# a recoverer that stopped never moves the next holder's lock aside; the <lock> stays as the beacon older copies
+# read and wait on. The functions below are called in this shell (never inside `$(…)`): they answer through their
+# globals and their seams count here.
+
+# A seam of the generation's steps (T2): counted per stage in this shell; pause:<stage>#<n> or pause:<stage>.
+lock_gen_seam() { # <stage>
+  lgsm_var=LOCK_GEN_SEAM_${1//-/_}
+  lgsm_n=$(( ${!lgsm_var:-0} + 1 ))
+  printf -v "$lgsm_var" '%s' "$lgsm_n"
+  [ -n "${CM_VERIFY_TEST_HANDOFF_DIR:-}" ] || return 0
+  case ",${CM_VERIFY_TEST_HANDOFF:-}," in
+    *",pause:$1#$lgsm_n,"*) lock_test_pause "$1#$lgsm_n";;
+    *",pause:$1,"*) lock_test_pause "$1";;
+  esac
+  return 0
+}
+
+# realpath(1) of <path> (C7; the PM's Q1 of PR-3b: the command's answer is the string compared and hashed, as the
+# JS's realpath is). LORP_STATE=resolved|absent|unknown, LORP_PATH, LORP_CODE. No realpath command (macOS 12 and
+# earlier) or a failure is unknown — fail closed: no chain is chosen and nothing is taken.
+lock_obs_realpath() { # <point> <path>
+  LORP_STATE=unknown
+  LORP_PATH=""
+  LORP_CODE=""
+  lock_test_obs_fault "$1" "$2"
+  if [ -n "$LTF_CODE" ]; then LORP_CODE=$LTF_CODE; return 0; fi
+  if ! command -v realpath >/dev/null 2>&1; then LORP_CODE=ENOSYS; return 0; fi
+  if lorp_out=$(LC_ALL=C realpath "$2" 2>&1) && [ -n "$lorp_out" ]; then
+    case "$lorp_out" in
+      /*) if [ -e "$lorp_out" ]; then LORP_STATE=resolved; LORP_PATH=$lorp_out; else LORP_STATE=absent; LORP_CODE=ENOENT; fi;;
+      *) LORP_CODE=EINVAL;;
+    esac
+    return 0
+  fi
+  LORP_CODE=$(lock_errno_of "$lorp_out")
+  if [ "$LORP_CODE" = ENOENT ]; then LORP_STATE=absent; fi
+}
+
+# C7's hash: sha256 of <text>, the first 32 hex digits (shasum -a 256, else sha256sum). LOH_STATE=ok|unknown,
+# LOH_HEX, LOH_CODE: no command, a failure or an answer that is not 64 hex digits is unknown (never a chain of it).
+lock_obs_hash() { # <point> <text>
+  LOH_STATE=unknown
+  LOH_HEX=""
+  LOH_CODE=""
+  lock_test_obs_fault "$1" "$2"
+  if [ -n "$LTF_CODE" ]; then LOH_CODE=$LTF_CODE; return 0; fi
+  if command -v shasum >/dev/null 2>&1; then
+    loh_out=$(printf '%s' "$2" | LC_ALL=C shasum -a 256 2>/dev/null) || loh_out=""
+  elif command -v sha256sum >/dev/null 2>&1; then
+    loh_out=$(printf '%s' "$2" | LC_ALL=C sha256sum 2>/dev/null) || loh_out=""
+  else
+    LOH_CODE=ENOSYS
+    return 0
+  fi
+  loh_out=${loh_out%% *}
+  case "$loh_out" in ''|*[!0-9a-f]*) LOH_CODE=EIO; return 0;; esac
+  if [ "${#loh_out}" -ne 64 ]; then LOH_CODE=EIO; return 0; fi
+  LOH_HEX=${loh_out:0:32}
+  LOH_STATE=ok
+}
+
+# `mkdir -p` of <path>: LOMP_STATE=made|unknown, LOMP_CODE.
+lock_obs_mkdir_p() { # <point> <path>
+  LOMP_STATE=unknown
+  LOMP_CODE=""
+  lock_test_obs_fault "$1" "$2"
+  if [ -n "$LTF_CODE" ]; then LOMP_CODE=$LTF_CODE; return 0; fi
+  if lomp_out=$(LC_ALL=C mkdir -p -- "$2" 2>&1); then LOMP_STATE=made; return 0; fi
+  LOMP_CODE=$(lock_errno_of "$lomp_out")
+}
+
+# A tmp of a generation's record (C8): <file> created exclusively (`set -C`) with <text> and a newline.
+# LOPU_STATE=created|exists|unknown, LOPU_CODE. A tmp left half written is nobody's but the clean-up's (by age).
+lock_obs_put() { # <point> <file> <text>
+  LOPU_STATE=unknown
+  LOPU_CODE=""
+  lock_test_obs_fault "$1" "$2"
+  if [ -n "$LTF_CODE" ]; then
+    LOPU_CODE=$LTF_CODE
+    if [ "$LTF_CODE" = EEXIST ]; then LOPU_STATE=exists; fi
+    return 0
+  fi
+  if lopu_out=$(export LC_ALL=C; set -C; { printf '%s\n' "$3" > "$2"; } 2>&1); then LOPU_STATE=created; return 0; fi
+  LOPU_CODE=$(lock_errno_of "$lopu_out")
+  if [ "$LOPU_CODE" = EEXIST ]; then LOPU_STATE=exists; fi
+}
+
+# A file's text (a generation's `fields`): LOTX_STATE=read|missing|unknown, LOTX_TEXT, LOTX_CODE.
+lock_obs_text() { # <point> <file>
+  LOTX_STATE=unknown
+  LOTX_TEXT=""
+  LOTX_CODE=""
+  lock_test_obs_fault "$1" "$2"
+  if [ -n "$LTF_CODE" ]; then
+    lotx_out=$(lock_errno_text "$LTF_CODE")
+    lotx_rc=1
+  else
+    lotx_out=$(LC_ALL=C cat -- "$2" 2>&1)
+    lotx_rc=$?
+  fi
+  if [ "$lotx_rc" -eq 0 ]; then LOTX_STATE=read; LOTX_TEXT=$lotx_out; return 0; fi
+  LOTX_CODE=$(lock_errno_of "$lotx_out")
+  if [ "$LOTX_CODE" = ENOENT ] && [ ! -L "$2" ]; then LOTX_STATE=missing; fi
+}
+
+# I13: the generation's reads keep the caller's LOB_* (the <lock>'s one read) and lob_out.
+lock_gen_save_lob() {
+  LGSV_CLASS=${LOB_CLASS-}; LGSV_CODE=${LOB_CODE-}; LGSV_PID=${LOB_PID-}; LGSV_HOST=${LOB_HOST-}; LGSV_TOKEN=${LOB_TOKEN-}
+  LGSV_PGID=${LOB_PGID-}; LGSV_LSTART=${LOB_LSTART-}; LGSV_STARTED_AT=${LOB_STARTED_AT-}; LGSV_V=${LOB_V-}
+  LGSV_EMPTY=${LOB_EMPTY-}; LGSV_G=${LOB_G-}; LGSV_TOMB=${LOB_TOMB-}; LGSV_OUT=${lob_out-}
+}
+lock_gen_restore_lob() {
+  LOB_CLASS=${LGSV_CLASS-}; LOB_CODE=${LGSV_CODE-}; LOB_PID=${LGSV_PID-}; LOB_HOST=${LGSV_HOST-}; LOB_TOKEN=${LGSV_TOKEN-}
+  LOB_PGID=${LGSV_PGID-}; LOB_LSTART=${LGSV_LSTART-}; LOB_STARTED_AT=${LGSV_STARTED_AT-}; LOB_V=${LGSV_V-}
+  LOB_EMPTY=${LGSV_EMPTY-}; LOB_G=${LGSV_G-}; LOB_TOMB=${LGSV_TOMB-}; lob_out=${LGSV_OUT-}
+}
+
+# C7 (§3): the chain of <lock-path> — `<root>/<base>.gen` for a lock directly under the root (the parent's realpath
+# is the root's, the base name in ASCII lower case ends in `.lock`), else `<root>/by-path/<hash>.gen` (the hash of
+# "<realpath of the parent>/<base in lower case>"). The root is made first (gen-root-mkdir). LGC_DIR, or no chain:
+# return 1 with LGC_POINT / LGC_PATH / LGC_CODE (C7-I3: nothing is taken, ended or judged on it).
+lock_gen_choose() { # <lock-path>
+  LGC_DIR=""
+  LGC_POINT=""
+  LGC_PATH=""
+  LGC_CODE=""
+  lock_obs_mkdir_p gen-root-mkdir "$LOCK_ROOT"
+  if [ "$LOMP_STATE" != made ]; then LGC_POINT=gen-root-mkdir; LGC_PATH=$LOCK_ROOT; LGC_CODE=$LOMP_CODE; return 1; fi
+  case "$1" in
+    */*) lgch_parent=${1%/*}; [ -n "$lgch_parent" ] || lgch_parent=/;;
+    *) lgch_parent=.;;
+  esac
+  lock_obs_realpath gen-realpath "$lgch_parent"
+  if [ "$LORP_STATE" != resolved ]; then LGC_POINT=gen-realpath; LGC_PATH=$lgch_parent; LGC_CODE=${LORP_CODE:-ENOENT}; return 1; fi
+  lgch_real=$LORP_PATH
+  # ASCII's A–Z only (never the locale's case): É stays É, as the JS's asciiLower.
+  if ! lgch_base=$(printf '%s' "${1##*/}" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'); then
+    LGC_POINT=gen-realpath; LGC_PATH=$1; LGC_CODE=EIO; return 1
+  fi
+  case "$lgch_base" in
+    *.lock)
+      lock_obs_realpath gen-realpath "$LOCK_ROOT"
+      if [ "$LORP_STATE" != resolved ]; then LGC_POINT=gen-realpath; LGC_PATH=$LOCK_ROOT; LGC_CODE=${LORP_CODE:-ENOENT}; return 1; fi
+      if [ "$lgch_real" = "$LORP_PATH" ]; then LGC_DIR="$LOCK_ROOT/${lgch_base%.lock}.gen"; return 0; fi;;
+  esac
+  if [ "$lgch_real" = / ]; then lgch_text="/$lgch_base"; else lgch_text="$lgch_real/$lgch_base"; fi
+  lock_obs_hash gen-hash "$lgch_text"
+  if [ "$LOH_STATE" != ok ]; then LGC_POINT=gen-hash; LGC_PATH=$lgch_text; LGC_CODE=$LOH_CODE; return 1; fi
+  LGC_DIR="$LOCK_ROOT/by-path/$LOH_HEX.gen"
+}
+
+lock_gen_path() { # <n> → LGP
+  printf -v LGP '%s/g%012d' "$LOCK_GEN_DIR" "$1"
+}
+
+# The generations of the chain (C5: ^g[0-9]{12}$ only, read as decimal): LGL_STATE=listed|absent|unknown, LGL_NUMS,
+# LGL_MAX (0: none), LGL_CODE. <point> is gen-list or gen-postlist (C2: the listing after the take).
+lock_gen_list() { # <point>
+  LGL_NUMS=""
+  LGL_MAX=0
+  if [ "$1" = gen-postlist ]; then lock_obs_list gen-postlist "$LOCK_GEN_DIR"; else lock_obs_list gen-list "$LOCK_GEN_DIR"; fi
+  LGL_STATE=$LOL_STATE
+  LGL_CODE=$LOL_CODE
+  [ "$LOL_STATE" = listed ] || return 0
+  while IFS= read -r lgl_name; do
+    case "$lgl_name" in g[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) continue;; esac
+    lgl_n=$(( 10#${lgl_name#g} ))
+    LGL_NUMS="$LGL_NUMS $lgl_n"
+    if [ "$lgl_n" -gt "$LGL_MAX" ]; then LGL_MAX=$lgl_n; fi
+  done <<LGL_EOF
+$LOL_NAMES
+LGL_EOF
+}
+
+# §4.5 (C1): the generations below the largest of the last listing are removed (`end` is not read), and another
+# writer's tmp older than LOCK_GEN_TMP_MAX_AGE_MS (C8). A failure is named and left.
+lock_gen_collect() {
+  for lgcl_n in $LGL_NUMS; do
+    [ "$lgcl_n" -lt "$LGL_MAX" ] || continue
+    lock_gen_seam gc-judged
+    lock_gen_seam gc-rm
+    lock_gen_path "$lgcl_n"
+    rm -rf -- "$LGP" 2>/dev/null || echo "verify-run: machine-lock-gen-gc-failed $LGP (a generation below the largest is left)" >&2
+  done
+  lock_obs_list gen-tmp-list "$LOCK_GEN_DIR.tmp"
+  [ "$LOL_STATE" = listed ] || return 0
+  lgcl_now=$(lock_now_ms)
+  while IFS= read -r lgcl_name; do
+    [ -n "$lgcl_name" ] || continue
+    lgcl_st=$(lock_obs_stat gen-tmp-lstat "$LOCK_GEN_DIR.tmp/$lgcl_name") || lgcl_st=unknown:EUNKNOWN
+    case "$lgcl_st" in dir\ *|absent|unknown:*) continue;; esac
+    [ $(( lgcl_now - ${lgcl_st##* } )) -gt "$LOCK_GEN_TMP_MAX_AGE_MS" ] || continue
+    lock_gen_seam gc-tmp-rm
+    rm -f -- "$LOCK_GEN_DIR.tmp/$lgcl_name" 2>/dev/null || echo "verify-run: machine-lock-gen-gc-failed $LOCK_GEN_DIR.tmp/$lgcl_name (an old tmp is left)" >&2
+  done <<LGCL_EOF
+$LOL_NAMES
+LGCL_EOF
+}
+
+# Add <name> to generation <n> (C8): a tmp of this writer's own (`<token>.g<n>.<use><suffix>.<serial>`, one per try)
+# linked into the generation, the tmp removed. LGI_STATE=linked|exists (another record won the name)|absent (the
+# generation, or the tmp, is gone)|unknown with LGI_POINT / LGI_PATH / LGI_CODE. One row per use: every point and
+# seam is a literal (GEN_WRITES).
+lock_gen_link_into() { # <n> <use: owner|h|tomb|end> <suffix> <name> <text>
+  LGI_STATE=unknown
+  LGI_POINT=""
+  LGI_PATH=""
+  LGI_CODE=""
+  lock_gen_path "$1"
+  lgi_target="$LGP/$4"
+  lock_gen_seam gen-tmp-mkdir
+  lgi_made=$(lock_obs_mkdir gen-tmp-mkdir "$LOCK_GEN_DIR.tmp") || lgi_made=unknown:EUNKNOWN
+  case "$lgi_made" in unknown:*) LGI_POINT=gen-tmp-mkdir; LGI_PATH="$LOCK_GEN_DIR.tmp"; LGI_CODE=${lgi_made#unknown:}; return 0;; esac
+  LOCK_GEN_SERIAL=$(( LOCK_GEN_SERIAL + 1 ))
+  printf -v lgi_tmp '%s.tmp/%s.g%012d.%s%s.%s' "$LOCK_GEN_DIR" "$LOCK_GEN_TOKEN" "$1" "$2" "$3" "$LOCK_GEN_SERIAL"
+  case "$2" in
+    owner) lgi_put=gen-owner-tmp; lock_obs_put gen-owner-tmp "$lgi_tmp" "$5";;
+    h) lgi_put=handoff-gen-tmp; lock_obs_put handoff-gen-tmp "$lgi_tmp" "$5";;
+    tomb) lgi_put=tomb-tmp; lock_obs_put tomb-tmp "$lgi_tmp" "$5";;
+    *) lgi_put=end-tmp; lock_obs_put end-tmp "$lgi_tmp" "$5";;
+  esac
+  if [ "$LOPU_STATE" != created ]; then
+    LGI_POINT=$lgi_put; LGI_PATH=$lgi_tmp; LGI_CODE=${LOPU_CODE:-EIO}
+    return 0
+  fi
+  case "$2" in
+    owner)
+      lock_gen_seam gen-owner-tmp
+      lgi_ln=$(lock_obs_link gen-owner-link "$lgi_tmp" "$lgi_target") || lgi_ln=unknown:EUNKNOWN
+      lgi_point=gen-owner-link
+      lock_gen_seam gen-owner-linked;;
+    h)
+      lock_gen_seam gen-handoff-tmp
+      lgi_ln=$(lock_obs_link handoff-gen-link "$lgi_tmp" "$lgi_target") || lgi_ln=unknown:EUNKNOWN
+      lgi_point=handoff-gen-link
+      lock_gen_seam handoff-linked;;
+    tomb)
+      lock_gen_seam tomb-tmp
+      lgi_ln=$(lock_obs_link tomb-link "$lgi_tmp" "$lgi_target") || lgi_ln=unknown:EUNKNOWN
+      lgi_point=tomb-link
+      lock_gen_seam tomb-linked;;
+    *)
+      lock_gen_seam end-tmp
+      lgi_ln=$(lock_obs_link end-link "$lgi_tmp" "$lgi_target") || lgi_ln=unknown:EUNKNOWN
+      lgi_point=end-link
+      lock_gen_seam end-linked;;
+  esac
+  lgi_rm=$(lock_obs_unlink gen-tmp-unlink "$lgi_tmp") || lgi_rm=""
+  case "$lgi_ln" in
+    linked|exists|absent) LGI_STATE=$lgi_ln;;
+    *) LGI_POINT=$lgi_point; LGI_PATH=$lgi_target; LGI_CODE=${lgi_ln#unknown:};;
+  esac
+}
+
+# The `end` of generation <n> (§3): <kind> = released | dead | withdrawn, and the token that wrote it. The only writer
+# of `end` (S19). A link that failed is named (machine-lock-gen-end-failed); LGI_* are the link's answer.
+lock_gen_write_end() { # <n> <kind>
+  lock_gen_link_into "$1" end "-$2" end "$2 $LOCK_GEN_TOKEN"
+  if [ "$LGI_STATE" = unknown ]; then
+    lock_gen_path "$1"
+    echo "verify-run: machine-lock-gen-end-failed $LGP ($LGI_CODE; $2 not written)" >&2
+  fi
+  return 0
+}
+
+# Whether generation <n> is over (§6.1): its `end` is there, or it is gone (removed below the largest: L1).
+# LGE=ended|open|unknown, LGE_PATH / LGE_CODE (point beacon-gen-end).
+lock_gen_ended() { # <n>
+  lock_gen_path "$1"
+  LGE_PATH=""
+  LGE_CODE=""
+  lge_e=$(lock_obs_lstat beacon-gen-end "$LGP/end") || lge_e=unknown:EUNKNOWN
+  case "$lge_e" in
+    absent) ;;
+    unknown:*) LGE=unknown; LGE_PATH="$LGP/end"; LGE_CODE=${lge_e#unknown:}; return 0;;
+    *) LGE=ended; return 0;;
+  esac
+  lge_d=$(lock_obs_lstat beacon-gen-end "$LGP") || lge_d=unknown:EUNKNOWN
+  case "$lge_d" in
+    absent) LGE=ended;;
+    unknown:*) LGE=unknown; LGE_PATH=$LGP; LGE_CODE=${lge_d#unknown:};;
+    *) LGE=open;;
+  esac
+}
+
+# endLinkedOrOver (after lock_gen_write_end <n>): linked or exists is over; absent (the tmp cleaned by its age, or the
+# generation gone) is over only when the generation is. LGEO=over|again|unknown, LGEO_POINT / _PATH / _CODE.
+lock_gen_end_over() { # <n>
+  LGEO=over
+  case "$LGI_STATE" in
+    unknown) LGEO=unknown; LGEO_POINT=$LGI_POINT; LGEO_PATH=$LGI_PATH; LGEO_CODE=$LGI_CODE;;
+    absent)
+      lock_gen_ended "$1"
+      case "$LGE" in
+        open) LGEO=again;;
+        unknown) LGEO=unknown; LGEO_POINT=beacon-gen-end; LGEO_PATH=$LGE_PATH; LGEO_CODE=$LGE_CODE;;
+      esac;;
+  esac
+}
+
+# The records of generation <n> (§4.3 1): owner, owner.h1, owner.h2 … up to the first ENOENT (never a listing).
+# LGR_STATE=records|ownerless|unknown|corrupt, LGR_COUNT, LGR_PATH / LGR_CODE; record k in LGR_PID[k] LGR_HOST[k]
+# LGR_TOKEN[k] LGR_PGID[k] LGR_LSTART[k] LGR_STARTED[k] LGR_TOMB[k] LGR_FILE[k]. LOB_* are kept (I13).
+lock_gen_read_records() { # <n>
+  lock_gen_save_lob
+  LGR_STATE=records
+  LGR_COUNT=0
+  LGR_PATH=""
+  LGR_CODE=""
+  lock_gen_path "$1"
+  lgr_k=0
+  while :; do
+    if [ "$lgr_k" = 0 ]; then lgr_f="$LGP/owner"; else lgr_f="$LGP/owner.h$lgr_k"; fi
+    lock_obs_record holder-read "$lgr_f"
+    case "$LOB_CLASS" in
+      missing) if [ "$lgr_k" = 0 ]; then LGR_STATE=ownerless; fi; break;;
+      unknown) LGR_STATE=unknown; LGR_PATH=$lgr_f; LGR_CODE=$LOB_CODE; break;;
+      corrupt) LGR_STATE=corrupt; LGR_PATH=$lgr_f; break;;
+    esac
+    LGR_PID[$lgr_k]=$LOB_PID
+    LGR_HOST[$lgr_k]=$LOB_HOST
+    LGR_TOKEN[$lgr_k]=$LOB_TOKEN
+    LGR_PGID[$lgr_k]=$LOB_PGID
+    LGR_LSTART[$lgr_k]=$LOB_LSTART
+    LGR_STARTED[$lgr_k]=$LOB_STARTED_AT
+    LGR_TOMB[$lgr_k]=$LOB_TOMB
+    LGR_FILE[$lgr_k]=$lgr_f
+    lgr_k=$(( lgr_k + 1 ))
+  done
+  LGR_COUNT=$lgr_k
+  lock_gen_restore_lob
+}
+
+# Whether one of the read records carries one of <token>…: 0 / 1.
+lock_gen_records_hold() { # <token>…
+  lgrh_k=0
+  while [ "$lgrh_k" -lt "$LGR_COUNT" ]; do
+    for lgrh_t in "$@"; do
+      if [ -n "$lgrh_t" ] && [ "${LGR_TOKEN[$lgrh_k]}" = "$lgrh_t" ]; then return 0; fi
+    done
+    lgrh_k=$(( lgrh_k + 1 ))
+  done
+  return 1
+}
+
+# genHolderState of record <k> of the last read: LGRS=gone|alive|unknown:<point>:<errno>. Judged by the
+# (wrapped, D7: S43) lock_record_state at the generation's points holder-pid / holder-group. LOCK_GEN_SELF (D5, §4.2):
+# a record of this main shell (its pid, its host) is its own — gone, but for a group of another pgid.
+lock_gen_record_state() { # <k>
+  if [ -n "$LOCK_GEN_SELF" ] && [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "${LGR_PID[$1]}" = "$$" ] && [ "${LGR_HOST[$1]}" = "$LOCK_HOST" ]; then
+    case "${LGR_PGID[$1]}" in ''|"$$") LGRS=gone; return 0;; esac
+    LOCK_GEN_JUDGING=1
+    LGRS=$(lock_group_state "${LGR_PGID[$1]}")
+    LOCK_GEN_JUDGING=""
+    case "$LGRS" in gone|unknown:*) ;; *) LGRS=alive;; esac
+    return 0
+  fi
+  lock_gen_save_lob
+  LOB_PID=${LGR_PID[$1]}
+  LOB_HOST=${LGR_HOST[$1]}
+  LOB_PGID=${LGR_PGID[$1]}
+  LOB_LSTART=${LGR_LSTART[$1]}
+  LOB_STARTED_AT=${LGR_STARTED[$1]}
+  LOCK_GEN_JUDGING=1
+  LGRS=$(lock_record_state)
+  LOCK_GEN_JUDGING=""
+  lock_gen_restore_lob
+  case "$LGRS" in unknown:group:*) LGRS=unknown:holder-group:${LGRS#unknown:group:};; esac
+}
+
+# The last record read (the hand-off's pid, host and group) as the holder shown (held by): LGJ_HOLDER (its file) and
+# LGJ_HOLDER_DESC.
+lock_gen_note_holder() {
+  lgnh_k=$(( LGR_COUNT - 1 ))
+  LGJ_HOLDER=${LGR_FILE[$lgnh_k]}
+  LGJ_HOLDER_DESC="pid ${LGR_PID[$lgnh_k]} on ${LGR_HOST[$lgnh_k]}"
+  if [ -n "${LGR_PGID[$lgnh_k]}" ]; then LGJ_HOLDER_DESC="$LGJ_HOLDER_DESC (pgid ${LGR_PGID[$lgnh_k]})"; fi
+}
+
+# A generation's `fields` (merge-pr's phase …): LGF_STATE=ok|unknown, LGF_PATH / LGF_CODE. Unreadable, or not a
+# record of the codec (JSON: an object), is unknown — a dead holder's unconfirmed write is never read as idle.
+lock_gen_read_fields() { # <n>
+  lock_gen_path "$1"
+  LGF_STATE=ok
+  LGF_PATH="$LGP/fields"
+  LGF_CODE=""
+  lock_obs_text gen-fields-read "$LGF_PATH"
+  case "$LOTX_STATE" in
+    missing) return 0;;
+    unknown) LGF_STATE=unknown; LGF_CODE=$LOTX_CODE; return 0;;
+  esac
+  if [ -z "$LOCK_OWNER_CODEC" ]; then
+    lgrf_t=${LOTX_TEXT#"${LOTX_TEXT%%[![:space:]]*}"}
+    lgrf_t=${lgrf_t%"${lgrf_t##*[![:space:]]}"}
+    case "$lgrf_t" in '{'*'}') ;; *) LGF_STATE=unknown; LGF_CODE=EINVAL;; esac
+  fi
+}
+
+# §4.3 / §4.4 (judgeGen): judge generation <m>, the largest, which has no `end`. Its records all dead → `end` (dead)
+# after the re-read of the hand-off past the last judged (C3); no owner past LOCK_GEN_OWNERLESS_GRACE_MS (the
+# generation's mtime) → a tomb linked as `owner` (L4), then `end`. LGJ_STATE=ended|again|busy|young|unknown,
+# LGJ_POINT / _PATH / _CODE, LGJ_HOLDER / _DESC (busy, or unknown with records read).
+lock_gen_judge() { # <m>
+  LGJ_STATE=again
+  LGJ_POINT=""
+  LGJ_PATH=""
+  LGJ_CODE=""
+  LGJ_HOLDER=""
+  LGJ_HOLDER_DESC=""
+  lgj_try=0
+  while [ "$lgj_try" -lt "$LOCK_LINK_TRIES" ]; do
+    lgj_try=$(( lgj_try + 1 ))
+    lock_gen_seam holder-read
+    lock_gen_read_records "$1"
+    lock_gen_path "$1"
+    lgj_dir=$LGP
+    case "$LGR_STATE" in
+      unknown) LGJ_STATE=unknown; LGJ_POINT=holder-read; LGJ_PATH=$LGR_PATH; LGJ_CODE=$LGR_CODE; return 0;;
+      corrupt)
+        lock_warn_once "machine-lock-gen-owner-corrupt $LGR_PATH unparsable (nobody ends the generation: look at it)"
+        LGJ_STATE=busy
+        return 0;;
+      ownerless)
+        lgj_m=$(lock_obs_mtime ownerless-gen-mtime "$lgj_dir") || lgj_m=unknown:EUNKNOWN
+        case "$lgj_m" in
+          absent) LGJ_STATE=again; return 0;;
+          unknown:*) LGJ_STATE=unknown; LGJ_POINT=ownerless-gen-mtime; LGJ_PATH=$lgj_dir; LGJ_CODE=${lgj_m#unknown:}; return 0;;
+        esac
+        lgj_age=$(( $(lock_now_ms) - lgj_m ))
+        if [ "$lgj_age" -le "$LOCK_GEN_OWNERLESS_GRACE_MS" ]; then LGJ_STATE=young; return 0; fi
+        lock_gen_seam ownerless-judged
+        lock_gen_link_into "$1" tomb "" owner "$(lock_format_owner "$$" "$LOCK_GEN_TOKEN" "$(lock_now_ms)" "" "$1" 1)"
+        case "$LGI_STATE" in
+          exists) continue;;
+          absent) LGJ_STATE=again; return 0;;
+          unknown) LGJ_STATE=unknown; LGJ_POINT=$LGI_POINT; LGJ_PATH=$LGI_PATH; LGJ_CODE=$LGI_CODE; return 0;;
+        esac
+        echo "verify-run: machine-lock-gen-tomb $lgj_dir (no owner for $lgj_age ms)" >&2
+        lock_gen_seam tomb-end
+        lock_gen_write_end "$1" dead
+        lock_gen_end_over "$1"
+        case "$LGEO" in
+          unknown) LGJ_STATE=unknown; LGJ_POINT=$LGEO_POINT; LGJ_PATH=$LGEO_PATH; LGJ_CODE=$LGEO_CODE; return 0;;
+          again) continue;;
+        esac
+        LGJ_STATE=ended
+        return 0;;
+    esac
+    lgj_k=0
+    while [ "$lgj_k" -lt "$LGR_COUNT" ]; do
+      if [ "${LGR_TOMB[$lgj_k]}" != 1 ]; then
+        lock_gen_record_state "$lgj_k"
+        case "$LGRS" in
+          alive) lock_gen_note_holder; LGJ_STATE=busy; return 0;;
+          unknown:*)
+            lock_gen_note_holder
+            lgj_u=${LGRS#unknown:}
+            LGJ_STATE=unknown; LGJ_POINT=${lgj_u%%:*}; LGJ_PATH=$lgj_dir; LGJ_CODE=${lgj_u#*:}
+            return 0;;
+        esac
+      fi
+      lgj_k=$(( lgj_k + 1 ))
+    done
+    # The fields of the holding judged dead, read before anything is done: unreadable — judged again next poll.
+    lock_gen_read_fields "$1"
+    if [ "$LGF_STATE" = unknown ]; then LGJ_STATE=unknown; LGJ_POINT=gen-fields-read; LGJ_PATH=$LGF_PATH; LGJ_CODE=$LGF_CODE; return 0; fi
+    lock_gen_seam holder-judged
+    lock_gen_seam holder-relist
+    lgj_next="$lgj_dir/owner.h$LGR_COUNT"
+    lgj_r=$(lock_obs_lstat holder-relist "$lgj_next") || lgj_r=unknown:EUNKNOWN
+    case "$lgj_r" in
+      absent) ;;
+      unknown:*) LGJ_STATE=unknown; LGJ_POINT=holder-relist; LGJ_PATH=$lgj_next; LGJ_CODE=${lgj_r#unknown:}; return 0;;
+      *) continue;;
+    esac
+    lgj_last=${LGR_PID[$(( LGR_COUNT - 1 ))]}
+    lock_gen_write_end "$1" dead
+    lgj_linked=$LGI_STATE
+    lock_gen_end_over "$1"
+    case "$LGEO" in
+      unknown) LGJ_STATE=unknown; LGJ_POINT=$LGEO_POINT; LGJ_PATH=$LGEO_PATH; LGJ_CODE=$LGEO_CODE; return 0;;
+      again) continue;;
+    esac
+    if [ "$lgj_linked" = linked ]; then echo "verify-run: machine-lock-gen-recovered $lgj_dir pid=$lgj_last" >&2; fi
+    LGJ_STATE=ended
+    return 0
+  done
+  LGJ_STATE=again
+}
+
+# §4.1 (takeGeneration): take a generation for this acquisition (LOCK_TOKEN, LOCK_GEN_AT). One poll: list, judge the
+# largest, `mkdir g<M+1>`, link the owner from a tmp, list again — a larger generation makes this one withdraw (`end`
+# withdrawn, L3) and start over; then the own `end` absent and the own owner read back. LGT_STATE=held (LGT_N) |
+# busy (LGT_HOLDER / _DESC, LGT_YOUNG) | unknown (LGT_POINT / _PATH / _CODE) | contention. LOCK_GEN_OWN is the
+# generation made and not answered for (I6: the EXIT trap ends it).
+lock_gen_take() {
+  LGT_STATE=contention
+  LGT_N=""
+  LGT_HOLDER=""
+  LGT_HOLDER_DESC=""
+  LGT_YOUNG=""
+  LGT_POINT=""
+  LGT_PATH=""
+  LGT_CODE=""
+  lgt_try=0
+  while [ "$lgt_try" -lt "$LOCK_LINK_TRIES" ]; do
+    lgt_try=$(( lgt_try + 1 ))
+    lock_gen_seam gen-list
+    lock_gen_list gen-list
+    case "$LGL_STATE" in
+      unknown) LGT_STATE=unknown; LGT_POINT=gen-list; LGT_PATH=$LOCK_GEN_DIR; LGT_CODE=$LGL_CODE; return 0;;
+      absent)
+        lock_gen_seam gen-parent-mkdir
+        lgt_m=$(lock_obs_mkdir gen-parent-mkdir "${LOCK_GEN_DIR%/*}") || lgt_m=unknown:EUNKNOWN
+        case "$lgt_m" in unknown:*) LGT_STATE=unknown; LGT_POINT=gen-parent-mkdir; LGT_PATH=${LOCK_GEN_DIR%/*}; LGT_CODE=${lgt_m#unknown:}; return 0;; esac
+        lock_gen_seam gen-dir-mkdir
+        lgt_m=$(lock_obs_mkdir gen-dir-mkdir "$LOCK_GEN_DIR") || lgt_m=unknown:EUNKNOWN
+        case "$lgt_m" in unknown:*) LGT_STATE=unknown; LGT_POINT=gen-dir-mkdir; LGT_PATH=$LOCK_GEN_DIR; LGT_CODE=${lgt_m#unknown:}; return 0;; esac
+        continue;;
+    esac
+    lock_gen_collect
+    lgt_max=$LGL_MAX
+    if [ "$lgt_max" -gt 0 ]; then
+      lock_gen_seam gen-end-read
+      lock_gen_path "$lgt_max"
+      lgt_e=$(lock_obs_lstat gen-end-read "$LGP/end") || lgt_e=unknown:EUNKNOWN
+      case "$lgt_e" in unknown:*) LGT_STATE=unknown; LGT_POINT=gen-end-read; LGT_PATH="$LGP/end"; LGT_CODE=${lgt_e#unknown:}; return 0;; esac
+      if [ "$lgt_e" = absent ]; then
+        lock_gen_judge "$lgt_max"
+        case "$LGJ_STATE" in
+          unknown) LGT_STATE=unknown; LGT_POINT=$LGJ_POINT; LGT_PATH=$LGJ_PATH; LGT_CODE=$LGJ_CODE; LGT_HOLDER=$LGJ_HOLDER; LGT_HOLDER_DESC=$LGJ_HOLDER_DESC; return 0;;
+          busy) LGT_STATE=busy; LGT_HOLDER=$LGJ_HOLDER; LGT_HOLDER_DESC=$LGJ_HOLDER_DESC; return 0;;
+          young) lock_gen_path "$lgt_max"; LGT_STATE=busy; LGT_YOUNG=$LGP; return 0;;
+          again) continue;;
+        esac
+      fi
+    fi
+    lgt_n=$(( lgt_max + 1 ))
+    lock_gen_seam gen-mkdir
+    lock_gen_path "$lgt_n"
+    lgt_m=$(lock_obs_mkdir gen-mkdir "$LGP") || lgt_m=unknown:EUNKNOWN
+    case "$lgt_m" in
+      exists) continue;;
+      unknown:*) LGT_STATE=unknown; LGT_POINT=gen-mkdir; LGT_PATH=$LGP; LGT_CODE=${lgt_m#unknown:}; return 0;;
+    esac
+    LOCK_GEN_OWN=$lgt_n
+    lgt_text=$(lock_format_owner "$$" "$LOCK_TOKEN" "$LOCK_GEN_AT" "" "$lgt_n")
+    lock_gen_link_into "$lgt_n" owner "" owner "$lgt_text"
+    case "$LGI_STATE" in
+      linked) ;;
+      unknown)
+        # §4.4 (decided in PR-2): this writer made g<n> and is alive — its own tomb as `owner` (L4: an owner of its own
+        # linked after all meets EEXIST), then `end` withdrawn; never an owner-less generation for a grace.
+        lgt_point=$LGI_POINT; lgt_path=$LGI_PATH; lgt_code=$LGI_CODE
+        lock_gen_seam gen-owner-failed
+        lock_gen_link_into "$lgt_n" tomb "" owner "$(lock_format_owner "$$" "$LOCK_TOKEN" "$(lock_now_ms)" "" "$lgt_n" 1)"
+        case "$LGI_STATE" in linked|exists) lock_gen_write_end "$lgt_n" withdrawn;; esac
+        LOCK_GEN_OWN=""
+        LGT_STATE=unknown; LGT_POINT=$lgt_point; LGT_PATH=$lgt_path; LGT_CODE=$lgt_code
+        return 0;;
+      *) LOCK_GEN_OWN=""; continue;;
+    esac
+    lock_gen_seam gen-postlist
+    lock_gen_list gen-postlist
+    if [ "$LGL_STATE" != listed ]; then
+      # C6: not shown to be the largest — not taken; the own generation is ended so nobody waits on it.
+      lock_gen_write_end "$lgt_n" withdrawn
+      LOCK_GEN_OWN=""
+      LGT_STATE=unknown; LGT_POINT=gen-postlist; LGT_PATH=$LOCK_GEN_DIR; LGT_CODE=${LGL_CODE:-ENOENT}
+      return 0
+    fi
+    if [ "$LGL_MAX" -gt "$lgt_n" ]; then
+      lock_gen_seam gen-withdraw-end
+      lock_gen_write_end "$lgt_n" withdrawn
+      LOCK_GEN_OWN=""
+      continue
+    fi
+    lock_gen_path "$lgt_n"
+    lgt_e=$(lock_obs_lstat gen-verify-end "$LGP/end") || lgt_e=unknown:EUNKNOWN
+    # The own owner read back as the text this writer linked (never rewritten, L4): no field is extracted, so the
+    # check cannot fail on an extraction that the holder's judgement would read as unknown.
+    lock_obs_text gen-verify-owner "$LGP/owner"
+    if [ "$lgt_e" = absent ] && [ "$LOTX_STATE" = read ] && [ "$LOTX_TEXT" = "$lgt_text" ]; then
+      LGT_STATE=held
+      LGT_N=$lgt_n
+      return 0
+    fi
+    # §4.1 6: not shown to be this one's own live generation — ended (withdrawn) before going on.
+    lock_gen_write_end "$lgt_n" withdrawn
+    LOCK_GEN_OWN=""
+    lock_gen_path "$lgt_n"
+    LGT_STATE=unknown
+    LGT_PATH=$LGP
+    case "$lgt_e" in
+      unknown:*) LGT_POINT=gen-verify-end; LGT_CODE=${lgt_e#unknown:};;
+      *) LGT_POINT=gen-verify-owner; if [ "$LOTX_STATE" = unknown ]; then LGT_CODE=${LOTX_CODE:-EUNKNOWN}; else LGT_CODE=ESTALE; fi;;
+    esac
+    return 0
+  done
+}
+
+# One poll's take of the acquisition (§6.1 (a)): the chain chosen once per acquisition, the generation taken as the
+# head and kept across the polls that wait for the <lock>. Its unknowns are named in their poll (once per
+# acquisition: lock_reread_unknown's acquire mark).
+lock_gen_acquire_step() {
+  if [ -z "$LOCK_GEN_DIR" ]; then
+    if ! lock_gen_choose "$LOCK_PATH"; then
+      lock_reread_unknown "$LGC_POINT" "$LGC_PATH" "$LGC_CODE" acquire
+      return 0
+    fi
+    LOCK_GEN_DIR=$LGC_DIR
+  fi
+  LOCK_GEN_TOKEN=$LOCK_TOKEN
+  LOCK_GEN_AT=$(lock_now_ms)
+  lock_gen_take
+  case "$LGT_STATE" in
+    held) LOCK_GEN_N=$LGT_N; LOCK_GEN_OWN="";;
+    unknown)
+      LOCK_GEN_HOLDER=$LGT_HOLDER; LOCK_GEN_HOLDER_DESC=$LGT_HOLDER_DESC
+      lock_reread_unknown "$LGT_POINT" "$LGT_PATH" "$LGT_CODE" acquire;;
+    busy)
+      LOCK_GEN_HOLDER=$LGT_HOLDER; LOCK_GEN_HOLDER_DESC=$LGT_HOLDER_DESC
+      if [ -n "$LGT_YOUNG" ]; then LOCK_GEN_PENDING="an owner-less generation $LGT_YOUNG"; fi;;
+  esac
+  return 0
+}
+
+# §4.1 / I6: the generation this acquisition took (or made and has not answered for) is ended with <kind> — the
+# <lock>'s wait ran out: released; any other way out: withdrawn. Nothing when there is none.
+lock_gen_give_up() { # <kind>
+  lggu_n=${LOCK_GEN_N:-$LOCK_GEN_OWN}
+  LOCK_GEN_N=""
+  LOCK_GEN_OWN=""
+  [ -n "$lggu_n" ] || return 0
+  lock_gen_write_end "$lggu_n" "$1"
+}
+
+# The held lock's generation is this shell's no more (its `end` is there, or it is a head's to end).
+lock_gen_forget_held() {
+  LOCK_HELD_GEN=""
+  LOCK_HELD_GEN_DIR=""
+  LOCK_HELD_GEN_PATH=""
+  LOCK_HELD_GEN_TOKEN=""
+  LOCK_GEN_BEACON_DONE=""
+  LOCK_GEN_HANDED=""
+  LOCK_GEN_HANDOFFS=0
+}
+
+# Whether <lock-path> is the held lock with a generation: 0 / 1 (LOCK_GEN_DIR / LOCK_GEN_TOKEN set to it).
+lock_gen_is_held() { # <lock-path>
+  [ -n "$LOCK_HELD_GEN" ] && [ "$1" = "$LOCK_HELD_GEN_PATH" ] || return 1
+  LOCK_GEN_DIR=$LOCK_HELD_GEN_DIR
+  LOCK_GEN_TOKEN=$LOCK_HELD_GEN_TOKEN
+  return 0
+}
+
+# The held generation's `end` (released), after its <lock> went (§6.1's order): 0 once it is there (the holding
+# forgotten); 1 when it could not be written now (named: release-deferred) — LOCK_GEN_BEACON_DONE stays, and the next
+# release tries the `end` alone. ENOENT (the tmp cleaned by its age, or the generation gone) is over only when the
+# generation is; else a new tmp, LOCK_LINK_TRIES times (then EAGAIN).
+lock_gen_finish_end() {
+  LOCK_GEN_DIR=$LOCK_HELD_GEN_DIR
+  LOCK_GEN_TOKEN=$LOCK_HELD_GEN_TOKEN
+  lock_gen_seam release-end
+  lgfe_try=0
+  while :; do
+    lgfe_try=$(( lgfe_try + 1 ))
+    lock_gen_write_end "$LOCK_HELD_GEN" released
+    case "$LGI_STATE" in
+      unknown)
+        echo "verify-run: machine-lock-release-deferred $LOCK_HELD_GEN_PATH point=$LGI_POINT errno=$LGI_CODE" >&2
+        return 1;;
+      absent)
+        lock_gen_ended "$LOCK_HELD_GEN"
+        case "$LGE" in
+          unknown)
+            echo "verify-run: machine-lock-release-deferred $LOCK_HELD_GEN_PATH point=beacon-gen-end errno=$LGE_CODE" >&2
+            return 1;;
+          open)
+            if [ "$lgfe_try" -lt "$LOCK_LINK_TRIES" ]; then continue; fi
+            echo "verify-run: machine-lock-release-deferred $LOCK_HELD_GEN_PATH point=end-link errno=EAGAIN" >&2
+            return 1;;
+        esac;;
+    esac
+    lock_gen_forget_held
+    return 0
+  done
+}
+
+# D12 over record <k> of the last read (judgeRecord, §4.2): a group other than this main shell's own that may have a
+# member → 1 (deferred); a pid other than this main shell's → 2 (needs-head), 1 when it cannot be observed; else 0.
+# Named as lock_release_held names them.
+lock_gen_d12() { # <lock-path> <k>
+  lgd_pid=${LGR_PID[$2]}
+  lgd_pgid=${LGR_PGID[$2]}
+  lgd_self=0
+  if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$lgd_pid" = "$$" ]; then lgd_self=1; fi
+  if [ -n "$lgd_pgid" ] && { [ "$lgd_self" = 0 ] || [ "$lgd_pgid" != "$$" ]; }; then
+    if ! lock_group_is_empty "$lgd_pgid"; then
+      echo "verify-run: machine-lock-release-deferred $1 pgid=$lgd_pgid" >&2
+      return 1
+    fi
+  fi
+  [ "$lgd_self" = 0 ] || return 0
+  lgd_p=$(lock_obs_kill0 pid "$lgd_pid")
+  case "$lgd_p" in
+    alive|gone)
+      echo "verify-run: machine-lock-release-needs-head $1 (recorded pid $lgd_pid is not this shell; release as the head)" >&2
+      return 2;;
+  esac
+  echo "verify-run: machine-lock-release-deferred $1 (recorded pid $lgd_pid is ${lgd_p})" >&2
+  return 1
+}
+
+# D12 once over every record of the held generation the <lock> does not show (§4.2: every hand-off — an earlier one's
+# group lives on; a hand-off whose copy to the <lock> failed). <skip-token>: the <lock>'s record when it is this
+# holder's. 0 when all pass; 1 deferred; 2 needs-head (named). LOB_* are kept.
+lock_gen_judge_held() { # <lock-path> <skip-token>
+  lock_gen_is_held "$1" || return 0
+  lock_gen_read_records "$LOCK_HELD_GEN"
+  case "$LGR_STATE" in
+    unknown) echo "verify-run: machine-lock-release-deferred $1 point=holder-read errno=$LGR_CODE" >&2; return 1;;
+    records) ;;
+    *) return 0;;
+  esac
+  lgjh_k=0
+  while [ "$lgjh_k" -lt "$LGR_COUNT" ]; do
+    if [ -z "$2" ] || [ "${LGR_TOKEN[$lgjh_k]}" != "$2" ]; then
+      lock_gen_d12 "$1" "$lgjh_k"
+      lgjh_rc=$?
+      if [ "$lgjh_rc" != 0 ]; then return "$lgjh_rc"; fi
+    fi
+    lgjh_k=$(( lgjh_k + 1 ))
+  done
+  return 0
+}
+
+# §4.2 (genHoldingState): whether the holding of one of <token>… — the largest generation without `end` that holds a
+# record of them — still has a record alive. LGHS=live (LGHS_PID) | unknown (LGHS_POINT / _PATH / _CODE) | dead
+# (LGHS_N) | none. Reads only; the records judged as the recovery judges them (LOCK_GEN_SELF in D5).
+lock_gen_holding_state() { # <token>…
+  LGHS=none
+  LGHS_N=""
+  LGHS_PID=""
+  lock_gen_list gen-list
+  if [ "$LGL_STATE" = unknown ]; then LGHS=unknown; LGHS_POINT=gen-list; LGHS_PATH=$LOCK_GEN_DIR; LGHS_CODE=$LGL_CODE; return 0; fi
+  [ "$LGL_MAX" -gt 0 ] || return 0
+  lghs_m=$LGL_MAX
+  lock_gen_path "$lghs_m"
+  lghs_e=$(lock_obs_lstat gen-end-read "$LGP/end") || lghs_e=unknown:EUNKNOWN
+  case "$lghs_e" in
+    absent) ;;
+    unknown:*) LGHS=unknown; LGHS_POINT=gen-end-read; LGHS_PATH=$LGP; LGHS_CODE=${lghs_e#unknown:}; return 0;;
+    *) return 0;;
+  esac
+  lock_gen_read_records "$lghs_m"
+  if [ "$LGR_STATE" = unknown ]; then LGHS=unknown; LGHS_POINT=holder-read; LGHS_PATH=$LGR_PATH; LGHS_CODE=$LGR_CODE; return 0; fi
+  [ "$LGR_STATE" = records ] && lock_gen_records_hold "$@" || return 0
+  lghs_k=0
+  while [ "$lghs_k" -lt "$LGR_COUNT" ]; do
+    if [ "${LGR_TOMB[$lghs_k]}" != 1 ]; then
+      lock_gen_record_state "$lghs_k"
+      case "$LGRS" in
+        alive) LGHS=live; LGHS_PID=${LGR_PID[$lghs_k]}; return 0;;
+        unknown:*)
+          lghs_u=${LGRS#unknown:}
+          lock_gen_path "$lghs_m"
+          LGHS=unknown; LGHS_POINT=${lghs_u%%:*}; LGHS_PATH=$LGP; LGHS_CODE=${lghs_u#*:}
+          return 0;;
+      esac
+    fi
+    lghs_k=$(( lghs_k + 1 ))
+  done
+  LGHS=dead
+  LGHS_N=$lghs_m
+}
+
+# §4.2 / §4.3 (endDeadGen): end the largest generation when it is the holding of one of <token>… (any, with none) and
+# its records are all dead (lock_gen_judge). LGED=none | the judgement (ended / busy / young / again) | unknown
+# (LGED_POINT / _PATH / _CODE).
+lock_gen_end_dead() { # [<token>…]
+  LGED=none
+  LGED_POINT=""
+  LGED_PATH=""
+  LGED_CODE=""
+  lock_gen_list gen-list
+  if [ "$LGL_STATE" = unknown ]; then LGED=unknown; LGED_POINT=gen-list; LGED_PATH=$LOCK_GEN_DIR; LGED_CODE=$LGL_CODE; return 0; fi
+  [ "$LGL_MAX" -gt 0 ] || return 0
+  lged_m=$LGL_MAX
+  lock_gen_path "$lged_m"
+  lged_e=$(lock_obs_lstat gen-end-read "$LGP/end") || lged_e=unknown:EUNKNOWN
+  case "$lged_e" in
+    absent) ;;
+    unknown:*) LGED=unknown; LGED_POINT=gen-end-read; LGED_PATH=$LGP; LGED_CODE=${lged_e#unknown:}; return 0;;
+    *) return 0;;
+  esac
+  if [ $# -gt 0 ]; then
+    lock_gen_read_records "$lged_m"
+    case "$LGR_STATE" in
+      unknown) LGED=unknown; LGED_POINT=holder-read; LGED_PATH=$LGR_PATH; LGED_CODE=$LGR_CODE; return 0;;
+      corrupt) LGED=unknown; LGED_POINT=holder-read; LGED_PATH=$LGR_PATH; LGED_CODE=EINVAL; return 0;;
+      records) lock_gen_records_hold "$@" || return 0;;
+      *) return 0;;
+    esac
+  fi
+  lock_gen_judge "$lged_m"
+  if [ "$LGJ_STATE" = unknown ]; then LGED=unknown; LGED_POINT=$LGJ_POINT; LGED_PATH=$LGJ_PATH; LGED_CODE=$LGJ_CODE; return 0; fi
+  LGED=$LGJ_STATE
+}
+
 # I1-c (#4288 PR1a-f): the first key of LOCK_OWNER_EXTRA the section writes itself (pid host token
-# started_at pgid v), or a second lstart= line — printed; return 1 when there is none. lstart= once is
+# started_at pgid v; #4559 PR-3b: g tomb done acquiredAt, RESERVED_OWNER_FIELDS), or a second lstart= line — printed; return 1 when there is none. lstart= once is
 # the caller's (supervisor.lock gives D7 its start; the section never writes it).
 lock_owner_extra_reserved() {
   [ -n "$LOCK_OWNER_EXTRA" ] || return 1
   lor_lstart=0
   while IFS= read -r lor_line; do
     case "$lor_line" in
-      pid=*|host=*|token=*|started_at=*|pgid=*|v=*) echo "${lor_line%%=*}"; return 0;;
+      pid=*|host=*|token=*|started_at=*|pgid=*|v=*|g=*|tomb=*|done=*|acquiredAt=*) echo "${lor_line%%=*}"; return 0;;
       lstart=*)
         lor_lstart=$(( lor_lstart + 1 ))
         if [ "$lor_lstart" -gt 1 ]; then echo lstart; return 0; fi;;
@@ -2042,9 +2941,16 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
   la_broken=""
   LOCK_REREAD_NAMED=""
   la_emptied=0
+  # #4559 PR-3b: the chain is chosen for this lock, the generation taken anew (§6.1 (a): kept across the polls).
+  LOCK_GEN_DIR=""
+  LOCK_GEN_N=""
+  LOCK_GEN_OWN=""
   while :; do
     LOCK_UNKNOWN=""
     LOCK_GONE_PENDING=""
+    LOCK_GEN_HOLDER=""
+    LOCK_GEN_HOLDER_DESC=""
+    LOCK_GEN_PENDING=""
     la_seen_pid=""
     la_seen_host=""
     if [ -n "$LOCK_TICKET" ]; then
@@ -2060,6 +2966,7 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
       if ! lock_take_ticket "$la_queue" "$la_tmp"; then
         rm -f "$la_tmp" 2>/dev/null
         echo "verify-run: cannot publish a ticket in $la_queue (ln failed), so the lock $LOCK_PATH was not tried" >&2
+        lock_gen_give_up withdrawn
         LOCK_WAITED=$(( $(date +%s) - la_start ))
         return 1
       fi
@@ -2090,12 +2997,18 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
       else
         lock_note_unknown list-queue "$la_queue" "$LOL_CODE"
       fi
+      # #4559 PR-3b (§4.1, §6.1): the head takes the generation first, then the <lock> as its beacon.
+      la_queue_unknown=$LOCK_UNKNOWN
+      if [ -z "$la_blocker" ] && [ -z "$la_queue_unknown" ] && [ -z "$LOCK_GEN_N" ]; then lock_gen_acquire_step; fi
+      # Without the generation this poll makes no <lock> (another holding lives, or the step named its unknown).
+      if [ -n "$LOCK_GEN_N" ]; then
       if [ -z "$la_blocker" ] && [ -z "$LOCK_UNKNOWN" ] && lock_settle_gone "$LOCK_PATH"; then
         # An owner-less, empty <lock> older than the caller's grace is the head's to take out first (D3).
         if lock_expire_ownerless "$LOCK_PATH"; then la_made=$(lock_obs_mkdir mkdir-lock "$LOCK_PATH"); else la_made=not-tried; fi
         case "$la_made" in
           created)
-            LOCK_ACQUIRED_AT=$(lock_now_ms)
+            # The <lock>'s record is the generation's owner with `g` (§6.1): its acquiredAt too.
+            LOCK_ACQUIRED_AT=$LOCK_GEN_AT
             lock_test_pause owner-lock-made
             # The owner is published whole (#4288 PR1a D3, PR1a-f I1, lock_obs_create): written into
             # <lock>/.owner-<token> and linked to <lock>/owner — a name that is there is never written
@@ -2106,10 +3019,16 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
             # not shown to be ours was linked back (PM review P3-2; F11, F14). Test seams:
             # CM_VERIFY_TEST_HANDOFF=fault:owner (the write fails), fault:owner-write, fault:owner-unlink,
             # fault:lock-rmdir, the pauses of §2.6; CM_VERIFY_TEST_OBS_FAULT owner-create … owner-undo-link.
-            if ! lock_test_fault owner && printf '%s\n' "$(lock_format_owner "$$" "$LOCK_TOKEN" "$LOCK_ACQUIRED_AT")" |
+            if ! lock_test_fault owner && printf '%s\n' "$(lock_format_owner "$$" "$LOCK_TOKEN" "$LOCK_ACQUIRED_AT" "" "$LOCK_GEN_N")" |
               lock_obs_create owner-create "$LOCK_PATH/owner" "$LOCK_TOKEN"; then
               LOCK_HELD_PATH=$LOCK_PATH
               LOCK_HELD_TOKEN=$LOCK_TOKEN
+              lock_gen_forget_held
+              LOCK_HELD_GEN=$LOCK_GEN_N
+              LOCK_HELD_GEN_DIR=$LOCK_GEN_DIR
+              LOCK_HELD_GEN_PATH=$LOCK_PATH
+              LOCK_HELD_GEN_TOKEN=$LOCK_TOKEN
+              LOCK_GEN_N=""
               lock_retire_own_ticket
               lock_collect_garbage "$la_queue"
               LOCK_WAITED=$(( $(date +%s) - la_start ))
@@ -2177,9 +3096,26 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
             # A stale record is broken at most once per token, so a directory nobody can
             # remove degrades into ordinary waiting instead of a spin loop.
             if [ "$LOB_CLASS" = record ] && [ "$la_token" != "$la_broken" ]; then
-              la_state=$(lock_record_state)
+              # #4559 PR-3b (§6.1 (b)): a <lock> of an earlier generation is taken out only when that generation is
+              # over (necessary, not sufficient) and today's rule judges the record dead; one of this generation or
+              # a later one is never (alive). M1: an older version's holder (no g) alive or unknown is named and
+              # waited for; dead, it is recovered by today's steps.
+              la_was=$LOB_G
+              la_over=ended
+              if [ -n "$la_was" ]; then
+                if [ "$la_was" -lt "$LOCK_GEN_N" ]; then
+                  lock_gen_ended "$la_was"
+                  la_over=$LGE
+                  if [ "$LGE" = unknown ]; then lock_reread_unknown beacon-gen-end "$LGE_PATH" "$LGE_CODE" acquire; fi
+                else
+                  la_over=open
+                fi
+              fi
+              if [ "$la_over" = ended ]; then la_state=$(lock_record_state); else la_state=alive; fi
+              if [ -z "$la_was" ] && [ "$la_state" != gone ]; then lock_warn_once "machine-lock-legacy-writer $LOCK_PATH pid=$la_pid"; fi
               case "$la_state" in
                 gone)
+                  if [ -n "$la_was" ]; then lock_gen_seam beacon-prev-judged; fi
                   # #4559: the judgement is read again right before the move (lock_recover_judged): a
                   # recoverer that stopped here finds the next holder's live record and leaves it. This
                   # narrows the window; a stop after the re-read and before the mv is not closed here
@@ -2200,6 +3136,7 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
           *) lock_note_unknown mkdir-lock "$LOCK_PATH" "${la_made#unknown:}";;
         esac
       fi
+      fi
     else
       # No ticket this poll: say so when it was the queue's listing that failed.
       lock_obs_list list-queue "$la_queue"
@@ -2214,6 +3151,9 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
     elif [ -n "$la_seen_pid" ]; then
       # A record in another format (scripts/lib/machine-lock.sh's key=value), from this poll's one read.
       LOCK_HELD_BY="pid $la_seen_pid on $la_seen_host"
+    elif [ -n "$LOCK_GEN_HOLDER_DESC" ]; then
+      # #4559 PR-3b: the generation's holder (its last record: the hand-off's pid and group) when no <lock> shows one.
+      LOCK_HELD_BY=$LOCK_GEN_HOLDER_DESC
     elif [ -n "$la_blocker" ]; then
       if [ -n "$(lock_json_field "$la_blocker" token)" ]; then
         LOCK_HELD_BY="queue ticket $la_blocker (pid $(lock_json_field "$la_blocker" pid) on $(lock_json_field "$la_blocker" host))"
@@ -2222,10 +3162,14 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
       fi
     elif [ -n "$LOCK_GONE_PENDING" ]; then
       LOCK_HELD_BY="restore pending: $LOCK_GONE_PENDING"
+    elif [ -n "$LOCK_GEN_PENDING" ]; then
+      LOCK_HELD_BY="restore pending: $LOCK_GEN_PENDING"
     elif [ -n "$LOCK_UNKNOWN" ]; then
       LOCK_HELD_BY="unknown $LOCK_UNKNOWN"
     fi
     if [ "$(lock_now_ms)" -ge "$la_deadline" ]; then
+      # §6.1: the <lock>'s wait ran out — the own generation is ended (released) before busy is answered.
+      lock_gen_give_up released
       lock_retire_own_ticket
       # A re-read's unknown named in a poll of this acquisition (#4559, lock_reread_unknown) is not named
       # a second time.
@@ -2255,13 +3199,24 @@ lock_forget_held() { # <lock-path> <token>
 # read is not known to be ours, and an owner whose process group still has a
 # member (EPERM included — only ESRCH says it is empty) is not released: the
 # gate in it may still be writing (#4288 §2.5). Returns 1 when the lock is kept.
+# #4559 PR-3b (§4.2, §6.1): the held generation's every record the <lock> does not show is judged once (D12,
+# lock_gen_judge_held: a hand-off's group that may live keeps the holding), then the <lock> goes, then the
+# generation's `end` (released). An `end` that could not be written is tried again, alone, by the next call.
 lock_release() { # <lock-path> <token>
+  if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$1"; then
+    lock_gen_finish_end
+    return
+  fi
   lock_obs_owner release-owner "$1"
   case "$LOB_CLASS" in
     unknown)
       echo "verify-run: machine-lock-release-deferred $1 point=release-owner errno=$LOB_CODE" >&2
       return 1;;
     missing|corrupt)
+      if lock_gen_is_held "$1"; then
+        lock_gen_judge_held "$1" "" || return 1
+        LOCK_GEN_BEACON_DONE=1
+      fi
       # The lock was moved aside (or never had an owner): this run's own records are cleaned. The
       # <lock> is NOT removed (#4288 PR1a-f §3.1, as lock_release_held): an owner-less <lock> is not
       # shown to be ours (an older head's move-aside, a put-back half way, another taker's K1); the
@@ -2270,19 +3225,31 @@ lock_release() { # <lock-path> <token>
       # empty one past its grace is the head's, through lock_reclaim_empty_owner).
       lock_release_own_gone "$1" "$2"
       lock_forget_held "$1" "$2"
+      if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$1"; then lock_gen_finish_end || return 1; fi
       return 0;;
   esac
   if [ -n "$LOB_TOKEN" ] && [ "$LOB_TOKEN" != "$2" ]; then
+    if lock_gen_is_held "$1"; then
+      lock_gen_judge_held "$1" "" || return 1
+      LOCK_GEN_BEACON_DONE=1
+    fi
     lock_release_own_gone "$1" "$2"
     lock_forget_held "$1" "$2"
+    if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$1"; then lock_gen_finish_end || return 1; fi
     return 0
   fi
   if ! lock_group_is_empty "$LOB_PGID"; then
     echo "verify-run: machine-lock-release-deferred $1 pgid=$LOB_PGID" >&2
     return 1
   fi
+  lock_gen_judge_held "$1" "$LOB_TOKEN" || return 1
+  lock_gen_seam beacon-release
   rm -rf "$1" 2>/dev/null || true
   lock_forget_held "$1" "$2"
+  if lock_gen_is_held "$1"; then
+    LOCK_GEN_BEACON_DONE=1
+    lock_gen_finish_end || return 1
+  fi
   return 0
 }
 
@@ -2363,6 +3330,8 @@ LPU_EOF
 # publishing). `kill -9` leaves both for the next waiter to recover, which it does
 # only once the recorded pid and group are gone.
 lock_cleanup_on_exit() {
+  # #4559 PR-3b (I6): a generation this run took and did not answer for is ended (withdrawn) — the main shell only.
+  if [ "${BASH_SUBSHELL:-0}" = 0 ]; then lock_gen_give_up withdrawn; fi
   lock_retire_own_ticket
   if [ -n "$LOCK_GATE_GROUP" ]; then
     if lock_stop_gate "$LOCK_GATE_GROUP" "$LOCK_GATE_LEADER"; then
@@ -2387,6 +3356,9 @@ lock_cleanup_on_exit() {
       lock_release_own_gone "$LOCK_HELD_PATH" "$LOCK_HELD_TOKEN"
       if [ -n "$LOCK_PENDING_TOKEN" ]; then lock_release_own_gone "$LOCK_HELD_PATH" "$LOCK_PENDING_TOKEN"; fi
     fi
+  elif [ -n "$LOCK_GEN_BEACON_DONE" ] && [ "${BASH_SUBSHELL:-0}" = 0 ]; then
+    # The <lock> went and the generation's `end` did not land: tried once more.
+    lock_gen_finish_end || true
   fi
   LOCK_PENDING_TOKEN=""
 }
@@ -2469,6 +3441,9 @@ lock_wait_head() { # <queue-dir> <budget-seconds>
 # written | tmp | mv | verify); LHO_TOKEN is T1.
 lock_hand_off() { # <lock-path> <T0> <pid> <pgid>
   LHO_STAGE=""
+  # #4559 PR-3b: 1 once owner.h<k> (the child's pid and group) is in the generation — from then on the holding is the
+  # child's group's too, whatever the stage: the caller drains that group before its release (run-lock's RUN_LOCK_G).
+  LHO_LINKED=""
   LHO_TOKEN="$2-g$4"
   # I1-c / I5 (#4288 PR1a-f): the caller's lines never carry a key the section writes (fields), and
   # never an lstart= — the pid becomes a child started later, and D7 would read its start against
@@ -2483,10 +3458,34 @@ lock_hand_off() { # <lock-path> <T0> <pid> <pgid>
 $LOCK_OWNER_EXTRA" in *"
 lstart="*) LHO_STAGE=lstart; return 0;; esac
   LOCK_PENDING_TOKEN=$LHO_TOKEN
+  # #4559 PR-3b (§4.6): a holding hands off more than once — every token handed is this holding's.
+  lho_g=""
+  if lock_gen_is_held "$1"; then
+    lho_g=$LOCK_HELD_GEN
+    case " $LOCK_GEN_HANDED " in *" $LHO_TOKEN "*) ;; *) LOCK_GEN_HANDED="$LOCK_GEN_HANDED $LHO_TOKEN";; esac
+  fi
   lock_obs_owner handoff-token "$1"
-  if [ "$LOB_CLASS" != record ] || [ "$LOB_TOKEN" != "$2" ]; then LHO_STAGE=token; return 0; fi
+  lho_ours=0
+  if [ "$LOB_CLASS" = record ]; then
+    if [ "$LOB_TOKEN" = "$2" ]; then lho_ours=1; fi
+    if [ -n "$lho_g" ]; then case " $LOCK_GEN_HANDED " in *" $LOB_TOKEN "*) lho_ours=1;; esac; fi
+  fi
+  if [ "$lho_ours" = 0 ]; then LHO_STAGE=token; return 0; fi
+  # (1) owner.h<k> linked into the generation first; (2) the <lock> rewritten (D4); (3) the caller's signal. A failure
+  # at (1) writes nothing to the <lock> (stage tmp).
+  if [ -n "$lho_g" ]; then
+    lho_k=$(( LOCK_GEN_HANDOFFS + 1 ))
+    lock_gen_link_into "$lho_g" h "$lho_k" "owner.h$lho_k" "$(lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4" "$lho_g")"
+    if [ "$LGI_STATE" != linked ]; then
+      if [ "$LGI_STATE" = unknown ]; then lock_warn_once "machine-lock-unknown point=$LGI_POINT path=$LGI_PATH errno=$LGI_CODE"; fi
+      LHO_STAGE=tmp
+      return 0
+    fi
+    LOCK_GEN_HANDOFFS=$lho_k
+    LHO_LINKED=1
+  fi
   lho_tmp="$1/.owner-$LHO_TOKEN"
-  if lock_test_fault tmp || ! printf '%s\n' "$(lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4")" > "$lho_tmp" 2>/dev/null; then
+  if lock_test_fault tmp || ! printf '%s\n' "$(lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4" "$lho_g")" > "$lho_tmp" 2>/dev/null; then
     rm -f "$lho_tmp" 2>/dev/null
     LHO_STAGE=tmp
     return 0
@@ -2525,6 +3524,16 @@ lock_release_as_head() { # <lock-path> <queue-dir> <budget-seconds> <token>…
     LOCK_TOKEN=$lrah_saved
     return 1
   fi
+  # #4559 PR-3b (§4.2, C7-I3): the chain as the acquisition chooses it; when it cannot be chosen nothing is judged on it
+  # (deferred, named). The caller's own records are judged by D12's rule (LOCK_GEN_SELF: this main shell's).
+  LOCK_GEN_TOKEN=$LOCK_TOKEN
+  LOCK_GEN_SELF=1
+  if ! lock_gen_choose "$lrah_lock"; then
+    LRAH_RESULT=deferred
+    lock_warn_once "machine-lock-unknown point=$LGC_POINT path=$LGC_PATH errno=$LGC_CODE"
+    echo "verify-run: machine-lock-release-deferred $lrah_lock point=$LGC_POINT errno=$LGC_CODE" >&2
+  else
+  LOCK_GEN_DIR=$LGC_DIR
   lock_test_pause release-head-read
   lock_obs_owner release-owner "$lrah_lock"
   case "$LOB_CLASS" in
@@ -2533,15 +3542,40 @@ lock_release_as_head() { # <lock-path> <queue-dir> <budget-seconds> <token>…
       echo "verify-run: machine-lock-release-deferred $lrah_lock point=release-owner errno=$LOB_CODE" >&2;;
     missing)
       LRAH_RESULT=missing
-      for lrah_t in "$@"; do lock_release_own_gone "$lrah_lock" "$lrah_t"; done;;
+      for lrah_t in "$@"; do lock_release_own_gone "$lrah_lock" "$lrah_t"; done
+      # §4.2: the holding of these tokens, when its records are all dead, ends by the recovery's judgement.
+      lock_gen_end_dead "$@";;
     corrupt) LRAH_RESULT=kept;;
     record)
       LRAH_RESULT=kept
       for lrah_t in "$@"; do
         [ "$LOB_TOKEN" = "$lrah_t" ] || continue
-        lrah_state=$(lock_record_state)
+        # #4559 PR-3b (§4.2: the <lock>'s judgement and the end's are one): the caller's own record (this main shell's pid
+        # on its host — a hand-off whose copy to the <lock> failed leaves it there) is judged by D12's rule, as in the
+        # generation's records: gone, but for a group of another pgid, whose members are judged.
+        if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$LOB_HOST" = "$LOCK_HOST" ]; then
+          case "$LOB_PGID" in
+            ''|"$$") lrah_state=gone;;
+            *) lrah_state=$(lock_group_state "$LOB_PGID")
+               case "$lrah_state" in gone|unknown:*) ;; *) lrah_state=alive;; esac;;
+          esac
+        else
+          lrah_state=$(lock_record_state)
+        fi
+        lrah_g=$LOB_G
         case "$lrah_state" in
           gone)
+            # §4.2: the <lock> shows the last hand-off only; the holding's every record decides — one alive (an
+            # earlier hand-off's group) or one that cannot be observed keeps the <lock> and the generation.
+            lock_gen_holding_state "$@"
+            case "$LGHS" in
+              live|unknown)
+                LRAH_RESULT=deferred
+                if [ "$LGHS" = live ]; then lrah_why="alive: pid $LGHS_PID"; else lrah_why="unknown: $LGHS_POINT $LGHS_CODE"; fi
+                echo "verify-run: machine-lock-release-deferred $lrah_lock (a record of the holding is $lrah_why)" >&2
+                break;;
+            esac
+            lrah_n=${LGHS_N:-$lrah_g}
             # Not by its name (#4288 PR1a-f §3.1, F62): moved to this caller's own name and the token
             # checked — a successor that took the lock while this stopped past its ticket is put back.
             lock_test_pause release-head-judged
@@ -2555,8 +3589,23 @@ lock_release_as_head() { # <lock-path> <queue-dir> <budget-seconds> <token>…
       done
       if [ "$LRAH_RESULT" = released ]; then
         for lrah_t in "$@"; do lock_release_own_gone "$lrah_lock" "$lrah_t"; done
+        # §4.2: `released` only with the holding's `end`, once its generation is over (deferred, named: the <lock> is
+        # gone, §6.1's order; the next call or the next head ends the generation).
+        lock_gen_end_dead "$@"
+        if [ "$LGED" = unknown ]; then
+          LRAH_RESULT=deferred
+          echo "verify-run: machine-lock-release-deferred $lrah_lock point=$LGED_POINT errno=$LGED_CODE" >&2
+        elif [ -n "$lrah_n" ]; then
+          lock_gen_ended "$lrah_n"
+          case "$LGE" in
+            unknown) LRAH_RESULT=deferred; echo "verify-run: machine-lock-release-deferred $lrah_lock point=beacon-gen-end errno=$LGE_CODE" >&2;;
+            open) LRAH_RESULT=deferred; echo "verify-run: machine-lock-release-deferred $lrah_lock point=beacon-gen-end errno=EAGAIN" >&2;;
+          esac
+        fi
       fi;;
   esac
+  fi
+  LOCK_GEN_SELF=""
   lock_retire_own_ticket
   LOCK_TOKEN=$lrah_saved
   case "$LRAH_RESULT" in released|missing) return 0;; esac
@@ -2582,6 +3631,20 @@ lock_recover_only() { # <lock-path> <queue-dir> <budget-seconds>
     return 0
   fi
   LOCK_UNKNOWN=""
+  # #4559 PR-3b (C7-I3): the chain unknown — nothing is judged on it, the <lock> is kept (named).
+  LOCK_GEN_TOKEN=$LOCK_TOKEN
+  if ! lock_gen_choose "$1"; then
+    LRO_RESULT=kept
+    lock_note_unknown "$LGC_POINT" "$LGC_PATH" "$LGC_CODE"
+    LRO_UNKNOWN=$LOCK_UNKNOWN
+    lock_retire_own_ticket
+    LOCK_TOKEN=$lro_saved
+    return 0
+  fi
+  LOCK_GEN_DIR=$LGC_DIR
+  # §4.3: a dead holding's generation is ended first (the guard's recovery, never a take).
+  lock_gen_end_dead
+  if [ "$LGED" = unknown ]; then lock_note_unknown "$LGED_POINT" "$LGED_PATH" "$LGED_CODE"; fi
   lro_held=0
   lock_settle_gone "$1" || lro_held=1
   lock_obs_owner lock-owner "$1"
@@ -2608,7 +3671,17 @@ lock_recover_only() { # <lock-path> <queue-dir> <budget-seconds>
     record)
       lock_note_legacy "$1"
       lro_state=$(lock_record_state)
+      # §4.2 / §6.1 (d): a <lock> that names a generation shows its last hand-off only — recovered only once that
+      # generation is over (every record judged dead by the recovery, or gone below the largest). Not over: kept.
+      if [ "$lro_state" = gone ] && [ -n "$LOB_G" ]; then
+        lock_gen_ended "$LOB_G"
+        case "$LGE" in
+          unknown) lro_state=keep; lock_note_unknown beacon-gen-end "$LGE_PATH" "$LGE_CODE";;
+          open) lro_state=keep;;
+        esac
+      fi
       case "$lro_state" in
+        keep) LRO_RESULT=kept;;
         gone)
           lock_test_pause recover-only-judged
           lock_recover_judged "$1" "$LOB_TOKEN" "$LOB_PID" lock-owner
