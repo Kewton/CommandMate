@@ -209,7 +209,7 @@ describe('§3.1.2: the branches to choose from', () => {
     });
     const listed = ((await listResponse.json()) as { counts: unknown }).counts;
     expect(entry).toEqual({ branch: BRANCH, ...shared });
-    expect(listed).toEqual(shared);
+    expect(listed).toEqual({ ...shared, pending: 2, grants: 0, expiredGrants: 0, noDestination: 0, endedGrants: 0, withdrawnDecisions: 0 });
     expect(entry.open).toBe(2);
   });
 

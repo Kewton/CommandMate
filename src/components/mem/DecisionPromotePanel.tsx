@@ -32,7 +32,7 @@ import {
   type PromoteFindingView,
   type PromoteListBody,
 } from '@/lib/promote/screen-client';
-import { decisionCountsOf, type DecisionCounts, type DecisionCountsMode } from '@/lib/promote/decision-counts';
+import { decisionCountsOf, type DecisionCounts, type DecisionCountsDetail, type DecisionCountsMode } from '@/lib/promote/decision-counts';
 
 const INPUT_CLASS =
   'rounded border border-border bg-surface px-2 py-1 text-xs text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring';
@@ -62,8 +62,17 @@ export function entryNeedsAttention(entry: PromoteDecisionEntry): boolean {
 }
 
 /** I6: the list's counts, or the same shared function over the list when an older server sent none. */
-export function countsOfList(list: PromoteListBody): DecisionCounts {
+const DETAIL_KEYS = ['pending', 'grants', 'expiredGrants', 'noDestination', 'endedGrants', 'withdrawnDecisions'] as const;
+type DetailKey = (typeof DETAIL_KEYS)[number];
+
+export function countsOfList(list: PromoteListBody): DecisionCounts | DecisionCountsDetail {
   return list.counts ?? decisionCountsOf(list.mode as DecisionCountsMode, list.decisions.map((entry) => entry.item));
+}
+
+/** Issue #4354 PR2: the breakdown as the server read it, or null (an older server, or `ambiguous`: unknown). */
+export function knownDetailOf(counts: DecisionCounts | DecisionCountsDetail): (DecisionCountsDetail & Record<DetailKey, number>) | null {
+  const detail = counts as Partial<DecisionCountsDetail>;
+  return DETAIL_KEYS.every((key) => typeof detail[key] === 'number') ? (counts as DecisionCountsDetail & Record<DetailKey, number>) : null;
 }
 
 type FoldState = 'recorded' | 'promoted';
@@ -406,6 +415,8 @@ export function DecisionPromotePanel({
   );
   const ambiguous = list.mode === 'ambiguous';
   const counts = countsOfList(list);
+  const detail = knownDetailOf(counts);
+  const recentlyEnded = list.recentlyEnded ?? [];
   // §3.2・I9: open decisions and any whose operation needs a person stay in the list; the
   // recorded and the reflected are folded (closed by default) and hidden by "awaiting approval only".
   const listed = list.decisions.filter((entry) => entry.item.state === 'open' || entryNeedsAttention(entry));
@@ -418,6 +429,12 @@ export function DecisionPromotePanel({
     <div className="space-y-3" data-testid="decision-promote-panel">
       <p className="text-xs text-muted-foreground">{t('mem.decisions.description')}</p>
       <p className="text-xs text-muted-foreground">{t('mem.decisions.limits')}</p>
+      {/* Issue #4354 PR2 §4.2: the rules of the work, three fixed sentences. */}
+      <ul className="list-disc space-y-0.5 pl-4 text-xs text-muted-foreground" data-testid="decision-rules">
+        <li>{t('mem.decisions.rules.record')}</li>
+        <li>{t('mem.decisions.rules.basis')}</li>
+        <li>{t('mem.decisions.rules.grants')}</li>
+      </ul>
       {ambiguous ? (
         <p role="status" className="text-xs text-danger-foreground" data-testid="decision-ambiguous">
           {t('mem.decisions.ambiguous', { roots: (list.ambiguous?.roots ?? []).map((root) => root.name).join(', ') })}
@@ -440,11 +457,29 @@ export function DecisionPromotePanel({
         >
           {counts.open === null || counts.recorded === null
             ? t('mem.decisions.counts.unknown')
-            : t('mem.decisions.counts.line', { open: counts.open, recorded: counts.recorded })}
+            : t('mem.decisions.counts.line', { open: detail?.pending ?? counts.open, recorded: counts.recorded })}
           {counts.open !== null && !counts.approvable && (
             <span className="ml-2 text-danger-foreground">{t('mem.decisions.counts.notApprovable', { mode: counts.mode })}</span>
           )}
         </p>
+        {detail && (
+          <p
+            className="text-foreground"
+            data-testid="decision-counts-grants"
+            data-no-destination={detail.noDestination}
+            data-grants={detail.grants}
+            data-expired-grants={detail.expiredGrants}
+          >
+            {detail.expiredGrants > 0
+              ? t('mem.decisions.counts.grantsExpired', { noDestination: detail.noDestination, grants: detail.grants, expired: detail.expiredGrants })
+              : t('mem.decisions.counts.grants', { noDestination: detail.noDestination, grants: detail.grants })}
+          </p>
+        )}
+        {detail && (
+          <p className="text-foreground" data-testid="decision-counts-recent" data-ended-grants={detail.endedGrants} data-withdrawn={detail.withdrawnDecisions}>
+            {t('mem.decisions.counts.recent', { ended: detail.endedGrants, withdrawn: detail.withdrawnDecisions })}
+          </p>
+        )}
         <label className="flex items-center gap-1 text-foreground">
           <input type="checkbox" checked={pendingOnly} onChange={(e) => setPendingOnly(e.target.checked)} data-testid="decision-pending-only" />
           {t('mem.decisions.pendingOnly')}
@@ -490,6 +525,25 @@ export function DecisionPromotePanel({
               </details>
             )
         )}
+      {recentlyEnded.length > 0 && (
+        <details className="rounded border border-border p-2" data-testid="decision-fold-recent">
+          <summary className="cursor-pointer text-xs font-medium text-foreground">{t('mem.decisions.foldRecent', { count: recentlyEnded.length })}</summary>
+          <ul className="mt-2 space-y-2">
+            {recentlyEnded.map(({ item, ended }) => (
+              <li key={item.id} className="space-y-0.5 text-xs" data-testid={`decision-recent-${item.id}`} data-ended={ended}>
+                <p className="break-words text-foreground">{item.withheld ? t('mem.decisions.recentWithheld') : (item.text ?? '')}</p>
+                <p className="text-muted-foreground">
+                  {t('mem.decisions.recentMeta', {
+                    ended: t(ended === 'endedGrant' ? 'mem.decisions.recentEndedGrant' : 'mem.decisions.recentWithdrawn'),
+                    by: `${item.createdBy}(${item.owner.instanceId})`,
+                    at: item.closedAt ?? '-',
+                  })}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {(list.unresolved ?? []).length > 0 && (
         <div className="space-y-2 rounded border border-border p-2" data-testid="decision-unresolved">
           <h4 className="text-xs font-medium text-foreground">{t(ambiguous ? 'mem.decisions.unresolvedAmbiguous' : 'mem.decisions.unresolved')}</h4>
