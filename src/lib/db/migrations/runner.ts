@@ -31,7 +31,7 @@ export interface Migration {
  * Current schema version
  * Increment this when adding new migrations
  */
-export const CURRENT_SCHEMA_VERSION = 73;
+export const CURRENT_SCHEMA_VERSION = 74;
 
 /**
  * Get current schema version from database
@@ -194,35 +194,41 @@ export function rollbackMigrations(
     .filter(m => m.version > targetVersion && m.version <= currentVersion)
     .sort((a, b) => b.version - a.version);
 
-  for (const migration of migrationsToRollback) {
-    if (!migration.down) {
-      throw new Error(
-        `Cannot rollback migration ${migration.version} (${migration.name}): ` +
-        `no down() function defined`
-      );
+  // Issue #4538: all or nothing. A rollback that one migration refuses (v73
+  // with an archived worktree) leaves the database exactly as it found it —
+  // not with the migrations above the refusing one already undone. Each step
+  // keeps its own transaction (a savepoint inside this one).
+  db.transaction(() => {
+    for (const migration of migrationsToRollback) {
+      if (!migration.down) {
+        throw new Error(
+          `Cannot rollback migration ${migration.version} (${migration.name}): ` +
+          `no down() function defined`
+        );
+      }
+
+      console.log(`Rolling back migration ${migration.version}: ${migration.name}...`);
+
+      try {
+        db.transaction(() => {
+          // Execute rollback
+          migration.down!(db);
+
+          // Remove from schema_version table
+          db.prepare('DELETE FROM schema_version WHERE version = ?')
+            .run(migration.version);
+        })();
+
+        console.log(`Migration ${migration.version} rolled back`);
+      } catch (error: unknown) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        console.error(`Rollback ${migration.version} failed:`, errorMessage);
+        throw new Error(
+          `Rollback of migration ${migration.version} failed: ${errorMessage}`
+        );
+      }
     }
-
-    console.log(`Rolling back migration ${migration.version}: ${migration.name}...`);
-
-    try {
-      db.transaction(() => {
-        // Execute rollback
-        migration.down!(db);
-
-        // Remove from schema_version table
-        db.prepare('DELETE FROM schema_version WHERE version = ?')
-          .run(migration.version);
-      })();
-
-      console.log(`Migration ${migration.version} rolled back`);
-    } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      console.error(`Rollback ${migration.version} failed:`, errorMessage);
-      throw new Error(
-        `Rollback of migration ${migration.version} failed: ${errorMessage}`
-      );
-    }
-  }
+  })();
 
   console.log(`Rollback completed. Current version: ${getCurrentVersion(db)}`);
 }

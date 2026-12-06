@@ -39,8 +39,8 @@ describe('db-migrations', () => {
 
   describe('CURRENT_SCHEMA_VERSION', () => {
     it('should be 61 after Migration #61 (session notes, #2427)', () => {
-      // #4490: v73 (worktree history) is the head.
-      expect(CURRENT_SCHEMA_VERSION).toBe(73);
+      // #4538: v74 (the relay's requester tool) is the head.
+      expect(CURRENT_SCHEMA_VERSION).toBe(74);
     });
   });
 

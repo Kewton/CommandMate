@@ -343,7 +343,7 @@ describe('#4490 r2 R2: v73 up/down fail only on a foreign-key violation they add
         const before = wholeImage(db);
         const result = outcome(() => rollbackMigrations(db, 72));
         if (result === 'refused') {
-          expect(getCurrentVersion(db)).toBe(73);
+          expect(getCurrentVersion(db)).toBe(74);
           expect(wholeImage(db)).toEqual(before);
         }
         db.close();
@@ -569,7 +569,7 @@ describe('#4490 r2 R5: one delete and one Q8 step take 20,000 IDs', () => {
       })();
       db.pragma('foreign_keys = ON');
       applyV73(db);
-      expect(getCurrentVersion(db)).toBe(73);
+      expect(getCurrentVersion(db)).toBe(74);
       expect(ledgerRows(db)).toBe(ORACLE_R5_IDS);
       expect(db.prepare("SELECT COUNT(*) AS n FROM chat_messages WHERE worktree_id NOT LIKE 'archived:%'").get()).toEqual({ n: 0 });
     } finally {
@@ -611,7 +611,7 @@ describe('#4490 r2 R6: a rename collision before v73 keeps every execution log',
       expect(logIds()).toEqual(ORACLE_R6_EXECUTION_LOGS);
 
       runMigrationList(db, migrations);
-      expect(getCurrentVersion(db)).toBe(73);
+      expect(getCurrentVersion(db)).toBe(74);
       expect(logIds()).toEqual(ORACLE_R6_EXECUTION_LOGS);
     } finally {
       db.close();

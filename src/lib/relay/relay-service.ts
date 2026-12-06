@@ -991,6 +991,8 @@ export function recordOpenedRelay(
     to: `${relay.to.worktreeId}/${relay.to.instanceId}`,
     hops: relay.hops,
     bindMode: relay.bindMode,
+    // Issue #4538: the requester's roster tool recorded on the row (a tool ID or null).
+    requesterTool: relay.requesterTool,
   });
 
   writeRelaySystemLine(

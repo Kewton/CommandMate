@@ -9,6 +9,8 @@
  * @module lib/relay/types
  */
 
+import type { CLIToolType } from '@/lib/cli-tools/types';
+
 /**
  * Where a relay row stands.
  *
@@ -224,6 +226,14 @@ export interface SessionRelay {
   /** Issue #4064: the payload whose delivery is under way or not known; null when none. */
   deliveryHold: RelayDeliveryHold | null;
   /**
+   * Issue #4538: the requester's (`from` end's) tool as its roster row named it
+   * when the relay was opened; null when the open did not resolve it from the
+   * roster (an ad-hoc id, a failed read) and for every row opened before v74.
+   * Written once, never updated. A delivery whose requester no longer resolves
+   * from the roster and resolves to another tool is held (`roster-row-gone`).
+   */
+  requesterTool: CLIToolType | null;
+  /**
    * Issue #4105: only on the relay APIs' answers (`GET /api/relays`,
    * `GET /api/relays/:id`). `null` = this server process has no observation
    * for the payload now in the slot (none attempted yet, attempted and not
@@ -234,7 +244,7 @@ export interface SessionRelay {
   lastDeliveryBlock?: RelayLastDeliveryBlock | null;
 }
 
-/** The v62 fields of a row with no binding, as a legacy relay reads (Issue #3957), and no delivery hold (#4064). */
+/** The v62 fields of a row with no binding, as a legacy relay reads (Issue #3957), no delivery hold (#4064) and no recorded requester tool (#4538). */
 export const LEGACY_RELAY_BINDING_FIELDS: Pick<
   SessionRelay,
   | 'bindMode'
@@ -246,6 +256,7 @@ export const LEGACY_RELAY_BINDING_FIELDS: Pick<
   | 'holdReason'
   | 'overlap'
   | 'deliveryHold'
+  | 'requesterTool'
 > = {
   bindMode: 'legacy',
   sendState: null,
@@ -256,6 +267,7 @@ export const LEGACY_RELAY_BINDING_FIELDS: Pick<
   holdReason: null,
   overlap: null,
   deliveryHold: null,
+  requesterTool: null,
 };
 
 /**
