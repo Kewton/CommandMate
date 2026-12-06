@@ -265,7 +265,8 @@ function c7Findings(sources: Map<string, ts.SourceFile>): string[] {
   for (const [name, source] of sources) {
     if (name !== 'table-permit.mjs' && name !== 'table-seal.mjs') for (const node of uses(source, 'sealGate')) out.push(`${name}:${lineOf(source, node)} names sealGate`);
     if (name !== 'merge-pr.mjs' && name !== 'table-seal.mjs') for (const node of uses(source, 'sealStep4')) out.push(`${name}:${lineOf(source, node)} names sealStep4`);
-    if (name === 'table-judge.mjs') continue;
+    // The callers' actsOf is counted above (NOT_IN_CALLERS); table-judge.mjs defines it.
+    if (name === 'table-judge.mjs' || CALLERS.includes(name)) continue;
     const acts = uses(source, 'actsOf');
     if (name !== 'table-seal.mjs') {
       for (const node of acts) out.push(`${name}:${lineOf(source, node)} names actsOf`);
