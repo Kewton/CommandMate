@@ -476,6 +476,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
         mark = current;
         held = null;
       }
+      // The frame's time is when its capture started (taking it when the capture
+      // returns would be the spec's frame time just as well).
       const at = Date.now();
       let dialog: string | null = null;
       let row: string | null = null;
@@ -516,7 +518,11 @@ export class OpenCodeV2Tool extends BaseCLITool {
     return null;
   }
 
-  /** The sender's readiness under the input lock for a settled `row` (Issue #4775). */
+  /**
+   * The sender's readiness under the input lock for a settled `row` (Issue #4775).
+   * `mark` is the number of the launch whose pane this send saw settle (after a
+   * relaunch mid-wait, the new one): a yes drops that launch's mark only.
+   */
   private modelRowReadiness(sessionName: string, row: string, mark: number): InputReadiness {
     return {
       label: OPENCODE_V2_READINESS_LABEL,

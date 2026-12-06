@@ -173,7 +173,8 @@ export const OPENCODE_V2_COMPOSER_WAIT_MS = 15000;
  *
  * Right after a launch the TUI draws a fallback model (`Gemini 4 Hydrogen
  * GitHub Copilot · high`) and swaps in the user's default once its model list
- * has loaded — measured at 1.0–2.03 s after the launch on one warm machine.
+ * has loaded — observed on one warm machine (12-06, 80x200): the fallback at
+ * 1.43 s after the launch, the default from 2.03 s.
  * A send typed in between started the conversation on the fallback, which may
  * be another provider and so another bill. This is a mitigation by time, not
  * a guarantee: a list that loads more slowly than this still loses the race.
