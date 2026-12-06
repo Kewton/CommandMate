@@ -162,6 +162,7 @@ commandmate brief
   `derived` の brief は派生した状態だけを出し、手で書いた項目は出しません。
 - **brief の自動の注入**: mode が `derived` か `on` で、**かつ**画面の mem の設定で `injectOnStart` を有効にしたとき
   だけ（既定は無効）、会話の境目（起動・自動再起動・reset・resume・明示）の後の最初の send の前に一度 brief を置きます。
+  効くのは `claude`・`codex`・`command-code` の 3 つだけで、ほかのツールは会話の境目を観測しないので添えません。
   それ以外では send の本文はそのまま送られます。
 - **決定の反映は画面からだけ**: `decision` を文書へ反映する promote の preview・approve は、画面からのリクエストで
   なければ `screen_only` で断ります。行き先の `path:` は `CLAUDE.md`・`AGENTS.md`・`.claude/` などエージェントの
@@ -316,7 +317,7 @@ CommandMate はあなたのマシンで動く。テレメトリを送らず、�
 |---|---|---|---|
 | 4 Issue、1 通 | Claude Code | Claude Code × 4 | ゲート 4/4 合格、2 wave、PR マージ、UAT go、8 分 39 秒 |
 | 4 Issue、1 通 | Command Code | Command Code × 4 | ゲート 4/4 合格、7 分 46 秒。そのあと人が develop を pull して 47/47 テスト |
-| 1 Issue、レビュー 1 段つき | Command Code | Codex が実装、Claude Code がテスト、Antigravity がレビュー（2026-09 の記録で、既定の拒否より前。いまは `CM_ANTIGRAVITY_USAGE` が無いとエージェントから agy へは送れない） | レビュー REJECT → 修正 → APPROVE、RESULT passed |
+| 1 Issue、レビュー 1 段つき | Command Code | Codex が実装、Claude Code がテスト、Antigravity がレビュー（2026-09 の記録で、既定の拒否より前。いまは `CM_ANTIGRAVITY_USAGE` が `api-key` か `enterprise` でないとエージェントから agy へは送れない。`personal` でも断る） | レビュー REJECT → 修正 → APPROVE、RESULT passed |
 
 as observed（実測した範囲）
 
