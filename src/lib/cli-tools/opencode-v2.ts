@@ -73,7 +73,6 @@ import {
   createOpencodeV2Session,
   opencodeV2SessionFilePath,
   parseOpencodeV2Model,
-  removeOpencodeV2SessionFile,
   waitForOpencodeV2ModelListed,
   writeOpencodeV2SessionFile,
   type OpencodeV2ModelRef,
@@ -210,8 +209,26 @@ const modelLaunches = getOrInitGlobal('__opencodeV2ModelLaunches', () => new Map
 /** The refusal of a `--model` launch (Issue #4775 PR2): nothing typed, the TUI not opened. */
 function modelLaunchRefusal(why: string): Error {
   return Object.assign(
-    new Error(`The OpenCode V2 --model launch was refused: ${why}. Nothing was typed (Issue #4775).`),
+    new Error(
+      `The OpenCode V2 --model launch was refused: ${why}. Nothing was typed (Issue #4775). ` +
+        'Stop the session, then send again with --model.'
+    ),
     { code: OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE }
+  );
+}
+
+/**
+ * A send to a pane a `--model` launch opened, whose TUI was relaunched (without
+ * the model, so on the default one) or stopped before the first key (Issue #4775 PR2).
+ */
+function relaunchedModelPane(launch: OpencodeV2ModelLaunch): Error {
+  return Object.assign(
+    new Error(
+      `The OpenCode V2 TUI that held the conversation ${launch.sessionId} ` +
+        `(${launch.model.providerID}/${launch.model.id}#${launch.model.variant}) had exited and was relaunched ` +
+        'without --model, so nothing was typed (Issue #4775). Stop the session and send again with --model.'
+    ),
+    { code: OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE }
   );
 }
 
@@ -426,14 +443,13 @@ export class OpenCodeV2Tool extends BaseCLITool {
       // wait below stays outside it.
       const launchCommand = buildAgentLaunchCommandLine({ target, executablePath: executable.path, worktreePath });
       // Issue #4775 PR2: a model launch needs the wrapper (its own server) and hands
-      // it a session file, removed first so an earlier launch's is never read.
+      // it a session file of this launch's own, so an earlier launch's is never read.
       let plan: { file: string; port: number; model: OpencodeV2ModelRef } | null = null;
       if (requested !== null) {
         if (port === null || !WRAPPER_LINE.test(launchCommand)) {
           throw modelLaunchRefusal('the instance has no server of its own (standalone launch)');
         }
         plan = { file: opencodeV2SessionFilePath(getOpencodeV2PasswordFilePath(target)), port, model: requested };
-        removeOpencodeV2SessionFile(plan.file);
       }
       // Issue #4775 PR2: whatever this line opens, it is not an earlier model launch's conversation.
       modelLaunches.delete(sessionName);
@@ -452,7 +468,10 @@ export class OpenCodeV2Tool extends BaseCLITool {
         modelLaunches.set(sessionName, { sessionId, model: plan.model, directory: worktreePath });
       }
 
-      await this.waitForReady(sessionName);
+      const ready = await this.waitForReady(sessionName);
+      // Issue #4775 PR2: a TUI that never showed its composer on that conversation (it exited) is not
+      // left for the send to relaunch on the default model.
+      if (plan !== null && !ready) throw modelLaunchRefusal('the TUI did not show its composer on the conversation');
       await attachOpencodeV2EventStream(target);
       logger.info('started-opencode-v2-session');
     } catch (error: unknown) {
@@ -706,10 +725,14 @@ export class OpenCodeV2Tool extends BaseCLITool {
 
   async sendMessage(worktreeId: string, message: string, instanceId?: string): Promise<void> {
     const sessionName = this.getSessionName(worktreeId, instanceId);
+    // Issue #4775 PR2: read before the relaunch below, which (without a model) forgets it.
+    const recorded = modelLaunches.get(sessionName);
 
     await this.requireSession('OpenCode V2', worktreeId, instanceId, { relaunch: true });
 
     try {
+      // Issue #4775 PR2: the pane's TUI was relaunched (or stopped) since: not that conversation's model.
+      if (recorded !== undefined && modelLaunches.get(sessionName) !== recorded) throw relaunchedModelPane(recorded);
       await this.waitForComposer(sessionName);
       // Issue #4775: outside the input lock; null for a pane no launch of ours marked.
       const readiness = await this.settleFreshModelRow(sessionName);

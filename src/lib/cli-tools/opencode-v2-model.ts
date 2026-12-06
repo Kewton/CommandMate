@@ -21,7 +21,8 @@
  * @module lib/cli-tools/opencode-v2-model
  */
 
-import { renameSync, rmSync, writeFileSync } from 'fs';
+import { randomBytes } from 'crypto';
+import { renameSync, writeFileSync } from 'fs';
 import { opencodeV2AuthorizationHeader, opencodeV2BaseUrl } from '@/lib/hooks/sources/opencode-v2/client';
 import {
   OPENCODE_V2_MODEL_LIST_MAX_MS,
@@ -206,15 +207,13 @@ export async function confirmOpencodeV2SessionModel(
 
 /**
  * The file the wrapper (`scripts/opencode-v2/launch.sh --session-file`) waits
- * for: next to the instance's password file, private to the user.
+ * for: next to the instance's password file, private to the user, and one of
+ * its own per launch (review r1-b F2). A launch that was killed keeps running
+ * to its end (#3195) and hands `refused` at that end; in a file of its own,
+ * the next launch's wrapper never reads it, and the two never share a `.tmp`.
  */
 export function opencodeV2SessionFilePath(passwordFile: string): string {
-  return `${passwordFile}.session`;
-}
-
-/** Remove a session file (an earlier launch's, which the wrapper must not read). */
-export function removeOpencodeV2SessionFile(file: string): void {
-  rmSync(file, { force: true });
+  return `${passwordFile}.${randomBytes(8).toString('hex')}.session`;
 }
 
 /**
