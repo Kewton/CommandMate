@@ -560,3 +560,98 @@ describe('C7 (β fix, P2-1): every way into a module is an expected edge', () =>
     }
   });
 });
+
+// ----------------------------------------------------------------------------- C7's `<non-literal>` forms (β fix r2)
+//
+// The forms for which edgesOf gives `<non-literal>` are read from the text of edgesOf and specifierOf
+// in this file, not listed by hand: each `add(kind, specifierOf(…))` of edgesOf, once for each `||`
+// operand of the condition under which specifierOf returns '<non-literal>', and each `add(kind,
+// '<non-literal>')` (require passed on as a value). Every other add of edgesOf is a form too (eval and
+// new Function name their callee). NON_LITERAL_CONTROLS holds the negative controls of each form, by
+// it name; a form with no control, or a control of no form, is red.
+
+/** The labels of the `||` operands of specifierOf's '<non-literal>' condition; an operand not here is a form with no label. */
+const NON_LITERAL_CASES: Record<string, string> = { '!node': 'no specifier', '!ts.isStringLiteralLike(node)': 'not a string literal' };
+
+/** The forms edgesOf can give, as `<kind> | <case>` (see the head of this part), in the order of the text. */
+function edgeForms(): string[] {
+  const self = ts.createSourceFile('self.ts', fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const fn = (name: string) => self.statements.find((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === name);
+  const walk = (node: ts.Node, see: (n: ts.Node) => void) => {
+    see(node);
+    ts.forEachChild(node, (child) => walk(child, see));
+  };
+  const isNonLiteral = (node: ts.Node | undefined) => !!node && ts.isStringLiteralLike(node) && node.text === '<non-literal>';
+  const cases: string[] = [];
+  walk(fn('specifierOf') as ts.Node, (node) => {
+    if (!ts.isIfStatement(node) || !ts.isReturnStatement(node.thenStatement) || !isNonLiteral(node.thenStatement.expression)) return;
+    const operands = (e: ts.Expression): ts.Expression[] =>
+      ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.BarBarToken ? [...operands(e.left), ...operands(e.right)] : [e];
+    for (const e of operands(node.expression)) cases.push(NON_LITERAL_CASES[e.getText()] ?? e.getText());
+  });
+  const forms: string[] = [];
+  walk(fn('edgesOf') as ts.Node, (node) => {
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== 'add') return;
+    const [kind, spec] = node.arguments;
+    const k = kind && ts.isStringLiteralLike(kind) ? kind.text : kind?.getText();
+    if (spec && ts.isCallExpression(spec) && ts.isIdentifier(spec.expression) && spec.expression.text === 'specifierOf') for (const c of cases) forms.push(`${k} | ${c}`);
+    else if (isNonLiteral(spec)) forms.push(`${k} | passed on`);
+    else forms.push(`${k} | ${spec?.getText()}`);
+  });
+  return forms;
+}
+
+/** Appended to a copy of precheck.mjs, which already has `const require = createRequire(…)`: only the added edge differs. */
+const NON_LITERAL_CONTROLS: Record<string, Array<[string, string]>> = {
+  'import | no specifier': [['an import declaration with no specifier', 'import x9 from;']],
+  'import | not a string literal': [['an import declaration of a name', 'import x9 from y9;']],
+  'export-from | no specifier': [['an export-from with no specifier', 'export { a9 } from;']],
+  'export-from | not a string literal': [['an export-from of a name', 'export * from y9;']],
+  'dynamic-import | no specifier': [['an import() with no argument', 'export const d1 = () => import();']],
+  'dynamic-import | not a string literal': [
+    ['an import() of a parameter', 'export const d2 = (m) => import(m);'],
+    ['an import() of a template with a substitution', "export const d3 = (j = 'judge') => import(`./table-${j}.mjs`);"],
+  ],
+  'require | no specifier': [['a require() with no argument', 'export const q1 = () => require();']],
+  'require | not a string literal': [
+    ['a require() of a parameter', 'export const q2 = (m) => require(m);'],
+    ['a require() of a built specifier', "export const q3 = () => require('./table-' + 'judge.mjs');"],
+  ],
+  'require | passed on': [
+    ['require held in a const and called', "const r9 = require;\nexport const q4 = () => r9('./table-judge.mjs');"],
+    ['require passed as an argument', "export const q5 = (foo) => foo(require);"],
+    ['require in a shorthand property', 'export const q6 = { require };'],
+    ['require assigned', "let r10;\nr10 = require;\nexport const q7 = () => r10('./table-judge.mjs');"],
+    ['require in an array', 'export const q8 = [require];'],
+    ['require returned', 'export const q9 = () => require;'],
+  ],
+};
+/** The forms whose controls are written above this part (eval and new Function name their callee). */
+const EARLIER_CONTROLS: Record<string, string> = { 'eval | node.expression.text': 'negative control: eval, new Function and node:vm in a copy are red' };
+
+describe('C7 (β fix r2): every form for which edgesOf gives <non-literal> has a negative control', () => {
+  it('the forms read from edgesOf and specifierOf are the forms of the controls, and there are some (not green on none)', () => {
+    const forms = edgeForms();
+    expect(forms.length).toBeGreaterThan(0);
+    expect(forms.filter((f) => f.endsWith(' | passed on'))).toEqual(['require | passed on']);
+    expect([...forms].sort()).toEqual([...Object.keys(NON_LITERAL_CONTROLS), ...Object.keys(EARLIER_CONTROLS)].sort());
+    for (const list of Object.values(NON_LITERAL_CONTROLS)) expect(list.length).toBeGreaterThan(0);
+    const self = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8');
+    for (const name of Object.values(EARLIER_CONTROLS)) expect(self).toContain(`it('${name}'`);
+  });
+
+  it('the copies of precheck.mjs start from no finding (the controls below differ by the added edge alone)', () => {
+    expect(edgeFindings(withCopy('precheck.mjs', (t) => `${t}\n`))).toEqual([]);
+  });
+
+  for (const [form, list] of Object.entries(NON_LITERAL_CONTROLS)) {
+    const kind = form.split(' | ')[0];
+    for (const [what, added] of list) {
+      it(`negative control (${form}): a copy of precheck.mjs with ${what} is red`, () => {
+        const red = edgeFindings(withCopy('precheck.mjs', (t) => `${t}\n${added}\n`));
+        expect(red.length).toBeGreaterThan(0);
+        expect(red).toContainEqual(expect.stringMatching(new RegExp(`^precheck\\.mjs: edge ${kind} \\| <non-literal> \\|.* not expected$`)));
+      });
+    }
+  }
+});
