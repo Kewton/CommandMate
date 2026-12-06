@@ -26,6 +26,7 @@ import {
   AlignJustify,
   CircleCheck,
   Database,
+  Gavel,
   Search,
   Settings,
   SquarePen,
@@ -39,6 +40,7 @@ import { useAttentionCount } from '@/hooks/useAttentionCount';
 import { ATTENTION_REVIEW_HREF } from '@/config/review-config';
 import { SIDEBAR_NAV_ORDER, SIDEBAR_RAIL_WIDTH, type SidebarNavId } from '@/lib/sidebar-utils';
 import { AttentionBadgeBubble } from './AttentionBadge';
+import { DecisionWaitingBubble, useDecisionWaitingView } from '@/components/mem/DecisionWaitingBadge';
 import { SettingsMenu, SettingsMenuTrigger } from './SettingsMenu';
 import { SidebarPanelToggle } from './SidebarPanelToggle';
 
@@ -117,6 +119,7 @@ export function SidebarRail() {
   const { setOpen: setPaletteOpen } = useCommandPalette();
   const { openNewTask } = useNewTask();
   const { count: attentionCount } = useAttentionCount();
+  const decisionWaiting = useDecisionWaitingView();
   const settingsLabel = t('settings.title');
 
   const navLinks: Record<SidebarNavId, React.ReactNode> = {
@@ -178,6 +181,17 @@ export function SidebarRail() {
       {SIDEBAR_NAV_ORDER.map((id) => (
         <React.Fragment key={id}>{navLinks[id]}</React.Fragment>
       ))}
+      {/* Issue #4354 PR2 (Q1): the decisions waiting, a cell only while there is something to show. */}
+      {decisionWaiting && (
+        <RailLink
+          href={decisionWaiting.href}
+          icon={Gavel}
+          label={decisionWaiting.label}
+          testId="sidebar-rail-decision-waiting"
+          isActive={false}
+          badge={<DecisionWaitingBubble view={decisionWaiting} />}
+        />
+      )}
       <div className="mt-auto">
         <SettingsMenu testIdPrefix="sidebar-rail-settings" side="right" align="end" showDisplayPreferences>
           <Tooltip content={settingsLabel} placement="right">

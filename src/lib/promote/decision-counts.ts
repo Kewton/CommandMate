@@ -102,6 +102,27 @@ function closedAtOf(item: DecisionCountsItem): number | null {
   return null;
 }
 
+/** How a decision closed within the window ended, as the counts read it (Issue #4354 §4.1, #4493). */
+export type DecisionRecentEnd = 'endedGrant' | 'withdrawn';
+
+/**
+ * Issue #4493: the one reading of "ended within the window" — the counts (`endedGrants` /
+ * `withdrawnDecisions`) and the list of the rows behind them (the decision screen's third line)
+ * both call it, so a row is listed exactly when it is counted. null: not a closed decision, closed
+ * before the window (a close exactly {@link DECISION_RECENT_WINDOW_MS} ago is inside), or closed
+ * otherwise than as a grant or by a withdrawal. Who closed it is not read (PM, Q-E1-1: the design's
+ * sentence as it is — an agent's `mem close` and a person's close on the screen both count).
+ */
+export function recentEndOf(item: DecisionCountsItem, now: number): DecisionRecentEnd | null {
+  if (item.kind !== 'decision' || item.state !== 'closed') return null;
+  const closedAt = closedAtOf(item);
+  if (closedAt === null || closedAt < now - DECISION_RECENT_WINDOW_MS) return null;
+  // `undefined`: withheld (the destination is not shown), so not known to be absent.
+  const expiry = item.promoteTo !== null ? null : markedExpiryOf(item.closeWhen);
+  if (expiry !== null) return 'endedGrant';
+  return item.closeReason === 'withdrawn' ? 'withdrawn' : null;
+}
+
 /** I6: the counts of `items` under `mode`. Items that are not decisions are ignored. */
 export function decisionCountsOf(mode: DecisionCountsMode, items: readonly DecisionCountsItem[]): DecisionCounts;
 /** Issue #4354 §4.1: the same, with the breakdown read at `now`. */
@@ -137,10 +158,9 @@ export function decisionCountsOf(mode: DecisionCountsMode, items: readonly Decis
       else if (now >= expiry) expiredGrants += 1;
       else grants += 1;
     } else if (item.state === 'closed') {
-      const closedAt = closedAtOf(item);
-      if (closedAt === null || closedAt < now - DECISION_RECENT_WINDOW_MS) continue;
-      if (expiry !== null) endedGrants += 1;
-      else if (item.closeReason === 'withdrawn') withdrawnDecisions += 1;
+      const ended = recentEndOf(item, now);
+      if (ended === 'endedGrant') endedGrants += 1;
+      else if (ended === 'withdrawn') withdrawnDecisions += 1;
     }
   }
   const counts: DecisionCounts = { mode, approvable: mode === 'on', open, recorded };
@@ -160,4 +180,89 @@ export interface DecisionBranchView extends DecisionCounts {
 export interface DecisionBranchesBody {
   ok: true;
   branches: DecisionBranchView[];
+}
+
+/** `GET /api/mem/decisions/summary` (Issue #4354 PR2, §4.1): one branch's row, the counts spread as they are (I6). */
+export interface DecisionWaitingRow extends DecisionCountsDetail {
+  repositoryId: string;
+  repositoryName: string;
+  branch: string;
+}
+
+/** The badge's sums: the rows whose mode is `on` only (PM, Q3). */
+export interface DecisionWaitingTotals {
+  pending: number;
+  recorded: number;
+  grants: number;
+  expiredGrants: number;
+  noDestination: number;
+  endedGrants: number;
+  withdrawnDecisions: number;
+}
+
+export const DECISION_WAITING_TOTAL_KEYS = ['pending', 'recorded', 'grants', 'expiredGrants', 'noDestination', 'endedGrants', 'withdrawnDecisions'] as const;
+
+/**
+ * `GET /api/mem/decisions/summary` (Issue #4354 PR2, §4.1, PM Q6). Read only.
+ *
+ * - `rows`: every branch with something to show (an open or recorded decision, or one that ended
+ *   within the window) or whose roots disagree on its mode (`ambiguous`, its counts null), whatever
+ *   the mode. Sorted by the repository's name, its id, then the branch. A decision with no branch
+ *   (detached) is not counted: the decision screen opens a branch only.
+ * - `totals`: the sums over the rows whose mode is `on`.
+ * - `unknown`: what could not be counted — never said as 0 (I-W6): branches whose roots disagree,
+ *   and repositories whose membership did not settle (their rows are dropped).
+ */
+export interface DecisionWaitingBody {
+  ok: true;
+  /** The window of `endedGrants` / `withdrawnDecisions` in ms (the purge keeps these rows as long). */
+  windowMs: number;
+  totals: DecisionWaitingTotals;
+  unknown: { ambiguousBranches: number; unsettledRepositories: number };
+  rows: DecisionWaitingRow[];
+}
+
+/** Whether a row has anything to show (its counts are known and one is above 0). */
+export function decisionRowHasCounts(counts: DecisionCountsDetail): boolean {
+  return DECISION_WAITING_TOTAL_KEYS.some((key) => (counts[key] ?? 0) > 0);
+}
+
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+/** I-W8: a body of the summary as the screen trusts it; anything else (an older server, a mock, an error) is not. */
+export function isDecisionWaitingBody(value: unknown): value is DecisionWaitingBody {
+  if (typeof value !== 'object' || value === null) return false;
+  const body = value as Partial<DecisionWaitingBody>;
+  if (body.ok !== true || !isCount(body.windowMs)) return false;
+  const totals = body.totals as Record<string, unknown> | undefined;
+  if (typeof totals !== 'object' || totals === null || !DECISION_WAITING_TOTAL_KEYS.every((key) => isCount(totals[key]))) return false;
+  const unknown = body.unknown as Record<string, unknown> | undefined;
+  if (typeof unknown !== 'object' || unknown === null || !isCount(unknown.ambiguousBranches) || !isCount(unknown.unsettledRepositories)) return false;
+  if (!Array.isArray(body.rows)) return false;
+  return body.rows.every(
+    (row) =>
+      typeof row === 'object' &&
+      row !== null &&
+      typeof row.repositoryId === 'string' &&
+      typeof row.repositoryName === 'string' &&
+      typeof row.branch === 'string' &&
+      typeof row.mode === 'string'
+  );
+}
+
+/** The decision screen's path (`/repositories/:id/mem/decisions[?branch=]`), as the page itself builds it. */
+export function decisionsScreenPath(repositoryId: string, branch?: string): string {
+  return `/repositories/${encodeURIComponent(repositoryId)}/mem/decisions${branch ? `?branch=${encodeURIComponent(branch)}` : ''}`;
+}
+
+/**
+ * Where the badge leads (PM, Q4), from the rows it shows (`on` and `ambiguous`): one branch → that
+ * branch's decision screen; branches of one repository → that repository's screen (the branch is
+ * chosen there); several repositories → the first row's repository. null when no row is shown.
+ */
+export function decisionWaitingHref(body: DecisionWaitingBody): string | null {
+  const shown = body.rows.filter((row) => row.mode === 'on' || row.mode === 'ambiguous');
+  if (shown.length === 0) return null;
+  if (shown.length === 1) return decisionsScreenPath(shown[0].repositoryId, shown[0].branch);
+  return decisionsScreenPath(shown[0].repositoryId);
 }

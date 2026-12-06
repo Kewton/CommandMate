@@ -34,6 +34,7 @@ import { findWithheld, type MemRecord } from '@/lib/mem/present';
 import { memTransition } from '@/lib/mem/transitions';
 import { readStoredCloseWhen } from '@/lib/mem/close-when';
 import { checkDecisionDestinationRule, isMarkedExpiry, type CheckedPromoteTo, type MemExpiryRefusal } from '@/lib/mem/validate';
+import { DECISION_RECENT_WINDOW_MS } from '@/lib/promote/decision-counts';
 
 // ===========================================================================
 // Settings (§4・§9.4・§11.1)
@@ -1185,8 +1186,10 @@ export interface MemPurgeFilter {
  * Issue #4354 (design `mem-approval-4354.md` §4.1, N4): a decision closed within this window is
  * kept by every purge, `--include-decisions` too, and left out of the dry run's counts: the
  * counts of the grants that ended and the decisions withdrawn read these rows for as long.
+ * PR2 (I-W5): the counts' own window, one constant — the guard and what is shown cannot drift apart
+ * (imported this way round: `decision-counts` has no path alias, for the CLI build).
  */
-export const MEM_PURGE_RECENT_DECISION_MS = 24 * 60 * 60 * 1000;
+export const MEM_PURGE_RECENT_DECISION_MS = DECISION_RECENT_WINDOW_MS;
 
 /**
  * `mem purge` (§8.3): counts without `confirm`, deletes with it. `mem_items` only.

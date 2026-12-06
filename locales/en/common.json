@@ -627,11 +627,32 @@
       "counts": {
         "line": "{open} awaiting approval · {recorded} awaiting reflection",
         "notApprovable": "cannot approve (mode {mode})",
-        "unknown": "The counts are unknown (the roots disagree on the mode)"
+        "unknown": "The counts are unknown (the roots disagree on the mode)",
+        "grants": "{noDestination} without a destination · {grants} grants",
+        "grantsExpired": "{noDestination} without a destination · {grants} grants ({expired} expired)",
+        "recent": "In the last 24 hours: {ended} grants ended · {withdrawn} decisions withdrawn"
       },
       "pendingOnly": "Awaiting approval only",
       "foldRecorded": "Recorded, awaiting reflection ({count})",
-      "foldPromoted": "Reflected ({count})"
+      "foldPromoted": "Reflected ({count})",
+      "rules": {
+        "record": "An agent cannot settle a person's decision as a record. Approving here writes the decision's text to its destination (an Issue comment or a doc).",
+        "basis": "By the working rules, a decision not approved and a grant a person has not seen on this screen are not a basis for work (no machine stops it).",
+        "grants": "A grant with an expiry is not something to approve; it closes when its expiry comes."
+      },
+      "foldRecent": "Grants ended and decisions withdrawn in the last 24 hours ({count})",
+      "recentWithheld": "(the text is not shown: it contains a secret-like string)",
+      "recentMeta": "{ended} · made by {by} · {at}",
+      "recentEndedGrant": "grant ended",
+      "recentWithdrawn": "withdrawn",
+      "waiting": {
+        "title": "Decisions (branches with mem on)",
+        "counts": "{pending} awaiting approval · {recorded} awaiting reflection · {grants} grants",
+        "expired": " ({expired} expired)",
+        "recent": "{ended} grants ended · {withdrawn} withdrawn",
+        "ambiguous": "Unknown (the roots of the same git disagree on the branch mode): {count} branches",
+        "unsettled": "Unknown (the registration of a repository did not settle): {count} repositories"
+      }
     },
     "modeHelp": {
       "off": "Nothing is evaluated, written or inserted. The items are kept.",
