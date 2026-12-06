@@ -452,7 +452,7 @@ fail-open で、「人間が答えた」を示すイベントが届かない事�
 3. 応答のモデルが指定と同じで、ID が会話の ID の形（`ses…`）のときだけ、その ID を `--session` に渡して TUI を開く
 4. 本文を打つ直前に `GET /api/session/{id}` のモデルが指定と同じこと、入力欄の下の行があって `(unavailable)` でないことを確かめる（表示名と幅は比べない）。打った後にもう一度読み、同じと読めなければ成功と言わない（`indeterminate`、`opencode-v2-session-model-after-send`）
 
-1〜3 のどれかが欠けると何も打たず、TUI も既定のモデルでは開きません（`not-sent`、`opencode-v2-model-launch-refused`。送信 API は 500＋`code: OPENCODE_V2_MODEL_LAUNCH_REFUSED`、CLI は exit 99）。ID を渡した後に TUI が入力欄を出さずに終わったときも同じです。4 の打つ前の確認が欠けたときも何も打ちません（`not-sent`、`opencode-v2-session-model-unconfirmed`）。起動の後・最初のキーの前に TUI が終わり（Ctrl-C など）、その `--model` の送信がペインを `--model` なしで起こし直したとき（既定のモデルの TUI）も、その送信は何も打たずに同じ理由で止まります。どの拒否の後も、セッションを止めてから `--model` を付けて送り直します。この起動にも上の「モデルの行が 3 秒同じになるまで待つ」が掛かります。動いているセッションへの `--model` は 400（`model_refused`）、`--model` の無い送信は今までどおりです。
+1〜3 のどれかが欠けると何も打たず、TUI も既定のモデルでは開きません（`not-sent`、`opencode-v2-model-launch-refused`。送信 API は 500＋`code: OPENCODE_V2_MODEL_LAUNCH_REFUSED`、CLI は exit 99）。ID を渡した後に TUI が入力欄を出さずに終わったときも同じです。4 の打つ前の確認が欠けたときも何も打ちません（`not-sent`、`opencode-v2-session-model-unconfirmed`）。起動の後・最初のキーの前に TUI が終わり（Ctrl-C など）、その `--model` の送信がペインを `--model` なしで起こし直したとき（既定のモデルの TUI）や、その送信の前にセッションが止められ、ほかの手が上げた TUI に当たったときも、その送信は何も打たずに同じ理由で止まります。同じモデルの `--model` 送信が同じ起動に相乗りしたときは、どの送信も同じ扱いです。どの拒否の後も、セッションを止めてから `--model` を付けて送り直します。この起動にも上の「モデルの行が 3 秒同じになるまで待つ」が掛かります。動いているセッションへの `--model` は 400（`model_refused`）、`--model` の無い送信は今までどおりです。
 
 受け入れている限界:
 
