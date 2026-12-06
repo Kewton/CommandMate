@@ -20,6 +20,8 @@ import { readBodyOrigin } from './send-tool-policy';
 import { readTaskTarget } from './task-target';
 import { ASK_PROTOCOL_VERSION } from '@/types/ask-correlation';
 import { readOperationKeyField } from '@/lib/session/send-operation-route';
+import { validateOpencodeV2ModelName } from '@/lib/cli-tools/opencode-v2-model';
+import { OPENCODE_V2_CLI_TOOL_ID } from '@/lib/hooks/sources/opencode-v2/tool-id';
 import type { SendOperationKey } from '@/types/send-operation-key';
 import {
   validateCopilotModelName,
@@ -379,9 +381,15 @@ export function validateSendModel(
   // `claude --model` is a launch flag, and the in-session switch is the very
   // `/model` trap named above. So it is honoured when this send STARTS the
   // session and refused when the session is already running — see `refuseModelOnRunningSession` in send-session-start.ts.
+  //
+  // Issue #4775 (PR2) adds opencode-v2 on the same terms: a new launch creates its
+  // conversation with the model through the server (`POST /api/session`) and opens
+  // the TUI on it, so no picker and no global default is touched; a running one is
+  // refused. `providerID/modelID#variant`, the variant required.
   if (model) {
-    // model is only supported for copilot, antigravity and claude
-    if (cliToolId !== 'copilot' && cliToolId !== 'antigravity' && cliToolId !== 'claude') {
+    // model is only supported for copilot, antigravity, claude and opencode-v2.
+    // The refusal's wording is kept as it was (tests fix it; Issue #4775 leaves it).
+    if (cliToolId !== 'copilot' && cliToolId !== 'antigravity' && cliToolId !== 'claude' && cliToolId !== OPENCODE_V2_CLI_TOOL_ID) {
       return NextResponse.json(
         { error: 'The model parameter is only supported for copilot, antigravity and claude agents', code: MODEL_REFUSED_CODE },
         { status: 400 }
@@ -391,7 +399,9 @@ export function validateSendModel(
       ? validateAntigravityModelName(model)
       : cliToolId === 'claude'
         ? validateClaudeModelName(model)
-        : validateCopilotModelName(model);
+        : cliToolId === OPENCODE_V2_CLI_TOOL_ID
+          ? validateOpencodeV2ModelName(model)
+          : validateCopilotModelName(model);
     if (!modelValidation.valid) {
       return NextResponse.json(
         { error: `Invalid model name: ${modelValidation.reason}${cliToolId === 'claude' ? `. ${CLAUDE_MODEL_EXAMPLES}` : ''}`, code: MODEL_REFUSED_CODE },

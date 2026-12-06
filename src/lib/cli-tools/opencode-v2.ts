@@ -61,7 +61,25 @@ import {
 import { readOpencodeV2ModelRow } from '@/lib/detection/tools/opencode-v2/patterns';
 import { sendMessageWithSubmitVerification } from './submit-verified-sender';
 import type { InputReadiness } from './submit-verified-sender-shared';
-import { OPENCODE_V2_MODEL_UNCONFIRMED_CODE } from '@/lib/session/send-attempt-types';
+import {
+  OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE,
+  OPENCODE_V2_MODEL_UNCONFIRMED_CODE,
+  OPENCODE_V2_SESSION_MODEL_AFTER_SEND_CODE,
+  OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE,
+} from '@/lib/session/send-attempt-types';
+import {
+  OPENCODE_V2_SESSION_FILE_REFUSED,
+  confirmOpencodeV2SessionModel,
+  createOpencodeV2Session,
+  opencodeV2SessionFilePath,
+  parseOpencodeV2Model,
+  removeOpencodeV2SessionFile,
+  waitForOpencodeV2ModelListed,
+  writeOpencodeV2SessionFile,
+  type OpencodeV2ModelRef,
+  type OpencodeV2ServerRef,
+} from './opencode-v2-model';
+import { shellQuote } from '@/lib/hooks/hook-settings-generator';
 import { getOrInitGlobal } from '@/lib/global-state';
 import { invalidateCache } from '../tmux/tmux-capture-cache';
 import { OPENCODE_PANE_HEIGHT } from '@/config/tmux-pane-config';
@@ -80,7 +98,7 @@ import {
   resumeOpencodeV2EventStream,
 } from '@/lib/hooks/sources/opencode-v2/runtime';
 import { fetchOpencodeV2Config, probeOpencodeV2Server } from '@/lib/hooks/sources/opencode-v2/client';
-import { readOpencodeV2Password } from '@/lib/hooks/sources/opencode-v2/secrets';
+import { getOpencodeV2PasswordFilePath, readOpencodeV2Password } from '@/lib/hooks/sources/opencode-v2/secrets';
 import { getAssignedOpencodeV2Port } from '@/lib/hooks/sources/opencode-v2/ports';
 import { isOpencodeV2Subscribed } from '@/lib/hooks/sources/opencode-v2/subscription';
 import {
@@ -164,6 +182,41 @@ function markFreshPane(sessionName: string): void {
 function dropFreshPane(sessionName: string, mark?: number): void {
   if (mark === undefined || freshPanes.marks.get(sessionName) === mark) freshPanes.marks.delete(sessionName);
 }
+
+/**
+ * The panes a `--model` launch opened on a conversation the server created with
+ * that model, by tmux session name (Issue #4775 PR2): the conversation's ID, the
+ * model, the worktree. Every send to such a pane confirms the model right before
+ * its first key and after the body ({@link OpenCodeV2Tool.sendMessage}).
+ *
+ * Set when the wrapper was handed the ID; forgotten when any later launch line
+ * is typed into the pane (a relaunch without a model is not checked) and by
+ * {@link OpenCodeV2Tool.killSession}. On `globalThis` for the same reason as
+ * {@link freshPanes}.
+ */
+interface OpencodeV2ModelLaunch {
+  sessionId: string;
+  model: OpencodeV2ModelRef;
+  directory: string;
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __opencodeV2ModelLaunches: Map<string, OpencodeV2ModelLaunch> | undefined;
+}
+
+const modelLaunches = getOrInitGlobal('__opencodeV2ModelLaunches', () => new Map<string, OpencodeV2ModelLaunch>());
+
+/** The refusal of a `--model` launch (Issue #4775 PR2): nothing typed, the TUI not opened. */
+function modelLaunchRefusal(why: string): Error {
+  return Object.assign(
+    new Error(`The OpenCode V2 --model launch was refused: ${why}. Nothing was typed (Issue #4775).`),
+    { code: OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE }
+  );
+}
+
+/** Whether the launch line runs the wrapper (its own server), not the standalone fallback. */
+const WRAPPER_LINE = /(?:^|\s)--password-file\s/;
 
 /** The label the readiness refusal under the input lock names (`OpenCode V2 prompt not ready …`). */
 const OPENCODE_V2_READINESS_LABEL = 'OpenCode V2';
@@ -303,11 +356,22 @@ export class OpenCodeV2Tool extends BaseCLITool {
     })();
   }
 
+  /**
+   * @param model - Issue #4775 PR2: `providerID/modelID#variant` for a new
+   *   launch — its conversation is created with this model and the TUI opened on
+   *   it, or the launch is refused with nothing typed
+   */
   protected async launchSession(
     worktreeId: string,
     worktreePath: string,
-    instanceId?: string
+    instanceId?: string,
+    model?: string
   ): Promise<void> {
+    // Issue #4775 PR2: a model that does not parse is refused before anything.
+    const requested = model === undefined ? null : parseOpencodeV2Model(model);
+    if (model !== undefined && requested === null) {
+      throw modelLaunchRefusal(`"${model}" is not providerID/modelID#variant`);
+    }
     // Issue #2939: the file that answered as V2 is the file the line runs.
     const executable = (await resolveOpencodeV2Executable()).executable;
     if (!executable) {
@@ -324,6 +388,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
     if (exists) {
       await this.reconcileExistingSession(sessionName, worktreePath, geometry);
       if (await this.isToolLive(sessionName, { confirm: true })) {
+        // Issue #4775 PR2: a TUI already up was not opened on a conversation with this model.
+        if (requested !== null) throw modelLaunchRefusal('the TUI is already running; stop it and send again');
         await resumeOpencodeV2EventStream(target, worktreePath);
         logger.info('opencode-v2-session-exists');
         return;
@@ -359,22 +425,83 @@ export class OpenCodeV2Tool extends BaseCLITool {
       // Issue #3981: in one writer's turn of the input lock; the readiness
       // wait below stays outside it.
       const launchCommand = buildAgentLaunchCommandLine({ target, executablePath: executable.path, worktreePath });
+      // Issue #4775 PR2: a model launch needs the wrapper (its own server) and hands
+      // it a session file, removed first so an earlier launch's is never read.
+      let plan: { file: string; port: number; model: OpencodeV2ModelRef } | null = null;
+      if (requested !== null) {
+        if (port === null || !WRAPPER_LINE.test(launchCommand)) {
+          throw modelLaunchRefusal('the instance has no server of its own (standalone launch)');
+        }
+        plan = { file: opencodeV2SessionFilePath(getOpencodeV2PasswordFilePath(target)), port, model: requested };
+        removeOpencodeV2SessionFile(plan.file);
+      }
+      // Issue #4775 PR2: whatever this line opens, it is not an earlier model launch's conversation.
+      modelLaunches.delete(sessionName);
       // Issue #4233: a role composed against the worktree's cwd checks it again
       // in the same turn, just before the line (unchanged) is typed.
       const recheck = launchCwdRecheck(roleLaunchCwdReaderForPane(target));
+      const launchedAt = Date.now();
       await this.typeLaunchLines(sessionName, [
         ...(recheck ? [recheck] : []),
-        withLaunchScreenCleared(launchCommand),
+        withLaunchScreenCleared(plan === null ? launchCommand : `${launchCommand} --session-file ${shellQuote(plan.file)}`),
       ]);
       // Issue #4775: a new TUI from here on — its first send waits for the model row.
       markFreshPane(sessionName);
+      if (plan !== null) {
+        const sessionId = await this.openModelConversation(target, { port: plan.port, worktreePath }, plan.model, plan.file, launchedAt);
+        modelLaunches.set(sessionName, { sessionId, model: plan.model, directory: worktreePath });
+      }
 
       await this.waitForReady(sessionName);
       await attachOpencodeV2EventStream(target);
       logger.info('started-opencode-v2-session');
     } catch (error: unknown) {
       rethrowFenceRefusal(error);
-      throw new Error(`Failed to start OpenCode V2 session: ${getErrorMessage(error)}`);
+      const wrapped = new Error(`Failed to start OpenCode V2 session: ${getErrorMessage(error)}`);
+      // Issue #4775 PR2: a refused model launch keeps its code through the wrap.
+      if ((error as { code?: unknown }).code === OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE) {
+        throw Object.assign(wrapped, { code: OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE });
+      }
+      throw wrapped;
+    }
+  }
+
+  /**
+   * The model launch's own steps, after its line (Issue #4775 PR2): wait for the
+   * server to list the model, create the conversation with it ONCE, and hand the
+   * wrapper its ID only when the server answered that model. Any other end
+   * hands the wrapper a refusal — it exits without opening the TUI, so the TUI
+   * is never opened on the default model instead — and throws.
+   *
+   * @returns The conversation's ID, as the server returned it
+   * @throws The model launch's refusal
+   */
+  private async openModelConversation(
+    target: ReturnType<typeof opencodeV2Target>,
+    where: { port: number; worktreePath: string },
+    requested: OpencodeV2ModelRef,
+    sessionFile: string,
+    launchedAt: number
+  ): Promise<string> {
+    let handed = false;
+    try {
+      const password = readOpencodeV2Password(target);
+      if (password === null) throw modelLaunchRefusal("the instance's server password could not be read");
+      const server: OpencodeV2ServerRef = { port: where.port, password, directory: where.worktreePath };
+      if (!(await waitForOpencodeV2ModelListed(server, requested, launchedAt))) {
+        throw modelLaunchRefusal(
+          `the server did not list ${requested.providerID}/${requested.id} with variant ${requested.variant} in time`
+        );
+      }
+      // The one POST of this launch (never repeated). Not under a fence gate: the
+      // fence's guard pins which files gate which calls (send-fence-ledger-4534).
+      const created = await createOpencodeV2Session(server, requested);
+      if (!created.ok) throw modelLaunchRefusal(created.reason);
+      writeOpencodeV2SessionFile(sessionFile, created.id);
+      handed = true;
+      return created.id;
+    } finally {
+      if (!handed) writeOpencodeV2SessionFile(sessionFile, OPENCODE_V2_SESSION_FILE_REFUSED);
     }
   }
 
@@ -535,6 +662,48 @@ export class OpenCodeV2Tool extends BaseCLITool {
     };
   }
 
+  /** The server a model launch's checks read (Issue #4775 PR2), or null when its port or password is gone. */
+  private modelLaunchServer(worktreeId: string, instanceId: string | undefined, launch: OpencodeV2ModelLaunch): OpencodeV2ServerRef | null {
+    const target = opencodeV2Target(worktreeId, instanceId);
+    const port = getAssignedOpencodeV2Port(target);
+    const password = readOpencodeV2Password(target);
+    return port === null || password === null ? null : { port, password, directory: launch.directory };
+  }
+
+  /**
+   * Right before the first key on a pane a `--model` launch opened (Issue #4775
+   * PR2): the conversation reads the model (`GET /api/session/{id}`), and the
+   * composer's model row is there and does not read `(unavailable)`. The width
+   * and the display name are not compared (40 columns drop the provider).
+   *
+   * @throws Error with `code` {@link OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE} — nothing typed
+   */
+  private async confirmModelBeforeKeys(
+    sessionName: string,
+    server: OpencodeV2ServerRef | null,
+    launch: OpencodeV2ModelLaunch
+  ): Promise<void> {
+    const sameModel = server !== null && (await confirmOpencodeV2SessionModel(server, launch.sessionId, launch.model));
+    let row: string | null = null;
+    try {
+      row = readOpencodeV2ModelRow(stripAnsi(await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES)));
+    } catch {
+      // An unreadable frame: no row.
+    }
+    const rowShown = row !== null && !row.includes('(unavailable)');
+    if (sameModel && rowShown) return;
+    logger.warn('opencode-v2-session-model-unconfirmed', { sessionName, sameModel, rowShown });
+    throw Object.assign(
+      new Error(
+        `The OpenCode V2 conversation ${launch.sessionId} could not be confirmed on ` +
+          `${launch.model.providerID}/${launch.model.id}#${launch.model.variant} right before typing ` +
+          `(${sameModel ? 'the model row is missing or unavailable' : 'the server did not read that model'}), ` +
+          'so nothing was typed (Issue #4775). Stop the session and send again with --model.'
+      ),
+      { code: OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE }
+    );
+  }
+
   async sendMessage(worktreeId: string, message: string, instanceId?: string): Promise<void> {
     const sessionName = this.getSessionName(worktreeId, instanceId);
 
@@ -544,6 +713,10 @@ export class OpenCodeV2Tool extends BaseCLITool {
       await this.waitForComposer(sessionName);
       // Issue #4775: outside the input lock; null for a pane no launch of ours marked.
       const readiness = await this.settleFreshModelRow(sessionName);
+      // Issue #4775 PR2: a pane a `--model` launch opened confirms the model right before the first key.
+      const launch = modelLaunches.get(sessionName);
+      const server = launch === undefined ? null : this.modelLaunchServer(worktreeId, instanceId, launch);
+      if (launch !== undefined) await this.confirmModelBeforeKeys(sessionName, server, launch);
       await sendMessageWithSubmitVerification({
         sessionName,
         message: toOpencodeV2ComposerText(message),
@@ -552,6 +725,18 @@ export class OpenCodeV2Tool extends BaseCLITool {
         ...(readiness !== null ? { readiness } : {}),
       });
       invalidateCache(sessionName);
+      // Issue #4775 PR2: typed into that conversation; a model that does not read the same again is not `sent`.
+      if (launch !== undefined && !(server !== null && (await confirmOpencodeV2SessionModel(server, launch.sessionId, launch.model)))) {
+        logger.warn('opencode-v2-session-model-after-send', { sessionName });
+        throw Object.assign(
+          new Error(
+            `The body was typed into the OpenCode V2 conversation ${launch.sessionId}, but its model did not read ` +
+              `${launch.model.providerID}/${launch.model.id}#${launch.model.variant} afterwards (Issue #4775). ` +
+              'Check the pane (`commandmate capture <worktree-id> --pane`) before sending again.'
+          ),
+          { code: OPENCODE_V2_SESSION_MODEL_AFTER_SEND_CODE }
+        );
+      }
       logger.info('sent-message-to-opencode-v2-session');
     } catch (error: unknown) {
       rethrowFenceRefusal(error);
@@ -611,6 +796,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
     } finally {
       // Issue #4775: whatever the stop did, the next launch is a new TUI with its own mark.
       dropFreshPane(sessionName);
+      // Issue #4775 PR2: and the pane no longer holds the model launch's conversation.
+      modelLaunches.delete(sessionName);
       await releaseOpencodeV2Server(target);
     }
   }

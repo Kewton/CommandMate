@@ -199,6 +199,27 @@ export const OPENCODE_V2_MODEL_SETTLE_MAX_MS = 15000;
 export const OPENCODE_V2_MODEL_POLL_MS = 500;
 
 /**
+ * Upper bound (ms) on a `--model` launch's wait for `GET /api/model` to list
+ * the requested providerID/id with its variant, counted from the launch line
+ * (Issue #4775 PR2). Past it nothing is created and nothing typed: the launch
+ * is refused (`opencode-v2-model-launch-refused`) and the wrapper exits without
+ * opening the TUI. Observed on one machine (v2.4.4): listed 0.86 s after the
+ * server answered.
+ * Site: opencode-v2 launchSession().
+ */
+export const OPENCODE_V2_MODEL_LIST_MAX_MS = 20000;
+
+/** Interval (ms) between that wait's reads of `GET /api/model` (Issue #4775 PR2). */
+export const OPENCODE_V2_MODEL_LIST_POLL_MS = 250;
+
+/**
+ * Upper bound (ms) on one call to OpenCode V2's session API from a `--model`
+ * launch or its sends (`GET /api/model`, `POST /api/session`,
+ * `GET /api/session/{id}`; Issue #4775 PR2).
+ */
+export const OPENCODE_V2_SESSION_API_TIMEOUT_MS = 5000;
+
+/**
  * Wait (ms) between the two liveness readings that must agree before a reuse
  * path re-sends a launch command (Issue #2070).
  *

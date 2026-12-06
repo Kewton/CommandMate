@@ -43,6 +43,7 @@ import {
   CALLERS,
   NAME_ROW,
   PLAIN_SERIES,
+  LIST_POLL_MIN_MS,
   STALE_SESSION_ID,
   STORIES,
   STORY_IDS,
@@ -79,7 +80,17 @@ const h = vi.hoisted(() => {
   fs.mkdirSync(state);
   const saved = { HOME: process.env.HOME };
   process.env.HOME = home;
-  return { root, wt, state, saved, port: 4321 as number | null };
+  return {
+    root, wt, state, saved,
+    port: 4321 as number | null,
+    /** A reserved port whose line still fell back to standalone (A5b). */
+    degraded: false,
+    /** Building the launch line throws (A17b). */
+    lineFails: false,
+    /** How many password reads succeed (null: all), and how many were made. */
+    passwordReads: null as number | null,
+    reads: 0,
+  };
 });
 
 vi.mock('child_process', async () => (await import('../../guards/send-fence-process')).fakeChildProcess());
@@ -103,7 +114,10 @@ vi.mock('@/lib/hooks/sources/opencode-v2/runtime', () => ({
 vi.mock('@/lib/hooks/sources/opencode-v2/ports', () => ({ getAssignedOpencodeV2Port: vi.fn(() => h.port) }));
 vi.mock('@/lib/hooks/sources/opencode-v2/secrets', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/hooks/sources/opencode-v2/secrets')>()),
-  readOpencodeV2Password: vi.fn(() => 'pw-4775'),
+  readOpencodeV2Password: vi.fn(() => {
+    const n = h.reads++;
+    return h.passwordReads === null || n < h.passwordReads ? 'pw-4775' : null;
+  }),
   getOpencodeV2PasswordFilePath: vi.fn((target: { instanceId?: string }) => `${h.state}/${target.instanceId ?? 'opencode-v2'}.password`),
 }));
 vi.mock('@/lib/cli-tools/opencode-executable', async (importOriginal) => ({
@@ -117,9 +131,12 @@ vi.mock('@/lib/session/agent-session-lifecycle', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/session/agent-session-lifecycle')>()),
   beginAgentSession: vi.fn(() => undefined),
   // The wrapper's line when a port is assigned (as `prepareOpencodeV2Launch` builds it), else standalone.
-  buildAgentLaunchCommandLine: vi.fn(() =>
-    h.port !== null ? `OCV2-LAUNCH-4775 --port ${h.port} --password-file '/fake/pw' --directory '/fake/wt'` : 'OCV2-LAUNCH-4775 --standalone /fake/wt'
-  ),
+  buildAgentLaunchCommandLine: vi.fn(() => {
+    if (h.lineFails) throw new Error('the launch line could not be built');
+    return h.port !== null && !h.degraded
+      ? `OCV2-LAUNCH-4775 --port ${h.port} --password-file '/fake/pw' --directory '/fake/wt'`
+      : 'OCV2-LAUNCH-4775 --standalone /fake/wt';
+  }),
 }));
 
 vi.mock('@/lib/db/db-instance', () => {
@@ -156,7 +173,7 @@ import { world, resetWorld, addPane, type Out } from '../../guards/send-fence-pr
 import { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
 import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
 import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
-import { classifySendFailure, clearSendAttempts } from '@/lib/session/send-attempt-state';
+import { classifySendFailure, clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { upsertWorktree } from '@/lib/db';
 import type { Worktree } from '@/types/models';
@@ -165,6 +182,7 @@ import type { SendOptions } from '@/cli/types';
 import { POST as sendRoutePost } from '@/app/api/worktrees/[id]/send/route';
 import { POST as terminalRoutePost } from '@/app/api/worktrees/[id]/terminal/route';
 import { validateSendModel as serverValidateSendModel } from '@/app/api/worktrees/[id]/send/send-request';
+import { refuseModelOnRunningSession } from '@/app/api/worktrees/[id]/send/send-session-start';
 import { validateSendModel as cliValidateSendModel } from '@/cli/commands/send-validation';
 import { defersAutoYes } from '@/cli/commands/send-action-support';
 
@@ -222,6 +240,9 @@ interface RowState {
   gets: number;
   lines: boolean[];
   tuis: Array<string | null>;
+  handoffs: string[];
+  /** When each `GET /api/model` came in (fake time). */
+  listCalls: number[];
   keys: string[];
 }
 
@@ -262,6 +283,7 @@ function pollWrapper(sim: PaneSim): void {
     const content = readFileSync(file, 'utf8').trim();
     unlinkSync(file);
     sim.awaiting = null;
+    row.handoffs.push(content);
     if (/^ses[A-Za-z0-9_]+$/.test(content)) {
       row.tuis.push(content);
       sim.tuiAt = Date.now();
@@ -336,23 +358,33 @@ const getAt = (gets: readonly GetAnswer[], i: number): GetAnswer => gets[Math.mi
 /** The fake OpenCode V2 server (only what the launch and the checks call). */
 async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
   for (const sim of panes.values()) pollWrapper(sim);
+  const { pathname } = new URL(url);
+  const method = (init?.method ?? 'GET').toUpperCase();
+  if (row !== null && pathname === '/api/model') row.listCalls.push(Date.now());
   await delay(20);
   if (row === null) throw new TypeError('fetch failed');
   const story = STORIES[row.story];
-  const { pathname } = new URL(url);
-  const method = (init?.method ?? 'GET').toUpperCase();
   // The server answers from 300 ms after the launch line.
   if (row.lineAt === null || Date.now() - row.lineAt < 300) throw new TypeError('fetch failed');
   if (pathname === '/api/model' && method === 'GET') {
     const [filler, target] = fx().models.body.data;
     const listed = story.listAt !== null && Date.now() - row.lineAt >= story.listAt;
-    const shown = { ...target, variants: story.listedVariant ? target.variants : ['low', 'high'] };
+    const variants = story.listedVariant ? target.variants : ['low', 'high'];
+    const shown: Record<string, unknown> =
+      story.listing === 'other-provider'
+        ? { ...target, providerID: 'openrouter', variants }
+        : story.listing === 'other-id'
+          ? { ...target, id: 'deepseek-v4.1-pro', modelID: 'deepseek-v4.1-pro', variants }
+          : story.listing === 'no-variants'
+            ? Object.fromEntries(Object.entries(target).filter(([k]) => k !== 'variants'))
+            : { ...target, variants };
     return json(200, { location: {}, data: listed ? [filler, shown] : [filler] });
   }
   if (pathname === '/api/session' && method === 'POST') {
     const body = JSON.parse(String(init?.body ?? '{}')) as { model?: unknown; location?: { directory?: unknown } };
     const directory = body.location?.directory;
-    row.posts.push({ model: body.model, directory: directory === h.wt ? 'WORKTREE' : directory });
+    const headers = new Headers(init?.headers);
+    row.posts.push({ model: body.model, directory: directory === h.wt ? 'WORKTREE' : directory, type: headers.get('content-type') });
     const created = fx().create.response as { id: string; model: Record<string, unknown> };
     switch (story.post) {
       case 'match':
@@ -367,6 +399,16 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
         return json(200, { ...created, id: 'xyz-1; rm -rf' });
       case 'extra-key':
         return json(200, { ...created, model: { ...created.model, name: 'DeepSeek V4.1 Flash' } });
+      case 'model-missing':
+        return json(200, Object.fromEntries(Object.entries(created).filter(([k]) => k !== 'model')));
+      case 'model-null':
+        return json(200, { ...created, model: null });
+      case 'other-id':
+        return json(200, { ...created, model: { ...created.model, id: 'deepseek-v4.1-pro' } });
+      case 'other-provider':
+        return json(200, { ...created, model: { ...created.model, providerID: 'openrouter' } });
+      case 'id-array':
+        return json(200, { ...created, id: [created.id] });
     }
   }
   const sessionPath = /^\/api\/session\/([^/]+)$/.exec(pathname);
@@ -377,6 +419,8 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     if (answer === 'mismatch') {
       return json(200, { data: { ...data, model: { id: 'gemini-4-hydrogen', providerID: 'github-copilot', variant: 'high' } } });
     }
+    if (answer === 'other-id') return json(200, { data: { ...data, id: 'ses_other000000000000000000000' } });
+    if (answer === 'match-500') return json(500, { data });
     return json(200, { data });
   }
   if (pathname === '/openapi.json') throw new TypeError('fetch failed');
@@ -452,7 +496,12 @@ async function routeSend(ctx: RowCtx, model: string | null): Promise<void> {
     code: typeof body.code === 'string' ? body.code : null,
     sendOutcome: typeof body.sendOutcome === 'string' ? body.sendOutcome : null,
     sendState: error === null ? null : /\[send state: ([a-z-]+ \([a-z0-9-]+\))/.exec(error)?.[1] ?? null,
+    recorded: null,
   };
+  if (response.status === 500) {
+    const last = getLastSendAttempt({ worktreeId: ctx.wt, cliToolId: 'opencode-v2', instanceId: INSTANCE });
+    ctx.http.recorded = last === null ? null : `${last.state} (${last.reason})`;
+  }
 }
 
 async function terminalSend(ctx: RowCtx): Promise<void> {
@@ -468,6 +517,7 @@ async function terminalSend(ctx: RowCtx): Promise<void> {
     code: typeof body.code === 'string' ? body.code : null,
     sendOutcome: null,
     sendState: typeof body.error === 'string' ? body.error : null,
+    recorded: null,
   };
 }
 
@@ -476,6 +526,10 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
   const sim: PaneSim = { session: ctx.session, tuiAt: null, series: [], awaiting: null };
   panes.set(ctx.session, sim);
   h.port = story.port ? 4321 : null;
+  h.degraded = story.degraded;
+  h.lineFails = story.lineFails;
+  h.passwordReads = story.passwordReads;
+  h.reads = 0;
   if (story.running) {
     addPane(ctx.session, 'opencode');
     sim.tuiAt = Date.now();
@@ -501,9 +555,12 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
   if (!launched) return;
   if (story.sequel === 'second-send') {
     await directSend(ctx, 'B');
-  } else if (story.sequel === 'kill-plain') {
+  } else if (story.sequel === 'kill-foreign') {
     await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
-    await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE).catch(() => undefined);
+    // Another hand brings a TUI up in a pane of that name (no launch line of this process).
+    addPane(ctx.session, 'opencode');
+    sim.tuiAt = Date.now();
+    sim.series = [[0, { kind: 'row', row: NAME_ROW }]];
     await directSend(ctx, 'B');
   } else if (story.sequel === 'exit-plain') {
     // The TUI exits: the pane is back at its shell, and the next send relaunches it (no model).
@@ -532,14 +589,18 @@ async function runLaunch(r: Record<string, unknown>): Promise<LaunchObservation>
   const wt = `wt4775m${++rowNo}`;
   const tool = new OpenCodeV2Tool();
   const ctx: RowCtx = { wt, caller, tool, session: tool.getSessionName(wt, INSTANCE), start: null, results: [], http: undefined };
-  row = { story, lineAt: null, posts: [], gets: 0, lines: [], tuis: [], keys: [] };
+  row = { story, lineAt: null, posts: [], gets: 0, lines: [], tuis: [], handoffs: [], listCalls: [], keys: [] };
   if (caller === 'route' || caller === 'terminal') await setupDb(wt);
   rowStart = Date.now();
   await drive(script(ctx, story));
+  // The wrapper's next poll (every 100 ms): what was handed last is read too.
+  for (const sim of panes.values()) pollWrapper(sim);
   const observation: LaunchObservation = {
     lines: row.lines,
     posts: row.posts,
     tuis: row.tuis,
+    handoffs: row.handoffs,
+    listPolledFast: row.listCalls.some((t, i) => i > 0 && t - row!.listCalls[i - 1] < LIST_POLL_MIN_MS),
     start: caller === 'route' ? null : ctx.start,
     results: ctx.results,
     keys: row.keys,
@@ -561,6 +622,10 @@ beforeEach(() => {
   panes.clear();
   row = null;
   h.port = 4321;
+  h.degraded = false;
+  h.lineFails = false;
+  h.passwordReads = null;
+  h.reads = 0;
   rmSync(h.state, { recursive: true, force: true });
   mkdirSync(h.state, { recursive: true });
   installWorld();
@@ -618,7 +683,9 @@ async function runValidation(r: Record<string, unknown>): Promise<ValidationObse
   }
   const response = serverValidateSendModel(value, agent as CLIToolType);
   const server = response === null ? null : { status: response.status, code: ((await response.json()) as { code?: string }).code ?? null };
-  return { cli, server, defers: defersAutoYes({ model: value } as SendOptions, agent) };
+  const refusal = refuseModelOnRunningSession(value, agent as CLIToolType, true);
+  const running = refusal === null ? null : { status: refusal.status, code: ((await refusal.json()) as { code?: string }).code ?? null };
+  return { cli, server, defers: defersAutoYes({ model: value } as SendOptions, agent), running };
 }
 
 defineTableTest<ValidationObservation>({

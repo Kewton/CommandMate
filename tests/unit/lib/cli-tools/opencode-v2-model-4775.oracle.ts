@@ -15,23 +15,35 @@
  *  - A2  `--model` to a running opencode-v2 session is refused: route 400 `model_refused`; nothing typed, no POST.
  *  - A3  a driver start with a model on a pane whose TUI is already up is refused (never "reused" as if the model held).
  *  - A4  without `--model` the launch is today's: the line carries no `--session-file`, no POST, the TUI opens with no session.
- *  - A5  a model launch needs the wrapper (a server port): a standalone launch is refused before any launch line.
+ *  - A5  a model launch needs the wrapper (a server port): a standalone launch is refused before any launch line ...
+ *  - A5b ... also when a port was reserved but the line fell back to standalone (no launch script / password file).
  *  - A6  the model launch's line carries `--session-file`.
  *  - A7  a session file left by an earlier launch is removed before the line (the wrapper must not read it).
- *  - A8  POST waits until `GET /api/model` lists the providerID/id ...
- *  - A9  ... with the requested variant in its `variants` ...
+ *  - A8  POST waits until `GET /api/model` lists the providerID/id (both on ONE entry: another provider's entry with
+ *        that id, or the provider's entry with another id, is not it) ...
+ *  - A8b ... polled no faster than every 250 ms ...
+ *  - A9  ... with the requested variant in its `variants` (an entry without a `variants` list does not list it) ...
  *  - A10 ... until a deadline of 20 000 ms after the line; past it: refused, no POST.
  *  - A11 POST /api/session at most once per launch (no retry on a failure, a mismatch, a network error).
- *  - A12 the POST body's `model` is `{id, providerID, variant}` of the request and `location.directory` the worktree.
- *  - A13 the TUI is opened only when the response's `model` is the request's ...
- *  - A14 ... and its `id` is a session ID (`ses…`) ...
+ *  - A12 the POST body's `model` is `{id, providerID, variant}` of the request and `location.directory` the worktree,
+ *        sent as JSON (`Content-Type: application/json`).
+ *  - A12b the server's password is read for the launch's calls; unreadable → refused, no POST.
+ *  - A13 the TUI is opened only when the response's `model` is the request's (its id, its providerID and its variant,
+ *        each; a missing or null `model` is not) ...
+ *  - A14 ... and its `id` is a session ID (`ses…`, a string) ...
  *  - A15 ... and its `model` has the observed keys only (id, providerID, variant).
  *  - A16 the TUI is opened with the ID the server returned and with no other (`--session <id>`).
  *  - A17 a refused launch never opens the TUI (not with the default model either): not-sent
- *        `opencode-v2-model-launch-refused`, route 500 + code `OPENCODE_V2_MODEL_LAUNCH_REFUSED`.
- *  - A18 a model without `#variant` is refused before anything (route 400 `model_refused`; driver: refused, no line).
- *  - B1  right before the first key: `GET /api/session/{id}`'s `data.model` is the request's ...
- *  - B2  ... a GET that fails counts as not the same ...
+ *        `opencode-v2-model-launch-refused` (recorded as the instance's last send), route 500 + code
+ *        `OPENCODE_V2_MODEL_LAUNCH_REFUSED`; a refusal after the line hands the wrapper `refused` (it exits at once
+ *        rather than at its own timeout).
+ *  - A17b a launch failure that is not a model refusal keeps today's answer (no code; route 500 not_sent
+ *        `session-start-failed`; the driver's generic `indeterminate (send-error)`).
+ *  - A18 a model without `#variant`, or longer than 128 characters, is refused before anything (route 400
+ *        `model_refused`; driver: refused, no line).
+ *  - B1  right before the first key: `GET /api/session/{id}` answers 200 for that `data.id` with `data.model` the
+ *        request's (a 500 with that body, another conversation's id: not the same) ...
+ *  - B2  ... a GET that fails, or a server whose password can no longer be read, counts as not the same ...
  *  - B3  ... and the composer's model row exists ...
  *  - B4  ... and does not read `(unavailable)`; any of B1〜B4 missing → 0 keys, not-sent
  *        `opencode-v2-session-model-unconfirmed`. Both halves are needed (a row with B1 only, a row with B3/B4 only).
@@ -40,7 +52,7 @@
  *  - B6  after the body was typed the session's model is read again; not the same (or unreadable) → not `sent`:
  *        indeterminate `opencode-v2-session-model-after-send`.
  *  - B7  the check holds for every send to that pane while it lives (a second send is checked too).
- *  - B8  `killSession` forgets the pane's model launch (a later plain launch's sends are not checked).
+ *  - B8  `killSession` forgets the pane's model launch (a TUI another hand brings up in that pane later is not checked).
  *  - B9  a launch without a model forgets it as well (a relaunch after the TUI exited).
  *
  *  Validation table (`VALIDATION_*`, agent × value):
@@ -48,6 +60,9 @@
  *  - V2  CLI and server refuse a value without `#variant`, or not of that form, for opencode-v2.
  *  - V3  every other agent is judged as before (copilot / claude / antigravity by their own pattern, the rest refused).
  *  - V4  `defersAutoYes` does not defer for opencode-v2 (it stays as for claude); copilot / antigravity still defer.
+ *  - V5  a value longer than 128 characters is refused for opencode-v2 (CLI and server).
+ *  - V6  a running session refuses `--model` (400 `model_refused`) for antigravity / claude (today) and opencode-v2;
+ *        not for copilot (it switches in the session).
  *
  * Not observable, left out of the table (PR body): the POST body's fields other than `model` and
  * `location.directory`; the internal API's fields other than `model` and `id`; log wording (only results are
@@ -58,6 +73,9 @@
 export const MODEL = 'opencode-go/deepseek-v4.1-flash#max';
 export const MODEL_OBJECT = { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' } as const;
 export const MODEL_NO_VARIANT = 'opencode-go/deepseek-v4.1-flash';
+/** 129 characters, of the form otherwise (A18 / V5). */
+export const MODEL_TOO_LONG = `opencode-go/${'m'.repeat(113)}#max`;
+const MAX_MODEL_LENGTH = 128;
 /** The session ID the server returned (create.json). */
 export const SESSION_ID = 'ses_db69249ebffepfjN0lm8rUDtR7';
 /** A session ID an earlier launch left in the session file (A7). */
@@ -69,12 +87,17 @@ export const FALLBACK_ROW = 'Build · Gemini 4 Hydrogen GitHub Copilot · high';
 
 /** A10: from the launch line. */
 const LIST_DEADLINE_MS = 20000;
+/** A8b. */
+export const LIST_POLL_MIN_MS = 250;
 
 const LAUNCH_REFUSED = { state: 'not-sent', reason: 'opencode-v2-model-launch-refused' } as const;
 const LAUNCH_REFUSED_CODE = 'OPENCODE_V2_MODEL_LAUNCH_REFUSED';
 const SESSION_UNCONFIRMED = { state: 'not-sent', reason: 'opencode-v2-session-model-unconfirmed' } as const;
 const AFTER_SEND = { state: 'indeterminate', reason: 'opencode-v2-session-model-after-send' } as const;
 const MODEL_REFUSED_CODE = 'model_refused';
+const START_FAILED_DIRECT = { state: 'indeterminate', reason: 'send-error' } as const;
+const START_FAILED_RECORDED = 'not-sent (session-start-failed)';
+const REFUSED_HANDOFF = 'refused';
 
 export type Screen = { kind: 'none' } | { kind: 'boot' } | { kind: 'row'; row: string };
 export type Series = ReadonlyArray<readonly [number, Screen]>;
@@ -90,8 +113,12 @@ const UNAVAILABLE_SERIES: Series = [[0, NONE], [500, row(UNAVAILABLE_ROW)]];
 const UNAVAILABLE_THEN_NAME: Series = [[0, NONE], [500, row(UNAVAILABLE_ROW)], [1000, row(NAME_ROW)]];
 const ROWLESS_SERIES: Series = [[0, NONE], [500, BOOT]];
 
-export type GetAnswer = 'match' | 'mismatch' | 'fail';
-export type PostAnswer = 'match' | 'mismatch' | 'fail' | 'net' | 'bad-id' | 'extra-key';
+export type GetAnswer = 'match' | 'mismatch' | 'fail' | 'other-id' | 'match-500';
+export type PostAnswer =
+  | 'match' | 'mismatch' | 'fail' | 'net' | 'bad-id' | 'extra-key'
+  | 'model-missing' | 'model-null' | 'other-id' | 'other-provider' | 'id-array';
+/** How `GET /api/model` shows the requested model once it lists it. */
+export type Listing = 'target' | 'other-provider' | 'other-id' | 'no-variants';
 
 export interface Story {
   /** The `--model` value of the first send / start, or null. */
@@ -104,13 +131,20 @@ export interface Story {
   listAt: number | null;
   /** Whether that listing carries the requested variant. */
   listedVariant: boolean;
+  listing: Listing;
+  /** A port was reserved, but the line fell back to standalone (A5b). */
+  degraded: boolean;
+  /** Building the launch line throws (A17b). */
+  lineFails: boolean;
+  /** How many reads of the server's password succeed (null: all). */
+  passwordReads: number | null;
   post: PostAnswer;
   /** `GET /api/session/{id}`'s answers in call order (the last one repeats). */
   gets: readonly GetAnswer[];
   /** The screens of a TUI opened by the model launch, from its start. */
   tui: Series;
   staleFile: boolean;
-  sequel: 'none' | 'second-send' | 'kill-plain' | 'exit-plain';
+  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain';
 }
 
 const BASE: Story = {
@@ -119,6 +153,10 @@ const BASE: Story = {
   port: true,
   listAt: 900,
   listedVariant: true,
+  listing: 'target',
+  degraded: false,
+  lineFails: false,
+  passwordReads: null,
   post: 'match',
   gets: ['match', 'match'],
   tui: NAME_SERIES,
@@ -135,23 +173,38 @@ const STORY_DEFS = {
   'model-listed-past-deadline': { ...BASE, listAt: 21000 },
   'model-variant-unlisted': { ...BASE, listedVariant: false },
   'model-variantless': { ...BASE, model: MODEL_NO_VARIANT },
+  'model-too-long': { ...BASE, model: MODEL_TOO_LONG },
   'model-standalone': { ...BASE, port: false },
+  'model-degraded-standalone': { ...BASE, degraded: true },
+  'model-no-password': { ...BASE, passwordReads: 0 },
+  'list-other-provider': { ...BASE, listing: 'other-provider' },
+  'list-other-id': { ...BASE, listing: 'other-id' },
+  'list-no-variants': { ...BASE, listing: 'no-variants' },
   'model-running': { ...BASE, running: true },
   'post-mismatch': { ...BASE, post: 'mismatch' },
   'post-fail': { ...BASE, post: 'fail' },
   'post-net': { ...BASE, post: 'net' },
   'post-bad-id': { ...BASE, post: 'bad-id' },
   'post-extra-key': { ...BASE, post: 'extra-key' },
+  'post-model-missing': { ...BASE, post: 'model-missing' },
+  'post-model-null': { ...BASE, post: 'model-null' },
+  'post-other-id': { ...BASE, post: 'other-id' },
+  'post-other-provider': { ...BASE, post: 'other-provider' },
+  'post-id-array': { ...BASE, post: 'id-array' },
+  'plain-launch-fails': { ...BASE, model: null, lineFails: true },
   'stale-session-file': { ...BASE, staleFile: true, listAt: 3000 },
   'get-mismatch': { ...BASE, gets: ['mismatch'] },
   'get-fail': { ...BASE, gets: ['fail'] },
+  'get-other-id': { ...BASE, gets: ['other-id'] },
+  'get-500-with-body': { ...BASE, gets: ['match-500'] },
+  'password-gone-before-send': { ...BASE, passwordReads: 1 },
   'row-unavailable': { ...BASE, tui: UNAVAILABLE_SERIES },
   'row-none': { ...BASE, tui: ROWLESS_SERIES },
   'row-unavailable-then-name': { ...BASE, tui: UNAVAILABLE_THEN_NAME },
   'after-send-mismatch': { ...BASE, gets: ['match', 'mismatch'] },
   'after-send-fail': { ...BASE, gets: ['match', 'fail'] },
   'second-send-mismatch': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'second-send' },
-  'kill-then-plain': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'kill-plain' },
+  'kill-then-foreign': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'kill-foreign' },
   'exit-then-plain': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'exit-plain' },
 } satisfies Record<string, Story>;
 
@@ -180,8 +233,12 @@ export type Outcome = 'ok' | 'sent' | { state: string; reason: string };
 export interface LaunchObservation {
   /** Per launch line typed: whether it carried `--session-file`. */
   lines: boolean[];
-  /** POST /api/session bodies: their `model` and `location.directory`. */
-  posts: Array<{ model: unknown; directory: unknown }>;
+  /** POST /api/session bodies: their `model` and `location.directory`, and the request's Content-Type. */
+  posts: Array<{ model: unknown; directory: unknown; type: string | null }>;
+  /** What the wrapper read from its session file, per read (A16 / A17). */
+  handoffs: string[];
+  /** Whether two `GET /api/model` calls came less than {@link LIST_POLL_MIN_MS} apart (A8b). */
+  listPolledFast: boolean;
   /** Per TUI started: the `--session` it was given (null: none). */
   tuis: Array<string | null>;
   /** direct / terminal: the first start's outcome. */
@@ -190,12 +247,23 @@ export interface LaunchObservation {
   results: Array<{ send: string; outcome: Outcome }>;
   /** Keys typed into the pane other than launch lines. */
   keys: string[];
-  http?: { status: number; code: string | null; sendOutcome: string | null; sendState: string | null };
+  http?: {
+    status: number;
+    code: string | null;
+    sendOutcome: string | null;
+    sendState: string | null;
+    /** route, on a 500: the instance's last recorded send (`state (reason)`); otherwise null. */
+    recorded: string | null;
+  };
 }
 
 const BODY = (name: string): string[] => [`text:body-${name}`, 'Enter'];
-const EXIT_KEYS = ['text:/exit', 'Enter'];
+/** `killSession` types `/exit` as keys (not literal), then Enter. */
+const EXIT_KEYS = ['/exit', 'Enter'];
 const same = (a: GetAnswer | undefined): boolean => a === 'match';
+const validForm = (m: string | null): boolean => m !== null && m.length <= MAX_MODEL_LENGTH && /^[^/#\s]+\/[^#\s]+#[^#\s]+$/.test(m);
+/** Whether the n-th password read (0-based) succeeds. */
+const passwordAt = (s: Story, n: number): boolean => s.passwordReads === null || n < s.passwordReads;
 const getAt = (s: Story, i: number): GetAnswer => s.gets[Math.min(i, s.gets.length - 1)];
 
 /** The last row the TUI shows (the one a send ends up reading). */
@@ -205,22 +273,26 @@ function finalRow(series: Series): string | null {
 }
 
 /** The model launch's own steps (A5〜A17): what was posted, whether the TUI opened. */
-function modelLaunch(s: Story): { lines: boolean[]; posts: LaunchObservation['posts']; tuis: Array<string | null>; ok: boolean } {
-  const validForm = /^[^/#\s]+\/[^#\s]+#[^#\s]+$/.test(s.model ?? '');
-  if (!validForm) return { lines: [], posts: [], tuis: [], ok: false }; // A18
-  if (!s.port) return { lines: [], posts: [], tuis: [], ok: false }; // A5
-  const listed = s.listAt !== null && s.listAt <= LIST_DEADLINE_MS && s.listedVariant; // A8〜A10
-  if (!listed) return { lines: [true], posts: [], tuis: [], ok: false };
-  const posts = [{ model: { ...MODEL_OBJECT }, directory: 'WORKTREE' }]; // A11, A12
+function modelLaunch(s: Story): { lines: boolean[]; posts: LaunchObservation['posts']; tuis: Array<string | null>; handoffs: string[]; ok: boolean } {
+  const none = { lines: [], posts: [], tuis: [], handoffs: [], ok: false };
+  if (!validForm(s.model)) return none; // A18
+  if (!s.port || s.degraded) return none; // A5, A5b
+  const refused = { lines: [true], posts: [], tuis: [], handoffs: [REFUSED_HANDOFF], ok: false }; // A17
+  if (!passwordAt(s, 0)) return refused; // A12b
+  const listed = s.listAt !== null && s.listAt <= LIST_DEADLINE_MS && s.listedVariant && s.listing === 'target'; // A8〜A10
+  if (!listed) return refused;
+  const posts = [{ model: { ...MODEL_OBJECT }, directory: 'WORKTREE', type: 'application/json' }]; // A11, A12
   const ok = s.post === 'match'; // A13〜A15
-  return { lines: [true], posts, tuis: ok ? [SESSION_ID] : [], ok }; // A16, A17
+  return { lines: [true], posts, tuis: ok ? [SESSION_ID] : [], handoffs: [ok ? SESSION_ID : REFUSED_HANDOFF], ok }; // A16, A17
 }
 
 /** One checked send on a model-launched pane (B1〜B6), with the GET index it starts at. */
-function checkedSend(s: Story, name: string, getIndex: number): { outcome: Outcome; keys: string[]; gets: number } {
+function checkedSend(s: Story, name: string, getIndex: number, passwordRead: number): { outcome: Outcome; keys: string[]; gets: number } {
   const r = finalRow(s.tui);
   const rowOk = r !== null && !r.includes('(unavailable)'); // B3, B4 (B5: the final row is what PR1 settles on)
-  if (!same(getAt(s, getIndex)) || !rowOk) return { outcome: SESSION_UNCONFIRMED, keys: [], gets: 1 }; // B1, B2
+  const readable = passwordAt(s, passwordRead); // B2: no password, no GET
+  const gets = readable ? 1 : 0;
+  if (!readable || !same(getAt(s, getIndex)) || !rowOk) return { outcome: SESSION_UNCONFIRMED, keys: [], gets }; // B1, B2
   const after = getAt(s, getIndex + 1);
   return { outcome: same(after) ? 'sent' : AFTER_SEND, keys: BODY(name), gets: 2 }; // B6
 }
@@ -229,6 +301,7 @@ interface Built {
   lines: boolean[];
   posts: LaunchObservation['posts'];
   tuis: Array<string | null>;
+  handoffs: string[];
   /** The first send's (or start's) outcome, before the caller shapes it. */
   first: { start: Outcome; send: Outcome | null };
   sequel: Array<{ send: string; outcome: Outcome }>;
@@ -238,28 +311,28 @@ interface Built {
 function build(s: Story): Built {
   if (s.running) {
     // A2 / A3 (direct: a start with a model on a live pane). Without a model: a plain send.
-    if (s.model !== null) return { lines: [], posts: [], tuis: [], first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
-    return { lines: [], posts: [], tuis: [], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
+    if (s.model !== null) return { lines: [], posts: [], tuis: [], handoffs: [], first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
+    return { lines: [], posts: [], tuis: [], handoffs: [], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
   }
   if (s.model === null) {
+    // A17b: the line could not be built; today's failure.
+    if (s.lineFails) return { lines: [], posts: [], tuis: [], handoffs: [], first: { start: START_FAILED_DIRECT, send: null }, sequel: [], keys: [] };
     // A4: today's launch, PR1's wait, sent.
-    return { lines: [false], posts: [], tuis: [null], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
+    return { lines: [false], posts: [], tuis: [null], handoffs: [], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
   }
   const launch = modelLaunch(s);
   if (!launch.ok) {
-    return { lines: launch.lines, posts: launch.posts, tuis: launch.tuis, first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
+    return { lines: launch.lines, posts: launch.posts, tuis: launch.tuis, handoffs: launch.handoffs, first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
   }
-  const a = checkedSend(s, 'A', 0);
+  const a = checkedSend(s, 'A', 0, 1);
   const out: Built = { ...launch, first: { start: 'ok', send: a.outcome }, sequel: [], keys: [...a.keys] };
   if (s.sequel === 'second-send') {
-    const b = checkedSend(s, 'B', a.gets); // B7
+    const b = checkedSend(s, 'B', a.gets, 2); // B7
     out.sequel.push({ send: 'B', outcome: b.outcome });
     out.keys.push(...b.keys);
-  } else if (s.sequel === 'kill-plain') {
-    // B8: stopped, then a plain launch (PR1's series) and a send that is not checked.
+  } else if (s.sequel === 'kill-foreign') {
+    // B8: stopped, then a TUI another hand brought up in that pane (no launch line of ours): not checked.
     out.keys.push(...EXIT_KEYS, ...BODY('B'));
-    out.lines.push(false);
-    out.tuis.push(null);
     out.sequel.push({ send: 'B', outcome: 'sent' });
   } else if (s.sequel === 'exit-plain') {
     // B9: the TUI exited; the plain send relaunches without a model and is not checked.
@@ -280,7 +353,7 @@ export function expectedLaunch(r: Record<string, unknown>): LaunchObservation {
   const id = r.story as StoryId;
   const s = STORIES[id];
   const b = build(s);
-  const base = { lines: b.lines, posts: b.posts, tuis: b.tuis, keys: b.keys };
+  const base = { lines: b.lines, posts: b.posts, tuis: b.tuis, handoffs: b.handoffs, listPolledFast: false, keys: b.keys };
   if (caller === 'direct') {
     const results = b.first.send === null ? [] : [{ send: 'A', outcome: b.first.send }];
     return { ...base, start: b.first.start, results: [...results, ...b.sequel] };
@@ -292,19 +365,23 @@ export function expectedLaunch(r: Record<string, unknown>): LaunchObservation {
       start: b.first.start,
       results: b.sequel,
       http: failed
-        ? { status: 500, code: null, sendOutcome: null, sendState: 'Failed to send command to terminal' }
-        : { status: 200, code: null, sendOutcome: null, sendState: null },
+        ? { status: 500, code: null, sendOutcome: null, sendState: 'Failed to send command to terminal', recorded: null }
+        : { status: 200, code: null, sendOutcome: null, sendState: null, recorded: null },
     };
   }
   // route: `POST /api/worktrees/[id]/send` starts by itself.
-  const variantless = s.model !== null && !/#/.test(s.model);
-  if (s.model !== null && (s.running || variantless)) {
+  if (s.model !== null && (s.running || !validForm(s.model))) {
     // A2 / A18: refused before anything (400 model_refused).
-    return { ...base, lines: [], posts: [], tuis: [], keys: [], start: null, results: [], http: { status: 400, code: MODEL_REFUSED_CODE, sendOutcome: 'not_sent', sendState: null } };
+    return { ...base, lines: [], posts: [], tuis: [], handoffs: [], keys: [], start: null, results: [], http: { status: 400, code: MODEL_REFUSED_CODE, sendOutcome: 'not_sent', sendState: null, recorded: null } };
+  }
+  if (b.first.send === null && s.model === null) {
+    // A17b: today's start failure.
+    return { ...base, start: null, results: [], http: { status: 500, code: null, sendOutcome: 'not_sent', sendState: null, recorded: START_FAILED_RECORDED } };
   }
   if (b.first.send === null) {
     // A17: the launch refused; route 500 with the code.
-    return { ...base, start: null, results: [], http: { status: 500, code: LAUNCH_REFUSED_CODE, sendOutcome: 'not_sent', sendState: stateText(LAUNCH_REFUSED) } };
+    const refused = stateText(LAUNCH_REFUSED);
+    return { ...base, start: null, results: [], http: { status: 500, code: LAUNCH_REFUSED_CODE, sendOutcome: 'not_sent', sendState: refused, recorded: refused } };
   }
   const sent = b.first.send === 'sent';
   const sendOutcome = sent ? null : typeof b.first.send === 'object' && b.first.send.state === 'not-sent' ? 'not_sent' : 'unknown';
@@ -312,7 +389,9 @@ export function expectedLaunch(r: Record<string, unknown>): LaunchObservation {
     ...base,
     start: null,
     results: b.sequel,
-    http: sent ? { status: 201, code: null, sendOutcome: null, sendState: null } : { status: 500, code: null, sendOutcome, sendState: stateText(b.first.send) },
+    http: sent
+      ? { status: 201, code: null, sendOutcome: null, sendState: null, recorded: null }
+      : { status: 500, code: null, sendOutcome, sendState: stateText(b.first.send), recorded: stateText(b.first.send) },
   };
 }
 
@@ -322,13 +401,14 @@ export function expectedLaunch(r: Record<string, unknown>): LaunchObservation {
 
 export type Agent = 'opencode-v2' | 'copilot' | 'claude' | 'antigravity' | 'opencode' | 'codex';
 export const AGENTS: readonly Agent[] = ['opencode-v2', 'copilot', 'claude', 'antigravity', 'opencode', 'codex'];
-export type ValueId = 'full' | 'no-variant' | 'bare' | 'two-hashes' | 'none';
-export const VALUE_IDS: readonly ValueId[] = ['full', 'no-variant', 'bare', 'two-hashes', 'none'];
+export type ValueId = 'full' | 'no-variant' | 'bare' | 'two-hashes' | 'too-long' | 'none';
+export const VALUE_IDS: readonly ValueId[] = ['full', 'no-variant', 'bare', 'two-hashes', 'too-long', 'none'];
 export const VALUES: Record<ValueId, string | undefined> = {
   full: MODEL,
   'no-variant': MODEL_NO_VARIANT,
   bare: 'deepseek-v4.1-flash',
   'two-hashes': 'opencode-go/deepseek#max#low',
+  'too-long': MODEL_TOO_LONG,
   none: undefined,
 };
 
@@ -339,6 +419,8 @@ export interface ValidationObservation {
   server: { status: number; code: string | null } | null;
   /** `defersAutoYes`. */
   defers: boolean;
+  /** Server, to a running session (`refuseModelOnRunningSession`): null, or the refusal's status and code. */
+  running: { status: number; code: string | null } | null;
 }
 
 /** V3: the existing patterns, as the spec's words for them ('#' is in none of the three). */
@@ -350,14 +432,16 @@ function existingAccepts(agent: Agent, value: string): boolean {
 export function expectedValidation(r: Record<string, unknown>): ValidationObservation {
   const agent = r.agent as Agent;
   const value = VALUES[r.value as ValueId];
-  if (value === undefined) return { cli: 'ok', server: null, defers: false };
-  const accepted =
-    agent === 'opencode-v2' ? /^[^/#\s]+\/[^#\s]+#[^#\s]+$/.test(value) : existingAccepts(agent, value); // V1〜V3
+  if (value === undefined) return { cli: 'ok', server: null, defers: false, running: null };
+  const accepted = agent === 'opencode-v2' ? validForm(value) : existingAccepts(agent, value); // V1〜V3, V5
+  // V6: fixed at launch for these three.
+  const fixedAtLaunch = agent === 'antigravity' || agent === 'claude' || agent === 'opencode-v2';
   // V4: copilot and antigravity arm Auto-Yes after the send; claude and opencode-v2 do not.
   const defers = agent !== 'claude' && agent !== 'opencode-v2';
   return {
     cli: accepted ? 'ok' : 2,
     server: accepted ? null : { status: 400, code: MODEL_REFUSED_CODE },
     defers,
+    running: fixedAtLaunch ? { status: 400, code: MODEL_REFUSED_CODE } : null,
   };
 }
