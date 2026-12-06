@@ -30,8 +30,10 @@ export const versionDirs = (): string[] =>
     .map((e) => e.name)
     .sort();
 
-export const pinPath = (version: string): string => path.join(LEGACY_ROOT, version, 'pin.json');
-export const readPin = (version: string): Pin => JSON.parse(fs.readFileSync(pinPath(version), 'utf8')) as Pin;
+export const pinPath = (version: string, legacyRoot: string = LEGACY_ROOT): string => path.join(legacyRoot, version, 'pin.json');
+export const readPin = (version: string, legacyRoot: string = LEGACY_ROOT): Pin => JSON.parse(fs.readFileSync(pinPath(version, legacyRoot), 'utf8')) as Pin;
+/** The entries of `dir` (S20 compares them with the table's versions). */
+export const visibleEntries = (dir: string): string[] => fs.readdirSync(dir).sort();
 /** The files of a version's directory other than pin.json. */
 export const copyFiles = (version: string): string[] =>
   fs
@@ -40,11 +42,14 @@ export const copyFiles = (version: string): string[] =>
     .sort();
 export const sha256Of = (file: string): string => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
-/** The bytes of a copy, after its sha256 is checked against pin.json (a changed copy is never loaded). */
-export function pinnedBytes(version: string, file: string): Buffer {
-  const entry = readPin(version).files[file];
+/**
+ * The bytes of a copy, after its sha256 is checked against pin.json (a changed copy is never loaded).
+ * `legacyRoot`: the tree to read (the fixtures; a test's own directory to see the check on its own).
+ */
+export function pinnedBytes(version: string, file: string, legacyRoot: string = LEGACY_ROOT): Buffer {
+  const entry = readPin(version, legacyRoot).files[file];
   if (!entry) throw new Error(`${version}/${file} is not in pin.json`);
-  const bytes = fs.readFileSync(path.join(LEGACY_ROOT, version, file));
+  const bytes = fs.readFileSync(path.join(legacyRoot, version, file));
   const sum = crypto.createHash('sha256').update(bytes).digest('hex');
   if (sum !== entry.sha256) throw new Error(`legacy copy changed: ${version}/${file} ${sum}`);
   return bytes;

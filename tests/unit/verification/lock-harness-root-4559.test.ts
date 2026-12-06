@@ -290,6 +290,53 @@ describe('#4559 PR-3a: rootEnv takes do not overlap (the harness refuses)', () =
     expect(envNow()).toBe(before);
   });
 
+  /**
+   * Review r3: a ts take started in the between of a rootEnv take (not awaited there) stops at its await while the
+   * outer take puts the env back; resumed, it would put the outer root back after it — the env leaks. From
+   * setEnvRoot to its restore no ts take starts: it throws.
+   */
+  it.each([
+    ['ts', true],
+    ['ts', false],
+    ['sync', true],
+    ['sync', false],
+  ] as const)('a ts take started in the between of a %s rootEnv take throws (inner rootEnv %s); the env does not leak', async (outer, innerRootEnv) => {
+    const [a, b] = twoRoots();
+    const before = envNow();
+    const held: { inner?: Promise<TakeResult> } = {};
+    const r = await take(outer, a, 'o1', {
+      rootEnv: true,
+      between: { sh: '', fn: () => void (held.inner = take('ts', b, 'i1', innerRootEnv ? ({ rootEnv: true } as TakeOptions) : {})) },
+    } as TakeOptions);
+    expect({ acquired: r.acquired, release: r.release, error: r.error }).toEqual({ acquired: true, release: 'released', error: null });
+    expect(held.inner).toBeDefined();
+    const [inner] = await Promise.allSettled([held.inner as Promise<TakeResult>]);
+    expect(envNow(), 'the env after both').toBe(before);
+    expect(inner.status).toBe('rejected');
+    expect(String((inner as PromiseRejectedResult).reason)).toMatch(OVERLAP);
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
+
+  it.each([['ts'], ['sync']] as const)('a sync take nested in the between of a %s rootEnv take does not throw (control)', async (outer) => {
+    const [a, b] = twoRoots();
+    const before = envNow();
+    const seen: { inInner?: string; afterInner?: string; inner?: TakeResult } = {};
+    const r = await take(outer, a, 'o1', {
+      rootEnv: true,
+      between: {
+        sh: '',
+        fn: () => {
+          void take('sync', b, 'i1', { rootEnv: true, between: { sh: '', fn: () => (seen.inInner = envNow()) } } as TakeOptions).then((x) => (seen.inner = x));
+          seen.afterInner = envNow();
+        },
+      },
+    } as TakeOptions);
+    await Promise.resolve();
+    expect({ acquired: r.acquired, release: r.release, error: r.error }).toEqual({ acquired: true, release: 'released', error: null });
+    expect({ inInner: seen.inInner, afterInner: seen.afterInner }).toEqual({ inInner: b, afterInner: a });
+    expect({ acquired: seen.inner?.acquired, release: seen.inner?.release, error: seen.inner?.error }).toEqual({ acquired: true, release: 'released', error: null });
+    expect(envNow()).toBe(before);
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
+
   it('two default takes overlap as before (negative control: no throw)', async () => {
     const [a, b] = twoRoots();
     const [r1, r2] = await Promise.all([take('ts', a, 'o1'), take('ts', b, 'o2')]);

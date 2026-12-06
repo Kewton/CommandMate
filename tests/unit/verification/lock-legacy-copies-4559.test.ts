@@ -7,6 +7,7 @@
  * sourced or its lock section cut out and evaluated; TS / MJS: imported) and takes and releases its lock once
  * under a private HOME / CM_VERIFY_LOCK_ROOT / CM_RUN_LOCK_DIR / TMPDIR — counted at run time.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -128,7 +129,8 @@ describe('#4559 PR-3a: the legacy copies of the machine lock (table 2)', () => {
   it('S20: the version directories are the table\'s, no more and no fewer', () => {
     expect(versionDirs()).toEqual(TABLE.map((v) => v.version).sort());
     // Nothing else beside the version directories (review B-P3-6: a stray file is not a version, and is not read).
-    expect(fs.readdirSync(LEGACY_ROOT).sort()).toEqual(TABLE.map((v) => v.version).sort());
+    // Hidden entries (a `.DS_Store` of the machine, review r3) are not looked at; the rows below see it holds.
+    expect(legacy.visibleEntries(LEGACY_ROOT)).toEqual(TABLE.map((v) => v.version).sort());
     expect(TABLE.length).toBe(9);
     expect(FILE_COUNT).toBe(13);
   });
@@ -204,6 +206,31 @@ describe('#4559 PR-3a: the legacy copies of the machine lock (table 2)', () => {
     expect(fs.existsSync(path.join(base, 'escape.sh'))).toBe(false);
     expect(fs.readFileSync(legacy.writeEntry(dir, 'scripts/uat/run-lock.sh', Buffer.from('x')), 'utf8')).toBe('x');
     expect(legacy.targetWithin(base, 'scripts/uat/run-lock.sh')).toBe(path.join(base, 'scripts/uat/run-lock.sh'));
+  });
+
+  /** Review r3: S20's comparison passes over a hidden file, never over a stray ordinary one. */
+  it('S20 (r3): a .DS_Store beside the versions is not an entry; a stray ordinary file is', () => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-legacy-4559-'));
+    fs.mkdirSync(path.join(base, 'v1'));
+    fs.writeFileSync(path.join(base, '.DS_Store'), 'x');
+    expect(legacy.visibleEntries(base)).toEqual(['v1']);
+    fs.writeFileSync(path.join(base, 'notes.txt'), 'x');
+    expect(legacy.visibleEntries(base)).toEqual(['notes.txt', 'v1']);
+  });
+
+  /** Review r3 (L1): pinnedBytes on its own — a copy whose bytes are not the pin's is never answered (a tree of the test's). */
+  it('L1 (r3): pinnedBytes throws on a copy that differs from its pin, answers the bytes that match it', () => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-legacy-4559-'));
+    const v = path.join(base, 'v1');
+    fs.mkdirSync(v);
+    const pinned = Buffer.from('pinned\n');
+    const sum = crypto.createHash('sha256').update(pinned).digest('hex');
+    fs.writeFileSync(path.join(v, 'pin.json'), JSON.stringify({ sha: 'v1', files: { 'a.sh.txt': { source: 'a.sh', sha256: sum }, 'b.sh.txt': { source: 'b.sh', sha256: sum } } }));
+    fs.writeFileSync(path.join(v, 'a.sh.txt'), pinned);
+    fs.writeFileSync(path.join(v, 'b.sh.txt'), 'changed\n');
+    expect(legacy.pinnedBytes('v1', 'a.sh.txt', base).equals(pinned)).toBe(true);
+    expect(() => legacy.pinnedBytes('v1', 'b.sh.txt', base)).toThrow(/legacy copy changed: v1\/b\.sh\.txt/);
+    expect(() => legacy.pinnedBytes('v1', 'c.sh.txt', base)).toThrow(/not in pin\.json/);
   });
 
   /**
