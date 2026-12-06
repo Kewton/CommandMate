@@ -1,0 +1,33 @@
+{
+ "listedAfterSeconds": 0.86,
+ "request": {
+  "method": "POST",
+  "path": "/api/session",
+  "body": {
+   "model": {
+    "id": "deepseek-v4.1-flash",
+    "providerID": "opencode-go",
+    "variant": "max"
+   },
+   "location": {
+    "directory": "<WORKTREE>"
+   }
+  }
+ },
+ "status": 200,
+ "response": {
+  "id": "ses_db69249ebffepfjN0lm8rUDtR7",
+  "model": {
+   "id": "deepseek-v4.1-flash",
+   "providerID": "opencode-go",
+   "variant": "max"
+  },
+  "location": {
+   "directory": "<WORKTREE>"
+  },
+  "time": {
+   "created": 1796528256534,
+   "updated": 1796528256534
+  }
+ }
+}

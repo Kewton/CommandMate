@@ -78,9 +78,11 @@ export function pinsSendTarget(options: SendOptions, conditional: boolean): bool
  * exists so Auto-Yes does not answer copilot's `/model` interaction; a
  * claude model is a launch flag with no interaction to protect, and a
  * contract send must have Auto-Yes on BEFORE the worker starts working.
+ * Issue #4775 (PR2): opencode-v2 is the same — its model is picked when the
+ * launch creates the conversation, with no interaction either.
  */
 export function defersAutoYes(options: SendOptions, agent: string | undefined): boolean {
-  return Boolean(options.model) && agent !== 'claude';
+  return Boolean(options.model) && agent !== 'claude' && agent !== 'opencode-v2';
 }
 
 /**
