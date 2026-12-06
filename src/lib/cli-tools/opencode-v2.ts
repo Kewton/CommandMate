@@ -35,7 +35,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { BaseCLITool } from './base';
-import { fenceGate, rethrowFenceRefusal } from '../session/terminal-fence';
+import { currentSendRequestId, fenceGate, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import type { NavigationKeySpec } from '@/types/cli-tool-contracts';
 import {
@@ -197,19 +197,34 @@ interface OpencodeV2ModelLaunch {
   sessionId: string;
   model: OpencodeV2ModelRef;
   directory: string;
-  /**
-   * The `--model` request's own send has not come yet. The first send after the
-   * launch takes it; only that send stops when its relaunch replaced the TUI.
-   */
-  awaitingOwnSend: boolean;
+}
+
+/**
+ * The `--model` request whose own send a pane's model launch waits for (Issue #4775 PR2): the
+ * request's ID (the send fence's ticket) and the launch's record. Kept apart from the record, so a
+ * relaunch by another request's send (which forgets the record) leaves it for the request's own send.
+ */
+interface OpencodeV2OwnSendWait {
+  requestId: string;
+  launch: OpencodeV2ModelLaunch;
 }
 
 declare global {
   // eslint-disable-next-line no-var
   var __opencodeV2ModelLaunches: Map<string, OpencodeV2ModelLaunch> | undefined;
+  // eslint-disable-next-line no-var
+  var __opencodeV2OwnSendWaits: Map<string, OpencodeV2OwnSendWait> | undefined;
 }
 
 const modelLaunches = getOrInitGlobal('__opencodeV2ModelLaunches', () => new Map<string, OpencodeV2ModelLaunch>());
+const ownSendWaits = getOrInitGlobal('__opencodeV2OwnSendWaits', () => new Map<string, OpencodeV2OwnSendWait>());
+
+/** Forget a pane's record and its wait, only while they are still `launch`'s (Issue #4775 PR2, review r3 R3-2). */
+function forgetModelLaunch(sessionName: string, launch: OpencodeV2ModelLaunch | undefined): void {
+  if (launch === undefined) return;
+  if (modelLaunches.get(sessionName) === launch) modelLaunches.delete(sessionName);
+  if (ownSendWaits.get(sessionName)?.launch === launch) ownSendWaits.delete(sessionName);
+}
 
 /** The refusal of a `--model` launch (Issue #4775 PR2): nothing typed, the TUI not opened. */
 function modelLaunchRefusal(why: string): Error {
@@ -450,6 +465,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
       // Issue #4775 PR2: a model launch needs the wrapper (its own server) and hands
       // it a session file of this launch's own, so an earlier launch's is never read.
       let plan: { file: string; port: number; model: OpencodeV2ModelRef } | null = null;
+      // Review r3 R3-1: the request this launch belongs to (the send fence's ticket), read in its own context.
+      const requestId = currentSendRequestId();
       if (requested !== null) {
         if (port === null || !WRAPPER_LINE.test(launchCommand)) {
           throw modelLaunchRefusal('the instance has no server of its own (standalone launch)');
@@ -468,17 +485,21 @@ export class OpenCodeV2Tool extends BaseCLITool {
       ]);
       // Issue #4775: a new TUI from here on — its first send waits for the model row.
       markFreshPane(sessionName);
+      let mine: OpencodeV2ModelLaunch | undefined;
       if (plan !== null) {
         const sessionId = await this.openModelConversation(target, { port: plan.port, worktreePath }, plan.model, plan.file, launchedAt);
-        modelLaunches.set(sessionName, { sessionId, model: plan.model, directory: worktreePath, awaitingOwnSend: true });
+        mine = { sessionId, model: plan.model, directory: worktreePath };
+        modelLaunches.set(sessionName, mine);
+        // Review r3 R3-1: only the request that asked for the model has an own send (no request ID: none).
+        if (requestId !== null) ownSendWaits.set(sessionName, { requestId, launch: mine });
       }
 
       const ready = await this.waitForReady(sessionName);
       // Issue #4775 PR2: a TUI that never showed its composer on that conversation (it exited) is not
       // left for the send to relaunch on the default model.
       if (plan !== null && !ready) {
-        // Nothing is left for a later send to check or to stop on.
-        modelLaunches.delete(sessionName);
+        // Nothing of this launch is left to check or to stop on — and nothing of a later launch is touched.
+        forgetModelLaunch(sessionName, mine);
         throw modelLaunchRefusal('the TUI did not show its composer on the conversation');
       }
       await attachOpencodeV2EventStream(target);
@@ -734,18 +755,19 @@ export class OpenCodeV2Tool extends BaseCLITool {
 
   async sendMessage(worktreeId: string, message: string, instanceId?: string): Promise<void> {
     const sessionName = this.getSessionName(worktreeId, instanceId);
-    // Issue #4775 PR2: read before the relaunch below, which (without a model) forgets it. The first
-    // send after a `--model` launch is that request's own; it takes the mark, so later sends do not.
-    const recorded = modelLaunches.get(sessionName);
-    const ownSend = recorded?.awaitingOwnSend === true;
-    if (recorded !== undefined) recorded.awaitingOwnSend = false;
+    // Issue #4775 PR2 (review r3 R3-1): the `--model` request's own send is the one whose request ID the
+    // launch's wait holds, whichever send enters first; it takes the wait. Another request's send (no ID: none)
+    // never does. Read before the relaunch below, which (without a model) forgets the record.
+    const waiting = ownSendWaits.get(sessionName);
+    const own = waiting !== undefined && waiting.requestId === currentSendRequestId() ? waiting.launch : undefined;
+    if (own !== undefined) ownSendWaits.delete(sessionName);
 
     await this.requireSession('OpenCode V2', worktreeId, instanceId, { relaunch: true });
 
     try {
       // Issue #4775 PR2: the `--model` request's own send whose pane was relaunched (or stopped) since:
       // not that conversation's model. A later send without --model goes on as today.
-      if (ownSend && modelLaunches.get(sessionName) !== recorded) throw relaunchedModelPane(recorded);
+      if (own !== undefined && modelLaunches.get(sessionName) !== own) throw relaunchedModelPane(own);
       await this.waitForComposer(sessionName);
       // Issue #4775: outside the input lock; null for a pane no launch of ours marked.
       const readiness = await this.settleFreshModelRow(sessionName);
@@ -794,6 +816,9 @@ export class OpenCodeV2Tool extends BaseCLITool {
     const sessionName = this.getSessionName(worktreeId, instanceId);
     const target = opencodeV2Target(worktreeId, instanceId);
     const port = getAssignedOpencodeV2Port(target);
+    // Issue #4775 PR2 (review r3 R3-2): the model launch this stop ends; a later launch's is not its to forget.
+    const stoppedLaunch = modelLaunches.get(sessionName);
+    const stoppedWait = ownSendWaits.get(sessionName);
 
     try {
       if (await hasSession(sessionName)) {
@@ -833,7 +858,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
       // Issue #4775: whatever the stop did, the next launch is a new TUI with its own mark.
       dropFreshPane(sessionName);
       // Issue #4775 PR2: and the pane no longer holds the model launch's conversation.
-      modelLaunches.delete(sessionName);
+      if (modelLaunches.get(sessionName) === stoppedLaunch) modelLaunches.delete(sessionName);
+      if (ownSendWaits.get(sessionName) === stoppedWait) ownSendWaits.delete(sessionName);
       await releaseOpencodeV2Server(target);
     }
   }
