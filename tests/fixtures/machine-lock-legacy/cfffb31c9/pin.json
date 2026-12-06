@@ -1,0 +1,6 @@
+{
+  "sha": "cfffb31c954c38977177d7d8b5c402b4c4785026",
+  "files": {
+    "verify-run.sh.txt": { "source": ".claude/skills/cmate-verify/scripts/verify-run.sh", "sha256": "5b221a5b62158a2ffc0bfdbddfb8c79151bb08e4e514459011a6aa805eea5a84" }
+  }
+}
