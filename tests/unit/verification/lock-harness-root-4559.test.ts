@@ -1,10 +1,12 @@
 /**
- * #4559 PR-3a (C15 decision 5): the harness's `take` (lock-4288-harness.ts) gives the JS / TS
- * implementations the env's CM_VERIFY_LOCK_ROOT = its `root`, as bash has it in its child's env — so the
+ * #4559 PR-3a (C15 decision 5; PM's disposition 12-07: an option): the harness's `take` (lock-4288-harness.ts)
+ * with `rootEnv: true` gives the JS / TS implementations the env's CM_VERIFY_LOCK_ROOT = its `root`, as bash has it in its child's env — so the
  * generations of a lock under `root` are `root`'s own (<root>/<name>.gen), never a chain under the machine-lock
  * root the env named before the call (tests/setup.ts's pid root: <that root>/by-path/<hash>.gen). The env is
  * put back on every way out of take (try/finally): acquired, refused, an unknown, the acquisition's throw,
- * between's throw, keep, a nested take. The table is the oracle (lock-harness-root-4559.oracle.ts).
+ * between's throw, keep, a nested take. Without the option (the default) take is as it was: the env untouched,
+ * the chain in the outer root's by-path, a root that cannot be written answering reclaim-rmdir EACCES.
+ * The table is the oracle (lock-harness-root-4559.oracle.ts).
  *
  * The env is read where the implementation reads it: in the fault seam (called during the acquisition) and in
  * between.fn (after it, before the release) — a module wrapper adds a recording fault seam to each JS call
@@ -47,7 +49,7 @@ vi.mock('../../../scripts/orchestrate/machine-lock-sync.mjs', async (importOrigi
   };
 });
 
-import { HOST, lockOf, removeRoot, take, writeOwner, type TakeOptions, type TakeResult } from './lock-4288-harness';
+import { HOST, deadPid, lockOf, removeRoot, take, writeOwner, type TakeOptions, type TakeResult } from './lock-4288-harness';
 
 let base = '';
 const roots: string[] = [];
@@ -105,7 +107,7 @@ function setBefore(row: Row): string {
 
 const fill = (text: string, v: Record<string, string>): string => text.replace(/<(root|inner|name|before|outer)>/g, (_, k: string) => v[k]);
 
-describe('#4559 PR-3a: take gives the JS / TS implementations the env root of its root (table 1)', () => {
+describe('#4559 PR-3a: take with rootEnv gives the JS / TS implementations the env root of its root; the default is as it was (table 1)', () => {
   it.each(ROWS.map((r) => [r.id, r] as const))('%s', async (_id, row) => {
     base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-harness-root-4559-'));
     const root = fs.mkdtempSync(path.join(base, 'root-'));
@@ -120,7 +122,8 @@ describe('#4559 PR-3a: take gives the JS / TS implementations the env root of it
 
     const seenBetween: string[] = [];
     const nested: { inInner: string[]; afterInner: string[]; innerResult: TakeResult | null } = { inInner: [], afterInner: [], innerResult: null };
-    const o: TakeOptions = {};
+    // `rootEnv` through a wider type: the commit of the table comes before the option (then: red, not a type error).
+    const o: TakeOptions & { rootEnv?: boolean } = row.rootEnv ? { rootEnv: true } : {};
     if (row.exit === 'refused') {
       // A live holder (this process) by hand: every implementation answers held by it.
       writeOwner(lockOf(root, name), { pid: process.pid, pgid: process.pid, host: HOST, token: 'HELD-4559', acquiredAt: Date.now() });
@@ -128,6 +131,12 @@ describe('#4559 PR-3a: take gives the JS / TS implementations the env root of it
     if (row.exit === 'unknown') o.fault = 'gen-root-mkdir=EIO';
     if (row.exit === 'acquire-throw') o.fault = 'mkdir-lock=EIO';
     if (row.exit === 'keep') o.keep = true;
+    if (row.exit === 'eacces') {
+      // lock-extract-rmdir-4288's REAL failure row: an empty <lock> beside a dead moved-aside record, the root read-only.
+      fs.mkdirSync(lockOf(root, name));
+      writeOwner(path.join(root, `${name}.lock.gone-111-1`), { pid: deadPid(), host: HOST, token: 'dead-gone', acquiredAt: 0 });
+      fs.mkdirSync(path.join(root, `${name}.queue`));
+    }
     if (row.impl !== 'bash') {
       o.between = {
         sh: '',
@@ -148,7 +157,13 @@ describe('#4559 PR-3a: take gives the JS / TS implementations the env root of it
     }
 
     const envBefore = { ...process.env };
-    const r = await take(row.impl, root, name, o);
+    if (row.exit === 'eacces') fs.chmodSync(root, 0o555);
+    let r: TakeResult;
+    try {
+      r = await take(row.impl, root, name, o);
+    } finally {
+      if (row.exit === 'eacces') fs.chmodSync(root, 0o755);
+    }
     const envAfter = { ...process.env };
     ran += 1;
 
@@ -162,18 +177,20 @@ describe('#4559 PR-3a: take gives the JS / TS implementations the env root of it
       error: r.error,
     }).toEqual({
       ...e.result,
+      heldBy: e.result.heldBy === null ? null : fill(e.result.heldBy, v),
       unknown: e.result.unknown === null ? null : fill(e.result.unknown, v),
       error: e.result.error === null ? null : fill(e.result.error, v),
     });
 
     // The env during the acquisition (every call of the fault seam, the first among them) and in between.
-    if (e.inFault === '<root>') {
+    if (e.inFault !== 'n/a') {
+      const want = fill(e.inFault, v);
       const outerCalls = probe.fault.filter((c) => c.phase === 'outer').map((c) => c.env);
       expect(outerCalls.length, 'the fault seam was called during the acquisition').toBeGreaterThan(0);
-      expect(outerCalls[0], 'the env root is set before the acquisition starts').toBe(root);
-      expect([...new Set(outerCalls)]).toEqual([root]);
+      expect(outerCalls[0], 'the env root at the start of the acquisition').toBe(want);
+      expect([...new Set(outerCalls)]).toEqual([want]);
     }
-    if (e.inBetween === '<root>') expect(seenBetween).toEqual([root]);
+    if (e.inBetween === '<root>' || e.inBetween === '<before>') expect(seenBetween).toEqual([fill(e.inBetween, v)]);
     if (e.inBetween === 'not-called') expect(seenBetween).toEqual([]);
     if (e.nested) {
       expect(nested.inInner, 'inside the inner take').toEqual([fill(e.nested.inInner, v)]);
@@ -191,6 +208,12 @@ describe('#4559 PR-3a: take gives the JS / TS implementations the env root of it
     // Where the generations are.
     if (e.gen === '<root>/<name>.gen') expect(fs.existsSync(path.join(root, `${name}.gen`)), `${root}/${name}.gen`).toBe(true);
     if (e.gen === 'none') expect(listing(root).filter((n) => n.endsWith('.gen'))).toEqual([]);
-    expect(listing(outerByPath).filter((n) => !byPathBefore.includes(n)), `added under ${outerByPath}`).toEqual(e.outerByPathAdded);
+    const added = listing(outerByPath).filter((n) => !byPathBefore.includes(n));
+    if (e.outerByPath === 'none') expect(added, `added under ${outerByPath}`).toEqual([]);
+    if (e.outerByPath === 'one-chain') {
+      // The lock's chain where it was without the option: one <hash>.gen (and its .gen.tmp), nothing else.
+      expect(added.filter((n) => n.endsWith('.gen')).length, `added under ${outerByPath}: ${added.join(' ')}`).toBe(1);
+      expect(added.every((n) => /^[0-9a-f]{32}\.gen(\.tmp)?$/.test(n)), added.join(' ')).toBe(true);
+    }
   });
 });
