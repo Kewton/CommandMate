@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { acquireMachineLock, machineLockPath } from '@/lib/verification/machine-lock';
+import { acquireMachineLock, machineLockPath, MACHINE_LOCK_ROOT_ENV } from '@/lib/verification/machine-lock';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import type { Impl } from './lock-observation-scan-4288';
 
@@ -60,6 +60,11 @@ export interface TakeOptions {
   bashScript?: string;
   syncModule?: typeof lockSync;
   env?: Record<string, string>;
+  /**
+   * #4559 PR-3a: set CM_VERIFY_LOCK_ROOT to `root` for the take (ts / sync; bash's child has it already), so the
+   * lock's generations are `root`'s own. Default: not set (the env as the caller has it, as before).
+   */
+  rootEnv?: boolean;
   /** #4288 PR1a D3: the head takes out an owner-less, empty <lock> older than this (bash and sync JS; TS has no such option). */
   ownerlessGraceMs?: number;
 }
@@ -130,43 +135,65 @@ export async function take(impl: Impl, root: string, name: string, given: TakeOp
         return counted(point, target);
       }
     : undefined;
-  if (impl === 'ts') {
+  // #4559 PR-3a (C15 decision 5; PM's disposition 12-07: an option, the default as before): with `rootEnv`,
+  // ts and sync read the machine-lock root from the env as bash's child does (BASH_DRIVER exports it) — the
+  // generations of a lock under `root` are `root`'s (genDirOf), never a chain under the root the env named
+  // before the call (tests/setup.ts's pid root: by-path/<hash>.gen). Set for this take only and put back on
+  // every way out (the finally; an unset env stays unset). The sync branch has no await, so a take nested in
+  // `between` (sync) has put the env back before it returns. Without the option nothing of the env is touched.
+  const restoreRoot = o.rootEnv === true ? setEnvRoot(root) : () => undefined;
+  try {
+    if (impl === 'ts') {
+      try {
+        const r = await acquireMachineLock(name, { root, timeoutMs: budgetSec * 1000, pollIntervalMs: 20, __testHooks: fault ? { fault } : {} });
+        if (!r.acquired) {
+          const u = r.unknown ? `point=${r.unknown.point} path=${r.unknown.path} errno=${r.unknown.code}` : null;
+          return { acquired: false, heldBy: r.heldBy, unknown: u, release: null, error: null, log: '' };
+        }
+        o.between?.fn();
+        if (o.keep) return { acquired: true, heldBy: null, unknown: null, release: null, error: null, log: '' };
+        r.handle.release();
+        return { acquired: true, heldBy: null, unknown: null, release: fs.existsSync(r.handle.path) ? 'kept' : 'released', error: null, log: '' };
+      } catch (error) {
+        return { acquired: false, heldBy: null, unknown: null, release: null, error: (error as Error).message, log: '' };
+      }
+    }
+    const mod = o.syncModule ?? lockSync;
+    const warnings: string[] = [];
     try {
-      const r = await acquireMachineLock(name, { root, timeoutMs: budgetSec * 1000, pollIntervalMs: 20, __testHooks: fault ? { fault } : {} });
+      const r = mod.acquireMachineLockSync(name, {
+        root,
+        timeoutMs: budgetSec * 1000,
+        pollMs: 20,
+        warn: (l: string) => warnings.push(l),
+        hooks: fault ? { fault } : {},
+        ...(o.ownerlessGraceMs === undefined ? {} : { ownerlessGraceMs: o.ownerlessGraceMs }),
+      });
       if (!r.acquired) {
         const u = r.unknown ? `point=${r.unknown.point} path=${r.unknown.path} errno=${r.unknown.code}` : null;
-        return { acquired: false, heldBy: r.heldBy, unknown: u, release: null, error: null, log: '' };
+        return { acquired: false, heldBy: r.heldBy, unknown: u, release: null, error: null, log: warnings.join('\n') };
       }
       o.between?.fn();
-      if (o.keep) return { acquired: true, heldBy: null, unknown: null, release: null, error: null, log: '' };
-      r.handle.release();
-      return { acquired: true, heldBy: null, unknown: null, release: fs.existsSync(r.handle.path) ? 'kept' : 'released', error: null, log: '' };
+      if (o.keep) return { acquired: true, heldBy: null, unknown: null, release: null, error: null, log: warnings.join('\n') };
+      r.release();
+      return { acquired: true, heldBy: null, unknown: null, release: fs.existsSync(r.path) ? 'kept' : 'released', error: null, log: warnings.join('\n') };
     } catch (error) {
-      return { acquired: false, heldBy: null, unknown: null, release: null, error: (error as Error).message, log: '' };
+      return { acquired: false, heldBy: null, unknown: null, release: null, error: (error as Error).message, log: warnings.join('\n') };
     }
+  } finally {
+    restoreRoot();
   }
-  const mod = o.syncModule ?? lockSync;
-  const warnings: string[] = [];
-  try {
-    const r = mod.acquireMachineLockSync(name, {
-      root,
-      timeoutMs: budgetSec * 1000,
-      pollMs: 20,
-      warn: (l: string) => warnings.push(l),
-      hooks: fault ? { fault } : {},
-      ...(o.ownerlessGraceMs === undefined ? {} : { ownerlessGraceMs: o.ownerlessGraceMs }),
-    });
-    if (!r.acquired) {
-      const u = r.unknown ? `point=${r.unknown.point} path=${r.unknown.path} errno=${r.unknown.code}` : null;
-      return { acquired: false, heldBy: r.heldBy, unknown: u, release: null, error: null, log: warnings.join('\n') };
-    }
-    o.between?.fn();
-    if (o.keep) return { acquired: true, heldBy: null, unknown: null, release: null, error: null, log: warnings.join('\n') };
-    r.release();
-    return { acquired: true, heldBy: null, unknown: null, release: fs.existsSync(r.path) ? 'kept' : 'released', error: null, log: warnings.join('\n') };
-  } catch (error) {
-    return { acquired: false, heldBy: null, unknown: null, release: null, error: (error as Error).message, log: warnings.join('\n') };
-  }
+}
+
+/** Set CM_VERIFY_LOCK_ROOT to `root`; the function answered puts back what was there (or its absence). */
+function setEnvRoot(root: string): () => void {
+  const had = MACHINE_LOCK_ROOT_ENV in process.env;
+  const prev = process.env[MACHINE_LOCK_ROOT_ENV];
+  process.env[MACHINE_LOCK_ROOT_ENV] = root;
+  return () => {
+    if (had) process.env[MACHINE_LOCK_ROOT_ENV] = prev;
+    else delete process.env[MACHINE_LOCK_ROOT_ENV];
+  };
 }
 
 /** A pid that existed and has exited. */

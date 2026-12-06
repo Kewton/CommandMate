@@ -146,7 +146,7 @@ describe('#4559 PR-3a: take with rootEnv gives the JS / TS implementations the e
           if (row.exit === 'nested') {
             // The inner take is the sync implementation (it runs to its end before take's promise is returned).
             probe.phase = 'inner';
-            void take('sync', inner, 'inner4559', { between: { sh: '', fn: () => nested.inInner.push(envNow()) } }).then((r) => {
+            void take('sync', inner, 'inner4559', { ...(row.rootEnv ? { rootEnv: true } : {}), between: { sh: '', fn: () => nested.inInner.push(envNow()) } }).then((r) => {
               nested.innerResult = r;
             });
             probe.phase = 'outer';
