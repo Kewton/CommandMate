@@ -17,6 +17,17 @@ import type { NextRequest } from 'next/server';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
 import { WORKTREE_DELETED_CODE, WORKTREE_DELETED_ERROR } from '@/lib/db/archived-record';
+// Issue #4490 r5: the routes load with the file (vi.mock is hoisted above these), not inside an it,
+// so a route module's first load is not counted in a test's time.
+import { GET as getVerificationRunRoute } from '@/app/api/verification/runs/[runId]/route';
+import { GET as getTaskRoute, PATCH as patchTaskRoute } from '@/app/api/tasks/[taskId]/route';
+import { POST as cancelTaskRoute } from '@/app/api/tasks/[taskId]/cancel/route';
+import { GET as getRelayRoute } from '@/app/api/relays/[relayId]/route';
+import { POST as resolveRelayRoute } from '@/app/api/relays/[relayId]/resolve/route';
+import { POST as cancelRelayRoute } from '@/app/api/relays/[relayId]/cancel/route';
+import { GET as getAskRoute } from '@/app/api/asks/[askId]/route';
+import { GET as listVerificationRunsRoute } from '@/app/api/verification/runs/route';
+import { GET as listRelaysRoute } from '@/app/api/relays/route';
 
 let db: Database.Database;
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => db }));
@@ -95,21 +106,21 @@ const ROUTES: Array<[string, (wt: Wt) => Promise<Response>]> = [
   [
     'GET /api/verification/runs/[runId]',
     async (wt) => {
-      const { GET } = await import('@/app/api/verification/runs/[runId]/route');
+      const GET = getVerificationRunRoute;
       return GET(req(`/api/verification/runs/${runIds[wt]}`), { params: Promise.resolve({ runId: String(runIds[wt]) }) });
     },
   ],
   [
     'GET /api/tasks/[taskId]',
     async (wt) => {
-      const { GET } = await import('@/app/api/tasks/[taskId]/route');
+      const GET = getTaskRoute;
       return GET(req(`/api/tasks/${IDS[wt].task}`), { params: Promise.resolve({ taskId: IDS[wt].task }) });
     },
   ],
   [
     'PATCH /api/tasks/[taskId]',
     async (wt) => {
-      const { PATCH } = await import('@/app/api/tasks/[taskId]/route');
+      const PATCH = patchTaskRoute;
       return PATCH(req(`/api/tasks/${IDS[wt].task}`, { ...json({ status: 'failed' }), method: 'PATCH' }), {
         params: Promise.resolve({ taskId: IDS[wt].task }),
       });
@@ -118,7 +129,7 @@ const ROUTES: Array<[string, (wt: Wt) => Promise<Response>]> = [
   [
     'POST /api/tasks/[taskId]/cancel',
     async (wt) => {
-      const { POST } = await import('@/app/api/tasks/[taskId]/cancel/route');
+      const POST = cancelTaskRoute;
       return POST(req(`/api/tasks/${IDS[wt].task}/cancel`, { method: 'POST' }), {
         params: Promise.resolve({ taskId: IDS[wt].task }),
       });
@@ -127,14 +138,14 @@ const ROUTES: Array<[string, (wt: Wt) => Promise<Response>]> = [
   [
     'GET /api/relays/[relayId]',
     async (wt) => {
-      const { GET } = await import('@/app/api/relays/[relayId]/route');
+      const GET = getRelayRoute;
       return GET(req(`/api/relays/${IDS[wt].relay}`), { params: Promise.resolve({ relayId: IDS[wt].relay }) });
     },
   ],
   [
     'POST /api/relays/[relayId]/resolve',
     async (wt) => {
-      const { POST } = await import('@/app/api/relays/[relayId]/resolve/route');
+      const POST = resolveRelayRoute;
       return POST(req(`/api/relays/${IDS[wt].relay}/resolve`, json({ payloadId: 'p1', attemptId: 'att-1', action: 'discard' })), {
         params: Promise.resolve({ relayId: IDS[wt].relay }),
       });
@@ -143,7 +154,7 @@ const ROUTES: Array<[string, (wt: Wt) => Promise<Response>]> = [
   [
     'POST /api/relays/[relayId]/cancel',
     async (wt) => {
-      const { POST } = await import('@/app/api/relays/[relayId]/cancel/route');
+      const POST = cancelRelayRoute;
       return POST(req(`/api/relays/${IDS[wt].relay}/cancel`, { method: 'POST' }), {
         params: Promise.resolve({ relayId: IDS[wt].relay }),
       });
@@ -152,7 +163,7 @@ const ROUTES: Array<[string, (wt: Wt) => Promise<Response>]> = [
   [
     'GET /api/asks/[askId]',
     async (wt) => {
-      const { GET } = await import('@/app/api/asks/[askId]/route');
+      const GET = getAskRoute;
       return GET(req(`/api/asks/${IDS[wt].ask}`), { params: Promise.resolve({ askId: IDS[wt].ask }) });
     },
   ],
@@ -186,7 +197,7 @@ describe('#4490 §6: by-id routes answer 410 for a record of a deleted worktree,
   });
 
   it('an id that never existed is still 404', async () => {
-    const { GET } = await import('@/app/api/tasks/[taskId]/route');
+    const GET = getTaskRoute;
     const missing = '00000000-0000-4000-8000-00000000ffff';
     const response = await GET(req(`/api/tasks/${missing}`), { params: Promise.resolve({ taskId: missing }) });
     expect(response.status).toBe(404);
@@ -195,7 +206,7 @@ describe('#4490 §6: by-id routes answer 410 for a record of a deleted worktree,
 
 describe('#4490 §6: lists do not show archived rows', () => {
   it('GET /api/verification/runs (across worktrees) lists the live run only', async () => {
-    const { GET } = await import('@/app/api/verification/runs/route');
+    const GET = listVerificationRunsRoute;
     const response = await GET(req('/api/verification/runs'));
     expect(response.status).toBe(200);
     const { runs } = (await response.json()) as { runs: Array<{ id: number; worktreeId: string }> };
@@ -203,7 +214,7 @@ describe('#4490 §6: lists do not show archived rows', () => {
   });
 
   it('GET /api/relays lists and counts the live relay only', async () => {
-    const { GET } = await import('@/app/api/relays/route');
+    const GET = listRelaysRoute;
     for (const query of ['', '?worktree=wt-gone', '?worktree=wt-live']) {
       const response = await GET(req(`/api/relays${query}`));
       expect(response.status).toBe(200);
