@@ -44,6 +44,7 @@ import {
   NAME_ROW,
   PLAIN_SERIES,
   LIST_POLL_MIN_MS,
+  MODEL_OTHER,
   STALE_SESSION_ID,
   STORIES,
   STORY_IDS,
@@ -621,6 +622,12 @@ async function viaSend(ctx: RowCtx, via: Caller | 'timer' | 'relay', name: strin
   ctx.results.push({ send: name, outcome: ok ? 'sent' : { state: `http-${response.status}`, reason: String(body.error ?? body.code ?? '') } });
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
 async function script(ctx: RowCtx, id: StoryId): Promise<void> {
   const story = STORIES[id];
   const sim: PaneSim = { session: ctx.session, tuiAt: null, series: [], awaiting: null, exitAt: null };
@@ -685,6 +692,102 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     release();
     await own;
     ctx.results.push(...windowed);
+    return;
+  }
+  if (story.sequel === 'kill-during') {
+    // B8c: request A's launch and send; a stop; the TUI exits on the stop's /exit; request C launches with the
+    // model while the stop still waits; once the stop ends, C's TUI is in a pane of that name and C sends.
+    await asRequest(ctx, 'resolved', async () => {
+      if (await start(ctx, story.model)) await directSend(ctx, 'A');
+    });
+    const kill = ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
+    await delay(200);
+    sim.tuiAt = null;
+    const pane = world.panes.get(ctx.session);
+    if (pane) pane.tool = 'shell';
+    await delay(100);
+    await asRequest(ctx, 'resolved', async () => {
+      const error = await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
+        () => null,
+        (e: unknown) => e
+      );
+      await kill;
+      if (error !== null) return;
+      addPane(ctx.session, 'opencode');
+      sim.tuiAt = Date.now();
+      sim.series = [[0, { kind: 'row', row: NAME_ROW }]];
+      await directSend(ctx, 'C');
+    });
+    return;
+  }
+  if (story.sequel === 'own-twice') {
+    // B9g: one request: the launch, its own send, the TUI exits, then a second send of the same request.
+    await asRequest(ctx, 'resolved', async () => {
+      if (!(await start(ctx, story.model))) return;
+      await directSend(ctx, 'A');
+      sim.tuiAt = null;
+      const pane = world.panes.get(ctx.session);
+      if (pane) pane.tool = 'shell';
+      await directSend(ctx, 'B');
+    });
+    return;
+  }
+  if (story.sequel === 'kill-plain-own') {
+    // B8b: request A launches and waits before its send; a stop; plain request B starts and sends; then A sends.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const startedA = new Promise<void>((resolve) => (started = resolve));
+    const own = asRequest(ctx, 'resolved', async () => {
+      const ok = await start(ctx, story.model);
+      started();
+      await gate;
+      if (ok) await directSend(ctx, 'A');
+    });
+    await startedA;
+    await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
+    const before = ctx.results;
+    ctx.results = [];
+    await asRequest(ctx, 'resolved', async () => {
+      const error = await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE).then(
+        () => null,
+        (e: unknown) => e
+      );
+      if (error === null) await directSend(ctx, 'B');
+    });
+    const plain = ctx.results;
+    ctx.results = before;
+    release();
+    await own;
+    ctx.results.push(...plain);
+    return;
+  }
+  if (story.sequel === 'join-own-a' || story.sequel === 'join-own-b' || story.sequel === 'join-plain' || story.sequel === 'join-other') {
+    // B9h: request A launches with the model; request B joins after the launch line (same model, plain, or another
+    // model); the launch drops after its composer; the two sends go in the row's order.
+    const joinModel = story.sequel === 'join-plain' ? undefined : story.sequel === 'join-other' ? MODEL_OTHER : story.model ?? undefined;
+    const gates = { A: deferred(), B: deferred() };
+    const started = { A: deferred(), B: deferred() };
+    const a = asRequest(ctx, 'resolved', async () => {
+      const ok = await start(ctx, story.model);
+      started.A.resolve();
+      await gates.A.promise;
+      if (ok) await directSend(ctx, 'A');
+    });
+    for (let i = 0; row !== null && row.lines.length === 0 && i < 600; i++) await delay(100);
+    const b = asRequest(ctx, 'resolved', async () => {
+      await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, joinModel).catch(() => undefined);
+      started.B.resolve();
+      await gates.B.promise;
+      await directSend(ctx, 'B');
+    });
+    await started.A.promise;
+    await started.B.promise;
+    const order: Array<'A' | 'B'> = story.sequel === 'join-own-a' ? ['A', 'B'] : ['B', 'A'];
+    for (const who of order) {
+      gates[who].resolve();
+      await (who === 'A' ? a : b);
+    }
     return;
   }
   if (story.sequel === 'kill-foreign-own') {

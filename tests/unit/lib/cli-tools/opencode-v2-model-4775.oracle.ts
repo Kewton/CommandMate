@@ -91,8 +91,18 @@
  *  - B10c ... and only its own: a killed launch refused late does not forget the record of the launch sent again
  *        after the kill; that launch's own send is checked before and after its keys (review r3 R3-2), and still stops
  *        when it meets a relaunch (its wait is not the killed launch's to forget).
- *  - B8b `killSession` forgets the launch's wait as well: the request's own send that comes after the kill, to a TUI
- *        another hand brought up, is not checked (B8) and does not stop.
+ *  - B8b `killSession` forgets the launch's record (B8), not the request's wait: the request's own send that comes after
+ *        the stop meets a TUI that is not its launch's (another hand's, or a plain request's relaunch) and stops: 0 keys,
+ *        unconfirmed (review r4 F-1). The plain request's send in between is today's (it starts and sends).
+ *  - B8c a stop forgets only the record it found: a `--model` launch of another request that set its record while the
+ *        stop was waiting for the TUI to exit keeps it, and that request's own send is checked before and after its keys
+ *        (reinstruct-4 KL-T).
+ *  - B9g the own send is the request's first send only: a second send of the same request that meets a relaunch is
+ *        today's (it relaunches and sends; reinstruct-2 (2): the mark is taken off by that first send).
+ *  - B9h a `--model` request that joins a launch in flight with the same model has an own send too: the launch drops
+ *        (its TUI ends after the composer), and both requests' sends stop, 0 keys, unconfirmed, whichever goes first
+ *        (review r4 F-2). A plain request that joins, and one asking for another model (refused at the join), have none:
+ *        their sends are today's (they relaunch and send).
  *  - B11 the launch ends between the launch and the first key in three ways, each 0 keys and never `sent`:
  *        the server stops while the TUI stays (B2: the GET fails), the TUI exits before its composer (B10),
  *        a person's Ctrl-C after the composer ends the wrapper and its server (B9).
@@ -115,6 +125,8 @@
 export const MODEL = 'opencode-go/deepseek-v4.1-flash#max';
 export const MODEL_OBJECT = { id: 'deepseek-v4.1-flash', providerID: 'opencode-go', variant: 'max' } as const;
 export const MODEL_NO_VARIANT = 'opencode-go/deepseek-v4.1-flash';
+/** B9h: another model, of the form. */
+export const MODEL_OTHER = 'opencode-go/glm-5.1#high';
 /** 129 characters, of the form otherwise (A18 / V5). */
 export const MODEL_TOO_LONG = `opencode-go/${'m'.repeat(113)}#max`;
 const MAX_MODEL_LENGTH = 128;
@@ -192,7 +204,8 @@ export interface Story {
   /** The screens of a TUI opened by the model launch, from its start. */
   tui: Series;
   staleFile: boolean;
-  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after' | 'kill-late' | 'kill-late-drop' | 'kill-foreign-own';
+  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after' | 'kill-late' | 'kill-late-drop' | 'kill-foreign-own'
+    | 'kill-during' | 'own-twice' | 'kill-plain-own' | 'join-own-a' | 'join-own-b' | 'join-plain' | 'join-other';
   /** B9e: a plain send of another request in the window, and its path. */
   window: 'none' | 'terminal' | 'timer' | 'relay';
   /** B9f: whether the direct caller's start and send run as one request (a ticket); false: no request ID. */
@@ -280,6 +293,13 @@ const STORY_DEFS = {
   'kill-late-drop': { ...BASE, drop: 'tui', tui: SLOW_NAME_SERIES, sequel: 'kill-late-drop' },
   'kill-foreign-own': { ...BASE, gets: ['mismatch'], sequel: 'kill-foreign-own' },
   'join-model-launch': { ...BASE, sequel: 'join-launch' },
+  'kill-during': { ...BASE, sequel: 'kill-during' },
+  'own-twice': { ...BASE, sequel: 'own-twice' },
+  'kill-plain-own': { ...BASE, sequel: 'kill-plain-own' },
+  'join-own-a-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-own-a' },
+  'join-own-b-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-own-b' },
+  'join-plain-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-plain' },
+  'join-other-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-other' },
 } satisfies Record<string, Story>;
 
 export type StoryId = keyof typeof STORY_DEFS;
@@ -317,6 +337,13 @@ const DIRECT_ONLY: ReadonlySet<StoryId> = new Set<StoryId>([
   'no-request-drop',
   'kill-late-drop',
   'kill-foreign-own',
+  'kill-during',
+  'own-twice',
+  'kill-plain-own',
+  'join-own-a-first',
+  'join-own-b-first',
+  'join-plain-first',
+  'join-other-first',
 ]);
 
 /** A7b / B7b / B9e / B9f / B10c: every caller reaches the driver start the same way. */
@@ -482,8 +509,65 @@ function build(s: Story): Built {
     return { ...relaunched, first: { start: 'ok', send: SESSION_UNCONFIRMED }, sequel: [{ send: 'B', outcome: 'sent' }], keys: BODY('B') };
   }
   if (launch.ok && s.sequel === 'kill-foreign-own') {
-    // B8b: the request's launch, a stop, a TUI another hand brought up, then the request's own send: unchecked.
-    return { ...launch, first: { start: 'ok', send: null }, sequel: [{ send: 'B', outcome: 'sent' }], keys: [...EXIT_KEYS, ...BODY('B')] };
+    // B8b: the request's launch, a stop, a TUI another hand brought up, then the request's own send: it stops.
+    return { ...launch, first: { start: 'ok', send: null }, sequel: [{ send: 'B', outcome: SESSION_UNCONFIRMED }], keys: [...EXIT_KEYS] };
+  }
+  if (launch.ok && s.sequel === 'kill-plain-own') {
+    // B8b: the request is stopped before its send; plain request B starts the instance (today's) and sends; the
+    // request's own send A then stops on B's TUI.
+    return {
+      ...launch,
+      lines: [...launch.lines, false],
+      tuis: [...launch.tuis, null],
+      first: { start: 'ok', send: SESSION_UNCONFIRMED },
+      sequel: [{ send: 'B', outcome: 'sent' }],
+      keys: [...EXIT_KEYS, ...BODY('B')],
+    };
+  }
+  if (launch.ok && s.sequel === 'kill-during') {
+    // B8c: A's launch and send; a stop; while it waits for the TUI to exit, request C launches with the model again.
+    // C's record outlives the stop: C's own send is checked before and after its keys.
+    const a = checkedSend(s, 'A', 0, 1);
+    const c = checkedSend(s, 'C', a.gets, 3);
+    return {
+      lines: [true, true],
+      posts: [...launch.posts, ...launch.posts.map((p) => ({ ...p, model: { ...MODEL_OBJECT } }))],
+      tuis: [SESSION_ID, SESSION_ID],
+      handoffs: [SESSION_ID, SESSION_ID],
+      first: { start: 'ok', send: a.outcome },
+      sequel: [{ send: 'C', outcome: c.outcome }],
+      keys: [...a.keys, ...EXIT_KEYS, ...c.keys],
+    };
+  }
+  if (launch.ok && s.sequel === 'own-twice') {
+    // B9g: the request's own send is checked and sent; the TUI exits; the same request's second send is today's.
+    const a = checkedSend(s, 'A', 0, 1);
+    return {
+      ...launch,
+      lines: [...launch.lines, false],
+      tuis: [...launch.tuis, null],
+      first: { start: 'ok', send: a.outcome },
+      sequel: [{ send: 'B', outcome: 'sent' }],
+      keys: [...a.keys, ...BODY('B')],
+    };
+  }
+  if (launch.ok && (s.sequel === 'join-own-a' || s.sequel === 'join-own-b')) {
+    // B9h: A launches, B joins with the same model, the launch drops: the first send relaunches, both stop.
+    const both = { ...launch, lines: [...launch.lines, false], tuis: [...launch.tuis, null], keys: [] };
+    return s.sequel === 'join-own-a'
+      ? { ...both, first: { start: 'ok', send: SESSION_UNCONFIRMED }, sequel: [{ send: 'B', outcome: SESSION_UNCONFIRMED }] }
+      : { ...both, first: { start: 'ok', send: null }, sequel: [{ send: 'B', outcome: SESSION_UNCONFIRMED }, { send: 'A', outcome: SESSION_UNCONFIRMED }] };
+  }
+  if (launch.ok && (s.sequel === 'join-plain' || s.sequel === 'join-other')) {
+    // B9h: B (plain, or another model refused at the join) sends first: it relaunches and sends; A's own send stops.
+    return {
+      ...launch,
+      lines: [...launch.lines, false],
+      tuis: [...launch.tuis, null],
+      first: { start: 'ok', send: null },
+      sequel: [{ send: 'B', outcome: 'sent' }, { send: 'A', outcome: SESSION_UNCONFIRMED }],
+      keys: BODY('B'),
+    };
   }
   if (launch.ok && s.drop === 'slow') {
     // B10b: the composer came after the wait: refused; a plain send after the composer is unchecked and sent.
