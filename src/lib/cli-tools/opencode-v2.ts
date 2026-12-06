@@ -197,6 +197,11 @@ interface OpencodeV2ModelLaunch {
   sessionId: string;
   model: OpencodeV2ModelRef;
   directory: string;
+  /**
+   * The `--model` request's own send has not come yet. The first send after the
+   * launch takes it; only that send stops when its relaunch replaced the TUI.
+   */
+  awaitingOwnSend: boolean;
 }
 
 declare global {
@@ -465,13 +470,17 @@ export class OpenCodeV2Tool extends BaseCLITool {
       markFreshPane(sessionName);
       if (plan !== null) {
         const sessionId = await this.openModelConversation(target, { port: plan.port, worktreePath }, plan.model, plan.file, launchedAt);
-        modelLaunches.set(sessionName, { sessionId, model: plan.model, directory: worktreePath });
+        modelLaunches.set(sessionName, { sessionId, model: plan.model, directory: worktreePath, awaitingOwnSend: true });
       }
 
       const ready = await this.waitForReady(sessionName);
       // Issue #4775 PR2: a TUI that never showed its composer on that conversation (it exited) is not
       // left for the send to relaunch on the default model.
-      if (plan !== null && !ready) throw modelLaunchRefusal('the TUI did not show its composer on the conversation');
+      if (plan !== null && !ready) {
+        // Nothing is left for a later send to check or to stop on.
+        modelLaunches.delete(sessionName);
+        throw modelLaunchRefusal('the TUI did not show its composer on the conversation');
+      }
       await attachOpencodeV2EventStream(target);
       logger.info('started-opencode-v2-session');
     } catch (error: unknown) {
@@ -725,14 +734,18 @@ export class OpenCodeV2Tool extends BaseCLITool {
 
   async sendMessage(worktreeId: string, message: string, instanceId?: string): Promise<void> {
     const sessionName = this.getSessionName(worktreeId, instanceId);
-    // Issue #4775 PR2: read before the relaunch below, which (without a model) forgets it.
+    // Issue #4775 PR2: read before the relaunch below, which (without a model) forgets it. The first
+    // send after a `--model` launch is that request's own; it takes the mark, so later sends do not.
     const recorded = modelLaunches.get(sessionName);
+    const ownSend = recorded?.awaitingOwnSend === true;
+    if (recorded !== undefined) recorded.awaitingOwnSend = false;
 
     await this.requireSession('OpenCode V2', worktreeId, instanceId, { relaunch: true });
 
     try {
-      // Issue #4775 PR2: the pane's TUI was relaunched (or stopped) since: not that conversation's model.
-      if (recorded !== undefined && modelLaunches.get(sessionName) !== recorded) throw relaunchedModelPane(recorded);
+      // Issue #4775 PR2: the `--model` request's own send whose pane was relaunched (or stopped) since:
+      // not that conversation's model. A later send without --model goes on as today.
+      if (ownSend && modelLaunches.get(sessionName) !== recorded) throw relaunchedModelPane(recorded);
       await this.waitForComposer(sessionName);
       // Issue #4775: outside the input lock; null for a pane no launch of ours marked.
       const readiness = await this.settleFreshModelRow(sessionName);
