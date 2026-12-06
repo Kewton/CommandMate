@@ -282,7 +282,7 @@ node scripts/orchestrate/run-log.mjs status --run-dir "workspace/orchestration/r
 実行計画を `workspace/orchestration/runs/$DATE/plan.md` に出力：
 - 対象Issue一覧（**難易度・担当・モデル・根拠**の列を含める。1-2b）
 
-  （列は Issue・種別・難易度・担当・モデル・根拠・表の生成元（ファイル:関数。team.md §6 の 2 の領域で必須）。根拠は観点を 1 行で書く）
+  （列は Issue・種別・難易度・担当・モデル・根拠・表の生成元（ファイル:関数。team.md §6 の 2 の領域で必須）・写しの数 n→m。根拠は観点を 1 行で書く）
 根拠: docs/orchestrate/run-log.md#1-5-planmd-の対象-issue-表の例
 
 - `workspace/orchestration/runs/$DATE/assign.tsv` も同時に書く。1 行 = `<issue>\t<claude|command-code>\t<opus|sonnet|->`
