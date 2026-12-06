@@ -138,6 +138,13 @@ const STORY_DEFS = {
   'lock-dialog-picker': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER }, forMs: null } },
   'lock-timeout': { series: PRODUCT, look: LOOK, holdFrom: 1000, holdUntil: 70000, secondAt: 70000 },
   'unsent-then-next': { series: [[0, NONE], [1430, row(FALLBACK)], ...alternate(row(DEFAULT), row(FALLBACK), 2030, 1000, 20000), [20000, row(DEFAULT)]], look: LOOK },
+  'start-on-live': { series: PRODUCT, look: LOOK, sendAt: 1500 },
+  'early-throw': { series: PRODUCT, look: LOOK, sendAt: 1500 },
+  'dialog-first': { series: [[0, NONE], [1430, { kind: 'dialog', dialog: LOCK_DIALOG_PICKER }], [3000, row(DEFAULT)]], look: LOOK, secondAt: 4000 },
+  'relaunch-under-lock': { series: PRODUCT, series2: [[0, row(DEFAULT)]], look: LOOK, holdFrom: 1000, holdUntil: 20000, killAt: 6000, secondAt: 21000 },
+  'variant-swap': { series: [[0, NONE], [1430, row('Build · DeepSeek V4.1 Flash 1017 OpenCode Go · high')], [2030, row(DEFAULT)]], look: LOOK },
+  'unreadable-then-next': { series: [[0, NONE], [1430, BOOT], [20000, row(DEFAULT)]], look: LOOK, secondAt: 21000 },
+  'not-ready-then-next': { series: PRODUCT, look: LOOK, lockScreen: { screen: row(FALLBACK), forMs: 2500 }, secondAt: 9000 },
   'outer-slow-relaunch': { series: [[0, NONE], [44500, row(FALLBACK)], ...alternate(row(DEFAULT), row(FALLBACK), 45000, 1000, 56500), [56500, row(DEFAULT)]], look: LOOK, secondAt: 10 },
 } satisfies Record<string, Story>;
 
@@ -450,6 +457,52 @@ function direct(id: StoryId): Built {
       const a = oneSend('A', story, at, 1500, true);
       const b = oneSend('B', story, at, a.at, true);
       return { sends: [{ name: 'A', sent: a, calledSender: false }, { name: 'B', sent: b, calledSender: true }], before: [], captures: 6 + 2, startReturnedAt: 1500 };
+    }
+    case 'start-on-live':
+      // A start on a live pane takes the reuse branch: no launch line, no mark (S2).
+      return single(story, at, story.sendAt ?? 0, false, 4, 0);
+    case 'early-throw':
+      // The launch threw before its line was typed (at 100): no mark; the TUI another hand started
+      // is sent to as today (S2).
+      return single(story, at, story.sendAt ?? 0, false, 2, 100);
+    case 'dialog-first': {
+      // The composer wait's refusal, as today (S14): before the row's wait, so the mark stays and
+      // B waits.
+      const a: Sent = { keys: [], captures: 0, readiness: false, outcome: { state: 'indeterminate', reason: 'send-error' }, at: 1500, warns: [] };
+      const b = oneSend('B', story, at, story.secondAt ?? 0, true);
+      return { sends: [{ name: 'A', sent: a, calledSender: false }, { name: 'B', sent: b, calledSender: true }], before: [], captures: 6 + 2, startReturnedAt: 1500 };
+    }
+    case 'relaunch-under-lock': {
+      // A settles on launch 1 (5500) and queues behind the writer holding the lock until 20000;
+      // that writer kills the pane at 6000 and launches it again. A's readiness says yes on the
+      // new pane at 20000 and drops only launch 1's mark (S3): launch 2's stays, so B waits.
+      const killAt = story.killAt ?? 0;
+      const second = killAt + KILL_GONE_AFTER_MS + RELAUNCH_LINE_AFTER_GONE_MS;
+      const twice = seriesAt(story.series2 ?? [], second);
+      const settled = settle(story.look, at, 1500);
+      const value = settled.kind === 'stable' ? settled.value : null;
+      const a = sender('A', twice, story.holdUntil ?? 0, value);
+      const b = oneSend('B', story, twice, story.secondAt ?? 0, true);
+      return {
+        sends: [{ name: 'A', sent: { ...a, captures: settled.reads + a.captures }, calledSender: true }, { name: 'B', sent: b, calledSender: true }],
+        before: exitKeys(killAt),
+        // The second launch's `waitForReady` reads once.
+        captures: 6 + 1 + 2,
+        startReturnedAt: 1500,
+      };
+    }
+    case 'unreadable-then-next': {
+      // A never read a row: typed at the deadline without a readiness, and the mark ended (S8, S3):
+      // B, once the row is readable, is sent to as today.
+      const a = oneSend('A', story, at, 1500, true);
+      const b = oneSend('B', story, at, story.secondAt ?? 0, false);
+      return { sends: [{ name: 'A', sent: a, calledSender: true }, { name: 'B', sent: b, calledSender: true }], before: [], captures: 6 + 2, startReturnedAt: 1500 };
+    }
+    case 'not-ready-then-next': {
+      // A's readiness said no under the lock (prompt-not-ready, S9): the mark stays (S3), B waits.
+      const a = oneSend('A', story, at, 1500, true);
+      const b = oneSend('B', { ...story, lockScreen: undefined }, at, story.secondAt ?? 0, true);
+      return { sends: [{ name: 'A', sent: a, calledSender: true }, { name: 'B', sent: b, calledSender: true }], before: [], captures: 6 + 2, startReturnedAt: 1500 };
     }
     case 'outer-slow-relaunch':
     case 'changing-relay':

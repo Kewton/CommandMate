@@ -72,6 +72,7 @@ const h = vi.hoisted(() => {
     logs: [] as Array<{ level: string; action: string }>,
     senderCalls: [] as Array<{ session: string; readiness: boolean; at: number }>,
     attachFails: false,
+    reserveFails: false,
   };
 });
 
@@ -101,7 +102,10 @@ vi.mock('@/lib/tmux/tmux', async (importOriginal) => {
 
 vi.mock('@/lib/hooks/sources/opencode-v2/runtime', () => ({
   opencodeV2Target: (worktreeId: string, instanceId?: string) => ({ worktreeId, cliToolId: 'opencode-v2', instanceId }),
-  reserveOpencodeV2Server: vi.fn(async () => 4321),
+  reserveOpencodeV2Server: vi.fn(async () => {
+    if (h.reserveFails) throw new Error('reserve failed (test)');
+    return 4321;
+  }),
   attachOpencodeV2EventStream: vi.fn(async () => {
     if (h.attachFails) throw new Error('attach failed (test)');
     return true;
@@ -722,6 +726,74 @@ const SCRIPTS: Record<StoryId, (ctx: RowCtx) => Promise<void>> = {
     await send(ctx, 'A');
     await send(ctx, 'B');
   },
+  'start-on-live': async (ctx) => {
+    // A start on a pane whose TUI is already up: the reuse branch, no launch line (S2).
+    newPane(ctx, ctx.session, 'start-on-live', 'live');
+    await start(ctx);
+    await atAnchor(STORIES['start-on-live'].sendAt ?? 0);
+    await send(ctx, 'A');
+  },
+  'early-throw': async (ctx) => {
+    // The launch throws before its line is typed; the TUI then comes up in that pane by another
+    // hand (no launch of this process typed it), and the send finds it live (S2).
+    const sim = newPane(ctx, ctx.session, 'early-throw', 'none');
+    h.reserveFails = true;
+    await start(ctx);
+    h.reserveFails = false;
+    sim.live = true;
+    await atAnchor(STORIES['early-throw'].sendAt ?? 0);
+    await send(ctx, 'A');
+  },
+  'dialog-first': async (ctx) => {
+    // A dialog over the composer before the composer wait found it: today's refusal (S14); the
+    // mark stays, so B waits for the row.
+    newPane(ctx, ctx.session, 'dialog-first', 'none');
+    await start(ctx);
+    await send(ctx, 'A');
+    await atAnchor(STORIES['dialog-first'].secondAt ?? 0);
+    await send(ctx, 'B');
+  },
+  'relaunch-under-lock': async (ctx) => {
+    // A settles on launch 1 and queues for the lock. The writer holding it kills the pane and
+    // launches it again (launch 2) inside its turn; A's readiness then says yes on the new pane,
+    // and must not take launch 2's mark (S3), so B still waits.
+    newPane(ctx, ctx.session, 'relaunch-under-lock', 'none');
+    await start(ctx);
+    const story = STORIES['relaunch-under-lock'];
+    const holder = (async () => {
+      await atAnchor(story.holdFrom ?? 0);
+      await withInstanceInputLock(ctx.session, async () => {
+        await atAnchor(story.killAt ?? 0);
+        await kill(ctx);
+        await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE).catch(() => undefined);
+        await atAnchor(story.holdUntil ?? 0);
+      });
+    })();
+    await send(ctx, 'A');
+    await atAnchor(story.secondAt ?? 0);
+    await send(ctx, 'B');
+    await holder;
+  },
+  'variant-swap': async (ctx) => {
+    newPane(ctx, ctx.session, 'variant-swap', 'none');
+    await startAndSend(ctx);
+  },
+  'unreadable-then-next': async (ctx) => {
+    // The S8 path ends the mark (S3): the next send, once the row is readable, does not wait.
+    newPane(ctx, ctx.session, 'unreadable-then-next', 'none');
+    await start(ctx);
+    await send(ctx, 'A');
+    await atAnchor(STORIES['unreadable-then-next'].secondAt ?? 0);
+    await send(ctx, 'B');
+  },
+  'not-ready-then-next': async (ctx) => {
+    // The readiness said no under the lock (prompt-not-ready): the mark stays (S3), B waits.
+    newPane(ctx, ctx.session, 'not-ready-then-next', 'none');
+    await start(ctx);
+    await send(ctx, 'A');
+    await atAnchor(STORIES['not-ready-then-next'].secondAt ?? 0);
+    await send(ctx, 'B');
+  },
   'outer-slow-relaunch': async (ctx) => {
     newPane(ctx, ctx.session, 'outer-slow-relaunch', 'exited');
     const story = STORIES['outer-slow-relaunch'];
@@ -800,6 +872,7 @@ beforeEach(() => {
   h.senderCalls.length = 0;
   h.captureDelayMs = 0;
   h.attachFails = false;
+  h.reserveFails = false;
   installWorld(world);
 });
 
