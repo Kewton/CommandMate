@@ -250,15 +250,22 @@ function homeFrame(screen: Exclude<Screen, { kind: 'dialog' } | { kind: 'shell' 
   const bare = narrow ? ' ┃' : '   ┃';
   const tick = Math.floor(t / 500);
   const side = look.sidebar ? `      cost $0.0${tick % 10}  ctx ${tick % 7}%` : '';
-  const row = screen.kind === 'row' ? (look.ansi ? coloured(screen.row) : screen.row) : null;
+  const shown = screen.kind === 'row' || screen.kind === 'nofooter' || screen.kind === 'nogutter' ? screen.row : null;
+  const row = shown !== null && look.ansi ? coloured(shown) : shown;
+  const placeholder = `${g}Ask anything… ${narrow ? '"What is the tech sta' : '"Fix broken tests"'}`;
   const top = narrow ? 105 : 102;
   rows[top - 1] = bare + side;
-  rows[top] = (composer ? `${g}${composer}` : `${g}Ask anything… ${narrow ? '"What is the tech sta' : '"Fix broken tests"'}`) + side;
+  rows[top] = (composer ? `${g}${composer}` : placeholder) + side;
   rows[top + 1] = bare + side;
-  rows[top + 2] = (row === null ? bare : `${g}${row}`) + side;
+  rows[top + 2] = (row === null ? bare : screen.kind === 'nogutter' ? `      ${row}` : `${g}${row}`) + side;
+  // A box drawn with its placeholder right above the border (no model row line).
+  if (screen.kind === 'placeholder') {
+    rows[top] = bare + side;
+    rows[top + 2] = (composer ? `${g}${composer}` : placeholder) + side;
+  }
   rows[top + 3] = (narrow ? ` ${BORDER40}` : `   ${BORDER80}`) + side;
   const path = look.pathTicks && tick % 2 === 1 ? '…/commandmate-i…/4740-4412-docs-accuracy' : '…/github_kewton/commandmate-issue-4740';
-  rows[top + 4] = narrow ? ` ${path}` : `   ${path}    shift+tab agents  ctrl+p commands`;
+  rows[top + 4] = screen.kind === 'nofooter' ? '' : narrow ? ` ${path}` : `   ${path}    shift+tab agents  ctrl+p commands`;
   if (!narrow) rows[198] = '                                                                         2.4.4';
   return rows.join('\n');
 }
@@ -418,6 +425,8 @@ function newPane(ctx: RowCtx, session: string, story: StoryId, existing: 'none' 
 function outcomeOf(error: unknown): Observation['results'][number]['outcome'] {
   if (error === null) return 'sent';
   const { state, reason } = classifySendFailure(error);
+  // A refusal classified by its wording: the wording is what S14 keeps, so it is observed.
+  if (reason === 'send-error') return { state, reason, said: error instanceof Error ? error.message : String(error) };
   return { state, reason };
 }
 
@@ -714,6 +723,18 @@ const SCRIPTS: Record<StoryId, (ctx: RowCtx) => Promise<void>> = {
   },
   'lock-dialog-picker-same-row': async (ctx) => {
     newPane(ctx, ctx.session, 'lock-dialog-picker-same-row', 'none');
+    await startAndSend(ctx);
+  },
+  'no-footer': async (ctx) => {
+    newPane(ctx, ctx.session, 'no-footer', 'none');
+    await startAndSend(ctx);
+  },
+  'placeholder-only': async (ctx) => {
+    newPane(ctx, ctx.session, 'placeholder-only', 'none');
+    await startAndSend(ctx);
+  },
+  'no-gutter': async (ctx) => {
+    newPane(ctx, ctx.session, 'no-gutter', 'none');
     await startAndSend(ctx);
   },
   'dialog-mid-wait': async (ctx) => {

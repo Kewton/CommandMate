@@ -61,6 +61,12 @@ export type Screen =
   | { kind: 'none' }
   | { kind: 'boot' }
   | { kind: 'row'; row: string }
+  /** The box with its row and border but nothing under the border (no footer: no composer, S12). */
+  | { kind: 'nofooter'; row: string }
+  /** The box with its placeholder right above the border (no model row line). */
+  | { kind: 'placeholder' }
+  /** A row right above the border without the box's gutter. */
+  | { kind: 'nogutter'; row: string }
   | { kind: 'shell' }
   | { kind: 'dialog'; dialog: typeof LOCK_DIALOG_PICKER | typeof LOCK_DIALOG_PERMISSION | typeof LOCK_DIALOG_PICKER_SAME_ROW };
 export type Series = ReadonlyArray<readonly [number, Screen]>;
@@ -141,6 +147,9 @@ const STORY_DEFS = {
   'lock-dialog-picker-same-row': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER_SAME_ROW }, forMs: null } },
   'sent-then-next': { series: PRODUCT, look: LOOK, secondAt: 9000 },
   'kill-relaunch-then-next': { series: PRODUCT, series2: [[0, row(DEFAULT)]], look: LOOK, killAt: 1500, secondAt: 10000 },
+  'no-footer': { series: [[0, NONE], [1430, { kind: 'nofooter', row: DEFAULT }]], look: LOOK },
+  'placeholder-only': { series: [[0, NONE], [1430, { kind: 'placeholder' }]], look: LOOK },
+  'no-gutter': { series: [[0, NONE], [1430, { kind: 'nogutter', row: DEFAULT }]], look: LOOK },
   'lock-dialog-permission': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PERMISSION }, forMs: null } },
   'lock-dialog-picker': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER }, forMs: null } },
   'lock-timeout': { series: PRODUCT, look: LOOK, holdFrom: 1000, holdUntil: 70000, secondAt: 70000 },
@@ -172,7 +181,18 @@ export function excludedPair(r: { caller: Caller; story: StoryId }): boolean {
   return r.caller !== 'direct' && !CALLER_STORIES[r.caller].includes(r.story);
 }
 
-type Outcome = 'sent' | { state: string; reason: string };
+type Outcome = 'sent' | { state: string; reason: string; said?: string };
+/**
+ * The composer wait's refusal for the model picker (#2971), as `sendMessage` wraps it; the wait for
+ * the row refuses a dialog with the same sentence (S6b, S14: the wording is not changed).
+ */
+const PICKER_REFUSAL: Outcome = {
+  state: 'indeterminate',
+  reason: 'send-error',
+  said:
+    'Failed to send message to OpenCode V2: OpenCode V2 composer not available: the "Select model" dialog is open. ' +
+    'Close it (esc) or finish the choice, then send again',
+};
 type Key = { key: string; at: number; on: string | null };
 export interface Observation {
   /** Every `send-keys` but the launch line's, in fake ms from the first launch line. */
@@ -208,6 +228,8 @@ const seriesAt =
  */
 function readRow(look: Look, screen: Screen): string | 'dialog' | null {
   if (screen.kind === 'dialog') return 'dialog';
+  // No footer under the border, the placeholder right above it, or no gutter: nothing to read.
+  if (screen.kind === 'nofooter' || screen.kind === 'placeholder' || screen.kind === 'nogutter') return null;
   if (screen.kind === 'row') return screen.row;
   if (screen.kind === 'none') return look.quoted === 'reply' ? QUOTED_REPLY_ROW : look.quoted === 'scrollback' ? QUOTED_SCROLLBACK_ROW : null;
   return null;
@@ -314,7 +336,7 @@ function oneSend(
   const s = settle(story.look, at, foundAt, launchAt);
   if (s.kind === 'dialog') {
     // S6b / S14: the composer wait's own refusal, classified as it is today.
-    return { keys: [], captures: s.reads, readiness: false, outcome: { state: 'indeterminate', reason: 'send-error' }, at: s.at, warns: [] };
+    return { keys: [], captures: s.reads, readiness: false, outcome: PICKER_REFUSAL, at: s.at, warns: [] };
   }
   if (s.kind === 'unconfirmed') {
     return { keys: [], captures: s.reads, readiness: false, outcome: UNCONFIRMED, at: s.at, warns: ['opencode-v2-model-unconfirmed'] };
@@ -494,7 +516,7 @@ function direct(id: StoryId): Built {
     case 'dialog-first': {
       // The composer wait's refusal, as today (S14): before the row's wait, so the mark stays and
       // B waits.
-      const a: Sent = { keys: [], captures: 0, readiness: false, outcome: { state: 'indeterminate', reason: 'send-error' }, at: 1500, warns: [] };
+      const a: Sent = { keys: [], captures: 0, readiness: false, outcome: PICKER_REFUSAL, at: 1500, warns: [] };
       const b = oneSend('B', story, at, story.secondAt ?? 0, true);
       return { sends: [{ name: 'A', sent: a, calledSender: false }, { name: 'B', sent: b, calledSender: true }], before: [], captures: 6 + 2, startReturnedAt: 1500 };
     }
