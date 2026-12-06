@@ -63,6 +63,8 @@ vi.mock('@/lib/db/db-instance', () => {
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
 
 import { runMigrations } from '@/lib/db/db-migrations';
+import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 import { createMessage, getMessages, relayRequestId } from '@/lib/db/chat-db';
 import {
   claimRelayPayloadDelivery,
@@ -781,10 +783,31 @@ describe('#4420 known limits pinned in the direction chosen (案 Q §2.3)', () =
   it('Q-6: deleting the peer\'s worktree removes its relays, and their replies leave the count', () => {
     roundTrips(MAX_RELAY_ROUNDS, [B, C]);
     expect(rounds()).toBe(MAX_RELAY_ROUNDS);
+    const totalBefore = relayCount();
+    const toBBefore = db.prepare("SELECT * FROM session_relays WHERE to_worktree_id = 'wt-b' ORDER BY id").all();
+    const toCIds = (
+      db.prepare("SELECT id FROM session_relays WHERE to_worktree_id = 'wt-c' ORDER BY id").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(toCIds).toHaveLength(MAX_RELAY_ROUNDS / 2);
 
-    db.prepare('DELETE FROM worktrees WHERE id = ?').run('wt-c');
+    // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+    // (deleteWorktreesByIds) keeps the peer's relays with their `to` moved to
+    // `archived:<n>`; an archived relay is out of the reply-round count.
+    deleteWorktreesByIds(db, ['wt-c']);
 
     expect(rounds()).toBe(MAX_RELAY_ROUNDS / 2);
+    expect(relayCount()).toBe(totalBefore);
+    const moved = db
+      .prepare(`SELECT id, from_worktree_id, to_worktree_id FROM session_relays WHERE id IN (${toCIds.map(() => '?').join(', ')}) ORDER BY id`)
+      .all(...toCIds) as Array<{ id: string; from_worktree_id: string; to_worktree_id: string }>;
+    expect(moved.map((row) => row.id)).toEqual(toCIds);
+    const archivedC = moved[0].to_worktree_id;
+    expect(archivedC).toMatch(/^archived:\d+$/);
+    expect(getWorktreeArchive(db, archivedC)?.originalWorktreeId).toBe('wt-c');
+    for (const row of moved) {
+      expect(row).toEqual({ id: row.id, from_worktree_id: 'wt-a', to_worktree_id: archivedC });
+    }
+    expect(db.prepare("SELECT * FROM session_relays WHERE to_worktree_id = 'wt-b' ORDER BY id").all()).toEqual(toBBefore);
     expect(open(A, B).ok).toBe(true);
   });
 });
