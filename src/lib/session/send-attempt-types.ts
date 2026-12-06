@@ -67,6 +67,13 @@ export type SendAttemptReason =
    */
   | 'agent-not-in-foreground'
   /**
+   * `not-sent`: the first send to an OpenCode V2 pane its own launch started
+   * found the composer's model row still changing (or coming and going) until
+   * the wait's limit, so nothing was typed (#4775). The TUI swaps its fallback
+   * model for the user's default a moment after it draws the composer.
+   */
+  | 'opencode-v2-model-unconfirmed'
+  /**
    * `not-sent`: a body sent as one paste could not be loaded into the tmux
    * buffer (`load-buffer` failed), so `paste-buffer` never ran and nothing of
    * the body reached the pane (#4011/#4031).
@@ -156,6 +163,14 @@ export const INPUT_RECHECK_FAILED_CODE = 'INPUT_RECHECK_FAILED';
  * Read by `classifySendFailure` by code, never by wording.
  */
 export const AGENT_NOT_IN_FOREGROUND_CODE = 'AGENT_NOT_IN_FOREGROUND';
+
+/**
+ * `code` on the error OpenCode V2's driver throws when the model row of a pane
+ * its own launch started did not read the same for long enough before the
+ * wait's limit (Issue #4775): nothing was typed. Read by `classifySendFailure`
+ * by code, never by wording.
+ */
+export const OPENCODE_V2_MODEL_UNCONFIRMED_CODE = 'OPENCODE_V2_MODEL_UNCONFIRMED';
 
 /**
  * `code` on the error OpenCode's sender throws when it stops after a server
