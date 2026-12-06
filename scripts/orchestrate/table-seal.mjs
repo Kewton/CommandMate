@@ -17,6 +17,10 @@
  * - `sealStep4` judges nothing (Q3): it compares the seal's bytes with the acceptance built here from
  *   the issue, item, head, baseRef, the input's `tin` and `judge` — never `judgeFacts`, `sealFor`
  *   nor `sealAllows`. The builder of the acceptance is not exported.
+ * - `sealGate` (#4664 PR-2b β, C6) is the gate before publish's and merge's writes: it compares the
+ *   seal's bytes with the acceptance as sealStep4 does, and only when no seal is there it asks
+ *   table-judge.mjs `actsOf` whether the branch acts (K7: the one place a gate reads a fact). It never
+ *   calls `judgeFacts`, `sealFor` nor `sealAllows`.
  * - `judge` is the digest of the judging code: the sha256 of the (name, sha256 of the bytes) of
  *   JUDGE_FILES, read once from this version's files when the module loads (`JUDGE`). A file that
  *   cannot be read leaves it null: then sealFor writes the rejection, sealAllows is false and no seal
@@ -36,7 +40,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { judgeFacts } from './table-judge.mjs';
+import { actsOf, judgeFacts } from './table-judge.mjs';
 import { canonical } from './table-read.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -141,6 +145,33 @@ export function sealStep4({ input, issue, item = null, head, baseRef, judge = JU
   const expected = acceptance({ issue, item, head, baseRef, tin: input.tin, judge });
   if (expected === null || seal.state !== 'read') return 'stop';
   return Buffer.from(expected, 'utf8').equals(seal.bytes) ? 'run' : 'stop';
+}
+
+/**
+ * The gate before publish's and merge's writes (#4664 PR-2b β, C6): 'stop' ⇔ the input is not read ∨
+ * no judge (null, empty) ∨ ¬[(a seal is read ∧ its bytes are the acceptance built from the issue,
+ * item, head, baseRef, the input's tin and judge) ∨ (no seal ∧ actsOf(input.facts) === false)].
+ * `actsOf` is asked only when the seal is absent (K7, Q3's one exception); a seal that reads or does
+ * not read is compared and the facts are not touched. An `actsOf` that throws is a stop.
+ *
+ * @param {{ input: { state: string, facts?: Record<string, any>, tin?: string }, issue: number,
+ *   item?: string | null, head: string, baseRef: string, judge?: string | null,
+ *   seal: { state: string, bytes?: Buffer } }} args
+ * @returns {'pass' | 'stop'}
+ */
+export function sealGate({ input, issue, item = null, head, baseRef, judge = JUDGE, seal }) {
+  if (input?.state !== 'read') return 'stop';
+  if (typeof judge !== 'string' || judge === '') return 'stop';
+  if (seal.state === 'absent') {
+    try {
+      return actsOf(input.facts) === false ? 'pass' : 'stop';
+    } catch {
+      return 'stop';
+    }
+  }
+  if (seal.state !== 'read') return 'stop';
+  const expected = acceptance({ issue, item, head, baseRef, tin: input.tin, judge });
+  return expected !== null && Buffer.from(expected, 'utf8').equals(seal.bytes) ? 'pass' : 'stop';
 }
 
 /**

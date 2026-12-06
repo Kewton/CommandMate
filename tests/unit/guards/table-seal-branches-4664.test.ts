@@ -2,14 +2,21 @@
  * precheck.mjs and merge-pr.mjs do not decide the seal from `acts` or `verdict` (Issue #4664 PR-2b α;
  * r6.5 T2, I7, and the rule table C1・C2 of the brief).
  *
- * - C2: the files held here are listed literally: precheck.mjs and merge-pr.mjs (α). Widening the
- *   list to table-permit.mjs and pr-common.mjs is β's.
+ * - C2・C7: the files held here are listed literally: precheck.mjs and merge-pr.mjs (α), and
+ *   publish-pr.mjs, pr-common.mjs, table-permit.mjs (β, K4).
  * - T2・C2: neither file reads a property `acts` or `verdict`, nor `<x>.write.kind` (the seal's kind),
  *   by access or by destructuring (`const { verdict, acts } = x.judged`, `const { kind } = x.write`,
  *   `const { write: { kind } } = x`):
  *   whether a seal is written, removed, allowed or stops step 4 is table-seal.mjs's (sealFor,
  *   sealAllows, sealStep4, applySeal). Read from TypeScript's syntax tree, never a line regex.
  * - C1: merge-pr.mjs names none of sealFor, sealAllows, judgeFacts (step 4 judges nothing: Q3).
+ * - C7 (β, K7): merge-pr, publish-pr, pr-common and table-permit name none of sealFor, sealAllows,
+ *   judgeFacts, actsOf; sealGate is named by table-permit.mjs only (and defined in table-seal.mjs),
+ *   sealStep4 by merge-pr.mjs only. Among every .mjs of scripts/orchestrate, actsOf is called in
+ *   table-judge.mjs and, once, in table-seal.mjs — inside sealGate's body, in the branch of an `if`
+ *   whose condition is `<x>.state === 'absent'` (Q3's one exception). sealGate's body names none of
+ *   judgeFacts, sealFor, sealAllows. A call through a destructured or renamed binding counts: the
+ *   check is on the identifier `actsOf` anywhere outside an import, not on a call's spelling.
  * - I7: precheck.mjs reads the table's input in one place (one call of readTableInput), and the judge
  *   takes facts alone (judgeFacts has one parameter).
  *
@@ -27,8 +34,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { judgeFacts } from '../../../scripts/orchestrate/table-judge.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
-/** C2: the files α holds to the rule, literally. */
-const TARGETS = ['scripts/orchestrate/precheck.mjs', 'scripts/orchestrate/merge-pr.mjs'];
+/** C2・C7 (β, K4): the files held to the rule, literally. */
+const TARGETS = [
+  'scripts/orchestrate/precheck.mjs',
+  'scripts/orchestrate/merge-pr.mjs',
+  'scripts/orchestrate/publish-pr.mjs',
+  'scripts/orchestrate/pr-common.mjs',
+  'scripts/orchestrate/table-permit.mjs',
+];
 const JUDGEMENT = new Set(['acts', 'verdict']);
 const NOT_IN_MERGE_PR = new Set(['sealFor', 'sealAllows', 'judgeFacts']);
 
@@ -116,8 +129,14 @@ function copyWith(file: string, edit: (text: string) => string): ts.SourceFile {
 }
 
 describe('C2・T2: no branch on the judgement in precheck.mjs and merge-pr.mjs', () => {
-  it('the files held are precheck.mjs and merge-pr.mjs (α)', () => {
-    expect(TARGETS).toEqual(['scripts/orchestrate/precheck.mjs', 'scripts/orchestrate/merge-pr.mjs']);
+  it('the files held are precheck.mjs, merge-pr.mjs, publish-pr.mjs, pr-common.mjs and table-permit.mjs', () => {
+    expect(TARGETS).toEqual([
+      'scripts/orchestrate/precheck.mjs',
+      'scripts/orchestrate/merge-pr.mjs',
+      'scripts/orchestrate/publish-pr.mjs',
+      'scripts/orchestrate/pr-common.mjs',
+      'scripts/orchestrate/table-permit.mjs',
+    ]);
     for (const file of TARGETS) expect(fs.existsSync(path.join(REPO_ROOT, file))).toBe(true);
   });
 
@@ -172,5 +191,150 @@ describe('I7: one read of the input in precheck.mjs, and the judge takes facts a
 
   it('judgeFacts has one parameter (facts): no run, no worktree', () => {
     expect(judgeFacts.length).toBe(1);
+  });
+});
+
+// ----------------------------------------------------------------------------- C7 (β, K7)
+
+const ORCH = path.join(REPO_ROOT, 'scripts/orchestrate');
+const CALLERS = ['merge-pr.mjs', 'publish-pr.mjs', 'pr-common.mjs', 'table-permit.mjs'];
+/** C7: what the callers never name (a new set; NOT_IN_MERGE_PR above is α's and stays). */
+const NOT_IN_CALLERS = new Set(['sealFor', 'sealAllows', 'judgeFacts', 'actsOf']);
+
+const lineOf = (source: ts.SourceFile, node: ts.Node) => source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+const inImport = (node: ts.Node): boolean => {
+  for (let p: ts.Node | undefined = node.parent; p; p = p.parent) if (ts.isImportDeclaration(p) || ts.isExportDeclaration(p)) return true;
+  return false;
+};
+
+/** Each use of `name` outside an import / export clause and its own declaration's name. */
+function uses(source: ts.SourceFile, name: string): ts.Identifier[] {
+  const found: ts.Identifier[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isIdentifier(node) && node.text === name && !inImport(node)) {
+      const parent = node.parent;
+      if (!(ts.isFunctionDeclaration(parent) && parent.name === node)) found.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/** The function declaration `name` of `source`. */
+function fnNamed(source: ts.SourceFile, name: string): ts.FunctionDeclaration | null {
+  let found: ts.FunctionDeclaration | null = null;
+  source.forEachChild((node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
+  });
+  return found;
+}
+
+/** Whether `node` is in the then-branch of an `if (<x>.state === 'absent')` that is inside `fn`. */
+function underAbsentBranch(node: ts.Node, fn: ts.Node): boolean {
+  for (let child: ts.Node = node, p: ts.Node | undefined = node.parent; p && child !== fn; child = p, p = p.parent) {
+    if (ts.isIfStatement(p) && p.thenStatement === child) {
+      const c = p.expression;
+      if (
+        ts.isBinaryExpression(c) &&
+        c.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+        ts.isPropertyAccessExpression(c.left) &&
+        c.left.name.text === 'state' &&
+        ts.isStringLiteralLike(c.right) &&
+        c.right.text === 'absent'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+const within = (node: ts.Node, outer: ts.Node) => node.getStart() >= outer.getStart() && node.getEnd() <= outer.getEnd();
+
+/** C7's findings over the given sources (file name → source); empty when the rule holds. */
+function c7Findings(sources: Map<string, ts.SourceFile>): string[] {
+  const out: string[] = [];
+  for (const name of CALLERS) {
+    const source = sources.get(name);
+    if (!source) {
+      out.push(`${name}: missing`);
+      continue;
+    }
+    for (const id of NOT_IN_CALLERS) for (const node of uses(source, id)) out.push(`${name}:${lineOf(source, node)} names ${id}`);
+  }
+  for (const [name, source] of sources) {
+    if (name !== 'table-permit.mjs' && name !== 'table-seal.mjs') for (const node of uses(source, 'sealGate')) out.push(`${name}:${lineOf(source, node)} names sealGate`);
+    if (name !== 'merge-pr.mjs' && name !== 'table-seal.mjs') for (const node of uses(source, 'sealStep4')) out.push(`${name}:${lineOf(source, node)} names sealStep4`);
+    if (name === 'table-judge.mjs') continue;
+    const acts = uses(source, 'actsOf');
+    if (name !== 'table-seal.mjs') {
+      for (const node of acts) out.push(`${name}:${lineOf(source, node)} names actsOf`);
+      continue;
+    }
+    const gate = fnNamed(source, 'sealGate');
+    if (!gate || !gate.body) {
+      out.push('table-seal.mjs: no sealGate');
+      continue;
+    }
+    if (acts.length !== 1) out.push(`table-seal.mjs: actsOf named ${acts.length} times, not once`);
+    for (const node of acts) {
+      if (!within(node, gate.body) || !underAbsentBranch(node, gate.body)) out.push(`table-seal.mjs:${lineOf(source, node)} actsOf outside sealGate's absent branch`);
+    }
+    for (const id of ['judgeFacts', 'sealFor', 'sealAllows']) {
+      for (const node of uses(source, id)) if (within(node, gate.body)) out.push(`table-seal.mjs:${lineOf(source, node)} sealGate names ${id}`);
+    }
+  }
+  return out;
+}
+
+function realSources(): Map<string, ts.SourceFile> {
+  const map = new Map<string, ts.SourceFile>();
+  for (const name of fs.readdirSync(ORCH).filter((n) => n.endsWith('.mjs')).sort()) map.set(name, parse(path.join(ORCH, name)));
+  return map;
+}
+function withCopy(name: string, edit: (text: string) => string): Map<string, ts.SourceFile> {
+  const map = realSources();
+  map.set(name, copyWith(`scripts/orchestrate/${name}`, edit));
+  return map;
+}
+
+describe('C7 (β, K7): the gate judges nothing; actsOf in one place', () => {
+  it('every .mjs of scripts/orchestrate holds C7', () => {
+    const sources = realSources();
+    expect(sources.size).toBeGreaterThan(10);
+    expect(c7Findings(sources)).toEqual([]);
+  });
+
+  it('negative control (i): a copy of table-permit.mjs that calls actsOf is red', () => {
+    const red = c7Findings(withCopy('table-permit.mjs', (t) => `import { actsOf } from './table-judge.mjs';\n${t}\nexport const x = (f) => actsOf(f);\n`));
+    expect(red.filter((f) => f.startsWith('table-permit.mjs'))).toHaveLength(1);
+  });
+
+  it('negative control (ii): a copy of table-seal.mjs whose sealGate calls actsOf when the seal reads is red', () => {
+    const red = c7Findings(withCopy('table-seal.mjs', (t) => t.replace("if (seal.state !== 'read') return 'stop';", "if (seal.state !== 'read') return 'stop';\n  if (actsOf(input.facts) === true) return 'stop';")));
+    expect(red).toEqual(expect.arrayContaining([expect.stringMatching(/^table-seal\.mjs:\d+ actsOf outside sealGate's absent branch$/)]));
+    expect(red).toHaveLength(2);
+  });
+
+  it('negative control (iii): a copy of table-seal.mjs that calls actsOf in another function is red', () => {
+    const red = c7Findings(withCopy('table-seal.mjs', (t) => `${t}\nexport function other(f) {\n  if (f.state === 'absent') return actsOf(f);\n  return null;\n}\n`));
+    expect(red).toHaveLength(2);
+  });
+
+  it('negative control (iv): a copy of publish-pr.mjs that imports and calls actsOf is red', () => {
+    const red = c7Findings(withCopy('publish-pr.mjs', (t) => `import { actsOf } from './table-judge.mjs';\n${t}\nactsOf({});\n`));
+    expect(red).toEqual([expect.stringMatching(/^publish-pr\.mjs:\d+ names actsOf$/)]);
+  });
+
+  it('negative control: a copy whose sealGate calls judgeFacts is red, and one that calls actsOf through a renamed import is red', () => {
+    const judged = c7Findings(withCopy('table-seal.mjs', (t) => t.replace("if (input?.state !== 'read') return 'stop';\n  if (typeof judge", "if (input?.state !== 'read') return 'stop';\n  judgeFacts(input.facts);\n  if (typeof judge")));
+    expect(judged).toEqual([expect.stringMatching(/^table-seal\.mjs:\d+ sealGate names judgeFacts$/)]);
+    const renamed = c7Findings(withCopy('merge-pr.mjs', (t) => `import { actsOf as a } from './table-judge.mjs';\n${t}\nconst { actsOf } = { actsOf: a };\nactsOf({});\n`));
+    expect(renamed.filter((f) => f.startsWith('merge-pr.mjs'))).toHaveLength(3);
+  });
+
+  it('negative control: sealGate named outside table-permit.mjs, sealStep4 outside merge-pr.mjs → red', () => {
+    expect(c7Findings(withCopy('publish-pr.mjs', (t) => `${t}\nsealGate({});\n`))).toEqual([expect.stringMatching(/^publish-pr\.mjs:\d+ names sealGate$/)]);
+    expect(c7Findings(withCopy('pr-common.mjs', (t) => `${t}\nsealStep4({});\n`))).toEqual([expect.stringMatching(/^pr-common\.mjs:\d+ names sealStep4$/)]);
   });
 });

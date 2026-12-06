@@ -21,6 +21,8 @@
  * @vitest-environment node
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
@@ -38,6 +40,7 @@ import {
   rejectText,
   step4Oracle,
 } from './table-seal-4664.oracle';
+import { type GateRow, type GateSeal, sealGateOracle } from './table-permit-4664.oracle';
 
 const SEAL_MODULE = '../../../../scripts/orchestrate/table-seal.mjs';
 const JUDGE_MODULE = '../../../../scripts/orchestrate/table-judge.mjs';
@@ -46,6 +49,10 @@ type Facts = Record<string, unknown>;
 type SealRead = { state: 'absent' } | { state: 'read'; bytes: Buffer } | { state: 'unreadable'; why: string };
 type Write = { kind: string; bytes: string | null };
 interface SealModule {
+  sealGate: (args: Record<string, unknown>) => 'pass' | 'stop';
+  judgeDigest: (readFile?: (name: string) => Buffer | string) => string | null;
+  JUDGE_FILES: readonly string[];
+  JUDGE: string | null;
   sealFor: (args: Record<string, unknown>) => { judged: unknown; write: Write };
   sealAllows: (sealed: { judged: unknown; write: Write }, seal: SealRead) => boolean;
   sealStep4: (args: Record<string, unknown>) => 'run' | 'stop';
@@ -306,6 +313,108 @@ defineTableTest({
 describe('C4: what table-seal.mjs exports', () => {
   it('the export list is fixed: the builder of the acceptance is not among them', async () => {
     const exported = Object.keys(await loadSeal()).sort();
-    expect(exported).toEqual(['JUDGE', 'JUDGE_FILES', 'SEAL_ITEM_PATTERN', 'applySeal', 'judgeDigest', 'readSeal', 'sealAllows', 'sealFor', 'sealPath', 'sealStep4']);
+    expect(exported).toEqual(['JUDGE', 'JUDGE_FILES', 'SEAL_ITEM_PATTERN', 'applySeal', 'judgeDigest', 'readSeal', 'sealAllows', 'sealFor', 'sealGate', 'sealPath', 'sealStep4']);
+  });
+});
+
+// ----------------------------------------------------------------------------- Table Gt (C6, #4664 PR-2b β)
+
+const OTHER_JUDGE = '5'.repeat(64);
+const THIRD_JUDGE = '6'.repeat(64);
+/** Facts whose actsOf is the row's: false (nothing), true (the marker in the head), unknown (a row with no parent). */
+function gateFactsOf(acts: GateRow['acts']): object {
+  if (acts === 'throws') return THROWING_FACTS;
+  const base = { item: ITEM, baseRef: BASE_REF, head: HEAD, marker: 'absent', history: [], root: null, changes: [], sidecar: { state: 'absent', value: null } };
+  if (acts === true) return { ...base, marker: 'present' };
+  if (acts === 'unknown') return { ...base, history: [[OWN]] };
+  return base;
+}
+const gateJudgeOf = (judge: GateRow['judge']) => (judge === 'now' ? JUDGE : judge === 'other' ? OTHER_JUDGE : null);
+function gateSealOf(seal: GateSeal, judge: string | null): SealRead {
+  const bytes = (text: string): SealRead => ({ state: 'read', bytes: Buffer.from(text, 'utf8') });
+  const fields = { ...FIELDS, judge: judge ?? JUDGE };
+  if (seal === 'absent') return { state: 'absent' };
+  if (seal === 'unreadable') return { state: 'unreadable', why: 'ELOOP' };
+  if (seal === 'match') return bytes(acceptText(fields));
+  if (seal === 'issue') return bytes(acceptText({ ...fields, issue: ISSUE + 1 }));
+  if (seal === 'item') return bytes(acceptText({ ...fields, item: 'b2' }));
+  if (seal === 'head') return bytes(acceptText({ ...fields, head: OWN }));
+  if (seal === 'baseRef') return bytes(acceptText({ ...fields, baseRef: 'develop' }));
+  if (seal === 'tin') return bytes(acceptText({ ...fields, tin: '9'.repeat(64) }));
+  if (seal === 'newline') return bytes(`${acceptText(fields)}\n`);
+  if (seal === 'rejected') return bytes(rejectText({ issue: ISSUE, item: ITEM, head: HEAD }));
+  return bytes(acceptText({ ...fields, judge: THIRD_JUDGE }));
+}
+const gateArgs = (row: GateRow, facts?: object) => {
+  const judge = gateJudgeOf(row.judge);
+  const input = row.input === 'read' ? { state: 'read', facts: facts ?? gateFactsOf(row.acts), tin: TIN } : { state: row.input, why: `the input is ${row.input}` };
+  return { input, issue: ISSUE, item: ITEM, head: HEAD, baseRef: BASE_REF, judge, seal: gateSealOf(row.seal, judge) };
+};
+const GATE_SEALS: GateSeal[] = ['match', 'absent', 'unreadable', 'issue', 'item', 'head', 'baseRef', 'tin', 'newline', 'rejected', 'other-judge'];
+
+defineTableTest({
+  name: 'Table Gt: sealGate compares bytes, and asks actsOf only with no seal (C6・K7)',
+  axes: {
+    input: { values: ['read', 'unreadable', 'malformed'], neutral: 'read' },
+    judge: {
+      values: ['now', 'other', 'null'],
+      neutral: 'now',
+      alike: [{ value: 'other', reason: 'C6: 受理の字はゲートに渡した judge で組む。match の行はその judge の字なので、今・別の版のどちらでも同じ答え（別の版の字の不一致は seal の other-judge の軸が見る）' }],
+    },
+    seal: { values: GATE_SEALS, neutral: 'match' },
+    acts: { values: [false, true, 'unknown', 'throws'], neutral: false },
+  },
+  oracle: sealGateOracle,
+  run: async (row: TableRow) => (await loadSeal()).sealGate(gateArgs(row as unknown as GateRow)),
+});
+
+describe('C6・K7: sealGate reads the facts only when no seal is there', () => {
+  it('a seal that reads or does not read: the answer with facts that throw on any read is the answer with facts that read', async () => {
+    const { sealGate } = await loadSeal();
+    for (const seal of GATE_SEALS.filter((x) => x !== 'absent')) {
+      for (const judge of ['now', 'other', 'null'] as const) {
+        const row: GateRow = { input: 'read', judge, seal, acts: false };
+        expect(sealGate(gateArgs(row, THROWING_FACTS)), `${seal} ${judge}`).toBe(sealGate(gateArgs(row)));
+      }
+    }
+  });
+
+  it('control: no seal and facts that throw → stop (actsOf was asked)', async () => {
+    const { sealGate } = await loadSeal();
+    expect(sealGate(gateArgs({ input: 'read', judge: 'now', seal: 'absent', acts: false }, THROWING_FACTS))).toBe('stop');
+  });
+});
+
+describe('T6: the judge\'s digest covers the judging code (sealGate)', () => {
+  const readReal = (name: string) => fs.readFileSync(path.join(path.resolve(__dirname, '../../../../scripts/orchestrate'), name));
+  const acceptWith = (judge: string) => ({ state: 'read', bytes: Buffer.from(acceptText({ ...FIELDS, judge }), 'utf8') });
+  const input = { state: 'read', facts: gateFactsOf(false), tin: TIN };
+  const args = (judge: string | null, seal: unknown) => ({ input, issue: ISSUE, item: ITEM, head: HEAD, baseRef: BASE_REF, judge, seal });
+
+  it('control: the same version → pass', async () => {
+    const { sealGate, judgeDigest } = await loadSeal();
+    const now = judgeDigest(readReal) as string;
+    expect(sealGate(args(now, acceptWith(now)))).toBe('pass');
+  });
+
+  it('each of the five files unreadable → no judge → stop (the acceptance and no seal alike)', async () => {
+    const { sealGate, judgeDigest, JUDGE_FILES, JUDGE: now } = await loadSeal();
+    const answers = JUDGE_FILES.map((name) => {
+      const judge = judgeDigest((n) => {
+        if (n === name) throw new Error('EACCES');
+        return readReal(n);
+      });
+      return [name, judge, sealGate(args(judge, acceptWith(now as string))), sealGate(args(judge, { state: 'absent' }))];
+    });
+    expect(answers).toEqual(JUDGE_FILES.map((name) => [name, null, 'stop', 'stop']));
+  });
+
+  it('each of the five files one byte changed → another digest → the acceptance of this version stops; no seal with acts false still passes', async () => {
+    const { sealGate, judgeDigest, JUDGE_FILES, JUDGE: now } = await loadSeal();
+    const answers = JUDGE_FILES.map((name) => {
+      const judge = judgeDigest((n) => (n === name ? Buffer.concat([readReal(n), Buffer.from(' ')]) : readReal(n))) as string;
+      return [name, judge === now, sealGate(args(judge, acceptWith(now as string))), sealGate(args(judge, { state: 'absent' }))];
+    });
+    expect(answers).toEqual(JUDGE_FILES.map((name) => [name, false, 'stop', 'pass']));
   });
 });
