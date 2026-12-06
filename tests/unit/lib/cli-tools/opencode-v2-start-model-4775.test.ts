@@ -710,6 +710,22 @@ const SCRIPTS: Record<StoryId, (ctx: RowCtx) => Promise<void>> = {
     await send(ctx, 'A');
     await k;
   },
+  'kill-during-ready': async (ctx) => {
+    // The kill lands while the launch's `waitForReady` still polls (after the launch line): it takes
+    // the mark. The TUI then comes up in that session name by another hand (no launch line of this
+    // process) and the launch's `waitForReady` finds its composer. The mark was placed before
+    // `waitForReady` (S2), so nothing marks the pane again: A is typed at once, as today (S11).
+    const sim = newPane(ctx, ctx.session, 'kill-during-ready', 'none');
+    const launching = start(ctx);
+    await sleep(200); // the launch line is typed at 100: the anchor is set
+    await atAnchor(STORIES['kill-during-ready'].killAt ?? 0);
+    await kill(ctx);
+    addPane(ctx.session, 'opencode' as never);
+    sim.live = true;
+    await launching;
+    await atAnchor(STORIES['kill-during-ready'].sendAt ?? 0);
+    await send(ctx, 'A');
+  },
   'kill-relaunch-then-next': async (ctx) => {
     // As kill-relaunch-mid-wait, then B: A's success took the mark of the launch it saw settle
     // (launch 2), so B does not wait (S3).

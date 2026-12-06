@@ -56,6 +56,13 @@ const ENTER_TO_RETURN_MS = 200;
 const KILL_GONE_AFTER_MS = 3100;
 /** A launch after a kill: `new-session`, then the launch line 100 ms later. */
 const RELAUNCH_LINE_AFTER_GONE_MS = 100;
+/**
+ * kill-during-ready: the captures before the send (the launch's `waitForReady` polls until the
+ * composer another hand brought up shows at 6000, which is also when the launch returns). These
+ * two numbers were counted by running the row once; the rest of the row is derived as for the others.
+ */
+const KDR_CAPTURES = 15;
+const KDR_START_RETURNED = 6000;
 
 export type Screen =
   | { kind: 'none' }
@@ -147,6 +154,7 @@ const STORY_DEFS = {
   'lock-dialog-picker-same-row': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER_SAME_ROW }, forMs: null } },
   'sent-then-next': { series: PRODUCT, look: LOOK, secondAt: 9000 },
   'relaunch-keeps-deadline': { series: PRODUCT, series2: alternate(row(DEFAULT), row(FALLBACK), 0, 1000, 120000), look: LOOK, killAt: 1500 },
+  'kill-during-ready': { series: [[0, NONE], [6000, row(DEFAULT)]], look: LOOK, killAt: 1000, sendAt: 8000 },
   'kill-relaunch-then-next': { series: PRODUCT, series2: [[0, row(DEFAULT)]], look: LOOK, killAt: 1500, secondAt: 10000 },
   'no-footer': { series: [[0, NONE], [1430, { kind: 'nofooter', row: DEFAULT }]], look: LOOK },
   'placeholder-only': { series: [[0, NONE], [1430, { kind: 'placeholder' }]], look: LOOK },
@@ -417,6 +425,10 @@ function direct(id: StoryId): Built {
     case 'kill-throws':
       // `killSession` threw on `/exit`; its finally still took the mark (S3).
       return single(story, at, story.sendAt ?? 0, false, 6, 1500, [{ key: '/exit', at: 1500, on: null }]);
+    case 'kill-during-ready':
+      // The kill during the launch's `waitForReady` took the mark, and the composer another hand
+      // brought up is not marked again (S2: placed before `waitForReady`): A at 8000 as today.
+      return single(story, at, story.sendAt ?? 0, false, KDR_CAPTURES, KDR_START_RETURNED, exitKeys(story.killAt ?? 0));
     case 'kill-relaunch': {
       // The kill took the first launch's mark; the next launch marked again (S3).
       const second = 1500 + KILL_GONE_AFTER_MS + RELAUNCH_LINE_AFTER_GONE_MS;
