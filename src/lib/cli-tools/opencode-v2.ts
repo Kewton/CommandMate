@@ -58,7 +58,11 @@ import {
   isOpencodeV2ComposerVisible,
   stripAnsi,
 } from '../detection/cli-patterns';
+import { readOpencodeV2ModelRow } from '@/lib/detection/tools/opencode-v2/patterns';
 import { sendMessageWithSubmitVerification } from './submit-verified-sender';
+import type { InputReadiness } from './submit-verified-sender-shared';
+import { OPENCODE_V2_MODEL_UNCONFIRMED_CODE } from '@/lib/session/send-attempt-types';
+import { getOrInitGlobal } from '@/lib/global-state';
 import { invalidateCache } from '../tmux/tmux-capture-cache';
 import { OPENCODE_PANE_HEIGHT } from '@/config/tmux-pane-config';
 import { resolveOpencodePaneWidthChecked } from './opencode-pane-width';
@@ -88,6 +92,9 @@ import {
   TUI_TEXT_INPUT_WAIT_MS,
   OPENCODE_V2_EXIT_WAIT_MS,
   OPENCODE_V2_COMPOSER_WAIT_MS,
+  OPENCODE_V2_MODEL_STABLE_MS,
+  OPENCODE_V2_MODEL_SETTLE_MAX_MS,
+  OPENCODE_V2_MODEL_POLL_MS,
 } from '@/config/cli-tool-timing-config';
 import { missingToolError } from './install-hints';
 import {
@@ -116,6 +123,58 @@ const OPENCODE_V2_READY_CAPTURE_LINES = OPENCODE_PANE_HEIGHT;
  * a server that is really gone must not be probed on every poll.
  */
 export const OPENCODE_V2_RESUME_RETRY_MS = 30_000;
+
+/**
+ * The panes a launch of this tool typed its launch line into, by tmux session
+ * name, each with its launch's number (Issue #4775).
+ *
+ * A mark means "this pane's TUI is new: its model row may still swap the
+ * fallback model for the user's default", so the first send waits for that row
+ * to settle ({@link OpenCodeV2Tool.sendMessage}). Placed right after the launch
+ * line (a launch that throws later leaves it), and dropped when a send's
+ * readiness under the input lock passed on the settled row, when the wait ends
+ * on a row it never could read, and by {@link OpenCodeV2Tool.killSession}. A
+ * pane with no mark — reused, launched by another process, or left by a
+ * CommandMate restart — sends exactly as before.
+ *
+ * On `globalThis`, not on the instance: the send route, the terminal route, the
+ * relay and the timers may each hold their own copy of this module (`next dev`
+ * bundles routes separately), and they all send to the same panes.
+ */
+interface OpencodeV2FreshPanes {
+  /** The last launch number handed out. */
+  launches: number;
+  /** Session name -> the number of the launch that marked it. */
+  marks: Map<string, number>;
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __opencodeV2FreshPanes: OpencodeV2FreshPanes | undefined;
+}
+
+const freshPanes = getOrInitGlobal('__opencodeV2FreshPanes', () => ({ launches: 0, marks: new Map<string, number>() }));
+
+function markFreshPane(sessionName: string): void {
+  freshPanes.launches += 1;
+  freshPanes.marks.set(sessionName, freshPanes.launches);
+}
+
+/** Drop `sessionName`'s mark: always, or only while it is still launch `mark`'s. */
+function dropFreshPane(sessionName: string, mark?: number): void {
+  if (mark === undefined || freshPanes.marks.get(sessionName) === mark) freshPanes.marks.delete(sessionName);
+}
+
+/** The label the readiness refusal under the input lock names (`OpenCode V2 prompt not ready …`). */
+const OPENCODE_V2_READINESS_LABEL = 'OpenCode V2';
+
+/** The refusal for a dialog over the composer (Issue #2971), one wording for every wait that finds one. */
+function composerDialogRefusal(dialog: string): Error {
+  return new Error(
+    `OpenCode V2 composer not available: the "${dialog}" dialog is open. ` +
+      'Close it (esc) or finish the choice, then send again'
+  );
+}
 
 /**
  * The version `opencode2 --version` reports, or null when the output is not
@@ -307,6 +366,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
         ...(recheck ? [recheck] : []),
         withLaunchScreenCleared(launchCommand),
       ]);
+      // Issue #4775: a new TUI from here on — its first send waits for the model row.
+      markFreshPane(sessionName);
 
       await this.waitForReady(sessionName);
       await attachOpencodeV2EventStream(target);
@@ -372,16 +433,100 @@ export class OpenCodeV2Tool extends BaseCLITool {
       } catch {
         // Treated as "not yet".
       }
-      if (dialog !== null) {
-        throw new Error(
-          `OpenCode V2 composer not available: the "${dialog}" dialog is open. ` +
-            'Close it (esc) or finish the choice, then send again'
-        );
-      }
+      if (dialog !== null) throw composerDialogRefusal(dialog);
       if (Date.now() >= deadline) break;
       await new Promise((resolve) => setTimeout(resolve, OPENCODE_V2_READY_POLL_INTERVAL_MS));
     }
     throw new Error('OpenCode V2 composer not ready: timed out waiting for it before sending');
+  }
+
+  /**
+   * On a pane its own launch marked, wait for the composer's model row to read
+   * the same for {@link OPENCODE_V2_MODEL_STABLE_MS} (Issue #4775).
+   *
+   * Right after a launch the TUI shows a fallback model and swaps in the user's
+   * default once its list has loaded; a body typed in between starts the
+   * conversation on the fallback. This waits that out by time — a mitigation,
+   * not a guarantee: a list slower than the wait still loses.
+   *
+   * Reads every {@link OPENCODE_V2_MODEL_POLL_MS} (the first at once) until
+   * {@link OPENCODE_V2_MODEL_SETTLE_MAX_MS} after the composer was found. A frame
+   * with no readable row, or another row, starts the count again; so does a new
+   * launch's mark. A dialog refuses at once, as {@link waitForComposer} does.
+   * Settled first, the deadline second.
+   *
+   * @returns null for a pane with no mark (nothing changes for it), or for a row
+   *   never read before the deadline (sent as before, with a warn log); else the
+   *   readiness the sender asks again under the input lock: no dialog, and the
+   *   same row. Passing it there is what drops the mark.
+   * @throws Error with `code` {@link OPENCODE_V2_MODEL_UNCONFIRMED_CODE} when a
+   *   row was read but did not settle in time — nothing typed, the mark kept
+   */
+  private async settleFreshModelRow(sessionName: string): Promise<InputReadiness | null> {
+    let mark = freshPanes.marks.get(sessionName);
+    if (mark === undefined) return null;
+    const deadline = Date.now() + OPENCODE_V2_MODEL_SETTLE_MAX_MS;
+    let held: string | null = null;
+    let heldSince = 0;
+    let everRead = false;
+    for (;;) {
+      // A launch after this send began (killed and started again): its pane, counted afresh.
+      const current = freshPanes.marks.get(sessionName);
+      if (current !== undefined && current !== mark) {
+        mark = current;
+        held = null;
+      }
+      const at = Date.now();
+      let dialog: string | null = null;
+      let row: string | null = null;
+      try {
+        const output = stripAnsi(await capturePane(sessionName, OPENCODE_V2_READY_CAPTURE_LINES));
+        dialog = findOpencodeV2DialogTitle(output);
+        row = readOpencodeV2ModelRow(output);
+      } catch {
+        // An unreadable frame: no row.
+      }
+      if (dialog !== null) throw composerDialogRefusal(dialog);
+      if (row === null) {
+        held = null;
+      } else {
+        everRead = true;
+        if (row !== held) {
+          held = row;
+          heldSince = at;
+        }
+        if (at - heldSince >= OPENCODE_V2_MODEL_STABLE_MS) return this.modelRowReadiness(sessionName, row, mark);
+      }
+      if (at >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, OPENCODE_V2_MODEL_POLL_MS));
+    }
+    if (everRead) {
+      logger.warn('opencode-v2-model-unconfirmed', { sessionName });
+      throw Object.assign(
+        new Error(
+          `The model row of the new OpenCode V2 session ${sessionName} did not settle within ` +
+            `${OPENCODE_V2_MODEL_SETTLE_MAX_MS}ms, so nothing was typed (Issue #4775). ` +
+            'Check the model on the pane (`commandmate capture <worktree-id> --pane`), then send again.'
+        ),
+        { code: OPENCODE_V2_MODEL_UNCONFIRMED_CODE }
+      );
+    }
+    logger.warn('opencode-v2-model-row-unreadable', { sessionName });
+    dropFreshPane(sessionName, mark);
+    return null;
+  }
+
+  /** The sender's readiness under the input lock for a settled `row` (Issue #4775). */
+  private modelRowReadiness(sessionName: string, row: string, mark: number): InputReadiness {
+    return {
+      label: OPENCODE_V2_READINESS_LABEL,
+      isReady: (frame: string): boolean => {
+        const text = stripAnsi(frame);
+        const ready = findOpencodeV2DialogTitle(text) === null && readOpencodeV2ModelRow(text) === row;
+        if (ready) dropFreshPane(sessionName, mark);
+        return ready;
+      },
+    };
   }
 
   async sendMessage(worktreeId: string, message: string, instanceId?: string): Promise<void> {
@@ -391,11 +536,14 @@ export class OpenCodeV2Tool extends BaseCLITool {
 
     try {
       await this.waitForComposer(sessionName);
+      // Issue #4775: outside the input lock; null for a pane no launch of ours marked.
+      const readiness = await this.settleFreshModelRow(sessionName);
       await sendMessageWithSubmitVerification({
         sessionName,
         message: toOpencodeV2ComposerText(message),
         cliToolId: OPENCODE_V2_CLI_TOOL_ID,
         composer: this.describeComposer(),
+        ...(readiness !== null ? { readiness } : {}),
       });
       invalidateCache(sessionName);
       logger.info('sent-message-to-opencode-v2-session');
@@ -455,6 +603,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
       logger.error('session:stop-failed', { error: getErrorMessage(error) });
       throw error;
     } finally {
+      // Issue #4775: whatever the stop did, the next launch is a new TUI with its own mark.
+      dropFreshPane(sessionName);
       await releaseOpencodeV2Server(target);
     }
   }

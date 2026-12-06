@@ -168,6 +168,36 @@ export const OPENCODE_V2_EXIT_WAIT_MS = 3000;
 export const OPENCODE_V2_COMPOSER_WAIT_MS = 15000;
 
 /**
+ * How long (ms) the model row of a NEWLY LAUNCHED OpenCode V2 composer must
+ * read the same before the first send types into it (Issue #4775, N).
+ *
+ * Right after a launch the TUI draws a fallback model (`Gemini 4 Hydrogen
+ * GitHub Copilot · high`) and swaps in the user's default once its model list
+ * has loaded — measured at 1.0–2.03 s after the launch on one warm machine.
+ * A send typed in between started the conversation on the fallback, which may
+ * be another provider and so another bill. This is a mitigation by time, not
+ * a guarantee: a list that loads more slowly than this still loses the race.
+ * Site: opencode-v2 sendMessage(), only for a pane its own launch marked.
+ */
+export const OPENCODE_V2_MODEL_STABLE_MS = 3000;
+
+/**
+ * Upper bound (ms) on {@link OPENCODE_V2_MODEL_STABLE_MS}'s wait, counted from
+ * the moment the composer was found (Issue #4775, M). Past it a row that was
+ * ever read refuses the send with nothing typed (`opencode-v2-model-unconfirmed`);
+ * a row never read at all sends as before, so that first send is this much later.
+ * Site: opencode-v2 sendMessage().
+ */
+export const OPENCODE_V2_MODEL_SETTLE_MAX_MS = 15000;
+
+/**
+ * Interval (ms) between the model row's reads in that wait (Issue #4775). The
+ * first read is not delayed.
+ * Site: opencode-v2 sendMessage().
+ */
+export const OPENCODE_V2_MODEL_POLL_MS = 500;
+
+/**
  * Wait (ms) between the two liveness readings that must agree before a reuse
  * path re-sends a launch command (Issue #2070).
  *

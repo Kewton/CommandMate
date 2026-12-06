@@ -133,6 +133,45 @@ export function findOpencodeV2IdleComposer(text: string): { start: number; end: 
   return null;
 }
 
+/** The `┃` gutter at a row's start, with the spaces before it (Issue #4775). */
+const GUTTER_PREFIX = /^[^\S\n]*[│┃]/;
+/** Two or more spaces: where the row's own text ends and the sidebar's column starts. */
+const COLUMN_GAP = /[^\S\n]{2,}/;
+
+/**
+ * The model row of OpenCode V2's composer, as one string, or null (Issue #4775).
+ *
+ * Read by position: the LOWEST composer bottom border (`╹▀▀▀…`) that has a
+ * non-blank row under it (the footer; at 40 columns only its path is left), and
+ * the `┃` row right above that border. The row's text — after the gutter, from
+ * its first character to the first run of two or more spaces (the sidebar's
+ * column, when the pane is wide enough for one) — is returned whole, never split
+ * into agent / model / provider / variant: each part may be missing (80 columns:
+ * `Build · DeepSeek V4.1 Flash 1017 OpenCode Go · max`; 40 columns:
+ * `DeepSeek V4.1 Flash 1017 · max`; no variant: `Build · Step 5 OpenCode Go`).
+ * The footer's path row is not read: it changes on its own while the TUI boots.
+ *
+ * The lowest border, because the composer is pinned at the bottom and a reply
+ * (or a previous screen above it) may quote a border, a footer and a model row.
+ * Null when that border's upper row is not a gutter row, is the placeholder row,
+ * or holds nothing (the TUI draws the composer before the model row).
+ *
+ * @param text - ANSI-stripped capture, box drawing intact
+ * @returns The model row's text, or null when the frame shows none
+ */
+export function readOpencodeV2ModelRow(text: string): string | null {
+  const rows = text.split('\n');
+  for (let border = rows.length - 2; border >= 1; border--) {
+    if (!IDLE_COMPOSER_BORDER_ROW.test(rows[border])) continue;
+    if (rows[border + 1].trim() === '') continue;
+    const above = rows[border - 1];
+    if (!GUTTER_PREFIX.test(above) || IDLE_COMPOSER_PLACEHOLDER_ROW.test(above)) return null;
+    const own = above.replace(GUTTER_PREFIX, '').trim().split(COLUMN_GAP)[0];
+    return own === '' ? null : own;
+  }
+  return null;
+}
+
 /**
  * OpenCode V2's footer, which ends in `ctrl+p commands` on every frame the
  * TUI draws (before a turn: `<path>:<branch>  shift+tab agents  ctrl+p commands`;
