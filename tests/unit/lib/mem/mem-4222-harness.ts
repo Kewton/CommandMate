@@ -122,11 +122,25 @@ export class MemWorld {
     };
   }
 
-  async add(kind: Exclude<MemKind, 'now'>, closeWhen: string | undefined, options: { worktreeId?: string; instanceId?: string; text?: string } = {}) {
+  /**
+   * `mem add` through the service. `promoteTo` (Issue #4354 PR1c): a decision is made with a
+   * destination or an expiry; omitted, nothing is sent, as before.
+   */
+  async add(
+    kind: Exclude<MemKind, 'now'>,
+    closeWhen: string | undefined,
+    options: { worktreeId?: string; instanceId?: string; text?: string; promoteTo?: string } = {}
+  ) {
     const outcome = await memAddItem(
       this.db,
       options.worktreeId ?? 'wt-1',
-      { instanceId: options.instanceId ?? 'claude', kind, text: options.text ?? `${kind} item`, ...(closeWhen ? { closeWhen } : {}) },
+      {
+        instanceId: options.instanceId ?? 'claude',
+        kind,
+        text: options.text ?? `${kind} item`,
+        ...(closeWhen ? { closeWhen } : {}),
+        ...(options.promoteTo !== undefined ? { promoteTo: options.promoteTo } : {}),
+      },
       this.deps()
     );
     if (outcome.status >= 300) throw new Error(`add failed: ${JSON.stringify(outcome.body)}`);

@@ -47,7 +47,12 @@ export type MemCloseWhen =
   | { schema: 1; type: 'relay'; relayId: string }
   | { schema: 1; type: 'worktree'; worktreeId: string; worktreeIncarnation: string }
   | { schema: 1; type: 'session'; sessionId: string; sessionGeneration: string | null }
-  | { schema: 1; type: 'at'; epochMs: number; offset: string };
+  /**
+   * `expires: true` (Issue #4354 PR1c, design `mem-approval-4354.md` §3.2): the mark of an expiry
+   * written by `--expires-at`. A decision with no destination and this mark is a grant, closed by the
+   * write's evaluation once its time has come. An `at` without it keeps its old meaning (I6).
+   */
+  | { schema: 1; type: 'at'; epochMs: number; offset: string; expires?: true };
 
 export type MemCloseWhenType = MemCloseWhen['type'];
 
@@ -229,6 +234,8 @@ export type MemErrorCode =
   | 'invalid_promote_to'
   | 'invalid_quote_at'
   | 'invalid_key'
+  /** Issue #4354 PR1c: a decision with neither a destination nor a marked expiry (design §3.1). */
+  | 'destination_required'
   | 'target_required'
   | 'disabled'
   | 'version_conflict'
@@ -261,6 +268,7 @@ export const MEM_EXIT_BY_CODE: Readonly<Record<MemErrorCode, number>> = {
   invalid_promote_to: 2,
   invalid_quote_at: 2,
   invalid_key: 2,
+  destination_required: 2,
   target_required: 2,
   disabled: 50,
   version_conflict: 51,
