@@ -74,6 +74,8 @@ let home: string;
 /** The timeline of the world running now: the fs spies write into it. */
 let timeline: string[] | null = null;
 let bodyFilePath: string | null = null;
+/** Called with the timeline's index of each file read just noted, before the read (the I4 rows' points). */
+let onNote: ((index: number) => void) | null = null;
 
 beforeEach(() => {
   tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cm-table-permit-4664-')));
@@ -85,7 +87,10 @@ beforeEach(() => {
   fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', `issue-${ISSUE}.md`), '追記なし\n');
   const runLog = () => path.join(runDir, `run-${ISSUES}.jsonl`);
   const note = (what: string) => {
-    if (timeline) timeline.push(what);
+    if (timeline) {
+      timeline.push(what);
+      onNote?.(timeline.length - 1);
+    }
   };
   vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
     if (file === runLog()) note('fs runlog');
@@ -108,6 +113,7 @@ beforeEach(() => {
 afterEach(() => {
   timeline = null;
   bodyFilePath = null;
+  onNote = null;
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -142,6 +148,11 @@ interface WorldOpts {
   onSleep?: (ms: number, w: World) => void;
   /** The SHAs successive `git merge` (the refresh) make. */
   refreshHeads?: string[];
+  /**
+   * B1 (S80): the table's diff and history answered from the OID in their range, `<oid>...<head>` and
+   * `<oid>..<head>`: the files changed on that base; a base not here fails like git on a bad revision.
+   */
+  changesAt?: Record<string, string[]>;
 }
 
 interface World {
@@ -200,6 +211,12 @@ function world(opts: WorldOpts = {}): World {
       }
       if (sub[0] === 'rev-parse' && sub.includes('--verify') && String(sub[sub.length - 1]).startsWith('refs/remotes/')) return ok(`${opts.baseOid ?? DEVELOP}\n`);
       if (sub[0] === 'ls-tree' && opts.acts) return ok(MARKER_LINE);
+      if (opts.changesAt && ((sub[0] === '-c' && sub.includes('diff')) || (sub[0] === 'rev-list' && sub.includes('--parents')))) {
+        const range = String(sub[sub.length - 1]);
+        const files = opts.changesAt[range.split('.')[0]];
+        if (!files) return failed(`fatal: bad revision '${range}'`, 128);
+        return ok(sub[0] === 'rev-list' ? '' : files.map((file) => `M\0${file}\0`).join(''));
+      }
       if (sub[0] === 'merge' && !sub.includes('--abort') && refreshHeads.length > 0 && live) {
         if (fake.state.mergeConflict.length > 0) return failed('CONFLICT');
         const next = refreshHeads.shift() as string;
@@ -344,6 +361,12 @@ function writeSeal(text: string, head = HEAD_A) {
 }
 const acceptance = (w: World, over: Partial<O.SealFields> = {}) =>
   O.acceptText({ issue: ISSUE, item: null, head: HEAD_A, baseRef: O.BASE_REF, tin: tinNow(w), judge: JUDGE as string, ...over });
+/** A sidecar of the table's shape (risk null: no waiver line); writing it changes M6's tin. */
+function writeSidecar(scope: string[] = []) {
+  const file = path.join(worktree, '.commandmate', 'tasks', `table-${ISSUE}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ version: 1, issue: ISSUE, key: 'issue-3477', item: null, scopeAreas: scope, risk: null, table: null }));
+}
 const rejection = (head = HEAD_A) => `{"head":${JSON.stringify(head)},"issue":${ISSUE},"item":null,"rejected":true,"v":1}`;
 
 const REMOTE_AT = (head: string, branch = BRANCH) => [`${head}\trefs/heads/${branch}`];
@@ -906,6 +929,8 @@ describe('T7-1・W33・W34: the push gate again before a retry; a stop ends the 
     ['the base\'s OID not an OID', (w) => {
       w.opts.baseOid = 'garbage';
     }, false],
+    // S82 (T7-1, design §5 T7-1's materials): the sidecar is in the tin (acts false, no seal: G7 and R6 stop it).
+    ['the sidecar written (S82)', () => writeSidecar(), false],
   ];
   for (const [what, change, acts] of changes) {
     it(`S58・S59 (publish): ${what} during the push's 500 wait → not sent again, no create, no record`, () => {
@@ -1834,5 +1859,322 @@ describe('段 6: rows for the mutants that lived (6)', () => {
       obs = `threw ${String(error)}`;
     }
     expect(obs).toEqual(O.STOPPED_AT_GATE([O.pushWrite(HEAD_A, BRANCH)]));
+  });
+});
+
+// ============================================================================= β fix 1 (brief §5b: S66〜S84)
+
+type GateOp = 'publish-push' | 'create' | 'merge-push' | 'merge';
+type Kind = 'publish' | 'merge';
+/** The gates of one publish and of one mergeOne call, in order; headChecked is the first push gate's (design §2-6). */
+const GATE_OPS: Array<[Kind, GateOp[]]> = [
+  ['publish', ['publish-push', 'create']],
+  ['merge', ['merge-push', 'merge']],
+];
+/** T3's record of one gate's try: the reads, in order (the oracle's gateReads). The points of I4 are its entries. */
+const seqOf = (op: GateOp) => O.gateReads(op, { headChecked: op.endsWith('push'), branch: BRANCH, n: O.PR_N });
+const LIST_KEY = `gh pr list --head ${BRANCH} --state open`;
+const VIEW_KEY = `gh pr view ${O.PR_N}`;
+const runKind = (kind: Kind, w: World) => (kind === 'publish' ? publish(w) : merge(w));
+
+/** Where `seq` stands whole in `events`. */
+function startsOf(events: string[], seq: string[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i + seq.length <= events.length; i++) if (seq.every((key, j) => events[i + j] === key)) out.push(i);
+  return out;
+}
+
+interface Material {
+  id: string;
+  s: string;
+  /** The reads of the record that read this material. */
+  reads: (key: string) => boolean;
+  /** One change that a gate reading it after the change must stop on (acts true, the acceptance of the input before). */
+  change: (w: World, kind: Kind) => void;
+}
+/** design §2-2 M1〜M7, one change each (M6: the marker, the changes and the sidecar, each read on its own). */
+const MATERIALS: Material[] = [
+  {
+    id: 'M1',
+    s: 'S66 (I4-01)',
+    reads: (k) => k === LIST_KEY || k === VIEW_KEY,
+    change: (w, kind) => {
+      if (kind === 'publish') w.fake.state.prs.push(fakePrOpen(HEAD_A, { number: 4400 }));
+      else w.fake.state.prs[0].baseRefName = 'main';
+    },
+  },
+  { id: 'M2', s: 'S67 (I4-02)', reads: (k) => k.startsWith('git ls-remote origin '), change: (w) => void (w.fake.state.remoteHead = HEAD_F) },
+  { id: 'M3', s: 'S68 (I4-03)', reads: (k) => k === 'fs runlog', change: () => realAppendFileSync(path.join(runDir, `run-${ISSUES}.jsonl`), 'broken\n') },
+  { id: 'M4', s: 'S69 (I4-04)', reads: (k) => k === 'git rev-parse --verify HEAD^{commit}', change: (w) => void (w.fake.state.head = HEAD_B) },
+  { id: 'M5', s: 'S70 (I4-05)', reads: (k) => k.startsWith('git rev-parse --verify refs/remotes/'), change: (w) => void (w.opts.baseOid = 'garbage') },
+  { id: 'M6 marker', s: 'S71 (I4-06)', reads: (k) => k === 'git ls-tree', change: (w) => void (w.opts.acts = false) },
+  { id: 'M6 changes', s: 'S71 (I4-06)', reads: (k) => k === 'git diff', change: (w) => void (w.fake.state.changed = [...w.fake.state.changed, 'docs/other.md']) },
+  { id: 'M6 sidecar', s: 'S71 (I4-06)', reads: (k) => k === 'fs sidecar', change: () => writeSidecar() },
+  { id: 'M7', s: 'S72 (I4-07)', reads: (k) => k === 'fs seal', change: () => writeSeal(rejection()) },
+];
+const TIN_READS = (k: string) => k === 'git ls-tree' || k === 'git diff' || k === 'fs sidecar';
+
+/**
+ * I4's oracle: the change of `m` lands before the read `p` of the gate `target`; a read sees the new value when
+ * it is at or after that point (the gates after `target` read it too). The raw answers follow from that time
+ * line alone (design §2-2, §2-3); the observation from the publish / merge oracle.
+ */
+function i4Expected(kind: Kind, target: GateOp, p: number, m: Material): O.Observation {
+  const gates = (GATE_OPS.find(([k]) => k === kind) as [Kind, GateOp[]])[1];
+  const ti = gates.indexOf(target);
+  const fresh = (gi: number, which: (k: string) => boolean) => seqOf(gates[gi]).some((k, i) => which(k) && m.reads(k) && (gi > ti || (gi === ti && i >= p)));
+  const tin = (gi: number) => (fresh(gi, TIN_READS) ? 't2' : 't1');
+  // The seal on disk is the acceptance of the input before the change: another tin, or the seal rewritten, stops.
+  const seal = (gi: number): 'pass' | 'stop' => (fresh(gi, (k) => k === 'fs seal') || tin(gi) === 't2' ? 'stop' : 'pass');
+  const base = (gi: number) => fresh(gi, (k) => k.startsWith('git rev-parse --verify refs/remotes/'));
+  const headRead = (gi: number) => (fresh(gi, (k) => k.endsWith('HEAD^{commit}')) ? HEAD_B : HEAD_A);
+  const skipped = (gi: number) => fresh(gi, (k) => k === 'fs runlog');
+  if (kind === 'publish') {
+    const list = (gi: number) => (fresh(gi, (k) => k === LIST_KEY) ? [prRow({ number: 4400 })] : []);
+    return O.publishOracle(pubRaw({
+      pushGates: [{ list: list(0), headRead: headRead(0), seal: seal(0), skipped: skipped(0), tin: tin(0), baseUnreadable: base(0) }],
+      createGate: { list: list(1), remote: REMOTE_AT(fresh(1, (k) => k.startsWith('git ls-remote')) ? HEAD_F : HEAD_A), seal: seal(1), tin: tin(1), baseUnreadable: base(1) },
+    }));
+  }
+  const moved = (row: O.PrRow): O.PrRow => ({ ...row, baseRefName: 'main' });
+  const at = prRow({ headRefOid: HEAD_E });
+  return O.mergeOracle(mergeRaw({
+    pushGates: [{
+      view: fresh(0, (k) => k === VIEW_KEY) ? moved(at) : at,
+      list: [fresh(0, (k) => k === LIST_KEY) ? moved(at) : at],
+      headRead: headRead(0),
+      seal: seal(0),
+      skipped: skipped(0),
+      tin: tin(0),
+      baseUnreadable: base(0),
+    }],
+    mergeGate: { view: fresh(1, (k) => k === VIEW_KEY) ? moved(PUSHED_VIEW) : PUSHED_VIEW, seal: seal(1), skipped: skipped(1), tin: tin(1), baseUnreadable: base(1) },
+  }));
+}
+
+type Mode = 'once' | 'after a 502';
+interface I4Row {
+  kind: Kind;
+  op: GateOp;
+  p: number;
+  key: string;
+  m: Material;
+  mode: Mode;
+}
+/** Every point of every gate's record × every material read at or after it (before its last read) × the two modes. */
+const I4_ROWS: I4Row[] = GATE_OPS.flatMap(([kind, ops]) =>
+  ops.flatMap((op) =>
+    seqOf(op).flatMap((key, p) =>
+      MATERIALS.filter((m) => seqOf(op).some((k, i) => m.reads(k) && i >= p)).flatMap((m) => (['once', 'after a 502'] as Mode[]).map((mode) => ({ kind, op, p, key, m, mode }))),
+    ),
+  ),
+);
+
+/** A fresh run log, worktree sidecar and seal, the records ready (between the runs of one row). */
+function i4Reset() {
+  fs.rmSync(runDir, { recursive: true, force: true });
+  fs.rmSync(path.join(worktree, '.commandmate'), { recursive: true, force: true });
+  ready();
+}
+function i4World(kind: Kind, at: { failAt?: number; injectAt?: number; change?: (w: World) => void }, fired: { at: number | null }): World {
+  const fire = (i: number, w: World) => {
+    if (i === at.injectAt && fired.at === null) {
+      fired.at = i;
+      at.change?.(w);
+    }
+  };
+  const opts: WorldOpts = {
+    acts: true,
+    before: (_key, x) => {
+      const i = x.events.length - 1;
+      fire(i, x);
+      if (i === at.failAt) return failed(GH_502);
+    },
+  };
+  const w = kind === 'publish' ? world(opts) : pushMergeWorld(opts);
+  onNote = (i) => fire(i, w);
+  writeSeal(acceptance(w));
+  return w;
+}
+/** Where the gate's (last) try starts in the run, and the event that meets the 502 in the mode after a 502. */
+const I4_STARTS = new Map<string, { start: number; failAt?: number }>();
+function i4Start(kind: Kind, op: GateOp, mode: Mode): { start: number; failAt?: number } {
+  const cached = I4_STARTS.get(`${op} ${mode}`);
+  if (cached) return cached;
+  const seq = seqOf(op);
+  i4Reset();
+  const once = startsOf(runKind(kind, i4World(kind, {}, { at: null })).w.events, seq);
+  expect(once).toHaveLength(1);
+  let found: { start: number; failAt?: number } = { start: once[0] };
+  if (mode === 'after a 502') {
+    const lastRemote = Math.max(...seq.map((k, i) => (k === LIST_KEY || k === VIEW_KEY ? i : -1)));
+    const failAt = once[0] + lastRemote;
+    i4Reset();
+    const again = startsOf(runKind(kind, i4World(kind, { failAt }, { at: null })).w.events, seq);
+    expect(again).toHaveLength(1);
+    found = { start: again[0], failAt };
+  }
+  I4_STARTS.set(`${op} ${mode}`, found);
+  return found;
+}
+
+describe('I4 (S66〜S72・S75): one change before each point of each gate\'s record, the oracle decides from the time line', () => {
+  it('the points of each gate are the reads of its record (T3), not none; every material a gate reads has rows', () => {
+    for (const [, ops] of GATE_OPS) {
+      for (const op of ops) {
+        const seq = seqOf(op);
+        expect(seq.length).toBeGreaterThan(0);
+        expect([...new Set(I4_ROWS.filter((r) => r.op === op).map((r) => r.p))]).toEqual(seq.map((_k, p) => p));
+        for (const m of MATERIALS) expect(I4_ROWS.some((r) => r.op === op && r.m === m)).toBe(seq.some(m.reads));
+      }
+    }
+    // HEAD is a material of the headChecked gates only (design §2-2 M4, H4).
+    expect(GATE_OPS.flatMap(([, ops]) => ops).filter((op) => seqOf(op).some(MATERIALS[3].reads))).toEqual(['publish-push', 'merge-push']);
+    expect(I4_ROWS.length).toBeGreaterThan(0);
+  });
+
+  for (const row of I4_ROWS) {
+    const { kind, op, p, key, m, mode } = row;
+    const label = mode === 'once' ? m.s : `S75 (I4-10)・${m.s}`;
+    it(`${label} ${op}: ${m.id} changes before read ${p} (${key})${mode === 'once' ? '' : ' of the try after a 502'}`, () => {
+      const { start, failAt } = i4Start(kind, op, mode);
+      i4Reset();
+      const fired = { at: null as number | null };
+      const w = i4World(kind, { failAt, injectAt: start + p, change: (x) => m.change(x, kind) }, fired);
+      const r = runKind(kind, w);
+      expect(fired.at).toBe(start + p);
+      expect(r.w.events[start + p]).toBe(key);
+      expect(r.obs).toEqual(i4Expected(kind, op, p, m));
+    });
+  }
+});
+
+describe('S73・S74 (I4-08・I4-09): the values written and the stops before the gate', () => {
+  it('S73: every write\'s arguments are the permit\'s (the whole write list against the oracle, publish and merge)', () => {
+    ready();
+    const p = publish(world());
+    ready();
+    const m = merge(pushMergeWorld());
+    expect([p.obs.writes, m.obs.writes]).toEqual([
+      [O.pushWrite(HEAD_A), O.createWrite({ body: O.bodyOf(O.COMMIT_BODY) })],
+      [O.pushWrite(HEAD_A), O.mergeWrite({ head: HEAD_A, subject: O.subjectOf(O.TITLE, O.PR_N) }), O.closeWrite()],
+    ]);
+  });
+
+  it('S74 (publish): the records missing → stopped before the gate: nothing written, no table: line', () => {
+    const r = publish(world());
+    expect(r.obs).toEqual({ code: 1, writes: [], ledger: [], table: false });
+    expect(gateMarks(r.w.events)).toEqual([]);
+  });
+
+  it('S74 (merge): the base moves during the CI wait (the ancestor check) → stopped before the merge gate, no table: line', () => {
+    ready();
+    const w = pushMergeWorld({ after: (key, x) => void (key.startsWith('WRITE git push') && (x.fake.state.behind = true)) });
+    const r = merge(w);
+    expect({ code: r.obs.code, writes: r.obs.writes, table: r.obs.table, ledger: r.obs.ledger }).toEqual({
+      code: 4,
+      writes: [O.pushWrite(HEAD_A)],
+      table: false,
+      ledger: [`merge fail ${HEAD_A} pr=#${O.PR_N} base-moved`],
+    });
+  });
+});
+
+describe('G7 × op (S60・S81・S83・S84): after the push, the input changes (acts false, no seal) → the next gate stops', () => {
+  const AFTER_PUSH: Array<[string, string, () => (w: World) => void]> = [
+    ['S60・S81 (G7)', 'the changes', () => (x) => void (x.fake.state.changed = [...x.fake.state.changed, 'docs/other.md'])],
+    ['S83・S84 (T7-1 sidecar)', 'the sidecar', () => () => writeSidecar()],
+  ];
+  const KINDS: Kind[] = GATE_OPS.map(([kind]) => kind);
+  it('the rows are every kind × every change (not green on none)', () => {
+    expect(KINDS.length * AFTER_PUSH.length).toBe(4);
+  });
+  for (const kind of KINDS) {
+    for (const [s, what, change] of AFTER_PUSH) {
+      it(`${s} (${kind}): ${what} change after the push → ${kind === 'publish' ? 'create' : 'merge'} []`, () => {
+        ready();
+        const moved = change();
+        const opts: WorldOpts = { after: (key, x) => void (key.startsWith('WRITE git push') && moved(x)) };
+        const r = runKind(kind, kind === 'publish' ? world(opts) : pushMergeWorld(opts));
+        expect(r.obs).toEqual(
+          kind === 'publish'
+            ? O.publishOracle(pubRaw({ createGate: { list: [], remote: REMOTE_AT(HEAD_A), seal: 'pass', tin: 't2' } }))
+            : O.mergeOracle(mergeRaw({ mergeGate: { view: PUSHED_VIEW, seal: 'pass', tin: 't2' } })),
+        );
+      });
+    }
+  }
+});
+
+describe('B1 (S76〜S80): the base\'s OID moves; the gate stops when the changes read on it differ', () => {
+  const NEW_BASE = '6'.repeat(40);
+  const OLD_BASE = '5'.repeat(40);
+  const CASES: Array<[string, string, string, (list: string[]) => string[], boolean]> = [
+    ['S76 (B1-01)', 'fetch moves origin/develop on, the changes the same', NEW_BASE, (l) => l, true],
+    ['S77 (B1-02)', 'origin/develop goes back before the merge-base, the changes grow', OLD_BASE, (l) => [...l, 'src/lib/db/older.ts'], false],
+    ['S78 (B1-03)', 'origin/develop is replaced, the changes differ', OTHER_BASE_OID, (l) => [...l.slice(1), 'docs/replaced.md'], false],
+    ['S79 (B1-04)', 'origin/develop is replaced, the changes the same', OTHER_BASE_OID, (l) => l, true],
+  ];
+  const WINDOWS = ['during the push\'s 500 wait', 'after the push'] as const;
+  for (const [kind] of GATE_OPS) {
+    for (const window of WINDOWS) {
+      for (const [s, what, oid, changesOn, passes] of CASES) {
+        it(`${s} (${kind}, ${window}): ${what} → ${passes ? 'written' : 'stopped'}`, () => {
+          ready();
+          const moveBase = (x: World) => void (x.opts.baseOid = oid);
+          const opts: WorldOpts = window === 'after the push'
+            ? { after: (key, x) => void (key.startsWith('WRITE git push') && moveBase(x)) }
+            : { state: { pushFailures: [PUSH_500] }, onSleep: (_ms, x) => moveBase(x) };
+          const w = kind === 'publish' ? world(opts) : pushMergeWorld({ ...opts, state: { prs: [fakePrOpen(HEAD_E)], checks: [GREEN], ...opts.state } });
+          const list = [...w.fake.state.changed];
+          w.opts.changesAt = { [DEVELOP]: list, [oid]: changesOn(list) };
+          const r = runKind(kind, w);
+          const tin = passes ? 't1' : 't2';
+          if (window === 'after the push') {
+            expect(r.obs).toEqual(
+              kind === 'publish'
+                ? O.publishOracle(pubRaw({ createGate: { list: [], remote: REMOTE_AT(HEAD_A), seal: 'pass', tin } }))
+                : O.mergeOracle(mergeRaw({ mergeGate: { view: PUSHED_VIEW, seal: 'pass', tin } })),
+            );
+          } else if (kind === 'publish') {
+            const g = pubRaw().pushGates[0];
+            expect(r.obs).toEqual(O.publishOracle(pubRaw({ pushGates: [g, { ...g, headRead: undefined, tin }], sends: ['transient', 'ok'] })));
+          } else {
+            const g = mergeRaw().pushGates![0];
+            expect(r.obs).toEqual(O.mergeOracle(mergeRaw({ pushGates: [g, { ...g, headRead: undefined, tin }], sends: ['transient', 'ok'] })));
+          }
+        });
+      }
+    }
+  }
+
+  it('S80 (B1-05): the fake answers the table\'s diff from the OID in its range (another OID, another answer; an unknown one fails)', () => {
+    const w = world({ changesAt: { [DEVELOP]: ['a.ts'], [NEW_BASE]: ['b.ts'] } });
+    const diff = (oid: string) => w.quiet('git', ['-C', worktree, '-c', 'core.quotePath=false', 'diff', '-z', '--name-status', '--no-renames', `${oid}...${HEAD_A}`]);
+    expect([diff(DEVELOP).stdout, diff(NEW_BASE).stdout, diff(OLD_BASE).status]).toEqual(['M\0a.ts\0', 'M\0b.ts\0', 128]);
+  });
+
+  for (const [kind] of GATE_OPS) {
+    it(`S80 (B1-05, ${kind}): origin/develop reads another OID from the start, the diff answers on that OID only → written (the gate reads the input on the OID it read)`, () => {
+      ready();
+      const opts: WorldOpts = { baseOid: NEW_BASE };
+      const w = kind === 'publish' ? world(opts) : pushMergeWorld(opts);
+      w.opts.changesAt = { [NEW_BASE]: [...w.fake.state.changed] };
+      expect(runKind(kind, w).obs).toEqual(kind === 'publish' ? O.publishOracle(pubRaw()) : O.mergeOracle(mergeRaw()));
+    });
+  }
+});
+
+describe('P3-2: the confirm after a 5xx reads what the view answers', () => {
+  it('merge meets a 5xx and the confirm\'s view answers null → "it did not go through" (not a TypeError), exit 1, no merge=ok', () => {
+    ready();
+    const w = pushMergeWorld({
+      before: (key) => (key.startsWith('WRITE gh pr merge') ? failed(GH_502) : undefined),
+      view: () => (w.mergedOnce ? (ok('null') as unknown as O.PrRow) : undefined),
+    });
+    const r = merge(w);
+    expect(r.obs.code).toBe(1);
+    expect(r.obs.ledger.filter((l) => l.startsWith('merge ok'))).toEqual([]);
+    expect(r.err.filter((line) => line.startsWith('gh pr merge: '))).toEqual([`gh pr merge: ${GH_502} — not sent again; it did not go through`]);
   });
 });

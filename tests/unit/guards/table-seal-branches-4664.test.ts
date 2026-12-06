@@ -339,3 +339,158 @@ describe('C7 (β, K7): the gate judges nothing; actsOf in one place', () => {
     expect(c7Findings(withCopy('pr-common.mjs', (t) => `${t}\nsealStep4({});\n`))).toEqual([expect.stringMatching(/^pr-common\.mjs:\d+ names sealStep4$/)]);
   });
 });
+
+// ----------------------------------------------------------------------------- C7's ways in (β fix, P2-1)
+//
+// The identifier check above counts the letters `actsOf` outside an import; a reference that never
+// spells them (a renamed import, a re-export, a namespace with a computed key, an import() of a built
+// specifier, a require made by createRequire) is not counted. Here the ways one module reaches another
+// are counted instead: every static import, `export … from`, `import(…)` and `require(…)` of each .mjs
+// of scripts/orchestrate is an edge `<kind> | <specifier> | <names>`, and the edges are compared whole
+// with the expected ones written below. Which edges are compared is derived from the edge, not listed:
+// every export-from, import(), require and eval-like call, and the static imports of ./table-*.mjs,
+// ./pr-common.mjs, node:module, node:vm and of a path that leaves scripts/orchestrate. A file not in the
+// list expects none of them.
+
+const ref = (kind: string, spec: string, names: string[] = []) => `${kind} | ${spec} | ${[...names].sort().join(',')}`;
+
+/** The edges each .mjs of scripts/orchestrate has (only the compared ones); a file not here has none. */
+const EXPECTED_EDGES: Record<string, string[]> = {
+  'contract.mjs': [
+    ref('import', './table-contract.mjs', ['AREA_PATHS', 'RISK_AREAS', 'areasOf', 'removeSidecar', 'requireReason', 'sidecarPath', 'writeSidecar']),
+    ref('import', './table-judge.mjs', ['sidecarShapeProblem']),
+    ref('import', './table-shape.mjs', ['SIDECAR_SHAPE', 'checkShape']),
+  ],
+  'flow-wip.mjs': [ref('import', './pr-common.mjs', ['isGhRead'])],
+  'merge-pr.mjs': [
+    ref('import', './table-read.mjs', ['readTableInput']),
+    ref('import', './table-seal.mjs', ['readSeal', 'sealPath', 'sealStep4']),
+    ref('import', './table-permit.mjs', ['originUrlProblem', 'recoverGate', 'tableGate']),
+    ref('import', './pr-common.mjs', [
+      'DEFAULT_BASE_BRANCH', 'DEFAULT_REPO', 'defaultRun', 'defaultSleep', 'dirtyPaths', 'fragmentProblems', 'ghJson', 'ghWrite', 'git', 'itemOption',
+      'lines', 'markerFiles', 'missingRecords', 'prsOfBranch', 'withGhRetry', 'workHeadOf',
+    ]),
+  ],
+  'merge-train.mjs': [
+    ref('import', './pr-common.mjs', [
+      'DEFAULT_BASE_BRANCH', 'DEFAULT_REPO', 'defaultRun', 'defaultSleep', 'dirtyPaths', 'fragmentProblems', 'ghWrite', 'git', 'lines', 'markerFiles',
+      'missingRecords', 'pushHead', 'withGhRetry', 'workHeadOf',
+    ]),
+  ],
+  'milestone-check.mjs': [ref('import', './pr-common.mjs', ['isGhRead'])],
+  'precheck.mjs': [
+    ref('import', 'node:module', ['createRequire']),
+    ref('import', './pr-common.mjs', ['itemOption', 'workHeadOf']),
+    ref('import', './table-read.mjs', ['readTableInput']),
+    ref('import', './table-seal.mjs', ['applySeal', 'readSeal', 'sealAllows', 'sealFor', 'sealPath']),
+    ref('import', './table-notes.mjs', ['readTableNotes']),
+    ref('require', 'typescript'),
+  ],
+  'publish-pr.mjs': [
+    ref('import', './table-permit.mjs', ['originUrlProblem', 'tableGate']),
+    ref('import', './pr-common.mjs', [
+      'DEFAULT_BASE_BRANCH', 'DEFAULT_REPO', 'defaultRun', 'defaultSleep', 'dirtyPaths', 'fragmentProblems', 'ghJson', 'git', 'markerFiles',
+      'missingRecords', 'moduleReferenceBackup', 'moduleReferenceFragment', 'prsOfBranch', 'itemOption', 'refersToIssue', 'siblingPrNumbers',
+      'setUpstream', 'withGhRetry', 'workHeadOf',
+    ]),
+  ],
+  'table-contract.mjs': [
+    ref('import', './table-judge.mjs', ['AREA_EXCLUSIONS', 'AREA_PATHS', 'RISK_AREAS', 'TABLE_GATE_MARKER', 'areasOf', 'judgeOnValues', 'requireReason']),
+    ref('import', './table-read.mjs', ['canonical', 'sidecarPath']),
+  ],
+  'table-notes.mjs': [ref('import', './table-contract.mjs', ['tableCheck'])],
+  'table-permit.mjs': [
+    ref('import', './table-read.mjs', ['readTableInput']),
+    ref('import', './table-seal.mjs', ['SEAL_ITEM_PATTERN', 'readSeal', 'sealGate', 'sealPath']),
+    ref('import', './pr-common.mjs', ['GH_ATTEMPTS', 'GH_RETRY_DELAYS_MS', 'RETRY_MARK', 'ghWrite', 'isTransientGhFailure', 'pushHead']),
+  ],
+  'table-read.mjs': [
+    ref('import', './table-judge.mjs', ['TABLE_GATE_MARKER', 'sidecarShapeProblem']),
+    ref('import', './table-shape.mjs', ['SIDECAR_SHAPE', 'checkShape', 'withNulls']),
+  ],
+  // No alias: the letters `actsOf` in table-seal.mjs are the binding's name, so the count above holds.
+  'table-seal.mjs': [ref('import', './table-judge.mjs', ['actsOf', 'judgeFacts']), ref('import', './table-read.mjs', ['canonical'])],
+};
+/** The files that may import table-judge.mjs (PM 12-06): contract, table-contract, table-read, table-seal. */
+const JUDGE_IMPORTERS = ['contract.mjs', 'table-contract.mjs', 'table-read.mjs', 'table-seal.mjs'];
+
+/** Stage 1 (tests first): the ways in are not counted yet. */
+function edgesOf(_source: ts.SourceFile): string[] {
+  return [];
+}
+
+/** The edges that differ from EXPECTED_EDGES, over the given sources; empty when they agree. */
+function edgeFindings(sources: Map<string, ts.SourceFile>): string[] {
+  const out: string[] = [];
+  for (const [name, source] of sources) {
+    const got = edgesOf(source);
+    const expected = EXPECTED_EDGES[name] ?? [];
+    for (const edge of got) if (!expected.includes(edge)) out.push(`${name}: edge ${edge} not expected`);
+    for (const edge of expected) if (!got.includes(edge)) out.push(`${name}: edge ${edge} missing`);
+  }
+  for (const name of Object.keys(EXPECTED_EDGES)) if (!sources.has(name)) out.push(`${name}: missing`);
+  return out;
+}
+
+describe('C7 (β fix, P2-1): every way into a module is an expected edge', () => {
+  it('the edges of every .mjs of scripts/orchestrate are the expected ones, and there are some (not green on none)', () => {
+    const sources = realSources();
+    expect(edgeFindings(sources)).toEqual([]);
+    const counted = [...sources.values()].reduce((n, source) => n + edgesOf(source).length, 0);
+    expect(counted).toBe(Object.values(EXPECTED_EDGES).reduce((n, list) => n + list.length, 0));
+    expect(counted).toBeGreaterThan(0);
+    for (const name of CALLERS) {
+      expect(edgesOf(sources.get(name) as ts.SourceFile)).toHaveLength(EXPECTED_EDGES[name].length);
+      expect(EXPECTED_EDGES[name].length).toBeGreaterThan(0);
+    }
+  });
+
+  it('only contract, table-contract, table-read and table-seal import table-judge.mjs (read from the edges)', () => {
+    const importers = [...realSources()].filter(([, source]) => edgesOf(source).some((edge) => edge.includes('| ./table-judge.mjs |'))).map(([name]) => name);
+    expect(importers).toEqual(JUDGE_IMPORTERS);
+  });
+
+  it('every .mjs of scripts/orchestrate is a file of its own (no link that would name another module)', () => {
+    for (const name of fs.readdirSync(ORCH).filter((n) => n.endsWith('.mjs'))) expect(fs.lstatSync(path.join(ORCH, name)).isFile()).toBe(true);
+  });
+
+  /** The eight ways in of the static check (enabler §1 A), each added to a copy of table-permit.mjs. */
+  const WAYS: Array<[string, (t: string) => string]> = [
+    ['a renamed import', (t) => `import { actsOf as a } from './table-judge.mjs';\n${t}\nexport const x1 = (f) => a(f);\n`],
+    ['a re-export by name', (t) => `${t}\nexport { actsOf } from './table-judge.mjs';\n`],
+    ['a re-export of everything', (t) => `${t}\nexport * from './table-judge.mjs';\n`],
+    ['a namespace with a computed key', (t) => `import * as J from './table-judge.mjs';\n${t}\nexport const x4 = (f) => J['acts' + 'Of'](f);\n`],
+    ['an import() destructured', (t) => `${t}\nexport const x5 = async (f) => {\n  const { actsOf: g } = await import('./table-judge.mjs');\n  return g(f);\n};\n`],
+    ['an import() of a built specifier', (t) => `${t}\nexport const x6 = async (f, m = './table-' + 'judge.mjs') => (await import(m)).default(f);\n`],
+    ['a require made by createRequire', (t) => `import { createRequire } from 'node:module';\n${t}\nexport const x7 = (f) => createRequire(import.meta.url)('./table-judge.mjs').actsOf(f);\n`],
+    ['an import through table-seal.mjs', (t) => `import { actsOf as viaSeal } from './table-seal.mjs';\n${t}\nexport const x8 = (f) => viaSeal(f);\n`],
+  ];
+  it('the ways in are eight (not green on none)', () => {
+    expect(WAYS).toHaveLength(8);
+  });
+  for (const [what, edit] of WAYS) {
+    it(`negative control: a copy of table-permit.mjs with ${what} is red`, () => {
+      const red = edgeFindings(withCopy('table-permit.mjs', edit));
+      expect(red).toContainEqual(expect.stringMatching(/^table-permit\.mjs: edge .* not expected$/));
+    });
+  }
+
+  it('negative control: a copy of table-seal.mjs that imports actsOf again under another name is red', () => {
+    const red = edgeFindings(withCopy('table-seal.mjs', (t) => `import { actsOf as a } from './table-judge.mjs';\n${t}\nexport const other = (f) => a(f);\n`));
+    expect(red).toContainEqual(expect.stringMatching(/^table-seal\.mjs: edge import \| \.\/table-judge\.mjs \| actsOf AS a not expected$/));
+  });
+
+  for (const name of ['pr-common.mjs', 'publish-pr.mjs', 'merge-pr.mjs']) {
+    it(`negative control: a copy of ${name} with a renamed import of actsOf is red`, () => {
+      const red = edgeFindings(withCopy(name, (t) => `import { actsOf as a } from './table-judge.mjs';\n${t}\nexport const viaAlias = (f) => a(f);\n`));
+      expect(red).toContainEqual(`${name}: edge import | ./table-judge.mjs | actsOf AS a not expected`);
+    });
+  }
+
+  it('negative control: eval, new Function and node:vm in a copy are red', () => {
+    for (const added of ['export const e1 = (s) => eval(s);', 'export const e2 = (s) => new Function(s);', "import vm from 'node:vm';\nexport const e3 = vm;"]) {
+      const red = edgeFindings(withCopy('pr-common.mjs', (t) => `${t}\n${added}\n`));
+      expect(red).toContainEqual(expect.stringMatching(/^pr-common\.mjs: edge .* not expected$/));
+    }
+  });
+});

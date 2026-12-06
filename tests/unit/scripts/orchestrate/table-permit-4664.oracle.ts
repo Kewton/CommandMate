@@ -243,12 +243,13 @@ export interface PublishRaw {
   /** The open PR the caller read before the gate (prsOfBranch), or null. */
   callerOpen: PrRow | null;
   /** Each push gate's answers, the first and one per retry: the list, M4 (only the first reads it), whether the seal gate passes, skipped lines, the tin. */
-  pushGates: Array<{ list: PrRow[] | 'unreadable'; headRead?: string; seal: 'pass' | 'stop'; skipped?: boolean; tin: string }>;
+  pushGates: Array<{ list: PrRow[] | 'unreadable'; headRead?: string; seal: 'pass' | 'stop'; skipped?: boolean; tin: string; baseUnreadable?: boolean }>;
   /** Each send of the push: ok, transient (tried again), or refused. */
   sends: Array<'ok' | 'transient' | 'refused'>;
   /** The existing PR's reads after the push. */
   existingReads?: Array<PrRow[] | 'unreadable'>;
-  createGate?: { list: PrRow[] | 'unreadable'; remote: string[] | 'unreadable'; seal: 'pass' | 'stop'; tin: string };
+  /** `baseUnreadable`: M5 does not read as an OID (G5). */
+  createGate?: { list: PrRow[] | 'unreadable'; remote: string[] | 'unreadable'; seal: 'pass' | 'stop'; tin: string; baseUnreadable?: boolean };
   create?: { status: 'ok' } | { status: '5xx'; list: PrRow[] | 'unreadable' };
   createdView?: PrRow;
   body?: string;
@@ -265,6 +266,7 @@ export function publishOracle(r: PublishRaw): Observation {
   const pushPermit = (g: PublishRaw['pushGates'][number], first: boolean, firstTin: string | null) => {
     if (g.skipped) return null;
     if (first && g.headRead !== r.head) return null;
+    if (g.baseUnreadable) return null;
     if (g.seal !== 'pass') return null;
     if (firstTin !== null && g.tin !== firstTin) return null;
     if (!publishPushTarget({ list: g.list, callerOpen, base: BASE, branch })) return null;
@@ -294,7 +296,7 @@ export function publishOracle(r: PublishRaw): Observation {
     }
   }
   const g = r.createGate;
-  if (!g || g.seal !== 'pass' || g.tin !== first.tin || !createTarget({ list: g.list, remote: g.remote, branch, head: r.head })) return STOPPED_AT_GATE(writes);
+  if (!g || g.baseUnreadable || g.seal !== 'pass' || g.tin !== first.tin || !createTarget({ list: g.list, remote: g.remote, branch, head: r.head })) return STOPPED_AT_GATE(writes);
   writes.push(createWrite({ body: r.body ?? bodyOf(COMMIT_BODY), repo, branch }));
   let n: number | null = CREATED_N;
   if (r.create?.status === '5xx') n = created5xx(r.create.list, { base: BASE, head: r.head });
@@ -322,9 +324,9 @@ export interface MergeRaw {
   first: PrRow;
   /** The recover gate's view (step 1 MERGED). */
   recoverView?: PrRow | 'unreadable';
-  pushGates?: Array<{ view: PrRow | 'unreadable'; list: PrRow[] | 'unreadable'; headRead?: string; seal: 'pass' | 'stop'; skipped?: boolean; tin: string }>;
+  pushGates?: Array<{ view: PrRow | 'unreadable'; list: PrRow[] | 'unreadable'; headRead?: string; seal: 'pass' | 'stop'; skipped?: boolean; tin: string; baseUnreadable?: boolean }>;
   sends?: Array<'ok' | 'transient' | 'refused'>;
-  mergeGate?: { view: PrRow | 'unreadable'; seal: 'pass' | 'stop'; skipped?: boolean; tin: string };
+  mergeGate?: { view: PrRow | 'unreadable'; seal: 'pass' | 'stop'; skipped?: boolean; tin: string; baseUnreadable?: boolean };
   mergedView?: PrRow | 'unreadable';
   /** The Issue is closed by this call (`--close` not `-`). */
   closes?: boolean;
@@ -356,6 +358,7 @@ export function mergeOracle(r: MergeRaw): Observation {
       const g = gates[i];
       if (!g || g.skipped) return false;
       if (i === 0 && g.headRead !== r.head) return false;
+      if (g.baseUnreadable) return false;
       if (g.seal !== 'pass') return false;
       if (firstTin !== null && g.tin !== firstTin) return false;
       return mergePushTarget({ view: g.view, list: g.list, n, base: BASE, branch });
@@ -372,7 +375,7 @@ export function mergeOracle(r: MergeRaw): Observation {
     }
   }
   const g = r.mergeGate;
-  if (!g || g.skipped || g.seal !== 'pass' || (firstTin !== null && g.tin !== firstTin) || !mergeTarget({ view: g.view, n, base: BASE, head: r.head })) {
+  if (!g || g.skipped || g.baseUnreadable || g.seal !== 'pass' || (firstTin !== null && g.tin !== firstTin) || !mergeTarget({ view: g.view, n, base: BASE, head: r.head })) {
     return STOPPED_AT_GATE(writes);
   }
   const title = r.title ?? (g.view as PrRow).title ?? TITLE;
