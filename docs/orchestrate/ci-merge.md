@@ -282,6 +282,19 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 
 `git fetch` が失敗した回は判定できないので、その回はマージせず、次の回に読み直す。読めないまま期限に達したら exit 124。
 
+## 6-2 publish と merge の直前の表の関門
+
+（#4664 PR-2b β。判定はしない。正は `scripts/orchestrate/table-permit.mjs`。）`publish-pr.mjs` の push・`gh pr create` と、`merge-pr.mjs` の push・`gh pr merge` は、
+その書き込みの直前に `tableGate(...).perform(op)` を通る。関門は待ちを挟まず次を読み、どれかが外れたら書かずに `table:` の行で exit 1:
+
+- run の記録が全行読める（読めない行があれば止まる）、最初の push の関門だけ HEAD がその呼びの最初に読んだ SHA と同じ
+- `refs/remotes/<base>` の OID を読み、`readTableInput` に渡して表の入力を読み直し、seal の字を `sealGate` で比べる（seal があれば受理の字とバイトで一致、無ければ `actsOf` が false のときだけ通る）。同じ呼びの 2 つ目からの関門は最初の `tin` と同じ入力を求める
+- PR の状態: publish は同じ枝の open の PR が 0 件（呼び手も 0 件と読んだとき）か、呼び手が読んだ 1 件と同じ番号・base・枝。create はさらに `ls-remote` の枝がちょうど push した SHA。merge は PR が OPEN・同じ base・同じ repo・同じ枝で、merge の前は head が push した SHA
+- 書き込みは関門の許可の値だけ（push は最初の SHA、create は本文を stdin の `--body-file -` で、merge は `--match-head-commit` に最初の SHA）。push の 5xx の再試行の前にも push の関門をやり直す（HEAD は見ない）
+- 書いた後は確かめる: create は作った PR の view、既存の PR への push は一覧の読み直し（head だけ古いときは 2・5・10 秒待つ）、merge は view が MERGED・同じ head・同じ base。合わなければ `pr=ok`・`merge=ok` を書かず exit 1
+
+publish と merge は、書く前に origin の fetch URL と push URL（ちょうど 1 本）がどれも `--repo` の 6 つの形（github.com の `<repo>` を指す https の形・`ssh://` の形・scp の形〈ユーザ `git`〉の 3 つと、それぞれ末尾の `.git` の有無。字は `table-permit.mjs` の `originUrlProblem`）の 1 つかを照らす（H1）。`--queue` の worktree が `-` の entry は URL もローカルも読まず、PR が MERGED（同じ base・同じ repo）のときだけ記録と close をし、MERGED でなければ `table:` の行で exit 1。関門に渡す run は `withGhRetry` で包まない（包んだ run を受けると投げる）。
+
 ## 6-2 マージの列（--queue）
 
 （#4277。2026-11-08 の run 4221-4259 では、マージの直列化を自作のシェル（`merge-one.sh` と待ち合わせ）で行い、待ち合わせが
