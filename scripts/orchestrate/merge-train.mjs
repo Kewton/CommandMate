@@ -997,7 +997,9 @@ function oneTrain(o, deps) {
     const args = precheckArgs({ runDir: o.runDir, issues: o.issues, worktree: trainDir, B0, candidates: kept });
     // No other heavy run on the machine before the train's precheck starts its own (#4631).
     deps.waitHeavy?.();
-    const code = (deps.runPrecheck ?? runPrecheckMain)(args, { run, now, log, error, home });
+    // The train judges no table contract (#4664 PR-2b α): no read and no seal in the train's run — each
+    // PR's own precheck and merge-pr's step 4 hold the table; a train's green is no merge permission.
+    const code = (deps.runPrecheck ?? runPrecheckMain)(args, { run, now, log, error, home, table: false });
     report.precheck = { args, exit: code };
     if (code !== 0) {
       trainLine('fail', 'stopped', id, `precheck=${code}`);

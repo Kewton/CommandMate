@@ -10,7 +10,7 @@
 
 import Database from 'better-sqlite3';
 import { OPEN_RELAY_STATES } from '@/lib/relay/types';
-import { OPEN_STATE_PLACEHOLDERS, parseJson, type RelayPendingReply } from './relay-bind-db-base';
+import { LIVE_RELAY_SQL, OPEN_STATE_PLACEHOLDERS, parseJson, type RelayPendingReply } from './relay-bind-db-base';
 
 /**
  * Put a reply in the second slot while a prompt notice holds the first.
@@ -68,7 +68,7 @@ export function replaceRelayPromptWithReply(
       .prepare(`
         SELECT pending_reply FROM session_relays
         WHERE id = ? AND pending_kind = 'prompt' AND payload_id IS ? AND delivery_state IS NULL
-          AND state IN (${OPEN_STATE_PLACEHOLDERS})
+          AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       `)
       .get(id, promptPayloadId, ...OPEN_RELAY_STATES) as { pending_reply: string | null } | undefined;
     if (!row) return null;
@@ -96,7 +96,7 @@ export function promoteRelayPendingReply(db: Database.Database, id: string, now 
       .prepare(`
         SELECT pending_reply FROM session_relays
         WHERE id = ? AND pending_kind IS NULL AND pending_reply IS NOT NULL
-          AND state IN (${OPEN_STATE_PLACEHOLDERS})
+          AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       `)
       .get(id, ...OPEN_RELAY_STATES) as { pending_reply: string } | undefined;
     if (!row) return false;
@@ -135,7 +135,7 @@ export function replaceRelayPromptWithPendingReply(
         SELECT pending_reply FROM session_relays
         WHERE id = ? AND pending_kind = 'prompt' AND payload_id IS ? AND pending_reply IS NOT NULL
           AND delivery_state IS NULL
-          AND state IN (${OPEN_STATE_PLACEHOLDERS})
+          AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       `)
       .get(id, promptPayloadId, ...OPEN_RELAY_STATES) as { pending_reply: string } | undefined;
     if (!row) return false;
@@ -191,7 +191,7 @@ export function countHeldRelays(
   db: Database.Database,
   scope: { worktreeId?: string; instanceId?: string } = {}
 ): number {
-  const clauses = ["delivery_state = 'uncertain'"];
+  const clauses = ["delivery_state = 'uncertain'", LIVE_RELAY_SQL];
   const params: string[] = [];
   if (scope.worktreeId && scope.instanceId) {
     clauses.push(

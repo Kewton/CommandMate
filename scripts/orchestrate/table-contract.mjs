@@ -15,148 +15,22 @@
  * - `judgeTable`: the one judge. `requireReason`: the one reason check (routes, `risk.none`,
  *   `table-change:`).
  *
- * Nothing calls `judgeTable` in PR-2a: precheck is wired in PR-2b, which also adds the marker
- * `TABLE_GATE_MARKER`. A branch whose root has no marker is never judged (I4), so merging 2a
- * changes no verdict. The judge runs nothing itself — git, the working tree and the import graph
- * come in through its input (I6); this module spawns no process and does not import contract.mjs.
+ * Nothing calls `judgeTable`: it is PR-2a's judge, kept for its tests (#4664 PR-2b α, R-e 1).
+ * precheck judges through table-read.mjs readTableInput → table-seal.mjs sealFor →
+ * table-judge.mjs judgeFacts, and the areas, the marker and `requireReason` now live in
+ * table-judge.mjs (re-exported here). The table check (step 7) is a note, never a verdict
+ * (table-notes.mjs through `tableCheck`). This module runs nothing itself — git, the working tree
+ * and the import graph come in through its input (I6); it does not import contract.mjs.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { matchesPath } from './glob-path.mjs';
+import { AREA_EXCLUSIONS, AREA_PATHS, RISK_AREAS, TABLE_GATE_MARKER, areasOf, judgeOnValues, requireReason } from './table-judge.mjs';
+import { canonical, sidecarPath } from './table-read.mjs';
 
-/** The five areas of team.md §6-2, in its order and its words (I7). */
-export const RISK_AREAS = Object.freeze({
-  send: '送信の経路と relay',
-  lock: 'ロック',
-  data: 'データ（migration・DB の書き込み）',
-  'public-contract': '公開の API と CLI の契約',
-  gate: 'ゲートと検証の定義',
-});
-
-/**
- * The five areas as scope globs (read as the scope gate reads them: `[` `]` literal). Wide on
- * purpose (human decision 12-01 Q1); a change that hits one by accident declares
- * `risk: { none: "<reason>" }`.
- */
-export const AREA_PATHS = Object.freeze({
-  send: [
-    'src/lib/session/**',
-    'src/lib/tmux/**',
-    'src/lib/relay/**',
-    'src/lib/send-outcome/**',
-    'src/lib/cli-tools/**',
-    'src/lib/polling/**',
-    'src/lib/prompt-answer-sender.ts',
-    'src/lib/session-key-sender.ts',
-    'src/lib/timer-manager.ts',
-    'src/app/api/worktrees/[id]/{send,direct-input,special-keys,interrupt,respond,prompt-response,terminal}/**',
-    'src/hooks/{useSpecialKeys,useDirectInput}.ts',
-    'src/types/{terminal-keys,cli-tool-contracts}.ts',
-  ],
-  lock: [
-    '**/*-lock.{ts,tsx,mjs,sh}',
-    '**/*-lock-*.{ts,mjs}',
-    '**/machine-lock*',
-    'src/lib/updates/**',
-    'scripts/flow/flow.mjs',
-  ],
-  data: [
-    'src/lib/db/**',
-    'src/lib/job-executor.ts',
-    'src/lib/mem/**',
-    'src/lib/push/{delivery-health,prompt-card-state}.ts',
-    'src/lib/schedule-manager.ts',
-    'src/lib/skills/{installed-state,operation-audit}.ts',
-    'src/lib/cron-parser.ts',
-    'scripts/init-and-migrate.ts',
-    'scripts/migrate-*.ts',
-    'scripts/clean-duplicate-messages.ts',
-    'scripts/cleanup-startup-banner-rows.mjs',
-    'scripts/history/**',
-  ],
-  'public-contract': [
-    'src/app/api/**',
-    'src/cli/**',
-    'bin/**',
-    'src/types/**',
-    'src/lib/ws-server.ts',
-    'src/lib/realtime/**',
-    'src/lib/tasks/contract-parser.ts',
-  ],
-  gate: [
-    '.commandmate/verify.yaml',
-    '.github/workflows/**',
-    'src/lib/verification/**',
-    'scripts/orchestrate/**',
-    'scripts/{run-related-unit-tests,changelog-fragments,count-suppressions,run-lint-sh-if-changed,check-claudemd-size}.mjs',
-    'tests/unit/guards/**',
-    'tests/helpers/table-test.ts',
-    'eslint.config.*',
-    'tsconfig*.json',
-    'vitest.config.*',
-    'package.json',
-    '.claude/commands/orchestrate.md',
-  ],
-});
-
-/**
- * Files that carry an area's marker but are outside AREA_PATHS on purpose (I8). Read by the guard
- * tests/unit/guards/area-paths-markers-4664.test.ts only; a pattern here never removes a file
- * from an area.
- */
-export const AREA_EXCLUSIONS = Object.freeze({
-  'src/components/worktree/{NavigationButtons,UnsentComposerBar}.tsx':
-    '画面が送信の API を呼ぶだけ。打鍵は API の側（src/app/api/worktrees/[id]/… と src/lib/session）で send に当たる',
-  'src/config/cli-tool-timing-config.ts': '待ち時間の定数。send-keys の語はコメントの中だけ',
-  'src/lib/hooks/**': '生成する hook の設定の文字列の中の語。tmux へは打たない',
-  'src/lib/history/user-turn-recorder.ts': '記録の分類のコメントの中の語（tmux send-keys を打つ外のスクリプトの話）。打鍵はしない',
-  'scripts/agent-health/**': '日次の確認の道具（隔離の tmux に打つ）。製品の送信の経路でない',
-  'scripts/canary/**': 'canary の道具（隔離の tmux に打つ）。製品の送信の経路でない',
-  'scripts/spike/**': '実験のスクリプト。製品の経路でない',
-  'scripts/measure-tile-polling/**': '計測の道具（計測用の DB に行を入れる）。製品の DB の書き込みの経路でない',
-});
-
-/** The file whose presence at a branch's root turns the judge on (PR-2b adds it; I4). */
-export const TABLE_GATE_MARKER = 'scripts/orchestrate/table-gate.json';
-
-/**
- * The one reason check: a non-blank string, returned trimmed. Anything else pushes `message`
- * once and returns null.
- *
- * @param {unknown} value
- * @param {string} message
- * @param {string[]} problems
- * @returns {string | null}
- */
-export function requireReason(value, message, problems) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    problems.push(message);
-    return null;
-  }
-  return value.trim();
-}
-
-/**
- * The areas `files` hit, in RISK_AREAS order; only areas with a hit are keys.
- *
- * @param {string[]} files repository-relative POSIX paths
- * @returns {Map<string, string[]>}
- */
-export function areasOf(files) {
-  /** @type {Map<string, string[]>} */
-  const areas = new Map();
-  for (const area of Object.keys(RISK_AREAS)) {
-    const hit = files.filter((file) => AREA_PATHS[area].some((pattern) => matchesPath(pattern, file)));
-    if (hit.length > 0) areas.set(area, hit);
-  }
-  return areas;
-}
-
-/** @param {string} worktree @param {number | string} issue */
-export function sidecarPath(worktree, issue) {
-  return path.join(worktree, '.commandmate', 'tasks', `table-${issue}.json`);
-}
+// The areas, the marker and the reason check live in table-judge.mjs (#4664 PR-2b α, r6.5 §1-1);
+// the sidecar's path and the canonical form in table-read.mjs. Re-exported for the callers of 2a.
+export { AREA_EXCLUSIONS, AREA_PATHS, RISK_AREAS, TABLE_GATE_MARKER, areasOf, requireReason, sidecarPath };
 
 /** The sidecar, or null when there is none. An unreadable one throws (fail-closed for a reader). */
 export function readSidecar(worktree, issue) {
@@ -176,17 +50,6 @@ export function writeSidecar(worktree, sidecar) {
 /** Remove the sidecar of `issue`; an absent one is not an error. */
 export function removeSidecar(worktree, issue) {
   fs.rmSync(sidecarPath(worktree, issue), { force: true });
-}
-
-function canonical(value) {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value !== null && typeof value === 'object') {
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value ?? null);
 }
 
 /**
@@ -247,8 +110,7 @@ function specifiersOf(file, text) {
  */
 export function judgeTable(input) {
   const { base, changed = [], deleted = [], item = null, sidecar = null, readFile, git } = input;
-  const areaMap = areasOf([...changed, ...deleted]);
-  const areas = [...areaMap.keys()];
+  const areas = [...areasOf([...changed, ...deleted]).keys()];
   /** @type {Array<{ code: string, message: string }>} */
   const reasons = [];
   const done = (verdict, extra = {}) => ({ verdict, reasons, areas, ...extra });
@@ -277,47 +139,31 @@ export function judgeTable(input) {
     return done('not-applicable');
   }
 
-  // 3. A sidecar of another work item.
-  if (sidecar && sidecar.item !== null && sidecar.item !== undefined && sidecar.item !== item) {
-    fail('other-item', `別の work item の表の契約（sidecar の item ${sidecar.item}、--item ${item ?? '(無し)'}）`);
-    return done('fail');
-  }
-
-  // 4. A change in an area with no table contract.
-  if (areas.length > 0 && !risk) {
-    for (const [area, files] of areaMap) {
-      for (const file of files) {
-        fail(
-          'no-contract',
-          `${file} は ${area}（${RISK_AREAS[area]}）。表の契約が無い。設定に risk と table（または risk.none と理由）を書いて --worktree つきで生成し直す`
-        );
-      }
-    }
-    return done('fail');
-  }
-
-  // 5. A waiver.
-  if (risk && typeof risk === 'object' && 'none' in risk) {
-    const problems = [];
-    const reason = requireReason(risk.none, 'risk.none: 免除の理由が空', problems);
-    if (reason === null) {
-      fail('blank-waiver', problems[0]);
-      return done('fail');
-    }
-    return done('ok', { waived: reason });
-  }
-
-  // 6. The declared areas cover the change, and there is a table.
-  const declared = Array.isArray(risk?.areas) ? risk.areas : [];
-  for (const area of areas) {
-    if (!declared.includes(area)) fail('area-not-declared', `${areaMap.get(area).join(', ')} は ${area} に当たるが risk に無い`);
-  }
-  if (!table) fail('no-table', `risk [${declared.join(', ')}] requires table`);
-  if (reasons.length > 0) return done('fail');
+  // 3〜6. The steps on values: table-judge.mjs judgeOnValues (#4664 PR-2b α, r6.5 §1-1).
+  const onValues = judgeOnValues({ changed, deleted, item, sidecar });
+  reasons.push(...onValues.reasons);
+  if (onValues.verdict !== 'ok' || onValues.waived !== undefined) return done(onValues.verdict, onValues.waived === undefined ? {} : { waived: onValues.waived });
 
   // 7. The table itself.
   checkTable(input, table, first, fail);
   return done(reasons.length > 0 ? 'fail' : 'ok');
+}
+
+/**
+ * The table check (step 7) alone, as reasons: table-notes.mjs reads its readers for precheck's
+ * notes (#4664 PR-2b α: a note in the log, never the verdict).
+ *
+ * @param {{ readFile: (file: string) => string | null, listFiles: (under: string) => string[],
+ *   importsOf: (file: string) => string[], git: (args: string[]) => string }} readers
+ * @param {{ test: string, oracle: string, writers?: { grep: string, under: string } | null }} table
+ * @param {string} first the branch's first own commit
+ * @returns {Array<{ code: string, message: string }>}
+ */
+export function tableCheck(readers, table, first) {
+  /** @type {Array<{ code: string, message: string }>} */
+  const found = [];
+  checkTable(readers, table, first, (code, message) => found.push({ code, message }));
+  return found;
 }
 
 function checkTable({ readFile, listFiles, importsOf, git }, table, first, fail) {

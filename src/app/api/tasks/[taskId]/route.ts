@@ -21,6 +21,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { unlessArchived, worktreeDeletedBody } from '@/lib/db/archived-record';
+import { isArchivedWorktreeId } from '@/lib/db/migrations/worktree-archive';
 import { getTask, getVerificationRun } from '@/lib/db';
 import { applyTaskEvent } from '@/lib/tasks/task-transition-service';
 import type { TaskEvent } from '@/lib/tasks/task-state-machine';
@@ -68,6 +70,8 @@ export async function GET(
     if (!task) {
       return NextResponse.json({ error: 'Task not found' }, { status: 404 });
     }
+    // Issue #4490: the task of a deleted worktree is kept, not referenced.
+    if (isArchivedWorktreeId(task.worktreeId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
 
     const lastVerificationRun =
       task.lastVerificationRunId === null
@@ -107,7 +111,12 @@ export async function PATCH(
     }
 
     const db = getDbInstance();
-    const result = applyTaskEvent(db, taskId, CLIENT_REPORTABLE_EVENTS[payload.status]);
+    // Issue #4490: nothing is written for a task of a deleted worktree, not even
+    // the refused attempt; the judge and the event are one transaction.
+    const event = CLIENT_REPORTABLE_EVENTS[payload.status];
+    const outcome = unlessArchived(db, 'task', taskId, () => applyTaskEvent(db, taskId, event));
+    if (outcome.archived) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
+    const result = outcome.value;
     if (!result) {
       return NextResponse.json({ error: 'Task not found' }, { status: 404 });
     }

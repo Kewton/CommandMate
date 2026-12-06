@@ -70,7 +70,9 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL, worktree_id TEXT NOT NULL, message TEXT NOT NULL,
     result TEXT, exit_code INTEGER,
     status TEXT DEFAULT 'running' CHECK(status IN ('running', 'completed', 'failed', 'timeout', 'cancelled')),
-    started_at INTEGER NOT NULL, completed_at INTEGER, created_at INTEGER NOT NULL
+    started_at INTEGER NOT NULL, completed_at INTEGER, created_at INTEGER NOT NULL,
+    -- #4490: the writers copy the schedule's name into each run (execution_logs.schedule_name)
+    schedule_name TEXT
   );
 `;
 

@@ -9,6 +9,8 @@ import Database from 'better-sqlite3';
 import { runMigrations, CURRENT_SCHEMA_VERSION } from '@/lib/db/db-migrations';
 import { getWorktreeChildTables } from '@/lib/db/migrations/worktree-child-tables';
 import { v72_migrations } from '@/lib/db/migrations/v72-ask-correlations';
+import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 import {
   ASK_CORRELATION_MAX_ROWS_PER_WORKTREE,
   ASK_CORRELATION_RETENTION_MS,
@@ -86,10 +88,22 @@ describe('migration v72: ask correlations', () => {
     expect(getAskCorrelation(db, ASK)).toMatchObject({ attributionState: 'matched', replyDigest: 'd', replyLength: 1 });
   });
 
+  // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+  // (deleteWorktreesByIds) keeps the correlation, moved to `archived:<n>`.
   it('goes with its worktree', () => {
+    const OTHER_ASK = '44444444-4444-4444-8444-444444444444';
+    db.prepare(`INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES ('w-keep', 'w-keep', '/p-keep', '/r', 'r')`).run();
     reserve();
-    db.prepare(`DELETE FROM worktrees WHERE id = 'w'`).run();
-    expect(getAskCorrelation(db, ASK)).toBeNull();
+    reserveAsk(db, { askId: OTHER_ASK, worktreeId: 'w-keep', instanceId: 'claude', cliToolId: 'claude', bodyDigest: 'd1' });
+    const keptBefore = getAskCorrelation(db, OTHER_ASK);
+    const before = getAskCorrelation(db, ASK);
+    deleteWorktreesByIds(db, ['w']);
+    const after = getAskCorrelation(db, ASK);
+    expect(after).not.toBeNull();
+    expect(after!.worktreeId).toMatch(/^archived:\d+$/);
+    expect(getWorktreeArchive(db, after!.worktreeId)?.originalWorktreeId).toBe('w');
+    expect({ ...after, worktreeId: 'w' }).toEqual(before);
+    expect(getAskCorrelation(db, OTHER_ASK)).toEqual(keptBefore);
   });
 
   it('prunes by age and keeps at most the newest rows per worktree (R1)', () => {

@@ -16,6 +16,12 @@
  * orphan in a CASCADE table is equally unreachable, it just needed a
  * `foreign_keys = OFF` window to be created.
  *
+ * Issue #4490: only `state` children are swept (`getDeletableWorktreeChildTables`
+ * no longer returns `history` ones): a run, a task, a chat message whose
+ * worktree is gone is a record, and v73 moves it to an archive instead. A state
+ * orphan that a history row reaches through `ON DELETE CASCADE` (a schedule
+ * with runs) is kept for v73 too — see keepReferencedByHistory.
+ *
  * Three deliberate narrowings:
  *
  * - Append-only ledgers are excluded (`getDeletableWorktreeChildTables`).
@@ -37,8 +43,46 @@
  *   be audited afterwards. That is a design choice, not an orphan, so it stays.
  */
 
+import type Database from 'better-sqlite3';
 import type { Migration } from './runner';
-import { getDeletableWorktreeChildTables } from './worktree-child-tables';
+import {
+  getDeletableWorktreeChildTables,
+  getWorktreeChildTables,
+  lifetimeOf,
+} from './worktree-child-tables';
+
+/**
+ * Issue #4490: the guards that keep a state orphan whose deletion would
+ * CASCADE into a history row. Before v73, `execution_logs.schedule_id`
+ * declares `ON DELETE CASCADE` to `scheduled_executions`, so sweeping an
+ * orphaned schedule would take the (history) runs of that schedule with it.
+ * Such a schedule is left here; v73 drops the cascade and retires it with the
+ * rest of its worktree's orphans.
+ */
+function keepReferencedByHistory(db: Database.Database, table: string): string {
+  const history = new Set(
+    getWorktreeChildTables(db)
+      .filter((child) => lifetimeOf(child.table, child.column) === 'history')
+      .map((child) => child.table)
+  );
+  const guards: string[] = [];
+  for (const child of history) {
+    const fks = db.prepare(`PRAGMA foreign_key_list("${child}")`).all() as Array<{
+      table: string;
+      from: string;
+      to: string | null;
+      on_delete: string;
+    }>;
+    for (const fk of fks) {
+      if (fk.table !== table || fk.on_delete !== 'CASCADE' || !fk.to) continue;
+      guards.push(
+        `AND NOT EXISTS (SELECT 1 FROM "${child}" AS cm_history
+                          WHERE cm_history."${fk.from}" = "${table}"."${fk.to}")`
+      );
+    }
+  }
+  return guards.join('\n');
+}
 
 export const v52_migrations: Migration[] = [
   {
@@ -57,7 +101,8 @@ export const v52_migrations: Migration[] = [
                 AND NOT EXISTS (
                   SELECT 1 FROM worktrees AS cm_parent
                   WHERE cm_parent.id = "${table}"."${column}"
-                )`
+                )
+                ${keepReferencedByHistory(db, table)}`
           )
           .run();
         if (result.changes > 0) {

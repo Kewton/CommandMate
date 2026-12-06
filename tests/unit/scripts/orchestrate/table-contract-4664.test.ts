@@ -667,9 +667,10 @@ describe('the sidecar', () => {
 });
 
 describe('2a changes no verdict (I4, I6)', () => {
-  it('the marker is scripts/orchestrate/table-gate.json and is not in the repository (PR-2b adds it)', () => {
+  it('the marker is scripts/orchestrate/table-gate.json and is in the repository (PR-2b α adds it)', () => {
     expect(TABLE_GATE_MARKER).toBe('scripts/orchestrate/table-gate.json');
-    expect(fs.existsSync(path.join(REPO_ROOT, TABLE_GATE_MARKER))).toBe(false);
+    // #4664 PR-2b α (approved 12-05): the marker is added with the precheck's table stage.
+    expect(fs.existsSync(path.join(REPO_ROOT, TABLE_GATE_MARKER))).toBe(true);
   });
 
   it('table-contract.mjs runs nothing itself: git comes in through the caller (no child_process)', () => {
@@ -691,6 +692,7 @@ describe('2a changes no verdict (I4, I6)', () => {
     for (const root of ['scripts', 'src', 'bin']) walk(root);
     const text = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
     expect(files.filter((file) => /\bjudgeTable\b/.test(text(file)))).toEqual(['scripts/orchestrate/table-contract.mjs']);
-    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file)))).toEqual(['scripts/orchestrate/contract.mjs']);
+    // #4664 PR-2b α (approved 12-05): table-notes.mjs reads the table check (step 7) through table-contract.mjs.
+    expect(files.filter((file) => /from\s+['"][^'"]*table-contract\.mjs['"]/.test(text(file)))).toEqual(['scripts/orchestrate/contract.mjs', 'scripts/orchestrate/table-notes.mjs']);
   });
 });

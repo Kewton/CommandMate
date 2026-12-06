@@ -5,7 +5,7 @@
  * Issue #294: Migration #17: scheduled_executions and execution_logs
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import {
   CURRENT_SCHEMA_VERSION,
@@ -18,6 +18,8 @@ import {
 // Issue #4274: v68 lands before #4222's v67 (PM decision), so the history is counted
 // against the migrations this build defines rather than the version number.
 import { migrations as DEFINED_MIGRATIONS } from '../../../src/lib/db/migrations';
+import { deleteWorktreesByIds } from '../../../src/lib/db/worktree-db';
+import { getWorktreeArchive } from '../../../src/lib/db/migrations/worktree-archive';
 
 describe('db-migrations', () => {
   let db: Database.Database;
@@ -37,7 +39,8 @@ describe('db-migrations', () => {
 
   describe('CURRENT_SCHEMA_VERSION', () => {
     it('should be 61 after Migration #61 (session notes, #2427)', () => {
-      expect(CURRENT_SCHEMA_VERSION).toBe(72);
+      // #4490: v73 (worktree history) is the head.
+      expect(CURRENT_SCHEMA_VERSION).toBe(73);
     });
   });
 
@@ -628,12 +631,38 @@ describe('db-migrations', () => {
       const before = db.prepare('SELECT COUNT(*) as count FROM execution_logs WHERE worktree_id = ?').get('wt-double') as { count: number };
       expect(before.count).toBe(1);
 
-      // Delete worktree - should CASCADE through both paths
-      db.prepare('DELETE FROM worktrees WHERE id = ?').run('wt-double');
+      db.prepare(`INSERT INTO worktrees (id, name, path, updated_at) VALUES (?, ?, ?, ?)`).run(
+        'wt-double-keep', 'double-keep-wt', '/tmp/double-keep', now
+      );
+      db.prepare(`
+        INSERT INTO scheduled_executions (id, worktree_id, name, message, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run('sched-double-keep', 'wt-double-keep', 'daily', 'hello', now, now);
+      db.prepare(`
+        INSERT INTO execution_logs (id, schedule_id, worktree_id, message, status, started_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run('log-double-keep', 'sched-double-keep', 'wt-double-keep', 'hello', 'running', now, now);
+      const keptBefore = db.prepare('SELECT * FROM execution_logs WHERE id = ?').get('log-double-keep');
 
-      // Verify execution log was CASCADE deleted
+      // #4490: v73 removed the CASCADE to worktrees and from the schedule. Deleting
+      // through the product (deleteWorktreesByIds) removes the schedule (state) and
+      // keeps the log (history), moved to `archived:<n>`; the running log is cancelled.
+      deleteWorktreesByIds(db, ['wt-double']);
+
+      // No log is left under the deleted ID ...
       const after = db.prepare('SELECT COUNT(*) as count FROM execution_logs WHERE worktree_id = ?').get('wt-double') as { count: number };
       expect(after.count).toBe(0);
+      expect(db.prepare('SELECT COUNT(*) as count FROM scheduled_executions WHERE id = ?').get('sched-double')).toEqual({ count: 0 });
+      // ... it stays under the archive ID of the deleted worktree
+      const log = db.prepare('SELECT worktree_id, status FROM execution_logs WHERE id = ?').get('log-double') as {
+        worktree_id: string;
+        status: string;
+      };
+      expect(log.worktree_id).toMatch(/^archived:\d+$/);
+      expect(log.status).toBe('cancelled');
+      expect(getWorktreeArchive(db, log.worktree_id)?.originalWorktreeId).toBe('wt-double');
+      // another worktree's log is unchanged
+      expect(db.prepare('SELECT * FROM execution_logs WHERE id = ?').get('log-double-keep')).toEqual(keptBefore);
     });
 
     it('should CASCADE delete execution_logs when schedule is deleted', () => {
@@ -650,16 +679,49 @@ describe('db-migrations', () => {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run('log-sched-del', 'sched-del', 'wt-sched-del', 'hello', 'completed', now, now);
 
-      // Delete schedule
+      // #4490: v73 removed the CASCADE from the schedule. A raw DELETE of the
+      // schedule leaves its log; the schedule DELETE route deletes the logs in
+      // the same transaction (what the CASCADE did).
       db.prepare('DELETE FROM scheduled_executions WHERE id = ?').run('sched-del');
 
-      // Verify execution log was CASCADE deleted
-      const after = db.prepare('SELECT COUNT(*) as count FROM execution_logs WHERE schedule_id = ?').get('sched-del') as { count: number };
-      expect(after.count).toBe(0);
+      const raw = db.prepare('SELECT COUNT(*) as count FROM execution_logs WHERE schedule_id = ?').get('sched-del') as { count: number };
+      expect(raw.count).toBe(1);
 
       // Worktree should still exist
       const wt = db.prepare('SELECT COUNT(*) as count FROM worktrees WHERE id = ?').get('wt-sched-del') as { count: number };
       expect(wt.count).toBe(1);
+
+      const routeScheduleId = '6a0f3c2e-8b1d-4e5f-9a7c-1d2e3f4a5b6c';
+      db.prepare(`
+        INSERT INTO scheduled_executions (id, worktree_id, name, message, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(routeScheduleId, 'wt-sched-del', 'nightly', 'hello', now, now);
+      db.prepare(`
+        INSERT INTO execution_logs (id, schedule_id, worktree_id, message, status, started_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run('log-route-del', routeScheduleId, 'wt-sched-del', 'hello', 'completed', now, now);
+
+      return (async () => {
+        vi.resetModules();
+        vi.doMock('@/lib/db/db-instance', () => ({ getDbInstance: () => db }));
+        try {
+          const { DELETE } = await import('@/app/api/worktrees/[id]/schedules/[scheduleId]/route');
+          const response = await DELETE(new Request('http://localhost/x', { method: 'DELETE' }) as never, {
+            params: Promise.resolve({ id: 'wt-sched-del', scheduleId: routeScheduleId }),
+          });
+          expect(response.status).toBe(200);
+        } finally {
+          vi.doUnmock('@/lib/db/db-instance');
+        }
+
+        // Verify execution log was deleted with its schedule
+        const after = db.prepare('SELECT COUNT(*) as count FROM execution_logs WHERE schedule_id = ?').get(routeScheduleId) as { count: number };
+        expect(after.count).toBe(0);
+        expect(db.prepare('SELECT COUNT(*) as count FROM scheduled_executions WHERE id = ?').get(routeScheduleId)).toEqual({ count: 0 });
+        // the raw case's log is not touched by the route
+        expect(db.prepare('SELECT COUNT(*) as count FROM execution_logs WHERE schedule_id = ?').get('sched-del')).toEqual({ count: 1 });
+        expect(db.prepare('SELECT COUNT(*) as count FROM worktrees WHERE id = ?').get('wt-sched-del')).toEqual({ count: 1 });
+      })();
     });
 
     it('should CASCADE delete chat_messages when worktree is deleted', () => {
@@ -671,11 +733,25 @@ describe('db-migrations', () => {
         INSERT INTO chat_messages (id, worktree_id, role, content, timestamp)
         VALUES (?, ?, ?, ?, ?)
       `).run('msg-1', 'wt-chat', 'user', 'hello', now);
+      db.prepare(`INSERT INTO worktrees (id, name, path, updated_at) VALUES (?, ?, ?, ?)`).run(
+        'wt-chat-keep', 'chat-keep-wt', '/tmp/chat-keep', now
+      );
+      db.prepare(`
+        INSERT INTO chat_messages (id, worktree_id, role, content, timestamp)
+        VALUES (?, ?, ?, ?, ?)
+      `).run('msg-keep', 'wt-chat-keep', 'user', 'hello', now);
+      const keptBefore = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get('msg-keep');
 
-      db.prepare('DELETE FROM worktrees WHERE id = ?').run('wt-chat');
+      // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+      // (deleteWorktreesByIds) keeps the message, moved to `archived:<n>`.
+      deleteWorktreesByIds(db, ['wt-chat']);
 
       const after = db.prepare('SELECT COUNT(*) as count FROM chat_messages WHERE worktree_id = ?').get('wt-chat') as { count: number };
       expect(after.count).toBe(0);
+      const moved = db.prepare('SELECT worktree_id FROM chat_messages WHERE id = ?').get('msg-1') as { worktree_id: string };
+      expect(moved.worktree_id).toMatch(/^archived:\d+$/);
+      expect(getWorktreeArchive(db, moved.worktree_id)?.originalWorktreeId).toBe('wt-chat');
+      expect(db.prepare('SELECT * FROM chat_messages WHERE id = ?').get('msg-keep')).toEqual(keptBefore);
     });
   });
 

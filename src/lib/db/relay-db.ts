@@ -33,6 +33,7 @@ import {
   RELAY_COLUMNS,
   type SessionRelayRow,
 } from '@/lib/db/relay-bind-db';
+import { LIVE_RELAY_SQL } from '@/lib/db/relay-bind-db-base';
 
 // Issue #3995: the send binding and the pending slots live in `relay-bind-db`;
 // re-exported so every caller (and every `vi.mock`) keeps this module's surface.
@@ -174,7 +175,7 @@ export function listOpenRelaysTo(
     .prepare(`
       SELECT ${RELAY_COLUMNS} FROM session_relays
       WHERE to_worktree_id = ? AND to_instance_id = ?
-        AND state IN (${OPEN_STATE_PLACEHOLDERS})
+        AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       ORDER BY created_at ASC
     `)
     .all(endpoint.worktreeId, endpoint.instanceId, ...OPEN_RELAY_STATES) as SessionRelayRow[];
@@ -190,7 +191,7 @@ export function listOpenRelaysFrom(
     .prepare(`
       SELECT ${RELAY_COLUMNS} FROM session_relays
       WHERE from_worktree_id = ? AND from_instance_id = ?
-        AND state IN (${OPEN_STATE_PLACEHOLDERS})
+        AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       ORDER BY created_at ASC
     `)
     .all(endpoint.worktreeId, endpoint.instanceId, ...OPEN_RELAY_STATES) as SessionRelayRow[];
@@ -217,7 +218,7 @@ export function listOpenRelaysForWorktree(
     .prepare(`
       SELECT ${RELAY_COLUMNS} FROM session_relays
       WHERE (from_worktree_id = ? OR to_worktree_id = ?)
-        AND state IN (${OPEN_STATE_PLACEHOLDERS})
+        AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       ORDER BY created_at ASC
     `)
     .all(worktreeId, worktreeId, ...OPEN_RELAY_STATES) as SessionRelayRow[];
@@ -241,7 +242,7 @@ export function countOpenRelaysBetween(
       SELECT COUNT(*) AS n FROM session_relays
       WHERE from_worktree_id = ? AND from_instance_id = ?
         AND to_worktree_id = ? AND to_instance_id = ?
-        AND state IN (${OPEN_STATE_PLACEHOLDERS})
+        AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
     `)
     .get(
       from.worktreeId,
@@ -281,7 +282,7 @@ export function getRelayPromptSignature(
   id: string
 ): string | null {
   const row = db
-    .prepare('SELECT prompt_signature FROM session_relays WHERE id = ?')
+    .prepare(`SELECT prompt_signature FROM session_relays WHERE id = ? AND ${LIVE_RELAY_SQL}`)
     .get(id) as { prompt_signature: string | null } | undefined;
   return row?.prompt_signature ?? null;
 }
@@ -317,7 +318,7 @@ export function listExpiredOpenRelays(
   const rows = db
     .prepare(`
       SELECT ${RELAY_COLUMNS} FROM session_relays
-      WHERE state IN (${OPEN_STATE_PLACEHOLDERS}) AND expires_at <= ?
+      WHERE state IN (${OPEN_STATE_PLACEHOLDERS}) AND expires_at <= ? AND ${LIVE_RELAY_SQL}
       ORDER BY expires_at ASC
     `)
     .all(...OPEN_RELAY_STATES, now) as SessionRelayRow[];
@@ -342,6 +343,7 @@ export function listClosedRelaysWithPendingPayload(
     `state NOT IN (${OPEN_STATE_PLACEHOLDERS})`,
     'pending_kind IS NOT NULL',
     'delivery_state IS NULL',
+    LIVE_RELAY_SQL,
   ];
   const params: string[] = [...OPEN_RELAY_STATES];
   if (scope.requester) {

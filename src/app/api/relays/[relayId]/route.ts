@@ -10,6 +10,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { getRelayById } from '@/lib/db/relay-db';
 import { withLastDeliveryBlock } from '@/lib/relay/relay-delivery-block';
 import { createLogger } from '@/lib/logger';
@@ -31,6 +32,8 @@ export async function GET(
     const db = getDbInstance();
     const relay = getRelayById(db, relayId);
     if (!relay) {
+      // Issue #4490: getRelayById does not return a relay of a deleted worktree.
+      if (isArchivedRecord(db, 'relay', relayId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
       return NextResponse.json({ error: 'Relay not found' }, { status: 404 });
     }
     // Issue #4105: `lastDeliveryBlock` as the list answers it. Never throws —

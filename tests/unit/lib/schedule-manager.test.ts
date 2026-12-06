@@ -158,6 +158,8 @@ vi.mock('../../../src/lib/db/db-instance', () => {
           started_at INTEGER NOT NULL,
           completed_at INTEGER,
           created_at INTEGER NOT NULL,
+          -- #4490: the writers copy the schedule's name into each run (execution_logs.schedule_name)
+          schedule_name TEXT,
           FOREIGN KEY (schedule_id) REFERENCES scheduled_executions(id) ON DELETE CASCADE,
           FOREIGN KEY (worktree_id) REFERENCES worktrees(id) ON DELETE CASCADE
         );
