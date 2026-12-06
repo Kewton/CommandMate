@@ -64,12 +64,17 @@ export function writeOut(dir: string, version: string, only?: string[]): Record<
   const out: Record<string, string> = {};
   for (const [file, entry] of Object.entries(pin.files)) {
     if (only && !only.includes(file)) continue;
-    const target = targetWithin(dir, entry.source);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, pinnedBytes(version, file));
-    out[file] = target;
+    out[file] = writeEntry(dir, entry.source, pinnedBytes(version, file));
   }
   return out;
+}
+
+/** One copy written at `source` under `dir` (never outside it: targetWithin); the path written. */
+export function writeEntry(dir: string, source: string, bytes: Buffer): string {
+  const target = targetWithin(dir, source);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, bytes);
+  return target;
 }
 
 /** The private places of one load (all under `base`, made here). */
@@ -130,6 +135,7 @@ printf 'loaded\\n'
 lock_acquire legacy 0 || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
+eval "\${CM_LEGACY_BETWEEN:-}"
 lock_release "$LOCK_PATH" "$LOCK_TOKEN" && printf 'released\\n'
 `,
   'machine-lock.sh': `
@@ -140,6 +146,7 @@ printf 'loaded\\n'
 lock_acquire_path "$CM_VERIFY_LOCK_ROOT/legacy.lock" "$CM_VERIFY_LOCK_ROOT/legacy.queue" 0 || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
+eval "\${CM_LEGACY_BETWEEN:-}"
 lock_release_held "$CM_VERIFY_LOCK_ROOT/legacy.lock" && [ "\${LRH_RESULT-}" = released ] && printf 'released\\n'
 `,
   'run-lock.sh': `
@@ -150,6 +157,7 @@ printf 'loaded\\n'
 run_lock_acquire legacy $$ legacy-token || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
+eval "\${CM_LEGACY_BETWEEN:-}"
 # RUN_LOCK_RESULT: released (kept / missing / deferred are not); the old run-lock has none (its 0 is the release).
 run_lock_release legacy-token && case "\${RUN_LOCK_RESULT-}" in ''|released) printf 'released\\n';; esac
 `,
@@ -161,6 +169,7 @@ printf 'loaded\\n'
 product_lock_acquire legacy || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
+eval "\${CM_LEGACY_BETWEEN:-}"
 # PRODUCT_LOCK_RESULT: released (kept / needs-head are not); the old lib.sh has none (its 0 is the release).
 product_lock_release && case "\${PRODUCT_LOCK_RESULT-}" in ''|released) printf 'released\\n';; esac
 `,
@@ -184,7 +193,14 @@ const lockPlace = (kind: LoadKind, p: PrivateEnv, base: string): string => {
  * Load one copy (`file` of `version`) and take its lock once. `companions`: other copies written into the
  * same tree first (a run-lock.sh of the same content for an older lib.sh, which sources it by path).
  */
-export async function loadAndTake(base: string, version: string, file: string, companions: { version: string; file: string }[] = []): Promise<LoadResult> {
+export async function loadAndTake(
+  base: string,
+  version: string,
+  file: string,
+  companions: { version: string; file: string }[] = [],
+  /** Run between the acquisition and the release (bash: a snippet with $cm_legacy_place; JS: a function of the place). */
+  between?: { sh: string; fn: (place: string) => void },
+): Promise<LoadResult> {
   const kind = kindOf(file);
   const tree = path.join(base, 'tree');
   const p = privateEnv(base);
@@ -210,6 +226,7 @@ export async function loadAndTake(base: string, version: string, file: string, c
         acquired = r.acquired;
         if (r.acquired && r.handle) {
           held = fs.existsSync(path.join(place, 'owner'));
+          between?.fn(place);
           // release(): void — its answer is that it returned (the lock's place gone is `gone`).
           r.handle.release();
           released = true;
@@ -220,6 +237,7 @@ export async function loadAndTake(base: string, version: string, file: string, c
         acquired = r.acquired;
         if (r.acquired && r.release) {
           held = fs.existsSync(path.join(place, 'owner'));
+          between?.fn(place);
           // 'released' only ('deferred' / 'needs-head' / 'kept' / 'none' are not).
           released = r.release() === 'released';
         }
@@ -230,7 +248,7 @@ export async function loadAndTake(base: string, version: string, file: string, c
       else delete process.env.CM_VERIFY_LOCK_ROOT;
     }
   }
-  const env: NodeJS.ProcessEnv = { ...p.env, PRODUCT_BASE: path.join(base, 'product') } as unknown as NodeJS.ProcessEnv;
+  const env: NodeJS.ProcessEnv = { ...p.env, PRODUCT_BASE: path.join(base, 'product'), CM_LEGACY_BETWEEN: between?.sh ?? '' } as unknown as NodeJS.ProcessEnv;
   fs.mkdirSync(path.join(base, 'product'), { recursive: true });
   const r = spawnSync('bash', ['-c', BASH_DRIVERS[kind], 'bash', target, place], { encoding: 'utf8', timeout: 30000, env, cwd: p.tmp });
   if (r.error) throw new Error(`LIMIT or spawn failure: ${version}/${file}: ${String(r.error)}`);

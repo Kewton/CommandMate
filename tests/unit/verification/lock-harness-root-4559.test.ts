@@ -278,7 +278,11 @@ describe('#4559 PR-3a: rootEnv takes do not overlap (the harness refuses)', () =
     (takeDefaults as Record<string, unknown>).rootEnv = true;
     try {
       const first = take('ts', a, 'o1');
-      await expect(take('ts', b, 'o2')).rejects.toThrow(OVERLAP);
+      // Both started while the first waits. The waiting take is rootEnv by the defaults: a take that says
+      // rootEnv: false itself is refused as well.
+      const [second, third] = await Promise.allSettled([take('ts', b, 'o2'), take('ts', b, 'o3', { rootEnv: false })]);
+      expect([second.status, third.status]).toEqual(['rejected', 'rejected']);
+      for (const r of [second, third]) expect(String((r as PromiseRejectedResult).reason)).toMatch(OVERLAP);
       expect((await first).acquired).toBe(true);
     } finally {
       delete (takeDefaults as Record<string, unknown>).rootEnv;

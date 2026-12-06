@@ -195,6 +195,29 @@ describe('#4559 PR-3a: the legacy copies of the machine lock (table 2)', () => {
     base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-legacy-4559-'));
     expect(() => legacy.targetWithin(base, '../escape.sh')).toThrow(/outside/);
     expect(() => legacy.targetWithin(base, '/etc/escape.sh')).toThrow(/outside/);
+    expect(() => legacy.targetWithin(base, '.')).toThrow(/outside/);
+    // An absolute source is never a repository path, even one that names a place under the directory.
+    expect(() => legacy.targetWithin(base, path.join(base, 'inside.sh'))).toThrow(/outside/);
+    // writeOut's own write goes through it: nothing is written outside.
+    const dir = fs.mkdtempSync(path.join(base, 'tree-'));
+    expect(() => legacy.writeEntry(dir, '../escape.sh', Buffer.from('x'))).toThrow(/outside/);
+    expect(fs.existsSync(path.join(base, 'escape.sh'))).toBe(false);
+    expect(fs.readFileSync(legacy.writeEntry(dir, 'scripts/uat/run-lock.sh', Buffer.from('x')), 'utf8')).toBe('x');
     expect(legacy.targetWithin(base, 'scripts/uat/run-lock.sh')).toBe(path.join(base, 'scripts/uat/run-lock.sh'));
   });
+
+  /**
+   * Review B-P3-2: `released` is the release's own answer — a lock taken out from under the holder before its
+   * release (between) is not released by it: the answer says missing / none, never released.
+   */
+  it.each([
+    ['7c8f5aa9b', 'machine-lock.sh.txt'],
+    ['7c8f5aa9b', 'run-lock.sh.txt'],
+    ['7c8f5aa9b', 'lib.sh.txt'],
+    ['690caa46a', 'machine-lock-sync.mjs.txt'],
+  ] as const)('B-P3-2: %s %s — a lock removed before its release is not answered released', async (version, file) => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-legacy-4559-'));
+    const r = await loadAndTake(base, version, file, [], { sh: 'rm -rf "$cm_legacy_place"', fn: (place) => fs.rmSync(place, { recursive: true, force: true }) });
+    expect({ loaded: r.loaded, acquired: r.acquired, held: r.held, released: r.released, gone: r.gone }, r.stderr).toEqual({ loaded: true, acquired: true, held: true, released: false, gone: true });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
