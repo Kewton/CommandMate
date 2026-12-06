@@ -33,6 +33,7 @@ import {
   type PromoteListBody,
 } from '@/lib/promote/screen-client';
 import { decisionCountsOf, type DecisionCounts, type DecisionCountsDetail, type DecisionCountsMode } from '@/lib/promote/decision-counts';
+import { lookupPromoteRefusal } from '@/lib/promote/refusal-hints';
 
 const INPUT_CLASS =
   'rounded border border-border bg-surface px-2 py-1 text-xs text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring';
@@ -49,6 +50,22 @@ function destinationText(destination: PromoteDestination, worktrees: PromoteList
   }
   const worktree = worktrees.find((entry) => entry.id === destination.worktreeId);
   return `${worktree?.name ?? destination.worktreeId} (${destination.branch ?? '-'}): ${destination.path}`;
+}
+
+/**
+ * Issue #4421: a refused call says why and what to do next, from the table the CLI's
+ * `invalid_promote_to` reads too (`lib/promote/refusal-hints`). The code (and a reason, a
+ * fixed word) stays beside the sentence; an unknown code or reason gets the generic sentence.
+ */
+export function refusalText(
+  t: (key: string, values?: Record<string, string>) => string,
+  code: string | undefined,
+  reason: string | null | undefined,
+  status: number
+): string {
+  const refusal = lookupPromoteRefusal(code, reason);
+  const label = code ? (reason ? `${code}: ${reason}` : code) : String(status);
+  return `${t('mem.decisions.failed', { code: label })} ${t(refusal.key)}`;
 }
 
 /** I9: an operation a person still has to reconcile or that is still on its way (never hidden). */
@@ -143,7 +160,7 @@ export function DecisionPromotePanel({
         setPreview(null);
         setNotice({ tone: 'alert', text: t('mem.decisions.reapproval', { reason: result.reason ?? '' }) });
       } else {
-        setNotice({ tone: 'alert', text: t('mem.decisions.failed', { code: result.code ?? String(result.status) }) });
+        setNotice({ tone: 'alert', text: refusalText(t, result.code, result.reason, result.status) });
       }
       return false;
     },
