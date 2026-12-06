@@ -69,7 +69,10 @@ import {
 } from '@/lib/agent-roles/launch-errors';
 import {
   AGENT_NOT_IN_FOREGROUND_CODE,
+  OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE,
   OPENCODE_V2_MODEL_UNCONFIRMED_CODE,
+  OPENCODE_V2_SESSION_MODEL_AFTER_SEND_CODE,
+  OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE,
   OPENCODE_DISPATCH_UNKNOWN_CODE,
   PASTE_NOT_STARTED_CODE,
   PLAN_REVIEW_SEND_REFUSED_CODE,
@@ -367,6 +370,19 @@ export function classifySendFailure(error: unknown): { state: SendAttemptState; 
   // wording around it is the driver's wrap, not the classification.
   if (carriesCode(error, OPENCODE_V2_MODEL_UNCONFIRMED_CODE)) {
     return { state: 'not-sent', reason: 'opencode-v2-model-unconfirmed' };
+  }
+  // Issue #4775 (PR2): a `--model` launch refused before its TUI opened on the
+  // model, or the conversation / model row did not confirm it right before the
+  // first key — nothing typed. After the body, a model that did not read the
+  // same again is not `sent`. By code: the wording is the driver's wrap.
+  if (carriesCode(error, OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE)) {
+    return { state: 'not-sent', reason: 'opencode-v2-model-launch-refused' };
+  }
+  if (carriesCode(error, OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE)) {
+    return { state: 'not-sent', reason: 'opencode-v2-session-model-unconfirmed' };
+  }
+  if (carriesCode(error, OPENCODE_V2_SESSION_MODEL_AFTER_SEND_CODE)) {
+    return { state: 'indeterminate', reason: 'opencode-v2-session-model-after-send' };
   }
   const message = error instanceof Error ? error.message : String(error);
   // Issue #3880: the "after the body was typed" wordings are matched FIRST. A

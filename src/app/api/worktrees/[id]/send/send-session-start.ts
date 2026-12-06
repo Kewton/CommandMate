@@ -29,6 +29,10 @@ import { getGitStatus } from '@/lib/git/git-utils';
 import { createLogger } from '@/lib/logger';
 import { AntigravityTool } from '@/lib/cli-tools/antigravity';
 import type { ClaudeTool } from '@/lib/cli-tools/claude';
+import type { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
+import { OPENCODE_V2_CLI_TOOL_ID } from '@/lib/hooks/sources/opencode-v2/tool-id';
+import { OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE } from '@/lib/session/send-attempt-types';
+import { describeSendAttemptState } from '@/lib/session/send-attempt-state';
 import { broadcastSessionStatus } from '@/lib/realtime/terminal-broadcast';
 import {
   classifyOwnSendFenceOutcome,
@@ -74,6 +78,15 @@ export function refuseModelOnRunningSession(
   if (model && cliToolId === 'claude' && running) {
     return NextResponse.json(
       { error: `Claude model can only be set when starting a new session. Stop the current Claude session and resend with --model to switch models. ${CLAUDE_MODEL_EXAMPLES}`, code: MODEL_REFUSED_CODE },
+      { status: 400 }
+    );
+  }
+
+  // Issue #4775 (PR2): OpenCode V2's model is picked when a launch creates its
+  // conversation; a running conversation's model can be neither set nor checked.
+  if (model && cliToolId === OPENCODE_V2_CLI_TOOL_ID && running) {
+    return NextResponse.json(
+      { error: 'OpenCode V2 model can only be set when starting a new session. Stop the current OpenCode V2 session and resend with --model to start one on that model.', code: MODEL_REFUSED_CODE },
       { status: 400 }
     );
   }
@@ -126,6 +139,10 @@ export async function startSessionForSend(input: StartSessionForSendInput): Prom
         // concrete class does (via `BaseCLITool`), exactly as antigravity's.
         const claudeTool = cliTool as ClaudeTool;
         await claudeTool.startSession(id, worktreePath, instanceId, model);
+      } else if (cliToolId === OPENCODE_V2_CLI_TOOL_ID && model) {
+        // Issue #4775 (PR2): the conversation is created with the model, or the launch refused.
+        const opencodeV2Tool = cliTool as OpenCodeV2Tool;
+        await opencodeV2Tool.startSession(id, worktreePath, instanceId, model);
       } else {
         await cliTool.startSession(id, worktreePath, instanceId);
       }
@@ -187,6 +204,17 @@ export function answerSessionStartFailure(
   // a `--model` to a running session is (#989 / #2771).
   if (isSessionLaunchModelMismatchError(error)) {
     return NextResponse.json({ error: error.message, code: MODEL_REFUSED_CODE }, { status: 400 });
+  }
+  // Issue #4775 (PR2): a `--model` launch of OpenCode V2 that could not open its
+  // TUI on a conversation with that model. Nothing was typed and the TUI was not
+  // opened on another model: not-sent, with a stable code.
+  if ((error as { code?: unknown } | null)?.code === OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE) {
+    const attempt = { state: 'not-sent', reason: 'opencode-v2-model-launch-refused' } as const;
+    recordNotSent(attempt.reason);
+    return NextResponse.json(
+      { error: `${getErrorMessage(error)} ${describeSendAttemptState(attempt)}`, code: OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE },
+      { status: 500 }
+    );
   }
   // Issue #4115: the role could not be applied, or another start is running with
   // another role. Nothing was typed, and the reason is stable for the caller.

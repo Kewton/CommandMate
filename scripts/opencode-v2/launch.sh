@@ -15,7 +15,7 @@
 #
 # Usage:
 #   launch.sh --port <N> --password-file <path> --directory <path>
-#             [--executable <path>]
+#             [--executable <path>] [--session-file <path>]
 #
 # The executable
 #   The OpenCode V2 binary to run for both the server and the TUI. CommandMate
@@ -23,6 +23,17 @@
 #   (Issue #2952), which may be named `opencode` as well as `opencode2`, and
 #   which the pane's own PATH might resolve differently. Omitted, it is
 #   `opencode2` looked up on PATH.
+#
+# The session file (Issue #4775, `send --model`)
+#   With --session-file, the TUI is opened on a conversation CommandMate created
+#   through the server with the requested model. After the server answers, this
+#   script waits for the file: CommandMate writes it (one rename) once the server
+#   lists the model and its one `POST /api/session` answered that model. A
+#   session ID (`ses` + letters, digits and `_`) opens the TUI with
+#   `--session <id>`; anything else — CommandMate's refusal, or no file within
+#   CM_OPENCODE_V2_SESSION_TIMEOUT seconds — exits 65 without opening the TUI, so
+#   the TUI is never opened on the default model instead. The file is removed
+#   once read. Without --session-file nothing changes.
 #
 # The password
 #   CommandMate generates one per launch and writes it to a 0600 file under
@@ -36,8 +47,10 @@
 #
 # Environment (tests only):
 #   CM_OPENCODE_V2_READY_TIMEOUT   seconds to wait for the server (default 15)
+#   CM_OPENCODE_V2_SESSION_TIMEOUT seconds to wait for --session-file (default 40)
 #
-# Exit codes: the TUI's own status when it exits; 64 usage error; 66 password
+# Exit codes: the TUI's own status when it exits; 64 usage error; 65 no session
+# for --session-file (refused, malformed or not written in time); 66 password
 # file unreadable or empty; 69 the server did not answer in time; 129/130/143
 # when stopped by SIGHUP / SIGINT / SIGTERM.
 #
@@ -48,15 +61,17 @@ set -u
 
 PROGRAM_NAME="launch.sh"
 READY_TIMEOUT_SECONDS="${CM_OPENCODE_V2_READY_TIMEOUT:-15}"
+SESSION_TIMEOUT_SECONDS="${CM_OPENCODE_V2_SESSION_TIMEOUT:-40}"
 STOP_GRACE_TICKS=30 # x 0.1 s before SIGKILL
 
 port=""
 password_file=""
 directory=""
 executable=""
+session_file=""
 
 usage() {
-  echo "Usage: ${PROGRAM_NAME} --port <N> --password-file <path> --directory <path> [--executable <path>]" >&2
+  echo "Usage: ${PROGRAM_NAME} --port <N> --password-file <path> --directory <path> [--executable <path>] [--session-file <path>]" >&2
 }
 
 die() {
@@ -89,6 +104,12 @@ while [ $# -gt 0 ]; do
       [ -n "$executable" ] || { usage; exit 64; }
       shift 2
       ;;
+    --session-file)
+      [ $# -ge 2 ] || { usage; exit 64; }
+      session_file="$2"
+      [ -n "$session_file" ] || { usage; exit 64; }
+      shift 2
+      ;;
     -h | --help)
       usage
       exit 0
@@ -112,6 +133,9 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
 fi
 case "$READY_TIMEOUT_SECONDS" in
   '' | *[!0-9]*) READY_TIMEOUT_SECONDS=15 ;;
+esac
+case "$SESSION_TIMEOUT_SECONDS" in
+  '' | *[!0-9]*) SESSION_TIMEOUT_SECONDS=40 ;;
 esac
 [ -d "$directory" ] || die 64 "--directory is not a directory: ${directory}"
 if [ -n "$executable" ]; then
@@ -211,12 +235,42 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$ready" -eq 1 ] || die 69 "${executable} serve did not answer on ${server_url} within ${READY_TIMEOUT_SECONDS}s"
 
+# Issue #4775: with --session-file, the TUI opens only on the conversation
+# CommandMate created with the requested model, and on nothing else.
+session_args=""
+if [ -n "$session_file" ]; then
+  session_id=""
+  session_deadline=$((SECONDS + SESSION_TIMEOUT_SECONDS))
+  while [ ! -f "$session_file" ]; do
+    if ! kill -0 "$serve_pid" 2>/dev/null; then
+      die 69 "${executable} serve exited while waiting for the session"
+    fi
+    [ "$SECONDS" -lt "$session_deadline" ] ||
+      die 65 "no session for the requested model within ${SESSION_TIMEOUT_SECONDS}s; the TUI was not opened"
+    sleep 0.1
+  done
+  IFS= read -r session_id <"$session_file" || true
+  rm -f "$session_file"
+  case "$session_id" in
+    ses*) ;;
+    *) die 65 "the session for the requested model was refused; the TUI was not opened" ;;
+  esac
+  case "${session_id#ses}" in
+    '' | *[!A-Za-z0-9_]*) die 65 "the session file did not hold a session ID; the TUI was not opened" ;;
+  esac
+  session_args="$session_id"
+fi
+
 # Asynchronous commands in a non-interactive shell get /dev/null as stdin
 # unless they are given an explicit redirection, so the terminal is handed over
 # on fd 3. The TUI still shares this script's process group, which is the
 # pane's foreground group, so it keeps reading the terminal.
 exec 3<&0
-"$executable" --server "$server_url" "$directory" <&3 3<&- &
+if [ -n "$session_args" ]; then
+  "$executable" --server "$server_url" --session "$session_args" "$directory" <&3 3<&- &
+else
+  "$executable" --server "$server_url" "$directory" <&3 3<&- &
+fi
 tui_pid=$!
 exec 3<&-
 
