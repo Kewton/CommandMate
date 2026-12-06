@@ -16,9 +16,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import { cleanAll, freshRoot, loadLegacy, readGens } from './lock-generation-4559-harness';
-import { deadPid, HOST, startPausedBash, until } from './lock-holder-identity-4558-harness';
+import { deadPid, HOST, startPausedBash as startHeadBash, until } from './lock-holder-identity-4558-harness';
+import { writeOut } from './lock-legacy-copies-4559-harness';
 
 afterEach(() => cleanAll());
+
+/**
+ * #4559 PR-3b (approved expectation change): "today's bash" is the bash before the chain — the lock section of
+ * verify-run.sh at 7c8f5aa9b (tests/fixtures/machine-lock-legacy/7c8f5aa9b), loaded over the head's section in the
+ * same shell. The rows mean what they meant between PR-2 and PR-3b: an older bash writer that sees only the <lock>.
+ */
+const startPausedBash = (root: string, body: string, stages: string[], env: Record<string, string> = {}) => {
+  const vr = writeOut(path.join(root, 'legacy-7c8f5aa9b'), '7c8f5aa9b', ['verify-run.sh.txt'])['verify-run.sh.txt'];
+  const legacy = `eval "$(sed -n '/^# --- machine-wide gate lock/,/^# --- gate execution/p' "$CM_T_LEGACY_VR")"\n`;
+  return startHeadBash(root, `${legacy}${body}`, stages, { CM_T_LEGACY_VR: vr, ...env });
+};
 
 /** The new JS on `<root>/x.lock` (a lock outside the machine-lock root: its generations are by path). */
 const newJs = (root: string, timeoutMs: number, warn?: (l: string) => void) =>

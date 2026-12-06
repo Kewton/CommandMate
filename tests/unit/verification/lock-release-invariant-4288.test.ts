@@ -35,6 +35,7 @@ import { acquireMachineLock } from '@/lib/verification/machine-lock';
 import { REPO, VERIFY_RUN, deadPid, killStarted, liveGroup, mutatedSync, removeRoot, waitSync } from './lock-4288-harness';
 import { guardTmpDirCount } from './tmp-leak-guard-4288';
 import { loadLegacy } from './lock-generation-4559-harness';
+import { writeOut } from './lock-legacy-copies-4559-harness';
 
 // Every temp directory this file makes is removed (counted before and after: pr1af-impl-9).
 guardTmpDirCount(["lock-release-inv-4288-"]);
@@ -163,16 +164,20 @@ describe('1. codex-2 P2-1: a recorded pid read alive that dies before the delete
   });
 
   /** bash: lock_obs_kill0 for the recorded pid runs B (another bash) and answers alive. */
+  // #4559 PR-3b (approved expectation change, the bash side of PR-2's reason (a)): B is the bash copy before #4559's
+  // chain (tests/fixtures/machine-lock-legacy/7c8f5aa9b) — the new version's B cannot take while the holder's
+  // generation lives; it sees only the <lock>, and the meaning is the same.
   const bashRace = (loader = LOADER) => {
     const lock = lockIn();
     const dead = deadPid();
+    const succ = writeOut(path.join(root, 'legacy'), '7c8f5aa9b', ['verify-run.sh.txt', 'machine-lock.sh.txt'])['machine-lock.sh.txt'];
     const r = bash(
       `machine_lock_use_kv_codec
 ${ACQ}T0=$LOCK_TOKEN
 REC_PID=${dead}; ${PLACE}eval "lock_obs_kill0_real() $(declare -f lock_obs_kill0 | sed 1d)"
 lock_obs_kill0() {
   if [ "$1" = pid ] && [ "$2" = ${dead} ]; then
-    bash -c "set -u; . '${loader}'; machine_lock_use_kv_codec; LOCK_WANT_TOKEN=T2; lock_acquire_path '$LK' \\"\\$(machine_lock_queue_of '$LK')\\" 0 && echo successor-acquired >&2" >/dev/null
+    MACHINE_LOCK_VERIFY_RUN= bash -c "set -u; . '${succ}'; machine_lock_use_kv_codec; LOCK_WANT_TOKEN=T2; lock_acquire_path '$LK' \\"\\$(machine_lock_queue_of '$LK')\\" 0 && echo successor-acquired >&2" >/dev/null
     echo alive
     return 0
   fi

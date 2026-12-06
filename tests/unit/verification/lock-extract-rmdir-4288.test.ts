@@ -277,7 +277,10 @@ describe('P2: a failed rmdir of the empty <lock> keeps the moved-aside record an
     }
     expect(r.acquired).toBe(false);
     expect(goneEntries(root, name)).toEqual([`${name}.lock.gone-111-1`]);
-    expect(r.unknown).toBe(`point=reclaim-rmdir path=${lockOf(root, name)} errno=EACCES`);
+    // #4559 PR-3b (approved expectation change): bash takes its generation first (§6.1 (a)), so the same unwritable
+    // root is first met at the generation's mkdir — named the same way (point, path, errno), the record kept.
+    const first = impl === 'bash' ? `point=gen-dir-mkdir path=${path.join(root, `${name}.gen`)}` : `point=reclaim-rmdir path=${lockOf(root, name)}`;
+    expect(r.unknown).toBe(`${first} errno=EACCES`);
   }, 30000);
 
   it('positive control (sync JS): the reason dropped (the code before this fix), the timeout names nothing', async () => {
