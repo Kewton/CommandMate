@@ -627,11 +627,32 @@
       "counts": {
         "line": "承認待ち {open} 件・反映待ち {recorded} 件",
         "notApprovable": "承認できない（mode {mode}）",
-        "unknown": "承認待ち・反映待ちの件数は不明です（mode がルートの間で食い違っています）"
+        "unknown": "承認待ち・反映待ちの件数は不明です（mode がルートの間で食い違っています）",
+        "grants": "行き先なし {noDestination} 件・許可 {grants} 件",
+        "grantsExpired": "行き先なし {noDestination} 件・許可 {grants} 件（期限切れ {expired} 件）",
+        "recent": "直近 24 時間に終わった許可 {ended} 件・取り下げた決定 {withdrawn} 件"
       },
       "pendingOnly": "承認待ちだけ",
       "foldRecorded": "記録済み・反映待ち（{count} 件）",
-      "foldPromoted": "反映済み（{count} 件）"
+      "foldPromoted": "反映済み（{count} 件）",
+      "rules": {
+        "record": "エージェントは人の決定を記録として確定できません。ここで承認すると、決定の本文が行き先（Issue のコメントか docs）に書かれます。",
+        "basis": "運用では、承認していない決定と、人がこの画面で見ていない許可を、作業の根拠にしません（機械で止めてはいません）。",
+        "grants": "期限つきの許可は承認の対象ではなく、期限が来ると閉じます。"
+      },
+      "foldRecent": "直近 24 時間に終わった許可・取り下げた決定（{count} 件）",
+      "recentWithheld": "（秘密らしい文字列を含むため本文を表示しません）",
+      "recentMeta": "{ended} · 作成 {by} · {at}",
+      "recentEndedGrant": "終わった許可",
+      "recentWithdrawn": "取り下げ",
+      "waiting": {
+        "title": "決定（mem が on のブランチ）",
+        "counts": "承認待ち {pending}・反映待ち {recorded}・許可 {grants}",
+        "expired": "（期限切れ {expired}）",
+        "recent": "終わった許可 {ended}・取り下げ {withdrawn}",
+        "ambiguous": "確認できません（ブランチの mode の設定が、同じ git の登録の間で食い違っているか、どの登録に属するかを判定できません）: {count} ブランチ",
+        "unsettled": "確認できません（リポジトリの登録の確認が落ち着きませんでした）: {count} リポジトリ"
+      }
     },
     "modeHelp": {
       "off": "何も評価せず、書かず、差し込みもしません。項目は消えずに残ります。",
