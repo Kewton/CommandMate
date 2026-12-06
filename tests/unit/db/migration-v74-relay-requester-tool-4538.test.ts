@@ -148,6 +148,25 @@ describe('Issue #4538 S2: v74 rolls back to the v73 table', () => {
   });
 });
 
+describe('Issue #4538 S2: down restores v73\'s archived-relay guard exactly', () => {
+  /** The trigger's SQL with every run of whitespace made one space. */
+  const normalized = (sql: string | undefined): string => (sql ?? '').replace(/\s+/g, ' ').trim();
+
+  it('4538 S2 the guard\'s SQL after v74 up → down equals the SQL v73 created (whitespace normalized)', () => {
+    const v73 = v73Db();
+    const expected = normalized(triggerSql(v73));
+    v73.close();
+    expect(expected).toContain('BEFORE UPDATE ON session_relays');
+
+    const db = v73Db();
+    v74_migrations[0].up(db);
+    expect(normalized(triggerSql(db))).not.toBe(expected);
+    v74_migrations[0].down!(db);
+    expect(normalized(triggerSql(db))).toBe(expected);
+    db.close();
+  });
+});
+
 describe('Issue #4538 S3: the column survives the archive and the rename (#4490)', () => {
   it('4538 S3 the guard on an archived relay names requester_tool: an UPDATE of it is ignored', () => {
     const db = new Database(':memory:');

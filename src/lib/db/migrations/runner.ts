@@ -197,38 +197,53 @@ export function rollbackMigrations(
   // Issue #4538: all or nothing. A rollback that one migration refuses (v73
   // with an archived worktree) leaves the database exactly as it found it —
   // not with the migrations above the refusing one already undone. Each step
-  // keeps its own transaction (a savepoint inside this one).
-  db.transaction(() => {
-    for (const migration of migrationsToRollback) {
-      if (!migration.down) {
-        throw new Error(
-          `Cannot rollback migration ${migration.version} (${migration.name}): ` +
-          `no down() function defined`
-        );
+  // keeps its own transaction (a savepoint inside this one), so a step's
+  // "applied" is not yet committed: only the outer COMMIT (which also runs the
+  // deferred foreign-key check) makes the whole rollback stick.
+  try {
+    db.transaction(() => {
+      for (const migration of migrationsToRollback) {
+        if (!migration.down) {
+          throw new Error(
+            `Cannot rollback migration ${migration.version} (${migration.name}): ` +
+            `no down() function defined`
+          );
+        }
+
+        console.log(`Rolling back migration ${migration.version}: ${migration.name}...`);
+
+        // A step that turns `defer_foreign_keys` on must not leave it on for the
+        // next one: inside the outer transaction it would otherwise persist.
+        const deferBefore = db.pragma('defer_foreign_keys', { simple: true }) as number;
+        try {
+          db.transaction(() => {
+            // Execute rollback
+            migration.down!(db);
+
+            // Remove from schema_version table
+            db.prepare('DELETE FROM schema_version WHERE version = ?')
+              .run(migration.version);
+          })();
+
+          console.log(
+            `Migration ${migration.version} rollback applied (committed with the whole rollback)`
+          );
+        } catch (error: unknown) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          console.error(`Rollback ${migration.version} failed:`, errorMessage);
+          throw new Error(
+            `Rollback of migration ${migration.version} failed: ${errorMessage}`
+          );
+        } finally {
+          db.pragma(`defer_foreign_keys = ${deferBefore ? 'ON' : 'OFF'}`);
+        }
       }
-
-      console.log(`Rolling back migration ${migration.version}: ${migration.name}...`);
-
-      try {
-        db.transaction(() => {
-          // Execute rollback
-          migration.down!(db);
-
-          // Remove from schema_version table
-          db.prepare('DELETE FROM schema_version WHERE version = ?')
-            .run(migration.version);
-        })();
-
-        console.log(`Migration ${migration.version} rolled back`);
-      } catch (error: unknown) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        console.error(`Rollback ${migration.version} failed:`, errorMessage);
-        throw new Error(
-          `Rollback of migration ${migration.version} failed: ${errorMessage}`
-        );
-      }
-    }
-  })();
+    })();
+  } catch (error: unknown) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    console.error(`Rollback to v${targetVersion} failed; nothing was rolled back`);
+    throw new Error(`Rollback to v${targetVersion} failed: ${errorMessage}`, { cause: error });
+  }
 
   console.log(`Rollback completed. Current version: ${getCurrentVersion(db)}`);
 }
