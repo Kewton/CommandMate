@@ -18,7 +18,11 @@
  *  - A5  a model launch needs the wrapper (a server port): a standalone launch is refused before any launch line ...
  *  - A5b ... also when a port was reserved but the line fell back to standalone (no launch script / password file).
  *  - A6  the model launch's line carries `--session-file`.
- *  - A7  a session file left by an earlier launch is removed before the line (the wrapper must not read it).
+ *  - A7  the wrapper never reads a session file an earlier launch left (each launch hands its answer in a file of
+ *        its own) ...
+ *  - A7b ... nor the `refused` a killed earlier launch writes after the next launch's line (brief §2.2: the TUI opens
+ *        with the ID the server returned to THIS launch's POST; review r1-b F2). The order is fixed by the fake
+ *        server: the killed launch's POST answers only after the next launch's line was typed.
  *  - A8  POST waits until `GET /api/model` lists the providerID/id (both on ONE entry: another provider's entry with
  *        that id, or the provider's entry with another id, is not it) ...
  *  - A8b ... polled no faster than every 250 ms ...
@@ -53,7 +57,19 @@
  *        indeterminate `opencode-v2-session-model-after-send`.
  *  - B7  the check holds for every send to that pane while it lives (a second send is checked too).
  *  - B8  `killSession` forgets the pane's model launch (a TUI another hand brings up in that pane later is not checked).
- *  - B9  a launch without a model forgets it as well (a relaunch after the TUI exited).
+ *  - B9  a send whose own `requireSession` relaunches a pane that held a model launch (its TUI had exited; the
+ *        relaunch carries no model, so the new TUI is on the default model) types nothing: 0 keys, not-sent
+ *        `opencode-v2-session-model-unconfirmed`. Derived from brief §2.3 「どれかが欠ければ 0 打鍵の未送信 …
+ *        TUI を既定のモデルで黙って開かない」 and §2.4 「打った後に違うモデルと分かれたら成功と言わない」, and §3
+ *        「未送信のとき 0 打鍵／既定のモデルで黙って開かない」: the conversation the request named is not the one
+ *        the relaunched TUI shows, and typing would run the body on the default model and report `sent`
+ *        (review r1-a F-1 / r1-b F1). Whether that send carries `--model` or not makes no difference.
+ *  - B9b a pane that held no model launch relaunches and sends as today (PR1's plain launch).
+ *  - B10 a model launch whose TUI does not show its composer after the ID was handed (it exited) is refused:
+ *        `opencode-v2-model-launch-refused`, 0 keys (brief §2.3 / §3; review r1-b F1 (a)).
+ *  - B11 the launch ends between the launch and the first key in three ways, each 0 keys and never `sent`:
+ *        the server stops while the TUI stays (B2: the GET fails), the TUI exits before its composer (B10),
+ *        a person's Ctrl-C after the composer ends the wrapper and its server (B9).
  *
  *  Validation table (`VALIDATION_*`, agent × value):
  *  - V1  CLI and server accept `providerID/modelID#variant` for opencode-v2.
@@ -116,7 +132,9 @@ const ROWLESS_SERIES: Series = [[0, NONE], [500, BOOT]];
 export type GetAnswer = 'match' | 'mismatch' | 'fail' | 'other-id' | 'match-500';
 export type PostAnswer =
   | 'match' | 'mismatch' | 'fail' | 'net' | 'bad-id' | 'extra-key'
-  | 'model-missing' | 'model-null' | 'other-id' | 'other-provider' | 'id-array';
+  | 'model-missing' | 'model-null' | 'other-id' | 'other-provider' | 'id-array'
+  /** A7b: the first POST answers 500 only after the next launch's line; any later POST matches. */
+  | 'fail-after-relaunch';
 /** How `GET /api/model` shows the requested model once it lists it. */
 export type Listing = 'target' | 'other-provider' | 'other-id' | 'no-variants';
 
@@ -144,7 +162,9 @@ export interface Story {
   /** The screens of a TUI opened by the model launch, from its start. */
   tui: Series;
   staleFile: boolean;
-  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain';
+  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch';
+  /** How the launch ends between the launch and the first key (B11). */
+  drop: 'none' | 'serve' | 'tui' | 'ctrl-c';
 }
 
 const BASE: Story = {
@@ -162,6 +182,7 @@ const BASE: Story = {
   tui: NAME_SERIES,
   staleFile: false,
   sequel: 'none',
+  drop: 'none',
 };
 
 const STORY_DEFS = {
@@ -206,6 +227,11 @@ const STORY_DEFS = {
   'second-send-mismatch': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'second-send' },
   'kill-then-foreign': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'kill-foreign' },
   'exit-then-plain': { ...BASE, gets: ['match', 'match', 'mismatch'], sequel: 'exit-plain' },
+  'plain-exit-relaunch': { ...BASE, model: null, sequel: 'exit-plain' },
+  'drop-serve': { ...BASE, drop: 'serve' },
+  'drop-tui': { ...BASE, drop: 'tui' },
+  'drop-ctrl-c': { ...BASE, drop: 'ctrl-c' },
+  'kill-relaunch': { ...BASE, post: 'fail-after-relaunch', sequel: 'kill-relaunch' },
 } satisfies Record<string, Story>;
 
 export type StoryId = keyof typeof STORY_DEFS;
@@ -223,10 +249,16 @@ const TERMINAL_STORIES: ReadonlySet<StoryId> = new Set<StoryId>([
   'get-mismatch',
   'row-unavailable',
   'after-send-mismatch',
+  'drop-ctrl-c',
 ]);
 
 export function excludedLaunchPair(r: { caller: Caller; story: StoryId }): boolean {
   return r.caller === 'terminal' && !TERMINAL_STORIES.has(r.story);
+}
+
+/** A7b: the kill comes between two starts of the driver, which every caller reaches the same way. */
+export function excludedKillRelaunch(r: { caller: Caller; story: StoryId }): boolean {
+  return r.story === 'kill-relaunch' && r.caller !== 'direct';
 }
 
 export type Outcome = 'ok' | 'sent' | { state: string; reason: string };
@@ -318,11 +350,53 @@ function build(s: Story): Built {
     // A17b: the line could not be built; today's failure.
     if (s.lineFails) return { lines: [], posts: [], tuis: [], handoffs: [], first: { start: START_FAILED_DIRECT, send: null }, sequel: [], keys: [] };
     // A4: today's launch, PR1's wait, sent.
-    return { lines: [false], posts: [], tuis: [null], handoffs: [], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
+    const plain: Built = { lines: [false], posts: [], tuis: [null], handoffs: [], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
+    if (s.sequel === 'exit-plain') {
+      // B9b: no model launch on the pane: the relaunch and its send are today's.
+      plain.lines.push(false);
+      plain.tuis.push(null);
+      plain.keys.push(...BODY('B'));
+      plain.sequel.push({ send: 'B', outcome: 'sent' });
+    }
+    return plain;
+  }
+  if (s.sequel === 'kill-relaunch') {
+    // A7b: launch A is killed while its POST is out; launch B (same model) opens on B's ID and B's send is checked.
+    // A's refusal (after B's line) never reaches B's wrapper.
+    const post = { model: { ...MODEL_OBJECT }, directory: 'WORKTREE', type: 'application/json' };
+    const b = checkedSend(s, 'B', 0, 2);
+    return {
+      lines: [true, true],
+      posts: [post, { ...post, model: { ...MODEL_OBJECT } }],
+      tuis: [SESSION_ID],
+      handoffs: [SESSION_ID],
+      first: { start: LAUNCH_REFUSED, send: null },
+      sequel: [{ send: 'B', outcome: b.outcome }],
+      keys: [...EXIT_KEYS, ...b.keys],
+    };
   }
   const launch = modelLaunch(s);
   if (!launch.ok) {
     return { lines: launch.lines, posts: launch.posts, tuis: launch.tuis, handoffs: launch.handoffs, first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
+  }
+  if (s.drop === 'tui') {
+    // B10 / B11: the TUI exited before its composer: the launch is refused, nothing typed.
+    return { ...launch, first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
+  }
+  if (s.drop === 'serve') {
+    // B2 / B11: the server stopped, the TUI stays: the GET right before the first key fails.
+    return { ...launch, first: { start: 'ok', send: SESSION_UNCONFIRMED }, sequel: [], keys: [] };
+  }
+  if (s.drop === 'ctrl-c') {
+    // B9 / B11: the wrapper ended; the send's relaunch (no model) opens a TUI on the default model: nothing typed.
+    return {
+      ...launch,
+      lines: [...launch.lines, false],
+      tuis: [...launch.tuis, null],
+      first: { start: 'ok', send: SESSION_UNCONFIRMED },
+      sequel: [],
+      keys: [],
+    };
   }
   const a = checkedSend(s, 'A', 0, 1);
   const out: Built = { ...launch, first: { start: 'ok', send: a.outcome }, sequel: [], keys: [...a.keys] };
@@ -335,11 +409,10 @@ function build(s: Story): Built {
     out.keys.push(...EXIT_KEYS, ...BODY('B'));
     out.sequel.push({ send: 'B', outcome: 'sent' });
   } else if (s.sequel === 'exit-plain') {
-    // B9: the TUI exited; the plain send relaunches without a model and is not checked.
-    out.keys.push(...BODY('B'));
+    // B9: the TUI exited; the send's relaunch (no model) opens a TUI on the default model: nothing typed.
     out.lines.push(false);
     out.tuis.push(null);
-    out.sequel.push({ send: 'B', outcome: 'sent' });
+    out.sequel.push({ send: 'B', outcome: SESSION_UNCONFIRMED });
   }
   return out;
 }

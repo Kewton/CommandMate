@@ -7,7 +7,7 @@
  * the model again after the body.
  *
  * Two tables (`defineTableTest`; oracle `./opencode-v2-model-4775.oracle`, which imports nothing from
- * `src/` and states every expectation from the spec's items A1〜A18, B1〜B9, V1〜V4):
+ * `src/` and states every expectation from the spec's items A1〜A18, B1〜B11, V1〜V6):
  *
  *  - launch: caller × story. The callers are the driver called directly (`OpenCodeV2Tool.startSession`
  *    with the model, then `sendMessage` — the shape the relay and the timers reach through
@@ -49,6 +49,7 @@ import {
   STORY_IDS,
   VALUES,
   VALUE_IDS,
+  excludedKillRelaunch,
   excludedLaunchPair,
   expectedLaunch,
   expectedValidation,
@@ -90,6 +91,10 @@ const h = vi.hoisted(() => {
     /** How many password reads succeed (null: all), and how many were made. */
     passwordReads: null as number | null,
     reads: 0,
+    /** The instance's server no longer answers (B11), until the next launch line starts one. */
+    serverDown: false,
+    /** Run once when the launch attaches the event stream: after its composer, before the first key (B11). */
+    onAttach: null as null | (() => void),
   };
 });
 
@@ -107,7 +112,12 @@ vi.mock('@/lib/logger', () => {
 vi.mock('@/lib/hooks/sources/opencode-v2/runtime', () => ({
   opencodeV2Target: (worktreeId: string, instanceId?: string) => ({ worktreeId, cliToolId: 'opencode-v2', instanceId }),
   reserveOpencodeV2Server: vi.fn(async () => h.port),
-  attachOpencodeV2EventStream: vi.fn(async () => true),
+  attachOpencodeV2EventStream: vi.fn(async () => {
+    const hook = h.onAttach;
+    h.onAttach = null;
+    hook?.();
+    return true;
+  }),
   resumeOpencodeV2EventStream: vi.fn(async () => true),
   releaseOpencodeV2Server: vi.fn(async () => undefined),
 }));
@@ -172,7 +182,7 @@ vi.mock('@/lib/relay/relay-readiness', () => ({ findRelayHoldReason: vi.fn(async
 import { world, resetWorld, addPane, type Out } from '../../guards/send-fence-process';
 import { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
 import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
-import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
+import { forgetSessionLaunch, resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
 import { classifySendFailure, clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { upsertWorktree } from '@/lib/db';
@@ -231,6 +241,8 @@ interface PaneSim {
   series: Series;
   /** The wrapper waiting for its session file. */
   awaiting: { file: string; since: number } | null;
+  /** When the TUI exits by itself (B10), ending the wrapper and its server; null: it does not. */
+  exitAt: number | null;
 }
 
 interface RowState {
@@ -250,7 +262,22 @@ const panes = new Map<string, PaneSim>();
 let row: RowState | null = null;
 let rowStart = 0;
 
+/** The wrapper ends with its TUI: the pane is back at its shell and the server stops (launch.sh's EXIT trap). */
+function endWrapper(sim: PaneSim): void {
+  sim.exitAt = null;
+  sim.tuiAt = null;
+  sim.awaiting = null;
+  h.serverDown = true;
+  const pane = world.panes.get(sim.session);
+  if (pane) pane.tool = 'shell';
+}
+
+function applyExit(sim: PaneSim): void {
+  if (sim.exitAt !== null && Date.now() >= sim.exitAt) endWrapper(sim);
+}
+
 function screenOf(sim: PaneSim): Screen | 'shell' | 'wrapper' {
+  applyExit(sim);
   if (sim.awaiting !== null) return 'wrapper';
   if (sim.tuiAt === null) return 'shell';
   const t = Date.now() - sim.tuiAt;
@@ -288,6 +315,8 @@ function pollWrapper(sim: PaneSim): void {
       row.tuis.push(content);
       sim.tuiAt = Date.now();
       sim.series = STORIES[row.story].tui;
+      // B10: the TUI exits before its first row.
+      if (STORIES[row.story].drop === 'tui') sim.exitAt = Date.now() + 200;
       const pane = world.panes.get(sim.session);
       if (pane) pane.tool = 'opencode';
     }
@@ -314,7 +343,10 @@ function installWorld(): void {
   world.display = (s, format) =>
     format.replace(/#\{(\w+)\}/g, (_m, key: string) => {
       const sim = s === null ? undefined : panes.get(s);
-      if (sim) pollWrapper(sim);
+      if (sim) {
+        pollWrapper(sim);
+        applyExit(sim);
+      }
       if (key === 'session_path' || key === 'pane_current_path') return h.wt;
       if (key === 'pane_current_command') return sim && sim.tuiAt !== null ? 'node' : sim?.awaiting ? 'bash' : 'zsh';
       if (key === 'pane_pid') return '4242';
@@ -333,6 +365,8 @@ function installWorld(): void {
     }
     if (!o.line.startsWith('send-keys')) return;
     if (o.line.includes('OCV2-LAUNCH-4775')) {
+      // The line's wrapper starts a server of its own.
+      h.serverDown = false;
       const file = /--session-file\s+'?([^'\s]+)'?/.exec(o.line)?.[1] ?? null;
       row.lines.push(file !== null);
       row.lineAt = Date.now();
@@ -362,7 +396,7 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase();
   if (row !== null && pathname === '/api/model') row.listCalls.push(Date.now());
   await delay(20);
-  if (row === null) throw new TypeError('fetch failed');
+  if (row === null || h.serverDown) throw new TypeError('fetch failed');
   const story = STORIES[row.story];
   // The server answers from 300 ms after the launch line.
   if (row.lineAt === null || Date.now() - row.lineAt < 300) throw new TypeError('fetch failed');
@@ -386,6 +420,15 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     const headers = new Headers(init?.headers);
     row.posts.push({ model: body.model, directory: directory === h.wt ? 'WORKTREE' : directory, type: headers.get('content-type') });
     const created = fx().create.response as { id: string; model: Record<string, unknown> };
+    if (story.post === 'fail-after-relaunch') {
+      if (row.posts.length > 1) return json(200, created);
+      // A7b: the killed launch's POST answers after the next launch's line, and before that launch's
+      // wrapper could have been handed anything (it lists the model from 900 ms after its line).
+      const current = row;
+      for (let i = 0; current.lines.length < 2 && i < 1200; i++) await delay(50);
+      await delay(100);
+      return json(500, { error: 'internal' });
+    }
     switch (story.post) {
       case 'match':
         return json(200, created);
@@ -523,7 +566,7 @@ async function terminalSend(ctx: RowCtx): Promise<void> {
 
 async function script(ctx: RowCtx, id: StoryId): Promise<void> {
   const story = STORIES[id];
-  const sim: PaneSim = { session: ctx.session, tuiAt: null, series: [], awaiting: null };
+  const sim: PaneSim = { session: ctx.session, tuiAt: null, series: [], awaiting: null, exitAt: null };
   panes.set(ctx.session, sim);
   h.port = story.port ? 4321 : null;
   h.degraded = story.degraded;
@@ -539,6 +582,32 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     const file = `${h.state}/${INSTANCE}.password.session`;
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, `${STALE_SESSION_ID}\n`);
+  }
+  if (story.drop === 'serve') {
+    // B11: the server stops after the launch; the TUI stays (the wrapper waits on the TUI only).
+    h.onAttach = () => {
+      h.serverDown = true;
+    };
+  } else if (story.drop === 'ctrl-c') {
+    // B11: a person's Ctrl-C after the composer showed ends the wrapper, its TUI and its server.
+    h.onAttach = () => endWrapper(sim);
+  }
+  if (story.sequel === 'kill-relaunch') {
+    // A7b: launch A, killed while its POST is out (the stop path forgets its flight), then launch B.
+    const first = ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
+      () => null,
+      (e: unknown) => e
+    );
+    for (let i = 0; row !== null && row.posts.length === 0 && i < 600; i++) await delay(100);
+    await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
+    forgetSessionLaunch(ctx.session);
+    const second = await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
+      () => null,
+      (e: unknown) => e
+    );
+    ctx.start = outcomeOf(await first, 'ok');
+    if (second === null) await directSend(ctx, 'B');
+    return;
   }
   // The first send (or start), as the caller makes it.
   let launched: boolean;
@@ -626,6 +695,8 @@ beforeEach(() => {
   h.lineFails = false;
   h.passwordReads = null;
   h.reads = 0;
+  h.serverDown = false;
+  h.onAttach = null;
   rmSync(h.state, { recursive: true, force: true });
   mkdirSync(h.state, { recursive: true });
   installWorld();
@@ -655,6 +726,10 @@ defineTableTest<LaunchObservation>({
     {
       when: (r) => excludedLaunchPair(r as { caller: Caller; story: StoryId }),
       reason: 'the terminal route does not start sessions; its start is the direct one (excludedLaunchPair)',
+    },
+    {
+      when: (r) => excludedKillRelaunch(r as { caller: Caller; story: StoryId }),
+      reason: 'the kill comes between two driver starts, which every caller reaches the same way (excludedKillRelaunch)',
     },
   ],
   oracle: expectedLaunch,
