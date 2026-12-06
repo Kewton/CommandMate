@@ -56,6 +56,8 @@
  *  - B6  after the body was typed the session's model is read again; not the same (or unreadable) → not `sent`:
  *        indeterminate `opencode-v2-session-model-after-send`.
  *  - B7  the check holds for every send to that pane while it lives (a second send is checked too).
+ *  - B7b a send that comes while the model launch is still in flight waits for it and is checked like the launch's
+ *        own send (brief §2.3: right before the first key, whichever send it is).
  *  - B8  `killSession` forgets the pane's model launch (a TUI another hand brings up in that pane later is not checked).
  *  - B9  a send whose own `requireSession` relaunches a pane that held a model launch (its TUI had exited; the
  *        relaunch carries no model, so the new TUI is on the default model) types nothing: 0 keys, not-sent
@@ -64,7 +66,9 @@
  *        「未送信のとき 0 打鍵／既定のモデルで黙って開かない」: the conversation the request named is not the one
  *        the relaunched TUI shows, and typing would run the body on the default model and report `sent`
  *        (review r1-a F-1 / r1-b F1). Whether that send carries `--model` or not makes no difference.
- *  - B9b a pane that held no model launch relaunches and sends as today (PR1's plain launch).
+ *  - B9b a pane that held no model launch relaunches and sends as today (PR1's plain launch) ...
+ *  - B9c ... and a launch without a model whose TUI exits before its composer goes on as today (brief §2.1: 「`--model`
+ *        が無い起動は今のまま」): the start returns, and the send relaunches and sends.
  *  - B10 a model launch whose TUI does not show its composer after the ID was handed (it exited) is refused:
  *        `opencode-v2-model-launch-refused`, 0 keys (brief §2.3 / §3; review r1-b F1 (a)).
  *  - B11 the launch ends between the launch and the first key in three ways, each 0 keys and never `sent`:
@@ -162,7 +166,7 @@ export interface Story {
   /** The screens of a TUI opened by the model launch, from its start. */
   tui: Series;
   staleFile: boolean;
-  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch';
+  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch';
   /** How the launch ends between the launch and the first key (B11). */
   drop: 'none' | 'serve' | 'tui' | 'ctrl-c';
 }
@@ -232,6 +236,8 @@ const STORY_DEFS = {
   'drop-tui': { ...BASE, drop: 'tui' },
   'drop-ctrl-c': { ...BASE, drop: 'ctrl-c' },
   'kill-relaunch': { ...BASE, post: 'fail-after-relaunch', sequel: 'kill-relaunch' },
+  'plain-tui-exits': { ...BASE, model: null, drop: 'tui' },
+  'join-model-launch': { ...BASE, sequel: 'join-launch' },
 } satisfies Record<string, Story>;
 
 export type StoryId = keyof typeof STORY_DEFS;
@@ -256,9 +262,9 @@ export function excludedLaunchPair(r: { caller: Caller; story: StoryId }): boole
   return r.caller === 'terminal' && !TERMINAL_STORIES.has(r.story);
 }
 
-/** A7b: the kill comes between two starts of the driver, which every caller reaches the same way. */
+/** A7b / B7b: the kill, or the second send, comes while a driver start is in flight; every caller reaches it the same way. */
 export function excludedKillRelaunch(r: { caller: Caller; story: StoryId }): boolean {
-  return r.story === 'kill-relaunch' && r.caller !== 'direct';
+  return (r.story === 'kill-relaunch' || r.story === 'join-model-launch') && r.caller !== 'direct';
 }
 
 export type Outcome = 'ok' | 'sent' | { state: string; reason: string };
@@ -351,6 +357,11 @@ function build(s: Story): Built {
     if (s.lineFails) return { lines: [], posts: [], tuis: [], handoffs: [], first: { start: START_FAILED_DIRECT, send: null }, sequel: [], keys: [] };
     // A4: today's launch, PR1's wait, sent.
     const plain: Built = { lines: [false], posts: [], tuis: [null], handoffs: [], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
+    if (s.drop === 'tui') {
+      // B9c: today's launch goes on; the send relaunches the pane and sends.
+      plain.lines.push(false);
+      plain.tuis.push(null);
+    }
     if (s.sequel === 'exit-plain') {
       // B9b: no model launch on the pane: the relaunch and its send are today's.
       plain.lines.push(false);
@@ -376,6 +387,11 @@ function build(s: Story): Built {
     };
   }
   const launch = modelLaunch(s);
+  if (launch.ok && s.sequel === 'join-launch') {
+    // B7b: send B joined the launch in flight; there is no send A.
+    const b = checkedSend(s, 'B', 0, 1);
+    return { ...launch, first: { start: 'ok', send: null }, sequel: [{ send: 'B', outcome: b.outcome }], keys: b.keys };
+  }
   if (!launch.ok) {
     return { lines: launch.lines, posts: launch.posts, tuis: launch.tuis, handoffs: launch.handoffs, first: { start: LAUNCH_REFUSED, send: null }, sequel: [], keys: [] };
   }

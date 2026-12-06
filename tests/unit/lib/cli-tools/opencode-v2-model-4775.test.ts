@@ -377,6 +377,8 @@ function installWorld(): void {
         row.tuis.push(null);
         sim.tuiAt = Date.now();
         sim.series = PLAIN_SERIES;
+        // B9c: the first plain TUI exits before its composer.
+        if (STORIES[row.story].drop === 'tui' && row.lines.filter((l) => !l).length === 1) sim.exitAt = Date.now() + 200;
       }
       return;
     }
@@ -607,6 +609,18 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     );
     ctx.start = outcomeOf(await first, 'ok');
     if (second === null) await directSend(ctx, 'B');
+    return;
+  }
+  if (story.sequel === 'join-launch') {
+    // B7b: send B comes after the launch line, while the launch is still in flight.
+    const first = ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
+      () => null,
+      (e: unknown) => e
+    );
+    for (let i = 0; row !== null && row.lines.length === 0 && i < 600; i++) await delay(100);
+    const joined = directSend(ctx, 'B');
+    ctx.start = outcomeOf(await first, 'ok');
+    await joined;
     return;
   }
   // The first send (or start), as the caller makes it.
