@@ -52,6 +52,8 @@ export interface Row {
   id: string;
   /** The harness option under test: true (`rootEnv: true`), false (not passed: the default). */
   rootEnv: boolean;
+  /** With rootEnv false: pass `rootEnv: false` explicitly (the same answer as not passing it). */
+  passFalse?: true;
   impl: OracleImpl;
   before: Before;
   exit: Exit;
@@ -130,13 +132,19 @@ const bashRows = (before: Before): Row[] => {
 
 const DEFAULT_BEFORES: Before[] = ['setup', 'other'];
 
+/** `rootEnv: false` passed explicitly (review A-P3-1): the default's rows, the same answer. */
+const explicitFalseRows = (impl: 'ts' | 'sync'): Row[] =>
+  defaultRows(impl, 'setup').map((r) => ({ ...r, id: r.id.replace(/^default\//, 'explicit-false/'), passFalse: true }));
+
 export const ROWS: Row[] = [
   ...BEFORES.flatMap((b) => jsRows('ts', b)),
   ...BEFORES.flatMap((b) => jsRows('sync', b)),
   ...BEFORES.flatMap(bashRows),
   ...DEFAULT_BEFORES.flatMap((b) => defaultRows('ts', b)),
   ...DEFAULT_BEFORES.flatMap((b) => defaultRows('sync', b)),
+  ...explicitFalseRows('ts'),
+  ...explicitFalseRows('sync'),
 ];
 
-/** Counted by hand: rootEnv ts 3 × 7 + sync 3 × 7 + bash 3 × 3, default ts 2 × 2 + sync 2 × 2. */
-export const ROW_COUNT = 59;
+/** Counted by hand: rootEnv ts 3 × 7 + sync 3 × 7 + bash 3 × 3, default ts 2 × 2 + sync 2 × 2, explicit false 2 × 2. */
+export const ROW_COUNT = 63;

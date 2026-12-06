@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
+import * as legacy from './lock-legacy-copies-4559-harness';
 import {
   LEGACY_ROOT,
   copyFiles,
@@ -96,8 +98,11 @@ const TABLE: { version: string; sha: string; what: string; files: Record<string,
 const COMPANIONS: Record<string, { version: string; file: string }[]> = {
   '5507b811e/lib.sh.txt': [{ version: 'ffcb54d05', file: 'run-lock.sh.txt' }],
 };
-/** The one line a load may print on stderr: the source of port-pids.sh, which no copy has (lib.sh only). */
-const ALLOWED_STDERR = /^(bash: line \d+: |.*: line \d+: )?.*scripts\/lib\/port-pids\.sh: No such file or directory$/;
+/** The one line a load of lib.sh (only) may print on stderr: the source of port-pids.sh, which no copy has. */
+const ALLOWED_STDERR: Record<string, RegExp> = {
+  'lib.sh.txt': /^(bash: line \d+: |.*: line \d+: )?.*scripts\/lib\/port-pids\.sh: No such file or directory$/,
+};
+const NOTHING = /$^/;
 
 const FILE_COUNT = TABLE.reduce((n, v) => n + Object.keys(v.files).length, 0);
 
@@ -122,6 +127,8 @@ afterAll(() => {
 describe('#4559 PR-3a: the legacy copies of the machine lock (table 2)', () => {
   it('S20: the version directories are the table\'s, no more and no fewer', () => {
     expect(versionDirs()).toEqual(TABLE.map((v) => v.version).sort());
+    // Nothing else beside the version directories (review B-P3-6: a stray file is not a version, and is not read).
+    expect(fs.readdirSync(LEGACY_ROOT).sort()).toEqual(TABLE.map((v) => v.version).sort());
     expect(TABLE.length).toBe(9);
     expect(FILE_COUNT).toBe(13);
   });
@@ -153,10 +160,41 @@ describe('#4559 PR-3a: the legacy copies of the machine lock (table 2)', () => {
       base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-legacy-4559-'));
       const r = await loadAndTake(base, version, file, COMPANIONS[`${version}/${file}`]);
       expect({ loaded: r.loaded, acquired: r.acquired, held: r.held, released: r.released, gone: r.gone }, r.stderr).toEqual({ loaded: true, acquired: true, held: true, released: true, gone: true });
-      const stray = r.stderr.split('\n').filter((l) => l.trim() !== '' && !ALLOWED_STDERR.test(l));
+      const allowed = ALLOWED_STDERR[file] ?? NOTHING;
+      const stray = r.stderr.split('\n').filter((l) => l.trim() !== '' && !allowed.test(l));
       expect(stray, r.stderr).toEqual([]);
       loads += 1;
       loaded.push(`${version}/${file}`);
     });
+  });
+
+  it('S26 positive control: the marks find the generation chain where it is (HEAD\'s sync JS and TS, and bash spellings)', () => {
+    const repo = path.resolve(__dirname, '../../..');
+    for (const f of ['scripts/orchestrate/machine-lock-sync.mjs', 'src/lib/verification/machine-lock.ts']) {
+      expect(legacy.generationMarksInText(fs.readFileSync(path.join(repo, f), 'utf8')), f).not.toEqual([]);
+    }
+    // How a bash chain would spell it (review B-P2-2): each alone is found.
+    for (const text of ['mkdir "$LOCK_ROOT/$name.gen"', 'gen_dir=${lock%.lock}.gen}', 'machine_lock_gen_next "$lock"']) {
+      expect(legacy.generationMarksInText(text), text).not.toEqual([]);
+    }
+  });
+
+  it('S25 budget: every load runs with the family budget (REAL_SHELL_TEST_TIMEOUT_MS), not the 5 s default', (ctx) => {
+    const tests: { name: string; timeout?: number }[] = [];
+    const walk = (t: { type: string; name: string; tasks?: unknown[]; timeout?: number }): void => {
+      if (t.type === 'test') tests.push(t);
+      for (const c of (t.tasks ?? []) as (typeof t)[]) walk(c);
+    };
+    walk(ctx.task.suite as unknown as { type: string; name: string; tasks?: unknown[] });
+    const loadsOf = tests.filter((t) => t.name.startsWith('S25: ') && t.name.includes(' is loaded'));
+    expect(loadsOf.length).toBe(FILE_COUNT);
+    expect([...new Set(loadsOf.map((t) => t.timeout))]).toEqual([REAL_SHELL_TEST_TIMEOUT_MS]);
+  });
+
+  it('writeOut never writes outside its directory (review B-P3-5): a source that leaves it throws', () => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-legacy-4559-'));
+    expect(() => legacy.targetWithin(base, '../escape.sh')).toThrow(/outside/);
+    expect(() => legacy.targetWithin(base, '/etc/escape.sh')).toThrow(/outside/);
+    expect(legacy.targetWithin(base, 'scripts/uat/run-lock.sh')).toBe(path.join(base, 'scripts/uat/run-lock.sh'));
   });
 });

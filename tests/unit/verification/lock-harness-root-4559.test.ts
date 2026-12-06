@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { ROWS, ROW_COUNT, type Row } from './lock-harness-root-4559.oracle';
 
 const ENV_KEY = 'CM_VERIFY_LOCK_ROOT';
@@ -49,12 +50,14 @@ vi.mock('../../../scripts/orchestrate/machine-lock-sync.mjs', async (importOrigi
   };
 });
 
-import { HOST, deadPid, lockOf, removeRoot, take, writeOwner, type TakeOptions, type TakeResult } from './lock-4288-harness';
+import { HOST, deadPid, isRoot, lockOf, removeRoot, take, takeDefaults, writeOwner, type TakeOptions, type TakeResult } from './lock-4288-harness';
 
 let base = '';
 const roots: string[] = [];
 const saved = { root: process.env[ENV_KEY], hasRoot: ENV_KEY in process.env, home: process.env.HOME, hasHome: 'HOME' in process.env };
 let ran = 0;
+/** Rows registered as skipped (root: a read-only directory is writable to it), counted when they are registered. */
+let skippedRows = 0;
 
 const restoreEnv = (): void => {
   if (saved.hasRoot) process.env[ENV_KEY] = saved.root;
@@ -73,8 +76,9 @@ afterEach(() => {
 });
 
 afterAll(() => {
-  // Counted at run time: every row of the oracle ran its comparisons (never green on 0 rows).
-  expect(ran).toBe(ROWS.length);
+  // Counted at run time: every row of the oracle ran its comparisons or was registered as skipped (never green on 0 rows).
+  expect(ran + skippedRows).toBe(ROWS.length);
+  expect(ran).toBeGreaterThan(0);
   expect(ROWS.length).toBe(ROW_COUNT);
 });
 
@@ -108,7 +112,7 @@ function setBefore(row: Row): string {
 const fill = (text: string, v: Record<string, string>): string => text.replace(/<(root|inner|name|before|outer)>/g, (_, k: string) => v[k]);
 
 describe('#4559 PR-3a: take with rootEnv gives the JS / TS implementations the env root of its root; the default is as it was (table 1)', () => {
-  it.each(ROWS.map((r) => [r.id, r] as const))('%s', async (_id, row) => {
+  const runRow = async (row: Row): Promise<void> => {
     base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-harness-root-4559-'));
     const root = fs.mkdtempSync(path.join(base, 'root-'));
     const inner = fs.mkdtempSync(path.join(base, 'inner-'));
@@ -123,7 +127,7 @@ describe('#4559 PR-3a: take with rootEnv gives the JS / TS implementations the e
     const seenBetween: string[] = [];
     const nested: { inInner: string[]; afterInner: string[]; innerResult: TakeResult | null } = { inInner: [], afterInner: [], innerResult: null };
     // `rootEnv` through a wider type: the commit of the table comes before the option (then: red, not a type error).
-    const o: TakeOptions & { rootEnv?: boolean } = row.rootEnv ? { rootEnv: true } : {};
+    const o: TakeOptions & { rootEnv?: boolean } = row.rootEnv ? { rootEnv: true } : row.passFalse ? { rootEnv: false } : {};
     if (row.exit === 'refused') {
       // A live holder (this process) by hand: every implementation answers held by it.
       writeOwner(lockOf(root, name), { pid: process.pid, pgid: process.pid, host: HOST, token: 'HELD-4559', acquiredAt: Date.now() });
@@ -215,5 +219,76 @@ describe('#4559 PR-3a: take with rootEnv gives the JS / TS implementations the e
       expect(added.filter((n) => n.endsWith('.gen')).length, `added under ${outerByPath}: ${added.join(' ')}`).toBe(1);
       expect(added.every((n) => /^[0-9a-f]{32}\.gen(\.tmp)?$/.test(n)), added.join(' ')).toBe(true);
     }
+  };
+  // The ends that start bash (through the harness) or wait on a lock: the family's budget (tests/setup.ts reads
+  // the markers in this file's text, and the spawn is in the harness — review B-P2-1).
+  const rows = ROWS.filter((r) => r.exit !== 'eacces');
+  // lock-extract-rmdir-4288's REAL failure row is skipped for root the same way (a 0555 directory is writable to root).
+  const eaccesRows = ROWS.filter((r) => r.exit === 'eacces');
+  if (isRoot) skippedRows += eaccesRows.length;
+  it.each(rows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row));
+  it.skipIf(isRoot).each(eaccesRows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row));
+
+  it('every row that runs a take has the family budget (REAL_SHELL_TEST_TIMEOUT_MS), not the 5 s default', (ctx) => {
+    const siblings = (ctx.task.suite?.tasks ?? []).filter((t) => t.type === 'test' && t.id !== ctx.task.id);
+    expect(siblings.length).toBe(ROWS.length);
+    expect([...new Set(siblings.map((t) => (t as { timeout?: number }).timeout))]).toEqual([REAL_SHELL_TEST_TIMEOUT_MS]);
+  });
+});
+
+/**
+ * Review A-P2-1: a rootEnv take keeps the env set across its await (ts), so a take that starts meanwhile would read
+ * the other root and the restores would not be LIFO. The harness throws instead of mixing them; a take nested in
+ * between (after the await, synchronous) is not an overlap. Takes without rootEnv overlap as before.
+ */
+describe('#4559 PR-3a: rootEnv takes do not overlap (the harness refuses)', () => {
+  const OVERLAP = /overlap/;
+  const twoRoots = (): [string, string] => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-harness-root-4559-'));
+    const a = fs.mkdtempSync(path.join(base, 'a-'));
+    const b = fs.mkdtempSync(path.join(base, 'b-'));
+    roots.push(a, b);
+    return [a, b];
+  };
+
+  it.each([['ts'], ['sync'], ['bash']] as const)('a %s take while a ts rootEnv take awaits its acquisition throws; the first ends and puts the env back', async (second) => {
+    const [a, b] = twoRoots();
+    const before = envNow();
+    const first = take('ts', a, 'o1', { rootEnv: true } as TakeOptions);
+    await expect(take(second, b, 'o2')).rejects.toThrow(OVERLAP);
+    const r = await first;
+    expect({ acquired: r.acquired, release: r.release }).toEqual({ acquired: true, release: 'released' });
+    expect(envNow()).toBe(before);
+    // Once the first has ended, a take is a take again.
+    expect((await take(second, b, 'o2')).acquired).toBe(true);
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
+
+  it('a rootEnv take while a ts take (default) awaits its acquisition throws', async () => {
+    const [a, b] = twoRoots();
+    const before = envNow();
+    const first = take('ts', a, 'o1');
+    await expect(take('sync', b, 'o2', { rootEnv: true } as TakeOptions)).rejects.toThrow(OVERLAP);
+    expect((await first).acquired).toBe(true);
+    expect(envNow()).toBe(before);
+  });
+
+  it('takeDefaults.rootEnv is the same option: the guard holds for it too', async () => {
+    const [a, b] = twoRoots();
+    const before = envNow();
+    (takeDefaults as Record<string, unknown>).rootEnv = true;
+    try {
+      const first = take('ts', a, 'o1');
+      await expect(take('ts', b, 'o2')).rejects.toThrow(OVERLAP);
+      expect((await first).acquired).toBe(true);
+    } finally {
+      delete (takeDefaults as Record<string, unknown>).rootEnv;
+    }
+    expect(envNow()).toBe(before);
+  });
+
+  it('two default takes overlap as before (negative control: no throw)', async () => {
+    const [a, b] = twoRoots();
+    const [r1, r2] = await Promise.all([take('ts', a, 'o1'), take('ts', b, 'o2')]);
+    expect([r1.acquired, r2.acquired]).toEqual([true, true]);
   });
 });
