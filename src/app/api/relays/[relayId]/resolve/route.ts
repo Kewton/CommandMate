@@ -27,6 +27,7 @@ import { getDbInstance } from '@/lib/db/db-instance';
 import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { resolveRelayHold } from '@/lib/relay/relay-service';
 import { requestRelayPump } from '@/lib/relay/relay-delivery';
+import { toRelayResponse } from '@/lib/relay/relay-response';
 import { RELAY_HOLD_ACTIONS, type RelayHoldAction } from '@/lib/relay/types';
 import type { RelayHoldRefusal } from '@/lib/db/relay-db';
 import { readJsonObjectBody } from '@/lib/api/read-json-body';
@@ -100,7 +101,7 @@ export async function POST(
         return NextResponse.json({ error: 'Relay not found' }, { status: 404 });
       }
       return NextResponse.json(
-        { error: result.message, code: REFUSAL_CODES[result.refusal], relay: result.relay },
+        { error: result.message, code: REFUSAL_CODES[result.refusal], relay: result.relay ? toRelayResponse(result.relay) : result.relay },
         { status: 409 }
       );
     }
@@ -110,7 +111,7 @@ export async function POST(
 
     return NextResponse.json(
       {
-        relay: result.relay,
+        relay: toRelayResponse(result.relay),
         action,
         requeued: result.requeued,
         promoted: result.promoted,

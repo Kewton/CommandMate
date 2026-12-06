@@ -231,6 +231,7 @@ export interface SessionRelay {
    * roster (an ad-hoc id, a failed read) and for every row opened before v74.
    * Written once, never updated. A delivery whose requester no longer resolves
    * from the roster and resolves to another tool is held (`roster-row-gone`).
+   * Not in the HTTP answers (`toRelayResponse` in `relay-response.ts`).
    */
   requesterTool: CLIToolType | null;
   /**
