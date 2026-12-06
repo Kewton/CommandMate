@@ -13,7 +13,10 @@
  *   3. the module-reference fragment is copied into the run directory, because
  *      dev-reports/ is never committed and goes with the worktree;
  *   4. `git push origin <head>:refs/heads/<branch>` (never forced): the SHA checked above, whatever
- *      the branch has become by then; the upstream is then set as `-u` would have;
+ *      the branch has become by then; the upstream is then set as `-u` would have. Before it, origin's
+ *      URLs are --repo's (H1), and the push and the create go through table-permit.mjs's gate
+ *      (#4664 PR-2b β: the table seal, HEAD at the first push, the open PRs of the branch, the run
+ *      log), which writes with its permit's values only and checks the PR after the write;
  *   5. the PR is opened only when the branch has no open PR — a rerun after a
  *      crash finds the one it opened and records it instead. A merged PR on the
  *      branch means the Issue's work is in: nothing is pushed. An open PR of
@@ -47,6 +50,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, readRecords } from './run-log.mjs';
+import { originUrlProblem, tableGate } from './table-permit.mjs';
 import {
   DEFAULT_BASE_BRANCH,
   DEFAULT_REPO,
@@ -55,7 +59,6 @@ import {
   dirtyPaths,
   fragmentProblems,
   ghJson,
-  ghWrite,
   git,
   markerFiles,
   missingRecords,
@@ -65,7 +68,6 @@ import {
   itemOption,
   refersToIssue,
   siblingPrNumbers,
-  pushHead,
   setUpstream,
   withGhRetry,
   workHeadOf,
@@ -159,8 +161,10 @@ export function main(argv, deps = {}) {
   const { sleep = defaultSleep, now = () => new Date() } = deps;
   const log = deps.log ?? ((line) => console.log(line));
   const error = deps.error ?? ((line) => console.error(line));
-  // GitHub's 5xx and dropped connections are asked again for reads, and said so (#3633 D).
-  const run = withGhRetry(deps.run ?? defaultRun, { sleep, notice: error });
+  // GitHub's 5xx and dropped connections are asked again for reads, and said so (#3633 D). The table
+  // gate takes the raw run (#4664 PR-2b β, §3): its own try starts again instead.
+  const rawRun = deps.run ?? defaultRun;
+  const run = withGhRetry(rawRun, { sleep, notice: error });
 
   const parsed = parseArgs(argv);
   if (parsed.error) {
@@ -189,6 +193,12 @@ export function main(argv, deps = {}) {
     if (['HEAD', 'develop', 'main', o.base].includes(branch)) {
       error(`publish #${issue}: ${o.worktree} is on ${branch}, not an Issue branch — pass --branch`);
       return 2;
+    }
+    // H1 (#4664 PR-2b β): origin is --repo's, before the first write and the gate.
+    const origin = originUrlProblem(rawRun, o.worktree, o.repo);
+    if (origin) {
+      error(origin);
+      return 1;
     }
     const { records } = readRecords(o.runDir, o.issues);
     // A merge verified on its own (a develop conflict the worker resolved) is the work HEAD (#4076).
@@ -249,9 +259,26 @@ export function main(argv, deps = {}) {
       fs.copyFileSync(fragment, moduleReferenceBackup(o.runDir, issue, item));
     }
 
-    const push = pushHead(run, o.worktree, { branch, head, sleep, notice: error });
-    if (push.status !== 0) {
-      error(`publish #${issue}: git push failed: ${(push.stderr || push.stdout).trim()}`);
+    // The gate (#4664 PR-2b β): the push and the create are written with its permit's values only.
+    const gate = tableGate({
+      run: rawRun,
+      sleep,
+      notice: error,
+      worktree: o.worktree,
+      runDir: o.runDir,
+      issues: o.issues,
+      repo: o.repo,
+      kind: 'publish',
+      pin: { issue, item, head, baseRef, branch },
+      target: { base: o.base, callerOpen: open ? open.number : null, title, label: o.label ?? null, bodyFile: o.bodyFile ?? null },
+    });
+    const push = gate.perform('push');
+    if ('problem' in push) {
+      error(push.problem);
+      return 1;
+    }
+    if ('failed' in push) {
+      error(`publish #${issue}: git push failed: ${push.failed.stderr}`);
       return 1;
     }
     setUpstream(run, o.worktree, branch, error);
@@ -263,36 +290,20 @@ export function main(argv, deps = {}) {
       return 0;
     }
 
-    let bodyFile = o.bodyFile;
-    let tmpDir = null;
-    if (!bodyFile) {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-publish-pr-'));
-      bodyFile = path.join(tmpDir, 'body.md');
-      fs.writeFileSync(bodyFile, defaultBody(git(run, o.worktree, ['log', '-1', '--format=%b', head]), issue));
+    // Sent once, the body on stdin: a 5xx may still have opened it, so it is read back instead of sent again (#3633 D).
+    const create = gate.perform('create');
+    if ('problem' in create) {
+      error(`publish #${issue}: pushed ${short}; not opened:`);
+      error(create.problem);
+      return 1;
     }
-    try {
-      // Sent once: a 5xx may still have opened it, so it is read back instead of sent again (#3633 D).
-      const create = ghWrite(run, [
-        'pr', 'create', '--repo', o.repo, '--base', o.base, '--head', branch, '--title', title, '--body-file', bodyFile,
-        ...(o.label ? ['--label', o.label] : []),
-      ], {
-        notice: error,
-        confirm: () => {
-          const opened = prsOfBranch(run, o.repo, branch).open;
-          return opened && opened.headRefOid === head ? `${opened.url}\n` : null;
-        },
-      });
-      const number = create.status === 0 ? prNumberFromUrl(create.stdout) : null;
-      if (number === null) {
-        error(`publish #${issue}: gh pr create failed: ${(create.stderr || create.stdout).trim()}`);
-        return 1;
-      }
-      log(`publish #${issue}: opened #${number} ${create.stdout.trim()}`);
-      record(number, `created ${create.stdout.trim()}`);
-      return 0;
-    } finally {
-      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    if ('failed' in create) {
+      error(`publish #${issue}: gh pr create failed: ${create.failed.stderr}`);
+      return 1;
     }
+    log(`publish #${issue}: opened #${create.number} ${create.url}`);
+    record(create.number, `created ${create.url}`);
+    return 0;
   } catch (err) {
     error(err instanceof Error ? err.message : String(err));
     return 1;

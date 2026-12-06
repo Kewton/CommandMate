@@ -1164,7 +1164,7 @@ describe('--queue: a gate per mergeOne call', () => {
       'gh issue close 3478',
     ]);
     const marks = (branch: string) =>
-      expectedMarks(['merge-push', { headChecked: true, branch, n: 0 }], ['merge', { headChecked: false, branch, n: 0 }]).filter((e) => e !== 'fs seal');
+      expectedMarks(['merge-push', { headChecked: true, branch, n: 0 }], ['merge', { headChecked: false, branch, n: 0 }]);
     expect(gateMarks(q.events)).toEqual([...marks('feature/3477-worktree'), ...marks('feature/3478-worktree')]);
   });
 
