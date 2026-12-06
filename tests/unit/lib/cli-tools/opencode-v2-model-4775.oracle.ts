@@ -102,7 +102,11 @@
  *  - B9h a `--model` request that joins a launch in flight with the same model has an own send too: the launch drops
  *        (its TUI ends after the composer), and both requests' sends stop, 0 keys, unconfirmed, whichever goes first
  *        (review r4 F-2). A plain request that joins, and one asking for another model (refused at the join), have none:
- *        their sends are today's (they relaunch and send).
+ *        their sends are today's (they relaunch and send). A request that joins after the launch handed the ID (its
+ *        wait is there; the launch still waits for the composer) has one as well: it stops after the drop, after A.
+ *  - B9i a `--model` request that comes after the launch ended (no launch in flight) does not join it, and gets no part
+ *        of that launch's wait: refused on the running TUI, its send after the TUI exits is today's (it relaunches
+ *        and sends); the launching request's own send still stops (reinstruct-6 J-c).
  *  - B11 the launch ends between the launch and the first key in three ways, each 0 keys and never `sent`:
  *        the server stops while the TUI stays (B2: the GET fails), the TUI exits before its composer (B10),
  *        a person's Ctrl-C after the composer ends the wrapper and its server (B9).
@@ -205,7 +209,8 @@ export interface Story {
   tui: Series;
   staleFile: boolean;
   sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after' | 'kill-late' | 'kill-late-drop' | 'kill-foreign-own'
-    | 'kill-during' | 'own-twice' | 'kill-plain-own' | 'join-own-a' | 'join-own-b' | 'join-plain' | 'join-other';
+    | 'kill-during' | 'own-twice' | 'kill-plain-own' | 'join-own-a' | 'join-own-b' | 'join-plain' | 'join-other'
+    | 'join-after-set' | 'late-model';
   /** B9e: a plain send of another request in the window, and its path. */
   window: 'none' | 'terminal' | 'timer' | 'relay';
   /** B9f: whether the direct caller's start and send run as one request (a ticket); false: no request ID. */
@@ -300,6 +305,8 @@ const STORY_DEFS = {
   'join-own-b-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-own-b' },
   'join-plain-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-plain' },
   'join-other-first': { ...BASE, drop: 'ctrl-c', sequel: 'join-other' },
+  'join-after-set': { ...BASE, drop: 'ctrl-c', sequel: 'join-after-set' },
+  'late-model-after-launch': { ...BASE, sequel: 'late-model' },
 } satisfies Record<string, Story>;
 
 export type StoryId = keyof typeof STORY_DEFS;
@@ -344,6 +351,8 @@ const DIRECT_ONLY: ReadonlySet<StoryId> = new Set<StoryId>([
   'join-own-b-first',
   'join-plain-first',
   'join-other-first',
+  'join-after-set',
+  'late-model-after-launch',
 ]);
 
 /** A7b / B7b / B9e / B9f / B10c: every caller reaches the driver start the same way. */
@@ -549,6 +558,29 @@ function build(s: Story): Built {
       first: { start: 'ok', send: a.outcome },
       sequel: [{ send: 'B', outcome: 'sent' }],
       keys: [...a.keys, ...BODY('B')],
+    };
+  }
+  if (launch.ok && s.sequel === 'join-after-set') {
+    // B9h: B joins after the ID was handed; the launch drops; A's send relaunches and stops, then B's stops.
+    return {
+      ...launch,
+      lines: [...launch.lines, false],
+      tuis: [...launch.tuis, null],
+      first: { start: 'ok', send: SESSION_UNCONFIRMED },
+      sequel: [{ send: 'B', outcome: SESSION_UNCONFIRMED }],
+      keys: [],
+    };
+  }
+  if (launch.ok && s.sequel === 'late-model') {
+    // B9i: C (--model, after the launch) is refused on the running TUI; the TUI exits; C's send relaunches and
+    // sends; A's own send then stops on C's relaunch.
+    return {
+      ...launch,
+      lines: [...launch.lines, false],
+      tuis: [...launch.tuis, null],
+      first: { start: 'ok', send: null },
+      sequel: [{ send: 'C', outcome: 'sent' }, { send: 'A', outcome: SESSION_UNCONFIRMED }],
+      keys: BODY('C'),
     };
   }
   if (launch.ok && (s.sequel === 'join-own-a' || s.sequel === 'join-own-b')) {

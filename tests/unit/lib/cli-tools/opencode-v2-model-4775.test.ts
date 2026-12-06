@@ -183,7 +183,7 @@ vi.mock('@/lib/relay/relay-readiness', () => ({ findRelayHoldReason: vi.fn(async
 import { world, resetWorld, addPane, type Out } from '../../guards/send-fence-process';
 import { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
 import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
-import { forgetSessionLaunch, resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
+import { forgetSessionLaunch, isSessionLaunchInFlight, resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
 import { runWithSendTicket } from '@/lib/session/terminal-fence';
 import { classifySendFailure, clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { runMigrations } from '@/lib/db/db-migrations';
@@ -760,6 +760,57 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     release();
     await own;
     ctx.results.push(...plain);
+    return;
+  }
+  if (story.sequel === 'join-after-set') {
+    // B9h: request A launches with the model; request B (same model) joins once A's TUI was given the ID (the wait
+    // is there) and before the launch ends; the launch drops after its composer; A sends, then B.
+    const gates = { A: deferred(), B: deferred() };
+    const started = { A: deferred(), B: deferred() };
+    const a = asRequest(ctx, 'resolved', async () => {
+      const ok = await start(ctx, story.model);
+      started.A.resolve();
+      await gates.A.promise;
+      if (ok) await directSend(ctx, 'A');
+    });
+    for (let i = 0; row !== null && row.tuis.length === 0 && i < 600; i++) await delay(100);
+    if (!isSessionLaunchInFlight(ctx.session)) throw new Error('join-after-set: the launch ended before B joined');
+    const b = asRequest(ctx, 'resolved', async () => {
+      await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).catch(() => undefined);
+      started.B.resolve();
+      await gates.B.promise;
+      await directSend(ctx, 'B');
+    });
+    await started.A.promise;
+    await started.B.promise;
+    gates.A.resolve();
+    await a;
+    gates.B.resolve();
+    await b;
+    return;
+  }
+  if (story.sequel === 'late-model') {
+    // B9i: request A launches with the model and waits before its send; after the launch ended, request C asks for
+    // the same model (refused on the running TUI); the TUI exits; C sends (its own ticket), then A.
+    const gate = deferred();
+    const started = deferred();
+    const a = asRequest(ctx, 'resolved', async () => {
+      const ok = await start(ctx, story.model);
+      started.resolve();
+      await gate.promise;
+      if (ok) await directSend(ctx, 'A');
+    });
+    await started.promise;
+    if (isSessionLaunchInFlight(ctx.session)) throw new Error('late-model: the launch is still in flight');
+    await asRequest(ctx, 'resolved', async () => {
+      await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).catch(() => undefined);
+      sim.tuiAt = null;
+      const pane = world.panes.get(ctx.session);
+      if (pane) pane.tool = 'shell';
+      await directSend(ctx, 'C');
+    });
+    gate.resolve();
+    await a;
     return;
   }
   if (story.sequel === 'join-own-a' || story.sequel === 'join-own-b' || story.sequel === 'join-plain' || story.sequel === 'join-other') {
