@@ -210,7 +210,13 @@ run_lock_text_field() {
 run_lock_refusal() {
     local dir=$1 why="" state label since run_dir text ppid stat names
     RUN_LOCK_HOLDER_RUN_DIR=""
-    lock_obs_owner why-owner "$dir"
+    # #4559 PR-3b (S33): the generation's holder this acquisition met (its last record) is who holds it; when the chain
+    # could not be observed (no holder met), the <lock>'s record as before.
+    if [ -n "${LOCK_GEN_HOLDER:-}" ]; then
+        lock_obs_record why-owner "$LOCK_GEN_HOLDER"
+    else
+        lock_obs_owner why-owner "$dir"
+    fi
     # A moved-aside record that is alive (put back, or still aside) is what held it up, whatever the lock shows now.
     if [ -n "$LOCK_GONE_PENDING" ] && [ "$LOB_CLASS" != unknown ]; then
         if [ -n "$LOCK_UNKNOWN" ]; then
@@ -465,6 +471,9 @@ run_lock_set_pid() {
     [ -z "$run_dir" ] || extra="$extra"$'\n'"run_dir=$run_dir"
     RUN_LOCK_HANDED=1
     LOCK_OWNER_EXTRA=$extra
+    # #4559 PR-3b: the child's group is named while the hand-off runs — a signal inside it (after owner.h<k> went into
+    # the generation) leaves the caller's trap a group to stop before its release; a failure before that link clears it.
+    RUN_LOCK_G=$pgid
     lock_hand_off "$dir" "$t0" "$pid" "$pgid"
     LOCK_OWNER_EXTRA=""
     if [ -n "$LHO_STAGE" ]; then
@@ -473,6 +482,11 @@ run_lock_set_pid() {
             verify)
                 RUN_LOCK_G=$pgid
                 [ "$LOB_CLASS" = record ] || RUN_LOCK_STAGE=verify-unreadable
+                ;;
+            *)
+                # #4559 PR-3b: the generation holds the child's record (owner.h<k>) though the <lock> was not rewritten
+                # (tmp, mv): its group is the holding's — the caller stops the group, not the pid, before the release.
+                [ -n "${LHO_LINKED:-}" ] || RUN_LOCK_G=""
                 ;;
         esac
         RUN_LOCK_ERROR="run-lock: handoff-failed stage=${RUN_LOCK_STAGE%%-*}"
