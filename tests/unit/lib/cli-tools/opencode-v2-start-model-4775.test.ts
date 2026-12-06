@@ -39,6 +39,8 @@ import {
   CALLERS,
   LOCK_DIALOG_PERMISSION,
   LOCK_DIALOG_PICKER,
+  LOCK_DIALOG_PICKER_SAME_ROW,
+  LOCK_PICKER_ROW,
   STORIES,
   STORY_IDS,
   expectedObservation,
@@ -195,6 +197,12 @@ const FIXTURES = resolve(__dirname, '../../../fixtures');
 const DIALOG_FRAMES: Record<string, string> = {
   [LOCK_DIALOG_PICKER]: readFileSync(resolve(FIXTURES, 'opencode-v2-live-2971/select-model.txt'), 'utf8'),
   [LOCK_DIALOG_PERMISSION]: readFileSync(resolve(FIXTURES, 'opencode-v2-dialogs-2984/permission.txt'), 'utf8'),
+  // The model picker as observed (#2971), the composer's row under it left readable (its row 104),
+  // that row set to the settled value: only the "no dialog" half of the readiness can refuse it.
+  [LOCK_DIALOG_PICKER_SAME_ROW]: readFileSync(resolve(FIXTURES, 'opencode-v2-live-2971/select-model.txt'), 'utf8')
+    .split('\n')
+    .map((line, i) => (i === 103 ? `   ┃  ${LOCK_PICKER_ROW}` : line))
+    .join('\n'),
 };
 
 const BORDER80 = `╹${'▀'.repeat(74)}`;
@@ -679,6 +687,34 @@ const SCRIPTS: Record<StoryId, (ctx: RowCtx) => Promise<void>> = {
     })();
     await send(ctx, 'A');
     await k;
+  },
+  'kill-relaunch-then-next': async (ctx) => {
+    // As kill-relaunch-mid-wait, then B: A's success took the mark of the launch it saw settle
+    // (launch 2), so B does not wait (S3).
+    newPane(ctx, ctx.session, 'kill-relaunch-then-next', 'none');
+    await start(ctx);
+    const story = STORIES['kill-relaunch-then-next'];
+    const k = (async () => {
+      await atAnchor(story.killAt ?? 0);
+      await kill(ctx);
+      await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE).catch(() => undefined);
+    })();
+    await send(ctx, 'A');
+    await k;
+    await atAnchor(story.secondAt ?? 0);
+    await send(ctx, 'B');
+  },
+  'sent-then-next': async (ctx) => {
+    // A was sent (its readiness said yes under the lock, S3: the mark went); B, after it, does not wait.
+    newPane(ctx, ctx.session, 'sent-then-next', 'none');
+    await start(ctx);
+    await send(ctx, 'A');
+    await atAnchor(STORIES['sent-then-next'].secondAt ?? 0);
+    await send(ctx, 'B');
+  },
+  'lock-dialog-picker-same-row': async (ctx) => {
+    newPane(ctx, ctx.session, 'lock-dialog-picker-same-row', 'none');
+    await startAndSend(ctx);
   },
   'dialog-mid-wait': async (ctx) => {
     newPane(ctx, ctx.session, 'dialog-mid-wait', 'none');

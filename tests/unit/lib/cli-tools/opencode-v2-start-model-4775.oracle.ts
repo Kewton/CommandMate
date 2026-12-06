@@ -33,6 +33,10 @@ export const FALLBACK = 'Build · Gemini 4 Hydrogen GitHub Copilot · high';
 export const DEFAULT = 'Build · DeepSeek V4.1 Flash 1017 OpenCode Go · max';
 export const LOCK_DIALOG_PICKER = 'picker';
 export const LOCK_DIALOG_PERMISSION = 'permission';
+/** The picker over a composer whose row under it reads the settled value (review r1 P2-2). */
+export const LOCK_DIALOG_PICKER_SAME_ROW = 'picker-same-row';
+/** The row the test writes under that picker: the value the launch's series settles on. */
+export const LOCK_PICKER_ROW = DEFAULT;
 /** The rows that sit in the scrollback / in a reply, above the real composer (S12). */
 const QUOTED_REPLY_ROW = 'Build · Quoted Model 9 OpenCode Zen · low';
 const QUOTED_SCROLLBACK_ROW = 'Build · Old Model 1 OpenCode Zen · max';
@@ -58,7 +62,7 @@ export type Screen =
   | { kind: 'boot' }
   | { kind: 'row'; row: string }
   | { kind: 'shell' }
-  | { kind: 'dialog'; dialog: typeof LOCK_DIALOG_PICKER | typeof LOCK_DIALOG_PERMISSION };
+  | { kind: 'dialog'; dialog: typeof LOCK_DIALOG_PICKER | typeof LOCK_DIALOG_PERMISSION | typeof LOCK_DIALOG_PICKER_SAME_ROW };
 export type Series = ReadonlyArray<readonly [number, Screen]>;
 export interface Look {
   width: 80 | 40;
@@ -134,6 +138,9 @@ const STORY_DEFS = {
   'composer-gone': { series: [[0, NONE], [1430, row(FALLBACK)], [2030, row(DEFAULT)], [3000, NONE], [3600, row(DEFAULT)]], look: LOOK },
   'lock-row-stays': { series: PRODUCT, look: LOOK, lockScreen: { screen: row(FALLBACK), forMs: null } },
   'lock-row-returns': { series: PRODUCT, look: LOOK, lockScreen: { screen: row(FALLBACK), forMs: 1000 } },
+  'lock-dialog-picker-same-row': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER_SAME_ROW }, forMs: null } },
+  'sent-then-next': { series: PRODUCT, look: LOOK, secondAt: 9000 },
+  'kill-relaunch-then-next': { series: PRODUCT, series2: [[0, row(DEFAULT)]], look: LOOK, killAt: 1500, secondAt: 10000 },
   'lock-dialog-permission': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PERMISSION }, forMs: null } },
   'lock-dialog-picker': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER }, forMs: null } },
   'lock-timeout': { series: PRODUCT, look: LOOK, holdFrom: 1000, holdUntil: 70000, secondAt: 70000 },
@@ -436,6 +443,25 @@ function direct(id: StoryId): Built {
       const shown: At = (t) => (t >= second ? twice(t) : t >= gone ? { kind: 'shell' } : at(t));
       // The second launch's `waitForReady` reads once (its composer is there at once).
       return single(story, shown, 1500, true, 6 + 1, 1500, exitKeys(killAt), (t) => (t >= second ? 2 : 1));
+    }
+    case 'sent-then-next': {
+      // A's readiness said yes under the lock and A was sent: the mark went (S3), B does not wait.
+      const a = oneSend('A', story, at, 1500, true);
+      const b = oneSend('B', story, at, story.secondAt ?? 0, false);
+      return { sends: [{ name: 'A', sent: a, calledSender: true }, { name: 'B', sent: b, calledSender: true }], before: [], captures: 6 + 2, startReturnedAt: 1500 };
+    }
+    case 'kill-relaunch-then-next': {
+      // A counted again on launch 2 and was sent: the mark of the launch it saw settle (launch 2)
+      // went (S3), so B does not wait.
+      const killAt = story.killAt ?? 0;
+      const gone = killAt + KILL_GONE_AFTER_MS;
+      const second = gone + RELAUNCH_LINE_AFTER_GONE_MS;
+      const twice = seriesAt(story.series2 ?? [], second);
+      const shown: At = (t) => (t >= second ? twice(t) : t >= gone ? { kind: 'shell' } : at(t));
+      const a = oneSend('A', story, shown, 1500, true, (t) => (t >= second ? 2 : 1));
+      const b = oneSend('B', story, shown, story.secondAt ?? 0, false);
+      // The second launch's `waitForReady` reads once; B's composer wait reads twice.
+      return { sends: [{ name: 'A', sent: a, calledSender: true }, { name: 'B', sent: b, calledSender: true }], before: exitKeys(killAt), captures: 6 + 1 + 2, startReturnedAt: 1500 };
     }
     case 'dialog-mid-wait': {
       // A is refused at the dialog (S6b); the mark stays, so B waits too.
