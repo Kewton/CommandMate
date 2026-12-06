@@ -354,7 +354,7 @@ describe('C7 (β, K7): the gate judges nothing; actsOf in one place', () => {
 // of scripts/orchestrate is an edge `<kind> | <specifier> | <names>`, and the edges are compared whole
 // with the expected ones written below. Which edges are compared is derived from the edge, not listed:
 // every export-from, import(), require and eval-like call, and the static imports of ./table-*.mjs,
-// ./pr-common.mjs, node:module, node:vm and of a path that leaves scripts/orchestrate. A file not in the
+// ./pr-common.mjs, node:module, node:vm, of a path that leaves scripts/orchestrate and of no string. A file not in the
 // list expects none of them.
 
 const ref = (kind: string, spec: string, names: string[] = []) => `${kind} | ${spec} | ${[...names].sort().join(',')}`;
@@ -443,7 +443,7 @@ function specifierOf(node: ts.Node | undefined): string {
 /** Whether an edge is one of those compared (derived from the edge: see the head of this part). */
 const COMPARED_IMPORT = /^\.\/(?:table-[\w-]+|pr-common)\.mjs$/;
 const compared = (kind: string, spec: string) =>
-  kind !== 'import' || COMPARED_IMPORT.test(spec) || spec === 'node:module' || spec === 'node:vm' || ((spec.startsWith('.') || path.isAbsolute(spec)) && !spec.startsWith('./'));
+  kind !== 'import' || spec === '<non-literal>' || COMPARED_IMPORT.test(spec) || spec === 'node:module' || spec === 'node:vm' || ((spec.startsWith('.') || path.isAbsolute(spec)) && !spec.startsWith('./'));
 
 /** Each compared way `source` reaches another module: static import, export-from, import(), require, eval-like. */
 function edgesOf(source: ts.SourceFile): string[] {
