@@ -362,3 +362,15 @@ describe('C10 (#4664 PR-2b β, K1): a base OID given by the caller', () => {
     expect(given.calls).toEqual([]);
   });
 });
+
+describe('C10 (the base read, no baseOid): a base that does not resolve is unreadable, not a throw', () => {
+  it('git rev-parse of the base fails → base-unreadable', () => {
+    let state: string;
+    try {
+      state = (read({ base: { status: 128, stdout: '', stderr: 'fatal: Needed a single revision' } }).input as { state: string }).state;
+    } catch (error) {
+      state = `threw ${String(error)}`;
+    }
+    expect(state).toBe('unreadable');
+  });
+});

@@ -1286,3 +1286,553 @@ describe('--queue: a gate per mergeOne call', () => {
     });
   });
 });
+
+// ============================================================================= rows the mutation stage added (段 6)
+
+describe('段 6: rows for the mutants that lived', () => {
+  const HEAD_KEY = 'git rev-parse --verify HEAD^{commit}';
+  const PIN = { issue: ISSUE, item: null, head: HEAD_A, baseRef: O.BASE_REF, branch: BRANCH };
+  const gateOn = async (w: World, pin: Record<string, unknown> = PIN, kind = 'publish') => {
+    const { tableGate } = await loadPermit();
+    return tableGate({ run: w.run, sleep: (ms: number) => w.sleeps.push(ms), notice: () => {}, worktree, runDir, issues: ISSUES, repo: O.REPO, kind, pin, target: { base: O.BASE, callerOpen: null, title: O.TITLE, label: null, bodyFile: null, prNumber: O.PR_N } });
+  };
+  const named = (r: Record<string, unknown>) => ('problem' in r ? String(r.problem).split(' ').slice(0, 2).join(' ') : Object.keys(r).join(','));
+
+  it('H1: origin\'s fetch URL that does not read (git answers 128, even with words on stdout) → nothing written', () => {
+    ready();
+    const w = world({ before: (key) => (key === 'git remote get-url origin' ? { status: 128, stdout: `${URL_A}\n`, stderr: 'fatal: No such remote' } : undefined) });
+    expect(publish(w).obs).toEqual(O.STOPPED_AT_GATE());
+  });
+
+  it('A2: the gate\'s list that fails (gh exits 1, stdout `[]`) is not absent → push []', () => {
+    ready();
+    const w = world({ list: (n) => (n === 1 ? { status: 1, stdout: '[]', stderr: 'HTTP 403: Forbidden' } : undefined) });
+    expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ pushGates: [{ list: 'unreadable', headRead: HEAD_A, seal: 'pass', tin: 't1' }] })));
+  });
+
+  it('S13 (the caller\'s PR): the gate\'s `--state open` answer names the caller\'s PR as MERGED → malformed → push []', () => {
+    ready();
+    const merged = [prRow({ state: 'MERGED' })];
+    const w = world({ state: { prs: [fakePrOpen(HEAD_A)] }, list: (n) => (n === 1 ? merged : undefined) });
+    expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ callerOpen: prRow(), pushGates: [{ list: merged, headRead: HEAD_A, seal: 'pass', tin: 't1' }] })));
+  });
+
+  it('§2-3: the gate\'s list 502 on every try → the try ends after GH_ATTEMPTS (waits 10・30・60 s, each said once) → push []', () => {
+    ready();
+    const w = world({ list: (n) => (n <= 5 ? failed(GH_502) : undefined) });
+    const r = publish(w);
+    expect({ obs: r.obs, sleeps: r.w.sleeps, said: r.err.filter((line) => line.startsWith('table gate:')).length }).toEqual({ obs: O.STOPPED_AT_GATE(), sleeps: [10000, 30000, 60000], said: 3 });
+  });
+
+  it('§2-3 (merge): a 502 at the merge gate\'s view → the try starts again → merged', () => {
+    ready();
+    let given = false;
+    const w = pushMergeWorld({
+      view: () => {
+        if (!w.pushedOnce || w.mergedOnce || given) return undefined;
+        given = true;
+        return failed(GH_502);
+      },
+    });
+    const r = merge(w);
+    expect(r.obs).toEqual(O.mergeOracle(mergeRaw()));
+    expect(given).toBe(true);
+  });
+
+  it('T (merge): the merge gate reads the PR at another head → merge []', () => {
+    ready();
+    const moved = prRow({ headRefOid: HEAD_B });
+    const w = pushMergeWorld({ view: () => (w.pushedOnce && !w.mergedOnce ? moved : undefined) });
+    expect(merge(w).obs).toEqual(O.mergeOracle(mergeRaw({ mergeGate: { view: moved, seal: 'pass', tin: 't1' } })));
+  });
+
+  it('T (create): an open PR on the branch appears between the push and create → create []', () => {
+    ready();
+    const w = world({ list: (n) => (n === 2 ? [prRow()] : undefined) });
+    expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ createGate: { list: [prRow()], remote: REMOTE_AT(HEAD_A), seal: 'pass', tin: 't1' } })));
+  });
+
+  it('create: the commit body cannot be read (git log fails) → create [], exit 1', () => {
+    ready();
+    const w = world({ before: (key) => (key === 'git log -1 --format=%b' ? failed('fatal: bad object') : undefined) });
+    expect(publish(w).obs).toEqual(O.STOPPED_AT_GATE([O.pushWrite(HEAD_A, BRANCH)]));
+  });
+
+  it('S33 (reads): the merge gate does not read the list of a branch that is not the worktree\'s', () => {
+    ready();
+    const w = pushMergeWorld({ state: { branch: 'feature/3477-other', prs: [fakePrOpen(HEAD_E)], checks: [GREEN] } });
+    const r = merge(w, ['--pr', String(O.PR_N)]);
+    expect(r.w.events.filter((e) => / --state open$/.test(e))).toEqual([]);
+  });
+
+  it('push refused (not a 5xx) → exit 1, no create, no record', () => {
+    ready();
+    const w = world({ before: (key) => (key.startsWith('WRITE git push') ? failed(' ! [rejected]        x -> x (non-fast-forward)') : undefined) });
+    expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ sends: ['refused'] })));
+  });
+
+  it('create refused (not a 5xx) → exit 1, no record', () => {
+    ready();
+    const w = world({ before: (key) => (key.startsWith('WRITE gh pr create') ? failed('a pull request for branch already exists') : undefined) });
+    expect(publish(w).obs).toEqual({ code: 1, writes: [O.pushWrite(HEAD_A, BRANCH), O.createWrite({ body: O.bodyOf(O.COMMIT_BODY), repo: O.REPO, branch: BRANCH })], ledger: [], table: false });
+  });
+
+  it('S20 (the fifth read fresh): the head stale on the four reads and fresh after → still no pr=ok, waits 2・5・10 s', () => {
+    ready();
+    const stale = [prRow({ headRefOid: HEAD_E })];
+    const w = world({ state: { prs: [fakePrOpen(HEAD_A)] }, list: (n) => (n >= 2 && n <= 5 ? stale : undefined) });
+    const r = publish(w);
+    expect({ ...r.obs, sleeps: r.w.sleeps }).toEqual({
+      ...O.publishOracle(pubRaw({ callerOpen: prRow(), pushGates: [{ list: [prRow()], headRead: HEAD_A, seal: 'pass', tin: 't1' }], existingReads: [stale, stale, stale, stale] })),
+      sleeps: [...O.EXISTING_WAITS_MS],
+    });
+  });
+
+  it('W34 (the cause gone): a gate that stopped stays stopped — the next perform reads and writes nothing', async () => {
+    ready();
+    let first = true;
+    const w = world({
+      before: (key) => {
+        if (key !== HEAD_KEY || !first) return undefined;
+        first = false;
+        return ok(`${HEAD_B}\n`);
+      },
+    });
+    const gate = await gateOn(w);
+    const a = named(gate.perform('push'));
+    const seen = w.events.length;
+    const b = named(gate.perform('push'));
+    expect({ a, b, more: w.events.slice(seen), writes: w.writes() }).toEqual({ a: 'table: G4', b: 'table: G4', more: [], writes: [] });
+  });
+
+  it('after a refused push / create the gate does nothing more', async () => {
+    ready();
+    const refusePush = world({ before: (key) => (key.startsWith('WRITE git push') ? failed(' ! [rejected]        x -> x (non-fast-forward)') : undefined) });
+    const g1 = await gateOn(refusePush);
+    const p = Object.keys(g1.perform('push'));
+    const seen1 = refusePush.events.length;
+    const c = named(g1.perform('create'));
+    const refuseCreate = world({ before: (key) => (key.startsWith('WRITE gh pr create') ? failed('a pull request for branch already exists') : undefined) });
+    const g2 = await gateOn(refuseCreate);
+    g2.perform('push');
+    const c1 = Object.keys(g2.perform('create'));
+    const seen2 = refuseCreate.events.length;
+    const c2 = 'problem' in g2.perform('create');
+    expect({ p, c, more1: refusePush.events.slice(seen1), c1, c2, more2: refuseCreate.events.slice(seen2) }).toEqual({ p: ['failed'], c: 'the push', more1: [], c1: ['failed'], c2: true, more2: [] });
+  });
+
+  it('S06 (a second push on one gate): only the first push gate reads HEAD; HEAD moved after it → the second push still sends pin.head', async () => {
+    ready();
+    const w = world();
+    const gate = await gateOn(w);
+    const a = Object.keys(gate.perform('push'));
+    w.fake.state.head = HEAD_B;
+    const b = Object.keys(gate.perform('push'));
+    expect({ a, b, heads: w.count(HEAD_KEY), writes: w.writes() }).toEqual({ a: ['done', 'permit'], b: ['done', 'permit'], heads: 1, writes: [O.pushWrite(HEAD_A, BRANCH), O.pushWrite(HEAD_A, BRANCH)] });
+  });
+
+  it('G1・G2・G5 are named, and G2 reads nothing', async () => {
+    ready();
+    const w = world();
+    const g2 = named((await gateOn(w)).perform('rebase'));
+    const reads = w.events.length;
+    const g1 = named((await gateOn(world(), { ...PIN, issue: 0 })).perform('push'));
+    const g5 = named((await gateOn(world({ baseOid: 'not-an-oid' }))).perform('push'));
+    expect({ g1, g2, reads, g5 }).toEqual({ g1: 'table: G1', g2: 'table: G2', reads: 0, g5: 'table: G5' });
+  });
+});
+
+describe('段 6: rows for the mutants that lived (2)', () => {
+  const PIN = { issue: ISSUE, item: null, head: HEAD_A, baseRef: O.BASE_REF, branch: BRANCH };
+  const named = (r: Record<string, unknown>) => ('problem' in r ? String(r.problem).split(' ').slice(0, 2).join(' ') : Object.keys(r).join(','));
+  const gateOn = async (w: World, pin: Record<string, unknown> = PIN, kind = 'publish') => {
+    const { tableGate } = await loadPermit();
+    return tableGate({ run: w.run, sleep: (ms: number) => w.sleeps.push(ms), notice: () => {}, worktree, runDir, issues: ISSUES, repo: O.REPO, kind, pin, target: { base: O.BASE, callerOpen: null, title: O.TITLE, label: null, bodyFile: null, prNumber: O.PR_N } });
+  };
+  /** The observation, or what main threw: a throw is a difference in the observation, not an exception of the test. */
+  const safely = (f: () => Ran): O.Observation | { threw: string } => {
+    try {
+      return f().obs;
+    } catch (error) {
+      return { threw: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const sidecar = (risk: unknown) => {
+    const file = path.join(worktree, '.commandmate', 'tasks', `table-${ISSUE}.json`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ version: 1, issue: ISSUE, key: 'issue-3477', item: null, scopeAreas: [], risk, table: null }));
+  };
+
+  const theirs: Array<[string, Partial<O.PrRow>]> = [
+    ['another base', { baseRefName: 'main' }],
+    ['another branch', { headRefName: 'feature/3477-other' }],
+    ['another repository (cross)', { isCrossRepository: true }],
+  ];
+  for (const [what, change] of theirs) {
+    it(`T (publish push): the gate's list names the caller's PR on ${what} → push []`, () => {
+      ready();
+      const row = [prRow(change)];
+      const w = world({ state: { prs: [fakePrOpen(HEAD_A)] }, list: (n) => (n === 1 ? row : undefined) });
+      expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ callerOpen: prRow(), pushGates: [{ list: row, headRead: HEAD_A, seal: 'pass', tin: 't1' }] })));
+    });
+  }
+
+  it('T (publish push): the caller read an open PR, the gate reads none → push []', () => {
+    ready();
+    const w = world({ state: { prs: [fakePrOpen(HEAD_A)] }, list: (n) => (n === 1 ? [] : undefined) });
+    expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ callerOpen: prRow(), pushGates: [{ list: [], headRead: HEAD_A, seal: 'pass', tin: 't1' }] })));
+  });
+
+  it('W27 (no waiver): a sidecar whose risk is null, or names areas and no none → opened, no waiver line', () => {
+    const answers = [null, { areas: ['gate'] }].map((risk) => {
+      ready();
+      sidecar(risk);
+      const w = world();
+      writeSeal(acceptance(w));
+      const out = safely(() => publish(w));
+      fs.rmSync(runDir, { recursive: true, force: true });
+      fs.mkdirSync(runDir, { recursive: true });
+      return out;
+    });
+    expect(answers).toEqual([O.publishOracle(pubRaw()), O.publishOracle(pubRaw())]);
+  });
+
+  const views: Array<[string, unknown]> = [
+    ['null', ok('null')],
+    ['another number', prRow({ number: 4300, headRefOid: HEAD_E })],
+    ['CLOSED', prRow({ state: 'CLOSED', headRefOid: HEAD_E })],
+    ['another repository (cross)', prRow({ isCrossRepository: true, headRefOid: HEAD_E })],
+  ];
+  for (const [what, view] of views) {
+    it(`T (merge push): the push gate's view is ${what} → push [] and merge []`, () => {
+      ready();
+      const w = pushMergeWorld({ view: () => (w.pushedOnce ? undefined : (view as O.PrRow)) });
+      expect(safely(() => merge(w))).toEqual(O.STOPPED_AT_GATE());
+    });
+  }
+
+  it('T (merge): the merge gate reads the PR CLOSED → merge []', () => {
+    ready();
+    const closed = prRow({ state: 'CLOSED', headRefOid: HEAD_A });
+    const w = pushMergeWorld({ view: () => (w.pushedOnce && !w.mergedOnce ? closed : undefined) });
+    expect(merge(w).obs).toEqual(O.mergeOracle(mergeRaw({ mergeGate: { view: closed, seal: 'pass', tin: 't1' } })));
+  });
+
+  it('A3 (existing): the list read again after the push has two PRs → no pr=ok', () => {
+    ready();
+    const two = [prRow(), prRow({ number: 4300 })];
+    const w = world({ state: { prs: [fakePrOpen(HEAD_A)] }, list: (n) => (n >= 2 ? two : undefined) });
+    expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ callerOpen: prRow(), pushGates: [{ list: [prRow()], headRead: HEAD_A, seal: 'pass', tin: 't1' }], existingReads: [two] })));
+  });
+
+  it('I6: create\'s ls-remote fails → create [], a table: line', () => {
+    ready();
+    const w = world({ before: (key) => (key.startsWith('git ls-remote') ? failed('fatal: unable to access') : undefined) });
+    expect(safely(() => publish(w))).toEqual(O.STOPPED_AT_GATE([O.pushWrite(HEAD_A, BRANCH)]));
+  });
+
+  it('G3 is not create\'s: a run log line that does not parse added after the push → still opened', () => {
+    ready();
+    const w = world({ after: (key) => (key.startsWith('WRITE git push') ? fs.appendFileSync(path.join(runDir, `run-${ISSUES}.jsonl`), 'not json\n') : undefined) });
+    const r = publish(w);
+    expect(r.w.writes()).toEqual(O.publishOracle(pubRaw()).writes);
+  });
+
+  it('G1: an issue that is not an integer, or not positive → table: G1', async () => {
+    ready();
+    const answers = [];
+    for (const issue of [1.5, -3]) answers.push(named((await gateOn(world(), { ...PIN, issue })).perform('push')));
+    expect(answers).toEqual(['table: G1', 'table: G1']);
+  });
+
+  it('recoverGate: G1 (issue 0) and G2 (op merge) are named', async () => {
+    ready();
+    const { recoverGate } = await loadPermit();
+    const w = world();
+    const at = { run: w.run, sleep: () => {}, notice: () => {}, repo: O.REPO, prNumber: O.PR_N, base: O.BASE };
+    expect([named(recoverGate({ ...at, issue: 0 })), named(recoverGate({ ...at, issue: ISSUE, op: 'merge' })), w.events]).toEqual(['table: G1', 'table: G2', []]);
+  });
+
+  it('recoverGate: a 502 then MERGED → ok after one wait; 502 on every try → stops after GH_ATTEMPTS (10・30・60 s)', async () => {
+    ready();
+    const { recoverGate } = await loadPermit();
+    const merged = prRow({ state: 'MERGED', headRefOid: HEAD_A });
+    const viewWorld = (bad: number) => world({ state: { prs: [fakePr(merged) as FakeState['prs'][number]] }, view: (n) => (n <= bad ? failed(GH_502) : undefined) });
+    const run = (w: World) => {
+      const sleeps: number[] = [];
+      const out = recoverGate({ run: w.run, sleep: (ms: number) => sleeps.push(ms), notice: () => {}, repo: O.REPO, issue: ISSUE, prNumber: O.PR_N, base: O.BASE });
+      return { out: Object.keys(out), sleeps };
+    };
+    expect([run(viewWorld(1)), run(viewWorld(5))]).toEqual([
+      { out: ['ok'], sleeps: [10000] },
+      { out: ['problem'], sleeps: [10000, 30000, 60000] },
+    ]);
+  });
+
+  it('merge: a PR with no title → no --subject', () => {
+    ready();
+    const w = pushMergeWorld({ state: { prs: [fakePrOpen(HEAD_E, { title: '' })], checks: [GREEN] } });
+    const r = merge(w);
+    expect(r.w.writes().filter((x) => x.startsWith('gh pr merge'))).toEqual([`gh pr merge ${O.PR_N} --repo ${O.REPO} --squash --match-head-commit ${HEAD_A}`]);
+  });
+
+  it('merge refused (not a 5xx) → exit 1, no merge=ok, no close; the gate does nothing more', async () => {
+    ready();
+    const refuse = (key: string) => (key.startsWith('WRITE gh pr merge') ? failed('GraphQL: Pull Request is not mergeable') : undefined);
+    const r = merge(pushMergeWorld({ before: refuse }));
+    const w = pushMergeWorld({ before: refuse });
+    const gate = await gateOn(w, { ...PIN, head: HEAD_A }, 'merge');
+    gate.perform('push');
+    const m1 = Object.keys(gate.perform('merge'));
+    const seen = w.events.length;
+    const m2 = 'problem' in gate.perform('merge');
+    expect({ code: r.obs.code, ledger: r.obs.ledger.filter((l) => l.startsWith('merge ok')), closes: r.obs.writes.filter((x) => x.startsWith('gh issue close')), m1, m2, more: w.events.slice(seen) }).toEqual({ code: 1, ledger: [], closes: [], m1: ['failed'], m2: true, more: [] });
+  });
+});
+
+describe('段 6: rows for the mutants that lived (3)', () => {
+  const PIN = { issue: ISSUE, item: null, head: HEAD_A, baseRef: O.BASE_REF, branch: BRANCH };
+  const named = (r: Record<string, unknown>) => ('problem' in r ? String(r.problem).split(' ').slice(0, 2).join(' ') : Object.keys(r).join(','));
+  const gateOn = async (w: World, pin: Record<string, unknown> = PIN, kind = 'publish') => {
+    const { tableGate } = await loadPermit();
+    return tableGate({ run: w.run, sleep: (ms: number) => w.sleeps.push(ms), notice: () => {}, worktree, runDir, issues: ISSUES, repo: O.REPO, kind, pin, target: { base: O.BASE, callerOpen: null, title: O.TITLE, label: null, bodyFile: null, prNumber: O.PR_N } });
+  };
+  const safely = (f: () => Ran): O.Observation | { threw: string } => {
+    try {
+      return f().obs;
+    } catch (error) {
+      return { threw: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const existing = (reread: O.PrRow[] | Answer) => world({ state: { prs: [fakePrOpen(HEAD_A)] }, list: (n) => (n >= 2 ? reread : undefined) });
+  const EXISTING_PUSH = { callerOpen: prRow(), pushGates: [{ list: [prRow()], headRead: HEAD_A, seal: 'pass' as const, tin: 't1' }] };
+
+  it('A3 (existing): the list read again is empty, or the PR reads CLOSED → no pr=ok', () => {
+    ready();
+    const empty = safely(() => publish(existing([])));
+    ready();
+    const closed = safely(() => publish(existing([prRow({ state: 'CLOSED' })])));
+    expect([empty, closed]).toEqual([
+      O.publishOracle(pubRaw({ ...EXISTING_PUSH, existingReads: [[], [], [], []] })),
+      O.publishOracle(pubRaw({ ...EXISTING_PUSH, existingReads: [[prRow({ state: 'CLOSED' })]] })),
+    ]);
+  });
+
+  const confirms: Array<[string, Partial<O.PrRow>]> = [
+    ['on another base', { baseRefName: 'main' }],
+    ['at another head', { headRefOid: HEAD_B }],
+  ];
+  for (const [what, change] of confirms) {
+    it(`S12 (one PR ${what}): create meets a 5xx, the list then has one PR ${what} → not created, no pr=ok`, () => {
+      ready();
+      const one = fakePrOpen(HEAD_A, { number: 9001, ...change });
+      const w = world({
+        before: (key, x) => {
+          if (key.startsWith('WRITE gh pr create')) {
+            x.fake.state.prs.push(one);
+            return failed(GH_502);
+          }
+        },
+      });
+      expect(publish(w).obs).toEqual(O.publishOracle(pubRaw({ create: { status: '5xx', list: [prRow({ number: 9001, ...change })] } })));
+    });
+  }
+
+  it('A3: the view of the opened PR, after the merge, at recover answers null → no ok', async () => {
+    ready();
+    const created = safely(() => publish(world({ view: () => ok('null') as unknown as O.PrRow })));
+    ready();
+    const w = pushMergeWorld({ view: () => (w.mergedOnce ? (ok('null') as unknown as O.PrRow) : undefined) });
+    const merged = safely(() => merge(w));
+    const { recoverGate } = await loadPermit();
+    const r = world({ view: () => ok('null') as unknown as O.PrRow });
+    let recovered: string;
+    try {
+      recovered = named(recoverGate({ run: r.run, sleep: () => {}, notice: () => {}, repo: O.REPO, issue: ISSUE, prNumber: O.PR_N, base: O.BASE }));
+    } catch (error) {
+      recovered = `threw ${String(error)}`;
+    }
+    expect({ created, merged, recovered }).toEqual({
+      created: O.STOPPED_AT_GATE([O.pushWrite(HEAD_A, BRANCH), O.createWrite({ body: O.bodyOf(O.COMMIT_BODY), repo: O.REPO, branch: BRANCH })]),
+      merged: O.mergeOracle(mergeRaw({ mergedView: 'unreadable' })),
+      recovered: 'table: G8',
+    });
+  });
+
+  const after5xx: Array<[string, Partial<O.PrRow>]> = [
+    ['still OPEN at the head', {}],
+    ['MERGED at another head', { state: 'MERGED', headRefOid: HEAD_B }],
+  ];
+  for (const [what, change] of after5xx) {
+    it(`merge meets a 5xx and the PR reads ${what} → not confirmed: exit 1, gh-merge-failed, no table: line`, () => {
+      ready();
+      const w = pushMergeWorld({
+        before: (key) => (key.startsWith('WRITE gh pr merge') ? failed(GH_502) : undefined),
+        view: (_n, normal) => (w.mergedOnce && normal ? { ...normal, ...change } : undefined),
+      });
+      const r = merge(w);
+      expect({ code: r.obs.code, table: r.obs.table, ledger: r.obs.ledger.map((l) => l.split(' ').slice(0, 2).join(' ') + (l.includes('gh-merge-failed') ? ' gh-merge-failed' : '')) }).toEqual({ code: 1, table: false, ledger: ['merge fail gh-merge-failed'] });
+    });
+  }
+
+  it('recoverGate: an issue not an integer or not positive → G1; a view not MERGED, or from another repository → G8', async () => {
+    ready();
+    const { recoverGate } = await loadPermit();
+    const at = (view: O.PrRow | null, issue: number = ISSUE) => {
+      const w = world(view ? { state: { prs: [fakePr(view) as FakeState['prs'][number]] } } : {});
+      return named(recoverGate({ run: w.run, sleep: () => {}, notice: () => {}, repo: O.REPO, issue, prNumber: O.PR_N, base: O.BASE }));
+    };
+    const merged = prRow({ state: 'MERGED', headRefOid: HEAD_A });
+    expect([at(merged, 1.5), at(merged, -3), at(prRow({ headRefOid: HEAD_A })), at({ ...merged, isCrossRepository: true }), at(merged)]).toEqual(['table: G1', 'table: G1', 'table: G8', 'table: G8', 'ok']);
+  });
+
+  it('H1: the push URLs that do not read (128 with words), or a fetch URL of two lines → nothing written', () => {
+    ready();
+    const push = publish(world({ before: (key) => (key === 'git remote get-url --push --all origin' ? { status: 128, stdout: `${URL_A}\n`, stderr: 'fatal' } : undefined) })).obs;
+    ready();
+    const two = publish(world({ before: (key) => (key === 'git remote get-url origin' ? ok(`${URL_A}\n${URL_B}\n`) : undefined) })).obs;
+    expect([push, two]).toEqual([O.STOPPED_AT_GATE(), O.STOPPED_AT_GATE()]);
+  });
+
+  it('A2: the gate\'s list answers an object, or an element null → malformed → push []', () => {
+    ready();
+    const object = safely(() => publish(world({ list: (n) => (n === 1 ? ok('{}') : undefined) })));
+    ready();
+    const nul = safely(() => publish(world({ list: (n) => (n === 1 ? ok('[null]') : undefined) })));
+    expect([object, nul]).toEqual([O.STOPPED_AT_GATE(), O.STOPPED_AT_GATE()]);
+  });
+
+  it('G1: an item not of the pattern is named G1; a null item passes G1', async () => {
+    ready();
+    const bad = named((await gateOn(world(), { ...PIN, item: 'not an item' })).perform('push'));
+    const fine = named((await gateOn(world())).perform('push'));
+    expect([bad, fine]).toEqual(['table: G1', 'done,permit']);
+  });
+
+  it('G3 (merge, no push): a run log line that does not parse → merge []', () => {
+    ready();
+    fs.appendFileSync(path.join(runDir, `run-${ISSUES}.jsonl`), 'not json\n');
+    const w = pushMergeWorld({ state: { prs: [fakePrOpen(HEAD_A)], checks: [GREEN] } });
+    expect(merge(w).obs).toEqual(O.STOPPED_AT_GATE());
+  });
+});
+
+describe('段 6: rows for the mutants that lived (4)', () => {
+  const runPublish = (w: World) => {
+    const err: string[] = [];
+    const out: string[] = [];
+    timeline = w.events;
+    const code = publishMain(['--run-dir', runDir, '--issues', ISSUES, '--issue', ISSUES, '--worktree', worktree], {
+      run: w.run,
+      sleep: () => {},
+      log: (line: string) => out.push(...line.split('\n')),
+      error: (line: string) => err.push(...line.split('\n')),
+      home,
+    } as Record<string, unknown>);
+    return { obs: observe(w, code, err), first: err[0] ?? null, out };
+  };
+  const refusing = (prefix: string, words: string) => world({ before: (key) => (key.startsWith(prefix) ? failed(words) : undefined) });
+
+  it('stderr\'s first line and stdout: a refused push, a refused create, a create the gate stops, an opened PR', () => {
+    ready();
+    const push = runPublish(refusing('WRITE git push', ' ! [rejected]        x -> x (non-fast-forward)'));
+    ready();
+    const create = runPublish(refusing('WRITE gh pr create', 'a pull request for branch already exists'));
+    ready();
+    const stopped = runPublish(world({ list: (n) => (n === 2 ? [prRow()] : undefined) }));
+    ready();
+    const opened = runPublish(world());
+    const short = HEAD_A.slice(0, 7);
+    expect([push.first?.split(':')[0], create.first?.split(':')[0], stopped.first, opened.first, opened.out.filter((line) => line.startsWith(`publish #${ISSUE}:`))]).toEqual([
+      `publish #${ISSUE}`,
+      `publish #${ISSUE}`,
+      `publish #${ISSUE}: pushed ${short}; not opened:`,
+      null,
+      [`publish #${ISSUE}: opened #${O.CREATED_N} ${O.prUrl(O.CREATED_N, O.REPO)}`],
+    ]);
+    expect([push.first?.includes('git push failed'), create.first?.includes('gh pr create failed')]).toEqual([true, true]);
+  });
+
+  it('recoverGate: an item not of the pattern → G1; null and undefined items pass', async () => {
+    ready();
+    const { recoverGate } = await loadPermit();
+    const merged = prRow({ state: 'MERGED', headRefOid: HEAD_A });
+    const at = (item: unknown) => {
+      const w = world({ state: { prs: [fakePr(merged) as FakeState['prs'][number]] } });
+      const r = recoverGate({ run: w.run, sleep: () => {}, notice: () => {}, repo: O.REPO, issue: ISSUE, item, prNumber: O.PR_N, base: O.BASE });
+      return 'problem' in r ? String(r.problem).split(' ').slice(0, 2).join(' ') : 'ok';
+    };
+    expect([at('not an item'), at(null), at(undefined)]).toEqual(['table: G1', 'ok', 'ok']);
+  });
+
+  it('S61 (a retry): pushHead without beforeRetry sends again after a 500 and does not throw', () => {
+    const fake = fakeGit({ pushFailures: [PUSH_500], remoteHead: DEVELOP });
+    let out: { status: number } | { threw: string };
+    try {
+      out = { status: pushHead(fake.run, '/w', { branch: 'b', head: HEAD_A, sleep: () => {}, notice: () => {} }).status };
+    } catch (error) {
+      out = { threw: String(error) };
+    }
+    expect({ out, pushes: fake.gitCalls('push').length }).toEqual({ out: { status: 0 }, pushes: 2 });
+  });
+});
+
+describe('段 6: rows for the mutants that lived (5)', () => {
+  const refuse = (prefix: string, words: string) => (key: string) => (key.startsWith(prefix) ? failed(words) : undefined);
+
+  it('merge: a refused push and a refused merge say so on stderr\'s first line (no table: line)', () => {
+    ready();
+    const push = merge(pushMergeWorld({ before: refuse('WRITE git push', ' ! [rejected]        x -> x (non-fast-forward)') }));
+    ready();
+    const m = merge(pushMergeWorld({ before: refuse('WRITE gh pr merge', 'GraphQL: Pull Request is not mergeable') }));
+    const firstOf = (r: Ran) => r.err.find((line) => /failed/.test(line)) ?? null;
+    expect([push.obs.code, push.obs.table, /git push failed/.test(firstOf(push) ?? ''), m.obs.code, m.obs.table, /gh pr merge failed/.test(firstOf(m) ?? '')]).toEqual([1, false, true, 1, false, true]);
+  });
+
+  const elsewhere: Array<[string, string, { code: number; mergeOk: number; table: boolean }]> = [
+    ['on this base', O.BASE, { code: 0, mergeOk: 1, table: false }],
+    ['on another base', 'main', { code: 1, mergeOk: 0, table: true }],
+  ];
+  for (const [what, base, want] of elsewhere) {
+    it(`merged elsewhere during the CI wait, ${what} → recover gate decides the record`, () => {
+      ready();
+      const w = pushMergeWorld({
+        after: (key, x) => {
+          if (!key.startsWith('WRITE git push')) return;
+          const pr = x.fake.state.prs[0];
+          pr.state = 'MERGED';
+          pr.baseRefName = base;
+        },
+      });
+      const r = merge(w);
+      expect({ code: r.obs.code, mergeOk: r.obs.ledger.filter((l) => l.startsWith('merge ok')).length, table: r.obs.table, merges: r.obs.writes.filter((x) => x.startsWith('gh pr merge')) }).toEqual({ ...want, merges: [] });
+    });
+  }
+});
+
+describe('段 6: rows for the mutants that lived (6)', () => {
+  const named = (r: Record<string, unknown>) => ('problem' in r ? String(r.problem).split(' ').slice(0, 2).join(' ') : Object.keys(r).join(','));
+
+  it('G1: an item of the pattern passes the gate and the recover gate', async () => {
+    ready();
+    const { tableGate, recoverGate } = await loadPermit();
+    const w = world();
+    const gate = tableGate({ run: w.run, sleep: () => {}, notice: () => {}, worktree, runDir, issues: ISSUES, repo: O.REPO, kind: 'publish', pin: { issue: ISSUE, item: 'a1', head: HEAD_A, baseRef: O.BASE_REF, branch: BRANCH }, target: { base: O.BASE, callerOpen: null } });
+    const merged = prRow({ state: 'MERGED', headRefOid: HEAD_A });
+    const r = world({ state: { prs: [fakePr(merged) as FakeState['prs'][number]] } });
+    const recovered = recoverGate({ run: r.run, sleep: () => {}, notice: () => {}, repo: O.REPO, issue: ISSUE, item: 'a1', prNumber: O.PR_N, base: O.BASE });
+    expect([named(gate.perform('push')), named(recovered)]).toEqual(['done,permit', 'ok']);
+  });
+
+  it('T (merge): the merge gate\'s view answers null → merge []', () => {
+    ready();
+    const w = pushMergeWorld({ view: () => (w.pushedOnce && !w.mergedOnce ? (ok('null') as unknown as O.PrRow) : undefined) });
+    let obs: O.Observation | string;
+    try {
+      obs = merge(w).obs;
+    } catch (error) {
+      obs = `threw ${String(error)}`;
+    }
+    expect(obs).toEqual(O.STOPPED_AT_GATE([O.pushWrite(HEAD_A, BRANCH)]));
+  });
+});

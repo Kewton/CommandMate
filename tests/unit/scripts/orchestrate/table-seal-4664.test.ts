@@ -418,3 +418,33 @@ describe('T6: the judge\'s digest covers the judging code (sealGate)', () => {
     expect(answers).toEqual(JUDGE_FILES.map((name) => [name, false, 'stop', 'pass']));
   });
 });
+
+describe('C6 (observation form, S43): sealGate on inputs the table Gt does not build', () => {
+  const facts = gateFactsOf(false);
+  const accept = { state: 'read', bytes: Buffer.from(acceptText(FIELDS), 'utf8') };
+  const base = { issue: ISSUE, item: ITEM, head: HEAD, baseRef: BASE_REF, judge: JUDGE };
+  const call = (sealGate: SealModule['sealGate'], args: Record<string, unknown>) => {
+    try {
+      return sealGate(args);
+    } catch (error) {
+      return `threw ${String(error)}`;
+    }
+  };
+
+  it('an input not read that carries facts and tin → stop (with no seal, and with the acceptance)', async () => {
+    const { sealGate } = await loadSeal();
+    const input = { state: 'unreadable', why: 'x', facts, tin: TIN };
+    expect([call(sealGate, { ...base, input, seal: { state: 'absent' } }), call(sealGate, { ...base, input, seal: accept })]).toEqual(['stop', 'stop']);
+  });
+
+  it('a seal not read that carries the acceptance\'s bytes → stop', async () => {
+    const { sealGate } = await loadSeal();
+    expect(call(sealGate, { ...base, input: { state: 'read', facts, tin: TIN }, seal: { ...accept, state: 'unreadable' } })).toBe('stop');
+  });
+
+  it('no acceptance can be built (an item not of the pattern) → stop; an empty judge → stop', async () => {
+    const { sealGate } = await loadSeal();
+    const input = { state: 'read', facts, tin: TIN };
+    expect([call(sealGate, { ...base, item: 'not an item', input, seal: accept }), call(sealGate, { ...base, judge: '', input, seal: { state: 'absent' } })]).toEqual(['stop', 'stop']);
+  });
+});
