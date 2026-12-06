@@ -261,9 +261,12 @@ describe('P3-1 (R-e 6): the seal is compared on the --base the precheck runs aga
     recordReady(ON_MAIN);
     writeSeal(acceptanceOfM(JUDGE as string, 'origin/main'));
     const r = runStep4();
-    expect(r.code).toBe(0);
+    // β (W20・W55・K3): the gate before the writes compares the seal on origin/<PR base> → push [] ∧ merge [] ∧ exit 1.
+    expect(r.code).toBe(1);
     expect(r.precheckRuns).toHaveLength(1);
     expect(r.precheckRuns[0].join(' ')).toContain('--base origin/main');
+    expect(r.fake.gitCalls('push')).toEqual([]);
+    expect(r.fake.ghCalls('pr merge')).toEqual([]);
   });
 
   it('the record\'s base is origin/main: the acceptance on origin/<PR base> → stop', () => {

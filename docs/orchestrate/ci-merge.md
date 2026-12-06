@@ -282,6 +282,19 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 
 `git fetch` が失敗した回は判定できないので、その回はマージせず、次の回に読み直す。読めないまま期限に達したら exit 124。
 
+## 6-2 publish と merge の直前の表の関門
+
+（#4664 PR-2b β。判定はしない。正は `scripts/orchestrate/table-permit.mjs`。）`publish-pr.mjs` の push・`gh pr create` と、`merge-pr.mjs` の push・`gh pr merge` は、
+その書き込みの直前に `tableGate(...).perform(op)` を通る。関門は待ちを挟まず次を読み、どれかが外れたら書かずに `table:` の行で exit 1:
+
+- run の記録が全行読める（読めない行があれば止まる。push と merge の関門だけで、create には当てない）、最初の push の関門だけ HEAD が関門の `pin.head` と同じ（`pin.head` は `tableGate` に渡す SHA: publish は `publish-pr.mjs` が呼びの頭で読んだ HEAD、merge は `merge-pr.mjs` の step 4 の取り込み〈refresh〉の後の HEAD で、その呼びの最初に読んだ SHA ではない）
+- `refs/remotes/<base>` の OID を読み、`readTableInput` に渡して表の入力を読み直し、seal の字を `sealGate` で比べる（seal があれば受理の字とバイトで一致、無ければ `actsOf` が false のときだけ通る）。同じ呼びの 2 つ目からの関門は最初の `tin` と同じ入力を求める
+- PR の状態: publish は同じ枝の open の PR が 0 件（呼び手も 0 件と読んだとき）か、呼び手が読んだ 1 件と同じ番号・base・枝。create はさらに `ls-remote` の枝がちょうど push した SHA。merge の push の関門は PR の view が OPEN・同じ base・同じ repo で `headRefName` が作業木の枝（`pin.branch`）と同じ、かつその枝の open の PR がちょうどその 1 件。merge の関門は view が OPEN・同じ base・同じ repo で `headRefOid` が `pin.head`（枝は見ない。`table-permit.mjs` の merge の許可証の条件）
+- 書き込みは関門の許可の値だけ（push は最初の SHA、create は本文を stdin の `--body-file -` で、merge は `--match-head-commit` に最初の SHA）。push の 5xx の再試行の前にも push の関門をやり直す（HEAD は見ない）
+- 書いた後は確かめる: create は作った PR の view、既存の PR への push は一覧の読み直し（head だけ古いときは 2・5・10 秒待つ）、merge は view が MERGED・同じ head・同じ base。合わなければ `pr=ok`・`merge=ok` を書かず exit 1
+
+publish と merge は、書く前に origin の fetch URL と push URL（ちょうど 1 本）がどれも `--repo` の 6 つの形（github.com の `<repo>` を指す https の形・`ssh://` の形・scp の形〈ユーザ `git`〉の 3 つと、それぞれ末尾の `.git` の有無。字は `table-permit.mjs` の `originUrlProblem`）の 1 つかを照らす（H1）。`--queue` の worktree が `-` の entry は URL もローカルも読まず、PR が MERGED（同じ base・同じ repo）のときだけ記録と close をし、MERGED でなければ `table:` の行で exit 1。関門に渡す run は `withGhRetry` で包まない（包んだ run を受けると投げる）。
+
 ## 6-2 マージの列（--queue）
 
 （#4277。2026-11-08 の run 4221-4259 では、マージの直列化を自作のシェル（`merge-one.sh` と待ち合わせ）で行い、待ち合わせが
@@ -484,13 +497,15 @@ git diff --name-status origin/develop...HEAD -- tests | awk '$1 == "M"' | wc -l
 ## squash のコミットの題名
 
 `merge-pr.mjs` は `gh pr merge --squash --subject "<PR タイトル> (#<PR 番号>)"` で題名を渡す（タイトルが既に `(#<PR 番号>)` で終わるなら二重にしない）。
-fold や develop の取り込みで work HEAD と異なるときも、CI 待ちの最後に読んだ PR のタイトルを使う（`--pr` 指定でも同じ）。マージ後の develop のコミットの題名は PR の題名と一致する（#3618）。
+fold や develop の取り込みで work HEAD と異なるときも、merge の関門が読んだ PR の view のタイトルを使う（`table-permit.mjs` の merge の許可証の `subject`。`--pr` 指定でも同じ）。マージ後の develop のコミットの題名は PR の題名と一致する（#3618）。
 
 ## gh の 5xx の再試行
 
 `publish-pr.mjs` と `merge-pr.mjs` の `gh` の呼び出しは、`pr-common.mjs` の `withGhRetry` を通る（#3633）。呼び直すのは読み取りの `gh`（`pr view` / `pr list` / `pr checks` / `issue view` / `run view` / `run list`、`gh api` の GET など。`isGhRead`）だけで、GitHub が `HTTP 502` / `503` / `504`（2026-10-12 の Partially Degraded の間の `504 Gateway Timeout` で、#3587・#3618・#3588 の merge-pr.mjs が計 10 回以上 exit 1 で止まった）を返したときと、接続が切れたとき（connection reset・i/o timeout など）だけ、10 秒・30 秒・60 秒あけて最大 4 回まで呼び直す。呼び直すたびに stderr へ `gh <サブコマンド>: <gh の 1 行目> — retrying in <秒>s (attempt <n>/4)` を出す。4xx（404・422・401 など）や本当の失敗（マージできない・チェックの待ち中の exit 8）は呼び直さず、今までどおりそのまま止まる。4 回とも 5xx なら最後の答えで今までどおり止まるので、外側での再試行は GitHub の障害が数分続いたときだけでよい。
 
-書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR が今の HEAD を指しているか、`pr merge` は PR が `MERGED` で head が今の HEAD か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る前に試行番号が読めなかったときは受理と判断しない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいない（または確かめる読み取りも失敗した）ときは `— not sent again; it did not go through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
+例外は publish と merge の表の関門（`table-permit.mjs`、上の「6-2 publish と merge の直前の表の関門」）: 関門の読み（`gh pr view`・`gh pr list --state open`）は `withGhRetry` で包まない run で読み、5xx・接続エラーのときは関門が試みを最初からやり直す（読んだ値は全部捨て、同じ 10・30・60 秒・最大 4 回）。関門の後の `pr create`・`pr merge` の確かめと書いた後の view も包まない run で 1 回だけ読み、読めなければ確かめられなかったとして止まる（記録しない）。
+
+書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR の一覧がちょうど 1 件で、その base と head が create の許可証の base・push した SHA と同じか、`pr merge` は PR が `MERGED` で head が merge の許可証の SHA（`--match-head-commit` に渡した `pin.head`）か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る前に試行番号が読めなかったときは受理と判断しない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいない（または確かめる読み取りも失敗した）ときは `— not sent again; it did not go through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
 
 ## 6-2 Unit Tests と Build を待つ例外
 

@@ -11,9 +11,19 @@ export const DEVELOP = 'd'.repeat(40);
 /** The tree `git merge-tree --write-tree` answers (#4076). */
 export const MERGE_TREE = '9'.repeat(40);
 
-export type Pr = { number: number; state: 'OPEN' | 'MERGED' | 'CLOSED'; headRefOid: string; url: string; title: string; headRefName: string; baseRefName: string };
+export type Pr = {
+  number: number;
+  state: 'OPEN' | 'MERGED' | 'CLOSED';
+  headRefOid: string;
+  url: string;
+  title: string;
+  headRefName: string;
+  baseRefName: string;
+  /** #4664 PR-2b β: the gate reads it (openPr's default false). */
+  isCrossRepository?: boolean;
+};
 export type Check = { name: string; bucket: string; link?: string };
-export type Call = { command: string; args: string[]; env?: Record<string, string> };
+export type Call = { command: string; args: string[]; env?: Record<string, string>; input?: string };
 
 export interface FakeState {
   head: string;
@@ -56,6 +66,16 @@ export interface FakeState {
   runStatus: Record<string, string>;
   /** `gh run view <id> --json attempt` by run id; 1 when absent. `gh run rerun` adds 1. */
   runAttempt: Record<string, number>;
+  /** `git remote get-url origin` (#4664 PR-2b β, H1); the default is --repo's default. */
+  originUrl?: string;
+  /** `git remote get-url --push --all origin`, one per line; the default is [originUrl]. */
+  pushUrls?: string[];
+  /** `git rev-parse --verify refs/remotes/…^{commit}` (the gate's base OID); the default answers like any rev-parse: `head`. */
+  baseOid?: string;
+  /** The SHAs successive refreshes (`git merge`) make, in order; HEAD_M once they run out. */
+  refreshHeads?: string[];
+  /** `git ls-tree` lists the table's marker in HEAD: the branch acts (table-judge actsOf true). */
+  markerPresent?: boolean;
 }
 
 export function fakeGit(overrides: Partial<FakeState> = {}) {
@@ -93,11 +113,16 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
 
   let pushed: string | null = null;
 
-  const run = (command: string, args: string[], opts: { cwd?: string; env?: Record<string, string> } = {}) => {
-    calls.push({ command, args, env: opts.env });
+  const run = (command: string, args: string[], opts: { cwd?: string; env?: Record<string, string>; input?: string } = {}) => {
+    calls.push({ command, args, env: opts.env, ...(opts.input !== undefined ? { input: opts.input } : {}) });
     if (command === 'git') {
       const sub = args.slice(2);
       const [verb] = sub;
+      if (verb === 'remote' && sub[1] === 'get-url') {
+        const origin = state.originUrl ?? 'https://github.com/Kewton/CommandMate.git';
+        return ok(`${sub.includes('--push') ? (state.pushUrls ?? [origin]).join('\n') : origin}\n`);
+      }
+      if (verb === 'rev-parse' && state.baseOid !== undefined && String(sub[sub.length - 1]).startsWith('refs/remotes/')) return ok(`${state.baseOid}\n`);
       if (verb === 'rev-parse') return ok(sub.includes('--abbrev-ref') ? `${state.branch}\n` : `${state.head}\n`);
       // dirty-tree reads `status --porcelain -z` (#4406): the fixture is written line by line and sent NUL-terminated.
       if (verb === 'status') return ok(sub.includes('-z') ? state.status.replace(/\n/g, '\0') : state.status);
@@ -116,9 +141,10 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
       if (verb === 'merge' && sub.includes('--abort')) return ok();
       if (verb === 'merge') {
         if (state.mergeConflict.length > 0) return failed('CONFLICT');
-        state.head = HEAD_M;
+        const made = state.refreshHeads?.shift() ?? HEAD_M;
+        state.firstParent = [`${made} ${state.refreshHeads === undefined ? HEAD_A : state.head} ${DEVELOP}`, ...state.firstParent];
+        state.head = made;
         state.behind = false;
-        state.firstParent = [`${HEAD_M} ${HEAD_A} ${DEVELOP}`, ...state.firstParent];
         return ok();
       }
       if (verb === 'grep') return state.markers ? ok(state.markers) : failed('', 1);
@@ -129,13 +155,15 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
         // What the refspec names, not what HEAD has become (#4162).
         pushed = sub[sub.length - 1].split(':')[0];
         for (const pr of state.prs) if (pr.state === 'OPEN' && pr.headRefName === state.branch) pr.headRefOid = pushed;
+        // The remote branch is where the push put it (#4664 PR-2b β: create's gate reads it, M2).
+        state.remoteHead = pushed;
         return ok();
       }
       if (verb === 'config') return state.configFails ? failed('error: could not lock config file') : ok();
       if (verb === 'ls-remote') return ok(`${state.remoteHead}\t${sub[sub.length - 1]}\n`);
       // The table's read layer (#4664 PR-2b α): no marker in HEAD (ls-tree lists nothing), the branch's
       // changes as `diff -z --name-status` NUL pairs, and no history of its own (the stage does not act).
-      if (verb === 'ls-tree') return ok('');
+      if (verb === 'ls-tree') return ok(state.markerPresent ? `100644 blob ${'1'.repeat(40)}\tscripts/orchestrate/table-gate.json\0` : '');
       if (verb === '-c' && sub.includes('diff') && sub.includes('-z') && sub.includes('--name-status')) {
         return ok(state.changed.map((file) => `M\0${file}\0`).join(''));
       }
@@ -146,7 +174,9 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
       const key = args.slice(0, 2).join(' ');
       if (key === 'pr list' && args.includes('--head')) {
         const branch = args[args.indexOf('--head') + 1];
-        return ok(JSON.stringify(state.prs.filter((pr) => pr.headRefName === branch)));
+        // `--state open` answers the open ones only, like gh (#4664 PR-2b β); `--state all` every one.
+        const open = args[args.indexOf('--state') + 1] === 'open';
+        return ok(JSON.stringify(state.prs.filter((pr) => pr.headRefName === branch && (!open || pr.state === 'OPEN'))));
       }
       if (key === 'pr list') return ok(JSON.stringify(state.otherOpen));
       if (key === 'pr create') {
@@ -154,6 +184,7 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
           number: state.createdNumber,
           state: 'OPEN',
           headRefOid: pushed ?? state.head,
+          isCrossRepository: false,
           url: `https://github.com/Kewton/CommandMate/pull/${state.createdNumber}`,
           title: args[args.indexOf('--title') + 1],
           headRefName: args[args.indexOf('--head') + 1],
@@ -219,6 +250,7 @@ export function openPr(overrides: Partial<Pr> = {}): Pr {
     title: 'feat(orchestrate): publish and merge (#3477)',
     headRefName: 'feature/3477-worktree',
     baseRefName: 'develop',
+    isCrossRepository: false,
     ...overrides,
   };
 }

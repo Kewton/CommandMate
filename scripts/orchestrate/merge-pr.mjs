@@ -92,6 +92,7 @@ import { itemProblem } from './execution-key.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
 import { readTableInput } from './table-read.mjs';
 import { readSeal, sealPath, sealStep4 } from './table-seal.mjs';
+import { originUrlProblem, recoverGate, tableGate } from './table-permit.mjs';
 import {
   BUILD_STEPS,
   TO_CI,
@@ -117,7 +118,6 @@ import {
   markerFiles,
   missingRecords,
   prsOfBranch,
-  pushHead,
   withGhRetry,
   workHeadOf,
 } from './pr-common.mjs';
@@ -424,7 +424,8 @@ export function main(argv, deps = {}) {
     error(`${invalid}\n${USAGE}`);
     return 2;
   }
-  const inner = { ...deps, run, error, log: deps.log ?? ((line) => console.log(line)), now: deps.now ?? (() => new Date()) };
+  // The table gate takes the raw run (#4664 PR-2b β, §3); runOne and runQueue pass it on in `...deps`.
+  const inner = { ...deps, run, gateRun: deps.run ?? defaultRun, error, log: deps.log ?? ((line) => console.log(line)), now: deps.now ?? (() => new Date()) };
   return o.entries ? runQueue(o, inner) : runOne(o, inner);
 }
 
@@ -471,6 +472,8 @@ function decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead,
  */
 export function mergeOne(o, deps) {
   const { sleep = defaultSleep, now = () => new Date(), run } = deps;
+  // The raw run for the table gate (C8): main's, or the run of a direct call.
+  const gateRun = deps.gateRun ?? deps.run;
   const findNaming = deps.findTestsNaming ?? findTestsNaming;
   const log = deps.log ?? ((line) => console.log(line));
   const error = deps.error ?? ((line) => console.error(line));
@@ -500,7 +503,18 @@ export function mergeOne(o, deps) {
   };
 
   try {
-    const branch = o.branch ?? git(run, o.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    // H1 (#4664 PR-2b β, §4): origin is --repo's, once per call, before step 1. A queue's merged entry
+    // (worktree `-`, K5) reads nothing local: only step 1's MERGED → recover goes through for it.
+    const noWorktree = o.worktree === '-';
+    if (!noWorktree) {
+      const origin = originUrlProblem(gateRun, o.worktree, o.repo);
+      if (origin) {
+        error(origin);
+        return 1;
+      }
+    }
+    // pin.branch: read once, here (T8).
+    const branch = o.branch ?? (noWorktree ? null : git(run, o.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).trim());
     const viewPr = (ref) =>
       ghJson(run, ['pr', 'view', String(ref), '--repo', o.repo, '--json', 'number,state,headRefOid,url,headRefName,title']);
     let pr;
@@ -523,6 +537,12 @@ export function mergeOne(o, deps) {
 
     // 1. Never merge twice: finish what a merged PR leaves (the record, the Issue).
     if (pr.state === 'MERGED') {
+      // The merged way's gate (#4664 PR-2b β, W45): merged on this base in this repository, or no record and no close.
+      const recovered = recoverGate({ run: gateRun, sleep, notice: error, repo: o.repo, issue, item, prNumber: pr.number, base: o.base });
+      if ('problem' in recovered) {
+        error(recovered.problem);
+        return 1;
+      }
       phase('close');
       const { records } = readRecords(o.runDir, o.issues);
       if (!findLatest(records, { issue, item, stage: 'merge', head: pr.headRefOid, result: 'ok' })) {
@@ -533,6 +553,10 @@ export function mergeOne(o, deps) {
     }
     if (pr.state !== 'OPEN') {
       error(`merge #${issue}: #${pr.number} is ${pr.state}, not open`);
+      return 1;
+    }
+    if (noWorktree) {
+      error(`table: K5 merge #${issue}: #${pr.number} is ${pr.state} and has no worktree (-) — only a merged entry goes through without one; nothing written`);
       return 1;
     }
 
@@ -698,10 +722,28 @@ export function mergeOne(o, deps) {
         return 1;
       }
     }
+    // The gate of this call (#4664 PR-2b β, §2-1): made once pin.head is known; the push and the merge
+    // are written with its permit's values only, and HEAD is checked at its first push only (H4).
+    const gate = tableGate({
+      run: gateRun,
+      sleep,
+      notice: error,
+      worktree: o.worktree,
+      runDir: o.runDir,
+      issues: o.issues,
+      repo: o.repo,
+      kind: 'merge',
+      pin: { issue, item: item ?? null, head, baseRef, branch },
+      target: { base: o.base, prNumber: pr.number },
+    });
     if (head !== pr.headRefOid) {
       phase('push');
-      const push = pushHead(run, o.worktree, { branch, head, sleep, notice: error });
-      if (push.status !== 0) throw new Error(`git push failed: ${(push.stderr || push.stdout).trim()}`);
+      const push = gate.perform('push');
+      if ('problem' in push) {
+        error(push.problem);
+        return 1;
+      }
+      if ('failed' in push) throw new Error(`git push failed: ${push.failed.stderr}`);
       log(`merge #${issue}: refresh=${refreshed ? 'merged' : 'unpushed'} marker=ok precheck=ok; pushed ${head.slice(0, 7)}`);
     }
 
@@ -735,11 +777,14 @@ export function mergeOne(o, deps) {
     let ciDeadline = null;
     let baseUnread = false;
     let verdict;
-    let title = pr.title;
     for (;;) {
       const current = viewPr(pr.number);
-      title = current.title ?? title;
       if (current.state === 'MERGED') {
+        const recovered = recoverGate({ run: gateRun, sleep, notice: error, repo: o.repo, issue, item, prNumber: pr.number, base: o.base });
+        if ('problem' in recovered) {
+          error(recovered.problem);
+          return 1;
+        }
         phase('close');
         record('merge', 'ok', current.headRefOid, `pr=#${pr.number} merged-elsewhere`, current.headRefOid === head ? workHead : null);
         log(`merge #${issue}: #${pr.number} was merged meanwhile — issue ${o.close}: ${closeIssue(pr.number)}`);
@@ -844,23 +889,17 @@ export function mergeOne(o, deps) {
     record('ci', 'ok', head, `checks=${verdict.summary} build=${needBuild ? 'pass' : 'precheck'} unit=${need.needUnit ? 'pass' : '-'}${o.last ? ' last=all-pass' : ''}`, workHead);
 
     // 6. Merge exactly this HEAD, then the Issue.
-    // The squash commit is named after the PR (publish-pr titles it), also over
-    // a fold or a refresh: the subject is the PR's own title, as read on the last look at it.
-    const subject = squashSubject(title, pr.number);
+    // The squash commit is named after the PR (publish-pr titles it), also over a fold or a refresh:
+    // the subject is the PR's own title, as the merge gate reads it.
     phase('merge');
-    const merged = ghWrite(run, [
-      'pr', 'merge', String(pr.number), '--repo', o.repo, '--squash', '--match-head-commit', head,
-      ...(subject ? ['--subject', subject] : []),
-    ], {
-      notice: error,
-      confirm: () => {
-        const after = viewPr(pr.number);
-        return after.state === 'MERGED' && after.headRefOid === head ? '' : null;
-      },
-    });
-    if (merged.status !== 0) {
+    const merged = gate.perform('merge');
+    if ('failed' in merged) {
       record('merge', 'fail', head, `pr=#${pr.number} gh-merge-failed`, workHead);
-      error(`merge #${issue}: gh pr merge failed: ${(merged.stderr || merged.stdout).trim()}`);
+      error(`merge #${issue}: gh pr merge failed: ${merged.failed.stderr}`);
+      return 1;
+    }
+    if ('problem' in merged) {
+      error(merged.problem);
       return 1;
     }
     record('merge', 'ok', head, `pr=#${pr.number} squash`, workHead);
