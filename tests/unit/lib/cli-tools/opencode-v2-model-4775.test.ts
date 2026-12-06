@@ -183,6 +183,7 @@ import { world, resetWorld, addPane, type Out } from '../../guards/send-fence-pr
 import { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
 import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
 import { forgetSessionLaunch, resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
+import { runWithSendTicket } from '@/lib/session/terminal-fence';
 import { classifySendFailure, clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { upsertWorktree } from '@/lib/db';
@@ -315,8 +316,8 @@ function pollWrapper(sim: PaneSim): void {
       row.tuis.push(content);
       sim.tuiAt = Date.now();
       sim.series = STORIES[row.story].tui;
-      // B10: the TUI exits before its first row.
-      if (STORIES[row.story].drop === 'tui') sim.exitAt = Date.now() + 200;
+      // B10: the (first) model TUI exits before its first row.
+      if (STORIES[row.story].drop === 'tui' && row.tuis.length === 1) sim.exitAt = Date.now() + 200;
       const pane = world.panes.get(sim.session);
       if (pane) pane.tool = 'opencode';
     }
@@ -361,6 +362,7 @@ function installWorld(): void {
     if (o.line.startsWith('new-session') || o.line.startsWith('kill-session')) {
       sim.tuiAt = null;
       sim.awaiting = null;
+      sim.exitAt = null;
       return;
     }
     if (!o.line.startsWith('send-keys')) return;
@@ -568,15 +570,41 @@ async function terminalSend(ctx: RowCtx): Promise<void> {
 }
 
 /**
+ * One request, as the send fence tells requests apart (B9e): `fn` runs under a ticket of its own, the way
+ * `POST /send`, the terminal route, a timer and a relay delivery each open one.
+ */
+function asRequest<T>(ctx: RowCtx, kind: 'resolved' | 'timer', fn: () => Promise<T>): Promise<T> {
+  return runWithSendTicket(
+    {
+      target: { worktreeId: ctx.wt, instanceId: INSTANCE, cliToolId: 'opencode-v2' },
+      resolvedBy: null,
+      kind,
+      confirm: () => null,
+      names: [ctx.session],
+    },
+    fn
+  );
+}
+
+/**
  * B9d: a later send without --model, through the row's caller (the route: `POST /send` with no model; the
  * terminal route; else the driver). The first send's `http` is kept.
  */
 async function plainSend(ctx: RowCtx, name: string): Promise<void> {
-  if (ctx.caller === 'direct') {
+  await viaSend(ctx, ctx.caller, name);
+}
+
+/** B9e: a plain send of another request, through `via` (a timer's and a relay's own ticket around the driver). */
+async function viaSend(ctx: RowCtx, via: Caller | 'timer' | 'relay', name: string): Promise<void> {
+  if (via === 'timer' || via === 'relay') {
+    await asRequest(ctx, via === 'timer' ? 'timer' : 'resolved', () => directSend(ctx, name));
+    return;
+  }
+  if (via === 'direct') {
     await directSend(ctx, name);
     return;
   }
-  const route = ctx.caller === 'route';
+  const route = via === 'route';
   const request = new Request(`http://localhost:3000/api/worktrees/${ctx.wt}/${route ? 'send' : 'terminal'}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -638,6 +666,49 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     if (second === null) await directSend(ctx, 'B');
     return;
   }
+  if (story.window !== 'none') {
+    // B9e: the request starts with the model; plain B (another request, through `story.window`) joins after the
+    // ID was handed (the record is there); the request's own send A goes after B.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const own = asRequest(ctx, 'resolved', async () => {
+      const ok = await start(ctx, story.model);
+      await gate;
+      if (ok) await directSend(ctx, 'A');
+    });
+    for (let i = 0; row !== null && row.handoffs.length === 0 && i < 600; i++) await delay(100);
+    const before = ctx.results;
+    ctx.results = [];
+    await viaSend(ctx, story.window, 'B');
+    const windowed = ctx.results;
+    ctx.results = before;
+    release();
+    await own;
+    ctx.results.push(...windowed);
+    return;
+  }
+  if (story.sequel === 'kill-late') {
+    // B10c: request A's launch (its TUI ends before its composer) is killed; request B starts again after
+    // 28.5 s, so A's readiness wait runs out (and A is refused) after B's record is there.
+    const first = asRequest(ctx, 'resolved', () => ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined)).then(
+      () => null,
+      (e: unknown) => e
+    );
+    for (let i = 0; row !== null && row.handoffs.length === 0 && i < 600; i++) await delay(100);
+    const lineA = row?.lineAt ?? Date.now();
+    await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
+    forgetSessionLaunch(ctx.session);
+    while (Date.now() - lineA < 28500) await delay(100);
+    await asRequest(ctx, 'resolved', async () => {
+      const error = await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
+        () => null,
+        (e: unknown) => e
+      );
+      if (error === null) await directSend(ctx, 'B');
+    });
+    ctx.start = outcomeOf(await first, 'ok');
+    return;
+  }
   if (story.sequel === 'join-launch') {
     // B7b: send B comes after the launch line, while the launch is still in flight.
     const first = ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
@@ -656,11 +727,19 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     await routeSend(ctx, story.model);
     launched = ctx.http?.status === 201 || (ctx.http?.status === 500 && ctx.http.code === null);
   } else {
-    launched = await start(ctx, story.model);
-    if (launched) {
-      if (ctx.caller === 'terminal') await terminalSend(ctx);
-      else await directSend(ctx, 'A');
-    }
+    let ok = false;
+    const first = async (): Promise<void> => {
+      ok = await start(ctx, story.model);
+      if (ok) {
+        if (ctx.caller === 'terminal') await terminalSend(ctx);
+        else await directSend(ctx, 'A');
+      }
+    };
+    // B9e / B9f: the direct caller's start and send are one request (a ticket), unless the row has none.
+    // The terminal caller's start has no request of its own; its send is the terminal route's.
+    if (ctx.caller === 'direct' && story.request) await asRequest(ctx, 'resolved', first);
+    else await first();
+    launched = ok;
   }
   if (story.sequel === 'plain-after') {
     // B10b: the refused launch's pane, then a send without --model.
@@ -705,7 +784,7 @@ async function runLaunch(r: Record<string, unknown>): Promise<LaunchObservation>
   const tool = new OpenCodeV2Tool();
   const ctx: RowCtx = { wt, caller, tool, session: tool.getSessionName(wt, INSTANCE), start: null, results: [], http: undefined };
   row = { story, lineAt: null, posts: [], gets: 0, lines: [], tuis: [], handoffs: [], listCalls: [], keys: [] };
-  if (caller === 'route' || caller === 'terminal') await setupDb(wt);
+  if (caller === 'route' || caller === 'terminal' || STORIES[story].window === 'terminal') await setupDb(wt);
   rowStart = Date.now();
   await drive(script(ctx, story));
   // The wrapper's next poll (every 100 ms): what was handed last is read too.

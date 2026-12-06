@@ -73,10 +73,21 @@
  *  - B9b a pane that held no model launch relaunches and sends as today (PR1's plain launch) ...
  *  - B9c ... and a launch without a model whose TUI exits before its composer goes on as today (brief §2.1: 「`--model`
  *        が無い起動は今のまま」): the start returns, and the send relaunches and sends.
+ *  - B9e the request is told by its ID (the send fence's ticket; `POST /send`, the terminal route, timers and relay
+ *        deliveries each open their own): a send of another request is never the `--model` request's own send,
+ *        whichever enters first. A plain send in the window (between the launch line and the request's own send),
+ *        through the terminal route, a timer's ticket or a relay's ticket, is today's even when it meets the
+ *        relaunch (it relaunches and sends), and the request's own send that comes after it still stops on the
+ *        relaunch: 0 keys, unconfirmed (brief §2.1 / §2.3 / §3; review r3 R3-1). The terminal caller's own send is
+ *        such a plain send (the terminal route is a request of its own): drop-ctrl-c × terminal relaunches and sends.
+ *  - B9f a launch made outside any request (no ticket: no request ID) has no own send: every send to it is plain,
+ *        and one that meets the relaunch relaunches and sends (the default chosen for an unknown ID; design doc).
  *  - B10 a model launch whose TUI does not show its composer after the ID was handed (it exited) is refused:
  *        `opencode-v2-model-launch-refused`, 0 keys (brief §2.3 / §3; review r1-b F1 (a)) ...
  *  - B10b ... and the refusal leaves no model launch behind: a send without `--model` after it is today's (it
- *        relaunches and sends; brief §2.1; review r2 R2-4).
+ *        relaunches and sends; brief §2.1; review r2 R2-4) — also a plain send that joined the launch in flight.
+ *  - B10c ... and only its own: a killed launch refused late does not forget the record of the launch sent again
+ *        after the kill; that launch's own send is checked before and after its keys (review r3 R3-2).
  *  - B11 the launch ends between the launch and the first key in three ways, each 0 keys and never `sent`:
  *        the server stops while the TUI stays (B2: the GET fails), the TUI exits before its composer (B10),
  *        a person's Ctrl-C after the composer ends the wrapper and its server (B9).
@@ -138,6 +149,8 @@ const NAME_SERIES: Series = [[0, NONE], [500, row(NAME_ROW)]];
 const UNAVAILABLE_SERIES: Series = [[0, NONE], [500, row(UNAVAILABLE_ROW)]];
 const UNAVAILABLE_THEN_NAME: Series = [[0, NONE], [500, row(UNAVAILABLE_ROW)], [1000, row(NAME_ROW)]];
 const ROWLESS_SERIES: Series = [[0, NONE], [500, BOOT]];
+/** B10c: the successor's TUI, whose row comes after the killed launch's readiness wait ran out. */
+const SLOW_NAME_SERIES: Series = [[0, NONE], [5000, row(NAME_ROW)]];
 
 export type GetAnswer = 'match' | 'mismatch' | 'fail' | 'other-id' | 'match-500';
 export type PostAnswer =
@@ -172,7 +185,11 @@ export interface Story {
   /** The screens of a TUI opened by the model launch, from its start. */
   tui: Series;
   staleFile: boolean;
-  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after';
+  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after' | 'kill-late';
+  /** B9e: a plain send of another request in the window, and its path. */
+  window: 'none' | 'terminal' | 'timer' | 'relay';
+  /** B9f: whether the direct caller's start and send run as one request (a ticket); false: no request ID. */
+  request: boolean;
   /** How the launch ends between the launch and the first key (B11). */
   drop: 'none' | 'serve' | 'tui' | 'ctrl-c';
 }
@@ -193,6 +210,8 @@ const BASE: Story = {
   staleFile: false,
   sequel: 'none',
   drop: 'none',
+  window: 'none',
+  request: true,
 };
 
 const STORY_DEFS = {
@@ -244,6 +263,12 @@ const STORY_DEFS = {
   'kill-relaunch': { ...BASE, post: 'fail-after-relaunch', sequel: 'kill-relaunch' },
   'plain-tui-exits': { ...BASE, model: null, drop: 'tui' },
   'drop-tui-then-plain': { ...BASE, drop: 'tui', sequel: 'plain-after' },
+  'window-terminal-drop': { ...BASE, drop: 'ctrl-c', window: 'terminal' },
+  'window-timer-drop': { ...BASE, drop: 'ctrl-c', window: 'timer' },
+  'window-relay-drop': { ...BASE, drop: 'ctrl-c', window: 'relay' },
+  'window-refused': { ...BASE, drop: 'tui', window: 'timer' },
+  'kill-late-refusal': { ...BASE, drop: 'tui', tui: SLOW_NAME_SERIES, gets: ['match', 'mismatch'], sequel: 'kill-late' },
+  'no-request-drop': { ...BASE, drop: 'ctrl-c', request: false },
   'join-model-launch': { ...BASE, sequel: 'join-launch' },
 } satisfies Record<string, Story>;
 
@@ -270,9 +295,21 @@ export function excludedLaunchPair(r: { caller: Caller; story: StoryId }): boole
   return r.caller === 'terminal' && !TERMINAL_STORIES.has(r.story);
 }
 
-/** A7b / B7b: the kill, or the second send, comes while a driver start is in flight; every caller reaches it the same way. */
+/** Stories the direct caller drives by hand: a kill, a second request or no request while a driver start is in flight. */
+const DIRECT_ONLY: ReadonlySet<StoryId> = new Set<StoryId>([
+  'kill-relaunch',
+  'join-model-launch',
+  'window-terminal-drop',
+  'window-timer-drop',
+  'window-relay-drop',
+  'window-refused',
+  'kill-late-refusal',
+  'no-request-drop',
+]);
+
+/** A7b / B7b / B9e / B9f / B10c: every caller reaches the driver start the same way. */
 export function excludedKillRelaunch(r: { caller: Caller; story: StoryId }): boolean {
-  return (r.story === 'kill-relaunch' || r.story === 'join-model-launch') && r.caller !== 'direct';
+  return DIRECT_ONLY.has(r.story) && r.caller !== 'direct';
 }
 
 export type Outcome = 'ok' | 'sent' | { state: string; reason: string };
@@ -394,7 +431,31 @@ function build(s: Story): Built {
       keys: [...EXIT_KEYS, ...b.keys],
     };
   }
+  if (s.sequel === 'kill-late') {
+    // B10c: A (its TUI ended before its composer) is killed; B, sent again late, opens on its own conversation.
+    // A's refusal comes after B's record; B's own send is checked (and the GET after its keys reads another model).
+    const post = { model: { ...MODEL_OBJECT }, directory: 'WORKTREE', type: 'application/json' };
+    return {
+      lines: [true, true],
+      posts: [post, { ...post, model: { ...MODEL_OBJECT } }],
+      tuis: [SESSION_ID, SESSION_ID],
+      handoffs: [SESSION_ID, SESSION_ID],
+      first: { start: LAUNCH_REFUSED, send: null },
+      sequel: [{ send: 'B', outcome: AFTER_SEND }],
+      keys: [...EXIT_KEYS, ...BODY('B')],
+    };
+  }
   const launch = modelLaunch(s);
+  if (launch.ok && s.window !== 'none') {
+    // B9e: plain B (another request) joined the launch in flight; it never takes the request's mark.
+    const relaunched = { ...launch, lines: [...launch.lines, false], tuis: [...launch.tuis, null] };
+    if (s.drop === 'tui') {
+      // B10b: the launch is refused; B relaunches and sends.
+      return { ...relaunched, first: { start: LAUNCH_REFUSED, send: null }, sequel: [{ send: 'B', outcome: 'sent' }], keys: BODY('B') };
+    }
+    // B9e: B met the relaunch and sent; the request's own send A, after it, stops on that relaunch.
+    return { ...relaunched, first: { start: 'ok', send: SESSION_UNCONFIRMED }, sequel: [{ send: 'B', outcome: 'sent' }], keys: BODY('B') };
+  }
   if (launch.ok && s.sequel === 'join-launch') {
     // B7b: send B joined the launch in flight; there is no send A.
     const b = checkedSend(s, 'B', 0, 1);
@@ -418,6 +479,10 @@ function build(s: Story): Built {
   if (s.drop === 'serve') {
     // B2 / B11: the server stopped, the TUI stays: the GET right before the first key fails.
     return { ...launch, first: { start: 'ok', send: SESSION_UNCONFIRMED }, sequel: [], keys: [] };
+  }
+  if (s.drop === 'ctrl-c' && !s.request) {
+    // B9f: no request ID, no own send: the send relaunches and sends.
+    return { ...launch, lines: [...launch.lines, false], tuis: [...launch.tuis, null], first: { start: 'ok', send: 'sent' }, sequel: [], keys: BODY('A') };
   }
   if (s.drop === 'ctrl-c') {
     // B9 / B11: the wrapper ended; the send's relaunch (no model) opens a TUI on the default model: nothing typed.
@@ -465,6 +530,10 @@ export function expectedLaunch(r: Record<string, unknown>): LaunchObservation {
     return { ...base, start: b.first.start, results: [...results, ...b.sequel] };
   }
   if (caller === 'terminal') {
+    if (s.drop === 'ctrl-c') {
+      // B9e: the terminal route's send is a request of its own (plain): it relaunches and sends.
+      return { ...base, keys: BODY('A'), start: b.first.start, results: b.sequel, http: { status: 200, code: null, sendOutcome: null, sendState: null, recorded: null } };
+    }
     const failed = b.first.send !== 'sent';
     return {
       ...base,
