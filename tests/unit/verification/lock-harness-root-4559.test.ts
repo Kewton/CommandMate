@@ -1,0 +1,196 @@
+/**
+ * #4559 PR-3a (C15 decision 5): the harness's `take` (lock-4288-harness.ts) gives the JS / TS
+ * implementations the env's CM_VERIFY_LOCK_ROOT = its `root`, as bash has it in its child's env — so the
+ * generations of a lock under `root` are `root`'s own (<root>/<name>.gen), never a chain under the machine-lock
+ * root the env named before the call (tests/setup.ts's pid root: <that root>/by-path/<hash>.gen). The env is
+ * put back on every way out of take (try/finally): acquired, refused, an unknown, the acquisition's throw,
+ * between's throw, keep, a nested take. The table is the oracle (lock-harness-root-4559.oracle.ts).
+ *
+ * The env is read where the implementation reads it: in the fault seam (called during the acquisition) and in
+ * between.fn (after it, before the release) — a module wrapper adds a recording fault seam to each JS call
+ * (it answers what the take's own seam answers, nothing when it has none). Everything is under a private
+ * directory (the root, another machine-lock root, a private HOME for the unset env); nothing of ~/.commandmate.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { ROWS, ROW_COUNT, type Row } from './lock-harness-root-4559.oracle';
+
+const ENV_KEY = 'CM_VERIFY_LOCK_ROOT';
+const UNSET = '<unset>';
+const envNow = (): string => (ENV_KEY in process.env ? String(process.env[ENV_KEY]) : UNSET);
+
+/** What the wrapped seams saw: one entry per call of the fault seam, tagged with the phase of the row. */
+const probe = { phase: 'outer', fault: [] as { phase: string; env: string }[] };
+
+type FaultFn = (point: string, target: string, count: number) => string | null | undefined;
+const recording = (own?: FaultFn): FaultFn => (point, target, count) => {
+  probe.fault.push({ phase: probe.phase, env: envNow() });
+  return own?.(point, target, count);
+};
+
+vi.mock('@/lib/verification/machine-lock', async (importOriginal) => {
+  const m = (await importOriginal()) as typeof import('@/lib/verification/machine-lock');
+  return {
+    ...m,
+    acquireMachineLock: (name: string, options: Parameters<typeof m.acquireMachineLock>[1]) =>
+      m.acquireMachineLock(name, { ...options, __testHooks: { ...(options.__testHooks ?? {}), fault: recording(options.__testHooks?.fault) } }),
+  };
+});
+vi.mock('../../../scripts/orchestrate/machine-lock-sync.mjs', async (importOriginal) => {
+  const m = (await importOriginal()) as Record<string, unknown> & { acquireMachineLockSync: (name: string, options: Record<string, unknown>) => unknown };
+  return {
+    ...m,
+    acquireMachineLockSync: (name: string, options: Record<string, unknown> & { hooks?: { fault?: FaultFn } }) =>
+      m.acquireMachineLockSync(name, { ...options, hooks: { ...(options.hooks ?? {}), fault: recording(options.hooks?.fault) } }),
+  };
+});
+
+import { HOST, lockOf, removeRoot, take, writeOwner, type TakeOptions, type TakeResult } from './lock-4288-harness';
+
+let base = '';
+const roots: string[] = [];
+const saved = { root: process.env[ENV_KEY], hasRoot: ENV_KEY in process.env, home: process.env.HOME, hasHome: 'HOME' in process.env };
+let ran = 0;
+
+const restoreEnv = (): void => {
+  if (saved.hasRoot) process.env[ENV_KEY] = saved.root;
+  else delete process.env[ENV_KEY];
+  if (saved.hasHome) process.env.HOME = saved.home;
+  else delete process.env.HOME;
+};
+
+afterEach(() => {
+  restoreEnv();
+  probe.phase = 'outer';
+  probe.fault = [];
+  for (const r of roots.splice(0)) removeRoot(r);
+  if (base) fs.rmSync(base, { recursive: true, force: true });
+  base = '';
+});
+
+afterAll(() => {
+  // Counted at run time: every row of the oracle ran its comparisons (never green on 0 rows).
+  expect(ran).toBe(ROWS.length);
+  expect(ROWS.length).toBe(ROW_COUNT);
+});
+
+const listing = (dir: string): string[] => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []);
+
+/** The env before the call, made for the row; answers the machine-lock root it names (<outer>). */
+function setBefore(row: Row): string {
+  switch (row.before) {
+    case 'setup': {
+      const v = process.env[ENV_KEY];
+      if (!v) throw new Error('tests/setup.ts set no CM_VERIFY_LOCK_ROOT');
+      return v;
+    }
+    case 'other': {
+      const other = path.join(base, 'other-machine-root');
+      fs.mkdirSync(other, { recursive: true });
+      process.env[ENV_KEY] = other;
+      return other;
+    }
+    case 'unset': {
+      const home = path.join(base, 'home');
+      fs.mkdirSync(home, { recursive: true });
+      process.env.HOME = home;
+      delete process.env[ENV_KEY];
+      if (os.homedir() !== home) throw new Error('os.homedir() does not follow HOME: the unset row would reach the real home');
+      return path.join(home, '.commandmate', 'locks');
+    }
+  }
+}
+
+const fill = (text: string, v: Record<string, string>): string => text.replace(/<(root|inner|name|before|outer)>/g, (_, k: string) => v[k]);
+
+describe('#4559 PR-3a: take gives the JS / TS implementations the env root of its root (table 1)', () => {
+  it.each(ROWS.map((r) => [r.id, r] as const))('%s', async (_id, row) => {
+    base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-harness-root-4559-'));
+    const root = fs.mkdtempSync(path.join(base, 'root-'));
+    const inner = fs.mkdtempSync(path.join(base, 'inner-'));
+    roots.push(root, inner);
+    const name = 'h4559';
+    const outer = setBefore(row);
+    const before = envNow();
+    const v = { root, inner, name, before, outer };
+    const outerByPath = path.join(outer, 'by-path');
+    const byPathBefore = listing(outerByPath);
+
+    const seenBetween: string[] = [];
+    const nested: { inInner: string[]; afterInner: string[]; innerResult: TakeResult | null } = { inInner: [], afterInner: [], innerResult: null };
+    const o: TakeOptions = {};
+    if (row.exit === 'refused') {
+      // A live holder (this process) by hand: every implementation answers held by it.
+      writeOwner(lockOf(root, name), { pid: process.pid, pgid: process.pid, host: HOST, token: 'HELD-4559', acquiredAt: Date.now() });
+    }
+    if (row.exit === 'unknown') o.fault = 'gen-root-mkdir=EIO';
+    if (row.exit === 'acquire-throw') o.fault = 'mkdir-lock=EIO';
+    if (row.exit === 'keep') o.keep = true;
+    if (row.impl !== 'bash') {
+      o.between = {
+        sh: '',
+        fn: () => {
+          seenBetween.push(envNow());
+          if (row.exit === 'between-throw') throw new Error('between threw (4559)');
+          if (row.exit === 'nested') {
+            // The inner take is the sync implementation (it runs to its end before take's promise is returned).
+            probe.phase = 'inner';
+            void take('sync', inner, 'inner4559', { between: { sh: '', fn: () => nested.inInner.push(envNow()) } }).then((r) => {
+              nested.innerResult = r;
+            });
+            probe.phase = 'outer';
+            nested.afterInner.push(envNow());
+          }
+        },
+      };
+    }
+
+    const envBefore = { ...process.env };
+    const r = await take(row.impl, root, name, o);
+    const envAfter = { ...process.env };
+    ran += 1;
+
+    const e = row.expect;
+    // The result's shape (text, not truth values).
+    expect({
+      acquired: r.acquired,
+      release: r.release,
+      heldBy: r.heldBy === null ? null : r.heldBy.includes(String(process.pid)) ? 'pid-of-this-process' : r.heldBy,
+      unknown: r.unknown,
+      error: r.error,
+    }).toEqual({
+      ...e.result,
+      unknown: e.result.unknown === null ? null : fill(e.result.unknown, v),
+      error: e.result.error === null ? null : fill(e.result.error, v),
+    });
+
+    // The env during the acquisition (every call of the fault seam, the first among them) and in between.
+    if (e.inFault === '<root>') {
+      const outerCalls = probe.fault.filter((c) => c.phase === 'outer').map((c) => c.env);
+      expect(outerCalls.length, 'the fault seam was called during the acquisition').toBeGreaterThan(0);
+      expect(outerCalls[0], 'the env root is set before the acquisition starts').toBe(root);
+      expect([...new Set(outerCalls)]).toEqual([root]);
+    }
+    if (e.inBetween === '<root>') expect(seenBetween).toEqual([root]);
+    if (e.inBetween === 'not-called') expect(seenBetween).toEqual([]);
+    if (e.nested) {
+      expect(nested.inInner, 'inside the inner take').toEqual([fill(e.nested.inInner, v)]);
+      expect(probe.fault.filter((c) => c.phase === 'inner').length).toBeGreaterThan(0);
+      expect([...new Set(probe.fault.filter((c) => c.phase === 'inner').map((c) => c.env))]).toEqual([inner]);
+      expect(nested.afterInner, 'back in the outer between after the inner take').toEqual([fill(e.nested.afterInner, v)]);
+      expect(nested.innerResult?.acquired).toBe(true);
+    }
+
+    // After: the env as before — the same value, or still absent (`in`, never '' or 'undefined').
+    expect(envNow()).toBe(fill(e.after, v));
+    expect(ENV_KEY in process.env).toBe(before !== UNSET);
+    if (e.wholeEnvSame) expect(envAfter).toEqual(envBefore);
+
+    // Where the generations are.
+    if (e.gen === '<root>/<name>.gen') expect(fs.existsSync(path.join(root, `${name}.gen`)), `${root}/${name}.gen`).toBe(true);
+    if (e.gen === 'none') expect(listing(root).filter((n) => n.endsWith('.gen'))).toEqual([]);
+    expect(listing(outerByPath).filter((n) => !byPathBefore.includes(n)), `added under ${outerByPath}`).toEqual(e.outerByPathAdded);
+  });
+});
