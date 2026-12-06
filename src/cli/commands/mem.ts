@@ -43,6 +43,8 @@ import {
   type MemWriteResponse,
 } from '../../types/mem';
 import { closeWhenKindsText } from '../../lib/handoff/close-when-kinds';
+import { promoteRefusalForReason } from '../../lib/promote/refusal-hints';
+import { MEM_HELP_LIMITS } from '../types/mem-limits';
 import { isMemSuggestHookEvent, MEM_SUGGEST_HOOK_EVENTS, type MemSuggestResponse } from '../../types/mem-suggest';
 
 const MEM_HELP = `
@@ -183,13 +185,13 @@ function toCliError(error: unknown): MemCliError {
  * Issue #4354: what to do about a refused promote destination (`invalid_promote_to`), by its reason.
  * Printed under the error line (the JSON carries the reason as it is).
  */
-export const PROMOTE_TO_REFUSAL_HINTS: Readonly<Record<string, string>> = {
-  agent_instructions:
-    "An agent's instruction file (CLAUDE.md, AGENTS.md, .claude/ and the like) cannot be a destination: a decision an agent wrote is data, not an instruction. Choose a document under docs/ (path:docs/<name>.md) or issue:#N, and reflect it into the instruction file by hand.",
-  git_dir: 'A path under .git cannot be a destination. Choose a document under docs/ (path:docs/<name>.md) or issue:#N.',
-  not_markdown: 'A document destination must be a .md file (path:docs/<name>.md), or use issue:#N / pr:#N.',
-  destination_removal: 'A destination cannot be removed. Replace it with another one (--promote-to issue:#N, pr:#N or path:docs/<name>.md).',
-};
+export const PROMOTE_TO_REFUSAL_HINTS: Readonly<Record<string, string>> = Object.fromEntries(
+  // Issue #4421: the sentences live in the table the approval screen reads too (lib/promote/refusal-hints).
+  (['agent_instructions', 'git_dir', 'not_markdown', 'destination_removal'] as const).map((reason) => [
+    reason,
+    promoteRefusalForReason('invalid_promote_to', reason)!.en,
+  ])
+);
 
 /**
  * Issue #4354 PR1c (design §3.1): what to type next when a decision's destination or expiry is
@@ -203,11 +205,24 @@ export const DESTINATION_RULE_HINTS: Readonly<Record<string, string>> = {
     'An expiry is given only to a decision made as a grant. If you need a grant, make a new one: mem add --kind decision --expires-at <ISO 8601>.',
 };
 
+/**
+ * Issue #4421: one fixed example line for the `invalid_close_when` reasons a person meets first.
+ * The value that was refused is never echoed. (`bad_pr` and the others: #4764.)
+ */
+export const CLOSE_WHEN_HINTS: Readonly<Record<string, string>> = {
+  required: 'This kind needs --close-when. If its end cannot be written as a type, use --close-when manual.',
+  bad_issue: 'Write an Issue as issue:#123 (or issue:owner/repo#123, issue:host/owner/repo#123), with nothing after the number.',
+};
+
+/** Issue #4421: where mem is turned on (exit 50). Fixed: the server and the repository are not filled in. */
+export const MEM_ENABLE_ON_SCREEN_HINT = 'mem is turned on on the screen only: Repositories → mem（<server>/repositories/<id>/mem）';
+
 function hintOf(body: Record<string, unknown>): string | undefined {
   const reason = typeof body.reason === 'string' ? body.reason : undefined;
   if (body.code === 'invalid_promote_to' && reason) return PROMOTE_TO_REFUSAL_HINTS[reason];
   if (body.code === 'destination_required') return DESTINATION_RULE_HINTS.destination_required;
-  if (body.code === 'invalid_close_when' && reason) return DESTINATION_RULE_HINTS[reason];
+  if (body.code === 'invalid_close_when' && reason) return DESTINATION_RULE_HINTS[reason] ?? CLOSE_WHEN_HINTS[reason];
+  if (body.code === 'disabled') return MEM_ENABLE_ON_SCREEN_HINT;
   return undefined;
 }
 
@@ -216,7 +231,13 @@ function report(error: MemCliError, json: boolean | undefined): never {
   if (json) {
     console.log(JSON.stringify(body, null, 2));
   } else {
-    const detail = [body.field ? `field=${String(body.field)}` : null, body.rule ? `rule=${String(body.rule)}` : null, body.reason ? `reason=${String(body.reason)}` : null]
+    const detail = [
+      body.field ? `field=${String(body.field)}` : null,
+      body.rule ? `rule=${String(body.rule)}` : null,
+      body.reason ? `reason=${String(body.reason)}` : null,
+      // Issue #4421: the limit a too_long was judged by (a number the server gives; never the text).
+      typeof body.limit === 'number' ? `limit=${body.limit}` : null,
+    ]
       .filter(Boolean)
       .join(' ');
     console.error(`Error: ${String(body.code)}: ${String(body.message ?? '')}${detail ? ` (${detail})` : ''}`);
@@ -444,7 +465,8 @@ async function runSuggest(options: MemCommonOptions & MemCheckSuggestOptions): P
       const failure = toCliError(error);
       // off / derived: nothing on stdout, one line on stderr, 50 (as `mem check`).
       if (failure.body.code !== 'disabled') throw failure;
-      console.error(`mem is not enabled for this branch (mode ${String(failure.body.mode ?? 'off')}); nothing to suggest`);
+      // Issue #4421: still one line (the hint of where it is turned on goes on the same line).
+      console.error(`mem is not enabled for this branch (mode ${String(failure.body.mode ?? 'off')}); nothing to suggest. ${MEM_ENABLE_ON_SCREEN_HINT}`);
       return failure.exitCode;
     }
     if (result.discarded) console.error(`The state changed while this was read (${result.discarded}); run it again.`);
@@ -460,7 +482,7 @@ export function createMemCommand(): Command {
   withTargetOptions(
     mem
       .command('now <text>')
-      .description("Replace your session's now (its #2427 note)")
+      .description(`Replace your session's now (its #2427 note). The text: at most ${MEM_HELP_LIMITS.nowText} characters`)
       .option('--close-when <cond>', 'When it closes (default: replaced by the next now)')
       .option('--evidence <ref>', 'path:<rel>[:<line>] | commit:<sha> | issue:#N | pr:#N | url:https://… (repeatable)', collect),
     true
@@ -482,8 +504,8 @@ export function createMemCommand(): Command {
       .command('add')
       .description('Add one item')
       .requiredOption('--kind <kind>', MEM_KINDS.filter((kind) => kind !== 'now').join(' | '))
-      .option('--text <text>', 'The text')
-      .option('--stdin', 'Read the text from stdin')
+      .option('--text <text>', `The text (at most ${MEM_HELP_LIMITS.text} characters)`)
+      .option('--stdin', `Read the text from stdin (at most ${MEM_HELP_LIMITS.text} characters)`)
       .option('--close-when <cond>', closeWhenKindsText().option)
       .option('--expires-at <ts>', "A decision's expiry (ISO 8601 with an offset): a grant when there is no destination, then 5 minutes to 7 days ahead")
       .option('--promote-to <dest>', 'Where a decision is to be recorded: path:<rel> | issue:#N | pr:#N')
@@ -536,8 +558,8 @@ export function createMemCommand(): Command {
       .command('update <id>')
       .description('Change an item you wrote, against the version you read')
       .requiredOption('--if-version <n>', 'The version you read')
-      .option('--text <text>', 'The new text')
-      .option('--stdin', 'Read the new text from stdin')
+      .option('--text <text>', `The new text (at most ${MEM_HELP_LIMITS.text} characters; ${MEM_HELP_LIMITS.nowText} for a now)`)
+      .option('--stdin', `Read the new text from stdin (at most ${MEM_HELP_LIMITS.text} characters; ${MEM_HELP_LIMITS.nowText} for a now)`)
       .option('--close-when <cond>', 'The new condition')
       // Issue #4354 PR1c: a grant's new expiry; whether this decision takes one is the server's rule.
       .option('--expires-at <ts>', "A grant's new expiry (ISO 8601 with an offset; 5 minutes from now to 7 days after its creation)")
