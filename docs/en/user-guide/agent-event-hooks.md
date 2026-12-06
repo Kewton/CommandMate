@@ -436,8 +436,14 @@ whole machine.** copilot has no equivalent of `--settings`, so there is no per-l
   when the POST fails, so a server that is down cannot stop a turn.
 - **`.commandcode/` is not git-ignored** (`git status` reports `?? .commandcode/`). This is not
   something CommandMate introduces: Command Code writes `.commandcode/taste/taste.md` itself on the
-  first launch. Add `.commandcode/` to `.gitignore` if it is in the way — the same treatment
-  gemini's `.gemini/` gets.
+  first launch. To keep it out of the way, add only the two paths Command Code writes on its own to
+  `.gitignore` — the machine-local settings file and the taste directory:
+  `/.commandcode/settings.local.json` and `/.commandcode/taste/`. Do not add `/.commandcode/`: the
+  contract's scope check and work-evidence already discount those two paths when they are untracked
+  (Issue #3126), and ignoring the whole directory would also hide a Skill or a command a task may
+  legitimately change. If an earlier version of this guide had you add `/.commandcode/`, replace
+  that one line with the two above; the files it was hiding show up in `git status` again. This is
+  the same treatment gemini's `.gemini/` gets.
 
 ---
 

@@ -368,7 +368,7 @@ commandmate instances <worktree-id>                       # which instances the 
 commandmate skill status cmate-delegate --worktree <worktree-id>
 commandmate skill status cmate-orchestrate --worktree <worktree-id>   # from Stage 4
 ls .commandmate/verify.yaml                                # from Stage 5
-git check-ignore -v .commandcode/ .claude/skills/cmate-x/ .agents/skills/cmate-x/   # each path should print a rule
+git check-ignore -v .commandcode/settings.local.json .commandcode/taste/taste.md .claude/skills/cmate-x/ .agents/skills/cmate-x/   # each path should print a rule
 ```
 
 ### Run
@@ -388,13 +388,18 @@ Bash(commandmate send <worktree-id>:*)
 Bash(commandmate ask <worktree-id>:*)
 ```
 
-4. Make git ignore what the Skills generate. Without this, the contract's scope gate (`requireScopeClean`) fails every task because those files appear as changes. Add these lines to the repository's `.gitignore` after the person agrees, and add only the ones for the agents they use:
+4. Make git ignore the files the tools write for themselves. Add these lines to the repository's `.gitignore` after the person agrees, and add only the ones for the agents they use:
 
 ```text
-/.commandcode/
+/.commandcode/settings.local.json
+/.commandcode/taste/
 /.claude/skills/cmate-*/
 /.agents/skills/cmate-*/
 ```
+
+The two `.commandcode` lines name only what Command Code writes on its own: its machine-local settings and its taste directory. The contract's scope gate (`requireScopeClean`) and work-evidence already discount these two when they are untracked (Issue #3126), so these lines keep them out of `git status` and out of an accidental commit rather than change a gate's verdict; do not ignore all of `.commandcode/`, because a Skill or a command a task may legitimately change would then never appear as work. The two Skill lines cover the Skill files an install leaves untracked: CommandMate discounts a Skill file only while a receipt vouches for its exact bytes, so an edited file or one the receipt does not list is counted as work and the scope gate fails without these lines. Keep them.
+
+**If an earlier version of this guide had you add `/.commandcode/`.** Replace that one line with the two `.commandcode` lines above. Files the whole-directory rule was hiding show up in `git status` again. This guide never rewrites the person's `.gitignore`; ask them before you change it.
 
 5. Write the roles into the instructions file that the sessions read (`CLAUDE.md`, `AGENTS.md` and so on). Use the templates in `team-roles.md`: one section each for the PM, the development lead and the worker. Then ask each session to run `commandmate whoami` (it prints the worktree, the instance id, the tool and the alias, not a role), compare the instance id with the role sections, and say in its own words which role it has.
 

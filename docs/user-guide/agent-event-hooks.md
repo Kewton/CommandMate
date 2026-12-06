@@ -461,8 +461,14 @@ deny ルールだけを外すスイッチは**用意していない**。構造�
   POST 失敗でも exit 0 で終わるので、サーバが落ちていてもターンは止まらない。
 - **`.commandcode/` は git の管理外にならない**（`git status` に `?? .commandcode/` と出る）。
   ただし Command Code 自身が初回起動で `.commandcode/taste/taste.md` を書くため、
-  この状況は CommandMate が作るものではない。気になる場合は利用者側で
-  `.commandcode/` を `.gitignore` に足す（gemini の `.gemini/` と同じ扱い）。
+  この状況は CommandMate が作るものではない。邪魔なら、Command Code が自分で書く 2 path
+  だけを `.gitignore` に足す — machine-local の設定ファイルと taste ディレクトリの
+  `/.commandcode/settings.local.json` と `/.commandcode/taste/` である。`/.commandcode/`
+  は足さない: 契約の scope 検査と work-evidence は、この 2 path を未追跡のときだけ既に
+  除外しており（Issue #3126）、ディレクトリ丸ごとを無視すると、タスクが正当に変えてよい
+  Skill やコマンドまで見えなくなる。前の案内で `/.commandcode/` を足したなら、その 1 行を
+  上の 2 行に置き換える。隠れていたファイルが `git status` に戻る。gemini の `.gemini/`
+  と同じ扱いである。
 
 ---
 
