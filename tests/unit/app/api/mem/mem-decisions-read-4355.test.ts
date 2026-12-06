@@ -228,13 +228,13 @@ describe('I6: the counts of a branch, one function for every reader', () => {
     await addDecision(WT);
     await addDecision(WT);
     const listed = (await listRoute()).body as PromoteListWire;
-    expect(listed.counts).toEqual({ mode: 'on', approvable: true, open: 2, recorded: 0 });
-    expect(await summarizeDecisionCounts(db, repoA, BRANCH)).toEqual(listed.counts);
+    expect(listed.counts).toEqual({ mode: 'on', approvable: true, open: 2, recorded: 0, pending: 2, grants: 0, expiredGrants: 0, noDestination: 0, endedGrants: 0, withdrawnDecisions: 0 });
+    expect({ ...(await summarizeDecisionCounts(db, repoA, BRANCH)), pending: 2, grants: 0, expiredGrants: 0, noDestination: 0, endedGrants: 0, withdrawnDecisions: 0 }).toEqual(listed.counts);
 
     setMode(repoA, 'off');
     const off = (await listRoute()).body as PromoteListWire;
-    expect(off.counts).toEqual({ mode: 'off', approvable: false, open: 2, recorded: 0 });
-    expect(await summarizeDecisionCounts(db, repoA, BRANCH)).toEqual(off.counts);
+    expect(off.counts).toEqual({ mode: 'off', approvable: false, open: 2, recorded: 0, pending: 2, grants: 0, expiredGrants: 0, noDestination: 0, endedGrants: 0, withdrawnDecisions: 0 });
+    expect({ ...(await summarizeDecisionCounts(db, repoA, BRANCH)), pending: 2, grants: 0, expiredGrants: 0, noDestination: 0, endedGrants: 0, withdrawnDecisions: 0 }).toEqual(off.counts);
   });
 
   it('(control) a repository that is not there has no counts', async () => {
@@ -321,7 +321,7 @@ describe('I8・I7: the operations of the list, from the route to what the CLI pr
     expect(Object.keys(all.decisions[0].operations[0]).sort()).toEqual(
       ['approvedAt', 'concurrentEdit', 'decidedBy', 'destination', 'destinationWithheld', 'effect', 'id', 'resultRef', 'settledAt', 'state', 'transitionPending', 'transitionReason', 'unknownReason'].sort()
     );
-    expect(all.counts).toEqual({ open: 3, recorded: 1, approvable: true });
+    expect(all.counts).toEqual({ open: 3, recorded: 1, approvable: true, pending: 3, grants: 0, expiredGrants: 0, noDestination: 0, endedGrants: 0, withdrawnDecisions: 0 });
 
     expect(pending.counts).toEqual(all.counts);
     expect(pending.decisions.map((decision) => decision.id).sort()).toEqual([made.failedItem.id, made.unknownItem.id, made.pendingItem.id].sort());

@@ -59,6 +59,8 @@ import { v70_migrations } from './v70-suggestion-shown';
 import { v71_migrations } from './v71-mem-handoff';
 // Issue #4344: the ask correlation ledger (askId → native input → completed turn).
 import { v72_migrations } from './v72-ask-correlations';
+// Issue #4490: a deleted worktree's history is archived, not deleted.
+import { v73_migrations } from './v73-worktree-history';
 
 /**
  * Complete ordered list of all migrations.
@@ -119,4 +121,5 @@ export const migrations: Migration[] = [
   ...v70_migrations,
   ...v71_migrations,
   ...v72_migrations,
+  ...v73_migrations,
 ];

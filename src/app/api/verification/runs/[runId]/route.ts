@@ -10,6 +10,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { worktreeDeletedBody } from '@/lib/db/archived-record';
+import { isArchivedWorktreeId } from '@/lib/db/migrations/worktree-archive';
 import { getVerificationRun } from '@/lib/db';
 import { createLogger } from '@/lib/logger';
 
@@ -29,6 +31,8 @@ export async function GET(
     if (!run) {
       return NextResponse.json({ error: 'Verification run not found' }, { status: 404 });
     }
+    // Issue #4490: the run of a deleted worktree is kept, not referenced.
+    if (isArchivedWorktreeId(run.worktreeId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
 
     return NextResponse.json({ run }, { status: 200 });
   } catch (error: unknown) {

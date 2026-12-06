@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
+import { liveWorktreeSql } from './migrations/worktree-archive';
 import type { WorktreeMemo } from '@/types/models';
 
 /**
@@ -194,6 +195,9 @@ export function updateMemo(
  *
  * @param db - Database instance
  * @param memoId - ID of the memo to delete
+ *
+ * Issue #4490: a row of a deleted worktree (archive ID) is history; a delete by
+ * id does not reach it.
  */
 export function deleteMemo(
   db: Database.Database,
@@ -201,7 +205,7 @@ export function deleteMemo(
 ): void {
   const stmt = db.prepare(`
     DELETE FROM worktree_memos
-    WHERE id = ?
+    WHERE id = ? AND ${liveWorktreeSql('worktree_id')}
   `);
 
   stmt.run(memoId);

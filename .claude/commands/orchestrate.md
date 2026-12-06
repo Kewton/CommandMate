@@ -728,7 +728,7 @@ done 3< "workspace/orchestration/runs/$DATE/assign.tsv"
 ```
 
 **assign.tsv を stdin で読まない**（2026-09-30 実測）: ループの中の `commandmatedev` が残りの行を消費する。雛形（fd 3）を stdin で読む形に戻さない。1 件ずつ送るときは各 `commandmatedev` に `</dev/null` を付ける。
-`task MISSING` が出たら、その Issue は送れていない。exit 40〜44 は下の「モデルの確認結果」、それ以外は `send-<issue>[.a<n>].err` を読み、3-1 の「冷間起動の失敗」に従って再送する。exit 1 で `send-init-*.err` に `composer NOT CLEAN` があれば、再送の前に人が入力欄を確かめて消す（再送の停止で kill され消える。#4476、workers.md の launch-worker の exit の表）。
+`task MISSING` や送信の失敗が出たら docs/orchestrate/workers.md#3-1-送信の結果が-missing-や失敗のとき を読み、その手順に従う。
 
 根拠: docs/orchestrate/workers.md#3-1-assigntsv-を-stdin-で読んで止まった実測
 
@@ -1104,7 +1104,7 @@ precheck の引数・再利用・取り込んだ HEAD の重い段を CI に任�
 
 ```bash
 node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" \
-  --issue "$issue" --worktree "$WT_DIR"            # 全チェックを待つ（--last も同じ）。閉じないときは --close -
+  --issue "$issue" --worktree "$WT_DIR"            # 全チェックを待つ（--last も同じ。正本: ci-merge.md 6-2）。閉じないときは --close -
 echo "exit=$?"   # 0 → マージ済み / 1 → 出力を読む / 2 → ツリーが汚れている / 3 → 保留 / 4 → develop が進んだ（3・4 は再実行で続きから） / 124 → --register-timeout か --ci-timeout 切れ、マージのロック待ち切れ
 node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" --queue "$MERGE_ISSUES"  # 4245,3883/d1,3883@3889
 ```

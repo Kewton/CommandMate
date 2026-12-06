@@ -34,6 +34,8 @@ import {
   type DailyAgentCostSummary,
 } from '@/lib/db/agent-session-cost-db';
 import { sampleAgentSessionCosts } from '@/lib/db/agent-session-cost-sampler';
+import { archivedWorktreeNames } from '@/lib/db/archived-record';
+import { isArchivedWorktreeId } from '@/lib/db/migrations/worktree-archive';
 import { getAllRepositories } from '@/lib/db/db-repository';
 import type { DailyReport } from '@/lib/db/daily-report-db';
 import { SUMMARY_GENERATION_TIMEOUT_MS, GIT_LOG_TOTAL_TIMEOUT_MS, ISSUE_FETCH_TOTAL_TIMEOUT_MS } from '@/config/review-config';
@@ -494,8 +496,10 @@ export async function collectOpencodeExportEntries(
   db: Database.Database,
   date: string
 ): Promise<{ entries: OpencodeExportEntry[]; skipped: number }> {
+  // Issue #4490: a session of a deleted worktree (archive ID) is not exported —
+  // its worktree is gone, as before #4490 when its row went with it.
   const opencodeSessions = getAgentSessionCostsByDate(db, date).filter(
-    (row) => row.cliToolId === OPENCODE_CLI_TOOL_ID
+    (row) => row.cliToolId === OPENCODE_CLI_TOOL_ID && !isArchivedWorktreeId(row.worktreeId)
   );
   // Issue #4712: no V1 rows means nothing to export, and the resolver must not
   // run — its `--version` probes are the whole cost, and there is no reason to
@@ -652,6 +656,10 @@ export async function generateDailySummary(
     for (const wt of allWorktrees) {
       worktreeMap.set(wt.id, wt.name);
     }
+    // Issue #4490: the messages above leave a deleted worktree out, as before
+    // (getMessagesByDateRange reads live worktrees only, r2 R7). The cost
+    // section below still counts it, by the branch the archive recorded with
+    // "（削除済み）", never as the raw `archived:<n>`.
 
     // 3. Collect commit logs from valid repositories (Issue #627, #632)
     const allRepositories = getAllRepositories(db);
@@ -749,6 +757,8 @@ export async function generateDailySummary(
     // trade the feature that exists for the one being added.
     try {
       const costSummary = getDailyAgentCostSummary(db, date);
+      const costIds = costSummary.worktrees.map((row) => row.worktreeId);
+      for (const [id, name] of archivedWorktreeNames(db, costIds)) worktreeMap.set(id, name);
       const costSection = buildAgentCostSection(costSummary, worktreeMap);
       if (costSection) {
         output = `${output}\n\n${costSection}`;

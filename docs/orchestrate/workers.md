@@ -376,3 +376,10 @@ S12 の手当て 3（人の承認 2026-11-27）。
 元の場所: [team.md](team.md) §8（#4546 で移した。文は元のまま）
 
 見張りは、セッションが動いていれば（`NOT_RUNNING` でなければ）担当（CLI）を問わず毎ポーリング `capture --pane` を読み、終わり方を pane の**全行**で判定する。許可のプロンプトも、その担当の既存の目印を pane にも当てて拾う（目印を持たない担当、たとえば codex は、サーバーの `isPromptWaiting` に任せる）。`capture --json` は状態・`promptData` などに併せて使うだけで、終わり方の判定には `content` / `realtimeSnippet` を使わない（どちらも窓で、Command Code は上から描くので余白になり、codex は下端の入力欄だけが入る。`--pane --tail N` の末尾 N 行も同じ理由で使わない）。行は照合の前に 1 つの正規化を通す（ANSI・右の差分のパネル `<文字><空白 2 つ以上>│ …`・前後の空白を落とす。行頭の返しの目印（集合は `.claude/skills/orchestrate-monitor/scripts/reply-markers.tsv`）は 1 つだけ剥がすので 1 行だけの返事も拾い、入力欄の `❯ DONE: …` は拾わない）。`--pane` の読み取りに失敗したら、失敗が続く間に 1 回だけ `WARN` を出す（読めたら張り直す）。
+
+## 3-1 送信の結果が MISSING や失敗のとき
+
+（本文中の「下」「3-1」は orchestrate.md の節）
+
+`task MISSING` が出たら、その Issue は送れていない。exit 40〜44 は下の「モデルの確認結果」、それ以外は `send-<issue>[.a<n>].err` を読み、3-1 の「冷間起動の失敗」に従って再送する。exit 1 で `send-init-*.err` に `composer NOT CLEAN` があれば、再送の前に人が入力欄を確かめて消す（再送の停止で kill され消える。#4476、workers.md の launch-worker の exit の表）。
+

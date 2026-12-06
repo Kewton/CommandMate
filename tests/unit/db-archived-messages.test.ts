@@ -22,6 +22,8 @@ import {
   ACTIVE_FILTER,
 } from '@/lib/db';
 import type { Worktree } from '@/types/models';
+import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 
 describe('Archived Messages (Issue #168)', () => {
   let db: Database.Database;
@@ -385,25 +387,50 @@ describe('Archived Messages (Issue #168)', () => {
   });
 
   describe('ON DELETE CASCADE still works', () => {
+    // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+    // (deleteWorktreesByIds) keeps the messages, moved to `archived:<n>`.
     it('should physically delete all messages (including archived) when worktree is deleted', () => {
       db.pragma('foreign_keys = ON');
+      const keepWorktreeId = 'test-worktree-kept';
+      upsertWorktree(db, {
+        id: keepWorktreeId,
+        name: 'Kept Worktree',
+        path: '/test/path/kept',
+        repositoryPath: '/test/repo',
+        repositoryName: 'TestRepo',
+        cliToolId: 'claude',
+      });
 
-      createMessage(db, {
+      const deleted = createMessage(db, {
         worktreeId: testWorktreeId,
         role: 'user',
         content: 'msg to cascade',
         timestamp: new Date(),
         messageType: 'normal',
       });
+      const kept = createMessage(db, {
+        worktreeId: keepWorktreeId,
+        role: 'user',
+        content: 'msg kept',
+        timestamp: new Date(),
+        messageType: 'normal',
+      });
 
       deleteAllMessages(db, testWorktreeId);
+      const keptBefore = db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(kept.id);
 
-      // Physically delete worktree
-      db.prepare('DELETE FROM worktrees WHERE id = ?').run(testWorktreeId);
+      deleteWorktreesByIds(db, [testWorktreeId]);
 
       const count = db.prepare('SELECT COUNT(*) as count FROM chat_messages WHERE worktree_id = ?')
         .get(testWorktreeId) as { count: number };
       expect(count.count).toBe(0);
+      const rows = db.prepare('SELECT id, worktree_id, archived FROM chat_messages WHERE id = ?')
+        .all(deleted.id) as Array<{ id: string; worktree_id: string; archived: number }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0].worktree_id).toMatch(/^archived:\d+$/);
+      expect(rows[0].archived).toBe(1);
+      expect(getWorktreeArchive(db, rows[0].worktree_id)?.originalWorktreeId).toBe(testWorktreeId);
+      expect(db.prepare('SELECT * FROM chat_messages WHERE id = ?').get(kept.id)).toEqual(keptBefore);
     });
   });
 });

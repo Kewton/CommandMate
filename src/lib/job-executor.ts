@@ -89,9 +89,9 @@ export function createExecutionLog(
   const id = randomUUID();
 
   db.prepare(`
-    INSERT INTO execution_logs (id, schedule_id, worktree_id, message, status, started_at, created_at)
-    VALUES (?, ?, ?, ?, 'running', ?, ?)
-  `).run(id, scheduleId, worktreeId, message, now, now);
+    INSERT INTO execution_logs (id, schedule_id, worktree_id, message, status, started_at, created_at, schedule_name)
+    VALUES (?, ?, ?, ?, 'running', ?, ?, (SELECT name FROM scheduled_executions WHERE id = ?))
+  `).run(id, scheduleId, worktreeId, message, now, now, scheduleId);
 
   return id;
 }
