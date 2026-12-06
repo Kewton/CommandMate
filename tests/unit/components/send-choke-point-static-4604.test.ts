@@ -30,10 +30,30 @@
  *   checks run before it hands the send over; that screen has no hold, and its retries keep the To and
  *   text the composer checked).
  * - `src/components/worktree/MobileTerminalTab.tsx` — the model picker's fixed command (no draft): 1.
+ *
+ * Issue #4622 (item 2): four regressions passed the r4 count — MS3 (a sender held as a value in another file and
+ * called outside the gate), MS4 (a new child of the tile calling `useOptimisticPaneMessages(`), an alias of the
+ * pane layer (`const usePane = useOptimisticPaneMessages`) and `postThroughGate` POSTing before its `checkGate`.
+ * The rules that see them are `./send-choke-point-scan-4622.ts` (value references anywhere in `src/`, the pane
+ * layer's callers pinned, the order inside `postThroughGate`, the function handed as `isSendHeld={…}`); each
+ * mutant is given to them as a string (no file of the repository is written), and an empty scan is red.
  */
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import {
+  applySenderMutant,
+  gateOrder,
+  paneLayerCalls,
+  readSrcFiles,
+  scanSenderShapes,
+  tileWiring,
+  valueReferences,
+  PINNED_PANE_LAYER_CALLS,
+  COMPOSER_FILE,
+  TILE_FILE,
+  type SenderMutant,
+} from './send-choke-point-scan-4622';
 
 const ROOT = join(__dirname, '..', '..', '..');
 const SRC = join(ROOT, 'src');
@@ -245,6 +265,52 @@ describe('[#4604+#4606 r4] every `/send` from a tile or a composer goes through 
     it('positive: an import that renames a sender', () => {
       const source = withExtra('').replace("import { worktreeApi } from '@/lib/api-client';", "import { worktreeApi as api } from '@/lib/api-client';");
       expect(outsideGate(source, 'sendThroughStaleTargetGate')).toContain('import renames worktreeApi');
+    });
+  });
+
+  describe('[#4622 item 2] the shapes the r4 count did not see', () => {
+    const real = readSrcFiles(ROOT);
+
+    it('the real `src/`: nothing found, over a scan that read the files the rules anchor on', () => {
+      expect(real.length).toBeGreaterThan(100);
+      expect(real.map((f) => f.file)).toEqual(expect.arrayContaining([TILE_FILE, COMPOSER_FILE, ...Object.keys(PINNED_PANE_LAYER_CALLS)]));
+      expect(scanSenderShapes(real)).toEqual([]);
+      expect(paneLayerCalls(real)).toEqual(PINNED_PANE_LAYER_CALLS);
+    });
+
+    it.each<[SenderMutant, (files: ReturnType<typeof readSrcFiles>) => string[]]>([
+      ['MS3', (files) => valueReferences(files)],
+      ['MS4', (files) => scanSenderShapes(files)],
+      ['alias', (files) => valueReferences(files)],
+      ['checkGate-order', (files) => gateOrder(files.find((f) => f.file === COMPOSER_FILE)?.source)],
+      ['empty-scan', (files) => scanSenderShapes(files)],
+    ])('positive (%s, given as a string): found', (mutant, rule) => {
+      expect(rule(applySenderMutant(real, mutant)).length).toBeGreaterThan(0);
+      expect(scanSenderShapes(applySenderMutant(real, mutant)).length).toBeGreaterThan(0);
+    });
+
+    it('positive: the order — `checkGate` taken out of `postThroughGate` is found too', () => {
+      const composer = real.find((f) => f.file === COMPOSER_FILE)!.source;
+      const without = composer.replace('const gate = checkGate(key, unreadableYes);', 'const gate = { seen: null, ids: [] };');
+      expect(without).not.toBe(composer);
+      expect(gateOrder(without)).toEqual(['postThroughGate does not call checkGate']);
+    });
+
+    it('positive: the wiring — `isSendHeld={…}` handing a function that does not read the tile\'s holds is found', () => {
+      const tile = real.find((f) => f.file === TILE_FILE)!.source;
+      const rewired = tile.replace('isSendHeld={isSendHeld}', 'isSendHeld={() => false}');
+      expect(rewired).not.toBe(tile);
+      expect(tileWiring(rewired).length).toBeGreaterThan(0);
+      expect(tileWiring(tile)).toEqual([]);
+    });
+
+    it('negative: a value reference inside a comment, a type (`typeof`) or an import is not one', () => {
+      const source = [
+        "import { useOptimisticPaneMessages } from '@/hooks/useOptimisticPaneMessages';",
+        '// const usePane = useOptimisticPaneMessages;',
+        'type Options = Parameters<typeof sendMessageForHandoffPage>[3];',
+      ].join('\n');
+      expect(valueReferences([{ file: 'src/x.ts', source }])).toEqual([]);
     });
   });
 });

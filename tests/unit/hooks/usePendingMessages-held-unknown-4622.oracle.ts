@@ -36,7 +36,15 @@ export interface HeldUnknownObservation {
 
 const UNKNOWN_FAMILY: ReadonlySet<PrevOutcome> = new Set<PrevOutcome>(['unknown', 'held-unknown']);
 
-export function heldUnknownOracle(row: { prev: PrevOutcome; held: boolean; echo: boolean }): HeldUnknownObservation {
+export interface HeldUnknownRow {
+  prev: PrevOutcome;
+  held: boolean;
+  echo: boolean;
+}
+
+/** Takes a table row as the mouth hands it (`Record<string, unknown>`); its axes are {@link HeldUnknownRow}. */
+export function heldUnknownOracle(table: Record<string, unknown>): HeldUnknownObservation {
+  const row = table as unknown as HeldUnknownRow;
   const unknown = UNKNOWN_FAMILY.has(row.prev);
   if (!row.held) {
     return { status: 'sending', display: 'sending', gateHeld: false, postsAtHold: 2, reconciled: row.echo, postsAfterRetry: null };
@@ -58,8 +66,8 @@ export function heldUnknownOracle(row: { prev: PrevOutcome; held: boolean; echo:
  */
 export type StaticMutant = 'none' | 'MS3' | 'MS4' | 'alias' | 'checkGate-order' | 'empty-scan';
 
-export function staticMutantOracle(row: { mutant: StaticMutant }): { found: boolean } {
-  return { found: row.mutant !== 'none' };
+export function staticMutantOracle(table: Record<string, unknown>): { found: boolean } {
+  return { found: (table.mutant as StaticMutant) !== 'none' };
 }
 
 /**

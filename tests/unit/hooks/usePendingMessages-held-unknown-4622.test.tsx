@@ -38,6 +38,7 @@ import {
   type PrevOutcome,
   type StaticMutant,
 } from './usePendingMessages-held-unknown-4622.oracle';
+import { applySenderMutant, readSrcFiles, scanSenderShapes } from '../components/send-choke-point-scan-4622';
 
 const ROOT = join(__dirname, '..', '..', '..');
 const TO_X: OptimisticSendOptions = { cliToolId: 'codex', instanceId: 'codex-2' };
@@ -150,7 +151,7 @@ defineTableTest<HeldUnknownObservation>({
     held: { values: [false, true], neutral: false },
     echo: { values: [false, true], neutral: false },
   },
-  oracle: (row: TableRow) => heldUnknownOracle(row as { prev: PrevOutcome; held: boolean; echo: boolean }),
+  oracle: heldUnknownOracle,
   run: (row: TableRow) => runRow(row as { prev: PrevOutcome; held: boolean; echo: boolean }),
 });
 
@@ -159,13 +160,10 @@ defineTableTest<{ found: boolean }>({
   axes: {
     mutant: { values: ['none', 'MS3', 'MS4', 'alias', 'checkGate-order', 'empty-scan'], neutral: 'none' },
   },
-  oracle: (row: TableRow) => staticMutantOracle(row as { mutant: StaticMutant }),
+  oracle: staticMutantOracle,
   run: async (row: TableRow) => {
-    // Read through a name (not a literal) so a missing scanner fails these rows only, not the whole file.
-    const scanner = './../components/send-choke-point-scan-4622';
-    const scan = (await import(/* @vite-ignore */ scanner)) as typeof import('../components/send-choke-point-scan-4622');
-    const files = scan.applySenderMutant(scan.readSrcFiles(ROOT), (row as { mutant: StaticMutant }).mutant);
-    const violations = scan.scanSenderShapes(files);
+    const files = applySenderMutant(readSrcFiles(ROOT), (row as { mutant: StaticMutant }).mutant);
+    const violations = scanSenderShapes(files);
     return { found: violations.length > 0 };
   },
 });
@@ -195,6 +193,28 @@ describe('[#4622] around the table', () => {
     hook.rerender({ serverMessages: [echo('srv-1'), echo('srv-2')], timeoutMs: 60_000 });
     await wait(10);
     expect(hook.result.current.pending).toHaveLength(0);
+    expect(state.posts).toBe(2);
+  });
+
+  it('A1 (the send time kept): of two unknown rows, the older one — held on its confirmed resend — still takes the first echo', async () => {
+    const { state, sendFn } = gatedSend();
+    const hook = renderGated(sendFn);
+    state.answers = ['unknown'];
+    act(() => hook.result.current.sendOptimistic('hello', TO_X));
+    await wait(15);
+    state.answers = ['unknown'];
+    act(() => hook.result.current.sendOptimistic('hello', TO_X));
+    await wait(15);
+    const [older, newer] = hook.result.current.pending.map((p) => p.tempId);
+    expect(hook.result.current.pending.map((p) => p.status)).toEqual(['unknown', 'unknown']);
+    hook.rerender({ serverMessages: [], timeoutMs: 60_000 });
+    await wait(5);
+    state.held = true;
+    act(() => hook.result.current.retry(older!, { confirmedResend: true }));
+    await wait(10);
+    hook.rerender({ serverMessages: [echo('srv-1')], timeoutMs: 60_000 });
+    await wait(10);
+    expect(hook.result.current.pending.map((p) => p.tempId)).toEqual([newer]);
     expect(state.posts).toBe(2);
   });
 
