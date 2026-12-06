@@ -687,7 +687,19 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     ctx.results.push(...windowed);
     return;
   }
-  if (story.sequel === 'kill-late') {
+  if (story.sequel === 'kill-foreign-own') {
+    // B8b: one request: the launch, a stop, a TUI another hand brings up, then the request's own send.
+    await asRequest(ctx, 'resolved', async () => {
+      if (!(await start(ctx, story.model))) return;
+      await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
+      addPane(ctx.session, 'opencode');
+      sim.tuiAt = Date.now();
+      sim.series = [[0, { kind: 'row', row: NAME_ROW }]];
+      await directSend(ctx, 'B');
+    });
+    return;
+  }
+  if (story.sequel === 'kill-late' || story.sequel === 'kill-late-drop') {
     // B10c: request A's launch (its TUI ends before its composer) is killed; request B starts again after
     // 28.5 s, so A's readiness wait runs out (and A is refused) after B's record is there.
     const first = asRequest(ctx, 'resolved', () => ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined)).then(
@@ -699,6 +711,8 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
     forgetSessionLaunch(ctx.session);
     while (Date.now() - lineA < 28500) await delay(100);
+    // kill-late-drop: B's TUI ends at B's attach (A never attaches).
+    if (story.sequel === 'kill-late-drop') h.onAttach = () => endWrapper(sim);
     await asRequest(ctx, 'resolved', async () => {
       const error = await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, story.model ?? undefined).then(
         () => null,

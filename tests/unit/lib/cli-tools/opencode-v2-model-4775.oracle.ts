@@ -86,8 +86,13 @@
  *        `opencode-v2-model-launch-refused`, 0 keys (brief §2.3 / §3; review r1-b F1 (a)) ...
  *  - B10b ... and the refusal leaves no model launch behind: a send without `--model` after it is today's (it
  *        relaunches and sends; brief §2.1; review r2 R2-4) — also a plain send that joined the launch in flight.
+ *        A TUI that shows its composer only after the wait (slow, not exited) is refused the same way, and a
+ *        plain send to it after its composer shows is today's: unchecked, sent (no record of the refused launch).
  *  - B10c ... and only its own: a killed launch refused late does not forget the record of the launch sent again
- *        after the kill; that launch's own send is checked before and after its keys (review r3 R3-2).
+ *        after the kill; that launch's own send is checked before and after its keys (review r3 R3-2), and still stops
+ *        when it meets a relaunch (its wait is not the killed launch's to forget).
+ *  - B8b `killSession` forgets the launch's wait as well: the request's own send that comes after the kill, to a TUI
+ *        another hand brought up, is not checked (B8) and does not stop.
  *  - B11 the launch ends between the launch and the first key in three ways, each 0 keys and never `sent`:
  *        the server stops while the TUI stays (B2: the GET fails), the TUI exits before its composer (B10),
  *        a person's Ctrl-C after the composer ends the wrapper and its server (B9).
@@ -151,6 +156,8 @@ const UNAVAILABLE_THEN_NAME: Series = [[0, NONE], [500, row(UNAVAILABLE_ROW)], [
 const ROWLESS_SERIES: Series = [[0, NONE], [500, BOOT]];
 /** B10c: the successor's TUI, whose row comes after the killed launch's readiness wait ran out. */
 const SLOW_NAME_SERIES: Series = [[0, NONE], [5000, row(NAME_ROW)]];
+/** B10b: a TUI whose composer comes after the launch's readiness wait (about 31 s) ran out. */
+const LATE_COMPOSER_SERIES: Series = [[0, NONE], [35000, row(NAME_ROW)]];
 
 export type GetAnswer = 'match' | 'mismatch' | 'fail' | 'other-id' | 'match-500';
 export type PostAnswer =
@@ -185,13 +192,13 @@ export interface Story {
   /** The screens of a TUI opened by the model launch, from its start. */
   tui: Series;
   staleFile: boolean;
-  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after' | 'kill-late';
+  sequel: 'none' | 'second-send' | 'kill-foreign' | 'exit-plain' | 'kill-relaunch' | 'join-launch' | 'plain-after' | 'kill-late' | 'kill-late-drop' | 'kill-foreign-own';
   /** B9e: a plain send of another request in the window, and its path. */
   window: 'none' | 'terminal' | 'timer' | 'relay';
   /** B9f: whether the direct caller's start and send run as one request (a ticket); false: no request ID. */
   request: boolean;
   /** How the launch ends between the launch and the first key (B11). */
-  drop: 'none' | 'serve' | 'tui' | 'ctrl-c';
+  drop: 'none' | 'serve' | 'tui' | 'ctrl-c' | 'slow';
 }
 
 const BASE: Story = {
@@ -269,6 +276,9 @@ const STORY_DEFS = {
   'window-refused': { ...BASE, drop: 'tui', window: 'timer' },
   'kill-late-refusal': { ...BASE, drop: 'tui', tui: SLOW_NAME_SERIES, gets: ['match', 'mismatch'], sequel: 'kill-late' },
   'no-request-drop': { ...BASE, drop: 'ctrl-c', request: false },
+  'slow-refused-then-plain': { ...BASE, drop: 'slow', tui: LATE_COMPOSER_SERIES, gets: ['mismatch'], sequel: 'plain-after' },
+  'kill-late-drop': { ...BASE, drop: 'tui', tui: SLOW_NAME_SERIES, sequel: 'kill-late-drop' },
+  'kill-foreign-own': { ...BASE, gets: ['mismatch'], sequel: 'kill-foreign-own' },
   'join-model-launch': { ...BASE, sequel: 'join-launch' },
 } satisfies Record<string, Story>;
 
@@ -305,6 +315,8 @@ const DIRECT_ONLY: ReadonlySet<StoryId> = new Set<StoryId>([
   'window-refused',
   'kill-late-refusal',
   'no-request-drop',
+  'kill-late-drop',
+  'kill-foreign-own',
 ]);
 
 /** A7b / B7b / B9e / B9f / B10c: every caller reaches the driver start the same way. */
@@ -431,6 +443,19 @@ function build(s: Story): Built {
       keys: [...EXIT_KEYS, ...b.keys],
     };
   }
+  if (s.sequel === 'kill-late-drop') {
+    // B10c: as kill-late, and B's TUI ends at its attach: B's own send meets the relaunch and stops.
+    const post = { model: { ...MODEL_OBJECT }, directory: 'WORKTREE', type: 'application/json' };
+    return {
+      lines: [true, true, false],
+      posts: [post, { ...post, model: { ...MODEL_OBJECT } }],
+      tuis: [SESSION_ID, SESSION_ID, null],
+      handoffs: [SESSION_ID, SESSION_ID],
+      first: { start: LAUNCH_REFUSED, send: null },
+      sequel: [{ send: 'B', outcome: SESSION_UNCONFIRMED }],
+      keys: [...EXIT_KEYS],
+    };
+  }
   if (s.sequel === 'kill-late') {
     // B10c: A (its TUI ended before its composer) is killed; B, sent again late, opens on its own conversation.
     // A's refusal comes after B's record; B's own send is checked (and the GET after its keys reads another model).
@@ -455,6 +480,14 @@ function build(s: Story): Built {
     }
     // B9e: B met the relaunch and sent; the request's own send A, after it, stops on that relaunch.
     return { ...relaunched, first: { start: 'ok', send: SESSION_UNCONFIRMED }, sequel: [{ send: 'B', outcome: 'sent' }], keys: BODY('B') };
+  }
+  if (launch.ok && s.sequel === 'kill-foreign-own') {
+    // B8b: the request's launch, a stop, a TUI another hand brought up, then the request's own send: unchecked.
+    return { ...launch, first: { start: 'ok', send: null }, sequel: [{ send: 'B', outcome: 'sent' }], keys: [...EXIT_KEYS, ...BODY('B')] };
+  }
+  if (launch.ok && s.drop === 'slow') {
+    // B10b: the composer came after the wait: refused; a plain send after the composer is unchecked and sent.
+    return { ...launch, first: { start: LAUNCH_REFUSED, send: null }, sequel: [{ send: 'B', outcome: 'sent' }], keys: BODY('B') };
   }
   if (launch.ok && s.sequel === 'join-launch') {
     // B7b: send B joined the launch in flight; there is no send A.
