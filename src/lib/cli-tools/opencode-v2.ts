@@ -220,8 +220,7 @@ const modelLaunches = getOrInitGlobal('__opencodeV2ModelLaunches', () => new Map
 const ownSendWaits = getOrInitGlobal('__opencodeV2OwnSendWaits', () => new Map<string, OpencodeV2OwnSendWait>());
 
 /** Forget a pane's record and its wait, only while they are still `launch`'s (Issue #4775 PR2, review r3 R3-2). */
-function forgetModelLaunch(sessionName: string, launch: OpencodeV2ModelLaunch | undefined): void {
-  if (launch === undefined) return;
+function forgetModelLaunch(sessionName: string, launch: OpencodeV2ModelLaunch): void {
   if (modelLaunches.get(sessionName) === launch) modelLaunches.delete(sessionName);
   if (ownSendWaits.get(sessionName)?.launch === launch) ownSendWaits.delete(sessionName);
 }
@@ -497,7 +496,8 @@ export class OpenCodeV2Tool extends BaseCLITool {
       const ready = await this.waitForReady(sessionName);
       // Issue #4775 PR2: a TUI that never showed its composer on that conversation (it exited) is not
       // left for the send to relaunch on the default model.
-      if (plan !== null && !ready) {
+      // (`mine` is there exactly when `plan` is: the conversation's own steps throw otherwise.)
+      if (mine !== undefined && !ready) {
         // Nothing of this launch is left to check or to stop on — and nothing of a later launch is touched.
         forgetModelLaunch(sessionName, mine);
         throw modelLaunchRefusal('the TUI did not show its composer on the conversation');
