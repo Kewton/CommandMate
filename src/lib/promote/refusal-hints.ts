@@ -48,8 +48,9 @@ export const PROMOTE_REFUSAL_SENTENCES = {
   // The item and the target.
   ambiguous: "The repository's roots disagree on the branch's mem settings, or its registration is changing. Align the settings on Repositories → mem and try again.",
   item_gone: 'The decision is gone (removed or purged). Reload the list.',
-  item_closed: 'The decision is already closed, so it does not move. Use "the item will not follow" on the operation instead.',
-  item_open: 'The decision is still open, so there is nothing to acknowledge. Retry the transition instead.',
+  item_closed:
+    'The decision is already closed, so it does not move. Use "Treat as recorded (the outcome only; the closed item does not move)" on the operation instead.',
+  item_open: 'The decision is still open, so there is nothing to acknowledge. Use "Treat as recorded" on the operation instead.',
   target_not_found: 'The repository or the branch was not found. Reload the list.',
   not_registered: 'The repository has no registered worktree. Register it on Repositories, then reload the list.',
   // By the code, when the reason says nothing more.

@@ -45,6 +45,34 @@ describe('[#4421] mem.decisions.refusal keys', () => {
     expect(resolve(load('ja'), key)).toMatch(/手で反映/);
   });
 
+  it('a name a sentence quotes is a real label of the screen (mem.decisions.*, not the refusals)', () => {
+    const quoted = (text: string): string[] => [...text.matchAll(/"([^"]+)"|「([^」]+)」/g)].map((match) => match[1] ?? match[2]);
+    const labels = (node: unknown, out: Set<string>): Set<string> => {
+      if (typeof node === 'string') out.add(node);
+      else if (node && typeof node === 'object') for (const [key, value] of Object.entries(node)) if (key !== 'refusal') labels(value, out);
+      return out;
+    };
+    for (const locale of ['ja', 'en']) {
+      const dict = load(locale);
+      const known = labels(resolve(dict, 'mem.decisions'), new Set());
+      for (const id of IDS) {
+        for (const name of quoted(resolve(dict, `mem.decisions.refusal.${id}`) as string)) expect(known.has(name), `${locale} ${id}: ${name}`).toBe(true);
+      }
+    }
+    const enKnown = labels(resolve(load('en'), 'mem.decisions'), new Set());
+    for (const id of IDS) for (const name of quoted(PROMOTE_REFUSAL_SENTENCES[id])) expect(enKnown.has(name), `table ${id}: ${name}`).toBe(true);
+  });
+
+  it('item_closed names the acknowledgeItemClosed button, item_open the settleTransition one', () => {
+    for (const locale of ['ja', 'en']) {
+      const dict = load(locale);
+      expect(resolve(dict, 'mem.decisions.refusal.item_closed')).toContain(resolve(dict, 'mem.decisions.acknowledgeItemClosed') as string);
+      expect(resolve(dict, 'mem.decisions.refusal.item_open')).toContain(resolve(dict, 'mem.decisions.settleTransition') as string);
+    }
+    expect(PROMOTE_REFUSAL_SENTENCES.item_closed).toContain(resolve(load('en'), 'mem.decisions.acknowledgeItemClosed') as string);
+    expect(PROMOTE_REFUSAL_SENTENCES.item_open).toContain(resolve(load('en'), 'mem.decisions.settleTransition') as string);
+  });
+
   it('the failed line keeps its {code}', () => {
     expect(resolve(load('ja'), 'mem.decisions.failed')).toContain('{code}');
     expect(resolve(load('en'), 'mem.decisions.failed')).toContain('{code}');
