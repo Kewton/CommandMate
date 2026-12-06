@@ -206,7 +206,7 @@ interface OpencodeV2ModelLaunch {
  */
 interface OpencodeV2OwnSendWait {
   requestId: string;
-  launch: OpencodeV2ModelLaunch;
+  entry: OpencodeV2ModelLaunch;
 }
 
 declare global {
@@ -219,10 +219,10 @@ declare global {
 const modelLaunches = getOrInitGlobal('__opencodeV2ModelLaunches', () => new Map<string, OpencodeV2ModelLaunch>());
 const ownSendWaits = getOrInitGlobal('__opencodeV2OwnSendWaits', () => new Map<string, OpencodeV2OwnSendWait>());
 
-/** Forget a pane's record and its wait, only while they are still `launch`'s (Issue #4775 PR2, review r3 R3-2). */
-function forgetModelLaunch(sessionName: string, launch: OpencodeV2ModelLaunch): void {
-  if (modelLaunches.get(sessionName) === launch) modelLaunches.delete(sessionName);
-  if (ownSendWaits.get(sessionName)?.launch === launch) ownSendWaits.delete(sessionName);
+/** Forget a pane's record and its wait, only while they are still `entry`'s (Issue #4775 PR2, review r3 R3-2). */
+function forgetModelLaunch(sessionName: string, entry: OpencodeV2ModelLaunch): void {
+  if (modelLaunches.get(sessionName) === entry) modelLaunches.delete(sessionName);
+  if (ownSendWaits.get(sessionName)?.entry === entry) ownSendWaits.delete(sessionName);
 }
 
 /** The refusal of a `--model` launch (Issue #4775 PR2): nothing typed, the TUI not opened. */
@@ -490,7 +490,7 @@ export class OpenCodeV2Tool extends BaseCLITool {
         mine = { sessionId, model: plan.model, directory: worktreePath };
         modelLaunches.set(sessionName, mine);
         // Review r3 R3-1: only the request that asked for the model has an own send (no request ID: none).
-        if (requestId !== null) ownSendWaits.set(sessionName, { requestId, launch: mine });
+        if (requestId !== null) ownSendWaits.set(sessionName, { requestId, entry: mine });
       }
 
       const ready = await this.waitForReady(sessionName);
@@ -759,7 +759,7 @@ export class OpenCodeV2Tool extends BaseCLITool {
     // launch's wait holds, whichever send enters first; it takes the wait. Another request's send (no ID: none)
     // never does. Read before the relaunch below, which (without a model) forgets the record.
     const waiting = ownSendWaits.get(sessionName);
-    const own = waiting !== undefined && waiting.requestId === currentSendRequestId() ? waiting.launch : undefined;
+    const own = waiting !== undefined && waiting.requestId === currentSendRequestId() ? waiting.entry : undefined;
     if (own !== undefined) ownSendWaits.delete(sessionName);
 
     await this.requireSession('OpenCode V2', worktreeId, instanceId, { relaunch: true });
