@@ -63,6 +63,8 @@ export interface TakeOptions {
   /**
    * #4559 PR-3a: set CM_VERIFY_LOCK_ROOT to `root` for the take (ts / sync; bash's child has it already), so the
    * lock's generations are `root`'s own. Default: not set (the env as the caller has it, as before).
+   * Do not overlap takes with it: the ts branch keeps the env set across its await, so a take started meanwhile
+   * would read the other root. take throws on such an overlap (a take nested in `between` is not one).
    */
   rootEnv?: boolean;
   /** #4288 PR1a D3: the head takes out an owner-less, empty <lock> older than this (bash and sync JS; TS has no such option). */
@@ -97,8 +99,20 @@ export function faultFn(spec?: string): ((point: string, target: string) => stri
 /** The calls of the fault seam per point in the last JS take (TS / sync; bash's injection is by env). */
 export const lastFaultCalls = new Map<string, number>();
 
+/**
+ * #4559 PR-3a (review A-P2-1): the ts takes now waiting on their acquisition (across the await), all of them and
+ * those with rootEnv. A take that starts while a rootEnv take waits — or a rootEnv take that starts while any ts take
+ * waits — would see (or set) another take's env root, and the restores would not be last-in first-out: take throws.
+ */
+const awaiting = { all: 0, rootEnv: 0 };
+
 export async function take(impl: Impl, root: string, name: string, given: TakeOptions = {}): Promise<TakeResult> {
   const o: TakeOptions = { ...takeDefaults, ...given };
+  if (awaiting.rootEnv > 0 || (o.rootEnv === true && awaiting.all > 0)) {
+    throw new Error(
+      `take: takes overlap (${awaiting.rootEnv} rootEnv / ${awaiting.all} ts take(s) waiting on their acquisition; this one rootEnv=${o.rootEnv === true}) — the env root would be mixed; run them one after the other`,
+    );
+  }
   const budgetSec = o.budgetSec ?? 0;
   if (impl === 'bash') {
     const r = spawnSync('bash', ['-c', BASH_DRIVER, 'bash', o.bashScript ?? VERIFY_RUN, root, name, String(budgetSec)], {
@@ -145,7 +159,16 @@ export async function take(impl: Impl, root: string, name: string, given: TakeOp
   try {
     if (impl === 'ts') {
       try {
-        const r = await acquireMachineLock(name, { root, timeoutMs: budgetSec * 1000, pollIntervalMs: 20, __testHooks: fault ? { fault } : {} });
+        const rootEnvOn = o.rootEnv === true;
+        awaiting.all += 1;
+        if (rootEnvOn) awaiting.rootEnv += 1;
+        let r: Awaited<ReturnType<typeof acquireMachineLock>>;
+        try {
+          r = await acquireMachineLock(name, { root, timeoutMs: budgetSec * 1000, pollIntervalMs: 20, __testHooks: fault ? { fault } : {} });
+        } finally {
+          awaiting.all -= 1;
+          if (rootEnvOn) awaiting.rootEnv -= 1;
+        }
         if (!r.acquired) {
           const u = r.unknown ? `point=${r.unknown.point} path=${r.unknown.path} errno=${r.unknown.code}` : null;
           return { acquired: false, heldBy: r.heldBy, unknown: u, release: null, error: null, log: '' };

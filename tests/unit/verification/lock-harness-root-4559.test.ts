@@ -226,8 +226,8 @@ describe('#4559 PR-3a: take with rootEnv gives the JS / TS implementations the e
   // lock-extract-rmdir-4288's REAL failure row is skipped for root the same way (a 0555 directory is writable to root).
   const eaccesRows = ROWS.filter((r) => r.exit === 'eacces');
   if (isRoot) skippedRows += eaccesRows.length;
-  it.each(rows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row));
-  it.skipIf(isRoot).each(eaccesRows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row));
+  it.each(rows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row), REAL_SHELL_TEST_TIMEOUT_MS);
+  it.skipIf(isRoot).each(eaccesRows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row), REAL_SHELL_TEST_TIMEOUT_MS);
 
   it('every row that runs a take has the family budget (REAL_SHELL_TEST_TIMEOUT_MS), not the 5 s default', (ctx) => {
     const siblings = (ctx.task.suite?.tasks ?? []).filter((t) => t.type === 'test' && t.id !== ctx.task.id);

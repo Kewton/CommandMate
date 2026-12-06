@@ -165,7 +165,7 @@ describe('#4559 PR-3a: the legacy copies of the machine lock (table 2)', () => {
       expect(stray, r.stderr).toEqual([]);
       loads += 1;
       loaded.push(`${version}/${file}`);
-    });
+    }, REAL_SHELL_TEST_TIMEOUT_MS);
   });
 
   it('S26 positive control: the marks find the generation chain where it is (HEAD\'s sync JS and TS, and bash spellings)', () => {

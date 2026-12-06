@@ -50,13 +50,21 @@ export function pinnedBytes(version: string, file: string): Buffer {
   return bytes;
 }
 
+/** `source` under `dir`; throws when it leaves `dir` (`..`, an absolute path): a copy is never written outside. */
+export function targetWithin(dir: string, source: string): string {
+  const target = path.resolve(dir, source);
+  const rel = path.relative(path.resolve(dir), target);
+  if (path.isAbsolute(source) || rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`legacy copy source outside ${dir}: ${source}`);
+  return target;
+}
+
 /** A version's copies written out under `dir` at their repository paths; the written paths by copy name. */
 export function writeOut(dir: string, version: string, only?: string[]): Record<string, string> {
   const pin = readPin(version);
   const out: Record<string, string> = {};
   for (const [file, entry] of Object.entries(pin.files)) {
     if (only && !only.includes(file)) continue;
-    const target = path.join(dir, entry.source);
+    const target = targetWithin(dir, entry.source);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, pinnedBytes(version, file));
     out[file] = target;
@@ -132,7 +140,7 @@ printf 'loaded\\n'
 lock_acquire_path "$CM_VERIFY_LOCK_ROOT/legacy.lock" "$CM_VERIFY_LOCK_ROOT/legacy.queue" 0 || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
-lock_release_held "$CM_VERIFY_LOCK_ROOT/legacy.lock" && printf 'released\\n'
+lock_release_held "$CM_VERIFY_LOCK_ROOT/legacy.lock" && [ "\${LRH_RESULT-}" = released ] && printf 'released\\n'
 `,
   'run-lock.sh': `
 cm_legacy_place=$2
@@ -142,7 +150,8 @@ printf 'loaded\\n'
 run_lock_acquire legacy $$ legacy-token || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
-run_lock_release legacy-token && printf 'released\\n'
+# RUN_LOCK_RESULT: released (kept / missing / deferred are not); the old run-lock has none (its 0 is the release).
+run_lock_release legacy-token && case "\${RUN_LOCK_RESULT-}" in ''|released) printf 'released\\n';; esac
 `,
   'lib.sh': `
 cm_legacy_place=$2
@@ -152,7 +161,8 @@ printf 'loaded\\n'
 product_lock_acquire legacy || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
-product_lock_release && printf 'released\\n'
+# PRODUCT_LOCK_RESULT: released (kept / needs-head are not); the old lib.sh has none (its 0 is the release).
+product_lock_release && case "\${PRODUCT_LOCK_RESULT-}" in ''|released) printf 'released\\n';; esac
 `,
 };
 
@@ -200,17 +210,18 @@ export async function loadAndTake(base: string, version: string, file: string, c
         acquired = r.acquired;
         if (r.acquired && r.handle) {
           held = fs.existsSync(path.join(place, 'owner'));
+          // release(): void — its answer is that it returned (the lock's place gone is `gone`).
           r.handle.release();
           released = true;
         }
       } else {
-        const acquire = mod.acquireMachineLockSync as (n: string, o: { root: string; timeoutMs: number }) => { acquired: boolean; release?: () => void };
+        const acquire = mod.acquireMachineLockSync as (n: string, o: { root: string; timeoutMs: number }) => { acquired: boolean; release?: () => string };
         const r = acquire('legacy', { root: p.locks, timeoutMs: 0 });
         acquired = r.acquired;
         if (r.acquired && r.release) {
           held = fs.existsSync(path.join(place, 'owner'));
-          r.release();
-          released = true;
+          // 'released' only ('deferred' / 'needs-head' / 'kept' / 'none' are not).
+          released = r.release() === 'released';
         }
       }
       return { version, file, loaded, acquired, held, released, gone: !fs.existsSync(place), stderr: '' };
@@ -237,8 +248,8 @@ export async function loadAndTake(base: string, version: string, file: string, c
 }
 
 /** The marks of the generation chain (#4559 PR-2): a copy that has one is a copy of a newer version. */
-export const GENERATION_MARKS = ['gen-dir-mkdir', '.gen/', ".gen'", '.gen`', 'genDirOf', 'lock_gen_'];
-export const generationMarksIn = (version: string, file: string): string[] => {
-  const text = fs.readFileSync(path.join(LEGACY_ROOT, version, file), 'utf8');
-  return GENERATION_MARKS.filter((m) => text.includes(m));
-};
+// #4559 PR-3a (review B-P2-2): with bash's spellings too (`"…/$name.gen"`, `${…}.gen}`, machine_lock_gen_*).
+export const GENERATION_MARKS = ['gen-dir-mkdir', '.gen/', ".gen'", '.gen`', '.gen"', '.gen}', 'genDirOf', 'lock_gen_', 'machine_lock_gen_'];
+export const generationMarksInText = (text: string): string[] => GENERATION_MARKS.filter((m) => text.includes(m));
+export const generationMarksIn = (version: string, file: string): string[] =>
+  generationMarksInText(fs.readFileSync(path.join(LEGACY_ROOT, version, file), 'utf8'));
