@@ -521,6 +521,13 @@ export interface SendBriefInput {
    * before any key ({@link BriefChoiceAbortedError}).
    */
   boundaryId?: string;
+  /**
+   * Issue #4610 (design §3.2, condition 3's one exception): the launch rows the send route's own start
+   * of this stopped instance opened right before this send, with the row current right before the
+   * first of them (as it was then). A plain value; never a request's body. Read once, by the plan
+   * of a `decline` ({@link SendBrief.plan}).
+   */
+  launched?: { previous: { id: string; state: string } | null; openedIds: readonly string[] } | null;
 }
 
 /**
@@ -571,8 +578,16 @@ export class SendBrief {
     return this.strictPlan ?? 'refused';
   }
   readonly isReset: boolean;
+  /**
+   * Issue #4610: the row a strict choice acts on — the one the screen showed (`boundaryId`), or, for a
+   * `decline` whose own start replaced it, that start's row ({@link launchSuccessor}). Decided once, at
+   * the plan's first reading; the plan and the final reading hold the current row to it. The abort
+   * still names the row the screen showed.
+   */
+  private shownId: string | undefined;
 
   constructor(private readonly input: SendBriefInput) {
+    this.shownId = input.boundaryId;
     this.db = boundaryDatabaseFor(input.db);
     this.supported = this.db !== null && BOUNDARY_TOOLS.has(input.cliToolId);
     this.isReset = this.supported && isResetCommandBody(input.cliToolId, input.content);
@@ -712,6 +727,21 @@ export class SendBrief {
     return row.instanceIncarnation === null || pinned.incarnation === null || row.instanceIncarnation === pinned.incarnation;
   }
 
+  /**
+   * Issue #4610 (design §3.2, the exception to condition 3): the row this send's own start opened, when
+   * it stands in for the row the screen showed — `decline` only, that start opened exactly one row, the
+   * row current right before it was the shown one and `pending`, and that row is now the current one and
+   * `pending`. Null otherwise (the shown row stays, and today's predicate answers). Reads nothing.
+   */
+  private launchSuccessor(current: BoundaryRow | null): string | null {
+    const launched = this.input.launched;
+    if (this.input.mode !== 'decline' || !launched || !current) return null;
+    if (launched.openedIds.length !== 1 || launched.previous === null) return null;
+    if (launched.previous.id !== this.input.boundaryId || launched.previous.state !== 'pending') return null;
+    const opened = launched.openedIds[0];
+    return current.id === opened && current.state === 'pending' ? opened : null;
+  }
+
   /** The worktree was deleted, made again or renamed after the request's entrance: nothing is written. */
   private worktreeChanged(rowId: string | null): void {
     this.skipped('worktree_changed', rowId);
@@ -755,6 +785,8 @@ export class SendBrief {
       // Before any read a write follows (D2 design §2.4 W3): not for a worktree made again.
       if (this.continuity(db) === 'changed') return this.worktreeChanged(null);
       let current = getCurrentBoundary(db, worktreeId, instanceId);
+      // Issue #4610: a strict choice's row, decided here once (the first reading of the current row).
+      if (this.strict) this.shownId = this.launchSuccessor(current) ?? this.input.boundaryId;
       // The instance's lifetime as the entrance read it (W1): never read again here.
       lifetime = pin.instance;
       if (current && (current.state === 'pending' || current.state === 'claimed') && !this.instanceAsPinned(db)) {
@@ -776,10 +808,11 @@ export class SendBrief {
         current = getBoundaryById(db, current.id);
       }
       if (this.strict) {
-        // Issue #4227 (S-B, design §3.2): only the row the screen showed, while it is the current
-        // one and `pending`. Another current row (reset, relaunch): `superseded`. Held by another
-        // send's live claim: `claimed` (not used up — it may come back). Used up: body only.
-        if (!current || current.id !== this.input.boundaryId || current.state === 'superseded') {
+        // Issue #4227 (S-B, design §3.2): only the row the screen showed (#4610: or its one successor,
+        // `shownId`), while it is the current one and `pending`. Another current row (reset,
+        // relaunch): `superseded`. Held by another send's live claim: `claimed` (not used up — it may
+        // come back). Used up: body only.
+        if (!current || current.id !== this.shownId || current.state === 'superseded') {
           this.refuse('superseded');
           return;
         }
@@ -1065,7 +1098,8 @@ export class SendBrief {
    *     the plan read (`worktree_changed`);
    *  2. the settings: the membership resolves, and its mode, `injectOnStart` and membership are what
    *     the plan read (`off`, `disabled`, otherwise `settings_changed`);
-   *  3. the identity: the shown row is the instance's current row and not `superseded` (`superseded`);
+   *  3. the identity: the shown row (#4610: `shownId`, as the plan decided it) is the instance's current
+   *     row and not `superseded` (`superseded`);
    *  4. the instance it belongs to: the instance is the lifetime the entrance pinned, and the row is
    *     that lifetime's (`incarnation_changed`);
    *  5. the state: as the plan read it — `pending` still `pending`, used up still used up; held by
@@ -1084,7 +1118,7 @@ export class SendBrief {
       return abort(target.ok && target.mode === 'off' ? 'off' : target.ok && !target.features.injectOnStart ? 'disabled' : 'settings_changed');
     }
     const current = getCurrentBoundary(db, worktreeId, instanceId);
-    if (!current || current.id !== this.input.boundaryId || current.state === 'superseded') return abort('superseded');
+    if (!current || current.id !== this.shownId || current.state === 'superseded') return abort('superseded');
     const now = readInstanceLifetime(db, worktreeId, instanceId);
     if (
       !sameInstanceLifetime(pin.instance, now, cliToolId) ||

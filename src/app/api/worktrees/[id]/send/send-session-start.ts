@@ -23,6 +23,7 @@ import {
   isSessionLaunchRoleMismatchError,
 } from '@/lib/session/session-launch-flight';
 import { readRoleLaunchRefusal, ROLE_LAUNCH_REFUSED_CODE } from '@/lib/agent-roles/launch-errors';
+import { recordLaunchBoundaries, type LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import { isPaneBackAtShell } from './pane-shell';
 import { getGitStatus } from '@/lib/git/git-utils';
 import { createLogger } from '@/lib/logger';
@@ -101,28 +102,34 @@ export interface StartSessionForSendInput {
 /**
  * {@link startSessionForSend}'s step. `fence` (Issue #4534 PR-B, internal): the
  * classified refusal of the send's fence when the start threw one; the route
- * answers `response` only.
+ * answers `response` only. Issue #4610: its value is the launch rows the start
+ * opened for the instance (the send's brief reads it; nothing else does).
  */
-export type StartSessionStep = SendStep<void> & { fence?: SendFenceOutcome };
+export type StartSessionStep = SendStep<LaunchBoundaryRecord> & { fence?: SendFenceOutcome };
 
 /**
  * Start the CLI tool session a send needs (it is not running). ok once it is
- * started and broadcast; otherwise the handler's answer.
+ * started and broadcast, with the launch rows the start opened (Issue #4610);
+ * otherwise the handler's answer.
  */
 export async function startSessionForSend(input: StartSessionForSendInput): Promise<StartSessionStep> {
   const { db, cliTool, cliToolId, worktreeId: id, worktreePath, instanceId, model } = input;
+  let launched: LaunchBoundaryRecord;
   try {
-    if (cliToolId === 'antigravity' && model) {
-      const antigravityTool = cliTool as AntigravityTool;
-      await antigravityTool.startSession(id, worktreePath, instanceId, model);
-    } else if (cliToolId === 'claude' && model) {
-      // Issue #2771: `ICLITool.startSession` has no model parameter; the
-      // concrete class does (via `BaseCLITool`), exactly as antigravity's.
-      const claudeTool = cliTool as ClaudeTool;
-      await claudeTool.startSession(id, worktreePath, instanceId, model);
-    } else {
-      await cliTool.startSession(id, worktreePath, instanceId);
-    }
+    // Issue #4610: the rows this start opened for the instance, closed when it returns (a value).
+    launched = await recordLaunchBoundaries({ worktreeId: id, instanceId: instanceId ?? cliToolId }, async () => {
+      if (cliToolId === 'antigravity' && model) {
+        const antigravityTool = cliTool as AntigravityTool;
+        await antigravityTool.startSession(id, worktreePath, instanceId, model);
+      } else if (cliToolId === 'claude' && model) {
+        // Issue #2771: `ICLITool.startSession` has no model parameter; the
+        // concrete class does (via `BaseCLITool`), exactly as antigravity's.
+        const claudeTool = cliTool as ClaudeTool;
+        await claudeTool.startSession(id, worktreePath, instanceId, model);
+      } else {
+        await cliTool.startSession(id, worktreePath, instanceId);
+      }
+    });
 
     // Issue #111: Save initial branch at session start
     // Get current branch and save it if not already recorded
@@ -149,7 +156,7 @@ export async function startSessionForSend(input: StartSessionForSendInput): Prom
   // Issue #1120: push the running transition so sidebar status dots flip
   // immediately instead of waiting for the next /api/worktrees poll.
   broadcastSessionStatus(id, true, { cliTool: cliToolId, instance: instanceId ?? null });
-  return { ok: true, value: undefined };
+  return { ok: true, value: launched };
 }
 
 /**
