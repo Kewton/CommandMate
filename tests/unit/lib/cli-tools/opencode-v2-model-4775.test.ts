@@ -1,0 +1,632 @@
+/**
+ * Issue #4775 (PR2): `send --instance <opencode-v2> --model <providerID/modelID#variant>` picks the
+ * model of a NEW launch of a stopped instance: the launch waits for `GET /api/model` to list the
+ * model, creates the conversation with `POST /api/session` once, and opens the TUI with
+ * `--session <the server's ID>` only when the server answered that model; every send to that pane
+ * checks `GET /api/session/{id}` and the composer's model row right before its first key, and reads
+ * the model again after the body.
+ *
+ * Two tables (`defineTableTest`; oracle `./opencode-v2-model-4775.oracle`, which imports nothing from
+ * `src/` and states every expectation from the spec's items A1〜A18, B1〜B9, V1〜V4):
+ *
+ *  - launch: caller × story. The callers are the driver called directly (`OpenCodeV2Tool.startSession`
+ *    with the model, then `sendMessage` — the shape the relay and the timers reach through
+ *    `sendUserMessage` in `send-user-message.ts`), the real `POST /api/worktrees/[id]/send` handler
+ *    (`send-user-message.ts` → `cliTool.sendMessage(`), and the real terminal route
+ *    (`src/app/api/worktrees/[id]/terminal/route.ts` → `cliTool.sendMessage(`).
+ *  - validation: agent × value, through the CLI's `validateSendModel` (`send-validation.ts`), the
+ *    server's `validateSendModel` (`send-request.ts`) and `defersAutoYes` (`send-action-support.ts`).
+ *
+ * Real from the driver down: `OpenCodeV2Tool`, the real sender and its input lock, the real tmux
+ * module. Fake: the process boundary (`tests/unit/guards/send-fence-process`), a fake TUI and a fake
+ * `launch.sh` clocked by vitest's fake timers (the wrapper reads the session file every 100 ms and
+ * opens the TUI with the ID it found, or exits on anything else), a fake OpenCode V2 server behind
+ * `fetch` (its answers copied from the real machine: `tests/fixtures/opencode-v2-model-4775/`), the
+ * server runtime, the executable lookup and the launch line's text. Route rows use a migrated
+ * `:memory:` database inside vitest. No real opencode, no tmux, no server, no file outside `os.tmpdir()`.
+ *
+ * Red before the fix: every row with a model (the start ignored it and opened the TUI with no
+ * session; the route and the CLI refused opencode-v2's `--model`). Green before and after: the
+ * rows without a model.
+ *
+ * @vitest-environment node
+ */
+
+import { afterAll, afterEach, beforeEach, vi } from 'vitest';
+import type { NextRequest } from 'next/server';
+import Database from 'better-sqlite3';
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { defineTableTest } from '@tests/helpers/table-test';
+import {
+  AGENTS,
+  CALLERS,
+  NAME_ROW,
+  PLAIN_SERIES,
+  STALE_SESSION_ID,
+  STORIES,
+  STORY_IDS,
+  VALUES,
+  VALUE_IDS,
+  excludedLaunchPair,
+  expectedLaunch,
+  expectedValidation,
+  type Agent,
+  type Caller,
+  type GetAnswer,
+  type LaunchObservation,
+  type Outcome,
+  type Screen,
+  type Series,
+  type StoryId,
+  type ValidationObservation,
+  type ValueId,
+} from './opencode-v2-model-4775.oracle';
+
+const h = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const os = require('node:os') as typeof import('node:os');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const path = require('node:path') as typeof import('node:path');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocv2-model-4775-'));
+  const home = path.join(root, 'home');
+  const wt = path.join(root, 'wt');
+  const state = path.join(root, 'state');
+  fs.mkdirSync(home);
+  fs.mkdirSync(wt);
+  fs.mkdirSync(state);
+  const saved = { HOME: process.env.HOME };
+  process.env.HOME = home;
+  return { root, wt, state, saved, port: 4321 as number | null };
+});
+
+vi.mock('child_process', async () => (await import('../../guards/send-fence-process')).fakeChildProcess());
+
+vi.mock('@/lib/logger', () => {
+  const make = () => {
+    const noop = () => undefined;
+    const l = { debug: noop, info: noop, warn: noop, error: noop, withContext: () => l };
+    return l;
+  };
+  return { createLogger: () => make(), generateRequestId: () => 'req-4775-pr2' };
+});
+
+vi.mock('@/lib/hooks/sources/opencode-v2/runtime', () => ({
+  opencodeV2Target: (worktreeId: string, instanceId?: string) => ({ worktreeId, cliToolId: 'opencode-v2', instanceId }),
+  reserveOpencodeV2Server: vi.fn(async () => h.port),
+  attachOpencodeV2EventStream: vi.fn(async () => true),
+  resumeOpencodeV2EventStream: vi.fn(async () => true),
+  releaseOpencodeV2Server: vi.fn(async () => undefined),
+}));
+vi.mock('@/lib/hooks/sources/opencode-v2/ports', () => ({ getAssignedOpencodeV2Port: vi.fn(() => h.port) }));
+vi.mock('@/lib/hooks/sources/opencode-v2/secrets', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/hooks/sources/opencode-v2/secrets')>()),
+  readOpencodeV2Password: vi.fn(() => 'pw-4775'),
+  getOpencodeV2PasswordFilePath: vi.fn((target: { instanceId?: string }) => `${h.state}/${target.instanceId ?? 'opencode-v2'}.password`),
+}));
+vi.mock('@/lib/cli-tools/opencode-executable', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/cli-tools/opencode-executable')>()),
+  resolveOpencodeV2Executable: vi.fn(async () => ({
+    executable: { path: '/fake/bin/opencode2', version: '2.4.4', generation: 'v2' },
+    probed: [],
+  })),
+}));
+vi.mock('@/lib/session/agent-session-lifecycle', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/session/agent-session-lifecycle')>()),
+  beginAgentSession: vi.fn(() => undefined),
+  // The wrapper's line when a port is assigned (as `prepareOpencodeV2Launch` builds it), else standalone.
+  buildAgentLaunchCommandLine: vi.fn(() =>
+    h.port !== null ? `OCV2-LAUNCH-4775 --port ${h.port} --password-file '/fake/pw' --directory '/fake/wt'` : 'OCV2-LAUNCH-4775 --standalone /fake/wt'
+  ),
+}));
+
+vi.mock('@/lib/db/db-instance', () => {
+  let current: unknown = null;
+  return {
+    getDbInstance: () => {
+      if (current === null) throw new Error('no test db');
+      return current;
+    },
+    setTestDb: (db: unknown) => {
+      current = db;
+    },
+    closeDbInstance: () => {
+      current = null;
+    },
+  };
+});
+vi.mock('@/lib/polling/response-poller', () => ({ startPolling: vi.fn(), getActivePollers: vi.fn(() => []) }));
+vi.mock('@/lib/assistant-response-saver', () => ({ savePendingAssistantResponse: vi.fn().mockResolvedValue(null) }));
+vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
+vi.mock('@/lib/realtime/terminal-broadcast', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/realtime/terminal-broadcast')>()),
+  broadcastSessionStatus: vi.fn(),
+}));
+vi.mock('@/lib/git/git-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/git/git-utils')>()),
+  getGitStatus: vi.fn(async () => {
+    throw new Error('not a repository');
+  }),
+}));
+vi.mock('@/lib/relay/relay-readiness', () => ({ findRelayHoldReason: vi.fn(async () => null) }));
+
+import { world, resetWorld, addPane, type Out } from '../../guards/send-fence-process';
+import { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
+import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
+import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
+import { classifySendFailure, clearSendAttempts } from '@/lib/session/send-attempt-state';
+import { runMigrations } from '@/lib/db/db-migrations';
+import { upsertWorktree } from '@/lib/db';
+import type { Worktree } from '@/types/models';
+import type { CLIToolType } from '@/lib/cli-tools/types';
+import type { SendOptions } from '@/cli/types';
+import { POST as sendRoutePost } from '@/app/api/worktrees/[id]/send/route';
+import { POST as terminalRoutePost } from '@/app/api/worktrees/[id]/terminal/route';
+import { validateSendModel as serverValidateSendModel } from '@/app/api/worktrees/[id]/send/send-request';
+import { validateSendModel as cliValidateSendModel } from '@/cli/commands/send-validation';
+import { defersAutoYes } from '@/cli/commands/send-action-support';
+
+afterAll(() => {
+  process.env.HOME = h.saved.HOME;
+  rmSync(h.root, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// The real machine's answers (s19/l3/realsend-4775, OpenCode v2.4.4; the worktree path replaced)
+// ---------------------------------------------------------------------------
+
+const FIXTURES = resolve(__dirname, '../../../fixtures/opencode-v2-model-4775');
+interface Fixtures {
+  create: { response: Record<string, unknown> };
+  session: { body: { data: Record<string, unknown> } };
+  models: { body: { data: Array<Record<string, unknown>> } };
+}
+let fixtures: Fixtures | null = null;
+function fx(): Fixtures {
+  if (fixtures === null) {
+    const read = (name: string): unknown => JSON.parse(readFileSync(resolve(FIXTURES, name), 'utf8').split('<WORKTREE>').join(h.wt));
+    fixtures = {
+      create: read('create.json') as Fixtures['create'],
+      session: read('session-before.json') as Fixtures['session'],
+      models: read('models.json') as Fixtures['models'],
+    };
+  }
+  return fixtures;
+}
+
+// ---------------------------------------------------------------------------
+// The fake server, the fake wrapper and the fake TUI
+// ---------------------------------------------------------------------------
+
+const INSTANCE = 'ocv2-m';
+const BORDER80 = `╹${'▀'.repeat(74)}`;
+const json = (status: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+interface PaneSim {
+  session: string;
+  /** When the TUI started (fake time), or null while there is none. */
+  tuiAt: number | null;
+  series: Series;
+  /** The wrapper waiting for its session file. */
+  awaiting: { file: string; since: number } | null;
+}
+
+interface RowState {
+  story: StoryId;
+  lineAt: number | null;
+  posts: LaunchObservation['posts'];
+  gets: number;
+  lines: boolean[];
+  tuis: Array<string | null>;
+  keys: string[];
+}
+
+const panes = new Map<string, PaneSim>();
+let row: RowState | null = null;
+let rowStart = 0;
+
+function screenOf(sim: PaneSim): Screen | 'shell' | 'wrapper' {
+  if (sim.awaiting !== null) return 'wrapper';
+  if (sim.tuiAt === null) return 'shell';
+  const t = Date.now() - sim.tuiAt;
+  let current: Screen = { kind: 'none' };
+  for (const [from, screen] of sim.series) if (t >= from) current = screen;
+  return current;
+}
+
+function homeFrame(screen: Screen, composer: string): string {
+  const rows = new Array<string>(200).fill('');
+  rows[0] = '   セッション    New session + New session';
+  rows[97] = '                    █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█';
+  if (screen.kind === 'none') return rows.join('\n');
+  const top = 102;
+  rows[top - 1] = '   ┃';
+  rows[top] = composer ? `   ┃  ${composer}` : '   ┃  Ask anything… "Fix broken tests"';
+  rows[top + 1] = '   ┃';
+  rows[top + 2] = screen.kind === 'row' ? `   ┃  ${screen.row}` : '   ┃';
+  rows[top + 3] = `   ${BORDER80}`;
+  rows[top + 4] = '   …/github_kewton/commandmate-issue-4740    shift+tab agents  ctrl+p commands';
+  rows[198] = '                                                                         2.4.4';
+  return rows.join('\n');
+}
+
+/** The fake wrapper: reads its session file, opens the TUI with a session ID, exits on anything else. */
+function pollWrapper(sim: PaneSim): void {
+  if (sim.awaiting === null || row === null) return;
+  const { file, since } = sim.awaiting;
+  if (existsSync(file)) {
+    const content = readFileSync(file, 'utf8').trim();
+    unlinkSync(file);
+    sim.awaiting = null;
+    if (/^ses[A-Za-z0-9_]+$/.test(content)) {
+      row.tuis.push(content);
+      sim.tuiAt = Date.now();
+      sim.series = STORIES[row.story].tui;
+      const pane = world.panes.get(sim.session);
+      if (pane) pane.tool = 'opencode';
+    }
+    return;
+  }
+  if (Date.now() - since >= 30000) sim.awaiting = null;
+}
+
+function frameOf(sim: PaneSim): string {
+  pollWrapper(sim);
+  const screen = screenOf(sim);
+  const composer = world.panes.get(sim.session)?.composer ?? '';
+  if (screen === 'wrapper') return new Array<string>(200).fill('').join('\n');
+  if (screen === 'shell') return `user@host wt % ${composer}`;
+  return homeFrame(screen, composer);
+}
+
+function installWorld(): void {
+  world.path = h.wt;
+  world.frame = (s) => {
+    const sim = panes.get(s);
+    return sim ? frameOf(sim) : null;
+  };
+  world.display = (s, format) =>
+    format.replace(/#\{(\w+)\}/g, (_m, key: string) => {
+      const sim = s === null ? undefined : panes.get(s);
+      if (sim) pollWrapper(sim);
+      if (key === 'session_path' || key === 'pane_current_path') return h.wt;
+      if (key === 'pane_current_command') return sim && sim.tuiAt !== null ? 'node' : sim?.awaiting ? 'bash' : 'zsh';
+      if (key === 'pane_pid') return '4242';
+      if (key === 'window_width') return '80';
+      if (key === 'window_height') return '200';
+      if (key === 'pane_dead') return '0';
+      return '';
+    });
+  world.onCall = (o: Out) => {
+    const sim = o.session === null ? undefined : panes.get(o.session);
+    if (!sim || row === null || o.cls !== 'change') return;
+    if (o.line.startsWith('new-session') || o.line.startsWith('kill-session')) {
+      sim.tuiAt = null;
+      sim.awaiting = null;
+      return;
+    }
+    if (!o.line.startsWith('send-keys')) return;
+    if (o.line.includes('OCV2-LAUNCH-4775')) {
+      const file = /--session-file\s+'?([^'\s]+)'?/.exec(o.line)?.[1] ?? null;
+      row.lines.push(file !== null);
+      row.lineAt = Date.now();
+      if (file !== null) {
+        sim.awaiting = { file, since: Date.now() };
+        pollWrapper(sim);
+      } else {
+        row.tuis.push(null);
+        sim.tuiAt = Date.now();
+        sim.series = PLAIN_SERIES;
+      }
+      return;
+    }
+    const argv = o.line.split(' ');
+    const rest = argv.slice(argv.indexOf('-t') + 2);
+    const literal = rest[0] === '-l';
+    row.keys.push(literal ? `text:${rest.slice(rest[1] === '--' ? 2 : 1).join(' ')}` : rest.join(' '));
+  };
+}
+
+const getAt = (gets: readonly GetAnswer[], i: number): GetAnswer => gets[Math.min(i, gets.length - 1)];
+
+/** The fake OpenCode V2 server (only what the launch and the checks call). */
+async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
+  for (const sim of panes.values()) pollWrapper(sim);
+  await delay(20);
+  if (row === null) throw new TypeError('fetch failed');
+  const story = STORIES[row.story];
+  const { pathname } = new URL(url);
+  const method = (init?.method ?? 'GET').toUpperCase();
+  // The server answers from 300 ms after the launch line.
+  if (row.lineAt === null || Date.now() - row.lineAt < 300) throw new TypeError('fetch failed');
+  if (pathname === '/api/model' && method === 'GET') {
+    const [filler, target] = fx().models.body.data;
+    const listed = story.listAt !== null && Date.now() - row.lineAt >= story.listAt;
+    const shown = { ...target, variants: story.listedVariant ? target.variants : ['low', 'high'] };
+    return json(200, { location: {}, data: listed ? [filler, shown] : [filler] });
+  }
+  if (pathname === '/api/session' && method === 'POST') {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { model?: unknown; location?: { directory?: unknown } };
+    const directory = body.location?.directory;
+    row.posts.push({ model: body.model, directory: directory === h.wt ? 'WORKTREE' : directory });
+    const created = fx().create.response as { id: string; model: Record<string, unknown> };
+    switch (story.post) {
+      case 'match':
+        return json(200, created);
+      case 'mismatch':
+        return json(200, { ...created, model: { ...created.model, variant: 'high' } });
+      case 'fail':
+        return json(500, { error: 'internal' });
+      case 'net':
+        throw new TypeError('fetch failed');
+      case 'bad-id':
+        return json(200, { ...created, id: 'xyz-1; rm -rf' });
+      case 'extra-key':
+        return json(200, { ...created, model: { ...created.model, name: 'DeepSeek V4.1 Flash' } });
+    }
+  }
+  const sessionPath = /^\/api\/session\/([^/]+)$/.exec(pathname);
+  if (sessionPath && method === 'GET') {
+    const answer = getAt(story.gets, row.gets++);
+    const data = fx().session.body.data as { id: string; model: Record<string, unknown> };
+    if (answer === 'fail' || sessionPath[1] !== data.id) return json(500, { error: 'internal' });
+    if (answer === 'mismatch') {
+      return json(200, { data: { ...data, model: { id: 'gemini-4-hydrogen', providerID: 'github-copilot', variant: 'high' } } });
+    }
+    return json(200, { data });
+  }
+  if (pathname === '/openapi.json') throw new TypeError('fetch failed');
+  return json(404, { error: 'not found' });
+}
+
+// ---------------------------------------------------------------------------
+// Driving the fake clock
+// ---------------------------------------------------------------------------
+
+async function drive<T>(p: Promise<T>): Promise<T> {
+  let done = false;
+  p.then(
+    () => (done = true),
+    () => (done = true)
+  );
+  for (let i = 0; !done && i < 4000; i++) await vi.advanceTimersByTimeAsync(100);
+  if (!done) throw new Error('drive: the row did not settle within 400 s of fake time');
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// One launch row
+// ---------------------------------------------------------------------------
+
+let rowNo = 0;
+let db: Database.Database | null = null;
+
+interface RowCtx {
+  wt: string;
+  caller: Caller;
+  tool: OpenCodeV2Tool;
+  session: string;
+  start: Outcome | null;
+  results: LaunchObservation['results'];
+  http: LaunchObservation['http'];
+}
+
+function outcomeOf(error: unknown, success: Outcome): Outcome {
+  if (error === null) return success;
+  const { state, reason } = classifySendFailure(error);
+  return { state, reason };
+}
+
+async function directSend(ctx: RowCtx, name: string): Promise<void> {
+  const error = await ctx.tool.sendMessage(ctx.wt, `body-${name}`, INSTANCE).then(
+    () => null,
+    (e: unknown) => e
+  );
+  ctx.results.push({ send: name, outcome: outcomeOf(error, 'sent') });
+}
+
+async function start(ctx: RowCtx, model: string | null): Promise<boolean> {
+  const error = await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE, model ?? undefined).then(
+    () => null,
+    (e: unknown) => e
+  );
+  if (ctx.start === null && model !== undefined) ctx.start = outcomeOf(error, 'ok');
+  return error === null;
+}
+
+async function routeSend(ctx: RowCtx, model: string | null): Promise<void> {
+  const request = new Request(`http://localhost:3000/api/worktrees/${ctx.wt}/send`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: 'body-A', cliToolId: 'opencode-v2', instanceId: INSTANCE, ...(model !== null ? { model } : {}) }),
+  });
+  const response = (await sendRoutePost(request as unknown as NextRequest, { params: Promise.resolve({ id: ctx.wt }) })) as Response;
+  const body = (await response.json()) as Record<string, unknown>;
+  const error = typeof body.error === 'string' ? body.error : null;
+  ctx.http = {
+    status: response.status,
+    code: typeof body.code === 'string' ? body.code : null,
+    sendOutcome: typeof body.sendOutcome === 'string' ? body.sendOutcome : null,
+    sendState: error === null ? null : /\[send state: ([a-z-]+ \([a-z0-9-]+\))/.exec(error)?.[1] ?? null,
+  };
+}
+
+async function terminalSend(ctx: RowCtx): Promise<void> {
+  const request = new Request(`http://localhost:3000/api/worktrees/${ctx.wt}/terminal`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cliToolId: 'opencode-v2', command: 'body-A', instanceId: INSTANCE }),
+  });
+  const response = (await terminalRoutePost(request as unknown as NextRequest, { params: Promise.resolve({ id: ctx.wt }) })) as Response;
+  const body = (await response.json()) as Record<string, unknown>;
+  ctx.http = {
+    status: response.status,
+    code: typeof body.code === 'string' ? body.code : null,
+    sendOutcome: null,
+    sendState: typeof body.error === 'string' ? body.error : null,
+  };
+}
+
+async function script(ctx: RowCtx, id: StoryId): Promise<void> {
+  const story = STORIES[id];
+  const sim: PaneSim = { session: ctx.session, tuiAt: null, series: [], awaiting: null };
+  panes.set(ctx.session, sim);
+  h.port = story.port ? 4321 : null;
+  if (story.running) {
+    addPane(ctx.session, 'opencode');
+    sim.tuiAt = Date.now();
+    sim.series = [[0, { kind: 'row', row: NAME_ROW }]];
+  }
+  if (story.staleFile) {
+    const file = `${h.state}/${INSTANCE}.password.session`;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${STALE_SESSION_ID}\n`);
+  }
+  // The first send (or start), as the caller makes it.
+  let launched: boolean;
+  if (ctx.caller === 'route') {
+    await routeSend(ctx, story.model);
+    launched = ctx.http?.status === 201 || (ctx.http?.status === 500 && ctx.http.code === null);
+  } else {
+    launched = await start(ctx, story.model);
+    if (launched) {
+      if (ctx.caller === 'terminal') await terminalSend(ctx);
+      else await directSend(ctx, 'A');
+    }
+  }
+  if (!launched) return;
+  if (story.sequel === 'second-send') {
+    await directSend(ctx, 'B');
+  } else if (story.sequel === 'kill-plain') {
+    await ctx.tool.killSession(ctx.wt, INSTANCE).catch(() => undefined);
+    await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE).catch(() => undefined);
+    await directSend(ctx, 'B');
+  } else if (story.sequel === 'exit-plain') {
+    // The TUI exits: the pane is back at its shell, and the next send relaunches it (no model).
+    sim.tuiAt = null;
+    const pane = world.panes.get(ctx.session);
+    if (pane) pane.tool = 'shell';
+    await directSend(ctx, 'B');
+  }
+}
+
+async function setupDb(wt: string): Promise<void> {
+  db?.close();
+  db = new Database(':memory:');
+  runMigrations(db);
+  const instance = (await import('@/lib/db/db-instance')) as unknown as { setTestDb: (d: unknown) => void };
+  instance.setTestDb(db);
+  upsertWorktree(db, { id: wt, name: wt, path: h.wt, repositoryPath: h.wt, repositoryName: 'repo', cliToolId: 'opencode-v2' } as Worktree);
+  db.prepare(
+    `INSERT INTO agent_instances (worktree_id, instance_id, cli_tool_id, alias, sort_order, created_at) VALUES (?, ?, ?, '', 0, ?)`
+  ).run(wt, INSTANCE, 'opencode-v2', Date.now());
+}
+
+async function runLaunch(r: Record<string, unknown>): Promise<LaunchObservation> {
+  const caller = r.caller as Caller;
+  const story = r.story as StoryId;
+  const wt = `wt4775m${++rowNo}`;
+  const tool = new OpenCodeV2Tool();
+  const ctx: RowCtx = { wt, caller, tool, session: tool.getSessionName(wt, INSTANCE), start: null, results: [], http: undefined };
+  row = { story, lineAt: null, posts: [], gets: 0, lines: [], tuis: [], keys: [] };
+  if (caller === 'route' || caller === 'terminal') await setupDb(wt);
+  rowStart = Date.now();
+  await drive(script(ctx, story));
+  const observation: LaunchObservation = {
+    lines: row.lines,
+    posts: row.posts,
+    tuis: row.tuis,
+    start: caller === 'route' ? null : ctx.start,
+    results: ctx.results,
+    keys: row.keys,
+  };
+  if (ctx.http !== undefined) observation.http = ctx.http;
+  void rowStart;
+  return observation;
+}
+
+let wrapperTimer: ReturnType<typeof setInterval> | null = null;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(1_000_000_000);
+  resetWorld();
+  resetInstanceInputLocks();
+  resetSessionLaunchFlightsForTest();
+  clearSendAttempts();
+  panes.clear();
+  row = null;
+  h.port = 4321;
+  rmSync(h.state, { recursive: true, force: true });
+  mkdirSync(h.state, { recursive: true });
+  installWorld();
+  vi.stubGlobal('fetch', fakeServer);
+  // The real wrapper polls its session file; the fake one is polled every 100 ms of fake time.
+  wrapperTimer = setInterval(() => {
+    for (const sim of panes.values()) pollWrapper(sim);
+  }, 100);
+});
+
+afterEach(() => {
+  if (wrapperTimer !== null) clearInterval(wrapperTimer);
+  wrapperTimer = null;
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  db?.close();
+  db = null;
+});
+
+defineTableTest<LaunchObservation>({
+  name: 'Issue #4775 PR2: --model picks a new OpenCode V2 launch\'s model (caller × story)',
+  axes: {
+    caller: { values: CALLERS, neutral: 'direct' },
+    story: { values: STORY_IDS, neutral: 'plain-stopped' },
+  },
+  exclude: [
+    {
+      when: (r) => excludedLaunchPair(r as { caller: Caller; story: StoryId }),
+      reason: 'the terminal route does not start sessions; its start is the direct one (excludedLaunchPair)',
+    },
+  ],
+  oracle: expectedLaunch,
+  run: runLaunch,
+});
+
+// ---------------------------------------------------------------------------
+// The validation table
+// ---------------------------------------------------------------------------
+
+async function runValidation(r: Record<string, unknown>): Promise<ValidationObservation> {
+  const agent = r.agent as Agent;
+  const value = VALUES[r.value as ValueId];
+  const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+    throw Object.assign(new Error('exit'), { exitCode: code });
+  }) as never);
+  const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  let cli: ValidationObservation['cli'] = 'ok';
+  try {
+    cliValidateSendModel({ model: value } as SendOptions, agent);
+  } catch (e) {
+    cli = (e as { exitCode?: number }).exitCode ?? -1;
+  } finally {
+    exit.mockRestore();
+    err.mockRestore();
+  }
+  const response = serverValidateSendModel(value, agent as CLIToolType);
+  const server = response === null ? null : { status: response.status, code: ((await response.json()) as { code?: string }).code ?? null };
+  return { cli, server, defers: defersAutoYes({ model: value } as SendOptions, agent) };
+}
+
+defineTableTest<ValidationObservation>({
+  name: 'Issue #4775 PR2: --model validation and Auto-Yes deferral (agent × value)',
+  axes: {
+    agent: { values: AGENTS, neutral: 'opencode-v2' },
+    value: { values: VALUE_IDS, neutral: 'none' },
+  },
+  oracle: expectedValidation,
+  run: runValidation,
+});
