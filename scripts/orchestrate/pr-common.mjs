@@ -55,9 +55,11 @@ export const ENV_BOUND_STAGES = ['verify', 'precheck'];
 /** 6-2: the sweep runs over every tracked file, never a fixed list of shared files. */
 export const MARKER_PATTERN = '^(<<<<<<< |>>>>>>> |={7}$)';
 
-export function defaultRun(command, args, { cwd, env } = {}) {
+export function defaultRun(command, args, { cwd, env, input } = {}) {
   const result = spawnSync(command, args, {
     cwd,
+    // The PR body goes on stdin (`gh pr create --body-file -`, #4664 PR-2b β): no file is written.
+    ...(input !== undefined ? { input } : {}),
     env: env ? { ...process.env, ...env } : process.env,
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
@@ -131,6 +133,12 @@ export function isGhRead(args) {
 }
 
 /**
+ * The mark withGhRetry puts on the run it makes (#4664 PR-2b β, C8): table-permit.mjs's gates refuse
+ * such a run, so no read inside a gate's try waits.
+ */
+export const RETRY_MARK = Symbol.for('commandmate.withGhRetry');
+
+/**
  * `run` with reading `gh` calls tried again on a transient failure (#3633 D):
  * up to GH_ATTEMPTS tries, GH_RETRY_DELAYS_MS apart, each retry said on
  * `notice`. A writing `gh` call (see isGhRead), every other command, and every
@@ -141,7 +149,7 @@ export function isGhRead(args) {
  * @param {{ sleep?: (ms: number) => void, notice?: (line: string) => void }} [options]
  */
 export function withGhRetry(run, { sleep = defaultSleep, notice = (line) => console.error(line) } = {}) {
-  return (command, args, opts) => {
+  const retrying = (command, args, opts) => {
     if (command !== 'gh' || !isGhRead(args)) return run(command, args, opts);
     for (let attempt = 1; ; attempt++) {
       const out = run(command, args, opts);
@@ -152,6 +160,8 @@ export function withGhRetry(run, { sleep = defaultSleep, notice = (line) => cons
       sleep(delay);
     }
   };
+  retrying[RETRY_MARK] = true;
+  return retrying;
 }
 
 /**
@@ -164,10 +174,12 @@ export function withGhRetry(run, { sleep = defaultSleep, notice = (line) => cons
  *
  * @param {typeof defaultRun} run
  * @param {string[]} args
- * @param {{ confirm: () => string | null, notice?: (line: string) => void }} options
+ * `input` (#4664 PR-2b β) goes to the call's stdin (`--body-file -`).
+ *
+ * @param {{ confirm: () => string | null, notice?: (line: string) => void, input?: string }} options
  */
-export function ghWrite(run, args, { confirm, notice = (line) => console.error(line) }) {
-  const out = run('gh', args);
+export function ghWrite(run, args, { confirm, notice = (line) => console.error(line), input }) {
+  const out = input === undefined ? run('gh', args) : run('gh', args, { input });
   if (out.status === 0 || !isTransientGhFailure(out)) return out;
   const name = `gh ${args.slice(0, 2).join(' ')}`;
   const reason = `${out.stderr || out.stdout}`.trim().split('\n')[0];
@@ -217,12 +229,22 @@ export function isTransientPushFailure({ status, stdout, stderr }) {
  * The source is the SHA itself, never HEAD or a branch name: those are resolved by git when the
  * push runs, so a commit made meanwhile would go out in place of what was verified and recorded.
  *
+ * `beforeRetry` (#4664 PR-2b β, §2-6) is asked after the wait and before each try again: a line it
+ * answers is a stop — nothing more is sent, and the answer is a failure (`stopped: true`) whose
+ * stderr is that line. Without it every retry goes out as before (table-permit.mjs passes the push
+ * gate done again).
+ *
  * @param {typeof defaultRun} run
  * @param {string} worktree
- * @param {{ branch: string, head: string, sleep?: (ms: number) => void, notice?: (line: string) => void }} options
+ * @param {{ branch: string, head: string, sleep?: (ms: number) => void, notice?: (line: string) => void,
+ *   beforeRetry?: () => string | null | undefined }} options
  */
-export function pushHead(run, worktree, { branch, head, sleep = defaultSleep, notice = (line) => console.error(line) }) {
+export function pushHead(run, worktree, { branch, head, sleep = defaultSleep, notice = (line) => console.error(line), beforeRetry }) {
   for (let attempt = 1; ; attempt++) {
+    if (attempt > 1 && beforeRetry) {
+      const stop = beforeRetry();
+      if (stop) return { status: 1, stdout: '', stderr: stop, stopped: true };
+    }
     const out = run('git', ['-C', worktree, 'push', 'origin', `${head}:refs/heads/${branch}`]);
     if (out.status === 0 || !isTransientPushFailure(out)) return out;
     const reason = `${out.stderr || out.stdout}`.trim().split('\n')[0];

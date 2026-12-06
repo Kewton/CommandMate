@@ -17,7 +17,7 @@
  *   sidecar  `{ state: 'absent' | 'read', value }`: `<worktree>/.commandmate/tasks/table-<issue>.json`
  *            opened with O_NOFOLLOW, of table-shape.mjs SIDECAR_SHAPE (a field left out and a null
  *            read alike: withNulls).
- * The base's OID is read once (`git rev-parse --verify <baseRef>^{commit}`) and every range is
+ * The base's OID is read once (`git rev-parse --verify <baseRef>^{commit}`, or given as `baseOid`) and every range is
  * read on it; it is not in `facts` (r4.2 §2: the base moving on is not a change of the input).
  *
  * The history's lines are checked (r6.2 §6 and the chain): each line is OIDs of 40 or 64 hex
@@ -214,16 +214,25 @@ export function readSidecarFile(worktree, issue, deps = {}) {
 /**
  * The table's input, read once (r6.5 §1-2).
  *
- * @param {{ run?: typeof defaultRun, worktree: string, base: string, head: string, issue: number,
+ * `baseOid` (#4664 PR-2b β, C10): the base's OID the caller already read; then `base` is not read
+ * again (it is still the facts' `baseRef`), and the OID is checked the same way.
+ *
+ * @param {{ run?: typeof defaultRun, worktree: string, base: string, baseOid?: string, head: string, issue: number,
  *   item?: string | null, fs?: typeof fs }} input
  * @returns {{ state: 'read', facts: Record<string, any>, tin: string } | { state: 'malformed' | 'unreadable', why: string }}
  */
-export function readTableInput({ run = defaultRun, worktree, base, head, issue, item = null, fs: fsx }) {
+export function readTableInput({ run = defaultRun, worktree, base, baseOid: givenOid, head, issue, item = null, fs: fsx }) {
   if (!OID.test(String(head))) return unreadable(`pin-unreadable: the head is not an OID (${JSON.stringify(head)})`);
   if (typeof base !== 'string' || base === '') return unreadable(`pin-unreadable: no base (${JSON.stringify(base)})`);
-  const baseRead = readGit(run, worktree, ['rev-parse', '--verify', `${base}^{commit}`]);
-  if (baseRead.state !== 'read') return unreadable(`base-unreadable: ${baseRead.why}`);
-  const baseOid = baseRead.value.trim();
+  let baseOid;
+  if (givenOid !== undefined) {
+    // The OID the caller read (#4664 PR-2b β, C10: the gate's fully qualified refs/remotes/<base>).
+    baseOid = String(givenOid);
+  } else {
+    const baseRead = readGit(run, worktree, ['rev-parse', '--verify', `${base}^{commit}`]);
+    if (baseRead.state !== 'read') return unreadable(`base-unreadable: ${baseRead.why}`);
+    baseOid = baseRead.value.trim();
+  }
   if (!OID.test(baseOid)) return unreadable(`base-unreadable: git rev-parse ${base} answered ${JSON.stringify(baseOid.slice(0, 80))}`);
 
   const marker = readMarkerAt(run, worktree, head);

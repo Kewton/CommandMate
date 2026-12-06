@@ -269,7 +269,7 @@ Goal: the repository declares its checks in \`.commandmate/verify.yaml\`, a task
 ls <repository-path>/.commandmate/verify.yaml
 git -C <repository-path> config user.name
 git -C <repository-path> config user.email
-git -C <repository-path> check-ignore -v .commandcode/ .claude/skills/cmate-x/ .agents/skills/cmate-x/
+git -C <repository-path> check-ignore -v .commandcode/settings.local.json .commandcode/taste/taste.md .claude/skills/cmate-x/ .agents/skills/cmate-x/
 \`\`\`
 
 ### Run
@@ -291,16 +291,21 @@ Show the person each gate (lint, type check, tests and so on) and change them on
 
 A local branch works from every worktree of the repository, because worktrees share their branches.
 
-3. **Keep generated files out of the checks.** Without these lines, the contract's scope check fails every task because files the tools write appear as changes. Add them to the repository's \`.gitignore\` after the person agrees, only the ones for the CLIs they use:
+3. **Keep generated files out of the checks.** Add these lines to the repository's \`.gitignore\` after the person agrees, only the ones for the CLIs they use:
 
 \`\`\`text
 /.commandmate/*
 !/.commandmate/verify.yaml
-/.commandcode/
+/.commandcode/settings.local.json
+/.commandcode/taste/
 /.claude/settings.local.json
 /.claude/skills/cmate-*/
 /.agents/skills/cmate-*/
 \`\`\`
+
+The \`.commandmate\` lines keep the contract files a worker's worktree gains out of the checks. The two \`.commandcode\` lines name only what Command Code writes on its own (its machine-local settings and its taste directory): the contract's scope check and work-evidence already discount these two when they are untracked (Issue #3126), so the lines keep them out of \`git status\` and an accidental commit rather than change a verdict. Do not ignore all of \`.commandcode/\`: a Skill or a command a task may legitimately change would then never appear as work. The \`.claude/skills/cmate-*\` and \`.agents/skills/cmate-*\` lines cover the Skill files an install leaves untracked: CommandMate discounts one only while a receipt vouches for its exact bytes, so an edited file or one the receipt does not list is counted as a change and the scope check fails without these lines.
+
+**If an earlier version of this guide had you add \`/.commandcode/\`.** Replace that one line with the two \`.commandcode\` lines above. The files the whole-directory rule was hiding show up in \`git status\` again. This guide never rewrites the person's \`.gitignore\`; ask them before you change it.
 
 4. **Run the checks once, before committing:**
 
