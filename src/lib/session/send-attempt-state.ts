@@ -69,6 +69,7 @@ import {
 } from '@/lib/agent-roles/launch-errors';
 import {
   AGENT_NOT_IN_FOREGROUND_CODE,
+  OPENCODE_V2_MODEL_UNCONFIRMED_CODE,
   OPENCODE_DISPATCH_UNKNOWN_CODE,
   PASTE_NOT_STARTED_CODE,
   PLAN_REVIEW_SEND_REFUSED_CODE,
@@ -360,6 +361,12 @@ export function classifySendFailure(error: unknown): { state: SendAttemptState; 
   // wording names the pane's command, which is not the sender's to steer.
   if (carriesCode(error, AGENT_NOT_IN_FOREGROUND_CODE)) {
     return { state: 'not-sent', reason: 'agent-not-in-foreground' };
+  }
+  // Issue #4775: OpenCode V2's model row on a pane its own launch started did
+  // not settle in time, so the driver refused before any key. By code: the
+  // wording around it is the driver's wrap, not the classification.
+  if (carriesCode(error, OPENCODE_V2_MODEL_UNCONFIRMED_CODE)) {
+    return { state: 'not-sent', reason: 'opencode-v2-model-unconfirmed' };
   }
   const message = error instanceof Error ? error.message : String(error);
   // Issue #3880: the "after the body was typed" wordings are matched FIRST. A
