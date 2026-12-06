@@ -105,6 +105,38 @@ describe('the words and the pill (pure)', () => {
     expect(decisionWaitingView(body([row('r', 'b')], { pending: 120 }), t('ja'))?.text).toBe('99+');
   });
 
+  it.each([
+    [
+      'another repository’s row with noDestination only, then a pending row → the pending row’s branch',
+      [row('a-repo', 'x', { noDestination: 1 }), row('b-repo', 'y', { pending: 1 })],
+      { pending: 1, noDestination: 1 },
+      '/repositories/b-repo/mem/decisions?branch=y',
+    ],
+    [
+      'the same repository: a noDestination-only branch and a pending branch → straight to the pending branch',
+      [row('r', 'a', { noDestination: 2 }), row('r', 'b', { pending: 1 })],
+      { pending: 1, noDestination: 2 },
+      '/repositories/r/mem/decisions?branch=b',
+    ],
+    [
+      'an `on` row with noDestination only and an ambiguous row → the ambiguous row’s screen',
+      [row('a-repo', 'x', { noDestination: 1 }), row('b-repo', 'z', {}, 'ambiguous')],
+      { noDestination: 1 },
+      '/repositories/b-repo/mem/decisions?branch=z',
+    ],
+  ] as const)('Q4 (r1 P2-1): %s', (_name, rows, totals, href) => {
+    const unknown = rows.some((entry) => entry.mode === 'ambiguous') ? { ambiguousBranches: 1, unsettledRepositories: 0 } : undefined;
+    const view = decisionWaitingView(body([...rows], totals, unknown), t('ja'));
+    expect(view?.href).toBe(href);
+    // The invariant: the screen it leads to holds a row the badge's number or its "?" counts.
+    const led = rows.find((entry) => view?.href.startsWith(`/repositories/${entry.repositoryId}/`) && (view.href.includes('?branch=') ? view.href.endsWith(`?branch=${encodeURIComponent(entry.branch)}`) : true));
+    expect(led && (led.mode === 'ambiguous' || (led.pending ?? 0) + (led.recorded ?? 0) + (led.grants ?? 0) + (led.expiredGrants ?? 0) + (led.endedGrants ?? 0) + (led.withdrawnDecisions ?? 0) > 0)).toBe(true);
+  });
+
+  it('Q4 (r1 P2-1): noDestination only → no badge (as before)', () => {
+    expect(decisionWaitingView(body([row('a-repo', 'x', { noDestination: 1 }), row('b-repo', 'y', { noDestination: 1 })], { noDestination: 2 }), t('ja'))).toBeNull();
+  });
+
   it('I-W8: no body, or all 0 → null', () => {
     expect(decisionWaitingView(null, t('ja'))).toBeNull();
     expect(decisionWaitingView(body([], {}), t('ja'))).toBeNull();

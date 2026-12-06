@@ -260,6 +260,16 @@ describe('Q6: unknown is not 0; a decision without a branch is not counted', () 
     expect(body.rows).toEqual([]);
     expect(body.totals.pending).toBe(0);
   });
+
+  it('(r1) a detached decision whose origin a branch-less read would reach is still in no row', async () => {
+    // The read of a branch-less scope (`listMem` with no worktree) matches `origin_worktree_id = ''`:
+    // a detached decision with that origin is the input that only the SELECT's `branch IS NOT NULL` keeps out.
+    const id = await add('wt-a');
+    db.prepare("UPDATE mem_items SET branch = NULL, origin_worktree_id = '' WHERE id = ?").run(id);
+    const { body } = await summaryRoute();
+    expect(body.rows).toEqual([]);
+    expect(body.unknown).toEqual({ ambiguousBranches: 0, unsettledRepositories: 0 });
+  });
 });
 
 describe('I-W5: the window shown and the purge guard are one constant', () => {

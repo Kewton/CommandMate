@@ -22,7 +22,7 @@ import React from 'react';
 import { useTranslations } from 'next-intl';
 import { TransitionLink } from '@/components/view-transitions/TransitionLink';
 import { useDecisionWaiting } from '@/hooks/useDecisionWaiting';
-import { decisionWaitingHref, type DecisionWaitingBody } from '@/lib/promote/decision-counts';
+import { decisionBadgeSum, decisionWaitingHref, type DecisionWaitingBody } from '@/lib/promote/decision-counts';
 
 export interface DecisionWaitingView {
   href: string;
@@ -39,7 +39,7 @@ export function decisionWaitingView(body: DecisionWaitingBody | null, t: Transla
   if (!body) return null;
   const { pending, recorded, grants, expiredGrants, endedGrants, withdrawnDecisions } = body.totals;
   // §4.1 (PM, Q3 of the design): `noDestination` is not on the badge; the decision screen shows it.
-  const sum = pending + recorded + grants + expiredGrants + endedGrants + withdrawnDecisions;
+  const sum = decisionBadgeSum(body.totals);
   const unknown = body.unknown.ambiguousBranches > 0 || body.unknown.unsettledRepositories > 0;
   if (sum === 0 && !unknown) return null;
   const parts: string[] = [];

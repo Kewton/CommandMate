@@ -650,7 +650,7 @@
         "counts": "{pending} awaiting approval · {recorded} awaiting reflection · {grants} grants",
         "expired": " ({expired} expired)",
         "recent": "{ended} grants ended · {withdrawn} withdrawn",
-        "ambiguous": "Unknown (the roots of the same git disagree on the branch mode): {count} branches",
+        "ambiguous": "Unknown (the roots of the same git disagree on the branch mode, or which roots the branch belongs to cannot be determined): {count} branches",
         "unsettled": "Unknown (the registration of a repository did not settle): {count} repositories"
       }
     },

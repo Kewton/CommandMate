@@ -650,7 +650,7 @@
         "counts": "承認待ち {pending}・反映待ち {recorded}・許可 {grants}",
         "expired": "（期限切れ {expired}）",
         "recent": "終わった許可 {ended}・取り下げ {withdrawn}",
-        "ambiguous": "確認できません（ブランチの mode の設定が、同じ git の登録の間で食い違っています）: {count} ブランチ",
+        "ambiguous": "確認できません（ブランチの mode の設定が、同じ git の登録の間で食い違っているか、どの登録に属するかを判定できません）: {count} ブランチ",
         "unsettled": "確認できません（リポジトリの登録の確認が落ち着きませんでした）: {count} リポジトリ"
       }
     },

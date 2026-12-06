@@ -138,6 +138,16 @@ describe('#4493: the author’s withdrawal is counted and listed for 24 hours', 
     expect(decisionsLines(older).at(-2)).toBe('breakdown: pending=unknown grants=unknown expired-grants=unknown no-destination=unknown ended-grants(24h)=unknown withdrawn(24h)=unknown');
   });
 
+  it('(r1) recentlyEnded is newest first (three closes at different times)', async () => {
+    const ids = [await addAndWithdraw(), await addAndWithdraw(), await addAndWithdraw()];
+    const now = Date.now();
+    // Closed 3 h, 1 h and 2 h ago: newest first is the second, the third, the first.
+    [3, 1, 2].forEach((hours, index) => db.prepare('UPDATE mem_items SET closed_at = ? WHERE id = ?').run(now - hours * 60 * 60 * 1000, ids[index]));
+    const listed = await listRoute();
+    expect(listed.recentlyEnded?.map((entry) => entry.item.id)).toEqual([ids[1], ids[2], ids[0]]);
+    expect(listed.counts).toMatchObject({ withdrawnDecisions: 3 });
+  });
+
   it('(negative control) 24 hours and a minute later it is neither counted nor listed', async () => {
     await addAndWithdraw();
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + DAY + 60 * 1000);

@@ -200,6 +200,17 @@ export interface DecisionWaitingTotals {
   withdrawnDecisions: number;
 }
 
+/**
+ * The keys whose sum is the badge's number (§4.1; `noDestination` is not on the badge, the decision
+ * screen shows it). The one list: the badge's sum and where it leads both read it.
+ */
+export const DECISION_BADGE_KEYS = ['pending', 'recorded', 'grants', 'expiredGrants', 'endedGrants', 'withdrawnDecisions'] as const;
+
+/** The badge's number of a row or of the totals (a null count, `ambiguous`, adds nothing). */
+export function decisionBadgeSum(counts: Partial<Record<(typeof DECISION_BADGE_KEYS)[number], number | null>>): number {
+  return DECISION_BADGE_KEYS.reduce((sum, key) => sum + (counts[key] ?? 0), 0);
+}
+
 export const DECISION_WAITING_TOTAL_KEYS = ['pending', 'recorded', 'grants', 'expiredGrants', 'noDestination', 'endedGrants', 'withdrawnDecisions'] as const;
 
 /**
@@ -256,12 +267,14 @@ export function decisionsScreenPath(repositoryId: string, branch?: string): stri
 }
 
 /**
- * Where the badge leads (PM, Q4), from the rows it shows (`on` and `ambiguous`): one branch → that
- * branch's decision screen; branches of one repository → that repository's screen (the branch is
- * chosen there); several repositories → the first row's repository. null when no row is shown.
+ * Where the badge leads (PM, Q4), from the rows its number or its "?" counts: an `on` row whose
+ * {@link decisionBadgeSum} is 1 or more, or an `ambiguous` row (r1 P2-1: an `on` row with
+ * `noDestination` only is not one, so the screen led to always holds what the badge counts). One
+ * branch → that branch's decision screen; branches of one repository → that repository's screen (the
+ * branch is chosen there); several repositories → the first row's repository. null when none.
  */
 export function decisionWaitingHref(body: DecisionWaitingBody): string | null {
-  const shown = body.rows.filter((row) => row.mode === 'on' || row.mode === 'ambiguous');
+  const shown = body.rows.filter((row) => row.mode === 'ambiguous' || (row.mode === 'on' && decisionBadgeSum(row) > 0));
   if (shown.length === 0) return null;
   if (shown.length === 1) return decisionsScreenPath(shown[0].repositoryId, shown[0].branch);
   return decisionsScreenPath(shown[0].repositoryId);
