@@ -264,6 +264,7 @@ export function tableGate({ run, sleep, notice, worktree, runDir, issues, repo, 
 
       if (op === 'push') {
         pushCalled = true;
+        // Equal on every input (each field comes from pin / target, tin is held by G7 first): the stop before a retry is check()'s.
         const same = (a, b) => ['branch', 'head', 'refspec', 'existingPr', 'prNumber', 'tin'].every((key) => a[key] === b[key]);
         const beforeRetry = () => {
           const again = check('push', false);
@@ -330,7 +331,7 @@ export function tableGate({ run, sleep, notice, worktree, runDir, issues, repo, 
         confirm: () => {
           const read = viewOf(permit.prNumber);
           if (!('value' in read)) throw new Error(read.problem ?? read.transient);
-          return read.value.state === 'MERGED' && read.value.headRefOid === permit.head ? '' : null;
+          return isPr(read.value) && read.value.state === 'MERGED' && read.value.headRefOid === permit.head ? '' : null;
         },
       });
       if (out.status !== 0) {

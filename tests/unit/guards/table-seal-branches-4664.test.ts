@@ -15,8 +15,12 @@
  *   sealStep4 by merge-pr.mjs only. Among every .mjs of scripts/orchestrate, actsOf is called in
  *   table-judge.mjs and, once, in table-seal.mjs — inside sealGate's body, in the branch of an `if`
  *   whose condition is `<x>.state === 'absent'` (Q3's one exception). sealGate's body names none of
- *   judgeFacts, sealFor, sealAllows. A call through a destructured or renamed binding counts: the
- *   check is on the identifier `actsOf` anywhere outside an import, not on a call's spelling.
+ *   judgeFacts, sealFor, sealAllows. The identifier `actsOf` is counted anywhere outside an import
+ *   (a destructured binding counts); a way in that never spells it — a renamed import, a re-export,
+ *   a namespace with a computed key, an import() or require of a built specifier — is counted by the
+ *   ways (edges) between the modules instead: every import, export-from, import(), require and
+ *   eval-like call of each .mjs is compared whole with EXPECTED_EDGES (β fix, P2-1), and
+ *   table-judge.mjs is imported by contract, table-contract, table-read and table-seal only.
  * - I7: precheck.mjs reads the table's input in one place (one call of readTableInput), and the judge
  *   takes facts alone (judgeFacts has one parameter).
  *
@@ -29,6 +33,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { judgeFacts } from '../../../scripts/orchestrate/table-judge.mjs';
@@ -360,8 +365,14 @@ const EXPECTED_EDGES: Record<string, string[]> = {
     ref('import', './table-contract.mjs', ['AREA_PATHS', 'RISK_AREAS', 'areasOf', 'removeSidecar', 'requireReason', 'sidecarPath', 'writeSidecar']),
     ref('import', './table-judge.mjs', ['sidecarShapeProblem']),
     ref('import', './table-shape.mjs', ['SIDECAR_SHAPE', 'checkShape']),
+    ref('import', '../changelog-fragments.mjs', ['SECTION_ORDER']),
+    ref('import', '../run-related-unit-tests.mjs', ['classifyChanges']),
   ],
-  'flow-wip.mjs': [ref('import', './pr-common.mjs', ['isGhRead'])],
+  'flow-wip.mjs': [
+    ref('import', './pr-common.mjs', ['isGhRead']),
+    ref('import', '../flow/runner.mjs', ['defaultMonoNow', 'makeRunBounded']),
+    ref('import', '../flow/config.mjs', ['readFlowConfig', 'readRawFlowConfig']),
+  ],
   'merge-pr.mjs': [
     ref('import', './table-read.mjs', ['readTableInput']),
     ref('import', './table-seal.mjs', ['readSeal', 'sealPath', 'sealStep4']),
@@ -377,7 +388,11 @@ const EXPECTED_EDGES: Record<string, string[]> = {
       'missingRecords', 'pushHead', 'withGhRetry', 'workHeadOf',
     ]),
   ],
-  'milestone-check.mjs': [ref('import', './pr-common.mjs', ['isGhRead'])],
+  'milestone-check.mjs': [
+    ref('import', './pr-common.mjs', ['isGhRead']),
+    ref('import', '../flow/runner.mjs', ['defaultMonoNow', 'makeRunBounded']),
+    ref('import', '../flow/config.mjs', ['readFlowConfig', 'readRawFlowConfig']),
+  ],
   'precheck.mjs': [
     ref('import', 'node:module', ['createRequire']),
     ref('import', './pr-common.mjs', ['itemOption', 'workHeadOf']),
@@ -414,9 +429,60 @@ const EXPECTED_EDGES: Record<string, string[]> = {
 /** The files that may import table-judge.mjs (PM 12-06): contract, table-contract, table-read, table-seal. */
 const JUDGE_IMPORTERS = ['contract.mjs', 'table-contract.mjs', 'table-read.mjs', 'table-seal.mjs'];
 
-/** Stage 1 (tests first): the ways in are not counted yet. */
-function edgesOf(_source: ts.SourceFile): string[] {
-  return [];
+/** A specifier as an edge names it: a path inside scripts/orchestrate as `./<file>`, `module` as `node:module`. */
+function specifierOf(node: ts.Node | undefined): string {
+  if (!node || !ts.isStringLiteralLike(node)) return '<non-literal>';
+  let spec = node.text;
+  if (spec === 'module' || spec === 'vm') return `node:${spec}`;
+  if (spec.startsWith('file:')) spec = fileURLToPath(spec);
+  if (!spec.startsWith('.') && !path.isAbsolute(spec)) return spec;
+  const rel = path.relative(ORCH, path.resolve(ORCH, spec));
+  return rel.startsWith('..') || path.isAbsolute(rel) ? spec : `./${rel.split(path.sep).join('/')}`;
+}
+
+/** Whether an edge is one of those compared (derived from the edge: see the head of this part). */
+const COMPARED_IMPORT = /^\.\/(?:table-[\w-]+|pr-common)\.mjs$/;
+const compared = (kind: string, spec: string) =>
+  kind !== 'import' || COMPARED_IMPORT.test(spec) || spec === 'node:module' || spec === 'node:vm' || ((spec.startsWith('.') || path.isAbsolute(spec)) && !spec.startsWith('./'));
+
+/** Each compared way `source` reaches another module: static import, export-from, import(), require, eval-like. */
+function edgesOf(source: ts.SourceFile): string[] {
+  const out: string[] = [];
+  const add = (kind: string, spec: string, names: string[] = []) => {
+    if (compared(kind, spec)) out.push(ref(kind, spec, names));
+  };
+  const visit = (node: ts.Node) => {
+    if (ts.isImportDeclaration(node)) {
+      const names: string[] = [];
+      const clause = node.importClause;
+      if (clause?.name) names.push(`default AS ${clause.name.text}`);
+      const bindings = clause?.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) names.push(`* AS ${bindings.name.text}`);
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) names.push(el.propertyName ? `${el.propertyName.text} AS ${el.name.text}` : el.name.text);
+      }
+      add('import', specifierOf(node.moduleSpecifier), names);
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const names: string[] = [];
+      const clause = node.exportClause;
+      if (!clause) names.push('*');
+      else if (ts.isNamespaceExport(clause)) names.push(`* AS ${clause.name.text}`);
+      else for (const el of clause.elements) names.push(el.propertyName ? `${el.propertyName.text} AS ${el.name.text}` : el.name.text);
+      add('export-from', specifierOf(node.moduleSpecifier), names);
+    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      add('dynamic-import', specifierOf(node.arguments[0]));
+    } else if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && ts.isIdentifier(node.expression) && ['eval', 'Function'].includes(node.expression.text)) {
+      add('eval', node.expression.text);
+    } else if (ts.isIdentifier(node) && node.text === 'require') {
+      const parent = node.parent;
+      if (ts.isCallExpression(parent) && parent.expression === node) add('require', specifierOf(parent.arguments[0]));
+      // `const require = createRequire(…)` declares it; `x.require` is another name. Any other use passes require on.
+      else if (!(ts.isVariableDeclaration(parent) && parent.name === node) && !(ts.isPropertyAccessExpression(parent) && parent.name === node)) add('require', '<non-literal>');
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return out;
 }
 
 /** The edges that differ from EXPECTED_EDGES, over the given sources; empty when they agree. */
@@ -439,10 +505,10 @@ describe('C7 (β fix, P2-1): every way into a module is an expected edge', () =>
     const counted = [...sources.values()].reduce((n, source) => n + edgesOf(source).length, 0);
     expect(counted).toBe(Object.values(EXPECTED_EDGES).reduce((n, list) => n + list.length, 0));
     expect(counted).toBeGreaterThan(0);
-    for (const name of CALLERS) {
-      expect(edgesOf(sources.get(name) as ts.SourceFile)).toHaveLength(EXPECTED_EDGES[name].length);
-      expect(EXPECTED_EDGES[name].length).toBeGreaterThan(0);
-    }
+    for (const name of CALLERS) expect(edgesOf(sources.get(name) as ts.SourceFile)).toHaveLength((EXPECTED_EDGES[name] ?? []).length);
+    // pr-common.mjs imports none of the compared modules; the other three callers do.
+    for (const name of ['merge-pr.mjs', 'publish-pr.mjs', 'table-permit.mjs']) expect(EXPECTED_EDGES[name].length).toBeGreaterThan(0);
+    expect(EXPECTED_EDGES['pr-common.mjs']).toBeUndefined();
   });
 
   it('only contract, table-contract, table-read and table-seal import table-judge.mjs (read from the edges)', () => {
