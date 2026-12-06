@@ -218,6 +218,30 @@ describe('[#4622] around the table', () => {
     expect(state.posts).toBe(2);
   });
 
+  it.each([
+    ['unknown', 'unknown'],
+    ['failed', 'sending'],
+  ] as const)('H15: the held row\'s clock is stopped (prev=%s): long past a short timeout it stays held, never timed out', async (first, status) => {
+    const { state, sendFn } = gatedSend();
+    const hook = renderGated(sendFn);
+    state.answers = [first];
+    act(() => hook.result.current.sendOptimistic('hello', TO_X));
+    await wait(30);
+    const id = hook.result.current.pending[0]!.tempId;
+    // The retried attempt's clock is armed with the short timeout (20 ms) and the gate holds it.
+    state.held = true;
+    act(() => hook.result.current.retry(id, { confirmedResend: true }));
+    await wait(5);
+    expect(hook.result.current.pending[0]!.status).toBe(status);
+    await wait(80);
+    const p = hook.result.current.pending.find((cur) => cur.tempId === id)!;
+    expect(p.status).toBe(status);
+    expect(p.gateHeld).toBe(true);
+    expect(hook.result.current.messages.find((m) => m.id === id)?.optimisticState).toBe('held');
+    expect(state.posts).toBe(1);
+    hook.unmount();
+  });
+
   it('a held unknown row is discarded like an unknown one (its text is not handed back); a held failed row hands it back', async () => {
     for (const [first, handedBack] of [['unknown', undefined], ['failed', 'hello']] as const) {
       const { state, sendFn } = gatedSend();

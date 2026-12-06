@@ -304,6 +304,34 @@ describe('[#4604+#4606 r4] every `/send` from a tile or a composer goes through 
       expect(tileWiring(tile)).toEqual([]);
     });
 
+    it('positive (S11): `isSendHeld={isSendHeld}` kept, but its declaration does not read `staleHoldsRef.current` — found', () => {
+      const tile = real.find((f) => f.file === TILE_FILE)!.source;
+      const blind = tile.replace(/const isSendHeld = useCallback\([\s\S]*?\n {2}\);/, 'const isSendHeld = useCallback((to: { instanceId: string; cliToolId: string }) => false, []);');
+      expect(blind).not.toBe(tile);
+      expect(blind).toMatch(/isSendHeld=\{isSendHeld\}/);
+      expect(tileWiring(blind)).toEqual(['isSendHeld does not read staleHoldsRef.current']);
+    });
+
+    it('positive (S12): the tile\'s gate no longer asks the function it hands the composer (`isSendHeld(`) — found', () => {
+      const tile = real.find((f) => f.file === TILE_FILE)!.source;
+      const ungated = tile.replace(
+        'if (isSendHeld({ instanceId: options.instanceId ?? options.cliToolId, cliToolId: options.cliToolId })) {',
+        'if (false) {',
+      );
+      expect(ungated).not.toBe(tile);
+      expect(tileWiring(ungated)).toEqual(['sendThroughStaleTargetGate does not ask isSendHeld']);
+    });
+
+    it('positive (S8): `postThroughGate` with no POST form left in its body — found', () => {
+      const composer = real.find((f) => f.file === COMPOSER_FILE)!.source;
+      const noPost = composer.replace(
+        'const created = await sendMessageForHandoffPage(handoffOwner, worktreeId, text, options, operation);',
+        'const created = await postSomewhere(handoffOwner, worktreeId, text, options, operation);',
+      );
+      expect(noPost).not.toBe(composer);
+      expect(gateOrder(noPost)).toEqual(['postThroughGate has no POST position']);
+    });
+
     it('negative: a value reference inside a comment, a type (`typeof`) or an import is not one', () => {
       const source = [
         "import { useOptimisticPaneMessages } from '@/hooks/useOptimisticPaneMessages';",
