@@ -442,8 +442,7 @@ whole machine.** copilot has no equivalent of `--settings`, so there is no per-l
   contract's scope check and work-evidence already discount those two paths when they are untracked
   (Issue #3126), and ignoring the whole directory would also hide a Skill or a command a task may
   legitimately change. If an earlier version of this guide had you add `/.commandcode/`, replace
-  that one line with the two above; the files it was hiding show up in `git status` again. This is
-  the same treatment gemini's `.gemini/` gets.
+  that one line with the two above; the files it was hiding show up in `git status` again.
 
 ---
 
