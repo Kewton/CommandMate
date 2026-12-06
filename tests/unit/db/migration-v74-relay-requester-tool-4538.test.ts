@@ -19,7 +19,11 @@ import {
   runMigrations,
 } from '@/lib/db/db-migrations';
 import { migrations } from '@/lib/db/migrations';
-import { runMigrations as runMigrationList } from '@/lib/db/migrations/runner';
+import {
+  rollbackMigrations as rollbackMigrationList,
+  runMigrations as runMigrationList,
+  type Migration,
+} from '@/lib/db/migrations/runner';
 import { v74_migrations } from '@/lib/db/migrations/v74-relay-requester-tool';
 import { renameWorktreeIdPreservingChildren } from '@/lib/db/migrations/worktree-id-rename';
 import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
@@ -202,6 +206,92 @@ describe('Issue #4538 S3: the column survives the archive and the rename (#4490)
       from_worktree_id: 'wt-new',
       requester_tool: 'codex',
     });
+    db.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The rollback as a whole (reinstruct 2): the outer wrap and defer_foreign_keys
+// ---------------------------------------------------------------------------
+
+/** Every table of the main schema, every row (rowid where there is one), and the schema itself. */
+function wholeImage(db: Database.Database): Record<string, unknown> {
+  const tables = (
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{
+      name: string;
+    }>
+  ).map((t) => t.name);
+  const out: Record<string, unknown> = {
+    schema: db.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all(),
+  };
+  for (const table of tables) out[table] = db.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all();
+  return out;
+}
+
+describe('Issue #4538: a refused rollback is wrapped and changes nothing', () => {
+  it('4538 rollback to v72 with an archived worktree: "Rollback to v72 failed:" around the step\'s error, cause kept, the DB as it was', () => {
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    runMigrations(db);
+    insertWorktree(db, 'wt-a');
+    insertWorktree(db, 'wt-b');
+    insertRelay(db, 'r1', 'wt-a', 'wt-b');
+    db.prepare("UPDATE session_relays SET requester_tool = 'codex' WHERE id = 'r1'").run();
+    deleteWorktreesByIds(db, ['wt-b']);
+    const before = wholeImage(db);
+
+    let thrown: unknown = null;
+    try {
+      rollbackMigrations(db, 72);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    const error = thrown as Error;
+    expect(error.message.startsWith('Rollback to v72 failed: ')).toBe(true);
+    expect(error.message).toContain('Rollback of migration 73 failed: ');
+    expect(error.message).toContain('cannot be rolled back');
+    expect(error.cause).toBeInstanceOf(Error);
+    expect((error.cause as Error).message).toContain('Rollback of migration 73 failed: ');
+
+    expect(getCurrentVersion(db)).toBe(74);
+    expect(wholeImage(db)).toEqual(before);
+    db.close();
+  });
+});
+
+describe('Issue #4538: defer_foreign_keys turned on by one step does not reach the next', () => {
+  it('4538 v74\'s down turns it on; v73\'s down (the next step) reads 0', () => {
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    runMigrations(db);
+    const seen: number[] = [];
+    // Copies of the two entries; the shared `migrations` array and its objects are not touched.
+    const list: Migration[] = migrations.map((migration) => {
+      if (migration.version === 74) {
+        return {
+          ...migration,
+          down: (d: Database.Database) => {
+            migration.down!(d);
+            d.pragma('defer_foreign_keys = ON');
+          },
+        };
+      }
+      if (migration.version === 73) {
+        return {
+          ...migration,
+          down: (d: Database.Database) => {
+            seen.push(d.pragma('defer_foreign_keys', { simple: true }) as number);
+            migration.down!(d);
+          },
+        };
+      }
+      return migration;
+    });
+    rollbackMigrationList(db, list, 72);
+    expect(seen).toEqual([0]);
+    expect(getCurrentVersion(db)).toBe(72);
+    expect(migrations.find((m) => m.version === 74)?.down).toBe(v74_migrations[0].down);
     db.close();
   });
 });
