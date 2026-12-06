@@ -32,8 +32,12 @@ export const versionDirs = (): string[] =>
 
 export const pinPath = (version: string, legacyRoot: string = LEGACY_ROOT): string => path.join(legacyRoot, version, 'pin.json');
 export const readPin = (version: string, legacyRoot: string = LEGACY_ROOT): Pin => JSON.parse(fs.readFileSync(pinPath(version, legacyRoot), 'utf8')) as Pin;
-/** The entries of `dir` (S20 compares them with the table's versions). */
-export const visibleEntries = (dir: string): string[] => fs.readdirSync(dir).sort();
+/** The entries of `dir` but the hidden ones (`.DS_Store` of the machine; S20 compares them with the table's versions). */
+export const visibleEntries = (dir: string): string[] =>
+  fs
+    .readdirSync(dir)
+    .filter((n) => !n.startsWith('.'))
+    .sort();
 /** The files of a version's directory other than pin.json. */
 export const copyFiles = (version: string): string[] =>
   fs
@@ -129,6 +133,10 @@ export interface LoadResult {
  * The bash driver of each kind: the copy's lock functions must be defined after the load (`type -t`), then
  * one acquisition and one release. Prints `loaded` / `acquired` / `held` (the owner record is at the lock's place,
  * `$2`, between the two) / `released` one per line.
+ * `released` is the release's answer where it has one (LRH_RESULT, RUN_LOCK_RESULT, PRODUCT_LOCK_RESULT, the
+ * mjs's string). The older ones have none, and there `released` still means exit 0 (no answer about the lock):
+ * ffcb54d05's run-lock.sh, 5507b811e's lib.sh, the four verify-run.sh copies, and the three TS copies (release(): void).
+ * For those S25 sees the lock's place `gone` together with it.
  */
 const BASH_DRIVERS: Record<'verify-run.sh' | 'machine-lock.sh' | 'run-lock.sh' | 'lib.sh', string> = {
   // The section cut the way machine-lock.sh / the #4288 harness cut it.
@@ -163,7 +171,8 @@ run_lock_acquire legacy $$ legacy-token || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
 eval "\${CM_LEGACY_BETWEEN:-}"
-# RUN_LOCK_RESULT: released (kept / missing / deferred are not); the old run-lock has none (its 0 is the release).
+# RUN_LOCK_RESULT: released (kept / missing / deferred are not). The old run-lock (ffcb54d05) sets none, and its
+# run_lock_release answers 0 also with no dir or another token: its 0 is not a release, so S25 sees gone as well.
 run_lock_release legacy-token && case "\${RUN_LOCK_RESULT-}" in ''|released) printf 'released\\n';; esac
 `,
   'lib.sh': `
@@ -175,7 +184,8 @@ product_lock_acquire legacy || exit 4
 printf 'acquired\\n'
 [ -e "$cm_legacy_place/owner" ] && printf 'held\\n'
 eval "\${CM_LEGACY_BETWEEN:-}"
-# PRODUCT_LOCK_RESULT: released (kept / needs-head are not); the old lib.sh has none (its 0 is the release).
+# PRODUCT_LOCK_RESULT: released (kept / needs-head are not). The old lib.sh (5507b811e) sets none and its
+# product_lock_release always answers 0: its 0 is not a release, so S25 sees gone as well.
 product_lock_release && case "\${PRODUCT_LOCK_RESULT-}" in ''|released) printf 'released\\n';; esac
 `,
 };

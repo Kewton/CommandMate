@@ -64,7 +64,8 @@ export interface TakeOptions {
    * #4559 PR-3a: set CM_VERIFY_LOCK_ROOT to `root` for the take (ts / sync; bash's child has it already), so the
    * lock's generations are `root`'s own. Default: not set (the env as the caller has it, as before).
    * Do not overlap takes with it: the ts branch keeps the env set across its await, so a take started meanwhile
-   * would read the other root. take throws on such an overlap (a take nested in `between` is not one).
+   * would read the other root. take throws on such an overlap. In `between` a sync (or bash) take nests; a ts take
+   * there throws too (it would stop at its await while this take puts the env back, then put this root back).
    */
   rootEnv?: boolean;
   /** #4288 PR1a D3: the head takes out an owner-less, empty <lock> older than this (bash and sync JS; TS has no such option). */
@@ -103,14 +104,18 @@ export const lastFaultCalls = new Map<string, number>();
  * #4559 PR-3a (review A-P2-1): the ts takes now waiting on their acquisition (across the await), all of them and
  * those with rootEnv. A take that starts while a rootEnv take waits — or a rootEnv take that starts while any ts take
  * waits — would see (or set) another take's env root, and the restores would not be last-in first-out: take throws.
+ * `setRoot` (review r3): the rootEnv takes between their setEnvRoot and its restore. A ts take started there (in
+ * between, not awaited) stops at its await while the outer take puts the env back, and resumed would put the
+ * outer root back after it: a ts take throws while one is set. A sync take nested there ends before between
+ * returns (no await): it passes, as before.
  */
-const awaiting = { all: 0, rootEnv: 0 };
+const awaiting = { all: 0, rootEnv: 0, setRoot: 0 };
 
 export async function take(impl: Impl, root: string, name: string, given: TakeOptions = {}): Promise<TakeResult> {
   const o: TakeOptions = { ...takeDefaults, ...given };
-  if (awaiting.rootEnv > 0 || (o.rootEnv === true && awaiting.all > 0)) {
+  if (awaiting.rootEnv > 0 || (o.rootEnv === true && awaiting.all > 0) || (impl === 'ts' && awaiting.setRoot > 0)) {
     throw new Error(
-      `take: takes overlap (${awaiting.rootEnv} rootEnv / ${awaiting.all} ts take(s) waiting on their acquisition; this one rootEnv=${o.rootEnv === true}) — the env root would be mixed; run them one after the other`,
+      `take: takes overlap (${awaiting.rootEnv} rootEnv / ${awaiting.all} ts take(s) waiting on their acquisition, ${awaiting.setRoot} rootEnv take(s) with the env set; this one ${impl} rootEnv=${o.rootEnv === true}) — the env root would be mixed; run them one after the other`,
     );
   }
   const budgetSec = o.budgetSec ?? 0;
@@ -155,7 +160,9 @@ export async function take(impl: Impl, root: string, name: string, given: TakeOp
   // before the call (tests/setup.ts's pid root: by-path/<hash>.gen). Set for this take only and put back on
   // every way out (the finally; an unset env stays unset). The sync branch has no await, so a take nested in
   // `between` (sync) has put the env back before it returns. Without the option nothing of the env is touched.
-  const restoreRoot = o.rootEnv === true ? setEnvRoot(root) : () => undefined;
+  const setRoot = o.rootEnv === true;
+  const restoreRoot = setRoot ? setEnvRoot(root) : () => undefined;
+  if (setRoot) awaiting.setRoot += 1;
   try {
     if (impl === 'ts') {
       try {
@@ -205,6 +212,7 @@ export async function take(impl: Impl, root: string, name: string, given: TakeOp
     }
   } finally {
     restoreRoot();
+    if (setRoot) awaiting.setRoot -= 1;
   }
 }
 
