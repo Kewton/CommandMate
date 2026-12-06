@@ -165,7 +165,7 @@ describe('A3: the #4355 design states the current Modal behaviour (#4412)', () =
     expect(hasStaleClaim(PRE_FIX_LINE)).toBe(true);
     expect(statesCurrentBehaviour(PRE_FIX_LINE)).toBe(false);
     const fixed =
-      '- シートは既存の `ui/Modal` を使う。背景のクリックで閉じない作りにする（現状: `modal-backdrop-surface` が背景のクリックを受け時点で `onClose` を呼ぶ（#2718）。止める手段は `disableClose` で、ESC も止まる。承認のシートは「やめる」で閉じれば足り、背景で閉じる必要が無い）';
+      '- シートは既存の `ui/Modal` を使う。背景のクリックで閉じない作りにする（現状: `modal-backdrop-surface` が背景のクリックを受け時点で `onClose` を呼ぶ（#2718）。止める手段は `disableClose` で、ESC も止まる。`disableClose` で ESC も止めるか、別の作りにするかは実装で決める。承認のシートは「やめる」で閉じれば足り、背景で閉じる必要が無い）';
     expect(hasStaleClaim(fixed)).toBe(false);
     expect(statesCurrentBehaviour(fixed)).toBe(true);
   });
