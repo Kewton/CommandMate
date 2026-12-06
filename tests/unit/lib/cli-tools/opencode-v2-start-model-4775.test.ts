@@ -697,6 +697,19 @@ const SCRIPTS: Record<StoryId, (ctx: RowCtx) => Promise<void>> = {
     await send(ctx, 'A');
     await k;
   },
+  'relaunch-keeps-deadline': async (ctx) => {
+    // A new launch number mid-wait starts the count again, not the deadline (S6c): the new pane's
+    // row keeps changing, so A is refused at the first deadline (15 s after its composer was found).
+    newPane(ctx, ctx.session, 'relaunch-keeps-deadline', 'none');
+    await start(ctx);
+    const k = (async () => {
+      await atAnchor(STORIES['relaunch-keeps-deadline'].killAt ?? 0);
+      await kill(ctx);
+      await ctx.tool.startSession(ctx.wt, h.wt, INSTANCE).catch(() => undefined);
+    })();
+    await send(ctx, 'A');
+    await k;
+  },
   'kill-relaunch-then-next': async (ctx) => {
     // As kill-relaunch-mid-wait, then B: A's success took the mark of the launch it saw settle
     // (launch 2), so B does not wait (S3).

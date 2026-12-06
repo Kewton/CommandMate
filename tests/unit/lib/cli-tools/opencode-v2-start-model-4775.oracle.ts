@@ -146,6 +146,7 @@ const STORY_DEFS = {
   'lock-row-returns': { series: PRODUCT, look: LOOK, lockScreen: { screen: row(FALLBACK), forMs: 1000 } },
   'lock-dialog-picker-same-row': { series: PRODUCT, look: LOOK, lockScreen: { screen: { kind: 'dialog', dialog: LOCK_DIALOG_PICKER_SAME_ROW }, forMs: null } },
   'sent-then-next': { series: PRODUCT, look: LOOK, secondAt: 9000 },
+  'relaunch-keeps-deadline': { series: PRODUCT, series2: alternate(row(DEFAULT), row(FALLBACK), 0, 1000, 120000), look: LOOK, killAt: 1500 },
   'kill-relaunch-then-next': { series: PRODUCT, series2: [[0, row(DEFAULT)]], look: LOOK, killAt: 1500, secondAt: 10000 },
   'no-footer': { series: [[0, NONE], [1430, { kind: 'nofooter', row: DEFAULT }]], look: LOOK },
   'placeholder-only': { series: [[0, NONE], [1430, { kind: 'placeholder' }]], look: LOOK },
@@ -456,8 +457,10 @@ function direct(id: StoryId): Built {
       const shown: At = (t) => (t >= gone ? { kind: 'shell' } : at(t));
       return single(story, shown, 1500, true, 6, 1500, exitKeys(killAt));
     }
-    case 'kill-relaunch-mid-wait': {
-      // A new launch number in the middle of A's wait: the count starts again (S6c).
+    case 'kill-relaunch-mid-wait':
+    case 'relaunch-keeps-deadline': {
+      // A new launch number in the middle of A's wait: the count starts again, the deadline does
+      // not (S6c). relaunch-keeps-deadline's new pane never settles: refused at the first deadline.
       const killAt = story.killAt ?? 0;
       const gone = killAt + KILL_GONE_AFTER_MS;
       const second = gone + RELAUNCH_LINE_AFTER_GONE_MS;
