@@ -167,6 +167,8 @@ export type SendFn = (
  * hold of the To — no `POST /send` left). Not an error and not an outcome: the row stays, waiting —
  * parked as not sent (`heldNotSent`: drawn with its [retry] / [discard], never resent on its own) —
  * and goes when the person retries after the gate opens. Never returned by a caller with no gate.
+ * Issue #4622: a row whose earlier attempt is `unknown` keeps that status instead (still reconciled by that
+ * attempt's echo); it is drawn as held all the same.
  */
 export interface SendHeldByGate {
   readonly sendNotSent: 'held';
@@ -216,6 +218,8 @@ export interface PendingMessage {
   /**
    * Issue #4606 r4: this row's latest attempt was not sent by the caller's gate (`SEND_HELD_BY_GATE`):
    * drawn as `held` ("not sent", with [retry] / [discard]), not as a failure. Cleared by `retry()`.
+   * Issue #4622: with `status: 'unknown'` (the earlier attempt's outcome kept) the row stays in reconciliation,
+   * and its [retry] needs no second confirmation (the held attempt was the confirmed resend).
    */
   gateHeld?: boolean;
   /**
@@ -442,7 +446,9 @@ function computeReconciliation(
   // Issue #4503: an `unknown` row's echo proves it was delivered after all.
   // Issue #4606 r4: a row a send gate held back sent nothing on its latest attempt (and its earlier one
   // was answered as not sent): a user message of the same text is another send, never its echo.
-  const sending = pending.filter((p) => !p.gateHeld && (p.status === 'sending' || p.status === 'unknown'));
+  // Issue #4622: unless its earlier attempt is `unknown` (the held row kept that status): that attempt may
+  // have arrived, so its echo still confirms the row.
+  const sending = pending.filter((p) => p.status === 'unknown' || (!p.gateHeld && p.status === 'sending'));
   if (sending.length === 0) return { reconciledTempIds, consumedServerIds };
 
   const serverUser = serverMessages
@@ -741,6 +747,16 @@ export function usePendingMessages({
         if (isSendHeldByGate(result)) {
           if (attemptsRef.current.get(p.tempId) !== p) return;
           clearTimer(p.tempId);
+          // Issue #4622: a row whose earlier attempt is `unknown` (a confirmed resend) keeps what it was —
+          // `unknown`, with that attempt's send time and reconcile baseline — so the echo of that attempt
+          // still confirms it (and its [retry] after the gate opens has nothing left to send). An ordinary
+          // failure held is as before: `sending`, out of reconciliation.
+          if (previous?.status === 'unknown') {
+            setPending((prev) =>
+              prev.map((cur) => (cur.tempId === p.tempId ? { ...previous, gateHeld: true } : cur)),
+            );
+            return;
+          }
           setPending((prev) =>
             prev.map((cur) =>
               cur.tempId === p.tempId
@@ -902,7 +918,9 @@ export function usePendingMessages({
       // Issue #4503: an unknown outcome may already be in the agent's session — sent again only
       // when the person confirmed it (then as a new send of the same text). A row still waiting
       // for its in-flight answer is not sent again at all.
-      if (target.status === 'unknown' && options?.confirmedResend !== true) return;
+      // Issue #4622: a held `unknown` row was confirmed already (its held attempt sent nothing): its [retry]
+      // after the gate opens is that confirmed resend.
+      if (target.status === 'unknown' && !target.gateHeld && options?.confirmedResend !== true) return;
       if (target.status === 'sending' && target.awaitingResponse) return;
       const revived: PendingMessage = {
         ...target,
