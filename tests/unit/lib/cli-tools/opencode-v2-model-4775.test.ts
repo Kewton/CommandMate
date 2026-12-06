@@ -378,7 +378,8 @@ function installWorld(): void {
         sim.tuiAt = Date.now();
         sim.series = PLAIN_SERIES;
         // B9c: the first plain TUI exits before its composer.
-        if (STORIES[row.story].drop === 'tui' && row.lines.filter((l) => !l).length === 1) sim.exitAt = Date.now() + 200;
+        const story = STORIES[row.story];
+        if (story.model === null && story.drop === 'tui' && row.lines.filter((l) => !l).length === 1) sim.exitAt = Date.now() + 200;
       }
       return;
     }
@@ -566,6 +567,32 @@ async function terminalSend(ctx: RowCtx): Promise<void> {
   };
 }
 
+/**
+ * B9d: a later send without --model, through the row's caller (the route: `POST /send` with no model; the
+ * terminal route; else the driver). The first send's `http` is kept.
+ */
+async function plainSend(ctx: RowCtx, name: string): Promise<void> {
+  if (ctx.caller === 'direct') {
+    await directSend(ctx, name);
+    return;
+  }
+  const route = ctx.caller === 'route';
+  const request = new Request(`http://localhost:3000/api/worktrees/${ctx.wt}/${route ? 'send' : 'terminal'}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      route
+        ? { content: `body-${name}`, cliToolId: 'opencode-v2', instanceId: INSTANCE }
+        : { cliToolId: 'opencode-v2', command: `body-${name}`, instanceId: INSTANCE }
+    ),
+  });
+  const params = { params: Promise.resolve({ id: ctx.wt }) };
+  const response = (await (route ? sendRoutePost : terminalRoutePost)(request as unknown as NextRequest, params)) as Response;
+  const body = (await response.json()) as Record<string, unknown>;
+  const ok = response.status === (route ? 201 : 200);
+  ctx.results.push({ send: name, outcome: ok ? 'sent' : { state: `http-${response.status}`, reason: String(body.error ?? body.code ?? '') } });
+}
+
 async function script(ctx: RowCtx, id: StoryId): Promise<void> {
   const story = STORIES[id];
   const sim: PaneSim = { session: ctx.session, tuiAt: null, series: [], awaiting: null, exitAt: null };
@@ -635,6 +662,11 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
       else await directSend(ctx, 'A');
     }
   }
+  if (story.sequel === 'plain-after') {
+    // B10b: the refused launch's pane, then a send without --model.
+    await plainSend(ctx, 'B');
+    return;
+  }
   if (!launched) return;
   if (story.sequel === 'second-send') {
     await directSend(ctx, 'B');
@@ -650,7 +682,7 @@ async function script(ctx: RowCtx, id: StoryId): Promise<void> {
     sim.tuiAt = null;
     const pane = world.panes.get(ctx.session);
     if (pane) pane.tool = 'shell';
-    await directSend(ctx, 'B');
+    await plainSend(ctx, 'B');
   }
 }
 
