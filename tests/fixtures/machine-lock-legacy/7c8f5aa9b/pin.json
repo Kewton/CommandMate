@@ -1,0 +1,9 @@
+{
+  "sha": "7c8f5aa9befeaada36c147396238a380eabdd386",
+  "files": {
+    "verify-run.sh.txt": { "source": ".claude/skills/cmate-verify/scripts/verify-run.sh", "sha256": "a8dbbd1dbe2af154ae6e9acb9794b447cbd246ab2eb1f3e556f2b82a62145210" },
+    "machine-lock.sh.txt": { "source": "scripts/lib/machine-lock.sh", "sha256": "af67a16d87d8557335a71d1f242c40c21dd6ec138f5360e6c687996aa2d44f5d" },
+    "run-lock.sh.txt": { "source": "scripts/uat/run-lock.sh", "sha256": "8ac7d75d2799553a4924c82fd07b8d3250f0a4c3235221412d603576a0d4865f" },
+    "lib.sh.txt": { "source": "scripts/agent-health/product/lib.sh", "sha256": "e3fe6e8bba5945e544943ab885c3def927a962a1c652a28fa9eda8504e8ce328" }
+  }
+}
