@@ -91,7 +91,7 @@ export function resumeOracle(row: StageRow): Resume {
  * The wrong answers a row's comparison must reject (the judging side's negative
  * control), made by fixed rules from the right one:
  *   (1) `next` replaced by every other stage,
- *   (2) `reached` replaced by every other stage,
+ *   (2) `reached` replaced by every other stage, and by null (nothing passed),
  *   (3) `next` and `reached` swapped,
  *   (4) `next` set to null (read as done).
  */
@@ -106,6 +106,7 @@ export function wrongAnswers(right: Resume): WrongAnswer[] {
     if (stage !== right.next) wrong.push({ kind: 'next', answer: { ...right, next: stage } });
     if (stage !== right.reached) wrong.push({ kind: 'reached', answer: { ...right, reached: stage } });
   }
+  if (right.reached !== null) wrong.push({ kind: 'reached', answer: { ...right, reached: null } });
   wrong.push({ kind: 'swap', answer: { ...right, next: right.reached, reached: right.next } });
   wrong.push({ kind: 'done', answer: { ...right, next: null } });
   return wrong;

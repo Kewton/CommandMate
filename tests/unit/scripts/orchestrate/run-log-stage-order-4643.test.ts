@@ -120,7 +120,13 @@ describe('the judging side of the table rejects every wrong answer (negative con
         if (passed) accepted.push({ row: table.names[index], kind: wrong.kind, answer: JSON.stringify(wrong.answer) });
       }
     }
-    expect(tried).toBeGreaterThan(table.rows.length * 4);
+    // Per row: (1) the 8 other stages as next, (2) the 8 other stages and null as reached, (3) swap, (4) done.
+    expect(tried).toBe(table.rows.length * ((ORACLE_STAGES.length - 1) + ORACLE_STAGES.length + 2));
+    for (const row of table.rows) {
+      const right = oracle(row);
+      expect(right.reached).not.toBeNull();
+      expect(wrongAnswers(right).filter((wrong) => wrong.kind === 'reached' && wrong.answer.reached === null)).toHaveLength(1);
+    }
     expect(accepted).toEqual(PINNED);
   });
 });
