@@ -24,8 +24,10 @@
  * pending is drawn before it, as over a network.
  *
  * The second table (pm-decision-4398-a3.md 3, re-instruction 2): the same presses inside a page with a
- * failure shown before the press — refused by the server (the controls' 500 with its own text, the panel's
- * 409 busy) or with no response. Positive control: at c8ab500f9 (the earlier failure cleared only once
+ * failure shown before the press — refused by the server (the controls' 500, the panel's 409 busy) or with
+ * no response. Every write answers its own words, and the earlier failure's element is marked, so a new
+ * failure is told from the earlier one even where the words are the same (the panel's `failed`, the
+ * controls' no-response sentence). Positive control: at c8ab500f9 (the earlier failure cleared only once
  * sent) its rows of allow・500・no-response and the injected refusals are red — a no-response after a
  * no-response kept the chip / notice in place instead of taking it off and putting it back, the earlier
  * failure stayed beside the pending.
@@ -142,13 +144,9 @@ const HELD: AgentSessionDiffView = { ...TURN, files: [], revertedFiles: TURN.fil
 /** What the server answers a write: a gate answer of the row, or the panel's 409 busy (an earlier failure). */
 type ServerAnswer = GateAnswer | 'busy';
 
-/** The text of the row's 500 (an earlier failure of the controls carries its own, `EARLIER_500`). */
-const ROW_500 = 'boom';
-const EARLIER_500 = 'the earlier boom';
-
 /** The fetch the rows run against: the share state's read answers normally; a write answers as asked. */
 function installFetch(initial: ServerAnswer) {
-  const state = { answer: initial, error500: ROW_500, sent: [] as SentWrite[], shareReads: 0 };
+  const state = { answer: initial, sent: [] as SentWrite[], shareReads: 0, writes: 0 };
   global.fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
@@ -163,13 +161,16 @@ function installFetch(initial: ServerAnswer) {
       headers: Object.fromEntries(new Headers(init?.headers).entries()),
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
     });
+    // Every write answers its own words (re-instruction 3): a failure told for this press is not the earlier one.
+    state.writes += 1;
+    const words = `boom (write ${state.writes})`;
     // The answer comes two tasks later, as over a network: the press's pending is drawn before it. A press
     // that continues after its confirm sets its pending outside the click's `act`; the next `settle` draws
     // it, and an answer that came within that one task would be drawn in the same commit.
     for (let i = 0; i < 2; i++) await new Promise<void>((done) => setTimeout(done, 0));
-    if (state.answer === 'no-response') throw new TypeError('Failed to fetch');
-    if (state.answer === '500') return json(500, { error: state.error500 });
-    if (state.answer === 'busy') return json(409, { error: 'busy', code: 'SESSION_BUSY' });
+    if (state.answer === 'no-response') throw new TypeError(`Failed to fetch (${words})`);
+    if (state.answer === '500') return json(500, { error: words });
+    if (state.answer === 'busy') return json(409, { error: words, code: 'SESSION_BUSY' });
     if (url.includes('/opencode/share') && method === 'POST') return json(200, { url: SHARE_URL });
     return json(200, { success: true });
   }) as unknown as typeof fetch;
@@ -222,18 +223,20 @@ const panelNotPending: Normalizer = (root) =>
 
 /** The failure surfaces: the controls' chip, the panel's notice. */
 const FAILURE_SELECTOR = '[data-testid="opencode-session-error"], [data-testid="opencode-turn-diff-panel"] [role="status"]';
-/** The failure shown in a drawing (its text), or null. */
-const failureText = (html: string): string | null => {
-  const root = document.createElement('div');
-  root.innerHTML = html;
-  return root.querySelector(FAILURE_SELECTOR)?.textContent ?? null;
-};
-/** Takes out the failures whose text is (`same`) or is not (`!same`) the earlier one. */
+/**
+ * The mark put on the failure element shown before the press (re-instruction 3). React keeps an attribute it
+ * does not own on the node it drew, so a failure element of a later drawing carries it only when it is that
+ * same node — kept, or rewritten in place — and never when the press took it off and drew a new one. The
+ * panel tells a 500 and a no-response with the one `failed` sentence (the server's words are not shown), so
+ * the node, not the text, tells the earlier failure from a new one.
+ */
+const EARLIER_MARK = 'data-a3-earlier-failure';
+/** Takes out the failure elements that are (`earlier`) or are not (`!earlier`) the one shown before the press. */
 const failuresBy =
-  (earlier: string | null, same: boolean): Normalizer =>
+  (earlier: boolean): Normalizer =>
   (root) =>
     root.querySelectorAll(FAILURE_SELECTOR).forEach((el) => {
-      if ((earlier !== null && el.textContent === earlier) === same) el.remove();
+      if (el.hasAttribute(EARLIER_MARK) === earlier) el.remove();
     });
 
 const normalized = (html: string, normalizers: Normalizer[]): string => {
@@ -276,15 +279,15 @@ function allowedItems(write: OpencodeWrite): Array<readonly [string, Normalizer]
  * The names a row's drawings are read with. A refused row: the PM's list and, not allowed, the known clearing
  * of the earlier failure at the gate's entry. Any other row: the items of an ordinary press (as before #4398).
  */
-function rowItems(write: OpencodeWrite, refused: boolean, earlier: string | null): Array<readonly [string, Normalizer]> {
-  if (refused) return [...allowedItems(write), [knownClearedAtGateEntry(write), failuresBy(earlier, true)]];
+function rowItems(write: OpencodeWrite, refused: boolean): Array<readonly [string, Normalizer]> {
+  if (refused) return [...allowedItems(write), [knownClearedAtGateEntry(write), failuresBy(true)]];
   return [
     [PENDING, notPending],
     [PANEL_PENDING, panelNotPending],
     [CONFIRM_DIALOG, modalPortal('open')],
     [CLOSED_MODAL, modalPortal('closed')],
-    [EARLIER_FAILURE, failuresBy(earlier, true)],
-    [NEW_FAILURE, failuresBy(earlier, false)],
+    [EARLIER_FAILURE, failuresBy(true)],
+    [NEW_FAILURE, failuresBy(false)],
     [SHARE_LINK, removeAll('[data-testid="opencode-share-result"]')],
   ];
 }
@@ -395,23 +398,20 @@ interface RowRun extends OpencodeGateObservation {
 
 /**
  * Shows a failure before the press: the controls' chip (a fork that failed), the panel's notice (its own
- * button failed) — refused by the server (`server`: the controls' 500 with its own text, the panel's 409
- * busy) or with no response.
+ * button failed) — refused by the server (`server`: the controls' 500, the panel's 409 busy) or with no
+ * response. Its element is marked ({@link EARLIER_MARK}).
  */
 async function showFailure(
   write: OpencodeWrite,
   earlier: Exclude<EarlierFailure, 'none'>,
-  fetchState: { answer: ServerAnswer; error500: string },
+  fetchState: { answer: ServerAnswer },
 ): Promise<void> {
   if (earlier === 'no-response') fetchState.answer = 'no-response';
-  else if (isDiff(write)) fetchState.answer = 'busy';
-  else {
-    fetchState.answer = '500';
-    fetchState.error500 = EARLIER_500;
-  }
+  else fetchState.answer = isDiff(write) ? 'busy' : '500';
   await press(isDiff(write) ? write : 'session-fork');
-  fetchState.error500 = ROW_500;
-  expect(q(FAILURE_SELECTOR)).not.toBeNull();
+  const shown = document.querySelectorAll(FAILURE_SELECTOR);
+  expect(shown).toHaveLength(1);
+  shown.forEach((el) => el.setAttribute(EARLIER_MARK, ''));
 }
 
 async function pressRow(
@@ -442,7 +442,7 @@ async function pressRow(
   const settled = drawing();
   const pressDrawings = drawn.history.slice(rendersBefore);
   const refused = REFUSED_ANSWERS.includes(gate);
-  const items = rowItems(write, refused, failureText(before));
+  const items = rowItems(write, refused);
 
   let completed: boolean | null = null;
   if (write === 'share') completed = q('[data-testid="opencode-share-url"]') !== null;
@@ -513,7 +513,17 @@ defineTableTest<OpencodeGateObservation>({
   axes: {
     write: { values: OPENCODE_WRITES, neutral: 'share' },
     gate: { values: GATE_ANSWERS, neutral: 'allow' },
-    earlier: { values: ['server', 'no-response'], neutral: 'server' },
+    earlier: {
+      values: ['server', 'no-response'],
+      neutral: 'server',
+      alike: [
+        {
+          value: 'no-response',
+          reason:
+            '前の失敗は要素で観る（再指示 3）ので答えは server と同じ。応答なしの 2 回目（同じ文）でも新しい要素で付き直すことをこの行で確かめる',
+        },
+      ],
+    },
   },
   exclude: [
     {
@@ -576,7 +586,7 @@ describe('[#4398 a3] around the table', () => {
     await screen.findByTestId('opencode-session-share');
     fireEvent.click(screen.getByTestId('opencode-session-fork'));
     for (let i = 0; i < 4; i++) await settle();
-    expect(screen.getByTestId('opencode-session-error').textContent).toBe('boom');
+    expect(screen.getByTestId('opencode-session-error').textContent).toBe('boom (write 1)');
     fetchState.sent.length = 0;
     lapse(registration);
     const before = drawing();

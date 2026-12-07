@@ -31,8 +31,10 @@
  *   decision, pinned as today's behaviour; re-instruction 2 7).
  * - allowed (`allow`) and the ordinary failures (`500`, `no-response`): the drawing runs as it did before
  *   #4398 (develop) — the earlier failure cleared at the press (after the confirm for share・revert・
- *   unrevert), the pending, then the success (the link shown / gone) or the new failure. A no-response after
- *   a no-response takes the chip / notice off and puts the same one back (a screen reader hears it again).
+ *   unrevert), the pending, then the success (the link shown / gone) or the new failure. The new failure is a
+ *   new element, told from the earlier one even with the same words (a no-response after a no-response, the
+ *   panel's one `failed` sentence): the press took the earlier off and drew its own (a screen reader hears it
+ *   again).
  *   One request, the same URL・`RequestInit` keys・method・every header・body as before.
  * - outside a page (no owner): as before — there is no gate to refuse, so the refusals are not rows.
  */
@@ -128,17 +130,17 @@ export const knownClearedAtGateEntry = (write: OpencodeWrite): string =>
 /** The differences of an ordinary press (allowed, 500, no response), as before #4398. */
 /** The diff panel's pending: the spinner beside its buttons and the buttons disabled, and back. */
 export const PANEL_PENDING = 'the panel pending (spinner, the buttons disabled)';
-/** The failure (chip / notice) shown before the press: gone, or (with a new one) replaced. */
+/** The failure (chip / notice) element shown before the press: gone, or kept / rewritten in place. */
 export const EARLIER_FAILURE = 'the earlier failure';
-/** A failure other than the earlier one (its text differs): the new failure of this press. */
+/** A failure element other than the earlier one (drawn anew): the new failure of this press. */
 export const NEW_FAILURE = 'a new failure';
 /** The published link (shown by a share, taken away by an unshare). */
 export const SHARE_LINK = 'the published link';
 
 /**
  * What is shown before the press: nothing, or the failure of an earlier press — refused by the server
- * (`server`: the controls' 500 with its own text, the panel's 409 busy notice) or with no response
- * (`no-response`: the same text a second no-response tells).
+ * (`server`: the controls' 500, the panel's 409 busy notice) or with no response (`no-response`: the
+ * sentence a second no-response tells again).
  */
 export type EarlierFailure = 'none' | 'server' | 'no-response';
 
@@ -177,9 +179,8 @@ function drawingsOf(write: OpencodeWrite, gate: GateAnswer, earlier: EarlierFail
   // allow / 500 / no-response: as before #4398.
   let failure: string[];
   if (gate === 'allow') failure = cleared;
-  // The same failure put back: a no-response after a no-response; on the panel a 500 too (its notice for
-  // both is the one `failed` sentence).
-  else if (earlier === 'no-response' && (gate === 'no-response' || isDiff(write))) failure = [];
+  // A new failure, told from the earlier one by its element (re-instruction 3) even where the words are the
+  // same (a no-response after a no-response, the panel's one `failed` sentence for 500 and no response).
   else failure = [...cleared, NEW_FAILURE];
   const link = gate === 'allow' && (write === 'share' || write === 'unshare') ? [SHARE_LINK] : [];
   return run([[], ...asked, [...residue, pending, ...cleared], [...residue, ...failure, ...link]]);
