@@ -22,6 +22,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
+import { bashErrno, errnoArmsMissing, LOCK_ERRNOS, sameUnknown } from './lock-bash-fault-rows-4559';
 import { installBench, REPO, place, runBash, startBash, liveGroup, mkGen, mkBeacon, namedChain, jsonRec, HOST, type Place } from './lock-bash-generation-bench-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
@@ -110,20 +111,13 @@ const SCENES: Record<string, Scene> = {
 };
 
 /**
- * Working-only (redirect 9, item 2): this tree's JS is before PR-3a2 B — on a ticket's listing that failed once it lists
- * the queue again and names nothing. These rows' answer is the design's (4288 §2.8 :280・:292: named even when the
- * failure was once); the JS is checked to answer its pre-B form, and when the JS names it too (the rebase after PR-3a2
- * is merged) the row goes red so the exception is taken out. Not to be left in the tree that is merged.
+ * Working-only (redirect 9, item 2), emptied by the rebase onto PR-3a2 (#4796, 064cde77e; redirect 18): before it, the
+ * JS listed the queue again on a ticket's failed listing and named nothing, and these rows checked that pre-B answer so
+ * they went red once the JS named it. The JS now names the listing as the design (4288 §2.8 :280・:292) and bash does,
+ * so every row compares bash with the JS. A row put back here is a divergence to report.
  */
 const JS_BEFORE_PR3A2_B = 'JS takeTicket lists the queue again and names nothing (before PR-3a2 B, 340a49f1e); the rebase takes this out';
-const WORKING_ONLY_DIVERGENCE = new Set<string>([
-  'fresh list-queue#1=EIO',
-  'fresh list-queue#1=EINVAL',
-  'held by a live other list-queue#1=EIO',
-  'a live waiter ahead list-queue#1=EIO',
-  "another host's waiter ahead list-queue#1=EIO",
-  'D5 list-queue#1=EIO',
-]);
+const WORKING_ONLY_DIVERGENCE = new Set<string>([]);
 
 /** The design's answer for bash, and the JS's: equal, or (a working-only row) the JS's pre-B answer. */
 function expectAsDesigned(row: string, bash: Answer, js: Answer, designed: Answer, jsBeforeB: Answer, err: string): void {
@@ -134,18 +128,6 @@ function expectAsDesigned(row: string, bash: Answer, js: Answer, designed: Answe
     expect(bash, row).toEqual(js);
   }
 }
-
-/**
- * The errno bash names for an injected one: the seam turns the name into its text (lock_errno_text) and reads it back
- * (lock_errno_of), so a name without a text arm there is named EUNKNOWN — the bash vocabulary of #4288 (divergence
- * table §2 of the ruling: a tool's mapping, not a defect; the point is named either way). Read from the source.
- */
-const BASH_TEXT_ERRNOS: Set<string> = (() => {
-  const src = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8');
-  const body = /\nlock_errno_text\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
-  return new Set([...body.matchAll(/^\s+(E[A-Z]+)\)/gm)].map((m) => m[1]));
-})();
-const bashErrno = (code: string): string => (BASH_TEXT_ERRNOS.has(code) ? code : 'EUNKNOWN');
 
 async function both(tag: string, scene: string, plan: { point: string; k: number; code: string }): Promise<{ bash: Answer; js: Answer; err: string }> {
   const holder = scene === 'fresh' ? 0 : liveGroup();
@@ -198,10 +180,23 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
     expectAsDesigned('D5 list-queue#1=EIO', bash, js, { acquired: false, unknown: 'list-queue EIO' }, { acquired: false, unknown: null }, b.err);
   });
 
-  it('the bash errno vocabulary is read from lock_errno_text (EIO has a text, EINVAL has none)', () => {
-    expect(BASH_TEXT_ERRNOS.has('EIO')).toBe(true);
-    expect(BASH_TEXT_ERRNOS.has('ENOENT')).toBe(true);
-    expect(BASH_TEXT_ERRNOS.has('EINVAL')).toBe(false);
+  it("every LOCK_ERRNOS name has lock_errno_text's text and is read back by lock_errno_of (EINVAL, EROFS too: redirect 20)", () => {
+    const src = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8');
+    expect(LOCK_ERRNOS.has('EINVAL')).toBe(true);
+    expect(LOCK_ERRNOS.has('EROFS')).toBe(true);
+    expect(errnoArmsMissing(src)).toEqual([]);
+    expect(bashErrno('EINVAL')).toBe('EINVAL');
+    expect(bashErrno('ESTALE')).toBe('EUNKNOWN');
+  });
+
+  it('negative control: a copy whose lock_errno_text has no EINVAL is red, and EUNKNOWN for EINVAL is not the JS answer', () => {
+    const src = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8');
+    const copy = src.replace(/^\s+EINVAL\) echo "[^"]*";;\n/m, '');
+    expect(copy).not.toBe(src);
+    expect(errnoArmsMissing(copy)).toEqual(['EINVAL: no text']);
+    expect(errnoArmsMissing(src.replace(/^(\s+)\*\[Ii\]nvalid\\ argument\*\) echo EINVAL;;\n/m, ''))).toEqual(['EINVAL: read back as EUNKNOWN']);
+    expect(sameUnknown('list-queue EUNKNOWN', 'list-queue EINVAL')).toBe(false);
+    expect(sameUnknown('list-queue EUNKNOWN', 'list-queue ESTALE')).toBe(true);
   });
 
   it('the exceptions name rows that are run (no stale exception)', () => {

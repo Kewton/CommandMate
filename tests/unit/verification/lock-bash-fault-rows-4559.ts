@@ -36,13 +36,44 @@ export interface Answer {
   text?: string;
 }
 
-/** bash names an injected errno through lock_errno_text: a name without a text arm there is EUNKNOWN (#4288's vocabulary). */
-export const BASH_TEXT_ERRNOS: Set<string> = (() => {
-  const src = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8');
-  const body = /\nlock_errno_text\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
-  return new Set([...body.matchAll(/^\s+(E[A-Z]+)\)/gm)].map((m) => m[1]));
-})();
-export const bashErrno = (code: string): string => (BASH_TEXT_ERRNOS.has(code) ? code : 'EUNKNOWN');
+/** verify-run.sh's LOCK_ERRNOS (#4288 PR1a, c3387cbe7): the names bash's vocabulary carries — each named as itself. */
+export const lockErrnosOf = (src: string): Set<string> => new Set((/^LOCK_ERRNOS="([^"]*)"/m.exec(src)?.[1] ?? '').split(/\s+/).filter(Boolean));
+export const LOCK_ERRNOS: Set<string> = lockErrnosOf(fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8'));
+/**
+ * The LOCK_ERRNOS names (but EUNKNOWN) that lock_errno_text has no text for or lock_errno_of does not read back
+ * (redirect 20: EINVAL and EROFS were named EUNKNOWN through the seam). Empty in a sound tree.
+ */
+export function errnoArmsMissing(src: string): string[] {
+  const text = /\nlock_errno_text\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+  const of = /\nlock_errno_of\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+  const texts = new Map([...text.matchAll(/^\s+(E[A-Z]+)\) echo "([^"]*)";;/gm)].map((m) => [m[1], m[2]]));
+  const ofArms = [...of.matchAll(/^\s+(\S+)\) echo (E[A-Z]+);;/gm)].map((m) => ({ glob: m[1], code: m[2] }));
+  const out: string[] = [];
+  for (const e of lockErrnosOf(src)) {
+    if (e === 'EUNKNOWN') continue;
+    const t = texts.get(e);
+    if (t === undefined) {
+      out.push(`${e}: no text`);
+      continue;
+    }
+    // the first arm of lock_errno_of whose glob the text matches must answer e (the seam reads it back)
+    const hit = ofArms.find((a) =>
+      new RegExp(
+        `^${a.glob
+          .replace(/\\ /g, ' ')
+          .replace(/\[([^\]]+)\]/g, '[$1]')
+          .replace(/\*/g, '.*')}$`,
+      ).test(t),
+    );
+    if (hit?.code !== e) out.push(`${e}: read back as ${hit?.code ?? 'EUNKNOWN'}`);
+  }
+  return out.sort();
+}
+/**
+ * The name bash gives an injected errno: itself for a LOCK_ERRNOS name (strict — redirect 20), EUNKNOWN only for a name
+ * outside bash's vocabulary (ESTALE and the like: #4288's ruling §2, a tool's mapping).
+ */
+export const bashErrno = (code: string): string => (LOCK_ERRNOS.has(code) ? code : 'EUNKNOWN');
 
 /** The disk as the rows compare it: each generation's owner token and end, the <lock>'s owner, the moved-aside records. */
 interface DiskState {
@@ -127,15 +158,15 @@ function tmpLeft(pre: DiskState, now: DiskState): string[] {
 }
 
 /**
- * The unknown named by bash and by the JS are the same: one point, and one errno — or bash's EUNKNOWN for a name its
- * vocabulary has no text for (the seam reads an injected name back through lock_errno_text; #4288's 14 names).
+ * The unknown named by bash and by the JS are the same: one point, and one errno — or bash's EUNKNOWN for a name outside
+ * its vocabulary (LOCK_ERRNOS, #4288's 14 names; redirect 20: a LOCK_ERRNOS name is compared strictly).
  */
 export function sameUnknown(bash: string | null, js: string | null): boolean {
   if (bash === js) return true;
   if (!bash || !js) return false;
   const [bp, be] = bash.split(' ');
   const [jp, je] = js.split(' ');
-  return bp === jp && be === 'EUNKNOWN' && !BASH_TEXT_ERRNOS.has(je);
+  return bp === jp && be === 'EUNKNOWN' && !LOCK_ERRNOS.has(je);
 }
 // ------------------------------------------------------------------------------------------- sources, pinned by their text
 
@@ -1182,7 +1213,7 @@ const sameRun = (x: Answer, y: Answer): boolean => x.result === y.result && JSON
 /** bash named <point> and <code> somewhere it answers: R, LOCK_UNKNOWN or a line of stderr (the forms differ by function). */
 export function bashNamed(b: Run, point: string, code: string): boolean {
   const p = point.replace(/[-]/g, '\\-');
-  const c = code === 'EIO' || BASH_TEXT_ERRNOS.has(code) ? code : `(?:${code}|EUNKNOWN)`;
+  const c = LOCK_ERRNOS.has(code) ? code : `(?:${code}|EUNKNOWN)`;
   const re = new RegExp(`(^|[^a-z-])${p}([^a-z-][^\\n]*)?\\b${c}\\b`, 'm');
   return [b.result, b.unknown ?? '', b.err].some((t) => re.test(t));
 }
