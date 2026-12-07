@@ -26,6 +26,7 @@ import {
   fetchForHandoffPage,
   handoffPageOperationOptions,
   isHandoffPageOperationRefused,
+  type HandoffPageOperation,
 } from '@/lib/handoff/page-owner';
 
 export interface UseChangesOptions {
@@ -172,10 +173,7 @@ export function useChanges(worktreeId: string, options: UseChangesOptions): UseC
    * 5s poll). The /git/log refresh button (handleRefresh) is deliberately NOT
    * wired here so the existing GitPane test stays intact.
    */
-  const doCommit = useCallback(async (): Promise<boolean> => {
-    // Issue #4398 (a1): refused at the press, nothing happens (the message and the error are kept).
-    const pressed = beginHandoffPageOperation(handoffOwner);
-    if (!pressed.mayStart()) return false;
+  const doCommit = useCallback(async (pressed: HandoffPageOperation): Promise<boolean> => {
     setChangesCommitError(null);
     try {
       const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/commit`, {
@@ -202,13 +200,17 @@ export function useChanges(worktreeId: string, options: UseChangesOptions): UseC
   }, [worktreeId, commitMessage, amend, fetchStaged, onCommitted, handoffOwner]);
 
   const commit = useCallback(async () => {
+    // Issue #4398 (a1): refused at the press, nothing happens (`committing`, the message and the error
+    // are not touched). The press's token goes on to the gate.
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setCommitting(true);
     try {
-      await doCommit();
+      await doCommit(pressed);
     } finally {
       setCommitting(false);
     }
-  }, [doCommit]);
+  }, [doCommit, handoffOwner]);
 
   /**
    * Issue #816 (A): commit, then push in one action. The push runs ONLY if the
@@ -217,16 +219,19 @@ export function useChanges(worktreeId: string, options: UseChangesOptions): UseC
    * commit is already saved (no rollback — the button title states this).
    */
   const commitAndPush = useCallback(async (push: () => Promise<void>) => {
+    // Issue #4398 (a1): refused at the press, nothing happens (no commit, no push, no flag moves).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setCommitting(true);
     try {
-      const ok = await doCommit();
+      const ok = await doCommit(pressed);
       if (ok) {
         await push();
       }
     } finally {
       setCommitting(false);
     }
-  }, [doCommit]);
+  }, [doCommit, handoffOwner]);
 
   /**
    * Show the diff for a working-tree file (Issue #780). Uses the dedicated

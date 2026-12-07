@@ -92,9 +92,16 @@ function splitArgs(args: string): string[] {
   return parts.map((part) => part.trim());
 }
 
-/** Issue #4398 (R1): the object literal a `const <name>` of the same file is bound to, or `null`. */
+/**
+ * Issue #4398 (R1): the object literal the one `const <name>` of the same file is bound to, or `null`
+ * (none, bound to something else, or more than one `const` of that name — a shadow may be the one the
+ * call reads: R2).
+ */
 function constObjectOf(code: string, name: string): string | null {
-  const bound = new RegExp(`\\bconst\\s+${name.replace(/\$/g, '\\$')}\\s*(?::[^=;]+)?=\\s*\\{`).exec(code);
+  const id = name.replace(/\$/g, '\\$');
+  const declarations = code.match(new RegExp(`\\bconst\\s+${id}(?![\\w$])\\s*[:=]`, 'g')) ?? [];
+  if (declarations.length !== 1) return null;
+  const bound = new RegExp(`\\bconst\\s+${id}\\s*(?::[^=;]+)?=\\s*\\{`).exec(code);
   if (!bound) return null;
   const open = bound.index + bound[0].length - 1;
   let depth = 0;
@@ -107,6 +114,26 @@ function constObjectOf(code: string, name: string): string | null {
   }
   return null;
 }
+/**
+ * Issue #4398 再指示 1: the object literal spreads something at its own level (`{ ...init, signal }`) and
+ * names no method of its own — the spread may carry the method, so it is not readable (R2).
+ */
+function spreadsWithoutMethod(object: string): boolean {
+  let depth = 0;
+  let spread = false;
+  let method = false;
+  for (let i = 0; i < object.length; i++) {
+    const c = object[i];
+    if (c === "'" || c === '"' || c === '`') {
+      for (i++; i < object.length && object[i] !== c; i++) if (object[i] === '\\') i++;
+    } else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 1 && object.startsWith('...', i)) spread = true;
+    else if (depth === 1 && /^method\s*:/.test(object.slice(i)) && !/[\w$]/.test(object[i - 1] ?? '')) method = true;
+  }
+  return spread && !method;
+}
+
 const CLIENT_WRITES =
   /\b(?:worktreeApi\.(?:sendMessage|uploadImageFile|updateDescription|updateLink|toggleFavorite|updateStatus|updateCliTool|markAsViewed|killSession)|memoApi\.(?:create|update|delete|reorder)|roleApi\.(?:setInstanceRole|create|update|delete|saveRoster|addInstance|removeInstance|createInstance))\s*\(/g;
 
@@ -130,17 +157,22 @@ export function pageWriteFindings(source: string): WriteFinding[] {
     }
     // Issue #4398: options passed by name (an object literal without a write method is a read, as before).
     const options = splitArgs(args)[1];
-    if (!options || options.startsWith('{')) continue;
+    if (!options) continue;
+    if (options.startsWith('{')) {
+      // 再指示 1: a literal that spreads something and names no method is not readable (R2).
+      if (spreadsWithoutMethod(options)) found.push({ line: lineOf(m.index), what: `${m[1]} ? ({ ... })` });
+      continue;
+    }
     const bound = /^[A-Za-z_$][\w$]*$/.test(options) ? constObjectOf(code, options) : null;
-    if (bound !== null) {
-      // R1: the same file's `const`, read for its method (none: a read).
+    if (bound !== null && !spreadsWithoutMethod(bound)) {
+      // R1: the same file's one `const`, read for its method (none: a read).
       const method = WRITE_METHOD.exec(bound);
       if (!method) continue;
       if (m[1] === 'fetchApiResponse' && /\bbeforeFetch\s*:/.test(bound)) continue;
       found.push({ line: lineOf(m.index), what: `${m[1]} ${method[1].toUpperCase()} (${options})` });
       continue;
     }
-    // R2: not readable here (a parameter, an import, an expression) — counted as a write.
+    // R2: not readable here (a parameter, an import, an expression, a shadowed name, a spread) — a write.
     found.push({ line: lineOf(m.index), what: `${m[1]} ? (${options})` });
   }
   for (let m = CLIENT_WRITES.exec(code); m; m = CLIENT_WRITES.exec(code)) {
@@ -199,7 +231,28 @@ describe('[#4345 1c 再指示 2] (T10) a page-owned write goes through the gate'
       { line: 2, what: 'fetch DELETE (init)' },
     ]);
     expect(pageWriteFindings('await fetchApiResponse(url, makeOptions());')).toHaveLength(1);
-    expect(pageWriteFindings('await fetch(url, {\n  ...init,\n}, init);')).toEqual([]);
+  });
+
+  it('(#4398 再指示 1 positive control) a spread without a method of its own and a shadowed const are R2 writes', () => {
+    // A literal spreading the caller's options (the method may come with them).
+    expect(pageWriteFindings('await fetch(url, {\n  ...init,\n}, init);')).toEqual([{ line: 1, what: 'fetch ? ({ ... })' }]);
+    expect(pageWriteFindings('await fetch(url, { ...init, signal: controller.signal });')).toHaveLength(1);
+    // R1 reaching a const that spreads.
+    expect(pageWriteFindings('const base = { ...shared, retries: 0 };\nawait fetchApiResponse(url, base);')).toEqual([
+      { line: 2, what: 'fetchApiResponse ? (base)' },
+    ]);
+    // Two `const init` in the file: the one the call reads may be the shadow (here a write).
+    expect(
+      pageWriteFindings(
+        "const init = { retries: 0 };\nfunction send(method: string) {\n  const init = { method };\n  return fetch(url, init);\n}",
+      ),
+    ).toEqual([{ line: 4, what: 'fetch ? (init)' }]);
+  });
+
+  it('(#4398 再指示 1 negative control) a spread below the top level, a spread with its own method, one const', () => {
+    expect(pageWriteFindings('await fetch(url, { headers: { ...headers }, signal });')).toEqual([]);
+    expect(pageWriteFindings("await fetch(url, { ...init, method: 'GET' });")).toEqual([]);
+    expect(pageWriteFindings("const init = { retries: 0 };\nconst initial = { method: 'POST' };\nawait fetchApiResponse(url, init);")).toEqual([]);
   });
 
   it('(#4398 negative control) a const without a method, a literal read, a gated const and the gateway with init are not writes', () => {
