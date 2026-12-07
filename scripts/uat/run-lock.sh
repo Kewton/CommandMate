@@ -56,6 +56,8 @@ RUN_LOCK_HOW=""
 RUN_LOCK_RESULT=""
 RUN_LOCK_STAGE=""
 RUN_LOCK_G=""
+# #4559 PR-3b: the child's group of a hand-off that failed after the link and never got `go` (run_lock_release empties it).
+RUN_LOCK_UNSIGNALLED_G=""
 RUN_LOCK_HOLDER_RUN_DIR=""
 # A handover was tried in this shell (a second one is refused).
 RUN_LOCK_HANDED=""
@@ -425,6 +427,7 @@ run_lock_set_pid() {
     RUN_LOCK_ERROR=""
     RUN_LOCK_STAGE=""
     RUN_LOCK_G=""
+    RUN_LOCK_UNSIGNALLED_G=""
     run_lock_require_loaded || { RUN_LOCK_STAGE=arg; return 1; }
     if [ "${BASH_SUBSHELL:-0}" != 0 ]; then
         RUN_LOCK_ERROR="run-lock: run_lock_set_pid must be called from the main shell"
@@ -486,7 +489,9 @@ run_lock_set_pid() {
             *)
                 # #4559 PR-3b: the generation holds the child's record (owner.h<k>) though the <lock> was not rewritten
                 # (tmp, mv): its group is the holding's — the caller stops the group, not the pid, before the release.
-                [ -n "${LHO_LINKED:-}" ] || RUN_LOCK_G=""
+                # The group never got `go` (the gate never ran): run_lock_release empties it before its D12 — a caller
+                # that stopped the child by its pid (UAT up: before the publish) leaves the child's poll (sleep) in it.
+                if [ -n "${LHO_LINKED:-}" ]; then RUN_LOCK_UNSIGNALLED_G=$pgid; else RUN_LOCK_G=""; fi
                 ;;
         esac
         RUN_LOCK_ERROR="run-lock: handoff-failed stage=${RUN_LOCK_STAGE%%-*}"
@@ -556,6 +561,12 @@ run_lock_release() {
     run_lock_begin "$dir"
     pend=$LOCK_PENDING_TOKEN
     held=$LOCK_HELD_TOKEN
+    # #4559 PR-3b: a group on the generation's record that was never signalled (a hand-off that failed after the link)
+    # is this run's alone: empty it (TERM, KILL_GRACE_SEC, KILL) so the D12 below reads it as it is. Not emptied →
+    # the D12 defers as before (the lock is kept and named).
+    if [ -n "${RUN_LOCK_UNSIGNALLED_G:-}" ]; then
+        lock_drain_group "$RUN_LOCK_UNSIGNALLED_G" 0 && RUN_LOCK_UNSIGNALLED_G=""
+    fi
     lock_release_held "$dir" "$1"
     rc=$?
     RUN_LOCK_RESULT=$LRH_RESULT
