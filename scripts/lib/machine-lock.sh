@@ -216,17 +216,29 @@ machine_lock_use_kv_codec() {
     LPO_G=""
     LPO_TOMB=""
     lpo_has_pgid=0
+    # Each key's FIRST line is its value, an empty one included (a later line never overrides it): the TS
+    # reader's rule (run-lock.ts KV_CODEC.parse; design run-lock-machine-lock-4288.md F10). lpo_seen lists the
+    # keys read so far.
+    lpo_seen="|"
     while IFS= read -r lpo_line; do
       case "$lpo_line" in
-        pid=*) [ -n "$LPO_PID" ] || LPO_PID=${lpo_line#pid=};;
-        host=*) [ -n "$LPO_HOST" ] || LPO_HOST=${lpo_line#host=};;
-        token=*) [ -n "$LPO_TOKEN" ] || LPO_TOKEN=${lpo_line#token=};;
-        lstart=*) [ -n "$LPO_LSTART" ] || LPO_LSTART=${lpo_line#lstart=};;
-        started_at=*) [ -n "$LPO_STARTED_AT" ] || LPO_STARTED_AT=${lpo_line#started_at=};;
-        v=*) [ -n "$LPO_V" ] || LPO_V=${lpo_line#v=};;
-        g=*) [ -n "$LPO_G" ] || LPO_G=${lpo_line#g=};;
-        tomb=*) [ -n "$LPO_TOMB" ] || LPO_TOMB=${lpo_line#tomb=};;
-        pgid=*) [ "$lpo_has_pgid" = 1 ] || { LPO_PGID=${lpo_line#pgid=}; lpo_has_pgid=1; };;
+        pid=*|host=*|token=*|lstart=*|started_at=*|v=*|g=*|tomb=*) ;;
+        pgid=*) [ "$lpo_has_pgid" = 1 ] || { LPO_PGID=${lpo_line#pgid=}; lpo_has_pgid=1; }; continue;;
+        *) continue;;
+      esac
+      lpo_key=${lpo_line%%=*}
+      case "$lpo_seen" in *"|$lpo_key|"*) continue;; esac
+      lpo_seen="$lpo_seen$lpo_key|"
+      lpo_val=${lpo_line#*=}
+      case "$lpo_key" in
+        pid) LPO_PID=$lpo_val;;
+        host) LPO_HOST=$lpo_val;;
+        token) LPO_TOKEN=$lpo_val;;
+        lstart) LPO_LSTART=$lpo_val;;
+        started_at) LPO_STARTED_AT=$lpo_val;;
+        v) LPO_V=$lpo_val;;
+        g) LPO_G=$lpo_val;;
+        tomb) LPO_TOMB=$lpo_val;;
       esac
     done <<MLKV_EOF
 $1

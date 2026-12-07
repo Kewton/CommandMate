@@ -92,7 +92,7 @@ describe('kv: the same key twice — bash reads what the TS KV_CODEC.parse reads
   it('the cases are every key bash reads × the two orders', () => {
     const src = fs.readFileSync(ML, 'utf8');
     const reader = /\n {2}lock_parse_owner_text\(\) \{[\s\S]*?\n {2}\}\n/.exec(src)?.[0] ?? '';
-    const keys = [...reader.matchAll(/^\s+([a-z_]+)=\*\)/gm)].map((m) => m[1]).sort();
+    const keys = [...new Set([...reader.matchAll(/(?:^|[\s|])([a-z_]+)=\*(?=[|)])/gm)].map((m) => m[1]))].sort();
     expect(keys).toEqual(Object.keys(READ).sort());
     expect(CASES).toHaveLength(keys.length * 2);
   });
