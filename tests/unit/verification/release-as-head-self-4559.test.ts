@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import { deadPid } from '@tests/helpers/dead-pid';
@@ -214,4 +215,88 @@ describe('#4559 PR-3a2: releaseAsHead reads the caller\'s own record by D12\'s r
       else expect(fs.existsSync(path.join(s.genDir, lockSync.genName(1)))).toBe(false);
     }
   });
+});
+
+/**
+ * #4559 PR-3a2 依頼 3 (the leader's diff mutants, M4): a caller that leads its own process group (merge-pr's record:
+ * `pgid: process.pid`). This test's own process leads no group (kill -0 -<process.pid> is ESRCH), so its `own` rows
+ * cannot tell "its own pgid is gone by D12's rule" from "its own pgid judged as a group and found empty". Here the
+ * caller is a child node that leads its own group (spawn detached): it writes its own record (pid = pgid = itself,
+ * its host) to the <lock> (and, for `gen`, generation 1) and calls releaseAsHead → released, `end` written, the
+ * <lock> gone — its own live group is itself (D12's rule). The self-test runs the same child on a copy of the core
+ * with M4 applied (the `record.pgid === process.pid` term dropped): the group is judged, it is alive (the caller), so
+ * deferred — the row is red there.
+ */
+const CORE = path.resolve(__dirname, '../../../scripts/orchestrate/machine-lock-sync.mjs');
+const M4: [string, string] = [
+  "if (!validPgid(record.pgid) || record.pgid === process.pid) return { state: 'gone' };\n  const group = ctx.obs",
+  "if (!validPgid(record.pgid)) return { state: 'gone' };\n  const group = ctx.obs",
+];
+
+const CHILD = `
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const [core, root, gen] = process.argv.slice(2);
+const m = await import(core);
+let groupLed = false;
+try { process.kill(-process.pid, 0); groupLed = true; } catch {}
+const record = { pid: process.pid, pgid: process.pid, host: os.hostname(), token: 'T', acquiredAt: 0, v: 1, ...(gen === 'gen' ? { g: 1 } : {}) };
+const lockPath = path.join(root, 'x.lock');
+fs.mkdirSync(lockPath);
+fs.writeFileSync(path.join(lockPath, 'owner'), JSON.stringify(record));
+if (gen === 'gen') {
+  const dir = path.join(root, 'x.gen', m.genName(1));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'owner'), JSON.stringify(record));
+}
+const r = m.releaseAsHead(lockPath, ['T'], { timeoutMs: 0 });
+process.stdout.write(JSON.stringify({ groupLed, result: r.result, unknown: r.unknown ?? null }));
+`;
+
+/** Run the child caller (leading its own group) on `corePath` under a fresh root; its answer and the root. */
+async function groupLeaderCaller(corePath: string, gen: Gen): Promise<{ out: { groupLed: boolean; result: string; unknown: unknown }; root: string }> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lrah-self-4559-leader-'));
+  roots.push(root);
+  const script = path.join(root, 'caller.mjs');
+  fs.writeFileSync(script, CHILD);
+  const child = spawn(process.execPath, [script, pathToFileURL(corePath).href, root, gen], {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, [ENV_KEY]: root },
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout?.on('data', (d) => (stdout += String(d)));
+  child.stderr?.on('data', (d) => (stderr += String(d)));
+  const code = await new Promise<number | null>((resolve) => child.on('close', (c) => resolve(c)));
+  expect(code, stderr).toBe(0);
+  return { out: JSON.parse(stdout), root };
+}
+
+async function mutatedCore(from: string, to: string): Promise<string> {
+  const source = fs.readFileSync(CORE, 'utf8');
+  expect(source.split(from).length - 1, `the mutant's line is in the core once: ${from}`).toBe(1);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lrah-self-4559-copy-'));
+  roots.push(dir);
+  const file = path.join(dir, 'machine-lock-sync.mjs');
+  fs.writeFileSync(file, source.replace(from, to));
+  return file;
+}
+
+describe('#4559 PR-3a2 (M4): a caller that leads its own group — its own pgid is its own record (D12\'s rule)', () => {
+  it.each(['legacy', 'gen'] as Gen[])('own pid = own pgid, the group led by the caller, %s: released, the end written, the <lock> gone', async (gen) => {
+    const { out, root } = await groupLeaderCaller(CORE, gen);
+    expect(out.groupLed, 'the caller leads its own group (kill -0 -<pid> answers)').toBe(true);
+    expect({ result: out.result, unknown: out.unknown }).toEqual({ result: 'released', unknown: null });
+    expect(fs.existsSync(path.join(root, 'x.lock'))).toBe(false);
+    if (gen === 'gen') expect(fs.readFileSync(path.join(root, 'x.gen', lockSync.genName(1), 'end'), 'utf8')).toMatch(/^(released|dead)\b/);
+  }, 20000);
+
+  it.each(['legacy', 'gen'] as Gen[])('self-test: %s on a copy with M4 (the own-pgid term dropped) is deferred — the row above is red there', async (gen) => {
+    const { out, root } = await groupLeaderCaller(await mutatedCore(...M4), gen);
+    expect(out.groupLed).toBe(true);
+    expect(out.result).toBe('deferred');
+    expect(fs.existsSync(path.join(root, 'x.lock', 'owner'))).toBe(true);
+  }, 20000);
 });
