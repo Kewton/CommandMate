@@ -29,6 +29,8 @@ export interface Answer {
   unknown: string | null;
   /** the disk's change, as names */
   disk: string[];
+  /** the JS threw (#4288's form at the <lock>'s stage, read as not acquired by `jsThrown`) */
+  thrown?: boolean;
 }
 
 /** bash names an injected errno through lock_errno_text: a name without a text arm there is EUNKNOWN (#4288's vocabulary). */
@@ -99,7 +101,33 @@ export function sameUnknown(bash: string | null, js: string | null): boolean {
   const [jp, je] = js.split(' ');
   return bp === jp && be === 'EUNKNOWN' && !BASH_TEXT_ERRNOS.has(je);
 }
-export const sameAnswer = (b: Answer, j: Answer): boolean => b.result === j.result && sameUnknown(b.unknown, j.unknown) && JSON.stringify(b.disk) === JSON.stringify(j.disk);
+/**
+ * §2's mapping, permanent rows (redirect 12 (1), the PM's disposition of redirect 10's divergence 1): where the JS throws
+ * at the <lock>'s stage of an acquisition (#4288's known form, `jsThrown`), the generation it gave up ends `withdrawn`
+ * in the JS and `released` in bash — both by design, and no reader tells the two words apart (both read `end`'s
+ * presence only). Only this pair, only in this direction, only for these entries: never a general rewording.
+ */
+export const END_WORD_MAP: ReadonlyArray<{ entries: readonly string[]; bash: string; js: string; sources: { bash: string; js: string } }> = [
+  {
+    entries: ['lock_acquire', 'lock_acquire_path'],
+    bash: 'released',
+    js: 'withdrawn',
+    sources: {
+      bash: 'verify-run.sh:3221 `lock_gen_give_up released` (design machine-lock-generation-4559 §6.1: the beacon wait past its deadline ends the generation `released`)',
+      js: 'machine-lock-sync.mjs:1979 `giveUpGen(\'withdrawn\')` (design :77: an exception or an abort — the procedure\'s `finally` writes `withdrawn`)',
+    },
+  },
+];
+
+/** The JS disk's change read through END_WORD_MAP: only when the row's entry is listed and the JS threw. */
+export function mappedJsDisk(entry: string | undefined, j: Answer): string[] {
+  const m = entry === undefined || !j.thrown ? undefined : END_WORD_MAP.find((x) => x.entries.includes(entry));
+  if (!m) return j.disk;
+  return j.disk.map((d) => (d.endsWith(` ${m.js}`) && / new -> caller /.test(d) ? `${d.slice(0, -m.js.length)}${m.bash}` : d));
+}
+
+export const sameAnswer = (b: Answer, j: Answer, entry?: string): boolean =>
+  b.result === j.result && sameUnknown(b.unknown, j.unknown) && JSON.stringify(b.disk) === JSON.stringify(mappedJsDisk(entry, j));
 
 // ------------------------------------------------------------------------------------------- the scenes
 
@@ -110,7 +138,7 @@ export interface Scene {
   /** the bash, after the lock section is loaded; prints R=<result> (U=<LOCK_UNKNOWN> is added) */
   bash: string;
   /** the JS counterpart (ENTRY_MAP), on its own copy */
-  js?: (root: string, fault: (point: string) => string | undefined) => { result: string; unknown: string | null };
+  js?: (root: string, fault: (point: string) => string | undefined, warn: (line: string) => void) => { result: string; unknown: string | null; thrown?: boolean };
 }
 
 const gen = (root: string, n: number, owner: Record<string, unknown> | null, end?: string): void => {
@@ -133,9 +161,9 @@ const jsAnswer = (r: { acquired?: boolean; result?: string; unknown?: { point: s
 });
 const UNKNOWN_LINE = /machine-lock-unknown point=([a-z0-9-]+)[^\n]*? errno=([A-Z]+)/;
 /** #4288's known form: the JS throws on the <lock>'s points where bash answers not acquired and names the point. */
-const jsThrown = (err: unknown): { result: string; unknown: string | null } => {
+const jsThrown = (err: unknown): { result: string; unknown: string | null; thrown: true } => {
   const u = UNKNOWN_LINE.exec((err as Error).message ?? '');
-  return { result: 'not acquired', unknown: u ? `${u[1]} ${u[2]}` : `throws ${(err as NodeJS.ErrnoException).code}` };
+  return { result: 'not acquired', unknown: u ? `${u[1]} ${u[2]}` : `throws ${(err as NodeJS.ErrnoException).code}`, thrown: true };
 };
 const withRoot = <T>(root: string, f: () => T): T => {
   const was = process.env.CM_VERIFY_LOCK_ROOT;
@@ -149,10 +177,10 @@ const withRoot = <T>(root: string, f: () => T): T => {
 };
 const jsAcquire =
   (opts: Record<string, unknown> = {}) =>
-  (root: string, fault: (p: string) => string | undefined): { result: string; unknown: string | null } =>
+  (root: string, fault: (p: string) => string | undefined, warn: (line: string) => void): { result: string; unknown: string | null; thrown?: boolean } =>
     withRoot(root, () => {
       try {
-        const r = core.acquireMachineLockSync('x', { root, timeoutMs: 0, pollMs: 10, warn: () => {}, hooks: { fault }, ...opts }) as { acquired: boolean; release?: () => void; unknown?: { point: string; code: string } };
+        const r = core.acquireMachineLockSync('x', { root, timeoutMs: 0, pollMs: 10, warn, hooks: { fault }, ...opts }) as { acquired: boolean; release?: () => void; unknown?: { point: string; code: string } };
         return jsAnswer(r);
       } catch (err) {
         return jsThrown(err);
@@ -165,19 +193,19 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     tokens: [],
     prepare: () => {},
     bash: 'lock_acquire_path "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; echo "R=$R"',
-    js: (root, fault) => jsAcquire({ lockPath: path.join(root, 'x.lock') })(root, fault),
+    js: (root, fault, warn) => jsAcquire({ lockPath: path.join(root, 'x.lock') })(root, fault, warn),
   },
   lock_recover_only: {
     tokens: ['D'],
     prepare: deadHolder,
     bash: 'lock_recover_only "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0; echo "R=${LRO_RESULT:-rc$?}"',
-    js: (root, fault) => withRoot(root, () => jsAnswer(core.recoverIfDead(path.join(root, 'x.lock'), { timeoutMs: 0, warn: () => {}, hooks: { fault } }) as { result: string })),
+    js: (root, fault, warn) => withRoot(root, () => jsAnswer(core.recoverIfDead(path.join(root, 'x.lock'), { timeoutMs: 0, warn, hooks: { fault } }) as { result: string })),
   },
   lock_release_as_head: {
     tokens: ['D'],
     prepare: deadHolder,
     bash: 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0 D; echo "R=$LRAH_RESULT"',
-    js: (root, fault) => withRoot(root, () => jsAnswer(core.releaseAsHead(path.join(root, 'x.lock'), ['D'], { timeoutMs: 0, warn: () => {}, hooks: { fault } }) as { result: string })),
+    js: (root, fault, warn) => withRoot(root, () => jsAnswer(core.releaseAsHead(path.join(root, 'x.lock'), ['D'], { timeoutMs: 0, warn, hooks: { fault } }) as { result: string })),
   },
 };
 
@@ -220,7 +248,7 @@ export function runBashScene(scene: Scene, spec: string): Run {
 }
 
 /** The JS counterpart on a copy of the scene, the k-th `point` answering `code`. */
-export function runJsScene(scene: Scene, plan: { point: string; k: number; code: string } | null): Answer & { reach: Map<string, number> } {
+export function runJsScene(scene: Scene, plan: { point: string; k: number; code: string } | null): Answer & { reach: Map<string, number>; warned: string[] } {
   const b = freshBase('j');
   try {
     const root = path.join(b, 'locks');
@@ -234,8 +262,11 @@ export function runJsScene(scene: Scene, plan: { point: string; k: number; code:
       reach.set(point, k);
       return plan && plan.point === point && plan.k === k ? plan.code : undefined;
     };
-    const a = (scene.js as NonNullable<Scene['js']>)(root, fault);
-    return { ...a, disk: changes(pre, diskState(root, known)), reach };
+    const warned: string[] = [];
+    const a = (scene.js as NonNullable<Scene['js']>)(root, fault, (line) => warned.push(String(line)));
+    // the unknown named: the result's, else the first warn line that names a point and an errno (as bash's stderr is read)
+    const w = a.unknown ? null : warned.map((l) => UNKNOWN_LINE.exec(l)).find(Boolean);
+    return { ...a, unknown: a.unknown ?? (w ? `${w[1]} ${w[2]}` : null), disk: changes(pre, diskState(root, known)), reach, warned };
   } finally {
     fs.rmSync(b, { recursive: true, force: true });
   }
