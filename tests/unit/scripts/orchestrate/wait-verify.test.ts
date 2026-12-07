@@ -393,7 +393,7 @@ describe('the run record', () => {
     main(argv(), h.deps);
     appendRecord(runDir, '3477', { issue: 3477, stage: 'send', result: 'ok', head: HEAD_A });
     const [item] = summarize(records());
-    expect(item.next).toBe('verify');
+    expect(item.next).toBe('review');
   });
 
   it('exits 1 when the HEAD cannot be read', () => {

@@ -130,8 +130,8 @@ describe('summarize: where to resume', () => {
     ]);
     // 5-2b: the consistency review comes after verify and before the PR.
     expect(summary.map((s) => [s.issue, s.reached, s.next, s.head])).toEqual([
-      [3477, 'verify', 'review', HEAD_B],
-      [3480, 'send', 'verify', HEAD_A],
+      [3477, 'send', 'review', HEAD_B],
+      [3480, 'send', 'review', HEAD_A],
     ]);
   });
 
@@ -144,8 +144,8 @@ describe('summarize: where to resume', () => {
     ]);
     expect(item.stages.verify.result).toBe('fail');
     expect(item.stages.review.result).toBe('skip');
-    expect(item.reached).toBe('send');
-    expect(item.next).toBe('verify');
+    expect(item.reached).toBe('review');
+    expect(item.next).toBe('findings');
   });
 
   it('says done after merge', () => {
@@ -164,7 +164,7 @@ describe('summarize: where to resume', () => {
       record(1, 'verify', 'fail', 5, HEAD_A),
     ]);
     expect(item.next).toBe('verify');
-    expect(item.reached).toBe('send');
+    expect(item.reached).toBe('findings');
     expect(item.reason).toMatch(/verify: fail at aaaaaaa/);
   });
 
@@ -195,13 +195,13 @@ describe('summarize: where to resume', () => {
   });
 
   it('keeps the PR order of 5-2b / 5-3 / 6-1-1: review, findings, precheck, pr, ci, merge', () => {
-    expect(STAGES).toEqual(['contract', 'send', 'verify', 'review', 'findings', 'precheck', 'pr', 'ci', 'merge']);
+    expect(STAGES).toEqual(['contract', 'send', 'review', 'findings', 'verify', 'precheck', 'pr', 'ci', 'merge']);
   });
 
   it('takes a send as the contract having been made', () => {
     const [item] = summarize([record(1, 'send', 'ok', 0, HEAD_A)]);
     expect(item.reached).toBe('send');
-    expect(item.next).toBe('verify');
+    expect(item.next).toBe('review');
   });
 
   it('findLatest matches on issue, stage, head and result', () => {
@@ -223,12 +223,12 @@ describe('CLI: stop half-way, re-run, continue', () => {
     const first = run('status', ...common(), '--json');
     expect(first.status).toBe(0);
     const [item] = JSON.parse(first.stdout).summary;
-    expect(item).toMatchObject({ issue: 3477, reached: 'send', next: 'verify', head: HEAD_A });
+    expect(item).toMatchObject({ issue: 3477, reached: 'send', next: 'review', head: HEAD_A });
     expect(item.stages.send).toMatchObject({ taskId: 't-1', agent: 'claude', model: 'opus' });
 
     expect(run('append', ...common(), '--issue', '3477', '--stage', 'verify', '--result', 'ok', '--head', HEAD_B, '--duration-sec', '900').status).toBe(0);
     const second = run('status', ...common());
-    expect(second.stdout).toContain(`#3477\treached=verify\tnext=review\thead=${HEAD_B}\tsend=ok verify=ok`);
+    expect(second.stdout).toContain(`#3477\treached=send\tnext=review\thead=${HEAD_B}\tsend=ok verify=ok`);
   });
 
   it('says so when nothing is recorded yet', () => {
@@ -339,7 +339,7 @@ describe('the work items of one Issue are resumed on their own (#3883 H-9)', () 
     const summary = summarize(records);
     expect(summary.map((s) => [s.issue, s.item, s.next, s.head])).toEqual([
       [3883, 'd1', null, HEAD_A],
-      [3883, 'd2', 'verify', HEAD_B],
+      [3883, 'd2', 'review', HEAD_B],
     ]);
     expect(headsOf(records, 3883, 'd1')).toEqual({ head: HEAD_A, workHead: HEAD_A });
     expect(latestByStage(records, 3883, 'd2').merge).toBeUndefined();
