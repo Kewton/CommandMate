@@ -1414,17 +1414,27 @@ const shownHolder = (g, n, records) => {
 };
 
 /**
+ * #4559 r7 (§4.2: D5's caller): the state of a record of the calling process by D12's rule, or null when it is not one
+ * (`ctx.self` unset, or another pid or host). One rule for the <lock>'s judgement (its point `group`) and the
+ * generation's (`holder-group`), so the two are one (#4559 PR-3a2). #4559 r8 (3) (a3 P3-1): the caller's own record is
+ * its pid on its host — the same pid on another host (a shared root) is not. No group, or its own: gone; a group of
+ * another pgid (a hand-off to this pid and another group): its members are judged.
+ */
+function ownRecordState(ctx, record, groupPoint) {
+  if (!ctx.self || !record || record.pid !== process.pid || record.host !== ctx.host) return null;
+  if (!validPgid(record.pgid) || record.pgid === process.pid) return { state: 'gone' };
+  const group = ctx.obs.group(groupPoint, record.pgid);
+  return group.state === 'unknown' ? { state: 'unknown', point: groupPoint, code: group.code } : { state: group.state === 'gone' ? 'gone' : 'alive' };
+}
+
+/**
  * holderState of a generation's record, observed at the generation's own points (holder-pid / holder-group).
  * `g.self` (#4559 r7, §4.2: D5's caller): a record of the calling process (its pid and its host, r8) is its own, judged by
  * D12's rule — gone, but for a group of another pgid (a hand-off to this pid and another group), whose members are judged.
  */
 function genHolderState(g, record) {
-  // #4559 r8 (3) (a3 P3-1): the caller's own record is its pid on its host — the same pid on another host (a shared root) is not
-  if (g.self && record.pid === process.pid && record.host === g.host) {
-    if (!validPgid(record.pgid) || record.pgid === process.pid) return { state: 'gone' };
-    const group = g.obs.group('holder-group', record.pgid);
-    return group.state === 'unknown' ? { state: 'unknown', point: 'holder-group', code: group.code } : { state: group.state === 'gone' ? 'gone' : 'alive' };
-  }
+  const own = ownRecordState(g, record, 'holder-group');
+  if (own) return own;
   const obs = { pid: (_point, pid) => g.obs.pid('holder-pid', pid), group: (_point, pgid) => g.obs.group('holder-group', pgid) };
   const state = holderState(record, { host: g.host, obs });
   return state.state === 'unknown' && state.point === 'group' ? { ...state, point: 'holder-group' } : state;
@@ -2425,7 +2435,8 @@ export function releaseAsHead(lockPath, tokens, options = {}) {
       return { result: 'missing' };
     }
     if (read.state !== 'record' || !tokens.includes(read.owner.token)) return { result: 'kept' };
-    const holder = holderState(read.owner, ctx);
+    // #4559 PR-3a2 (§4.2): the caller's own record by D12's rule here too, the same function as the end's judgement
+    const holder = ownRecordState(ctx, read.owner, 'group') ?? holderState(read.owner, ctx);
     if (holder.state !== 'gone') {
       ctx.warn(`machine-lock-release-deferred ${lockPath} (holder pid ${read.owner.pid}${validPgid(read.owner.pgid) ? ` pgid ${read.owner.pgid}` : ''} is ${holder.state})`);
       return { result: 'deferred', ...(holder.state === 'unknown' ? { unknown: { point: holder.point, path: lockPath, code: holder.code } } : {}) };
