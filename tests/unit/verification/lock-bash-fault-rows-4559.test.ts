@@ -17,6 +17,7 @@ import {
   ownOwnerTmp,
   RELEASE_READ_TRIES,
   REPO,
+  resolveAnchor,
   ROW_RULES,
   ruleOf,
   sameAnswer,
@@ -36,10 +37,11 @@ describe('§2 mapping: the given-up generation’s end word (bash released ↔ J
     const [m] = END_WORD_MAP;
     expect([...m.entries].sort()).toEqual(['lock_acquire', 'lock_acquire_path', 'run_lock_acquire']);
     expect([m.bash, m.js]).toEqual(['released', 'withdrawn']);
-    const vr = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8').split('\n');
-    const js = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/machine-lock-sync.mjs'), 'utf8').split('\n');
-    expect(vr[3232 - 1]).toMatch(/lock_gen_give_up released/);
-    expect(js[1979 - 1]).toMatch(/giveUpGen\('withdrawn'\)/);
+    // pinned by function and text, not by line (redirect 17 (1))
+    expect(m.anchors.bash).toMatchObject({ fn: 'lock_acquire_path', text: 'lock_gen_give_up released' });
+    expect(m.anchors.js).toMatchObject({ fn: 'machineLockAcquisition', text: "giveUpGen('withdrawn');" });
+    expect('line' in resolveAnchor(m.anchors.bash)).toBe(true);
+    expect('line' in resolveAnchor(m.anchors.js)).toBe(true);
   });
 
   it('matches where the JS threw at an acquisition entry', () => {
@@ -232,5 +234,22 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT, err }, null).ok).toBe(true);
     expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT, err: '' }, null).ok).toBe(false);
     expect(judgeRow(r, { result: 'released', unknown: null, disk: HOLDING_KEPT, err }, null).ok).toBe(false);
+  });
+});
+
+describe('the sources the rows rest on are pinned by function and text (redirect 17 (1))', () => {
+  it('every anchor of the mapping and the rules is one line of its function', () => {
+    const all = [...END_WORD_MAP.flatMap((m) => [m.anchors.bash, m.anchors.js]), ...ROW_RULES.flatMap((r) => r.anchors ?? [])];
+    expect(all.length).toBeGreaterThan(10);
+    for (const r of ROW_RULES) if (r.kind !== 'reread' || r.entry === 'lock_release') expect((r.anchors ?? []).length, `${r.kind} ${r.entry}`).toBeGreaterThan(0);
+    for (const a of all) expect(resolveAnchor(a), JSON.stringify(a)).toHaveProperty('line');
+  });
+
+  it('negative controls: a text not in the function, a function not there, a text twice without its `near`', () => {
+    const vr = '.claude/skills/cmate-verify/scripts/verify-run.sh';
+    expect(resolveAnchor({ file: vr, fn: 'lock_release_own_gone', text: 'lock_gen_give_up released' })).toHaveProperty('error');
+    expect(resolveAnchor({ file: vr, fn: 'no_such_function', text: 'lock_gen_give_up released' })).toHaveProperty('error');
+    expect(resolveAnchor({ file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'machineLockAcquisition', text: "giveUpGen('withdrawn');" })).toHaveProperty('error');
+    expect(resolveAnchor({ file: vr, fn: 'lock_acquire_path', text: 'lock_gen_give_up released', near: 'no such text' })).toHaveProperty('error');
   });
 });

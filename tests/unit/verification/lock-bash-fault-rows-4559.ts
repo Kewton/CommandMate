@@ -137,6 +137,43 @@ export function sameUnknown(bash: string | null, js: string | null): boolean {
   const [jp, je] = js.split(' ');
   return bp === jp && be === 'EUNKNOWN' && !BASH_TEXT_ERRNOS.has(je);
 }
+// ------------------------------------------------------------------------------------------- sources, pinned by their text
+
+/**
+ * A source a row rests on (redirect 17 (1)): the function it is in and one line's text in that function — never a line
+ * number (a number in a note is for a reader; no test reads it). `near`: a text within the 4 lines above it, when the
+ * same text is in the function more than once. No `fn`: the file's top level (a constant, a design row, a script's body).
+ */
+export interface SourceAnchor {
+  file: string;
+  fn?: string;
+  text: string;
+  near?: string;
+}
+function fnBody(lines: string[], file: string, fn: string): [number, number] | null {
+  const esc = fn.replace(/[$*]/g, '\\$&');
+  const start = /\.sh$/.test(file) ? new RegExp(`^\\s*${esc}\\(\\)\\s*\\{`) : new RegExp(`^(export )?(async )?function\\*?\\s*${esc}\\s*\\(`);
+  const a = lines.findIndex((l) => start.test(l));
+  if (a < 0) return null;
+  const b = lines.findIndex((l, i) => i > a && /^\}\s*$/.test(l));
+  return [a, b < 0 ? lines.length - 1 : b];
+}
+/** The 1-based line of the anchor, or an error: the function is not there, the text is not in it, or it is there twice. */
+export function resolveAnchor(a: SourceAnchor): { line: number } | { error: string } {
+  const lines = fs.readFileSync(path.join(REPO, a.file), 'utf8').split('\n');
+  const span = a.fn ? fnBody(lines, a.file, a.fn) : [0, lines.length - 1];
+  if (!span) return { error: `${a.file}: no function ${a.fn}` };
+  const hits: number[] = [];
+  for (let i = span[0]; i <= span[1]; i++) {
+    if (!lines[i].includes(a.text)) continue;
+    if (a.near && !lines.slice(Math.max(span[0], i - 4), i).some((l) => l.includes(a.near ?? ''))) continue;
+    hits.push(i + 1);
+  }
+  if (hits.length !== 1)
+    return { error: `${a.file}${a.fn ? ` ${a.fn}` : ''}: ${hits.length} lines with ${JSON.stringify(a.text)}${a.near ? ` near ${JSON.stringify(a.near)}` : ''}` };
+  return { line: hits[0] };
+}
+
 /**
  * §2's mapping, permanent rows (redirect 12 (1), the PM's disposition of redirect 10's divergence 1): where the JS throws
  * at the <lock>'s stage of an acquisition (#4288's known form, `jsThrown`), the generation it gave up ends `withdrawn`
@@ -148,6 +185,7 @@ export const END_WORD_MAP: ReadonlyArray<{
   bash: string;
   js: string;
   sources: { bash: string; js: string };
+  anchors: { bash: SourceAnchor; js: SourceAnchor };
 }> = [
   {
     // run_lock_acquire (redirect 14 D-1): bash's is lock_acquire_path, the TS's acquireRunLock is the core's
@@ -158,6 +196,12 @@ export const END_WORD_MAP: ReadonlyArray<{
     sources: {
       bash: 'verify-run.sh:3232 `lock_gen_give_up released` (design machine-lock-generation-4559 §6.1: the beacon wait past its deadline ends the generation `released`)',
       js: "machine-lock-sync.mjs:1979 `giveUpGen('withdrawn')` (design :77: an exception or an abort — the procedure's `finally` writes `withdrawn`)",
+    },
+    anchors: {
+      // the <lock>'s wait past its deadline (the la_deadline branch of lock_acquire_path)
+      bash: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_acquire_path', text: 'lock_gen_give_up released', near: '-ge "$la_deadline"' },
+      // the acquisition's `finally` when no answer was given (an exception, an abort)
+      js: { file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'machineLockAcquisition', text: "giveUpGen('withdrawn');", near: 'if (!answered) {' },
     },
   },
 ];
@@ -807,6 +851,8 @@ export interface RowRule {
   reached?: Readonly<Record<string, string>>;
   /** with REREAD's injection of the JS (every read of the judgement) */
   reread?: boolean;
+  /** the code the rule rests on, pinned by function and text (redirect 17 (1)); `sources` are the notes */
+  anchors?: readonly SourceAnchor[];
   /** bash-only: the disk the row must leave (default HOLDING_KEPT), the answer and a line of stderr */
   expect?: { result?: string; disk: readonly string[]; text?: RegExp };
 }
@@ -827,6 +873,16 @@ export const ROW_RULES: readonly RowRule[] = [
       "docs/design/machine-lock-generation-4559.md:381 (naming is required of the chain's points; #4288's keep #4288's answer)",
       "docs/design/verify-lock-holder-group-4288.md:323 (owner-pid is #4288's point)",
     ],
+    anchors: [
+      { file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'machineLockAcquisition', text: "const pidFault = hooks.fault?.('owner-pid', lockPath, 1);" },
+      {
+        file: 'src/lib/agent-health/run-lock.ts',
+        fn: 'acquireRunLock',
+        text: 'return fail(`run-lock: pid ${options.pid ?? process.pid} is not this process',
+        near: "handle.unknown?.point === 'owner-pid'",
+      },
+      { file: 'docs/design/verify-lock-holder-group-4288.md', text: '| `owner-pid` | bash・TS・同期 JS |' },
+    ],
   },
   {
     entry: 'run_lock_release',
@@ -842,6 +898,11 @@ export const ROW_RULES: readonly RowRule[] = [
       'release-owner': "release() → the owner's read, RELEASE_READ_TRIES times: deferred, warned to the default warn",
     },
     why: "D-3 (#4795, the TS's defect, P3): the TS run-lock names nothing of the chain's unknown on its release — acquireRunLock passes no warn to the core and its release turns a throw into deferred. Fixed here as it is: the answer and the disk must match bash's, and the TS must name nothing (when #4795 names them, these rows go red and are rewritten there).",
+    anchors: [
+      { file: 'src/lib/agent-health/run-lock.ts', fn: 'acquireRunLock', text: "handle = acquireMachineLockSync('run', {" },
+      { file: 'src/lib/agent-health/run-lock.ts', fn: 'acquireRunLock', text: "return 'deferred';", near: '} catch {' },
+      { file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'machineLockAcquisition', text: 'const warn = options.warn ?? (() => {});' },
+    ],
     sources: ['run-lock.ts:302〜313 (no warn passed)', "machine-lock-sync.mjs:1706 (the core's default warn does nothing)", 'run-lock.ts:336〜342 (release: a throw is deferred)'],
   },
   ...(['lock_release', 'lock_release_held'] as const).map((entry): RowRule => ({
@@ -850,6 +911,14 @@ export const ROW_RULES: readonly RowRule[] = [
     kind: 'reread',
     why: "D-4 (REREAD, design v4 §2.4.1): the JS's release() reads release-owner up to RELEASE_READ_TRIES times in one call (#4558); bash reads it once. The JS is injected at every read of the judgement (k … k + RELEASE_READ_TRIES − 1): both answer deferred, the <lock> and the generation kept, the point named.",
     sources: ['machine-lock-sync.mjs:2077〜2078 (the reads)', 'machine-lock-sync.mjs:94 (RELEASE_READ_TRIES)'],
+    anchors: [
+      {
+        file: 'scripts/orchestrate/machine-lock-sync.mjs',
+        fn: 'machineLockAcquisition',
+        text: "for (let i = 1; i < RELEASE_READ_TRIES && current.state === 'unknown'; i++) current = obs.owner('release-owner', lockPath);",
+      },
+      { file: 'scripts/orchestrate/machine-lock-sync.mjs', text: 'const RELEASE_READ_TRIES = 3;' },
+    ],
   })),
   {
     entry: 'lock_release_held',
@@ -857,6 +926,13 @@ export const ROW_RULES: readonly RowRule[] = [
     kind: 'bash-only',
     why: "D-5: kill -0 of the caller's own $$ (machine-lock.sh:357, the main shell removes its own record only when it is shown alive): the JS compares process.pid and observes nothing. The bash row is checked by the general rule: the holder is not mistaken, the <lock> and the generation stay (HOLDING_KEPT), no second holder.",
     sources: ['scripts/lib/machine-lock.sh:357'],
+    anchors: [
+      {
+        file: 'scripts/lib/machine-lock.sh',
+        fn: 'lock_release_held',
+        text: 'if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then',
+      },
+    ],
   },
   {
     entry: 'run_lock_release',
@@ -864,6 +940,15 @@ export const ROW_RULES: readonly RowRule[] = [
     kind: 'bash-only',
     why: "D-6 (redirect 15 and its follow-up): the same observation (machine-lock.sh:357) through run_lock_release. needs-head, then run_lock_release releases its own record as the head (D5, RUN_LOCK_RELEASING): released, the <lock> gone, the generation ended `dead` — D5's word, as the JS's D5 ends its own with endDeadGen (releaseAsHead). Fixed with that word: a field left open would be a hole in the table.",
     sources: ['scripts/lib/machine-lock.sh:357', 'scripts/uat/run-lock.sh:577〜584 (needs-head → lock_release_as_head)', 'machine-lock-sync.mjs releaseAsHead → endDeadGen'],
+    anchors: [
+      {
+        file: 'scripts/lib/machine-lock.sh',
+        fn: 'lock_release_held',
+        text: 'if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then',
+      },
+      { file: 'scripts/uat/run-lock.sh', fn: 'run_lock_release', text: 'lock_release_as_head "$dir" "$queue" "${RUN_LOCK_HEAD_BUDGET:-10}" $tokens', near: 'RUN_LOCK_RELEASING=1' },
+      { file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'endDeadGen', text: 'function endDeadGen(ctx, tokens, codec, hooks, now) {' },
+    ],
     expect: { result: 'released', disk: ['g000000000001 new -> caller dead'] },
   },
   {
@@ -872,6 +957,18 @@ export const ROW_RULES: readonly RowRule[] = [
     kind: 'bash-only',
     why: "R8 (redirect 16): D-5's observation (machine-lock.sh:357, kill -0 of the caller's own $$) through product_lock_release. needs-head, the holding kept (the supervisor's release is not run as the head here), and the text it says, fixed.",
     sources: ['scripts/lib/machine-lock.sh:357', 'scripts/lib/machine-lock.sh (machine-lock-release-needs-head … recorded pid N is not this shell)'],
+    anchors: [
+      {
+        file: 'scripts/lib/machine-lock.sh',
+        fn: 'lock_release_held',
+        text: 'if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then',
+      },
+      {
+        file: 'scripts/lib/machine-lock.sh',
+        fn: 'lock_release_held',
+        text: 'machine-lock-release-needs-head $lrh_lock (recorded pid $LOB_PID is not this shell; release as the head)',
+      },
+    ],
     expect: { result: 'needs-head', disk: HOLDING_KEPT, text: /machine-lock-release-needs-head \S+\/supervisor\.lock \(recorded pid \d+ is not this shell; release as the head\)/ },
   },
 ];
