@@ -101,7 +101,7 @@ node scripts/orchestrate/run-log.mjs append --run-dir "workspace/orchestration/r
 ```
 
 ```bash
-# 3-3: 待機と検証。ログは runs/$DATE/wait-<issue>[-<item>].log
+# 3-3: 待機と検証。ログは runs/$DATE/wait-<issue>[-<item>].log。review の段がある Issue は 5-2b の処分が閉じた後に流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）
 while IFS="$(printf '\t')" read -r issue WT AGENT TASK_ID MODEL COL6 REST <&3; do
   ITEM=; case "$COL6" in item=?*) ITEM=${COL6#item=} ;; esac   # item= で始まらない 6 列目（旧い run のラベル）は item 無し
   ITEM_ARGS=(); [ -z "$ITEM" ] || ITEM_ARGS=(--item "$ITEM")
