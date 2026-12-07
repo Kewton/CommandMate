@@ -849,8 +849,7 @@ RUN_ID=$(commandmatedev verify history --worktree "$WT" --limit 1 --json | jq -r
 commandmatedev verify show "$RUN_ID" --json | jq '.gates[] | select(.status != "passed") | {gateId, status, logTail}'
 ```
 
-`wait --verify` のログの `GATE <id> FAIL` 行で失敗したゲートを読んでもよい。
-`--task` を付けずに `verify "$WT"` を再実行すると、task に紐づかない別の run になり、全ゲートが走る（scope は SKIP・env-clean は「ベースライン無し」）ので、ここでは再実行しない。
+失敗したゲートの読み方は docs/orchestrate/workers.md#3-4-失敗したゲートの読み方 を読む。
 
 **先に、不合格がワーカー起因かを判定する。** 再指示と切替の回数に数えるのは、ワーカー起因の不合格だけである。
 
@@ -862,6 +861,8 @@ exit 20 を受けたら docs/orchestrate/exit-codes.md#3-4-20-の対応 を読�
 
 **再指示の後の裁定は `wait --verify` ではなく、`wait` → `verify --task` の 2 段で行う。** 担当によらず `wait-verify.mjs` で行う
 （Command Code は再指示の送信後の完了の合図を確かめてから検証する）。
+
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 
 ```bash
 SENT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # 再指示の send の直前に取る
@@ -946,6 +947,8 @@ commandmatedev send <worktree-id> "設計書の以下の点を修正してくだ
 
 この send は `launch-worker.mjs` を通さず、契約も作り直さない（1 往復の指示）。反映は 3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。
 
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
+
 根拠: docs/orchestrate/workers.md#4-3-設計の修正指示の-send
 
 **`--phase impl` 指定時**: 全ワーカーの実装完了を確認して終了。
@@ -955,6 +958,8 @@ commandmatedev send <worktree-id> "設計書の以下の点を修正してくだ
 ## Phase 5: 品質確認
 
 ### 5-1. 検証ゲートの実行
+
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 
 Phase 3 の `scripts/orchestrate/wait-verify.mjs`（3-3）が exit 0 を返し、run の記録にその HEAD の `verify=ok` があれば
 （`run-log.mjs status` で確かめる）、そのワーカーの品質は**既に裁定済み**なのでこのフェーズは飛ばしてよい。
