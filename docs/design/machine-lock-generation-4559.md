@@ -313,7 +313,7 @@ CI は `fileParallelism: false`・負荷が高いので、1 ファイルの単�
 | `machine-lock-generation-4559.test.ts`（T2・T4・T6 の JS） | PR-2 | 60 秒（超えるならファイルを分ける） | 13.3 秒・192 MB（98 行。2026-11-26、PR-2 の作業木）。r7 の後 22.6 秒・239 MB（138 行。T2 の交差の行は B が止まるまで最長 8 秒待つ） |
 | `machine-lock-generation-seams-4559.test.ts`（T3） | PR-2・PR-3 | 30 秒 | 0.7 秒・177 MB（自分の墓の 3 行を足す前の 8 行。2026-11-26）。r7 の §8.4 のゲート（297 行 × 3 値の走り、壊した写し 2 つ）を足して 6.3 秒・226 MB（20 行）。r8 の届いた回ごとの行（864 行、2 回目以降 239 行）と壊した写し 10 本で 14.9 秒・350 MB（29 行） |
 | `lock-bash-generation-table-4559.test.ts`（bash の原子の表。S01–S44・R1–R5 × 今の bash／7c8f5aa9b の写し） | PR-3b | 120 秒 | 約 40 秒（99 行・行ごとに bash を 1〜6 本。2026-12-07、PR-3b の作業木） |
-| `machine-lock-generation-bash-4559.test.ts`（T2・T4・T6 の bash。止まった回収者 × 後継の bash／JS・SIGSTOP・並行の取得、表の原子を分けた行と不変条件の行。行と項目表の対は `lock-bash-generation-items-4559.test.ts`） | PR-3b | 90 秒 | 34.1 秒（37 行。2026-12-07、PR-3b の作業木） |
+| `machine-lock-generation-bash-4559.test.ts`（T2・T4・T6 の bash。止まった回収者 × 後継の bash／JS・SIGSTOP・並行の取得、表の原子を分けた行と不変条件の行。行と項目表の対は `lock-bash-generation-items-4559.test.ts`） | PR-3b | 90 秒 | 34.1 秒（37 行。2026-12-07、PR-3b の作業木）。再指示 4 の 8 行を足して 49.3 秒（45 行） |
 | `machine-lock-generation-mixed-4559.test.ts`（T5） | PR-2（新 JS × 今の bash・旧い JS の写し × 新 JS）・PR-3（bash の新版） | 60 秒（bash の別プロセスの行は 1 マス 1〜2 秒の見込み） | PR-2 の 4 行で 2.5 秒・187 MB（2026-11-26） |
 
 ### 8.3 名前を変える操作と直前の継ぎ目（T3 の表。`tests/unit/verification/lock-generation-4559-harness.ts` の `OPS` から作る。手で直さない）

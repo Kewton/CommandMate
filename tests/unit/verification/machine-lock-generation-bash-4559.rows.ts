@@ -212,6 +212,13 @@ async function stoppedRecoverer(tag: string, successor: 'js' | 'bash', mutant: b
   }
 }
 
+/** The scripts the re-instruction 4 rows run: this tree's, or the mutant copies a run names (one mutant at a time). */
+const CUR = (): Record<string, string> => {
+  const vr = process.env.CM_T4559_MUT_VR || HEAD.vr;
+  const ml = process.env.CM_T4559_MUT_ML || HEAD.ml;
+  return { CM_T_VR: vr, CM_T_ML: ml, MACHINE_LOCK_VERIFY_RUN: vr };
+};
+
 // ------------------------------------------------------------------------------------------- the rows
 
 export const BASH_GEN_ROWS: CoveredRow[] = [
@@ -1174,5 +1181,227 @@ lock_gen_link_into "$LOCK_GEN_N" h "2" owner.h2 "y"; echo "S2=$LOCK_GEN_SERIAL"`
       expect(found([texts[0], `${texts[1]}\n: "\${CM_RUN_LOCK_GEN:-}"\n`, texts[2]])).toEqual(['machine-lock.sh']);
     },
   },
+  // ----------------------------------------------------------------------------------------- re-instruction 4: the holes the
+  // differential mutants left (survivors-4559-pr3b-t1). Each row runs the scripts of CUR() — this tree, or a mutant copy a
+  // run names (CM_T4559_MUT_VR / CM_T4559_MUT_ML), so a mutant is applied once to the row as it is.
+  {
+    id: 'r4/S27: an unlisted chain is not collected; a failed removal is named',
+    covers: ['S27.list-unknown-no-gc', 'S27.gc-fail-named'],
+    async run() {
+      // the listing fails (EIO): nothing below the largest is removed, nothing taken
+      const p = place('r4gcu');
+      const chain = namedChain(p, 'x');
+      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }), end: 'released O\n' });
+      mkGen(chain, 2, { owner: jsonRec({ pid: deadPid(), token: 'P', g: 2 }), end: 'released P\n' });
+      const u = await runBash('head', p, 'vr', VR_ACQ('x', 0), { ...CUR(), CM_VERIFY_TEST_OBS_FAULT: 'gen-list=EIO gen-tmp-list=EIO' });
+      expect({ rc: outVars(u.out).rc, gens: gensAt(chain).map((g) => g.name) }, u.err).toEqual({ rc: '1', gens: [G(1), G(2)] });
+      // the old tmp's listing fails: the old tmp stays
+      const t = place('r4gct');
+      const tc = namedChain(t, 'x');
+      fs.mkdirSync(`${tc}.tmp`, { recursive: true });
+      const old = path.join(`${tc}.tmp`, 'Z.g000000000001.owner.1');
+      fs.writeFileSync(old, 'x');
+      const past = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(old, past, past);
+      await runBash('head', t, 'vr', VR_ACQ('x', 0), { ...CUR(), CM_VERIFY_TEST_OBS_FAULT: 'gen-tmp-list=EIO' });
+      expect(fs.existsSync(old)).toBe(true);
+      // a generation below the largest that cannot be removed: named
+      const q = place('r4gcf');
+      const qc = namedChain(q, 'x');
+      mkGen(qc, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }), end: 'released O\n' });
+      mkGen(qc, 2, { owner: jsonRec({ pid: deadPid(), token: 'P', g: 2 }), end: 'released P\n' });
+      const stuck = path.join(qc, G(1), 'sub');
+      fs.mkdirSync(stuck);
+      fs.writeFileSync(path.join(stuck, 'f'), 'x');
+      fs.chmodSync(stuck, 0o555);
+      let r: { out: string; err: string };
+      try {
+        r = await runBash('head', q, 'vr', VR_ACQ('x', 0), CUR());
+      } finally {
+        fs.chmodSync(stuck, 0o755);
+      }
+      expect(r.err).toContain(`machine-lock-gen-gc-failed ${path.join(qc, G(1))} (a generation below the largest is left)`);
+      // another writer's old tmp that cannot be removed: named
+      const s = place('r4gctf');
+      const sc = namedChain(s, 'x');
+      fs.mkdirSync(`${sc}.tmp`, { recursive: true });
+      const oldTmp = path.join(`${sc}.tmp`, 'Z.g000000000001.owner.1');
+      fs.writeFileSync(oldTmp, 'x');
+      fs.utimesSync(oldTmp, past, past);
+      fs.chmodSync(`${sc}.tmp`, 0o555);
+      let w: { out: string; err: string };
+      try {
+        w = await runBash('head', s, 'vr', VR_ACQ('x', 0), CUR());
+      } finally {
+        fs.chmodSync(`${sc}.tmp`, 0o755);
+      }
+      expect(w.err).toContain(`machine-lock-gen-gc-failed ${oldTmp} (an old tmp is left)`);
+    },
+  },
+  {
+    id: 'r4/S31: the release of a path this shell does not hold leaves the held generation',
+    covers: ['S31.held-path-match'],
+    async run() {
+      const p = place('r4hp');
+      const chain = namedChain(p, 'x');
+      const r = await runBash(
+        'head',
+        p,
+        'vr',
+        `${VR_ACQ('x', 0)}
+lock_acquire y 0; echo "rcy=$?"; Y=$LOCK_PATH; TY=$LOCK_TOKEN
+lock_acquire x 0 >/dev/null 2>&1; :
+lock_release "$CM_VERIFY_LOCK_ROOT/z.lock" NOPE; echo "RZ=$?"
+echo "LOCKX=$([ -d "$CM_VERIFY_LOCK_ROOT/x.lock" ] && echo yes)"`,
+        CUR(),
+      );
+      const v = outVars(r.out);
+      // two mutexes held (x, then y — the shell's held generation is y's); a path held by neither is released
+      expect({ rc: v.rc, rcy: v.rcy }, r.err).toEqual({ rc: '0', rcy: '0' });
+      expect({ x: endOf(chain, 1), y: endOf(namedChain(p, 'y'), 1), lockX: v.LOCKX }, r.err).toEqual({ x: null, y: null, lockX: 'yes' });
+    },
+  },
+  {
+    id: 'r4/R4: the main release of a path whose generation is not the held one does not judge the held generation',
+    covers: ['R4'],
+    async run() {
+      const p = place('r4jh');
+      const r = await runBash(
+        'head',
+        p,
+        'vr',
+        `${VR_ACQ('x', 0)}
+printf '%s\\n' '${jsonRec({ pid: ALIVE, token: 'H', g: 1 }).trim()}' > "$CM_VERIFY_LOCK_ROOT/x.gen/${G(1)}/owner.h1"
+mkdir "$CM_VERIFY_LOCK_ROOT/y.lock"
+printf '{"pid":%s,"host":"%s","token":"TY","acquiredAt":1,"v":1}\\n' "$$" "$LOCK_HOST" > "$CM_VERIFY_LOCK_ROOT/y.lock/owner"
+lock_release "$CM_VERIFY_LOCK_ROOT/y.lock" TY; echo "RY=$?"
+echo "LOCKY=$([ -d "$CM_VERIFY_LOCK_ROOT/y.lock" ] && echo yes)"`,
+        CUR(),
+      );
+      const v = outVars(r.out);
+      expect({ ry: v.RY, lockY: v.LOCKY ?? '', x: endOf(namedChain(p, 'x'), 1) }, r.err).toEqual({ ry: '0', lockY: '', x: null });
+    },
+  },
+  {
+    id: 'r4/S07: an empty chain — D5, D6 and the holding read nothing and write nothing',
+    covers: ['S07.empty-chain-noop'],
+    async run() {
+      // "reads nothing": every observation of a generation g000000000000 fails (the fault seam, by the path) — a run
+      // that never looks there answers as without it
+      const G0 = `gen-end-read@/${G(0)}=EIO holder-read@/${G(0)}/=EIO ownerless-gen-mtime@/${G(0)}=EIO`;
+      const once = async (tag: string, body: string) => {
+        const p = place(tag);
+        fs.mkdirSync(namedChain(p, 'x'), { recursive: true });
+        mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', v: null }));
+        const r = await runBash('head', p, 'vr', body, { ...CUR(), CM_VERIFY_TEST_OBS_FAULT: G0 });
+        return { r: outVars(r.out).R, lock: fs.existsSync(path.join(p.root, 'x.lock')), chain: fs.readdirSync(namedChain(p, 'x')), err: r.err };
+      };
+      const d5 = await once('r4e5', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T; echo "R=$LRAH_RESULT"');
+      expect({ r: d5.r, lock: d5.lock, chain: d5.chain }, d5.err).toEqual({ r: 'released', lock: false, chain: [] });
+      const d6 = await once('r4e6', 'lock_recover_only "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2; echo "R=$LRO_RESULT"');
+      expect({ lock: d6.lock, chain: d6.chain }, d6.err).toEqual({ lock: false, chain: [] });
+      expect(d6.err).not.toContain(G(0));
+      expect(d5.err).not.toContain(G(0));
+      expect(d6.err).not.toContain('machine-lock-unknown');
+    },
+  },
+  {
+    id: 'r4/S21: D5 counts a generation as the holding only when a record of it is the token\'s',
+    covers: ['S21.d5-token-max'],
+    async run() {
+      // the largest generation is another holder's, alive: D5 for T recovers T's dead <lock>
+      const p = place('r4tm');
+      const chain = namedChain(p, 'x');
+      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'T', g: 1 }) });
+      mkGen(chain, 2, { owner: jsonRec({ pid: ALIVE, token: 'O', g: 2 }) });
+      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', g: 1 }));
+      const r = await runBash('head', p, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T; echo "R=$LRAH_RESULT"', CUR());
+      expect({ lock: fs.existsSync(path.join(p.root, 'x.lock')), g2: endOf(chain, 2) }, r.err).toEqual({ lock: false, g2: null });
+      expect(r.err).not.toContain('a record of the holding is alive');
+    },
+  },
+  {
+    id: 'r4/S18: the core release keeps the <lock> and the generation when D12 defers',
+    covers: ['S18.core-release-deferred'],
+    async run() {
+      const once = async (tag: string, change: string) => {
+        const p = place(tag);
+        const r = await runBash(
+          'head',
+          p,
+          'vr',
+          `${VR_ACQ('x', 0)}
+printf '%s\\n' '${jsonRec({ pid: ALIVE, token: 'H', g: 1 }).trim()}' > "$CM_VERIFY_LOCK_ROOT/x.gen/${G(1)}/owner.h1"
+${change}
+lock_release "$LOCK_PATH" "$LOCK_TOKEN"; echo "R=$?"`,
+          CUR(),
+        );
+        return { r: outVars(r.out).R, g1: endOf(namedChain(p, 'x'), 1), err: r.err };
+      };
+      // the <lock>'s owner gone (missing): deferred, the generation open
+      const missing = await once('r4cm', 'rm -f "$LOCK_PATH/owner"');
+      expect({ r: missing.r, g1: missing.g1 }, missing.err).toEqual({ r: '1', g1: null });
+      // the <lock> another's: deferred, the generation open
+      const other = await once('r4co', `printf '%s\\n' '${jsonRec({ pid: ALIVE, token: 'Q', g: 1 }).trim()}' > "$TMPDIR/o"; mv -f "$TMPDIR/o" "$LOCK_PATH/owner"`);
+      expect({ r: other.r, g1: other.g1 }, other.err).toEqual({ r: '1', g1: null });
+    },
+  },
+  {
+    id: 'r4/S16: the kv record carries the caller\'s lines, the kv tomb tomb=1',
+    covers: ['S16.owner-extra', 'S16.kv-tomb'],
+    async run() {
+      const p = place('r4kv');
+      const chain = namedChain(p, 'k');
+      await runBash(
+        'head',
+        p,
+        'ml',
+        `machine_lock_use_kv_codec; LOCK_OWNER_EXTRA='label=row-extra'
+lock_acquire_path "$CM_VERIFY_LOCK_ROOT/k.lock" "$CM_VERIFY_LOCK_ROOT/k.queue" 0; echo "rc=$?"`,
+        CUR(),
+      );
+      const beacon = fs.readFileSync(path.join(p.root, 'k.lock', 'owner'), 'utf8').split('\n');
+      const gen = (gensAt(chain)[0]?.owner ?? '').split('\n');
+      expect([beacon.includes('label=row-extra'), gen.includes('label=row-extra')]).toEqual([true, true]);
+      // the own owner cannot be linked: the tomb is a kv record with tomb=1 and none of the caller's lines
+      const q = place('r4kvt');
+      const qc = namedChain(q, 'k');
+      await runBash(
+        'head',
+        q,
+        'ml',
+        `machine_lock_use_kv_codec; LOCK_OWNER_EXTRA='label=row-extra'
+lock_acquire_path "$CM_VERIFY_LOCK_ROOT/k.lock" "$CM_VERIFY_LOCK_ROOT/k.queue" 0; echo "rc=$?"`,
+        { ...CUR(), CM_VERIFY_TEST_OBS_FAULT: 'gen-owner-link#1=EIO' },
+      );
+      const tomb = (gensAt(qc)[0]?.owner ?? '').split('\n');
+      expect([tomb.includes('tomb=1'), tomb.includes('label=row-extra')]).toEqual([true, false]);
+    },
+  },
+  {
+    id: 'r4/S31: machine-lock.sh\'s release answers the generation\'s deferral (not 0), and the second call judges again',
+    covers: ['S31.deferred-keep-mark'],
+    async run() {
+      const p = place('r4dk');
+      const chain = namedChain(p, 'k');
+      const grp = liveGroup();
+      const r = await runBash(
+        'head',
+        p,
+        'ml',
+        `L="$CM_VERIFY_LOCK_ROOT/k.lock"; lock_acquire_path "$L" "$CM_VERIFY_LOCK_ROOT/k.queue" 0 || exit 0
+printf '%s\\n' '${jsonRec({ pid: deadPid(), token: 'H', g: 1, pgid: grp }).trim()}' > "$CM_VERIFY_LOCK_ROOT/k.gen/${G(1)}/owner.h1"
+printf '%s\\n' '${jsonRec({ pid: deadPid(), token: 'Q', g: 1 }).trim()}' > "$TMPDIR/o"; mv -f "$TMPDIR/o" "$L/owner"
+lock_release_held "$L"; echo "R1=$? $LRH_RESULT"
+echo "G1A=$([ -e "$CM_VERIFY_LOCK_ROOT/k.gen/${G(1)}/end" ] && echo end)"
+kill -s KILL -- "-${grp}" 2>/dev/null; sleep 0.3
+lock_release_held "$L"; echo "R2=$? $LRH_RESULT"`,
+        CUR(),
+      );
+      const v = outVars(r.out);
+      expect({ r1: v.R1, g1a: v.G1A ?? '' }, r.err).toEqual({ r1: '1 deferred', g1a: '' });
+      // the second call judges again (the holding was kept): the group gone, the hand-off's pid is not this shell's
+      expect({ r2: v.R2, g1: endOf(chain, 1) }, r.err).toEqual({ r2: '2 needs-head', g1: null });
+    },
+  },
 ];
-

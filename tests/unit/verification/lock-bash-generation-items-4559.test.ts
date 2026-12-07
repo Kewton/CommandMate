@@ -37,9 +37,9 @@ const sources = (): RowSource[] => [
 describe('#4559 PR-3b: the contract\'s item table ↔ the covers of the rows', () => {
   const items = loadItems();
 
-  it('the table is the leader\'s (101 items: row 76, invariant 13, accept 9, static 3)', () => {
+  it('the table is the leader\'s (108 items: row 83, invariant 13, accept 9, static 3)', () => {
     const count = (k: Item['kind']) => items.filter((i) => i.kind === k).length;
-    expect([items.length, count('row'), count('invariant'), count('accept'), count('static')]).toEqual([101, 76, 13, 9, 3]);
+    expect([items.length, count('row'), count('invariant'), count('accept'), count('static')]).toEqual([108, 83, 13, 9, 3]);
   });
 
   it('every rows module is run by its test file', () => {

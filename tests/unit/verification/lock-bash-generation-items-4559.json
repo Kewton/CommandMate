@@ -607,6 +607,48 @@
    "kind": "static",
    "text": "3 つのスクリプトに CM_RUN_LOCK_GEN の新しい出現が無い（決定 6）",
    "mutation": "出現を足す"
+  },
+  {
+   "id": "S27.list-unknown-no-gc",
+   "kind": "row",
+   "text": "片付けの一覧が listed でない（unknown・absent）なら何も消さない（gc を進めない）",
+   "mutation": "|| return 0 を外す"
+  },
+  {
+   "id": "S27.gc-fail-named",
+   "kind": "row",
+   "text": "片付けの rm -rf（世代）・rm -f（他者の tmp）の失敗を machine-lock-gen-gc-failed で名指す",
+   "mutation": "名指しを外す"
+  },
+  {
+   "id": "S31.held-path-match",
+   "kind": "row",
+   "text": "保有の判定は「世代を持つ」かつ「パスが一致」の両方。別のロックを保有中の shell で、保有していないパスの解放は世代に触れない（2 つの mutex）",
+   "mutation": "パスの比べを外す"
+  },
+  {
+   "id": "S07.empty-chain-noop",
+   "kind": "row",
+   "text": "鎖に世代が無い（最大 0）とき D5・D6・保有の判定は世代に何も書かず g000000000000 を読まない",
+   "mutation": "|| return 0 を外す"
+  },
+  {
+   "id": "S18.core-release-deferred",
+   "kind": "row",
+   "text": "核の lock_release（VR 自身）も lock_gen_judge_held が deferred を返したら目印も世代も残して 1 を返す（missing/corrupt・他者の token の両方の枝）",
+   "mutation": "|| return 1 を外す"
+  },
+  {
+   "id": "S16.owner-extra",
+   "kind": "row",
+   "text": "kv の owner に呼び手の LOCK_OWNER_EXTRA の行を書く（墓でないとき）",
+   "mutation": "書かない"
+  },
+  {
+   "id": "S16.kv-tomb",
+   "kind": "row",
+   "text": "kv の墓の記録に tomb=1 を書く",
+   "mutation": "書かない"
   }
  ]
 }
