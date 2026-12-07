@@ -12,7 +12,8 @@ import path from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { enumerate, ENUM_FILES } from './lock-bash-fault-enum-4559';
-import { BASH_SCENARIOS, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
+import { BASH_SCENARIOS, definedRuleIds, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
+import { REGISTRY } from './lock-bash-fault-registry-4559';
 import {
   BASH_ONLY,
   checkEntries,
@@ -26,6 +27,10 @@ import {
   rowKey,
   rowsWithoutAnswerOrDisk,
   rowVerdict,
+  countMutants,
+  exceptionsWithoutReason,
+  MUTANT_EXCEPTIONS,
+  registryDiff,
   tableRows,
   unreachedAll,
   unresolved,
@@ -34,7 +39,7 @@ import {
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
 /** every row's verdict, written to dev-reports/ (when it exists) for the red list by cause (redirect 23 (5)) */
-const VERDICTS: Array<{ row: string; verdict: string[]; bash: unknown; checked: string[] }> = [];
+const VERDICTS: Array<{ row: string; verdict: string[]; bash: unknown; checked: string[]; hits: string[] }> = [];
 afterAll(() => {
   const dir = path.join(REPO, 'dev-reports');
   if (VERDICTS.length && fs.existsSync(dir)) fs.writeFileSync(path.join(dir, 'issue-4559-pr3b-verdicts-normal.json'), JSON.stringify(VERDICTS, null, 1));
@@ -571,17 +576,54 @@ describe('#4559 the bash fault table: completeness (design §3)', () => {
   it('KNOWN_DIVERGENCE is empty (after PR-3a2 #4796): every row is compared with the JS as it is', () => {
     expect(KNOWN_DIVERGENCE).toEqual([]);
   });
+
+  it('redirect 25 (2): every pinned wrong-answer exception says why; negative control: an empty reason', () => {
+    expect(exceptionsWithoutReason(MUTANT_EXCEPTIONS)).toEqual([]);
+    expect(exceptionsWithoutReason({ 'a b#1=EIO result': '  ' })).toEqual(['a b#1=EIO result']);
+  });
+
+  it('redirect 25 (4): every reading and exception rule defined is in the registry with a set of rows; negative controls', () => {
+    const ids = definedRuleIds();
+    expect(ids.filter((id) => !(REGISTRY[id]?.length > 0))).toEqual([]);
+    expect(Object.keys(REGISTRY).filter((id) => !ids.includes(id))).toEqual([]);
+    // the comparison names a rule on no row, a row more and a row fewer
+    const pinned = { a: ['r1', 'r2'], b: ['r3'] };
+    expect(registryDiff(pinned, new Map([['a', new Set(['r1', 'r2', 'r4'])]]))).toEqual(['a: +r4', 'b: on no row (pinned r3)']);
+    expect(
+      registryDiff(
+        pinned,
+        new Map([
+          ['a', new Set(['r1'])],
+          ['b', new Set(['r3'])],
+        ]),
+      ),
+    ).toEqual(['a: -r2']);
+  });
 });
 
 describe('#4559 the bash fault table: the rows (k = 1 and the last k)', () => {
   const rows = tableRows('ends');
+  // redirect 25 (4): the rules' rows; (2): the wrong answers generated per component, and the components seen
+  const hits = new Map<string, Set<string>>();
+  const counts = new Map<string, number>();
+  const seen = new Set<string>();
   it('has rows for every scened entry', () => {
     expect(new Set(rows.map((r) => r.entry)).size).toBe(Object.keys(BASH_SCENARIOS).length);
   });
   it.each(rows.map((r) => [rowKey(r), r] as const))('%s', (_key, r) => {
     const x = runRow(r);
     const v = rowVerdict(r, x);
-    VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked });
+    VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked, hits: x.hits });
+    for (const h of x.hits) hits.set(h, (hits.get(h) ?? new Set()).add(rowKey(r)));
+    countMutants(r, x, counts, seen);
     expect(v, JSON.stringify(x.bash)).toEqual([]);
+  });
+  it('redirect 25 (4): each rule took effect on the pinned set of rows (more or fewer is red, a rule on no row is red)', () => {
+    expect(registryDiff(REGISTRY, hits)).toEqual([]);
+  });
+  it('redirect 25 (2): every component the rows observe has wrong answers generated (counted)', () => {
+    const dir = path.join(REPO, 'dev-reports');
+    if (fs.existsSync(dir)) fs.writeFileSync(path.join(dir, 'issue-4559-pr3b-mutant-counts.json'), JSON.stringify(Object.fromEntries([...counts].sort()), null, 1));
+    expect([...seen].filter((c) => !(counts.get(c) ?? 0)).sort()).toEqual([]);
   });
 });

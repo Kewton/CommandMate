@@ -14,6 +14,8 @@ import {
   ENUM,
   REPO,
   mutantsGreen,
+  mutants,
+  componentOf,
   planOf,
   resolvedRun,
   rowsOf,
@@ -178,6 +180,42 @@ export function ratchet(now: Readonly<Record<string, readonly string[]>>, fixed:
  * Empty: every wrong answer of every row is red.
  */
 export const MUTANT_EXCEPTIONS: Readonly<Record<string, string>> = {};
+/**
+ * Redirect 25 (4): the registry compared — per rule, the rows it took effect on that are not pinned (+), the pinned ones
+ * it did not (−), and a pinned rule on no row.
+ */
+export function registryDiff(pinned: Readonly<Record<string, readonly string[]>>, now: ReadonlyMap<string, ReadonlySet<string>>): string[] {
+  const out: string[] = [];
+  for (const id of new Set([...Object.keys(pinned), ...now.keys()])) {
+    const p = new Set(pinned[id] ?? []);
+    const n = now.get(id) ?? new Set<string>();
+    if (!n.size) {
+      out.push(`${id}: on no row${p.size ? ` (pinned ${[...p].join(',')})` : ''}`);
+      continue;
+    }
+    for (const r of n) if (!p.has(r)) out.push(`${id}: +${r}`);
+    for (const r of p) if (!n.has(r)) out.push(`${id}: -${r}`);
+  }
+  return out.sort();
+}
+/** Redirect 25 (2): a pinned exception says why (an empty reason pins nothing — the test reads every reason). */
+export const exceptionsWithoutReason = (x: Readonly<Record<string, string>>): string[] =>
+  Object.entries(x)
+    .filter(([, why]) => why.trim().length === 0)
+    .map(([k]) => k);
+/**
+ * Redirect 25 (2): the wrong answers generated per component, counted over the rows (`answer:<kind>` for the answer's
+ * components, the disk's by componentOf), and the components the rows' disks and references have.
+ */
+export function countMutants(r: FaultRow, x: RowResult, counts: Map<string, number>, seen: Set<string>): void {
+  for (const m of mutants(r, x.run, x.ctx)) {
+    const c = /^disk[-~+]:(.*)$/.exec(m.kind)?.[1] ?? `answer:${m.kind}`;
+    counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  for (const d of [...x.run.disk, ...(x.ctx.js?.disk ?? x.ctx.res?.disk ?? [])]) seen.add(componentOf(d));
+  seen.add('answer:result');
+  if (x.run.unknown !== null) for (const k of ['answer:unnamed', 'answer:errno']) seen.add(k);
+}
 /** Redirect 23 (1): the rows whose path does not evaluate the answer and the disk (from the rules alone) */
 export const rowsWithoutAnswerOrDisk = (rows: readonly FaultRow[]): string[] =>
   rows
