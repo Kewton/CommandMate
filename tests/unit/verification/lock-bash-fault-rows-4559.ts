@@ -32,6 +32,8 @@ export interface Answer {
   disk: string[];
   /** the JS threw (#4288's form at the <lock>'s stage, read as not acquired by `jsThrown`) */
   thrown?: boolean;
+  /** the JS's / TS's refusal text, where a row's rule reads it (ROW_RULES form-4288) */
+  text?: string;
 }
 
 /** bash names an injected errno through lock_errno_text: a name without a text arm there is EUNKNOWN (#4288's vocabulary). */
@@ -148,7 +150,9 @@ export const END_WORD_MAP: ReadonlyArray<{
   sources: { bash: string; js: string };
 }> = [
   {
-    entries: ['lock_acquire', 'lock_acquire_path'],
+    // run_lock_acquire (redirect 14 D-1): bash's is lock_acquire_path, the TS's acquireRunLock is the core's
+    // acquireMachineLockSync and takes its throw (run-lock.ts:302〜316) — the same pair from the same two places
+    entries: ['lock_acquire', 'lock_acquire_path', 'run_lock_acquire'],
     bash: 'released',
     js: 'withdrawn',
     sources: {
@@ -197,7 +201,7 @@ export interface Scene {
     fault: (point: string, target?: string) => string | undefined,
     warn: (line: string) => void,
     arm: () => void,
-  ) => { result: string; unknown: string | null; thrown?: boolean };
+  ) => { result: string; unknown: string | null; thrown?: boolean; text?: string };
 }
 
 const ownerText = (kv: boolean, owner: Record<string, unknown>): string =>
@@ -515,6 +519,9 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
         return {
           result: r.ok ? 'acquired' : 'not acquired',
           unknown: u ? `${u[1]} ${u[2]}` : null,
+          ...(r.ok ? {} : { text: r.error }),
+          // the TS takes the core's throw and answers it as a refusal (run-lock.ts:314〜316: "ロックを作れない（<dir>）: <the thrown text>")
+          ...(!r.ok && r.error.startsWith('ロックを作れない（') ? { thrown: true } : {}),
         };
       }),
   },
@@ -659,7 +666,10 @@ export function runBashScene(scene: Scene, spec: string): Run {
 }
 
 /** The JS counterpart on a copy of the scene, the k-th `point` (counted once armed) answering `code`. */
-export function runJsScene(scene: Scene, plan: { point: string; k: number; code: string } | null): Answer & { reach: Map<string, number>; warned: string[] } {
+export function runJsScene(
+  scene: Scene,
+  plan: { point: string; k: number; code: string; span?: number } | null,
+): Answer & { reach: Map<string, number>; warned: string[] } {
   const b = freshBase('j');
   try {
     const root = path.join(b, 'locks');
@@ -674,7 +684,8 @@ export function runJsScene(scene: Scene, plan: { point: string; k: number; code:
       if (!armed) return undefined;
       const k = (reach.get(point) ?? 0) + 1;
       reach.set(point, k);
-      return plan && plan.point === point && plan.k === k ? plan.code : undefined;
+      // a REREAD row (ROW_RULES) injects the JS's every read of the same judgement: k … k + span − 1
+      return plan && plan.point === point && k >= plan.k && k < plan.k + (plan.span ?? 1) ? plan.code : undefined;
     };
     const warned: string[] = [];
     const a = (scene.js as NonNullable<Scene['js']>)(
@@ -763,3 +774,92 @@ export const KNOWN_DIVERGENCE: Array<{
     why: 'JS takeTicket lists the queue again and names nothing (before PR-3a2 B, 340a49f1e)',
   },
 ];
+
+// ------------------------------------------------------------------------------------------- the rows' rules
+
+/** machine-lock-sync.mjs's RELEASE_READ_TRIES, read from the source (a change of it is followed). */
+export const RELEASE_READ_TRIES: number = (() => {
+  const m = /\nconst RELEASE_READ_TRIES = (\d+);/.exec(fs.readFileSync(path.join(REPO, 'scripts/orchestrate/machine-lock-sync.mjs'), 'utf8'));
+  if (!m) throw new Error('RELEASE_READ_TRIES not found in machine-lock-sync.mjs');
+  return Number(m[1]);
+})();
+
+/** The holding of a scene whose entry was to release it, left as it was: the generation open, the <lock> the caller's. */
+export const HOLDING_KEPT = ['g000000000001 new -> caller open', 'lock none -> caller'];
+
+export type RowRuleKind = 'form-4288' | 'unnamed-4795' | 'reread' | 'bash-only';
+export interface RowRule {
+  entry: string;
+  points: readonly string[];
+  kind: RowRuleKind;
+  why: string;
+  sources: readonly string[];
+}
+
+/**
+ * The rows read by a rule of their own (redirect 14, the PM's disposition of D-2 … D-5). Each is for its entry and its
+ * points only; every other row is compared by `sameAnswer` (and END_WORD_MAP).
+ */
+export const ROW_RULES: readonly RowRule[] = [
+  {
+    entry: 'run_lock_acquire',
+    points: ['owner-pid'],
+    kind: 'form-4288',
+    why: "D-2: the TS run-lock's refusal at owner-pid is #4288's form — not taken, the disk unchanged, the text \"pid N is not this process\". owner-pid is a comparison in the core (ownerPid against process.pid), not an observation: the one unknown that occurs is EINVAL (another pid); EIO / ENOENT occur only by injection. Every value is still run (the answer and the disk compared).",
+    sources: [
+      'machine-lock-sync.mjs:1753〜1755 (owner-pid: the comparison)',
+      'run-lock.ts:318〜320 (the TS text)',
+      'docs/design/machine-lock-generation-4559.md:381 (naming is required of the chain\'s points; #4288\'s keep #4288\'s answer)',
+      'docs/design/verify-lock-holder-group-4288.md:323 (owner-pid is #4288\'s point)',
+    ],
+  },
+  {
+    entry: 'run_lock_release',
+    points: ['end-link', 'end-tmp', 'gen-tmp-mkdir', 'holder-read'],
+    kind: 'unnamed-4795',
+    why: "D-3 (#4795, the TS's defect, P3): the TS run-lock names nothing of the chain's unknown on its release — acquireRunLock passes no warn to the core and its release turns a throw into deferred. Fixed here as it is: the answer and the disk must match bash's, and the TS must name nothing (when #4795 names them, these rows go red and are rewritten there).",
+    sources: ['run-lock.ts:302〜313 (no warn passed)', 'machine-lock-sync.mjs:1706 (the core\'s default warn does nothing)', 'run-lock.ts:336〜342 (release: a throw is deferred)'],
+  },
+  ...(['lock_release', 'lock_release_held', 'run_lock_release'] as const).map(
+    (entry): RowRule => ({
+      entry,
+      points: ['release-owner'],
+      kind: 'reread',
+      why: "D-4 (REREAD, design v4 §2.4.1): the JS's release() reads release-owner up to RELEASE_READ_TRIES times in one call (#4558); bash reads it once. The JS is injected at every read of the judgement (k … k + RELEASE_READ_TRIES − 1): both answer deferred, the <lock> and the generation kept, the point named.",
+      sources: ['machine-lock-sync.mjs:2077〜2078 (the reads)', 'machine-lock-sync.mjs:94 (RELEASE_READ_TRIES)'],
+    }),
+  ),
+  {
+    entry: 'lock_release_held',
+    points: ['pid'],
+    kind: 'bash-only',
+    why: "D-5: kill -0 of the caller's own $$ (machine-lock.sh:357, the main shell removes its own record only when it is shown alive): the JS compares process.pid and observes nothing. The bash row is checked by the general rule: the holder is not mistaken, the <lock> and the generation stay (HOLDING_KEPT), no second holder.",
+    sources: ['scripts/lib/machine-lock.sh:357'],
+  },
+];
+export const ruleOf = (r: { entry: string; point: string }): RowRule | undefined => ROW_RULES.find((x) => x.entry === r.entry && x.points.includes(r.point));
+/** How many of the JS's reads a row injects (REREAD: every read of the judgement). */
+export const jsSpan = (r: { entry: string; point: string }): number => (ruleOf(r)?.kind === 'reread' ? RELEASE_READ_TRIES : 1);
+
+/** A row's verdict: the bash run against the JS's (null for a bash-only row or entry), through the row's rule. */
+export function judgeRow(r: FaultRow, b: Answer, j: Answer | null): { ok: boolean; why: string } {
+  const rule = ruleOf(r);
+  const same = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(mappedJsDisk(r.entry, y));
+  switch (rule?.kind) {
+    case 'bash-only':
+      return { ok: JSON.stringify(b.disk) === JSON.stringify(HOLDING_KEPT), why: `${rule.kind}: disk ${JSON.stringify(b.disk)}` };
+    case 'form-4288':
+      if (!j) return { ok: false, why: 'form-4288 without the JS' };
+      return {
+        ok: same(b, j) && b.result === 'not acquired' && b.unknown?.split(' ')[0] === r.point && /\bpid \d+ is not this process\b/.test(j.text ?? ''),
+        why: `form-4288: bash ${b.result}|${b.unknown} js ${j.result}|${j.text ?? ''}`,
+      };
+    case 'unnamed-4795':
+      if (!j) return { ok: false, why: 'unnamed-4795 without the JS' };
+      if (b.unknown === null) return { ok: sameAnswer(b, j, r.entry), why: 'unnamed-4795 (bash names nothing: compared as any row)' };
+      return { ok: same(b, j) && b.unknown.split(' ')[0] === r.point && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
+    default:
+      if (!j) return { ok: false, why: 'no JS to compare with' };
+      return { ok: sameAnswer(b, j, r.entry), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
+  }
+}
