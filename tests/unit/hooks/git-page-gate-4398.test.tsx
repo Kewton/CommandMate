@@ -10,6 +10,12 @@
  * (negative control); outside a page it is as before. Expectations: `./git-page-gate-4398.oracle.ts`.
  *
  * Positive control: before #4398 every `refuse` row is red (the write was sent and its answer shown).
+ * 再指示 1: two more answers of the gate — `refuse-in-gate` (allowed at the press, the 401 taken just before
+ * the request leaves: the gate's own refusal and the caller's catch) and `recreated-after-press` (the page
+ * made again between the press and the request: the press's token decides, as 1c's T8) — and the flags
+ * watched over every render of the press (a refused press moves none of them, not only its last value).
+ * Both are made with the real gate: `fetchForHandoffPage` is wrapped only to make the event happen right
+ * before it runs.
  *
  * The files under `src/hooks` matching /fetchForHandoffPage\(/ (the table contract's `writers`) are pinned
  * below against the oracle's `HOOK_GATE_WRITERS`: page-owned-reads, useBranches, useChanges, useDangerZone,
@@ -21,6 +27,21 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
+
+/** What happens right before the page's gate runs (the row's event between the press and the request). */
+const gateEvent = vi.hoisted(() => ({ before: null as null | (() => void) }));
+vi.mock('@/lib/handoff/page-owner', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/handoff/page-owner')>();
+  return {
+    ...actual,
+    fetchForHandoffPage: (...args: Parameters<typeof actual.fetchForHandoffPage>) => {
+      const before = gateEvent.before;
+      gateEvent.before = null;
+      before?.();
+      return actual.fetchForHandoffPage(...args);
+    },
+  };
+});
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { useBranches } from '@/hooks/useBranches';
@@ -35,6 +56,7 @@ import {
   registerHandoffPage,
   reportHandoffPageResponse,
   resetHandoffRegistryForTests,
+  unregisterHandoffPage,
   type HandoffPageRegistration,
 } from '@/lib/handoff/page-registration';
 import type { HandoffPageOwner } from '@/lib/handoff/page-owner';
@@ -44,6 +66,7 @@ import {
   GATED_WRITE_SITES,
   GIT_WRITES,
   HOOK_GATE_WRITERS,
+  REFUSED_ANSWERS,
   TYPED_COMMIT_MESSAGE,
   gitPageGateOracle,
   type GateAnswer,
@@ -88,6 +111,8 @@ function installFetch(answer: GateAnswer) {
 }
 
 interface Pressed {
+  /** The hook's flags as each render showed them (busy・committing・progress・errors・the message). */
+  history: string[];
   failed: () => boolean;
   /** The success's reload, beside the hook's own list re-read (counted from the reads). */
   cascaded: () => boolean;
@@ -100,6 +125,11 @@ interface Pressed {
 /** Draws the row's hook (under the page's holder, or outside any page) and returns its press. */
 function draw(write: GitWrite, owner: HandoffPageOwner | null): Pressed {
   const cascade = vi.fn(async () => undefined);
+  const history: string[] = [];
+  const seen = <R,>(result: R, flags: (r: R) => unknown[]): R => {
+    history.push(JSON.stringify(flags(result)));
+    return result;
+  };
   const wrapper = ({ children }: { children?: React.ReactNode }) =>
     owner ? <HandoffPageOwnerContext.Provider value={owner}>{children}</HandoffPageOwnerContext.Provider> : <>{children}</>;
   const called = () => cascade.mock.calls.length > 0;
@@ -107,8 +137,12 @@ function draw(write: GitWrite, owner: HandoffPageOwner | null): Pressed {
     case 'checkout':
     case 'branch-create':
     case 'branch-delete': {
-      const { result } = renderHook(() => useBranches(W, { onCheckoutCascade: cascade }), { wrapper });
+      const { result } = renderHook(
+        () => seen(useBranches(W, { onCheckoutCascade: cascade }), (r) => [r.branchBusy, r.branchActionError]),
+        { wrapper },
+      );
       return {
+        history,
         failed: () => result.current.branchActionError !== null,
         cascaded: called,
         commitMessage: () => null,
@@ -124,9 +158,21 @@ function draw(write: GitWrite, owner: HandoffPageOwner | null): Pressed {
     case 'stage':
     case 'unstage':
     case 'commit': {
-      const { result } = renderHook(() => useChanges(W, { onWorkingDiff: () => undefined, onCommitted: cascade }), { wrapper });
+      const { result } = renderHook(
+        () =>
+          seen(useChanges(W, { onWorkingDiff: () => undefined, onCommitted: cascade }), (r) => [
+            r.opBusy,
+            r.committing,
+            r.stagedError,
+            r.changesCommitError,
+            r.commitMessage,
+            r.amend,
+          ]),
+        { wrapper },
+      );
       if (write === 'commit') act(() => result.current.setCommitMessage(TYPED_COMMIT_MESSAGE));
       return {
+        history,
         failed: () => (write === 'commit' ? result.current.changesCommitError : result.current.stagedError) !== null,
         cascaded: called,
         commitMessage: () => (write === 'commit' ? result.current.commitMessage : null),
@@ -141,8 +187,13 @@ function draw(write: GitWrite, owner: HandoffPageOwner | null): Pressed {
     }
     case 'reset':
     case 'revert': {
-      const { result } = renderHook(() => useDangerZone(W, { onHeadMoved: cascade }), { wrapper });
+      const { result } = renderHook(
+        () =>
+          seen(useDangerZone(W, { onHeadMoved: cascade }), (r) => [r.dangerBusy, r.dangerActionError, r.dangerConflictNotice]),
+        { wrapper },
+      );
       return {
+        history,
         failed: () => result.current.dangerActionError !== null,
         cascaded: called,
         commitMessage: () => null,
@@ -152,8 +203,20 @@ function draw(write: GitWrite, owner: HandoffPageOwner | null): Pressed {
       };
     }
     case 'network-push': {
-      const { result } = renderHook(() => useGitPaneNetworkOps(W, { onCascade: cascade }), { wrapper });
+      const { result } = renderHook(
+        () =>
+          seen(useGitPaneNetworkOps(W, { onCascade: cascade }), (r) => [
+            r.operation,
+            r.progressState,
+            r.error,
+            r.errorReason,
+            r.conflict,
+            r.conflictFiles,
+          ]),
+        { wrapper },
+      );
       return {
+        history,
         failed: () => result.current.progressState === 'error',
         cascaded: called,
         commitMessage: () => null,
@@ -162,8 +225,12 @@ function draw(write: GitWrite, owner: HandoffPageOwner | null): Pressed {
       };
     }
     default: {
-      const { result } = renderHook(() => useStash(W, { onStashMutated: cascade }), { wrapper });
+      const { result } = renderHook(
+        () => seen(useStash(W, { onStashMutated: cascade }), (r) => [r.stashBusy, r.stashActionError, r.stashConflictNotice]),
+        { wrapper },
+      );
       return {
+        history,
         failed: () => result.current.stashActionError !== null,
         cascaded: called,
         commitMessage: () => null,
@@ -191,13 +258,32 @@ function lapse(registration: HandoffPageRegistration): void {
 async function runRow(row: { write: GitWrite; gate: GateAnswer; place: PagePlace }): Promise<GitGateObservation> {
   const { sent, reads } = installFetch(row.gate);
   const registration = row.place === 'page' ? registerHandoffPage(W) : null;
-  const owner: HandoffPageOwner | null = registration ? { current: registration } : null;
+  // The page's holder: a stable object whose `current` names the registration the page holds now.
+  const owner: { current: HandoffPageRegistration | null } | null = registration ? { current: registration } : null;
   const hook = draw(row.write, owner);
   await settle();
   if (row.gate === 'refuse' && registration) lapse(registration);
+  if (row.gate === 'refuse-in-gate' && registration) {
+    // Allowed at the press; another entry's 401 is taken right before the request leaves.
+    gateEvent.before = () => reportHandoffPageResponse(beginHandoffPageRequest(registration), { status: 401 });
+  }
+  if (row.gate === 'recreated-after-press' && registration && owner) {
+    // After the press, before the request: the page is made again (its holder names a new registration).
+    gateEvent.before = () => {
+      unregisterHandoffPage(registration);
+      owner.current = registerHandoffPage(W);
+    };
+  }
   const readsBefore = reads.length;
+  const before = hook.history[hook.history.length - 1];
+  const rendersBefore = hook.history.length;
+  // The press's synchronous part renders on its own (its busy flag shows), then the request settles.
+  let pressing: Promise<unknown> | void = undefined;
+  act(() => {
+    pressing = hook.press();
+  });
   await act(async () => {
-    await hook.press();
+    await pressing;
   });
   await settle();
   await settle();
@@ -207,10 +293,12 @@ async function runRow(row: { write: GitWrite; gate: GateAnswer; place: PagePlace
     failed: hook.failed(),
     reloaded: hook.cascaded() || listReadAgain,
     commitMessage: hook.commitMessage(),
+    touched: hook.history.slice(rendersBefore).some((flags) => flags !== before),
   };
 }
 
 beforeEach(() => {
+  gateEvent.before = null;
   resetHandoffRegistryForTests();
   resetHandoffStoreForTests();
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -227,14 +315,19 @@ defineTableTest<GitGateObservation>({
   name: '[#4398 a1] a Git write of the page goes through its gate',
   axes: {
     write: { values: GIT_WRITES, neutral: 'checkout' },
-    gate: { values: ['allow', 'refuse', '500', 'no-response'], neutral: 'allow' },
+    gate: { values: ['allow', 'refuse', 'refuse-in-gate', 'recreated-after-press', '500', 'no-response'], neutral: 'allow' },
     place: {
       values: ['page', 'outside'],
       neutral: 'page',
       alike: [{ value: 'outside', reason: '陰性対照: ページの外（owner なし）は口が無く、今までどおり（許された行と同じ答え）' }],
     },
   },
-  exclude: [{ when: (row) => row.place === 'outside' && row.gate === 'refuse', reason: 'ページの外には口が無く、拒否が起きない' }],
+  exclude: [
+    {
+      when: (row) => row.place === 'outside' && REFUSED_ANSWERS.includes(row.gate as GateAnswer),
+      reason: 'ページの外には口も登録も無く、拒否・作り直しが起きない',
+    },
+  ],
   oracle: gitPageGateOracle,
   run: (row: TableRow) => runRow(row as { write: GitWrite; gate: GateAnswer; place: PagePlace }),
 });
@@ -256,6 +349,36 @@ describe('[#4398 a1] around the table', () => {
     expect(sent).toEqual([]);
     expect(result.current.progressState).toBe('idle');
     expect(cascade).not.toHaveBeenCalled();
+  });
+
+  it('commit and push: refused (at the press or in the gate) pushes nothing; allowed, it pushes once', async () => {
+    const pushes: Record<string, number> = {};
+    for (const gate of ['allow', 'refuse', 'refuse-in-gate'] as const) {
+      installFetch('allow');
+      resetHandoffRegistryForTests();
+      const registration = registerHandoffPage(W);
+      const wrapper = ({ children }: { children?: React.ReactNode }) => (
+        <HandoffPageOwnerContext.Provider value={{ current: registration }}>{children}</HandoffPageOwnerContext.Provider>
+      );
+      const { result, unmount } = renderHook(
+        () => useChanges(W, { onWorkingDiff: () => undefined, onCommitted: async () => undefined }),
+        { wrapper },
+      );
+      act(() => result.current.setCommitMessage(TYPED_COMMIT_MESSAGE));
+      await settle();
+      if (gate === 'refuse') lapse(registration);
+      if (gate === 'refuse-in-gate') {
+        gateEvent.before = () => reportHandoffPageResponse(beginHandoffPageRequest(registration), { status: 401 });
+      }
+      const push = vi.fn(async () => undefined);
+      await act(async () => {
+        await result.current.commitAndPush(push);
+      });
+      pushes[gate] = push.mock.calls.length;
+      expect(result.current.changesCommitError).toBeNull();
+      unmount();
+    }
+    expect(pushes).toEqual({ allow: 1, refuse: 0, 'refuse-in-gate': 0 });
   });
 
   it('a refused press keeps the failure the person already sees (nothing is touched)', async () => {

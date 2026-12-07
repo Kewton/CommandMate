@@ -9,8 +9,14 @@
  *
  * - allowed (`allow`): one request, the same URL・method・headers・body as before (invariant 1); the success
  *   reloads what it reloaded; no failure; the commit message is cleared.
- * - refused (`refuse`: another entry took a 401, the page may not start a new operation): nothing is sent,
- *   no failure is shown, nothing is reloaded as a success, the commit message is kept (invariants 2・6).
+ * - refused (`refuse`: another entry took a 401 before the press, the page may not start a new operation):
+ *   nothing is sent, no failure is shown, nothing is reloaded as a success, the commit message is kept, and
+ *   no flag of the hook (busy・committing・progress・errors) moves at all during the press (invariants 2・6).
+ * - refused in the gate (`refuse-in-gate`: allowed at the press, the 401 taken between the press and the
+ *   request leaving) and the page made again after the press (`recreated-after-press`: the press's
+ *   registration decides — 1c's T8): as `refuse` — nothing sent, no failure, nothing reloaded, the message
+ *   kept, the network ops not re-synced and idle — except that the press had begun (its busy flag came and
+ *   went: `touched`).
  * - an ordinary failure (`500`, `no-response`): the request leaves as before and the failure is shown as
  *   before (invariant 3, the negative control); the network ops re-sync after every settle (DR1-009), the
  *   others reload nothing.
@@ -32,7 +38,10 @@ export type GitWrite =
   | 'stash-apply'
   | 'stash-drop';
 
-export type GateAnswer = 'allow' | 'refuse' | '500' | 'no-response';
+export type GateAnswer = 'allow' | 'refuse' | 'refuse-in-gate' | 'recreated-after-press' | '500' | 'no-response';
+
+/** The answers where the page's gate refuses the request (nothing is sent). */
+export const REFUSED_ANSWERS: readonly GateAnswer[] = ['refuse', 'refuse-in-gate', 'recreated-after-press'];
 export type PagePlace = 'page' | 'outside';
 
 export const GIT_WRITES: readonly GitWrite[] = [
@@ -72,6 +81,11 @@ export interface GitGateObservation {
   reloaded: boolean;
   /** For `commit`: the commit message after the press (`null` for the other rows). */
   commitMessage: string | null;
+  /**
+   * Some render during or after the press showed a flag of the hook (busy・committing・the network ops'
+   * operation and progress・the error and conflict fields・the commit message) other than before it.
+   */
+  touched: boolean;
 }
 
 const JSON_TYPE = 'application/json';
@@ -106,7 +120,7 @@ export const TYPED_COMMIT_MESSAGE = 'the message';
 export function gitPageGateOracle(table: Record<string, unknown>): GitGateObservation {
   const write = table.write as GitWrite;
   const gate = table.gate as GateAnswer;
-  const refused = gate === 'refuse';
+  const refused = REFUSED_ANSWERS.includes(gate);
   const network = write === 'network-push';
   const commitMessage = write === 'commit' ? (gate === 'allow' ? '' : TYPED_COMMIT_MESSAGE) : null;
   return {
@@ -114,6 +128,7 @@ export function gitPageGateOracle(table: Record<string, unknown>): GitGateObserv
     failed: gate === '500' || gate === 'no-response',
     reloaded: network ? !refused : gate === 'allow',
     commitMessage,
+    touched: gate !== 'refuse',
   };
 }
 
