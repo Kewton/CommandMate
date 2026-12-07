@@ -355,7 +355,7 @@ CLI は送り手の種類を次の順に読み、最初に当たったものを�
 
 > **プロンプトの答えの API の送信の操作の鍵（Issue #4684）**: `POST /api/worktrees/<id>/prompt-response`・`/respond` の本文も、同じ任意の欄 `operationKey` を取ります。同じ鍵の 2 本目の答えは打鍵の API と同じです（1 回目の答えに `replayed: true`、処理中の待ち切れは 409 `SEND_OPERATION_IN_PROGRESS`、別の本文・別の route の同じ鍵は 409 `SEND_OPERATION_KEY_CONFLICT`・`sendOutcome: "not_sent"`、形の違う鍵は 400）。`commandmate respond` は鍵を送らず、答えは今までどおりです。`/prompt-response/strict` は鍵を取りません。
 
-> **送信の操作の鍵の既知の限界（Issue #4714）**: worktree の行が消えた後の同じ鍵の再送は 404 で、先の答えは再掲されない（`/respond` を除く各 route は worktree の確認の後で鍵を取るため。存在しない id が鍵の枠を食わないための並び）。route が答えを返さずに終わった場合、鍵は 500・`sendOutcome: unknown`（本文『The request ended with no answer』）で 10 分残り、同じ鍵の再送には同じ答えが `replayed: true` で返る。届いたかは分からないものとして読まれる（#4673 の E3 の設計）。
+> **送信の操作の鍵の既知の限界（Issue #4714）**: worktree の行が消えた後の同じ鍵の再送は 404 で、先の答えは再掲されない（`/respond` を除く各 route は worktree の確認の後で鍵を取るため。存在しない id が鍵の枠を食わないための並び）。`/send` を除く 5 route（`/prompt-response`・`/respond`・`/direct-input`・`/special-keys`・`/interrupt`）が答えを返さずに終わった場合、鍵は 500・`sendOutcome: unknown`（本文『The request ended with no answer』）で最長 10 分（鍵は合わせて 1000 件まで）残り、同じ鍵の再送には同じ答えが `replayed: true` で返る。届いたかは分からないものとして読まれる（#4673 の E3 の設計）。`/send` は送信の処理に入った後に答えなしで終わると 500 `Failed to send message`・`sendOutcome: unknown` で同じく最長 10 分（1000 件まで）残り、入る前なら `sendOutcome: not_sent` で鍵が解放される。
 
 > **注意**: #4449 より前のサーバーに新しい CLI でつなぐと、書き込みの API が方針を判定しないため、断られる送信でもタスクやロールの設定が書かれてから `/send` が 409（exit 33）で断ることがあります。CLI とサーバーは同じ版にそろえてください。
 

@@ -419,7 +419,7 @@ sequenceDiagram
    409 `SEND_OPERATION_IN_PROGRESS` を「途中まで届いたかも」（`partial`）と読む。鍵の無い要求（CLI の
    `commandmate respond`・古い画面）と `/prompt-response/strict`（CLI だけが呼び、自分の `operationId` で重複を
    止める）は今までどおり。
-   既知の限界（Issue #4714）: worktree の行が消えた後の同じ鍵の再送は 404 で、先の答えは再掲されない（`/respond` を除く各 route は worktree の確認の後で鍵を取るため。存在しない id が鍵の枠を食わないための並び）。route が答えを返さずに終わった場合、鍵は 500・`sendOutcome: unknown`（本文『The request ended with no answer』）で 10 分残り、同じ鍵の再送には同じ答えが `replayed: true` で返る。届いたかは分からないものとして読まれる（#4673 の E3 の設計）。
+   既知の限界（Issue #4714）: worktree の行が消えた後の同じ鍵の再送は 404 で、先の答えは再掲されない（`/respond` を除く各 route は worktree の確認の後で鍵を取るため。存在しない id が鍵の枠を食わないための並び）。`/send` を除く 5 route（`/prompt-response`・`/respond`・`/direct-input`・`/special-keys`・`/interrupt`）が答えを返さずに終わった場合、鍵は 500・`sendOutcome: unknown`（本文『The request ended with no answer』）で最長 10 分（鍵は合わせて 1000 件まで）残り、同じ鍵の再送には同じ答えが `replayed: true` で返る。届いたかは分からないものとして読まれる（#4673 の E3 の設計）。`/send` は送信の処理に入った後に答えなしで終わると 500 `Failed to send message`・`sendOutcome: unknown` で同じく最長 10 分（1000 件まで）残り、入る前なら `sendOutcome: not_sent` で鍵が解放される。
 1. `sendUserMessage()`（`src/lib/session/send-user-message.ts`）が
    前回応答の確定 → 重複ガード → `ICLITool.sendMessage()` → `chat_messages` への
    user 行 INSERT → `broadcastMessage('message')` → `startPolling()` を順に行う。
