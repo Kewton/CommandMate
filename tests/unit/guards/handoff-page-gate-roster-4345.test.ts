@@ -10,7 +10,9 @@
  * `page-gate-k1-4345` T5–T7. Issue #4398 a1: the Git pane's writes are entries now (the rows `#4398 Git`,
  * run by the table `git-page-gate-4398`: refused → not sent, nothing shown; allowed → the same request).
  * Issue #4398 a2: the timers' writes and the session note's save are entries too (the rows `#4398 timers`
- * and `#4398 note`, run by the table `timer-notes-page-gate-4398`).
+ * and `#4398 note`, run by the table `timer-notes-page-gate-4398`). Issue #4398 a3: OpenCode's session
+ * run, share, unshare and the diff's revert・restore are entries too (the rows `#4398 OpenCode`, run by the
+ * table `opencode-page-gate-4398`).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
@@ -73,6 +75,9 @@ const ROSTER: ReadonlyArray<readonly [string, string, string]> = [
   ['#4398 note save (PC split・TerminalSplitPane)', `${C}/timer-notes-page-gate-4398.test.tsx`, 'the PC note kept after a refusal in the gate is saved by the next Enter'],
   ['#4398 note save (phone, the same save)', `${C}/timer-notes-page-gate-4398.test.tsx`, 'the phone’s note (the same save)'],
   ['#4398 timers and note: the table (refused・allowed・500・no response・outside a page)', `${C}/timer-notes-page-gate-4398.test.tsx`, "'[#4398 a2] a timer or note write of the page goes through its gate'"],
+  ['#4398 OpenCode session run (new・list・fork) and share・unshare (OpencodeSessionControls)', `${C}/opencode-page-gate-4398.test.tsx`, '<OpencodeSessionControls worktreeId={W} cliToolId="opencode" instanceId={INSTANCE} onActionComplete={complete} />'],
+  ['#4398 OpenCode diff revert・restore (OpencodeTurnDiffPanel)', `${C}/opencode-page-gate-4398.test.tsx`, '<OpencodeTurnDiffPanel worktreeId={W} cliToolId="opencode" instanceId={INSTANCE}'],
+  ['#4398 OpenCode: the table (refused・allowed・500・no response・outside a page)', `${C}/opencode-page-gate-4398.test.tsx`, "'[#4398 a3] an OpenCode write of the page goes through its gate'"],
   ['T10 every page-owned write goes through the gate', `${T}/guards/handoff-page-write-gate-4345.test.ts`, 'every page-owned write outside the named exceptions'],
 ];
 
