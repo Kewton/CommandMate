@@ -18,7 +18,8 @@
  * (none: a read); R2 — anything else (a parameter, an import, an expression) is a write whose method
  * cannot be read (the safe side: through the gate, or an exception with its reason). Before, a
  * `fetch(url, init)` whose `init` the caller filled (`useStash`'s push / pop / apply / drop) was not
- * counted. The Git hooks (#4398 a1) go through the gate and are no longer exceptions.
+ * counted. The Git hooks (#4398 a1) go through the gate and are no longer exceptions; nor are the timers
+ * and the session note (#4398 a2: TimerPane・TimerEditDialog・TerminalSplitPane).
  *
  * Controls: a raw POST, a write `fetchApiResponse` without `beforeFetch` and a direct
  * `worktreeApi.sendMessage(` are found; the gateway's calls, a GET and a comment are not.
@@ -189,13 +190,11 @@ export function pageWriteFindings(source: string): WriteFinding[] {
 const EXCEPTIONS: Record<string, { count: number; reason: string }> = {
   // Not a write: a POST that only renders, reported as a read (`beginHandoffPageResponseReport` kind read).
   'src/components/worktree/FilePanelContent.tsx': { count: 1, reason: 'MARP の描画（副作用の無い POST＝read）' },
-  // 1d (PM's disposition (a)): timers, OpenCode's session, the description and notes, memos. Git went
-  // through the gate in #4398 a1 (useBranches・useChanges・useDangerZone・useGitPaneNetworkOps・useStash).
+  // 1d (PM's disposition (a)): OpenCode's session, the description, memos. Git went through the gate in
+  // #4398 a1 (useBranches・useChanges・useDangerZone・useGitPaneNetworkOps・useStash); the timers
+  // (TimerPane・TimerEditDialog) and the session note (TerminalSplitPane's useSessionNote) in #4398 a2.
   'src/components/worktree/OpencodeSessionControls.tsx': { count: 3, reason: '1d: OpenCode のセッション（share・session）' },
   'src/components/worktree/OpencodeTurnDiffPanel.tsx': { count: 1, reason: '1d: OpenCode のセッション（diff）' },
-  'src/components/worktree/TerminalSplitPane.tsx': { count: 1, reason: '1d: インスタンスのメモ（notes の PUT。説明の編集の系統）' },
-  'src/components/worktree/TimerPane.tsx': { count: 2, reason: '1d: タイマー' },
-  'src/components/worktree/timers/TimerEditDialog.tsx': { count: 1, reason: '1d: タイマー' },
   'src/components/worktree/MemoPane.tsx': { count: 4, reason: '1d: メモ（memoApi）' },
   'src/components/worktree/WorktreeDetailSubComponents.tsx': { count: 1, reason: '1d: 説明の編集（worktreeApi.updateDescription）' },
   'src/components/roles/InstanceRolesSection.tsx': { count: 1, reason: '1d: ロールの保存（roleApi は scope 外の api-client-agent-roles。口を受ける形が要る）' },

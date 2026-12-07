@@ -55,6 +55,14 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/DropdownMenu';
 import { useOptionalWorktreesCacheContext } from '@/components/providers/WorktreesCacheProvider';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+  type HandoffPageOperation,
+} from '@/lib/handoff/page-owner';
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
@@ -161,9 +169,16 @@ export interface SessionNoteValue {
 /** Issue #4221: why a save did not land. */
 export type SessionNoteSaveFailure = 'rejected' | 'conflict' | 'failed';
 
-/** Issue #4221: what {@link SessionNoteHandle.save} settles to. */
+/**
+ * Issue #4221: what {@link SessionNoteHandle.save} settles to.
+ *
+ * Issue #4398 (a2): `not-sent` — the page's gate refused the save (another entry of the page took a 401):
+ * nothing was sent and nothing is to be told. Not a failure: no reason is shown and the editor is not opened
+ * again; the draft is kept for the next open (`baseVersion`: the version it names).
+ */
 export type SessionNoteSaveResult =
   | { ok: true }
+  | { ok: false; reason: 'not-sent'; baseVersion: number | undefined }
   | {
       ok: false;
       reason: SessionNoteSaveFailure;
@@ -192,7 +207,8 @@ interface NoteTarget {
 
 interface PendingNoteReopen extends NoteTarget {
   draft: string;
-  reason: SessionNoteSaveFailure;
+  /** Issue #4398 (a2): null — a draft the page's gate did not send, kept without a reason (and without the event). */
+  reason: SessionNoteSaveFailure | null;
   /** What the reopened editor's next save names (see {@link SessionNoteSaveResult}). */
   baseVersion: number | undefined;
 }
@@ -312,8 +328,15 @@ export interface SessionNoteHandle {
    *
    * `edit.baseVersion` is the version the edit started from (review P2-2); left
    * out, the phone's open editor's, else the list's latest.
+   *
+   * Issue #4398 (a2): `operation` is the press's token (`beginHandoffPageOperation`) when the caller took
+   * it at the press; left out, the save is the press and takes it itself. Sent through the page's gate.
    */
-  save: (text: string, edit?: { baseVersion: number | undefined }) => Promise<SessionNoteSaveResult>;
+  save: (
+    text: string,
+    edit?: { baseVersion: number | undefined },
+    operation?: HandoffPageOperation,
+  ) => Promise<SessionNoteSaveResult>;
 }
 
 /** Issue #4221: how a surface wants a failed save handed back. */
@@ -355,6 +378,8 @@ export function useSessionNote(
   const cache = useOptionalWorktreesCacheContext();
   const worktrees = cache?.worktrees;
   const refresh = cache?.refresh;
+  // Issue #4398 (a2): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   const stored = useMemo(
     () => readSessionNote(worktrees, worktreeId, instanceId),
@@ -414,15 +439,15 @@ export function useSessionNote(
   }, [override, stored]);
 
   const save = useCallback(
-    async (raw: string, edit?: { baseVersion: number | undefined }): Promise<SessionNoteSaveResult> => {
+    async (
+      raw: string,
+      edit?: { baseVersion: number | undefined },
+      operation?: HandoffPageOperation,
+    ): Promise<SessionNoteSaveResult> => {
       const text = normalizeSessionNoteInput(raw);
       if (Array.from(text).length > SESSION_NOTE_MAX_LENGTH) {
         return { ok: false, reason: 'rejected', baseVersion: edit ? edit.baseVersion : stored?.version };
       }
-      setOverride({
-        value: text.length > 0 ? { text, updatedAt: Date.now() } : null,
-        base: stored,
-      });
       // Issue #4221: name the version this edit started from, so a write somebody
       // (or an agent's `mem now`) made meanwhile is reported rather than overwritten.
       // The version is the one the edit started from (review P2-2): the caller's,
@@ -430,6 +455,25 @@ export function useSessionNote(
       const target: NoteTarget = { worktreeId, instanceId };
       const phoneBase = reopenOnFailure && sameTarget(phoneNoteEditBase, target) ? phoneNoteEditBase : null;
       const baseVersion = edit ? edit.baseVersion : phoneBase ? phoneBase.version : stored?.version;
+      // Issue #4398 (a2): the save is an operation of the page. Not sent by its gate (another entry took a
+      // 401), nothing happens: no reason, the editor not opened again. The phone's editor (closed at Enter,
+      // holding its own text) finds the draft at its next open — left without the event.
+      const notSent = (): SessionNoteSaveResult => {
+        if (
+          reopenOnFailure &&
+          sameTarget(targetRef.current, target) &&
+          sameTarget(phoneNoteTarget, target)
+        ) {
+          pendingNoteReopen = { ...target, draft: raw, reason: null, baseVersion };
+        }
+        return { ok: false, reason: 'not-sent', baseVersion };
+      };
+      const pressed = operation ?? beginHandoffPageOperation(handoffOwner);
+      if (!pressed.mayStart()) return notSent();
+      setOverride({
+        value: text.length > 0 ? { text, updatedAt: Date.now() } : null,
+        base: stored,
+      });
       const fail = (reason: SessionNoteSaveFailure, next: number | undefined = baseVersion): SessionNoteSaveResult => {
         // Drop the optimistic value: falling back to the stored note is the
         // honest thing to show. The draft is the caller's, or the phone's below.
@@ -449,7 +493,8 @@ export function useSessionNote(
         return { ok: false, reason, baseVersion: next };
       };
       try {
-        const response = await fetch(
+        const response = await fetchForHandoffPage(
+          handoffOwner,
           `/api/worktrees/${encodeURIComponent(worktreeId)}/instances/notes`,
           {
             method: 'PUT',
@@ -458,6 +503,7 @@ export function useSessionNote(
               baseVersion === undefined ? { instanceId, text } : { instanceId, text, baseVersion },
             ),
           },
+          handoffPageOperationOptions(pressed),
         );
         if (!response.ok) {
           if (response.status === 409) {
@@ -471,11 +517,16 @@ export function useSessionNote(
         }
         await refresh?.();
         return { ok: true };
-      } catch {
+      } catch (err) {
+        if (isHandoffPageOperationRefused(err)) {
+          // Not sent (the gate refused it after the press): the optimistic value goes, nothing is told.
+          setOverride(null);
+          return notSent();
+        }
         return fail('failed');
       }
     },
-    [instanceId, refresh, reopenOnFailure, stored, worktreeId],
+    [handoffOwner, instanceId, refresh, reopenOnFailure, stored, worktreeId],
   );
 
   return { note: override ? override.value : stored, save };
@@ -802,6 +853,10 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   const { note: sessionNote, save: saveSessionNote } = useSessionNote(worktreeId, instanceId, {
     reopenOnFailure: false,
   });
+  // Issue #4398 (a2): the page's registration holder; the note's Enter is a press of the page.
+  const handoffOwner = useHandoffPageOwner();
+  // Issue #4398 (a2): a draft the page's gate did not send, kept in `noteDraft` for the next open.
+  const noteDraftKeptRef = useRef(false);
   const [noteEditing, setNoteEditing] = useState(false);
   // Issue #4221: why the last save did not land; the draft stays in `noteDraft`.
   const [noteError, setNoteError] = useState<SessionNoteSaveFailure | null>(null);
@@ -815,6 +870,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   // an instance swap holding the previous session's text.
   useEffect(() => {
     setNoteEditing(false);
+    noteDraftKeptRef.current = false;
   }, [worktreeId, instanceId]);
   // Seeded with the saved note only when a CLOSED editor opens: pressing the
   // edit entry (or the menu item) again while typing keeps what is typed, as
@@ -826,10 +882,12 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   const noteBaseRef = useRef<{ baseVersion: number | undefined } | null>(null);
   const sessionNoteVersion = sessionNote?.version;
   const openNoteEditor = useCallback(() => {
-    if (!noteEditingRef.current) {
+    // Issue #4398 (a2): a draft the gate did not send is continued, as a typed one is.
+    if (!noteEditingRef.current && !noteDraftKeptRef.current) {
       setNoteDraft(sessionNoteText);
       noteBaseRef.current = { baseVersion: sessionNoteVersion };
     }
+    noteDraftKeptRef.current = false;
     noteEditingRef.current = true;
     setNoteEditing(true);
   }, [sessionNoteText, sessionNoteVersion]);
@@ -844,16 +902,27 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   // with what was typed and why when the server refuses it (400) or it is stale (409).
   const commitNote = useCallback(
     (text: string) => {
+      // Issue #4398 (a2): refused at the press (another entry took a 401), nothing happens — the editor
+      // stays open with the draft, no reason is shown, nothing is sent.
+      const pressed = beginHandoffPageOperation(handoffOwner);
+      if (!pressed.mayStart()) return;
       setNoteError(null);
       setNoteEditing(false);
       noteEditingRef.current = false;
       const target: NoteTarget = { worktreeId, instanceId };
       const edit = noteBaseRef.current ?? undefined;
       noteBaseRef.current = null;
-      void saveSessionNote(text, edit).then((result) => {
+      void saveSessionNote(text, edit, pressed).then((result) => {
         if (result.ok) return;
         // A save for the session this pane was on, not the one it shows now (review P2-3).
         if (!sameTarget(noteTargetRef.current, target)) return;
+        if (result.reason === 'not-sent') {
+          // Not sent by the gate after the press: not opened again, no reason; the next open continues it.
+          noteBaseRef.current = { baseVersion: result.baseVersion };
+          setNoteDraft(text);
+          noteDraftKeptRef.current = true;
+          return;
+        }
         noteBaseRef.current = { baseVersion: result.baseVersion };
         setNoteDraft(text);
         setNoteError(result.reason);
@@ -861,7 +930,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
         setNoteEditing(true);
       });
     },
-    [instanceId, saveSessionNote, worktreeId],
+    [handoffOwner, instanceId, saveSessionNote, worktreeId],
   );
   // Opened from the session-title menu on the NEXT macrotask: Radix restores
   // focus to the menu trigger as it closes, so an editor mounted synchronously
