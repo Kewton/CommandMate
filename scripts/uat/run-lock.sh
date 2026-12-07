@@ -426,7 +426,7 @@ run_lock_acquire() {
 # child's record went into the generation (owner.h<k>) clears it. #4559 PR-3b: after that link a failed hand-off (tmp,
 # mv) keeps it and names the never-signalled group in RUN_LOCK_UNSIGNALLED_G, which run_lock_release empties.
 run_lock_set_pid() {
-    local t0=${1:-} pid=${2:-} pgid=${3:-} go=${4:-} dir text label run_dir extra own_pgid made
+    local t0=${1:-} pid=${2:-} pgid=${3:-} go=${4:-} dir text label run_dir extra own_pgid made lrs_code
     RUN_LOCK_ERROR=""
     RUN_LOCK_STAGE=""
     RUN_LOCK_G=""
@@ -459,10 +459,17 @@ run_lock_set_pid() {
     lock_obs_owner handoff-read "$dir"
     # #4559 PR-3b: the first read is unknown — not published (§2.8: an unknown starts no gate). Not read again: a
     # second read would hide the unknown; stage token is the first read's ("not <T0> (unreadable under I-6)").
+    # A missing owner is the same (no mark of <T0>: not this shell's holding — R9, 4288 :379's principle; errno
+    # ENOENT); a corrupt one is its content wrong (errno EINVAL).
     case "$LOB_CLASS" in
-        record | missing) ;;
+        record) ;;
         *)
-            RUN_LOCK_ERROR="run-lock: handoff-failed stage=token point=handoff-read errno=${LOB_CODE:-EUNKNOWN}"
+            case "$LOB_CLASS" in
+                missing) lrs_code=ENOENT ;;
+                corrupt) lrs_code=EINVAL ;;
+                *) lrs_code=${LOB_CODE:-EUNKNOWN} ;;
+            esac
+            RUN_LOCK_ERROR="run-lock: handoff-failed stage=token point=handoff-read errno=$lrs_code"
             RUN_LOCK_STAGE=token
             run_lock_end
             return 1

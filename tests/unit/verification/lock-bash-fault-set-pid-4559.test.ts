@@ -44,6 +44,27 @@ describe('R9: run_lock_set_pid does not publish when the first read of the owner
       expect(b.reach.get('handoff-publish') ?? 0).toBe(0);
     });
   }
+
+  // redirect 26 I1: a missing owner (no mark of T0: not this shell's holding) is not published either — stage=token,
+  // errno ENOENT (R9 and 4288 :379's principle); a corrupt one is its content wrong: errno EINVAL (review A P3-1)
+  it('handoff-read#1 ENOENT (the owner missing): rc1, stage=token, errno=ENOENT, nothing published', () => {
+    const b = runBashScene(SET_PID, `${discoverySpec()} handoff-read#1=ENOENT`);
+    expect(b.reach.get('handoff-read')).toBe(1);
+    expect(b.result).toBe('rc1 token');
+    expect(b.err).toMatch(/^ERR=run-lock: handoff-failed stage=token point=handoff-read errno=ENOENT$/m);
+    expect(owner(b.err)).toBe(`pid=${me(b.err)} token=T0 label=uat run_dir=/r/run1 `);
+    expect(b.reach.get('handoff-token') ?? 0).toBe(0);
+    expect(b.reach.get('handoff-publish') ?? 0).toBe(0);
+  });
+
+  it('a corrupt owner at handoff-read: rc1, stage=token, errno=EINVAL, nothing published', () => {
+    const corrupt: Scene = { ...SET_PID, bash: SET_PID.bash.replace('fault_on\n', `printf 'junk\\n' > "$CM_RUN_LOCK_DIR/owner"; fault_on\n`) };
+    expect(corrupt.bash).not.toBe(SET_PID.bash);
+    const b = runBashScene(corrupt, discoverySpec());
+    expect(b.result).toBe('rc1 token');
+    expect(b.err).toMatch(/^ERR=run-lock: handoff-failed stage=token point=handoff-read errno=EINVAL$/m);
+    expect(b.reach.get('handoff-publish') ?? 0).toBe(0);
+  });
 });
 
 /**
