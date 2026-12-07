@@ -1479,13 +1479,17 @@ lock_ticket_retirable() { # <file> <now-ms>
   return 1
 }
 
-# Ticket names in the queue, ascending (12 digits, so lexical order is numeric).
-# Returns 1 (printing nothing) when the queue cannot be listed: never read as "no tickets".
+# Ticket names in the queue, ascending (12 digits, so lexical order is numeric), in LTN_NAMES (one
+# per line). Returns 1 (LTN_NAMES empty, LTN_CODE the errno) when the queue cannot be listed: never
+# read as "no tickets". #4559 PR-3b (A): run in the caller's shell, never in a `$(…)` or a pipe, so
+# its status and errno reach the caller (a pipe lost the 1 and read a failed listing as empty).
 lock_ticket_names() { # <queue-dir>
+  LTN_NAMES=""
+  LTN_CODE=""
   lock_obs_list list-queue "$1"
-  [ "$LOL_STATE" != unknown ] || return 1
+  if [ "$LOL_STATE" = unknown ]; then LTN_CODE=$LOL_CODE; return 1; fi
   [ -n "$LOL_NAMES" ] || return 0
-  printf '%s\n' "$LOL_NAMES" | grep -E '^[0-9]{12}$' | sort
+  LTN_NAMES=$(printf '%s\n' "$LOL_NAMES" | grep -E '^[0-9]{12}$' | sort)
   return 0
 }
 
@@ -1505,13 +1509,19 @@ lock_mark_done() { # <file> <token>
 
 # Publish <tmp> as the ticket max+1 and withdraw it when a larger number exists
 # (it was published late). Sets LOCK_TICKET, or leaves it empty when every try
-# this poll met contention. Returns 1 only when `ln` failed for another reason
-# than an existing name.
+# this poll met contention or a listing that failed. Returns 1 only when `ln` failed for another
+# reason than an existing name.
+# #4559 PR-3b (A; design 4288 §2.8 list-queue, the rule of the JS since PR-3a2 B): a listing that
+# failed is never an empty queue — no ticket this poll (so not the head), and LTT_UNKNOWN keeps the
+# errno it answered for the caller to name as it was (never listed again: a failure seen once would
+# be gone by a second listing). A poll that met contention only leaves LTT_UNKNOWN empty.
 lock_take_ticket() { # <queue-dir> <tmp>
+  LTT_UNKNOWN=""
   ltt_tries=0
   while [ "$ltt_tries" -lt "$LOCK_LINK_TRIES" ]; do
     ltt_tries=$(( ltt_tries + 1 ))
-    ltt_max=$(lock_ticket_names "$1" | tail -n 1)
+    if ! lock_ticket_names "$1"; then LTT_UNKNOWN=$LTN_CODE; return 0; fi
+    ltt_max=$(printf '%s\n' "$LTN_NAMES" | tail -n 1)
     [ -n "$ltt_max" ] || ltt_max=0
     ltt_name=$(printf '%012d' $(( 10#$ltt_max + 1 )))
     # EEXIST is told by ln's own message (LC_ALL=C), not by looking for the
@@ -1526,7 +1536,14 @@ lock_take_ticket() { # <queue-dir> <tmp>
       echo "verify-run: ln $2 $1/$ltt_name: $ltt_err" >&2
       return 1
     fi
-    if [ "$(lock_ticket_names "$1" | tail -n 1)" != "$ltt_name" ]; then
+    # A listing that failed after the link cannot show the ticket is not late: withdraw it (and keep
+    # what it answered, as the JS's `why.unknown`).
+    if ! lock_ticket_names "$1"; then
+      LTT_UNKNOWN=$LTN_CODE
+      lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true
+      continue
+    fi
+    if [ "$(printf '%s\n' "$LTN_NAMES" | tail -n 1)" != "$ltt_name" ]; then
       lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true
       continue
     fi
@@ -1539,11 +1556,16 @@ lock_take_ticket() { # <queue-dir> <tmp>
 # Delete used tickets below the largest (the largest stays, so a late ticket
 # always sees a larger one), and temporaries a dead writer left an hour ago.
 lock_collect_garbage() { # <queue-dir>
-  lcg_max=$(lock_ticket_names "$1" | tail -n 1)
-  for lcg_name in $(lock_ticket_names "$1"); do
-    [ "$lcg_name" = "$lcg_max" ] && continue
-    if [ "$(lock_json_field "$1/$lcg_name" done)" = "true" ]; then rm -f "$1/$lcg_name" 2>/dev/null; fi
-  done
+  # #4559 PR-3b (A): one listing, its status read — a failed one removes no ticket (a max read from a
+  # failed listing would let the max go); the old temporaries below are swept either way (as the JS).
+  if lock_ticket_names "$1"; then
+    lcg_names=$LTN_NAMES
+    lcg_max=$(printf '%s\n' "$lcg_names" | tail -n 1)
+    for lcg_name in $lcg_names; do
+      [ "$lcg_name" = "$lcg_max" ] && continue
+      if [ "$(lock_json_field "$1/$lcg_name" done)" = "true" ]; then rm -f "$1/$lcg_name" 2>/dev/null; fi
+    done
+  fi
   find "$1" -maxdepth 1 -type f \( -name '.t-*' -o -name '.d-*' \) -mmin +60 -exec rm -f {} + 2>/dev/null || true
 }
 
@@ -3164,9 +3186,10 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
       fi
       fi
     else
-      # No ticket this poll: say so when it was the queue's listing that failed.
-      lock_obs_list list-queue "$la_queue"
-      if [ "$LOL_STATE" = unknown ]; then lock_note_unknown list-queue "$la_queue" "$LOL_CODE"; fi
+      # No ticket this poll: say so when it was the queue's listing that failed — the answer
+      # lock_take_ticket saw, never a second listing (#4559 PR-3b A, as the JS since PR-3a2 B).
+      # A poll that met contention only names nothing.
+      if [ -n "${LTT_UNKNOWN:-}" ]; then lock_note_unknown list-queue "$la_queue" "$LTT_UNKNOWN"; fi
     fi
     la_token=$(lock_owner_field "$LOCK_PATH" token)
     if [ -n "$la_token" ]; then
@@ -3448,6 +3471,10 @@ lock_wait_head() { # <queue-dir> <budget-seconds>
       else
         lock_note_unknown list-queue "$lwh_queue" "$LOL_CODE"
       fi
+    else
+      # No ticket this poll (#4559 PR-3b A, as the JS asHead since PR-3a2 B): a listing that failed is
+      # named as lock_take_ticket saw it, never listed again; contention only names nothing.
+      if [ -n "${LTT_UNKNOWN:-}" ]; then lock_note_unknown list-queue "$lwh_queue" "$LTT_UNKNOWN"; fi
     fi
     if [ "$(lock_now_ms)" -ge "$lwh_deadline" ]; then
       lock_retire_own_ticket
