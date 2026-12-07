@@ -122,28 +122,52 @@ describe('kv: the same key twice — bash reads what the TS KV_CODEC.parse reads
     expect(CASES).toHaveLength(keys.length * 2);
   });
 
-  it("G5: the reader's case arms are the table's keys — the dispatch's patterns and the value arms, counted from the case", () => {
-    const src = fs.readFileSync(ML, 'utf8');
+  /** G5: the reader's two case blocks of a text — the dispatch's patterns (but the catch-all) and the value arms */
+  const readerArms = (src: string): { dispatch: string[]; valueArms: string[] } => {
     const reader = /\n {2}lock_parse_owner_text\(\) \{[\s\S]*?\n {2}\}\n/.exec(src)?.[0] ?? '';
     const block = (head: string): string[] => {
       const at = reader.indexOf(head);
-      expect(at, head).toBeGreaterThan(0);
+      if (at <= 0) return [];
       return reader
         .slice(at + head.length, reader.indexOf('esac', at))
         .split('\n')
         .map((l) => /^\s*([^\s()][^()]*)\)/.exec(l)?.[1])
         .filter((x): x is string => x !== undefined);
     };
-    // the dispatch: every pattern but the catch-all is a key the table reads (pgid=* read first-only on its own arm)
-    const dispatch = block('case "$lpo_line" in')
-      .flatMap((a) => a.split('|'))
-      .filter((a) => a !== '*');
-    // the value arms: one per key but pgid (read in the dispatch)
-    const valueArms = block('case "$lpo_key" in');
+    return {
+      dispatch: block('case "$lpo_line" in')
+        .flatMap((a) => a.split('|'))
+        .filter((a) => a !== '*'),
+      valueArms: block('case "$lpo_key" in'),
+    };
+  };
+  /** G5: the arms are the table's keys (pgid is read in the dispatch, so it has no value arm) */
+  const armsAreKeys = (src: string): boolean => {
+    const { dispatch, valueArms } = readerArms(src);
     const tableKeys = Object.keys(READ).sort();
-    expect(dispatch.map((a) => a.replace(/=\*$/, '')).sort()).toEqual(tableKeys);
-    expect([...valueArms, 'pgid'].sort()).toEqual(tableKeys);
-    expect(dispatch.length).toBe(tableKeys.length);
+    return (
+      JSON.stringify(dispatch.map((a) => a.replace(/=\*$/, '')).sort()) === JSON.stringify(tableKeys) &&
+      JSON.stringify([...valueArms, 'pgid'].sort()) === JSON.stringify(tableKeys) &&
+      dispatch.length === tableKeys.length
+    );
+  };
+
+  it("G5: the reader's case arms are the table's keys — the dispatch's patterns and the value arms, counted from the case", () => {
+    const src = fs.readFileSync(ML, 'utf8');
+    const { dispatch, valueArms } = readerArms(src);
+    expect(dispatch.length).toBeGreaterThan(0);
+    expect(valueArms.length).toBeGreaterThan(0);
+    expect(armsAreKeys(src)).toBe(true);
+  });
+
+  it('G5 negative control (redirect 23 P3): a copy with one more arm (a key the table does not read) is red', () => {
+    const src = fs.readFileSync(ML, 'utf8');
+    const more = src.replace('        pid=*|host=*|token=*|', '        pid=*|host=*|token=*|extra=*|');
+    expect(more).not.toBe(src);
+    expect(armsAreKeys(more)).toBe(false);
+    const moreValue = src.replace('        pid) LPO_PID=$lpo_val;;\n', '        pid) LPO_PID=$lpo_val;;\n        extra) :;;\n');
+    expect(moreValue).not.toBe(src);
+    expect(armsAreKeys(moreValue)).toBe(false);
   });
 
   it.each(CASES.map((c, i) => [c.name, i] as const))('%s', (_name, i) => {

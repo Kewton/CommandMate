@@ -266,18 +266,24 @@ export const END_WORD_MAP: ReadonlyArray<{
   },
 ];
 
-/** The JS disk's change read through END_WORD_MAP: only when the row's entry is listed and the JS threw. */
-export function mappedJsDisk(entry: string | undefined, j: Answer): string[] {
-  const m = entry === undefined || !j.thrown ? undefined : END_WORD_MAP.find((x) => x.entries.includes(entry));
+/** The generation's points (design machine-lock-generation-4559): the END_WORD_MAP is not for them (redirect 23 P2-2). */
+export const GEN_STAGE_POINT = /^(gen-|holder-|end-|tomb-|beacon-|ownerless-gen-)/;
+/**
+ * The JS disk's change read through END_WORD_MAP: only when the row's entry is listed, the JS threw, and the failure is
+ * at the <lock>'s stage (the point: the row's, else the JS's unknown's) — the anchors' two places are the <lock>'s wait.
+ */
+export function mappedJsDisk(entry: string | undefined, j: Answer, point?: string): string[] {
+  const at = point ?? j.unknown?.split(' ')[0];
+  const m = entry === undefined || !j.thrown || at === undefined || GEN_STAGE_POINT.test(at) ? undefined : END_WORD_MAP.find((x) => x.entries.includes(entry));
   if (!m) return j.disk;
   return j.disk.map((d) => (d.endsWith(` ${m.js}`) && / new -> caller /.test(d) ? `${d.slice(0, -m.js.length)}${m.bash}` : d));
 }
 
-export const sameAnswer = (b: Answer, j: Answer, entry?: string): boolean => {
+export const sameAnswer = (b: Answer, j: Answer, entry?: string, point?: string): boolean => {
   const a = eqAnswer(b.result, j.result);
   note('naming');
   const u = sameUnknown(b.unknown, j.unknown);
-  return eqDisk(b.disk, mappedJsDisk(entry, j)) && a && u;
+  return eqDisk(b.disk, mappedJsDisk(entry, j, point)) && a && u;
 };
 
 // ------------------------------------------------------------------------------------------- the scenes
@@ -722,6 +728,40 @@ export interface Run extends Answer {
   tmpNew: string[];
   /** the section's held token after the run (LOCK_HELD_TOKEN) */
   token: string;
+  /** the run's children alive at its end, killed after it (I10: a row that leaves one is red) */
+  kidsLeft?: string[];
+}
+
+const killPid = (pid: string): void => {
+  try {
+    process.kill(Number(pid), 'SIGKILL');
+  } catch {
+    // gone already
+  }
+};
+/** The processes of this user whose cwd is `dir` or under it (lsof; /proc on Linux) — the bench's I10 check, here without vitest. */
+export function processesUnder(dir: string): string[] {
+  const under = (cwd: string): boolean => [dir, `/private${dir}`].some((d) => cwd === d || cwd.startsWith(`${d}/`));
+  if (process.platform === 'linux') {
+    return fs
+      .readdirSync('/proc')
+      .filter((n) => /^\d+$/.test(n))
+      .filter((pid) => {
+        try {
+          return under(fs.readlinkSync(`/proc/${pid}/cwd`).replace(/ \(deleted\)$/, ''));
+        } catch {
+          return false;
+        }
+      });
+  }
+  const r = spawnSync('lsof', ['-a', '-d', 'cwd', '-u', String(os.userInfo().uid), '-Fpn'], { encoding: 'utf8' });
+  const out: string[] = [];
+  let pid = '';
+  for (const l of (r.stdout ?? '').split('\n')) {
+    if (l.startsWith('p')) pid = l.slice(1);
+    else if (l.startsWith('n') && under(l.slice(1))) out.push(pid);
+  }
+  return out;
 }
 
 function freshBase(tag: string): string {
@@ -740,7 +780,9 @@ export function runBashScene(scene: Scene, spec: string): Run {
     const lock = scene.lock ?? 'x.lock';
     const known = new Set(scene.tokens);
     const pre = diskState(root, lock, known);
-    const script = `${PREAMBLE[scene.load]}\nfault_on() { cat "$CM_T_SPEC" > "$CM_VERIFY_TEST_OBS_FAULT_FILE"; }\n${scene.bash}\necho "U=$LOCK_UNKNOWN"; echo "TOK=\${LOCK_HELD_TOKEN:-}"`;
+    // KIDS: the run's own children still alive at its end (the command substitution's subshell is not one: bash 3.2 has no BASHPID, so its pid is read as an exec'd sh's PPID) — I10. A child
+    // that keeps the run's stdout open makes spawnSync wait for it: it ends, or the timeout kills it below
+    const script = `${PREAMBLE[scene.load]}\nfault_on() { cat "$CM_T_SPEC" > "$CM_VERIFY_TEST_OBS_FAULT_FILE"; }\n${scene.bash}\necho "U=$LOCK_UNKNOWN"; echo "TOK=\${LOCK_HELD_TOKEN:-}"; echo "KIDS=$(me=$(exec sh -c 'echo $PPID'); ps -A -o pid=,ppid= | awk -v p=$$ -v me=$me '$2==p && $1!=me {print $1}' | tr '\\n' ' ')"`;
     const r = spawnSync('/bin/bash', ['-c', script], {
       env: {
         NODE_ENV: 'test',
@@ -758,7 +800,18 @@ export function runBashScene(scene: Scene, spec: string): Run {
       },
       encoding: 'utf8',
       timeout: 60_000,
+      // the run's working directory is its own base: a child it leaves is found by its cwd (I10)
+      cwd: b,
     });
+    // I10 (redirect 23 P3): no child bash outlives a row — a run that timed out or was killed leaves its children
+    // (spawnSync kills only the bash); they are killed here by their cwd, and the row is red
+    if (r.error || r.signal) {
+      const left = processesUnder(b);
+      for (const pid of left) killPid(pid);
+      throw new Error(`I10: the row's bash ${r.error ? r.error.message : `got ${r.signal}`}; children killed: ${left.join(',') || 'none'}`);
+    }
+    const kids = (/^KIDS=(.*)$/m.exec(r.stdout)?.[1] ?? '').trim().split(/\s+/).filter(Boolean);
+    for (const pid of kids) killPid(pid);
     const reach = new Map<string, number>();
     for (const f of fs.readdirSync(pause)) if (f.endsWith('.obs')) reach.set(f.slice(0, -4), fs.readFileSync(path.join(pause, f), 'utf8').split('\n').filter(Boolean).length);
     const result = /^R=(.*)$/m.exec(r.stdout)?.[1] ?? `exit ${r.status}`;
@@ -779,6 +832,7 @@ export function runBashScene(scene: Scene, spec: string): Run {
       tmpLeft: tmpLeft(pre, now),
       tmpNew: [...now.tmps].filter((t) => !pre.tmps.has(t)).sort(),
       token: /^TOK=(.*)$/m.exec(r.stdout)?.[1] ?? '',
+      kidsLeft: kids,
     };
   } finally {
     fs.rmSync(b, { recursive: true, force: true });
@@ -978,7 +1032,7 @@ export const ROW_RULES: readonly RowRule[] = [
     entry: 'lock_release_held',
     points: ['pid'],
     kind: 'bash-only',
-    why: "D-5: kill -0 of the caller's own $$ (machine-lock.sh:357, the main shell removes its own record only when it is shown alive): the JS compares process.pid and observes nothing. The bash row is checked by the general rule: the holder is not mistaken, the <lock> and the generation stay (HOLDING_KEPT), no second holder.",
+    why: "D-5: kill -0 of the caller's own $$ (machine-lock.sh:357, the main shell removes its own record only when it is shown alive): the JS compares process.pid and observes nothing. The bash row is checked by the general rule: the holder is not mistaken, the <lock> and the generation stay (HOLDING_KEPT), no second holder; the answer needs-head (redirect 23: the answer is checked too).",
     sources: ['scripts/lib/machine-lock.sh:357'],
     anchors: [
       {
@@ -987,6 +1041,7 @@ export const ROW_RULES: readonly RowRule[] = [
         text: 'if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then',
       },
     ],
+    expect: { result: 'needs-head', disk: HOLDING_KEPT },
   },
   {
     entry: 'run_lock_release',
@@ -1036,7 +1091,7 @@ export const jsSpan = (r: { entry: string; point: string }): number => {
 /** A row's verdict: the bash run against the JS's (null for a bash-only row or entry), through the row's rule. */
 export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | null): { ok: boolean; why: string } {
   const rule = ruleOf(r);
-  const same = (x: Answer, y: Answer): boolean => eqDisk(x.disk, mappedJsDisk(r.entry, y)) && eqAnswer(x.result, y.result);
+  const same = (x: Answer, y: Answer): boolean => eqDisk(x.disk, mappedJsDisk(r.entry, y, r.point)) && eqAnswer(x.result, y.result);
   switch (rule?.kind) {
     case 'bash-only': {
       const want = rule.expect ?? { disk: HOLDING_KEPT };
@@ -1054,11 +1109,11 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
       };
     case 'unnamed-4795':
       if (!j) return { ok: false, why: 'unnamed-4795 without the JS' };
-      if (b.unknown === null) return { ok: sameAnswer(b, j, r.entry), why: 'unnamed-4795 (bash names nothing: compared as any row)' };
+      if (b.unknown === null) return { ok: sameAnswer(b, j, r.entry, r.point), why: 'unnamed-4795 (bash names nothing: compared as any row)' };
       return { ok: same(b, j) && (note('naming'), b.unknown.split(' ')[0] === r.point) && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
     default:
       if (!j) return { ok: false, why: 'no JS to compare with' };
-      return { ok: sameAnswer(b, j, r.entry), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
+      return { ok: sameAnswer(b, j, r.entry, r.point), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
   }
 }
 
@@ -1284,21 +1339,32 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
     case 'read-again': {
       // redirect 22: where the rule allows it, a row whose unknown is named passes as the naming check passes it; one
       // not named must have been read again to the resolved answer (never an unknown dropped without a new read)
-      if (brule.orNamed && bashNamed(b, r.point, r.code)) return null;
+      // redirect 23 P2-1: named AND that poll not the head (not the resolved answer) AND nothing taken or removed
+      if (brule.orNamed && bashNamed(b, r.point, r.code)) {
+        const adv = advancing(b.disk);
+        return !eqAnswer(b.result, res.result) && (note('disk'), adv.length === 0)
+          ? null
+          : `read-again (named): ${got} — the resolved answer ${res.result}, or taken/removed ${adv.join(',')}`;
+      }
       // the point's evidence of the resolved reading (ESRCH: kill -0's group is empty; ENOENT: no queue, the listing is
       // empty) is no unknown: the run is the resolved one, not read again
       const again = r.code === (brule.evidence ?? 'ESRCH') ? true : (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0);
       return sameRun(b, res) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
     }
     case 'as-core':
+      // redirect 23 P3: the core's run must have reached the same k (else its answer is not the same fault's)
+      if ((res.reach.get(r.point) ?? 0) < r.k) return `as-core ${brule.core}: the core did not reach ${r.point}#${r.k}`;
       return sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) && (note('naming'), b.unknown === res.unknown)
         ? null
         : `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}`;
     case 'form':
       // the naming check's scope (EIO, a value every point reads as unknown): the form takes its place
-      if (r.code !== 'EIO') return null;
-      note('naming');
-      return brule.form?.(b, r) ? null : `form: ${got}`;
+      // redirect 23 (2): the form (the EIO's naming) and the default (the answer and the disk) — every value
+      if (r.code === 'EIO') {
+        note('naming');
+        if (!brule.form?.(b, r)) return `form: ${got}`;
+      }
+      return threeValued(r, b, res);
   }
 }
 
@@ -1315,7 +1381,7 @@ export function bashNamed(b: Run, point: string, code: string): boolean {
 
 export interface RowFailure {
   /** the kind of the failure (the red list groups by it with the point and the entry) */
-  kind: 'not-hit' | 'no-answer' | 'sh-error' | 'tmp-left' | 'rule' | 'diff' | 'known' | 'unnamed';
+  kind: 'not-hit' | 'no-answer' | 'sh-error' | 'tmp-left' | 'rule' | 'diff' | 'known' | 'unnamed' | 'child-left';
   detail: string;
 }
 export interface RowResult {
@@ -1336,6 +1402,7 @@ export function runRow(r: FaultRow): RowResult {
   const f: RowFailure[] = [];
   if ((b.reach.get(r.point) ?? 0) < r.k) f.push({ kind: 'not-hit', detail: `reached ${b.reach.get(r.point) ?? 0} < k` });
   if (b.result.startsWith('exit ')) f.push({ kind: 'no-answer', detail: b.result });
+  if (b.kidsLeft?.length) f.push({ kind: 'child-left', detail: `children alive at the run's end (killed): ${b.kidsLeft.join(',')}` });
   if (/command not found|syntax error|unbound variable/.test(b.err))
     f.push({ kind: 'sh-error', detail: b.err.split('\n').find((l) => /command not found|syntax error|unbound variable/.test(l)) ?? '' });
   if (b.tmpLeft.length) {
@@ -1379,7 +1446,7 @@ export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[
     }
     if (BASH_SCENARIOS[r.entry]?.js) {
       if (!j) return [{ kind: 'diff', detail: 'no JS answer' }];
-      if (sameAnswer(b, j, r.entry)) return [];
+      if (sameAnswer(b, j, r.entry, r.point)) return [];
       const kd = KNOWN_DIVERGENCE.find((x) => (x.entry === '*' || x.entry === r.entry) && x.when(r));
       return [
         {
@@ -1399,8 +1466,37 @@ export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[
   return { failures: value, checked };
 }
 /** A row of an entry without a JS pair and without a rule of its own. */
-export function judgeDefault(r: FaultRow, b: Run, _res: Run): RowFailure[] {
-  return r.code === 'EIO' && !bashNamed(b, r.point, r.code) ? [{ kind: 'unnamed', detail: `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}` }] : [];
+export function judgeDefault(r: FaultRow, b: Run, res: Run): RowFailure[] {
+  const why = threeValued(r, b, res);
+  return why ? [{ kind: 'rule', detail: why }] : [];
+}
+/**
+ * The changes an unknown must not make (the three values: 不明＝取らない・消さない・先頭にならない): a <lock> taken or removed,
+ * a generation taken (open) or another's ended, a moved-aside record changed, a generation gone. The entry's own new
+ * generation ended (withdrawn, released, dead …: given up) is not one.
+ */
+export function advancing(disk: readonly string[]): string[] {
+  return disk.filter((d) => !/^g\d+ new -> caller (?!open$)\S+$/.test(d));
+}
+/**
+ * Redirect 23 (2), BASH_ONLY's default (design v4.2): the run without the fault and the three values.
+ * - the same answer and disk as the resolved run: only when the point was read again (the fault did not decide it)
+ * - another answer: nothing taken or removed (advancing), and an EIO named (point and errno)
+ * - the resolved answer with another disk: red (an answer that is not what was done)
+ */
+export function threeValued(r: FaultRow, b: Run, res: Run): string | null {
+  const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
+  if (sameRun(b, res)) {
+    return (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0)
+      ? null
+      : `as the run without the fault, not read again: ${got} (reach ${b.reach.get(r.point) ?? 0}, resolved ${res.reach.get(r.point) ?? 0})`;
+  }
+  if (eqAnswer(b.result, res.result)) return `the resolved answer with another disk: ${got} resolved ${JSON.stringify(res.disk)}`;
+  note('disk');
+  const adv = advancing(b.disk);
+  if (adv.length) return `an unknown took or removed: ${adv.join(',')} (${got})`;
+  if (r.code === 'EIO' && !bashNamed(b, r.point, r.code)) return `unnamed: ${got}`;
+  return null;
 }
 
 /**
@@ -1428,9 +1524,8 @@ export function planOf(r: FaultRow): Check[] {
         out.add('answer').add('disk').add('naming');
         break;
       case 'form':
-        if (r.code === 'EIO') out.add('naming');
-        break;
       default:
+        out.add('answer').add('disk');
         if (r.code === 'EIO') out.add('naming');
     }
   }

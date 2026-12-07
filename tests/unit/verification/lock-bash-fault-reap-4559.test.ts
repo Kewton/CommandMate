@@ -8,12 +8,13 @@
  * by lock-holder-identity-4558-harness's startPausedBash (not tracked by the file's afterEach) and released only by
  * `hold.go('held')` after the expects: an expect that failed before it left the bash waiting.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { installBench, killStarted, place, processesWithCwdUnder, reapStarted, startBash, untilOr } from './lock-bash-generation-bench-4559';
+import { runBashScene, type Scene } from './lock-bash-fault-rows-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 installBench();
@@ -64,5 +65,27 @@ describe('I10: a paused bash never outlives its row', () => {
     killStarted();
     await b.exited;
     await reapStarted();
+  });
+});
+
+describe('I10 for the fault tables (redirect 23 P3): a spawnSync run that leaves a child is red and the child is killed', () => {
+  it('a run that leaves `sleep` behind names it (kidsLeft) and the child is gone after the run; negative control: a run that waits for its child', () => {
+    const scene: Scene = { load: 'core', tokens: [], prepare: () => {}, bash: 'sleep 30 >/dev/null 2>&1 & echo "C=$!" >&2; echo R=done' };
+    const b = runBashScene(scene, '');
+    expect(b.result).toBe('done');
+    const child = /C=(\d+)/.exec(b.err)?.[1] ?? '';
+    expect(b.kidsLeft).toEqual([child]);
+    let alive = true;
+    for (let i = 0; i < 50 && alive; i++) {
+      try {
+        process.kill(Number(child), 0);
+        spawnSync('/bin/sleep', ['0.1']);
+      } catch {
+        alive = false;
+      }
+    }
+    expect(alive).toBe(false);
+    const clean = runBashScene({ ...scene, bash: 'sleep 0.1 & wait; echo R=done' }, '');
+    expect(clean.kidsLeft).toEqual([]);
   });
 });

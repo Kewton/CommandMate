@@ -152,18 +152,24 @@ export function unreachedAll(e: Enumeration, scenes: Readonly<Record<string, Sce
   );
 }
 /**
- * The ratchet's verdict: an entry over its fixed count is red with the pairs; one under it is red asking to lower the
- * fixed count (the entry and its count now); an entry without a fixed count, or a fixed count of no entry, is red.
+ * The ratchet's verdict, by the set (redirect 23 P3): a point unreached that the fixed set does not have is red with it;
+ * one the fixed set has that is reached now is red asking to take it out; an entry without a fixed set, or a fixed set of
+ * no entry, is red.
  */
-export function ratchet(now: Readonly<Record<string, readonly string[]>>, fixed: Readonly<Record<string, number>>): string[] {
+export function ratchet(now: Readonly<Record<string, readonly string[]>>, fixed: Readonly<Record<string, readonly string[]>>): string[] {
   const out: string[] = [];
   for (const [entry, pts] of Object.entries(now)) {
     const f = fixed[entry];
-    if (f === undefined) out.push(`no fixed count: ${entry} (${pts.length})`);
-    else if (pts.length > f) out.push(`more unreached: ${entry} ${pts.length} > ${f}: ${pts.join(',')}`);
-    else if (pts.length < f) out.push(`lower the fixed count: ${entry} ${pts.length} (fixed ${f})`);
+    if (f === undefined) {
+      out.push(`no fixed set: ${entry} (${pts.join(',')})`);
+      continue;
+    }
+    const added = pts.filter((p) => !f.includes(p));
+    const gone = f.filter((p) => !pts.includes(p));
+    if (added.length) out.push(`more unreached: ${entry}: ${added.map((p) => `+${p}`).join(',')}`);
+    if (gone.length) out.push(`take out of the fixed set: ${entry}: ${gone.map((p) => `-${p}`).join(',')}`);
   }
-  for (const entry of Object.keys(fixed)) if (!(entry in now)) out.push(`a fixed count of no scene: ${entry}`);
+  for (const entry of Object.keys(fixed)) if (!(entry in now)) out.push(`a fixed set of no scene: ${entry}`);
   return out.sort();
 }
 

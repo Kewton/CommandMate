@@ -33,7 +33,7 @@ const bashAnswer: Answer = { result: 'not acquired', unknown: 'mkdir-lock EIO', 
 const jsAnswer: Answer = { result: 'not acquired', unknown: 'mkdir-lock EIO', disk: GIVEN_UP('withdrawn'), thrown: true };
 
 describe('§2 mapping: the given-up generation’s end word (bash released ↔ JS withdrawn)', () => {
-  it('the mapping is this one pair, for the two acquisition entries, with both sources at the lines they name', () => {
+  it('the mapping is this one pair, for the three acquisition entries, with both sources at the lines they name', () => {
     expect(END_WORD_MAP).toHaveLength(1);
     const [m] = END_WORD_MAP;
     expect([...m.entries].sort()).toEqual(['lock_acquire', 'lock_acquire_path', 'run_lock_acquire']);
@@ -64,6 +64,14 @@ describe('§2 mapping: the given-up generation’s end word (bash released ↔ J
     expect(sameAnswer(bashAnswer, { ...jsAnswer, disk: GIVEN_UP('dead') }, 'lock_acquire')).toBe(false);
     // a generation that is not the caller's new one (a holder's): never read through the mapping
     expect(sameAnswer({ ...bashAnswer, disk: ['g000000000001 D open -> D released'] }, { ...jsAnswer, disk: ['g000000000001 D open -> D withdrawn'] }, 'lock_acquire')).toBe(false);
+  });
+
+  it("redirect 23 P2-2: the mapping is the <lock>'s stage only — a generation's point (the row's, or the JS's unknown's) is red", () => {
+    const gen = { ...bashAnswer, unknown: 'gen-mkdir EIO' };
+    const jgen = { ...jsAnswer, unknown: 'gen-mkdir EIO' };
+    expect(sameAnswer(gen, jgen, 'lock_acquire')).toBe(false);
+    expect(sameAnswer(bashAnswer, jsAnswer, 'lock_acquire', 'holder-read')).toBe(false);
+    expect(sameAnswer(bashAnswer, jsAnswer, 'lock_acquire', 'mkdir-lock')).toBe(true);
   });
 
   it('negative control: the mapping does not hide another difference (the unknown named)', () => {
@@ -200,6 +208,12 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     expect(judgeBashRow(rule!, r, run({ result: 'rc0', reach: new Map([['list-queue', 5]]) }), res)).toBeNull();
     // named (k = 1, the budget ends on it): the naming passes it
     expect(judgeBashRow(rule!, r, run({ result: 'rc1', unknown: 'list-queue EIO', reach: new Map([['list-queue', 1]]) }), res)).toBeNull();
+    // redirect 23 P2-1: named, but that same poll became the head (the resolved rc0): red
+    expect(judgeBashRow(rule!, r, run({ result: 'rc0', unknown: 'list-queue EIO', reach: new Map([['list-queue', 1]]) }), res)).toMatch(/^read-again \(named\)/);
+    // named, not the head, but a holding taken: red
+    expect(judgeBashRow(rule!, r, run({ result: 'rc1', unknown: 'list-queue EIO', disk: ['lock none -> caller'], reach: new Map([['list-queue', 1]]) }), res)).toMatch(
+      /^read-again \(named\)/,
+    );
     // not named and not read again (the unknown dropped): red
     expect(judgeBashRow(rule!, r, run({ result: 'rc0', reach: new Map([['list-queue', 3]]) }), res)).toMatch(/^read-again: /);
     // not named, read again, but another answer: red
@@ -216,7 +230,9 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     const rule = bashRuleOf({ entry: 'product_lock_recover_only', point: 'list-queue' });
     expect(rule).toMatchObject({ kind: 'as-core', core: 'lock_recover_only' });
     const r = { ...row('product_lock_recover_only', 'list-queue'), k: 2 };
-    const core = run({ result: 'removed', disk: ['g<N> D open -> D dead'] });
+    const core = run({ result: 'removed', disk: ['g<N> D open -> D dead'], reach: new Map([['list-queue', 5]]) });
+    // redirect 23 P3: a core run that did not reach the row's k is no reference
+    expect(judgeBashRow(rule!, r, run({ result: 'removed', disk: ['g<N> D open -> D dead'] }), { ...core, reach: new Map([['list-queue', 1]]) })).toMatch(/did not reach/);
     expect(judgeBashRow(rule!, r, run({ result: 'removed', disk: ['g<N> D open -> D dead'] }), core)).toBeNull();
     expect(judgeBashRow(rule!, r, run({ result: 'removed', disk: ['g<N> D open -> D dead'] }), { ...core, result: 'not-head', unknown: 'list-queue EIO' })).toMatch(/^as-core /);
   });
