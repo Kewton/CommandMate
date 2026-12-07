@@ -9,6 +9,8 @@
  * `handoff-page-write-gate-4345`'s exceptions instead; the records (#29) and the reads (#31) are
  * `page-gate-k1-4345` T5–T7. Issue #4398 a1: the Git pane's writes are entries now (the rows `#4398 Git`,
  * run by the table `git-page-gate-4398`: refused → not sent, nothing shown; allowed → the same request).
+ * Issue #4398 a2: the timers' writes and the session note's save are entries too (the rows `#4398 timers`
+ * and `#4398 note`, run by the table `timer-notes-page-gate-4398`).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
@@ -66,6 +68,11 @@ const ROSTER: ReadonlyArray<readonly [string, string, string]> = [
   ['#4398 Git network (fetch・pull・push)', `${H}/git-page-gate-4398.test.tsx`, 'the network fetch and pull (the same call site as push) are not sent once refused'],
   ['#4398 Git stash (push・pop・apply・drop)', `${H}/git-page-gate-4398.test.tsx`, 'useStash(W, { onStashMutated: cascade })'],
   ['#4398 Git: the table (refused・allowed・500・no response・outside a page)', `${H}/git-page-gate-4398.test.tsx`, "'[#4398 a1] a Git write of the page goes through its gate'"],
+  ['#4398 timers: cancel and clear history (TimerPane)', `${C}/timer-notes-page-gate-4398.test.tsx`, '<TimerPane worktreeId={W} />'],
+  ['#4398 timers: create (TimerEditDialog)', `${C}/timer-notes-page-gate-4398.test.tsx`, '<TimerEditDialog isOpen={open} worktreeId={W}'],
+  ['#4398 note save (PC split・TerminalSplitPane)', `${C}/timer-notes-page-gate-4398.test.tsx`, 'the PC note kept after a refusal in the gate is saved by the next Enter'],
+  ['#4398 note save (phone, the same save)', `${C}/timer-notes-page-gate-4398.test.tsx`, 'the phone’s note (the same save)'],
+  ['#4398 timers and note: the table (refused・allowed・500・no response・outside a page)', `${C}/timer-notes-page-gate-4398.test.tsx`, "'[#4398 a2] a timer or note write of the page goes through its gate'"],
   ['T10 every page-owned write goes through the gate', `${T}/guards/handoff-page-write-gate-4345.test.ts`, 'every page-owned write outside the named exceptions'],
 ];
 
