@@ -28,6 +28,7 @@ import {
   genOfToken,
   gensAt,
   jsonRec,
+  adoptGroup,
   killStarted,
   kill0Shim,
   kvRec,
@@ -610,6 +611,7 @@ set -m; /bin/sleep 30 & C=$!; set +m
 run_lock_set_pid T0 "$C" "$C" "$TMPDIR/go"; echo "SET=$?"; echo "C=$C"
 trap - EXIT; exit 0`);
       const child = Number(outVars(up.out).C);
+      adoptGroup(child);
       expect(outVars(up.out).SET, up.err).toBe('0');
       try {
         process.kill(-child, 'SIGKILL');
@@ -819,11 +821,14 @@ lock_release_as_head "$L" "$Q" 2 "$T" "$T-g$C"; echo "R=$LRAH_RESULT"`,
         p,
         'rl',
         `run_lock_acquire t $$ T0 || exit 0
-set -m; /bin/sleep 30 & C=$!; set +m
+set -m; /bin/sleep 30 & C=$!; set +m; echo "C=$C"
 run_lock_set_pid T0 "$C" "$C" "$TMPDIR/go"; echo "SET=$?"`,
         { CM_VERIFY_TEST_HANDOFF: 'pause:handoff-linked#1' },
       );
       expect(await untilOr(b, () => b.reached('handoff-linked#1'))).toBe(true);
+      // I10: the child's group is the row's (stopped in afterEach however the row ends)
+      await untilOr(b, () => outVars(b.out()).C !== undefined, 5000);
+      adoptGroup(Number(outVars(b.out()).C));
       const atLink = { h1: fs.existsSync(path.join(chain, G(1), 'owner.h1')), go: fs.existsSync(go) };
       b.go('handoff-linked#1');
       await b.exited;

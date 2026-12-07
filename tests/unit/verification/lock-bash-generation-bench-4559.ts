@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { afterAll, afterEach, beforeAll } from 'vitest';
 import { writeOut } from './lock-legacy-copies-4559-harness';
 import type { Impl } from './lock-bash-generation-table-4559.oracle';
@@ -55,14 +55,22 @@ beforeAll(() => {
   PRE = { vr: w['verify-run.sh.txt'], ml: w['machine-lock.sh.txt'], rl: w['run-lock.sh.txt'], lib: w['lib.sh.txt'] };
 });
 afterAll(() => {
+  // I10 (redirect 17 (2)): no process of this file is left — none has its cwd in a private directory of a row
+  const left = processesWithCwdUnder(allBases);
+  allBases = [];
+  if (left.length) throw new Error(`I10: processes left after the file's rows: ${left.join('; ')}`);
   if (preBase) fs.rmSync(preBase, { recursive: true, force: true });
   if (kill0Dir) fs.rmSync(kill0Dir, { recursive: true, force: true });
 });
 
-afterEach(() => {
-  killStarted();
-  for (const b of bases) fs.rmSync(b, { recursive: true, force: true });
-  bases = [];
+afterEach(async () => {
+  // I10: on every way out of a row (passed, failed, timed out) its bashes and groups are killed and reaped — red when one is left
+  try {
+    await reapStarted();
+  } finally {
+    for (const b of bases) fs.rmSync(b, { recursive: true, force: true });
+    bases = [];
+  }
 });
 }
 
@@ -74,6 +82,7 @@ export function killStarted(): void {
     } catch {
       // gone already
     }
+    killed.push(c);
   }
   for (const g of groups.splice(0)) {
     try {
@@ -81,14 +90,69 @@ export function killStarted(): void {
     } catch {
       // gone already
     }
+    killedGroups.push(g);
   }
+}
+
+const groupAlive = (g: number): boolean => {
+  try {
+    process.kill(-g, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+/**
+ * I10 (redirect 17 (2)): kill every bash and group a row started, wait until each is reaped (its exit seen; a group no
+ * longer answers kill -0), and throw when one is still there after `limitMs` — a bash stopped in lock_test_pause never
+ * outlives its row, whichever way the row ended.
+ */
+export async function reapStarted(limitMs = 5000): Promise<void> {
+  killStarted();
+  const cs = killed.splice(0);
+  const gs = killedGroups.splice(0);
+  const end = Date.now() + limitMs;
+  const reaped = (c: ChildProcess): boolean => c.exitCode !== null || c.signalCode !== null;
+  while (Date.now() < end && (cs.some((c) => !reaped(c)) || gs.some(groupAlive))) await new Promise((r) => setTimeout(r, 20));
+  const left = [...cs.filter((c) => !reaped(c)).map((c) => `bash ${c.pid}`), ...gs.filter(groupAlive).map((g) => `group ${g}`)];
+  if (left.length) throw new Error(`I10: left after the row: ${left.join(', ')}`);
+}
+
+/** The processes of this user whose cwd is under one of `dirs` ("<pid> <cwd>"): lsof on macOS, /proc on Linux. */
+export function processesWithCwdUnder(dirs: readonly string[]): string[] {
+  if (dirs.length === 0) return [];
+  const under = (cwd: string): boolean => dirs.some((d) => cwd === d || cwd.startsWith(`${d}/`) || cwd.startsWith(`/private${d}/`) || cwd === `/private${d}`);
+  const out: string[] = [];
+  if (process.platform === 'linux') {
+    for (const pid of fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
+      try {
+        const cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+        if (under(cwd.replace(/ \(deleted\)$/, ''))) out.push(`${pid} ${cwd}`);
+      } catch {
+        // another user's, or gone
+      }
+    }
+    return out;
+  }
+  const r = spawnSync('lsof', ['-a', '-d', 'cwd', '-u', String(os.userInfo().uid), '-Fpn'], { encoding: 'utf8' });
+  if (r.error) throw new Error(`I10: lsof could not be run: ${r.error.message}`);
+  let pid = '';
+  for (const l of r.stdout.split('\n')) {
+    if (l.startsWith('p')) pid = l.slice(1);
+    else if (l.startsWith('n') && under(l.slice(1))) out.push(`${pid} ${l.slice(1)}`);
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------------------------------- the bench
 
 const children: ChildProcess[] = [];
 const groups: number[] = [];
+const killed: ChildProcess[] = [];
+const killedGroups: number[] = [];
 let bases: string[] = [];
+/** every private directory of the file's rows (afterAll: no process has its cwd under one) */
+let allBases: string[] = [];
 
 
 
@@ -106,6 +170,7 @@ export interface Place {
 export function place(tag: string): Place {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), `lock-bash-gen-${tag}-`));
   bases.push(base);
+  allBases.push(base);
   const root = path.join(base, 'locks');
   const home = path.join(base, 'home');
   const tmp = path.join(base, 'tmp');
@@ -281,6 +346,11 @@ export function pathWithout(p: Place, drop: string[]): string {
     }
   }
   return bin;
+}
+
+/** I10: a group a row's bash started (`set -m; … &`) is the row's to stop — killed and reaped in afterEach with the rest. */
+export function adoptGroup(pgid: number): void {
+  if (Number.isInteger(pgid) && pgid > 1) groups.push(pgid);
 }
 
 /** A process group of its own that lives until afterEach (a gate's / a server's group). */
