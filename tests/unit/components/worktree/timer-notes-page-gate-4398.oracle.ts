@@ -5,9 +5,19 @@
  *
  * The rows are the four writes of the timers and the session note: TimerPane's cancel
  * (`DELETE timers?timerId=`) and clear-history (`DELETE timers/history`, after its confirm),
- * TimerEditDialog's create (`POST timers`) and the PC split's note save (`PUT instances/notes`, the
- * `useSessionNote` save behind TerminalSplitPane's editor), × what the page's gate and the server answer,
- * × inside a page or outside one.
+ * TimerEditDialog's create (`POST timers`) and the note save (`PUT instances/notes`, the `useSessionNote`
+ * save) from the PC split (TerminalSplitPane's editor) and from the phone (`useMobileSessionNoteEditor`),
+ * × what the page's gate and the server answer, × inside a page or outside one.
+ *
+ * 再指示 1・1b (the PM's decision): a refusal is watched as one invariant over the whole drawing
+ * (`document.body.innerHTML` after every commit of the tree), not as flags picked per row:
+ * - refused at the press (`refuse`): every drawing during and after the press is the one before it
+ *   (no difference at all; the phone's editor, closed at Enter by its own surface, is the one allowed item);
+ * - refused in the gate / the page made again after the press: the differences, during the press and once
+ *   settled, are only the named ALLOWED items of the row (each with its reason below); anything else is
+ *   `unlisted` and red. The note's optimistic text that shows and goes during such a race is not allowed: it
+ *   is pinned by its own name (KNOWN_OPTIMISTIC_NOTE, "known / needs decision") during the press, and must not
+ *   be left once settled.
  *
  * - allowed (`allow`): one request, the same URL・method・headers・body as before (invariant 1); the success
  *   reloads what it reloaded (the timer list re-read, the dialog's `onSaved`, the list cache's refresh); the
@@ -27,7 +37,7 @@
  *   rows.
  */
 
-export type TimerNoteWrite = 'timer-cancel' | 'timer-clear-history' | 'timer-create' | 'note-save';
+export type TimerNoteWrite = 'timer-cancel' | 'timer-clear-history' | 'timer-create' | 'note-save' | 'note-save-phone';
 
 export type GateAnswer = 'allow' | 'refuse' | 'refuse-in-gate' | 'recreated-after-press' | '500' | 'no-response';
 
@@ -35,7 +45,30 @@ export type GateAnswer = 'allow' | 'refuse' | 'refuse-in-gate' | 'recreated-afte
 export const REFUSED_ANSWERS: readonly GateAnswer[] = ['refuse', 'refuse-in-gate', 'recreated-after-press'];
 export type PagePlace = 'page' | 'outside';
 
-export const TIMER_NOTE_WRITES: readonly TimerNoteWrite[] = ['timer-cancel', 'timer-clear-history', 'timer-create', 'note-save'];
+export const TIMER_NOTE_WRITES: readonly TimerNoteWrite[] = [
+  'timer-cancel',
+  'timer-clear-history',
+  'timer-create',
+  'note-save',
+  'note-save-phone',
+];
+
+/**
+ * The differences a refusal in the gate (or the page made again) may draw — the PM's list (再指示 1b), each
+ * with its reason. Nothing else may differ.
+ */
+/** timer-clear-history, during the press: the confirm is part of the person's press (the gate decides after it). */
+export const CONFIRM_DIALOG = 'allowed: the confirm dialog (part of the press)';
+/** timer-clear-history, during and after: the confirm's Modal kept mounted closed for its exit animation (#1114). */
+export const CLOSED_MODAL = 'allowed: the closed Modal (exit animation)';
+/** timer-create, during the press only: the register button disabled while submitting, and back. */
+export const REGISTER_DISABLED = 'allowed: the register button disabled and back';
+/** note-save (PC and phone): the editor closed at Enter (before the save reaches the gate); the draft is kept. */
+export const EDITOR_CLOSED = 'allowed: the note editor closed at Enter';
+/** Not allowed: pinned as today's behaviour during the press of a race refusal, never left once settled. */
+export const KNOWN_OPTIMISTIC_NOTE = 'known/needs decision: the optimistic note text';
+/** A difference outside the row's list. */
+export const UNLISTED = 'unlisted';
 
 /** The worktree the rows press in. */
 export const GATE_WORKTREE = 'wt-a2';
@@ -48,9 +81,11 @@ export const STORED_NOTE = 'the stored note';
 
 export interface SentWrite {
   url: string;
+  /** The keys of the `RequestInit` passed (sorted). */
+  initKeys: string[];
   method: string;
-  /** The `Content-Type` header the request carried (`null`: none). */
-  contentType: string | null;
+  /** All the headers the request carried (lower-cased names). */
+  headers: Record<string, string>;
   /** The parsed JSON body (`null`: none). */
   body: unknown;
 }
@@ -69,11 +104,15 @@ export interface TimerNoteGateObservation {
    * (opened again when it was closed); `null` for the others.
    */
   draft: string | null;
+  /** The notes: how many times `SESSION_NOTE_OPEN_EVENT` was raised (`null` for the timers). */
+  openEvents: number | null;
   /**
-   * Some render during or after the press showed a flag other than before it (the confirm dialog, the
-   * dialog's submitting and warning, the note's editor and its reason). The cancel has no flag: never.
+   * Refused rows: the named differences any drawing during the press showed against the one before it
+   * (sorted, `UNLISTED` for anything outside the row's list); `null` for the rows that are not refused.
    */
-  touched: boolean;
+  pressDiffs: string[] | null;
+  /** Refused rows: the named differences of the settled drawing against the one before the press. */
+  settledDiffs: string[] | null;
 }
 
 const JSON_TYPE = 'application/json';
@@ -81,21 +120,46 @@ const base = `/api/worktrees/${GATE_WORKTREE}`;
 
 /** Each press's request, as the components sent it before #4398 (the rows press with these arguments). */
 export const REQUESTS: Readonly<Record<TimerNoteWrite, SentWrite>> = {
-  'timer-cancel': { url: `${base}/timers?timerId=${PENDING_TIMER_ID}`, method: 'DELETE', contentType: null, body: null },
-  'timer-clear-history': { url: `${base}/timers/history`, method: 'DELETE', contentType: null, body: null },
+  'timer-cancel': { url: `${base}/timers?timerId=${PENDING_TIMER_ID}`, initKeys: ['method'], method: 'DELETE', headers: {}, body: null },
+  'timer-clear-history': { url: `${base}/timers/history`, initKeys: ['method'], method: 'DELETE', headers: {}, body: null },
   'timer-create': {
     url: `${base}/timers`,
+    initKeys: ['body', 'headers', 'method'],
     method: 'POST',
-    contentType: JSON_TYPE,
+    headers: { 'content-type': JSON_TYPE },
     body: { cliToolId: 'claude', instanceId: 'claude', message: TYPED, delayMs: 300000 },
   },
   'note-save': {
     url: `${base}/instances/notes`,
+    initKeys: ['body', 'headers', 'method'],
     method: 'PUT',
-    contentType: JSON_TYPE,
+    headers: { 'content-type': JSON_TYPE },
+    body: { instanceId: 'claude', text: TYPED, baseVersion: 3 },
+  },
+  'note-save-phone': {
+    url: `${base}/instances/notes`,
+    initKeys: ['body', 'headers', 'method'],
+    method: 'PUT',
+    headers: { 'content-type': JSON_TYPE },
     body: { instanceId: 'claude', text: TYPED, baseVersion: 3 },
   },
 };
+
+/** What a refused press draws, against the drawing before it: [during the press, once settled]. */
+function refusedDiffs(write: TimerNoteWrite, gate: GateAnswer): [string[], string[]] {
+  const phone = write === 'note-save-phone';
+  if (gate === 'refuse') return phone ? [[EDITOR_CLOSED], [EDITOR_CLOSED]] : [[], []];
+  switch (write) {
+    case 'timer-cancel':
+      return [[], []];
+    case 'timer-clear-history':
+      return [[CLOSED_MODAL, CONFIRM_DIALOG].sort(), [CLOSED_MODAL]];
+    case 'timer-create':
+      return [[REGISTER_DISABLED], []];
+    default:
+      return [[EDITOR_CLOSED, KNOWN_OPTIMISTIC_NOTE].sort(), [EDITOR_CLOSED]];
+  }
+}
 
 /** Takes a table row as the mouth hands it; its axes are `write`, `gate`, `place`. */
 export function timerNotesPageGateOracle(table: Record<string, unknown>): TimerNoteGateObservation {
@@ -113,13 +177,23 @@ export function timerNotesPageGateOracle(table: Record<string, unknown>): TimerN
     open = gate === 'refuse' || ordinaryFailure;
     draft = TYPED;
   }
+  if (write === 'note-save-phone') {
+    // The phone's editor closes at Enter; an ordinary failure opens it again with the draft and the reason.
+    open = ordinaryFailure;
+    draft = TYPED;
+  }
+  const note = write === 'note-save' || write === 'note-save-phone';
+  const [pressDiffs, settledDiffs] = refused ? refusedDiffs(write, gate) : [null, null];
   return {
     sent: refused ? [] : [REQUESTS[write]],
-    failed: write === 'note-save' && ordinaryFailure,
+    failed: note && ordinaryFailure,
     reloaded: gate === 'allow',
     open,
     draft,
-    touched: write !== 'timer-cancel' && gate !== 'refuse',
+    // Only the phone asks its editor to open again, and only on an ordinary failure.
+    openEvents: note ? (write === 'note-save-phone' && ordinaryFailure ? 1 : 0) : null,
+    pressDiffs,
+    settledDiffs,
   };
 }
 

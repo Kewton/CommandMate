@@ -11,9 +11,15 @@
  * (500, no response) is told as before (negative control); outside a page it is as before. The gate's answers
  * are a1's six: `refuse` (at the press), `refuse-in-gate` (allowed at the press, the 401 taken right before the
  * request leaves), `recreated-after-press` (the page made again between the press and the request: the press's
- * token decides), `allow`, `500`, `no-response`. The flags of the press (the confirm, the dialog's submitting
- * and warning, the note's editor and reason) are watched over every commit of the tree (a React Profiler),
- * not only their last value. Expectations: `./timer-notes-page-gate-4398.oracle.ts`.
+ * token decides), `allow`, `500`, `no-response`. Expectations: `./timer-notes-page-gate-4398.oracle.ts`.
+ *
+ * 再指示 1・1b: a refusal is one observation over the whole drawing — `document.body.innerHTML` before the
+ * press, after every commit of the tree during it (a React Profiler) and once settled — compared by
+ * `diffNames`: refused at the press, nothing differs; refused in the gate or after the page was made again,
+ * only the row's named allowed items differ (the oracle's list, each with its reason); the note's optimistic
+ * text is pinned by its own name during such a race and must be gone once settled. The phone's note
+ * (`useMobileSessionNoteEditor`, its whole return value drawn) is a row of its own. The requests are compared
+ * whole (the init's keys and every header), and `SESSION_NOTE_OPEN_EVENT` is counted.
  *
  * Positive control: before #4398 every refused row is red (the write was sent).
  *
@@ -59,7 +65,11 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { TimerPane } from '@/components/worktree/TimerPane';
 import { TimerEditDialog } from '@/components/worktree/timers/TimerEditDialog';
-import { resetSessionNoteHandoffForTests, TerminalSplitPane } from '@/components/worktree/TerminalSplitPane';
+import {
+  resetSessionNoteHandoffForTests,
+  SESSION_NOTE_OPEN_EVENT,
+  TerminalSplitPane,
+} from '@/components/worktree/TerminalSplitPane';
 import { MobileSessionNoteEditor, useMobileSessionNoteEditor } from '@/components/worktree/MobileTerminalTabSessionNote';
 import { ConfirmProvider } from '@/components/ui/ConfirmDialog';
 import { HandoffPageOwnerContext } from '@/hooks/useHandoffPageOwner';
@@ -75,6 +85,12 @@ import {
 import type { AgentInstance } from '@/lib/cli-tools/types';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
+  CLOSED_MODAL,
+  CONFIRM_DIALOG,
+  EDITOR_CLOSED,
+  KNOWN_OPTIMISTIC_NOTE,
+  REGISTER_DISABLED,
+  UNLISTED,
   GATE_WORKTREE as W,
   GATED_WRITE_SITES,
   PENDING_TIMER_ID,
@@ -139,11 +155,11 @@ function installFetch(answer: GateAnswer) {
       if (/\/timers(\?|$)/.test(url)) return json(200, { timers: TIMERS, hasMore: false });
       return json(200, {});
     }
-    const headers = new Headers(init?.headers);
     sent.push({
       url,
+      initKeys: Object.keys(init ?? {}).sort(),
       method,
-      contentType: headers.get('Content-Type'),
+      headers: Object.fromEntries(new Headers(init?.headers).entries()),
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
     });
     if (answer === 'no-response') throw new TypeError('Failed to fetch');
@@ -165,27 +181,78 @@ function publishCache(): void {
 const q = (testId: string) => document.querySelector(`[data-testid="${testId}"]`);
 const inputValue = (testId: string) => (q(testId) as HTMLInputElement | HTMLTextAreaElement | null)?.value ?? null;
 
-/** The flags of each row's press, as the DOM shows them after a commit. */
-function flagsOf(write: TimerNoteWrite): string {
+/** The whole drawing (portals included). */
+const drawing = (): string => document.body.innerHTML;
+
+/** Takes one named item out of a drawing (both sides are taken the same way). */
+type Normalizer = (root: HTMLElement) => void;
+const removeAll =
+  (selector: string): Normalizer =>
+  (root) =>
+    root.querySelectorAll(selector).forEach((el) => el.remove());
+/** The Modal's portal (a child of `body`) in the given state. */
+const modalPortal =
+  (state: 'open' | 'closed'): Normalizer =>
+  (root) =>
+    Array.from(root.children).forEach((child) => {
+      if (child.matches('div.fixed.inset-0.overflow-y-auto') && child.querySelector(':scope > [data-state]')?.getAttribute('data-state') === state) {
+        child.remove();
+      }
+    });
+
+const normalized = (html: string, normalizers: Normalizer[]): string => {
+  const root = document.createElement('div');
+  root.innerHTML = html;
+  for (const normalize of normalizers) normalize(root);
+  return root.innerHTML;
+};
+
+/**
+ * The named items by which `after` differs from `before`: [] when they are the same drawing; [UNLISTED]
+ * when taking every listed item out still leaves a difference; else the items without which they differ.
+ */
+function diffNames(before: string, after: string, items: ReadonlyArray<readonly [string, Normalizer]>): string[] {
+  if (before === after) return [];
+  const all = items.map(([, n]) => n);
+  if (normalized(before, all) !== normalized(after, all)) return [UNLISTED];
+  const needed = items
+    .filter((_, i) => {
+      const rest = items.filter((__, j) => j !== i).map(([, n]) => n);
+      return normalized(before, rest) !== normalized(after, rest);
+    })
+    .map(([name]) => name);
+  return needed.length > 0 ? needed.sort() : [UNLISTED];
+}
+
+/** The row's allowed differences (the PM's list, 再指示 1b) — the reasons are the oracle's. */
+function allowedItems(write: TimerNoteWrite): Array<readonly [string, Normalizer]> {
   switch (write) {
-    case 'timer-cancel':
-      return '[]';
     case 'timer-clear-history':
-      return JSON.stringify([q('confirm-dialog') !== null]);
+      return [
+        [CONFIRM_DIALOG, modalPortal('open')],
+        [CLOSED_MODAL, modalPortal('closed')],
+      ];
     case 'timer-create':
-      return JSON.stringify([
-        q('dialog-host-open')?.textContent ?? null,
-        (q('timer-register-button') as HTMLButtonElement | null)?.disabled ?? null,
-        q('timer-session-warning') !== null,
-        inputValue('timer-message-input'),
-      ]);
+      return [
+        [
+          REGISTER_DISABLED,
+          (root) => root.querySelectorAll('[data-testid="timer-register-button"]').forEach((el) => el.removeAttribute('disabled')),
+        ],
+      ];
+    case 'note-save':
+      return [[EDITOR_CLOSED, removeAll('[data-testid="split-session-note-editor-0"]')]];
+    case 'note-save-phone':
+      return [[EDITOR_CLOSED, removeAll('[data-testid="mobile-session-note-editor"], [data-testid="phone-editing"]')]];
     default:
-      return JSON.stringify([
-        q('split-session-note-input-0') !== null,
-        q('split-session-note-input-0-error') !== null,
-        inputValue('split-session-note-input-0'),
-      ]);
+      return [];
   }
+}
+
+/** Not allowed, named during the press only (known / needs decision): the note's optimistic text. */
+function knownItems(write: TimerNoteWrite): Array<readonly [string, Normalizer]> {
+  if (write === 'note-save') return [[KNOWN_OPTIMISTIC_NOTE, removeAll('[data-testid="split-session-note-0"]')]];
+  if (write === 'note-save-phone') return [[KNOWN_OPTIMISTIC_NOTE, removeAll('[data-testid="phone-note"]')]];
+  return [];
 }
 
 function DialogHost({ onSaved }: { onSaved: () => void }) {
@@ -196,6 +263,23 @@ function DialogHost({ onSaved }: { onSaved: () => void }) {
       <span data-testid="dialog-host-open">{String(open)}</span>
       <TimerEditDialog isOpen={open} worktreeId={W} onClose={() => setOpen(false)} onSaved={onSaved} />
     </>
+  );
+}
+
+/** The phone's note: `useMobileSessionNoteEditor` and its editor, its whole return value drawn. */
+function Phone() {
+  const { sessionNote, noteEditing, openNoteEditor, closeNoteEditor, commitNote } = useMobileSessionNoteEditor(W, 'claude');
+  return (
+    <div>
+      <span data-testid="phone-note">{JSON.stringify(sessionNote)}</span>
+      <span data-testid="phone-editing">{String(noteEditing)}</span>
+      <button data-testid="open" onClick={openNoteEditor}>
+        open
+      </button>
+      {noteEditing && (
+        <MobileSessionNoteEditor showSessionRow={false} sessionNote={sessionNote} onCommit={commitNote} onCancel={closeNoteEditor} />
+      )}
+    </div>
   );
 }
 
@@ -211,6 +295,8 @@ function draw(write: TimerNoteWrite, owner: { current: HandoffPageRegistration |
   const surface =
     write === 'timer-create' ? (
       <DialogHost onSaved={saved} />
+    ) : write === 'note-save-phone' ? (
+      <Phone />
     ) : write === 'note-save' ? (
       <TerminalSplitPane
         worktreeId={W}
@@ -230,7 +316,7 @@ function draw(write: TimerNoteWrite, owner: { current: HandoffPageRegistration |
       </ConfirmProvider>
     );
   const watched = (
-    <Profiler id="a2" onRender={() => history.push(flagsOf(write))}>
+    <Profiler id="a2" onRender={() => history.push(drawing())}>
       {surface}
     </Profiler>
   );
@@ -260,28 +346,42 @@ function arm(gate: GateAnswer, registration: HandoffPageRegistration | null, own
   }
 }
 
-async function runRow(row: { write: TimerNoteWrite; gate: GateAnswer; place: PagePlace }): Promise<TimerNoteGateObservation> {
+interface RowRun extends TimerNoteGateObservation {
+  /** Every drawing during the press (for the named tests). */
+  pressDrawings: string[];
+  before: string;
+  settled: string;
+}
+
+async function pressRow(row: { write: TimerNoteWrite; gate: GateAnswer; place: PagePlace }): Promise<RowRun> {
   const { write, gate } = row;
   const { sent, reads } = installFetch(gate);
   const registration = row.place === 'page' ? registerHandoffPage(W) : null;
   const owner: { current: HandoffPageRegistration | null } | null = registration ? { current: registration } : null;
   const drawn = draw(write, owner);
   await settle();
+  const note = write === 'note-save' || write === 'note-save-phone';
+  const input = write === 'note-save' ? 'split-session-note-input-0' : 'mobile-session-note-input';
 
   // Up to the press: what is typed, the list that is drawn.
   if (write === 'timer-cancel' || write === 'timer-clear-history') {
     await screen.findByText(write === 'timer-cancel' ? 'schedule.timer.cancel' : 'schedule.timer.clearHistory');
   }
   if (write === 'timer-create') fireEvent.change(screen.getByTestId('timer-message-input'), { target: { value: TYPED } });
-  if (write === 'note-save') {
-    fireEvent.click(screen.getByTestId('split-session-note-0'));
-    fireEvent.change(screen.getByTestId('split-session-note-input-0'), { target: { value: TYPED } });
+  if (note) {
+    fireEvent.click(screen.getByTestId(write === 'note-save' ? 'split-session-note-0' : 'open'));
+    fireEvent.change(screen.getByTestId(input), { target: { value: TYPED } });
   }
   await settle();
   arm(gate, registration, owner);
+  let openEvents = 0;
+  const countOpen = () => {
+    openEvents += 1;
+  };
+  window.addEventListener(SESSION_NOTE_OPEN_EVENT, countOpen);
 
   const readsBefore = reads.length;
-  const before = flagsOf(write);
+  const before = drawing();
   const rendersBefore = drawn.history.length;
   // The press.
   if (write === 'timer-cancel') fireEvent.click(screen.getByText('schedule.timer.cancel'));
@@ -292,10 +392,17 @@ async function runRow(row: { write: TimerNoteWrite; gate: GateAnswer; place: Pag
     if (confirm) fireEvent.click(confirm);
   }
   if (write === 'timer-create') fireEvent.click(screen.getByTestId('timer-register-button'));
-  if (write === 'note-save') fireEvent.keyDown(screen.getByTestId('split-session-note-input-0'), { key: 'Enter' });
+  if (note) fireEvent.keyDown(screen.getByTestId(input), { key: 'Enter' });
   for (let i = 0; i < 4; i++) await settle();
+  window.removeEventListener(SESSION_NOTE_OPEN_EVENT, countOpen);
 
-  const touched = drawn.history.slice(rendersBefore).some((flags) => flags !== before);
+  const settled = drawing();
+  const pressDrawings = drawn.history.slice(rendersBefore);
+  const refused = REFUSED_ANSWERS.includes(gate);
+  const pressItems = [...allowedItems(write), ...knownItems(write)];
+  const pressDiffs = refused ? [...new Set(pressDrawings.flatMap((d) => diffNames(before, d, pressItems)))].sort() : null;
+  const settledDiffs = refused ? diffNames(before, settled, allowedItems(write)) : null;
+
   const listReadAgain = reads.slice(readsBefore).some((url) => /\/timers(\?|$)/.test(url));
   let open: boolean | null = null;
   let draft: string | null = null;
@@ -304,16 +411,32 @@ async function runRow(row: { write: TimerNoteWrite; gate: GateAnswer; place: Pag
     open = q('dialog-host-open')?.textContent === 'true';
     draft = open ? inputValue('timer-message-input') : null;
   }
-  if (write === 'note-save') {
-    open = q('split-session-note-input-0') !== null;
-    failed = q('split-session-note-input-0-error') !== null;
-    // What the editor shows: opened again from the chip when it was closed.
-    if (!open) fireEvent.click(screen.getByTestId('split-session-note-0'));
-    draft = inputValue('split-session-note-input-0');
+  if (note) {
+    open = q(input) !== null;
+    failed = q(`${input}-error`) !== null;
+    // What the editor shows: opened again when it was closed.
+    if (!open) fireEvent.click(screen.getByTestId(write === 'note-save' ? 'split-session-note-0' : 'open'));
+    draft = inputValue(input);
   }
-  const reloaded =
-    write === 'timer-create' ? drawn.saved.mock.calls.length > 0 : write === 'note-save' ? refresh.mock.calls.length > 0 : listReadAgain;
-  return { sent, failed, reloaded, open, draft, touched };
+  const reloaded = write === 'timer-create' ? drawn.saved.mock.calls.length > 0 : note ? refresh.mock.calls.length > 0 : listReadAgain;
+  return {
+    sent,
+    failed,
+    reloaded,
+    open,
+    draft,
+    openEvents: note ? openEvents : null,
+    pressDiffs,
+    settledDiffs,
+    pressDrawings,
+    before,
+    settled,
+  };
+}
+
+async function runRow(row: { write: TimerNoteWrite; gate: GateAnswer; place: PagePlace }): Promise<TimerNoteGateObservation> {
+  const { sent, failed, reloaded, open, draft, openEvents, pressDiffs, settledDiffs } = await pressRow(row);
+  return { sent, failed, reloaded, open, draft, openEvents, pressDiffs, settledDiffs };
 }
 
 beforeEach(() => {
@@ -357,22 +480,46 @@ defineTableTest<TimerNoteGateObservation>({
   run: (row: TableRow) => runRow(row as { write: TimerNoteWrite; gate: GateAnswer; place: PagePlace }),
 });
 
-function Phone() {
-  const { sessionNote, noteEditing, openNoteEditor, closeNoteEditor, commitNote } = useMobileSessionNoteEditor(W, 'claude');
-  return (
-    <div>
-      <button data-testid="open" onClick={openNoteEditor}>
-        open
-      </button>
-      {noteEditing && (
-        <MobileSessionNoteEditor showSessionRow={false} sessionNote={sessionNote} onCommit={commitNote} onCancel={closeNoteEditor} />
-      )}
-    </div>
-  );
-}
-
 describe('[#4398 a2] around the table', () => {
-  it.each(['refuse', 'refuse-in-gate'] as const)(
+  describe('diffNames (the comparison of the whole drawing)', () => {
+    const base = '<div data-testid="a" class="x">text</div><span title="t">1</span>';
+    const items: Array<readonly [string, Normalizer]> = [['the a', removeAll('[data-testid="a"]')]];
+
+    it('(negative control) a drawing changed in one place only does not compare equal', () => {
+      expect(diffNames(base, base.replace('class="x"', 'class="y"'), [])).toEqual([UNLISTED]);
+      expect(diffNames(base, base.replace('>1<', '>2<'), [])).toEqual([UNLISTED]);
+      expect(diffNames(base, base.replace('title="t"', 'title="t" disabled=""'), [])).toEqual([UNLISTED]);
+      // A listed item does not cover a difference outside it.
+      expect(diffNames(base, base.replace('>1<', '>2<'), items)).toEqual([UNLISTED]);
+      expect(diffNames(base, base.replace('text', 'other').replace('>1<', '>2<'), items)).toEqual([UNLISTED]);
+    });
+
+    it('the same drawing is no difference; a difference inside a listed item is named', () => {
+      expect(diffNames(base, base, items)).toEqual([]);
+      expect(diffNames(base, base.replace('text', 'other'), items)).toEqual(['the a']);
+    });
+  });
+
+  it.each(['note-save', 'note-save-phone'] as const)(
+    'known/needs decision: the optimistic note text shows during a race refusal (%s), and is gone once settled',
+    async (write) => {
+      for (const gate of ['refuse-in-gate', 'recreated-after-press'] as const) {
+        const run = await pressRow({ write, gate, place: 'page' });
+        const shown = (html: string) => {
+          const root = document.createElement('div');
+          root.innerHTML = html;
+          const holder = root.querySelector(write === 'note-save' ? '[data-testid="split-session-note-0"]' : '[data-testid="phone-note"]');
+          return holder?.textContent?.includes(TYPED) ?? false;
+        };
+        expect([gate, shown(run.before), run.pressDrawings.some(shown), shown(run.settled)]).toEqual([gate, false, true, false]);
+        cleanup();
+        resetHandoffRegistryForTests();
+        resetSessionNoteHandoffForTests();
+      }
+    },
+  );
+
+  it.each(['refuse', 'refuse-in-gate', 'recreated-after-press'] as const)(
     'the phone’s note (the same save): %s sends nothing, does not open the editor again, keeps the draft for the next open',
     async (gate) => {
       const { sent } = installFetch('allow');
