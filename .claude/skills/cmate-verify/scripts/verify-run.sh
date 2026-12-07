@@ -3632,7 +3632,7 @@ lock_release_as_head() { # <lock-path> <queue-dir> <budget-seconds> <token>…
             # Not by its name (#4288 PR1a-f §3.1, F62): moved to this caller's own name and the token
             # checked — a successor that took the lock while this stopped past its ticket is put back.
             lock_test_pause release-head-judged
-            lock_recover_judged "$lrah_lock" "$LOB_TOKEN" "$LOB_PID" release-owner
+            lock_recover_judged "$lrah_lock" "$LOB_TOKEN" "$LOB_PID" lock-owner
             if [ "$LRC_RESULT" = recovered ]; then LRAH_RESULT=released; else LRAH_RESULT=kept; fi;;
           *)
             LRAH_RESULT=deferred
