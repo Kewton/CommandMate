@@ -811,6 +811,7 @@ lock_errno_of() { # <message>
     *[Nn]o\ space\ left*) echo ENOSPC;;
     *[Tt]oo\ many\ levels*) echo ELOOP;;
     *[Rr]ead-only*) echo EROFS;;
+    *[Ii]nvalid\ argument*) echo EINVAL;;
     *) echo EUNKNOWN;;
   esac
 }
@@ -829,6 +830,8 @@ lock_errno_text() { # <errno>
     ENOTEMPTY) echo "Directory not empty";;
     ENOSPC) echo "No space left on device";;
     ELOOP) echo "Too many levels of symbolic links";;
+    EROFS) echo "Read-only file system";;
+    EINVAL) echo "Invalid argument";;
     *) echo "Unknown error $1";;
   esac
 }

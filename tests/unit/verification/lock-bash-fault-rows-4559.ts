@@ -44,28 +44,27 @@ export const LOCK_ERRNOS: Set<string> = lockErrnosOf(fs.readFileSync(path.join(R
  * (redirect 20: EINVAL and EROFS were named EUNKNOWN through the seam). Empty in a sound tree.
  */
 export function errnoArmsMissing(src: string): string[] {
-  const text = /\nlock_errno_text\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
-  const of = /\nlock_errno_of\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
-  const texts = new Map([...text.matchAll(/^\s+(E[A-Z]+)\) echo "([^"]*)";;/gm)].map((m) => [m[1], m[2]]));
-  const ofArms = [...of.matchAll(/^\s+(\S+)\) echo (E[A-Z]+);;/gm)].map((m) => ({ glob: m[1], code: m[2] }));
+  const fn = (name: string): string => new RegExp(`\\n(${name}\\(\\) \\{[^\\n]*\\n[\\s\\S]*?\\n\\})`).exec(src)?.[1] ?? '';
+  const names = [...lockErrnosOf(src)].filter((e) => e !== 'EUNKNOWN');
+  // the two functions of this text, run by bash: the text of each name, and the name lock_errno_of reads it back as
+  const r = spawnSync(
+    'bash',
+    ['-c', `${fn('lock_errno_text')}\n${fn('lock_errno_of')}\nfor e in "$@"; do t=$(lock_errno_text "$e"); printf '%s %s\\n' "$e" "$(lock_errno_of "$t")"; done`, 'x', ...names],
+    {
+      encoding: 'utf8',
+    },
+  );
+  const back = new Map(
+    r.stdout
+      .trim()
+      .split('\n')
+      .map((l) => l.split(' ') as [string, string]),
+  );
+  const texts = new Set([...(/\nlock_errno_text\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '').matchAll(/^\s+(E[A-Z]+)\)/gm)].map((m) => m[1]));
   const out: string[] = [];
-  for (const e of lockErrnosOf(src)) {
-    if (e === 'EUNKNOWN') continue;
-    const t = texts.get(e);
-    if (t === undefined) {
-      out.push(`${e}: no text`);
-      continue;
-    }
-    // the first arm of lock_errno_of whose glob the text matches must answer e (the seam reads it back)
-    const hit = ofArms.find((a) =>
-      new RegExp(
-        `^${a.glob
-          .replace(/\\ /g, ' ')
-          .replace(/\[([^\]]+)\]/g, '[$1]')
-          .replace(/\*/g, '.*')}$`,
-      ).test(t),
-    );
-    if (hit?.code !== e) out.push(`${e}: read back as ${hit?.code ?? 'EUNKNOWN'}`);
+  for (const e of names) {
+    if (!texts.has(e)) out.push(`${e}: no text`);
+    else if (back.get(e) !== e) out.push(`${e}: read back as ${back.get(e) ?? '?'}`);
   }
   return out.sort();
 }
