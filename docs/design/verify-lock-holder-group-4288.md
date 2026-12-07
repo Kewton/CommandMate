@@ -324,6 +324,7 @@ drain_group G:
 | `owner-fields` | bash・TS・同期 JS | 呼び手の欄（`LOCK_OWNER_EXTRA`／`ownerFields`）に予約の鍵が無いか（PR1a-f の I1-c） | 札も `mkdir` もせずに断る（取らない） |
 | `ownerless-mtime` | bash・TS・同期 JS | owner の無い空の `<lock>` の mtime（`ownerlessGraceMs` の年齢。D3） | 古いと読まない: `<lock>` を消さない・その周回は `mkdir` しない（取らない） |
 | `ownerless-rmdir` | bash・TS・同期 JS | 猶予を過ぎた owner の無い空の `<lock>` の `rmdir` | その周回は `mkdir` しない（取らない）。点・パス・errno を出す |
+| `handoff-read` | bash | 公開の前の最初の owner の読み（T0 の欄 `label`・`run_dir` の引き継ぎと pid の確かめ） | 読み直さず、ゲートを始めない（stage=token。点と errno を名指す）〔#4559 PR-3b〕 |
 | `handoff-group` | bash | `ps -o pgid=`（ゲートのグループ G の確かめ） | ゲートを始めない（stage=group） |
 | `handoff-token` | bash・TS・同期 JS | 公開の前の owner の読み（T0 か） | ゲートを始めない・解放しない（stage=token） |
 | `handoff-publish` | bash・TS・同期 JS | `mv .owner-T1 → owner`（公開） | ゲートを始めない（stage=mv） |

@@ -457,6 +457,17 @@ run_lock_set_pid() {
     dir=$(run_lock_dir)
     run_lock_begin "$dir"
     lock_obs_owner handoff-read "$dir"
+    # #4559 PR-3b: the first read is unknown — not published (§2.8: an unknown starts no gate). Not read again: a
+    # second read would hide the unknown; stage token is the first read's ("not <T0> (unreadable under I-6)").
+    case "$LOB_CLASS" in
+        record | missing) ;;
+        *)
+            RUN_LOCK_ERROR="run-lock: handoff-failed stage=token point=handoff-read errno=${LOB_CODE:-EUNKNOWN}"
+            RUN_LOCK_STAGE=token
+            run_lock_end
+            return 1
+            ;;
+    esac
     text=${lob_out:-}
     if [ "$LOB_CLASS" = record ] && [ "$LOB_TOKEN" = "$t0" ] && [ "$LOB_PID" != "$$" ]; then
         RUN_LOCK_ERROR="run-lock: the recorded pid $LOB_PID is not this shell ($$)"
