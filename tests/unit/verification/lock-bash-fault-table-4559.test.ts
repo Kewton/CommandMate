@@ -47,7 +47,8 @@ const OWNER_HEAD = 'lock_obs_owner() { # <point> <dir> [<file>]\n';
  * G1, the ratchet (redirect 19; design v4.1 §3 (b); redirect 23 P3: the set, not the count): per entry, the points its
  * sites reach in the code that its scene does not reach (no row in the table). A point added is red (named); a point
  * gone is red until it is taken out here — one gone and another added is red too.
- * Total 403 at 83a3ff71c and after the rebase onto 064cde77e. The list is written to dev-reports/issue-4559-pr3b-unreached.md
+ * Total 403 at 83a3ff71c and after the rebase onto 064cde77e; 401 after redirect 24 C1 (a) (lock_acquire_path's scene takes
+ * the owner-less grace lib.sh sets: lock-list and lock-owner reached). The list is written to dev-reports/issue-4559-pr3b-unreached.md
  * when dev-reports/ exists (it is not committed).
  */
 const UNREACHED_FIXED: Readonly<Record<string, readonly string[]>> = {
@@ -110,8 +111,6 @@ const UNREACHED_FIXED: Readonly<Record<string, readonly string[]>> = {
     'holder-pid',
     'holder-read',
     'holder-relist',
-    'lock-list',
-    'lock-owner',
     'lock-rmdir',
     'owner-tmp-pid',
     'owner-undo-link',
@@ -466,7 +465,7 @@ const UNREACHED_FIXED: Readonly<Record<string, readonly string[]>> = {
 };
 
 describe('#4559 the bash fault table: completeness (design §3)', () => {
-  it('(b) G1 ratchet: the unreached (entry, point) pairs per entry are the fixed counts (403); negative controls: a scene taken away, a count too high', () => {
+  it('(b) G1 ratchet: the unreached (entry, point) pairs per entry are the fixed set (401); negative controls: a scene taken away, a count too high', () => {
     const e = ENUM();
     const now = unreachedAll(e, BASH_SCENARIOS, (entry) => resolvedRun(entry).reach);
     const dir = path.join(REPO, 'dev-reports');
@@ -478,7 +477,7 @@ describe('#4559 the bash fault table: completeness (design §3)', () => {
       );
     }
     expect(ratchet(now, UNREACHED_FIXED)).toEqual([]);
-    expect(Object.values(UNREACHED_FIXED).reduce((a, b) => a + b.length, 0)).toBe(403);
+    expect(Object.values(UNREACHED_FIXED).reduce((a, b) => a + b.length, 0)).toBe(401);
     // a scene that reaches nothing (taken away): its entry's set grows, the points named
     const lost = unreachedAll(e, BASH_SCENARIOS, (entry) => (entry === 'lock_release' ? new Map() : resolvedRun(entry).reach));
     expect(ratchet(lost, UNREACHED_FIXED)).toEqual([expect.stringMatching(/^more unreached: lock_release: \+/)]);

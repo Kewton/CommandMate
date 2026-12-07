@@ -23,6 +23,16 @@ import {
   ruleOf,
   sameAnswer,
   SET_PID_STAGE,
+  ANSWER_ENTRIES,
+  ANSWER_TABLE,
+  advancing,
+  isEvidence,
+  judgeByTable,
+  mutants,
+  sceneBase,
+  threeValued,
+  unknownIs,
+  valueClass,
   type Answer,
   type FaultRow,
   type Run,
@@ -118,8 +128,8 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
     expect(judgeRow(r, deferred, deferred).ok).toBe(false);
     expect(judgeRow(r, deferred, { ...deferred, unknown: null, result: 'released' }).ok).toBe(false);
     expect(judgeRow(r, deferred, { ...deferred, unknown: null, disk: [] }).ok).toBe(false);
-    // bash must name it
-    expect(judgeRow(r, { ...deferred, unknown: null }, { ...deferred, unknown: null }).ok).toBe(true);
+    // bash must name it (redirect 24 C7: an unnamed bash is not passed by the JS's silence)
+    expect(judgeRow(r, { ...deferred, unknown: null }, { ...deferred, unknown: null }).ok).toBe(false);
     expect(judgeRow(r, { ...deferred, unknown: 'holder-read EIO' }, { ...deferred, unknown: null }).ok).toBe(false);
   });
 
@@ -167,7 +177,9 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     }
     // a point not listed is not read by a rule
     expect(bashRuleOf({ entry: 'lock_take_ticket', point: 'pid' })).toBeUndefined();
-    expect(bashRuleOf({ entry: 'lock_cleanup_on_exit', point: 'release-owner' })).toBeUndefined();
+    expect(bashRuleOf({ entry: 'lock_drain_group', point: 'release-owner' })).toBeUndefined();
+    // redirect 24 C1 (a): an as-core entry reads every point as its core's
+    expect(bashRuleOf({ entry: 'lock_cleanup_on_exit', point: 'release-owner' })).toMatchObject({ kind: 'as-core', core: 'lock_release', shift: { 'release-owner': 1 } });
   });
 
   it('the design rows and the source lines the rules name are there', () => {
@@ -300,5 +312,134 @@ describe('the sources the rows rest on are pinned by function and text (redirect
     expect(resolveAnchor({ file: vr, fn: 'no_such_function', text: 'lock_gen_give_up released' })).toHaveProperty('error');
     expect(resolveAnchor({ file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'machineLockAcquisition', text: "giveUpGen('withdrawn');" })).toHaveProperty('error');
     expect(resolveAnchor({ file: vr, fn: 'lock_acquire_path', text: 'lock_gen_give_up released', near: 'no such text' })).toHaveProperty('error');
+  });
+});
+
+describe('redirect 24: C1 (a) as-core on every point, C1 (b) the answer table, C2 … C4・C6・C7', () => {
+  const run = (o: Partial<Run>): Run => ({ result: '', unknown: null, disk: [], reach: new Map(), err: '', tmpLeft: [], tmpNew: [], token: '', ...o });
+  const row = (entry: string, point: string, code = 'EIO', k = 1): FaultRow => ({ entry, point, k, code });
+
+  it('C1 (a): the five entries are their cores on every point, each with the JS-diff source and an anchor', () => {
+    const all = BASH_ROW_RULES.filter((x) => x.allPoints);
+    expect(Object.fromEntries(all.flatMap((x) => x.entries.map((e) => [e, `${x.kind} ${x.core}`])))).toEqual({
+      product_lock_acquire: 'as-core lock_acquire_path',
+      product_lock_recover_only: 'as-core lock_recover_only',
+      product_lock_release: 'as-core lock_release_held',
+      lock_cleanup_on_exit: 'as-core lock_release',
+      lock_process_undrained: 'as-core lock_release',
+    });
+    for (const x of all) {
+      expect(x.why).toContain('写し元の核は JS との差分の表で確かめ済み');
+      expect(x.anchors?.length).toBeGreaterThan(0);
+      expect(BASH_SCENARIOS[x.core ?? '']?.js).toBeDefined();
+    }
+    // no other rule reads a point of theirs
+    for (const x of BASH_ROW_RULES.filter((y) => !y.allPoints)) for (const e of x.entries) expect(all.some((y) => y.entries.includes(e))).toBe(false);
+  });
+
+  it('C1 (b): every table row is for the eight entries (or the trap’s own read), cites a design line that names its point', () => {
+    expect([...ANSWER_ENTRIES].sort()).toEqual(
+      [
+        'lock_child_wait',
+        'lock_collect_garbage',
+        'lock_reclaim_gone',
+        'lock_recover_judged',
+        'lock_release_own_gone',
+        'lock_take_ticket',
+        'lock_ticket_retirable',
+        'run_lock_set_pid',
+      ].sort(),
+    );
+    const lines = (f: string): string[] => fs.readFileSync(path.join(REPO, f), 'utf8').split('\n');
+    for (const a of ANSWER_TABLE) {
+      for (const e of a.entries) expect(ANSWER_ENTRIES.has(e) || e === 'lock_cleanup_on_exit').toBe(true);
+      const m = /^(docs\/design\/[\w.-]+\.md):(\d+)((?:・:\d+)*)/.exec(a.source);
+      expect(m, a.source).not.toBeNull();
+      const nums = [m![2], ...m![3].split('・:').filter(Boolean)].map(Number);
+      const text = nums.map((n) => lines(m![1])[n - 1] ?? '').join('\n');
+      // each cited line is a design row (of a point, or the stage the point is read as) or a line naming the row's point
+      for (const n of nums) {
+        const l = lines(m![1])[n - 1] ?? '';
+        expect(/^\| `[a-z-]+`/.test(l) || a.points.some((pt) => l.includes(`\`${pt}\``)), `${a.source} line ${n}`).toBe(true);
+      }
+      expect(a.points.some((pt) => text.includes(`\`${pt}\``)) || /handoff-go/.test(text), a.source).toBe(true);
+    }
+    // no two rows answer the same (entry, point, k, value class)
+    const keys = ANSWER_TABLE.flatMap((a) => a.entries.flatMap((e) => a.points.flatMap((pt) => a.cls.map((c) => `${e} ${pt} ${a.k ?? '*'} ${c}`))));
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('C1 (b): the value classes are read from the observers (kill -0 points), not listed', () => {
+    expect(valueClass('pid', 'ESRCH')).toBe('gone');
+    expect(valueClass('pid', 'EPERM')).toBe('alive');
+    expect(valueClass('reclaim-owner', 'ESRCH')).toBe('unknown');
+    expect(valueClass('list-queue', 'ENOENT')).toBe('absent');
+    expect(valueClass('handoff-ack', 'EEXIST')).toBe('exists');
+    // an exclusive create's EEXIST (its design row: 排他作成) is the create failing — an unknown; end-link's is the end found
+    expect(valueClass('end-tmp', 'EEXIST')).toBe('unknown');
+    expect(valueClass('handoff-gen-tmp', 'EEXIST')).toBe('unknown');
+    expect(valueClass('end-link', 'EEXIST')).toBe('exists');
+  });
+
+  it('C1 (b): a table row is green with its answer and red with every wrong answer generated from it', () => {
+    const r = row('lock_reclaim_gone', 'reclaim-rmdir');
+    const res = run({ result: 'rc0 yes', disk: ['aside [D] -> []'] });
+    const ok = run({ result: 'rc1 unknown:reclaim-rmdir:/x/x.lock:EIO', unknown: null, disk: [] });
+    expect(judgeByTable(r, ok, res)).toBeNull();
+    expect(judgeByTable(r, { ...ok, result: 'rc0 yes' }, res)).toMatch(/^answer table/);
+    expect(judgeByTable(r, { ...ok, result: 'rc1 unknown:reclaim-rmdir:/x/x.lock:ENOENT' }, res)).toMatch(/^answer table/);
+    expect(judgeByTable(r, { ...ok, disk: ['aside [D] -> []'] }, res)).toMatch(/^answer table/);
+    const ms = mutants(r, ok, { js: null, res });
+    expect(ms.length).toBeGreaterThan(0);
+    for (const m of ms) expect(judgeByTable(r, m.run, res), m.kind).not.toBeNull();
+    // a named unknown the table wants: dropped or another errno is red
+    const n = row('run_lock_set_pid', 'handoff-read');
+    const hold = ['g000000000001 new -> caller open', 'lock none -> caller'];
+    const named = run({ result: 'rc1 token', unknown: 'handoff-read EIO', disk: hold });
+    expect(judgeByTable(n, named, run({ result: 'rc0', disk: hold }))).toBeNull();
+    expect(judgeByTable(n, { ...named, unknown: null }, run({ result: 'rc0', disk: hold }))).not.toBeNull();
+    expect(judgeByTable(n, { ...named, unknown: 'handoff-read EINVAL' }, run({ result: 'rc0', disk: hold }))).not.toBeNull();
+  });
+
+  it("C2・C3: the scene's own holding and an owner-less generation are not an unknown's taking; negative controls", () => {
+    expect(sceneBase('lock_process_undrained')).toEqual(HOLDING_KEPT);
+    expect(sceneBase('lock_acquire')).toEqual([]);
+    expect(advancing(HOLDING_KEPT, HOLDING_KEPT)).toEqual([]);
+    expect(advancing(HOLDING_KEPT)).toEqual(HOLDING_KEPT);
+    expect(advancing(['g000000000001 new -> none open'])).toEqual([]);
+    expect(advancing(['g000000000001 new -> caller open', 'lock none -> other'], HOLDING_KEPT)).toEqual(['lock none -> other']);
+    expect(advancing(['g000000000002 D open -> D dead'])).toEqual(['g000000000002 D open -> D dead']);
+  });
+
+  it('C4: evidence is decided by the JS (the same answer with the fault as without); negative controls', () => {
+    expect(isEvidence('gen-tmp-mkdir', 'EEXIST')).toBe(true);
+    expect(isEvidence('holder-read', 'ENOENT')).toBe(true);
+    expect(isEvidence('mkdir-lock', 'EIO')).toBe(false);
+    expect(isEvidence('end-link', 'EIO')).toBe(false);
+  });
+
+  it("C6: a form rule's naming stands; the default's naming is asked only without it", () => {
+    const r = row('lock_drain_group', 'group');
+    const res = run({ result: 'drained' });
+    const b = run({ result: 'unknown', unknown: 'EIO' });
+    expect(threeValued(r, b, res, { formNamed: true })).toBeNull();
+    expect(threeValued(r, b, res)).toMatch(/^unnamed/);
+  });
+
+  it('C7: #4795 and #4288 rows check the point and the errno; negative controls', () => {
+    expect(unknownIs('end-link EIO', row('run_lock_release', 'end-link'))).toBe(true);
+    expect(unknownIs('end-link EINVAL', row('run_lock_release', 'end-link'))).toBe(false);
+    expect(unknownIs(null, row('run_lock_release', 'end-link'))).toBe(false);
+    expect(unknownIs('release-owner EUNKNOWN', row('run_lock_release', 'release-owner', 'EAGAIN'))).toBe(true);
+    const d: Answer = { result: 'deferred', unknown: 'end-link EINVAL', disk: HOLDING_KEPT };
+    expect(judgeRow(row('run_lock_release', 'end-link'), d, { ...d, unknown: null }).ok).toBe(false);
+    expect(judgeRow(row('run_lock_release', 'end-link'), { ...d, unknown: 'end-link EIO' }, { ...d, unknown: null }).ok).toBe(true);
+    // a resolved value (ENOENT) named by nothing is compared as any row; named, it must be its point and errno
+    const rel: Answer = { result: 'released', unknown: null, disk: ['g000000000001 new -> caller released'] };
+    expect(judgeRow(row('run_lock_release', 'holder-read', 'ENOENT'), rel, rel).ok).toBe(true);
+    expect(judgeRow(row('run_lock_release', 'holder-read', 'ENOENT'), { ...rel, unknown: 'holder-read EIO' }, rel).ok).toBe(false);
+    expect(judgeRow(row('run_lock_release', 'holder-read', 'ENOENT'), { ...rel, result: 'deferred' }, rel).ok).toBe(false);
+    const f: Answer = { result: 'not acquired', unknown: 'owner-pid EINVAL', disk: [] };
+    expect(judgeRow(row('run_lock_acquire', 'owner-pid'), f, { ...f, text: 'pid 1 is not this process' }).ok).toBe(false);
   });
 });

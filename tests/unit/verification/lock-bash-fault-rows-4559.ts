@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
-import { enumerate, type Enumeration, type EntryRow } from './lock-bash-fault-enum-4559';
+import { enumerate, ENUM_FILES, type Enumeration, type EntryRow } from './lock-bash-fault-enum-4559';
 import { independentValues } from './lock-bash-fault-values-4559';
 import { loadKvCodec } from './lock-bash-fault-kv-4559';
 import { acquireRunLock } from '../../../src/lib/agent-health/run-lock';
@@ -450,9 +450,11 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `fault_on; lock_acquire_path "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
+    // redirect 24 C1 (a): with the owner-less grace (I3 / D3) as lib.sh sets it (PRODUCT_LOCK_OWNERLESS_GRACE_MS=600000), so
+    // the core's rows include the clean-up's reads (lock-owner, lock-list) that product_lock_acquire's are compared with
+    bash: `LOCK_OWNERLESS_GRACE_MS=600000; fault_on; lock_acquire_path "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
     release: 'lock_cleanup_on_exit',
-    js: (root, fault, warn, arm) => jsAcquire({ lockPath: path.join(root, 'x.lock') })(root, fault, warn, arm),
+    js: (root, fault, warn, arm) => jsAcquire({ lockPath: path.join(root, 'x.lock'), ownerlessGraceMs: 600000 })(root, fault, warn, arm),
   },
   lock_recover_only: {
     load: 'core',
@@ -1089,6 +1091,8 @@ export const jsSpan = (r: { entry: string; point: string }): number => {
 };
 
 /** A row's verdict: the bash run against the JS's (null for a bash-only row or entry), through the row's rule. */
+/** bash's unknown is the row's point and errno (bash's name for it: EUNKNOWN outside LOCK_ERRNOS, sameUnknown). */
+export const unknownIs = (u: string | null, r: FaultRow): boolean => u !== null && sameUnknown(u, `${r.point} ${r.code}`);
 export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | null): { ok: boolean; why: string } {
   const rule = ruleOf(r);
   const same = (x: Answer, y: Answer): boolean => eqDisk(x.disk, mappedJsDisk(r.entry, y, r.point)) && eqAnswer(x.result, y.result);
@@ -1104,13 +1108,17 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
     case 'form-4288':
       if (!j) return { ok: false, why: 'form-4288 without the JS' };
       return {
-        ok: same(b, j) && b.result === 'not acquired' && (note('naming'), b.unknown?.split(' ')[0] === r.point) && /\bpid \d+ is not this process\b/.test(j.text ?? ''),
+        // redirect 24 C7: the point and the errno named (not the point alone)
+        ok: same(b, j) && b.result === 'not acquired' && (note('naming'), unknownIs(b.unknown, r)) && /\bpid \d+ is not this process\b/.test(j.text ?? ''),
         why: `form-4288: bash ${b.result}|${b.unknown} js ${j.result}|${j.text ?? ''}`,
       };
     case 'unnamed-4795':
       if (!j) return { ok: false, why: 'unnamed-4795 without the JS' };
-      if (b.unknown === null) return { ok: sameAnswer(b, j, r.entry, r.point), why: 'unnamed-4795 (bash names nothing: compared as any row)' };
-      return { ok: same(b, j) && (note('naming'), b.unknown.split(' ')[0] === r.point) && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
+      // a value the read resolves (valueClass: absent, exists …) and bash names nothing: compared as any row. Any other value (an EEXIST of an exclusive create, end-tmp, too) must be named, point and errno
+      if (b.unknown === null && valueClass(r.point, r.code) !== 'unknown')
+        return { ok: sameAnswer(b, j, r.entry, r.point), why: 'unnamed-4795 (a resolved value: compared as any row)' };
+      // redirect 24 C7: an unknown must be named by bash, point and errno (an unnamed bash is not passed by the JS's silence)
+      return { ok: same(b, j) && (note('naming'), unknownIs(b.unknown, r)) && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
     default:
       if (!j) return { ok: false, why: 'no JS to compare with' };
       return { ok: sameAnswer(b, j, r.entry, r.point), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
@@ -1142,6 +1150,10 @@ export interface BashRowRule {
   /** as-core: the core's entry, and the product's word for each of the core's answers (lib.sh's PRODUCT_LOCK_RESULT) */
   core?: string;
   words?: Readonly<Record<string, string>>;
+  /** redirect 24 C1 (a): the rule reads every point of its entries (as-core: the entry is the core's under another name) */
+  allPoints?: boolean;
+  /** as-core: the entry's own reads of a point before the core's (the core's k is the row's k minus this) */
+  shift?: Readonly<Record<string, number>>;
   /** read-again: a row whose unknown is named passes by the naming (redirect 22: the poll's listing, named or read again) */
   orNamed?: boolean;
   /** read-again: the value that is the point's evidence of the resolved reading, not an unknown (default ESRCH: kill -0) */
@@ -1163,26 +1175,80 @@ export const SET_PID_STAGE: Readonly<Record<string, string>> = {
   'handoff-signal': 'signal',
 };
 export const BASH_ROW_RULES: readonly BashRowRule[] = [
+  // redirect 24 C1 (a): the entries that are a core entry under another name — every point read as the core's (whose
+  // rows the JS's pair checks in this table: BASH_SCENARIOS[core].js), the answer through the entry's own words
   {
-    entries: ['lock_cleanup_on_exit', 'lock_process_undrained', 'run_lock_set_pid', 'product_lock_acquire', 'product_lock_release', 'product_lock_recover_only'],
+    entries: ['product_lock_acquire'],
+    points: [],
+    allPoints: true,
+    kind: 'as-core',
+    // the core's lock_acquire_path itself, budget 0 (the lock_acquire_path scene), not lock_acquire (another budget and path)
+    core: 'lock_acquire_path',
+    // product_lock_acquire: `acquired` when held, `refused` when lock_acquire_path returned 1 (lib.sh:285・:292)
+    words: { acquired: 'acquired', 'not acquired': 'refused' },
+    why: "C1 (a), R4, R10: product_lock_acquire is lock_acquire_path under lib.sh (budget 0, one try as the head): the answer, the unknown and the disk are lock_acquire_path's (budget 0), whose rows the JS's pair checks (写し元の核は JS との差分の表で確かめ済み: BASH_SCENARIOS[core].js)",
+    sources: ['scripts/agent-health/product/lib.sh product_lock_acquire (lock_acquire_path)'],
+    anchors: [{ file: 'scripts/agent-health/product/lib.sh', fn: 'product_lock_acquire', text: 'if lock_acquire_path "$dir" "$(product_lock_queue_dir)" 0; then' }],
+  },
+  {
+    entries: ['product_lock_recover_only'],
+    points: [],
+    allPoints: true,
+    kind: 'as-core',
+    core: 'lock_recover_only',
+    why: "C1 (a), R10: product_lock_recover_only is lock_recover_only under lib.sh: the answer, the unknown and the disk are the core's, whose rows the JS's pair checks (写し元の核は JS との差分の表で確かめ済み: BASH_SCENARIOS[core].js)",
+    sources: ['scripts/agent-health/product/lib.sh product_lock_recover_only (lock_recover_only)'],
+    anchors: [{ file: 'scripts/agent-health/product/lib.sh', text: '#   recover   lock_recover_only (the deadline guard): recovers a dead holder' }],
+  },
+  {
+    entries: ['product_lock_release'],
+    points: [],
+    allPoints: true,
+    kind: 'as-core',
+    core: 'lock_release_held',
+    why: "C1 (a): product_lock_release is lock_release_held under lib.sh: the answer, the unknown and the disk are the core's, whose rows the JS's pair checks (写し元の核は JS との差分の表で確かめ済み: BASH_SCENARIOS[core].js)",
+    sources: ['scripts/agent-health/product/lib.sh product_lock_release (lock_release_held)'],
+    anchors: [{ file: 'scripts/agent-health/product/lib.sh', text: 'lock_release_held "$(product_lock_dir)" || true' }],
+  },
+  {
+    entries: ['lock_cleanup_on_exit'],
+    points: [],
+    allPoints: true,
+    kind: 'as-core',
+    core: 'lock_release',
+    // the trap reads release-owner once itself before lock_release does (verify-run.sh lock_cleanup_on_exit): its #1 is
+    // its own (ANSWER_TABLE), its #k+1 lock_release's #k
+    shift: { 'release-owner': 1 },
+    // the trap answers nothing of its own (the scene prints `done`): its outcome is the disk, compared with lock_release's
+    words: { rc0: 'done', rc1: 'done' },
+    why: "C1 (a), C5: the EXIT trap releases the held lock through lock_release (after lock_process_undrained, which has nothing to drain here): the unknown and the disk are lock_release's, whose rows the JS's pair checks (写し元の核は JS との差分の表で確かめ済み: BASH_SCENARIOS[core].js)",
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_cleanup_on_exit (lock_release)'],
+    anchors: [{ file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_cleanup_on_exit', text: 'lock_release "$LOCK_HELD_PATH" "$LOCK_HELD_TOKEN"' }],
+  },
+  {
+    entries: ['lock_process_undrained'],
+    points: [],
+    allPoints: true,
+    kind: 'as-core',
+    core: 'lock_release',
+    // the scene prints released when the undrained lock was released, kept when it was kept (lock_release's 0 / 1)
+    words: { rc0: 'released', rc1: 'kept' },
+    why: "C1 (a): lock_process_undrained releases each undrained lock through lock_release once its group drained (§2.5): the unknown and the disk are lock_release's, whose rows the JS's pair checks (写し元の核は JS との差分の表で確かめ済み: BASH_SCENARIOS[core].js)",
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_process_undrained (lock_drain_group && lock_release)'],
+    anchors: [
+      {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_process_undrained',
+        text: 'if lock_drain_group "$lpu_g" 1 && lock_release "$lpu_p" "$lpu_t"; then continue; fi',
+      },
+    ],
+  },
+  {
+    entries: ['run_lock_set_pid'],
     points: ['gen-tmp-unlink'],
     kind: 'non-blocking',
     why: "R3: the own tmp after its link (C8) is left to the clean-up by its age — no judgement reads it (the JS's NON_BLOCKING '* gen-tmp-unlink')",
     sources: ['docs/design/verify-lock-holder-group-4288.md `gen-tmp-unlink` row (残す（古さで片付く C8）)', 'lock-generation-4559-harness.ts NON_BLOCKING'],
-  },
-  {
-    entries: ['product_lock_acquire'],
-    points: ['gen-tmp-list'],
-    kind: 'non-blocking',
-    why: "R3: the clean-up of others' old tmps (C8): a listing that fails leaves them to the next clean-up (the JS's NON_BLOCKING '* gen-tmp-list')",
-    sources: ['docs/design/verify-lock-holder-group-4288.md `gen-tmp-list` row (片付けない（消さない）)', 'lock-generation-4559-harness.ts NON_BLOCKING'],
-  },
-  {
-    entries: ['product_lock_acquire'],
-    points: ['owner-unlink'],
-    kind: 'non-blocking',
-    why: "R3: the <lock>'s owner tmp after its link (#4288 F16): taken, the tmp left beside the owner until the release's rm -rf (R2 checks that it goes) — the JS's NON_BLOCKING '* owner-unlink'",
-    sources: ['docs/design/verify-lock-holder-group-4288.md `owner-unlink` row', 'docs/design/machine-lock-owner-atomic-4288.md F16'],
   },
   {
     entries: ['lock_take_ticket'],
@@ -1249,7 +1315,7 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     form: (b, r) => GONE_UNREADABLE(/\S+\.lock\.gone-\S+/)(b, r) && !/machine-lock-gone-recovered/.test(b.err),
   },
   {
-    entries: ['lock_release_own_gone', 'product_lock_release'],
+    entries: ['lock_release_own_gone'],
     points: ['release-list'],
     kind: 'form',
     why: 'R6: the listing of the lock root fails — nothing moved aside is touched, named machine-lock-gone-unreadable <root> <errno>',
@@ -1281,38 +1347,9 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
       { file: 'docs/design/verify-lock-holder-group-4288.md', text: '| `list-queue` | bash・TS・同期 JS |' },
     ],
   },
-  {
-    entries: ['product_lock_recover_only'],
-    points: ['list-queue'],
-    kind: 'as-core',
-    core: 'lock_recover_only',
-    why: "Redirect 22 (the heavy table's k = 2): product_lock_recover_only's listings are lock_recover_only's under lib.sh (as product_lock_acquire's, R4): the answer, the unknown and the disk are the core's, whose row the JS's pair checks (lock_recover_only list-queue#2: bash removed|null = JS removed|null — the head's poll lists again)",
-    sources: ['scripts/agent-health/product/lib.sh product_lock_recover_only', 'docs/design/verify-lock-holder-group-4288.md `list-queue` row'],
-    anchors: [{ file: 'docs/design/verify-lock-holder-group-4288.md', text: '| `list-queue` | bash・TS・同期 JS |' }],
-  },
-  {
-    entries: ['product_lock_recover_only'],
-    points: ['rename-aside', 'recover-owner'],
-    kind: 'as-core',
-    core: 'lock_recover_only',
-    why: "R10: product_lock_recover_only is lock_recover_only under lib.sh: the answer (kept), the unknown and the disk are the core's, whose row the JS's pair checks (PRODUCT_LOCK_ERROR is read: printed when set)",
-    sources: ['scripts/agent-health/product/lib.sh product_lock_recover_only'],
-  },
-  {
-    entries: ['product_lock_acquire'],
-    points: ['list-queue'],
-    kind: 'as-core',
-    core: 'lock_acquire',
-    // product_lock_acquire: `acquired` when held, `refused` when lock_acquire_path returned 1 (lib.sh:285・:292)
-    words: { acquired: 'acquired', 'not acquired': 'refused' },
-    why: "R4: product_lock_acquire is lock_acquire under lib.sh: the listings (the last is the garbage collection after taking it) answer as the core's, whose row the JS's pair checks",
-    sources: [
-      'scripts/agent-health/product/lib.sh product_lock_acquire',
-      '.claude/skills/cmate-verify/scripts/verify-run.sh lock_acquire_path (lock_collect_garbage after taking)',
-    ],
-  },
 ];
-export const bashRuleOf = (r: { entry: string; point: string }): BashRowRule | undefined => BASH_ROW_RULES.find((x) => x.entries.includes(r.entry) && x.points.includes(r.point));
+export const bashRuleOf = (r: { entry: string; point: string }): BashRowRule | undefined =>
+  BASH_ROW_RULES.find((x) => x.entries.includes(r.entry) && (x.allPoints || x.points.includes(r.point)));
 
 /** R2: the one temporary an acquisition may leave — its own `.owner-<token>` after owner-unlink failed (#4288 F16) */
 export const ownOwnerTmp = (r: FaultRow, b: Run, lock: string): boolean =>
@@ -1353,7 +1390,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
     }
     case 'as-core':
       // redirect 23 P3: the core's run must have reached the same k (else its answer is not the same fault's)
-      if ((res.reach.get(r.point) ?? 0) < r.k) return `as-core ${brule.core}: the core did not reach ${r.point}#${r.k}`;
+      if ((res.reach.get(r.point) ?? 0) < coreK(brule, r)) return `as-core ${brule.core}: the core did not reach ${r.point}#${coreK(brule, r)}`;
       return sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) && (note('naming'), b.unknown === res.unknown)
         ? null
         : `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}`;
@@ -1364,7 +1401,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
         note('naming');
         if (!brule.form?.(b, r)) return `form: ${got}`;
       }
-      return threeValued(r, b, res);
+      return threeValued(r, b, res, { formNamed: true });
   }
 }
 
@@ -1416,7 +1453,14 @@ export function runRow(r: FaultRow): RowResult {
   const rule = ruleOf(r);
   const brule = sc.js ? undefined : bashRuleOf(r);
   const js = sc.js && rule?.kind !== 'bash-only' ? runJsScene(sc, { ...r, span: jsSpan(r) }) : null;
-  const res = sc.js ? null : brule?.kind === 'as-core' ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${r.k}=${r.code}`) : resolvedRun(r.entry);
+  const res =
+    sc.js || answerRowOf(r)
+      ? sc.js
+        ? null
+        : resolvedRun(r.entry)
+      : brule?.kind === 'as-core'
+        ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${coreK(brule, r)}=${r.code}`)
+        : resolvedRun(r.entry);
   const ctx: RowCtx = { js, res };
   const v = judge(r, b, ctx);
   return {
@@ -1457,6 +1501,15 @@ export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[
     }
     const brule = bashRuleOf(r);
     if (!ctx.res) return [{ kind: 'rule', detail: 'no run to compare with' }];
+    if (ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
+      // redirect 24 C1 (b): the answer the design's row gives (and an EIO's form where the entry has one)
+      if (brule?.kind === 'form' && r.code === 'EIO') {
+        note('naming');
+        if (!brule.form?.(b, r)) return [{ kind: 'rule', detail: `form: R=${b.result} U=${b.unknown}` }];
+      }
+      const why = judgeByTable(r, b, ctx.res);
+      return why ? [{ kind: 'rule', detail: why }] : [];
+    }
     if (brule) {
       const why = judgeBashRow(brule, r, b, ctx.res);
       return why ? [{ kind: 'rule', detail: why }] : [];
@@ -1475,8 +1528,41 @@ export function judgeDefault(r: FaultRow, b: Run, res: Run): RowFailure[] {
  * a generation taken (open) or another's ended, a moved-aside record changed, a generation gone. The entry's own new
  * generation ended (withdrawn, released, dead …: given up) is not one.
  */
-export function advancing(disk: readonly string[]): string[] {
-  return disk.filter((d) => !/^g\d+ new -> caller (?!open$)\S+$/.test(d));
+export function advancing(disk: readonly string[], base: readonly string[] = []): string[] {
+  // redirect 24 C2: the scene's own holding (taken before fault_on) is the disk before the entry, not the unknown's taking.
+  // C3: a generation with no owner (`new -> none open`, gen-owner-tmp / gen-owner-link failed) is not taken: it is the
+  // owner-less generation the design ends by its grace (docs/design/machine-lock-generation-4559.md 持ち主の無い世代・墓).
+  return disk.filter((d) => !base.includes(d) && !/^g\d+ new -> caller (?!open$)\S+$/.test(d) && !/^g\d+ new -> none open$/.test(d));
+}
+/** C2: the disk a scene holds before its fault_on (the holding it took to call the entry with), read from the scene's text. */
+export function sceneBase(entry: string): readonly string[] {
+  const t = BASH_SCENARIOS[entry]?.bash ?? '';
+  const pre = t.split('fault_on')[0] ?? '';
+  return t.includes('fault_on') && /\b(lock_acquire|product_lock_acquire|run_lock_acquire)\b/.test(pre) ? HOLDING_KEPT : [];
+}
+/**
+ * C4: an injected (point, value) that is evidence — a value the read resolves (an EEXIST of a mkdir, an ENOENT of a read,
+ * an ESRCH of a kill) — decided by the JS, not listed: some JS-paired entry reaching the point answers the same with the
+ * fault (#1) as without it.
+ */
+const evidenceCache = new Map<string, boolean>();
+export function isEvidence(point: string, code: string): boolean {
+  const key = `${point}=${code}`;
+  const hit = evidenceCache.get(key);
+  if (hit !== undefined) return hit;
+  let yes = false;
+  for (const sc of Object.values(BASH_SCENARIOS)) {
+    if (!sc.js) continue;
+    const base = runJsScene(sc, null);
+    if (!(base.reach.get(point) ?? 0)) continue;
+    const j = runJsScene(sc, { point, k: 1, code });
+    if (eqAnswer(j.result, base.result) && j.unknown === null && eqDisk(j.disk, base.disk)) {
+      yes = true;
+      break;
+    }
+  }
+  evidenceCache.set(key, yes);
+  return yes;
 }
 /**
  * Redirect 23 (2), BASH_ONLY's default (design v4.2): the run without the fault and the three values.
@@ -1484,18 +1570,19 @@ export function advancing(disk: readonly string[]): string[] {
  * - another answer: nothing taken or removed (advancing), and an EIO named (point and errno)
  * - the resolved answer with another disk: red (an answer that is not what was done)
  */
-export function threeValued(r: FaultRow, b: Run, res: Run): string | null {
+export function threeValued(r: FaultRow, b: Run, res: Run, opts: { formNamed?: boolean } = {}): string | null {
   const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
   if (sameRun(b, res)) {
-    return (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0)
+    return (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0) || isEvidence(r.point, r.code)
       ? null
       : `as the run without the fault, not read again: ${got} (reach ${b.reach.get(r.point) ?? 0}, resolved ${res.reach.get(r.point) ?? 0})`;
   }
   if (eqAnswer(b.result, res.result)) return `the resolved answer with another disk: ${got} resolved ${JSON.stringify(res.disk)}`;
   note('disk');
-  const adv = advancing(b.disk);
+  const adv = advancing(b.disk, sceneBase(r.entry));
   if (adv.length) return `an unknown took or removed: ${adv.join(',')} (${got})`;
-  if (r.code === 'EIO' && !bashNamed(b, r.point, r.code)) return `unnamed: ${got}`;
+  // C6: a row whose form rule named it (the entry's own form) is not asked to name it again in the default's words
+  if (r.code === 'EIO' && !opts.formNamed && !bashNamed(b, r.point, r.code)) return `unnamed: ${got}`;
   return null;
 }
 
@@ -1510,7 +1597,7 @@ export function planOf(r: FaultRow): Check[] {
     out.add('disk');
     if (rule.expect?.result !== undefined) out.add('answer');
     if (rule.expect?.text !== undefined) out.add('naming');
-  } else if (rule || BASH_SCENARIOS[r.entry]?.js) {
+  } else if (rule || BASH_SCENARIOS[r.entry]?.js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
     for (const c of ['answer', 'disk', 'naming'] as const) out.add(c);
   } else {
     const brule = bashRuleOf(r);
@@ -1530,6 +1617,383 @@ export function planOf(r: FaultRow): Check[] {
     }
   }
   return [...out].sort();
+}
+
+// ------------------------------------------------------------------------------------------- C1 (b): the answer table
+/** The core's k of an as-core row: the row's k less the entry's own reads of the point before the core's. */
+export const coreK = (brule: BashRowRule, r: FaultRow): number => r.k - (brule.shift?.[r.point] ?? 0);
+
+/**
+ * The value an injected errno is at its point (the observation's three values, design 4288 §2.8): ENOENT is absent,
+ * EEXIST exists, and at a `kill -0` point ESRCH is gone and EPERM alive; every other is unknown. The `kill -0` points are
+ * read from the enumerated files' text (`lock_obs_kill0 <point>`), not listed by hand.
+ */
+export type ValueClass = 'unknown' | 'absent' | 'exists' | 'gone' | 'alive';
+let killPointsCache: Set<string> | null = null;
+export function killPoints(): Set<string> {
+  if (killPointsCache) return killPointsCache;
+  const out = new Set<string>();
+  for (const rel of Object.values(ENUM_FILES)) for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(/\block_obs_kill0\s+([a-z][a-z0-9-]*)\b/g)) out.add(m[1]);
+  return (killPointsCache = out);
+}
+/**
+ * The points whose design row (4288 §2.8) is an exclusive create (排他作成): an EEXIST there is the create failing, an
+ * unknown, not the thing found there (end-link's row says the other: EEXIST は既に終わった).
+ */
+let exclusivePointsCache: Set<string> | null = null;
+export function exclusivePoints(): Set<string> {
+  if (exclusivePointsCache) return exclusivePointsCache;
+  const out = new Set<string>();
+  for (const l of fs.readFileSync(path.join(REPO, 'docs/design/verify-lock-holder-group-4288.md'), 'utf8').split('\n')) {
+    const m = /^\| `([a-z-]+)`(?:（[^）]*）)? \|[^|]*\|([^|]*)\|/.exec(l);
+    if (m && m[2].includes('排他作成')) out.add(m[1]);
+  }
+  return (exclusivePointsCache = out);
+}
+export function valueClass(point: string, code: string): ValueClass {
+  if (code === 'ENOENT') return 'absent';
+  if (code === 'EEXIST') return exclusivePoints().has(point) ? 'unknown' : 'exists';
+  if (killPoints().has(point) && code === 'ESRCH') return 'gone';
+  if (killPoints().has(point) && code === 'EPERM') return 'alive';
+  return 'unknown';
+}
+
+/**
+ * Redirect 24 C1 (b): the entries the core has no JS pair for and no core entry stands for — each row of theirs is
+ * judged by the answer the design gives at (entry, point, value class): the answer (a regex; `{errno}` is bash's name
+ * of the injected errno, `{point}` the point), the unknown named (null: none here — the caller names it, as `source`
+ * says), a line of stderr, and the disk ('resolved': the run without the fault, the value being the scene's own reading).
+ */
+export interface AnswerRow {
+  entries: readonly string[];
+  points: readonly string[];
+  /** only this k (the entry's own read before a core's) */
+  k?: number;
+  cls: readonly ValueClass[];
+  result: string;
+  unknown?: string | null;
+  err?: string;
+  disk: readonly string[] | 'resolved';
+  source: string;
+}
+const HOLD = ['g000000000001 new -> caller open', 'lock none -> caller'];
+export const ANSWER_ENTRIES: ReadonlySet<string> = new Set([
+  'lock_reclaim_gone',
+  'lock_recover_judged',
+  'lock_take_ticket',
+  'lock_ticket_retirable',
+  'lock_collect_garbage',
+  'lock_child_wait',
+  'run_lock_set_pid',
+  'lock_release_own_gone',
+]);
+const D28 = 'docs/design/verify-lock-holder-group-4288.md';
+// (handoff-gen-tmp's EEXIST is an unknown by its row, 排他作成: its rows below list the class 'unknown')
+export const ANSWER_TABLE: readonly AnswerRow[] = [
+  // lock_reclaim_gone: a moved-aside record judged gone (§2.7 rows 4・7), after the put-back's half (an empty <lock>)
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['lock-list'],
+    cls: ['unknown'],
+    result: 'rc1 unknown:lock-list:\\S+:{errno}',
+    disk: [],
+    source: `${D28}:297 lock-list (空と読まない: <lock> を消さない・owner を移さない)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['lock-list'],
+    cls: ['absent'],
+    result: 'rc0 absent',
+    disk: 'resolved',
+    source: `${D28}:297 lock-list (no <lock>: no half put-back; the record is reclaimed as without the fault)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['lock-owner'],
+    cls: ['unknown'],
+    result: 'rc1 unknown:lock-owner:\\S+/owner:{errno}',
+    disk: [],
+    source: `${D28}:296 lock-owner (回収しない・空の <lock> を消さない)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['lock-owner'],
+    cls: ['absent'],
+    result: 'rc0 yes',
+    disk: 'resolved',
+    source: `${D28}:296 lock-owner (the scene's <lock> has no owner: its own reading)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['reclaim-owner'],
+    cls: ['unknown'],
+    result: 'rc0 yes unknown \\S+\\.gone-\\S+ {errno}',
+    disk: [],
+    source: `${D28}:304 reclaim-owner (判定した記録と読まない: 消さない)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['reclaim-owner'],
+    cls: ['absent'],
+    result: 'rc0 yes',
+    disk: [],
+    source: `${D28}:304 reclaim-owner (no owner: not the judged record — not removed)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['reclaim-rename'],
+    cls: ['unknown'],
+    result: 'rc0 yes unknown \\S+\\.gone-\\S+ {errno}',
+    disk: [],
+    source: `${D28}:303 reclaim-rename (何もしない: 消さない)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['reclaim-rename'],
+    cls: ['absent'],
+    result: 'rc0 yes',
+    disk: [],
+    source: `${D28}:303 reclaim-rename (the record is gone already: nothing to do)`,
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['reclaim-rmdir'],
+    cls: ['unknown'],
+    result: 'rc1 unknown:reclaim-rmdir:\\S+:{errno}',
+    disk: [],
+    source: `${D28}:305 reclaim-rmdir (退避を残し、その周回は mkdir しない。点・パス・errno を出す)`,
+  },
+  // lock_recover_judged: the recovery of one judged record (lock_recover_only / D5 / D6 name what it answers)
+  {
+    entries: ['lock_recover_judged'],
+    points: ['lock-owner'],
+    cls: ['unknown'],
+    result: 'reread-unknown',
+    unknown: 'lock-owner {errno}',
+    disk: [],
+    source: `${D28}:296 lock-owner (回収しない)`,
+  },
+  {
+    entries: ['lock_recover_judged'],
+    points: ['lock-owner'],
+    cls: ['absent'],
+    result: 'changed',
+    disk: [],
+    source: `${D28}:296 lock-owner (read again: no longer the judged record — not recovered)`,
+  },
+  {
+    entries: ['lock_recover_judged'],
+    points: ['recover-owner'],
+    cls: ['unknown', 'absent'],
+    result: 'restored',
+    disk: [],
+    source: `${D28}:300 recover-owner (判定した記録と読まない: 消さずに戻す; the caller names it)`,
+  },
+  {
+    entries: ['lock_recover_judged'],
+    points: ['rename-aside'],
+    cls: ['unknown'],
+    result: 'unknown',
+    disk: [],
+    source: `${D28}:299 rename-aside (何もしない: 消さない; the caller names it)`,
+  },
+  {
+    entries: ['lock_recover_judged'],
+    points: ['rename-aside'],
+    cls: ['absent'],
+    result: 'absent',
+    disk: [],
+    source: `${D28}:299 rename-aside (the <lock> is gone already: nothing moved)`,
+  },
+  // lock_take_ticket: the ticket (#4277); LTT_UNKNOWN is the errno, the caller names the point (lock_acquire_path / lock_wait_head)
+  { entries: ['lock_take_ticket'], points: ['list-queue'], k: 1, cls: ['unknown'], result: 'rc0 unknown {errno}', disk: [], source: `${D28}:292・:383 list-queue (札を取らない)` },
+  {
+    entries: ['lock_take_ticket'],
+    points: ['list-queue'],
+    k: 2,
+    cls: ['unknown'],
+    result: 'rc0 ticket unknown {errno}',
+    disk: [],
+    source: `${D28}:383 (the listing after the link failed: the ticket withdrawn, the next try takes another; the unknown kept as the JS's why.unknown)`,
+  },
+  {
+    entries: ['lock_take_ticket'],
+    points: ['list-queue'],
+    cls: ['absent'],
+    result: 'rc0 ticket',
+    disk: 'resolved',
+    source: `${D28}:292 list-queue (no queue: no ticket ahead — ticket 1)`,
+  },
+  // lock_ticket_retirable: a ticket of a dead pid (the scene) past its deadline
+  { entries: ['lock_ticket_retirable'], points: ['pid'], cls: ['gone'], result: 'gone', disk: 'resolved', source: `${D28}:290 pid (ESRCH: the scene's own reading)` },
+  {
+    entries: ['lock_ticket_retirable'],
+    points: ['pid'],
+    cls: ['unknown', 'alive'],
+    result: 'expired',
+    disk: [],
+    source: `${D28}:290 pid (死んだと読まない: not gone) and docs/design/resource-4370.md:211 (ticketRetirable: gone・pid-reused・expired — past its deadline)`,
+  },
+  // lock_collect_garbage: the queue's clean-up after taking
+  {
+    entries: ['lock_collect_garbage'],
+    points: ['list-queue'],
+    cls: ['unknown'],
+    result: '000000000001 000000000002 unknown {errno}',
+    disk: [],
+    source: `${D28}:292 list-queue (片付けない)`,
+  },
+  {
+    entries: ['lock_collect_garbage'],
+    points: ['list-queue'],
+    cls: ['absent'],
+    result: '000000000001 000000000002 ',
+    disk: [],
+    source: `${D28}:292 list-queue (no queue listed: nothing collected)`,
+  },
+  // lock_child_wait: the handed child's ack (daily.sh / UAT name it: handoff-failed stage=ack)
+  { entries: ['lock_child_wait'], points: ['handoff-ack'], cls: ['unknown', 'exists'], result: 'rc1', disk: [], source: `${D28}:334 handoff-ack (exec しない stage=ack)` },
+  // run_lock_set_pid: the hand-off's stages (§4.5); the holding stays the caller's (HOLD) whatever the stage
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['gen-tmp-mkdir'],
+    cls: ['unknown'],
+    result: 'rc1 tmp',
+    unknown: 'gen-tmp-mkdir {errno}',
+    disk: HOLD,
+    source: `${D28}:344 gen-tmp-mkdir (記録を足さない)`,
+  },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['gen-tmp-mkdir'],
+    cls: ['exists'],
+    result: 'rc0',
+    disk: 'resolved',
+    source: `${D28}:344 gen-tmp-mkdir (the place is there: as without the fault)`,
+  },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['gen-tmp-unlink'],
+    cls: ['unknown', 'absent'],
+    result: 'rc0',
+    disk: 'resolved',
+    source: `${D28}:347 gen-tmp-unlink (残す: 古さで片付く C8)`,
+  },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['handoff-gen-link'],
+    cls: ['unknown'],
+    result: 'rc1 tmp',
+    unknown: 'handoff-gen-link {errno}',
+    disk: HOLD,
+    source: `${D28}:366 handoff-gen-link (stage=tmp)`,
+  },
+  { entries: ['run_lock_set_pid'], points: ['handoff-gen-link'], cls: ['exists', 'absent'], result: 'rc1 tmp', disk: HOLD, source: `${D28}:366 handoff-gen-link (stage=tmp)` },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['handoff-gen-tmp'],
+    cls: ['unknown', 'exists'],
+    result: 'rc1 tmp',
+    unknown: 'handoff-gen-tmp {errno}',
+    disk: HOLD,
+    source: `${D28}:365 handoff-gen-tmp (排他作成: stage=tmp)`,
+  },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['handoff-group'],
+    cls: ['unknown', 'gone', 'alive'],
+    result: 'rc1 group',
+    disk: HOLD,
+    source: `${D28}:327 handoff-group (stage=group)`,
+  },
+  { entries: ['run_lock_set_pid'], points: ['handoff-publish'], cls: ['unknown', 'absent'], result: 'rc1 mv', disk: HOLD, source: `${D28}:329 handoff-publish (stage=mv)` },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['handoff-read'],
+    cls: ['unknown'],
+    result: 'rc1 token',
+    unknown: 'handoff-read {errno}',
+    disk: HOLD,
+    source: `${D28}:379 handoff-read（run-lock.sh）(stage=token。点と errno を名指す)`,
+  },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['handoff-read'],
+    cls: ['absent'],
+    result: 'rc0',
+    disk: 'resolved',
+    source: `${D28}:379 handoff-read (missing: run-lock.sh reads record | missing as before)`,
+  },
+  { entries: ['run_lock_set_pid'], points: ['handoff-signal'], cls: ['exists'], result: 'rc1 abort', disk: HOLD, source: `${D28}:333 handoff-go (子の取り下げ: 合図と読まない)` },
+  { entries: ['run_lock_set_pid'], points: ['handoff-signal'], cls: ['unknown'], result: 'rc1 signal', disk: HOLD, source: `${D28}:331 handoff-signal (stage=signal)` },
+  { entries: ['run_lock_set_pid'], points: ['handoff-token'], cls: ['unknown', 'absent'], result: 'rc1 token', disk: HOLD, source: `${D28}:328 handoff-token (stage=token)` },
+  {
+    entries: ['run_lock_set_pid'],
+    points: ['handoff-verify'],
+    cls: ['unknown', 'absent'],
+    result: 'rc1 verify-unreadable',
+    disk: HOLD,
+    source: `${D28}:330 handoff-verify (stage=verify)`,
+  },
+  // lock_release_own_gone: its own moved-aside records (§2.7 row 7); R6 names an unknown machine-lock-gone-unreadable
+  {
+    entries: ['lock_release_own_gone'],
+    points: ['gone-lstat', 'gone-owner', 'reclaim-owner', 'reclaim-rename', 'release-list'],
+    cls: ['unknown'],
+    result: 'done',
+    err: 'machine-lock-gone-unreadable \\S+ {errno}$',
+    disk: [],
+    source: `${D28}:294・:295・:303・:304・:307 (mkdir・回収・復元をしない／消さない／片付けない) and R6 (the function's form)`,
+  },
+  {
+    entries: ['lock_release_own_gone'],
+    points: ['gone-lstat', 'gone-owner', 'reclaim-owner', 'reclaim-rename', 'release-list'],
+    cls: ['absent'],
+    result: 'done',
+    disk: [],
+    source: `${D28}:294・:295・:303・:304・:307 (no record, no owner, no root listed: nothing reclaimed)`,
+  },
+  // lock_cleanup_on_exit's own read of release-owner (its #1; #2 … are lock_release's, as-core)
+  {
+    entries: ['lock_cleanup_on_exit'],
+    points: ['release-owner'],
+    k: 1,
+    cls: ['unknown'],
+    result: 'done',
+    unknown: 'release-owner {errno}',
+    err: '^verify-run: machine-lock-release-deferred \\S+ point=release-owner errno={errno}$',
+    disk: HOLD,
+    source: `${D28}:306 release-owner (解放しない) and R7 (machine-lock-release-deferred)`,
+  },
+  {
+    entries: ['lock_cleanup_on_exit'],
+    points: ['release-owner'],
+    k: 1,
+    cls: ['absent'],
+    result: 'done',
+    disk: HOLD,
+    source: `${D28}:306 release-owner (missing: lock_release_own_gone only — the <lock> is not released)`,
+  },
+];
+export const answerRowOf = (r: FaultRow): AnswerRow | undefined => {
+  const c = valueClass(r.point, r.code);
+  return ANSWER_TABLE.find((a) => a.entries.includes(r.entry) && a.points.includes(r.point) && (a.k === undefined || a.k === r.k) && a.cls.includes(c));
+};
+const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
+  const a = answerRowOf(r);
+  if (!a) return `no answer row: ${r.entry} ${r.point}#${r.k} ${valueClass(r.point, r.code)}`;
+  const fill = (t: string): string => t.split('{errno}').join(bashErrno(r.code)).split('{point}').join(esc(r.point));
+  const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
+  note('answer');
+  const answer = new RegExp(`^${fill(a.result)}$`).test(b.result);
+  note('naming');
+  const want = a.unknown === undefined || a.unknown === null ? null : fill(a.unknown);
+  const named = b.unknown === want && (a.err === undefined || new RegExp(fill(a.err), 'm').test(b.err));
+  const disk = eqDisk(b.disk, a.disk === 'resolved' ? res.disk : a.disk);
+  return answer && named && disk
+    ? null
+    : `answer table (${a.source}): ${got} — want R=/${fill(a.result)}/ U=${want}${a.err ? ` err=/${fill(a.err)}/` : ''} disk=${a.disk === 'resolved' ? 'resolved' : JSON.stringify(a.disk)}`;
 }
 
 // ------------------------------------------------------------------------------------------- the judgement's negative controls
