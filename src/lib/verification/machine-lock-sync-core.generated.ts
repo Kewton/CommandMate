@@ -453,10 +453,14 @@ export const describeOwner = (owner) => (owner ? `pid ${owner.pid} on ${owner.ho
  * failed is null — unknown, never "no tickets" (#4288 §2.8); without it (garbage collection, the
  * exported reader) a failed listing reads as empty, which only ever leaves a ticket in place.
  */
-function ticketNumbers(queueDir, obs) {
+function ticketNumbers(queueDir, obs, why = {}) {
   if (obs) {
     const listed = obs.list('list-queue', queueDir);
-    if (listed.state === 'unknown') return null;
+    if (listed.state === 'unknown') {
+      // #4559 PR-3a2 B: what the listing answered, for the caller to name (never listed again to say why)
+      why.unknown = { point: 'list-queue', path: queueDir, code: listed.code };
+      return null;
+    }
     const names = listed.state === 'listed' ? listed.names : [];
     return names.filter((name) => TICKET_PATTERN.test(name)).map(Number).sort((a, b) => a - b);
   }
@@ -554,15 +558,18 @@ export function ticketRetirable(ticket, env) {
 /**
  * Take a ticket (design §2.2): publish the content with `link` at max+1, then
  * withdraw it when a larger number exists (it was published late). Returns the
- * number, or null when every try this poll met contention.
+ * number, or null when every try this poll met contention or a listing that failed — then
+ * `why.unknown` names the failed listing (#4559 PR-3a2 B: the caller names it as it was, never
+ * listing again: a failure that was there once would be gone by the second listing).
  */
-function takeTicket(queueDir, content, env) {
+function takeTicket(queueDir, content, env, why = {}) {
+  delete why.unknown;
   fs.mkdirSync(queueDir, { recursive: true });
   const tmp = path.join(queueDir, `.t-${content.token}`);
   fs.writeFileSync(tmp, JSON.stringify(content));
   try {
     for (let tries = 0; tries < LINK_TRIES_PER_POLL; tries++) {
-      const numbers = ticketNumbers(queueDir, env.obs);
+      const numbers = ticketNumbers(queueDir, env.obs, why);
       if (numbers === null) return null;
       const n = (numbers.length > 0 ? numbers[numbers.length - 1] : 0) + 1;
       env.beforeLink?.(n);
@@ -574,7 +581,7 @@ function takeTicket(queueDir, content, env) {
         throw err;
       }
       // A listing that failed after the link cannot show the ticket is not late: withdraw it.
-      const after = ticketNumbers(queueDir, env.obs);
+      const after = ticketNumbers(queueDir, env.obs, why);
       if (after === null || after.some((k) => k > n)) {
         markDone(file, content.token, env.warn);
         continue;
@@ -1858,9 +1865,10 @@ export function* machineLockAcquisition(name, options) {
       unknown = null;
       genHolder = null;
       if (mine === null) {
-        mine = takeTicket(queueDir, ticket, env);
-        // No ticket this poll: say so when it was the listing that failed.
-        if (mine === null) unknown = readQueue(queueDir, obs).unknown ?? null;
+        const why = {};
+        mine = takeTicket(queueDir, ticket, env, why);
+        // No ticket this poll: say so when it was the listing that failed — its own answer (#4559 PR-3a2 B).
+        if (mine === null) unknown = why.unknown ?? null;
       }
       if (mine !== null) {
         const judged = { ...env, now: now() };
@@ -2351,8 +2359,9 @@ function asHead(lockPath, options, whenHead) {
       let blocker = null;
       let unknown = null;
       if (mine === null) {
-        mine = takeTicket(queueDir, ticket, env);
-        if (mine === null) unknown = readQueue(queueDir, obs).unknown ?? null;
+        const why = {};
+        mine = takeTicket(queueDir, ticket, env, why);
+        if (mine === null) unknown = why.unknown ?? null;
       }
       if (mine !== null) {
         const judged = { ...env, now: now() };
