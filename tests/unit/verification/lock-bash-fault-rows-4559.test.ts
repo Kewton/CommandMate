@@ -177,7 +177,8 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
       'handoff-verify',
       'handoff-signal',
     ])
-      expect(design).toMatch(new RegExp(`^\\| \`${p}\` \\|`, 'm'));
+      // a row of §2.8's table, or of the table under it of the points outside verify-run.sh (`<point>`（run-lock.sh）; redirect 21)
+      expect(design).toMatch(new RegExp(`^\\| \`${p}\`(?:（run-lock\\.sh）)? \\|`, 'm'));
     expect(design).toMatch(/期限の規則は今どおり/);
     const lib = fs.readFileSync(path.join(REPO, 'scripts/agent-health/product/lib.sh'), 'utf8');
     expect(lib).toMatch(/PRODUCT_LOCK_RESULT=acquired/);
@@ -190,7 +191,7 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
 
   it("run_lock_set_pid's stages are the design rows' (handoff-read is stage token, R9)", () => {
     for (const [point, stage] of Object.entries(SET_PID_STAGE)) {
-      const line = design.split('\n').find((l) => l.startsWith(`| \`${point}\` |`)) ?? '';
+      const line = design.split('\n').find((l) => l.startsWith(`| \`${point}\` |`) || l.startsWith(`| \`${point}\`（run-lock.sh） |`)) ?? '';
       expect(line).toContain(`stage=${stage.replace(/-unreadable$/, '')}`);
     }
     const f = bashRuleOf({ entry: 'run_lock_set_pid', point: 'handoff-publish' })?.form;
