@@ -714,7 +714,9 @@ const FAILURE_TABLE = {
     point: 'list-queue',
     errno: 'any',
     direction: 'keep',
-    callers: { 'acquire-head': refused('unk'), 'guard-head': r('not-head', 'unchanged', 'retired', 'unk') },
+    // #4559 PR-3b (redirect 9, approved by the human 12-07 Q8): a listing that failed takes no ticket that poll
+    // (lock_take_ticket, as the JS takeTicket) — the acquirer's own ticket is none taken, no longer retired.
+    callers: { 'acquire-head': r('refused', 'unchanged', 'none-taken', 'unk'), 'guard-head': r('not-head', 'unchanged', 'retired', 'unk') },
     excluded: { ...PRE_QUEUE, ...NO_RELEASE },
   }),
   'F31-mark-done': failure({
