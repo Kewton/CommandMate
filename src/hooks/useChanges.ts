@@ -8,6 +8,11 @@
  * status) so this hook stays decoupled from those siblings. `commitAndPush`
  * (Issue #816 A) commits, then runs the injected push only if the commit
  * succeeds — the GitPane body supplies the network push.
+ *
+ * Issue #4398 (a1): stage / unstage / commit are operations of the page — each press takes its token
+ * (`beginHandoffPageOperation`) and goes through the page's gate (`fetchForHandoffPage`). Refused (another
+ * entry took a 401), nothing happens: nothing is sent, no failure is shown, the message is kept, nothing is
+ * reloaded (and `commitAndPush` does not push). Outside a worktree page (no owner) the same `fetch` as before.
  */
 
 'use client';
@@ -15,6 +20,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { GitStagedResponse } from '@/types/git';
 import type { ChangesDiffMode } from '@/components/worktree/git/gitPaneShared';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 
 export interface UseChangesOptions {
   /**
@@ -55,6 +67,8 @@ export interface UseChangesResult {
 
 export function useChanges(worktreeId: string, options: UseChangesOptions): UseChangesResult {
   const { onWorkingDiff, onCommitted } = options;
+  // Issue #4398 (a1): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   const [staged, setStaged] = useState<GitStagedResponse | null>(null);
   const [stagedLoading, setStagedLoading] = useState(true);
@@ -96,51 +110,61 @@ export function useChanges(worktreeId: string, options: UseChangesOptions): UseC
    * Stage one or more files, then immediately refetch the changes list.
    */
   const handleStage = useCallback(async (filePath: string) => {
+    // Issue #4398 (a1): refused at the press, nothing happens (the flags are not touched).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setOpBusy(true);
     setStagedError(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/git/stage`, {
+      const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/stage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ files: [filePath] }),
-      });
+      }, handoffPageOperationOptions(pressed));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         setStagedError(data.error || 'Failed to stage file');
         return;
       }
       await fetchStaged();
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       setStagedError('Failed to stage file');
     } finally {
       setOpBusy(false);
     }
-  }, [worktreeId, fetchStaged]);
+  }, [worktreeId, fetchStaged, handoffOwner]);
 
   /**
    * Unstage one or more files, then immediately refetch the changes list.
    */
   const handleUnstage = useCallback(async (filePath: string) => {
+    // Issue #4398 (a1): refused at the press, nothing happens (the flags are not touched).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setOpBusy(true);
     setStagedError(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/git/unstage`, {
+      const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/unstage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ files: [filePath] }),
-      });
+      }, handoffPageOperationOptions(pressed));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         setStagedError(data.error || 'Failed to unstage file');
         return;
       }
       await fetchStaged();
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       setStagedError('Failed to unstage file');
     } finally {
       setOpBusy(false);
     }
-  }, [worktreeId, fetchStaged]);
+  }, [worktreeId, fetchStaged, handoffOwner]);
 
   /**
    * Create a commit. On success: clear the message, refetch changes, AND
@@ -149,13 +173,16 @@ export function useChanges(worktreeId: string, options: UseChangesOptions): UseC
    * wired here so the existing GitPane test stays intact.
    */
   const doCommit = useCallback(async (): Promise<boolean> => {
+    // Issue #4398 (a1): refused at the press, nothing happens (the message and the error are kept).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return false;
     setChangesCommitError(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/git/commit`, {
+      const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/commit`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: commitMessage, amend }),
-      });
+      }, handoffPageOperationOptions(pressed));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         setChangesCommitError(data.error || 'Failed to commit');
@@ -166,11 +193,13 @@ export function useChanges(worktreeId: string, options: UseChangesOptions): UseC
       await fetchStaged();
       await onCommitted();
       return true;
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened, and nothing is pushed.
+      if (isHandoffPageOperationRefused(err)) return false;
       setChangesCommitError('Failed to commit');
       return false;
     }
-  }, [worktreeId, commitMessage, amend, fetchStaged, onCommitted]);
+  }, [worktreeId, commitMessage, amend, fetchStaged, onCommitted, handoffOwner]);
 
   const commit = useCallback(async () => {
     setCommitting(true);

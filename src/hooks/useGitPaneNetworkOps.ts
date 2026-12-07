@@ -31,6 +31,11 @@
  * `git.network.authFailedGuidance`; protected_branch ->
  * `git.danger.protectedBranchWarning`) and falls back to the server's fixed
  * `error` string, then to `git.network.failed`, when `errorReason` is null.
+ *
+ * Issue #4398 (a1): fetch / pull / push are operations of the page — each press takes its token
+ * (`beginHandoffPageOperation`) and goes through the page's gate (`fetchForHandoffPage`). Refused (another
+ * entry took a 401), nothing happens: nothing is sent, no failure, no progress, no cascade (nothing ran, so
+ * there is nothing to re-sync). Outside a worktree page (no owner) the same `fetch` as before.
  */
 
 'use client';
@@ -41,6 +46,13 @@ import type {
   GitNetworkProgressState,
   PullResponse,
 } from '@/types/git';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 
 /**
  * Machine-readable failure classification (Issue #1277). The hook never renders
@@ -127,6 +139,8 @@ export function useGitPaneNetworkOps(
   options: UseGitPaneNetworkOpsOptions = {},
 ): UseGitPaneNetworkOpsReturn {
   const { onCascade } = options;
+  // Issue #4398 (a1): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   const [operation, setOperation] = useState<GitNetworkOperation | null>(null);
   const [progressState, setProgressState] = useState<GitNetworkProgressState>('idle');
@@ -158,6 +172,9 @@ export function useGitPaneNetworkOps(
       endpoint: string,
       body: Record<string, unknown>,
     ): Promise<void> => {
+      // Issue #4398 (a1): refused at the press, nothing happens (no state, no cascade).
+      const pressed = beginHandoffPageOperation(handoffOwner);
+      if (!pressed.mayStart()) return;
       // A new op clears the previous error / conflict channels.
       setError(null);
       setErrorReason(null);
@@ -168,9 +185,11 @@ export function useGitPaneNetworkOps(
 
       const controller = new AbortController();
       abortRef.current = controller;
+      let notSent = false;
 
       try {
-        const response = await fetch(
+        const response = await fetchForHandoffPage(
+          handoffOwner,
           `/api/worktrees/${worktreeId}/git/${endpoint}`,
           {
             method: 'POST',
@@ -178,6 +197,7 @@ export function useGitPaneNetworkOps(
             body: JSON.stringify(body),
             signal: controller.signal,
           },
+          handoffPageOperationOptions(pressed),
         );
 
         if (!response.ok) {
@@ -197,8 +217,12 @@ export function useGitPaneNetworkOps(
         }
         setProgressState('idle');
       } catch (err) {
-        // Abort means "result unknown" (DR1-009): return to idle, not error.
-        if (err instanceof Error && err.name === 'AbortError') {
+        if (isHandoffPageOperationRefused(err)) {
+          // Not sent (the gate refused it after the press): nothing ran, nothing to re-sync.
+          notSent = true;
+          setProgressState('idle');
+        } else if (err instanceof Error && err.name === 'AbortError') {
+          // Abort means "result unknown" (DR1-009): return to idle, not error.
           setProgressState('idle');
         } else {
           // No server body to fall back on: the consumer renders the generic
@@ -210,11 +234,11 @@ export function useGitPaneNetworkOps(
       } finally {
         setOperation(null);
         abortRef.current = null;
-        // Always re-sync the real git state (DR1-009), even on abort/error.
-        onCascadeRef.current?.(op);
+        // Always re-sync the real git state (DR1-009), even on abort/error — not for a request never sent.
+        if (!notSent) onCascadeRef.current?.(op);
       }
     },
-    [worktreeId],
+    [worktreeId, handoffOwner],
   );
 
   const runFetch = useCallback(

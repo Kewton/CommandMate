@@ -5,9 +5,10 @@
  * caller to tell, T4 (not sent is not a failure). A row whose test is gone, or renamed away, fails
  * here: the roster and the tests are kept one list.
  *
- * Rows out of (a) (Git, timers, OpenCode's session, the description and notes, memos — 1d) are in
+ * Rows out of (a) (timers, OpenCode's session, the description and notes, memos — 1d) are in
  * `handoff-page-write-gate-4345`'s exceptions instead; the records (#29) and the reads (#31) are
- * `page-gate-k1-4345` T5–T7.
+ * `page-gate-k1-4345` T5–T7. Issue #4398 a1: the Git pane's writes are entries now (the rows `#4398 Git`,
+ * run by the table `git-page-gate-4398`: refused → not sent, nothing shown; allowed → the same request).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
@@ -59,6 +60,12 @@ const ROSTER: ReadonlyArray<readonly [string, string, string]> = [
   ['#29 records leave with the capability (T5・T6)', `${T}/lib/handoff/page-gate-k1-4345.test.ts`, 'T6 a record without the capability'],
   ['#31 reads are never stopped (T7)', `${T}/lib/handoff/page-gate-k1-4345.test.ts`, 'T7 reads leave while expired'],
   ['T8 the press’s registration decides', `${T}/lib/handoff/page-gate-k1-4345.test.ts`, 'T8 pressed, then the page made again'],
+  ['#4398 Git branches (checkout・create・delete)', `${H}/git-page-gate-4398.test.tsx`, 'useBranches(W, { onCheckoutCascade: cascade })'],
+  ['#4398 Git changes (stage・unstage・commit)', `${H}/git-page-gate-4398.test.tsx`, 'useChanges(W, { onWorkingDiff: () => undefined, onCommitted: cascade })'],
+  ['#4398 Git danger zone (reset・revert)', `${H}/git-page-gate-4398.test.tsx`, 'useDangerZone(W, { onHeadMoved: cascade })'],
+  ['#4398 Git network (fetch・pull・push)', `${H}/git-page-gate-4398.test.tsx`, 'the network fetch and pull (the same call site as push) are not sent once refused'],
+  ['#4398 Git stash (push・pop・apply・drop)', `${H}/git-page-gate-4398.test.tsx`, 'useStash(W, { onStashMutated: cascade })'],
+  ['#4398 Git: the table (refused・allowed・500・no response・outside a page)', `${H}/git-page-gate-4398.test.tsx`, "'[#4398 a1] a Git write of the page goes through its gate'"],
   ['T10 every page-owned write goes through the gate', `${T}/guards/handoff-page-write-gate-4345.test.ts`, 'every page-owned write outside the named exceptions'],
 ];
 

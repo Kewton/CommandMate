@@ -7,12 +7,24 @@
  * runs `onStashMutated` (current status + changes) alongside this hook's own
  * stash refetch. pop/apply can succeed (HTTP 200) yet leave conflict markers;
  * the conflict notice is surfaced like the Danger Zone revert path.
+ *
+ * Issue #4398 (a1): push / pop / apply / drop are operations of the page — each press takes its token
+ * (`beginHandoffPageOperation`) and goes through the page's gate (`fetchForHandoffPage`). Refused (another
+ * entry took a 401), nothing happens: nothing is sent, no failure is shown, nothing is reloaded, the flags
+ * are not touched. Outside a worktree page (no owner) the same `fetch` as before.
  */
 
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
 import type { StashInfo } from '@/types/git';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 
 export interface UseStashOptions {
   /**
@@ -38,6 +50,8 @@ export interface UseStashResult {
 
 export function useStash(worktreeId: string, options: UseStashOptions): UseStashResult {
   const { onStashMutated } = options;
+  // Issue #4398 (a1): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   const [stashes, setStashes] = useState<StashInfo[]>([]);
   const [stashLoading, setStashLoading] = useState(true);
@@ -83,11 +97,14 @@ export function useStash(worktreeId: string, options: UseStashOptions): UseStash
 
   const runStashOp = useCallback(
     async (url: string, init: RequestInit, failMessage: string) => {
+      // Issue #4398 (a1): refused at the press, nothing happens (the flags are not touched).
+      const pressed = beginHandoffPageOperation(handoffOwner);
+      if (!pressed.mayStart()) return;
       setStashBusy(true);
       setStashActionError(null);
       setStashConflictNotice(null);
       try {
-        const response = await fetch(url, init);
+        const response = await fetchForHandoffPage(handoffOwner, url, init, handoffPageOperationOptions(pressed));
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
           setStashActionError(data.error || failMessage);
@@ -102,13 +119,15 @@ export function useStash(worktreeId: string, options: UseStashOptions): UseStash
           setStashConflictNotice(`Stash operation produced conflicts: ${files}${retained}`);
         }
         await stashCascade();
-      } catch {
+      } catch (err) {
+        // Not sent (the gate refused it after the press): nothing happened.
+        if (isHandoffPageOperationRefused(err)) return;
         setStashActionError(failMessage);
       } finally {
         setStashBusy(false);
       }
     },
-    [stashCascade]
+    [stashCascade, handoffOwner]
   );
 
   const handleStashPush = useCallback(
