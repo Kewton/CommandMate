@@ -6,7 +6,25 @@
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { END_WORD_MAP, HOLDING_KEPT, judgeRow, jsSpan, RELEASE_READ_TRIES, REPO, ROW_RULES, ruleOf, sameAnswer, type Answer } from './lock-bash-fault-rows-4559';
+import {
+  BASH_ROW_RULES,
+  BASH_SCENARIOS,
+  bashRuleOf,
+  END_WORD_MAP,
+  HOLDING_KEPT,
+  judgeRow,
+  jsSpan,
+  ownOwnerTmp,
+  RELEASE_READ_TRIES,
+  REPO,
+  ROW_RULES,
+  ruleOf,
+  sameAnswer,
+  SET_PID_STAGE,
+  type Answer,
+  type FaultRow,
+  type Run,
+} from './lock-bash-fault-rows-4559';
 
 const GIVEN_UP = (word: string): string[] => [`g000000000001 new -> caller ${word}`];
 const bashAnswer: Answer = { result: 'not acquired', unknown: 'mkdir-lock EIO', disk: GIVEN_UP('released') };
@@ -56,6 +74,7 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
   it('each rule is for its entry and its points only', () => {
     expect(ROW_RULES.map((r) => `${r.kind} ${r.entry} ${[...r.points].join(',')}`).sort()).toEqual([
       'bash-only lock_release_held pid',
+      'bash-only product_lock_release pid',
       'bash-only run_lock_release pid',
       'form-4288 run_lock_acquire owner-pid',
       'reread lock_release release-owner',
@@ -68,7 +87,7 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
     // the same point at another entry is not read by the rule
     expect(ruleOf(row('lock_acquire', 'owner-pid'))).toBeUndefined();
     expect(ruleOf(row('lock_release', 'holder-read'))).toBeUndefined();
-    expect(ruleOf(row('product_lock_release', 'pid'))).toBeUndefined();
+    expect(ruleOf(row('product_lock_acquire', 'pid'))).toBeUndefined();
     expect(ruleOf(row('lock_release_as_head', 'release-owner'))).toBeUndefined();
   });
 
@@ -117,5 +136,101 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
     // the holding kept, or another answer, is red
     expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT }, null).ok).toBe(false);
     expect(judgeRow(r, { result: 'kept', unknown: null, disk: ['g000000000001 new -> caller dead'] }, null).ok).toBe(false);
+  });
+});
+
+describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
+  const vr = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8');
+  const design = fs.readFileSync(path.join(REPO, 'docs/design/verify-lock-holder-group-4288.md'), 'utf8');
+  const row = (entry: string, point: string, code = 'EIO'): FaultRow => ({ entry, point, k: 1, code });
+  const run = (o: Partial<Run>): Run => ({ result: '', unknown: null, disk: [], reach: new Map(), err: '', tmpLeft: [], tmpNew: [], token: '', ...o });
+
+  it('each rule is for entries without a JS pair, with its reason and sources; no field is left unasked', () => {
+    for (const x of BASH_ROW_RULES) {
+      expect(x.why.length > 0 && x.sources.length > 0).toBe(true);
+      for (const e of x.entries) expect(BASH_SCENARIOS[e]?.js).toBeUndefined();
+      if (x.kind === 'form') expect(typeof x.form).toBe('function');
+      if (x.kind === 'as-core') expect(BASH_SCENARIOS[x.core ?? '']?.js).toBeDefined();
+      // the product's words are its own answers, one per core answer (lib.sh), never a wildcard
+      for (const [k, v] of Object.entries(x.words ?? {})) expect(k.length > 0 && v.length > 0 && v !== '*').toBe(true);
+    }
+    // a point not listed is not read by a rule
+    expect(bashRuleOf({ entry: 'lock_take_ticket', point: 'pid' })).toBeUndefined();
+    expect(bashRuleOf({ entry: 'lock_cleanup_on_exit', point: 'release-owner' })).toBeUndefined();
+  });
+
+  it('the design rows and the source lines the rules name are there', () => {
+    for (const p of [
+      'gen-tmp-unlink',
+      'gen-tmp-list',
+      'owner-unlink',
+      'rename-aside',
+      'recover-owner',
+      'group',
+      'handoff-ack',
+      'handoff-read',
+      'handoff-group',
+      'handoff-token',
+      'handoff-publish',
+      'handoff-verify',
+      'handoff-signal',
+    ])
+      expect(design).toMatch(new RegExp(`^\\| \`${p}\` \\|`, 'm'));
+    expect(design).toMatch(/期限の規則は今どおり/);
+    const lib = fs.readFileSync(path.join(REPO, 'scripts/agent-health/product/lib.sh'), 'utf8');
+    expect(lib).toMatch(/PRODUCT_LOCK_RESULT=acquired/);
+    expect(lib).toMatch(/PRODUCT_LOCK_RESULT=refused/);
+    expect(vr).toMatch(/LTT_UNKNOWN=\$LTN_CODE/);
+    expect(vr).toMatch(/LRG_UNKNOWN="\$lrg_mine \$LOB_CODE"/);
+    const daily = fs.readFileSync(path.join(REPO, 'scripts/agent-health/daily.sh'), 'utf8');
+    expect(daily).toMatch(/fail_sync "handoff-failed stage=ack"/);
+  });
+
+  it("run_lock_set_pid's stages are the design rows' (handoff-read is stage token, R9)", () => {
+    for (const [point, stage] of Object.entries(SET_PID_STAGE)) {
+      const line = design.split('\n').find((l) => l.startsWith(`| \`${point}\` |`)) ?? '';
+      expect(line).toContain(`stage=${stage.replace(/-unreadable$/, '')}`);
+    }
+    const f = bashRuleOf({ entry: 'run_lock_set_pid', point: 'handoff-publish' })?.form;
+    expect(f?.(run({ result: 'rc1 mv', disk: HOLDING_KEPT }), row('run_lock_set_pid', 'handoff-publish'))).toBe(true);
+    // negative controls: another stage, a published owner, rc0
+    expect(f?.(run({ result: 'rc1 token', disk: HOLDING_KEPT }), row('run_lock_set_pid', 'handoff-publish'))).toBe(false);
+    expect(f?.(run({ result: 'rc1 mv', disk: [] }), row('run_lock_set_pid', 'handoff-publish'))).toBe(false);
+    expect(f?.(run({ result: 'rc0', disk: HOLDING_KEPT }), row('run_lock_set_pid', 'handoff-read'))).toBe(false);
+  });
+
+  it('forms: negative controls (another errno, another answer, a deleted record)', () => {
+    const tt = bashRuleOf({ entry: 'lock_take_ticket', point: 'list-queue' })?.form;
+    expect(tt?.(run({ result: 'rc0 unknown EIO' }), row('lock_take_ticket', 'list-queue'))).toBe(true);
+    expect(tt?.(run({ result: 'rc0 unknown EACCES' }), row('lock_take_ticket', 'list-queue'))).toBe(false);
+    expect(tt?.(run({ result: 'rc0 ticket' }), row('lock_take_ticket', 'list-queue'))).toBe(false);
+    const gc = bashRuleOf({ entry: 'lock_collect_garbage', point: 'list-queue' })?.form;
+    expect(gc?.(run({ result: '000000000002 unknown EIO' }), row('lock_collect_garbage', 'list-queue'))).toBe(false);
+    const og = bashRuleOf({ entry: 'lock_release_own_gone', point: 'gone-owner' })?.form;
+    const named = 'verify-run: machine-lock-gone-unreadable /t/locks/x.lock.gone-T-1 EIO';
+    expect(og?.(run({ err: named }), row('lock_release_own_gone', 'gone-owner'))).toBe(true);
+    expect(og?.(run({ err: `${named}\nverify-run: machine-lock-gone-recovered /t/locks/x.lock.gone-T-1 (…)` }), row('lock_release_own_gone', 'gone-owner'))).toBe(false);
+    expect(og?.(run({ err: named.replace('EIO', 'EACCES') }), row('lock_release_own_gone', 'gone-owner'))).toBe(false);
+    const rj = bashRuleOf({ entry: 'lock_recover_judged', point: 'recover-owner' })?.form;
+    expect(rj?.(run({ result: 'restored' }), row('lock_recover_judged', 'recover-owner'))).toBe(true);
+    expect(rj?.(run({ result: 'removed' }), row('lock_recover_judged', 'recover-owner'))).toBe(false);
+  });
+
+  it('R2: only the own `.owner-<token>` of a taken lock is the one a row may leave', () => {
+    const r = row('lock_acquire', 'owner-unlink');
+    expect(ownOwnerTmp(r, run({ result: 'acquired', token: 'T', tmpNew: ['x.lock/.owner-T'] }), 'x.lock')).toBe(true);
+    expect(ownOwnerTmp(r, run({ result: 'acquired', token: 'T', tmpNew: ['x.lock/.owner-U'] }), 'x.lock')).toBe(false);
+    expect(ownOwnerTmp(r, run({ result: 'acquired', token: 'T', tmpNew: ['x.lock/.owner-T', 'x.lock/.undo-T'] }), 'x.lock')).toBe(false);
+    expect(ownOwnerTmp(r, run({ result: 'not acquired', token: 'T', tmpNew: ['x.lock/.owner-T'] }), 'x.lock')).toBe(false);
+    expect(ownOwnerTmp(row('lock_acquire', 'gen-tmp-unlink'), run({ result: 'acquired', token: 'T', tmpNew: ['x.lock/.owner-T'] }), 'x.lock')).toBe(false);
+    for (const e of ['lock_acquire', 'lock_acquire_path', 'run_lock_acquire', 'product_lock_acquire']) expect(BASH_SCENARIOS[e].release).toBeTruthy();
+  });
+
+  it("R8: product_lock_release's pid — needs-head, the holding kept, the text fixed", () => {
+    const r = row('product_lock_release', 'pid');
+    const err = 'verify-run: machine-lock-release-needs-head /t/locks/supervisor.lock (recorded pid 1 is not this shell; release as the head)';
+    expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT, err }, null).ok).toBe(true);
+    expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT, err: '' }, null).ok).toBe(false);
+    expect(judgeRow(r, { result: 'released', unknown: null, disk: HOLDING_KEPT, err }, null).ok).toBe(false);
   });
 });

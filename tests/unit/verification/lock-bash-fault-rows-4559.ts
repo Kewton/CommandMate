@@ -195,6 +195,8 @@ export interface Scene {
    * is off before it: a scene's own setup, an acquisition, is not the entry's) and prints R=<result>
    */
   bash: string;
+  /** an acquisition's release, run after the entry (R2: the own `.owner-<token>` left by owner-unlink goes with it) */
+  release?: string;
   /** the JS counterpart (ENTRY_MAP), on its own copy; `arm` starts the injection, as fault_on does */
   js?: (
     root: string,
@@ -327,6 +329,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     tokens: [],
     prepare: () => {},
     bash: `fault_on; lock_acquire x 0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
+    release: 'lock_cleanup_on_exit',
     js: jsAcquire(),
   },
   lock_acquire_path: {
@@ -334,6 +337,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     tokens: [],
     prepare: () => {},
     bash: `fault_on; lock_acquire_path "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
+    release: 'lock_cleanup_on_exit',
     js: (root, fault, warn, arm) => jsAcquire({ lockPath: path.join(root, 'x.lock') })(root, fault, warn, arm),
   },
   lock_recover_only: {
@@ -425,7 +429,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
       fs.utimesSync(path.join(root, 'x.lock'), new Date(0), new Date(0));
       beacon(path.join(root, 'x.lock.gone-D-1'), { pid: DEAD, token: 'D' });
     },
-    bash: `fault_on; lock_reclaim_gone "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.lock.gone-D-1" D 1; R=$?; ${R('rc$R${LRG_HALF:+ $LRG_HALF}')}`,
+    bash: `fault_on; lock_reclaim_gone "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.lock.gone-D-1" D 1; R=$?; ${R('rc$R${LRG_HALF:+ $LRG_HALF}${LRG_UNKNOWN:+ unknown $LRG_UNKNOWN}')}`,
   },
   lock_ticket_retirable: {
     load: 'core',
@@ -460,7 +464,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
       fs.writeFileSync(path.join(q, '000000000001'), '{"done":true,"token":"A","doneAt":0}\n');
       fs.writeFileSync(path.join(q, '000000000002'), '{"done":true,"token":"B","doneAt":0}\n');
     },
-    bash: `fault_on; lock_collect_garbage "$CM_VERIFY_LOCK_ROOT/x.queue"; ${R('$(ls "$CM_VERIFY_LOCK_ROOT/x.queue" | tr "\\n" " ")')}`,
+    bash: `fault_on; lock_collect_garbage "$CM_VERIFY_LOCK_ROOT/x.queue"; ${R('$(ls "$CM_VERIFY_LOCK_ROOT/x.queue" | tr "\\n" " ")${LTN_CODE:+unknown $LTN_CODE}')}`,
   },
   lock_drain_group: {
     load: 'core',
@@ -503,6 +507,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     tokens: [],
     prepare: () => {},
     bash: `fault_on; run_lock_acquire t $$ T0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
+    release: 'run_lock_release T0',
     js: (root, fault, _warn, arm) =>
       withRoot(root, () => {
         arm();
@@ -530,7 +535,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     tokens: [],
     prepare: () => {},
     // the protected process: a child that leads its own group (job control), stopped when the scene ends
-    bash: `run_lock_acquire t $$ T0 || { ${R('setup')}; exit 0; }; set -m; sleep 30 & CH=$!; set +m; fault_on; run_lock_set_pid T0 $CH $CH "$CM_VERIFY_LOCK_ROOT/go"; R=$?; kill -9 $CH 2>/dev/null; wait $CH 2>/dev/null; ${R('rc$R${RUN_LOCK_STAGE:+ $RUN_LOCK_STAGE}')}`,
+    bash: `run_lock_acquire t $$ T0 || { ${R('setup')}; exit 0; }; set -m; sleep 30 & CH=$!; set +m; fault_on; run_lock_set_pid T0 $CH $CH "$CM_VERIFY_LOCK_ROOT/go"; R=$?; kill -9 $CH 2>/dev/null; wait $CH 2>/dev/null; [ -z "$RUN_LOCK_ERROR" ] || echo "$RUN_LOCK_ERROR" >&2; ${R('rc$R${RUN_LOCK_STAGE:+ $RUN_LOCK_STAGE}')}`,
   },
   run_lock_release: {
     load: 'rl',
@@ -580,20 +585,21 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     tokens: [],
     prepare: () => {},
     bash: `fault_on; product_lock_acquire t; ${R('$PRODUCT_LOCK_RESULT')}`,
+    release: 'product_lock_release',
   },
   product_lock_release: {
     load: 'lib',
     lock: 'supervisor.lock',
     tokens: [],
     prepare: () => {},
-    bash: `product_lock_acquire t || { ${R('setup')}; exit 0; }; fault_on; product_lock_release; ${R('$PRODUCT_LOCK_RESULT')}`,
+    bash: `product_lock_acquire t || { ${R('setup')}; exit 0; }; fault_on; product_lock_release; [ -z "$PRODUCT_LOCK_ERROR" ] || echo "PRODUCT_LOCK_ERROR=$PRODUCT_LOCK_ERROR" >&2; ${R('$PRODUCT_LOCK_RESULT')}`,
   },
   product_lock_recover_only: {
     load: 'lib',
     lock: 'supervisor.lock',
     tokens: ['D'],
     prepare: deadHolder('supervisor.lock', true),
-    bash: `PRODUCT_LOCK_GUARD_BUDGET_SEC=0; fault_on; product_lock_recover_only; ${R('$PRODUCT_LOCK_RESULT')}`,
+    bash: `PRODUCT_LOCK_GUARD_BUDGET_SEC=0; fault_on; product_lock_recover_only; [ -z "$PRODUCT_LOCK_ERROR" ] || echo "PRODUCT_LOCK_ERROR=$PRODUCT_LOCK_ERROR" >&2; ${R('$PRODUCT_LOCK_RESULT')}`,
   },
 };
 
@@ -604,6 +610,10 @@ export interface Run extends Answer {
   err: string;
   /** the temporaries this run left (§2.4.4) */
   tmpLeft: string[];
+  /** the same, as they are named (R2 reads the own token in `.owner-<token>`) */
+  tmpNew: string[];
+  /** the section's held token after the run (LOCK_HELD_TOKEN) */
+  token: string;
 }
 
 function freshBase(tag: string): string {
@@ -622,7 +632,7 @@ export function runBashScene(scene: Scene, spec: string): Run {
     const lock = scene.lock ?? 'x.lock';
     const known = new Set(scene.tokens);
     const pre = diskState(root, lock, known);
-    const script = `${PREAMBLE[scene.load]}\nfault_on() { cat "$CM_T_SPEC" > "$CM_VERIFY_TEST_OBS_FAULT_FILE"; }\n${scene.bash}\necho "U=$LOCK_UNKNOWN"`;
+    const script = `${PREAMBLE[scene.load]}\nfault_on() { cat "$CM_T_SPEC" > "$CM_VERIFY_TEST_OBS_FAULT_FILE"; }\n${scene.bash}\necho "U=$LOCK_UNKNOWN"; echo "TOK=\${LOCK_HELD_TOKEN:-}"`;
     const r = spawnSync('/bin/bash', ['-c', script], {
       env: {
         NODE_ENV: 'test',
@@ -659,6 +669,8 @@ export function runBashScene(scene: Scene, spec: string): Run {
       reach,
       err: r.stderr,
       tmpLeft: tmpLeft(pre, now),
+      tmpNew: [...now.tmps].filter((t) => !pre.tmps.has(t)).sort(),
+      token: /^TOK=(.*)$/m.exec(r.stdout)?.[1] ?? '',
     };
   } finally {
     fs.rmSync(b, { recursive: true, force: true });
@@ -666,10 +678,7 @@ export function runBashScene(scene: Scene, spec: string): Run {
 }
 
 /** The JS counterpart on a copy of the scene, the k-th `point` (counted once armed) answering `code`. */
-export function runJsScene(
-  scene: Scene,
-  plan: { point: string; k: number; code: string; span?: number } | null,
-): Answer & { reach: Map<string, number>; warned: string[] } {
+export function runJsScene(scene: Scene, plan: { point: string; k: number; code: string; span?: number } | null): Answer & { reach: Map<string, number>; warned: string[] } {
   const b = freshBase('j');
   try {
     const root = path.join(b, 'locks');
@@ -798,8 +807,8 @@ export interface RowRule {
   reached?: Readonly<Record<string, string>>;
   /** with REREAD's injection of the JS (every read of the judgement) */
   reread?: boolean;
-  /** bash-only: the disk the row must leave (default HOLDING_KEPT) and the answer */
-  expect?: { result?: string; disk: readonly string[] };
+  /** bash-only: the disk the row must leave (default HOLDING_KEPT), the answer and a line of stderr */
+  expect?: { result?: string; disk: readonly string[]; text?: RegExp };
 }
 
 /**
@@ -811,12 +820,12 @@ export const ROW_RULES: readonly RowRule[] = [
     entry: 'run_lock_acquire',
     points: ['owner-pid'],
     kind: 'form-4288',
-    why: "D-2: the TS run-lock's refusal at owner-pid is #4288's form — not taken, the disk unchanged, the text \"pid N is not this process\". owner-pid is a comparison in the core (ownerPid against process.pid), not an observation: the one unknown that occurs is EINVAL (another pid); EIO / ENOENT occur only by injection. Every value is still run (the answer and the disk compared).",
+    why: 'D-2: the TS run-lock\'s refusal at owner-pid is #4288\'s form — not taken, the disk unchanged, the text "pid N is not this process". owner-pid is a comparison in the core (ownerPid against process.pid), not an observation: the one unknown that occurs is EINVAL (another pid); EIO / ENOENT occur only by injection. Every value is still run (the answer and the disk compared).',
     sources: [
       'machine-lock-sync.mjs:1753〜1755 (owner-pid: the comparison)',
       'run-lock.ts:318〜320 (the TS text)',
-      'docs/design/machine-lock-generation-4559.md:381 (naming is required of the chain\'s points; #4288\'s keep #4288\'s answer)',
-      'docs/design/verify-lock-holder-group-4288.md:323 (owner-pid is #4288\'s point)',
+      "docs/design/machine-lock-generation-4559.md:381 (naming is required of the chain's points; #4288's keep #4288's answer)",
+      "docs/design/verify-lock-holder-group-4288.md:323 (owner-pid is #4288's point)",
     ],
   },
   {
@@ -833,17 +842,15 @@ export const ROW_RULES: readonly RowRule[] = [
       'release-owner': "release() → the owner's read, RELEASE_READ_TRIES times: deferred, warned to the default warn",
     },
     why: "D-3 (#4795, the TS's defect, P3): the TS run-lock names nothing of the chain's unknown on its release — acquireRunLock passes no warn to the core and its release turns a throw into deferred. Fixed here as it is: the answer and the disk must match bash's, and the TS must name nothing (when #4795 names them, these rows go red and are rewritten there).",
-    sources: ['run-lock.ts:302〜313 (no warn passed)', 'machine-lock-sync.mjs:1706 (the core\'s default warn does nothing)', 'run-lock.ts:336〜342 (release: a throw is deferred)'],
+    sources: ['run-lock.ts:302〜313 (no warn passed)', "machine-lock-sync.mjs:1706 (the core's default warn does nothing)", 'run-lock.ts:336〜342 (release: a throw is deferred)'],
   },
-  ...(['lock_release', 'lock_release_held'] as const).map(
-    (entry): RowRule => ({
-      entry,
-      points: ['release-owner'],
-      kind: 'reread',
-      why: "D-4 (REREAD, design v4 §2.4.1): the JS's release() reads release-owner up to RELEASE_READ_TRIES times in one call (#4558); bash reads it once. The JS is injected at every read of the judgement (k … k + RELEASE_READ_TRIES − 1): both answer deferred, the <lock> and the generation kept, the point named.",
-      sources: ['machine-lock-sync.mjs:2077〜2078 (the reads)', 'machine-lock-sync.mjs:94 (RELEASE_READ_TRIES)'],
-    }),
-  ),
+  ...(['lock_release', 'lock_release_held'] as const).map((entry): RowRule => ({
+    entry,
+    points: ['release-owner'],
+    kind: 'reread',
+    why: "D-4 (REREAD, design v4 §2.4.1): the JS's release() reads release-owner up to RELEASE_READ_TRIES times in one call (#4558); bash reads it once. The JS is injected at every read of the judgement (k … k + RELEASE_READ_TRIES − 1): both answer deferred, the <lock> and the generation kept, the point named.",
+    sources: ['machine-lock-sync.mjs:2077〜2078 (the reads)', 'machine-lock-sync.mjs:94 (RELEASE_READ_TRIES)'],
+  })),
   {
     entry: 'lock_release_held',
     points: ['pid'],
@@ -859,6 +866,14 @@ export const ROW_RULES: readonly RowRule[] = [
     sources: ['scripts/lib/machine-lock.sh:357', 'scripts/uat/run-lock.sh:577〜584 (needs-head → lock_release_as_head)', 'machine-lock-sync.mjs releaseAsHead → endDeadGen'],
     expect: { result: 'released', disk: ['g000000000001 new -> caller dead'] },
   },
+  {
+    entry: 'product_lock_release',
+    points: ['pid'],
+    kind: 'bash-only',
+    why: "R8 (redirect 16): D-5's observation (machine-lock.sh:357, kill -0 of the caller's own $$) through product_lock_release. needs-head, the holding kept (the supervisor's release is not run as the head here), and the text it says, fixed.",
+    sources: ['scripts/lib/machine-lock.sh:357', 'scripts/lib/machine-lock.sh (machine-lock-release-needs-head … recorded pid N is not this shell)'],
+    expect: { result: 'needs-head', disk: HOLDING_KEPT, text: /machine-lock-release-needs-head \S+\/supervisor\.lock \(recorded pid \d+ is not this shell; release as the head\)/ },
+  },
 ];
 export const ruleOf = (r: { entry: string; point: string }): RowRule | undefined => ROW_RULES.find((x) => x.entry === r.entry && x.points.includes(r.point));
 /** How many of the JS's reads a row injects (REREAD: every read of the judgement). */
@@ -868,14 +883,17 @@ export const jsSpan = (r: { entry: string; point: string }): number => {
 };
 
 /** A row's verdict: the bash run against the JS's (null for a bash-only row or entry), through the row's rule. */
-export function judgeRow(r: FaultRow, b: Answer, j: Answer | null): { ok: boolean; why: string } {
+export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | null): { ok: boolean; why: string } {
   const rule = ruleOf(r);
   const same = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(mappedJsDisk(r.entry, y));
   switch (rule?.kind) {
     case 'bash-only': {
       const want = rule.expect ?? { disk: HOLDING_KEPT };
       return {
-        ok: JSON.stringify(b.disk) === JSON.stringify(want.disk) && (want.result === undefined || b.result === want.result),
+        ok:
+          JSON.stringify(b.disk) === JSON.stringify(want.disk) &&
+          (want.result === undefined || b.result === want.result) &&
+          (want.text === undefined || want.text.test(b.err ?? '')),
         why: `${rule.kind}: ${b.result} disk ${JSON.stringify(b.disk)}`,
       };
     }
@@ -894,6 +912,183 @@ export function judgeRow(r: FaultRow, b: Answer, j: Answer | null): { ok: boolea
       return { ok: sameAnswer(b, j, r.entry), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
   }
 }
+
+// ------------------------------------------------------------------------------------------- the bash rows' own readings
+
+/**
+ * The rows of the entries the JS has no pair for, read by a form of their own (redirect 16, the PM's disposition of the
+ * red list R2 … R10). None leaves a field unasked: each compares the answer and the disk with a run it names (the
+ * resolved run, the core's entry, the release after it), or reads a naming the function has.
+ * - non-blocking (R3): a clean-up no judgement reads — the answer and the disk are the resolved run's
+ * - form (R4, R6): the entry's own naming — a variable, a stage, an answer the design's row gives, a line of stderr
+ * - read-again (R5): the unknown read is not read as empty — the point is reached again, and the answer and the disk are
+ *   the resolved run's
+ * - as-core (R10, and the product's last listing): the product's entry is the core's under lib.sh — the answer, the
+ *   unknown and the disk are the core entry's (which the JS's pair checks)
+ */
+export type BashRowKind = 'non-blocking' | 'form' | 'read-again' | 'as-core';
+export interface BashRowRule {
+  entries: readonly string[];
+  points: readonly string[];
+  kind: BashRowKind;
+  why: string;
+  sources: readonly string[];
+  /** form: the naming read, per point */
+  form?: (b: Run, r: FaultRow) => boolean;
+  /** as-core: the core's entry, and the product's word for each of the core's answers (lib.sh's PRODUCT_LOCK_RESULT) */
+  core?: string;
+  words?: Readonly<Record<string, string>>;
+}
+const GONE_UNREADABLE =
+  (path: RegExp) =>
+  (b: Run, r: FaultRow): boolean =>
+    new RegExp(`^verify-run: machine-lock-gone-unreadable ${path.source} ${r.code}$`, 'm').test(b.err);
+/** run_lock_set_pid's stage per point (run-lock.sh's notes on RUN_LOCK_STAGE; design verify-lock-holder-group-4288.md's handoff rows) */
+export const SET_PID_STAGE: Readonly<Record<string, string>> = {
+  'handoff-read': 'token',
+  'handoff-group': 'group',
+  'handoff-token': 'token',
+  'handoff-publish': 'mv',
+  'handoff-verify': 'verify-unreadable',
+  'handoff-signal': 'signal',
+};
+export const BASH_ROW_RULES: readonly BashRowRule[] = [
+  {
+    entries: ['lock_cleanup_on_exit', 'lock_process_undrained', 'run_lock_set_pid', 'product_lock_acquire', 'product_lock_release', 'product_lock_recover_only'],
+    points: ['gen-tmp-unlink'],
+    kind: 'non-blocking',
+    why: "R3: the own tmp after its link (C8) is left to the clean-up by its age — no judgement reads it (the JS's NON_BLOCKING '* gen-tmp-unlink')",
+    sources: ['docs/design/verify-lock-holder-group-4288.md `gen-tmp-unlink` row (残す（古さで片付く C8）)', 'lock-generation-4559-harness.ts NON_BLOCKING'],
+  },
+  {
+    entries: ['product_lock_acquire'],
+    points: ['gen-tmp-list'],
+    kind: 'non-blocking',
+    why: "R3: the clean-up of others' old tmps (C8): a listing that fails leaves them to the next clean-up (the JS's NON_BLOCKING '* gen-tmp-list')",
+    sources: ['docs/design/verify-lock-holder-group-4288.md `gen-tmp-list` row (片付けない（消さない）)', 'lock-generation-4559-harness.ts NON_BLOCKING'],
+  },
+  {
+    entries: ['product_lock_acquire'],
+    points: ['owner-unlink'],
+    kind: 'non-blocking',
+    why: "R3: the <lock>'s owner tmp after its link (#4288 F16): taken, the tmp left beside the owner until the release's rm -rf (R2 checks that it goes) — the JS's NON_BLOCKING '* owner-unlink'",
+    sources: ['docs/design/verify-lock-holder-group-4288.md `owner-unlink` row', 'docs/design/machine-lock-owner-atomic-4288.md F16'],
+  },
+  {
+    entries: ['lock_take_ticket'],
+    points: ['list-queue'],
+    kind: 'form',
+    why: 'R4: the ticket listing that fails names its errno in LTT_UNKNOWN (no ticket read from it, not read again)',
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_take_ticket (LTT_UNKNOWN=$LTN_CODE)'],
+    form: (b, r) => new RegExp(`\\bunknown ${r.code}$`).test(b.result),
+  },
+  {
+    entries: ['lock_collect_garbage'],
+    points: ['list-queue'],
+    kind: 'form',
+    why: 'R4: a failed listing removes no ticket (both are left) and its errno is in LTN_CODE',
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_collect_garbage, lock_ticket_names (LTN_CODE)'],
+    form: (b, r) => b.result === `000000000001 000000000002 unknown ${r.code}`,
+  },
+  {
+    entries: ['lock_recover_judged'],
+    points: ['rename-aside', 'recover-owner'],
+    kind: 'form',
+    why: "R4: the design's row is the answer — rename-aside: nothing done (LRC_RESULT=unknown, the <lock> not moved); recover-owner: not read as the record judged, put back (restored)",
+    sources: ['docs/design/verify-lock-holder-group-4288.md `rename-aside` row (何もしない（消さない）)', '`recover-owner` row (判定した記録と読まない: 消さずに戻す)'],
+    form: (b, r) => b.result === ({ 'rename-aside': 'unknown', 'recover-owner': 'restored' } as Record<string, string>)[r.point] && b.disk.length === 0,
+  },
+  {
+    entries: ['run_lock_set_pid'],
+    points: Object.keys(SET_PID_STAGE),
+    kind: 'form',
+    why: "R4 (and R9): the hand-off fails at the design's stage for the point (SET_PID_STAGE); the gate is not started; the holding stays the caller's",
+    sources: ['scripts/uat/run-lock.sh run_lock_set_pid (the notes on RUN_LOCK_STAGE)', 'docs/design/verify-lock-holder-group-4288.md handoff-* rows'],
+    form: (b, r) => b.result === `rc1 ${SET_PID_STAGE[r.point]}` && JSON.stringify(b.disk) === JSON.stringify(HOLDING_KEPT),
+  },
+  {
+    entries: ['lock_child_wait'],
+    points: ['handoff-ack'],
+    kind: 'form',
+    why: "R4: the child does not exec (rc1); its caller names the failed hand-off stage=ack (an inner function: the caller's line names it)",
+    sources: ['docs/design/verify-lock-holder-group-4288.md `handoff-ack` row (exec しない（stage=ack）)', 'scripts/agent-health/daily.sh (fail_sync "handoff-failed stage=ack")'],
+    form: (b) => b.result === 'rc1',
+  },
+  {
+    entries: ['lock_reclaim_gone'],
+    points: ['reclaim-owner', 'reclaim-rename'],
+    kind: 'form',
+    why: "R4 (R6's inner function): the moved-aside record is kept and LRG_UNKNOWN names the path and the errno, which lock_release_own_gone prints as machine-lock-gone-unreadable",
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_reclaim_gone (LRG_UNKNOWN)', 'lock-bash-fault-named-4559.test.ts (the caller names it)'],
+    form: (b, r) => new RegExp(`^rc0 yes unknown \\S+\\.gone-\\S+ ${r.code}$`).test(b.result),
+  },
+  {
+    entries: ['lock_ticket_retirable'],
+    points: ['pid'],
+    kind: 'form',
+    why: "R4: the holder's pid unknown is not gone; the ticket's deadline passed — expired, by the expiry rule as it is (the JS's ticketRetirable the same)",
+    sources: ['docs/design/verify-lock-holder-group-4288.md (Codex 再 P1: 期限の規則は今どおり)', 'machine-lock-sync.mjs ticketRetirable'],
+    form: (b) => b.result === 'expired',
+  },
+  {
+    entries: ['lock_release_own_gone'],
+    points: ['gone-lstat', 'gone-owner', 'reclaim-owner', 'reclaim-rename'],
+    kind: 'form',
+    why: "R6: the moved-aside record is not deleted and is named in the function's form, machine-lock-gone-unreadable <path> <errno>",
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_release_own_gone'],
+    form: (b, r) => GONE_UNREADABLE(/\S+\.lock\.gone-\S+/)(b, r) && !/machine-lock-gone-recovered/.test(b.err),
+  },
+  {
+    entries: ['lock_release_own_gone', 'product_lock_release'],
+    points: ['release-list'],
+    kind: 'form',
+    why: 'R6: the listing of the lock root fails — nothing moved aside is touched, named machine-lock-gone-unreadable <root> <errno>',
+    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_release_own_gone'],
+    form: (b, r) => GONE_UNREADABLE(/\S+\/locks/)(b, r),
+  },
+  {
+    entries: ['lock_drain_group', 'lock_stop_gate'],
+    points: ['group'],
+    kind: 'read-again',
+    why: "R5: the group's unknown is not read as empty (design `group` row) — the group is read again, and the drained answer comes from that read",
+    sources: ['docs/design/verify-lock-holder-group-4288.md `group` row (空と読まない)', 'docs/design/machine-lock-generation-4559.md:381 (the read again)'],
+  },
+  {
+    entries: ['product_lock_recover_only'],
+    points: ['rename-aside', 'recover-owner'],
+    kind: 'as-core',
+    core: 'lock_recover_only',
+    why: "R10: product_lock_recover_only is lock_recover_only under lib.sh: the answer (kept), the unknown and the disk are the core's, whose row the JS's pair checks (PRODUCT_LOCK_ERROR is read: printed when set)",
+    sources: ['scripts/agent-health/product/lib.sh product_lock_recover_only'],
+  },
+  {
+    entries: ['product_lock_acquire'],
+    points: ['list-queue'],
+    kind: 'as-core',
+    core: 'lock_acquire',
+    // product_lock_acquire: `acquired` when held, `refused` when lock_acquire_path returned 1 (lib.sh:285・:292)
+    words: { acquired: 'acquired', 'not acquired': 'refused' },
+    why: "R4: product_lock_acquire is lock_acquire under lib.sh: the listings (the last is the garbage collection after taking it) answer as the core's, whose row the JS's pair checks",
+    sources: [
+      'scripts/agent-health/product/lib.sh product_lock_acquire',
+      '.claude/skills/cmate-verify/scripts/verify-run.sh lock_acquire_path (lock_collect_garbage after taking)',
+    ],
+  },
+];
+export const bashRuleOf = (r: { entry: string; point: string }): BashRowRule | undefined => BASH_ROW_RULES.find((x) => x.entries.includes(r.entry) && x.points.includes(r.point));
+
+/** R2: the one temporary an acquisition may leave — its own `.owner-<token>` after owner-unlink failed (#4288 F16) */
+export const ownOwnerTmp = (r: FaultRow, b: Run, lock: string): boolean =>
+  r.point === 'owner-unlink' && b.result === 'acquired' && b.token !== '' && JSON.stringify(b.tmpNew) === JSON.stringify([`${lock}/.owner-${b.token}`]);
+
+const resolvedRuns = new Map<string, Run>();
+/** The entry's run without a fault (cached per entry). */
+export function resolvedRun(entry: string): Run {
+  let x = resolvedRuns.get(entry);
+  if (!x) resolvedRuns.set(entry, (x = runBashScene(BASH_SCENARIOS[entry], discoverySpec())));
+  return x;
+}
+const sameRun = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(y.disk);
 
 // ------------------------------------------------------------------------------------------- one row, run and checked
 
@@ -924,9 +1119,18 @@ export function runRow(r: FaultRow): RowResult {
   const f: RowFailure[] = [];
   if ((b.reach.get(r.point) ?? 0) < r.k) f.push({ kind: 'not-hit', detail: `reached ${b.reach.get(r.point) ?? 0} < k` });
   if (b.result.startsWith('exit ')) f.push({ kind: 'no-answer', detail: b.result });
-  if (/command not found|syntax error|unbound variable/.test(b.err)) f.push({ kind: 'sh-error', detail: b.err.split('\n').find((l) => /command not found|syntax error|unbound variable/.test(l)) ?? '' });
-  if (b.tmpLeft.length) f.push({ kind: 'tmp-left', detail: b.tmpLeft.join(',') });
+  if (/command not found|syntax error|unbound variable/.test(b.err))
+    f.push({ kind: 'sh-error', detail: b.err.split('\n').find((l) => /command not found|syntax error|unbound variable/.test(l)) ?? '' });
+  if (b.tmpLeft.length) {
+    if (sc.release && ownOwnerTmp(r, b, sc.lock ?? 'x.lock')) {
+      // R2: the own `.owner-<token>` goes with the release (#4288 F16) — the same row, released
+      const rel = runBashScene({ ...sc, bash: `${sc.bash}\n${sc.release}` }, `${discoverySpec()} ${r.point}#${r.k}=${r.code}`);
+      if (rel.tmpNew.length || rel.disk.some((d) => d.startsWith('lock ')))
+        f.push({ kind: 'tmp-left', detail: `after the release: tmp ${rel.tmpNew.join(',')} disk ${JSON.stringify(rel.disk)}` });
+    } else f.push({ kind: 'tmp-left', detail: b.tmpLeft.join(',') });
+  }
   const rule = ruleOf(r);
+  const brule = sc.js ? undefined : bashRuleOf(r);
   let j: (Answer & { reach: Map<string, number> }) | null = null;
   if (sc.js && rule?.kind !== 'bash-only') j = runJsScene(sc, { ...r, span: jsSpan(r) });
   if (rule) {
@@ -939,6 +1143,27 @@ export function runRow(r: FaultRow): RowResult {
         kind: kd ? 'known' : 'diff',
         detail: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}${(j.reach.get(r.point) ?? 0) >= r.k ? '' : ' (js not reached)'}`,
       });
+    }
+  } else if (brule) {
+    const res = brule.kind === 'as-core' ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${r.k}=${r.code}`) : resolvedRun(r.entry);
+    const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
+    switch (brule.kind) {
+      case 'non-blocking':
+        if (!sameRun(b, res)) f.push({ kind: 'rule', detail: `non-blocking: ${got} resolved ${res.result} ${JSON.stringify(res.disk)}` });
+        break;
+      case 'read-again':
+        // ESRCH is kill -0's evidence that the group is empty (the resolved reading): the run is the resolved one, not read again
+        if (!sameRun(b, res) || (r.code !== 'ESRCH' && (b.reach.get(r.point) ?? 0) <= (res.reach.get(r.point) ?? 0)))
+          f.push({ kind: 'rule', detail: `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}` });
+        break;
+      case 'as-core':
+        if (!sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) || b.unknown !== res.unknown)
+          f.push({ kind: 'rule', detail: `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}` });
+        break;
+      case 'form':
+        // the naming check's scope (EIO, a value every point reads as unknown): the form takes its place
+        if (r.code === 'EIO' && !brule.form?.(b, r)) f.push({ kind: 'rule', detail: `form: ${got}` });
+        break;
     }
   } else if (r.code === 'EIO' && !bashNamed(b, r.point, r.code)) {
     f.push({ kind: 'unnamed', detail: `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}` });
