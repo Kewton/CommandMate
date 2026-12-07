@@ -265,7 +265,7 @@ RUN_ISSUES=<最小>-<最大>     # run の Issue の範囲（例 3477-3481）。
 mkdir -p workspace/orchestration/runs/$DATE
 ```
 
-**run の記録**（#3477）: 各 Issue の段（`contract` / `send` / `verify` / `review`（5-2b）/ `findings`（5-3）/ `precheck` / `pr` / `ci` / `merge`。
+**run の記録**（#3477）: 各 Issue の段（`contract` / `send` / `review`（5-2b）/ `findings`（5-3）/ `verify` / `precheck` / `pr` / `ci` / `merge`。
 この順が run の順で、整合性レビューと指摘の処置は PR の前、CI はゲートと並走（6-1-1））が終わるたびに、`scripts/orchestrate/run-log.mjs` で 1 行を追記する。置き場所は `workspace/orchestration/runs/$DATE/run-$RUN_ISSUES.jsonl`。
 記録の中身（1 行の項目）と `status` の `next` の決まり（作業の HEAD と公開する HEAD・`skip` の扱い・`--work-head`）は、HEAD を重ねたコミットを手で記録するときと、再開先が思ったものと違うときに docs/orchestrate/run-log.md#1-5-記録の中身と-next-の決まり を読む。
 **同じ Issue の PR が 2 本以上ある run は、3-1 の送信から 6-2 のマージまで全段に同じ `--item` を渡す**（tasks.tsv の 6 列目に `item=<名前>` と明示する。列の数では分けず、6 列目にラベルを書いた旧い run は `item` 無しのまま再開する。#3883）。各段の雛形は docs/orchestrate/run-log.md#1-5-work-item-の-run-の呼び出し を読む。
@@ -276,7 +276,7 @@ mkdir -p workspace/orchestration/runs/$DATE
 node scripts/orchestrate/run-log.mjs append --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" \
   --issue <N> --stage verify --result ok --head <sha> --duration-sec <秒>
 node scripts/orchestrate/run-log.mjs status --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES"
-# → #<N>  reached=verify  next=review  head=<sha>  send=ok verify=ok  (review: no result for <sha>)   （次に行う段が next）
+# → #<N>  reached=send  next=review  head=<sha>  send=ok verify=ok  (review: no result for <sha>)   （次に行う段が next）
 ```
 
 実行計画を `workspace/orchestration/runs/$DATE/plan.md` に出力：
@@ -1081,7 +1081,7 @@ work item の PR（1-5）は、precheck・publish・merge にも同じ `--item` 
 根拠: docs/orchestrate/ci-merge.md#6-1-1-並走させる理由
 
 ```bash
-# 段の順: verify（3-3）→ review（5-2b）→ findings（5-3）→ precheck → PR → CI（残りのゲートと並走）→ merge
+# 段の順: review（5-2b）→ findings（5-3）→ verify（3-3）→ precheck → PR → CI（残りのゲートと並走）→ merge
 node scripts/orchestrate/precheck.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" \
   --issue "$issue" --worktree "$WT_DIR"            # 整理の Issue は --kind refactor、計測の Issue は --metrics を足す
 echo "exit=$?"   # 0 → PR を出す / 1 → runs/$DATE/precheck-<issue>[-<item>]-<sha>.log で落ちた段を読み、再指示 / 2 → 作業ツリーが汚れている / 3 → 保留（重い段のロックを取れなかった。時間を置いて同じ引数で再実行する。ワーカーへ再指示しない）

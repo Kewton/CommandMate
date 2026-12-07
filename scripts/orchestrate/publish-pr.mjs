@@ -6,8 +6,8 @@
  *   1. the tree is clean (exit 2) — what is pushed is the HEAD the records name;
  *   2. the run record has verify / review / findings for the work HEAD and a
  *      precheck for the HEAD that is pushed (pr-common.mjs REQUIRED_RECORDS,
- *      judged by run-log.mjs `unmetStage` like `status`; 6-1-1's order puts them
- *      all before the PR). A HEAD that merges develop or folds module-reference
+ *      judged by run-log.mjs `unmetStage` like `status`; run-log.mjs STAGES puts
+ *      them all before the PR). A HEAD that merges develop or folds module-reference
  *      on top of the work therefore needs its own precheck. No tracked file has
  *      a conflict marker, and the fragments are there (6-4);
  *   3. the module-reference fragment is copied into the run directory, because

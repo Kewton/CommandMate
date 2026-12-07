@@ -66,10 +66,13 @@ import { itemProblem, workItemName } from './execution-key.mjs';
 
 /**
  * In run order: the consistency review (5-2b) and the out-of-body findings
- * (5-3) come before the PR, the fast local check (precheck) right before it,
- * and the PR's CI runs alongside the remaining gates (6-1-1) before the merge.
+ * (5-3) come first, and the formal verification runs once after both are
+ * closed (S12 remedy 4, Issue #4643); then the fast local check (precheck)
+ * right before the PR, and the PR's CI runs alongside the remaining gates
+ * (6-1-1) before the merge. Only `status`'s `next` reads this order: the
+ * gates before a publish are the set pr-common.mjs REQUIRED_RECORDS.
  */
-export const STAGES = ['contract', 'send', 'verify', 'review', 'findings', 'precheck', 'pr', 'ci', 'merge'];
+export const STAGES = ['contract', 'send', 'review', 'findings', 'verify', 'precheck', 'pr', 'ci', 'merge'];
 /**
  * Stages that log what a tool did, not how far an Issue got (Issue #4277): merge-pr.mjs `--queue`'s
  * `queue`. They hold no HEAD and are read apart from STAGES (readRecords `logRecords`), so no progress
