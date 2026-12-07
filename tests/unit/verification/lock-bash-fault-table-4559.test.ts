@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { enumerate, ENUM_FILES } from './lock-bash-fault-enum-4559';
 import { BASH_SCENARIOS, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
@@ -24,12 +24,21 @@ import {
   notEntry,
   ratchet,
   rowKey,
+  rowsWithoutAnswerOrDisk,
+  rowVerdict,
   tableRows,
   unreachedAll,
   unresolved,
 } from './lock-bash-fault-table-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
+
+/** every row's verdict, written to dev-reports/ (when it exists) for the red list by cause (redirect 23 (5)) */
+const VERDICTS: Array<{ row: string; verdict: string[]; bash: unknown; checked: string[] }> = [];
+afterAll(() => {
+  const dir = path.join(REPO, 'dev-reports');
+  if (VERDICTS.length && fs.existsSync(dir)) fs.writeFileSync(path.join(dir, 'issue-4559-pr3b-verdicts-normal.json'), JSON.stringify(VERDICTS, null, 1));
+});
 
 const core = (): string => fs.readFileSync(`${REPO}/${ENUM_FILES.core}`, 'utf8');
 const OWNER_HEAD = 'lock_obs_owner() { # <point> <dir> [<file>]\n';
@@ -162,6 +171,11 @@ describe('#4559 the bash fault table: completeness (design §3)', () => {
     }
   });
 
+  it('redirect 23 (1): every row of the normal and the heavy table is judged on its answer and its disk (no path passes a row unchecked)', () => {
+    expect(rowsWithoutAnswerOrDisk(tableRows('ends'))).toEqual([]);
+    expect(rowsWithoutAnswerOrDisk(tableRows('all'))).toEqual([]);
+  });
+
   it('KNOWN_DIVERGENCE is empty (after PR-3a2 #4796): every row is compared with the JS as it is', () => {
     expect(KNOWN_DIVERGENCE).toEqual([]);
   });
@@ -174,6 +188,8 @@ describe('#4559 the bash fault table: the rows (k = 1 and the last k)', () => {
   });
   it.each(rows.map((r) => [rowKey(r), r] as const))('%s', (_key, r) => {
     const x = runRow(r);
-    expect(x.failures, JSON.stringify(x.bash)).toEqual([]);
+    const v = rowVerdict(r, x);
+    VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked });
+    expect(v, JSON.stringify(x.bash)).toEqual([]);
   });
 });

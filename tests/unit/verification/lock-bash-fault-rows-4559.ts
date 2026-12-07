@@ -156,6 +156,36 @@ function tmpLeft(pre: DiskState, now: DiskState): string[] {
     .sort();
 }
 
+// ------------------------------------------------------------------------------------------- the checks a row ran
+/**
+ * Redirect 23 (1): the judgement records which of the row's checks it evaluated — the answer, the disk, the naming. The
+ * table's rows require answer and disk (a row whose judgement ran neither is red with its name).
+ */
+export type Check = 'answer' | 'disk' | 'naming';
+let REC: Set<Check> | null = null;
+export const note = (c: Check): void => {
+  REC?.add(c);
+};
+const eqAnswer = (x: string, y: string): boolean => {
+  note('answer');
+  return x === y;
+};
+const eqDisk = (x: readonly string[], y: readonly string[]): boolean => {
+  note('disk');
+  return JSON.stringify(x) === JSON.stringify(y);
+};
+/** Runs `f` and returns what it returned and the checks it evaluated. */
+export function recording<T>(f: () => T): { value: T; checked: Check[] } {
+  const prev = REC;
+  REC = new Set();
+  try {
+    const value = f();
+    return { value, checked: [...REC].sort() };
+  } finally {
+    REC = prev;
+  }
+}
+
 /**
  * The unknown named by bash and by the JS are the same: one point, and one errno — or bash's EUNKNOWN for a name outside
  * its vocabulary (LOCK_ERRNOS, #4288's 14 names; redirect 20: a LOCK_ERRNOS name is compared strictly).
@@ -243,8 +273,12 @@ export function mappedJsDisk(entry: string | undefined, j: Answer): string[] {
   return j.disk.map((d) => (d.endsWith(` ${m.js}`) && / new -> caller /.test(d) ? `${d.slice(0, -m.js.length)}${m.bash}` : d));
 }
 
-export const sameAnswer = (b: Answer, j: Answer, entry?: string): boolean =>
-  b.result === j.result && sameUnknown(b.unknown, j.unknown) && JSON.stringify(b.disk) === JSON.stringify(mappedJsDisk(entry, j));
+export const sameAnswer = (b: Answer, j: Answer, entry?: string): boolean => {
+  const a = eqAnswer(b.result, j.result);
+  note('naming');
+  const u = sameUnknown(b.unknown, j.unknown);
+  return eqDisk(b.disk, mappedJsDisk(entry, j)) && a && u;
+};
 
 // ------------------------------------------------------------------------------------------- the scenes
 
@@ -1002,28 +1036,26 @@ export const jsSpan = (r: { entry: string; point: string }): number => {
 /** A row's verdict: the bash run against the JS's (null for a bash-only row or entry), through the row's rule. */
 export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | null): { ok: boolean; why: string } {
   const rule = ruleOf(r);
-  const same = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(mappedJsDisk(r.entry, y));
+  const same = (x: Answer, y: Answer): boolean => eqDisk(x.disk, mappedJsDisk(r.entry, y)) && eqAnswer(x.result, y.result);
   switch (rule?.kind) {
     case 'bash-only': {
       const want = rule.expect ?? { disk: HOLDING_KEPT };
       return {
         ok:
-          JSON.stringify(b.disk) === JSON.stringify(want.disk) &&
-          (want.result === undefined || b.result === want.result) &&
-          (want.text === undefined || want.text.test(b.err ?? '')),
+          eqDisk(b.disk, want.disk) && (want.result === undefined || eqAnswer(b.result, want.result)) && (want.text === undefined || (note('naming'), want.text.test(b.err ?? ''))),
         why: `${rule.kind}: ${b.result} disk ${JSON.stringify(b.disk)}`,
       };
     }
     case 'form-4288':
       if (!j) return { ok: false, why: 'form-4288 without the JS' };
       return {
-        ok: same(b, j) && b.result === 'not acquired' && b.unknown?.split(' ')[0] === r.point && /\bpid \d+ is not this process\b/.test(j.text ?? ''),
+        ok: same(b, j) && b.result === 'not acquired' && (note('naming'), b.unknown?.split(' ')[0] === r.point) && /\bpid \d+ is not this process\b/.test(j.text ?? ''),
         why: `form-4288: bash ${b.result}|${b.unknown} js ${j.result}|${j.text ?? ''}`,
       };
     case 'unnamed-4795':
       if (!j) return { ok: false, why: 'unnamed-4795 without the JS' };
       if (b.unknown === null) return { ok: sameAnswer(b, j, r.entry), why: 'unnamed-4795 (bash names nothing: compared as any row)' };
-      return { ok: same(b, j) && b.unknown.split(' ')[0] === r.point && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
+      return { ok: same(b, j) && (note('naming'), b.unknown.split(' ')[0] === r.point) && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
     default:
       if (!j) return { ok: false, why: 'no JS to compare with' };
       return { ok: sameAnswer(b, j, r.entry), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
@@ -1238,7 +1270,7 @@ export function resolvedRun(entry: string): Run {
   if (!x) resolvedRuns.set(entry, (x = runBashScene(BASH_SCENARIOS[entry], discoverySpec())));
   return x;
 }
-const sameRun = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(y.disk);
+const sameRun = (x: Answer, y: Answer): boolean => eqDisk(x.disk, y.disk) && eqAnswer(x.result, y.result);
 
 /**
  * A row of an entry without a JS pair, read by its bash rule: null when it holds, else what failed. `res` is the run the
@@ -1259,12 +1291,14 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       return sameRun(b, res) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
     }
     case 'as-core':
-      return sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) && b.unknown === res.unknown
+      return sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) && (note('naming'), b.unknown === res.unknown)
         ? null
         : `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}`;
     case 'form':
       // the naming check's scope (EIO, a value every point reads as unknown): the form takes its place
-      return r.code !== 'EIO' || brule.form?.(b, r) ? null : `form: ${got}`;
+      if (r.code !== 'EIO') return null;
+      note('naming');
+      return brule.form?.(b, r) ? null : `form: ${got}`;
   }
 }
 
@@ -1272,6 +1306,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
 
 /** bash named <point> and <code> somewhere it answers: R, LOCK_UNKNOWN or a line of stderr (the forms differ by function). */
 export function bashNamed(b: Run, point: string, code: string): boolean {
+  note('naming');
   const p = point.replace(/[-]/g, '\\-');
   const c = LOCK_ERRNOS.has(code) ? code : `(?:${code}|EUNKNOWN)`;
   const re = new RegExp(`(^|[^a-z-])${p}([^a-z-][^\\n]*)?\\b${c}\\b`, 'm');
@@ -1288,6 +1323,10 @@ export interface RowResult {
   bash: { result: string; unknown: string | null; disk: string[]; tmpLeft: string[]; reach: number };
   js: { result: string; unknown: string | null; disk: string[]; reach: number } | null;
   failures: RowFailure[];
+  /** the bash run itself, what it was judged against, and the checks the judgement evaluated (redirect 23) */
+  run: Run;
+  ctx: RowCtx;
+  checked: Check[];
 }
 
 /** Runs one row (bash, and the JS where the entry has a pair and the row's rule compares with it) and checks it. */
@@ -1309,30 +1348,146 @@ export function runRow(r: FaultRow): RowResult {
   }
   const rule = ruleOf(r);
   const brule = sc.js ? undefined : bashRuleOf(r);
-  let j: (Answer & { reach: Map<string, number> }) | null = null;
-  if (sc.js && rule?.kind !== 'bash-only') j = runJsScene(sc, { ...r, span: jsSpan(r) });
-  if (rule) {
-    const v = judgeRow(r, b, j);
-    if (!v.ok) f.push({ kind: 'rule', detail: `${rule.kind}: ${v.why}` });
-  } else if (j) {
-    if (!sameAnswer(b, j, r.entry)) {
-      const kd = KNOWN_DIVERGENCE.find((x) => (x.entry === '*' || x.entry === r.entry) && x.when(r));
-      f.push({
-        kind: kd ? 'known' : 'diff',
-        detail: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}${(j.reach.get(r.point) ?? 0) >= r.k ? '' : ' (js not reached)'}`,
-      });
-    }
-  } else if (brule) {
-    const res = brule.kind === 'as-core' ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${r.k}=${r.code}`) : resolvedRun(r.entry);
-    const why = judgeBashRow(brule, r, b, res);
-    if (why) f.push({ kind: 'rule', detail: why });
-  } else if (r.code === 'EIO' && !bashNamed(b, r.point, r.code)) {
-    f.push({ kind: 'unnamed', detail: `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}` });
-  }
+  const js = sc.js && rule?.kind !== 'bash-only' ? runJsScene(sc, { ...r, span: jsSpan(r) }) : null;
+  const res = sc.js ? null : brule?.kind === 'as-core' ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${r.k}=${r.code}`) : resolvedRun(r.entry);
+  const ctx: RowCtx = { js, res };
+  const v = judge(r, b, ctx);
   return {
     row: r,
     bash: { result: b.result, unknown: b.unknown, disk: b.disk, tmpLeft: b.tmpLeft, reach: b.reach.get(r.point) ?? 0 },
-    js: j ? { result: j.result, unknown: j.unknown, disk: j.disk, reach: j.reach.get(r.point) ?? 0 } : null,
-    failures: f,
+    js: js ? { result: js.result, unknown: js.unknown, disk: js.disk, reach: js.reach.get(r.point) ?? 0 } : null,
+    failures: [...f, ...v.failures],
+    run: b,
+    ctx,
+    checked: v.checked,
   };
+}
+
+/** What a row is judged against: the JS's answer (a pair), or the run it compares with (the core's for as-core, else the resolved run). */
+export interface RowCtx {
+  js: (Answer & { reach?: Map<string, number> }) | null;
+  res: Run | null;
+}
+/** The row's judgement, pure (no bash, no JS run): the failures of the comparison and the checks it evaluated. */
+export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[]; checked: Check[] } {
+  const { value, checked } = recording((): RowFailure[] => {
+    const rule = ruleOf(r);
+    const j = ctx.js;
+    if (rule) {
+      const v = judgeRow(r, b, j);
+      return v.ok ? [] : [{ kind: 'rule', detail: `${rule.kind}: ${v.why}` }];
+    }
+    if (BASH_SCENARIOS[r.entry]?.js) {
+      if (!j) return [{ kind: 'diff', detail: 'no JS answer' }];
+      if (sameAnswer(b, j, r.entry)) return [];
+      const kd = KNOWN_DIVERGENCE.find((x) => (x.entry === '*' || x.entry === r.entry) && x.when(r));
+      return [
+        {
+          kind: kd ? 'known' : 'diff',
+          detail: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}${(j.reach?.get(r.point) ?? r.k) >= r.k ? '' : ' (js not reached)'}`,
+        },
+      ];
+    }
+    const brule = bashRuleOf(r);
+    if (!ctx.res) return [{ kind: 'rule', detail: 'no run to compare with' }];
+    if (brule) {
+      const why = judgeBashRow(brule, r, b, ctx.res);
+      return why ? [{ kind: 'rule', detail: why }] : [];
+    }
+    return judgeDefault(r, b, ctx.res);
+  });
+  return { failures: value, checked };
+}
+/** A row of an entry without a JS pair and without a rule of its own. */
+export function judgeDefault(r: FaultRow, b: Run, _res: Run): RowFailure[] {
+  return r.code === 'EIO' && !bashNamed(b, r.point, r.code) ? [{ kind: 'unnamed', detail: `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}` }] : [];
+}
+
+/**
+ * The checks a row's path evaluates, read from the rules alone (no run): the heavy table's rows are counted by it. A
+ * row that runs records its own (`judge`), which must include these.
+ */
+export function planOf(r: FaultRow): Check[] {
+  const rule = ruleOf(r);
+  const out = new Set<Check>();
+  if (rule?.kind === 'bash-only') {
+    out.add('disk');
+    if (rule.expect?.result !== undefined) out.add('answer');
+    if (rule.expect?.text !== undefined) out.add('naming');
+  } else if (rule || BASH_SCENARIOS[r.entry]?.js) {
+    for (const c of ['answer', 'disk', 'naming'] as const) out.add(c);
+  } else {
+    const brule = bashRuleOf(r);
+    switch (brule?.kind) {
+      case 'non-blocking':
+      case 'read-again':
+        out.add('answer').add('disk');
+        if (brule.orNamed) out.add('naming');
+        break;
+      case 'as-core':
+        out.add('answer').add('disk').add('naming');
+        break;
+      case 'form':
+        if (r.code === 'EIO') out.add('naming');
+        break;
+      default:
+        if (r.code === 'EIO') out.add('naming');
+    }
+  }
+  return [...out].sort();
+}
+
+// ------------------------------------------------------------------------------------------- the judgement's negative controls
+/**
+ * Redirect 23b (design v4.2 §3 (l)): the wrong answers made from a row's answer — each must be red. The answer is the
+ * row's bash run (it passed); the reference (the JS, the core, the resolved run) is kept as it is.
+ */
+export type MutantKind = 'result' | 'disk+' | 'disk-' | 'unnamed' | 'named-result' | 'errno' | 'end-word';
+export function mutants(r: FaultRow, b: Run, ctx: RowCtx): Array<{ kind: MutantKind; run: Run }> {
+  const ref =
+    ctx.js?.result ??
+    (() => {
+      const br = bashRuleOf(r);
+      return ctx.res ? (br?.words?.[ctx.res.result] ?? ctx.res.result) : '';
+    })();
+  const flip = (x: string): string => (x === ref ? `not ${ref}` : ref);
+  const out: Array<{ kind: MutantKind; run: Run }> = [];
+  out.push({ kind: 'result', run: { ...b, result: flip(b.result) } });
+  const plus = b.disk.includes('lock none -> caller') ? 'g999999999999 new -> caller open' : 'lock none -> caller';
+  out.push({ kind: 'disk+', run: { ...b, disk: [...b.disk, plus].sort() } });
+  if (b.disk.length) out.push({ kind: 'disk-', run: { ...b, disk: b.disk.slice(1) } });
+  const named = b.unknown !== null || bashNamed(b, r.point, r.code);
+  if (named) {
+    const p = r.point;
+    const drop = (t: string): string =>
+      t
+        .split('\n')
+        .filter((l) => !l.includes(p))
+        .join('\n');
+    out.push({ kind: 'unnamed', run: { ...b, unknown: null, err: drop(b.err), result: b.result.includes(p) ? b.result.split(p).join('') : b.result } });
+    if (b.result !== ref) out.push({ kind: 'named-result', run: { ...b, result: ref } });
+    const m =
+      /^(\S+) (E[A-Z]+)$/.exec(b.unknown ?? '') ??
+      (() => {
+        const e = new RegExp(`${p}[^\\n]*?\\b(E[A-Z]+)\\b`).exec(`${b.result}\n${b.err}`);
+        return e ? [e[0], p, e[1]] : null;
+      })();
+    if (m) {
+      const other = m[2] === 'EACCES' ? 'EPERM' : 'EACCES';
+      const sw = (t: string): string => t.split(m[2]).join(other);
+      out.push({ kind: 'errno', run: { ...b, unknown: b.unknown === null ? null : sw(b.unknown), err: sw(b.err), result: sw(b.result) } });
+    }
+  }
+  const ends = b.disk.filter((d) => /^g\d+ .* (\w+)$/.test(d) && !/ open$/.test(d));
+  if (ends.length) {
+    const sw = (d: string): string => d.replace(/(\w+)$/, (w) => (w === 'dead' ? 'released' : 'dead'));
+    out.push({ kind: 'end-word', run: { ...b, disk: b.disk.map((d) => (ends.includes(d) ? sw(d) : d)).sort() } });
+  }
+  return out;
+}
+/** The (row, kind) pairs whose wrong answer the judgement passes — each a hole, unless pinned with its reason. */
+export function mutantsGreen(r: FaultRow, b: Run, ctx: RowCtx): MutantKind[] {
+  return mutants(r, b, ctx)
+    .filter((m) => judge(r, m.run, ctx).failures.length === 0)
+    .map((m) => m.kind);
 }

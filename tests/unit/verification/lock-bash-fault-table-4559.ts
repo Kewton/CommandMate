@@ -9,7 +9,20 @@ import path from 'node:path';
 import { ENUM_FILES, type Enumeration } from './lock-bash-fault-enum-4559';
 import { independentValues } from './lock-bash-fault-values-4559';
 import { scanObservationPoints } from './lock-observation-scan-4288';
-import { BASH_SCENARIOS, ENUM, REPO, resolvedRun, rowsOf, valuesOf, type FaultRow, type Scene } from './lock-bash-fault-rows-4559';
+import {
+  BASH_SCENARIOS,
+  ENUM,
+  REPO,
+  mutantsGreen,
+  planOf,
+  resolvedRun,
+  rowsOf,
+  valuesOf,
+  type Check,
+  type FaultRow,
+  type RowResult,
+  type Scene,
+} from './lock-bash-fault-rows-4559';
 
 /**
  * The entries the JS has no pair for (design v4 §2.4.5, R1; §3 (j)), each with why. Their rows are read by the bash
@@ -152,4 +165,25 @@ export function ratchet(now: Readonly<Record<string, readonly string[]>>, fixed:
   }
   for (const entry of Object.keys(fixed)) if (!(entry in now)) out.push(`a fixed count of no scene: ${entry}`);
   return out.sort();
+}
+
+/**
+ * Redirect 23b: the (row, kind) pairs whose wrong answer is pinned as passing, each with why (a set, never a count).
+ * Empty: every wrong answer of every row is red.
+ */
+export const MUTANT_EXCEPTIONS: Readonly<Record<string, string>> = {};
+/** Redirect 23 (1): the rows whose path does not evaluate the answer and the disk (from the rules alone) */
+export const rowsWithoutAnswerOrDisk = (rows: readonly FaultRow[]): string[] =>
+  rows
+    .filter((r) => {
+      const p = planOf(r);
+      return !p.includes('answer') || !p.includes('disk');
+    })
+    .map((r) => `${rowKey(r)} [${planOf(r).join(',')}]`);
+/** One row's verdict as the tables check it: the failures, the checks run (answer, disk and the plan's), the wrong answers passed. */
+export function rowVerdict(r: FaultRow, x: RowResult): string[] {
+  const out = x.failures.map((f) => `${f.kind}: ${f.detail}`);
+  for (const c of new Set<Check>(['answer', 'disk', ...planOf(r)])) if (!x.checked.includes(c)) out.push(`check not run: ${c}`);
+  for (const k of mutantsGreen(r, x.run, x.ctx)) if (MUTANT_EXCEPTIONS[`${rowKey(r)} ${k}`] === undefined) out.push(`wrong answer passed: ${k}`);
+  return out;
 }

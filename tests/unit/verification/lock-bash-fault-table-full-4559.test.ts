@@ -4,12 +4,21 @@
  * verify.yaml, package.json and CI are not changed). The rows are the normal table's generator at every k (the normal
  * table checks that its rows are a part of these).
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
-import { BASH_SCENARIOS, runRow } from './lock-bash-fault-rows-4559';
-import { rowKey, tableRows } from './lock-bash-fault-table-4559';
+import { BASH_SCENARIOS, REPO, runRow } from './lock-bash-fault-rows-4559';
+import { rowKey, rowVerdict, tableRows } from './lock-bash-fault-table-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
+
+/** every row's verdict, written to dev-reports/ (when it exists) for the red list by cause (redirect 23 (5)) */
+const VERDICTS: Array<{ row: string; verdict: string[]; bash: unknown; checked: string[] }> = [];
+afterAll(() => {
+  const dir = path.join(REPO, 'dev-reports');
+  if (VERDICTS.length && fs.existsSync(dir)) fs.writeFileSync(path.join(dir, 'issue-4559-pr3b-verdicts-heavy.json'), JSON.stringify(VERDICTS, null, 1));
+});
 
 const FULL = process.env.CM_LOCK_FAULT_TABLE_FULL === '1';
 
@@ -22,6 +31,8 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
   if (rows.length)
     it.each(rows.map((r) => [rowKey(r), r] as const))('%s', (_key, r) => {
       const x = runRow(r);
-      expect(x.failures, JSON.stringify(x.bash)).toEqual([]);
+      const v = rowVerdict(r, x);
+      VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked });
+      expect(v, JSON.stringify(x.bash)).toEqual([]);
     });
 });
