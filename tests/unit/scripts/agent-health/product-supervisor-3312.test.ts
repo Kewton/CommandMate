@@ -642,7 +642,12 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
     );
     const res = lib('product_lock_acquire test && echo HELD');
     expect(res.stdout).not.toContain('HELD');
-    expect(res.stderr).toBe('');
+    // #4559 PR-3b: only the named lines — the previous step's dead holder's generation ended by the recovery
+    // (machine-lock-gen-recovered) and this live <lock> without `g` named as an older writer and waited for
+    // (machine-lock-legacy-writer, §6.1 (c) M1). The live lock's own line names it, by its path and pid.
+    const lines = res.stderr.split('\n').filter((l) => l !== '');
+    expect(lines).toContain(`verify-run: machine-lock-legacy-writer ${lockDir()} pid=${process.pid}`);
+    expect(lines.filter((l) => !/^verify-run: machine-lock-gen-recovered \S+\/g\d{12} pid=\d+$/.test(l) && !/^verify-run: machine-lock-legacy-writer /.test(l))).toEqual([]);
     expect(fs.readFileSync(path.join(lockDir(), 'owner'), 'utf8')).toContain('label=alive');
   });
 

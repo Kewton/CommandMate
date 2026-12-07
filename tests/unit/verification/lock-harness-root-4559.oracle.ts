@@ -123,11 +123,12 @@ const defaultRows = (impl: 'ts' | 'sync', before: Before): Row[] => {
   ];
 };
 
-/** bash: the env is the child's (verify-run.sh's section); the parent's process.env is not touched, no chain yet. */
+/** bash: the env is the child's (verify-run.sh's section); the parent's process.env is not touched. Since #4559 PR-3b bash
+ * takes its generation in the env's root: <root>/<name>.gen after a take that acquired (released or kept). */
 const bashRows = (before: Before): Row[] => {
   const base = { inFault: 'n/a', inBetween: 'n/a', after: '<before>', wholeEnvSame: true, outerByPath: 'none' } as const;
   const row = (exit: Exit, expect: Expected): Row => ({ id: `rootEnv/bash/${before}/${exit}`, rootEnv: true, impl: 'bash', before, exit, expect });
-  return [row('released', { ...base, result: released, gen: 'none' }), row('refused', { ...base, result: refused, gen: null }), row('keep', { ...base, result: kept, gen: 'none' })];
+  return [row('released', { ...base, result: released, gen: '<root>/<name>.gen' }), row('refused', { ...base, result: refused, gen: null }), row('keep', { ...base, result: kept, gen: '<root>/<name>.gen' })];
 };
 
 const DEFAULT_BEFORES: Before[] = ['setup', 'other'];
