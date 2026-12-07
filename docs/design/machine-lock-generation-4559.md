@@ -408,7 +408,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `acquireMachineLockSync` | dead-group-holder | `holder-read` | 1 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `acquireMachineLockSync` | dead-group-holder | `holder-read` | 2 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `acquireMachineLockSync` | dead-group-holder | `holder-relist` | 1 | 1 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
-| `acquireMachineLockSync` | dead-group-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired |
+| `acquireMachineLockSync` | dead-group-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | dead-group-holder | `list-queue` | 2 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open |
 | `acquireMachineLockSync` | dead-group-holder | `list-queue` | 3 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | dead-group-holder | `list-queue` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO); g1 end dead, lock D gone, new gen |
@@ -456,7 +456,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `acquireMachineLockSync` | dead-holder | `holder-read` | 1 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `acquireMachineLockSync` | dead-holder | `holder-read` | 2 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `acquireMachineLockSync` | dead-holder | `holder-relist` | 1 | 1 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
-| `acquireMachineLockSync` | dead-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired |
+| `acquireMachineLockSync` | dead-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | dead-holder | `list-queue` | 2 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open |
 | `acquireMachineLockSync` | dead-holder | `list-queue` | 3 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | dead-holder | `list-queue` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO); g1 end dead, lock D gone, new gen |
@@ -516,7 +516,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `acquireMachineLockSync` | dead-holder end-cleaned | `holder-read` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `acquireMachineLockSync` | dead-holder end-cleaned | `holder-relist` | 1 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
 | `acquireMachineLockSync` | dead-holder end-cleaned | `holder-relist` | 2 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
-| `acquireMachineLockSync` | dead-holder end-cleaned | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired |
+| `acquireMachineLockSync` | dead-holder end-cleaned | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | dead-holder end-cleaned | `list-queue` | 2 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open |
 | `acquireMachineLockSync` | dead-holder end-cleaned | `list-queue` | 3 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | dead-holder end-cleaned | `list-queue` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO); g1 end dead, lock D gone, new gen |
@@ -554,7 +554,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `acquireMachineLockSync` | ended-old-tmp | `gen-tmp-write` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (gen-tmp-write ENOENT); g1 gone, new gen | not acquired (gen-tmp-write EIO); g1 gone, new gen |
 | `acquireMachineLockSync` | ended-old-tmp | `gen-verify-end` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (gen-verify-end EIO); g1 gone, new gen |
 | `acquireMachineLockSync` | ended-old-tmp | `gen-verify-owner` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (gen-verify-owner ESTALE); g1 gone, new gen | not acquired (gen-verify-owner EIO); g1 gone, new gen |
-| `acquireMachineLockSync` | ended-old-tmp | `list-queue` | 1 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired |
+| `acquireMachineLockSync` | ended-old-tmp | `list-queue` | 1 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | ended-old-tmp | `list-queue` | 2 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open |
 | `acquireMachineLockSync` | ended-old-tmp | `list-queue` | 3 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | ended-old-tmp | `list-root` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (list-root EIO); g1 gone, new gen |
@@ -585,7 +585,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `acquireMachineLockSync` | fresh | `gen-tmp-write` | 1 | 1 | acquired; lock new put, new gen, new gen open | not acquired (gen-tmp-write ENOENT); new gen | not acquired (gen-tmp-write EIO); new gen |
 | `acquireMachineLockSync` | fresh | `gen-verify-end` | 1 | 1 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (gen-verify-end EIO); new gen |
 | `acquireMachineLockSync` | fresh | `gen-verify-owner` | 1 | 1 | acquired; lock new put, new gen, new gen open | not acquired (gen-verify-owner ESTALE); new gen | not acquired (gen-verify-owner EIO); new gen |
-| `acquireMachineLockSync` | fresh | `list-queue` | 1 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired |
+| `acquireMachineLockSync` | fresh | `list-queue` | 1 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | fresh | `list-queue` | 2 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open |
 | `acquireMachineLockSync` | fresh | `list-queue` | 3 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | fresh | `list-root` | 1 | 1 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (list-root EIO); new gen |
@@ -623,7 +623,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `acquireMachineLockSync` | ownerless-old | `gen-verify-end` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (gen-verify-end EIO); g1 end dead, g1 records +1, new gen |
 | `acquireMachineLockSync` | ownerless-old | `gen-verify-owner` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (gen-verify-owner ESTALE); g1 end dead, g1 records +1, new gen | not acquired (gen-verify-owner EIO); g1 end dead, g1 records +1, new gen |
 | `acquireMachineLockSync` | ownerless-old | `holder-read` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
-| `acquireMachineLockSync` | ownerless-old | `list-queue` | 1 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired |
+| `acquireMachineLockSync` | ownerless-old | `list-queue` | 1 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | ownerless-old | `list-queue` | 2 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open |
 | `acquireMachineLockSync` | ownerless-old | `list-queue` | 3 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `acquireMachineLockSync` | ownerless-old | `list-root` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (list-root EIO); g1 end dead, g1 records +1, new gen |
@@ -718,7 +718,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `machineLockAcquisition` | dead-group-holder | `holder-read` | 1 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `machineLockAcquisition` | dead-group-holder | `holder-read` | 2 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `machineLockAcquisition` | dead-group-holder | `holder-relist` | 1 | 1 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
-| `machineLockAcquisition` | dead-group-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired |
+| `machineLockAcquisition` | dead-group-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | dead-group-holder | `list-queue` | 2 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open |
 | `machineLockAcquisition` | dead-group-holder | `list-queue` | 3 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | dead-group-holder | `list-queue` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO); g1 end dead, lock D gone, new gen |
@@ -766,7 +766,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `machineLockAcquisition` | dead-holder | `holder-read` | 1 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `machineLockAcquisition` | dead-holder | `holder-read` | 2 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `machineLockAcquisition` | dead-holder | `holder-relist` | 1 | 1 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
-| `machineLockAcquisition` | dead-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired |
+| `machineLockAcquisition` | dead-holder | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | dead-holder | `list-queue` | 2 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open |
 | `machineLockAcquisition` | dead-holder | `list-queue` | 3 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | dead-holder | `list-queue` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO); g1 end dead, lock D gone, new gen |
@@ -826,7 +826,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `machineLockAcquisition` | dead-holder end-cleaned | `holder-read` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
 | `machineLockAcquisition` | dead-holder end-cleaned | `holder-relist` | 1 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
 | `machineLockAcquisition` | dead-holder end-cleaned | `holder-relist` | 2 | 2 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (holder-relist EIO) |
-| `machineLockAcquisition` | dead-holder end-cleaned | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired |
+| `machineLockAcquisition` | dead-holder end-cleaned | `list-queue` | 1 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | dead-holder end-cleaned | `list-queue` | 2 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open |
 | `machineLockAcquisition` | dead-holder end-cleaned | `list-queue` | 3 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | dead-holder end-cleaned | `list-queue` | 4 | 4 | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | acquired; g1 end dead, lock D gone, lock new put, new gen, new gen open | not acquired (list-queue EIO); g1 end dead, lock D gone, new gen |
@@ -864,7 +864,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `machineLockAcquisition` | ended-old-tmp | `gen-tmp-write` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (gen-tmp-write ENOENT); g1 gone, new gen | not acquired (gen-tmp-write EIO); g1 gone, new gen |
 | `machineLockAcquisition` | ended-old-tmp | `gen-verify-end` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (gen-verify-end EIO); g1 gone, new gen |
 | `machineLockAcquisition` | ended-old-tmp | `gen-verify-owner` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (gen-verify-owner ESTALE); g1 gone, new gen | not acquired (gen-verify-owner EIO); g1 gone, new gen |
-| `machineLockAcquisition` | ended-old-tmp | `list-queue` | 1 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired |
+| `machineLockAcquisition` | ended-old-tmp | `list-queue` | 1 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | ended-old-tmp | `list-queue` | 2 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open |
 | `machineLockAcquisition` | ended-old-tmp | `list-queue` | 3 | 3 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | ended-old-tmp | `list-root` | 1 | 1 | acquired; g1 gone, lock new put, new gen, new gen open | acquired; g1 gone, lock new put, new gen, new gen open | not acquired (list-root EIO); g1 gone, new gen |
@@ -895,7 +895,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `machineLockAcquisition` | fresh | `gen-tmp-write` | 1 | 1 | acquired; lock new put, new gen, new gen open | not acquired (gen-tmp-write ENOENT); new gen | not acquired (gen-tmp-write EIO); new gen |
 | `machineLockAcquisition` | fresh | `gen-verify-end` | 1 | 1 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (gen-verify-end EIO); new gen |
 | `machineLockAcquisition` | fresh | `gen-verify-owner` | 1 | 1 | acquired; lock new put, new gen, new gen open | not acquired (gen-verify-owner ESTALE); new gen | not acquired (gen-verify-owner EIO); new gen |
-| `machineLockAcquisition` | fresh | `list-queue` | 1 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired |
+| `machineLockAcquisition` | fresh | `list-queue` | 1 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | fresh | `list-queue` | 2 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open |
 | `machineLockAcquisition` | fresh | `list-queue` | 3 | 3 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | fresh | `list-root` | 1 | 1 | acquired; lock new put, new gen, new gen open | acquired; lock new put, new gen, new gen open | not acquired (list-root EIO); new gen |
@@ -933,7 +933,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `machineLockAcquisition` | ownerless-old | `gen-verify-end` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (gen-verify-end EIO); g1 end dead, g1 records +1, new gen |
 | `machineLockAcquisition` | ownerless-old | `gen-verify-owner` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (gen-verify-owner ESTALE); g1 end dead, g1 records +1, new gen | not acquired (gen-verify-owner EIO); g1 end dead, g1 records +1, new gen |
 | `machineLockAcquisition` | ownerless-old | `holder-read` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (holder-read EIO) |
-| `machineLockAcquisition` | ownerless-old | `list-queue` | 1 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired |
+| `machineLockAcquisition` | ownerless-old | `list-queue` | 1 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | ownerless-old | `list-queue` | 2 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open |
 | `machineLockAcquisition` | ownerless-old | `list-queue` | 3 | 3 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (list-queue EIO) |
 | `machineLockAcquisition` | ownerless-old | `list-root` | 1 | 1 | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | acquired; g1 end dead, g1 records +1, lock new put, new gen, new gen open | not acquired (list-root EIO); g1 end dead, g1 records +1, new gen |
@@ -982,7 +982,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `recoverIfDead` | dead-group-holding | `holder-read` | 1 | 2 | removed; g1 end dead, lock T gone | kept | kept (holder-read EIO) |
 | `recoverIfDead` | dead-group-holding | `holder-read` | 2 | 2 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | kept (holder-read EIO) |
 | `recoverIfDead` | dead-group-holding | `holder-relist` | 1 | 1 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | kept (holder-relist EIO) |
-| `recoverIfDead` | dead-group-holding | `list-queue` | 1 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | not-head |
+| `recoverIfDead` | dead-group-holding | `list-queue` | 1 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `recoverIfDead` | dead-group-holding | `list-queue` | 2 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone |
 | `recoverIfDead` | dead-group-holding | `list-queue` | 3 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `recoverIfDead` | dead-group-holding | `list-root` | 1 | 1 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | removed (list-root EIO); g1 end dead, lock T gone |
@@ -1007,7 +1007,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `recoverIfDead` | dead-holding | `holder-read` | 1 | 2 | removed; g1 end dead, lock T gone | kept | kept (holder-read EIO) |
 | `recoverIfDead` | dead-holding | `holder-read` | 2 | 2 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | kept (holder-read EIO) |
 | `recoverIfDead` | dead-holding | `holder-relist` | 1 | 1 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | kept (holder-relist EIO) |
-| `recoverIfDead` | dead-holding | `list-queue` | 1 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | not-head |
+| `recoverIfDead` | dead-holding | `list-queue` | 1 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `recoverIfDead` | dead-holding | `list-queue` | 2 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone |
 | `recoverIfDead` | dead-holding | `list-queue` | 3 | 3 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `recoverIfDead` | dead-holding | `list-root` | 1 | 1 | removed; g1 end dead, lock T gone | removed; g1 end dead, lock T gone | removed (list-root EIO); g1 end dead, lock T gone |
@@ -1030,7 +1030,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `recoverIfDead` | live-handoff | `holder-read` | 2 | 4 | kept | kept | kept (holder-read EIO) |
 | `recoverIfDead` | live-handoff | `holder-read` | 3 | 4 | kept | kept | kept (holder-read EIO) |
 | `recoverIfDead` | live-handoff | `holder-read` | 4 | 4 | kept | kept | kept (holder-read EIO) |
-| `recoverIfDead` | live-handoff | `list-queue` | 1 | 3 | kept | kept | not-head |
+| `recoverIfDead` | live-handoff | `list-queue` | 1 | 3 | kept | kept | not-head (list-queue EIO) |
 | `recoverIfDead` | live-handoff | `list-queue` | 2 | 3 | kept | kept | kept |
 | `recoverIfDead` | live-handoff | `list-queue` | 3 | 3 | kept | kept | not-head (list-queue EIO) |
 | `recoverIfDead` | live-handoff | `list-root` | 1 | 1 | kept | kept | kept (list-root EIO) |
@@ -1050,7 +1050,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `recoverIfDead` | ownerless-old | `gen-tmp-write` | 1 | 2 | absent; g1 end dead, g1 records +1 | absent (gen-tmp-write ENOENT) | absent (gen-tmp-write EIO) |
 | `recoverIfDead` | ownerless-old | `gen-tmp-write` | 2 | 2 | absent; g1 end dead, g1 records +1 | absent (gen-tmp-write ENOENT); g1 records +1 | absent (gen-tmp-write EIO); g1 records +1 |
 | `recoverIfDead` | ownerless-old | `holder-read` | 1 | 1 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 | absent (holder-read EIO) |
-| `recoverIfDead` | ownerless-old | `list-queue` | 1 | 3 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 | not-head |
+| `recoverIfDead` | ownerless-old | `list-queue` | 1 | 3 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 | not-head (list-queue EIO) |
 | `recoverIfDead` | ownerless-old | `list-queue` | 2 | 3 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 |
 | `recoverIfDead` | ownerless-old | `list-queue` | 3 | 3 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 | not-head (list-queue EIO) |
 | `recoverIfDead` | ownerless-old | `list-root` | 1 | 1 | absent; g1 end dead, g1 records +1 | absent; g1 end dead, g1 records +1 | absent (list-root EIO); g1 end dead, g1 records +1 |
@@ -1086,7 +1086,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `releaseAsHead` | dead-group-holding | `holder-read` | 5 | 6 | released; g1 end dead, lock T gone | deferred (beacon-gen-end EAGAIN); lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-group-holding | `holder-read` | 6 | 6 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-group-holding | `holder-relist` | 1 | 1 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-relist EIO); lock T gone |
-| `releaseAsHead` | dead-group-holding | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head |
+| `releaseAsHead` | dead-group-holding | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-group-holding | `list-queue` | 2 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone |
 | `releaseAsHead` | dead-group-holding | `list-queue` | 3 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-group-holding | `lock-owner` | 1 | 1 | released; g1 end dead, lock T gone | kept | kept |
@@ -1118,7 +1118,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `releaseAsHead` | dead-holding | `holder-read` | 5 | 6 | released; g1 end dead, lock T gone | deferred (beacon-gen-end EAGAIN); lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-holding | `holder-read` | 6 | 6 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-holding | `holder-relist` | 1 | 1 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-relist EIO); lock T gone |
-| `releaseAsHead` | dead-holding | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head |
+| `releaseAsHead` | dead-holding | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-holding | `list-queue` | 2 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone |
 | `releaseAsHead` | dead-holding | `list-queue` | 3 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-holding | `lock-owner` | 1 | 1 | released; g1 end dead, lock T gone | kept | kept |
@@ -1162,7 +1162,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `releaseAsHead` | dead-holding end-cleaned | `holder-read` | 8 | 8 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-holding end-cleaned | `holder-relist` | 1 | 2 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-relist EIO); lock T gone |
 | `releaseAsHead` | dead-holding end-cleaned | `holder-relist` | 2 | 2 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-relist EIO); lock T gone |
-| `releaseAsHead` | dead-holding end-cleaned | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head |
+| `releaseAsHead` | dead-holding end-cleaned | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-holding end-cleaned | `list-queue` | 2 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone |
 | `releaseAsHead` | dead-holding end-cleaned | `list-queue` | 3 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-holding end-cleaned | `lock-owner` | 1 | 1 | released; g1 end dead, lock T gone | kept | kept |
@@ -1198,7 +1198,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `releaseAsHead` | dead-holding owner-vanished | `holder-read` | 6 | 7 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-holding owner-vanished | `holder-read` | 7 | 7 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-read EIO); lock T gone |
 | `releaseAsHead` | dead-holding owner-vanished | `holder-relist` | 1 | 1 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | deferred (holder-relist EIO); lock T gone |
-| `releaseAsHead` | dead-holding owner-vanished | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head |
+| `releaseAsHead` | dead-holding owner-vanished | `list-queue` | 1 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-holding owner-vanished | `list-queue` | 2 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone |
 | `releaseAsHead` | dead-holding owner-vanished | `list-queue` | 3 | 3 | released; g1 end dead, lock T gone | released; g1 end dead, lock T gone | not-head (list-queue EIO) |
 | `releaseAsHead` | dead-holding owner-vanished | `lock-owner` | 1 | 1 | released; g1 end dead, lock T gone | kept | kept |
@@ -1219,7 +1219,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `releaseAsHead` | first-alive | `holder-read` | 1 | 3 | deferred | deferred (beacon-gen-end EAGAIN); lock HB gone | deferred (holder-read EIO) |
 | `releaseAsHead` | first-alive | `holder-read` | 2 | 3 | deferred | deferred | deferred (holder-read EIO) |
 | `releaseAsHead` | first-alive | `holder-read` | 3 | 3 | deferred | deferred | deferred (holder-read EIO) |
-| `releaseAsHead` | first-alive | `list-queue` | 1 | 3 | deferred | deferred | not-head |
+| `releaseAsHead` | first-alive | `list-queue` | 1 | 3 | deferred | deferred | not-head (list-queue EIO) |
 | `releaseAsHead` | first-alive | `list-queue` | 2 | 3 | deferred | deferred | deferred |
 | `releaseAsHead` | first-alive | `list-queue` | 3 | 3 | deferred | deferred | not-head (list-queue EIO) |
 | `releaseAsHead` | first-alive | `pid` | 1 | 1 | deferred | deferred (pid ENOENT) | deferred (pid EIO) |
@@ -1235,7 +1235,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 | `releaseAsHead` | live-handoff | `holder-read` | 2 | 4 | deferred | deferred (beacon-gen-end EAGAIN); lock HC gone | deferred (holder-read EIO) |
 | `releaseAsHead` | live-handoff | `holder-read` | 3 | 4 | deferred | deferred | deferred (holder-read EIO) |
 | `releaseAsHead` | live-handoff | `holder-read` | 4 | 4 | deferred | deferred | deferred (holder-read EIO) |
-| `releaseAsHead` | live-handoff | `list-queue` | 1 | 3 | deferred | deferred | not-head |
+| `releaseAsHead` | live-handoff | `list-queue` | 1 | 3 | deferred | deferred | not-head (list-queue EIO) |
 | `releaseAsHead` | live-handoff | `list-queue` | 2 | 3 | deferred | deferred | deferred |
 | `releaseAsHead` | live-handoff | `list-queue` | 3 | 3 | deferred | deferred | not-head (list-queue EIO) |
 | `releaseAsHead` | live-handoff | `pid` | 1 | 1 | deferred | deferred (pid ENOENT) | deferred (pid EIO) |
