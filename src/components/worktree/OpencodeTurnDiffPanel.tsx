@@ -37,8 +37,9 @@
  * Revert and restore are operations of the worktree page: each press takes its token
  * (`beginHandoffPageOperation`, before the confirm) and the request goes through the page's gate
  * (`fetchForHandoffPage`). Refused — another entry of the page took a 401, or the page was made again —
- * nothing happens: nothing is sent, the confirm is not asked, nothing is pending, no notice. Outside a
- * worktree page (no owner) the same `fetch`.
+ * nothing happens: nothing is sent, the confirm is not asked, nothing is pending, no notice (the notice of
+ * an earlier press is cleared only once the request was sent, so a refusal in the gate keeps it). Outside
+ * a worktree page (no owner) the same `fetch`.
  */
 
 'use client';
@@ -119,7 +120,6 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
 
   const run = useCallback(
     async (action: OpencodeDiffAction, pressed: HandoffPageOperation) => {
-      setNotice(null);
       setPending(action);
       try {
         const response = await fetchForHandoffPage(
@@ -132,6 +132,9 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
           },
           handoffPageOperationOptions(pressed)
         );
+        // Issue #4398 (a3): the notice of an earlier press is cleared only once this one was sent — a
+        // refusal by the gate leaves it as it was (nothing happened).
+        setNotice(null);
         const payload = (await response.json().catch(() => ({}))) as {
           applied?: boolean;
           code?: string;

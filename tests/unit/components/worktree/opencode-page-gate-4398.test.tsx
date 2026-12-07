@@ -15,8 +15,14 @@
  *
  * A refusal is one observation over the whole drawing (a2's PM decision, the default here from the start):
  * `document.body.innerHTML` before the press, after every commit of the tree during it (a React Profiler)
- * and once settled, compared by `diffNames`. No difference is allowed by this table (the allowed list is the
- * PM's: the oracle's `ALLOWED_RACE_DIFFS` is empty).
+ * and once settled, compared by `diffNames`. A refusal in the gate or after the page was made again may
+ * differ only by the oracle's `ALLOWED_RACE_DIFFS` (the PM's list, pm-decision-4398-a3.md 1: the pending of
+ * the press, the confirm and its closed Modal); anything else is `unlisted`.
+ *
+ * The second table (pm-decision-4398-a3.md 3): the same presses inside a page with a failure shown before
+ * the press (the controls' chip from a failed fork, the panel's notice from a failed press of its own
+ * button). A refusal of any of the three kinds keeps it; an allowed press clears it, 500・no response tell
+ * their own (as before). Positive control: before the fix the refusals in the gate cleared it (red).
  *
  * Positive control: before #4398 every refused row is red (the write was sent).
  *
@@ -70,20 +76,25 @@ import type { OpencodeShareState } from '@/types/opencode-share';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
   ALLOWED_RACE_DIFFS,
+  CLOSED_MODAL,
+  CONFIRM_DIALOG,
   GATE_WORKTREE as W,
   GATED_WRITE_SITES,
   INSTANCE,
   OPENCODE_WRITES,
+  PENDING,
   REFUSED_ANSWERS,
   SHARE_URL,
   UNLISTED,
   WORKTREE_GATE_WRITERS,
   opencodePageGateOracle,
+  opencodeShownFailureOracle,
   type GateAnswer,
   type OpencodeGateObservation,
   type OpencodeWrite,
   type PagePlace,
   type SentWrite,
+  type ShownBefore,
 } from './opencode-page-gate-4398.oracle';
 
 const ROOT = join(__dirname, '..', '..', '..', '..');
@@ -153,6 +164,28 @@ const removeAll =
   (root) =>
     root.querySelectorAll(selector).forEach((el) => el.remove());
 
+/** The Modal's portal (a child of `body`) in the given state. */
+const modalPortal =
+  (state: 'open' | 'closed'): Normalizer =>
+  (root) =>
+    Array.from(root.children).forEach((child) => {
+      if (child.matches('div.fixed.inset-0.overflow-y-auto') && child.querySelector(':scope > [data-state]')?.getAttribute('data-state') === state) {
+        child.remove();
+      }
+    });
+/**
+ * The controls' buttons as if nothing were pending: no `disabled` and its classes (the Button's disabled
+ * look), no content (the icon or the spinner). The buttons themselves, their names and their order stay.
+ */
+const notPending: Normalizer = (root) =>
+  root
+    .querySelectorAll('[data-testid="opencode-session-controls"] button[data-testid^="opencode-session-"]')
+    .forEach((el) => {
+      el.removeAttribute('disabled');
+      el.removeAttribute('class');
+      el.innerHTML = '';
+    });
+
 const normalized = (html: string, normalizers: Normalizer[]): string => {
   const root = document.createElement('div');
   root.innerHTML = html;
@@ -177,10 +210,16 @@ function diffNames(before: string, after: string, items: ReadonlyArray<readonly 
   return needed.length > 0 ? needed.sort() : [UNLISTED];
 }
 
-/** The row's allowed differences: none (the oracle's ALLOWED_RACE_DIFFS; a list is the PM's to decide). */
+/** How each allowed item of the PM's list is taken out of a drawing. */
+const ITEM_NORMALIZERS: Readonly<Record<string, Normalizer>> = {
+  [PENDING]: notPending,
+  [CONFIRM_DIALOG]: modalPortal('open'),
+  [CLOSED_MODAL]: modalPortal('closed'),
+};
+
+/** The row's allowed differences: the oracle's ALLOWED_RACE_DIFFS (the PM's list; the reasons are there). */
 function allowedItems(write: OpencodeWrite): Array<readonly [string, Normalizer]> {
-  expect(ALLOWED_RACE_DIFFS[write]).toEqual([]);
-  return [];
+  return ALLOWED_RACE_DIFFS[write].map((name) => [name, ITEM_NORMALIZERS[name]] as const);
 }
 
 const isDiff = (write: OpencodeWrite): boolean => write === 'diff-revert' || write === 'diff-unrevert';
@@ -267,7 +306,21 @@ interface RowRun extends OpencodeGateObservation {
   settled: string;
 }
 
-async function pressRow(row: { write: OpencodeWrite; gate: GateAnswer; place: PagePlace }): Promise<RowRun> {
+/** Shows a failure before the press: the controls' chip (a fork that failed), the panel's notice (its own button failed). */
+async function showFailure(write: OpencodeWrite, fetchState: { answer: GateAnswer; sent: SentWrite[] }): Promise<void> {
+  fetchState.answer = '500';
+  if (isDiff(write)) await press(write);
+  else await press('session-fork');
+  const shown = isDiff(write)
+    ? q('[data-testid="opencode-turn-diff-panel"] [role="status"]')
+    : q('[data-testid="opencode-session-error"]');
+  expect(shown).not.toBeNull();
+}
+
+async function pressRow(
+  row: { write: OpencodeWrite; gate: GateAnswer; place: PagePlace },
+  shown: ShownBefore = 'nothing',
+): Promise<RowRun> {
   const { write, gate } = row;
   const fetchState = installFetch('allow');
   const registration = row.place === 'page' ? registerHandoffPage(W) : null;
@@ -277,6 +330,7 @@ async function pressRow(row: { write: OpencodeWrite; gate: GateAnswer; place: Pa
   // Up to the press: the share control drawn (after its read), the link published for the unshare.
   if (!isDiff(write)) await screen.findByTestId('opencode-session-share');
   if (write === 'unshare') await publish();
+  if (shown === 'failure') await showFailure(write, fetchState);
   await settle();
   fetchState.answer = gate;
   fetchState.sent.length = 0;
@@ -315,8 +369,11 @@ async function pressRow(row: { write: OpencodeWrite; gate: GateAnswer; place: Pa
   };
 }
 
-async function runRow(row: { write: OpencodeWrite; gate: GateAnswer; place: PagePlace }): Promise<OpencodeGateObservation> {
-  const { sent, failed, completed, shareReread, pressDiffs, settledDiffs } = await pressRow(row);
+async function runRow(
+  row: { write: OpencodeWrite; gate: GateAnswer; place: PagePlace },
+  shown: ShownBefore = 'nothing',
+): Promise<OpencodeGateObservation> {
+  const { sent, failed, completed, shareReread, pressDiffs, settledDiffs } = await pressRow(row, shown);
   return { sent, failed, completed, shareReread, pressDiffs, settledDiffs };
 }
 
@@ -353,6 +410,17 @@ defineTableTest<OpencodeGateObservation>({
   ],
   oracle: opencodePageGateOracle,
   run: (row: TableRow) => runRow(row as { write: OpencodeWrite; gate: GateAnswer; place: PagePlace }),
+});
+
+defineTableTest<OpencodeGateObservation>({
+  name: '[#4398 a3] a failure shown before the press is kept by a refusal',
+  axes: {
+    write: { values: OPENCODE_WRITES, neutral: 'share' },
+    gate: { values: ['allow', 'refuse', 'refuse-in-gate', 'recreated-after-press', '500', 'no-response'], neutral: 'allow' },
+  },
+  oracle: opencodeShownFailureOracle,
+  run: (row: TableRow) =>
+    runRow({ ...(row as { write: OpencodeWrite; gate: GateAnswer }), place: 'page' }, 'failure'),
 });
 
 describe('[#4398 a3] around the table', () => {

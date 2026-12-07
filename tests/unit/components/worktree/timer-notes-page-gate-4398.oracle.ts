@@ -212,6 +212,8 @@ export const WORKTREE_GATE_WRITERS: readonly string[] = [
   'InterruptButton.tsx',
   'MarkdownEditor.tsx',
   'MoveDialog.tsx',
+  'OpencodeSessionControls.tsx',
+  'OpencodeTurnDiffPanel.tsx',
   'PlanReviewControls.tsx',
   'TerminalSplitPane.tsx',
   'TerminalSplitPaneContent.tsx',
