@@ -56,17 +56,19 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
   it('each rule is for its entry and its points only', () => {
     expect(ROW_RULES.map((r) => `${r.kind} ${r.entry} ${[...r.points].join(',')}`).sort()).toEqual([
       'bash-only lock_release_held pid',
+      'bash-only run_lock_release pid',
       'form-4288 run_lock_acquire owner-pid',
       'reread lock_release release-owner',
       'reread lock_release_held release-owner',
-      'reread run_lock_release release-owner',
-      'unnamed-4795 run_lock_release end-link,end-tmp,gen-tmp-mkdir,holder-read',
+      'unnamed-4795 run_lock_release end-link,end-tmp,gen-tmp-mkdir,holder-read,release-owner',
     ]);
+    // #4795's rows are cut by the cause: every point carries the way it is reached
+    for (const r of ROW_RULES.filter((x) => x.kind === 'unnamed-4795')) expect(Object.keys(r.reached ?? {}).sort()).toEqual([...r.points].sort());
     for (const r of ROW_RULES) expect(r.why.length > 0 && r.sources.length > 0).toBe(true);
     // the same point at another entry is not read by the rule
     expect(ruleOf(row('lock_acquire', 'owner-pid'))).toBeUndefined();
     expect(ruleOf(row('lock_release', 'holder-read'))).toBeUndefined();
-    expect(ruleOf(row('run_lock_release', 'pid'))).toBeUndefined();
+    expect(ruleOf(row('product_lock_release', 'pid'))).toBeUndefined();
     expect(ruleOf(row('lock_release_as_head', 'release-owner'))).toBeUndefined();
   });
 
@@ -74,6 +76,9 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
     expect(RELEASE_READ_TRIES).toBe(3);
     expect(jsSpan(row('lock_release', 'release-owner'))).toBe(RELEASE_READ_TRIES);
     expect(jsSpan(row('lock_release', 'holder-read'))).toBe(1);
+    // D-7: #4795's release-owner row is injected at every read too; its other points once
+    expect(jsSpan(row('run_lock_release', 'release-owner'))).toBe(RELEASE_READ_TRIES);
+    expect(jsSpan(row('run_lock_release', 'end-link'))).toBe(1);
   });
 
   const deferred: Answer = { result: 'deferred', unknown: 'end-link EIO', disk: HOLDING_KEPT };
@@ -102,5 +107,15 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
     const r = row('lock_release_held', 'pid');
     expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT }, null).ok).toBe(true);
     expect(judgeRow(r, { result: 'released', unknown: null, disk: ['g000000000001 new -> caller released'] }, null).ok).toBe(false);
+  });
+
+  it("bash-only through run_lock_release (D-6): released, the <lock> gone, the generation ended `dead` (D5's word); negative controls", () => {
+    const r = row('run_lock_release', 'pid');
+    expect(judgeRow(r, { result: 'released', unknown: null, disk: ['g000000000001 new -> caller dead'] }, null).ok).toBe(true);
+    // another end word is red: the word is fixed, never left open
+    expect(judgeRow(r, { result: 'released', unknown: null, disk: ['g000000000001 new -> caller released'] }, null).ok).toBe(false);
+    // the holding kept, or another answer, is red
+    expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: HOLDING_KEPT }, null).ok).toBe(false);
+    expect(judgeRow(r, { result: 'kept', unknown: null, disk: ['g000000000001 new -> caller dead'] }, null).ok).toBe(false);
   });
 });

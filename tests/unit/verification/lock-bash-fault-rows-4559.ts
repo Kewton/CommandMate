@@ -794,6 +794,12 @@ export interface RowRule {
   kind: RowRuleKind;
   why: string;
   sources: readonly string[];
+  /** unnamed-4795: the way each point is reached, the ground of the cause (redirect 15: #4795's rows are cut by the cause) */
+  reached?: Readonly<Record<string, string>>;
+  /** with REREAD's injection of the JS (every read of the judgement) */
+  reread?: boolean;
+  /** bash-only: the disk the row must leave (default HOLDING_KEPT) and the answer */
+  expect?: { result?: string; disk: readonly string[] };
 }
 
 /**
@@ -815,12 +821,21 @@ export const ROW_RULES: readonly RowRule[] = [
   },
   {
     entry: 'run_lock_release',
-    points: ['end-link', 'end-tmp', 'gen-tmp-mkdir', 'holder-read'],
+    points: ['end-link', 'end-tmp', 'gen-tmp-mkdir', 'holder-read', 'release-owner'],
     kind: 'unnamed-4795',
+    // redirect 15 (D-7): release-owner is in #4795 too — the same cause; injected at every read (REREAD, D-4)
+    reread: true,
+    reached: {
+      'end-link': "release() → finishEnd (the generation's end): the throw → run-lock.ts:336〜342 deferred, no warn",
+      'end-tmp': "release() → finishEnd → the end's tmp: deferred, warned to the core's default warn (run-lock.ts:302〜313 passes none)",
+      'gen-tmp-mkdir': "release() → finishEnd → the generation's tmp dir: deferred, warned to the default warn",
+      'holder-read': "release() → readGenRecords (§4.2's judgement of the holding): deferred, warned to the default warn",
+      'release-owner': "release() → the owner's read, RELEASE_READ_TRIES times: deferred, warned to the default warn",
+    },
     why: "D-3 (#4795, the TS's defect, P3): the TS run-lock names nothing of the chain's unknown on its release — acquireRunLock passes no warn to the core and its release turns a throw into deferred. Fixed here as it is: the answer and the disk must match bash's, and the TS must name nothing (when #4795 names them, these rows go red and are rewritten there).",
     sources: ['run-lock.ts:302〜313 (no warn passed)', 'machine-lock-sync.mjs:1706 (the core\'s default warn does nothing)', 'run-lock.ts:336〜342 (release: a throw is deferred)'],
   },
-  ...(['lock_release', 'lock_release_held', 'run_lock_release'] as const).map(
+  ...(['lock_release', 'lock_release_held'] as const).map(
     (entry): RowRule => ({
       entry,
       points: ['release-owner'],
@@ -836,18 +851,34 @@ export const ROW_RULES: readonly RowRule[] = [
     why: "D-5: kill -0 of the caller's own $$ (machine-lock.sh:357, the main shell removes its own record only when it is shown alive): the JS compares process.pid and observes nothing. The bash row is checked by the general rule: the holder is not mistaken, the <lock> and the generation stay (HOLDING_KEPT), no second holder.",
     sources: ['scripts/lib/machine-lock.sh:357'],
   },
+  {
+    entry: 'run_lock_release',
+    points: ['pid'],
+    kind: 'bash-only',
+    why: "D-6 (redirect 15 and its follow-up): the same observation (machine-lock.sh:357) through run_lock_release. needs-head, then run_lock_release releases its own record as the head (D5, RUN_LOCK_RELEASING): released, the <lock> gone, the generation ended `dead` — D5's word, as the JS's D5 ends its own with endDeadGen (releaseAsHead). Fixed with that word: a field left open would be a hole in the table.",
+    sources: ['scripts/lib/machine-lock.sh:357', 'scripts/uat/run-lock.sh:577〜584 (needs-head → lock_release_as_head)', 'machine-lock-sync.mjs releaseAsHead → endDeadGen'],
+    expect: { result: 'released', disk: ['g000000000001 new -> caller dead'] },
+  },
 ];
 export const ruleOf = (r: { entry: string; point: string }): RowRule | undefined => ROW_RULES.find((x) => x.entry === r.entry && x.points.includes(r.point));
 /** How many of the JS's reads a row injects (REREAD: every read of the judgement). */
-export const jsSpan = (r: { entry: string; point: string }): number => (ruleOf(r)?.kind === 'reread' ? RELEASE_READ_TRIES : 1);
+export const jsSpan = (r: { entry: string; point: string }): number => {
+  const rule = ruleOf(r);
+  return rule?.kind === 'reread' || (rule?.reread && r.point === 'release-owner') ? RELEASE_READ_TRIES : 1;
+};
 
 /** A row's verdict: the bash run against the JS's (null for a bash-only row or entry), through the row's rule. */
 export function judgeRow(r: FaultRow, b: Answer, j: Answer | null): { ok: boolean; why: string } {
   const rule = ruleOf(r);
   const same = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(mappedJsDisk(r.entry, y));
   switch (rule?.kind) {
-    case 'bash-only':
-      return { ok: JSON.stringify(b.disk) === JSON.stringify(HOLDING_KEPT), why: `${rule.kind}: disk ${JSON.stringify(b.disk)}` };
+    case 'bash-only': {
+      const want = rule.expect ?? { disk: HOLDING_KEPT };
+      return {
+        ok: JSON.stringify(b.disk) === JSON.stringify(want.disk) && (want.result === undefined || b.result === want.result),
+        why: `${rule.kind}: ${b.result} disk ${JSON.stringify(b.disk)}`,
+      };
+    }
     case 'form-4288':
       if (!j) return { ok: false, why: 'form-4288 without the JS' };
       return {
@@ -862,4 +893,60 @@ export function judgeRow(r: FaultRow, b: Answer, j: Answer | null): { ok: boolea
       if (!j) return { ok: false, why: 'no JS to compare with' };
       return { ok: sameAnswer(b, j, r.entry), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
   }
+}
+
+// ------------------------------------------------------------------------------------------- one row, run and checked
+
+/** bash named <point> and <code> somewhere it answers: R, LOCK_UNKNOWN or a line of stderr (the forms differ by function). */
+export function bashNamed(b: Run, point: string, code: string): boolean {
+  const p = point.replace(/[-]/g, '\\-');
+  const c = code === 'EIO' || BASH_TEXT_ERRNOS.has(code) ? code : `(?:${code}|EUNKNOWN)`;
+  const re = new RegExp(`(^|[^a-z-])${p}([^a-z-][^\\n]*)?\\b${c}\\b`, 'm');
+  return [b.result, b.unknown ?? '', b.err].some((t) => re.test(t));
+}
+
+export interface RowFailure {
+  /** the kind of the failure (the red list groups by it with the point and the entry) */
+  kind: 'not-hit' | 'no-answer' | 'sh-error' | 'tmp-left' | 'rule' | 'diff' | 'known' | 'unnamed';
+  detail: string;
+}
+export interface RowResult {
+  row: FaultRow;
+  bash: { result: string; unknown: string | null; disk: string[]; tmpLeft: string[]; reach: number };
+  js: { result: string; unknown: string | null; disk: string[]; reach: number } | null;
+  failures: RowFailure[];
+}
+
+/** Runs one row (bash, and the JS where the entry has a pair and the row's rule compares with it) and checks it. */
+export function runRow(r: FaultRow): RowResult {
+  const sc = BASH_SCENARIOS[r.entry];
+  const b = runBashScene(sc, `${discoverySpec()} ${r.point}#${r.k}=${r.code}`);
+  const f: RowFailure[] = [];
+  if ((b.reach.get(r.point) ?? 0) < r.k) f.push({ kind: 'not-hit', detail: `reached ${b.reach.get(r.point) ?? 0} < k` });
+  if (b.result.startsWith('exit ')) f.push({ kind: 'no-answer', detail: b.result });
+  if (/command not found|syntax error|unbound variable/.test(b.err)) f.push({ kind: 'sh-error', detail: b.err.split('\n').find((l) => /command not found|syntax error|unbound variable/.test(l)) ?? '' });
+  if (b.tmpLeft.length) f.push({ kind: 'tmp-left', detail: b.tmpLeft.join(',') });
+  const rule = ruleOf(r);
+  let j: (Answer & { reach: Map<string, number> }) | null = null;
+  if (sc.js && rule?.kind !== 'bash-only') j = runJsScene(sc, { ...r, span: jsSpan(r) });
+  if (rule) {
+    const v = judgeRow(r, b, j);
+    if (!v.ok) f.push({ kind: 'rule', detail: `${rule.kind}: ${v.why}` });
+  } else if (j) {
+    if (!sameAnswer(b, j, r.entry)) {
+      const kd = KNOWN_DIVERGENCE.find((x) => (x.entry === '*' || x.entry === r.entry) && x.when(r));
+      f.push({
+        kind: kd ? 'known' : 'diff',
+        detail: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}${(j.reach.get(r.point) ?? 0) >= r.k ? '' : ' (js not reached)'}`,
+      });
+    }
+  } else if (r.code === 'EIO' && !bashNamed(b, r.point, r.code)) {
+    f.push({ kind: 'unnamed', detail: `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}` });
+  }
+  return {
+    row: r,
+    bash: { result: b.result, unknown: b.unknown, disk: b.disk, tmpLeft: b.tmpLeft, reach: b.reach.get(r.point) ?? 0 },
+    js: j ? { result: j.result, unknown: j.unknown, disk: j.disk, reach: j.reach.get(r.point) ?? 0 } : null,
+    failures: f,
+  };
 }
