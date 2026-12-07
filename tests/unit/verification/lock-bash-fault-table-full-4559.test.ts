@@ -22,9 +22,6 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
   if (rows.length)
     it.each(rows.map((r) => [rowKey(r), r] as const))('%s', (_key, r) => {
       const x = runRow(r);
-      expect(
-        x.failures,
-        JSON.stringify(x.bash),
-      ).toEqual([]);
+      expect(x.failures, JSON.stringify(x.bash)).toEqual([]);
     });
 });
