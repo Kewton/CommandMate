@@ -9,12 +9,24 @@
  * own branch refetch. Create / delete leave HEAD unchanged → refetch branches
  * only. `fetchBranches` is exposed so the reset/revert and network cascades can
  * refresh ahead/behind freshness.
+ *
+ * Issue #4398 (a1): checkout / create / delete are operations of the page — each press takes its token
+ * (`beginHandoffPageOperation`) and goes through the page's gate (`fetchForHandoffPage`). Refused (another
+ * entry took a 401), nothing happens: nothing is sent, no failure is shown, nothing is reloaded, the flags
+ * are not touched. Outside a worktree page (no owner) the same `fetch` as before.
  */
 
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
 import type { BranchInfo, BranchInclude } from '@/types/git';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 
 export interface UseBranchesOptions {
   /**
@@ -41,6 +53,8 @@ export interface UseBranchesResult {
 
 export function useBranches(worktreeId: string, options: UseBranchesOptions): UseBranchesResult {
   const { onCheckoutCascade } = options;
+  // Issue #4398 (a1): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [branchInclude, setBranchInclude] = useState<BranchInclude>('local');
@@ -90,14 +104,17 @@ export function useBranches(worktreeId: string, options: UseBranchesOptions): Us
    * branches + commit history) so every dependent section reflects the new HEAD.
    */
   const handleCheckout = useCallback(async (branch: BranchInfo, force: boolean) => {
+    // Issue #4398 (a1): refused at the press, nothing happens (the flags are not touched).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setBranchBusy(true);
     setBranchActionError(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/git/checkout`, {
+      const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/checkout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ branch: branch.name, force }),
-      });
+      }, handoffPageOperationOptions(pressed));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         setBranchActionError(data.error || 'Failed to checkout branch');
@@ -105,64 +122,76 @@ export function useBranches(worktreeId: string, options: UseBranchesOptions): Us
       }
       // S3-005 cascade: HEAD changed -> refetch everything affected.
       await Promise.all([onCheckoutCascade(), fetchBranches(branchInclude)]);
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       setBranchActionError('Failed to checkout branch');
     } finally {
       setBranchBusy(false);
     }
-  }, [worktreeId, branchInclude, onCheckoutCascade, fetchBranches]);
+  }, [worktreeId, branchInclude, onCheckoutCascade, fetchBranches, handoffOwner]);
 
   /**
    * Create a branch (no checkout). On success only the branch list changes
    * (HEAD unchanged), so refetch branches only (S3-005).
    */
   const handleBranchCreate = useCallback(async (name: string, from: string | undefined) => {
+    // Issue #4398 (a1): refused at the press, nothing happens (the flags are not touched).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setBranchBusy(true);
     setBranchActionError(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/git/branch/create`, {
+      const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/branch/create`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, from }),
-      });
+      }, handoffPageOperationOptions(pressed));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         setBranchActionError(data.error || 'Failed to create branch');
         return;
       }
       await fetchBranches(branchInclude);
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       setBranchActionError('Failed to create branch');
     } finally {
       setBranchBusy(false);
     }
-  }, [worktreeId, branchInclude, fetchBranches]);
+  }, [worktreeId, branchInclude, fetchBranches, handoffOwner]);
 
   /**
    * Delete a branch. On success only the branch list changes (HEAD unchanged),
    * so refetch branches only (S3-005).
    */
   const handleBranchDelete = useCallback(async (name: string, force: boolean) => {
+    // Issue #4398 (a1): refused at the press, nothing happens (the flags are not touched).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setBranchBusy(true);
     setBranchActionError(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/git/branch/delete`, {
+      const response = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/git/branch/delete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, force }),
-      });
+      }, handoffPageOperationOptions(pressed));
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         setBranchActionError(data.error || 'Failed to delete branch');
         return;
       }
       await fetchBranches(branchInclude);
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       setBranchActionError('Failed to delete branch');
     } finally {
       setBranchBusy(false);
     }
-  }, [worktreeId, branchInclude, fetchBranches]);
+  }, [worktreeId, branchInclude, fetchBranches, handoffOwner]);
 
   return {
     branches,
