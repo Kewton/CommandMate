@@ -37,9 +37,9 @@
  * Revert and restore are operations of the worktree page: each press takes its token
  * (`beginHandoffPageOperation`, before the confirm) and the request goes through the page's gate
  * (`fetchForHandoffPage`). Refused — another entry of the page took a 401, or the page was made again —
- * nothing happens: nothing is sent, the confirm is not asked, nothing is pending, no notice (the notice of
- * an earlier press is cleared only once the request was sent, so a refusal in the gate keeps it). Outside
- * a worktree page (no owner) the same `fetch`.
+ * nothing happens: nothing is sent, the confirm is not asked, nothing is pending, no notice. The token is
+ * checked once more after the confirm: a 401 taken while it was open leaves the earlier notice as it was.
+ * Outside a worktree page (no owner) the same `fetch`.
  */
 
 'use client';
@@ -120,6 +120,7 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
 
   const run = useCallback(
     async (action: OpencodeDiffAction, pressed: HandoffPageOperation) => {
+      setNotice(null);
       setPending(action);
       try {
         const response = await fetchForHandoffPage(
@@ -132,9 +133,6 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
           },
           handoffPageOperationOptions(pressed)
         );
-        // Issue #4398 (a3): the notice of an earlier press is cleared only once this one was sent — a
-        // refusal by the gate leaves it as it was (nothing happened).
-        setNotice(null);
         const payload = (await response.json().catch(() => ({}))) as {
           applied?: boolean;
           code?: string;
@@ -162,8 +160,7 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
     [worktreeId, cliToolId, instanceId, handoffOwner]
   );
 
-  // Issue #4398 (a3): the press's token is taken and checked before the confirm; a 401 taken while
-  // confirming is the gate's to refuse (the press's registration decides).
+  // Issue #4398 (a3): the press's token is taken and checked before the confirm, and checked again after it.
   const onRevert = useCallback(async () => {
     const pressed = beginHandoffPageOperation(handoffOwner);
     if (!pressed.mayStart()) return;
@@ -173,7 +170,8 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
       confirmLabel: t('opencodeDiff.revertConfirmLabel'),
       variant: 'danger',
     });
-    if (ok) await run('revert', pressed);
+    // A 401 taken while the confirm was open: nothing happens (the earlier notice stays).
+    if (ok && pressed.mayStart()) await run('revert', pressed);
   }, [confirm, t, rows.length, run, handoffOwner]);
 
   const onUnrevert = useCallback(async () => {
@@ -184,7 +182,7 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
       description: t('opencodeDiff.unrevertConfirmBody', { count: rows.length }),
       confirmLabel: t('opencodeDiff.unrevertConfirmLabel'),
     });
-    if (ok) await run('unrevert', pressed);
+    if (ok && pressed.mayStart()) await run('unrevert', pressed);
   }, [confirm, t, rows.length, run, handoffOwner]);
 
   if (cliToolId !== 'opencode') return null;

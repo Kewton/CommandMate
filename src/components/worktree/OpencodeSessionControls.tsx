@@ -116,9 +116,10 @@
  * operations of the worktree page: each press takes its token (`beginHandoffPageOperation`, before the
  * share's confirm) and goes through the page's gate (`fetchForHandoffPage`). Refused — another entry of the
  * page took a 401, or the page was made again — nothing happens: nothing is sent, the confirm is not asked,
- * nothing is pending, no failure is shown, the share state is not read again. The failure of an earlier
- * press is cleared only once the request was sent, so a refusal in the gate (after the press) keeps it. The share state's read
- * (`refreshShare`) is a read and is not gated. Outside a worktree page (no owner) the same `fetch`.
+ * nothing is pending, no failure is shown, the share state is not read again. The share checks the press's
+ * token once more after its confirm: a 401 taken while the confirm was open leaves everything as it was
+ * (the earlier failure too). The earlier failure is cleared when the press starts, as before #4398. The
+ * share state's read (`refreshShare`) is a read and is not gated. Outside a worktree page (no owner) the same `fetch`.
  */
 
 'use client';
@@ -284,6 +285,7 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
       const pressed = beginHandoffPageOperation(handoffOwner);
       if (!pressed.mayStart()) return;
       setPending(action);
+      setFailure(null);
       try {
         const response = await fetchForHandoffPage(
           handoffOwner,
@@ -295,9 +297,6 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
           },
           handoffPageOperationOptions(pressed)
         );
-        // Issue #4398 (a3): the failure of an earlier press is cleared only once this one was sent — a
-        // refusal by the gate leaves it as it was (nothing happened).
-        setFailure(null);
         if (!response.ok) {
           const detail = (await response.json().catch(() => ({}))) as RouteFailure;
           console.error(
@@ -345,8 +344,11 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
       variant: 'danger',
     });
     if (!ok) return;
+    // Issue #4398 (a3): a 401 taken while the confirm was open — nothing happens (the earlier failure stays).
+    if (!pressed.mayStart()) return;
 
     setPending('share');
+    setFailure(null);
     try {
       const response = await fetchForHandoffPage(
         handoffOwner,
@@ -358,8 +360,6 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
         },
         handoffPageOperationOptions(pressed)
       );
-      // Issue #4398 (a3): cleared once sent (a refusal by the gate keeps the earlier failure).
-      setFailure(null);
       const detail = (await response.json().catch(() => ({}))) as RouteFailure & {
         url?: string;
       };
@@ -395,6 +395,7 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
     const pressed = beginHandoffPageOperation(handoffOwner);
     if (!pressed.mayStart()) return;
     setPending('unshare');
+    setFailure(null);
     try {
       const response = await fetchForHandoffPage(
         handoffOwner,
@@ -402,8 +403,6 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
         { method: 'DELETE' },
         handoffPageOperationOptions(pressed)
       );
-      // Issue #4398 (a3): cleared once sent (a refusal by the gate keeps the earlier failure).
-      setFailure(null);
       if (!response.ok) {
         const detail = (await response.json().catch(() => ({}))) as RouteFailure;
         console.error(

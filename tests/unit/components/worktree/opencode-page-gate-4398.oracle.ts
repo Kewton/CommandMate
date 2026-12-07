@@ -10,25 +10,30 @@
  * × what the page's gate and the server answer, × inside a page or outside one. The share state's read
  * (`GET opencode/share`, `refreshShare`) is a read: it is not a row and is never gated.
  *
- * A refusal is watched as one invariant over the whole drawing (`document.body.innerHTML` after every
- * commit of the tree), not as flags picked per row (a2's PM decision, the default from the start here):
- * - refused at the press (`refuse`): every drawing during and after the press is the one before it — no
- *   difference at all (the confirm is not asked, nothing is pending, no failure).
- * - refused in the gate (`refuse-in-gate`: allowed at the press, the 401 taken right before the request
- *   leaves) and the page made again after the press (`recreated-after-press`): the same invariant, but for
- *   the named items of {@link ALLOWED_RACE_DIFFS} — the PM's list (pm-decision-4398-a3.md 1, the same kind
- *   as a2's list: pm-decision-4398-a2-r1.md 1 — neither a failure nor a success, nothing typed is lost),
- *   each with its reason below. Anything else is `unlisted` and red.
- * - a failure shown before the press (the controls' inline chip, the panel's notice): a refused press of any
- *   of the three kinds leaves it as it was (pm-decision-4398-a3.md 3 — "nothing happens" keeps the state
- *   before the press); an allowed press clears it and an ordinary failure tells its own, as before.
- *
- * - allowed (`allow`): one request, the same URL・`RequestInit` keys・method・every header・body as before;
- *   the success is what it was (`onActionComplete` for the session, the published link shown for the share,
- *   the link gone for the unshare; the share state is read again after `new`・`fork`・share・unshare).
- * - an ordinary failure (`500`, `no-response`): sent as before and told as before (the negative control) —
- *   the inline failure chip of the controls, the panel's `failed` notice; a failed share reads the share
- *   state again, as before.
+ * Every row is watched as one invariant over the whole drawing (`document.body.innerHTML` before the press,
+ * after every commit of the tree during it, and once settled), not as flags picked per row (a2's PM decision;
+ * re-instruction 2 of a3 put the rows that are not refused under it too). A row's `drawings` is the run of
+ * the named differences of each drawing against the one before the press (consecutive equal entries merged,
+ * the first entry the drawing before the press itself: `[]`). A difference outside the row's names is
+ * `unlisted` and red.
+ * - refused at the press (`refuse`): nothing at all differs (the confirm is not asked, nothing is pending,
+ *   the earlier failure stays).
+ * - refused while the confirm is open (`refuse-in-confirm`: share・revert・unrevert — the 401 taken while
+ *   the person reads the confirm; it really happens): after the confirm nothing is sent, nothing is pending
+ *   and the earlier failure stays (pm-decision-4398-a3.md 3; re-instruction 2: the press's token is checked
+ *   once more after the confirm). Only the confirm and its closed Modal differ.
+ * - refused in the gate (`refuse-in-gate`: allowed at the press, the 401 injected right before the request
+ *   leaves) and the page made again after the press (`recreated-after-press`): the press's own check and
+ *   the gate read the same registration in the same synchronous run, so this race does not happen for
+ *   real; the rows inject it at the gate's entry. Only the PM's list {@link ALLOWED_RACE_DIFFS} may differ
+ *   (pm-decision-4398-a3.md 1, the same kind as a2's: pm-decision-4398-a2-r1.md 1), plus one named,
+ *   not-allowed item: the earlier failure is cleared there ({@link knownClearedAtGateEntry} — known / needs
+ *   decision, pinned as today's behaviour; re-instruction 2 7).
+ * - allowed (`allow`) and the ordinary failures (`500`, `no-response`): the drawing runs as it did before
+ *   #4398 (develop) — the earlier failure cleared at the press (after the confirm for share・revert・
+ *   unrevert), the pending, then the success (the link shown / gone) or the new failure. A no-response after
+ *   a no-response takes the chip / notice off and puts the same one back (a screen reader hears it again).
+ *   One request, the same URL・`RequestInit` keys・method・every header・body as before.
  * - outside a page (no owner): as before — there is no gate to refuse, so the refusals are not rows.
  */
 
@@ -41,11 +46,29 @@ export type OpencodeWrite =
   | 'diff-revert'
   | 'diff-unrevert';
 
-export type GateAnswer = 'allow' | 'refuse' | 'refuse-in-gate' | 'recreated-after-press' | '500' | 'no-response';
+export type GateAnswer =
+  | 'allow'
+  | 'refuse'
+  | 'refuse-in-confirm'
+  | 'refuse-in-gate'
+  | 'recreated-after-press'
+  | '500'
+  | 'no-response';
 export type PagePlace = 'page' | 'outside';
 
 /** The answers where the page's gate refuses the request (nothing is sent). */
-export const REFUSED_ANSWERS: readonly GateAnswer[] = ['refuse', 'refuse-in-gate', 'recreated-after-press'];
+export const REFUSED_ANSWERS: readonly GateAnswer[] = ['refuse', 'refuse-in-confirm', 'refuse-in-gate', 'recreated-after-press'];
+
+/** The gate's answers of the tables, in order. */
+export const GATE_ANSWERS: readonly GateAnswer[] = [
+  'allow',
+  'refuse',
+  'refuse-in-confirm',
+  'refuse-in-gate',
+  'recreated-after-press',
+  '500',
+  'no-response',
+];
 
 export const OPENCODE_WRITES: readonly OpencodeWrite[] = [
   'session-new',
@@ -94,21 +117,72 @@ export const ALLOWED_RACE_DIFFS: Readonly<Record<OpencodeWrite, readonly string[
   'diff-unrevert': [CLOSED_MODAL, CONFIRM_DIALOG],
 };
 
-/** What a press shows before it: nothing, or a failure of an earlier press (the chip, the notice). */
-export type ShownBefore = 'nothing' | 'failure';
+/**
+ * Not allowed — known / needs decision (re-instruction 2 7): a refusal injected at the gate's entry (after
+ * the press's own check let it start) clears the earlier failure, as the press does before it sends. Pinned
+ * as today's behaviour so that a change is red; never in {@link ALLOWED_RACE_DIFFS}.
+ */
+export const knownClearedAtGateEntry = (write: OpencodeWrite): string =>
+  `known/needs decision: an earlier failure is cleared by a refusal injected at the gate entry (${write})`;
+
+/** The differences of an ordinary press (allowed, 500, no response), as before #4398. */
+/** The diff panel's pending: the spinner beside its buttons and the buttons disabled, and back. */
+export const PANEL_PENDING = 'the panel pending (spinner, the buttons disabled)';
+/** The failure (chip / notice) shown before the press: gone, or (with a new one) replaced. */
+export const EARLIER_FAILURE = 'the earlier failure';
+/** A failure other than the earlier one (its text differs): the new failure of this press. */
+export const NEW_FAILURE = 'a new failure';
+/** The published link (shown by a share, taken away by an unshare). */
+export const SHARE_LINK = 'the published link';
 
 /**
- * What a refused press draws against the drawing before it: [during the press, once settled]. `refuse`
- * (at the press): nothing. In the gate / made again: the pending of the press (no confirm), or the confirm
- * and its closed Modal (the closed one replaced by the open one during the press) — when an earlier confirm
- * already left its closed Modal before the press (the diff panel's failure shown before), settled is the
- * same drawing.
+ * What is shown before the press: nothing, or the failure of an earlier press — refused by the server
+ * (`server`: the controls' 500 with its own text, the panel's 409 busy notice) or with no response
+ * (`no-response`: the same text a second no-response tells).
  */
-function refusedDiffs(write: OpencodeWrite, gate: GateAnswer, shown: ShownBefore): [string[], string[]] {
-  if (gate === 'refuse') return [[], []];
-  if (!confirmed(write)) return [[PENDING], []];
-  const modalBefore = shown === 'failure' && isDiff(write);
-  return [[CLOSED_MODAL, CONFIRM_DIALOG], modalBefore ? [] : [CLOSED_MODAL]];
+export type EarlierFailure = 'none' | 'server' | 'no-response';
+
+const sorted = (names: string[]): string[] => [...new Set(names)].sort();
+
+/** Merges consecutive equal entries (two commits drawing the same thing are one step). */
+function run(steps: string[][]): string[][] {
+  const out: string[][] = [];
+  for (const step of steps.map(sorted)) {
+    const last = out[out.length - 1];
+    if (!last || last.join('\n') !== step.join('\n')) out.push(step);
+  }
+  return out;
+}
+
+/** The row's drawings (see the header): from the drawing before the press to the settled one. */
+function drawingsOf(write: OpencodeWrite, gate: GateAnswer, earlier: EarlierFailure): string[][] {
+  const shown = earlier !== 'none';
+  // The diff panel's earlier failure came from a confirmed press of its own: its closed Modal is there before.
+  const modalBefore = shown && isDiff(write);
+  const confirmOpen = modalBefore ? [CLOSED_MODAL, CONFIRM_DIALOG] : [CONFIRM_DIALOG];
+  const residue = confirmed(write) && !modalBefore ? [CLOSED_MODAL] : [];
+  const cleared = shown ? [EARLIER_FAILURE] : [];
+  const pending = isDiff(write) ? PANEL_PENDING : PENDING;
+  // The confirm opened, then closed by its answer (the press goes on only after it closed).
+  const asked = confirmed(write) ? [confirmOpen, residue] : [];
+
+  if (gate === 'refuse') return [[]];
+  if (gate === 'refuse-in-confirm') return run([[], ...asked]);
+  if (gate === 'refuse-in-gate' || gate === 'recreated-after-press') {
+    const known = shown ? [knownClearedAtGateEntry(write)] : [];
+    // Session・unshare: the press is pending until the gate refuses; share・diff: no pending is drawn.
+    const during = confirmed(write) ? [] : [[pending, ...known]];
+    return run([[], ...asked, ...during, [...residue, ...known]]);
+  }
+  // allow / 500 / no-response: as before #4398.
+  let failure: string[];
+  if (gate === 'allow') failure = cleared;
+  // The same failure put back: a no-response after a no-response; on the panel a 500 too (its notice for
+  // both is the one `failed` sentence).
+  else if (earlier === 'no-response' && (gate === 'no-response' || isDiff(write))) failure = [];
+  else failure = [...cleared, NEW_FAILURE];
+  const link = gate === 'allow' && (write === 'share' || write === 'unshare') ? [SHARE_LINK] : [];
+  return run([[], ...asked, [...residue, pending, ...cleared], [...residue, ...failure, ...link]]);
 }
 
 /** The worktree the rows press in. */
@@ -132,7 +206,7 @@ export interface SentWrite {
 export interface OpencodeGateObservation {
   /** The writes that reached `fetch` (the share state's reads are not counted). */
   sent: SentWrite[];
-  /** A failure is shown (the controls' inline chip, the panel's notice). */
+  /** A failure is shown once settled (the controls' inline chip, the panel's notice). */
   failed: boolean;
   /**
    * The success is drawn: `onActionComplete` called (session), the published link on screen (share), the
@@ -141,10 +215,11 @@ export interface OpencodeGateObservation {
   completed: boolean | null;
   /** The controls: the share state was read again after the press; `null` for the diff panel. */
   shareReread: boolean | null;
-  /** Refused rows: the named differences any drawing during the press showed against the one before it. */
-  pressDiffs: string[] | null;
-  /** Refused rows: the named differences of the settled drawing against the one before the press. */
-  settledDiffs: string[] | null;
+  /**
+   * Every row: the named differences of each drawing (before the press, every commit during it, settled)
+   * against the drawing before the press, consecutive equal entries merged (see the header).
+   */
+  drawings: string[][];
 }
 
 const JSON_HEADERS = { 'content-type': 'application/json' };
@@ -193,21 +268,22 @@ const isDiff = (write: OpencodeWrite): boolean => write === 'diff-revert' || wri
 
 /** Takes a table row as the mouth hands it; its axes are `write`, `gate`, `place`. */
 export function opencodePageGateOracle(table: Record<string, unknown>): OpencodeGateObservation {
-  return observe(table.write as OpencodeWrite, table.gate as GateAnswer, 'nothing');
+  return observe(table.write as OpencodeWrite, table.gate as GateAnswer, 'none');
 }
 
 /**
- * The second table (pm-decision-4398-a3.md 3): a failure is shown before the press, inside a page. Its axes
- * are `write` and `gate`. A refused press keeps it; an allowed one clears it; 500・no response tell theirs.
+ * The second table (pm-decision-4398-a3.md 3, re-instruction 2): a failure is shown before the press, inside a
+ * page. Its axes are `write`, `gate` and `earlier` (how the earlier failure came).
  */
 export function opencodeShownFailureOracle(table: Record<string, unknown>): OpencodeGateObservation {
-  return observe(table.write as OpencodeWrite, table.gate as GateAnswer, 'failure');
+  return observe(table.write as OpencodeWrite, table.gate as GateAnswer, table.earlier as EarlierFailure);
 }
 
-function observe(write: OpencodeWrite, gate: GateAnswer, shown: ShownBefore): OpencodeGateObservation {
+function observe(write: OpencodeWrite, gate: GateAnswer, earlier: EarlierFailure): OpencodeGateObservation {
   const refused = REFUSED_ANSWERS.includes(gate);
   const ordinaryFailure = gate === '500' || gate === 'no-response';
   const allowed = gate === 'allow';
+  const injected = gate === 'refuse-in-gate' || gate === 'recreated-after-press';
   let shareReread: boolean | null = null;
   if (!isDiff(write)) {
     // Read again after a success that moves the session or the link (not `list`), and after a share that
@@ -215,15 +291,14 @@ function observe(write: OpencodeWrite, gate: GateAnswer, shown: ShownBefore): Op
     // response, an unshare that failed and a refusal read nothing.
     shareReread = (allowed && write !== 'session-list') || (write === 'share' && gate === '500');
   }
-  const [pressDiffs, settledDiffs] = refused ? refusedDiffs(write, gate, shown) : [null, null];
   return {
     sent: refused ? [] : [REQUESTS[write]],
-    // A refusal keeps the failure shown before it (none, or the earlier one).
-    failed: ordinaryFailure || (refused && shown === 'failure'),
+    // An ordinary failure tells its own; a refusal keeps the earlier one — but the injected race at the gate's
+    // entry, which clears it (known / needs decision).
+    failed: ordinaryFailure || (refused && !injected && earlier !== 'none'),
     completed: isDiff(write) ? null : allowed,
     shareReread,
-    pressDiffs,
-    settledDiffs,
+    drawings: drawingsOf(write, gate, earlier),
   };
 }
 
