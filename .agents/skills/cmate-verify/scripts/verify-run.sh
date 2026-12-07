@@ -1679,9 +1679,11 @@ lock_restore_from_gone() { # <lock-path> <gone>
 # only trace that lets a later head take the empty <lock> back once the fault clears, and without
 # it nobody would ever remove a <lock> that has no owner (#4288 Codex 5-2b P2-1). A failed rmdir
 # carries its reason like an unknown observation does (LRG_HALF=unknown:reclaim-rmdir:<lock>:<errno>,
-# #4288 Codex re-review P2), so the timeout names the point, the path and the errno.
+# #4288 Codex re-review P2), so the timeout names the point, the path and the errno. #4559 PR-3b: an unknown at the
+# rename or at the read of what was moved keeps the record and leaves "<path> <errno>" in LRG_UNKNOWN for the caller.
 lock_reclaim_gone() { # <lock-path> <gone> <token> <take-back-half>
   LRG_HALF=""
+  LRG_UNKNOWN=""
   if [ "$4" = 1 ]; then
     LRG_HALF=$(lock_ownerless_empty "$1")
     case "$LRG_HALF" in
@@ -1695,8 +1697,14 @@ lock_reclaim_gone() { # <lock-path> <gone> <token> <take-back-half>
   fi
   LOCK_GONE_SERIAL=$(( LOCK_GONE_SERIAL + 1 ))
   lrg_mine="$1.gone-${LOCK_TOKEN:-$$}-$LOCK_GONE_SERIAL"
-  [ "$(lock_obs_mv reclaim-rename "$2" "$lrg_mine")" = moved ] || return 0
+  lrg_mv=$(lock_obs_mv reclaim-rename "$2" "$lrg_mine")
+  case "$lrg_mv" in
+    moved) ;;
+    unknown:*) LRG_UNKNOWN="$2 ${lrg_mv#unknown:}"; return 0;;
+    *) return 0;;
+  esac
   lock_obs_owner reclaim-owner "$lrg_mine"
+  if [ "$LOB_CLASS" = unknown ]; then LRG_UNKNOWN="$lrg_mine $LOB_CODE"; fi
   if [ "$LOB_CLASS" = record ] && [ "$LOB_TOKEN" = "$3" ]; then
     rm -rf "$lrg_mine" 2>/dev/null
     echo "verify-run: machine-lock-gone-recovered $2 (recorded holder pid $LOB_PID is gone)" >&2
@@ -1769,12 +1777,15 @@ lock_release_own_gone() { # <lock-path> <token>
   while IFS= read -r lro_g; do
     [ -n "$lro_g" ] || continue
     lock_obs_owner gone-owner "$lro_g"
+    # #4559 PR-3b: an unknown keeps the record (not ours to delete unread) and is named, as the listing's is.
+    if [ "$LOB_CLASS" = unknown ]; then echo "verify-run: machine-lock-gone-unreadable $lro_g $LOB_CODE" >&2; continue; fi
     { [ "$LOB_CLASS" = record ] && [ "$LOB_TOKEN" = "$2" ]; } || continue
     if ! lock_group_is_empty "$LOB_PGID"; then
       echo "verify-run: machine-lock-release-deferred $lro_g pgid=$LOB_PGID" >&2
       continue
     fi
     lock_reclaim_gone "$1" "$lro_g" "$2" 0
+    if [ -n "$LRG_UNKNOWN" ]; then echo "verify-run: machine-lock-gone-unreadable $LRG_UNKNOWN" >&2; fi
   done <<LRO_EOF
 $LGC_LIST
 LRO_EOF
@@ -3404,6 +3415,9 @@ lock_cleanup_on_exit() {
     elif [ "$LOB_CLASS" = missing ]; then
       lock_release_own_gone "$LOCK_HELD_PATH" "$LOCK_HELD_TOKEN"
       if [ -n "$LOCK_PENDING_TOKEN" ]; then lock_release_own_gone "$LOCK_HELD_PATH" "$LOCK_PENDING_TOKEN"; fi
+    elif [ "$LOB_CLASS" = unknown ]; then
+      # #4559 PR-3b: not released (the owner unread); the lock is left to a head's D5 — said, as lock_release says it.
+      echo "verify-run: machine-lock-release-deferred $LOCK_HELD_PATH point=release-owner errno=$LOB_CODE" >&2
     fi
   elif [ -n "$LOCK_GEN_BEACON_DONE" ] && [ "${BASH_SUBSHELL:-0}" = 0 ]; then
     # The <lock> went and the generation's `end` did not land: tried once more.

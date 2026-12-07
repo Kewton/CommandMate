@@ -156,7 +156,7 @@ export const END_WORD_MAP: ReadonlyArray<{
     bash: 'released',
     js: 'withdrawn',
     sources: {
-      bash: 'verify-run.sh:3221 `lock_gen_give_up released` (design machine-lock-generation-4559 §6.1: the beacon wait past its deadline ends the generation `released`)',
+      bash: 'verify-run.sh:3232 `lock_gen_give_up released` (design machine-lock-generation-4559 §6.1: the beacon wait past its deadline ends the generation `released`)',
       js: "machine-lock-sync.mjs:1979 `giveUpGen('withdrawn')` (design :77: an exception or an abort — the procedure's `finally` writes `withdrawn`)",
     },
   },

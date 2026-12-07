@@ -20,7 +20,7 @@ describe('§2 mapping: the given-up generation’s end word (bash released ↔ J
     expect([m.bash, m.js]).toEqual(['released', 'withdrawn']);
     const vr = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8').split('\n');
     const js = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/machine-lock-sync.mjs'), 'utf8').split('\n');
-    expect(vr[3221 - 1]).toMatch(/lock_gen_give_up released/);
+    expect(vr[3232 - 1]).toMatch(/lock_gen_give_up released/);
     expect(js[1979 - 1]).toMatch(/giveUpGen\('withdrawn'\)/);
   });
 
