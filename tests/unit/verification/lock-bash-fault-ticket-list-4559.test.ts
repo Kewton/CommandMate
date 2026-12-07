@@ -8,6 +8,8 @@
  *     and the JS `takeTicket` answers null. Fixed: the listing's status is taken outside the pipe; unknown — no ticket this
  *     poll. The one holder is kept by `mkdir <lock>` and the generation chain (the ticket is only the order), so before
  *     the fix two holders never met either; the rows below run that too (two bash at once, and another host's waiter).
+ *     Named as the JS names it since PR-3a2 B (340a49f1e; redirect 9): the failed listing that lock_take_ticket saw is
+ *     named by the caller (point list-queue, the queue, the errno) — never a second listing; contention only names nothing.
  *  C. A short write of the owner was named `owner-write` (design 4288 §2.8 keeps `owner-write-short` apart; so does JS).
  *
  * Every row runs the bash (verify-run.sh's lock section, as the bench's `vr` prelude) and the sync JS core on the same
@@ -20,7 +22,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
-import { installBench, place, runBash, startBash, liveGroup, mkGen, mkBeacon, namedChain, jsonRec, HOST, type Place } from './lock-bash-generation-bench-4559';
+import { installBench, REPO, place, runBash, startBash, liveGroup, mkGen, mkBeacon, namedChain, jsonRec, HOST, type Place } from './lock-bash-generation-bench-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 installBench();
@@ -107,6 +109,44 @@ const SCENES: Record<string, Scene> = {
   },
 };
 
+/**
+ * Working-only (redirect 9, item 2): this tree's JS is before PR-3a2 B — on a ticket's listing that failed once it lists
+ * the queue again and names nothing. These rows' answer is the design's (4288 §2.8 :280・:292: named even when the
+ * failure was once); the JS is checked to answer its pre-B form, and when the JS names it too (the rebase after PR-3a2
+ * is merged) the row goes red so the exception is taken out. Not to be left in the tree that is merged.
+ */
+const JS_BEFORE_PR3A2_B = 'JS takeTicket lists the queue again and names nothing (before PR-3a2 B, 340a49f1e); the rebase takes this out';
+const WORKING_ONLY_DIVERGENCE = new Set<string>([
+  'fresh list-queue#1=EIO',
+  'fresh list-queue#1=EINVAL',
+  'held by a live other list-queue#1=EIO',
+  'a live waiter ahead list-queue#1=EIO',
+  "another host's waiter ahead list-queue#1=EIO",
+  'D5 list-queue#1=EIO',
+]);
+
+/** The design's answer for bash, and the JS's: equal, or (a working-only row) the JS's pre-B answer. */
+function expectAsDesigned(row: string, bash: Answer, js: Answer, designed: Answer, jsBeforeB: Answer, err: string): void {
+  expect(bash, `${row}: ${err}`).toEqual(designed);
+  if (WORKING_ONLY_DIVERGENCE.has(row)) {
+    expect(js, `${row}: ${JS_BEFORE_PR3A2_B} — the JS answers as the design now: take the row out of WORKING_ONLY_DIVERGENCE`).toEqual(jsBeforeB);
+  } else {
+    expect(bash, row).toEqual(js);
+  }
+}
+
+/**
+ * The errno bash names for an injected one: the seam turns the name into its text (lock_errno_text) and reads it back
+ * (lock_errno_of), so a name without a text arm there is named EUNKNOWN — the bash vocabulary of #4288 (divergence
+ * table §2 of the ruling: a tool's mapping, not a defect; the point is named either way). Read from the source.
+ */
+const BASH_TEXT_ERRNOS: Set<string> = (() => {
+  const src = fs.readFileSync(path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'), 'utf8');
+  const body = /\nlock_errno_text\(\) \{[^\n]*\n([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
+  return new Set([...body.matchAll(/^\s+(E[A-Z]+)\)/gm)].map((m) => m[1]));
+})();
+const bashErrno = (code: string): string => (BASH_TEXT_ERRNOS.has(code) ? code : 'EUNKNOWN');
+
 async function both(tag: string, scene: string, plan: { point: string; k: number; code: string }): Promise<{ bash: Answer; js: Answer; err: string }> {
   const holder = scene === 'fresh' ? 0 : liveGroup();
   const p = place(tag);
@@ -122,16 +162,14 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
   for (const code of ['EIO', 'EINVAL']) {
     it(`fresh, list-queue#1=${code} (the ticket's first listing): bash answers as the JS — not acquired this poll`, async () => {
       const r = await both(`a-fresh-${code}`, 'fresh', { point: 'list-queue', k: 1, code });
-      expect(r.bash, r.err).toEqual(r.js);
-      expect(r.bash.acquired).toBe(false);
+      expectAsDesigned(`fresh list-queue#1=${code}`, r.bash, r.js, { acquired: false, unknown: `list-queue ${bashErrno(code)}` }, { acquired: false, unknown: null }, r.err);
     });
   }
 
   for (const scene of ['held by a live other', 'a live waiter ahead', 'another host\'s waiter ahead']) {
     it(`a ticket there already (${scene}), list-queue#1=EIO: bash answers as the JS, nobody acquires`, async () => {
       const r = await both(`a-${scene.replace(/[^a-z]+/g, '-')}`, scene, { point: 'list-queue', k: 1, code: 'EIO' });
-      expect(r.bash, r.err).toEqual(r.js);
-      expect(r.bash.acquired).toBe(false);
+      expectAsDesigned(`${scene} list-queue#1=EIO`, r.bash, r.js, { acquired: false, unknown: 'list-queue EIO' }, { acquired: false, unknown: null }, r.err);
     });
   }
 
@@ -139,6 +177,36 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
     const r = await both('a-head-judge', 'fresh', { point: 'list-queue', k: 3, code: 'EIO' });
     expect(r.bash, r.err).toEqual(r.js);
     expect(r.bash).toEqual({ acquired: false, unknown: 'list-queue EIO' });
+  });
+
+  it('D5 (lock_release_as_head → lock_wait_head, as the JS asHead), list-queue#1=EIO: not the head, the listing named', async () => {
+    const p = place('a-d5');
+    const b = await runBash('head', p, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0 T; echo "R=$LRAH_RESULT"; echo "U=$LOCK_UNKNOWN"', {
+      CM_VERIFY_TEST_OBS_FAULT: 'list-queue#1=EIO',
+    });
+    const u = /U=point=([a-z-]+) path=\S+ errno=([A-Z]+)/.exec(b.out);
+    const bash: Answer = { acquired: /R=released/.test(b.out), unknown: u ? `${u[1]} ${u[2]}` : null };
+    const jroot = jsRoot('a-d5');
+    const hits = new Map<string, number>();
+    const jr = core.releaseAsHead(path.join(jroot, 'x.lock'), ['T'], {
+      timeoutMs: 0,
+      warn: () => {},
+      hooks: { fault: (point: string) => { const k = (hits.get(point) ?? 0) + 1; hits.set(point, k); return point === 'list-queue' && k === 1 ? 'EIO' : undefined; } },
+    }) as { result: string; unknown?: { point: string; code: string } };
+    const js: Answer = { acquired: jr.result === 'released', unknown: jr.unknown ? `${jr.unknown.point} ${jr.unknown.code}` : null };
+    expect(/R=not-head/.test(b.out), b.out + b.err).toBe(true);
+    expectAsDesigned('D5 list-queue#1=EIO', bash, js, { acquired: false, unknown: 'list-queue EIO' }, { acquired: false, unknown: null }, b.err);
+  });
+
+  it('the bash errno vocabulary is read from lock_errno_text (EIO has a text, EINVAL has none)', () => {
+    expect(BASH_TEXT_ERRNOS.has('EIO')).toBe(true);
+    expect(BASH_TEXT_ERRNOS.has('ENOENT')).toBe(true);
+    expect(BASH_TEXT_ERRNOS.has('EINVAL')).toBe(false);
+  });
+
+  it('the exceptions name rows that are run (no stale exception)', () => {
+    const rows = [...['EIO', 'EINVAL'].map((c) => `fresh list-queue#1=${c}`), ...['held by a live other', 'a live waiter ahead', "another host's waiter ahead"].map((s) => `${s} list-queue#1=EIO`), 'D5 list-queue#1=EIO'];
+    for (const x of WORKING_ONLY_DIVERGENCE) expect(rows, x).toContain(x);
   });
 
   it('negative control: no fault, fresh — both acquire (the fix leaves a readable queue as it was)', async () => {
