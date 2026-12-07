@@ -119,3 +119,37 @@ export function tableRows(ks: 'ends' | 'all'): FaultRow[] {
     .flatMap((entry) => rowsOf(entry, resolvedRun(entry).reach, ks));
 }
 export const rowKey = (r: FaultRow): string => `${r.entry} ${r.point}#${r.k}=${r.code}`;
+
+/**
+ * G1 (redirect 19, the PM's ratchet; design v4.1 §3 (b)): per entry, the points its sites reach in the code (the
+ * enumeration) that its scene's discovery run does not reach (the `.obs` counts) — the (entry, point) pairs the table has
+ * no row for. Counted here, never listed by hand; the test compares the counts with its fixed ones.
+ */
+export function unreachedOf(e: Enumeration, entry: string, reach: ReadonlyMap<string, number>): string[] {
+  const row = e.rows.find((r) => r.entry === entry);
+  if (!row) return [];
+  return [...new Set(row.sites.map((s) => s[3]))].filter((p) => !reach.has(p)).sort();
+}
+/** every scened entry's unreached points (its discovery run's reaches) */
+export function unreachedAll(e: Enumeration, scenes: Readonly<Record<string, Scene>>, reachOf: (entry: string) => ReadonlyMap<string, number>): Record<string, string[]> {
+  return Object.fromEntries(
+    Object.keys(scenes)
+      .sort()
+      .map((entry) => [entry, unreachedOf(e, entry, reachOf(entry))]),
+  );
+}
+/**
+ * The ratchet's verdict: an entry over its fixed count is red with the pairs; one under it is red asking to lower the
+ * fixed count (the entry and its count now); an entry without a fixed count, or a fixed count of no entry, is red.
+ */
+export function ratchet(now: Readonly<Record<string, readonly string[]>>, fixed: Readonly<Record<string, number>>): string[] {
+  const out: string[] = [];
+  for (const [entry, pts] of Object.entries(now)) {
+    const f = fixed[entry];
+    if (f === undefined) out.push(`no fixed count: ${entry} (${pts.length})`);
+    else if (pts.length > f) out.push(`more unreached: ${entry} ${pts.length} > ${f}: ${pts.join(',')}`);
+    else if (pts.length < f) out.push(`lower the fixed count: ${entry} ${pts.length} (fixed ${f})`);
+  }
+  for (const entry of Object.keys(fixed)) if (!(entry in now)) out.push(`a fixed count of no scene: ${entry}`);
+  return out.sort();
+}
