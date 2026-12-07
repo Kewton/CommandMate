@@ -75,7 +75,8 @@ function recordsOf(row: StageRow) {
 
 function resumeOf(records: ReturnType<typeof record>[]): Resume {
   const [unit] = summarize(records);
-  return { reached: unit.reached, next: unit.next, reason: unit.reason };
+  // summarize returns the stage names as strings; the row compares them as the oracle's names.
+  return { reached: unit.reached as Resume['reached'], next: unit.next as Resume['next'], reason: unit.reason };
 }
 
 const table = defineTableTest<Resume>({
