@@ -45,11 +45,11 @@ export interface Expected {
   disk: 'unchanged' | 'released';
 }
 
-type State = { state: 'alive' | 'gone' } | { state: 'unknown'; point: 'pid' | 'group'; code: string };
+type State = { state: 'alive' } | { state: 'gone' } | { state: 'unknown'; point: 'pid' | 'group'; code: string };
 
 /** The group's life, as kill -0 -<pgid> answers it. */
 function groupState(pgid: Exclude<Pgid, 'none'>, world: World): State {
-  if (pgid === 'own') return { state: world.ownGroupLive ? 'alive' : 'gone' };
+  if (pgid === 'own') return world.ownGroupLive ? { state: 'alive' } : { state: 'gone' };
   if (pgid === 'other-alive') return { state: 'alive' };
   if (pgid === 'other-empty') return { state: 'gone' };
   return { state: 'unknown', point: 'group', code: GROUP_UNKNOWN_CODE };
