@@ -302,8 +302,14 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 
 サブエージェントやワーカーがファイルを書いている worktree で `git stash push`（特に `--include-untracked`）をしない。作業ツリーが HEAD に戻った瞬間にエージェントが自分の差分だけを書き込み、コンパイルできないファイルができ、pop も綺麗に戻らない。基準と比べたいときは `git show HEAD:<file>` か別の worktree で測る。どうしても要るなら全エージェントの完了を待ち、戻すときは `git checkout stash@{0} -- <paths>`（untracked は `git show stash@{0}^3:<path>`）で戻して件数を確かめてから drop する。stash の出力を `/dev/null` に捨てない。
 
-## 3-1 モデルの確認結果ごとの扱い
+## 3-4 失敗したゲートの読み方
 
+（本文中の「3-4」は orchestrate.md の節）
+
+`wait --verify` のログの `GATE <id> FAIL` 行で失敗したゲートを読んでもよい。
+`--task` を付けずに `verify "$WT"` を再実行すると、task に紐づかない別の run になり、全ゲートが走る（scope は SKIP・env-clean は「ベースライン無し」）ので、ここでは再実行しない。
+
+## 3-1 モデルの確認結果ごとの扱い
 - `model ok`: そのまま 3-2 へ
 - 起動のメッセージが exit 99 でも、launch-worker.mjs は画面の model を読み、読めれば先へ進む（`send-init-*.err` に記録）。読めなければ下の UNKNOWN と同じ扱い。先へ進むときは契約の前に入力欄（`capture --json` の `composerState`）を読み、`empty`・`ghost` が 2 回続いたときだけ契約を送る（5 秒おきに 6 回まで読み直す）。入力欄に文字が残っている（遅れて描かれた開始の一言・人の入力）・読めない（`no_composer`・未知の状態・読み取りの失敗・例外を投げた読み・ロールの記録 `roleLaunch` が欠けた読み）ままなら、**消さず・契約を送らず・セッションを止めずに exit 1**（#4476）。`send-init-*.err` と log の `composer NOT CLEAN` の行に、入力欄の先頭（開始の一言の残りとみられるか、別の文字か）と次の手が出る。**人が入力欄を確かめて消し、launch-worker を起動し直す**（起動し直すと launch-worker は最初にセッションを止めるので、残す必要のある文字はその前に控える）。開始の一言を Enter で提出し直さない（提出されていた可能性がある）。`composerState` を返さない古いサーバーでは今までどおり契約へ進む
 - `model UNKNOWN` / `model MISMATCH`（1 回目）: launch-worker.mjs が自分で 1 回だけ起動し直す（契約はまだ送っていない）
@@ -341,7 +347,7 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 この send は `launch-worker.mjs` を通さない。動いているワーカーへの 1 往復の指示で、モデルは起動時に固定済み・契約も作り直さないため。
 
 修正指示は**契約を作り直さない**（契約は Issue 単位の宣言であり、1往復の指摘ではない）。
-指示の反映は、3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。
+指示の反映は、3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 
 ## 4-3 隣の Issue のファイルに及んだ差分
 
