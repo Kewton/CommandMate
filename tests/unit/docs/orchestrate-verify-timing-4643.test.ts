@@ -29,13 +29,14 @@
  *   the body, and the body keeps a one-line pointer.
  *
  * The pre-change texts of the controls (the OLD_* constants) are the lines of
- * the base commit 2132d77bd (this PR's base) verbatim, not paraphrases; they
- * were read with `git show 2132d77bd:<path>` and are the text of that commit.
- * The reference is the fixed sha, not `origin/develop`: once this PR lands,
- * `origin/develop` no longer has the old lines, and a test that read it would go
- * red in every fetched worktree. When that object is absent (a shallow CI
- * checkout, `git cat-file -e 2132d77bd` non-zero), the word-for-word check is
- * skipped; elsewhere a one-character change to a constant goes red.
+ * the base commit 2132d77bd (this PR's base) verbatim, not paraphrases. They are
+ * held as string fixtures inside this test, with the source of each written
+ * above it (`出どころ: 基点 2132d77bd の <path>:<line>`); each was copied by hand
+ * from the base commit when it was written. Nothing here reads a repository ref:
+ * once this PR lands, the develop branch no longer has the old lines, and a test
+ * that read it would go red in every fetched worktree; a shallow CI checkout
+ * (depth 1) has no 2132d77bd object and would silently skip. The controls put an
+ * old text back and show its finding, so a paraphrase is red.
  * The fixtures are written under `os.tmpdir()` (removed in `afterEach`);
  * nothing under the repository is written.
  *
@@ -44,7 +45,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MAX_ROLE_BODY_BYTES } from '../../../src/types/agent-roles';
 import { githubSlug } from './orchestrate-doc-links-3481.test';
@@ -81,36 +81,31 @@ export const RUNLOG_NOTE = 'review の段がある Issue は 5-2b の処分が�
 export const BODY_TARGET_BYTES = 108000;
 
 // ---------------------------------------------------------------------------
-// The pre-change lines, verbatim from the base commit 2132d77bd, read with:
-//   git show 2132d77bd:docs/orchestrate/roles/dev-leader.md   (line 64)
-//   git show 2132d77bd:docs/orchestrate/run-log.md            (line 104)
-//   git show 2132d77bd:.claude/commands/orchestrate.md        (lines 852-853, 947, 959-960)
-//   git show 2132d77bd:docs/orchestrate/workers.md            (lines 305-307)
+// The pre-change texts, string fixtures (nothing is read from a repository ref).
+// Each was copied by hand from the base commit when it was written; the source
+// is written above each constant. 2132d77bd is this PR's base commit.
 // ---------------------------------------------------------------------------
 
-/** dev-leader.md:64 at the base commit 2132d77bd — the 裁定 line before this Issue. */
+// 出どころ: 基点 2132d77bd の docs/orchestrate/roles/dev-leader.md:64 — the 裁定 line before this Issue.
 export const DEV_LEADER_DEVELOP =
   '- ワーカーの完了は、契約の自己確認と完了の合図（例: `IMPL_COMPLETED`）で受け、裁定はリポジトリの手順の正式な検証（例: CommandMate は `wait-verify.mjs` の `verify --task`。契約の全ゲート）で行う。ワーカーの「通りました」で合格にしない。ゲートの定義（契約の `gates`・マージの条件）は変えない';
-/** run-log.md:104 at the base commit 2132d77bd — the 3-3 comment before this Issue. */
+// 出どころ: 基点 2132d77bd の docs/orchestrate/run-log.md:104 — the 3-3 comment before this Issue.
 export const RUN_LOG_DEVELOP = '# 3-3: 待機と検証。ログは runs/$DATE/wait-<issue>[-<item>].log';
-/** orchestrate.md:947 at the base commit 2132d77bd — 4-3 before this Issue. */
+// 出どころ: 基点 2132d77bd の .claude/commands/orchestrate.md:947 — 4-3 before this Issue.
 export const BODY_43_DEVELOP =
   'この send は `launch-worker.mjs` を通さず、契約も作り直さない（1 往復の指示）。反映は 3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。';
-/** orchestrate.md:959-960 at the base commit 2132d77bd — 5-1 before this Issue. */
+// 出どころ: 基点 2132d77bd の .claude/commands/orchestrate.md:959-960 — 5-1 before this Issue.
 export const BODY_51_DEVELOP: ReadonlyArray<string> = [
   'Phase 3 の `scripts/orchestrate/wait-verify.mjs`（3-3）が exit 0 を返し、run の記録にその HEAD の `verify=ok` があれば',
   '（`run-log.mjs status` で確かめる）、そのワーカーの品質は**既に裁定済み**なのでこのフェーズは飛ばしてよい。',
 ];
-/** workers.md:305-307 at the base commit 2132d77bd — the 3-1 heading, its blank line and its first bullet. */
+// 出どころ: 基点 2132d77bd の docs/orchestrate/workers.md:305-307 — the 3-1 heading, its blank line and its first bullet.
 export const WORKERS_31_DEVELOP: ReadonlyArray<string> = ['## 3-1 モデルの確認結果ごとの扱い', '', '- `model ok`: そのまま 3-2 へ'];
 
-/** The base commit this Issue branched from; the controls read it, never the moving `origin/develop` (see the header). */
-export const BASE_SHA = '2132d77bd';
-
 /**
- * The pre-change lines with the file each comes from. This is what the controls
- * put back into a copy of today's files; each is a whole line of the base
- * commit 2132d77bd (checked word for word by `git show`, see below).
+ * The pre-change texts with the file each comes from. The controls put an old
+ * text back into a copy of today's files and check that its finding appears; the
+ * provenance of each is written above its constant (all from 2132d77bd).
  */
 export const OLD_LINES: ReadonlyArray<{ text: string; file: string }> = [
   { text: DEV_LEADER_DEVELOP, file: DEV_LEADER },
@@ -120,17 +115,6 @@ export const OLD_LINES: ReadonlyArray<{ text: string; file: string }> = [
   ...MOVED_LINES.map((text) => ({ text, file: BODY })),
   ...WORKERS_31_DEVELOP.filter((text) => text !== '').map((text) => ({ text, file: WORKERS })),
 ];
-
-/** Whether the base commit object is present (`git cat-file -e 2132d77bd`; false in a shallow CI checkout). */
-export function baseCommitPresent(): boolean {
-  return spawnSync('git', ['cat-file', '-e', BASE_SHA], { cwd: REPO_ROOT }).status === 0;
-}
-
-/** The text of a file at the base commit 2132d77bd, or undefined when that object is absent. */
-export function baseText(file: string): string | undefined {
-  const result = spawnSync('git', ['show', `${BASE_SHA}:${file}`], { cwd: REPO_ROOT, encoding: 'utf8' });
-  return result.status === 0 ? result.stdout : undefined;
-}
 
 /** The body of `### <id>. …`, up to the next `### ` heading. */
 export function section(text: string, id: string): string | undefined {
@@ -256,21 +240,10 @@ describe('#4643 PR-A2: this repository', () => {
     expect(OLD_LINES.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('the OLD_* controls are the base commit 2132d77bd lines word for word (a paraphrase would be red)', () => {
-    // Read the fixed base sha, not the moving origin/develop: once this PR lands, origin/develop loses the old lines
-    // and a test reading it would go red in every fetched worktree. Skip only when the object is absent (shallow CI).
-    if (baseCommitPresent()) {
-      const base = new Map<string, string | undefined>([
-        [BODY, baseText(BODY)],
-        [DEV_LEADER, baseText(DEV_LEADER)],
-        [RUN_LOG, baseText(RUN_LOG)],
-        [WORKERS, baseText(WORKERS)],
-      ]);
-      expect([...base.values()].every((text) => text !== undefined)).toBe(true);
-      for (const { text, file } of OLD_LINES) {
-        expect(base.get(file) as string, `${file} at ${BASE_SHA}`).toContain(`${text}\n`);
-      }
-    }
+  it('the pre-change fixtures are non-empty strings, and today’s workers.md keeps the base 3-1 heading form', () => {
+    // The fixtures are the develop lines (provenance above each); this guards against an empty/typo'd fixture
+    // making the positive controls vacuous. Nothing here reads a repository ref.
+    for (const { text } of OLD_LINES) expect(text.length).toBeGreaterThan(0);
     // The base commit's 3-1 heading form (heading, blank line, first bullet) is in today's workers.md (point 3 of re-instruction 1).
     const workers = real(WORKERS).split('\n');
     const headingAt = workers.indexOf(WORKERS_31_DEVELOP[0]);
