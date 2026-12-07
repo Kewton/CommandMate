@@ -959,9 +959,10 @@ review の段がある Issue は処分が閉じた後の 1 回だけ流す（doc
 
 ### 5-1. 検証ゲートの実行
 
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
+
 Phase 3 の `scripts/orchestrate/wait-verify.mjs`（3-3）が exit 0 を返し、run の記録にその HEAD の `verify=ok` があれば
 （`run-log.mjs status` で確かめる）、そのワーカーの品質は**既に裁定済み**なのでこのフェーズは飛ばしてよい。
-review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 契約無しで委任した場合（`--contract` が使えない CLI など）だけ、オーケストレーターが直接ゲートを回し、結果を run の記録に書く:
 
 ```bash
