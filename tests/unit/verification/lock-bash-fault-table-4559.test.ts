@@ -5,8 +5,7 @@
  * no shell error, no temporary left (but its own .owner-<token>, gone with the release), the row's rule or the JS's
  * answer, the naming. The completeness checks of design §3 run first, each with its negative control.
  *
- * Rows that differ from the JS only as KNOWN_DIVERGENCE says (list-queue#1, before PR-3a2 #4796) pass as known; the
- * leader's rebase after #4796 takes that entry out.
+ * KNOWN_DIVERGENCE is empty since the rebase onto PR-3a2 (#4796): the list-queue#1 rows match the JS.
  */
 import fs from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
@@ -105,8 +104,8 @@ describe('#4559 the bash fault table: completeness (design §3)', () => {
     }
   });
 
-  it('KNOWN_DIVERGENCE is the working-only list-queue entry (and the D5 self, now never matching)', () => {
-    expect(KNOWN_DIVERGENCE.map((k) => k.entry)).toEqual(['lock_release_as_head', '*']);
+  it('KNOWN_DIVERGENCE is empty (after PR-3a2 #4796): every row is compared with the JS as it is', () => {
+    expect(KNOWN_DIVERGENCE).toEqual([]);
   });
 });
 
@@ -118,7 +117,7 @@ describe('#4559 the bash fault table: the rows (k = 1 and the last k)', () => {
   it.each(rows.map((r) => [rowKey(r), r] as const))('%s', (_key, r) => {
     const x = runRow(r);
     expect(
-      x.failures.filter((f) => f.kind !== 'known'),
+      x.failures,
       JSON.stringify(x.bash),
     ).toEqual([]);
   });

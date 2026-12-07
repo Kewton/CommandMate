@@ -808,25 +808,15 @@ export function rowsOf(entry: string, reach: Map<string, number>, ks: 'ends' | '
 }
 
 /**
- * The working-only named divergences from the JS of this tree (redirect 9/10): taken out by the leader's rebase after
- * PR-3a2 is merged; never in the tree that is merged.
+ * The named divergences from the JS (redirect 9/10): empty since the rebase onto PR-3a2 (#4796, 064cde77e) — the
+ * list-queue#1 rows (takeTicket read the queue again and named nothing) and the D5 self now match the JS (redirect 18).
+ * A new entry is a divergence to report, never a row to pass.
  */
 export const KNOWN_DIVERGENCE: Array<{
   entry: string;
   when: (r: FaultRow) => boolean;
   why: string;
-}> = [
-  {
-    entry: 'lock_release_as_head',
-    when: () => false,
-    why: 'D5 self: JS releaseAsHead judges the <lock> without the self rule (fixed by PR-3a2)',
-  },
-  {
-    entry: '*',
-    when: (r) => r.point === 'list-queue',
-    why: 'JS takeTicket lists the queue again and names nothing (before PR-3a2 B, 340a49f1e)',
-  },
-];
+}> = [];
 
 // ------------------------------------------------------------------------------------------- the rows' rules
 

@@ -30,11 +30,11 @@ const KV: KvCodec = loadKvCodec(REPO);
 /** Runs `body` in bash with machine-lock.sh loaded and the kv codec on; one JSON line per `emit`. */
 function bash(body: string, env: Record<string, string> = {}): string[] {
   const home = fs.mkdtempSync(path.join(BASE, 'h-'));
-  const r = spawnSync(
-    '/bin/bash',
-    ['-c', `. "$CM_T_ML" || exit 90; machine_lock_load || exit 91; machine_lock_use_kv_codec\n${body}`],
-    { env: { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: home, LANG: 'C', CM_VERIFY_LOCK_ROOT: path.join(home, 'locks'), CM_T_ML: ML, ...env }, encoding: 'utf8', timeout: 60_000 },
-  );
+  const r = spawnSync('/bin/bash', ['-c', `. "$CM_T_ML" || exit 90; machine_lock_load || exit 91; machine_lock_use_kv_codec\n${body}`], {
+    env: { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: home, LANG: 'C', CM_VERIFY_LOCK_ROOT: path.join(home, 'locks'), CM_T_ML: ML, ...env },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
   if (r.status !== 0) throw new Error(`bash exit ${r.status}: ${r.stderr}`);
   return r.stdout.split('\n').filter(Boolean);
 }
@@ -51,29 +51,65 @@ const READ: Record<string, { bashVar: string; ts: (r: Record<string, unknown>) =
   v: { bashVar: 'LPO_V', ts: (r) => r.v ?? null, bash: (v) => (/^[0-9]+$/.test(v) ? Number(v) : null) },
   g: { bashVar: 'LPO_G', ts: (r) => r.g ?? null, bash: (v) => (/^[0-9]+$/.test(v) ? Number(v) : null) },
   tomb: { bashVar: 'LPO_TOMB', ts: (r) => r.tomb ?? null, bash: (v) => (v === '1' ? 1 : null) },
-  pgid: { bashVar: 'LPO_PGID', ts: (r) => (!('pgid' in r) ? null : Number.isNaN(r.pgid) ? 'invalid' : r.pgid), bash: (v, rc) => (rc === 2 ? 'invalid' : v === '' ? null : Number(v)) },
+  pgid: {
+    bashVar: 'LPO_PGID',
+    ts: (r) => (!('pgid' in r) ? null : Number.isNaN(r.pgid) ? 'invalid' : r.pgid),
+    bash: (v, rc) => (rc === 2 ? 'invalid' : v === '' ? null : Number(v)),
+  },
 };
 /** Per key: the two lines of each case — an empty first line then a value, and a value then another. */
 const PAIRS: Record<string, [[string, string], [string, string]]> = {
-  pid: [['', '42'], ['41', '42']],
-  host: [['', 'other-host'], ['host-a', 'host-b']],
-  token: [['', 'T2'], ['T1', 'T2']],
-  lstart: [['', 'Mon Dec  7 10:00:00 2026'], ['Mon Dec  7 10:00:00 2026', 'Tue Dec  8 10:00:00 2026']],
-  started_at: [['', '2026-12-07T01:00:00Z'], ['2026-12-07T01:00:00Z', '2026-12-07T02:00:00Z']],
-  v: [['', '1'], ['1', '2']],
-  g: [['', '5'], ['5', '7']],
-  tomb: [['', '1'], ['0', '1']],
-  pgid: [['', '7'], ['7', '8']],
+  pid: [
+    ['', '42'],
+    ['41', '42'],
+  ],
+  host: [
+    ['', 'other-host'],
+    ['host-a', 'host-b'],
+  ],
+  token: [
+    ['', 'T2'],
+    ['T1', 'T2'],
+  ],
+  lstart: [
+    ['', 'Mon Dec  7 10:00:00 2026'],
+    ['Mon Dec  7 10:00:00 2026', 'Tue Dec  8 10:00:00 2026'],
+  ],
+  started_at: [
+    ['', '2026-12-07T01:00:00Z'],
+    ['2026-12-07T01:00:00Z', '2026-12-07T02:00:00Z'],
+  ],
+  v: [
+    ['', '1'],
+    ['1', '2'],
+  ],
+  g: [
+    ['', '5'],
+    ['5', '7'],
+  ],
+  tomb: [
+    ['', '1'],
+    ['0', '1'],
+  ],
+  pgid: [
+    ['', '7'],
+    ['7', '8'],
+  ],
 };
 const CASES = Object.entries(PAIRS).flatMap(([key, pairs]) =>
-  pairs.map(([a, b], i) => ({ key, name: `${key}: ${i === 0 ? 'an empty first line, then a value' : 'a value, then another'}`, text: [...(key === 'pid' ? [] : ['pid=1']), `${key}=${a}`, `${key}=${b}`].join('\n') })),
+  pairs.map(([a, b], i) => ({
+    key,
+    name: `${key}: ${i === 0 ? 'an empty first line, then a value' : 'a value, then another'}`,
+    text: [...(key === 'pid' ? [] : ['pid=1']), `${key}=${a}`, `${key}=${b}`].join('\n'),
+  })),
 );
 
 describe('kv: the same key twice — bash reads what the TS KV_CODEC.parse reads (the first line, F10)', () => {
   const vars = Object.values(READ).map((r) => r.bashVar);
   const bashRead = (() => {
     const body = CASES.map(
-      (c) => `lock_parse_owner_text "$(printf '%b' ${JSON.stringify(c.text)})"; rc=$?; [ "$LPO_HOST" = "$LOCK_HOST" ] && LPO_HOST='<self>'; printf '{"rc":%s${vars.map((v) => `,"${v}":"%s"`).join('')}}\\n' "$rc" ${vars.map((v) => `"$${v}"`).join(' ')}`,
+      (c) =>
+        `lock_parse_owner_text "$(printf '%b' ${JSON.stringify(c.text)})"; rc=$?; [ "$LPO_HOST" = "$LOCK_HOST" ] && LPO_HOST='<self>'; printf '{"rc":%s${vars.map((v) => `,"${v}":"%s"`).join('')}}\\n' "$rc" ${vars.map((v) => `"$${v}"`).join(' ')}`,
     ).join('\n');
     return bash(body).map((l) => JSON.parse(l) as Record<string, string | number>);
   })();
@@ -84,6 +120,30 @@ describe('kv: the same key twice — bash reads what the TS KV_CODEC.parse reads
     const keys = [...new Set([...reader.matchAll(/(?:^|[\s|])([a-z_]+)=\*(?=[|)])/gm)].map((m) => m[1]))].sort();
     expect(keys).toEqual(Object.keys(READ).sort());
     expect(CASES).toHaveLength(keys.length * 2);
+  });
+
+  it("G5: the reader's case arms are the table's keys — the dispatch's patterns and the value arms, counted from the case", () => {
+    const src = fs.readFileSync(ML, 'utf8');
+    const reader = /\n {2}lock_parse_owner_text\(\) \{[\s\S]*?\n {2}\}\n/.exec(src)?.[0] ?? '';
+    const block = (head: string): string[] => {
+      const at = reader.indexOf(head);
+      expect(at, head).toBeGreaterThan(0);
+      return reader
+        .slice(at + head.length, reader.indexOf('esac', at))
+        .split('\n')
+        .map((l) => /^\s*([^\s()][^()]*)\)/.exec(l)?.[1])
+        .filter((x): x is string => x !== undefined);
+    };
+    // the dispatch: every pattern but the catch-all is a key the table reads (pgid=* read first-only on its own arm)
+    const dispatch = block('case "$lpo_line" in')
+      .flatMap((a) => a.split('|'))
+      .filter((a) => a !== '*');
+    // the value arms: one per key but pgid (read in the dispatch)
+    const valueArms = block('case "$lpo_key" in');
+    const tableKeys = Object.keys(READ).sort();
+    expect(dispatch.map((a) => a.replace(/=\*$/, '')).sort()).toEqual(tableKeys);
+    expect([...valueArms, 'pgid'].sort()).toEqual(tableKeys);
+    expect(dispatch.length).toBe(tableKeys.length);
   });
 
   it.each(CASES.map((c, i) => [c.name, i] as const))('%s', (_name, i) => {
@@ -107,10 +167,17 @@ const keysTwice = (text: string): string[] => {
 
 describe('kv: the writers never write a key twice', () => {
   const combos: Array<{ pgid: string; g: string; tomb: string; extra: string }> = [];
-  for (const pgid of ['', '7']) for (const g of ['', '3']) for (const tomb of ['', '1']) for (const extra of ['', 'label=uat\nlstart=Mon Dec  7 10:00:00 2026\nrun_dir=/r']) combos.push({ pgid, g, tomb, extra });
+  for (const pgid of ['', '7'])
+    for (const g of ['', '3'])
+      for (const tomb of ['', '1']) for (const extra of ['', 'label=uat\nlstart=Mon Dec  7 10:00:00 2026\nrun_dir=/r']) combos.push({ pgid, g, tomb, extra });
 
   it('bash lock_format_owner: with and without pgid, g, tomb and the caller’s lines', () => {
-    const body = combos.map((c) => `LOCK_OWNER_EXTRA=${JSON.stringify(c.extra)}; LOCK_OWNER_EXTRA=$(printf '%b' "$LOCK_OWNER_EXTRA"); lock_format_owner 123 T 1765000000000 "${c.pgid}" "${c.g}" "${c.tomb}" | tr '\\n' '\\t'; echo`).join('\n');
+    const body = combos
+      .map(
+        (c) =>
+          `LOCK_OWNER_EXTRA=${JSON.stringify(c.extra)}; LOCK_OWNER_EXTRA=$(printf '%b' "$LOCK_OWNER_EXTRA"); lock_format_owner 123 T 1765000000000 "${c.pgid}" "${c.g}" "${c.tomb}" | tr '\\n' '\\t'; echo`,
+      )
+      .join('\n');
     const out = bash(body);
     expect(out).toHaveLength(combos.length);
     out.forEach((line, i) => expect({ combo: combos[i], twice: keysTwice(line.replace(/\t/g, '\n')) }).toEqual({ combo: combos[i], twice: [] }));
@@ -129,14 +196,19 @@ describe('kv: the writers never write a key twice', () => {
 
   const RESERVED_BASH = ['pid', 'host', 'token', 'started_at', 'pgid', 'v', 'g', 'tomb', 'done', 'acquiredAt'];
   it('bash: a reserved key in the caller’s lines is refused (lock_owner_extra_reserved), g and tomb included; a second lstart too', () => {
-    const body = [...RESERVED_BASH.map((k) => `LOCK_OWNER_EXTRA=$(printf 'label=x\\n${k}=5'); lock_owner_extra_reserved || echo none`), `LOCK_OWNER_EXTRA=$(printf 'lstart=a\\nlstart=b'); lock_owner_extra_reserved || echo none`, `LOCK_OWNER_EXTRA=$(printf 'label=x\\nlstart=a'); lock_owner_extra_reserved || echo none`].join('\n');
+    const body = [
+      ...RESERVED_BASH.map((k) => `LOCK_OWNER_EXTRA=$(printf 'label=x\\n${k}=5'); lock_owner_extra_reserved || echo none`),
+      `LOCK_OWNER_EXTRA=$(printf 'lstart=a\\nlstart=b'); lock_owner_extra_reserved || echo none`,
+      `LOCK_OWNER_EXTRA=$(printf 'label=x\\nlstart=a'); lock_owner_extra_reserved || echo none`,
+    ].join('\n');
     expect(bash(body)).toEqual([...RESERVED_BASH, 'lstart', 'none']);
   });
 
   it('JS: RESERVED_OWNER_FIELDS has g and tomb, and an acquisition with either in ownerFields is refused before anything is written', () => {
     const reserved = (lockSync as unknown as { RESERVED_OWNER_FIELDS: string[] }).RESERVED_OWNER_FIELDS;
     expect(reserved).toEqual(expect.arrayContaining(['g', 'tomb', 'pgid', 'v', 'pid', 'host', 'token', 'started_at', 'lstart', 'done', 'acquiredAt']));
-    const acquire = (lockSync as unknown as { acquireMachineLockSync: (n: string, o: Record<string, unknown>) => { acquired: boolean; unknown?: { point: string } } }).acquireMachineLockSync;
+    const acquire = (lockSync as unknown as { acquireMachineLockSync: (n: string, o: Record<string, unknown>) => { acquired: boolean; unknown?: { point: string } } })
+      .acquireMachineLockSync;
     for (const key of ['g', 'tomb']) {
       const root = fs.mkdtempSync(path.join(BASE, 'j-'));
       const r = acquire('x', { root, timeoutMs: 0, warn: () => {}, ownerFields: { [key]: 5 } });
