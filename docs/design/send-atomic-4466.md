@@ -403,6 +403,7 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | PR1b 新しい route | `send-operation`（S0〜S4）、能力 `send-operation-v1`、#4479（名簿の登録の判定を S2 へ） | §6.1 の (i) の行が緑、§6.3 の変異で赤。PR1b を revert すると、能力が消えて CLI（PR2）が H3 の扱いに戻る。それを PR2 の試験に入れる |
 | PR2 CLI | `send` を新しい route へ（書き込みのフラグを伴うとき）、能力の確認、古いサーバーの扱い（H3）、docs（§5.1 の一覧） | §6.2・(ii) の行が緑。PR2 を revert しても PR1 は安全（呼び手が無い） |
 | PR3（後で） | 冪等（`operationKey`）の表と migration、起動の時の照合（§4.4）。`POST /instances/roles` の既存の冪等の key（`instances/roles/route.ts:158-161`）を参考にする | 同じ key の再送で行が 1 つ。migration は戻しにくいので、追加の表だけにする |
+| PR3 の前提（#4714 の記録） | 今の送信の操作の鍵（#4673・#4684）は、`/respond` だけ鍵が worktree の確認より前（`/respond` は worktree の行を確かめる前に鍵を取り、他の route は確かめの後で取る）。worktree の行が消えた後の同じ鍵の再送は、`/respond` 以外では 404 で再掲されない | — |
 
 - 直列: #4473 → #4420 → PR0 → PR1a → PR1b → PR2
 - #4420 の往復の数え方（同期）は PR1a の切り出しの対象に入る

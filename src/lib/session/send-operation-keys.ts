@@ -99,8 +99,17 @@ function scopeOf(worktreeId: string, operationKey: SendOperationKey): string {
   return `${worktreeId}\0${operationKey}`;
 }
 
-/** JSON with every object's keys in order, so the same fields give the same text. */
+/**
+ * JSON with every object's keys in order, so the same fields give the same text.
+ *
+ * Issue #4714: a number that is not finite (a body's `1e400` is Infinity once parsed) is written as JS
+ * writes it — `Infinity`, `-Infinity`, text JSON never produces — and not as `JSON.stringify` writes it
+ * (`null`), so it is never another value's fingerprint. Every other value's text is unchanged (the keys
+ * already held by a running server still match their resends). `-0` stays `0`; NaN cannot come from JSON
+ * and is left as it was.
+ */
 function stableJson(value: unknown): string {
+  if (value === Infinity || value === -Infinity) return String(value);
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;
