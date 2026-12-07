@@ -1055,6 +1055,12 @@ export interface BashRowRule {
   /** as-core: the core's entry, and the product's word for each of the core's answers (lib.sh's PRODUCT_LOCK_RESULT) */
   core?: string;
   words?: Readonly<Record<string, string>>;
+  /** read-again: a row whose unknown is named passes by the naming (redirect 22: the poll's listing, named or read again) */
+  orNamed?: boolean;
+  /** read-again: the value that is the point's evidence of the resolved reading, not an unknown (default ESRCH: kill -0) */
+  evidence?: string;
+  /** the code the rule rests on, pinned by function and text */
+  anchors?: readonly SourceAnchor[];
 }
 const GONE_UNREADABLE =
   (path: RegExp) =>
@@ -1171,6 +1177,33 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     sources: ['docs/design/verify-lock-holder-group-4288.md `group` row (空と読まない)', 'docs/design/machine-lock-generation-4559.md:381 (the read again)'],
   },
   {
+    entries: ['lock_wait_head'],
+    points: ['list-queue'],
+    kind: 'read-again',
+    orNamed: true,
+    // a queue that is not there is no queue (lock_obs_list reads ENOENT as listed, empty): the resolved run
+    evidence: 'ENOENT',
+    why: "Redirect 22 (the heavy table's k = 2): lock_wait_head's listing of the queue is per poll — a failed one is noted (lock_note_unknown) and that poll is not the head (design `list-queue` row: その周回は先頭にならない); the next poll clears LOCK_UNKNOWN and lists again. When a later listing reads, the wait ends as without the fault and nothing is left unknown — as the JS's D5 (lock_release_as_head's row list-queue#2, JS released|null) and the acquisition's wait (lock_acquire list-queue#2, JS acquired|null). So a row is named, or read again (more listings) to the resolved answer",
+    sources: [
+      'docs/design/verify-lock-holder-group-4288.md `list-queue` row (札が無いと読まない: その周回は先頭にならない)',
+      '.claude/skills/cmate-verify/scripts/verify-run.sh lock_wait_head (LOCK_UNKNOWN="" per poll; lock_note_unknown list-queue)',
+    ],
+    anchors: [
+      { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_wait_head', text: 'LOCK_UNKNOWN=""', near: 'while :; do' },
+      { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_wait_head', text: 'lock_note_unknown list-queue "$lwh_queue" "$LOL_CODE"' },
+      { file: 'docs/design/verify-lock-holder-group-4288.md', text: '| `list-queue` | bash・TS・同期 JS |' },
+    ],
+  },
+  {
+    entries: ['product_lock_recover_only'],
+    points: ['list-queue'],
+    kind: 'as-core',
+    core: 'lock_recover_only',
+    why: "Redirect 22 (the heavy table's k = 2): product_lock_recover_only's listings are lock_recover_only's under lib.sh (as product_lock_acquire's, R4): the answer, the unknown and the disk are the core's, whose row the JS's pair checks (lock_recover_only list-queue#2: bash removed|null = JS removed|null — the head's poll lists again)",
+    sources: ['scripts/agent-health/product/lib.sh product_lock_recover_only', 'docs/design/verify-lock-holder-group-4288.md `list-queue` row'],
+    anchors: [{ file: 'docs/design/verify-lock-holder-group-4288.md', text: '| `list-queue` | bash・TS・同期 JS |' }],
+  },
+  {
     entries: ['product_lock_recover_only'],
     points: ['rename-aside', 'recover-owner'],
     kind: 'as-core',
@@ -1206,6 +1239,34 @@ export function resolvedRun(entry: string): Run {
   return x;
 }
 const sameRun = (x: Answer, y: Answer): boolean => x.result === y.result && JSON.stringify(x.disk) === JSON.stringify(y.disk);
+
+/**
+ * A row of an entry without a JS pair, read by its bash rule: null when it holds, else what failed. `res` is the run the
+ * rule compares with (the core entry's run of the same fault for as-core, the entry's run without a fault otherwise).
+ */
+export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run): string | null {
+  const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
+  switch (brule.kind) {
+    case 'non-blocking':
+      return sameRun(b, res) ? null : `non-blocking: ${got} resolved ${res.result} ${JSON.stringify(res.disk)}`;
+    case 'read-again': {
+      // redirect 22: where the rule allows it, a row whose unknown is named passes as the naming check passes it; one
+      // not named must have been read again to the resolved answer (never an unknown dropped without a new read)
+      if (brule.orNamed && bashNamed(b, r.point, r.code)) return null;
+      // the point's evidence of the resolved reading (ESRCH: kill -0's group is empty; ENOENT: no queue, the listing is
+      // empty) is no unknown: the run is the resolved one, not read again
+      const again = r.code === (brule.evidence ?? 'ESRCH') ? true : (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0);
+      return sameRun(b, res) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
+    }
+    case 'as-core':
+      return sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) && b.unknown === res.unknown
+        ? null
+        : `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}`;
+    case 'form':
+      // the naming check's scope (EIO, a value every point reads as unknown): the form takes its place
+      return r.code !== 'EIO' || brule.form?.(b, r) ? null : `form: ${got}`;
+  }
+}
 
 // ------------------------------------------------------------------------------------------- one row, run and checked
 
@@ -1263,25 +1324,8 @@ export function runRow(r: FaultRow): RowResult {
     }
   } else if (brule) {
     const res = brule.kind === 'as-core' ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${r.k}=${r.code}`) : resolvedRun(r.entry);
-    const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
-    switch (brule.kind) {
-      case 'non-blocking':
-        if (!sameRun(b, res)) f.push({ kind: 'rule', detail: `non-blocking: ${got} resolved ${res.result} ${JSON.stringify(res.disk)}` });
-        break;
-      case 'read-again':
-        // ESRCH is kill -0's evidence that the group is empty (the resolved reading): the run is the resolved one, not read again
-        if (!sameRun(b, res) || (r.code !== 'ESRCH' && (b.reach.get(r.point) ?? 0) <= (res.reach.get(r.point) ?? 0)))
-          f.push({ kind: 'rule', detail: `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}` });
-        break;
-      case 'as-core':
-        if (!sameRun(b, { ...res, result: brule.words?.[res.result] ?? res.result }) || b.unknown !== res.unknown)
-          f.push({ kind: 'rule', detail: `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}` });
-        break;
-      case 'form':
-        // the naming check's scope (EIO, a value every point reads as unknown): the form takes its place
-        if (r.code === 'EIO' && !brule.form?.(b, r)) f.push({ kind: 'rule', detail: `form: ${got}` });
-        break;
-    }
+    const why = judgeBashRow(brule, r, b, res);
+    if (why) f.push({ kind: 'rule', detail: why });
   } else if (r.code === 'EIO' && !bashNamed(b, r.point, r.code)) {
     f.push({ kind: 'unnamed', detail: `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}` });
   }

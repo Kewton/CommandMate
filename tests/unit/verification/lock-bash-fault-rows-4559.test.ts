@@ -12,6 +12,7 @@ import {
   bashRuleOf,
   END_WORD_MAP,
   HOLDING_KEPT,
+  judgeBashRow,
   judgeRow,
   jsSpan,
   ownOwnerTmp,
@@ -189,6 +190,37 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     expect(daily).toMatch(/fail_sync "handoff-failed stage=ack"/);
   });
 
+  it("redirect 22: lock_wait_head's poll listing is named or read again to the resolved answer; negative controls", () => {
+    const rule = bashRuleOf({ entry: 'lock_wait_head', point: 'list-queue' });
+    expect(rule).toMatchObject({ kind: 'read-again', orNamed: true, evidence: 'ENOENT' });
+    expect((rule?.anchors ?? []).length).toBeGreaterThan(0);
+    const r = { ...row('lock_wait_head', 'list-queue'), k: 2 };
+    const res = run({ result: 'rc0', reach: new Map([['list-queue', 3]]) });
+    // the heavy table's row: the next poll read it, the wait ended as without the fault
+    expect(judgeBashRow(rule!, r, run({ result: 'rc0', reach: new Map([['list-queue', 5]]) }), res)).toBeNull();
+    // named (k = 1, the budget ends on it): the naming passes it
+    expect(judgeBashRow(rule!, r, run({ result: 'rc1', unknown: 'list-queue EIO', reach: new Map([['list-queue', 1]]) }), res)).toBeNull();
+    // not named and not read again (the unknown dropped): red
+    expect(judgeBashRow(rule!, r, run({ result: 'rc0', reach: new Map([['list-queue', 3]]) }), res)).toMatch(/^read-again: /);
+    // not named, read again, but another answer: red
+    expect(judgeBashRow(rule!, r, run({ result: 'rc1', reach: new Map([['list-queue', 5]]) }), res)).toMatch(/^read-again: /);
+    // ENOENT (no queue) is the resolved reading: the resolved run, no new read needed — and another answer is red
+    expect(judgeBashRow(rule!, { ...r, code: 'ENOENT' }, run({ result: 'rc0', reach: new Map([['list-queue', 3]]) }), res)).toBeNull();
+    expect(judgeBashRow(rule!, { ...r, code: 'ENOENT' }, run({ result: 'rc1', reach: new Map([['list-queue', 3]]) }), res)).toMatch(/^read-again: /);
+    // the rule is the poll's listing of lock_wait_head only: not the other read-again rows, not lock_take_ticket
+    expect(bashRuleOf({ entry: 'lock_drain_group', point: 'group' })?.orNamed).toBeUndefined();
+    expect(bashRuleOf({ entry: 'lock_take_ticket', point: 'list-queue' })?.kind).toBe('form');
+  });
+
+  it("redirect 22: product_lock_recover_only's listings are the core's (as-core); negative control: an unknown dropped", () => {
+    const rule = bashRuleOf({ entry: 'product_lock_recover_only', point: 'list-queue' });
+    expect(rule).toMatchObject({ kind: 'as-core', core: 'lock_recover_only' });
+    const r = { ...row('product_lock_recover_only', 'list-queue'), k: 2 };
+    const core = run({ result: 'removed', disk: ['g<N> D open -> D dead'] });
+    expect(judgeBashRow(rule!, r, run({ result: 'removed', disk: ['g<N> D open -> D dead'] }), core)).toBeNull();
+    expect(judgeBashRow(rule!, r, run({ result: 'removed', disk: ['g<N> D open -> D dead'] }), { ...core, result: 'not-head', unknown: 'list-queue EIO' })).toMatch(/^as-core /);
+  });
+
   it("run_lock_set_pid's stages are the design rows' (handoff-read is stage token, R9)", () => {
     for (const [point, stage] of Object.entries(SET_PID_STAGE)) {
       const line = design.split('\n').find((l) => l.startsWith(`| \`${point}\` |`) || l.startsWith(`| \`${point}\`（run-lock.sh） |`)) ?? '';
@@ -240,7 +272,7 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
 
 describe('the sources the rows rest on are pinned by function and text (redirect 17 (1))', () => {
   it('every anchor of the mapping and the rules is one line of its function', () => {
-    const all = [...END_WORD_MAP.flatMap((m) => [m.anchors.bash, m.anchors.js]), ...ROW_RULES.flatMap((r) => r.anchors ?? [])];
+    const all = [...END_WORD_MAP.flatMap((m) => [m.anchors.bash, m.anchors.js]), ...ROW_RULES.flatMap((r) => r.anchors ?? []), ...BASH_ROW_RULES.flatMap((r) => r.anchors ?? [])];
     expect(all.length).toBeGreaterThan(10);
     for (const r of ROW_RULES) if (r.kind !== 'reread' || r.entry === 'lock_release') expect((r.anchors ?? []).length, `${r.kind} ${r.entry}`).toBeGreaterThan(0);
     for (const a of all) expect(resolveAnchor(a), JSON.stringify(a)).toHaveProperty('line');
