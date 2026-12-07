@@ -1,0 +1,121 @@
+/**
+ * #4559 PR-3b (redirect 7, 11, 17 (3)): the generator of the bash fault tables and their completeness checks (design v4
+ * §3), shared by the normal table (lock-bash-fault-table-4559.test.ts: k = 1 and the last k) and the heavy one
+ * (lock-bash-fault-table-full-4559.test.ts: every k). Every check takes the enumeration it reads, so its negative
+ * control runs it on an enumeration of a changed copy of the source.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { ENUM_FILES, type Enumeration } from './lock-bash-fault-enum-4559';
+import { independentValues } from './lock-bash-fault-values-4559';
+import { scanObservationPoints } from './lock-observation-scan-4288';
+import { BASH_SCENARIOS, ENUM, REPO, resolvedRun, rowsOf, valuesOf, type FaultRow, type Scene } from './lock-bash-fault-rows-4559';
+
+/**
+ * The entries the JS has no pair for (design v4 §2.4.5, R1; §3 (j)), each with why. Their rows are read by the bash
+ * rules (BASH_ROW_RULES) and the naming check, not by a difference from the JS.
+ */
+export const BASH_ONLY: Readonly<Record<string, string>> = {
+  lock_cleanup_on_exit: "verify-run.sh's EXIT trap: the JS has no trap (a handle's release is its caller's)",
+  lock_process_undrained: "the trap's release of a lock whose gate's group did not drain (§2.5): the JS holds no gate's group",
+  lock_release_own_gone: "an inner step of bash's release (its own moved-aside records, §2.7 row 7); the JS's release() does it inside",
+  lock_recover_judged: "bash's recovery step under D5 / D6 / the head (one call per judged record); the JS's recoverJudged is inside its entries",
+  lock_reclaim_gone: "bash's reclaim of a moved-aside record judged gone (§2.7 rows 4 and 7): inside the JS's settle, not an entry",
+  lock_ticket_retirable: "bash's per-ticket judgement (a file and a clock); the JS's ticketRetirable takes no file and observes nothing itself",
+  lock_take_ticket: "bash's ticket step (link at max+1): the JS's takeTicket is inside its acquisition",
+  lock_collect_garbage: "bash's ticket clean-up after taking: the JS's is inside its acquisition",
+  lock_drain_group: "the gate's group drain (TERM, grace, KILL): the JS runs no gate",
+  lock_stop_gate: "the trap's stop of the gate's group: the JS runs no gate",
+  lock_wait_head: "bash's wait for the queue's head: the JS's wait is inside its acquisition's generator",
+  lock_child_wait: "the handed child's wait for <go> (UAT / daily): a bash child only",
+  run_lock_set_pid: "UAT's hand-off to the child's group with its stages (§4.5): the TS run-lock hands nothing over",
+  product_lock_acquire: "scripts/agent-health/product/lib.sh: the core under lib.sh, its rows compared with the core's (as-core) or by its forms",
+  product_lock_release: 'lib.sh: the core under lib.sh (as above)',
+  product_lock_recover_only: 'lib.sh: the core under lib.sh (as above)',
+};
+
+/** (a) An entry of the enumeration not in the table: it reaches no observation point (machine: no site). */
+export const notEntry = (e: Enumeration): string[] =>
+  e.rows
+    .filter((r) => r.sites.length === 0)
+    .map((r) => r.entry)
+    .sort();
+
+/** (a) the entries left without a scene and without NOT_ENTRY, and the scenes of entries that are not entries (or reach nothing) */
+export function checkEntries(e: Enumeration, scenes: Readonly<Record<string, Scene>>): string[] {
+  const out: string[] = [];
+  const not = new Set(notEntry(e));
+  for (const r of e.rows) if (!scenes[r.entry] && !not.has(r.entry)) out.push(`no scene: ${r.entry}`);
+  for (const s of Object.keys(scenes)) {
+    const r = e.rows.find((x) => x.entry === s);
+    if (!r) out.push(`a scene of no entry: ${s}`);
+    else if (not.has(s)) out.push(`a scene of an entry that reaches nothing: ${s}`);
+  }
+  return out.sort();
+}
+
+/** (c) the non-literal points left unresolved */
+export const unresolved = (e: Enumeration): string[] => e.dyn.filter((d) => d.unresolved.length || !d.resolved.length).map((d) => `${d.fn}:${d.line} ${d.op}`);
+
+/** (g) the text the enumerator reads: verify-run.sh's lock section and the three loaders */
+export function enumeratedText(source: Partial<Record<string, string>> = {}): string {
+  return Object.values(ENUM_FILES)
+    .map((rel) => {
+      const t = source[rel] ?? fs.readFileSync(path.join(REPO, rel), 'utf8');
+      if (rel !== ENUM_FILES.core) return t;
+      const L = t.split('\n');
+      return L.slice(
+        L.findIndex((l) => l.startsWith('# --- machine-wide gate lock')),
+        L.findIndex((l) => l.startsWith('# --- gate execution')),
+      ).join('\n');
+    })
+    .join('\n');
+}
+/** (g) the difference of the enumeration's points and scanObservationPoints('bash') over the same text */
+export function checkPoints(e: Enumeration, text: string): string[] {
+  const scan = scanObservationPoints('bash', text);
+  return [...e.points.filter((p) => !scan.has(p)).map((p) => `enumerated only: ${p}`), ...[...scan].filter((p) => !e.points.includes(p)).map((p) => `scanned only: ${p}`)].sort();
+}
+
+/**
+ * (i) per call site of an entry's rows, (the enumerator's arms ∪ the independent reading) ⊆ the values injected there.
+ * `injected(entry, point)` is the table's (valuesOf over this tree); `e` / `source` may be a changed copy's.
+ */
+export function checkValues(e: Enumeration, source: Partial<Record<string, string>>, injected: (entry: string, point: string) => readonly string[]): string[] {
+  const out: string[] = [];
+  for (const r of e.rows) {
+    if (!BASH_SCENARIOS[r.entry]) continue;
+    const ind = independentValues(REPO, r.sites, source);
+    for (const s of r.sites) {
+      const want = new Set([...(e.values.get(s.join('|')) ?? []), ...(ind.get(s.join('|')) ?? [])]);
+      const have = new Set(injected(r.entry, s[3]));
+      for (const v of want) if (!have.has(v)) out.push(`${r.entry} ${s.join(':')} ${v}`);
+    }
+  }
+  return [...new Set(out)].sort();
+}
+/** the table's values at (entry, point), over this tree */
+export const injectedValues = (entry: string, point: string): string[] => {
+  const row = ENUM().rows.find((r) => r.entry === entry);
+  return row ? valuesOf(row, point) : [];
+};
+
+/** (j) the scened entries that have neither a JS pair nor a BASH_ONLY reason, and the BASH_ONLY entries that do have one */
+export function checkPairs(scenes: Readonly<Record<string, Scene>>, bashOnly: Readonly<Record<string, string>>): string[] {
+  const out: string[] = [];
+  for (const [entry, sc] of Object.entries(scenes)) {
+    const why = bashOnly[entry];
+    if (!sc.js && !(typeof why === 'string' && why.trim().length > 0)) out.push(`no JS pair and no reason: ${entry}`);
+    if (sc.js && why !== undefined) out.push(`a JS pair and BASH_ONLY: ${entry}`);
+  }
+  for (const entry of Object.keys(bashOnly)) if (!scenes[entry]) out.push(`BASH_ONLY of no scene: ${entry}`);
+  return out.sort();
+}
+
+/** The rows of a table: each scened entry's discovery run (its reaches), then every (point, k, value) — `ends` or `all` k. */
+export function tableRows(ks: 'ends' | 'all'): FaultRow[] {
+  return Object.keys(BASH_SCENARIOS)
+    .sort()
+    .flatMap((entry) => rowsOf(entry, resolvedRun(entry).reach, ks));
+}
+export const rowKey = (r: FaultRow): string => `${r.entry} ${r.point}#${r.k}=${r.code}`;
