@@ -12,6 +12,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
 import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { withdrawRelay } from '@/lib/relay/relay-service';
+import { toRelayResponse } from '@/lib/relay/relay-response';
 import { createLogger } from '@/lib/logger';
 
 const logger = createLogger('api/relay-cancel');
@@ -60,7 +61,7 @@ export async function POST(
       );
     }
 
-    return NextResponse.json({ relay: result.relay }, { status: 200 });
+    return NextResponse.json({ relay: toRelayResponse(result.relay) }, { status: 200 });
   } catch (error: unknown) {
     logger.error('error-cancelling-relay:', {
       error: error instanceof Error ? error.message : String(error),

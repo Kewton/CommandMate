@@ -124,7 +124,6 @@ import {
 } from '@/lib/relay/types';
 import { createLogger } from '@/lib/logger';
 import { getOrInitGlobal } from '../global-state';
-import type { CLIToolType } from '@/lib/cli-tools/types';
 
 // Issue #3996: the reply/notice decisions moved; their public names stay here.
 export { findWorkerReply, recoverBoundRelays, type RelayWorkerRef };
@@ -177,19 +176,9 @@ declare global {
   var __relayPumpAgain: boolean | undefined;
   // eslint-disable-next-line no-var
   var __relayAttemptsRecoveredBootId: string | undefined;
-  // eslint-disable-next-line no-var
-  var __relayRosterRequesters: Map<string, CLIToolType> | undefined;
 }
 
 const inFlight = getOrInitGlobal('__relayDeliveryInFlight', () => new Set<string>());
-/**
- * Issue #4498 r1: the tool a relay's requester was last resolved to from its
- * roster row, per relay id. A later resolution that no longer comes from the
- * roster (the row was removed) and names another tool is held, not typed into:
- * the same instance id under the worktree's default tool is a different
- * session. In memory, so a restart forgets it (the ledger records ids only).
- */
-const rosterRequesters = getOrInitGlobal('__relayRosterRequesters', () => new Map<string, CLIToolType>());
 
 /** Forget every in-flight delivery. Test seam. */
 export function resetRelayDeliveryState(): void {
@@ -197,7 +186,6 @@ export function resetRelayDeliveryState(): void {
   resetRelayDeliveryClaims();
   // Issue #4105: a restart forgets the last attempts' observations too.
   resetRelayDeliveryBlocks();
-  rosterRequesters.clear();
   globalThis.__relayPumpRunning = false;
   globalThis.__relayRecoveredBootId = undefined;
   globalThis.__relayAttemptsRecoveredBootId = undefined;
@@ -599,7 +587,7 @@ async function attemptDelivery(
 
   // Issue #4498 (A2): the readiness check is asked about the requester's resolved
   // tool, never the display fallback; an unreadable roster holds the payload.
-  const listedRequester = settleRequester(relayId, tryResolveRelayDeliveryTarget(db, listed.from));
+  const listedRequester = settleRequester(listed, tryResolveRelayDeliveryTarget(db, listed.from));
   if ('held' in listedRequester) return holdUnresolved(relayId, kind, listedRequester.held);
   const hold = await findRelayHoldReason(
     listedRequester.worktreeId,
@@ -627,7 +615,7 @@ async function attemptDelivery(
   // claim. A failed read holds the payload BEFORE the claim (nothing taken, the
   // next pump tries again) — never the claude the display reading falls back to.
   const resolvedRequester = tryResolveRelayDeliveryTarget(db, relay.from);
-  const settled = settleRequester(relayId, resolvedRequester);
+  const settled = settleRequester(relay, resolvedRequester);
   if ('held' in settled) return holdUnresolved(relayId, kind, settled.held);
   const requester = settled;
   // Issue #4534: the send's ticket, from this resolution (before the claim: a
@@ -773,24 +761,25 @@ type RequesterHoldReason = 'resolve-failed' | 'roster-row-gone';
  *
  * - null (the read failed, or only the resolver's last-resort guess answered):
  *   `resolve-failed`.
- * - r1: resolved from the roster → remembered for this relay. Resolved from
- *   anything else to a tool other than the remembered one → `roster-row-gone`:
- *   the instance was registered as that tool and its row went away, so the
- *   worktree's default under the same id is another session. An ad-hoc id never
- *   on the roster has nothing remembered and goes to the worktree default, as the
- *   shared resolver (and `/send`) resolve it.
+ * - Resolved from the roster → that session, whatever tool the row names now (a
+ *   row registered again under another tool is the operator's intent).
+ * - Issue #4538: resolved from anything else, the relay row recorded the
+ *   requester's roster tool at the open (`requesterTool`), and the tool resolved
+ *   now is another one → `roster-row-gone`: the instance was registered as that
+ *   tool and its row went away, so the worktree's default under the same id is
+ *   another session. Read from the row, so neither a restart nor a pump run
+ *   while nothing was listed forgets it (#4498 r1 kept it in memory).
+ * - Nothing recorded (an ad-hoc id never on the roster, or a row opened before
+ *   v74) → the resolved session, as the shared resolver (and `/send`) resolve it.
  */
 function settleRequester(
-  relayId: string,
+  relay: Pick<SessionRelay, 'requesterTool'>,
   target: RelayDeliveryTarget | null
 ): ResolvedRelaySession | { held: RequesterHoldReason } {
   if (!target) return { held: 'resolve-failed' };
-  if (target.resolvedBy === 'roster') {
-    rosterRequesters.set(relayId, target.session.cliToolId);
-    return target.session;
-  }
-  const registered = rosterRequesters.get(relayId);
-  if (registered !== undefined && registered !== target.session.cliToolId) {
+  if (target.resolvedBy === 'roster') return target.session;
+  const recorded = relay.requesterTool;
+  if (recorded !== null && recorded !== target.session.cliToolId) {
     return { held: 'roster-row-gone' };
   }
   return target.session;
@@ -1214,10 +1203,6 @@ export async function pumpRelayDeliveries(): Promise<void> {
       // closed, emptied, held) is dropped.
       const listed = new Set(listing.map((item) => item.relay.id));
       pruneRelayDeliveryBlocks(listed);
-      // Issue #4498 r1: a relay no longer listed has no requester left to type into.
-      for (const relayId of rosterRequesters.keys()) {
-        if (!listed.has(relayId)) rosterRequesters.delete(relayId);
-      }
       for (const item of listing) {
         if (inFlight.has(item.relay.id)) continue;
         inFlight.add(item.relay.id);

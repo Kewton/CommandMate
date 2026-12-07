@@ -348,7 +348,8 @@ describe('#4490 I11: v73 rebuilds the nine tables without losing a row, a rowid 
     const before = rebuiltImage(db);
     const shapes = Object.fromEntries(Object.keys(V73_REBUILT_TABLES).map((t) => [t, shape(db, t)]));
 
-    runMigrations(db);
+    // #4538: up to v73 itself (v74 adds a column to session_relays).
+    runMigrationList(db, migrations.filter((m) => m.version <= 73));
     expect(getCurrentVersion(db)).toBe(73);
     expect(rebuiltImage(db)).toEqual(before);
     for (const table of Object.keys(V73_REBUILT_TABLES)) {
@@ -389,7 +390,7 @@ describe('#4490 I11: v73 rebuilds the nine tables without losing a row, a rowid 
     deleteWorktreesByIds(db, ['wt1']);
     const before = fullImage(db);
     expect(() => rollbackMigrations(db, 72)).toThrow(/cannot be rolled back/);
-    expect(getCurrentVersion(db)).toBe(73);
+    expect(getCurrentVersion(db)).toBe(74);
     expect(fullImage(db)).toEqual(before);
     db.close();
   });

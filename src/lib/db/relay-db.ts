@@ -34,6 +34,8 @@ import {
   type SessionRelayRow,
 } from '@/lib/db/relay-bind-db';
 import { LIVE_RELAY_SQL } from '@/lib/db/relay-bind-db-base';
+import { getAgentInstance } from '@/lib/db/agent-instances-db';
+import { isCliToolType, type CLIToolType } from '@/lib/cli-tools/types';
 
 // Issue #3995: the send binding and the pending slots live in `relay-bind-db`;
 // re-exported so every caller (and every `vi.mock`) keeps this module's surface.
@@ -114,20 +116,47 @@ export interface CreateRelayInput {
   bindMode?: RelayBindMode;
 }
 
-/** Insert a new `pending` relay and hand it back. */
+/**
+ * Issue #4538: the requester's tool to record on a new relay — its roster row's
+ * tool when the shared resolver would name it from the roster (`resolvedBy ===
+ * 'roster'`), else null (an ad-hoc id, a failed read, and so the resolver's
+ * fallback too). Read from the roster here, never taken from the caller's input.
+ *
+ * The roster stage is the resolver's first (`resolveSessionTarget`: a row whose
+ * tool is a tool ID), so it is read here as that stage reads it rather than
+ * through `lib/relay/relay-session-ref`: the ledger module must not reach the
+ * relay service (`brief-no-generation-4223`'s import guard).
+ */
+function rosterRequesterTool(db: Database.Database, from: RelayEndpoint): CLIToolType | null {
+  try {
+    const row = getAgentInstance(db, from.worktreeId, from.instanceId);
+    return row && isCliToolType(row.cliTool) ? row.cliTool : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Insert a new `pending` relay and hand it back.
+ *
+ * Issue #4538: `requester_tool` is written here, once, from the roster as it
+ * stands at the open (see {@link rosterRequesterTool}); no statement updates it.
+ */
 export function createRelay(db: Database.Database, input: CreateRelayInput): SessionRelay {
   const id = randomUUID();
   const now = input.now ?? Date.now();
   const bindMode: RelayBindMode = input.bindMode ?? 'legacy';
   // A legacy row carries no send state at all: NULL, never a pretended `sent`.
   const sendState: RelaySendState | null = bindMode === 'bound' ? 'awaiting' : null;
+  const requesterTool = rosterRequesterTool(db, input.from);
 
   db.prepare(`
     INSERT INTO session_relays
       (id, from_worktree_id, from_instance_id, to_worktree_id, to_instance_id,
        state, hops, sent_request_id, pending_kind, pending_body, prompt_signature,
-       created_at, updated_at, expires_at, delivered_at, bind_mode, send_state)
-    VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, ?, ?)
+       created_at, updated_at, expires_at, delivered_at, bind_mode, send_state,
+       requester_tool)
+    VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, NULL, ?, ?, ?, NULL, ?, ?, ?)
   `).run(
     id,
     input.from.worktreeId,
@@ -139,7 +168,8 @@ export function createRelay(db: Database.Database, input: CreateRelayInput): Ses
     now,
     input.expiresAt,
     bindMode,
-    sendState
+    sendState,
+    requesterTool
   );
 
   return {
@@ -163,6 +193,7 @@ export function createRelay(db: Database.Database, input: CreateRelayInput): Ses
     holdReason: null,
     overlap: null,
     deliveryHold: null,
+    requesterTool,
   };
 }
 

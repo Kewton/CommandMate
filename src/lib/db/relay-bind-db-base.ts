@@ -20,6 +20,7 @@ import type {
 } from '@/lib/relay/types';
 import { OPEN_RELAY_STATES, relayRequesterPaneCommand } from '@/lib/relay/types';
 import { liveRelaySql } from '@/lib/db/migrations/worktree-archive';
+import { isCliToolType, type CLIToolType } from '@/lib/cli-tools/types';
 
 /** Every column, in one place, so the readers cannot drift from each other. */
 export const RELAY_COLUMNS = `
@@ -30,7 +31,8 @@ export const RELAY_COLUMNS = `
   obs_state, hold_reason, overlap,
   delivery_state, delivery_reason, delivery_at,
   CASE WHEN delivery_state IS NULL THEN NULL ELSE payload_id END AS delivery_payload_id,
-  CASE WHEN delivery_state IS NULL THEN NULL ELSE delivery_attempt_id END AS delivery_hold_attempt_id
+  CASE WHEN delivery_state IS NULL THEN NULL ELSE delivery_attempt_id END AS delivery_hold_attempt_id,
+  requester_tool
 `;
 
 export interface SessionRelayRow {
@@ -65,6 +67,8 @@ export interface SessionRelayRow {
   delivery_payload_id: string | null;
   /** `delivery_attempt_id`, only while a delivery hold names it (Issue #4082). */
   delivery_hold_attempt_id: string | null;
+  /** Issue #4538 (v74): the requester's roster tool at the open; NULL when none was recorded. */
+  requester_tool: string | null;
 }
 
 export function mapRelay(row: SessionRelayRow): SessionRelay {
@@ -89,7 +93,17 @@ export function mapRelay(row: SessionRelayRow): SessionRelay {
     holdReason: row.hold_reason,
     overlap: (row.overlap as RelayOverlap | null) ?? null,
     deliveryHold: mapDeliveryHold(row),
+    requesterTool: mapRequesterTool(row.requester_tool),
   };
+}
+
+/**
+ * The recorded requester tool (Issue #4538), or null. Only a tool ID is ever
+ * written; anything else read back (a hand-edited row) counts as not recorded,
+ * so the delivery falls back to today's behaviour rather than holding on it.
+ */
+function mapRequesterTool(value: string | null | undefined): CLIToolType | null {
+  return typeof value === 'string' && isCliToolType(value) ? value : null;
 }
 
 /** The delivery hold a row carries, or null (Issue #4064). */
