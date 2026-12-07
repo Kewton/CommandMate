@@ -213,6 +213,15 @@ describe('[#4684 PR2 I6] T-G2: the judge, on texts held in memory (negative cont
     expect(compare(found.map((f) => f.site)).unlisted).toEqual(['src/lib/answer-it.ts#answerIt fetch(…/prompt-response)']);
   });
 
+  it('(b2) #4714 i4 (count G1): a new site whose URL ends in `/` is seen, and is unlisted (red)', () => {
+    const text = "export function answerIt(id: string) { return fetch(`/api/worktrees/${id}/prompt-response/`, { method: 'POST', body: JSON.stringify({ answer: '1' }) }); }";
+    const found = sitesIn('src/lib/answer-it.ts', text);
+
+    expect(found.map((f) => f.site.route)).toEqual(['prompt-response']);
+    expect(compare(found.map((f) => f.site)).unlisted).toEqual(['src/lib/answer-it.ts#answerIt fetch(…/prompt-response)']);
+    expect(judgeKey(found[0])).toEqual({ carries: false, reason: 'the body literal has no operationKey field' });
+  });
+
   it('(d) a comment, a log name, a bare \'prompt-response\' and /prompt-response/strict are not sites', () => {
     const text = [
       '/** POST `/api/worktrees/:id/prompt-response` */',

@@ -277,6 +277,7 @@ import { buildDecisionRespondBody } from '@/lib/prompt-response-body-builder';
 import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
+  noReplyPromptResponse,
   readPromptResponseReply,
   type PromptResponseOutcome,
 } from '@/lib/prompt-response-outcome';
@@ -709,9 +710,10 @@ export const WorktreeDetailRefactored = memo(function WorktreeDetailRefactored({
         // Issue #4345 1c 再指示 2 (K1): not sent (the page's gate refused it) — nothing happened: no
         // toast, the sheet stays.
         if (isHandoffPageOperationRefused(err)) return;
-        // The request got no reply at all.
+        // The request got no reply at all. Issue #4714 item 4: it may have arrived (cut before the
+        // headers) — read as part-way, so the user looks before answering again.
         console.error('[WorktreeDetailRefactored] Error answering a decision:', err);
-        outcome = 'failed';
+        ({ outcome, partial } = noReplyPromptResponse());
       }
       // Issue #3292: the same contract as the controller's and the split
       // pane's `handlePromptRespond` — only `answered` closes the sheet.

@@ -53,8 +53,8 @@ export const READERS: readonly ReaderSpec[] = [
 
 /**
  * Every file under `src` whose text matches /readPromptResponseReply\(/ (S8): the four readers, and
- * the module that defines it (its own `readPromptResponseOutcome` calls it; that one is read by
- * browser-side Auto-Yes, which raises no notice and is out of item 4).
+ * the module that defines it (its own `readPromptResponseOutcome` calls it; that one has no caller
+ * under `src` today, only tests).
  */
 export const READ_REPLY_FILES: readonly { file: string; role: 'reader' | 'definition' }[] = [
   ...READERS.map((reader) => ({ file: reader.file, role: 'reader' as const })),
