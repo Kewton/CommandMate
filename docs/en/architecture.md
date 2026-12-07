@@ -295,6 +295,7 @@ sequenceDiagram
    reads a 409 `SEND_OPERATION_IN_PROGRESS` as "maybe part-way" (`partial`). A request with no key (the CLI's
    `commandmate respond`, an older screen) and `/prompt-response/strict` (called by the CLI only, which stops its
    own duplicates by `operationId`) are answered as before.
+   Known limits (Issue #4714): A resend with the same key after the worktree's row is gone is answered 404 and the earlier answer is not replayed (every route except `/respond` takes the key after it has confirmed the worktree, so that an id that does not exist cannot use up the key table). When a route ends without an answer, its key is kept for 10 minutes as a 500 with `sendOutcome: unknown` ("The request ended with no answer"), and a resend with the same key gets that answer back with `replayed: true`. It is read as 'it may have arrived' (the design of #4673 E3).
 
 ### 5.3 Stop Hook Processing Flow (Claude → API → Logs/DB)
 
