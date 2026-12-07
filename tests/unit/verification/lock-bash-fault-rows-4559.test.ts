@@ -30,6 +30,12 @@ import {
   unknownIs,
   extrasOf,
   preRun,
+  answerDisk,
+  answerRowOf,
+  STDERR_NAMING,
+  stderrNamingFails,
+  withOwnFields,
+  type AnswerRow,
   resolvedRun,
   summaryOf,
   alterLine,
@@ -163,8 +169,11 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
   it("bash-only through run_lock_release (D-6): released, the <lock> gone, the generation ended `dead` (D5's word); negative controls", () => {
     const r = row('run_lock_release', 'pid');
     // redirect 25 (1): the summary fixed, every other observed line as the resolved release's
-    const dead = ['g000000000001 new -> caller dead', ...extrasOf(resolvedRun('run_lock_release').disk)].sort();
+    // redirect 26 T7: and the ticket D5 took as the head, retired done
+    const ticket = ['#done: none -> true', '#doneAt: none -> <t>', '#token: none -> caller', ': none -> file'].map((x) => `locks/<name>.queue/000000000002${x}`);
+    const dead = ['g000000000001 new -> caller dead', ...extrasOf(resolvedRun('run_lock_release').disk), ...ticket].sort();
     expect(judgeRow(r, { result: 'released', unknown: null, disk: dead }, null).ok).toBe(true);
+    expect(judgeRow(r, { result: 'released', unknown: null, disk: dead.filter((d) => !d.includes('#done:')) }, null).ok).toBe(false);
     // another end word is red: the word is fixed, never left open
     expect(judgeRow(r, { result: 'released', unknown: null, disk: dead.map((d) => d.replace(/ dead$/, ' released')) }, null).ok).toBe(false);
     // the holding kept, or another answer, is red
@@ -393,7 +402,7 @@ describe('redirect 24: C1 (a) as-core on every point, C1 (b) the answer table, C
     const keys = ANSWER_TABLE.flatMap((a) => a.entries.flatMap((e) => a.points.flatMap((pt) => a.cls.map((c) => `${e} ${pt} ${a.k ?? '*'} ${c}`))));
     expect(new Set(keys).size).toBe(keys.length);
     // review B2: handoff-group is a ps -o pgid= read — no gone / alive class (they could never match)
-    expect(ANSWER_TABLE.filter((a) => a.points.includes('handoff-group')).flatMap((a) => a.cls)).toEqual(['unknown']);
+    expect(ANSWER_TABLE.filter((a) => a.points.includes('handoff-group')).flatMap((a) => a.cls)).toEqual(['unknown', 'absent']);
   });
 
   it('C1 (b): the value classes are read from the observers (kill -0 points), not listed', () => {
@@ -482,16 +491,85 @@ describe('redirect 25: the wrong answers per component, orNamed in three, the tr
     }
   });
 
-  it('(3) orNamed holds all three — named, rc1 (that poll not the head), the resolved disk; negative controls: rc1 blocked, a ticket left', () => {
+  it('(3) orNamed holds all three — named, rc1 (that poll not the head), the disk by k; negative controls: rc1 blocked, a ticket left', () => {
     const rule = bashRuleOf({ entry: 'lock_wait_head', point: 'list-queue' })!;
-    expect(rule).toMatchObject({ kind: 'read-again', orNamed: true, namedResult: 'rc1' });
-    const r = row('lock_wait_head', 'list-queue');
+    expect(rule).toMatchObject({ kind: 'read-again', orNamed: true, namedResult: 'rc1', namedPreK: [1] });
+    // redirect 26 T5: k = 1 (inside lock_take_ticket, before the link) took no ticket — the scene's disk
+    const r1 = row('lock_wait_head', 'list-queue', 'EIO', 1);
+    const res1 = run({ result: 'rc0', disk: ['locks/<name>.queue/000000000001#done: none -> true'] });
+    const pre = preRun('lock_wait_head').disk;
+    expect(judgeBashRow(rule, r1, run({ result: 'rc1', unknown: 'list-queue EIO', disk: pre }), res1)).toBeNull();
+    expect(judgeBashRow(rule, r1, run({ result: 'rc1', unknown: 'list-queue EIO', disk: res1.disk }), res1)).toMatch(/^read-again \(named\)/);
+    // a later k: the ticket taken, withdrawn done (the resolved disk)
+    const r = row('lock_wait_head', 'list-queue', 'EIO', 3);
     const res = run({ result: 'rc0', disk: ['locks/<name>.queue/000000000001#done: none -> true'] });
     const b = run({ result: 'rc1', unknown: 'list-queue EIO', disk: res.disk });
     expect(judgeBashRow(rule, r, b, res)).toBeNull();
     expect(judgeBashRow(rule, r, { ...b, result: 'rc1 blocked' }, res)).toMatch(/^read-again \(named\)/);
     expect(judgeBashRow(rule, r, { ...b, result: 'rc0' }, res)).toMatch(/^read-again \(named\)/);
     expect(judgeBashRow(rule, r, { ...b, disk: [...res.disk, 'locks/<name>.queue/000000000002#token: none -> caller'] }, res)).toMatch(/^read-again \(named\)/);
+    expect(judgeBashRow(rule, r, { ...b, disk: [] }, res)).toMatch(/^read-again \(named\)/);
+  });
+
+  it('redirect 26 T2: an unknown named on stderr only is judged by its line (the word and the errno); negative controls', () => {
+    const r = row('lock_release_held', 'release-list', 'EIO');
+    const reach = new Map([['release-list', 1]]);
+    const b = run({ result: 'released', reach, err: 'verify-run: machine-lock-gone-unreadable /t/locks EIO\n' });
+    expect(stderrNamingFails(r, b)).toBeNull();
+    expect(stderrNamingFails(r, { ...b, err: '' })).toMatch(/^stderr naming/);
+    expect(stderrNamingFails(r, { ...b, err: 'verify-run: machine-lock-gone-unreadable /t/locks EACCES\n' })).toMatch(/^stderr naming/);
+    expect(stderrNamingFails(r, { ...b, err: 'verify-run: something else /t/locks EIO\n' })).toMatch(/^stderr naming/);
+    // not the unknown class, not reached, or an answer that carries the unknown: not this check's
+    expect(stderrNamingFails(row('lock_release_held', 'release-list', 'ENOENT'), { ...b, err: '' })).toBeNull();
+    expect(stderrNamingFails(r, { ...b, err: '', reach: new Map() })).toBeNull();
+    expect(stderrNamingFails(r, { ...b, err: '', unknown: 'release-list EIO' })).toBeNull();
+    expect(stderrNamingFails(r, { ...b, err: '', result: 'rc0 yes unknown /x EIO' })).toBeNull();
+    for (const n of STDERR_NAMING) expect(resolveAnchor(n.anchor)).not.toHaveProperty('error');
+  });
+
+  it('redirect 26 T1: the naming wrong answers change the point and errno the answer names (not the injected one when another is named)', () => {
+    setDiskCatalogue(new Map());
+    try {
+      const r = row('lock_acquire', 'gen-tmp-mkdir', 'EEXIST');
+      const b = run({ result: 'not acquired', unknown: 'gen-owner-tmp ENOENT', err: 'verify-run: machine-lock-unknown point=gen-owner-tmp path=/x errno=ENOENT\n' });
+      const ms = mutants(r, b, { js: null, res: run({ result: 'not acquired' }) });
+      expect(ms.find((m) => m.kind === 'errno')?.run.unknown).toBe('gen-owner-tmp EACCES');
+      expect(ms.find((m) => m.kind === 'errno')?.run.err).toContain('errno=EACCES');
+      const un = ms.find((m) => m.kind === 'unnamed')?.run;
+      expect(un?.unknown).toBeNull();
+      expect(un?.err).toBe('');
+    } finally {
+      setDiskCatalogue(null);
+    }
+  });
+
+  it('redirect 26 T6: an owner the entry writes carries its own fields, a tomb none (lock_format_owner); negative controls', () => {
+    const rule = bashRuleOf({ entry: 'product_lock_acquire', point: 'gen-owner-tmp' })!;
+    const o = 'locks/<name>.gen/g000000000001/owner';
+    expect(withOwnFields(rule, [`${o}: none -> file`])).toEqual([`${o}#label: none -> t`, `${o}#lstart: none -> <t>`, `${o}: none -> file`]);
+    expect(withOwnFields(rule, [`${o}: none -> file`, `${o}#tomb: none -> 1`])).toEqual([`${o}#tomb: none -> 1`, `${o}: none -> file`]);
+    const t = 'locks/<name>.gen.tmp/caller.g000000000001.owner.<n>';
+    expect(withOwnFields(rule, [`${t}: none -> file`])).toContain(`${t}#label: none -> t`);
+    expect(withOwnFields(bashRuleOf({ entry: 'product_lock_recover_only', point: 'end-link' })!, [`${o}: none -> file`])).toEqual([`${o}: none -> file`]);
+  });
+
+  it('redirect 26 (T3, I2): every made disk of the answer table cites its source with the claim; I1: handoff-read absent is stage token', () => {
+    const lines = (f: string): string[] => fs.readFileSync(path.join(REPO, f), 'utf8').split('\n');
+    const made = ANSWER_TABLE.filter((a) => typeof a.disk === 'object');
+    expect(made.length).toBeGreaterThanOrEqual(13);
+    for (const a of made) {
+      const d = (a.disk as Exclude<AnswerRow['disk'], string>).source;
+      if ('line' in d) expect(lines(d.file)[d.line - 1], a.source).toContain(d.claim);
+      else {
+        expect(resolveAnchor(d), a.source).not.toHaveProperty('error');
+        expect(d.text).toContain(d.claim);
+      }
+    }
+    expect(answerRowOf(row('run_lock_set_pid', 'handoff-read', 'ENOENT'))).toMatchObject({ result: 'rc1 token', unknown: 'handoff-read ENOENT', disk: 'pre' });
+    // I2: the publish that failed leaves h1 in the generation, the <lock> owner T0's (machine-lock-generation-4559.md:162)
+    const pub = answerRowOf(row('run_lock_set_pid', 'handoff-publish'))!;
+    const res = ['locks/<name>.gen/g000000000001/owner.h1: none -> file', 'locks/<name>.lock/owner#pid: none -> pid', 'locks/go: none -> dir'];
+    expect(answerDisk(pub, 'run_lock_set_pid', res)).toEqual([...preRun('run_lock_set_pid').disk, res[0]].sort());
   });
 
   it("P3: the trap's answer is read from the core's disk (kept / released), not one word for both; negative controls", () => {

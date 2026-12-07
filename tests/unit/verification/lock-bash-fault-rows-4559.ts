@@ -1141,7 +1141,8 @@ export interface RowRule {
    * at fault_on), or the summary lines (generations, <lock>, aside) with every other observed line as the resolved run's
    * (redirect 25 (1)) — the answer and a line of stderr
    */
-  expect?: { result?: string; disk: 'pre' | readonly string[]; text?: RegExp };
+  /** `ticket`: the lines of the ticket the entry takes as the head (D5 waits as the head: a ticket, retired done) */
+  expect?: { result?: string; disk: 'pre' | readonly string[]; text?: RegExp; ticket?: readonly string[] };
 }
 
 /**
@@ -1237,7 +1238,18 @@ export const ROW_RULES: readonly RowRule[] = [
       { file: 'scripts/uat/run-lock.sh', fn: 'run_lock_release', text: 'lock_release_as_head "$dir" "$queue" "${RUN_LOCK_HEAD_BUDGET:-10}" $tokens', near: 'RUN_LOCK_RELEASING=1' },
       { file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'endDeadGen', text: 'function endDeadGen(ctx, tokens, codec, hooks, now) {' },
     ],
-    expect: { result: 'released', disk: ['g000000000001 new -> caller dead'] },
+    // redirect 26 T7: D5 waits as the head (lock_release_as_head → lock_wait_head): a ticket of its own (the scene's
+    // acquisition holds ticket 1, so 2), retired done when it ends
+    expect: {
+      result: 'released',
+      disk: ['g000000000001 new -> caller dead'],
+      ticket: [
+        'locks/<name>.queue/000000000002#done: none -> true',
+        'locks/<name>.queue/000000000002#doneAt: none -> <t>',
+        'locks/<name>.queue/000000000002#token: none -> caller',
+        'locks/<name>.queue/000000000002: none -> file',
+      ],
+    },
   },
   {
     entry: 'product_lock_release',
@@ -1276,7 +1288,7 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
   switch (rule?.kind) {
     case 'bash-only': {
       const want = rule.expect ?? { disk: 'pre' as const };
-      const wantDisk = want.disk === 'pre' ? preRun(r.entry).disk : [...want.disk, ...extrasOf(resolvedRun(r.entry).disk)].sort();
+      const wantDisk = want.disk === 'pre' ? preRun(r.entry).disk : [...want.disk, ...extrasOf(resolvedRun(r.entry).disk), ...(want.ticket ?? [])].sort();
       return {
         ok:
           eqDisk(b.disk, wantDisk) && (want.result === undefined || eqAnswer(b.result, want.result)) && (want.text === undefined || (note('naming'), want.text.test(b.err ?? ''))),
@@ -1339,6 +1351,12 @@ export interface BashRowRule {
   /** read-again with orNamed: the answer of a named row (redirect 25 (3): fixed — that poll not the head) */
   namedResult?: string;
   /**
+   * read-again with orNamed: the k whose named poll took no ticket (the listing inside lock_take_ticket, before the link):
+   * the disk the scene's at fault_on (redirect 26 T5); at any other k the ticket was taken and is withdrawn done — the
+   * resolved disk
+   */
+  namedPreK?: readonly number[];
+  /**
    * as-core: the entry's own owner fields, by their value (redirect 25 (1)): the core writes no such field, so a line that
    * adds or removes exactly this value is the entry's, not a difference; any other value of the field stays a difference
    */
@@ -1385,8 +1403,6 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     allPoints: true,
     kind: 'as-core',
     core: 'lock_recover_only',
-    // lib.sh's own owner fields (LOCK_OWNER_EXTRA: label=<label>, lstart=<ps lstart>): the scene's label is `t`
-    ownFields: { label: 't', lstart: '<t>' },
     why: "C1 (a), R10: product_lock_recover_only is lock_recover_only under lib.sh: the answer, the unknown and the disk are the core's, whose rows the JS's pair checks (写し元の核は JS との差分の表で確かめ済み: BASH_SCENARIOS[core].js)",
     sources: ['scripts/agent-health/product/lib.sh product_lock_recover_only (lock_recover_only)'],
     anchors: [{ file: 'scripts/agent-health/product/lib.sh', text: '#   recover   lock_recover_only (the deadline guard): recovers a dead holder' }],
@@ -1437,13 +1453,6 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
         text: 'if lock_drain_group "$lpu_g" 1 && lock_release "$lpu_p" "$lpu_t"; then continue; fi',
       },
     ],
-  },
-  {
-    entries: ['run_lock_set_pid'],
-    points: ['gen-tmp-unlink'],
-    kind: 'non-blocking',
-    why: "R3: the own tmp after its link (C8) is left to the clean-up by its age — no judgement reads it (the JS's NON_BLOCKING '* gen-tmp-unlink')",
-    sources: ['docs/design/verify-lock-holder-group-4288.md `gen-tmp-unlink` row (残す（古さで片付く C8）)', 'lock-generation-4559-harness.ts NON_BLOCKING'],
   },
   {
     entries: ['lock_take_ticket'],
@@ -1534,6 +1543,9 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     // redirect 25 (3): a named poll is not the head and the budget (0) ends it — return 1, the own ticket retired
     // (lock_wait_head: `lock_retire_own_ticket; return 1` past the deadline); no blocker named (rc1, not `rc1 blocked`)
     namedResult: 'rc1',
+    // redirect 26 T5: k = 1 is lock_take_ticket's listing before its link (design list-queue row :292 その周回は先頭にならない:
+    // no ticket taken); a later k is the head's listing after the ticket (withdrawn done past the deadline)
+    namedPreK: [1],
     // a queue that is not there is no queue (lock_obs_list reads ENOENT as listed, empty): the resolved run
     evidence: 'ENOENT',
     why: "Redirect 22 (the heavy table's k = 2): lock_wait_head's listing of the queue is per poll — a failed one is noted (lock_note_unknown) and that poll is not the head (design `list-queue` row: その周回は先頭にならない); the next poll clears LOCK_UNKNOWN and lists again. When a later listing reads, the wait ends as without the fault and nothing is left unknown — as the JS's D5 (lock_release_as_head's row list-queue#2, JS released|null) and the acquisition's wait (lock_acquire list-queue#2, JS acquired|null). So a row is named, or read again (more listings) to the resolved answer",
@@ -1550,6 +1562,7 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
         text: 'lock_retire_own_ticket',
         near: 'if [ "$(lock_now_ms)" -ge "$lwh_deadline" ]; then',
       },
+      { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_take_ticket', text: 'if ! lock_ticket_names "$1"; then LTT_UNKNOWN=$LTN_CODE; return 0; fi' },
       { file: 'docs/design/verify-lock-holder-group-4288.md', text: '| `list-queue` | bash・TS・同期 JS |' },
     ],
   },
@@ -1596,9 +1609,11 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       // redirect 25 (3): all three — named, the answer fixed (namedResult: that poll not the head) and the disk the resolved one
       if (brule.orNamed && bashNamed(b, r.point, r.code)) {
         hit(`orNamed ${ruleId(brule)}`);
-        return eqAnswer(b.result, brule.namedResult ?? '') && eqDisk(b.disk, res.disk)
+        const pre = brule.namedPreK?.includes(r.k) ?? false;
+        const wantDisk = pre ? preRun(r.entry).disk : res.disk;
+        return eqAnswer(b.result, brule.namedResult ?? '') && eqDisk(b.disk, wantDisk)
           ? null
-          : `read-again (named): ${got} — want R=${brule.namedResult} and the resolved disk ${JSON.stringify(res.disk)}`;
+          : `read-again (named): ${got} — want R=${brule.namedResult} and the ${pre ? "scene's (no ticket taken)" : 'resolved'} disk ${JSON.stringify(wantDisk)}`;
       }
       // the point's evidence of the resolved reading (ESRCH: kill -0's group is empty; ENOENT: no queue, the listing is
       // empty) is no unknown: the run is the resolved one, not read again
@@ -1710,8 +1725,43 @@ export interface RowCtx {
   res: Run | null;
 }
 /** The row's judgement, pure (no bash, no JS run): the failures of the comparison and the checks it evaluated. */
+/**
+ * Redirect 26 T2: the points whose unknown an entry names on stderr only (its answer carries no unknown) — the word it
+ * names the point by, from the line that writes it. A row of one, unknown and reached, with no unknown in its answer,
+ * must name the word and the errno on one stderr line.
+ */
+export const STDERR_NAMING: ReadonlyArray<{ points: readonly string[]; word: string; anchor: SourceAnchor }> = [
+  {
+    points: ['release-list', 'gone-lstat', 'gone-owner', 'reclaim-owner', 'reclaim-rename'],
+    word: 'machine-lock-gone-unreadable',
+    anchor: {
+      file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+      fn: 'lock_release_own_gone',
+      text: 'echo "verify-run: machine-lock-gone-unreadable $LGC_PATH $LGC_CODE" >&2',
+    },
+  },
+];
+export function stderrNamingFails(r: FaultRow, b: Run): string | null {
+  if (b.unknown !== null || valueClass(r.point, r.code) !== 'unknown' || (b.reach.get(r.point) ?? 0) < r.k) return null;
+  // an answer that names the errno itself (lock_reclaim_gone's `unknown <path> <errno>`, for its caller to print) is judged by it
+  if (new RegExp(`\\b${bashErrno(r.code)}\\b`).test(b.result)) return null;
+  const n = STDERR_NAMING.find((x) => x.points.includes(r.point));
+  if (!n) return null;
+  hit(`stderrNaming ${n.word}`);
+  note('naming');
+  const re = new RegExp(`${n.word}\\b[^\\n]*\\b${bashErrno(r.code)}\\b`);
+  return re.test(b.err) ? null : `stderr naming: no line naming ${n.word} and ${bashErrno(r.code)}`;
+}
 export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[]; checked: Check[]; hits: string[] } {
   const { value, checked, hits } = recording((): RowFailure[] => {
+    const f = judgeAnswer(r, b, ctx);
+    const why = stderrNamingFails(r, b);
+    return why ? [...f, { kind: 'unnamed', detail: why }] : f;
+  });
+  return { failures: value, checked, hits };
+}
+function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
+  {
     const rule = ruleOf(r);
     const j = ctx.js;
     if (rule) {
@@ -1749,8 +1799,7 @@ export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[
     }
     // redirect 25 P3: no default reading — a row of an entry with no JS pair, no rule and no table row is red
     return [{ kind: 'rule', detail: `no rule, no JS pair and no answer row for ${r.entry} ${r.point}` }];
-  });
-  return { failures: value, checked, hits };
+  }
 }
 /**
  * The core's disk with the entry's own owner fields (as-core `ownFields`) on every owner the core created or removed:
@@ -1762,8 +1811,11 @@ export function withOwnFields(brule: BashRowRule, disk: readonly string[], entry
   if (!own.length) return [...disk];
   const out = [...disk];
   for (const d of disk) {
-    const m = /^(\S+\/owner(?:\.h\d+)?): (none|file) -> (none|file)$/.exec(d);
+    // an owner record: <gen>/owner(.h<k>), <lock>/owner, or its temporary in gen.tmp (`…owner.<n>`, `…h<k>.<n>`)
+    const m = /^(\S+\/owner(?:\.h\d+)?|\S+\.gen\.tmp\/\S+\.(?:owner|h\d+)\.<n>): (none|file) -> (none|file)$/.exec(d);
     if (!m || m[2] === m[3]) continue;
+    // redirect 26 T6: a tomb carries none of the caller's lines (machine-lock.sh lock_format_owner: `[ -n "${6:-}" ] ||`)
+    if (disk.includes(`${m[1]}#tomb: none -> 1`)) continue;
     for (const [f, v] of own) {
       // an owner the entry created carries the field; one it removed carries it only if the entry's scene wrote it
       // before fault_on (its pre lines), not one the scene's prepare wrote (a dead holder's record of the test's own)
@@ -1775,7 +1827,7 @@ export function withOwnFields(brule: BashRowRule, disk: readonly string[], entry
 }
 /** Every reading and exception rule defined, by its name in the registry (redirect 25 (4): each must take effect on a row). */
 export function definedRuleIds(): string[] {
-  const out = new Set<string>(['END_WORD_MAP', 'EUNKNOWN', 'unnamed-4795 resolved value']);
+  const out = new Set<string>(['END_WORD_MAP', 'EUNKNOWN', 'unnamed-4795 resolved value', ...STDERR_NAMING.map((x) => `stderrNaming ${x.word}`)]);
   for (const x of ROW_RULES) out.add(`ROW_RULES ${x.kind} ${x.entry}`);
   for (const x of BASH_ROW_RULES) {
     const id = ruleId(x);
@@ -1871,6 +1923,17 @@ export function valueClass(point: string, code: string): ValueClass {
  * of the injected errno, `{point}` the point), the unknown named (null: none here — the caller names it, as `source`
  * says), a line of stderr, and the disk ('resolved': the run without the fault, the value being the scene's own reading).
  */
+/**
+ * Redirect 26 (T3, I2): a disk the design or the code gives as the scene's disk at fault_on or the resolved one, changed
+ * by what the entry did before the point (a stage written, a half removed, a ticket withdrawn) — made from the two runs,
+ * with its source (a design line and the claim's word in it, or a code line).
+ */
+export interface DiskSpec {
+  make: (pre: readonly string[], res: readonly string[]) => string[];
+  why: string;
+  /** a design line (`line`: the claim's word in it) or a code line (SourceAnchor: the claim's word in its text) */
+  source: { file: string; line: number; text: ''; claim: string } | (SourceAnchor & { claim: string });
+}
 export interface AnswerRow {
   entries: readonly string[];
   points: readonly string[];
@@ -1884,7 +1947,7 @@ export interface AnswerRow {
    * 'resolved': as the run without the fault; 'pre': as the scene left the disk when the entry was called (redirect 25
    * (1): the whole observed state, measured by the same scene stopped at fault_on — nothing done by the entry)
    */
-  disk: 'resolved' | 'pre';
+  disk: 'resolved' | 'pre' | DiskSpec;
   /** the design's line(s) (`docs/design/…:N`), or `code: …` when the claim is the code's (anchors) */
   source: string;
   /** redirect 25 P3: the claim's word in each cited design line, in order (the citation checked to the claim) */
@@ -1920,7 +1983,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['lock-list'],
     cls: ['absent'],
     result: 'rc0 absent',
-    disk: 'resolved',
+    disk: {
+      make: (_pre, res) => res.filter((l) => l !== 'locks/<name>.lock: dir -> none'),
+      why: 'as without the fault, the <lock> not listed: no half removed',
+      source: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_ownerless_empty', text: 'absent) echo absent;;', claim: 'absent' },
+    },
     source: `code: lock-list (no <lock>: no half put-back; the record is reclaimed as without the fault)`,
     anchors: [{ file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_ownerless_empty', text: 'absent) echo absent;;', claim: 'absent' }],
   },
@@ -1947,7 +2014,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['reclaim-owner'],
     cls: ['unknown'],
     result: 'rc0 yes unknown \\S+\\.gone-\\S+ {errno}',
-    disk: 'pre',
+    disk: {
+      make: (pre) => [...pre, 'locks/<name>.lock: dir -> none'],
+      why: 'the empty <lock> (a half put-back) removed first',
+      source: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_reclaim_gone', text: 'yes) rmdir_err=$(lock_rmdir_errno reclaim-rmdir "$1")', claim: 'rmdir' },
+    },
     source: `${D28}:304 reclaim-owner (判定した記録と読まない: 消さない)`,
     claims: ['消さない'],
   },
@@ -1956,7 +2027,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['reclaim-owner'],
     cls: ['absent'],
     result: 'rc0 yes',
-    disk: 'pre',
+    disk: {
+      make: (pre) => [...pre, 'locks/<name>.lock: dir -> none'],
+      why: 'the empty <lock> (a half put-back) removed first',
+      source: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_reclaim_gone', text: 'yes) rmdir_err=$(lock_rmdir_errno reclaim-rmdir "$1")', claim: 'rmdir' },
+    },
     source: `code: reclaim-owner (no owner: not the judged record — not removed)`,
     anchors: [
       {
@@ -1972,7 +2047,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['reclaim-rename'],
     cls: ['unknown'],
     result: 'rc0 yes unknown \\S+\\.gone-\\S+ {errno}',
-    disk: 'pre',
+    disk: {
+      make: (pre) => [...pre, 'locks/<name>.lock: dir -> none'],
+      why: 'the empty <lock> (a half put-back) removed first',
+      source: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_reclaim_gone', text: 'yes) rmdir_err=$(lock_rmdir_errno reclaim-rmdir "$1")', claim: 'rmdir' },
+    },
     source: `${D28}:303 reclaim-rename (何もしない: 消さない)`,
     claims: ['何もしない'],
   },
@@ -1981,7 +2060,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['reclaim-rename'],
     cls: ['absent'],
     result: 'rc0 yes',
-    disk: 'pre',
+    disk: {
+      make: (pre) => [...pre, 'locks/<name>.lock: dir -> none'],
+      why: 'the empty <lock> (a half put-back) removed first',
+      source: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_reclaim_gone', text: 'yes) rmdir_err=$(lock_rmdir_errno reclaim-rmdir "$1")', claim: 'rmdir' },
+    },
     source: `code: reclaim-rename (the record is gone already: nothing to do)`,
     anchors: [
       {
@@ -2077,13 +2160,56 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     k: 2,
     cls: ['unknown'],
     result: 'rc0 ticket unknown {errno}',
-    disk: 'pre',
+    disk: {
+      make: (_pre, res) => [
+        ...res.map((l) => l.replace('/000000000001', '/000000000002')),
+        'locks/<name>.queue/000000000001#done: none -> true',
+        'locks/<name>.queue/000000000001#doneAt: none -> <t>',
+        'locks/<name>.queue/000000000001#token: none -> caller',
+        'locks/<name>.queue/000000000001: none -> file',
+      ],
+      why: 'ticket 1 withdrawn (done), the next try takes ticket 2',
+      source: {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_take_ticket',
+        text: 'lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true',
+        near: 'LTT_UNKNOWN=$LTN_CODE',
+        claim: 'lock_mark_done',
+      },
+    },
     source: `${D28}:383 (the listing after the link failed: the ticket withdrawn, the next try takes another; the unknown kept as the JS's why.unknown)`,
     claims: ['取り下げる'],
   },
   {
     entries: ['lock_take_ticket'],
     points: ['list-queue'],
+    k: 2,
+    cls: ['absent'],
+    result: 'rc0 ticket',
+    disk: {
+      make: (_pre, res) => [
+        ...res.map((l) => l.replace('/000000000001', '/000000000002')),
+        'locks/<name>.queue/000000000001#done: none -> true',
+        'locks/<name>.queue/000000000001#doneAt: none -> <t>',
+        'locks/<name>.queue/000000000001#token: none -> caller',
+        'locks/<name>.queue/000000000001: none -> file',
+      ],
+      why: 'ticket 1 withdrawn (done), the next try takes ticket 2',
+      source: {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_take_ticket',
+        text: 'lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true',
+        near: 'if [ "$(printf \'%s\\n\' "$LTN_NAMES" | tail -n 1)" != "$ltt_name" ]; then',
+        claim: 'lock_mark_done',
+      },
+    },
+    source: `${D28}:383 (the listing after the link: the ticket withdrawn, the next try takes another)`,
+    claims: ['取り下げる'],
+  },
+  {
+    entries: ['lock_take_ticket'],
+    points: ['list-queue'],
+    k: 1,
     cls: ['absent'],
     result: 'rc0 ticket',
     disk: 'resolved',
@@ -2184,7 +2310,14 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['gen-tmp-unlink'],
     cls: ['unknown', 'absent'],
     result: 'rc0',
-    disk: 'resolved',
+    disk: {
+      make: (_pre, res) => [
+        ...res,
+        ...res.filter((l) => /\/owner\.h1(#|:)/.test(l)).map((l) => l.replace('locks/<name>.gen/g000000000001/owner.h1', 'locks/<name>.gen.tmp/T0.g000000000001.h1.<n>')),
+      ],
+      why: "the hand-off's own tmp left beside the linked h1",
+      source: { file: 'docs/design/verify-lock-holder-group-4288.md', line: 347, text: '', claim: '残す' },
+    },
     source: `${D28}:347 gen-tmp-unlink (残す: 古さで片付く C8)`,
     claims: ['残す'],
   },
@@ -2220,8 +2353,9 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
   {
     entries: ['run_lock_set_pid'],
     points: ['handoff-group'],
-    // a ps -o pgid= read (lock_obs_pgid), not a kill -0 point: unknown is its one class (review B2: gone / alive were dead)
-    cls: ['unknown'],
+    // a ps -o pgid= read (lock_obs_pgid), not a kill -0 point (review B2: gone / alive were dead); a read that is not
+    // there (ENOENT) is no group read either (redirect 26: the row the table met)
+    cls: ['unknown', 'absent'],
     result: 'rc1 group',
     disk: 'pre',
     source: `${D28}:327 handoff-group (stage=group)`,
@@ -2232,7 +2366,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['handoff-publish'],
     cls: ['unknown'],
     result: 'rc1 mv',
-    disk: 'pre',
+    disk: {
+      make: (pre, res) => [...pre, ...res.filter((l) => /\/owner\.h1(#|:)/.test(l))],
+      why: '(1) h1 in the generation, the <lock> owner still T0',
+      source: { file: 'docs/design/machine-lock-generation-4559.md', line: 162, text: '', claim: '(1) だけ書けた状態は' },
+    },
     source: `${D28}:329 handoff-publish (stage=mv)`,
     claims: ['stage=mv'],
   },
@@ -2241,7 +2379,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['handoff-publish'],
     cls: ['absent'],
     result: 'rc1 mv',
-    disk: 'pre',
+    disk: {
+      make: (pre, res) => [...pre, ...res.filter((l) => /\/owner\.h1(#|:)/.test(l))],
+      why: '(1) h1 in the generation, the <lock> owner still T0',
+      source: { file: 'docs/design/machine-lock-generation-4559.md', line: 162, text: '', claim: '(1) だけ書けた状態は' },
+    },
     source: 'code: lock_hand_off reads any publish that did not move as stage mv',
     anchors: [{ file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_hand_off', text: "LHO_STAGE='mv'", claim: "LHO_STAGE='mv'" }],
   },
@@ -2259,26 +2401,37 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     entries: ['run_lock_set_pid'],
     points: ['handoff-read'],
     cls: ['absent'],
-    result: 'rc0',
-    disk: 'resolved',
-    source: `code: handoff-read (missing: run-lock.sh reads record | missing as before)`,
-    anchors: [{ file: 'scripts/uat/run-lock.sh', fn: 'run_lock_set_pid', text: 'record | missing) ;;', claim: 'missing' }],
+    result: 'rc1 token',
+    unknown: 'handoff-read ENOENT',
+    disk: 'pre',
+    // redirect 26 I1: no mark of <T0> is not this shell's holding — not published (R9, :379's principle)
+    source: `${D28}:379 handoff-read（run-lock.sh）(欠損も同じ: 公開しない、stage=token)`,
+    claims: ['欠損も同じ'],
   },
   {
     entries: ['run_lock_set_pid'],
     points: ['handoff-signal'],
     cls: ['exists'],
     result: 'rc1 abort',
-    disk: 'pre',
+    disk: {
+      make: (_pre, res) => res.filter((l) => !l.startsWith('locks/go: ')),
+      why: '(1) and (2) written, no signal',
+      source: { file: 'docs/design/machine-lock-generation-4559.md', line: 162, text: '', claim: '(3) 合図を出す' },
+    },
     source: `code: the signal's go already there is the child's withdrawal (run_lock_set_pid: stage abort)`,
     anchors: [{ file: 'scripts/uat/run-lock.sh', fn: 'run_lock_set_pid', text: 'exists) RUN_LOCK_STAGE=abort ;;', claim: 'abort' }],
   },
   {
     entries: ['run_lock_set_pid'],
     points: ['handoff-signal'],
-    cls: ['unknown'],
+    // the go's parent not there (ENOENT) is a signal not given as an unknown is (redirect 26: the row the table met)
+    cls: ['unknown', 'absent'],
     result: 'rc1 signal',
-    disk: 'pre',
+    disk: {
+      make: (_pre, res) => res.filter((l) => !l.startsWith('locks/go: ')),
+      why: '(1) and (2) written, no signal',
+      source: { file: 'docs/design/machine-lock-generation-4559.md', line: 162, text: '', claim: '(3) 合図を出す' },
+    },
     source: `${D28}:331 handoff-signal (stage=signal)`,
     claims: ['stage=signal'],
   },
@@ -2312,7 +2465,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['handoff-verify'],
     cls: ['unknown'],
     result: 'rc1 verify-unreadable',
-    disk: 'pre',
+    disk: {
+      make: (_pre, res) => res.filter((l) => !l.startsWith('locks/go: ')),
+      why: '(1) and (2) written, no signal',
+      source: { file: 'docs/design/machine-lock-generation-4559.md', line: 162, text: '', claim: '(3) 合図を出す' },
+    },
     source: `${D28}:330 handoff-verify (stage=verify)`,
     claims: ['stage=verify'],
   },
@@ -2321,7 +2478,11 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     points: ['handoff-verify'],
     cls: ['absent'],
     result: 'rc1 verify-unreadable',
-    disk: 'pre',
+    disk: {
+      make: (_pre, res) => res.filter((l) => !l.startsWith('locks/go: ')),
+      why: '(1) and (2) written, no signal',
+      source: { file: 'docs/design/machine-lock-generation-4559.md', line: 162, text: '', claim: '(3) 合図を出す' },
+    },
     source: 'code: run_lock_set_pid reads a verify whose owner is not a record (missing too) as verify-unreadable',
     anchors: [{ file: 'scripts/uat/run-lock.sh', fn: 'run_lock_set_pid', text: '[ "$LOB_CLASS" = record ] || RUN_LOCK_STAGE=verify-unreadable', claim: 'verify-unreadable' }],
   },
@@ -2389,6 +2550,12 @@ export const answerRowOf = (r: FaultRow): AnswerRow | undefined => {
   return ANSWER_TABLE.find((a) => a.entries.includes(r.entry) && a.points.includes(r.point) && (a.k === undefined || a.k === r.k) && a.cls.includes(c));
 };
 const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** A table row's disk: the resolved run's, the scene's at fault_on, or made from the two (redirect 26). */
+export function answerDisk(a: AnswerRow, entry: string, res: readonly string[]): string[] {
+  if (a.disk === 'resolved') return [...res];
+  if (a.disk === 'pre') return [...preRun(entry).disk];
+  return a.disk.make(preRun(entry).disk, res).sort();
+}
 export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   const a = answerRowOf(r);
   if (!a) return `no answer row: ${r.entry} ${r.point}#${r.k} ${valueClass(r.point, r.code)}`;
@@ -2400,10 +2567,11 @@ export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   note('naming');
   const want = a.unknown === undefined || a.unknown === null ? null : fill(a.unknown);
   const named = b.unknown === want && (a.err === undefined || new RegExp(fill(a.err), 'm').test(b.err));
-  const disk = eqDisk(b.disk, a.disk === 'resolved' ? res.disk : preRun(r.entry).disk);
+  const wantDisk = answerDisk(a, r.entry, res.disk);
+  const disk = eqDisk(b.disk, wantDisk);
   return answer && named && disk
     ? null
-    : `answer table (${a.source}): ${got} — want R=/${fill(a.result)}/ U=${want}${a.err ? ` err=/${fill(a.err)}/` : ''} disk=${a.disk} ${JSON.stringify(a.disk === 'resolved' ? res.disk : preRun(r.entry).disk)}`;
+    : `answer table (${a.source}): ${got} — want R=/${fill(a.result)}/ U=${want}${a.err ? ` err=/${fill(a.err)}/` : ''} disk=${typeof a.disk === 'string' ? a.disk : a.disk.why} ${JSON.stringify(wantDisk)}`;
 }
 
 // ------------------------------------------------------------------------------------------- the judgement's negative controls
@@ -2461,11 +2629,15 @@ export function mutants(r: FaultRow, b: Run, ctx: RowCtx): Array<{ kind: MutantK
   // the naming: the point named, or the errno named (some entries name a path and the errno only — take_ticket,
   // collect_garbage, reclaim_gone's reclaim-*, release_own_gone: review B2 Q2)
   // the errno's name as bash wrote it: the injected name, or bash's for it (EUNKNOWN outside its vocabulary)
-  const e = [r.code, bashErrno(r.code)].find((x) => new RegExp(`\\b${x}\\b`).test(`${b.result}\n${b.unknown ?? ''}\n${b.err}`)) ?? bashErrno(r.code);
+  const e0 = [r.code, bashErrno(r.code)].find((x) => new RegExp(`\\b${x}\\b`).test(`${b.result}\n${b.unknown ?? ''}\n${b.err}`)) ?? bashErrno(r.code);
+  // redirect 26 T1: an unknown named at another point or with another errno (a later point's, after the injected one
+  // was read as its own value) is that point and that errno — the wrong answers change what is named, not the injection
+  const nm = b.unknown === null ? null : /^(\S+) .*?\b(E[A-Z0-9]+)$/.exec(b.unknown);
+  const e = nm?.[2] ?? e0;
   const errnoRe = new RegExp(`\\b${e}\\b`);
   const named = b.unknown !== null || bashNamed(b, r.point, r.code) || errnoRe.test(b.result) || errnoRe.test(b.err);
   if (named) {
-    const p = r.point;
+    const p = nm && !nm[1].startsWith('/') ? nm[1] : r.point;
     const drop = (t: string): string =>
       t
         .split('\n')
