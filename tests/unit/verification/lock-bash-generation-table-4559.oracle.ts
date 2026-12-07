@@ -197,11 +197,10 @@ export function bashGenOracle(id: RowId, impl: Impl): Obs {
     // S34: supervisor.lock's refusal names the generation's holder (pre: no chain, so it is taken).
     case 'S34':
       return head ? { kind: 'rec', label: 'sup-gen' } : { kind: '', label: '' };
-    // S35 (human decision 1): §6.5's OLD-PUTBACK-OVERLAP says what OLD-W-* say, and the six rows have one state. The
-    // state itself (open) changes with the doc test's MIXED_ROWS, outside PR-3b's scope: C3, waiting for the human's
-    // approval (design §10 D-PR3b-3) — this row checks the one text and the one state, not which state.
+    // S35 (human decision 1, C3 approved 12-07): §6.5's OLD-PUTBACK-OVERLAP says what OLD-W-* say, and the six rows
+    // are open (they stay until the older copies are gone; design §10 D-PR3b-3), with the doc test's MIXED_ROWS.
     case 'S35':
-      return { sameText: true, rows: ['OLD-PUTBACK-OVERLAP', 'OLD-W-APPEND', 'OLD-W-INODE', 'OLD-W-MV', 'OLD-W-RMRF', 'OLD-W-UNDO-CREATE'], oneState: true };
+      return { sameText: true, rows: ['OLD-PUTBACK-OVERLAP', 'OLD-W-APPEND', 'OLD-W-INODE', 'OLD-W-MV', 'OLD-W-RMRF', 'OLD-W-UNDO-CREATE'], oneState: true, state: 'open' };
     // S36 (I4): bash, the sync JS and the TS copy choose one chain for one lock.
     case 'S36':
       return head ? { sameDir: true, jsBusy: true, jsAfter: 2 } : { sameDir: false, jsBusy: true, jsAfter: 2 };

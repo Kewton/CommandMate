@@ -353,7 +353,7 @@
   {
    "id": "S35.doc-6.5",
    "kind": "row",
-   "text": "設計書 §6.5: OLD-PUTBACK-OVERLAP の文が OLD-W-* と同じ（6 行 open は人の承認待ち C3）",
+   "text": "設計書 §6.5: OLD-PUTBACK-OVERLAP の文が OLD-W-* と同じ、6 行とも open（C3）",
    "mutation": "旧い文"
   },
   {

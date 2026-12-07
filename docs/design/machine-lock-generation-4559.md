@@ -204,12 +204,12 @@
 | STALE-NEST | `run_lock_take_stale`・`product_lock_take_stale` を持つ旧い `run-lock.sh`・`lib.sh` | #4559 | open | 旧い `.stale.*` の戻し（`[ -e "$dir" ] \|\| mv "$aside" "$dir"`）の確かめと mv の間に新版が目印を `mkdir` すると、退避が目印の中に入れ子になる |
 | M3-ERASE | PR1b より前の `run-lock.sh`（`ffcb54d05`）・PR1c より前の `lib.sh`（`5507b811e`） | #4559 | later-PR | M3 の塞ぎ（ファイル）を 1 分より古ければ消して取る（止まり無しで 2 者）。M3 を `~/.commandmate/locks` の名前に限って道ごと消す。M3 の PR で行として固定する |
 | TICKET-DONE | 札の規約で待つ旧い版の書き手（develop の今の 3 実装） | #4560 | open | 札の done の照合 → `mv -f`（`lock_mark_done`）。新版どうしでは安全を世代が決めるので害にならず、旧い版との間でだけ札の取り違えとして残る |
-| OLD-W-MV | 止まった旧い書き手（ticket の無い PR1b より前の `run-lock.sh`・supervisor.lock の書き手・汎用シェルに読み込んだ旧い写し） | #4559 | later-PR | 止まった旧い書き手が戻り、後継の目印の owner を名前で `mv -f` して置き換える（表 F の F49 と、F71 の `mv -f`）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-APPEND | 止まった PR1a の書き手（`: >` の後に `cat >>`、失敗で `rm -f owner`） | #4559 | later-PR | 札を外された旧い書き手が戻り、後継の目印の owner に名前で追記する・名前で消す（F50 と、F71 の名前で消す操作）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-INODE | PR1a より前の写し（`printf > owner`、旧い cmate-verify） | #4559 | later-PR | owner を開いた後に止まった旧い書き手が戻り、消された inode へ書いて持ったと信じる（F51）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-RMRF | 時計が戻った旧い書き手（PR1b より前の `run-lock.sh` など） | #4559 | later-PR | tmp を古いと読まれて外された旧い書き手が戻り、後始末の `rm -rf "$dir"` で後継の目印を名前で消す（F55）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-UNDO-CREATE | owner を名前で作る旧い書き手（`: >`・`printf >`） | #4559 | later-PR | 目印の公開の取り消し（undo）で owner が退いた瞬間に、旧い書き手が名前で owner を作り、戻しの link が EEXIST になる（F58）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-PUTBACK-OVERLAP | 目印の戻しを持つ旧い版（#4288 の 3 実装の旧い写し） | #4559 | later-PR | 新版どうしは L4 で閉じた F69 の形が、目印の上で旧い版の戻しと重なる所に残る（空いた名前への公開と戻しの EEXIST で 2 者。F69）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-MV | 止まった旧い書き手（ticket の無い PR1b より前の `run-lock.sh`・supervisor.lock の書き手・汎用シェルに読み込んだ旧い写し） | #4559 | open | 止まった旧い書き手が戻り、後継の目印の owner を名前で `mv -f` して置き換える（表 F の F49 と、F71 の `mv -f`）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-APPEND | 止まった PR1a の書き手（`: >` の後に `cat >>`、失敗で `rm -f owner`） | #4559 | open | 札を外された旧い書き手が戻り、後継の目印の owner に名前で追記する・名前で消す（F50 と、F71 の名前で消す操作）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-INODE | PR1a より前の写し（`printf > owner`、旧い cmate-verify） | #4559 | open | owner を開いた後に止まった旧い書き手が戻り、消された inode へ書いて持ったと信じる（F51）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-RMRF | 時計が戻った旧い書き手（PR1b より前の `run-lock.sh` など） | #4559 | open | tmp を古いと読まれて外された旧い書き手が戻り、後始末の `rm -rf "$dir"` で後継の目印を名前で消す（F55）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-UNDO-CREATE | owner を名前で作る旧い書き手（`: >`・`printf >`） | #4559 | open | 目印の公開の取り消し（undo）で owner が退いた瞬間に、旧い書き手が名前で owner を作り、戻しの link が EEXIST になる（F58）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-PUTBACK-OVERLAP | 目印の戻しを持つ旧い版（#4288 の 3 実装の旧い写し） | #4559 | open | 新版どうしは L4 で閉じた F69 の形が、目印の上で旧い版の戻しと重なる所に残る（空いた名前への公開と戻しの EEXIST で 2 者。F69）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
 
 ---
 
@@ -1271,4 +1271,4 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 - **D-PR3b-1 bash の観測点（PR-3b）**: 世代の記録の生死は bash でも `holder-pid`・`holder-group` で観測する（目印の `pid`・`group` とは別。目印に注入する試験の `pid@…=EPERM` が世代の判定に効かない）。世代の記録は D7 で包んだ `lock_record_state` を通る（supervisor.lock の `lstart=`。S43）
 - **D-PR3b-2 墓の token（PR-3b）**: 墓の記録の token は書いた回収者の token（JS と同じ）。墓は保有ではなく、表の試験は墓を保有者として数えない
 - **D-PR3b-4 `fields` の形と空の HOME（PR-3b の再指示 3）**: bash は `fields` を JS の `JSON.parse` が読む平らな object（`{}`、値は文字列・数・`true`・`false`・`null`）だけ読める（`{bad`・`{bad}` は JS と同じく `gen-fields-read` の不明）。入れ子の値も不明と読む（JS より厳しい。回収しない側で、`setOwnerFields` は平らな object しか書かない）。bash は held by に `fields` を重ねない（読み手が無い。重ねる順は記録の `owner` → 最後の引渡し）。空の HOME は `os.homedir()` と同じく空の home（root は `.commandmate/locks`。`path.join('', …)` の形）、HOME が無いときは passwd の home（bash の `~`）
-- **D-PR3b-3 §6.5 の 6 行（人の決定 1、PR-3b）**: `OLD-PUTBACK-OVERLAP` の文を `OLD-W-*` と同じ「旧い写しが無くなるまで残る」に揃えた。状態を `open` にするのは、§6.5 の状態を固定する文書の試験（`machine-lock-generation-doc-4559.test.ts` の `MIXED_ROWS`。PR-3b の範囲の外）と一緒に変える（PR-3b では状態を `later-PR` のまま置く）
+- **D-PR3b-3 §6.5 の 6 行（人の決定 1、PR-3b）**: `OLD-PUTBACK-OVERLAP` の文を `OLD-W-*` と同じ「旧い写しが無くなるまで残る」に揃えた。6 行の状態は `open`（旧い写しが無くなるまで残る。人の承認 C3、12-07）。§6.5 の状態を固定する文書の試験（`machine-lock-generation-doc-4559.test.ts` の `MIXED_ROWS`）と表の S35 の oracle も同じコミットで `open` に変えた

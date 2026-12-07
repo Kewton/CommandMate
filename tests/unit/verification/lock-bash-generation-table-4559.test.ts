@@ -491,6 +491,7 @@ lock_release_held "$L"; echo "LRH=$LRH_RESULT"`,
       sameText: text('OLD-PUTBACK-OVERLAP').endsWith(until) && text('OLD-W-MV').endsWith(until),
       rows: rows.map((r) => r[1]).sort(),
       oneState: new Set(rows.map((r) => r[4])).size === 1,
+      state: [...new Set(rows.map((r) => r[4]))].join(','),
     };
   },
   async S36(impl) {

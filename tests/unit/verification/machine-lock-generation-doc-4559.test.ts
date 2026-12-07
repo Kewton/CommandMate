@@ -54,13 +54,14 @@ const MIXED_ROWS: Array<{ id: string; state: 'open' | 'closed' | 'later-PR' }> =
   { id: 'M3-ERASE', state: 'later-PR' },
   { id: 'TICKET-DONE', state: 'open' },
   // #4559 r6 (#4559 comment 7186934798, plan (a)): a stopped older writer that touches the <lock> by its name,
-  // one row per operation — closed by PR-3 (the bash generation chain).
-  { id: 'OLD-W-MV', state: 'later-PR' },
-  { id: 'OLD-W-APPEND', state: 'later-PR' },
-  { id: 'OLD-W-INODE', state: 'later-PR' },
-  { id: 'OLD-W-RMRF', state: 'later-PR' },
-  { id: 'OLD-W-UNDO-CREATE', state: 'later-PR' },
-  { id: 'OLD-PUTBACK-OVERLAP', state: 'later-PR' },
+  // one row per operation. #4559 PR-3b (human decision 1, C3): open — PR-3 narrows them, they stay while older copies
+  // (cmate-verify elsewhere, a generic shell) remain; OLD-PUTBACK-OVERLAP says the same.
+  { id: 'OLD-W-MV', state: 'open' },
+  { id: 'OLD-W-APPEND', state: 'open' },
+  { id: 'OLD-W-INODE', state: 'open' },
+  { id: 'OLD-W-RMRF', state: 'open' },
+  { id: 'OLD-W-UNDO-CREATE', state: 'open' },
+  { id: 'OLD-PUTBACK-OVERLAP', state: 'open' },
 ];
 const MIXED_HEADER = ['行', '相手の版（旧い書き手）', 'Issue', '状態', '形'];
 const NAMES_HEADER = ['名', '文', '確かめる所'];
