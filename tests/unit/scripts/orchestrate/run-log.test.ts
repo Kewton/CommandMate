@@ -128,7 +128,7 @@ describe('summarize: where to resume', () => {
       record(3477, 'verify', 'ok', 20, HEAD_B),
       record(3480, 'verify', 'fail', 25, HEAD_A),
     ]);
-    // 5-2b: the consistency review comes after verify and before the PR.
+    // 5-2b: the consistency review comes right after the send; verify runs once after it (and 5-3), before the PR.
     expect(summary.map((s) => [s.issue, s.reached, s.next, s.head])).toEqual([
       [3477, 'send', 'review', HEAD_B],
       [3480, 'send', 'review', HEAD_A],
