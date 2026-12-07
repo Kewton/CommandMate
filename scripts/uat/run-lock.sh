@@ -396,6 +396,7 @@ run_lock_acquire() {
         RUN_LOCK_HOW=acquired
         RUN_LOCK_HANDED=""
         RUN_LOCK_G=""
+        RUN_LOCK_UNSIGNALLED_G=""
         run_lock_end
         return 0
     fi
@@ -421,13 +422,14 @@ run_lock_acquire() {
 #   tmp | mv            the owner could not be rewritten
 #   verify | verify-unreadable   the owner read back is not T1 (or cannot be read)
 #   signal | abort      `mkdir <go>` failed and <go> is not there / <go> was already there
-# RUN_LOCK_G is <pgid> once the owner was published (a signal to the group is then allowed).
+# RUN_LOCK_G is <pgid> from the start of the hand-off (a signal to the group is then allowed); a failure before the
+# child's record went into the generation (owner.h<k>) clears it. #4559 PR-3b: after that link a failed hand-off (tmp,
+# mv) keeps it and names the never-signalled group in RUN_LOCK_UNSIGNALLED_G, which run_lock_release empties.
 run_lock_set_pid() {
     local t0=${1:-} pid=${2:-} pgid=${3:-} go=${4:-} dir text label run_dir extra own_pgid made
     RUN_LOCK_ERROR=""
     RUN_LOCK_STAGE=""
     RUN_LOCK_G=""
-    RUN_LOCK_UNSIGNALLED_G=""
     run_lock_require_loaded || { RUN_LOCK_STAGE=arg; return 1; }
     if [ "${BASH_SUBSHELL:-0}" != 0 ]; then
         RUN_LOCK_ERROR="run-lock: run_lock_set_pid must be called from the main shell"
@@ -473,6 +475,8 @@ run_lock_set_pid() {
     extra="label=$label"
     [ -z "$run_dir" ] || extra="$extra"$'\n'"run_dir=$run_dir"
     RUN_LOCK_HANDED=1
+    # #4559 PR-3b: forgotten only here (a refused call above — a second hand-off — keeps an undrained group named).
+    RUN_LOCK_UNSIGNALLED_G=""
     LOCK_OWNER_EXTRA=$extra
     # #4559 PR-3b: the child's group is named while the hand-off runs — a signal inside it (after owner.h<k> went into
     # the generation) leaves the caller's trap a group to stop before its release; a failure before that link clears it.

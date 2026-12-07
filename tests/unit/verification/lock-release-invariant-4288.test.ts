@@ -36,6 +36,7 @@ import { REPO, VERIFY_RUN, deadPid, killStarted, liveGroup, mutatedSync, removeR
 import { guardTmpDirCount } from './tmp-leak-guard-4288';
 import { loadLegacy } from './lock-generation-4559-harness';
 import { writeOut } from './lock-legacy-copies-4559-harness';
+import { D3_INVARIANT } from './lock-bash-generation-covered-its-4559';
 
 // Every temp directory this file makes is removed (counted before and after: pr1af-impl-9).
 guardTmpDirCount(["lock-release-inv-4288-"]);
@@ -192,14 +193,14 @@ if [ "$LRH_RESULT" = needs-head ]; then lock_release_as_head "$LK" "$(machine_lo
     return { lock, r };
   };
 
-  it('bash: needs-head, B\'s lock (T2) stays; lock_release_as_head keeps it', () => {
+  D3_INVARIANT.it('bash: needs-head, B\'s lock (T2) stays; lock_release_as_head keeps it', () => {
     const { lock, r } = bashRace();
     expect(r.err).toContain('successor-acquired');
     expect(r.out.split('\n'), r.err).toEqual(['acquired', 'held=needs-head', 'head=kept']);
     expect(ownerToken(lock)).toBe('T2');
   });
 
-  it('positive control (bash): removing on "alive" (PR1a-b) removes B\'s lock', () => {
+  D3_INVARIANT.it('positive control (bash): removing on "alive" (PR1a-b) removes B\'s lock', () => {
     const loader = mutatedLoader((s) => s.replace('    alive|gone)\n      LRH_RESULT=needs-head', '    alive)\n      rm -rf "$lrh_lock"; LRH_RESULT=released; return 0;;\n    gone)\n      LRH_RESULT=needs-head'));
     const { lock, r } = bashRace(loader);
     expect(r.err).toContain('successor-acquired');

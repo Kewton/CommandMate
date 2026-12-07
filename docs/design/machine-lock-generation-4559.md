@@ -312,7 +312,8 @@ CI は `fileParallelism: false`・負荷が高いので、1 ファイルの単�
 | `machine-lock-generation-doc-4559.test.ts`（T7） | PR-1 | 5 秒 | 1 秒未満（PR-2 の表 F との対を足して 50 行・0.7 秒） |
 | `machine-lock-generation-4559.test.ts`（T2・T4・T6 の JS） | PR-2 | 60 秒（超えるならファイルを分ける） | 13.3 秒・192 MB（98 行。2026-11-26、PR-2 の作業木）。r7 の後 22.6 秒・239 MB（138 行。T2 の交差の行は B が止まるまで最長 8 秒待つ） |
 | `machine-lock-generation-seams-4559.test.ts`（T3） | PR-2・PR-3 | 30 秒 | 0.7 秒・177 MB（自分の墓の 3 行を足す前の 8 行。2026-11-26）。r7 の §8.4 のゲート（297 行 × 3 値の走り、壊した写し 2 つ）を足して 6.3 秒・226 MB（20 行）。r8 の届いた回ごとの行（864 行、2 回目以降 239 行）と壊した写し 10 本で 14.9 秒・350 MB（29 行） |
-| `lock-bash-generation-table-4559.test.ts`（T2・T4・T5 の bash。S01–S44・R1–R5 × 今の bash／7c8f5aa9b の写し） | PR-3b | 120 秒 | 約 40 秒（99 行・行ごとに bash を 1〜6 本。2026-12-07、PR-3b の作業木） |
+| `lock-bash-generation-table-4559.test.ts`（bash の原子の表。S01–S44・R1–R5 × 今の bash／7c8f5aa9b の写し） | PR-3b | 120 秒 | 約 40 秒（99 行・行ごとに bash を 1〜6 本。2026-12-07、PR-3b の作業木） |
+| `machine-lock-generation-bash-4559.test.ts`（T2・T4・T6 の bash。止まった回収者 × 後継の bash／JS・SIGSTOP・並行の取得、表の原子を分けた行と不変条件の行。行と項目表の対は `lock-bash-generation-items-4559.test.ts`） | PR-3b | 90 秒 | 34.1 秒（37 行。2026-12-07、PR-3b の作業木） |
 | `machine-lock-generation-mixed-4559.test.ts`（T5） | PR-2（新 JS × 今の bash・旧い JS の写し × 新 JS）・PR-3（bash の新版） | 60 秒（bash の別プロセスの行は 1 マス 1〜2 秒の見込み） | PR-2 の 4 行で 2.5 秒・187 MB（2026-11-26） |
 
 ### 8.3 名前を変える操作と直前の継ぎ目（T3 の表。`tests/unit/verification/lock-generation-4559-harness.ts` の `OPS` から作る。手で直さない）
@@ -1269,4 +1270,5 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 - **D-3 `release-live-child` の最初の違反（模型の限界として記録）**: 元の模型では S1（2 人）、親が終わった者は `child-exit` だけを歩く直しの後は S2（生きた保有者の世代が終わらされる）。S1 だけを見ても赤なので、赤の理由は両方を比べた。模型は 1 者の子を保有ごとに数え直すが、この壊した版では前の保有の子が残ったまま同じ者が次の保有者になりうる（§7.4 の限界 (2)）。安全の側の数え漏れにはならない
 - **D-PR3b-1 bash の観測点（PR-3b）**: 世代の記録の生死は bash でも `holder-pid`・`holder-group` で観測する（目印の `pid`・`group` とは別。目印に注入する試験の `pid@…=EPERM` が世代の判定に効かない）。世代の記録は D7 で包んだ `lock_record_state` を通る（supervisor.lock の `lstart=`。S43）
 - **D-PR3b-2 墓の token（PR-3b）**: 墓の記録の token は書いた回収者の token（JS と同じ）。墓は保有ではなく、表の試験は墓を保有者として数えない
+- **D-PR3b-4 `fields` の形と空の HOME（PR-3b の再指示 3）**: bash は `fields` を JS の `JSON.parse` が読む平らな object（`{}`、値は文字列・数・`true`・`false`・`null`）だけ読める（`{bad`・`{bad}` は JS と同じく `gen-fields-read` の不明）。入れ子の値も不明と読む（JS より厳しい。回収しない側で、`setOwnerFields` は平らな object しか書かない）。bash は held by に `fields` を重ねない（読み手が無い。重ねる順は記録の `owner` → 最後の引渡し）。空の HOME は `os.homedir()` と同じく空の home（root は `.commandmate/locks`。`path.join('', …)` の形）、HOME が無いときは passwd の home（bash の `~`）
 - **D-PR3b-3 §6.5 の 6 行（人の決定 1、PR-3b）**: `OLD-PUTBACK-OVERLAP` の文を `OLD-W-*` と同じ「旧い写しが無くなるまで残る」に揃えた。状態を `open` にするのは、§6.5 の状態を固定する文書の試験（`machine-lock-generation-doc-4559.test.ts` の `MIXED_ROWS`。PR-3b の範囲の外）と一緒に変える（PR-3b では状態を `later-PR` のまま置く）

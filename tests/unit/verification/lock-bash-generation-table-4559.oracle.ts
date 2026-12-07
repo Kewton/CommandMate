@@ -27,6 +27,66 @@ export const ROW_IDS = [
 ] as const;
 export type RowId = (typeof ROW_IDS)[number];
 
+/**
+ * #4559 PR-3b (re-instruction 3): the contract's item IDs (lock-bash-generation-items-4559.json) each row covers — the
+ * row's run observes the item and its mutation turns the row red. Keyed by RowId (a row taken out of ROW_IDS is a type error
+ * here; the table checks every row of ROW_IDS has its run). An empty list: the row's items are covered by the rows of
+ * machine-lock-generation-bash-4559 (the atoms this row runs as one, or does not tell apart). Matched by
+ * lock-bash-generation-items-4559.test.ts.
+ */
+export const ROW_COVERS: Record<RowId, { covers: string[]; staticCovers?: string[] }> = {
+  S01: { covers: ['S01.name-chain'] },
+  S02: { covers: ['S02.by-path', 'I4'] },
+  S03: { covers: ['S03.ascii-lower', 'I4'] },
+  S04: { covers: ['S04.hash-same-as-js', 'S04b.no-newline', 'I4'] },
+  S04b: { covers: [] },
+  S05: { covers: ['S05.realpath-unknown', 'S05.no-realpath-command', 'I5'] },
+  S06: { covers: ['S06.root-mkdir', 'I5'] },
+  S07: { covers: ['S07.unknown-chain-no-progress', 'I5'] },
+  S08: { covers: ['S08.read-max-10#', 'S08.write-10#', 'I8'] },
+  S09: { covers: ['S09.end-next'] },
+  S10: { covers: ['S10.mkdir-eexist'] },
+  S11: { covers: ['S11.owner-link'] },
+  S12: { covers: ['S12.postlist'] },
+  S13: { covers: ['S13.postlist-unreadable'] },
+  S14: { covers: [] },
+  S15: { covers: ['S15.deadline', 'S15.end-link-eio', 'I6'] },
+  S16: { covers: ['S16.json-g', 'S16.reserved-keys', 'I8'] },
+  S17: { covers: ['S17.d12-all-records', 'I7'] },
+  S18: { covers: ['S17.d12-all-records', 'S18.deferred-keep'] },
+  S19: { covers: [] },
+  S20: { covers: ['S20.end-tmp-per-try'] },
+  S21: { covers: ['S21.own-release-own-n'] },
+  S22: { covers: [] },
+  S23: { covers: ['S23.dead-end-link'] },
+  S24: { covers: [] },
+  S25: { covers: ['S25.ownerless-grace'] },
+  S26: { covers: ['S26.owner-failed-tomb'] },
+  S27: { covers: ['S27.gc'] },
+  S28: { covers: [] },
+  S29: { covers: ['S29.beacon-mirror'] },
+  S30: { covers: [] },
+  S31: { covers: ['S31.release-once', 'I7'] },
+  S32: { covers: ['S32.needs-head'] },
+  S33: { covers: [] },
+  S34: { covers: ['S34.lib-sh-kind'] },
+  S35: { covers: ['S35.doc-6.5'] },
+  S36: { covers: ['S36.one-chain', 'I4'] },
+  S37: { covers: ['S37.d5', 'S37.release-as-head-self', 'S32.needs-head'] },
+  S38: { covers: ['S38.a-no-reacquire'] },
+  S39: { covers: ['S38.b-prev-beacon'] },
+  S40: { covers: ['S38.c-m1-legacy-writer'] },
+  S41: { covers: ['S38.d-d6-beacon', 'I13'] },
+  S42: { covers: ['S38.e-d8-no-end'] },
+  S43: { covers: ['S43.d7-wrapped-state'] },
+  S44: { covers: ['S44.whitespace-root'] },
+  R1: { covers: ['R1'] },
+  R2: { covers: ['R2', 'S31.release-once'] },
+  R3: { covers: [] },
+  R4: { covers: ['R4'] },
+  R5: { covers: ['R5', 'S37.release-held', 'S32.needs-head'] },
+};
+
 /** What a row observes (plain values only: compared with toStrictEqual). */
 export type Obs = Record<string, unknown>;
 
@@ -137,8 +197,9 @@ export function bashGenOracle(id: RowId, impl: Impl): Obs {
     // S34: supervisor.lock's refusal names the generation's holder (pre: no chain, so it is taken).
     case 'S34':
       return head ? { kind: 'rec', label: 'sup-gen' } : { kind: '', label: '' };
-    // S35 (human decision 1): §6.5's OLD-PUTBACK-OVERLAP says what OLD-W-* say, and the six rows have one state (open
-    // with the doc test's MIXED_ROWS, outside PR-3b: dev-reports/issue-4559-pr3b-unapplied.md).
+    // S35 (human decision 1): §6.5's OLD-PUTBACK-OVERLAP says what OLD-W-* say, and the six rows have one state. The
+    // state itself (open) changes with the doc test's MIXED_ROWS, outside PR-3b's scope: C3, waiting for the human's
+    // approval (design §10 D-PR3b-3) — this row checks the one text and the one state, not which state.
     case 'S35':
       return { sameText: true, rows: ['OLD-PUTBACK-OVERLAP', 'OLD-W-APPEND', 'OLD-W-INODE', 'OLD-W-MV', 'OLD-W-RMRF', 'OLD-W-UNDO-CREATE'], oneState: true };
     // S36 (I4): bash, the sync JS and the TS copy choose one chain for one lock.

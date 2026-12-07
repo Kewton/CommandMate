@@ -11,13 +11,14 @@
  *   - the `g` codec: the older readers read a beacon record that has `g` (bash lock_owner_field, the
  *     develop JS readOwner).
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import { cleanAll, freshRoot, loadLegacy, readGens } from './lock-generation-4559-harness';
 import { deadPid, HOST, startPausedBash as startHeadBash, until } from './lock-holder-identity-4558-harness';
 import { writeOut } from './lock-legacy-copies-4559-harness';
+import { T5_MIXED } from './lock-bash-generation-covered-its-4559';
 
 afterEach(() => cleanAll());
 
@@ -37,7 +38,7 @@ const newJs = (root: string, timeoutMs: number, warn?: (l: string) => void) =>
   lockSync.acquireMachineLockSync('x', { lockPath: path.join(root, 'x.lock'), timeoutMs, pollMs: 10, ...(warn ? { warn } : {}) });
 
 describe('#4559 T5: the new JS × today\'s bash', () => {
-  it('while the new JS holds, today\'s bash does not take (it reads the beacon); after the release it does', async () => {
+  T5_MIXED.it('while the new JS holds, today\'s bash does not take (it reads the beacon); after the release it does', async () => {
     const root = freshRoot('t5-js-holds');
     const held = newJs(root, 0);
     expect(held.acquired).toBe(true);
@@ -55,7 +56,7 @@ describe('#4559 T5: the new JS × today\'s bash', () => {
     expect(free.out().trim().split('\n')).toEqual(['rc=0', 'done']);
   }, 30000);
 
-  it('while today\'s bash holds, the new JS does not take (M1: an older holder is named and waited for) and ends its own generation', async () => {
+  T5_MIXED.it('while today\'s bash holds, the new JS does not take (M1: an older holder is named and waited for) and ends its own generation', async () => {
     const root = freshRoot('t5-bash-holds');
     const hold = startPausedBash(root, 'lock_acquire x 1; echo "rc=$?"; lock_test_pause held; lock_release "$LOCK_PATH" "$LOCK_TOKEN"', ['held']);
     expect(await until(() => hold.reached('held'))).toBe(true);
@@ -75,7 +76,7 @@ describe('#4559 T5: the new JS × today\'s bash', () => {
     expect(after.release()).toBe('released');
   }, 30000);
 
-  it('a dead holder of today\'s bash (its record in the beacon, no `g`) is recovered by the new JS with today\'s steps', () => {
+  T5_MIXED.it('a dead holder of today\'s bash (its record in the beacon, no `g`) is recovered by the new JS with today\'s steps', () => {
     const root = freshRoot('t5-bash-dead');
     fs.mkdirSync(path.join(root, 'x.lock'));
     fs.writeFileSync(path.join(root, 'x.lock', 'owner'), JSON.stringify({ pid: deadPid(), host: HOST, token: 'B', acquiredAt: 0, v: 1 }));
@@ -88,7 +89,7 @@ describe('#4559 T5: the new JS × today\'s bash', () => {
 });
 
 describe('#4559 T5: the develop copy of the sync JS × the new JS', () => {
-  it('each waits while the other holds; the develop copy reads the beacon with `g`', async () => {
+  T5_MIXED.it('each waits while the other holds; the develop copy reads the beacon with `g`', async () => {
     const root = freshRoot('t5-legacy');
     const legacy = await loadLegacy(root);
     const lockPath = path.join(root, 'x.lock');

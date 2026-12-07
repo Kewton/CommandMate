@@ -600,16 +600,17 @@ fi
 # lock that differs in either respect is not a lock at all. `mkdir` is the
 # primitive because macOS ships no flock(1) and mkdir is atomic on every POSIX
 # filesystem — the same reason the TS implementation uses it.
-# #4559 PR-3b (S44): a CM_VERIFY_LOCK_ROOT of blanks only is no root (as machineLockRootOf trims it), and an unset
-# HOME is the passwd entry's home (bash's `~`, as os.homedir()): bash, the sync JS and TS choose one root, so one chain.
+# #4559 PR-3b (S44): a CM_VERIFY_LOCK_ROOT of blanks only is no root (as machineLockRootOf trims it). The home is
+# os.homedir()'s: HOME when it is set — an empty HOME is the empty home, so the root is `.commandmate/locks` as
+# path.join('', …) makes it — and the passwd entry's home (bash's `~`) when HOME is unset: bash, the sync JS and TS
+# choose one root, so one chain.
 LOCK_ROOT=${CM_VERIFY_LOCK_ROOT:-}
 case "$LOCK_ROOT" in *[![:space:]]*) ;; *) LOCK_ROOT="";; esac
 if [ -z "$LOCK_ROOT" ]; then
-  if [ -n "${HOME:-}" ]; then
-    LOCK_ROOT="$HOME/.commandmate/locks"
+  if [ -n "${HOME+set}" ]; then
+    LOCK_ROOT="${HOME:+$HOME/}.commandmate/locks"
   else
     LOCK_ROOT=~
-    case "$LOCK_ROOT" in /*) ;; *) LOCK_ROOT=/tmp;; esac
     LOCK_ROOT="$LOCK_ROOT/.commandmate/locks"
   fi
 fi
@@ -2088,7 +2089,7 @@ lock_obs_realpath() { # <point> <path>
   lock_test_obs_fault "$1" "$2"
   if [ -n "$LTF_CODE" ]; then LORP_CODE=$LTF_CODE; return 0; fi
   if ! command -v realpath >/dev/null 2>&1; then LORP_CODE=ENOSYS; return 0; fi
-  if lorp_out=$(LC_ALL=C realpath "$2" 2>&1) && [ -n "$lorp_out" ]; then
+  if lorp_out=$(LC_ALL=C realpath -- "$2" 2>&1) && [ -n "$lorp_out" ]; then
     case "$lorp_out" in
       /*) if [ -e "$lorp_out" ]; then LORP_STATE=resolved; LORP_PATH=$lorp_out; else LORP_STATE=absent; LORP_CODE=ENOENT; fi;;
       *) LORP_CODE=EINVAL;;
@@ -2455,8 +2456,21 @@ lock_gen_read_fields() { # <n>
   if [ -z "$LOCK_OWNER_CODEC" ]; then
     lgrf_t=${LOTX_TEXT#"${LOTX_TEXT%%[![:space:]]*}"}
     lgrf_t=${lgrf_t%"${lgrf_t##*[![:space:]]}"}
-    case "$lgrf_t" in '{'*'}') ;; *) LGF_STATE=unknown; LGF_CODE=EINVAL;; esac
+    # #4559 PR-3b (S24): a JSON object the JS's JSON.parse reads — `{}` or flat "key": string / number / true / false /
+    # null pairs (what setOwnerFields writes). `{bad}` and `{bad` are unknown (EINVAL), as the JS's parse error; a
+    # nested value is unknown here too (stricter than the JS: not recovered, never taken on a misread).
+    if ! lock_gen_fields_shape_ok "$lgrf_t"; then LGF_STATE=unknown; LGF_CODE=EINVAL; fi
   fi
+}
+
+lock_gen_fields_shape_ok() { # <trimmed text>
+  lgfs_ws='[[:space:]]*'
+  lgfs_str='"([^"\\]|\\.)*"'
+  lgfs_num='-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?'
+  lgfs_val="($lgfs_str|$lgfs_num|true|false|null)"
+  lgfs_pair="$lgfs_ws$lgfs_str$lgfs_ws:$lgfs_ws$lgfs_val$lgfs_ws"
+  lgfs_re="^[{]($lgfs_ws|$lgfs_pair(,$lgfs_pair)*)[}]$"
+  [[ $1 =~ $lgfs_re ]]
 }
 
 # §4.3 / §4.4 (judgeGen): judge generation <m>, the largest, which has no `end`. Its records all dead → `end` (dead)
@@ -2617,7 +2631,12 @@ lock_gen_take() {
         lgt_point=$LGI_POINT; lgt_path=$LGI_PATH; lgt_code=$LGI_CODE
         lock_gen_seam gen-owner-failed
         lock_gen_link_into "$lgt_n" tomb "" owner "$(lock_format_owner "$$" "$LOCK_TOKEN" "$(lock_now_ms)" "" "$lgt_n" 1)"
-        case "$LGI_STATE" in linked|exists) lock_gen_write_end "$lgt_n" withdrawn;; esac
+        case "$LGI_STATE" in
+          linked|exists) lock_gen_write_end "$lgt_n" withdrawn;;
+          # #4559 PR-3b (S26): the own tomb could not be written either — neither `end` nor the tomb is left: named
+          # (the generation stays owner-less; a later taker tombs it after the grace, §4.4).
+          *) echo "verify-run: machine-lock-gen-tomb-failed $LGP point=${LGI_POINT:-tomb-link} errno=${LGI_CODE:-EUNKNOWN}" >&2;;
+        esac
         LOCK_GEN_OWN=""
         LGT_STATE=unknown; LGT_POINT=$lgt_point; LGT_PATH=$lgt_path; LGT_CODE=$lgt_code
         return 0;;

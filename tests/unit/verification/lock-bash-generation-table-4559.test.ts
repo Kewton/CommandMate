@@ -13,273 +13,47 @@
  * and faults by the test seam CM_VERIFY_TEST_OBS_FAULT (`<point>=<ERRNO>`, `<point>#<n>=<ERRNO>` counted per point).
  * Every bash and every child group a row starts is killed in afterEach (I10), and the private directory removed.
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { afterAll, afterEach, beforeAll, vi } from 'vitest';
+import { vi } from 'vitest';
 import { defineTableTest, type TableRow } from '../../helpers/table-test';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
-import { keptDeadPid } from '../../helpers/dead-pid';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import * as tsCore from '../../../src/lib/verification/machine-lock-sync-core.generated';
-import { writeOut } from './lock-legacy-copies-4559-harness';
 import { IMPLS, PRE_EXCLUDED, ROW_IDS, bashGenTableOracle, type Impl, type Obs, type RowId } from './lock-bash-generation-table-4559.oracle';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
-const REPO = path.resolve(__dirname, '../../..');
-const HOST = os.hostname();
-const deadPid = keptDeadPid();
-const ALIVE = process.pid;
+import {
+  installBench,
+  REPO,
+  deadPid,
+  ALIVE,
+  HEAD,
+  PRE,
+  place,
+  startBash,
+  runBash,
+  untilOr,
+  outVars,
+  namedPoint,
+  G,
+  namedChain,
+  byPathChain,
+  gensAt,
+  endOf,
+  genOfToken,
+  jsonRec,
+  kvRec,
+  mkGen,
+  mkBeacon,
+  OLD,
+  pathWithout,
+  liveGroup,
+  type Place,
+} from './lock-bash-generation-bench-4559';
 
-interface Tree {
-  vr: string;
-  ml: string;
-  rl: string;
-  lib: string;
-}
-const HEAD: Tree = {
-  vr: path.join(REPO, '.claude/skills/cmate-verify/scripts/verify-run.sh'),
-  ml: path.join(REPO, 'scripts/lib/machine-lock.sh'),
-  rl: path.join(REPO, 'scripts/uat/run-lock.sh'),
-  lib: path.join(REPO, 'scripts/agent-health/product/lib.sh'),
-};
-let preBase = '';
-let PRE: Tree = HEAD;
-
-beforeAll(() => {
-  preBase = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-bash-gen-pre-'));
-  const w = writeOut(preBase, '7c8f5aa9b');
-  PRE = { vr: w['verify-run.sh.txt'], ml: w['machine-lock.sh.txt'], rl: w['run-lock.sh.txt'], lib: w['lib.sh.txt'] };
-});
-afterAll(() => {
-  if (preBase) fs.rmSync(preBase, { recursive: true, force: true });
-});
-
-// ------------------------------------------------------------------------------------------- the bench
-
-const children: ChildProcess[] = [];
-const groups: number[] = [];
-let bases: string[] = [];
-
-afterEach(() => {
-  for (const c of children.splice(0)) {
-    try {
-      c.kill('SIGKILL');
-    } catch {
-      // gone already
-    }
-  }
-  for (const g of groups.splice(0)) {
-    try {
-      process.kill(-g, 'SIGKILL');
-    } catch {
-      // gone already
-    }
-  }
-  for (const b of bases) fs.rmSync(b, { recursive: true, force: true });
-  bases = [];
-});
-
-interface Place {
-  base: string;
-  root: string;
-  home: string;
-  tmp: string;
-  runLock: string;
-  product: string;
-  pause: string;
-  env: Record<string, string>;
-}
-
-function place(tag: string): Place {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), `lock-bash-gen-${tag}-`));
-  bases.push(base);
-  const root = path.join(base, 'locks');
-  const home = path.join(base, 'home');
-  const tmp = path.join(base, 'tmp');
-  const runLock = path.join(base, 'run', 'commandmate-run.lock');
-  const product = path.join(base, 'product');
-  const pause = path.join(base, 'pause');
-  for (const d of [root, home, tmp, path.dirname(runLock), product, pause]) fs.mkdirSync(d, { recursive: true });
-  return {
-    base,
-    root,
-    home,
-    tmp,
-    runLock,
-    product,
-    pause,
-    env: {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      HOME: home,
-      TMPDIR: tmp,
-      LANG: 'C',
-      CM_VERIFY_LOCK_ROOT: root,
-      CM_RUN_LOCK_DIR: runLock,
-      PRODUCT_BASE: product,
-      CM_VERIFY_TEST_HANDOFF_DIR: pause,
-    },
-  };
-}
-
-type Section = 'vr' | 'ml' | 'rl' | 'lib';
-const PRELUDE: Record<Section, string> = {
-  vr: `eval "$(sed -n '/^# --- machine-wide gate lock/,/^# --- gate execution/p' "$CM_T_VR")"`,
-  ml: '. "$CM_T_ML" || exit 3',
-  rl: '. "$CM_T_RL" || exit 3',
-  lib: '. "$CM_T_LIB" 2>/dev/null',
-};
-
-interface Bash {
-  child: ChildProcess;
-  out: () => string;
-  err: () => string;
-  exited: Promise<number | null>;
-  reached: (stage: string) => boolean;
-  go: (stage: string) => void;
-}
-
-function startBash(impl: Impl, p: Place, section: Section, body: string, env: Record<string, string> = {}): Bash {
-  const tree = impl === 'head' ? HEAD : PRE;
-  let out = '';
-  let err = '';
-  const child = spawn('/bin/bash', ['-c', `${PRELUDE[section]}\n${body}`], {
-    env: { NODE_ENV: 'test', ...p.env, CM_T_VR: tree.vr, CM_T_ML: tree.ml, CM_T_RL: tree.rl, CM_T_LIB: tree.lib, ...env },
-    cwd: p.tmp,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  children.push(child);
-  child.stdout?.on('data', (d) => (out += String(d)));
-  child.stderr?.on('data', (d) => (err += String(d)));
-  const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
-  return {
-    child,
-    out: () => out,
-    err: () => err,
-    exited,
-    reached: (stage) => fs.existsSync(path.join(p.pause, `${stage}.reached`)),
-    go: (stage) => fs.writeFileSync(path.join(p.pause, `${stage}.go`), ''),
-  };
-}
-
-async function runBash(impl: Impl, p: Place, section: Section, body: string, env: Record<string, string> = {}): Promise<{ code: number | null; out: string; err: string }> {
-  const b = startBash(impl, p, section, body, env);
-  const code = await b.exited;
-  return { code, out: b.out(), err: b.err() };
-}
-
-/** Polls until `cond` or the bash exited; true when cond held. */
-async function untilOr(b: Bash, cond: () => boolean, limitMs = 20000): Promise<boolean> {
-  let done = false;
-  void b.exited.then(() => (done = true));
-  const end = Date.now() + limitMs;
-  while (Date.now() < end) {
-    if (cond()) return true;
-    if (done) return cond();
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  return cond();
-}
-
-/** `KEY=value` lines of a bash's stdout. */
-const outVars = (out: string): Record<string, string> => {
-  const vars: Record<string, string> = {};
-  for (const line of out.split('\n')) {
-    const m = /^([A-Za-z_0-9]+)=(.*)$/.exec(line);
-    if (m) vars[m[1]] = m[2];
-  }
-  return vars;
-};
-
-/** The point an acquisition named unknown first (`machine-lock-unknown point=<p> …`), or null. */
-const namedPoint = (err: string): string | null => /machine-lock-unknown point=([a-z0-9-]+)/.exec(err)?.[1] ?? null;
-
-const G = (n: number): string => `g${String(n).padStart(12, '0')}`;
-const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
-const hash32 = (s: string): string => crypto.createHash('sha256').update(s).digest('hex').slice(0, 32);
-const real = (d: string): string => fs.realpathSync.native(d);
-const namedChain = (p: Place, name: string): string => path.join(p.root, `${name}.gen`);
-const byPathChain = (p: Place, lockPath: string): string => path.join(p.root, 'by-path', `${hash32(`${real(path.dirname(lockPath))}/${asciiLower(path.basename(lockPath))}`)}.gen`);
-
-interface GenView {
-  name: string;
-  owner: string | null;
-  h: number;
-  end: string | null;
-}
-function gensAt(genDir: string): GenView[] {
-  if (!fs.existsSync(genDir)) return [];
-  return fs
-    .readdirSync(genDir)
-    .filter((n) => /^g\d{12}$/.test(n))
-    .sort()
-    .map((name) => {
-      const dir = path.join(genDir, name);
-      const read = (f: string): string | null => (fs.existsSync(path.join(dir, f)) ? fs.readFileSync(path.join(dir, f), 'utf8') : null);
-      let h = 0;
-      while (fs.existsSync(path.join(dir, `owner.h${h + 1}`))) h++;
-      const end = read('end');
-      return { name, owner: read('owner'), h, end: end === null ? null : end.trim().split(/\s+/)[0] };
-    });
-}
-const endOf = (genDir: string, n: number): string | null => gensAt(genDir).find((g) => g.name === G(n))?.end ?? null;
-/** The generation whose owner names `token` (the record's token, JSON or kv), or null. A tomb is not a holding: its
- * token is its writer's (the recoverer's, §4.4), so a tomb never answers. */
-const genOfToken = (genDir: string, token: string): string | null =>
-  gensAt(genDir).find(
-    (g) =>
-      g.owner !== null &&
-      !g.owner.includes('"tomb":1') &&
-      !g.owner.split('\n').includes('tomb=1') &&
-      (g.owner.includes(`"token":"${token}"`) || g.owner.split('\n').includes(`token=${token}`)),
-  )?.name ?? null;
-
-const jsonRec = (r: { pid: number; token: string; g?: number; tomb?: 1; pgid?: number; v?: number | null }): string =>
-  `${JSON.stringify({ pid: r.pid, host: HOST, token: r.token, acquiredAt: Date.now(), ...(r.pgid ? { pgid: r.pgid } : {}), ...(r.v === null ? {} : { v: r.v ?? 1 }), ...(r.g ? { g: r.g } : {}), ...(r.tomb ? { tomb: 1 } : {}) })}\n`;
-const kvRec = (r: { pid: number; token: string; label: string; g?: number; extra?: string[] }): string =>
-  [`pid=${r.pid}`, `host=${HOST}`, `token=${r.token}`, 'started_at=2026-01-01T00:00:00Z', 'v=1', `label=${r.label}`, ...(r.extra ?? []), ...(r.g ? [`g=${r.g}`] : [])].join('\n') + '\n';
-
-function mkGen(genDir: string, n: number, files: Record<string, string> = {}): string {
-  const dir = path.join(genDir, G(n));
-  fs.mkdirSync(dir, { recursive: true });
-  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), text);
-  return dir;
-}
-function mkBeacon(lockPath: string, owner: string): void {
-  fs.mkdirSync(lockPath, { recursive: true });
-  fs.writeFileSync(path.join(lockPath, 'owner'), owner);
-}
-const OLD = new Date('2020-01-01T00:00:00Z');
-
-/** A PATH of the commands the lock uses, without `drop` (each one a symlink to the machine's). */
-function pathWithout(p: Place, drop: string[]): string {
-  const bin = path.join(p.base, 'bin');
-  fs.mkdirSync(bin, { recursive: true });
-  const want = ['ls', 'mkdir', 'mv', 'cat', 'awk', 'date', 'hostname', 'rm', 'rmdir', 'sed', 'sort', 'grep', 'tr', 'ps', 'stat', 'find', 'tail', 'head', 'sleep', 'id', 'dirname', 'basename', 'touch', 'wc', 'cut', 'env', 'link', 'ln', 'realpath', 'shasum', 'sha256sum', 'perl', 'uname', 'kill', 'printf'];
-  for (const c of want) {
-    if (drop.includes(c)) continue;
-    for (const d of ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin']) {
-      const f = path.join(d, c);
-      if (fs.existsSync(f)) {
-        fs.symlinkSync(f, path.join(bin, c));
-        break;
-      }
-    }
-  }
-  return bin;
-}
-
-/** A process group of its own that lives until afterEach (a gate's / a server's group). */
-function liveGroup(): number {
-  const c = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' });
-  children.push(c);
-  if (typeof c.pid !== 'number') throw new Error('no group');
-  groups.push(c.pid);
-  return c.pid;
-}
+installBench();
 
 // ------------------------------------------------------------------------------------------- the rows
 

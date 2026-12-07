@@ -52,6 +52,7 @@ import {
   writeOwner,
 } from './lock-4288-harness';
 import { guardTmpDirCount } from './tmp-leak-guard-4288';
+import { D4_REAL } from './lock-bash-generation-covered-its-4559';
 
 // Every temp directory this file makes is removed (counted before and after: pr1af-impl-9).
 guardTmpDirCount(["lock-extract-4288-"]);
@@ -264,7 +265,7 @@ describe('P2: a failed rmdir of the empty <lock> keeps the moved-aside record an
     expect(goneEntries(root, name)).toEqual([]);
   }, 30000);
 
-  it.skipIf(isRoot).each(IMPLS)('%s: a REAL failure (a lock root that cannot be written: EACCES) is named the same way', async (impl) => {
+  D4_REAL.it.skipIf(isRoot).each(IMPLS)('%s: a REAL failure (a lock root that cannot be written: EACCES) is named the same way', async (impl) => {
     const name = 'half-real';
     setup(name);
     fs.mkdirSync(path.join(root, `${name}.queue`));

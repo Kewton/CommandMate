@@ -32,6 +32,7 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadPid } from '@tests/helpers/dead-pid';
 import { writeOut } from '../../verification/lock-legacy-copies-4559-harness';
+import { D3_PROCS } from '../../verification/lock-bash-generation-covered-its-4559';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const LIB_SH = path.join(REPO_ROOT, 'scripts/agent-health/product/lib.sh');
@@ -335,7 +336,7 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
     { who: 'an acquirer', role: 'sup' as const, judged: 'recover-judged' },
   ];
   for (const s of STALLED) {
-    it(
+    D3_PROCS.it(
       `a recoverer stopped after its judgement and before its re-read (${s.who}, ${s.judged}) does not move the live lock: no second holder`,
       async () => {
         const run = setup();

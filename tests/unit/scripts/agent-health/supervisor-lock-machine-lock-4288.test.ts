@@ -44,6 +44,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadPid } from '@tests/helpers/dead-pid';
+import { D2_CELLS } from '../../verification/lock-bash-generation-covered-its-4559';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const MACHINE_LOCK_SH = path.join(REPO_ROOT, 'scripts/lib/machine-lock.sh');
@@ -1829,7 +1830,7 @@ describe.each(CALLERS)('Issue #4288 PR1c behaviour: %s (lib.sh / deadline-guard.
     if (!HAS_TOOLS) {
       it.todo(`${title} — needs ps and hostname`);
     } else {
-      it(title, () => checkRow(e), 60_000);
+      D2_CELLS.it(title, () => checkRow(e), 60_000);
     }
   }
   if (rows.length === 0) {
@@ -2214,7 +2215,7 @@ describe('Issue #4288 PR1c failure outcomes (design §3): every outcome of the t
     } else if (o.failure === 'F33-loader') {
       it(title, () => driveLoader(o.caller), 60_000);
     } else {
-      it(title, () => driveFailure(o.failure, o.caller), 60_000);
+      D2_CELLS.it(title, () => driveFailure(o.failure, o.caller), 60_000);
     }
   }
 });
