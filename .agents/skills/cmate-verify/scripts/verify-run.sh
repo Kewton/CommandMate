@@ -835,7 +835,7 @@ lock_errno_text() { # <errno>
 
 # An errno carried in an exit code (lock_obs_create answers from a pipeline's last element): its
 # index in LOCK_ERRNOS (LEI_INDEX; a name not listed is EUNKNOWN's), and back. The bands of
-# lock_obs_create (10+i, 40+i, 70+i, 85+i, 100+i; 99 is F11's ENOENT) hold for at most 14 names:
+# lock_obs_create (10+i, 40+i, 55+i, 70+i, 85+i, 100+i; 99 is F11's ENOENT) hold for at most 14 names:
 # a 15th would make 85+14 read as 99 (tests/unit/verification/lock-pr1af-impl2-4288.test.ts fixes it).
 LOCK_ERRNOS="ESRCH EPERM EACCES ENOENT EEXIST EIO EISDIR ENOTDIR ENOTEMPTY ENOSPC ELOOP EROFS EINVAL EUNKNOWN"
 lock_errno_index() { # <errno>
@@ -1214,8 +1214,8 @@ lock_stat_line() { # <type|size|mtime-s>
 # pipeline, so it answers by its exit code — i is lock_errno_index's:
 #   0 taken | 3 exists (the link met an owner; own tmp removed) | 6 another record read back (own tmp
 #   removed) | 10+i the tmp not created (nothing of ours: the caller's rmdir removes the <lock> only
-#   when empty) | 40+i opened, the write failed or read back short (the tmp removed unless that
-#   failed too) | 70+i published, the read-back unknown, the own owner undone (the caller rmdir-s) |
+#   when empty) | 40+i opened, the write failed (the tmp removed unless that failed too) | 55+i the
+#   same, the write read back short (owner-write-short; #4559 PR-3b) | 70+i published, the read-back unknown, the own owner undone (the caller rmdir-s) |
 #   85+i the link failed (owner-publish; the tmp removed, the caller rmdir-s) | 99 the link answered
 #   ENOENT (F11: no rmdir — a <lock> there now is not ours) | 100+i the read-back unknown and the owner
 #   not shown to be ours (linked back, or the undo failed: no rmdir).
@@ -1227,6 +1227,7 @@ lock_obs_create() { # <point> <file> <token>
   lco_lock=${2%/*}
   lco_tmp="$lco_lock/.owner-$3"
   lco_undo="$lco_lock/.undo-$3"
+  lco_short_failed=""
   if ! lco_text=$(cat); then
     lock_errno_index EIO
     return $(( 10 + LEI_INDEX ))
@@ -1257,11 +1258,14 @@ lock_obs_create() { # <point> <file> <token>
       lco_fail=$(lock_errno_of "$lco_back")
     elif [ "$lco_back" != "$lco_text" ]; then
       lco_fail=${lco_short:-EIO}
+      lco_short_failed=1
     fi
   fi
   if [ -n "$lco_fail" ]; then
     if ! lock_test_fault owner-unlink; then lco_rm=$(lock_obs_unlink owner-unlink "$lco_tmp") || lco_rm=""; fi
     lock_errno_index "$lco_fail"
+    # #4559 PR-3b (redirect 8, C): the short write is its own point (design 4288 §2.8; JS owner-write-short).
+    if [ -n "${lco_short_failed:-}" ]; then return $(( 55 + LEI_INDEX )); fi
     return $(( 40 + LEI_INDEX ))
   fi
   lock_test_pause owner-tmp-written
@@ -3065,9 +3069,12 @@ lock_acquire_path() { # <lock-path> <queue-dir> <budget-seconds>
                 if [ "$la_rc" -ge 10 ] && [ "$la_rc" -lt 40 ]; then
                   la_what=owner-create-failed
                   lock_note_unknown owner-create "$LOCK_PATH/owner" "$(lock_errno_at $(( la_rc - 10 )))"
-                elif [ "$la_rc" -ge 40 ] && [ "$la_rc" -lt 70 ]; then
+                elif [ "$la_rc" -ge 40 ] && [ "$la_rc" -lt 55 ]; then
                   la_what=owner-write-failed
                   lock_note_unknown owner-write "$LOCK_PATH/owner" "$(lock_errno_at $(( la_rc - 40 )))"
+                elif [ "$la_rc" -ge 55 ] && [ "$la_rc" -lt 70 ]; then
+                  la_what=owner-write-failed
+                  lock_note_unknown owner-write-short "$LOCK_PATH/owner" "$(lock_errno_at $(( la_rc - 55 )))"
                 elif [ "$la_rc" -ge 70 ] && [ "$la_rc" -lt 85 ]; then
                   la_what=owner-readback-unknown
                   lock_note_unknown owner-readback "$LOCK_PATH/owner" "$(lock_errno_at $(( la_rc - 70 )))"
