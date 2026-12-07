@@ -36,7 +36,7 @@ import {
 import type { AgentInstance } from '@/lib/cli-tools/types';
 import { installRadixJsdomPolyfills } from '@tests/helpers/radix-jsdom';
 import { jsonReply } from '../prompt-response-outcome-3292/cases';
-import { routePostSitesIn, scannedFiles } from '../lib/send-outcome/send-post-sites-k1';
+import { isSendUrlText, routePostSitesIn, scannedFiles } from '../lib/send-outcome/send-post-sites-k1';
 import {
   NO_REPLY_FUNCTION,
   READ_REPLY_FILES,
@@ -234,6 +234,22 @@ function toastNotice(): string | null {
   return call ? `toast:${String(call[0]).replace(/^worktree\./, '')}:${String(call[1])}` : null;
 }
 
+/**
+ * S6 (no resend of its own): how long after a press the POSTs are counted. Long past any retry a
+ * reader could schedule with a timer — the clock is faked from the press on, so a resend delayed by
+ * `setTimeout` lands inside this window rather than after the count.
+ */
+const NO_RESEND_WINDOW_MS = 10_000;
+
+/** Press, then let {@link NO_RESEND_WINDOW_MS} pass on a faked clock (it still moves with real time). */
+async function pressThenWaitOut(press: () => void): Promise<void> {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  press();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(NO_RESEND_WINDOW_MS);
+  });
+}
+
 /** R7a / R7b: the phone's sheet in the detail screen. */
 async function observePhone(reader: ReaderSpec, reply: ReplyKind): Promise<Observed> {
   useTerminalPanePollingMock.mockReturnValue(pane(false));
@@ -272,10 +288,7 @@ async function observePhone(reader: ReaderSpec, reply: ReplyKind): Promise<Obser
   await waitFor(() => expect(button).toBeEnabled());
 
   gate.refuses = reply === 'gate-refused';
-  fireEvent.click(button);
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 80));
-  });
+  await pressThenWaitOut(() => fireEvent.click(button));
   if (posted.length > 0) expect(posted[0]).toBe(`/api/worktrees/${WORKTREE_ID}/${reader.route}`);
 
   return {
@@ -312,11 +325,8 @@ async function observeSplit(reader: ReaderSpec, reply: ReplyKind): Promise<Obser
   );
   const panel = await screen.findByTestId('prompt-panel');
   gate.refuses = reply === 'gate-refused';
-  fireEvent.click(panel);
+  await pressThenWaitOut(() => fireEvent.click(panel));
   await waitFor(() => expect(setPromptAnswering).toHaveBeenLastCalledWith(false));
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
   if (posted.length > 0) expect(posted[0]).toBe(`/api/worktrees/${WORKTREE_ID}/${reader.route}`);
   return { notice: toastNotice(), kept: clearPrompt.mock.calls.length === 0, posts: posted.length };
 }
@@ -335,11 +345,8 @@ async function observePlanReview(reader: ReaderSpec, reply: ReplyKind): Promise<
   render(<PlanReviewControls worktreeId={WORKTREE_ID} cliToolId="command-code" />);
   fireEvent.change(screen.getByTestId('plan-review-comment-input'), { target: { value: COMMENT } });
   gate.refuses = reply === 'gate-refused';
-  fireEvent.click(screen.getByTestId('plan-review-submit'));
+  await pressThenWaitOut(() => fireEvent.click(screen.getByTestId('plan-review-submit')));
   await waitFor(() => expect(screen.getByTestId('plan-review-submit')).not.toBeDisabled());
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
   if (posted.length > 0) expect(posted[0]).toBe(`/api/worktrees/${WORKTREE_ID}/${reader.route}`);
   const error = screen.queryByTestId('plan-review-error');
   // The first line is the localized sentence (its key, under the global next-intl mock).
@@ -373,6 +380,7 @@ describe('[#4714 i4] what each prompt answer reader says, per reply (the table)'
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     gate.refuses = false;
     vi.unstubAllGlobals();
@@ -510,6 +518,12 @@ describe('[#4714 i4] S9: the guards\' URL rule sees a trailing slash', () => {
         route: TRAILING_SLASH_SITE.route,
       },
     ]);
+  });
+
+  it('positive: K1\'s `/send` sees a trailing slash too (`…/send/`), the same rule widened', () => {
+    expect(isSendUrlText('/api/worktrees/${}/send/')).toBe(true);
+    expect(isSendUrlText('/api/worktrees/${}/send/?x=1')).toBe(true);
+    expect(isSendUrlText('/api/worktrees/${}/sender/')).toBe(false);
   });
 
   it('negative: a longer segment that ends in `/` is not one (`…/prompt-response-x/`)', () => {

@@ -73,6 +73,7 @@ export type ReplyKind =
   | 'not-found-404'
   | 'refused-200'
   | 'input-lost-no-keys-500'
+  | 'input-lost-keys-sent-500'
   | 'known-refusal-200'
   | 'answered-200';
 
@@ -94,6 +95,10 @@ export const REPLIES: Readonly<Record<ReplyKind, ReplySpec>> = {
   'refused-200': { kind: 'reply', status: 200, body: { success: false, reason: 'prompt_no_longer_active' } },
   'input-lost-no-keys-500': {
     kind: 'reply', status: 500, body: { error: 'Failed to send answer to tmux', reason: 'answer_input_lost' },
+  },
+  'input-lost-keys-sent-500': {
+    kind: 'reply', status: 500,
+    body: { error: 'Failed to send answer to tmux', reason: 'answer_input_lost', keysSent: true },
   },
   'known-refusal-200': { kind: 'reply', status: 200, body: { success: false, reason: 'plan_review_busy' } },
   'answered-200': { kind: 'reply', status: 200, body: { success: true } },
@@ -136,6 +141,9 @@ function expectedOf(reader: ReaderSpec, reply: ReplyKind): Observed {
     case 'input-lost-no-keys-500':
       // No `keysSent`: not part-way for the toast; the controls know the reason's own sentence (#4031).
       return { notice: toast ? TOAST_FAILED : 'inline:planReview.refusal.inputLost', kept: true, posts };
+    case 'input-lost-keys-sent-500':
+      // Part-way (`partial`) and a reason the controls know: the reason's own sentence comes first (#4031).
+      return { notice: toast ? TOAST_PARTIAL : 'inline:planReview.refusal.inputLost', kept: true, posts };
     case 'known-refusal-200':
       return { notice: toast ? TOAST_REFUSED : 'inline:planReview.refusal.busy', kept: true, posts };
     case 'answered-200': // S7

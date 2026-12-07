@@ -114,11 +114,13 @@ const routeUrlPatterns = new Map<string, RegExp>();
 /**
  * Issue #4684 (design v2 §5, Q6): the URL rule with the route's last segment as an argument, so the
  * key routes' guard (`tests/unit/guards/key-route-post-sites-4684.test.ts`) reads the same syntax.
- * `/send` is `segment = 'send'`: its rule is the one K1 fixed, unchanged.
+ * `/send` is `segment = 'send'`: K1's rule, widened by #4714 below (for every segment, `/send` too).
  *
- * Issue #4714 i4 (count G1): one `/` after the segment is allowed (`…/prompt-response/`), so a mouth
- * written with a trailing slash is a site of its route (unlisted, red), not unseen. A longer segment
- * (`…/prompt-response-x/`) is still not one.
+ * Issue #4714 i4 (count G1): one `/` after the segment is allowed (`…/prompt-response/`, `…/send/`),
+ * so a mouth written with a trailing slash is a site of its route (unlisted, red), not unseen. The
+ * change only widens what is seen: every URL that was a site still is, and the repository's tables
+ * (K1's `/send` rows and the two #4684 guards') are unchanged. A longer segment
+ * (`…/prompt-response-x/`, `…/sender/`) is still not one.
  */
 function routeUrlPattern(segment: string): RegExp {
   // Issue #4684 PR2 (design §8): compiled once per segment, not once per literal.
