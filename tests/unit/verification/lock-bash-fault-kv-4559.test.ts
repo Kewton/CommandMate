@@ -9,34 +9,23 @@
  *    lines) and the TS `KV_CODEC.format`; a reserved key in the caller's lines is refused (bash
  *    `lock_owner_extra_reserved`, the JS `RESERVED_OWNER_FIELDS` — g and tomb included).
  *
- * `KV_CODEC` is not exported: its object literal is read out of run-lock.ts as it is and compiled with esbuild, so the
- * rows run the reader the TS runs. Temporary roots only (os.tmpdir()).
+ * `KV_CODEC` is not exported: lock-bash-fault-kv-4559.ts reads its object literal out of run-lock.ts as it is and compiles
+ * it with esbuild, so the rows run the reader the TS runs. Temporary roots only (os.tmpdir()).
  */
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { transformSync } from 'esbuild';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
+import { loadKvCodec, type KvCodec } from './lock-bash-fault-kv-4559';
 
 const REPO = path.resolve(__dirname, '../../..');
 const ML = path.join(REPO, 'scripts/lib/machine-lock.sh');
 const BASE = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-bash-fault-kv-'));
 afterAll(() => fs.rmSync(BASE, { recursive: true, force: true }));
 
-interface KvCodec {
-  parse: (text: string) => Record<string, unknown>;
-  format: (record: Record<string, unknown>) => string;
-}
-const KV: KvCodec = (() => {
-  const src = fs.readFileSync(path.join(REPO, 'src/lib/agent-health/run-lock.ts'), 'utf8');
-  const body = /\nconst KV_CODEC = (\{[\s\S]*?\n\});\n/.exec(src)?.[1];
-  if (!body) throw new Error('KV_CODEC not found in run-lock.ts');
-  const js = transformSync(`(${body})`, { loader: 'ts' }).code.trim().replace(/;$/, '');
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval
-  return new Function('os', `return ${js};`)(os) as KvCodec;
-})();
+const KV: KvCodec = loadKvCodec(REPO);
 
 /** Runs `body` in bash with machine-lock.sh loaded and the kv codec on; one JSON line per `emit`. */
 function bash(body: string, env: Record<string, string> = {}): string[] {
