@@ -324,7 +324,6 @@ drain_group G:
 | `owner-fields` | bash・TS・同期 JS | 呼び手の欄（`LOCK_OWNER_EXTRA`／`ownerFields`）に予約の鍵が無いか（PR1a-f の I1-c） | 札も `mkdir` もせずに断る（取らない） |
 | `ownerless-mtime` | bash・TS・同期 JS | owner の無い空の `<lock>` の mtime（`ownerlessGraceMs` の年齢。D3） | 古いと読まない: `<lock>` を消さない・その周回は `mkdir` しない（取らない） |
 | `ownerless-rmdir` | bash・TS・同期 JS | 猶予を過ぎた owner の無い空の `<lock>` の `rmdir` | その周回は `mkdir` しない（取らない）。点・パス・errno を出す |
-| `handoff-read` | bash | 公開の前の最初の owner の読み（T0 の欄 `label`・`run_dir` の引き継ぎと pid の確かめ） | 読み直さず、ゲートを始めない（stage=token。点と errno を名指す）〔#4559 PR-3b〕 |
 | `handoff-group` | bash | `ps -o pgid=`（ゲートのグループ G の確かめ） | ゲートを始めない（stage=group） |
 | `handoff-token` | bash・TS・同期 JS | 公開の前の owner の読み（T0 か） | ゲートを始めない・解放しない（stage=token） |
 | `handoff-publish` | bash・TS・同期 JS | `mv .owner-T1 → owner`（公開） | ゲートを始めない（stage=mv） |
@@ -365,6 +364,19 @@ drain_group G:
 | `gen-fields-read` | bash・TS・同期 JS | 世代の fields の読み（merge-pr のフェーズ。回収の callback と held by） | 回収しない（未確認の書き込みを idle と読まない）。次の周で読み直す |
 | `handoff-gen-tmp` | bash・TS・同期 JS | 引渡しの記録 owner.h<k> の tmp の排他作成と書き込み | ゲートを始めない（stage=tmp。目印を書き直さない） |
 | `handoff-gen-link` | bash・TS・同期 JS | link tmp → g<N>/owner.h<k> | ゲートを始めない（stage=tmp。目印を書き直さない） |
+
+#### verify-run.sh の外の点（`scripts/uat/run-lock.sh`）
+
+この表は §2.8 の表の行ごとの試験（`lock-observation-points-4288`）の対象外。run-lock.sh の実の点との一致は `lock-bash-fault-set-pid-4559` が固定する（run-lock.sh の `lock_obs_*`・`lock_gone_candidates` の点のうち verify-run.sh に無いもの＝この表）。点の欄は `` `点`（run-lock.sh） `` の形（§2.8 の表の行と読まれない）。出どころはどれも adbc7f9bf（#4288 PR1b #4320）。
+
+| 点 | 実装 | 観測するもの | 不明のとき |
+|----|------|------------|-----------|
+| `why-owner`（run-lock.sh） | bash | 断りの文の保有者の読み（会った世代の保有者の記録、無ければ `<lock>/owner`） | 保有者と読まない: `cannot tell: point=why-owner path=… errno=…` で断る |
+| `why-list`（run-lock.sh） | bash | owner の無い `<lock>` の中身の一覧（「まだ owner が無い」か「空でない」か） | 空と読まない: `cannot tell: point=why-list path=… errno=…` で断る |
+| `inherit-owner`（run-lock.sh） | bash | D8 の継承: `<lock>/owner` の読み（親の token で生きているか） | 継がない（ふつうの取得へ。そこで断る） |
+| `inherit-list`（run-lock.sh） | bash | D8 の継承: `<lock>` が無いときの退避の記録の一覧 | 継がない |
+| `inherit-gone-owner`（run-lock.sh） | bash | D8 の継承: 退避の記録の owner の読み（同じ token で生きているか） | その記録を継がない |
+| `handoff-read`（run-lock.sh） | bash | 公開の前の最初の owner の読み（T0 の欄 `label`・`run_dir` の引き継ぎと pid の確かめ） | 読み直さず、ゲートを始めない（stage=token。点と errno を名指す）〔#4559 PR-3b〕 |
 
 - **網羅の検査**（D2・E の入口の網羅の検査と同じ形）: `tests/unit/verification/lock-observation-scan-4288.ts` が 3 実装のソースから (1) 名前の付いた観測点（`lock_obs_* <点>`・`lock_rmdir_errno <点>`・`obs.*('<点>'`〔`obs.rmdir` を含む〕・`goneCandidates(ctx, '<点>')`・`lock_gone_candidates <点>`）と (2) 観測の**生の呼び出し**（bash の `kill -0`・`mkdir`・`mv`・`ls`・`cat`・`ps -o`・`.gone-*` の glob・`lock_owner_field`、TS・同期 JS の `process.kill(`・`readdirSync(`・`lstatSync(`・`readFileSync(`・`mkdirSync(`・`renameSync(`・`readOwner(`）を、それを含む関数ごとに数える。(1) は上の表と一致、(2) は「観測の関数そのもの」か理由つきの許可（札の書き込み・置き場の `mkdir -p`・待ちの表示など、判断に使わないか既に fail-closed のもの）の一覧と件数まで一致しなければ落ちる。自己テストで、新しい関数の `kill -0`・glob・`readdirSync`、許可した関数の 2 つ目の呼び出し、表に無い観測点（`rmdir` の点の名前の変更と、新しい関数の `obs.rmdir`／`lock_rmdir_errno` を含む）のそれぞれを足したソースで検査が落ちることを確かめる。
 - **行ごとの注入**: 読み手の 18 点 × 3 実装（54 行）は、行ごとに「注入あり → 取らない・消さない・解放しない（待ちは予算で終わり、点・パス・errno を出す）」と「同じ状態で注入なし → 逆の結果」の対で固定する（注入が結果を変えたことの対照）。書き手の 9 点は `verify-run-holder-group-4288.test.ts` で `FAIL exit=125`・`stage=…`・副作用 0 を固定する。実物の失敗（root の `chmod 0333`）でも 3 実装が取らないこと、直しを外した形（bash の glob で未展開を「無い」と読む読み手、同期 JS の一覧の失敗を空とする読み手、第 4 版の `kill -0` の成功だけを見るグループの判定）が同じ失敗の下で取る・解放することを陽性の対照にする。
