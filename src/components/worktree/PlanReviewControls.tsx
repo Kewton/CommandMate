@@ -51,7 +51,7 @@
 import { useCallback, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import type { CLIToolType } from '@/lib/cli-tools/types';
-import { readPromptResponseReply } from '@/lib/prompt-response-outcome';
+import { noReplyPromptResponse, readPromptResponseReply } from '@/lib/prompt-response-outcome';
 import { newSendOperationKey } from '@/types/send-operation-key';
 import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import {
@@ -92,9 +92,18 @@ const KNOWN_REFUSAL_KEYS: Record<string, string> = {
   answer_input_lost: 'planReview.refusal.inputLost',
 };
 
+/** Issue #4714 item 4: the sentence for an action that may have arrived (no reply, a 409 in progress). */
+const MAY_HAVE_ARRIVED_KEY = 'planReview.refusal.mayHaveArrived';
+
 interface PlanReviewError {
   reason: string | null;
   message: string | null;
+  /**
+   * Issue #4714 item 4: the action may have reached the agent — no reply at all, or a 409
+   * `SEND_OPERATION_IN_PROGRESS` (`partial`). Shown as "look at the screen first" unless the reply's
+   * own `reason` has a sentence of its own.
+   */
+  mayHaveArrived: boolean;
 }
 
 /** A body field shown to the user, when the reply carried it as text. */
@@ -168,11 +177,12 @@ export function PlanReviewControls({
         // Issue #3331: read like every other answer to a dialog. A 2xx whose
         // body has no `success` is now taken as delivered (it used to show the
         // error); a refusal and a failure both still show it here.
-        const { outcome, body } = await readPromptResponseReply(response);
+        const { outcome, body, partial } = await readPromptResponseReply(response);
         if (outcome !== 'answered') {
           setError({
             reason: textField(body, 'reason'),
             message: textField(body, 'message') ?? textField(body, 'error'),
+            mayHaveArrived: partial,
           });
           return;
         }
@@ -182,7 +192,10 @@ export function PlanReviewControls({
         // Issue #4345 1c 再指示 2 (K1): not sent (the page's gate refused it) — nothing happened, nothing
         // is said; the comment stays.
         if (isHandoffPageOperationRefused(err)) return;
-        setError({ reason: null, message: null });
+        // Issue #4714 item 4: no reply at all — it may have arrived (cut before the headers), so the
+        // user looks at the screen before pressing again; the comment stays.
+        const { partial } = noReplyPromptResponse();
+        setError({ reason: null, message: null, mayHaveArrived: partial });
       } finally {
         setPending(null);
       }
@@ -192,7 +205,8 @@ export function PlanReviewControls({
 
   const hasComment = comment.trim().length > 0;
   const busy = pending !== null;
-  const refusalKey = error?.reason ? KNOWN_REFUSAL_KEYS[error.reason] : undefined;
+  const refusalKey = (error?.reason ? KNOWN_REFUSAL_KEYS[error.reason] : undefined)
+    ?? (error?.mayHaveArrived ? MAY_HAVE_ARRIVED_KEY : undefined);
 
   const buttonClass =
     'min-h-[44px] rounded-md border px-3 py-2 text-sm font-medium transition-colors touch-manipulation focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50';

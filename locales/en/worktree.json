@@ -1223,6 +1223,7 @@
       "invalidRequest": "That action does not fit this screen. Nothing was sent.",
       "notActive": "Nothing was sent: no plan review is on screen.",
       "inputLost": "Stopped part-way: some keys may have reached the agent. Check the screen before trying again.",
+      "mayHaveArrived": "No reply came back. It may have reached the agent. Check the screen before trying again.",
       "generic": "Could not send."
     },
     "composerNotice": "The plan is waiting for your review — approve, cancel or comment.",
