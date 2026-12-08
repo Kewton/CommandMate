@@ -17,10 +17,10 @@ export const HOST = os.hostname();
 /**
  * I9 (#4559 PR-3b): a holder's death is decided by the test seam, never by a real pid that happened to exit — every bash
  * of the bench runs kill -0 through CM_VERIFY_TEST_KILL0_CMD (kill0Shim): the pids of CM_T_DEAD_PIDS answer ESRCH
- * ("No such process"), the rest go to bash's own kill -0. `deadPid` is one of them (and past any pid_max, for the JS).
+ * ("No such process"), the rest go to bash's own kill -0. `seamDeadPid` is one of them (and past any pid_max, for the JS).
  */
 const DEAD_PID = 2147480001;
-export const deadPid = (): number => DEAD_PID;
+export const seamDeadPid = (): number => DEAD_PID;
 export const DEAD_PIDS = [DEAD_PID];
 let kill0Dir = '';
 /** The shim kill -0 of the bench (written once per file, under os.tmpdir()). */

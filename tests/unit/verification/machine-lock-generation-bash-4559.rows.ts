@@ -23,7 +23,7 @@ import {
   HEAD,
   REPO,
   byPathChain,
-  deadPid,
+  seamDeadPid,
   endOf,
   genOfToken,
   gensAt,
@@ -141,8 +141,8 @@ const beaconToken = (p: Place, name = 'x'): string | null => {
 
 /** g1 held by a dead holder (I9: dead by the KILL0 seam, and past pid_max for the JS), its record in the beacon. */
 function deadHolderAt(p: Place): void {
-  mkGen(namedChain(p, 'x'), 1, { owner: jsonRec({ pid: deadPid(), token: 'D', g: 1 }) });
-  mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'D', g: 1 }));
+  mkGen(namedChain(p, 'x'), 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'D', g: 1 }) });
+  mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'D', g: 1 }));
 }
 
 /** The judged generation's end goes to the largest at the resume instead (T2's mutation). */
@@ -593,15 +593,15 @@ lock_release "$LOCK_PATH" "$LOCK_TOKEN"; echo "R=$?"`;
       // D5: the head ends the dead holding of the token
       const a = place('s19d5');
       const ac = namedChain(a, 'x');
-      mkGen(ac, 1, { owner: jsonRec({ pid: deadPid(), token: 'T', g: 1 }) });
-      mkBeacon(path.join(a.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', g: 1 }));
+      mkGen(ac, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }) });
+      mkBeacon(path.join(a.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }));
       await runBash('head', a, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T');
       texts.d5 = endText(ac, 1);
       // D6: the guard ends the largest dead generation
       const b = place('s19d6');
       const bc = namedChain(b, 'x');
-      mkGen(bc, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }) });
-      mkBeacon(path.join(b.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'O', g: 1 }));
+      mkGen(bc, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }) });
+      mkBeacon(path.join(b.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }));
       await runBash('head', b, 'vr', 'lock_recover_only "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2');
       texts.d6 = endText(bc, 1);
       // UAT's down (run_lock_release_as_head) after the handed child died
@@ -662,17 +662,17 @@ lock_release_as_head "$L" "$Q" 2 "$T" "$T-g$C"; echo "R=$LRAH_RESULT"`,
       // g2 the largest, its records another token's: D5 for T does not end it (not "the largest now")
       const p = place('s21tm');
       const chain = namedChain(p, 'x');
-      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'T', g: 1 }) });
-      mkGen(chain, 2, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 2 }) });
-      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', g: 1 }));
+      mkGen(chain, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }) });
+      mkGen(chain, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 2 }) });
+      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }));
       await runBash('head', p, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T; echo "R=$LRAH_RESULT"');
       expect(endOf(chain, 2)).toBeNull();
       // g2 the largest, a hand-off of T in it (owner.h1), the beacon's g 1: D5 ends g2 (not the beacon's g)
       const q = place('s21th');
       const qc = namedChain(q, 'x');
-      mkGen(qc, 1, { owner: jsonRec({ pid: deadPid(), token: 'P', g: 1 }), end: 'released P\n' });
-      mkGen(qc, 2, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 2 }), 'owner.h1': jsonRec({ pid: deadPid(), token: 'T', g: 2 }) });
-      mkBeacon(path.join(q.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', g: 1 }));
+      mkGen(qc, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'P', g: 1 }), end: 'released P\n' });
+      mkGen(qc, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 2 }), 'owner.h1': jsonRec({ pid: seamDeadPid(), token: 'T', g: 2 }) });
+      mkBeacon(path.join(q.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }));
       const r = await runBash('head', q, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T; echo "R=$LRAH_RESULT"');
       expect({ g2: endOf(qc, 2), r: outVars(r.out).R }, r.err).toEqual({ g2: 'dead', r: 'released' });
     },
@@ -683,9 +683,9 @@ lock_release_as_head "$L" "$Q" 2 "$T" "$T-g$C"; echo "R=$LRAH_RESULT"`,
     async run() {
       const p = place('s21d6');
       const chain = namedChain(p, 'x');
-      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }), end: 'dead O\n' });
-      mkGen(chain, 2, { owner: jsonRec({ pid: deadPid(), token: 'P', g: 2 }) });
-      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'O', g: 1 }));
+      mkGen(chain, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }), end: 'dead O\n' });
+      mkGen(chain, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'P', g: 2 }) });
+      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }));
       const r = await runBash('head', p, 'vr', 'lock_recover_only "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2; echo "R=$LRO_RESULT"');
       expect(endOf(chain, 2), r.err).toBe('dead');
     },
@@ -697,9 +697,9 @@ lock_release_as_head "$L" "$Q" 2 "$T" "$T-g$C"; echo "R=$LRAH_RESULT"`,
       const setup = (tag: string): Place => {
         const p = place(tag);
         const c = namedChain(p, 'x');
-        mkGen(c, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }), end: 'released O\n' });
-        mkGen(c, 2, { owner: jsonRec({ pid: deadPid(), token: 'T', g: 2 }) });
-        mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', g: 2 }));
+        mkGen(c, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }), end: 'released O\n' });
+        mkGen(c, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'T', g: 2 }) });
+        mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'T', g: 2 }));
         return p;
       };
       const body = 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T; echo "R=$LRAH_RESULT"';
@@ -720,13 +720,13 @@ lock_release_as_head "$L" "$Q" 2 "$T" "$T-g$C"; echo "R=$LRAH_RESULT"`,
       // owner.h1 missing, owner.h2 alive: the reading stops at h1 (no readdir) — the holding is judged dead
       const p = place('s22gap');
       const chain = namedChain(p, 'x');
-      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'D', g: 1 }), 'owner.h2': jsonRec({ pid: ALIVE, token: 'D-g2', g: 1 }) });
+      mkGen(chain, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'D', g: 1 }), 'owner.h2': jsonRec({ pid: ALIVE, token: 'D-g2', g: 1 }) });
       const a = await runBash('head', p, 'vr', VR_ACQ('x', 0));
       expect({ rc: outVars(a.out).rc, g1: ended(chain, 1) === null ? null : 'ended' }).toEqual({ rc: '0', g1: 'ended' });
       // all dead, then a hand-off h1 appears before the relist: it is read again, alive — not ended
       const q = place('s22relist');
       const qc = namedChain(q, 'x');
-      mkGen(qc, 1, { owner: jsonRec({ pid: deadPid(), token: 'D', g: 1 }) });
+      mkGen(qc, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'D', g: 1 }) });
       const b = startBash('head', q, 'vr', VR_ACQ('x', 1), { CM_VERIFY_TEST_HANDOFF: 'pause:holder-judged#1' });
       expect(await untilOr(b, () => b.reached('holder-judged#1'))).toBe(true);
       fs.writeFileSync(path.join(qc, G(1), 'owner.h1'), jsonRec({ pid: ALIVE, token: 'D-g1', g: 1 }));
@@ -769,11 +769,11 @@ lock_release_as_head "$L" "$Q" 2 "$T" "$T-g$C"; echo "R=$LRAH_RESULT"`,
       const once = async (tag: string, fields: string) => {
         const p = place(tag);
         const chain = namedChain(p, 'x');
-        mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'D', g: 1 }), fields });
+        mkGen(chain, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'D', g: 1 }), fields });
         const r = await runBash('head', p, 'vr', VR_ACQ('x', 0));
         // the JS on the same shape (a copy of the chain): taken or not
         const q = place(`${tag}-js`);
-        mkGen(namedChain(q, 'x'), 1, { owner: jsonRec({ pid: deadPid(), token: 'D', g: 1 }), fields });
+        mkGen(namedChain(q, 'x'), 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'D', g: 1 }), fields });
         const t = withEnvRoot(q.root, () => lockSync.acquireMachineLockSync('x', { lockPath: path.join(q.root, 'x.lock'), timeoutMs: 0 }));
         const js = t.acquired;
         if (t.acquired) t.release();
@@ -936,7 +936,7 @@ run_lock_set_pid T0 "$C" "$C" "$TMPDIR/go"; echo "SET=$?"`,
       const chain = namedChain(p, 'x');
       const b = startBash('head', p, 'vr', VR_ACQ('x', 2), { CM_VERIFY_TEST_HANDOFF: 'pause:gen-postlist#1,pause:gen-list#3' });
       expect(await untilOr(b, () => b.reached('gen-postlist#1'))).toBe(true);
-      mkGen(chain, 2, { owner: jsonRec({ pid: deadPid(), token: 'E', g: 2 }), end: 'released E\n' });
+      mkGen(chain, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'E', g: 2 }), end: 'released E\n' });
       b.go('gen-postlist#1');
       expect(await untilOr(b, () => b.reached('gen-list#3'))).toBe(true);
       const before = endText(chain, 1);
@@ -998,8 +998,8 @@ echo "LOCK=$([ -d "$L" ] && echo yes)"`,
           p,
           'vr',
           `${VR_ACQ('x', 0)}
-${beaconOther === 'larger' ? `mkdir "$CM_VERIFY_LOCK_ROOT/x.gen/${G(2)}"; printf '%s\\n' '${jsonRec({ pid: deadPid(), token: 'Z', g: 2 }).trim()}' > "$CM_VERIFY_LOCK_ROOT/x.gen/${G(2)}/owner"` : ':'}
-${beaconOther === true ? `printf '%s\\n' '${jsonRec({ pid: deadPid(), token: 'T2', g: 1 }).trim()}' > "$TMPDIR/o"; mv -f "$TMPDIR/o" "$LOCK_PATH/owner"` : ':'}
+${beaconOther === 'larger' ? `mkdir "$CM_VERIFY_LOCK_ROOT/x.gen/${G(2)}"; printf '%s\\n' '${jsonRec({ pid: seamDeadPid(), token: 'Z', g: 2 }).trim()}' > "$CM_VERIFY_LOCK_ROOT/x.gen/${G(2)}/owner"` : ':'}
+${beaconOther === true ? `printf '%s\\n' '${jsonRec({ pid: seamDeadPid(), token: 'T2', g: 1 }).trim()}' > "$TMPDIR/o"; mv -f "$TMPDIR/o" "$LOCK_PATH/owner"` : ':'}
 ( lock_release_as_head "$LOCK_PATH" "\${LOCK_PATH%.lock}.queue" 1 "$LOCK_TOKEN" T2; echo "SUB=$LRAH_RESULT" )
 echo "LOCK=$([ -d "$LOCK_PATH" ] && echo yes)"`,
           env,
@@ -1038,7 +1038,7 @@ echo "LOCK=$([ -d "$LOCK_PATH" ] && echo yes)"`,
       // the bench decides death by CM_VERIFY_TEST_KILL0_CMD (no real pid that happened to exit)
       const bench = fs.readFileSync(path.join(__dirname, 'lock-bash-generation-bench-4559.ts'), 'utf8');
       expect(bench).not.toMatch(/keptDeadPid|dead-pid'/);
-      expect(DEAD_PIDS).toContain(deadPid());
+      expect(DEAD_PIDS).toContain(seamDeadPid());
       // a live pid (this process) made dead by the seam: `holder-pid@@<pid>=ESRCH` — recovered
       const p = place('i9at');
       const chain = namedChain(p, 'x');
@@ -1049,7 +1049,7 @@ echo "LOCK=$([ -d "$LOCK_PATH" ] && echo yes)"`,
       const q = place('i9live');
       mkGen(namedChain(q, 'x'), 1, { owner: jsonRec({ pid: ALIVE, token: 'A', g: 1 }) });
       expect(outVars((await runBash('head', q, 'vr', VR_ACQ('x', 0))).out).rc).toBe('1');
-      // a pid the KILL0 seam calls dead (the bench's deadPid): recovered; with the seam's list emptied, a real kill -0
+      // a pid the KILL0 seam calls dead (the bench's seamDeadPid): recovered; with the seam's list emptied, a real kill -0
       // of that pid answers too (past pid_max) — the seam is what the rows rely on, shown by naming it alive
       const s = place('i9shim');
       mkGen(namedChain(s, 'x'), 1, { owner: jsonRec({ pid: ALIVE, token: 'A', g: 1 }) });
@@ -1196,8 +1196,8 @@ lock_gen_link_into "$LOCK_GEN_N" h "2" owner.h2 "y"; echo "S2=$LOCK_GEN_SERIAL"`
       // the listing fails (EIO): nothing below the largest is removed, nothing taken
       const p = place('r4gcu');
       const chain = namedChain(p, 'x');
-      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }), end: 'released O\n' });
-      mkGen(chain, 2, { owner: jsonRec({ pid: deadPid(), token: 'P', g: 2 }), end: 'released P\n' });
+      mkGen(chain, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }), end: 'released O\n' });
+      mkGen(chain, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'P', g: 2 }), end: 'released P\n' });
       const u = await runBash('head', p, 'vr', VR_ACQ('x', 0), { ...CUR(), CM_VERIFY_TEST_OBS_FAULT: 'gen-list=EIO gen-tmp-list=EIO' });
       expect({ rc: outVars(u.out).rc, gens: gensAt(chain).map((g) => g.name) }, u.err).toEqual({ rc: '1', gens: [G(1), G(2)] });
       // the old tmp's listing fails: the old tmp stays
@@ -1213,8 +1213,8 @@ lock_gen_link_into "$LOCK_GEN_N" h "2" owner.h2 "y"; echo "S2=$LOCK_GEN_SERIAL"`
       // a generation below the largest that cannot be removed: named
       const q = place('r4gcf');
       const qc = namedChain(q, 'x');
-      mkGen(qc, 1, { owner: jsonRec({ pid: deadPid(), token: 'O', g: 1 }), end: 'released O\n' });
-      mkGen(qc, 2, { owner: jsonRec({ pid: deadPid(), token: 'P', g: 2 }), end: 'released P\n' });
+      mkGen(qc, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'O', g: 1 }), end: 'released O\n' });
+      mkGen(qc, 2, { owner: jsonRec({ pid: seamDeadPid(), token: 'P', g: 2 }), end: 'released P\n' });
       const stuck = path.join(qc, G(1), 'sub');
       fs.mkdirSync(stuck);
       fs.writeFileSync(path.join(stuck, 'f'), 'x');
@@ -1297,7 +1297,7 @@ echo "LOCKY=$([ -d "$CM_VERIFY_LOCK_ROOT/y.lock" ] && echo yes)"`,
       const once = async (tag: string, body: string) => {
         const p = place(tag);
         fs.mkdirSync(namedChain(p, 'x'), { recursive: true });
-        mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', v: null }));
+        mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'T', v: null }));
         const r = await runBash('head', p, 'vr', body, { ...CUR(), CM_VERIFY_TEST_OBS_FAULT: G0 });
         return { r: outVars(r.out).R, lock: fs.existsSync(path.join(p.root, 'x.lock')), chain: fs.readdirSync(namedChain(p, 'x')), err: r.err };
       };
@@ -1317,9 +1317,9 @@ echo "LOCKY=$([ -d "$CM_VERIFY_LOCK_ROOT/y.lock" ] && echo yes)"`,
       // the largest generation is another holder's, alive: D5 for T recovers T's dead <lock>
       const p = place('r4tm');
       const chain = namedChain(p, 'x');
-      mkGen(chain, 1, { owner: jsonRec({ pid: deadPid(), token: 'T', g: 1 }) });
+      mkGen(chain, 1, { owner: jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }) });
       mkGen(chain, 2, { owner: jsonRec({ pid: ALIVE, token: 'O', g: 2 }) });
-      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: deadPid(), token: 'T', g: 1 }));
+      mkBeacon(path.join(p.root, 'x.lock'), jsonRec({ pid: seamDeadPid(), token: 'T', g: 1 }));
       const r = await runBash('head', p, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 2 T; echo "R=$LRAH_RESULT"', CUR());
       expect({ lock: fs.existsSync(path.join(p.root, 'x.lock')), g2: endOf(chain, 2) }, r.err).toEqual({ lock: false, g2: null });
       expect(r.err).not.toContain('a record of the holding is alive');
@@ -1395,8 +1395,8 @@ lock_acquire_path "$CM_VERIFY_LOCK_ROOT/k.lock" "$CM_VERIFY_LOCK_ROOT/k.queue" 0
         p,
         'ml',
         `L="$CM_VERIFY_LOCK_ROOT/k.lock"; lock_acquire_path "$L" "$CM_VERIFY_LOCK_ROOT/k.queue" 0 || exit 0
-printf '%s\\n' '${jsonRec({ pid: deadPid(), token: 'H', g: 1, pgid: grp }).trim()}' > "$CM_VERIFY_LOCK_ROOT/k.gen/${G(1)}/owner.h1"
-printf '%s\\n' '${jsonRec({ pid: deadPid(), token: 'Q', g: 1 }).trim()}' > "$TMPDIR/o"; mv -f "$TMPDIR/o" "$L/owner"
+printf '%s\\n' '${jsonRec({ pid: seamDeadPid(), token: 'H', g: 1, pgid: grp }).trim()}' > "$CM_VERIFY_LOCK_ROOT/k.gen/${G(1)}/owner.h1"
+printf '%s\\n' '${jsonRec({ pid: seamDeadPid(), token: 'Q', g: 1 }).trim()}' > "$TMPDIR/o"; mv -f "$TMPDIR/o" "$L/owner"
 lock_release_held "$L"; echo "R1=$? $LRH_RESULT"
 echo "G1A=$([ -e "$CM_VERIFY_LOCK_ROOT/k.gen/${G(1)}/end" ] && echo end)"
 kill -s KILL -- "-${grp}" 2>/dev/null; sleep 0.3
