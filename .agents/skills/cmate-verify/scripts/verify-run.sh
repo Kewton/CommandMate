@@ -1546,7 +1546,10 @@ lock_take_ticket() { # <queue-dir> <tmp>
       lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true
       continue
     fi
-    if [ "$(printf '%s\n' "$LTN_NAMES" | tail -n 1)" != "$ltt_name" ]; then
+    # Withdrawn only when a larger number exists (published late), as the JS's takeTicket: a listing that
+    # reads no queue (or not this ticket) has no larger number, and the ticket is kept (#4559 PR-3b).
+    ltt_last=$(printf '%s\n' "$LTN_NAMES" | tail -n 1)
+    if [ -n "$ltt_last" ] && [ "$ltt_last" \> "$ltt_name" ]; then
       lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true
       continue
     fi

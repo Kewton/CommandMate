@@ -12,8 +12,8 @@ import path from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { enumerate, ENUM_FILES } from './lock-bash-fault-enum-4559';
-import { BASH_SCENARIOS, definedRuleIds, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
-import { REGISTRY } from './lock-bash-fault-registry-4559';
+import { BASH_SCENARIOS, definedRuleIds, heavyOnlyRuleIds, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
+import { HEAVY_REGISTRY, REGISTRY } from './lock-bash-fault-registry-4559';
 import {
   BASH_ONLY,
   checkEntries,
@@ -584,7 +584,11 @@ describe('#4559 the bash fault table: completeness (design §3)', () => {
   });
 
   it('redirect 25 (4): every reading and exception rule defined is in the registry with a set of rows; negative controls', () => {
-    const ids = definedRuleIds();
+    // redirect 28 (2): the heavy table's own rules are pinned in HEAVY_REGISTRY (checked by the heavy run), not here
+    const heavy = heavyOnlyRuleIds();
+    expect(Object.keys(HEAVY_REGISTRY).sort()).toEqual([...heavy].sort());
+    for (const id of heavy) expect(HEAVY_REGISTRY[id].length, id).toBeGreaterThan(0);
+    const ids = definedRuleIds().filter((id) => !heavy.includes(id));
     expect(ids.filter((id) => !(REGISTRY[id]?.length > 0))).toEqual([]);
     expect(Object.keys(REGISTRY).filter((id) => !ids.includes(id))).toEqual([]);
     // the comparison names a rule on no row, a row more and a row fewer

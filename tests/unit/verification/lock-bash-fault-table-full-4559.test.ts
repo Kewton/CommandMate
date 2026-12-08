@@ -8,8 +8,9 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
-import { BASH_SCENARIOS, REPO, runRow } from './lock-bash-fault-rows-4559';
-import { rowKey, rowVerdict, tableRows } from './lock-bash-fault-table-4559';
+import { BASH_SCENARIOS, heavyOnlyRuleIds, REPO, runRow } from './lock-bash-fault-rows-4559';
+import { HEAVY_REGISTRY } from './lock-bash-fault-registry-4559';
+import { effectiveRules, registryDiff, rowKey, rowVerdict, tableRows } from './lock-bash-fault-table-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -25,6 +26,9 @@ const FULL = process.env.CM_LOCK_FAULT_TABLE_FULL === '1';
 describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
   // the rows are generated (26 discovery runs) only when the table runs: a skipped suite is still collected
   const rows = FULL ? tableRows('all') : [];
+  // redirect 28 (2): the heavy table's own rules, on the rows they took effect on (taken out, the verdict changes)
+  const heavy = heavyOnlyRuleIds();
+  const hits = new Map<string, Set<string>>();
   it('has rows for every scened entry', () => {
     expect(new Set(rows.map((r) => r.entry)).size).toBe(Object.keys(BASH_SCENARIOS).length);
   });
@@ -33,6 +37,11 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
       const x = runRow(r);
       const v = rowVerdict(r, x);
       VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked });
+      // only the rows a heavy-only rule was hit on are taken apart (the heavy table's time stays the same elsewhere)
+      if (x.hits.some((h) => heavy.includes(h))) for (const h of effectiveRules(r, x)) if (heavy.includes(h)) hits.set(h, (hits.get(h) ?? new Set()).add(rowKey(r)));
       expect(v, JSON.stringify(x.bash)).toEqual([]);
     });
+  it('redirect 28 (2): each heavy-only rule took effect on its pinned rows (HEAVY_REGISTRY; more, fewer or none is red)', () => {
+    expect(registryDiff(HEAVY_REGISTRY, hits)).toEqual([]);
+  });
 });

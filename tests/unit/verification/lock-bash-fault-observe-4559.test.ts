@@ -149,3 +149,21 @@ describe('redirect 27 (4): a dot entry there before the run, removed or changed,
     }
   });
 });
+
+describe('redirect 28: the listing after the link that reads no queue keeps the ticket (the JS takeTicket; design :383)', () => {
+  // the heavy table's 6 rows of list-queue#2=ENOENT: bash withdrew ticket 1 and took 2, the JS kept 1 (no larger number)
+  for (const entry of ['lock_acquire', 'lock_acquire_path', 'run_lock_acquire', 'lock_recover_only', 'lock_release_as_head', 'run_lock_release_as_head']) {
+    it(`${entry} list-queue#2=ENOENT: the same disk as the JS (ticket 1, no ticket 2)`, () => {
+      const r = row(entry, 'list-queue', 'ENOENT', 2);
+      const x = runRow(r);
+      expect(x.run.reach.get('list-queue') ?? 0).toBeGreaterThanOrEqual(2);
+      expect(x.run.disk.filter((d) => d.includes('.queue/000000000002'))).toEqual([]);
+      expect(x.failures).toEqual([]);
+    });
+  }
+  it('negative control: a listing that failed after the link (EIO) still withdraws (ticket 1 done, ticket 2 taken)', () => {
+    const x = runRow(row('lock_take_ticket', 'list-queue', 'EIO', 2));
+    expect(x.failures).toEqual([]);
+    expect(x.run.disk.some((d) => d.startsWith('locks/<name>.queue/000000000002: none -> file'))).toBe(true);
+  });
+});

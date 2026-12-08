@@ -1380,6 +1380,12 @@ export interface BashRowRule {
    */
   namedPreK?: readonly number[];
   /**
+   * read-again (not named): the k whose failed listing came after the ticket's link — lock_take_ticket withdraws the
+   * ticket and the next try takes another (design 4288 :383 取り下げる): the resolved disk with ticket 1 done and ticket 2
+   * taken (redirect 28 (2); the heavy table's k only — its registry is the heavy one, HEAVY_REGISTRY)
+   */
+  withdrawnK?: { k: readonly number[]; source: { file: string; line: number; claim: string } };
+  /**
    * as-core: the entry's own owner fields, by their value (redirect 25 (1)): the core writes no such field, so a line that
    * adds or removes exactly this value is the entry's, not a difference; any other value of the field stays a difference
    */
@@ -1491,6 +1497,7 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     // redirect 26 T5: k = 1 is lock_take_ticket's listing before its link (design list-queue row :292 その周回は先頭にならない:
     // no ticket taken); a later k is the head's listing after the ticket (withdrawn done past the deadline)
     namedPreK: [1],
+    withdrawnK: { k: [2], source: { file: 'docs/design/verify-lock-holder-group-4288.md', line: 383, claim: '取り下げる' } },
     // a queue that is not there is no queue (lock_obs_list reads ENOENT as listed, empty): the resolved run
     evidence: 'ENOENT',
     why: "Redirect 22 (the heavy table's k = 2): lock_wait_head's listing of the queue is per poll — a failed one is noted (lock_note_unknown) and that poll is not the head (design `list-queue` row: その周回は先頭にならない); the next poll clears LOCK_UNKNOWN and lists again. When a later listing reads, the wait ends as without the fault and nothing is left unknown — as the JS's D5 (lock_release_as_head's row list-queue#2, JS released|null) and the acquisition's wait (lock_acquire list-queue#2, JS acquired|null). So a row is named, or read again (more listings) to the resolved answer",
@@ -1573,7 +1580,8 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       // empty) is no unknown: the run is the resolved one, not read again
       const ev = r.code === (brule.evidence ?? 'ESRCH') && on(`evidence ${ruleId(brule)}`);
       const again = ev ? true : (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0);
-      return sameRun(b, res) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
+      const ref = !ev && brule.withdrawnK?.k.includes(r.k) && on(`withdrawn ${ruleId(brule)}`) ? { ...res, disk: withdrawnDisk(res.disk) } : res;
+      return sameRun(b, ref) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
     }
     case 'as-core': {
       // redirect 23 P3: the core's run must have reached the same k (else its answer is not the same fault's); a k the
@@ -1597,6 +1605,10 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
 
 // ------------------------------------------------------------------------------------------- one row, run and checked
 
+/** The resolved disk of a wait whose first ticket was withdrawn (done) and the next taken — retired done at the end. */
+export function withdrawnDisk(res: readonly string[]): string[] {
+  return [...res, ...res.filter((l) => l.includes('.queue/000000000001')).map((l) => l.replace('/000000000001', '/000000000002'))].sort();
+}
 /** bash named <point> and <code> somewhere it answers: R, LOCK_UNKNOWN or a line of stderr (the forms differ by function). */
 export function bashNamed(b: Run, point: string, code: string): boolean {
   note('naming');
@@ -1776,6 +1788,10 @@ export function withOwnFields(brule: BashRowRule, disk: readonly string[], entry
   return out.sort();
 }
 /** Every reading and exception rule defined, by its name in the registry (redirect 25 (4): each must take effect on a row). */
+/** Redirect 28 (2): the rules whose rows are the heavy table's only (pinned in HEAVY_REGISTRY, checked by the heavy run). */
+export function heavyOnlyRuleIds(): string[] {
+  return BASH_ROW_RULES.filter((x) => x.withdrawnK).map((x) => `withdrawn ${ruleId(x)}`);
+}
 export function definedRuleIds(): string[] {
   const out = new Set<string>(['END_WORD_MAP', 'EUNKNOWN', 'unnamed-4795 resolved value', ...STDERR_NAMING.map((x) => `stderrNaming ${x.word}`)]);
   for (const x of ROW_RULES) out.add(`ROW_RULES ${x.kind} ${x.entry}`);
@@ -1788,6 +1804,7 @@ export function definedRuleIds(): string[] {
     if (x.answerByDisk) out.add(`answerByDisk ${id}`);
     if (x.orNamed) out.add(`orNamed ${id}`);
     if (x.kind === 'read-again') out.add(`evidence ${id}`);
+    if (x.withdrawnK) out.add(`withdrawn ${id}`);
   }
   for (const a of ANSWER_TABLE) out.add(answerRowId(a));
   return [...out].sort();
@@ -2152,47 +2169,16 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
   {
     entries: ['lock_take_ticket'],
     points: ['list-queue'],
-    k: 2,
-    cls: ['absent'],
-    result: 'rc0 ticket',
-    disk: {
-      make: (_pre, res) => [
-        ...res.map((l) => l.replace('/000000000001', '/000000000002')),
-        'locks/<name>.queue/000000000001#done: none -> true',
-        'locks/<name>.queue/000000000001#doneAt: none -> <t>',
-        'locks/<name>.queue/000000000001#token: none -> caller',
-        'locks/<name>.queue/000000000001: none -> file',
-      ],
-      why: 'ticket 1 withdrawn (done), the next try takes ticket 2',
-      source: {
-        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
-        fn: 'lock_take_ticket',
-        text: 'lock_mark_done "$1/$ltt_name" "$LOCK_TOKEN" || true',
-        near: 'if [ "$(printf \'%s\\n\' "$LTN_NAMES" | tail -n 1)" != "$ltt_name" ]; then',
-        claim: 'lock_mark_done',
-      },
-    },
-    // redirect 27b: bash's reading (the last name is not this ticket's: withdrawn) — the JS keeps the ticket (no larger
-    // number): the two differ here (the STOP's list)
-    source: `code: the listing after the link reads no queue — its last name is not this ticket: withdrawn, another taken`,
-    anchors: [
-      {
-        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
-        fn: 'lock_take_ticket',
-        text: 'if [ "$(printf \'%s\\n\' "$LTN_NAMES" | tail -n 1)" != "$ltt_name" ]; then',
-        claim: '!= "$ltt_name"',
-      },
-    ],
-  },
-  {
-    entries: ['lock_take_ticket'],
-    points: ['list-queue'],
-    k: 1,
     cls: ['absent'],
     result: 'rc0 ticket',
     disk: 'resolved',
-    source: `code: list-queue (no queue: no ticket ahead — ticket 1)`,
-    anchors: [{ file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_take_ticket', text: '[ -n "$ltt_max" ] || ltt_max=0', claim: 'ltt_max=0' }],
+    // redirect 28: before the link, no queue is no ticket ahead (ticket 1); after it, no larger number — the ticket kept
+    // (the JS's takeTicket; design :383's note)
+    source: `code: list-queue (no queue: no ticket ahead — ticket 1; after the link no larger number: kept)`,
+    anchors: [
+      { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_take_ticket', text: '[ -n "$ltt_max" ] || ltt_max=0', claim: 'ltt_max=0' },
+      { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_take_ticket', text: 'if [ -n "$ltt_last" ] && [ "$ltt_last" \\> "$ltt_name" ]; then', claim: '\\>' },
+    ],
   },
   // lock_ticket_retirable: a ticket of a dead pid (the scene) past its deadline
   {

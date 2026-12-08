@@ -84,7 +84,8 @@ const ERR = /\bE[A-Z]{2,}\b/g;
 const OBS_NAME = /\b(lock_obs_[a-z0-9_]+|lock_kill0_raw|lock_rmdir_errno|lock_errno_of)\b/g;
 const OBS_OF: Record<string, string | null> = { lock_test_obs_fault: null, lock_rmdir_errno: 'lock_rmdir_errno', lock_gone_candidates: 'lock_obs_list' };
 const isObserver = (n: string): boolean =>
-  n.startsWith('lock_obs_') || ['lock_test_obs_fault', 'lock_kill0_raw', 'lock_rmdir_errno', 'lock_test_pause', 'lock_test_mark', 'lock_test_fault', 'lock_test_drain_note'].includes(n);
+  n.startsWith('lock_obs_') ||
+  ['lock_test_obs_fault', 'lock_kill0_raw', 'lock_rmdir_errno', 'lock_test_pause', 'lock_test_mark', 'lock_test_fault', 'lock_test_drain_note'].includes(n);
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const cmp = (a: unknown[], b: unknown[]): number => {
   for (let i = 0; i < Math.min(a.length, b.length); i++) {
@@ -235,7 +236,10 @@ export function enumerate(repo: string, source: Partial<Record<string, string>> 
       out = '';
     }
     const fileSet = new Set<string>(Object.values(ENUM_FILES));
-    const v = out.split(/\s+/).filter((x) => x && !fileSet.has(x) && !x.startsWith('.claude/skills/cmate-verify/')).sort();
+    const v = out
+      .split(/\s+/)
+      .filter((x) => x && !fileSet.has(x) && !x.startsWith('.claude/skills/cmate-verify/'))
+      .sort();
     grepCache.set(n, v);
     return v;
   };
@@ -323,8 +327,12 @@ export function enumerate(repo: string, source: Partial<Record<string, string>> 
     seamOnly: seams.filter((s) => !points.includes(s)),
     values,
     dyn,
-    raw: uniqSorted(defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.raw ?? []).map((x) => [base(d.file), x.line, d.name, x.prim] as [string, number, string, string]))),
-    loops: uniqSorted(defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.loops ?? []).map((x) => [base(d.file), x.line, d.name, x.kind] as [string, number, string, string]))),
+    raw: uniqSorted(
+      defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.raw ?? []).map((x) => [base(d.file), x.line, d.name, x.prim] as [string, number, string, string])),
+    ),
+    loops: uniqSorted(
+      defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.loops ?? []).map((x) => [base(d.file), x.line, d.name, x.kind] as [string, number, string, string])),
+    ),
     armsByObserver,
   };
 }

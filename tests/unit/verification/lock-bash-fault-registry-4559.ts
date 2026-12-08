@@ -46,9 +46,8 @@ export const REGISTRY: Readonly<Record<string, readonly string[]>> = {
     'lock_release_own_gone reclaim-rename#1=EIO',
     'lock_release_own_gone release-list#1=EIO',
   ],
-  'ANSWER_TABLE lock_take_ticket list-queue#1 absent': ['lock_take_ticket list-queue#1=ENOENT'],
+  'ANSWER_TABLE lock_take_ticket list-queue absent': ['lock_take_ticket list-queue#1=ENOENT', 'lock_take_ticket list-queue#2=ENOENT'],
   'ANSWER_TABLE lock_take_ticket list-queue#1 unknown': ['lock_take_ticket list-queue#1=EIO'],
-  'ANSWER_TABLE lock_take_ticket list-queue#2 absent': ['lock_take_ticket list-queue#2=ENOENT'],
   'ANSWER_TABLE lock_take_ticket list-queue#2 unknown': ['lock_take_ticket list-queue#2=EIO'],
   'ANSWER_TABLE lock_ticket_retirable pid gone': ['lock_ticket_retirable pid#1=ESRCH'],
   'ANSWER_TABLE lock_ticket_retirable pid unknown,alive': ['lock_ticket_retirable pid#1=EIO', 'lock_ticket_retirable pid#1=EPERM'],
@@ -587,4 +586,13 @@ export const REGISTRY: Readonly<Record<string, readonly string[]>> = {
     'product_lock_acquire owner-write#1=EIO',
     'product_lock_acquire owner-write-short#1=EIO',
   ],
+};
+
+/**
+ * Redirect 28 (2): the rules whose rows are the heavy table's only (no row of the normal table's k) — per rule, the heavy
+ * table's rows it took effect on, checked by the heavy run only (CM_LOCK_FAULT_TABLE_FULL=1,
+ * lock-bash-fault-table-full-4559.test.ts). The normal registry above does not hold them.
+ */
+export const HEAVY_REGISTRY: Readonly<Record<string, readonly string[]>> = {
+  'withdrawn read-again lock_wait_head list-queue': ['lock_wait_head list-queue#2=EIO'],
 };

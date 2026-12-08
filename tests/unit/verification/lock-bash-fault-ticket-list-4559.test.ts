@@ -104,7 +104,7 @@ const SCENES: Record<string, Scene> = {
     fs.writeFileSync(path.join(root, 'x.queue', '000000000001'), ticketRec({ pid: holder, token: 'W' }));
   },
   // another host's waiter ahead (it cannot be judged here: it waits for its deadline)
-  'another host\'s waiter ahead': (root) => {
+  "another host's waiter ahead": (root) => {
     fs.mkdirSync(path.join(root, 'x.queue'), { recursive: true });
     fs.writeFileSync(path.join(root, 'x.queue', '000000000001'), ticketRec({ pid: 4242, token: 'O', host: 'another-host.invalid' }));
   },
@@ -148,14 +148,14 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
     });
   }
 
-  for (const scene of ['held by a live other', 'a live waiter ahead', 'another host\'s waiter ahead']) {
+  for (const scene of ['held by a live other', 'a live waiter ahead', "another host's waiter ahead"]) {
     it(`a ticket there already (${scene}), list-queue#1=EIO: bash answers as the JS, nobody acquires`, async () => {
       const r = await both(`a-${scene.replace(/[^a-z]+/g, '-')}`, scene, { point: 'list-queue', k: 1, code: 'EIO' });
       expectAsDesigned(`${scene} list-queue#1=EIO`, r.bash, r.js, { acquired: false, unknown: 'list-queue EIO' }, { acquired: false, unknown: null }, r.err);
     });
   }
 
-  it('the head\'s judgement (a ticket held: list-queue#3, the listing after the ticket\'s two): not the head, not acquired, point and errno named — as the JS', async () => {
+  it("the head's judgement (a ticket held: list-queue#3, the listing after the ticket's two): not the head, not acquired, point and errno named — as the JS", async () => {
     const r = await both('a-head-judge', 'fresh', { point: 'list-queue', k: 3, code: 'EIO' });
     expect(r.bash, r.err).toEqual(r.js);
     expect(r.bash).toEqual({ acquired: false, unknown: 'list-queue EIO' });
@@ -163,9 +163,15 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
 
   it('D5 (lock_release_as_head → lock_wait_head, as the JS asHead), list-queue#1=EIO: not the head, the listing named', async () => {
     const p = place('a-d5');
-    const b = await runBash('head', p, 'vr', 'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0 T; echo "R=$LRAH_RESULT"; echo "U=$LOCK_UNKNOWN"', {
-      CM_VERIFY_TEST_OBS_FAULT: 'list-queue#1=EIO',
-    });
+    const b = await runBash(
+      'head',
+      p,
+      'vr',
+      'lock_release_as_head "$CM_VERIFY_LOCK_ROOT/x.lock" "$CM_VERIFY_LOCK_ROOT/x.queue" 0 T; echo "R=$LRAH_RESULT"; echo "U=$LOCK_UNKNOWN"',
+      {
+        CM_VERIFY_TEST_OBS_FAULT: 'list-queue#1=EIO',
+      },
+    );
     const u = /U=point=([a-z-]+) path=\S+ errno=([A-Z]+)/.exec(b.out);
     const bash: Answer = { acquired: /R=released/.test(b.out), unknown: u ? `${u[1]} ${u[2]}` : null };
     const jroot = jsRoot('a-d5');
@@ -173,7 +179,13 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
     const jr = core.releaseAsHead(path.join(jroot, 'x.lock'), ['T'], {
       timeoutMs: 0,
       warn: () => {},
-      hooks: { fault: (point: string) => { const k = (hits.get(point) ?? 0) + 1; hits.set(point, k); return point === 'list-queue' && k === 1 ? 'EIO' : undefined; } },
+      hooks: {
+        fault: (point: string) => {
+          const k = (hits.get(point) ?? 0) + 1;
+          hits.set(point, k);
+          return point === 'list-queue' && k === 1 ? 'EIO' : undefined;
+        },
+      },
     }) as { result: string; unknown?: { point: string; code: string } };
     const js: Answer = { acquired: jr.result === 'released', unknown: jr.unknown ? `${jr.unknown.point} ${jr.unknown.code}` : null };
     expect(/R=not-head/.test(b.out), b.out + b.err).toBe(true);
@@ -200,7 +212,11 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
   });
 
   it('the exceptions name rows that are run (no stale exception)', () => {
-    const rows = [...['EIO', 'EINVAL'].map((c) => `fresh list-queue#1=${c}`), ...['held by a live other', 'a live waiter ahead', "another host's waiter ahead"].map((s) => `${s} list-queue#1=EIO`), 'D5 list-queue#1=EIO'];
+    const rows = [
+      ...['EIO', 'EINVAL'].map((c) => `fresh list-queue#1=${c}`),
+      ...['held by a live other', 'a live waiter ahead', "another host's waiter ahead"].map((s) => `${s} list-queue#1=EIO`),
+      'D5 list-queue#1=EIO',
+    ];
     for (const x of WORKING_ONLY_DIVERGENCE) expect(rows, x).toContain(x);
   });
 
@@ -219,10 +235,20 @@ describe('#4559 PR-3b A: a listing of the queue that failed is no queue read emp
     for (const n of ['000000000001', '000000000002', '000000000003']) fs.writeFileSync(path.join(q, n), ticketRec({ pid: 1, token: `D${n}`, done: true }));
     // the first listing fails, the second answers: a read of the max that failed must not let the max go
     await runBash('head', p, 'vr', 'lock_collect_garbage "$Q"', { Q: q, CM_VERIFY_TEST_OBS_FAULT: 'list-queue#1=EIO' });
-    expect(fs.readdirSync(q).filter((n) => /^\d{12}$/.test(n)).sort()).toEqual(['000000000001', '000000000002', '000000000003']);
+    expect(
+      fs
+        .readdirSync(q)
+        .filter((n) => /^\d{12}$/.test(n))
+        .sort(),
+    ).toEqual(['000000000001', '000000000002', '000000000003']);
     // negative control: listed, the used tickets below the max go and the max stays
     await runBash('head', p, 'vr', 'lock_collect_garbage "$Q"', { Q: q });
-    expect(fs.readdirSync(q).filter((n) => /^\d{12}$/.test(n)).sort()).toEqual(['000000000003']);
+    expect(
+      fs
+        .readdirSync(q)
+        .filter((n) => /^\d{12}$/.test(n))
+        .sort(),
+    ).toEqual(['000000000003']);
   });
 });
 
@@ -268,13 +294,19 @@ describe('#4559 PR-3b A: never two holders — two bash at once on one root and 
     const p = place('a-race');
     const r = await race(p, null);
     expect(r.overlaps, r.out).toEqual([]);
-    expect(r.held.some((l) => l.startsWith('HELD A')), r.out).toBe(true);
-    expect(r.held.some((l) => l.startsWith('HELD B')), r.out).toBe(true);
+    expect(
+      r.held.some((l) => l.startsWith('HELD A')),
+      r.out,
+    ).toBe(true);
+    expect(
+      r.held.some((l) => l.startsWith('HELD B')),
+      r.out,
+    ).toBe(true);
   });
 
-  it('with another host\'s waiter ahead (and the listing failing in one shell): no overlap — nobody passes the waiter', async () => {
+  it("with another host's waiter ahead (and the listing failing in one shell): no overlap — nobody passes the waiter", async () => {
     const p = place('a-race-other-host');
-    SCENES['another host\'s waiter ahead'](p.root, 0);
+    SCENES["another host's waiter ahead"](p.root, 0);
     const r = await race(p, null);
     expect(r.overlaps, r.out).toEqual([]);
     expect(r.held, r.out).toEqual([]);
