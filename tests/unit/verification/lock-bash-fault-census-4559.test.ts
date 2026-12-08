@@ -24,6 +24,7 @@ import {
   mutants,
   noAbsentObservers,
   noAbsentPoints,
+  observedComponents,
   planOf,
   preRun,
   resolveAnchor,
@@ -34,6 +35,7 @@ import {
   type Run,
 } from './lock-bash-fault-rows-4559';
 import { CENSUS, CENSUS_NOT_OBSERVED } from './lock-bash-fault-registry-4559';
+import { addCensus, censusTable, type CensusAcc } from './lock-bash-fault-table-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -84,12 +86,44 @@ describe('redirect 29 (1): the census of components × kinds × paths', () => {
       expect(cell.green, cell.component).toEqual([]);
     }
     expect(c.cells.map((x) => x.component)).toContain('reach');
+    // redirect 30 (1): each control checks a set that is not empty — the cells are every component the row observes
+    const observed = observedComponents(r, x.run, c.path);
+    expect(observed.length).toBe(BASE_COMPONENTS.length + 1);
+    expect(c.cells.map((x) => x.component)).toEqual(observed);
     // a judgement that does not compare the disk: every disk kind is green there
     const lax = censusOf(r, x, (rr, b, ctx) => judge(rr, { ...b, disk: x.run.disk }, ctx));
+    expect(lax.cells.map((x) => x.component)).toEqual(observed);
     expect(lax.cells.filter((x) => x.component.startsWith('disk:') && x.green.length > 0).length).toBe(DISK_CLASSES.length);
-    // a component no kind changes: the cell has no kinds
+    // a component no kind changes: the cell is there, with no kinds (not dropped)
     const none = censusOf(r, x, judge, () => []);
-    expect(none.cells.every((x) => x.kinds.length === 0)).toBe(true);
+    expect(none.cells.map((x) => x.component)).toEqual(observed);
+    expect(none.cells.every((x) => x.kinds.length === 0 && x.green.length === 0)).toBe(true);
+  });
+
+  it('redirect 30 (2): addCensus and censusTable record the holes of a made row (a component with no kind, a path that does not compare)', () => {
+    const r = row('lock_drain_group', 'group', 'EIO');
+    const x = runRow(r);
+    const key = 'lock_drain_group group#1=EIO';
+    // no hole: the path and its components, no gap
+    const ok: CensusAcc = new Map();
+    addCensus(ok, r, x);
+    const t0 = censusTable(ok);
+    expect(Object.keys(t0.table)).toEqual(['read-again again']);
+    expect(t0.table['read-again again']).toEqual([...observedComponents(r, x.run, 'read-again again')].sort());
+    expect(t0.gaps).toEqual([]);
+    // a component no kind changes: one gap per component, named
+    const noKind: CensusAcc = new Map();
+    addCensus(noKind, r, x, judge, () => []);
+    const t1 = censusTable(noKind);
+    expect(t1.gaps.length).toBe(observedComponents(r, x.run, 'read-again again').length);
+    expect(t1.gaps).toContain(`${key} reach: no kind changes it`);
+    // a path that does not compare the disk: the disk kinds passed, named
+    const lax: CensusAcc = new Map();
+    addCensus(lax, r, x, (rr, b, ctx) => judge(rr, { ...b, disk: x.run.disk }, ctx));
+    const t2 = censusTable(lax);
+    expect(t2.gaps.length).toBeGreaterThan(0);
+    expect(t2.gaps.every((g) => /^lock_drain_group group#1=EIO disk:\S+: disk[-~+]:\S+ passed$/.test(g))).toBe(true);
+    expect(new Set(t2.gaps.map((g) => g.split(' ')[2])).size).toBe(DISK_CLASSES.length);
   });
 });
 

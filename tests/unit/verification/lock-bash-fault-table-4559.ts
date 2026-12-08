@@ -259,8 +259,8 @@ export function effectiveRules(r: FaultRow, x: RowResult): string[] {
  * component a row observes that no kind changes, or a kind of it the judgement passes (the path does not compare it).
  */
 export type CensusAcc = Map<string, { comps: Set<string>; gaps: string[] }>;
-export function addCensus(acc: CensusAcc, r: FaultRow, x: RowResult): void {
-  const c = censusOf(r, x);
+export function addCensus(acc: CensusAcc, r: FaultRow, x: RowResult, ...fns: Parameters<typeof censusOf> extends [unknown, unknown, ...infer F] ? F : never): void {
+  const c = censusOf(r, x, ...fns);
   const p = c.path ?? '(no path)';
   const a = acc.get(p) ?? { comps: new Set<string>(), gaps: [] };
   for (const cell of c.cells) {
