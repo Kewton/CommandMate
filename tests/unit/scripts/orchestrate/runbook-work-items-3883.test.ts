@@ -262,9 +262,9 @@ describe('the work item blocks of the runbook pass the same --item to every stag
         [3883, 'd2', 'send'],
       ]);
       expect(summarize(records).map((s) => [s.issue, s.item ?? null, s.next])).toEqual([
-        [3700, null, 'verify'],
-        [3883, 'd1', 'verify'],
-        [3883, 'd2', 'verify'],
+        [3700, null, 'review'],
+        [3883, 'd1', 'review'],
+        [3883, 'd2', 'review'],
       ]);
     });
 

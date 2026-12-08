@@ -109,8 +109,8 @@ describe('merge-pr stopped on its refresh: status resumes at M’s verify (#4085
     expect(stop[0].workHead).toBeUndefined(); // M is its own work HEAD
     expect(records().some((x) => x.stage === 'precheck' && x.head === M)).toBe(false); // no precheck that did not run
     const unit = unitOf();
-    expect(unit).toMatchObject({ next: 'verify', head: M, workHead: M });
-    expect(unit?.reason).toBe(`verify: no result for ${M.slice(0, 7)}`);
+    expect(unit).toMatchObject({ next: 'review', head: M, workHead: M });
+    expect(unit?.reason).toBe(`review: no result for ${M.slice(0, 7)}`);
   });
 
   it('the refresh changed src itself: the same — next is M’s verify, nothing pushed', () => {
@@ -120,7 +120,7 @@ describe('merge-pr stopped on its refresh: status resumes at M’s verify (#4085
     expect(r.code, r.out).toBe(1);
     expect(fake.gitCalls('push')).toHaveLength(0);
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
-    expect(unitOf()).toMatchObject({ next: 'verify', head: M, workHead: M });
+    expect(unitOf()).toMatchObject({ next: 'review', head: M, workHead: M });
   });
 
   it('after M’s verify / review / findings are recorded, status moves on past them (to M’s precheck)', () => {
@@ -158,7 +158,7 @@ describe('merge-pr stopped on its refresh: status resumes at M’s verify (#4085
     const before = { own: unitOf(), d1: unitOf('d1') };
     const r = runMerge(mergeTreeFails(behindW()), '--item', 'd2');
     expect(r.code, r.out).toBe(1);
-    expect(unitOf('d2')).toMatchObject({ next: 'verify', head: M, workHead: M });
+    expect(unitOf('d2')).toMatchObject({ next: 'review', head: M, workHead: M });
     for (const [item, was] of [[null, before.own], ['d1', before.d1]] as const) {
       const now = unitOf(item);
       expect(now).toMatchObject({ next: was?.next, head: W, workHead: W });

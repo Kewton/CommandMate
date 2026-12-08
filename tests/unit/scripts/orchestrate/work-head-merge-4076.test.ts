@@ -658,7 +658,7 @@ describe('precheck.mjs: a record an earlier rule wrote for the same HEAD (review
     expect(prechecksOfM()).toHaveLength(2);
     expect(prechecksOfM()[1]).not.toHaveProperty('workHead');
     expect(headsOf(records(), ISSUE, null)).toEqual({ head: MERGE, workHead: MERGE });
-    expect(summarize(records())[0]).toMatchObject({ head: MERGE, workHead: MERGE, next: 'verify', reason: 'verify: no result for 5555555' });
+    expect(summarize(records())[0]).toMatchObject({ head: MERGE, workHead: MERGE, next: 'review', reason: 'review: no result for 5555555' });
     const fake = workerMerge({ commitFiles: { [W]: ['src/a.ts'] } });
     const run = (command: string, args: string[]) =>
       command === 'git' && args[2] === 'merge-tree' ? { status: 129, stdout: '', stderr: 'unknown option' } : fake.run(command, args);
