@@ -10,6 +10,9 @@
  * docs/orchestrate/run-log.md repeats one more:
  *   D4 the #4085 sentence `status` の `next` は M の `<stage>` を指す, which must be summarize's `next`
  *      when merge-pr stopped on its refresh M and M has no record of the work stages.
+ * docs/module-reference.md repeats them in its `scripts/orchestrate/` row:
+ *   D5 `段の順は …` lists STAGES and the stages it calls HEAD-bound are the set HEAD_BOUND_STAGES,
+ *      and the #4085 sentence names M's review (the first work stage before verify).
  * Each is read from STAGES (both sides turn red), and each has a positive control: the text
  * before #4643, written here as a fixture string (not read from git), fails the same check.
  *
@@ -19,11 +22,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { STAGES, makeRecord, summarize } from '../../../scripts/orchestrate/run-log.mjs';
+import { HEAD_BOUND_STAGES, STAGES, makeRecord, summarize } from '../../../scripts/orchestrate/run-log.mjs';
 
 const orchestrate = fs.readFileSync(path.resolve(__dirname, '../../../.claude/commands/orchestrate.md'), 'utf8');
 const runLogDoc = fs.readFileSync(path.resolve(__dirname, '../../../docs/orchestrate/run-log.md'), 'utf8');
 const lines = orchestrate.split('\n');
+const moduleReferenceLines = fs.readFileSync(path.resolve(__dirname, '../../../docs/module-reference.md'), 'utf8').split('\n');
 
 const lineStarting = (prefix: string): string => {
   const found = lines.filter((line) => line.startsWith(prefix));
@@ -129,5 +133,56 @@ describe('orchestrate.md copies of the run order follow STAGES (#4643)', () => {
   it('D4 positive control: the sentence before #4643 does not pass', () => {
     expect(refreshStage(OLD_REFRESH_SENTENCE)).toHaveLength(1);
     expect(refreshStage(OLD_REFRESH_SENTENCE)).not.toEqual([refreshNext()]);
+  });
+});
+
+/** The one line of module-reference.md's table with this row key. */
+function rowStartingIn(source: string[], prefix: string): string {
+  const found = source.filter((line) => line.startsWith(prefix));
+  expect(found, `exactly one line starting with ${prefix}`).toHaveLength(1);
+  return found[0];
+}
+
+/**
+ * D5: `段の順は A/B/… で、HEAD つきでしか記録できないのは X/Y/…。` → the stages it lists in
+ * run order, and the stages it calls HEAD-bound. The older wording `verify 以降は HEAD つきで
+ * しか記録できない` is read as "from that stage on in the listed order", so it can only pass if
+ * that happens to be the set — it does not, because `pr` follows `precheck`.
+ */
+function stageOrderRow(line: string): { order: string[]; headBound: string[] } {
+  const order = /段の順は\s*([a-z/]+)\s*で、/.exec(line)?.[1].split('/') ?? [];
+  const named = /HEAD つきでしか記録できないのは\s*([a-z/]+)。/.exec(line)?.[1];
+  const from = /([a-z]+) 以降は HEAD つきでしか記録できない。/.exec(line)?.[1];
+  const headBound = named ? named.split('/') : from && order.includes(from) ? order.slice(order.indexOf(from)) : [];
+  return { order, headBound };
+}
+
+/** D5: the stage the row's #4085 sentence names (`run-log status` の next が M の `<stage>` を指す). */
+function moduleRefreshStage(line: string): string[] {
+  return [...line.matchAll(/`run-log status` の next が M の `?([a-z]+)`? を指す/g)].map((m) => m[1]);
+}
+
+// 出どころ: 5bfd51996:docs/module-reference.md:365（基点の行の一字一句。試験の中で git は使わない）
+const OLD_STAGE_ORDER_SENTENCE =
+  '段の順は contract/send/verify/review/findings/precheck/pr/ci/merge で、verify 以降は HEAD つきでしか記録できない。';
+// 出どころ: 5bfd51996:docs/module-reference.md:365（基点の行の一字一句。試験の中で git は使わない）
+const OLD_MODULE_M_SENTENCE = '`run-log status` の next が M の verify を指す。';
+
+describe('module-reference.md copies of the run order follow STAGES (#4643 D5)', () => {
+  it('D5: module-reference.md の scripts/orchestrate/ の行の段の順は STAGES、HEAD つきの段は HEAD_BOUND_STAGES、next は summarize の next', () => {
+    const row = rowStartingIn(moduleReferenceLines, '| `scripts/orchestrate/` |');
+    const { order, headBound } = stageOrderRow(row);
+    expect(order).toEqual(STAGES);
+    expect(headBound).toHaveLength(HEAD_BOUND_STAGES.length);
+    expect([...new Set(headBound)].sort()).toEqual([...new Set(HEAD_BOUND_STAGES as string[])].sort());
+    expect(moduleRefreshStage(row)).toEqual([refreshNext()]);
+  });
+
+  it('D5 positive control: the sentences before #4643 do not pass', () => {
+    const { order, headBound } = stageOrderRow(OLD_STAGE_ORDER_SENTENCE);
+    expect(order).not.toEqual(STAGES);
+    expect(headBound).not.toHaveLength(HEAD_BOUND_STAGES.length);
+    expect([...new Set(headBound)].sort()).not.toEqual([...new Set(HEAD_BOUND_STAGES as string[])].sort());
+    expect(moduleRefreshStage(OLD_MODULE_M_SENTENCE)).not.toEqual([refreshNext()]);
   });
 });
