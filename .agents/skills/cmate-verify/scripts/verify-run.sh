@@ -3545,10 +3545,12 @@ lstart="*) LHO_STAGE=lstart; return 0;; esac
   fi
   if [ "$lho_ours" = 0 ]; then LHO_STAGE=token; return 0; fi
   # (1) owner.h<k> linked into the generation first; (2) the <lock> rewritten (D4); (3) the caller's signal. A failure
-  # at (1) writes nothing to the <lock> (stage tmp).
+  # at (1) writes nothing to the <lock> (stage tmp). The owner's text is made once: owner.h<k> and the <lock>'s owner
+  # are the same bytes (#4559 PR-3b).
+  lho_text=$(lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4" "$lho_g") || :
   if [ -n "$lho_g" ]; then
     lho_k=$(( LOCK_GEN_HANDOFFS + 1 ))
-    lock_gen_link_into "$lho_g" h "$lho_k" "owner.h$lho_k" "$(lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4" "$lho_g")"
+    lock_gen_link_into "$lho_g" h "$lho_k" "owner.h$lho_k" "$lho_text"
     if [ "$LGI_STATE" != linked ]; then
       if [ "$LGI_STATE" = unknown ]; then lock_warn_once "machine-lock-unknown point=$LGI_POINT path=$LGI_PATH errno=$LGI_CODE"; fi
       LHO_STAGE=tmp
@@ -3558,7 +3560,7 @@ lstart="*) LHO_STAGE=lstart; return 0;; esac
     LHO_LINKED=1
   fi
   lho_tmp="$1/.owner-$LHO_TOKEN"
-  if lock_test_fault tmp || ! printf '%s\n' "$(lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4" "$lho_g")" > "$lho_tmp" 2>/dev/null; then
+  if lock_test_fault tmp || ! printf '%s\n' "$lho_text" > "$lho_tmp" 2>/dev/null; then
     rm -f "$lho_tmp" 2>/dev/null
     LHO_STAGE=tmp
     return 0
