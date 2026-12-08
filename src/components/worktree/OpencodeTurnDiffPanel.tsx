@@ -31,6 +31,15 @@
  * restored one file to its pre-session contents **and deleted** the file the
  * agent had created, and it rolls back committed work in the working tree too
  * (`docs/design/opencode-server-live-verification.md` §16.5).
+ *
+ * ## The page's gate (Issue #4398 a3)
+ *
+ * Revert and restore are operations of the worktree page: each press takes its token
+ * (`beginHandoffPageOperation`, before the confirm) and the request goes through the page's gate
+ * (`fetchForHandoffPage`). Refused — another entry of the page took a 401, or the page was made again —
+ * nothing happens: nothing is sent, the confirm is not asked, nothing is pending, no notice. The token is
+ * checked once more after the confirm: a 401 taken while it was open leaves the earlier notice as it was.
+ * Outside a worktree page (no owner) the same `fetch`.
  */
 
 'use client';
@@ -40,6 +49,14 @@ import { useTranslations } from 'next-intl';
 import { FileDiff, RotateCcw, RotateCw } from 'lucide-react';
 import { Button, Modal, Spinner, useConfirm } from '@/components/ui';
 import { DiffViewer } from '@/components/worktree/DiffViewer';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+  type HandoffPageOperation,
+} from '@/lib/handoff/page-owner';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import {
   hasAgentSessionDiff,
@@ -86,6 +103,8 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
   // the real dictionary resolves a namespace to `locales/<locale>/<ns>.json`.
   const t = useTranslations('worktree');
   const confirm = useConfirm();
+  // Issue #4398 (a3): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
   const [pending, setPending] = useState<OpencodeDiffAction | null>(null);
   const [notice, setNotice] = useState<PanelNotice>(null);
   const [openFile, setOpenFile] = useState<AgentSessionDiffFileView | null>(null);
@@ -100,15 +119,20 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
   );
 
   const run = useCallback(
-    async (action: OpencodeDiffAction) => {
+    async (action: OpencodeDiffAction, pressed: HandoffPageOperation) => {
       setNotice(null);
       setPending(action);
       try {
-        const response = await fetch(`/api/worktrees/${worktreeId}/opencode/diff`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, instanceId: instanceId ?? cliToolId }),
-        });
+        const response = await fetchForHandoffPage(
+          handoffOwner,
+          `/api/worktrees/${worktreeId}/opencode/diff`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, instanceId: instanceId ?? cliToolId }),
+          },
+          handoffPageOperationOptions(pressed)
+        );
         const payload = (await response.json().catch(() => ({}))) as {
           applied?: boolean;
           code?: string;
@@ -125,33 +149,41 @@ export const OpencodeTurnDiffPanel = memo(function OpencodeTurnDiffPanel({
         // body is the only place that shows, so the panel reads it rather than
         // reporting success on the status code.
         if (payload.applied === false) setNotice('noop');
-      } catch {
+      } catch (error) {
+        // Not sent (the gate refused it after the press): nothing happened.
+        if (isHandoffPageOperationRefused(error)) return;
         setNotice('failed');
       } finally {
         setPending(null);
       }
     },
-    [worktreeId, cliToolId, instanceId]
+    [worktreeId, cliToolId, instanceId, handoffOwner]
   );
 
+  // Issue #4398 (a3): the press's token is taken and checked before the confirm, and checked again after it.
   const onRevert = useCallback(async () => {
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     const ok = await confirm({
       title: t('opencodeDiff.revertConfirmTitle'),
       description: t('opencodeDiff.revertConfirmBody', { count: rows.length }),
       confirmLabel: t('opencodeDiff.revertConfirmLabel'),
       variant: 'danger',
     });
-    if (ok) await run('revert');
-  }, [confirm, t, rows.length, run]);
+    // A 401 taken while the confirm was open: nothing happens (the earlier notice stays).
+    if (ok && pressed.mayStart()) await run('revert', pressed);
+  }, [confirm, t, rows.length, run, handoffOwner]);
 
   const onUnrevert = useCallback(async () => {
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     const ok = await confirm({
       title: t('opencodeDiff.unrevertConfirmTitle'),
       description: t('opencodeDiff.unrevertConfirmBody', { count: rows.length }),
       confirmLabel: t('opencodeDiff.unrevertConfirmLabel'),
     });
-    if (ok) await run('unrevert');
-  }, [confirm, t, rows.length, run]);
+    if (ok && pressed.mayStart()) await run('unrevert', pressed);
+  }, [confirm, t, rows.length, run, handoffOwner]);
 
   if (cliToolId !== 'opencode') return null;
   if (!hasAgentSessionDiff(diff)) return null;
