@@ -598,7 +598,13 @@ lock_release_as_head "$L" "$CM_VERIFY_LOCK_ROOT/k.queue" 2 "$T0" "$LHO_TOKEN"; e
     const p = place('s43');
     const chain = namedChain(p, 's');
     mkGen(chain, 1, { owner: kvRec({ pid: ALIVE, token: 'S', label: 'sup', g: 1, extra: ['lstart=Thu Jan  1 00:00:00 1970'] }).replace('started_at=2026-01-01T00:00:00Z', 'started_at=1970-01-01T00:00:01Z') });
-    const r = await runBash(impl, p, 'ml', 'machine_lock_use_kv_codec; lock_acquire_path "$CM_VERIFY_LOCK_ROOT/s.lock" "$CM_VERIFY_LOCK_ROOT/s.queue" 0; echo "TOKEN=$LOCK_TOKEN"');
+    // macOS date has no %3N (lock_now_ms in whole seconds): an observation across a second's edge is ECLOCK (machine-lock-owner-atomic-4288.md:77, F65), not taken at budget 0 — the now is fixed
+    const r = await runBash(
+      impl,
+      p,
+      'ml',
+      'lock_now_ms() { echo 1796748934000; }; machine_lock_use_kv_codec; lock_acquire_path "$CM_VERIFY_LOCK_ROOT/s.lock" "$CM_VERIFY_LOCK_ROOT/s.queue" 0; echo "TOKEN=$LOCK_TOKEN"',
+    );
     return { gen: genOfToken(chain, outVars(r.out).TOKEN) };
   },
   async S44(impl) {
