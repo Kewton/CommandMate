@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { BASH_SCENARIOS, heavyOnlyRuleIds, REPO, runRow } from './lock-bash-fault-rows-4559';
-import { HEAVY_REGISTRY } from './lock-bash-fault-registry-4559';
-import { effectiveRules, registryDiff, rowKey, rowVerdict, tableRows } from './lock-bash-fault-table-4559';
+import { CENSUS, HEAVY_REGISTRY } from './lock-bash-fault-registry-4559';
+import { addCensus, censusTable, effectiveRules, registryDiff, rowKey, rowVerdict, tableRows, type CensusAcc } from './lock-bash-fault-table-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -29,6 +29,7 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
   // redirect 28 (2): the heavy table's own rules, on the rows they took effect on (taken out, the verdict changes)
   const heavy = heavyOnlyRuleIds();
   const hits = new Map<string, Set<string>>();
+  const census: CensusAcc = new Map();
   it('has rows for every scened entry', () => {
     expect(new Set(rows.map((r) => r.entry)).size).toBe(Object.keys(BASH_SCENARIOS).length);
   });
@@ -39,8 +40,14 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
       VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked });
       // only the rows a heavy-only rule was hit on are taken apart (the heavy table's time stays the same elsewhere)
       if (x.hits.some((h) => heavy.includes(h))) for (const h of effectiveRules(r, x)) if (heavy.includes(h)) hits.set(h, (hits.get(h) ?? new Set()).add(rowKey(r)));
+      addCensus(census, r, x);
       expect(v, JSON.stringify(x.bash)).toEqual([]);
     });
+  it('redirect 29 (1): the census at every k — no gap, each path as pinned (CENSUS)', () => {
+    const { table, gaps } = censusTable(census);
+    expect(gaps).toEqual([]);
+    for (const [p, comps] of Object.entries(table)) expect(comps, p).toEqual(CENSUS[p]);
+  });
   it('redirect 28 (2): each heavy-only rule took effect on its pinned rows (HEAVY_REGISTRY; more, fewer or none is red)', () => {
     expect(registryDiff(HEAVY_REGISTRY, hits)).toEqual([]);
   });

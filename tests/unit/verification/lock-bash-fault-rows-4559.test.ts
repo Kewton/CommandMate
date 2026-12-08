@@ -507,7 +507,8 @@ describe('redirect 25: the wrong answers per component, orNamed in three, the tr
       }
       // the component the row does not have is added
       expect(kinds).toContain('disk+:locks/ack');
-      expect(kinds.filter((k) => k.startsWith('disk+:'))).toEqual(['disk+:locks/ack']);
+      // redirect 29 (1): and a dot entry there before the run, removed (the catalogue has no line of the dot class)
+      expect(kinds.filter((k) => k.startsWith('disk+:'))).toEqual(['disk+:locks/ack', 'disk+:dot']);
       // the components are the path's key, the generation and ticket numbers taken out
       expect(componentOf('locks/<name>.queue/000000000007#done: none -> true')).toBe('locks/<name>.queue/<N>#done');
     } finally {

@@ -358,6 +358,29 @@ export function withoutRule<T>(id: string, f: () => T): T {
   }
 }
 const removed = (id: string): boolean => REMOVED === id;
+/**
+ * Redirect 29 (1): the paths of the judgement — the branch that judged a row (recorded by `via` in each branch; `judge`
+ * returns it). The census counts, per path, the components its rows observe and the kinds that change each.
+ */
+export const JUDGE_PATHS = [
+  'JS diff',
+  'as-core',
+  'ANSWER_TABLE',
+  'unnamed-4795 unknown',
+  'unnamed-4795 resolved',
+  'reread',
+  'bash-only',
+  'form-4288',
+  'read-again again',
+  'read-again evidence',
+  'read-again named',
+  'withdrawn',
+] as const;
+export type JudgePath = (typeof JUDGE_PATHS)[number];
+let PATH_NOW: JudgePath | null = null;
+const via = (p: JudgePath): void => {
+  PATH_NOW = p;
+};
 /** Runs `f` and returns what it returned, the checks it evaluated and the rules that took effect. */
 export function recording<T>(f: () => T): { value: T; checked: Check[]; hits: string[] } {
   const prev = REC;
@@ -1307,6 +1330,7 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
   const same = (x: Answer, y: Answer): boolean => eqDisk(x.disk, mappedJsDisk(r.entry, y, r.point)) && eqAnswer(x.result, y.result);
   switch (rule?.kind) {
     case 'bash-only': {
+      via('bash-only');
       const want = rule.expect ?? { disk: 'pre' as const };
       const wantDisk = want.disk === 'pre' ? preRun(r.entry).disk : [...want.disk, ...extrasOf(resolvedRun(r.entry).disk), ...(want.ticket ?? [])].sort();
       return {
@@ -1320,6 +1344,7 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
       };
     }
     case 'form-4288':
+      via('form-4288');
       if (!j) return { ok: false, why: 'form-4288 without the JS' };
       return {
         // redirect 24 C7: the point and the errno named (not the point alone)
@@ -1330,11 +1355,13 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
       if (!j) return { ok: false, why: 'unnamed-4795 without the JS' };
       // a value the read resolves (valueClass: absent, exists …) and bash names nothing: compared as any row. Any other value (an EEXIST of an exclusive create, end-tmp, too) must be named, point and errno
       // redirect 27 (1): a resolved value is compared as any row whether bash names it or not (an unknown named for it is red)
+      via(valueClass(r.point, r.code) !== 'unknown' ? 'unnamed-4795 resolved' : 'unnamed-4795 unknown');
       if (valueClass(r.point, r.code) !== 'unknown' && on('unnamed-4795 resolved value'))
         return { ok: sameAnswer(b, j, r.entry, r.point), why: 'unnamed-4795 (a resolved value: compared as any row)' };
       // redirect 24 C7: an unknown must be named by bash, point and errno (an unnamed bash is not passed by the JS's silence)
       return { ok: same(b, j) && (note('naming'), unknownIs(b.unknown, r)) && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
     default:
+      via('reread');
       if (!j) return { ok: false, why: 'no JS to compare with' };
       return { ok: sameAnswer(b, j, r.entry, r.point), why: `bash ${b.result}|${b.unknown}|${JSON.stringify(b.disk)} js ${j.result}|${j.unknown}|${JSON.stringify(j.disk)}` };
   }
@@ -1346,14 +1373,13 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
  * The rows of the entries the JS has no pair for, read by a form of their own (redirect 16, the PM's disposition of the
  * red list R2 … R10). None leaves a field unasked: each compares the answer and the disk with a run it names (the
  * resolved run, the core's entry, the release after it), or reads a naming the function has.
- * - non-blocking (R3): a clean-up no judgement reads — the answer and the disk are the resolved run's
  * - form (R4, R6): the entry's own naming — a variable, a stage, an answer the design's row gives, a line of stderr
  * - read-again (R5): the unknown read is not read as empty — the point is reached again, and the answer and the disk are
  *   the resolved run's
  * - as-core (R10, and the product's last listing): the product's entry is the core's under lib.sh — the answer, the
  *   unknown and the disk are the core entry's (which the JS's pair checks)
  */
-export type BashRowKind = 'non-blocking' | 'read-again' | 'as-core';
+export type BashRowKind = 'read-again' | 'as-core';
 export interface BashRowRule {
   entries: readonly string[];
   points: readonly string[];
@@ -1379,6 +1405,8 @@ export interface BashRowRule {
    * resolved disk
    */
   namedPreK?: readonly number[];
+  /** redirect 29 F2: where the code names the unknown the named branch requires (LOCK_UNKNOWN, point and errno) */
+  namedBy?: SourceAnchor;
   /**
    * read-again (not named): the k whose failed listing came after the ticket's link — lock_take_ticket withdraws the
    * ticket and the next try takes another (design 4288 :383 取り下げる): the resolved disk with ticket 1 done and ticket 2
@@ -1497,6 +1525,7 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     // redirect 26 T5: k = 1 is lock_take_ticket's listing before its link (design list-queue row :292 その周回は先頭にならない:
     // no ticket taken); a later k is the head's listing after the ticket (withdrawn done past the deadline)
     namedPreK: [1],
+    namedBy: { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', fn: 'lock_wait_head', text: 'lock_note_unknown list-queue "$lwh_queue" "$LOL_CODE"' },
     withdrawnK: { k: [2], source: { file: 'docs/design/verify-lock-holder-group-4288.md', line: 383, claim: '取り下げる' } },
     // a queue that is not there is no queue (lock_obs_list reads ENOENT as listed, empty): the resolved run
     evidence: 'ENOENT',
@@ -1561,18 +1590,19 @@ const sameRun = (x: Answer, y: Answer): boolean => {
 export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run): string | null {
   const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
   switch (brule.kind) {
-    case 'non-blocking':
-      return sameRun(b, res) ? null : `non-blocking: ${got} resolved ${res.result} ${JSON.stringify(res.disk)}`;
     case 'read-again': {
       // redirect 22: where the rule allows it, a row whose unknown is named passes as the naming check passes it; one
       // not named must have been read again to the resolved answer (never an unknown dropped without a new read)
       // redirect 23 P2-1: named AND that poll not the head (not the resolved answer) AND nothing taken or removed
       // redirect 25 (3): all three — named, the answer fixed (namedResult: that poll not the head) and the disk the resolved one
       if (brule.orNamed && bashNamed(b, r.point, r.code) && on(`orNamed ${ruleId(brule)}`)) {
+        via('read-again named');
         const pre = brule.namedPreK?.includes(r.k) ?? false;
         const wantDisk = pre ? preRun(r.entry).disk : res.disk;
-        // redirect 27 (1): an unknown left is this row's point and errno (not another errno, not another point)
-        return eqAnswer(b.result, brule.namedResult ?? '') && eqDisk(b.disk, wantDisk) && (b.unknown === null || unknownIs(b.unknown, r))
+        // redirect 27 (1): the unknown is this row's point and errno (not another errno, not another point)
+        // redirect 29 F2: and it is there — the naming is LOCK_UNKNOWN (namedBy: lock_wait_head's lock_note_unknown
+        // list-queue), not a line of stderr with the unknown dropped
+        return eqAnswer(b.result, brule.namedResult ?? '') && eqDisk(b.disk, wantDisk) && (note('naming'), unknownIs(b.unknown, r))
           ? null
           : `read-again (named): ${got} — want R=${brule.namedResult} and the ${pre ? "scene's (no ticket taken)" : 'resolved'} disk ${JSON.stringify(wantDisk)}`;
       }
@@ -1581,9 +1611,11 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       const ev = r.code === (brule.evidence ?? 'ESRCH') && on(`evidence ${ruleId(brule)}`);
       const again = ev ? true : (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0);
       const ref = !ev && brule.withdrawnK?.k.includes(r.k) && on(`withdrawn ${ruleId(brule)}`) ? { ...res, disk: withdrawnDisk(res.disk) } : res;
+      via(ref !== res ? 'withdrawn' : ev ? 'read-again evidence' : 'read-again again');
       return sameRun(b, ref) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
     }
     case 'as-core': {
+      via('as-core');
       // redirect 23 P3: the core's run must have reached the same k (else its answer is not the same fault's); a k the
       // shift takes to 0 is the entry's own read (the answer table's), never the core's no-fault run (review B2 Q4)
       const ck = coreK(brule, r);
@@ -1721,13 +1753,19 @@ export function stderrNamingFails(r: FaultRow, b: Run): string | null {
   const re = new RegExp(`${n.word}\\b[^\\n]*\\b${bashErrno(r.code)}\\b`);
   return re.test(b.err) ? null : `stderr naming: no line naming ${n.word} and ${bashErrno(r.code)}`;
 }
-export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[]; checked: Check[]; hits: string[] } {
-  const { value, checked, hits } = recording((): RowFailure[] => {
-    const f = judgeAnswer(r, b, ctx);
-    const why = stderrNamingFails(r, b);
-    return why ? [...f, { kind: 'unnamed', detail: why }] : f;
-  });
-  return { failures: value, checked, hits };
+export function judge(r: FaultRow, b: Run, ctx: RowCtx): { failures: RowFailure[]; checked: Check[]; hits: string[]; path: JudgePath | null } {
+  const prev = PATH_NOW;
+  PATH_NOW = null;
+  try {
+    const { value, checked, hits } = recording((): RowFailure[] => {
+      const f = judgeAnswer(r, b, ctx);
+      const why = stderrNamingFails(r, b);
+      return why ? [...f, { kind: 'unnamed', detail: why }] : f;
+    });
+    return { failures: value, checked, hits, path: PATH_NOW };
+  } finally {
+    PATH_NOW = prev;
+  }
 }
 function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
   {
@@ -1738,6 +1776,7 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
       return v.ok ? [] : [{ kind: 'rule', detail: `${rule.kind}: ${v.why}` }];
     }
     if (BASH_SCENARIOS[r.entry]?.js) {
+      via('JS diff');
       if (!j) return [{ kind: 'diff', detail: 'no JS answer' }];
       if (sameAnswer(b, j, r.entry, r.point)) return [];
       const kd = KNOWN_DIVERGENCE.find((x) => (x.entry === '*' || x.entry === r.entry) && x.when(r));
@@ -1752,6 +1791,7 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
     if (!ctx.res) return [{ kind: 'rule', detail: 'no run to compare with' }];
     if (ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
       // redirect 24 C1 (b): the answer the design's row gives
+      via('ANSWER_TABLE');
       const why = judgeByTable(r, b, ctx.res);
       return why ? [{ kind: 'rule', detail: why }] : [];
     }
@@ -1826,20 +1866,12 @@ export function planOf(r: FaultRow): Check[] {
   } else if (rule || BASH_SCENARIOS[r.entry]?.js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
     for (const c of ['answer', 'disk', 'naming'] as const) out.add(c);
   } else {
+    // redirect 29 F3: a row with no rule plans nothing (judge has no default reading: it is red)
     const brule = bashRuleOf(r);
-    switch (brule?.kind) {
-      case 'non-blocking':
-      case 'read-again':
-        out.add('answer').add('disk');
-        if (brule.orNamed) out.add('naming');
-        break;
-      case 'as-core':
-        out.add('answer').add('disk').add('naming');
-        break;
-      default:
-        out.add('answer').add('disk');
-        if (r.code === 'EIO') out.add('naming');
-    }
+    if (brule?.kind === 'read-again') {
+      out.add('answer').add('disk');
+      if (brule.orNamed) out.add('naming');
+    } else if (brule?.kind === 'as-core') out.add('answer').add('disk').add('naming');
   }
   return [...out].sort();
 }
@@ -1876,15 +1908,28 @@ export function exclusivePoints(): Set<string> {
   return (exclusivePointsCache = out);
 }
 /**
- * Redirect 27 (3): the points read by an observer that has no absent answer — lock_obs_mkdir (created | exists |
- * unknown:<errno>) and lock_obs_pgid (<pgid> | unknown:<errno>): an ENOENT there is an unknown, not a thing not there.
+ * Redirect 27 (3), 29 F4: the observers that have no absent answer, read from their bodies — one whose body (or an
+ * observer it reads through, as lock_obs_record through lock_obs_owner) neither answers `absent` nor reads ENOENT.
  */
+export function noAbsentObservers(): string[] {
+  const bodies = new Map<string, string>();
+  for (const rel of Object.values(ENUM_FILES))
+    for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(/^(lock_obs_[a-z0-9_]+)\(\) \{([\s\S]*?)^\}/gm)) bodies.set(m[1], (bodies.get(m[1]) ?? '') + m[2]);
+  const hasAbsent = (n: string, seen: ReadonlySet<string>): boolean => {
+    const b = bodies.get(n) ?? '';
+    if (/\babsent\b|\bENOENT\b/.test(b)) return true;
+    return [...b.matchAll(/\b(lock_obs_[a-z0-9_]+)\b/g)].some((c) => c[1] !== n && bodies.has(c[1]) && !seen.has(c[1]) && hasAbsent(c[1], new Set([...seen, n])));
+  };
+  return [...bodies.keys()].filter((n) => !hasAbsent(n, new Set())).sort();
+}
+/** The points those observers read: an ENOENT there is an unknown, not a thing not there. */
 let noAbsentCache: Set<string> | null = null;
 export function noAbsentPoints(): Set<string> {
   if (noAbsentCache) return noAbsentCache;
   const out = new Set<string>();
-  for (const rel of Object.values(ENUM_FILES))
-    for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(/\block_obs_(?:mkdir|pgid)\s+([a-z][a-z0-9-]*)\b/g)) out.add(m[1]);
+  const obs = noAbsentObservers().join('|');
+  const re = new RegExp(`\\b(?:${obs})\\s+([a-z][a-z0-9-]*)\\b`, 'g');
+  for (const rel of Object.values(ENUM_FILES)) for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(re)) out.add(m[1]);
   return (noAbsentCache = out);
 }
 export function valueClass(point: string, code: string): ValueClass {
@@ -2674,7 +2719,98 @@ export function mutants(r: FaultRow, b: Run, ctx: RowCtx): Array<{ kind: MutantK
     out.push({ kind: `disk~:${c}`, run: { ...b, disk: b.disk.map((x, k) => (k === i ? alterLine(x) : x)).sort() } });
   });
   for (const [c, line] of diskCatalogue()) if (!has.has(c)) out.push({ kind: `disk+:${c}`, run: { ...b, disk: [...b.disk, line].sort() } });
+  // redirect 29 (1): a dot entry there before the run, removed (no scene prepares one: the catalogue has no line of it)
+  if (!b.disk.some((d) => diskClassOf(d) === 'dot')) out.push({ kind: 'disk+:dot', run: { ...b, disk: [...b.disk, 'locks/.<name>.lock.tmp-x: dot -> none'].sort() } });
+  // the unknown's point alone (the errno kept)
+  if (b.unknown !== null) {
+    const sp = b.unknown.lastIndexOf(' ');
+    const p0 = b.unknown.slice(0, sp);
+    out.push({ kind: 'unknown~point', run: { ...b, unknown: `${p0 === 'list-root' ? 'pid' : 'list-root'}${b.unknown.slice(sp)}` } });
+  }
+  // the stderr naming alone (the unknown kept), where the row reads stderr
+  if (stderrObserved(r, b)) out.push({ kind: 'stderr-', run: { ...b, err: '' } });
+  // F1: read as empty without reading again — the reach lowered to the reference's, where the path reads it
+  const p = judge(r, b, ctx).path;
+  if (ctx.res && (p === 'read-again again' || p === 'withdrawn')) {
+    const lo = ctx.res.reach.get(r.point) ?? 0;
+    if ((b.reach.get(r.point) ?? 0) !== lo) out.push({ kind: 'reach-', run: { ...b, reach: new Map(b.reach).set(r.point, lo) } });
+  }
   return out;
+}
+
+// ------------------------------------------------------------------------------------------- redirect 29 (1): the census
+/** The classes of disk lines (design: 世代・<lock> owner の欄・札・go/ack・dot・tmp; and the aside line). */
+export const DISK_CLASSES = ['gen', 'lock', 'ticket', 'goack', 'dot', 'tmp', 'aside'] as const;
+export type DiskClass = (typeof DISK_CLASSES)[number] | 'other';
+export function diskClassOf(line: string): DiskClass {
+  if (/^\S+: dot -> /.test(line)) return 'dot';
+  if (/^aside /.test(line)) return 'aside';
+  if (/^lock /.test(line)) return 'lock';
+  if (/^g\d+ /.test(line)) return 'gen';
+  const k = /^(\S+): /.exec(line)?.[1];
+  if (!k || !k.startsWith('locks/')) return 'other';
+  if (/\.tmp\b|\.owner-|\.undo-/.test(k)) return 'tmp';
+  if (/\.queue(\/|#|$)/.test(k)) return 'ticket';
+  if (/^locks\/(go|ack)(\/|#|$)/.test(k)) return 'goack';
+  if (/\.gen(\/|#|$)/.test(k)) return 'gen';
+  if (/\.lock(\.gone-\*)?(\/|#|$)/.test(k)) return 'lock';
+  return 'other';
+}
+export type ObsComponent = 'result' | 'unknown:point' | 'unknown:errno' | 'stderr' | 'reach' | `disk:${DiskClass}`;
+/** Observed on every row, by every path. */
+export const BASE_COMPONENTS: readonly ObsComponent[] = ['result', 'unknown:point', 'unknown:errno', ...DISK_CLASSES.map((c) => `disk:${c}` as const)];
+/** The row reads a line of stderr: a naming word of its point (STDERR_NAMING), or its bash-only rule's text. */
+export function stderrObserved(r: FaultRow, b: Run): boolean {
+  const rule = ruleOf(r);
+  if (rule?.kind === 'bash-only' && rule.expect?.text) return true;
+  if (b.unknown !== null || valueClass(r.point, r.code) !== 'unknown' || (b.reach.get(r.point) ?? 0) < r.k) return false;
+  if (new RegExp(`\\b${bashErrno(r.code)}\\b`).test(b.result)) return false;
+  return STDERR_NAMING.some((x) => x.points.includes(r.point));
+}
+/** The components a row observes on its path. */
+export function observedComponents(r: FaultRow, b: Run, p: JudgePath | null): ObsComponent[] {
+  const out: ObsComponent[] = [...BASE_COMPONENTS];
+  if (stderrObserved(r, b)) out.push('stderr');
+  if (p === 'read-again again' || p === 'withdrawn') out.push('reach');
+  return out;
+}
+/** The components on which two runs differ, field by field. */
+export function changedComponents(a: Run, m: Run): Set<ObsComponent> {
+  const out = new Set<ObsComponent>();
+  if (a.result !== m.result) out.add('result');
+  const split = (u: string | null): [string | null, string | null] => (u === null ? [null, null] : [u.slice(0, u.lastIndexOf(' ')), u.slice(u.lastIndexOf(' ') + 1)]);
+  const [ap, ae] = split(a.unknown);
+  const [mp, me] = split(m.unknown);
+  if (ap !== mp) out.add('unknown:point');
+  if (ae !== me) out.add('unknown:errno');
+  if (a.err !== m.err) out.add('stderr');
+  const keys = new Set([...a.reach.keys(), ...m.reach.keys()]);
+  if ([...keys].some((k) => (a.reach.get(k) ?? 0) !== (m.reach.get(k) ?? 0))) out.add('reach');
+  const as = new Set(a.disk);
+  const ms = new Set(m.disk);
+  for (const d of [...a.disk.filter((x) => !ms.has(x)), ...m.disk.filter((x) => !as.has(x))]) out.add(`disk:${diskClassOf(d)}`);
+  return out;
+}
+export interface CensusCell {
+  component: ObsComponent;
+  kinds: string[];
+  /** the kinds the judgement passes (each a component the path does not compare) */
+  green: string[];
+}
+/** A row's census: its path, and per component it observes the kinds that change it and those passed. */
+export function censusOf(
+  r: FaultRow,
+  x: { run: Run; ctx: RowCtx },
+  judgeFn: (r: FaultRow, b: Run, ctx: RowCtx) => { failures: RowFailure[] } = judge,
+  mutantsFn: (r: FaultRow, b: Run, ctx: RowCtx) => Array<{ kind: MutantKind; run: Run }> = mutants,
+): { path: JudgePath | null; cells: CensusCell[] } {
+  const p = judge(r, x.run, x.ctx).path;
+  const ms = mutantsFn(r, x.run, x.ctx).map((m) => ({ ...m, changed: changedComponents(x.run, m.run) }));
+  const cells = observedComponents(r, x.run, p).map((component) => {
+    const ks = ms.filter((m) => m.changed.has(component));
+    return { component, kinds: ks.map((m) => m.kind), green: ks.filter((m) => judgeFn(r, m.run, x.ctx).failures.length === 0).map((m) => m.kind) };
+  });
+  return { path: p, cells };
 }
 /** The (row, kind) pairs whose wrong answer the judgement passes — each a hole, unless pinned with its reason. */
 export function mutantsGreen(r: FaultRow, b: Run, ctx: RowCtx): MutantKind[] {

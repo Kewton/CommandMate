@@ -13,7 +13,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { enumerate, ENUM_FILES } from './lock-bash-fault-enum-4559';
 import { BASH_SCENARIOS, definedRuleIds, heavyOnlyRuleIds, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
-import { HEAVY_REGISTRY, REGISTRY } from './lock-bash-fault-registry-4559';
+import { CENSUS, HEAVY_REGISTRY, REGISTRY } from './lock-bash-fault-registry-4559';
 import {
   BASH_ONLY,
   checkEntries,
@@ -28,6 +28,9 @@ import {
   rowsWithoutAnswerOrDisk,
   rowVerdict,
   effectiveRules,
+  addCensus,
+  censusTable,
+  type CensusAcc,
   countMutants,
   exceptionsWithoutReason,
   MUTANT_EXCEPTIONS,
@@ -612,6 +615,7 @@ describe('#4559 the bash fault table: the rows (k = 1 and the last k)', () => {
   const hits = new Map<string, Set<string>>();
   const counts = new Map<string, number>();
   const seen = new Set<string>();
+  const census: CensusAcc = new Map();
   it('has rows for every scened entry', () => {
     expect(new Set(rows.map((r) => r.entry)).size).toBe(Object.keys(BASH_SCENARIOS).length);
   });
@@ -622,7 +626,16 @@ describe('#4559 the bash fault table: the rows (k = 1 and the last k)', () => {
     // redirect 27 (2): a rule counts on a row only when taking it out changes the row's verdict
     for (const h of effectiveRules(r, x)) hits.set(h, (hits.get(h) ?? new Set()).add(rowKey(r)));
     countMutants(r, x, counts, seen);
+    addCensus(census, r, x);
     expect(v, JSON.stringify(x.bash)).toEqual([]);
+  });
+  it('redirect 29 (1): the census — every component a row observes has a kind, every kind is red, per path as pinned (CENSUS)', () => {
+    const { table, gaps } = censusTable(census);
+    const dir = path.join(REPO, 'dev-reports');
+    if (fs.existsSync(dir)) fs.writeFileSync(path.join(dir, 'issue-4559-pr3b-census.json'), JSON.stringify({ table, gaps }, null, 1));
+    expect(gaps).toEqual([]);
+    // every path but the heavy table's own (withdrawn) is on a row of the normal table
+    expect(table).toEqual(Object.fromEntries(Object.entries(CENSUS).filter(([p]) => p !== 'withdrawn')));
   });
   it('redirect 25 (4): each rule took effect on the pinned set of rows (more or fewer is red, a rule on no row is red)', () => {
     expect(registryDiff(REGISTRY, hits)).toEqual([]);

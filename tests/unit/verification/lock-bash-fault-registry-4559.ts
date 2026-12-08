@@ -596,3 +596,47 @@ export const REGISTRY: Readonly<Record<string, readonly string[]>> = {
 export const HEAVY_REGISTRY: Readonly<Record<string, readonly string[]>> = {
   'withdrawn read-again lock_wait_head list-queue': ['lock_wait_head list-queue#2=EIO'],
 };
+
+/**
+ * Redirect 29 (1): the census — per path of the judgement, the components its rows observe (each changed by a kind of
+ * wrong answer, and every such kind red on every row: counted by the tables, lock-bash-fault-table-4559.test.ts and, for
+ * `withdrawn`, the heavy one). The components a path does not observe say why in CENSUS_NOT_OBSERVED.
+ */
+const BASE = ['disk:aside', 'disk:dot', 'disk:gen', 'disk:goack', 'disk:lock', 'disk:ticket', 'disk:tmp', 'result', 'unknown:errno', 'unknown:point'] as const;
+export const CENSUS: Readonly<Record<string, readonly string[]>> = {
+  ANSWER_TABLE: [...BASE, 'stderr'].sort(),
+  'JS diff': [...BASE, 'stderr'].sort(),
+  'as-core': [...BASE, 'stderr'].sort(),
+  'bash-only': [...BASE],
+  'form-4288': [...BASE],
+  'read-again again': [...BASE, 'reach'].sort(),
+  'read-again evidence': [...BASE],
+  'read-again named': [...BASE],
+  reread: [...BASE],
+  'unnamed-4795 resolved': [...BASE],
+  'unnamed-4795 unknown': [...BASE],
+  withdrawn: [...BASE, 'reach'].sort(),
+};
+const NO_REACH = 'the path does not read again: its answer is the reference’s at the same injection (the reach is the run’s, not an observation it judges)';
+const NO_STDERR = 'no row of the path reads a stderr line: the naming is LOCK_UNKNOWN (the unknown’s point and errno), and no STDERR_NAMING point or bash-only text is on it';
+export const CENSUS_NOT_OBSERVED: Readonly<Record<string, string>> = {
+  'ANSWER_TABLE reach': NO_REACH,
+  'JS diff reach': NO_REACH,
+  'as-core reach': NO_REACH,
+  'bash-only reach': NO_REACH,
+  'bash-only stderr': NO_STDERR,
+  'form-4288 reach': NO_REACH,
+  'form-4288 stderr': `${NO_STDERR} (the JS's text is checked, the pid line)`,
+  'read-again again stderr': NO_STDERR,
+  'read-again evidence reach': 'the evidence (ESRCH: the group empty; ENOENT: no queue) is the resolved reading, not an unknown read again',
+  'read-again evidence stderr': NO_STDERR,
+  'read-again named reach': 'a named poll is not read again: it ends named (F2: LOCK_UNKNOWN required)',
+  'read-again named stderr': `${NO_STDERR} (F2: the naming is LOCK_UNKNOWN)`,
+  'reread reach': NO_REACH,
+  'reread stderr': NO_STDERR,
+  'unnamed-4795 resolved reach': NO_REACH,
+  'unnamed-4795 resolved stderr': NO_STDERR,
+  'unnamed-4795 unknown reach': NO_REACH,
+  'unnamed-4795 unknown stderr': NO_STDERR,
+  'withdrawn stderr': NO_STDERR,
+};

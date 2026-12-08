@@ -15,6 +15,7 @@ import {
   REPO,
   mutantsGreen,
   judge,
+  censusOf,
   ctxOf,
   withoutRule,
   mutants,
@@ -251,4 +252,25 @@ export function effectiveRules(r: FaultRow, x: RowResult): string[] {
       return green(x.run, ctx) !== ok || wrong.some((m) => green(m.run, ctx));
     }),
   );
+}
+
+/**
+ * Redirect 29 (1): the census over the table's rows — per path, the components its rows observe; and the gaps: a
+ * component a row observes that no kind changes, or a kind of it the judgement passes (the path does not compare it).
+ */
+export type CensusAcc = Map<string, { comps: Set<string>; gaps: string[] }>;
+export function addCensus(acc: CensusAcc, r: FaultRow, x: RowResult): void {
+  const c = censusOf(r, x);
+  const p = c.path ?? '(no path)';
+  const a = acc.get(p) ?? { comps: new Set<string>(), gaps: [] };
+  for (const cell of c.cells) {
+    a.comps.add(cell.component);
+    if (!cell.kinds.length) a.gaps.push(`${rowKey(r)} ${cell.component}: no kind changes it`);
+    for (const k of cell.green) a.gaps.push(`${rowKey(r)} ${cell.component}: ${k} passed`);
+  }
+  acc.set(p, a);
+}
+export function censusTable(acc: CensusAcc): { table: Record<string, string[]>; gaps: string[] } {
+  const table = Object.fromEntries([...acc].sort().map(([p, a]) => [p, [...a.comps].sort()]));
+  return { table, gaps: [...acc.values()].flatMap((a) => a.gaps) };
 }
