@@ -79,6 +79,28 @@ vi.mock('@/lib/handoff/page-owner', async (importOriginal) => {
   };
 });
 
+/**
+ * The page's real gate, counted: each call of `assertHandoffPageRequestMayLeave` for an operation (a
+ * `/send`) and whether it refused. The verdict is the real one; nothing is decided here.
+ */
+const gate = vi.hoisted(() => ({ operations: [] as Array<'refused' | 'allowed'> }));
+vi.mock('@/lib/handoff/page-registration', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/handoff/page-registration')>();
+  return {
+    ...actual,
+    assertHandoffPageRequestMayLeave: (...args: Parameters<typeof actual.assertHandoffPageRequestMayLeave>) => {
+      const counted = args[0].kind === 'operation';
+      try {
+        actual.assertHandoffPageRequestMayLeave(...args);
+      } catch (error) {
+        if (counted) gate.operations.push('refused');
+        throw error;
+      }
+      if (counted) gate.operations.push('allowed');
+    },
+  };
+});
+
 import { useOptimisticPaneMessages, useDiscardPending } from '@/hooks/useOptimisticPaneMessages';
 import { DEFAULT_PENDING_TIMEOUT_MS, DEFAULT_RESEND_GRACE_MS, type UsePendingMessagesResult } from '@/hooks/usePendingMessages';
 import { HandoffPageOwnerContext } from '@/hooks/useHandoffPageOwner';
@@ -163,6 +185,7 @@ beforeEach(() => {
   sends = [];
   answers = [];
   delay.hold = null;
+  gate.operations = [];
   onLine = vi.spyOn(window.navigator, 'onLine', 'get');
   onLine.mockReturnValue(true);
   setConnectivity(true);
@@ -240,6 +263,26 @@ function renderSurface() {
 const flush = (ms = DEFAULT_RESEND_GRACE_MS + 150) => act(async () => new Promise((resolve) => setTimeout(resolve, ms)));
 const phone = () => within(screen.getByTestId('phone'));
 const pc = () => within(screen.getByTestId('pc'));
+type Side = 'phone' | 'pc';
+const SURFACES: Record<Side, { scope: () => ReturnType<typeof within>; retry: string; discard: string }> = {
+  phone: { scope: phone, retry: 'chat-pending-retry', discard: 'chat-pending-discard' },
+  pc: { scope: pc, retry: 'pending-retry', discard: 'pending-discard' },
+};
+
+/** Hold the next send before it reaches the gate; answers the release. */
+function holdNextSend(): () => Promise<void> {
+  let release!: () => void;
+  delay.hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    delay.hold = null;
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+  };
+}
 
 /** Both surfaces offer retry and discard for the one row. */
 function expectButtons(): void {
@@ -293,6 +336,8 @@ async function heldRow(): Promise<void> {
 describe('[#4398 c] the production wiring: a refused automatic resend is held, and both surfaces offer retry / discard', () => {
   it('(1)(2) parked by kind:offline, the automatic resend refused by the real gate: held as unsent, nothing on the wire', async () => {
     await heldRow();
+    // The automatic resend reached the real gate once and was refused there.
+    expect(gate.operations).toEqual(['refused']);
     expectHeld();
     expect(sends).toHaveLength(0);
     // Nothing resends it on its own (no loop while the session is expired, nor after the recovery).
@@ -300,76 +345,74 @@ describe('[#4398 c] the production wiring: a refused automatic resend is held, a
     recover();
     await flush();
     expectHeld();
+    expect(gate.operations).toEqual(['refused']);
     expect(sends).toHaveLength(0);
   });
 
-  it('(3)(4) retried while still expired: refused again, back to unsent with retry / discard again (phone, then PC)', async () => {
+  it('(3)(4) retried while still expired: the retry is a second request at the gate, refused, and the row goes sending → unsent (phone, then PC)', async () => {
     await heldRow();
+    expect(gate.operations).toEqual(['refused']);
     const id = hook.messages[0].id;
-    fireEvent.click(phone().getByTestId('chat-pending-retry'));
-    await flush(30);
-    expect(retried).toEqual([id]);
-    expectHeld();
-    expect(sends).toHaveLength(0);
-    fireEvent.click(pc().getByTestId('pending-retry'));
-    await flush(30);
+    const heldAt = hook.pending[0].timestamp;
+    let expectedGate: Array<'refused' | 'allowed'> = ['refused'];
+    for (const side of ['phone', 'pc'] as const) {
+      const release = holdNextSend();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      });
+      fireEvent.click(SURFACES[side].scope().getByTestId(SURFACES[side].retry));
+      await flush(30);
+      // The retry took: the row is a new attempt (sending, not held, a new time), no buttons while it goes.
+      expect(row()).toMatchObject({ tempId: id, status: 'sending', heldNotSent: false, queued: false, autoResendAttempted: false });
+      expect(hook.pending[0].timestamp.getTime()).toBeGreaterThan(heldAt.getTime());
+      expect(hook.messages[0].optimisticState).toBe('sending');
+      expectNoButtons();
+      expect(gate.operations).toEqual(expectedGate);
+      await release();
+      // It reached the gate as one more request, was refused, and the row is back as it was.
+      expectedGate = [...expectedGate, 'refused'];
+      expect(gate.operations).toEqual(expectedGate);
+      expectHeld();
+      expect(hook.pending[0].timestamp).toEqual(heldAt);
+      expect(sends).toHaveLength(0);
+    }
     expect(retried).toEqual([id, id]);
-    expectHeld();
-    expect(sends).toHaveLength(0);
   });
 
-  it('(4) the phone bubble: retry after the recovery sends it once (the buttons go), the row waits for its echo', async () => {
+  it.each(['phone', 'pc'] as const)('(4) %s: retry after the recovery sends it once (the buttons go), the row waits for its echo', async (side) => {
     await heldRow();
     recover();
     const id = hook.messages[0].id;
-    fireEvent.click(phone().getByTestId('chat-pending-retry'));
+    fireEvent.click(SURFACES[side].scope().getByTestId(SURFACES[side].retry));
     await flush(30);
     expect(retried).toEqual([id]);
+    expect(discarded).toEqual([]);
+    expect(gate.operations).toEqual(['refused', 'allowed']);
     expect(sends).toHaveLength(1);
     expectOnePost(sends[0]);
     expect(row()).toMatchObject({ tempId: id, status: 'sending', heldNotSent: false, queued: false, accepted: true });
+    expect(hook.messages).toHaveLength(1);
     expect(hook.messages[0].optimisticState).toBe('sending');
     expectNoButtons();
+    expect(insertToComposer).not.toHaveBeenCalled();
     await flush();
     expect(sends).toHaveLength(1);
   });
 
-  it('(4) the PC card: retry after the recovery sends it once (the buttons go)', async () => {
-    await heldRow();
-    recover();
-    const id = hook.messages[0].id;
-    fireEvent.click(pc().getByTestId('pending-retry'));
-    await flush(30);
-    expect(retried).toEqual([id]);
-    expect(sends).toHaveLength(1);
-    expectOnePost(sends[0]);
-    expect(row()).toMatchObject({ tempId: id, status: 'sending', heldNotSent: false });
-    expectNoButtons();
-  });
-
-  it('(4) discard from the phone bubble: the row goes, its text back to the composer, nothing sent', async () => {
+  it.each(['phone', 'pc'] as const)('(4) %s: discard drops the row, its text back to the composer, nothing sent', async (side) => {
     await heldRow();
     const id = hook.messages[0].id;
-    fireEvent.click(phone().getByTestId('chat-pending-discard'));
+    fireEvent.click(SURFACES[side].scope().getByTestId(SURFACES[side].discard));
     await flush(30);
     expect(discarded).toEqual([id]);
+    expect(retried).toEqual([]);
     expect(hook.pending).toEqual([]);
     expect(hook.messages).toEqual([]);
     expect(insertToComposer).toHaveBeenCalledTimes(1);
     expect(insertToComposer).toHaveBeenCalledWith(TEXT);
     expect(screen.queryByTestId('phone')).toBeNull();
-    expect(sends).toHaveLength(0);
-  });
-
-  it('(4) discard from the PC card: the row goes, its text back to the composer, nothing sent', async () => {
-    await heldRow();
-    const id = hook.messages[0].id;
-    fireEvent.click(pc().getByTestId('pending-discard'));
-    await flush(30);
-    expect(discarded).toEqual([id]);
-    expect(hook.pending).toEqual([]);
-    expect(insertToComposer).toHaveBeenCalledWith(TEXT);
     expect(screen.queryByTestId('pc')).toBeNull();
+    expect(gate.operations).toEqual(['refused']);
     expect(sends).toHaveLength(0);
   });
 
@@ -397,11 +440,13 @@ describe('[#4398 c] the production wiring: a refused automatic resend is held, a
     expectNoButtons();
     // Meanwhile the page took a 401; the send reaches the gate now and is refused.
     expire();
+    expect(gate.operations).toEqual([]);
     delay.hold = null;
     await act(async () => {
       release();
       await vi.advanceTimersByTimeAsync(10);
     });
+    expect(gate.operations).toEqual(['refused']);
     expectHeld();
     expect(sends).toHaveLength(0);
     // Held: no clock and no resend of its own.
@@ -421,6 +466,7 @@ describe('[#4398 c] the production wiring: a refused automatic resend is held, a
     goOnline();
     await flush();
     await flush();
+    expect(gate.operations).toEqual(['allowed']);
     expect(sends).toHaveLength(1);
     expectOnePost(sends[0]);
     expect(row()).toMatchObject({ status: 'sending', heldNotSent: false, autoResendAttempted: true });
@@ -437,6 +483,7 @@ describe('[#4398 c] the production wiring: a refused automatic resend is held, a
     goOnline();
     await flush();
     await flush();
+    expect(gate.operations).toEqual(['allowed']);
     expect(sends).toHaveLength(1);
     expectOnePost(sends[0]);
     expect(row()).toMatchObject({ status: 'unknown', heldNotSent: false });

@@ -1,18 +1,19 @@
 /**
- * Issue #4398 (c), rca-4398c §4-3: the panes hand the row's retry and discard down to what draws it —
- * the phone's `MobileTerminalTab` and the PC split's `TerminalSplitPaneContent` (chat surface) pass
- * `retryPending` and `handleDiscardPending` to the transcript, so a parked message whose automatic
+ * Issue #4398 (c), rca-4398c §4-3: the panes hand the row's retry and discard down to the bubble — the
+ * phone's `MobileTerminalTab` and the PC split's `TerminalSplitPaneContent` (chat surface) pass
+ * `retryPending` and `handleDiscardPending` through the real `ChatSurface` → `ChatTranscript`
+ * (`onRetryPending` / `onDiscardPending`) → `ChatMessageBubble`, so a parked message whose automatic
  * resend the page refused can be retried or discarded from the real panes.
  *
- * Drawn as the app draws it: the real pane, its `useOptimisticPaneMessages`, `worktreeApi.sendMessage`
- * and the page's registration (`HandoffPageOwnerContext` with a real `registerHandoffPage`); the 401
- * that expires it is reported to the real registry, so the refusal is the real gate's (`beforeFetch`).
- * The transcript is a stand-in that draws each row's send state and calls the props it was handed
- * (`onRetryPending(id)` / `onDiscardPending(id)`) — the bubbles' own buttons are
- * `useOptimisticPaneMessages-held-retry-4398c`. What is seen: the row's state, the `/send` POSTs, the
- * text handed back to the composer.
+ * Drawn as the app draws it: the real pane, its `useOptimisticPaneMessages`, the real transcript and
+ * bubble, `worktreeApi.sendMessage` and the page's registration (`HandoffPageOwnerContext` with a real
+ * `registerHandoffPage`); the 401 that expires it is reported to the real registry, so the refusal is
+ * the real gate's (`beforeFetch`). The gate is counted (each operation it was asked about, and its
+ * verdict), never decided here. What is seen: the bubble's buttons, the `/send` POSTs (count, method,
+ * body), the gate's verdicts, and the text handed back to the composer.
  *
- * Negative control: an ordinary parked row (no refusal) is resent once on recovery and is not held.
+ * Negative controls: an ordinary parked row (no refusal) shows no retry / discard on either pane and
+ * is resent once on recovery.
  *
  * @vitest-environment jsdom
  */
@@ -97,30 +98,36 @@ vi.mock('@/components/worktree/TerminalDisplay', () => ({
   TerminalDisplay: () => <div data-testid="terminal-display" />,
 }));
 
-/** The transcript: each row's send state, and the row's retry / discard as the pane handed them down. */
-vi.mock('@/components/worktree/ChatTranscript', () => ({
-  ChatTranscript: ({
-    messages,
-    onRetryPending,
-    onDiscardPending,
-  }: {
-    messages: ChatMessage[];
-    onRetryPending?: (id: string) => void;
-    onDiscardPending?: (id: string) => void;
-  }) => (
-    <div data-testid="chat-transcript">
-      {messages.map((m) => (
-        <div key={m.id} data-testid="row" data-id={m.id} data-optimistic={m.optimisticState ?? ''}>
-          {m.content}
-          {onRetryPending && <button type="button" data-testid="row-retry" onClick={() => onRetryPending(m.id)} />}
-          {onDiscardPending && <button type="button" data-testid="row-discard" onClick={() => onDiscardPending(m.id)} />}
-        </div>
-      ))}
-      <div data-testid="chat-transcript-scroll-container" />
-    </div>
-  ),
-  CHAT_TRANSCRIPT_SCROLL_CONTAINER_TESTID: 'chat-transcript-scroll-container',
-}));
+/** The page's real gate, counted (its verdict is the real one). */
+const gate = vi.hoisted(() => ({ operations: [] as Array<'refused' | 'allowed'> }));
+vi.mock('@/lib/handoff/page-registration', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/handoff/page-registration')>();
+  return {
+    ...actual,
+    assertHandoffPageRequestMayLeave: (...args: Parameters<typeof actual.assertHandoffPageRequestMayLeave>) => {
+      const counted = args[0].kind === 'operation';
+      try {
+        actual.assertHandoffPageRequestMayLeave(...args);
+      } catch (error) {
+        if (counted) gate.operations.push('refused');
+        throw error;
+      }
+      if (counted) gate.operations.push('allowed');
+    },
+  };
+});
+/** The real send, optionally held before it reaches the gate (`delay.hold`). No refusal is made here. */
+const delay = vi.hoisted(() => ({ hold: null as null | Promise<void> }));
+vi.mock('@/lib/handoff/page-owner', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/handoff/page-owner')>();
+  return {
+    ...actual,
+    sendMessageForHandoffPage: async (...args: Parameters<typeof actual.sendMessageForHandoffPage>) => {
+      if (delay.hold) await delay.hold;
+      return actual.sendMessageForHandoffPage(...args);
+    },
+  };
+});
 
 const useTerminalPanePollingMock = vi.hoisted(() => vi.fn());
 vi.mock('@/hooks/useTerminalPanePolling', () => ({
@@ -187,6 +194,8 @@ beforeEach(() => {
   __resetApiReachabilityReporting();
   page = registerHandoffPage(WT);
   sends = [];
+  gate.operations = [];
+  delay.hold = null;
   onLine = vi.spyOn(window.navigator, 'onLine', 'get');
   onLine.mockReturnValue(true);
   setConnectivity(true);
@@ -217,31 +226,53 @@ afterEach(() => {
   window.history.replaceState({}, '', '/');
 });
 
-const theRow = () => screen.getByTestId('row');
+/** The row's text on screen (not the composer's own value). */
+const rowTexts = () => screen.queryAllByText(TEXT, { ignore: 'textarea, script, style' });
+const retryButtons = () => screen.queryAllByTestId('chat-pending-retry');
+const discardButtons = () => screen.queryAllByTestId('chat-pending-discard');
 
-/** The one row is held as not sent: drawn as unsent, with the retry and the discard the pane handed down. */
+/** The one row is held as not sent: its bubble offers the retry and the discard the pane handed down. */
 function expectHeldRow(): void {
-  expect(screen.getAllByTestId('row')).toHaveLength(1);
-  expect(theRow()).toHaveAttribute('data-optimistic', 'error');
-  expect(within(theRow()).getByTestId('row-retry')).toBeInTheDocument();
-  expect(within(theRow()).getByTestId('row-discard')).toBeInTheDocument();
+  expect(retryButtons()).toHaveLength(1);
+  expect(discardButtons()).toHaveLength(1);
+}
+function expectNoRowButtons(): void {
+  expect(retryButtons()).toHaveLength(0);
+  expect(discardButtons()).toHaveLength(0);
 }
 
-/** Parked in the tunnel, the page's registration expires, the network comes back: the resend is refused. */
+/** Hold the next send before it reaches the gate; answers the release. */
+function holdNextSend(): () => Promise<void> {
+  let release!: () => void;
+  delay.hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return async () => {
+    delay.hold = null;
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+  };
+}
+
+/** Parked in the tunnel (no buttons), the page's registration expires, the network comes back: refused. */
 async function parkThenRefuse(): Promise<void> {
-  await waitFor(() => expect(screen.getAllByTestId('row')).toHaveLength(1));
-  expect(theRow()).toHaveAttribute('data-optimistic', 'sending');
+  await waitFor(() => expect(rowTexts().length).toBeGreaterThan(0));
+  expectNoRowButtons();
   expect(sends).toHaveLength(0);
+  expect(gate.operations).toEqual([]);
   expire();
   goOnline();
   await flush();
   await flush();
+  expect(gate.operations).toEqual(['refused']);
   expectHeldRow();
   expect(sends).toHaveLength(0);
 }
 
 // ---------------------------------------------------------------------------
-// The phone
+// The panes
 // ---------------------------------------------------------------------------
 
 function PhoneComposer() {
@@ -249,10 +280,11 @@ function PhoneComposer() {
   return <button type="button" data-testid="composer-send" onClick={() => optimisticSend?.(TEXT, { cliToolId: 'claude' })} />;
 }
 
-async function renderPhone(onInsert: (text: string) => void): Promise<void> {
+/** The phone: sent in the tunnel from the docked composer; `inserted` is what goes back to it. */
+async function renderPhone(inserted: string[]): Promise<void> {
   render(
     <HandoffPageOwnerContext.Provider value={{ current: page }}>
-      <WorktreeChatSendProvider onInsertToComposer={onInsert}>
+      <WorktreeChatSendProvider onInsertToComposer={(text: string) => inserted.push(text)}>
         <MobileTerminalTab worktreeId={WT} cliToolId="claude" />
         <PhoneComposer />
       </WorktreeChatSendProvider>
@@ -266,52 +298,7 @@ async function renderPhone(onInsert: (text: string) => void): Promise<void> {
   });
 }
 
-describe('[#4398 c] (5) the phone (MobileTerminalTab) hands retryPending / handleDiscardPending down', () => {
-  it('a refused automatic resend: retry is refused again while expired, sends once after the recovery', async () => {
-    await renderPhone(vi.fn());
-    await parkThenRefuse();
-    const id = theRow().getAttribute('data-id');
-    fireEvent.click(within(theRow()).getByTestId('row-retry'));
-    await flush(30);
-    expectHeldRow();
-    expect(theRow()).toHaveAttribute('data-id', id);
-    expect(sends).toHaveLength(0);
-    recover();
-    fireEvent.click(within(theRow()).getByTestId('row-retry'));
-    await flush(30);
-    expect(sends).toEqual([{ method: 'POST', body: expect.objectContaining({ content: TEXT, cliToolId: 'claude' }) }]);
-    expect(theRow()).toHaveAttribute('data-id', id);
-    expect(theRow()).toHaveAttribute('data-optimistic', 'sending');
-  });
-
-  it('a refused automatic resend: discard drops the row and hands its text to the composer', async () => {
-    const onInsert = vi.fn();
-    await renderPhone(onInsert);
-    await parkThenRefuse();
-    fireEvent.click(within(theRow()).getByTestId('row-discard'));
-    await flush(30);
-    expect(screen.queryAllByTestId('row')).toHaveLength(0);
-    expect(onInsert).toHaveBeenCalledTimes(1);
-    expect(onInsert).toHaveBeenCalledWith(TEXT);
-    expect(sends).toHaveLength(0);
-  });
-
-  it('(negative control) an ordinary parked row is resent once on recovery and is not held', async () => {
-    await renderPhone(vi.fn());
-    await waitFor(() => expect(screen.getAllByTestId('row')).toHaveLength(1));
-    goOnline();
-    await flush();
-    await flush();
-    expect(sends).toHaveLength(1);
-    expect(theRow()).toHaveAttribute('data-optimistic', 'sending');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// The PC split (chat surface)
-// ---------------------------------------------------------------------------
-
-function Pane() {
+function Pane({ inserted }: { inserted: string[] }) {
   const [insert, setInsert] = useState<string | null>(null);
   return (
     <HandoffPageOwnerContext.Provider value={{ current: page }}>
@@ -325,7 +312,12 @@ function Pane() {
         autoYes={{ onToggle: vi.fn() }}
         pendingInsertText={insert}
         onInsertConsumed={() => setInsert(null)}
-        history={{ onInsertToMessage: setInsert }}
+        history={{
+          onInsertToMessage: (text: string) => {
+            inserted.push(text);
+            setInsert(text);
+          },
+        }}
       />
     </HandoffPageOwnerContext.Provider>
   );
@@ -333,9 +325,10 @@ function Pane() {
 
 const textarea = () => within(screen.getByTestId('split-composer-0')).getByTestId('message-input-textarea') as HTMLTextAreaElement;
 
-async function renderPc(): Promise<void> {
+/** The PC split on its chat surface: sent in the tunnel from its composer; `inserted` is what goes back to it. */
+async function renderPc(inserted: string[]): Promise<void> {
   window.localStorage.setItem(getSplitSurfaceModeStorageKey(WT, 0), 'chat');
-  render(<Pane />);
+  render(<Pane inserted={inserted} />);
   await screen.findByTestId('split-composer-0');
   await flush(20);
   goOffline();
@@ -344,32 +337,66 @@ async function renderPc(): Promise<void> {
     fireEvent.keyDown(textarea(), { key: 'Enter' });
   });
   await flush(20);
+  expect(textarea().value).toBe('');
 }
 
-describe('[#4398 c] (5) the PC split (TerminalSplitPaneContent) hands retryPending / handleDiscardPending down', () => {
-  it('a refused automatic resend: retry is refused again while expired, sends once after the recovery', async () => {
-    await renderPc();
+const PANES = { phone: renderPhone, pc: renderPc } as const;
+type PaneName = keyof typeof PANES;
+
+describe('[#4398 c] (5) the panes hand retryPending / handleDiscardPending down through the real ChatTranscript', () => {
+  it.each(['phone', 'pc'] as PaneName[])('%s: retry while expired is one more request at the gate, refused (sending → unsent); after the recovery it sends once', async (name) => {
+    const inserted: string[] = [];
+    await PANES[name](inserted);
     await parkThenRefuse();
-    fireEvent.click(within(theRow()).getByTestId('row-retry'));
+    const release = holdNextSend();
+    fireEvent.click(retryButtons()[0]);
     await flush(30);
+    // The retry took: the row is a new attempt on its way (no buttons), not yet at the gate.
+    expectNoRowButtons();
+    expect(gate.operations).toEqual(['refused']);
+    await release();
+    expect(gate.operations).toEqual(['refused', 'refused']);
     expectHeldRow();
     expect(sends).toHaveLength(0);
     recover();
-    fireEvent.click(within(theRow()).getByTestId('row-retry'));
+    fireEvent.click(retryButtons()[0]);
     await flush(30);
+    expect(gate.operations).toEqual(['refused', 'refused', 'allowed']);
+    expect(sends).toEqual([{ method: 'POST', body: expect.objectContaining({ content: TEXT, cliToolId: 'claude' }) }]);
+    expectNoRowButtons();
+    expect(rowTexts().length).toBeGreaterThan(0);
+    expect(inserted).toEqual([]);
+    await flush();
     expect(sends).toHaveLength(1);
-    expect(sends[0]).toMatchObject({ method: 'POST', body: { content: TEXT } });
-    expect(theRow()).toHaveAttribute('data-optimistic', 'sending');
   });
 
-  it('a refused automatic resend: discard drops the row and puts its text back in the composer', async () => {
-    await renderPc();
+  it.each(['phone', 'pc'] as PaneName[])('%s: discard drops the row and hands its text back to the composer, nothing sent', async (name) => {
+    const inserted: string[] = [];
+    await PANES[name](inserted);
     await parkThenRefuse();
-    expect(textarea().value).toBe('');
-    fireEvent.click(within(theRow()).getByTestId('row-discard'));
+    fireEvent.click(discardButtons()[0]);
     await flush(30);
-    expect(screen.queryAllByTestId('row')).toHaveLength(0);
-    await waitFor(() => expect(textarea().value).toBe(TEXT));
+    expectNoRowButtons();
+    expect(rowTexts()).toHaveLength(0);
+    expect(inserted).toEqual([TEXT]);
+    if (name === 'pc') await waitFor(() => expect(textarea().value).toBe(TEXT));
+    expect(gate.operations).toEqual(['refused']);
     expect(sends).toHaveLength(0);
+  });
+
+  it.each(['phone', 'pc'] as PaneName[])('(negative control) %s: an ordinary parked row shows no retry / discard and is resent once on recovery', async (name) => {
+    const inserted: string[] = [];
+    await PANES[name](inserted);
+    await waitFor(() => expect(rowTexts().length).toBeGreaterThan(0));
+    expectNoRowButtons();
+    expect(sends).toHaveLength(0);
+    goOnline();
+    await flush();
+    await flush();
+    expect(gate.operations).toEqual(['allowed']);
+    expect(sends).toEqual([{ method: 'POST', body: expect.objectContaining({ content: TEXT, cliToolId: 'claude' }) }]);
+    expectNoRowButtons();
+    expect(rowTexts().length).toBeGreaterThan(0);
+    expect(inserted).toEqual([]);
   });
 });
