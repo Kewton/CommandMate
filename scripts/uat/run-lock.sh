@@ -418,7 +418,8 @@ run_lock_acquire() {
 #   arg                 refused before anything was written (not main shell, a second handover, pid
 #                       of the record not $$, pgid = $$ or this shell's group, a number that is none)
 #   group               `ps -o pgid=` of <pgid> does not say <pgid>
-#   token               the first read of the owner is not <T0> (unreadable under I-6)
+#   token               the first read of the owner is not <T0> (unreadable under I-6), or there is no
+#                       owner (missing: errno=ENOENT) or a corrupt one (errno=EINVAL) — not published (#4559 PR-3b)
 #   tmp | mv            the owner could not be rewritten
 #   verify | verify-unreadable   the owner read back is not T1 (or cannot be read)
 #   signal | abort      `mkdir <go>` failed and <go> is not there / <go> was already there

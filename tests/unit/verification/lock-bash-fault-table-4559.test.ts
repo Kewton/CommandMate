@@ -27,6 +27,7 @@ import {
   rowKey,
   rowsWithoutAnswerOrDisk,
   rowVerdict,
+  effectiveRules,
   countMutants,
   exceptionsWithoutReason,
   MUTANT_EXCEPTIONS,
@@ -614,7 +615,8 @@ describe('#4559 the bash fault table: the rows (k = 1 and the last k)', () => {
     const x = runRow(r);
     const v = rowVerdict(r, x);
     VERDICTS.push({ row: rowKey(r), verdict: v, bash: x.bash, checked: x.checked, hits: x.hits });
-    for (const h of x.hits) hits.set(h, (hits.get(h) ?? new Set()).add(rowKey(r)));
+    // redirect 27 (2): a rule counts on a row only when taking it out changes the row's verdict
+    for (const h of effectiveRules(r, x)) hits.set(h, (hits.get(h) ?? new Set()).add(rowKey(r)));
     countMutants(r, x, counts, seen);
     expect(v, JSON.stringify(x.bash)).toEqual([]);
   });

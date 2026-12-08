@@ -93,6 +93,8 @@ interface DiskState {
   observed: Set<string>;
   /** the lock's base name (x, supervisor): written `<name>` in the field keys */
   name: string;
+  /** redirect 27 (4): the dot entries (temporaries) by their key, with their content — a change or a removal of one there before is seen */
+  dots: Map<string, string>;
 }
 /** The test seam's own files under a run's base (written by the harness and lock_test_obs_fault, not by an entry). */
 export const SEAM = /^(pause|spec|armed)(\/|$)/;
@@ -140,8 +142,9 @@ function fieldsOf(t: string): Array<[string, string]> {
   return [['text', s]];
 }
 /** The field-state walk (redirect 25 (1)): `exclude` is for the coverage test's negative control only. */
-function fieldState(base: string, root: string, lockName: string, exclude?: RegExp): { fields: Map<string, string>; observed: Set<string> } {
+function fieldState(base: string, root: string, lockName: string, exclude?: RegExp): { fields: Map<string, string>; observed: Set<string>; dots: Map<string, string> } {
   const fields = new Map<string, string>();
+  const dots = new Map<string, string>();
   const observed = new Set<string>();
   const rootRel = path.relative(base, root);
   const lockRel = path.join(rootRel, lockName);
@@ -168,6 +171,7 @@ function fieldState(base: string, root: string, lockName: string, exclude?: RegE
     // the temporaries (dot entries) are observed by `tmps` (tmpLeft, R2)
     if (segs.some((x) => x.startsWith('.'))) {
       observed.add(rel);
+      dots.set(keyOf(rel), v);
       continue;
     }
     // a generation's end is summarized by its line (`g… <owner> <end>`)
@@ -183,7 +187,22 @@ function fieldState(base: string, root: string, lockName: string, exclude?: RegE
     const summarized = /\.gen\/g\d{12}\/owner$/.test(rel) || rel === `${lockRel}/owner` || /\.gone-[^/]*\/owner$/.test(rel);
     for (const [f, x] of fieldsOf(v.slice('file:'.length))) if (!(summarized && f === 'token')) fields.set(`${k}#${f}`, x);
   }
-  return { fields, observed };
+  return { fields, observed, dots };
+}
+/**
+ * Redirect 27 (4): the dot entries there before the run that it removed or changed (`tmpLeft` reports the new ones) —
+ * `<key>: dot -> none` or `<key>: dot -> changed`.
+ */
+export function dotChanges(pre: ReadonlyMap<string, string>, now: ReadonlyMap<string, string>): string[] {
+  const out: string[] = [];
+  for (const [k, v] of pre)
+    if (!now.has(k)) out.push(`${k}: dot -> none`);
+    else if (now.get(k) !== v) out.push(`${k}: dot -> changed`);
+  return out.sort();
+}
+/** The dot entries of a base, as the state reads them (the seam of dotChanges' test). */
+export function dotsOf(base: string, root: string, lockName: string): Map<string, string> {
+  return fieldState(base, root, lockName).dots;
 }
 function diskState(root: string, lockName: string, known: Set<string>, exclude?: RegExp): DiskState {
   const gens = new Map<string, string>();
@@ -279,7 +298,7 @@ function fieldChanges(pre: DiskState, now: DiskState, known: Set<string>, self: 
   return out;
 }
 function changes(pre: DiskState, now: DiskState, known: Set<string> = new Set(), self = ''): string[] {
-  const out = new Set<string>(fieldChanges(pre, now, known, self));
+  const out = new Set<string>([...fieldChanges(pre, now, known, self), ...dotChanges(pre.dots, now.dots)]);
   for (const [g, v] of now.gens) if (pre.gens.get(g) !== v) out.add(`${g.split('/')[1]} ${pre.gens.get(g) ?? 'new'} -> ${v}`);
   for (const g of pre.gens.keys()) if (!now.gens.has(g)) out.add(`${g.split('/')[1]} gone`);
   if (pre.lock !== now.lock) out.add(`lock ${pre.lock} -> ${now.lock}`);
@@ -320,6 +339,25 @@ let HITS: Set<string> | null = null;
 export const hit = (id: string): void => {
   HITS?.add(id);
 };
+/**
+ * Redirect 27 (2): a rule took effect on a row when the row's verdict changes with the rule taken out — `withoutRule`
+ * judges with one rule removed (each rule's site reads `on(id)`: hit, and in force unless removed).
+ */
+let REMOVED: string | null = null;
+export const on = (id: string): boolean => {
+  hit(id);
+  return REMOVED !== id;
+};
+export function withoutRule<T>(id: string, f: () => T): T {
+  const prev = REMOVED;
+  REMOVED = id;
+  try {
+    return f();
+  } finally {
+    REMOVED = prev;
+  }
+}
+const removed = (id: string): boolean => REMOVED === id;
 /** Runs `f` and returns what it returned, the checks it evaluated and the rules that took effect. */
 export function recording<T>(f: () => T): { value: T; checked: Check[]; hits: string[] } {
   const prev = REC;
@@ -425,16 +463,15 @@ export function mappedJsDisk(entry: string | undefined, j: Answer, point?: strin
   const at = point ?? j.unknown?.split(' ')[0];
   const m = entry === undefined || !j.thrown || at === undefined || GEN_STAGE_POINT.test(at) ? undefined : END_WORD_MAP.find((x) => x.entries.includes(entry));
   if (!m) return j.disk;
-  return j.disk.map((d) => (d.endsWith(` ${m.js}`) && / new -> caller /.test(d) ? `${d.slice(0, -m.js.length)}${m.bash}` : d));
+  const out = j.disk.map((d) => (d.endsWith(` ${m.js}`) && / new -> caller /.test(d) ? `${d.slice(0, -m.js.length)}${m.bash}` : d));
+  return JSON.stringify(out) === JSON.stringify(j.disk) || on('END_WORD_MAP') ? out : j.disk;
 }
 
 export const sameAnswer = (b: Answer, j: Answer, entry?: string, point?: string): boolean => {
   const a = eqAnswer(b.result, j.result);
   note('naming');
-  const u = sameUnknown(b.unknown, j.unknown);
-  if (u && b.unknown !== j.unknown) hit('EUNKNOWN');
+  const u = sameUnknown(b.unknown, j.unknown) && (b.unknown === j.unknown || on('EUNKNOWN'));
   const mapped = mappedJsDisk(entry, j, point);
-  if (JSON.stringify(mapped) !== JSON.stringify(j.disk)) hit('END_WORD_MAP');
   return eqDisk(b.disk, mapped) && a && u;
 };
 
@@ -1142,7 +1179,7 @@ export interface RowRule {
    * (redirect 25 (1)) — the answer and a line of stderr
    */
   /** `ticket`: the lines of the ticket the entry takes as the head (D5 waits as the head: a ticket, retired done) */
-  expect?: { result?: string; disk: 'pre' | readonly string[]; text?: RegExp; ticket?: readonly string[] };
+  expect?: { result?: string; disk: 'pre' | readonly string[]; text?: RegExp; ticket?: readonly string[]; unknown?: string };
 }
 
 /**
@@ -1251,28 +1288,11 @@ export const ROW_RULES: readonly RowRule[] = [
       ],
     },
   },
-  {
-    entry: 'product_lock_release',
-    points: ['pid'],
-    kind: 'bash-only',
-    why: "R8 (redirect 16): D-5's observation (machine-lock.sh:357, kill -0 of the caller's own $$) through product_lock_release. needs-head, the holding kept (the supervisor's release is not run as the head here), and the text it says, fixed.",
-    sources: ['scripts/lib/machine-lock.sh:357', 'scripts/lib/machine-lock.sh (machine-lock-release-needs-head … recorded pid N is not this shell)'],
-    anchors: [
-      {
-        file: 'scripts/lib/machine-lock.sh',
-        fn: 'lock_release_held',
-        text: 'if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then',
-      },
-      {
-        file: 'scripts/lib/machine-lock.sh',
-        fn: 'lock_release_held',
-        text: 'machine-lock-release-needs-head $lrh_lock (recorded pid $LOB_PID is not this shell; release as the head)',
-      },
-    ],
-    expect: { result: 'needs-head', disk: 'pre', text: /machine-lock-release-needs-head \S+\/supervisor\.lock \(recorded pid \d+ is not this shell; release as the head\)/ },
-  },
 ];
-export const ruleOf = (r: { entry: string; point: string }): RowRule | undefined => ROW_RULES.find((x) => x.entry === r.entry && x.points.includes(r.point));
+export const ruleOf = (r: { entry: string; point: string }): RowRule | undefined => {
+  const x = ROW_RULES.find((y) => y.entry === r.entry && y.points.includes(r.point));
+  return x && on(`ROW_RULES ${x.kind} ${x.entry}`) ? x : undefined;
+};
 /** How many of the JS's reads a row injects (REREAD: every read of the judgement). */
 export const jsSpan = (r: { entry: string; point: string }): number => {
   const rule = ruleOf(r);
@@ -1291,8 +1311,12 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
       const wantDisk = want.disk === 'pre' ? preRun(r.entry).disk : [...want.disk, ...extrasOf(resolvedRun(r.entry).disk), ...(want.ticket ?? [])].sort();
       return {
         ok:
-          eqDisk(b.disk, wantDisk) && (want.result === undefined || eqAnswer(b.result, want.result)) && (want.text === undefined || (note('naming'), want.text.test(b.err ?? ''))),
-        why: `${rule.kind}: ${b.result} disk ${JSON.stringify(b.disk)}`,
+          eqDisk(b.disk, wantDisk) &&
+          (want.result === undefined || eqAnswer(b.result, want.result)) &&
+          (want.text === undefined || (note('naming'), want.text.test(b.err ?? ''))) &&
+          // redirect 27 (1): the unknown compared (none unless the rule names one)
+          (note('naming'), b.unknown === (want.unknown ?? null)),
+        why: `${rule.kind}: ${b.result}|${b.unknown} disk ${JSON.stringify(b.disk)}`,
       };
     }
     case 'form-4288':
@@ -1305,7 +1329,8 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
     case 'unnamed-4795':
       if (!j) return { ok: false, why: 'unnamed-4795 without the JS' };
       // a value the read resolves (valueClass: absent, exists …) and bash names nothing: compared as any row. Any other value (an EEXIST of an exclusive create, end-tmp, too) must be named, point and errno
-      if (b.unknown === null && valueClass(r.point, r.code) !== 'unknown' && (hit('unnamed-4795 resolved value'), true))
+      // redirect 27 (1): a resolved value is compared as any row whether bash names it or not (an unknown named for it is red)
+      if (valueClass(r.point, r.code) !== 'unknown' && on('unnamed-4795 resolved value'))
         return { ok: sameAnswer(b, j, r.entry, r.point), why: 'unnamed-4795 (a resolved value: compared as any row)' };
       // redirect 24 C7: an unknown must be named by bash, point and errno (an unnamed bash is not passed by the JS's silence)
       return { ok: same(b, j) && (note('naming'), unknownIs(b.unknown, r)) && j.unknown === null, why: `unnamed-4795: bash ${b.unknown} js ${j.unknown}` };
@@ -1328,15 +1353,13 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
  * - as-core (R10, and the product's last listing): the product's entry is the core's under lib.sh — the answer, the
  *   unknown and the disk are the core entry's (which the JS's pair checks)
  */
-export type BashRowKind = 'non-blocking' | 'form' | 'read-again' | 'as-core';
+export type BashRowKind = 'non-blocking' | 'read-again' | 'as-core';
 export interface BashRowRule {
   entries: readonly string[];
   points: readonly string[];
   kind: BashRowKind;
   why: string;
   sources: readonly string[];
-  /** form: the naming read, per point */
-  form?: (b: Run, r: FaultRow) => boolean;
   /** as-core: the core's entry, and the product's word for each of the core's answers (lib.sh's PRODUCT_LOCK_RESULT) */
   core?: string;
   words?: Readonly<Record<string, string>>;
@@ -1366,10 +1389,6 @@ export interface BashRowRule {
   /** the code the rule rests on, pinned by function and text */
   anchors?: readonly SourceAnchor[];
 }
-const GONE_UNREADABLE =
-  (path: RegExp) =>
-  (b: Run, r: FaultRow): boolean =>
-    new RegExp(`^verify-run: machine-lock-gone-unreadable ${path.source} ${r.code}$`, 'm').test(b.err);
 /** run_lock_set_pid's stage per point (run-lock.sh's notes on RUN_LOCK_STAGE; design verify-lock-holder-group-4288.md's handoff rows) */
 export const SET_PID_STAGE: Readonly<Record<string, string>> = {
   'handoff-read': 'token',
@@ -1455,80 +1474,6 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     ],
   },
   {
-    entries: ['lock_take_ticket'],
-    points: ['list-queue'],
-    kind: 'form',
-    why: 'R4: the ticket listing that fails names its errno in LTT_UNKNOWN (no ticket read from it, not read again)',
-    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_take_ticket (LTT_UNKNOWN=$LTN_CODE)'],
-    form: (b, r) => new RegExp(`\\bunknown ${r.code}$`).test(b.result),
-  },
-  {
-    entries: ['lock_collect_garbage'],
-    points: ['list-queue'],
-    kind: 'form',
-    why: 'R4: a failed listing removes no ticket (both are left) and its errno is in LTN_CODE',
-    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_collect_garbage, lock_ticket_names (LTN_CODE)'],
-    form: (b, r) => b.result === `000000000001 000000000002 unknown ${r.code}`,
-  },
-  {
-    entries: ['lock_recover_judged'],
-    points: ['rename-aside', 'recover-owner'],
-    kind: 'form',
-    why: "R4: the design's row is the answer — rename-aside: nothing done (LRC_RESULT=unknown, the <lock> not moved); recover-owner: not read as the record judged, put back (restored)",
-    sources: ['docs/design/verify-lock-holder-group-4288.md `rename-aside` row (何もしない（消さない）)', '`recover-owner` row (判定した記録と読まない: 消さずに戻す)'],
-    // the form names (the answer word); the disk is the answer table's (redirect 25: 'pre')
-    form: (b, r) => b.result === ({ 'rename-aside': 'unknown', 'recover-owner': 'restored' } as Record<string, string>)[r.point],
-  },
-  {
-    entries: ['run_lock_set_pid'],
-    points: Object.keys(SET_PID_STAGE),
-    kind: 'form',
-    why: "R4 (and R9): the hand-off fails at the design's stage for the point (SET_PID_STAGE); the gate is not started; the holding stays the caller's",
-    sources: ['scripts/uat/run-lock.sh run_lock_set_pid (the notes on RUN_LOCK_STAGE)', 'docs/design/verify-lock-holder-group-4288.md handoff-* rows'],
-    // the form names the stage; the disk is the answer table's (redirect 25)
-    form: (b, r) => b.result === `rc1 ${SET_PID_STAGE[r.point]}`,
-  },
-  {
-    entries: ['lock_child_wait'],
-    points: ['handoff-ack'],
-    kind: 'form',
-    why: "R4: the child does not exec (rc1); its caller names the failed hand-off stage=ack (an inner function: the caller's line names it)",
-    sources: ['docs/design/verify-lock-holder-group-4288.md `handoff-ack` row (exec しない（stage=ack）)', 'scripts/agent-health/daily.sh (fail_sync "handoff-failed stage=ack")'],
-    form: (b) => b.result === 'rc1',
-  },
-  {
-    entries: ['lock_reclaim_gone'],
-    points: ['reclaim-owner', 'reclaim-rename'],
-    kind: 'form',
-    why: "R4 (R6's inner function): the moved-aside record is kept and LRG_UNKNOWN names the path and the errno, which lock_release_own_gone prints as machine-lock-gone-unreadable",
-    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_reclaim_gone (LRG_UNKNOWN)', 'lock-bash-fault-named-4559.test.ts (the caller names it)'],
-    form: (b, r) => new RegExp(`^rc0 yes unknown \\S+\\.gone-\\S+ ${r.code}$`).test(b.result),
-  },
-  {
-    entries: ['lock_ticket_retirable'],
-    points: ['pid'],
-    kind: 'form',
-    why: "R4: the holder's pid unknown is not gone; the ticket's deadline passed — expired, by the expiry rule as it is (the JS's ticketRetirable the same)",
-    sources: ['docs/design/verify-lock-holder-group-4288.md (Codex 再 P1: 期限の規則は今どおり)', 'machine-lock-sync.mjs ticketRetirable'],
-    form: (b) => b.result === 'expired',
-  },
-  {
-    entries: ['lock_release_own_gone'],
-    points: ['gone-lstat', 'gone-owner', 'reclaim-owner', 'reclaim-rename'],
-    kind: 'form',
-    why: "R6: the moved-aside record is not deleted and is named in the function's form, machine-lock-gone-unreadable <path> <errno>",
-    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_release_own_gone'],
-    form: (b, r) => GONE_UNREADABLE(/\S+\.lock\.gone-\S+/)(b, r) && !/machine-lock-gone-recovered/.test(b.err),
-  },
-  {
-    entries: ['lock_release_own_gone'],
-    points: ['release-list'],
-    kind: 'form',
-    why: 'R6: the listing of the lock root fails — nothing moved aside is touched, named machine-lock-gone-unreadable <root> <errno>',
-    sources: ['.claude/skills/cmate-verify/scripts/verify-run.sh lock_release_own_gone'],
-    form: (b, r) => GONE_UNREADABLE(/\S+\/locks/)(b, r),
-  },
-  {
     entries: ['lock_drain_group', 'lock_stop_gate'],
     points: ['group'],
     kind: 'read-again',
@@ -1567,8 +1512,10 @@ export const BASH_ROW_RULES: readonly BashRowRule[] = [
     ],
   },
 ];
-export const bashRuleOf = (r: { entry: string; point: string }): BashRowRule | undefined =>
-  BASH_ROW_RULES.find((x) => x.entries.includes(r.entry) && (x.allPoints || x.points.includes(r.point)));
+export const bashRuleOf = (r: { entry: string; point: string }): BashRowRule | undefined => {
+  const x = BASH_ROW_RULES.find((y) => y.entries.includes(r.entry) && (y.allPoints || y.points.includes(r.point)));
+  return x && !removed(`BASH_ROW_RULES ${ruleId(x)}`) ? x : undefined;
+};
 
 /** R2: the one temporary an acquisition may leave — its own `.owner-<token>` after owner-unlink failed (#4288 F16) */
 export const ownOwnerTmp = (r: FaultRow, b: Run, lock: string): boolean =>
@@ -1591,7 +1538,14 @@ export function preRun(entry: string): Run {
   }
   return x;
 }
-const sameRun = (x: Answer, y: Answer): boolean => eqDisk(x.disk, y.disk) && eqAnswer(x.result, y.result);
+// redirect 27 (1): the unknown too, on every path (a read again to the resolved answer that leaves LOCK_UNKNOWN is not it)
+// redirect 27b: every part evaluated (a disk that differs does not leave the answer unchecked)
+const sameRun = (x: Answer, y: Answer): boolean => {
+  const d = eqDisk(x.disk, y.disk);
+  const a = eqAnswer(x.result, y.result);
+  note('naming');
+  return d && a && sameUnknown(x.unknown, y.unknown);
+};
 
 /**
  * A row of an entry without a JS pair, read by its bash rule: null when it holds, else what failed. `res` is the run the
@@ -1607,18 +1561,17 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       // not named must have been read again to the resolved answer (never an unknown dropped without a new read)
       // redirect 23 P2-1: named AND that poll not the head (not the resolved answer) AND nothing taken or removed
       // redirect 25 (3): all three — named, the answer fixed (namedResult: that poll not the head) and the disk the resolved one
-      if (brule.orNamed && bashNamed(b, r.point, r.code)) {
-        hit(`orNamed ${ruleId(brule)}`);
+      if (brule.orNamed && bashNamed(b, r.point, r.code) && on(`orNamed ${ruleId(brule)}`)) {
         const pre = brule.namedPreK?.includes(r.k) ?? false;
         const wantDisk = pre ? preRun(r.entry).disk : res.disk;
-        return eqAnswer(b.result, brule.namedResult ?? '') && eqDisk(b.disk, wantDisk)
+        // redirect 27 (1): an unknown left is this row's point and errno (not another errno, not another point)
+        return eqAnswer(b.result, brule.namedResult ?? '') && eqDisk(b.disk, wantDisk) && (b.unknown === null || unknownIs(b.unknown, r))
           ? null
           : `read-again (named): ${got} — want R=${brule.namedResult} and the ${pre ? "scene's (no ticket taken)" : 'resolved'} disk ${JSON.stringify(wantDisk)}`;
       }
       // the point's evidence of the resolved reading (ESRCH: kill -0's group is empty; ENOENT: no queue, the listing is
       // empty) is no unknown: the run is the resolved one, not read again
-      const ev = r.code === (brule.evidence ?? 'ESRCH');
-      if (ev) hit(`evidence ${ruleId(brule)}`);
+      const ev = r.code === (brule.evidence ?? 'ESRCH') && on(`evidence ${ruleId(brule)}`);
       const again = ev ? true : (b.reach.get(r.point) ?? 0) > (res.reach.get(r.point) ?? 0);
       return sameRun(b, res) && again ? null : `read-again: ${got} reach ${b.reach.get(r.point) ?? 0} resolved ${res.result} reach ${res.reach.get(r.point) ?? 0}`;
     }
@@ -1626,23 +1579,19 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       // redirect 23 P3: the core's run must have reached the same k (else its answer is not the same fault's); a k the
       // shift takes to 0 is the entry's own read (the answer table's), never the core's no-fault run (review B2 Q4)
       const ck = coreK(brule, r);
-      if (ck < 1) return `as-core ${brule.core}: ${r.point}#${r.k} is the entry's own read (k ${ck} at the core)`;
       if (ck !== r.k) hit(`shift ${ruleId(brule)}`);
+      if (ck < 1) return `as-core ${brule.core}: ${r.point}#${r.k} is the entry's own read (k ${ck} at the core)`;
       if ((res.reach.get(r.point) ?? 0) < ck) return `as-core ${brule.core}: the core did not reach ${r.point}#${ck}`;
-      if (brule.words?.[res.result] !== undefined) hit(`words ${ruleId(brule)}`);
+      const word = brule.words?.[res.result] !== undefined && on(`words ${ruleId(brule)}`) ? brule.words[res.result] : undefined;
       const own = b.disk;
-      const coreDisk = withOwnFields(brule, res.disk, brule.ownFields ? preRun(r.entry).disk : []);
-      if (coreDisk.length !== res.disk.length) hit(`ownFields ${ruleId(brule)}`);
-      const abd = brule.answerByDisk;
-      if (abd) hit(`answerByDisk ${ruleId(brule)}`);
-      const want = abd ? (res.disk.includes(abd.line) ? abd.present : abd.absent) : (brule.words?.[res.result] ?? res.result);
+      const withOwn = withOwnFields(brule, res.disk, brule.ownFields ? preRun(r.entry).disk : []);
+      const coreDisk = withOwn.length !== res.disk.length && !on(`ownFields ${ruleId(brule)}`) ? res.disk : withOwn;
+      const abd = brule.answerByDisk && on(`answerByDisk ${ruleId(brule)}`) ? brule.answerByDisk : undefined;
+      const want = abd ? (res.disk.includes(abd.line) ? abd.present : abd.absent) : (word ?? res.result);
       return sameRun({ ...b, disk: own }, { ...res, result: want, disk: coreDisk }) && (note('naming'), b.unknown === res.unknown)
         ? null
         : `as-core ${brule.core}: ${got} core R=${res.result} U=${res.unknown} disk=${JSON.stringify(res.disk)}`;
     }
-    case 'form':
-      // redirect 25 P3: a form rule is read with the answer table (judge), never here
-      return `form ${ruleId(brule)}: not an answer-table row`;
   }
 }
 
@@ -1694,6 +1643,26 @@ export function runRow(r: FaultRow): RowResult {
         f.push({ kind: 'tmp-left', detail: `after the release: tmp ${rel.tmpNew.join(',')} disk ${JSON.stringify(rel.disk)}` });
     } else f.push({ kind: 'tmp-left', detail: b.tmpLeft.join(',') });
   }
+  const ctx = ctxOf(r);
+  const v = judge(r, b, ctx);
+  return {
+    row: r,
+    bash: { result: b.result, unknown: b.unknown, disk: b.disk, tmpLeft: b.tmpLeft, reach: b.reach.get(r.point) ?? 0 },
+    js: ctx.js ? { result: ctx.js.result, unknown: ctx.js.unknown, disk: ctx.js.disk, reach: ctx.js.reach?.get(r.point) ?? 0 } : null,
+    failures: [...f, ...v.failures],
+    run: b,
+    ctx,
+    checked: v.checked,
+    hits: v.hits,
+  };
+}
+
+/**
+ * What a row is judged against, made by the rules in force (redirect 27 (2): with a rule taken out, it is made again —
+ * the JS's reads (REREAD's span), the core's k (the shift), the resolved run or the core's).
+ */
+export function ctxOf(r: FaultRow): RowCtx {
+  const sc = BASH_SCENARIOS[r.entry];
   const rule = ruleOf(r);
   const brule = sc.js ? undefined : bashRuleOf(r);
   const js = sc.js && rule?.kind !== 'bash-only' ? runJsScene(sc, { ...r, span: jsSpan(r) }) : null;
@@ -1705,20 +1674,8 @@ export function runRow(r: FaultRow): RowResult {
       : brule?.kind === 'as-core'
         ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${coreK(brule, r)}=${r.code}`)
         : resolvedRun(r.entry);
-  const ctx: RowCtx = { js, res };
-  const v = judge(r, b, ctx);
-  return {
-    row: r,
-    bash: { result: b.result, unknown: b.unknown, disk: b.disk, tmpLeft: b.tmpLeft, reach: b.reach.get(r.point) ?? 0 },
-    js: js ? { result: js.result, unknown: js.unknown, disk: js.disk, reach: js.reach.get(r.point) ?? 0 } : null,
-    failures: [...f, ...v.failures],
-    run: b,
-    ctx,
-    checked: v.checked,
-    hits: v.hits,
-  };
+  return { js, res };
 }
-
 /** What a row is judged against: the JS's answer (a pair), or the run it compares with (the core's for as-core, else the resolved run). */
 export interface RowCtx {
   js: (Answer & { reach?: Map<string, number> }) | null;
@@ -1747,7 +1704,7 @@ export function stderrNamingFails(r: FaultRow, b: Run): string | null {
   if (new RegExp(`\\b${bashErrno(r.code)}\\b`).test(b.result)) return null;
   const n = STDERR_NAMING.find((x) => x.points.includes(r.point));
   if (!n) return null;
-  hit(`stderrNaming ${n.word}`);
+  if (!on(`stderrNaming ${n.word}`)) return null;
   note('naming');
   const re = new RegExp(`${n.word}\\b[^\\n]*\\b${bashErrno(r.code)}\\b`);
   return re.test(b.err) ? null : `stderr naming: no line naming ${n.word} and ${bashErrno(r.code)}`;
@@ -1765,7 +1722,6 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
     const rule = ruleOf(r);
     const j = ctx.js;
     if (rule) {
-      hit(`ROW_RULES ${rule.kind} ${rule.entry}`);
       const v = judgeRow(r, b, j);
       return v.ok ? [] : [{ kind: 'rule', detail: `${rule.kind}: ${v.why}` }];
     }
@@ -1783,17 +1739,11 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
     const brule = bashRuleOf(r);
     if (!ctx.res) return [{ kind: 'rule', detail: 'no run to compare with' }];
     if (ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
-      // redirect 24 C1 (b): the answer the design's row gives (and an EIO's form where the entry has one)
-      if (brule?.kind === 'form' && r.code === 'EIO') {
-        hit(`BASH_ROW_RULES ${ruleId(brule)}`);
-        note('naming');
-        if (!brule.form?.(b, r)) return [{ kind: 'rule', detail: `form: R=${b.result} U=${b.unknown}` }];
-      }
+      // redirect 24 C1 (b): the answer the design's row gives
       const why = judgeByTable(r, b, ctx.res);
       return why ? [{ kind: 'rule', detail: why }] : [];
     }
-    if (brule) {
-      hit(`BASH_ROW_RULES ${ruleId(brule)}`);
+    if (brule && on(`BASH_ROW_RULES ${ruleId(brule)}`)) {
       const why = judgeBashRow(brule, r, b, ctx.res);
       return why ? [{ kind: 'rule', detail: why }] : [];
     }
@@ -1869,7 +1819,6 @@ export function planOf(r: FaultRow): Check[] {
       case 'as-core':
         out.add('answer').add('disk').add('naming');
         break;
-      case 'form':
       default:
         out.add('answer').add('disk');
         if (r.code === 'EIO') out.add('naming');
@@ -1880,7 +1829,7 @@ export function planOf(r: FaultRow): Check[] {
 
 // ------------------------------------------------------------------------------------------- C1 (b): the answer table
 /** The core's k of an as-core row: the row's k less the entry's own reads of the point before the core's. */
-export const coreK = (brule: BashRowRule, r: FaultRow): number => r.k - (brule.shift?.[r.point] ?? 0);
+export const coreK = (brule: BashRowRule, r: FaultRow): number => (removed(`shift ${ruleId(brule)}`) ? r.k : r.k - (brule.shift?.[r.point] ?? 0));
 
 /**
  * The value an injected errno is at its point (the observation's three values, design 4288 §2.8): ENOENT is absent,
@@ -1909,8 +1858,20 @@ export function exclusivePoints(): Set<string> {
   }
   return (exclusivePointsCache = out);
 }
+/**
+ * Redirect 27 (3): the points read by an observer that has no absent answer — lock_obs_mkdir (created | exists |
+ * unknown:<errno>) and lock_obs_pgid (<pgid> | unknown:<errno>): an ENOENT there is an unknown, not a thing not there.
+ */
+let noAbsentCache: Set<string> | null = null;
+export function noAbsentPoints(): Set<string> {
+  if (noAbsentCache) return noAbsentCache;
+  const out = new Set<string>();
+  for (const rel of Object.values(ENUM_FILES))
+    for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(/\block_obs_(?:mkdir|pgid)\s+([a-z][a-z0-9-]*)\b/g)) out.add(m[1]);
+  return (noAbsentCache = out);
+}
 export function valueClass(point: string, code: string): ValueClass {
-  if (code === 'ENOENT') return 'absent';
+  if (code === 'ENOENT') return noAbsentPoints().has(point) ? 'unknown' : 'absent';
   if (code === 'EEXIST') return exclusivePoints().has(point) ? 'unknown' : 'exists';
   if (killPoints().has(point) && code === 'ESRCH') return 'gone';
   if (killPoints().has(point) && code === 'EPERM') return 'alive';
@@ -2151,8 +2112,8 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     cls: ['unknown'],
     result: 'rc0 unknown {errno}',
     disk: 'pre',
-    source: `${D28}:292・:383 list-queue (札を取らない)`,
-    claims: ['札が無いと読まない', '札を取らない'],
+    source: `${D28}:292 list-queue (札が無いと読まない: 取らない)`,
+    claims: ['札が無いと読まない'],
   },
   {
     entries: ['lock_take_ticket'],
@@ -2177,8 +2138,16 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
         claim: 'lock_mark_done',
       },
     },
-    source: `${D28}:383 (the listing after the link failed: the ticket withdrawn, the next try takes another; the unknown kept as the JS's why.unknown)`,
-    claims: ['取り下げる'],
+    source: `code: the listing after the link failed — the ticket withdrawn, the next try takes another; the unknown kept as the JS's why.unknown`,
+    anchors: [
+      {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_take_ticket',
+        text: 'LTT_UNKNOWN=$LTN_CODE',
+        near: 'if ! lock_ticket_names "$1"; then',
+        claim: 'LTT_UNKNOWN',
+      },
+    ],
   },
   {
     entries: ['lock_take_ticket'],
@@ -2203,8 +2172,17 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
         claim: 'lock_mark_done',
       },
     },
-    source: `${D28}:383 (the listing after the link: the ticket withdrawn, the next try takes another)`,
-    claims: ['取り下げる'],
+    // redirect 27b: bash's reading (the last name is not this ticket's: withdrawn) — the JS keeps the ticket (no larger
+    // number): the two differ here (the STOP's list)
+    source: `code: the listing after the link reads no queue — its last name is not this ticket: withdrawn, another taken`,
+    anchors: [
+      {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_take_ticket',
+        text: 'if [ "$(printf \'%s\\n\' "$LTN_NAMES" | tail -n 1)" != "$ltt_name" ]; then',
+        claim: '!= "$ltt_name"',
+      },
+    ],
   },
   {
     entries: ['lock_take_ticket'],
@@ -2239,8 +2217,16 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
     cls: ['unknown', 'alive'],
     result: 'expired',
     disk: 'pre',
-    source: `${D28}:290 pid (死んだと読まない: not gone) and docs/design/resource-4370.md:211 (ticketRetirable: gone・pid-reused・expired — past its deadline)`,
-    claims: ['死んだと読まない'],
+    // redirect 27 (3): not gone (the pid row) but past its deadline: expired — the code's line (the design's rows do not say it)
+    source: `code: the ticket's pid not read as gone, past its deadline: expired`,
+    anchors: [
+      {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_ticket_retirable',
+        text: 'if [ -n "$ltr_deadline" ] && [ "$2" -gt $(( ltr_deadline + LOCK_SAME_HOST_GRACE_MS )) ]; then LTR_WHY=expired; echo expired; return 0; fi',
+        claim: 'expired',
+      },
+    ],
   },
   // lock_collect_garbage: the queue's clean-up after taking
   {
@@ -2272,11 +2258,28 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
   {
     entries: ['lock_child_wait'],
     points: ['handoff-ack'],
-    cls: ['unknown', 'exists'],
+    cls: ['unknown'],
     result: 'rc1',
     disk: 'pre',
     source: `${D28}:334 handoff-ack (exec しない stage=ack)`,
     claims: ['exec しない'],
+  },
+  {
+    entries: ['lock_child_wait'],
+    points: ['handoff-ack'],
+    cls: ['exists'],
+    result: 'rc1',
+    disk: 'pre',
+    // redirect 27 (3): an ack already there is no ack of this child's (the code's line; :334 is the unknown's column)
+    source: `code: lock_child_wait acks only by its own create`,
+    anchors: [
+      {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_child_wait',
+        text: '[ "$(lock_obs_mkdir handoff-ack "$2")" = created ] || return 1',
+        claim: '= created',
+      },
+    ],
   },
   // run_lock_set_pid: the hand-off's stages (§4.5); the holding stays the caller's ('pre') whatever the stage
   {
@@ -2353,9 +2356,9 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
   {
     entries: ['run_lock_set_pid'],
     points: ['handoff-group'],
-    // a ps -o pgid= read (lock_obs_pgid), not a kill -0 point (review B2: gone / alive were dead); a read that is not
-    // there (ENOENT) is no group read either (redirect 26: the row the table met)
-    cls: ['unknown', 'absent'],
+    // a ps -o pgid= read (lock_obs_pgid), not a kill -0 point (review B2: gone / alive were dead); its ENOENT is an
+    // unknown too (lock_obs_pgid has no absent answer: redirect 27 (3))
+    cls: ['unknown'],
     result: 'rc1 group',
     disk: 'pre',
     source: `${D28}:327 handoff-group (stage=group)`,
@@ -2424,8 +2427,8 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
   {
     entries: ['run_lock_set_pid'],
     points: ['handoff-signal'],
-    // the go's parent not there (ENOENT) is a signal not given as an unknown is (redirect 26: the row the table met)
-    cls: ['unknown', 'absent'],
+    // lock_obs_mkdir has no absent answer: its ENOENT is an unknown (redirect 27 (3))
+    cls: ['unknown'],
     result: 'rc1 signal',
     disk: {
       make: (_pre, res) => res.filter((l) => !l.startsWith('locks/go: ')),
@@ -2489,13 +2492,32 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
   // lock_release_own_gone: its own moved-aside records (§2.7 row 7); R6 names an unknown machine-lock-gone-unreadable
   {
     entries: ['lock_release_own_gone'],
-    points: ['gone-lstat', 'gone-owner', 'reclaim-owner', 'reclaim-rename', 'release-list'],
+    points: ['gone-owner', 'reclaim-owner', 'reclaim-rename', 'release-list'],
     cls: ['unknown'],
     result: 'done',
     err: 'machine-lock-gone-unreadable \\S+ {errno}$',
     disk: 'pre',
-    source: `${D28}:294・:295・:303・:304・:307 (mkdir・回収・復元をしない／消さない／片付けない) and R6 (the function's form)`,
-    claims: ['mkdir', '空きと読まない', '何もしない', '消さない', '片付けない'],
+    source: `${D28}:295・:303・:304・:307 (回収・復元をしない／何もしない／消さない／片付けない) and R6 (the function's form)`,
+    claims: ['空きと読まない', '何もしない', '消さない', '片付けない'],
+  },
+  {
+    entries: ['lock_release_own_gone'],
+    points: ['gone-lstat'],
+    cls: ['unknown'],
+    result: 'done',
+    err: 'machine-lock-gone-unreadable \\S+ {errno}$',
+    disk: 'pre',
+    // redirect 27 (3): gone-lstat's design row (:294) is the acquisition's (mkdir しない); at the release, the listing
+    // that read it failed: nothing moved aside is touched, named (the code's line)
+    source: `code: lock_release_own_gone — the candidates not listed: named, nothing touched`,
+    anchors: [
+      {
+        file: '.claude/skills/cmate-verify/scripts/verify-run.sh',
+        fn: 'lock_release_own_gone',
+        text: 'echo "verify-run: machine-lock-gone-unreadable $LGC_PATH $LGC_CODE" >&2',
+        claim: 'machine-lock-gone-unreadable',
+      },
+    ],
   },
   {
     entries: ['lock_release_own_gone'],
@@ -2547,7 +2569,8 @@ export const ANSWER_TABLE: readonly AnswerRow[] = [
 export const answerRowId = (a: AnswerRow): string => `ANSWER_TABLE ${a.entries.join(',')} ${a.points.join(',')}${a.k ? `#${a.k}` : ''} ${a.cls.join(',')}`;
 export const answerRowOf = (r: FaultRow): AnswerRow | undefined => {
   const c = valueClass(r.point, r.code);
-  return ANSWER_TABLE.find((a) => a.entries.includes(r.entry) && a.points.includes(r.point) && (a.k === undefined || a.k === r.k) && a.cls.includes(c));
+  const a = ANSWER_TABLE.find((x) => x.entries.includes(r.entry) && x.points.includes(r.point) && (x.k === undefined || x.k === r.k) && x.cls.includes(c));
+  return a && !removed(answerRowId(a)) ? a : undefined;
 };
 const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A table row's disk: the resolved run's, the scene's at fault_on, or made from the two (redirect 26). */
@@ -2558,8 +2581,7 @@ export function answerDisk(a: AnswerRow, entry: string, res: readonly string[]):
 }
 export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   const a = answerRowOf(r);
-  if (!a) return `no answer row: ${r.entry} ${r.point}#${r.k} ${valueClass(r.point, r.code)}`;
-  hit(answerRowId(a));
+  if (!a || !on(answerRowId(a))) return `no answer row: ${r.entry} ${r.point}#${r.k} ${valueClass(r.point, r.code)}`;
   const fill = (t: string): string => t.split('{errno}').join(bashErrno(r.code)).split('{point}').join(esc(r.point));
   const got = `R=${b.result} U=${b.unknown} disk=${JSON.stringify(b.disk)}`;
   note('answer');
@@ -2654,6 +2676,11 @@ export function mutants(r: FaultRow, b: Run, ctx: RowCtx): Array<{ kind: MutantK
     const sw = (t: string): string => t.replace(new RegExp(`\\b${e}\\b`, 'g'), other);
     out.push({ kind: 'errno', run: { ...b, unknown: b.unknown === null ? null : sw(b.unknown), err: sw(b.err), result: sw(b.result) } });
   }
+  // redirect 27 (1): an unknown added (this point with its errno and with another), or the one named taken away
+  if (b.unknown === null) {
+    out.push({ kind: 'unknown+', run: { ...b, unknown: `${r.point} ${bashErrno(r.code)}` } });
+    out.push({ kind: 'unknown+other', run: { ...b, unknown: `${r.point} ${bashErrno(r.code) === 'EACCES' ? 'EPERM' : 'EACCES'}` } });
+  } else out.push({ kind: 'unknown-', run: { ...b, unknown: null } });
   const has = new Set(b.disk.map(componentOf));
   b.disk.forEach((d, i) => {
     const c = componentOf(d);

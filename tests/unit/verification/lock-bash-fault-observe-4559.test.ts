@@ -8,7 +8,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
-import { BASH_SCENARIOS, judge, judgeByTable, mutants, observedOf, preRun, rawState, resolvedRun, runRow, unobserved, type FaultRow, type Run } from './lock-bash-fault-rows-4559';
+import {
+  BASH_SCENARIOS,
+  dotChanges,
+  dotsOf,
+  discoverySpec,
+  judge,
+  judgeByTable,
+  mutants,
+  observedOf,
+  preRun,
+  rawState,
+  resolvedRun,
+  runBashScene,
+  runRow,
+  unobserved,
+  type FaultRow,
+  type Run,
+} from './lock-bash-fault-rows-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -80,5 +97,55 @@ describe('design §3 (k): the two negative controls, on copies of the real rows'
     const removed = { ...x.run, disk: resolvedRun('product_lock_release').disk };
     expect(removed.disk).not.toEqual(x.run.disk);
     expect(judge(r, removed, x.ctx).failures.length).toBeGreaterThan(0);
+  });
+});
+
+describe('redirect 27 (1): every path compares the unknown — a run that reads again to rc0 but leaves LOCK_UNKNOWN is red', () => {
+  for (const entry of ['lock_drain_group', 'lock_stop_gate']) {
+    it(`${entry} group#1=EIO: the real row is green; a copy that leaves LOCK_UNKNOWN set is red`, () => {
+      const r = row(entry, 'group', 'EIO');
+      const x = runRow(r);
+      expect(x.failures).toEqual([]);
+      expect(x.run.unknown).toBeNull();
+      // the copy: the same entry, then the unknown noted (as a read that kept it would) — the answer rc0, the disk the same
+      const sc = BASH_SCENARIOS[entry];
+      const copy = { ...sc, bash: sc.bash.replace(/; R=\$\?; echo "R=rc\$R"$/, '; R=$?; lock_note_unknown group /x EIO; echo "R=rc$R"') };
+      expect(copy.bash).not.toBe(sc.bash);
+      const b = runBashScene(copy, `${discoverySpec()} group#1=EIO`);
+      expect(b.result).toBe('rc0');
+      expect(b.unknown).toBe('group EIO');
+      expect(b.disk).toEqual(x.run.disk);
+      expect(judge(r, b, x.ctx).failures.length).toBeGreaterThan(0);
+    });
+  }
+
+  it('a bash-only row with an unknown left (another errno at its point) is red', () => {
+    const r = row('lock_release_held', 'pid', 'EIO');
+    const x = runRow(r);
+    expect(x.failures).toEqual([]);
+    expect(judge(r, { ...x.run, unknown: 'pid EACCES' }, x.ctx).failures.length).toBeGreaterThan(0);
+    expect(judge(r, { ...x.run, unknown: 'pid EIO' }, x.ctx).failures.length).toBeGreaterThan(0);
+  });
+});
+
+describe('redirect 27 (4): a dot entry there before the run, removed or changed, is a change of the disk', () => {
+  it('removed and changed are seen; negative control: one left as it was', () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-bash-dots-'));
+    try {
+      const root = path.join(base, 'locks');
+      fs.mkdirSync(path.join(root, 'x.lock'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'x.lock', '.owner-T'), 'pid=1\n');
+      fs.writeFileSync(path.join(root, '.x.lock.tmp-1'), 'a');
+      fs.writeFileSync(path.join(root, '.keep'), 'k');
+      const pre = dotsOf(base, root, 'x.lock');
+      expect(pre.size).toBe(3);
+      fs.rmSync(path.join(root, 'x.lock', '.owner-T'));
+      fs.writeFileSync(path.join(root, '.x.lock.tmp-1'), 'b');
+      const now = dotsOf(base, root, 'x.lock');
+      expect(dotChanges(pre, now)).toEqual(['locks/.x.lock.tmp-1: dot -> changed', 'locks/<name>.lock/.owner-T: dot -> none']);
+      expect(dotChanges(pre, pre)).toEqual([]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });

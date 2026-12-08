@@ -14,6 +14,9 @@ import {
   ENUM,
   REPO,
   mutantsGreen,
+  judge,
+  ctxOf,
+  withoutRule,
   mutants,
   componentOf,
   planOf,
@@ -230,4 +233,22 @@ export function rowVerdict(r: FaultRow, x: RowResult): string[] {
   for (const c of new Set<Check>(['answer', 'disk', ...planOf(r)])) if (!x.checked.includes(c)) out.push(`check not run: ${c}`);
   for (const k of mutantsGreen(r, x.run, x.ctx)) if (MUTANT_EXCEPTIONS[`${rowKey(r)} ${k}`] === undefined) out.push(`wrong answer passed: ${k}`);
   return out;
+}
+
+/**
+ * Redirect 27 (2): the rules that took effect on a row — those hit whose removal changes the row's verdict (a rule that
+ * is hit but whose removal leaves the verdict as it was did not take effect).
+ */
+export function effectiveRules(r: FaultRow, x: RowResult): string[] {
+  const green = (b: RowResult['run'], ctx: RowResult['ctx']): boolean => judge(r, b, ctx).failures.length === 0;
+  const ok = green(x.run, x.ctx);
+  const wrong = mutants(r, x.run, x.ctx).filter((m) => !green(m.run, x.ctx));
+  return x.hits.filter((h) =>
+    withoutRule(h, () => {
+      // the references made again without the rule where it makes them (the JS's reads, the core's run)
+      const ctx = /^(ROW_RULES|BASH_ROW_RULES|shift) /.test(h) || h.startsWith('ANSWER_TABLE ') ? ctxOf(r) : x.ctx;
+      // the row's verdict changes, or a wrong answer the rule made red passes without it
+      return green(x.run, ctx) !== ok || wrong.some((m) => green(m.run, ctx));
+    }),
+  );
 }

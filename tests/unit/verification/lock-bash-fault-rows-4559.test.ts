@@ -31,6 +31,10 @@ import {
   extrasOf,
   preRun,
   answerDisk,
+  judgeByTable,
+  runRow,
+  ruleId,
+  withoutRule,
   answerRowOf,
   STDERR_NAMING,
   stderrNamingFails,
@@ -108,7 +112,6 @@ describe('the rows read by a rule of their own (redirect 14: D-2 … D-5)', () =
   it('each rule is for its entry and its points only', () => {
     expect(ROW_RULES.map((r) => `${r.kind} ${r.entry} ${[...r.points].join(',')}`).sort()).toEqual([
       'bash-only lock_release_held pid',
-      'bash-only product_lock_release pid',
       'bash-only run_lock_release pid',
       'form-4288 run_lock_acquire owner-pid',
       'reread lock_release release-owner',
@@ -194,7 +197,6 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     for (const x of BASH_ROW_RULES) {
       expect(x.why.length > 0 && x.sources.length > 0).toBe(true);
       for (const e of x.entries) expect(BASH_SCENARIOS[e]?.js).toBeUndefined();
-      if (x.kind === 'form') expect(typeof x.form).toBe('function');
       if (x.kind === 'as-core') expect(BASH_SCENARIOS[x.core ?? '']?.js).toBeDefined();
       // the product's words are its own answers, one per core answer (lib.sh), never a wildcard
       for (const [k, v] of Object.entries(x.words ?? {})) expect(k.length > 0 && v.length > 0 && v !== '*').toBe(true);
@@ -259,7 +261,9 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     expect(judgeBashRow(rule!, { ...r, code: 'ENOENT' }, run({ result: 'rc1', reach: new Map([['list-queue', 3]]) }), res)).toMatch(/^read-again: /);
     // the rule is the poll's listing of lock_wait_head only: not the other read-again rows, not lock_take_ticket
     expect(bashRuleOf({ entry: 'lock_drain_group', point: 'group' })?.orNamed).toBeUndefined();
-    expect(bashRuleOf({ entry: 'lock_take_ticket', point: 'list-queue' })?.kind).toBe('form');
+    // redirect 27 (2): lock_take_ticket's rows are the answer table's (its form rule could not change a verdict)
+    expect(bashRuleOf({ entry: 'lock_take_ticket', point: 'list-queue' })).toBeUndefined();
+    expect(answerRowOf(row('lock_take_ticket', 'list-queue'))).toBeDefined();
   });
 
   it("redirect 22: product_lock_recover_only's listings are the core's (as-core); negative control: an unknown dropped", () => {
@@ -278,28 +282,36 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
       const line = design.split('\n').find((l) => l.startsWith(`| \`${point}\` |`) || l.startsWith(`| \`${point}\`（run-lock.sh） |`)) ?? '';
       expect(line).toContain(`stage=${stage.replace(/-unreadable$/, '')}`);
     }
-    const f = bashRuleOf({ entry: 'run_lock_set_pid', point: 'handoff-publish' })?.form;
-    expect(f?.(run({ result: 'rc1 mv', disk: HOLDING_KEPT }), row('run_lock_set_pid', 'handoff-publish'))).toBe(true);
-    // negative controls: another stage, rc0 (redirect 25: the disk is the answer table's 'pre', not the form's)
-    expect(f?.(run({ result: 'rc1 token', disk: HOLDING_KEPT }), row('run_lock_set_pid', 'handoff-publish'))).toBe(false);
-    expect(f?.(run({ result: 'rc0', disk: HOLDING_KEPT }), row('run_lock_set_pid', 'handoff-read'))).toBe(false);
+    // redirect 27 (2): the stages are the answer table's rows (the form rules are gone); negative controls by the table
+    const pre = preRun('run_lock_set_pid').disk;
+    const res = resolvedRun('run_lock_set_pid');
+    const pub = row('run_lock_set_pid', 'handoff-publish');
+    const pubDisk = answerDisk(answerRowOf(pub)!, 'run_lock_set_pid', res.disk);
+    expect(judgeByTable(pub, run({ result: 'rc1 mv', disk: pubDisk }), res)).toBeNull();
+    expect(judgeByTable(pub, run({ result: 'rc1 token', disk: pubDisk }), res)).toMatch(/^answer table/);
+    expect(judgeByTable(row('run_lock_set_pid', 'handoff-read'), run({ result: 'rc0', disk: pre }), res)).toMatch(/^answer table/);
   });
 
-  it('forms: negative controls (another errno, another answer, a deleted record)', () => {
-    const tt = bashRuleOf({ entry: 'lock_take_ticket', point: 'list-queue' })?.form;
-    expect(tt?.(run({ result: 'rc0 unknown EIO' }), row('lock_take_ticket', 'list-queue'))).toBe(true);
-    expect(tt?.(run({ result: 'rc0 unknown EACCES' }), row('lock_take_ticket', 'list-queue'))).toBe(false);
-    expect(tt?.(run({ result: 'rc0 ticket' }), row('lock_take_ticket', 'list-queue'))).toBe(false);
-    const gc = bashRuleOf({ entry: 'lock_collect_garbage', point: 'list-queue' })?.form;
-    expect(gc?.(run({ result: '000000000002 unknown EIO' }), row('lock_collect_garbage', 'list-queue'))).toBe(false);
-    const og = bashRuleOf({ entry: 'lock_release_own_gone', point: 'gone-owner' })?.form;
+  it('the answer table where the forms were: negative controls (another errno, another answer, a deleted record)', () => {
+    const tr = row('lock_take_ticket', 'list-queue');
+    const tres = resolvedRun('lock_take_ticket');
+    const tpre = preRun('lock_take_ticket').disk;
+    expect(judgeByTable(tr, run({ result: 'rc0 unknown EIO', disk: tpre }), tres)).toBeNull();
+    expect(judgeByTable(tr, run({ result: 'rc0 unknown EACCES', disk: tpre }), tres)).toMatch(/^answer table/);
+    expect(judgeByTable(tr, run({ result: 'rc0 ticket', disk: tpre }), tres)).toMatch(/^answer table/);
+    const og = row('lock_release_own_gone', 'gone-owner');
+    const ores = resolvedRun('lock_release_own_gone');
+    const opre = preRun('lock_release_own_gone').disk;
     const named = 'verify-run: machine-lock-gone-unreadable /t/locks/x.lock.gone-T-1 EIO';
-    expect(og?.(run({ err: named }), row('lock_release_own_gone', 'gone-owner'))).toBe(true);
-    expect(og?.(run({ err: `${named}\nverify-run: machine-lock-gone-recovered /t/locks/x.lock.gone-T-1 (…)` }), row('lock_release_own_gone', 'gone-owner'))).toBe(false);
-    expect(og?.(run({ err: named.replace('EIO', 'EACCES') }), row('lock_release_own_gone', 'gone-owner'))).toBe(false);
-    const rj = bashRuleOf({ entry: 'lock_recover_judged', point: 'recover-owner' })?.form;
-    expect(rj?.(run({ result: 'restored' }), row('lock_recover_judged', 'recover-owner'))).toBe(true);
-    expect(rj?.(run({ result: 'removed' }), row('lock_recover_judged', 'recover-owner'))).toBe(false);
+    expect(judgeByTable(og, run({ result: 'done', err: named, disk: opre }), ores)).toBeNull();
+    expect(judgeByTable(og, run({ result: 'done', err: named.replace('EIO', 'EACCES'), disk: opre }), ores)).toMatch(/^answer table/);
+    // the record deleted (the resolved disk) is red
+    expect(judgeByTable(og, run({ result: 'done', err: named, disk: ores.disk }), ores)).toMatch(/^answer table/);
+    const rj = row('lock_recover_judged', 'recover-owner');
+    const rres = resolvedRun('lock_recover_judged');
+    const rDisk = answerDisk(answerRowOf(rj)!, 'lock_recover_judged', rres.disk);
+    expect(judgeByTable(rj, run({ result: answerRowOf(rj)!.result, disk: rDisk }), rres)).toBeNull();
+    expect(judgeByTable(rj, run({ result: 'removed', disk: rDisk }), rres)).toMatch(/^answer table/);
   });
 
   it('R2: only the own `.owner-<token>` of a taken lock is the one a row may leave', () => {
@@ -312,13 +324,16 @@ describe("the bash rows' own readings (redirect 16: R2 … R10)", () => {
     for (const e of ['lock_acquire', 'lock_acquire_path', 'run_lock_acquire', 'product_lock_acquire']) expect(BASH_SCENARIOS[e].release).toBeTruthy();
   });
 
-  it("R8: product_lock_release's pid — needs-head, the holding kept, the text fixed", () => {
+  it("R8: product_lock_release's pid is lock_release_held's (as-core): needs-head, the holding kept, the text said", () => {
+    // redirect 27 (2): its own bash-only rule could not change a verdict (the core's row reads the same) — taken out
     const r = row('product_lock_release', 'pid');
-    const err = 'verify-run: machine-lock-release-needs-head /t/locks/supervisor.lock (recorded pid 1 is not this shell; release as the head)';
-    const kept = preRun('product_lock_release').disk;
-    expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: kept, err }, null).ok).toBe(true);
-    expect(judgeRow(r, { result: 'needs-head', unknown: null, disk: kept, err: '' }, null).ok).toBe(false);
-    expect(judgeRow(r, { result: 'released', unknown: null, disk: kept, err }, null).ok).toBe(false);
+    expect(ruleOf(r)).toBeUndefined();
+    expect(bashRuleOf(r)).toMatchObject({ kind: 'as-core', core: 'lock_release_held' });
+    const x = runRow(r);
+    expect(x.failures).toEqual([]);
+    expect(x.run.result).toBe('needs-head');
+    expect(x.run.disk).toEqual(preRun('product_lock_release').disk);
+    expect(x.run.err).toMatch(/machine-lock-release-needs-head \S+\/supervisor\.lock \(recorded pid \d+ is not this shell; release as the head\)/);
   });
 });
 
@@ -336,6 +351,21 @@ describe('the sources the rows rest on are pinned by function and text (redirect
     expect(resolveAnchor({ file: vr, fn: 'no_such_function', text: 'lock_gen_give_up released' })).toHaveProperty('error');
     expect(resolveAnchor({ file: 'scripts/orchestrate/machine-lock-sync.mjs', fn: 'machineLockAcquisition', text: "giveUpGen('withdrawn');" })).toHaveProperty('error');
     expect(resolveAnchor({ file: vr, fn: 'lock_acquire_path', text: 'lock_gen_give_up released', near: 'no such text' })).toHaveProperty('error');
+  });
+});
+
+/** Every `docs/….md:N(・:M)*` the source cites, as [file, line]. */
+const citesOf = (src: string): Array<[string, number]> =>
+  [...src.matchAll(/(docs\/[\w/.-]+\.md):(\d+)((?:・:\d+)*)/g)].flatMap((m) => [m[2], ...m[3].split('・:').filter(Boolean)].map((n): [string, number] => [m[1], Number(n)]));
+
+describe('redirect 27 (3): the citation parser reads every file; negative controls', () => {
+  it('two files, several lines; a row of another point is not its own', () => {
+    expect(citesOf('docs/design/a.md:1・:2 and docs/design/b-4370.md:211 (x)')).toEqual([
+      ['docs/design/a.md', 1],
+      ['docs/design/a.md', 2],
+      ['docs/design/b-4370.md', 211],
+    ]);
+    expect(citesOf('code: no design line')).toEqual([]);
   });
 });
 
@@ -387,22 +417,31 @@ describe('redirect 24: C1 (a) as-core on every point, C1 (b) the answer table, C
         }
         continue;
       }
-      const m = /^(docs\/design\/[\w.-]+\.md):(\d+)((?:・:\d+)*)/.exec(a.source);
-      expect(m, a.source).not.toBeNull();
-      const nums = [m![2], ...m![3].split('・:').filter(Boolean)].map(Number);
-      expect(a.claims!.length, a.source).toBe(nums.length);
-      nums.forEach((n, i) => {
-        const l = lines(m![1])[n - 1] ?? '';
-        // a design row (of a point, or the stage the point is read as) or a line naming the row's point — with the claim
-        expect(/^\| `[a-z-]+`/.test(l) || a.points.some((pt) => l.includes(`\`${pt}\``)), `${a.source} line ${n}`).toBe(true);
+      // redirect 27 (3): every cited line, in every file the source names, is parsed
+      const cites = citesOf(a.source);
+      expect(cites.length, a.source).toBeGreaterThan(0);
+      expect(a.claims!.length, a.source).toBe(cites.length);
+      const own = new Set<string>();
+      cites.forEach(([f, n], i) => {
+        const l = lines(f)[n - 1] ?? '';
+        // the row of one of the row's own points (`| \`<point>\``), with the claim
+        const pt = a.points.find((p) => l.startsWith(`| \`${p}\` |`) || l.startsWith(`| \`${p}\`（`));
+        expect(pt, `${a.source} ${f}:${n} is not a row of ${a.points.join(',')}`).toBeDefined();
+        own.add(pt!);
         expect(l, `${a.source} line ${n}`).toContain(a.claims![i]);
       });
+      // and every point of the row has its own row cited
+      expect([...own].sort(), a.source).toEqual([...a.points].sort());
     }
     // no two rows answer the same (entry, point, k, value class)
     const keys = ANSWER_TABLE.flatMap((a) => a.entries.flatMap((e) => a.points.flatMap((pt) => a.cls.map((c) => `${e} ${pt} ${a.k ?? '*'} ${c}`))));
     expect(new Set(keys).size).toBe(keys.length);
     // review B2: handoff-group is a ps -o pgid= read — no gone / alive class (they could never match)
-    expect(ANSWER_TABLE.filter((a) => a.points.includes('handoff-group')).flatMap((a) => a.cls)).toEqual(['unknown', 'absent']);
+    expect(ANSWER_TABLE.filter((a) => a.points.includes('handoff-group')).flatMap((a) => a.cls)).toEqual(['unknown']);
+    // redirect 27 (3): an observer with no absent answer reads ENOENT as an unknown (lock_obs_mkdir, lock_obs_pgid)
+    expect(valueClass('handoff-group', 'ENOENT')).toBe('unknown');
+    expect(valueClass('handoff-signal', 'ENOENT')).toBe('unknown');
+    expect(valueClass('list-queue', 'ENOENT')).toBe('absent');
   });
 
   it('C1 (b): the value classes are read from the observers (kill -0 points), not listed', () => {
@@ -584,6 +623,9 @@ describe('redirect 25: the wrong answers per component, orNamed in three, the tr
     expect(judgeBashRow(rule, r, run({ result: 'released', disk: kept.disk }), kept)).toMatch(/^as-core/);
     expect(judgeBashRow(rule, r, run({ result: 'released', disk: released.disk }), released)).toBeNull();
     expect(judgeBashRow(rule, r, run({ result: 'kept', disk: released.disk }), released)).toMatch(/^as-core/);
+    // redirect 27 (2): the rule takes effect — taken out, the same row is red; another rule taken out changes nothing
+    expect(withoutRule(`answerByDisk ${ruleId(rule)}`, () => judgeBashRow(rule, r, run({ result: 'kept', disk: kept.disk }), kept))).toMatch(/^as-core/);
+    expect(withoutRule('EUNKNOWN', () => judgeBashRow(rule, r, run({ result: 'kept', disk: kept.disk }), kept))).toBeNull();
     // review B2 Q4: a k the shift takes to 0 is never compared with the core's run
     expect(judgeBashRow(rule, row('lock_cleanup_on_exit', 'release-owner'), run({ result: 'kept' }), kept)).toMatch(/entry's own read/);
   });
