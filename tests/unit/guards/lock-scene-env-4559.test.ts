@@ -9,12 +9,16 @@
  *   os-hostname   os.hostname() — but the harness's one `HOST` (lock-env-axes-4559-harness.ts)
  *   lock-now-ms   a record with another lstart written by a file that runs the real lock_now_ms (neither redefines it
  *                 nor takes the env harness's fake date): the identity's etime branch then reads the machine's clock
- *   getuid        process.getuid / geteuid (a row skipped as root is a row that never runs)
+ *   getuid        process.getuid / geteuid, and a uid flag imported from a relative module (a name it exports whose
+ *                 declaration reads getuid: lock-4288-harness's `isRoot`) used in skipIf / runIf / if (a row skipped
+ *                 as root is a row that never runs)
  *   git-object    a test reading git's objects or running git (`execFileSync('git', …)`, `git show|cat-file|ls-tree|
  *                 log`): CI clones at depth 1, and the repository's state is not the scene's
- * The hits there were when this guard came are the ALLOWED list, each with its reason; its size is fixed (a new hit is
- * red, and so is an entry no longer hit). Controls: a copy with each refused form added is red; the same form in a
- * comment is not a hit.
+ *   (lock-now-ms is exempt only inside the function — the scene — that redefines lock_now_ms or calls envFor)
+ * The hits there were when this guard came are the ALLOWED list, each with its reason; its size is fixed, and it is
+ * matched per key (file, kind, line's text) by count: a new hit is red, the same allowed line twice is red, and so is
+ * an entry no longer hit. Controls: a copy with each refused form added alone is red, once, as its kind; the same
+ * forms in comments are not hits.
  *
  * Out of scope: a form built from strings at run time (a static guard reads the text).
  */
@@ -27,18 +31,28 @@ import { afterEach, describe, expect, it } from 'vitest';
 const REPO = path.resolve(__dirname, '../../..');
 const DIR = 'tests/unit/verification';
 const HARNESS = `${DIR}/lock-env-axes-4559-harness.ts`;
+const FR = 'lock-bash-fault-rows-4559.ts';
 
 type Kind = 'ps-pgid' | 'pid-as-group' | 'os-hostname' | 'lock-now-ms' | 'getuid' | 'git-object';
 
-const LSTART_WRITTEN = /lstart=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|lstart:\s*['"`](?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/;
+const LSTART_WRITTEN = /lstart=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|lstart:\s*['"`](?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/g;
 const FIXED_CLOCK = /lock_now_ms\(\)\s*\{|\benvFor\s*\(/;
 
-const LINE_RULES: { kind: Kind; re: RegExp }[] = [
-  { kind: 'ps-pgid', re: /\bps\s+(?:-\S+\s+)*-o\s*pgid=|['"`]-o['"`]\s*,\s*['"`]pgid=/ },
-  { kind: 'pid-as-group', re: /\b(?:pgid|pgrp|group)\b['"]?\s*[:=]\s*process\.pid\b|-\s*process\.pid\b/ },
-  { kind: 'os-hostname', re: /\bos\.hostname\s*\(|(?<![.\w])hostname\s*\(\s*\)/ },
-  { kind: 'getuid', re: /\bprocess\.gete?uid\b/ },
-  { kind: 'git-object', re: /\b(?:execFileSync|execFile|spawnSync|spawn|execSync|exec)\s*\(\s*['"`]git['"`\s]|\bgit\s+(?:show|cat-file|ls-tree|log)\b/ },
+/**
+ * The rules, read over a file's whole text without its comments (a form split over lines is one match; it is hit on
+ * the line it starts on). review r1 (3): `ps` with a `pgid` word after it before a `|` / `;` (any option order, a
+ * spawn's argument list), `.hostname(` of any receiver (`require('node:os').hostname()`), `os['hostname']()`, a
+ * `hostname` imported from os (renamed or not), and a git call split over lines.
+ */
+const RULES: { kind: Kind; re: RegExp }[] = [
+  { kind: 'ps-pgid', re: /(?<![\w.$-])ps(?:\s+|['"`]\s*,\s*\[)[^|;\n]*\bpgid\b/g },
+  { kind: 'pid-as-group', re: /\b(?:pgid|pgrp|group)\b['"]?\s*[:=]\s*process\.pid\b|-\s*process\.pid\b/g },
+  {
+    kind: 'os-hostname',
+    re: /\.\s*hostname\s*\(|\[\s*['"`]hostname['"`]\s*\]\s*\(|(?<![.\w])hostname\s*\(\s*\)|\bimport\s*\{[^}]*\bhostname\b[^}]*\}\s*from\s*['"](?:node:)?os['"]/g,
+  },
+  { kind: 'getuid', re: /\bprocess\s*(?:\.\s*gete?uid\b|\[\s*['"`]gete?uid)/g },
+  { kind: 'git-object', re: /\b(?:execFileSync|execFile|spawnSync|spawn|execSync|exec)\s*\(\s*['"`]git['"`\s]|\bgit\s+(?:show|cat-file|ls-tree|log)\b/g },
 ];
 
 /** The ALLOWED hits: file, kind, the line's text (trimmed) and why it stays. */
@@ -110,13 +124,25 @@ export const ALLOWED: readonly { file: string; kind: Kind; text: string; reason:
     reason: "PR-3a's refused row: a live holder by hand, answered `held by` on its pid; the group's value is not what the row reads (outside 3c-1's scope)",
   },
   {
+    file: 'lock-harness-root-4559.test.ts',
+    kind: 'getuid',
+    text: 'if (isRoot) skippedRows += eaccesRows.length;',
+    reason: 'root は 0555 に書けるので EACCES の行は作れない。skippedRows で数える（:230 の skip の行数を数える側。isRoot は lock-4288-harness.ts の export）',
+  },
+  {
+    file: 'lock-harness-root-4559.test.ts',
+    kind: 'getuid',
+    text: "it.skipIf(isRoot).each(eaccesRows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row), REAL_SHELL_TEST_TIMEOUT_MS);",
+    reason: 'root は 0555 に書けるので EACCES の行は作れない。skippedRows で数える',
+  },
+  {
     file: 'machine-lock-generation-4559.test.ts',
     kind: 'getuid',
     text: "it.skipIf(process.getuid?.() === 0)('on the real filesystem: a CM_VERIFY_LOCK_ROOT that does not exist (and cannot be made) — not taken, named, no chain made', () => {",
     reason: '人の承認待ち。承認が出たら最後のコミットで skipIf を root なら赤に変え、この行を外す',
   },
 ];
-export const ALLOWED_COUNT = 12;
+export const ALLOWED_COUNT = 14;
 
 /** The one sanctioned os.hostname(): the env harness's HOST. */
 const SANCTIONED = { file: path.basename(HARNESS), kind: 'os-hostname' as Kind, text: 'export const HOST = os.hostname();' };
@@ -146,6 +172,66 @@ export interface Hit {
   text: string;
 }
 
+const isFunctionLike = (n: ts.Node): boolean =>
+  ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n);
+
+/** The innermost function around `pos` (its text), or null at the top level. */
+function enclosingFunction(sf: ts.SourceFile, pos: number): ts.Node | null {
+  let found: ts.Node | null = null;
+  const visit = (n: ts.Node): void => {
+    if (pos < n.getStart(sf) || pos >= n.getEnd()) return;
+    if (isFunctionLike(n)) found = n;
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/** The module a relative specifier of `dir`'s file names (the copy's own, else the repository's). */
+function moduleFile(dir: string, spec: string): string | null {
+  for (const base of [dir, path.join(REPO, DIR)]) {
+    for (const ext of ['', '.ts', '.mts', '.js']) {
+      const f = path.resolve(base, spec + ext);
+      if (fs.existsSync(f) && fs.statSync(f).isFile()) return f;
+    }
+  }
+  return null;
+}
+
+/** The names a module exports whose own declaration reads process.getuid / geteuid (a uid flag: `isRoot`). */
+export function uidExportsOf(file: string): string[] {
+  const text = fs.readFileSync(file, 'utf8');
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const names: string[] = [];
+  const exported = (n: ts.Node): boolean => ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  for (const st of sf.statements) {
+    if (!exported(st)) continue;
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name) && /\bgete?uid\b/.test(d.getText(sf))) names.push(d.name.text);
+    } else if (ts.isFunctionDeclaration(st) && st.name && /\bgete?uid\b/.test(st.getText(sf))) names.push(st.name.text);
+  }
+  return names;
+}
+
+/** I-E3 review r1 (1): the local names a file imports from a relative module that exports them as uid flags. */
+export function uidFlagsImported(dir: string, file: string, text: string): { local: string; from: string; name: string }[] {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const out: { local: string; from: string; name: string }[] = [];
+  for (const st of sf.statements) {
+    if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier) || !st.moduleSpecifier.text.startsWith('.')) continue;
+    const named = st.importClause?.namedBindings;
+    if (!named || !ts.isNamedImports(named)) continue;
+    const mod = moduleFile(dir, st.moduleSpecifier.text);
+    if (!mod) continue;
+    const flags = new Set(uidExportsOf(mod));
+    for (const el of named.elements) {
+      const name = (el.propertyName ?? el.name).text;
+      if (flags.has(name)) out.push({ local: el.name.text, from: path.basename(mod), name });
+    }
+  }
+  return out;
+}
+
 /** The refused forms in the *4559* files of `dir` (outside comments). */
 export function scan(dir: string): Hit[] {
   const hits: Hit[] = [];
@@ -153,28 +239,52 @@ export function scan(dir: string): Hit[] {
     const full = path.join(dir, file);
     if (!fs.statSync(full).isFile()) continue;
     const raw = fs.readFileSync(full, 'utf8');
-    const code = /\.[cm]?tsx?$/.test(file) ? blankComments(raw, file) : raw;
+    const isTs = /\.[cm]?tsx?$/.test(file);
+    const code = isTs ? blankComments(raw, file) : raw;
     const rawLines = raw.split('\n');
-    const fixedClock = FIXED_CLOCK.test(code);
-    code.split('\n').forEach((l, i) => {
-      const text = rawLines[i].trim();
-      for (const r of LINE_RULES) if (r.re.test(l)) hits.push({ file, kind: r.kind, line: i + 1, text });
-      if (!fixedClock && LSTART_WRITTEN.test(l)) hits.push({ file, kind: 'lock-now-ms', line: i + 1, text });
-    });
+    const lineOf = (pos: number): number => code.slice(0, pos).split('\n').length;
+    const seen = new Set<string>();
+    const hit = (kind: Kind, pos: number): void => {
+      const line = lineOf(pos);
+      if (seen.has(`${kind} ${line}`)) return;
+      seen.add(`${kind} ${line}`);
+      hits.push({ file, kind, line, text: rawLines[line - 1].trim() });
+    };
+    for (const r of RULES) for (const m of code.matchAll(r.re)) hit(r.kind, m.index ?? 0);
+    // lock-now-ms (review r1 (7)): a written lstart is exempt only inside a function (the scene) that fixes the clock
+    const sf = isTs ? ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS) : null;
+    for (const m of code.matchAll(LSTART_WRITTEN)) {
+      const fn = sf ? enclosingFunction(sf, m.index ?? 0) : null;
+      if (!fn || !FIXED_CLOCK.test(fn.getText(sf ?? undefined))) hit('lock-now-ms', m.index ?? 0);
+    }
+    // getuid (review r1 (1)): a uid flag imported (`isRoot`) and used to skip or branch
+    if (isTs) {
+      for (const f of uidFlagsImported(dir, file, raw)) {
+        const re = new RegExp(String.raw`\b(?:skipIf|runIf)\s*\([^)]*\b${f.local}\b|\bif\s*\(\s*!?\s*${f.local}\b`, 'g');
+        for (const m of code.matchAll(re)) hit('getuid', m.index ?? 0);
+      }
+    }
   }
-  return hits;
+  return hits.sort((x, y) => (x.file === y.file ? x.line - y.line : x.file < y.file ? -1 : 1));
 }
 
 const key = (h: { file: string; kind: Kind; text: string }): string => `${h.file} ${h.kind} ${h.text}`;
 
-/** The hits neither allowed nor sanctioned, and the allowed entries no longer hit. */
+/**
+ * The hits beyond what the ALLOWED list (and the sanctioned HOST) holds for their key — counted per key (review r1 (2):
+ * the same allowed line twice is red) — and the allowed entries no longer hit.
+ */
 export function judge(hits: Hit[]): { refused: string[]; stale: string[] } {
-  const allowed = new Set(ALLOWED.map(key));
-  const seen = new Set(hits.map(key));
-  return {
-    refused: hits.filter((h) => !allowed.has(key(h)) && key(h) !== key(SANCTIONED)).map((h) => `${h.file}:${h.line} ${h.kind}: ${h.text}`),
-    stale: ALLOWED.filter((a) => !seen.has(key(a))).map(key),
-  };
+  const room = new Map<string, number>();
+  for (const a of [...ALLOWED, SANCTIONED]) room.set(key(a), (room.get(key(a)) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  const refused: string[] = [];
+  for (const h of hits) {
+    const k = key(h);
+    seen.set(k, (seen.get(k) ?? 0) + 1);
+    if ((seen.get(k) ?? 0) > (room.get(k) ?? 0)) refused.push(`${h.file}:${h.line} ${h.kind}: ${h.text}`);
+  }
+  return { refused, stale: ALLOWED.filter((a) => !seen.has(key(a))).map(key) };
 }
 
 let tmp = '';
@@ -204,32 +314,64 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
     expect(hits.length).toBe(1);
   });
 
+  /** Every form a rule holds, each alone in its own added text (review r1 (3)): each is red, as its kind, once. */
   const ADDED: { kind: Kind; file: string; line: string }[] = [
-    { kind: 'ps-pgid', file: 'lock-bash-fault-rows-4559.ts', line: "export const ownGroup4559 = (): string => require('node:child_process').execSync('ps -o pgid= -p $$', { encoding: 'utf8' });" },
-    { kind: 'ps-pgid', file: 'lock-bash-fault-rows-4559.ts', line: "export const ownGroupArgs4559 = ['-o', 'pgid=', '-p', '1'];" },
+    { kind: 'ps-pgid', file: FR, line: "export const g1_4559 = (): string => require('node:child_process').execSync('ps -o pgid= -p $$', { encoding: 'utf8' });" },
+    { kind: 'ps-pgid', file: FR, line: "export const g2_4559 = 'ps -p $$ -o pgid=';" },
+    { kind: 'ps-pgid', file: FR, line: "export const g3_4559 = 'ps -o pid=,pgid= -p 1';" },
+    { kind: 'ps-pgid', file: FR, line: "export const g4_4559 = 'ps -o pid= -o pgid= -p 1';" },
+    { kind: 'ps-pgid', file: FR, line: "export const g5_4559 = \"ps -o 'pgid=' -p 1\";" },
+    { kind: 'ps-pgid', file: FR, line: "export const g6_4559 = 'ps -eo pgid,pid';" },
+    { kind: 'ps-pgid', file: FR, line: "export const g7_4559 = 'ps -A -o pid=,pgid=';" },
+    { kind: 'ps-pgid', file: FR, line: "export const g8_4559 = (): unknown => require('node:child_process').spawnSync('ps', ['-o', 'pgid=', '-p', '1']);" },
     { kind: 'pid-as-group', file: 'lock-bash-generation-bench-4559.ts', line: 'export const ownRecord4559 = { pid: 1, pgid: process.pid };' },
     { kind: 'pid-as-group', file: 'lock-bash-generation-bench-4559.ts', line: 'export const killOwn4559 = (): void => process.kill(-process.pid, 0);' },
-    { kind: 'os-hostname', file: 'lock-bash-fault-rows-4559.ts', line: "export const host4559 = require('node:os').hostname() + os.hostname();" },
-    { kind: 'lock-now-ms', file: 'lock-bash-fault-rows-4559.ts', line: "export const reused4559 = 'pid=1\\nlstart=Thu Jan  1 00:00:00 1970\\n';" },
-    { kind: 'getuid', file: 'lock-bash-fault-rows-4559.ts', line: 'export const root4559 = process.getuid?.() === 0;' },
-    { kind: 'git-object', file: 'lock-bash-fault-rows-4559.ts', line: "export const show4559 = (): string => execFileSync('git', ['show', 'HEAD:x'], { encoding: 'utf8' });" },
-    { kind: 'git-object', file: 'lock-bash-fault-rows-4559.ts', line: "export const log4559 = 'git log --oneline -1';" },
+    { kind: 'os-hostname', file: FR, line: "export const h1_4559 = require('node:os').hostname();" },
+    { kind: 'os-hostname', file: FR, line: 'export const h2_4559 = os.hostname();' },
+    { kind: 'os-hostname', file: FR, line: "export const h3_4559 = os['hostname']();" },
+    { kind: 'os-hostname', file: FR, line: "import { hostname as h4_4559 } from 'node:os';" },
+    { kind: 'os-hostname', file: FR, line: "import {\n  hostname,\n} from 'os';" },
+    { kind: 'lock-now-ms', file: FR, line: "export const reused4559 = 'pid=1\\nlstart=Thu Jan  1 00:00:00 1970\\n';" },
+    // the env harness's fake clock in one scene does not free another function of the same file (review r1 (7))
+    { kind: 'lock-now-ms', file: 'lock-env-axes-4559.test.ts', line: "export const other4559 = (): string => 'lstart=Thu Jan  1 00:00:00 1970';" },
+    { kind: 'getuid', file: FR, line: 'export const root4559 = process.getuid?.() === 0;' },
+    { kind: 'getuid', file: FR, line: "export const root4559b = process['geteuid']?.() === 0;" },
+    { kind: 'getuid', file: FR, line: "import { isRoot as r4559 } from './lock-4288-harness';\nexport const skip4559 = (): unknown => it.skipIf(r4559);" },
+    { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nexport const n4559 = (): number => { if (isRoot) return 1; return 0; };" },
+    { kind: 'git-object', file: FR, line: "export const show4559 = (): string => execFileSync('git', ['show', 'HEAD:x'], { encoding: 'utf8' });" },
+    { kind: 'git-object', file: FR, line: "export const log4559 = 'git log --oneline -1';" },
+    { kind: 'git-object', file: FR, line: "export const cat4559 = (): string => execFileSync(\n  'git',\n  ['cat-file', '-p', 'HEAD'],\n  { encoding: 'utf8' },\n);" },
   ];
   for (const a of ADDED) {
-    it(`control: a copy with ${a.kind} added (${a.line.slice(0, 48)}…) is red`, () => {
+    it(`control: a copy with ${a.kind} added (${a.line.replace(/\n/g, ' ').slice(0, 56)}…) is red, once`, () => {
       const dir = copyDir();
+      const before = fs.readFileSync(path.join(dir, a.file), 'utf8').split('\n').length;
       fs.appendFileSync(path.join(dir, a.file), `\n${a.line}\n`);
-      const { refused } = judge(scan(dir));
-      expect(refused.length).toBeGreaterThan(0);
-      expect(refused.every((r) => r.startsWith(`${a.file}:`) && r.includes(` ${a.kind}: `))).toBe(true);
+      const { refused, stale } = judge(scan(dir));
+      const at = a.line.split('\n').findIndex((l) => !l.startsWith('import ') || a.kind === 'os-hostname');
+      expect(refused).toEqual([expect.stringMatching(new RegExp(`^${a.file.replace(/\./g, '\\.')}:${before + 1 + at} ${a.kind}: `))]);
+      expect(stale).toEqual([]);
     });
   }
 
   it('control: the same forms in comments are not hits', () => {
     const dir = copyDir();
-    const commented = ADDED.map((a) => `// ${a.line}\n/* ${a.line} */`).join('\n');
-    fs.appendFileSync(path.join(dir, 'lock-bash-fault-rows-4559.ts'), `\n${commented}\n`);
+    const commented = ADDED.map((a) => `// ${a.line.replace(/\n/g, ' ')}\n/* ${a.line} */`).join('\n');
+    fs.appendFileSync(path.join(dir, FR), `\n${commented}\n`);
     expect(judge(scan(dir))).toEqual({ refused: [], stale: [] });
+  });
+
+  it('control: an allowed line added a second time in the same file is red (counted per key, review r1 (2))', () => {
+    const dir = copyDir();
+    const f = path.join(dir, 'release-as-head-self-4559.test.ts');
+    fs.appendFileSync(f, '\nconst HOST = os.hostname();\n');
+    expect(judge(scan(dir)).refused).toEqual([expect.stringMatching(/^release-as-head-self-4559\.test\.ts:\d+ os-hostname: const HOST = os\.hostname\(\);$/)]);
+  });
+
+  it('the uid flags are read from the imported module: lock-harness-root-4559 imports isRoot from lock-4288-harness', () => {
+    expect(uidExportsOf(path.join(REPO, DIR, 'lock-4288-harness.ts'))).toEqual(['isRoot']);
+    const f = 'lock-harness-root-4559.test.ts';
+    expect(uidFlagsImported(path.join(REPO, DIR), f, fs.readFileSync(path.join(REPO, DIR, f), 'utf8'))).toEqual([{ local: 'isRoot', from: 'lock-4288-harness.ts', name: 'isRoot' }]);
   });
 
   it('control: an allowed line added a second time elsewhere is red (the list is per line, not per kind)', () => {

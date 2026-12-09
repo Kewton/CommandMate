@@ -41,9 +41,12 @@ export type ArmsRow = { [A in Axis]: (typeof AXES)[A][number] };
 export const NEUTRAL: ArmsRow = { date: 'ms', stat: 'gnu', pgid: 'group', hostname: 'short', hash: 'both', realpath: 'present' };
 
 /**
- * The environment's command → its axis (I-E2). `ps` is the pgid axis: `ps -o pgid=` is the one form whose answer
- * differs by machine in the lock (a container's 1); `-o lstart=` / `-o etime=` / `-o stat=` print the same columns
- * on procps and BSD and go to the machine's ps through the fake.
+ * The environment's command → its axis (I-E2). `ps` is the pgid axis: the group (`-o pgid=`) is the column whose answer
+ * differs by machine in the lock (a container's 1). It is read in several places — verify-run.sh's lock_obs_pgid and
+ * run_gate_attempt's raw `ps -o pgid= -p`, scripts/uat/run-lock.sh's own group (`ps -o pgid= -p $$`),
+ * scripts/agent-health/product/lib.sh's proc_pgid and the runner's `ps -U … -o pid=,pgid=,command=` — and the scenes
+ * here run lock_obs_pgid (run-lock.sh's and lib.sh's reads have no scene in this table). `-o lstart=` / `-o etime=` /
+ * `-o stat=` print the same columns on procps and BSD and go to the machine's ps through the fake.
  */
 export const COMMAND_AXIS: Readonly<Record<string, Axis>> = {
   date: 'date',
@@ -100,7 +103,9 @@ export const ROW_COUNT = KEPT_COMBOS * SCENES.length;
  *   reap             a named lock under the root (no hash) whose generation's kv record is a live pid with another
  *                    lstart and an old started_at (machine_lock_pid_identity: `ps -o lstart=` / `-o etime=` through
  *                    the fake ps, started_at read by date -j -f / date -d): reused, so the next generation is taken
- *   handoff          a named lock taken, then lock_hand_off to a group read by lock_obs_pgid (`ps -o pgid=`): pgid
+ *   handoff          a named lock taken, then the caller's way (verify-run.sh run_gate_handoff): the child is used
+ *                    as a group only when lock_obs_pgid (`ps -o pgid=`) says it leads its own group (else stage group,
+ *                    nothing handed), then lock_publish_group → lock_hand_off to that group: pgid
  */
 export const REACHED: Readonly<Record<Scene, readonly Axis[]>> = {
   acquire: ['date', 'stat', 'hostname', 'hash', 'realpath'],
@@ -123,8 +128,9 @@ export const DEFAULT_ANSWER: Readonly<Record<Scene, Record<string, string | numb
 
 /**
  * The rows whose answer differs from the default's, each with its reason (the only ones):
- *   pgid one × handoff — a group 1 is no group of the child's (`kill -- -1` is every process): lock_hand_off writes
- *   nothing and answers stage token (PR-3b request 38; the JS handOff's rule). The record keeps the holder's.
+ *   pgid one × handoff — in a container every process is in group 1, so `ps -o pgid=` of the child does not name the
+ *   child: the caller (verify-run.sh run_gate_handoff, as run-lock.sh's run_lock_set_pid) stops at stage group before
+ *   lock_hand_off — nothing is handed (no owner.h1, the <lock>'s record keeps the holder's, without a pgid).
  * (date sec does not differ here: the fake clock does not cross a second's edge within a scene, so the identity's
  * before / after reads are in one second; an observation across the edge is unknown at budget 0 — F65 — and that
  * row is S43's of lock-bash-generation-table-4559, with lock_now_ms fixed.)
@@ -132,8 +138,8 @@ export const DEFAULT_ANSWER: Readonly<Record<Scene, Record<string, string | numb
 export const DIFFERS: readonly { when: (row: ArmsRow, scene: Scene) => boolean; answer: Record<string, string | number | boolean | null>; reason: string }[] = [
   {
     when: (row, scene) => row.pgid === 'one' && scene === 'handoff',
-    answer: { rc: 0, stage: 'token', h: 0, beaconPgid: 'none' },
-    reason: 'pgid 1 is no group of the child: lock_hand_off writes nothing, stage token (PR-3b request 38)',
+    answer: { rc: 0, stage: 'group', h: 0, beaconPgid: 'none' },
+    reason: 'pgid 1 is not the child: the caller stops at stage group before lock_hand_off (run_gate_handoff, run_lock_set_pid)',
   },
 ];
 

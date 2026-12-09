@@ -41,11 +41,12 @@ export interface Arms {
 export const HOST_OF: Record<HostArm, string> = { short: 'cm4559-host', dotted: 'cm4559-host.example.test' };
 
 /**
- * The clock of the fake date: this instant (the start of a second) plus 1 ms per call of `date` made before in the
- * same scene — so a scene's reads never step back, a `sec` arm stays inside the one second for its first 999 calls,
- * and nothing waits on the machine's clock. Taken once when the file loads (an explicit value, handed to the fake).
+ * The clock of the fake date: the start of the second in which envFor was called, plus 1 ms per call of `date` made
+ * before in the same scene — so a scene's reads never step back, a `sec` arm stays inside the one second for its first
+ * 999 calls, and nothing waits on the machine's clock. Taken at each envFor (review r1 (8): per scene, not once per
+ * file — a long file never runs a scene on a clock seconds behind its files' mtimes), and handed to the fake.
  */
-export const NOW_MS = Math.floor(Date.now() / 1000) * 1000;
+export const clockStartMs = (): number => Math.floor(Date.now() / 1000) * 1000;
 
 const FIND_IN = ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin', '/sbin', '/usr/sbin'];
 /** The machine's own command `name` (the fakes hand the parts they do not fake to it), or ''. */
@@ -172,6 +173,8 @@ export interface EnvRun {
   calls: string;
   /** the host name the scene's `hostname` prints */
   host: string;
+  /** the fake clock's start (ms since the epoch) */
+  nowMs: number;
 }
 
 /**
@@ -187,9 +190,11 @@ export function envFor(p: Place, arms: Arms, bin: string, pgids: Record<number, 
   fs.writeFileSync(trace, 'if [ "${CM_T_TRACE_TOP:-}" = 1 ]; then unset CM_T_TRACE_TOP BASH_ENV; set -x; fi\n');
   const sha = machineSha();
   const host = HOST_OF[arms.hostname];
+  const nowMs = clockStartMs();
   return {
     calls,
     host,
+    nowMs,
     env: {
       PATH: bin,
       BASH_ENV: trace,
@@ -199,7 +204,7 @@ export function envFor(p: Place, arms: Arms, bin: string, pgids: Record<number, 
       CM_T_STAT_ARM: arms.stat,
       CM_T_PGID_ARM: arms.pgid,
       CM_T_HOSTNAME: host,
-      CM_T_NOW_MS: String(NOW_MS),
+      CM_T_NOW_MS: String(nowMs),
       CM_T_PGIDS: Object.entries(pgids)
         .map(([pid, g]) => `${pid}:${g}`)
         .join(' '),
