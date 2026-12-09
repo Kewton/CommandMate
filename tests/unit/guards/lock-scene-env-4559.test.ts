@@ -9,12 +9,14 @@
  *   os-hostname   os.hostname() — but the harness's one `HOST` (lock-env-axes-4559-harness.ts)
  *   lock-now-ms   a record with another lstart written by a file that runs the real lock_now_ms (neither redefines it
  *                 nor takes the env harness's fake date): the identity's etime branch then reads the machine's clock
- *   getuid        process.getuid / geteuid, and a uid flag imported from a relative module (a name it exports whose
- *                 declaration reads getuid: lock-4288-harness's `isRoot`) used in skipIf / runIf / if (a row skipped
- *                 as root is a row that never runs)
+ *   getuid        process.getuid / geteuid, and every read (the syntax tree's) of a uid flag imported from a relative
+ *                 module — a name it exports whose declaration reads getuid: lock-4288-harness's `isRoot`, by name or
+ *                 through a namespace (`h.isRoot`) — in skipIf / if, && / ||, a ternary, an alias (a row skipped as
+ *                 root is a row that never runs)
  *   git-object    a test reading git's objects or running git (`execFileSync('git', …)`, `git show|cat-file|ls-tree|
  *                 log`): CI clones at depth 1, and the repository's state is not the scene's
- *   (lock-now-ms is exempt only inside the function — the scene — that redefines lock_now_ms or calls envFor)
+ *   (lock-now-ms is exempt only inside the function — the scene — that redefines lock_now_ms in its script or calls
+ *   envFor: a call node, never an `envFor(` in a comment or a string)
  * The hits there were when this guard came are the ALLOWED list, each with its reason; its size is fixed, and it is
  * matched per key (file, kind, line's text) by count: a new hit is red, the same allowed line twice is red, and so is
  * an entry no longer hit. Controls: a copy with each refused form added alone is red, once, as its kind; the same
@@ -36,7 +38,19 @@ const FR = 'lock-bash-fault-rows-4559.ts';
 type Kind = 'ps-pgid' | 'pid-as-group' | 'os-hostname' | 'lock-now-ms' | 'getuid' | 'git-object';
 
 const LSTART_WRITTEN = /lstart=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|lstart:\s*['"`](?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/g;
-const FIXED_CLOCK = /lock_now_ms\(\)\s*\{|\benvFor\s*\(/;
+/** The bash scene's own clock: lock_now_ms redefined in the scene's script text. */
+const LOCK_NOW_MS_DEFINED = /lock_now_ms\(\)\s*\{/;
+/** Review r2 (4): a call of envFor in the function's code (a call node: never a comment's or a string's `envFor(`). */
+const callsEnvFor = (fn: ts.Node): boolean => {
+  let found = false;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'envFor') found = true;
+    else n.forEachChild(visit);
+  };
+  visit(fn);
+  return found;
+};
 
 /**
  * The rules, read over a file's whole text without its comments (a form split over lines is one match; it is hit on
@@ -45,7 +59,8 @@ const FIXED_CLOCK = /lock_now_ms\(\)\s*\{|\benvFor\s*\(/;
  * `hostname` imported from os (renamed or not), and a git call split over lines.
  */
 const RULES: { kind: Kind; re: RegExp }[] = [
-  { kind: 'ps-pgid', re: /(?<![\w.$-])ps(?:\s+|['"`]\s*,\s*\[)[^|;\n]*\bpgid\b/g },
+  // ps with a pgid word after it on its line; and (review r2 (1)) an argument list `'-o', 'pgid='` on a line of its own
+  { kind: 'ps-pgid', re: /(?<![\w.$-])ps(?:\s+|['"`]\s*,\s*\[)[^|;\n]*\bpgid\b|['"`]-o['"`]\s*,\s*['"`]pgid=/g },
   { kind: 'pid-as-group', re: /\b(?:pgid|pgrp|group)\b['"]?\s*[:=]\s*process\.pid\b|-\s*process\.pid\b/g },
   {
     kind: 'os-hostname',
@@ -213,22 +228,64 @@ export function uidExportsOf(file: string): string[] {
   return names;
 }
 
-/** I-E3 review r1 (1): the local names a file imports from a relative module that exports them as uid flags. */
-export function uidFlagsImported(dir: string, file: string, text: string): { local: string; from: string; name: string }[] {
+/**
+ * I-E3 review r1 (1), r2 (3): the uid flags a file imports from a relative module that exports them — by name
+ * (`import { isRoot as r }`: local `r`) or through a namespace (`import * as h`: local `h`, read as `h.isRoot`).
+ */
+export function uidFlagsImported(dir: string, file: string, text: string): { local: string; from: string; name: string; ns?: true }[] {
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const out: { local: string; from: string; name: string }[] = [];
+  const out: { local: string; from: string; name: string; ns?: true }[] = [];
   for (const st of sf.statements) {
     if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier) || !st.moduleSpecifier.text.startsWith('.')) continue;
     const named = st.importClause?.namedBindings;
-    if (!named || !ts.isNamedImports(named)) continue;
+    if (!named) continue;
     const mod = moduleFile(dir, st.moduleSpecifier.text);
     if (!mod) continue;
-    const flags = new Set(uidExportsOf(mod));
+    const flags = uidExportsOf(mod);
+    if (ts.isNamespaceImport(named)) {
+      for (const name of flags) out.push({ local: named.name.text, from: path.basename(mod), name, ns: true });
+      continue;
+    }
     for (const el of named.elements) {
       const name = (el.propertyName ?? el.name).text;
-      if (flags.has(name)) out.push({ local: el.name.text, from: path.basename(mod), name });
+      if (flags.includes(name)) out.push({ local: el.name.text, from: path.basename(mod), name });
     }
   }
+  return out;
+}
+
+/**
+ * Review r2 (3): every read of an imported uid flag outside its import — in a skipIf / if, inside `&&` / `||`, a
+ * ternary (`isRoot ? it.skip : it`), or an alias (`const root = isRoot`, hit where the alias reads it) — as the
+ * positions of the code (the syntax tree: a comment's or a string's name is not a read).
+ */
+export function uidFlagReads(dir: string, file: string, code: string): number[] {
+  const flags = uidFlagsImported(dir, file, code);
+  if (flags.length === 0) return [];
+  const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const plain = new Set(flags.filter((f) => !f.ns).map((f) => f.local));
+  const ns = flags.filter((f) => f.ns);
+  const out: number[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n)) return;
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && ns.some((f) => f.local === (n.expression as ts.Identifier).text && f.name === n.name.text)) {
+      out.push(n.getStart(sf));
+      return;
+    }
+    if (ts.isElementAccessExpression(n) && ts.isIdentifier(n.expression) && ts.isStringLiteralLike(n.argumentExpression)) {
+      const arg = n.argumentExpression.text;
+      if (ns.some((f) => f.local === (n.expression as ts.Identifier).text && f.name === arg)) {
+        out.push(n.getStart(sf));
+        return;
+      }
+    }
+    if (ts.isIdentifier(n) && plain.has(n.text) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) {
+      out.push(n.getStart(sf));
+      return;
+    }
+    n.forEachChild(visit);
+  };
+  visit(sf);
   return out;
 }
 
@@ -255,15 +312,10 @@ export function scan(dir: string): Hit[] {
     const sf = isTs ? ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS) : null;
     for (const m of code.matchAll(LSTART_WRITTEN)) {
       const fn = sf ? enclosingFunction(sf, m.index ?? 0) : null;
-      if (!fn || !FIXED_CLOCK.test(fn.getText(sf ?? undefined))) hit('lock-now-ms', m.index ?? 0);
+      if (!fn || !(LOCK_NOW_MS_DEFINED.test(fn.getText(sf ?? undefined)) || callsEnvFor(fn))) hit('lock-now-ms', m.index ?? 0);
     }
-    // getuid (review r1 (1)): a uid flag imported (`isRoot`) and used to skip or branch
-    if (isTs) {
-      for (const f of uidFlagsImported(dir, file, raw)) {
-        const re = new RegExp(String.raw`\b(?:skipIf|runIf)\s*\([^)]*\b${f.local}\b|\bif\s*\(\s*!?\s*${f.local}\b`, 'g');
-        for (const m of code.matchAll(re)) hit('getuid', m.index ?? 0);
-      }
-    }
+    // getuid (review r1 (1), r2 (3)): every read of a uid flag imported (`isRoot`, `h.isRoot`)
+    if (isTs) for (const pos of uidFlagReads(dir, file, code)) hit('getuid', pos);
   }
   return hits.sort((x, y) => (x.file === y.file ? x.line - y.line : x.file < y.file ? -1 : 1));
 }
@@ -315,7 +367,8 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
   });
 
   /** Every form a rule holds, each alone in its own added text (review r1 (3)): each is red, as its kind, once. */
-  const ADDED: { kind: Kind; file: string; line: string }[] = [
+  /** `at`: the added text's line the hit is on (default: its first line that is not an import, or 0 for an import's own rule). */
+  const ADDED: { kind: Kind; file: string; line: string; at?: number }[] = [
     { kind: 'ps-pgid', file: FR, line: "export const g1_4559 = (): string => require('node:child_process').execSync('ps -o pgid= -p $$', { encoding: 'utf8' });" },
     { kind: 'ps-pgid', file: FR, line: "export const g2_4559 = 'ps -p $$ -o pgid=';" },
     { kind: 'ps-pgid', file: FR, line: "export const g3_4559 = 'ps -o pid=,pgid= -p 1';" },
@@ -324,6 +377,10 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
     { kind: 'ps-pgid', file: FR, line: "export const g6_4559 = 'ps -eo pgid,pid';" },
     { kind: 'ps-pgid', file: FR, line: "export const g7_4559 = 'ps -A -o pid=,pgid=';" },
     { kind: 'ps-pgid', file: FR, line: "export const g8_4559 = (): unknown => require('node:child_process').spawnSync('ps', ['-o', 'pgid=', '-p', '1']);" },
+    // review r2 (1): the argument list alone, and a ps call whose arguments are on the next lines
+    { kind: 'ps-pgid', file: FR, line: "export const ownGroupArgs4559 = ['-o', 'pgid=', '-p', '1'];" },
+    { kind: 'ps-pgid', file: FR, line: "export const g9_4559 = (): unknown => require('node:child_process').spawnSync('ps', [\n  '-o', 'pgid=',\n  '-p', '1',\n]);", at: 1 },
+    { kind: 'ps-pgid', file: FR, line: "export const g10_4559 = (): unknown => require('node:child_process').execFileSync(\n  'ps',\n  ['-o', 'pgid=', '-p', '1'],\n);", at: 1 }, // one hit, where `'ps',` starts the match
     { kind: 'pid-as-group', file: 'lock-bash-generation-bench-4559.ts', line: 'export const ownRecord4559 = { pid: 1, pgid: process.pid };' },
     { kind: 'pid-as-group', file: 'lock-bash-generation-bench-4559.ts', line: 'export const killOwn4559 = (): void => process.kill(-process.pid, 0);' },
     { kind: 'os-hostname', file: FR, line: "export const h1_4559 = require('node:os').hostname();" },
@@ -334,10 +391,21 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
     { kind: 'lock-now-ms', file: FR, line: "export const reused4559 = 'pid=1\\nlstart=Thu Jan  1 00:00:00 1970\\n';" },
     // the env harness's fake clock in one scene does not free another function of the same file (review r1 (7))
     { kind: 'lock-now-ms', file: 'lock-env-axes-4559.test.ts', line: "export const other4559 = (): string => 'lstart=Thu Jan  1 00:00:00 1970';" },
+    // review r2 (4): an `envFor(` in a comment or a string is no call — no exemption
+    { kind: 'lock-now-ms', file: FR, line: "export const c4559 = (): string => {\n  // envFor(p, arms, bin)\n  return 'lstart=Thu Jan  1 00:00:00 1970';\n};", at: 2 },
+    { kind: 'lock-now-ms', file: FR, line: "export const s4559 = (): string[] => ['envFor(p, arms, bin)', 'lstart=Thu Jan  1 00:00:00 1970'];" },
     { kind: 'getuid', file: FR, line: 'export const root4559 = process.getuid?.() === 0;' },
     { kind: 'getuid', file: FR, line: "export const root4559b = process['geteuid']?.() === 0;" },
     { kind: 'getuid', file: FR, line: "import { isRoot as r4559 } from './lock-4288-harness';\nexport const skip4559 = (): unknown => it.skipIf(r4559);" },
     { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nexport const n4559 = (): number => { if (isRoot) return 1; return 0; };" },
+    // review r2 (3): a namespace import, inside && / ||, a ternary, an alias
+    { kind: 'getuid', file: FR, line: "import * as h4559 from './lock-4288-harness';\nexport const ns4559 = (): unknown => it.skipIf(h4559.isRoot);" },
+    { kind: 'getuid', file: FR, line: "import * as h4559 from './lock-4288-harness';\nexport const ns4559b = (): boolean => h4559['isRoot'];" },
+    { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nexport const and4559 = (x: boolean): boolean => x && isRoot;" },
+    { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nexport const or4559 = (x: boolean): boolean => isRoot || x;" },
+    { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nexport const t4559 = (): unknown => (isRoot ? it.skip : it);" },
+    { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nexport const d4559 = (): unknown => (isRoot ? describe.skip : describe);" },
+    { kind: 'getuid', file: FR, line: "import { isRoot } from './lock-4288-harness';\nconst root4559 = isRoot;\nexport const alias4559 = (): unknown => it.skipIf(root4559);" },
     { kind: 'git-object', file: FR, line: "export const show4559 = (): string => execFileSync('git', ['show', 'HEAD:x'], { encoding: 'utf8' });" },
     { kind: 'git-object', file: FR, line: "export const log4559 = 'git log --oneline -1';" },
     { kind: 'git-object', file: FR, line: "export const cat4559 = (): string => execFileSync(\n  'git',\n  ['cat-file', '-p', 'HEAD'],\n  { encoding: 'utf8' },\n);" },
@@ -348,7 +416,7 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
       const before = fs.readFileSync(path.join(dir, a.file), 'utf8').split('\n').length;
       fs.appendFileSync(path.join(dir, a.file), `\n${a.line}\n`);
       const { refused, stale } = judge(scan(dir));
-      const at = a.line.split('\n').findIndex((l) => !l.startsWith('import ') || a.kind === 'os-hostname');
+      const at = a.at ?? a.line.split('\n').findIndex((l) => !l.startsWith('import ') || a.kind === 'os-hostname');
       expect(refused).toEqual([expect.stringMatching(new RegExp(`^${a.file.replace(/\./g, '\\.')}:${before + 1 + at} ${a.kind}: `))]);
       expect(stale).toEqual([]);
     });

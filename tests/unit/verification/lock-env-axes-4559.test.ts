@@ -304,6 +304,49 @@ describe('#4559 PR-3c-1 (I-E2): the environment’s commands the lock’s bash c
   });
 });
 
+// ------------------------------------------------------------------------------------------- the hand-off's copy
+
+/**
+ * Review r2 (2): the handoff scene writes out the product's own decision (it cannot call run_gate_handoff, nor
+ * lock_publish_group, past the section the bench loads). These are the product's lines it copies, as they are in the
+ * product's files: a line that changes or goes is red here, so the scene's copy is brought along.
+ */
+export const HANDOFF_COPIED: readonly { file: string; text: string }[] = [
+  // run_gate_handoff: the child is a group only when ps says it leads one
+  { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', text: '  if [ "$(lock_obs_pgid handoff-group "$rgh_pid")" != "$rgh_pid" ]; then rgh_stage=group; fi\n' },
+  // lock_publish_group: the hand-off to the group, from this shell
+  { file: '.claude/skills/cmate-verify/scripts/verify-run.sh', text: 'lock_publish_group() { # <lock-path> <T0> <G>\n  LPG_T1="$2-g$3"\n  lock_hand_off "$1" "$2" "$$" "$3"\n  LPG_STAGE=$LHO_STAGE\n}\n' },
+  // run_lock_set_pid: the same check, stage group
+  {
+    file: 'scripts/uat/run-lock.sh',
+    text: '    if [ "$(lock_obs_pgid handoff-group "$pgid")" != "$pgid" ]; then\n        RUN_LOCK_ERROR="run-lock: pid $pgid does not lead a process group of its own"\n        RUN_LOCK_STAGE=group\n',
+  },
+];
+
+/** The copied lines not found as they are in the product's files under `root`. */
+export const handoffCopyGone = (root: string): string[] =>
+  HANDOFF_COPIED.filter((c) => !fs.readFileSync(path.join(root, c.file), 'utf8').includes(c.text)).map((c) => `${c.file}: ${c.text.split('\n')[0].trim()}`);
+
+describe('#4559 PR-3c-1: the hand-off scene’s copy of the product’s decision is the product’s', () => {
+  it('every copied line is in the product’s file as it is', () => {
+    expect(handoffCopyGone(REPO)).toEqual([]);
+  });
+  for (const c of HANDOFF_COPIED) {
+    it(`control: a copy of ${c.file} with one character changed in “${c.text.split('\n')[0].trim().slice(0, 40)}…” is red`, () => {
+      const root = copySources();
+      const f = path.join(root, c.file);
+      const text = fs.readFileSync(f, 'utf8');
+      const at = text.indexOf(c.text) + c.text.indexOf('handoff-group') + 'handoff'.length;
+      expect(text.indexOf(c.text)).toBeGreaterThanOrEqual(0);
+      // one character: handoff-group → handoff_group, or (lock_publish_group) "$$" → "$!" (split / join: no `$` patterns)
+      const changed = c.text.includes('handoff-group') ? text.slice(0, at) + '_' + text.slice(at + 1) : text.split(c.text).join(c.text.split('"$$"').join('"$!"'));
+      expect(changed).not.toBe(text);
+      fs.writeFileSync(f, changed);
+      expect(handoffCopyGone(root)).toEqual([`${c.file}: ${c.text.split('\n')[0].trim()}`]);
+    });
+  }
+});
+
 // ------------------------------------------------------------------------------------------- I-E1: the controls
 
 /** The fields of an observation that differ from the oracle's: answer, arms.<axis>, called.<command>, strays. */
