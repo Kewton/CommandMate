@@ -12,6 +12,9 @@
 import { describe, it, expect } from 'vitest';
 import { SETUP_GUIDE } from '../../../../src/cli/docs/setup-guide';
 
+/** What Stage 3 must say about the range of stages that need a registered repository (C4, and its negative control). */
+const STAGE3_RANGE = /Before Stages 3 to 7/;
+
 /** The text of one `## ` section, from its heading to the next `## `. */
 function section(heading: string): string {
   const start = SETUP_GUIDE.indexOf(`\n## ${heading}`);
@@ -48,7 +51,7 @@ describe('the setup guide pairs the phone after the CLI stages', () => {
   it('says a repository is registered in the browser before Stages 3 to 7', () => {
     const add = section('Stage 3: Add a second agent');
 
-    expect(add).toMatch(/Before Stages 3 to 7/);
+    expect(add).toMatch(STAGE3_RANGE);
     expect(add).toContain('**Repositories → Add Repository**');
   });
 
@@ -58,6 +61,6 @@ describe('the setup guide pairs the phone after the CLI stages', () => {
 
     expect(old).not.toBe(add);
     expect(old).toMatch(/Before Stages 3 to 6/);
-    expect(old).not.toMatch(/Before Stages 3 to 7/);
+    expect(old).not.toMatch(STAGE3_RANGE);
   });
 });
