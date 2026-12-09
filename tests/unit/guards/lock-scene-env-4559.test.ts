@@ -21,11 +21,12 @@
  *   fixed-sleep    R1 a bare `sleep <n>` (each match: a poll's `do sleep n` and a kept `sleep n &` are not hits)
  *   js-sleep       R2 an awaited `setTimeout(r, <n>)`, a sync spawn of sleep, outside any loop; Atomics.wait anywhere
  *   clock-deadline R3 `$(( $(date +%s|lock_now_sec|lock_now_ms) + X ))` with X not a number or under FAR (3600 s)
- *   scene-budget   R4 a product's `<NAME>_SEC=<n>` or lock_wait_head's budget, above 0 and under FAR, in a scene
+ *   scene-budget   R4 a product's `<NAME>_SEC=<n>` (quoted too) or lock_wait_head's budget, above 0 and under FAR,
+ *                  in a scene; a `CM_VERIFY_TEST_<NAME>_SEC: 'n'` of a test's env (r3 N4)
  *   wait-discarded R5 `await until(…)` / `await untilOr(…)` as a statement (what it waited for thrown away)
  *   fixed-hold     R6 `holdMs: <n>` under 60 s (the outer timeout: a longer hold is held until the test stops it)
  *   (R3 and R4 are exempt in a scene — the string — with its own clock: lock_now_ms / lock_now_sec / date redefined
- *   in it, or a const of the file that does taken into it)
+ *   in it, or a const of the file that does taken into it — r3 N1: only the clock the knob is read against, KNOB_CLOCKS)
  * The hits there were when this guard came are the ALLOWED list, each with its reason; its size is fixed, and it is
  * matched per key (file, kind, line's text) by count: a new hit is red, the same allowed line twice is red, and so is
  * an entry no longer hit. Controls: a copy with each refused form added alone is red, once, as its kind; the same
@@ -69,6 +70,25 @@ const FAR_MS = FAR_SEC * 1000;
 const HOLD_FAR_MS = 60_000;
 /** A scene's own clock: lock_now_ms / lock_now_sec / date redefined as a shell function in its text. */
 const CLOCK_DEFINED = /\b(?:lock_now_ms|lock_now_sec|date)\(\)\s*\{/;
+/** The clocks a text redefines. */
+const clocksIn = (text: string): Set<string> => new Set([...text.matchAll(/\b(lock_now_ms|lock_now_sec|date)\(\)\s*\{/g)].map((m) => m[1]));
+/**
+ * r3 N1: the clock each knob is read against in the product — only that clock redefined frees the knob:
+ * lock_wait_head's budget against lock_now_ms (its deadline in ms), HANDOFF_SETTLE_SEC against run-lock.sh's
+ * `date +%s`, the drain's KILL_GRACE_SEC / LOCK_KILL_WAIT_SEC against lock_now_sec (itself `date +%s`). A knob not in
+ * the table has no clock here: it is never freed. R3's deadlines are read against their own clock.
+ */
+const KNOB_CLOCKS: Readonly<Record<string, readonly string[]>> = {
+  lock_wait_head: ['lock_now_ms'],
+  HANDOFF_SETTLE_SEC: ['date'],
+  KILL_GRACE_SEC: ['lock_now_sec', 'date'],
+  LOCK_KILL_WAIT_SEC: ['lock_now_sec', 'date'],
+};
+const DEADLINE_CLOCKS: Readonly<Record<string, readonly string[]>> = {
+  'date +%s': ['date'],
+  lock_now_sec: ['lock_now_sec', 'date'],
+  lock_now_ms: ['lock_now_ms'],
+};
 /**
  * R1: a bare fixed `sleep <n>` in a scene — not a poll's body (`do sleep n`) nor a process kept alive (`sleep n &`, its
  * redirections before the `&` too).
@@ -79,10 +99,13 @@ const ATOMICS_WAIT = /\bAtomics\s*\.\s*wait\s*\(/g;
 /** R3: a deadline `$(( $(<clock>) + X ))`. */
 const CLOCK_DEADLINE = /\$\(\(\s*\$\((date \+%s|lock_now_ms|lock_now_sec)\)\s*\+\s*([^)\s]+)\s*\)\)/g;
 /**
- * R4: a product's time knob (`<NAME>_SEC=<n>`) or lock_wait_head's budget set in a scene, above 0 (a budget of 0 runs
- * out at its first check whatever the clock does: it stands in for no order).
+ * R4: a product's time knob (`<NAME>_SEC=<n>`, the value quoted or not: r3 N4) or lock_wait_head's budget set in a
+ * scene, and (r3 N4) a knob handed through the env of a test (`CM_VERIFY_TEST_<NAME>_SEC: 'n'` — never freed: the
+ * product reads it against its real clock) — above 0 (a budget of 0 runs out at its first check whatever the clock
+ * does: it stands in for no order). Group 1 the knob, 2 the value.
  */
-const SCENE_BUDGET = /\b[A-Z][A-Z0-9_]*_SEC=(\d+)\b|\block_wait_head\s+\S+\s+(\d+)\b/g;
+const SCENE_BUDGET = /\b([A-Z][A-Z0-9_]*_SEC)=(?:"(\d+)"|'(\d+)'|(\d+)\b)|\b(lock_wait_head)\s+\S+\s+(\d+)\b/g;
+const ENV_BUDGET = /\b(CM_VERIFY_TEST_[A-Z0-9_]*_SEC)['"]?\s*:\s*(?:'(\d+)'|"(\d+)"|`(\d+)`|(\d+)\b)/g;
 /** R6: a fixed hold. */
 const FIXED_HOLD = /\bholdMs\s*:\s*([\d_]+)/g;
 const num = (t: string): number | null => (/^\d[\d_]*$/.test(t) ? Number(t.replace(/_/g, '')) : null);
@@ -398,17 +421,18 @@ export function uidFlagReads(dir: string, file: string, code: string): number[] 
 const isStringNode = (n: ts.Node): boolean => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateExpression(n);
 
 /**
- * R3 / R4: whether the string (template) around `pos` is a scene with its own clock — its text redefines lock_now_ms /
- * lock_now_sec / date, or it takes a const of the file whose value does (`${COUNTED_CLOCK}`).
+ * R3 / R4: the clocks the string (template) around `pos` redefines — in its text, or through a const of the file it
+ * takes whose value does (`${COUNTED_CLOCK}`). r3 N1: the caller frees a knob only when its own clock is among them.
  */
-function clockedAt(sf: ts.SourceFile): (pos: number) => boolean {
-  const clockConsts = new Set<string>();
+function clocksAt(sf: ts.SourceFile): (pos: number) => Set<string> {
+  const clockConsts = new Map<string, Set<string>>();
   const collect = (n: ts.Node): void => {
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && CLOCK_DEFINED.test(n.initializer.getText(sf))) clockConsts.add(n.name.text);
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && CLOCK_DEFINED.test(n.initializer.getText(sf)))
+      clockConsts.set(n.name.text, clocksIn(n.initializer.getText(sf)));
     n.forEachChild(collect);
   };
   collect(sf);
-  return (pos: number): boolean => {
+  return (pos: number): Set<string> => {
     let str: ts.Node | null = null;
     const visit = (n: ts.Node): void => {
       if (pos < n.getStart(sf) || pos >= n.getEnd()) return;
@@ -417,9 +441,11 @@ function clockedAt(sf: ts.SourceFile): (pos: number) => boolean {
     };
     visit(sf);
     const s = str as ts.Node | null;
-    if (!s) return false;
-    if (CLOCK_DEFINED.test(s.getText(sf))) return true;
-    return ts.isTemplateExpression(s) && s.templateSpans.some((t) => ts.isIdentifier(t.expression) && clockConsts.has(t.expression.text));
+    if (!s) return new Set();
+    const out = clocksIn(s.getText(sf));
+    if (ts.isTemplateExpression(s))
+      for (const t of s.templateSpans) if (ts.isIdentifier(t.expression)) for (const c of clockConsts.get(t.expression.text) ?? []) out.add(c);
+    return out;
   };
 }
 
@@ -500,16 +526,26 @@ export function scan(dir: string): Hit[] {
     // getuid (review r1 (1), r2 (3)): every read of a uid flag imported (`isRoot`, `h.isRoot`)
     if (isTs) for (const pos of uidFlagReads(dir, file, code)) hit('getuid', pos);
     // #4559 PR-3c-2 r2: the time windows — each match judged alone (R1: one line may hold a poll's sleep and a bare one)
-    const clocked = sf ? clockedAt(sf) : (): boolean => CLOCK_DEFINED.test(code);
+    const clocksOf = sf ? clocksAt(sf) : (): Set<string> => clocksIn(code);
+    /** r3 N1: freed only by one of the clocks the knob is read against */
+    const clocked = (pos: number, clocks: readonly string[] | undefined): boolean => {
+      const have = clocksOf(pos);
+      return (clocks ?? []).some((c) => have.has(c));
+    };
     for (const m of code.matchAll(FIXED_SLEEP)) hitEach('fixed-sleep', m.index ?? 0);
     for (const m of code.matchAll(CLOCK_DEADLINE)) {
       const x = num(m[2]);
       const far = m[1] === 'lock_now_ms' ? FAR_MS : FAR_SEC;
-      if ((x === null || x < far) && !clocked(m.index ?? 0)) hitEach('clock-deadline', m.index ?? 0);
+      if ((x === null || x < far) && !clocked(m.index ?? 0, DEADLINE_CLOCKS[m[1]])) hitEach('clock-deadline', m.index ?? 0);
     }
     for (const m of code.matchAll(SCENE_BUDGET)) {
-      const x = Number(m[1] ?? m[2]);
-      if (x > 0 && x < FAR_SEC && !clocked(m.index ?? 0)) hitEach('scene-budget', m.index ?? 0);
+      const knob = m[1] ?? m[5];
+      const x = Number(m[2] ?? m[3] ?? m[4] ?? m[6]);
+      if (x > 0 && x < FAR_SEC && !clocked(m.index ?? 0, KNOB_CLOCKS[knob])) hitEach('scene-budget', m.index ?? 0);
+    }
+    for (const m of code.matchAll(ENV_BUDGET)) {
+      const x = Number(m[2] ?? m[3] ?? m[4] ?? m[5]);
+      if (x > 0 && x < FAR_SEC) hitEach('scene-budget', m.index ?? 0);
     }
     for (const m of code.matchAll(ATOMICS_WAIT)) hitEach('js-sleep', m.index ?? 0);
     for (const m of code.matchAll(FIXED_HOLD)) if ((num(m[1]) ?? 0) < HOLD_FAR_MS) hitEach('fixed-hold', m.index ?? 0);
@@ -626,6 +662,15 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
     { kind: 'scene-budget', file: FR, line: "export const b3_4559 = 'lock_wait_head \"$R/q\" 2 || :';" },
     // a clock redefined in another string frees no other scene
     { kind: 'scene-budget', file: FR, line: "export const b4_4559 = ['lock_now_sec() { echo 1; }', 'LOCK_KILL_WAIT_SEC=2; lock_drain_group 1 0'];" },
+    // r3 N1: a clock redefined that the knob does not read frees nothing (the review's two forms)
+    { kind: 'scene-budget', file: FR, line: "export const b5_4559 = 'date() { echo 1; }; lock_wait_head \"$R/q\" 2 || :';" },
+    { kind: 'scene-budget', file: FR, line: "export const b6_4559 = 'lock_now_ms() { echo 1; }; HANDOFF_SETTLE_SEC=5; run_lock_abort_settle $C a';" },
+    { kind: 'clock-deadline', file: FR, line: "export const d5_4559 = 'lock_now_sec() { echo 1; }; end=$(( $(lock_now_ms) + 5000 ))';" },
+    // r3 N4: the knob quoted, and through a test's env
+    { kind: 'scene-budget', file: FR, line: "export const b7_4559 = 'KILL_GRACE_SEC=\"1\"; lock_drain_group 1 0';" },
+    { kind: 'scene-budget', file: FR, line: "export const b8_4559 = \"LOCK_KILL_WAIT_SEC='2'; lock_drain_group 1 0\";" },
+    { kind: 'scene-budget', file: FR, line: "export const b9_4559 = { CM_VERIFY_TEST_KILL_GRACE_SEC: '1' };" },
+    { kind: 'scene-budget', file: FR, line: "export const b10_4559 = { 'CM_VERIFY_TEST_KILL_WAIT_SEC': 2 };" },
     { kind: 'wait-discarded', file: FR, line: 'export const u1_4559 = async (): Promise<void> => { await until(() => true, 1000); };' },
     { kind: 'wait-discarded', file: FR, line: 'export const u2_4559 = async (b: unknown): Promise<void> => { await untilOr(b, () => true, 5000); };' },
     { kind: 'fixed-hold', file: FR, line: 'export const o1_4559 = { holdMs: 1500, timeoutMs: 2000 };' },
@@ -650,6 +695,8 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
       "export const k3_4559 = 'lock_child_wait g a $(( $(date +%s) + 3600 )) $$; x=$(( $(lock_now_ms) + 3600000 ))';",
       "export const k4_4559 = 'HANDOFF_SETTLE_SEC=3600; lock_wait_head q 0; PRODUCT_LOCK_GUARD_BUDGET_SEC=0';",
       "export const k5_4559 = 'lock_now_sec() { echo 1; }; KILL_GRACE_SEC=2; end=$(( $(lock_now_sec) + 5 ))';",
+      "export const k12_4559 = 'lock_now_ms() { echo 1; }; lock_wait_head q 2; date() { echo 1; }; HANDOFF_SETTLE_SEC=5';",
+      "export const k13_4559 = { CM_VERIFY_TEST_KILL_GRACE_SEC: '0', CM_VERIFY_TEST_KILL_WAIT_SEC: '3600' };",
       "const CLK_4559 = 'date() { echo 1; }';",
       'export const k6_4559 = `${CLK_4559} lock_child_wait g a $(( $(date +%s) + 1 )) $$; LOCK_KILL_WAIT_SEC=2`;',
       'export const k7_4559 = { holdMs: 60_000 };',

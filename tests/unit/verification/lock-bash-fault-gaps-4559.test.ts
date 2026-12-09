@@ -71,6 +71,7 @@ import {
   keptNeedsName,
   lockAfter,
   CHILD_AFTER,
+  HANDOFF_WAITS,
   CHILD_BEFORE,
   drainFirst,
   WAIT_NO_GO,
@@ -131,6 +132,8 @@ const rgaProbe = (r: Run): { child0: string; child: string; drain: string } => (
   child: /\bchild=(\S+)/.exec(r.result)?.[1] ?? '?',
   drain: /\bdrain=(\S+)/.exec(r.result)?.[1] ?? '?',
 });
+/** r3 N3: the scene's `waits=` (ok, or the waits for an event that ran out of their bound). */
+const waitsOf = (r: Run): string => /\bwaits=(\S+)/.exec(r.result)?.[1] ?? '?';
 /** The gate's answer read from a run: `R=<status> <code> <held|free>` and the stage stderr names. */
 const gateOf = (r: Run): GateAnswer & { held: boolean } => {
   const [status, code, h] = r.result.split(' ');
@@ -249,6 +252,7 @@ describe('#4559 PR-3c-2 G2: the gate under the lock', () => {
       // what the end kept (the <lock>, an open generation) is named — but for the two (point, value) pairs (S-1)
       const kept = got.held || summaryOf(b.disk).some((d) => / open$/.test(d));
       if (kept && keptNeedsName(point, code) && !KEPT_NAMED.test(b.err)) out.push('kept, not named');
+      if (waitsOf(b) !== HANDOFF_WAITS) out.push(`waits ${waitsOf(b)}`);
       if (entry === 'rga_handoff_fail') {
         // M2: the child's lasting group alive before, gone after the failure (before the scene's clean-up), the drain's first step
         const x = rgaProbe(b);

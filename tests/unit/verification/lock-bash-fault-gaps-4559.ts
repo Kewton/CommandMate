@@ -44,14 +44,38 @@ const R = (v: string): string => `echo "R=${v}"`;
  * failure path's `wait` on a child that waits for a far deadline is a hang, not an answer).
  */
 export const LASTING = 'sleep 300 & LS=$!';
+/**
+ * r3 N3: the scenes' waits for an event are bounded by count under the outer 60 s (600 × 0.05 s); one that runs out
+ * goes on and names itself in `__to` — the answer's `waits=` (the oracle's HANDOFF_WAITS), red as an answer, not a
+ * time-out.
+ */
+const BOUND = 600;
+const waitFor = (cond: string, name: string): string =>
+  `__i=0; while ! { ${cond}; } && [ $__i -lt ${BOUND} ]; do sleep 0.05; __i=$((__i+1)); done; [ $__i -lt ${BOUND} ] || __to="$__to,${name}"`;
+/**
+ * The child (not lasting): its pauses between reads counted in <log>.polls — a `sleep` of its own shell, run after each
+ * read of its parent that did not withdraw (r3 N2: the scene's releaser waits for a read, not a time).
+ */
+const COUNT_POLLS = 'sleep() { printf \'.\\n\' >> "$L.polls"; command sleep "$@"; }; ';
 const gatePre = (lasting = false): string =>
   [
     HANDOFF_LOAD,
     `lock_acquire x 0 || { ${R('setup')}; exit 0; }`,
-    'T0=$LOCK_TOKEN; RGA_LOCK_PATH=$LOCK_PATH; rga_lock_token=$LOCK_TOKEN; L="$CM_VERIFY_LOCK_ROOT/gate"; rga_start=$(date +%s)',
-    `set -m; ( ${lasting ? `LS=; ${LASTING}; echo "$LS" > "$L.lasting.t"; mv "$L.lasting.t" "$L.lasting"; ` : ''}${lasting ? 'lock_handoff_wait "$L.go" "$L.ack" 0 || { : > "$L.withdrew"; exit 125; }' : 'lock_handoff_wait "$L.go" "$L.ack" $(( $(date +%s) + 3600 )) || exit 125'}; exit 0 ) >/dev/null 2>&1 & P=$!; set +m`,
-    ...(lasting ? ['__i=0; while [ ! -e "$L.lasting" ] && [ $__i -lt 2000 ]; do sleep 0.05; __i=$((__i+1)); done; LS=$(cat "$L.lasting" 2>/dev/null)'] : []),
+    'T0=$LOCK_TOKEN; RGA_LOCK_PATH=$LOCK_PATH; rga_lock_token=$LOCK_TOKEN; L="$CM_VERIFY_LOCK_ROOT/gate"; rga_start=$(date +%s); __to=',
+    `set -m; ( ${lasting ? `LS=; ${LASTING}; echo "$LS" > "$L.lasting.t"; mv "$L.lasting.t" "$L.lasting"; ` : COUNT_POLLS}lock_handoff_wait "$L.go" "$L.ack" ${lasting ? '0' : '$(( $(date +%s) + 3600 ))'} || { : > "$L.withdrew"; exit 125; }; exit 0 ) >/dev/null 2>&1 & P=$!; set +m`,
+    ...(lasting ? [`${waitFor('[ -e "$L.lasting" ]', 'lasting')}; LS=$(cat "$L.lasting" 2>/dev/null)`] : []),
   ].join('\n');
+/**
+ * r3 N2: run_gate_handoff's body held at its seam `published` (lock_test_pause, after the publish, before its signal)
+ * until the child has read its parent once after fault_on (two more pauses of its own: a whole read between) or has
+ * withdrawn (<log>.withdrew) — then let go. Whether the child reads before the body signals is the scene's order, not a
+ * race. A body that ends before the seam (a failure earlier) lets the releaser end too (<log>.bodydone).
+ */
+const POLLS = '$(cat "$L.polls" 2>/dev/null | wc -l)';
+const RELEASE_PUBLISHED = [
+  'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:published"',
+  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ] || [ -e "$L.bodydone" ]', 'published')}; if [ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ]; then n0=${POLLS}; ${waitFor(`[ -e "$L.withdrew" ] || [ ${POLLS} -ge $((n0 + 2)) ]`, 'child-read')}; fi; [ -z "$__to" ] || echo "$__to" > "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/published.go" ) >/dev/null 2>&1 & RL=$!`,
+].join('; ');
 /** Whether the lasting process is there (a real kill -0 to its pid, not the observers: never injected). */
 const LASTING_LIVES = 'if [ -n "$LS" ] && command kill -0 "$LS" 2>/dev/null; then echo alive; else echo gone; fi';
 /**
@@ -59,11 +83,13 @@ const LASTING_LIVES = 'if [ -n "$LS" ] && command kill -0 "$LS" 2>/dev/null; the
  * waited, the group read with the drain's own predicate until it is empty: an event, bounded by count). The drain's
  * first read then follows the group's end in the scene's order, not in time.
  */
-const KILL_REAPED =
-  'kill() { command kill "$@"; __k=$?; if [ "$*" = "-s KILL -- -$P" ]; then wait "$P" 2>/dev/null; __i=0; while command kill -0 -- "-$P" 2>/dev/null && [ $__i -lt 2000 ]; do sleep 0.05; __i=$((__i+1)); done; fi; return $__k; }';
-/** As run_gate_attempt after the gate: its go / ack / mark removed; the answer is the status, the code and the <lock>. */
+const KILL_REAPED = `kill() { command kill "$@"; __k=$?; if [ "$*" = "-s KILL -- -$P" ]; then wait "$P" 2>/dev/null; ${waitFor('! command kill -0 -- "-$P" 2>/dev/null', 'reap')}; fi; return $__k; }`;
+/**
+ * As run_gate_attempt after the gate: its go / ack / mark removed; the answer is the status, the code and the <lock>,
+ * then the extra probes and `waits=` (ok, or the waits that ran out: r3 N3).
+ */
 const gatePost = (extra = ''): string =>
-  `command kill -9 -- -$P 2>/dev/null; wait $P 2>/dev/null; rm -rf "$L.go" "$L.ack" "$L.timedout" "$L.lasting" "$L.withdrew"; [ -d "$RGA_LOCK_PATH" ] && H=held || H=free; ${R(`$RGA_STATUS $RGA_CODE $H${extra}`)}`;
+  `command kill -9 -- -$P 2>/dev/null; wait $P 2>/dev/null; [ ! -e "$L.relto" ] || __to="$__to$(cat "$L.relto")"; rm -rf "$L.go" "$L.ack" "$L.timedout" "$L.lasting" "$L.withdrew" "$L.polls" "$L.relto" "$L.bodydone"; [ -d "$RGA_LOCK_PATH" ] && H=held || H=free; W=\${__to#,}; ${R(`$RGA_STATUS $RGA_CODE $H${extra} waits=\${W:-ok}`)}`;
 /** A live group of the scene's own for a hand-off (a sleep that leads its group), stopped at the end. */
 const GROUP_PRE = 'set -m; sleep 30 & CH=$!; set +m';
 const GROUP_POST = 'kill -9 -- -$CH 2>/dev/null; wait $CH 2>/dev/null';
@@ -82,7 +108,7 @@ export const HANDOFF_SCENES: Readonly<Record<string, Scene>> = {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `${gatePre()}\nfault_on; run_gate_handoff g 30 "$L" "$P"\n${gatePost()}`,
+    bash: `${gatePre()}\nfault_on; ${RELEASE_PUBLISHED}\nrun_gate_handoff g 30 "$L" "$P"; : > "$L.bodydone"; wait $RL\n${gatePost()}`,
   },
   // the gate's failure after the publish: the stage the body names when its signal could not be made. The child's group
   // holds a lasting process (r1 M2): its pid read before the failure (child0, the probe's positive control: r2 C-N2) and
@@ -92,7 +118,7 @@ export const HANDOFF_SCENES: Readonly<Record<string, Scene>> = {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `${gatePre(true)}\nlock_publish_group "$RGA_LOCK_PATH" "$T0" "$P"; [ -z "$LPG_STAGE" ] || { ${R('setup $LPG_STAGE')}; exit 0; }\n__i=0; while [ ! -e "$L.withdrew" ] && [ $__i -lt 2000 ]; do sleep 0.05; __i=$((__i+1)); done\nC0=$(${LASTING_LIVES}); CM_VERIFY_TEST_DRAIN_LOG="$CM_VERIFY_TEST_HANDOFF_DIR/drain.log"\n${KILL_REAPED}\nfault_on; rga_handoff_fail signal "$P" "" "$RGA_LOCK_PATH" "$T0" "$LPG_T1"\nC1=$(${LASTING_LIVES}); DN=$(head -n 1 "$CM_VERIFY_TEST_DRAIN_LOG" 2>/dev/null); DN=\${DN:-none}\n${gatePost(' child0=$C0 child=$C1 drain=$DN')}`,
+    bash: `${gatePre(true)}\nlock_publish_group "$RGA_LOCK_PATH" "$T0" "$P"; [ -z "$LPG_STAGE" ] || { ${R('setup $LPG_STAGE')}; exit 0; }\n${waitFor('[ -e "$L.withdrew" ]', 'withdrew')}\nC0=$(${LASTING_LIVES}); CM_VERIFY_TEST_DRAIN_LOG="$CM_VERIFY_TEST_HANDOFF_DIR/drain.log"\n${KILL_REAPED}\nfault_on; rga_handoff_fail signal "$P" "" "$RGA_LOCK_PATH" "$T0" "$LPG_T1"\nC1=$(${LASTING_LIVES}); DN=$(head -n 1 "$CM_VERIFY_TEST_DRAIN_LOG" 2>/dev/null); DN=\${DN:-none}\n${gatePost(' child0=$C0 child=$C1 drain=$DN')}`,
   },
   lock_publish_group: {
     load: 'core',

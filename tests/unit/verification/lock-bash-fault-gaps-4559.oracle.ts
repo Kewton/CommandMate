@@ -94,6 +94,11 @@ export const keptNeedsName = (point: string, code: string): boolean => !UNNAMED_
  * stopped the child), and the drain that follows finds it empty at its first step — but where the injected value is the
  * drain's own read of the group failing (`group`, an errno but ESRCH: it cannot judge the group empty, and signals).
  */
+/**
+ * r3 N3: the scenes' waits for an event (the child's lasting pid, its withdrawal, the group's reaping, the body's seam
+ * and the child's read) all came — none ran out of its bound (a run that names one is red as an answer).
+ */
+export const HANDOFF_WAITS = 'ok';
 export const CHILD_BEFORE = 'alive';
 export const CHILD_AFTER = 'gone';
 export const drainFirst = (point: string, code: string): string => (point === 'group' && code !== 'ESRCH' ? 'term-sent' : 'empty');
