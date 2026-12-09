@@ -168,3 +168,10 @@ export function envAxesOracle(row: ArmsRow, scene: Scene): Obs {
   const differ = DIFFERS.find((d) => d.when(row, scene));
   return { answer: { ...(differ ? differ.answer : DEFAULT_ANSWER[scene]) }, arms: armsOf(row, scene), called: calledOf(row, scene), strays: [] };
 }
+
+/** The oracle as the table's mouth calls it: a row of the axes and `scene`. */
+export function envAxesTableOracle(row: Readonly<Record<string, unknown>>): Obs {
+  const arms = {} as Record<Axis, string>;
+  for (const a of AXIS_NAMES) arms[a] = String(row[a]);
+  return envAxesOracle(arms as ArmsRow, row.scene as Scene);
+}

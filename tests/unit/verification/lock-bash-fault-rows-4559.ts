@@ -17,9 +17,9 @@ import { loadKvCodec } from './lock-bash-fault-kv-4559';
 import { acquireRunLock } from '../../../src/lib/agent-health/run-lock';
 import { afterEach } from 'vitest';
 import { liveGroup, reapStarted } from './lock-bash-generation-bench-4559';
+import { HOST } from './lock-env-axes-4559-harness';
 
 export const REPO = path.resolve(__dirname, '../../..');
-const HOST = os.hostname();
 /** a pid past any pid_max: dead for kill -0 (bash) and process.kill (JS) */
 export const DEAD = 2147480001;
 const core = lockSync as unknown as Record<string, (...a: unknown[]) => unknown>;
@@ -283,7 +283,7 @@ function normField(key: string, v: string | undefined, known: Set<string>, preVa
     return m[2] ? `${t}-g<pid>` : t;
   }
   if (f === 'pid' || f === 'pgid') return v === self ? 'self' : /^\d+$/.test(v) ? 'pid' : v;
-  if (f === 'host') return v === os.hostname() ? '<host>' : v;
+  if (f === 'host') return v === HOST ? '<host>' : v;
   // a caller's token inside any other value (an end's text: `released <token>`) is read as the token is
   return v.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, 'caller').replace(/\b\d+-\d+-\d+\b/g, 'caller');
 }

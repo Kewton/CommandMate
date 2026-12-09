@@ -30,6 +30,7 @@ import {
   ROW_COUNT,
   SCENES,
   envAxesOracle,
+  envAxesTableOracle,
   keptCombo,
   type ArmsRow,
   type Axis,
@@ -148,7 +149,7 @@ const handle = defineTableTest<Obs>({
   name: '#4559 PR-3c-1: the env axes of the lock bash — each arm runs its line, the answer is the default’s but for the reasoned rows',
   axes,
   exclude: [{ when: (row) => !keptCombo(armsOfRow(row) as unknown as ArmsRow), reason: 'the rows run are the default, one axis away from it, and every pair of date × pgid (the contract’s decision)' }],
-  oracle: (row) => envAxesOracle(armsOfRow(row) as unknown as ArmsRow, row.scene as Scene),
+  oracle: envAxesTableOracle,
   run: (row) => observe(row.scene as Scene, armsOfRow(row)),
 });
 
