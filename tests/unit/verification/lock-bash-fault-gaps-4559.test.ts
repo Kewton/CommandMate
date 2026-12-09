@@ -250,10 +250,12 @@ describe('#4559 PR-3c-2 G3: every loop passed twice', () => {
     expect(items).toHaveLength(LOOP_COUNT);
     expect(items.length).toBe(ENUM().loops.length);
   });
-  const copy = instrumentedCopy(items);
-  afterAll(() => copy.dispose());
+  // made in the row that runs the scenes (a run filtered by -t makes none, so nothing is left behind)
+  let copy: ReturnType<typeof instrumentedCopy> | null = null;
+  afterAll(() => copy?.dispose());
   const runs: Array<LoopTicks & { why: string }> = [];
   it('every scene runs on the instrumented copy', () => {
+    copy = instrumentedCopy(items);
     for (const s of LOOP_SCENES) runs.push({ id: s.id, why: s.why, ticks: runLoopScene(copy.dir, s) });
     expect(runs).toHaveLength(LOOP_SCENES.length);
   }, 300_000);
