@@ -179,7 +179,7 @@ To close the way in later: \`commandmate remote stop\`. The server keeps running
 
 Goal: a second agent CLI, for example Command Code or Codex, can work in one of the person's repositories through CommandMate.
 
-Before Stages 3 to 6: CommandMate needs at least one of the person's repositories registered. The CLI cannot register one; the person does it in the browser, under **Repositories → Add Repository**.
+Before Stages 3 to 7: CommandMate needs at least one of the person's repositories registered. The CLI cannot register one; the person does it in the browser, under **Repositories → Add Repository**.
 
 ### Check
 
