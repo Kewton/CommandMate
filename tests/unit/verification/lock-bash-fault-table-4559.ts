@@ -274,3 +274,45 @@ export function censusTable(acc: CensusAcc): { table: Record<string, string[]>; 
   const table = Object.fromEntries([...acc].sort().map(([p, a]) => [p, [...a.comps].sort()]));
   return { table, gaps: [...acc.values()].flatMap((a) => a.gaps) };
 }
+/**
+ * P3 (PR-3c-2): the census against the pinned one over every path — a pinned path no row took (`not on any row`), a path
+ * the rows took that is not pinned, and per path the components more (+) or fewer (−). `skip`: pinned paths a table has
+ * no rows of by design (not asked to be on a row).
+ */
+export function censusDiff(table: Readonly<Record<string, readonly string[]>>, pinned: Readonly<Record<string, readonly string[]>>, skip: readonly string[] = []): string[] {
+  const out: string[] = [];
+  for (const [p, comps] of Object.entries(pinned)) {
+    if (skip.includes(p)) continue;
+    const t = table[p];
+    if (!t) {
+      out.push(`not on any row: ${p}`);
+      continue;
+    }
+    for (const c of t) if (!comps.includes(c)) out.push(`${p}: +${c}`);
+    for (const c of comps) if (!t.includes(c)) out.push(`${p}: -${c}`);
+  }
+  for (const p of Object.keys(table)) if (!(p in pinned)) out.push(`not pinned: ${p}`);
+  return out.sort();
+}
+
+/**
+ * PR-3c-2 (G4): the fault table's covers, made from its rows (entry × point) — never written by hand. A row covers the
+ * items of the contract's table (lock-bash-generation-items-4559.json; a static item aside) whose text has the row's
+ * point among its words (a word: letters, digits and hyphens).
+ */
+export function faultRowCovers(items: ReadonlyArray<{ id: string; kind: string; text: string }>, pairs: ReadonlyArray<{ entry: string; point: string }>): Record<string, string[]> {
+  const words = items.filter((i) => i.kind !== 'static').map((i) => ({ id: i.id, words: new Set(i.text.toLowerCase().match(/[a-z0-9]+(?:-[a-z0-9]+)*/g) ?? []) }));
+  const out: Record<string, string[]> = {};
+  for (const { entry, point } of pairs) {
+    const ids = words.filter((w) => w.words.has(point)).map((w) => w.id);
+    if (!ids.length) continue;
+    const key = `${entry} ${point}`;
+    out[key] = [...new Set([...(out[key] ?? []), ...ids])].sort();
+  }
+  return out;
+}
+/** The fault table's rows as a source of the contract's matching (matchItems): one per (entry, point) that covers. */
+export const faultCoverSource = (covers: Readonly<Record<string, readonly string[]>>): { where: string; rows: { id: string; covers: string[] }[] } => ({
+  where: 'lock-bash-fault-table-4559',
+  rows: Object.entries(covers).map(([id, c]) => ({ id, covers: [...c] })),
+});

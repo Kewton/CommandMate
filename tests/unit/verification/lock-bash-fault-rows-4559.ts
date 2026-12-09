@@ -1058,8 +1058,16 @@ function freshBase(tag: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `lock-bash-fault-${tag}-`));
 }
 
+/**
+ * PR-3c-2 (G6): what a column of the heavy table adds to a run — env on top of the run's own (the env axes' fake
+ * commands, a seam's pause), and a look at the base before it is removed (the seams reached).
+ */
+export interface RunOpts {
+  env?: (base: string) => Record<string, string>;
+  inspect?: (base: string) => void;
+}
 /** One bash run of `scene` with `spec` (CM_VERIFY_TEST_OBS_FAULT_FILE, written by fault_on where the entry starts). */
-export function runBashScene(scene: Scene, spec: string): Run {
+export function runBashScene(scene: Scene, spec: string, opts: RunOpts = {}): Run {
   const b = freshBase('b');
   try {
     const root = path.join(b, 'locks');
@@ -1088,6 +1096,7 @@ export function runBashScene(scene: Scene, spec: string): Run {
         CM_T_REPO: REPO,
         CM_RUN_LOCK_DIR: path.join(root, 'x.lock'),
         PRODUCT_BASE: root,
+        ...(opts.env?.(b) ?? {}),
       },
       encoding: 'utf8',
       timeout: 60_000,
@@ -1115,6 +1124,7 @@ export function runBashScene(scene: Scene, spec: string): Run {
       /unknown:([a-z0-9-]+):([A-Z]+)/.exec(r.stderr);
     const now = diskState(root, lock, known);
     const rawNow = rawState(b);
+    opts.inspect?.(b);
     return {
       result,
       unknown: u ? `${u[1]} ${u[2]}` : null,
@@ -1974,26 +1984,36 @@ export function exclusivePoints(): Set<string> {
  * Redirect 27 (3), 29 F4: the observers that have no absent answer, read from their bodies — one whose body (or an
  * observer it reads through, as lock_obs_record through lock_obs_owner) neither answers `absent` nor reads ENOENT.
  */
-export function noAbsentObservers(): string[] {
+export function noAbsentObservers(texts: readonly string[] = enumFileTexts()): string[] {
   const bodies = new Map<string, string>();
-  for (const rel of Object.values(ENUM_FILES))
-    for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(/^(lock_obs_[a-z0-9_]+)\(\) \{([\s\S]*?)^\}/gm)) bodies.set(m[1], (bodies.get(m[1]) ?? '') + m[2]);
+  for (const t of texts) for (const m of t.matchAll(/^(lock_obs_[a-z0-9_]+)\(\) \{([\s\S]*?)^\}/gm)) bodies.set(m[1], (bodies.get(m[1]) ?? '') + m[2]);
   const hasAbsent = (n: string, seen: ReadonlySet<string>): boolean => {
     const b = bodies.get(n) ?? '';
     if (/\babsent\b|\bENOENT\b/.test(b)) return true;
     return [...b.matchAll(/\b(lock_obs_[a-z0-9_]+)\b/g)].some((c) => c[1] !== n && bodies.has(c[1]) && !seen.has(c[1]) && hasAbsent(c[1], new Set([...seen, n])));
   };
-  return [...bodies.keys()].filter((n) => !hasAbsent(n, new Set())).sort();
+  // P3 (PR-3c-2): an observer no line gives a point (lock_obs_owner_fail <errno>, lock_obs_record_gen) is not one that reads a point
+  const given = new Set<string>();
+  for (const t of texts) for (const m of t.matchAll(POINT_CALL)) given.add(m[1]);
+  return [...bodies.keys()].filter((n) => given.has(n) && !hasAbsent(n, new Set())).sort();
 }
+/**
+ * P3 (PR-3c-2): an observer's call with its literal point — on the same line (`[ \t]`, never across a line end: the word
+ * after a call that takes no point, `lock_obs_record_gen` then `if` on the next line, is no point).
+ */
+export const POINT_CALL = /\b(lock_obs_[a-z0-9_]+)[ \t]+([a-z][a-z0-9-]*)\b/g;
+/** The four enumerated files' texts. */
+export const enumFileTexts = (): string[] => Object.values(ENUM_FILES).map((rel) => fs.readFileSync(path.join(REPO, rel), 'utf8'));
 /** The points those observers read: an ENOENT there is an unknown, not a thing not there. */
 let noAbsentCache: Set<string> | null = null;
-export function noAbsentPoints(): Set<string> {
-  if (noAbsentCache) return noAbsentCache;
+export function noAbsentPoints(texts?: readonly string[]): Set<string> {
+  if (noAbsentCache && !texts) return noAbsentCache;
+  const tx = texts ?? enumFileTexts();
+  const obs = new Set(noAbsentObservers(tx));
   const out = new Set<string>();
-  const obs = noAbsentObservers().join('|');
-  const re = new RegExp(`\\b(?:${obs})\\s+([a-z][a-z0-9-]*)\\b`, 'g');
-  for (const rel of Object.values(ENUM_FILES)) for (const m of fs.readFileSync(path.join(REPO, rel), 'utf8').matchAll(re)) out.add(m[1]);
-  return (noAbsentCache = out);
+  for (const t of tx) for (const m of t.matchAll(POINT_CALL)) if (obs.has(m[1])) out.add(m[2]);
+  if (!texts) noAbsentCache = out;
+  return out;
 }
 export function valueClass(point: string, code: string): ValueClass {
   if (code === 'ENOENT') return noAbsentPoints().has(point) ? 'unknown' : 'absent';
@@ -2833,6 +2853,8 @@ export function stderrObserved(r: FaultRow, b: Run): boolean {
 /** The components a row observes on its path. */
 export function observedComponents(r: FaultRow, b: Run, p: JudgePath | null): ObsComponent[] {
   const out: ObsComponent[] = [...BASE_COMPONENTS];
+  // P3 (PR-3c-2): a line of no class (outside locks/, or a name no class reads) is a component too, where the row has one
+  if (b.disk.some((d) => diskClassOf(d) === 'other')) out.push('disk:other');
   if (stderrObserved(r, b)) out.push('stderr');
   if (p === 'read-again again' || p === 'withdrawn') out.push('reach');
   return out;

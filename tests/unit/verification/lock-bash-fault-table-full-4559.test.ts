@@ -10,7 +10,7 @@ import path from 'node:path';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { BASH_SCENARIOS, heavyOnlyRuleIds, REPO, runRow } from './lock-bash-fault-rows-4559';
 import { CENSUS, HEAVY_REGISTRY } from './lock-bash-fault-registry-4559';
-import { addCensus, censusTable, effectiveRules, registryDiff, rowKey, rowVerdict, tableRows, type CensusAcc } from './lock-bash-fault-table-4559';
+import { addCensus, censusDiff, censusTable, effectiveRules, registryDiff, rowKey, rowVerdict, tableRows, type CensusAcc } from './lock-bash-fault-table-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -46,7 +46,8 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
   it('redirect 29 (1): the census at every k — no gap, each path as pinned (CENSUS)', () => {
     const { table, gaps } = censusTable(census);
     expect(gaps).toEqual([]);
-    for (const [p, comps] of Object.entries(table)) expect(comps, p).toEqual(CENSUS[p]);
+    // P3 (PR-3c-2): every pinned path, not only the paths the rows took (a path no row reaches any more is red)
+    expect(censusDiff(table, CENSUS)).toEqual([]);
   });
   it('redirect 28 (2): each heavy-only rule took effect on its pinned rows (HEAVY_REGISTRY; more, fewer or none is red)', () => {
     expect(registryDiff(HEAVY_REGISTRY, hits)).toEqual([]);

@@ -73,12 +73,6 @@ const RULES: { kind: Kind; re: RegExp }[] = [
 /** The ALLOWED hits: file, kind, the line's text (trimmed) and why it stays. */
 export const ALLOWED: readonly { file: string; kind: Kind; text: string; reason: string }[] = [
   {
-    file: 'lock-bash-fault-enum-4559.ts',
-    kind: 'git-object',
-    text: "out = execFileSync('git', ['grep', '-l', '-w', n, '--', 'scripts', '.claude/skills'], { cwd: repo, encoding: 'utf8' });",
-    reason: "the enumeration's `git grep` of the functions' other users: PR-3c-2's to replace (the contract of 3c-1 leaves it)",
-  },
-  {
     file: 'lock-bash-fault-kv-4559.test.ts',
     kind: 'os-hostname',
     text: "host: { bashVar: 'LPO_HOST', ts: (r) => (r.host === os.hostname() ? '<self>' : r.host), bash: (v) => v },",
@@ -151,7 +145,7 @@ export const ALLOWED: readonly { file: string; kind: Kind; text: string; reason:
     reason: 'root は 0555 に書けるので EACCES の行は作れない。skippedRows で数える',
   },
 ];
-export const ALLOWED_COUNT = 13;
+export const ALLOWED_COUNT = 12;
 
 /** The one sanctioned os.hostname(): the env harness's HOST. */
 const SANCTIONED = { file: path.basename(HARNESS), kind: 'os-hostname' as Kind, text: 'export const HOST = os.hostname();' };
