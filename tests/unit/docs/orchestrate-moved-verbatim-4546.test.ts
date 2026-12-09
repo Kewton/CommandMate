@@ -214,7 +214,7 @@ export const ALLOWED_NEW: ReadonlyArray<{ line: string; why: string }> = [
 export const MOVED: ReadonlyArray<Moved> = [
   {
     from: "team.md §6-8",
-    text: "「次のレビューで指摘が出なければ」という条件つきの最短を予測として伝えない。残りの往復の見込み（台帳と整合性レビューの記録から）× 1 往復の時間（verify の待ち＋実行＋レビュー）で幅を出し、最短と見込みを分けて書く。分かっている制約（夜の計測・期限・1 人のリーダーを通る直列・CI の不安定）は最初から入れる。見通しを変えたら、何が外れたかを 1 行添える。なぜ: 条件が外れるたびに終わりが延び、後ろ倒しに見えた",
+    text: "「次のレビューで指摘が出なければ」という条件つきの最短を予測として伝えない。残りの往復の見込み（台帳と整合性レビューの記録から）× 1 往復の時間（レビューと指摘の処分。正式な検証は処分が閉じた後の 1 回なので往復に入れず、最後に verify の待ち＋実行を 1 回足す）で幅を出し、最短と見込みを分けて書く。分かっている制約（夜の計測・期限・1 人のリーダーを通る直列・CI の不安定）は最初から入れる。見通しを変えたら、何が外れたかを 1 行添える。なぜ: 条件が外れるたびに終わりが延び、後ろ倒しに見えた",
     to: "docs/orchestrate/verify-queue.md",
     heading: "見通しを実績の率で幅を出す",
   },
@@ -313,6 +313,7 @@ export const ORIGINAL_LINE_HASHES: ReadonlySet<string> = new Set([
   '199e8e18a18e3d21',
   '1ac96ec0822cd300',
   '1b3ae2d93cdb0e8d',
+  '1bb3bfd1e2be3db0',
   '1e294675e70e8a21',
   '1eb32014560852a7',
   '203142c1992f6bb7',
@@ -345,7 +346,6 @@ export const ORIGINAL_LINE_HASHES: ReadonlySet<string> = new Set([
   '5afdc3d243ac7feb',
   '5c8495b24541522d',
   '5da34d8835b7ed3f',
-  '607f3d7438aa4cec',
   '628b352d9f93c490',
   '6370705c0758c04f',
   '64e729183258d44f',
