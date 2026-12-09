@@ -8,7 +8,18 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
-import { BASH_SCENARIOS, HOLDING_KEPT, discoverySpec, handOffScene, runBashScene, runJsScene, summaryOf, type HandOffInput } from './lock-bash-fault-rows-4559';
+import {
+  BASH_SCENARIOS,
+  HOLDING_KEPT,
+  discoverySpec,
+  handOffRowScene,
+  handOffScene,
+  runBashScene,
+  runJsScene,
+  runRow,
+  summaryOf,
+  type HandOffInput,
+} from './lock-bash-fault-rows-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -17,6 +28,10 @@ const ROWS: Array<{ name: string; input: HandOffInput }> = [
   { name: 'pgid 0', input: { pid: 'self', pgid: '0' } },
   { name: 'pgid x', input: { pid: 'self', pgid: 'x' } },
   { name: 'pid x', input: { pid: 'x', pgid: 'live' } },
+  // redirect 40 (review 4): an empty pid / pgid — the `''` arm of each case (run-lock's `case "$pid$pgid"` lets an empty
+  // pid through when the pgid is a decimal: this row is what stops it)
+  { name: 'pid empty', input: { pid: '', pgid: 'live' } },
+  { name: 'pgid empty', input: { pid: 'self', pgid: '' } },
 ];
 
 describe('redirect 38: lock_hand_off hands to a decimal pid and a group above 1 only (the JS handOff)', () => {
@@ -42,5 +57,41 @@ describe('redirect 38: lock_hand_off hands to a decimal pid and a group above 1 
     expect(summaryOf(b.disk)).toEqual(HOLDING_KEPT);
     expect(b.disk.filter((d) => /owner\.h\d|caller-g/.test(d))).toEqual([]);
     expect(b.tmpNew).toEqual([]);
+  });
+});
+
+describe('redirect 40: a row gives its bash and its JS one group, taken once (not again when the sleep has ended)', () => {
+  const groupLives = (g: number): boolean => {
+    try {
+      process.kill(-g, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  it('a scene keeps the group it was made with: the group ended before the runs, the bash and the JS are given that value', async () => {
+    const sc = handOffScene({ pid: 'self', pgid: 'live' });
+    const g = Number(sc.given.pgid);
+    expect(g).toBeGreaterThan(1);
+    process.kill(-g, 'SIGKILL');
+    const end = Date.now() + 5000;
+    while (groupLives(g) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    expect(groupLives(g)).toBe(false);
+    expect(sc.bash).toContain(`lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" $$ ${g};`);
+    const b = runBashScene(sc, discoverySpec());
+    const j = runJsScene(sc, null);
+    expect(sc.jsGiven).toEqual({ pid: process.pid, pgid: g });
+    expect([b.result, j.result], b.err).toEqual(['ok', 'ok']);
+  });
+  it('the table’s scene is made anew when a row starts (runRow): within the row its bash and its JS were given the same group', () => {
+    const first = runRow({ entry: 'lock_hand_off', point: 'handoff-token', k: 1, code: 'EIO' });
+    const a = handOffRowScene();
+    expect(BASH_SCENARIOS.lock_hand_off.bash).toBe(a.bash);
+    expect(first.js).not.toBeNull();
+    expect(a.jsGiven?.pgid).toBe(Number(a.given.pgid));
+    runRow({ entry: 'lock_hand_off', point: 'handoff-token', k: 1, code: 'EIO' });
+    const b = handOffRowScene();
+    expect(b).not.toBe(a);
+    expect(b.jsGiven?.pgid).toBe(Number(b.given.pgid));
   });
 });

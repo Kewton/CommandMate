@@ -525,6 +525,8 @@ export interface Scene {
   bash: string;
   /** an acquisition's release, run after the entry (R2: the own `.owner-<token>` left by owner-unlink goes with it) */
   release?: string;
+  /** redirect 40: called when a row starts (runRow) — a scene whose inputs are taken once per row takes them here */
+  newRow?: () => void;
   /** the JS counterpart (ENTRY_MAP), on its own copy; `arm` starts the injection, as fault_on does */
   js?: (
     root: string,
@@ -664,24 +666,47 @@ export interface HandOffInput {
   pid: 'self' | string;
   pgid: 'live' | string;
 }
-/** The lock_hand_off scene with `input` (the table's scene is { pid: 'self', pgid: 'live' }). */
-export function handOffScene(input: HandOffInput): Scene {
-  const bashArg = (v: string, self: string): string => (v === 'self' ? self : v === 'live' ? String(handGroup()) : `'${v}'`);
+/** Redirect 40: a lock_hand_off scene with the values it gives, fixed when it is made (the bash's text; the JS's last call). */
+export interface HandOffScene extends Scene {
+  /** what the bash is given: `$$` for self, the group's decimal for live, else the quoted text */
+  given: { pid: string; pgid: string };
+  /** what its JS was last given (null before its JS ran) */
+  jsGiven: { pid: unknown; pgid: unknown } | null;
+}
+/**
+ * The lock_hand_off scene with `input` (the table's scene is { pid: 'self', pgid: 'live' }). Redirect 40: `live` is taken
+ * once, here — the scene's bash and JS give the same group for as long as the scene is used, even when the sleep has
+ * ended in between (a long row: the heavy table runs a row's bash and JS, and its judgement's runs, seconds apart).
+ */
+export function handOffScene(input: HandOffInput): HandOffScene {
+  const group = input.pid === 'live' || input.pgid === 'live' ? handGroup() : 0;
+  const bashArg = (v: string, self: string): string => (v === 'self' ? self : v === 'live' ? String(group) : `'${v}'`);
   // the JS is given what the bash is: a number where the text is a decimal, else the text itself
-  const jsArg = (v: string, self: number): unknown => (v === 'self' ? self : v === 'live' ? handGroup() : /^\d+$/.test(v) ? Number(v) : v);
-  return {
+  const jsArg = (v: string, self: number): unknown => (v === 'self' ? self : v === 'live' ? group : /^\d+$/.test(v) ? Number(v) : v);
+  const given = { pid: bashArg(input.pid, '$$'), pgid: bashArg(input.pgid, '') };
+  const scene: HandOffScene = {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    get bash(): string {
-      return `lock_acquire x 0 || { ${R('setup')}; exit 0; }; fault_on; lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" ${bashArg(input.pid, '$$')} ${bashArg(input.pgid, '')}; ${R('${LHO_STAGE:-ok}')}`;
-    },
+    bash: `lock_acquire x 0 || { ${R('setup')}; exit 0; }; fault_on; lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" ${given.pid} ${given.pgid}; ${R('${LHO_STAGE:-ok}')}`,
+    given,
+    jsGiven: null,
     js: jsHeld((h) => {
-      const r = h.handOff(jsArg(input.pid, process.pid) as number, jsArg(input.pgid, 0) as number);
+      const pid = jsArg(input.pid, process.pid);
+      const pgid = jsArg(input.pgid, 0);
+      scene.jsGiven = { pid, pgid };
+      const r = h.handOff(pid as number, pgid as number);
       return { result: r.ok ? 'ok' : (r.stage ?? 'failed'), unknown: null };
     }),
   };
+  return scene;
 }
+/**
+ * Redirect 40: the table's lock_hand_off scene of the row now running — made anew when a row starts (runRow, through the
+ * scene's newRow), so a row's bash, its JS and the runs of its judgement give one group; made on first use elsewhere.
+ */
+let handOffRow: HandOffScene | null = null;
+export const handOffRowScene = (fresh = false): HandOffScene => (fresh || !handOffRow ? (handOffRow = handOffScene({ pid: 'self', pgid: 'live' })) : handOffRow);
 
 export const BASH_SCENARIOS: Record<string, Scene> = {
   // -------------------------------------------------------------------- core: the verify gate's section
@@ -749,7 +774,18 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
       return { ...r, result: ['released', 'kept', 'none'].includes(r.result) ? 'rc0' : 'rc1' };
     }),
   },
-  lock_hand_off: handOffScene({ pid: 'self', pgid: 'live' }),
+  lock_hand_off: {
+    load: 'core',
+    tokens: [],
+    prepare: () => {},
+    newRow: () => void handOffRowScene(true),
+    get bash(): string {
+      return handOffRowScene().bash;
+    },
+    get js(): Scene['js'] {
+      return handOffRowScene().js;
+    },
+  },
   lock_cleanup_on_exit: {
     load: 'core',
     tokens: [],
@@ -1696,6 +1732,7 @@ export interface RowResult {
 
 /** Runs one row (bash, and the JS where the entry has a pair and the row's rule compares with it) and checks it. */
 export function runRow(r: FaultRow): RowResult {
+  BASH_SCENARIOS[r.entry].newRow?.();
   const sc = BASH_SCENARIOS[r.entry];
   const b = runBashScene(sc, `${discoverySpec()} ${r.point}#${r.k}=${r.code}`);
   const f: RowFailure[] = [];
