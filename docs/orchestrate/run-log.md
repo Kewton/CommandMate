@@ -25,7 +25,7 @@ M の `verify` が `fail` なら、下の W の古い `ok` では通らない。
 precheck の行は、その HEAD の作業の HEAD を毎回書き直す（`workHead` の無い precheck の行は、同じ HEAD の前の行の `workHead` を消して HEAD 自身とする）。
 同じ HEAD の `ok` を再利用するのは、記録の `workHead` が今の規則の答えと同じときだけ（前の版が判定できないマージに `workHead=W` を書いた行は再利用せず、precheck をやり直して書き直す）。
 `merge-pr.mjs` は 6-2 の refresh の後に作業の HEAD を決め直し、`verify` / `review` / `findings` をその HEAD で照合し直す（判定できない refresh は自身の記録が要り、push せず止まる）。
-そのとき `merge=fail` を refresh の HEAD（M）で記録し、計算した作業の HEAD も書く（M 自身なら書かない。衝突しない refresh なら W のまま）ので、`status` の `next` は M の `verify` を指す（#4085）。
+そのとき `merge=fail` を refresh の HEAD（M）で記録し、計算した作業の HEAD も書く（M 自身なら書かない。衝突しない refresh なら W のまま）ので、`status` の `next` は M の `review` を指す（#4085）。
 Unit Tests を待つかも、照合した作業の HEAD の `verify` で決める。
 `--head` / `--work-head` は **`git rev-parse HEAD` の 40 桁の SHA だけ**を受け付ける（短い SHA は exit 2 で拒否。`publish-pr.mjs` が 40 桁で記録を探すため、短い SHA で書くと「記録が無い」と読まれる、#3664）。すでに記録された 7 桁の行は `status` が読める。
 この規則は `publish-pr.mjs` / `merge-pr.mjs` の止まる条件と同じ関数（`unmetStage`）なので、再開先と公開側の判定はずれない。
@@ -101,7 +101,7 @@ node scripts/orchestrate/run-log.mjs append --run-dir "workspace/orchestration/r
 ```
 
 ```bash
-# 3-3: 待機と検証。ログは runs/$DATE/wait-<issue>[-<item>].log
+# 3-3: 待機と検証。ログは runs/$DATE/wait-<issue>[-<item>].log。review の段がある Issue は 5-2b の処分が閉じた後に流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）
 while IFS="$(printf '\t')" read -r issue WT AGENT TASK_ID MODEL COL6 REST <&3; do
   ITEM=; case "$COL6" in item=?*) ITEM=${COL6#item=} ;; esac   # item= で始まらない 6 列目（旧い run のラベル）は item 無し
   ITEM_ARGS=(); [ -z "$ITEM" ] || ITEM_ARGS=(--item "$ITEM")

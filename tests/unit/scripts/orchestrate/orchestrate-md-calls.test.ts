@@ -86,7 +86,7 @@ describe('6-1-1 checks through precheck.mjs before the PR', () => {
 
   it('keeps the PR ahead of the slow gates', () => {
     const body = section('6-1-1');
-    expect(body).toContain('verify（3-3）→ review（5-2b）→ findings（5-3）→ precheck → PR → CI');
+    expect(body).toContain('review（5-2b）→ findings（5-3）→ verify（3-3）→ precheck → PR → CI');
     expect(body).toContain('CI と並走させる');
   });
 });

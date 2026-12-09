@@ -302,6 +302,13 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 
 サブエージェントやワーカーがファイルを書いている worktree で `git stash push`（特に `--include-untracked`）をしない。作業ツリーが HEAD に戻った瞬間にエージェントが自分の差分だけを書き込み、コンパイルできないファイルができ、pop も綺麗に戻らない。基準と比べたいときは `git show HEAD:<file>` か別の worktree で測る。どうしても要るなら全エージェントの完了を待ち、戻すときは `git checkout stash@{0} -- <paths>`（untracked は `git show stash@{0}^3:<path>`）で戻して件数を確かめてから drop する。stash の出力を `/dev/null` に捨てない。
 
+## 3-4 失敗したゲートの読み方
+
+（本文中の「3-4」は orchestrate.md の節）
+
+`wait --verify` のログの `GATE <id> FAIL` 行で失敗したゲートを読んでもよい。
+`--task` を付けずに `verify "$WT"` を再実行すると、task に紐づかない別の run になり、全ゲートが走る（scope は SKIP・env-clean は「ベースライン無し」）ので、ここでは再実行しない。
+
 ## 3-1 モデルの確認結果ごとの扱い
 
 - `model ok`: そのまま 3-2 へ
@@ -341,7 +348,7 @@ build-cli,build-server,lint,lint-sh,build,typecheck,integration,unit
 この send は `launch-worker.mjs` を通さない。動いているワーカーへの 1 往復の指示で、モデルは起動時に固定済み・契約も作り直さないため。
 
 修正指示は**契約を作り直さない**（契約は Issue 単位の宣言であり、1往復の指摘ではない）。
-指示の反映は、3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。
+指示の反映は、3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 
 ## 4-3 隣の Issue のファイルに及んだ差分
 

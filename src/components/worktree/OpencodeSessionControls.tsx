@@ -109,6 +109,17 @@
  * raw body, which the operator-facing sentence deliberately does not.
  *
  * Success is untouched: nothing is announced when a call is accepted.
+ *
+ * ## The page's gate (Issue #4398 a3)
+ *
+ * The session's run (`new`・`list`・`fork` — `list` moves opencode's TUI too), the share and the unshare are
+ * operations of the worktree page: each press takes its token (`beginHandoffPageOperation`, before the
+ * share's confirm) and goes through the page's gate (`fetchForHandoffPage`). Refused — another entry of the
+ * page took a 401, or the page was made again — nothing happens: nothing is sent, the confirm is not asked,
+ * nothing is pending, no failure is shown, the share state is not read again. The share checks the press's
+ * token once more after its confirm: a 401 taken while the confirm was open leaves everything as it was
+ * (the earlier failure too). The earlier failure is cleared when the press starts, as before #4398. The
+ * share state's read (`refreshShare`) is a read and is not gated. Outside a worktree page (no owner) the same `fetch`.
  */
 
 'use client';
@@ -117,6 +128,13 @@ import React, { memo, useCallback, useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { Check, Copy, GitFork, Link2, Link2Off, ListTree, MessageSquarePlus } from 'lucide-react';
 import { Button, Spinner, useConfirm } from '@/components/ui';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { ShowToast } from '@/types/markdown-editor';
 import type { OpencodeShareState } from '@/types/opencode-share';
@@ -171,6 +189,8 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
 }: OpencodeSessionControlsProps) {
   const t = useTranslations('worktree.opencodeSession');
   const confirm = useConfirm();
+  // Issue #4398 (a3): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [share, setShare] = useState<OpencodeShareState | null>(null);
   /**
@@ -261,14 +281,22 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
 
   const run = useCallback(
     async (action: OpencodeSessionAction) => {
+      // Issue #4398 (a3): the press's token, checked before anything is drawn.
+      const pressed = beginHandoffPageOperation(handoffOwner);
+      if (!pressed.mayStart()) return;
       setPending(action);
       setFailure(null);
       try {
-        const response = await fetch(`/api/worktrees/${worktreeId}/opencode/session`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, instanceId: target }),
-        });
+        const response = await fetchForHandoffPage(
+          handoffOwner,
+          `/api/worktrees/${worktreeId}/opencode/session`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, instanceId: target }),
+          },
+          handoffPageOperationOptions(pressed)
+        );
         if (!response.ok) {
           const detail = (await response.json().catch(() => ({}))) as RouteFailure;
           console.error(
@@ -291,16 +319,22 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
           void refreshShare();
         }
       } catch (error) {
+        // Not sent (the gate refused it after the press): nothing happened.
+        if (isHandoffPageOperationRefused(error)) return;
         console.error('[OpencodeSessionControls] request error:', error);
         notifyFailure(t('errorRequestFailed'));
       } finally {
         setPending(null);
       }
     },
-    [worktreeId, target, onActionComplete, refreshShare, notifyFailure, failureReason, t]
+    [worktreeId, target, onActionComplete, refreshShare, notifyFailure, failureReason, t, handoffOwner]
   );
 
   const onShare = useCallback(async () => {
+    // Issue #4398 (a3): the press's token, checked before the confirm; a 401 taken while confirming is the
+    // gate's to refuse (the press's registration decides).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     const ok = await confirm({
       title: t('shareConfirmTitle'),
       description: t('shareConfirmBody'),
@@ -310,15 +344,22 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
       variant: 'danger',
     });
     if (!ok) return;
+    // Issue #4398 (a3): a 401 taken while the confirm was open — nothing happens (the earlier failure stays).
+    if (!pressed.mayStart()) return;
 
     setPending('share');
     setFailure(null);
     try {
-      const response = await fetch(`/api/worktrees/${worktreeId}/opencode/share`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instanceId: target }),
-      });
+      const response = await fetchForHandoffPage(
+        handoffOwner,
+        `/api/worktrees/${worktreeId}/opencode/share`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ instanceId: target }),
+        },
+        handoffPageOperationOptions(pressed)
+      );
       const detail = (await response.json().catch(() => ({}))) as RouteFailure & {
         url?: string;
       };
@@ -340,20 +381,27 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
       setCopied(false);
       void refreshShare();
     } catch (error) {
+      // Not sent (the gate refused it after the press): nothing was published.
+      if (isHandoffPageOperationRefused(error)) return;
       console.error('[OpencodeSessionControls] share request error:', error);
       notifyFailure(t('errorRequestFailed'));
     } finally {
       setPending(null);
     }
-  }, [confirm, t, worktreeId, target, refreshShare, notifyFailure, failureReason]);
+  }, [confirm, t, worktreeId, target, refreshShare, notifyFailure, failureReason, handoffOwner]);
 
   const onUnshare = useCallback(async () => {
+    // Issue #4398 (a3): the press's token, checked before anything is drawn.
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setPending('unshare');
     setFailure(null);
     try {
-      const response = await fetch(
+      const response = await fetchForHandoffPage(
+        handoffOwner,
         `/api/worktrees/${worktreeId}/opencode/share?instance=${encodeURIComponent(target)}`,
-        { method: 'DELETE' }
+        { method: 'DELETE' },
+        handoffPageOperationOptions(pressed)
       );
       if (!response.ok) {
         const detail = (await response.json().catch(() => ({}))) as RouteFailure;
@@ -370,12 +418,14 @@ export const OpencodeSessionControls = memo(function OpencodeSessionControls({
       setCopied(false);
       void refreshShare();
     } catch (error) {
+      // Not sent (the gate refused it after the press): the link is still up, as it was.
+      if (isHandoffPageOperationRefused(error)) return;
       console.error('[OpencodeSessionControls] unshare request error:', error);
       notifyFailure(t('errorRequestFailed'));
     } finally {
       setPending(null);
     }
-  }, [worktreeId, target, refreshShare, notifyFailure, failureReason, t]);
+  }, [worktreeId, target, refreshShare, notifyFailure, failureReason, t, handoffOwner]);
 
   const onCopy = useCallback(async () => {
     if (publishedUrl === null) return;

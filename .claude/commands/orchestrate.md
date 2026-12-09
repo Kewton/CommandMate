@@ -265,7 +265,7 @@ RUN_ISSUES=<最小>-<最大>     # run の Issue の範囲（例 3477-3481）。
 mkdir -p workspace/orchestration/runs/$DATE
 ```
 
-**run の記録**（#3477）: 各 Issue の段（`contract` / `send` / `verify` / `review`（5-2b）/ `findings`（5-3）/ `precheck` / `pr` / `ci` / `merge`。
+**run の記録**（#3477）: 各 Issue の段（`contract` / `send` / `review`（5-2b）/ `findings`（5-3）/ `verify` / `precheck` / `pr` / `ci` / `merge`。
 この順が run の順で、整合性レビューと指摘の処置は PR の前、CI はゲートと並走（6-1-1））が終わるたびに、`scripts/orchestrate/run-log.mjs` で 1 行を追記する。置き場所は `workspace/orchestration/runs/$DATE/run-$RUN_ISSUES.jsonl`。
 記録の中身（1 行の項目）と `status` の `next` の決まり（作業の HEAD と公開する HEAD・`skip` の扱い・`--work-head`）は、HEAD を重ねたコミットを手で記録するときと、再開先が思ったものと違うときに docs/orchestrate/run-log.md#1-5-記録の中身と-next-の決まり を読む。
 **同じ Issue の PR が 2 本以上ある run は、3-1 の送信から 6-2 のマージまで全段に同じ `--item` を渡す**（tasks.tsv の 6 列目に `item=<名前>` と明示する。列の数では分けず、6 列目にラベルを書いた旧い run は `item` 無しのまま再開する。#3883）。各段の雛形は docs/orchestrate/run-log.md#1-5-work-item-の-run-の呼び出し を読む。
@@ -276,7 +276,7 @@ mkdir -p workspace/orchestration/runs/$DATE
 node scripts/orchestrate/run-log.mjs append --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" \
   --issue <N> --stage verify --result ok --head <sha> --duration-sec <秒>
 node scripts/orchestrate/run-log.mjs status --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES"
-# → #<N>  reached=verify  next=review  head=<sha>  send=ok verify=ok  (review: no result for <sha>)   （次に行う段が next）
+# → #<N>  reached=send  next=review  head=<sha>  send=ok verify=ok  (review: no result for <sha>)   （次に行う段が next）
 ```
 
 実行計画を `workspace/orchestration/runs/$DATE/plan.md` に出力：
@@ -849,8 +849,7 @@ RUN_ID=$(commandmatedev verify history --worktree "$WT" --limit 1 --json | jq -r
 commandmatedev verify show "$RUN_ID" --json | jq '.gates[] | select(.status != "passed") | {gateId, status, logTail}'
 ```
 
-`wait --verify` のログの `GATE <id> FAIL` 行で失敗したゲートを読んでもよい。
-`--task` を付けずに `verify "$WT"` を再実行すると、task に紐づかない別の run になり、全ゲートが走る（scope は SKIP・env-clean は「ベースライン無し」）ので、ここでは再実行しない。
+失敗したゲートの読み方は docs/orchestrate/workers.md#3-4-失敗したゲートの読み方 を読む。
 
 **先に、不合格がワーカー起因かを判定する。** 再指示と切替の回数に数えるのは、ワーカー起因の不合格だけである。
 
@@ -862,6 +861,8 @@ exit 20 を受けたら docs/orchestrate/exit-codes.md#3-4-20-の対応 を読�
 
 **再指示の後の裁定は `wait --verify` ではなく、`wait` → `verify --task` の 2 段で行う。** 担当によらず `wait-verify.mjs` で行う
 （Command Code は再指示の送信後の完了の合図を確かめてから検証する）。
+
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 
 ```bash
 SENT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # 再指示の send の直前に取る
@@ -946,6 +947,8 @@ commandmatedev send <worktree-id> "設計書の以下の点を修正してくだ
 
 この send は `launch-worker.mjs` を通さず、契約も作り直さない（1 往復の指示）。反映は 3-4 の同じ手順（`wait` → `verify --task "$TASK_ID"`）で裁定する。
 
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
+
 根拠: docs/orchestrate/workers.md#4-3-設計の修正指示の-send
 
 **`--phase impl` 指定時**: 全ワーカーの実装完了を確認して終了。
@@ -955,6 +958,8 @@ commandmatedev send <worktree-id> "設計書の以下の点を修正してくだ
 ## Phase 5: 品質確認
 
 ### 5-1. 検証ゲートの実行
+
+review の段がある Issue は処分が閉じた後の 1 回だけ流す（docs/orchestrate/verify-queue.md#正式な検証は最後に-1-回）。
 
 Phase 3 の `scripts/orchestrate/wait-verify.mjs`（3-3）が exit 0 を返し、run の記録にその HEAD の `verify=ok` があれば
 （`run-log.mjs status` で確かめる）、そのワーカーの品質は**既に裁定済み**なのでこのフェーズは飛ばしてよい。
@@ -1076,7 +1081,7 @@ work item の PR（1-5）は、precheck・publish・merge にも同じ `--item` 
 根拠: docs/orchestrate/ci-merge.md#6-1-1-並走させる理由
 
 ```bash
-# 段の順: verify（3-3）→ review（5-2b）→ findings（5-3）→ precheck → PR → CI（残りのゲートと並走）→ merge
+# 段の順: review（5-2b）→ findings（5-3）→ verify（3-3）→ precheck → PR → CI（残りのゲートと並走）→ merge
 node scripts/orchestrate/precheck.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" \
   --issue "$issue" --worktree "$WT_DIR"            # 整理の Issue は --kind refactor、計測の Issue は --metrics を足す
 echo "exit=$?"   # 0 → PR を出す / 1 → runs/$DATE/precheck-<issue>[-<item>]-<sha>.log で落ちた段を読み、再指示 / 2 → 作業ツリーが汚れている / 3 → 保留（重い段のロックを取れなかった。時間を置いて同じ引数で再実行する。ワーカーへ再指示しない）
