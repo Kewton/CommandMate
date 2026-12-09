@@ -150,14 +150,8 @@ export const ALLOWED: readonly { file: string; kind: Kind; text: string; reason:
     text: "it.skipIf(isRoot).each(eaccesRows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row), REAL_SHELL_TEST_TIMEOUT_MS);",
     reason: 'root は 0555 に書けるので EACCES の行は作れない。skippedRows で数える',
   },
-  {
-    file: 'machine-lock-generation-4559.test.ts',
-    kind: 'getuid',
-    text: "it.skipIf(process.getuid?.() === 0)('on the real filesystem: a CM_VERIFY_LOCK_ROOT that does not exist (and cannot be made) — not taken, named, no chain made', () => {",
-    reason: '人の承認待ち。承認が出たら最後のコミットで skipIf を root なら赤に変え、この行を外す',
-  },
 ];
-export const ALLOWED_COUNT = 14;
+export const ALLOWED_COUNT = 13;
 
 /** The one sanctioned os.hostname(): the env harness's HOST. */
 const SANCTIONED = { file: path.basename(HARNESS), kind: 'os-hostname' as Kind, text: 'export const HOST = os.hostname();' };
@@ -450,8 +444,11 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
 
   it('control: a copy where an allowed hit is gone reports the entry as stale', () => {
     const dir = copyDir();
-    const f = path.join(dir, 'machine-lock-generation-4559.test.ts');
-    fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('it.skipIf(process.getuid?.() === 0)(', 'it('));
-    expect(judge(scan(dir)).stale).toEqual([expect.stringContaining('machine-lock-generation-4559.test.ts getuid')]);
+    // #4559 PR-3c-2: the uid line of machine-lock-generation-4559 is no longer allowed (root is red there): another allowed hit
+    const f = path.join(dir, 'lock-harness-root-4559.test.ts');
+    const before = fs.readFileSync(f, 'utf8');
+    fs.writeFileSync(f, before.replace('if (isRoot) skippedRows += eaccesRows.length;', 'skippedRows += 0;'));
+    expect(fs.readFileSync(f, 'utf8')).not.toBe(before);
+    expect(judge(scan(dir)).stale).toEqual([expect.stringContaining('lock-harness-root-4559.test.ts getuid')]);
   });
 });
