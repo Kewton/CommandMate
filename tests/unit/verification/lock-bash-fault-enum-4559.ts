@@ -120,8 +120,9 @@ const uniqSorted = <T extends unknown[]>(xs: T[]): T[] => {
 
 /**
  * P3 (PR-3c-2, r1): the paths git tracks (what `git ls-files` lists), read from the checkout's index without running git
- * (`.git` a directory, or a file `gitdir: <dir>` of a worktree). Versions 2–4 of the index. Throws when there is no
- * `.git`, no index, or an index that is not one.
+ * (`.git` a directory, or a file `gitdir: <dir>` of a worktree). Versions 2 and 3 of the index. Throws when there is no
+ * `.git`, no index, an index that is not one, or one of another version (r2 S-4: version 4's compressed paths are not
+ * read — never quietly another set).
  */
 export function trackedFiles(repo: string): Set<string> {
   const dotGit = path.join(repo, '.git');
@@ -137,32 +138,20 @@ export function trackedFiles(repo: string): Set<string> {
   const b = fs.readFileSync(index);
   if (b.length < 12 || b.toString('latin1', 0, 4) !== 'DIRC') throw new Error(`enumerate: ${index} is not a git index`);
   const version = b.readUInt32BE(4);
-  if (version < 2 || version > 4) throw new Error(`enumerate: ${index} is an index of version ${version}`);
+  if (version !== 2 && version !== 3) throw new Error(`enumerate: ${index} is an index of version ${version} (2 and 3 are read)`);
   const count = b.readUInt32BE(8);
   const out = new Set<string>();
   let off = 12;
-  let prev = '';
   for (let i = 0; i < count; i++) {
     const start = off;
     const flags = b.readUInt16BE(off + 60);
     off += 62;
     if (version >= 3 && flags & 0x4000) off += 2;
-    let name: string;
-    if (version === 4) {
-      // the path: a varint N (bytes of the previous path dropped), then the rest up to a NUL
-      let n = b[off] & 0x7f;
-      while (b[off++] & 0x80) n = ((n + 1) << 7) | (b[off] & 0x7f);
-      const nul = b.indexOf(0, off);
-      name = prev.slice(0, prev.length - n) + b.toString('utf8', off, nul);
-      off = nul + 1;
-    } else {
-      const nul = b.indexOf(0, off);
-      name = b.toString('utf8', off, nul);
-      off = start + Math.ceil((nul - start + 1) / 8) * 8;
-    }
+    const nul = b.indexOf(0, off);
+    if (nul < 0) throw new Error(`enumerate: ${index} ends inside an entry`);
+    out.add(b.toString('utf8', off, nul));
+    off = start + Math.ceil((nul - start + 1) / 8) * 8;
     if (off > b.length) throw new Error(`enumerate: ${index} ends inside an entry`);
-    out.add(name);
-    prev = name;
   }
   return out;
 }

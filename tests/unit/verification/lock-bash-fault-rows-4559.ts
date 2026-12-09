@@ -880,7 +880,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `G="$CM_VERIFY_LOCK_ROOT/go"; A="$CM_VERIFY_LOCK_ROOT/ack"; mkdir "$G"; fault_on; lock_child_wait "$G" "$A" $(( $(date +%s) + 5 )) $$; ${RC}`,
+    bash: `G="$CM_VERIFY_LOCK_ROOT/go"; A="$CM_VERIFY_LOCK_ROOT/ack"; mkdir "$G"; fault_on; lock_child_wait "$G" "$A" $(( $(date +%s) + 3600 )) $$; ${RC}`,
   },
   // -------------------------------------------------------------------- ml: scripts/lib/machine-lock.sh (D12)
   lock_release_held: {

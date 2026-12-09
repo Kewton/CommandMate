@@ -174,6 +174,13 @@ const QUEUE = `mkdir -p "$R/x.queue"; for n in 1 2; do printf '{"done":true,"tok
 const TICKET = `LOCK_TOKEN=Q; Q="$R/x.queue"; mkdir -p "$Q"; T="$Q/.t-Q"; printf '{"token":"Q","host":"%s","pid":%s}\\n' "$LOCK_HOST" $$ > "$T"`;
 /** A group of its own that outlives the scene's steps (killed at the end). */
 const GROUP = 'set -m; sleep 30 & G=$!; set +m';
+/**
+ * r2 (1): the scene's own clock for a scene whose subject is a bound running out — lock_now_ms / lock_now_sec answer
+ * the count of their calls (a file: `$( )` runs them in a subshell; ms: 1000 a call, sec: 1 a call), so the bound runs
+ * out at a fixed call, whatever the load, and the loop passes its body the same number of times.
+ */
+const CLOCK_FILE = '"$CM_VERIFY_TEST_HANDOFF_DIR/clock"';
+const COUNTED_CLOCK = `__tick() { __n=$(( $(cat ${CLOCK_FILE} 2>/dev/null || echo 0) + 1 )); echo "$__n" > ${CLOCK_FILE}; }; lock_now_ms() { __tick; echo "$(( __n * 1000 ))"; }; lock_now_sec() { __tick; echo "$__n"; };`;
 
 export const LOOP_SCENES: readonly LoopScene[] = [
   // ---------------------------------------------------------------- lib.sh (the product's ledger and its waits)
@@ -240,7 +247,7 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'iter',
     load: 'rl',
     prepare: none,
-    bash: `sleep 30 & C=$!; ( __g3_wait ${headTick('run-lock.sh', 'run_lock_abort_settle')} 2; mkdir "$R/ack" ) & HANDOFF_SETTLE_SEC=5; run_lock_abort_settle $C "$R/ack" >/dev/null; kill $C`,
+    bash: `sleep 30 & C=$!; ( __g3_wait ${headTick('run-lock.sh', 'run_lock_abort_settle')} 2; mkdir "$R/ack" ) & HANDOFF_SETTLE_SEC=3600; run_lock_abort_settle $C "$R/ack" >/dev/null; kill $C`,
   },
   {
     id: 'rl/release-needs-head-tokens',
@@ -313,8 +320,9 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'bound',
     load: 'core',
     prepare: none,
-    // a live ticket ahead (this shell's pid, its deadline far): polled until the budget (2 s: whole seconds where the clock has no %3N) runs out
-    bash: `mkdir -p "$R/x.queue"; printf '{"token":"Z","host":"%s","pid":%s,"createdAt":%s,"deadline":%s}\\n' "$LOCK_HOST" $$ "$(lock_now_ms)" "$(( $(lock_now_ms) + 600000 ))" > "$R/x.queue/000000000001"; LOCK_TOKEN=Q; lock_wait_head "$R/x.queue" 2 || :; lock_retire_own_ticket`,
+    // a live ticket ahead (this shell's pid, its deadline far): polled until the budget runs out — on the scene's clock
+    // (2 calls a pass: 4 s of 1 s a call is 2 passes)
+    bash: `${COUNTED_CLOCK} mkdir -p "$R/x.queue"; printf '{"token":"Z","host":"%s","pid":%s,"createdAt":%s,"deadline":%s}\\n' "$LOCK_HOST" $$ "$(lock_now_ms)" "$(( $(lock_now_ms) + 600000 ))" > "$R/x.queue/000000000001"; LOCK_TOKEN=Q; lock_wait_head "$R/x.queue" 4 || :; lock_retire_own_ticket`,
   },
   {
     id: 'core/wait-head-stale-tickets',
@@ -448,8 +456,9 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'bound',
     load: 'core',
     prepare: none,
-    // a group that cannot be shown empty (the seam's EIO at every read): both waits run to their bound (2 s each: lock_now_sec ticks in whole seconds)
-    bash: `KILL_GRACE_SEC=2; LOCK_KILL_WAIT_SEC=2; CM_VERIFY_TEST_OBS_FAULT='group=EIO'; lock_drain_group ${DEAD} 0 || :`,
+    // a group that cannot be shown empty (the seam's EIO at every read): both waits run to their bound — on the scene's
+    // clock (1 s a call: a bound of 3 is 2 passes)
+    bash: `${COUNTED_CLOCK} KILL_GRACE_SEC=3; LOCK_KILL_WAIT_SEC=3; CM_VERIFY_TEST_OBS_FAULT='group=EIO'; lock_drain_group ${DEAD} 0 || :`,
   },
   {
     id: 'core/process-undrained',
@@ -463,6 +472,6 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'iter',
     load: 'core',
     prepare: none,
-    bash: `( __g3_wait ${headTick('verify-run.sh', 'lock_child_wait')} 2; mkdir "$R/go" ) & lock_child_wait "$R/go" "$R/ack" $(( $(date +%s) + 5 )) $$ || :`,
+    bash: `( __g3_wait ${headTick('verify-run.sh', 'lock_child_wait')} 2; mkdir "$R/go" ) & lock_child_wait "$R/go" "$R/ack" $(( $(date +%s) + 3600 )) $$ || :`,
   },
 ];

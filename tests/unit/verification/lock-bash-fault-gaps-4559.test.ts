@@ -29,6 +29,8 @@ import {
   gcScene,
   entryOf,
   HANDOFF_ENUM,
+  LASTING,
+  WAIT_DEADLINE,
   HANDOFF_SCENES,
   handoffDiscovery,
   handoffRows,
@@ -80,6 +82,7 @@ import {
 import { instrumentedCopy, loopItems, LOOP_SCENES, runLoopScene } from './lock-bash-fault-loops-4559';
 import {
   BASH_SCENARIOS,
+  DEAD,
   discoverySpec,
   ENUM,
   enumFileTexts,
@@ -202,6 +205,14 @@ describe('#4559 PR-3c-2 G2: the gate under the lock', () => {
     expect(now).toEqual(Object.fromEntries(Object.entries(HANDOFF_UNREACHED).map(([k, v]) => [k, Object.keys(v).sort()])));
     for (const v of Object.values(HANDOFF_UNREACHED)) for (const why of Object.values(v)) expect(why.trim().length).toBeGreaterThan(0);
   });
+  it("r2 S-3: each reason's entries of the fault table reach its point (their discovery runs)", () => {
+    const wrong: string[] = [];
+    for (const v of Object.values(HANDOFF_UNREACHED))
+      for (const [point, why] of Object.entries(v))
+        for (const name of why.match(/\b[a-z][a-z0-9_]*\b/g) ?? [])
+          if (BASH_SCENARIOS[name] && !resolvedRun(name).reach.has(point)) wrong.push(`${point}: ${name}`);
+    expect([...new Set(wrong)]).toEqual([]);
+  });
 
   // the rows: every (point, value) each scene's discovery run reaches, at k = 1 — their number is the sum over the
   // scenes of the values (handoffValues: EIO, the observer's arms, the independent values) of each point reached
@@ -256,8 +267,17 @@ describe('#4559 PR-3c-2 G2: the gate under the lock', () => {
     expect(judgeG2(r.entry, r.point, r.code, runHandoff('self', r.entry, `${r.point}#1=${r.code}`))).toEqual([]);
   });
 
-  it("M2 positive control: the probe reads the lasting child's group alive before the failure", () => {
+  it('M2 positive control: the probe reads the lasting child (the pid of its long sleep) alive before the failure', () => {
     expect(rgaProbe(discovered.rga_handoff_fail).child0).toBe('alive');
+  });
+  it('r2 C-N2: the positive control is red on the scene without its lasting child (its long sleep taken out)', () => {
+    const scene = HANDOFF_SCENES.rga_handoff_fail;
+    expect(scene.bash.includes(LASTING)).toBe(true);
+    const b = runBashScene({ ...scene, bash: scene.bash.replace(LASTING, ':') }, handoffDiscovery());
+    expect(rgaProbe(b).child0).not.toBe('alive');
+  });
+  it('r2 (1): the no-go scenes read their deadline on their own clock (WAIT_DEADLINE calls of date)', () => {
+    expect(WAIT_DEADLINE).toBe(3);
   });
   /** C-R1: lock_handoff_wait with no go, its parent alive or dead (discovery: every read counted) */
   const judgeWait = (variant: 'alive' | 'dead', b: Run): string[] => {
@@ -330,14 +350,20 @@ describe('#4559 PR-3c-2 G2: the gate under the lock', () => {
       code: 'EIO',
     },
   ];
-  it.each(NEGATIVES.map((n) => [n.id, n] as const))('negative (a mutated copy): %s is red on its row', (_id, n) => {
-    expect(judgeG2(n.name, n.point, n.code, runHandoff('self', n.name, `${n.point}#1=${n.code}`))).toEqual([]);
-    expect(
-      judgeG2(n.name, n.point, n.code, runHandoff('self', n.name, `${n.point}#1=${n.code}`, mutant(n.id.replace(/\W+/g, '-'), n.edits))).length,
-    ).toBeGreaterThan(0);
-  });
-  it('negative (a mutated copy): lock_handoff_wait without its parent (LOCK_SELF_PID → 1) is red on the live parent', () => {
-    const repo = mutant('self-pid', [['lock_child_wait "$1" "$2" "$3" "$LOCK_SELF_PID"', 'lock_child_wait "$1" "$2" "$3" 1']]);
+  it.each(NEGATIVES.map((n) => [n.id, n] as const))(
+    'negative (a mutated copy): %s is red on its row',
+    (_id, n) => {
+      expect(judgeG2(n.name, n.point, n.code, runHandoff('self', n.name, `${n.point}#1=${n.code}`))).toEqual([]);
+      expect(
+        judgeG2(n.name, n.point, n.code, runHandoff('self', n.name, `${n.point}#1=${n.code}`, mutant(n.id.replace(/\W+/g, '-'), n.edits))).length,
+      ).toBeGreaterThan(0);
+      // the outer bound: a body whose kill is taken out leaves the drain to stop the group (the product's own grace)
+    },
+    60_000,
+  );
+  it('negative (a mutated copy): lock_handoff_wait without its parent (LOCK_SELF_PID → a dead pid) is red on the live parent', () => {
+    // r2 C-N3: the bench's dead pid, not pid 1 (alive or not by the environment)
+    const repo = mutant('self-pid', [['lock_child_wait "$1" "$2" "$3" "$LOCK_SELF_PID"', `lock_child_wait "$1" "$2" "$3" ${DEAD}`]]);
     expect(judgeWait('alive', runHandoff('self', 'lock_handoff_wait:alive', handoffDiscovery(), repo)).length).toBeGreaterThan(0);
   });
 });
@@ -648,10 +674,10 @@ describe('#4559 PR-3c-2 P3', () => {
   });
 
   /** a git index (version 2) of `paths` (what the checkout's index holds: the tracked files) */
-  const indexOf = (paths: readonly string[]): Buffer => {
+  const indexOf = (paths: readonly string[], version = 2): Buffer => {
     const head = Buffer.alloc(12);
     head.write('DIRC', 0, 'latin1');
-    head.writeUInt32BE(2, 4);
+    head.writeUInt32BE(version, 4);
     head.writeUInt32BE(paths.length, 8);
     const entries = paths.map((p) => {
       const fixed = Buffer.alloc(62);
@@ -681,6 +707,9 @@ describe('#4559 PR-3c-2 P3', () => {
     // negative: the same file tracked is read
     fs.writeFileSync(path.join(bare, '.git', 'index'), indexOf(['scripts/a.sh', 'scripts/b.sh']));
     expect(usersOf(bare)('lock_acquire')).toEqual(['scripts/b.sh']);
+    // r2 S-4: an index of version 4 (paths compressed) is not read — red, not another set
+    fs.writeFileSync(path.join(bare, '.git', 'index'), indexOf(['scripts/a.sh', 'scripts/b.sh'], 4));
+    expect(() => usersOf(bare)).toThrow(/version 4/);
     // the tree's own (a worktree: `.git` a file naming its gitdir): users found
     expect(enumerate(REPO).rows.some((r) => r.users.length > 0)).toBe(true);
   });

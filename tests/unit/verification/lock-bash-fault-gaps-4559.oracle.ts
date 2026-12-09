@@ -103,7 +103,9 @@ export const drainFirst = (point: string, code: string): string => (point === 'g
  * withdraws at the first read. Both answer 1 with the go made.
  */
 export const WAIT_NO_GO: Readonly<Record<'alive' | 'dead', { result: string; selfReads: (n: number) => boolean }>> = {
-  alive: { result: 'rc1 go=made', selfReads: (n) => n >= 2 },
+  // r2 (1): on the scene's clock (its date answers the count of its calls, the deadline the 3rd) a live parent is read
+  // exactly 3 times — the 3rd read's date call is the one at the deadline
+  alive: { result: 'rc1 go=made', selfReads: (n) => n === 3 },
   dead: { result: 'rc1 go=made', selfReads: (n) => n === 1 },
 };
 /**
@@ -112,16 +114,19 @@ export const WAIT_NO_GO: Readonly<Record<'alive' | 'dead', { result: string; sel
  * — the fault table's entry that reaches it (lock-bash-fault-table-4559), or why none does.
  */
 const ACQ_OWNER = "the acquisition's own owner record: lock_acquire / lock_acquire_path / run_lock_acquire / product_lock_acquire";
-const TOMB = "a tomb (an owner-less generation past its grace, an own owner not linked): the gaps' seamScenes over lock_acquire; no fault row";
+const TOMB = "a tomb (an owner-less generation past its grace, an own owner not linked): no scene of the fault table (the gaps' seam column passes it)";
 const GONE = 'a moved-aside <lock> of its own: lock_release_own_gone';
 const RECLAIM = 'a moved-aside <lock> reclaimed: lock_release_own_gone / lock_reclaim_gone';
+// r2 S-3: the rmdir of a reclaim is reached by lock_reclaim_gone only (lock_release_own_gone's reclaim stops before it)
+const RECLAIM_RMDIR = 'a moved-aside <lock> reclaimed to its end (its rmdir): lock_reclaim_gone';
 const RECOVER = "a recovery of a dead holder's generation: lock_recover_only / lock_release_as_head / run_lock_release_as_head / product_lock_recover_only";
-const LOCK_READ =
-  "the <lock>'s listing and owner read of an acquisition or recovery: lock_acquire_path / lock_recover_only / lock_reclaim_gone / run_lock_acquire";
+// r2 S-3: the listing is an acquisition's or a reclaim's (lock_recover_only reads the owner, it lists nothing)
+const LOCK_LIST = "the <lock>'s listing of an acquisition or a reclaim: lock_acquire_path / lock_reclaim_gone / run_lock_acquire / product_lock_acquire";
+const LOCK_OWNER = "the <lock>'s owner read of an acquisition or recovery: lock_acquire_path / lock_recover_only / lock_reclaim_gone / run_lock_acquire";
 const PID = "a holder's pid judged (a recovery, a release as head): lock_recover_only / lock_release_held / run_lock_release / product_lock_release";
 const RELEASE_LIST = "the release's listing of the generation (a head's release): lock_release_as_head / lock_release_held / run_lock_release";
 const HOLDER_GROUP = "a generation's record with a group judged: no scene of the fault table either (its G1 ratchet holds it)";
-const END = 'the end written after the hand-off: lock_hand_off writes none — lock_release / lock_recover_only / run_lock_release';
+const END = 'the end written after the hand-off (the hand-off itself writes none): lock_release / lock_recover_only / run_lock_release';
 const HANDOFF_GEN = "the hand-off's record: lock_hand_off / run_lock_set_pid (rga_handoff_fail runs after it was written)";
 export const HANDOFF_UNREACHED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   lock_handoff_wait: {},
@@ -142,12 +147,12 @@ export const HANDOFF_UNREACHED: Readonly<Record<string, Readonly<Record<string, 
     'handoff-gen-link': HANDOFF_GEN,
     'handoff-gen-tmp': HANDOFF_GEN,
     'holder-group': HOLDER_GROUP,
-    'lock-list': LOCK_READ,
-    'lock-owner': LOCK_READ,
+    'lock-list': LOCK_LIST,
+    'lock-owner': LOCK_OWNER,
     pid: PID,
     'reclaim-owner': RECLAIM,
     'reclaim-rename': RECLAIM,
-    'reclaim-rmdir': RECLAIM,
+    'reclaim-rmdir': RECLAIM_RMDIR,
     'release-list': RELEASE_LIST,
     'tomb-link': TOMB,
     'tomb-tmp': TOMB,
@@ -159,12 +164,12 @@ export const HANDOFF_UNREACHED: Readonly<Record<string, Readonly<Record<string, 
     'gone-lstat': GONE,
     'gone-owner': GONE,
     'holder-group': HOLDER_GROUP,
-    'lock-list': LOCK_READ,
-    'lock-owner': LOCK_READ,
+    'lock-list': LOCK_LIST,
+    'lock-owner': LOCK_OWNER,
     pid: PID,
     'reclaim-owner': RECLAIM,
     'reclaim-rename': RECLAIM,
-    'reclaim-rmdir': RECLAIM,
+    'reclaim-rmdir': RECLAIM_RMDIR,
     'release-list': RELEASE_LIST,
     'tomb-link': TOMB,
     'tomb-tmp': TOMB,
