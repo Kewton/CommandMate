@@ -1006,6 +1006,9 @@ jobs:
         run: npm run build
         env:
           NEXT_IGNORE_ESLINT_DURING_BUILDS: true
+          # [Issue #4807] `next build` type-checks in the same process (tsconfig includes tests/** and
+          # scripts/**); the default ~4 GB heap OOM'd on #4805 (tsc measured ~4.6 GB). Same cap as Unit.
+          NODE_OPTIONS: '--max-old-space-size=6144'
 
       - name: Build CLI
         run: npm run build:cli
