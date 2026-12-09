@@ -44,6 +44,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadPid } from '@tests/helpers/dead-pid';
+import { D2_CELLS } from '../../verification/lock-bash-generation-covered-its-4559';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const MACHINE_LOCK_SH = path.join(REPO_ROOT, 'scripts/lib/machine-lock.sh');
@@ -713,7 +714,9 @@ const FAILURE_TABLE = {
     point: 'list-queue',
     errno: 'any',
     direction: 'keep',
-    callers: { 'acquire-head': refused('unk'), 'guard-head': r('not-head', 'unchanged', 'retired', 'unk') },
+    // #4559 PR-3b (redirect 9, approved by the human 12-07 Q8): a listing that failed takes no ticket that poll
+    // (lock_take_ticket, as the JS takeTicket) — the acquirer's own ticket is none taken, no longer retired.
+    callers: { 'acquire-head': r('refused', 'unchanged', 'none-taken', 'unk'), 'guard-head': r('not-head', 'unchanged', 'retired', 'unk') },
     excluded: { ...PRE_QUEUE, ...NO_RELEASE },
   }),
   'F31-mark-done': failure({
@@ -1410,8 +1413,85 @@ function snap(base: string): Snap {
   walk('');
   return out;
 }
-const isLockKey = (k: string): boolean => k === LOCK_NAME || k.startsWith(`${LOCK_NAME}/`) || k.startsWith(`${LOCK_NAME}.gone-`);
+/**
+ * #4559 PR-3b (human decision 2, the approved change of this file): the lock's keys hold its generation chain too —
+ * under the private HOME's machine-lock root (`$HOME/.commandmate/locks`, made with `mkdir -p` by the lock's every
+ * public function, §3) the by-path chain `by-path/<hash>.gen` and its tmp place (C7: supervisor.lock is not directly
+ * under the root). The chain's shape is expected in every cell (chainShape / CHAIN_OF below), not dropped.
+ */
+const ROOT_KEYS = ['.commandmate', '.commandmate/locks', '.commandmate/locks/by-path'];
+const CHAIN_KEY = /^\.commandmate\/locks\/by-path\/[0-9a-f]{32}\.gen(\.tmp)?(\/|$)/;
+const isChainKey = (k: string): boolean => ROOT_KEYS.includes(k) || CHAIN_KEY.test(k);
+const isLockKey = (k: string): boolean => k === LOCK_NAME || k.startsWith(`${LOCK_NAME}/`) || k.startsWith(`${LOCK_NAME}.gone-`) || isChainKey(k);
 const isGoneKey = (k: string): boolean => k.startsWith(`${LOCK_NAME}.gone-`);
+
+/** One generation as the snapshot shows it: whose owner (own: label=t; tomb; other), its owner.h<k> count, its end's kind. */
+interface GenShape {
+  owner: 'own' | 'tomb' | 'other' | null;
+  handoffs: number;
+  end: string | null;
+}
+type ChainWant = ReturnType<typeof chainShape>;
+const gen = (owner: GenShape['owner'], end: string | null): GenShape => ({ owner, handoffs: 0, end });
+const G1 = 'g000000000001';
+const G2 = 'g000000000002';
+/** Rows whose caller never becomes the head (the ticket, the queue's listing, ps etime, the loader fail first). */
+const NEVER_HEAD = ['F29-ticket-ln', 'F30-queue-list', 'F32-ps-etime', 'F33-loader'];
+
+/**
+ * The chain a cell leaves, from the steps (§4, §6.1; written apart from the table): only the head works on the chain.
+ * An acquisition makes the root and the by-path chain, takes g1 and keeps it when it took the <lock>, else gives it up
+ * as `released` at its deadline. The guard (D6) makes the root (`mkdir -p`) and chooses the chain, and writes nothing
+ * into it while no generation is there. The holder's own release (`own`) ends its g1 `released`, and leaves it open
+ * when the release is deferred or needs the head. F5 (the holder killed): the killed holder's g1 is ended `dead` by the
+ * recoverer, and an acquisition then takes g2.
+ */
+function chainOf(caller: Caller, result: string, label: string): ChainWant {
+  const none: ChainWant = { root: 0, gens: {}, tmp: [], stray: [] };
+  const row = label.split(' × ')[0];
+  if (NEVER_HEAD.includes(row) || caller === 'acquire-behind' || caller === 'guard-behind') return none;
+  if (caller === 'acquire-head') {
+    if (row === 'F5-holder-killed') return { ...none, root: 3, gens: { [G1]: gen('own', 'dead'), [G2]: gen('own', null) } };
+    return { ...none, root: 3, gens: { [G1]: gen('own', result === 'acquired' ? null : 'released') } };
+  }
+  if (caller === 'guard-head') {
+    if (row === 'F5-holder-killed') return { ...none, root: 3, gens: { [G1]: gen('own', 'dead') } };
+    return { ...none, root: 2 };
+  }
+  if (caller === 'release-main') {
+    if (result === 'released') return { ...none, root: 3, gens: { [G1]: gen('own', 'released') } };
+    if (result === 'deferred' || result === 'needs-head') return { ...none, root: 3, gens: { [G1]: gen('own', null) } };
+  }
+  return none;
+}
+
+/** The chain of the snapshot: the root made or not, the chain's generations by name, and the names left in its tmp place. */
+function chainShape(s: Snap): { root: number; gens: Record<string, GenShape>; tmp: string[]; stray: string[] } {
+  const chain = Object.keys(s).find((k) => /^\.commandmate\/locks\/by-path\/[0-9a-f]{32}\.gen$/.test(k));
+  const gens: Record<string, GenShape> = {};
+  const tmp: string[] = [];
+  const stray: string[] = [];
+  for (const k of Object.keys(s).filter((x) => CHAIN_KEY.test(x))) {
+    const rel = chain && k.startsWith(`${chain}/`) ? k.slice(chain.length + 1) : null;
+    const trel = chain && k.startsWith(`${chain}.tmp/`) ? k.slice(chain.length + 5) : null;
+    if (k === chain || (chain && k === `${chain}.tmp`)) continue;
+    if (trel !== null) {
+      tmp.push(trel);
+      continue;
+    }
+    const m = rel === null ? null : /^(g\d{12})(?:\/(.+))?$/.exec(rel);
+    if (!m) {
+      stray.push(k);
+      continue;
+    }
+    const g = (gens[m[1]] ??= { owner: null, handoffs: 0, end: null });
+    if (m[2] === 'owner') g.owner = /^tomb=1$/m.test(s[k]) ? 'tomb' : /^label=t$/m.test(s[k]) ? 'own' : 'other';
+    else if (m[2] === 'end') g.end = s[k].split(' ')[0];
+    else if (m[2] !== undefined && /^owner\.h\d+$/.test(m[2])) g.handoffs += 1;
+    else if (m[2] !== undefined) stray.push(k);
+  }
+  return { root: ROOT_KEYS.filter((k) => k in s).length, gens, tmp: tmp.sort(), stray: stray.sort() };
+}
 const pick = (s: Snap, f: (k: string) => boolean): Snap => Object.fromEntries(Object.entries(s).filter(([k]) => f(k)));
 
 /** The time-of-day-independent shape of an own record's lstart= line (ps -o lstart= under LC_ALL=C). */
@@ -1662,8 +1742,9 @@ function assertOutcome(cell: Expected, d: Driven, caller: Caller, label: string)
   // where the record ends
   const after = snap(base);
   expect(pick(after, (k) => !isLockKey(k)), `${label}: nothing but the lock may change`).toEqual(pick(d.beforeSnap, (k) => !isLockKey(k)));
-  const lockAfter = pick(after, isLockKey);
+  const lockAfter = pick(after, (k) => isLockKey(k) && !isChainKey(k));
   const canon = pick(lockAfter, (k) => !isGoneKey(k));
+  expect(chainShape(after), `${label}: the generation chain`).toEqual(chainOf(caller, cell.result, label));
   const goneKeys = Object.keys(lockAfter).filter(isGoneKey);
   const owner = canon[`${LOCK_NAME}/owner`];
   const leftover = (): void => {
@@ -1677,7 +1758,7 @@ function assertOutcome(cell: Expected, d: Driven, caller: Caller, label: string)
         expect(owner).toContain('label=t');
         leftover();
       } else {
-        expect(lockAfter, `${label}: the lock as it was`).toEqual({ ...pick(d.beforeSnap, isLockKey), ...(fx.planted ?? {}) });
+        expect(lockAfter, `${label}: the lock as it was`).toEqual({ ...pick(d.beforeSnap, (k) => isLockKey(k) && !isChainKey(k)), ...(fx.planted ?? {}) });
       }
       break;
     case 'absent':
@@ -1751,7 +1832,7 @@ describe.each(CALLERS)('Issue #4288 PR1c behaviour: %s (lib.sh / deadline-guard.
     if (!HAS_TOOLS) {
       it.todo(`${title} — needs ps and hostname`);
     } else {
-      it(title, () => checkRow(e), 60_000);
+      D2_CELLS.it(title, () => checkRow(e), 60_000);
     }
   }
   if (rows.length === 0) {
@@ -2136,7 +2217,7 @@ describe('Issue #4288 PR1c failure outcomes (design §3): every outcome of the t
     } else if (o.failure === 'F33-loader') {
       it(title, () => driveLoader(o.caller), 60_000);
     } else {
-      it(title, () => driveFailure(o.failure, o.caller), 60_000);
+      D2_CELLS.it(title, () => driveFailure(o.failure, o.caller), 60_000);
     }
   }
 });

@@ -31,6 +31,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadPid } from '@tests/helpers/dead-pid';
+import { writeOut } from '../../verification/lock-legacy-copies-4559-harness';
+import { D3_PROCS } from '../../verification/lock-bash-generation-covered-its-4559';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const LIB_SH = path.join(REPO_ROOT, 'scripts/agent-health/product/lib.sh');
@@ -121,7 +123,15 @@ function setup(): Run {
   return run;
 }
 
-function start(run: Run, role: 'sup' | 'guard', label: string, rounds: number, env: Record<string, string> = {}): Proc {
+/**
+ * #4559 PR-3b (approved expectation change): the lib.sh copy before #4559's chain (tests/fixtures/machine-lock-legacy/
+ * 7c8f5aa9b, with its machine-lock.sh and verify-run.sh), written under the run's root.
+ */
+function legacyLib(run: Run): string {
+  return writeOut(path.join(run.root, 'legacy'), '7c8f5aa9b', ['verify-run.sh.txt', 'machine-lock.sh.txt', 'lib.sh.txt'])['lib.sh.txt'];
+}
+
+function start(run: Run, role: 'sup' | 'guard', label: string, rounds: number, env: Record<string, string> = {}, lib: string = LIB_SH): Proc {
   fs.mkdirSync(path.join(run.out, label), { recursive: true });
   const proc = spawn('/bin/bash', [run.child, role, label, String(rounds)], {
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -132,7 +142,7 @@ function start(run: Run, role: 'sup' | 'guard', label: string, rounds: number, e
       LC_ALL: 'C',
       BASE: run.base,
       OUT: run.out,
-      LIB: LIB_SH,
+      LIB: lib,
       CM_PRODUCT_LOCK_GUARD_BUDGET_SEC: '0',
       CM_VERIFY_TEST_HANDOFF_DIR: path.join(run.out, label),
       ...env,
@@ -317,17 +327,22 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
   // the moved-aside records (none) and stops before its mkdir. R resumes: before #4559's re-read it moved
   // A's live lock aside (`recover-moved`), B's mkdir got in, and A and B both held. Now R reads A's record,
   // leaves it, and B is refused. (#4559's window after the re-read and before the rename: out of scope.)
+  // #4559 PR-3b (approved expectation change, as PR-2's reason (a) for the JS): B, and the stalled acquirer R, are the
+  // copies before #4559's chain — the new version's B waits for A's generation and never reaches its listing, and a
+  // new acquirer R holds its own generation while it stops (A could not take); they see only the <lock>, and the
+  // meaning is the same. The guard R stays the new version (it takes no generation).
   const STALLED = [
     { who: 'the guard', role: 'guard' as const, judged: 'recover-only-judged' },
     { who: 'an acquirer', role: 'sup' as const, judged: 'recover-judged' },
   ];
   for (const s of STALLED) {
-    it(
+    D3_PROCS.it(
       `a recoverer stopped after its judgement and before its re-read (${s.who}, ${s.judged}) does not move the live lock: no second holder`,
       async () => {
         const run = setup();
         writeDeadHolder(run);
-        const r = start(run, s.role, 'R', 1, { CM_VERIFY_TEST_HANDOFF: `pause:${s.judged},pause:recover-moved` });
+        const legacy = legacyLib(run);
+        const r = start(run, s.role, 'R', 1, { CM_VERIFY_TEST_HANDOFF: `pause:${s.judged},pause:recover-moved` }, s.role === 'sup' ? legacy : LIB_SH);
         const rdir = path.join(run.out, 'R');
         await waitFile(path.join(rdir, `${s.judged}.reached`));
 
@@ -336,7 +351,7 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
         const ta = fs.readFileSync(path.join(run.out, 'A.acquired'), 'utf8').trim();
         expect(ownerToken(run)).toBe(ta);
 
-        const b = start(run, 'sup', 'B', 1, { HOLD: '1', PAUSE_AFTER_SETTLE: '1', CM_VERIFY_TEST_HANDOFF: 'pause:after-settle' });
+        const b = start(run, 'sup', 'B', 1, { HOLD: '1', PAUSE_AFTER_SETTLE: '1', CM_VERIFY_TEST_HANDOFF: 'pause:after-settle' }, legacy);
         const bdir = path.join(run.out, 'B');
         await waitFile(path.join(bdir, 'after-settle.reached'));
 

@@ -24,6 +24,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as lockSync from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 
 import { judgeProductRun } from '@/lib/agent-health/product-judgement';
 import { parseProductRunResult, type ProductRunResult } from '@/lib/agent-health/product-result';
@@ -642,7 +643,17 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
     );
     const res = lib('product_lock_acquire test && echo HELD');
     expect(res.stdout).not.toContain('HELD');
-    expect(res.stderr).toBe('');
+    // #4559 PR-3b: only the named lines — the previous step's dead holder's generation ended by the recovery
+    // (machine-lock-gen-recovered) and this live <lock> without `g` named as an older writer and waited for
+    // (machine-lock-legacy-writer, §6.1 (c) M1). The live lock's own line names it, by its path and pid.
+    const lines = res.stderr.split('\n').filter((l) => l !== '');
+    expect(lines).toContain(`verify-run: machine-lock-legacy-writer ${lockDir()} pid=${process.pid}`);
+    // Only lines naming this lock: its own path, or a generation of its chain (genDirOf under the bash's root, the
+    // test's HOME: named as the env root — the JS's root follows os.homedir(), never this process's real home).
+    const chain = lockSync.genDirOf(lockDir(), { NODE_ENV: 'test', CM_VERIFY_LOCK_ROOT: path.join(root, '.commandmate', 'locks') }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const recovered = new RegExp(`^verify-run: machine-lock-gen-recovered ${chain}/g\\d{12} pid=\\d+$`);
+    const legacy = `verify-run: machine-lock-legacy-writer ${lockDir()} pid=${process.pid}`;
+    expect(lines.filter((l) => !recovered.test(l) && l !== legacy)).toEqual([]);
     expect(fs.readFileSync(path.join(lockDir(), 'owner'), 'utf8')).toContain('label=alive');
   });
 

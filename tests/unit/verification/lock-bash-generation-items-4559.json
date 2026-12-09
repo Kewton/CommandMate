@@ -1,0 +1,654 @@
+{
+ "version": 1,
+ "doc": "#4559 PR-3b 契約の項目表。kind: row=S・R の原子／invariant=I／accept=Issue の受入・承認済みの決定／static=ソース走査（別の欄 staticCovers）。突き合わせ: 項目の全部に covers が 1 つ以上・covers は表の ID だけ・static は staticCovers の欄",
+ "items": [
+  {
+   "id": "S01.name-chain",
+   "kind": "row",
+   "text": "親が root と同じ実体かつ名前が <name>.lock → <root>/<name>.gen",
+   "mutation": "比べを pwd -P の字面へ／常に by-path"
+  },
+  {
+   "id": "S01.realpath-private-var",
+   "kind": "row",
+   "text": "root を /private/var/…、ロックを /var/… で綴っても同じ鎖（realpath の字で比べる）",
+   "mutation": "字面で比べる"
+  },
+  {
+   "id": "S01.realpath-case",
+   "kind": "row",
+   "text": "大小違いの綴り（大小を区別しない FS）でも JS と同じ鎖",
+   "mutation": "字面で比べる"
+  },
+  {
+   "id": "S01.realpath-relative-root",
+   "kind": "row",
+   "text": "相対の root でも JS と同じ鎖",
+   "mutation": "相対のまま比べる"
+  },
+  {
+   "id": "S02.by-path",
+   "kind": "row",
+   "text": "それ以外は <root>/by-path/<hash>.gen",
+   "mutation": "常に名前の鎖"
+  },
+  {
+   "id": "S03.ascii-lower",
+   "kind": "row",
+   "text": "base 名は ASCII の A–Z だけ小文字（LC_ALL=C tr）",
+   "mutation": "全文字／寄せない"
+  },
+  {
+   "id": "S04.hash-same-as-js",
+   "kind": "row",
+   "text": "hash が JS の byPathHash と同じ字",
+   "mutation": "入力の文字列を替える"
+  },
+  {
+   "id": "S04b.cmd-order",
+   "kind": "row",
+   "text": "hash のコマンドは shasum -a 256 → sha256sum の順",
+   "mutation": "順を逆／片方だけ"
+  },
+  {
+   "id": "S04b.32-lower-hex-else-unknown",
+   "kind": "row",
+   "text": "出力が小文字 16 進 32 桁でなければ unknown（gen-hash）で取らない",
+   "mutation": "桁・文字種の検査を外す"
+  },
+  {
+   "id": "S04b.no-newline",
+   "kind": "row",
+   "text": "入力は改行なし（printf %s）",
+   "mutation": "改行を付ける"
+  },
+  {
+   "id": "S05.realpath-unknown",
+   "kind": "row",
+   "text": "root の realpath が不明・ENOENT → 鎖を選ばず gen-realpath と root のパスを名指す",
+   "mutation": "字面のパスへ落とす"
+  },
+  {
+   "id": "S05.no-realpath-command",
+   "kind": "row",
+   "text": "realpath コマンドが無い PATH では dev・ino に落とさず理由つきで fail closed（取らない）",
+   "mutation": "dev・ino／pwd -P に落ちる"
+  },
+  {
+   "id": "S06.root-mkdir",
+   "kind": "row",
+   "text": "取得・解放・回収の前に root を mkdir -p。失敗は gen-root-mkdir で名指して鎖を選ばない",
+   "mutation": "失敗を無視"
+  },
+  {
+   "id": "S07.unknown-chain-no-progress",
+   "kind": "row",
+   "text": "鎖が unknown のとき取得・end・目印の取り外し・released を進めない（D5 deferred・D6 kept）",
+   "mutation": "進める"
+  },
+  {
+   "id": "S08.read-max-10#",
+   "kind": "row",
+   "text": "一覧から最大 M を 10# で読み、名前は ^g[0-9]{12}$ だけ",
+   "mutation": "全部数える／8 進で読む"
+  },
+  {
+   "id": "S08.write-10#",
+   "kind": "row",
+   "text": "書く側も $((10#…)) で 10 進にしてから printf g%012d",
+   "mutation": "一覧の名前をそのまま printf"
+  },
+  {
+   "id": "S09.end-next",
+   "kind": "row",
+   "text": "g<M>/end が在れば M+1、無ければ回収の判定へ。ENOENT は end 無し",
+   "mutation": "反転"
+  },
+  {
+   "id": "S10.mkdir-eexist",
+   "kind": "row",
+   "text": "mkdir g<M+1>、EEXIST なら 1 から",
+   "mutation": "失敗を取得と読む"
+  },
+  {
+   "id": "S11.owner-link",
+   "kind": "row",
+   "text": "owner を tmp → link、EEXIST は負け（墓か別の書き手）で 1 から",
+   "mutation": "mv -f に替える"
+  },
+  {
+   "id": "S12.postlist",
+   "kind": "row",
+   "text": "取得の後にもう一度一覧を読み、自分より大きい世代があれば自分の世代に end（withdrawn）して 1 から",
+   "mutation": "読まない"
+  },
+  {
+   "id": "S13.postlist-unreadable",
+   "kind": "row",
+   "text": "取得後の一覧が読めない → 取らず end を付けて次の周",
+   "mutation": "取得とみなす"
+  },
+  {
+   "id": "S14.defence",
+   "kind": "row",
+   "text": "多重の防御（自分の end が無い・owner が自分の token）が外れたら諦める",
+   "mutation": "確かめない"
+  },
+  {
+   "id": "S15.deadline",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: 期限",
+   "mutation": "end を書かずに抜ける"
+  },
+  {
+   "id": "S15.signal",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: シグナル（SIGTERM・SIGINT）",
+   "mutation": "end を書かずに抜ける"
+  },
+  {
+   "id": "S15.end-link-eio",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: end の link が EIO のときの名指し",
+   "mutation": "黙る"
+  },
+  {
+   "id": "S15.ticket-publish-fail",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: 札の公開に失敗した道（lock_gen_give_up withdrawn）",
+   "mutation": "give_up を外す"
+  },
+  {
+   "id": "S15.release-held-head",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: lock_release_held の先頭の give_up（取りかけの世代）",
+   "mutation": "外す"
+  },
+  {
+   "id": "S15.cleanup-trap",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: lock_cleanup_on_exit の道（BASH_SUBSHELL=0 の守り）",
+   "mutation": "守りを外す／withdrawn を書かない"
+  },
+  {
+   "id": "S15.acquire-return-paths",
+   "kind": "row",
+   "text": "mkdir g<N> の後の抜け道: lock_acquire_path の全ての return（道ごと）",
+   "mutation": "1 つの return で give_up を欠く"
+  },
+  {
+   "id": "S16.json-g",
+   "kind": "row",
+   "text": "JSON の書き出しが \"g\":N を持つ（VR 自身のゲートの目印）",
+   "mutation": "書かない"
+  },
+  {
+   "id": "S16.lob-g-same-read",
+   "kind": "row",
+   "text": "LOB_G を同じ 1 回の読みから取る。取り出しの失敗は unknown・数字でない値は旧い記録",
+   "mutation": "別の読み／失敗を旧い記録と読む"
+  },
+  {
+   "id": "S16.reserved-keys",
+   "kind": "row",
+   "text": "予約の鍵 g・tomb（JS の RESERVED_OWNER_FIELDS と同じ集合）を呼び手が書けない",
+   "mutation": "tomb=1 を書ける"
+  },
+  {
+   "id": "S17.d12-all-records",
+   "kind": "row",
+   "text": "解放は D12 で owner・全ての owner.h<k> を 1 回で判定し、全て released のときだけ目印 → end の順",
+   "mutation": "最初の記録だけ判定／順を逆に"
+  },
+  {
+   "id": "S18.deferred-keep",
+   "kind": "row",
+   "text": "1 つでも生きている・不明なら deferred・needs-head で目印も世代も残す",
+   "mutation": "外す"
+  },
+  {
+   "id": "S19.end-single-writer",
+   "kind": "static",
+   "text": "end は核の 1 つの関数だけが書く（ソース走査。static の欄）",
+   "mutation": "別の道で end を書く（ln・link・mv・引用符無しのリダイレクト）"
+  },
+  {
+   "id": "S19.end-single-writer-run",
+   "kind": "row",
+   "text": "実行して end を観測し、D5・UAT の down・失敗の trap・D6・ML の needs-head が同じ書式で書く",
+   "mutation": "別の道で書く"
+  },
+  {
+   "id": "S20.end-tmp-per-try",
+   "kind": "row",
+   "text": "end の tmp は試行ごとに別の名前。ENOENT は世代が終わっているときだけ完了。尽きたら deferred",
+   "mutation": "常に完了／投げる"
+  },
+  {
+   "id": "S21.own-release-own-n",
+   "kind": "row",
+   "text": "保有者自身の解放は自分の N",
+   "mutation": "今の最大から導く"
+  },
+  {
+   "id": "S21.d5-token-max",
+   "kind": "row",
+   "text": "D5 は「最大の世代で、記録のどれかがその token のもの」",
+   "mutation": "目印の g を的にする／今の最大"
+  },
+  {
+   "id": "S21.d6-max-any-token",
+   "kind": "row",
+   "text": "D6 は token を問わず最大の世代",
+   "mutation": "token で絞る"
+  },
+  {
+   "id": "S21.beacon-gen-end",
+   "kind": "row",
+   "text": "D5 が released を返す前に holding.n ?? recordGen(目印) の世代が終わったことを確かめる（beacon-gen-end）",
+   "mutation": "確かめない"
+  },
+  {
+   "id": "S22.read-until-enoent",
+   "kind": "row",
+   "text": "回収は owner・owner.h1… を最初の ENOENT まで読む（readdir 不使用）。全員死の後に次の h<k> を lstat して無いことを確かめる",
+   "mutation": "先に確かめる／いつも h1"
+  },
+  {
+   "id": "S23.dead-end-link",
+   "kind": "row",
+   "text": "回収の end（dead）の link の ENOENT の扱い（S20 と同じ）",
+   "mutation": "常に完了"
+  },
+  {
+   "id": "S24.order",
+   "kind": "row",
+   "text": "重ねる順 owner → 最後の引渡し → fields（fields が最後に勝つ）",
+   "mutation": "順を替える"
+  },
+  {
+   "id": "S24.fields-bad",
+   "kind": "row",
+   "text": "fields が壊れていれば gen-fields-read で回収しない（{bad も {bad} も）",
+   "mutation": "{} と読む"
+  },
+  {
+   "id": "S24.empty-object",
+   "kind": "row",
+   "text": "fields が {} のときの扱い（JS と同じ）",
+   "mutation": "{} を壊れと読む／逆"
+  },
+  {
+   "id": "S25.ownerless-grace",
+   "kind": "row",
+   "text": "持ち主の無い世代は猶予（mtime）の後に墓を owner へ link。墓が勝てば end（dead）。墓の判定は常に死",
+   "mutation": "猶予ゼロ／墓を置かない／pid を見る"
+  },
+  {
+   "id": "S26.owner-failed-tomb",
+   "kind": "row",
+   "text": "自分の owner の公開が unknown で終わったら墓を link してから end（withdrawn）。absent は墓へ進まない",
+   "mutation": "墓を書かない"
+  },
+  {
+   "id": "S26.tomb-write-failed",
+   "kind": "row",
+   "text": "自分の墓が書けない（link が unknown/absent）とき end も印も残さず黙らない（名指す）",
+   "mutation": "end を書かず LOCK_GEN_OWN を空にする"
+  },
+  {
+   "id": "S27.gc",
+   "kind": "row",
+   "text": "片付けは一覧のたびに最大を読み直し k < 最大 だけを rm -rf。最大は消さない。他者の tmp は 10 分より古いものだけ",
+   "mutation": "<= ／新しい tmp も消す"
+  },
+  {
+   "id": "S28.handoff-link-first",
+   "kind": "row",
+   "text": "引渡し: 子を始める前に owner.h<k> を link。2 回目以降は前の引渡しの token を札として数える",
+   "mutation": "後で足す／数えない"
+  },
+  {
+   "id": "S29.beacon-mirror",
+   "kind": "row",
+   "text": "世代の保有を目印（<name>.lock）にも写す。引渡しも目印へ。目印の待ちの期限では end（released）",
+   "mutation": "写さない"
+  },
+  {
+   "id": "S30.ticket-order",
+   "kind": "row",
+   "text": "札: 世代の前に取り、目印を取るまで持ち、取った後に退く。M3 後は世代の取得の後に退く",
+   "mutation": "順を替える"
+  },
+  {
+   "id": "S31.release-once",
+   "kind": "row",
+   "text": "lock_release_held: 1 回だけ（落とした印で 2 回目は何もしない）。順は D12 → 目印 → end",
+   "mutation": "印を落とさない"
+  },
+  {
+   "id": "S31.deferred-keep-mark",
+   "kind": "row",
+   "text": "印を落とすのは end が付いたとき・needs-head のとき。deferred→グループが空→もう一度 lock_release_held→end released",
+   "mutation": "deferred でも世代を忘れる"
+  },
+  {
+   "id": "S32.needs-head",
+   "kind": "row",
+   "text": "lock_release_held は needs-head のとき D5 へ渡す（BASH_SUBSHELL≠0・記録の pid が自分でない）",
+   "mutation": "自分で外す"
+  },
+  {
+   "id": "S33.held-by-gen",
+   "kind": "row",
+   "text": "run-lock の held by は世代の保有者を答える。鎖が失敗したら目印の記録（warn で点を名指す）。VR 自身の held by は目印のまま",
+   "mutation": "目印だけ読む"
+  },
+  {
+   "id": "S34.lib-sh-kind",
+   "kind": "row",
+   "text": "product_lock_kind（lib.sh）が g= の行を読み違えない",
+   "mutation": "知らない"
+  },
+  {
+   "id": "S35.doc-6.5",
+   "kind": "row",
+   "text": "設計書 §6.5: OLD-PUTBACK-OVERLAP の文が OLD-W-* と同じ、6 行とも open（C3）",
+   "mutation": "旧い文"
+  },
+  {
+   "id": "S36.one-chain",
+   "kind": "row",
+   "text": "3 実装の同じ env で同じ .gen を 1 つだけ作る。root と親の綴りが違っても",
+   "mutation": "別の root を使う"
+  },
+  {
+   "id": "S37.d5",
+   "kind": "row",
+   "text": "D5: 自分の記録と読むのは BASH_SUBSHELL=0・pid=$$・host 一致のときだけ",
+   "mutation": "BASH_SUBSHELL を外す"
+  },
+  {
+   "id": "S37.release-held",
+   "kind": "row",
+   "text": "subshell から lock_release_held を呼んでも親の世代に end が付かない",
+   "mutation": "BASH_SUBSHELL を外す"
+  },
+  {
+   "id": "S37.stopped-acquire",
+   "kind": "row",
+   "text": "subshell から止めた取得（trap・期限の道）を呼んでも親の生きた世代に end が付かない",
+   "mutation": "BASH_SUBSHELL を外す"
+  },
+  {
+   "id": "S37.release-as-head-self",
+   "kind": "row",
+   "text": "lock_release_as_head の目印の自己判定の BASH_SUBSHELL（二重の守りで等価なら理由を表に残す）",
+   "mutation": "外す"
+  },
+  {
+   "id": "S38.a-no-reacquire",
+   "kind": "row",
+   "text": "§6.1 目印を待つ周では世代を取り直さない（N を周をまたいで持つ）",
+   "mutation": "外す／反転"
+  },
+  {
+   "id": "S38.b-prev-beacon",
+   "kind": "row",
+   "text": "§6.1 前の世代の目印の外しは end が在る（または L1）ことが必要条件で、そのうえで今の規則で死と判定したときだけ（beacon-prev-judged）",
+   "mutation": "外す／反転"
+  },
+  {
+   "id": "S38.c-m1-legacy-writer",
+   "kind": "row",
+   "text": "§6.1 M1: g の無い目印が生きている・不明なら machine-lock-legacy-writer と名指して待つ。死んでいれば今の手順で回収",
+   "mutation": "外す／反転"
+  },
+  {
+   "id": "S38.d-d6-beacon",
+   "kind": "row",
+   "text": "§6.1 D6 は g を持つ目印をその世代が終わったときだけ回収",
+   "mutation": "外す／反転"
+  },
+  {
+   "id": "S38.e-d8-no-end",
+   "kind": "row",
+   "text": "§6.1 D8 で継いだ側は世代の end を書かない",
+   "mutation": "外す／反転"
+  },
+  {
+   "id": "S43.d7-wrapped-state",
+   "kind": "row",
+   "text": "世代の記録の判定は包まれた lock_record_state を通る（D7 は bash の supervisor だけ）",
+   "mutation": "包みを通さない"
+  },
+  {
+   "id": "S44.whitespace-root",
+   "kind": "row",
+   "text": "空白だけの CM_VERIFY_LOCK_ROOT は JS と同じく trim して無いものとする",
+   "mutation": "trim しない"
+  },
+  {
+   "id": "S44.home-unset",
+   "kind": "row",
+   "text": "HOME が無い・空のときの root の決め方も JS と同じ（3 実装）",
+   "mutation": "HOME を /tmp 等へ落とす"
+  },
+  {
+   "id": "R1",
+   "kind": "row",
+   "text": "子が CM_RUN_LOCK_TOKEN を引き継いで取る → 新しい世代を作らない",
+   "mutation": "各行に変異"
+  },
+  {
+   "id": "R2",
+   "kind": "row",
+   "text": "lock_release_held を明示と EXIT trap で 2 回 → 2 回目は何もせず end を二重に書かない",
+   "mutation": "各行に変異"
+  },
+  {
+   "id": "R3",
+   "kind": "row",
+   "text": "取得の周の再入 → 新しい N・前の N は end（withdrawn）",
+   "mutation": "各行に変異"
+  },
+  {
+   "id": "R4",
+   "kind": "row",
+   "text": "別の取得者の mkdir の後の 2 回目の解放 → 何もしない",
+   "mutation": "各行に変異"
+  },
+  {
+   "id": "R5",
+   "kind": "row",
+   "text": "subshell からの解放 → needs-head",
+   "mutation": "各行に変異"
+  },
+  {
+   "id": "I1",
+   "kind": "invariant",
+   "text": "保有者は常に高々 1（引渡しのグループを 1 人と数える）。停止の長さ・回数に依らない",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I2",
+   "kind": "invariant",
+   "text": "回収者は次の保有者の錠を退かさない（判定 → 長い停止 → 次の保有者が N+1 → 戻っても効くのは判定した世代だけ）",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I3",
+   "kind": "invariant",
+   "text": "旧い bash の写しと新版が混在する間、残る窓は §6.5 の行だけ",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I4",
+   "kind": "invariant",
+   "text": "3 実装は同じロックに同じ鎖を選ぶ（realpath の字・ASCII の小文字・hash）",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I5",
+   "kind": "invariant",
+   "text": "鎖が unknown の周は取得・end・目印の取り外し・released を進めない",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I6",
+   "kind": "invariant",
+   "text": "mkdir g<N> の後の全ての抜け道で end（withdrawn）を書いてから抜ける（節が持つ道だけ）",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I7",
+   "kind": "invariant",
+   "text": "解放は D12 で 1 回だけ全記録を判定。end（released）を書くのは核の 1 つの関数だけ",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I8",
+   "kind": "invariant",
+   "text": "世代の番号の読みは 10#・名前は ^g[0-9]{12}$ だけ。g= は予約で呼び手は書けない",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I9",
+   "kind": "invariant",
+   "text": "生死は試験の口（CM_VERIFY_TEST_KILL0_CMD・CM_VERIFY_TEST_OBS_FAULT の pid@…=ESRCH）で決める。実の deadPid() に頼らない",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I10",
+   "kind": "invariant",
+   "text": "止める口で待つ bash の子は afterEach で必ず kill（子を残さない）",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I11",
+   "kind": "invariant",
+   "text": "写しに替える行は写しを読み込んだこと（sha256 の pin・写しに g を書く関数が無い）を数える",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I12.counts-in-caller-shell",
+   "kind": "invariant",
+   "text": "数え（C8・止める口の #<n>）は呼び手の殻で持ち、点ごとのファイルに分ける。子の観測を数えに入れない",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I13",
+   "kind": "invariant",
+   "text": "目印の LOB_* と世代の記録の pid・token が違う組で、判断が世代の記録の値で行われる",
+   "mutation": "違反させる"
+  },
+  {
+   "id": "I12.no-subshell-call",
+   "kind": "static",
+   "text": "世代の核の関数に $(…) 呼びが無い（走査は static の欄）",
+   "mutation": "$(lock_gen_…) を足した写しで赤"
+  },
+  {
+   "id": "T2.stopped-collector",
+   "kind": "accept",
+   "text": "Issue 受入: 止まった回収者: 判定 → 長い停止 → 次の保有者が N+1 → 回収者が戻る → g<N> の end だけ・N+1 は開いたまま・錠は N+1（bash で直す前に赤）",
+   "mutation": "効く世代を今の最大へ"
+  },
+  {
+   "id": "T2.sigstop-resume",
+   "kind": "accept",
+   "text": "P0: 回収者・保有者を SIGSTOP して再開しても保有者は 1",
+   "mutation": "止めない／N を取り直す"
+  },
+  {
+   "id": "T4.concurrent-holders",
+   "kind": "accept",
+   "text": "並行 N 本の取得で同時の保有者が高々 1（bash・bash×JS）",
+   "mutation": "防御を外す"
+  },
+  {
+   "id": "T5.mixed-old-copies",
+   "kind": "accept",
+   "text": "旧い版の写し × 新版: 旧い読み手は新版の保有中に取らない・残る窓は §6.5 の行だけ",
+   "mutation": "窓を増やす"
+  },
+  {
+   "id": "T6.bash-recoverer",
+   "kind": "accept",
+   "text": "bash の回収者（holder-judged で停止）× 後継 bash／JS",
+   "mutation": "判定した世代以外にも end"
+  },
+  {
+   "id": "D2.supervisor-118",
+   "kind": "accept",
+   "text": "決定 2: supervisor-lock-machine-lock-4288 の 118 マスが by-path の鎖の形まで期待（弱めない）",
+   "mutation": "chainShape を外す"
+  },
+  {
+   "id": "D3.old-copy-successor",
+   "kind": "accept",
+   "text": "決定 3: 後継か回収者のどちらか片方を旧い bash の写しにする（4 it）",
+   "mutation": "写しを新版に戻す"
+  },
+  {
+   "id": "D4.extract-rmdir-first-point",
+   "kind": "accept",
+   "text": "決定 4: lock-extract-rmdir-4288 P2 の最初の unknown の点は gen-dir-mkdir",
+   "mutation": "点を替える"
+  },
+  {
+   "id": "UAT.drain-unsignalled",
+   "kind": "accept",
+   "text": "UAT up の引渡しが link の後の tmp・mv で失敗したとき、go を受けていない子のグループを空にしてから解放し failed になる（決定的な再現: 子の poll を居残らせる）",
+   "mutation": "drain を外す"
+  },
+  {
+   "id": "T7.no-run-lock-gen",
+   "kind": "static",
+   "text": "3 つのスクリプトに CM_RUN_LOCK_GEN の新しい出現が無い（決定 6）",
+   "mutation": "出現を足す"
+  },
+  {
+   "id": "S27.list-unknown-no-gc",
+   "kind": "row",
+   "text": "片付けの一覧が listed でない（unknown・absent）なら何も消さない（gc を進めない）",
+   "mutation": "|| return 0 を外す"
+  },
+  {
+   "id": "S27.gc-fail-named",
+   "kind": "row",
+   "text": "片付けの rm -rf（世代）・rm -f（他者の tmp）の失敗を machine-lock-gen-gc-failed で名指す",
+   "mutation": "名指しを外す"
+  },
+  {
+   "id": "S31.held-path-match",
+   "kind": "row",
+   "text": "保有の判定は「世代を持つ」かつ「パスが一致」の両方。別のロックを保有中の shell で、保有していないパスの解放は世代に触れない（2 つの mutex）",
+   "mutation": "パスの比べを外す"
+  },
+  {
+   "id": "S07.empty-chain-noop",
+   "kind": "row",
+   "text": "鎖に世代が無い（最大 0）とき D5・D6・保有の判定は世代に何も書かず g000000000000 を読まない",
+   "mutation": "|| return 0 を外す"
+  },
+  {
+   "id": "S18.core-release-deferred",
+   "kind": "row",
+   "text": "核の lock_release（VR 自身）も lock_gen_judge_held が deferred を返したら目印も世代も残して 1 を返す（missing/corrupt・他者の token の両方の枝）",
+   "mutation": "|| return 1 を外す"
+  },
+  {
+   "id": "S16.owner-extra",
+   "kind": "row",
+   "text": "kv の owner に呼び手の LOCK_OWNER_EXTRA の行を書く（墓でないとき）",
+   "mutation": "書かない"
+  },
+  {
+   "id": "S16.kv-tomb",
+   "kind": "row",
+   "text": "kv の墓の記録に tomb=1 を書く",
+   "mutation": "書かない"
+  }
+ ]
+}

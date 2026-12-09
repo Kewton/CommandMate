@@ -283,7 +283,7 @@ drain_group G:
 
 観測点の表（`tests/unit/verification/lock-observation-points-4288.ts` と同じ。`lock-observation-points-4288.test.ts` がこの表・コードから集めた観測点・生の呼び出しの許可の一覧を突き合わせ、行ごとに失敗を注入する）:
 
-#4559 PR-2 から、TS の観測は同期 JS の核のバイトの写し（`src/lib/verification/machine-lock-sync-core.generated.ts`、`machine-lock.ts` が import する）なので、TS の列は同期 JS の列と同じ集まりになる（#4559 コメント 7180525760）。世代の鎖の観測点（`gen-list` 以下、設計 [machine-lock-generation-4559.md](./machine-lock-generation-4559.md) §3〜§4）を表の最後に足した。bash の世代の行は PR-3。
+#4559 PR-2 から、TS の観測は同期 JS の核のバイトの写し（`src/lib/verification/machine-lock-sync-core.generated.ts`、`machine-lock.ts` が import する）なので、TS の列は同期 JS の列と同じ集まりになる（#4559 コメント 7180525760）。世代の鎖の観測点（`gen-list` 以下、設計 [machine-lock-generation-4559.md](./machine-lock-generation-4559.md) §3〜§4）を表の最後に足した。bash の世代の行は PR-3b（#4559）: 29 の点に bash を足し（`gen-tmp-write` は除く。bash の tmp の書き込みは `gen-owner-tmp`・`end-tmp`・`tomb-tmp`・`handoff-gen-tmp` の点）、bash だけの `gen-hash` を足した。
 
 | 観測点 | 実装 | 観測 | 不明のとき |
 |---|---|---|---|
@@ -333,42 +333,57 @@ drain_group G:
 | `handoff-go` | bash | 子の取り下げの `mkdir go` | 合図と読まない: exec しない |
 | `handoff-ack` | bash | 子の `mkdir ack`（受け取りの印） | exec しない（stage=ack） |
 | `handoff-watch` | bash | 見張りの `kill -0 -G`（`ack` の前） | G が空と読まない: 見張りを続ける（signal は送らない） |
-| `gen-realpath` | TS・同期 JS | ロックの親と root の realpath（鎖の選び。C7） | 鎖を選ばない: 取らない。次の周で読み直す（字面のパスへ落とさない） |
-| `gen-list` | TS・同期 JS | <name>.gen の一覧（最大の世代） | 世代が無いと読まない: その周回は世代を作らない（取らない） |
-| `gen-root-mkdir` | TS・同期 JS | マシンのロックの root の mkdir -p（鎖を選ぶ前。#4559 r7、PM の処分 4） | 鎖を選ばない: 取らない・D5 は deferred・D6 は kept。自分の点で名指す（gen-realpath ENOENT と名指さない） |
-| `gen-parent-mkdir` | TS・同期 JS | mkdir <root>/by-path（.gen の親。名前の鎖では root で EEXIST。#4559 r7 a2 P3-6） | 取らない（点・パス・errno を名指す。取得の外へ投げない） |
-| `gen-dir-mkdir` | TS・同期 JS | mkdir <name>.gen（無いときだけ） | 取らない（点・パス・errno を名指す） |
-| `gen-end-read` | TS・同期 JS | 最大の世代の end の lstat | 終わったと読まない: 回収も次の世代の mkdir もしない |
-| `gen-mkdir` | TS・同期 JS | mkdir g<M+1> | 取らない（作られたなら持ち主の無い世代: 猶予の後に墓） |
-| `gen-tmp-mkdir` | TS・同期 JS | mkdir <name>.gen.tmp（tmp の置き場） | 記録を足さない（取らない・終わりを書かない） |
-| `gen-owner-tmp` | TS・同期 JS | 世代の owner の tmp の排他作成と書き込み | 取らない。自分の世代に墓と end（withdrawn）を書く |
-| `gen-owner-link` | TS・同期 JS | link tmp → g<N>/owner（公開。墓と同じ名前を奪い合う L4） | 取らない。自分の世代に墓と end（withdrawn）を書く |
-| `gen-tmp-unlink` | TS・同期 JS | 自分の tmp の unlink | 残す（古さで片付く C8） |
-| `gen-postlist` | TS・同期 JS | 取得の後の <name>.gen の一覧（C2・L3） | 最大と読まない: 取らない。自分の世代に end（withdrawn） |
-| `gen-verify-end` | TS・同期 JS | 自分の世代の end の lstat（§4.1 の 6） | 取らない。自分の世代に end（withdrawn） |
-| `gen-verify-owner` | TS・同期 JS | 自分の世代の owner の読み直し（§4.1 の 6） | 取らない。自分の世代に end（withdrawn） |
-| `gen-tmp-list` | TS・同期 JS | <name>.gen.tmp の一覧（他者の古い tmp の片付け） | 片付けない（消さない） |
-| `gen-tmp-lstat` | TS・同期 JS | 他者の tmp の lstat（古さ） | 片付けない（消さない） |
-| `holder-read` | TS・同期 JS | 最大の世代の記録 owner・owner.h<k> の読み | 死んだと読まない: end を書かない（取らない） |
-| `holder-pid` | TS・同期 JS | 世代の記録の kill -0 <pid> | 死んだと読まない: end を書かない（取らない） |
-| `holder-group` | TS・同期 JS | 世代の記録の kill -0 -<pgid> | 空と読まない: end を書かない（取らない） |
-| `holder-relist` | TS・同期 JS | 全員死の後の owner.h<k+1> の lstat（C3） | 増えていないと読まない: end を書かない |
-| `end-tmp` | TS・同期 JS | end の tmp の排他作成と書き込み | end を書かない（回収しない・解放は名指して繰り返す） |
-| `end-link` | TS・同期 JS | link tmp → g<N>/end（EEXIST は既に終わった） | end を書かない（回収しない・解放は名指して繰り返す） |
-| `ownerless-gen-mtime` | TS・同期 JS | 持ち主の無い世代の mtime（墓の猶予） | 古いと読まない: 墓を置かない（取らない） |
-| `tomb-tmp` | TS・同期 JS | 墓の記録の tmp の排他作成と書き込み | 墓を置かない（取らない） |
-| `tomb-link` | TS・同期 JS | link tmp → g<M>/owner（墓。書き手の公開と同じ名前） | 墓を置かない（取らない） |
-| `beacon-gen-end` | TS・同期 JS | 目印の記録が名指す前の世代の end と世代の lstat（§6.1）。解放の end の link が ENOENT のときの自分の世代も（#4559 r6）。回収の end の link が ENOENT のとき・D5 が released を返す前の保有の世代も（#4559 r8） | 前の世代が終わったと読まない: 目印を外さない（取らない）。解放・回収は終わったと読まない（名指して繰り返す。D5 は deferred） |
+| `gen-realpath` | bash・TS・同期 JS | ロックの親と root の realpath（鎖の選び。C7） | 鎖を選ばない: 取らない。次の周で読み直す（字面のパスへ落とさない） |
+| `gen-hash` | bash | by-path の名前の sha256（shasum -a 256、無ければ sha256sum。bash だけ） | 鎖を選ばない: 取らない（字面のパスへ落とさない） |
+| `gen-list` | bash・TS・同期 JS | <name>.gen の一覧（最大の世代） | 世代が無いと読まない: その周回は世代を作らない（取らない） |
+| `gen-root-mkdir` | bash・TS・同期 JS | マシンのロックの root の mkdir -p（鎖を選ぶ前。#4559 r7、PM の処分 4） | 鎖を選ばない: 取らない・D5 は deferred・D6 は kept。自分の点で名指す（gen-realpath ENOENT と名指さない） |
+| `gen-parent-mkdir` | bash・TS・同期 JS | mkdir <root>/by-path（.gen の親。名前の鎖では root で EEXIST。#4559 r7 a2 P3-6） | 取らない（点・パス・errno を名指す。取得の外へ投げない） |
+| `gen-dir-mkdir` | bash・TS・同期 JS | mkdir <name>.gen（無いときだけ） | 取らない（点・パス・errno を名指す） |
+| `gen-end-read` | bash・TS・同期 JS | 最大の世代の end の lstat | 終わったと読まない: 回収も次の世代の mkdir もしない |
+| `gen-mkdir` | bash・TS・同期 JS | mkdir g<M+1> | 取らない（作られたなら持ち主の無い世代: 猶予の後に墓） |
+| `gen-tmp-mkdir` | bash・TS・同期 JS | mkdir <name>.gen.tmp（tmp の置き場） | 記録を足さない（取らない・終わりを書かない） |
+| `gen-owner-tmp` | bash・TS・同期 JS | 世代の owner の tmp の排他作成と書き込み | 取らない。自分の世代に墓と end（withdrawn）を書く |
+| `gen-owner-link` | bash・TS・同期 JS | link tmp → g<N>/owner（公開。墓と同じ名前を奪い合う L4） | 取らない。自分の世代に墓と end（withdrawn）を書く |
+| `gen-tmp-unlink` | bash・TS・同期 JS | 自分の tmp の unlink | 残す（古さで片付く C8） |
+| `gen-postlist` | bash・TS・同期 JS | 取得の後の <name>.gen の一覧（C2・L3） | 最大と読まない: 取らない。自分の世代に end（withdrawn） |
+| `gen-verify-end` | bash・TS・同期 JS | 自分の世代の end の lstat（§4.1 の 6） | 取らない。自分の世代に end（withdrawn） |
+| `gen-verify-owner` | bash・TS・同期 JS | 自分の世代の owner の読み直し（§4.1 の 6） | 取らない。自分の世代に end（withdrawn） |
+| `gen-tmp-list` | bash・TS・同期 JS | <name>.gen.tmp の一覧（他者の古い tmp の片付け） | 片付けない（消さない） |
+| `gen-tmp-lstat` | bash・TS・同期 JS | 他者の tmp の lstat（古さ） | 片付けない（消さない） |
+| `holder-read` | bash・TS・同期 JS | 最大の世代の記録 owner・owner.h<k> の読み | 死んだと読まない: end を書かない（取らない） |
+| `holder-pid` | bash・TS・同期 JS | 世代の記録の kill -0 <pid> | 死んだと読まない: end を書かない（取らない） |
+| `holder-group` | bash・TS・同期 JS | 世代の記録の kill -0 -<pgid> | 空と読まない: end を書かない（取らない） |
+| `holder-relist` | bash・TS・同期 JS | 全員死の後の owner.h<k+1> の lstat（C3） | 増えていないと読まない: end を書かない |
+| `end-tmp` | bash・TS・同期 JS | end の tmp の排他作成と書き込み | end を書かない（回収しない・解放は名指して繰り返す） |
+| `end-link` | bash・TS・同期 JS | link tmp → g<N>/end（EEXIST は既に終わった） | end を書かない（回収しない・解放は名指して繰り返す） |
+| `ownerless-gen-mtime` | bash・TS・同期 JS | 持ち主の無い世代の mtime（墓の猶予） | 古いと読まない: 墓を置かない（取らない） |
+| `tomb-tmp` | bash・TS・同期 JS | 墓の記録の tmp の排他作成と書き込み | 墓を置かない（取らない） |
+| `tomb-link` | bash・TS・同期 JS | link tmp → g<M>/owner（墓。書き手の公開と同じ名前） | 墓を置かない（取らない） |
+| `beacon-gen-end` | bash・TS・同期 JS | 目印の記録が名指す前の世代の end と世代の lstat（§6.1）。解放の end の link が ENOENT のときの自分の世代も（#4559 r6）。回収の end の link が ENOENT のとき・D5 が released を返す前の保有の世代も（#4559 r8） | 前の世代が終わったと読まない: 目印を外さない（取らない）。解放・回収は終わったと読まない（名指して繰り返す。D5 は deferred） |
 | `gen-tmp-write` | TS・同期 JS | 世代の記録の tmp の書き込み（owner・end・墓・引渡し） | その記録を足さない（tmp は残す。次の試行は別の名前 C8） |
-| `gen-fields-read` | TS・同期 JS | 世代の fields の読み（merge-pr のフェーズ。回収の callback と held by） | 回収しない（未確認の書き込みを idle と読まない）。次の周で読み直す |
-| `handoff-gen-tmp` | TS・同期 JS | 引渡しの記録 owner.h<k> の tmp の排他作成と書き込み | ゲートを始めない（stage=tmp。目印を書き直さない） |
-| `handoff-gen-link` | TS・同期 JS | link tmp → g<N>/owner.h<k> | ゲートを始めない（stage=tmp。目印を書き直さない） |
+| `gen-fields-read` | bash・TS・同期 JS | 世代の fields の読み（merge-pr のフェーズ。回収の callback と held by） | 回収しない（未確認の書き込みを idle と読まない）。次の周で読み直す |
+| `handoff-gen-tmp` | bash・TS・同期 JS | 引渡しの記録 owner.h<k> の tmp の排他作成と書き込み | ゲートを始めない（stage=tmp。目印を書き直さない） |
+| `handoff-gen-link` | bash・TS・同期 JS | link tmp → g<N>/owner.h<k> | ゲートを始めない（stage=tmp。目印を書き直さない） |
+
+#### verify-run.sh の外の点（`scripts/uat/run-lock.sh`）
+
+この表は §2.8 の表の行ごとの試験（`lock-observation-points-4288`）の対象外。run-lock.sh の実の点との一致は `lock-bash-fault-set-pid-4559` が固定する（run-lock.sh の `lock_obs_*`・`lock_gone_candidates` の点のうち verify-run.sh に無いもの＝この表）。点の欄は `` `点`（run-lock.sh） `` の形（§2.8 の表の行と読まれない）。出どころはどれも adbc7f9bf（#4288 PR1b #4320）。
+
+| 点 | 実装 | 観測するもの | 不明のとき |
+|----|------|------------|-----------|
+| `why-owner`（run-lock.sh） | bash | 断りの文の保有者の読み（会った世代の保有者の記録、無ければ `<lock>/owner`） | 保有者と読まない: `cannot tell: point=why-owner path=… errno=…` で断る |
+| `why-list`（run-lock.sh） | bash | owner の無い `<lock>` の中身の一覧（「まだ owner が無い」か「空でない」か） | 空と読まない: `cannot tell: point=why-list path=… errno=…` で断る |
+| `inherit-owner`（run-lock.sh） | bash | D8 の継承: `<lock>/owner` の読み（親の token で生きているか） | 継がない（ふつうの取得へ。そこで断る） |
+| `inherit-list`（run-lock.sh） | bash | D8 の継承: `<lock>` が無いときの退避の記録の一覧 | 継がない |
+| `inherit-gone-owner`（run-lock.sh） | bash | D8 の継承: 退避の記録の owner の読み（同じ token で生きているか） | その記録を継がない |
+| `handoff-read`（run-lock.sh） | bash | 公開の前の最初の owner の読み（T0 の欄 `label`・`run_dir` の引き継ぎと pid の確かめ） | 読み直さず、ゲートを始めない（stage=token。点と errno を名指す）〔#4559 PR-3b〕。欠損も同じ（目印が無い＝自分の保有でない。公開しない、stage=token、errno=ENOENT）・壊れた記録は errno=EINVAL〔#4559 PR-3b、R9 と :379 の同じ原則〕 |
 
 - **網羅の検査**（D2・E の入口の網羅の検査と同じ形）: `tests/unit/verification/lock-observation-scan-4288.ts` が 3 実装のソースから (1) 名前の付いた観測点（`lock_obs_* <点>`・`lock_rmdir_errno <点>`・`obs.*('<点>'`〔`obs.rmdir` を含む〕・`goneCandidates(ctx, '<点>')`・`lock_gone_candidates <点>`）と (2) 観測の**生の呼び出し**（bash の `kill -0`・`mkdir`・`mv`・`ls`・`cat`・`ps -o`・`.gone-*` の glob・`lock_owner_field`、TS・同期 JS の `process.kill(`・`readdirSync(`・`lstatSync(`・`readFileSync(`・`mkdirSync(`・`renameSync(`・`readOwner(`）を、それを含む関数ごとに数える。(1) は上の表と一致、(2) は「観測の関数そのもの」か理由つきの許可（札の書き込み・置き場の `mkdir -p`・待ちの表示など、判断に使わないか既に fail-closed のもの）の一覧と件数まで一致しなければ落ちる。自己テストで、新しい関数の `kill -0`・glob・`readdirSync`、許可した関数の 2 つ目の呼び出し、表に無い観測点（`rmdir` の点の名前の変更と、新しい関数の `obs.rmdir`／`lock_rmdir_errno` を含む）のそれぞれを足したソースで検査が落ちることを確かめる。
 - **行ごとの注入**: 読み手の 18 点 × 3 実装（54 行）は、行ごとに「注入あり → 取らない・消さない・解放しない（待ちは予算で終わり、点・パス・errno を出す）」と「同じ状態で注入なし → 逆の結果」の対で固定する（注入が結果を変えたことの対照）。書き手の 9 点は `verify-run-holder-group-4288.test.ts` で `FAIL exit=125`・`stage=…`・副作用 0 を固定する。実物の失敗（root の `chmod 0333`）でも 3 実装が取らないこと、直しを外した形（bash の glob で未展開を「無い」と読む読み手、同期 JS の一覧の失敗を空とする読み手、第 4 版の `kill -0` の成功だけを見るグループの判定）が同じ失敗の下で取る・解放することを陽性の対照にする。
 - **札（#4277）の観測**: 札の一覧も同じ規則に入れた（`list-queue`）。取得の周回で `.queue` が一覧できなければその周回は先頭にならず、札を取る `takeTicket`／`lock_take_ticket` も一覧の失敗では札を取らない（後から一覧して遅れの判定ができないので取り下げる）。札の形・番号・回収の規約は変えない。
+  - link の後の一覧が欠損（空）なら、大きい番号は無い＝札を保つ（JS takeTicket、machine-lock-sync.mjs:583）。取り下げは一覧の失敗か、自分の札より大きい番号があるときだけ〔#4559 PR-3b〕
 
-- **#4288 の 2 番（run-lock・supervisor.lock を載せる土台、PR1a）で足した点**（[lock-reservation-rest-4288.md](./lock-reservation-rest-4288.md) §1.6）: `owner-create`・`owner-readback`（D3: owner の排他作成と読み直し。3 実装）、`ownerless-mtime`・`ownerless-rmdir`（D3: `ownerlessGraceMs` を渡したときだけ。bash・同期 JS）。`handoff-token`・`handoff-publish`・`handoff-verify` は同期 JS の `handOff`（D4）も通る（不明なら引き渡さない＝守る子を始めない）。bash の引渡し `lock_hand_off`（D4）・持ち主でない者の解放 `lock_release_as_head`（D5、`release-owner` と `pid`・`group`）・回収だけ `lock_recover_only`（D6、`lock-owner` と回収の各点）・子の待ち `lock_child_wait`（D9、`handoff-self`・`handoff-go`・`handoff-ack`）は既存の点を使う。読み込み口 `scripts/lib/machine-lock.sh` だけにある観測は、supervisor.lock の `ps -o lstart=`（点 `lstart`、D7。注入は `CM_VERIFY_TEST_OBS_FAULT=lstart=<ERRNO>`、不明は回収しない）と、自己解放 `lock_release_held`（D12）の `release-owner`・`group`・`pid`。この 2 つは 3 実装の走査の対象外のファイルなので表の行にせず、`tests/unit/verification/machine-lock-options-4288.test.ts` が注入で固定する。
+- **#4288 の 2 番（run-lock・supervisor.lock を載せる土台、PR1a）で足した点**（[lock-reservation-rest-4288.md](./lock-reservation-rest-4288.md) §1.6）: `owner-create`・`owner-readback`（D3: owner の排他作成と読み直し。3 実装）、`ownerless-mtime`・`ownerless-rmdir`（D3: `ownerlessGraceMs` を渡したときだけ。bash・同期 JS）。`handoff-token`・`handoff-publish`・`handoff-verify` は同期 JS の `handOff`（D4）も通る（不明なら引き渡さない＝守る子を始めない）。bash の引渡し `lock_hand_off`（D4）・持ち主でない者の解放 `lock_release_as_head`（D5、`release-owner` と `pid`・`group`。回収の直前の読み直しは取得・D6 と同じ `lock-owner`〔#4559 PR-3b〕）・回収だけ `lock_recover_only`（D6、`lock-owner` と回収の各点）・子の待ち `lock_child_wait`（D9、`handoff-self`・`handoff-go`・`handoff-ack`）は既存の点を使う。読み込み口 `scripts/lib/machine-lock.sh` だけにある観測は、supervisor.lock の `ps -o lstart=`（点 `lstart`、D7。注入は `CM_VERIFY_TEST_OBS_FAULT=lstart=<ERRNO>`、不明は回収しない）と、自己解放 `lock_release_held`（D12）の `release-owner`・`group`・`pid`。この 2 つは 3 実装の走査の対象外のファイルなので表の行にせず、`tests/unit/verification/machine-lock-options-4288.test.ts` が注入で固定する。
 - **§6 の止め所との対応**: §6 の `fault:group|token|mv|verify|signal|child-go|child-ack` は、観測点 `handoff-group|handoff-token|handoff-publish|handoff-verify|handoff-signal|handoff-go|handoff-ack` への注入（`CM_VERIFY_TEST_OBS_FAULT`）に置き換えた。`CM_VERIFY_TEST_HANDOFF` の `fault:` に残したのは観測でない `tmp`（tmp の書き込み）と `drain`（`drain_group` を signal を送らずに 1 にする）だけ。`pause:` は §6 のとおり（`forked`・`group`・`watchdog`・`tmp`・`published`・`signalled`・`acked`〔子の側、`ack` の後・exec の前〕・`leader-exited`・`drain-term`・`recover-moved`・`restore-mkdir`・`restore-owner`）。
 
 #### 実装での判断（設計からの差。理由つき）

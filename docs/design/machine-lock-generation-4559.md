@@ -54,6 +54,7 @@
 - **root の realpath が resolved でなければ選ばない（PR-2 の直し r6、C7-I2）**: 親と同じく、root の realpath が不明（EIO など）でも無い（ENOENT）でも、名前の鎖も by-path も選ばない（その周は取らず、`gen-realpath` と root のパスを名指し、次の周で読み直す）。取得（と保有者でない者の解放・回収 D5・D6）は観測の前に root を `mkdir -p` で作る（by-path の鎖は root の中に置く。run-lock のロックは root の外なので、root の無い機械でも取れるように）。この `mkdir -p` は観測点 `gen-root-mkdir` で、作れなければ（親の権限など）その点と root のパス・errno で名指し、鎖を選ばない（`gen-realpath` の ENOENT とは名指さない。PR-2 の直し r7、PM の処分 4）。by-path の鎖の親 `<root>/by-path` の `mkdir` も観測点 `gen-parent-mkdir`（失敗は名指して取らない。取得の外へ投げない。レビュー a2 P3-6）。だから root の realpath が absent なのは、観測の間に消された・綴りが違うときだけ
 - 試験の口 `hooks.genDir` は試験だけが渡す（C7-I4。本物の入口の run-lock・TS・merge-pr・merge-train が渡さないことを T2 の走査で固定する）。鎖が不明のとき（C7-I3）は、鎖に依る判断（世代の取得・`end`・目印の取り外し・`released`・世代の保有者の読み）を進めない。保有者でない者の解放・回収（D5・D6）はその周に世代に何も書かず作らず、目印にも触れず、D5 は `deferred`・D6 は `kept` を返して不明の点を名指す（PR-2 の直し r7、レビュー a2 P2-1・b2 P2-2）。どの公開の関数のどの観測点で、どの値（resolved・absent・unknown）のときに何をするかは §8.4 の表（機械で作る）で固定する
 - **C7 の前提（#4559 コメント 7183455133）**: S1・S2 の証明は、同じロックの書き手がみな同じ鎖を見ることを前提にする。そのため親と root の realpath は観測（`gen-realpath`）で、失敗は不明として名指し、鎖を選ばずに取らず、次の周で読み直す（字面のパスへ落とさない）。鎖の置き場の明示（`hooks.genDir`）は試験の口だけで、呼び手・TS からは渡らない
+- **bash の realpath（PR-3b、PM の Q1）**: bash は親と root を `realpath` コマンドの出力（の文字列）で比べ、by-path の hash もその文字列から作る（JS の native の realpath と同じ実体の綴り）。`realpath` が無い・失敗するときは `gen-realpath` の不明として鎖を選ばず取らない（安全の側に閉じる）。`realpath` を持たない macOS 12 以前ではこのロックを取れない。hash は `shasum -a 256`、無ければ `sha256sum`（どちらも無い・答えが 64 桁の 16 進でないときは `gen-hash` の不明）。root の解決も JS と揃える: 空白だけの `CM_VERIFY_LOCK_ROOT` は無いのと同じ、`HOME` が無ければ passwd の home（bash の `~`）
 - 世代のディレクトリの中は「足すだけ」。書き換えるのは `fields` だけ
 - 記録には世代の番号を持たせる: JSON（SJ・TS・VR のゲート）は `"g":<N>`、kv（ML・supervisor・run-lock）は `g=<N>` の 1 行。`g` は予約の欄に足し、呼び手が書けないようにする
 - supervisor.lock の世代の記録にも `lstart=`・`started_at=` を書く（D7 を世代の回収で使うため）
@@ -203,12 +204,12 @@
 | STALE-NEST | `run_lock_take_stale`・`product_lock_take_stale` を持つ旧い `run-lock.sh`・`lib.sh` | #4559 | open | 旧い `.stale.*` の戻し（`[ -e "$dir" ] \|\| mv "$aside" "$dir"`）の確かめと mv の間に新版が目印を `mkdir` すると、退避が目印の中に入れ子になる |
 | M3-ERASE | PR1b より前の `run-lock.sh`（`ffcb54d05`）・PR1c より前の `lib.sh`（`5507b811e`） | #4559 | later-PR | M3 の塞ぎ（ファイル）を 1 分より古ければ消して取る（止まり無しで 2 者）。M3 を `~/.commandmate/locks` の名前に限って道ごと消す。M3 の PR で行として固定する |
 | TICKET-DONE | 札の規約で待つ旧い版の書き手（develop の今の 3 実装） | #4560 | open | 札の done の照合 → `mv -f`（`lock_mark_done`）。新版どうしでは安全を世代が決めるので害にならず、旧い版との間でだけ札の取り違えとして残る |
-| OLD-W-MV | 止まった旧い書き手（ticket の無い PR1b より前の `run-lock.sh`・supervisor.lock の書き手・汎用シェルに読み込んだ旧い写し） | #4559 | later-PR | 止まった旧い書き手が戻り、後継の目印の owner を名前で `mv -f` して置き換える（表 F の F49 と、F71 の `mv -f`）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-APPEND | 止まった PR1a の書き手（`: >` の後に `cat >>`、失敗で `rm -f owner`） | #4559 | later-PR | 札を外された旧い書き手が戻り、後継の目印の owner に名前で追記する・名前で消す（F50 と、F71 の名前で消す操作）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-INODE | PR1a より前の写し（`printf > owner`、旧い cmate-verify） | #4559 | later-PR | owner を開いた後に止まった旧い書き手が戻り、消された inode へ書いて持ったと信じる（F51）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-RMRF | 時計が戻った旧い書き手（PR1b より前の `run-lock.sh` など） | #4559 | later-PR | tmp を古いと読まれて外された旧い書き手が戻り、後始末の `rm -rf "$dir"` で後継の目印を名前で消す（F55）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-W-UNDO-CREATE | owner を名前で作る旧い書き手（`: >`・`printf >`） | #4559 | later-PR | 目印の公開の取り消し（undo）で owner が退いた瞬間に、旧い書き手が名前で owner を作り、戻しの link が EEXIST になる（F58）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
-| OLD-PUTBACK-OVERLAP | 目印の戻しを持つ旧い版（#4288 の 3 実装の旧い写し） | #4559 | later-PR | 新版どうしは L4 で閉じた F69 の形が、目印の上で旧い版の戻しと重なる所に残る（空いた名前への公開と戻しの EEXIST で 2 者。F69）。PR-3（bash の世代化）で閉じる |
+| OLD-W-MV | 止まった旧い書き手（ticket の無い PR1b より前の `run-lock.sh`・supervisor.lock の書き手・汎用シェルに読み込んだ旧い写し） | #4559 | open | 止まった旧い書き手が戻り、後継の目印の owner を名前で `mv -f` して置き換える（表 F の F49 と、F71 の `mv -f`）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-APPEND | 止まった PR1a の書き手（`: >` の後に `cat >>`、失敗で `rm -f owner`） | #4559 | open | 札を外された旧い書き手が戻り、後継の目印の owner に名前で追記する・名前で消す（F50 と、F71 の名前で消す操作）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-INODE | PR1a より前の写し（`printf > owner`、旧い cmate-verify） | #4559 | open | owner を開いた後に止まった旧い書き手が戻り、消された inode へ書いて持ったと信じる（F51）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-RMRF | 時計が戻った旧い書き手（PR1b より前の `run-lock.sh` など） | #4559 | open | tmp を古いと読まれて外された旧い書き手が戻り、後始末の `rm -rf "$dir"` で後継の目印を名前で消す（F55）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-W-UNDO-CREATE | owner を名前で作る旧い書き手（`: >`・`printf >`） | #4559 | open | 目印の公開の取り消し（undo）で owner が退いた瞬間に、旧い書き手が名前で owner を作り、戻しの link が EEXIST になる（F58）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
+| OLD-PUTBACK-OVERLAP | 目印の戻しを持つ旧い版（#4288 の 3 実装の旧い写し） | #4559 | open | 新版どうしは L4 で閉じた F69 の形が、目印の上で旧い版の戻しと重なる所に残る（空いた名前への公開と戻しの EEXIST で 2 者。F69）。新版の bash（PR-3）が入り、旧い写し（cmate-verify・汎用シェル）が無くなるまで残る |
 
 ---
 
@@ -311,6 +312,8 @@ CI は `fileParallelism: false`・負荷が高いので、1 ファイルの単�
 | `machine-lock-generation-doc-4559.test.ts`（T7） | PR-1 | 5 秒 | 1 秒未満（PR-2 の表 F との対を足して 50 行・0.7 秒） |
 | `machine-lock-generation-4559.test.ts`（T2・T4・T6 の JS） | PR-2 | 60 秒（超えるならファイルを分ける） | 13.3 秒・192 MB（98 行。2026-11-26、PR-2 の作業木）。r7 の後 22.6 秒・239 MB（138 行。T2 の交差の行は B が止まるまで最長 8 秒待つ） |
 | `machine-lock-generation-seams-4559.test.ts`（T3） | PR-2・PR-3 | 30 秒 | 0.7 秒・177 MB（自分の墓の 3 行を足す前の 8 行。2026-11-26）。r7 の §8.4 のゲート（297 行 × 3 値の走り、壊した写し 2 つ）を足して 6.3 秒・226 MB（20 行）。r8 の届いた回ごとの行（864 行、2 回目以降 239 行）と壊した写し 10 本で 14.9 秒・350 MB（29 行） |
+| `lock-bash-generation-table-4559.test.ts`（bash の原子の表。S01–S44・R1–R5 × 今の bash／7c8f5aa9b の写し） | PR-3b | 120 秒 | 約 40 秒（99 行・行ごとに bash を 1〜6 本。2026-12-07、PR-3b の作業木） |
+| `machine-lock-generation-bash-4559.test.ts`（T2・T4・T6 の bash。止まった回収者 × 後継の bash／JS・SIGSTOP・並行の取得、表の原子を分けた行と不変条件の行。行と項目表の対は `lock-bash-generation-items-4559.test.ts`） | PR-3b | 90 秒 | 34.1 秒（37 行。2026-12-07、PR-3b の作業木）。再指示 4 の 8 行を足して 49.3 秒（45 行） |
 | `machine-lock-generation-mixed-4559.test.ts`（T5） | PR-2（新 JS × 今の bash・旧い JS の写し × 新 JS）・PR-3（bash の新版） | 60 秒（bash の別プロセスの行は 1 マス 1〜2 秒の見込み） | PR-2 の 4 行で 2.5 秒・187 MB（2026-11-26） |
 
 ### 8.3 名前を変える操作と直前の継ぎ目（T3 の表。`tests/unit/verification/lock-generation-4559-harness.ts` の `OPS` から作る。手で直さない）
@@ -1252,6 +1255,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 - **PR-1**: この文書＋T1＋T7（振る舞いは変えない）
 - **PR-2**: SJ の核（世代の手順を export。今の回収は目印の旧い版の保有者のためだけに残す）＋TS の import（重複する手順を消す。TS の配布物に SJ の核が bundle されることを確かめる）＋目印＋`fields` の写し＋D8 の継承＋T2・T4・T6 の JS の行＋T3 の JS の部分＋T5 の「新 JS × 今の bash」の組。`docs/design/machine-lock-owner-atomic-4288.md` の保証の文・I8・表 F を書き直し、T7 に表 F との対を足す。`changelog.d/4559.md` を閉じた版の説明へ替える
 - **PR-3**: bash（`verify-run.sh` と `.agents` の鏡）＋sync-map の pin 3 つ（cmate-verify の `SKILL.md`・`scripts/tests/run-tests.sh`・`scripts/verify-run.sh`）＋SKILL.md のロックの規約の表＋`scripts/lib/machine-lock.sh`（`lock_release_held` を世代の解放の順に、needs-head を世代の回収に寄せる）＋`scripts/uat/run-lock.sh`＋T2 の bash の行＋T3 の bash の部分＋T5
+- PR-3 は 2 つに分けた: PR-3a（台の env の root の口と 7c8f5aa9b の旧い写し）、PR-3b（bash の世代化。上の PR-3 の中身。表の試験 `lock-bash-generation-table-4559.test.ts` を先に赤で置いた）
 - 外の読み手（merge-pr・merge-train・`lib.sh` の `product_lock_kind`・`src/lib/agent-health/run-lock.ts`）は核の「今の保有者を読む」口へ移す（PR-2・PR-3 の該当する方）
 - PR-2 の TS は SJ の核をバイトのまま写した生成物を import する（案 F）。写しは一致の試験で固定し、T3 の走査は一致を前提に写しを除く。`run-lock.ts` は配布物に入らないので SJ を直に import したまま
 - M2／M3 の切替の手順（§6.3）は PR-3 の後の別 PR。常駐 worktree の更新が済んでから。counterpart（skills 側）の移植は別（PM・人）
@@ -1264,3 +1268,7 @@ PR-2 の直し r7（PM の処分 1）を、r8（レビュー a3 P2-2 ＝ b3 P2-1
 - **D-1 身を引く `end`（決まった。PM の処分 (a)）**: 身を引く `end` を外した版は、(i)・(ii)・厳しい C4・片付け無しのどの組でも S1・S2・S4 に違反しなかった。手順は v3.1 のまま（書く）で、身を引く `end` を「安全・活性に要らない、診断と片付けの目印」と書いた（§4.1）。壊した版の一覧から外し、活性の壊した版の 2 本目に `no-tomb` を足した（§7.2）。「要らない」は自分より大きい世代を見て身を引く場合に限る。それ以外の諦める道は自分の世代に `end` を書く（§4.1。壊した版 `abort-no-end` が S4 で赤）
 - **D-2 `HOREL` の数え方（決まった）**: 元の模型は「子が走っている間の解放」を数えていて、§4.2 の決まりの下では壊した版 `release-live-child` でしか届かない（変えない版で 0）。T1 は「子の記録を持つ世代の解放」を数える（前の周の子を持ち越した解放は数えない。§7.1）
 - **D-3 `release-live-child` の最初の違反（模型の限界として記録）**: 元の模型では S1（2 人）、親が終わった者は `child-exit` だけを歩く直しの後は S2（生きた保有者の世代が終わらされる）。S1 だけを見ても赤なので、赤の理由は両方を比べた。模型は 1 者の子を保有ごとに数え直すが、この壊した版では前の保有の子が残ったまま同じ者が次の保有者になりうる（§7.4 の限界 (2)）。安全の側の数え漏れにはならない
+- **D-PR3b-1 bash の観測点（PR-3b）**: 世代の記録の生死は bash でも `holder-pid`・`holder-group` で観測する（目印の `pid`・`group` とは別。目印に注入する試験の `pid@…=EPERM` が世代の判定に効かない）。世代の記録は D7 で包んだ `lock_record_state` を通る（supervisor.lock の `lstart=`。S43）
+- **D-PR3b-2 墓の token（PR-3b）**: 墓の記録の token は書いた回収者の token（JS と同じ）。墓は保有ではなく、表の試験は墓を保有者として数えない
+- **D-PR3b-4 `fields` の形と空の HOME（PR-3b の再指示 3）**: bash は `fields` を JS の `JSON.parse` が読む平らな object（`{}`、値は文字列・数・`true`・`false`・`null`）だけ読める（`{bad`・`{bad}` は JS と同じく `gen-fields-read` の不明）。入れ子の値も不明と読む（JS より厳しい。回収しない側で、`setOwnerFields` は平らな object しか書かない）。bash は held by に `fields` を重ねない（読み手が無い。重ねる順は記録の `owner` → 最後の引渡し）。空の HOME は `os.homedir()` と同じく空の home（root は `.commandmate/locks`。`path.join('', …)` の形）、HOME が無いときは passwd の home（bash の `~`）
+- **D-PR3b-3 §6.5 の 6 行（人の決定 1、PR-3b）**: `OLD-PUTBACK-OVERLAP` の文を `OLD-W-*` と同じ「旧い写しが無くなるまで残る」に揃えた。6 行の状態は `open`（旧い写しが無くなるまで残る。人の承認 C3、12-07）。§6.5 の状態を固定する文書の試験（`machine-lock-generation-doc-4559.test.ts` の `MIXED_ROWS`）と表の S35 の oracle も同じコミットで `open` に変えた

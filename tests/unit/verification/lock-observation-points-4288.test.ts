@@ -237,6 +237,8 @@ interface Scenario {
   between?: (name: string) => { fn: () => void; sh: string };
   /** #4288 PR1a-f: a fault injected in both runs (the failure that leads to this point, e.g. the read-back for the undo). */
   alsoFault?: string;
+  /** #4559 PR-3b: bash's env root, other than `root` (a lock outside it: the by-path chain), in both runs. */
+  bashEnvRoot?: boolean;
 }
 
 /** An owner-less, empty <lock> made `ageMs` ago, read with the 60 s grace of run-lock (#4288 PR1a D3). */
@@ -279,7 +281,36 @@ const notTaken = (r: TakeResult, impl: Impl) => {
 
 // #4559 PR-2 (T6, design §8.1: the generation's points added to this table of injections). The lock's
 // generations are where the core puts them (genDirOf: by-path for a lock outside the machine-lock root).
-const genOf = (name: string) => lockSync.genDirOf(lockOf(root, name));
+// #4559 PR-3b: bash's child has CM_VERIFY_LOCK_ROOT=root (lock-4288-harness), so bash's chain is the named one in `root`
+// (<root>/<name>.gen, C7) — computed by the same genDirOf with that env root. `rowImpl` is the row being run.
+let rowImpl: Impl | null = null;
+/** #4559 PR-3b: the env root of a bash row with `bashEnvRoot` (a lock outside it), and the script that sets it. */
+let rowEnvRoot: { dir: string; envRoot: string; script: string } | null = null;
+const SECTION_MARK = /^# --- machine-wide gate lock.*$/m;
+const SECTION_END = /^# --- gate execution.*$/m;
+const bashWithEnvRoot = (): { dir: string; envRoot: string; script: string } => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-obs-4288-'));
+  // The lock stays where the driver names it (<root>/<name>.lock, taken by its path as run-lock and machine-lock.sh
+  // do) while the env root is elsewhere: the by-path chain, whose name bash hashes. The lock code is the file's own.
+  const script = mutatedBash(dir, (src) =>
+    src
+      .replace(SECTION_MARK, (m) => `${m}\nCM_T_LOCK_DIR=$CM_VERIFY_LOCK_ROOT\nexport CM_VERIFY_LOCK_ROOT="$CM_T_ENV_ROOT"`)
+      .replace(SECTION_END, (m) => `lock_acquire() { lock_acquire_path "$CM_T_LOCK_DIR/$1.lock" "$CM_T_LOCK_DIR/$1.queue" "$2"; }\n${m}`),
+  );
+  return { dir, envRoot: path.join(dir, 'locks'), script };
+};
+const genDirWithRoot = (lock: string, envRoot: string): string => {
+  const before = process.env.CM_VERIFY_LOCK_ROOT;
+  process.env.CM_VERIFY_LOCK_ROOT = envRoot;
+  try {
+    return lockSync.genDirOf(lock);
+  } finally {
+    if (before === undefined) delete process.env.CM_VERIFY_LOCK_ROOT;
+    else process.env.CM_VERIFY_LOCK_ROOT = before;
+  }
+};
+const genOf = (name: string) =>
+  rowImpl === 'bash' ? genDirWithRoot(lockOf(root, name), rowEnvRoot?.envRoot ?? root) : lockSync.genDirOf(lockOf(root, name));
 const genState = (name: string) => {
   const g = path.join(genOf(name), lockSync.genName(1));
   return { owner: fs.existsSync(path.join(g, 'owner')), end: fs.existsSync(path.join(g, 'end')) };
@@ -306,6 +337,8 @@ const genNotTaken = (end: boolean | null = null): Pick<Scenario, 'injected' | 'c
 });
 const GEN_SCENARIOS: Record<string, Scenario> = {
   'gen-realpath': { code: 'EIO', setup: () => {}, ...genNotTaken() },
+  // #4559 PR-3b: bash's by-path hash (a command) fails: the chain is not chosen, nothing taken, named.
+  'gen-hash': { code: 'EIO', setup: () => {}, bashEnvRoot: true, ...genNotTaken() },
   // #4559 r7 (PM's disposition 4, a2 P3-6): the root's mkdir -p and the parent of .gen, observed
   'gen-root-mkdir': { code: 'EIO', setup: () => {}, ...genNotTaken() },
   'gen-parent-mkdir': { code: 'EIO', setup: () => {}, ...genNotTaken() },
@@ -871,11 +904,20 @@ describe('every reader row: an injected failure is unknown, and unknown takes, d
     expect(Object.keys(SCENARIOS).sort()).toEqual([...new Set(READER_ROWS.map((r) => r.point))].sort());
   });
 
+  afterEach(() => {
+    rowImpl = null;
+    if (rowEnvRoot) fs.rmSync(rowEnvRoot.dir, { recursive: true, force: true });
+    rowEnvRoot = null;
+  });
+
   it.each(READER_ROWS)('$impl $point → $unknown', async ({ point, impl }) => {
     const s = SCENARIOS[point];
     const name = `obs-${point}`;
+    rowImpl = impl;
+    if (impl === 'bash' && s.bashEnvRoot) rowEnvRoot = bashWithEnvRoot();
+    const envRoot = rowEnvRoot ? { bashScript: rowEnvRoot.script, env: { CM_T_ENV_ROOT: rowEnvRoot.envRoot } } : {};
     s.setup(name);
-    const injected = await take(impl, root, name, { fault: `${point}=${s.code}${s.alsoFault ? ` ${s.alsoFault}` : ''}`, between: s.between?.(name) });
+    const injected = await take(impl, root, name, { fault: `${point}=${s.code}${s.alsoFault ? ` ${s.alsoFault}` : ''}`, between: s.between?.(name), ...envRoot });
     // #4559 PR-2 (P3, #4559 comment 7183455133): the row ran through TS's seam of this point (not green by not reaching it)
     if (impl === 'ts') expect(lastFaultCalls.get(point) ?? 0, `ts reached ${point}`).toBeGreaterThanOrEqual(1);
     s.injected(injected, name, impl);
@@ -888,7 +930,7 @@ describe('every reader row: an injected failure is unknown, and unknown takes, d
     removeRoot(root);
     fs.mkdirSync(root);
     s.setup(name);
-    s.control(await take(impl, root, name, { fault: s.alsoFault, between: s.between?.(name) }), name, impl);
+    s.control(await take(impl, root, name, { fault: s.alsoFault, between: s.between?.(name), ...envRoot }), name, impl);
   }, 30000);
 });
 

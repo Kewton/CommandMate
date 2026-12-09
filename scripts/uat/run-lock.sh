@@ -56,6 +56,8 @@ RUN_LOCK_HOW=""
 RUN_LOCK_RESULT=""
 RUN_LOCK_STAGE=""
 RUN_LOCK_G=""
+# #4559 PR-3b: the child's group of a hand-off that failed after the link and never got `go` (run_lock_release empties it).
+RUN_LOCK_UNSIGNALLED_G=""
 RUN_LOCK_HOLDER_RUN_DIR=""
 # A handover was tried in this shell (a second one is refused).
 RUN_LOCK_HANDED=""
@@ -210,7 +212,13 @@ run_lock_text_field() {
 run_lock_refusal() {
     local dir=$1 why="" state label since run_dir text ppid stat names
     RUN_LOCK_HOLDER_RUN_DIR=""
-    lock_obs_owner why-owner "$dir"
+    # #4559 PR-3b (S33): the generation's holder this acquisition met (its last record) is who holds it; when the chain
+    # could not be observed (no holder met), the <lock>'s record as before.
+    if [ -n "${LOCK_GEN_HOLDER:-}" ]; then
+        lock_obs_record why-owner "$LOCK_GEN_HOLDER"
+    else
+        lock_obs_owner why-owner "$dir"
+    fi
     # A moved-aside record that is alive (put back, or still aside) is what held it up, whatever the lock shows now.
     if [ -n "$LOCK_GONE_PENDING" ] && [ "$LOB_CLASS" != unknown ]; then
         if [ -n "$LOCK_UNKNOWN" ]; then
@@ -388,6 +396,7 @@ run_lock_acquire() {
         RUN_LOCK_HOW=acquired
         RUN_LOCK_HANDED=""
         RUN_LOCK_G=""
+        RUN_LOCK_UNSIGNALLED_G=""
         run_lock_end
         return 0
     fi
@@ -409,13 +418,16 @@ run_lock_acquire() {
 #   arg                 refused before anything was written (not main shell, a second handover, pid
 #                       of the record not $$, pgid = $$ or this shell's group, a number that is none)
 #   group               `ps -o pgid=` of <pgid> does not say <pgid>
-#   token               the first read of the owner is not <T0> (unreadable under I-6)
+#   token               the first read of the owner is not <T0> (unreadable under I-6), or there is no
+#                       owner (missing: errno=ENOENT) or a corrupt one (errno=EINVAL) — not published (#4559 PR-3b)
 #   tmp | mv            the owner could not be rewritten
 #   verify | verify-unreadable   the owner read back is not T1 (or cannot be read)
 #   signal | abort      `mkdir <go>` failed and <go> is not there / <go> was already there
-# RUN_LOCK_G is <pgid> once the owner was published (a signal to the group is then allowed).
+# RUN_LOCK_G is <pgid> from the start of the hand-off (a signal to the group is then allowed); a failure before the
+# child's record went into the generation (owner.h<k>) clears it. #4559 PR-3b: after that link a failed hand-off (tmp,
+# mv) keeps it and names the never-signalled group in RUN_LOCK_UNSIGNALLED_G, which run_lock_release empties.
 run_lock_set_pid() {
-    local t0=${1:-} pid=${2:-} pgid=${3:-} go=${4:-} dir text label run_dir extra own_pgid made
+    local t0=${1:-} pid=${2:-} pgid=${3:-} go=${4:-} dir text label run_dir extra own_pgid made lrs_code
     RUN_LOCK_ERROR=""
     RUN_LOCK_STAGE=""
     RUN_LOCK_G=""
@@ -446,6 +458,24 @@ run_lock_set_pid() {
     dir=$(run_lock_dir)
     run_lock_begin "$dir"
     lock_obs_owner handoff-read "$dir"
+    # #4559 PR-3b: the first read is unknown — not published (§2.8: an unknown starts no gate). Not read again: a
+    # second read would hide the unknown; stage token is the first read's ("not <T0> (unreadable under I-6)").
+    # A missing owner is the same (no mark of <T0>: not this shell's holding — R9, 4288 :379's principle; errno
+    # ENOENT); a corrupt one is its content wrong (errno EINVAL).
+    case "$LOB_CLASS" in
+        record) ;;
+        *)
+            case "$LOB_CLASS" in
+                missing) lrs_code=ENOENT ;;
+                corrupt) lrs_code=EINVAL ;;
+                *) lrs_code=${LOB_CODE:-EUNKNOWN} ;;
+            esac
+            RUN_LOCK_ERROR="run-lock: handoff-failed stage=token point=handoff-read errno=$lrs_code"
+            RUN_LOCK_STAGE=token
+            run_lock_end
+            return 1
+            ;;
+    esac
     text=${lob_out:-}
     if [ "$LOB_CLASS" = record ] && [ "$LOB_TOKEN" = "$t0" ] && [ "$LOB_PID" != "$$" ]; then
         RUN_LOCK_ERROR="run-lock: the recorded pid $LOB_PID is not this shell ($$)"
@@ -464,7 +494,12 @@ run_lock_set_pid() {
     extra="label=$label"
     [ -z "$run_dir" ] || extra="$extra"$'\n'"run_dir=$run_dir"
     RUN_LOCK_HANDED=1
+    # #4559 PR-3b: forgotten only here (a refused call above — a second hand-off — keeps an undrained group named).
+    RUN_LOCK_UNSIGNALLED_G=""
     LOCK_OWNER_EXTRA=$extra
+    # #4559 PR-3b: the child's group is named while the hand-off runs — a signal inside it (after owner.h<k> went into
+    # the generation) leaves the caller's trap a group to stop before its release; a failure before that link clears it.
+    RUN_LOCK_G=$pgid
     lock_hand_off "$dir" "$t0" "$pid" "$pgid"
     LOCK_OWNER_EXTRA=""
     if [ -n "$LHO_STAGE" ]; then
@@ -473,6 +508,13 @@ run_lock_set_pid() {
             verify)
                 RUN_LOCK_G=$pgid
                 [ "$LOB_CLASS" = record ] || RUN_LOCK_STAGE=verify-unreadable
+                ;;
+            *)
+                # #4559 PR-3b: the generation holds the child's record (owner.h<k>) though the <lock> was not rewritten
+                # (tmp, mv): its group is the holding's — the caller stops the group, not the pid, before the release.
+                # The group never got `go` (the gate never ran): run_lock_release empties it before its D12 — a caller
+                # that stopped the child by its pid (UAT up: before the publish) leaves the child's poll (sleep) in it.
+                if [ -n "${LHO_LINKED:-}" ]; then RUN_LOCK_UNSIGNALLED_G=$pgid; else RUN_LOCK_G=""; fi
                 ;;
         esac
         RUN_LOCK_ERROR="run-lock: handoff-failed stage=${RUN_LOCK_STAGE%%-*}"
@@ -542,6 +584,12 @@ run_lock_release() {
     run_lock_begin "$dir"
     pend=$LOCK_PENDING_TOKEN
     held=$LOCK_HELD_TOKEN
+    # #4559 PR-3b: a group on the generation's record that was never signalled (a hand-off that failed after the link)
+    # is this run's alone: empty it (TERM, KILL_GRACE_SEC, KILL) so the D12 below reads it as it is. Not emptied →
+    # the D12 defers as before (the lock is kept and named).
+    if [ -n "${RUN_LOCK_UNSIGNALLED_G:-}" ]; then
+        lock_drain_group "$RUN_LOCK_UNSIGNALLED_G" 0 && RUN_LOCK_UNSIGNALLED_G=""
+    fi
     lock_release_held "$dir" "$1"
     rc=$?
     RUN_LOCK_RESULT=$LRH_RESULT

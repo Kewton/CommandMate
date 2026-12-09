@@ -192,14 +192,17 @@ product_lock_setup() {
 # for the message only, never for the judgement). Precedence: eperm, unk, queue,
 # corrupt, tmp, host, aside, rec, taking.
 product_lock_kind() {
-    local unknown=$1 blocker=$2 gone=$3 dir text
+    local unknown=$1 blocker=$2 gone=$3 dir text owner
     dir=$(product_lock_dir)
     LPO_PID=""
     LPO_HOST=""
     LPO_TOKEN=""
     LPO_LABEL=""
-    if [ -f "$dir/owner" ]; then
-        text=$(cat "$dir/owner" 2>/dev/null) || text=""
+    # #4559 PR-3b (S34): no <lock> record, and the acquisition met a generation's holder — that record is who holds it.
+    owner="$dir/owner"
+    if [ ! -f "$owner" ] && [ -n "${LOCK_GEN_HOLDER:-}" ] && [ -f "$LOCK_GEN_HOLDER" ]; then owner=$LOCK_GEN_HOLDER; fi
+    if [ -f "$owner" ]; then
+        text=$(cat "$owner" 2>/dev/null) || text=""
         lock_parse_owner_text "$text" || true
         LPO_LABEL=$(printf '%s\n' "$text" | sed -n 's/^label=//p' | head -n 1)
     fi
@@ -216,15 +219,15 @@ product_lock_kind() {
     esac
     if [ -n "$blocker" ]; then
         PRODUCT_LOCK_KIND=queue
-    elif [ -f "$dir/owner" ] && { [ -z "$LPO_PID" ] || [ -z "$LPO_TOKEN" ]; }; then
+    elif [ -f "$owner" ] && { [ -z "$LPO_PID" ] || [ -z "$LPO_TOKEN" ]; }; then
         PRODUCT_LOCK_KIND=corrupt
-    elif [ ! -f "$dir/owner" ] && [ -n "$(find "$dir" -maxdepth 1 -name 'owner.tmp.*' 2>/dev/null | head -n 1)" ]; then
+    elif [ ! -f "$owner" ] && [ -n "$(find "$dir" -maxdepth 1 -name 'owner.tmp.*' 2>/dev/null | head -n 1)" ]; then
         PRODUCT_LOCK_KIND=tmp
-    elif [ -f "$dir/owner" ] && [ "$LPO_HOST" != "$LOCK_HOST" ]; then
+    elif [ -f "$owner" ] && [ "$LPO_HOST" != "$LOCK_HOST" ]; then
         PRODUCT_LOCK_KIND=host
-    elif [ -n "$gone" ] && [ ! -f "$dir/owner" ]; then
+    elif [ -n "$gone" ] && [ ! -f "$owner" ]; then
         PRODUCT_LOCK_KIND=aside
-    elif [ -f "$dir/owner" ]; then
+    elif [ -f "$owner" ]; then
         PRODUCT_LOCK_KIND=rec
     else
         PRODUCT_LOCK_KIND=taking

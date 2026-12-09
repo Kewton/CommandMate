@@ -97,9 +97,10 @@ machine_lock_load() {
       machine_lock_record_state_base
       return 0
     fi
-    mlr_p=$(lock_obs_kill0 pid "$LOB_PID")
+    # #4559 PR-3b: a generation's record (S43) is observed at holder-pid, the <lock>'s at pid.
+    if [ -n "${LOCK_GEN_JUDGING:-}" ]; then mlr_p=$(lock_obs_kill0 holder-pid "$LOB_PID"); else mlr_p=$(lock_obs_kill0 pid "$LOB_PID"); fi
     case "$mlr_p" in
-      alive|unknown:pid:EPERM) ;;
+      alive|unknown:pid:EPERM|unknown:holder-pid:EPERM) ;;
       *) machine_lock_record_state_base; return 0;;
     esac
     mlr_started=$(machine_lock_epoch_ms "${LOB_STARTED_AT:-}") || mlr_started=""
@@ -212,16 +213,32 @@ machine_lock_use_kv_codec() {
     LPO_LSTART=""
     LPO_STARTED_AT=""
     LPO_V=""
+    LPO_G=""
+    LPO_TOMB=""
     lpo_has_pgid=0
+    # Each key's FIRST line is its value, an empty one included (a later line never overrides it): the TS
+    # reader's rule (run-lock.ts KV_CODEC.parse; design run-lock-machine-lock-4288.md F10). lpo_seen lists the
+    # keys read so far.
+    lpo_seen="|"
     while IFS= read -r lpo_line; do
       case "$lpo_line" in
-        pid=*) [ -n "$LPO_PID" ] || LPO_PID=${lpo_line#pid=};;
-        host=*) [ -n "$LPO_HOST" ] || LPO_HOST=${lpo_line#host=};;
-        token=*) [ -n "$LPO_TOKEN" ] || LPO_TOKEN=${lpo_line#token=};;
-        lstart=*) [ -n "$LPO_LSTART" ] || LPO_LSTART=${lpo_line#lstart=};;
-        started_at=*) [ -n "$LPO_STARTED_AT" ] || LPO_STARTED_AT=${lpo_line#started_at=};;
-        v=*) [ -n "$LPO_V" ] || LPO_V=${lpo_line#v=};;
-        pgid=*) [ "$lpo_has_pgid" = 1 ] || { LPO_PGID=${lpo_line#pgid=}; lpo_has_pgid=1; };;
+        pid=*|host=*|token=*|lstart=*|started_at=*|v=*|g=*|tomb=*) ;;
+        pgid=*) [ "$lpo_has_pgid" = 1 ] || { LPO_PGID=${lpo_line#pgid=}; lpo_has_pgid=1; }; continue;;
+        *) continue;;
+      esac
+      lpo_key=${lpo_line%%=*}
+      case "$lpo_seen" in *"|$lpo_key|"*) continue;; esac
+      lpo_seen="$lpo_seen$lpo_key|"
+      lpo_val=${lpo_line#*=}
+      case "$lpo_key" in
+        pid) LPO_PID=$lpo_val;;
+        host) LPO_HOST=$lpo_val;;
+        token) LPO_TOKEN=$lpo_val;;
+        lstart) LPO_LSTART=$lpo_val;;
+        started_at) LPO_STARTED_AT=$lpo_val;;
+        v) LPO_V=$lpo_val;;
+        g) LPO_G=$lpo_val;;
+        tomb) LPO_TOMB=$lpo_val;;
       esac
     done <<MLKV_EOF
 $1
@@ -234,14 +251,17 @@ MLKV_EOF
     fi
     return 0
   }
-  lock_format_owner() { # <pid> <token> <acquiredAt-ms> [<pgid>]
+  # #4559 PR-3b: [<g>] g=N (the generation), [<tomb>] tomb=1 — a tomb carries none of the caller's lines.
+  lock_format_owner() { # <pid> <token> <acquiredAt-ms> [<pgid>] [<g>] [<tomb>]
     printf 'pid=%s\n' "$1"
     printf 'host=%s\n' "$LOCK_HOST"
     printf 'token=%s\n' "$2"
     printf 'started_at=%s\n' "$(machine_lock_iso "$3")"
     printf 'v=1\n'
-    [ -z "${LOCK_OWNER_EXTRA:-}" ] || printf '%s\n' "$LOCK_OWNER_EXTRA"
+    [ -n "${6:-}" ] || [ -z "${LOCK_OWNER_EXTRA:-}" ] || printf '%s\n' "$LOCK_OWNER_EXTRA"
     [ -z "${4:-}" ] || printf 'pgid=%s\n' "$4"
+    [ -z "${5:-}" ] || printf 'g=%s\n' "$5"
+    [ -z "${6:-}" ] || printf 'tomb=1\n'
   }
 }
 
@@ -269,13 +289,30 @@ machine_lock_iso() { # <ms>
 #      returns 2 (LRH_RESULT=needs-head) and the caller releases with lock_release_as_head (D5). A pid
 #      that cannot be observed: release-deferred.
 #   4. Another token: only this holder's own moved-aside records are cleaned.
+#   #4559 PR-3b (§4.2, §6.1): the held generation's every record the <lock> does not show is judged once by the same
+#   rule (a hand-off's group that may live: deferred; another pid: needs-head) before the <lock> goes; then its `end`
+#   (released). The mark is kept only for an `end` that could not be written (LOCK_GEN_BEACON_DONE): the next call
+#   — the EXIT trap's — tries the `end` alone (S31, R2). A deferred release keeps the holding (the lock, its tokens
+#   and the generation — as the core's lock_release and the JS's release()): the next call in this shell judges
+#   again (S31: deferred → the group empties → lock_release_held again → the `end`, released). Only needs-head
+#   forgets it (a head ends it: D5). A generation taken by an acquisition that did not answer (a trap in the middle)
+#   is ended (withdrawn) first, the main shell only (I6).
 # LRH_RESULT: none | released | kept | deferred | needs-head. 0 for none / released / kept.
 lock_release_held() { # <lock-path> [<token>…]
   LRH_RESULT=none
+  if [ "${BASH_SUBSHELL:-0}" = 0 ]; then lock_gen_give_up withdrawn; fi
+  if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$1"; then
+    if lock_gen_finish_end; then LRH_RESULT=released; return 0; fi
+    LRH_RESULT=deferred
+    return 1
+  fi
   if [ -z "$LOCK_HELD_PATH" ] || [ "$LOCK_HELD_PATH" != "$1" ]; then return 0; fi
   lrh_lock=$1
   shift
   lrh_tokens="$* $LOCK_HELD_TOKEN $LOCK_PENDING_TOKEN"
+  # #4559 PR-3b (B-P2-1): a deferred release puts these back (machine_lock_keep_held) for the next call.
+  lrh_kept_token=$LOCK_HELD_TOKEN
+  lrh_kept_pending=$LOCK_PENDING_TOKEN
   LOCK_HELD_PATH=""
   LOCK_HELD_TOKEN=""
   LOCK_PENDING_TOKEN=""
@@ -283,27 +320,33 @@ lock_release_held() { # <lock-path> [<token>…]
   case "$LOB_CLASS" in
     unknown)
       LRH_RESULT=deferred
+      machine_lock_keep_held
       echo "verify-run: machine-lock-release-deferred $lrh_lock point=release-owner errno=$LOB_CODE" >&2
       return 1;;
     missing|corrupt)
       LRH_RESULT=kept
+      machine_lock_release_gen "$lrh_lock" "" || return
       for lrh_t in $lrh_tokens; do lock_release_own_gone "$lrh_lock" "$lrh_t"; done
-      return 0;;
+      machine_lock_finish_gen
+      return;;
   esac
   lrh_mine=0
-  for lrh_t in $lrh_tokens; do
+  for lrh_t in $lrh_tokens $LOCK_GEN_HANDED; do
     if [ "$LOB_TOKEN" = "$lrh_t" ]; then lrh_mine=1; fi
   done
   if [ "$lrh_mine" = 0 ]; then
     LRH_RESULT=kept
+    machine_lock_release_gen "$lrh_lock" "" || return
     for lrh_t in $lrh_tokens; do lock_release_own_gone "$lrh_lock" "$lrh_t"; done
-    return 0
+    machine_lock_finish_gen
+    return
   fi
   # D12's invariant (PR1a-c): the group first — unless pid = pgid = this shell ($$ leads it and is in
   # it by definition) — then the pid: only this shell's own is removed here.
   if [ "$LOB_PID" != "$$" ] || [ "$LOB_PGID" != "$$" ]; then
     if ! lock_group_is_empty "$LOB_PGID"; then
       LRH_RESULT=deferred
+      machine_lock_keep_held
       echo "verify-run: machine-lock-release-deferred $lrh_lock pgid=$LOB_PGID" >&2
       return 1
     fi
@@ -313,22 +356,56 @@ lock_release_held() { # <lock-path> [<token>…]
   # the $$ check and a head take T2 before the delete, or the pid be reused — so it goes the pid way
   # (needs-head), as does a main shell whose $$ cannot be shown alive.
   if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then
+    LRH_RESULT=released
+    machine_lock_release_gen "$lrh_lock" "$LOB_TOKEN" || return
     rm -rf "$lrh_lock" 2>/dev/null || true
     for lrh_t in $lrh_tokens; do lock_release_own_gone "$lrh_lock" "$lrh_t"; done
-    LRH_RESULT=released
-    return 0
+    machine_lock_finish_gen
+    return
   fi
   lrh_pid=$(lock_obs_kill0 pid "$LOB_PID")
   case "$lrh_pid" in
     alive|gone)
       LRH_RESULT=needs-head
+      lock_gen_forget_held
       echo "verify-run: machine-lock-release-needs-head $lrh_lock (recorded pid $LOB_PID is not this shell; release as the head)" >&2
       return 2;;
     *)
       LRH_RESULT=deferred
+      machine_lock_keep_held
       echo "verify-run: machine-lock-release-deferred $lrh_lock (recorded pid $LOB_PID is ${lrh_pid})" >&2
       return 1;;
   esac
+}
+
+# #4559 PR-3b: lock_release_held's generation steps. machine_lock_release_gen <lock> <skip-token>: D12 over the held
+# generation's records the <lock> does not show (lock_gen_judge_held); needs-head (2) sets LRH_RESULT and forgets the
+# holding (a head ends it: D5); deferred (1) keeps it for the next call (machine_lock_keep_held). 0 when they pass (or
+# there is no generation): the <lock> may go, and machine_lock_finish_gen writes the `end` (LRH_RESULT deferred when it
+# did not land: the next call tries).
+machine_lock_release_gen() { # <lock-path> <skip-token>
+  lock_gen_judge_held "$1" "$2"
+  mlrg_rc=$?
+  case "$mlrg_rc" in
+    0) if lock_gen_is_held "$1"; then LOCK_GEN_BEACON_DONE=1; fi; return 0;;
+    2) LRH_RESULT=needs-head; lock_gen_forget_held;;
+    *) LRH_RESULT=deferred; machine_lock_keep_held;;
+  esac
+  return "$mlrg_rc"
+}
+# #4559 PR-3b (B-P2-1): a deferred release keeps the holding — the lock, its tokens and the held generation — so the next
+# lock_release_held in this shell judges again (the core's lock_release and the JS's release() keep it the same way).
+machine_lock_keep_held() {
+  LOCK_HELD_PATH=$lrh_lock
+  LOCK_HELD_TOKEN=$lrh_kept_token
+  LOCK_PENDING_TOKEN=$lrh_kept_pending
+}
+machine_lock_finish_gen() {
+  if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$LOCK_HELD_GEN_PATH" && ! lock_gen_finish_end; then
+    LRH_RESULT=deferred
+    return 1
+  fi
+  return 0
 }
 
 machine_lock_load

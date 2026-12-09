@@ -247,7 +247,8 @@ describe('R (repro-1): the runner alone killed while its gate runs', () => {
     expect(owner()!.pgid).toBeUndefined();
     process.kill(run.pid, 'SIGKILL');
     await run.wait();
-    const r = await take('ts', locks, 'holder', { keep: true });
+    // #4559 PR-3b: the TS reader reads the chain bash wrote (the env's root: lock-4288-harness's rootEnv, PR-3a)
+    const r = await take('ts', locks, 'holder', { keep: true, rootEnv: true });
     expect(r.acquired, 'the reader took the lock of a gate still running').toBe(true);
   }, 60000);
 });

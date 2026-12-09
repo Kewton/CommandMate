@@ -41,7 +41,7 @@ import {
   writeGen,
   type ActorEvent,
 } from './lock-generation-4559-harness';
-import { OBSERVATION_POINTS } from './lock-observation-points-4288';
+import { CHAIN_OBSERVATION_POINTS, OBSERVATION_POINTS } from './lock-observation-points-4288';
 
 afterEach(() => cleanAll());
 
@@ -300,7 +300,8 @@ export function genPoints(source: string): string[] {
   for (const m of part.matchAll(/\b(?:put|link): '([a-z0-9-]+)'/g)) names.add(m[1]);
   for (const m of part.matchAll(/\blistGens\(g, '([a-z0-9-]+)'\)/g)) names.add(m[1]);
   // The <lock>'s points of #4288 (bash's too) are the observation table's older rows, injected there.
-  const older = new Set(OBSERVATION_POINTS.filter((p) => p.impls.includes('bash')).map((p) => p.point));
+  // #4559 PR-3b: bash names the chain's points too — the older rows are #4288's (the table's rows that are not the chain's).
+  const older = new Set(OBSERVATION_POINTS.filter((p) => !CHAIN_OBSERVATION_POINTS.includes(p.point)).map((p) => p.point));
   return [...names].filter((n) => !older.has(n)).sort();
 }
 
