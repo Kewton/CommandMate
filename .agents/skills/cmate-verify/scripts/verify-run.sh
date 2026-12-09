@@ -3518,6 +3518,10 @@ lock_hand_off() { # <lock-path> <T0> <pid> <pgid>
   # child's group's too, whatever the stage: the caller drains that group before its release (run-lock's RUN_LOCK_G).
   LHO_LINKED=""
   LHO_TOKEN="$2-g$4"
+  # #4559 PR-3b: the child's pid a decimal and its group a decimal above 1, as the JS's handOff (a group 1 or 0 is no group of the child's: kill -- -1 is every process). Nothing is written.
+  case "$3" in '' | *[!0-9]*) LHO_STAGE=token; return 0;; esac
+  case "$4" in '' | *[!0-9]*) LHO_STAGE=token; return 0;; esac
+  if [ "$4" -le 1 ]; then LHO_STAGE=token; return 0; fi
   # I1-c / I5 (#4288 PR1a-f): the caller's lines never carry a key the section writes (fields), and
   # never an lstart= — the pid becomes a child started later, and D7 would read its start against
   # another process's lstart (lstart). Nothing is written.

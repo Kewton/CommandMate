@@ -15,6 +15,8 @@ import { enumerate, ENUM_FILES, type Enumeration, type EntryRow } from './lock-b
 import { independentValues } from './lock-bash-fault-values-4559';
 import { loadKvCodec } from './lock-bash-fault-kv-4559';
 import { acquireRunLock } from '../../../src/lib/agent-health/run-lock';
+import { afterEach } from 'vitest';
+import { liveGroup, reapStarted } from './lock-bash-generation-bench-4559';
 
 export const REPO = path.resolve(__dirname, '../../..');
 const HOST = os.hostname();
@@ -639,14 +641,47 @@ const R = (v: string): string => `echo "R=${v}"`;
 const RC = 'R=$?; echo "R=rc$R"';
 let kvCodec: ReturnType<typeof loadKvCodec> | null = null;
 const KV = (): ReturnType<typeof loadKvCodec> => (kvCodec ??= loadKvCodec(REPO));
-/** this shell's process group, for a hand-off to a group that is alive */
-const MY_PGID = 'MY_PGID=$(ps -o pgid= -p $$ | tr -d " ")';
-/** this process's group, for the JS's hand-off */
-const MY_JS_PGID = Number(
-  spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], {
-    encoding: 'utf8',
-  }).stdout.trim(),
-);
+/**
+ * Redirect 38: the group lock_hand_off hands to — a live group of its own above 1 (the bench's liveGroup: a detached
+ * sleep), the same value for the bash and the JS, whatever the environment (in a container every process's group is 1).
+ * Taken when a scene runs (a cached one is used again only while it lives); the bench's reapStarted kills it after the
+ * test (afterEach, under vitest).
+ */
+let handGroupNow = 0;
+const groupLives = (g: number): boolean => {
+  try {
+    process.kill(-g, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+export const handGroup = (): number => (handGroupNow > 1 && groupLives(handGroupNow) ? handGroupNow : (handGroupNow = liveGroup()));
+if (process.env.VITEST) afterEach(() => reapStarted());
+
+/** Redirect 38: lock_hand_off's inputs — `pid` / `pgid` as given to the bash and the JS (`live` is handGroup(), `self` the caller). */
+export interface HandOffInput {
+  pid: 'self' | string;
+  pgid: 'live' | string;
+}
+/** The lock_hand_off scene with `input` (the table's scene is { pid: 'self', pgid: 'live' }). */
+export function handOffScene(input: HandOffInput): Scene {
+  const bashArg = (v: string, self: string): string => (v === 'self' ? self : v === 'live' ? String(handGroup()) : `'${v}'`);
+  // the JS is given what the bash is: a number where the text is a decimal, else the text itself
+  const jsArg = (v: string, self: number): unknown => (v === 'self' ? self : v === 'live' ? handGroup() : /^\d+$/.test(v) ? Number(v) : v);
+  return {
+    load: 'core',
+    tokens: [],
+    prepare: () => {},
+    get bash(): string {
+      return `lock_acquire x 0 || { ${R('setup')}; exit 0; }; fault_on; lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" ${bashArg(input.pid, '$$')} ${bashArg(input.pgid, '')}; ${R('${LHO_STAGE:-ok}')}`;
+    },
+    js: jsHeld((h) => {
+      const r = h.handOff(jsArg(input.pid, process.pid) as number, jsArg(input.pgid, 0) as number);
+      return { result: r.ok ? 'ok' : (r.stage ?? 'failed'), unknown: null };
+    }),
+  };
+}
 
 export const BASH_SCENARIOS: Record<string, Scene> = {
   // -------------------------------------------------------------------- core: the verify gate's section
@@ -714,16 +749,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
       return { ...r, result: ['released', 'kept', 'none'].includes(r.result) ? 'rc0' : 'rc1' };
     }),
   },
-  lock_hand_off: {
-    load: 'core',
-    tokens: [],
-    prepare: () => {},
-    bash: `${MY_PGID}; lock_acquire x 0 || { ${R('setup')}; exit 0; }; fault_on; lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" $$ "$MY_PGID"; ${R('${LHO_STAGE:-ok}')}`,
-    js: jsHeld((h) => {
-      const r = h.handOff(process.pid, MY_JS_PGID);
-      return { result: r.ok ? 'ok' : (r.stage ?? 'failed'), unknown: null };
-    }),
-  },
+  lock_hand_off: handOffScene({ pid: 'self', pgid: 'live' }),
   lock_cleanup_on_exit: {
     load: 'core',
     tokens: [],
