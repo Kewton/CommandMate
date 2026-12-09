@@ -1,12 +1,14 @@
 /**
  * #4559 PR-3b (redirect 34, the PM's 案 1): lock_hand_off makes the owner's text once and writes it to both owner.h<k>
  * (the generation) and the <lock>'s owner. The hand-off of the same scene (run-lock.sh's run_lock_acquire, a child in a
- * group of its own waiting for go, run_lock_set_pid) is run with the verify-run.sh before the change (c5da94c0c) and
+ * group of its own waiting for go, run_lock_set_pid) is run with the verify-run.sh before the change (c5da94c0c's, kept as a
+ * fixture: BEFORE_FIXTURE, its sha256 pinned — redirect 39, no git object is read) and
  * with this one: both records' bytes are the same as before, and so are the failure stages' (lock_format_owner failing,
  * the tmp write failing) words and RUN_LOCK_STAGE. Negative control: a copy whose two texts differ is told apart.
  * Every run's lock dirs are private (CM_RUN_LOCK_DIR, CM_VERIFY_LOCK_ROOT, HOME, TMPDIR under os.tmpdir()).
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +19,13 @@ vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
 const REPO = path.resolve(__dirname, '../../..');
 const VR = '.claude/skills/cmate-verify/scripts/verify-run.sh';
-const BEFORE = 'c5da94c0c';
+/**
+ * Redirect 39: the verify-run.sh before the change (c5da94c0c, a commit of the PR branch that a CI clone or a squash
+ * merge does not keep), as a fixture in the tree — `.txt`, so shellcheck and lint do not read it. Made once with
+ * `git show c5da94c0c:.claude/skills/cmate-verify/scripts/verify-run.sh` (the same sha256); a changed fixture is red.
+ */
+const BEFORE_FIXTURE = path.join(REPO, 'tests/fixtures/verification/verify-run-4559-pr3b-before.sh.txt');
+const BEFORE_SHA256 = 'ca93695f0199d1c0b37896aa7dbdaec01f3723525e094400d1d641c297daae10';
 const FORMAT = 'lock_format_owner "$3" "$LHO_TOKEN" "$LOCK_ACQUIRED_AT" "$4" "$lho_g"';
 
 /** The scene, one run: prints what the hand-off left, the varying values named (pids, the run's token, the time). */
@@ -78,7 +86,9 @@ function run(vr: string, mode: 'ok' | 'format-fails' | 'tmp-fails'): string {
 
 beforeAll(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lock-handoff-bytes-'));
-  const before = execFileSync('git', ['show', `${BEFORE}:${VR}`], { cwd: REPO, encoding: 'utf8' });
+  const bytes = fs.readFileSync(BEFORE_FIXTURE);
+  expect(crypto.createHash('sha256').update(bytes).digest('hex'), 'the fixture of the verify-run.sh before the change').toBe(BEFORE_SHA256);
+  const before = bytes.toString('utf8');
   copies.before = copy('before.sh', before);
   copies.head = path.join(REPO, VR);
   // the negative control: the <lock>'s text not the generation's (its pgid left out) — the two texts differ
