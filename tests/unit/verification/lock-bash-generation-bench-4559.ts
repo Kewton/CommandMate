@@ -13,7 +13,9 @@ import { writeOut } from './lock-legacy-copies-4559-harness';
 import type { Impl } from './lock-bash-generation-table-4559.oracle';
 
 export const REPO = path.resolve(__dirname, '../../..');
-export const HOST = os.hostname();
+/** #4559 PR-3c-1 (I-E3): the host name of the records is the env harness's one read (lock-env-axes-4559-harness.ts). */
+import { HOST } from './lock-env-axes-4559-harness';
+export { HOST };
 /**
  * I9 (#4559 PR-3b): a holder's death is decided by the test seam, never by a real pid that happened to exit — every bash
  * of the bench runs kill -0 through CM_VERIFY_TEST_KILL0_CMD (kill0Shim): the pids of CM_T_DEAD_PIDS answer ESRCH
@@ -330,13 +332,20 @@ export function mkBeacon(lockPath: string, owner: string): void {
 }
 export const OLD = new Date('2020-01-01T00:00:00Z');
 
-/** A PATH of the commands the lock uses, without `drop` (each one a symlink to the machine's). */
-export function pathWithout(p: Place, drop: string[]): string {
+/**
+ * A PATH of the commands the lock uses, without `drop` (each one a symlink to the machine's). #4559 PR-3c-1 (I-E1):
+ * a command of `fakes` is that script instead (written executable; the env axes' fakes, lock-env-axes-4559-harness.ts).
+ */
+export function pathWithout(p: Place, drop: string[], fakes: Record<string, string> = {}): string {
   const bin = path.join(p.base, 'bin');
   fs.mkdirSync(bin, { recursive: true });
   const want = ['ls', 'mkdir', 'mv', 'cat', 'awk', 'date', 'hostname', 'rm', 'rmdir', 'sed', 'sort', 'grep', 'tr', 'ps', 'stat', 'find', 'tail', 'head', 'sleep', 'id', 'dirname', 'basename', 'touch', 'wc', 'cut', 'env', 'link', 'ln', 'realpath', 'shasum', 'sha256sum', 'perl', 'uname', 'kill', 'printf'];
+  for (const [c, script] of Object.entries(fakes)) {
+    if (drop.includes(c)) throw new Error(`pathWithout: ${c} is both dropped and faked`);
+    fs.writeFileSync(path.join(bin, c), script, { mode: 0o755 });
+  }
   for (const c of want) {
-    if (drop.includes(c)) continue;
+    if (drop.includes(c) || c in fakes) continue;
     for (const d of ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin']) {
       const f = path.join(d, c);
       if (fs.existsSync(f)) {
