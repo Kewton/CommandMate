@@ -27,6 +27,7 @@ import {
   fieldsReads,
   gcRmArms,
   gcScene,
+  entryOf,
   HANDOFF_ENUM,
   HANDOFF_SCENES,
   handoffDiscovery,
@@ -65,7 +66,12 @@ import {
   LOOP_COUNT,
   loopGaps,
   coversByRule,
-  RESOLVED_CODES,
+  keptNeedsName,
+  lockAfter,
+  CHILD_AFTER,
+  CHILD_BEFORE,
+  drainFirst,
+  WAIT_NO_GO,
   triesFailClosed,
   SEAM_COUNT,
   type GateAnswer,
@@ -105,6 +111,22 @@ const tempDir = (tag: string): string => {
 };
 afterAll(() => {
   for (const d of temps) fs.rmSync(d, { recursive: true, force: true });
+});
+/** run-lock's lock outside the lock root (its chain named by the path: hashed under by-path/). */
+const outsideRoot = (base: string): Record<string, string> => {
+  fs.mkdirSync(path.join(base, 'run'), { recursive: true });
+  return { CM_RUN_LOCK_DIR: path.join(base, 'run', 'x.lock') };
+};
+/** supervisor.lock's base outside the lock root (the same). */
+const outsideProduct = (base: string): Record<string, string> => {
+  fs.mkdirSync(path.join(base, 'product'), { recursive: true });
+  return { PRODUCT_BASE: path.join(base, 'product') };
+};
+/** rga_handoff_fail's probes (`child0=… child=… drain=…` after the answer). */
+const rgaProbe = (r: Run): { child0: string; child: string; drain: string } => ({
+  child0: /\bchild0=(\S+)/.exec(r.result)?.[1] ?? '?',
+  child: /\bchild=(\S+)/.exec(r.result)?.[1] ?? '?',
+  drain: /\bdrain=(\S+)/.exec(r.result)?.[1] ?? '?',
 });
 /** The gate's answer read from a run: `R=<status> <code> <held|free>` and the stage stderr names. */
 const gateOf = (r: Run): GateAnswer & { held: boolean } => {
@@ -169,23 +191,25 @@ describe('#4559 PR-3c-2 G2: the gate under the lock', () => {
   });
 
   const discovered = Object.fromEntries(Object.keys(HANDOFF_SCENES).map((name) => [name, runHandoff('self', name, handoffDiscovery())]));
-  it('the unreached points of each entry are the pinned ones (a ratchet: a new one is red, one reached is red to take out)', () => {
-    const now = Object.fromEntries(
-      Object.keys(HANDOFF_SCENES)
-        .sort()
-        .map((name) => {
-          const row = e.rows.find((r) => r.entry === name);
-          return [name, [...new Set((row?.sites ?? []).map((s) => s[3]))].filter((p) => !discovered[name].reach.has(p)).sort()];
-        }),
-    );
-    expect(now).toEqual(HANDOFF_UNREACHED);
+  it('the unreached points of each entry (over all its scenes) are the pinned ones, each with where it is tried', () => {
+    const now: Record<string, string[]> = {};
+    for (const entry of HANDOFF_ENTRIES) {
+      const row = e.rows.find((r) => r.entry === entry);
+      const scenes = Object.keys(HANDOFF_SCENES).filter((n) => entryOf(n) === entry);
+      now[entry] = [...new Set((row?.sites ?? []).map((s) => s[3]))].filter((p) => !scenes.some((n) => discovered[n].reach.has(p))).sort();
+    }
+    // a ratchet: a new one is red, one reached is red to take out
+    expect(now).toEqual(Object.fromEntries(Object.entries(HANDOFF_UNREACHED).map(([k, v]) => [k, Object.keys(v).sort()])));
+    for (const v of Object.values(HANDOFF_UNREACHED)) for (const why of Object.values(v)) expect(why.trim().length).toBeGreaterThan(0);
   });
 
+  // the rows: every (point, value) each scene's discovery run reaches, at k = 1 — their number is the sum over the
+  // scenes of the values (handoffValues: EIO, the observer's arms, the independent values) of each point reached
   const rows = Object.keys(HANDOFF_SCENES)
     .sort()
     .flatMap((name) => handoffRows(name, discovered[name].reach));
   it('every entry has rows', () => {
-    for (const entry of HANDOFF_ENTRIES) expect(rows.filter((r) => r.entry === entry).length, entry).toBeGreaterThan(0);
+    for (const entry of HANDOFF_ENTRIES) expect(rows.filter((r) => entryOf(r.entry) === entry).length, entry).toBeGreaterThan(0);
   });
   const referenceReach = runHandoff('reference', 'lock_hand_off', handoffDiscovery()).reach;
   /** the oracle's answer of a run_gate_handoff row */
@@ -194,51 +218,127 @@ describe('#4559 PR-3c-2 G2: the gate under the lock', () => {
     if (referenceReach.has(point)) return gateOfHandOff(runHandoff('reference', 'lock_hand_off', spec).result);
     return GATE_AFTER;
   };
-  it.each(rows.map((r) => [`${r.entry} ${r.point}#1=${r.code}`, r] as const))('%s', (_t, r) => {
-    const spec = `${r.point}#1=${r.code}`;
-    const b = runHandoff('self', r.entry, spec);
+  /** A row's failures (empty: it holds) — the one judgement of the rows and of the negatives' mutated copies. */
+  const judgeG2 = (name: string, point: string, code: string, b: Run): string[] => {
+    const out: string[] = [];
+    const spec = `${point}#1=${code}`;
     // no child left, no temporary left (I10)
-    expect(b.kidsLeft).toEqual([]);
-    expect(b.tmpLeft).toEqual([]);
-    if (r.entry === 'run_gate_handoff' || r.entry === 'rga_handoff_fail') {
+    const kids = b.kidsLeft ?? ['(not read)'];
+    if (kids.length) out.push(`kids left ${kids.join(',')}`);
+    if (b.tmpLeft.length) out.push(`tmp left ${b.tmpLeft.join(',')}`);
+    const entry = entryOf(name);
+    if (entry === 'run_gate_handoff' || entry === 'rga_handoff_fail') {
       const got = gateOf(b);
-      const want = r.entry === 'rga_handoff_fail' ? FAIL_PATH : gateWant(r.point, r.code, spec);
-      expect({
-        status: got.status,
-        code: got.code,
-        stage: got.stage,
-      }).toEqual(want);
-      // a <lock> the gate's end kept is named — unless the injected value is one the read resolves (nothing failed)
-      if (got.held && !RESOLVED_CODES.includes(r.code)) expect(b.err).toMatch(KEPT_NAMED);
-      return;
+      const want = entry === 'rga_handoff_fail' ? FAIL_PATH : gateWant(point, code, spec);
+      const answer = { status: got.status, code: got.code, stage: got.stage };
+      if (JSON.stringify(answer) !== JSON.stringify(want)) out.push(`answer ${JSON.stringify(answer)} not ${JSON.stringify(want)}`);
+      // M1: the <lock> held or free as the oracle says
+      const lock = lockAfter(point, code, got.stage);
+      if ((got.held ? 'held' : 'free') !== lock) out.push(`the <lock> ${got.held ? 'held' : 'free'}, not ${lock}`);
+      // what the end kept (the <lock>, an open generation) is named — but for the two (point, value) pairs (S-1)
+      const kept = got.held || summaryOf(b.disk).some((d) => / open$/.test(d));
+      if (kept && keptNeedsName(point, code) && !KEPT_NAMED.test(b.err)) out.push('kept, not named');
+      if (entry === 'rga_handoff_fail') {
+        // M2: the child's lasting group alive before, gone after the failure (before the scene's clean-up), the drain's first step
+        const x = rgaProbe(b);
+        if (x.child0 !== CHILD_BEFORE) out.push(`child0 ${x.child0}`);
+        if (x.child !== CHILD_AFTER) out.push(`child ${x.child} after the failure`);
+        if (x.drain !== drainFirst(point, code)) out.push(`drain ${x.drain}, not ${drainFirst(point, code)}`);
+      }
+      return out;
     }
-    const ref = runHandoff('reference', HANDOFF_SAME_AS[r.entry], spec);
-    expect(b.result).toBe(ref.result);
-    expect(summaryOf(b.disk)).toEqual(summaryOf(ref.disk));
+    const ref = runHandoff('reference', name.replace(entry, HANDOFF_SAME_AS[entry]), spec);
+    if (b.result !== ref.result) out.push(`answer ${b.result} not ${ref.result}`);
+    if (JSON.stringify(summaryOf(b.disk)) !== JSON.stringify(summaryOf(ref.disk))) out.push('disk differs');
+    return out;
+  };
+  it.each(rows.map((r) => [`${r.entry} ${r.point}#1=${r.code}`, r] as const))('%s', (_t, r) => {
+    expect(judgeG2(r.entry, r.point, r.code, runHandoff('self', r.entry, `${r.point}#1=${r.code}`))).toEqual([]);
   });
 
-  it('negative: a stage named otherwise is red', () => {
-    expect({
-      ...GATE_OWN['handoff-signal']('EIO'),
-      stage: 'abort',
-    }).not.toEqual(gateWant('handoff-signal', 'EIO', 'handoff-signal#1=EIO'));
-    expect(GATE_AFTER).not.toEqual(gateWant('handoff-group', 'EIO', 'handoff-group#1=EIO'));
+  it("M2 positive control: the probe reads the lasting child's group alive before the failure", () => {
+    expect(rgaProbe(discovered.rga_handoff_fail).child0).toBe('alive');
   });
-  it('negative: a body that runs the gate although ps did not confirm its group is red (a mutated copy)', () => {
-    const repo = tempDir('mut');
-    const src = text(ENUM_FILES.core).replace('!= "$rgh_pid" ]; then rgh_stage=group; fi', '!= "$rgh_pid" ]; then :; fi');
-    expect(src).not.toBe(text(ENUM_FILES.core));
-    fs.mkdirSync(path.dirname(path.join(repo, ENUM_FILES.core)), {
-      recursive: true,
-    });
+  /** C-R1: lock_handoff_wait with no go, its parent alive or dead (discovery: every read counted) */
+  const judgeWait = (variant: 'alive' | 'dead', b: Run): string[] => {
+    const out: string[] = [];
+    if (b.result !== WAIT_NO_GO[variant].result) out.push(`answer ${b.result}`);
+    if (!WAIT_NO_GO[variant].selfReads(b.reach.get('handoff-self') ?? 0)) out.push(`handoff-self read ${b.reach.get('handoff-self') ?? 0} times`);
+    return out;
+  };
+  it.each(['alive', 'dead'] as const)('C-R1: no go, the parent %s — read as the oracle says', (variant) => {
+    expect(judgeWait(variant, discovered[`lock_handoff_wait:${variant}`])).toEqual([]);
+  });
+
+  /** a copy of verify-run.sh with `edits` made (each must change it), read through CM_T_REPO */
+  const mutant = (tag: string, edits: ReadonlyArray<readonly [string, string]>): string => {
+    const repo = tempDir(`mut-${tag}`);
+    let src = text(ENUM_FILES.core);
+    for (const [a, b] of edits) {
+      expect(src.includes(a), a).toBe(true);
+      src = src.replace(a, b);
+    }
+    fs.mkdirSync(path.dirname(path.join(repo, ENUM_FILES.core)), { recursive: true });
     fs.writeFileSync(path.join(repo, ENUM_FILES.core), src);
-    const b = runBashScene(HANDOFF_SCENES.run_gate_handoff, 'handoff-group#1=EIO', { env: () => ({ CM_T_REPO: repo }) });
-    const got = gateOf(b);
-    expect({
-      status: got.status,
-      code: got.code,
-      stage: got.stage,
-    }).not.toEqual(GATE_OWN['handoff-group']('EIO'));
+    return repo;
+  };
+  const KILL_CHILD = 'if [ "$1" = group ]; then kill -s KILL "$2" 2>/dev/null; else kill -s KILL -- "-$2" 2>/dev/null; fi';
+  const DRAIN = 'if [ "$1" != group ] && ! lock_drain_group "$2" 1; then';
+  const NEGATIVES: ReadonlyArray<{ id: string; edits: ReadonlyArray<readonly [string, string]>; name: string; point: string; code: string }> = [
+    // M1: the branch that gives the lock back never taken
+    {
+      id: 'M1 release branch if false',
+      edits: [['if [ "$1" != token ] && [ "$rhf_kept" = 0 ]; then', 'if false; then']],
+      name: 'rga_handoff_fail',
+      point: 'end-link',
+      code: 'ENOENT',
+    },
+    {
+      id: 'M1 release branch if false (the gate)',
+      edits: [['if [ "$1" != token ] && [ "$rhf_kept" = 0 ]; then', 'if false; then']],
+      name: 'run_gate_handoff',
+      point: 'handoff-group',
+      code: 'EIO',
+    },
+    // M2: the child not killed (the drain stops it: its first step is no longer empty) …
+    { id: 'M2 kill line :', edits: [[KILL_CHILD, ':']], name: 'rga_handoff_fail', point: 'end-link', code: 'ENOENT' },
+    // … and the drain's path taken out too (the child's group outlives the failure)
+    {
+      id: 'M2 kill line : and no drain',
+      edits: [
+        [KILL_CHILD, ':'],
+        [DRAIN, 'if false; then'],
+      ],
+      name: 'rga_handoff_fail',
+      point: 'end-link',
+      code: 'ENOENT',
+    },
+    // C-R4(a): the signal someone made first named `signal` instead of `abort`
+    {
+      id: 'C-R4 abort named signal',
+      edits: [['      exists) rgh_stage=abort;;', '      exists) rgh_stage=signal;;']],
+      name: 'run_gate_handoff',
+      point: 'handoff-signal',
+      code: 'EEXIST',
+    },
+    // a body that runs the gate although ps did not confirm its group
+    {
+      id: 'group not confirmed',
+      edits: [['!= "$rgh_pid" ]; then rgh_stage=group; fi', '!= "$rgh_pid" ]; then :; fi']],
+      name: 'run_gate_handoff',
+      point: 'handoff-group',
+      code: 'EIO',
+    },
+  ];
+  it.each(NEGATIVES.map((n) => [n.id, n] as const))('negative (a mutated copy): %s is red on its row', (_id, n) => {
+    expect(judgeG2(n.name, n.point, n.code, runHandoff('self', n.name, `${n.point}#1=${n.code}`))).toEqual([]);
+    expect(
+      judgeG2(n.name, n.point, n.code, runHandoff('self', n.name, `${n.point}#1=${n.code}`, mutant(n.id.replace(/\W+/g, '-'), n.edits))).length,
+    ).toBeGreaterThan(0);
+  });
+  it('negative (a mutated copy): lock_handoff_wait without its parent (LOCK_SELF_PID → 1) is red on the live parent', () => {
+    const repo = mutant('self-pid', [['lock_child_wait "$1" "$2" "$3" "$LOCK_SELF_PID"', 'lock_child_wait "$1" "$2" "$3" 1']]);
+    expect(judgeWait('alive', runHandoff('self', 'lock_handoff_wait:alive', handoffDiscovery(), repo)).length).toBeGreaterThan(0);
   });
 });
 
@@ -316,6 +416,19 @@ describe('#4559 PR-3c-2 G6: the heavy table’s columns (statics)', () => {
     for (const { scene, spec } of Object.values(seamScenes())) for (const x of seamsReached(scene, seams, spec)) by.add(x);
     expect(seams.filter((s) => !by.has(s))).toEqual([]);
   }, 120_000);
+  it('the env column on a chain named by its path (run-lock outside the root): the fake sha256sum hashes it, no shasum, the same answer and disk (r1 C-R5)', () => {
+    const env = envColumn();
+    try {
+      const b = runBashScene(BASH_SCENARIOS.run_lock_acquire, discoverySpec(), { env: (base) => ({ ...env.env(base), ...outsideRoot(base) }) });
+      const d = runBashScene(BASH_SCENARIOS.run_lock_acquire, discoverySpec(), { env: outsideRoot });
+      expect(d.reach.has('gen-hash')).toBe(true);
+      expect([b.result, b.unknown, summaryOf(b.disk)]).toEqual([d.result, d.unknown, summaryOf(d.disk)]);
+      expect(env.calls().some((c) => /^sha256sum\b/.test(c))).toBe(true);
+      expect(env.calls().some((c) => /^shasum\b/.test(c))).toBe(false);
+    } finally {
+      env.dispose();
+    }
+  });
   it('negative: a seam added to the code is one more to stop at', () => {
     const t = enumFileTexts().map((x, i) => (i === 0 ? `${x}\nlock_gen_seam extra-seam\n` : x));
     expect(seamsOf(t)).toHaveLength(SEAM_COUNT + 1);
@@ -361,7 +474,22 @@ describe.runIf(FULL)('#4559 PR-3c-2 G6: the heavy table’s columns', () => {
     const d = resolvedRun(entry);
     expect([b.result, b.unknown, summaryOf(b.disk)]).toEqual([d.result, d.unknown, summaryOf(d.disk)]);
     expect(env.calls().some((c) => /^shasum\b/.test(c))).toBe(false);
+    // r1 C-R5: a scene that hashes its chain's path does it through the fake sha256sum
+    if (d.reach.has('gen-hash')) expect(env.calls().some((c) => /^sha256sum\b/.test(c))).toBe(true);
   });
+  it.each(['run_lock_acquire', 'product_lock_acquire'])(
+    'env %s, the lock outside the root (its chain hashed): through the fake sha256sum, the same answer and disk',
+    (entry) => {
+      if (!env) return;
+      const lockEnv = (base: string): Record<string, string> => (entry.startsWith('product_') ? outsideProduct(base) : outsideRoot(base));
+      const b = runBashScene(BASH_SCENARIOS[entry], discoverySpec(), { env: (base) => ({ ...env.env(base), ...lockEnv(base) }) });
+      const d = runBashScene(BASH_SCENARIOS[entry], discoverySpec(), { env: lockEnv });
+      expect(d.reach.has('gen-hash')).toBe(true);
+      expect([b.result, b.unknown, summaryOf(b.disk)]).toEqual([d.result, d.unknown, summaryOf(d.disk)]);
+      expect(env.calls().some((c) => /^sha256sum\b/.test(c))).toBe(true);
+      expect(env.calls().some((c) => /^shasum\b/.test(c))).toBe(false);
+    },
+  );
   const seams = FULL ? seamsOf(enumFileTexts()) : [];
   const seamCases = FULL
     ? seams.map((seam) => {
@@ -422,7 +550,8 @@ describe('#4559 PR-3c-2 G7: the forms generated from the arms', () => {
   });
 
   it('LOCK_HELD_BY: one key per arm, each displayed, the JS’s heldBy on the same disk', () => {
-    expect(heldByArms(core)).toHaveLength(Object.keys(HELD_BY_ARMS).length);
+    // r1 C-N2: the arms by name, in the code's order, as the keys
+    expect(heldByArms(core)).toEqual(Object.keys(HELD_BY_ARMS));
     const live = liveProcess();
     const other = liveProcess();
     try {
@@ -443,7 +572,14 @@ describe('#4559 PR-3c-2 G7: the forms generated from the arms', () => {
       '    elif [ -n "$LOCK_UNKNOWN" ]; then\n      LOCK_HELD_BY="unknown $LOCK_UNKNOWN"\n',
       '    elif [ -n "$LOCK_UNKNOWN" ]; then\n      LOCK_HELD_BY="unknown $LOCK_UNKNOWN"\n    elif [ -n "$X" ]; then\n      LOCK_HELD_BY="x"\n',
     );
-    expect(heldByArms(src)).toHaveLength(Object.keys(HELD_BY_ARMS).length + 1);
+    expect(heldByArms(src)).not.toEqual(Object.keys(HELD_BY_ARMS));
+    // and two arms swapped in order
+    const swapped = core
+      .replace('LOCK_HELD_BY="restore pending: $LOCK_GONE_PENDING"', 'LOCK_HELD_BY=X_GEN')
+      .replace('LOCK_HELD_BY="restore pending: $LOCK_GEN_PENDING"', 'LOCK_HELD_BY="restore pending: $LOCK_GONE_PENDING"')
+      .replace('LOCK_HELD_BY=X_GEN', 'LOCK_HELD_BY="restore pending: $LOCK_GEN_PENDING"');
+    expect(swapped).not.toBe(core);
+    expect(heldByArms(swapped)).not.toEqual(Object.keys(HELD_BY_ARMS));
   });
 
   it('PRODUCT_LOCK_KIND: one key per kind of product_lock_kind, each answered on its disk', () => {
@@ -511,15 +647,41 @@ describe('#4559 PR-3c-2 P3', () => {
     expect([...'lock_obs_z\nif [ -d x ]'.matchAll(POINT_CALL)]).toEqual([]);
   });
 
-  it('the users of a function are read from the working tree (no git): a tree without .git, or no user at all, is red', () => {
+  /** a git index (version 2) of `paths` (what the checkout's index holds: the tracked files) */
+  const indexOf = (paths: readonly string[]): Buffer => {
+    const head = Buffer.alloc(12);
+    head.write('DIRC', 0, 'latin1');
+    head.writeUInt32BE(2, 4);
+    head.writeUInt32BE(paths.length, 8);
+    const entries = paths.map((p) => {
+      const fixed = Buffer.alloc(62);
+      fixed.writeUInt32BE(0o100644, 24);
+      fixed.writeUInt16BE(Math.min(p.length, 0xfff), 60);
+      const len = Math.ceil((62 + p.length + 1) / 8) * 8;
+      return Buffer.concat([fixed, Buffer.from(p), Buffer.alloc(len - 62 - p.length)]);
+    });
+    return Buffer.concat([head, ...entries, Buffer.alloc(20)]);
+  };
+  it('the users of a function are the tracked files of the working tree, read without git: no .git, no index, or no user is red', () => {
     const bare = tempDir('nogit');
     fs.mkdirSync(path.join(bare, 'scripts'), { recursive: true });
     fs.mkdirSync(path.join(bare, '.claude', 'skills'), { recursive: true });
-    expect(() => usersOf(bare)).toThrow();
+    expect(() => usersOf(bare)).toThrow(/has no \.git/);
     fs.mkdirSync(path.join(bare, '.git'));
+    expect(() => usersOf(bare)).toThrow(/index is missing|is missing/);
+    fs.writeFileSync(path.join(bare, '.git', 'index'), indexOf([]));
+    expect(() => usersOf(bare)).toThrow(/git tracks no file/);
+    // tracked: a.sh (no user); untracked: b.sh naming lock_acquire — r1: an untracked file is not read
+    fs.writeFileSync(path.join(bare, 'scripts', 'a.sh'), 'echo a\n');
+    fs.writeFileSync(path.join(bare, 'scripts', 'b.sh'), 'lock_acquire x 0\n');
+    fs.writeFileSync(path.join(bare, '.git', 'index'), indexOf(['scripts/a.sh']));
+    expect(usersOf(bare)('lock_acquire')).toEqual([]);
     const source = Object.fromEntries(Object.values(ENUM_FILES).map((rel) => [rel, text(rel)]));
     expect(() => enumerate(bare, source)).toThrow(/no function of the four files has a user/);
-    // the tree's own: users found
+    // negative: the same file tracked is read
+    fs.writeFileSync(path.join(bare, '.git', 'index'), indexOf(['scripts/a.sh', 'scripts/b.sh']));
+    expect(usersOf(bare)('lock_acquire')).toEqual(['scripts/b.sh']);
+    // the tree's own (a worktree: `.git` a file naming its gitdir): users found
     expect(enumerate(REPO).rows.some((r) => r.users.length > 0)).toBe(true);
   });
 });

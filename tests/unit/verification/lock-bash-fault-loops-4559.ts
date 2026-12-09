@@ -121,7 +121,9 @@ export function runLoopScene(copyDir: string, scene: LoopScene): Map<string, num
     scene.prepare(root);
     const ticks = path.join(b, 'ticks');
     fs.writeFileSync(ticks, '');
-    const script = `__g3() { printf '%s\\n' "$1" >> "$CM_T_G3"; }\n${LOAD[scene.load]}\nR=$CM_VERIFY_LOCK_ROOT\n${scene.bash}\nexit 0`;
+    // __g3_wait <tick> <n>: the event a scene waits for before it moves (S-3 of r1: never a fixed sleep) — the tick seen n
+    // times in the ticks file (bounded at 20 s: a scene that never gets there goes on, and its loop item is red)
+    const script = `__g3() { printf '%s\\n' "$1" >> "$CM_T_G3"; }\n__g3_wait() { __w=0; while [ "$(grep -cxF "$1" "$CM_T_G3")" -lt "$2" ] && [ $__w -lt 400 ]; do sleep 0.05; __w=$((__w+1)); done; }\n${LOAD[scene.load]}\nR=$CM_VERIFY_LOCK_ROOT\n${scene.bash}\nexit 0`;
     const r = spawnSync('/bin/bash', ['-c', script], {
       env: {
         NODE_ENV: 'test',
@@ -154,6 +156,14 @@ export function runLoopScene(copyDir: string, scene: LoopScene): Map<string, num
 // ------------------------------------------------------------------------------------------- the scenes
 
 const none = (): void => {};
+/** The tick of the first loop head in function `fn` of the file `base` (read from the tree, as the copy's lines are). */
+const headTick = (base: string, fn: string): string => {
+  const lines = textOf(COPIED[base], {}).split('\n');
+  const at = lines.findIndex((l) => l.startsWith(`${fn}() {`));
+  if (at < 0) throw new Error(`no function ${fn} in ${base}`);
+  for (let i = at + 1; i < lines.length && lines[i] !== '}'; i++) if (HEAD.test(lines[i])) return `H${base}:${i + 1}`;
+  throw new Error(`no loop head in ${fn} (${base})`);
+};
 /** A JSON owner of a dead holder on this host (the bash's own LOCK_HOST), written by the scene's bash; `extra` is a shell word. */
 const deadOwner = (file: string, token: string, extra = "''"): string =>
   `printf '{"pid":${DEAD},"host":"%s","token":"${token}","acquiredAt":0,"v":1%s}\\n' "$LOCK_HOST" ${extra} > ${file}`;
@@ -207,7 +217,8 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'iter',
     load: 'lib',
     prepare: none,
-    bash: `CM_PRODUCT_TEST_PAUSE_AT=cp; PRODUCT_BASE=$R; ( product_checkpoint cp ) & P=$!; sleep 0.7; kill $P; wait $P 2>/dev/null`,
+    // parked until its loop head has passed twice (the event), then stopped
+    bash: `CM_PRODUCT_TEST_PAUSE_AT=cp; PRODUCT_BASE=$R; ( product_checkpoint cp ) & P=$!; __g3_wait ${headTick('lib.sh', 'product_checkpoint')} 2; kill $P; wait $P 2>/dev/null`,
   },
   // ---------------------------------------------------------------- machine-lock.sh / run-lock.sh
   {
@@ -229,7 +240,7 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'iter',
     load: 'rl',
     prepare: none,
-    bash: `sleep 30 & C=$!; ( sleep 0.3; mkdir "$R/ack" ) & HANDOFF_SETTLE_SEC=5; run_lock_abort_settle $C "$R/ack" >/dev/null; kill $C`,
+    bash: `sleep 30 & C=$!; ( __g3_wait ${headTick('run-lock.sh', 'run_lock_abort_settle')} 2; mkdir "$R/ack" ) & HANDOFF_SETTLE_SEC=5; run_lock_abort_settle $C "$R/ack" >/dev/null; kill $C`,
   },
   {
     id: 'rl/release-needs-head-tokens',
@@ -245,7 +256,7 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'iter',
     load: 'core',
     prepare: none,
-    bash: `CM_VERIFY_TEST_HANDOFF=pause:x; ( sleep 0.3; : > "$CM_VERIFY_TEST_HANDOFF_DIR/x.go" ) & lock_test_pause x`,
+    bash: `CM_VERIFY_TEST_HANDOFF=pause:x; ( __g3_wait ${headTick('verify-run.sh', 'lock_test_pause')} 2; : > "$CM_VERIFY_TEST_HANDOFF_DIR/x.go" ) & lock_test_pause x`,
   },
   {
     id: 'core/obs-owner-newlines',
@@ -355,8 +366,9 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'stale',
     load: 'core',
     prepare: none,
-    // ps's etime stood in for (a loaded host's ps over 1 s reads ECLOCK — unknown — and ends the loop early)
-    bash: `ps() { if [ "$1 $2" = '-o etime=' ]; then echo '   00:01'; else command ps "$@"; fi; }; sleep 30 & S=$!; mkdir "$R/x.lock"; : > "$R/x.lock/.owner-A"; : > "$R/x.lock/owner.tmp.${DEAD}"; : > "$R/x.lock/owner.tmp.$S"; ${OLD} "$R/x.lock"/.owner-A "$R/x.lock"/owner.tmp.*; ${OLD} "$R/x.lock"; LOCK_OWNERLESS_GRACE_MS=1; lock_expire_ownerless "$R/x.lock" || :; kill $S`,
+    // a live writer's start stood in for (r1: lock_pid_start_ms reads the clock around ps, and a loaded host's gap over
+    // 1 s is ECLOCK — unknown — which ends the loop early): started after its tmp, so it is passed over
+    bash: `lock_pid_start_ms() { echo 9999999999999; }; sleep 30 & S=$!; mkdir "$R/x.lock"; : > "$R/x.lock/.owner-A"; : > "$R/x.lock/owner.tmp.${DEAD}"; : > "$R/x.lock/owner.tmp.$S"; ${OLD} "$R/x.lock"/.owner-A "$R/x.lock"/owner.tmp.*; ${OLD} "$R/x.lock"; LOCK_OWNERLESS_GRACE_MS=1; lock_expire_ownerless "$R/x.lock" || :; kill $S`,
   },
   // ---------------------------------------------------------------- the <lock>'s acquisition
   {
@@ -451,6 +463,6 @@ export const LOOP_SCENES: readonly LoopScene[] = [
     why: 'iter',
     load: 'core',
     prepare: none,
-    bash: `( sleep 0.3; mkdir "$R/go" ) & lock_child_wait "$R/go" "$R/ack" $(( $(date +%s) + 5 )) $$ || :`,
+    bash: `( __g3_wait ${headTick('verify-run.sh', 'lock_child_wait')} 2; mkdir "$R/go" ) & lock_child_wait "$R/go" "$R/ack" $(( $(date +%s) + 5 )) $$ || :`,
   },
 ];

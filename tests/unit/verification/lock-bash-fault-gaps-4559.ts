@@ -35,32 +35,47 @@ export const HANDOFF_ENUM = (): Enumeration => (handoffEnum ??= enumerate(REPO, 
 export const HANDOFF_LOAD = `eval "$(sed -n '/^${HANDOFF_SECTION.from}/,/^waited_field()/p' "$CM_T_REPO/${ENUM_FILES.core}" | sed '$d')"`;
 const R = (v: string): string => `echo "R=${v}"`;
 /** A gate's child forked as run_gate_attempt forks it: its own group (set -m), waiting for <log>.go, then running nothing. */
-const GATE_PRE = [
-  HANDOFF_LOAD,
-  'KILL_GRACE_SEC=1',
-  `lock_acquire x 0 || { ${R('setup')}; exit 0; }`,
-  'T0=$LOCK_TOKEN; RGA_LOCK_PATH=$LOCK_PATH; rga_lock_token=$LOCK_TOKEN; L="$CM_VERIFY_LOCK_ROOT/gate"; rga_start=$(date +%s)',
-  'set -m; ( lock_handoff_wait "$L.go" "$L.ack" $(( $(date +%s) + 10 )) || exit 125; exit 0 ) >/dev/null 2>&1 & P=$!; set +m',
-].join('\n');
+/**
+ * A gate's child forked as run_gate_attempt forks it: its own group (set -m), waiting for <log>.go until `deadline`
+ * seconds, then running nothing. `lasting`: the group also holds a process that does not end by itself (a long sleep:
+ * r1 M2 — only the failure path's kill, or its drain, stops it).
+ */
+const gatePre = (deadline: number, lasting = false): string =>
+  [
+    HANDOFF_LOAD,
+    'KILL_GRACE_SEC=1',
+    `lock_acquire x 0 || { ${R('setup')}; exit 0; }`,
+    'T0=$LOCK_TOKEN; RGA_LOCK_PATH=$LOCK_PATH; rga_lock_token=$LOCK_TOKEN; L="$CM_VERIFY_LOCK_ROOT/gate"; rga_start=$(date +%s)',
+    `set -m; ( ${lasting ? 'sleep 300 & ' : ''}lock_handoff_wait "$L.go" "$L.ack" $(( $(date +%s) + ${deadline} )) || exit 125; exit 0 ) >/dev/null 2>&1 & P=$!; set +m`,
+  ].join('\n');
+/** Whether the child's group has a process (a real kill -0 to the group, not the observers: never injected). */
+const GROUP_LIVES = 'if kill -0 -- -$P 2>/dev/null; then echo alive; else echo gone; fi';
 /** As run_gate_attempt after the gate: its go / ack / mark removed; the answer is the status, the code and the <lock>. */
-const GATE_POST = `kill -9 -- -$P 2>/dev/null; wait $P 2>/dev/null; rm -rf "$L.go" "$L.ack" "$L.timedout"; [ -d "$RGA_LOCK_PATH" ] && H=held || H=free; ${R('$RGA_STATUS $RGA_CODE $H')}`;
+const gatePost = (extra = ''): string =>
+  `kill -9 -- -$P 2>/dev/null; wait $P 2>/dev/null; rm -rf "$L.go" "$L.ack" "$L.timedout"; [ -d "$RGA_LOCK_PATH" ] && H=held || H=free; ${R(`$RGA_STATUS $RGA_CODE $H${extra}`)}`;
 /** A live group of the scene's own for a hand-off (a sleep that leads its group), stopped at the end. */
 const GROUP_PRE = 'set -m; sleep 30 & CH=$!; set +m';
 const GROUP_POST = 'kill -9 -- -$CH 2>/dev/null; wait $CH 2>/dev/null';
+/** lock_handoff_wait (and its reference lock_child_wait) with no go: the parent `$$` (alive) or a dead pid. */
+const waitNoGo = (call: string): string =>
+  `${HANDOFF_LOAD}\nG="$CM_VERIFY_LOCK_ROOT/go"; A="$CM_VERIFY_LOCK_ROOT/ack"; fault_on; ${call} "$G" "$A" $(( $(date +%s) + 1 ))${call === 'lock_child_wait' ? ' "$PARENT"' : ''}; R=$?; [ -d "$G" ] && GO=made || GO=none; rm -rf "$G" "$A"; ${R('rc$R go=$GO')}`;
 
+/** The scenes of the section's entries; a name `<entry>:<variant>` is another scene of the same entry. */
 export const HANDOFF_SCENES: Readonly<Record<string, Scene>> = {
   run_gate_handoff: {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `${GATE_PRE}\nfault_on; run_gate_handoff g 30 "$L" "$P"\n${GATE_POST}`,
+    bash: `${gatePre(10)}\nfault_on; run_gate_handoff g 30 "$L" "$P"\n${gatePost()}`,
   },
-  // the gate's failure after the publish: the stage the body names when its signal could not be made
+  // the gate's failure after the publish: the stage the body names when its signal could not be made. The child's group
+  // holds a lasting process (r1 M2): its group read before the failure (child0, the probe's positive control) and after
+  // it, before the scene's own clean-up (child), and the drain's first step (the failure path's kill left it nothing)
   rga_handoff_fail: {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `${GATE_PRE}\nlock_publish_group "$RGA_LOCK_PATH" "$T0" "$P"; [ -z "$LPG_STAGE" ] || { ${R('setup $LPG_STAGE')}; exit 0; }\nfault_on; rga_handoff_fail signal "$P" "" "$RGA_LOCK_PATH" "$T0" "$LPG_T1"\n${GATE_POST}`,
+    bash: `${gatePre(3, true)}\nlock_publish_group "$RGA_LOCK_PATH" "$T0" "$P"; [ -z "$LPG_STAGE" ] || { ${R('setup $LPG_STAGE')}; exit 0; }\nC0=$(${GROUP_LIVES}); CM_VERIFY_TEST_DRAIN_LOG="$CM_VERIFY_TEST_HANDOFF_DIR/drain.log"\nfault_on; rga_handoff_fail signal "$P" "" "$RGA_LOCK_PATH" "$T0" "$LPG_T1"\nC1=$(${GROUP_LIVES}); DN=$(head -n 1 "$CM_VERIFY_TEST_DRAIN_LOG" 2>/dev/null); DN=\${DN:-none}\n${gatePost(' child0=$C0 child=$C1 drain=$DN')}`,
   },
   lock_publish_group: {
     load: 'core',
@@ -74,7 +89,12 @@ export const HANDOFF_SCENES: Readonly<Record<string, Scene>> = {
     prepare: () => {},
     bash: `${HANDOFF_LOAD}\nG="$CM_VERIFY_LOCK_ROOT/go"; A="$CM_VERIFY_LOCK_ROOT/ack"; mkdir "$G"; fault_on; lock_handoff_wait "$G" "$A" $(( $(date +%s) + 5 )); R=$?; ${R('rc$R')}`,
   },
+  // r1 C-R1: no go — the parent (LOCK_SELF_PID, what lock_handoff_wait adds to lock_child_wait) alive, or dead
+  'lock_handoff_wait:alive': { load: 'core', tokens: [], prepare: () => {}, bash: waitNoGo('lock_handoff_wait') },
+  'lock_handoff_wait:dead': { load: 'core', tokens: [], prepare: () => {}, bash: `LOCK_SELF_PID=${DEAD}\n${waitNoGo('lock_handoff_wait')}` },
 };
+/** The entry of a scene name (`<entry>` or `<entry>:<variant>`). */
+export const entryOf = (name: string): string => name.split(':')[0];
 /** The core entry a hand-off entry hands to, on the same scene (G2's reference: the same answer and disk). */
 export const HANDOFF_REFERENCE: Readonly<Record<string, Scene>> = {
   lock_hand_off: {
@@ -84,6 +104,8 @@ export const HANDOFF_REFERENCE: Readonly<Record<string, Scene>> = {
     bash: `lock_acquire x 0 || { ${R('setup')}; exit 0; }; ${GROUP_PRE}; fault_on; lock_hand_off "$LOCK_PATH" "$LOCK_TOKEN" $$ "$CH"; S=\${LHO_STAGE:-ok}; ${GROUP_POST}; ${R('$S')}`,
   },
   lock_child_wait: BASH_SCENARIOS.lock_child_wait,
+  'lock_child_wait:alive': { load: 'core', tokens: [], prepare: () => {}, bash: `PARENT=$$\n${waitNoGo('lock_child_wait')}` },
+  'lock_child_wait:dead': { load: 'core', tokens: [], prepare: () => {}, bash: `PARENT=${DEAD}\n${waitNoGo('lock_child_wait')}` },
 };
 
 /** The discovery spec over the hand-off enumeration's points (every point counted, none fired). */
@@ -107,17 +129,18 @@ export interface HandoffRow {
   code: string;
 }
 /** Every (point, value) a hand-off entry's scene reaches, at k = 1 (a polled point's later k is the machine's timing). */
-export function handoffRows(entry: string, reach: ReadonlyMap<string, number>): HandoffRow[] {
-  return [...reach.keys()].sort().flatMap((point) => handoffValues(entry, point).map((code) => ({ entry, point, code })));
+export function handoffRows(name: string, reach: ReadonlyMap<string, number>): HandoffRow[] {
+  return [...reach.keys()].sort().flatMap((point) => handoffValues(entryOf(name), point).map((code) => ({ entry: name, point, code })));
 }
 const handoffRuns = new Map<string, Run>();
 /** A hand-off scene's run (cached per scene and spec). */
-export function runHandoff(scene: 'self' | 'reference', name: string, spec: string): Run {
-  const key = `${scene} ${name} ${spec}`;
+export function runHandoff(scene: 'self' | 'reference', name: string, spec: string, repo?: string): Run {
+  const key = `${scene} ${name} ${spec} ${repo ?? ''}`;
   const hit = handoffRuns.get(key);
   if (hit) return hit;
   const s = scene === 'self' ? HANDOFF_SCENES[name] : HANDOFF_REFERENCE[name];
-  const r = runBashScene(s, spec);
+  // repo: a mutated copy of the files (the negatives), read through CM_T_REPO
+  const r = runBashScene(s, spec, repo ? { env: () => ({ CM_T_REPO: repo }) } : {});
   handoffRuns.set(key, r);
   return r;
 }
@@ -350,8 +373,22 @@ export function heldByArms(src: string): string[] {
   const body = /\nlock_acquire_path\(\) \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';
   return [...body.matchAll(/^\s*(?:if \[ -n "\$la_held_pgid" \]; then )?LOCK_HELD_BY=("[^\n]*|\$[A-Z_]+)\s*;?\s*(?:fi)?$/gm)]
     .map((m) => m[1])
-    .filter((a) => a !== '""');
+    .filter((a) => a !== '""')
+    .map(heldByArmName);
 }
+/** r1 C-N2: an arm of LOCK_HELD_BY named by what it shows (an arm of no known form: `?<its text>`). */
+const HELD_BY_NAMES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^"pid \$\(lock_owner_field "\$LOCK_PATH" pid\) on/, 'owner'],
+  [/^"\$LOCK_HELD_BY \(pgid \$la_held_pgid\)"/, 'pgid'],
+  [/^"pid \$la_seen_pid on \$la_seen_host"$/, 'seen'],
+  [/^\$LOCK_GEN_HOLDER_DESC$/, 'gen-holder'],
+  [/^"queue ticket \$la_blocker \(pid /, 'ticket'],
+  [/^"queue ticket \$la_blocker \(unreadable\)"$/, 'ticket-unreadable'],
+  [/^"restore pending: \$LOCK_GONE_PENDING"$/, 'gone-pending'],
+  [/^"restore pending: \$LOCK_GEN_PENDING"$/, 'gen-pending'],
+  [/^"unknown \$LOCK_UNKNOWN"$/, 'unknown'],
+];
+const heldByArmName = (text: string): string => HELD_BY_NAMES.find(([re]) => re.test(text))?.[1] ?? `?${text}`;
 /** product_lock_kind's kinds (its PRODUCT_LOCK_KIND=<word> lines), read from a text. */
 export function kindArms(src: string): string[] {
   const body = /\nproduct_lock_kind\(\) \{([\s\S]*?)\n\}/.exec(src)?.[1] ?? '';

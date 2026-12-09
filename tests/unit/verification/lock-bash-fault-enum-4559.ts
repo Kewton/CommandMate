@@ -16,10 +16,11 @@
  * #4559 PR-3c-2: `opts.handoff` (G2) enumerates verify-run.sh's gate under the lock too — from `# --- a gate under the
  * machine-wide lock` to `# --- built-in env-clean` (run_gate_handoff, lock_publish_group, rga_handoff_fail,
  * lock_handoff_wait: their observation points handoff-group / handoff-signal / handoff-watch / release-owner and the raw
- * `kill` / `ps -o pgid=` lines); nothing of it is left out. The default (the fault table's enumeration) is unchanged.
- * The other users of a function are read by a walk of the working tree (scripts/, .claude/skills/: P3), not `git grep`:
- * a tree without .git, or a walk that finds no user of any function, throws (an enumeration never loses its entries
- * silently).
+ * `kill` / `ps -o pgid=` lines); nothing of it is left out. Without it the default's entries, sites, points and values
+ * are as before; its `raw` gains the two new raw kinds (`kill`, `ps-pgid`) wherever they are in the lock's section too.
+ * The other users of a function are read from the working tree over the files git tracks (scripts/, .claude/skills/: P3;
+ * the index read, not `git grep`): a tree without .git or index, or no user of any function, throws (an enumeration
+ * never loses its entries silently).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -118,28 +119,72 @@ const uniqSorted = <T extends unknown[]>(xs: T[]): T[] => {
 };
 
 /**
+ * P3 (PR-3c-2, r1): the paths git tracks (what `git ls-files` lists), read from the checkout's index without running git
+ * (`.git` a directory, or a file `gitdir: <dir>` of a worktree). Versions 2–4 of the index. Throws when there is no
+ * `.git`, no index, or an index that is not one.
+ */
+export function trackedFiles(repo: string): Set<string> {
+  const dotGit = path.join(repo, '.git');
+  if (!fs.existsSync(dotGit)) throw new Error(`enumerate: ${repo} has no .git (not a checkout: the users of a function cannot be read)`);
+  let gitDir = dotGit;
+  if (fs.statSync(dotGit).isFile()) {
+    const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+    if (!m) throw new Error(`enumerate: ${dotGit} names no gitdir`);
+    gitDir = path.resolve(repo, m[1].trim());
+  }
+  const index = path.join(gitDir, 'index');
+  if (!fs.existsSync(index)) throw new Error(`enumerate: ${index} is missing (the tracked files cannot be read)`);
+  const b = fs.readFileSync(index);
+  if (b.length < 12 || b.toString('latin1', 0, 4) !== 'DIRC') throw new Error(`enumerate: ${index} is not a git index`);
+  const version = b.readUInt32BE(4);
+  if (version < 2 || version > 4) throw new Error(`enumerate: ${index} is an index of version ${version}`);
+  const count = b.readUInt32BE(8);
+  const out = new Set<string>();
+  let off = 12;
+  let prev = '';
+  for (let i = 0; i < count; i++) {
+    const start = off;
+    const flags = b.readUInt16BE(off + 60);
+    off += 62;
+    if (version >= 3 && flags & 0x4000) off += 2;
+    let name: string;
+    if (version === 4) {
+      // the path: a varint N (bytes of the previous path dropped), then the rest up to a NUL
+      let n = b[off] & 0x7f;
+      while (b[off++] & 0x80) n = ((n + 1) << 7) | (b[off] & 0x7f);
+      const nul = b.indexOf(0, off);
+      name = prev.slice(0, prev.length - n) + b.toString('utf8', off, nul);
+      off = nul + 1;
+    } else {
+      const nul = b.indexOf(0, off);
+      name = b.toString('utf8', off, nul);
+      off = start + Math.ceil((nul - start + 1) / 8) * 8;
+    }
+    if (off > b.length) throw new Error(`enumerate: ${index} ends inside an entry`);
+    out.add(name);
+    prev = name;
+  }
+  return out;
+}
+
+/**
  * P3 (PR-3c-2): the files under scripts/ and .claude/skills/ that name `n` as a word — what `git grep -l -w n -- scripts
- * .claude/skills` answered, read from the working tree. Throws when the tree has no .git or a root is missing (a copy
- * that is not this repository's checkout).
+ * .claude/skills` answered: the files git tracks there (trackedFiles; r1: an untracked file is not read), read from the
+ * working tree. Throws when the tree has no .git or index, a root is missing, or git tracks nothing there.
  */
 export function usersOf(repo: string): (n: string) => string[] {
-  if (!fs.existsSync(path.join(repo, '.git'))) throw new Error(`enumerate: ${repo} has no .git (not a checkout: the users of a function cannot be read)`);
+  const tracked = trackedFiles(repo);
   const files: Array<[string, string]> = [];
-  const walk = (rel: string): void => {
-    for (const d of fs.readdirSync(path.join(repo, rel), { withFileTypes: true })) {
-      if (d.name === 'node_modules' || d.name === '.git') continue;
-      const r = `${rel}/${d.name}`;
-      if (d.isDirectory()) walk(r);
-      else if (d.isFile()) {
-        const t = fs.readFileSync(path.join(repo, r));
-        if (!t.includes(0)) files.push([r, t.toString('utf8')]);
-      }
-    }
-  };
   for (const root of ['scripts', '.claude/skills']) {
     if (!fs.existsSync(path.join(repo, root))) throw new Error(`enumerate: ${root}/ is missing under ${repo}`);
-    walk(root);
+    for (const r of [...tracked].filter((f) => f.startsWith(`${root}/`)).sort()) {
+      const f = path.join(repo, r);
+      if (!fs.existsSync(f) || !fs.statSync(f).isFile()) continue;
+      const t = fs.readFileSync(f);
+      if (!t.includes(0)) files.push([r, t.toString('utf8')]);
+    }
   }
+  if (!files.length) throw new Error(`enumerate: git tracks no file under scripts/ or .claude/skills/ of ${repo}`);
   return (n: string): string[] => {
     const re = new RegExp(`(?:^|[^A-Za-z0-9_])${escape(n)}(?![A-Za-z0-9_])`);
     return files.filter(([, t]) => re.test(t)).map(([r]) => r);

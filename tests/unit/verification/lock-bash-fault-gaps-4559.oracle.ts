@@ -64,56 +64,111 @@ export const GATE_AFTER: GateAnswer = PASS;
 /** rga_handoff_fail (called with `signal`): FAIL 125 with that stage, whatever its release meets. */
 export const FAIL_PATH: GateAnswer = fail('signal');
 /**
- * A <lock> the gate's end kept is named on stderr (the failed hand-off, a deferred release, an unknown) — never kept
- * silently. Not asked of a row whose injected value is one the read resolves (RESOLVED_CODES: an owner absent, a link
- * that exists): nothing failed there, and keeping what is not shown to be its own is the answer.
+ * r1 M1: the <lock> after a row (held or free). A failed hand-off gives the lock back (rga_handoff_fail, §2.3), and so
+ * does the gate's end — but for what the design keeps:
+ *  - a `token` failure: the owner on record is not shown to be this run's (§2.3: "not on a token failure"), kept;
+ *  - the release's own read of its owner (`release-owner`) that failed or found none: not shown to be its own, kept;
+ *  - the release's read of the generation's holder (`holder-read`) unknown (an ENOENT is no holder: given back).
+ */
+export function lockAfter(point: string, code: string, stage: string | null): 'held' | 'free' {
+  if (stage === 'token') return 'held';
+  if (point === 'release-owner') return 'held';
+  if (point === 'holder-read' && code !== 'ENOENT') return 'held';
+  return 'free';
+}
+/**
+ * What the gate's end kept (the <lock> held, or its generation left open: no `end`) is named on stderr (the failed
+ * hand-off with its stage, a deferred release, an unknown) — never kept silently. r1 S-1: not asked of two (point,
+ * value) pairs only, where the injected value is one the read resolves and nothing failed: the release's owner read
+ * absent (not its own: kept, nothing to name) and the `end` link that exists (another wrote the end).
  */
 export const KEPT_NAMED = /machine-lock-(?:handoff-failed|undrained|release-deferred|unknown|gone-unreadable)\b/;
-export const RESOLVED_CODES: readonly string[] = ['ENOENT', 'EEXIST'];
+export const UNNAMED_KEPT: ReadonlyArray<readonly [string, string]> = [
+  ['release-owner', 'ENOENT'],
+  ['end-link', 'EEXIST'],
+];
+export const keptNeedsName = (point: string, code: string): boolean => !UNNAMED_KEPT.some(([p, c]) => p === point && c === code);
 /**
- * The (entry, point) pairs of the section's entries their scenes do not reach — counted from the discovery runs when
- * PR-3c-2 added the rows, pinned as the fault table's UNREACHED_FIXED is (a ratchet): the release's recoveries and the
- * acquisition's own records, which the gate's scenes (one holder, no stale lock) do not pass.
+ * r1 M2: rga_handoff_fail's scene holds a process in the child's group that does not end by itself. The group lives
+ * before the failure (the probe's positive control), is gone after it, before the scene's own clean-up (the failure path
+ * stopped the child), and the drain that follows finds it empty at its first step — but where the injected value is the
+ * drain's own read of the group failing (`group`, an errno but ESRCH: it cannot judge the group empty, and signals).
  */
-export const HANDOFF_UNREACHED: Readonly<Record<string, readonly string[]>> = {
-  lock_handoff_wait: ['handoff-go', 'handoff-self'],
-  lock_publish_group: ['end-link', 'end-tmp', 'gen-owner-link', 'gen-owner-tmp', 'tomb-link', 'tomb-tmp'],
-  rga_handoff_fail: [
-    'beacon-gen-end',
-    'gen-owner-link',
-    'gen-owner-tmp',
-    'gone-lstat',
-    'gone-owner',
-    'handoff-gen-link',
-    'handoff-gen-tmp',
-    'holder-group',
-    'lock-list',
-    'lock-owner',
-    'pid',
-    'reclaim-owner',
-    'reclaim-rename',
-    'reclaim-rmdir',
-    'release-list',
-    'tomb-link',
-    'tomb-tmp',
-  ],
-  run_gate_handoff: [
-    'beacon-gen-end',
-    'gen-owner-link',
-    'gen-owner-tmp',
-    'gone-lstat',
-    'gone-owner',
-    'holder-group',
-    'lock-list',
-    'lock-owner',
-    'pid',
-    'reclaim-owner',
-    'reclaim-rename',
-    'reclaim-rmdir',
-    'release-list',
-    'tomb-link',
-    'tomb-tmp',
-  ],
+export const CHILD_BEFORE = 'alive';
+export const CHILD_AFTER = 'gone';
+export const drainFirst = (point: string, code: string): string => (point === 'group' && code !== 'ESRCH' ? 'term-sent' : 'empty');
+/**
+ * r1 C-R1: lock_handoff_wait with no go reads its parent (LOCK_SELF_PID, what it adds to lock_child_wait): a live
+ * parent is read again and again until the deadline, then the child makes the go itself and withdraws; a dead one
+ * withdraws at the first read. Both answer 1 with the go made.
+ */
+export const WAIT_NO_GO: Readonly<Record<'alive' | 'dead', { result: string; selfReads: (n: number) => boolean }>> = {
+  alive: { result: 'rc1 go=made', selfReads: (n) => n >= 2 },
+  dead: { result: 'rc1 go=made', selfReads: (n) => n === 1 },
+};
+/**
+ * The (entry, point) pairs of the section's entries their scenes do not reach — counted from the discovery runs (every
+ * scene of the entry), pinned as the fault table's UNREACHED_FIXED is (a ratchet). r1 C-R2: each with where it is tried
+ * — the fault table's entry that reaches it (lock-bash-fault-table-4559), or why none does.
+ */
+const ACQ_OWNER = "the acquisition's own owner record: lock_acquire / lock_acquire_path / run_lock_acquire / product_lock_acquire";
+const TOMB = "a tomb (an owner-less generation past its grace, an own owner not linked): the gaps' seamScenes over lock_acquire; no fault row";
+const GONE = 'a moved-aside <lock> of its own: lock_release_own_gone';
+const RECLAIM = 'a moved-aside <lock> reclaimed: lock_release_own_gone / lock_reclaim_gone';
+const RECOVER = "a recovery of a dead holder's generation: lock_recover_only / lock_release_as_head / run_lock_release_as_head / product_lock_recover_only";
+const LOCK_READ =
+  "the <lock>'s listing and owner read of an acquisition or recovery: lock_acquire_path / lock_recover_only / lock_reclaim_gone / run_lock_acquire";
+const PID = "a holder's pid judged (a recovery, a release as head): lock_recover_only / lock_release_held / run_lock_release / product_lock_release";
+const RELEASE_LIST = "the release's listing of the generation (a head's release): lock_release_as_head / lock_release_held / run_lock_release";
+const HOLDER_GROUP = "a generation's record with a group judged: no scene of the fault table either (its G1 ratchet holds it)";
+const END = 'the end written after the hand-off: lock_hand_off writes none — lock_release / lock_recover_only / run_lock_release';
+const HANDOFF_GEN = "the hand-off's record: lock_hand_off / run_lock_set_pid (rga_handoff_fail runs after it was written)";
+export const HANDOFF_UNREACHED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  lock_handoff_wait: {},
+  lock_publish_group: {
+    'end-link': END,
+    'end-tmp': END,
+    'gen-owner-link': ACQ_OWNER,
+    'gen-owner-tmp': ACQ_OWNER,
+    'tomb-link': TOMB,
+    'tomb-tmp': TOMB,
+  },
+  rga_handoff_fail: {
+    'beacon-gen-end': RECOVER,
+    'gen-owner-link': ACQ_OWNER,
+    'gen-owner-tmp': ACQ_OWNER,
+    'gone-lstat': GONE,
+    'gone-owner': GONE,
+    'handoff-gen-link': HANDOFF_GEN,
+    'handoff-gen-tmp': HANDOFF_GEN,
+    'holder-group': HOLDER_GROUP,
+    'lock-list': LOCK_READ,
+    'lock-owner': LOCK_READ,
+    pid: PID,
+    'reclaim-owner': RECLAIM,
+    'reclaim-rename': RECLAIM,
+    'reclaim-rmdir': RECLAIM,
+    'release-list': RELEASE_LIST,
+    'tomb-link': TOMB,
+    'tomb-tmp': TOMB,
+  },
+  run_gate_handoff: {
+    'beacon-gen-end': RECOVER,
+    'gen-owner-link': ACQ_OWNER,
+    'gen-owner-tmp': ACQ_OWNER,
+    'gone-lstat': GONE,
+    'gone-owner': GONE,
+    'holder-group': HOLDER_GROUP,
+    'lock-list': LOCK_READ,
+    'lock-owner': LOCK_READ,
+    pid: PID,
+    'reclaim-owner': RECLAIM,
+    'reclaim-rename': RECLAIM,
+    'reclaim-rmdir': RECLAIM,
+    'release-list': RELEASE_LIST,
+    'tomb-link': TOMB,
+    'tomb-tmp': TOMB,
+  },
 };
 /** The entry each hand-off entry hands to on the same scene: the same answer and the same disk. */
 export const HANDOFF_SAME_AS: Readonly<Record<string, string>> = {
@@ -242,7 +297,6 @@ export const GC_RM_ARMS: Readonly<Record<string, RegExp>> = {
 export const HELD_BY_ARMS: Readonly<Record<string, { display: RegExp; js: 'same' | RegExp }>> = {
   owner: { display: /^pid \d+ on \S+$/, js: 'same' },
   pgid: { display: /^pid \d+ on \S+ \(pgid \d+\)$/, js: 'same' },
-  // a record in another codec (key=value) the JSON reader does not read: the JS names no holder
   // a <lock> record of the key=value codec read by a shell of that codec (machine-lock.sh), no generation: as the JS of that codec
   seen: { display: /^pid \d+ on \S+$/, js: 'same' },
   'gen-holder': { display: /^pid \d+ on \S+$/, js: 'same' },
