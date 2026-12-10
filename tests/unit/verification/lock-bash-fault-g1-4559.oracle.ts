@@ -190,9 +190,9 @@ export const G1_ENTRIES = [
 ] as const;
 
 /** The entries whose every static point a scene of theirs reaches (UNREACHED has none of theirs). */
-export const REACHED_ALL: readonly string[] = ['lock_collect_garbage', 'lock_reclaim_gone', 'lock_take_ticket'];
+export const REACHED_ALL: readonly string[] = ['lock_child_wait', 'lock_collect_garbage', 'lock_reclaim_gone', 'lock_take_ticket'];
 
 /** I-G1d: the normal table's rows (tableRows('ends')): the scenes add none. */
 export const NORMAL_ROWS = 815;
 /** I-G1d: the scenes added to the entries' own (the disk states), over every entry. */
-export const SCENE_COUNT = 0;
+export const SCENE_COUNT = 57;

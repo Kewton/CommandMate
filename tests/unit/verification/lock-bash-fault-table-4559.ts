@@ -21,8 +21,8 @@ import {
   mutants,
   componentOf,
   planOf,
-  resolvedRun,
   rowsOf,
+  sceneRun,
   valuesOf,
   type Check,
   type FaultRow,
@@ -131,11 +131,14 @@ export function checkPairs(scenes: Readonly<Record<string, Scene>>, bashOnly: Re
   return out.sort();
 }
 
-/** The rows of a table: each scened entry's discovery run (its reaches), then every (point, k, value) — `ends` or `all` k. */
+/**
+ * The rows of a table: each scened entry's discovery run of its own scene (its reaches), then every (point, k, value) —
+ * `ends` or `all` k. The G1 scenes add no row here (sceneRows: the heavy table's).
+ */
 export function tableRows(ks: 'ends' | 'all'): FaultRow[] {
   return Object.keys(BASH_SCENARIOS)
     .sort()
-    .flatMap((entry) => rowsOf(entry, resolvedRun(entry).reach, ks));
+    .flatMap((entry) => rowsOf(entry, sceneRun(entry).reach, ks));
 }
 export const rowKey = (r: FaultRow): string => `${r.entry} ${r.point}#${r.k}=${r.code}`;
 
