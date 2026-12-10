@@ -8,9 +8,9 @@
  * rather than name a target: detail belongs here, but an addition that does not
  * fit has to replace or cut an existing line first.
  *
- * The caps are a human decision, not a quality goal. The positive controls use
- * synthetic text so that "at the limit passes, one more fails" is shown without
- * touching the real file.
+ * The caps are a human decision, not a quality goal. `overCeiling()` decides,
+ * and the controls use synthetic text so that "at the limit passes, one more
+ * fails" is shown without touching the real file.
  *
  * @vitest-environment node
  */
@@ -34,6 +34,8 @@ export interface Size {
   longLines: number;
 }
 
+export type Ceiling = 'bytes' | 'line' | 'longLines';
+
 /** Characters are code points (`[...line].length`), not bytes. */
 export function measure(text: string): Size {
   let maxLineChars = 0;
@@ -48,41 +50,72 @@ export function measure(text: string): Size {
   return { bytes: Buffer.byteLength(text, 'utf8'), maxLineChars, longLines };
 }
 
+/** The ceilings `size` is past. A value exactly at its ceiling is not over it. */
+export function overCeiling(size: Size): Ceiling[] {
+  const over: Ceiling[] = [];
+  if (size.bytes > MAX_BYTES) over.push('bytes');
+  if (size.maxLineChars > MAX_LINE_CHARS) over.push('line');
+  if (size.longLines > MAX_LONG_LINES) over.push('longLines');
+  return over;
+}
+
 const display = (n: number): string => n.toLocaleString('en-US');
 const measureFile = (): Size => measure(fs.readFileSync(DOC, 'utf8'));
 
+/** An ASCII document of exactly `bytes` bytes whose lines stay under the other caps. */
+const asciiDoc = (bytes: number): string => {
+  const line = 'a'.repeat(1_000) + '\n';
+  const whole = Math.floor(bytes / line.length);
+  return line.repeat(whole) + 'a'.repeat(bytes - whole * line.length);
+};
+
 describe('Issue #3754 PR-A: docs/module-reference.md does not grow past its approved ceiling', () => {
   it(`the file is at most ${display(MAX_BYTES)} bytes`, () => {
-    expect(measureFile().bytes).toBeLessThanOrEqual(MAX_BYTES);
+    expect(overCeiling(measureFile())).not.toContain('bytes');
   });
 
   it(`no line is longer than ${display(MAX_LINE_CHARS)} characters`, () => {
-    expect(measureFile().maxLineChars).toBeLessThanOrEqual(MAX_LINE_CHARS);
+    expect(overCeiling(measureFile())).not.toContain('line');
   });
 
   it(`at most ${display(MAX_LONG_LINES)} lines are longer than ${display(LONG_LINE_THRESHOLD)} characters`, () => {
-    expect(measureFile().longLines).toBeLessThanOrEqual(MAX_LONG_LINES);
+    expect(overCeiling(measureFile())).not.toContain('longLines');
   });
 
   it('measure() flags text one byte over the byte ceiling', () => {
-    expect(measure('a'.repeat(MAX_BYTES)).bytes).toBe(MAX_BYTES);
-    expect(measure('a'.repeat(MAX_BYTES + 1)).bytes).toBe(MAX_BYTES + 1);
-    expect(measure('a'.repeat(MAX_BYTES + 1)).bytes).toBeGreaterThan(MAX_BYTES);
+    const exact = measure(asciiDoc(MAX_BYTES));
+    expect(exact.bytes).toBe(MAX_BYTES);
+    expect(overCeiling(exact)).toEqual([]);
+
+    const over = measure(asciiDoc(MAX_BYTES + 1));
+    expect(over.bytes).toBe(MAX_BYTES + 1);
+    expect(overCeiling(over)).toEqual(['bytes']);
   });
 
   it('measure() flags text one character over the line ceiling', () => {
-    expect(measure('a'.repeat(MAX_LINE_CHARS)).maxLineChars).toBe(MAX_LINE_CHARS);
-    expect(measure('a'.repeat(MAX_LINE_CHARS + 1)).maxLineChars).toBe(MAX_LINE_CHARS + 1);
-    expect(measure('a'.repeat(MAX_LINE_CHARS + 1)).maxLineChars).toBeGreaterThan(MAX_LINE_CHARS);
+    const exact = measure('a'.repeat(MAX_LINE_CHARS));
+    expect(exact.maxLineChars).toBe(MAX_LINE_CHARS);
+    expect(overCeiling(exact)).toEqual([]);
+
+    const over = measure('a'.repeat(MAX_LINE_CHARS + 1));
+    expect(over.maxLineChars).toBe(MAX_LINE_CHARS + 1);
+    expect(overCeiling(over)).toEqual(['line']);
   });
 
   it('measure() flags a 14th long line', () => {
     const longLine = 'a'.repeat(LONG_LINE_THRESHOLD + 1);
-    const atMost = Array.from({ length: MAX_LONG_LINES }, () => longLine).join('\n');
-    const oneMore = Array.from({ length: MAX_LONG_LINES + 1 }, () => longLine).join('\n');
-    expect(measure(atMost).longLines).toBe(MAX_LONG_LINES);
-    expect(measure(oneMore).longLines).toBe(MAX_LONG_LINES + 1);
-    expect(measure(oneMore).longLines).toBeGreaterThan(MAX_LONG_LINES);
+    const atMost = measure(Array.from({ length: MAX_LONG_LINES }, () => longLine).join('\n'));
+    expect(atMost.longLines).toBe(MAX_LONG_LINES);
+    expect(overCeiling(atMost)).toEqual([]);
+
+    const oneMore = measure(Array.from({ length: MAX_LONG_LINES + 1 }, () => longLine).join('\n'));
+    expect(oneMore.longLines).toBe(MAX_LONG_LINES + 1);
+    expect(overCeiling(oneMore)).toEqual(['longLines']);
+  });
+
+  it('measure() counts a line as long only past the threshold', () => {
+    expect(measure('a'.repeat(LONG_LINE_THRESHOLD)).longLines).toBe(0);
+    expect(measure('a'.repeat(LONG_LINE_THRESHOLD + 1)).longLines).toBe(1);
   });
 
   it('measure() counts characters, not bytes', () => {
@@ -90,10 +123,18 @@ describe('Issue #3754 PR-A: docs/module-reference.md does not grow past its appr
     const result = measure(multibyte);
     expect(result.maxLineChars).toBe(MAX_LINE_CHARS);
     expect(result.bytes).toBeGreaterThan(MAX_LINE_CHARS);
+
+    const emoji = '😀'.repeat(MAX_LINE_CHARS);
+    expect(emoji.length).toBe(MAX_LINE_CHARS * 2);
+    const surrogatePair = measure(emoji);
+    expect(surrogatePair.maxLineChars).toBe(MAX_LINE_CHARS);
+    expect(surrogatePair.bytes).toBe(MAX_LINE_CHARS * 4);
+    expect(overCeiling(surrogatePair)).toEqual([]);
   });
 
   it('an empty text measures zero', () => {
     expect(measure('')).toEqual({ bytes: 0, maxLineChars: 0, longLines: 0 });
+    expect(overCeiling({ bytes: 0, maxLineChars: 0, longLines: 0 })).toEqual([]);
   });
 
   it('CLAUDE.md names this guard', () => {
