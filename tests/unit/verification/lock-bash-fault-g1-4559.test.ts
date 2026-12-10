@@ -23,6 +23,7 @@ import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { ENUM_FILES } from './lock-bash-fault-enum-4559';
 import { BASH_SCENARIOS, ENUM, REPO, sceneRun, scenesOf as entryScenes } from './lock-bash-fault-rows-4559';
 import { sceneRows, tableRows } from './lock-bash-fault-table-4559';
+import { SCENE_OPEN, SCENE_OPEN_AT, SCENE_OPEN_BY_CLASS, SCENE_OPEN_COUNT, sceneOpenDiff, type SceneOpen } from './lock-bash-fault-g1-open-4559';
 import { G1_ENTRIES, G1_KINDS, MUTATIONS, NORMAL_ROWS, SCENE_COUNT, g1TableOracle, staticPoints, type Mutation } from './lock-bash-fault-g1-4559.oracle';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
@@ -420,4 +421,33 @@ defineTableTest<string[]>({
     const { scenes, unreached } = mutated(entry, row.mutation as Mutation);
     return coarse(g1Verdict(entry, staticOf(entry), scenes, unreached, reachOfEntry));
   },
+});
+
+/**
+ * #4559 PR-3c-3 (G1): the heavy table's open scene rows (SCENE_OPEN), each classed (test-gap:<kind> / product:<kind>)
+ * with the triage's section; the count of each class is pinned. Read without running the heavy table.
+ */
+describe('#4559 PR-3c-3 G1: the open scene rows are classed, and each class’s count is pinned', () => {
+  it('the classes add up to the list, every row’s section is its class’s, and the list names scene rows only', () => {
+    expect(Object.keys(SCENE_OPEN).length).toBe(SCENE_OPEN_COUNT);
+    expect(Object.values(SCENE_OPEN_BY_CLASS).reduce((a, b) => a + b, 0)).toBe(SCENE_OPEN_COUNT);
+    expect(sceneOpenDiff(SCENE_OPEN)).toEqual([]);
+    expect(Object.keys(SCENE_OPEN).filter((k) => !/^[a-z_]+@[A-Za-z]+ [a-z0-9-]+#\d+=[A-Z]+$/.test(k))).toEqual([]);
+    expect(Object.values(SCENE_OPEN).filter((o) => o.kinds.length === 0)).toEqual([]);
+  });
+  const first = Object.keys(SCENE_OPEN)[0];
+  const other = (Object.keys(SCENE_OPEN_AT) as SceneOpen['cls'][]).find((c) => c !== SCENE_OPEN[first].cls) ?? SCENE_OPEN[first].cls;
+  it('control: a row taken out is red (its class one short)', () => {
+    const { [first]: _gone, ...rest } = SCENE_OPEN;
+    expect(sceneOpenDiff(rest)).toEqual([`count: ${SCENE_OPEN[first].cls}: ${SCENE_OPEN_BY_CLASS[SCENE_OPEN[first].cls] - 1}, pinned ${SCENE_OPEN_BY_CLASS[SCENE_OPEN[first].cls]}`]);
+  });
+  it('control: a row moved to another class is red (both counts, and its section)', () => {
+    const moved = { ...SCENE_OPEN, [first]: { ...SCENE_OPEN[first], cls: other } };
+    const d = sceneOpenDiff(moved);
+    expect(d).toContain(`count: ${SCENE_OPEN[first].cls}: ${SCENE_OPEN_BY_CLASS[SCENE_OPEN[first].cls] - 1}, pinned ${SCENE_OPEN_BY_CLASS[SCENE_OPEN[first].cls]}`);
+    expect(d).toContain(`count: ${other}: ${SCENE_OPEN_BY_CLASS[other] + 1}, pinned ${SCENE_OPEN_BY_CLASS[other]}`);
+    expect(d).toContain(`section: ${first}: ${other} is ${SCENE_OPEN_AT[other]}, not ${SCENE_OPEN[first].at}`);
+    const resectioned = { ...SCENE_OPEN, [first]: { ...SCENE_OPEN[first], cls: other, at: SCENE_OPEN_AT[other] as SceneOpen['at'] } };
+    expect(sceneOpenDiff(resectioned)).toHaveLength(2);
+  });
 });

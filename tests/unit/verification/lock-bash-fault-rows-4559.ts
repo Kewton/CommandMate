@@ -708,6 +708,35 @@ export function handOffScene(input: HandOffInput): HandOffScene {
 let handOffRow: HandOffScene | null = null;
 export const handOffRowScene = (fresh = false): HandOffScene => (fresh || !handOffRow ? (handOffRow = handOffScene({ pid: 'self', pgid: 'live' })) : handOffRow);
 
+/**
+ * The run-lock acquisition's JS (run-lock.ts acquireRunLock with token T0), with the env the scene's bash has beyond
+ * CM_RUN_LOCK_DIR / CM_VERIFY_LOCK_ROOT (G1: the inherited scene's CM_RUN_LOCK_TOKEN).
+ */
+const jsRunAcquire =
+  (extra: Record<string, string>): NonNullable<Scene['js']> =>
+  (root, fault, _warn, arm) =>
+    withRoot(root, () => {
+      arm();
+      const r = acquireRunLock({
+        label: 't',
+        token: 'T0',
+        env: {
+          CM_RUN_LOCK_DIR: path.join(root, 'x.lock'),
+          CM_VERIFY_LOCK_ROOT: root,
+          ...extra,
+        },
+        fault: (p) => fault(p),
+      });
+      const u = r.ok ? null : UNKNOWN_LINE.exec(r.error);
+      return {
+        result: r.ok ? 'acquired' : 'not acquired',
+        unknown: u ? `${u[1]} ${u[2]}` : null,
+        ...(r.ok ? {} : { text: r.error }),
+        // the TS takes the core's throw and answers it as a refusal (run-lock.ts:314〜316: "ロックを作れない（<dir>）: <the thrown text>")
+        ...(!r.ok && r.error.startsWith('ロックを作れない（') ? { thrown: true } : {}),
+      };
+    });
+
 export const BASH_SCENARIOS: Record<string, Scene> = {
   // -------------------------------------------------------------------- core: the verify gate's section
   lock_acquire: {
@@ -900,27 +929,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     prepare: () => {},
     bash: `fault_on; run_lock_acquire t $$ T0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
     release: 'run_lock_release T0',
-    js: (root, fault, _warn, arm) =>
-      withRoot(root, () => {
-        arm();
-        const r = acquireRunLock({
-          label: 't',
-          token: 'T0',
-          env: {
-            CM_RUN_LOCK_DIR: path.join(root, 'x.lock'),
-            CM_VERIFY_LOCK_ROOT: root,
-          },
-          fault: (p) => fault(p),
-        });
-        const u = r.ok ? null : UNKNOWN_LINE.exec(r.error);
-        return {
-          result: r.ok ? 'acquired' : 'not acquired',
-          unknown: u ? `${u[1]} ${u[2]}` : null,
-          ...(r.ok ? {} : { text: r.error }),
-          // the TS takes the core's throw and answers it as a refusal (run-lock.ts:314〜316: "ロックを作れない（<dir>）: <the thrown text>")
-          ...(!r.ok && r.error.startsWith('ロックを作れない（') ? { thrown: true } : {}),
-        };
-      }),
+    js: (root, fault, warn, arm) => jsRunAcquire({})(root, fault, warn, arm),
   },
   run_lock_set_pid: {
     load: 'rl',
@@ -1102,7 +1111,24 @@ const and =
     then(root);
   };
 /** the owner-less grace as lib.sh sets it (PRODUCT_LOCK_OWNERLESS_GRACE_MS) — a bound only: every age here is the epoch's */
-const GRACE = 'LOCK_OWNERLESS_GRACE_MS=600000; ';
+const GRACE_MS = 600000;
+const GRACE = `LOCK_OWNERLESS_GRACE_MS=${GRACE_MS}; `;
+/** The JS pairs of the entries whose G1 scenes set GRACE in the bash: the same grace as ownerlessGraceMs. */
+const graceJs: Readonly<Record<string, Scene['js']>> = {
+  lock_acquire: jsAcquire({ ownerlessGraceMs: GRACE_MS }),
+  lock_recover_only: (root, fault, warn, arm) =>
+    withRoot(root, () => {
+      arm();
+      return jsAnswer(
+        core.recoverIfDead(path.join(root, 'x.lock'), {
+          timeoutMs: 0,
+          warn,
+          ownerlessGraceMs: GRACE_MS,
+          hooks: { fault },
+        }) as { result: string },
+      );
+    }),
+};
 
 /**
  * A held lock's record moved aside by an older head, naming a dead group (the release then finds no owner, and its own
@@ -1132,7 +1158,8 @@ const acquireScenes = (entry: string, lock: string, kv: boolean, grace: boolean)
   const plus = (d: Disk): Disk => and(base.prepare, d);
   return {
     deadGroup: sceneOn(entry, { tokens: tokensWith(entry, 'D'), prepare: plus(DISK.deadGroup(lock, kv)) }),
-    ownerlessTemps: sceneOn(entry, { prepare: plus(DISK.ownerlessTemps(lock)), ...(grace ? { bash: `${GRACE}${base.bash}` } : {}) }),
+    // the grace the bash is given, given to its JS too (GRACE_MS: lock_acquire's JS takes it as ownerlessGraceMs)
+    ownerlessTemps: sceneOn(entry, { prepare: plus(DISK.ownerlessTemps(lock)), ...(grace ? { bash: `${GRACE}${base.bash}`, js: graceJs[entry] } : {}) }),
     halfPutBack: sceneOn(entry, { tokens: tokensWith(entry, 'D'), prepare: plus(DISK.halfPutBack(lock, kv)) }),
     genOwnerless: sceneOn(entry, { prepare: plus(DISK.genOwnerless(lock)) }),
     goneAlive: sceneOn(entry, { tokens: tokensWith(entry, 'D'), prepare: plus(DISK.goneAlive(lock, kv)) }),
@@ -1143,7 +1170,7 @@ const acquireScenes = (entry: string, lock: string, kv: boolean, grace: boolean)
 /** The recoveries' scenes (a head with nothing to wait for, over a disk other than the dead holder's). */
 const recoverScenes = (entry: string, lock: string, kv: boolean, grace: boolean): Record<string, Scene> => ({
   goneGroupOverEmpty: sceneOn(entry, { tokens: tokensWith(entry, 'T'), prepare: DISK.goneGroupOverEmpty(lock, kv) }),
-  ownerlessTemps: sceneOn(entry, { tokens: [], prepare: DISK.ownerlessTemps(lock), ...(grace ? { bash: `${GRACE}${BASH_SCENARIOS[entry].bash}` } : {}) }),
+  ownerlessTemps: sceneOn(entry, { tokens: [], prepare: DISK.ownerlessTemps(lock), ...(grace ? { bash: `${GRACE}${BASH_SCENARIOS[entry].bash}`, js: graceJs[entry] } : {}) }),
   genOwnerless: sceneOn(entry, { prepare: and(DISK.genOwnerless(lock), (root) => beacon(path.join(root, lock), { pid: DEAD, token: 'D', g: 1 }, kv)) }),
   deadGroup: sceneOn(entry, { prepare: DISK.deadGroup(lock, kv) }),
   goneAlive: sceneOn(entry, { prepare: and(BASH_SCENARIOS[entry].prepare, DISK.goneAlive(lock, kv)) }),
@@ -1163,6 +1190,7 @@ export const G1_SCENES: Readonly<Record<string, Readonly<Record<string, Scene>>>
       tokens: ['L'],
       prepare: and(DISK.ownerless('x.lock'), (root) => beacon(path.join(root, 'x.lock.gone-L-1'), { pid: handGroup(), token: 'L' }, true)),
       bash: `CM_RUN_LOCK_TOKEN=L; ${BASH_SCENARIOS.run_lock_acquire.bash}`,
+      js: jsRunAcquire({ CM_RUN_LOCK_TOKEN: 'L' }),
     }),
     // an owner-less <lock> younger than its grace: not taken out, and the refusal says why (its listing)
     ownerlessYoung: sceneOn('run_lock_acquire', { prepare: DISK.ownerless('x.lock') }),

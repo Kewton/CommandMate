@@ -76,6 +76,6 @@ describe.runIf(FULL)('#4559 PR-3c-3 G1: the scenes’ rows (every k)', () => {
       const v = rowVerdict(r, x);
       VERDICTS.push({ row: key, verdict: v, bash: x.bash, checked: x.checked });
       // green, or red exactly as SCENE_OPEN lists it (the kinds of its verdict)
-      expect([...new Set(v.map((l) => l.split(':')[0].trim()))].sort(), JSON.stringify({ verdict: v, bash: x.bash })).toEqual(SCENE_OPEN[key] ?? []);
+      expect([...new Set(v.map((l) => l.split(':')[0].trim()))].sort(), JSON.stringify({ verdict: v, bash: x.bash })).toEqual(SCENE_OPEN[key]?.kinds ?? []);
     });
 });
