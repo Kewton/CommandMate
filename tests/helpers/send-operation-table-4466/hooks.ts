@@ -19,10 +19,7 @@ export type SendOperationHook = (context: SendOperationHookContext) => void | Pr
 
 /** Thrown by an `h-S1` hook to stop the operation after S1. */
 export class SendOperationStop extends Error {
-  constructor(point: SendOperationHookPoint) {
-    super(`send-operation stopped at ${point} (test hook)`);
-    this.name = 'SendOperationStop';
-  }
+  constructor(point: SendOperationHookPoint) { super(`send-operation stopped at ${point} (test hook)`); this.name = 'SendOperationStop'; }
 }
 
 const hooks = new Map<SendOperationHookPoint, SendOperationHook>();
@@ -31,10 +28,7 @@ const [fired, stopped]: [SendOperationHookPoint[], SendOperationHookPoint[]] = [
 export const setSendOperationHook = (point: SendOperationHookPoint, hook: SendOperationHook): void => void hooks.set(point, hook);
 
 /** Forget every hook and the record of what fired (each test's afterEach). */
-export function clearSendOperationHooks(): void {
-  hooks.clear();
-  fired.length = stopped.length = 0;
-}
+export const clearSendOperationHooks = (): void => void (hooks.clear(), (fired.length = stopped.length = 0));
 
 /** The insertion point: the route (PR1b) calls this at each point. No hook → nothing. */
 export async function runSendOperationHook(point: SendOperationHookPoint, worktreeId: string): Promise<void> {

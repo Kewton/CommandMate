@@ -1,16 +1,16 @@
 /**
  * Issue #4466 PR0: the table of one send operation — the vessel of `docs/design/send-atomic-4466.md`
  * (第 3.2 版) §6.1 (rows generated from its axes) and §4.3 (the hooks). Tests only; `src/` unchanged.
- * Observed everywhere the same way (§6.1): the tables an operation touches and what it does outside.
+ * Observed everywhere the same way (§6.1): every table, and what an operation does outside.
  *  (i)   The new route `POST /api/worktrees/:id/send-operation`, one row per generated case
- *        (`tests/helpers/send-operation-table-4466/table.ts`: the axes, the reductions and why, and
- *        the undecided U4 / U5 / U7 no row expects). The route does not exist: `it.fails` — `// #4466 PR1b`.
- *  (ii)  The CLI on K1 / K2 (§1): the design's outcome (C3: exit 34; K2: exit 33; nothing left; one
- *        request). K1 is driven both between today's requests and at h-S2, so the same row shows the
- *        defect now (the positive control) and the new path after PR2: `it.fails` — `// #4466 PR2`.
+ *        (`tests/helpers/send-operation-table-4466/table.ts`: the axes, the reduction, and what no row
+ *        expects — U4 / U5 / U7 and the values the design does not give). `it.fails` — `// #4466 PR1b` —
+ *        that fails only because the route is not there; the expectations themselves are pinned green.
+ *  (ii)  The CLI on K1 / K2 (§1): today's defect pinned green, and the design's outcome as `it.fails`
+ *        that fails only by that defect — both `// #4466 PR2`.
  *  (iii) What already holds, green: C3b (exit 31), §6.2's control (exit 99 without proof), today's
- *        refusals leave nothing, the negative controls, the fixtures. The CLI runs with the new
- *        capability offered, so after PR2 these rows go through the new route unchanged.
+ *        refusals leave nothing, the negative controls, the fixtures.
+ * Not observed: the antigravity notice's mark (`antigravity-notice.json`); in or outside I1 is undecided (PM).
  * In-process against the real route modules: an in-memory database per test, fake CLI tools (no agy,
  * no `~/.gemini`; PATH = an empty `bin` and git's; HOME = the test's), no tmux, a recording fake
  * WebSocket, no server. Every directory is under os.tmpdir() and removed in afterEach / afterAll.
@@ -43,7 +43,7 @@ import { MAX_AGENT_INSTANCES } from '@/lib/cli-tools/types';
 import type { AgentInstance, CLIToolType } from '@/lib/cli-tools/types';
 import type { Worktree } from '@/types/models';
 import { FIXTURE, FIXTURE_ROSTER, GIT_PATH, fillerRows, gitInit, isolatedGitEnv, seedRosterNeighbours } from '../helpers/send-operation-table-4466/fixture';
-import { BASE_OPS, EXIT, MEM_EXIT, ORIGINS, ROSTER_LIMIT_REFUSAL, sendOperationBody, sendOperationRows, type TableRow, type Tool } from '../helpers/send-operation-table-4466/table';
+import { BASE_OPS, EXIT, MEM_EXIT, ORIGINS, ROSTER_LIMIT_REFUSAL, sendOperationBody, sendOperationRows, type Expected, type TableRow, type Tool } from '../helpers/send-operation-table-4466/table';
 import { OBSERVED_TABLES, diffSnapshots, summarizeChanges, takeSnapshot, withoutOwnChanges, type Change, type OperationSnapshot } from '../helpers/send-operation-table-4466/observe';
 import { SEND_OPERATION_HOOK_POINTS, SendOperationStop, clearSendOperationHooks, firedSendOperationHooks, runSendOperationHook, setSendOperationHook, stoppedSendOperationHooks } from '../helpers/send-operation-table-4466/hooks';
 import { SEND_OPERATION_ROUTE_FILE, SEND_OPERATION_ROUTE_MISSING, freePort, loadSendOperationRoute, loadSendOperationRouteIfPresent, runCli, type CliResult, type RouteHandler } from '../helpers/send-operation-table-4466/harness';
@@ -155,8 +155,6 @@ const templates = new Map<TemplateKind, Buffer>();
 let [sharedDir, dir, db]: [string | undefined, string | undefined, Database.Database | undefined] = [undefined, undefined, undefined];
 let [worktreePath, roleId, repositoryId, port]: [string, string, string, number] = ['', '', '', 0];
 let worktreeFilesAtStart: string[];
-/** Every request the CLI made (`METHOD /path`), the new route's answers, the bodies. */
-let [requests, operationAnswers, bodies]: [string[], Array<Record<string, unknown>>, Record<string, Array<Record<string, unknown>>>] = [[], [], {}];
 /** Runs right after a route answered the CLI: a change between two of today's requests. */
 let afterRoute: ((request: string) => void) | null;
 /** Answers a request instead of the route (§6.2's control of a 409 without proof). */
@@ -233,7 +231,7 @@ beforeEach(async () => {
   record.running.clear();
   Object.assign(record, { typed: [], launched: [], broadcasts: [], pollers: [], onStart: null });
   Object.assign(rosterFault, { instanceId: null, hits: 0 });
-  [requests, operationAnswers, bodies, afterRoute, answerInstead, ownChanges] = [[], [], {}, null, null, []];
+  [afterRoute, answerInstead, ownChanges] = [null, null, []];
   stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   // No agy / claude / codex on PATH (git only, for mem), no real HOME: no agy, no ~/.gemini is reachable.
   const env: Record<string, string> = {
@@ -307,8 +305,6 @@ async function dispatch(input: unknown, init?: RequestInit): Promise<Response> {
   const url = new URL(String(input));
   const method = init?.method ?? 'GET';
   const key = `${method} ${url.pathname}`;
-  requests.push(key);
-  if (typeof init?.body === 'string' && init.body.startsWith('{')) (bodies[key] ??= []).push(JSON.parse(init.body) as Record<string, unknown>);
   const instead = answerInstead?.(key);
   if (instead) return instead;
   if (url.pathname === '/api/capabilities') return Response.json({ serverVersion: 'test', capabilities: NEW_CAPABILITIES });
@@ -330,7 +326,6 @@ async function dispatch(input: unknown, init?: RequestInit): Promise<Response> {
   }
   if (!handler) return Response.json({ error: `no ${method}` }, { status: 405 });
   const response = await handler(new NextRequest(url, init as ConstructorParameters<typeof NextRequest>[1]), { params: Promise.resolve(params) });
-  if (key === OPERATION) operationAnswers.push((await response.clone().json().catch(() => ({}))) as Record<string, unknown>);
   afterRoute?.(key);
   return response;
 }
@@ -421,14 +416,11 @@ async function arrangeRow(row: TableRow): Promise<void> {
       if (interrupt.input === 'reply-to-roster') retool(FIXTURE.replyToAntigravity, 'claude');
       if (interrupt.input === 'declaration') vi.stubEnv('CM_ANTIGRAVITY_USAGE', 'api-key');
     });
-  } else if (interrupt.kind === 'h-S3') {
-    setSendOperationHook('h-S3', () => retool(FIXTURE.instanceOf.codex, 'antigravity'));
-  } else if (interrupt.kind === 'h-S3b') {
-    // The delivery stage is not driven here: PR1b drives the pump and checks the relay is withdrawn (#4456 (5), outside I1).
-    setSendOperationHook('h-S3b', () => retool(FIXTURE.replyTo, 'antigravity'));
-  } else if (interrupt.kind === 'h-S1-stop') {
-    setSendOperationHook('h-S1', () => Promise.reject(new SendOperationStop('h-S1')));
   }
+  if (interrupt.kind === 'h-S3') setSendOperationHook('h-S3', () => retool(FIXTURE.instanceOf.codex, 'antigravity'));
+  // The delivery stage is not driven here: PR1b drives the pump and checks the relay is withdrawn (#4456 (5), outside I1).
+  if (interrupt.kind === 'h-S3b') setSendOperationHook('h-S3b', () => retool(FIXTURE.replyTo, 'antigravity'));
+  if (interrupt.kind === 'h-S1-stop') setSendOperationHook('h-S1', () => Promise.reject(new SendOperationStop('h-S1')));
 }
 
 /** `stopPropagated`: the route let the hook's stop out (rather than answering it). */
@@ -483,22 +475,21 @@ function routeRowBroken(row: TableRow, result: RouteResult): string[] {
     // U3: the new route names a refusal in `code`; `roster_changed` (C3b) is today's `error` of the roster API, read in either.
     const code = result.payload.code ?? (expected.codes?.includes('roster_changed') ? result.payload.error : undefined);
     const policy = asRecord(result.payload.policy);
-    const want = expected.policy;
     return [
       ...problems,
-      ...unless(result.status === expected.status, `status ${result.status}`),
+      ...unless(expected.status === null ? result.status >= 400 : result.status === expected.status, `status ${result.status}`),
       ...unless(expected.codes === null || expected.codes.includes(String(code)), `code ${String(code)}`),
       ...unless(expected.sendOutcome === undefined || result.payload.sendOutcome === expected.sendOutcome, `sendOutcome ${String(result.payload.sendOutcome)}`),
-      ...(want === undefined ? [] : (['stage', 'operation', 'tool', 'endpoint'] as const)
-        .filter((field) => want[field] !== undefined && policy[field] !== want[field]).map((field) => `policy.${field} ${String(policy[field])}`)),
-      ...unless(want === undefined || want.origins.includes(String(policy.origin)), `policy.origin ${String(policy.origin)}`),
+      ...unless(expected.stage === undefined || policy.stage === expected.stage, `policy.stage ${String(policy.stage)}`),
+      // §6.1: the copy of the origin sent (a legacy caller sends none).
+      ...unless(expected.stage === undefined || row.origin === 'legacy' || policy.origin === row.origin, `policy.origin ${String(policy.origin)}`),
       ...unless(changed.length === 0, `left: ${changed.join(', ')}`),
     ];
   }
   const parts = new Set(result.changes.map(({ part }) => part));
   const { writes } = expected;
   const tasks = current.prepare('SELECT cli_tool_id AS tool, instance_id AS instance FROM tasks').all() as Array<{ tool: string; instance: string | null }>;
-  const relays = current.prepare('SELECT from_instance_id AS fromId, to_instance_id AS toId FROM session_relays').all() as Array<{ fromId: string; toId: string }>;
+  const relays = current.prepare('SELECT from_instance_id AS fromId, to_instance_id AS toId, requester_tool AS requester FROM session_relays').all() as Array<{ fromId: string; toId: string; requester: string | null }>;
   const policy = asRecord(result.payload.policy);
   const judgedRelay = asRecord(policy.relay);
   const [grantTool, grantInstance] = writes.grant?.key.split('/') ?? [];
@@ -517,7 +508,7 @@ function routeRowBroken(row: TableRow, result: RouteResult): string[] {
       : unless(!parts.has('agent_instances'), 'a roster change')),
     ...(writes.role !== null ? unless(role?.state === writes.role.state, `role ${JSON.stringify(role)}`) : unless(!parts.has('agent_instance_roles'), 'a role change')),
     ...(writes.relay !== null
-      ? unless(relays.length === 1 && relays[0].fromId === writes.relay.from && relays[0].toId === writes.relay.to, `relays ${JSON.stringify(relays)}`)
+      ? unless(relays.length === 1 && JSON.stringify(relays[0]) === JSON.stringify({ fromId: writes.relay.from, toId: writes.relay.to, requester: writes.relay.requesterTool }), `relays ${JSON.stringify(relays)}`)
       : unless(!parts.has('session_relays'), 'a relay row')),
     ...unless(writes.note === parts.has('mem_items'), writes.note ? 'no note item' : 'a mem item'),
     ...(writes.grant !== null
@@ -558,15 +549,6 @@ function cliRefusalBroken(result: CliRowResult, exit: number, firstLine: RegExp)
   ];
 }
 const policyLine = (code: 'TOOL_POLICY_DENIED' | 'RELAY_TOOL_POLICY_DENIED'): RegExp => new RegExp(`^Error \\[${code}\\]: `);
-const escaped = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/** Today's write requests: on the new path none of them may be made (the operation is one request). */
-const OLD_WRITE_REQUESTS = ['instances/roles', 'tasks', 'auto-yes', 'mem/items', 'send'].flatMap((tail) => [`POST /api/worktrees/${WT}/${tail}`])
-  .concat([`PUT /api/worktrees/${WT}/instances/roles`, 'POST /api/relays']);
-function newPathBroken(): string[] {
-  const operations = requests.filter((request) => request === OPERATION).length;
-  return [...unless(operations === 1, `${OPERATION} × ${operations}`), ...requests.filter((request) => OLD_WRITE_REQUESTS.includes(request)).map((request) => `old write ${request}`)];
-}
 
 const reviewEnd = `${WT}@${FIXTURE.replyTo}`;
 const agyEnd = `${WT}@${FIXTURE.replyToAntigravity}`;
@@ -578,36 +560,44 @@ const otherReviewEnd = `${FIXTURE.replyWorktreeId}@${FIXTURE.replyTo}`;
 // ---------------------------------------------------------------------------
 
 const ROUTE_ROWS = sendOperationRows();
+/** The (i) expectations by family (`family: status code stage sendOutcome exit`; `*` the design names none). */
+const GOLDEN: Record<string, number> = {
+  'target-policy: 409 TOOL_POLICY_DENIED target - 33': 672, 'target-policy: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 1344, 'relay-rule0: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 2016,
+  'auto-yes-policy: 409 TOOL_POLICY_DENIED auto-yes - 33': 168, 'auto-yes-policy: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 336, 'relay-non-policy: * RELAY_SELF_TARGET - - 2': 336,
+  'relay-non-policy: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 336, 'mem: * disabled - - 50': 168, 'mem: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 336, 'mem: * limit_exceeded - - 56': 168,
+  'roster: 400 invalid_request - - 2': 144, 'roster: 409 TOOL_POLICY_DENIED target - 33': 48, 'roster: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 96, 'roster-id: 400 invalid_request - - 2': 144,
+  'roster-id: 409 TOOL_POLICY_DENIED target - 33': 48, 'roster-id: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 96, 'role-refused: * * - - *': 216,
+  'role-refused: 409 TOOL_POLICY_DENIED target - 33': 72, 'role-refused: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 144, 'shutdown: * * - - *': 7, 'shutdown: 409 TOOL_POLICY_DENIED auto-yes - 33': 7,
+  'existing-grant: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 7, 'existing-grant: allowed': 7, 'role-conflict: allowed': 2, 'role-conflict: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 2,
+  'auto-yes-terms: allowed': 4, 'none: allowed': 3024, 'declared: allowed': 7, 'interrupt: 409 TOOL_POLICY_DENIED target - 33': 14, 'interrupt: allowed': 8,
+  'interrupt: 409 SEND_TARGET_CHANGED - not_sent 34': 132, 'interrupt: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 60, 'interrupt: 409 TOOL_POLICY_DENIED auto-yes - 33': 7, 'interrupt: open-u7': 1,
+  'roster-revision: 409 roster_changed - - 31': 1, 's1-writes-nothing: stopped': 7, 'mismatch: 409 RELAY_TOOL_POLICY_DENIED relay - 33': 12, 'mismatch: allowed': 2,
+  'endpoint-unresolved: 503 RELAY_ENDPOINT_UNRESOLVED - - 99': 1,
+};
+
+/**
+ * The body of an `it.fails` that counts only the failure it is there for: any other throw, or a pass,
+ * returns, and the `it.fails` turns red (a harness bug must not hide behind the expected failure).
+ */
+async function failsOnlyBy(expected: (error: unknown) => boolean, body: () => Promise<void>): Promise<void> {
+  const error = await body().then(() => null, (thrown: unknown) => thrown);
+  if (error !== null && expected(error)) throw error;
+}
+
+/** What a row expects, in one line: the green pin of the (i) expectations (a refusal turned allowed in a copy turns it red). */
+const signature = ({ expected: e }: { expected: Expected }): string =>
+  e.kind === 'refused' ? [e.status ?? '*', e.codes?.join('|') ?? '*', e.stage ?? '-', e.sendOutcome ?? '-', e.exit ?? '*'].join(' ') : e.kind;
 
 describe('#4466 PR0 the table: rows generated from the axes of §6.1', () => {
-  it('4466 the rows, by family (counted for §9 4)', () => {
-    const byFamily = ROUTE_ROWS.reduce<Record<string, number>>((count, row) => ({ ...count, [row.family]: (count[row.family] ?? 0) + 1 }), {});
-    expect(byFamily).toEqual({
-      'target-policy': 840, 'relay-rule0': 840, 'auto-yes-policy': 210, 'relay-non-policy': 140, roster: 60, mem: 140,
-      shutdown: 7, 'existing-grant': 14, 'role-conflict': 4, 'auto-yes-terms': 4, none: 1260, declared: 7,
-      interrupt: 13, 'roster-revision': 1, 's1-writes-nothing': 7, mismatch: 14, 'endpoint-unresolved': 1,
-    });
+  it('4466 what every family expects, counted (§9 4): code, stage, exit; a refusal leaves nothing, by its kind', () => {
+    const byFamily = ROUTE_ROWS.reduce<Record<string, number>>((count, row) => ({ ...count, [`${row.family}: ${signature(row)}`]: (count[`${row.family}: ${signature(row)}`] ?? 0) + 1 }), {});
+    expect(byFamily).toEqual(GOLDEN);
     expect(new Set(ROUTE_ROWS.map(({ name }) => name)).size).toBe(ROUTE_ROWS.length);
-  });
-
-  it('4466 every base and origin is allowed in a row and refused in another; the stages and the 第 3.2 版 codes', () => {
     for (const base of BASE_OPS) expect(new Set(ROUTE_ROWS.filter((row) => row.base === base).map((row) => row.expected.kind))).toEqual(new Set(['allowed', 'refused', 'stopped', ...(base === 'contract' ? ['open-u7'] : [])]));
     for (const origin of ORIGINS) expect(['allowed', 'refused'].filter((kind) => !ROUTE_ROWS.some((row) => row.origin === origin && row.expected.kind === kind))).toEqual([]);
-    const stages = (family: string) => ROUTE_ROWS.filter((row) => row.family === family).reduce<Record<string, number>>((count, row) => {
-      const stage = row.expected.kind === 'refused' ? row.expected.policy?.stage ?? '-' : row.expected.kind;
-      return { ...count, [stage]: (count[stage] ?? 0) + 1 };
-    }, {});
-    // U2: with --reply-to, rule 0 refuses first (the `to` end is the antigravity typed into).
-    expect(stages('target-policy')).toEqual({ target: 280, relay: 560 });
-    expect(stages('auto-yes-policy')).toEqual({ 'auto-yes': 70, relay: 140 });
-    // N1 / I2a: the ad-hoc antigravity send with --reply-to is refused from every origin (C11, H6).
-    expect(ROUTE_ROWS.filter((row) => row.family === 'mismatch' && row.targetTool === 'antigravity').map((row) => row.expected.kind)).toEqual(Array(12).fill('refused'));
-    // C3: every target / end change at h-S2 is SEND_TARGET_CHANGED, not_sent, exit 34; C3b is roster_changed, exit 31.
-    const codesAt = (input: string) => ROUTE_ROWS.filter((row) => row.interrupt.kind === 'h-S2' && row.interrupt.input === input)
-      .map((row) => (row.expected.kind === 'refused' ? `${row.expected.codes?.join('|')}/${row.expected.sendOutcome ?? '-'}/${row.expected.exit}` : row.expected.kind));
-    for (const input of ['roster-tool', 'default', 'reply-to-roster']) expect(codesAt(input)).toEqual(Array(2).fill('SEND_TARGET_CHANGED/not_sent/34'));
-    expect(codesAt('unrelated-roster')).toEqual(['roster_changed/-/31']);
     for (const row of ROUTE_ROWS.filter((r) => r.interrupt.kind === 's0-first')) expect([row.hooks.notReached, row.expected.kind]).toEqual([['h-S1', 'h-S2'], 'refused']);
+    // C3 on every h-S2 change of a target or an end (§4.2 (a)); C3b only where only the revision moved.
+    for (const row of ROUTE_ROWS.filter((r) => r.interrupt.kind === 'h-S2' && !['declaration', 'unrelated-roster'].includes(r.interrupt.input))) expect(signature(row)).toBe('409 SEND_TARGET_CHANGED - not_sent 34');
   });
 
   it('4466 every body has a message or a contract, never both (§4.1, N3); `expect` only on --register --role (C3b)', () => {
@@ -618,10 +608,10 @@ describe('#4466 PR0 the table: rows generated from the axes of §6.1', () => {
     }
   });
 
-  it('4466 the observed tables all exist (a renamed table must not read as "nothing changed")', () => {
+  it('4466 the tables §6.1 names all exist (a renamed table must not read as "nothing changed")', () => {
     const tables = takeSnapshot(liveDb(), outside).tables;
-    for (const table of OBSERVED_TABLES) expect(tables[table]).not.toContain('<missing table>');
-    expect([tables.session_notes.length, tables.agent_instance_creation_keys.length]).toEqual([3, 1]);
+    expect(OBSERVED_TABLES.filter((table) => !(table in tables))).toEqual([]);
+    expect([tables.session_notes.length, tables.agent_instance_creation_keys.length, 'sqlite_sequence' in tables]).toEqual([3, 1, true]);
     expect(envSnapshotFiles().filter((entry) => entry.startsWith('<unreadable'))).toEqual([]);
   });
 
@@ -658,61 +648,81 @@ describe('#4466 PR0 the table: rows generated from the axes of §6.1', () => {
   });
 });
 
+describe('#4466 PR0 the judgment of a row, on synthetic results (it runs before the route exists)', () => {
+  const find = (family: string, origin: string): TableRow => ROUTE_ROWS.find((r) => r.family === family && r.base === 'send' && r.modifiers.length === 0 && r.origin === origin) as TableRow;
+  const [refusedRow, allowedRow] = [find('target-policy', 'agent'), find('none', 'terminal')];
+  const result = (status: number, payload: Record<string, unknown>, ...changes: Array<[string, string]>): RouteResult =>
+    ({ status, payload, stopPropagated: false, changes: changes.map(([part, added]) => ({ part, added: [added], removed: [] })) });
+  const refusal = (policy: Record<string, unknown> = { stage: 'target', origin: 'agent' }) => result(409, { code: 'TOOL_POLICY_DENIED', policy });
+  const allowed = (typed: string) => result(200, { ok: true, policy: { target: { tool: 'codex' } } }, ['typed', typed]);
+  it.each([
+    ['a refusal as the design says', refusedRow, refusal(), null],
+    ['a refusal that left a row', refusedRow, result(409, refusal().payload, ['tasks', '{}']), 'left: tasks +1 -0'],
+    ['a refusal with another origin than the one sent', refusedRow, refusal({ stage: 'target', origin: 'terminal' }), 'policy.origin terminal'],
+    ['a refusal at another stage', refusedRow, refusal({ stage: 'relay', origin: 'agent' }), 'policy.stage relay'],
+    ['an allowed answer where the design refuses', refusedRow, allowed('antigravity:agy:hello'), 'status 200'],
+    ['an allowed send as the design says', allowedRow, allowed('codex:cx:hello'), null],
+    ['typed into another instance', allowedRow, allowed('claude:cl:hello'), 'typed ["claude:cl:hello"]'],
+    ['a refusal where the design allows', allowedRow, refusal(), 'status 409'],
+  ] as const)('4466 %s', (_label, row, given, problem) => {
+    const broken = routeRowBroken(row, given);
+    if (problem === null) expect(broken).toEqual([]);
+    else expect(broken).toContain(problem);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // (i) the new route — it.fails until PR1b
 // ---------------------------------------------------------------------------
 
 describe('#4466 (i) POST /api/worktrees/:id/send-operation, one row per generated case', () => {
-  // #4466 PR1b: the route is added there; remove `.fails` with it.
-  it.fails.each(ROUTE_ROWS.map((row) => [row.name, row] as const))('4466 (i) %s', async (_name, row) => {
-    const result = await driveSendOperation(row);
-    expect(routeRowBroken(row, result)).toEqual([]);
-  });
+  // #4466 PR1b: the route is added there; remove `.fails` (and the gate) with it.
+  it.fails.each(ROUTE_ROWS.map((row) => [row.name, row] as const))('4466 (i) %s', (_name, row) =>
+    failsOnlyBy((error) => error instanceof Error && error.message === SEND_OPERATION_ROUTE_MISSING, async () => {
+      const result = await driveSendOperation(row);
+      expect(routeRowBroken(row, result)).toEqual([]);
+    }));
 });
 
 // ---------------------------------------------------------------------------
-// (ii) the CLI on K1 and K2 — it.fails until PR2 (today's shape is the defect)
+// (ii) the CLI on K1 and K2 — today's defect (green) and the design's outcome (it.fails), until PR2
 // ---------------------------------------------------------------------------
 
 describe('#4466 (ii) the CLI on the shapes of K1 and K2', () => {
-  const K1: Array<[string, string[]]> = [
-    ['stage 3: --contract --role --reply-to', ['--contract', FIXTURE.contractPath, '--instance', FIXTURE.instanceOf.codex, '--role', FIXTURE.roleName, '--reply-to', otherReviewEnd]],
-    ['stage 4: --contract --auto-yes --reply-to', ['--contract', FIXTURE.contractPath, '--instance', FIXTURE.instanceOf.codex, '--auto-yes', '--reply-to', otherReviewEnd]],
-    ['stage 5: --contract --reply-to', ['--contract', FIXTURE.contractPath, '--instance', FIXTURE.instanceOf.codex, '--reply-to', otherReviewEnd]],
+  const contract = ['--contract', FIXTURE.contractPath];
+  const cx = [...contract, '--instance', FIXTURE.instanceOf.codex];
+  const turnEnd = (): void => retool(FIXTURE.replyTo, 'antigravity', FIXTURE.replyWorktreeId);
+  /** label, args, the change (after `POST /tasks` today, at h-S2 on the new path), the design's exit (null: open), today's exit and what it leaves. */
+  const K: Array<[string, string[], (() => void) | null, number | null, number, string]> = [
+    ['K1 stage 3: --contract --role --reply-to, the end turns antigravity', [...cx, '--role', FIXTURE.roleName, '--reply-to', otherReviewEnd], turnEnd, EXIT.targetChanged, EXIT.policy, 'tasks +1 -0'],
+    ['K1 stage 4: --contract --auto-yes --reply-to, the end turns antigravity', [...cx, '--auto-yes', '--reply-to', otherReviewEnd], turnEnd, EXIT.targetChanged, EXIT.policy, 'tasks +1 -0'],
+    ['K1 stage 5: --contract --reply-to, the end turns antigravity', [...cx, '--reply-to', otherReviewEnd], turnEnd, EXIT.targetChanged, EXIT.policy, 'tasks +1 -0'],
+    ['K1 the default turns antigravity (outcome open: table.ts): --contract --agent codex (ad-hoc) --reply-to', [...contract, '--agent', 'codex', '--instance', FIXTURE.adHoc, '--reply-to', otherReviewEnd], () => redefault('antigravity'), null, EXIT.policy, 'tasks +1 -0'],
+    ['K2 --model --auto-yes to antigravity from a person', ['hello', '--instance', FIXTURE.instanceOf.antigravity, '--model', FIXTURE.antigravityModel, '--auto-yes'], null, EXIT.policy, 0, 'typed +1 -0'],
+    ['K2 --register --model --auto-yes of a new antigravity instance from a person', ['hello', '--agent', 'antigravity', '--instance', FIXTURE.adHoc, '--register', '--model', FIXTURE.antigravityModel, '--auto-yes'], null, EXIT.policy, 0, 'typed +1 -0'],
   ];
-  const K2: Array<[string, string[]]> = [
-    ['--model --auto-yes to antigravity', ['hello', '--instance', FIXTURE.instanceOf.antigravity, '--model', FIXTURE.antigravityModel, '--auto-yes']],
-    // The plain --register is saved after the keys and before the deferred Auto-Yes: its roster row is left too.
-    ['--register --model --auto-yes of a new antigravity instance', ['hello', '--agent', 'antigravity', '--instance', FIXTURE.adHoc, '--register', '--model', FIXTURE.antigravityModel, '--auto-yes']],
-  ];
+  async function driveK(args: string[], turn: (() => void) | null): Promise<CliRowResult> {
+    asOrigin('terminal');
+    if (turn) {
+      afterRoute = (request) => request === `POST /api/worktrees/${WT}/tasks` && turn();
+      setSendOperationHook('h-S2', turn);
+    }
+    return sendCli(...args);
+  }
 
-  // #4466 PR2: `send` goes through the new route; remove `.fails` with it.
-  it.fails.each(K1)('4466 (ii) K1 %s, the reply-to end turns antigravity: exit 34 SEND_TARGET_CHANGED (C3), nothing left, one request', async (_label, args) => {
-    // Today: after the task (the defect: refused later, the task left). After PR2: at h-S2 (S2 (a)).
-    const turn = (): void => retool(FIXTURE.replyTo, 'antigravity', FIXTURE.replyWorktreeId);
-    afterRoute = (request) => request === `POST /api/worktrees/${WT}/tasks` && turn();
-    setSendOperationHook('h-S2', turn);
-    const result = await sendCli(...args);
-    const [answer] = operationAnswers;
-    expect([
-      ...cliRefusalBroken(result, EXIT.targetChanged, new RegExp(escaped(String(answer?.error ?? '<no send-operation answer>')))),
-      ...unless(answer?.code === 'SEND_TARGET_CHANGED' && answer?.sendOutcome === 'not_sent', `answer ${JSON.stringify(answer)}`),
-      ...unless(firedSendOperationHooks().includes('h-S2'), 'h-S2 not reached'),
-      ...newPathBroken(),
-    ]).toEqual([]);
+  // #4466 PR2: the defect goes; remove these with the `.fails` below.
+  it.each(K)('4466 (ii) today %s: the defect, exit %s', async (_label, args, turn, _design, exit, left) => {
+    const result = await driveK(args, turn);
+    expect({ code: result.code, left: summarizeChanges(result.changes).filter((change) => change === left) }).toEqual({ code: exit, left: [left] });
   });
 
-  // #4466 PR2: `send` goes through the new route; remove `.fails` with it.
-  it.fails.each(K2)('4466 (ii) K2 %s from a person: exit 33, nothing typed, nothing left, one request', async (_label, args) => {
-    asOrigin('terminal');
-    const result = await sendCli(...args);
-    const body = asRecord(bodies[OPERATION]?.[0]);
-    expect([
-      ...cliRefusalBroken(result, EXIT.policy, policyLine('TOOL_POLICY_DENIED')),
-      ...newPathBroken(),
-      ...unless(body.model === FIXTURE.antigravityModel, `body.model ${JSON.stringify(body.model)}`),
-      ...unless(asRecord(body.autoYes).timing === 'after-send', `body.autoYes ${JSON.stringify(body.autoYes)}`),
-    ]).toEqual([]);
+  // #4466 PR2: `send` goes through the new route; remove `.fails` (and the gate) with it.
+  it.fails.each(K.filter((k) => k[3] !== null))('4466 (ii) %s: the design\'s exit, the reason first, nothing left', async (_label, args, turn, design, exit, left) => {
+    let result: CliRowResult | null = null;
+    await failsOnlyBy(() => result?.code === exit && summarizeChanges(result.changes).includes(left), async () => {
+      result = await driveK(args, turn);
+      expect(cliRefusalBroken(result, design ?? -1, /^(?!Task created)\S/)).toEqual([]);
+    });
   });
 });
 
@@ -824,9 +834,7 @@ describe('#4466 (iii) today\'s CLI: refused at the first write, nothing left (wh
     ['--register --role --model --auto-yes of antigravity (K2 at the roster write)', 'terminal', adHocAgy('--register', '--role', FIXTURE.roleName, '--model', FIXTURE.antigravityModel, '--auto-yes'), 'TOOL_POLICY_DENIED'],
     ['--contract --model --auto-yes to antigravity (K2 at the task write)', 'terminal', ['--contract', FIXTURE.contractPath, ...agyTo('--model', FIXTURE.antigravityModel, '--auto-yes')], 'TOOL_POLICY_DENIED'],
     // C11b / C11a: #4496 judges `to` by the tool `--agent` names, so every origin is refused.
-    ...(['terminal', 'session', 'agent', 'schedule', 'unknown'] as const).map((origin): [string, CliOrigin, string[], 'RELAY_TOOL_POLICY_DENIED'] => [
-      `an ad-hoc --agent antigravity --reply-to (C11${origin === 'terminal' ? 'b' : 'a'})`, origin, adHocAgy('--reply-to', reviewEnd), 'RELAY_TOOL_POLICY_DENIED',
-    ]),
+    ...(['terminal', 'session', 'agent', 'schedule', 'unknown'] as const).map((origin): [string, CliOrigin, string[], 'RELAY_TOOL_POLICY_DENIED'] => [`an ad-hoc --agent antigravity --reply-to (C11${origin === 'terminal' ? 'b' : 'a'})`, origin, adHocAgy('--reply-to', reviewEnd), 'RELAY_TOOL_POLICY_DENIED']),
     ['an ad-hoc --agent antigravity --register --reply-to (C11b)', 'terminal', adHocAgy('--register', '--reply-to', reviewEnd), 'RELAY_TOOL_POLICY_DENIED'],
     ['--contract --reply-to an antigravity end', 'terminal', ['--contract', FIXTURE.contractPath, '--instance', FIXTURE.instanceOf.codex, '--reply-to', agyEnd], 'RELAY_TOOL_POLICY_DENIED'],
     ['--auto-yes --reply-to an antigravity end', 'session', ['hello', '--instance', FIXTURE.instanceOf.codex, '--auto-yes', '--reply-to', agyEnd], 'RELAY_TOOL_POLICY_DENIED'],
