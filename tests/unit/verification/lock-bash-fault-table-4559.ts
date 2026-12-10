@@ -12,6 +12,7 @@ import { scanObservationPoints } from './lock-observation-scan-4288';
 import {
   BASH_SCENARIOS,
   ENUM,
+  G1_SCENES,
   REPO,
   mutantsGreen,
   judge,
@@ -21,8 +22,8 @@ import {
   mutants,
   componentOf,
   planOf,
-  resolvedRun,
   rowsOf,
+  sceneRun,
   valuesOf,
   type Check,
   type FaultRow,
@@ -131,13 +132,30 @@ export function checkPairs(scenes: Readonly<Record<string, Scene>>, bashOnly: Re
   return out.sort();
 }
 
-/** The rows of a table: each scened entry's discovery run (its reaches), then every (point, k, value) — `ends` or `all` k. */
+/**
+ * The rows of a table: each scened entry's discovery run of its own scene (its reaches), then every (point, k, value) —
+ * `ends` or `all` k. The G1 scenes add no row here (sceneRows: the heavy table's).
+ */
 export function tableRows(ks: 'ends' | 'all'): FaultRow[] {
   return Object.keys(BASH_SCENARIOS)
     .sort()
-    .flatMap((entry) => rowsOf(entry, resolvedRun(entry).reach, ks));
+    .flatMap((entry) => rowsOf(entry, sceneRun(entry).reach, ks));
 }
-export const rowKey = (r: FaultRow): string => `${r.entry} ${r.point}#${r.k}=${r.code}`;
+/**
+ * G1 (PR-3c-3, decision 4): the rows of the entries' other scenes — every (point, k, value) a G1 scene reaches that its
+ * entry's own scene does not (the points it was added for), at every k (`all`) — run by the heavy table only.
+ */
+export function sceneRows(ks: 'ends' | 'all' = 'all'): FaultRow[] {
+  return Object.keys(G1_SCENES)
+    .sort()
+    .flatMap((entry) => {
+      const own = sceneRun(entry).reach;
+      return Object.keys(G1_SCENES[entry])
+        .sort()
+        .flatMap((name) => rowsOf(entry, new Map([...sceneRun(entry, name).reach].filter(([p]) => !own.has(p))), ks, name));
+    });
+}
+export const rowKey = (r: FaultRow): string => `${r.entry}${r.scene ? `@${r.scene}` : ''} ${r.point}#${r.k}=${r.code}`;
 
 /**
  * G1 (redirect 19, the PM's ratchet; design v4.1 §3 (b)): per entry, the points its sites reach in the code (the

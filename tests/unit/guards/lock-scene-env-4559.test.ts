@@ -735,6 +735,17 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lockâ€™s scenes take the environmentâ€
     expect(judge(scan(dir)).refused).toEqual([expect.stringMatching(/^lock-bash-fault-rows-4559\.ts:\d+ os-hostname: /)]);
   });
 
+  it('control (#4559 PR-3c-3): an R1 form in a G1 scene (the guard reads the new scenes) is red, there', () => {
+    const dir = copyDir();
+    const f = path.join(dir, FR);
+    const before = fs.readFileSync(f, 'utf8');
+    const scene = 'fault_on; lock_child_wait "$G" "$A" $(( $(date +%s) + 3600 )) ${DEAD}; ${RC}';
+    expect(before.split(scene).length - 1).toBe(1);
+    fs.writeFileSync(f, before.replace(scene, `sleep 1; ${scene}`));
+    const line = before.slice(0, before.indexOf(scene)).split('\n').length;
+    expect(judge(scan(dir))).toEqual({ refused: [expect.stringMatching(new RegExp(`^${FR.replace(/\./g, '\\.')}:${line} fixed-sleep: `))], stale: [] });
+  });
+
   it('control: a copy where an allowed hit is gone reports the entry as stale', () => {
     const dir = copyDir();
     // #4559 PR-3c-2: the uid line of machine-lock-generation-4559 is no longer allowed (root is red there): another allowed hit

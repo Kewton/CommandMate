@@ -708,6 +708,35 @@ export function handOffScene(input: HandOffInput): HandOffScene {
 let handOffRow: HandOffScene | null = null;
 export const handOffRowScene = (fresh = false): HandOffScene => (fresh || !handOffRow ? (handOffRow = handOffScene({ pid: 'self', pgid: 'live' })) : handOffRow);
 
+/**
+ * The run-lock acquisition's JS (run-lock.ts acquireRunLock with token T0), with the env the scene's bash has beyond
+ * CM_RUN_LOCK_DIR / CM_VERIFY_LOCK_ROOT (G1: the inherited scene's CM_RUN_LOCK_TOKEN).
+ */
+const jsRunAcquire =
+  (extra: Record<string, string>): NonNullable<Scene['js']> =>
+  (root, fault, _warn, arm) =>
+    withRoot(root, () => {
+      arm();
+      const r = acquireRunLock({
+        label: 't',
+        token: 'T0',
+        env: {
+          CM_RUN_LOCK_DIR: path.join(root, 'x.lock'),
+          CM_VERIFY_LOCK_ROOT: root,
+          ...extra,
+        },
+        fault: (p) => fault(p),
+      });
+      const u = r.ok ? null : UNKNOWN_LINE.exec(r.error);
+      return {
+        result: r.ok ? 'acquired' : 'not acquired',
+        unknown: u ? `${u[1]} ${u[2]}` : null,
+        ...(r.ok ? {} : { text: r.error }),
+        // the TS takes the core's throw and answers it as a refusal (run-lock.ts:314〜316: "ロックを作れない（<dir>）: <the thrown text>")
+        ...(!r.ok && r.error.startsWith('ロックを作れない（') ? { thrown: true } : {}),
+      };
+    });
+
 export const BASH_SCENARIOS: Record<string, Scene> = {
   // -------------------------------------------------------------------- core: the verify gate's section
   lock_acquire: {
@@ -900,27 +929,7 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     prepare: () => {},
     bash: `fault_on; run_lock_acquire t $$ T0; R=$?; [ "$R" = 0 ] && R=acquired || R="not acquired"; ${R('$R')}`,
     release: 'run_lock_release T0',
-    js: (root, fault, _warn, arm) =>
-      withRoot(root, () => {
-        arm();
-        const r = acquireRunLock({
-          label: 't',
-          token: 'T0',
-          env: {
-            CM_RUN_LOCK_DIR: path.join(root, 'x.lock'),
-            CM_VERIFY_LOCK_ROOT: root,
-          },
-          fault: (p) => fault(p),
-        });
-        const u = r.ok ? null : UNKNOWN_LINE.exec(r.error);
-        return {
-          result: r.ok ? 'acquired' : 'not acquired',
-          unknown: u ? `${u[1]} ${u[2]}` : null,
-          ...(r.ok ? {} : { text: r.error }),
-          // the TS takes the core's throw and answers it as a refusal (run-lock.ts:314〜316: "ロックを作れない（<dir>）: <the thrown text>")
-          ...(!r.ok && r.error.startsWith('ロックを作れない（') ? { thrown: true } : {}),
-        };
-      }),
+    js: (root, fault, warn, arm) => jsRunAcquire({})(root, fault, warn, arm),
   },
   run_lock_set_pid: {
     load: 'rl',
@@ -994,6 +1003,268 @@ export const BASH_SCENARIOS: Record<string, Scene> = {
     bash: `PRODUCT_LOCK_GUARD_BUDGET_SEC=0; fault_on; product_lock_recover_only; [ -z "$PRODUCT_LOCK_ERROR" ] || echo "PRODUCT_LOCK_ERROR=$PRODUCT_LOCK_ERROR" >&2; ${R('$PRODUCT_LOCK_RESULT')}`,
   },
 };
+
+// ------------------------------------------------------------------------------------------- G1: the scenes' disk states
+
+/**
+ * #4559 PR-3c-3 (G1): the entries' other scenes — the same entry on another disk state, so the points its code reaches
+ * that its own scene does not are reached (lock-bash-fault-g1-4559.test.ts). Each is the entry's scene with another
+ * `prepare` (a disk state set before the bash), or for a held lock, a change of the lock it holds made before
+ * `fault_on`. An age is the epoch's (older than every grace: never waited for), a live pid the bench's live group
+ * (handGroup). Each scene reaches a point no other scene of its entry does (its discovery run); its rows run in the
+ * heavy table only (sceneRows).
+ */
+const aged = (p: string): void => fs.utimesSync(p, new Date(0), new Date(0));
+const chainOf = (lock: string): string => lock.replace(/\.lock$/, '.gen');
+type Disk = (root: string) => void;
+const DISK = {
+  /** a dead holder D whose record names a dead group too (the group is read after the pid) */
+  deadGroup:
+    (lock: string, kv: boolean): Disk =>
+    (root) => {
+      gen(root, chainOf(lock), 1, { pid: DEAD, token: 'D', pgid: DEAD }, kv);
+      beacon(path.join(root, lock), { pid: DEAD, token: 'D', g: 1, pgid: DEAD }, kv);
+    },
+  /** a <lock> with no owner holding only old temporaries (a writer's `.owner-<token>`, a dead `owner.tmp.<pid>`) */
+  ownerlessTemps:
+    (lock: string): Disk =>
+    (root) => {
+      const d = path.join(root, lock);
+      fs.mkdirSync(d);
+      for (const t of ['.owner-zz', `owner.tmp.${DEAD}`]) {
+        fs.writeFileSync(path.join(d, t), '');
+        aged(path.join(d, t));
+      }
+      aged(d);
+    },
+  /** a put-back stopped half way: an empty <lock> and the dead record moved aside */
+  halfPutBack:
+    (lock: string, kv: boolean): Disk =>
+    (root) => {
+      fs.mkdirSync(path.join(root, lock));
+      aged(path.join(root, lock));
+      beacon(path.join(root, `${lock}.gone-D-1`), { pid: DEAD, token: 'D' }, kv);
+    },
+  /** an old generation without an owner (its tomb is the head's to write) */
+  genOwnerless:
+    (lock: string): Disk =>
+    (root) => {
+      fs.mkdirSync(path.join(root, chainOf(lock), 'g000000000001'), { recursive: true });
+      aged(path.join(root, chainOf(lock), 'g000000000001'));
+    },
+  /** a record moved aside whose holder lives (put back, never removed) */
+  goneAlive:
+    (lock: string, kv: boolean): Disk =>
+    (root) =>
+      beacon(path.join(root, `${lock}.gone-D-1`), { pid: handGroup(), token: 'D' }, kv),
+  /** an owner of 0 bytes older than its grace */
+  emptyOwner:
+    (lock: string): Disk =>
+    (root) => {
+      const d = path.join(root, lock);
+      fs.mkdirSync(d);
+      fs.writeFileSync(path.join(d, 'owner'), '');
+      aged(path.join(d, 'owner'));
+      aged(d);
+    },
+  /** another writer's old tmp of the generations (collected) */
+  genTmpOld:
+    (lock: string): Disk =>
+    (root) => {
+      const t = path.join(root, `${chainOf(lock)}.tmp`);
+      fs.mkdirSync(t, { recursive: true });
+      fs.writeFileSync(path.join(t, 'zz.g000000000001.owner.1'), '');
+      aged(path.join(t, 'zz.g000000000001.owner.1'));
+    },
+  /** the dead holder's record moved aside (an older head's move), naming a dead group, its generation open */
+  deadAside:
+    (lock: string, kv: boolean): Disk =>
+    (root) => {
+      gen(root, chainOf(lock), 1, { pid: DEAD, token: 'D' }, kv);
+      beacon(path.join(root, `${lock}.gone-D-1`), { pid: DEAD, token: 'D', g: 1, pgid: DEAD }, kv);
+    },
+  /** a record moved aside naming a dead group over an empty <lock> (the half put-back of a grouped holder) */
+  goneGroupOverEmpty:
+    (lock: string, kv: boolean): Disk =>
+    (root) => {
+      fs.mkdirSync(path.join(root, lock), { recursive: true });
+      beacon(path.join(root, `${lock}.gone-T-1`), { pid: DEAD, token: 'T', pgid: DEAD }, kv);
+    },
+  /** an owner-less <lock>, nothing in it */
+  ownerless:
+    (lock: string): Disk =>
+    (root) =>
+      fs.mkdirSync(path.join(root, lock), { recursive: true }),
+  /** a dead ticket ahead whose record names a dead group */
+  ticketGroup:
+    (queue: string): Disk =>
+    (root) => {
+      fs.mkdirSync(path.join(root, queue), { recursive: true });
+      fs.writeFileSync(path.join(root, queue, '000000000001'), JSON.stringify({ token: 'Q', host: HOST, pid: DEAD, pgid: DEAD, createdAt: 0, deadline: 0 }));
+    },
+} as const;
+/** both: `then` after the scene's own prepare */
+const and =
+  (first: Disk, then: Disk): Disk =>
+  (root) => {
+    first(root);
+    then(root);
+  };
+/** the owner-less grace as lib.sh sets it (PRODUCT_LOCK_OWNERLESS_GRACE_MS) — a bound only: every age here is the epoch's */
+const GRACE_MS = 600000;
+const GRACE = `LOCK_OWNERLESS_GRACE_MS=${GRACE_MS}; `;
+/** The JS pairs of the entries whose G1 scenes set GRACE in the bash: the same grace as ownerlessGraceMs. */
+const graceJs: Readonly<Record<string, Scene['js']>> = {
+  lock_acquire: jsAcquire({ ownerlessGraceMs: GRACE_MS }),
+  lock_recover_only: (root, fault, warn, arm) =>
+    withRoot(root, () => {
+      arm();
+      return jsAnswer(
+        core.recoverIfDead(path.join(root, 'x.lock'), {
+          timeoutMs: 0,
+          warn,
+          ownerlessGraceMs: GRACE_MS,
+          hooks: { fault },
+        }) as { result: string },
+      );
+    }),
+};
+
+/**
+ * A held lock's record moved aside by an older head, naming a dead group (the release then finds no owner, and its own
+ * record aside: lock_release_own_gone). The bash: before `fault_on`, with the token read from the record.
+ */
+const asideGroupBash = (lock: string): string =>
+  `G1L="$CM_VERIFY_LOCK_ROOT/${lock}"; G1T=$(sed -n 's/.*"token":"\\([^"]*\\)".*/\\1/p;s/^token=//p' "$G1L/owner"); if grep -q '^v=' "$G1L/owner"; then printf 'pgid=%s\\n' ${DEAD} >> "$G1L/owner"; else G1S=$(cat "$G1L/owner"); printf '%s\\n' "\${G1S/\\"v\\":1/\\"pgid\\":${DEAD},\\"v\\":1}" > "$G1L/owner"; fi; mv "$G1L" "$G1L.gone-$G1T-9"; `;
+/** the same for the JS, on its copy */
+function asideGroupJs(root: string, lock: string): void {
+  const d = path.join(root, lock);
+  const text = fs.readFileSync(path.join(d, 'owner'), 'utf8');
+  const kv = /^v=/m.test(text);
+  const token = (kv ? /^token=(.*)$/m.exec(text) : /"token":"([^"]*)"/.exec(text))?.[1] ?? '';
+  fs.writeFileSync(path.join(d, 'owner'), kv ? `${text}pgid=${DEAD}\n` : text.replace('"v":1', `"pgid":${DEAD},"v":1`));
+  fs.renameSync(d, `${d}.gone-${token}-9`);
+}
+const beforeFaultOn = (bash: string, pre: string): string => {
+  if (!bash.includes('fault_on;')) throw new Error('G1: a scene without fault_on');
+  return bash.replace('fault_on;', `${pre}fault_on;`);
+};
+const sceneOn = (entry: string, change: Partial<Scene>): Scene => ({ ...BASH_SCENARIOS[entry], ...change });
+const tokensWith = (entry: string, ...t: string[]): string[] => [...new Set([...BASH_SCENARIOS[entry].tokens, ...t])];
+
+/** The acquisitions' scenes (the four entries that take the lock from a disk). */
+const acquireScenes = (entry: string, lock: string, kv: boolean, grace: boolean): Record<string, Scene> => {
+  const base = BASH_SCENARIOS[entry];
+  const plus = (d: Disk): Disk => and(base.prepare, d);
+  return {
+    deadGroup: sceneOn(entry, { tokens: tokensWith(entry, 'D'), prepare: plus(DISK.deadGroup(lock, kv)) }),
+    // the grace the bash is given, given to its JS too (GRACE_MS: lock_acquire's JS takes it as ownerlessGraceMs)
+    ownerlessTemps: sceneOn(entry, { prepare: plus(DISK.ownerlessTemps(lock)), ...(grace ? { bash: `${GRACE}${base.bash}`, js: graceJs[entry] } : {}) }),
+    halfPutBack: sceneOn(entry, { tokens: tokensWith(entry, 'D'), prepare: plus(DISK.halfPutBack(lock, kv)) }),
+    genOwnerless: sceneOn(entry, { prepare: plus(DISK.genOwnerless(lock)) }),
+    goneAlive: sceneOn(entry, { tokens: tokensWith(entry, 'D'), prepare: plus(DISK.goneAlive(lock, kv)) }),
+    emptyOwner: sceneOn(entry, { prepare: plus(DISK.emptyOwner(lock)) }),
+    genTmpOld: sceneOn(entry, { prepare: plus(DISK.genTmpOld(lock)) }),
+  };
+};
+/** The recoveries' scenes (a head with nothing to wait for, over a disk other than the dead holder's). */
+const recoverScenes = (entry: string, lock: string, kv: boolean, grace: boolean): Record<string, Scene> => ({
+  goneGroupOverEmpty: sceneOn(entry, { tokens: tokensWith(entry, 'T'), prepare: DISK.goneGroupOverEmpty(lock, kv) }),
+  ownerlessTemps: sceneOn(entry, { tokens: [], prepare: DISK.ownerlessTemps(lock), ...(grace ? { bash: `${GRACE}${BASH_SCENARIOS[entry].bash}`, js: graceJs[entry] } : {}) }),
+  genOwnerless: sceneOn(entry, { prepare: and(DISK.genOwnerless(lock), (root) => beacon(path.join(root, lock), { pid: DEAD, token: 'D', g: 1 }, kv)) }),
+  deadGroup: sceneOn(entry, { prepare: DISK.deadGroup(lock, kv) }),
+  goneAlive: sceneOn(entry, { prepare: and(BASH_SCENARIOS[entry].prepare, DISK.goneAlive(lock, kv)) }),
+  emptyOwner: sceneOn(entry, { tokens: [], prepare: DISK.emptyOwner(lock) }),
+});
+/** A held lock's release over its record moved aside (bash and, where the entry has one, the JS). */
+const asideScene = (entry: string, lock: string, js?: Scene['js']): Scene => sceneOn(entry, { bash: beforeFaultOn(BASH_SCENARIOS[entry].bash, asideGroupBash(lock)), js });
+
+export const G1_SCENES: Readonly<Record<string, Readonly<Record<string, Scene>>>> = {
+  lock_acquire: acquireScenes('lock_acquire', 'x.lock', false, true),
+  lock_acquire_path: acquireScenes('lock_acquire_path', 'x.lock', false, false),
+  product_lock_acquire: acquireScenes('product_lock_acquire', 'supervisor.lock', true, false),
+  run_lock_acquire: {
+    ...acquireScenes('run_lock_acquire', 'x.lock', true, false),
+    // a nested caller (CM_RUN_LOCK_TOKEN, D8): the holder it inherits is alive, its record moved aside under an owner-less <lock>
+    inherited: sceneOn('run_lock_acquire', {
+      tokens: ['L'],
+      prepare: and(DISK.ownerless('x.lock'), (root) => beacon(path.join(root, 'x.lock.gone-L-1'), { pid: handGroup(), token: 'L' }, true)),
+      bash: `CM_RUN_LOCK_TOKEN=L; ${BASH_SCENARIOS.run_lock_acquire.bash}`,
+      js: jsRunAcquire({ CM_RUN_LOCK_TOKEN: 'L' }),
+    }),
+    // an owner-less <lock> younger than its grace: not taken out, and the refusal says why (its listing)
+    ownerlessYoung: sceneOn('run_lock_acquire', { prepare: DISK.ownerless('x.lock') }),
+  },
+  lock_recover_only: recoverScenes('lock_recover_only', 'x.lock', false, true),
+  product_lock_recover_only: recoverScenes('product_lock_recover_only', 'supervisor.lock', true, false),
+  lock_release_as_head: {
+    deadAside: sceneOn('lock_release_as_head', { prepare: DISK.deadAside('x.lock', false) }),
+    deadGroup: sceneOn('lock_release_as_head', { prepare: DISK.deadGroup('x.lock', false) }),
+  },
+  run_lock_release_as_head: {
+    deadAside: sceneOn('run_lock_release_as_head', { prepare: DISK.deadAside('x.lock', true) }),
+    deadGroup: sceneOn('run_lock_release_as_head', { prepare: DISK.deadGroup('x.lock', true) }),
+  },
+  lock_release: {
+    asideGroup: asideScene(
+      'lock_release',
+      'x.lock',
+      (root, fault, warn, arm) =>
+        withRoot(root, () => {
+          const h = acquire(root, {}, fault, warn);
+          if (!h.acquired) return { result: 'setup: not acquired', unknown: null };
+          asideGroupJs(root, 'x.lock');
+          arm();
+          const r = jsRelease(h);
+          return { ...r, result: ['released', 'kept', 'none'].includes(r.result) ? 'rc0' : 'rc1' };
+        }),
+    ),
+  },
+  lock_cleanup_on_exit: { asideGroup: asideScene('lock_cleanup_on_exit', 'x.lock') },
+  lock_process_undrained: { asideGroup: asideScene('lock_process_undrained', 'x.lock') },
+  lock_release_held: {
+    asideGroup: asideScene('lock_release_held', 'x.lock', (root, fault, warn, arm) =>
+      withRoot(root, () => {
+        const h = acquire(root, { lockPath: path.join(root, 'x.lock') }, fault, warn);
+        if (!h.acquired) return { result: 'setup: not acquired', unknown: null };
+        asideGroupJs(root, 'x.lock');
+        arm();
+        return jsRelease(h);
+      }),
+    ),
+  },
+  product_lock_release: { asideGroup: asideScene('product_lock_release', 'supervisor.lock') },
+  run_lock_release: {
+    asideGroup: asideScene('run_lock_release', 'x.lock', (root, fault, _warn, arm) =>
+      withRoot(root, () => {
+        let armed = false;
+        const r = acquireRunLock({
+          label: 't',
+          token: 'T0',
+          env: { CM_RUN_LOCK_DIR: path.join(root, 'x.lock'), CM_VERIFY_LOCK_ROOT: root },
+          fault: (p) => (armed ? fault(p) : undefined),
+        });
+        if (!r.ok) return { result: 'setup', unknown: null };
+        asideGroupJs(root, 'x.lock');
+        arm();
+        armed = true;
+        return { result: r.release(), unknown: null };
+      }),
+    ),
+  },
+  lock_recover_judged: { ownerless: sceneOn('lock_recover_judged', { tokens: [], prepare: DISK.ownerless('x.lock') }) },
+  lock_release_own_gone: {
+    groupGone: sceneOn('lock_release_own_gone', { prepare: (root) => beacon(path.join(root, 'x.lock.gone-T-1'), { pid: DEAD, token: 'T', pgid: DEAD }) }),
+  },
+  lock_ticket_retirable: { ticketGroup: sceneOn('lock_ticket_retirable', { prepare: DISK.ticketGroup('x.queue') }) },
+  lock_wait_head: { ticketAhead: sceneOn('lock_wait_head', { prepare: DISK.ticketGroup('x.queue') }) },
+  lock_child_wait: {
+    // the parent gone before the go: the child makes the go itself and withdraws
+    parentGone: sceneOn('lock_child_wait', { bash: `G="$CM_VERIFY_LOCK_ROOT/go"; A="$CM_VERIFY_LOCK_ROOT/ack"; fault_on; lock_child_wait "$G" "$A" $(( $(date +%s) + 3600 )) ${DEAD}; ${RC}` }),
+  },
+};
+/** The scenes of an entry, its own first (`''`). */
+export const scenesOf = (entry: string): Array<[string, Scene]> => [['', BASH_SCENARIOS[entry]], ...Object.entries(G1_SCENES[entry] ?? {})];
 
 // ------------------------------------------------------------------------------------------- the runs
 
@@ -1208,6 +1479,8 @@ export interface FaultRow {
   point: string;
   k: number;
   code: string;
+  /** G1 (PR-3c-3): the entry's other scene the row runs on (G1_SCENES; the heavy table's sceneRows), none for its own */
+  scene?: string;
 }
 
 /** The discovery spec: every point counted, none fired. */
@@ -1217,13 +1490,13 @@ export const discoverySpec = (): string =>
     .join(' ');
 
 /** The rows of `entry`: every reached (point, k) — `ks: 'ends'` keeps k = 1 and the last k (the normal table). */
-export function rowsOf(entry: string, reach: Map<string, number>, ks: 'ends' | 'all'): FaultRow[] {
+export function rowsOf(entry: string, reach: Map<string, number>, ks: 'ends' | 'all', scene?: string): FaultRow[] {
   const row = ENUM().rows.find((r) => r.entry === entry);
   if (!row) throw new Error(`no entry ${entry}`);
   const out: FaultRow[] = [];
   for (const [point, n] of [...reach].sort()) {
     const kk = ks === 'all' ? Array.from({ length: n }, (_, i) => i + 1) : [...new Set([1, n])];
-    for (const k of kk) for (const code of valuesOf(row, point)) out.push({ entry, point, k, code });
+    for (const k of kk) for (const code of valuesOf(row, point)) out.push({ entry, point, k, code, ...(scene ? { scene } : {}) });
   }
   return out;
 }
@@ -1404,7 +1677,7 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
     case 'bash-only': {
       via('bash-only');
       const want = rule.expect ?? { disk: 'pre' as const };
-      const wantDisk = want.disk === 'pre' ? preRun(r.entry).disk : [...want.disk, ...extrasOf(resolvedRun(r.entry).disk), ...(want.ticket ?? [])].sort();
+      const wantDisk = want.disk === 'pre' ? preOf(r).disk : [...want.disk, ...extrasOf(resOf(r).disk), ...(want.ticket ?? [])].sort();
       return {
         ok:
           eqDisk(b.disk, wantDisk) &&
@@ -1629,23 +1902,53 @@ export const bashRuleOf = (r: { entry: string; point: string }): BashRowRule | u
 export const ownOwnerTmp = (r: FaultRow, b: Run, lock: string): boolean =>
   r.point === 'owner-unlink' && b.result === 'acquired' && b.token !== '' && JSON.stringify(b.tmpNew) === JSON.stringify([`${lock}/.owner-${b.token}`]);
 
-const resolvedRuns = new Map<string, Run>();
-/** The entry's run without a fault (cached per entry). */
-export function resolvedRun(entry: string): Run {
-  let x = resolvedRuns.get(entry);
-  if (!x) resolvedRuns.set(entry, (x = runBashScene(BASH_SCENARIOS[entry], discoverySpec())));
+const sceneRuns = new Map<string, Run>();
+/** One scene's run without a fault (cached): the entry's own (`''`) or one of its G1 scenes. */
+export function sceneRun(entry: string, name = ''): Run {
+  const k = `${entry}@${name}`;
+  let x = sceneRuns.get(k);
+  if (!x) sceneRuns.set(k, (x = runBashScene(name ? G1_SCENES[entry][name] : BASH_SCENARIOS[entry], discoverySpec())));
   return x;
+}
+/** The entry's run without a fault (cached per entry): its own scene's (BASH_SCENARIOS) — the same run as sceneRun(entry). */
+export function resolvedRun(entry: string): Run {
+  return sceneRun(entry);
+}
+const unionReaches = new Map<string, Map<string, number>>();
+/**
+ * G1 (PR-3c-3): the points all the entry's scenes reach (its own and its G1_SCENES) — a point its own scene reaches keeps
+ * its own count, one only another scene reaches has the largest count of those. Read by the G1 ratchets only (the
+ * table's UNREACHED_FIXED and the G1 test); every other reader takes the own scene's reach (resolvedRun), whose rows
+ * run on that scene (review r1: a union read there would make rows that never reach their point).
+ */
+export function unionReach(entry: string): Map<string, number> {
+  let reach = unionReaches.get(entry);
+  if (!reach) {
+    const own = sceneRun(entry).reach;
+    reach = new Map(own);
+    for (const [name] of scenesOf(entry).slice(1))
+      for (const [p, n] of sceneRun(entry, name).reach) if (!own.has(p)) reach.set(p, Math.max(n, reach.get(p) ?? 0));
+    unionReaches.set(entry, reach);
+  }
+  return reach;
 }
 /** The scene stopped where the entry is called (fault_on): the disk the entry was given (redirect 25 (1), 'pre'). */
 const preRuns = new Map<string, Run>();
-export function preRun(entry: string): Run {
-  let x = preRuns.get(entry);
+export function preRun(entry: string, scene = ''): Run {
+  const k = `${entry}@${scene}`;
+  let x = preRuns.get(k);
   if (!x) {
-    const sc = BASH_SCENARIOS[entry];
-    preRuns.set(entry, (x = runBashScene({ ...sc, bash: `fault_on() { echo "R=pre"; echo "U="; echo "PID=$$"; exit 0; }\n${sc.bash}` }, discoverySpec())));
+    const sc = scene ? G1_SCENES[entry][scene] : BASH_SCENARIOS[entry];
+    preRuns.set(k, (x = runBashScene({ ...sc, bash: `fault_on() { echo "R=pre"; echo "U="; echo "PID=$$"; exit 0; }\n${sc.bash}` }, discoverySpec())));
   }
   return x;
 }
+/** G1: the scene a row runs on — the entry's own, or the G1 scene it names. */
+export const sceneOf = (r: FaultRow): Scene => (r.scene ? G1_SCENES[r.entry][r.scene] : BASH_SCENARIOS[r.entry]);
+/** G1: the run a row is compared with — its scene's run without a fault (the own scene's: resolvedRun). */
+const resOf = (r: FaultRow): Run => (r.scene ? sceneRun(r.entry, r.scene) : resolvedRun(r.entry));
+/** G1: the disk its scene gave the entry (preRun of the row's scene). */
+const preOf = (r: FaultRow): Run => preRun(r.entry, r.scene ?? '');
 // redirect 27 (1): the unknown too, on every path (a read again to the resolved answer that leaves LOCK_UNKNOWN is not it)
 // redirect 27b: every part evaluated (a disk that differs does not leave the answer unchecked)
 const sameRun = (x: Answer, y: Answer): boolean => {
@@ -1670,7 +1973,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       if (brule.orNamed && bashNamed(b, r.point, r.code) && on(`orNamed ${ruleId(brule)}`)) {
         via('read-again named');
         const pre = brule.namedPreK?.includes(r.k) ?? false;
-        const wantDisk = pre ? preRun(r.entry).disk : res.disk;
+        const wantDisk = pre ? preOf(r).disk : res.disk;
         // redirect 27 (1): the unknown is this row's point and errno (not another errno, not another point)
         // redirect 29 F2: and it is there — the naming is LOCK_UNKNOWN (namedBy: lock_wait_head's lock_note_unknown
         // list-queue), not a line of stderr with the unknown dropped
@@ -1696,7 +1999,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       if ((res.reach.get(r.point) ?? 0) < ck) return `as-core ${brule.core}: the core did not reach ${r.point}#${ck}`;
       const word = brule.words?.[res.result] !== undefined && on(`words ${ruleId(brule)}`) ? brule.words[res.result] : undefined;
       const own = b.disk;
-      const withOwn = withOwnFields(brule, res.disk, brule.ownFields ? preRun(r.entry).disk : []);
+      const withOwn = withOwnFields(brule, res.disk, brule.ownFields ? preOf(r).disk : []);
       const coreDisk = withOwn.length !== res.disk.length && !on(`ownFields ${ruleId(brule)}`) ? res.disk : withOwn;
       const abd = brule.answerByDisk && on(`answerByDisk ${ruleId(brule)}`) ? brule.answerByDisk : undefined;
       const want = abd ? (res.disk.includes(abd.line) ? abd.present : abd.absent) : (word ?? res.result);
@@ -1743,7 +2046,7 @@ export interface RowResult {
 /** Runs one row (bash, and the JS where the entry has a pair and the row's rule compares with it) and checks it. */
 export function runRow(r: FaultRow): RowResult {
   BASH_SCENARIOS[r.entry].newRow?.();
-  const sc = BASH_SCENARIOS[r.entry];
+  const sc = sceneOf(r);
   const b = runBashScene(sc, `${discoverySpec()} ${r.point}#${r.k}=${r.code}`);
   const f: RowFailure[] = [];
   if ((b.reach.get(r.point) ?? 0) < r.k) f.push({ kind: 'not-hit', detail: `reached ${b.reach.get(r.point) ?? 0} < k` });
@@ -1779,7 +2082,7 @@ export function runRow(r: FaultRow): RowResult {
  * the JS's reads (REREAD's span), the core's k (the shift), the resolved run or the core's).
  */
 export function ctxOf(r: FaultRow): RowCtx {
-  const sc = BASH_SCENARIOS[r.entry];
+  const sc = sceneOf(r);
   const rule = ruleOf(r);
   const brule = sc.js ? undefined : bashRuleOf(r);
   const js = sc.js && rule?.kind !== 'bash-only' ? runJsScene(sc, { ...r, span: jsSpan(r) }) : null;
@@ -1787,12 +2090,14 @@ export function ctxOf(r: FaultRow): RowCtx {
     sc.js || answerRowOf(r)
       ? sc.js
         ? null
-        : resolvedRun(r.entry)
+        : resOf(r)
       : brule?.kind === 'as-core'
-        ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${coreK(brule, r)}=${r.code}`)
-        : resolvedRun(r.entry);
+        ? runBashScene(coreSceneOf(brule.core ?? '', r.scene), `${discoverySpec()} ${r.point}#${coreK(brule, r)}=${r.code}`)
+        : resOf(r);
   return { js, res };
 }
+/** G1: the core entry's scene of the same name as the row's (its own when the core has none of that name). */
+const coreSceneOf = (core: string, scene?: string): Scene => (scene && G1_SCENES[core]?.[scene]) || BASH_SCENARIOS[core];
 /** What a row is judged against: the JS's answer (a pair), or the run it compares with (the core's for as-core, else the resolved run). */
 export interface RowCtx {
   js: (Answer & { reach?: Map<string, number> }) | null;
@@ -1848,7 +2153,7 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
       const v = judgeRow(r, b, j);
       return v.ok ? [] : [{ kind: 'rule', detail: `${rule.kind}: ${v.why}` }];
     }
-    if (BASH_SCENARIOS[r.entry]?.js) {
+    if (sceneOf(r)?.js) {
       via('JS diff');
       if (!j) return [{ kind: 'diff', detail: 'no JS answer' }];
       if (sameAnswer(b, j, r.entry, r.point)) return [];
@@ -1936,7 +2241,7 @@ export function planOf(r: FaultRow): Check[] {
     out.add('disk');
     if (rule.expect?.result !== undefined) out.add('answer');
     if (rule.expect?.text !== undefined) out.add('naming');
-  } else if (rule || BASH_SCENARIOS[r.entry]?.js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
+  } else if (rule || sceneOf(r)?.js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
     for (const c of ['answer', 'disk', 'naming'] as const) out.add(c);
   } else {
     // redirect 29 F3: a row with no rule plans nothing (judge has no default reading: it is red)
@@ -2688,10 +2993,10 @@ export const answerRowOf = (r: FaultRow): AnswerRow | undefined => {
 };
 const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A table row's disk: the resolved run's, the scene's at fault_on, or made from the two (redirect 26). */
-export function answerDisk(a: AnswerRow, entry: string, res: readonly string[]): string[] {
+export function answerDisk(a: AnswerRow, entry: string, res: readonly string[], scene = ''): string[] {
   if (a.disk === 'resolved') return [...res];
-  if (a.disk === 'pre') return [...preRun(entry).disk];
-  return a.disk.make(preRun(entry).disk, res).sort();
+  if (a.disk === 'pre') return [...preRun(entry, scene).disk];
+  return a.disk.make(preRun(entry, scene).disk, res).sort();
 }
 export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   const a = answerRowOf(r);
@@ -2703,7 +3008,7 @@ export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   note('naming');
   const want = a.unknown === undefined || a.unknown === null ? null : fill(a.unknown);
   const named = b.unknown === want && (a.err === undefined || new RegExp(fill(a.err), 'm').test(b.err));
-  const wantDisk = answerDisk(a, r.entry, res.disk);
+  const wantDisk = answerDisk(a, r.entry, res.disk, r.scene ?? '');
   const disk = eqDisk(b.disk, wantDisk);
   return answer && named && disk
     ? null

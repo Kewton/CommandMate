@@ -94,6 +94,7 @@ import {
   observedComponents,
   REPO,
   resolvedRun,
+  unionReach,
   ruleOf,
   runBashScene,
   runJsScene,
@@ -418,6 +419,14 @@ describe('#4559 PR-3c-2 G4: the covers made from the rows', () => {
     .sort()
     .flatMap((entry) => [...resolvedRun(entry).reach.keys()].map((point) => ({ entry, point })));
   const covers = faultRowCovers(items, pairs);
+  it('#4559 PR-3c-3 review r1: the covers are made from the own scenes’ rows (36 keys; the scenes’ union would make 49)', () => {
+    expect(Object.keys(covers)).toHaveLength(36);
+    const union = Object.keys(BASH_SCENARIOS)
+      .sort()
+      .flatMap((entry) => [...unionReach(entry).keys()].map((point) => ({ entry, point })));
+    // control: the union read here would be red above
+    expect(Object.keys(faultRowCovers(items, union)).length).toBeGreaterThan(36);
+  }, 600_000); // the union runs the 57 G1 scenes' discovery (cached per worker)
   it('the covers are the rule’s, none added by hand and none missing', () => {
     expect(Object.keys(covers).length).toBeGreaterThan(0);
     expect(covers).toEqual(coversByRule(items, pairs));
@@ -482,6 +491,8 @@ describe.runIf(FULL)('#4559 PR-3c-2 G6: the heavy table’s columns', () => {
     });
   }
   const tries = paired.flatMap((entry) => [...resolvedRun(entry).reach.keys()].sort().map((point) => [entry, point] as const));
+  // #4559 PR-3c-3 review r1: the own scenes' points (167; the scenes' union, read here, would make 310 rows, 143 never reaching their point)
+  it('tries: 167 rows, the paired entries’ own scenes’ points', () => expect(tries).toHaveLength(167));
   it.each(tries)('tries %s %s=EIO: every read fails, as the JS whose every read fails', (entry, point) => {
     const s = BASH_SCENARIOS[entry];
     const b = runBashScene(s, `${point}=EIO`);

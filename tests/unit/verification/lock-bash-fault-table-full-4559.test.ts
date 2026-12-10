@@ -10,7 +10,9 @@ import path from 'node:path';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { BASH_SCENARIOS, heavyOnlyRuleIds, REPO, runRow } from './lock-bash-fault-rows-4559';
 import { CENSUS, HEAVY_REGISTRY } from './lock-bash-fault-registry-4559';
-import { addCensus, censusDiff, censusTable, effectiveRules, registryDiff, rowKey, rowVerdict, tableRows, type CensusAcc } from './lock-bash-fault-table-4559';
+import { addCensus, censusDiff, censusTable, effectiveRules, registryDiff, rowKey, rowVerdict, sceneRows, tableRows, type CensusAcc } from './lock-bash-fault-table-4559';
+import { SCENE_COUNT } from './lock-bash-fault-g1-4559.oracle';
+import { SCENE_OPEN, SCENE_OPEN_COUNT, sceneOpenMatch } from './lock-bash-fault-g1-open-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -52,4 +54,28 @@ describe.runIf(FULL)('#4559 the heavy bash fault table (every k)', () => {
   it('redirect 28 (2): each heavy-only rule took effect on its pinned rows (HEAVY_REGISTRY; more, fewer or none is red)', () => {
     expect(registryDiff(HEAVY_REGISTRY, hits)).toEqual([]);
   });
+});
+
+/**
+ * #4559 PR-3c-3 (G1, decision 4): the rows of the entries' other scenes (G1_SCENES) — every point a scene reaches that
+ * its entry's own scene does not, every k, every value — here only (the normal table adds none). Each row is judged as
+ * the table's rows are (runRow on the row's scene: its JS on the same disk, or the bash rules against the scene's own
+ * runs); the census and the registries stay the own scenes' (pinned above).
+ */
+describe.runIf(FULL)('#4559 PR-3c-3 G1: the scenes’ rows (every k)', () => {
+  const rows = FULL ? sceneRows('all') : [];
+  it('every scene has rows; the open list names scene rows only, and is the size pinned', () => {
+    expect(new Set(rows.map((r) => `${r.entry}@${r.scene}`)).size).toBe(SCENE_COUNT);
+    const keys = new Set(rows.map(rowKey));
+    expect(Object.keys(SCENE_OPEN).filter((k) => !keys.has(k))).toEqual([]);
+    expect(Object.keys(SCENE_OPEN).length).toBe(SCENE_OPEN_COUNT);
+  });
+  if (rows.length)
+    it.each(rows.map((r) => [rowKey(r), r] as const))('%s', (key, r) => {
+      const x = runRow(r);
+      const v = rowVerdict(r, x);
+      VERDICTS.push({ row: key, verdict: v, bash: x.bash, checked: x.checked });
+      // green, or red exactly as SCENE_OPEN lists it (the kinds of its verdict; a product:* row's digest and passed mutants too)
+      expect(sceneOpenMatch(key, v), JSON.stringify({ verdict: v, bash: x.bash })).toEqual([]);
+    });
 });
