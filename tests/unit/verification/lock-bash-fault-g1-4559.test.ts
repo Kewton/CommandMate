@@ -22,7 +22,7 @@ import { defineTableTest, type TableRow } from '../../helpers/table-test';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { ENUM_FILES } from './lock-bash-fault-enum-4559';
 import { BASH_SCENARIOS, ENUM, REPO, sceneRun, scenesOf as entryScenes } from './lock-bash-fault-rows-4559';
-import { tableRows } from './lock-bash-fault-table-4559';
+import { sceneRows, tableRows } from './lock-bash-fault-table-4559';
 import { G1_ENTRIES, G1_KINDS, MUTATIONS, NORMAL_ROWS, SCENE_COUNT, g1TableOracle, staticPoints, type Mutation } from './lock-bash-fault-g1-4559.oracle';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
@@ -373,6 +373,9 @@ describe('#4559 PR-3c-3 G1: the static points of each entry are reached by its s
   it('I-G1d: the normal table’s rows and the scenes are the constants (a row or a scene more is red)', () => {
     expect(tableRows('ends').length).toBe(NORMAL_ROWS);
     expect(G1_ENTRIES.reduce((n, e) => n + scenesOf(e).length - 1, 0)).toBe(SCENE_COUNT);
+    // the scenes' rows are the heavy table's only (sceneRows): none of the normal table's, and every scene has some
+    expect(tableRows('ends').filter((r) => r.scene !== undefined)).toEqual([]);
+    expect(new Set(sceneRows('ends').map((r) => `${r.entry}@${r.scene}`)).size).toBe(SCENE_COUNT);
   });
 });
 

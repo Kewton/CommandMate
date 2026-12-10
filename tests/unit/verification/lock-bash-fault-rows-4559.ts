@@ -1451,6 +1451,8 @@ export interface FaultRow {
   point: string;
   k: number;
   code: string;
+  /** G1 (PR-3c-3): the entry's other scene the row runs on (G1_SCENES; the heavy table's sceneRows), none for its own */
+  scene?: string;
 }
 
 /** The discovery spec: every point counted, none fired. */
@@ -1460,13 +1462,13 @@ export const discoverySpec = (): string =>
     .join(' ');
 
 /** The rows of `entry`: every reached (point, k) — `ks: 'ends'` keeps k = 1 and the last k (the normal table). */
-export function rowsOf(entry: string, reach: Map<string, number>, ks: 'ends' | 'all'): FaultRow[] {
+export function rowsOf(entry: string, reach: Map<string, number>, ks: 'ends' | 'all', scene?: string): FaultRow[] {
   const row = ENUM().rows.find((r) => r.entry === entry);
   if (!row) throw new Error(`no entry ${entry}`);
   const out: FaultRow[] = [];
   for (const [point, n] of [...reach].sort()) {
     const kk = ks === 'all' ? Array.from({ length: n }, (_, i) => i + 1) : [...new Set([1, n])];
-    for (const k of kk) for (const code of valuesOf(row, point)) out.push({ entry, point, k, code });
+    for (const k of kk) for (const code of valuesOf(row, point)) out.push({ entry, point, k, code, ...(scene ? { scene } : {}) });
   }
   return out;
 }
@@ -1647,7 +1649,7 @@ export function judgeRow(r: FaultRow, b: Answer & { err?: string }, j: Answer | 
     case 'bash-only': {
       via('bash-only');
       const want = rule.expect ?? { disk: 'pre' as const };
-      const wantDisk = want.disk === 'pre' ? preRun(r.entry).disk : [...want.disk, ...extrasOf(resolvedRun(r.entry).disk), ...(want.ticket ?? [])].sort();
+      const wantDisk = want.disk === 'pre' ? preOf(r).disk : [...want.disk, ...extrasOf(resOf(r).disk), ...(want.ticket ?? [])].sort();
       return {
         ok:
           eqDisk(b.disk, wantDisk) &&
@@ -1899,14 +1901,21 @@ export function resolvedRun(entry: string): Run {
 }
 /** The scene stopped where the entry is called (fault_on): the disk the entry was given (redirect 25 (1), 'pre'). */
 const preRuns = new Map<string, Run>();
-export function preRun(entry: string): Run {
-  let x = preRuns.get(entry);
+export function preRun(entry: string, scene = ''): Run {
+  const k = `${entry}@${scene}`;
+  let x = preRuns.get(k);
   if (!x) {
-    const sc = BASH_SCENARIOS[entry];
-    preRuns.set(entry, (x = runBashScene({ ...sc, bash: `fault_on() { echo "R=pre"; echo "U="; echo "PID=$$"; exit 0; }\n${sc.bash}` }, discoverySpec())));
+    const sc = scene ? G1_SCENES[entry][scene] : BASH_SCENARIOS[entry];
+    preRuns.set(k, (x = runBashScene({ ...sc, bash: `fault_on() { echo "R=pre"; echo "U="; echo "PID=$$"; exit 0; }\n${sc.bash}` }, discoverySpec())));
   }
   return x;
 }
+/** G1: the scene a row runs on — the entry's own, or the G1 scene it names. */
+export const sceneOf = (r: FaultRow): Scene => (r.scene ? G1_SCENES[r.entry][r.scene] : BASH_SCENARIOS[r.entry]);
+/** G1: the run a row is compared with — its scene's run without a fault (the own scene's: resolvedRun). */
+const resOf = (r: FaultRow): Run => (r.scene ? sceneRun(r.entry, r.scene) : resolvedRun(r.entry));
+/** G1: the disk its scene gave the entry (preRun of the row's scene). */
+const preOf = (r: FaultRow): Run => preRun(r.entry, r.scene ?? '');
 // redirect 27 (1): the unknown too, on every path (a read again to the resolved answer that leaves LOCK_UNKNOWN is not it)
 // redirect 27b: every part evaluated (a disk that differs does not leave the answer unchecked)
 const sameRun = (x: Answer, y: Answer): boolean => {
@@ -1931,7 +1940,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       if (brule.orNamed && bashNamed(b, r.point, r.code) && on(`orNamed ${ruleId(brule)}`)) {
         via('read-again named');
         const pre = brule.namedPreK?.includes(r.k) ?? false;
-        const wantDisk = pre ? preRun(r.entry).disk : res.disk;
+        const wantDisk = pre ? preOf(r).disk : res.disk;
         // redirect 27 (1): the unknown is this row's point and errno (not another errno, not another point)
         // redirect 29 F2: and it is there — the naming is LOCK_UNKNOWN (namedBy: lock_wait_head's lock_note_unknown
         // list-queue), not a line of stderr with the unknown dropped
@@ -1957,7 +1966,7 @@ export function judgeBashRow(brule: BashRowRule, r: FaultRow, b: Run, res: Run):
       if ((res.reach.get(r.point) ?? 0) < ck) return `as-core ${brule.core}: the core did not reach ${r.point}#${ck}`;
       const word = brule.words?.[res.result] !== undefined && on(`words ${ruleId(brule)}`) ? brule.words[res.result] : undefined;
       const own = b.disk;
-      const withOwn = withOwnFields(brule, res.disk, brule.ownFields ? preRun(r.entry).disk : []);
+      const withOwn = withOwnFields(brule, res.disk, brule.ownFields ? preOf(r).disk : []);
       const coreDisk = withOwn.length !== res.disk.length && !on(`ownFields ${ruleId(brule)}`) ? res.disk : withOwn;
       const abd = brule.answerByDisk && on(`answerByDisk ${ruleId(brule)}`) ? brule.answerByDisk : undefined;
       const want = abd ? (res.disk.includes(abd.line) ? abd.present : abd.absent) : (word ?? res.result);
@@ -2004,7 +2013,7 @@ export interface RowResult {
 /** Runs one row (bash, and the JS where the entry has a pair and the row's rule compares with it) and checks it. */
 export function runRow(r: FaultRow): RowResult {
   BASH_SCENARIOS[r.entry].newRow?.();
-  const sc = BASH_SCENARIOS[r.entry];
+  const sc = sceneOf(r);
   const b = runBashScene(sc, `${discoverySpec()} ${r.point}#${r.k}=${r.code}`);
   const f: RowFailure[] = [];
   if ((b.reach.get(r.point) ?? 0) < r.k) f.push({ kind: 'not-hit', detail: `reached ${b.reach.get(r.point) ?? 0} < k` });
@@ -2040,7 +2049,7 @@ export function runRow(r: FaultRow): RowResult {
  * the JS's reads (REREAD's span), the core's k (the shift), the resolved run or the core's).
  */
 export function ctxOf(r: FaultRow): RowCtx {
-  const sc = BASH_SCENARIOS[r.entry];
+  const sc = sceneOf(r);
   const rule = ruleOf(r);
   const brule = sc.js ? undefined : bashRuleOf(r);
   const js = sc.js && rule?.kind !== 'bash-only' ? runJsScene(sc, { ...r, span: jsSpan(r) }) : null;
@@ -2048,12 +2057,14 @@ export function ctxOf(r: FaultRow): RowCtx {
     sc.js || answerRowOf(r)
       ? sc.js
         ? null
-        : resolvedRun(r.entry)
+        : resOf(r)
       : brule?.kind === 'as-core'
-        ? runBashScene(BASH_SCENARIOS[brule.core ?? ''], `${discoverySpec()} ${r.point}#${coreK(brule, r)}=${r.code}`)
-        : resolvedRun(r.entry);
+        ? runBashScene(coreSceneOf(brule.core ?? '', r.scene), `${discoverySpec()} ${r.point}#${coreK(brule, r)}=${r.code}`)
+        : resOf(r);
   return { js, res };
 }
+/** G1: the core entry's scene of the same name as the row's (its own when the core has none of that name). */
+const coreSceneOf = (core: string, scene?: string): Scene => (scene && G1_SCENES[core]?.[scene]) || BASH_SCENARIOS[core];
 /** What a row is judged against: the JS's answer (a pair), or the run it compares with (the core's for as-core, else the resolved run). */
 export interface RowCtx {
   js: (Answer & { reach?: Map<string, number> }) | null;
@@ -2109,7 +2120,7 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
       const v = judgeRow(r, b, j);
       return v.ok ? [] : [{ kind: 'rule', detail: `${rule.kind}: ${v.why}` }];
     }
-    if (BASH_SCENARIOS[r.entry]?.js) {
+    if (sceneOf(r).js) {
       via('JS diff');
       if (!j) return [{ kind: 'diff', detail: 'no JS answer' }];
       if (sameAnswer(b, j, r.entry, r.point)) return [];
@@ -2197,7 +2208,7 @@ export function planOf(r: FaultRow): Check[] {
     out.add('disk');
     if (rule.expect?.result !== undefined) out.add('answer');
     if (rule.expect?.text !== undefined) out.add('naming');
-  } else if (rule || BASH_SCENARIOS[r.entry]?.js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
+  } else if (rule || sceneOf(r).js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
     for (const c of ['answer', 'disk', 'naming'] as const) out.add(c);
   } else {
     // redirect 29 F3: a row with no rule plans nothing (judge has no default reading: it is red)
@@ -2949,10 +2960,10 @@ export const answerRowOf = (r: FaultRow): AnswerRow | undefined => {
 };
 const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** A table row's disk: the resolved run's, the scene's at fault_on, or made from the two (redirect 26). */
-export function answerDisk(a: AnswerRow, entry: string, res: readonly string[]): string[] {
+export function answerDisk(a: AnswerRow, entry: string, res: readonly string[], scene = ''): string[] {
   if (a.disk === 'resolved') return [...res];
-  if (a.disk === 'pre') return [...preRun(entry).disk];
-  return a.disk.make(preRun(entry).disk, res).sort();
+  if (a.disk === 'pre') return [...preRun(entry, scene).disk];
+  return a.disk.make(preRun(entry, scene).disk, res).sort();
 }
 export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   const a = answerRowOf(r);
@@ -2964,7 +2975,7 @@ export function judgeByTable(r: FaultRow, b: Run, res: Run): string | null {
   note('naming');
   const want = a.unknown === undefined || a.unknown === null ? null : fill(a.unknown);
   const named = b.unknown === want && (a.err === undefined || new RegExp(fill(a.err), 'm').test(b.err));
-  const wantDisk = answerDisk(a, r.entry, res.disk);
+  const wantDisk = answerDisk(a, r.entry, res.disk, r.scene ?? '');
   const disk = eqDisk(b.disk, wantDisk);
   return answer && named && disk
     ? null
