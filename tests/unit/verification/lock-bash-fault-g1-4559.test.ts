@@ -441,6 +441,14 @@ describe('#4559 PR-3c-3 G1: the open scene rows are classed, and each class’s 
     const { [first]: _gone, ...rest } = SCENE_OPEN;
     expect(sceneOpenDiff(rest)).toEqual([`count: ${SCENE_OPEN[first].cls}: ${SCENE_OPEN_BY_CLASS[SCENE_OPEN[first].cls] - 1}, pinned ${SCENE_OPEN_BY_CLASS[SCENE_OPEN[first].cls]}`]);
   });
+  it('control: the six rows back from bac96e8d6’s heavy table, taken out again or moved, are red', () => {
+    const six = Object.keys(SCENE_OPEN).filter((k) => ['test-gap:k-order', 'test-gap:js-unreached', 'product:answer-word'].includes(SCENE_OPEN[k].cls));
+    expect(six).toHaveLength(6);
+    const rest = Object.fromEntries(Object.entries(SCENE_OPEN).filter(([k]) => !six.includes(k)));
+    expect(sceneOpenDiff(rest)).toEqual(['count: test-gap:k-order: 0, pinned 2', 'count: test-gap:js-unreached: 0, pinned 2', 'count: product:answer-word: 0, pinned 2']);
+    const moved = { ...SCENE_OPEN, [six[0]]: { ...SCENE_OPEN[six[0]], cls: 'test-gap:stderr' as const, at: SCENE_OPEN_AT['test-gap:stderr'] } };
+    expect(sceneOpenDiff(moved)).toHaveLength(2);
+  });
   it('control: a row moved to another class is red (both counts, and its section)', () => {
     const moved = { ...SCENE_OPEN, [first]: { ...SCENE_OPEN[first], cls: other } };
     const d = sceneOpenDiff(moved);
