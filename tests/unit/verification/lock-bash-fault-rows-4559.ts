@@ -2153,7 +2153,7 @@ function judgeAnswer(r: FaultRow, b: Run, ctx: RowCtx): RowFailure[] {
       const v = judgeRow(r, b, j);
       return v.ok ? [] : [{ kind: 'rule', detail: `${rule.kind}: ${v.why}` }];
     }
-    if (sceneOf(r).js) {
+    if (sceneOf(r)?.js) {
       via('JS diff');
       if (!j) return [{ kind: 'diff', detail: 'no JS answer' }];
       if (sameAnswer(b, j, r.entry, r.point)) return [];
@@ -2241,7 +2241,7 @@ export function planOf(r: FaultRow): Check[] {
     out.add('disk');
     if (rule.expect?.result !== undefined) out.add('answer');
     if (rule.expect?.text !== undefined) out.add('naming');
-  } else if (rule || sceneOf(r).js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
+  } else if (rule || sceneOf(r)?.js || ANSWER_ENTRIES.has(r.entry) || answerRowOf(r)) {
     for (const c of ['answer', 'disk', 'naming'] as const) out.add(c);
   } else {
     // redirect 29 F3: a row with no rule plans nothing (judge has no default reading: it is red)
