@@ -21,9 +21,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineTableTest, type TableRow } from '../../helpers/table-test';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { ENUM_FILES } from './lock-bash-fault-enum-4559';
-import { BASH_SCENARIOS, ENUM, REPO, sceneRun, scenesOf as entryScenes } from './lock-bash-fault-rows-4559';
-import { sceneRows, tableRows } from './lock-bash-fault-table-4559';
-import { SCENE_OPEN, SCENE_OPEN_AT, SCENE_OPEN_BY_CLASS, SCENE_OPEN_COUNT, sceneOpenDiff, type SceneOpen } from './lock-bash-fault-g1-open-4559';
+import { BASH_SCENARIOS, ENUM, REPO, resolvedRun, sceneRun, scenesOf as entryScenes, unionReach } from './lock-bash-fault-rows-4559';
+import { rowKey, sceneRows, tableRows } from './lock-bash-fault-table-4559';
+import { SCENE_OPEN, SCENE_OPEN_AT, SCENE_OPEN_BY_CLASS, SCENE_OPEN_COUNT, sceneOpenDiff, sceneOpenMatch, verdictDigest, type SceneOpen } from './lock-bash-fault-g1-open-4559';
 import { G1_ENTRIES, G1_KINDS, MUTATIONS, NORMAL_ROWS, SCENE_COUNT, g1TableOracle, staticPoints, type Mutation } from './lock-bash-fault-g1-4559.oracle';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
@@ -277,19 +277,49 @@ interface SceneReach {
 }
 const scenesOf = (entry: string): SceneReach[] => entryScenes(entry).map(([name]) => ({ name: name || 'own', reach: new Set(sceneRun(entry, name).reach.keys()) }));
 const unionOf = (scenes: readonly SceneReach[]): Set<string> => new Set(scenes.flatMap((s) => [...s.reach]));
-const reachOfEntry = (entry: string): ReadonlySet<string> => unionOf(scenesOf(entry));
+/** The mark a reason puts after `<entry>@<scene>` when every heavy-table row of that scene at the point is in SCENE_OPEN. */
+export const OPEN_ONLY = '（FULL・SCENE_OPEN）';
+/** Whether a reason's entry tries the point: `scene` and `marked` when the reason names `<entry>@<scene>[OPEN_ONLY]`. */
+export type TriedAt = (entry: string, point: string, scene?: string, marked?: boolean) => boolean;
+/** The heavy table's rows of one G1 scene at one point (sceneRows: the points its entry's own scene does not reach). */
+const sceneRowKeys = (entry: string, scene: string, point: string): string[] =>
+  sceneRows('all')
+    .filter((r) => r.entry === entry && r.scene === scene && r.point === point)
+    .map(rowKey);
+/** Every row of the scene at the point is in the open list (red, classed): the scene's rows judge nothing there yet. */
+const openOnly = (open: Readonly<Record<string, unknown>>, entry: string, scene: string, point: string): boolean => {
+  const keys = sceneRowKeys(entry, scene, point);
+  return keys.length > 0 && keys.every((k) => k in open);
+};
+/**
+ * Review r1 (a 2): a reason's entry tries the point when its own scene reaches it (the normal table's rows), or one of
+ * its G1 scenes does with a heavy-table row outside SCENE_OPEN. A reason naming `<entry>@<scene>` says which scene;
+ * the mark OPEN_ONLY after it must be there exactly when every row of that scene at the point is in SCENE_OPEN.
+ */
+const triedAtWith =
+  (open: Readonly<Record<string, unknown>>): TriedAt =>
+  (entry, point, scene, marked) =>
+    scene !== undefined
+      ? scenesOf(entry).some((s) => s.name === scene && s.reach.has(point)) && marked === openOnly(open, entry, scene, point)
+      : sceneRun(entry).reach.has(point) || scenesOf(entry).slice(1).some((s) => s.reach.has(point) && !openOnly(open, entry, s.name, point));
+const triedAt: TriedAt = triedAtWith(SCENE_OPEN);
+/** The entries a reason names: `<entry>`, or `<entry>@<scene>` with or without OPEN_ONLY. */
+const namedIn = (why: string): Array<{ entry: string; scene?: string; marked: boolean }> =>
+  [...why.matchAll(/\b([a-z][a-z0-9_]*)(?:@([A-Za-z]+)(（FULL・SCENE_OPEN）)?)?/g)]
+    .filter((m) => (G1_ENTRIES as readonly string[]).includes(m[1]))
+    .map((m) => ({ entry: m[1], scene: m[2], marked: m[3] !== undefined }));
 const staticOf = (entry: string): string[] => staticPoints(REPO, BASH_SCENARIOS[entry].load, entry);
 
 /**
- * The G1 check of one entry: every failure, named `<kind>: <entry>: <point or scene>` (sorted). `reachOf` gives another
- * entry's points (a reason naming it is checked against them).
+ * The G1 check of one entry: every failure, named `<kind>: <entry>: <point or scene>` (sorted). `tried` says whether
+ * another entry (or its scene) a reason names tries the point (triedAt).
  */
 export function g1Verdict(
   entry: string,
   statics: readonly string[],
   scenes: readonly SceneReach[],
   unreached: Readonly<Record<string, string>>,
-  reachOf: (entry: string) => ReadonlySet<string>,
+  tried: TriedAt,
 ): string[] {
   const out: string[] = [];
   const union = unionOf(scenes);
@@ -298,8 +328,9 @@ export function g1Verdict(
     if (!statics.includes(p)) out.push(`${G1_KINDS.notStatic}: ${entry}: ${p}`);
     if (why.trim().length === 0) out.push(`${G1_KINDS.noReason}: ${entry}: ${p}`);
     if (union.has(p)) out.push(`${G1_KINDS.takeOut}: ${entry}: ${p}`);
-    for (const w of new Set(why.match(/\b[a-z][a-z0-9_]*\b/g) ?? []))
-      if ((G1_ENTRIES as readonly string[]).includes(w) && !(w === entry ? union : reachOf(w)).has(p)) out.push(`${G1_KINDS.wrongEntry}: ${entry}: ${p} (${w})`);
+    for (const w of namedIn(why))
+      if (w.entry === entry ? !union.has(p) : !tried(w.entry, p, w.scene, w.marked))
+        out.push(`${G1_KINDS.wrongEntry}: ${entry}: ${p} (${w.entry}${w.scene ? `@${w.scene}` : ''})`);
   }
   scenes.forEach((s, i) => {
     if (i === 0) return;
@@ -341,7 +372,7 @@ describe('#4559 PR-3c-3 G1: the static points of each entry are reached by its s
   });
 
   it('I-G1a/b/c: no entry names a failure (the table as it is)', () => {
-    const all = G1_ENTRIES.flatMap((entry) => g1Verdict(entry, staticOf(entry), scenesOf(entry), UNREACHED[entry] ?? {}, reachOfEntry));
+    const all = G1_ENTRIES.flatMap((entry) => g1Verdict(entry, staticOf(entry), scenesOf(entry), UNREACHED[entry] ?? {}, triedAt));
     const dir = path.join(REPO, 'dev-reports');
     if (fs.existsSync(dir)) {
       const lines = G1_ENTRIES.map((e) => `| ${e} | ${Object.keys(UNREACHED[e] ?? {}).length} | ${Object.keys(UNREACHED[e] ?? {}).join(', ')} |`);
@@ -353,8 +384,35 @@ describe('#4559 PR-3c-3 G1: the static points of each entry are reached by its s
   it('I-G1b: a reason that names an entry whose scenes do not reach the point is red; the point named', () => {
     const [p] = Object.keys(UNREACHED.lock_acquire);
     const why = { ...UNREACHED.lock_acquire, [p]: 'tried at lock_take_ticket' };
-    expect(reachOfEntry('lock_take_ticket').has(p)).toBe(false);
-    expect(g1Verdict('lock_acquire', staticOf('lock_acquire'), scenesOf('lock_acquire'), why, reachOfEntry)).toEqual([`${G1_KINDS.wrongEntry}: lock_acquire: ${p} (lock_take_ticket)`]);
+    expect(triedAt('lock_take_ticket', p)).toBe(false);
+    expect(g1Verdict('lock_acquire', staticOf('lock_acquire'), scenesOf('lock_acquire'), why, triedAt)).toEqual([`${G1_KINDS.wrongEntry}: lock_acquire: ${p} (lock_take_ticket)`]);
+  });
+
+  it('review r1 (a 2): an entry tried only by scene rows that are all in SCENE_OPEN is red, unless the reason names the scene with OPEN_ONLY', () => {
+    // restore-mkdir: lock_acquire's own scene does not reach it; of lock_acquire@goneAlive's three rows two are open
+    const p = 'restore-mkdir';
+    const rows = sceneRowKeys('lock_acquire', 'goneAlive', p);
+    expect(sceneRun('lock_acquire').reach.has(p)).toBe(false);
+    expect(rows.filter((k) => !(k in SCENE_OPEN))).toHaveLength(1);
+    expect(triedAt('lock_acquire', p)).toBe(true);
+    const allOpen = triedAtWith({ ...SCENE_OPEN, ...Object.fromEntries(rows.map((k) => [k, true])) });
+    const why = { ...UNREACHED.lock_recover_judged, [p]: 'tried at lock_acquire' };
+    const v = (t: TriedAt, w: Record<string, string>): string[] => g1Verdict('lock_recover_judged', staticOf('lock_recover_judged'), scenesOf('lock_recover_judged'), w, t);
+    expect(v(triedAt, why)).toEqual([]);
+    expect(v(allOpen, why)).toEqual([`${G1_KINDS.wrongEntry}: lock_recover_judged: ${p} (lock_acquire)`]);
+    // named with its scene and the mark: green exactly when every row there is open
+    const marked = { ...why, [p]: `tried at lock_acquire@goneAlive${OPEN_ONLY}` };
+    expect(v(allOpen, marked)).toEqual([]);
+    expect(v(triedAt, marked)).toEqual([`${G1_KINDS.wrongEntry}: lock_recover_judged: ${p} (lock_acquire@goneAlive)`]);
+    expect(v(allOpen, { ...why, [p]: 'tried at lock_acquire@goneAlive' })).toEqual([`${G1_KINDS.wrongEntry}: lock_recover_judged: ${p} (lock_acquire@goneAlive)`]);
+    expect(v(triedAt, { ...why, [p]: 'tried at lock_acquire@deadGroup' })).toEqual([`${G1_KINDS.wrongEntry}: lock_recover_judged: ${p} (lock_acquire@deadGroup)`]);
+  });
+
+  it('review r1 (a 1): resolvedRun is the own scene’s run (the union is unionReach, read by the G1 ratchets only)', () => {
+    const leaked = G1_ENTRIES.filter((e) => [...resolvedRun(e).reach.keys()].sort().join() !== [...sceneRun(e).reach.keys()].sort().join());
+    expect(leaked).toEqual([]);
+    // control: the union differs from the own scene's reach (a union read where resolvedRun is would be red above)
+    expect(G1_ENTRIES.filter((e) => unionReach(e).size !== sceneRun(e).reach.size).length).toBeGreaterThan(0);
   });
 
   it('the controls name their points: a scene taken out, a made-up point, an erased reason, a reached point kept', () => {
@@ -363,12 +421,12 @@ describe('#4559 PR-3c-3 G1: the static points of each entry are reached by its s
     const scenes = scenesOf(entry);
     const lost = [...unionOf(scenes)].filter((p) => statics.includes(p) && !(p in UNREACHED[entry]) && !unionOf(scenes.slice(0, -1)).has(p));
     expect(lost.length).toBeGreaterThan(0);
-    expect(g1Verdict(entry, statics, scenes.slice(0, -1), UNREACHED[entry], reachOfEntry)).toEqual(lost.map((p) => `${G1_KINDS.more}: ${entry}: ${p}`).sort());
-    expect(g1Verdict(entry, statics, scenes, { ...UNREACHED[entry], 'neg-g1-point': 'x' }, reachOfEntry)).toEqual([`${G1_KINDS.notStatic}: ${entry}: neg-g1-point`]);
+    expect(g1Verdict(entry, statics, scenes.slice(0, -1), UNREACHED[entry], triedAt)).toEqual(lost.map((p) => `${G1_KINDS.more}: ${entry}: ${p}`).sort());
+    expect(g1Verdict(entry, statics, scenes, { ...UNREACHED[entry], 'neg-g1-point': 'x' }, triedAt)).toEqual([`${G1_KINDS.notStatic}: ${entry}: neg-g1-point`]);
     const [first] = Object.keys(UNREACHED[entry]).sort();
-    expect(g1Verdict(entry, statics, scenes, { ...UNREACHED[entry], [first]: '' }, reachOfEntry)).toEqual([`${G1_KINDS.noReason}: ${entry}: ${first}`]);
+    expect(g1Verdict(entry, statics, scenes, { ...UNREACHED[entry], [first]: '' }, triedAt)).toEqual([`${G1_KINDS.noReason}: ${entry}: ${first}`]);
     const [reached] = [...unionOf(scenes)].filter((p) => statics.includes(p)).sort();
-    expect(g1Verdict(entry, statics, scenes, { ...UNREACHED[entry], [reached]: 'kept' }, reachOfEntry)).toEqual([`${G1_KINDS.takeOut}: ${entry}: ${reached}`]);
+    expect(g1Verdict(entry, statics, scenes, { ...UNREACHED[entry], [reached]: 'kept' }, triedAt)).toEqual([`${G1_KINDS.takeOut}: ${entry}: ${reached}`]);
   });
 
   it('I-G1d: the normal table’s rows and the scenes are the constants (a row or a scene more is red)', () => {
@@ -405,7 +463,7 @@ describe('#4559 PR-3c-3 G1: the oracle’s static points are the enumeration’s
     fs.writeFileSync(path.join(dir, rel), text.replace(head, `${head}  lock_test_obs_fault neg-g1-x "$2"\n`));
     const read = staticPoints(dir, 'core', 'lock_release');
     expect(read).toContain('neg-g1-x');
-    expect(g1Verdict('lock_release', read, scenesOf('lock_release'), UNREACHED.lock_release, reachOfEntry)).toEqual([`${G1_KINDS.more}: lock_release: neg-g1-x`]);
+    expect(g1Verdict('lock_release', read, scenesOf('lock_release'), UNREACHED.lock_release, triedAt)).toEqual([`${G1_KINDS.more}: lock_release: neg-g1-x`]);
   });
 });
 
@@ -419,7 +477,7 @@ defineTableTest<string[]>({
   run: (row: TableRow) => {
     const entry = row.entry as string;
     const { scenes, unreached } = mutated(entry, row.mutation as Mutation);
-    return coarse(g1Verdict(entry, staticOf(entry), scenes, unreached, reachOfEntry));
+    return coarse(g1Verdict(entry, staticOf(entry), scenes, unreached, triedAt));
   },
 });
 
@@ -457,5 +515,26 @@ describe('#4559 PR-3c-3 G1: the open scene rows are classed, and each class’s 
     expect(d).toContain(`section: ${first}: ${other} is ${SCENE_OPEN_AT[other]}, not ${SCENE_OPEN[first].at}`);
     const resectioned = { ...SCENE_OPEN, [first]: { ...SCENE_OPEN[first], cls: other, at: SCENE_OPEN_AT[other] as SceneOpen['at'] } };
     expect(sceneOpenDiff(resectioned)).toHaveLength(2);
+  });
+  it('review r1 (b 1): every product:* row is pinned to its digest and passed mutants; the test-gap:* rows to their kinds only', () => {
+    const rows = Object.entries(SCENE_OPEN);
+    expect(rows.filter(([, o]) => o.cls.startsWith('product:') !== (o.digest !== undefined && o.mutants !== undefined)).map(([k]) => k)).toEqual([]);
+    expect(rows.filter(([, o]) => o.digest !== undefined && !/^[0-9a-f]{16}$/.test(o.digest)).map(([k]) => k)).toEqual([]);
+    expect(rows.filter(([, o]) => o.cls.startsWith('product:')).length).toBe(73);
+  });
+  it('control (b 1): a product row red in another way of the same kinds, or with another mutant passed, is red; a test-gap row so is not', () => {
+    const product = Object.keys(SCENE_OPEN).find((k) => SCENE_OPEN[k].cls === 'product:js-group-check' && SCENE_OPEN[k].kinds.join() === 'diff') ?? '';
+    const gap = Object.keys(SCENE_OPEN).find((k) => SCENE_OPEN[k].cls.startsWith('test-gap:') && SCENE_OPEN[k].kinds.join() === 'diff') ?? '';
+    const other = ['diff: SOMETHING ELSE ENTIRELY'];
+    expect(sceneOpenMatch(product, other)).toEqual([`digest: ${verdictDigest(other)}, listed ${SCENE_OPEN[product].digest}`]);
+    expect(sceneOpenMatch(gap, other)).toEqual([]);
+    // the passed mutants: the row whose verdict has one (ownerless-mtime: wrong answer passed: result)
+    const passed = Object.keys(SCENE_OPEN).find((k) => (SCENE_OPEN[k].mutants ?? []).length > 0) ?? '';
+    const o = SCENE_OPEN[passed];
+    const swapped = [...o.kinds.filter((k) => k !== 'wrong answer passed').map((k) => `${k}: x`), 'wrong answer passed: errno'];
+    expect(sceneOpenMatch(passed, swapped).filter((l) => l.startsWith('mutants: '))).toEqual([`mutants: ["errno"], listed ${JSON.stringify(o.mutants)}`]);
+    // a row not listed must be green; a listed one green is red
+    expect(sceneOpenMatch('lock_release@asideGroup neg-g1#1=EIO', other)).toEqual(['kinds: ["diff"], listed []']);
+    expect(sceneOpenMatch(product, [])).toContain(`kinds: [], listed ${JSON.stringify(SCENE_OPEN[product].kinds)}`);
   });
 });

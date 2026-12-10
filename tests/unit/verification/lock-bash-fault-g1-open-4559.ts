@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 /**
  * #4559 PR-3c-3 (G1, decision 4): the heavy table's scene rows (sceneRows) that are red today, each with the kinds of
  * its verdict (the text before the first ':' of each line of rowVerdict), its class and the section of the triage that
@@ -18,7 +20,11 @@
  *   product:answer-word     six#3,#4  the <lock> gone mid clean-up: bash answers kept, the JS absent
  * They are listed for the follow-up, not excused: a row's kinds must match exactly (a row that turns green, or red
  * another way, is red until this list is updated), every other scene row must be green, and the count of each class is
- * pinned (SCENE_OPEN_BY_CLASS: the list can only get shorter, and a row moved to another class is red).
+ * pinned (SCENE_OPEN_BY_CLASS; a row moved alone to another class is red). The counts are fixed: adding a row needs
+ * both the constants and this list changed, which a review sees. A product:* row (#4817) is pinned further, to its
+ * verdict's digest and the mutants that passed (sceneOpenMatch): measured twice (the heavy table at a26811e45 and
+ * bac96e8d6, and a run of those 73 rows at the review r1 fix), the same text each time, so no row is held at its
+ * kinds only.
  */
 export type SceneOpenClass =
   | 'test-gap:as-core'
@@ -34,6 +40,12 @@ export type SceneOpenClass =
 export interface SceneOpen {
   kinds: readonly string[];
   cls: SceneOpenClass;
+  /**
+   * product:* rows only (review r1, b 1): the digest of the whole verdict, normalized (verdictDigest), and the mutants
+   * that passed (`wrong answer passed: <mutant>`) — a product row red in another way, of the same kinds, is red
+   */
+  digest?: string;
+  mutants?: readonly string[];
   /** the triage's section: `#<n>` of the first triage, `six#<n>,#<m>` of the second (enabler-triage-4559-pr3c3-six.md) */
   at: string;
 }
@@ -64,9 +76,9 @@ export const SCENE_OPEN_AT: Readonly<Record<SceneOpenClass, string>> = {
   'product:answer-word': 'six#3,#4',
 };
 export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
-  'lock_acquire@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'lock_acquire@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'lock_acquire@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_acquire@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
   'lock_acquire@goneAlive end-link#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire@goneAlive end-tmp#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire@goneAlive end-tmp#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
@@ -74,13 +86,13 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'lock_acquire@goneAlive restore-mkdir#1=ENOENT': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire@goneAlive restore-rename#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire@goneAlive restore-rename#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
-  'lock_acquire@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire_path@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire_path@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire_path@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'lock_acquire@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'lock_acquire@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_acquire@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
+  'lock_acquire@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_acquire_path@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'lock_acquire_path@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_acquire_path@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
   'lock_acquire_path@goneAlive end-link#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire_path@goneAlive end-tmp#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire_path@goneAlive end-tmp#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
@@ -88,52 +100,52 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'lock_acquire_path@goneAlive restore-mkdir#1=ENOENT': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire_path@goneAlive restore-rename#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_acquire_path@goneAlive restore-rename#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
-  'lock_acquire_path@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire_path@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire_path@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_acquire_path@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'lock_acquire_path@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'lock_acquire_path@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_acquire_path@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
+  'lock_acquire_path@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
   'lock_child_wait@parentGone handoff-go#1=EEXIST': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_child_wait@parentGone handoff-go#1=EIO': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_child_wait@parentGone handoff-self#1=EIO': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_child_wait@parentGone handoff-self#1=EPERM': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_child_wait@parentGone handoff-self#1=ESRCH': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
-  'lock_cleanup_on_exit@asideGroup gone-lstat#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup gone-lstat#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup gone-owner#1=EINVAL': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup gone-owner#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup gone-owner#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup group#1=EINVAL': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup group#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup group#1=EPERM': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup group#1=ESRCH': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=EINVAL': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=ESRCH': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup reclaim-rename#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup reclaim-rename#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup release-list#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
-  'lock_cleanup_on_exit@asideGroup release-list#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' },
+  'lock_cleanup_on_exit@asideGroup gone-lstat#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup gone-lstat#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup gone-owner#1=EINVAL': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup gone-owner#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup gone-owner#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup group#1=EINVAL': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup group#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup group#1=EPERM': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup group#1=ESRCH': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'f281f9acb38e2f9e', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=EINVAL': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup reclaim-owner#1=ESRCH': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup reclaim-rename#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup reclaim-rename#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup release-list#1=EIO': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
+  'lock_cleanup_on_exit@asideGroup release-list#1=ENOENT': { kinds: ['rule'], cls: 'product:trap-gen-end', at: '#9' , digest: 'e7093f440c1d0392', mutants: [] },
   'lock_recover_judged@ownerless lock-list#1=EIO': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_recover_judged@ownerless lock-list#1=ENOENT': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
-  'lock_recover_only@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_recover_only@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_recover_only@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'lock_recover_only@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'lock_recover_only@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_recover_only@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
   'lock_recover_only@goneAlive restore-mkdir#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'lock_recover_only@goneAlive restore-mkdir#1=ENOENT': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
-  'lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_recover_only@goneGroupOverEmpty reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_recover_only@goneGroupOverEmpty reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'lock_release@asideGroup group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release@asideGroup group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release@asideGroup group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release_held@asideGroup group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release_held@asideGroup group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'lock_release_held@asideGroup group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
+  'lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_recover_only@goneGroupOverEmpty reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
+  'lock_recover_only@goneGroupOverEmpty reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'lock_release@asideGroup group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '8fefc6e8476d2027', mutants: [] },
+  'lock_release@asideGroup group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '8fefc6e8476d2027', mutants: [] },
+  'lock_release@asideGroup group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '8fefc6e8476d2027', mutants: [] },
+  'lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'lock_release_held@asideGroup group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'fc07e465e19c8e88', mutants: [] },
+  'lock_release_held@asideGroup group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'fc07e465e19c8e88', mutants: [] },
+  'lock_release_held@asideGroup group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'fc07e465e19c8e88', mutants: [] },
   'lock_release_own_gone@groupGone group#1=EINVAL': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_release_own_gone@groupGone group#1=EIO': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
   'lock_release_own_gone@groupGone group#1=EPERM': { kinds: ['check not run', 'rule'], cls: 'test-gap:no-answer-row', at: '#5' },
@@ -158,10 +170,10 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'product_lock_acquire@deadGroup holder-read#2=ENOENT': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
   'product_lock_acquire@deadGroup holder-relist#1=ENOENT': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
   'product_lock_acquire@deadGroup pid#1=ESRCH': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
-  'product_lock_acquire@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['rule', 'unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_acquire@emptyOwner reclaim-owner#1=EIO': { kinds: ['rule', 'unnamed'], cls: 'product:naming', at: '#8' },
+  'product_lock_acquire@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['rule', 'unnamed'], cls: 'product:naming', at: '#8' , digest: '84f9badec6582328', mutants: [] },
+  'product_lock_acquire@emptyOwner reclaim-owner#1=EIO': { kinds: ['rule', 'unnamed'], cls: 'product:naming', at: '#8' , digest: '71db55c22dff80aa', mutants: [] },
   'product_lock_acquire@emptyOwner reclaim-owner#1=ENOENT': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
-  'product_lock_acquire@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['rule', 'unnamed'], cls: 'product:naming', at: '#8' },
+  'product_lock_acquire@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['rule', 'unnamed'], cls: 'product:naming', at: '#8' , digest: 'f8299214fb632b61', mutants: [] },
   'product_lock_acquire@goneAlive end-link#1=EEXIST': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
   'product_lock_acquire@goneAlive end-link#1=EIO': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
   'product_lock_acquire@goneAlive end-link#1=ENOENT': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
@@ -175,22 +187,22 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'product_lock_acquire@goneAlive restore-rename#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'product_lock_acquire@halfPutBack pid#1=EIO': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
   'product_lock_acquire@halfPutBack pid#1=EPERM': { kinds: ['rule'], cls: 'test-gap:as-core', at: '#4' },
-  'product_lock_acquire@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_acquire@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_acquire@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_acquire@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_recover_only@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_recover_only@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_recover_only@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'product_lock_acquire@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'product_lock_acquire@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'product_lock_acquire@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
+  'product_lock_acquire@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'product_lock_recover_only@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'product_lock_recover_only@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'product_lock_recover_only@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
   'product_lock_recover_only@goneAlive restore-mkdir#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'product_lock_recover_only@goneAlive restore-mkdir#1=ENOENT': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
-  'product_lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_recover_only@goneGroupOverEmpty reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'product_lock_recover_only@goneGroupOverEmpty reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'run_lock_acquire@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'run_lock_acquire@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'run_lock_acquire@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'product_lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'product_lock_recover_only@goneGroupOverEmpty reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'product_lock_recover_only@goneGroupOverEmpty reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
+  'product_lock_recover_only@goneGroupOverEmpty reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'run_lock_acquire@emptyOwner reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'run_lock_acquire@emptyOwner reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'run_lock_acquire@emptyOwner reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
   'run_lock_acquire@goneAlive end-link#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'run_lock_acquire@goneAlive end-tmp#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'run_lock_acquire@goneAlive end-tmp#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
@@ -198,10 +210,10 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'run_lock_acquire@goneAlive restore-mkdir#1=ENOENT': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'run_lock_acquire@goneAlive restore-rename#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'run_lock_acquire@goneAlive restore-rename#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
-  'run_lock_acquire@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'run_lock_acquire@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'run_lock_acquire@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
-  'run_lock_acquire@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' },
+  'run_lock_acquire@halfPutBack reclaim-owner#1=EINVAL': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '7be953930aef957a', mutants: [] },
+  'run_lock_acquire@halfPutBack reclaim-owner#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
+  'run_lock_acquire@halfPutBack reclaim-owner#1=ESRCH': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: '1067ce3807d02abe', mutants: [] },
+  'run_lock_acquire@halfPutBack reclaim-rename#1=EIO': { kinds: ['unnamed'], cls: 'product:naming', at: '#8' , digest: 'a1fbe924d52c940c', mutants: [] },
   'run_lock_acquire@ownerlessYoung end-link#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'run_lock_acquire@ownerlessYoung end-tmp#1=EEXIST': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
   'run_lock_acquire@ownerlessYoung end-tmp#1=EIO': { kinds: ['wrong answer passed'], cls: 'test-gap:stderr', at: '#3' },
@@ -216,14 +228,14 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'run_lock_release@asideGroup reclaim-owner#1=ESRCH': { kinds: ['diff'], cls: 'test-gap:reread', at: '#7' },
   'run_lock_release@asideGroup reclaim-rename#1=EIO': { kinds: ['diff'], cls: 'test-gap:reread', at: '#7' },
   'run_lock_release@asideGroup reclaim-rename#1=ENOENT': { kinds: ['diff'], cls: 'test-gap:reread', at: '#7' },
-  'run_lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'run_lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
-  'run_lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' },
+  'run_lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'run_lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'run_lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
   // bac96e8d6's heavy table: six of the 76 rows taken out stayed red (enabler-triage-4559-pr3c3-six.md); back, as measured
   'lock_recover_only@ownerlessTemps lock-list#1=EIO': { kinds: ['diff'], cls: 'test-gap:k-order', at: 'six#1,#2' },
   'lock_recover_only@ownerlessTemps lock-list#2=EIO': { kinds: ['diff'], cls: 'test-gap:k-order', at: 'six#1,#2' },
-  'lock_recover_only@ownerlessTemps lock-list#2=ENOENT': { kinds: ['diff'], cls: 'product:answer-word', at: 'six#3,#4' },
-  'lock_recover_only@ownerlessTemps ownerless-mtime#1=ENOENT': { kinds: ['diff', 'wrong answer passed'], cls: 'product:answer-word', at: 'six#3,#4' },
+  'lock_recover_only@ownerlessTemps lock-list#2=ENOENT': { kinds: ['diff'], cls: 'product:answer-word', at: 'six#3,#4' , digest: '5c9ac2f4aced76c7', mutants: [] },
+  'lock_recover_only@ownerlessTemps ownerless-mtime#1=ENOENT': { kinds: ['diff', 'wrong answer passed'], cls: 'product:answer-word', at: 'six#3,#4' , digest: '300d94d1f4e8546e', mutants: ['result'] },
   'run_lock_acquire@inherited gone-lstat#1=EIO': { kinds: ['diff', 'unnamed'], cls: 'test-gap:js-unreached', at: 'six#5,#6' },
   'run_lock_acquire@inherited gone-lstat#1=ENOENT': { kinds: ['diff'], cls: 'test-gap:js-unreached', at: 'six#5,#6' },
 };
@@ -246,5 +258,31 @@ export function sceneOpenDiff(
     if ((got[c] ?? 0) !== want)
       out.push(`count: ${c}: ${got[c] ?? 0}, pinned ${want}`);
   }
+  return out;
+}
+
+/** A verdict line without what changes from run to run (a pid: a number of 3 to 7 digits; the generation's 12 and DEAD's 10 stay). */
+export const normalizeVerdictLine = (l: string): string => l.replace(/(?<![0-9])[0-9]{3,7}(?![0-9])/g, '<n>');
+/** The digest of a whole verdict (its lines normalized, in order): sha256, 16 hex. */
+export const verdictDigest = (v: readonly string[]): string =>
+  crypto
+    .createHash('sha256')
+    .update(v.map(normalizeVerdictLine).join('\n'))
+    .digest('hex')
+    .slice(0, 16);
+/** The kinds of a verdict: the text before each line's first ':' (sorted, once each). */
+export const verdictKinds = (v: readonly string[]): string[] => [...new Set(v.map((l) => l.split(':')[0].trim()))].sort();
+/**
+ * What differs between a scene row's verdict and the list (empty when it agrees): a row not listed must be green; a
+ * listed row's kinds must be the listed ones; a product:* row's digest and passed mutants too.
+ */
+export function sceneOpenMatch(key: string, v: readonly string[], open: Readonly<Record<string, SceneOpen>> = SCENE_OPEN): string[] {
+  const o = open[key];
+  const out: string[] = [];
+  const kinds = verdictKinds(v);
+  if (JSON.stringify(kinds) !== JSON.stringify(o?.kinds ?? [])) out.push(`kinds: ${JSON.stringify(kinds)}, listed ${JSON.stringify(o?.kinds ?? [])}`);
+  if (o?.digest !== undefined && verdictDigest(v) !== o.digest) out.push(`digest: ${verdictDigest(v)}, listed ${o.digest}`);
+  const mutants = [...new Set(v.filter((l) => l.startsWith('wrong answer passed: ')).map((l) => l.slice('wrong answer passed: '.length)))].sort();
+  if (o?.mutants !== undefined && JSON.stringify(mutants) !== JSON.stringify(o.mutants)) out.push(`mutants: ${JSON.stringify(mutants)}, listed ${JSON.stringify(o.mutants)}`);
   return out;
 }

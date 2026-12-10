@@ -1910,22 +1910,27 @@ export function sceneRun(entry: string, name = ''): Run {
   if (!x) sceneRuns.set(k, (x = runBashScene(name ? G1_SCENES[entry][name] : BASH_SCENARIOS[entry], discoverySpec())));
   return x;
 }
-const resolvedRuns = new Map<string, Run>();
-/**
- * The entry's run without a fault (cached per entry): its own scene's answer and disk, and the reaches of all its scenes
- * (G1, PR-3c-3) — a point its own scene reaches keeps its own count (the rows' judgements read it), one only another
- * scene reaches has the largest count of those.
- */
+/** The entry's run without a fault (cached per entry): its own scene's (BASH_SCENARIOS) — the same run as sceneRun(entry). */
 export function resolvedRun(entry: string): Run {
-  let x = resolvedRuns.get(entry);
-  if (!x) {
-    const own = sceneRun(entry);
-    const reach = new Map(own.reach);
+  return sceneRun(entry);
+}
+const unionReaches = new Map<string, Map<string, number>>();
+/**
+ * G1 (PR-3c-3): the points all the entry's scenes reach (its own and its G1_SCENES) — a point its own scene reaches keeps
+ * its own count, one only another scene reaches has the largest count of those. Read by the G1 ratchets only (the
+ * table's UNREACHED_FIXED and the G1 test); every other reader takes the own scene's reach (resolvedRun), whose rows
+ * run on that scene (review r1: a union read there would make rows that never reach their point).
+ */
+export function unionReach(entry: string): Map<string, number> {
+  let reach = unionReaches.get(entry);
+  if (!reach) {
+    const own = sceneRun(entry).reach;
+    reach = new Map(own);
     for (const [name] of scenesOf(entry).slice(1))
-      for (const [p, n] of sceneRun(entry, name).reach) if (!own.reach.has(p)) reach.set(p, Math.max(n, reach.get(p) ?? 0));
-    resolvedRuns.set(entry, (x = { ...own, reach }));
+      for (const [p, n] of sceneRun(entry, name).reach) if (!own.has(p)) reach.set(p, Math.max(n, reach.get(p) ?? 0));
+    unionReaches.set(entry, reach);
   }
-  return x;
+  return reach;
 }
 /** The scene stopped where the entry is called (fault_on): the disk the entry was given (redirect 25 (1), 'pre'). */
 const preRuns = new Map<string, Run>();

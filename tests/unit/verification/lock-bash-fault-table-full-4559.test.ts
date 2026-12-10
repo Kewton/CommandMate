@@ -12,7 +12,7 @@ import { BASH_SCENARIOS, heavyOnlyRuleIds, REPO, runRow } from './lock-bash-faul
 import { CENSUS, HEAVY_REGISTRY } from './lock-bash-fault-registry-4559';
 import { addCensus, censusDiff, censusTable, effectiveRules, registryDiff, rowKey, rowVerdict, sceneRows, tableRows, type CensusAcc } from './lock-bash-fault-table-4559';
 import { SCENE_COUNT } from './lock-bash-fault-g1-4559.oracle';
-import { SCENE_OPEN, SCENE_OPEN_COUNT } from './lock-bash-fault-g1-open-4559';
+import { SCENE_OPEN, SCENE_OPEN_COUNT, sceneOpenMatch } from './lock-bash-fault-g1-open-4559';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
@@ -75,7 +75,7 @@ describe.runIf(FULL)('#4559 PR-3c-3 G1: the scenes’ rows (every k)', () => {
       const x = runRow(r);
       const v = rowVerdict(r, x);
       VERDICTS.push({ row: key, verdict: v, bash: x.bash, checked: x.checked });
-      // green, or red exactly as SCENE_OPEN lists it (the kinds of its verdict)
-      expect([...new Set(v.map((l) => l.split(':')[0].trim()))].sort(), JSON.stringify({ verdict: v, bash: x.bash })).toEqual(SCENE_OPEN[key]?.kinds ?? []);
+      // green, or red exactly as SCENE_OPEN lists it (the kinds of its verdict; a product:* row's digest and passed mutants too)
+      expect(sceneOpenMatch(key, v), JSON.stringify({ verdict: v, bash: x.bash })).toEqual([]);
     });
 });

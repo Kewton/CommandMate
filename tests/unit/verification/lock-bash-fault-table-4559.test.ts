@@ -12,7 +12,7 @@ import path from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { enumerate, ENUM_FILES } from './lock-bash-fault-enum-4559';
-import { BASH_SCENARIOS, definedRuleIds, heavyOnlyRuleIds, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow } from './lock-bash-fault-rows-4559';
+import { BASH_SCENARIOS, definedRuleIds, heavyOnlyRuleIds, ENUM, KNOWN_DIVERGENCE, REPO, resolvedRun, rowsOf, runRow, unionReach } from './lock-bash-fault-rows-4559';
 import { CENSUS, HEAVY_REGISTRY, REGISTRY } from './lock-bash-fault-registry-4559';
 import {
   BASH_ONLY,
@@ -269,7 +269,7 @@ const UNREACHED_FIXED: Readonly<Record<string, readonly string[]>> = {
 describe('#4559 the bash fault table: completeness (design §3)', () => {
   it('(b) G1 ratchet: the unreached (entry, point) pairs per entry are the fixed set (401); negative controls: a scene taken away, a count too high', () => {
     const e = ENUM();
-    const now = unreachedAll(e, BASH_SCENARIOS, (entry) => resolvedRun(entry).reach);
+    const now = unreachedAll(e, BASH_SCENARIOS, (entry) => unionReach(entry));
     const dir = path.join(REPO, 'dev-reports');
     if (fs.existsSync(dir)) {
       const lines = Object.entries(now).map(([k, v]) => `| ${k} | ${v.length} | ${v.join(', ')} |`);
@@ -281,7 +281,7 @@ describe('#4559 the bash fault table: completeness (design §3)', () => {
     expect(ratchet(now, UNREACHED_FIXED)).toEqual([]);
     expect(Object.values(UNREACHED_FIXED).reduce((a, b) => a + b.length, 0)).toBe(186);
     // a scene that reaches nothing (taken away): its entry's set grows, the points named
-    const lost = unreachedAll(e, BASH_SCENARIOS, (entry) => (entry === 'lock_release' ? new Map() : resolvedRun(entry).reach));
+    const lost = unreachedAll(e, BASH_SCENARIOS, (entry) => (entry === 'lock_release' ? new Map() : unionReach(entry)));
     expect(ratchet(lost, UNREACHED_FIXED)).toEqual([expect.stringMatching(/^more unreached: lock_release: \+/)]);
     // a point the fixed set has that is reached now: asks to take it out
     expect(ratchet(now, { ...UNREACHED_FIXED, lock_hand_off: [...UNREACHED_FIXED.lock_hand_off, 'neg-x'] })).toEqual(['take out of the fixed set: lock_hand_off: -neg-x']);
