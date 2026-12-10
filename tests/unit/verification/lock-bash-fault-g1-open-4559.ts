@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import { HOST } from './lock-env-axes-4559-harness';
 
 /**
  * #4559 PR-3c-3 (G1, decision 4): the heavy table's scene rows (sceneRows) that are red today, each with the kinds of
@@ -24,7 +27,9 @@ import crypto from 'node:crypto';
  * both the constants and this list changed, which a review sees. A product:* row (#4817) is pinned further, to its
  * verdict's digest and the mutants that passed (sceneOpenMatch): measured twice (the heavy table at a26811e45 and
  * bac96e8d6, and a run of those 73 rows at the review r1 fix), the same text each time, so no row is held at its
- * kinds only.
+ * kinds only. Review r2: the digest drops only what is known to change from run to run, by name (normalizeVerdictLine:
+ * the host, the temp and home paths, a live pid, a time); all 73 were taken again with it (a run of the 73 rows at the
+ * r2 fix; the six deadAside rows changed, their verdicts holding this machine's host name).
  */
 export type SceneOpenClass =
   | 'test-gap:as-core'
@@ -140,9 +145,9 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'lock_release@asideGroup group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '8fefc6e8476d2027', mutants: [] },
   'lock_release@asideGroup group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '8fefc6e8476d2027', mutants: [] },
   'lock_release@asideGroup group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '8fefc6e8476d2027', mutants: [] },
-  'lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
-  'lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
-  'lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '2cf8b0d1cbdd6c6d', mutants: [] },
+  'lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '2cf8b0d1cbdd6c6d', mutants: [] },
+  'lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '2cf8b0d1cbdd6c6d', mutants: [] },
   'lock_release_held@asideGroup group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'fc07e465e19c8e88', mutants: [] },
   'lock_release_held@asideGroup group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'fc07e465e19c8e88', mutants: [] },
   'lock_release_held@asideGroup group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'fc07e465e19c8e88', mutants: [] },
@@ -228,9 +233,9 @@ export const SCENE_OPEN: Readonly<Record<string, SceneOpen>> = {
   'run_lock_release@asideGroup reclaim-owner#1=ESRCH': { kinds: ['diff'], cls: 'test-gap:reread', at: '#7' },
   'run_lock_release@asideGroup reclaim-rename#1=EIO': { kinds: ['diff'], cls: 'test-gap:reread', at: '#7' },
   'run_lock_release@asideGroup reclaim-rename#1=ENOENT': { kinds: ['diff'], cls: 'test-gap:reread', at: '#7' },
-  'run_lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
-  'run_lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
-  'run_lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: 'a481bcbdcf961fdb', mutants: [] },
+  'run_lock_release_as_head@deadAside group#1=EINVAL': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '2cf8b0d1cbdd6c6d', mutants: [] },
+  'run_lock_release_as_head@deadAside group#1=EIO': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '2cf8b0d1cbdd6c6d', mutants: [] },
+  'run_lock_release_as_head@deadAside group#1=EPERM': { kinds: ['diff'], cls: 'product:js-group-check', at: '#10' , digest: '2cf8b0d1cbdd6c6d', mutants: [] },
   // bac96e8d6's heavy table: six of the 76 rows taken out stayed red (enabler-triage-4559-pr3c3-six.md); back, as measured
   'lock_recover_only@ownerlessTemps lock-list#1=EIO': { kinds: ['diff'], cls: 'test-gap:k-order', at: 'six#1,#2' },
   'lock_recover_only@ownerlessTemps lock-list#2=EIO': { kinds: ['diff'], cls: 'test-gap:k-order', at: 'six#1,#2' },
@@ -261,8 +266,47 @@ export function sceneOpenDiff(
   return out;
 }
 
-/** A verdict line without what changes from run to run (a pid: a number of 3 to 7 digits; the generation's 12 and DEAD's 10 stay). */
-export const normalizeVerdictLine = (l: string): string => l.replace(/(?<![0-9])[0-9]{3,7}(?![0-9])/g, '<n>');
+/** The host name (HOST), the temp and home directories, by their names in a verdict (this machine's; longest first). */
+const NAMED_PLACES: ReadonlyArray<readonly [string, string]> = (
+  [
+    [HOST, '<host>'],
+    ...[os.tmpdir(), os.homedir()].flatMap((d, i) => {
+      const tag = i === 0 ? '<tmp>' : '<home>';
+      let real = d;
+      try {
+        real = fs.realpathSync(d);
+      } catch {
+        /* the path as given */
+      }
+      return [...new Set([d, real])].map((x) => [x, tag] as const);
+    }),
+  ] as Array<readonly [string, string]>
+)
+  .filter(([v]) => v.length > 1)
+  .sort((a, b) => b[0].length - a[0].length);
+/**
+ * Review r2 (b 2, a 1 / b 3): a verdict line without what is known to change from run to run, each by its name — no
+ * number is hidden for being a number:
+ *   the host name (HOST, the harness's: a record prepare wrote keeps it raw, e.g. deadAside's owner#host) → <host>
+ *   the temp and home directories (os.tmpdir(), os.homedir(), real paths too) → <tmp>, <home>
+ *   a live pid where a pid is written (`#pid: `, `#pgid: `, `pid=`, `.tmp.`): 1 to 7 digits (pid_max is 4194304) → <pid>;
+ *     DEAD (2147480001, 10 digits) is the scene's fixed value and stays
+ *   a time: an ISO-8601 instant, or the digits of a time field (`#at: `, `#acquiredAt: `, …: 10 digits or more) → <t>
+ * Every other number stays (an exit code, a count, the generation's 12 digits, the grace's 600000).
+ */
+export const normalizeVerdictLine = (l: string): string => {
+  let x = l;
+  for (const [v, tag] of NAMED_PLACES)
+    x = tag === '<host>' ? x.replace(new RegExp(`(?<![A-Za-z0-9.-])${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9-])`, 'g'), tag) : x.split(v).join(tag);
+  // a field's change `<path>#<field>: <before> -> <after>`: both sides
+  const field = (names: string, value: RegExp, tag: string) => (y: string): string =>
+    y.replace(new RegExp(`(#(?:${names}): )([^\\s",]+)( -> )([^\\s",]+)`, 'g'), (_m, a: string, b: string, arrow: string, c: string) => `${a}${value.test(b) ? tag : b}${arrow}${value.test(c) ? tag : c}`);
+  const pids = field('pid|pgid', /^[0-9]{1,7}$/, '<pid>');
+  const times = field('at|acquiredAt|createdAt|doneAt|lstart|mtime', /^[0-9]{10,}$/, '<t>');
+  return times(pids(x))
+    .replace(/(\bpid=|\.tmp\.)[0-9]{1,7}(?![0-9])/g, '$1<pid>')
+    .replace(/\b[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?/g, '<t>');
+};
 /** The digest of a whole verdict (its lines normalized, in order): sha256, 16 hex. */
 export const verdictDigest = (v: readonly string[]): string =>
   crypto

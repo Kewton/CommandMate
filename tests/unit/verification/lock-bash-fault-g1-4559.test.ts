@@ -21,9 +21,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineTableTest, type TableRow } from '../../helpers/table-test';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '../../helpers/real-shell-budget';
 import { ENUM_FILES } from './lock-bash-fault-enum-4559';
+import { HOST } from './lock-env-axes-4559-harness';
 import { BASH_SCENARIOS, ENUM, REPO, resolvedRun, sceneRun, scenesOf as entryScenes, unionReach } from './lock-bash-fault-rows-4559';
 import { rowKey, sceneRows, tableRows } from './lock-bash-fault-table-4559';
-import { SCENE_OPEN, SCENE_OPEN_AT, SCENE_OPEN_BY_CLASS, SCENE_OPEN_COUNT, sceneOpenDiff, sceneOpenMatch, verdictDigest, type SceneOpen } from './lock-bash-fault-g1-open-4559';
+import { SCENE_OPEN, SCENE_OPEN_AT, SCENE_OPEN_BY_CLASS, SCENE_OPEN_COUNT, sceneOpenDiff, normalizeVerdictLine, sceneOpenMatch, verdictDigest, type SceneOpen } from './lock-bash-fault-g1-open-4559';
 import { G1_ENTRIES, G1_KINDS, MUTATIONS, NORMAL_ROWS, SCENE_COUNT, g1TableOracle, staticPoints, type Mutation } from './lock-bash-fault-g1-4559.oracle';
 
 vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
@@ -275,17 +276,30 @@ interface SceneReach {
   name: string;
   reach: ReadonlySet<string>;
 }
-const scenesOf = (entry: string): SceneReach[] => entryScenes(entry).map(([name]) => ({ name: name || 'own', reach: new Set(sceneRun(entry, name).reach.keys()) }));
+const sceneReaches = new Map<string, SceneReach[]>();
+const scenesOf = (entry: string): SceneReach[] => {
+  const got = sceneReaches.get(entry) ?? entryScenes(entry).map(([name]) => ({ name: name || 'own', reach: new Set(sceneRun(entry, name).reach.keys()) }));
+  sceneReaches.set(entry, got);
+  return got;
+};
 const unionOf = (scenes: readonly SceneReach[]): Set<string> => new Set(scenes.flatMap((s) => [...s.reach]));
 /** The mark a reason puts after `<entry>@<scene>` when every heavy-table row of that scene at the point is in SCENE_OPEN. */
 export const OPEN_ONLY = '（FULL・SCENE_OPEN）';
 /** Whether a reason's entry tries the point: `scene` and `marked` when the reason names `<entry>@<scene>[OPEN_ONLY]`. */
 export type TriedAt = (entry: string, point: string, scene?: string, marked?: boolean) => boolean;
 /** The heavy table's rows of one G1 scene at one point (sceneRows: the points its entry's own scene does not reach). */
-const sceneRowKeys = (entry: string, scene: string, point: string): string[] =>
-  sceneRows('all')
-    .filter((r) => r.entry === entry && r.scene === scene && r.point === point)
-    .map(rowKey);
+let sceneRowIndex: Map<string, string[]> | undefined;
+/** Review r2 (b 1): sceneRows('all') is built once, keyed by `<entry>@<scene> <point>` — no rebuild per check. */
+const sceneRowKeys = (entry: string, scene: string, point: string): string[] => {
+  if (sceneRowIndex === undefined) {
+    sceneRowIndex = new Map();
+    for (const r of sceneRows('all')) {
+      const at = `${r.entry}@${r.scene} ${r.point}`;
+      sceneRowIndex.set(at, [...(sceneRowIndex.get(at) ?? []), rowKey(r)]);
+    }
+  }
+  return sceneRowIndex.get(`${entry}@${scene} ${point}`) ?? [];
+};
 /** Every row of the scene at the point is in the open list (red, classed): the scene's rows judge nothing there yet. */
 const openOnly = (open: Readonly<Record<string, unknown>>, entry: string, scene: string, point: string): boolean => {
   const keys = sceneRowKeys(entry, scene, point);
@@ -536,5 +550,35 @@ describe('#4559 PR-3c-3 G1: the open scene rows are classed, and each class’s 
     // a row not listed must be green; a listed one green is red
     expect(sceneOpenMatch('lock_release@asideGroup neg-g1#1=EIO', other)).toEqual(['kinds: ["diff"], listed []']);
     expect(sceneOpenMatch(product, [])).toContain(`kinds: [], listed ${JSON.stringify(SCENE_OPEN[product].kinds)}`);
+  });
+  it('review r2 (b 2, a 1): the digest drops the host, the temp and home paths, a live pid and a time — each by its name', () => {
+    const host = HOST;
+    const tmp = os.tmpdir();
+    expect(normalizeVerdictLine(`locks/<name>.lock.gone-*/owner#host: ${host} -> none`)).toBe('locks/<name>.lock.gone-*/owner#host: <host> -> none');
+    expect(normalizeVerdictLine(`${tmp}/locks/x.lock`)).toBe('<tmp>/locks/x.lock');
+    // HOME and TMPDIR may be the same private directory: then the longer or the first name is used
+    expect(['<home>/x', '<tmp>/x']).toContain(normalizeVerdictLine(`${os.homedir()}/x`));
+    expect(normalizeVerdictLine('"locks/<name>.lock/owner#pid: 4194304 -> 81234","locks/<name>.lock/owner#pgid: none -> 77"')).toBe(
+      '"locks/<name>.lock/owner#pid: <pid> -> <pid>","locks/<name>.lock/owner#pgid: none -> <pid>"',
+    );
+    expect(normalizeVerdictLine('owner.tmp.4242 pid=99')).toBe('owner.tmp.<pid> pid=<pid>');
+    expect(normalizeVerdictLine('owner#at: 1765400000000 -> 2026-12-11T02:40:00.123Z')).toBe('owner#at: <t> -> <t>');
+    // the digest of a verdict that differs only there is the same (another machine, another TMPDIR, another run)
+    expect(verdictDigest([`owner#host: ${host} -> none`, `${tmp}/a pid=1234`])).toBe(verdictDigest(['owner#host: <host> -> none', '<tmp>/a pid=<pid>']));
+  });
+  it('control (r2, a 1 / b 3): a number that means something is not dropped — a change in it changes the digest', () => {
+    for (const [a, b] of [
+      ['diff: bash rc125|null|[] js rc126|null|[]', 'diff: bash rc125|null|[] js rc127|null|[]'],
+      ['grace 600000', 'grace 600001'],
+      ['locks/<name>.queue/000000000001: none -> file', 'locks/<name>.queue/000000000002: none -> file'],
+      // DEAD (10 digits) is the scene's fixed pid, not a live one
+      ['owner#pid: 2147480001 -> none', 'owner#pid: 2147480002 -> none'],
+      ['owner#pid: 123 -> none count 4321', 'owner#pid: 123 -> none count 4322'],
+      // the host's name inside another word is that word
+      [`x${HOST}y`, `x${HOST}z`],
+    ])
+      expect(verdictDigest([a]), `${a} / ${b}`).not.toBe(verdictDigest([b]));
+    expect(normalizeVerdictLine('owner#pid: 2147480001 -> none')).toBe('owner#pid: 2147480001 -> none');
+    expect(normalizeVerdictLine('grace 600000 rc125')).toBe('grace 600000 rc125');
   });
 });
