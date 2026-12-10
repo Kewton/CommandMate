@@ -10,6 +10,7 @@
 - CLAUDE.md は brief overview のみ。各 module 説明は **1 行 100 文字以内** を厳守
 - `Issue #N で…追加` のような履歴 narrative を CLAUDE.md に append しない。履歴は git log / CHANGELOG / PR description で辿る
 - docs/module-reference.md も append-only で肥大化させない（既存行の更新を優先する）
+- docs/module-reference.md の上限は `tests/unit/docs/module-reference-size-guard-3754.test.ts` が固定する
 - 違反すると CI でブロックされる（`## 品質担保` の CLAUDE.md size check 参照）
 
 ---
