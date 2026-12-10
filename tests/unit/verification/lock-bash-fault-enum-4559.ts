@@ -12,11 +12,21 @@
  *  - values (R3): EIO ∪ the errnos the observer's arms name (following the observers it wraps) ∪ the calling function's
  *    errnos ∪ ESRCH/EPERM for kill -0
  * `source` may replace a file's text (the negative controls of §3 (f) / (i)).
+ *
+ * #4559 PR-3c-2: `opts.handoff` (G2) enumerates verify-run.sh's gate under the lock too — from `# --- a gate under the
+ * machine-wide lock` to `# --- built-in env-clean` (run_gate_handoff, lock_publish_group, rga_handoff_fail,
+ * lock_handoff_wait: their observation points handoff-group / handoff-signal / handoff-watch / release-owner and the raw
+ * `kill` / `ps -o pgid=` lines); nothing of it is left out. Without it the default's entries, sites, points and values
+ * are as before; its `raw` gains the two new raw kinds (`kill`, `ps-pgid`) wherever they are in the lock's section too.
+ * The other users of a function are read from the working tree over the files git tracks (scripts/, .claude/skills/: P3;
+ * the index read, not `git grep`): a tree without .git or index, or no user of any function, throws (an enumeration
+ * never loses its entries silently).
  */
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/** G2 (PR-3c-2): verify-run.sh's gate under the lock — the section after the lock's, enumerated with `opts.handoff`. */
+export const HANDOFF_SECTION = { from: '# --- a gate under the machine-wide lock', to: '# --- built-in env-clean' } as const;
 export const ENUM_FILES = {
   core: '.claude/skills/cmate-verify/scripts/verify-run.sh',
   ml: 'scripts/lib/machine-lock.sh',
@@ -59,6 +69,8 @@ export interface Enumeration {
   raw: Array<[string, number, string, string]>;
   loops: Array<[string, number, string, string]>;
   armsByObserver: Record<string, string[]>;
+  /** (site) → the observer the point is given to (`lock_obs_pgid`, `lock_obs_mkdir`, …) */
+  siteOps: Map<string, string>;
 }
 export const siteKey = (s: Site): string => s.join('|');
 
@@ -77,6 +89,9 @@ const RAW: Array<[string, RegExp]> = [
   ['tr', /\btr\s/],
   ['test-f', /\[ -[fde] /],
   ['shasum', /\b(?:shasum|sha256sum)\b/],
+  // G2 (PR-3c-2): a signal sent raw, and a group read without lock_obs_pgid
+  ['kill', /(?:^|[;&|(\s])kill\s/],
+  ['ps-pgid', /\bps\s+(?:-[A-Za-z]+\s+)*-o\s*pgid=/],
 ];
 const DEF = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\(\) *\{/;
 const EVAL = /eval "([A-Za-z_][A-Za-z0-9_]*)\(\) \$\(declare -f ([A-Za-z_][A-Za-z0-9_]*)/;
@@ -103,37 +118,108 @@ const uniqSorted = <T extends unknown[]>(xs: T[]): T[] => {
   return [...seen.values()].sort(cmp);
 };
 
-export function enumerate(repo: string, source: Partial<Record<string, string>> = {}): Enumeration {
+/**
+ * P3 (PR-3c-2, r1): the paths git tracks (what `git ls-files` lists), read from the checkout's index without running git
+ * (`.git` a directory, or a file `gitdir: <dir>` of a worktree). Versions 2 and 3 of the index. Throws when there is no
+ * `.git`, no index, an index that is not one, or one of another version (r2 S-4: version 4's compressed paths are not
+ * read — never quietly another set).
+ */
+export function trackedFiles(repo: string): Set<string> {
+  const dotGit = path.join(repo, '.git');
+  if (!fs.existsSync(dotGit)) throw new Error(`enumerate: ${repo} has no .git (not a checkout: the users of a function cannot be read)`);
+  let gitDir = dotGit;
+  if (fs.statSync(dotGit).isFile()) {
+    const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+    if (!m) throw new Error(`enumerate: ${dotGit} names no gitdir`);
+    gitDir = path.resolve(repo, m[1].trim());
+  }
+  const index = path.join(gitDir, 'index');
+  if (!fs.existsSync(index)) throw new Error(`enumerate: ${index} is missing (the tracked files cannot be read)`);
+  const b = fs.readFileSync(index);
+  if (b.length < 12 || b.toString('latin1', 0, 4) !== 'DIRC') throw new Error(`enumerate: ${index} is not a git index`);
+  const version = b.readUInt32BE(4);
+  if (version !== 2 && version !== 3) throw new Error(`enumerate: ${index} is an index of version ${version} (2 and 3 are read)`);
+  const count = b.readUInt32BE(8);
+  const out = new Set<string>();
+  let off = 12;
+  for (let i = 0; i < count; i++) {
+    const start = off;
+    const flags = b.readUInt16BE(off + 60);
+    off += 62;
+    if (version >= 3 && flags & 0x4000) off += 2;
+    const nul = b.indexOf(0, off);
+    if (nul < 0) throw new Error(`enumerate: ${index} ends inside an entry`);
+    out.add(b.toString('utf8', off, nul));
+    off = start + Math.ceil((nul - start + 1) / 8) * 8;
+    if (off > b.length) throw new Error(`enumerate: ${index} ends inside an entry`);
+  }
+  return out;
+}
+
+/**
+ * P3 (PR-3c-2): the files under scripts/ and .claude/skills/ that name `n` as a word — what `git grep -l -w n -- scripts
+ * .claude/skills` answered: the files git tracks there (trackedFiles; r1: an untracked file is not read), read from the
+ * working tree. Throws when the tree has no .git or index, a root is missing, or git tracks nothing there.
+ */
+export function usersOf(repo: string): (n: string) => string[] {
+  const tracked = trackedFiles(repo);
+  const files: Array<[string, string]> = [];
+  for (const root of ['scripts', '.claude/skills']) {
+    if (!fs.existsSync(path.join(repo, root))) throw new Error(`enumerate: ${root}/ is missing under ${repo}`);
+    for (const r of [...tracked].filter((f) => f.startsWith(`${root}/`)).sort()) {
+      const f = path.join(repo, r);
+      if (!fs.existsSync(f) || !fs.statSync(f).isFile()) continue;
+      const t = fs.readFileSync(f);
+      if (!t.includes(0)) files.push([r, t.toString('utf8')]);
+    }
+  }
+  if (!files.length) throw new Error(`enumerate: git tracks no file under scripts/ or .claude/skills/ of ${repo}`);
+  return (n: string): string[] => {
+    const re = new RegExp(`(?:^|[^A-Za-z0-9_])${escape(n)}(?![A-Za-z0-9_])`);
+    return files.filter(([, t]) => re.test(t)).map(([r]) => r);
+  };
+}
+
+export function enumerate(repo: string, source: Partial<Record<string, string>> = {}, opts: { handoff?: boolean } = {}): Enumeration {
   const text = (rel: string): string => source[rel] ?? fs.readFileSync(path.join(repo, rel), 'utf8');
-  const cache = new Map<string, { L: string[]; lo: number; hi: number }>();
-  const lines = (rel: string): { L: string[]; lo: number; hi: number } => {
+  const cache = new Map<string, { L: string[]; lo: number; hi: number; spans: Array<[number, number]> }>();
+  const lines = (rel: string): { L: string[]; lo: number; hi: number; spans: Array<[number, number]> } => {
     const hit = cache.get(rel);
     if (hit) return hit;
     const L = text(rel).split('\n');
     let lo = 0;
     let hi = L.length;
+    const spans: Array<[number, number]> = [];
     if (rel === CORE) {
       lo = L.findIndex((l) => l.startsWith('# --- machine-wide gate lock'));
       hi = L.findIndex((l) => l.startsWith('# --- gate execution'));
-    }
-    const v = { L, lo, hi };
+      spans.push([lo, hi]);
+      if (opts.handoff) {
+        const lo2 = L.findIndex((l) => l.startsWith(HANDOFF_SECTION.from));
+        const hi2 = L.findIndex((l) => l.startsWith(HANDOFF_SECTION.to));
+        if (lo2 < 0 || hi2 < lo2) throw new Error('enumerate: the gate under the lock (HANDOFF_SECTION) is not in verify-run.sh');
+        spans.push([lo2, hi2]);
+      }
+    } else spans.push([lo, hi]);
+    const v = { L, lo, hi, spans };
     cache.set(rel, v);
     return v;
   };
   const defs: Def[] = [];
   for (const [key, rel] of Object.entries(ENUM_FILES)) {
-    const { L, lo, hi } = lines(rel);
-    for (let i = lo; i < hi; i++) {
-      const m = DEF.exec(L[i]);
-      if (m) {
-        const ind = m[1];
-        let j = i + 1;
-        while (j < hi && L[j] !== `${ind}}`) j++;
-        defs.push({ name: m[2], file: rel, start: i + 1, end: j + 1, indent: ind.length, ctx: key === 'core' ? 'core' : 'ml', aliasOf: null });
+    const { L, spans } = lines(rel);
+    for (const [lo, hi] of spans)
+      for (let i = lo; i < hi; i++) {
+        const m = DEF.exec(L[i]);
+        if (m) {
+          const ind = m[1];
+          let j = i + 1;
+          while (j < hi && L[j] !== `${ind}}`) j++;
+          defs.push({ name: m[2], file: rel, start: i + 1, end: j + 1, indent: ind.length, ctx: key === 'core' ? 'core' : 'ml', aliasOf: null });
+        }
+        const e = EVAL.exec(L[i]);
+        if (e) defs.push({ name: e[1], file: rel, start: i + 1, end: i + 1, indent: -1, ctx: 'ml', aliasOf: e[2] });
       }
-      const e = EVAL.exec(L[i]);
-      if (e) defs.push({ name: e[1], file: rel, start: i + 1, end: i + 1, indent: -1, ctx: 'ml', aliasOf: e[2] });
-    }
   }
   const body = (d: Def): Array<[number, string]> => {
     const { L } = lines(d.file);
@@ -226,19 +312,13 @@ export function enumerate(repo: string, source: Partial<Record<string, string>> 
   const core = lines(CORE);
   const outside = [...core.L.slice(0, core.lo), ...core.L.slice(core.hi)].join('\n');
   const grepCache = new Map<string, string[]>();
+  const walk = usersOf(repo);
   const users = (n: string): string[] => {
     const hit = grepCache.get(n);
     if (hit) return hit;
-    let out = '';
-    try {
-      out = execFileSync('git', ['grep', '-l', '-w', n, '--', 'scripts', '.claude/skills'], { cwd: repo, encoding: 'utf8' });
-    } catch {
-      out = '';
-    }
     const fileSet = new Set<string>(Object.values(ENUM_FILES));
-    const v = out
-      .split(/\s+/)
-      .filter((x) => x && !fileSet.has(x) && !x.startsWith('.claude/skills/cmate-verify/'))
+    const v = walk(n)
+      .filter((x) => !fileSet.has(x) && !x.startsWith('.claude/skills/cmate-verify/'))
       .sort();
     grepCache.set(n, v);
     return v;
@@ -250,6 +330,8 @@ export function enumerate(repo: string, source: Partial<Record<string, string>> 
     const pub = u.length > 0 || (d.file === CORE && new RegExp(`\\b${escape(d.name)}\\b`).test(outside));
     if (pub) entries.push([d, d.file === CORE ? 'core' : 'ml', u]);
   }
+  // P3: a walk that found no user of any function read nothing (a tree without its scripts): red, never no entries
+  if (![...grepCache.values()].some((v) => v.length > 0)) throw new Error('enumerate: no function of the four files has a user under scripts/ or .claude/skills/');
   const closure = (d: Def, ctx: string): Def[] => {
     const seen = new Map<string, Def>([[key(d), d]]);
     const todo = [d];
@@ -316,6 +398,8 @@ export function enumerate(repo: string, source: Partial<Record<string, string>> 
   const sites: Site[] = uniqSorted(defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.sites ?? []).map((s) => [base(d.file), s.line, d.name, s.point] as Site)));
   const points = [...new Set([...sites.map((s) => s[3]), ...dyn.flatMap((r) => r.resolved.map((p) => p[0]))])].sort();
   const seams = [...new Set(defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.seams ?? []).map((s) => s.seam)))].sort();
+  const siteOps = new Map<string, string>();
+  for (const d of defs) if (d.indent >= 0) for (const st of info.get(key(d))?.sites ?? []) siteOps.set(siteKey([base(d.file), st.line, d.name, st.point]), st.op);
   const armsByObserver: Record<string, string[]> = {};
   for (const d of defs) if (d.indent === 0 && (d.name.startsWith('lock_obs_') || d.name === 'lock_rmdir_errno')) armsByObserver[d.name] = [...obsErrnos(d)].sort();
   return {
@@ -334,6 +418,7 @@ export function enumerate(repo: string, source: Partial<Record<string, string>> 
       defs.filter((d) => d.indent >= 0).flatMap((d) => (info.get(key(d))?.loops ?? []).map((x) => [base(d.file), x.line, d.name, x.kind] as [string, number, string, string])),
     ),
     armsByObserver,
+    siteOps,
   };
 }
 
