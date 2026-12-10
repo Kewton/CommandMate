@@ -729,7 +729,9 @@ describe('#4559 r6 C7-I2: a root whose realpath is not resolved (unknown or abse
     expect(withRoot(root, () => r.release())).toBe('released');
   });
 
-  it.skipIf(process.getuid?.() === 0)('on the real filesystem: a CM_VERIFY_LOCK_ROOT that does not exist (and cannot be made) — not taken, named, no chain made', () => {
+  // #4559 PR-3c-2 (the human's approval, design §2.8): never skipped — as root the 0555 directory takes a mkdir, the row
+  // cannot be made, and it is red (the precondition below says so) instead of passing silently
+  it('on the real filesystem: a CM_VERIFY_LOCK_ROOT that does not exist (and cannot be made) — not taken, named, no chain made', () => {
     const base = freshRoot('i2-fs');
     const ro = path.join(base, 'ro');
     fs.mkdirSync(ro);
@@ -739,6 +741,14 @@ describe('#4559 r6 C7-I2: a root whose realpath is not resolved (unknown or abse
     fs.chmodSync(ro, 0o555);
     const warnings: string[] = [];
     try {
+      const probe = path.join(ro, 'probe');
+      let made = true;
+      try {
+        fs.mkdirSync(probe);
+      } catch {
+        made = false;
+      }
+      expect(made, 'the 0555 directory refuses a mkdir (as root it does not: this row cannot be made there — red, not skipped)').toBe(false);
       let r: ReturnType<typeof lockSync.acquireMachineLockSync> | null = null;
       let thrown: unknown = null;
       try {

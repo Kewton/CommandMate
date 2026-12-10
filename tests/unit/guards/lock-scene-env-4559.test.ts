@@ -17,6 +17,16 @@
  *                 log`): CI clones at depth 1, and the repository's state is not the scene's
  *   (lock-now-ms is exempt only inside the function — the scene — that redefines lock_now_ms in its script or calls
  *   envFor: a call node, never an `envFor(` in a comment or a string)
+ * and (#4559 PR-3c-2 r2) the time windows — a time standing in for an order or for "it did not happen":
+ *   fixed-sleep    R1 a bare `sleep <n>` (each match: a poll's `do sleep n` and a kept `sleep n &` are not hits)
+ *   js-sleep       R2 an awaited `setTimeout(r, <n>)`, a sync spawn of sleep, outside any loop; Atomics.wait anywhere
+ *   clock-deadline R3 `$(( $(date +%s|lock_now_sec|lock_now_ms) + X ))` with X not a number or under FAR (3600 s)
+ *   scene-budget   R4 a product's `<NAME>_SEC=<n>` (quoted too) or lock_wait_head's budget, above 0 and under FAR,
+ *                  in a scene; a `CM_VERIFY_TEST_<NAME>_SEC: 'n'` of a test's env (r3 N4)
+ *   wait-discarded R5 `await until(…)` / `await untilOr(…)` as a statement (what it waited for thrown away)
+ *   fixed-hold     R6 `holdMs: <n>` under 60 s (the outer timeout: a longer hold is held until the test stops it)
+ *   (R3 and R4 are exempt in a scene — the string — with its own clock: lock_now_ms / lock_now_sec / date redefined
+ *   in it, or a const of the file that does taken into it — r3 N1: only the clock the knob is read against, KNOB_CLOCKS)
  * The hits there were when this guard came are the ALLOWED list, each with its reason; its size is fixed, and it is
  * matched per key (file, kind, line's text) by count: a new hit is red, the same allowed line twice is red, and so is
  * an entry no longer hit. Controls: a copy with each refused form added alone is red, once, as its kind; the same
@@ -35,7 +45,70 @@ const DIR = 'tests/unit/verification';
 const HARNESS = `${DIR}/lock-env-axes-4559-harness.ts`;
 const FR = 'lock-bash-fault-rows-4559.ts';
 
-type Kind = 'ps-pgid' | 'pid-as-group' | 'os-hostname' | 'lock-now-ms' | 'getuid' | 'git-object';
+type Kind =
+  | 'ps-pgid'
+  | 'pid-as-group'
+  | 'os-hostname'
+  | 'lock-now-ms'
+  | 'getuid'
+  | 'git-object'
+  | 'fixed-sleep'
+  | 'clock-deadline'
+  | 'scene-budget'
+  | 'js-sleep'
+  | 'wait-discarded'
+  | 'fixed-hold';
+
+/**
+ * #4559 PR-3c-2 r2: the time windows. FAR — a deadline or a budget this far is an upper bound only (longer than any
+ * scene's outer timeout): it never stands in for an order. Seconds for `date +%s` / lock_now_sec / the `_SEC` knobs and
+ * lock_wait_head's budget; milliseconds for lock_now_ms.
+ */
+const FAR_SEC = 3600;
+const FAR_MS = FAR_SEC * 1000;
+/** A hold (`holdMs`) the test ends itself: one at least the scenes' outer timeout (60 s) holds until it is stopped. */
+const HOLD_FAR_MS = 60_000;
+/** A scene's own clock: lock_now_ms / lock_now_sec / date redefined as a shell function in its text. */
+const CLOCK_DEFINED = /\b(?:lock_now_ms|lock_now_sec|date)\(\)\s*\{/;
+/** The clocks a text redefines. */
+const clocksIn = (text: string): Set<string> => new Set([...text.matchAll(/\b(lock_now_ms|lock_now_sec|date)\(\)\s*\{/g)].map((m) => m[1]));
+/**
+ * r3 N1: the clock each knob is read against in the product — only that clock redefined frees the knob:
+ * lock_wait_head's budget against lock_now_ms (its deadline in ms), HANDOFF_SETTLE_SEC against run-lock.sh's
+ * `date +%s`, the drain's KILL_GRACE_SEC / LOCK_KILL_WAIT_SEC against lock_now_sec (itself `date +%s`). A knob not in
+ * the table has no clock here: it is never freed. R3's deadlines are read against their own clock.
+ */
+const KNOB_CLOCKS: Readonly<Record<string, readonly string[]>> = {
+  lock_wait_head: ['lock_now_ms'],
+  HANDOFF_SETTLE_SEC: ['date'],
+  KILL_GRACE_SEC: ['lock_now_sec', 'date'],
+  LOCK_KILL_WAIT_SEC: ['lock_now_sec', 'date'],
+};
+const DEADLINE_CLOCKS: Readonly<Record<string, readonly string[]>> = {
+  'date +%s': ['date'],
+  lock_now_sec: ['lock_now_sec', 'date'],
+  lock_now_ms: ['lock_now_ms'],
+};
+/**
+ * R1: a bare fixed `sleep <n>` in a scene — not a poll's body (`do sleep n`) nor a process kept alive (`sleep n &`, its
+ * redirections before the `&` too).
+ */
+const FIXED_SLEEP = /(?<!\bdo\s+)(?<![\w.-])sleep\s+\d+(?:\.\d+)?(?![\d.])(?!(?:\s*\d?>\S*)*\s*&(?!&))/g;
+/** R2 (in any text: a child's source in a string too): Atomics.wait, a fixed wait of the thread. */
+const ATOMICS_WAIT = /\bAtomics\s*\.\s*wait\s*\(/g;
+/** R3: a deadline `$(( $(<clock>) + X ))`. */
+const CLOCK_DEADLINE = /\$\(\(\s*\$\((date \+%s|lock_now_ms|lock_now_sec)\)\s*\+\s*([^)\s]+)\s*\)\)/g;
+/**
+ * R4: a product's time knob (`<NAME>_SEC=<n>`, the value quoted or not: r3 N4) or lock_wait_head's budget set in a
+ * scene, and (r3 N4) a knob handed through the env of a test (`CM_VERIFY_TEST_<NAME>_SEC: 'n'` — never freed: the
+ * product reads it against its real clock) — above 0 (a budget of 0 runs out at its first check whatever the clock
+ * does: it stands in for no order). Group 1 the knob, 2 the value.
+ */
+const SCENE_BUDGET = /\b([A-Z][A-Z0-9_]*_SEC)=(?:"(\d+)"|'(\d+)'|(\d+)\b)|\b(lock_wait_head)\s+\S+\s+(\d+)\b/g;
+const ENV_BUDGET = /\b(CM_VERIFY_TEST_[A-Z0-9_]*_SEC)['"]?\s*:\s*(?:'(\d+)'|"(\d+)"|`(\d+)`|(\d+)\b)/g;
+/** R6: a fixed hold. */
+const FIXED_HOLD = /\bholdMs\s*:\s*([\d_]+)/g;
+const num = (t: string): number | null => (/^\d[\d_]*$/.test(t) ? Number(t.replace(/_/g, '')) : null);
 
 const LSTART_WRITTEN = /lstart=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b|lstart:\s*['"`](?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/g;
 /** The bash scene's own clock: lock_now_ms redefined in the scene's script text. */
@@ -72,12 +145,6 @@ const RULES: { kind: Kind; re: RegExp }[] = [
 
 /** The ALLOWED hits: file, kind, the line's text (trimmed) and why it stays. */
 export const ALLOWED: readonly { file: string; kind: Kind; text: string; reason: string }[] = [
-  {
-    file: 'lock-bash-fault-enum-4559.ts',
-    kind: 'git-object',
-    text: "out = execFileSync('git', ['grep', '-l', '-w', n, '--', 'scripts', '.claude/skills'], { cwd: repo, encoding: 'utf8' });",
-    reason: "the enumeration's `git grep` of the functions' other users: PR-3c-2's to replace (the contract of 3c-1 leaves it)",
-  },
   {
     file: 'lock-bash-fault-kv-4559.test.ts',
     kind: 'os-hostname',
@@ -150,14 +217,76 @@ export const ALLOWED: readonly { file: string; kind: Kind; text: string; reason:
     text: "it.skipIf(isRoot).each(eaccesRows.map((r) => [r.id, r] as const))('%s', async (_id, row) => runRow(row), REAL_SHELL_TEST_TIMEOUT_MS);",
     reason: 'root は 0555 に書けるので EACCES の行は作れない。skippedRows で数える',
   },
+  // #4559 PR-3c-2 r2: the time windows already on develop (D1–D5, D7, D8 of the sweep) and the hits of a file outside
+  // the contract's scope — each to be fixed with its tracked issue (追跡の下書き 行 28), not in this PR
+  {
+    file: 'lock-bash-fault-reap-4559.test.ts',
+    kind: 'js-sleep',
+    text: 'await new Promise((r) => setTimeout(r, 100));',
+    reason: "develop (D2): a fixed 100 ms for the spawned child to be seen with its cwd; outside this PR's scope to change — 追跡の下書き 行 28",
+  },
+  {
+    file: 'lock-bash-fault-ticket-list-4559.test.ts',
+    kind: 'fixed-sleep',
+    text: 'sleep 0.3',
+    reason: "develop (D3, PR-3b): the hold that widens the two shells' overlap (a race tried by time, not by an event); its fix is the tracked one — 追跡の下書き 行 28",
+  },
+  {
+    file: 'lock-bash-generation-table-4559.test.ts',
+    kind: 'wait-discarded',
+    text: "await untilOr(b, () => fs.existsSync(path.join(namedChain(q, 'x'), G(1), 'owner')), 5000);",
+    reason: "develop (D8, S15): the TERM after the owner is written, its wait's answer not read (an upper bound of 5 s); 追跡の下書き 行 28",
+  },
+  {
+    file: 'lock-bash-handoff-bytes-4559.test.ts',
+    kind: 'clock-deadline',
+    text: 'deadline=$(($(date +%s) + 10))',
+    reason: "develop (D1): the child's deadline of 10 s, an upper bound for the go of run_lock_set_pid; to go far (or a scene clock) in the tracked fix — 追跡の下書き 行 28",
+  },
   {
     file: 'machine-lock-generation-4559.test.ts',
-    kind: 'getuid',
-    text: "it.skipIf(process.getuid?.() === 0)('on the real filesystem: a CM_VERIFY_LOCK_ROOT that does not exist (and cannot be made) — not taken, named, no chain made', () => {",
-    reason: '人の承認待ち。承認が出たら最後のコミットで skipIf を root なら赤に変え、この行を外す',
+    kind: 'wait-discarded',
+    text: 'await until(() => bExited || b.reached(`${seam}#1`), CROSS[seam]?.crossed ? 8000 : 1000);',
+    reason: "develop (D4): a crossed:false row decides that B does not stop by 1 s of its absence; the wait's answer is not read — 追跡の下書き 行 28",
+  },
+  {
+    file: 'machine-lock-generation-4559.test.ts',
+    kind: 'wait-discarded',
+    text: 'await until(() => aExited || bExited, 3000);',
+    reason: "develop (D5): A's end awaited 3 s before B is let go (the order by time); the wait's answer is not read — 追跡の下書き 行 28",
+  },
+  {
+    file: 'machine-lock-generation-4559.test.ts',
+    kind: 'fixed-hold',
+    text: "const a = startActor(root, 'A', { holdMs: 1500, timeoutMs: 2000 });",
+    reason: "develop (D7): A holds 1.5 s for B to judge while it holds (B's start under that stands in for the order) — 追跡の下書き 行 28",
+  },
+  {
+    file: 'machine-lock-generation-bash-4559.rows.ts',
+    kind: 'js-sleep',
+    text: "try { fs.mkdirSync(process.env.INSIDE); fs.appendFileSync(process.env.LOG, 'in js\\\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); fs.rmdirSync(process.env.INSIDE); }",
+    reason: "outside the contract's scope (PR-2's rows): the JS taker holds 200 ms inside to show an overlap; 追跡の下書き 行 28",
+  },
+  {
+    file: 'machine-lock-generation-bash-4559.rows.ts',
+    kind: 'fixed-sleep',
+    text: 'if mkdir "$INSIDE" 2>/dev/null; then echo "in $$" >> "$LOG"; sleep 0.2; rmdir "$INSIDE"; else echo "OVERLAP $$" >> "$LOG"; fi',
+    reason: "outside the contract's scope (PR-2's rows): the bash taker holds 0.2 s inside to show an overlap; 追跡の下書き 行 28",
+  },
+  {
+    file: 'machine-lock-generation-bash-4559.rows.ts',
+    kind: 'wait-discarded',
+    text: 'await untilOr(b, () => outVars(b.out()).C !== undefined, 5000);',
+    reason: "outside the contract's scope (PR-2's rows): C's line awaited 5 s, the answer not read; 追跡の下書き 行 28",
+  },
+  {
+    file: 'machine-lock-generation-bash-4559.rows.ts',
+    kind: 'fixed-sleep',
+    text: 'kill -s KILL -- "-${grp}" 2>/dev/null; sleep 0.3',
+    reason: "outside the contract's scope (PR-2's rows): 0.3 s after the group's KILL for it to be gone; 追跡の下書き 行 28",
   },
 ];
-export const ALLOWED_COUNT = 14;
+export const ALLOWED_COUNT = 23;
 
 /** The one sanctioned os.hostname(): the env harness's HOST. */
 const SANCTIONED = { file: path.basename(HARNESS), kind: 'os-hostname' as Kind, text: 'export const HOST = os.hostname();' };
@@ -289,6 +418,81 @@ export function uidFlagReads(dir: string, file: string, code: string): number[] 
   return out;
 }
 
+const isStringNode = (n: ts.Node): boolean => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateExpression(n);
+
+/**
+ * R3 / R4: the clocks the string (template) around `pos` redefines — in its text, or through a const of the file it
+ * takes whose value does (`${COUNTED_CLOCK}`). r3 N1: the caller frees a knob only when its own clock is among them.
+ */
+function clocksAt(sf: ts.SourceFile): (pos: number) => Set<string> {
+  const clockConsts = new Map<string, Set<string>>();
+  const collect = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && CLOCK_DEFINED.test(n.initializer.getText(sf)))
+      clockConsts.set(n.name.text, clocksIn(n.initializer.getText(sf)));
+    n.forEachChild(collect);
+  };
+  collect(sf);
+  return (pos: number): Set<string> => {
+    let str: ts.Node | null = null;
+    const visit = (n: ts.Node): void => {
+      if (pos < n.getStart(sf) || pos >= n.getEnd()) return;
+      if (isStringNode(n)) str = n;
+      n.forEachChild(visit);
+    };
+    visit(sf);
+    const s = str as ts.Node | null;
+    if (!s) return new Set();
+    const out = clocksIn(s.getText(sf));
+    if (ts.isTemplateExpression(s))
+      for (const t of s.templateSpans) if (ts.isIdentifier(t.expression)) for (const c of clockConsts.get(t.expression.text) ?? []) out.add(c);
+    return out;
+  };
+}
+
+const isLoop = (n: ts.Node): boolean =>
+  ts.isWhileStatement(n) || ts.isDoStatement(n) || ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n);
+
+/**
+ * R2: a fixed wait in the JS — a `setTimeout` of a number inside a `new Promise` (an awaited sleep), a spawned `sleep` —
+ * outside any loop of its function (a poll's body is the loop's: what it waits for is the loop's exit). A helper that
+ * takes its delay (`sleep(ms)`) is not read through: out of scope, as a form built at run time is.
+ */
+function jsSleeps(sf: ts.SourceFile): number[] {
+  const out: number[] = [];
+  const callee = (c: ts.CallExpression): string => c.expression.getText(sf).replace(/\s+/g, '');
+  const visit = (n: ts.Node, inPromise: boolean, inLoop: boolean): void => {
+    if (isFunctionLike(n) && !inPromise) inLoop = false;
+    if (isLoop(n)) inLoop = true;
+    if (ts.isNewExpression(n) && n.expression.getText(sf) === 'Promise') inPromise = true;
+    if (ts.isCallExpression(n) && !inLoop) {
+      const f = callee(n);
+      const a0 = n.arguments[0];
+      // a sync spawn waits; an async spawn of sleep is a process kept alive (a fixture), not a wait
+      const spawnsSleep = /(?:^|\.)(?:spawnSync|execSync|execFileSync)$/.test(f) && a0 !== undefined && ts.isStringLiteralLike(a0) && /^(?:\/bin\/)?sleep\b/.test(a0.text);
+      const fixedTimeout = f === 'setTimeout' && inPromise && n.arguments[1] !== undefined && ts.isNumericLiteral(n.arguments[1]);
+      if (fixedTimeout || spawnsSleep) out.push(n.getStart(sf));
+    }
+    n.forEachChild((c) => visit(c, inPromise, inLoop));
+  };
+  visit(sf, false, false);
+  return out;
+}
+
+/** R5: `await until(…)` / `await untilOr(…)` as a statement of its own — what it waited for is thrown away. */
+function waitsDiscarded(sf: ts.SourceFile): number[] {
+  const out: number[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isExpressionStatement(n) && ts.isAwaitExpression(n.expression) && ts.isCallExpression(n.expression.expression)) {
+      const f = n.expression.expression.expression;
+      const name = ts.isIdentifier(f) ? f.text : ts.isPropertyAccessExpression(f) ? f.name.text : '';
+      if (name === 'until' || name === 'untilOr') out.push(n.getStart(sf));
+    }
+    n.forEachChild(visit);
+  };
+  visit(sf);
+  return out;
+}
+
 /** The refused forms in the *4559* files of `dir` (outside comments). */
 export function scan(dir: string): Hit[] {
   const hits: Hit[] = [];
@@ -307,6 +511,11 @@ export function scan(dir: string): Hit[] {
       seen.add(`${kind} ${line}`);
       hits.push({ file, kind, line, text: rawLines[line - 1].trim() });
     };
+    /** r2: the time windows are hit per match (two on one line are two hits) */
+    const hitEach = (kind: Kind, pos: number): void => {
+      const line = lineOf(pos);
+      hits.push({ file, kind, line, text: rawLines[line - 1].trim() });
+    };
     for (const r of RULES) for (const m of code.matchAll(r.re)) hit(r.kind, m.index ?? 0);
     // lock-now-ms (review r1 (7)): a written lstart is exempt only inside a function (the scene) that fixes the clock
     const sf = isTs ? ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS) : null;
@@ -316,6 +525,34 @@ export function scan(dir: string): Hit[] {
     }
     // getuid (review r1 (1), r2 (3)): every read of a uid flag imported (`isRoot`, `h.isRoot`)
     if (isTs) for (const pos of uidFlagReads(dir, file, code)) hit('getuid', pos);
+    // #4559 PR-3c-2 r2: the time windows — each match judged alone (R1: one line may hold a poll's sleep and a bare one)
+    const clocksOf = sf ? clocksAt(sf) : (): Set<string> => clocksIn(code);
+    /** r3 N1: freed only by one of the clocks the knob is read against */
+    const clocked = (pos: number, clocks: readonly string[] | undefined): boolean => {
+      const have = clocksOf(pos);
+      return (clocks ?? []).some((c) => have.has(c));
+    };
+    for (const m of code.matchAll(FIXED_SLEEP)) hitEach('fixed-sleep', m.index ?? 0);
+    for (const m of code.matchAll(CLOCK_DEADLINE)) {
+      const x = num(m[2]);
+      const far = m[1] === 'lock_now_ms' ? FAR_MS : FAR_SEC;
+      if ((x === null || x < far) && !clocked(m.index ?? 0, DEADLINE_CLOCKS[m[1]])) hitEach('clock-deadline', m.index ?? 0);
+    }
+    for (const m of code.matchAll(SCENE_BUDGET)) {
+      const knob = m[1] ?? m[5];
+      const x = Number(m[2] ?? m[3] ?? m[4] ?? m[6]);
+      if (x > 0 && x < FAR_SEC && !clocked(m.index ?? 0, KNOB_CLOCKS[knob])) hitEach('scene-budget', m.index ?? 0);
+    }
+    for (const m of code.matchAll(ENV_BUDGET)) {
+      const x = Number(m[2] ?? m[3] ?? m[4] ?? m[5]);
+      if (x > 0 && x < FAR_SEC) hitEach('scene-budget', m.index ?? 0);
+    }
+    for (const m of code.matchAll(ATOMICS_WAIT)) hitEach('js-sleep', m.index ?? 0);
+    for (const m of code.matchAll(FIXED_HOLD)) if ((num(m[1]) ?? 0) < HOLD_FAR_MS) hitEach('fixed-hold', m.index ?? 0);
+    if (sf) {
+      for (const pos of jsSleeps(sf)) hitEach('js-sleep', pos);
+      for (const pos of waitsDiscarded(sf)) hitEach('wait-discarded', pos);
+    }
   }
   return hits.sort((x, y) => (x.file === y.file ? x.line - y.line : x.file < y.file ? -1 : 1));
 }
@@ -409,6 +646,34 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
     { kind: 'git-object', file: FR, line: "export const show4559 = (): string => execFileSync('git', ['show', 'HEAD:x'], { encoding: 'utf8' });" },
     { kind: 'git-object', file: FR, line: "export const log4559 = 'git log --oneline -1';" },
     { kind: 'git-object', file: FR, line: "export const cat4559 = (): string => execFileSync(\n  'git',\n  ['cat-file', '-p', 'HEAD'],\n  { encoding: 'utf8' },\n);" },
+    // #4559 PR-3c-2 r2: the time windows, each form alone (R1 per match: a poll's sleep on the line is not the hit)
+    { kind: 'fixed-sleep', file: FR, line: "export const s1_4559 = 'sleep 0.3; echo x';" },
+    { kind: 'fixed-sleep', file: FR, line: "export const s2_4559 = 'while [ ! -e f ]; do sleep 0.05; done; sleep 0.3';" },
+    { kind: 'fixed-sleep', file: FR, line: "export const s3_4559 = 'kill $P; /bin/sleep 1 && echo x';" },
+    { kind: 'js-sleep', file: FR, line: 'export const w1_4559 = async (): Promise<void> => { await new Promise((r) => setTimeout(r, 100)); };' },
+    { kind: 'js-sleep', file: FR, line: "export const w2_4559 = 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)';" },
+    { kind: 'js-sleep', file: FR, line: "export const w3_4559 = (): unknown => require('node:child_process').spawnSync('/bin/sleep', ['1']);" },
+    { kind: 'clock-deadline', file: FR, line: "export const d1_4559 = 'lock_child_wait g a $(( $(date +%s) + 1 )) $$';" },
+    { kind: 'clock-deadline', file: FR, line: 'export const d2_4559 = (d: number): string => `lock_handoff_wait g a $(( $(date +%s) + ${d} ))`;' },
+    { kind: 'clock-deadline', file: FR, line: "export const d3_4559 = 'deadline=$(( $(lock_now_ms) + 600000 ))';" },
+    { kind: 'clock-deadline', file: FR, line: "export const d4_4559 = 'end=$(( $(lock_now_sec) + 5 ))';" },
+    { kind: 'scene-budget', file: FR, line: "export const b1_4559 = 'HANDOFF_SETTLE_SEC=5; run_lock_abort_settle $C a';" },
+    { kind: 'scene-budget', file: FR, line: "export const b2_4559 = 'KILL_GRACE_SEC=1; rga_handoff_fail signal $P';" },
+    { kind: 'scene-budget', file: FR, line: "export const b3_4559 = 'lock_wait_head \"$R/q\" 2 || :';" },
+    // a clock redefined in another string frees no other scene
+    { kind: 'scene-budget', file: FR, line: "export const b4_4559 = ['lock_now_sec() { echo 1; }', 'LOCK_KILL_WAIT_SEC=2; lock_drain_group 1 0'];" },
+    // r3 N1: a clock redefined that the knob does not read frees nothing (the review's two forms)
+    { kind: 'scene-budget', file: FR, line: "export const b5_4559 = 'date() { echo 1; }; lock_wait_head \"$R/q\" 2 || :';" },
+    { kind: 'scene-budget', file: FR, line: "export const b6_4559 = 'lock_now_ms() { echo 1; }; HANDOFF_SETTLE_SEC=5; run_lock_abort_settle $C a';" },
+    { kind: 'clock-deadline', file: FR, line: "export const d5_4559 = 'lock_now_sec() { echo 1; }; end=$(( $(lock_now_ms) + 5000 ))';" },
+    // r3 N4: the knob quoted, and through a test's env
+    { kind: 'scene-budget', file: FR, line: "export const b7_4559 = 'KILL_GRACE_SEC=\"1\"; lock_drain_group 1 0';" },
+    { kind: 'scene-budget', file: FR, line: "export const b8_4559 = \"LOCK_KILL_WAIT_SEC='2'; lock_drain_group 1 0\";" },
+    { kind: 'scene-budget', file: FR, line: "export const b9_4559 = { CM_VERIFY_TEST_KILL_GRACE_SEC: '1' };" },
+    { kind: 'scene-budget', file: FR, line: "export const b10_4559 = { 'CM_VERIFY_TEST_KILL_WAIT_SEC': 2 };" },
+    { kind: 'wait-discarded', file: FR, line: 'export const u1_4559 = async (): Promise<void> => { await until(() => true, 1000); };' },
+    { kind: 'wait-discarded', file: FR, line: 'export const u2_4559 = async (b: unknown): Promise<void> => { await untilOr(b, () => true, 5000); };' },
+    { kind: 'fixed-hold', file: FR, line: 'export const o1_4559 = { holdMs: 1500, timeoutMs: 2000 };' },
   ];
   for (const a of ADDED) {
     it(`control: a copy with ${a.kind} added (${a.line.replace(/\n/g, ' ').slice(0, 56)}…) is red, once`, () => {
@@ -421,6 +686,28 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
       expect(stale).toEqual([]);
     });
   }
+
+  it('control (r2): the allowed forms of time are not hits — a poll, a kept process, a far deadline or budget, a zero budget, a scene with its own clock, a hold held until stopped', () => {
+    const dir = copyDir();
+    const ok = [
+      "export const k1_4559 = 'while [ ! -e f ] && [ $i -lt 9 ]; do sleep 0.05; i=$((i+1)); done';",
+      "export const k2_4559 = 'sleep 30 & S=$!; set -m; sleep 300 >/dev/null 2>&1 & echo x';",
+      "export const k3_4559 = 'lock_child_wait g a $(( $(date +%s) + 3600 )) $$; x=$(( $(lock_now_ms) + 3600000 ))';",
+      "export const k4_4559 = 'HANDOFF_SETTLE_SEC=3600; lock_wait_head q 0; PRODUCT_LOCK_GUARD_BUDGET_SEC=0';",
+      "export const k5_4559 = 'lock_now_sec() { echo 1; }; KILL_GRACE_SEC=2; end=$(( $(lock_now_sec) + 5 ))';",
+      "export const k12_4559 = 'lock_now_ms() { echo 1; }; lock_wait_head q 2; date() { echo 1; }; HANDOFF_SETTLE_SEC=5';",
+      "export const k13_4559 = { CM_VERIFY_TEST_KILL_GRACE_SEC: '0', CM_VERIFY_TEST_KILL_WAIT_SEC: '3600' };",
+      "const CLK_4559 = 'date() { echo 1; }';",
+      'export const k6_4559 = `${CLK_4559} lock_child_wait g a $(( $(date +%s) + 1 )) $$; LOCK_KILL_WAIT_SEC=2`;',
+      'export const k7_4559 = { holdMs: 60_000 };',
+      'export const k8_4559 = async (x: () => boolean): Promise<void> => { for (;;) { if (x()) break; await new Promise((r) => setTimeout(r, 50)); } };',
+      'export const k9_4559 = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));',
+      'export const k10_4559 = async (): Promise<boolean> => { const ok = await until(() => true, 1000); return ok; };',
+      "export const k11_4559 = (): unknown => require('node:child_process').spawn('sleep', ['30'], { detached: true });",
+    ];
+    fs.appendFileSync(path.join(dir, FR), `\n${ok.join('\n')}\n`);
+    expect(judge(scan(dir))).toEqual({ refused: [], stale: [] });
+  });
 
   it('control: the same forms in comments are not hits', () => {
     const dir = copyDir();
@@ -450,8 +737,11 @@ describe('#4559 PR-3c-1 (I-E3, I-E4): the lock’s scenes take the environment�
 
   it('control: a copy where an allowed hit is gone reports the entry as stale', () => {
     const dir = copyDir();
-    const f = path.join(dir, 'machine-lock-generation-4559.test.ts');
-    fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('it.skipIf(process.getuid?.() === 0)(', 'it('));
-    expect(judge(scan(dir)).stale).toEqual([expect.stringContaining('machine-lock-generation-4559.test.ts getuid')]);
+    // #4559 PR-3c-2: the uid line of machine-lock-generation-4559 is no longer allowed (root is red there): another allowed hit
+    const f = path.join(dir, 'lock-harness-root-4559.test.ts');
+    const before = fs.readFileSync(f, 'utf8');
+    fs.writeFileSync(f, before.replace('if (isRoot) skippedRows += eaccesRows.length;', 'skippedRows += 0;'));
+    expect(fs.readFileSync(f, 'utf8')).not.toBe(before);
+    expect(judge(scan(dir)).stale).toEqual([expect.stringContaining('lock-harness-root-4559.test.ts getuid')]);
   });
 });
