@@ -297,10 +297,10 @@ publish と merge は、書く前に origin の fetch URL と push URL（ちょ�
 
 ### 既知の限界（人が受け入れたもの）
 
-関門が読む値と、書き込みが効く時点の間に remote が動きうる窓が残る。次は人が 2026-12-04 に受け入れた既知の限界。
+関門が読む値と、書き込みが効く時点の間に remote が動きうる窓が残る。次は人が 2026-12-04（UTC。Issue #4664 のコメント）に受け入れた既知の限界。
 
 - **Q5**: merge の関門は `refs/remotes/<base>` の OID を読むが、`gh pr merge` が固定するのは `--match-head-commit` の PR の HEAD だけで、宛先（base）は固定しない。読んでから `gh pr merge` が効くまでの間に、remote の宛先が進む窓が残る。
-- **R1**: 関門は待ちを挟まず読み、書き込みは関門の許可の値だけで行う。最後に読んでから操作（push・create・merge）が効くまでの間に remote が動く窓は、この読みでは見ない。
+- **R1**: 最後に読んでから操作（push・create・merge）が効くまでの間に remote が動く窓は、関門が見ない。
 - **P1-6 ②**: PR の作成（`gh pr create`）に渡す `--head` は可変の枝名で、SHA ではない。関門が `ls-remote` でその枝を読んでから作成が効くまでの間に、枝が進む窓が残る。
 
 ## 6-2 マージの列（--queue）
