@@ -134,13 +134,31 @@ async function okJson(response: Response | null): Promise<unknown> {
   }
 }
 
-/** Whether `GET /api/model`'s `data` lists the model with its variant. */
+/**
+ * The id a `variants` element names: the real server answers `{id, settings}`
+ * objects (v2.4.4 and v2.3.2, B3-16); a string element is taken as the id too.
+ * Anything else (no `id`, an `id` that is not a string, a number, null) names
+ * none, so it never matches.
+ */
+function variantId(element: unknown): string | null {
+  if (typeof element === 'string') return element;
+  if (typeof element !== 'object' || element === null || Array.isArray(element)) return null;
+  const id = (element as { id?: unknown }).id;
+  return typeof id === 'string' ? id : null;
+}
+
+/** Whether `GET /api/model`'s `data` lists the model with its variant (matched by the variant's id). */
 function listsModel(body: unknown, want: OpencodeV2ModelRef): boolean {
   const data = (body as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return false;
   return data.some((entry: unknown) => {
     const e = entry as { id?: unknown; providerID?: unknown; variants?: unknown } | null;
-    return e?.id === want.id && e.providerID === want.providerID && Array.isArray(e.variants) && e.variants.includes(want.variant);
+    return (
+      e?.id === want.id &&
+      e.providerID === want.providerID &&
+      Array.isArray(e.variants) &&
+      e.variants.some((element: unknown) => variantId(element) === want.variant)
+    );
   });
 }
 
