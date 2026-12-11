@@ -212,6 +212,8 @@ interface Fixtures {
   create: { response: Record<string, unknown> };
   session: { body: { data: Record<string, unknown> } };
   models: { body: { data: Array<Record<string, unknown>> } };
+  /** A9b: the real answer's shape, `variants` as `{id, settings}` objects (B3-16). */
+  modelObjects: { body: { data: Array<Record<string, unknown>> } };
 }
 let fixtures: Fixtures | null = null;
 function fx(): Fixtures {
@@ -221,6 +223,7 @@ function fx(): Fixtures {
       create: read('create.json') as Fixtures['create'],
       session: read('session-before.json') as Fixtures['session'],
       models: read('models.json') as Fixtures['models'],
+      modelObjects: read('models-variant-objects.json') as Fixtures['modelObjects'],
     };
   }
   return fixtures;
@@ -407,8 +410,25 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
   // The server answers from 300 ms after the launch line.
   if (row.lineAt === null || Date.now() - row.lineAt < 300) throw new TypeError('fetch failed');
   if (pathname === '/api/model' && method === 'GET') {
-    const [filler, target] = fx().models.body.data;
     const listed = story.listAt !== null && Date.now() - row.lineAt >= story.listAt;
+    if (story.listing.startsWith('variant-')) {
+      // A9b: the real answer's shape; the negatives replace only the requested entry's `variants`.
+      const [objectFiller, objectTarget] = fx().modelObjects.body.data;
+      const objectVariants: Record<string, unknown[]> = {
+        'variant-objects': objectTarget.variants as unknown[],
+        'variant-objects-other-id': [
+          { id: 'low', settings: { reasoningEffort: 'low' } },
+          { id: 'high', settings: { reasoningEffort: 'high' } },
+        ],
+        'variant-object-no-id': [{ settings: { reasoningEffort: 'max' } }],
+        'variant-object-id-not-string': [{ id: ['max'], settings: { reasoningEffort: 'max' } }],
+        'variant-number': [0, 1, 2],
+        'variant-null': [null],
+      };
+      const objectShown = { ...objectTarget, variants: objectVariants[story.listing] };
+      return json(200, { location: {}, data: listed ? [objectFiller, objectShown] : [objectFiller] });
+    }
+    const [filler, target] = fx().models.body.data;
     const variants = story.listedVariant ? target.variants : ['low', 'high'];
     const shown: Record<string, unknown> =
       story.listing === 'other-provider'

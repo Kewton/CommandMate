@@ -1,0 +1,49 @@
+{
+ "_note": "Two entries of GET /api/model in the real answer's shape (B3-16, enabler-reproduce-b3-16.md: OpenCode v2.4.4 and v2.3.2 answer every `variants` element as an object `{id, settings}`, never a string; the entry's keys id,modelID,providerID,type,family,name,package,settings,capabilities,variants,time,cost,status,enabled,limit). Not projected: the keys and the variant objects are kept as the server sends them; secrets and URLs are replaced by names (<API_KEY>, <BASE_URL>). The first is a filler, the second the requested model. models.json is the older, projected (string) shape and stays as it is.",
+ "status": 200,
+ "body": {
+  "location": {},
+  "data": [
+   {
+    "id": "tinsel-alpha-free",
+    "modelID": "tinsel-alpha-free",
+    "providerID": "opencode",
+    "type": "chat",
+    "family": "tinsel",
+    "name": "Tinsel Alpha Free",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "apiKey": "<API_KEY>", "baseURL": "<BASE_URL>", "provider": "opencode" },
+    "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+    "variants": [
+     { "id": "max", "settings": { "reasoningEffort": "max" } }
+    ],
+    "time": { "released": 1790121600000 },
+    "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
+    "status": "active",
+    "enabled": true,
+    "limit": { "context": 200000, "output": 32000 }
+   },
+   {
+    "id": "deepseek-v4.1-flash",
+    "modelID": "deepseek-v4.1-flash",
+    "providerID": "opencode-go",
+    "type": "chat",
+    "family": "deepseek-flash",
+    "name": "DeepSeek V4.1 Flash 1017",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "apiKey": "<API_KEY>", "baseURL": "<BASE_URL>", "provider": "opencode-go" },
+    "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+    "variants": [
+     { "id": "low", "settings": { "reasoningEffort": "low" } },
+     { "id": "high", "settings": { "reasoningEffort": "high" } },
+     { "id": "max", "settings": { "reasoningEffort": "max" } }
+    ],
+    "time": { "released": 1790294400000 },
+    "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
+    "status": "active",
+    "enabled": true,
+    "limit": { "context": 1000000, "output": 131072 }
+   }
+  ]
+ }
+}

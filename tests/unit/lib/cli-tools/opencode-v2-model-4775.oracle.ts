@@ -27,6 +27,9 @@
  *        that id, or the provider's entry with another id, is not it) ...
  *  - A8b ... polled no faster than every 250 ms ...
  *  - A9  ... with the requested variant in its `variants` (an entry without a `variants` list does not list it) ...
+ *  - A9b ... a variant is matched by its id: the real server answers each element as an object `{id, settings}`
+ *        (B3-16; a string element is taken as the id too). An object without an `id`, an `id` that is not a
+ *        string, another id, a number or null does not list it: refused, no POST, nothing typed.
  *  - A10 ... until a deadline of 20 000 ms after the line; past it: refused, no POST.
  *  - A11 POST /api/session at most once per launch (no retry on a failure, a mismatch, a network error).
  *  - A12 the POST body's `model` is `{id, providerID, variant}` of the request and `location.directory` the worktree,
@@ -182,7 +185,15 @@ export type PostAnswer =
   /** A7b: the first POST answers 500 only after the next launch's line; any later POST matches. */
   | 'fail-after-relaunch';
 /** How `GET /api/model` shows the requested model once it lists it. */
-export type Listing = 'target' | 'other-provider' | 'other-id' | 'no-variants';
+export type Listing =
+  | 'target' | 'other-provider' | 'other-id' | 'no-variants'
+  /** A9b: the real answer's shape (`models-variant-objects.json`): `variants` as `{id, settings}` objects. */
+  | 'variant-objects'
+  /** A9b negatives: the requested entry's `variants` holds only elements that do not name the variant. */
+  | 'variant-objects-other-id' | 'variant-object-no-id' | 'variant-object-id-not-string' | 'variant-number' | 'variant-null';
+
+/** A9 / A9b: the listings that list the requested model with its variant. */
+const LISTING_LISTS: ReadonlySet<Listing> = new Set<Listing>(['target', 'variant-objects']);
 
 export interface Story {
   /** The `--model` value of the first send / start, or null. */
@@ -255,6 +266,12 @@ const STORY_DEFS = {
   'list-other-provider': { ...BASE, listing: 'other-provider' },
   'list-other-id': { ...BASE, listing: 'other-id' },
   'list-no-variants': { ...BASE, listing: 'no-variants' },
+  'list-variant-objects': { ...BASE, listing: 'variant-objects' },
+  'list-variant-objects-other-id': { ...BASE, listing: 'variant-objects-other-id' },
+  'list-variant-object-no-id': { ...BASE, listing: 'variant-object-no-id' },
+  'list-variant-object-id-not-string': { ...BASE, listing: 'variant-object-id-not-string' },
+  'list-variant-number': { ...BASE, listing: 'variant-number' },
+  'list-variant-null': { ...BASE, listing: 'variant-null' },
   'model-running': { ...BASE, running: true },
   'post-mismatch': { ...BASE, post: 'mismatch' },
   'post-fail': { ...BASE, post: 'fail' },
@@ -410,7 +427,7 @@ function modelLaunch(s: Story): { lines: boolean[]; posts: LaunchObservation['po
   if (!s.port || s.degraded) return none; // A5, A5b
   const refused = { lines: [true], posts: [], tuis: [], handoffs: [REFUSED_HANDOFF], ok: false }; // A17
   if (!passwordAt(s, 0)) return refused; // A12b
-  const listed = s.listAt !== null && s.listAt <= LIST_DEADLINE_MS && s.listedVariant && s.listing === 'target'; // A8〜A10
+  const listed = s.listAt !== null && s.listAt <= LIST_DEADLINE_MS && s.listedVariant && LISTING_LISTS.has(s.listing); // A8〜A10, A9b
   if (!listed) return refused;
   const posts = [{ model: { ...MODEL_OBJECT }, directory: 'WORKTREE', type: 'application/json' }]; // A11, A12
   const ok = s.post === 'match'; // A13〜A15
