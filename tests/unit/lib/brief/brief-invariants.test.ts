@@ -355,6 +355,7 @@ describe('I13 every free text goes through the exit check', () => {
       expect(out).not.toContain('\\u202e');
       expect(out).not.toContain('\\ufeff');
     }
+    expect(outputs[0]).toMatch(/\[6\] src=run id=\S+ /); // the run line is really read (a stale date would silently drop it)
     expect(outputs[0]).toContain('withheld=secret_like');
     expect(outputs[0]).toContain('withheld=control_char');
     expect(outputs[0]).toMatch(/branch=\(省略 \d+ bytes。commandmate mem mode で読む\)/);
