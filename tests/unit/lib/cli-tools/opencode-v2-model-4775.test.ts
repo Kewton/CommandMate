@@ -212,7 +212,7 @@ afterAll(() => {
 const FIXTURES = resolve(__dirname, '../../../fixtures/opencode-v2-model-4775');
 interface Fixtures {
   /** POST /api/session as the real server answers it: `{data: Session.Info}` (B3-16 2nd). */
-  create: { body: { data: Record<string, unknown> } };
+  create: { status: number; body: { data: Record<string, unknown> } };
   session: { body: { data: Record<string, unknown> } };
   models: { body: { data: Array<Record<string, unknown>> } };
   /** A9b: the real answer's shape, `variants` as `{id, settings}` objects (B3-16). */
@@ -455,11 +455,11 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     row.posts.push({ model: body.model, directory: directory === h.wt ? 'WORKTREE' : directory, type: headers.get('content-type') });
     // The real answer's body, passed through whole; the negatives change only what is inside `data`
     // (or the envelope itself: unwrapped / data-null / data-array).
-    const real = fx().create.body;
+    const { status: realStatus, body: real } = fx().create;
     const created = real.data as { id: string; model: Record<string, unknown> };
     const wrap = (data: unknown): Record<string, unknown> => ({ ...real, data });
     if (story.post === 'fail-after-relaunch') {
-      if (row.posts.length > 1) return json(200, real);
+      if (row.posts.length > 1) return json(realStatus, real);
       // A7b: the killed launch's POST answers after the next launch's line, and before that launch's
       // wrapper could have been handed anything (it lists the model from 900 ms after its line).
       const current = row;
@@ -469,7 +469,7 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     }
     switch (story.post) {
       case 'match':
-        return json(200, real);
+        return json(realStatus, real);
       case 'mismatch':
         return json(200, wrap({ ...created, model: { ...created.model, variant: 'high' } }));
       case 'fail':
