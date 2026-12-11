@@ -1,5 +1,5 @@
 {
- "_note": "Two entries of GET /api/model as observed (s19/l3/observe-4775/get-api-model.json, OpenCode v2.4.4): the projection kept only these keys. The first is a filler, the second the requested model.",
+ "_note": "NOT the real shape: a compatibility control. The real GET /api/model answers every `variants` element as an object `{id, settings}` (see models-variant-objects.json, B3-16); this file's string `variants` come from a projection that flattened them, and is kept only to show that a string element is still taken as the id. Two entries of GET /api/model as observed (s19/l3/observe-4775/get-api-model.json, OpenCode v2.4.4): the projection kept only these keys. The first is a filler, the second the requested model.",
  "status": 200,
  "body": {
   "location": {},

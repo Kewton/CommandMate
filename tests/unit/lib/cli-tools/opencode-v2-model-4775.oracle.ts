@@ -41,6 +41,10 @@
  *        each; a missing or null `model` is not) ...
  *  - A14 ... and its `id` is a session ID (`ses…`, a string) ...
  *  - A15 ... and its `model` has the observed keys only (id, providerID, variant).
+ *  - A15b the response is read inside its `data` envelope, as the real server answers it (`{data: Session.Info}`;
+ *        B3-16 2nd, `create.json`): `data.id` and `data.model` are A13〜A15's id and model. A session at the top level
+ *        with no envelope (the earlier fixture's shape), beside a `data` that is not a session, a `data` that is null
+ *        or an array, or a `data` without `id`: refused, one POST, nothing typed, no TUI.
  *  - A16 the TUI is opened with the ID the server returned and with no other (`--session <id>`).
  *  - A17 a refused launch never opens the TUI (not with the default model either): not-sent
  *        `opencode-v2-model-launch-refused` (recorded as the instance's last send), route 500 + code
@@ -184,6 +188,8 @@ export type GetAnswer = 'match' | 'mismatch' | 'fail' | 'other-id' | 'match-500'
 export type PostAnswer =
   | 'match' | 'mismatch' | 'fail' | 'net' | 'bad-id' | 'extra-key'
   | 'model-missing' | 'model-null' | 'other-id' | 'other-provider' | 'id-array'
+  /** A15b negatives: the envelope missing (the session at the top level), not a session, null, an array; `data.id` missing. */
+  | 'unwrapped' | 'unwrapped-beside-bad-data' | 'data-null' | 'data-array' | 'data-id-missing'
   /** A7b: the first POST answers 500 only after the next launch's line; any later POST matches. */
   | 'fail-after-relaunch';
 /** How `GET /api/model` shows the requested model once it lists it. */
@@ -292,6 +298,11 @@ const STORY_DEFS = {
   'post-other-id': { ...BASE, post: 'other-id' },
   'post-other-provider': { ...BASE, post: 'other-provider' },
   'post-id-array': { ...BASE, post: 'id-array' },
+  'post-unwrapped': { ...BASE, post: 'unwrapped' },
+  'post-unwrapped-beside-bad-data': { ...BASE, post: 'unwrapped-beside-bad-data' },
+  'post-data-null': { ...BASE, post: 'data-null' },
+  'post-data-array': { ...BASE, post: 'data-array' },
+  'post-data-id-missing': { ...BASE, post: 'data-id-missing' },
   'plain-launch-fails': { ...BASE, model: null, lineFails: true },
   'stale-session-file': { ...BASE, staleFile: true, listAt: 3000 },
   'get-mismatch': { ...BASE, gets: ['mismatch'] },
@@ -439,7 +450,7 @@ function modelLaunch(s: Story): { lines: boolean[]; posts: LaunchObservation['po
   const listed = s.listAt !== null && s.listAt <= LIST_DEADLINE_MS && s.listedVariant && LISTING_LISTS.has(s.listing); // A8〜A10, A9b
   if (!listed) return refused;
   const posts = [{ model: { ...MODEL_OBJECT }, directory: 'WORKTREE', type: 'application/json' }]; // A11, A12
-  const ok = s.post === 'match'; // A13〜A15
+  const ok = s.post === 'match'; // A13〜A15, A15b
   return { lines: [true], posts, tuis: ok ? [SESSION_ID] : [], handoffs: [ok ? SESSION_ID : REFUSED_HANDOFF], ok }; // A16, A17
 }
 
