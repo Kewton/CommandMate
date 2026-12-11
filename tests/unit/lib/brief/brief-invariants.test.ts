@@ -45,6 +45,8 @@ const SOURCE_TABLE: Record<BriefSourceId, { derived: boolean; statusRank: number
 };
 
 const world = new BriefWorld();
+// run のログの日 dir は実時刻から作る。製品は実時刻の 31 日より古い日 dir を読まない（固定日付は時限爆弾になる）。
+const recentRunDay = (): string => new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 const FAST = { ...CLI_TIME_BUDGET, sourceCapMs: 60 };
 
 function synthetic(texts: readonly string[], order: 'asc' | 'desc' = 'asc'): BriefSourceReader {
@@ -87,7 +89,7 @@ const STATES: StateSetup[] = [
     name: 'source-fail',
     setup: () => {
       world.head = { ...world.head, branch: 'feature/4223-x' };
-      world.runLog('2026-11-09', '4223', ['not json', '{"issue":4223}']);
+      world.runLog(recentRunDay(), '4223', ['not json', '{"issue":4223}']);
       return {
         time: FAST,
         readers: {
@@ -119,7 +121,7 @@ const STATES: StateSetup[] = [
       world.head = { ...world.head, branch: `feature/4223-${GHP}` };
       world.task({ title: `deploy ${GHP} now` });
       world.task({ instanceId: 'codex', cliToolId: 'codex', title: 'rtl ‮ txt ﻿ and \u0085' });
-      world.runLog('2026-11-09', '4223', [{ issue: 4223, stage: `stage-${GHP}`, result: 'ok', at: new Date().toISOString() }]);
+      world.runLog(recentRunDay(), '4223', [{ issue: 4223, stage: `stage-${GHP}`, result: 'ok', at: new Date().toISOString() }]);
       return {};
     },
   },
@@ -353,6 +355,7 @@ describe('I13 every free text goes through the exit check', () => {
       expect(out).not.toContain('\\u202e');
       expect(out).not.toContain('\\ufeff');
     }
+    expect(outputs[0]).toMatch(/\[6\] src=run id=\S+ /); // the run line is really read (a stale date would silently drop it)
     expect(outputs[0]).toContain('withheld=secret_like');
     expect(outputs[0]).toContain('withheld=control_char');
     expect(outputs[0]).toMatch(/branch=\(省略 \d+ bytes。commandmate mem mode で読む\)/);
