@@ -184,6 +184,10 @@ export async function waitForOpencodeV2ModelListed(
 /**
  * `POST /api/session` with the model and the worktree — ONCE: the caller never
  * calls it again for this launch. The created ID, or why there is none.
+ * The answer is read inside its `data` envelope (`{data: Session.Info}`, as the
+ * real server answers and its openapi declares, like `GET /api/session/{id}`);
+ * an `id` / `model` at the top level is not read (that shape is not the real
+ * server's, and taking it would loosen the refusal).
  */
 export async function createOpencodeV2Session(
   server: OpencodeV2ServerRef,
@@ -198,14 +202,15 @@ export async function createOpencodeV2Session(
   });
   if (response === null) return { ok: false, reason: 'the server did not answer POST /api/session' };
   if (response.status !== 200) return { ok: false, reason: `POST /api/session answered ${response.status}` };
-  const body = (await okJson(response)) as { id?: unknown; model?: unknown } | null;
-  if (typeof body?.id !== 'string' || !OPENCODE_V2_SESSION_ID_PATTERN.test(body.id)) {
+  const body = (await okJson(response)) as { data?: { id?: unknown; model?: unknown } | null } | null;
+  const data = body?.data;
+  if (typeof data?.id !== 'string' || !OPENCODE_V2_SESSION_ID_PATTERN.test(data.id)) {
     return { ok: false, reason: 'POST /api/session answered no session ID of the observed form' };
   }
-  if (!isSameOpencodeV2Model(body.model, want)) {
+  if (!isSameOpencodeV2Model(data.model, want)) {
     return { ok: false, reason: 'POST /api/session answered another model (or another shape of it)' };
   }
-  return { ok: true, id: body.id };
+  return { ok: true, id: data.id };
 }
 
 /**
