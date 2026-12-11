@@ -295,6 +295,14 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 
 publish と merge は、書く前に origin の fetch URL と push URL（ちょうど 1 本）がどれも `--repo` の 6 つの形（github.com の `<repo>` を指す https の形・`ssh://` の形・scp の形〈ユーザ `git`〉の 3 つと、それぞれ末尾の `.git` の有無。字は `table-permit.mjs` の `originUrlProblem`）の 1 つかを照らす（H1）。`--queue` の worktree が `-` の entry は URL もローカルも読まず、PR が MERGED（同じ base・同じ repo）のときだけ記録と close をし、MERGED でなければ `table:` の行で exit 1。関門に渡す run は `withGhRetry` で包まない（包んだ run を受けると投げる）。
 
+### 既知の限界（人が受け入れたもの）
+
+関門が読む値と、書き込みが効く時点の間に remote が動きうる窓が残る。次は人が 2026-12-04（UTC。Issue #4664 のコメント）に受け入れた既知の限界。
+
+- **Q5**: merge の関門は `refs/remotes/<base>` の OID を読むが、`gh pr merge` が固定するのは `--match-head-commit` の PR の HEAD だけで、宛先（base）は固定しない。読んでから `gh pr merge` が効くまでの間に、remote の宛先が進む窓が残る。
+- **R1**: 最後に読んでから操作（push・create・merge）が効くまでの間に remote が動く窓は、関門が見ない。
+- **P1-6 ②**: PR の作成（`gh pr create`）に渡す `--head` は可変の枝名で、SHA ではない。関門が `ls-remote` でその枝を読んでから作成が効くまでの間に、枝が進む窓が残る。
+
 ## 6-2 マージの列（--queue）
 
 （#4277。2026-11-08 の run 4221-4259 では、マージの直列化を自作のシェル（`merge-one.sh` と待ち合わせ）で行い、待ち合わせが
