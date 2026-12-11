@@ -1,4 +1,5 @@
 {
+ "_note": "POST /api/session as the real server answers it: the status and the whole body, the `{data: Session.Info}` envelope and every key kept (OpenCode v2.4.4 and v2.3.2 answer this shape; their openapi.json declares the 200 as `{data: Session.Info}`, required `data`, additionalProperties false; B3-16, enabler-investigate-b3-16-2.md). The earlier copy kept only the unwrapped `data`. The key set is the raw answer's (id, projectID, model, cost, tokens, time, location); the values are the realsend-4775 launch's (the same session as session-before.json). Replaced: the worktree path (<WORKTREE>). `request` is what CommandMate sent. That launch's raw POST body was not kept (only its unwrapped `data` was): `body.data` here holds the same values as the same launch's GET (session-before.json `data`), and its key set and key order were checked to match the real v2.4.4 POST answer.",
  "listedAfterSeconds": 0.86,
  "request": {
   "method": "POST",
@@ -15,19 +16,32 @@
   }
  },
  "status": 200,
- "response": {
-  "id": "ses_db69249ebffepfjN0lm8rUDtR7",
-  "model": {
-   "id": "deepseek-v4.1-flash",
-   "providerID": "opencode-go",
-   "variant": "max"
-  },
-  "location": {
-   "directory": "<WORKTREE>"
-  },
-  "time": {
-   "created": 1796528256534,
-   "updated": 1796528256534
+ "body": {
+  "data": {
+   "id": "ses_db69249ebffepfjN0lm8rUDtR7",
+   "projectID": "60d837b792f240ad6e8fb1d03944d8678dd00e5c",
+   "model": {
+    "id": "deepseek-v4.1-flash",
+    "providerID": "opencode-go",
+    "variant": "max"
+   },
+   "cost": 0,
+   "tokens": {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   },
+   "time": {
+    "created": 1796528256534,
+    "updated": 1796528256534
+   },
+   "location": {
+    "directory": "<WORKTREE>"
+   }
   }
  }
 }

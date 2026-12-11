@@ -27,7 +27,9 @@
  *
  * Red before the fix: every row with a model (the start ignored it and opened the TUI with no
  * session; the route and the CLI refused opencode-v2's `--model`). Green before and after: the
- * rows without a model.
+ * rows without a model. B3-16 (2nd): `create.json` is now the real `POST /api/session` answer,
+ * `{data: Session.Info}`, passed through whole; red before reading `data`: every row whose launch
+ * opens the TUI (model-ok and the rest), the unwrapped negatives green before and after.
  *
  * @vitest-environment node
  */
@@ -209,7 +211,8 @@ afterAll(() => {
 
 const FIXTURES = resolve(__dirname, '../../../fixtures/opencode-v2-model-4775');
 interface Fixtures {
-  create: { response: Record<string, unknown> };
+  /** POST /api/session as the real server answers it: `{data: Session.Info}` (B3-16 2nd). */
+  create: { status: number; body: { data: Record<string, unknown> } };
   session: { body: { data: Record<string, unknown> } };
   models: { body: { data: Array<Record<string, unknown>> } };
   /** A9b: the real answer's shape, `variants` as `{id, settings}` objects (B3-16). */
@@ -450,9 +453,13 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     const directory = body.location?.directory;
     const headers = new Headers(init?.headers);
     row.posts.push({ model: body.model, directory: directory === h.wt ? 'WORKTREE' : directory, type: headers.get('content-type') });
-    const created = fx().create.response as { id: string; model: Record<string, unknown> };
+    // The real answer's body, passed through whole; the negatives change only what is inside `data`
+    // (or the envelope itself: unwrapped / data-null / data-array).
+    const { status: realStatus, body: real } = fx().create;
+    const created = real.data as { id: string; model: Record<string, unknown> };
+    const wrap = (data: unknown): Record<string, unknown> => ({ ...real, data });
     if (story.post === 'fail-after-relaunch') {
-      if (row.posts.length > 1) return json(200, created);
+      if (row.posts.length > 1) return json(realStatus, real);
       // A7b: the killed launch's POST answers after the next launch's line, and before that launch's
       // wrapper could have been handed anything (it lists the model from 900 ms after its line).
       const current = row;
@@ -462,27 +469,39 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     }
     switch (story.post) {
       case 'match':
-        return json(200, created);
+        return json(realStatus, real);
       case 'mismatch':
-        return json(200, { ...created, model: { ...created.model, variant: 'high' } });
+        return json(200, wrap({ ...created, model: { ...created.model, variant: 'high' } }));
       case 'fail':
         return json(500, { error: 'internal' });
       case 'net':
         throw new TypeError('fetch failed');
       case 'bad-id':
-        return json(200, { ...created, id: 'xyz-1; rm -rf' });
+        return json(200, wrap({ ...created, id: 'xyz-1; rm -rf' }));
       case 'extra-key':
-        return json(200, { ...created, model: { ...created.model, name: 'DeepSeek V4.1 Flash' } });
+        return json(200, wrap({ ...created, model: { ...created.model, name: 'DeepSeek V4.1 Flash' } }));
       case 'model-missing':
-        return json(200, Object.fromEntries(Object.entries(created).filter(([k]) => k !== 'model')));
+        return json(200, wrap(Object.fromEntries(Object.entries(created).filter(([k]) => k !== 'model'))));
       case 'model-null':
-        return json(200, { ...created, model: null });
+        return json(200, wrap({ ...created, model: null }));
       case 'other-id':
-        return json(200, { ...created, model: { ...created.model, id: 'deepseek-v4.1-pro' } });
+        return json(200, wrap({ ...created, model: { ...created.model, id: 'deepseek-v4.1-pro' } }));
       case 'other-provider':
-        return json(200, { ...created, model: { ...created.model, providerID: 'openrouter' } });
+        return json(200, wrap({ ...created, model: { ...created.model, providerID: 'openrouter' } }));
       case 'id-array':
-        return json(200, { ...created, id: [created.id] });
+        return json(200, wrap({ ...created, id: [created.id] }));
+      case 'unwrapped':
+        // The earlier fixture's shape: the session at the top level, no envelope.
+        return json(200, created);
+      case 'unwrapped-beside-bad-data':
+        // A good session at the top level beside a `data` that is not one: the top level is not read.
+        return json(200, { ...created, data: { ...created, id: 'xyz-1; rm -rf' } });
+      case 'data-null':
+        return json(200, wrap(null));
+      case 'data-array':
+        return json(200, wrap([created]));
+      case 'data-id-missing':
+        return json(200, wrap(Object.fromEntries(Object.entries(created).filter(([k]) => k !== 'id'))));
     }
   }
   const sessionPath = /^\/api\/session\/([^/]+)$/.exec(pathname);
