@@ -414,7 +414,7 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
     if (story.listing.startsWith('variant-')) {
       // A9b: the real answer's shape; the negatives replace only the requested entry's `variants`.
       const [objectFiller, objectTarget] = fx().modelObjects.body.data;
-      const objectVariants: Record<string, unknown[]> = {
+      const objectVariants: Record<string, unknown> = {
         'variant-objects': objectTarget.variants as unknown[],
         'variant-objects-other-id': [
           { id: 'low', settings: { reasoningEffort: 'low' } },
@@ -424,6 +424,11 @@ async function fakeServer(url: string, init?: RequestInit): Promise<Response> {
         'variant-object-id-not-string': [{ id: ['max'], settings: { reasoningEffort: 'max' } }],
         'variant-number': [0, 1, 2],
         'variant-null': [null],
+        'variant-objects-empty': [],
+        // not an array: an id → settings map
+        'variant-objects-map': { max: { id: 'max', settings: { reasoningEffort: 'max' } } },
+        // one element naming the variant beside elements that name none
+        'variant-objects-mixed': [null, { settings: { reasoningEffort: 'low' } }, { id: 'max', settings: { reasoningEffort: 'max' } }],
       };
       const objectShown = { ...objectTarget, variants: objectVariants[story.listing] };
       return json(200, { location: {}, data: listed ? [objectFiller, objectShown] : [objectFiller] });

@@ -29,7 +29,9 @@
  *  - A9  ... with the requested variant in its `variants` (an entry without a `variants` list does not list it) ...
  *  - A9b ... a variant is matched by its id: the real server answers each element as an object `{id, settings}`
  *        (B3-16; a string element is taken as the id too). An object without an `id`, an `id` that is not a
- *        string, another id, a number or null does not list it: refused, no POST, nothing typed.
+ *        string, another id, a number or null does not list it: refused, no POST, nothing typed. An empty
+ *        `variants`, or a `variants` that is not an array (an id → settings map), does not list it either.
+ *        One element naming the variant lists it even beside elements that name none (mixed).
  *  - A10 ... until a deadline of 20 000 ms after the line; past it: refused, no POST.
  *  - A11 POST /api/session at most once per launch (no retry on a failure, a mismatch, a network error).
  *  - A12 the POST body's `model` is `{id, providerID, variant}` of the request and `location.directory` the worktree,
@@ -190,10 +192,14 @@ export type Listing =
   /** A9b: the real answer's shape (`models-variant-objects.json`): `variants` as `{id, settings}` objects. */
   | 'variant-objects'
   /** A9b negatives: the requested entry's `variants` holds only elements that do not name the variant. */
-  | 'variant-objects-other-id' | 'variant-object-no-id' | 'variant-object-id-not-string' | 'variant-number' | 'variant-null';
+  | 'variant-objects-other-id' | 'variant-object-no-id' | 'variant-object-id-not-string' | 'variant-number' | 'variant-null'
+  /** A9b negatives: an empty `variants`, and a `variants` that is an id → settings map (not an array). */
+  | 'variant-objects-empty' | 'variant-objects-map'
+  /** A9b: `{id: 'max', settings}` beside elements that name no variant (null, an object without `id`): listed. */
+  | 'variant-objects-mixed';
 
 /** A9 / A9b: the listings that list the requested model with its variant. */
-const LISTING_LISTS: ReadonlySet<Listing> = new Set<Listing>(['target', 'variant-objects']);
+const LISTING_LISTS: ReadonlySet<Listing> = new Set<Listing>(['target', 'variant-objects', 'variant-objects-mixed']);
 
 export interface Story {
   /** The `--model` value of the first send / start, or null. */
@@ -272,6 +278,9 @@ const STORY_DEFS = {
   'list-variant-object-id-not-string': { ...BASE, listing: 'variant-object-id-not-string' },
   'list-variant-number': { ...BASE, listing: 'variant-number' },
   'list-variant-null': { ...BASE, listing: 'variant-null' },
+  'list-variant-objects-empty': { ...BASE, listing: 'variant-objects-empty' },
+  'list-variant-objects-map': { ...BASE, listing: 'variant-objects-map' },
+  'list-variant-objects-mixed': { ...BASE, listing: 'variant-objects-mixed' },
   'model-running': { ...BASE, running: true },
   'post-mismatch': { ...BASE, post: 'mismatch' },
   'post-fail': { ...BASE, post: 'fail' },
