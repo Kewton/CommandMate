@@ -1,0 +1,58 @@
+{
+  "version": "0.62.0",
+  "date": "2026-12-12",
+  "highlight": {
+    "ja": "OpenCode V2 を起こした直後に意図しないモデルで送られる問題を和らげ、送るときにモデルを選べるようにしました。worktree を削除しても履歴が残るようになりました。",
+    "en": "Reduced sends to an unintended model right after OpenCode V2 starts, and you can now choose the model when sending. Deleting a worktree now keeps its history."
+  },
+  "added": [
+    {
+      "ja": "停止中の OpenCode V2 を起こす送信で、モデルとバリアントを指定できるようになりました。",
+      "en": "You can now choose the model and variant when a send starts a stopped OpenCode V2 instance."
+    },
+    {
+      "ja": "スラッシュコマンドの候補に、Claude の /changelog と /eval-builder、Codex の /dot を追加しました。",
+      "en": "Added Claude's /changelog and /eval-builder and Codex's /dot to the slash command suggestions."
+    }
+  ],
+  "improved": [
+    {
+      "ja": "mem の決定には、行き先か期限が必須になりました。期限つきの許可は期限の後に閉じます。",
+      "en": "A mem decision now requires a destination or a deadline, and a time-limited permission closes after its deadline."
+    },
+    {
+      "ja": "承認待ち・許可・取り下げた決定の数が、バッジと決定の画面に出るようになりました。",
+      "en": "The counts of pending, granted and withdrawn decisions now appear on the badge and the decisions screen."
+    },
+    {
+      "ja": "mem が断るとき、直し方と行き先を伝えるようになりました。",
+      "en": "When mem refuses a request, it now explains how to fix it and where to go next."
+    },
+    {
+      "ja": "OpenCode V2 を起こした直後は、モデルの行が落ち着くまで待ってから最初の送信を打つようにしました。",
+      "en": "Right after OpenCode V2 starts, the first send now waits until the model row settles."
+    },
+    {
+      "ja": "スラッシュコマンドの候補から /release-notes を外し、/changelog の説明を CLI ごとに分けました。",
+      "en": "Removed /release-notes from the slash command suggestions and gave /changelog a description for each CLI."
+    }
+  ],
+  "fixed": [
+    {
+      "ja": "worktree を削除しても、検証・task・実行・relay・会話・費用などの履歴を消さないようにしました。",
+      "en": "Deleting a worktree no longer erases its verification, task, run, relay, conversation and cost history."
+    },
+    {
+      "ja": "名簿から消えた送り元への返事が、既定のツールへ打たれる問題を直しました。",
+      "en": "Fixed a reply to a sender removed from the roster being typed into the default tool."
+    },
+    {
+      "ja": "止まっているインスタンスへ brief の「今回は読まない」で送ると、届かない問題を直しました。",
+      "en": "Fixed a send to a stopped instance from the brief's skip button not being delivered."
+    },
+    {
+      "ja": "届いたか分からない行を確かめて送り直すとき、最初の試行の履歴が残るようにしました。",
+      "en": "Resending a row of unknown outcome now keeps the history of the first attempt."
+    }
+  ]
+}

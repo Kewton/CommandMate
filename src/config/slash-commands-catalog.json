@@ -1030,16 +1030,6 @@
       "source": "standard"
     },
     {
-      "name": "release-notes",
-      "descriptionKey": "slashCommands.descriptions.release-notes",
-      "category": "standard-util",
-      "cliTools": [
-        "claude"
-      ],
-      "isStandard": true,
-      "source": "standard"
-    },
-    {
       "name": "reload-plugins",
       "descriptionKey": "slashCommands.descriptions.reload-plugins",
       "category": "standard-util",
@@ -2151,7 +2141,7 @@
     },
     {
       "name": "changelog",
-      "descriptionKey": "slashCommands.descriptions.changelog",
+      "descriptionKey": "slashCommands.descriptions.changelog.copilot",
       "category": "standard-util",
       "cliTools": [
         "copilot"
@@ -2521,7 +2511,7 @@
     },
     {
       "name": "changelog",
-      "descriptionKey": "slashCommands.descriptions.changelog",
+      "descriptionKey": "slashCommands.descriptions.changelog.command-code",
       "category": "standard-util",
       "cliTools": [
         "command-code"
@@ -3431,7 +3421,7 @@
     },
     {
       "name": "changelog",
-      "descriptionKey": "slashCommands.descriptions.changelog",
+      "descriptionKey": "slashCommands.descriptions.changelog.antigravity",
       "category": "standard-util",
       "cliTools": [
         "antigravity"
@@ -4005,6 +3995,36 @@
       "category": "standard-util",
       "cliTools": [
         "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "changelog",
+      "descriptionKey": "slashCommands.descriptions.changelog.claude",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "eval-builder",
+      "descriptionKey": "slashCommands.descriptions.eval-builder",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "dot",
+      "descriptionKey": "slashCommands.descriptions.dot",
+      "category": "standard-util",
+      "cliTools": [
+        "codex"
       ],
       "isStandard": true,
       "source": "standard"
