@@ -1,5 +1,12 @@
 # changelog
 
+## 0.1.1 — decision の行き先・期限（CommandMate#4354）
+
+- 第 5 節の項 2 を、decision は行き先（`--promote-to`）か期限（`--expires-at`）のどちらかが要る形に直した。
+  どちらも無いと exit 2（`destination_required`）で断られ、何も保存されない。期限だけの「許可」の範囲と、
+  期限を過ぎた許可が次の mem の評価で閉じること、`--expires-at` を `--close-when`・decision 以外の kind に付けられないこと、
+  行き先は `mem update` で取り替えられるが外せないこと（`destination_removal`）を書いた
+
 ## 0.1.0 — 最初の版（CommandMate#4228）
 
 - 目的（次のセッションが環境から読み直せないもの＝意図・次の一手・人への質問・決定・罠を取り戻す）と
