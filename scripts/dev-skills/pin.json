@@ -1,5 +1,5 @@
 {
-  "ref": "8f950e289bfe86219dbe2b1d9d438190e3ab35fa",
+  "ref": "2cc4a91e6b2432ae77e5fd7c94ea2cdb5460bd9e",
   "packages": [
     {
       "id": "cmate-delegate-dev",
@@ -41,12 +41,12 @@
     {
       "id": "cmate-handoff-dev",
       "upstream": "skills/cmate-handoff",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "files": [
         {
           "path": "SKILL.md",
-          "upstreamSha256": "75b8d9aec41168fb6cd1d8cda4d7a9f844b06e879ae0d7f998639a91b1d00526",
-          "outputSha256": "5184c8f4bf943ff69b5137f610748a953453675a9fa3d332c69b31d2d1d1290b"
+          "upstreamSha256": "3ed3737c62cb17f3a5079dc7c1a9adbfef348de335dee505cea063b3e4913d32",
+          "outputSha256": "a9446628f672600e4ce230649cbf830ac18b731911c5425bce56e525ebb7ebfd"
         },
         {
           "path": "references/agent-compatibility.md",
@@ -55,8 +55,8 @@
         },
         {
           "path": "references/changelog.md",
-          "upstreamSha256": "409caf8675ecf92181e5506e78d30f0aa50c200c027c12c7665c759369f8651b",
-          "outputSha256": "53a8042e40321bd495e7228f06b1ec1aedbdbd1692241992586f2233fa7cd557"
+          "upstreamSha256": "f43906e7727bf393914bd4fe1195225891105dae100375c993e5c1b645ecc645",
+          "outputSha256": "6966884363b1986af0dc9cb2e624640dccd34bddce9db5a43f015fc1d8620d9c"
         },
         {
           "path": "references/exit-codes.md",
