@@ -101,6 +101,13 @@ export const ROSTER_CHANGED_ERROR_CODE = 'ROSTER_CHANGED';
 export const SEND_TARGET_CHANGED_ERROR_CODE = 'SEND_TARGET_CHANGED';
 
 /**
+ * Issue #4490: the `code` of the 410 the server answers for a record of a
+ * deleted worktree. Mirrors `WORKTREE_DELETED_CODE` in src/lib/db/archived-record.ts
+ * (the CLI does not import the server's db modules).
+ */
+export const WORKTREE_DELETED_ERROR_CODE = 'worktree_deleted';
+
+/**
  * Issue #4534 (Q3 (a)): exit 34 only when the server says nothing was delivered
  * (`sendOutcome: not_sent`). `unknown`, a missing or an unknown value is no
  * proof, and stays the unexpected error it is today.
@@ -187,6 +194,20 @@ export function handleApiError(
           return {
             message: 'The roster changed since it was read, so nothing was saved to it. Run the command again.',
             exitCode: RoleExitCode.CONFLICT,
+          };
+        }
+        return {
+          message: `Unexpected HTTP status: ${status}`,
+          exitCode: ExitCode.UNEXPECTED_ERROR,
+        };
+      case 410:
+        // Issue #4490: a record (task, verification run, relay, ask) whose
+        // worktree was deleted. The server's sentence says so; the default
+        // "Unexpected HTTP status: 410" did not. Same exit code as that default.
+        if (payload?.code === WORKTREE_DELETED_ERROR_CODE) {
+          return {
+            message: serverErrorDetail(payload) ?? 'The worktree of this record was deleted.',
+            exitCode: ExitCode.UNEXPECTED_ERROR,
           };
         }
         return {

@@ -301,7 +301,7 @@ commandmate send <worktree-id> "<message>" --auto-yes --auto-yes-answer-mode car
 | `--instance <id>` | **送り先の推奨指定方法**。インスタンスID（`<agent>` または `<agent>-<n>`、例: `codex` / `claude-2`）。未起動なら自動起動 | エージェントのプライマリインスタンス |
 | `--agent <id>` | roster に無いインスタンスをアドホック起動するときの補助（claude, codex, gemini, vibe-local, opencode, copilot, antigravity, command-code, opencode-v2） | roster の値・worktree既定 |
 | `--register` | `--instance` で指定したセッションをroster（エージェントインスタンス一覧）に登録 | - |
-| `--model <model>` | 使うモデル（copilot / antigravity / claude のみ）。**copilot** はセッション内で切り替える。**antigravity と claude は起動フラグ**なので、この send がセッションを起動するときだけ効き、稼働中のセッションに渡すと 400 になる（切り替えるにはセッションを止めてから送り直す）。claude の値は別名（`sonnet` / `opus` / `opus[1m]`）か完全な ID（`claude-sonnet-5`）。送り先（`--instance` か `--agent`）の指定が必須 | ツールの既定 |
+| `--model <model>` | 使うモデル（copilot / antigravity / claude / opencode-v2 のみ）。**copilot** はセッション内で切り替える。**antigravity・claude・opencode-v2 は起動フラグ**なので、この send がセッションを起動するときだけ効き、稼働中のセッションに渡すと 400 になる（切り替えるにはセッションを止めてから送り直す）。claude の値は別名（`sonnet` / `opus` / `opus[1m]`）か完全な ID（`claude-sonnet-5`）。opencode-v2 の値は `<providerID>/<modelID>#<variant>`（例 `opencode-go/deepseek-v4.1-flash#max`。variant は必須。[下の注](#opencode-v2-の---model)）。送り先（`--instance` か `--agent`）の指定が必須 | ツールの既定 |
 | `--auto-yes` | 送信前にAuto-Yesを有効化。送信の後に適用するとき（`--model` で後回しになるツール、ロールや固定つきで既に有効なとき）の失敗は、本文を送った後なので警告と exit 0 です。本文は送り直さず、警告のコマンドで有効化だけをやり直します。送信前の失敗はエラーで未送信です（Issue #4159） | - |
 | `--auto-yes-answer-mode <m>` | `--auto-yes` で有効にするときの答え方のモード（`recommended` / `careful`。[答え方のモード](#答え方のモードおまかせ慎重issue-3863)）。`--auto-yes` なしで指定すると exit 2（Issue #3863） | 新たに有効にするなら `recommended`、有効中なら今のモードのまま |
 | `--duration <d>` | Auto-Yesの有効期間（`1h`〜`24h`、1 時間刻み。例: `1h` / `3h` / `8h`）。範囲の外は `--auto-yes` の有無にかかわらず exit 2 | 1h |
@@ -354,6 +354,8 @@ CLI は送り手の種類を次の順に読み、最初に当たったものを�
 > **打鍵の API の送信の操作の鍵（Issue #4684）**: `POST /api/worktrees/<id>/direct-input`・`/special-keys`・`/interrupt` の本文は、`/send` と同じ任意の欄 `operationKey`（`/^[A-Za-z0-9_-]{16,128}$/`）を取ります。同じ worktree で同じ鍵の 2 本目は打たず、1 回目の答えに `replayed: true` を付けて返します（2xx は 200。1 回目が処理中なら待ち、待ち切れたら 409 `code: SEND_OPERATION_IN_PROGRESS`・`sendOutcome: "unknown"`）。1 回目が打っていない答え（409・404）でも同じ答えの再掲になります。別の本文・別の宛先・別の route（`/send` を含む）の同じ鍵は 409 `code: SEND_OPERATION_KEY_CONFLICT`・`sendOutcome: "not_sent"` で何も打ちません。形の違う鍵は 400 です。`commandmate interrupt` は鍵を送らず、答えは今までどおりです。覚えはサーバーのメモリだけで、再起動で消えます。
 
 > **プロンプトの答えの API の送信の操作の鍵（Issue #4684）**: `POST /api/worktrees/<id>/prompt-response`・`/respond` の本文も、同じ任意の欄 `operationKey` を取ります。同じ鍵の 2 本目の答えは打鍵の API と同じです（1 回目の答えに `replayed: true`、処理中の待ち切れは 409 `SEND_OPERATION_IN_PROGRESS`、別の本文・別の route の同じ鍵は 409 `SEND_OPERATION_KEY_CONFLICT`・`sendOutcome: "not_sent"`、形の違う鍵は 400）。`commandmate respond` は鍵を送らず、答えは今までどおりです。`/prompt-response/strict` は鍵を取りません。
+
+> **送信の操作の鍵の既知の限界（Issue #4714）**: worktree の行が消えた後の同じ鍵の再送は 404 で、先の答えは再掲されない（`/respond` を除く各 route は worktree の確認の後で鍵を取るため。存在しない id が鍵の枠を食わないための並び）。`/send` を除く 5 route（`/prompt-response`・`/respond`・`/direct-input`・`/special-keys`・`/interrupt`）が答えを返さずに終わった場合、鍵は 500・`sendOutcome: unknown`（本文『The request ended with no answer』）で最長 10 分（鍵は合わせて 1000 件まで）残り、同じ鍵の再送には同じ答えが `replayed: true` で返る。届いたかは分からないものとして読まれる（#4673 の E3 の設計）。`/send` は送信の処理に入った後に答えなしで終わると 500 `Failed to send message`・`sendOutcome: unknown` で同じく最長 10 分（1000 件まで）残り、入る前なら `sendOutcome: not_sent` で鍵が解放される。
 
 > **注意**: #4449 より前のサーバーに新しい CLI でつなぐと、書き込みの API が方針を判定しないため、断られる送信でもタスクやロールの設定が書かれてから `/send` が 409（exit 33）で断ることがあります。CLI とサーバーは同じ版にそろえてください。
 
@@ -436,7 +438,30 @@ fail-open で、「人間が答えた」を示すイベントが届かない事�
   - `--model` 付きの送信が、別のモデル（またはモデル指定なし）で進んでいる起動に行き当たったときは、合流せずに HTTP 400 で返ります（何も打ちません）。稼働中のセッションへの `--model` と同じ扱いです。
   - `kill-session` で止めた起動は、もう待つ対象ではありません（次の起動は新しい起動になります）。サーバーの片付けでセッションが止まったとき（リポジトリ削除、`commandmate sync`・リポジトリの scan・restore・clone 完了で消えた worktree のセッションと、同じ機会の `__global__` セッション）は、この扱いになりません。止まった起動が戻る（多くは失敗する）までに届いた送信や起動の要求は、その起動を待ってその結果を受け取ります。待つのは長くても上の期限（65 秒／35 秒）までで、止まった起動が早く失敗すればその時点で次は新しい起動になります（Issue #4032 で記録）。
 - Gemini は送信前に入力欄が 15 秒出なければ、何も打たずに `not-sent`（`prompt-not-ready`）で返ります（Issue #3981。以前は待ちを諦めて打っていました）。
+- CommandMate が起動した直後の OpenCode V2 への最初の送信は、入力欄のモデルの行（`<agent> · <モデル> <provider> · <variant>`。agent は `Build`・`Plan` など。40 列では `<モデル> · <variant>`。variant の無いモデルでは `· <variant>` が無い）が 3 秒同じ表示になるまで本文を打ちません（Issue #4775）。起動直後の TUI は下位の候補のモデルを表示し、モデルの一覧を読み終えてから既定のモデルに差し替えるため（1 台の機械での観察: 起動から 1.43 秒で下位の候補、2.03 秒から既定）、その間に打つと会話が別のモデル（別の課金先でありうる）で始まっていました。**これは時間による緩和で、モデルの保証ではありません。** 一覧の読み込みがこれより遅ければ、別のモデルへ打って成功と返ります。
+  - 待つのは入力欄を見つけてから最大 15 秒です。期限までに落ち着かず、行を一度でも読めたときは、何も打たずに `not-sent`（`opencode-v2-model-unconfirmed`。送信 API は 500＋`sendOutcome: not_sent`、CLI は exit 99）で返ります。`commandmate capture <worktree-id> --pane` でモデルを確かめてから送り直してください。行が変わり続ける pane への relay は、再配送のたびに最大 15 秒待ってから断ります。
+  - 行を一度も読めない画面では、15 秒待った後に今までどおり打ちます（最初の送信が 15 秒遅れます。warn のログ `opencode-v2-model-row-unreadable`）。
+  - 打つ直前に入力ロックの中で行をもう一度読み、落ち着いた行と違えば最大 2 秒読み直し、戻らなければ何も打たずに `not-sent`（`prompt-not-ready`）で返ります。待ちの間にダイアログが開いたときは、入力欄を待つときと同じ文で断ります。
+  - 待つのは、このサーバープロセスが起動した pane への送信だけです（入力ロックの中で行を確かめて打つか、行を読めないまま打つか、セッションを止めるまで。未送信で返ったときは、次の送信も待ちます）。既に動いていた pane・CommandMate の再起動の後の pane・ターミナルへの直接入力（`direct-input`・特殊キー）は待ちません。入力ロックを持って送る呼び手と画面からの送信（ターミナル送信）は、ロックを持つ時間・応答までの時間がこの分（最大 15 秒）長くなります。
 - ロックは 1 つのサーバープロセスの中だけのものです。同じ tmux を 2 つのサーバーが使う場合は調停されません。
+
+#### opencode-v2 の `--model`
+
+`send <worktree-id> "…" --instance <opencode-v2 のインスタンス> --model <providerID>/<modelID>#<variant>` は、停止中のインスタンスを起こすときだけ、そのモデルで会話を始めます（Issue #4775）。起動の手順は次のとおりです。
+
+1. インスタンス専用のサーバー（`scripts/opencode-v2/launch.sh`）が応答した後、`GET /api/model` にそのモデル（variant つき）が載るのを、起動の行から 20 秒まで待つ
+2. `POST /api/session` で、そのモデルとこの作業木の会話を **1 回だけ** 作る（失敗しても作り直さない）
+3. 応答のモデルが指定と同じで、ID が会話の ID の形（`ses…`）のときだけ、その ID を `--session` に渡して TUI を開く
+4. 本文を打つ直前に `GET /api/session/{id}` のモデルが指定と同じこと、入力欄の下の行があって `(unavailable)` でないことを確かめる（表示名と幅は比べない）。打った後にもう一度読み、同じと読めなければ成功と言わない（`indeterminate`、`opencode-v2-session-model-after-send`）
+
+1〜3 のどれかが欠けると何も打たず、TUI も既定のモデルでは開きません（`not-sent`、`opencode-v2-model-launch-refused`。送信 API は 500＋`code: OPENCODE_V2_MODEL_LAUNCH_REFUSED`、CLI は exit 99）。ID を渡した後に TUI が入力欄を出さずに終わったときも同じです。4 の打つ前の確認が欠けたときも何も打ちません（`not-sent`、`opencode-v2-session-model-unconfirmed`）。起動の後・最初のキーの前に TUI が終わり（Ctrl-C など）、その `--model` の送信がペインを `--model` なしで起こし直したとき（既定のモデルの TUI）や、その送信の前にセッションが止められ、ほかの手が上げた TUI に当たったときも、その送信は何も打たずに同じ理由で止まります。同じモデルの `--model` 送信が同じ起動に相乗りしたときは、どの送信も同じ扱いです。どの拒否の後も、セッションを止めてから `--model` を付けて送り直します。この起動にも上の「モデルの行が 3 秒同じになるまで待つ」が掛かります。動いているセッションへの `--model` は 400（`model_refused`）、`--model` の無い送信は今までどおりです。
+
+受け入れている限界:
+
+- `--model` の起動ごとに会話が 1 件作られます。失敗した起動では空の会話が OpenCode の一覧に残ります（CommandMate は削除しません）
+- OpenCode の内部の API を使います。OpenCode の版で形が変われば、観測した形（v2.4.4）と違うところで未送信に倒れます
+- 動いている会話のモデルは指定も確認もできません
+- variant を省いた指定は受けません（variant を省いた作成は確かめていないため）。インスタンスに専用のサーバーが無い起動（`--standalone` への退避）も断ります
 
 ### 送信の途中で宛先が変わったとき（Issue #4534）
 
@@ -1394,7 +1419,7 @@ kind は `promptData.type` や `sessionStatusReason`（`antigravity_selection_li
 | `autoYes.enabled` / `pollerActive` | Auto-Yes の有効状態 / サーバの poller が動いているか |
 | `autoYes.pollerRecord` | poller（または permission hook）が最後に「答えなかった」と記録したもの。`screenCorrelation` はこの画面との対応で、記録は画面を名指ししないため `unknown` / `type-mismatch` / `no-prompt-on-screen` のどれか |
 | `autoYes.contractEvaluation` | 契約の方針を**いま**この画面に当てた結果（`policy-withholds` + 理由 / `base-withholds` + 理由 / `policy-permits` / `no-base-answer` / `not-evaluated`）。`base-withholds`（Issue #3822）は契約より前の基本の判定で見送ったことを表し、契約の有無によらない（今は `allow-once-unidentified` だけ。契約を見直しても答えは戻らない）。理由の語は `AutoYesSuppressionReason` と同じ（[理由語の表](#autoyeslastsuppression-ポリシー抑止の観測issue-1684)） |
-| `lastSend` | このインスタンスへの直近の send の結末（Issue #3759）。`{ at, state, reason }`。`state` は `not-sent`（本文のキーを 1 つも打つ前に失敗。例: `prompt-not-ready`）/ `sent`（送信を確かめた）/ `indeterminate`（一部を打った後に失敗、または結果を確かめられない。composer に本文が残っていれば `reason: composer-residue`。新しい claude セッションの最初の送信で、Enter の後の入力欄に本文が見えないのに claude が `UserPromptSubmit` を報告しなかったときは `prompt-unreported`（Issue #4035）。`prompt-unreported` の本文は提出済みのことがある（`SessionStart` だけ届き http の `UserPromptSubmit` が届かない環境など）ので、再送の前に `commandmate capture <worktree-id> --pane` で確かめる。投げる直前に画面を 1 回読み直し、生成中なら `sent` にする（Issue #4048）。Enter の後に待つ間にセッションが作り直されたときは `not-sent`（`session-replaced`）ではなく `indeterminate`（旧プロセスが受け取った可能性がある。Issue #4048）。`sent` と答えた本文を次の send が入力欄で見つけたときは、その記録が `found-in-composer` に変わる（claude だけ・その本文の送信の記録だけ。claude 以外は warn のログだけで `lastSend` は変えない。Issue #4048）。変わるのはその送信の間だけで、恒久の記録は warn のログ `pre-send-found-submitted-body`）。opencode の HTTP 配送が届いたか分からず、キー入力も 2 回目の HTTP の送信もせずに止めたときは `dispatch-unknown`（Issue #4535。本文は届いていることがあるので、再送の前に `commandmate capture <worktree-id> --pane` で確かめる）。サーバ起動後に記録が無ければ null、古いサーバでは項目自体が無い 。`not-sent` の理由には、`prompt-not-ready` のほか、入力ロック（Issue #3945）に由来する `input-lock-timeout`（待ちの上限を超えた）/ `session-replaced`（待つ間にセッションが作り直された）/ `input-lock-lost`（入力の途中でロックの権利を失った）と、直前の再読込に失敗した `recheck-failed`、エージェントが終わりペインがシェルに戻っていたため何も打たなかった `agent-not-in-foreground`（Issue #4300。`commandmate instances <worktree-id> kill <instance-id>` でそのインスタンスのセッションを止めてから送り直す）、`--reply-to` / `ask --async` の結び付いた relay の予約が本文の直前に失われた（取り消し・期限切れ・別の送信に取られた）`relay-reservation-lost`（Issue #3992）、antigravity への送信をツールの利用方針が断った `tool-policy-denied`（Issue #4437。CLI は exit 33）、送信の途中で宛先が変わった（または確かめられなかった）ため止めた `target-changed`（Issue #4534。本文の入力が始まっておらず結果の分からない dispatch も残っていなければ `not-sent`、そうでなければ `indeterminate`。CLI は `not-sent` のとき exit 34）、送信の柵の使い方の誤り（CommandMate の不具合。宛先のせいではない）`fence-misuse`（Issue #4534。state はその失敗のもの）、長い本文を 1 回の貼り付けで送るときに tmux のバッファへ読み込めなかった（`load-buffer` の失敗。貼り付けの `paste-buffer` は走っていない）`paste-not-started`（Issue #4031。relay の有無によらず `not-sent`、送信 API の `sendOutcome` も `not_sent`。`paste-buffer` の失敗は従来どおり `indeterminate`（`send-error`）・`unknown`）がある（いずれも本文のキーは 1 つも打っていない）。未送信バーの Clear（`POST /api/worktrees/:id/clear-composer`）は、同じ入力ロックを待ち切れない・セッションが作り直された場合に 409 `INSTANCE_INPUT_BUSY` を返す（少し待って再試行）。クリアできなかったときは HTTP 200 のまま `cleared: false` を返す |
+| `lastSend` | このインスタンスへの直近の send の結末（Issue #3759）。`{ at, state, reason }`。`state` は `not-sent`（本文のキーを 1 つも打つ前に失敗。例: `prompt-not-ready`）/ `sent`（送信を確かめた）/ `indeterminate`（一部を打った後に失敗、または結果を確かめられない。composer に本文が残っていれば `reason: composer-residue`。新しい claude セッションの最初の送信で、Enter の後の入力欄に本文が見えないのに claude が `UserPromptSubmit` を報告しなかったときは `prompt-unreported`（Issue #4035）。`prompt-unreported` の本文は提出済みのことがある（`SessionStart` だけ届き http の `UserPromptSubmit` が届かない環境など）ので、再送の前に `commandmate capture <worktree-id> --pane` で確かめる。投げる直前に画面を 1 回読み直し、生成中なら `sent` にする（Issue #4048）。Enter の後に待つ間にセッションが作り直されたときは `not-sent`（`session-replaced`）ではなく `indeterminate`（旧プロセスが受け取った可能性がある。Issue #4048）。`sent` と答えた本文を次の send が入力欄で見つけたときは、その記録が `found-in-composer` に変わる（claude だけ・その本文の送信の記録だけ。claude 以外は warn のログだけで `lastSend` は変えない。Issue #4048）。変わるのはその送信の間だけで、恒久の記録は warn のログ `pre-send-found-submitted-body`）。opencode の HTTP 配送が届いたか分からず、キー入力も 2 回目の HTTP の送信もせずに止めたときは `dispatch-unknown`（Issue #4535。本文は届いていることがあるので、再送の前に `commandmate capture <worktree-id> --pane` で確かめる）。サーバ起動後に記録が無ければ null、古いサーバでは項目自体が無い 。`not-sent` の理由には、`prompt-not-ready` のほか、入力ロック（Issue #3945）に由来する `input-lock-timeout`（待ちの上限を超えた）/ `session-replaced`（待つ間にセッションが作り直された）/ `input-lock-lost`（入力の途中でロックの権利を失った）と、直前の再読込に失敗した `recheck-failed`、エージェントが終わりペインがシェルに戻っていたため何も打たなかった `agent-not-in-foreground`（Issue #4300。`commandmate instances <worktree-id> kill <instance-id>` でそのインスタンスのセッションを止めてから送り直す）、CommandMate が起動した直後の OpenCode V2 で入力欄のモデルの行が期限（15 秒）までに落ち着かなかったため何も打たなかった `opencode-v2-model-unconfirmed`（Issue #4775。送信 API は 500＋`sendOutcome: not_sent`、CLI は exit 99。`commandmate capture <worktree-id> --pane` でモデルを確かめてから送り直す。[下の注](#送信中に重なった入力入力ロック3952)）、OpenCode V2 の `--model` の起動が指定のモデルの会話で TUI を開けなかった `opencode-v2-model-launch-refused` と、その会話のモデルか入力欄のモデルの行を打つ直前に確かめられなかった `opencode-v2-session-model-unconfirmed`（Issue #4775。[opencode-v2 の `--model`](#opencode-v2-の---model)）、`--reply-to` / `ask --async` の結び付いた relay の予約が本文の直前に失われた（取り消し・期限切れ・別の送信に取られた）`relay-reservation-lost`（Issue #3992）、antigravity への送信をツールの利用方針が断った `tool-policy-denied`（Issue #4437。CLI は exit 33）、送信の途中で宛先が変わった（または確かめられなかった）ため止めた `target-changed`（Issue #4534。本文の入力が始まっておらず結果の分からない dispatch も残っていなければ `not-sent`、そうでなければ `indeterminate`。CLI は `not-sent` のとき exit 34）、送信の柵の使い方の誤り（CommandMate の不具合。宛先のせいではない）`fence-misuse`（Issue #4534。state はその失敗のもの）、長い本文を 1 回の貼り付けで送るときに tmux のバッファへ読み込めなかった（`load-buffer` の失敗。貼り付けの `paste-buffer` は走っていない）`paste-not-started`（Issue #4031。relay の有無によらず `not-sent`、送信 API の `sendOutcome` も `not_sent`。`paste-buffer` の失敗は従来どおり `indeterminate`（`send-error`）・`unknown`）がある（いずれも本文のキーは 1 つも打っていない）。未送信バーの Clear（`POST /api/worktrees/:id/clear-composer`）は、同じ入力ロックを待ち切れない・セッションが作り直された場合に 409 `INSTANCE_INPUT_BUSY` を返す（少し待って再試行）。クリアできなかったときは HTTP 200 のまま `cleared: false` を返す |
 
 **`lastSend` は「最後に終わった送信」ではありません（Issue #4065）。** 送信が並んだときは、入力ロックを渡された順（世代）で決めます。読む側の要求自身の結末とは限りません（自分の結末は `send` のエラーと送信 API の `sendOutcome` で見ます）。
 - ロックを渡された送信の記録（ロックの後・本文の前に断られた `not-sent` も含む）は、同じインスタンスで後からロックを渡された送信の記録が既にあれば残しません。
@@ -3822,8 +3847,8 @@ commandmate roles default codex --repo . --role reviewer
 
 ```bash
 commandmate mem now "<text>" [--close-when <cond>] [--evidence <ref>]
-commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond>] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>] [--evidence <ref>] [--key <key>]
-commandmate mem update <id> --if-version <n> [--text … | --stdin] [--close-when …] [--evidence …] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>]
+commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond> | --expires-at <ts>] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>] [--evidence <ref>] [--key <key>]
+commandmate mem update <id> --if-version <n> [--text … | --stdin] [--close-when … | --expires-at <ts>] [--evidence …] [--promote-to <dest>] [--quote "<words>" --quote-at <ts>]
 commandmate mem close <id> [--reason "<text>"]
 commandmate mem list [--all] [--branch <name>] [--json]
 commandmate mem check [--branch <name>] [--json]
@@ -3842,12 +3867,13 @@ commandmate mem decisions <itemId> [--worktree <id> | --repository <id>] [--effe
 mem add の --close-when は kind が waiting / next / external のとき必須（無いと終了コード 2 で、何も保存しない）。decision / note は省略できる。
 
 - `--close-when` を省略すると `now` → `replaced`、`note` → `manual`、`decision` → 反映（promote）まで閉じない
+- **decision には行き先か期限が要る**（Issue #4354、**Breaking**）：`--promote-to`（`issue:#N`・`pr:#N`・`path:docs/<name>.md`）も `--expires-at <オフセット付き ISO 8601>` も無い decision は exit 2（`destination_required`、`field=promoteTo`）で、何も保存しない。行き先が無く期限だけの decision を**許可**と呼ぶ。許可の期限は、`add` では今から 5 分後〜7 日後、`update` では今から 5 分後〜作成から 7 日後（外れると exit 2 `invalid_close_when`、`reason=expiry_out_of_range`）。行き先のある decision の期限には範囲を掛けない。期限を過ぎた許可は、次の `list`・`check`・brief で `condition`（終わりの理由 `time-passed`）として閉じる。行き先のある decision は期限が来ても閉じない（従来どおり未反映として残る）。`--expires-at` は `--close-when` と一緒に付けられず（exit 2 `invalid_request`、`field=expiresAt`）、decision 以外にも付けられない。期限を付けられるのは期限つきで作った decision だけで、ほかの decision の `update` に付けると exit 2（`invalid_close_when`、`reason=expiry_not_allowed`）。この規則は `add` と、行き先・条件・期限を変える `update` にだけ掛かり、これより前に保存された行き先の無い decision は本文だけの `update` なら今までどおり直せる。画面の追加と handoff は期限を送らない
 - `--close-when`：`manual` ・ `replaced`（now だけ）・ `issue:[host/owner/repo]#N` ・ `pr:[host/owner/repo]#N[?state=merged|closed]` ・ `branch:<name>?merged=<ref>[&scope=local|remote]` ・ `branch:<name>?deleted` ・ `relay:<id>` ・ `worktree:<id>` ・ `session:task:<id>` ・ `session:verify:<run id>` ・ `session:schedule:<実行ログ id>` ・ `at:<オフセット付き ISO 8601>`。`session:` は CommandMate が終わりを記録している 3 種類だけ（tmux のセッション名・PID は受けない）。`branch:…?deleted` も書いた時点の tip を保存する（ref が無ければ空）
 - `update` / `close` ができるのは作成した instance（同じ世代）と人（画面）だけ。instance を消して同じ ID で作り直すと別の世代になり、前の項目は変えられない（exit 55）
 - `update` の `--promote-to`・`--quote`・`--quote-at` は、承認の前に決定の行き先と引用を直す口（Issue #4354）。検査は `add` と同じ（`path:` は下の「自由入力の欄の検査」と同じ 1 つの検査を通る）。`--quote` と `--quote-at` は組で、片方だけは exit 2（`invalid_request`、`field` は欠けたほう）。**行き先は取り替えられるが外せない**：`--promote-to ''`（API の `promoteTo: ''`・`null`）は、今の行に行き先があるかどうかに関わらず exit 2（`invalid_promote_to`、`reason=destination_removal`）で、何も変えない。**この 3 つは decision だけの欄**で、ほかの kind（`now` を含む）に付けると exit 2（`invalid_request`、`field` は最初に与えた欄）で何も変えない（ほかの kind の `--text`・`--close-when`・`--evidence` は今までどおり直せる）。直せるのは `open` の decision だけ（`recorded`・`promoted`・`closed` は exit 55 `state_forbids`）。直すと版が 1 つ上がるので、直す前に作った承認の差分は使えなくなる（`reapproval_required`）。画面の編集はこの 3 つを送らない
 - `--key` を付けた `add` は、同じ key・同じ内容の再送で最初の項目を返す（`replayed: true`）。中身が違えば exit 54
 - `purge` は `--confirm` が無いと何も消さず、消える件数だけを出す。`recorded` / `promoted` の決定は `--include-decisions` が無いと対象にしない。**直近 24 時間に閉じた決定は、どの指定（`--include-decisions` を含む）でも消さず、件数にも入れない**（終わった許可・取り下げた決定を人が見られる窓。24 時間を過ぎると消せる。Issue #4354）。Agent のセッションの中からは断る（exit 55）
-- 件数の警告（`mem list` の `warnings`・`check --suggest` の `open_count`）の decision は、`open` と `recorded` だけを数える。`promoted`（反映済み）は数えない（Issue #4354）
+- 件数の警告（`mem list` の `warnings`・`check --suggest` の `open_count`）の decision は、`open` と `recorded` だけを数える。`promoted`（反映済み）と、期限を過ぎた許可（まだ閉じていなくても）は数えない（Issue #4354）
 - `mem list` の行の印：`expired` は decision の `at` の時刻を過ぎた（読むだけの時刻の比較で、閉じはしない）。`promote-to-refused:<理由>` は保存済みの行き先が使えない（下の「自由入力の欄の検査」。`--json` は `expired: true`・`promoteToRefusal`。Issue #4354）
 
 ### 閉じる条件の評価（Issue #4222）
@@ -3881,7 +3907,8 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 | `open_count` | ブランチの open の項目が警告の数に達した（`mem list` の警告と同じ式） |
 | `ref_unknown` | 条件の参照先が見つからない（`not_found` / `relay_not_found`。`--quiet` では見ない） |
 | `evidence_missing` | `evidence` の `path:` が今は無い（symlink も無い扱い） |
-| `decision_no_destination` | `open` の decision に記録の行き先（`promote_to`）が無い |
+| `decision_no_destination` | `open` の decision に記録の行き先（`promote_to`）も期限も無い（許可は除く） |
+| `decision_grant_expired` | 自分の許可（行き先が無く期限つきの decision）が期限を過ぎた。この `check --suggest` の評価が期限で閉じたもの（評価の前に open だったものだけ）も同じ返しで出す。文は閉じたものだけなら「期限で閉じました。続けるなら新しく作ってください」、まだ open のもの（評価の後に期限が来た）だけなら「まだ開いています。期限を延ばすか close」、両方なら両方を言う（`--quiet` では見ない。Issue #4354） |
 
 - 対象は、自分が作成者の項目（同じ instance の世代。作業木の ID を改名しても外れない）と、人が画面で書いた項目。**書くべきだったのに書かれていない意図までは見つけません**（書かれた項目の状態と、空の `now` だけを見る）
 - 出す文は code ごとの固定の文と ID・版だけで、項目の本文・ブランチ名は出しません。`--json` の `branch` は brief と同じ置き換え（秘密らしい・見えない文字を含むブランチは `null`）
@@ -3902,7 +3929,7 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 |:------:|------|
 | 0 | 成功（`--key` の再送で既存を返したときも） |
 | 1 | サーバーに届かない |
-| 2 | 入力の不正（`invalid_close_when` / `control_char` / `secret_like` / `too_long` / `absolute_path` / `outside_repository` / `symlink` / `sensitive_path` / `invalid_evidence` / `invalid_promote_to` / `invalid_key` / `target_required` など）。何も保存していない |
+| 2 | 入力の不正（`invalid_close_when` / `control_char` / `secret_like` / `too_long` / `absolute_path` / `outside_repository` / `symlink` / `sensitive_path` / `invalid_evidence` / `invalid_promote_to` / `destination_required` / `invalid_key` / `target_required` など）。何も保存していない |
 | 50 | `disabled`：そのブランチの mode が `off` か `derived`。何も保存していない（`check` は照会もしない） |
 | 51 | `version_conflict`：`--if-version` が今の版と違う。今保存されている項目を返す |
 | 52 | `not_registered` / `item_not_found` / `instance_not_found` / `branch_unresolved` |
@@ -3918,10 +3945,12 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 
 画面の上部で **リポジトリ → ブランチ** の順に選びます（Issue #4355）。
 
+**承認待ちのバッジ**（Issue #4354）：mem の mode が `on` のブランチの決定を、サイドバーの Repositories の行（PC とスマホの引き出し）と、サイドバーを閉じたときのレールにバッジで出します（ヘッダーには出しません）。数は「承認待ち N・反映待ち R・許可 M」（期限切れがあれば「（期限切れ K）」、直近 24 時間に終わった許可・取り下げがあれば「終わった許可 E・取り下げ W」を添える）の合計で、内訳はツールチップ（スマホの引き出しでは行の下の 1 行）に出ます。行き先の無い決定はバッジに入れず、決定の画面の 2 行目で見ます。全部 0 のときは出しません。同じ Git の root の間で mode が食い違うか、どの登録に属するかを判定できないブランチ・登録の確認が落ち着かないリポジトリがあると「?」と理由を出します（0 とは出しません）。押すと、1 つのブランチだけならその決定の画面、1 つのリポジトリの複数のブランチならそのリポジトリの決定の画面（ブランチを選ぶ）、複数のリポジトリなら最初の行のリポジトリの決定の画面へ移ります。読み直しは作業木の一覧の読み直しの拍で、前回から 30 秒未満は読みません。読むのは `GET /api/mem/decisions/summary`（DB を読むだけ。条件の評価・`gh`・書き込みはせず、git は所属の確認の `git rev-parse --git-common-dir` を root ごとに 1 回だけ）で、mode が `off`・`derived` のブランチは行には出ますがバッジの数には入りません。
+
 - リポジトリの select を選び直すと、そのリポジトリの画面へ移り、ブランチは外れます（同じ名前のブランチが別のリポジトリにあっても持ち越しません）
 - ブランチの select には、そのリポジトリの作業木のブランチ、閉じていない決定を持つブランチ、照合待ち（結果が分からない・書き込み中・反映待ち）の操作が残るブランチ（その決定が閉じた・消えた・作業木が無いときも）が、mode が `on` のものから並びます。各行はブランチの名前だけです（件数は付けません。承認待ちの件数は、選んだブランチの一覧の上の欄で見ます）
 - 選ぶと `/repositories/<id>/mem/decisions?branch=<name>` の同じ形の URL になります。既存のリンクもそのまま開けて、リポジトリとブランチが選ばれた状態で出ます（一覧に無いブランチは「一覧にありません」の印つきで選ばれます）
-- 一覧の上に「承認待ち N 件・反映待ち M 件」を出します（画面に出す件数はこの欄だけで、この一覧から数えます。承認の後に一覧を読み直すと減ります）。記録済み・反映待ちと反映済みの決定はそれぞれ畳んであり（既定は閉じる）、「承認待ちだけ」を入れると畳んだものを隠します。結果が不明・進行中・遷移待ちの操作を持つ決定は、状態にかかわらず畳まず、「承認待ちだけ」でも隠しません
+- 一覧の上に件数を 3 行で出します（Issue #4354。どれもサーバーが `mem decisions --json` の `counts` と同じ 1 つの数え方で数えた値で、画面では数え直しません）：1 行目「承認待ち N 件・反映待ち M 件」（承認待ちは行き先のある `open`。承認の後に一覧を読み直すと減ります）、2 行目「行き先なし K 件・許可 L 件（期限切れ J 件）」（期限切れは J が 1 以上のときだけ）、3 行目「直近 24 時間に終わった許可 E 件・取り下げた決定 W 件」（エージェントの `mem close` での取り下げも、人が画面で閉じたものも入ります）。3 行目の項目は「直近 24 時間に終わった許可・取り下げた決定」の畳みに、本文・作成者・終わり方・時刻で並びます（24 時間は `mem purge` が消さない窓と同じ定数）。件数の上に運用の規則を 3 文で出します（エージェントは決定を確定できない・承認していない決定と見ていない許可を根拠にしない・期限つきの許可は承認の対象でなく期限で閉じる）。記録済み・反映待ちと反映済みの決定はそれぞれ畳んであり（既定は閉じる）、「承認待ちだけ」を入れると畳んだものを隠します。結果が不明・進行中・遷移待ちの操作を持つ決定は、状態にかかわらず畳まず、「承認待ちだけ」でも隠しません
 
 1. 画面で項目と作業木を選び「差分を作る」。書く本文の全文・行き先（解決後の `Issue <host>/<owner>/<repo>#N`、または `<作業木> (<ブランチ>): <パス>`）・投稿するアカウント・効果（「仕様を変える決定」が既定／「記録だけ」）・期限（30 分）が出ます。作業木・効果・引用の確認を変えると、出ていた差分は消えます（作り直してから承認します）。Agent が書いた引用は、その本文をチェックの横に出し「Agent が記録した引用（未確認）」として書きます。原文と照らしてチェックしたときだけ「人が画面で確かめた引用」になります（チェックは項目を選び直すと外れます）。自由入力（決定の文・引用）はコードのブロックに入れ、見えない文字は `[U+XXXX]` に置き換えます
 2. 「承認して書く」。書く直前に、項目の版・行き先（host・repository・番号、または作業木・ブランチ・パス）・差分の基準にした内容の指紋・作業木の世代・mode・投稿者を照合し、どれかが変わっていれば **何も書かずに** 差分の作り直しを求めます（承認の後に別のセッションが文書を変えた・作業木を消した・別のブランチへ切り替えた・同じ項目を並行で承認した、など）
@@ -3943,9 +3972,9 @@ mem add の --close-when は kind が waiting / next / external のとき必須�
 
 ブランチの決定の一覧と、1 件の差分を CLI で**読めます**。**承認は画面だけ**です（CLI では承認できません。人の決定、2026-11-13）。どちらも GET だけで、DB・GitHub・作業木に何も書きません。
 
-- `commandmate mem decisions`：項目ごとに 1 行（`<id> <状態> v<版> by=<agent|human>(<instance>) to=<行き先|-> quote="<引用の先頭 40 文字>"|- approvals=<人が画面で承認した回数>`）と、承認の操作ごとに字下げの行（`op <id> <状態>[ pending-transition(<理由>)][ concurrent-edit][ unknown(<理由>)] decided-by=<server|human|-> effect=<spec|record_only>`）。最後の行が件数（`counts (before --pending): open=<N|unknown> recorded=<M|unknown> approvable=<yes|no>`）
+- `commandmate mem decisions`：項目ごとに 1 行（`<id> <状態> v<版> by=<agent|human>(<instance>) to=<行き先|-> quote="<引用の先頭 40 文字>"|- approvals=<人が画面で承認した回数>`）と、承認の操作ごとに字下げの行（`op <id> <状態>[ pending-transition(<理由>)][ concurrent-edit][ unknown(<理由>)] decided-by=<server|human|-> effect=<spec|record_only>`）。最後の行が件数（`counts (before --pending): open=<N|unknown> recorded=<M|unknown> approvable=<yes|no>`）。その前の行が内訳（Issue #4354、`breakdown: pending=<N> grants=<N> expired-grants=<N> no-destination=<N> ended-grants(24h)=<N> withdrawn(24h)=<N>`。分からないとき・古いサーバーでは `unknown`）
   - 「承認された」を 1 つの真偽に畳みません。項目の今の状態（`open`・`recorded`・`promoted`）、人の承認の回数（`approvals`）、外へ書けたか（操作の状態）を分けて出します。外へは書けたが項目が進んでいない操作は `succeeded pending-transition(<理由>)` と出ます（画面の「記録済みとして扱う」で進めます）
-  - 件数は `--pending` の**前**の数です。`open` は承認待ち、`recorded` は反映待ち。mode が `on` でないと `approvable=no`（数えるが承認できない）。同じ Git の root の間で mode が食い違うと `unknown`（0 とは出しません）
+  - 件数は `--pending` の**前**の数です。`open` は閉じていない決定（`pending` 承認待ち＝行き先あり・`grants` 許可・`expiredGrants` 期限切れでまだ閉じていない許可・`noDestination` 行き先なしの和）、`recorded` は反映待ち。`endedGrants`・`withdrawnDecisions` は直近 24 時間に終わった許可・取り下げた決定。`--json` の `counts` にはこれらの鍵が足されます（#4355 の `open`・`recorded`・`approvable` はそのまま。足した鍵は mode が食い違う・古いサーバーのとき `null`）。mode が `on` でないと `approvable=no`（数えるが承認できない）。同じ Git の root の間で mode が食い違うと `unknown`（0 とは出しません）
   - `--pending`：`open` の項目と、結果の確定していない操作（不明・進行中・遷移待ち）を持つ項目だけ
   - 対象：セッションの中では自分の作業木、通常のシェルでは `--worktree <id>`（ブランチは作業木の今のブランチ。`--branch` で別のブランチ）か `--repository <id> --branch <name>`
 - `commandmate mem decisions <itemId>`：その決定を書くとしたら書かれる本文を**参考として**出します。1 行目は必ず `REFERENCE ONLY — cannot be approved; approve on the screen`。**参考の差分は承認に使えません**（画面の差分と違い、操作の ID が空・投稿者が無い・期限が無い・引用は常に「Agent が記録した引用（未確認）」）。行き先が作業木の文書なら `--worktree` の作業木で解きます。作業木が無い（`--repository`）・別のブランチ・detached のときは本文だけを出し、行き先は `unresolved (worktree_required|branch_changed|branch_unresolved)` と出します（作業木を推測しない）

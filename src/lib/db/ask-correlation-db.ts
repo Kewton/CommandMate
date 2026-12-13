@@ -13,6 +13,7 @@
  * @module lib/db/ask-correlation-db
  */
 
+import { isArchivedWorktreeId, liveWorktreeSql } from './migrations/worktree-archive';
 import type Database from 'better-sqlite3';
 import type {
   AskAttributionReason,
@@ -121,6 +122,10 @@ export function reserveAsk(
   const row = getAskCorrelation(db, input.askId);
   if (!row) throw new Error(`ask correlation ${input.askId} could not be read back`);
   if (inserted.changes === 1) return { kind: 'reserved', row };
+  // Issue #4490 §4b: an askId whose row belongs to a deleted worktree is never
+  // "the same ask" — answering `existing` would hand back a reply that is not
+  // this send's. askId is the primary key, so it cannot be reserved again.
+  if (isArchivedWorktreeId(row.worktreeId)) return { kind: 'conflict', row };
   return row.bodyDigest === input.bodyDigest ? { kind: 'existing', row } : { kind: 'conflict', row };
 }
 
@@ -130,7 +135,11 @@ export function reserveAsk(
  * {@link ASK_CORRELATION_MAX_ROWS_PER_WORKTREE}. Outside the reservation's statement.
  */
 export function pruneAskCorrelations(db: Database.Database, worktreeId: string, now = Date.now()): number {
-  const aged = db.prepare('DELETE FROM ask_correlations WHERE created_at < ?').run(now - ASK_CORRELATION_RETENTION_MS).changes;
+  // Issue #4490 (Q7): an ask of a deleted worktree is history; the age sweep
+  // leaves it for the archive's own retention (PR2).
+  const aged = db
+    .prepare(`DELETE FROM ask_correlations WHERE created_at < ? AND ${liveWorktreeSql('worktree_id')}`)
+    .run(now - ASK_CORRELATION_RETENTION_MS).changes;
   const over = db
     .prepare(
       `DELETE FROM ask_correlations WHERE worktree_id = ? AND ask_id NOT IN (

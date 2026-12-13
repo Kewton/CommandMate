@@ -22,6 +22,7 @@ import type {
 import { OPEN_RELAY_STATES } from '@/lib/relay/types';
 import {
   KEEP_HELD_PAYLOAD_SET,
+  LIVE_RELAY_SQL,
   OPEN_STATE_PLACEHOLDERS,
   RELAY_COLUMNS,
   mapRelay,
@@ -147,7 +148,7 @@ export function listDeliverableRelayPayloads(
   const rows = db
     .prepare(`
       SELECT ${RELAY_COLUMNS}, payload_id FROM session_relays
-      WHERE pending_kind IS NOT NULL AND delivery_state IS NULL
+      WHERE pending_kind IS NOT NULL AND delivery_state IS NULL AND ${LIVE_RELAY_SQL}
       ORDER BY updated_at ASC
     `)
     .all() as Array<SessionRelayRow & { payload_id: string | null }>;
@@ -217,7 +218,7 @@ export function getRelayPendingPayload(
   id: string
 ): (RelayWithPendingPayload & { payloadId: string | null }) | null {
   const row = db
-    .prepare(`SELECT ${RELAY_COLUMNS}, payload_id FROM session_relays WHERE id = ?`)
+    .prepare(`SELECT ${RELAY_COLUMNS}, payload_id FROM session_relays WHERE id = ? AND ${LIVE_RELAY_SQL}`)
     .get(id) as (SessionRelayRow & { payload_id: string | null }) | undefined;
   if (!row || row.pending_kind === null || row.pending_body === null) return null;
   return {
@@ -271,7 +272,7 @@ function mapBinding(row: SessionRelayBindingRow): RelayBinding {
 /** One relay with its binding columns, or null. */
 export function getRelayBinding(db: Database.Database, id: string): RelayBinding | null {
   const row = db
-    .prepare(`SELECT ${RELAY_COLUMNS}, ${RELAY_BINDING_COLUMNS} FROM session_relays WHERE id = ?`)
+    .prepare(`SELECT ${RELAY_COLUMNS}, ${RELAY_BINDING_COLUMNS} FROM session_relays WHERE id = ? AND ${LIVE_RELAY_SQL}`)
     .get(id) as SessionRelayBindingRow | undefined;
   return row ? mapBinding(row) : null;
 }
@@ -281,7 +282,7 @@ export function listOpenBoundRelays(db: Database.Database): RelayBinding[] {
   const rows = db
     .prepare(`
       SELECT ${RELAY_COLUMNS}, ${RELAY_BINDING_COLUMNS} FROM session_relays
-      WHERE bind_mode = 'bound' AND state IN (${OPEN_STATE_PLACEHOLDERS})
+      WHERE bind_mode = 'bound' AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       ORDER BY created_at ASC
     `)
     .all(...OPEN_RELAY_STATES) as SessionRelayBindingRow[];
@@ -489,7 +490,7 @@ export function appendRelayHeldCandidate(
       .prepare(`
         SELECT held_candidates FROM session_relays
         WHERE id = ? AND bind_mode = 'bound' AND send_state IN ('awaiting','input_started')
-          AND state IN (${OPEN_STATE_PLACEHOLDERS})
+          AND state IN (${OPEN_STATE_PLACEHOLDERS}) AND ${LIVE_RELAY_SQL}
       `)
       .get(id, ...OPEN_RELAY_STATES) as { held_candidates: string | null } | undefined;
     if (!row) return false;

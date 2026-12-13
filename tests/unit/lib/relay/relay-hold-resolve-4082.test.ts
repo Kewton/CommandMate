@@ -45,6 +45,7 @@ import {
 } from '@/lib/db/relay-db';
 import { resetRelayServerBootId } from '@/lib/relay/relay-boot';
 import { resolveRelayHold, withdrawRelay } from '@/lib/relay/relay-service';
+import { LIVE_RELAY_SQL } from '@/lib/db/relay-bind-db-base';
 import type { RelayHoldAction } from '@/lib/relay/types';
 import type { SendAttemptReason, SendAttemptState } from '@/lib/session/send-attempt-types';
 
@@ -937,7 +938,8 @@ describe('the relay the resolve answers with is read before the commit (Issue #4
     const original = db.prepare.bind(db);
     let left = times;
     const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
-      if (left > 0 && sql.includes('from_worktree_id, from_instance_id') && /WHERE id = \?\s*$/.test(sql)) {
+      // #4490: the read now ends with the live predicate (an archived relay is not read).
+      if (left > 0 && sql.includes('from_worktree_id, from_instance_id') && sql.trimEnd().endsWith(`WHERE id = ? AND ${LIVE_RELAY_SQL}`)) {
         left -= 1;
         throw new Error('relay read refused');
       }

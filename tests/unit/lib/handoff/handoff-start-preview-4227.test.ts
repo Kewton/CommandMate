@@ -174,7 +174,7 @@ async function preview(extra: BriefBuildDeps = {}): Promise<StartPreviewResponse
 describe('the preview’s show conditions (§3.2) and its lines', () => {
   it('attended, on, injectOnStart, a pending boundary: shown with the boundary and three lines', async () => {
     setFeatures({ popup: true, injectOnStart: true });
-    await world.add('decision', undefined, { text: 'decide' });
+    await world.add('decision', undefined, { text: 'decide', promoteTo: 'issue:#1' });
     await world.add('note', undefined, { text: 'note' });
     const id = openPending();
     const body = await preview();
@@ -186,7 +186,7 @@ describe('the preview’s show conditions (§3.2) and its lines', () => {
   });
 
   it('derived: shown, the lines from A’s frozen list (C reads no hand-written item in derived)', async () => {
-    await world.add('decision', undefined, { text: 'decide' });
+    await world.add('decision', undefined, { text: 'decide', promoteTo: 'issue:#1' });
     await world.add('note', undefined, { text: 'note' });
     setFeatures({ popup: true, injectOnStart: true }, 'derived');
     openPending();

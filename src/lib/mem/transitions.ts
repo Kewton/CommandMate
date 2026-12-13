@@ -20,7 +20,21 @@ export type MemTransition =
    * (`recorded → closed`, `withdrawn`). Only the screen's close with the person's
    * explicit confirmation asks for it (`memWriteFromScreen`); `close` still refuses.
    */
-  | 'withdraw-recorded';
+  | 'withdraw-recorded'
+  /**
+   * Issue #4354 PR1c (design `mem-approval-4354.md` §3.2): a grant whose expiry has come is closed
+   * (`open → closed`, `condition`, the end reason `time-passed`). Only a decision that is `open`, has
+   * no destination and a marked expiry ({@link MemExpiryFacts}); the write's evaluation asks it, and
+   * `closeMemItemByCondition` asks it again on the row in its transaction.
+   */
+  | 'expire';
+
+/** What `expire` reads of the row besides the kind and the state. */
+export interface MemExpiryFacts {
+  hasDestination: boolean;
+  /** The stored condition is a marked expiry (`expires: true`). */
+  markedExpiry: boolean;
+}
 
 export type MemTransitionResult = { ok: true; next: MemState; reason?: MemCloseReason } | { ok: false };
 
@@ -30,9 +44,15 @@ export type MemTransitionResult = { ok: true; next: MemState; reason?: MemCloseR
  * - `close` of an open decision is a withdrawal; of a recorded one, refused (the screen closes it
  *   with `withdraw-recorded`, Issue #4227).
  * - `condition` never closes a decision before it is promoted (it stays as not yet reflected).
+ * - `expire` closes a grant only (Issue #4354 PR1c): a decision, `open`, no destination, a marked expiry.
  */
-export function memTransition(kind: MemKind, state: MemState, transition: MemTransition): MemTransitionResult {
+export function memTransition(kind: MemKind, state: MemState, transition: MemTransition, facts?: MemExpiryFacts): MemTransitionResult {
   if (state === 'closed') return { ok: false };
+  if (transition === 'expire') {
+    // I2: a destination is never closed before it is reflected; I6: an unmarked `at` is no expiry.
+    const grant = kind === 'decision' && state === 'open' && facts !== undefined && !facts.hasDestination && facts.markedExpiry;
+    return grant ? { ok: true, next: 'closed', reason: 'condition' } : { ok: false };
+  }
   if (kind !== 'decision') {
     if (state !== 'open') return { ok: false };
     switch (transition) {

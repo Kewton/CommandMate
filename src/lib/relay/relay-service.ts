@@ -17,6 +17,7 @@
  * @module lib/relay/relay-service
  */
 
+import { liveWorktreeSql } from '@/lib/db/migrations/worktree-archive';
 import type Database from 'better-sqlite3';
 import {
   countOpenRelaysBetween,
@@ -767,6 +768,7 @@ export const RECENT_REPLY_ROUNDS_SQL = `
                 THEN delivered_at ELSE delivery_at END AS at
     FROM session_relays
     WHERE from_worktree_id = @worktreeId AND from_instance_id = @instanceId
+      AND ${liveWorktreeSql('to_worktree_id')}
       AND ((sent_request_id IS NOT NULL AND delivered_at >= @since)
            OR (delivery_state = 'uncertain' AND pending_kind = 'reply'
                AND delivery_at >= @since))
@@ -989,6 +991,8 @@ export function recordOpenedRelay(
     to: `${relay.to.worktreeId}/${relay.to.instanceId}`,
     hops: relay.hops,
     bindMode: relay.bindMode,
+    // Issue #4538: the requester's roster tool recorded on the row (a tool ID or null).
+    requesterTool: relay.requesterTool,
   });
 
   writeRelaySystemLine(

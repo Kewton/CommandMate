@@ -2113,10 +2113,29 @@ async function waitEsrch(pid: number): Promise<number> {
  * with the <lock>, each `g<M>` aged as the <lock> is (the owner-less generation's grace runs from its
  * mtime, §4.4).
  */
-function copyGens(from: string, to: string, ageMs: number): void {
-  const src = lockSync.genDirOf(lockOfRoot(from));
+/**
+ * #4559 PR-3b (approved expectation change, the 2 bash K rows): bash keeps its chain under its own lock root
+ * (`<r>/verify-root`, bashEnv), by path (C7) — the chain of each copy is the one bash would choose there, computed by
+ * the same genDirOf under that root (the C7 parity of the two implementations).
+ */
+function genDirFor(impl: Impl, r: string): string {
+  if (impl !== 'bash') return lockSync.genDirOf(lockOfRoot(r));
+  const verifyRoot = path.join(r, 'verify-root');
+  fs.mkdirSync(verifyRoot, { recursive: true });
+  const saved = process.env.CM_VERIFY_LOCK_ROOT;
+  process.env.CM_VERIFY_LOCK_ROOT = verifyRoot;
+  try {
+    return lockSync.genDirOf(lockOfRoot(r));
+  } finally {
+    if (saved === undefined) delete process.env.CM_VERIFY_LOCK_ROOT;
+    else process.env.CM_VERIFY_LOCK_ROOT = saved;
+  }
+}
+
+function copyGens(from: string, to: string, ageMs: number, impl: Impl): void {
+  const src = genDirFor(impl, from);
   if (!fs.existsSync(src)) return;
-  const dst = lockSync.genDirOf(lockOfRoot(to));
+  const dst = genDirFor(impl, to);
   fs.rmSync(dst, { recursive: true, force: true });
   fs.cpSync(src, dst, { recursive: true });
   for (const n of fs.readdirSync(dst)) agedAll(path.join(dst, n), ageMs);
@@ -2128,11 +2147,11 @@ async function takenBy(impl: Impl, who: 'acquire-head-grace' | 'acquire-head-nog
   const r = fs.mkdtempSync(path.join(root, `by-${who}-`));
   fs.cpSync(lockOfRoot(from), lockOfRoot(r), { recursive: true });
   agedAll(lockOfRoot(r), H.OLD_MS);
-  copyGens(from, r, H.OLD_MS);
+  copyGens(from, r, H.OLD_MS, impl);
   const young = fs.mkdtempSync(path.join(root, `young-${who}-`));
   fs.cpSync(lockOfRoot(from), lockOfRoot(young), { recursive: true });
   agedAll(lockOfRoot(young), 0);
-  copyGens(from, young, 0);
+  copyGens(from, young, 0, impl);
   const old = await H.drive(impl, who, r);
   const fresh = await H.drive(impl, who, young);
   if (old.code === 'acquired' && fresh.code === 'acquired') return 'recover-when-pid-gone';

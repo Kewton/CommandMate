@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
+import { liveWorktreeSql } from './migrations/worktree-archive';
 import type { ChatMessage, MessageType, PromptAnsweredBy, PromptData } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { createLogger } from '@/lib/logger';
@@ -618,6 +619,9 @@ export function deleteAllMessages(
  * @param db - Database instance
  * @param messageId - ID of the message to delete
  * @returns True if a message was deleted, false otherwise
+ *
+ * Issue #4490: a row of a deleted worktree (archive ID) is history; a delete by
+ * id does not reach it.
  */
 export function deleteMessageById(
   db: Database.Database,
@@ -625,7 +629,7 @@ export function deleteMessageById(
 ): boolean {
   const stmt = db.prepare(`
     DELETE FROM chat_messages
-    WHERE id = ?
+    WHERE id = ? AND ${liveWorktreeSql('worktree_id')}
   `);
 
   const result = stmt.run(messageId);
@@ -767,6 +771,10 @@ export interface GetMessagesByDateRangeOptions {
  *
  * Issue #607: Cross-worktree message retrieval for daily summary
  *
+ * Issue #4490: messages of a deleted worktree (archive ID) are left out, as
+ * before #4490 when they went with their worktree (the daily summary's input
+ * and the day's message count stay what they were).
+ *
  * @param db - Database instance
  * @param options - Date range and filter options
  * @returns ChatMessage[] sorted by timestamp ASC
@@ -781,6 +789,7 @@ export function getMessagesByDateRange(
     SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
     FROM chat_messages
     WHERE timestamp >= ? AND timestamp < ?
+      AND ${liveWorktreeSql('worktree_id')}
   `;
 
   if (!includeArchived) {

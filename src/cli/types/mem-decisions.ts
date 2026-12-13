@@ -12,7 +12,7 @@
 
 import type { MemItemView } from '../../types/mem';
 import type { PromoteOperationView, PromoteReferenceDiffView } from '../../lib/promote/model';
-import type { DecisionCounts } from '../../lib/promote/decision-counts';
+import type { DecisionCounts, DecisionCountsDetail } from '../../lib/promote/decision-counts';
 
 export type { PromoteReferenceDiffView };
 
@@ -22,8 +22,11 @@ export interface PromoteListWire {
   mode: string;
   ambiguous?: { reason: string | null; roots: Array<{ repositoryId: string; name: string }> };
   branch: string;
-  /** Issue #4355: absent from a server before it (the CLI then counts with the same function). */
-  counts?: DecisionCounts;
+  /**
+   * Issue #4355: absent from a server before it (the CLI then counts with the same function). Issue
+   * #4354 PR2: with the breakdown (`DecisionCountsDetail`) from a server after it.
+   */
+  counts?: DecisionCounts | DecisionCountsDetail;
   decisions: Array<{ item: MemItemView; unreflected: boolean; operations: PromoteOperationView[] }>;
   unresolved: Array<{ operation: PromoteOperationView; item: MemItemView | null; itemVersion: number | null }>;
 }
@@ -75,6 +78,25 @@ export interface MemDecisionUnresolvedJsonV1 {
   operation: MemDecisionOperationJsonV1;
 }
 
+/**
+ * `counts` of `--json` (schema 1). The first three keys are #4355's; the rest are added by Issue #4354
+ * PR2 (design §4.1, keys added only): the breakdown the server read at its clock — `pending` +
+ * `grants` + `expiredGrants` + `noDestination` = `open`; `endedGrants` / `withdrawnDecisions` ended
+ * within the last 24 hours. Each added key is null when the mode is `ambiguous` or the server is older
+ * than the breakdown (unknown, never 0).
+ */
+export interface MemDecisionsCountsJsonV1 {
+  open: number | null;
+  recorded: number | null;
+  approvable: boolean;
+  pending: number | null;
+  grants: number | null;
+  expiredGrants: number | null;
+  noDestination: number | null;
+  endedGrants: number | null;
+  withdrawnDecisions: number | null;
+}
+
 /** `commandmate mem decisions --json` (schema 1). */
 export interface MemDecisionsJsonV1 {
   schema: 1;
@@ -82,7 +104,7 @@ export interface MemDecisionsJsonV1 {
   branch: string;
   mode: string;
   /** Before `--pending` (I7). `open` / `recorded` are null when the mode is `ambiguous`. */
-  counts: { open: number | null; recorded: number | null; approvable: boolean };
+  counts: MemDecisionsCountsJsonV1;
   /** Whether `--pending` filtered `decisions`. */
   pending: boolean;
   decisions: MemDecisionJsonV1[];

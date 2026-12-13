@@ -23,6 +23,13 @@ import { useTranslations } from 'next-intl';
 import { Modal } from '@/components/ui/Modal';
 import { FullScreenModal } from '@/components/common/FullScreenModal';
 import { useIsMobile } from '@/hooks/useIsMobile';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 import {
   TIMER_DELAYS,
   MAX_TIMER_MESSAGE_LENGTH,
@@ -65,6 +72,8 @@ export function TimerEditDialog({
 }: TimerEditDialogProps) {
   const t = useTranslations('schedule');
   const isMobile = useIsMobile();
+  // Issue #4398 (a2): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   // Resolve the agent roster: explicit instances when configured, otherwise the
   // primary instance of every CLI tool (legacy behavior, byte-for-byte compat).
@@ -109,10 +118,14 @@ export function TimerEditDialog({
     const selected = resolvedInstances.find((inst) => inst.id === selectedInstanceId);
     if (!selected) return;
 
+    // Issue #4398 (a2): the create is an operation of the page. Refused at the press (another entry took a
+    // 401), nothing happens: not sent, not submitting, the warning and the typed message left as they are.
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     setWarning(null);
     setIsSubmitting(true);
     try {
-      const res = await fetch(`/api/worktrees/${worktreeId}/timers`, {
+      const res = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/timers`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -121,7 +134,7 @@ export function TimerEditDialog({
           message: message.trim(),
           delayMs: selectedDelay,
         }),
-      });
+      }, handoffPageOperationOptions(pressed));
 
       if (res.ok) {
         const data = await res.json();
@@ -136,7 +149,9 @@ export function TimerEditDialog({
           onClose();
         }
       }
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened — the dialog stays with the message.
+      if (isHandoffPageOperationRefused(err)) return;
       // Error handled silently (mirrors the pre-#945 inline-form behavior).
     } finally {
       setIsSubmitting(false);
@@ -150,6 +165,7 @@ export function TimerEditDialog({
     isSubmitting,
     onSaved,
     onClose,
+    handoffOwner,
   ]);
 
   // ----- Shared body: flat 3-field form -----

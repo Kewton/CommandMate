@@ -10,7 +10,9 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { withdrawRelay } from '@/lib/relay/relay-service';
+import { toRelayResponse } from '@/lib/relay/relay-response';
 import { createLogger } from '@/lib/logger';
 
 const logger = createLogger('api/relay-cancel');
@@ -28,8 +30,12 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid relay ID format' }, { status: 400 });
     }
 
-    const result = withdrawRelay(getDbInstance(), relayId);
+    const db = getDbInstance();
+    const result = withdrawRelay(db, relayId);
     if (!result.ok && result.reason === 'not_found') {
+      // Issue #4490: a relay of a deleted worktree reads as not found to the
+      // withdraw (nothing is written); the answer tells it apart.
+      if (isArchivedRecord(db, 'relay', relayId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
       return NextResponse.json({ error: 'Relay not found' }, { status: 404 });
     }
     if (!result.ok && result.reason === 'delivering') {
@@ -55,7 +61,7 @@ export async function POST(
       );
     }
 
-    return NextResponse.json({ relay: result.relay }, { status: 200 });
+    return NextResponse.json({ relay: toRelayResponse(result.relay) }, { status: 200 });
   } catch (error: unknown) {
     logger.error('error-cancelling-relay:', {
       error: error instanceof Error ? error.message : String(error),

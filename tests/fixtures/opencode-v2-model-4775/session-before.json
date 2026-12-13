@@ -1,0 +1,31 @@
+{
+ "status": 200,
+ "body": {
+  "data": {
+   "id": "ses_db69249ebffepfjN0lm8rUDtR7",
+   "projectID": "60d837b792f240ad6e8fb1d03944d8678dd00e5c",
+   "model": {
+    "id": "deepseek-v4.1-flash",
+    "providerID": "opencode-go",
+    "variant": "max"
+   },
+   "cost": 0,
+   "tokens": {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   },
+   "time": {
+    "created": 1796528256534,
+    "updated": 1796528256534
+   },
+   "location": {
+    "directory": "<WORKTREE>"
+   }
+  }
+ }
+}

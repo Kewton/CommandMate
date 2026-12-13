@@ -279,29 +279,31 @@ Issue の直し方 2（行き先の必須化）と追記 2（期限つきの決�
 - `ambiguous` は、足した欄も null
 
 **API**:
-- `GET /api/mem/decisions/pending`（名前は見立て）。登録されたリポジトリのブランチごとに、上の欄を返す
-- 副作用なし: 条件の評価・`gh`・git の照会・書き込みを一切しない。DB の読みと時刻の比較だけ（I3）
-- 全部のブランチを、1 本の SELECT で読む（見立て。§9）
+- `GET /api/mem/decisions/summary`（PR2 で確定。PM Q6）。登録されたリポジトリのブランチごとに、上の欄を返す。所属が落ち着かないリポジトリは行を落として「不明」に数え（0 と言わない）、全体は 200。branch の無い（detached の）decision は数えない
+- 副作用なし: 条件の評価・`gh`・書き込みを一切しない。DB の読みと時刻の比較だけ（I3）。git は所属の解決の `git rev-parse --git-common-dir` だけを許し、1 回の読みの中だけの memo で root の数の回数にする（人の決定 12-06、Q2。第 3.1 版の「git の照会を一切しない」を直した）
+- mode の解決は root ごとの設定と所属の解決なので、1 本の SELECT にはならない（§9 の 3 の見立てどおり）
 
 **表示**:
-- PC はヘッダー（`src/components/layout/Header.tsx`）、スマホはサイドバーかメニュー
+- サイドバーの移動先の行（Repositories の行。Review の数の前例）＋レール＋スマホの引き出し。ヘッダーには置かない（人の決定 12-06、Q1。ヘッダーは `/worktrees/*` で出ず、作業中の画面で見えないため。第 3.1 版の「PC はヘッダー」を直した）
+- バッジの合計は mode `on` のブランチだけ（PM Q3）
 - 「承認待ち N・反映待ち R・許可 M」を出す（PM の決定 Q3: `noDestination` は数に入れず、決定の画面で別に出す）
   - 許可の数も必ず出す（I4。レビュー A P1-1 の直し方 2）
   - `expiredGrants` があれば「許可 M（期限切れ K）」
   - 直近 24 時間に終わった許可・取り下げた決定があれば「終わった許可 E・取り下げ W」を添える（A P1-1 の残り）
   - 全部 0 なら出さない
 - 押した先:
-  - 承認待ち・許可が 1 つのブランチにだけあれば、そのブランチの決定の画面へ直接行く
-  - 複数なら、#4355 のリポジトリ → ブランチの select の画面へ行く（ブランチの行に件数は付けない。#4355 の決定 5-2b に合わせる。レビュー B P2-4）。バッジが全体の数で、先はブランチを選ぶだけ
+  - 1 つのブランチだけなら、そのブランチの決定の画面へ直接行く
+  - 1 つのリポジトリの複数のブランチなら、そのリポジトリの決定の画面（ブランチの select。行に件数は付けない、#4355 の 5-2b）。複数のリポジトリなら、最初の行のリポジトリの決定の画面（PM Q4）
 - 「?」（`ambiguous`）: 「確認できません（ブランチの mode の設定が、同じ git の登録の間で食い違っています）」の説明を出す。PC はツールチップ、スマホはタップで出す（レビュー B P3-2）
-- 読み直し: ヘッダーの既存の読み直しに合わせる。新しいタイマーは足さない（D13）
+- 読み直し: 既存の作業木の一覧の poll の拍で読み、最後の読みから 30 秒未満は読まない。新しいタイマーは足さない（D13。人の決定 12-06、Q1）
 
 **決定の画面の冒頭の数（F17）**:
 - 今の「承認待ち N 件・反映待ち M 件」は、一覧の `open` を数えている
 - これを、次のように変える:
   - 1 行目: 同じ関数の `pending`（承認待ち）と `recorded`（反映待ち）
   - 2 行目: 「行き先なし K 件・許可 L 件（期限切れ J 件）」
-  - 3 行目: 「直近 24 時間に終わった許可 E 件・取り下げた決定 W 件」。押すと、閉じた行の一覧（本文・作成者・終わり方・時刻）を開く。閉じた行の一覧は今の画面の「閉じた項目」の表示を使う（見立て）
+  - 3 行目: 「直近 24 時間に終わった許可 E 件・取り下げた決定 W 件」。閉じた行の一覧（本文・作成者・終わり方・時刻）は、決定一覧の API の `recentlyEnded` を畳みで出す（決定の画面に「閉じた項目」の表示は無かったので、畳みを 1 つ足した。PR2）
+  - 「取り下げ」は閉じた者で絞らない（PM Q-E1-1。エージェントの `mem close` も人の画面の閉じも入る）
 - PR2 で画面・`cli-operations-guide.md` の決定の画面の節（`:3842`）・`mem decisions` の表示を一緒に直す（レビュー B P1-1）
 - `mem decisions --json` の `counts` は欄を足すだけで、既存の欄は変えない
 
@@ -430,6 +432,15 @@ Issue の直し方 2（行き先の必須化）と追記 2（期限つきの決�
   - (a) の案: 書くときに親が無いのを exit 2 で断る。公開の CLI の契約の変更なので、人の了承の後にする。試験 `promote-to-one-rule-4354.test.ts` の「既知の残り（#4354 P2-1）」の行が今の振る舞いを固定しており、(a) を入れると赤になる
 - `.git`: 書くときも preview も、正規化（`findSensitivePathSegment`、大文字小文字を問わない）が先に `sensitive_path` で断る。規則の `git_dir` は二重の守りで、入力からは返らない。届くのは、DB に直接 `.git` の下の行き先が書かれた行の `promoteToRefusal` だけ
 - 追加の範囲（Issue のコメント 2026-11-21）: `promote_to` の `path:` は `checkPromoteToPath`（`src/lib/mem/validate.ts`）1 つを、書くとき（`validatePromoteTo`）と preview・承認・書き込みの直前（`checkDocPath`）が通す。ディスクに依らない規則（`.git`・指示ファイル・`.md`）は `src/lib/promote/promote-to-rule.ts` の `promoteToPathRule`。保存済みの行は `presentMemItem` が `promoteToRefusal` で理由を示す
+
+### 7.2 PR2 の実装の記録（2026-12-06、#4493 を含む）
+
+- 件数の API: `GET /api/mem/decisions/summary`（`src/lib/promote/decision-waiting.ts`）。行は `decisionCountsOf(mode, items, now)` の戻りをそのまま広げる。同じ git の root を 2 つ登録しても所属の `members[0]` で 1 回だけ数える。合計は mode `on` の行だけ
+- 決定一覧の API（`promoteList`）の `counts` を、閉じた行を含む全部の decision から `now` つきで数える（#4493。絞った後に数えると取り下げは常に 0 だった）。直近 24 時間に終わった行を `recentlyEnded` で返す（数と一覧は同じ述語 `recentEndOf`）
+- 窓は 1 つの定数: `MEM_PURGE_RECENT_DECISION_MS = DECISION_RECENT_WINDOW_MS`（`mem-db.ts` が `decision-counts.ts` から import。逆向きは CLI のビルドが落ちる）
+- `mem decisions --json` の `counts` に 6 つの鍵を足す（既存の 3 つは同じ）。テキストは最後の行を変えず、その前に `breakdown:` の 1 行
+- `decisionCountsUnder`（ブランチの API）は変えない
+- 決定（PM・人、12-06）: Q-E1-1 閉じた者で絞らない。Q1 置き場はサイドバーの行・レール・引き出し（ヘッダーは無し）、読み直しは poll の拍で 30 秒未満は読まない。Q2 git は `rev-parse --git-common-dir` だけ・1 回の読みの memo（`resolve.ts` は変えない）。Q3 合計は mode `on` だけ。Q4 押した先。Q6 API の名前・不明の扱い・detached を数えない
 
 ---
 

@@ -67,6 +67,29 @@ export type SendAttemptReason =
    */
   | 'agent-not-in-foreground'
   /**
+   * `not-sent`: the first send to an OpenCode V2 pane its own launch started
+   * found the composer's model row still changing (or coming and going) until
+   * the wait's limit, so nothing was typed (#4775). The TUI swaps its fallback
+   * model for the user's default a moment after it draws the composer.
+   */
+  | 'opencode-v2-model-unconfirmed'
+  /**
+   * `not-sent`: a `--model` launch of OpenCode V2 could not open its TUI on a
+   * conversation the server created with that model (the model was not listed
+   * in time, the one `POST /api/session` failed or answered another model or an
+   * unexpected shape, the launch had no server of its own, or the TUI was
+   * already up), so nothing was typed (#4775). The TUI was not opened with the
+   * default model instead.
+   */
+  | 'opencode-v2-model-launch-refused'
+  /**
+   * `not-sent`: right before the first key, the conversation a `--model` launch
+   * created did not read the requested model (`GET /api/session/{id}`), or the
+   * composer's model row was missing or read `(unavailable)`, so nothing was
+   * typed (#4775).
+   */
+  | 'opencode-v2-session-model-unconfirmed'
+  /**
    * `not-sent`: a body sent as one paste could not be loaded into the tmux
    * buffer (`load-buffer` failed), so `paste-buffer` never ran and nothing of
    * the body reached the pane (#4011/#4031).
@@ -113,6 +136,12 @@ export type SendAttemptReason =
    * message may be there (#4535).
    */
   | 'dispatch-unknown'
+  /**
+   * `indeterminate`: the body went into a `--model` launch's conversation, and
+   * the conversation's model read after it was not the requested one (or could
+   * not be read), so the send is not reported `sent` (#4775).
+   */
+  | 'opencode-v2-session-model-after-send'
   /** `indeterminate`: any other failure; where it stopped is not known. */
   | 'send-error';
 
@@ -156,6 +185,35 @@ export const INPUT_RECHECK_FAILED_CODE = 'INPUT_RECHECK_FAILED';
  * Read by `classifySendFailure` by code, never by wording.
  */
 export const AGENT_NOT_IN_FOREGROUND_CODE = 'AGENT_NOT_IN_FOREGROUND';
+
+/**
+ * `code` on the error OpenCode V2's driver throws when the model row of a pane
+ * its own launch started did not read the same for long enough before the
+ * wait's limit (Issue #4775): nothing was typed. Read by `classifySendFailure`
+ * by code, never by wording.
+ */
+export const OPENCODE_V2_MODEL_UNCONFIRMED_CODE = 'OPENCODE_V2_MODEL_UNCONFIRMED';
+
+/**
+ * `code` on the error OpenCode V2's driver throws when a `--model` launch is
+ * refused before its TUI opened on the requested model (Issue #4775 PR2):
+ * nothing was typed. Also the route's answer `code` (500). Read by code.
+ */
+export const OPENCODE_V2_MODEL_LAUNCH_REFUSED_CODE = 'OPENCODE_V2_MODEL_LAUNCH_REFUSED';
+
+/**
+ * `code` on the error OpenCode V2's driver throws when, right before the first
+ * key, a `--model` launch's conversation or model row does not confirm the
+ * model (Issue #4775 PR2): nothing was typed. Read by code.
+ */
+export const OPENCODE_V2_SESSION_MODEL_UNCONFIRMED_CODE = 'OPENCODE_V2_SESSION_MODEL_UNCONFIRMED';
+
+/**
+ * `code` on the error OpenCode V2's driver throws when the body was typed but
+ * the conversation's model read after it is not the requested one
+ * (Issue #4775 PR2). Read by code; `indeterminate`.
+ */
+export const OPENCODE_V2_SESSION_MODEL_AFTER_SEND_CODE = 'OPENCODE_V2_SESSION_MODEL_AFTER_SEND';
 
 /**
  * `code` on the error OpenCode's sender throws when it stops after a server

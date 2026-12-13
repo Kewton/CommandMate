@@ -52,6 +52,7 @@ import { CLIToolManager } from '@/lib/cli-tools/manager';
 import { probeRunningSessionHookUrl } from '@/lib/cli-tools/base';
 import { sendUserMessage } from '@/lib/session/send-user-message';
 import { pinBriefRequest, pinBriefWorktree, type BriefReport } from '@/lib/session/session-brief';
+import type { LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import { PROMPT_WAITING_CODE } from '@/lib/session/prompt-waiting-guard';
 import type { SendAttemptReason, SendAttemptState } from '@/lib/session/send-attempt-types';
 import { recordSendAttempt } from '@/lib/session/send-attempt-state';
@@ -566,6 +567,8 @@ async function handleSend(
     ticket = openSendTicket(
       routeSendTicketInit(db, { worktreeId: id, instanceId, cliToolId, resolvedBy: target.resolvedBy })
     );
+    // Issue #4610: the launch rows this request's own start opened (none when it did not start one).
+    let launched: LaunchBoundaryRecord | null = null;
     // Start CLI tool session if not running
     if (!running) {
       // Issue #4116: starting one would only make a process this send then refuses.
@@ -587,6 +590,7 @@ async function handleSend(
         recordAttempt,
       }));
       if (!started.ok) return started.response;
+      launched = started.value;
     } else {
       // Issue #2433: the session is already up, so `startSession()` — and with it
       // #2429's check that the pane's `CM_HOOK_URL` still names THIS server — is
@@ -650,6 +654,8 @@ async function handleSend(
       // Issue #4227 (S-B): the screen's choice for the boundary its preview showed.
       briefDetail: body.briefDetail,
       briefBoundary: body.briefBoundary,
+      // Issue #4610: never from the body — what this request's own start opened.
+      briefLaunch: launched,
       onBrief: (report) => {
         brief.report = report;
       },

@@ -23,12 +23,13 @@ import { Command } from 'commander';
 import type { MemCommonOptions } from '../types';
 import type { ApiClient } from '../utils/api-client';
 import type { MemErrorCode, MemModeResponse } from '../../types/mem';
-import { decisionCountsOf, type DecisionCountsMode } from '../../lib/promote/decision-counts';
+import { decisionCountsOf, type DecisionCounts, type DecisionCountsDetail, type DecisionCountsMode } from '../../lib/promote/decision-counts';
 import type { PromoteOperationView } from '../../lib/promote/model';
 import type {
   MemDecisionDiffJsonV1,
   MemDecisionJsonV1,
   MemDecisionOperationJsonV1,
+  MemDecisionsCountsJsonV1,
   MemDecisionsJsonV1,
   PromoteListWire,
   PromoteReferenceDiffView,
@@ -117,6 +118,23 @@ function decisionJson(entry: PromoteListWire['decisions'][number]): MemDecisionJ
   };
 }
 
+/** Issue #4354 PR2: the added keys as the server sent them; null (unknown) from a server without them. */
+function countsJson(counts: DecisionCounts | Partial<DecisionCountsDetail>): MemDecisionsCountsJsonV1 {
+  const detail = counts as Partial<DecisionCountsDetail>;
+  const known = (value: number | null | undefined) => (typeof value === 'number' ? value : null);
+  return {
+    open: counts.open ?? null,
+    recorded: counts.recorded ?? null,
+    approvable: counts.approvable === true,
+    pending: known(detail.pending),
+    grants: known(detail.grants),
+    expiredGrants: known(detail.expiredGrants),
+    noDestination: known(detail.noDestination),
+    endedGrants: known(detail.endedGrants),
+    withdrawnDecisions: known(detail.withdrawnDecisions),
+  };
+}
+
 /**
  * `--json` (schema 1, I7). `counts` is taken before `--pending`; `--pending` keeps the open
  * decisions and, whatever their state, those with an operation to reconcile (I9).
@@ -131,7 +149,7 @@ export function toDecisionsJson(repositoryId: string, list: PromoteListWire, pen
     repositoryId,
     branch: list.branch,
     mode: list.mode,
-    counts: { open: counts.open, recorded: counts.recorded, approvable: counts.approvable },
+    counts: countsJson(counts),
     pending,
     decisions: shown.map(decisionJson),
     unresolved: list.unresolved.map((entry) => ({
@@ -171,6 +189,11 @@ export function decisionsLines(json: MemDecisionsJsonV1): string[] {
     lines.push(`unresolved ${operationLine(entry.operation)} item=${entry.itemId} v${entry.itemVersion ?? '-'} (${entry.itemState ?? 'purged'})`);
   }
   const n = (value: number | null) => (value === null ? 'unknown' : String(value));
+  // Issue #4354 PR2: the breakdown, one line before the last (the last line is kept as it was).
+  const c = json.counts;
+  lines.push(
+    `breakdown: pending=${n(c.pending)} grants=${n(c.grants)} expired-grants=${n(c.expiredGrants)} no-destination=${n(c.noDestination)} ended-grants(24h)=${n(c.endedGrants)} withdrawn(24h)=${n(c.withdrawnDecisions)}`
+  );
   lines.push(`counts (before --pending): open=${n(json.counts.open)} recorded=${n(json.counts.recorded)} approvable=${json.counts.approvable ? 'yes' : 'no'}`);
   return lines;
 }

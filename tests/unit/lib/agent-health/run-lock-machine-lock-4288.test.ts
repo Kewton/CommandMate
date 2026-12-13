@@ -1791,7 +1791,8 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
     expect(stateOf().status).toBe(cell.status);
     // the wording: the handover's stage, or that the server ended
     if (cell.msg.startsWith('handoff-failed')) expect(result.stderr).toContain(`up: ${cell.msg}`);
-    else expect(result.stderr).toContain('exited at once');
+    // a child that ends right after go: which of the two is said is decided by time, and both are right (#4559 PR-3b, the human's approval 12-09)
+    else expect(result.stderr).toMatch(/exited at once|exited before it listened/);
     // the lock: kept only when its owner could not be read
     expect(fs.existsSync(lockDir)).toBe(cell.lockAfter === 'kept');
     // the child never works unsignalled (I-7): the server did not start, and what was started is gone

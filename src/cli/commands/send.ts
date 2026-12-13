@@ -118,10 +118,11 @@ export function createSendCommand(): Command {
     .option('--new-conversation', 'OpenCode V1, session stopped: start a new conversation instead of continuing the remembered one (see below)')
     .option(
       '--model <model>',
-      'Specify AI model for a Copilot, Antigravity or Claude agent. For Antigravity and Claude it is a launch'
-        + ' flag: it applies only when this send starts the session, and a running session answers 400'
-        + ' (the server\'s reason is printed). Claude takes an alias such as opus or sonnet, or a full model id'
-        + ' such as claude-opus-4-1'
+      'Specify AI model for a Copilot, Antigravity, Claude or OpenCode V2 agent. For Antigravity, Claude and'
+        + ' OpenCode V2 it is a launch flag: it applies only when this send starts the session, and a running'
+        + ' session answers 400 (the server\'s reason is printed). Claude takes an alias such as opus or sonnet,'
+        + ' or a full model id such as claude-opus-4-1. OpenCode V2 takes providerID/modelID#variant'
+        + ' (e.g. opencode-go/deepseek-v4.1-flash#max)'
     )
     .option('--auto-yes', 'Enable auto-yes before sending (session-wide, no policy guard; for unattended runs prefer --contract with an autoYes policy)')
     .option('--auto-yes-answer-mode <mode>', `With --auto-yes: ${ANSWER_MODE_OPTION_DESCRIPTION}`)

@@ -13,6 +13,7 @@
  * @module lib/db/mem-close-db
  */
 
+import { liveWorktreeSql } from './migrations/worktree-archive';
 import { randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import { closeMemItemByCondition, decideRootMode } from '@/lib/db/mem-db';
@@ -270,7 +271,11 @@ export function listUndeliveredNotices(
 
 /** `execution_logs.status` of a schedule run, or null (§1.6 `schedule:`). Read only. */
 export function readScheduleRunStatus(db: Database.Database, executionLogId: string): string | null {
-  const row = db.prepare('SELECT status FROM execution_logs WHERE id = ?').get(executionLogId) as { status: string } | undefined;
+  // Issue #4490: a run of a deleted worktree reads as gone (unknown), not as its
+  // cancelled status — that would close another branch's mem item.
+  const row = db
+    .prepare(`SELECT status FROM execution_logs WHERE id = ? AND ${liveWorktreeSql('worktree_id')}`)
+    .get(executionLogId) as { status: string } | undefined;
   return row ? row.status : null;
 }
 

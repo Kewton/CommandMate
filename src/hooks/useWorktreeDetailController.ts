@@ -52,6 +52,7 @@ import { buildPromptResponseBody } from '@/lib/prompt-response-body-builder';
 import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
+  noReplyPromptResponse,
   readPromptResponseReply,
   type PromptResponseOutcome,
 } from '@/lib/prompt-response-outcome';
@@ -1963,9 +1964,10 @@ export function useWorktreeDetailController({ worktreeId }: { worktreeId: string
           actions.setPromptAnswering(false);
           return;
         }
-        // The request got no reply at all.
+        // The request got no reply at all. Issue #4714 item 4: it may have arrived (cut before the
+        // headers) — read as part-way, so the user looks before answering again.
         console.error('[WorktreeDetailRefactored] Error sending prompt response:', err);
-        outcome = 'failed';
+        ({ outcome, partial } = noReplyPromptResponse());
       }
       try {
         // Issue #2468 / #3292: only `answered` clears the card. A refusal (a

@@ -39,7 +39,7 @@ const RULES: ReadonlyArray<{ file: string; needles: readonly string[] }> = [
       "分割したキーの一覧を固定している試験",
       "attestation の `issue` は正の整数でなければローダが拒否する",
       "worker へ委任する前に決めて契約に書いておく",
-      "**自分でツール別のキーへ分割**",
+      "**自動でツール別のキーへ分割**",
       "split into per-tool keys (claude, codex)",
       "は、\n人手で分ける",
       "`cliTools` を省略した行は Claude 向け",
@@ -66,7 +66,7 @@ const RULES: ReadonlyArray<{ file: string; needles: readonly string[] }> = [
     file: "docs/reference/skill-agent-compatibility.md",
     needles: [
       "未計測を固定している fixture も同じ変更で直す",
-      "tests/unit/lib/skills/compatibility-matrix.test.ts",
+      "未計測の行の一覧（antigravity・gemini・vibe-local）を `toEqual` で固定している",
       "gemini の行ならさらに",
     ],
   },

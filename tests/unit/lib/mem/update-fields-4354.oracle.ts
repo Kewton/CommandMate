@@ -25,11 +25,18 @@
  *   - the fields are judged before the store; the store then refuses in its order
  *     `not_owner` → `state_forbids` (anything but an `open` item) → `version_conflict` (D5・K6);
  *   - an accepted write answers 201 (the write's answer, as `mem add` and `mem close` do);
- *   - a refusal leaves the stored row byte for byte as it was and runs no write of the item's rows
- *     at all (not even one rolled back); an accepted update writes the checked values in one write
- *     of the item's row and raises the version by one (D6・K1・K6). The one exception is inherited:
- *     when a field left behind is withheld under the current rules, `settleCheckedVersion` writes
- *     the checked version back once more in the same transaction (the second write);
+ *   - a refusal leaves the whole database as it was (K1, S19: no effect, not even a write rolled
+ *     back); an accepted update writes the checked values in one write of the item's row and raises
+ *     the version by one (D6・K1・K6): its effect names every column that moves and its value (a
+ *     `now`'s slot and its version ledger, `last_version` + 1, with it). The one exception is
+ *     inherited: when a field left behind is withheld under the current rules, `settleCheckedVersion`
+ *     writes the checked version back once more in the same transaction (one declared rewrite);
+ *   - `statementRuns` (S19-1, r4 P2-3; PM's exception to S19 §2-3 "remove `writes: number`"): develop's
+ *     expectation kept as it was — the runs of an UPDATE / INSERT / DELETE / REPLACE statement of
+ *     `mem_items` or `session_notes` by the entrance (the hand-off: its approval), whatever rows they
+ *     changed: a refusal runs none (not even one that changes no row), an acceptance one, a withheld
+ *     field kept two (the write back). It goes with K1's comparison (`expectDbAfter`), never instead of
+ *     it: K1 holds the rows, this the statements that changed none;
  *   - the screen's update (`memWriteFromScreen`, a person) and the hand-off's update (a proposal a
  *     person approves) do not carry the new fields: they are not read, the rest of the update is
  *     written as before and the stored destination and quote stay; the screen refuses a `now`
@@ -41,6 +48,12 @@
  */
 
 import type { TableRow } from '@tests/helpers/table-test';
+import { bound, json, type Cell, type Effect } from './db-diff-4354';
+import { handoffEffects, itemChanged, RULES_VERSION } from './effects-4354';
+
+/** The worktree of the tables and the clock every entrance reads (`Date.now`, fixed by the test). */
+export const WT = 'wt-4354-update';
+export const CLOCK = Date.parse('2031-01-01T00:00:00.000Z');
 
 export type Entrance = 'api' | 'cli' | 'screen';
 export type Change =
@@ -153,8 +166,12 @@ export interface Stored {
 export interface UpdateOutcome {
   answer: Answer;
   stored: Stored;
-  /** The writes (UPDATE / INSERT / DELETE) of `mem_items` or `session_notes` run by the entrance, rolled back or not. */
-  writes: number;
+  /** K1 (S19): the rows the row changes on the whole database, with every moving column's value. */
+  effects: Effect[];
+  /** Changes beyond the effects (a withheld field's checked version written back). */
+  rewrites: number;
+  /** develop's count of the item's write statements run (S19-1 P2-3, the header): 0 refused, 1 taken. */
+  statementRuns: number;
 }
 
 const isNewField = (change: Change): boolean => change.startsWith('promoteTo:') || change.startsWith('quote');
@@ -284,14 +301,59 @@ const answerOf = (cli: boolean, refusal: Refusal | null): Answer => {
   };
 };
 
+/** The stored columns of the fields an update writes (`mem_items`, or a `now`'s slot). */
+function columnsOf(fields: Partial<Stored>, slot: boolean): Record<string, Cell> {
+  const out: Record<string, Cell> = {};
+  if (fields.text !== undefined) out[slot ? 'note' : 'text'] = fields.text;
+  if (fields.closeWhen !== undefined) out[slot ? 'mem_close_when' : 'close_when'] = fields.closeWhen === null ? null : json(fields.closeWhen);
+  if (fields.evidence !== undefined) out[slot ? 'mem_evidence' : 'evidence'] = json(fields.evidence);
+  if (fields.promoteTo !== undefined) out.promote_to = fields.promoteTo;
+  if (fields.quote !== undefined) out.quote = fields.quote;
+  if (fields.quoteAt !== undefined) out.quote_at = fields.quoteAt;
+  return out;
+}
+
+/**
+ * An accepted update's effects (the item made at version 1 by the fixture): the item's row — or a
+ * `now`'s slot (`session_notes`, its version from the ledger) and the ledger (`session_note_versions`,
+ * `last_version` 1 → 2) — with the fields, the version, the writer and the clock.
+ */
+function acceptedEffects(kind: Kind, entrance: Entrance, fields: Partial<Stored>): Effect[] {
+  const by = entrance === 'screen' ? 'human' : 'agent';
+  if (kind !== 'now') return [itemChanged({ values: columnsOf(fields, false), version: 2, by, instanceId: 'claude', at: CLOCK })];
+  const key = { worktree_id: WT, instance_id: 'claude' };
+  return [
+    {
+      table: 'session_notes',
+      op: 'changed',
+      key,
+      values: { ...columnsOf(fields, true), updated_at: CLOCK, version: 2, updated_by: by, mem_checked_rules_version: RULES_VERSION },
+    },
+    { table: 'session_note_versions', op: 'changed', key, values: { last_version: 2 } },
+  ];
+}
+
+/**
+ * The rule of a decision's destination (Issue #4354 PR1c, design §3.1, D2; STOP 1 ②, a person's answer
+ * 12-05), after the store's own refusals: an update that touches the condition of an open decision with
+ * no destination (and no marked expiry: this table has none) is judged on the values after it and
+ * refused, `destination_required` (400, exit 2), nothing written. Only `closeWhen` touches the rule here
+ * without giving a destination (a new destination is taken; its removal is refused before).
+ */
+function refusalOfRule(row: UpdateRow): Refusal | null {
+  if (row.kind !== 'decision' || row.dest !== 'none' || row.change !== 'closeWhen') return null;
+  return fieldRefusal('destination_required', 'promoteTo');
+}
+
 /** The expectation of one row of the main table. */
 export function updateFieldsOracle(input: TableRow): UpdateOutcome {
   const row = input as UpdateRow;
-  const refusal = refusalOfFields(row) ?? refusalOfStore(row);
+  const refusal = refusalOfFields(row) ?? refusalOfStore(row) ?? refusalOfRule(row);
   const answer = answerOf(row.entrance === 'cli', refusal);
   const old = before(row.kind, row.state, row.dest);
-  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, writes: 0 };
-  return { answer, stored: { ...old, ...written(row.entrance, row.change), versionDelta: 1, unchanged: false }, writes: 1 };
+  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0, statementRuns: 0 };
+  const fields = written(row.entrance, row.change);
+  return { answer, stored: { ...old, ...fields, versionDelta: 1, unchanged: false }, effects: acceptedEffects(row.kind, row.entrance, fields), rewrites: 0, statementRuns: 1 };
 }
 
 /** Row-name fragment: the value as it is (no JSON quotes). */
@@ -371,21 +433,14 @@ export function updateOrderOracle(input: TableRow): UpdateOutcome {
   const refusal = ORDER_REFUSALS[name];
   const old = before(spec.kind, spec.state, spec.kind === 'decision' ? 'issue:#3+quote' : 'none');
   const answer = answerOf(false, refusal);
-  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, writes: 0 };
+  if (refusal) return { answer, stored: { ...old, versionDelta: 0, unchanged: true }, effects: [], rewrites: 0, statementRuns: 0 };
+  const fields = { text: NEW_TEXT, quote: QUOTE, quoteAt: Date.parse(QUOTE_AT), evidence: [NEW_EVIDENCE], promoteTo: 'issue:#7', closeWhen: ISSUE_9 };
   return {
     answer,
-    stored: {
-      ...old,
-      text: NEW_TEXT,
-      quote: QUOTE,
-      quoteAt: Date.parse(QUOTE_AT),
-      evidence: [NEW_EVIDENCE],
-      promoteTo: 'issue:#7',
-      closeWhen: ISSUE_9,
-      versionDelta: 1,
-      unchanged: false,
-    },
-    writes: 1,
+    stored: { ...old, ...fields, versionDelta: 1, unchanged: false },
+    effects: acceptedEffects(spec.kind, 'api', fields),
+    rewrites: 0,
+    statementRuns: 1,
   };
 }
 
@@ -402,7 +457,15 @@ export interface HandoffOutcome {
   result: string;
   code: string | null;
   stored: Stored;
-  writes: number;
+  /**
+   * K1 (S19): the whole hand-off in one window — the request and the proposal with their last values
+   * (and their rewrites), the item's change, and the row's own input (the state set straight while the
+   * proposal waits, version kept).
+   */
+  effects: Effect[];
+  rewrites: number;
+  /** develop's count of the item's write statements the approval ran (S19-1 P2-3): 0 refused, 1 applied. */
+  statementRuns: number;
 }
 
 /**
@@ -413,8 +476,37 @@ export interface HandoffOutcome {
 export function handoffUpdateOracle(input: TableRow): HandoffOutcome {
   const state = input.state as State;
   const old = before('decision', state, 'issue:#3+quote');
-  if (state !== 'open') return { proposed: 201, result: 'conflict', code: 'state_forbids', stored: { ...old, versionDelta: 0, unchanged: true }, writes: 0 };
-  return { proposed: 201, result: 'applied', code: null, stored: { ...old, text: NEW_TEXT, versionDelta: 1, unchanged: false }, writes: 1 };
+  const proposal = { op: 'update' as const, itemId: bound('item'), kind: 'decision', baseVersion: 1, payload: { text: NEW_TEXT } };
+  const run = (outcome: Parameters<typeof handoffEffects>[0]['outcome']) => handoffEffects({ worktreeId: WT, instanceId: 'claude', at: CLOCK, proposal, outcome });
+  if (state !== 'open') {
+    const settled = run({ state: 'conflict', reason: 'state_forbids' });
+    const stateSet: Effect = {
+      table: 'mem_items',
+      op: 'changed',
+      key: { id: bound('item') },
+      values: state === 'closed' ? { state, closed_at: CLOCK, close_reason: 'withdrawn' } : { state },
+    };
+    return {
+      proposed: 201,
+      result: 'conflict',
+      code: 'state_forbids',
+      stored: { ...old, versionDelta: 0, unchanged: true },
+      effects: [stateSet, ...settled.effects],
+      rewrites: settled.rewrites,
+      statementRuns: 0,
+    };
+  }
+  const applied = run({ state: 'applied', itemId: bound('item'), version: 2 });
+  return {
+    proposed: 201,
+    result: 'applied',
+    code: null,
+    stored: { ...old, text: NEW_TEXT, versionDelta: 1, unchanged: false },
+    // An approved proposal's update is a person's (D6).
+    effects: [itemChanged({ values: { text: NEW_TEXT }, version: 2, by: 'human', instanceId: 'claude', at: CLOCK }), ...applied.effects],
+    rewrites: applied.rewrites,
+    statementRuns: 1,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +527,11 @@ export interface HeldOutcome {
   promoteTo: string | null;
   /** Which quote is stored: the old one (clean or the secret-looking one), or the new one. */
   quote: 'old' | 'new';
-  writes: number;
+  /** K1 (S19): the item's row with every moving column's value; a withheld quote kept: its checked version written back (one rewrite). */
+  effects: Effect[];
+  rewrites: number;
+  /** develop's count of the item's write statements (S19-1 P2-3): the update, and the write back when still withheld. */
+  statementRuns: number;
 }
 
 /**
@@ -457,6 +553,17 @@ export function heldOracle(input: TableRow): HeldOutcome {
     listedWithheld: stillHeld,
     promoteTo: replacesQuote ? 'issue:#3' : 'issue:#7',
     quote: replacesQuote ? 'new' : 'old',
-    writes: stillHeld ? 2 : 1,
+    effects: [
+      itemChanged({
+        values: replacesQuote ? { quote: QUOTE, quote_at: Date.parse(QUOTE_AT) } : { promote_to: 'issue:#7' },
+        version: 2,
+        by: 'agent',
+        instanceId: 'claude',
+        at: CLOCK,
+        checkedRulesVersion: stillHeld ? 0 : RULES_VERSION,
+      }),
+    ],
+    rewrites: stillHeld ? 1 : 0,
+    statementRuns: stillHeld ? 2 : 1,
   };
 }

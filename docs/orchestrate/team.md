@@ -11,7 +11,7 @@ worktree `mycodebranchdesk` で動かす、このリポジトリの開発体制�
 | イネーブラー | `codex`（`codex-2`）。Codex の代わりは Claude 5（`--instance claude-5`）。Antigravity には AI から頼まない（例外は `ask --headless` だけ。tmux の send・ask・respond・relay は AI からしない。条件は下の「Antigravity の扱い」→ antigravity.md）（§6 の 7） | `enabler` | 設計の事前レビュー（2-4-4）・整合性レビュー（5-2b）・原因調査。読むだけ |
 | ジャッジ | `claude-2`（並行の本は新しいセッション） | `judge` | 統合した版の受け入れテスト・リグレッションテスト（UAT）。リリースごとに 1 回まとめ、独立した 2〜3 本に分けて並行し、主が結果をまとめて判定する（§9） |
 | 開発リーダー | `claude-3` | `dev-leader` | ブリーフを受けて `/orchestrate` を回す。難易度でワーカーを選ぶ。main への PR からマージバックまでのマージの停止に従い、差し戻しは持ち主として直す（§9・§10） |
-| ワーカー | Issue の worktree ごと | — | 易・中＝Command Code（#4238 のマージ後。中は 2026-11-19 から）、難＝Claude opus（Command Code がワーカー起因で 2 回不合格なら opus。sonnet は起動・送信で詰まったときの代わりだけ）。割合・回す条件・実験の枠は [command-code.md 1-2b](command-code.md#1-2b-command-code-に回す前提) |
+| ワーカー | Issue の worktree ごと | — | 易・中＝Command Code（#4238 のマージ後。中は 2026-11-19 から）、難＝Claude opus（Command Code がワーカー起因で 2 回不合格なら opus。**ワーカーの** sonnet は起動・送信で詰まったときの代わりだけ。レビューの代わりは §6 の 7）。割合・回す条件・実験の枠は [command-code.md 1-2b](command-code.md#1-2b-command-code-に回す前提) |
 
 `claude-3` は、agent-health の自動修正ループ（Epic #3047、毎朝 08:30 の dispatch）の送り先も兼ねる。
 
@@ -87,6 +87,7 @@ UAT を起こす worktree は、run-lock を machine-lock に載せた #4288 PR1
    - 上限が回復したら（codex の画面の weekly limit の表示で確かめる）Codex に戻す。Claude 5 は戻した後に止めてよい
    - 上限以外の Codex の不調（接続など）の代わりも Claude 5（`--instance claude-5`）。Antigravity には頼まない
    - `codex-2` は `codex` と同じアカウントの上限を共有するので、上限の対策にならない（stream disconnected のような個別の不調で `codex-2` へ振り替えるのは従来どおり）
+   - Command Code のレビューが使えないときは、Claude Code の Sonnet で代える（読むだけ・ほかのレビューの結果は見せない）（人の決定 12-02。ワーカーの代わりとは別。ワーカーは本体の 3-5）
 8. **見通しは実績の率で幅を出す。** 本文: [verify-queue.md](verify-queue.md#見通しを実績の率で幅を出す)
 9. **「使っていない」「同じ条件だ」「生きている」を、外れうる観測から推測して許可に使う設計は、同じ種類の 2 回目で形を変える。** 観測を足して塞ぐのをやめ、(a) 推測を人の確認に置き換える（#4430 → 人の確認で消すコマンド）、(b) 推測が外れても安全側に倒れる範囲にだけ使う（観測は「残す」「待つ」側にだけ効かせる）、(c) 生存・同一を示す専用の印を作る（#4463 の心拍、#4433 の env-clean の listeners: 兄弟・祖先から持ち主を推すのをやめ、起動した側〈今は `commandmate start --daemon`〉が残す記録と process group・leader の起動時刻で確かめたものだけ免除）、のどれかに設計を替える。外れたら合格になる・消える・打ち切る向きの推測は、ゲートと受入条件を弱めることになる
 10. **易しい bug の速い道**（人の承認 2026-11-21）。本文: [difficulty.md](difficulty.md#1-2b-易しい-bug-の速い道)

@@ -168,6 +168,58 @@ export const OPENCODE_V2_EXIT_WAIT_MS = 3000;
 export const OPENCODE_V2_COMPOSER_WAIT_MS = 15000;
 
 /**
+ * How long (ms) the model row of a NEWLY LAUNCHED OpenCode V2 composer must
+ * read the same before the first send types into it (Issue #4775, N).
+ *
+ * Right after a launch the TUI draws a fallback model (`Gemini 4 Hydrogen
+ * GitHub Copilot · high`) and swaps in the user's default once its model list
+ * has loaded — observed on one warm machine (12-06, 80x200): the fallback at
+ * 1.43 s after the launch, the default from 2.03 s.
+ * A send typed in between started the conversation on the fallback, which may
+ * be another provider and so another bill. This is a mitigation by time, not
+ * a guarantee: a list that loads more slowly than this still loses the race.
+ * Site: opencode-v2 sendMessage(), only for a pane its own launch marked.
+ */
+export const OPENCODE_V2_MODEL_STABLE_MS = 3000;
+
+/**
+ * Upper bound (ms) on {@link OPENCODE_V2_MODEL_STABLE_MS}'s wait, counted from
+ * the moment the composer was found (Issue #4775, M). Past it a row that was
+ * ever read refuses the send with nothing typed (`opencode-v2-model-unconfirmed`);
+ * a row never read at all sends as before, so that first send is this much later.
+ * Site: opencode-v2 sendMessage().
+ */
+export const OPENCODE_V2_MODEL_SETTLE_MAX_MS = 15000;
+
+/**
+ * Interval (ms) between the model row's reads in that wait (Issue #4775). The
+ * first read is not delayed.
+ * Site: opencode-v2 sendMessage().
+ */
+export const OPENCODE_V2_MODEL_POLL_MS = 500;
+
+/**
+ * Upper bound (ms) on a `--model` launch's wait for `GET /api/model` to list
+ * the requested providerID/id with its variant, counted from the launch line
+ * (Issue #4775 PR2). Past it nothing is created and nothing typed: the launch
+ * is refused (`opencode-v2-model-launch-refused`) and the wrapper exits without
+ * opening the TUI. Observed on one machine (v2.4.4): listed 0.86 s after the
+ * server answered.
+ * Site: opencode-v2 launchSession().
+ */
+export const OPENCODE_V2_MODEL_LIST_MAX_MS = 20000;
+
+/** Interval (ms) between that wait's reads of `GET /api/model` (Issue #4775 PR2). */
+export const OPENCODE_V2_MODEL_LIST_POLL_MS = 250;
+
+/**
+ * Upper bound (ms) on one call to OpenCode V2's session API from a `--model`
+ * launch or its sends (`GET /api/model`, `POST /api/session`,
+ * `GET /api/session/{id}`; Issue #4775 PR2).
+ */
+export const OPENCODE_V2_SESSION_API_TIMEOUT_MS = 5000;
+
+/**
  * Wait (ms) between the two liveness readings that must agree before a reuse
  * path re-sends a launch command (Issue #2070).
  *

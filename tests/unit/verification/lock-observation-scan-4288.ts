@@ -108,6 +108,10 @@ export function scanObservationPoints(impl: Impl, source: string): Set<string> {
     ? [
         /\block_(?:obs_(?:kill0|list|lstat|owner|mkdir|mv|pgid|create|mtime|link|unlink|stat)|rmdir_errno|test_obs_fault) ([a-z][a-z0-9-]*)\b/g,
         /\block_gone_candidates ([a-z][a-z0-9-]*)\b/g,
+        // #4559 PR-3b: the generation chain's observers in bash — the realpath of the chain's choice (C7), the
+        // by-path hash, the root's mkdir -p, a generation's tmp (put), a record or end read as text, and a
+        // generation's record (lock_obs_record, the thin wrapper of lock_obs_owner on a file).
+        /\block_obs_(?:realpath|hash|mkdir_p|put|text|record) ([a-z][a-z0-9-]*)\b/g,
       ]
     : [
         /\bobs\.(?:pid|group|list|lstat|owner|mkdir|rename|rmdir|create|link|unlink)\('([a-z][a-z0-9-]*)'/g,

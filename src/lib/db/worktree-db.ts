@@ -17,6 +17,7 @@ import {
   deleteWorktreeChildRows,
   renameWorktreeIdPreservingChildren,
 } from './migrations/worktree-id-rename';
+import { inBatches } from './migrations/worktree-archive';
 
 /**
  * Get latest user message per CLI tool for multiple worktrees (batch query)
@@ -935,13 +936,42 @@ export function getWorktreesByRepository(
 }
 
 /**
- * Delete all worktrees for a given repository path
- * Child rows are deleted explicitly before the parent, for every table
- * getWorktreeChildTables reports. ON DELETE CASCADE covers only the tables that
- * declare a foreign key; `tasks`, `verification_runs` and `skill_operations`
- * hold a `worktree_id` with no constraint and would otherwise survive their
- * worktree as orphans (#1621). Deleting `verification_runs` still cascades to
- * `verification_gate_results`, which does declare its foreign key.
+ * The one delete transaction body (Issue #4490 §3), shared by both deletes.
+ * Caller supplies the transaction.
+ *
+ * Order: mem's `now` slots move to mem_items (#4221) → history children are
+ * closed and re-pointed to an archive of each worktree, state children are
+ * deleted (`deleteWorktreeChildRows`) → the worktree rows go. A failure at any
+ * step aborts the caller's transaction, so nothing is half-deleted (I9).
+ *
+ * @returns How many worktree rows were deleted
+ */
+function deleteWorktreeRows(db: Database.Database, worktreeIds: string[]): number {
+  // r2 R8: only IDs that have a worktree row are deleted — an archive (a ledger
+  // row) is the record of a worktree that existed, not of an ID someone named.
+  // r2 R5: every statement binds at most one batch of IDs (one transaction).
+  const select = db.prepare('SELECT id FROM worktrees WHERE id = ?');
+  const ids = [...new Set(worktreeIds)].filter((id) => select.get(id) !== undefined);
+  if (ids.length === 0) return 0;
+  // Issue #4221: a `now` of mem outlives its slot (T2), so it moves to mem_items first.
+  for (const batch of inBatches(ids)) archiveNowSlots(db, batch);
+  deleteWorktreeChildRows(db, ids);
+  let deleted = 0;
+  for (const batch of inBatches(ids)) {
+    const placeholders = batch.map(() => '?').join(',');
+    deleted += db.prepare(`DELETE FROM worktrees WHERE id IN (${placeholders})`).run(...batch).changes;
+  }
+  return deleted;
+}
+
+/**
+ * Delete all worktrees for a given repository path.
+ *
+ * Issue #4490: the history of each (verification runs and their gates, tasks,
+ * schedule runs, relays, chat, cost samples, launch records, asks, memos,
+ * todos, timers) is kept under an archive ID; only the state goes. See
+ * `deleteWorktreeRows`. The enumeration covers the tables without a foreign
+ * key too (#1621).
  *
  * @param db - Database instance
  * @param repositoryPath - Path of the repository to delete
@@ -960,25 +990,18 @@ export function deleteRepositoryWorktrees(
       .map((row) => row.id)
       .filter((id): id is string => id !== null);
 
-    // Issue #4221: a `now` of mem outlives its slot (T2), so it moves to mem_items first.
-    archiveNowSlots(db, ids);
-    deleteWorktreeChildRows(db, ids);
-
-    return db
-      .prepare('DELETE FROM worktrees WHERE repository_path = ?')
-      .run(repositoryPath).changes;
+    return deleteWorktreeRows(db, ids);
   });
 
   return { deletedCount: run() };
 }
 
 /**
- * Delete worktrees by their IDs
- * Child rows are deleted explicitly before the parent, for every table
- * getWorktreeChildTables reports — including skill_installations, whose rows
- * used to survive the worktree and make a re-created worktree at the same path
- * un-installable (#1430), and the constraint-less `tasks` / `verification_runs`
- * / `skill_operations`, which no CASCADE can reach (#1621).
+ * Delete worktrees by their IDs.
+ *
+ * Issue #4490: history is kept under an archive ID, state goes (including
+ * skill_installations, whose rows used to make a re-created worktree at the
+ * same path un-installable, #1430). See `deleteWorktreeRows`.
  *
  * @param db - Database instance
  * @param worktreeIds - Array of worktree IDs to delete
@@ -992,16 +1015,7 @@ export function deleteWorktreesByIds(
     return { deletedCount: 0 };
   }
 
-  const placeholders = worktreeIds.map(() => '?').join(',');
-  const run = db.transaction((): number => {
-    // Issue #4221: a `now` of mem outlives its slot (T2), so it moves to mem_items first.
-    archiveNowSlots(db, worktreeIds);
-    deleteWorktreeChildRows(db, worktreeIds);
-
-    return db
-      .prepare(`DELETE FROM worktrees WHERE id IN (${placeholders})`)
-      .run(...worktreeIds).changes;
-  });
+  const run = db.transaction((): number => deleteWorktreeRows(db, worktreeIds));
 
   return { deletedCount: run() };
 }

@@ -19,6 +19,10 @@ import { v70_migrations } from '@/lib/db/migrations/v70-suggestion-shown';
 import { v71_migrations } from '@/lib/db/migrations/v71-mem-handoff';
 // Issue #4344: v72 (ask_correlations) sits above them all and goes back first.
 import { v72_migrations } from '@/lib/db/migrations/v72-ask-correlations';
+// Issue #4490: v73 (worktree history) sits above them all and goes back first.
+import { v73_migrations } from '@/lib/db/migrations/v73-worktree-history';
+// Issue #4538: v74 (the relay's requester tool) sits above them all and goes back first.
+import { v74_migrations } from '@/lib/db/migrations/v74-relay-requester-tool';
 
 describe('migration v66: mem store', () => {
   let db: Database.Database;
@@ -49,6 +53,10 @@ describe('migration v66: mem store', () => {
     try {
       fresh.pragma('foreign_keys = ON');
       runMigrations(fresh);
+      v74_migrations[0].down!(fresh);
+      fresh.prepare('DELETE FROM schema_version WHERE version = 74').run();
+      v73_migrations[0].down!(fresh);
+      fresh.prepare('DELETE FROM schema_version WHERE version = 73').run();
       v72_migrations[0].down!(fresh);
       fresh.prepare('DELETE FROM schema_version WHERE version = 72').run();
       v71_migrations[0].down!(fresh);

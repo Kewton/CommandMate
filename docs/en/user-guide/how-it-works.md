@@ -164,8 +164,9 @@ commandmate brief
   `on`. In `off` the brief prints nothing either (exit 50). In `derived`, the brief carries only the derived state, not the items written by hand.
 - **Automatic brief**: only when the mode is `derived` or `on` **and** `injectOnStart` is turned on in the
   mem settings on the screen (it is off by default), a brief goes in once, before the first send after a
-  conversation boundary (start, automatic restart, reset, resume, or an explicit one). Otherwise the send
-  body goes out unchanged.
+  conversation boundary (start, automatic restart, reset, resume, or an explicit one). It works only for
+  `claude`, `codex` and `command-code`; the other tools have no conversation boundary to observe. Otherwise
+  the send body goes out unchanged.
 - **Decisions are applied from the screen only**: the promote preview and approve that apply a `decision`
   to a document refuse any request that does not come from the screen (`screen_only`). A `path:`
   destination that is an agent instruction file — `CLAUDE.md`, `AGENTS.md`, `.claude/` and the like,
@@ -332,7 +333,7 @@ See the [Security Guide](../security-guide.md) and [Trust & Safety](../TRUST_AND
 |---|---|---|---|
 | 4 issues, one message | Claude Code | 4 × Claude Code | 4/4 gates passed, 2 waves, PRs merged, UAT go, 8 min 39 s |
 | 4 issues, one message | Command Code | 4 × Command Code | 4/4 gates passed, 7 min 46 s; then a human pulled develop: 47/47 tests |
-| 1 issue, with a review step | Command Code | Codex builds, Claude Code tests, Antigravity reviews (recorded in 2026-09, before the default refusal; today an agent cannot send to agy without `CM_ANTIGRAVITY_USAGE`) | Review REJECT → fix → APPROVE, RESULT passed |
+| 1 issue, with a review step | Command Code | Codex builds, Claude Code tests, Antigravity reviews (recorded in 2026-09, before the default refusal; today an agent cannot send to agy unless `CM_ANTIGRAVITY_USAGE` is `api-key` or `enterprise`, and `personal` is refused) | Review REJECT → fix → APPROVE, RESULT passed |
 
 as observed
 

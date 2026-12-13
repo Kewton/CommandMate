@@ -2,8 +2,8 @@
  * mem Command - the typed items that carry a piece of work across sessions (Issue #4221).
  *
  *   commandmate mem now "<text>" [--close-when <cond>] [--evidence <ref>]
- *   commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond>] ...
- *   commandmate mem update <id> --if-version <n> [--text ... | --stdin] [--close-when ...] [--evidence ...]
+ *   commandmate mem add --kind <kind> (--text "<text>" | --stdin) [--close-when <cond> | --expires-at <ts>] ...
+ *   commandmate mem update <id> --if-version <n> [--text ... | --stdin] [--close-when ... | --expires-at <ts>] [--evidence ...]
  *                          [--promote-to <dest>] [--quote <words> --quote-at <ts>]   (Issue #4354)
  *   commandmate mem close <id> [--reason "<text>"]
  *   commandmate mem list [--all] [--branch <name>] [--json]
@@ -43,6 +43,8 @@ import {
   type MemWriteResponse,
 } from '../../types/mem';
 import { closeWhenKindsText } from '../../lib/handoff/close-when-kinds';
+import { promoteRefusalForReason } from '../../lib/promote/refusal-hints';
+import { MEM_HELP_LIMITS } from '../types/mem-limits';
 import { isMemSuggestHookEvent, MEM_SUGGEST_HOOK_EVENTS, type MemSuggestResponse } from '../../types/mem-suggest';
 
 const MEM_HELP = `
@@ -65,12 +67,19 @@ Each one is met, not-met or unknown with a fixed reason; unknown (offline, 404, 
 permission, a timeout, the query budget, ...) never closes anything. A decision met
 before it is promoted stays open as "unreflected".
 
+A decision needs a destination (--promote-to issue:#N | pr:#N | path:docs/<name>.md)
+or an expiry (--expires-at <ISO 8601 with offset>): a decision with an expiry and no
+destination is a grant. A grant's expiry is 5 minutes to 7 days from now on add, and
+5 minutes from now to 7 days after its creation on update (a decision with a destination
+has no range), and it is closed (time-passed) by the first list / check / brief after it. An expiry is added only to a decision made with
+one, and never together with --close-when (Issue #4354).
+
 Exit codes:
   0   done (a --key retry answering the first item: replayed)
   1   the server is not running
   2   invalid input (nothing stored): invalid_close_when, control_char, secret_like,
       too_long, absolute_path, outside_repository, symlink, sensitive_path,
-      invalid_evidence, invalid_key, target_required, ...
+      invalid_evidence, invalid_key, target_required, destination_required, ...
   50  disabled: mode is off or derived for the branch; nothing stored
   51  version_conflict: --if-version is not current; the stored item is returned
   52  not_registered / item_not_found / instance_not_found / branch_unresolved
@@ -83,7 +92,8 @@ Exit codes:
 
 check --suggest (Issue #4226) applies the prompt rules to your own items and your
 now: a stale now, a decision not reflected, a manual item gone stale, too many open
-items, an evidence path that is gone, a decision with no destination. It does not
+items, an evidence path that is gone, a decision with no destination, a grant past its
+expiry. It does not
 find what should have been written and was not. With promptOnEvents off (the screen)
 it prompts nothing. --quiet prints only the prompts this instance has not been shown
 for the same state (one line, exit 0 whatever happens) and records them; the record
@@ -175,30 +185,76 @@ function toCliError(error: unknown): MemCliError {
  * Issue #4354: what to do about a refused promote destination (`invalid_promote_to`), by its reason.
  * Printed under the error line (the JSON carries the reason as it is).
  */
-export const PROMOTE_TO_REFUSAL_HINTS: Readonly<Record<string, string>> = {
-  agent_instructions:
-    "An agent's instruction file (CLAUDE.md, AGENTS.md, .claude/ and the like) cannot be a destination: a decision an agent wrote is data, not an instruction. Choose a document under docs/ (path:docs/<name>.md) or issue:#N, and reflect it into the instruction file by hand.",
-  git_dir: 'A path under .git cannot be a destination. Choose a document under docs/ (path:docs/<name>.md) or issue:#N.',
-  not_markdown: 'A document destination must be a .md file (path:docs/<name>.md), or use issue:#N / pr:#N.',
-  destination_removal: 'A destination cannot be removed. Replace it with another one (--promote-to issue:#N, pr:#N or path:docs/<name>.md).',
+export const PROMOTE_TO_REFUSAL_HINTS: Readonly<Record<string, string>> = Object.fromEntries(
+  // Issue #4421: the sentences live in the table the approval screen reads too (lib/promote/refusal-hints).
+  (['agent_instructions', 'git_dir', 'not_markdown', 'destination_removal'] as const).map((reason) => [
+    reason,
+    promoteRefusalForReason('invalid_promote_to', reason)!.en,
+  ])
+);
+
+/**
+ * Issue #4354 PR1c (design §3.1): what to type next when a decision's destination or expiry is
+ * refused, by the code (`destination_required`) or the reason of `invalid_close_when`.
+ */
+export const DESTINATION_RULE_HINTS: Readonly<Record<string, string>> = {
+  destination_required:
+    'A decision needs a destination or an expiry. For a decision, add --promote-to issue:#N (or pr:#N, path:<a .md under docs>); for a grant with an expiry, add --expires-at <ISO 8601> (within 7 days). A grant ends at a time only: write an issue / pr / branch condition as a time.',
+  expiry_out_of_range: "A grant's expiry must be at least 5 minutes from now and within 7 days of its creation.",
+  expiry_not_allowed:
+    'An expiry is given only to a decision made as a grant. If you need a grant, make a new one: mem add --kind decision --expires-at <ISO 8601>.',
 };
+
+/**
+ * Issue #4421: one fixed example line for the `invalid_close_when` reasons a person meets first.
+ * The value that was refused is never echoed. (`bad_pr` and the others: #4764.)
+ */
+export const CLOSE_WHEN_HINTS: Readonly<Record<string, string>> = {
+  required: 'This kind needs --close-when. If its end cannot be written as a type, use --close-when manual.',
+  bad_issue: 'Write an Issue as issue:#123 (or issue:owner/repo#123, issue:host/owner/repo#123), with nothing after the number.',
+};
+
+/** Issue #4421: where mem is turned on (exit 50). Fixed: the server and the repository are not filled in. */
+export const MEM_ENABLE_ON_SCREEN_HINT = 'mem is turned on on the screen only: Repositories → mem（<server>/repositories/<id>/mem）';
+
+function hintOf(body: Record<string, unknown>): string | undefined {
+  const reason = typeof body.reason === 'string' ? body.reason : undefined;
+  if (body.code === 'invalid_promote_to' && reason) return PROMOTE_TO_REFUSAL_HINTS[reason];
+  if (body.code === 'destination_required') return DESTINATION_RULE_HINTS.destination_required;
+  if (body.code === 'invalid_close_when' && reason) return DESTINATION_RULE_HINTS[reason] ?? CLOSE_WHEN_HINTS[reason];
+  if (body.code === 'disabled') return MEM_ENABLE_ON_SCREEN_HINT;
+  return undefined;
+}
 
 function report(error: MemCliError, json: boolean | undefined): never {
   const body: Record<string, unknown> = { ...error.body, exitCode: error.exitCode };
   if (json) {
     console.log(JSON.stringify(body, null, 2));
   } else {
-    const detail = [body.field ? `field=${String(body.field)}` : null, body.rule ? `rule=${String(body.rule)}` : null, body.reason ? `reason=${String(body.reason)}` : null]
+    const detail = [
+      body.field ? `field=${String(body.field)}` : null,
+      body.rule ? `rule=${String(body.rule)}` : null,
+      body.reason ? `reason=${String(body.reason)}` : null,
+      // Issue #4421: the limit a too_long was judged by (a number the server gives; never the text).
+      typeof body.limit === 'number' ? `limit=${body.limit}` : null,
+    ]
       .filter(Boolean)
       .join(' ');
     console.error(`Error: ${String(body.code)}: ${String(body.message ?? '')}${detail ? ` (${detail})` : ''}`);
-    const hint = body.code === 'invalid_promote_to' && typeof body.reason === 'string' ? PROMOTE_TO_REFUSAL_HINTS[body.reason] : undefined;
+    const hint = hintOf(body);
     if (hint) console.error(hint);
     if (body.code === 'version_conflict' && typeof body.currentVersion === 'number') {
       console.error(`Current version: ${body.currentVersion}`);
     }
   }
   process.exit(error.exitCode);
+}
+
+/** Issue #4354 PR1c: one condition per item — an expiry is not given with `--close-when` (exit 2, nothing sent). */
+function expiryUsage(options: { closeWhen?: string; expiresAt?: string }): void {
+  if (options.closeWhen !== undefined && options.expiresAt !== undefined) {
+    throw usage('invalid_request', 'Give one of --close-when or --expires-at', 'expiresAt');
+  }
 }
 
 function itemLine(item: MemItemView, condition?: MemConditionView): string {
@@ -409,7 +465,8 @@ async function runSuggest(options: MemCommonOptions & MemCheckSuggestOptions): P
       const failure = toCliError(error);
       // off / derived: nothing on stdout, one line on stderr, 50 (as `mem check`).
       if (failure.body.code !== 'disabled') throw failure;
-      console.error(`mem is not enabled for this branch (mode ${String(failure.body.mode ?? 'off')}); nothing to suggest`);
+      // Issue #4421: still one line (the hint of where it is turned on goes on the same line).
+      console.error(`mem is not enabled for this branch (mode ${String(failure.body.mode ?? 'off')}); nothing to suggest. ${MEM_ENABLE_ON_SCREEN_HINT}`);
       return failure.exitCode;
     }
     if (result.discarded) console.error(`The state changed while this was read (${result.discarded}); run it again.`);
@@ -425,7 +482,7 @@ export function createMemCommand(): Command {
   withTargetOptions(
     mem
       .command('now <text>')
-      .description("Replace your session's now (its #2427 note)")
+      .description(`Replace your session's now (its #2427 note). The text: at most ${MEM_HELP_LIMITS.nowText} characters`)
       .option('--close-when <cond>', 'When it closes (default: replaced by the next now)')
       .option('--evidence <ref>', 'path:<rel>[:<line>] | commit:<sha> | issue:#N | pr:#N | url:https://… (repeatable)', collect),
     true
@@ -447,9 +504,10 @@ export function createMemCommand(): Command {
       .command('add')
       .description('Add one item')
       .requiredOption('--kind <kind>', MEM_KINDS.filter((kind) => kind !== 'now').join(' | '))
-      .option('--text <text>', 'The text')
-      .option('--stdin', 'Read the text from stdin')
+      .option('--text <text>', `The text (at most ${MEM_HELP_LIMITS.text} characters)`)
+      .option('--stdin', `Read the text from stdin (at most ${MEM_HELP_LIMITS.text} characters)`)
       .option('--close-when <cond>', closeWhenKindsText().option)
+      .option('--expires-at <ts>', "A decision's expiry (ISO 8601 with an offset): a grant when there is no destination, then 5 minutes to 7 days ahead")
       .option('--promote-to <dest>', 'Where a decision is to be recorded: path:<rel> | issue:#N | pr:#N')
       .option('--quote <words>', "An agent's quotation of what was said (with --quote-at)")
       .option('--quote-at <ts>', 'When it was said: ISO 8601 with an offset')
@@ -463,6 +521,7 @@ export function createMemCommand(): Command {
         text?: string;
         stdin?: boolean;
         closeWhen?: string;
+        expiresAt?: string;
         promoteTo?: string;
         quote?: string;
         quoteAt?: string;
@@ -474,6 +533,7 @@ export function createMemCommand(): Command {
         if ((options.text === undefined) === !options.stdin) {
           throw usage('invalid_request', 'Give exactly one of --text or --stdin', 'text');
         }
+        expiryUsage(options);
         const text = options.stdin ? readStdin() : options.text;
         const target = await writeTarget(client, options);
         const result = await client.post<MemWriteResponse>(`${wt(target.worktreeId)}/items`, {
@@ -481,6 +541,7 @@ export function createMemCommand(): Command {
           kind: options.kind,
           text,
           ...(options.closeWhen !== undefined ? { closeWhen: options.closeWhen } : {}),
+          ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
           ...(options.promoteTo !== undefined ? { promoteTo: options.promoteTo } : {}),
           ...(options.quote !== undefined ? { quote: options.quote } : {}),
           ...(options.quoteAt !== undefined ? { quoteAt: options.quoteAt } : {}),
@@ -497,9 +558,11 @@ export function createMemCommand(): Command {
       .command('update <id>')
       .description('Change an item you wrote, against the version you read')
       .requiredOption('--if-version <n>', 'The version you read')
-      .option('--text <text>', 'The new text')
-      .option('--stdin', 'Read the new text from stdin')
+      .option('--text <text>', `The new text (at most ${MEM_HELP_LIMITS.text} characters; ${MEM_HELP_LIMITS.nowText} for a now)`)
+      .option('--stdin', `Read the new text from stdin (at most ${MEM_HELP_LIMITS.text} characters; ${MEM_HELP_LIMITS.nowText} for a now)`)
       .option('--close-when <cond>', 'The new condition')
+      // Issue #4354 PR1c: a grant's new expiry; whether this decision takes one is the server's rule.
+      .option('--expires-at <ts>', "A grant's new expiry (ISO 8601 with an offset; 5 minutes from now to 7 days after its creation)")
       .option('--evidence <ref>', 'The new evidence (repeatable; replaces the list)', collect)
       // Issue #4354 PR1b: sent as given; the server judges them (an empty destination is refused there).
       .option('--promote-to <dest>', 'Another destination: path:<rel> | issue:#N | pr:#N (it cannot be removed)')
@@ -514,6 +577,7 @@ export function createMemCommand(): Command {
         text?: string;
         stdin?: boolean;
         closeWhen?: string;
+        expiresAt?: string;
         evidence?: string[];
         promoteTo?: string;
         quote?: string;
@@ -522,6 +586,7 @@ export function createMemCommand(): Command {
     ) => {
       await run(options, async (client) => {
         if (options.text !== undefined && options.stdin) throw usage('invalid_request', 'Give one of --text or --stdin', 'text');
+        expiryUsage(options);
         const ifVersion = parseIfVersion(options.ifVersion);
         const text = options.stdin ? readStdin() : options.text;
         const target = await writeTarget(client, options);
@@ -530,6 +595,7 @@ export function createMemCommand(): Command {
           ifVersion,
           ...(text !== undefined ? { text } : {}),
           ...(options.closeWhen !== undefined ? { closeWhen: options.closeWhen } : {}),
+          ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
           ...(options.evidence ? { evidence: options.evidence } : {}),
           ...(options.promoteTo !== undefined ? { promoteTo: options.promoteTo } : {}),
           ...(options.quote !== undefined ? { quote: options.quote } : {}),

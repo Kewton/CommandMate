@@ -451,10 +451,14 @@ export const describeOwner = (owner) => (owner ? `pid ${owner.pid} on ${owner.ho
  * failed is null — unknown, never "no tickets" (#4288 §2.8); without it (garbage collection, the
  * exported reader) a failed listing reads as empty, which only ever leaves a ticket in place.
  */
-function ticketNumbers(queueDir, obs) {
+function ticketNumbers(queueDir, obs, why = {}) {
   if (obs) {
     const listed = obs.list('list-queue', queueDir);
-    if (listed.state === 'unknown') return null;
+    if (listed.state === 'unknown') {
+      // #4559 PR-3a2 B: what the listing answered, for the caller to name (never listed again to say why)
+      why.unknown = { point: 'list-queue', path: queueDir, code: listed.code };
+      return null;
+    }
     const names = listed.state === 'listed' ? listed.names : [];
     return names.filter((name) => TICKET_PATTERN.test(name)).map(Number).sort((a, b) => a - b);
   }
@@ -552,15 +556,18 @@ export function ticketRetirable(ticket, env) {
 /**
  * Take a ticket (design §2.2): publish the content with `link` at max+1, then
  * withdraw it when a larger number exists (it was published late). Returns the
- * number, or null when every try this poll met contention.
+ * number, or null when every try this poll met contention or a listing that failed — then
+ * `why.unknown` names the failed listing (#4559 PR-3a2 B: the caller names it as it was, never
+ * listing again: a failure that was there once would be gone by the second listing).
  */
-function takeTicket(queueDir, content, env) {
+function takeTicket(queueDir, content, env, why = {}) {
+  delete why.unknown;
   fs.mkdirSync(queueDir, { recursive: true });
   const tmp = path.join(queueDir, `.t-${content.token}`);
   fs.writeFileSync(tmp, JSON.stringify(content));
   try {
     for (let tries = 0; tries < LINK_TRIES_PER_POLL; tries++) {
-      const numbers = ticketNumbers(queueDir, env.obs);
+      const numbers = ticketNumbers(queueDir, env.obs, why);
       if (numbers === null) return null;
       const n = (numbers.length > 0 ? numbers[numbers.length - 1] : 0) + 1;
       env.beforeLink?.(n);
@@ -572,7 +579,7 @@ function takeTicket(queueDir, content, env) {
         throw err;
       }
       // A listing that failed after the link cannot show the ticket is not late: withdraw it.
-      const after = ticketNumbers(queueDir, env.obs);
+      const after = ticketNumbers(queueDir, env.obs, why);
       if (after === null || after.some((k) => k > n)) {
         markDone(file, content.token, env.warn);
         continue;
@@ -1407,17 +1414,27 @@ const shownHolder = (g, n, records) => {
 };
 
 /**
+ * #4559 r7 (§4.2: D5's caller): the state of a record of the calling process by D12's rule, or null when it is not one
+ * (`ctx.self` unset, or another pid or host). One rule for the <lock>'s judgement (its point `group`) and the
+ * generation's (`holder-group`), so the two are one (#4559 PR-3a2). #4559 r8 (3) (a3 P3-1): the caller's own record is
+ * its pid on its host — the same pid on another host (a shared root) is not. No group, or its own: gone; a group of
+ * another pgid (a hand-off to this pid and another group): its members are judged.
+ */
+function ownRecordState(ctx, record, groupPoint) {
+  if (!ctx.self || !record || record.pid !== process.pid || record.host !== ctx.host) return null;
+  if (!validPgid(record.pgid) || record.pgid === process.pid) return { state: 'gone' };
+  const group = ctx.obs.group(groupPoint, record.pgid);
+  return group.state === 'unknown' ? { state: 'unknown', point: groupPoint, code: group.code } : { state: group.state === 'gone' ? 'gone' : 'alive' };
+}
+
+/**
  * holderState of a generation's record, observed at the generation's own points (holder-pid / holder-group).
  * `g.self` (#4559 r7, §4.2: D5's caller): a record of the calling process (its pid and its host, r8) is its own, judged by
  * D12's rule — gone, but for a group of another pgid (a hand-off to this pid and another group), whose members are judged.
  */
 function genHolderState(g, record) {
-  // #4559 r8 (3) (a3 P3-1): the caller's own record is its pid on its host — the same pid on another host (a shared root) is not
-  if (g.self && record.pid === process.pid && record.host === g.host) {
-    if (!validPgid(record.pgid) || record.pgid === process.pid) return { state: 'gone' };
-    const group = g.obs.group('holder-group', record.pgid);
-    return group.state === 'unknown' ? { state: 'unknown', point: 'holder-group', code: group.code } : { state: group.state === 'gone' ? 'gone' : 'alive' };
-  }
+  const own = ownRecordState(g, record, 'holder-group');
+  if (own) return own;
   const obs = { pid: (_point, pid) => g.obs.pid('holder-pid', pid), group: (_point, pgid) => g.obs.group('holder-group', pgid) };
   const state = holderState(record, { host: g.host, obs });
   return state.state === 'unknown' && state.point === 'group' ? { ...state, point: 'holder-group' } : state;
@@ -1856,9 +1873,10 @@ export function* machineLockAcquisition(name, options) {
       unknown = null;
       genHolder = null;
       if (mine === null) {
-        mine = takeTicket(queueDir, ticket, env);
-        // No ticket this poll: say so when it was the listing that failed.
-        if (mine === null) unknown = readQueue(queueDir, obs).unknown ?? null;
+        const why = {};
+        mine = takeTicket(queueDir, ticket, env, why);
+        // No ticket this poll: say so when it was the listing that failed — its own answer (#4559 PR-3a2 B).
+        if (mine === null) unknown = why.unknown ?? null;
       }
       if (mine !== null) {
         const judged = { ...env, now: now() };
@@ -2349,8 +2367,9 @@ function asHead(lockPath, options, whenHead) {
       let blocker = null;
       let unknown = null;
       if (mine === null) {
-        mine = takeTicket(queueDir, ticket, env);
-        if (mine === null) unknown = readQueue(queueDir, obs).unknown ?? null;
+        const why = {};
+        mine = takeTicket(queueDir, ticket, env, why);
+        if (mine === null) unknown = why.unknown ?? null;
       }
       if (mine !== null) {
         const judged = { ...env, now: now() };
@@ -2416,7 +2435,8 @@ export function releaseAsHead(lockPath, tokens, options = {}) {
       return { result: 'missing' };
     }
     if (read.state !== 'record' || !tokens.includes(read.owner.token)) return { result: 'kept' };
-    const holder = holderState(read.owner, ctx);
+    // #4559 PR-3a2 (§4.2): the caller's own record by D12's rule here too, the same function as the end's judgement
+    const holder = ownRecordState(ctx, read.owner, 'group') ?? holderState(read.owner, ctx);
     if (holder.state !== 'gone') {
       ctx.warn(`machine-lock-release-deferred ${lockPath} (holder pid ${read.owner.pid}${validPgid(read.owner.pgid) ? ` pgid ${read.owner.pgid}` : ''} is ${holder.state})`);
       return { result: 'deferred', ...(holder.state === 'unknown' ? { unknown: { point: holder.point, path: lockPath, code: holder.code } } : {}) };

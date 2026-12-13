@@ -30,6 +30,7 @@ import { getDbInstance } from '@/lib/db/db-instance';
 import {
   adoptBoundaryAsSendReset,
   bindBoundaryConversation,
+  getCurrentBoundary,
   isSameInstanceLifetime,
   listRetainedBoundaries,
   openBoundary,
@@ -133,9 +134,53 @@ export function runInSendScope<T>(claimToken: string | null, fn: () => Promise<T
 }
 
 /**
+ * Issue #4610: the rows the send route's own start of a stopped instance opened, as a value
+ * ({@link recordLaunchBoundaries}). Never the rows of another waker: another send's launch this
+ * start joined, a hook, a reset, a launch that fired after the start returned.
+ */
+export interface LaunchBoundaryRecord {
+  /** The instance's current row right before the first row the start opened, as it was then (null: none). */
+  previous: { id: string; state: string } | null;
+  /** The rows the start opened, oldest first. */
+  openedIds: string[];
+}
+
+interface LaunchRecorder {
+  worktreeId: string;
+  instanceId: string;
+  /** False once the start returned: a row opened later (a timer the launch left) is not its. */
+  open: boolean;
+  previous: { id: string; state: string } | null;
+  openedIds: string[];
+}
+
+const launchRecorder = new AsyncLocalStorage<LaunchRecorder>();
+
+/**
+ * Issue #4610: run the send route's start of a stopped instance (`cliTool.startSession`) and answer
+ * the launch rows it opened for that instance — each read in {@link openLaunchBoundary}, in the same
+ * synchronous stretch as the row's opening, with the row that was current right before it. Closed
+ * when `start` settles; the answer is a copy. Throws what `start` throws.
+ */
+export async function recordLaunchBoundaries(
+  target: { worktreeId: string; instanceId: string },
+  start: () => Promise<void>
+): Promise<LaunchBoundaryRecord> {
+  const recorder: LaunchRecorder = { ...target, open: true, previous: null, openedIds: [] };
+  try {
+    await launchRecorder.run(recorder, start);
+  } finally {
+    recorder.open = false;
+  }
+  return { previous: recorder.previous ? { ...recorder.previous } : null, openedIds: [...recorder.openedIds] };
+}
+
+/**
  * A new agent process (`beginAgentSession`, creation path only): open a launch row,
  * superseding what was still pending. Inside a send (its relaunch of an exited tool)
- * it is an `auto_restart`, and the row carries the send's claim token.
+ * it is an `auto_restart`, and the row carries the send's claim token. Issue #4610:
+ * inside the send route's start ({@link recordLaunchBoundaries}) of the same instance,
+ * the row and the one current right before it are recorded.
  */
 export function openLaunchBoundary(
   target: { worktreeId: string; cliToolId: string; instanceId?: string },
@@ -147,7 +192,13 @@ export function openLaunchBoundary(
     const db = resolveBoundaryDatabase();
     if (!db) return;
     const scope = sendScope.getStore();
-    openBoundary(db, {
+    const recorder = scope ? undefined : launchRecorder.getStore();
+    const recording =
+      recorder !== undefined && recorder.open && recorder.worktreeId === target.worktreeId && recorder.instanceId === instanceId
+        ? recorder
+        : null;
+    const before = recording ? getCurrentBoundary(db, target.worktreeId, instanceId) : null;
+    const opened = openBoundary(db, {
       worktreeId: target.worktreeId,
       instanceId,
       cliToolId: target.cliToolId,
@@ -157,6 +208,10 @@ export function openLaunchBoundary(
       openedAt: at,
       openedBySend: scope?.claimToken ?? null,
     });
+    if (recording) {
+      if (recording.openedIds.length === 0) recording.previous = before ? { id: before.id, state: before.state } : null;
+      recording.openedIds.push(opened.id);
+    }
   } catch (error) {
     warn('session-boundary-launch-open-failed', { worktreeId: target.worktreeId, instanceId }, error);
   }

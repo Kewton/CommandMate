@@ -51,7 +51,11 @@ describe('[#3331] the plan review reads its reply like every other path', () => 
       expect(onKeysSent).toHaveBeenCalledOnce();
       expect(screen.getByTestId('plan-review-comment-input')).toHaveValue('');
     } else {
-      expect(screen.getByTestId('plan-review-error')).toHaveTextContent('worktree.planReview.refusal.generic');
+      // Issue #4714 item 4: no reply may have arrived — say so, not "could not send".
+      const words = testCase.reply === 'network-error'
+        ? 'worktree.planReview.refusal.mayHaveArrived'
+        : 'worktree.planReview.refusal.generic';
+      expect(screen.getByTestId('plan-review-error')).toHaveTextContent(words);
       expect(onKeysSent).not.toHaveBeenCalled();
       expect(screen.getByTestId('plan-review-comment-input')).toHaveValue('tighten step 2');
     }

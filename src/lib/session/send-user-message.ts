@@ -102,7 +102,7 @@ import {
   type BriefRequestPin,
   type BriefSendMode,
 } from '@/lib/session/session-brief';
-import { runInSendScope } from '@/lib/session/session-boundary';
+import { runInSendScope, type LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import type { CopilotTool } from '@/lib/cli-tools/copilot';
 import { formatImagePathFallbackMessage } from '@/lib/cli-tools/opencode';
 import type { ChatMessage, MessageType } from '@/types/models';
@@ -221,6 +221,12 @@ export type SendBriefParams =
        */
       briefDetail?: BriefDetail;
       briefBoundary?: string;
+      /**
+       * Issue #4610: the launch rows the send route's own start of this (stopped) instance opened,
+       * right before this send. Only the route's start fills it, never a request's body. With
+       * `decline`, its one row may stand in for `briefBoundary` (the brief's plan decides).
+       */
+      briefLaunch?: LaunchBoundaryRecord | null;
     };
 
 /** What {@link sendUserMessage} takes: the parameters and the brief's. */
@@ -456,6 +462,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
     pin: params.briefPin ?? null,
     ...('briefDetail' in params && params.briefDetail ? { detail: params.briefDetail } : {}),
     ...('briefBoundary' in params && params.briefBoundary ? { boundaryId: params.briefBoundary } : {}),
+    ...('briefLaunch' in params && params.briefLaunch ? { launched: params.briefLaunch } : {}),
     content,
     typedBody: (text) => typedBodyFor(cliTool, text, absoluteImagePath),
   });

@@ -507,7 +507,7 @@ describe('D4: handOff publishes the protected process and its group under a new 
 describe('D5: the release by someone who is not the holder, as the head', () => {
   it.each([
     { form: 'its token, holder gone', owner: () => ({ pid: deadPid(), host: HOST, token: 'T1', acquiredAt: 0 }), result: 'released', left: false },
-    { form: 'its token, holder alive', owner: () => ({ pid: process.pid, host: HOST, token: 'T1', acquiredAt: 0 }), result: 'deferred', left: true },
+    { form: 'its token, holder alive', owner: () => ({ pid: liveGroup(), host: HOST, token: 'T1', acquiredAt: 0 }), result: 'deferred', left: true },
     { form: 'its token, pid gone, group alive', owner: () => ({ pid: deadPid(), host: HOST, token: 'T1', acquiredAt: 0, pgid: liveGroup() }), result: 'deferred', left: true },
     { form: 'another token', owner: () => ({ pid: deadPid(), host: HOST, token: 'successor', acquiredAt: 0 }), result: 'kept', left: true },
   ])('sync JS: $form → $result', ({ owner, result, left }) => {

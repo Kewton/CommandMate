@@ -2,7 +2,7 @@
  * The setup guide and the CLI's own token (Issue #3091).
  *
  * After `commandmate remote` with its default `--auth all`, this machine's CLI
- * needs a token too, and the token goes only to the phone, so Stages 3 to 6
+ * needs a token too, and the token goes only to the phone, so Stages 3 to 7
  * (all CLI) could not be done after Stage 2. The stage order is pinned by the
  * landing page, so what is pinned here is that the guide tells the agent to
  * pair the phone last, and puts the `--auth remote-only` choice in Stage 2
@@ -11,6 +11,9 @@
 
 import { describe, it, expect } from 'vitest';
 import { SETUP_GUIDE } from '../../../../src/cli/docs/setup-guide';
+
+/** What Stage 3 must say about the range of stages that need a registered repository (C4, and its negative control). */
+const STAGE3_RANGE = /Before Stages 3 to 7/;
 
 /** The text of one `## ` section, from its heading to the next `## `. */
 function section(heading: string): string {
@@ -45,10 +48,19 @@ describe('the setup guide pairs the phone after the CLI stages', () => {
     expect(intro).toContain('"Ask for approval"');
   });
 
-  it('says a repository is registered in the browser before Stages 3 to 6', () => {
+  it('says a repository is registered in the browser before Stages 3 to 7', () => {
     const add = section('Stage 3: Add a second agent');
 
-    expect(add).toMatch(/Before Stages 3 to 6/);
+    expect(add).toMatch(STAGE3_RANGE);
     expect(add).toContain('**Repositories → Add Repository**');
+  });
+
+  it('the old range (Before Stages 3 to 6) does not pass the Stage 3 check (negative control)', () => {
+    const add = section('Stage 3: Add a second agent');
+    const old = add.replace('Before Stages 3 to 7', 'Before Stages 3 to 6');
+
+    expect(old).not.toBe(add);
+    expect(old).toMatch(/Before Stages 3 to 6/);
+    expect(old).not.toMatch(STAGE3_RANGE);
   });
 });

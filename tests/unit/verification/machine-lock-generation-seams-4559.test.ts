@@ -343,7 +343,8 @@ describe('#4559 §4.4: the writer\'s own tomb after its owner publish failed, ki
  * table, byte for byte.
  */
 /** The <lock>'s points (#4288: the rows of the observation table that bash makes too). */
-const OLDER_POINTS = new Set(OBSERVATION_POINTS.filter((p) => p.impls.includes('bash')).map((p) => p.point));
+// #4559 PR-3b: bash names the chain's points too — the older rows are #4288's (the table's rows that are not the chain's).
+const OLDER_POINTS = new Set(OBSERVATION_POINTS.filter((p) => !CHAIN_OBSERVATION_POINTS.includes(p.point)).map((p) => p.point));
 /**
  * r8 (4): the points whose answer must name them — the generation chain's rows of the observation table (#4559). The
  * <lock>'s points (#4288's rows, and its test seam handoff-tmp) answer as #4288 does (`kept`, `not acquired`,

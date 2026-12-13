@@ -1,0 +1,49 @@
+{
+ "_note": "Reassembled in the shape of OpenCode v2.4.4's real GET /api/model answer (B3-16, enabler-reproduce-b3-16.md: v2.4.4 and v2.3.2 answer every `variants` element as an object `{id, settings}`, never a string); not a cut from the raw answer. Kept from the real shape: the entry's key names (id,modelID,providerID,type,family,name,package,settings,capabilities,variants,time,cost,status,enabled,limit), `variants` as `{id, settings: {reasoningEffort}}` objects, `settings` as apiKey/baseURL/provider, `cost` as an array. Left out: the optional `compatibility` and `capabilities.temperature` (the real `capabilities.input` is often [\"text\",\"image\"]; here [\"text\"]). Replaced: the providers and model names (the real list has no `opencode-go` and no `tinsel-alpha-free`; these two entries are the table's requested model and a filler, as in models.json), secrets and URLs by names (<API_KEY>, <BASE_URL>), and `location.directory` (a private path) by an empty `location`. The values of time, cost, limit and family are not the real ones. The first entry is a filler, the second the requested model. models.json is the older, projected (string) shape and stays as it is.",
+ "status": 200,
+ "body": {
+  "location": {},
+  "data": [
+   {
+    "id": "tinsel-alpha-free",
+    "modelID": "tinsel-alpha-free",
+    "providerID": "opencode",
+    "type": "chat",
+    "family": "tinsel",
+    "name": "Tinsel Alpha Free",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "apiKey": "<API_KEY>", "baseURL": "<BASE_URL>", "provider": "opencode" },
+    "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+    "variants": [
+     { "id": "max", "settings": { "reasoningEffort": "max" } }
+    ],
+    "time": { "released": 1790121600000 },
+    "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
+    "status": "active",
+    "enabled": true,
+    "limit": { "context": 200000, "output": 32000 }
+   },
+   {
+    "id": "deepseek-v4.1-flash",
+    "modelID": "deepseek-v4.1-flash",
+    "providerID": "opencode-go",
+    "type": "chat",
+    "family": "deepseek-flash",
+    "name": "DeepSeek V4.1 Flash 1017",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "apiKey": "<API_KEY>", "baseURL": "<BASE_URL>", "provider": "opencode-go" },
+    "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+    "variants": [
+     { "id": "low", "settings": { "reasoningEffort": "low" } },
+     { "id": "high", "settings": { "reasoningEffort": "high" } },
+     { "id": "max", "settings": { "reasoningEffort": "max" } }
+    ],
+    "time": { "released": 1790294400000 },
+    "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
+    "status": "active",
+    "enabled": true,
+    "limit": { "context": 1000000, "output": 131072 }
+   }
+  ]
+ }
+}

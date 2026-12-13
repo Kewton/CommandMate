@@ -84,6 +84,42 @@ export function validateAntigravityModelName(modelName: string): { valid: boolea
 }
 
 /**
+ * OpenCode V2 model value pattern (CLI subset copy, Issue #4775 PR2):
+ * `providerID/modelID#variant`, the variant required.
+ * Must match opencode-v2-model.ts OPENCODE_V2_MODEL_PATTERN exactly.
+ */
+export const OPENCODE_V2_MODEL_PATTERN = /^([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._:/@+-]*)#([A-Za-z0-9][A-Za-z0-9._-]*)$/;
+
+/**
+ * Maximum OpenCode V2 model value length.
+ * Must match opencode-v2-model.ts MAX_OPENCODE_V2_MODEL_NAME_LENGTH exactly.
+ */
+export const MAX_OPENCODE_V2_MODEL_NAME_LENGTH = 128;
+
+/**
+ * Validate an OpenCode V2 model value (reject approach).
+ * Must produce identical results to opencode-v2-model.ts validateOpencodeV2ModelName().
+ *
+ * @param modelName - Model value to validate
+ * @returns Validation result
+ */
+export function validateOpencodeV2ModelName(modelName: string): { valid: boolean; reason?: string } {
+  if (/[\x00-\x1f\x7f]/.test(modelName)) {
+    return { valid: false, reason: 'Model name contains control characters' };
+  }
+  if (modelName.length > MAX_OPENCODE_V2_MODEL_NAME_LENGTH) {
+    return { valid: false, reason: `Model name exceeds ${MAX_OPENCODE_V2_MODEL_NAME_LENGTH} characters` };
+  }
+  if (!OPENCODE_V2_MODEL_PATTERN.test(modelName)) {
+    return {
+      valid: false,
+      reason: 'OpenCode V2 model must be <providerID>/<modelID>#<variant> (for example opencode-go/deepseek-v4.1-flash#max; the variant is required)',
+    };
+  }
+  return { valid: true };
+}
+
+/**
  * Claude model name allowed pattern (CLI subset copy).
  * Must match claude-constants.ts CLAUDE_MODEL_NAME_PATTERN exactly.
  */

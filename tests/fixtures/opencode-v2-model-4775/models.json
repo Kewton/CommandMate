@@ -1,0 +1,34 @@
+{
+ "_note": "NOT the real shape: a compatibility control. The real GET /api/model answers every `variants` element as an object `{id, settings}` (see models-variant-objects.json, B3-16); this file's string `variants` come from a projection that flattened them, and is kept only to show that a string element is still taken as the id. Two entries of GET /api/model as observed (s19/l3/observe-4775/get-api-model.json, OpenCode v2.4.4): the projection kept only these keys. The first is a filler, the second the requested model.",
+ "status": 200,
+ "body": {
+  "location": {},
+  "data": [
+   {
+    "id": "tinsel-alpha-free",
+    "providerID": "opencode",
+    "modelID": "tinsel-alpha-free",
+    "name": "Tinsel Alpha Free",
+    "enabled": true,
+    "status": "active",
+    "variants": [
+     "max"
+    ]
+   },
+   {
+    "id": "deepseek-v4.1-flash",
+    "providerID": "opencode-go",
+    "modelID": "deepseek-v4.1-flash",
+    "name": "DeepSeek V4.1 Flash 1017",
+    "enabled": true,
+    "status": "active",
+    "family": "deepseek-flash",
+    "variants": [
+     "low",
+     "high",
+     "max"
+    ]
+   }
+  ]
+ }
+}

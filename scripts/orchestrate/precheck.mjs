@@ -16,6 +16,17 @@
  *   build-server   npm run build:server ┘ build-server all ok stands in for it (6-2 / 6-3)
  *   related        npx vitest related --run --dir tests/unit <changed src/scripts code>
  *   tests          npx vitest run <changed tests> <tests naming a changed path> tests/unit/guards tests/unit/docs
+ *   table          the table contract of the five high-risk areas (#4664 PR-2b α): the input is read
+ *                  once (table-read.mjs readTableInput) right after the dirty check, and table-seal.mjs
+ *                  sealFor says what to leave at <run-dir>/table-seal/<issue>[-<item>]-<HEAD>: the
+ *                  acceptance (the stage acts and the contract holds: `table=ok`), the rejection (the
+ *                  input does not read, the contract fails, or whether the stage acts is unknown:
+ *                  `table=fail`), or no file (the stage does not act: no `table` step, the note as
+ *                  before). The seal is left before the other steps; a write or a removal that fails is
+ *                  `table=fail`. With a table step the options token ends `,tin:<sha256>` (Q2). An ok
+ *                  record is reused only when sealAllows says the seal on disk (read before it is
+ *                  written) is the one asked for now. The table check (step 7) goes to the log only
+ *                  (table-notes.mjs). merge-train passes `table: false`: no read, no seal.
  *
  * A wide `related` / `tests` step runs under the machine-wide `cpu.heavy` lock
  * the verify gates `unit` / `integration` / `unit-related` hold (Issue #3884
@@ -76,6 +87,9 @@ import { allocateLog, executionKey, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest, verifyEnvState } from './env-manifest.mjs';
 import { LOCK_POLL_MS, acquireMachineLockSync as acquireTicketedLockSync } from './machine-lock-sync.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
+import { readTableInput } from './table-read.mjs';
+import { applySeal, readSeal, sealAllows, sealFor, sealPath } from './table-seal.mjs';
+import { readTableNotes } from './table-notes.mjs';
 
 export const DEFAULT_BASE = 'origin/develop';
 /**
@@ -645,6 +659,7 @@ export function parseArgs(argv) {
  *   log?: (line: string) => void,
  *   error?: (line: string) => void,
  *   waitHeavy?: () => void,   before each vitest / next build step runs (#4631); only the entry gives the real one
+ *   table?: boolean,          false: the table contract is not read and no seal is touched (merge-train, #4664)
  * }} [deps]
  * @returns {number} exit code
  */
@@ -673,6 +688,15 @@ export function main(argv, deps = {}) {
       error(`precheck ${name}: uncommitted changes in ${o.worktree} — the result would not belong to ${short}:\n  ${dirty.join('\n  ')}`);
       return 2;
     }
+
+    // The table contract (#4664 PR-2b α, r6.5 §1-3): its input read once, here (I7), and the seal as
+    // it is before this precheck writes it (the reuse below reads that one).
+    const tableOn = deps.table !== false;
+    const tableInput = tableOn ? readTableInput({ run, worktree: o.worktree, base: o.base, head, issue, item }) : null;
+    const sealFile = tableOn ? sealPath(o.runDir, { issue, item, head }) : null;
+    const sealBefore = tableOn ? readSeal(sealFile) : null;
+    const sealed = tableOn ? sealFor({ issue, item, head, baseRef: o.base, input: tableInput }) : null;
+    const sealHolds = !tableOn || sealAllows(sealed, sealBefore);
 
     const range = `${o.base}...HEAD`;
     const changed = lines(git(run, o.worktree, ['diff', '--name-only', '--no-renames', '--diff-filter=ACMR', range]));
@@ -708,14 +732,15 @@ export function main(argv, deps = {}) {
         const done = parseNote(previous.note);
         // A step left to CI counts as done only for another --heavy-to-ci precheck (#4265).
         const missing = toRun.filter((step) => done[step] !== 'ok' && !(o.heavyToCi && plan[step].heavy && done[step] === TO_CI));
-        const sameOptions = (previous.note ?? '').split(/\s+/).includes(opts);
+        // The fingerprint (`,tin:`) is the seal's to hold (sealHolds); the other options are the token's.
+        const sameOptions = (previous.note ?? '').split(/\s+/).map((token) => token.replace(/,tin:[0-9a-f]+$/, '')).includes(opts);
         // The result holds for the environment it was taken in (#3883 N9); one from before env= is reused with a warning.
         const env = verifyEnvState(previous, where);
         // And for the work HEAD it named: one an earlier rule chose (#4076: W under a merge whose
         // own change could not be judged) is written again, or `status` keeps reading it.
         const recordedWorkHead = previous.workHead ?? previous.head;
         const sameWorkHead = recordedWorkHead === workHead;
-        if (missing.length === 0 && sameOptions && sameWorkHead && env.state !== 'changed' && env.state !== 'missing') {
+        if (missing.length === 0 && sameOptions && sameWorkHead && env.state !== 'changed' && env.state !== 'missing' && sealHolds) {
           if (env.state === 'unrecorded') log(`  warning: precheck at ${short}: ${env.detail}`);
           log(`precheck ${name} reused: ok at ${short} (${previous.at}) — pass --force to run again`);
           return 0;
@@ -726,7 +751,9 @@ export function main(argv, deps = {}) {
             ? `did not run ${missing.join(', ')}`
             : !sameWorkHead
               ? `named the work HEAD ${recordedWorkHead.slice(0, 7)}, now ${workHead.slice(0, 7)}`
-              : `was taken in another environment (${env.state} — ${env.detail})`;
+              : !sealHolds
+                ? `is not covered by the table seal (${sealBefore.state === 'absent' ? 'none' : sealBefore.state === 'read' ? 'another one' : 'unreadable'} at ${path.basename(sealFile)})`
+                : `was taken in another environment (${env.state} — ${env.detail})`;
         log(`precheck ${name}: the ok record at ${short} ${why} — running`);
       }
     }
@@ -744,6 +771,13 @@ export function main(argv, deps = {}) {
 
     const { file: logFile, attempt } = allocateLog(o.runDir, 'precheck', `${workItemName(issue, item)}-${short}`);
     fs.writeFileSync(logFile, `precheck ${name} ${head} base=${o.base}\n`);
+    // The seal before every other step (r6.5 §1-3): what the table's stage decided, whatever they do.
+    const tableSeal = tableOn ? applySeal({ file: sealFile, sealed, input: tableInput }) : { step: null, tin: null, lines: [] };
+    if (tableSeal.step !== null) {
+      const notes = readTableNotes({ run, worktree: o.worktree, facts: tableInput.facts, judged: sealed.judged });
+      const noteLines = notes.map((tableNote) => [`${tableNote.code}: ${tableNote.state}`, ...tableNote.details.map((detail) => `  ${detail}`)].join('\n'));
+      fs.appendFileSync(logFile, `\n## table (${tableSeal.step})\n${tableSeal.lines.join('\n')}\n${noteLines.length > 0 ? `\n## table notes (the table check; not the verdict)\n${noteLines.join('\n')}\n` : ''}`);
+    }
     const started = now();
     // The inputs the checks ran on, kept under this precheck's key next to its log (#3883 N9).
     const key = executionKey({ issues: o.issues, issue, item, taskId: `precheck-${short}`, attempt });
@@ -836,10 +870,15 @@ export function main(argv, deps = {}) {
     // Inputs that changed while the checks ran: the result belongs to neither environment.
     if (envMoved.length > 0) log(`  the inputs changed during the precheck (${envMoved.join(',')}; see ${path.basename(envFile)}) — fail`);
     // A failed step is a verdict whatever else was held; a held step with no failure is none (#3884 N1).
+    if (tableSeal.step !== null) {
+      results.table = tableSeal.step;
+      log(`  table ${tableSeal.step} (${tableSeal.lines[0]})`);
+    }
     const held = Object.values(results).includes(HELD);
     const result = Object.values(results).includes('fail') || envMoved.length > 0 ? 'fail' : held ? 'skip' : 'ok';
     const envNote = `key=${key} env=${manifestHash(envEnd)}${envMoved.length > 0 ? ` env-changed-during-precheck=${envMoved.join(',')}` : ''}`;
-    const note = `${steps.map((step) => `${step}=${results[step]}`).join(' ')} ${opts} ${envNote}`;
+    const recordedSteps = tableSeal.step !== null ? [...steps, 'table'] : steps;
+    const note = `${recordedSteps.map((step) => `${step}=${results[step]}`).join(' ')} ${opts}${tableSeal.tin ? `,tin:${tableSeal.tin}` : ''} ${envNote}`;
     const durationSec = Math.round((now().getTime() - started.getTime()) / 1000);
     const { file } = appendRecord(
       o.runDir,

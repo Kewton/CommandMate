@@ -10,6 +10,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { unlessArchived, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { applyTaskEvent } from '@/lib/tasks/task-transition-service';
 import { createLogger } from '@/lib/logger';
 
@@ -28,7 +29,12 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid task ID format' }, { status: 400 });
     }
 
-    const result = applyTaskEvent(getDbInstance(), taskId, 'cancel');
+    const db = getDbInstance();
+    // Issue #4490: a task of a deleted worktree is not cancelled again (nor is
+    // the attempt recorded); the judge and the event are one transaction.
+    const outcome = unlessArchived(db, 'task', taskId, () => applyTaskEvent(db, taskId, 'cancel'));
+    if (outcome.archived) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
+    const result = outcome.value;
     if (!result) {
       return NextResponse.json({ error: 'Task not found' }, { status: 404 });
     }

@@ -48,6 +48,7 @@ export interface PromptResponseCase {
 
 const REFUSED = ['worktree.promptResponse.refused', 'warning'] as const;
 const FAILED = ['worktree.promptResponse.failed', 'error'] as const;
+const PARTIAL = ['worktree.promptResponse.partial', 'warning'] as const;
 
 export const PROMPT_RESPONSE_CASES: readonly PromptResponseCase[] = [
   {
@@ -82,10 +83,10 @@ export const PROMPT_RESPONSE_CASES: readonly PromptResponseCase[] = [
     expected: { toast: FAILED, cardKept: true, refetched: true },
   },
   {
-    name: 'no reply — the request itself failed',
+    name: 'no reply — it may have arrived (#4714: the reply was lost, not the request)',
     reply: 'network-error',
     outcome: 'failed',
-    expected: { toast: FAILED, cardKept: true, refetched: true },
+    expected: { toast: PARTIAL, cardKept: true, refetched: true },
   },
 ];
 

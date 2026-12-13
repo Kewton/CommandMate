@@ -42,6 +42,8 @@ import type { BriefSourceReader } from '@/lib/brief/sources';
 import { BriefWorld, resetBriefMemory } from './brief-4223-harness';
 
 const world = new BriefWorld();
+// run のログの日 dir は実時刻から作る。製品は実時刻の 31 日より古い日 dir を読まない（固定日付は時限爆弾になる）。
+const recentRunDay = (): string => new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 
 /** Tables the brief may write (design §1.4): #4222's close and the lifetimes. */
 const ALLOWED = new Set(['mem_items', 'mem_close_records', 'mem_notices', 'mem_worktree_incarnations']);
@@ -85,7 +87,7 @@ beforeEach(async () => {
   await world.add('next', 'manual', { text: 'next step' });
   await world.add('waiting', 'at:2020-01-01T00:00+00:00', { text: 'ended' });
   world.task({ title: 'task' });
-  world.runLog('2026-11-09', '4223', [{ issue: 4223, stage: 'verify', result: 'ok', at: '2026-11-09T00:00:00.000Z' }]);
+  world.runLog(recentRunDay(), '4223', [{ issue: 4223, stage: 'verify', result: 'ok', at: '2026-11-09T00:00:00.000Z' }]);
   // State that a careless read would rewrite: an auto-yes grant past its deadline,
   // a latch past its TTL, an open wait.
   const past = Date.now() - 10 * 3_600_000;
@@ -127,6 +129,7 @@ async function observe(readers: Parameters<BriefWorld['brief']>[1] = {}): Promis
   for (const format of [null, 'json'] as const) {
     const run = await world.brief({ format, all: '1' }, readers);
     expect(run.exit).toBe(0);
+    if (format === null) expect(run.stdout).toMatch(/src=run /); // the run source is read, not absent
   }
   const forbidden = [
     autoYes.getAutoYesState,

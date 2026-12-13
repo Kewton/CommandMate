@@ -13,7 +13,7 @@ import { lstatSync } from 'fs';
 import path from 'path';
 import { findSensitivePathSegment } from '@/lib/security/sensitive-file-guard';
 import { promoteToPathRule, type PromoteToPathRefusal } from '@/lib/promote/promote-to-rule';
-import type { MemErrorCode, MemKind } from '@/types/mem';
+import type { MemCloseWhen, MemErrorCode, MemKind } from '@/types/mem';
 import { findSecretRule, type MemSecretRule, MEM_SECRET_RULES } from './secret-scan';
 
 export const MEM_LIMITS = {
@@ -39,7 +39,7 @@ export interface MemFieldError {
    * Issue #4354: why a promote destination is refused (`invalid_promote_to`): a rule of the path
    * (`checkPromoteToPath`), or an update that takes the destination away (`destination_removal`, PR1b).
    */
-  reason?: PromoteToPathRefusal | 'destination_removal';
+  reason?: PromoteToPathRefusal | 'destination_removal' | MemExpiryRefusal | 'bad_time';
 }
 
 export type MemFieldResult<T> = { ok: true; value: T } | { ok: false; error: MemFieldError };
@@ -368,4 +368,74 @@ export function validateMemFields(
     ok: true,
     value: { text: text.value, quote, quoteAt, evidence: evidence.value, promoteTo: promoteTo.value },
   };
+}
+
+// ---------------------------------------------------------------------------
+// A decision's destination or expiry (Issue #4354 PR1c, design `mem-approval-4354.md` §3.1・§3.2)
+// ---------------------------------------------------------------------------
+
+/** The shortest a grant's expiry may be, from the write (design §3.1). */
+export const MEM_GRANT_MIN_MS = 5 * 60 * 1000;
+/** The longest a grant lives, from its creation: an update cannot push it further (D1, N1). */
+export const MEM_GRANT_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Why an expiry is refused (`invalid_close_when`). */
+export type MemExpiryRefusal = 'expiry_out_of_range' | 'expiry_not_allowed';
+
+/** Whether a stored condition is a marked expiry (`--expires-at`): an `at` with `expires: true`. */
+export function isMarkedExpiry(closeWhen: MemCloseWhen | null): closeWhen is Extract<MemCloseWhen, { type: 'at' }> {
+  // A finite time only (#4354 PR1c r2, codex P2-6): a stored `-1e999` reads as -Infinity, no expiry.
+  return closeWhen !== null && closeWhen.type === 'at' && closeWhen.expires === true && Number.isFinite(closeWhen.epochMs);
+}
+
+/** A decision's row as {@link checkDecisionDestinationRule} reads it. */
+export interface DecisionRuleRow {
+  promoteTo: string | null;
+  closeWhen: MemCloseWhen | null;
+  createdAt: number;
+}
+
+/** The row after the write, and what the write sent. */
+export interface DecisionRuleNext extends DecisionRuleRow {
+  /** The write touches the destination, the condition or the expiry (a creation always does). */
+  touchesRule: boolean;
+  /** The write sends an expiry (`expiresAt`). */
+  expiresAtGiven: boolean;
+}
+
+export type DecisionRuleRefusal =
+  | { code: 'destination_required'; field: 'promoteTo'; reason?: undefined }
+  | { code: 'invalid_close_when'; field: 'expiresAt'; reason: MemExpiryRefusal };
+
+/**
+ * The rule of a decision's destination (Issue #4354 PR1c, design §3.1, I7): `createMemItem` and
+ * `updateMemItem` call it inside their transaction, on the row they read there, before anything is
+ * written. Every entrance (CLI, API, the screen, the hand-off's application) reaches it through them.
+ *
+ * - A stored row is never refused for what it holds (I6): an update that does not touch the
+ *   destination, the condition or the expiry is outside the rule.
+ * - An expiry goes only to a decision stored with a marked one (`expiry_not_allowed`, N2): a grant,
+ *   or a decision made with both a destination and an expiry.
+ * - With a destination (after the write) it is taken, with or without an expiry.
+ * - Without one, a marked expiry is needed (`destination_required` otherwise: no condition, an
+ *   unmarked `at`, `issue`, `pr`, `branch`). An expiry sent here lies in
+ *   `[now + 5 min, created_at + 7 days]` (`expiry_out_of_range`); a creation's `created_at` is `now`.
+ *
+ * @param prev - The stored row (in the transaction); null for a creation
+ * @param next - The row after the write
+ * @returns null when the write may go on; otherwise the refusal, nothing written
+ */
+export function checkDecisionDestinationRule(prev: DecisionRuleRow | null, next: DecisionRuleNext, now: number): DecisionRuleRefusal | null {
+  if (prev !== null && !next.touchesRule) return null;
+  if (prev !== null && next.expiresAtGiven && !isMarkedExpiry(prev.closeWhen)) {
+    return { code: 'invalid_close_when', field: 'expiresAt', reason: 'expiry_not_allowed' };
+  }
+  if (next.promoteTo !== null) return null;
+  if (!isMarkedExpiry(next.closeWhen)) return { code: 'destination_required', field: 'promoteTo' };
+  if (!next.expiresAtGiven) return null;
+  const ceiling = (prev ?? next).createdAt + MEM_GRANT_MAX_MS;
+  if (next.closeWhen.epochMs < now + MEM_GRANT_MIN_MS || next.closeWhen.epochMs > ceiling) {
+    return { code: 'invalid_close_when', field: 'expiresAt', reason: 'expiry_out_of_range' };
+  }
+  return null;
 }

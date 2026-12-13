@@ -53,6 +53,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useWorktreeSelection } from '@/contexts/WorktreeSelectionContext';
+import { DecisionWaitingPill, DecisionWaitingWords } from '@/components/mem/DecisionWaitingBadge';
 import { useSidebarContext } from '@/contexts/SidebarContext';
 import {
   BranchListItem,
@@ -610,17 +611,22 @@ export const Sidebar = memo(function Sidebar() {
       </li>
     ),
     repositories: (
-      <li className="flex min-w-0 items-center gap-1">
-        <SidebarNavLink
-          href="/repositories"
-          icon={Database}
-          label={t('nav.repositories')}
-          testId="sidebar-nav-repositories"
-          isActive={pathname.startsWith('/repositories')}
-          onNavigate={closeMobileDrawer}
-        />
-        <SyncButton refreshWorktrees={refreshWorktrees} />
-      </li>
+      <>
+        <li className="flex min-w-0 items-center gap-1">
+          <SidebarNavLink
+            href="/repositories"
+            icon={Database}
+            label={t('nav.repositories')}
+            testId="sidebar-nav-repositories"
+            isActive={pathname.startsWith('/repositories')}
+            onNavigate={closeMobileDrawer}
+          />
+          {/* Issue #4354 PR2 (Q1): the decisions waiting, a link to the decision screen; nothing while 0. */}
+          <DecisionWaitingPill onNavigate={closeMobileDrawer} />
+          <SyncButton refreshWorktrees={refreshWorktrees} />
+        </li>
+        {isMobile && <DecisionWaitingWords onNavigate={closeMobileDrawer} />}
+      </>
     ),
     review: (
       <li className="flex min-w-0">

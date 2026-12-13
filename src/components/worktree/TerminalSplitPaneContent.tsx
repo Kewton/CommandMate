@@ -116,6 +116,7 @@ import { buildDecisionRespondBody, buildPromptResponseBody } from '@/lib/prompt-
 import { newSendOperationKey } from '@/types/send-operation-key';
 import {
   promptResponseNotice,
+  noReplyPromptResponse,
   readPromptResponseReply,
   type PromptResponseOutcome,
 } from '@/lib/prompt-response-outcome';
@@ -718,9 +719,10 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
           setPromptAnswering(false);
           return;
         }
-        // The request got no reply at all.
+        // The request got no reply at all. Issue #4714 item 4: it may have arrived (cut before the
+        // headers) — read as part-way, so the user looks before answering again.
         console.error('[TerminalSplitPaneContent] prompt response error:', err);
-        outcome = 'failed';
+        ({ outcome, partial } = noReplyPromptResponse());
       }
       try {
         // Issue #2468: a refusal is a 200 `{ success: false, reason }` —

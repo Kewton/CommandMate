@@ -224,6 +224,10 @@ describe('the bundled catalog carries descriptionKey through verbatim', () => {
     // session — so `--check` reported a description-conflict and the flat key
     // was split by hand into `restart.copilot` (the shipped wording, unchanged)
     // and `restart.claude`.
+    // Release prep for 0.62.0: claude 2.1.346 added /changelog (browse and search
+    // the release notes), a name copilot, command-code and antigravity already
+    // held ("Display the changelog for CLI versions") — split by hand into
+    // `changelog.{claude,copilot,command-code,antigravity}`, shipped wording kept.
     expect(overridden.map((e) => e.descriptionKey).sort()).toEqual([
       'slashCommands.descriptions.agent.copilot',
       'slashCommands.descriptions.agents.antigravity',
@@ -237,6 +241,10 @@ describe('the bundled catalog carries descriptionKey through verbatim', () => {
       'slashCommands.descriptions.cd.claude',
       'slashCommands.descriptions.cd.codex',
       'slashCommands.descriptions.cd.opencode-v2',
+      'slashCommands.descriptions.changelog.antigravity',
+      'slashCommands.descriptions.changelog.claude',
+      'slashCommands.descriptions.changelog.command-code',
+      'slashCommands.descriptions.changelog.copilot',
       'slashCommands.descriptions.debug.claude',
       'slashCommands.descriptions.debug.opencode',
       'slashCommands.descriptions.debug.opencode-v2',

@@ -241,6 +241,8 @@ C は情報源 `state`・`relay` の「読めない」行にも順位 1 を使�
     1. **所属（worktree）**：入口で固定した worktree がまだ同じ（`briefWorktreeContinuity` が `same`）で、worktree の incarnation が plan の読んだもの → 違えば `worktree_changed`
     2. **設定**：所属が解決でき、mode・`injectOnStart`・所属（`membershipKey`：保存先・読み先・branch・detached・mode・`injectOnStart`）が plan の読んだもの → mode `off` は `off`、`injectOnStart` が切れたら `disabled`、それ以外は `settings_changed`
     3. **境界の同一性**：見せた行 A（`briefBoundary`）が instance の今の境界で、`superseded` でない → 違えば `superseded`
+       - **例外（#4610、人の決定 12-06 案 A）**：`decline` だけ、止まった instance をこの要求の送信の route 自身が起こした（`startSessionForSend`）とき、その起動が開けた行 B を A の後継とし、この条件と 4・5 の「A」を B に読み替える。後継にするのは次が全部そろうときだけ：(i) その起動の区間（`recordLaunchBoundaries` が `cliTool.startSession` だけを包む。返った時点で閉じ、値にして渡す）で宛先の instance に開いた行がちょうど 1 つ B、(ii) B を開く直前の今の行が A で `pending`（`openLaunchBoundary` の中で `openBoundary` と同じ同期の区間で読む。route で起動の前に読んだ値は使わない）、(iii) plan の時点で今の行が B で `pending`。決めるのは plan の入口で 1 度だけ（`SendBrief.launchSuccessor`）で、最終区間は同じ id で比べる（述語は 1 つのまま）。そろわなければ A のまま＝今と同じ 409 `superseded`（B が消費済みでも `consumed` にしない）。読み替えた後に落ちたときの `reason` は述語の理由（`claimed`・`incarnation_changed` ほか）、409 の `boundary` は A のまま、成功の報告の `boundaryId` は B。起動が行を開かなかった（健全な pane の再利用）ときは例外を使わず A を判定する（今と同じに届く）。他の起こし手（相乗りした別の送信の起動・`/clear`・reset・resume・late の hook・区間を抜けた後の遅れた起動・配送の中の relaunch）が開けた行は後継にしない。後継は request body・CLI から指定できない。`full` ほかの選択は変えない
+       - **既知の制約（#4610）**：起動 1 回で 2 行以上を開く道は後継にしない（409 `superseded`）。再現の条件：codex が update のダイアログを出し、`relaunchIntoSamePane` が同じ起動の中で 2 回目の `beginAgentSession` を呼ぶとき（止まった codex へ `decline` を送ると、その起動で B1・B2 の 2 行が開く）。連続する 2 行を後継にするかは人の確認待ち
     4. **所属（instance）**：instance が入口で固定した寿命のままで、A がその寿命の行 → 違えば `incarnation_changed`
     5. **境界の状態**：plan が読んだまま（`pending` は `pending`、消費済みは消費済み）。別の送信の予約中（`claimed`）・待ちの間に別の送信に取られた → `claimed`、消費済みが `pending` に戻った → `superseded`
 
@@ -257,7 +259,7 @@ C は情報源 `state`・`relay` の「読めない」行にも順位 1 を使�
   | 送信の直前の区間での今の境界 | `auto`（短い要約） | `full`・`decline` |
   |---|---|---|
   | `briefBoundary` の行が今の境界（最大の `seq`）で `pending` | 今どおり | 選んだとおり（`full` は付ける、`decline` は下の予約） |
-  | 別の行が今の境界（reset・再起動で A → B） | 今どおり（B に付くか D1 の理由で付かない） | **送信を断る**：409 `boundary_changed`（`reason:'superseded'`）。B を消費・付与せず、**本文も打たない** |
+  | 別の行が今の境界（reset・再起動で A → B） | 今どおり（B に付くか D1 の理由で付かない） | **送信を断る**：409 `boundary_changed`（`reason:'superseded'`）。B を消費・付与せず、**本文も打たない**。例外（#4610）：`decline` で、B がこの要求の route 自身の起動が開けたただ 1 つの行（直前の今の行が `pending` の A）なら B に「読まない」を当てて本文だけを打つ（条件 3 の例外） |
   | `briefBoundary` の行が `claimed`（別の送信が予約中。消費ではない） | 今どおり | 409 `boundary_changed`（`reason:'claimed'`）。予約した送信が失敗すれば行は `pending` に戻る（`settleBoundaryClaim(…,'not_sent')`）ので「消費済み」と扱わない |
   | `briefBoundary` の行が `sent`・`skipped`・`unknown`（消費済み） | 今どおり | 本文だけを送る（D1 §3.4 の 3）。応答の `brief.state='consumed'` で「既に別の送信で引き継ぎが渡されました」。判定は上の 1 つの述語で行う（plan の消費済みは確定ではない。A → B は上の行。待ちの間の mode・`injectOnStart`・所属の変化も述語の 2 で 409）。区間で `claimBoundary` が別の送信に先を越された（plan では `pending`、区間では消費済み）ときは安全側で 409 `claimed`（§11.22 #15） |
   | 所属・mode・`injectOnStart`・寿命が変わった（D1 の `settings_changed`・`incarnation_changed`）、provider の失敗・`over_limit`・予約の衝突（`reservation_conflict`）、区間の例外 | 今どおり（本文だけ。D1 の動きを変えない） | 409 `boundary_changed`（`reason` に D1 の語、例外は `claim_failed`）。本文を打たない。`full` の `empty`（付けるものが無い）だけは本文だけを送り、報告 `empty`（A は最終区間で上の 1 つの述語が通ったときに `claimed` にし、本文が入った（`sent`・`unknown`）ら `skipped(empty)`、入らなければ `pending` に戻す。pr3f。待ちの間に別の送信に取られていれば 409 `claimed`、mode・`injectOnStart`・所属が変わっていれば 409。消費済みも同じ述語を通る） |

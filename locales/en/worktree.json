@@ -290,7 +290,6 @@
         "claude": "Generate a one-line summary of the current session on demand",
         "codex": "Summarize the current conversation now"
       },
-      "release-notes": "View the changelog in an interactive version picker",
       "reload-plugins": "Reload all active plugins to apply pending changes without restarting",
       "reload-skills": "Re-scan skill and command directories so skills added or changed on disk during the session become available without restarting",
       "remote-control": {
@@ -362,7 +361,12 @@
       "allow-all": "Enable all tool, path, and URL permissions",
       "ask": "Ask a quick side question without adding to conversation history",
       "autopilot": "Toggle autopilot mode",
-      "changelog": "Display the changelog for CLI versions",
+      "changelog": {
+        "copilot": "Display the changelog for CLI versions",
+        "command-code": "Display the changelog for CLI versions",
+        "antigravity": "Display the changelog for CLI versions",
+        "claude": "Browse and search the release notes for each version"
+      },
       "chronicle": "Show session history tools and insights",
       "cwd": "Change the working directory, or show the current one",
       "delegate": "Send this session to GitHub to create a pull request",
@@ -477,7 +481,9 @@
       "steward": "Watch your open GitHub pull request in this session and push fixes for review feedback and failing checks, without the review that /ship runs first",
       "whiteboard": "Make a new whiteboard from your brief as a Claude Whiteboards artifact, for example /whiteboard a service map of the checkout flow",
       "rc": "manage remote control for the local background server",
-      "access": "Open a read-only list of the verification programs your account is in, such as the Cyber Verification Program"
+      "access": "Open a read-only list of the verification programs your account is in, such as the Cyber Verification Program",
+      "eval-builder": "Test /code-review on your repository's past bugs and tune REVIEW.md from the results, or test a Claude Approvals custom classifier",
+      "dot": "Open your Dot conversation"
     }
   },
   "session": {
@@ -1223,6 +1229,7 @@
       "invalidRequest": "That action does not fit this screen. Nothing was sent.",
       "notActive": "Nothing was sent: no plan review is on screen.",
       "inputLost": "Stopped part-way: some keys may have reached the agent. Check the screen before trying again.",
+      "mayHaveArrived": "No reply came back. It may have reached the agent. Check the screen before trying again.",
       "generic": "Could not send."
     },
     "composerNotice": "The plan is waiting for your review — approve, cancel or comment.",

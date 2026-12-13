@@ -284,9 +284,11 @@ describe('decisions (§5) and the race with E', () => {
   const met = () => json({ state: 'closed', state_reason: 'completed' });
 
   it('an open or recorded decision is not closed: unreflected, nothing written', async () => {
+    // Issue #4354 PR1c: these are decisions with a destination (and an `issue`, not a marked `at`);
+    // a grant (no destination, a marked expiry) is the one open decision that closes (destination-rule-4354).
     world.fake.handler = met;
-    const open = await world.add('decision', 'issue:#1');
-    const recorded = await world.add('decision', 'issue:#1');
+    const open = await world.add('decision', 'issue:#1', { promoteTo: 'issue:#3' });
+    const recorded = await world.add('decision', 'issue:#1', { promoteTo: 'issue:#3' });
     world.db.prepare("UPDATE mem_items SET state = 'recorded' WHERE id = ?").run(recorded.id);
     const results = await resultsOf();
     for (const id of [open.id, recorded.id]) {
@@ -298,7 +300,7 @@ describe('decisions (§5) and the race with E', () => {
 
   it('(control) a promoted decision closes, with its record and notice', async () => {
     world.fake.handler = met;
-    const decision = await world.add('decision', 'issue:#1');
+    const decision = await world.add('decision', 'issue:#1', { promoteTo: 'issue:#3' });
     world.db.prepare("UPDATE mem_items SET state = 'promoted', version = version + 1 WHERE id = ?").run(decision.id);
     expect((await resultsOf())[decision.id]).toMatchObject({ closed: true });
     expect(records()).toBe(1);
@@ -306,7 +308,7 @@ describe('decisions (§5) and the race with E', () => {
   });
 
   it('E promotes during the query (version + 1) → not closed this time; the next evaluation closes; E after B → 409', async () => {
-    const decision = await world.add('decision', 'issue:#1');
+    const decision = await world.add('decision', 'issue:#1', { promoteTo: 'issue:#3' });
     world.db.prepare("UPDATE mem_items SET state = 'recorded', version = version + 1 WHERE id = ?").run(decision.id);
     world.fake.handler = () => {
       world.db.prepare("UPDATE mem_items SET state = 'promoted', version = version + 1 WHERE id = ?").run(decision.id);

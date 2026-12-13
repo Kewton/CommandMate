@@ -1,0 +1,6 @@
+{
+  "sha": "44dcf038f35251d2208703cd99b3052a8b923429",
+  "files": {
+    "machine-lock.ts.txt": { "source": "src/lib/verification/machine-lock.ts", "sha256": "dbf8c285e66f767346a86d61113e97b5c920707156728a54bffe69effa33a2d2" }
+  }
+}

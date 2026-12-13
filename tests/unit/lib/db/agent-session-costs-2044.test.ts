@@ -35,6 +35,8 @@ import {
   type AgentSessionRecord,
 } from '@/lib/hooks/agent-session-telemetry';
 import { getWorktreeChildTables } from '@/lib/db/migrations/worktree-child-tables';
+import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 
 let db: Database.Database;
 
@@ -133,11 +135,40 @@ describe('migration v58 (Issue #2044)', () => {
     expect(children).toContainEqual({ table: 'agent_session_costs', column: 'worktree_id' });
   });
 
+  // #4490: v73 adds a BEFORE UPDATE trigger that freezes only the rows of a
+  // deleted worktree (`archived:<n>`), plus the BEFORE INSERT parent guard that
+  // replaced the foreign key. A live row stays overwritable.
   it('declares no BEFORE UPDATE guard, because the ledger must be overwritable', () => {
     const triggers = db
-      .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'agent_session_costs'")
-      .all();
-    expect(triggers).toEqual([]);
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'agent_session_costs' ORDER BY name")
+      .all() as Array<{ name: string; sql: string }>;
+    expect(triggers.map((trigger) => trigger.name)).toEqual([
+      'trg_v73_agent_session_costs_archived_frozen',
+      'trg_v73_agent_session_costs_worktree_id_parent',
+    ]);
+    expect(triggers[0].sql).toContain('BEFORE UPDATE ON agent_session_costs');
+    expect(triggers[0].sql).toContain("WHEN OLD.worktree_id LIKE 'archived:%'");
+    expect(triggers[0].sql).toContain('RAISE(IGNORE)');
+    expect(triggers[1].sql).toContain('BEFORE INSERT ON agent_session_costs');
+
+    // A live row is overwritten ...
+    seedWorktree('wt-a');
+    seedWorktree('wt-b');
+    recordAgentSessionCost(db, costInput({ cost: 0.03 }));
+    recordAgentSessionCost(db, costInput({ cost: 0.05, observedAt: 2_000_000 }));
+    expect(getAgentSessionCostsByDate(db, DATE).map((row) => row.cost)).toEqual([0.05]);
+    // ... a row of a deleted worktree is not.
+    recordAgentSessionCost(db, costInput({ sessionId: 'ses_gone', worktreeId: 'wt-b', cost: 0.07 }));
+    deleteWorktreesByIds(db, ['wt-b']);
+    const update = db.prepare("UPDATE agent_session_costs SET cost = 9 WHERE session_id = ?");
+    expect(update.run('ses_gone').changes).toBe(0);
+    expect(update.run('ses_one').changes).toBe(1);
+    expect(
+      db.prepare('SELECT session_id, cost FROM agent_session_costs ORDER BY session_id').all()
+    ).toEqual([
+      { session_id: 'ses_gone', cost: 0.07 },
+      { session_id: 'ses_one', cost: 9 },
+    ]);
   });
 });
 
@@ -192,10 +223,23 @@ describe('recordAgentSessionCost (Issue #2044)', () => {
     expect(getAgentSessionCostsByDate(db, DATE)[0].worktreeId).toBe('wt-b');
   });
 
+  // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+  // (deleteWorktreesByIds) keeps the rows, moved to `archived:<n>`, and the
+  // date's costs keep counting them (design §6).
   it('loses its rows when the worktree is deleted (ON DELETE CASCADE)', () => {
+    seedWorktree('wt-keep');
     recordAgentSessionCost(db, costInput());
-    db.prepare('DELETE FROM worktrees WHERE id = ?').run('wt-a');
-    expect(getAgentSessionCostsByDate(db, DATE)).toHaveLength(0);
+    recordAgentSessionCost(db, costInput({ sessionId: 'ses_keep', worktreeId: 'wt-keep' }));
+    const before = getAgentSessionCostsByDate(db, DATE);
+    deleteWorktreesByIds(db, ['wt-a']);
+    const rows = getAgentSessionCostsByDate(db, DATE);
+    expect(rows.filter((row) => row.worktreeId === 'wt-a')).toHaveLength(0);
+    expect(rows).toHaveLength(2);
+    const moved = rows.find((row) => row.sessionId === 'ses_one')!;
+    expect(moved.worktreeId).toMatch(/^archived:\d+$/);
+    expect(getWorktreeArchive(db, moved.worktreeId)?.originalWorktreeId).toBe('wt-a');
+    expect({ ...moved, worktreeId: 'wt-a' }).toEqual(before.find((row) => row.sessionId === 'ses_one'));
+    expect(rows.find((row) => row.sessionId === 'ses_keep')).toEqual(before.find((row) => row.sessionId === 'ses_keep'));
   });
 });
 

@@ -85,12 +85,20 @@ main を develop へマージバック（-s ours・祖先復元）
 
 3. **品質チェックが全てパスすることを確認**
 
+   **`commandmate verify` もここでは使えない。** `options.skipInPrimaryCheckout: true` は build だけを外すのではなく、**worktreePath がサーバプロセスの cwd と一致する場合に宣言ゲートをすべてスキップする run 単位のオプション**である（実測）: したがって develop で `verify` を叩くと**何も検証されないまま exit 99 が返る**。
+
+   **手動で以下の 2 つを回す。`npm run build` も `npm run test:unit`（unit 全体）も含めない。**
+
    ```bash
-   npm run lint
-   npx tsc --noEmit
-   npm run test:unit
-   npm run build
+   npm run lint      > /tmp/rel-lint.log 2>&1; echo "LINT=$?"
+   npx tsc --noEmit  > /tmp/rel-tsc.log  2>&1; echo "TSC=$?"
    ```
+
+   `> ファイル 2>&1; echo $?` の形を崩さないこと。`| grep` に繋ぐと exit code が grep のものに化け、失敗を成功として読む。2 つとも 0 であること。1 つでも落ちたら修正してから進む（3 回失敗で中断）。
+
+   **unit 全体の合否は、手元ではなくリリース PR の CI で裁定する。** `ci-pr.yml` の `Unit Tests` は同じ全体を 4 分割（shard 1/4〜4/4）で流し、別マシンで走るので稼働サーバに影響しない。手元で全体を回すと同じマシンのほかの検証と負荷で食い合う。PR を作った後、3-2 で **unit の全 shard と E2E の両 shard（shard 1/2・2/2）を含む全チェックが success** であることを確かめる。1 つでも fail・cancel・未完なら、リリースの可否は出さない（関門は弱めない。手元の lint・typecheck の合格で CI の赤を覆さない）。本ガイドでは 3-2 が [Step 5](#step-5-リリース-prdevelop--main) にあたります。
+
+   **build の検証は CI に委ねる。** リリース PR の `ci-pr.yml` に Build ジョブがあり、別マシンで実行されるので稼働サーバに影響しない。どうしても手元で build を確認したい場合は **linked worktree を作ってそこで回す**（primary checkout では絶対に回さない）。
 
 4. **main に未反映の変更が実際にあることを確認**
 
@@ -214,7 +222,7 @@ LP には、prereq 行の下に版行が静的に書いてあります（Issue #
 
 - 日付は Step 3 で CHANGELOG に書いた `## [X.Y.Z] - YYYY-MM-DD` の見出しから取ります（JST で書き直さない。二重管理になる）
 - `N` は Release の総数です。これから作る今回の 1 本を足し、10 の位で切り捨てます（`N+` は下限の概数）
-- `tests/unit/website/landing-page.test.ts` が版を `package.json` の `version` と、日付を CHANGELOG の見出しと突き合わせるので、忘れると `npm run test:unit` が落ちます
+- `tests/unit/website/landing-page.test.ts` が版を `package.json` の `version` と、日付を CHANGELOG の見出しと突き合わせるので、書き換え忘れはリリース PR の CI の `Unit Tests` で落ちる（手元の unit 全体は回さない。2-3 = 本ガイドの[事前準備 3](#事前準備)）
 - v0.51.0 では上げ忘れ、後追いになりました（commit 418c9d22d）
 
 手順のコマンドは [`/release` スキルの 2-2a](../.claude/skills/release/SKILL.md) が正本です。

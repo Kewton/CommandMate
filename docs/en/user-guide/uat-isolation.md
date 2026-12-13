@@ -40,6 +40,79 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 - There is no `--base-url` CLI option. The existing knobs for the target are `CM_PORT` and `CM_BIND` (an exported value outranks `.env`).
 - **Do not run `commandmate init --defaults` with the worktree (inside the repository) as the cwd.** When the install is not global, `getEnvPath` in `src/cli/utils/env-setup.ts` returns the cwd's `.env`, and `init` writes a VAPID-key `.env` there (into the worktree). Change the cwd to somewhere outside the repository (the run's directory, for example) before running it.
 
+### When you stand it up by hand, without run-server.sh
+
+`scripts/uat/run-server.sh up` already does all of the isolation below. Read this only when you stand the server, tmux and the CLI up by hand, for example for a probe.
+
+#### Pass the whole environment with `env -i`, and check the running process
+
+- The shell you work in may have production's `CM_PORT`, `CM_DB_PATH`, `CM_ROOT_DIR`, `NODE_ENV` and so on exported. Look at `env | grep '^CM_'` first. Neither `scripts/load-env.sh` nor dotenv overwrites a variable that is already set, so writing a `.env` in the worktree still lets production's value win. "It ran on another port" is not evidence of another DB.
+- Write every variable the start needs (`env -i HOME="$HOME" PATH="$PATH" … CM_PORT=<port> CM_BIND=127.0.0.1 CM_DB_PATH=<run>/uat.db CM_ROOT_DIR=<run>/root node dist/server/server.js`). `dist/server/server.js` is produced by `npm run build:all` (with `npm run build` alone it is missing and the server exits right away). Dev mode (`tsx server.ts`) must set `NODE_ENV=development` explicitly (picking up the shell's `NODE_ENV=production` makes it look for the production build and fail). For `npm install` in an isolated worktree, pass `--include=dev`.
+- For a worktree build, a system directory such as `/tmp` makes the start fail when it is `CM_DB_PATH` (for the global CLI it fails unless it is under HOME). Put it under the run (inside the worktree).
+- Check the process, not the setting. Read the values that got through with `ps eww -p <pid> | tr ' ' '\n' | grep -E '^(CM_|TMUX|HOME|NODE_ENV)'`, and the DB it has open with `lsof -p <pid> | grep -E '\.(db|sqlite)'`. Also confirm that `GET /api/repositories` returns only the throwaway repositories. Do not treat `scheduleCount: 0` in the start log as evidence: it also appears when the DB could not be opened and the server fell over. Production DB mtime is a weak signal: with WAL it may not move even when something was written.
+- When you write a multi-line shell in YAML, using `>-` (folded) and indenting continuation lines deeply leaves newlines in. `env -i …` becomes a line of its own and the rest runs in the caller's environment (the already-exported `CM_*` make the DB look isolated and only `TMUX` and the like leak to production). Write it with `|` and explicit `\` continuations, and put `set -e` first.
+
+#### Do not let the UAT server read the production DB
+
+- Do not copy the whole production DB and let the server read it. The sync at startup scans the repositories in the copy, resurrects production's worktrees, and saved timer messages can be sent to tmux sessions of the same name.
+- When you want to check a screen with real data, start on an empty DB and scan a throwaway repository (`git init` under `<run>/root`, with a name that does not collide with a running tmux session). Then stop the server, open the production DB with `mode=ro`, copy only the rows you need with the worktree id changed, and start it again. Do not let it claim the original worktree id (the tmux session name would match a running one).
+- The scan refuses a repository outside `CM_ROOT_DIR` (`outside-roots`). Do not `git worktree add` into a production repository and use it there (production's sync picks it up and you get the same worktree id and the same tmux session name).
+
+#### Start tmux as a private server in the normal environment
+
+- Start a private tmux server (`tmux -S <sock>`) in the caller's normal environment, and give the CommandMate server `TMUX=<sock>,<tmux pid>,0`. A pane inherits the tmux server's environment ([opencode-server-live-verification.md](../../design/opencode-server-live-verification.md) §4.6), so on a pane of a tmux server started with `env -i` claude cannot reach the Keychain credentials and comes up logged out.
+- `tmux kill-session -t ""` kills the most recent session. When the keepalive session goes, the private server goes with it, and the tmux that the CommandMate server recreates has the `env -i` environment. Redo it with `run-server.sh down` → `up`.
+- The socket file stays after `kill-server`. Confirm that `tmux -S <sock> ls` fails, and only then delete your own.
+- In a freshly `git init`ed directory claude shows the folder-trust screen with the cursor on `❯ No, exit` by default. If you `send` as it is, the body's Enter ends claude. Start claude once in the private tmux first, check where the cursor is, then trust with Down → Enter. Trust is per path (redo it if you move the clone). Do not edit `~/.claude.json` by hand (a running claude writes it at the same time).
+
+#### Measure codex without going through the server
+
+A server with `CM_UAT_ISOLATION=1` refuses to start when the codex relay production wrote differs from its build (the skip table above). When you cannot put production on the same build, start codex directly in a private tmux.
+
+- Do not copy credentials (`auth.json` and the like) into a throwaway `CODEX_HOME`. Keep the user's `CODEX_HOME`, turn hooks and recording off, and start with the receiver pointed at a closed port. Get past folder trust with `-c projects.<real path>.trust_level=trusted` (memory only, not written to `config.toml`; the path must contain no dot).
+
+  ```bash
+  tmux -L <label> -f /dev/null new-session -d -x 200 -y 1000 -c <repo> \
+    'CM_PORT=9 CM_HOOK_URL=http://127.0.0.1:9/none CM_PERMISSION_HOOK_URL=http://127.0.0.1:9/none codex --disable hooks -c "notify=[]" -c history.persistence=none'
+  ```
+
+  Passing the launch line directly avoids a shell (and leaves nothing in the shell history).
+- An idle C-c ends codex and the private tmux server with it. C-u clears the input line.
+- What remains: folder trust (when you did not get past it with `-c`), the model and effort picked with `/model` (saved to `config.toml` on the spot and picked up by a production codex started later), and the `sessions/` rollout of a sent turn. Back up user-wide files (`config.toml`, copilot's `config.json` and the like) before you start, and restore them only when the diff afterwards is UAT-only (do not erase a change production wrote meanwhile).
+
+### How to put a UAT together
+
+#### Measure the CLI's interactive prompts on a live pane
+
+- Interactive prompts (`init` and the like) work only when stdin is a TTY. Piped through, readline closes on EOF first and the dialogue silently stops partway (no `.env` is created). When you need a real PTY, use `expect`.
+- `start` layers the values of the settings `.env` over the shell's exports and passes them to the child server (dotenv does not overwrite the shell's values, but in the child the `.env` wins). The URL it prints and the port it actually listens on can disagree, so when you touch the port or the URL, run it with `.env` and the shell's value deliberately disagreeing, and confirm the listener with `lsof -nP -iTCP:<port> -sTCP:LISTEN`.
+- After you change the CLI, run `npm run build:cli` (`bin/commandmate.js` reads `dist/`).
+- **Do not run `commandmate init --defaults` with the worktree (inside the repository) as the cwd.** When the install is not global, `getEnvPath` in `src/cli/utils/env-setup.ts` returns the cwd's `.env`, and `init` writes a VAPID-key `.env` there (into the worktree). Change the cwd to somewhere outside the repository (the run's directory, for example) before running it.
+
+#### Measure the published (npm) CLI
+
+- Install it with `npm install commandmate@<version> --prefix <dir>` so the global is not overwritten, and call `<dir>/node_modules/.bin/commandmate` (`npm i -g` swaps the ground out from under a running server).
+- The published CLI reads `$HOME/.commandmate/.env`, and with `start` those values outrank exported ones. Set `HOME=<dir>/home` and write `.env` under it yourself. `CM_DB_PATH` fails unless it is under HOME, so once HOME is separate do not set it (the default goes under that HOME). Drop `CM_ROOT_DIR`, often exported to point at production, with `env -u`.
+- To stop it, take the listening pid, confirm the cwd with `lsof -a -p <pid> -d cwd`, and only then stop it. Do not use `pkill -f commandmate` (the server's cmdline is `node dist/server/server.js` and does not match, while it can take other worktrees' servers with it).
+
+#### Compare a behaviour-preserving change with the pre-change build
+
+A UAT of a refactor is weak if it only shows "it ran". Build the pre-change commit in a separate working location, make it a second isolated server (another port, another run), run the same operations, and compare the output as strings.
+
+- What you can compare: the JSON of `wait`'s standard output, the exit codes and wording of `send` / `respond` / `wait`, the keys and types of `capture --json`, the body of a request the screen sends (Playwright's `page.on('request')`), and the rows of `/messages` (align time, path and ANSI).
+- For screen decisions, save the screen with `tmux capture-pane -e -p` and run it through both builds (in each working location, call `detectSessionStatus` from `npx tsx <script>.ts`). Timing differences disappear.
+- What you cannot compare: the model's wording, things that contend for a shared resource (the same local model and the like). Run those cases one machine at a time.
+
+#### Check a Skill with the development CLI
+
+- To make the `commandmate` a parent agent calls the development one, place a shim that runs `exec node <worktree>/bin/commandmate.js "$@"`, and write the full PATH, with the shim's location first, into `env.PATH` of the target repository's `.claude/settings.local.json` (values are not expanded). In the parent's Bash, confirm that `command -v commandmate` points at the shim.
+- Place the target repository as an independent clone outside production's `CM_ROOT_DIR`, and let the isolated server's `CM_ROOT_DIR` scan it.
+
+#### Create the state without relying on the real thing
+
+- proxy: point the CLI's `CM_PORT` at a small HTTP proxy that answers only particular requests with a fixed response (a 409, say), and you can reliably produce a failure path that otherwise only happens under concurrency.
+- fake TUI: put a shim with the same name as the agent CLI first on the run's `PATH`, have it show a fixed screen only in a chosen folder, and record the keys it receives. That demonstrates "it does not press Enter" by measurement. A shim that answers only `--version` and does not launch the real thing also prevents an accident where a send, when the session has gone, launches the real CLI. Some CLIs are not caught by a shim, so confirm the process that started.
+
 ## Measurements (2026-10-05, claude 2.1.289 / codex-cli 0.160.0)
 
 Taken on a private tmux (`tmux -L`) and in throwaway directories (`/tmp`). Nothing that could rewrite the user's `~/.claude*`, `~/.codex` or `~/.commandmate` was run; such cases are marked "not measurable".

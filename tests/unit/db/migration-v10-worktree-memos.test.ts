@@ -20,6 +20,8 @@ import Database from 'better-sqlite3';
 import { runMigrations, getCurrentVersion } from '@/lib/db/db-migrations';
 import { migrations } from '@/lib/db/migrations';
 import { runMigrations as runMigrationsUpTo } from '@/lib/db/migrations/runner';
+import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 
 /** Run the chain only as far as `version`, so mid-chain schemas are observable. */
 function migrateTo(db: Database.Database, version: number): void {
@@ -151,6 +153,8 @@ describe('Database Migration: Version 10 - worktree_memos table', () => {
       }).toThrow(/FOREIGN KEY constraint failed/);
     });
 
+    // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+    // (deleteWorktreesByIds) keeps the memos, moved to `archived:<n>`.
     it('should cascade delete memos when worktree is deleted', () => {
       runMigrations(testDb);
 
@@ -162,6 +166,10 @@ describe('Database Migration: Version 10 - worktree_memos table', () => {
         INSERT INTO worktrees (id, name, path, updated_at)
         VALUES (?, ?, ?, ?)
       `).run('test-worktree', 'Test', '/path/to/test', Date.now());
+      testDb.prepare(`
+        INSERT INTO worktrees (id, name, path, updated_at)
+        VALUES (?, ?, ?, ?)
+      `).run('kept-worktree', 'Kept', '/path/to/kept', Date.now());
 
       // Insert memos
       const now = Date.now();
@@ -175,12 +183,28 @@ describe('Database Migration: Version 10 - worktree_memos table', () => {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run('memo-2', 'test-worktree', 'Memo 2', 'Content 2', 1, now, now);
 
-      // Delete the worktree
-      testDb.prepare('DELETE FROM worktrees WHERE id = ?').run('test-worktree');
+      testDb.prepare(`
+        INSERT INTO worktree_memos (id, worktree_id, title, content, position, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run('memo-kept', 'kept-worktree', 'Kept', 'Kept content', 0, now, now);
+      const keptBefore = testDb.prepare('SELECT * FROM worktree_memos WHERE id = ?').get('memo-kept');
 
-      // Memos should be deleted
+      // Delete the worktree
+      deleteWorktreesByIds(testDb, ['test-worktree']);
+
+      // No memo is left under the deleted ID ...
       const memos = testDb.prepare('SELECT * FROM worktree_memos WHERE worktree_id = ?').all('test-worktree');
       expect(memos).toHaveLength(0);
+      // ... both stay, under the archive ID of the deleted worktree
+      const moved = testDb
+        .prepare("SELECT id, worktree_id FROM worktree_memos WHERE id IN ('memo-1', 'memo-2') ORDER BY id")
+        .all() as Array<{ id: string; worktree_id: string }>;
+      expect(moved.map((m) => m.id)).toEqual(['memo-1', 'memo-2']);
+      expect(moved[0].worktree_id).toMatch(/^archived:\d+$/);
+      expect(moved[1].worktree_id).toBe(moved[0].worktree_id);
+      expect(getWorktreeArchive(testDb, moved[0].worktree_id)?.originalWorktreeId).toBe('test-worktree');
+      // the other worktree's memo is unchanged
+      expect(testDb.prepare('SELECT * FROM worktree_memos WHERE id = ?').get('memo-kept')).toEqual(keptBefore);
     });
 
     // [Issue #1939] Replaces `should migrate existing memo data from worktrees

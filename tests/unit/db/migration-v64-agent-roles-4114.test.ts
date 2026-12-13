@@ -25,6 +25,7 @@ import {
   migrateWorktreeIdPreservingChildren,
 } from '@/lib/db/worktree-db';
 import { createRepository, deleteRepository } from '@/lib/db/db-repository';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 import {
   createAgentRole,
   deleteAgentRole,
@@ -124,9 +125,19 @@ describe('migration v64', () => {
     expect(getRepositoryRoleStates(db, repo.id)).toEqual({});
   });
 
+  // #4490: v73 also replaced the launch record's FK to worktrees with the
+  // BEFORE INSERT parent guard, so it has no foreign key at all.
   it('the launch record has no FK to roles or repositories and survives their deletion', () => {
     const targets = fkTargets(db, 'agent_role_launch_records').map((entry) => entry.table);
-    expect(targets).toEqual(['worktrees']);
+    expect(targets).toEqual([]);
+    expect(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'agent_role_launch_records' AND name = ?")
+        .get('trg_v73_agent_role_launch_records_worktree_id_parent')
+    ).toEqual({ name: 'trg_v73_agent_role_launch_records_worktree_id_parent' });
+    expect(() => recordRoleLaunch(db, { ...SNAPSHOT, worktreeId: 'no-such-worktree' })).toThrow(
+      /FOREIGN KEY constraint failed/
+    );
 
     const repo = createRepository(db, { name: 'r', path: '/tmp/cm-4114/r', cloneSource: 'local' });
     const role = createAgentRole(db, { name: 'A', body: 'x' });
@@ -174,13 +185,16 @@ describe('migration v64', () => {
     expect(latest.launched?.phase).toBe('launched');
   });
 
+  // #4490: the launch record is history, so it is a child but not deletable (the
+  // delete moves it to `archived:<n>`); the individual setting is state and stays deletable.
   it('getWorktreeChildTables() finds both worktree-scoped tables, and neither is guarded', () => {
     const children = getWorktreeChildTables(db);
     const deletable = getDeletableWorktreeChildTables(db);
     for (const table of ['agent_instance_roles', 'agent_role_launch_records']) {
       expect(children).toContainEqual({ table, column: 'worktree_id' });
-      expect(deletable).toContainEqual({ table, column: 'worktree_id' });
     }
+    expect(deletable).toContainEqual({ table: 'agent_instance_roles', column: 'worktree_id' });
+    expect(deletable).not.toContainEqual({ table: 'agent_role_launch_records', column: 'worktree_id' });
     expect(children.map((child) => child.table)).not.toContain('agent_role_repository_defaults');
   });
 
@@ -200,13 +214,33 @@ describe('migration v64', () => {
     expect(getLatestRoleLaunchRecords(db, 'wt-b', 'claude').requested?.sessionGeneration).toBe('gen-1');
   });
 
+  // #4490: the setting (state) goes; the launch records (history) stay under `archived:<n>`.
   it('deleting a worktree removes its setting and its launch records', () => {
+    insertWorktree(db, 'wt-keep');
     const role = createAgentRole(db, { name: 'A', body: 'x' });
     setInstanceRoleState(db, 'wt-a', 'claude', { state: 'role', roleId: role.id });
+    setInstanceRoleState(db, 'wt-keep', 'claude', { state: 'role', roleId: role.id });
     recordRoleLaunch(db, SNAPSHOT);
+    recordRoleLaunch(db, { ...SNAPSHOT, worktreeId: 'wt-keep' });
+    const keptBefore = {
+      roles: db.prepare("SELECT * FROM agent_instance_roles WHERE worktree_id = 'wt-keep'").all(),
+      launches: db.prepare("SELECT * FROM agent_role_launch_records WHERE worktree_id = 'wt-keep'").all(),
+    };
     deleteWorktreesByIds(db, ['wt-a']);
-    expect(db.prepare('SELECT COUNT(*) AS c FROM agent_instance_roles').get()).toEqual({ c: 0 });
-    expect(db.prepare('SELECT COUNT(*) AS c FROM agent_role_launch_records').get()).toEqual({ c: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM agent_instance_roles WHERE worktree_id <> 'wt-keep'").get()).toEqual({ c: 0 });
+    const launches = db
+      .prepare("SELECT worktree_id, session_generation FROM agent_role_launch_records WHERE worktree_id <> 'wt-keep'")
+      .all() as Array<{ worktree_id: string; session_generation: string }>;
+    expect(launches).toHaveLength(1);
+    expect(launches[0].worktree_id).toMatch(/^archived:\d+$/);
+    expect(launches[0].session_generation).toBe('gen-1');
+    expect(getWorktreeArchive(db, launches[0].worktree_id)?.originalWorktreeId).toBe('wt-a');
+    expect({
+      roles: db.prepare("SELECT * FROM agent_instance_roles WHERE worktree_id = 'wt-keep'").all(),
+      launches: db.prepare("SELECT * FROM agent_role_launch_records WHERE worktree_id = 'wt-keep'").all(),
+    }).toEqual(keptBefore);
+    expect(keptBefore.roles).toHaveLength(1);
+    expect(keptBefore.launches).toHaveLength(1);
   });
 
   it('a later default change does not rewrite a recorded launch', () => {

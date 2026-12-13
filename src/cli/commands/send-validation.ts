@@ -12,6 +12,7 @@ import {
   validateCopilotModelName,
   validateAntigravityModelName,
   validateClaudeModelName,
+  validateOpencodeV2ModelName,
 } from '../config/model-validation';
 import { isInstanceSelector, INSTANCE_SELECTOR_ERROR } from './instances';
 import { validateAnswerModeOption } from './auto-yes';
@@ -113,8 +114,11 @@ export function validateSendModel(options: SendOptions, agent: string | undefine
   // --instance nor --agent was given, and the server would then pick the
   // worktree's default tool — which the CLI cannot know, so it cannot pick
   // a validator either. The target has to be named.
+  //
+  // Issue #4775 (PR2): opencode-v2 joins it (a new launch only; the server refuses a
+  // running one). The refusal's wording is kept as it was (a test fixes it).
   if (options.model) {
-    if (agent !== 'copilot' && agent !== 'antigravity' && agent !== 'claude') {
+    if (agent !== 'copilot' && agent !== 'antigravity' && agent !== 'claude' && agent !== 'opencode-v2') {
       console.error(
         'Error: --model option requires --agent copilot, --agent antigravity or --agent claude'
         + ' (or an --instance registered as one)'
@@ -125,7 +129,9 @@ export function validateSendModel(options: SendOptions, agent: string | undefine
       ? validateAntigravityModelName(options.model)
       : agent === 'claude'
         ? validateClaudeModelName(options.model)
-        : validateCopilotModelName(options.model);
+        : agent === 'opencode-v2'
+          ? validateOpencodeV2ModelName(options.model)
+          : validateCopilotModelName(options.model);
     if (!modelValidation.valid) {
       console.error(`Error: Invalid model name: ${modelValidation.reason}`);
       process.exit(ExitCode.CONFIG_ERROR);

@@ -10,7 +10,7 @@
 
 import Database from 'better-sqlite3';
 import type { RelayEndpoint, RelayPendingKind, SessionRelay } from '@/lib/relay/types';
-import { RELAY_COLUMNS, mapRelay, type SessionRelayRow } from './relay-bind-db-base';
+import { LIVE_RELAY_SQL, RELAY_COLUMNS, mapRelay, type SessionRelayRow } from './relay-bind-db-base';
 
 // ---------------------------------------------------------------------------
 // Issue #4064: the delivery's own attempt (v63)
@@ -96,6 +96,7 @@ export function isCurrentRelayPayloadAttempt(
     .prepare(`
       SELECT 1 AS hit FROM session_relays
       WHERE id = ? AND payload_id = ? AND delivery_attempt_id = ? AND delivery_state = 'attempting'
+        AND ${LIVE_RELAY_SQL}
     `)
     .get(ref.relayId, ref.payloadId, ref.attemptId) as { hit: number } | undefined;
   return row !== undefined;
@@ -163,6 +164,7 @@ export function releaseRelayPayloadDelivery(
       SET delivery_state = NULL, delivery_attempt_id = NULL, delivery_owner = NULL,
           delivery_reason = NULL, delivery_at = NULL, updated_at = ?
       WHERE id = ? AND payload_id = ? AND delivery_attempt_id = ? AND delivery_state = 'attempting'
+        AND ${LIVE_RELAY_SQL}
     `)
     .run(ref.now ?? Date.now(), ref.relayId, ref.payloadId, ref.attemptId);
   return result.changes === 1;
@@ -185,6 +187,7 @@ export function holdRelayPayloadDelivery(
       UPDATE session_relays
       SET delivery_state = 'uncertain', delivery_reason = ?, delivery_at = ?, updated_at = ?
       WHERE id = ? AND payload_id = ? AND delivery_attempt_id = ? AND delivery_state = 'attempting'
+        AND ${LIVE_RELAY_SQL}
     `)
     .run(ref.reason, now, now, ref.relayId, ref.payloadId, ref.attemptId);
   return result.changes === 1;
@@ -233,6 +236,7 @@ export function recoverInterruptedRelayDeliveryRefs(
       .prepare(`
         SELECT id, payload_id, delivery_attempt_id FROM session_relays
         WHERE delivery_state = 'attempting' AND (delivery_owner IS NULL OR delivery_owner <> ?)
+          AND ${LIVE_RELAY_SQL}
       `)
       .all(boot) as Array<{ id: string; payload_id: string | null; delivery_attempt_id: string | null }>;
     const held: RelayPayloadAttemptRef[] = [];
@@ -263,7 +267,7 @@ export function listRelaysWithDeliveryHold(
   db: Database.Database,
   scope: { worktreeId?: string; endpoint?: RelayEndpoint } = {}
 ): SessionRelay[] {
-  const clauses = ['delivery_state IS NOT NULL'];
+  const clauses = ['delivery_state IS NOT NULL', LIVE_RELAY_SQL];
   const params: string[] = [];
   if (scope.endpoint) {
     clauses.push(

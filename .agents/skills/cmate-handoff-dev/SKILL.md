@@ -129,8 +129,10 @@ fi
 1. 人が決めたことを聞いたら、**人の言葉をそのまま** `--quote` に、言われた時刻を `--quote-at`
    （オフセット付きの ISO 8601）に入れる。`--text` には自分の言葉で何が決まったかを書く。
    引用と自分の言葉を混ぜない（画面は引用を「Agent が記録した引用（未確認）」として出し、人が原文と照らす）
-2. 記録の行き先が分かっていれば `--promote-to "issue:#N"`（Issue のコメント）か `"path:<rel>"`（作業木の文書）を付ける。
-   無いと「行き先の無い decision」の促しが出る
+2. decision は、行き先（`--promote-to "issue:#N"`・`"pr:#N"`・`"path:docs/<name>.md"`）か期限（`--expires-at` のオフセット付き ISO 8601）のどちらかが要る。
+   どちらも無いと exit 2（`destination_required`）で断られ、何も保存されない。行き先が無く期限だけの decision は「許可」で、
+   期限は今から 5 分後〜7 日後（外れると exit 2）。期限を過ぎた許可は次の mem の評価で閉じる。
+   `--expires-at` は `--close-when` と一緒に付けられず、decision 以外の kind にも付けられない。行き先は `mem update` で取り替えられるが外せない（空にする update は exit 2、reason は `destination_removal`）。
 3. **自分で promote しない・できない。** CLI に promote・approve の口は無い。人へ 1 行で頼む:
    「decision `<id>` を記録しました。画面の Repositories → mem → 決定で差分を確かめて承認してください」
 4. 承認の後も、**仕様を変える決定**は `recorded`（未反映）に留まる。正本（Issue の本文・設計書）へ反映するのは人で、

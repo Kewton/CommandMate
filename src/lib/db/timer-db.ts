@@ -6,6 +6,7 @@
  * Follows same patterns as memo-db.ts, chat-db.ts, session-db.ts.
  */
 
+import { liveWorktreeSql } from './migrations/worktree-archive';
 import { randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import type { TimerStatus } from '@/config/timer-constants';
@@ -318,10 +319,13 @@ export function cleanupOldTimers(
   now: number = Date.now()
 ): number {
   const cutoff = now - retentionDays * 24 * 60 * 60 * 1000;
+  // Issue #4490 (Q7): a timer of a deleted worktree is history, kept until the
+  // archive's own retention (PR2) decides; this sweep leaves it.
   const result = db.prepare(`
     DELETE FROM timer_messages
     WHERE status NOT IN ('pending', 'sending')
       AND created_at < ?
+      AND ${liveWorktreeSql('worktree_id')}
   `).run(cutoff);
 
   return result.changes;

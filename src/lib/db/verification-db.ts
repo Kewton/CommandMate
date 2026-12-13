@@ -20,6 +20,7 @@
  */
 
 import Database from 'better-sqlite3';
+import { liveWorktreeSql } from './migrations/worktree-archive';
 
 /**
  * What caused a verification run to start.
@@ -591,7 +592,9 @@ export function listVerificationRunsForPeriod(
 ): VerificationRunWithGateSummaries[] {
   const limit = clampInt(opts.limit, DEFAULT_RUN_HISTORY_LIMIT, 1, MAX_RUN_HISTORY_LIMIT);
 
-  const conditions: string[] = [];
+  // Issue #4490: runs of a deleted worktree are not listed (as before, when they
+  // were deleted with it); they stay as records under the archive ID.
+  const conditions: string[] = [liveWorktreeSql('worktree_id')];
   const params: Array<string | number> = [];
 
   if (opts.worktreeId !== undefined) {
@@ -605,7 +608,7 @@ export function listVerificationRunsForPeriod(
     params.push(Date.now() - days * MS_PER_DAY);
   }
 
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const where = `WHERE ${conditions.join(' AND ')}`;
   const runRows = db
     .prepare(`
       SELECT ${RUN_COLUMNS} FROM verification_runs

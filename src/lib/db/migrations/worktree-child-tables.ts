@@ -20,6 +20,70 @@ export interface WorktreeChildTable {
   column: string;
 }
 
+/**
+ * How long a child row lives relative to its worktree (Issue #4490).
+ *
+ * - `state`: belongs to the live worktree and goes with it (sessions, roster,
+ *   schedules, aliases, mem slots, …).
+ * - `history`: a record of what happened; a delete re-points it to an archive
+ *   ID instead of removing it (`worktree-archive.ts`).
+ * - `ledger`: append-only and guarded by its own triggers; never written.
+ */
+export type WorktreeChildLifetime = 'state' | 'history' | 'ledger';
+
+/** One registered `(table, column)` and its lifetime. */
+export interface WorktreeChildLifetimeEntry extends WorktreeChildTable {
+  lifetime: WorktreeChildLifetime;
+}
+
+/**
+ * The one registry of child lifetimes (design §1, §2). Every `(table, column)`
+ * the schema reports as a worktree child must appear here (pinned by
+ * `tests/unit/db/worktree-history-4490.test.ts`); an unregistered child found
+ * at runtime is kept as history, the side that loses nothing.
+ */
+export const WORKTREE_CHILD_LIFETIMES: readonly WorktreeChildLifetimeEntry[] = [
+  { table: 'verification_runs', column: 'worktree_id', lifetime: 'history' },
+  { table: 'tasks', column: 'worktree_id', lifetime: 'history' },
+  { table: 'execution_logs', column: 'worktree_id', lifetime: 'history' },
+  { table: 'session_relays', column: 'from_worktree_id', lifetime: 'history' },
+  { table: 'session_relays', column: 'to_worktree_id', lifetime: 'history' },
+  { table: 'chat_messages', column: 'worktree_id', lifetime: 'history' },
+  { table: 'agent_session_costs', column: 'worktree_id', lifetime: 'history' },
+  { table: 'agent_role_launch_records', column: 'worktree_id', lifetime: 'history' },
+  { table: 'ask_correlations', column: 'worktree_id', lifetime: 'history' },
+  { table: 'worktree_memos', column: 'worktree_id', lifetime: 'history' },
+  { table: 'worktree_todos', column: 'worktree_id', lifetime: 'history' },
+  { table: 'timer_messages', column: 'worktree_id', lifetime: 'history' },
+  { table: 'skill_operations', column: 'worktree_id', lifetime: 'ledger' },
+  { table: 'scheduled_executions', column: 'worktree_id', lifetime: 'state' },
+  { table: 'session_states', column: 'worktree_id', lifetime: 'state' },
+  { table: 'agent_instances', column: 'worktree_id', lifetime: 'state' },
+  { table: 'skill_installations', column: 'worktree_id', lifetime: 'state' },
+  { table: 'worktree_aliases', column: 'worktree_id', lifetime: 'state' },
+  { table: 'opencode_instance_settings', column: 'worktree_id', lifetime: 'state' },
+  { table: 'session_notes', column: 'worktree_id', lifetime: 'state' },
+  { table: 'session_note_versions', column: 'worktree_id', lifetime: 'state' },
+  { table: 'agent_instance_roles', column: 'worktree_id', lifetime: 'state' },
+  { table: 'agent_instance_creation_keys', column: 'worktree_id', lifetime: 'state' },
+  { table: 'mem_instance_incarnations', column: 'worktree_id', lifetime: 'state' },
+  { table: 'mem_worktree_incarnations', column: 'worktree_id', lifetime: 'state' },
+  { table: 'session_brief_boundaries', column: 'worktree_id', lifetime: 'state' },
+  { table: 'suggestion_shown', column: 'worktree_id', lifetime: 'state' },
+];
+
+const LIFETIME_BY_KEY = new Map(
+  WORKTREE_CHILD_LIFETIMES.map((entry) => [JSON.stringify([entry.table, entry.column]), entry.lifetime])
+);
+
+/**
+ * The lifetime of `(table, column)`. Unregistered is `history`: a child the
+ * registry does not know is kept rather than deleted (§2).
+ */
+export function lifetimeOf(table: string, column: string): WorktreeChildLifetime {
+  return LIFETIME_BY_KEY.get(JSON.stringify([table, column])) ?? 'history';
+}
+
 /** Conventional name of the column holding a worktree reference. */
 const WORKTREE_REFERENCE_COLUMN = 'worktree_id';
 
@@ -84,6 +148,17 @@ export function getWorktreeChildTables(db: Database.Database): WorktreeChildTabl
         add(tableName, fk.from);
       }
     }
+
+    // Source 3 (Issue #4490): the registry. v73 drops the foreign keys of the
+    // history tables, after which `session_relays.from_worktree_id` /
+    // `to_worktree_id` are named by nothing the schema says; a registered column
+    // that exists in this schema is a child whatever it is called.
+    const present = new Set(columns.map((column) => column.name));
+    for (const entry of WORKTREE_CHILD_LIFETIMES) {
+      if (entry.table === tableName && present.has(entry.column)) {
+        add(tableName, entry.column);
+      }
+    }
   }
   return children;
 }
@@ -126,13 +201,18 @@ export function getWriteGuardedTables(db: Database.Database): {
 }
 
 /**
- * Child tables whose rows a worktree actually owns — everything
+ * Child tables whose rows a worktree actually owns — the `state` children
  * getWorktreeChildTables reports, minus the append-only ledgers that outlive it.
- * This is the set a delete or an orphan sweep may touch (Issue #1621).
+ * This is the set a delete or an orphan sweep may delete from (Issue #1621).
+ *
+ * Issue #4490: `history` children are not in it — a delete re-points them to an
+ * archive (`worktree-archive.ts`) and v52's orphan sweep leaves them for v73.
  */
 export function getDeletableWorktreeChildTables(
   db: Database.Database
 ): WorktreeChildTable[] {
   const { noDelete } = getWriteGuardedTables(db);
-  return getWorktreeChildTables(db).filter(({ table }) => !noDelete.has(table));
+  return getWorktreeChildTables(db).filter(
+    ({ table, column }) => !noDelete.has(table) && lifetimeOf(table, column) === 'state'
+  );
 }

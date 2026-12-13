@@ -83,12 +83,20 @@ Merge main back into develop (-s ours, restores ancestry)
 
 3. **Confirm all quality checks pass**
 
+   **`commandmate verify` cannot be used here either.** `options.skipInPrimaryCheckout: true` does not just remove build; it is a **run-level option that skips every declared gate when worktreePath equals the server process's cwd** (measured): therefore running `verify` on develop returns **exit 99 with nothing verified**.
+
+   **Run these two by hand. Do not include `npm run build` or `npm run test:unit` (the whole unit suite).**
+
    ```bash
-   npm run lint
-   npx tsc --noEmit
-   npm run test:unit
-   npm run build
+   npm run lint      > /tmp/rel-lint.log 2>&1; echo "LINT=$?"
+   npx tsc --noEmit  > /tmp/rel-tsc.log  2>&1; echo "TSC=$?"
    ```
+
+   Keep the `> file 2>&1; echo $?` shape. Piping into `grep` turns the exit code into grep's, so a failure reads as a success. Both must be 0; fix before moving on if either fails (abort after 3 failures).
+
+   **The verdict on the whole unit suite is decided by the release PR's CI, not locally.** `Unit Tests` in `ci-pr.yml` runs the same suite split into 4 shards (shard 1/4 to 4/4) on a different machine, so it does not affect the running server. Running the whole suite locally competes with the other checks on the same machine for load. After opening the PR, confirm in the step that corresponds to 3-2 here ([Step 5](#step-5-release-pr-develop--main)) that **all checks are success, including every unit shard and both E2E shards (shard 1/2 and 2/2)**. If even one is fail, cancel, or unfinished, do not give a verdict on the release (do not weaken the gate; a local lint/typecheck pass does not override red CI).
+
+   **Leave build verification to CI.** The release PR's `ci-pr.yml` has a Build job, and it runs on a different machine, so it does not affect the running server. If you truly must check the build by hand, **create a linked worktree and build there** (never in the primary checkout).
 
 4. **Confirm there are actually changes not yet on main**
 
@@ -99,6 +107,19 @@ Merge main back into develop (-s ours, restores ancestry)
 
    > **Note**: `git log origin/main..origin/develop` reports far more commits than reality because of squashing (e.g. 136 commits for a 15-file diff). **The tree diff (`git diff`) is authoritative.**
 
+5. **Confirm the Vibe metrics** (the period since the previous release. **Does not block the release**)
+
+   ```bash
+   commandmate report metrics --days <days since the previous release (1..90)> --json > /tmp/vibe-metrics.json 2>&1; echo $?
+   ```
+
+   > `--days` accepts only an integer 1..90; out of range it is not clamped and fails with **exit 2**. Round it before calling.
+   > Judge by **exit code**. On failure the file holds an error string rather than JSON, so **do not parse before deciding**.
+   > A non-zero exit code (the server not running is **1**) means "no metrics": state that and **skip, continuing the release**.
+   > Exit 0 with `tasks.total` of 0 (`successRate` null) is also a skip.
+   > Paste the task success rate, the verification pass rate, the top of `gateFailBreakdown`, and the
+   > human-intervention count into the "Vibe Metrics" section of the release PR body. See 1-4 of
+   > [`.claude/skills/release/SKILL.md`](../../.claude/skills/release/SKILL.md).
    > **Collect the Vibe metrics before cleaning up worktrees.** Deleting a worktree and running
    > `POST /api/repositories/sync` also deletes that worktree's `tasks` / `verification_runs` rows
    > (by design, so no orphans remain — `src/lib/db/migrations/v52-orphaned-worktree-children.ts`).
@@ -201,7 +222,7 @@ The LP carries the release line as static markup, directly under the prereq line
 
 - Take the date from the `## [X.Y.Z] - YYYY-MM-DD` heading Step 3 wrote into CHANGELOG (do not re-derive it in JST — that would make two sources of truth)
 - `N` is the total number of Releases. Add the one you are about to create and round down to ten (`N+` is a lower-bound approximation)
-- `tests/unit/website/landing-page.test.ts` matches the version against `package.json`'s `version` and the date against the CHANGELOG heading, so forgetting this fails `npm run test:unit`
+- `tests/unit/website/landing-page.test.ts` matches the version against `package.json`'s `version` and the date against the CHANGELOG heading, so forgetting this fails the release PR's CI `Unit Tests` (do not run the whole unit suite locally; 2-3 = [Preparation step 3](#preparation) in this guide)
 - v0.51.0 missed this and had to be fixed after the fact (commit 418c9d22d)
 
 The commands themselves live in [step 2-2a of the `/release` skill](../../.claude/skills/release/SKILL.md), which is the source of truth.
@@ -358,6 +379,32 @@ cd $(mktemp -d) && npx --yes commandmate@latest --version
 > Run the `npx` check from a **neutral directory outside the repository**. Inside the CommandMate repo, npx resolves the local `bin` instead, so you would not be verifying the published artifact at all.
 
 > The npm version shown in the README is a badge image, and GitHub caches external images, so it can show the old version for a while after publishing. `npm view` is authoritative; the badge catches up by itself.
+
+---
+
+## Releases Leave the Running Server on the Old Version (Issue #2271)
+
+The release procedure **does not run `npm run build` in the primary checkout**. Rebuilding the
+running server's `.next` changes `BUILD_ID`, and the chunks of open tabs 404
+([release skill](../../.claude/skills/release/SKILL.md) Phase 2-3).
+
+As a result, three "versions" disagree right after a release. **This is normal.**
+
+| What you see | Where it comes from | Value right after a release |
+|---|---|---|
+| `commandmate --version` | The global CLI package | The new version, if you updated it |
+| `/api/app/update-check`'s `currentVersion` | Reads package.json at runtime | **The new version** |
+| The bundle the screen runs | `NEXT_PUBLIC_APP_VERSION` baked into `.next` | **The old version** |
+
+The version-drift banner ("A newer version is running") does not appear for this disagreement. The
+decision in `resolveBundleDrift()` (`src/lib/version-checker.ts`) reads the version baked into
+`.next/required-server-files.json`, not package.json, so **a bump alone does not trigger it; it fires
+only when a rebuild swaps the bundle**. Before #2271 it compared against package.json, so every
+release showed a banner that never went away to every user.
+
+**To run the running server on the new version, rebuild and restart separately after the release
+completes** (the `/rebuild` skill). Only then does the banner appear in the old tabs still open —
+which is its intended use.
 
 ---
 

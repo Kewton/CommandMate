@@ -27,6 +27,13 @@ import { formatTimeRemaining } from '@/config/auto-yes-config';
 import type { CLIToolType, AgentInstance } from '@/lib/cli-tools/types';
 import { CLI_TOOL_IDS, agentInstancesFromSelectedAgents } from '@/lib/cli-tools/types';
 import { useConfirm } from '@/components/ui/ConfirmDialog';
+import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
+import {
+  beginHandoffPageOperation,
+  fetchForHandoffPage,
+  handoffPageOperationOptions,
+  isHandoffPageOperationRefused,
+} from '@/lib/handoff/page-owner';
 import { formatDelayLabel } from './timers/timer-format';
 import { TimerEditDialog } from './timers/TimerEditDialog';
 import { TimerDetailModal, type TimerItem } from './timers/TimerDetailModal';
@@ -72,6 +79,8 @@ function getStatusColor(status: string): string {
 export const TimerPane = memo(function TimerPane({ worktreeId, instances }: TimerPaneProps) {
   const t = useTranslations('schedule');
   const confirm = useConfirm();
+  // Issue #4398 (a2): the worktree page's registration holder (none outside a worktree page).
+  const handoffOwner = useHandoffPageOwner();
 
   // Resolve the agent roster: explicit instances when configured, otherwise the
   // primary instance of every CLI tool (legacy behavior). Used here only to
@@ -191,33 +200,46 @@ export const TimerPane = memo(function TimerPane({ worktreeId, instances }: Time
   // Actions
   // ==========================================================================
 
+  // Issue #4398 (a2): the cancel and the clear are operations of the page — each press takes its token and
+  // goes through the page's gate. Refused (another entry took a 401), nothing happens: nothing is sent, the
+  // confirm is not asked, the list is not reloaded. Outside a worktree page (no owner) the same `fetch`.
   const handleCancel = useCallback(async (timerId: string) => {
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     try {
-      const res = await fetch(`/api/worktrees/${worktreeId}/timers?timerId=${timerId}`, {
+      const res = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/timers?timerId=${timerId}`, {
         method: 'DELETE',
-      });
+      }, handoffPageOperationOptions(pressed));
       if (res.ok) {
         void fetchTimers();
       }
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       // Error handled silently
     }
-  }, [worktreeId, fetchTimers]);
+  }, [worktreeId, fetchTimers, handoffOwner]);
 
   // [CS-SF-003] Clear history with confirmation (Issue #540)
   const handleClearHistory = useCallback(async () => {
+    // Issue #4398 (a2): the press's token, checked before the confirm; a 401 taken while confirming is the
+    // gate's to refuse (the press's registration decides).
+    const pressed = beginHandoffPageOperation(handoffOwner);
+    if (!pressed.mayStart()) return;
     if (!(await confirm({ description: t('timer.clearConfirm'), variant: 'danger' }))) return;
     try {
-      const res = await fetch(`/api/worktrees/${worktreeId}/timers/history`, {
+      const res = await fetchForHandoffPage(handoffOwner, `/api/worktrees/${worktreeId}/timers/history`, {
         method: 'DELETE',
-      });
+      }, handoffPageOperationOptions(pressed));
       if (res.ok) {
         void fetchTimers();
       }
-    } catch {
+    } catch (err) {
+      // Not sent (the gate refused it after the press): nothing happened.
+      if (isHandoffPageOperationRefused(err)) return;
       // Error handled silently
     }
-  }, [worktreeId, fetchTimers, t, confirm]);
+  }, [worktreeId, fetchTimers, t, confirm, handoffOwner]);
 
   // ==========================================================================
   // Derived state

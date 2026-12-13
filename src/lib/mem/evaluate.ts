@@ -13,7 +13,9 @@
  *    (`lib/db/mem-close-db.ts`).
  *
  * Unknown never closes. A decision met before it is promoted stays open, marked
- * `unreflected` (§5), and nothing is written for it.
+ * `unreflected` (§5), and nothing is written for it — except a grant (Issue #4354 PR1c: a
+ * decision, `open`, no destination, a marked expiry), which closes as `condition` with the end
+ * reason `time-passed`. Only this write's entrance closes it; a read never does.
  *
  * @module lib/mem/evaluate
  */
@@ -25,6 +27,7 @@ import { closeItemByCondition, readScheduleRunStatus } from '@/lib/db/mem-close-
 import { listMem, type MemScope } from '@/lib/db/mem-db';
 import { getRelayById } from '@/lib/db/relay-db-base';
 import { getTask } from '@/lib/db/tasks-db';
+import { isArchivedWorktreeId } from '@/lib/db/migrations/worktree-archive';
 import { getVerificationRun } from '@/lib/db/verification-db';
 import type {
   MemCloseWhen,
@@ -59,6 +62,7 @@ import { getOrCreateWorktreeIncarnation, getWorktreeIncarnation, worktreeIncarna
 import { DEFAULT_QUERY_LIMITS, defaultMemExec, QueryPlan, type MemExec, type QueryLimits } from './query-plan';
 import type { MemTarget, MemTargetResolved, MemTargetSpec } from './target';
 import { memTransition } from './transitions';
+import { isMarkedExpiry } from './validate';
 
 /** §1.1: the whole evaluation's deadline for `list` and `check`; the brief and the preview pass theirs. */
 export const MEM_EVAL_DEADLINE_MS: Readonly<Record<MemEvalTrigger, number>> = {
@@ -143,6 +147,8 @@ interface Candidate {
   repositoryId: string;
   branch: string | null;
   createdAt: number;
+  /** Issue #4354 PR1c: whether a destination is stored (a grant has none). */
+  hasDestination: boolean;
 }
 
 const NOT_EVALUATED: ReadonlySet<string> = new Set(['manual', 'replaced']);
@@ -175,6 +181,7 @@ function candidatesOf(db: Database.Database, target: MemTargetResolved): Candida
       repositoryId: record.owner.repositoryId,
       branch: record.owner.branch,
       createdAt: record.createdAt,
+      hasDestination: record.promoteTo !== null,
     });
   }
   // Stable: a tie keeps the store's order (created_at, rowid), so the same input asks in the same order.
@@ -377,6 +384,11 @@ async function evaluateBranchMerged(env: Env, condition: BranchCondition, view: 
   }
 }
 
+/** The record, or null when its worktree was deleted (archived, Issue #4490 §4b). */
+function liveOnly<T extends { worktreeId: string }>(record: T | null): T | null {
+  return record && !isArchivedWorktreeId(record.worktreeId) ? record : null;
+}
+
 async function evaluateOne(env: Env, candidate: Candidate): Promise<ConditionAnswer> {
   const condition = candidate.condition;
   if (!condition) return unknown('schema_unknown');
@@ -398,8 +410,12 @@ async function evaluateOne(env: Env, candidate: Candidate): Promise<ConditionAns
     case 'session': {
       const session = parseSessionId(condition.sessionId);
       if (!session) return unknown('session_kind_unknown');
-      if (session.kind === 'task') return decideTask(getTask(env.db, session.id)?.status ?? null);
-      if (session.kind === 'verify') return decideVerify(getVerificationRun(env.db, Number(session.id))?.status ?? null);
+      // Issue #4490: a task / run of a deleted worktree is read as gone (unknown):
+      // its `cancelled` is the delete's, not a verdict on the item's work.
+      if (session.kind === 'task') return decideTask(liveOnly(getTask(env.db, session.id))?.status ?? null);
+      if (session.kind === 'verify') {
+        return decideVerify(liveOnly(getVerificationRun(env.db, Number(session.id)))?.status ?? null);
+      }
       return decideSchedule(readScheduleRunStatus(env.db, session.id));
     }
     case 'at':
@@ -438,8 +454,16 @@ export async function evaluateMemConditions(db: Database.Database, target: MemTa
     const answer = answers[index];
     const condition: MemConditionView = { result: answer.result, reason: answer.reason, evaluatedAt, closed: false };
     if (answer.outcome) condition.outcome = answer.outcome;
+    // Issue #4354 PR1c (design §3.2): a grant whose expiry has come closes too (`expire`); a
+    // destination, an unmarked `at` or another state keeps a decision open (I2・I6).
+    const expires =
+      answer.result === 'met' &&
+      memTransition(candidate.kind, candidate.state, 'expire', {
+        hasDestination: candidate.hasDestination,
+        markedExpiry: isMarkedExpiry(candidate.condition),
+      }).ok;
     if (answer.result === 'met') {
-      if (!memTransition(candidate.kind, candidate.state, 'condition').ok) {
+      if (!memTransition(candidate.kind, candidate.state, 'condition').ok && !expires) {
         if (candidate.kind === 'decision') condition.unreflected = true;
       } else if (candidate.condition) {
         condition.closed = closeItemByCondition(db, {

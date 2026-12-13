@@ -21,7 +21,8 @@ import type { ToastType } from '@/types/markdown-editor';
  * - `answered`: the server took the answer.
  * - `refused`: the dialog it was for has changed or is gone, so nothing was sent.
  * - `failed`: the answer was not delivered for any other reason. Also what a
- *   handler reports when the request got no reply at all.
+ *   handler reports when the request got no reply at all — then part-way
+ *   (`partial`, Issue #4714: {@link noReplyPromptResponse}).
  */
 export type PromptResponseOutcome = 'answered' | 'refused' | 'failed';
 
@@ -103,6 +104,19 @@ export async function readPromptResponseReply(response: Response): Promise<Promp
   const partial = (fields.reason === ANSWER_INPUT_LOST_REASON && fields.keysSent === true)
     || (response.status === 409 && fields.code === SEND_OPERATION_IN_PROGRESS_REPLY_CODE);
   return { outcome: 'failed', body, partial };
+}
+
+/**
+ * Issue #4714 item 4: what became of an answer whose request got no reply at all (`fetch` rejected,
+ * and not because the page's gate refused it). The browser cannot tell "cut before the headers" —
+ * the server has typed it — from "could not connect" — nothing was typed: both are the same
+ * rejection. So it is read on the safe side, as an answer that may have arrived: `failed` and
+ * {@link PromptResponseReply.partial}, so the user looks at the screen before answering again rather
+ * than being told to try again (which sends a second answer under a new key). Every reader of
+ * {@link readPromptResponseReply} calls this in its `catch`.
+ */
+export function noReplyPromptResponse(): { outcome: 'failed'; partial: true } {
+  return { outcome: 'failed', partial: true };
 }
 
 /** Read a prompt-response / respond reply and say what became of the answer. */

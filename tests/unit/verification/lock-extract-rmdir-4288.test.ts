@@ -52,6 +52,7 @@ import {
   writeOwner,
 } from './lock-4288-harness';
 import { guardTmpDirCount } from './tmp-leak-guard-4288';
+import { D4_REAL } from './lock-bash-generation-covered-its-4559';
 
 // Every temp directory this file makes is removed (counted before and after: pr1af-impl-9).
 guardTmpDirCount(["lock-extract-4288-"]);
@@ -264,7 +265,7 @@ describe('P2: a failed rmdir of the empty <lock> keeps the moved-aside record an
     expect(goneEntries(root, name)).toEqual([]);
   }, 30000);
 
-  it.skipIf(isRoot).each(IMPLS)('%s: a REAL failure (a lock root that cannot be written: EACCES) is named the same way', async (impl) => {
+  D4_REAL.it.skipIf(isRoot).each(IMPLS)('%s: a REAL failure (a lock root that cannot be written: EACCES) is named the same way', async (impl) => {
     const name = 'half-real';
     setup(name);
     fs.mkdirSync(path.join(root, `${name}.queue`));
@@ -277,7 +278,10 @@ describe('P2: a failed rmdir of the empty <lock> keeps the moved-aside record an
     }
     expect(r.acquired).toBe(false);
     expect(goneEntries(root, name)).toEqual([`${name}.lock.gone-111-1`]);
-    expect(r.unknown).toBe(`point=reclaim-rmdir path=${lockOf(root, name)} errno=EACCES`);
+    // #4559 PR-3b (approved expectation change): bash takes its generation first (§6.1 (a)), so the same unwritable
+    // root is first met at the generation's mkdir — named the same way (point, path, errno), the record kept.
+    const first = impl === 'bash' ? `point=gen-dir-mkdir path=${path.join(root, `${name}.gen`)}` : `point=reclaim-rmdir path=${lockOf(root, name)}`;
+    expect(r.unknown).toBe(`${first} errno=EACCES`);
   }, 30000);
 
   it('positive control (sync JS): the reason dropped (the code before this fix), the timeout names nothing', async () => {
@@ -384,6 +388,10 @@ describe('P2: the rmdir\'s reason reaches what the product shows', () => {
           if (sub.includes('--unified=0')) return { status: 0, stdout: '', stderr: '' };
           if (sub[0] === 'log' && sub.includes('--first-parent')) return { status: 0, stdout: `${HEAD} ${'f'.repeat(40)}\n`, stderr: '' };
           if (sub[0] === 'diff-tree') return { status: 0, stdout: `${changed[0]}\n`, stderr: '' };
+          // The table's read layer (#4664 PR-2b α): no marker in HEAD, the changes as NUL pairs, no history.
+          if (sub[0] === 'ls-tree') return { status: 0, stdout: '', stderr: '' };
+          if (sub.includes('-z') && sub.includes('--name-status')) return { status: 0, stdout: changed.map((file) => `M\0${file}\0`).join(''), stderr: '' };
+          if (sub[0] === 'rev-list' && sub.includes('--parents')) return { status: 0, stdout: '', stderr: '' };
           throw new Error(`unexpected git ${sub.join(' ')}`);
         }
         events.push(`run ${command} ${args.slice(0, 2).join(' ')}`);

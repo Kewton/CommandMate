@@ -71,6 +71,7 @@ import {
   closeWhenGitNeeds,
   finalizeCloseWhen,
   parseCloseWhen,
+  parseExpiresAt,
   parseOriginUrl,
   type CloseWhenDraft,
   type CloseWhenTarget,
@@ -136,6 +137,7 @@ const MESSAGES: Record<MemErrorCode, string> = {
   invalid_promote_to: 'The promote destination is not valid',
   invalid_quote_at: 'The quote time must be ISO 8601 with an offset, not in the future',
   invalid_key: 'The key must be 1-128 of [A-Za-z0-9._:-]',
+  destination_required: 'A decision needs a destination (promoteTo) or an expiry (expiresAt)',
   target_required: 'Name the target',
   disabled: 'mem is not enabled for this branch',
   version_conflict: 'The item changed since that version',
@@ -206,6 +208,11 @@ function storeFailure(failure: MemStoreFailure, frozen = false): MemOutcome {
       return memError('duplicate_key', { itemId: failure.itemId, currentVersion: failure.version });
     case 'limit_exceeded':
       return memError('limit_exceeded', { limit: failure.limit });
+    // Issue #4354 PR1c: the store's rule of a decision's destination (design §3.1).
+    case 'destination_required':
+      return memError('destination_required', { field: 'promoteTo' });
+    case 'invalid_close_when':
+      return memError('invalid_close_when', { field: 'expiresAt', reason: failure.reason });
   }
 }
 
@@ -373,11 +380,27 @@ function bindCondition(
   return { ok: true, json: bound.value === null ? null : JSON.stringify(bound.value) };
 }
 
-function openWarnings(db: Database.Database, scope: MemScope, kinds: readonly MemKind[]): MemWarning[] {
+/**
+ * `expiresAt` (Issue #4354 PR1c, design §3.1・§3.2): a decision's expiry, read as a marked `at`. Not
+ * with `closeWhen` (one condition per item), and a decision's only. The range is the store's rule,
+ * judged in its transaction. `undefined` is "not given".
+ */
+function readExpiresAt(
+  kind: MemKind,
+  body: Record<string, unknown>
+): { ok: true; draft: CloseWhenDraft | null } | { ok: false; outcome: MemOutcome } {
+  if (body.expiresAt === undefined) return { ok: true, draft: null };
+  if (kind !== 'decision' || body.closeWhen !== undefined) return { ok: false, outcome: memError('invalid_request', { field: 'expiresAt' }) };
+  const parsed = parseExpiresAt(body.expiresAt);
+  if (!parsed.ok) return { ok: false, outcome: memError('invalid_close_when', { field: 'expiresAt', reason: parsed.reason }) };
+  return { ok: true, draft: parsed.draft };
+}
+
+function openWarnings(db: Database.Database, scope: MemScope, kinds: readonly MemKind[], now: number): MemWarning[] {
   const warnings: MemWarning[] = [];
   for (const kind of kinds) {
     if (kind === 'now') continue;
-    const count = countOpenItems(db, scope, kind);
+    const count = countOpenItems(db, scope, kind, now);
     const threshold = MEM_OPEN_LIMITS[kind].warn;
     if (count >= threshold) warnings.push({ code: 'open_count', kind, count, threshold });
   }
@@ -447,7 +470,15 @@ export async function memAddItem(
     if (!checked.ok) return fieldError(checked.error);
     key = checked.value;
   }
-  const draft = parseCloseWhen(kind, body.closeWhen);
+  // Issue #4354 PR1c: a null `expiresAt` or `closeWhen` on add is "not given", as the other optional
+  // fields of add (codex P2-1): `closeWhen: null` with an expiry is the expiry alone.
+  const expiry = readExpiresAt(kind, {
+    ...body,
+    expiresAt: body.expiresAt === null ? undefined : body.expiresAt,
+    closeWhen: body.closeWhen === null ? undefined : body.closeWhen,
+  });
+  if (!expiry.ok) return expiry.outcome;
+  const draft = expiry.draft ? { ok: true as const, draft: expiry.draft } : parseCloseWhen(kind, body.closeWhen);
   if (!draft.ok) return memError('invalid_close_when', { field: 'closeWhen', reason: draft.reason });
   const answers = await askConditionGit(draft.draft, worktree.path, deps);
 
@@ -466,7 +497,8 @@ export async function memAddItem(
         kind,
         text: fields.value.text,
         closeWhen: condition.json,
-        closeWhenInput: typeof body.closeWhen === 'string' ? body.closeWhen : null,
+        // The expiry is a condition too: a key's retry with another expiry is another request (§5.4).
+        closeWhenInput: expiry.draft ? `expires-at:${String(body.expiresAt)}` : typeof body.closeWhen === 'string' ? body.closeWhen : null,
         promoteTo: fields.value.promoteTo,
         quote: fields.value.quote,
         quoteAt: fields.value.quoteAt,
@@ -485,7 +517,7 @@ export async function memAddItem(
       textLength: fields.value.text.length,
       replayed: result.replayed,
     });
-    return writeOk(result.record, result.replayed, openWarnings(db, scope, [kind]));
+    return writeOk(result.record, result.replayed, openWarnings(db, scope, [kind], now));
   });
 }
 
@@ -517,10 +549,11 @@ export async function memUpdateItem(
   // `undefined` is "not given"; a `null` is given, and refused by its check.
   const givesQuote = body.quote !== undefined;
   const givesQuoteAt = body.quoteAt !== undefined;
-  if (record.kind !== 'decision' && (givesQuote || givesQuoteAt || body.promoteTo !== undefined)) {
-    // The three are a decision's only (design §4.4; re-instruction 1, codex P1-1): any other kind, `now`
-    // included, is refused before anything is written, naming the first one given.
-    return memError('invalid_request', { field: givesQuote ? 'quote' : givesQuoteAt ? 'quoteAt' : 'promoteTo' });
+  const givesExpiresAt = body.expiresAt !== undefined;
+  if (record.kind !== 'decision' && (givesQuote || givesQuoteAt || body.promoteTo !== undefined || givesExpiresAt)) {
+    // The four are a decision's only (design §4.4; re-instruction 1, codex P1-1; `expiresAt`, PR1c): any
+    // other kind, `now` included, is refused before anything is written, naming the first one given.
+    return memError('invalid_request', { field: givesQuote ? 'quote' : givesQuoteAt ? 'quoteAt' : body.promoteTo !== undefined ? 'promoteTo' : 'expiresAt' });
   }
   if (givesQuote !== givesQuoteAt) return memError('invalid_request', { field: givesQuote ? 'quoteAt' : 'quote' });
   if (givesQuote) {
@@ -545,11 +578,21 @@ export async function memUpdateItem(
     if (destination.value === null) return memError('invalid_promote_to', { field: 'promoteTo' });
     patch.promoteTo = destination.value;
   }
+  // Issue #4354 PR1c (codex P2-1): one condition per item — `expiresAt` with `closeWhen` (a `null`
+  // included: on update it is given) is refused as a pair before the condition's syntax is read.
+  if (givesExpiresAt && body.closeWhen !== undefined) return memError('invalid_request', { field: 'expiresAt' });
   let draft: CloseWhenDraft | null = null;
   if (body.closeWhen !== undefined) {
     const parsed = parseCloseWhen(record.kind, body.closeWhen);
     if (!parsed.ok) return memError('invalid_close_when', { field: 'closeWhen', reason: parsed.reason });
     draft = parsed.draft;
+  }
+  // Issue #4354 PR1c: the expiry, last in the order. Whether this decision may take one, and its range,
+  // is the store's rule (on the row in its transaction): never judged here on the row read above.
+  if (givesExpiresAt) {
+    const expiry = readExpiresAt(record.kind, body);
+    if (!expiry.ok) return expiry.outcome;
+    draft = expiry.draft;
   }
   const answers = draft ? await askConditionGit(draft, worktree.path, deps) : { origin: null, tip: null };
 
@@ -875,7 +918,7 @@ export async function memWriteFromScreen(
       if (!result.ok) return screenStoreFailure(result);
       spendApproval(result.record);
       logger.info('mem-screen-written', { worktreeId, instanceId: actor.instanceId, op: 'add', by: actor.by, itemId: result.record.id, replayed: result.replayed });
-      return writeOk(result.record, result.replayed, openWarnings(db, scope, [plan.kind]));
+      return writeOk(result.record, result.replayed, openWarnings(db, scope, [plan.kind], now));
     }
 
     // (i) the item is of this branch.
@@ -1022,7 +1065,7 @@ export async function memList(
   const scope = scopeOf(target);
   const listed = listMem(db, scope, options);
   const now = deps.now?.() ?? Date.now();
-  const warnings = openWarnings(db, scope, ['waiting', 'next', 'external', 'note', 'decision']);
+  const warnings = openWarnings(db, scope, ['waiting', 'next', 'external', 'note', 'decision'], now);
   const closed = countClosedItems(db, scope);
   if (closed > MEM_CLOSED_WARN) warnings.push({ code: 'closed_count', count: closed, threshold: MEM_CLOSED_WARN });
   const body: MemListResponse = {

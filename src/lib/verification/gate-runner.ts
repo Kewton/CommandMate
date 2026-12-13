@@ -20,6 +20,7 @@
  * @module lib/verification/gate-runner
  */
 
+import { isArchivedWorktreeId } from '@/lib/db/migrations/worktree-archive';
 import { spawn } from 'child_process';
 import { realpathSync } from 'fs';
 import type Database from 'better-sqlite3';
@@ -2255,7 +2256,9 @@ function recordTaskTransition(
  */
 function resolveTask(db: Database.Database, input: RunVerificationInput): Task | null {
   if (input.taskId !== undefined) {
-    return getTask(db, input.taskId);
+    // Issue #4490 §4b: a task of a deleted worktree is no contract for this run.
+    const named = getTask(db, input.taskId);
+    return named && !isArchivedWorktreeId(named.worktreeId) ? named : null;
   }
   return getVerifiableTask(db, input.worktreeId);
 }

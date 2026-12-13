@@ -33,6 +33,7 @@ import {
 import { openRelay, readSessionRelays } from '@/lib/relay/relay-service';
 import { listClosedBlockedRelays, withLastDeliveryBlocks } from '@/lib/relay/relay-delivery-block';
 import { resolveRelayTtlMs } from '@/lib/relay/relay-policy';
+import { toRelayResponse, toRelayResponses } from '@/lib/relay/relay-response';
 import { isCliToolType, isValidInstanceId, type CLIToolType } from '@/lib/cli-tools/types';
 import { canonicalWorktreeId } from '@/lib/git/git-route-worktree';
 import { WORKTREE_ID_PATTERN } from '@/lib/security/path-validator';
@@ -165,19 +166,22 @@ export async function GET(request: NextRequest) {
     // observation). Read-only, never throws, and not one of the counts.
     return NextResponse.json(
       {
-        owed: withLastDeliveryBlocks(db, sided.owed),
-        awaiting: withLastDeliveryBlocks(db, sided.awaiting),
-        open: withLastDeliveryBlocks(db, open),
-        held: withLastDeliveryBlocks(db, held),
+        // Issue #4538: no relay answers with `requesterTool` (`toRelayResponse`).
+        owed: toRelayResponses(withLastDeliveryBlocks(db, sided.owed)),
+        awaiting: toRelayResponses(withLastDeliveryBlocks(db, sided.awaiting)),
+        open: toRelayResponses(withLastDeliveryBlocks(db, open)),
+        held: toRelayResponses(withLastDeliveryBlocks(db, held)),
         // Issue #4193: closed relays (an expiry notice, in practice) whose
         // payload to the requester is still undelivered and whose last attempt
         // stopped. Kept out of `owed` / `awaiting` / `open` and the counts;
         // scoped by the requester, the end the payload is going to.
-        closedBlocked: listClosedBlockedRelays(
-          db,
-          worktreeId && instanceId
-            ? { requester: { worktreeId, instanceId } }
-            : { worktreeId: worktreeId ?? undefined }
+        closedBlocked: toRelayResponses(
+          listClosedBlockedRelays(
+            db,
+            worktreeId && instanceId
+              ? { requester: { worktreeId, instanceId } }
+              : { worktreeId: worktreeId ?? undefined }
+          )
         ),
         counts: countRelays(db, {
           worktreeId: worktreeId ?? undefined,
@@ -255,7 +259,7 @@ export async function POST(request: NextRequest) {
 
     // Issue #3957: `bindMode` at the top level too, so a CLI can confirm the
     // server understood `bind` (an older server answers without the key).
-    return NextResponse.json({ relay: result.relay, bindMode: result.relay.bindMode }, { status: 201 });
+    return NextResponse.json({ relay: toRelayResponse(result.relay), bindMode: result.relay.bindMode }, { status: 201 });
   } catch (error: unknown) {
     logger.error('error-creating-relay:', {
       error: error instanceof Error ? error.message : String(error),

@@ -90,6 +90,9 @@ import { verifyEnvState } from './env-manifest.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
 import { itemProblem } from './execution-key.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
+import { readTableInput } from './table-read.mjs';
+import { readSeal, sealPath, sealStep4 } from './table-seal.mjs';
+import { originUrlProblem, recoverGate, tableGate } from './table-permit.mjs';
 import {
   BUILD_STEPS,
   TO_CI,
@@ -115,7 +118,6 @@ import {
   markerFiles,
   missingRecords,
   prsOfBranch,
-  pushHead,
   withGhRetry,
   workHeadOf,
 } from './pr-common.mjs';
@@ -422,8 +424,43 @@ export function main(argv, deps = {}) {
     error(`${invalid}\n${USAGE}`);
     return 2;
   }
-  const inner = { ...deps, run, error, log: deps.log ?? ((line) => console.log(line)), now: deps.now ?? (() => new Date()) };
+  // The table gate takes the raw run (#4664 PR-2b β, §3); runOne and runQueue pass it on in `...deps`.
+  const inner = { ...deps, run, gateRun: deps.run ?? defaultRun, error, log: deps.log ?? ((line) => console.log(line)), now: deps.now ?? (() => new Date()) };
   return o.entries ? runQueue(o, inner) : runOne(o, inner);
+}
+
+/**
+ * Step 4's decision: whether the precheck of `head` runs again, and the record its options come from
+ * (#4664 PR-2b α, r6.5 §1-4: one function, called before the wait and again after it on the record
+ * read again). The precheck is recorded per HEAD, so a HEAD pushed earlier (publish-pr.mjs after a
+ * refresh) is checked here too unless it already passed — in this environment (#3883 N9: precheck.mjs
+ * runs it again when the inputs moved).
+ *
+ * @param {object[]} records
+ * @param {{ issue: number, item: string | null, head: string, workHead: string, unrefreshedHead: string,
+ *   deferred: string[], where: { runDir: string, worktree: string, home: string } }} at
+ */
+function decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where }) {
+  // precheck.mjs's own latest record of this HEAD, never a line added by hand (#4589) nor one of
+  // another HEAD (#4617): the same line missingRecords judges (run-log.mjs precheckFor, role gate).
+  // precheck-reader: R2
+  const headPrecheck = precheckFor(records, { issue, item, role: 'gate', head });
+  const precheckEnv = headPrecheck ? verifyEnvState(headPrecheck, where) : null;
+  const rerun = Boolean(
+    unmetStage('precheck', headPrecheck, { head, workHead }) ||
+      precheckEnv?.state === 'changed' ||
+      precheckEnv?.state === 'missing' ||
+      deferred.length > 0
+  );
+  if (!rerun) return { rerun, headPrecheck, precheckEnv, workPrecheck: null };
+  // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge
+  // of develop on top made the precheck run on the published HEAD only, from that HEAD's — the
+  // HEAD before this run's refresh, which has no precheck yet — never another HEAD's, and of any
+  // result: the line the worker last ran (#4617 run-log.mjs precheckFor, role options).
+  // Without either the options would be guessed (kind lost → suppressions=skip): stop (#3527).
+  // precheck-reader: R3
+  const workPrecheck = precheckFor(records, { issue, item, role: 'options', head: unrefreshedHead, workHead });
+  return { rerun, headPrecheck, precheckEnv, workPrecheck };
 }
 
 /**
@@ -435,6 +472,8 @@ export function main(argv, deps = {}) {
  */
 export function mergeOne(o, deps) {
   const { sleep = defaultSleep, now = () => new Date(), run } = deps;
+  // The raw run for the table gate (C8): main's, or the run of a direct call.
+  const gateRun = deps.gateRun ?? deps.run;
   const findNaming = deps.findTestsNaming ?? findTestsNaming;
   const log = deps.log ?? ((line) => console.log(line));
   const error = deps.error ?? ((line) => console.error(line));
@@ -464,7 +503,18 @@ export function mergeOne(o, deps) {
   };
 
   try {
-    const branch = o.branch ?? git(run, o.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    // H1 (#4664 PR-2b β, §4): origin is --repo's, once per call, before step 1. A queue's merged entry
+    // (worktree `-`, K5) reads nothing local: only step 1's MERGED → recover goes through for it.
+    const noWorktree = o.worktree === '-';
+    if (!noWorktree) {
+      const origin = originUrlProblem(gateRun, o.worktree, o.repo);
+      if (origin) {
+        error(origin);
+        return 1;
+      }
+    }
+    // pin.branch: read once, here (T8).
+    const branch = o.branch ?? (noWorktree ? null : git(run, o.worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).trim());
     const viewPr = (ref) =>
       ghJson(run, ['pr', 'view', String(ref), '--repo', o.repo, '--json', 'number,state,headRefOid,url,headRefName,title']);
     let pr;
@@ -487,6 +537,12 @@ export function mergeOne(o, deps) {
 
     // 1. Never merge twice: finish what a merged PR leaves (the record, the Issue).
     if (pr.state === 'MERGED') {
+      // The merged way's gate (#4664 PR-2b β, W45): merged on this base in this repository, or no record and no close.
+      const recovered = recoverGate({ run: gateRun, sleep, notice: error, repo: o.repo, issue, item, prNumber: pr.number, base: o.base });
+      if ('problem' in recovered) {
+        error(recovered.problem);
+        return 1;
+      }
       phase('close');
       const { records } = readRecords(o.runDir, o.issues);
       if (!findLatest(records, { issue, item, stage: 'merge', head: pr.headRefOid, result: 'ok' })) {
@@ -497,6 +553,10 @@ export function mergeOne(o, deps) {
     }
     if (pr.state !== 'OPEN') {
       error(`merge #${issue}: #${pr.number} is ${pr.state}, not open`);
+      return 1;
+    }
+    if (noWorktree) {
+      error(`table: K5 merge #${issue}: #${pr.number} is ${pr.state} and has no worktree (-) — only a merged entry goes through without one; nothing written`);
       return 1;
     }
 
@@ -573,40 +633,64 @@ export function mergeOne(o, deps) {
       error(`merge #${issue}: conflict markers in ${markers.join(', ')} at ${head.slice(0, 7)} — not pushed`);
       return 1;
     }
-    // The precheck is recorded per HEAD, so a HEAD pushed earlier (publish-pr.mjs
-    // after a refresh) is checked here too unless it already passed — in this
-    // environment (#3883 N9: precheck.mjs runs it again when the inputs moved).
-    // precheck.mjs's own latest record of this HEAD, never a line added by hand (#4589) nor one of
-    // another HEAD (#4617): the same line missingRecords judges (run-log.mjs precheckFor, role gate).
-    // precheck-reader: R2
-    const headPrecheck = precheckFor(records, { issue, item, role: 'gate', head });
-    const precheckEnv = headPrecheck ? verifyEnvState(headPrecheck, { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir() }) : null;
+    // Whether the precheck runs again and with which options: one function, before the wait and
+    // after it (#4664 PR-2b α, r6.5 §1-4).
+    const step4Where = { runDir: o.runDir, worktree: o.worktree, home: deps.home ?? os.homedir() };
+    let decided = decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where: step4Where });
+    const precheckEnv = decided.precheckEnv;
     if (precheckEnv?.state === 'unrecorded') log(`merge #${issue}: warning: precheck at ${head.slice(0, 7)}: ${precheckEnv.detail}`);
     for (const reason of deferred) log(`merge #${issue}: ${reason}`);
-    if (
-      unmetStage('precheck', headPrecheck, { head, workHead }) ||
-      precheckEnv?.state === 'changed' ||
-      precheckEnv?.state === 'missing' ||
-      deferred.length > 0
-    ) {
-      // The options come from the latest tool precheck of the work HEAD; when a fold commit or a merge
-      // of develop on top made the precheck run on the published HEAD only, from that HEAD's — the
-      // HEAD before this run's refresh, which has no precheck yet — never another HEAD's, and of any
-      // result: the line the worker last ran (#4617 run-log.mjs precheckFor, role options).
-      // Without either the options would be guessed (kind lost → suppressions=skip): stop (#3527).
-      // precheck-reader: R3
-      const workPrecheck = precheckFor(records, { issue, item, role: 'options', head: unrefreshedHead, workHead });
-      if (!workPrecheck) {
-        error(`merge #${issue}: no precheck=ok record to take the options from (kind etc.) — run precheck.mjs on the work HEAD first; not pushed`);
-        return 1;
-      }
+    if (decided.rerun && !decided.workPrecheck) {
+      error(`merge #${issue}: no precheck=ok record to take the options from (kind etc.) — run precheck.mjs on the work HEAD first; not pushed`);
+      return 1;
+    }
+    if (decided.rerun) {
       phase('precheck');
       // No other heavy run on the machine before the precheck starts its own (#4631).
       deps.waitHeavy?.();
+      // After the wait (#4664 PR-2b α, r6.5 §1-4): (a) the HEAD is still the one decided on; (b) the
+      // record is read again and the decision made again (the same function); a decision not to run
+      // goes the way it goes before the wait (R-e 7: (c)(d) are not applied).
+      const headAfterWait = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
+      if (headAfterWait !== head) {
+        error(`merge #${issue}: HEAD moved from ${head.slice(0, 7)} to ${headAfterWait.slice(0, 7)} while the precheck waited — not pushed; run merge-pr again`);
+        return 1;
+      }
+      records = readRecords(o.runDir, o.issues).records;
+      decided = decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where: step4Where });
+      if (decided.rerun && !decided.workPrecheck) {
+        error(`merge #${issue}: no precheck=ok record to take the options from (kind etc.) — run precheck.mjs on the work HEAD first; not pushed`);
+        return 1;
+      }
+    }
+    if (decided.rerun) {
+      const precheckOptions = optionsFromNote(decided.workPrecheck.note, baseRef);
+      // (c)(d): the table's input and seal on the base the precheck will run on (R-e 6). The seal is
+      // compared, never judged (Q3, table-seal.mjs sealStep4): an input that does not read, a seal
+      // there that is not this input's acceptance (a rejection, another version of the judging code
+      // included: J), or the latest precheck of this HEAD saying table=fail stop here — the precheck
+      // is not run again by this command.
+      const precheckBase = precheckOptions[precheckOptions.indexOf('--base') + 1];
+      const tableStep = sealStep4({
+        input: readTableInput({ run, worktree: o.worktree, base: precheckBase, head, issue, item }),
+        issue,
+        item,
+        head,
+        baseRef: precheckBase,
+        seal: readSeal(sealPath(o.runDir, { issue, item, head })),
+        tableFail: parseNote(decided.headPrecheck?.note).table === 'fail',
+      });
+      if (tableStep === 'stop') {
+        error(
+          `merge #${issue}: the table contract of ${head.slice(0, 7)} stops step 4 (its input does not read, its seal is not this input's, or the precheck said table=fail) — ` +
+            `not pushed; run precheck.mjs on this HEAD by hand and read its table step`
+        );
+        return 1;
+      }
       const code = (deps.runPrecheck ?? runPrecheck)(
         [
           '--run-dir', o.runDir, '--issues', o.issues, '--issue', String(issue), '--worktree', o.worktree,
-          ...optionsFromNote(workPrecheck.note, baseRef),
+          ...precheckOptions,
           // The HEAD this run's refresh made: the heavy steps are the PR's CI's on this very HEAD,
           // which step 5 waits for before the merge — not cpu.heavy's here (#4265).
           ...(refreshed ? ['--heavy-to-ci'] : []),
@@ -638,10 +722,28 @@ export function mergeOne(o, deps) {
         return 1;
       }
     }
+    // The gate of this call (#4664 PR-2b β, §2-1): made once pin.head is known; the push and the merge
+    // are written with its permit's values only, and HEAD is checked at its first push only (H4).
+    const gate = tableGate({
+      run: gateRun,
+      sleep,
+      notice: error,
+      worktree: o.worktree,
+      runDir: o.runDir,
+      issues: o.issues,
+      repo: o.repo,
+      kind: 'merge',
+      pin: { issue, item: item ?? null, head, baseRef, branch },
+      target: { base: o.base, prNumber: pr.number },
+    });
     if (head !== pr.headRefOid) {
       phase('push');
-      const push = pushHead(run, o.worktree, { branch, head, sleep, notice: error });
-      if (push.status !== 0) throw new Error(`git push failed: ${(push.stderr || push.stdout).trim()}`);
+      const push = gate.perform('push');
+      if ('problem' in push) {
+        error(push.problem);
+        return 1;
+      }
+      if ('failed' in push) throw new Error(`git push failed: ${push.failed.stderr}`);
       log(`merge #${issue}: refresh=${refreshed ? 'merged' : 'unpushed'} marker=ok precheck=ok; pushed ${head.slice(0, 7)}`);
     }
 
@@ -675,11 +777,14 @@ export function mergeOne(o, deps) {
     let ciDeadline = null;
     let baseUnread = false;
     let verdict;
-    let title = pr.title;
     for (;;) {
       const current = viewPr(pr.number);
-      title = current.title ?? title;
       if (current.state === 'MERGED') {
+        const recovered = recoverGate({ run: gateRun, sleep, notice: error, repo: o.repo, issue, item, prNumber: pr.number, base: o.base });
+        if ('problem' in recovered) {
+          error(recovered.problem);
+          return 1;
+        }
         phase('close');
         record('merge', 'ok', current.headRefOid, `pr=#${pr.number} merged-elsewhere`, current.headRefOid === head ? workHead : null);
         log(`merge #${issue}: #${pr.number} was merged meanwhile — issue ${o.close}: ${closeIssue(pr.number)}`);
@@ -784,23 +889,17 @@ export function mergeOne(o, deps) {
     record('ci', 'ok', head, `checks=${verdict.summary} build=${needBuild ? 'pass' : 'precheck'} unit=${need.needUnit ? 'pass' : '-'}${o.last ? ' last=all-pass' : ''}`, workHead);
 
     // 6. Merge exactly this HEAD, then the Issue.
-    // The squash commit is named after the PR (publish-pr titles it), also over
-    // a fold or a refresh: the subject is the PR's own title, as read on the last look at it.
-    const subject = squashSubject(title, pr.number);
+    // The squash commit is named after the PR (publish-pr titles it), also over a fold or a refresh:
+    // the subject is the PR's own title, as the merge gate reads it.
     phase('merge');
-    const merged = ghWrite(run, [
-      'pr', 'merge', String(pr.number), '--repo', o.repo, '--squash', '--match-head-commit', head,
-      ...(subject ? ['--subject', subject] : []),
-    ], {
-      notice: error,
-      confirm: () => {
-        const after = viewPr(pr.number);
-        return after.state === 'MERGED' && after.headRefOid === head ? '' : null;
-      },
-    });
-    if (merged.status !== 0) {
+    const merged = gate.perform('merge');
+    if ('failed' in merged) {
       record('merge', 'fail', head, `pr=#${pr.number} gh-merge-failed`, workHead);
-      error(`merge #${issue}: gh pr merge failed: ${(merged.stderr || merged.stdout).trim()}`);
+      error(`merge #${issue}: gh pr merge failed: ${merged.failed.stderr}`);
+      return 1;
+    }
+    if ('problem' in merged) {
+      error(merged.problem);
       return 1;
     }
     record('merge', 'ok', head, `pr=#${pr.number} squash`, workHead);

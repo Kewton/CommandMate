@@ -10,8 +10,10 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getDbInstance } from '@/lib/db/db-instance';
+import { isArchivedRecord, worktreeDeletedBody } from '@/lib/db/archived-record';
 import { getRelayById } from '@/lib/db/relay-db';
 import { withLastDeliveryBlock } from '@/lib/relay/relay-delivery-block';
+import { toRelayResponse } from '@/lib/relay/relay-response';
 import { createLogger } from '@/lib/logger';
 
 const logger = createLogger('api/relay');
@@ -31,12 +33,14 @@ export async function GET(
     const db = getDbInstance();
     const relay = getRelayById(db, relayId);
     if (!relay) {
+      // Issue #4490: getRelayById does not return a relay of a deleted worktree.
+      if (isArchivedRecord(db, 'relay', relayId)) return NextResponse.json(worktreeDeletedBody(), { status: 410 });
       return NextResponse.json({ error: 'Relay not found' }, { status: 404 });
     }
     // Issue #4105: `lastDeliveryBlock` as the list answers it. Never throws —
     // the send path reads this route when its own answer was lost
     // (`message-dispatch`), and a label must not turn that into a failure.
-    return NextResponse.json({ relay: withLastDeliveryBlock(db, relay) }, { status: 200 });
+    return NextResponse.json({ relay: toRelayResponse(withLastDeliveryBlock(db, relay)) }, { status: 200 });
   } catch (error: unknown) {
     logger.error('error-reading-relay:', {
       error: error instanceof Error ? error.message : String(error),

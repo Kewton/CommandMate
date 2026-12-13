@@ -23,6 +23,8 @@ import {
   CURRENT_SCHEMA_VERSION,
 } from '@/lib/db/db-migrations';
 import { getWorktreeChildTables } from '@/lib/db/migrations/worktree-child-tables';
+import { deleteWorktreesByIds } from '@/lib/db/worktree-db';
+import { getWorktreeArchive } from '@/lib/db/migrations/worktree-archive';
 
 function tableNames(db: Database.Database): string[] {
   return (
@@ -80,6 +82,20 @@ function insertRelay(
     overrides.sentRequestId ?? null
   );
   return id;
+}
+
+/** #4490: a relay between two worktrees the delete does not touch, and its row before. */
+function keepOtherRelay(db: Database.Database): { id: string; before: unknown } {
+  insertWorktree(db, 'wt-c');
+  insertWorktree(db, 'wt-d');
+  const id = insertRelay(db, { id: 'r-other', from: 'wt-c', to: 'wt-d' });
+  return { id, before: db.prepare('SELECT * FROM session_relays WHERE id = ?').get(id) };
+}
+
+function relayEnds(db: Database.Database, id: string): { from_worktree_id: string; to_worktree_id: string } {
+  return db
+    .prepare('SELECT from_worktree_id, to_worktree_id FROM session_relays WHERE id = ?')
+    .get(id) as { from_worktree_id: string; to_worktree_id: string };
 }
 
 describe('migration v60: session_relays', () => {
@@ -140,16 +156,31 @@ describe('migration v60: session_relays', () => {
     ).toBe(2);
   });
 
+  // #4490: v73 removed the CASCADE to worktrees. Deleting through the product
+  // (deleteWorktreesByIds) keeps the relay; the deleted side moves to `archived:<n>`.
   it('cascades from the requester side', () => {
     insertRelay(db, { id: 'r1', from: 'wt-a', to: 'wt-b' });
-    db.prepare('DELETE FROM worktrees WHERE id = ?').run('wt-a');
-    expect(db.prepare('SELECT id FROM session_relays WHERE id = ?').get('r1')).toBeUndefined();
+    const other = keepOtherRelay(db);
+    deleteWorktreesByIds(db, ['wt-a']);
+    expect(db.prepare('SELECT id FROM session_relays WHERE id = ?').get('r1')).toEqual({ id: 'r1' });
+    const row = relayEnds(db, 'r1');
+    expect(row.from_worktree_id).toMatch(/^archived:\d+$/);
+    expect(getWorktreeArchive(db, row.from_worktree_id)?.originalWorktreeId).toBe('wt-a');
+    expect(row.to_worktree_id).toBe('wt-b');
+    expect(db.prepare('SELECT * FROM session_relays WHERE id = ?').get(other.id)).toEqual(other.before);
   });
 
+  // #4490: as above, from the worker side — the relay stays, `to` moves to `archived:<n>`.
   it('cascades from the worker side too', () => {
     insertRelay(db, { id: 'r1', from: 'wt-a', to: 'wt-b' });
-    db.prepare('DELETE FROM worktrees WHERE id = ?').run('wt-b');
-    expect(db.prepare('SELECT id FROM session_relays WHERE id = ?').get('r1')).toBeUndefined();
+    const other = keepOtherRelay(db);
+    deleteWorktreesByIds(db, ['wt-b']);
+    expect(db.prepare('SELECT id FROM session_relays WHERE id = ?').get('r1')).toEqual({ id: 'r1' });
+    const row = relayEnds(db, 'r1');
+    expect(row.from_worktree_id).toBe('wt-a');
+    expect(row.to_worktree_id).toMatch(/^archived:\d+$/);
+    expect(getWorktreeArchive(db, row.to_worktree_id)?.originalWorktreeId).toBe('wt-b');
+    expect(db.prepare('SELECT * FROM session_relays WHERE id = ?').get(other.id)).toEqual(other.before);
   });
 
   it('exposes BOTH worktree columns to the child-table introspection', () => {

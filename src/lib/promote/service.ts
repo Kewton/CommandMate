@@ -105,7 +105,7 @@ import {
   type WorktreeDocDestination,
 } from './model';
 import { commentMark, itemFingerprint, renderPromoteBody, sha256 } from './render';
-import { decisionCountsOf } from './decision-counts';
+import { decisionCountsOf, recentEndOf, type DecisionRecentEnd } from './decision-counts';
 
 const logger = createLogger('mem-promote');
 
@@ -1088,15 +1088,17 @@ export async function promoteList(db: Database.Database, repositoryId: string, b
             ambiguous: { reason: target.reason ?? null, roots: target.roots ?? [] },
             branch,
             // Issue #4355 I6: the roots disagree, so the counts are unknown (null), never 0.
-            counts: decisionCountsOf('ambiguous', []),
+            counts: decisionCountsOf('ambiguous', [], now),
             decisions: [],
             unresolved: unresolvedOf(readIdsOf(membership), new Set()),
             worktrees: worktreesOf(membership.members),
+            recentlyEnded: [],
           },
         };
       }
       const scope: MemScope = { storageRepositoryId: target.storageRepositoryId, readRepositoryIds: target.readRepositoryIds, branch, worktreeId: null };
-      const decisions = listMem(db, scope, { all: true }).items.filter((item) => item.kind === 'decision' && item.state !== 'closed');
+      const everyDecision = listMem(db, scope, { all: true }).items.filter((item) => item.kind === 'decision');
+      const decisions = everyDecision.filter((item) => item.state !== 'closed');
       const operations = listPromoteOperations(
         db,
         decisions.map((item) => item.id)
@@ -1110,8 +1112,10 @@ export async function promoteList(db: Database.Database, repositoryId: string, b
           ok: true,
           mode: target.mode,
           branch,
-          // Issue #4355 I6: the one count of every reader (CLI, the screen's select, #4354).
-          counts: decisionCountsOf(target.mode, decisions),
+          // Issue #4355 I6: the one count of every reader (CLI, the screen's select, #4354). Issue
+          // #4354 PR2・#4493: read at `now` over every decision, the closed ones too, so what ended
+          // within the window (a withdrawal by its author included) is counted, not filtered away first.
+          counts: decisionCountsOf(target.mode, everyDecision, now),
           decisions: decisions.map((item) => ({
             item: presentMemItem(item, { now }),
             unreflected: item.state === 'recorded',
@@ -1119,6 +1123,13 @@ export async function promoteList(db: Database.Database, repositoryId: string, b
           })),
           unresolved: unresolvedOf(target.readRepositoryIds, shown),
           worktrees: worktreesOf(target.members),
+          // Issue #4493: the rows behind `endedGrants` / `withdrawnDecisions` (the same reading,
+          // `recentEndOf`), newest first, shown as an item is shown anywhere (withheld kept).
+          recentlyEnded: everyDecision
+            .map((item) => ({ item, ended: recentEndOf(item, now) }))
+            .filter((entry): entry is { item: MemRecord; ended: DecisionRecentEnd } => entry.ended !== null)
+            .sort((a, b) => (b.item.closedAt ?? 0) - (a.item.closedAt ?? 0))
+            .map(({ item, ended }) => ({ item: presentMemItem(item, { now }), ended })),
         },
       };
     });
