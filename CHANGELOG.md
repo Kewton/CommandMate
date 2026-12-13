@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.62.1] - 2026-12-14
+
+> **Highlight**: v0.62.0 は公開の Build が JS heap の OOM で落ち、npm に出なかった（GitHub の Release とタグは作られている）。0.62.1 は公開の Build の上限を直した版で、npm の利用者には 0.62.0 の変更（OpenCode V2 のモデル指定、mem の decision の必須化、worktree 削除時の履歴の保持など）も一緒に届く。
+
+### Fixed
+
+- **fix(ci): publish の Build Next.js に NODE_OPTIONS の上限を足し、v0.62.0 の公開が OOM で落ちた問題を直す** (#4830): v0.62.0 の公開（publish run 49118715772）が `Build Next.js` の段の JS heap OOM（約 4GB で SIGABRT）で失敗し、npm に出なかった。#4807 は `ci-pr.yml` の Build の段にだけ `NODE_OPTIONS` を足し、`publish.yml` の同名の段には足していなかった。`publish.yml` の `Build Next.js` に同じ `NODE_OPTIONS: '--max-old-space-size=6144'` を足した（`next build` の型検査の子 worker が引き継ぐ）。
+
 ## [0.62.0] - 2026-12-12
 
 > **Highlight**: OpenCode V2 を起こした直後に意図しないモデルで 1 通目が打たれる問題を和らげ、`send --model` で新しい起動のモデルを選べるようにした。mem の decision には行き先か期限を必須にし（Breaking）、worktree を削除しても検証・task・relay などの履歴を消さず退避の ID の下に残すようにした。スラッシュコマンドのカタログも、Claude の `/changelog`・`/eval-builder` と Codex の `/dot` を足し、`/release-notes` を外して各 CLI の現行のソースに合わせた。
