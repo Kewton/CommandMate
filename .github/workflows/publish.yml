@@ -175,6 +175,10 @@ jobs:
 
       - name: Build Next.js
         run: npm run build
+        env:
+          # [Issue #4830] `next build`'s type-check child worker inherits NODE_OPTIONS; the default ~4 GB heap OOM'd
+          # the v0.62.0 publish. Same cap as ci-pr.yml's Build.
+          NODE_OPTIONS: '--max-old-space-size=6144'
 
       - name: Build CLI
         run: npm run build:cli
