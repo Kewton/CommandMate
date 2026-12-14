@@ -323,12 +323,15 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
  * rule: `empty` / `ghost` is answered only when this function confirms the closing
  * rule AND every row down to it, however many, holds no character that is not dim.
  * Without a confirmed closing rule the frame is read to its end, and one such
- * character anywhere (the rule and the footer included) is `content`.
+ * character anywhere (the rule and the footer included) is `content`. One frame is
+ * outside this, read as it was before #4837 (Issue #4840): an older composer left in a
+ * block above, over a box whose closing rule is missing, is the one that is read.
  *
  * @param rows - Captured pane lines, ANSI intact, down to the bottom of the frame
  * @param firstRow - Index of the composer's `\u203A` row
  * @returns The closing rule's index, or -1 when the row above `firstRow` is not a
- *   rule or no rule closes the box — the caller then reads the frame as before
+ *   rule or no rule closes the box — the callers then read on to the end of the
+ *   frame when the row above is a rule, and as without rules when it is not
  */
 export function findCodexRuleClosingRow(rows: string[], firstRow: number): number {
   const opening = rows[firstRow - 1];
@@ -513,9 +516,10 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
  *
  * Newer versions draw the composer between two rules with the footer directly
  * under them (Issue #4837). That box is looked for first, in the same trailing
- * blocks: a frame whose last block has no closing rule gives none, and is read as
- * before. Asked second, the echo of a sent message above the box would already
- * have been taken for the composer.
+ * blocks; asked second, the echo of a sent message above the box would already
+ * have been taken for the composer. A frame whose last block has no closing rule
+ * gives none: the block reading follows, and a live row directly under a rule above
+ * the row it took is the composer instead, read to the end of the frame.
  *
  * @param lines - Captured pane lines, ANSI-bearing; trailing blank rows are tolerated
  * @returns The composer's row span, or null when no composer is on screen

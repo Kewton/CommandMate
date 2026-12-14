@@ -10,8 +10,10 @@
  *    every bounded shape (chrome in `text`, or no composer, or the echo of a
  *    sent message taken for the composer). Green before and after: `old-no-rule`.
  *    The IDs are in `tests/fixtures/codex-composer-rule-4837/red-before-fix.json`.
- *  - unbounded: a missing / short / too-distant rule keeps the reading it had,
- *    so typed text never turns into an empty composer. Green before and after.
+ *  - unbounded: with a rule missing, too short, too far from the bottom, or not
+ *    drawn like the other, the frame is read to its end, so typed text never turns
+ *    into an empty composer. The rows that were not read so are in
+ *    `red-before-fix-r1.json`.
  *
  * @vitest-environment node
  */
@@ -120,7 +122,7 @@ describe('Issue #4837: rows the two tables do not cross', () => {
     expect(extractComposerText(frameOf('rule-bounded', 'one-line'), 'claude')).toEqual({ state: 'no_composer', text: '' });
   });
 
-  // Green before the fix too: typed text was never read as an empty composer,
+  // Typed text was not read as an empty composer before the fix,
   // and must not start to be (a send would then splice it, #1880).
   it.each(TYPED_CONTENT_IDS)('typed text is content for the clear in every shape (%s)', (content) => {
     const states = [...SHAPE_IDS, ...UNBOUNDED_SHAPE_IDS].map((shape) => [
@@ -132,7 +134,7 @@ describe('Issue #4837: rows the two tables do not cross', () => {
 });
 
 // ---------------------------------------------------------------------------
-// The review rounds r1-r3. Rows are written out; every expectation is a literal.
+// The review rounds r1-r4. Rows are written out; every expectation is a literal.
 // ---------------------------------------------------------------------------
 
 const GLYPH = PARTS.glyph;
