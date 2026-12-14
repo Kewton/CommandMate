@@ -107,6 +107,11 @@ jobs:
     # A healthy run waits at most ~28 minutes, far below this cap; a run near it
     # means CI on main is stuck, which the gate reports by name.
     timeout-minutes: 65
+    env:
+      # [Issue #4830] `npm publish`'s prepublishOnly runs `npm run build:all`; the type-check child worker of its `next
+      # build` inherits NODE_OPTIONS. The default ~4 GB heap OOM'd, so this covers the whole job, not only Build
+      # Next.js. Same cap as ci-pr.yml's Build.
+      NODE_OPTIONS: '--max-old-space-size=6144'
     steps:
       # [self-hosted] Toolchain and OIDC preflight, deliberately the FIRST step of
       # the only job that can publish. On a GitHub-hosted image node/npm/git are
@@ -175,10 +180,6 @@ jobs:
 
       - name: Build Next.js
         run: npm run build
-        env:
-          # [Issue #4830] `next build`'s type-check child worker inherits NODE_OPTIONS; the default ~4 GB heap OOM'd
-          # the v0.62.0 publish. Same cap as ci-pr.yml's Build.
-          NODE_OPTIONS: '--max-old-space-size=6144'
 
       - name: Build CLI
         run: npm run build:cli

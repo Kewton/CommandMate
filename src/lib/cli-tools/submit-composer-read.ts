@@ -19,6 +19,7 @@ import {
   extractComposerText,
   findCodexInputBox,
   findCodexLiveComposerRow,
+  findCodexRuleClosingRow,
   readCodexComposerFrom,
 } from '@/lib/detection/composer-text';
 
@@ -430,7 +431,9 @@ function codexComposerRegion(output: string): string | null {
  * {@link codexComposerRegion} from a known `›` row (Issue #3906): the rows from
  * `firstRow` down to the frame's last block (the footer), ANSI and glyph
  * stripped. `lastRow` is the end of the `›` row's own block, so a composer that
- * is itself the frame's last block is read to the end.
+ * is itself the frame's last block is read to the end. A composer between two
+ * rules ends at its closing rule (Issue #4837): the rule and the footer under it
+ * are not part of the body.
  */
 function codexRegionFrom(raw: string[], firstRow: number, lastRow: number): string {
   const isBlank = (row: string): boolean => stripAnsi(row).trim() === '';
@@ -438,7 +441,8 @@ function codexRegionFrom(raw: string[], firstRow: number, lastRow: number): stri
   while (end >= 0 && isBlank(raw[end])) end--;
   let lastBlockStart = end;
   while (lastBlockStart > 0 && !isBlank(raw[lastBlockStart - 1])) lastBlockStart--;
-  const stop = lastBlockStart > lastRow ? lastBlockStart - 1 : end;
+  const closing = findCodexRuleClosingRow(raw, firstRow);
+  const stop = closing >= 0 ? closing - 1 : lastBlockStart > lastRow ? lastBlockStart - 1 : end;
   const rows = raw.slice(firstRow, stop + 1).map((row) => stripAnsi(row));
   rows[0] = rows[0].replace(/^\s*\u203A ?/, '');
   return rows.join('\n');
@@ -449,6 +453,16 @@ function blockEndFrom(raw: string[], row: number): number {
   let end = row;
   while (end + 1 < raw.length && stripAnsi(raw[end + 1]).trim() !== '') end++;
   return end;
+}
+
+/**
+ * The rows to read the composer at `row` from: the frame cut at the end of the
+ * composer's own block, or the whole frame when two rules bound the composer
+ * (Issue #4837) — its closing rule is searched from the bottom of the frame, and
+ * on a cut frame a typed row of `\u2500` would be taken for it.
+ */
+function codexOwnComposerRows(raw: string[], row: number): string[] {
+  return findCodexRuleClosingRow(raw, row) >= 0 ? raw : raw.slice(0, blockEndFrom(raw, row) + 1);
 }
 
 /** The bottom-most row of `windowLines` the marker reader takes as the input line, as a frame index. */
@@ -552,7 +566,7 @@ export function readSubmitComposer(
         // placeholder-only is empty; real text is read too — a `/…` command
         // there is `replaced` as it is inside the window, and anything else is
         // not proof that the message left ({@link classifySubmit}: `indeterminate`).
-        const held = readCodexComposerFrom(raw.slice(0, blockEndFrom(raw, composerRow) + 1), composerRow);
+        const held = readCodexComposerFrom(codexOwnComposerRows(raw, composerRow), composerRow);
         if (held.state !== 'content') return { kind: 'empty' };
         return {
           kind: 'text',

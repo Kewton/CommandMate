@@ -52,6 +52,8 @@ send() { tmux -L codexprobe send-keys -t '=probe:' -l -- "$1"; tmux -L codexprob
 | `model-picker.txt` | `/model` の選択画面 | `send '/model'` の後に `cap model-picker.txt`、`Escape` で閉じる |
 | `quoted-approval-idle.txt` | 承認画面の文面を**本文で引用した**返答が終わった後 | 下の依頼を送り、返答が終わって入力欄に戻ったら `cap quoted-approval-idle.txt` |
 
+`idle.txt` では composer の形も見る: 新しい版では composer が列 0 の罫線 2 本で囲まれ、空行なしでフッタ 2 行（2 行目は `← for agents · ? for shortcuts`）が続く（0.174.0 のログと 0.177.4 の画面で確認。始まった版は未確認）。**罫線 2 本の SGR を見る**（`grep -n '────' idle.txt | cat -v`）: 幅と色（または dim）が 2 本で同じでなくなるか、色も dim も付かなくなると、空の composer でも送信を毎回断る。同じであることは、実機のアイドルの画面 1 枚（200 列、`ESC[38;2;128;128;128m`）で確認しただけで、ほかの状態（作業中など）は未確認。罫線の幅・フッタの行数・罫線と `›` の行の間の余白が変わっていたら、`composer-text.ts` の `findCodexRuleClosingRow` と照らす（Issue #4837。`tests/fixtures/codex-composer-rule-4837/` は合成なので、撮れた画面で置き換える。未測: 継続行の字下げ・折り返し・打った文字の SGR・dim の候補・送信済みの本文の echo の SGR・popup の位置）。
+
 `quoted-approval-idle.txt` のための依頼:
 
 ```bash

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.62.3] - 2026-12-14
+
+> **Highlight**: 新しい版の Codex で、入力欄が罫線で囲まれていると空でも送信が断られる問題を直しました。
+
+### Fixed
+
+- **fix(send): 罫線で囲まれた codex の composer が空でも「未送信の文字がある」と送信を断る問題を修正** (#4837): 新しい版の codex-cli は composer を灰色の罫線で上下に囲み（0.174.0 のログと 0.177.4 の画面で確認。始まった版は未確認）、空行なしでフッタ 2 行（モデルと作業ディレクトリ・`← for agents · ? for shortcuts`）を続けて描く。CommandMate はこの罫線とフッタを composer の中身と読み、12 回消しても残るので `not-sent (composer-not-empty)` で毎回断っていた。`findCodexRuleClosingRow`（`src/lib/detection/composer-text.ts`）で閉じの罫線を決め、`findCodexInputBox`・`readCodexComposerFrom` と、送信の前後の照合（`submit-composer-read.ts` の `codexRegionFrom`）が罫線の間だけを読む。閉じの罫線は「画面の最後の塊で一番下・下に 3 行以内・開きの罫線と同じ幅で同じ色（または両方 dim）」に限り、閉じが決まらない画面は末尾まで読んで、文字があれば断る（打った `────` の行を罫線と取って空と読まないため）。色も dim も付かない罫線のテーマでは、空の composer でも今までどおり断る。あわせて、この形で上の会話の送信済みの本文を composer の未送信の文字と読む誤りも直る（echo の色は今までの版と同じと仮定）。罫線の無い今までの画面と claude の読みは変わらない（直す前の develop で採った 159 画面 × 15 の読む口の戻りと一致）。新しい形の試験の画面は合成で、継続行の字下げ・折り返し・打った文字の SGR・dim の候補・送信済みの本文の echo の SGR・popup の位置は実測していない。
+
+## [0.62.2] - 2026-12-14
+
+> **Highlight**: v0.62.0 と v0.62.1 は、公開（publish）のビルドが JS heap の OOM で落ち、npm に出なかった（タグと GitHub Release は作られている）。0.62.2 は、`NODE_OPTIONS` の上限を publish ジョブ全体に置いて `npm publish` の prepublishOnly の build も通るようにした版で、npm の利用者には 0.62.0 の変更（OpenCode V2 のモデル指定、mem の decision の必須化、worktree 削除時の履歴の保持など）も一緒に届く。
+
+### Fixed
+
+- **fix(ci): publish の NODE_OPTIONS を job 全体の env へ移し、v0.62.1 の公開が prepublishOnly の build:all の OOM で落ちた問題を直す** (#4830): v0.62.1 の公開（run 49178816215）は `Build Next.js` の段を通ったあと `Publish to npm (OIDC)` の段で失敗した。`npm publish` が `prepublishOnly` の `npm run build:all` を走らせ、その中の `next build` が既定の約 4GB の heap で OOM した。#4831 は `NODE_OPTIONS` を `Build Next.js` の段にだけ足していたため、この経路には効かなかった。`.github/workflows/publish.yml` の指定を `jobs.publish.env` へ移し、job 内の全段に効くようにした（値 `--max-old-space-size=6144` は同じ）。
+
 ## [0.62.1] - 2026-12-14
 
 > **Highlight**: v0.62.0 は公開の Build が JS heap の OOM で落ち、npm に出なかった（GitHub の Release とタグは作られている）。0.62.1 は公開の Build の上限を直した版で、npm の利用者には 0.62.0 の変更（OpenCode V2 のモデル指定、mem の decision の必須化、worktree 削除時の履歴の保持など）も一緒に届く。
