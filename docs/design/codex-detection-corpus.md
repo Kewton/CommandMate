@@ -52,6 +52,8 @@ send() { tmux -L codexprobe send-keys -t '=probe:' -l -- "$1"; tmux -L codexprob
 | `model-picker.txt` | `/model` の選択画面 | `send '/model'` の後に `cap model-picker.txt`、`Escape` で閉じる |
 | `quoted-approval-idle.txt` | 承認画面の文面を**本文で引用した**返答が終わった後 | 下の依頼を送り、返答が終わって入力欄に戻ったら `cap quoted-approval-idle.txt` |
 
+`idle.txt` では composer の形も見る: 0.174 以降は composer が列 0 の罫線 2 本で囲まれ、空行なしでフッタ 2 行（2 行目は `← for agents · ? for shortcuts`）が続く。罫線の幅・フッタの行数・罫線と `›` の行の間の余白が変わっていたら、`composer-text.ts` の `findCodexRuleClosingRow` と照らす（Issue #4837。`tests/fixtures/codex-composer-rule-4837/` は合成なので、撮れた画面で置き換える）。
+
 `quoted-approval-idle.txt` のための依頼:
 
 ```bash
