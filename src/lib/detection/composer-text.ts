@@ -54,7 +54,7 @@
  * codex was added in Issue #1890, because the pre-send clear that #1880 built
  * on top of this module is gated on the same reach and so was silently
  * claude-only: a codex composer with residual text still spliced that residual
- * into the next message. Its layout had no box at all (up to 0.167; newer ones
+ * into the next message. Its layout had no box at all (newer versions
  * draw a rule above and below, {@link findCodexRuleClosingRow}) — the composer is a
  * bottom-pinned run of rows introduced by `›` (U+203A), with the model/cwd
  * footer or a completion popup below it — so it is located by
@@ -293,8 +293,9 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
 /**
  * The rule that closes a codex composer drawn between two rules (Issue #4837).
  *
- * Seen from codex-cli 0.174 on (measured on 0.177.4, 2026-12-14, pane
- * 200x1000): no blank row separates the composer from its footer, so the block reading of
+ * Seen in a server log of codex-cli 0.174.0 and on one idle screen of 0.177.4
+ * (2026-12-14, pane 200x1000); which version began it is not known. Both rules of that
+ * screen had the same width and colour; other states are not measured: no blank row separates the composer from its footer, so the block reading of
  * {@link findCodexInputBox} found no composer, and the clear read the rule and
  * the footer as unsent text.
  *
@@ -493,7 +494,7 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
 /**
  * Locate codex's composer in a captured pane (Issue #1890).
  *
- * Up to 0.167 codex draws no box, so there is no separator pair to walk: the composer is a
+ * Older versions of codex draw no box, so there is no separator pair to walk: the composer is a
  * run of non-blank rows whose first row is {@link isCodexComposerRow}, sitting
  * near the bottom of the frame under the model/cwd footer or a completion popup.
  * The search therefore walks the frame's trailing blank-row-delimited blocks
@@ -506,7 +507,7 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
  * only down to it — that truncates the reported text but still reports
  * `content`, so the clear loop and the bar both still do the right thing.
  *
- * From 0.174 codex draws the composer between two rules with the footer directly
+ * Newer versions draw the composer between two rules with the footer directly
  * under them (Issue #4837). That box is looked for first, in the same trailing
  * blocks: a frame whose last block has no closing rule gives none, and is read as
  * before. Asked second, the echo of a sent message above the box would already
@@ -547,7 +548,7 @@ function isCodexRuledComposerRow(lines: string[], row: number): boolean {
   return isCodexRuleRow(lines[row - 1]) && isLiveComposerRow(lines[row]) && readCodexGlyphRow(lines[row]) !== 'option';
 }
 
-/** The composer without rules (up to 0.167): the first trailing block that opens with a composer row. */
+/** The composer without rules (older versions): the first trailing block that opens with a composer row. */
 function findCodexBlockBox(lines: string[]): CodexInputBox | null {
   let row = lines.length - 1;
   while (row >= 0 && isBlankRow(lines[row])) row--;

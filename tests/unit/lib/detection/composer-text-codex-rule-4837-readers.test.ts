@@ -269,8 +269,8 @@ describe('Issue #4837: a send into the rule-bounded composer', () => {
 describe('Issue #4837: the session status and Auto-Yes', () => {
   // A record of today's verdict, not a claim that it is right: the closing rule is the
   // last row above the status bar, which `detect.ts` branch 2.7 C reads as codex
-  // working. Same before and after #4837, which does not touch the detector; the
-  // Issue that fixes the verdict changes this row to `ready/input_prompt`.
+  // working. Same before and after #4837, which does not touch the detector.
+  // Issue #4839 fixes the verdict and changes this row to `ready/input_prompt`.
   it.each(['placeholder', 'one-line', 'multi-line'] as ContentId[])(
     'the session verdict of an idle codex does not move with this fix (%s)',
     (content) => {
