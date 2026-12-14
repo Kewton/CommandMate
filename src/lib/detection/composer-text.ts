@@ -269,10 +269,13 @@ export function isCodexRuleRow(line: string | undefined): boolean {
 /**
  * How a rule row is drawn: its colour, or `dim`, or null for neither.
  * `capture-pane -e` carries SGR over line ends, so the state is read from the
- * top of the capture.
+ * nearest row above that resets every attribute, whatever came before it, or from
+ * the top of the capture when there is none.
  */
 function ruleInk(rows: string[], row: number): string | null {
-  const last = scanAttributedChars(rows.slice(0, row + 1).join('\n')).filter((c) => c.ch === '\u2500').at(-1);
+  let from = Math.max(row - 1, 0);
+  while (from > 0 && !rows[from].includes('\x1b[0m') && !rows[from].includes('\x1b[m')) from--;
+  const last = scanAttributedChars(rows.slice(from, row + 1).join('\n')).filter((c) => c.ch === '\u2500').at(-1);
   return last?.fg ?? (last?.dim ? 'dim' : null);
 }
 
@@ -544,9 +547,12 @@ export function findCodexInputBox(lines: string[]): CodexInputBox | null {
   return block;
 }
 
-/** Whether `row` is a live composer row, not a dialog's option, directly under a rule of any ink. */
+/**
+ * Whether `row` is a live composer row directly under a rule of any ink. Not a
+ * dialog's option, and not a row without attributes: output printed in column 0.
+ */
 function isCodexRuledComposerRow(lines: string[], row: number): boolean {
-  return isCodexRuleRow(lines[row - 1]) && isLiveComposerRow(lines[row]) && readCodexGlyphRow(lines[row]) !== 'option';
+  return isCodexRuleRow(lines[row - 1]) && isLiveComposerRow(lines[row]) && readCodexGlyphRow(lines[row]) === 'composer';
 }
 
 /** The composer without rules (older versions): the first trailing block that opens with a composer row. */
