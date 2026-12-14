@@ -253,7 +253,8 @@ function isBlankRow(line: string | undefined): boolean {
 
 /**
  * A horizontal rule codex draws above and below its composer: `\u2500` only,
- * from column 0, eight or more. The colour is not read (it follows the theme).
+ * from column 0, eight or more. The colour follows the theme, so none is named here; the two
+ * edges of one composer are compared with each other ({@link isCodexRulePair}).
  */
 const CODEX_RULE = /^\u2500{8,}$/;
 
@@ -263,6 +264,30 @@ const CODEX_RULE_FOOTER_MAX_ROWS = 3;
 /** Whether a raw pane row is one of the rules around codex's composer (Issue #4837). */
 export function isCodexRuleRow(line: string | undefined): boolean {
   return line !== undefined && CODEX_RULE.test(stripAnsi(line).trimEnd());
+}
+
+/**
+ * How a rule row is drawn: its colour, or `dim`, or null for neither.
+ * `capture-pane -e` carries SGR over line ends, so the state is read from the
+ * top of the capture.
+ */
+function ruleInk(rows: string[], row: number): string | null {
+  const last = scanAttributedChars(rows.slice(0, row + 1).join('\n')).filter((c) => c.ch === '\u2500').at(-1);
+  return last?.fg ?? (last?.dim ? 'dim' : null);
+}
+
+/**
+ * Whether the rules at `opening` and `closing` are the two edges of one composer:
+ * same width, same ink. A typed row of `\u2500` has the text's attributes, not the
+ * rule's. A rule with neither colour nor dim cannot be told from a typed row, so
+ * it is never an edge: on such a theme the composer is read as if the closing rule
+ * were missing, and an empty one is refused as it was before Issue #4837.
+ */
+function isCodexRulePair(rows: string[], opening: number, closing: number): boolean {
+  const width = (row: number): number => stripAnsi(rows[row]).trimEnd().length;
+  if (width(opening) !== width(closing)) return false;
+  const ink = ruleInk(rows, opening);
+  return ink !== null && ink === ruleInk(rows, closing);
 }
 
 /**
@@ -286,8 +311,14 @@ export function isCodexRuleRow(line: string | undefined): boolean {
  * them. Not the first rule under the `\u203A` row: a typed row of `\u2500` would
  * then close the box early and the text under it would read as an empty
  * composer, which the next send splices into (#1880). For the same reason it
- * must be as wide as the opening rule, so that a short typed row is not taken
- * for the closing rule on a frame where the real one is not drawn (yet).
+ * must pair with the opening rule ({@link isCodexRulePair}), so that a typed row is
+ * not taken for either rule, also on a frame where the closing one is not drawn (yet).
+ *
+ * What the readers below hold to, on a frame with a live `\u203A` row directly under a
+ * rule: `empty` / `ghost` is answered only when this function confirms the closing
+ * rule AND every row down to it, however many, holds no character that is not dim.
+ * Without a confirmed closing rule the frame is read to its end, and one such
+ * character anywhere (the rule and the footer included) is `content`.
  *
  * @param rows - Captured pane lines, ANSI intact, down to the bottom of the frame
  * @param firstRow - Index of the composer's `\u203A` row
@@ -301,7 +332,7 @@ export function findCodexRuleClosingRow(rows: string[], firstRow: number): numbe
   while (end >= 0 && isBlankRow(rows[end])) end--;
   for (let i = end; i > firstRow && end - i <= CODEX_RULE_FOOTER_MAX_ROWS; i--) {
     if (isCodexRuleRow(rows[i])) {
-      return stripAnsi(rows[i]).trimEnd().length === stripAnsi(opening).trimEnd().length ? i : -1;
+      return isCodexRulePair(rows, firstRow - 1, i) ? i : -1;
     }
     if (isBlankRow(rows[i]) || isCodexComposerRow(rows[i])) return -1;
   }
@@ -476,16 +507,48 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
  * `content`, so the clear loop and the bar both still do the right thing.
  *
  * From 0.174 codex draws the composer between two rules with the footer directly
- * under them (Issue #4837). A block that does not open with a composer row is
- * therefore also searched for a rule with a composer row under it, closed by
- * {@link findCodexRuleClosingRow}; that box runs to the closing rule, blank rows
- * included. Each block gets both readings before the walk moves up: the echo of
- * a sent message in a block above would otherwise be taken for the composer.
+ * under them (Issue #4837). That box is looked for first, in the same trailing
+ * blocks: a frame whose last block has no closing rule gives none, and is read as
+ * before. Asked second, the echo of a sent message above the box would already
+ * have been taken for the composer.
  *
  * @param lines - Captured pane lines, ANSI-bearing; trailing blank rows are tolerated
  * @returns The composer's row span, or null when no composer is on screen
  */
 export function findCodexInputBox(lines: string[]): CodexInputBox | null {
+  // The bottom-most live row under a rule whose closing rule is not confirmed.
+  let unclosed = -1;
+  let blocks = 0;
+  for (let first = lines.length - 1; first > 0; first--) {
+    if (isBlankRow(lines[first])) continue;
+    if (isBlankRow(lines[first + 1]) && ++blocks > CODEX_TRAILING_BLOCK_SCAN) break;
+    if (!isCodexRuledComposerRow(lines, first)) continue;
+    const closing = findCodexRuleClosingRow(lines, first);
+    if (closing >= 0) return { firstRow: first, lastRow: Math.min(closing - 1, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
+    if (unclosed < 0) unclosed = first;
+  }
+
+  // A live row under a rule, above the `\u203A` row taken so far: that one is the
+  // composer, and the lower one is text in it. Any ink counts here, because this
+  // only ever adds text to the reading.
+  const block = findCodexBlockBox(lines);
+  for (let first = (block?.firstRow ?? unclosed) - 1; first > 0; first--) {
+    if (!isCodexRuledComposerRow(lines, first)) continue;
+    const closing = findCodexRuleClosingRow(lines, first);
+    let end = closing >= 0 ? closing - 1 : lines.length - 1;
+    while (end > first && isBlankRow(lines[end])) end--;
+    return { firstRow: first, lastRow: Math.min(end, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
+  }
+  return block;
+}
+
+/** Whether `row` is a live composer row, not a dialog's option, directly under a rule of any ink. */
+function isCodexRuledComposerRow(lines: string[], row: number): boolean {
+  return isCodexRuleRow(lines[row - 1]) && isLiveComposerRow(lines[row]) && readCodexGlyphRow(lines[row]) !== 'option';
+}
+
+/** The composer without rules (up to 0.167): the first trailing block that opens with a composer row. */
+function findCodexBlockBox(lines: string[]): CodexInputBox | null {
   let row = lines.length - 1;
   while (row >= 0 && isBlankRow(lines[row])) row--;
   if (row < 0) return null;
@@ -500,13 +563,6 @@ export function findCodexInputBox(lines: string[]): CodexInputBox | null {
         firstRow: blockStart,
         lastRow: Math.min(blockEnd, blockStart + CODEX_INPUT_BOX_MAX_ROWS - 1),
       };
-    }
-
-    for (let first = blockEnd; first > blockStart; first--) {
-      if (!isCodexComposerRow(lines[first])) continue;
-      const closing = findCodexRuleClosingRow(lines, first);
-      if (closing < 0) continue;
-      return { firstRow: first, lastRow: Math.min(closing - 1, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
     }
 
     row = blockStart - 1;
@@ -703,7 +759,12 @@ export function extractComposerText(rawCapture: string, cliToolId: string): Comp
   const lines = rawCapture.split('\n');
   const region = locateComposer(lines, cliToolId);
   if (region === null) return { text: '', state: 'no_composer' };
-  return readComposerRegion(lines, region);
+  const read = readComposerRegion(lines, region);
+  // The 40 rows bound the excerpt, not the verdict: rows past them may hold text.
+  if (cliToolId === 'codex' && read.state !== 'content' && isCodexRuleRow(lines[region.firstRow - 1])) {
+    return readCodexComposerFrom(lines, region.firstRow);
+  }
+  return read;
 }
 
 /**
@@ -766,7 +827,10 @@ export function readCodexComposerFrom(lines: string[], firstRow: number): Compos
   while (lastBlockStart > 0 && !isBlankRow(lines[lastBlockStart - 1])) lastBlockStart--;
   let ownBlockEnd = firstRow;
   while (ownBlockEnd + 1 < lines.length && !isBlankRow(lines[ownBlockEnd + 1])) ownBlockEnd++;
-  const lastRow = lastBlockStart > ownBlockEnd ? lastBlockStart - 1 : end;
+  // A rule above the `\u203A` row with no closing rule found: where the box ends is
+  // not known, so nothing below may be left out (a blank row is no boundary here).
+  const ruled = isCodexRuleRow(lines[firstRow - 1]);
+  const lastRow = !ruled && lastBlockStart > ownBlockEnd ? lastBlockStart - 1 : end;
   return readComposerRegion(lines, { firstRow, lastRow, glyph: CODEX_PROMPT_GLYPH_PATTERN });
 }
 
