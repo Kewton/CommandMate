@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.62.2] - 2026-12-14
+
+> **Highlight**: v0.62.0 と v0.62.1 は、公開（publish）のビルドが JS heap の OOM で落ち、npm に出なかった（タグと GitHub Release は作られている）。0.62.2 は、`NODE_OPTIONS` の上限を publish ジョブ全体に置いて `npm publish` の prepublishOnly の build も通るようにした版で、npm の利用者には 0.62.0 の変更（OpenCode V2 のモデル指定、mem の decision の必須化、worktree 削除時の履歴の保持など）も一緒に届く。
+
+### Fixed
+
+- **fix(ci): publish の NODE_OPTIONS を job 全体の env へ移し、v0.62.1 の公開が prepublishOnly の build:all の OOM で落ちた問題を直す** (#4830): v0.62.1 の公開（run 49178816215）は `Build Next.js` の段を通ったあと `Publish to npm (OIDC)` の段で失敗した。`npm publish` が `prepublishOnly` の `npm run build:all` を走らせ、その中の `next build` が既定の約 4GB の heap で OOM した。#4831 は `NODE_OPTIONS` を `Build Next.js` の段にだけ足していたため、この経路には効かなかった。`.github/workflows/publish.yml` の指定を `jobs.publish.env` へ移し、job 内の全段に効くようにした（値 `--max-old-space-size=6144` は同じ）。
+
 ## [0.62.1] - 2026-12-14
 
 > **Highlight**: v0.62.0 は公開の Build が JS heap の OOM で落ち、npm に出なかった（GitHub の Release とタグは作られている）。0.62.1 は公開の Build の上限を直した版で、npm の利用者には 0.62.0 の変更（OpenCode V2 のモデル指定、mem の decision の必須化、worktree 削除時の履歴の保持など）も一緒に届く。
