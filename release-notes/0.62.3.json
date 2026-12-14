@@ -1,0 +1,14 @@
+{
+  "version": "0.62.3",
+  "date": "2026-12-14",
+  "highlight": {
+    "ja": "新しい版の Codex で、入力欄が空なのに送信が断られる問題を直しました。",
+    "en": "Fixed sends being refused even though the input box was empty in newer versions of Codex."
+  },
+  "fixed": [
+    {
+      "ja": "新しい版の Codex で、入力欄が罫線で囲まれていると、空でも「未送信の文字がある」と送信が断られる問題を直しました。",
+      "en": "Fixed a send being refused with \"unsent text\" in newer Codex versions when the empty input box is framed by rules."
+    }
+  ]
+}
