@@ -266,4 +266,41 @@ describe('Issue #4837: a row under a rule that is not the live composer', () => 
     expect(read([...above, PLACEHOLDER, '', FOOTER[0]])).toEqual({ state: 'ghost', text: '' });
     expect(read([...above, GLYPH, '', FOOTER[0]])).toEqual({ state: 'empty', text: '' });
   });
+
+  // Output printed in column 0 carries no attributes; develop reads the composer below it.
+  const QUOTED: Record<string, string[]> = {
+    'a full-width rule, then a quoted row': ['• a', TYPED_RULE, '› quoted', '', '• ok', ''],
+    'a short rule, then a row of output': ['─'.repeat(40), '› some output', ''],
+    'a short rule, then an option without attributes': ['─'.repeat(40), '› 1. Yes, proceed', ''],
+    'the same output 60 rows further up': ['─'.repeat(40), '› some output', ...Array.from({ length: 60 }, (_, i) => `  line ${i}`), ''],
+  };
+  it.each(Object.entries(QUOTED))('the old layout, idle, a `›` row without attributes under a rule in the conversation: as on develop (%s)', (_name, above) => {
+    expect(read([...above, PLACEHOLDER, '', FOOTER[0]])).toEqual({ state: 'ghost', text: '' });
+    expect(read([...above, GLYPH, '', FOOTER[0]])).toEqual({ state: 'empty', text: '' });
+  });
+});
+
+describe('Issue #4837: torn frames with neither the closing rule nor the footer', () => {
+  it('a bare `›` typed right under the composer row: no composer, as on develop (not fixed here, #4840)', () => {
+    expect(read([GREY, `${GLYPH} REAL`, GLYPH])).toEqual({ state: 'no_composer', text: '' });
+  });
+
+  it('a full-width typed rule between the two: content (develop: no_composer)', () => {
+    expect(read([GREY, `${GLYPH} REAL`, TYPED_RULE, GLYPH])).toEqual({ state: 'content', text: `REAL\n${TYPED_RULE}\n›` });
+  });
+});
+
+describe('Issue #4837: the colour of a rule may be set on an earlier row', () => {
+  // `capture-pane -e` writes an SGR only where the attributes change.
+  it.each([
+    ['the row above', [`${PARTS.ruleSgr}grey text`]],
+    ['three rows above, a reset before it', ['\u001b[2mdim\u001b[0m', `${PARTS.ruleSgr}grey text`, 'grey text', '']],
+    ['on a row that also resets, after the reset', [`\u001b[2mdim\u001b[0m ${PARTS.ruleSgr}grey text`]],
+  ])('an idle box whose opening rule has no SGR of its own (%s)', (_name, above) => {
+    expect(read([...above, TYPED_RULE, PLACEHOLDER, GREY, ...FOOTER])).toEqual({ state: 'ghost', text: '' });
+  });
+
+  it('a colour set above a reset is not carried past it', () => {
+    expect(read([`${PARTS.ruleSgr}grey text`, '\u001b[mreset', TYPED_RULE, PLACEHOLDER, GREY, ...FOOTER]).state).toBe('content');
+  });
 });
