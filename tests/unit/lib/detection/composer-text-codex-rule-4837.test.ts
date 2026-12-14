@@ -62,7 +62,7 @@ defineTableTest<Readings>({
       alike: [{ value: 'placeholder-padded', reason: 'blank columns after a placeholder are not text' }],
     },
   },
-  oracle: expectedReadings as (row: Record<string, unknown>) => Readings,
+  oracle: expectedReadings,
   run: (row) => {
     const frame = frameOf(row.shape as ShapeId, row.content as ContentId);
     return {
@@ -84,7 +84,7 @@ defineTableTest<Reading>({
       alike: [{ value: 'bare', reason: 'both hold no typed text; only the chrome is read' }],
     },
   },
-  oracle: expectedUnbounded as (row: Record<string, unknown>) => Reading,
+  oracle: expectedUnbounded,
   run: (row) =>
     readClearComposer(frameOf(row.shape as UnboundedShapeId, row.content as ContentId), 'codex') as Reading,
 });

@@ -49,7 +49,10 @@ async function main(): Promise<void> {
   process.stdout.write(`${frames.length} frames from ${golden.generatedFrom}\n`);
 }
 
-main().catch((error: unknown) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
-});
+// Only when run by hand: two sweeps under `tests/unit/lib/detection/` import every `.ts` fixture.
+if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === __filename) {
+  main().catch((error: unknown) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+}

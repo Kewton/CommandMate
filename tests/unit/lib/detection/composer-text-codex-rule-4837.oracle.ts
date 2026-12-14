@@ -224,8 +224,9 @@ function reading(content: ContentId, typed: readonly string[]): Reading {
   return { state: 'content', text: excerpt(typed) };
 }
 
-/** What the three readers answer for a composer holding `content` in `shape`. */
-export function expectedReadings({ shape, content }: { shape: ShapeId; content: ContentId }): Readings {
+/** What the three readers answer for a composer holding `row.content` in `row.shape`. */
+export function expectedReadings(row: Record<string, unknown>): Readings {
+  const { shape, content } = row as { shape: ShapeId; content: ContentId };
   const { typed } = contentOf(content);
   // Five paragraphs put the `›` row above the four blocks the extractor looks
   // through, in either layout; the clear reads on from the `›` row itself.
@@ -242,7 +243,8 @@ export function expectedReadings({ shape, content }: { shape: ShapeId; content: 
 }
 
 /** What the clear answers for a composer no pair of rules bounds — unchanged by #4837. */
-export function expectedUnbounded({ shape, content }: { shape: UnboundedShapeId; content: ContentId }): Reading {
+export function expectedUnbounded(row: Record<string, unknown>): Reading {
+  const { shape, content } = row as { shape: UnboundedShapeId; content: ContentId };
   const s: Shape = UNBOUNDED_SHAPES[shape];
   const { typed, blankState } = contentOf(content);
   const below = [
