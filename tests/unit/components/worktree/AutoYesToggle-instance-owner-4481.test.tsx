@@ -20,8 +20,7 @@
  * reference model written from those invariants alone (T2): it never calls the
  * component or any of its helpers.
  *
- *
- * The rows run in 12 files, `AutoYesToggle-instance-owner-4481-answer-<A>-reread-<R>.test.tsx`
+ * The rows run in 12 files, `AutoYesToggle-instance-owner-4481-tmux-answer-<A>-reread-<R>.test.tsx`
  * (#4833); the tables, the model and the harness are in the `.shared.tsx` file. Here:
  * the checks of the tables themselves, the named cases, and the check that the 12
  * files hold every row exactly once.

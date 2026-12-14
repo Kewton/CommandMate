@@ -592,8 +592,12 @@ export const at = (o: Obs[], label: string): Obs => {
 // The slices (#4833): one test file per (answer, reread)
 // ---------------------------------------------------------------------------
 
-export const SLICE_PREFIX = 'AutoYesToggle-instance-owner-4481-answer-';
-const SLICE_NAME = /^AutoYesToggle-instance-owner-4481-answer-([A-Za-z]+)-reread-([A-Za-z]+)\.test\.tsx$/;
+/**
+ * `tmux` に意味は無い。vitest は path のハッシュで shard を決めるので、散る語を選んだ。
+ * 変えるなら割り振りを計算し直す（#4833）。
+ */
+export const SLICE_PREFIX = 'AutoYesToggle-instance-owner-4481-tmux-answer-';
+const SLICE_NAME = /^AutoYesToggle-instance-owner-4481-tmux-answer-([A-Za-z]+)-reread-([A-Za-z]+)\.test\.tsx$/;
 
 interface Slice {
   answer: Answer;
@@ -691,6 +695,8 @@ export function registerSlice(): void {
     });
 
     it('the observed traces are not all the same (T5)', () => {
+      // The rows that ran are the rows of the table, read without `rowsOf` (#4833): a row dropped from rows1 is seen.
+      expect([...observed1.keys()].sort()).toEqual(ROWS1.filter((r) => r.answer === answer && r.reread === reread).map(rowName).sort());
       expect(observed1.size).toBe(rows1.length);
       assertVaried([...observed1.values()].map((o) => JSON.stringify(o)));
     });
@@ -761,6 +767,8 @@ export function registerSlice(): void {
       });
 
       it('T3: a stale shown entry is declared the same as an agreeing one — the product\'s observations are the same', () => {
+        // As in T5 of table 1: a row dropped from rows2 is seen.
+        expect([...observed2.keys()].sort()).toEqual(ROWS2.filter((r) => r.answer === answer && r.reread === reread).map(rowName).sort());
         expect(observed2.size).toBe(rows2.length);
         for (const r of rows2) {
           const twin = observed1.get(rowName({ ...r, shownEntry: 'agree' }));
