@@ -294,10 +294,11 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
  * The rule that closes a codex composer drawn between two rules (Issue #4837).
  *
  * Seen in a server log of codex-cli 0.174.0 and on one idle screen of 0.177.4
- * (2026-12-14, pane 200x1000); which version began it is not known. Both rules of that
- * screen had the same width and colour; other states are not measured: no blank row separates the composer from its footer, so the block reading of
- * {@link findCodexInputBox} found no composer, and the clear read the rule and
- * the footer as unsent text.
+ * (2026-12-14, pane 200x1000); which version began it is not known. Both rules of
+ * that screen had the same width and colour; other states are not measured. No blank
+ * row separates the composer from its footer, so the block reading of
+ * {@link findCodexInputBox} found no composer, and the clear read the rule and the
+ * footer as unsent text.
  *
  * ```text
  * ESC[38;2;128;128;128m────…────              ← opening rule, the pane's full width
