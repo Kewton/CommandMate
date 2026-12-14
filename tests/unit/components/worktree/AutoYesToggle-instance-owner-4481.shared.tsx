@@ -759,8 +759,9 @@ export function registerSlice(): void {
     });
   });
 
-  // reread=O has no row in table 2: nothing is registered, rather than checks on no rows.
-  if (rows2.length > 0) {
+  // reread=O is not on the axis of table 2, so its checks are not registered. Read from the
+  // axis, not from rows2: rows2 losing all its rows must fail the check, not remove it.
+  if ((T2_REREADS as readonly Reread[]).includes(reread)) {
     describe('AutoYesToggle (#4481): table 2 — the shown target reads its ON/OFF from `enabled`, not from its entry', () => {
       it.each(rows2.map((r) => [rowName(r), r] as const))('%s', async (_name, r) => {
         await checkRow(r, observed2);
