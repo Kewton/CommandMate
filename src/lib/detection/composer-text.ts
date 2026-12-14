@@ -54,7 +54,8 @@
  * codex was added in Issue #1890, because the pre-send clear that #1880 built
  * on top of this module is gated on the same reach and so was silently
  * claude-only: a codex composer with residual text still spliced that residual
- * into the next message. Its layout has no box at all — the composer is a
+ * into the next message. Its layout had no box at all (up to 0.167; newer ones
+ * draw a rule above and below, {@link findCodexRuleClosingRow}) — the composer is a
  * bottom-pinned run of rows introduced by `›` (U+203A), with the model/cwd
  * footer or a completion popup below it — so it is located by
  * {@link findCodexInputBox} rather than by claude's separator walk, which finds
@@ -251,6 +252,63 @@ function isBlankRow(line: string | undefined): boolean {
 }
 
 /**
+ * A horizontal rule codex draws above and below its composer: `\u2500` only,
+ * from column 0, eight or more. The colour is not read (it follows the theme).
+ */
+const CODEX_RULE = /^\u2500{8,}$/;
+
+/** How many footer rows may sit under the composer's closing rule (two measured, plus one). */
+const CODEX_RULE_FOOTER_MAX_ROWS = 3;
+
+/** Whether a raw pane row is one of the rules around codex's composer (Issue #4837). */
+export function isCodexRuleRow(line: string | undefined): boolean {
+  return line !== undefined && CODEX_RULE.test(stripAnsi(line).trimEnd());
+}
+
+/**
+ * The rule that closes a codex composer drawn between two rules (Issue #4837).
+ *
+ * Seen from codex-cli 0.174 on (measured on 0.177.4, 2026-12-14, pane
+ * 200x1000): no blank row separates the composer from its footer, so the block reading of
+ * {@link findCodexInputBox} found no composer, and the clear read the rule and
+ * the footer as unsent text.
+ *
+ * ```text
+ * ESC[38;2;128;128;128m────…────              ← opening rule, the pane's full width
+ * ESC[1mESC[39m›ESC[0m ESC[2mAsk Codex to do anythingESC[0m
+ * ESC[38;2;128;128;128m────…────              ← closing rule
+ *   GPT-6.2-Sol high · ~/…                    ← footer, two rows
+ *   ← for agents · ? for shortcuts
+ * ```
+ *
+ * The closing rule is the BOTTOM-MOST rule of the frame's last block, with at
+ * most {@link CODEX_RULE_FOOTER_MAX_ROWS} rows under it and no `\u203A` row among
+ * them. Not the first rule under the `\u203A` row: a typed row of `\u2500` would
+ * then close the box early and the text under it would read as an empty
+ * composer, which the next send splices into (#1880). For the same reason it
+ * must be as wide as the opening rule, so that a short typed row is not taken
+ * for the closing rule on a frame where the real one is not drawn (yet).
+ *
+ * @param rows - Captured pane lines, ANSI intact, down to the bottom of the frame
+ * @param firstRow - Index of the composer's `\u203A` row
+ * @returns The closing rule's index, or -1 when the row above `firstRow` is not a
+ *   rule or no rule closes the box — the caller then reads the frame as before
+ */
+export function findCodexRuleClosingRow(rows: string[], firstRow: number): number {
+  const opening = rows[firstRow - 1];
+  if (!isCodexRuleRow(opening)) return -1;
+  let end = rows.length - 1;
+  while (end >= 0 && isBlankRow(rows[end])) end--;
+  for (let i = end; i > firstRow && end - i <= CODEX_RULE_FOOTER_MAX_ROWS; i--) {
+    if (isCodexRuleRow(rows[i])) {
+      return stripAnsi(rows[i]).trimEnd().length === stripAnsi(opening).trimEnd().length ? i : -1;
+    }
+    if (isBlankRow(rows[i]) || isCodexComposerRow(rows[i])) return -1;
+  }
+  return -1;
+}
+
+/**
  * Whether one raw row is codex's composer line rather than a look-alike.
  *
  * codex puts `\u203A` at column 0 in three different places, and only one of them
@@ -404,7 +462,7 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
 /**
  * Locate codex's composer in a captured pane (Issue #1890).
  *
- * codex draws no box, so there is no separator pair to walk: the composer is a
+ * Up to 0.167 codex draws no box, so there is no separator pair to walk: the composer is a
  * run of non-blank rows whose first row is {@link isCodexComposerRow}, sitting
  * near the bottom of the frame under the model/cwd footer or a completion popup.
  * The search therefore walks the frame's trailing blank-row-delimited blocks
@@ -416,6 +474,13 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
  * blank row starts, which also means a composer holding a blank LINE is read
  * only down to it — that truncates the reported text but still reports
  * `content`, so the clear loop and the bar both still do the right thing.
+ *
+ * From 0.174 codex draws the composer between two rules with the footer directly
+ * under them (Issue #4837). A block that does not open with a composer row is
+ * therefore also searched for a rule with a composer row under it, closed by
+ * {@link findCodexRuleClosingRow}; that box runs to the closing rule, blank rows
+ * included. Each block gets both readings before the walk moves up: the echo of
+ * a sent message in a block above would otherwise be taken for the composer.
  *
  * @param lines - Captured pane lines, ANSI-bearing; trailing blank rows are tolerated
  * @returns The composer's row span, or null when no composer is on screen
@@ -435,6 +500,13 @@ export function findCodexInputBox(lines: string[]): CodexInputBox | null {
         firstRow: blockStart,
         lastRow: Math.min(blockEnd, blockStart + CODEX_INPUT_BOX_MAX_ROWS - 1),
       };
+    }
+
+    for (let first = blockEnd; first > blockStart; first--) {
+      if (!isCodexComposerRow(lines[first])) continue;
+      const closing = findCodexRuleClosingRow(lines, first);
+      if (closing < 0) continue;
+      return { firstRow: first, lastRow: Math.min(closing - 1, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
     }
 
     row = blockStart - 1;
@@ -675,6 +747,7 @@ export function extractLiveComposerText(rawCapture: string, cliToolId: string): 
  * from `firstRow` down to the frame's last block — codex's model / cwd footer —
  * blank rows included, under the same dim rule as {@link extractComposerText}.
  * When the composer's own block is the frame's last block it is read to the end.
+ * A composer between two rules is read to its closing rule (Issue #4837).
  *
  * Whether `firstRow` is the live composer — not a row left above a dialog — is
  * the caller's question; this only reads it.
@@ -683,6 +756,10 @@ export function extractLiveComposerText(rawCapture: string, cliToolId: string): 
  * @param firstRow - Index of a row {@link isCodexComposerRow} accepts
  */
 export function readCodexComposerFrom(lines: string[], firstRow: number): ComposerTextResult {
+  const closing = findCodexRuleClosingRow(lines, firstRow);
+  if (closing >= 0) {
+    return readComposerRegion(lines, { firstRow, lastRow: closing - 1, glyph: CODEX_PROMPT_GLYPH_PATTERN });
+  }
   let end = lines.length - 1;
   while (end >= 0 && isBlankRow(lines[end])) end--;
   let lastBlockStart = end;
