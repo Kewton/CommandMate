@@ -115,11 +115,8 @@ export const CONTENTS = {
 export type ContentId = keyof typeof CONTENTS;
 export const CONTENT_IDS = Object.keys(CONTENTS) as ContentId[];
 const contentOf = (id: ContentId): Content => CONTENTS[id];
-/** Contents with typed text, less the full-width column-0 rows: with the closing
- *  rule missing, such a row is the same bytes as a closing rule. */
-export const TYPED_CONTENT_IDS = CONTENT_IDS.filter(
-  (id) => contentOf(id).blankState === undefined && !id.endsWith('full-width') && id !== 'placeholder-column-0-rule'
-);
+/** Contents with typed text. */
+export const TYPED_CONTENT_IDS = CONTENT_IDS.filter((id) => contentOf(id).blankState === undefined);
 /** The typed text in full. */
 export const typedText = (id: ContentId): string => contentOf(id).typed.join('\n');
 
@@ -140,7 +137,11 @@ interface Shape {
 }
 const bounded = (over: Partial<Shape> = {}): Shape => ({ above: REPLY, top: rule(), bottom: rule(), footer: F, ...over });
 
-/** The composer is bounded by its two rules: the reading is the typed text. */
+/**
+ * The composer is bounded by its two rules: the reading is the typed text.
+ * `rule-plain` is the exception: a rule with neither colour nor dim is the same
+ * bytes as a typed row of `─`, so it bounds nothing ({@link expectedReadings}).
+ */
 export const BOUNDED_SHAPES = {
   'rule-bounded': bounded(),
   'nothing-above': bounded({ above: [] }),
@@ -156,6 +157,11 @@ export const BOUNDED_SHAPES = {
   'worked-for-above': bounded({ above: [PARTS.workedFor, ''] }),
   'worked-for-no-blank': bounded({ above: [PARTS.workedFor] }),
   'dialog-above': bounded({ above: [PARTS.dialogOption, PARTS.dialogOther, ''] }),
+  // The echo of a sent message touching the opening rule.
+  'echo-bold-no-blank': bounded({ above: [...REPLY, PARTS.echoBold] }),
+  'echo-dim-no-blank': bounded({ above: [...REPLY, PARTS.echoDim] }),
+  'plain-rule-in-conversation': bounded({ above: [...REPLY, dashes(200), 'more of the reply', ''] }),
+  'old-box-above': bounded({ above: [rule(), `${G} ${PARTS.placeholder}`, `${rule()}\u001b[0m`, '', ...REPLY] }),
   'footer-0': bounded({ footer: [] }),
   'footer-1': bounded({ footer: F.slice(0, 1) }),
   'footer-3': bounded({ footer: [...F, PARTS.extraFooter[0]] }),
@@ -173,7 +179,9 @@ export const SHAPE_IDS = [...(Object.keys(BOUNDED_SHAPES) as BoundedShapeId[]), 
 
 /**
  * No pair of rules bounds the composer (one is missing, too short, too far from
- * the bottom): the reading stays the one before #4837, never an empty composer.
+ * the bottom, not as wide as the other, not drawn in the same colour, or drawn
+ * without any; or a blank row lies under the closing one): where the composer ends
+ * is not known, so the frame is read to its end — never an empty composer.
  */
 export const UNBOUNDED_SHAPES = {
   'rule-width-7': bounded({ top: rule(7), bottom: rule(7) }),
@@ -181,6 +189,14 @@ export const UNBOUNDED_SHAPES = {
   'top-rule-only': bounded({ bottom: null }),
   'bottom-rule-only': bounded({ top: null }),
   'torn-no-closing-no-footer': bounded({ bottom: null, footer: [] }),
+  'rule-widths-differ-wider-closing': bounded({ top: rule(100) }),
+  'rule-widths-differ-narrower-closing': bounded({ bottom: rule(100) }),
+  'rule-colours-differ': bounded({ bottom: rule(200, '\u001b[38;2;200;200;200m') }),
+  'rule-colour-and-dim': bounded({ bottom: `\u001b[0m${rule(200, '\u001b[2m')}\u001b[0m` }),
+  'rule-plain-opening': bounded({ top: rule(200, '') }),
+  'rule-plain-closing': bounded({ bottom: `\u001b[0m${dashes(200)}` }),
+  'rule-plain-no-closing': bounded({ top: rule(200, ''), bottom: null }),
+  'blank-row-under-closing': bounded({ footer: ['', ...F] }),
 } satisfies Record<string, Shape>;
 export type UnboundedShapeId = keyof typeof UNBOUNDED_SHAPES;
 export const UNBOUNDED_SHAPE_IDS = Object.keys(UNBOUNDED_SHAPES) as UnboundedShapeId[];
@@ -192,6 +208,8 @@ export const UNBOUNDED_CONTENT_IDS: ContentId[] = [
   'starts-on-row-2',
   'indented-rule',
   'column-0-rule',
+  'column-0-rule-full-width',
+  'placeholder-column-0-rule',
 ];
 
 /** Put a frame together; `padding` blank rows below it, as in a pane taller than its text. */
@@ -228,6 +246,14 @@ function reading(content: ContentId, typed: readonly string[]): Reading {
 export function expectedReadings(row: Record<string, unknown>): Readings {
   const { shape, content } = row as { shape: ShapeId; content: ContentId };
   const { typed } = contentOf(content);
+  // A colourless pair bounds nothing (PM, 2026-12-14): the extractor finds no box, and
+  // the clear reads to the end of the frame, rule and footer included — an empty
+  // composer is refused on such a theme, as it was before #4837.
+  if (shape === 'rule-plain') {
+    const none: Reading = { state: 'no_composer', text: '' };
+    const all = [...typed, dashes(200), ...PARTS.footerPlain].join('\n');
+    return { extract: none, live: none, clear: { state: 'content', text: all.slice(0, 2000) } };
+  }
   // Five paragraphs put the `›` row above the four blocks the extractor looks
   // through, in either layout; the clear reads on from the `›` row itself.
   if (content === 'five-paragraphs') {
@@ -242,14 +268,17 @@ export function expectedReadings(row: Record<string, unknown>): Readings {
   return { extract: read, live: read, clear: read };
 }
 
-/** What the clear answers for a composer no pair of rules bounds — unchanged by #4837. */
+/** What the clear answers for a composer no pair of rules bounds: everything down to the end of the frame. */
 export function expectedUnbounded(row: Record<string, unknown>): Reading {
   const { shape, content } = row as { shape: UnboundedShapeId; content: ContentId };
   const s: Shape = UNBOUNDED_SHAPES[shape];
   const { typed, blankState } = contentOf(content);
   const below = [
-    ...(s.bottom === null ? [] : [dashes(s.bottom.length - PARTS.ruleSgr.length)]),
-    ...s.footer.map((_, i) => [...PARTS.footerPlain, 'probe status row one', 'probe status row two'][i]),
+    // A dim rule is not text; its row is still there.
+    ...(s.bottom === null ? [] : [s.bottom.includes('\u001b[2m') ? '' : dashes([...s.bottom].filter((ch) => ch === '─').length)]),
+    ...s.footer.map((row) =>
+      row === '' ? '' : [...PARTS.footerPlain, 'probe status row one', 'probe status row two'][[...F, ...PARTS.extraFooter].indexOf(row)]
+    ),
   ];
   // Nothing typed and nothing below it: not vouched for, so not "empty" either.
   if (below.length === 0 && blankState !== undefined) return { state: 'no_composer', text: '' };

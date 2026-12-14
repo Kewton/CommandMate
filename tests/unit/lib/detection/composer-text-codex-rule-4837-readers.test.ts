@@ -87,6 +87,11 @@ describe('Issue #4837: the clear', () => {
 
   it.each(SHAPES)('an empty composer is cleared with no key sent (%s)', async (shape) => {
     const { result, keys } = await run([frameOf(shape, 'placeholder')]);
+    if (shape === 'rule-plain') {
+      // Refused, as before #4837: a rule without colour or dim cannot be told from typed `─`.
+      expect(result).toMatchObject({ cleared: false, passes: 12, state: 'content' });
+      return;
+    }
     expect(result).toEqual({ cleared: true, passes: 0, state: 'ghost', remainingText: '', discardedText: '' });
     expect(keys).toBe('');
   });
@@ -168,6 +173,12 @@ describe('Issue #4837: the reads around Enter', () => {
     }
   );
 
+  it('the echo of the last message touching the opening rule is not read as the composer', () => {
+    const frame = frameOf('echo-bold-no-blank', 'one-line');
+    expect(classifyPasteLanded(frame, 'codex', 'hello world')).toBe('landed');
+    expect(codexComposerShowsWholeBody(frame, 'hello world', SPEC)).toBe(true);
+  });
+
   it('part of the body is pasting, the body plus more is a mismatch', () => {
     const body = typedText('multi-line');
     expect(classifyPasteLanded(buildFrame('rule-bounded', [`${PARTS.glyph} first line`]), 'codex', body)).toBe('pasting');
@@ -199,6 +210,12 @@ describe('Issue #4837: the reads around Enter', () => {
     const read = readSubmitComposer(frame, 'codex', SPEC.reader, lines, lines.slice(-VERIFY_WINDOW_LINES), 'a body');
     expect(read).toMatchObject({ kind: 'text', outsideWindow: true });
     expect((read as { region: string }).region).not.toContain('for agents');
+    expect(classifySubmitWithRule(frame, 'codex', 'a body')).toEqual({ state: 'indeterminate', rule: 'F-outside' });
+  });
+
+  it('the same with a blank second row: the `›` row alone is not read as an empty composer', () => {
+    const typed = Array.from({ length: 5 }, (_, i) => ['', `  stray ${i} a`, `  stray ${i} b`, `  stray ${i} c`]).flat();
+    const frame = buildFrame('rule-bounded', [PARTS.glyph, ...typed]);
     expect(classifySubmitWithRule(frame, 'codex', 'a body')).toEqual({ state: 'indeterminate', rule: 'F-outside' });
   });
 
