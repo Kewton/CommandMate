@@ -297,6 +297,7 @@ describe('Issue #4837: the colour of a rule may be set on an earlier row', () =>
   it.each([
     ['the row above', [`${PARTS.ruleSgr}grey text`]],
     ['three rows above, a reset before it', ['\u001b[2mdim\u001b[0m', `${PARTS.ruleSgr}grey text`, 'grey text', '']],
+    ['two rows above, a row that resets only its bold between', [`${PARTS.ruleSgr}grey text`, '\u001b[1mbold\u001b[22m']],
     ['on a row that also resets, after the reset', [`\u001b[2mdim\u001b[0m ${PARTS.ruleSgr}grey text`]],
   ])('an idle box whose opening rule has no SGR of its own (%s)', (_name, above) => {
     expect(read([...above, TYPED_RULE, PLACEHOLDER, GREY, ...FOOTER])).toEqual({ state: 'ghost', text: '' });
