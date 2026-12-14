@@ -1,0 +1,25 @@
+{
+  "_origin": "SYNTHETIC. Bottom rows: the SGR of the 2026-12-14 12:23 JST capture-pane -p -e reading of a live codex (transcribed, no raw bytes kept); the rule is spelled out to the pane's 200 columns and the cwd is replaced. See README.md.",
+  "ruleSgr": "\u001b[38;2;128;128;128m",
+  "ruleWidth": 200,
+  "glyph": "\u001b[1m\u001b[39m\u203a\u001b[0m",
+  "placeholder": "\u001b[2mAsk Codex to do anything\u001b[0m",
+  "footer": [
+    "  \u001b[38;2;246;226;183mGPT-6.2-Sol high\u001b[39m \u00b7 \u001b[38;2;171;223;167m~/work/probe-repo\u001b[39m",
+    "  \u001b[1m\u2190\u001b[0m for agents \u00b7 \u001b[1m?\u001b[0m for shortcuts"
+  ],
+  "footerPlain": [
+    "GPT-6.2-Sol high \u00b7 ~/work/probe-repo",
+    "\u2190 for agents \u00b7 ? for shortcuts"
+  ],
+  "extraFooter": [
+    "  probe status row one",
+    "  probe status row two"
+  ],
+  "echoBold": "\u001b[1m\u203a \u001b[0msent message body",
+  "echoDim": "\u001b[1;2m\u203a \u001b[0msent message body",
+  "reply": "\u001b[2m\u2022 \u001b[0mreply",
+  "workedFor": "\u001b[2m\u2500 Worked for 17s \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[0m",
+  "dialogOption": "\u001b[1m\u001b[38;5;6m\u203a 1. Yes, proceed (y)\u001b[0m",
+  "dialogOther": "  2. No, and tell Codex what to do differently (esc)"
+}
