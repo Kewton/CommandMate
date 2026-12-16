@@ -1,6 +1,7 @@
 /**
  * Issue #4842: `next build` type-checks only product code via tsconfig.build.json,
  * while the CI Type Check keeps the root tsconfig.json scope.
+ * 範囲はうっかりの変更。意図的な難読化（引用符で包んだ echo など）は範囲外
  *
  * @vitest-environment node
  */
@@ -21,20 +22,27 @@ const PACKAGE_JSON_PATH = path.join(REPO_ROOT, 'package.json');
 const requireRepo = createRequire(PACKAGE_JSON_PATH);
 
 interface NextConfigWithTypescript {
-  distDir?: string;
-  typescript?: { tsconfigPath?: string; ignoreBuildErrors?: boolean };
+  distDir?: unknown;
+  typescript?: { tsconfigPath?: unknown; ignoreBuildErrors?: unknown };
 }
 
 function repoNextConfig(): NextConfigWithTypescript {
   return requireRepo('./next.config.js') as NextConfigWithTypescript;
 }
 
-function distDirOf(config: NextConfigWithTypescript): string {
-  return config.distDir ?? '.next';
-}
-
-function nextDistDir(): string {
-  return distDirOf(repoNextConfig());
+function nextConfigViolations(config: NextConfigWithTypescript): string[] {
+  const violations: string[] = [];
+  if ('distDir' in config) {
+    violations.push('next.config.js must not set distDir');
+  }
+  if (config.typescript?.tsconfigPath !== 'tsconfig.build.json') {
+    violations.push('typescript.tsconfigPath must be "tsconfig.build.json"');
+  }
+  const ignoreBuildErrors = config.typescript?.ignoreBuildErrors;
+  if (ignoreBuildErrors !== undefined && ignoreBuildErrors !== false) {
+    violations.push('typescript.ignoreBuildErrors must be absent or false');
+  }
+  return violations;
 }
 
 const tempDirs: string[] = [];
@@ -237,78 +245,72 @@ describe('Issue #4842 T3: shared compilerOptions via extends (acceptance 5)', ()
   });
 });
 
-async function runNextWriteConfigurationDefaults(
-  buildPath: string,
-  distDir: string,
-): Promise<void> {
-  await writeConfigurationDefaults(ts, buildPath, false, true, distDir, false);
+async function writeConfigurationDefaultsOutcome(
+  buildConfig: Record<string, unknown>,
+): Promise<{ buildChanged: boolean; parentChanged: boolean }> {
+  const dir = makeTempDir();
+  const parentPath = path.join(dir, 'tsconfig.json');
+  const buildPath = path.join(dir, 'tsconfig.build.json');
+  fs.copyFileSync(TSCONFIG_PATH, parentPath);
+  fs.writeFileSync(buildPath, JSON.stringify(buildConfig, null, 2) + '\n');
+  const beforeBuild = fs.readFileSync(buildPath);
+  const beforeParent = fs.readFileSync(parentPath);
+
+  await writeConfigurationDefaults(ts, buildPath, false, true, '.next', false);
+
+  return {
+    buildChanged: !fs.readFileSync(buildPath).equals(beforeBuild),
+    parentChanged: !fs.readFileSync(parentPath).equals(beforeParent),
+  };
+}
+
+function copiedBuildConfig(): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(readRawConfig(BUILD_TSCONFIG_PATH))) as Record<string, unknown>;
 }
 
 describe('Issue #4842 T4: next build does not rewrite tsconfig.build.json (acceptance 5)', () => {
+  it('next.config.js has no distDir so next build uses the default .next', () => {
+    expect(nextConfigViolations(repoNextConfig())).toEqual([]);
+  });
+
+  it('control: a copy of next.config.js with distDir set is rejected', () => {
+    const config = { ...repoNextConfig(), distDir: 'build-output' };
+    expect(nextConfigViolations(config)).not.toEqual([]);
+  });
+
   it('leaves tsconfig.build.json byte-for-byte unchanged', async () => {
-    const dir = makeTempDir();
-    const parentPath = path.join(dir, 'tsconfig.json');
-    fs.copyFileSync(TSCONFIG_PATH, parentPath);
-    const buildPath = path.join(dir, 'tsconfig.build.json');
-    fs.copyFileSync(BUILD_TSCONFIG_PATH, buildPath);
-    const beforeBuild = fs.readFileSync(buildPath);
-    const beforeParent = fs.readFileSync(parentPath);
+    const outcome = await writeConfigurationDefaultsOutcome(copiedBuildConfig());
 
-    await runNextWriteConfigurationDefaults(buildPath, nextDistDir());
-
-    expect(fs.readFileSync(buildPath).equals(beforeBuild)).toBe(true);
-    expect(fs.readFileSync(parentPath).equals(beforeParent)).toBe(true);
+    expect(outcome.buildChanged).toBe(false);
+    expect(outcome.parentChanged).toBe(false);
   }, 30_000);
 
   it('control: a copy missing .next/types/**/*.ts in include is rewritten', async () => {
-    const dir = makeTempDir();
-    fs.copyFileSync(TSCONFIG_PATH, path.join(dir, 'tsconfig.json'));
-    const buildPath = path.join(dir, 'tsconfig.build.json');
-    const raw = readRawConfig(BUILD_TSCONFIG_PATH);
-    const include = Array.isArray(raw.include) ? (raw.include as unknown[]) : [];
-    fs.writeFileSync(
-      buildPath,
-      JSON.stringify({ ...raw, include: include.filter((entry) => entry !== '.next/types/**/*.ts') }, null, 2) +
-        '\n',
-    );
-    const before = fs.readFileSync(buildPath);
+    const buildConfig = copiedBuildConfig();
+    const include = Array.isArray(buildConfig.include) ? (buildConfig.include as unknown[]) : [];
+    buildConfig.include = include.filter((entry) => entry !== '.next/types/**/*.ts');
 
-    await runNextWriteConfigurationDefaults(buildPath, nextDistDir());
+    const outcome = await writeConfigurationDefaultsOutcome(buildConfig);
 
-    expect(fs.readFileSync(buildPath).equals(before)).toBe(false);
-  }, 30_000);
-
-  it('control: a custom distDir rewrites tsconfig.build.json', async () => {
-    const dir = makeTempDir();
-    fs.copyFileSync(TSCONFIG_PATH, path.join(dir, 'tsconfig.json'));
-    const buildPath = path.join(dir, 'tsconfig.build.json');
-    fs.copyFileSync(BUILD_TSCONFIG_PATH, buildPath);
-    const before = fs.readFileSync(buildPath);
-    const distDir = distDirOf({ distDir: 'build-output' });
-    expect(distDir).toBe('build-output');
-
-    await runNextWriteConfigurationDefaults(buildPath, distDir);
-
-    expect(fs.readFileSync(buildPath).equals(before)).toBe(false);
+    expect(outcome.buildChanged).toBe(true);
   }, 30_000);
 });
 
-function scriptSegments(script: string): string[] {
-  return script.split('&&').map((segment) => segment.trim());
-}
-
-function buildScriptViolations(scripts: Record<string, string>): string[] {
+function buildScriptViolations(scripts: Record<string, unknown>): string[] {
   const violations: string[] = [];
-  if (!scriptSegments(scripts.prepublishOnly ?? '').includes('npm run build:all')) {
-    violations.push('prepublishOnly must run "npm run build:all" as its own && segment');
-  }
-  if (!scriptSegments(scripts['build:all'] ?? '').includes('npm run build')) {
-    violations.push('build:all must run "npm run build" as its own && segment');
-  }
-  const buildSegments = scriptSegments(scripts.build ?? '');
-  if (buildSegments.length !== 1 || buildSegments[0] !== 'NODE_ENV=production next build') {
+  if (scripts.prepublishOnly !== 'npm run build:all') {
     violations.push(
-      `build must be "NODE_ENV=production next build" with no overrides (got "${scripts.build ?? ''}")`,
+      `prepublishOnly must equal "npm run build:all" (got ${JSON.stringify(scripts.prepublishOnly)})`,
+    );
+  }
+  if (scripts['build:all'] !== 'npm run build && npm run build:cli && npm run build:server') {
+    violations.push(
+      `build:all must equal "npm run build && npm run build:cli && npm run build:server" (got ${JSON.stringify(scripts['build:all'])})`,
+    );
+  }
+  if (scripts.build !== 'NODE_ENV=production next build') {
+    violations.push(
+      `build must equal "NODE_ENV=production next build" (got ${JSON.stringify(scripts.build)})`,
     );
   }
   return violations;
@@ -316,9 +318,27 @@ function buildScriptViolations(scripts: Record<string, string>): string[] {
 
 describe('Issue #4842 T5: next.config.js and prepublishOnly use tsconfig.build.json (acceptance 6, INV-2)', () => {
   it('next.config.js sets typescript.tsconfigPath and does not ignore build errors', () => {
-    const config = requireRepo('./next.config.js') as NextConfigWithTypescript;
+    const config = repoNextConfig();
+    expect(nextConfigViolations(config)).toEqual([]);
     expect(config.typescript?.tsconfigPath).toBe('tsconfig.build.json');
-    expect(config.typescript?.ignoreBuildErrors).not.toBe(true);
+  });
+
+  it('control: ignoreBuildErrors "true" is rejected', () => {
+    const base = repoNextConfig();
+    const config = { ...base, typescript: { ...base.typescript, ignoreBuildErrors: 'true' } };
+    expect(nextConfigViolations(config)).not.toEqual([]);
+  });
+
+  it('control: ignoreBuildErrors 1 is rejected', () => {
+    const base = repoNextConfig();
+    const config = { ...base, typescript: { ...base.typescript, ignoreBuildErrors: 1 } };
+    expect(nextConfigViolations(config)).not.toEqual([]);
+  });
+
+  it('control: ignoreBuildErrors true is rejected', () => {
+    const base = repoNextConfig();
+    const config = { ...base, typescript: { ...base.typescript, ignoreBuildErrors: true } };
+    expect(nextConfigViolations(config)).not.toEqual([]);
   });
 
   it('prepublishOnly reaches a bare next build through build:all -> build', () => {
@@ -348,6 +368,18 @@ describe('Issue #4842 T5: next.config.js and prepublishOnly use tsconfig.build.j
       buildScriptViolations({
         ...pkg.scripts,
         prepublishOnly: 'echo npm run build:all',
+      }),
+    ).not.toEqual([]);
+  });
+
+  it('control: a prepublishOnly that echoes a quoted build:all chain is rejected', () => {
+    const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    expect(
+      buildScriptViolations({
+        ...pkg.scripts,
+        prepublishOnly: "echo 'head && npm run build:all && tail'",
       }),
     ).not.toEqual([]);
   });
