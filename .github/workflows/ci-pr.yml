@@ -135,7 +135,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -155,7 +155,7 @@ jobs:
     name: orchestrate.md size check
     # [self-hosted] See `claudemd-size` above: self-hosted, except for a pull
     # request opened from a fork, which falls back to `ubuntu-latest`.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # same shape as claudemd-size (one stat of one file); floor of the policy
     steps:
       - name: Checkout
@@ -179,7 +179,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -208,7 +208,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -245,7 +245,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 0.3s locally over 128 route entries; floor of the policy
     steps:
       - name: Checkout
@@ -370,7 +370,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 0.7m median / 0.9m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -505,7 +505,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 1.0m median / 1.1m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -559,7 +559,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -638,7 +638,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 2.1m median / 2.4m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -701,7 +701,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # [Issue #4308] Two shards, each with its OWN dev webServer. One server for the whole suite
     # peaked at 6462MB of an 8240MB heap (78.4%, develop push run 43440870882), and the peak sat
     # at the end of the run: dev-mode compiles accumulate. Splitting the suite halves the routes
@@ -961,7 +961,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 2.3m median / 2.5m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -1026,7 +1026,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10 # measured 0.5m median / 0.8m max (n=12); floor of the policy
     steps:
       - name: Checkout
