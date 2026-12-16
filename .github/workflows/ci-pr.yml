@@ -135,7 +135,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -155,7 +155,7 @@ jobs:
     name: orchestrate.md size check
     # [self-hosted] See `claudemd-size` above: self-hosted, except for a pull
     # request opened from a fork, which falls back to `ubuntu-latest`.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # same shape as claudemd-size (one stat of one file); floor of the policy
     steps:
       - name: Checkout
@@ -179,7 +179,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -208,7 +208,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -245,7 +245,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.3s locally over 128 route entries; floor of the policy
     steps:
       - name: Checkout
@@ -370,7 +370,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.7m median / 0.9m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -505,7 +505,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 1.0m median / 1.1m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -550,7 +550,7 @@ jobs:
         run: npx tsc --noEmit
 
   test-unit:
-    name: Unit Tests (shard ${{ matrix.shard }}/4)
+    name: Unit Tests (shard ${{ matrix.shard }}/8)
     # [self-hosted] This repository's ephemeral self-hosted runners (labels:
     # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
     # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
@@ -559,11 +559,11 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     # [Issue #2638] 1 shard の見込みは 4〜5 分。実測前の暫定値（実測後に `max x 2, floor 10` で見直す）
     # [Issue #4624] 実測 17.7〜19.8 分で 20 分の時間切れが 2 回。人の決定で 30（E2E と同じ）
     timeout-minutes: 30
@@ -606,8 +606,15 @@ jobs:
         timeout-minutes: 5
         run: npm ci --no-audit
 
+      # [Issue #4853 trial 2] runner diagnostics, once (shard 1 only). Not for merge.
+      - name: Runner diagnostics (trial)
+        if: matrix.shard == 1
+        timeout-minutes: 2
+        run: |
+          uname -m; head -2 /etc/os-release; nproc; free -g; bash --version | head -1; ls --version | head -1; ln --version | head -1; ps --version; readlink -f "$(command -v ln)"
+
       - name: Run unit tests
-        run: npm run test:unit -- --shard=${{ matrix.shard }}/4
+        run: npm run test:unit -- --shard=${{ matrix.shard }}/8
         env:
           CI: 'true'
           NODE_OPTIONS: '--max-old-space-size=6144'
@@ -638,7 +645,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 2.1m median / 2.4m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -701,7 +708,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     # [Issue #4308] Two shards, each with its OWN dev webServer. One server for the whole suite
     # peaked at 6462MB of an 8240MB heap (78.4%, develop push run 43440870882), and the peak sat
     # at the end of the run: dev-mode compiles accumulate. Splitting the suite halves the routes
@@ -961,7 +968,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 2.3m median / 2.5m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -1026,7 +1033,7 @@ jobs:
     # The fallback keeps the full CI verdict on outside contributions without
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.5m median / 0.8m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -1094,3 +1101,50 @@ jobs:
           rc=$?
           set -e
           node scripts/check-npm-audit.mjs "$RUNNER_TEMP/npm-audit.json" "$rc" --level=critical
+
+  # [Issue #4853 trial 2] OS vs CPU split: the 13 lock test files that went red on
+  # ubuntu-latest (26.04 x64), here on x64 ubuntu-24.04. Not a required check
+  # (not in test-unit-result's needs). Not for merge.
+  lock-probe-x64:
+    name: Lock probe (x64 ubuntu-24.04, trial)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+
+      - name: Install dependencies
+        timeout-minutes: 5
+        run: npm ci --no-audit
+
+      - name: Runner diagnostics (trial)
+        timeout-minutes: 2
+        run: |
+          uname -m; head -2 /etc/os-release; nproc; free -g; bash --version | head -1; ls --version | head -1; ln --version | head -1; ps --version; readlink -f "$(command -v ln)"
+
+      - name: Run the 13 lock test files
+        run: >-
+          npx vitest run
+          tests/unit/verification/lock-bash-fault-gaps-4559.test.ts
+          tests/unit/skills/cmate-verify/verify-run-holder-group-4288.test.ts
+          tests/unit/verification/lock-bash-fault-table-4559.test.ts
+          tests/unit/lib/agent-health/run-lock-machine-lock-4288.test.ts
+          tests/unit/verification/machine-lock-invariants-4277.test.ts
+          tests/unit/verification/lock-bash-fault-ticket-list-4559.test.ts
+          tests/unit/verification/lock-bash-fault-observe-4559.test.ts
+          tests/unit/verification/lock-bash-generation-table-4559.test.ts
+          tests/unit/verification/machine-lock-owner-atomic-4288.test.ts
+          tests/unit/scripts/agent-health/supervisor-lock-machine-lock-4288.test.ts
+          tests/unit/scripts/agent-health/product-supervisor-3312.test.ts
+          tests/unit/scripts/uat/cleanup-owner-4683.test.ts
+          tests/unit/verification/lock-release-invariant-4288.test.ts
+        env:
+          CI: 'true'
+          NODE_ENV: test
+          NODE_OPTIONS: '--max-old-space-size=6144'
