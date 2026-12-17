@@ -10,6 +10,9 @@ const nextConfig = {
     NEXT_PUBLIC_APP_VERSION: packageJson.version,
   },
   reactStrictMode: true,
+  typescript: {
+    tsconfigPath: 'tsconfig.build.json',
+  },
   // Issue #671: Do not auto-redirect /proxy/<prefix>/ → /proxy/<prefix>.
   // Streamlit and similar upstreams require the trailing slash form when
   // baseUrlPath is set, so suppressing the 308 redirect keeps those apps
