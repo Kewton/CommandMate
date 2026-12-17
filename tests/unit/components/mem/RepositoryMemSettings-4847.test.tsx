@@ -92,7 +92,7 @@ type Responder = () => Reply | Promise<Reply>;
 let writes: Write[];
 let responders: Responder[];
 let modeGets: number;
-let onSaved: ReturnType<typeof vi.fn>;
+let onSaved: ReturnType<typeof vi.fn<() => void>>;
 
 const REPO: RepositoryListItem = { id: RID, name: 'app', displayName: null, path: '/repos/app', enabled: true, visible: true, worktreeCount: 1 };
 const json = (status: number, body: unknown) => ({ ok: status < 300, status, json: async () => body }) as Response;
@@ -101,7 +101,7 @@ beforeEach(() => {
   writes = [];
   responders = [];
   modeGets = 0;
-  onSaved = vi.fn();
+  onSaved = vi.fn<() => void>();
   vi.spyOn(repositoryApi, 'list').mockResolvedValue({ success: true, repositories: [REPO] } as never);
   global.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);

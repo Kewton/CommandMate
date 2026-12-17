@@ -208,7 +208,7 @@ describe('[#4847] the draft is replaced by an answer only through alignDraft (co
   });
 
   it('negative ①: setRules(result.settings.rules) added in the success branch is a copy', () => {
-    const report = throughTempFile(mutated('if (result.ok) {', 'setRules(result.settings.rules);'));
+    const report = throughTempFile(mutated("setSaveState('saved');", 'setRules(result.settings.rules);'));
     expect(report.copies.length).toBeGreaterThan(0);
     expect(report.copies.join('\n')).toMatch(/settle/);
   });
@@ -221,7 +221,7 @@ describe('[#4847] the draft is replaced by an answer only through alignDraft (co
   });
 
   it('negative ③: an alias (const put = setRules; put(...)) is a copy', () => {
-    const report = throughTempFile(mutated('if (result.ok) {', 'const put = setRules;\nput(result.settings.rules);'));
+    const report = throughTempFile(mutated("setSaveState('saved');", 'const put = setRules;\nput(result.settings.rules);'));
     expect(report.copies.join('\n')).toMatch(/settle/);
   });
 });
