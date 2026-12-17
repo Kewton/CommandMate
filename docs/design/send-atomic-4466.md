@@ -1,7 +1,8 @@
 # 1 つの送信の操作の書き込みを 1 要求で確定し、方針で断られたら何も残さない（Issue #4466）設計
 
 - 段: 設計（この文書だけ）。コード・DB・試験は書かない。実装は Sprint 9。人の決定（§8.1、11-19、mem 91b25c73）を受けて始める。#4473（`send.ts`・`send-request.ts`）と #4420（`relay-service.ts`）のマージの後に始める（`pm-plan-s8.md` の直列）
-- 版: 第 3.2 版（2026-12-10、PR-D。基準は develop `9714a0e68`）。第 3.1 版は 2026-11-19、イネーブラー claude-5
+- 版: 第 3.3 版（2026-12-17、docs だけ。基準は develop `8bf4b20c4`）。第 3.2 版は 2026-12-10（PR-D、基準 `9714a0e68`）。第 3.1 版は 2026-11-19、イネーブラー claude-5
+  - 第 3.3 版（2026-12-17）: PM の決定 12-17（Issue #4466 のコメント。U4=(a)・U5=(b')・U7=(a)・Z2=(a)・照合 P16=(a)・照合 P17=(a)。§8.3 の範囲で、公開の契約の変更なし＝人への伺いなし）を反映した（§8.3）。案と根拠は `workspace/orchestration/runs/2026-12-17/s20/enabler-4466-decisions.md`（claude-5）、develop `8bf4b20c4` との照合は同じ場所の `enabler-4466-design-recheck.md`（claude-6、照合 P11〜P19）。名前・行番号・例の型の食い違い（照合 P11・P12・P14・P15）と、引用の誤り 1 つ（§5.1 C3b の exit 31 の根拠）を直した。変えた箇所には〔第 3.3 版〕の印をつけた。筆者は claude-5（第 1〜3.1 版の筆者）なので、この版の確かめは筆者以外のイネーブラーが行う
   - 第 3.2 版（2026-12-10、PR-D）: 人の答え 12-10（PM 経由「推奨で進めて」）で、S2 (a) の宛先の食い違いの exit を 31 の流用（H1、人の決定 11-19）から 34（#4534 の `SendTargetExitCode.CHANGED`）に置き換え、応答の code を #4534 の `SEND_TARGET_CHANGED` に揃えた（PM 12-10）。「今」の記述を develop `9714a0e68` に照らし直した（照合 Z1〜Z8。§1.2）。設計の決定の中身（案 A・I1〜I10・S0〜S4・H2〜H6・U1〜U3）は Z1・Z2 の照合のほかは変えていない。Z2: S4・I6 の「送っていなければ」を #4535 に合わせて証明つきの `not_sent` と読んだ（戻す場合が狭まる読み。PM の確認を取る）。名簿の版（`expect.rosterRevision`）の食い違いは今までどおり 409 `roster_changed`・exit 31 で、34 にするのは宛先の食い違いだけ。新しい未確定は §8.3 の U4・U5・U7（S4 の relay の取り消しは第 3.1 版の決定のままで、develop との食い違いの事実だけを §8.3 の注に書いた）
   - PR1a の更新（2026-11-21）: 「今」の記述 7 か所を develop `d21e23870`（#4449・#4496・#4498 の後）に合わせて直し、PR1b の前に決める未確定を §8.3 に一覧した。設計の決定は変えていない
   - PR1a r1（2026-11-21）: PR1a のレビュー 2 本（`s9/review-4466-pr1a-codex.md`・`review-4466-pr1a-opus.md`）の処分。K1 の「今」を戻し、端の解決の失敗を条件ごとに分け、旧案（既存の作成は fallback・新しい `resolveRelaySessionStrict`）に履歴の印をつけ、§1 の表の行番号を #4128 と PR1a の後に直し、§4.2 に PR1a の到達点を書き、U2 の根拠を限定した
@@ -13,6 +14,7 @@
   - 第 1 版: `67ff60445`
 - 基準: develop `b8f6e33b8`（v0.53.0）。行番号はこの版のもの。「事実」は file:line、「見立て」「未確認」は明記する
   - 第 3.2 版で書いた・出し直した行番号（§1 の表、§1.2、「第 3.2 版」の印のある箇所）は develop `9714a0e68` のもの。それ以外の行番号は書いた版のままで、`9714a0e68` では未確認
+  - 〔第 3.3 版〕この印のある箇所の行番号は develop `8bf4b20c4` のもの。`9714a0e68` から `8bf4b20c4` までに、この設計が引く経路（`src/cli`・`src/app`・`src/lib/{session,relay,mem,db,security,polling,send-outcome,agent-roles,verification,tasks}`）の src の差分は 0 行（照合 1-1）なので、第 3.2 版の行番号も `8bf4b20c4` でそのまま当たる
 - 正: Issue #4466 の本文（背景・原因の読み・やること・不変条件 I1/I2・表の試験）
 - 材料:
   - `workspace/orchestration/runs/2026-11-18/review-4449-1.md`・`review-4449-3-codex.md`・`repro-4449-codex.md`・`lead-return-s7-a.md`
@@ -113,6 +115,8 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | Z7 | #4775 PR2（#4785 `093071623`）・#4610（#4773 `93232b95d`） | `send --model` が停止中の OpenCode V2 の新しい起動に効く（`src/lib/cli-tools/opencode-v2-model.ts`）。`defersAutoYes` は claude と opencode-v2 を後回しにしない（`src/cli/commands/send-action-support.ts:84-86`）。動いている会話への `--model` は 400 `model_refused`（`send/send-request.ts:133`）。brief の `decline` で止まっている instance へ送ると、route 自身の起動が開いた行を後継にして 1 回で届ける（`send/route.ts:570`） | §6.1 の `--model` と brief の軸の値（§6.1）。K2（`--model --auto-yes`）は opencode-v2 では起きない（後回しにしないので。読み） |
 | Z8 | #4128（#4539 `fe1ca3599`） | `send.ts` の action は `send-*.ts`（`send-action-support.ts`・`send-auto-yes.ts`・`send-contract.ts`・`send-messages.ts`・`send-model-refusal.ts`・`send-roster.ts`・`send-validation.ts`・`send-write-policy.ts`）に分かれている | §1 の表の file:line を出し直した。分割は `d21e23870` の前で、第 3.1 版の表も分割の後の行だった。ずれはその後の #4534・#4535・#4775 による |
 
+〔第 3.3 版〕develop `8bf4b20c4` との照合（claude-6、`enabler-4466-design-recheck.md` の 1 節）: `9714a0e68` 以後に src で変わったのは S3 の中（#4837 の打鍵の後の入力欄の読み、#4775 の OpenCode V2 の起動）と slash の一覧だけで、S0〜S2・I1〜I10・案 A の前提は崩れていない。名前・行番号・例の型の 4 か所（照合 P11・P12・P14・P15）をこの版で直した。PR0（`5cfb58d33`、#4816）・PR1a（#4543）・PR-D（`945542ba8`、#4815）はマージ済み（§7）
+
 ---
 
 ## 2. 不変条件
@@ -120,7 +124,7 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | # | 不変条件 | 守る場所 |
 |---|---|---|
 | **I1** | 方針（tool-policy・relay の規則 0・Auto-Yes の方針）で断られる操作は、どの組み合わせ・どの起点・どの割り込みでも、次のどれも残さない: タスクの行・名簿の行・ロールの設定・relay の行と transcript の system line・mem の項目・incarnation の行・環境の基準のファイル・grant・ポーラー・プロセスの起動・打鍵。CLI は exit 33 で終わり、stderr の 1 行目は理由、stdout は空 | §4.2 S2・S3 の頭 |
-| **I2** | 判定した値でそのまま実行する。宛先（instance と tool）・relay の両端・起点は、S2 で 1 回だけ決める。S3 はそれを読み直さず、持ち回る | §4.2・§4.4 |
+| **I2** | 判定した値でそのまま実行する。宛先（instance と tool）・relay の両端・起点は、S2 で 1 回だけ決める。S3 はそれを読み直さず、持ち回る。〔第 3.3 版〕S3 は #4534 の送信の柵を、S2 で決めた三つ組で開いた ticket の中で通す（U7）。柵の確かめは断るだけで、打つ先を変えない | §4.2・§4.4 |
 | **I2a** | **送信の宛先にあたる relay の端（`to`）の規則 0 と、打鍵の方針は、「実際に打つ tool」1 つで判定する**。その tool は S2 で決めた送信の tool で、名簿から解決し直した値ではない。名簿に無い ad-hoc の instance に `--agent` を付けた送信でも同じ。返信先の端（`from`）は、名簿にある既存のセッションなので、名簿から解決した tool で判定する（確かめ N1） | §4.2 (b)、§6.1 |
 | **I3** | S2 の中に `await` を置かない。方針の最後の判定と、すべての行の書き込みは、同じ同期の区間（better-sqlite3 の `IMMEDIATE` トランザクション）で行う | §4.2 |
 | **I3a** | **S2 の中のすべての拒否は、型付きの例外を投げてトランザクションを戻す**。方針・非方針を問わない。対象は次のとおり。route はトランザクションの外で、それを HTTP の応答へ写す（レビュー A P1-1）:<br>- `openRelay` の `ok:false`<br>- mem の拒否<br>- 名簿の検査<br>- 宛先の食い違い<br>- Auto-Yes の shutdown | §4.2 |
@@ -128,10 +132,10 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | **I3c** | S2 は、方針の入力（宛先の tool・relay の両端の tool・既定・名簿・起点・申告）を、すべてトランザクションの中で DB と env から読み直す。S1 の値は、比べることにしか使わない。これが割り込み（S1・S2 の間の変化）への守りの根拠で、await の数に依存しない（レビュー A P2-2） | §4.2 (a)(b) |
 | I4 | 事前の照会（`GET …/tool-policy`）を、判定の代わりに使わない。照会の API は残す。CLI は呼ばない | §4.1 |
 | I5 | 新しい要求を使わない呼び手（画面・`ask`・`respond`・`/terminal`・古い CLI）は、今の振る舞いのまま。今の個々の書き込みの API の判定（#4449）も外さない | §4.5 |
-| I6 | 確定の後に起きる失敗は、方針の拒否ではない。S3 は try/finally で包み、送ったかどうか不明を含めて必ず S4 を通す。S4 は 1 トランザクションで今の失敗の約束を行う（タスクは `failed`、relay は取り消し、送っていなければ grant を戻し、note を閉じる）。確定の後に方針の判定をし直さない（I2）。〔第 3.2 版の注（Z2）〕「送っていなければ」は #4535 に合わせて証明つきの `not_sent` と読む（戻す場合が狭まる読み。PM の確認を取る） | §4.4 |
+| I6 | 確定の後に起きる失敗は、方針の拒否ではない。S3 は try/finally で包み、送ったかどうか不明を含めて必ず S4 を通す。S4 は 1 トランザクションで今の失敗の約束を行う（タスクは `failed`、relay は取り消し〔第 3.3 版で下の注に置き換えた〕、送っていなければ grant を戻し、note を閉じる）。確定の後に方針の判定をし直さない（I2）。〔第 3.2 版の注（Z2）〕「送っていなければ」は #4535 に合わせて証明つきの `not_sent` と読む。〔第 3.3 版〕PM の決定 12-17（Z2=(a)）で確定し、relay の取り消しも同じ基準にした: S4 は `sendOutcome` を 1 回だけ決め、タスクはいつも `failed`、relay・grant・note は `not_sent` のときだけ戻す。`unknown` では relay を `unknown`（保留の理由 `sendUnknown`）に置き、grant と note は残す（§4.2 S4） | §4.4 |
 | I7 | 新しい CLI と古いサーバーの組み合わせで、黙って柵を弱めない。能力の確認に失敗したら断る。新しい route の失敗の応答（404・5xx を含む）で、古い経路へ切り替えない。**端末以外の起点（`session`・`agent`・`schedule`・`unknown`）は、H3 の答えにかかわらず古い経路を使わない**（確かめ N4）。H3 は端末の起点の扱いだけを伺う | §4.6 |
 | I10 | S2 の中で起きる DB の外の副作用（WebSocket の配信・ログ）は、コミットの後へ回す。S2 の中では集めるだけで、戻したら捨てる（確かめ N2） | §4.2 (c)(d) |
-| I8 | 方針の判定は今の関数（`decideToolPolicy`・`decideRelayCreation`・Auto-Yes の方針）を使う。判定の表は変えない。#4420 の往復の数の読み（設計し直しの後は `readRelaySessionRounds(db, from)`、`relay_session_rounds` の 1 行の同期の SELECT。`docs/design/relay-rounds-db-4420.md` §3.3）は、S2 の中でそのまま呼べる | §4.2 |
+| I8 | 方針の判定は今の関数（`decideToolPolicy`・`decideRelayCreation`・Auto-Yes の方針）を使う。判定の表は変えない。#4420 の往復の数の読み（〔第 3.3 版〕照合 P11: 今は `countRecentReplyRounds(db, from, now)`、`src/lib/relay/relay-service.ts:807`。`session_relays` の 1 つの同期の COUNT（`:766-769`）で、`judgeRelayCreation` が `:904` で読み、`replyRounds: rounds.count`（`:935`）として `decideRelayCreation` に渡す。規則は `relay-policy.ts:236`・`:307-308`。第 3.2 版までの `readRelaySessionRounds`・`relay_session_rounds` という名前の関数・表は src に無い）は、S2 の中でそのまま呼べる | §4.2 |
 | I9 | 拒否の優先順位を今と同じに保つ。方針の拒否（exit 33）は、非方針の拒否（所有・ロールの条件・モデル・契約の不正）より先に返す（レビュー A P3-1） | §4.2 S0 |
 
 **I1 の範囲の外（明記する）**:
@@ -181,7 +185,7 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
   "note": { "text": "…", "author": { "worktreeId": "…", "instanceId": "…" } },  // 書き手は CLI が whoami で解決（今と同じ）。サーバーは推測しない
   "model": "…", "newConversation": false,
   "brief": "skip" | "force" | "decline", "briefDetail": "short" | "full", "briefBoundary": "…",  // 今の /send の欄
-  "expect": { "rosterRevision": 12 }       // 任意。CLI が読んだ名簿の版
+  "expect": { "rosterRevision": "…" }     // 任意。CLI が読んだ名簿の版。〔第 3.3 版〕文字列（`computeRosterRevision` のハッシュ、`src/lib/agent-roles/management.ts:111`。照合 P15）
 }
 ```
 
@@ -201,8 +205,8 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | S0 検査と早い判定 | 本文の形・値の検査（今の `send-request.ts` を共有）。**DB と env だけを読む早い判定**: 宛先の解決と方針の判定を 1 回行い、方針の拒否ならここで 409 を返す。結果は捨て、S2 で判定し直す（I9） | 無し | 無し |
 | S1 読み | 次を、**読みだけの関数**で行う。incarnation の作成など、読みの関数の中の書き込みは S2 へ移す（レビュー A P2-5）:<br>1. 宛先の候補の解決<br>2. relay の両端の候補の解決<br>3. 契約の読み込みと検証（`loadTaskContract`）<br>4. 環境の基準の採取（`captureEnvSnapshot`。メモリに持つだけで、ファイルに書かない）<br>5. mem の note の対象の解決（読みだけの版）<br>6. ロールの条件の読み（`runningRoleProblem`・`contractRoleWarning`）<br>7. モデルの検査（`isRunning`）<br>8. セッションの所有の確認 | 有り | 無し |
 | **S2 確定** | **1 つの `db.transaction(…).immediate()`**（レビュー A P3-2）。次の (a)〜(e) | **無し** | 全部ここ |
-| S3 実行 | try/finally で包む。中身は次の順:<br>1. 集めておいた配信・ログを出す（I10）<br>2. 環境の基準のファイルを書く（タスクがあれば。失敗は今と同じく warn）<br>3. 起動（必要なら）<br>4. **打鍵の直前**（`sendUserMessage` の入力の境目）で、要求の中断（`request.signal.aborted`）を見る。中断なら not_sent として S4 へ（確かめ N5。起動の長い await の後に確かめる）<br>5. 打鍵<br>6. 送信の記録（今の `sendUserMessage` の流れ。宛先は S2 の値）<br>7. タスクを `running` にする<br>8. ロールなしの `--register` の名簿の登録（今と同じく送れた後だけ。方針は S2 で判定済み。§5.1 C13）<br>9. `after-send` の grant を有効にする | 有り | 送信の記録・ロールなしの登録 |
-| S4 失敗の記録 | S3 の finally で、成功でなければ必ず通る。1 つのトランザクションで次を行う:<br>1. タスクを `failed` にする<br>2. relay を取り消す<br>3. 送っていなければ grant を戻す<br>4. 送っていなければ note を閉じる<br>〔第 3.2 版の注（Z2）〕「送っていなければ」は、証明つきの `not_sent` のとき（#4535。§1.2 Z2）。`unknown` は送ったかもしれないとして戻さない（戻す場合が狭まる読み。PM の確認を取る）。relay の取り消しは第 3.1 版の決定のまま（develop との食い違いの事実は §8.3 の注）<br>S2 で書いた名簿の登録（ロールあり）とロールの設定は残す（今の CLI と同じ。§8 の PM の決定）。ロールなしの登録は S3 の送れた後だけなので、失敗では書かれない<br>失敗の応答には `taskId`・`relayId`・`roleSettings`・`sendOutcome` を載せる（§5.1 C12）。`sendOutcome` は #4535 の 3 値（`sent`・`not_sent`・`unknown`）で、`not_sent` は打っていない証明があるときだけ | 無し | 失敗の記録 |
+| S3 実行 | try/finally で包む。中身は次の順:<br>1. 集めておいた配信・ログを出す（I10）<br>2. 環境の基準のファイルを書く（タスクがあれば。失敗は今と同じく warn）<br>〔第 3.3 版〕2b. #4534 の送信の柵の ticket を開く（U7）。開く値は S2 で決めた三つ組（`routeSendTicketInit(db, { worktreeId, instanceId, cliToolId: S2 の tool, resolvedBy: S2 の値 })`）で、解決し直さない。下の 3〜5 は `ticket.run` の中で行う（今の `/send` と同じ形、`send/route.ts:567`・`:581`・`:637`）。柵が断れば S4 へ（§4.4）<br>3. 起動（必要なら）<br>4. **打鍵の直前**（`sendUserMessage` の入力の境目）で、要求の中断（`request.signal.aborted`）を見る。中断なら not_sent として S4 へ（確かめ N5。起動の長い await の後に確かめる）<br>5. 打鍵<br>6. 送信の記録（今の `sendUserMessage` の流れ。宛先は S2 の値）<br>7. タスクを `running` にする<br>8. ロールなしの `--register` の名簿の登録（今と同じく送れた後だけ。方針は S2 で判定済み。§5.1 C13）<br>9. `after-send` の grant を有効にする | 有り | 送信の記録・ロールなしの登録 |
+| S4 失敗の記録 | S3 の finally で、成功でなければ必ず通る。〔第 3.3 版〕頭で `sendOutcome`（#4535 の 3 値）を **1 回だけ**決め、同じ値で次の 4 つと応答の `sendOutcome` を決める（Z2=(a)、PM 12-17）。1 つのトランザクションで次を行う:<br>1. タスクを `failed` にする（どの値でも）<br>2. `not_sent` なら relay の台帳を `failed` に決めて（`finishSettled`）から取り消す（〔第 3.3 版 r1〕この順。`settleRelaySendState` の WHERE は `state IN (open)` で〔`src/lib/db/relay-bind-db.ts:441-442`〕、先に取り消すと UPDATE が 0 行になり `settled: false` になる〔`relay-bind.ts:353`〕。今の `/send` も settle〔route〕→ 取り消し〔CLI の後の要求〕の順）。`unknown` なら取り消さず、relay の送信の状態を `unknown`（保留の理由 `sendUnknown`）に置く（今の route の台帳と同じ、`src/lib/relay/relay-bind.ts:415-432`）<br>3. `not_sent` なら grant を戻す（`unknown` では残す）<br>4. `not_sent` なら note を閉じる（`unknown` では残す）<br>`sendOutcome` の決め方は今の `/send` と同じ: 送信の service の答えと relay の台帳の答え（`RelaySendBinding.finishSettled`、`relay-bind.ts:346`）の弱い方（`send/route.ts:216-221` の `weakerSendOutcome`）。`not_sent` は打っていない証明（自分の ticket の `bodyStarted`・`dispatchUnknown` がどちらも立っていない柵の拒否〔`send-fence-outcome.ts:74`・`:144-145`〕・打鍵の境目の前の停止・service の `not-sent` の記録）があるときだけ。relay の無い送信（`--reply-to` 無し）では台帳が無く、service の答えだけで決まる（`weakerSendOutcome` は片側が無ければもう片側を返す、`send/send-preflight-outcome.ts:50-58`）。今の CLI の後始末（`src/cli/commands/message-dispatch.ts:125-133`・`:344-352`）と同じ振る舞いで、道によって後始末が違わないようにする<br>〔第 3.2 版の注（Z2）。第 3.3 版で上に置き換えた〕「送っていなければ」は、証明つきの `not_sent` のとき（#4535。§1.2 Z2）。relay の取り消しは第 3.1 版の決定のまま、としていた<br>S2 で書いた名簿の登録（ロールあり）とロールの設定は残す（今の CLI と同じ。§8 の PM の決定）。ロールなしの登録は S3 の送れた後だけなので、失敗では書かれない<br>失敗の応答には `taskId`・`relayId`・`roleSettings`・`sendOutcome` を載せる（§5.1 C12）。`sendOutcome` は #4535 の 3 値（`sent`・`not_sent`・`unknown`）で、`not_sent` は打っていない証明があるときだけ | 無し | 失敗の記録 |
 
 **S2 の中身（順に）**:
 - **(a) 宛先の読み直し（I3c）**:
@@ -210,7 +214,20 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
   - S1 の候補と、`expect.rosterRevision`（あれば）と比べる
   - 〔第 3.2 版〕比べた結果を 2 つに分ける:
     - **宛先・relay の両端が S1 の候補と違う**（宛先の食い違い）: 型付きの例外を投げる。route はそれを 409 `SEND_TARGET_CHANGED`（`sendOutcome: 'not_sent'`。S3 の前なので何も打っていない）へ写し、CLI は exit 34（`SendTargetExitCode.CHANGED`）で終わる（人の答え 12-10、§8.1 H1。第 3.1 版の例外の名前 `OperationTargetChanged` と code `OPERATION_TARGET_CHANGED` は使わない）。本文の `reason`・`target`・`current`・`requestId` の値は §8.3 U4
-    - **名簿の版（`expect.rosterRevision`）だけが違う**: 今までどおり 409 `roster_changed`、CLI は exit 31（`RoleExitCode.CONFLICT`）。今の `send --register --role` が読んだ名簿の版を `expectedRosterRevision` で送り、食い違えば 31 で終わる形（`src/cli/commands/send-roster.ts:154`・`:166`・`:194`、`src/cli/utils/api-client-errors.ts:193-196`、`src/cli/types/index.ts:713`）を変えない（§5.1 C3b）。これも例外でトランザクションを戻す（I3a）
+      - 〔第 3.3 版〕U4=(a)（PM 12-17）。本文は今の柵と同じ形 `{ error, code, reason, target, current, requestId, sendOutcome }`（`send-fence-outcome.ts:182-207`）で、新しい値・欄は足さない:
+        - `reason` は今のサーバーの 5 値（`FenceRefusalReason`、`src/lib/session/terminal-fence.ts:38`）だけ。`other` は画面が知らない値を受けたときの読み（`send-refusal-notice.ts:71-82`）で、サーバーは出さない
+        - **判定（34 にするか）と `reason` を分ける**（〔第 3.3 版 r1〕確かめ M1 の処分、PM 12-17）。トランザクションの中で次の 2 つを読み、どちらかが食い違えば宛先の食い違いとする:
+          1. **読み直しの比べ**（34 を決めるのはこちら）: 送信の宛先を、要求の元の options（`instanceId`・`requestedCliTool`。S1 が解決に使ったもの）で `resolveSessionTargetStrict` に解決し直し、S1 の候補と `cliToolId`・`instanceId` を比べる。strict の解決が衝突で失敗したときも食い違い。relay の端は `tryResolveRelayDeliveryTarget` で読み直し、S1 が同じ関数で読んだ端の値と比べる（打つ tool とは比べない。打つ tool での判定は (b) の I2a）
+          2. **柵の判定**: `routeSendTicketInit(db, S1 の宛先).confirm()`（`src/lib/session/send-target-names.ts:55-75`）と、relay の端は `relaySendTicketInit` の `confirm`（`:81-`）
+          - 柵の `confirm` だけでは既定の変化を見つけない。`--instance` の無い送信は S1 で `worktree-default`（`instanceId` は tool の名前）に解決され、`routeSendTicketInit` は id を tool の名前で補う（`send-target-names.ts:60`）。strict の解決は「tool の名前の id ＋ 同じ tool」を `explicit` で通し、既定を読まない（`resolve-session-target.ts:176-190`）ので、既定が変わっても `null` を返す。S1 が `fallback` で解決したとき（`:220-224`）も同じ。比べを `confirm` に置き換えると、§6.3 の変異「S2 (a) の比較を外す」と同じ穴が開く（確かめ `check-4466-v33.md` M1、再現 `repro-4466-v33-m1.md`）
+        - **`reason`** は、調べる順（worktree の不在 `worktree-gone` → 送信の宛先 → relay の端）で最初に `confirm` が返した値。送信の宛先で `confirm` が `null` なのに比べが食い違うとき（worktree の既定・fallback の変化）は `tool-changed`（strict の解決の衝突を `tool-changed` と読む `send-target-names.ts:70` と同じ語。5 値の外の値は出さない）
+        - `target` は S1 の送信の宛先の三つ組（送ろうとした先）。**`current`** は 1 の読み直しの結果（`{ cliToolId, resolvedBy }`、解決できなければ null）。今の柵の答えの `currentSendTarget`（`src/app/api/worktrees/[id]/send/send-target-changed-answer.ts:34`。instanceId を tool の名前で補って読む）は使い回さない。使い回すと、既定の変化で `current` が `target` と同じ値になる。relay の端だけが違うときも、`target`・`current` は送信の宛先のまま（端の欄は足さない。限界は §5.1 C3）
+        - 柵（S3）の `confirm` は直さない。柵は I2（S2 の値を持ち回る）で既定の変化を見ないのが正しく、直すと今の `/send` の振る舞いが変わる。S2 (a) の役割は I3c の読み直しで、役割が違う
+        - `requestId` は null（S2 に ticket は無い。型は既に `string | null`、`send-fence-outcome.ts:204`）
+        - 値は S2 の比べで読んだものを型付きの例外に入れて運ぶ。route は戻した後に読み直さない
+    - 〔第 3.3 版〕**宛先の食い違いと名簿の版の食い違いが同時のとき**は、宛先（34）を先に判定して返す（U4、PM 12-17）。宛先が変われば名簿の版もほぼ必ず変わるので、名簿の版を先にすると 34 がほとんど出なくなる。どちらも「何も書いていない・再送してよい」で、安全の差は無い
+    - **名簿の版（`expect.rosterRevision`）だけが違う**: 今までどおり 409 `roster_changed`、CLI は exit 31（`RoleExitCode.CONFLICT`）。今の `send --register --role` が読んだ名簿の版を `expectedRosterRevision` で送り、食い違えば 31 で終わる形（`src/cli/commands/send-roster.ts:154`・`:166`・`:194`、〔第 3.3 版〕CLI の写しは `src/cli/utils/role-failure.ts:48`・`:56-81`、`src/cli/types/index.ts:714`）を変えない（§5.1 C3b）。これも例外でトランザクションを戻す（I3a）
+      - 〔第 3.3 版〕応答の形（照合 P16=(a)、PM 12-17）: 今の `/send` と同じ送信の系統の形 `{ error: 文, code: 'roster_changed', roleSettings: { saved: false, stored }, sendOutcome: 'not_sent' }`（`src/app/api/worktrees/[id]/send/send-role.ts:88-104`・`:153`）。`roleSettings` は必ず載せる。送信の系統の形は `roleSettings` か `ROLE_` で始まる code があるときだけ名簿の拒否と読まれ、無いと CLI は 31 にしない（`role-failure.ts:68-70`）。`stored` は戻す前に S2 で読んだ値を運ぶ。管理の route の形（`error` に code、`route-errors.ts:25-29`）と、大文字の `ROSTER_CHANGED`（`PATCH /api/worktrees/:id` のもの、`api-client-errors.ts:193-198`）は使わない
 - **(c1) 名簿とロールの書き込み（DB だけ）**: ロールありの名簿の行（`--register --role`）→ ロールの設定。(b) が (c2) と同じ DB の状態を見るために、先に書く。断るときは例外で戻るので、行は残らない（I3a）。DB の外の副作用は無い
 - **(b) 判定（I3b）**: (c1) の後の DB の状態で、次を全部判定する。どれか 1 つで断るなら、型付きの例外を投げる
   - **判定の順（PM 決定 11-21、§8.3 の U2）**: 下の 2（relay の作成）を 1（宛先への送信の方針）より先に判定する。両方が断るときは relay の拒否（`RELAY_TOOL_POLICY_DENIED`）を返す（今の書き込みの API の判定 `findWriteToolPolicyRefusal` と同じ順・同じ code）。番号は下の参照（「1 の実際に打つ tool」など）のために残し、判定の集合は変えない
@@ -222,21 +239,28 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
      - 〔履歴: 第 3.1 版の案。既存の作成が fallback で判定するという前提は、#4496 で当たらなくなった〕strict を使うのは新しい route の S2 だけ。既存の `POST /api/relays` の `openRelay` は、今の fallback のまま変えない（I5、確かめ V3-2。`openRelay` は strict を使う口を引数で選ぶ）
      - 〔履歴: 第 3.1 版の案。配送は #4498 で `tryResolveRelayDeliveryTarget` に移った〕今の `resolveRelaySession`（`relay-session-ref.ts:58-85`、fallback つき）は配送（`relay-delivery.ts`）のために残す。中身は strict の版を包むだけにする
      - **PR1a 時点の今**（PR1a r1 で条件ごとに直した）: 上の履歴の 3 行の前提（既存の `openRelay` は fallback で判定し、配送も fallback を使う）は古い。条件ごとの今の扱いは §1 の注のとおり: 既存の作成は、読みの例外を `null`（すべての tool の候補）として規則 0 で判定し、既定の申告（`personal`）では 409 `RELAY_TOOL_POLICY_DENIED` で断る（`api-key`・`enterprise` では断らない）。共有の resolver の `resolvedBy: 'fallback'` には、作成の側はその tool で判定する。配送（#4498）はどちらの場合も `null` で保留する。`resolveRelaySessionStrict` は新しく作らず、#4498 の `tryResolveRelaySession`／`tryResolveRelayDeliveryTarget` を使う（同じ役割の関数を 2 つ作らない）。新しい route の S2 は、その `null`（例外・`resolvedBy: 'fallback'`）を例外に変えて 503 `RELAY_ENDPOINT_UNRESOLVED`（C15）で断る。既存の `POST /api/relays` は変えない（I5）。`/send` の束ねた relay の判定（`findBoundRelayToolPolicyRefusal`、#4496）が打鍵の前にもう一度判定する
-     - #4420 の `replyRounds`（`readRelaySessionRounds`、1 行の同期の読み。`relay-rounds-db-4420.md`）も含む
+     - #4420 の `replyRounds` も含む（〔第 3.3 版〕照合 P11: 今の読みは `countRecentReplyRounds`、`relay-service.ts:807`・`:904`・`:935`。同期の COUNT 1 つ。I8）
      - 結果: 名簿に無い ad-hoc の id ＋ `--agent antigravity` ＋ `--reply-to` は、`to` の tool が antigravity なので規則 0 で断られる（exit 33）。relay の行も system line も書かれない（N1）
   3. Auto-Yes: 方針、shutdown（`isAutoYesShutdownStarted()`）、`onlyIfOff`
-     - `onlyIfOff` に当たったら、断らない。「既に on」として扱い、`after-send` に回す（今の CLI の扱い、`send.ts:1363-1368`。レビュー A P2-3）
+     - `onlyIfOff` に当たったら、断らない。「既に on」として扱い、`after-send` に回す（今の CLI の扱い。〔第 3.3 版〕照合 P12: `send.ts:1363-1368` は v0.53.0 の番号。今は `src/cli/commands/send.ts:409`（`onlyIfOffFor`）・`:430`（`enableAutoYes`）・`:436`（`isAutoYesRace`）。`isAutoYesRace`（`send-action-support.ts:216-218`）は `onlyIfOff` で `AUTO_YES_ALREADY_ENABLED` のときだけ失敗にしない。レビュー A P2-3）
   4. 名簿の追加の検査（`validateAgentInstanceAddition`）
   5. ロールの設定の検査
   6. mem の note: mode・`alive()`・件数の上限（`limit_exceeded`）など、`createMemItem` の `storeFailure` になりうるもの（確かめ N2。(c2) の後ろで断られると、先の書き込みが戻ることは I3a で守られるが、ここで先に判定する）
 - **(c2) 残りの書き込み**: incarnation（mem の書き手）→ タスク → relay（開く・予約する）→ mem の note の項目
-  - `openRelay` には `{ toTool }`（(b) の 1 の tool）と、strict の解決を使う口を足す。内部の関数の口で、公開の API ではない
-  - `writeRelaySystemLine` の WebSocket の配信（`relay-system-line.ts:86-90`）とログは、S2 の中では集めるだけにする（I10）。行そのもの（`chat_messages`）は同じトランザクションで書くので、戻れば残らない
+  - 〔第 3.3 版 r1〕relay は `bind_mode='bound'` で開く（`recordOpenedRelay` の `input.bind === true`、`src/lib/relay/relay-service.ts:985`）。予約（`reserveRelaySend`）の条件が `bind_mode = 'bound'`・`state = 'pending'`・`send_state = 'awaiting'`・`to` が送信の宛先だから（`relay-bind-db.ts:316-318`）
+  - 〔第 3.3 版 r1〕(c2) は `openRelay` を呼ばず、`recordOpenedRelay` 系の口（判定済みの両端を受け、配信・ログを集める口）を使う。`openRelay` を呼ぶと中で `relay-request-parent` の 2 行目がその場で出て（`relay-service.ts:1067`）、U5 の「1 操作に 1 行」と I10 に反する。下の行の「`openRelay` に口を足す」は第 3.2 版までの書き方で、この行に置き換えた
+  - 〔第 3.2 版までの書き方〕`openRelay` には `{ toTool }`（(b) の 1 の tool）と、strict の解決を使う口を足す。内部の関数の口で、公開の API ではない
+  - `writeRelaySystemLine` の WebSocket の配信（`relay-system-line.ts:86-90`。〔第 3.3 版〕今は `:87`）とログは、S2 の中では集めるだけにする（I10）。行そのもの（`chat_messages`）は同じトランザクションで書くので、戻れば残らない
   - (c2) の書き込みの関数が値で断った場合（`openRelay` の `ok:false`、mem の `MemOutcome` の拒否）は、その場で例外に変えて投げる（I3a。二重の守り）
 - **(d)** トランザクションを閉じる。例外ならトランザクションは戻り、route はその例外を §5.1 の応答へ写す
   - 戻したときは、集めておいた配信とログを捨て、`send-operation-rolled-back` の 1 行だけを出す（I10、レビュー A P3-5）
   - その 1 行に、拒否の要約を載せる: 拒否の code（例 `RELAY_TOOL_POLICY_DENIED`）・段（`target`・`relay`・`auto-yes`・`roster`・`mem`）・端（`from`・`to`）・判定した tool・起点。方針の拒否の監査の記録（`relay-tool-policy-denied` などで今残しているもの）が、戻しても消えないようにする（確かめ V3-N1）
   - 〔第 3.2 版〕Issue の B4（観測のログが S2 のコミット・ロールバックを左右しない位置）: #4492 PR1（#4671）で `openRelay` が規則の判定（verdict）の後に出す `relay-request-parent` の 1 行（`relay-service.ts:1067`。worktree の不在では出ない）は投げない（`:1019-1048`）ので、S2 を戻す原因にはならない。S2 の中では I10 どおり集める。戻したときにこの観測の行を捨てるか残すかは §8.3 U5
+  - 〔第 3.3 版〕U5=(b')（PM 12-17）: S2 を戻しても `relay-request-parent` を出す。決まりは 2 つ:
+    1. **1 操作に 1 行**。答えになった relay の判定の observation だけを出す。S0 の早い判定で relay の規則 0 が断ったら S0 の observation、S2 まで進んだら S2 の observation。S0 の判定は `judgeRelayCreation` を使い、`openRelay` は呼ばない（呼ぶとログが二重になる。`openRelay` が出す場所は `relay-service.ts:1063-1067`）。〔第 3.3 版 r1〕今の `logRequestParent`（`:1019`）は export されていないので、S0 と S2 の外（トランザクションが閉じた後）から observation を 1 行出す口を設ける。(c2) は `recordOpenedRelay` 系の口を使う（§4.2 (c2)）
+    2. **出すのはトランザクションが閉じた後**（コミットでも戻しでも）。S2 の中では I10 どおり集めるだけ。戻したときの順は `relay-request-parent` → `send-operation-rolled-back`
+    - 理由: 観測の行は判定の事実（その時の DB で親をどう読んだか）を書くもので、戻しても事実は変わらない。行は `enforced: false` で DB を変えず、投げない（`relay-service.ts:1019-1049`）。#4492 の集計は `relay-request-parent` の行を読むので、捨てると新しい道の拒否が集計から抜ける
+    - 観測が読む表（〔第 3.3 版〕確かめた）: `findRequestParent`（`relay-service.ts:549`）は、`from` の tool を `resolveSessionTarget`（名簿の行と worktree の既定、`:441-443`）で、候補を `session_relays`（`listOpenRelaysTo`、`relay-db.ts:201`。`getRelayBinding`、`relay-bind-db.ts:273`）で、要求の行を `chat_messages` で読む。(b) の時点で戻りうる書き込みは (c1) の名簿とロールの行だけで、名簿の行は送信の宛先（`to`）のもの。`from` の読みに当たるのは `from` が登録する instance と同じ場合だけで、それは自分あての relay（`RELAY_SELF_TARGET`、`relay-policy.ts:274`）として断られる形。そのときの行は、戻す前のトランザクションの中の名簿で読んだ tool を書く（判定が見たものと同じ）
 - **(e)** 同じ同期の流れで、await を挟まずに、grant を有効にする（`before-send` のとき）
   - (b) で shutdown と `onlyIfOff` を判定済みなので、(e) は失敗しない書き込みだけ
   - 失敗したとき（予期しない例外）は、S4 と同じ始末をして 500 を返す
@@ -249,6 +273,7 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 **PR1a の到達点（PR1a r1）**: 既存の route の判定と書き込みを、同期の関数と読みだけの関数に分けた（`judgeRelayCreation`・`recordOpenedRelay`・`createTaskIfAllowed`・`createInstanceRole`・`armAutoYesGrant`・`saveSendRole`・`readMemActor` など。§7）。ただし S2 の中でそのまま呼べる形ではない:
 - `recordOpenedRelay` と `armAutoYesGrant` は判定をせずに書く。判定（`judgeRelayCreation`、方針の判定 `findAutoYesToolPolicyRefusal`）の後でだけ呼ぶ
 - `recordOpenedRelay` は system line の配信とログを中で出し、`armAutoYesGrant` はポーラーを中で始める。`judgeRelayCreation` は `from` を自分で解決し、`to` を名指しの tool と既定の両方で判定する（既存の route の形）。PR1b で、判定済みの両端（I2a）を受け、配信・ログ・ポーラーをコミットの後に出す口に変える（I10・(e)）
+- 〔第 3.3 版〕照合 P13: 今の `writeRelaySystemLine` は自分で `db.transaction(…).immediate()` を開き（`src/lib/relay/relay-system-line.ts:83`）、閉じた後に `broadcastMessage` する（`:87`）。S2 の `IMMEDIATE` の中で呼ぶと、better-sqlite3（12.6.2）は入れ子を SAVEPOINT にする（`node_modules/better-sqlite3/lib/methods/transaction.js:54-55`、`db.inTransaction` のとき）。このため行は S2 と一緒に戻るが、配信はセーブポイントの解放の後・S2 のコミットの前に出て、I10 に反する。PR1b では、配信を集める口と一緒に、自分でトランザクションを開かない口（S2 のトランザクションの中で行だけを書く）を使う
 
 ### 4.3 割り込みへの守りと、試験の hook
 
@@ -257,6 +282,15 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
   - **h-S2**: S2 に入る直前の 1 点。ここで方針の入力（名簿の tool・既定・返信先の名簿・申告）を変える。S1 のどの await の後で変わっても、S2 から見れば同じ
   - **h-S3**: S3 の起動の後・打鍵の前の 1 点（I2 の確認）
   - **h-S3b**: 打鍵の後の 1 点（配送の段。範囲の外の確認）
+  - 〔第 3.3 版〕**h-S1**: S1 の後の 1 点（PR0 の表が置いた。S1 の「書き込み無し」を確かめる、§6.1）
+- 〔第 3.3 版〕**hook の src の側の差し込み口**（照合 P17=(a)、PM 12-17）:
+  1. 置き場は src の 1 ファイル（例 `src/lib/session/send-operation-stage-hooks.ts`）。中身は何もしない async 関数だけ（例 `sendOperationStageHook(point, worktreeId): Promise<void>`）。点の型（4 点）は src に定義し、試験の側（`tests/helpers/send-operation-table-4466/hooks.ts`）がそれを import する（src から `tests/` への向きを作らない。今 src は `tests/` を import していない）
+  2. 試験は `vi.mock` でそのモジュールを試験の側の `runSendOperationHook`（`hooks.ts:34`）につなぐ。同じ結合試験が既に src のモジュールを `vi.mock` で差し替えている（`tests/integration/send-operation-table-4466.test.ts:75-109`）ので、新しい仕組みは要らない
+  3. 呼ぶ点: h-S1（S1 の後）・h-S2（S2 の `immediate()` の直前、トランザクションの外）・h-S3（起動の後・打鍵の前、ticket の `run` の中）・h-S3b（打鍵の後）。**S2 の中には置かない**（I3）
+  4. h-S1 で投げた例外は、route の通常の例外の扱いで返す。S1 は書かないので何も残らない
+  5. 本番では空の関数を await するだけで、S1 と S2 の間に await が 1 つ増える。守りは I3c で、await の数に依存しないので、安全の根拠は変わらない
+  6. 静的の確かめ: 「src は `tests/` を import しない」と「差し込み口の本体が空」を試験で固定する
+  - 採らなかった形: src に試験用の setter（本番のプロセスに差し替えの入口が残る）、環境変数で有効にする（環境の漏れで本番の送信の段に効きうる）
 - await の網羅は、安全の根拠にしない。網羅の確認が要るなら、静的な検査にする（route と段の関数の `await` を AST で数え、一覧と比べる）。Sprint 9 では入れない（PM の範囲の判断で推奨）
 
 ### 4.4 確定の後の失敗（I6）
@@ -264,6 +298,9 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 - 確定の後に方針の判定をし直さない。宛先・両端・起点は S2 の値を持ち回る
   - S3 で、起動の後に名簿の tool が変わっても、S2 の tool の pane にしか打たない（session の名前は tool ごと、`cli-tools/base.ts:226-227`）
   - 合わなければ起動・打鍵の失敗で S4
+  - 〔第 3.3 版〕S3 は S2 の三つ組で開いた #4534 の ticket の中で起動・打鍵する（U7=(a)、PM 12-17）。通さないと、画面・`ask` の `/send` が同じセッションへ ticket つきで送っている間に、新しい route の打鍵が ticket 無しで送信の層に入り `FenceMisuseError('unticketed')` で落ちる（`src/lib/session/terminal-fence.ts:508-522` の `enterSendLayer`）。逆に新しい route が先なら、その打鍵が柵の「1 つのセッションに 1 つの送信」の数えから漏れる
+  - 〔第 3.3 版〕ticket の `confirm` は S2 の tool で strict に解決し直し、合わなければ断るだけで、打つ先を変えない（`send-target-names.ts:67-73`）。断られたら S4 を通し、409 `SEND_TARGET_CHANGED`（`reason` は柵の値、`requestId` は ticket の id）＋ C12 の `taskId`・`relayId`・`roleSettings`。〔第 3.3 版 r1〕`not_sent` か `unknown` かは、柵の ticket の旗で決まる: 自分の ticket の `bodyStarted` か `dispatchUnknown` が立っていれば `indeterminate`→`unknown`（exit 99）、どちらも無ければ `not-sent`→`not_sent`（exit 34）（`src/lib/session/send-fence-outcome.ts:74`・`:144-145`。旗は門で立つ、`terminal-fence.ts:340`・`:346`・`:352`）。`SendTargetChangedError.delivery` はいつも `'not-started'` で、その門が守った変更が始まっていないことだけを言う（`terminal-fence.ts:66-80`。本文が既に打たれていても同じ値）ので、根拠にしない。`not_sent` でも、起動・clear・`/model` は拒否の前に出たかもしれない（`send-fence-outcome.ts:150-151`）。方針の拒否ではなく、確定の後の失敗（I6）で、「拒否の後に取り消す」の新しい種類は足さない
+  - 〔第 3.3 版〕名簿に無い ad-hoc の instance（`--agent`）でも同じ（確かめた）: `confirm` は `resolveSessionTargetStrict(db, wt, { instanceId, requestedCliTool: S2 の tool })` を呼ぶ。名簿に行が無ければ `resolvedBy: 'explicit'` で衝突なし（`src/lib/session/resolve-session-target.ts:176-190`）なので通る。S3 の間に同じ id が別の tool で名簿に入れば衝突で `tool-changed`、同じ tool で入れば通る（ticket の `resolvedBy` が `roster` ではないので `target-gone` にならない、`send-target-names.ts:71`）。`--register --role` で (c1) が書いた行は S2 の tool と同じなので通る
 - 次の失敗は、すべて S4 で終わる:
   - 起動の失敗
   - 所有の食い違い
@@ -272,8 +309,8 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
   - セッションの消滅
   - 要求の中断
   - 予期しない例外（finally）
-- 〔第 3.2 版の注（Z2）〕S4 の「送っていなければ」は、#4535 の規則で証明つきの `not_sent` のとき（§1.2 Z2）。`unknown`（打ったかもしれない）は grant と note を戻さない（戻す場合が狭まる読み。PM の確認を取る）
-- 〔第 3.2 版〕S3 と #4534 の送信の柵の関係（S3 が `/send` の段の関数を呼ぶとき柵を通すか）は §8.3 U7。この版では上の I2 の決定（S2 の tool の pane にしか打たず、合わなければ起動・打鍵の失敗で S4）を変えない
+- 〔第 3.2 版の注（Z2）〕S4 の「送っていなければ」は、#4535 の規則で証明つきの `not_sent` のとき（§1.2 Z2）。〔第 3.3 版〕PM の決定 12-17 で確定（Z2=(a)）。relay の取り消しも同じ基準で、`unknown` では relay を `unknown` に置く（§4.2 S4）
+- 〔第 3.2 版〕S3 と #4534 の送信の柵の関係は §8.3 U7。〔第 3.3 版〕U7=(a) で決めた（上の 3 行）
 - `after-send` の grant:
   - 判定は S2 で済んでいる。判定の入力（宛先の tool・起点・申告）は持ち回るので、S2 と S3 の間に変わらない（レビュー B P2-5）
   - 返信先の tool の変化は、配送の段の話（範囲の外）
@@ -308,8 +345,8 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 |---|---|---|---|---|
 | C1 | 新しい API `POST /api/worktrees/:id/send-operation`、能力 `send-operation-v1`、応答の欄 `policy.stage` | 無し | 足す（既存の API は変えない） | 要（API の追加。§8 H4） |
 | C2 | 方針の拒否（書き込みのフラグを伴う送信） | exit 33。stderr の 1 行目は理由のこと、`Task created: …` のこと（K1）がある。stdout に task の id が出ること（K1）がある | exit 33。stderr の 1 行目は必ず理由。stdout は空。何も書かれていない | 不要（約束の「理由が 1 行目」に揃う直し） |
-| C3 | 送信の途中で宛先が変わった（S2 (a) の宛先・両端の食い違い。名簿の版だけの食い違いは C3b。何も書いていない、再送してよい） | 無し（今は行が残る）。〔第 3.2 版〕`/send`（段 7）の中の宛先の変化は、#4534 の送信の柵が 409 `SEND_TARGET_CHANGED` で止め、CLI は `not_sent` のときだけ exit 34。それより前の段の行は残る（タスクは CLI が `failed` にする、`send.ts:499`） | 409 `SEND_TARGET_CHANGED`（`sendOutcome: 'not_sent'`）。CLI は exit 34（`SendTargetExitCode.CHANGED`、`src/cli/types/index.ts:741-744`）。何も残らない。31 の定義は広げない（〔第 3.2 版〕第 3.1 版の「`OPERATION_TARGET_CHANGED`・31 の定義を広げる docs の書き換え」は取り消した） | 済み（11-19 の H1 を、12-10 の人の答えで exit 34 に置き換えた。code を揃えるのは PM 12-10。§8.1 H1） |
-| C3b | 〔第 3.2 版〕名簿の版（`expect.rosterRevision`）だけの食い違い（`--register --role`。何も書いていない、再送してよい） | 409 `roster_changed`、exit 31（`send-roster.ts:154`・`:194`、`api-client-errors.ts:193-196`、`src/cli/types/index.ts:713`） | 同じ。409 `roster_changed`、exit 31（変えない）。S2 の中の拒否なので何も残らない | 不要（今と同じ exit） |
+| C3 | 送信の途中で宛先が変わった（S2 (a) の宛先・両端の食い違い。名簿の版だけの食い違いは C3b。何も書いていない、再送してよい） | 無し（今は行が残る）。〔第 3.2 版〕`/send`（段 7）の中の宛先の変化は、#4534 の送信の柵が 409 `SEND_TARGET_CHANGED` で止め、CLI は `not_sent` のときだけ exit 34。それより前の段の行は残る（タスクは CLI が `failed` にする、`send.ts:499`） | 409 `SEND_TARGET_CHANGED`（`sendOutcome: 'not_sent'`）。CLI は exit 34（`SendTargetExitCode.CHANGED`、`src/cli/types/index.ts:741-744`）。何も残らない。31 の定義は広げない（〔第 3.2 版〕第 3.1 版の「`OPERATION_TARGET_CHANGED`・31 の定義を広げる docs の書き換え」は取り消した）<br>〔第 3.3 版〕本文の値は §4.2 (a)（U4）。S3 の柵の拒否（U7）も同じ code で、打鍵の前なら `not_sent`・exit 34、打ち始めた後なら `unknown`・exit 99（今の CLI の読み、`api-client-errors.ts:115-120`）。限界: relay の端だけが違うときも `target`・`current` は送信の宛先のままで、本文の `error` の文（`describeSendTargetChanged`）は端か宛先かを書かない | 済み（11-19 の H1 を、12-10 の人の答えで exit 34 に置き換えた。code を揃えるのは PM 12-10。§8.1 H1） |
+| C3b | 〔第 3.2 版〕名簿の版（`expect.rosterRevision`）だけの食い違い（`--register --role`。何も書いていない、再送してよい） | 409 `roster_changed`、exit 31（`send-roster.ts:154`・`:194`、〔第 3.3 版〕CLI の写しは `role-failure.ts:48`・`:56-81`、`src/cli/types/index.ts:714`。第 3.2 版までの `api-client-errors.ts:193-196` は大文字の `ROSTER_CHANGED`〔`PATCH /api/worktrees/:id`〕の読みで、この行の根拠ではなかった） | 同じ。409 `roster_changed`、exit 31（変えない）。S2 の中の拒否なので何も残らない。〔第 3.3 版〕形は送信の系統 `{ error: 文, code: 'roster_changed', roleSettings: { saved: false, stored }, sendOutcome: 'not_sent' }`（照合 P16=(a)。§4.2 (a)） | 不要（今と同じ exit。形は新しい route の中の選びで、U3 と同じ種類） |
 | C4 | `--note` の mem の拒否（50・2・56 など） | 何も送らず、契約の task を `failed` にし（行は残る）、grant と relay を取り下げ、mem の終了コードで終わる（`cli-operations-guide.md:308`） | S2 の中の拒否なので、全部を戻す。**task の行も残らない**。exit は mem の終了コードのまま。stdout は空 | **要（結果の変化。§8 H2）** |
 | C5 | relay の方針以外の拒否（`RELAY_CHAIN_BLOCKED`・`RELAY_HOPS_EXCEEDED`・`RELAY_DUPLICATE_PENDING`・`RELAY_SELF_TARGET`・`RELAY_WORKTREE_NOT_FOUND`、`src/cli/commands/relays.ts:70-76`） | relay の段で exit 2 と固有の文面。それより前の段の行（タスク・登録）は残る | 同じ code・同じ文面・exit 2。S2 の中の拒否なので、何も残らない。#4420 は新しい code を作らない（PM の決定） | 不要（code と exit は同じ。行が残らなくなるのは I1 の直し） |
 | C6 | 名簿の拒否（`--register`、上限・id） | exit 2（送る前）または警告・exit 0（送った後） | `--register` の名簿の検査は S2 で行う。名簿が断る行は、何も書かず送らず exit 2。**応答の code は 400 `invalid_request`**（PM 決定 11-21、§8.3 の U3。新しい code は足さない） | 不要（#4458 の CLI の判定と同じ結果。#4479 の方向） |
@@ -369,6 +406,14 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | 割り込み | なし・h-S2（名簿の tool／既定／返信先の名簿／申告を、許す側から断る側へ、と断る側から許す側へ）・h-S3・h-S3b |
 | 解決の食い違い | 名簿に無い ad-hoc の id ＋ `--agent antigravity` ＋ `--reply-to`（`--register` あり・なし、起点は端末を含む全部）。**期待: exit 33。stderr の 1 行目は規則 0 の理由。何も残らない（relay の行・system line・名簿・タスク・grant が 0）。何も打たない。配信の記録が 0**（N1・I2a）。同じ形で `--agent codex`（既定は claude）は、許可され、relay の `to` の判定に codex が使われる（応答の `policy` で確かめる） |
 | 端の解決の失敗 | `from`（返信先）の解決で、名簿の読みの失敗を注入する（DB の読みの例外）。期待: 503 `RELAY_ENDPOINT_UNRESOLVED`。何も残らない |
+| 〔第 3.3 版〕同時の食い違い（U4） | `--register --role`（`expect.rosterRevision` あり）＋ h-S2 で宛先の tool を変える。期待: 409 `SEND_TARGET_CHANGED`（31 ではない）・`reason: tool-changed`・`requestId: null`・`sendOutcome: not_sent`・CLI は exit 34・何も残らない。既存の h-S2 の宛先の食い違いの行にも `reason`・`requestId: null`・`target` の期待を足す |
+| 〔第 3.3 版 r1〕既定・fallback の変化（U4、確かめ M1） | PR0 の h-S2 `default` の行（to-deny・to-other。`--instance` の無い `send`・`contract` × 書き込みの修飾子の部分集合、`table.ts:272-276`）に、`reason: tool-changed` と `current.cliToolId`（to-deny は antigravity、to-other は claude）の期待を足す（今の `TARGET_CHANGED` は status・code・exit・`sendOutcome` しか縛らない、`table.ts:120`）。S1 が `fallback`（worktree に既定が無い）で解決し、h-S2 で既定を書く行を足す（今の表に無い）。表の実装は PR1b |
+| 〔第 3.3 版 r1〕`--agent` だけの送信の h-S2（対照） | `target: { agent }`（`instanceId` 無し）で h-S2 に既定を変える。期待: 宛先の食い違いではない（S1・S2 とも `explicit` で要求の tool に解決し、既定を読まない、`resolve-session-target.ts:142-147`）。今の表にこの行は無く、本文の組み立て（`sendOperationBody`、`table.ts:312`）は `instanceId` が空だと `target` を送らないので、この形を作れない。PR1b で本文の組み立てと行を足す |
+| 〔第 3.3 版〕S3 の柵（U7） | h-S3 で名簿の tool を変える。期待: 409 `SEND_TARGET_CHANGED`・`reason: tool-changed`・`sendOutcome: not_sent`・CLI は exit 34・本文を打たない（〔第 3.3 版 r1〕起動・clear・`/model` は先に出たかもしれない）・タスク `failed`・relay 取り消し・grant を戻す・note を閉じる・名簿とロールは残る。〔第 3.3 版 r1〕本文と Enter の間の門で断られる行も足し、期待は `bodyStarted` の有無で書く（立っていれば `unknown`・exit 99・relay は `unknown`・grant と note は残る）。対の行: 新しい route の送信中に同じセッションへ ticket つきの `/send` が開いている（`unticketed` が出ないこと） |
+| 〔第 3.3 版〕打った後の失敗（Z2） | h-S3b で例外を投げる。期待: `sendOutcome: unknown`・CLI は exit 99・タスク `failed`・relay は `unknown`（`sendUnknown`）・grant と note は残る。対の行は上の S3 の柵（`not_sent`、全部戻す） |
+| 〔第 3.3 版〕観測のログ（U5） | logger のモックで数える。`--reply-to` があり relay の判定まで届いた行は `relay-request-parent` が 1 行（S2 で戻る行も 1 行、`send-operation-rolled-back` より前）、届かない行は 0 行 |
+| 〔第 3.3 版〕名簿の拒否の形（照合 P16） | `roster_changed` の行は `code` の欄だけを読む（PR0 の `code ?? error` を狭める）。`roleSettings.saved === false` |
+| 〔第 3.3 版〕hook の通過（照合 P17） | 行ごとに通った点（`firedSendOperationHooks()`、`hooks.ts:48`）を期待にする。S0 で断る行は h-S1 にも届かない |
 
 - 生成した直積を全部流す。実行時間が問題になったら、申告ありの軸を「全許可」の 1 行に畳む（PM の範囲の判断で推奨。理由を表の頭に書く）
 - **観測は、対象の表の中身の snapshot の差分**（レビュー A P2-1）:
@@ -408,6 +453,11 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | S2 で名簿・既定を読み直さず、S1 の値を使う（I3c） | h-S2 で断る側へ変える行 |
 | S2 (a) の比較を外す | h-S2 で**許す側へ**変える行（S1 の所有・ロールの確認と違う宛先へ送る。期待は 409 `SEND_TARGET_CHANGED`・`not_sent`、CLI は exit 34。〔第 3.2 版〕） |
 | S3 で宛先を名簿から解決し直す（I2 に反する） | h-S3 の行（別の tool の pane に打つ） |
+| 〔第 3.3 版〕S3 で柵の ticket を開かない（U7） | ticket つきの `/send` と重なる行（`unticketed` の 500）と、h-S3 の柵の行（打ってしまう） |
+| 〔第 3.3 版〕名簿の版を宛先より先に判定する（U4） | 同時の食い違いの行（31 が出て赤） |
+| 〔第 3.3 版〕S4 で `unknown` でも relay を取り消す（Z2） | h-S3b で投げる行（relay が `cancelled` になり赤） |
+| 〔第 3.3 版〕戻したときに `relay-request-parent` を捨てる（U5） | S2 で戻る `--reply-to` の行（ログが 0 行で赤） |
+| 〔第 3.3 版〕`roster_changed` の応答から `roleSettings` を落とす（照合 P16） | 名簿の版の食い違いの行（CLI の行は 31 にならないことで赤、§6.1 の「名簿の拒否の形」の行はサーバーの `roleSettings.saved === false` が欠けて赤。CLI がどの exit にするかは PR2 の写しで決まるので、ここでは書かない） |
 | (b) の Auto-Yes の判定を外す | 端末 × `--auto-yes` × antigravity の行 |
 | (b) の shutdown・`onlyIfOff` の読みを外す | shutdown の行（(e) で 503 になり行が残る） |
 | ロールの設定の判定を外す・ロールの設定を (c) の外で書く | `--role`・`--contract --role`（`PUT` 相当）の行 |
@@ -437,6 +487,7 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 
 - 直列: #4473 → #4420 → PR0 → PR1a → PR1b → PR2
   - 〔第 3.2 版〕人の答え 12-10（PM 経由。PR0 は単独・≤1,500 行）: PR0 は単独でマージする（1,500 行以内）。その前に、この設計の段（PR-D、docs だけ）を先に入れる。PR1a は既にマージ済み（`tests/unit/api/send-operation-split-4466.test.ts`）
+  - 〔第 3.3 版〕到達点（develop `8bf4b20c4`）: PR1a（#4543、11-21）・PR-D（#4815、`945542ba8`）・PR0（#4816、`5cfb58d33`。表の生成は `tests/helpers/send-operation-table-4466/table.ts` の `sendOperationRows`、it.fails (i) は `tests/integration/send-operation-table-4466.test.ts:675-686`、(ii) は `:688-725`）はマージ済み。残りは第 3.3 版（この版、docs だけ）→ PR1b → PR2。PR3 は Sprint の外
 - #4420 の往復の数え方（同期）は PR1a の切り出しの対象に入る
 - 高リスクなので、各 PR のレビューは系統を分けて 2 本。重要な指摘は再現する
 
@@ -484,6 +535,8 @@ CLI の `send` は、1 つの操作を次の別々の要求に分けて送る（
 | P7 | 打鍵の前の要求の中断を not_sent にするか（§4.2 S3） | する |
 | P8 | await の網羅の静的な検査を入れるか（§4.3） | Sprint 9 では入れない（安全の根拠は I3c） |
 
+- 〔第 3.3 版〕PR1b の前に決めた事項（U1〜U3 は 11-21、U4・U5・U7・Z2 の読み・照合 P16・P17 は 12-17）は §8.3 にまとめた。どれも PM の範囲で、公開の契約の変更は無い
+
 ### 8.3 PR1b の前に決める未確定（PR1a で一覧し、PM が 11-21 に決めた）
 
 PR0 の表とそのレビュー（`s9/review-4466-pr0-codex-r2.md` の新規 P1 1・2）で、設計が決めていない点が出た。各項目に推奨と根拠を書き、PM の決定（11-21）を最後の列に書いた。3 つとも推奨の (a)。
@@ -494,15 +547,25 @@ PR0 の表とそのレビュー（`s9/review-4466-pr0-codex-r2.md` の新規 P1 
 | U2 | 同じ要求で宛先の方針（`TOOL_POLICY_DENIED`）と relay の規則 0（`RELAY_TOOL_POLICY_DENIED`）の両方が断るとき、どちらの code を返すか（§4.2 (b) は 1 宛先 → 2 relay の順、§6.1 の解決の食い違いの行は「規則 0 の理由」を期待） | (a) relay を先（`RELAY_TOOL_POLICY_DENIED`）<br>(b) 宛先を先（`TOOL_POLICY_DENIED`。§4.2 (b) の番号のまま） | (a) | 今の書き込みの API の判定（`findWriteToolPolicyRefusal`、`write-tool-policy.ts`）は relay を先に判定する（CLI が relay を打鍵の前に開く順）。(a) なら C11a と、この共通の書き込みの判定（tasks・roles）と同じ code になり、§6.1 の期待とも合う（PR1a r1 で根拠を限定した: 旧 CLI のすべての経路と同じになるわけではない。ロールなし・契約なしで先に Auto-Yes を有効にする経路は、Auto-Yes の route の方針が先に断るので `TOOL_POLICY_DENIED` になる）。exit はどちらも 33 で変わらない。(a) を採るなら §4.2 (b) の 1 と 2 の順を入れ替える（判定の集合は同じ） | **(a)**。relay を先に判定し、両方が断るときは `RELAY_TOOL_POLICY_DENIED`（今の経路と同じ code）。§4.2 (b) の 1 と 2 の順を入れ替えた（§4.2 (b) の「判定の順」） |
 | U3 | §5.1 C6 の名簿の拒否の応答の code | (a) `invalid_request`（PR0 の表の案）<br>(b) 新しい code（例 `ROSTER_LIMIT_EXCEEDED`）を足す | (a) | 今の `POST /instances/roles` は上限で 400 を返し、同じ値を `error` の欄に載せる（`roleErrorResponse`）。新しい code を足すと H4 の公開 API の追加が増え、CLI の写し（exit 2）も同じ。ただし欄の名前が `error` から `code` に変わるので、PR2 の CLI の写しで両方を読むことを確かめる | **(a)**。`invalid_request`。新しい code は足さない。PR2 の CLI の写しで、`error` の欄（今の `POST /instances/roles`）と `code` の欄（新しい route）の両方を読むことを確かめる（§5.1 C6） |
 
-#### 第 3.2 版で出た未確定（PR-D の照合で出た。PM の決定待ち。この版では決めていない）
+#### 第 3.2 版で出た未確定（PR-D の照合で出た。〔第 3.3 版〕PM が 12-17 に決めた）
 
-| # | 未確定 | 選択肢 | 出どころ |
-|---|---|---|---|
-| U4 | S2 (a) の 409 `SEND_TARGET_CHANGED` の本文の `reason`・`target`・`current`・`requestId` の値。今の `reason` の一覧は `worktree-gone`・`target-gone`・`tool-changed`・`dispatch-changed`・`unreadable`・`other`（それ以外。`src/components/worktree/send-refusal-notice.ts:22-28`）。`requestId` は柵の ticket の id（`send-fence-outcome.ts:204`）で、S2 には ticket が無い。〔r1〕名簿の版の食い違いは C3b（`roster_changed`・31）に分けたので、ここには入らない。宛先の食い違いと名簿の版の食い違いが同時のときにどちらを返すかも、ここで決める | (a) 今の値に写す（`other` を写し先の候補に含めるかも決める）<br>(b) 新しい `reason` の値を足す（画面の写し `SendTargetChangedReason` と辞書に当たる）<br>`requestId` は null か、新しい route の要求の id か | Z1（code を揃えたことで、本文の形も #4534 に揃える要が出た） |
-| U5 | S2 を戻したときの `relay-request-parent`（#4492 PR1 の観測の 1 行）の扱い。I10 では集めて捨て、`send-operation-rolled-back` だけを出すが、#4492 の観測は拒否のときこそ要る（`relay-service.ts:1010-1018` のコメント） | (a) 捨てる（I10 のまま）<br>(b) 戻しても出す（観測の行は DB を変えない）<br>(c) `send-operation-rolled-back` の 1 行に載せる | Z6（Issue の B4） |
-| U7 | 新しい route の S3 が、`/send` の段の関数を呼ぶとき #4534 の送信の柵（ticket。`send/route.ts:567-569` の `openSendTicket`）を通すか。通すなら h-S3 の期待（§6.3）と I2・§4.4 の書き方を直す。PR0 は U7 に依存する期待を置かない | (a) 通す<br>(b) 通さない（I2・§4.4 のまま） | 独立レビュー r1 の必須 1（Z1） |
+決定の記録は Issue #4466 のコメント（2026-12-17、PM）。案と根拠は `runs/2026-12-17/s20/enabler-4466-decisions.md`。どれも公開の契約に当たらない（U4 は新しい `reason` を足さないので、人に伺う要が無くなった）。
 
-- 〔第 3.2 版の注（Z2。決定は変えない。PM が PR0 の前に見る）〕S4 の「relay を取り消す」は第 3.1 版の決定のまま（失敗ならいつも取り消す）。develop の今との食い違いの事実: CLI は relay を証明つきの `not_sent` でこの送信の relay のときだけ取り下げる（`src/cli/commands/message-dispatch.ts:131-133`・`:344-349`、#4600）。route の relay の台帳も、打っていないと言える試行のときだけ `failed` にし、`unknown` の試行は `unknown` のまま（`src/lib/relay/relay-bind.ts:424-428`、#4601）
+| # | 未確定 | 選択肢 | 出どころ | 〔第 3.3 版〕PM 決定 12-17 |
+|---|---|---|---|---|
+| U4 | S2 (a) の 409 `SEND_TARGET_CHANGED` の本文の `reason`・`target`・`current`・`requestId` の値。今の `reason` の一覧は `worktree-gone`・`target-gone`・`tool-changed`・`dispatch-changed`・`unreadable`・`other`（それ以外。`src/components/worktree/send-refusal-notice.ts:22-28`）。`requestId` は柵の ticket の id（`send-fence-outcome.ts:204`）で、S2 には ticket が無い。〔r1〕名簿の版の食い違いは C3b（`roster_changed`・31）に分けたので、ここには入らない。宛先の食い違いと名簿の版の食い違いが同時のときにどちらを返すかも、ここで決める | (a) 今の値に写す（`other` を写し先の候補に含めるかも決める）<br>(b) 新しい `reason` の値を足す（画面の写し `SendTargetChangedReason` と辞書に当たる）<br>`requestId` は null か、新しい route の要求の id か | Z1（code を揃えたことで、本文の形も #4534 に揃える要が出た） | **(a)**。今のサーバーの 5 値だけ（`other` はサーバーが出さないので写し先にしない）。柵と同じ判定関数で S2 の中で出す。`requestId` は null。宛先（34）と名簿の版（31）が同時に違えば 34 を先（§4.2 (a)） |
+| U5 | S2 を戻したときの `relay-request-parent`（#4492 PR1 の観測の 1 行）の扱い。I10 では集めて捨て、`send-operation-rolled-back` だけを出すが、#4492 の観測は拒否のときこそ要る（`relay-service.ts:1010-1018` のコメント） | (a) 捨てる（I10 のまま）<br>(b) 戻しても出す（観測の行は DB を変えない）<br>(c) `send-operation-rolled-back` の 1 行に載せる | Z6（Issue の B4） | **(b')**。戻しても 1 行出す。1 操作に 1 行（答えになった判定のもの）、トランザクションが閉じた後に、rolled-back より前（§4.2 (d)） |
+| U7 | 新しい route の S3 が、`/send` の段の関数を呼ぶとき #4534 の送信の柵（ticket。`send/route.ts:567-569` の `openSendTicket`）を通すか。通すなら h-S3 の期待（§6.3）と I2・§4.4 の書き方を直す。PR0 は U7 に依存する期待を置かない | (a) 通す<br>(b) 通さない（I2・§4.4 のまま） | 独立レビュー r1 の必須 1（Z1） | **(a)**。S2 の三つ組で ticket を開き、起動と打鍵を `ticket.run` の中で。柵の拒否は S4 へ（I2・§4.2 S3・§4.4） |
+
+- 〔第 3.2 版の注（Z2。〔第 3.3 版〕下の表の Z2 で決めた）〕S4 の「relay を取り消す」は第 3.1 版の決定のまま（失敗ならいつも取り消す）、としていた。develop の今との食い違いの事実: CLI は relay を証明つきの `not_sent` でこの送信の relay のときだけ取り下げる（`src/cli/commands/message-dispatch.ts:131-133`・`:344-349`、#4600）。route の relay の台帳も、打っていないと言える試行のときだけ `failed` にし、`unknown` の試行は `unknown` のまま（`src/lib/relay/relay-bind.ts:424-428`、#4601）
+
+#### 〔第 3.3 版〕照合（claude-6、12-17）で出た未確定（PM が 12-17 に決めた）
+
+| # | 未確定 | 選択肢 | 出どころ | PM 決定 12-17 |
+|---|---|---|---|---|
+| Z2 | S4 の「送っていなければ」の読みと、relay の取り消しの基準（第 3.2 版は「PM の確認を取る」のまま） | (a) 4 つ（タスク・relay・grant・note）を 1 回だけ決めた `sendOutcome` で分ける。`unknown` では relay を `unknown` に置く<br>(b) 第 3.2 版のまま（relay はいつも取り消し、grant と note は `not_sent` だけ）<br>(c) いつも全部戻す | 照合 Q3 | **(a)**。今の CLI（`message-dispatch.ts:125-133`・`:344-352`）・route の台帳（`relay-bind.ts:415-432`）と同じ後始末（§4.2 S4・I6） |
+| 照合 P16 | §5.1 C3b の `roster_changed` を返す欄 | (a) 送信の系統の形（`code`・`roleSettings`・`sendOutcome`）<br>(b) 管理の形（`error` に code）<br>(c) 大文字の `ROSTER_CHANGED` | 照合 Q4 | **(a)**。`roleSettings` を必ず載せる（無いと CLI が 31 にしない、`role-failure.ts:68-70`）（§4.2 (a)・§5.1 C3b） |
+| 照合 P17 | 試験の hook の src の側の差し込み口 | (a) src に空の関数だけのモジュール、試験は `vi.mock`<br>(b) src に試験用の setter<br>(c) 環境変数 | 照合 Q5 | **(a)**。S2 の中には置かない（§4.3） |
 
 ---
 
@@ -515,6 +578,12 @@ PR0 の表とそのレビュー（`s9/review-4466-pr0-codex-r2.md` の新規 P1 
 5. `request.signal` が、Next.js の route で CLI の切断を反映するか（S3 の中断の確認）
 6. **既知の限界（記録）**: relay の行は端を `{worktreeId, instanceId}` だけで持ち、`toTool` を記録しない。配送（`relay-delivery.ts`）は名簿から tool を解決し直す。このため I2 の「決めた値を持ち回る」は、作成と打鍵までで、配送には届かない。ad-hoc の `--agent codex`（既定は claude）の relay は、配送では claude の pane を見る。方針の破れではない（antigravity なら配送の規則 0 が取り消す、#4456 (5)）。relay の行に tool を記録するかは、別の Issue で考える（PM が追跡を決める）
    - 〔第 3.2 版〕#4538（#4790）で、relay の行に要求元（`from`）の名簿の tool（`requester_tool`）が入った（名簿から解決できたときだけ。`relay-db.ts:119-151`）。`to` の端の tool はまだ記録しないので、この限界は `to` について残る
+7. 〔第 3.3 版〕Z2 の S4 で relay の台帳を書く関数（読んで確かめた範囲と、残り）:
+   - 確かめた: S4 の relay の送信の状態は、今の `/send` と同じく `RelaySendBinding.finishSettled`（`src/lib/relay/relay-bind.ts:346`）で決めて書ける。書き込みは `settleRelaySendState`（`src/lib/db/relay-bind-db.ts:430`）の UPDATE 1 つで、自分でトランザクションを開かないので、S4 の 1 トランザクションの中で呼べる。条件は、S3 が `reserveRelaySend`（`relay-bind.ts:158`）で予約し、`binding.hooks()` を `sendUserMessage` の入力の境目に渡していること（境目の記録が無いと、送れても `unknown`〔`noInputBoundary`〕になる、`relay-bind.ts:389-397`）
+   - 〔第 3.3 版 r1〕確かめた（確かめ `check-4466-v33.md` の (4) の読み）: (1) 予約（`reserveRelaySend`、`relay-bind.ts:158-196`）の中の書き込みは `reserveRelayBind` の UPDATE 1 つ（`relay-bind-db.ts:311-322`）で、自分でトランザクションを開かず、`RelaySendBinding` の constructor にも副作用は無い（`relay-bind.ts:223-227`）。S2 (c2) の中でも S3 の頭でも呼べる。ただしログが 2 つその場で出る（成功の `relay-bind-reserved` `:195`、例外の `relay-bind-reserve-failed` `:186`）ので、S2 に置くなら集める口が要る（I10。戻したのに「予約した」が残ると事実と違う）。**置き場は PR1b で選ぶ**: S2 (c2) なら予約の拒否は S2 の拒否（例外で戻す、I3a）で、ログを集める口が要る。S3 の頭なら確定の後の失敗（S4、`not_sent`）で、要るものは無い。(2) `cancelRelay`（`src/lib/db/relay-db.ts:403-417`）は UPDATE 1 つで、自分でトランザクションを開かず、ログも配信も無いので、S4 のトランザクションの中で呼べる。今の取り消しの道の `withdrawRelay`（`relay-service.ts:1116-1131`）は配送中の claim の確かめと `relay-cancelled` のログ（`:1129`）もするので、使うならログを集める。順は S4 の 2 のとおり（台帳を `failed` にしてから取り消す）
+8. 〔第 3.3 版 r1〕U4 の読み直しの、ほかの形（PM の補足 12-17。再現 `repro-4466-v33-m1.md` の未確認 2 点）:
+   - relay の端に、既定の解決と同じ形の穴は無い（確かめた）。`tryResolveRelayDeliveryTarget`（`src/lib/relay/relay-session-ref.ts:111-146`）は端の `instanceId` だけで `resolveSessionTarget` を呼ぶ（`requestedCliTool` を渡さない）。端はいつも `instanceId` を持つ（`RelayEndpoint`）ので、名簿の行があれば名簿、tool の名前の id なら `primary`、どちらでもなければ worktree の既定を**読む**（`resolve-session-target.ts:152-199`）。`fallback` は `null` にする（`relay-session-ref.ts:119-126`）。`relaySendTicketInit` の `confirm` は読み直した tool を比べる（`send-target-names.ts:95-97`）ので、既定の変化は `tool-changed` になる。tool の名前の id（`primary`）は既定を読まないが、tool が id で決まるので変わりようがない
+   - `--agent` だけの送信（`instanceId` 無し・`requestedCliTool` あり）は、S1 も S2 も `explicit` で要求の tool に解決し、既定を読まない（`resolve-session-target.ts:142-147`）。既定が変わっても宛先の食い違いではない（読み。打つ tool は要求のまま）。PR0 の表にこの形の h-S2 の行は無い（確かめた。`table.ts` の h-S2 の `default` の行は `target: { instanceId: '' }` で `agent` を持たず〔`:275`〕、`--agent` を持つ行〔`:139`・`:293`・`:295`〕は名簿に無い id つきで割り込みが無い。本文の組み立ては `instanceId` が空だと `target` を送らない〔`:312`〕）。§6.1 に対照の行として足した。**未確認、PR1b の最初に確かめる**: 新しい route が `target: { agent }` だけの本文を受けたとき、S1 の解決にその options をそのまま渡すこと（§4.1 は「名指しが無ければ既定」とだけ書いている）
 
 ---
 
