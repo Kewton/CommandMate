@@ -26,7 +26,31 @@ import {
   type MemRepositorySettings,
 } from '@/types/mem';
 
-type SaveState = null | 'saving' | 'saved' | 'conflict' | 'invalid' | 'failed';
+/**
+ * Issue #4847: a 409 is told one of three ways — only something other than the rules and
+ * features (an override) moved (`conflictOverrides`, the draft is kept), the rules or
+ * features moved and the draft was clean (`conflictRules`, the newer ones are shown), or
+ * the answer carried no settings (`conflictUnknown`). A dirty draft against moved rules or
+ * features is not a status: it is the band, where the person chooses.
+ */
+type SaveState = null | 'saving' | 'saved' | 'conflictOverrides' | 'conflictRules' | 'conflictUnknown' | 'invalid' | 'failed';
+
+/** The rules and features as edited (the draft) or as a draft started from. */
+interface Draft {
+  rules: MemBranchRule[];
+  features: MemFeatures;
+}
+
+const draftOf = (settings: MemRepositorySettings): Draft => ({ rules: settings.rules, features: settings.features });
+
+/** Same rules (in order: match, pattern, mode) and the same three switches. */
+function sameDraft(a: Draft, b: Draft): boolean {
+  return (
+    a.rules.length === b.rules.length &&
+    a.rules.every((rule, i) => rule.match === b.rules[i].match && rule.pattern === b.rules[i].pattern && rule.mode === b.rules[i].mode) &&
+    MEM_FEATURE_KEYS.every((key) => a.features[key] === b.features[key])
+  );
+}
 
 const INPUT_CLASS =
   'rounded border border-border bg-surface px-2 py-1 text-xs text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring';
@@ -46,12 +70,31 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
   const [features, setFeatures] = useState<MemFeatures>({ injectOnStart: false, promptOnEvents: false, popup: false });
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>(null);
+  /** Issue #4847: the rules or features moved elsewhere while the draft was dirty (the band). */
+  const [conflict, setConflict] = useState(false);
   const [newBranch, setNewBranch] = useState(initialOverrideBranch ?? '');
   const [newBranchMode, setNewBranchMode] = useState<MemMode>('on');
   const requestRef = useRef(0);
+  /** The latest settings received (S): every write names its version. */
+  const settingsRef = useRef<MemRepositorySettings | null>(null);
+  /** The rules and features the draft started from (B). */
+  const baseRef = useRef<Draft | null>(null);
+  /** The draft as it is now (D), read when an answer arrives. */
+  const draftRef = useRef<Draft>({ rules, features });
+  /** One write at a time (a second press while one is sent sends nothing). */
+  const sendingRef = useRef(false);
 
-  const adopt = useCallback((next: MemRepositorySettings) => {
+  useEffect(() => {
+    draftRef.current = { rules, features };
+  }, [rules, features]);
+
+  const takeSettings = useCallback((next: MemRepositorySettings) => {
+    settingsRef.current = next;
     setSettings(next);
+  }, []);
+
+  /** The only place an answer lines the draft up (with B, or with the answer). */
+  const alignDraft = useCallback((next: Draft) => {
     setRules(next.rules);
     setFeatures(next.features);
   }, []);
@@ -61,9 +104,13 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
     const request = requestRef.current;
     const result = await memSettingsApi.read(repositoryId);
     if (request !== requestRef.current) return;
-    if (result.ok) adopt(result.settings);
+    if (result.ok) {
+      takeSettings(result.settings);
+      baseRef.current = draftOf(result.settings);
+      alignDraft(draftOf(result.settings));
+    }
     setLoadFailed(!result.ok);
-  }, [adopt, repositoryId]);
+  }, [alignDraft, repositoryId, takeSettings]);
 
   useEffect(() => {
     void load();
@@ -72,52 +119,109 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
     };
   }, [load]);
 
+  /**
+   * An answer (Issue #4847): clean or dirty is judged now, with the draft as it is when the
+   * answer arrives and the B of that moment. A draft that is clean (or, for a save, is what
+   * was sent) follows the answer; a dirty one is kept. A 409 whose rules or features moved
+   * against a dirty draft raises the band and keeps both the draft and B.
+   */
   const settle = useCallback(
-    (result: MemSettingsResult) => {
+    (result: MemSettingsResult, sent: Draft | null) => {
+      const draft = draftRef.current;
+      const base = baseRef.current ?? draft;
+      const clean = sameDraft(draft, base);
       if (result.ok) {
-        adopt(result.settings);
+        const next = draftOf(result.settings);
+        takeSettings(result.settings);
+        baseRef.current = next;
+        if (clean || (sent !== null && sameDraft(draft, sent))) alignDraft(next);
         setSaveState('saved');
         onSaved?.();
         return;
       }
       if (result.status === 409) {
-        if (result.settings) adopt(result.settings);
-        setSaveState('conflict');
+        if (!result.settings) {
+          setSaveState('conflictUnknown');
+          return;
+        }
+        const next = draftOf(result.settings);
+        takeSettings(result.settings);
+        if (sameDraft(next, base)) {
+          setSaveState('conflictOverrides');
+          return;
+        }
+        if (clean) {
+          baseRef.current = next;
+          alignDraft(next);
+          setSaveState('conflictRules');
+          return;
+        }
+        setConflict(true);
+        setSaveState(null);
         return;
       }
       setSaveState(result.status === 400 ? 'invalid' : 'failed');
     },
-    [adopt, onSaved]
+    [alignDraft, onSaved, takeSettings]
+  );
+
+  /**
+   * Sends one write against S's version, only when B's rules and features are S's (so a
+   * draft is never sent over rules or features someone else changed), and one at a time.
+   */
+  const write = useCallback(
+    async (send: (version: number) => Promise<MemSettingsResult>, sent: Draft | null): Promise<MemSettingsResult | null> => {
+      const current = settingsRef.current;
+      const base = baseRef.current;
+      if (!current || !base || sendingRef.current || !sameDraft(base, draftOf(current))) return null;
+      sendingRef.current = true;
+      setSaveState('saving');
+      try {
+        const result = await send(current.version);
+        settle(result, sent);
+        return result;
+      } finally {
+        sendingRef.current = false;
+      }
+    },
+    [settle]
   );
 
   const saveRules = useCallback(async () => {
-    if (!settings) return;
-    setSaveState('saving');
-    settle(await memSettingsApi.save(repositoryId, { version: settings.version, features, rules }));
-  }, [features, repositoryId, rules, settings, settle]);
+    await write((version) => memSettingsApi.save(repositoryId, { version, features, rules }), { rules, features });
+  }, [features, repositoryId, rules, write]);
 
   const addOverride = useCallback(async () => {
-    if (!settings || newBranch.trim().length === 0) return;
-    setSaveState('saving');
-    const result = await memSettingsApi.saveOverride(repositoryId, settings.version, {
-      branch: newBranch.trim(),
-      mode: newBranchMode,
-      injectOnStart: null,
-      promptOnEvents: null,
-      popup: null,
-    });
-    settle(result);
-    if (result.ok) setNewBranch('');
-  }, [newBranch, newBranchMode, repositoryId, settings, settle]);
+    if (newBranch.trim().length === 0) return;
+    const result = await write(
+      (version) =>
+        memSettingsApi.saveOverride(repositoryId, version, {
+          branch: newBranch.trim(),
+          mode: newBranchMode,
+          injectOnStart: null,
+          promptOnEvents: null,
+          popup: null,
+        }),
+      null
+    );
+    if (result?.ok) setNewBranch('');
+  }, [newBranch, newBranchMode, repositoryId, write]);
 
   const removeOverride = useCallback(
     async (branch: string) => {
-      if (!settings) return;
-      setSaveState('saving');
-      settle(await memSettingsApi.removeOverride(repositoryId, settings.version, branch));
+      await write((version) => memSettingsApi.removeOverride(repositoryId, version, branch), null);
     },
-    [repositoryId, settings, settle]
+    [repositoryId, write]
   );
+
+  /** The band's "keep the draft": B becomes S's, then the draft is saved against S's version. */
+  const keepDraft = () => {
+    const current = settingsRef.current;
+    if (!current) return;
+    baseRef.current = draftOf(current);
+    setConflict(false);
+    void saveRules();
+  };
 
   const updateRule = (index: number, patch: Partial<MemBranchRule>) =>
     setRules((current) =>
@@ -146,6 +250,8 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
   if (!settings) return <p className="text-xs text-muted-foreground">{t('mem.loading')}</p>;
 
   const modeLabel = (mode: MemMode) => t(`mem.mode.${mode}`);
+  /** No write while one is sent, nor while the band waits for the person. */
+  const locked = saveState === 'saving' || conflict;
 
   return (
     <div className="space-y-3" data-testid={`repository-mem-${repositoryId}`}>
@@ -263,7 +369,7 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
       <Button
         size="sm"
         data-testid={`repository-mem-save-${repositoryId}`}
-        disabled={saveState === 'saving'}
+        disabled={locked}
         onClick={() => void saveRules()}
       >
         {t('mem.save')}
@@ -281,6 +387,7 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
                 variant="ghost"
                 size="sm"
                 aria-label={t('mem.overrides.remove', { branch: override.branch })}
+                disabled={locked}
                 onClick={() => void removeOverride(override.branch)}
               >
                 ×
@@ -315,12 +422,43 @@ export function RepositoryMemSettings({ repositoryId, initialOverrideBranch, onS
             variant="ghost"
             size="sm"
             data-testid={`repository-mem-override-add-${repositoryId}`}
+            disabled={locked}
             onClick={() => void addOverride()}
           >
             {t('mem.overrides.add')}
           </Button>
         </div>
       </section>
+
+      {conflict && (
+        <div
+          role="alert"
+          data-testid={`repository-mem-conflict-${repositoryId}`}
+          className="space-y-2 rounded border border-border p-2"
+        >
+          <p className="text-xs text-danger-foreground">{t('mem.conflict.message')}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              data-testid={`repository-mem-conflict-load-${repositoryId}`}
+              onClick={() => {
+                const current = settingsRef.current;
+                if (!current) return;
+                baseRef.current = draftOf(current);
+                alignDraft(draftOf(current));
+                setConflict(false);
+                setSaveState(null);
+              }}
+            >
+              {t('mem.conflict.load')}
+            </Button>
+            <Button size="sm" data-testid={`repository-mem-conflict-keep-${repositoryId}`} onClick={keepDraft}>
+              {t('mem.conflict.keep')}
+            </Button>
+          </div>
+        </div>
+      )}
 
       {saveState && saveState !== 'saving' && (
         <p
