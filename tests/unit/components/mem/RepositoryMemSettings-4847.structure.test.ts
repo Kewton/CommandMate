@@ -15,6 +15,9 @@
  *       referenced at most 4 times, only from `load` (the first read), `settle` (the answer)
  *       and the band's "read the server's" button's `onClick`.
  * Any other function that references a setter is a copy (each of its references counts).
+ * `updateRule` and `moveRule` themselves are referenced only from a person's operation (a JSX
+ * `onChange` / `onClick` attribute, not the band's "keep the draft" button): a reference anywhere
+ * else is a copy too (r1, review P2-6).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -156,6 +159,10 @@ export function analyze(source: string): StructureReport {
         (where.kind === 'named' && ALIGN_CALLERS.has(where.name)) ||
         (where.kind === 'jsx' && where.name === 'onClick' && where.testId.includes('conflict-load'));
       if (!allowed) report.copies.push(`${ALIGN} in ${label(where)} (line ${line})`);
+    } else if (USER_FUNCTIONS.has(id.text)) {
+      const where = enclosureOf(id);
+      const allowed = where.kind === 'jsx' && (where.name === 'onChange' || where.name === 'onClick') && !where.testId.includes('conflict-keep');
+      if (!allowed) report.copies.push(`${id.text} (a person's operation) in ${label(where)} (line ${line})`);
     } else if (wrappers.has(id.text)) {
       report.copies.push(`${id.text} (sets the draft) in ${label(enclosureOf(id))} (line ${line})`);
     }
@@ -218,6 +225,16 @@ describe('[#4847] the draft is replaced by an answer only through alignDraft (co
       mutated('const addOverride = useCallback(async () => {', `${ALIGN}({ rules: [], features: { injectOnStart: false, promptOnEvents: false, popup: false } });`)
     );
     expect(report.copies.join('\n')).toMatch(/alignDraft in addOverride/);
+  });
+
+  it('negative ④ (r1): updateRule(...) added in the success branch is a copy', () => {
+    const report = throughTempFile(mutated("setSaveState('saved');", 'updateRule(0, { pattern: result.settings.rules[0].pattern });'));
+    expect(report.copies.join('\n')).toMatch(/updateRule \(a person's operation\) in settle/);
+  });
+
+  it('negative ⑤ (r1): moveRule(0, 1) added in the success branch is a copy', () => {
+    const report = throughTempFile(mutated("setSaveState('saved');", 'moveRule(0, 1);'));
+    expect(report.copies.join('\n')).toMatch(/moveRule \(a person's operation\) in settle/);
   });
 
   it('negative ③: an alias (const put = setRules; put(...)) is a copy', () => {

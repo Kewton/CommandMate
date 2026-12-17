@@ -15,7 +15,7 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { RepositoryMemSettings } from '@/components/mem/RepositoryMemSettings';
 import { RepositoryList } from '@/components/repository/RepositoryList';
 import { MemItemsPanel } from '@/components/mem/MemItemsPanel';
@@ -92,6 +92,8 @@ type Responder = () => Reply | Promise<Reply>;
 let writes: Write[];
 let responders: Responder[];
 let modeGets: number;
+/** The items screen's reads (mode, list, notices), counted together (I8). */
+let itemGets: number;
 let onSaved: ReturnType<typeof vi.fn<() => void>>;
 
 const REPO: RepositoryListItem = { id: RID, name: 'app', displayName: null, path: '/repos/app', enabled: true, visible: true, worktreeCount: 1 };
@@ -101,6 +103,7 @@ beforeEach(() => {
   writes = [];
   responders = [];
   modeGets = 0;
+  itemGets = 0;
   onSaved = vi.fn<() => void>();
   vi.spyOn(repositoryApi, 'list').mockResolvedValue({ success: true, repositories: [REPO] } as never);
   global.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -112,10 +115,19 @@ beforeEach(() => {
       if (url.startsWith('/api/worktrees?')) return json(200, { repositories: [{ id: RID, path: '/repos/app', name: 'app' }], worktrees: [] });
       if (url.includes('/mem/mode')) {
         modeGets += 1;
+        itemGets += 1;
+        // The read after onSaved answers another mode, so its redraw can be waited for exactly.
+        if (modeGets > 1) return json(200, { ok: true, mode: 'derived', source: { level: 'override', repositoryId: RID, branch: 'feat/x' } });
         return json(200, { ok: true, mode: 'on', source: { level: 'rule', repositoryId: RID, branch: null, rulePosition: 0, pattern: 'feat/*' } });
       }
-      if (url.includes('/mem/notices')) return json(200, { ok: true, notices: [] });
-      if (url.includes('/mem?')) return json(200, { ok: true, mode: 'on', branch: 'feat/x', items: [], now: [], warnings: [] });
+      if (url.includes('/mem/notices')) {
+        itemGets += 1;
+        return json(200, { ok: true, notices: [] });
+      }
+      if (url.includes('/mem?')) {
+        itemGets += 1;
+        return json(200, { ok: true, mode: 'on', branch: 'feat/x', items: [], now: [], warnings: [] });
+      }
       return json(404, { ok: false, code: 'not_found' });
     }
     writes.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : null });
@@ -136,7 +148,7 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 type WriteKind = 'save' | 'add' | 'remove';
 type AnswerKind = 'ok' | 'conflictSame' | 'conflictMoved' | 'conflictBare' | 'invalid' | 'network';
-type DirtyKind = 'clean' | 'rules' | 'features' | 'reorder';
+type DirtyKind = 'clean' | 'rules' | 'features' | 'reorder' | 'rule0pattern' | 'rule0mode';
 
 const NEW_MODE = 'derived';
 const OTHER = override('other', 'on');
@@ -272,7 +284,14 @@ function readDraft(): RF {
   return { rules, features };
 }
 
-const overrideBranches = () => removeButtons().map((b) => b.getAttribute('aria-label')!.replace(/ の上書きを削除$/, ''));
+const MODE_LABEL: Record<string, string> = { off: 'off（使わない）', derived: 'derived（導いた状態だけ）', on: 'on（使う）' };
+/** Each override row as shown: its branch and its mode (or 「規則に従う」). */
+const overrideRows = () =>
+  removeButtons().map((b) => {
+    const spans = Array.from(b.closest('li')!.querySelectorAll('span'));
+    return `${spans[0].textContent} ${spans[1].textContent}`;
+  });
+const expectedOverrideRows = (s: MemRepositorySettings) => s.overrides.map((o) => `${o.branch} ${o.mode ? MODE_LABEL[o.mode] : '規則に従う'}`);
 
 function expectButtons(enabled: boolean) {
   const all = [saveButton(), addButton(), ...removeButtons()];
@@ -287,12 +306,12 @@ function expectScreen(m: Model, opts: { onSaved?: boolean } = {}) {
   const bandEl = band();
   if (m.band) {
     expect(bandEl).not.toBeNull();
-    expect(within(bandEl!).getByText(TEXT.band)).toBeInTheDocument();
+    expect(bandEl!.querySelector('p')?.textContent).toBe(TEXT.band);
   } else {
     expect(bandEl).toBeNull();
   }
   expect(readDraft()).toEqual(m.D);
-  expect(overrideBranches()).toEqual(m.S.overrides.map((o) => o.branch));
+  expect(overrideRows()).toEqual(expectedOverrideRows(m.S));
   expect(branchInput().value).toBe(m.branchInput);
   expect(branchMode().value).toBe(m.branchMode);
   if (opts.onSaved !== false) expect(onSaved).toHaveBeenCalledTimes(m.onSaved);
@@ -302,6 +321,8 @@ function applyDirty(d: RF, kind: DirtyKind): RF {
   if (kind === 'rules') return { ...d, rules: [...d.rules, { match: 'glob', pattern: 'feat/*', mode: 'off' }] };
   if (kind === 'features') return { ...d, features: { ...d.features, injectOnStart: !d.features.injectOnStart } };
   if (kind === 'reorder') return { ...d, rules: [d.rules[1], d.rules[0], ...d.rules.slice(2)] };
+  if (kind === 'rule0pattern') return { ...d, rules: [{ ...d.rules[0], pattern: 'main-2' }, ...d.rules.slice(1)] };
+  if (kind === 'rule0mode') return { ...d, rules: [{ ...d.rules[0], mode: 'off' }, ...d.rules.slice(1)] };
   return d;
 }
 
@@ -314,6 +335,10 @@ function dirtyScreen(kind: DirtyKind) {
     fireEvent.click(byId(`repository-mem-feature-${RID}-injectOnStart`));
   } else if (kind === 'reorder') {
     fireEvent.click(within(byId(`repository-mem-rule-${RID}-0`)).getByRole('button', { name: '下へ' }));
+  } else if (kind === 'rule0pattern') {
+    fireEvent.change(byId(`repository-mem-rule-pattern-${RID}-0`), { target: { value: 'main-2' } });
+  } else if (kind === 'rule0mode') {
+    fireEvent.change(byId(`repository-mem-rule-mode-${RID}-0`), { target: { value: 'off' } });
   }
 }
 
@@ -358,9 +383,14 @@ async function mount(kind: MountKind = 'direct'): Promise<Model> {
 }
 
 /** Sends one write answered with `kind`; returns the model after the answer. */
-async function writeAndAnswer(m: Model, write: WriteKind, kind: AnswerKind, opts: { moved?: RF; onSaved?: boolean } = {}): Promise<Model> {
+async function writeAndAnswer(
+  m: Model,
+  write: WriteKind,
+  kind: AnswerKind,
+  opts: { moved?: RF; onSaved?: boolean; answer?: MemRepositorySettings } = {}
+): Promise<Model> {
   const sent = write === 'save' ? m.D : null;
-  const answer = answerSettings(kind, write, m.S, sent, m.branchInput, opts.moved);
+  const answer = opts.answer ?? answerSettings(kind, write, m.S, sent, m.branchInput, opts.moved);
   responders.push(() => replyFor(kind, answer));
   const before = writes.length;
   press(write);
@@ -379,6 +409,18 @@ async function expectNextSave(m: Model) {
   fireEvent.click(saveButton());
   await waitFor(() => expect(writes).toHaveLength(before + 1));
   expect(writes[before]).toEqual({ method: 'PUT', url: BASE_URL, body: { version: m.S.version, features: m.D.features, rules: m.D.rules } });
+}
+
+/** P2-4: from the band, 「サーバーの値を読み込む」 (C3), then one save: its whole body is S's version and S's rules/features. */
+async function loadServerThenSave(m: Model, opts: { onSaved?: boolean } = {}) {
+  expect(m.band).toBe(true);
+  expectButtons(false);
+  const before = writes.length;
+  fireEvent.click(byId(`repository-mem-conflict-load-${RID}`));
+  const next = { ...m, B: rfOf(m.S), D: rfOf(m.S), band: false, status: null };
+  await waitFor(() => expectScreen(next, opts));
+  expect(writes).toHaveLength(before);
+  await expectNextSave(next);
 }
 
 /** A responder held by hand (no timers). */
@@ -418,7 +460,7 @@ describe('[#4847] 表 S: 書き込み × 答え × 下書き (A1–A7)', () => {
           expectScreen(m);
           m = await writeAndAnswer(m, write, answer);
           if (m.band) {
-            expectButtons(false);
+            await loadServerThenSave(m);
             return;
           }
           await expectNextSave(m);
@@ -437,7 +479,7 @@ describe('[#4847] 並べ替えだけで汚い下書き', () => {
       expectScreen(m);
       m = await writeAndAnswer(m, 'add', answer);
       if (m.band) {
-        expectButtons(false);
+        await loadServerThenSave(m);
         return;
       }
       await expectNextSave(m);
@@ -522,10 +564,13 @@ describe('[#4847] 帯の間 (C1–C5)', () => {
     });
   }
 
+  // r1 P2-2 (a): the second answer's rules/features are B0's again, so a judgement that read the
+  // old B (B0) instead of the B of the keep (S at C4) would take it for "unchanged" (A3) and drop the band.
   it('C5: 上書きの送信がまた 409 で規則・機能が違えば、再び帯（帯の間は送らない）', async () => {
     let m = await toBand('rules');
     const sent = m.D;
-    const answer = answerSettings('conflictMoved', 'save', m.S, sent, '');
+    const answer = answerSettings('conflictMoved', 'save', m.S, sent, '', rfOf(S0));
+    expect(sameRF(rfOf(answer!), rfOf(S0))).toBe(true);
     responders.push(() => replyFor('conflictMoved', answer));
     const before = writes.length;
     fireEvent.click(byId(`repository-mem-conflict-keep-${RID}`));
@@ -538,6 +583,28 @@ describe('[#4847] 帯の間 (C1–C5)', () => {
     fireEvent.click(saveButton());
     await Promise.resolve();
     expect(writes).toHaveLength(before + 1);
+  });
+
+  it("C5 (b): A4'（答え＝D）→ C4 → 2 回目の 409 で規則・機能が違う → 答えの時点で清いので帯なし・文 2", async () => {
+    let m = await mount();
+    dirtyScreen('rules');
+    m = { ...m, D: applyDirty(m.D, 'rules') };
+    const first = { ...m.S, version: m.S.version + 5, rules: m.D.rules, features: m.D.features };
+    m = await writeAndAnswer(m, 'save', 'conflictMoved', { answer: first });
+    expect(m.band).toBe(true);
+    // C4: B becomes S (= D), so the draft is clean from here.
+    const sent = m.D;
+    const second = answerSettings('conflictMoved', 'save', m.S, sent, '');
+    responders.push(() => replyFor('conflictMoved', second));
+    const before = writes.length;
+    fireEvent.click(byId(`repository-mem-conflict-keep-${RID}`));
+    await waitFor(() => expect(writes).toHaveLength(before + 1));
+    expect(writes[before]).toEqual({ method: 'PUT', url: BASE_URL, body: { version: m.S.version, features: sent.features, rules: sent.rules } });
+    m = oracle({ ...m, B: rfOf(m.S), band: false }, 'save', sent, 'conflictMoved', second);
+    expect(m.band).toBe(false);
+    expect(m.status).toBe(TEXT.conflictRules);
+    await waitFor(() => expectScreen(m));
+    await expectNextSave(m);
   });
 });
 
@@ -582,7 +649,7 @@ describe('[#4847] 送信中に触った下書き (F2): 清い・汚いは答え�
           m = oracle(m, write, sent, answer, settings);
           await waitFor(() => expectScreen(m));
           if (m.band) {
-            expectButtons(false);
+            await loadServerThenSave(m);
             return;
           }
           await expectNextSave(m);
@@ -590,6 +657,187 @@ describe('[#4847] 送信中に触った下書き (F2): 清い・汚いは答え�
       }
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// r1 (reinst-4847-r1.md): the rows the mutation run and review ② asked for.
+// ---------------------------------------------------------------------------
+
+describe('[#4847] r1-1: 既存の規則 0 の pattern だけ・mode だけを変えた汚い下書き', () => {
+  for (const dirty of ['rule0pattern', 'rule0mode'] as const) {
+    it(`add → A1/A2 成功 / 下書き ${dirty}`, async () => {
+      let m = await mount();
+      dirtyScreen(dirty);
+      m = { ...m, D: applyDirty(m.D, dirty) };
+      expectScreen(m);
+      m = await writeAndAnswer(m, 'add', 'ok');
+      await expectNextSave(m);
+    });
+
+    it(`save → A4 409・規則と機能が違う / 下書き ${dirty}`, async () => {
+      let m = await mount();
+      dirtyScreen(dirty);
+      m = { ...m, D: applyDirty(m.D, dirty) };
+      expectScreen(m);
+      m = await writeAndAnswer(m, 'save', 'conflictMoved');
+      expect(m.band).toBe(true);
+      await loadServerThenSave(m);
+    });
+  }
+});
+
+/** The server lines a saved rule up (`dev/*` → `dev/**`): the answer differs from what was sent. */
+const normalized = (sent: RF): RF => ({
+  rules: sent.rules.map((r) => (r.match === 'glob' && r.pattern !== null ? { ...r, pattern: r.pattern.replace(/\*$/, '**') } : r)),
+  features: sent.features,
+});
+
+describe('[#4847] r1-2: 保存の成功で、答えの規則が送った値と違う（サーバーがそろえた形）', () => {
+  for (const dirty of ['clean', 'rules'] as const) {
+    it(`save → A1 成功・答え ≠ 送った値 / 下書き ${dirty} → D = B = 答えの値`, async () => {
+      let m = await mount();
+      dirtyScreen(dirty);
+      m = { ...m, D: applyDirty(m.D, dirty) };
+      const sent = m.D;
+      const answer = { ...m.S, version: m.S.version + 1, ...normalized(sent) };
+      expect(sameRF(rfOf(answer), sent)).toBe(false);
+      m = await writeAndAnswer(m, 'save', 'ok', { answer });
+      expect(m.D).toEqual(rfOf(answer));
+      await expectNextSave(m);
+    });
+  }
+
+  it('F2: save の送信中に features を触る → A1 成功・答え ≠ 送った値 → D は打った値のまま、B = 答え', async () => {
+    let m = await mount();
+    const sent = m.D;
+    const answer = { ...m.S, version: m.S.version + 1, ...normalized(sent) };
+    expect(sameRF(rfOf(answer), sent)).toBe(false);
+    const hold = held();
+    responders.push(hold.responder);
+    press('save');
+    await waitFor(() => expect(writes).toHaveLength(1));
+    dirtyScreen('features');
+    m = { ...m, D: applyDirty(m.D, 'features') };
+    const typed = m.D;
+    hold.release(replyFor('ok', answer));
+    m = oracle(m, 'save', sent, 'ok', answer);
+    expect(m.D).toEqual(typed);
+    expect(m.B).toEqual(rfOf(answer));
+    await waitFor(() => expectScreen(m));
+    await expectNextSave(m);
+  });
+});
+
+describe('[#4847] r1-3: 汚い下書きで送り、答えの前に元に戻す（答えの時点で清い）', () => {
+  for (const dirty of ['rules', 'features'] as const) {
+    it(`save（${dirty} が汚い）→ 答えの前に戻す → A4 409・規則と機能が違う → 帯なし・文 2`, async () => {
+      let m = await mount();
+      dirtyScreen(dirty);
+      m = { ...m, D: applyDirty(m.D, dirty) };
+      const sent = m.D;
+      const answer = answerSettings('conflictMoved', 'save', m.S, sent, '');
+      const hold = held();
+      responders.push(hold.responder);
+      press('save');
+      await waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toEqual(expectedRequest('save', m));
+      // Undo the edit while it is sent: D = B again.
+      if (dirty === 'rules') fireEvent.click(within(byId(`repository-mem-rule-${RID}-2`)).getByRole('button', { name: '規則を削除' }));
+      else fireEvent.click(byId(`repository-mem-feature-${RID}-injectOnStart`));
+      m = { ...m, D: m.B };
+      expect(readDraft()).toEqual(m.B);
+      hold.release(replyFor('conflictMoved', answer));
+      m = oracle(m, 'save', sent, 'conflictMoved', answer);
+      expect(m.band).toBe(false);
+      expect(m.status).toBe(TEXT.conflictRules);
+      await waitFor(() => expectScreen(m));
+      await expectNextSave(m);
+    });
+  }
+});
+
+/*
+ * r1-4 (review P2-1): two presses inside one act reach the second handler before any redraw,
+ * so the `disabled` attribute cannot stop it; only the handler's own one-at-a-time check can.
+ *
+ * I9 (entering a write's handler while B ≠ S) cannot be built as a row: B ≠ S only begins inside
+ * the answer of a write, and from that write's start the save, add and remove buttons are drawn
+ * disabled ('saving'); the redraw that would enable them is the same one that draws the band
+ * (also disabled). A press in between (same act as the answer, before any redraw) meets a
+ * disabled button, and a browser does not dispatch a click on one. The last row shows exactly
+ * this; the handler's own check (B's rules/features against S's) stays as a second guard.
+ */
+const pressNative = (write: WriteKind) => {
+  if (write === 'save') saveButton().click();
+  else if (write === 'add') addButton().click();
+  else removeButton('old').click();
+};
+
+describe('[#4847] r1-4: 再描画の前の 2 度押し（ハンドラ側の判定）', () => {
+  for (const write of WRITES) {
+    it(`F1: 同じ act の中で ${write} を 2 回押しても 2 本目は送らない`, async () => {
+      const m = await mount();
+      const answer = answerSettings('ok', write, m.S, write === 'save' ? m.D : null, m.branchInput);
+      responders.push(() => replyFor('ok', answer));
+      responders.push(() => replyFor('ok', answer));
+      act(() => {
+        pressNative(write);
+        pressNative(write);
+      });
+      await waitFor(() => expectScreen(oracle(m, write, write === 'save' ? m.D : null, 'ok', answer)));
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toEqual(expectedRequest(write, m));
+    });
+  }
+
+  it('I9: 帯を出す答えの処理と同じ act の中の押下は、送信中の disabled が帯の描画まで続くため行にできない（送らない）', async () => {
+    let m = await mount();
+    dirtyScreen('rules');
+    m = { ...m, D: applyDirty(m.D, 'rules') };
+    const answer = answerSettings('conflictMoved', 'save', m.S, m.D, '');
+    const hold = held();
+    let answered = false;
+    responders.push(async () => {
+      const reply = await hold.responder();
+      answered = true;
+      return reply;
+    });
+    press('save');
+    await waitFor(() => expect(writes).toHaveLength(1));
+    let disabledAtPress: boolean | null = null;
+    let bandAtPress: boolean | null = null;
+    await act(async () => {
+      hold.release(replyFor('conflictMoved', answer));
+      // Let the answer reach the handler (json → settle → the write's finally) without a redraw.
+      for (let i = 0; i < 50 && !answered; i += 1) await Promise.resolve();
+      for (let i = 0; i < 50; i += 1) await Promise.resolve();
+      disabledAtPress = saveButton().disabled;
+      bandAtPress = band() !== null;
+      saveButton().click();
+    });
+    // The answer was taken, the band is not drawn yet, and the button is still the sending one's: disabled.
+    expect(answered).toBe(true);
+    expect(bandAtPress).toBe(false);
+    expect(disabledAtPress).toBe(true);
+    expect(writes).toHaveLength(1);
+    m = oracle(m, 'save', m.D, 'conflictMoved', answer);
+    expect(m.band).toBe(true);
+    await waitFor(() => expectScreen(m));
+    expect(writes).toHaveLength(1);
+  });
+});
+
+describe('[#4847] r1-9: 上書きの一覧はブランチ名とモードを行ごとに比べる', () => {
+  it('add → 409 で既存の上書きのモードだけが変わる（規則・機能は同じ）→ 文 1・一覧のモードが新しい', async () => {
+    let m = await mount();
+    dirtyScreen('rules');
+    m = { ...m, D: applyDirty(m.D, 'rules') };
+    const answer: MemRepositorySettings = { ...m.S, version: m.S.version + 5, overrides: [override('old', null)] };
+    m = await writeAndAnswer(m, 'add', 'conflictSame', { answer });
+    expect(m.status).toBe(TEXT.conflictOverrides);
+    expect(overrideRows()).toEqual(['old 規則に従う']);
+    await expectNextSave(m);
+  });
 });
 
 describe('[#4847] I8: PC（RepositoryList）とスマホ（MemItemsPanel）で同じ', () => {
@@ -607,7 +855,7 @@ describe('[#4847] I8: PC（RepositoryList）とスマホ（MemItemsPanel）で�
     m = { ...m, D: applyDirty(m.D, 'rules') };
     m = await writeAndAnswer(m, 'add', 'conflictMoved', { onSaved: false });
     expect(m.band).toBe(true);
-    expectButtons(false);
+    await loadServerThenSave(m, { onSaved: false });
   });
 
   it('スマホ: 上書きの追加の成功で、読み直しの後も編集中の規則が残り、ブランチ名の欄が空になる (A2・汚い)', async () => {
@@ -615,11 +863,13 @@ describe('[#4847] I8: PC（RepositoryList）とスマホ（MemItemsPanel）で�
     expect(branchInput().value).toBe('feat/x');
     dirtyScreen('rules');
     m = { ...m, D: applyDirty(m.D, 'rules') };
+    // r1 P2-5: the first read's line, then the read after onSaved answers another mode; wait for exactly its line.
+    await waitFor(() => expect(screen.getByTestId('mem-items-mode').textContent).toBe('このブランチの mode：on（使う）（規則 feat/*）'));
     const gets = modeGets;
     m = await writeAndAnswer(m, 'add', 'ok', { onSaved: false });
     // onSaved reads the items screen again; the draft is looked at after it has redrawn.
     await waitFor(() => expect(modeGets).toBeGreaterThan(gets));
-    await waitFor(() => expect(screen.getByTestId('mem-items-mode').textContent).not.toBe('読み込み中…'));
+    await waitFor(() => expect(screen.getByTestId('mem-items-mode').textContent).toBe('このブランチの mode：derived（導いた状態だけ）（ブランチの上書き）'));
     expectScreen(m, { onSaved: false });
     expect(branchInput().value).toBe('');
     await expectNextSave(m);
@@ -629,9 +879,14 @@ describe('[#4847] I8: PC（RepositoryList）とスマホ（MemItemsPanel）で�
     let m = await mount('items');
     dirtyScreen('rules');
     m = { ...m, D: applyDirty(m.D, 'rules') };
+    await waitFor(() => expect(itemGets).toBeGreaterThanOrEqual(3));
+    const gets = itemGets;
     m = await writeAndAnswer(m, 'add', 'conflictMoved', { onSaved: false });
     expect(m.band).toBe(true);
-    expectButtons(false);
     expect(writes.every((w) => w.method !== 'GET')).toBe(true);
+    // r1 P2-5: a 409 does not call onSaved, so the items screen does not read again.
+    expect(itemGets).toBe(gets);
+    await loadServerThenSave(m, { onSaved: false });
+    await waitFor(() => expect(itemGets).toBe(gets + 3));
   });
 });
