@@ -8,8 +8,8 @@
  * - L1 every step of publish.yml: position, name, full `run` (or `uses` + `with`).
  * - L2 the `env` of publish.yml's workflow / every job / every step, and of
  *   ci-pr.yml's workflow / job `build` / its `npm run build` step: equal in full
- *   to the tables with the `NODE_OPTIONS` key left out. `NODE_OPTIONS` itself is
- *   checked for shape (R4), equality (EQ) and floor (FLOOR).
+ *   to the tables with the `NODE_OPTIONS` key left out. NODE_OPTIONS の形は L2 の
+ *   全ての場所で固定（R4）、値の等しさ・下限はビルド経路（EQ・FLOOR）。
  * - L3 no `defaults`, no `working-directory`, no `shell` there.
  * - L4 every package.json script that the npm commands of the table (`npm ci`,
  *   `npm pack`, `npm publish`, `npm run X`) may run: its current value or undefined.
@@ -411,11 +411,34 @@ function effectiveHeap(workflow: Workflow, jobId: string, index: number): Heap {
   const step = job?.steps?.[index];
   const holder = [step?.env, job?.env, workflow.env].find((env) => env && 'NODE_OPTIONS' in env);
   if (!holder) return { missing: true };
-  const value = String(holder.NODE_OPTIONS);
+  return heapOf(holder.NODE_OPTIONS);
+}
+
+/** R4: a NODE_OPTIONS value must be, in full, exactly `--max-old-space-size=<decimal>`. */
+function heapOf(raw: unknown): { mb: number } | { malformed: string } {
+  const value = String(raw);
   const prefix = '--max-old-space-size=';
   const digits = value.startsWith(prefix) ? value.slice(prefix.length) : '';
   if (digits === '' || ![...digits].every((c) => c >= '0' && c <= '9')) return { malformed: value };
   return { mb: Number(digits) };
+}
+
+/** R4 (L2): the shape of NODE_OPTIONS at every place L2 compares, build path or not. */
+function nodeOptionsShapeViolations(publish: Workflow, ci: Workflow, ciStepIndex: number | null): Violation[] {
+  const places: Array<[string, Env]> = [['publish.yml workflow', publish.env]];
+  for (const [id, job] of Object.entries(publish.jobs)) {
+    places.push([`publish.yml job ${id}`, job.env]);
+    (job.steps ?? []).forEach((s, i) => places.push([`publish.yml ${id} step #${i}`, s.env]));
+  }
+  places.push(['ci-pr.yml workflow', ci.env], ['ci-pr.yml job build', ci.jobs.build?.env]);
+  if (ciStepIndex !== null) {
+    places.push(['ci-pr.yml build npm run build step', ci.jobs.build?.steps?.[ciStepIndex]?.env]);
+  }
+  return places.flatMap(([where, env]) => {
+    if (!env || !('NODE_OPTIONS' in env)) return [];
+    const heap = heapOf(env.NODE_OPTIONS);
+    return 'malformed' in heap ? [{ rule: 'R4' as const, detail: `${where} NODE_OPTIONS: ${heap.malformed}` }] : [];
+  });
 }
 
 /** R6: the position of the one step of ci-pr.yml's `build` job that runs `npm run build`. */
@@ -437,6 +460,7 @@ function verify(publish: Workflow, ci: Workflow, pkg: Pkg, root = ROOT, tables: 
   const violations: Violation[] = [
     ...tableViolations(publish, tables),
     ...envViolations(publish, ci, ciStepIndex, tables),
+    ...nodeOptionsShapeViolations(publish, ci, ciStepIndex),
     ...scriptViolations(pkg.scripts, tables),
     ...stepKeyViolations(publish, ci),
     ...npmConfigViolations(pkg, root),
@@ -446,7 +470,8 @@ function verify(publish: Workflow, ci: Workflow, pkg: Pkg, root = ROOT, tables: 
   if (typeof ciAt !== 'number') violations.push(ciAt);
   else {
     const heap = effectiveHeap(ci, 'build', ciAt);
-    if ('malformed' in heap) violations.push({ rule: 'R4', detail: `ci-pr.yml Build NODE_OPTIONS: ${heap.malformed}` });
+    // A malformed value is already reported as R4 by nodeOptionsShapeViolations.
+    if ('malformed' in heap) expectedMb = null;
     else if ('missing' in heap) violations.push({ rule: 'EQ', detail: 'ci-pr.yml Build has no NODE_OPTIONS' });
     else expectedMb = heap.mb;
   }
@@ -461,8 +486,8 @@ function verify(publish: Workflow, ci: Workflow, pkg: Pkg, root = ROOT, tables: 
   for (const ref of steps) {
     const heap = effectiveHeap(publish, ref.job, ref.index);
     const where = `${ref.job} #${ref.index} ${ref.name}`;
-    if ('malformed' in heap) violations.push({ rule: 'R4', detail: `${where}: NODE_OPTIONS ${heap.malformed}` });
-    else if ('missing' in heap) violations.push({ rule: 'EQ', detail: `${where}: missing (ci-pr Build: ${expectedMb})` });
+    if ('malformed' in heap) continue; // reported as R4 by nodeOptionsShapeViolations
+    if ('missing' in heap) violations.push({ rule: 'EQ', detail: `${where}: missing (ci-pr Build: ${expectedMb})` });
     else if (expectedMb !== null && heap.mb !== expectedMb) {
       violations.push({ rule: 'EQ', detail: `${where}: ${heap.mb} (ci-pr Build: ${expectedMb})` });
     }
@@ -717,6 +742,18 @@ describe('publish.yml next build heap cap (Issue #4834)', () => {
       const wf = clone(publish);
       job(wf).env = { NODE_OPTIONS: `${String(job(publish).env?.NODE_OPTIONS)} --max-old-space-size-percentage=25` };
       expect(rules(verify(viaWorkflow(wf), ci, pkg))).toEqual(['R4']);
+    });
+
+    it('a multi-flag NODE_OPTIONS on a step off the build path (Security audit)', () => {
+      const wf = clone(publish);
+      const SECURITY_AUDIT = 6;
+      expect(stepAt(wf, SECURITY_AUDIT).name).toBe('Security audit');
+      stepAt(wf, SECURITY_AUDIT).env = { NODE_OPTIONS: '--max-old-space-size=6144 --import data:text/javascript,0' };
+      const v = verify(viaWorkflow(wf), ci, pkg);
+      expect(rules(v)).toEqual(['R4']);
+      expect(v.violations.map((x) => x.detail)).toEqual([
+        `publish.yml publish step #${SECURITY_AUDIT} NODE_OPTIONS: --max-old-space-size=6144 --import data:text/javascript,0`,
+      ]);
     });
 
     it('an .npmrc at the repo root', () => {
