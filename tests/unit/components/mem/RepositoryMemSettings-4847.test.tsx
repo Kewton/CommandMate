@@ -585,7 +585,7 @@ describe('[#4847] 帯の間 (C1–C5)', () => {
     expect(writes).toHaveLength(before + 1);
   });
 
-  it("C5 (b): A4'（答え＝D）→ C4 → 2 回目の 409 で規則・機能が違う → 答えの時点で清いので帯なし・文 2", async () => {
+  it("C5 (b): A4'（答え＝D）→ C4 → 2 回目の 409 で規則・機能が違う → 答えの時点で清いので帯なし・文 2（清い下書きの 409 は帯なし）", async () => {
     let m = await mount();
     dirtyScreen('rules');
     m = { ...m, D: applyDirty(m.D, 'rules') };
@@ -730,7 +730,7 @@ describe('[#4847] r1-2: 保存の成功で、答えの規則が送った値と�
 
 describe('[#4847] r1-3: 汚い下書きで送り、答えの前に元に戻す（答えの時点で清い）', () => {
   for (const dirty of ['rules', 'features'] as const) {
-    it(`save（${dirty} が汚い）→ 答えの前に戻す → A4 409・規則と機能が違う → 帯なし・文 2`, async () => {
+    it(`save（${dirty} が汚い）→ 答えの前に戻す → A4 409・規則と機能が違う → 帯なし・文 2（清い下書きの 409 は帯なし）`, async () => {
       let m = await mount();
       dirtyScreen(dirty);
       m = { ...m, D: applyDirty(m.D, dirty) };
@@ -764,8 +764,11 @@ describe('[#4847] r1-3: 汚い下書きで送り、答えの前に元に戻す�
  * the answer of a write, and from that write's start the save, add and remove buttons are drawn
  * disabled ('saving'); the redraw that would enable them is the same one that draws the band
  * (also disabled). A press in between (same act as the answer, before any redraw) meets a
- * disabled button, and a browser does not dispatch a click on one. The last row shows exactly
- * this; the handler's own check (B's rules/features against S's) stays as a second guard.
+ * disabled button, and a browser does not dispatch a click on one. The last row records that it
+ * cannot be built and fixes only the product's side: a press there finds the save button disabled
+ * and sends nothing. It does not fix when the band is drawn (that is React's and the act's), so it
+ * stays green however those draw, as long as the product is right. The handler's own check (B's
+ * rules/features against S's) stays as a second guard.
  */
 const pressNative = (write: WriteKind) => {
   if (write === 'save') saveButton().click();
@@ -805,19 +808,16 @@ describe('[#4847] r1-4: 再描画の前の 2 度押し（ハンドラ側の判�
     press('save');
     await waitFor(() => expect(writes).toHaveLength(1));
     let disabledAtPress: boolean | null = null;
-    let bandAtPress: boolean | null = null;
     await act(async () => {
       hold.release(replyFor('conflictMoved', answer));
       // Let the answer reach the handler (json → settle → the write's finally) without a redraw.
       for (let i = 0; i < 50 && !answered; i += 1) await Promise.resolve();
       for (let i = 0; i < 50; i += 1) await Promise.resolve();
       disabledAtPress = saveButton().disabled;
-      bandAtPress = band() !== null;
       saveButton().click();
     });
-    // The answer was taken, the band is not drawn yet, and the button is still the sending one's: disabled.
+    // The answer was taken, and the save button is disabled at the press (nothing is sent).
     expect(answered).toBe(true);
-    expect(bandAtPress).toBe(false);
     expect(disabledAtPress).toBe(true);
     expect(writes).toHaveLength(1);
     m = oracle(m, 'save', m.D, 'conflictMoved', answer);
