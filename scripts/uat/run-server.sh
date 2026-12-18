@@ -711,6 +711,7 @@ up_on_exit() {
     local rc=$? st sock_dir
     [ "$UP_DONE" -eq 1 ] && return 0
     [ -n "$UP_TOKEN" ] || return 0
+    up_exit_mark trap
     log "up failed (exit $rc): removing what this run made"
     sock_dir=""
     [ -z "$UP_STATE" ] || [ ! -f "$UP_STATE" ] || sock_dir=$(state_get "$UP_STATE" sock_dir)
@@ -750,6 +751,20 @@ remove_socket_dir_tmux_only() {
     local sock="$1/tmux.sock"
     [ -n "$1" ] && [ -S "$sock" ] || return 0
     tmux -S "$sock" kill-server 2>/dev/null || true
+}
+
+# Test seam only (#4859 r3): with mark:up-exit in CM_VERIFY_TEST_HANDOFF and CM_VERIFY_TEST_HANDOFF_DIR set, each
+# way out of `up`'s after-go part (E1〜E10, OK; and `trap`, up_on_exit's start) appends a line to <dir>/up-exits:
+# `<name> go=<present|absent> t=<now> ack=<ack's mtime|->` (times by perl's Time::HiRes; "-" when it cannot say).
+# Without the seam it does nothing.
+up_exit_mark() { # <name>
+    [ -n "${CM_VERIFY_TEST_HANDOFF_DIR:-}" ] || return 0
+    case ",${CM_VERIFY_TEST_HANDOFF:-}," in *",mark:up-exit,"*) ;; *) return 0 ;; esac
+    local go=absent times
+    [ -n "$UP_GO" ] && [ -d "$UP_GO" ] && go=present
+    times=$(perl -MTime::HiRes=time,stat -e 'my @s = stat($ARGV[0]); printf "t=%.3f ack=%s", time, (@s ? sprintf("%.3f", $s[9]) : "-")' "${UP_ACK:-/nonexistent}" 2>/dev/null) || times="t=- ack=-"
+    printf '%s go=%s %s\n' "$1" "$go" "$times" >> "$CM_VERIFY_TEST_HANDOFF_DIR/up-exits" 2>/dev/null || true
+    return 0
 }
 
 fail_up() { # <message> — says why and ends `up`; the state and the release are up_on_exit's
@@ -973,30 +988,41 @@ cmd_up() {
     #   - the limit (the child's own deadline + 2 s, daily.sh's form) passed: with ack it is a receipt; without, the
     #     waiting child is stopped — its group only when ps shows it leads one (never an unchecked number, as
     #     up_handoff_fail), else its pid — and stage=ack. What is left is down's procedure's (after-go, up_on_exit).
-    # Test seam only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others.
+    # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
+    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK).
     while :; do
-        [ -d "$UP_ACK" ] && break
+        if [ -d "$UP_ACK" ]; then
+            up_exit_mark E1
+            break
+        fi
         lock_test_pause up-ack-wait
         if up_server_ended; then
             if [ -d "$UP_ACK" ]; then
                 log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+                up_exit_mark E2
                 exit 1
             fi
             log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            up_exit_mark E3
             fail_up "handoff-failed stage=ack"
         fi
         if [ "$(date +%s)" -gt $((deadline + 2)) ]; then
-            [ -d "$UP_ACK" ] && break
+            if [ -d "$UP_ACK" ]; then
+                up_exit_mark E4
+                break
+            fi
             log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping it"
             if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
                 kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
                 wait "$UP_SERVER_PID" 2>/dev/null
                 UP_CHILD_REAPED=1
                 lock_drain_group "$UP_SERVER_PID" 1
+                up_exit_mark E5
             else
                 kill -s KILL "$UP_SERVER_PID" 2>/dev/null
                 wait "$UP_SERVER_PID" 2>/dev/null
                 UP_CHILD_REAPED=1
+                up_exit_mark E6
             fi
             fail_up "handoff-failed stage=ack"
         fi
@@ -1009,9 +1035,12 @@ cmd_up() {
     while [ $i -lt 50 ] && [ -z "$db" ]; do
         if up_server_ended; then
             log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            up_exit_mark E7
             exit 1
         fi
         db=$(env_value_of "$UP_SERVER_PID" CM_DB_PATH)
+        # Test seam only (fault:up-db-unreadable in CM_VERIFY_TEST_HANDOFF): the environment reads as unreadable.
+        if lock_test_fault up-db-unreadable; then db=""; fi
         [ -n "$db" ] || sleep 0.1
         i=$((i + 1))
     done
@@ -1019,6 +1048,7 @@ cmd_up() {
         "$RUN_DIR"/*) ;;
         *)
             log "pid $UP_SERVER_PID has CM_DB_PATH='$db', not under $RUN_DIR"
+            up_exit_mark E8
             exit 1
             ;;
     esac
@@ -1027,10 +1057,12 @@ cmd_up() {
     while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID"; do
         if up_server_ended; then
             log "the server (pid $UP_SERVER_PID) exited before it listened on $PORT; see $RUN_DIR/server.log"
+            up_exit_mark E9
             exit 1
         fi
         if [ $i -ge $((WAIT_LISTEN * 10)) ]; then
             log "the server (pid $UP_SERVER_PID) did not listen on $PORT within $WAIT_LISTEN s"
+            up_exit_mark E10
             exit 1
         fi
         sleep 0.1
@@ -1041,6 +1073,7 @@ cmd_up() {
     state_set "$UP_STATE" up_pid ""
     state_set "$UP_STATE" status up
     UP_DONE=1
+    up_exit_mark OK
     trap - EXIT INT TERM
     rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null
     log "up: run $run_id, pid $UP_SERVER_PID, port $PORT, tmux $sock"

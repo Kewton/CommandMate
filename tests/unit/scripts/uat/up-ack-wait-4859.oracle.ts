@@ -1,54 +1,95 @@
 /**
- * The reference reading of "when does `run-server.sh up` say it started the server" (Issue #4859, K16's
- * recommendation A; worker-brief-4858 §4 table T4 and §10 M2・S1〜S4).
+ * The reference reading of "how does `run-server.sh up` end after it made `go`" (Issue #4859, K16's recommendation
+ * A; worker-brief-4858 §4 table T4, §10; reinst-4858-r3 §1〜§3: the table is "way out × atom").
  *
- * It imports neither src/ nor scripts/: every answer is written out here from the invariants alone —
+ * It imports neither src/ nor scripts/: every answer is written out here from the atoms of the specification below,
+ * not from the implementation.
  *
- *   - I2: `up` ends with 0 only when the child made its receipt (`ack`: it goes on to exec the server).
- *     Otherwise it fails. After `up` made `go`, a child that ends without `ack`, or a wait that passes its
- *     limit, is `handoff-failed stage=ack` (state `failed`). A child that made `go` itself first (it
- *     withdrew before `up`'s signal) stays `handoff-failed stage=abort` (table D of #4288, unchanged);
- *   - I3: `up` does not remove `go` before it saw `ack`, the child's end or the wait's limit — so a child
- *     whose first look at `go` is late still finds it, makes `ack` and execs (seen in the row as: the
- *     server exec'd and the child did not withdraw);
- *   - the limit of the wait is the child's own deadline + 2 s (daily.sh's `DEADLINE + 2`): a child that
- *     never answers is given up between its deadline and deadline + 2 s + the stop of its group (S3);
- *   - a failed `up` after `go` leaves no child and no lock: the next taker gets the lock (S1・S4);
- *   - the known limit (S2, the PM's approval): with `--wait-listen 0` nothing is watched after `ack`, so a
- *     child that dies after its receipt and before the exec — killed once `up` has ended, the child still held
- *     right after `ack` — leaves a run that reads as `up` (exit 0) where the held child's environment can be read
- *     (MachineFacts.envReadable); where it cannot, `up` cannot confirm CM_DB_PATH and fails (1). With
- *     `--wait-listen` > 0 that `up` fails;
- *   - `ack` is read again after every other observation (codex P1-1): a child that made `ack` and then ended
- *     before `up` read it is not `stage=ack` — the server ended (W3): `up` fails at once (exit 1, `failed`),
- *     whatever `--wait-listen`; an `ack` made before `up` read the limit is a receipt, not a wait run out;
- *   - after `go` a failed `up` is down's procedure (after-go, record t1): a group that cannot be shown empty
- *     keeps the server's record and the lock (`failed-server-left`), as `down` does (W4);
- *   - a child whose end `up` sees fails `up` promptly, not at the limit (the mutation rs-ended-false);
- *   - without the seams' variables nothing waits on them: the handover is the ordinary one (W6).
+ * ## The ways out (reinst-4858-r3 §1): everything from `UP_PHASE=after-go` to `UP_DONE=1`
+ *   E1  the wait's first look sees `ack` (passes on)          E6  the limit, its group not shown → its pid stopped, stage=ack
+ *   E2  the child ended, `ack` there → exit 1                 E7  the child ended while CM_DB_PATH is read → exit 1
+ *   E3  the child ended, no `ack` → stage=ack                 E8  CM_DB_PATH not under the run dir (or unreadable) → exit 1
+ *   E4  the limit, `ack` there (passes on)                    E9  the child ended while `up` waits for the listen → exit 1
+ *   E5  the limit, its group shown → stopped, stage=ack       E10 the listen's time-out → exit 1
+ *   OK  status up, UP_DONE=1
+ * A row's `exits` is the ways it passed, as `up` itself marks them at run time (mark:up-exit, run-server.sh's
+ * up_exit_mark): `E1>OK`, `E4>OK`, `E1>E8`, `E3` … `-` when `up` failed before `go` (no way of this part);
+ * `n/a` only in ack-no-seams, the one row with no seam at all (W6), whose ways cannot be marked.
  *
- * One observation per row:
- *   exit      `up`'s exit code
- *   stage     the `handoff-failed stage=<s>` that `up` said: ack | abort | none
- *   status    the state's `status` after `up`
- *   server    the recorded server pid, watched for a few seconds after `up` ended: exec (it runs the
- *             server entry, and carries no CM_VERIFY_TEST_* in its environment) | gone | waiting (alive,
- *             still the waiting bash) | exec-with-seams (the entry, but a test seam leaked into it)
- *   withdrew  the child marked that it withdrew (mark:child-withdrew)
- *   lockDir   the lock directory right after `up`: present | absent
- *   next      a fresh taker of the same lock: taken | refused
- *   ended     the rows that wait for the limit: in-window (deadline ≤ end ≤ deadline + 2 + 2 s) | early | late;
- *             the rows whose child ends: prompt (`up` ended within seconds of it, long before the limit) | late;
- *             n/a for the others
- *   goKept    I3 seen while it waits: the same `go` directory is there while the child is held before its first
- *             look (T4-3) / up to the limit (T4-6): kept | lost; n/a for the others
+ * ## The atoms (reinst-4858-r3 §2)
+ * | atom | statement (source) | ways |
+ * |---|---|---|
+ * | A1 | `up` ends with 0 only after it saw `ack` (I2) | all |
+ * | A2 | stage=ack only when the child ended with no `ack` or the limit passed (I3) | E3・E5・E6 (and not on E2・E7〜E10) |
+ * | A3 | once `ack` is there the wait ends: within PROMPT_SEC of `ack` (brief:60) | E1 |
+ * | A4 | once the child ended `up` ends within PROMPT_SEC; unobserved → the row fails (codex r2 P2-5) | E2・E3・E7・E9 |
+ * | A5 | the limit is the child's deadline + 2 (daily.sh); window [D, D+2+STOP_MARGIN_SEC], 3 s | E4・E5・E6 |
+ * | A6 | `go` stays until `ack` or the failure is settled (W5), also right before `fail_up` (codex r2 P2-2) | E1〜E6 |
+ * | A7 | a failure after `go` is after-go's procedure (up_on_exit's down: failed / failed-server-left), never before-go's (W4) | E2・E3・E5〜E10 |
+ * | A8 | at the limit only the shown group or the pid is signalled; nothing to an unchecked number after the reap (codex r2 P1-1) | E5・E6 |
+ * | A9 | from the limit to the end is bounded (no unconditional wait, codex r2 P2-1) | E5・E6 |
+ * | A10 | the lock (present / absent) and the next taker (taken / refused) agree with the status | every failure |
+ * | A11 | 0 only once CM_DB_PATH is shown under the run dir | E8・OK |
+ * | A12 | without a seam's variable the default functions never wait (W6; seen without time: no stray `.reached`) | all |
+ *
+ * Statements of the old table kept (worker-brief §4 T4): a child that made `go` itself first stays
+ * `handoff-failed stage=abort` (table D of #4288); the known limit (S2, the PM's approval) is the listen's: with
+ * `--wait-listen 0` the listen is not waited for, so a child that dies after its receipt and before its exec — held
+ * right after `ack`, killed once `up` has ended — reads as `up` where the held bash's environment can be read
+ * (MachineFacts.envReadable). Where it cannot (macOS's SIP), CM_DB_PATH is never shown and `up` fails at E8 (A11);
+ * down then stops only a server it verified — the same unreadable environment refuses it: `failed-server-left`.
+ *
+ * ## The status after a failure (A7・A10), from down's procedure (t1) as specified
+ *   the group readable: the server is gone or verified and stopped → `failed`, the lock released (absent), taken;
+ *   the group unreadable (CM_VERIFY_TEST_OBS_FAULT group=EIO, every after-go failure's `-group-unknown` row): down
+ *   cannot show the group empty → `failed-server-left`, the record and the lock kept (present); the next taker reads
+ *   the group without the fault (gone) and recovers it (taken). before-go's procedure (D12) would answer
+ *   `failed-lock-left` there instead: the rows tell the two apart (W4).
+ *
+ * ## Way × atom → the row whose observation changes when the atom is taken out (reinst-4858-r3 §3)
+ * | way | atoms → row |
+ * |---|---|
+ * | E1 | A1・A11・A12 ack; A3 ack (ackToLeave); A6 go-late-short・go-late-long (goKept, held before the first look) |
+ * | E2 | A2・A7 ends-after-ack; A4 ends-after-ack (childEnd); A6 ends-after-ack (goKept); A7 (W4) ends-after-ack-group-unknown; A10 both |
+ * | E3 | A2 ack-fails・dies-before-ack; A4 ack-fails・dies-before-ack (childEnd); A6 dies-before-ack; A7 (W4) ack-fails-group-unknown; A10 |
+ * | E4 | A1・A5 acks-at-limit (exit, ended) |
+ * | E5 | A2・A5 outlives; A5 (no new count after the hand-off) outlives-slow-handoff; A6 outlives (goKept to D+2 and at the mark); A7 (W4)・A9 outlives-group-unknown (ended); A8 outlives (drained) |
+ * | E6 | A2・A5・A6・A8 outlives-pgid-unknown; A7 (W4)・A9 outlives-pgid-unknown-group-unknown |
+ * | E7 | A1・A4 ends-in-db-wait (exit, childEnd); A7 (W4) ends-in-db-wait-group-unknown; macOS: dies-after-ack-listen |
+ * | E8 | A1・A11 db-unreadable (exit 1, never 0); A7 (W4) db-unreadable-group-unknown; macOS: dies-after-ack |
+ * | E9 | A1・A4 ends-in-listen-wait; A7 (W4) ends-in-listen-wait-group-unknown; Linux: dies-after-ack-listen |
+ * | E10 | A1 never-listens; A7 (W4) never-listens-group-unknown |
+ * | OK | A1・A11 ack・ack-listen; A3 ack |
+ * | all | A12 every row (strayReached) |
+ *
+ * ## One observation per row
+ *   exits         the ways passed (above)
+ *   exit          `up`'s exit code
+ *   stage         the `handoff-failed stage=<s>` that `up` said: ack | abort | none
+ *   status        the state's `status` after `up`
+ *   server        the recorded server pid, watched for a few seconds after `up`: exec (it runs the entry and carries
+ *                 no CM_VERIFY_TEST_*) | gone | waiting | exec-with-seams
+ *   withdrew      the child marked that it withdrew (mark:child-withdrew)
+ *   lockDir       the lock directory right after `up`: present | absent
+ *   next          a fresh taker of the same lock: taken | refused
+ *   ackToLeave    A3, the rows through E1: the wait left within PROMPT_SEC of `ack`'s making: prompt | late
+ *   childEnd      A4, the rows ending at E2・E3・E7・E9: `up` ended within PROMPT_SEC after the child's end: prompt | late
+ *   ended         A5・A9, the rows through E4・E5・E6: in-window | early | late
+ *   goKept        A6, the rows through E1〜E6: `go` (the same directory, dev:ino) was there at every mark of E1〜E6,
+ *                 at up_on_exit's start after E2・E3・E5・E6, and while the child was held (T4-3, outlives to D+2)
+ *   drained       A8, the rows through E5・E6: lines of CM_VERIFY_TEST_DRAIN_LOG (a drain of the group's number after
+ *                 the reap): none | drained
+ *   strayReached  A12, every row: a `.reached` of a stage the row did not name: none | <names>
+ * `n/a` only where the atom has no way in the row.
  */
 
 export type Stage = 'ack' | 'abort' | 'none';
 export type Server = 'exec' | 'gone' | 'waiting' | 'exec-with-seams';
-export type Ended = 'in-window' | 'early' | 'late' | 'prompt' | 'n/a';
+export type Timing = 'prompt' | 'late' | 'n/a';
+export type Ended = 'in-window' | 'early' | 'late' | 'n/a';
 
 export interface UpAckOutcome {
+  exits: string;
   exit: number;
   stage: Stage;
   status: string;
@@ -56,73 +97,74 @@ export interface UpAckOutcome {
   withdrew: boolean;
   lockDir: 'present' | 'absent';
   next: 'taken' | 'refused';
+  ackToLeave: Timing;
+  childEnd: Timing;
   ended: Ended;
   goKept: 'kept' | 'lost' | 'n/a';
+  drained: 'none' | 'drained' | 'n/a';
+  strayReached: string;
 }
 
+/** Every way out of the after-go part (reinst-4858-r3 §1): each is passed by one row or more. */
+export const EXIT_NAMES: readonly string[] = ['E1', 'E2', 'E3', 'E4', 'E5', 'E6', 'E7', 'E8', 'E9', 'E10', 'OK'];
+
 /**
- * The child's behaviour (T4-1〜T4-7 and the W3 row):
- *   ack              it sees `go`, makes `ack` and execs (T4-1・T4-2)
- *   go-late-short    its first look at `go` comes 0.3 s late (T4-3)
- *   go-late-long     its first look comes 1 s before its deadline (T4-3, S3 b)
- *   ack-fails        it sees `go` but cannot make `ack`: it ends with 75 (T4-4a)
- *   withdraws-first  it makes `go` itself before `up` (its deadline passed first): it withdraws (T4-4b)
- *   dies-before-ack  it is killed after `up` made `go`, before it looked (T4-5)
- *   outlives         it stays alive without `ack` past the wait's limit (T4-6)
- *   dies-after-ack   it is killed right after it made `ack`, before the exec (T4-7)
- *   ends-after-ack   `up` is held after it read no `ack`; meanwhile `ack` is made and the child has ended (the
- *                    exec failed) — then `up` goes on (W3)
- *   acks-at-limit    `up` is held after it read no `ack`; meanwhile the child takes the handover (ack, exec) and
- *                    the limit passes — then `up` goes on (codex P1-1)
- *   outlives-slow-handoff  as outlives, with `up`'s publish held 3 s before `go`: the limit is still the
- *                    deadline the child was given, not one counted again after the hand-off (W2)
- *   ack-fails-group-unknown  as ack-fails, with every `group` observation unreadable (EIO): after `go`,
- *                    down's procedure keeps what it cannot show stopped (W4)
- *   ack-no-seams     as ack, with no test seam's variable at all (W6)
+ * The rows (the child, the seams and `--wait-listen` of each are the test's seamsOf / upRow):
+ *   ack                       the child sees `go`, makes `ack`, execs (wl 0)
+ *   ack-listen                as ack, `up` waits for the listen (wl 30)
+ *   go-late-short / -long     its first look at `go` comes 0.3 s late / 1 s before its deadline (T4-3)
+ *   acks-at-limit             `up` held after it read no `ack`; the child takes the handover; the limit passes (E4)
+ *   ack-no-seams              as ack with no seam's variable at all (W6)
+ *   withdraws-first           it makes `go` itself before `up` (table D's abort, before this part)
+ *   ends-after-ack            `up` held after it read no `ack`; `ack` is made and the child has ended (E2, W3)
+ *   ack-fails                 its `ack` is refused (EIO): it ends with 75 (E3)
+ *   dies-before-ack           killed after `go`, before its first look (E3)
+ *   outlives                  held before its first look past the limit (E5)
+ *   outlives-slow-handoff     as outlives, `up`'s hand-off held 3.5 s before `go` (E5; the limit is not counted again)
+ *   outlives-pgid-unknown     as outlives, the limit's look at its group unreadable (handoff-group#2=EIO; E6)
+ *   ends-in-db-wait           the exec'd server killed while `up` reads CM_DB_PATH (fault:up-db-unreadable; E7)
+ *   db-unreadable             CM_DB_PATH never readable (fault:up-db-unreadable; E8)
+ *   ends-in-listen-wait       the exec'd server ends, unlistened, while `up` waits for the listen (wl 30; E9)
+ *   never-listens             the exec'd server never listens (wl 1; E10)
+ *   dies-after-ack            held right after `ack`, killed once `up` ended (wl 0; T4-7, the known limit)
+ *   dies-after-ack-listen     held right after `ack`, killed while `up` waits (wl 30; Linux E9, macOS E7)
+ *   <row>-group-unknown       as <row> with every `group` observation unreadable (group=EIO): W4 for each failure
  */
-export const CHILD_VALUES: readonly string[] = [
+export const ROW_VALUES: readonly string[] = [
   'ack',
+  'ack-listen',
   'go-late-short',
   'go-late-long',
-  'ack-fails',
-  'withdraws-first',
-  'dies-before-ack',
-  'outlives',
-  'dies-after-ack',
-  'ends-after-ack',
   'acks-at-limit',
-  'outlives-slow-handoff',
-  'ack-fails-group-unknown',
   'ack-no-seams',
+  'withdraws-first',
+  'ends-after-ack',
+  'ends-after-ack-group-unknown',
+  'ack-fails',
+  'dies-before-ack',
+  'ack-fails-group-unknown',
+  'outlives',
+  'outlives-slow-handoff',
+  'outlives-group-unknown',
+  'outlives-pgid-unknown',
+  'outlives-pgid-unknown-group-unknown',
+  'ends-in-db-wait',
+  'ends-in-db-wait-group-unknown',
+  'db-unreadable',
+  'db-unreadable-group-unknown',
+  'ends-in-listen-wait',
+  'ends-in-listen-wait-group-unknown',
+  'never-listens',
+  'never-listens-group-unknown',
+  'dies-after-ack',
+  'dies-after-ack-listen',
 ];
-/** `--wait-listen`: 0 (the UAT default, uat.yaml) or > 0 (the supervisor's form). */
-export const WAIT_LISTEN_VALUES: readonly string[] = ['0', '30'];
 
 /** Why a late first look answers like the neutral row (the table's `alike`). */
 export const LATE_GO_ALIKE =
   'I3: `up` keeps `go` until it saw `ack` (or the end, or the limit), so a late first look still finds it and the handover ends as the ordinary one';
-
-/** Why an `ack` made before `up` read the limit answers like the neutral row. */
-export const ACK_AT_LIMIT_ALIKE = 'codex P1-1: ack is read again after the limit is read — a receipt made before it is a receipt';
-/** Why no seam's variable answers like the neutral row. */
-export const NO_SEAMS_ALIKE = 'W6: without the seams\' variables nothing waits on them — the ordinary handover';
-
-const STARTED: UpAckOutcome = {
-  exit: 0,
-  stage: 'none',
-  status: 'up',
-  server: 'exec',
-  withdrew: false,
-  lockDir: 'present',
-  next: 'refused',
-  ended: 'n/a',
-  goKept: 'n/a',
-};
-
-/** A failed `up` after `go`: nothing is left (no child, no lock). */
-function failedAfterGo(stage: Stage, withdrew = false, ended: Ended = 'n/a', goKept: UpAckOutcome['goKept'] = 'n/a'): UpAckOutcome {
-  return { exit: 1, stage, status: 'failed', server: 'gone', withdrew, lockDir: 'absent', next: 'taken', ended, goKept };
-}
+/** Why waiting for the listen answers like the neutral row. */
+export const LISTEN_ALIKE = 'A1・A11: the listen waited for and seen is still `up` after ack and CM_DB_PATH — the same answer';
 
 /**
  * A fact of the machine, read once outside the table (the test's probe), and an input here — not an observation of
@@ -139,50 +181,90 @@ export function setMachineFacts(facts: MachineFacts): void {
   machineFacts = { ...facts };
 }
 
+const FAILURES_AFTER_GO = ['E2', 'E3', 'E5', 'E6', 'E7', 'E8', 'E9', 'E10'];
+
+/** The answer of the ways, by the atoms' table: which atom has a way in this row decides each field's n/a. */
+function byAtoms(exits: string, groupUnknown: boolean, over: Partial<UpAckOutcome> = {}): UpAckOutcome {
+  const ways = exits === '-' || exits === 'n/a' ? [] : exits.split('>');
+  const last = ways[ways.length - 1] ?? '';
+  const has = (...names: string[]): boolean => ways.some((w) => names.includes(w));
+  const ok = last === 'OK';
+  const failedAfterGo = FAILURES_AFTER_GO.includes(last);
+  const base: UpAckOutcome = {
+    exits,
+    exit: ok ? 0 : 1, // A1
+    stage: ['E3', 'E5', 'E6'].includes(last) ? 'ack' : 'none', // A2
+    // A7・A10: down's procedure; the group unreadable keeps what it cannot show stopped
+    status: ok ? 'up' : groupUnknown ? 'failed-server-left' : 'failed',
+    server: ok ? 'exec' : 'gone',
+    withdrew: false,
+    lockDir: ok || (failedAfterGo && groupUnknown) ? 'present' : 'absent',
+    next: ok ? 'refused' : 'taken',
+    ackToLeave: has('E1') ? 'prompt' : 'n/a', // A3
+    childEnd: ['E2', 'E3', 'E7', 'E9'].includes(last) ? 'prompt' : 'n/a', // A4
+    ended: has('E4', 'E5', 'E6') ? 'in-window' : 'n/a', // A5・A9
+    goKept: has('E1', 'E2', 'E3', 'E4', 'E5', 'E6') ? 'kept' : 'n/a', // A6
+    drained: has('E5', 'E6') ? 'none' : 'n/a', // A8
+    strayReached: 'none', // A12
+  };
+  return { ...base, ...over };
+}
+
 export function upAckOracle(row: Record<string, unknown>): UpAckOutcome {
   if (!machineFacts) throw new Error('upAckOracle: setMachineFacts was not called (the probe of ps eww)');
   const facts = machineFacts;
-  const waitListen = row.waitListen as string;
-  switch (row.child as string) {
+  const name = row.row as string;
+  const groupUnknown = name.endsWith('-group-unknown');
+  const base = groupUnknown ? name.slice(0, -'-group-unknown'.length) : name;
+  switch (base) {
     case 'ack':
-    case 'acks-at-limit':
-    case 'ack-no-seams':
-      return STARTED;
+    case 'ack-listen':
     case 'go-late-short':
     case 'go-late-long':
-      return { ...STARTED, goKept: 'kept' };
+      return byAtoms('E1>OK', false);
+    case 'acks-at-limit':
+      // the receipt made before `up` read the limit is a receipt (codex P1-1)
+      return byAtoms('E4>OK', false);
+    case 'ack-no-seams':
+      // W6: no seam's variable, so no way can be marked (the one row without `exits`); the ordinary handover
+      return { ...byAtoms('E1>OK', false), exits: 'n/a', ackToLeave: 'n/a', goKept: 'n/a' };
+    case 'withdraws-first':
+      // table D's abort, before `go` was `up`'s: none of this part's ways
+      return { ...byAtoms('-', false), stage: 'abort', withdrew: true };
+    case 'ends-after-ack':
+      // W3: `ack` was made, then the child ended — not stage=ack
+      return byAtoms('E2', groupUnknown);
     case 'ack-fails':
     case 'dies-before-ack':
-      return failedAfterGo('ack', false, 'prompt');
+      return byAtoms('E3', groupUnknown);
     case 'outlives':
-      return failedAfterGo('ack', false, 'in-window', 'kept');
     case 'outlives-slow-handoff':
-      return failedAfterGo('ack', false, 'in-window');
-    case 'ack-fails-group-unknown':
-      // down's procedure (t1) cannot show the dead server's group empty: it keeps the record and the lock. The next
-      // taker reads the group itself (no fault): empty, so it recovers the lock.
-      return { exit: 1, stage: 'ack', status: 'failed-server-left', server: 'gone', withdrew: false, lockDir: 'present', next: 'taken', ended: 'n/a', goKept: 'n/a' };
-    case 'withdraws-first':
-      return failedAfterGo('abort', true);
+      return byAtoms('E5', groupUnknown);
+    case 'outlives-pgid-unknown':
+      return byAtoms('E6', groupUnknown);
+    case 'ends-in-db-wait':
+      return byAtoms('E1>E7', groupUnknown);
+    case 'db-unreadable':
+      return byAtoms('E1>E8', groupUnknown);
+    case 'ends-in-listen-wait':
+      return byAtoms('E1>E9', groupUnknown);
+    case 'never-listens':
+      return byAtoms('E1>E10', groupUnknown);
     case 'dies-after-ack':
-      if (waitListen !== '0') return failedAfterGo('none');
       if (facts.envReadable) {
-        // The known limit (S2, the PM's approval): `--wait-listen 0` watches nothing after `ack`. `up` reads the held
+        // The known limit (S2, the PM's approval): `--wait-listen 0` does not wait for the listen. `up` reads the held
         // child's CM_DB_PATH and says `up`; the child dies after. The record (T1) stays and names a group that is
         // gone, so the next taker recovers it.
-        return { ...STARTED, server: 'gone', next: 'taken' };
+        return { ...byAtoms('E1>OK', false), server: 'gone', next: 'taken' };
       }
-      // The environment cannot be read: `up` cannot confirm the run's CM_DB_PATH, so it does not end with 0 (I2) — 1.
-      // Not stage=ack (ack was made). After `go` the status is down's procedure's (up_on_exit, after-go). It is one
-      // value: the child is held alive until `up` has ended, and down stops only a server it verified (alive, its
-      // CM_DB_PATH under the run dir) — the same unreadable environment refuses it, so the server is left:
-      // `failed-server-left`, the record and the lock kept. The child is killed after `up`; its group is then gone and
-      // the next taker recovers the lock.
-      return { exit: 1, stage: 'none', status: 'failed-server-left', server: 'gone', withdrew: false, lockDir: 'present', next: 'taken', ended: 'n/a', goKept: 'n/a' };
-    case 'ends-after-ack':
-      // not stage=ack: the child took the handover (ack), then ended — the server ended, whatever --wait-listen
-      return failedAfterGo('none');
+      // CM_DB_PATH is never shown (A11: not 0) — E8. down stops only a verified server: the same unreadable
+      // environment refuses the held child, so the server is left (failed-server-left) with the record and the lock;
+      // the child is killed after `up`, its group is gone and the next taker recovers the lock.
+      return { ...byAtoms('E1>E8', false), status: 'failed-server-left', lockDir: 'present' };
+    case 'dies-after-ack-listen':
+      // Linux: CM_DB_PATH read, killed while the listen is waited for (E9). macOS: killed while CM_DB_PATH is read (E7).
+      return byAtoms(facts.envReadable ? 'E1>E9' : 'E1>E7', false);
     default:
-      throw new Error(`no answer for child=${String(row.child)}`);
+      throw new Error(`no answer for row=${String(row.row)}`);
   }
 }
