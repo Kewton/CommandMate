@@ -35,7 +35,8 @@
  * not at the limit (the mutation rs-ended-false).
  *
  * Known limits: dies-after-ack × 0 (S2, the PM's approval) reads the held bash's CM_DB_PATH; macOS's SIP hides
- * /bin/bash's environment from `ps eww`, so on macOS `up` fails there (exit 1) — judged on Linux. W2's slow
+ * /bin/bash's environment from `ps eww`. Whether it can be read is probed once outside the table (probeMachine)
+ * and handed to the oracle (setMachineFacts): readable → 0 and `up`; unreadable → 1 and `failed-server-left`. W2's slow
  * hand-off is 3.5 s against a 4 s deadline: a limit counted again ends ≥ 1 s past the window.
  *
  * Safety: every call runs with CM_UAT_SOCK_BASE and CM_RUN_LOCK_DIR inside this test's mkdtemp dir, with
@@ -63,6 +64,8 @@ import {
   WAIT_LISTEN_VALUES,
   upAckOracle,
   type Ended,
+  setMachineFacts,
+  type MachineFacts,
   type Server,
   type Stage,
   type UpAckOutcome,
@@ -71,6 +74,27 @@ import {
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const RUN_SERVER = path.join(REPO_ROOT, 'scripts/uat/run-server.sh');
 const RUN_LOCK_SH = path.join(REPO_ROOT, 'scripts/uat/run-lock.sh');
+
+/**
+ * The machine's fact for the oracle (r2), probed once outside the table: a waiting `/bin/bash` (as the held child,
+ * before its exec) is started with a known CM_DB_PATH and `ps eww` is asked for its environment. Never skips: both
+ * answers have their expectation.
+ */
+function probeMachine(): MachineFacts {
+  const known = `/cm-probe-${process.pid}/uat.db`;
+  const script = `/bin/bash -c 'while :; do sleep 0.05; done' & p=$!; sleep 0.3; ps eww -o command= -p "$p"; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; exit 0`;
+  const out = spawnSync('bash', ['-c', script], {
+    env: { ...process.env, CM_DB_PATH: known },
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  if (out.status !== 0 || !out.stdout.includes('while :')) {
+    throw new Error(`the probe of ps eww did not see its waiting bash: status ${out.status} ${out.stdout} ${out.stderr}`);
+  }
+  return { envReadable: out.stdout.includes(`CM_DB_PATH=${known}`) };
+}
+const FACTS: MachineFacts = probeMachine();
+setMachineFacts(FACTS);
 
 const has = (command: string): boolean =>
   spawnSync('sh', ['-c', `command -v ${command}`], { encoding: 'utf8' }).status === 0;
@@ -519,7 +543,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   // the stderr goes with a row that differs (the failure message of assertRow shows the observation only)
   const expected = upAckOracle(row);
   if (JSON.stringify(outcome) !== JSON.stringify(expected)) {
-    process.stderr.write(`[up-ack-wait-4859] ${child} × ${waitListen}: up's stderr:\n${result.stderr}\n`);
+    process.stderr.write(`[up-ack-wait-4859] ${child} × ${waitListen} (envReadable ${FACTS.envReadable}): up's stderr:\n${result.stderr}\n`);
   }
   return outcome;
 }

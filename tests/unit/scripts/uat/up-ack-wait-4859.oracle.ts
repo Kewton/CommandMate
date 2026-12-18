@@ -16,7 +16,9 @@
  *   - a failed `up` after `go` leaves no child and no lock: the next taker gets the lock (S1・S4);
  *   - the known limit (S2, the PM's approval): with `--wait-listen 0` nothing is watched after `ack`, so a
  *     child that dies after its receipt and before the exec — killed once `up` has ended, the child still held
- *     right after `ack` — leaves a run that reads as `up` (exit 0). With `--wait-listen` > 0 that `up` fails;
+ *     right after `ack` — leaves a run that reads as `up` (exit 0) where the held child's environment can be read
+ *     (MachineFacts.envReadable); where it cannot, `up` cannot confirm CM_DB_PATH and fails (1). With
+ *     `--wait-listen` > 0 that `up` fails;
  *   - `ack` is read again after every other observation (codex P1-1): a child that made `ack` and then ended
  *     before `up` read it is not `stage=ack` — the server ended (W3): `up` fails at once (exit 1, `failed`),
  *     whatever `--wait-listen`; an `ack` made before `up` read the limit is a receipt, not a wait run out;
@@ -122,7 +124,24 @@ function failedAfterGo(stage: Stage, withdrew = false, ended: Ended = 'n/a', goK
   return { exit: 1, stage, status: 'failed', server: 'gone', withdrew, lockDir: 'absent', next: 'taken', ended, goKept };
 }
 
+/**
+ * A fact of the machine, read once outside the table (the test's probe), and an input here — not an observation of
+ * a row: can `ps eww` show the environment of a waiting `/bin/bash` (the child held before its exec)? Linux: yes.
+ * macOS: no (SIP hides /bin/bash's environment).
+ */
+export interface MachineFacts {
+  envReadable: boolean;
+}
+
+let machineFacts: MachineFacts | null = null;
+/** Set once by the test from its probe, before the table is built. The oracle throws without it (no default). */
+export function setMachineFacts(facts: MachineFacts): void {
+  machineFacts = { ...facts };
+}
+
 export function upAckOracle(row: Record<string, unknown>): UpAckOutcome {
+  if (!machineFacts) throw new Error('upAckOracle: setMachineFacts was not called (the probe of ps eww)');
+  const facts = machineFacts;
   const waitListen = row.waitListen as string;
   switch (row.child as string) {
     case 'ack':
@@ -146,10 +165,20 @@ export function upAckOracle(row: Record<string, unknown>): UpAckOutcome {
     case 'withdraws-first':
       return failedAfterGo('abort', true);
     case 'dies-after-ack':
-      // The known limit (S2, the PM's approval): `--wait-listen 0` watches nothing after `ack`. The record (T1)
-      // stays and names a group that is gone, so the next taker recovers it.
-      if (waitListen === '0') return { ...STARTED, server: 'gone', next: 'taken' };
-      return failedAfterGo('none');
+      if (waitListen !== '0') return failedAfterGo('none');
+      if (facts.envReadable) {
+        // The known limit (S2, the PM's approval): `--wait-listen 0` watches nothing after `ack`. `up` reads the held
+        // child's CM_DB_PATH and says `up`; the child dies after. The record (T1) stays and names a group that is
+        // gone, so the next taker recovers it.
+        return { ...STARTED, server: 'gone', next: 'taken' };
+      }
+      // The environment cannot be read: `up` cannot confirm the run's CM_DB_PATH, so it does not end with 0 (I2) — 1.
+      // Not stage=ack (ack was made). After `go` the status is down's procedure's (up_on_exit, after-go). It is one
+      // value: the child is held alive until `up` has ended, and down stops only a server it verified (alive, its
+      // CM_DB_PATH under the run dir) — the same unreadable environment refuses it, so the server is left:
+      // `failed-server-left`, the record and the lock kept. The child is killed after `up`; its group is then gone and
+      // the next taker recovers the lock.
+      return { exit: 1, stage: 'none', status: 'failed-server-left', server: 'gone', withdrew: false, lockDir: 'present', next: 'taken', ended: 'n/a', goKept: 'n/a' };
     case 'ends-after-ack':
       // not stage=ack: the child took the handover (ack), then ended — the server ended, whatever --wait-listen
       return failedAfterGo('none');
