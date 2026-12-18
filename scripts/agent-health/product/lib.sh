@@ -277,12 +277,12 @@ product_lock_acquire() {
     PRODUCT_LOCK_RESULT=""
     PRODUCT_LOCK_ERROR=""
     PRODUCT_LOCK_KIND=""
-    [ $# -eq 1 ] || { product_lock_reject product_lock_acquire "takes exactly one argument (the label)"; return; }
-    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_acquire "PRODUCT_BASE is empty"; return; }
+    [ $# -eq 1 ] || { product_lock_reject product_lock_acquire "takes exactly one argument (the label)"; return "$?"; }
+    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_acquire "PRODUCT_BASE is empty"; return "$?"; }
     case "$1" in
-        '' | *$'\n'*) { product_lock_reject product_lock_acquire "the label is empty or has a newline"; return; } ;;
+        '' | *$'\n'*) { product_lock_reject product_lock_acquire "the label is empty or has a newline"; return "$?"; } ;;
     esac
-    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_acquire "this shell already holds a machine lock"; return; }
+    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_acquire "this shell already holds a machine lock"; return "$?"; }
     if [ "$PRODUCT_MACHINE_LOCK_OK" != 0 ]; then
         PRODUCT_LOCK_RESULT=refused
         PRODUCT_LOCK_ERROR=$(product_lock_message loader "" "" "")
@@ -312,9 +312,9 @@ product_lock_release() {
     PRODUCT_LOCK_RESULT=""
     PRODUCT_LOCK_ERROR=""
     PRODUCT_LOCK_KIND=""
-    [ $# -eq 0 ] || { product_lock_reject product_lock_release "takes no argument"; return; }
-    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_release "PRODUCT_BASE is empty"; return; }
-    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_release "called from a subshell"; return; }
+    [ $# -eq 0 ] || { product_lock_reject product_lock_release "takes no argument"; return "$?"; }
+    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_release "PRODUCT_BASE is empty"; return "$?"; }
+    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_release "called from a subshell"; return "$?"; }
     if [ "$PRODUCT_MACHINE_LOCK_OK" != 0 ]; then
         PRODUCT_LOCK_RESULT=none
         return 0
@@ -335,10 +335,10 @@ product_lock_recover_only() {
     PRODUCT_LOCK_RESULT=""
     PRODUCT_LOCK_ERROR=""
     PRODUCT_LOCK_KIND=""
-    [ $# -eq 0 ] || { product_lock_reject product_lock_recover_only "takes no argument"; return; }
-    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_recover_only "PRODUCT_BASE is empty"; return; }
-    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_recover_only "this shell holds the lock (the guard never acquires)"; return; }
-    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_recover_only "called from a subshell"; return; }
+    [ $# -eq 0 ] || { product_lock_reject product_lock_recover_only "takes no argument"; return "$?"; }
+    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_recover_only "PRODUCT_BASE is empty"; return "$?"; }
+    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_recover_only "this shell holds the lock (the guard never acquires)"; return "$?"; }
+    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_recover_only "called from a subshell"; return "$?"; }
     if [ "$PRODUCT_MACHINE_LOCK_OK" != 0 ]; then
         PRODUCT_LOCK_RESULT=unloaded
         PRODUCT_LOCK_ERROR=$(product_lock_message loader "" "" "")
