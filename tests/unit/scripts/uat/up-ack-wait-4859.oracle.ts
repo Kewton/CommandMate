@@ -99,7 +99,8 @@
  * ## Known limits: borders the test does not tell apart (no product error is known; the test does not see these. #4869)
  *   - A12: a wait with the seam's variable unset is seen without time (no stray `.reached`), not by how long it takes.
  *   - A3: a stop of `up` after E1 (between E1 and its next step) is not seen by ackToLeave, which ends at E1's mark.
- *   - A5・A9: a KILL sent too early (before the limit) and the bound of each stage are seen only through the marks.
+ *   - A5: a KILL in `[D, D+3)` (after the child's deadline, before the limit) is not told from one at the limit.
+ *   - A9′: a stage over 2 s and up to 4 s is not told from one within 2 s (the whole-second clock and the last `sleep`).
  *   - A8: on E5 where the KILL went (the shown group or elsewhere) is not observed beyond the drain log.
  *   - A11: on E8 a CM_DB_PATH that is non-empty and outside the run dir is not made; only the empty read (the fault) is.
  *   - member-lingers: the probe of the machine's fact runs a waiting `/bin/bash`, the member is a `sleep`: the probe's
