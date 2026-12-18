@@ -989,7 +989,8 @@ cmd_up() {
     #     waiting child is sent one KILL — to its group only when ps shows it leads one (never an unchecked number,
     #     as up_handoff_fail), else to its pid — then looked at every 0.1 s for up to 2 s and reaped only once it
     #     has ended (run_lock_child_ended); if it has not ended in 2 s it is not reaped here and is left to down's
-    #     procedure (after-go, up_on_exit). Its group is not drained here. Then stage=ack.
+    #     procedure (after-go, up_on_exit). Its group is not drained here. On E6 (the pid alone) its group is then
+    #     watched, never signalled, for up to 2 s to empty. Then stage=ack.
     # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
     # mark:up-exit names each way out (up_exit_mark E1〜E10, OK) and the limit's KILL (E5-kill, E6-kill: its time).
     while :; do
@@ -1033,6 +1034,16 @@ cmd_up() {
                 sleep 0.1 2>/dev/null || sleep 1
                 i=$((i + 1))
             done
+            # E6 only: the pid alone was KILLed, so a member of its group may stay. On macOS down cannot verify that
+            # member's environment and leaves it; the group is watched (kill -0, no signal: its number was never
+            # shown) for up to 2 s to empty before `fail_up`. What stays is down's (after-go).
+            if [ "$limit_exit" = E6 ]; then
+                i=0
+                while [ $i -lt 20 ] && [ "$(lock_obs_kill0 up-limit-group "-$UP_SERVER_PID")" = alive ]; do
+                    sleep 0.1 2>/dev/null || sleep 1
+                    i=$((i + 1))
+                done
+            fi
             up_exit_mark "$limit_exit"
             fail_up "handoff-failed stage=ack"
         fi
