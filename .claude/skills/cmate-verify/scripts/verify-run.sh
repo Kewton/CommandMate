@@ -3791,6 +3791,7 @@ lock_recover_only() { # <lock-path> <queue-dir> <budget-seconds>
 # lock_handoff_wait with this shell's pid; run-lock's children (UAT's server, daily's run) with their
 # parent's.
 lock_child_wait() { # <go> <ack> <deadline-epoch-s> <parent-pid>
+  lock_test_pause child-first-go # test seam (#4859): a first look at <go> that comes late
   while :; do
     [ -d "$1" ] && break
     if [ "$(lock_obs_kill0 handoff-self "$4")" != alive ] || [ "$(date +%s)" -ge "$3" ]; then
