@@ -122,8 +122,19 @@ env_db_of() {
     ps eww -o command= -p "$1" 2>/dev/null | tr ' ' '\n' | sed -n 's/^CM_DB_PATH=//p' | head -n 1
 }
 
+# file_uid <path> — the owner's uid as digits only, or nothing. GNU's `stat -c` first: GNU's `-f` is the file
+# system's status and prints a paragraph for `%u` (Issue #4857). Same order as verify-run.sh's stat calls.
 file_uid() {
-    stat -f %u "$1" 2>/dev/null || stat -c %u "$1" 2>/dev/null
+    local out
+    if out=$(LC_ALL=C stat -c %u -- "$1" 2>/dev/null) && [ -n "$out" ] && [ -z "${out//[0-9]/}" ]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if out=$(LC_ALL=C stat -f %u -- "$1" 2>/dev/null) && [ -n "$out" ] && [ -z "${out//[0-9]/}" ]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    return 1
 }
 
 # ------------------------------------------------------ supervisor lock
@@ -426,6 +437,7 @@ reclaim_tmux() {
             return 0
         fi
         if [ -e "$sock" ] && [ "$(file_uid "$sock")" != "$(id -u)" ]; then
+            product_log "tmux $id: socket $sock is not owned by $(id -un) (or its owner could not be read): left alone"
             ledger mark "$file" "$id" unknown "socket $sock is not owned by $(id -un)"
             return 1
         fi
@@ -433,6 +445,7 @@ reclaim_tmux() {
             ledger mark "$file" "$id" released stopped
             return 0
         fi
+        product_log "tmux $id: socket directory of $sock does not point back to $run_dir: left alone"
         ledger mark "$file" "$id" unknown "socket directory of $sock does not point back to $run_dir"
         return 1
     fi
