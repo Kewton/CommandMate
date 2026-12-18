@@ -991,7 +991,7 @@ cmd_up() {
     #     has ended (run_lock_child_ended); if it has not ended in 2 s it is not reaped here and is left to down's
     #     procedure (after-go, up_on_exit). Its group is not drained here. Then stage=ack.
     # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
-    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK).
+    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK) and the limit's KILL (E5-kill, E6-kill: its time).
     while :; do
         if [ -d "$UP_ACK" ]; then
             up_exit_mark E1
@@ -1015,11 +1015,13 @@ cmd_up() {
             fi
             log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping it"
             if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
-                kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
                 limit_exit=E5
+                up_exit_mark E5-kill
+                kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
             else
-                kill -s KILL "$UP_SERVER_PID" 2>/dev/null
                 limit_exit=E6
+                up_exit_mark E6-kill
+                kill -s KILL "$UP_SERVER_PID" 2>/dev/null
             fi
             i=0
             while [ $i -lt 20 ]; do

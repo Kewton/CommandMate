@@ -14,6 +14,7 @@
  *   OK  status up, UP_DONE=1
  * A row's `exits` is the ways it passed, as `up` itself marks them at run time (mark:up-exit, run-server.sh's
  * up_exit_mark): `E1>OK`, `E4>OK`, `E1>E8`, `E3` … `-` when `up` failed before `go` (no way of this part);
+ * the limit's KILL is marked too (E5-kill, E6-kill: its time, for A5・A9), never counted as a way;
  * `n/a` only in ack-no-seams, the one row with no seam at all (W6), whose ways cannot be marked.
  *
  * ## The atoms (reinst-4858-r3 §2)
@@ -26,8 +27,8 @@
  * | A5 | the limit is the child's deadline + 2 (daily.sh); window [D, D+2+STOP_MARGIN_SEC], 3 s | E4・E5・E6 |
  * | A6 | `go` stays until `ack` or the failure is settled (W5), also right before `fail_up` (codex r2 P2-2) | E1〜E6 |
  * | A7 | a failure after `go` is after-go's procedure (up_on_exit's down: failed / failed-server-left), never before-go's (W4) | E2・E3・E5〜E10 |
- * | A8 | at the limit only the shown group or the pid is signalled; nothing to an unchecked number after the reap (codex r2 P1-1) | E5・E6 |
- * | A9 | from the limit to the end is bounded (no unconditional wait, codex r2 P2-1) | E5・E6 |
+ * | A8 | at the limit only the shown group or the pid is signalled; no signal of any kind to a group number not shown — neither the KILL nor a drain after the reap (codex r2 P1-1, r4 P1-1) | E5・E6 |
+ * | A9 | from the limit to the end is bounded (no unconditional wait, codex r2 P2-1): E5 ≤ 2 s (the child's end) + PROMPT_SEC, E6 ≤ 2 s + 2 s (the group's emptying, watched without a signal) + PROMPT_SEC; on E6 a member that outlives the pid's KILL is watched for the full 2 s before `fail_up` (reinst-4858-r4) | E5・E6 |
  * | A10 | the lock (present / absent) and the next taker (taken / refused) agree with the status | every failure |
  * | A11 | 0 only once CM_DB_PATH is shown under the run dir | E8・OK |
  * | A12 | without a seam's variable the default functions never wait (W6; seen without time: no stray `.reached`) | all |
@@ -54,7 +55,7 @@
  * | E3 | A2 ack-fails・dies-before-ack; A4 ack-fails・dies-before-ack (childEnd); A6 dies-before-ack; A7 (W4) ack-fails-group-unknown; A10 |
  * | E4 | A1・A5 acks-at-limit (exit, ended) |
  * | E5 | A2・A5 outlives; A5 (no new count after the hand-off) outlives-slow-handoff; A6 outlives (goKept to D+2 and at the mark); A7 (W4)・A9 outlives-group-unknown (ended); A8 outlives (drained) |
- * | E6 | A2・A5・A6・A8 outlives-pgid-unknown; A7 (W4)・A9 outlives-pgid-unknown-group-unknown |
+ * | E6 | A2・A5・A6・A8 outlives-pgid-unknown; A7 (W4)・A9 outlives-pgid-unknown-group-unknown; A8・A9 outlives-pgid-unknown-member-lingers (limitWait: a signal to the group, or no watch of it, ends the watch under 2 s; macOS: status・lockDir・next) |
  * | E7 | A1・A4 ends-in-db-wait (exit, childEnd); A7 (W4) ends-in-db-wait-group-unknown; macOS: dies-after-ack-listen |
  * | E8 | A1・A11 db-unreadable (exit 1, never 0); A7 (W4) db-unreadable-group-unknown; macOS: dies-after-ack |
  * | E9 | A1・A4 ends-in-listen-wait; A7 (W4) ends-in-listen-wait-group-unknown; Linux: dies-after-ack-listen |
@@ -74,7 +75,11 @@
  *   next          a fresh taker of the same lock: taken | refused
  *   ackToLeave    A3, the rows through E1: the wait left within PROMPT_SEC of `ack`'s making: prompt | late
  *   childEnd      A4, the rows ending at E2・E3・E7・E9: `up` ended within PROMPT_SEC after the child's end: prompt | late
- *   ended         A5・A9, the rows through E4・E5・E6: in-window | early | late
+ *   ended         A5, the rows through E4・E5・E6: the limit read in [D, D+2+STOP_MARGIN_SEC] — `up`'s end on E4, the
+ *                 KILL's mark on E5・E6 (reinst-4858-r4: what follows the KILL is A9's): in-window | early | late
+ *   limitToEnd    A9, the rows through E5・E6: from the KILL's mark to `up`'s end within the way's bound (above):
+ *                 bounded | unbounded
+ *   limitWait     A9, the rows through E5・E6: from the KILL's mark to the way's mark: under-2s | from-2s
  *   goKept        A6, the rows through E1〜E6: `go` (the same directory, dev:ino) was there at every mark of E1〜E6,
  *                 at up_on_exit's start after E2・E3・E5・E6, and while the child was held (T4-3, outlives to D+2)
  *   drained       A8, the rows through E5・E6: lines of CM_VERIFY_TEST_DRAIN_LOG (a drain of the group's number after
@@ -87,6 +92,8 @@ export type Stage = 'ack' | 'abort' | 'none';
 export type Server = 'exec' | 'gone' | 'waiting' | 'exec-with-seams';
 export type Timing = 'prompt' | 'late' | 'n/a';
 export type Ended = 'in-window' | 'early' | 'late' | 'n/a';
+export type LimitToEnd = 'bounded' | 'unbounded' | 'n/a';
+export type LimitWait = 'under-2s' | 'from-2s' | 'n/a';
 
 export interface UpAckOutcome {
   exits: string;
@@ -100,6 +107,8 @@ export interface UpAckOutcome {
   ackToLeave: Timing;
   childEnd: Timing;
   ended: Ended;
+  limitToEnd: LimitToEnd;
+  limitWait: LimitWait;
   goKept: 'kept' | 'lost' | 'n/a';
   drained: 'none' | 'drained' | 'n/a';
   strayReached: string;
@@ -122,6 +131,9 @@ export const EXIT_NAMES: readonly string[] = ['E1', 'E2', 'E3', 'E4', 'E5', 'E6'
  *   outlives                  held before its first look past the limit (E5)
  *   outlives-slow-handoff     as outlives, `up`'s hand-off held 3.5 s before `go` (E5; the limit is not counted again)
  *   outlives-pgid-unknown     as outlives, the limit's look at its group unreadable (handoff-group#2=EIO; E6)
+ *   outlives-pgid-unknown-member-lingers
+ *                             as outlives-pgid-unknown, the child leaving a 30 s member in its group
+ *                             (fault:child-member-lingers) that outlives the KILL of its pid (E6)
  *   ends-in-db-wait           the exec'd server killed while `up` reads CM_DB_PATH (fault:up-db-unreadable; E7)
  *   db-unreadable             CM_DB_PATH never readable (fault:up-db-unreadable; E8)
  *   ends-in-listen-wait       the exec'd server ends, unlistened, while `up` waits for the listen (wl 30; E9)
@@ -148,6 +160,7 @@ export const ROW_VALUES: readonly string[] = [
   'outlives-group-unknown',
   'outlives-pgid-unknown',
   'outlives-pgid-unknown-group-unknown',
+  'outlives-pgid-unknown-member-lingers',
   'ends-in-db-wait',
   'ends-in-db-wait-group-unknown',
   'db-unreadable',
@@ -202,7 +215,9 @@ function byAtoms(exits: string, groupUnknown: boolean, over: Partial<UpAckOutcom
     next: ok ? 'refused' : 'taken',
     ackToLeave: has('E1') ? 'prompt' : 'n/a', // A3
     childEnd: ['E2', 'E3', 'E7', 'E9'].includes(last) ? 'prompt' : 'n/a', // A4
-    ended: has('E4', 'E5', 'E6') ? 'in-window' : 'n/a', // A5・A9
+    ended: has('E4', 'E5', 'E6') ? 'in-window' : 'n/a', // A5
+    limitToEnd: has('E5', 'E6') ? 'bounded' : 'n/a', // A9
+    limitWait: has('E5', 'E6') ? 'under-2s' : 'n/a', // A9: the child ends at once after the KILL
     goKept: has('E1', 'E2', 'E3', 'E4', 'E5', 'E6') ? 'kept' : 'n/a', // A6
     drained: has('E5', 'E6') ? 'none' : 'n/a', // A8
     strayReached: 'none', // A12
@@ -242,6 +257,18 @@ export function upAckOracle(row: Record<string, unknown>): UpAckOutcome {
       return byAtoms('E5', groupUnknown);
     case 'outlives-pgid-unknown':
       return byAtoms('E6', groupUnknown);
+    case 'outlives-pgid-unknown-member-lingers':
+      // A8・A9 (reinst-4858-r4): the pid alone is KILLed and its group is watched, with no signal, for the full 2 s
+      // (the member stays). What is left is down's (A7): where the member's environment can be read (Linux) down
+      // verifies and stops it — failed, the lock released; where it cannot (macOS's SIP, the probe's fact) down
+      // refuses it — failed-server-left, the record and the lock kept, and a taker refused while the member lives.
+      return {
+        ...byAtoms('E6', false),
+        status: facts.envReadable ? 'failed' : 'failed-server-left',
+        lockDir: facts.envReadable ? 'absent' : 'present',
+        next: facts.envReadable ? 'taken' : 'refused',
+        limitWait: 'from-2s',
+      };
     case 'ends-in-db-wait':
       return byAtoms('E1>E7', groupUnknown);
     case 'db-unreadable':

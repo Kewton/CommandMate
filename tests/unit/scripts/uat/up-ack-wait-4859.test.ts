@@ -23,6 +23,8 @@
  *   - pause:up-ack-wait — `up` stops right after its wait read no `ack` (ends-after-ack*, acks-at-limit);
  *   - pause:handoff-linked — `up`'s hand-off held before `go` (outlives-slow-handoff);
  *   - fault:up-db-unreadable — `up`'s read of CM_DB_PATH answers empty (ends-in-db-wait*, db-unreadable*);
+ *   - fault:child-member-lingers — the child leaves a 30 s sleep in its own group, its pid in <dir>/member.pid
+ *     (outlives-pgid-unknown-member-lingers); afterEach KILLs it and fails if it is still there;
  *   - mark:child-withdrew, mark:up-exit — every row but ack-no-seams.
  * Faults (CM_VERIFY_TEST_OBS_FAULT): handoff-ack=EIO (ack-fails*), handoff-signal=EEXIST with a 1 s deadline
  * (withdraws-first), handoff-group#2=EIO (the limit's look at the group: *-pgid-unknown*), group=EIO (every
@@ -31,8 +33,9 @@
  *
  * Timing atoms are measured, never assumed: A3 from the ack directory's mtime to `up`'s mark at E1 (both from the
  * mark, perl's Time::HiRes); A4 from the child's end as the test saw it (killed, or seen a zombie / gone) to `up`'s
- * end — a row whose child's end was not seen, or came after `up`'s end or past the limit, fails; A5・A9 from the
- * child's deadline (its argv) to `up`'s end.
+ * end — a row whose child's end was not seen, or came after `up`'s end or past the limit, fails; A5 from the
+ * child's deadline (its argv) to `up`'s end (E4) or to the KILL's mark (E5・E6); A9 from the KILL's mark to the
+ * way's mark (limitWait) and to `up`'s end (limitToEnd, node's clock against perl's: both the wall clock).
  *
  * Known limits:
  *   - goKept compares the `go` directory's dev:ino; a directory removed and made again may get the same inode
@@ -71,6 +74,8 @@ import {
   setMachineFacts,
   upAckOracle,
   type Ended,
+  type LimitToEnd,
+  type LimitWait,
   type MachineFacts,
   type Server,
   type Stage,
@@ -119,6 +124,9 @@ const SLOW_HANDOFF_MS = 3_500;
  * (its clean-up included). A `up` that reads only the limit ends at the child's deadline + 3 at the earliest.
  */
 const PROMPT_SEC = 3;
+/** A9 (reinst-4858-r4): after the limit's KILL, ≤ 2 s for the child's end, and on E6 ≤ 2 s more for its group. */
+const CHILD_END_WAIT_SEC = 2;
+const GROUP_EMPTY_WAIT_SEC = 2;
 /** How long the server pid is watched after `up` ended (S5: the exec is waited for, not read once). */
 const WATCH_MS = 5_000;
 
@@ -190,6 +198,15 @@ const PAUSES = ['child-first-go', 'acked', 'up-ack-wait', 'handoff-linked'];
 
 afterEach(() => {
   for (const up of ups.splice(0)) if (up.pid) killHard(up.pid, false);
+  // fault:child-member-lingers: the member left in the child's group is always stopped here, and must be gone
+  const memberFile = path.join(pauseDir, 'member.pid');
+  if (pauseDir && fs.existsSync(memberFile)) {
+    const member = Number(fs.readFileSync(memberFile, 'utf8').trim());
+    killHard(member, false);
+    const end = Date.now() + 5_000;
+    while (alive(member) && Date.now() < end) spawnSync('sleep', ['0.05']);
+    if (alive(member)) throw new Error(`the lingering member ${member} is still alive after KILL`);
+  }
   if (root && fs.existsSync(root)) {
     // a paused child would wait for ever: let it go before its group is killed
     if (fs.existsSync(pauseDir)) {
@@ -448,6 +465,10 @@ function planOf(row: string): RowPlan {
       plan.handoff.push('pause:child-first-go');
       plan.faults.push('handoff-group#2=EIO');
       break;
+    case 'outlives-pgid-unknown-member-lingers':
+      plan.handoff.push('fault:child-member-lingers', 'pause:child-first-go');
+      plan.faults.push('handoff-group#2=EIO');
+      break;
     case 'outlives-slow-handoff':
       plan.handoff.push('pause:child-first-go', 'pause:handoff-linked');
       break;
@@ -573,7 +594,8 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
       break;
     }
     case 'outlives':
-    case 'outlives-pgid-unknown': {
+    case 'outlives-pgid-unknown':
+    case 'outlives-pgid-unknown-member-lingers': {
       const pid = await pausedChild(up, 'child-first-go');
       deadline = childDeadline(pid);
       // the limit is read at deadline + 3 at the earliest: at deadline + 2 `up` is still waiting with `go` kept
@@ -646,7 +668,8 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   const lockDirAfter = fs.existsSync(lockDir) ? 'present' : 'absent';
   const server = await watchServer(Number(readState().server_pid), plan.entry);
   const all = marks();
-  const ways = all.filter((m) => m.name !== 'trap');
+  // the limit's KILL (E5-kill, E6-kill) is a time, not a way
+  const ways = all.filter((m) => m.name !== 'trap' && !m.name.endsWith('-kill'));
   const names = ways.map((m) => m.name);
   const exits = plan.noSeams ? 'n/a' : names.length > 0 ? names.join('>') : '-';
   const last = names[names.length - 1] ?? '';
@@ -669,12 +692,28 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
     }
     childEnd = result.endedAtSec - childEndSec <= PROMPT_SEC ? 'prompt' : 'late';
   }
-  // A5・A9: the limit's window
+  // A5: the limit's window — `up`'s end on E4, the KILL's mark on E5・E6
   let ended: Ended = 'n/a';
+  let limitToEnd: LimitToEnd = 'n/a';
+  let limitWait: LimitWait = 'n/a';
   if (through('E4', 'E5', 'E6')) {
     if (!(deadline > 0)) throw new Error(`${name}: the child's deadline was not read`);
-    if (result.endedAtSec < deadline) ended = 'early';
-    else if (result.endedAtSec > deadline + 2 + STOP_MARGIN_SEC) ended = 'late';
+    let at = result.endedAtSec;
+    if (through('E5', 'E6')) {
+      const way = through('E5') ? 'E5' : 'E6';
+      const kill = all.find((m) => m.name === `${way}-kill`);
+      const mark = ways.find((m) => m.name === way) as Mark;
+      if (!kill || !Number.isFinite(kill.t) || !Number.isFinite(mark.t)) {
+        throw new Error(`${name}: no time of ${way}-kill or ${way}: ${JSON.stringify(all)}`);
+      }
+      at = kill.t;
+      // A9: the bound of the way, from the KILL
+      const bound = CHILD_END_WAIT_SEC + (way === 'E6' ? GROUP_EMPTY_WAIT_SEC : 0) + PROMPT_SEC;
+      limitToEnd = result.endedAtSec - kill.t <= bound ? 'bounded' : 'unbounded';
+      limitWait = mark.t - kill.t >= GROUP_EMPTY_WAIT_SEC ? 'from-2s' : 'under-2s';
+    }
+    if (at < deadline) ended = 'early';
+    else if (at > deadline + 2 + STOP_MARGIN_SEC) ended = 'late';
     else ended = 'in-window';
   }
   // A6: go at every mark of E1〜E6, at up_on_exit's start after a failure of the wait, and while the child was held
@@ -712,6 +751,8 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
     ackToLeave,
     childEnd,
     ended,
+    limitToEnd,
+    limitWait,
     goKept,
     drained,
     strayReached: stray.length > 0 ? stray.join(',') : 'none',
