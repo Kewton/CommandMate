@@ -151,9 +151,36 @@ function expectRefused(row: Row, mode: Mode): void {
   }
 }
 
+/** Refusal lines in bash source: `product_lock_reject <function> …; return` (comments as in countBareReturns). */
+function countRefusalLines(source: string): number {
+  let n = 0;
+  for (const raw of source.split('\n')) {
+    if (/^\s*#/.test(raw)) continue;
+    const line = raw.replace(/\s#.*$/, '');
+    if (/(?<![\w-])product_lock_reject\s+product_lock_\w+\s[^;]*;\s*return(?![\w-])/.test(line)) n += 1;
+  }
+  return n;
+}
+
 describe(`#4858 the 11 refusals of product_lock_* (bash: ${BASH_VERSION})`, () => {
   it('the table has one row for each of the 11 refusal lines', () => {
     expect(ROWS).toHaveLength(11);
+  });
+
+  it('the table has as many rows as lib.sh has refusal lines', () => {
+    expect(countRefusalLines(fs.readFileSync(LIB_SH, 'utf8'))).toBe(ROWS.length);
+  });
+
+  it('negative control: a copy of lib.sh with one more refusal line does not match the table', () => {
+    const lib = fs.readFileSync(LIB_SH, 'utf8');
+    const added = lib.replace(
+      /^(\s*)\[ \$# -eq 0 \] \|\| \{ product_lock_reject product_lock_release [^\n]*\n/m,
+      (m, indent: string) =>
+        `${m}${indent}[ -n "\${X:-}" ] || { product_lock_reject product_lock_release "a new refusal"; return "$?"; }\n`,
+    );
+    expect(added).not.toBe(lib);
+    expect(countRefusalLines(added)).toBe(ROWS.length + 1);
+    expect(countRefusalLines(added)).not.toBe(ROWS.length);
   });
 
   it.each(ROWS)('R2 $name: 2, rejected, error names the function', (row) => {

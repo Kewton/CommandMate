@@ -28,6 +28,7 @@ const UID = String(process.getuid?.() ?? spawnSync('id', ['-u'], { encoding: 'ut
 /** Answers `-c …` (GNU) and `-f …` (BSD) by FAKE_STAT_MODE. */
 const FAKE_STAT = `#!/bin/sh
 mode=$FAKE_STAT_MODE
+for last; do :; done
 paragraph() {
   printf '  File: "%s"\\n    ID: 0        Namelen: 255     Type: ext2/ext3\\nBlock size: 4096       Fundamental block size: 4096\\nBlocks: Total: 1  Free: 1  Available: 1\\n' "$1"
 }
@@ -39,15 +40,22 @@ case "$1" in
       fail) echo "stat: cannot stat" >&2; exit 1 ;;
       nonnum) echo '?'; exit 0 ;;
       empty) exit 0 ;;
+      both) echo 1234; exit 0 ;;
+      cfail-fempty | realgnu) echo "stat: cannot stat" >&2; exit 1 ;;
     esac
     ;;
   -f)
     case "$mode" in
-      gnu) paragraph "$3"; exit 0 ;;
+      gnu) paragraph "$last"; exit 0 ;;
       bsd) echo 1234; exit 0 ;;
       fail) echo "stat: cannot stat" >&2; exit 1 ;;
-      nonnum) paragraph "$3"; exit 0 ;;
+      nonnum) paragraph "$last"; exit 0 ;;
       empty) echo 1234; exit 0 ;;
+      both) echo 5678; exit 0 ;;
+      cfail-fempty) exit 0 ;;
+      # GNU's real \`stat -f %u <file>\`: -f takes no argument, %u is a file name — the paragraph of <file>,
+      # an error for %u, status 1.
+      realgnu) paragraph "$last"; echo "stat: cannot read file system information for '%u'" >&2; exit 1 ;;
     esac
     ;;
 esac
@@ -88,7 +96,8 @@ function runBash(script: string, env: Record<string, string>): { status: number 
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-function fileUid(mode: string | null): string {
+/** file_uid's stdout and its status (the bash's, file_uid being its last command). */
+function fileUid(mode: string | null): { stdout: string; status: number | null } {
   const root = tmp();
   const file = path.join(root, 'target');
   fs.writeFileSync(file, '');
@@ -99,32 +108,53 @@ function fileUid(mode: string | null): string {
     FAKE_STAT_MODE: mode ?? '',
   });
   expect(r.stderr).not.toContain('fake stat: unexpected arguments');
-  return r.stdout;
+  return { stdout: r.stdout, status: r.status };
 }
 
+// The status: 0 only when a uid was printed, anything else when nothing was.
 describe('#4857 file_uid (I-a)', () => {
-  it('U1: GNU stat (-c %u is the uid, -f %u is a paragraph) — exactly the uid', () => {
-    expect(fileUid('gnu')).toBe('1234\n');
+  it('U1: GNU stat (-c %u is the uid, -f %u is a paragraph) — exactly the uid, 0', () => {
+    expect(fileUid('gnu')).toEqual({ stdout: '1234\n', status: 0 });
   });
 
-  it('U2: BSD stat (-c is an illegal option, -f %u is the uid) — exactly the uid', () => {
-    expect(fileUid('bsd')).toBe('1234\n');
+  it('U2: BSD stat (-c is an illegal option, -f %u is the uid) — exactly the uid, 0', () => {
+    expect(fileUid('bsd')).toEqual({ stdout: '1234\n', status: 0 });
   });
 
-  it('U3: both forms fail — nothing', () => {
-    expect(fileUid('fail')).toBe('');
+  it('U3: both forms fail — nothing, not 0', () => {
+    const r = fileUid('fail');
+    expect(r.stdout).toBe('');
+    expect(r.status).not.toBe(0);
   });
 
-  it('U4: neither form prints digits only — nothing', () => {
-    expect(fileUid('nonnum')).toBe('');
+  it('U4: neither form prints digits only — nothing, not 0', () => {
+    const r = fileUid('nonnum');
+    expect(r.stdout).toBe('');
+    expect(r.status).not.toBe(0);
   });
 
-  it('U5: -c %u prints nothing, -f %u the uid — exactly the uid', () => {
-    expect(fileUid('empty')).toBe('1234\n');
+  it("U4b: real GNU form (-c fails; -f %u: a paragraph, an error for '%u', 1) — nothing, not 0", () => {
+    const r = fileUid('realgnu');
+    expect(r.stdout).toBe('');
+    expect(r.status).not.toBe(0);
   });
 
-  it(`U6: the machine's own stat (${process.platform}) — the uid of id -u`, () => {
-    expect(fileUid(null)).toBe(`${UID}\n`);
+  it('U5: -c %u prints nothing, -f %u the uid — exactly the uid, 0', () => {
+    expect(fileUid('empty')).toEqual({ stdout: '1234\n', status: 0 });
+  });
+
+  it(`U6: the machine's own stat (${process.platform}) — the uid of id -u, 0`, () => {
+    expect(fileUid(null)).toEqual({ stdout: `${UID}\n`, status: 0 });
+  });
+
+  it('U8: both forms print digits (-c 1234, -f 5678) — exactly the -c uid on one line, 0', () => {
+    expect(fileUid('both')).toEqual({ stdout: '1234\n', status: 0 });
+  });
+
+  it('U9: -c fails, -f %u prints nothing with 0 — nothing (not even a newline), not 0', () => {
+    const r = fileUid('cfail-fempty');
+    expect(r.stdout).toBe('');
+    expect(r.status).not.toBe(0);
   });
 });
 
