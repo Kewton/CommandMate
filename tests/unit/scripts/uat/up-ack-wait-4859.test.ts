@@ -134,11 +134,12 @@ const CHILD_END_WAIT_SEC = 2;
 const GROUP_EMPTY_WAIT_SEC = 2;
 /**
  * A9 per stage (reinst-4858-r5, codex r3 P2-1): each of the two waits after the KILL is held to 2 s of elapsed time;
- * `up`'s clock is `date +%s` (whole seconds), so a wait that starts just before a second's turn may read 2 s only
- * near 3 s of real time: each stage ≤ 3 s. The same 3 s per stage is the bound of limitToEnd in the row with no
- * fractional `sleep` (E6: 3 + 3 + PROMPT_SEC), where a fallback `sleep 1` makes the whole seconds real.
+ * `up`'s clock is `date +%s` (whole seconds), so a wait that starts just after a second's turn may read 2 s only
+ * near 3 s of real time, and the last look may be followed by one more `sleep` — 1 s where `sleep` takes no fraction:
+ * each stage ≤ 4 s (reinst-4858-r5b; r5's 3 left out that last sleep). The same 4 s per stage is the bound of
+ * limitToEnd in the row with no fractional `sleep` (E6: 4 + 4 + PROMPT_SEC).
  */
-const STAGE_BOUND_SEC = 3;
+const STAGE_BOUND_SEC = 4;
 /** The real `sleep`, for the copy that refuses a fractional argument (the no-fraction-sleep row). */
 const REAL_SLEEP = spawnSync('sh', ['-c', 'command -v sleep'], { encoding: 'utf8' }).stdout.trim() || '/bin/sleep';
 /** How long the server pid is watched after `up` ended (S5: the exec is waited for, not read once). */

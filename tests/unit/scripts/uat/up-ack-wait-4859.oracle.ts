@@ -30,7 +30,7 @@
  * | A7 | a failure after `go` is after-go's procedure (up_on_exit's down: failed / failed-server-left), never before-go's (W4) | E2・E3・E5〜E10 |
  * | A8 | at the limit only the shown group or the pid is signalled; no signal of any kind to a group number not shown — neither the KILL nor a drain after the reap (codex r2 P1-1, r4 P1-1) | E5・E6 |
  * | A9 | from the limit to the end is bounded (no unconditional wait, codex r2 P2-1): E5 ≤ 2 s (the child's end) + PROMPT_SEC, E6 ≤ 2 s + 2 s (the group's emptying, watched without a signal) + PROMPT_SEC; on E6 a member that outlives the pid's KILL is watched for the full 2 s before `fail_up` (reinst-4858-r4) | E5・E6 |
- * | A9′ | per stage (reinst-4858-r5, codex r3 P2-1): the wait for the child's end and (E6) the watch of its group are each held to 2 s of elapsed time, not a count of sleeps — `up`'s whole-second clock lets each read up to 3 s (STAGE_BOUND_SEC); where `sleep` takes no fraction the bound of the whole is 3 + 3 + PROMPT_SEC on E6 | E5・E6 |
+ * | A9′ | per stage (reinst-4858-r5, codex r3 P2-1): the wait for the child's end and (E6) the watch of its group are each held to 2 s of elapsed time, not a count of sleeps — `up`'s whole-second clock lets each read up to 3 s, and one last `sleep` (1 s where `sleep` takes no fraction) may follow: 4 s (STAGE_BOUND_SEC); where `sleep` takes no fraction the bound of the whole is 4 + 4 + PROMPT_SEC on E6 | E5・E6 |
  * | A10 | the lock (present / absent) and the next taker (taken / refused) agree with the status | every failure |
  * | A11 | 0 only once CM_DB_PATH is shown under the run dir | E8・OK |
  * | A12 | without a seam's variable the default functions never wait (W6; seen without time: no stray `.reached`) | all |
@@ -87,7 +87,7 @@
  *   limitToEnd    A9, the rows through E5・E6: from the KILL's mark to `up`'s end within the way's bound (above):
  *                 bounded | unbounded
  *   limitWait     A9, the rows through E5・E6: from the KILL's mark to the way's mark: under-2s | from-2s
- *   stageBound    A9′, the rows through E5・E6: KILL → E5/E6-reaped and (E6) E6-reaped → E6 each ≤ STAGE_BOUND_SEC (3 s):
+ *   stageBound    A9′, the rows through E5・E6: KILL → E5/E6-reaped and (E6) E6-reaped → E6 each ≤ STAGE_BOUND_SEC (4 s):
  *                 within | over
  *   goKept        A6, the rows through E1〜E6: `go` (the same directory, dev:ino) was there at every mark of E1〜E6,
  *                 at up_on_exit's start after E2・E3・E5・E6, and while the child was held (T4-3, outlives to D+2)
