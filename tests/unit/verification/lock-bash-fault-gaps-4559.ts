@@ -74,7 +74,19 @@ const gatePre = (lasting = false): string =>
 const POLLS = '$(cat "$L.polls" 2>/dev/null | wc -l)';
 const RELEASE_PUBLISHED = [
   'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:published"',
-  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ] || [ -e "$L.bodydone" ]', 'published')}; if [ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ]; then n0=${POLLS}; ${waitFor(`[ -e "$L.withdrew" ] || [ ${POLLS} -ge $((n0 + 2)) ]`, 'child-read')}; fi; [ -z "$__to" ] || echo "$__to" > "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/published.go" ) >/dev/null 2>&1 & RL=$!`,
+  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ] || [ -e "$L.bodydone" ]', 'published')}; if [ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ]; then n0=${POLLS}; ${waitFor(`[ -e "$L.withdrew" ] || [ ${POLLS} -ge $((n0 + 2)) ]`, 'child-read')}; fi; [ -z "$__to" ] || echo "$__to" >> "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/published.go" ) >/dev/null 2>&1 & RL=$!`,
+].join('; ');
+/**
+ * #4860: the child's first read of its parent is held (pause:child-first-go, set before the fork) until the body has
+ * confirmed the child's group with ps (its seam `group`, right after that check) — then both are let go. A child that
+ * withdrew at once on its first read (handoff-self#1) and ended before the body's ps made the stage `group` instead of
+ * `abort` (x64): which of the two comes first is now the scene's order, not a race. A body that ends before the seam
+ * (a failure at the group check or earlier) lets the child and this releaser go too (<log>.bodydone).
+ */
+const HOLD_FIRST_READ = 'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:child-first-go"';
+const RELEASE_FIRST_READ = [
+  'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:group"',
+  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/group.reached" ] || [ -e "$L.bodydone" ]', 'group')}; [ -z "$__to" ] || echo "$__to" >> "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/child-first-go.go"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/group.go" ) >/dev/null 2>&1 & RG=$!`,
 ].join('; ');
 /** Whether the lasting process is there (a real kill -0 to its pid, not the observers: never injected). */
 const LASTING_LIVES = 'if [ -n "$LS" ] && command kill -0 "$LS" 2>/dev/null; then echo alive; else echo gone; fi';
@@ -108,7 +120,7 @@ export const HANDOFF_SCENES: Readonly<Record<string, Scene>> = {
     load: 'core',
     tokens: [],
     prepare: () => {},
-    bash: `${gatePre()}\nfault_on; ${RELEASE_PUBLISHED}\nrun_gate_handoff g 30 "$L" "$P"; : > "$L.bodydone"; wait $RL\n${gatePost()}`,
+    bash: `${HOLD_FIRST_READ}\n${gatePre()}\nfault_on; ${RELEASE_FIRST_READ}; ${RELEASE_PUBLISHED}\nrun_gate_handoff g 30 "$L" "$P"; : > "$L.bodydone"; wait $RG $RL\n${gatePost()}`,
   },
   // the gate's failure after the publish: the stage the body names when its signal could not be made. The child's group
   // holds a lasting process (r1 M2): its pid read before the failure (child0, the probe's positive control: r2 C-N2) and

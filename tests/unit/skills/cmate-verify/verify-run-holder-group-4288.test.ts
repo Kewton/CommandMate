@@ -162,6 +162,20 @@ async function until(predicate: () => boolean, ms = 15000): Promise<void> {
   }
 }
 
+/**
+ * #4860: as {@link until}, but a process that ended (`ended`) stops the wait: 'ended' is returned, and the caller
+ * still judges what that process said. A wait that neither holds nor ends within `ms` fails with its reason.
+ */
+async function untilOrEnded(predicate: () => boolean, ended: () => boolean, ms = 15000): Promise<'ok' | 'ended'> {
+  const end = Date.now() + ms;
+  for (;;) {
+    if (predicate()) return 'ok';
+    if (ended()) return predicate() ? 'ok' : 'ended';
+    if (Date.now() > end) throw new Error(`timed out waiting (${ms} ms): neither the condition held nor the run ended`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 /** The three readers, one after another; each releases what it took. */
 async function readers(name = 'holder') {
   const out: Record<string, boolean> = {};
@@ -287,14 +301,24 @@ describe('§2.3 / §2.4: the gate starts only after its group is on record — a
   });
 
   it('handoff-self=EPERM: the child cannot tell its runner is alive, withdraws, and runs nothing (stage=abort)', async () => {
-    const run = runAsync([SIDE], { CM_VERIFY_TEST_OBS_FAULT: 'handoff-self=EPERM', CM_VERIFY_TEST_HANDOFF: 'pause:published,mark:child-withdrew' });
-    await until(() => fs.existsSync(handoff('published.reached')));
-    // #4288 PR1a-f impl-11 (codex P2-2): the runner goes on once the child has withdrawn (its mark), not after 500 ms.
-    await until(() => fs.existsSync(handoff('child-withdrew.reached')));
-    fs.writeFileSync(handoff('published.go'), '');
+    // #4860: the child's first look (where EPERM withdraws it at once) is held (pause:child-first-go) until the runner
+    // has confirmed the child's group and published it (pause:published) — a child that withdrew and ended before the
+    // runner's `ps` made the stage `group`, the runner never reached `published` and the wait timed out (x64).
+    const run = runAsync([SIDE], {
+      CM_VERIFY_TEST_OBS_FAULT: 'handoff-self=EPERM',
+      CM_VERIFY_TEST_HANDOFF: 'pause:child-first-go,pause:published,mark:child-withdrew',
+    });
+    const ended = (): boolean => run.done();
+    // a runner that ended stops the waits (not a 15 s time-out); the stage and the side are judged all the same
+    if ((await untilOrEnded(() => fs.existsSync(handoff('published.reached')), ended)) === 'ok') {
+      fs.writeFileSync(handoff('child-first-go.go'), '');
+      // #4288 PR1a-f impl-11 (codex P2-2): the runner goes on once the child has withdrawn (its mark), not after 500 ms.
+      await untilOrEnded(() => fs.existsSync(handoff('child-withdrew.reached')), ended);
+      fs.writeFileSync(handoff('published.go'), '');
+    }
     await run.wait();
     expect(run.stderr()).toContain('stage=abort');
-    expect(sideCount()).toBe(0);
+    expect(sideCount(), run.stderr()).toBe(0);
   }, 30000);
 
   it('the handoff deadline: a runner stopped (alive) before its signal — the child withdraws at the deadline, nothing runs, 125 not 124', async () => {

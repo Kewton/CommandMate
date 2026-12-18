@@ -1756,7 +1756,13 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
         try {
           process.kill(-server, 'SIGKILL');
         } catch {
-          process.kill(server, 'SIGKILL');
+          // #4860: a pid that leads no group (D2 zombie × down's zombie) — and that may be reaped between isAlive and
+          // here: its parent (perl, in `spawned`) was killed above, so init reaps it. Gone is what this wants.
+          try {
+            process.kill(server, 'SIGKILL');
+          } catch {
+            // gone
+          }
         }
       }
     }
