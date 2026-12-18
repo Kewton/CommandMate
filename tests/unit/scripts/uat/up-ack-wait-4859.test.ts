@@ -32,10 +32,14 @@
  * (listens), idle.js (never listens: never-listens*), die.js (ends, unlistened, when the test says: ends-in-listen-wait*).
  *
  * Timing atoms are measured, never assumed: A3 from the ack directory's mtime to `up`'s mark at E1 (both from the
- * mark, perl's Time::HiRes); A4 from the child's end as the test saw it (killed, or seen a zombie / gone) to `up`'s
- * end — a row whose child's end was not seen, or came after `up`'s end or past the limit, fails; A5 from the
+ * mark, perl's Time::HiRes); A4 from the child's end as the test saw it — an interval, from the last look that did
+ * not see it ended to the first that saw it a zombie or gone (codex r3 P2-3) — to `up`'s end: a row whose child's end
+ * was not seen, or surely came after `up`'s end, or (E2・E3) surely at or past the limit of the deadline handed to the
+ * child (the marks' dl + 3), fails; late only past PROMPT_SEC from the interval's end; A5 from the
  * child's deadline (its argv) to `up`'s end (E4) or to the KILL's mark (E5・E6); A9 from the KILL's mark to the
- * way's mark (limitWait) and to `up`'s end (limitToEnd, node's clock against perl's: both the wall clock).
+ * way's mark (limitWait) and to `up`'s end (limitToEnd, node's clock against perl's: both the wall clock); A9′ per
+ * stage from the KILL's mark to E5/E6-reaped and on to the way's mark (stageBound). The no-fraction-sleep row puts a
+ * `sleep` that refuses `0.1` first on `up`'s PATH (in this test's dir).
  *
  * Known limits:
  *   - goKept compares the `go` directory's dev:ino; a directory removed and made again may get the same inode
@@ -76,6 +80,7 @@ import {
   type Ended,
   type LimitToEnd,
   type LimitWait,
+  type StageBound,
   type MachineFacts,
   type Server,
   type Stage,
@@ -127,6 +132,15 @@ const PROMPT_SEC = 3;
 /** A9 (reinst-4858-r4): after the limit's KILL, ≤ 2 s for the child's end, and on E6 ≤ 2 s more for its group. */
 const CHILD_END_WAIT_SEC = 2;
 const GROUP_EMPTY_WAIT_SEC = 2;
+/**
+ * A9 per stage (reinst-4858-r5, codex r3 P2-1): each of the two waits after the KILL is held to 2 s of elapsed time;
+ * `up`'s clock is `date +%s` (whole seconds), so a wait that starts just before a second's turn may read 2 s only
+ * near 3 s of real time: each stage ≤ 3 s. The same 3 s per stage is the bound of limitToEnd in the row with no
+ * fractional `sleep` (E6: 3 + 3 + PROMPT_SEC), where a fallback `sleep 1` makes the whole seconds real.
+ */
+const STAGE_BOUND_SEC = 3;
+/** The real `sleep`, for the copy that refuses a fractional argument (the no-fraction-sleep row). */
+const REAL_SLEEP = spawnSync('sh', ['-c', 'command -v sleep'], { encoding: 'utf8' }).stdout.trim() || '/bin/sleep';
 /** How long the server pid is watched after `up` ended (S5: the exec is waited for, not read once). */
 const WATCH_MS = 5_000;
 
@@ -405,8 +419,9 @@ interface Mark {
   go: string;
   t: number;
   ack: number;
+  dl: number;
 }
-/** `up`'s marks (mark:up-exit): `<name> go=<present|absent> t=<now> ack=<mtime|->`. */
+/** `up`'s marks (mark:up-exit): `<name> go=<present|absent> t=<now> ack=<mtime|-> dl=<the child's deadline|->`. */
 function marks(): Mark[] {
   const file = path.join(pauseDir, 'up-exits');
   if (!fs.existsSync(file)) return [];
@@ -417,7 +432,7 @@ function marks(): Mark[] {
     .map((line) => {
       const [name, ...rest] = line.split(' ');
       const kv = Object.fromEntries(rest.map((item) => item.split('=') as [string, string]));
-      return { name: name ?? '', go: kv.go ?? '', t: Number(kv.t), ack: Number(kv.ack) };
+      return { name: name ?? '', go: kv.go ?? '', t: Number(kv.t), ack: Number(kv.ack), dl: Number(kv.dl) };
     });
 }
 const markSeen = (name: string): boolean => marks().some((m) => m.name === name);
@@ -431,6 +446,7 @@ interface RowPlan {
   faults: string[];
   waitSec: number;
   noSeams: boolean;
+  noFractionSleep: boolean;
 }
 
 /** The seams, the server and `--wait-listen` of a row (the oracle's ROW_VALUES). */
@@ -446,6 +462,7 @@ function planOf(row: string): RowPlan {
     faults: groupUnknown ? ['group=EIO'] : [],
     waitSec: WAIT_SEC,
     noSeams: false,
+    noFractionSleep: false,
   };
   switch (base) {
     case 'ack-listen':
@@ -466,8 +483,10 @@ function planOf(row: string): RowPlan {
       plan.faults.push('handoff-group#2=EIO');
       break;
     case 'outlives-pgid-unknown-member-lingers':
+    case 'outlives-pgid-unknown-member-lingers-no-fraction-sleep':
       plan.handoff.push('fault:child-member-lingers', 'pause:child-first-go');
       plan.faults.push('handoff-group#2=EIO');
+      plan.noFractionSleep = base.endsWith('-no-fraction-sleep');
       break;
     case 'outlives-slow-handoff':
       plan.handoff.push('pause:child-first-go', 'pause:handoff-linked');
@@ -519,6 +538,15 @@ function envOf(plan: RowPlan): Record<string, string> {
     CM_UAT_SERVER_ENTRY: plan.entry,
   };
   if (plan.faults.length > 0) extra.CM_VERIFY_TEST_OBS_FAULT = plan.faults.join(' ');
+  if (plan.noFractionSleep) {
+    // codex r3 P2-1: a machine whose `sleep` takes whole seconds only — a copy first on `up`'s PATH (in this test's
+    // dir) fails on a fractional argument and hands an integer to the real one. No product file changes.
+    const bin = path.join(root, 'nofrac');
+    fs.mkdirSync(bin, { recursive: true });
+    const shim = path.join(bin, 'sleep');
+    fs.writeFileSync(shim, `#!/bin/sh\ncase "$*" in *.*) exit 1 ;; esac\nexec '${REAL_SLEEP}' "$@"\n`, { mode: 0o755 });
+    extra.PATH = `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`;
+  }
   return extra;
 }
 
@@ -541,12 +569,33 @@ async function upAt(up: UpRun, what: () => boolean, label: string): Promise<void
   if (!ok || !what()) throw new Error(`up never reached ${label} (up exited: ${up.exited()})`);
 }
 
-/** Kills the server pid's group and returns when it is seen ended (a zombie or gone): the child's end. */
-async function killSeen(pid: number): Promise<number> {
+/**
+ * The child's end as an interval (codex r3 P2-3): `lastAlive` the last look that did not see it ended (or the watch's
+ * start), `firstEnded` the first that saw it a zombie or gone. Comparisons take the side of the interval that cannot
+ * make a false red under load.
+ */
+interface EndSeen {
+  lastAlive: number;
+  firstEnded: number;
+}
+async function watchEnd(pid: number, what: string, ms = 15_000): Promise<EndSeen> {
+  let lastAlive = Date.now() / 1000;
+  const until = Date.now() + ms;
+  for (;;) {
+    const at = Date.now() / 1000;
+    if (endedOrZombie(pid)) return { lastAlive, firstEnded: at };
+    lastAlive = at;
+    if (Date.now() >= until) throw new Error(`${what} ${pid} was not seen to end`);
+    await sleep(20);
+  }
+}
+/** Kills the server pid's group and watches its end (a zombie or gone): the child's end. */
+async function killSeen(pid: number): Promise<EndSeen> {
+  const lastAlive = Date.now() / 1000;
   killHard(pid, true);
   killHard(pid, false);
-  if (!(await waitFor(() => endedOrZombie(pid)))) throw new Error(`the child ${pid} did not end after KILL`);
-  return Date.now() / 1000;
+  const seen = await watchEnd(pid, 'the child (after KILL)');
+  return { lastAlive, firstEnded: seen.firstEnded };
 }
 
 async function upRow(row: TableRow): Promise<UpAckOutcome> {
@@ -554,7 +603,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   const plan = planOf(name);
   const up = startUp(await freePort(), plan.waitListen, envOf(plan));
   let deadline = 0;
-  let childEndSec = 0;
+  let childEnd_: EndSeen | null = null;
   /** W5 (I3): the same `go` from the child's pause until `atMs`, read while `up` waits. */
   const inWait: { value: 'kept' | 'lost' | '' } = { value: '' };
   const keepsGo = async (atMs: number): Promise<void> => {
@@ -582,20 +631,20 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
     case 'dies-before-ack': {
       const pid = await pausedChild(up, 'child-first-go');
       await afterGo(up);
-      childEndSec = await killSeen(pid);
+      childEnd_ = await killSeen(pid);
       break;
     }
     case 'ack-fails': {
       // it ends on its own right after `go` (its ack refused): its end is seen as a zombie of `up` or gone
       await upAt(up, () => Number(readState().server_pid) > 0, 'the record of its server pid');
       const pid = Number(readState().server_pid);
-      if (!(await waitFor(() => endedOrZombie(pid)))) throw new Error(`the child ${pid} was not seen to end`);
-      childEndSec = Date.now() / 1000;
+      childEnd_ = await watchEnd(pid, 'the child');
       break;
     }
     case 'outlives':
     case 'outlives-pgid-unknown':
-    case 'outlives-pgid-unknown-member-lingers': {
+    case 'outlives-pgid-unknown-member-lingers':
+    case 'outlives-pgid-unknown-member-lingers-no-fraction-sleep': {
       const pid = await pausedChild(up, 'child-first-go');
       deadline = childDeadline(pid);
       // the limit is read at deadline + 3 at the earliest: at deadline + 2 `up` is still waiting with `go` kept
@@ -619,7 +668,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
       const ack = path.join(runDir, `handoff-${readState().run_id}.ack`);
       if (plan.base === 'ends-after-ack') {
         fs.mkdirSync(ack, { recursive: true });
-        childEndSec = await killSeen(pid);
+        childEnd_ = await killSeen(pid);
       } else {
         release('child-first-go');
         const took = await waitFor(() => fs.existsSync(ack) && !processArgs(pid).includes('cm-uat-child'));
@@ -633,7 +682,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
     case 'ends-in-db-wait': {
       // `up` passed E1 and reads CM_DB_PATH (it never reads it: the fault); the exec'd server is killed meanwhile
       await upAt(up, () => markSeen('E1'), 'E1');
-      childEndSec = await killSeen(Number(readState().server_pid));
+      childEnd_ = await killSeen(Number(readState().server_pid));
       break;
     }
     case 'ends-in-listen-wait': {
@@ -641,8 +690,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
       await upAt(up, () => (readState().db_path ?? '') !== '', 'the listen wait (db_path recorded)');
       const pid = Number(readState().server_pid);
       fs.writeFileSync(path.join(root, 'die'), '');
-      if (!(await waitFor(() => endedOrZombie(pid)))) throw new Error(`the server ${pid} was not seen to end`);
-      childEndSec = Date.now() / 1000;
+      childEnd_ = await watchEnd(pid, 'the server');
       break;
     }
     case 'dies-after-ack': {
@@ -657,7 +705,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
       const pid = await pausedChild(up, 'acked');
       if (FACTS.envReadable) await upAt(up, () => (readState().db_path ?? '') !== '', 'the listen wait');
       else await upAt(up, () => markSeen('E1'), 'E1');
-      childEndSec = await killSeen(pid);
+      childEnd_ = await killSeen(pid);
       break;
     }
     default:
@@ -668,8 +716,8 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   const lockDirAfter = fs.existsSync(lockDir) ? 'present' : 'absent';
   const server = await watchServer(Number(readState().server_pid), plan.entry);
   const all = marks();
-  // the limit's KILL (E5-kill, E6-kill) is a time, not a way
-  const ways = all.filter((m) => m.name !== 'trap' && !m.name.endsWith('-kill'));
+  // the limit's KILL (E5-kill, E6-kill) and the end of the wait for the child (E5-reaped, E6-reaped) are times, not ways
+  const ways = all.filter((m) => m.name !== 'trap' && !m.name.endsWith('-kill') && !m.name.endsWith('-reaped'));
   const names = ways.map((m) => m.name);
   const exits = plan.noSeams ? 'n/a' : names.length > 0 ? names.join('>') : '-';
   const last = names[names.length - 1] ?? '';
@@ -685,17 +733,25 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   // A4: from the child's end to `up`'s end; an end not seen, after `up`'s end, or past the limit fails the row
   let childEnd: Timing = 'n/a';
   if (['E2', 'E3', 'E7', 'E9'].includes(last)) {
-    if (!(childEndSec > 0)) throw new Error(`${name}: the child's end was not seen`);
-    if (childEndSec > result.endedAtSec + 0.05) throw new Error(`${name}: the child's end was seen after up's end`);
-    if (['E2', 'E3'].includes(last) && childEndSec >= up.startedAtSec + plan.waitSec + 1) {
-      throw new Error(`${name}: the child's end came at or past the earliest limit`);
+    const seen = childEnd_ as EndSeen | null;
+    if (!seen) throw new Error(`${name}: the child's end was not seen`);
+    // surely after `up`'s end: it was still not seen ended after `up` had ended
+    if (seen.lastAlive > result.endedAtSec + 0.05) throw new Error(`${name}: the child's end was seen after up's end`);
+    if (['E2', 'E3'].includes(last)) {
+      // codex r3 P2-3: against the deadline handed to the child (the marks' dl), whose limit is read at dl + 3 at the
+      // earliest; surely at or past it only when it was still not seen ended there
+      const dl = ways.find((m) => m.name === last)?.dl ?? NaN;
+      if (!Number.isInteger(dl)) throw new Error(`${name}: no deadline on ${last}'s mark: ${JSON.stringify(all)}`);
+      if (seen.lastAlive >= dl + 3) throw new Error(`${name}: the child's end came at or past the earliest limit`);
     }
-    childEnd = result.endedAtSec - childEndSec <= PROMPT_SEC ? 'prompt' : 'late';
+    // late only when `up` ended more than PROMPT_SEC after the first look that saw the child ended
+    childEnd = result.endedAtSec - seen.firstEnded <= PROMPT_SEC ? 'prompt' : 'late';
   }
   // A5: the limit's window — `up`'s end on E4, the KILL's mark on E5・E6
   let ended: Ended = 'n/a';
   let limitToEnd: LimitToEnd = 'n/a';
   let limitWait: LimitWait = 'n/a';
+  let stageBound: StageBound = 'n/a';
   if (through('E4', 'E5', 'E6')) {
     if (!(deadline > 0)) throw new Error(`${name}: the child's deadline was not read`);
     let at = result.endedAtSec;
@@ -707,10 +763,17 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
         throw new Error(`${name}: no time of ${way}-kill or ${way}: ${JSON.stringify(all)}`);
       }
       at = kill.t;
-      // A9: the bound of the way, from the KILL
-      const bound = CHILD_END_WAIT_SEC + (way === 'E6' ? GROUP_EMPTY_WAIT_SEC : 0) + PROMPT_SEC;
+      // A9: the bound of the way, from the KILL (whole seconds made real where `sleep` takes no fraction)
+      const childWait = plan.noFractionSleep ? STAGE_BOUND_SEC : CHILD_END_WAIT_SEC;
+      const groupWait = plan.noFractionSleep ? STAGE_BOUND_SEC : GROUP_EMPTY_WAIT_SEC;
+      const bound = childWait + (way === 'E6' ? groupWait : 0) + PROMPT_SEC;
       limitToEnd = result.endedAtSec - kill.t <= bound ? 'bounded' : 'unbounded';
       limitWait = mark.t - kill.t >= GROUP_EMPTY_WAIT_SEC ? 'from-2s' : 'under-2s';
+      // A9 per stage: KILL → the end of the wait for the child, and (E6) that → the way's mark
+      const reaped = all.find((m) => m.name === `${way}-reaped`);
+      if (!reaped || !Number.isFinite(reaped.t)) throw new Error(`${name}: no time of ${way}-reaped: ${JSON.stringify(all)}`);
+      const stages = way === 'E6' ? [reaped.t - kill.t, mark.t - reaped.t] : [reaped.t - kill.t];
+      stageBound = stages.every((d) => d <= STAGE_BOUND_SEC) ? 'within' : 'over';
     }
     if (at < deadline) ended = 'early';
     else if (at > deadline + 2 + STOP_MARGIN_SEC) ended = 'late';
@@ -753,6 +816,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
     ended,
     limitToEnd,
     limitWait,
+    stageBound,
     goKept,
     drained,
     strayReached: stray.length > 0 ? stray.join(',') : 'none',

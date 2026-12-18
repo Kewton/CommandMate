@@ -755,7 +755,8 @@ remove_socket_dir_tmux_only() {
 
 # Test seam only (#4859 r3): with mark:up-exit in CM_VERIFY_TEST_HANDOFF and CM_VERIFY_TEST_HANDOFF_DIR set, each
 # way out of `up`'s after-go part (E1〜E10, OK; and `trap`, up_on_exit's start) appends a line to <dir>/up-exits:
-# `<name> go=<present|absent> t=<now> ack=<ack's mtime|->` (times by perl's Time::HiRes; "-" when it cannot say).
+# `<name> go=<present|absent> t=<now> ack=<ack's mtime|-> dl=<the child's deadline|->` (times by perl's Time::HiRes;
+# "-" when it cannot say; dl is cmd_up's `deadline`, the one handed to the child).
 # Without the seam it does nothing.
 up_exit_mark() { # <name>
     [ -n "${CM_VERIFY_TEST_HANDOFF_DIR:-}" ] || return 0
@@ -763,7 +764,7 @@ up_exit_mark() { # <name>
     local go=absent times
     [ -n "$UP_GO" ] && [ -d "$UP_GO" ] && go=present
     times=$(perl -MTime::HiRes=time,stat -e 'my @s = stat($ARGV[0]); printf "t=%.3f ack=%s", time, (@s ? sprintf("%.3f", $s[9]) : "-")' "${UP_ACK:-/nonexistent}" 2>/dev/null) || times="t=- ack=-"
-    printf '%s go=%s %s\n' "$1" "$go" "$times" >> "$CM_VERIFY_TEST_HANDOFF_DIR/up-exits" 2>/dev/null || true
+    printf '%s go=%s %s dl=%s\n' "$1" "$go" "$times" "${deadline:--}" >> "$CM_VERIFY_TEST_HANDOFF_DIR/up-exits" 2>/dev/null || true
     return 0
 }
 
@@ -992,7 +993,8 @@ cmd_up() {
     #     procedure (after-go, up_on_exit). Its group is not drained here. On E6 (the pid alone) its group is then
     #     watched, never signalled, for up to 2 s to empty. Then stage=ack.
     # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
-    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK) and the limit's KILL (E5-kill, E6-kill: its time).
+    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK), the limit's KILL (E5-kill, E6-kill) and the end of
+    # the wait for the child after it (E5-reaped, E6-reaped): times only, not ways.
     while :; do
         if [ -d "$UP_ACK" ]; then
             up_exit_mark E1
@@ -1034,6 +1036,7 @@ cmd_up() {
                 sleep 0.1 2>/dev/null || sleep 1
                 i=$((i + 1))
             done
+            up_exit_mark "$limit_exit-reaped"
             # E6 only: the pid alone was KILLed, so a member of its group may stay. On macOS down cannot verify that
             # member's environment and leaves it; the group is watched (kill -0, no signal: its number was never
             # shown) for up to 2 s to empty before `fail_up`. What stays is down's (after-go).
