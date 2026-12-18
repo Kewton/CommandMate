@@ -13,16 +13,30 @@
  * scripts/lib/machine-lock.sh), all named in CM_VERIFY_TEST_HANDOFF:
  *   - pause:child-first-go — the child stops before its first look at `go` until the test writes
  *     <dir>/child-first-go.go (T4-3's late look, T4-5's kill before the look, T4-6's child that never answers);
- *   - pause:acked — right after it made `ack` (T4-7);
- *   - mark:child-withdrew — every row: the child says it withdrew.
- * The ack-fails row is CM_VERIFY_TEST_OBS_FAULT=handoff-ack=EIO, the withdraws-first row
- * handoff-signal=EEXIST with a 1 s deadline (table D's `abort`, run-lock-machine-lock-4288.test.ts). In the
- * ends-after-ack row the test makes the child's `ack` itself (the child is paused before its look) and then
- * kills the child: `ack` is there and the child has ended when `up` looks — the shape of "made ack, then the
- * exec failed" that a wait reading the child's end before `ack` would call stage=ack (W3).
+ *   - pause:acked — right after it made `ack` (T4-7: never let go, the child dies before the exec);
+ *   - mark:child-withdrew — every row but ack-no-seams: the child says it withdrew;
+ * and of `up` itself (r1):
+ *   - pause:up-ack-wait — run-server.sh's wait, right after it read no `ack` (W3, codex P1-1);
+ *   - pause:handoff-linked — lock_gen_seam in `up`'s hand-off before `go` (W2: the limit is the deadline the
+ *     child was given, not one counted again after a slow hand-off).
+ * The ack-fails row is CM_VERIFY_TEST_OBS_FAULT=handoff-ack=EIO (ack-fails-group-unknown adds group=EIO: after
+ * `go` down's procedure keeps what it cannot show stopped, W4), the withdraws-first row handoff-signal=EEXIST with
+ * a 1 s deadline (table D's `abort`, run-lock-machine-lock-4288.test.ts). In the ends-after-ack row `up` is held
+ * after it read no `ack`; meanwhile the test makes the child's `ack` and kills the child, and waits until it has
+ * ended (a zombie of `up`, or gone) — then `up` goes on: `ack` is there and the child has ended, the shape of
+ * "made ack, then the exec failed" that a wait not reading `ack` again would call stage=ack (W3). acks-at-limit:
+ * held the same way, the child takes the handover and the limit passes before `up` goes on (codex P1-1).
+ * ack-no-seams passes no CM_VERIFY_TEST_* at all: nothing waits on a seam (W6). The server's environment is judged
+ * only once CM_DB_PATH is seen in it (`ps eww`); unreadable throws.
  *
- * I3 is seen in the T4-3 rows: the child exec'd the server and did not withdraw — it found `go` after its
- * late look (N3).
+ * I3 is seen while `up` waits (W5): the same `go` (dev:ino) is there from the child's pause until its late look
+ * (T4-3) and until deadline + 2 s in outlives (`goKept`); the T4-3 child then exec'd the server and did not
+ * withdraw (N3). The rows whose child ends (ack-fails, dies-before-ack) see `up` end promptly (`ended: prompt`),
+ * not at the limit (the mutation rs-ended-false).
+ *
+ * Known limits: dies-after-ack × 0 (S2, the PM's approval) reads the held bash's CM_DB_PATH; macOS's SIP hides
+ * /bin/bash's environment from `ps eww`, so on macOS `up` fails there (exit 1) — judged on Linux. W2's slow
+ * hand-off is 3.5 s against a 4 s deadline: a limit counted again ends ≥ 1 s past the window.
  *
  * Safety: every call runs with CM_UAT_SOCK_BASE and CM_RUN_LOCK_DIR inside this test's mkdtemp dir, with
  * HOME / CODEX_HOME there too; tmux always with `-S` on a socket in it. The real /tmp lock, the user's tmux
@@ -43,8 +57,9 @@ import { defineTableTest, type TableRow } from '../../../helpers/table-test';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 import {
+  ACK_AT_LIMIT_ALIKE,
   CHILD_VALUES,
-  LATE_GO_ALIKE,
+  NO_SEAMS_ALIKE,
   WAIT_LISTEN_VALUES,
   upAckOracle,
   type Ended,
@@ -63,8 +78,19 @@ const HAS_TOOLS = has('tmux') && has('lsof');
 
 /** The child's handover deadline in these rows (CM_VERIFY_TEST_HANDOFF_WAIT_SEC): short, so T4-6 ends soon. */
 const WAIT_SEC = 4;
-/** How long after its deadline + 2 s a given-up `up` may still take to stop the child's group and end. */
-const STOP_MARGIN_SEC = 6;
+/**
+ * How long after its deadline + 2 s a given-up `up` may still take to stop the child's group and end (r1: at most
+ * 2 s). The limit is `date +%s` > deadline + 2, so it is read at deadline + 3 at the earliest: up has ~1 s to stop.
+ */
+const STOP_MARGIN_SEC = 2;
+/** How long `up` holds its hand-off before `go` in the outlives-slow-handoff row (W2): less than WAIT_SEC. */
+const SLOW_HANDOFF_MS = 3_500;
+/**
+ * A child that ends lets `up` end within this many seconds of the child's end, its clean-up included (the rows whose
+ * child ends: `prompt`). A `up` that reads only the limit (the mutation rs-ended-false) ends at the child's deadline + 3
+ * at the earliest: ≥ 5 s after a child that ends at once.
+ */
+const PROMPT_SEC = 3;
 /** How long the server pid is watched after `up` ended (S5: the exec is waited for, not read once). */
 const WATCH_MS = 5_000;
 
@@ -121,7 +147,9 @@ afterEach(() => {
   if (root && fs.existsSync(root)) {
     // a paused child would wait for ever: let it go before its group is killed
     if (fs.existsSync(pauseDir)) {
-      for (const stage of ['child-first-go', 'acked']) fs.writeFileSync(path.join(pauseDir, `${stage}.go`), '');
+      for (const stage of ['child-first-go', 'acked', 'up-ack-wait', 'handoff-linked']) {
+        fs.writeFileSync(path.join(pauseDir, `${stage}.go`), '');
+      }
     }
     const pid = Number(readState().server_pid);
     if (pid > 0 && alive(pid)) {
@@ -244,8 +272,27 @@ function startUp(port: number, waitListen: string, extra: Record<string, string>
 function processArgs(pid: number): string {
   return spawnSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
 }
+/** W6: the environment is judged only once a known value of it is seen; unreadable is an error, not "no seam". */
 function hasSeamInEnv(pid: number): boolean {
-  return spawnSync('ps', ['eww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout.includes('CM_VERIFY_TEST_');
+  const raw = spawnSync('ps', ['eww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout;
+  if (!raw.includes(`CM_DB_PATH=${runDir}/`)) {
+    throw new Error(`ps eww cannot show the server's environment (no CM_DB_PATH=${runDir}/…): ${raw.slice(0, 300)}`);
+  }
+  return raw.includes('CM_VERIFY_TEST_');
+}
+/** ended: a zombie (the waiting `up` has not reaped it) or gone. */
+function endedOrZombie(pid: number): boolean {
+  if (!alive(pid)) return true;
+  return spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z');
+}
+/** The `go` directory's identity (dev:ino), or '' when it is not there. */
+function goId(): string {
+  try {
+    const st = fs.lstatSync(path.join(runDir, `handoff-${readState().run_id}.go`));
+    return st.isDirectory() ? `${st.dev}:${st.ino}` : '';
+  } catch {
+    return '';
+  }
 }
 
 /** S5: watched for WATCH_MS — exec as soon as it runs the entry, gone as soon as it ended. */
@@ -291,6 +338,8 @@ const release = (stage: string): void => fs.writeFileSync(path.join(pauseDir, `$
 
 /** The child as the row wants it, before `up` is started. */
 function seamsOf(child: string): Record<string, string> {
+  // W6: the row with no seam's variable at all (no dir, no stage, no fault, the default deadline)
+  if (child === 'ack-no-seams') return {};
   const handoff = ['mark:child-withdrew'];
   const extra: Record<string, string> = {
     CM_VERIFY_TEST_HANDOFF_DIR: pauseDir,
@@ -301,8 +350,20 @@ function seamsOf(child: string): Record<string, string> {
     case 'go-late-long':
     case 'dies-before-ack':
     case 'outlives':
-    case 'ends-after-ack':
       handoff.push('pause:child-first-go');
+      break;
+    case 'ends-after-ack':
+    case 'acks-at-limit':
+      // `up` held after it read no ack (pause:up-ack-wait, run-server.sh's wait), the child before its first look
+      handoff.push('pause:child-first-go', 'pause:up-ack-wait');
+      break;
+    case 'outlives-slow-handoff':
+      // `up` held in its hand-off before `go` (lock_gen_seam handoff-linked, the hand-off's record)
+      handoff.push('pause:child-first-go', 'pause:handoff-linked');
+      break;
+    case 'ack-fails-group-unknown':
+      // every `group` observation (down's procedure's look at the dead server's group) unreadable
+      extra.CM_VERIFY_TEST_OBS_FAULT = 'handoff-ack=EIO group=EIO';
       break;
     case 'dies-after-ack':
       handoff.push('pause:acked');
@@ -341,18 +402,28 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   const waitListen = row.waitListen as string;
   const up = startUp(await freePort(), waitListen, seamsOf(child));
   let deadline = 0;
+  let childEndSec = 0;
+  let goKept: UpAckOutcome['goKept'] = 'n/a';
+  /** W5 (I3): the same `go` is there from the child's pause until `at` — read while `up` waits. */
+  const keepsGo = async (atMs: number): Promise<void> => {
+    await afterGo(up);
+    const first = goId();
+    await sleep(atMs - Date.now());
+    const now = goId();
+    goKept = first !== '' && first === now && !up.exited() ? 'kept' : 'lost';
+  };
 
   switch (child) {
     case 'go-late-short': {
       await pausedChild(up, 'child-first-go');
-      await sleep(300);
+      await keepsGo(Date.now() + 300);
       release('child-first-go');
       break;
     }
     case 'go-late-long': {
       const pid = await pausedChild(up, 'child-first-go');
       deadline = childDeadline(pid);
-      await sleep((deadline - 1) * 1000 - Date.now());
+      await keepsGo((deadline - 1) * 1000);
       release('child-first-go');
       break;
     }
@@ -360,29 +431,60 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
       const pid = await pausedChild(up, 'child-first-go');
       await afterGo(up);
       killHard(pid, true);
+      childEndSec = Date.now() / 1000;
       break;
     }
     case 'outlives': {
       const pid = await pausedChild(up, 'child-first-go');
       deadline = childDeadline(pid);
+      // the limit is read at deadline + 3 at the earliest: at deadline + 2 `up` is still waiting with `go` kept
+      await keepsGo((deadline + 2) * 1000);
       break;
     }
-    case 'ends-after-ack': {
+    case 'outlives-slow-handoff': {
+      const ok = await waitFor(() => reached('handoff-linked') || up.exited());
+      if (!ok || !reached('handoff-linked')) throw new Error(`up never reached pause:handoff-linked (up exited: ${up.exited()})`);
+      await sleep(SLOW_HANDOFF_MS);
+      release('handoff-linked');
       const pid = await pausedChild(up, 'child-first-go');
-      await afterGo(up);
-      fs.mkdirSync(path.join(runDir, `handoff-${readState().run_id}.ack`), { recursive: true });
-      killHard(pid, true);
+      deadline = childDeadline(pid);
+      break;
+    }
+    case 'ends-after-ack':
+    case 'acks-at-limit': {
+      // W3 / codex P1-1: `up` read no ack and is held; what the child does meanwhile is settled before it goes on
+      const pid = await pausedChild(up, 'child-first-go');
+      deadline = childDeadline(pid);
+      const ok = await waitFor(() => reached('up-ack-wait') || up.exited());
+      if (!ok || !reached('up-ack-wait')) throw new Error(`up never reached pause:up-ack-wait (up exited: ${up.exited()})`);
+      const ack = path.join(runDir, `handoff-${readState().run_id}.ack`);
+      if (child === 'ends-after-ack') {
+        fs.mkdirSync(ack, { recursive: true });
+        killHard(pid, true);
+        if (!(await waitFor(() => endedOrZombie(pid)))) throw new Error(`the child ${pid} did not end after KILL`);
+      } else {
+        release('child-first-go');
+        const took = await waitFor(() => fs.existsSync(ack) && !processArgs(pid).includes('cm-uat-child'));
+        if (!took) throw new Error(`the child ${pid} did not make ack and exec (args: ${processArgs(pid)})`);
+        // past the limit for certain: `date +%s` > deadline + 2
+        await sleep((deadline + 3) * 1000 + 200 - Date.now());
+      }
+      release('up-ack-wait');
+      break;
+    }
+    case 'ack-fails': {
+      // the child ends on its own right after `go` (its ack refused): its end is seen as a zombie of `up` or gone
+      const ok = await waitFor(() => Number(readState().server_pid) > 0 || up.exited());
+      const pid = Number(readState().server_pid);
+      if (ok && pid > 0) await waitFor(() => endedOrZombie(pid));
+      childEndSec = Date.now() / 1000;
       break;
     }
     case 'dies-after-ack': {
+      // T4-7: the child is held right after its ack and never let go: it dies before the exec. With --wait-listen 0
+      // it is killed once `up` has ended (the known limit), with 30 at once.
       const pid = await pausedChild(up, 'acked');
-      if (waitListen === '0') {
-        // up ends without watching past ack. On macOS the waiting bash's environment cannot be read (SIP hides
-        // /bin/bash's), so up's CM_DB_PATH read waits for the exec'd server: the pause is let go for it, and
-        // the server is killed once up has ended — on both systems, a server that died after up said `up`.
-        release('acked');
-        await up.done;
-      }
+      if (waitListen === '0') await up.done;
       killHard(pid, true);
       break;
     }
@@ -394,10 +496,14 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
   const lockDirAfter = fs.existsSync(lockDir) ? 'present' : 'absent';
   const server = await watchServer(Number(readState().server_pid));
   let ended: Ended = 'n/a';
-  if (child === 'outlives') {
+  if (child === 'outlives' || child === 'outlives-slow-handoff') {
     if (result.endedAtSec < deadline) ended = 'early';
     else if (result.endedAtSec > deadline + 2 + STOP_MARGIN_SEC) ended = 'late';
     else ended = 'in-window';
+  } else if (child === 'dies-before-ack' || child === 'ack-fails') {
+    // the rows whose child ends: `up` ends within PROMPT_SEC of the child's end (the kill, or its own end seen) —
+    // long before the limit
+    ended = result.endedAtSec - childEndSec <= PROMPT_SEC ? 'prompt' : 'late';
   }
   const outcome: UpAckOutcome = {
     exit: result.status,
@@ -408,6 +514,7 @@ async function upRow(row: TableRow): Promise<UpAckOutcome> {
     lockDir: lockDirAfter,
     next: nextTaker(),
     ended,
+    goKept,
   };
   // the stderr goes with a row that differs (the failure message of assertRow shows the observation only)
   const expected = upAckOracle(row);
@@ -425,8 +532,8 @@ describe.skipIf(!HAS_TOOLS)('run-server.sh up says the server started only after
         values: CHILD_VALUES,
         neutral: 'ack',
         alike: [
-          { value: 'go-late-short', reason: LATE_GO_ALIKE },
-          { value: 'go-late-long', reason: LATE_GO_ALIKE },
+          { value: 'acks-at-limit', reason: ACK_AT_LIMIT_ALIKE },
+          { value: 'ack-no-seams', reason: NO_SEAMS_ALIKE },
         ],
       },
       waitListen: { values: WAIT_LISTEN_VALUES, neutral: '0' },

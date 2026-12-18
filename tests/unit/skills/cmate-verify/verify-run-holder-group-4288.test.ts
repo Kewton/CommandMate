@@ -309,16 +309,22 @@ describe('§2.3 / §2.4: the gate starts only after its group is on record — a
       CM_VERIFY_TEST_HANDOFF: 'pause:child-first-go,pause:published,mark:child-withdrew',
     });
     const ended = (): boolean => run.done();
-    // a runner that ended stops the waits (not a 15 s time-out); the stage and the side are judged all the same
+    // a runner that ended stops the waits (not a 15 s time-out); the gate, the stage and the side are judged all the
+    // same. Both pauses are let go on either branch: a held child is never left behind.
     if ((await untilOrEnded(() => fs.existsSync(handoff('published.reached')), ended)) === 'ok') {
       fs.writeFileSync(handoff('child-first-go.go'), '');
       // #4288 PR1a-f impl-11 (codex P2-2): the runner goes on once the child has withdrawn (its mark), not after 500 ms.
       await untilOrEnded(() => fs.existsSync(handoff('child-withdrew.reached')), ended);
-      fs.writeFileSync(handoff('published.go'), '');
+    } else {
+      fs.writeFileSync(handoff('child-first-go.go'), '');
     }
-    await run.wait();
+    fs.writeFileSync(handoff('published.go'), '');
+    const code = await run.wait();
+    expect(run.stdout(), run.stderr()).toContain('GATE g FAIL exit=125');
     expect(run.stderr()).toContain('stage=abort');
     expect(sideCount(), run.stderr()).toBe(0);
+    // the runner: a gate that failed is a failed run (EXIT_FAILED), not a signal or another code
+    expect(code, run.stderr()).toBe(20);
   }, 30000);
 
   it('the handoff deadline: a runner stopped (alive) before its signal — the child withdraws at the deadline, nothing runs, 125 not 124', async () => {

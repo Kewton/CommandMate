@@ -1760,8 +1760,9 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
           // here: its parent (perl, in `spawned`) was killed above, so init reaps it. Gone is what this wants.
           try {
             process.kill(server, 'SIGKILL');
-          } catch {
-            // gone
+          } catch (error) {
+            // gone (ESRCH) is what this wants; anything else is a cleanup that failed, and says so
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
           }
         }
       }

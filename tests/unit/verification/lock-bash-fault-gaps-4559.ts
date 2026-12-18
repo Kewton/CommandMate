@@ -74,7 +74,7 @@ const gatePre = (lasting = false): string =>
 const POLLS = '$(cat "$L.polls" 2>/dev/null | wc -l)';
 const RELEASE_PUBLISHED = [
   'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:published"',
-  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ] || [ -e "$L.bodydone" ]', 'published')}; if [ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ]; then n0=${POLLS}; ${waitFor(`[ -e "$L.withdrew" ] || [ ${POLLS} -ge $((n0 + 2)) ]`, 'child-read')}; fi; [ -z "$__to" ] || echo "$__to" >> "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/published.go" ) >/dev/null 2>&1 & RL=$!`,
+  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ] || [ -e "$L.bodydone" ]', 'published')}; if [ -e "$CM_VERIFY_TEST_HANDOFF_DIR/published.reached" ]; then n0=${POLLS}; ${waitFor(`[ -e "$L.withdrew" ] || [ ${POLLS} -ge $((n0 + 2)) ]`, 'child-read')}; fi; [ -z "$__to" ] || printf '%s' "$__to" >> "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/published.go" ) >/dev/null 2>&1 & RL=$!`,
 ].join('; ');
 /**
  * #4860: the child's first read of its parent is held (pause:child-first-go, set before the fork) until the body has
@@ -86,7 +86,7 @@ const RELEASE_PUBLISHED = [
 const HOLD_FIRST_READ = 'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:child-first-go"';
 const RELEASE_FIRST_READ = [
   'CM_VERIFY_TEST_HANDOFF="${CM_VERIFY_TEST_HANDOFF:+$CM_VERIFY_TEST_HANDOFF,}pause:group"',
-  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/group.reached" ] || [ -e "$L.bodydone" ]', 'group')}; [ -z "$__to" ] || echo "$__to" >> "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/child-first-go.go"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/group.go" ) >/dev/null 2>&1 & RG=$!`,
+  `( __to=; ${waitFor('[ -e "$CM_VERIFY_TEST_HANDOFF_DIR/group.reached" ] || [ -e "$L.bodydone" ]', 'group')}; [ -z "$__to" ] || printf '%s' "$__to" >> "$L.relto"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/child-first-go.go"; : > "$CM_VERIFY_TEST_HANDOFF_DIR/group.go" ) >/dev/null 2>&1 & RG=$!`,
 ].join('; ');
 /** Whether the lasting process is there (a real kill -0 to its pid, not the observers: never injected). */
 const LASTING_LIVES = 'if [ -n "$LS" ] && command kill -0 "$LS" 2>/dev/null; then echo alive; else echo gone; fi';
