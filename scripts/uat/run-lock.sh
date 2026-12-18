@@ -321,7 +321,7 @@ run_lock_inherits() {
     case "$LOB_CLASS" in
         record)
             [ "$LOB_TOKEN" = "$2" ] && [ "$(lock_record_state)" = alive ]
-            return
+            return "$?"
             ;;
         missing) ;;
         *) return 1 ;;

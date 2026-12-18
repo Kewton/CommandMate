@@ -3271,7 +3271,7 @@ lock_forget_held() { # <lock-path> <token>
 lock_release() { # <lock-path> <token>
   if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$1"; then
     lock_gen_finish_end
-    return
+    return "$?"
   fi
   lock_obs_owner release-owner "$1"
   case "$LOB_CLASS" in
