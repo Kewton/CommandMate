@@ -986,8 +986,10 @@ cmd_up() {
     #   - the child ended: with ack (it took the handover, then ended) the server ended — exit 1 at once, the reaped
     #     pid not looked at again; without ack, stage=ack;
     #   - the limit (the child's own deadline + 2 s, daily.sh's form) passed: with ack it is a receipt; without, the
-    #     waiting child is stopped — its group only when ps shows it leads one (never an unchecked number, as
-    #     up_handoff_fail), else its pid — and stage=ack. What is left is down's procedure's (after-go, up_on_exit).
+    #     waiting child is sent one KILL — to its group only when ps shows it leads one (never an unchecked number,
+    #     as up_handoff_fail), else to its pid — and stage=ack. Nothing waits here for it to end or drains its group:
+    #     up_on_exit's after-go path reaps it if it has ended (run_lock_reap_if_ended), and what is left is down's
+    #     procedure's.
     # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
     # mark:up-exit names each way out (up_exit_mark E1〜E10, OK).
     while :; do
@@ -1014,14 +1016,9 @@ cmd_up() {
             log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping it"
             if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
                 kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
-                wait "$UP_SERVER_PID" 2>/dev/null
-                UP_CHILD_REAPED=1
-                lock_drain_group "$UP_SERVER_PID" 1
                 up_exit_mark E5
             else
                 kill -s KILL "$UP_SERVER_PID" 2>/dev/null
-                wait "$UP_SERVER_PID" 2>/dev/null
-                UP_CHILD_REAPED=1
                 up_exit_mark E6
             fi
             fail_up "handoff-failed stage=ack"
