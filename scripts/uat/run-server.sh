@@ -965,6 +965,31 @@ cmd_up() {
     run_lock_set_pid "$run_id" "$UP_SERVER_PID" "$UP_SERVER_PID" "$UP_GO" || up_handoff_fail "$RUN_LOCK_STAGE"
     UP_PHASE=after-go
 
+    # #4859 (K16): `up` is a success only once the child made its receipt (ack: it goes on to exec the server).
+    # `go` stays until then (the child may look late). A child that ends without ack — ack is read again after
+    # its end, as run_lock_abort_settle does — or the limit of the child's own deadline + 2 s (daily.sh's form) is
+    # stage=ack; a child still waiting at the limit is stopped by its group first (it never ran the server).
+    while [ ! -d "$UP_ACK" ]; do
+        if up_server_ended; then
+            [ -d "$UP_ACK" ] && break
+            log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            fail_up "handoff-failed stage=ack"
+        fi
+        if [ "$(date +%s)" -gt $((deadline + 2)) ]; then
+            log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping its group"
+            if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
+                kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
+            else
+                kill -s KILL "$UP_SERVER_PID" 2>/dev/null
+            fi
+            wait "$UP_SERVER_PID" 2>/dev/null
+            UP_CHILD_REAPED=1
+            lock_drain_group "$UP_SERVER_PID" 1
+            fail_up "handoff-failed stage=ack"
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+
     # Record CM_DB_PATH as the running pid sees it, not as this script meant it.
     db=""
     i=0
