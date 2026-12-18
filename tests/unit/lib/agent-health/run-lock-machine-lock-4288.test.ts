@@ -1850,7 +1850,7 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
       // #4858 F8: up's stderr goes to a file and into the failure messages (a parent already gone says why).
       const upErrFile = path.join(root, 'up.err');
       const upErrFd = fs.openSync(upErrFile, 'w');
-      const up = spawn('bash', [RUN_SERVER, ...upArgs(port, runDir, '0')], {
+      const up = spawn('bash', [RUN_SERVER, ...upArgs(port, runDir, '30')], {
         cwd: REPO,
         env: baseEnv({ CM_VERIFY_TEST_HANDOFF: 'pause:acked', CM_VERIFY_TEST_HANDOFF_DIR: pause }),
         stdio: ['ignore', 'ignore', upErrFd],
