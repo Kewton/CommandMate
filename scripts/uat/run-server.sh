@@ -850,7 +850,7 @@ up_refuse_live_run_dir() {
 }
 
 cmd_up() {
-    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v
+    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit
     # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
     # so env sets the later value. Empty otherwise (the expansion below is the
     # bash 3.2 `set -u` safe form of an empty array).
@@ -987,9 +987,9 @@ cmd_up() {
     #     pid not looked at again; without ack, stage=ack;
     #   - the limit (the child's own deadline + 2 s, daily.sh's form) passed: with ack it is a receipt; without, the
     #     waiting child is sent one KILL — to its group only when ps shows it leads one (never an unchecked number,
-    #     as up_handoff_fail), else to its pid — and stage=ack. Nothing waits here for it to end or drains its group:
-    #     up_on_exit's after-go path reaps it if it has ended (run_lock_reap_if_ended), and what is left is down's
-    #     procedure's.
+    #     as up_handoff_fail), else to its pid — then looked at every 0.1 s for up to 2 s and reaped only once it
+    #     has ended (run_lock_child_ended); if it has not ended in 2 s it is not reaped here and is left to down's
+    #     procedure (after-go, up_on_exit). Its group is not drained here. Then stage=ack.
     # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
     # mark:up-exit names each way out (up_exit_mark E1〜E10, OK).
     while :; do
@@ -1016,11 +1016,22 @@ cmd_up() {
             log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping it"
             if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
                 kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
-                up_exit_mark E5
+                limit_exit=E5
             else
                 kill -s KILL "$UP_SERVER_PID" 2>/dev/null
-                up_exit_mark E6
+                limit_exit=E6
             fi
+            i=0
+            while [ $i -lt 20 ]; do
+                if run_lock_child_ended "$UP_SERVER_PID"; then
+                    wait "$UP_SERVER_PID" 2>/dev/null
+                    UP_CHILD_REAPED=1
+                    break
+                fi
+                sleep 0.1 2>/dev/null || sleep 1
+                i=$((i + 1))
+            done
+            up_exit_mark "$limit_exit"
             fail_up "handoff-failed stage=ack"
         fi
         sleep 0.05 2>/dev/null || sleep 1
