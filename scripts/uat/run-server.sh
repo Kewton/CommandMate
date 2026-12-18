@@ -966,25 +966,38 @@ cmd_up() {
     UP_PHASE=after-go
 
     # #4859 (K16): `up` is a success only once the child made its receipt (ack: it goes on to exec the server).
-    # `go` stays until then (the child may look late). A child that ends without ack — ack is read again after
-    # its end, as run_lock_abort_settle does — or the limit of the child's own deadline + 2 s (daily.sh's form) is
-    # stage=ack; a child still waiting at the limit is stopped by its group first (it never ran the server).
-    while [ ! -d "$UP_ACK" ]; do
+    # `go` stays until then (the child may look late). ack is read again after each other observation, so a receipt
+    # made in between is never read as its absence:
+    #   - the child ended: with ack (it took the handover, then ended) the server ended — exit 1 at once, the reaped
+    #     pid not looked at again; without ack, stage=ack;
+    #   - the limit (the child's own deadline + 2 s, daily.sh's form) passed: with ack it is a receipt; without, the
+    #     waiting child is stopped — its group only when ps shows it leads one (never an unchecked number, as
+    #     up_handoff_fail), else its pid — and stage=ack. What is left is down's procedure's (after-go, up_on_exit).
+    # Test seam only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others.
+    while :; do
+        [ -d "$UP_ACK" ] && break
+        lock_test_pause up-ack-wait
         if up_server_ended; then
-            [ -d "$UP_ACK" ] && break
+            if [ -d "$UP_ACK" ]; then
+                log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+                exit 1
+            fi
             log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
             fail_up "handoff-failed stage=ack"
         fi
         if [ "$(date +%s)" -gt $((deadline + 2)) ]; then
-            log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping its group"
+            [ -d "$UP_ACK" ] && break
+            log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping it"
             if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
                 kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
+                wait "$UP_SERVER_PID" 2>/dev/null
+                UP_CHILD_REAPED=1
+                lock_drain_group "$UP_SERVER_PID" 1
             else
                 kill -s KILL "$UP_SERVER_PID" 2>/dev/null
+                wait "$UP_SERVER_PID" 2>/dev/null
+                UP_CHILD_REAPED=1
             fi
-            wait "$UP_SERVER_PID" 2>/dev/null
-            UP_CHILD_REAPED=1
-            lock_drain_group "$UP_SERVER_PID" 1
             fail_up "handoff-failed stage=ack"
         fi
         sleep 0.05 2>/dev/null || sleep 1
