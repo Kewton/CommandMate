@@ -241,7 +241,7 @@ function expectedRow(road: Road, other: OtherTab, seen: string): { stored: strin
     return { stored: C_TEXT, band: false, shown: C_TEXT };
   }
   if (road === 'W2same') {
-    if (conflict) return { stored: appendDraftText(O_TEXT, seen), band: false };
+    if (conflict) return { stored: O_TEXT, band: false };
     if (other === 'unreadable' && seen === '') return { stored: O_TEXT, band: false };
     return { stored: seen, band: false };
   }
@@ -496,18 +496,18 @@ describe('[#4877 INV-8] W2 additions do not stack O twice', () => {
     await flushEffects();
     view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={optimisticSend} />);
     await flushEffects();
-    expect(rawDraft(key1).text).toBe(appendDraftText(O_TEXT, S_TEXT));
-    // Back to i1: the composer shows O followed by S. Another tab writes O again; the switch writes
-    // this composer's restored text — O must not be stacked a second time.
+    expect(rawDraft(key1).text).toBe(O_TEXT);
+    // Back to i1: the composer shows O. Another tab writes O again; the switch writes this composer's
+    // restored text — O must not be stacked a second time.
     view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={optimisticSend} />);
     await flushEffects();
-    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, S_TEXT));
+    expect(getTextarea().value).toBe(O_TEXT);
     rawStore().set(getDraftValueKey(key1), draftValue({ text: O_TEXT }));
     await flushEffects();
     view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={optimisticSend} />);
     await flushEffects();
     const stored = rawDraft(key1).text;
-    expect(stored).toBe(appendDraftText(O_TEXT, S_TEXT));
+    expect(stored).toBe(O_TEXT);
     expect(stored.split(O_TEXT).length - 1).toBe(1);
     view.unmount();
   });
@@ -520,16 +520,17 @@ describe('[#4877 INV-8] W2 additions do not stack O twice', () => {
     const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={optimisticSend} />);
     await flushEffects();
     expect(getTextarea().value).toBe(S_TEXT);
-    // First collision: the switch appends the seen text after O.
+    // First collision: the switch appends this composer's added text after O.
     rawStore().set(getDraftValueKey(key1), draftValue({ text: O_TEXT }));
     await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
     view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={optimisticSend} />);
     await flushEffects();
-    expect(rawDraft(key1).text).toBe(appendDraftText(O_TEXT, S_TEXT));
-    // Back to i1: the composer reads O followed by S. The person replaces the input; another tab writes O again.
+    expect(rawDraft(key1).text).toBe(appendDraftText(O_TEXT, C_TEXT));
+    // Back to i1: the composer reads O followed by C. The person replaces the input; another tab writes O again.
     view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={optimisticSend} />);
     await flushEffects();
-    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, S_TEXT));
+    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, C_TEXT));
     fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
     rawStore().set(getDraftValueKey(key1), draftValue({ text: O_TEXT }));
     await flushEffects();

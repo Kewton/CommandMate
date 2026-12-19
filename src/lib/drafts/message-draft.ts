@@ -349,14 +349,20 @@ const unstorableRetarget = new Map<string, string>();
 
 /**
  * Issue #4877: the text this page last knew each draft to hold (key → text) — the one copy for the page,
- * like {@link unstorableRetarget}. Advanced only by a successful write in {@link writeRetarget} (the text
- * the store then holds) and by {@link noteDraftTextSeen} (a read the composer showed or re-read). A
- * replacement write with a `guard` does not write over a non-empty readable stored text different from it.
+ * like {@link unstorableRetarget}. It moves only through {@link adoptKnownDraftText}: the text the page
+ * showed the person (restore, W7's O, the band's load, a recovery read) or the whole text the page wrote
+ * (a replacement save, sent, moveOut, W2's appended text, the band's overwrite), and an append/moveIn
+ * when this page knew the text it was appended to. A replacement write with a `guard` does not write
+ * over a non-empty readable stored text different from it.
  */
 const knownText = new Map<string, string>();
 
-/** Issue #4877: record the text this page saw for `draftKey` (the restore's read, `textToSave`'s re-read). */
-export function noteDraftTextSeen(draftKey: string, text: string): void {
+/** Issue #4877 r2 (INV-4'): why this page adopted a known text — the one list the static test pins. */
+export type KnownDraftReason = 'write' | 'append' | 'restore' | 'recover' | 'show' | 'load';
+
+/** Issue #4877 r2 (INV-4'): the one place `knownText` moves. */
+export function adoptKnownDraftText(draftKey: string, text: string, reason: KnownDraftReason): void {
+  void reason;
   knownText.set(draftKey, text);
 }
 
@@ -391,6 +397,7 @@ export interface RetargetEnv {
     conflict?: boolean;
     conflictText?: string;
     writtenText?: string;
+    sendMark?: SendUnknownMark | null;
   };
 }
 
@@ -851,10 +858,21 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
     prev.text !== known &&
     (op.kind === 'sent' || (op.kind === 'save' && op.text !== null));
   const appendOnConflict = conflict && op.kind === 'save' && guard === 'known-append' && op.text !== null;
+  let conflictAdded = '';
   if (conflict) {
     outcome.conflict = true;
     outcome.conflictText = prev.text;
-    if (!appendOnConflict) {
+    outcome.sendMark = prev.sendMark;
+    if (appendOnConflict && op.kind === 'save' && op.text !== null) {
+      // Issue #4877 r2 (INV-8'): add only the part this page added to its known text (the rest of
+      // op.text after known, leading whitespace trimmed); otherwise the whole op.text. No addition: no write.
+      conflictAdded = known !== undefined && op.text.startsWith(known) ? op.text.slice(known.length).trimStart() : op.text;
+      if (conflictAdded === '') {
+        outcome.written = false;
+        after(prev.marks);
+        return 'stored';
+      }
+    } else {
       outcome.written = false;
       after(prev.marks);
       return 'stored';
@@ -879,13 +897,7 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
             ? appendDraftText(prev.text, op.text)
             : prev.text;
   const prevSendMarks = prev.sendEntries;
-  if (appendOnConflict && op.kind === 'save' && op.text !== null) {
-    // Issue #4877 (INV-8): one addition only — a restored text that already starts with the stored one
-    // is written as it is, so repeated collisions do not stack the stored text again and again.
-    // Issue #4877 (INV-8): one addition only — a restored text that already starts with the stored one
-    // is written as it is, so repeated collisions do not stack the stored text again and again.
-    text = op.text.startsWith(prev.text) ? op.text : appendDraftText(prev.text, op.text);
-  }
+  if (appendOnConflict && op.kind === 'save' && op.text !== null) text = appendDraftText(prev.text, conflictAdded);
   // Issue #4638: a send lets go the awaited road's mark (the text it was) — the pane's entries stay
   // (they wait for their own delivery, A → B → A).
   const sendMark =
@@ -903,6 +915,19 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
   const prevValue: DraftValue = { text: prev.text, tags: prevMarks.tags, unknown: prevMarks.unknown, sendMark: prevSendMarks };
   const marksChange = unreadable || JSON.stringify([next.tags, next.unknown]) !== JSON.stringify([prevValue.tags, prevValue.unknown]);
   const told = (): RetargetWriteResult => (next.unknown !== null || unstorable.has(draftKey) ? 'unknown-stored' : 'stored');
+  /** Issue #4877 r2 (INV-4'): the known text for writeRetarget's successful write (only the whole or an append). */
+  const adoptWritten = (writtenText: string): void => {
+    let added: string | null = null;
+    if (op.kind === 'append') added = op.text;
+    else if (op.kind === 'moveIn' && op.text) added = op.text;
+    if (added !== null && added !== '') {
+      if (known !== undefined) adoptKnownDraftText(draftKey, appendDraftText(known, added), 'append');
+      return;
+    }
+    if (op.kind === 'sent' || op.kind === 'moveOut' || (op.kind === 'save' && (op.text !== null || appendOnConflict))) {
+      adoptKnownDraftText(draftKey, writtenText, 'write');
+    }
+  };
   /**
    * The migration: the keys of before go once the value holds what they held (`strict`: they are the
    * write itself — the value is empty and none is stored —, so one that cannot go is a write that failed).
@@ -941,6 +966,7 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
     // Nothing changes: nothing is written.
     if (transition?.clearUnstorable) unstorable.delete(draftKey);
     outcome.written = true;
+    adoptWritten(next.text);
     after(prev.marks);
     return unreadable || prev.marks.kind === 'unknown' || unstorable.has(draftKey) ? 'unknown-stored' : 'stored';
   }
@@ -957,20 +983,16 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
   }
   try {
     if (isEmptyValue(next)) {
-      if (prev.value) {
-        storage.removeItem(valueKey);
-        knownText.set(draftKey, next.text);
-      }
+      if (prev.value) storage.removeItem(valueKey);
       foldLegacy(!prev.value);
-      if (!prev.value) knownText.set(draftKey, next.text);
     } else {
       storage.setItem(valueKey, encodeDraftValue(next));
-      knownText.set(draftKey, next.text);
       foldLegacy(false);
     }
     if (transition?.clearUnstorable) unstorable.delete(draftKey);
     outcome.written = true;
     outcome.writtenText = next.text;
+    adoptWritten(next.text);
     after(marksOfValue(next));
     return told();
   } catch {
@@ -993,10 +1015,10 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
     // A text or a tag that comes into the draft (an append, an add, a move) takes a new one (N-7).
     const generation = prev.marks.kind === 'unknown' && (op.kind === 'save' || op.kind === 'writeBack') ? prev.marks.generation : newGeneration();
     storage.setItem(valueKey, encodeDraftValue({ text, tags: [], unknown: generation, sendMark }));
-    knownText.set(draftKey, text);
     foldLegacy(false);
     outcome.written = true;
     outcome.writtenText = text;
+    adoptWritten(text);
     after({ kind: 'unknown', generation, tags: [] });
     env.onShortUnknown?.();
     return 'unknown-stored';
