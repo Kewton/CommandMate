@@ -342,15 +342,21 @@ function declaresGate(worktree, id) {
 
 /** Whether the scope includes one of the paths that makes `kind: setup` mechanical (ci-merge.md 6-1-1). */
 function scopeCoversUnitSetup(scope) {
-  return scope.some(
-    (pattern) =>
-      matchesPath(pattern, 'tests/setup.ts') ||
-      matchesPath(pattern, 'vitest.config.ts') ||
-      matchesPath(pattern, 'tests/helpers/x.ts') ||
-      pattern === 'tests/helpers' ||
-      pattern === 'tests/helpers/' ||
-      pattern.startsWith('tests/helpers/')
-  );
+  const covers = (pattern) => {
+    const alternatives = hasBalancedBraces(pattern) ? expandBraces(pattern) : [pattern];
+    if (alternatives === null) return false;
+    return alternatives.some((alternative) => {
+      const trimmed = alternative.replace(/\/+$/, '');
+      return (
+        matchesPath(trimmed, 'tests/setup.ts') ||
+        matchesPath(trimmed, 'vitest.config.ts') ||
+        trimmed === 'tests/helpers' ||
+        trimmed.startsWith('tests/helpers/') ||
+        matchesPath(trimmed, 'tests/helpers/frozen-clock.ts')
+      );
+    });
+  };
+  return scope.some(covers);
 }
 
 export function touchesFixtures(scope) {
@@ -564,11 +570,17 @@ export function normalizeConfig(raw, options = {}) {
         if (!['kind', 'why'].includes(key)) problems.push(`unitReason.${key}: unknown key (kind / why)`);
       }
       const { kind, why } = rawUnitReason;
+      const kindLabel =
+        typeof kind === 'string' ? kind : kind === null ? 'null' : Array.isArray(kind) ? 'list' : typeof kind;
       if (!UNIT_REASON_KINDS.includes(kind)) {
-        problems.push(`unitReason.kind: must be one of ${UNIT_REASON_KINDS.join(' / ')} (got ${kind})`);
+        problems.push(`unitReason.kind: must be one of ${UNIT_REASON_KINDS.join(' / ')} (got ${kindLabel})`);
       }
       const reason = requireReason(why, 'unitReason.why: the reason must be a non-empty string', problems);
-      if (UNIT_REASON_KINDS.includes(kind) && reason !== null) unitReason = { kind, why: reason };
+      if (reason !== null && /[\r\n]/.test(reason)) {
+        problems.push('unitReason.why: the reason must be a single line');
+      } else if (UNIT_REASON_KINDS.includes(kind) && reason !== null) {
+        unitReason = { kind, why: reason };
+      }
     }
   }
   const hasUnit = gates.includes('unit');

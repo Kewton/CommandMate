@@ -860,38 +860,65 @@ function readTask(run, cli, taskId, cwd) {
 }
 
 const CONTRACT_CHANGED_MESSAGE = '契約のファイルが task の作成の後に変わった。task を作り直して verify';
-const UNIT_REASON_MARKER = '【全体の unit】';
+const UNIT_REASON_LINE = /^(?:- )?【全体の unit】(?:setup|rename|shared-meaning):[ \t]*\S/;
 
-/** `verify.gates` as the task stores it: absent/null is all gates, entries trimmed. */
+/** `verify.gates` as the task stores it: absent/null is all gates, entries kept as stored. */
 function contractGatesOf(verify) {
   const gates = verify && typeof verify === 'object' ? verify.gates : undefined;
   if (gates === undefined || gates === null) return null;
-  return Array.isArray(gates) ? gates.map((id) => (typeof id === 'string' ? id.trim() : id)) : gates;
+  return Array.isArray(gates) ? [...gates] : gates;
 }
 
-/** `scope` as the contract parser keeps it: allow and deny lists, missing entries empty, strings trimmed. */
+/** `scope` as the contract parser keeps it: allow and deny lists, missing entries empty, values as stored. */
 function contractScopeOf(scope) {
   const list = (value) => {
     if (value === undefined || value === null) return [];
-    return Array.isArray(value) ? value.map((p) => (typeof p === 'string' ? p.trim() : p)) : value;
+    return Array.isArray(value) ? [...value] : value;
   };
   if (scope === undefined || scope === null) return { allow: [], deny: [] };
   if (typeof scope !== 'object' || Array.isArray(scope)) return scope;
   return { allow: list(scope.allow), deny: list(scope.deny) };
 }
 
-/** The contract file inside the worktree, or null when absent, unreadable, outside or not a YAML mapping. */
+/** The contract file inside the worktree (real path too), or null when absent, unreadable, outside or not a YAML mapping. */
 function readContractYaml(worktree, contractPath) {
   if (typeof contractPath !== 'string' || contractPath.trim() === '') return null;
-  const root = path.resolve(worktree);
-  const file = path.resolve(root, contractPath);
-  if (file !== root && !file.startsWith(root + path.sep)) return null;
   try {
-    const parsed = YAML.parse(fs.readFileSync(file, 'utf8'));
+    const root = fs.realpathSync(worktree);
+    const file = path.resolve(root, contractPath);
+    if (file !== root && !file.startsWith(root + path.sep)) return null;
+    const real = fs.realpathSync(file);
+    if (real !== root && !real.startsWith(root + path.sep)) return null;
+    const parsed = YAML.parse(fs.readFileSync(real, 'utf8'));
     return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/** Whether the worktree's verify.yaml declares the `unit` gate. */
+function declaresUnitGate(worktree) {
+  try {
+    const gates = YAML.parse(fs.readFileSync(path.join(worktree, '.commandmate', 'verify.yaml'), 'utf8'))?.gates;
+    return Array.isArray(gates) && gates.some((gate) => gate?.id === 'unit');
+  } catch {
+    return false;
+  }
+}
+
+/** One task by id, reread a limited number of times when the first query fails. */
+function readTaskForCheck(run, cli, taskId, cwd, sleep) {
+  for (let attempt = 1; attempt <= START_TASK_ATTEMPTS; attempt++) {
+    const task = readTask(run, cli, taskId, cwd);
+    if (task) return task;
+    if (attempt < START_TASK_ATTEMPTS) sleep?.(START_TASK_RETRY_MS);
+  }
+  return null;
+}
+
+/** Whether the goal has its own `【全体の unit】<kind>: <why>` line (optional leading `- `). */
+function goalHasUnitReason(goal) {
+  return typeof goal === 'string' && goal.split('\n').some((line) => UNIT_REASON_LINE.test(line.trim()));
 }
 
 /**
@@ -899,10 +926,18 @@ function readContractYaml(worktree, contractPath) {
  * contract file and to the reason line (Issue #4875). Returns 2 when the
  * verification must not run, else null.
  */
-function beforeVerifyTaskCheck({ run, cli, cwd, error, taskId, worktree }) {
-  const task = readTask(run, cli, taskId, cwd);
-  if (!task) return null;
+function beforeVerifyTaskCheck({ run, cli, cwd, error, taskId, worktree, sleep, baselineHasContract }) {
+  // A ledger row without a contract snapshot (the old task-list model) has nothing to compare.
+  if (!baselineHasContract) return null;
+  const task = readTaskForCheck(run, cli, taskId, cwd, sleep);
+  if (!task) {
+    error(
+      `wait-verify: task ${taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
+    );
+    return 2;
+  }
   const contract = task.contract ?? null;
+  if (!contract) return null;
   const taskGates = contractGatesOf(contract?.verify);
   const taskScope = contractScopeOf(contract?.scope);
   const parsed = readContractYaml(worktree, task.contractPath);
@@ -927,9 +962,12 @@ function beforeVerifyTaskCheck({ run, cli, cwd, error, taskId, worktree }) {
   }
   const goal =
     typeof task.goal === 'string' ? task.goal : typeof contract?.goal === 'string' ? contract.goal : '';
-  if (Array.isArray(taskGates) && taskGates.includes('unit') && !goal.includes(UNIT_REASON_MARKER)) {
+  const selectsUnit = Array.isArray(taskGates)
+    ? taskGates.includes('unit')
+    : taskGates === null && declaresUnitGate(worktree);
+  if (selectsUnit && !goalHasUnitReason(goal)) {
     error(
-      `wait-verify: task ${taskId}: gates に unit があるが goal に「${UNIT_REASON_MARKER}」が無い。task を作り直して verify (ci-merge.md 6-1-1)`
+      `wait-verify: task ${taskId}: gates に unit があるが goal に「【全体の unit】」が無い。task を作り直して verify (ci-merge.md 6-1-1)`
     );
     return 2;
   }
@@ -1187,11 +1225,24 @@ export function runVerify(ctx, args, logFile) {
  *
  * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null }}
  */
-function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, error }, args, logFile) {
+function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, error, baselineHasContract }, args, logFile) {
   const notes = [];
   for (let attempt = 1; ; attempt++) {
     // No other heavy run on the machine before this one starts (#4631; heavy-runs.mjs, given only by the entry).
     waitHeavy?.();
+    if (o.taskId && (!baselineHasContract || baselineHasContract())) {
+      const stopped = beforeVerifyTaskCheck({
+        run,
+        cli: o.cli,
+        cwd,
+        error,
+        taskId: o.taskId,
+        worktree: o.worktree,
+        sleep,
+        baselineHasContract: true,
+      });
+      if (stopped !== null) return { exitCode: stopped, log: '', notes, superseded: null, stopped: true };
+    }
     // The environment this verification starts in (#3883 H-8).
     onVerifyStart?.();
     const exitCode = spawnToLog(o.cli, args, { cwd, logFile });
@@ -1304,6 +1355,9 @@ export function confirmCompletion(ctx) {
     const reLog = `${o.logFile.replace(/\.log$/, '')}.reverify.log`;
     const reStart = now().getTime();
     const again = runVerify(ctx, ['verify', o.wt, '--task', o.taskId, '--instance', o.instance], reLog);
+    if (again.stopped) {
+      return { state: 'stopped', exitCode: again.exitCode, log, reason: '', reverified: true, earlier: again.earlier ?? [] };
+    }
     ({ exitCode, log } = again);
     reverified = true;
     earlier = again.earlier;
@@ -1467,10 +1521,18 @@ export function main(argv, deps = {}) {
      * rather than stopping (#3633 B). A `--task` the server does not show
      * either is not in the ledger: unwatched, as before.
      */
+    let baselineHasContract = false;
     const takeBaseline = (tasks) => {
       const listed = baselineTask(tasks, instance, o.taskId, started.getTime());
-      if (listed.found || !o.taskId) return listed;
+      if (listed.found || !o.taskId) {
+        if (listed.found && Array.isArray(tasks)) {
+          const own = tasks.find((t) => t?.id === listed.id);
+          baselineHasContract = Boolean(own && own.contract && typeof own.contract === 'object');
+        }
+        return listed;
+      }
       const own = readTask(run, o.cli, o.taskId, cwd);
+      baselineHasContract = Boolean(own && own.contract && typeof own.contract === 'object');
       const createdAt = own ? Date.parse(own.createdAt) : NaN;
       return Number.isFinite(createdAt) ? { id: o.taskId, createdAt, found: true } : listed;
     };
@@ -1544,6 +1606,7 @@ export function main(argv, deps = {}) {
     let verifyEarlier = [];
     const verifyCtx = {
       spawnToLog, run, sleep, now, o, cwd, supersededBy, error, waitHeavy: deps.waitHeavy,
+      baselineHasContract: () => baselineHasContract,
       onVerifyStart: () => {
         env.verify = manifest();
       },
@@ -1563,17 +1626,6 @@ export function main(argv, deps = {}) {
         else signalMissing = seen.reason;
       }
       if (!superseded && !signalMissing) {
-        if (o.taskId) {
-          const stopped = beforeVerifyTaskCheck({
-            run,
-            cli: o.cli,
-            cwd,
-            error,
-            taskId: o.taskId,
-            worktree: o.worktree,
-          });
-          if (stopped !== null) return stopped;
-        }
         // 3-4: `wait` → `verify --task`. The gates are the contract's plus the builtins.
         // The instance is passed as `wait --verify` passes it: OpenCode's work
         // evidence is read per instance, so leaving it out changes the verdict.
@@ -1585,6 +1637,7 @@ export function main(argv, deps = {}) {
           ['verify', o.wt, ...(verifyTask ? ['--task', verifyTask] : []), '--instance', instance],
           verifyLog
         );
+        if (verified.stopped) return verified.exitCode;
         verifyNotes.push(...verified.notes);
         superseded = verified.superseded;
         verdictLog = o.afterReinstruct ? '' : verdictLog;
@@ -1684,6 +1737,7 @@ export function main(argv, deps = {}) {
     const confirmed = confirmCompletion({
       ...verifyCtx, verdict: { exitCode, log: verdictLog, ...(verifyRunId ? { runId: verifyRunId } : {}) }, signal, since: signalFloor(),
     });
+    if (confirmed.state === 'stopped') return confirmed.exitCode;
     verdictLog = confirmed.log;
     const verdictLine = (view) => summarizeVerdict(confirmed.log, confirmed.exitCode, view).line;
     // A re-verification (3-3) is the run the verdict is now taken on.

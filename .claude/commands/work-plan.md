@@ -163,25 +163,23 @@ GitHub Issueのコメントやプロジェクト管理ツールに転記可能�
 # .commandmate/tasks/issue-123.yaml — v1
 # 正準仕様: docs/design/task-contract.md
 version: 1
-title: "Issue #123: ダークモード追加"
+title: "Issue #123: テストの共通設定の変更"
 goal: |
   https://github.com/Kewton/CommandMate/issues/123 の受入条件をすべて満たすこと。
-  - [ ] `src/types/theme.ts` に Theme 型を追加し、既定を light とする
-  - [ ] ヘッダのトグルでテーマが切り替わり、リロード後も選択が保持される
-  - [ ] 単体テストを追加し、既存分を含めて `npm run test:unit` が通る
-  【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）
+  - [ ] テストの共通設定の変更として、`tests/setup.ts` にテスト用の一時パスへ向ける既定を足す
+  - [ ] 既存の単体テストがその既定で通ることを確かめる
+  【全体の unit】setup: テストの共通設定を変える（ci-merge.md 6-1-1）
   （既定は unit-related、unit は 6-1-1 の 3 条件のときだけ）
 scope:
   # worktree ルートからの相対 glob。ディレクトリを書けば配下すべてが対象。
   allow:
-    - "src/types/theme.ts"
-    - "src/components/layout/**"
-    - "tests/unit/components/**"
+    - "tests/setup.ts"
+    - "tests/unit/setup/**"
     - "docs/module-reference.md"
   deny: []
 verify:
   # キーごと省略すると全ゲート。絞るときは理由をこのコメントに書く。
-  # contract.mjs の設定では unitReason: { kind, why }
+  # contract.mjs の設定では unitReason: { kind, why }（生の yaml の鍵ではない）
   gates: [lint, typecheck, unit]
 ```
 
