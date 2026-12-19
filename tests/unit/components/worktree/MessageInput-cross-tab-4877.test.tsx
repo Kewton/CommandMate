@@ -133,6 +133,22 @@ const ROADS: Road[] = ['W1same', 'W1change', 'W2same', 'W2change', 'W7'];
 const OTHERS: OtherTab[] = ['none', 'raw', 'event', 'release', 'mark', 'unreadable'];
 const SEEN: string[] = [S_TEXT, ''];
 
+/**
+ * The marks rule of origin/develop 9a76138abfc44dcd88e1598fe25bc069b47456d0
+ * src/components/worktree/MessageInput.tsx:685-696 (holdMarks): an unreleased generation already held for
+ * the same key stays (the saved generation does not replace it); otherwise the saved generation is taken
+ * unless released (#4877 INV-12). Every expectation of the r6 table is derived from this one function.
+ */
+function expectedHeldByDevelopRule(
+  saved: string | null,
+  held: string | null,
+  released: ReadonlySet<string>,
+): string | null {
+  if (held !== null && !released.has(held)) return held;
+  if (saved !== null && !released.has(saved)) return saved;
+  return null;
+}
+
 let seq = 0;
 const freshWorktree = (): string => `wt-4877-${++seq}`;
 
@@ -479,32 +495,51 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
     }).toEqual({ unstorableSet: 2, unstorableDelete: 2 });
   });
 
-  // Issue #4877 r5 INV-11: the released-generation judgment lives in one function only; holdMarks and
-  // alignHeldMarks call it (no copy of the rule, no new assignment point).
+  // Issue #4877 r5 INV-11 / r6 P3: the released-generation judgment lives in one function only; the
+  // read that adds to the released records is counted apart. The judgment read is counted whether it
+  // calls .has inline or takes the set into a variable first; any read outside keepUnknownGeneration
+  // (other than the release record's add in releaseSentTags) turns this red.
   it('INV-11: the released generation judgment is only in keepUnknownGeneration, called by holdMarks and alignHeldMarks', () => {
     const mi = stripComments(read('src/components/worktree/MessageInput.tsx'));
-    const blockOf = (marker: string): string => {
+    const blockOf = (marker: string): { start: number; end: number; body: string } => {
       const at = mi.indexOf(marker);
-      if (at < 0) return '';
-      const brace = mi.indexOf('{', at);
+      if (at < 0) return { start: -1, end: -1, body: '' };
+      const arrow = mi.indexOf('=> {', at);
+      const brace = arrow >= 0 ? arrow + 3 : mi.indexOf('{', at);
       let depth = 0;
       for (let i = brace; i < mi.length; i += 1) {
         if (mi[i] === '{') depth += 1;
         else if (mi[i] === '}') {
           depth -= 1;
-          if (depth === 0) return mi.slice(at, i + 1);
+          if (depth === 0) return { start: at, end: i + 1, body: mi.slice(at, i + 1) };
         }
       }
-      return mi.slice(at);
+      return { start: at, end: mi.length, body: mi.slice(at) };
     };
     const keep = blockOf('const keepUnknownGeneration = useCallback(');
-    expect(keep).not.toBe('');
-    const reads = [...mi.matchAll(/releasedUnknownRef\.current\.get\([^)]*\)\?\.has\(/g)].map((m) => m.index ?? -1);
-    expect(reads.length).toBe(1);
-    const keepAt = mi.indexOf('const keepUnknownGeneration = useCallback(');
-    expect(reads.every((at) => at >= keepAt && at < keepAt + keep.length)).toBe(true);
-    expect(blockOf('const holdMarks = useCallback(')).toContain('keepUnknownGeneration(');
-    expect(blockOf('const alignHeldMarks = useCallback(')).toContain('keepUnknownGeneration(');
+    const release = blockOf('const releaseSentTags = useCallback(');
+    expect(keep.body).not.toBe('');
+    expect(release.body).not.toBe('');
+    const readAt = [...mi.matchAll(/releasedUnknownRef\.current\.get\(/g)].map((m) => m.index ?? -1);
+    const inBlock = (b: { start: number; end: number }, at: number) => at >= b.start && at < b.end;
+    const keepReads = readAt.filter((at) => inBlock(keep, at));
+    const releaseReads = readAt.filter((at) => inBlock(release, at));
+    // The judgment (inline .has, or a set taken into a variable first) is only in keepUnknownGeneration.
+    expect(keepReads.length).toBe(1);
+    expect(keep.body).toMatch(/\.has\s*\(/);
+    // The one read outside it is the release record's add, not a judgment.
+    expect(releaseReads.length).toBe(1);
+    expect(release.body).toMatch(/\.add\s*\(/);
+    expect(release.body).toMatch(/releasedUnknownRef\.current\.set\(/);
+    expect(keepReads.length + releaseReads.length).toBe(readAt.length);
+    for (const m of mi.matchAll(/const\s+(\w+)\s*=\s*releasedUnknownRef\.current\.get\(/g)) {
+      const name = m[1]!;
+      for (const use of mi.matchAll(new RegExp(`\\b${name}\\??\\.has\\s*\\(`, 'g'))) {
+        expect(inBlock(keep, use.index ?? -1)).toBe(true);
+      }
+    }
+    expect(blockOf('const holdMarks = useCallback(').body).toContain('keepUnknownGeneration(');
+    expect(blockOf('const alignHeldMarks = useCallback(').body).toContain('keepUnknownGeneration(');
   });
 
   // The text expression of writeRetarget: the ops that replace a draft's text are save (with a text;
@@ -1840,7 +1875,12 @@ describe('[#4877 r5 Z1b and generation combinations]', () => {
           expect(r.marks).toEqual({ kind: 'unknown', generation: G2, tags: [] });
           expect(r.raw).not.toContain(G);
         } else if (combo === 'both-unreleased') {
-          expect(r.marks).toEqual({ kind: 'unknown', generation: G, tags: [] });
+          // table-change: 理由: develop の holdMarks の規則に合わせる（#4877 INV-12、PM の決め 12-20）
+          expect(r.marks).toEqual({
+            kind: 'unknown',
+            generation: expectedHeldByDevelopRule(G, G2, new Set()),
+            tags: [],
+          });
         } else {
           expect(r.marks).toEqual({ kind: 'absent' });
           expect(r.raw).not.toContain(G);
@@ -1848,5 +1888,237 @@ describe('[#4877 r5 Z1b and generation combinations]', () => {
         }
       });
     }
+  }
+});
+
+describe('[#4877 r6 INV-12] develop holdMarks rule: saved G × held G2 × road (pagehide/W7/load/send)', () => {
+  const G = 'g-saved-r6';
+  const G2 = 'g-held-r6';
+  type SavedState = 'released' | 'unreleased' | 'none';
+  type HeldState = 'present' | 'none';
+  type GenRoad = 'pagehide' | 'W7' | 'load' | 'send';
+
+  const savedGenOf = (saved: SavedState): string | null => (saved === 'none' ? null : G);
+  const releasedOf = (saved: SavedState): Set<string> => (saved === 'released' ? new Set([G]) : new Set<string>());
+  const expectedMarks = (expectedHeld: string | null) =>
+    expectedHeld === null ? { kind: 'absent' } : { kind: 'unknown', generation: expectedHeld, tags: [] };
+
+  async function confirmSend(send: ReturnType<typeof vi.fn>, expected: number) {
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    const yes = screen.queryByTestId('message-input-retarget-confirm-yes');
+    expect(yes).not.toBeNull();
+    fireEvent.click(yes!);
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(expected);
+  }
+
+  async function prepare(saved: SavedState, held: HeldState) {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    const send = vi.fn();
+    let view: ReturnType<typeof render>;
+    if (saved === 'released') {
+      rawStore().set(valueKey, draftValue({ text: S_TEXT, unknown: G }));
+      view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+      await flushEffects();
+      expect(getTextarea().value).toBe(S_TEXT);
+      await confirmSend(send, 1);
+      expect(rawDraft(key).text).toBe('');
+    } else {
+      seed(key, S_TEXT);
+      view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+      await flushEffects();
+      expect(getTextarea().value).toBe(S_TEXT);
+    }
+    if (held === 'present') {
+      const oldValue = rawStore().get(valueKey);
+      const newValue = draftValue({ text: S_TEXT, unknown: G2 });
+      rawStore().set(valueKey, newValue);
+      await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key: valueKey, oldValue, newValue, storageArea: window.localStorage }));
+      });
+      await flushEffects();
+    }
+    return { wt, key, valueKey, send, view };
+  }
+
+  async function writeOtherTab(valueKey: string, saved: SavedState, text: string) {
+    const savedGen = savedGenOf(saved);
+    rawStore().set(valueKey, draftValue({ text, ...(savedGen === null ? {} : { unknown: savedGen }) }));
+    await flushEffects();
+  }
+
+  async function observeHeldAfterRoad(key: string, valueKey: string) {
+    const afterRoadText = rawDraft(key).text;
+    expect(getTextarea().value).toBe(afterRoadText);
+    rawStore().set(valueKey, draftValue({ text: afterRoadText }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: `${afterRoadText}\n\nEXTRA` } });
+    await advance(500);
+    return rawDraft(key).marks;
+  }
+
+  // The question's seen generations are checked by what its yes covers: rewrite the store's unknown to
+  // probeGen (a generation the question should have seen), then answer yes. The next check sees probeGen
+  // (and the held one); only a question whose seen holds it lets the send through without asking again.
+  async function confirmQuestionCovers(
+    key: string,
+    valueKey: string,
+    probeGen: string,
+    send: ReturnType<typeof vi.fn>,
+    sentBefore: number,
+  ) {
+    rawStore().set(valueKey, draftValue({ text: rawDraft(key).text, unknown: probeGen }));
+    await flushEffects();
+    const yes = screen.queryByTestId('message-input-retarget-confirm-yes');
+    expect(yes).not.toBeNull();
+    fireEvent.click(yes!);
+    await flushAsync();
+    expect(screen.queryByTestId('message-input-retarget-confirm')).toBeNull();
+    expect(send).toHaveBeenCalledTimes(sentBefore + 1);
+  }
+
+  async function runTableRoad(saved: SavedState, held: HeldState, road: GenRoad) {
+    const { key, valueKey, send, view } = await prepare(saved, held);
+    const savedGen = savedGenOf(saved);
+    const heldGen = held === 'present' ? G2 : null;
+    const expectedHeld = expectedHeldByDevelopRule(savedGen, heldGen, releasedOf(saved));
+    if (road === 'W7') {
+      rawStore().set(valueKey, draftValue({ text: S_TEXT }));
+      await flushEffects();
+      if (getTextarea().value !== S_TEXT) fireEvent.change(getTextarea(), { target: { value: S_TEXT } });
+      const before = send.mock.calls.length;
+      send.mockImplementationOnce(() => {
+        const sg = savedGenOf(saved);
+        rawStore().set(valueKey, draftValue({ text: O_TEXT, ...(sg === null ? {} : { unknown: sg }) }));
+      });
+      await act(async () => {
+        fireEvent.submit(getTextarea().closest('form')!);
+      });
+      await flushAsync();
+      const retargetYes = screen.queryByTestId('message-input-retarget-confirm-yes');
+      if (retargetYes) {
+        fireEvent.click(retargetYes);
+        await flushAsync();
+      }
+      expect(send).toHaveBeenCalledTimes(before + 1);
+      const actual = await observeHeldAfterRoad(key, valueKey);
+      view.unmount();
+      expect(actual).toEqual(expectedMarks(expectedHeld));
+      return;
+    }
+    await writeOtherTab(valueKey, saved, O_TEXT);
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    if (road === 'pagehide' || road === 'send') {
+      await act(async () => {
+        dispatchPageHide(true);
+      });
+      await flushEffects();
+    } else {
+      await writeOtherTab(valueKey, saved, 'SECONDOTHER');
+      fireEvent.click(screen.getByTestId(BAND_LOAD));
+      await flushEffects();
+    }
+    if (road === 'send') {
+      // Step 6 of the send road: another tab lets its saved G go (same text, no unknown, no event), so
+      // the confirmation sees only the generation this page holds after the alignment (the rule's result).
+      rawStore().set(valueKey, draftValue({ text: rawDraft(key).text }));
+      await flushEffects();
+      const sentBefore = send.mock.calls.length;
+      await act(async () => {
+        fireEvent.submit(getTextarea().closest('form')!);
+      });
+      await flushAsync();
+      if (expectedHeld === null) {
+        expect(screen.queryByTestId('message-input-retarget-confirm')).toBeNull();
+        expect(send).toHaveBeenCalledTimes(sentBefore + 1);
+      } else {
+        expect(screen.queryByTestId('message-input-retarget-confirm')).not.toBeNull();
+        expect(send).toHaveBeenCalledTimes(sentBefore);
+        await confirmQuestionCovers(key, valueKey, expectedHeld, send, sentBefore);
+      }
+      view.unmount();
+      return;
+    }
+    const actual = await observeHeldAfterRoad(key, valueKey);
+    view.unmount();
+    expect(actual).toEqual(expectedMarks(expectedHeld));
+  }
+
+  for (const saved of ['released', 'unreleased', 'none'] as const) {
+    for (const held of ['present', 'none'] as const) {
+      for (const road of ['pagehide', 'W7', 'load', 'send'] as const) {
+        it(`r6 table: saved=${saved} held=${held} road=${road}`, async () => {
+          await runTableRoad(saved, held, road);
+        });
+      }
+    }
+  }
+
+  type Repro4Road = 'pagehide' | 'load';
+
+  async function runRepro4(road: Repro4Road) {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    // Step 2: another tab writes S with G2 and a storage event → A holds G2.
+    const oldValue = rawStore().get(valueKey);
+    const newValue = draftValue({ text: S_TEXT, unknown: G2 });
+    rawStore().set(valueKey, newValue);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: valueKey, oldValue, newValue, storageArea: window.localStorage }));
+    });
+    await flushEffects();
+    // Step 3: tab B writes O with an unreleased G (no event).
+    rawStore().set(valueKey, draftValue({ text: O_TEXT, unknown: G }));
+    await flushEffects();
+    // Step 4: A types C → 500 ms → band.
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    // Step 5: pagehide, or the band's load.
+    if (road === 'pagehide') {
+      await act(async () => {
+        dispatchPageHide(true);
+      });
+    } else {
+      fireEvent.click(screen.getByTestId(BAND_LOAD));
+    }
+    await flushEffects();
+    // Step 6: B lets its G go (same text, no unknown, no event).
+    rawStore().set(valueKey, draftValue({ text: rawDraft(key).text }));
+    await flushEffects();
+    // Step 7: A adds \n\nEXTRA → 500 ms (W1); the held generation is G2 by develop's rule.
+    const expectedHeld = expectedHeldByDevelopRule(G, G2, new Set());
+    fireEvent.change(getTextarea(), { target: { value: `${getTextarea().value}\n\nEXTRA` } });
+    await advance(500);
+    expect(rawDraft(key).marks).toEqual(expectedMarks(expectedHeld));
+    expect(rawStore().get(valueKey)).not.toContain(G);
+    // Step 8: send; the confirmation sees G2, then yes sends once.
+    const sentBefore = send.mock.calls.length;
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(screen.queryByTestId('message-input-retarget-confirm')).not.toBeNull();
+    expect(send).toHaveBeenCalledTimes(sentBefore);
+    await confirmQuestionCovers(key, valueKey, expectedHeld!, send, sentBefore);
+    view.unmount();
+  }
+
+  for (const road of ['pagehide', 'load'] as const) {
+    it(`r6 repro4: ${road} (other tab write → type → ${road} → type → send)`, async () => {
+      await runRepro4(road);
+    });
   }
 });
