@@ -37,14 +37,12 @@
  * - While narrowing (width decreased), the floor is not reopened and the next
  *   hidden count is computed in one DOM pass; only the final state is put in
  *   React state (one render, no failed reveal attempts). While widening, a
- *   reveal is only attempted once the header width reaches the failed width
- *   plus the extra width the failed attempt needed (the hidden operation's
- *   width); any smaller 1px step is skipped without a render.
+ *   reveal is attempted only beyond the failed width.
  * - INV-G: when an operation holding focus is about to be hidden, focus moves
  *   to the "…" menu trigger first, so keyboard users never lose focus.
- * - MutationObserver/font updates are committed only when the row's
- *   scrollWidth or marked floor state actually changed. Hooks mounted
- *   together (four-split grid) batch same-frame updates into one flushSync.
+ * - MutationObserver and font signals always re-run the decision (the load
+ *   optimisations that skipped unchanged snapshots or batched panes were
+ *   split out to #4892: measure load first, keep correctness here).
  *
  * The caller applies the returned set as `display:none` to the controls (and
  * their Tooltip wrappers) and keeps every action reachable from the selector
@@ -131,11 +129,6 @@ interface FitState {
   revision: number;
 }
 
-interface ContentSnapshot {
-  scrollWidth: number;
-  floors: string;
-}
-
 const INITIAL_STATE: FitState = {
   ready: false,
   hidden: SPLIT_HEADER_HIDDEN_MAX,
@@ -165,9 +158,9 @@ const NOTE_CHIP_MIN_WIDTH = 19;
  * floor mark (`data-fit-min-width` / FIT_MIN_WIDTH_ATTR) and inline min-width
  * are written nowhere else. It removes its own inline min-width, whiteSpace,
  * overflowWrap and title-bar clamp only while reading `scrollWidth`, restores
- * them, then writes the floor derived from the current whole content width.
- * A null cap clears the inline floor for the lone split's action bar (#3615),
- * where React supplies the fixed mark itself.
+ * them even if the read throws, then writes the floor derived from the
+ * current whole content width. A null cap clears the inline floor for the
+ * lone split's action bar (#3615), where React supplies the fixed mark.
  */
 export function applyReadableFloor(el: HTMLElement, capPx: number | null): void {
   if (capPx === null || !Number.isFinite(capPx) || capPx <= 0) {
@@ -179,24 +172,37 @@ export function applyReadableFloor(el: HTMLElement, capPx: number | null): void 
     el.style.display === '-webkit-box' ||
     el.style.getPropertyValue('-webkit-line-clamp') !== '' ||
     el.style.getPropertyValue('-webkit-box-orient') !== '';
-  // Remove everything the hook (or the title-bar fit style) wrote before
-  // measuring, so the floor comes from the current content's whole width.
-  el.style.minWidth = '';
-  el.style.whiteSpace = 'nowrap';
-  el.style.overflowWrap = 'normal';
-  if (fitBox) {
-    el.style.display = 'block';
-    el.style.removeProperty('-webkit-line-clamp');
-    el.style.removeProperty('-webkit-box-orient');
+  let whole = 0;
+  try {
+    // Remove everything the hook (or the title-bar fit style) wrote before
+    // measuring, so the floor comes from the current content's whole width.
+    el.style.minWidth = '';
+    el.style.whiteSpace = 'nowrap';
+    el.style.overflowWrap = 'normal';
+    if (fitBox) {
+      el.style.display = 'block';
+      el.style.removeProperty('-webkit-line-clamp');
+      el.style.removeProperty('-webkit-box-orient');
+    }
+    whole = el.scrollWidth;
+  } finally {
+    // Restore the exact declaration order. Assigning cssText records a style
+    // attribute mutation even when the restored text is identical; it is not
+    // "no DOM change" (this hook's own MO does not watch attributes, but an
+    // attribute observer would see it).
+    el.style.cssText = savedCssText;
   }
-  const whole = el.scrollWidth;
-  // Restore the exact declaration order so an unchanged floor is not a DOM
-  // mutation to observers/profiler drawings.
-  el.style.cssText = savedCssText;
-  // An element hidden by the operation fit (the note chip, or a pane hidden
-  // while maximized) has no laid-out content width. Keep its readable cap as
-  // the floor until the next visible measurement rather than stamping 0.
-  const measured = whole > 0 ? whole : capPx;
+  // Only an unlaid-out element (hidden operation / hidden maximized pane:
+  // no client rects and no bounding box) keeps the readable cap. A visible
+  // empty name has a client rect and stays 0, so #3631 never pads it to 48px.
+  const hasClientRect =
+    typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
+  const boundingWidth =
+    typeof el.getBoundingClientRect === 'function'
+      ? el.getBoundingClientRect().width
+      : 0;
+  const unlaidOut = whole <= 0 && !hasClientRect && boundingWidth <= 0;
+  const measured = unlaidOut ? capPx : whole;
   const floor = Math.max(0, Math.min(measured, capPx));
   el.setAttribute(FIT_MIN_WIDTH_ATTR, String(floor));
   el.style.minWidth = `${floor}px`;
@@ -204,7 +210,10 @@ export function applyReadableFloor(el: HTMLElement, capPx: number | null): void 
 
 /**
  * Measure and stamp every floor-bearing part through applyReadableFloor.
- * The four calls are the name, model, usage and note parts (U4).
+ * The four calls are the name, model, usage and note parts (U4). The model,
+ * usage and note chips are rendered by SplitSessionChips; this hook writes
+ * the floor mark (`data-fit-min-width`) and inline min-width into those chip
+ * elements (split-agent-model-*, split-agent-usage-*, split-session-note-*).
  */
 function stampReadableFloors(
   row: HTMLElement | null,
@@ -228,24 +237,6 @@ function stampReadableFloors(
   }
   const note = row.querySelector<HTMLElement>('[data-testid^="split-session-note-"]');
   if (note) applyReadableFloor(note, NOTE_CHIP_MIN_WIDTH);
-}
-
-function floorStateSignature(row: HTMLElement): string {
-  const marked = row.querySelectorAll<HTMLElement>(`[${FIT_MIN_WIDTH_ATTR}]`);
-  let signature = '';
-  for (const el of Array.from(marked)) {
-    const id = el.getAttribute('data-testid') ?? el.tagName;
-    signature += `${id}=${el.getAttribute(FIT_MIN_WIDTH_ATTR)};`;
-  }
-  return signature;
-}
-
-function readContentSnapshot(row: HTMLElement): ContentSnapshot {
-  return { scrollWidth: row.scrollWidth, floors: floorStateSignature(row) };
-}
-
-function sameContentSnapshot(a: ContentSnapshot, b: ContentSnapshot): boolean {
-  return a.scrollWidth === b.scrollWidth && a.floors === b.floors;
 }
 
 function isRenderedInRow(el: HTMLElement, row: HTMLElement): boolean {
@@ -356,32 +347,6 @@ function computeHiddenByHiding(row: HTMLElement, startHidden: number): number {
   return hidden;
 }
 
-// Issue #4873 r6 load: panels mounted together (the four-split grid) batch
-// same-frame observer updates into one synchronous commit. A single mounted
-// hook commits directly so its synchronous callers still observe the result.
-let activeSplitHeaderHooks = 0;
-let pendingFitUpdates: Array<() => void> = [];
-let pendingFitFlush = false;
-
-function commitFitUpdate(update: () => void): void {
-  if (activeSplitHeaderHooks <= 1) {
-    flushSync(update);
-    return;
-  }
-  pendingFitUpdates.push(update);
-  if (pendingFitFlush) return;
-  pendingFitFlush = true;
-  queueMicrotask(() => {
-    pendingFitFlush = false;
-    const updates = pendingFitUpdates;
-    pendingFitUpdates = [];
-    if (updates.length === 0) return;
-    flushSync(() => {
-      for (const run of updates) run();
-    });
-  });
-}
-
 export function useSplitHeaderFit({
   headerRef,
   rowRef,
@@ -394,31 +359,18 @@ export function useSplitHeaderFit({
   const fitRef = useRef(fit);
   fitRef.current = fit;
   const lastWidthRef = useRef(0);
-  // Issue #4873 r6: minimum header width that may retry a failed reveal:
-  // failed width + the extra row width the attempt needed.
-  const failedRevealWidthRef = useRef<number | null>(null);
-  const revealFromWideningRef = useRef(false);
-  const contentSnapshotRef = useRef<ContentSnapshot | null>(null);
+  const failedWidthRef = useRef<number | null>(null);
   // Increasing the width can only show more operations, never need to hide
   // one; only initial measurement, narrowing and content changes may hide.
   const allowOverflowHideRef = useRef(true);
   const lastContentKey = useRef(contentKey);
-
-  useEffect(() => {
-    activeSplitHeaderHooks += 1;
-    return () => {
-      activeSplitHeaderHooks -= 1;
-    };
-  }, []);
 
   // The action bar has no title bar to fit; drop the measurement when a split
   // moves between the two shapes.
   useEffect(() => {
     if (enabled) return;
     lastWidthRef.current = 0;
-    failedRevealWidthRef.current = null;
-    revealFromWideningRef.current = false;
-    contentSnapshotRef.current = null;
+    failedWidthRef.current = null;
     allowOverflowHideRef.current = true;
     setFit((prev) => (prev === INITIAL_STATE ? prev : INITIAL_STATE));
   }, [enabled]);
@@ -435,8 +387,7 @@ export function useSplitHeaderFit({
     if (lastContentKey.current === contentKey) return;
     lastContentKey.current = contentKey;
     if (!enabled) return;
-    failedRevealWidthRef.current = null;
-    revealFromWideningRef.current = false;
+    failedWidthRef.current = null;
     allowOverflowHideRef.current = true;
     setFit((prev) => {
       if (!prev.ready || prev.minHidden === 0) return prev;
@@ -459,10 +410,8 @@ export function useSplitHeaderFit({
       const rectWidth = header.getBoundingClientRect().width;
       if (rectWidth <= 0 || row.clientWidth <= 0) return;
       lastWidthRef.current = rectWidth;
-      failedRevealWidthRef.current = null;
-      revealFromWideningRef.current = false;
+      failedWidthRef.current = null;
       allowOverflowHideRef.current = true;
-      contentSnapshotRef.current = null;
       setFit((prev) =>
         prev.ready
           ? prev
@@ -479,30 +428,20 @@ export function useSplitHeaderFit({
 
     if (fit.width <= 0 || row.clientWidth <= 0) {
       lastWidthRef.current = 0;
-      failedRevealWidthRef.current = null;
-      revealFromWideningRef.current = false;
+      failedWidthRef.current = null;
       allowOverflowHideRef.current = true;
-      contentSnapshotRef.current = null;
       setFit((prev) =>
         prev.ready || prev.hidden !== SPLIT_HEADER_HIDDEN_MAX ? INITIAL_STATE : prev,
       );
       return;
     }
 
-    contentSnapshotRef.current = readContentSnapshot(row);
-
     if (!rowFits(row)) {
       if (!allowOverflowHideRef.current) return;
       if (fit.hidden < SPLIT_HEADER_HIDDEN_MAX) {
         const next = fit.hidden + 1;
         moveFocusBeforeHiding(header, row, next);
-        if (revealFromWideningRef.current) {
-          // Failed width + the extra width this attempt needed for the
-          // operation it had to hide (the row's overflow while it was shown).
-          const extraNeeded = Math.max(0, row.scrollWidth - row.clientWidth);
-          failedRevealWidthRef.current = fit.width + extraNeeded;
-          revealFromWideningRef.current = false;
-        }
+        failedWidthRef.current = fit.width;
         setFit((prev) => {
           if (prev.hidden >= SPLIT_HEADER_HIDDEN_MAX) return prev;
           return {
@@ -511,25 +450,16 @@ export function useSplitHeaderFit({
             minHidden: Math.max(prev.minHidden, next),
           };
         });
-      } else {
-        revealFromWideningRef.current = false;
       }
       return;
     }
 
     if (fit.hidden > fit.minHidden) {
-      if (
-        failedRevealWidthRef.current !== null &&
-        fit.width < failedRevealWidthRef.current - 0.5
-      ) {
-        return;
-      }
+      if (failedWidthRef.current !== null && fit.width <= failedWidthRef.current) return;
       allowOverflowHideRef.current = true;
       setFit((prev) =>
         prev.hidden > prev.minHidden ? { ...prev, hidden: prev.hidden - 1 } : prev,
       );
-    } else {
-      revealFromWideningRef.current = false;
     }
   }, [enabled, fit, contentKey, headerRef, rowRef, nameRef, readableFloorPx]);
 
@@ -545,11 +475,9 @@ export function useSplitHeaderFit({
       if (disposed) return;
       if (width <= 0 || row.clientWidth <= 0) {
         lastWidthRef.current = 0;
-        failedRevealWidthRef.current = null;
-        revealFromWideningRef.current = false;
+        failedWidthRef.current = null;
         allowOverflowHideRef.current = true;
-        contentSnapshotRef.current = null;
-        commitFitUpdate(() =>
+        flushSync(() =>
           setFit((prev) =>
             prev.ready || prev.hidden !== SPLIT_HEADER_HIDDEN_MAX ? INITIAL_STATE : prev,
           ),
@@ -559,11 +487,9 @@ export function useSplitHeaderFit({
       const current = fitRef.current;
       if (!current.ready) {
         lastWidthRef.current = width;
-        failedRevealWidthRef.current = null;
-        revealFromWideningRef.current = false;
+        failedWidthRef.current = null;
         allowOverflowHideRef.current = false;
-        contentSnapshotRef.current = null;
-        commitFitUpdate(() =>
+        flushSync(() =>
           setFit((prev) => {
             if (prev.ready) return prev;
             return {
@@ -584,13 +510,12 @@ export function useSplitHeaderFit({
         // pass, and commit a single state update (no reveal attempts).
         stampReadableFloors(row, nameRef?.current ?? null, readableFloorPx);
         allowOverflowHideRef.current = true;
-        revealFromWideningRef.current = false;
         const target = computeHiddenByHiding(row, current.hidden);
         if (target > current.hidden) {
           moveFocusBeforeHiding(header, row, target);
-          failedRevealWidthRef.current = width;
+          failedWidthRef.current = width;
         }
-        commitFitUpdate(() =>
+        flushSync(() =>
           setFit((prev) => {
             if (!prev.ready) return prev;
             const hidden = Math.max(prev.hidden, target);
@@ -608,20 +533,18 @@ export function useSplitHeaderFit({
         return;
       }
       if (width > lastWidth + 0.5) {
-        // Widening: wait until the width exceeds the failed width plus the
-        // width the failed reveal needed before trying to show another
-        // operation again. Smaller steps only record the width.
-        const threshold = failedRevealWidthRef.current;
-        const canReveal = threshold === null || width >= threshold - 0.5;
+        // Widening returns to r5's shape: beyond the last failed reveal it
+        // tries one more operation; otherwise it keeps the floor and records
+        // the width. Load optimisations are tracked in #4892.
+        const canReveal = failedWidthRef.current === null || width > failedWidthRef.current;
+        if (canReveal) failedWidthRef.current = null;
         allowOverflowHideRef.current = false;
-        if (!canReveal) return;
-        failedRevealWidthRef.current = null;
-        revealFromWideningRef.current = true;
-        commitFitUpdate(() =>
+        flushSync(() =>
           setFit((prev) => {
             if (!prev.ready) return prev;
-            if (prev.width === width && prev.minHidden === 0) return prev;
-            return { ...prev, width, minHidden: 0 };
+            const minHidden = canReveal ? 0 : prev.minHidden;
+            if (prev.width === width && prev.minHidden === minHidden) return prev;
+            return { ...prev, width, minHidden };
           }),
         );
       }
@@ -644,14 +567,9 @@ export function useSplitHeaderFit({
       const current = fitRef.current;
       if (!current.ready || current.width <= 0 || row.clientWidth <= 0) return;
       stampReadableFloors(row, nameRef?.current ?? null, readableFloorPx);
-      const nextSnapshot = readContentSnapshot(row);
-      const previous = contentSnapshotRef.current;
-      if (previous && sameContentSnapshot(previous, nextSnapshot)) return;
-      contentSnapshotRef.current = nextSnapshot;
-      failedRevealWidthRef.current = null;
-      revealFromWideningRef.current = false;
+      failedWidthRef.current = null;
       allowOverflowHideRef.current = true;
-      commitFitUpdate(() =>
+      flushSync(() =>
         setFit((prev) =>
           prev.ready
             ? { ...prev, minHidden: 0, revision: prev.revision + 1 }
@@ -664,9 +582,12 @@ export function useSplitHeaderFit({
     if (typeof MutationObserver !== 'undefined') {
       mutationObserver = new MutationObserver(recheckContent);
       // Content changes (alias, stale mark, note, role restart, usage) can
-      // alter the row at the same width. Our own hiding and floor writes only
-      // change attributes/styles (not observed), so they cannot feed back into
-      // this observer.
+      // alter the row at the same width. This observer watches childList,
+      // subtree and characterData only: attribute- or class-only shrinking
+      // is not seen here (known boundary). Our own hiding changes classes and
+      // floor writes change style/attributes, so they do not feed back into
+      // this observer; assigning style.cssText still records a style
+      // attribute mutation even when the same text is restored.
       mutationObserver.observe(row, {
         childList: true,
         subtree: true,

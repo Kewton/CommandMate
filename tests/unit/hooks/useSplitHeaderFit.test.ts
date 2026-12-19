@@ -18,24 +18,17 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, cleanup } from '@testing-library/react';
 import {
   useSplitHeaderFit,
+  applyReadableFloor,
   hiddenSplitHeaderOperations,
   SPLIT_HEADER_HIDE_ORDER,
   type SplitHeaderOperation,
 } from '@/hooks/useSplitHeaderFit';
 
-// U7 counts the hook's synchronous React commits (flushSync calls), not
-// whether React happened to batch a normal update on its own.
-const flushSyncSpy = vi.hoisted(() => ({ calls: 0 }));
-vi.mock('react-dom', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('react-dom')>();
-  return {
-    ...actual,
-    flushSync: (callback: () => void) => {
-      flushSyncSpy.calls += 1;
-      return actual.flushSync(callback);
-    },
-  };
-});
+/**
+ * 負荷の最適化（広げる間の失敗幅の記憶・MO の「同じなら描かない」・4 分割の
+ * flushSync のまとめ）は #4892（計測を先にする）に分けた。ここでは正しさだけを
+ * 守る。U5・U6・U7 は #4892 へ移してこのファイルから外した。
+ */
 
 const OP_WIDTHS: Record<SplitHeaderOperation, number> = {
   roleRestart: 20,
@@ -223,7 +216,6 @@ beforeEach(() => {
   observedTargets = [];
   observerCount = 0;
   disconnectCount = 0;
-  flushSyncSpy.calls = 0;
   Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
     configurable: true,
     get(this: HTMLElement) {
@@ -513,48 +505,6 @@ describe('[#4873 r4] useSplitHeaderFit', () => {
   });
 });
 
-function FourPaneHarness(): React.ReactElement {
-  return React.createElement(
-    'div',
-    null,
-    [0, 1, 2, 3].map((pane) =>
-      React.createElement(FourPanePane, { key: pane, pane }),
-    ),
-  );
-}
-
-function FourPanePane({ pane }: { pane: number }): React.ReactElement {
-  const headerRef = useRef<HTMLDivElement>(null);
-  const rowRef = useRef<HTMLDivElement>(null);
-  const { hiddenOperations } = useSplitHeaderFit({
-    headerRef,
-    rowRef,
-    enabled: true,
-    contentKey: 'k',
-  });
-  return React.createElement(
-    'div',
-    { ref: headerRef, 'data-testid': `fit-header-${pane}` },
-    React.createElement(
-      'div',
-      {
-        ref: rowRef,
-        'data-testid': `fit-row-${pane}`,
-        'data-layout-width': '235',
-      },
-      React.createElement('span', { 'data-width': BASE_WIDTH }),
-      SPLIT_HEADER_HIDE_ORDER.map((operation) =>
-        React.createElement('span', {
-          key: operation,
-          'data-op': operation,
-          'data-width': OP_WIDTHS[operation],
-          style: { display: hiddenOperations.has(operation) ? 'none' : 'inline-flex' },
-        }),
-      ),
-    ),
-  );
-}
-
 interface FloorWrite {
   file: string;
   line: number;
@@ -772,73 +722,6 @@ describe('[#4873 r6] readable floor measurement (INV-F\')', () => {
     expect(chip.style.overflowWrap).toBe('');
     expect(hiddenOps()).toEqual([]);
   });
-
-  it('U5: widening 1px at a time does not retry the failed reveal before the needed width', () => {
-    layoutWidth = 190;
-    let renders = 0;
-    render(harness({ onRender: () => { renders += 1; } }));
-    deliverWidth(190);
-    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
-    renders = 0;
-
-    for (let width = 191; width <= 210; width += 1) {
-      layoutWidth = width;
-      deliverWidth(width);
-    }
-    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
-    // Twenty 1px steps need at most one width render each. A reveal attempt
-    // that fails adds two more renders (try + hide back); 191..210 is below
-    // the 215px width the note needs to be shown.
-    expect(
-      renders,
-      `renders while widening 191..210px after a failed reveal at 190px`,
-    ).toBeLessThanOrEqual(20);
-  });
-
-  it('U6: a MutationObserver change with the same scrollWidth and floor state renders 0 times', async () => {
-    layoutWidth = 235;
-    let renders = 0;
-    render(harness({ onRender: () => { renders += 1; } }));
-    deliverWidth(235);
-    expect(hiddenOps()).toEqual([]);
-    renders = 0;
-
-    const row = screen.getByTestId('fit-row');
-    await act(async () => {
-      const pulse = document.createElement('span');
-      pulse.setAttribute('data-width', '0');
-      pulse.textContent = 'pulse';
-      row.appendChild(pulse);
-      await Promise.resolve();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(
-      renders,
-      'renders for a MutationObserver change with unchanged scrollWidth and floors',
-    ).toBe(0);
-  });
-
-  it('U7: four headers changing width in the same frame flush synchronously once', async () => {
-    render(React.createElement(FourPaneHarness));
-    // Initial widths: all four settle at 235px (everything fits).
-    deliverWidth(235);
-    expect(resizeCallbacks).toHaveLength(4);
-    flushSyncSpy.calls = 0;
-
-    const rows = [0, 1, 2, 3].map((pane) => screen.getByTestId(`fit-row-${pane}`));
-    await act(async () => {
-      rows.forEach((row) => row.setAttribute('data-layout-width', '190'));
-      resizeCallbacks.forEach((callback) => {
-        callback([{ contentRect: { width: 190 } } as ResizeObserverEntry], {} as ResizeObserver);
-      });
-      await Promise.resolve();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
-    expect(
-      flushSyncSpy.calls,
-      'flushSync calls for four panes resized in the same frame (expected one batched commit)',
-    ).toBe(1);
-  });
 });
 
 /**
@@ -924,6 +807,55 @@ describe('[#4873 r7] font-only and DOM-only content changes', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(hiddenOps()).toEqual(['end', 'note', 'roleRestart'].sort());
+  });
+
+  it('r7 P3: applyReadableFloor restores the inline style when measuring throws (try/finally)', () => {
+    const el = document.createElement('span');
+    el.style.cssText = 'display: block; color: red; min-width: 12px;';
+    const before = el.style.cssText;
+    Object.defineProperty(el, 'scrollWidth', {
+      configurable: true,
+      get() {
+        throw new Error('measure boom');
+      },
+    });
+    expect(() => applyReadableFloor(el, 48)).toThrow('measure boom');
+    expect(el.style.cssText).toBe(before);
+    expect(el.style.minWidth).toBe('12px');
+  });
+
+  it('r7 P3: an empty visible name keeps floor 0 (not cap 48px); only an unlaid-out element keeps the cap', () => {
+    const descendantRect = {
+      x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0,
+      toJSON: () => ({}),
+    } as DOMRect;
+    const emptyName = document.createElement('span');
+    Object.defineProperty(emptyName, 'scrollWidth', { configurable: true, value: 0 });
+    Object.defineProperty(emptyName, 'getClientRects', {
+      configurable: true,
+      value: () => [descendantRect],
+    });
+    Object.defineProperty(emptyName, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => descendantRect,
+    });
+    applyReadableFloor(emptyName, 48);
+    expect(emptyName.style.minWidth).toBe('0px');
+    expect(emptyName.getAttribute('data-fit-min-width')).toBe('0');
+
+    const hiddenChip = document.createElement('button');
+    Object.defineProperty(hiddenChip, 'scrollWidth', { configurable: true, value: 0 });
+    Object.defineProperty(hiddenChip, 'getClientRects', {
+      configurable: true,
+      value: () => [],
+    });
+    Object.defineProperty(hiddenChip, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => descendantRect,
+    });
+    applyReadableFloor(hiddenChip, 19);
+    expect(hiddenChip.style.minWidth).toBe('19px');
+    expect(hiddenChip.getAttribute('data-fit-min-width')).toBe('19');
   });
 });
 
