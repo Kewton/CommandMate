@@ -53,6 +53,9 @@ const saved = {
 const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
 
 let layoutWidth = 300;
+/** r7 V1-V3: simulated glyph width so a font or DOM-only change moves content. */
+const DYNAMIC_CHAR_WIDTH = 5;
+let fontWidthScale = 1;
 
 function visibleContentWidth(row: HTMLElement): number {
   let total = 0;
@@ -67,6 +70,11 @@ function visibleContentWidth(row: HTMLElement): number {
     const whole = Number(el.getAttribute('data-whole') ?? '0');
     const minWidth = Number.parseFloat(el.style.minWidth) || 0;
     total += Math.max(whole, minWidth);
+  });
+  row.querySelectorAll<HTMLElement>('[data-dynamic-width]').forEach((el) => {
+    if (el.style.display === 'none') return;
+    const text = el.textContent ?? '';
+    total += text.length * DYNAMIC_CHAR_WIDTH * fontWidthScale;
   });
   return total;
 }
@@ -124,6 +132,8 @@ interface HarnessProps {
   modelText?: string;
   usageText?: string;
   readableFloorPx?: number;
+  /** r7 V1-V3: a shrinkable/growable content span driven by font or DOM only. */
+  dynamicText?: string;
 }
 
 function Harness({
@@ -137,6 +147,7 @@ function Harness({
   modelText = 'model',
   usageText = 'usage',
   readableFloorPx,
+  dynamicText,
 }: HarnessProps) {
   onRender?.();
   const headerRef = useRef<HTMLDivElement>(null);
@@ -186,6 +197,13 @@ function Harness({
             },
             usageText,
           ),
+      dynamicText === undefined
+        ? null
+        : React.createElement(
+            'span',
+            { 'data-dynamic-width': 'true', 'data-testid': 'dynamic-content' },
+            dynamicText,
+          ),
       SPLIT_HEADER_HIDE_ORDER.map((operation) =>
         React.createElement('span', {
           key: operation,
@@ -200,6 +218,7 @@ function Harness({
 
 beforeEach(() => {
   layoutWidth = 300;
+  fontWidthScale = 1;
   resizeCallbacks = [];
   observedTargets = [];
   observerCount = 0;
@@ -819,6 +838,92 @@ describe('[#4873 r6] readable floor measurement (INV-F\')', () => {
       flushSyncSpy.calls,
       'flushSync calls for four panes resized in the same frame (expected one batched commit)',
     ).toBe(1);
+  });
+});
+
+/**
+ * Issue #4873 r7 (review close2 disposition): font-only and DOM-only shrinks
+ * must reopen hidden operations even when contentKey and width do not change.
+ * The load optimisations (failed-width memory, same-snapshot MO skip, pane
+ * batching) and U5-U7 were split out to #4892; here correctness only.
+ */
+describe('[#4873 r7] font-only and DOM-only content changes', () => {
+  function fontEnvironment() {
+    const listeners = new Set<() => void>();
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'fonts');
+    const fakeFonts = {
+      addEventListener: vi.fn((type: string, listener: unknown) => {
+        if (type === 'loadingdone' && typeof listener === 'function') {
+          listeners.add(listener as () => void);
+        }
+      }),
+      removeEventListener: vi.fn((type: string, listener: unknown) => {
+        if (type === 'loadingdone' && typeof listener === 'function') {
+          listeners.delete(listener as () => void);
+        }
+      }),
+      ready: new Promise<void>(() => undefined),
+    };
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fakeFonts });
+    return {
+      listeners,
+      restore: () => {
+        if (descriptor) Object.defineProperty(document, 'fonts', descriptor);
+        else delete (document as unknown as { fonts?: unknown }).fonts;
+      },
+    };
+  }
+
+  it('V1: a font-only shrink (fonts.ready / loadingdone) restores hidden operations at the same width and contentKey', async () => {
+    // 220px fits hidden=3 (100 base + 50 dynamic + 60 search/max = 210);
+    // shrinking the 50px dynamic text by font brings end -> note -> roleRestart
+    // back until only roleRestart remains hidden.
+    layoutWidth = 220;
+    const fonts = fontEnvironment();
+    try {
+      render(harness({ contentKey: 'font-k', dynamicText: 'abcdefghij' }));
+      deliverWidth(220);
+      expect(hiddenOps()).toEqual(['end', 'note', 'roleRestart'].sort());
+
+      fontWidthScale = 0;
+      await act(async () => {
+        fonts.listeners.forEach((listener) => listener());
+        await Promise.resolve();
+      });
+      expect(hiddenOps()).toEqual(['roleRestart']);
+    } finally {
+      fonts.restore();
+    }
+  });
+
+  it('V2: a DOM-only shrink of a child text restores hidden operations at the same width and contentKey', async () => {
+    layoutWidth = 220;
+    render(harness({ contentKey: 'dom-k', dynamicText: 'abcdefghij' }));
+    deliverWidth(220);
+    expect(hiddenOps()).toEqual(['end', 'note', 'roleRestart'].sort());
+
+    const dynamic = screen.getByTestId('dynamic-content');
+    await act(async () => {
+      dynamic.textContent = '';
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(hiddenOps()).toEqual(['roleRestart']);
+  });
+
+  it('V3 control: the same DOM path growing content hides again', async () => {
+    layoutWidth = 220;
+    render(harness({ contentKey: 'dom-grow', dynamicText: '' }));
+    deliverWidth(220);
+    expect(hiddenOps()).toEqual(['roleRestart']);
+
+    const dynamic = screen.getByTestId('dynamic-content');
+    await act(async () => {
+      dynamic.textContent = 'abcdefghij';
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(hiddenOps()).toEqual(['end', 'note', 'roleRestart'].sort());
   });
 });
 
