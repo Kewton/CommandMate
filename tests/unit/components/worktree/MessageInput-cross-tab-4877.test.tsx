@@ -978,7 +978,8 @@ describe('[#4877 r2 X4] a failed restore read, then W7 shows O, then 500 ms', ()
 });
 
 describe('[#4877 r2 X5] forward match with known (INV-8\')', () => {
-  it('O="build", C="build-cache" (known is S): W2 stores build\\n\\nbuild-cache', async () => {
+  // table-change: 理由: #4877 INV-8' (i)（PM の決め）。r2 の X5 の期待はリーダーの誤り
+  it('O="build", C="build-cache" (known is S): W2 stores build-cache (O remains as characters)', async () => {
     const wt = freshWorktree();
     const key = getInstanceDraftKey(wt, I1);
     seed(key, S_TEXT);
@@ -990,7 +991,7 @@ describe('[#4877 r2 X5] forward match with known (INV-8\')', () => {
     fireEvent.change(getTextarea(), { target: { value: 'build-cache' } });
     view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
     await flushEffects();
-    expect(rawDraft(key).text).toBe(appendDraftText('build', 'build-cache'));
+    expect(rawDraft(key).text).toBe('build-cache');
     view.unmount();
   });
 
@@ -1338,6 +1339,116 @@ describe('[#4877 r3 Y] pagehide alignment and the remaining fixes', () => {
     view.unmount();
   });
 
+  it('Y5-a: prepend "nodeploy\\n\\n" at the head for 3 collisions (O=deploy) does not keep growing', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const o = 'deploy';
+    const base = appendDraftText(o, C_TEXT);
+    seed(key, base);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    const prefix = 'nodeploy\n\n';
+    let lengthAfter2 = 0;
+    for (let i = 0; i < 3; i += 1) {
+      rawStore().set(getDraftValueKey(key), draftValue({ text: o }));
+      await flushEffects();
+      fireEvent.change(getTextarea(), { target: { value: `${prefix}${getTextarea().value}` } });
+      view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+      await flushEffects();
+      const stored = rawDraft(key).text;
+      if (i === 1) lengthAfter2 = stored.length;
+      if (i === 2) expect(stored.length).toBeLessThanOrEqual(lengthAfter2 + prefix.length);
+      if (i < 2) {
+        view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+        await flushEffects();
+      }
+    }
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(`${prefix}${prefix}${prefix}${base}`);
+    expect(stored.split('\n').filter((line) => line === o).length).toBe(1);
+    view.unmount();
+  });
+
+  it('Y5-b: append "\\n\\nnodeploy" at the tail for 3 collisions (O=deploy) does not keep growing', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const o = 'deploy';
+    seed(key, C_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    const suffix = '\n\nnodeploy';
+    let lengthAfter2 = 0;
+    for (let i = 0; i < 3; i += 1) {
+      rawStore().set(getDraftValueKey(key), draftValue({ text: o }));
+      await flushEffects();
+      fireEvent.change(getTextarea(), { target: { value: `${getTextarea().value}${suffix}` } });
+      view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+      await flushEffects();
+      const stored = rawDraft(key).text;
+      if (i === 1) lengthAfter2 = stored.length;
+      if (i === 2) expect(stored.length).toBeLessThanOrEqual(lengthAfter2 + suffix.length);
+      if (i < 2) {
+        view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+        await flushEffects();
+      }
+    }
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(`${C_TEXT}${suffix}${suffix}${suffix}`);
+    expect(stored.split('\n').filter((line) => line === o).length).toBe(0);
+    view.unmount();
+  });
+
+  it('Y5-c: O inside the middle of typed ("nodeploy") for 3 collisions does not keep growing', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const o = 'deploy';
+    seed(key, `HEAD\n\nTAIL`);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    let lengthAfter2 = 0;
+    const added = '\n\nnodeploy';
+    for (let i = 0; i < 3; i += 1) {
+      rawStore().set(getDraftValueKey(key), draftValue({ text: o }));
+      await flushEffects();
+      const current = getTextarea().value;
+      const at = current.lastIndexOf('\n\nTAIL');
+      const next = `${current.slice(0, at)}${added}${current.slice(at)}`;
+      fireEvent.change(getTextarea(), { target: { value: next } });
+      view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+      await flushEffects();
+      const stored = rawDraft(key).text;
+      if (i === 1) lengthAfter2 = stored.length;
+      if (i === 2) expect(stored.length).toBeLessThanOrEqual(lengthAfter2 + added.length);
+      if (i < 2) {
+        view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+        await flushEffects();
+      }
+    }
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(`HEAD${added}${added}${added}\n\nTAIL`);
+    expect(stored.split('\n').filter((line) => line === o).length).toBe(0);
+    view.unmount();
+  });
+
+  it('prev.text empty: (i) does not apply — INV-3 writes the typed text into the empty store', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: '' }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(C_TEXT);
+    view.unmount();
+  });
+
   it('Y6: H2 with the input back to S closes the band, stores S, and a reload restores S', async () => {
     const wt = freshWorktree();
     const key = getInstanceDraftKey(wt, I1);
@@ -1473,6 +1584,70 @@ describe('[#4877 r3 Y] pagehide alignment and the remaining fixes', () => {
     await flushEffects();
     expect(getTextarea().value).toBe(o2);
     expect(screen.queryByTestId('message-input-send-unknown-text')?.textContent ?? '').toContain('PANESEND');
+    view.unmount();
+  });
+});
+
+describe('[#4877 r4 Z] released unknown generation and the boundary at a trailing newline', () => {
+  it('Z1: a released unknown generation G is not restored after pagehide and the next W1', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    const G = 'g-released-z1';
+    rawStore().set(valueKey, draftValue({ text: S_TEXT, unknown: G }));
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    // A confirmed send releases generation G.
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    fireEvent.click(screen.getByTestId('message-input-retarget-confirm-yes'));
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(rawDraft(key).text).toBe('');
+    // Another tab saves O with the old generation G.
+    rawStore().set(valueKey, draftValue({ text: O_TEXT, unknown: G }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    // pagehide appends O\n\nC (the store keeps G at this point).
+    await act(async () => {
+      dispatchPageHide(true);
+    });
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, C_TEXT));
+    // Another tab removes G from the store.
+    rawStore().set(valueKey, draftValue({ text: appendDraftText(O_TEXT, C_TEXT) }));
+    await flushEffects();
+    // A types; the next W1 must not write G back.
+    fireEvent.change(getTextarea(), { target: { value: `${getTextarea().value}\n\nEXTRA` } });
+    await advance(500);
+    const stored = rawDraft(key);
+    expect(stored.text).toBe(appendDraftText(appendDraftText(O_TEXT, C_TEXT), 'EXTRA'));
+    expect(stored.marks.kind).not.toBe('unknown');
+    expect(rawStore().get(valueKey)).not.toContain(G);
+    view.unmount();
+  });
+
+  it('Z2: known ends with a newline (S\\n), typed S\\nc → O\\n\\nc', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const known = `${S_TEXT}\n`;
+    seed(key, known);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(known);
+    fireEvent.change(getTextarea(), { target: { value: `${known}c` } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, 'c'));
     view.unmount();
   });
 });
