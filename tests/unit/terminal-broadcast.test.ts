@@ -68,6 +68,7 @@ const NO_STRUCTURED_EVENTS = {
   openedAt: null,
   closedAt: null,
   closedBy: null,
+  closedDetail: null,
   // Issue #1725: no dialog reported either.
   promptWaitingSince: null,
   promptWaitingSource: null,
