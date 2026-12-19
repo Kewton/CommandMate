@@ -60,7 +60,10 @@ import {
   codexSessionsRoot,
   resetCodexTranscriptSessions,
 } from '@/lib/hooks/sources/codex/history';
-import { resetStructuredHistoryCaptureQueue } from '@/lib/polling/structured-history-gate';
+import {
+  captureStructuredHistoryTurn,
+  resetStructuredHistoryCaptureQueue,
+} from '@/lib/polling/structured-history-gate';
 import { codexPromptRequestId, codexTurnRequestId } from '@/types/agent-transcript';
 import type { Worktree } from '@/types/models';
 
@@ -161,6 +164,33 @@ describe('the hook the transcript is waiting for', () => {
     // The prompt row *is* written for an open turn (#2197 §4.3), which is how
     // this test knows the synchronous read really ran and really saw the file.
     expect(keys()).toContain(codexPromptRequestId(LAST_PROMPT_ITEM));
+
+    // Issue #4883: this it scheduled detached reads ([150, 500, 2000, 5000] ms).
+    // Close the turn and wait for one of them to capture it, so the chain ends
+    // here on success rather than leaking into the next test's fail-open window.
+    await writeRollout(closed);
+    await vi.waitFor(
+      () =>
+        expect(
+          keys(),
+          ':150 の it が起こした codex の読み直しの鎖が、閉じた rollout を書いた後 3s 以内に turn の行を書かなかった（鎖が漏れて fail-open の窓に当たる、#4883）'
+        ).toContain(codexTurnRequestId(LAST_TURN)),
+      { timeout: 3_000, interval: 25 }
+    );
+
+    // Issue #4883 (r1): the row appearing does not mean that read has finished
+    // (the cursor write and the gate returning true follow it). Ask the gate
+    // once for the same worktree/tool/instance/turn: (a) this waits for the
+    // leaked read because the gate serialises captures for the same turn, and
+    // (b) the write is idempotent, so the row stays one. (c) A successful read
+    // exits the loop, so no read after it is scheduled; if the turn were still
+    // open at 150 ms, only the 500 ms read would be scheduled, and the same
+    // holds for each later entry.
+    await captureStructuredHistoryTurn(worktree.id, 'codex', 'codex', {
+      worktreePath: worktree.path,
+      transcriptPathHint: null,
+    });
+    expect(keys().filter((k) => k === codexTurnRequestId(LAST_TURN))).toHaveLength(1);
   });
 
   it('writes the reply from the read that happens after that answer', async () => {
@@ -220,6 +250,7 @@ describe('fail-open', () => {
     // pointer, so there is no rollout to come back to and the scraper is the
     // only record there will be.
     getLastAgentEvent.mockReturnValue(null);
+    resetCodexTranscriptSessions();
     await writeRollout(open);
 
     const outcome = await applyAgentStopEvent(db, worktree, 'codex', 'codex');
