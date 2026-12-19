@@ -127,8 +127,14 @@ describe('[#3514] split title bar', () => {
     // (useSplitHeaderFit.test.ts). Here the box-less jsdom row reports fits.
     expect(search.className).not.toContain('@max-[426px]:hidden');
     expect(maximize.className).not.toContain('@max-[426px]:hidden');
-    expect(search.parentElement?.className).not.toContain('hidden');
-    expect(maximize.parentElement?.className).not.toContain('hidden');
+    // The button's parent is the Tooltip wrapper; the second parent is the
+    // hidden/contents wrapper the fit hook toggles.
+    const searchWrapper = search.parentElement?.parentElement;
+    const maximizeWrapper = maximize.parentElement?.parentElement;
+    expect(searchWrapper?.className).toContain('contents');
+    expect(searchWrapper?.className).not.toContain('hidden');
+    expect(maximizeWrapper?.className).toContain('contents');
+    expect(maximizeWrapper?.className).not.toContain('hidden');
     // The "…" trigger stays visible/tabbable at every width (the same actions
     // live inside it); it is always pinned to the right edge of the row, and
     // below 310px keeps a 2px right margin for its focus ring.

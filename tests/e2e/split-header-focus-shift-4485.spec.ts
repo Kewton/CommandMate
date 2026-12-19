@@ -344,38 +344,52 @@ async function headerOverflow(page: Page, splitIndex: number): Promise<number> {
 }
 
 /**
- * Issue #4873 r4 (review r2 P2-1(a)): the narrow title bar now fits at some
- * scenes, so the positive precondition is kept by its actual children when
- * they overflow; where they do not, a synthetic non-shrinking 80px button
- * (the same probe as N2 in the #4873 spec) is appended to the title bar row
+ * Issue #4873 r5 T9 / review r3 P2-2 (A): the narrow title bar now fits at
+ * some scenes, so the positive precondition is kept by its actual children
+ * when they overflow; where they do not, a synthetic non-shrinking probe as
+ * wide as the header (>= header.clientWidth) is appended to the title bar row
  * and STAYS THERE for the test body — focus, Tab walk and scrollLeft 0 all run
- * against a genuinely overflowing header. Only this precondition changes;
- * scrollLeft 0, the composer, the 30px row, the note editor and the Tab walk
- * stay as they were.
+ * against a genuinely overflowing header. The probe is wider than everything
+ * the fit hook can hide, so the hook cannot fold it back. After two frames
+ * the overflow is checked again with expect.poll, and every premise test
+ * checks it once more at the end of its body.
  */
 async function expectHeaderOverflowsPane(
   page: Page,
   splitIndex: number,
   message: string,
 ): Promise<void> {
-  const overflow = await page
-    .getByTestId(`split-header-${splitIndex}`)
-    .evaluate((header) => {
-      const actual = header.scrollWidth - header.clientWidth;
-      if (actual > 0) return actual;
-      const row = header.querySelector<HTMLElement>('[data-testid^="cli-selector-"]')?.parentElement;
-      if (!row) return actual;
-      const probe = document.createElement('button');
-      probe.type = 'button';
-      probe.setAttribute('data-4485-probe', 'overflow');
-      probe.setAttribute('aria-label', 'synthetic overflow probe');
-      probe.style.flex = '0 0 80px';
-      probe.style.width = '80px';
-      probe.style.height = '18px';
-      row.append(probe);
-      return header.scrollWidth - header.clientWidth;
-    });
-  expect(overflow, message).toBeGreaterThan(0);
+  await page.getByTestId(`split-header-${splitIndex}`).evaluate((header) => {
+    const actual = header.scrollWidth - header.clientWidth;
+    if (actual > 0) return;
+    const row = header.querySelector<HTMLElement>('[data-testid^="cli-selector-"]')?.parentElement;
+    if (!row) return;
+    const width = Math.max(header.clientWidth, 80);
+    const probe = document.createElement('button');
+    probe.type = 'button';
+    probe.setAttribute('data-4485-probe', 'overflow');
+    probe.setAttribute('aria-label', 'synthetic overflow probe');
+    probe.style.flex = `0 0 ${width}px`;
+    probe.style.width = `${width}px`;
+    probe.style.height = '18px';
+    row.append(probe);
+  });
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }),
+  );
+  await expect.poll(() => headerOverflow(page, splitIndex), { message }).toBeGreaterThan(0);
+}
+
+/** The premise must still hold at the end of the test body (P2-2 (A)). */
+async function expectHeaderStillOverflows(
+  page: Page,
+  splitIndex: number,
+  message: string,
+): Promise<void> {
+  expect(await headerOverflow(page, splitIndex), message).toBeGreaterThan(0);
 }
 
 /**
@@ -519,12 +533,14 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
 
     expect(await horizontalOffsets(page, 2)).toEqual([]);
     await expectComposerInsidePane(page, 2);
+    await expectHeaderStillOverflows(page, 2, 'title bar 2 still overflows after P1');
   });
 
   test('P2: every tabbable in the narrow pane leaves every box at scrollLeft 0', async ({ page }) => {
     await openSplits(page, { viewport: { width: 1440, height: 900 }, widths: NARROW_WIDTHS });
     await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its pane');
     await expectTabWalkStaysStill(page, 2);
+    await expectHeaderStillOverflows(page, 2, 'title bar 2 still overflows after P2');
   });
 
   test('P3: opening "…" and closing it with Esc moves nothing', async ({ page }) => {
@@ -543,6 +559,7 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
       )
       .toBe('split-more-menu-2');
     expect(await horizontalOffsets(page, 2)).toEqual([]);
+    await expectHeaderStillOverflows(page, 2, 'title bar 2 still overflows after P3');
   });
 
   test('P4: the narrow column of the 4-split grid at 1280px moves nothing (positive)', async ({
@@ -559,6 +576,7 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
     });
     await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its quarter');
     await expectTabWalkStaysStill(page, 2);
+    await expectHeaderStillOverflows(page, 2, 'title bar 2 still overflows after P4');
   });
 
   test('F1: with every header child, a 3-split [0.5,0.25,0.25] pane still moves nothing', async ({
@@ -594,6 +612,7 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
     }
     await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its pane');
     await expectTabWalkStaysStill(page, 2);
+    await expectHeaderStillOverflows(page, 2, 'title bar 2 still overflows after F1');
   });
 
   test('N1: a wide 2-split layout moves nothing (negative)', async ({ page }) => {

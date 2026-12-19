@@ -49,6 +49,7 @@ type ResizeCallback = (entries: ResizeObserverEntry[], observer: ResizeObserver)
 let resizeCallbacks: ResizeCallback[] = [];
 let observedTargets: Element[] = [];
 let observerCount = 0;
+let disconnectCount = 0;
 
 class FakeResizeObserver {
   private readonly callback: ResizeCallback;
@@ -61,7 +62,9 @@ class FakeResizeObserver {
     observedTargets.push(target);
   }
   unobserve(): void {}
-  disconnect(): void {}
+  disconnect(): void {
+    disconnectCount += 1;
+  }
 }
 
 function deliverWidth(width: number): void {
@@ -88,6 +91,7 @@ interface HarnessProps {
   enabled?: boolean;
   noteWidth?: number;
   onHidden?: (hiddenCount: number) => void;
+  onRender?: () => void;
 }
 
 function Harness({
@@ -95,7 +99,9 @@ function Harness({
   enabled = true,
   noteWidth = OP_WIDTHS.note,
   onHidden,
+  onRender,
 }: HarnessProps) {
+  onRender?.();
   const headerRef = useRef<HTMLDivElement>(null);
   const rowRef = useRef<HTMLDivElement>(null);
   const { hiddenOperations, hiddenCount } = useSplitHeaderFit({
@@ -137,10 +143,12 @@ beforeEach(() => {
   resizeCallbacks = [];
   observedTargets = [];
   observerCount = 0;
+  disconnectCount = 0;
   Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
     configurable: true,
     get(this: HTMLElement) {
       if (this.getAttribute('data-testid') !== 'fit-row') return 0;
+      if (layoutWidth === 0) return 0;
       return Math.max(visibleContentWidth(this), layoutWidth);
     },
   });
@@ -252,6 +260,130 @@ describe('[#4873 r4] useSplitHeaderFit', () => {
     render(harness({ enabled: false }));
     expect(screen.getByTestId('action-bar')).toBeInTheDocument();
     expect(observerCount).toBe(0);
+  });
+
+  it('T11: brings hidden operations back when content shrinks at the same width', () => {
+    layoutWidth = 250;
+    const { rerender } = render(harness({ contentKey: 'k1', noteWidth: 30 }));
+    deliverWidth(250);
+    expect(hiddenOps()).toEqual([]);
+
+    rerender(harness({ contentKey: 'k2', noteWidth: 80 }));
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+
+    rerender(harness({ contentKey: 'k3', noteWidth: 30 }));
+    expect(hiddenOps()).toEqual([]);
+  });
+
+  it('T11: works narrow → wide → narrow', () => {
+    layoutWidth = 190;
+    render(harness());
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+
+    act(() => {
+      layoutWidth = 235;
+    });
+    deliverWidth(235);
+    expect(hiddenOps()).toEqual([]);
+
+    act(() => {
+      layoutWidth = 190;
+    });
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+  });
+
+  it('T11: a failed reveal tries 2 → 1 → 2 and settles at 2', () => {
+    layoutWidth = 190;
+    const changes: number[] = [];
+    render(harness({ onHidden: (count) => changes.push(count) }));
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+    changes.length = 0;
+
+    act(() => {
+      layoutWidth = 200;
+    });
+    deliverWidth(200);
+    // 200px fits hidden=2 (185px), but trying hidden=1 shows the note
+    // (215px) and overflows; the guarded search settles back at 2.
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+    expect(changes).toEqual([1, 2]);
+  });
+
+  it('T11: unmount disconnects ResizeObserver and MutationObserver and removes the font listener', () => {
+    const listeners = new Set<unknown>();
+    const fakeFonts = {
+      addEventListener: vi.fn((type: string, listener: unknown) => {
+        if (type === 'loadingdone') listeners.add(listener);
+      }),
+      removeEventListener: vi.fn((type: string, listener: unknown) => {
+        if (type === 'loadingdone') listeners.delete(listener);
+      }),
+      ready: Promise.resolve(),
+    };
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'fonts');
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fakeFonts });
+    const moDisconnect = vi.spyOn(MutationObserver.prototype, 'disconnect');
+    try {
+      const { unmount } = render(harness());
+      expect(fakeFonts.addEventListener).toHaveBeenCalledWith('loadingdone', expect.any(Function));
+      expect(listeners.size).toBe(1);
+      unmount();
+      expect(disconnectCount).toBe(1);
+      expect(moDisconnect).toHaveBeenCalled();
+      expect(fakeFonts.removeEventListener).toHaveBeenCalledWith('loadingdone', expect.any(Function));
+      expect(listeners.size).toBe(0);
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'fonts', descriptor);
+      else delete (document as unknown as { fonts?: unknown }).fonts;
+      moDisconnect.mockRestore();
+    }
+  });
+
+  it('T11: a zero-width header is unmeasured and hides every operation again', () => {
+    layoutWidth = 190;
+    render(harness());
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+
+    act(() => {
+      layoutWidth = 0;
+    });
+    deliverWidth(0);
+    expect(hiddenOps()).toEqual([...SPLIT_HEADER_HIDE_ORDER].sort());
+  });
+
+  it('T11: enabled true → false → true resets and measures again', () => {
+    layoutWidth = 190;
+    const { rerender } = render(harness({ enabled: true }));
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+
+    rerender(harness({ enabled: false }));
+    expect(screen.getByTestId('action-bar')).toBeInTheDocument();
+
+    rerender(harness({ enabled: true }));
+    expect(hiddenOps()).toEqual([...SPLIT_HEADER_HIDE_ORDER].sort());
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+  });
+
+  it('T11: narrowing does not attempt reveals (render count for one width decrease)', () => {
+    layoutWidth = 235;
+    let renders = 0;
+    render(harness({ onRender: () => { renders += 1; } }));
+    deliverWidth(235);
+    expect(hiddenOps()).toEqual([]);
+    renders = 0;
+
+    act(() => {
+      layoutWidth = 190;
+    });
+    deliverWidth(190);
+    expect(hiddenOps()).toEqual(['note', 'roleRestart'].sort());
+    expect(renders, `renders for narrowing 235→190px`).toBeLessThanOrEqual(2);
   });
 
   it('exposes the hide order and count helper', () => {
