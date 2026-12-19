@@ -937,17 +937,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null, guard = false): { removed: boolean; conflict: boolean; conflictText: string | null; marks?: RetargetStoreRead; sendMark: SendUnknownMark | null; sendEntries: SendUnknownEntry[] } => {
     const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string; sendMark?: SendUnknownMark | null; sendEntries?: SendUnknownEntry[] } = { written: false };
     writeRetarget(key, { kind: 'sent', ids, seen, ...(guard ? { guard: 'known' as const } : {}) }, { outcome });
-    if (!outcome.written) {
-      return {
-        removed: false,
-        conflict: outcome.conflict === true,
-        conflictText: outcome.conflictText ?? null,
-        marks: outcome.marks,
-        sendMark: outcome.sendMark ?? null,
-        sendEntries: outcome.sendEntries ?? [],
-      };
-    }
-    storedTextRef.current = { key, text: '' };
+    // Issue #4877 r6b (P3-A): the send has happened even when its store write collides (W7) — what this
+    // composer sent is let go from the input first (develop's releaseSentTags, MessageInput.tsx:867-876),
+    // then the conflict leaves O and its marks.
     if (seen !== null && seen.length > 0) {
       const released = releasedUnknownRef.current.get(key) ?? new Set<string>();
       for (const generation of seen) released.add(generation);
@@ -963,6 +955,17 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       const gone = new Set(ids);
       retargetTagsRef.current = { key, tags: held.tags.filter((tag) => !gone.has(tag.id)) };
     }
+    if (!outcome.written) {
+      return {
+        removed: false,
+        conflict: outcome.conflict === true,
+        conflictText: outcome.conflictText ?? null,
+        marks: outcome.marks,
+        sendMark: outcome.sendMark ?? null,
+        sendEntries: outcome.sendEntries ?? [],
+      };
+    }
+    storedTextRef.current = { key, text: '' };
     // The sent text is gone: of the value left, only its "unknown" (the tags of another composer stay its).
     const left = outcome.marks;
     if (left?.kind === 'unknown') holdMarks(key, { kind: 'unknown', generation: left.generation, tags: [] });
