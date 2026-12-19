@@ -66,6 +66,7 @@ import {
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
+import { useSplitHeaderFit } from '@/hooks/useSplitHeaderFit';
 import { SplitActionControls } from './terminal-split-pane/SplitActionControls';
 import { resolveSelectorTitle } from './terminal-split-pane/resolve-selector-title';
 import { SplitSessionChips } from './terminal-split-pane/SplitSessionChips';
@@ -141,6 +142,53 @@ const BAR_NOTE_EDITOR_WIDTH = 288;
  * Issue #3631: also the floor of the name in each split's 30px title bar.
  */
 const BAR_SESSION_LABEL_MIN_WIDTH = 48;
+/**
+ * Issue #4873 r4: the title bar's own controls answer to the measured row,
+ * not fixed container thresholds. In the title bar the name span stays a
+ * single-line ellipsis (line clamp + overflow-wrap:anywhere lets its
+ * min-content shrink to the inline #3631 floor while the button keeps its
+ * automatic minimum and can still grow to `max-w-[12rem]` when there is room).
+ * Hidden operations are `display:none` on their button/wrapper so they leave
+ * no invisible tab stop and their width returns to the chips.
+ */
+const SELECTOR_LABEL_FIT_STYLE: React.CSSProperties = {
+  display: '-webkit-box',
+  WebkitBoxOrient: 'vertical',
+  WebkitLineClamp: 1,
+  overflowWrap: 'anywhere',
+  whiteSpace: 'normal',
+};
+const HEADER_HIDDEN_NOTE_CLASS = '[&_[data-testid^=split-session-note-]]:hidden';
+const HEADER_HIDDEN_ROLE_RESTART_CLASS =
+  '[&_[data-testid^=split-role-restart-]]:hidden';
+
+/**
+ * Issue #3631 + #4873 r4: the name's own width for its `min(48px, width)`
+ * floor. The title bar's fit style (line clamp + overflow-wrap:anywhere)
+ * reports the clipped box's width in scrollWidth, so measure briefly in the
+ * old single-line nowrap shape and restore the fit style before paint.
+ */
+function measureSessionNameWidth(label: HTMLElement): number {
+  const saved = {
+    display: label.style.display,
+    whiteSpace: label.style.whiteSpace,
+    overflowWrap: label.style.overflowWrap,
+    lineClamp: label.style.getPropertyValue('-webkit-line-clamp'),
+    boxOrient: label.style.getPropertyValue('-webkit-box-orient'),
+  };
+  label.style.display = 'block';
+  label.style.whiteSpace = 'nowrap';
+  label.style.overflowWrap = 'normal';
+  label.style.removeProperty('-webkit-line-clamp');
+  label.style.removeProperty('-webkit-box-orient');
+  const width = label.scrollWidth;
+  label.style.display = saved.display;
+  label.style.whiteSpace = saved.whiteSpace;
+  label.style.overflowWrap = saved.overflowWrap;
+  if (saved.lineClamp) label.style.setProperty('-webkit-line-clamp', saved.lineClamp);
+  if (saved.boxOrient) label.style.setProperty('-webkit-box-orient', saved.boxOrient);
+  return width;
+}
 /**
  * Issue #3651: the lone split's row of controls in the action bar. One line
  * on the bar; inside the "…" panel (the container marks the slot, a
@@ -954,6 +1002,9 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   const barSessionRef = useRef<HTMLDivElement | null>(null);
   // Issue #3631: the agent's name in the selector trigger.
   const sessionLabelRef = useRef<HTMLSpanElement | null>(null);
+  // Issue #4873 r4: the title bar and its fit row, measured in the browser.
+  const headerFitRef = useRef<HTMLDivElement | null>(null);
+  const headerRowRef = useRef<HTMLDivElement | null>(null);
   const barNotePosition = useBarNotePosition(
     noteEditing,
     inActionBar,
@@ -1025,8 +1076,30 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
     if (!label) return;
     label.style.minWidth = '';
     if (inActionBar) return;
-    label.style.minWidth = `${Math.min(label.scrollWidth, BAR_SESSION_LABEL_MIN_WIDTH)}px`;
+    label.style.minWidth = `${Math.min(measureSessionNameWidth(label), BAR_SESSION_LABEL_MIN_WIDTH)}px`;
   }, [attachLabel, inActionBar]);
+
+  // Issue #4873 r4: fit the title bar's operations to the row's real width
+  // (alias, stale mark, note, usage, translation and font included). Until the
+  // first measurement every arbitrary operation is hidden; then they are
+  // hidden in priority order (role restart → note → End × → search → maximize).
+  // Declared after the #3631 floor effect so its layout measurement sees the
+  // name's floor already applied.
+  const { hiddenOperations } = useSplitHeaderFit({
+    headerRef: headerFitRef,
+    rowRef: headerRowRef,
+    enabled: !inActionBar,
+    contentKey: [
+      attachLabel,
+      agentModel ?? '',
+      agentUsage ?? '',
+      agentUsageDetail ?? '',
+      sessionNoteText,
+      sessionNote?.updatedAt ?? '',
+      noteStamp,
+      status,
+    ].join('\n'),
+  });
 
   // Issue #3592: the controls of this split's title bar. Drawn in the title
   // bar with two or more splits, and — the same elements — portalled into the
@@ -1043,7 +1116,11 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           title={selectorTitle}
           // Issue #3631: in the title bar the trigger keeps its automatic
           // minimum (dot + the name's floor + chevron) instead of `min-w-0`.
-          className={`flex items-center gap-1.5 ${inActionBar ? 'min-w-0' : ''} max-w-[12rem] rounded px-1.5 py-0.5 text-xs border border-border bg-surface text-surface-foreground hover:bg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:ring-2 data-[state=open]:ring-ring transition-colors`}
+          className={`flex items-center ${
+            inActionBar
+              ? 'min-w-0 gap-1.5 px-1.5'
+              : 'gap-0.5 px-0.5 @min-[310px]:gap-1.5 @min-[310px]:px-1.5'
+          } max-w-[12rem] rounded py-0.5 text-xs border border-border bg-surface text-surface-foreground hover:bg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:ring-2 data-[state=open]:ring-ring transition-colors`}
         >
           <StatusDot
             status={status}
@@ -1057,6 +1134,9 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           <span
             ref={sessionLabelRef}
             className="truncate"
+            // Issue #4873 r4: in the title bar the span stays one line and
+            // ellipsized while its min-content can shrink to the #3631 floor.
+            style={inActionBar ? undefined : SELECTOR_LABEL_FIT_STYLE}
             // Issue #3615: in the action bar, a name clipped narrower than this
             // folds the controls behind "…" instead.
             {...(inActionBar ? { [FIT_MIN_WIDTH_ATTR]: BAR_SESSION_LABEL_MIN_WIDTH } : {})}
@@ -1118,8 +1198,17 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
       {/* Issue #1171: session-scoped extras (the End × button) sit directly
           after the instance selector, before the search button, so the
           terminate action reads as tied to the selected session. The search
-          button keeps `ml-auto` and stays pinned to the right edge. */}
-      {headerExtras}
+          button keeps `ml-auto` and stays pinned to the right edge.
+          Issue #4873 r4: the display:contents wrapper is a flex-invisible box
+          around the Tooltip wrapper, hidden as a whole when End × gives way. */}
+      {headerExtras ? (
+        <span
+          data-4873-op="end"
+          className={hiddenOperations.has('end') ? 'hidden' : 'contents'}
+        >
+          {headerExtras}
+        </span>
+      ) : null}
     </>
   );
 
@@ -1134,6 +1223,8 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
       onSearchClick={handleSearchClick}
       onToggleMaximize={onToggleMaximize}
       onEndSession={onEndSession}
+      hideSearch={hiddenOperations.has('search')}
+      hideMaximize={hiddenOperations.has('maximize')}
     />
   );
 
@@ -1210,36 +1301,43 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           `overflow-hidden` to reveal a focused control that spills out (which
           shifted the composer too) without making this row a scroll container;
           y stays `visible`, so the note editor below the 30px row is not cut.
-          Issue #4873: the row is a size container, so its controls answer to
-          the header's own width instead of the viewport's. Measured required
-          header widths (worst instance OpenCode, default row, binary search):
-          minimal 369px en / 401px ja; model only 377px en / 409px ja;
-          model+usage+role chips 393px en / 425px ja; all children 427px en /
-          459px ja; all children + role restart 480px en / 508px ja. Two
-          thresholds follow: the inline search / [maximize] are display:none
-          below 426px (with the optional controls hidden the widest remaining
-          set, chips ja, needs 425px; the #3631 scene at 427px keeps them
-          visible); the optional note / End × / role restart are display:none
-          below 520px (all children + role restart ja needs 508px). Hidden
-          controls free their width for the model/usage/role chips and leave
-          no invisible gap in the row (their actions stay in the selector
-          menu / "…"). The "…" trigger stays fixed at the right edge at every
-          width (the row reserves its width in the right padding), so "…" is
-          visible and Tab-reachable regardless of content width. Below 310px
-          the row compacts (no gap, no left pad, 14px "…" flush right) so the
-          selector, surface toggle and "…" still fit at ~270px (ja included).
-          At ~210px the surface toggle itself still spills — deferred to Issue
-          #4884 — and the toggle stays visible per #2193. The note chip clips
-          its own content (`overflow-hidden`) when squeezed so its fixed
-          timestamp cannot paint over the tabbables to its right. */}
+          Issue #4873 r4: the row's fit is measured from its real width by
+          `useSplitHeaderFit`: fixed container thresholds are gone, so an alias,
+          a stale role mark, a translation or a font change is part of the
+          same decision. Until the first measurement every arbitrary operation
+          (role restart, note, End ×, search, maximize) is display:none; then
+          they are restored/hidden in priority order (role restart → note →
+          End × → search → maximize) until the row fits. Hidden controls free
+          their width for the model/usage/role chips and leave no invisible
+          gap in the row (their actions stay in the selector menu / "…"). The
+          "…" trigger is always absolute at the right edge at every width (the
+          row reserves its width in the right padding), so "…" is visible and
+          Tab-reachable regardless of content width. `@container` still drives
+          the chrome's compact spacing: below 310px the row uses 2px left /
+          18px right padding and the "…" sits 2px from the right edge, so a
+          focused control's 2px ring stays inside the header's clip; the
+          selector's own padding/gap tightens in the same compact band so its
+          #3631 name floor and the surface toggle fit at ~270px. At ~210px the
+          surface toggle itself still spills — deferred to Issue #4884 — and
+          the toggle stays visible per #2193. The note chip clips its own
+          content (`overflow-hidden`) when squeezed so its fixed timestamp
+          cannot paint over the tabbables to its right. */}
       {headerSlots ? null : (
         <div
+          ref={headerFitRef}
           data-testid={`split-header-${splitIndex}`}
           className="relative h-[30px] bg-surface-2 border-b border-border flex-shrink-0 overflow-x-clip @container"
         >
-          <div className="flex h-full w-full items-center gap-0 pl-0 pr-[14px] @min-[310px]:gap-2 @min-[310px]:pl-2 @min-[310px]:pr-[38px] @max-[520px]:[&_[data-testid^=split-session-note-]]:hidden @max-[520px]:[&_[data-testid^=terminal-end-session-button]]:hidden @max-[520px]:[&_[data-testid^=split-role-restart-]]:hidden [&_[data-testid^=split-session-note-]]:overflow-hidden">
-            {sessionControls}
-            {actionControls}
+          <div className="h-full w-full pl-[2px] pr-[18px] @min-[310px]:pl-2 @min-[310px]:pr-[38px]">
+            <div
+              ref={headerRowRef}
+              className={`flex h-full w-full min-w-0 items-center gap-0 @min-[310px]:gap-2 [&_[data-testid^=split-session-note-]]:overflow-hidden ${
+                hiddenOperations.has('roleRestart') ? HEADER_HIDDEN_ROLE_RESTART_CLASS : ''
+              } ${hiddenOperations.has('note') ? HEADER_HIDDEN_NOTE_CLASS : ''}`}
+            >
+              {sessionControls}
+              {actionControls}
+            </div>
           </div>
           {noteEditor}
         </div>

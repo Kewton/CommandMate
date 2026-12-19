@@ -787,20 +787,6 @@ async function tabToMoreTrigger(page: Page, headerIndex: number): Promise<void> 
   expect(reached, `Tab reaches ${moreId}`).toBe(true);
 }
 
-/** The hidden operations at 302px / 240px must exist, be hidden, and stay reachable. */
-async function expectHiddenHeaderOperationsHidden(page: Page, paneIndex: number): Promise<void> {
-  for (const id of [
-    `terminal-search-button-${paneIndex}`,
-    `toggle-maximize-${paneIndex}`,
-    `terminal-end-session-button-${paneIndex}`,
-    `split-session-note-${paneIndex}`,
-    `split-role-restart-${paneIndex}`,
-  ]) {
-    await expect(page.getByTestId(id), `${id} exists`).toBeAttached();
-    await expect(page.getByTestId(id), `${id} is hidden in the narrow header`).toBeHidden();
-  }
-}
-
 async function currentTestId(page: Page): Promise<string | null> {
   return page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null);
 }
@@ -869,20 +855,13 @@ interface SplitLayout {
 }
 
 /**
- * The fixed thresholds in TerminalSplitPane / SplitActionControls: inline
- * search/maximize show from 426px (worst remaining set, chips ja, needs 425px;
- * #3631's 427px scene keeps them), optional note/End/restart show from 520px
- * (all + role restart ja needs 508px).
- */
-const INLINE_ACTIONS_MIN_HEADER_PX = 426;
-const OPTIONAL_CHILDREN_MIN_HEADER_PX = 520;
-
-/**
  * The width axis is generated from the title bar's own width (not from a
  * layout's share): 3 splits at 1440px with the sidebar open have 1208px of
  * pane width, so [paneW, rest, rest] gives pane 0 a header of targetWidth.
  * 20px steps keep the run light while including the 270-300px band, the
- * 426/520px thresholds and 620px. The ~427px real scene is a separate row.
+ * ~427px real scene and 620px. Issue #4873 r4: whether an operation is shown
+ * is decided by the measured fit, so these rows check INV-1 at every width
+ * and the R4 axis rows carry the visibility/priority cases.
  */
 const HEADER_WIDTH_AXIS = [
   270, 280, 290, 300, 320, 340, 360, 380, 400, 420, 426, 440, 460, 480, 500, 520, 540, 560,
@@ -1034,6 +1013,26 @@ async function snapshotHeaderVisibility(
   );
 }
 
+/**
+ * Wait until the measured title-bar state stops changing between frames
+ * (ResizeObserver/font delivery may land just after modal children attach).
+ */
+async function waitForHeaderFitSettled(page: Page, paneIndex: number): Promise<void> {
+  let last = '';
+  let stable = 0;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    await waitAnimationFrames(page, 2);
+    const snapshot = JSON.stringify(await snapshotHeaderVisibility(page, paneIndex));
+    if (snapshot === last) {
+      stable += 1;
+      if (stable >= 2) return;
+    } else {
+      stable = 0;
+      last = snapshot;
+    }
+  }
+}
+
 async function waitAnimationFrames(page: Page, count: number): Promise<void> {
   await page.evaluate(
     (n) =>
@@ -1102,6 +1101,7 @@ async function openR4Axis(
     locale: options.locale,
     splitTools: WORST_PANE_TOOLS,
   });
+  await waitForHeaderFitSettled(page, 0);
 }
 
 async function expectR4Header(page: Page, paneIndex = 0): Promise<void> {
@@ -1311,33 +1311,7 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
             header: childSet.header,
             locale,
           });
-          const inlineVisible = headerWidth >= INLINE_ACTIONS_MIN_HEADER_PX;
-          const optionalVisible = headerWidth >= OPTIONAL_CHILDREN_MIN_HEADER_PX;
-          const visibleOrHidden = async (
-            testId: string,
-            exists: boolean,
-            visible: boolean,
-          ): Promise<void> => {
-            if (!exists) return;
-            if (visible) await expect(page.getByTestId(testId)).toBeVisible();
-            else await expect(page.getByTestId(testId)).toBeHidden();
-          };
-          await visibleOrHidden('terminal-search-button-0', true, inlineVisible);
-          await visibleOrHidden('toggle-maximize-0', true, inlineVisible);
-          await visibleOrHidden('split-session-note-0', childSet.hasNote, optionalVisible);
-          await visibleOrHidden(
-            'terminal-end-session-button-0',
-            childSet.hasEnd,
-            optionalVisible,
-          );
-          await visibleOrHidden(
-            'split-role-restart-0',
-            childSet.hasRestart,
-            optionalVisible,
-          );
-          await expectHeaderTabbablesInside(page, 0, {
-            expectInlineActionsVisible: inlineVisible,
-          });
+          await expectHeaderTabbablesInside(page, 0);
         });
       }
     }
@@ -1364,22 +1338,7 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       }) => {
         await openSideBySideGrid4(page, locale, childSet.header);
         for (let pane = 0; pane < 4; pane++) {
-          // At ~427px: inline search/maximize fit (≥426px, keeping #3631
-          // green); the optional note/End/restart are hidden (<520px).
-          await expect(page.getByTestId(`terminal-search-button-${pane}`)).toBeVisible();
-          await expect(page.getByTestId(`toggle-maximize-${pane}`)).toBeVisible();
-          if (childSet.hasNote) {
-            await expect(page.getByTestId(`split-session-note-${pane}`)).toBeHidden();
-          }
-          if (childSet.hasEnd) {
-            await expect(page.getByTestId(`terminal-end-session-button-${pane}`)).toBeHidden();
-          }
-          if (childSet.hasRestart) {
-            await expect(page.getByTestId(`split-role-restart-${pane}`)).toBeHidden();
-          }
-          await expectHeaderTabbablesInside(page, pane, {
-            expectInlineActionsVisible: true,
-          });
+          await expectHeaderTabbablesInside(page, pane);
         }
       });
     }
@@ -1455,6 +1414,7 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       widths: [622, 293, 293],
       header: HIDDEN_OPERATIONS_HEADER,
     });
+    await waitForHeaderFitSettled(page, 0);
     const wideIds = (await listHeaderTabbables(page, 0)).map((tab) => tab.testId);
     const narrowPage = await page.context().newPage();
     await openSplits(narrowPage, {
@@ -1462,16 +1422,17 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       widths: [304, 452, 452],
       header: HIDDEN_OPERATIONS_HEADER,
     });
+    await waitForHeaderFitSettled(narrowPage, 0);
     const narrowIds = (await listHeaderTabbables(narrowPage, 0)).map((tab) => tab.testId);
+    const narrowHiddenOps = await hiddenHeaderOperationIds(narrowPage, 0);
     await narrowPage.close();
     const hidden = wideIds.filter((id) => !narrowIds.includes(id)).sort();
-    expect(hidden).toEqual([
-      'split-role-restart-0',
-      'split-session-note-0',
-      'terminal-end-session-button-0',
-      'terminal-search-button-0',
-      'toggle-maximize-0',
-    ].sort());
+    // Issue #4873 r4: the hidden set is decided by the measured fit; the
+    // invariant P3-1 pins is that exactly the hidden operation controls leave
+    // the tabbable set (not the selector, switch or "…").
+    const controls = headerOperationControls(0);
+    expect(narrowHiddenOps.length, 'the narrow 302px header hides operations').toBeGreaterThan(0);
+    expect(hidden).toEqual(narrowHiddenOps.map((op) => controls[op]).sort());
   });
 
   test('P1: at 302px with every child, inline maximize/search are hidden and the "…" menu works by keyboard', async ({
@@ -1480,14 +1441,29 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     await openSplits(page, {
       viewport: { width: 1440, height: 900 },
       widths: [0.5, 0.25, 0.25],
-      header: ALL_HEADER_CHILDREN,
+      header: HIDDEN_OPERATIONS_HEADER,
     });
     const pane = page.getByTestId('terminal-split-pane-2');
 
-    // The narrow pane moved these two actions into "…": they are not drawn
-    // and not tabbable inline, so focus never lands on an invisible button.
-    await expect(page.getByTestId('terminal-search-button-2')).toBeHidden();
-    await expect(page.getByTestId('toggle-maximize-2')).toBeHidden();
+    // Issue #4873 r4: what gives way here is decided by the measured fit;
+    // the hidden operations are display:none (never focusable) while the
+    // rest fit inline, and every action is still in the visible "…" menu.
+    const controls = headerOperationControls(2);
+    for (const id of Object.values(controls)) {
+      await expect(page.getByTestId(id), `${id} exists`).toBeAttached();
+    }
+    const hiddenOps = await hiddenHeaderOperationIds(page, 2);
+    expect(hiddenOps.length, 'the 302px header hides operations').toBeGreaterThan(0);
+    for (const op of hiddenOps) {
+      await expect(page.getByTestId(controls[op]), `${controls[op]} hidden`).toBeHidden();
+    }
+    for (const op of ['search', 'maximize'] as const) {
+      if (hiddenOps.includes(op)) {
+        await expect(page.getByTestId(controls[op])).toBeHidden();
+      } else {
+        await expect(page.getByTestId(controls[op])).toBeVisible();
+      }
+    }
     await expect(page.getByTestId('split-more-menu-2')).toBeVisible();
 
     // Keyboard only: Tab to "…", Enter opens, arrows move, Enter activates.
@@ -1569,46 +1545,28 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
           widths: narrow.widths,
           header: HIDDEN_OPERATIONS_HEADER,
         });
-        await expectHiddenHeaderOperationsHidden(page, 2);
-        switch (operation) {
-          case 'search': {
-            await tabToMoreTrigger(page, 2);
-            await page.keyboard.press('Enter');
-            await expect.poll(() => currentTestId(page)).toBe('split-more-maximize-2');
-            await page.keyboard.press('ArrowDown');
-            await expect.poll(() => currentTestId(page)).toBe('split-more-search-2');
-            await page.keyboard.press('Enter');
-            await expect(
-              page.getByTestId('terminal-split-pane-2').getByRole('search'),
-            ).toBeVisible();
-            break;
-          }
-          case 'maximize': {
-            await tabToMoreTrigger(page, 2);
-            await page.keyboard.press('Enter');
-            await expect(page.getByTestId('split-more-maximize-2')).toBeVisible();
-            await expect.poll(() => currentTestId(page)).toBe('split-more-maximize-2');
-            await page.keyboard.press('Enter');
-            await expect(page.getByTestId('split-wrapper-0')).toHaveAttribute('data-hidden', 'true');
-            await expect(page.getByTestId('split-wrapper-1')).toHaveAttribute('data-hidden', 'true');
-            await expect(page.getByTestId('terminal-split-pane-2')).toBeVisible();
-            break;
-          }
-          case 'end-session':
-          case 'role-restart': {
-            // Role restart and the hidden End × run the same session-end
-            // handler; the visible "…" → End session opens the same dialog.
-            await openEndSessionDialogByKeyboard(page, 2);
-            if (operation === 'role-restart') {
-              await expect(page.getByRole('dialog')).toContainText('Gemini');
-            }
-            break;
-          }
-          case 'note': {
-            await openNoteEditorByKeyboard(page, 2);
-            break;
-          }
+        const controls = headerOperationControls(2);
+        for (const id of Object.values(controls)) {
+          await expect(page.getByTestId(id), `${id} exists`).toBeAttached();
         }
+        const hiddenOps = await hiddenHeaderOperationIds(page, 2);
+        expect(hiddenOps.length, `${narrow.name} hides operations`).toBeGreaterThan(0);
+        for (const op of hiddenOps) {
+          await expect(page.getByTestId(controls[op]), `${controls[op]} hidden`).toBeHidden();
+        }
+        const hidden = hiddenOps.includes(operation);
+        if (hidden) {
+          await expect(
+            page.getByTestId(controls[operation]),
+            `${controls[operation]} hidden precondition`,
+          ).toBeHidden();
+        } else {
+          await expect(
+            page.getByTestId(controls[operation]),
+            `${controls[operation]} visible inline precondition`,
+          ).toBeVisible();
+        }
+        await exerciseOperationByKeyboard(page, 2, operation, hidden, 'Gemini');
       });
     }
   }
@@ -1770,7 +1728,10 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
   // whatever does not fit; preconditions record it and then exercise each
   // hidden operation through "…" or the selector menu by keyboard.
   // -----------------------------------------------------------------------
-  const BAND_480_WIDTHS = [482, 363, 363] as const;
+  // ~480px band: after the selector is allowed to shrink to its #3631 floor,
+  // en all+restart on the worst name fits at 478px; 460px keeps hidden
+  // operations in both locales for the band's precondition and reachability.
+  const BAND_480_WIDTHS = [462, 373, 373] as const;
   const WIDE_620_WIDTHS = [622, 293, 293] as const;
   const BAND_OPERATIONS: readonly OperationName[] = [
     'search',
@@ -1790,7 +1751,9 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
         widths: BAND_480_WIDTHS,
         header: HIDDEN_OPERATIONS_HEADER,
         locale,
+        splitTools: WORST_PANE_TOOLS,
       });
+      await waitForHeaderFitSettled(page, 0);
       const controls = headerOperationControls(0);
       for (const id of Object.values(controls)) {
         await expect(page.getByTestId(id), `${id} exists in the band`).toBeAttached();
@@ -1801,7 +1764,9 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
         widths: WIDE_620_WIDTHS,
         header: HIDDEN_OPERATIONS_HEADER,
         locale,
+        splitTools: WORST_PANE_TOOLS,
       });
+      await waitForHeaderFitSettled(widePage, 0);
       const wideIds = (await listHeaderTabbables(widePage, 0)).map((tab) => tab.testId);
       expect(wideIds, 'wide 620px tabbables include every operation control').toEqual(
         expect.arrayContaining(Object.values(controls)),
@@ -1832,6 +1797,7 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
           widths: BAND_480_WIDTHS,
           header: HIDDEN_OPERATIONS_HEADER,
           locale,
+          splitTools: WORST_PANE_TOOLS,
         });
         const controls = headerOperationControls(0);
         await expect(
@@ -1852,7 +1818,7 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
           ).toBeVisible();
         }
         await expectR4Header(page, 0);
-        await exerciseOperationByKeyboard(page, 0, operation, hidden, 'Claude');
+        await exerciseOperationByKeyboard(page, 0, operation, hidden, 'OpenCode');
       });
     }
   }
@@ -1985,4 +1951,7 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       await expectR4Header(page, 0);
     });
   }
+
+
+
 });

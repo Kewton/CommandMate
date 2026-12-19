@@ -344,12 +344,14 @@ async function headerOverflow(page: Page, splitIndex: number): Promise<number> {
 }
 
 /**
- * Issue #4873: the narrow title bar now fits at some scenes, so the positive
- * precondition is kept by its actual children when they overflow; where they
- * do not, a synthetic non-shrinking 80px button (the same probe as N2 in the
- * #4873 spec) is appended to the title bar row just for the measurement and
- * removed again. Only this precondition changes; scrollLeft 0, the composer,
- * the 30px row, the note editor and the Tab walk stay as they were.
+ * Issue #4873 r4 (review r2 P2-1(a)): the narrow title bar now fits at some
+ * scenes, so the positive precondition is kept by its actual children when
+ * they overflow; where they do not, a synthetic non-shrinking 80px button
+ * (the same probe as N2 in the #4873 spec) is appended to the title bar row
+ * and STAYS THERE for the test body — focus, Tab walk and scrollLeft 0 all run
+ * against a genuinely overflowing header. Only this precondition changes;
+ * scrollLeft 0, the composer, the 30px row, the note editor and the Tab walk
+ * stay as they were.
  */
 async function expectHeaderOverflowsPane(
   page: Page,
@@ -371,9 +373,7 @@ async function expectHeaderOverflowsPane(
       probe.style.width = '80px';
       probe.style.height = '18px';
       row.append(probe);
-      const withProbe = header.scrollWidth - header.clientWidth;
-      probe.remove();
-      return withProbe;
+      return header.scrollWidth - header.clientWidth;
     });
   expect(overflow, message).toBeGreaterThan(0);
 }

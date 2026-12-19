@@ -122,12 +122,19 @@ describe('[#3514] split title bar', () => {
     const search = screen.getByTestId('terminal-search-button-0');
     const maximize = screen.getByTestId('toggle-maximize-0');
     const more = screen.getByTestId('split-more-menu-0');
-    expect(search.className).toContain('@max-[426px]:hidden');
-    expect(maximize.className).toContain('@max-[426px]:hidden');
+    // Issue #4873 r4: no fixed container thresholds remain; the measured fit
+    // hook hides the Tooltip wrapper (display:none) in priority order instead
+    // (useSplitHeaderFit.test.ts). Here the box-less jsdom row reports fits.
+    expect(search.className).not.toContain('@max-[426px]:hidden');
+    expect(maximize.className).not.toContain('@max-[426px]:hidden');
+    expect(search.parentElement?.className).not.toContain('hidden');
+    expect(maximize.parentElement?.className).not.toContain('hidden');
     // The "…" trigger stays visible/tabbable at every width (the same actions
-    // live inside it); it is always pinned to the right edge of the row.
+    // live inside it); it is always pinned to the right edge of the row, and
+    // below 310px keeps a 2px right margin for its focus ring.
     expect(more.className).not.toContain(':hidden');
     expect(more.className).toContain('absolute');
+    expect(more.className).toContain('right-0.5');
   });
 });
 
