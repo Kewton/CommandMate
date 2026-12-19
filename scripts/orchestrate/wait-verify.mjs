@@ -920,11 +920,12 @@ function readTaskForCheck(run, cli, taskId, cwd, sleep) {
 
 /** Whether the reason has body text: placeholders, parentheses, whitespace and references alone do not count. */
 export function hasUnitReasonBody(why) {
-  if (typeof why !== 'string') return false;
+  if (typeof why !== 'string' || /[\r\n\u2028\u2029\u0085]/.test(why)) return false;
   const body = why
-    .replace(/（ci-merge\.md 6-1-1）/g, '')
-    .replace(/\(ci-merge\.md 6-1-1\)/g, '')
-    .replace(/ci-merge\.md 6-1-1/g, '')
+    .replace(/[\s\u3000]+/g, ' ')
+    .replace(/（ci-merge\.md 6-1-1(?: ?「[^」]*」)?）/g, '')
+    .replace(/\(ci-merge\.md 6-1-1(?: ?「[^」]*」)?\)/g, '')
+    .replace(/ci-merge\.md 6-1-1(?: ?「[^」]*」)?/g, '')
     .replace(/[\s\u3000（）()]/g, '')
     .replace(/<[^>]*>/g, '');
   return body.length > 0;
@@ -1241,7 +1242,7 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
     waitHeavy?.();
     let checkedTask = null;
     // `--task` の無い道の照合は #4891
-    if (o.taskId) {
+    if (o.taskId !== undefined) {
       checkedTask = readTaskForCheck(run, o.cli, o.taskId, cwd, sleep);
       if (!checkedTask) {
         error?.(
@@ -1252,7 +1253,7 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
     }
     // The environment this verification starts in (#3883 H-8), before the contract check.
     onVerifyStart?.();
-    if (o.taskId) {
+    if (o.taskId !== undefined) {
       const stopped = taskContractProblem({
         task: checkedTask,
         worktree: o.worktree,
@@ -1357,7 +1358,7 @@ export function confirmCompletion(ctx) {
   let reverified = false;
   let earlier = [];
   if (committedAfter || movedSinceSignal || (beforeSignal && dirty.length > 0)) {
-    if (!o.taskId) {
+    if (o.taskId === undefined) {
       return {
         state: 'working',
         exitCode,
@@ -1402,7 +1403,7 @@ const USAGE = `Usage:
        [--item <work item>] [--mutex-retries <n>] [--signal-since <iso8601>] [--reverify]
   node scripts/orchestrate/wait-verify.mjs --auto-yes-off --wt <worktree-id> --instance <agent> [--cli <commandmatedev>]`;
 
-const FLAGS = {
+export const FLAGS = {
   '--run-dir': 'runDir',
   '--issues': 'issues',
   '--issue': 'issue',
@@ -1419,6 +1420,20 @@ const FLAGS = {
   '--mutex-retries': 'mutexRetries',
   '--signal-since': 'signalSince',
 };
+const EMPTY_REFUSED_FLAGS = new Set([
+  '--run-dir',
+  '--issues',
+  '--issue',
+  '--wt',
+  '--worktree',
+  '--instance',
+  '--task',
+  '--cli',
+  '--timeout',
+  '--signal-timeout',
+  '--mutex-retries',
+  '--signal-since',
+]);
 const SWITCHES = {
   '--after-reinstruct': 'afterReinstruct',
   '--reverify': 'reverify',
@@ -1440,8 +1455,13 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (SWITCHES[arg]) options[SWITCHES[arg]] = true;
-    else if (FLAGS[arg] && i + 1 < argv.length) options[FLAGS[arg]] = argv[++i];
-    else return { error: `unknown or incomplete argument: ${arg}` };
+    else if (FLAGS[arg] && i + 1 < argv.length) {
+      const value = argv[++i];
+      if (EMPTY_REFUSED_FLAGS.has(arg) && value.trim() === '') {
+        return { error: `${arg} requires a non-empty value` };
+      }
+      options[FLAGS[arg]] = value;
+    } else return { error: `unknown or incomplete argument: ${arg}` };
   }
   const required = options.autoYesOff
     ? ['--wt', '--instance']
@@ -1539,7 +1559,7 @@ export function main(argv, deps = {}) {
      */
     const takeBaseline = (tasks) => {
       const listed = baselineTask(tasks, instance, o.taskId, started.getTime());
-      if (listed.found || !o.taskId) return listed;
+      if (listed.found || o.taskId === undefined) return listed;
       const own = readTask(run, o.cli, o.taskId, cwd);
       const createdAt = own ? Date.parse(own.createdAt) : NaN;
       return Number.isFinite(createdAt) ? { id: o.taskId, createdAt, found: true } : listed;

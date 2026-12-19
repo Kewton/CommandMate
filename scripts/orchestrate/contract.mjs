@@ -342,26 +342,13 @@ function declaresGate(worktree, id) {
 
 /** Whether the scope includes one of the paths that makes `kind: setup` mechanical (ci-merge.md 6-1-1). */
 function scopeCoversUnitSetup(scope) {
-  const hasGlobstarInBraces = (pattern) => {
-    let depth = 0;
-    for (let i = 0; i < pattern.length; i++) {
-      const char = pattern[i];
-      if (char === '{') depth += 1;
-      else if (char === '}') depth = Math.max(0, depth - 1);
-      else if (depth > 0 && char === '*' && pattern[i + 1] === '*') return true;
-    }
-    return false;
-  };
   const covers = (pattern) => {
-    if (pattern.includes('//') || hasGlobstarInBraces(pattern)) return false;
-    const alternatives = hasBalancedBraces(pattern) ? expandBraces(pattern) : [pattern];
-    if (alternatives === null) return false;
-    return alternatives.some((alternative) => {
-      if (alternative.includes('//')) return false;
-      const trimmed = alternative.replace(/\/+$/, '');
-      if (matchesPath(trimmed, 'tests/setup.ts') || matchesPath(trimmed, 'vitest.config.ts')) return true;
-      return positionsAfter(trimmed.split('/'), ['tests', 'helpers']).length > 0;
-    });
+    if (pattern.includes('{') || pattern.includes('}')) return false;
+    const segments = pattern.split('/');
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return false;
+    const trimmed = pattern.replace(/\/+$/, '');
+    if (matchesPath(trimmed, 'tests/setup.ts') || matchesPath(trimmed, 'vitest.config.ts')) return true;
+    return positionsAfter(segments, ['tests', 'helpers']).length > 0;
   };
   return scope.some(covers);
 }
@@ -583,7 +570,11 @@ export function normalizeConfig(raw, options = {}) {
         problems.push(`unitReason.kind: must be one of ${UNIT_REASON_KINDS.join(' / ')} (got ${kindLabel})`);
       }
       const reason = requireReason(why, 'unitReason.why: the reason must be a non-empty string', problems);
-      if (reason !== null && /[\r\n]/.test(reason)) {
+      const unicodeSeparator = reason === null ? null : /[\u2028\u2029\u0085]/.exec(reason);
+      if (reason !== null && unicodeSeparator !== null) {
+        const label = `U+${unicodeSeparator[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+        problems.push(`unitReason.why: the reason must be a single line (contains ${label})`);
+      } else if (reason !== null && /[\r\n]/.test(reason)) {
         problems.push('unitReason.why: the reason must be a single line');
       } else if (reason !== null && !hasUnitReasonBody(reason)) {
         problems.push('unitReason.why: the reason needs body text besides placeholders, parentheses, spaces or references');
