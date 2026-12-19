@@ -643,15 +643,16 @@ export function whyAgreementOracle(row: Record<string, unknown>): WhyAgreementOb
 
 export interface WhyLineSeparatorObservation {
   generation: 'pass' | 'fail';
+  namedSeparator: string | null;
 }
 
-/** r4-2: a why containing U+2028, U+2029 or U+0085 is a generation problem. */
+/** r4-2 / r7c: a why containing U+2028, U+2029 or U+0085 is a generation problem naming the separator. */
 export function whyLineSeparatorOracle(row: Record<string, unknown>): WhyLineSeparatorObservation {
   const separator = row.separator as string;
   if (!['U+2028', 'U+2029', 'U+0085'].includes(separator)) {
     throw new Error(`unknown line separator ${separator}`);
   }
-  return { generation: 'fail' };
+  return { generation: 'fail', namedSeparator: separator };
 }
 
 export const J0_CLASSIFICATION = {
@@ -682,11 +683,22 @@ export interface J0Observation {
   verify: boolean;
 }
 
-export function j0KouOracle(row: Record<string, unknown>): J0Observation {
+export interface J0KouObservation extends J0Observation {
+  errorOption: string | null;
+}
+
+export function j0KouOracle(row: Record<string, unknown>): J0KouObservation {
   const flag = row.flag as string;
   const entry = J0_CLASSIFICATION[flag as J0Flag];
   if (!entry || entry.kind !== '甲') throw new Error(`unknown J0 甲 flag ${flag}`);
-  return { parseError: true, exit: 2, taskShow: false, wait: false, verify: false };
+  return {
+    parseError: true,
+    exit: 2,
+    taskShow: false,
+    wait: false,
+    verify: false,
+    errorOption: flag,
+  };
 }
 
 export function j0OtsuOracle(row: Record<string, unknown>): J0Observation {

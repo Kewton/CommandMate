@@ -35,6 +35,7 @@ import { main as waitVerifyMain, parseArgs } from '../../../../scripts/orchestra
 import {
   J0_CLASSIFICATION,
   type ContractObservation,
+  type J0KouObservation,
   type J0Observation,
   type J1SequenceObservation,
   type R3ProductObservation,
@@ -1548,7 +1549,7 @@ const r3LaterStartTable = defineTableTest<WaitObservation>({
     }).observation,
 });
 
-function generationWhyResult(why: string): 'pass' | 'fail' {
+function generationWhyProblems(why: string): string[] {
   try {
     buildContract(
       normalizeConfig({
@@ -1558,11 +1559,17 @@ function generationWhyResult(why: string): 'pass' | 'fail' {
         unitReason: { kind: 'rename', why },
       })
     );
-    return 'pass';
+    return [];
   } catch (error) {
-    if (error instanceof ContractConfigError) return 'fail';
+    if (error instanceof ContractConfigError) {
+      return (error as ContractConfigError & { problems: string[] }).problems;
+    }
     throw error;
   }
+}
+
+function generationWhyResult(why: string): 'pass' | 'fail' {
+  return generationWhyProblems(why).length === 0 ? 'pass' : 'fail';
 }
 
 function runS7Why(why: string): 'pass' | 'fail' {
@@ -1701,24 +1708,30 @@ const R3_WHY_LINE_SEPARATORS: Record<string, string> = {
   'U+0085': '\u0085',
 };
 
+const R3_WHY_SEPARATOR_LABELS = ['U+2028', 'U+2029', 'U+0085'];
+const r3SeparatorNamedByProblems = (problems: string[]): string | null => {
+  const text = problems.join('\n');
+  return R3_WHY_SEPARATOR_LABELS.find((label) => text.includes(label)) ?? null;
+};
+
 const whyLineSeparatorTable = defineTableTest<WhyLineSeparatorObservation>({
   name: 'r4-2 why with a Unicode line separator is refused by generation',
   axes: {
     separator: {
       values: Object.keys(R3_WHY_LINE_SEPARATORS),
       neutral: 'U+2028',
-      alike: [
-        { value: 'U+2029', reason: 'same generation problem as U+2028' },
-        { value: 'U+0085', reason: 'same generation problem as U+2028' },
-      ],
     },
   },
   oracle: whyLineSeparatorOracle,
-  run: (row: TableRow) => ({
-    generation: generationWhyResult(
+  run: (row: TableRow) => {
+    const problems = generationWhyProblems(
       `旧名の参照を確認。${R3_WHY_LINE_SEPARATORS[row.separator as string]}外部参照も確認。`
-    ),
-  }),
+    );
+    return {
+      generation: problems.length === 0 ? 'pass' : 'fail',
+      namedSeparator: r3SeparatorNamedByProblems(problems),
+    };
+  },
 });
 
 const J0_FLAG_KEYS = FLAGS === undefined ? Object.keys(J0_CLASSIFICATION) : Object.keys(FLAGS);
@@ -1746,7 +1759,7 @@ function j0Argv(flag: string, value: string, runDir: string, worktree: string): 
   return args;
 }
 
-function runJ0Case(flag: string, value: string): J0Observation {
+function runJ0CaseCore(flag: string, value: string): { observation: J0Observation; errorOption: string | null } {
   const dir = tempDir('cm-full-unit-4875-j0-');
   const worktree = path.join(dir, 'wt');
   const runDir = path.join(dir, 'runs');
@@ -1821,20 +1834,27 @@ function runJ0Case(flag: string, value: string): J0Observation {
   } finally {
     process.chdir(previous);
   }
-  return { parseError: Boolean(parsed.error), exit, taskShow, wait, verify };
+  const errorOption =
+    typeof parsed.error === 'string' ? /--[a-z0-9-]+/.exec(parsed.error)?.[0] ?? null : null;
+  return {
+    observation: { parseError: Boolean(parsed.error), exit, taskShow, wait, verify },
+    errorOption,
+  };
 }
 
-const j0KouTable = defineTableTest<J0Observation>({
+function runJ0Case(flag: string, value: string): J0Observation {
+  return runJ0CaseCore(flag, value).observation;
+}
+
+function runJ0KouCase(flag: string, value: string): J0KouObservation {
+  const { observation, errorOption } = runJ0CaseCore(flag, value);
+  return { ...observation, errorOption };
+}
+
+const j0KouTable = defineTableTest<J0KouObservation>({
   name: 'J0 甲 12 options are refused for empty and blank values',
   axes: {
-    flag: {
-      values: J0_KOU_FLAGS,
-      neutral: J0_KOU_FLAGS[0],
-      alike: J0_KOU_FLAGS.slice(1).map((value) => ({
-        value,
-        reason: 'all 甲 options stop with the same parse error, exit 2 and no calls',
-      })),
-    },
+    flag: { values: J0_KOU_FLAGS, neutral: J0_KOU_FLAGS[0] },
     value: {
       values: J0_VALUES,
       neutral: '',
@@ -1842,7 +1862,7 @@ const j0KouTable = defineTableTest<J0Observation>({
     },
   },
   oracle: j0KouOracle,
-  run: (row: TableRow) => runJ0Case(row.flag as string, row.value as string),
+  run: (row: TableRow) => runJ0KouCase(row.flag as string, row.value as string),
 });
 
 const j0OtsuTable = defineTableTest<J0Observation>({
