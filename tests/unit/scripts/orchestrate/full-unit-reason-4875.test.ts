@@ -34,10 +34,13 @@ import {
   type ContractObservation,
   type WaitObservation,
   contractOracle,
+  edgeContractOracle,
   incidentOracle,
   invariantOracle,
+  j1Oracle,
   waitOracle,
 } from './full-unit-reason-4875.oracle';
+import { parseTaskContract } from '@/lib/tasks/contract-parser';
 
 const REPO = path.resolve(__dirname, '../../../..');
 const dirs: string[] = [];
@@ -158,6 +161,8 @@ function observeContract(raw: Record<string, unknown>): ContractObservation {
     };
   } catch (error) {
     if (error instanceof ContractConfigError) {
+      // #15: `exit: 1` is this test's mapping of ContractConfigError; the CLI's own
+      // non-zero exit for a problem config is covered by contract.test.ts.
       return {
         exit: 1,
         problems: (error as ContractConfigError & { problems: string[] }).problems,
@@ -187,6 +192,10 @@ defineTableTest<ContractObservation>({
   run: (row: TableRow) => observeContract(contractRawFor(row)),
 });
 
+// #15: the incident rows model the gates/scope of runs 3922・3933 (and 3923's
+// fixed unit-related config) as hand-written values, not copies of
+// tasks.contract_json; L2 checked the comparison against the real tasks
+// 75ec73ad・ebd506dd・0ef09042.
 defineTableTest<ContractObservation>({
   name: 'S2 incident configs: run 3922・3933 are refused, 3923\'s fixed unit-related config passes',
   axes: {
@@ -197,6 +206,84 @@ defineTableTest<ContractObservation>({
   },
   oracle: incidentOracle,
   run: (row: TableRow) => observeContract(incidentRaw(row.incident as string)),
+});
+
+const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
+  'newline-why': {
+    ...CONTRACT_BASE,
+    scope: ['scripts/orchestrate/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'rename', why: '旧名の参照を確認。\n外部の参照も確認。' },
+  },
+  'kind-object': {
+    ...CONTRACT_BASE,
+    scope: ['scripts/orchestrate/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: { toString: null }, why: '理由' },
+  },
+  'why-number': {
+    ...CONTRACT_BASE,
+    scope: ['scripts/orchestrate/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'rename', why: 7 },
+  },
+  'why-undefined': {
+    ...CONTRACT_BASE,
+    scope: ['scripts/orchestrate/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'rename' },
+  },
+  'unknown-key': {
+    ...CONTRACT_BASE,
+    scope: ['scripts/orchestrate/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'rename', why: '理由', extra: 'x' },
+  },
+  'trimmed-why': {
+    ...CONTRACT_BASE,
+    scope: ['scripts/orchestrate/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'rename', why: '  理由  ' },
+  },
+  'brace-setup': {
+    ...CONTRACT_BASE,
+    scope: ['{tests/helpers/frozen-clock.ts,src/types/theme.ts}'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'globstar-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests/**/frozen-clock.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'unit-scope-near-miss': {
+    ...CONTRACT_BASE,
+    scope: ['tests/unit/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helpers-old-near-miss': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers-old/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'setup-test-near-miss': {
+    ...CONTRACT_BASE,
+    scope: ['tests/setup.test.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+};
+
+defineTableTest<ContractObservation>({
+  name: 'S1〜S5 edge cases from the review dispositions',
+  axes: {
+    edge: { values: Object.keys(EDGE_CONTRACTS), neutral: 'trimmed-why' },
+  },
+  oracle: edgeContractOracle,
+  run: (row: TableRow) => observeContract(EDGE_CONTRACTS[row.edge as string]),
 });
 
 // ----------------------------------------------------------------------------- wait-verify
@@ -218,31 +305,87 @@ const GOAL_PLAIN = 'Issue #4875: t を実装する（機能追加）。';
 const GOAL_WITH_UNIT_LINE =
   `${GOAL_PLAIN}\n\n## この契約での決定（Issue の「決めること」への答え。これに従う）\n` +
   '- 【全体の unit】setup: テストの共通設定を変える（ci-merge.md 6-1-1）';
+const GOAL_WITH_UNIT_LINE_NO_DASH =
+  `${GOAL_PLAIN}\n\n## この契約での決定（Issue の「決めること」への答え。これに従う）\n` +
+  '【全体の unit】setup: テストの共通設定を変える（ci-merge.md 6-1-1）';
+const GOAL_MARKER_ONLY = `${GOAL_PLAIN}\n\n【全体の unit】\n`;
+const GOAL_MARKER_QUOTED = `${GOAL_PLAIN}\n\n規則の「【全体の unit】」を確認する\n`;
+const GOAL_PLACEHOLDER = `${GOAL_PLAIN}\n\n【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）\n`;
+const GOAL_UNKNOWN_KIND = `${GOAL_PLAIN}\n\n【全体の unit】other: 理由（ci-merge.md 6-1-1）\n`;
+const GOAL_EMPTY_WHY = `${GOAL_PLAIN}\n\n【全体の unit】setup: \n`;
+const VERIFY_YAML_WITH_UNIT = JSON.stringify({
+  version: 1,
+  gates: [
+    { id: 'lint', command: 'true', timeoutSec: 60 },
+    { id: 'unit', command: 'true', timeoutSec: 5400 },
+  ],
+});
+const VERIFY_YAML_NO_UNIT = JSON.stringify({
+  version: 1,
+  gates: [{ id: 'lint', command: 'true', timeoutSec: 60 }],
+});
 
 interface WaitFixture {
   task: Record<string, unknown>;
   yamlPath: string | null;
   yamlText: string | null;
+  verifyYamlText: string | null;
+  symlink: { kind: 'file' | 'parent'; outsideYaml: string } | null;
 }
 
 function waitFixture(state: string): WaitFixture {
   const baseScope = { allow: ['src/lib/a.ts'], deny: [] };
   const defaultPath = '.commandmate/tasks/issue-4875.yaml';
-  let gates = ['lint', 'typecheck', 'unit-related'];
+  let gates: string[] | null = ['lint', 'typecheck', 'unit-related'];
+  const taskScope = baseScope;
   let goal = GOAL_PLAIN;
   let contractPath: string | null = defaultPath;
-  let yamlGates = gates;
+  let yamlGates: string[] | null = gates;
   let yamlScope: { allow: string[]; deny: string[] } = baseScope;
+  let verifyYamlText: string | null = null;
+  let symlink: { kind: 'file' | 'parent'; outsideYaml: string } | null = null;
 
   if (state === 'consistent-unit-goal-present') {
     gates = ['lint', 'typecheck', 'unit'];
     goal = GOAL_WITH_UNIT_LINE;
+    yamlGates = gates;
+  } else if (state === 'goal-valid-no-dash') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_WITH_UNIT_LINE_NO_DASH;
+    yamlGates = gates;
+  } else if (state === 'goal-marker-only') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_MARKER_ONLY;
+    yamlGates = gates;
+  } else if (state === 'goal-marker-quoted') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_MARKER_QUOTED;
+    yamlGates = gates;
+  } else if (state === 'goal-placeholder') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_PLACEHOLDER;
+    yamlGates = gates;
+  } else if (state === 'goal-unknown-kind') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_UNKNOWN_KIND;
+    yamlGates = gates;
+  } else if (state === 'goal-empty-why') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_EMPTY_WHY;
     yamlGates = gates;
   } else if (state === 'mismatch-gates-3923') {
     gates = ['lint', 'typecheck', 'unit'];
     yamlGates = ['lint', 'typecheck', 'unit-related'];
   } else if (state === 'mismatch-scope') {
     yamlScope = { allow: ['src/lib/b.ts'], deny: [] };
+  } else if (state === 'mismatch-scope-trailing') {
+    yamlScope = { allow: ['src/lib/a.ts '], deny: [] };
+  } else if (state === 'mismatch-gates-whitespace') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_WITH_UNIT_LINE;
+    yamlGates = ['lint', 'typecheck', 'unit '];
+  } else if (state === 'mismatch-deny') {
+    yamlScope = { allow: ['src/lib/a.ts'], deny: ['src/lib/b.ts'] };
   } else if (state === 'unit-goal-missing') {
     gates = ['lint', 'typecheck', 'unit'];
     yamlGates = gates;
@@ -252,18 +395,51 @@ function waitFixture(state: string): WaitFixture {
     contractPath = '.commandmate/tasks/broken-4875.yaml';
   } else if (state === 'no-contract-path') {
     contractPath = null;
+  } else if (state === 'omitted-gates-unit-missing') {
+    gates = null;
+    yamlGates = null;
+    verifyYamlText = VERIFY_YAML_WITH_UNIT;
+  } else if (state === 'omitted-gates-no-unit-declared') {
+    gates = null;
+    yamlGates = null;
+    verifyYamlText = VERIFY_YAML_NO_UNIT;
+  } else if (state === 'empty-gates-vs-omitted') {
+    gates = [];
+    yamlGates = null;
+  } else if (state === 'unreadable-unit-goal-missing') {
+    gates = ['lint', 'typecheck', 'unit'];
+    yamlGates = gates;
+    contractPath = '.commandmate/tasks/missing-4875.yaml';
+  } else if (state === 'symlink-contract-outside' || state === 'symlink-parent-outside') {
+    symlink = {
+      kind: state === 'symlink-contract-outside' ? 'file' : 'parent',
+      outsideYaml: JSON.stringify({
+        version: 1,
+        title: 'outside',
+        goal: GOAL_PLAIN,
+        scope: baseScope,
+        verify: { gates: ['lint', 'typecheck', 'unit'] },
+      }),
+    };
   }
 
   let yamlText: string | null = null;
   if (state === 'not-yaml-contract') {
     yamlText = 'not: [yaml\n';
-  } else if (state !== 'unreadable-contract' && contractPath !== null) {
+  } else if (
+    state === 'unreadable-contract' ||
+    state === 'unreadable-unit-goal-missing' ||
+    state === 'no-contract-path' ||
+    symlink !== null
+  ) {
+    yamlText = null;
+  } else if (contractPath !== null) {
     yamlText = JSON.stringify({
       version: 1,
       title: 'Issue #4875: t',
       goal,
       scope: yamlScope,
-      verify: { gates: yamlGates },
+      verify: yamlGates === null ? {} : { gates: yamlGates },
     });
   }
 
@@ -278,7 +454,7 @@ function waitFixture(state: string): WaitFixture {
       version: 1,
       title: 'Issue #4875: t',
       goal,
-      scope: baseScope,
+      scope: taskScope,
       verify: { gates, gateDefinitions: [] },
       autoYes: { mode: null, allowPromptTypes: [], denyPatterns: [] },
       success: { requireWorkEvidence: true, requireCommit: true, requireScopeClean: true },
@@ -290,6 +466,8 @@ function waitFixture(state: string): WaitFixture {
     task,
     yamlPath: contractPath,
     yamlText,
+    verifyYamlText,
+    symlink,
   };
 }
 
@@ -298,15 +476,30 @@ function runWaitScenario(state: string, withTask: boolean): WaitObservation {
   const worktree = path.join(dir, 'wt');
   const runDir = path.join(dir, 'runs');
   const home = path.join(dir, 'home');
-  fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+  fs.mkdirSync(path.join(worktree, '.commandmate'), { recursive: true });
   fs.mkdirSync(runDir, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
 
   const fixture = waitFixture(state);
-  if (fixture.yamlPath !== null && fixture.yamlText !== null) {
+  if (fixture.symlink) {
+    if (fixture.symlink.kind === 'file') {
+      fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+      const outside = path.join(dir, 'outside-contract.yaml');
+      fs.writeFileSync(outside, fixture.symlink.outsideYaml);
+      fs.symlinkSync(outside, path.join(worktree, fixture.yamlPath as string));
+    } else {
+      const outsideDir = path.join(dir, 'outside-tasks');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'issue-4875.yaml'), fixture.symlink.outsideYaml);
+      fs.symlinkSync(outsideDir, path.join(worktree, '.commandmate', 'tasks'), 'dir');
+    }
+  } else if (fixture.yamlPath !== null && fixture.yamlText !== null) {
     const file = path.join(worktree, fixture.yamlPath);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, fixture.yamlText);
+  }
+  if (fixture.verifyYamlText !== null) {
+    fs.writeFileSync(path.join(worktree, '.commandmate', 'verify.yaml'), fixture.verifyYamlText);
   }
 
   const errors: string[] = [];
@@ -333,6 +526,14 @@ function runWaitScenario(state: string, withTask: boolean): WaitObservation {
       if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([task]));
       if (args[0] === 'task' && args[1] === 'show') {
         taskShowArgs.push(args);
+        if (state === 'task-show-fail') return { status: 1, stdout: '', stderr: 'Error: task not found' };
+        if (state === 'task-show-bad-json') return ok('not json');
+        if (state === 'task-show-id-mismatch') {
+          return ok(JSON.stringify({ task: { ...task, id: 'another-task' }, lastVerificationRun: null }));
+        }
+        if (state === 'task-show-recovers' && taskShowArgs.length === 1) {
+          return { status: 1, stdout: '', stderr: 'HTTP 503' };
+        }
         return ok(JSON.stringify({ task, lastVerificationRun: null }));
       }
       if (args[0] === 'capture' && args.includes('--json')) {
@@ -396,6 +597,25 @@ defineTableTest<WaitObservation>({
         'unreadable-contract',
         'not-yaml-contract',
         'no-contract-path',
+        'omitted-gates-unit-missing',
+        'omitted-gates-no-unit-declared',
+        'empty-gates-vs-omitted',
+        'goal-marker-only',
+        'goal-marker-quoted',
+        'goal-placeholder',
+        'goal-unknown-kind',
+        'goal-empty-why',
+        'goal-valid-no-dash',
+        'mismatch-scope-trailing',
+        'mismatch-gates-whitespace',
+        'symlink-contract-outside',
+        'symlink-parent-outside',
+        'mismatch-deny',
+        'unreadable-unit-goal-missing',
+        'task-show-fail',
+        'task-show-bad-json',
+        'task-show-id-mismatch',
+        'task-show-recovers',
       ],
       neutral: 'consistent-unit-related',
       alike: [
@@ -403,12 +623,224 @@ defineTableTest<WaitObservation>({
           value: 'consistent-unit-goal-present',
           reason: 'positive control: a unit task with the reason line passes as a unit-related task does',
         },
+        {
+          value: 'omitted-gates-no-unit-declared',
+          reason: 'negative control: omitted gates do not select unit when verify.yaml does not declare it',
+        },
+        {
+          value: 'goal-valid-no-dash',
+          reason: 'positive control: the reason line without a leading dash passes',
+        },
       ],
     },
     call: { values: ['with-task', 'without-task'], neutral: 'with-task' },
   },
   oracle: waitOracle,
   run: (row: TableRow) => runWaitScenario(row.taskState as string, row.call === 'with-task'),
+});
+
+const BUSY_LOG =
+  "Error: A verification run is already in progress for 'wt-1' (run 7). Wait for it to finish, then retry.\n";
+const MUTEX_SKIP_LOG =
+  'Verifying: wt-1 (run 12)\nGATE lint PASS (exit=0, 30.0s)\n' +
+  'GATE unit-related SKIP (reason=mutex-wait waited=5400.0s) [contract]\nRESULT error\n';
+const PASS_LOG_13 = VERIFY_LOG.replace('(run 12)', '(run 13)');
+const MUTEX_RUN_VIEW = {
+  id: 12,
+  worktreeId: 'wt-1',
+  status: 'error',
+  startedAt: iso(5),
+  gates: [
+    {
+      gateId: 'lint',
+      status: 'passed',
+      logTail: 'ok\n[timing] queue=0.0s mutex=1.0s run=30.0s',
+      durationMs: 30_000,
+    },
+    {
+      gateId: 'unit-related',
+      status: 'skipped',
+      logTail: 'reason=mutex-wait waited=5400.0s\n[timing] queue=5.0s mutex=5400.0s run=0.0s',
+      durationMs: null,
+    },
+  ],
+};
+
+/** J1: one run through one of the five paths that start `verify --task`. */
+function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
+  const dir = tempDir('cm-full-unit-4875-j1-');
+  const worktree = path.join(dir, 'wt');
+  const runDir = path.join(dir, 'runs');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+
+  const baseScope = { allow: ['src/lib/a.ts'], deny: [] };
+  const writeContractFile = (scope: { allow: string[]; deny: string[] }) =>
+    fs.writeFileSync(
+      path.join(worktree, '.commandmate', 'tasks', 'issue-4875.yaml'),
+      JSON.stringify({
+        version: 1,
+        title: 'Issue #4875: t',
+        goal: GOAL_PLAIN,
+        scope,
+        verify: { gates: ['lint', 'typecheck', 'unit-related'] },
+      })
+    );
+  writeContractFile(baseScope);
+  const mutate = () => writeContractFile({ allow: ['src/lib/b.ts'], deny: [] });
+
+  const task: Record<string, unknown> = {
+    id: WAIT_TASK_ID,
+    cliToolId: 'claude',
+    instanceId: 'claude',
+    title: 'Issue #4875: t',
+    goal: GOAL_PLAIN,
+    contractPath: '.commandmate/tasks/issue-4875.yaml',
+    contract: {
+      version: 1,
+      title: 'Issue #4875: t',
+      goal: GOAL_PLAIN,
+      scope: baseScope,
+      verify: { gates: ['lint', 'typecheck', 'unit-related'], gateDefinitions: [] },
+      autoYes: { mode: null, allowPromptTypes: [], denyPatterns: [] },
+      success: { requireWorkEvidence: true, requireCommit: true, requireScopeClean: true },
+    },
+    createdAt: iso(-10),
+    status: 'running',
+  };
+
+  const errors: string[] = [];
+  const spawned: string[][] = [];
+  const taskShowArgs: string[][] = [];
+  let clock = T0;
+  let verifySpawns = 0;
+  let gitLogCalls = 0;
+  let mutatedDuringHeavy = false;
+
+  const deps = {
+    spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
+      spawned.push(args);
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      if (args[0] === 'wait') {
+        fs.writeFileSync(logFile, WAIT_LOG);
+        if (pathName === 'initial' && changed) mutate();
+        return 0;
+      }
+      verifySpawns += 1;
+      clock = Math.max(clock, T0 + verifySpawns * 10 * 60_000);
+      if (pathName === 'after-409' && verifySpawns === 1) {
+        fs.writeFileSync(logFile, BUSY_LOG);
+        if (changed) mutate();
+        return 99;
+      }
+      if (pathName === 'after-mutex' && verifySpawns === 1) {
+        fs.writeFileSync(logFile, MUTEX_SKIP_LOG);
+        if (changed) mutate();
+        return 99;
+      }
+      if (pathName === 'after-reverify' && verifySpawns === 1) {
+        fs.writeFileSync(logFile, VERIFY_LOG);
+        if (changed) mutate();
+        return 0;
+      }
+      fs.writeFileSync(logFile, verifySpawns === 1 ? VERIFY_LOG : PASS_LOG_13);
+      return 0;
+    },
+    run: (command: string, args: string[]) => {
+      const ok = (stdout: string) => ({ status: 0, stdout, stderr: '' });
+      if (command === 'git') {
+        const sub = args.slice(2);
+        if (sub[0] === 'rev-parse') return ok(`${HEAD}\n`);
+        if (sub[0] === 'log') {
+          gitLogCalls += 1;
+          return ok(`${pathName === 'after-reverify' && gitLogCalls === 1 ? iso(6) : iso(3)}\n`);
+        }
+        if (sub[0] === 'status') return ok('');
+        throw new Error(`unexpected git ${sub.join(' ')}`);
+      }
+      if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([task]));
+      if (args[0] === 'task' && args[1] === 'show') {
+        taskShowArgs.push(args);
+        return ok(JSON.stringify({ task, lastVerificationRun: null }));
+      }
+      if (args[0] === 'capture' && args.includes('--json')) {
+        return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
+      }
+      if (args[0] === 'auto-yes') return ok('');
+      if (args[0] === 'verify' && args[1] === 'show') {
+        const id = Number(args[2]);
+        if (id === 12 && pathName === 'after-mutex') return ok(JSON.stringify({ run: MUTEX_RUN_VIEW }));
+        return ok(
+          JSON.stringify({
+            run: { id, worktreeId: 'wt-1', status: 'passed', startedAt: iso(5) },
+          })
+        );
+      }
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    },
+    resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
+    sleep: () => {},
+    now: () => new Date(clock),
+    home,
+    log: () => {},
+    error: (line: string) => errors.push(line),
+    waitHeavy: () => {
+      if (pathName === 'after-heavy' && changed && !mutatedDuringHeavy) {
+        mutatedDuringHeavy = true;
+        mutate();
+      }
+    },
+  };
+
+  const exit = waitVerifyMain(
+    [
+      '--run-dir',
+      runDir,
+      '--issues',
+      '4875',
+      '--issue',
+      '4875',
+      '--wt',
+      'wt-1',
+      '--worktree',
+      worktree,
+      '--instance',
+      'claude',
+      '--task',
+      WAIT_TASK_ID,
+    ],
+    deps
+  );
+  const verifyArgs = spawned.find((args) => args[0] === 'verify') ?? null;
+  const taskFlag = verifyArgs === null ? -1 : verifyArgs.indexOf('--task');
+  return {
+    exit,
+    errors,
+    spawned,
+    taskShowArgs,
+    verifyTaskArg: taskFlag === -1 ? null : verifyArgs?.[taskFlag + 1] ?? null,
+  };
+}
+
+defineTableTest<WaitObservation>({
+  name: 'J1 every verify --task start is checked immediately before starting',
+  axes: {
+    path: {
+      values: ['initial', 'after-heavy', 'after-409', 'after-mutex', 'after-reverify'],
+      neutral: 'initial',
+      alike: [
+        {
+          value: 'after-heavy',
+          reason: 'the same observation as initial (match passes, change stops); the mutation happens during the heavy wait instead of the wait',
+        },
+      ],
+    },
+    outcome: { values: ['match', 'changed'], neutral: 'match' },
+  },
+  oracle: j1Oracle,
+  run: (row: TableRow) => runJ1Scenario(row.path as string, row.outcome === 'changed'),
 });
 
 // ----------------------------------------------------------------------------- invariants and docs
@@ -436,6 +868,86 @@ function ciMergeSection(): string[] {
   const rest = lines.slice(start + 1);
   const end = rest.findIndex((line) => line.startsWith('## '));
   return end === -1 ? rest : rest.slice(0, end);
+}
+
+/** J2: the rule sentence keeps the original words and names unitReason/6-1-1 within the byte cap. */
+function orchestrateDocObservation(): unknown {
+  const file = path.join(REPO, '.claude/commands/orchestrate.md');
+  const text = fs.readFileSync(file, 'utf8');
+  const marker = '`gates: [lint, typecheck, unit]`';
+  const idx = text.indexOf(marker);
+  let sentence = '';
+  if (idx !== -1) {
+    const start = text.lastIndexOf('。', idx) + 1;
+    const after = text.slice(idx);
+    const endRel = after.search(/\n(?:- |\n)/);
+    const end = endRel === -1 ? text.length : idx + endRel;
+    sentence = text.slice(start, end).replace(/\s*\n\s*/g, ' ').trim();
+  }
+  const required = [
+    'テストの共通設定・ヘルパーの変更',
+    '広い',
+    'rename',
+    'テスト全体',
+    '`gates: [lint, typecheck, unit]`',
+    '#2639',
+  ];
+  const size = fs.statSync(file).size;
+  return {
+    missing: required.filter((word) => !sentence.includes(word)),
+    unitReason: sentence.includes('unitReason') ? 'present' : 'missing',
+    sixOneOne: sentence.includes('6-1-1') ? 'present' : 'missing',
+    size: size <= 107974 ? '<=107974' : String(size),
+  };
+}
+
+function scopeCoversSetupSpec(scope: string[]): boolean {
+  return scope.some(
+    (pattern) =>
+      pattern === 'tests/setup.ts' ||
+      pattern === 'vitest.config.ts' ||
+      pattern === 'tests/helpers' ||
+      pattern === 'tests/helpers/' ||
+      pattern.startsWith('tests/helpers/') ||
+      pattern.includes('tests/helpers/**')
+  );
+}
+
+/** #4 work-plan example: the template's raw yaml must pass the tightened S7 line rule. */
+function workPlanExampleObservation(): unknown {
+  const source = fs.readFileSync(path.join(REPO, '.claude/commands/work-plan.md'), 'utf8');
+  const blocks = [...source.matchAll(/^```yaml\n([\s\S]*?)^```/gm)].map((match) => match[1]);
+  let parsed: ReturnType<typeof parseTaskContract> | null = null;
+  try {
+    parsed = parseTaskContract(blocks[0] ?? '', '.claude/commands/work-plan.md');
+  } catch {
+    parsed = null;
+  }
+  if (parsed === null) return { blocks: blocks.length, parsed: false };
+  const line =
+    parsed.goal
+      .split('\n')
+      .map((value) => value.trim())
+      .find((value) => /^(?:- )?【全体の unit】/.test(value)) ?? null;
+  const criterion = line !== null && line.endsWith('（ci-merge.md 6-1-1）') ? 'present' : 'missing';
+  const cleaned =
+    line === null ? null : line.replace(/（ci-merge\.md 6-1-1）$/, '').trim();
+  const match =
+    cleaned === null ? null : /^(?:- )?【全体の unit】(setup|rename|shared-meaning): (.+)$/.exec(cleaned);
+  const unitLine =
+    match !== null && match[2].trim() !== ''
+      ? { kind: match[1], why: 'nonempty' }
+      : { raw: line };
+  return {
+    blocks: blocks.length,
+    parsed: true,
+    version: parsed.version,
+    requireScopeClean: parsed.success.requireScopeClean,
+    gates: parsed.verify.gates,
+    scopeCoversSetup: scopeCoversSetupSpec(parsed.scope.allow),
+    unitLine,
+    criterion,
+  };
 }
 
 function runInvariant(invariant: string): unknown {
@@ -520,13 +1032,18 @@ function runInvariant(invariant: string): unknown {
       ),
     };
   }
+  if (invariant === 'J2') return orchestrateDocObservation();
+  if (invariant === 'WORK-PLAN') return workPlanExampleObservation();
   throw new Error(`unknown invariant ${invariant}`);
 }
 
 defineTableTest<unknown>({
-  name: 'I1〜I5 and S9 invariants',
+  name: 'I1〜I5, S9, J2 and the work-plan example',
   axes: {
-    invariant: { values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9'], neutral: 'I1' },
+    invariant: {
+      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', 'J2', 'WORK-PLAN'],
+      neutral: 'I1',
+    },
   },
   oracle: invariantOracle,
   run: (row: TableRow) => runInvariant(row.invariant as string),

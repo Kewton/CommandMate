@@ -31,6 +31,8 @@ const UNIT_REASON_MAPPING = 'unitReason: must be a mapping { kind, why }';
 const unitReasonKind = (got: unknown) =>
   `unitReason.kind: must be one of setup / rename / shared-meaning (got ${got})`;
 const UNIT_REASON_WHY = 'unitReason.why: the reason must be a non-empty string';
+const UNIT_REASON_WHY_SINGLE_LINE = 'unitReason.why: the reason must be a single line';
+const UNIT_REASON_UNKNOWN_KEY = 'unitReason.extra: unknown key (kind / why)';
 const UNIT_REASON_SETUP_SCOPE =
   'unitReason.kind: "setup" needs the scope to include tests/setup.ts, tests/helpers/** or vitest.config.ts (ci-merge.md 6-1-1)';
 
@@ -102,7 +104,51 @@ export function contractOracle(row: Record<string, unknown>): ContractObservatio
   return contractObservation(row.gates as string, row.reason as string, row.scope as string);
 }
 
-/** The incident configs (run 3922・3933 and run 3923's fixed unit-related config). */
+/** S1〜S5 edge cases from the review dispositions (#5, #6, #9, #12, #13). */
+export function edgeContractOracle(row: Record<string, unknown>): ContractObservation {
+  const fail = (problems: string[]): ContractObservation => ({
+    exit: 1,
+    problems,
+    unitLines: [],
+    decisionLines: [],
+    gateDefinitions: [],
+  });
+  const pass = (line: string): ContractObservation => ({
+    exit: 0,
+    problems: [],
+    unitLines: [line],
+    decisionLines: [line],
+    gateDefinitions: [],
+  });
+  switch (row.edge as string) {
+    case 'newline-why':
+      return fail([UNIT_REASON_WHY_SINGLE_LINE]);
+    case 'kind-object':
+      return fail([unitReasonKind('object')]);
+    case 'why-number':
+    case 'why-undefined':
+      return fail([UNIT_REASON_WHY]);
+    case 'unknown-key':
+      return fail([UNIT_REASON_UNKNOWN_KEY]);
+    case 'trimmed-why':
+      return pass(unitLine('rename', '理由'));
+    case 'brace-setup':
+    case 'globstar-setup':
+      return pass(unitLine('setup', 'テストの共通設定を変える'));
+    case 'unit-scope-near-miss':
+    case 'helpers-old-near-miss':
+    case 'setup-test-near-miss':
+      return fail([UNIT_REASON_SETUP_SCOPE]);
+    default:
+      throw new Error(`unknown edge ${String(row.edge)}`);
+  }
+}
+
+/**
+ * The incident configs (run 3922・3933 and run 3923's fixed unit-related config).
+ * #15: these are models of the gates and scope, not copies of tasks.contract_json;
+ * L2 checked the comparison against the real tasks 75ec73ad・ebd506dd・0ef09042.
+ */
 export function incidentOracle(row: Record<string, unknown>): ContractObservation {
   const incident = row.incident as string;
   if (incident === 'run-3922') return contractObservation('unit', 'none', 'scripts');
@@ -119,6 +165,8 @@ export const TASK_SHOW_ARGS = ['task', 'show', WAIT_TASK_ID, '--json'];
 export const CONTRACT_CHANGED_MESSAGE = '契約のファイルが task の作成の後に変わった。task を作り直して verify';
 const UNIT_GOAL_MISSING_MESSAGE =
   'wait-verify: task t-4875: gates に unit があるが goal に「【全体の unit】」が無い。task を作り直して verify (ci-merge.md 6-1-1)';
+const TASK_UNREADABLE_MESSAGE =
+  'wait-verify: task t-4875: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify';
 
 export const waitNote = (path: string) =>
   `wait-verify: note: task t-4875: contractPath (${path}) を照らせない（無い・読めない・yaml でない）— 契約のファイルを比べずに verify する`;
@@ -135,40 +183,50 @@ function waitObservation(state: string, call: string): WaitObservation {
       verifyTaskArg: WAIT_TASK_ID,
     };
   }
+  const mismatch = (detail: string): WaitObservation => ({
+    exit: 2,
+    errors: [mismatchMessage(detail)],
+    spawned: [WAIT_ARGS],
+    taskShowArgs: [TASK_SHOW_ARGS],
+    verifyTaskArg: null,
+  });
+  const s7Stop = (): WaitObservation => ({
+    exit: 2,
+    errors: [UNIT_GOAL_MISSING_MESSAGE],
+    spawned: [WAIT_ARGS],
+    taskShowArgs: [TASK_SHOW_ARGS],
+    verifyTaskArg: null,
+  });
   if (state === 'mismatch-gates-3923') {
-    return {
-      exit: 2,
-      errors: [
-        mismatchMessage(
-          'verify.gates task=["lint","typecheck","unit"] file=["lint","typecheck","unit-related"]'
-        ),
-      ],
-      spawned: [WAIT_ARGS],
-      taskShowArgs: [TASK_SHOW_ARGS],
-      verifyTaskArg: null,
-    };
+    return mismatch('verify.gates task=["lint","typecheck","unit"] file=["lint","typecheck","unit-related"]');
   }
   if (state === 'mismatch-scope') {
-    return {
-      exit: 2,
-      errors: [
-        mismatchMessage(
-          'scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/b.ts"],"deny":[]}'
-        ),
-      ],
-      spawned: [WAIT_ARGS],
-      taskShowArgs: [TASK_SHOW_ARGS],
-      verifyTaskArg: null,
-    };
+    return mismatch('scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/b.ts"],"deny":[]}');
   }
-  if (state === 'unit-goal-missing') {
-    return {
-      exit: 2,
-      errors: [UNIT_GOAL_MISSING_MESSAGE],
-      spawned: [WAIT_ARGS],
-      taskShowArgs: [TASK_SHOW_ARGS],
-      verifyTaskArg: null,
-    };
+  if (state === 'mismatch-scope-trailing') {
+    return mismatch('scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/a.ts "],"deny":[]}');
+  }
+  if (state === 'mismatch-gates-whitespace') {
+    return mismatch('verify.gates task=["lint","typecheck","unit"] file=["lint","typecheck","unit "]');
+  }
+  if (state === 'mismatch-deny') {
+    return mismatch(
+      'scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/a.ts"],"deny":["src/lib/b.ts"]}'
+    );
+  }
+  if (state === 'empty-gates-vs-omitted') {
+    return mismatch('verify.gates task=[] file=null');
+  }
+  if (
+    state === 'unit-goal-missing' ||
+    state === 'omitted-gates-unit-missing' ||
+    state === 'goal-marker-only' ||
+    state === 'goal-marker-quoted' ||
+    state === 'goal-placeholder' ||
+    state === 'goal-unknown-kind' ||
+    state === 'goal-empty-why'
+  ) {
+    return s7Stop();
   }
   if (
     state === 'unreadable-contract' ||
@@ -189,6 +247,43 @@ function waitObservation(state: string, call: string): WaitObservation {
       verifyTaskArg: WAIT_TASK_ID,
     };
   }
+  if (state === 'symlink-contract-outside' || state === 'symlink-parent-outside') {
+    return {
+      exit: 0,
+      errors: [waitNote('.commandmate/tasks/issue-4875.yaml')],
+      spawned: [WAIT_ARGS, VERIFY_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS],
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
+  if (state === 'unreadable-unit-goal-missing') {
+    return {
+      exit: 2,
+      errors: [waitNote('.commandmate/tasks/missing-4875.yaml'), UNIT_GOAL_MISSING_MESSAGE],
+      spawned: [WAIT_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS],
+      verifyTaskArg: null,
+    };
+  }
+  if (state === 'task-show-fail' || state === 'task-show-bad-json' || state === 'task-show-id-mismatch') {
+    // Three attempts, matching START_TASK_ATTEMPTS used for the task list.
+    return {
+      exit: 2,
+      errors: [TASK_UNREADABLE_MESSAGE],
+      spawned: [WAIT_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: null,
+    };
+  }
+  if (state === 'task-show-recovers') {
+    return {
+      exit: 0,
+      errors: [],
+      spawned: [WAIT_ARGS, VERIFY_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
   return {
     exit: 0,
     errors: [],
@@ -201,6 +296,53 @@ function waitObservation(state: string, call: string): WaitObservation {
 /** S6〜S8 over the task state × `--task` presence. */
 export function waitOracle(row: Record<string, unknown>): WaitObservation {
   return waitObservation(row.taskState as string, row.call as string);
+}
+
+/**
+ * J1: every path that starts `verify --task` (initial, after the heavy wait,
+ * 409 resend, mutex requeue, confirmCompletion re-verification) checks the same
+ * comparison immediately before starting. A change leaves that turn's verify
+ * unstarted (exit 2); a match shows one `task show` before the start.
+ */
+export function j1Oracle(row: Record<string, unknown>): WaitObservation {
+  const path = row.path as string;
+  const changed = row.outcome === 'changed';
+  const mismatch = [mismatchMessage('scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/b.ts"],"deny":[]}')];
+  if (path === 'initial' || path === 'after-heavy') {
+    return changed
+      ? {
+          exit: 2,
+          errors: mismatch,
+          spawned: [WAIT_ARGS],
+          taskShowArgs: [TASK_SHOW_ARGS],
+          verifyTaskArg: null,
+        }
+      : {
+          exit: 0,
+          errors: [],
+          spawned: [WAIT_ARGS, VERIFY_ARGS],
+          taskShowArgs: [TASK_SHOW_ARGS],
+          verifyTaskArg: WAIT_TASK_ID,
+        };
+  }
+  if (path === 'after-409' || path === 'after-mutex' || path === 'after-reverify') {
+    return changed
+      ? {
+          exit: 2,
+          errors: mismatch,
+          spawned: [WAIT_ARGS, VERIFY_ARGS],
+          taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+          verifyTaskArg: WAIT_TASK_ID,
+        }
+      : {
+          exit: 0,
+          errors: [],
+          spawned: [WAIT_ARGS, VERIFY_ARGS, VERIFY_ARGS],
+          taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+          verifyTaskArg: WAIT_TASK_ID,
+        };
+  }
+  throw new Error(`unknown J1 path ${path}`);
 }
 
 // ----------------------------------------------------------------------------- invariants and docs
@@ -235,6 +377,19 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       return { taskShowArgs: [TASK_SHOW_ARGS], verifyTaskArg: WAIT_TASK_ID };
     case 'S9':
       return { generationLines: [DOC_GENERATION_LINE], waitVerifyLines: [DOC_WAIT_VERIFY_LINE] };
+    case 'J2':
+      return { missing: [], unitReason: 'present', sixOneOne: 'present', size: '<=107974' };
+    case 'WORK-PLAN':
+      return {
+        blocks: 1,
+        parsed: true,
+        version: 1,
+        requireScopeClean: true,
+        gates: ['lint', 'typecheck', 'unit'],
+        scopeCoversSetup: true,
+        unitLine: { kind: 'setup', why: 'nonempty' },
+        criterion: 'present',
+      };
     default:
       throw new Error(`unknown invariant ${String(row.invariant)}`);
   }
