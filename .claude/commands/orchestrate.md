@@ -411,8 +411,7 @@ node scripts/orchestrate/contract.mjs generate \
 - `verify.gates` を絞ると**絞ったゲートしか裁定しない**。`unit-related` は、変更に関係するテストと、
   リポジトリのファイルを読むテストだけを実行する（`scripts/run-related-unit-tests.mjs`。import されない
   ファイルが変わってもテスト全体に切り替わらない。#4467）。テスト全体の合否は CI の `Unit Tests` で見るので、
-  `unit-related` で裁定した PR は 6-2 の例外に従う。テストの共通設定・ヘルパーの変更や広い範囲の rename
-  など、テスト全体が必要な Issue では `gates: [lint, typecheck, unit]` にする（#2639）。
+  `unit-related` で裁定した PR は 6-2 の例外に従う。共通設定・ヘルパーや広い rename で全体が要る Issue は `gates: [lint, typecheck, unit]`と`unitReason`（kind・why。ci-merge.md 6-1-1）が要る（#2639）。
 - **`.sh` を触る Issue**（`scope.allow` に `.sh` が入りうる。`scripts/**` など）では、`gates` に `lint-sh` を足す
   （例: `gates: [lint, lint-sh, typecheck, unit-related]`）。`lint-sh` は `.sh` の変更が無ければ何もせず合格するので、
   迷ったら足してよい。`lint` は ESLint だけで、shellcheck（CI の Lint ジョブの `npm run lint:sh`）は見ない（#3478）。

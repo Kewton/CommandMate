@@ -169,6 +169,8 @@ goal: |
   - [ ] `src/types/theme.ts` に Theme 型を追加し、既定を light とする
   - [ ] ヘッダのトグルでテーマが切り替わり、リロード後も選択が保持される
   - [ ] 単体テストを追加し、既存分を含めて `npm run test:unit` が通る
+  【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）
+  （既定は unit-related、unit は 6-1-1 の 3 条件のときだけ）
 scope:
   # worktree ルートからの相対 glob。ディレクトリを書けば配下すべてが対象。
   allow:
@@ -179,6 +181,7 @@ scope:
   deny: []
 verify:
   # キーごと省略すると全ゲート。絞るときは理由をこのコメントに書く。
+  # contract.mjs の設定では unitReason: { kind, why }
   gates: [lint, typecheck, unit]
 ```
 
