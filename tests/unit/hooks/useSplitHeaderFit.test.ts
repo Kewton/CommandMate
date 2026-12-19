@@ -25,9 +25,10 @@ import {
 } from '@/hooks/useSplitHeaderFit';
 
 /**
- * 負荷の最適化（広げる間の失敗幅の記憶・MO の「同じなら描かない」・4 分割の
- * flushSync のまとめ）は #4892（計測を先にする）に分けた。ここでは正しさだけを
- * 守る。U5・U6・U7 は #4892 へ移してこのファイルから外した。
+ * 負荷の最適化のうち r6 で足したもの（広げる間の「失敗した幅に要った幅を足す」
+ * 抑え・MO の「同じなら描かない」・4 分割の flushSync のまとめ）は #4892（計測を
+ * 先にする）に分けた。ここでは正しさだけを守る。U5・U6・U7 は #4892 へ移して
+ * このファイルから外した。広げる間の失敗した幅だけによる抑えは r5 のまま残る。
  */
 
 const OP_WIDTHS: Record<SplitHeaderOperation, number> = {
@@ -727,8 +728,10 @@ describe('[#4873 r6] readable floor measurement (INV-F\')', () => {
 /**
  * Issue #4873 r7 (review close2 disposition): font-only and DOM-only shrinks
  * must reopen hidden operations even when contentKey and width do not change.
- * The load optimisations (failed-width memory, same-snapshot MO skip, pane
- * batching) and U5-U7 were split out to #4892; here correctness only.
+ * The load optimisations added in r6 (the failed-width-plus-needed-width
+ * reveal guard, same-snapshot MO skip, pane batching) and U5-U7 were split
+ * out to #4892; here correctness only. The r5 failed-width-only reveal guard
+ * stays.
  */
 describe('[#4873 r7] font-only and DOM-only content changes', () => {
   function fontEnvironment() {
