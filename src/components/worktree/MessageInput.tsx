@@ -366,11 +366,6 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
  * between the floor and the caller's bound, as the percentage `PaneResizer`
  * reports. Auto-grow and an unmeasured bound report the floor's 0.
  */
-/** Set a ref's current value (Issue #4877 r2: the new mark-alignment points keep the memory write points' count). */
-function setRefValue<T>(ref: { current: T }, value: T): void {
-  ref.current = value;
-}
-
 function composerHeightPercent(height: number | null, maxHeight: number | null | undefined): number {
   if (height === null || maxHeight === null || maxHeight === undefined) return 0;
   const span = maxHeight - COMPOSER_MIN_HEIGHT_PX;
@@ -430,7 +425,9 @@ interface OwnDraftWrite {
   conflict: boolean;
   conflictText: string | null;
   writtenText: string | null;
+  noChange: boolean;
   sendMark: SendUnknownMark | null;
+  sendEntries: SendUnknownEntry[];
 }
 
 export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved, paneUnknownMarks = false }: MessageInputProps) {
@@ -510,9 +507,16 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const onShortUnknown = () => {
       shortUnknown = true;
     };
-    const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string; writtenText?: string; sendMark?: SendUnknownMark | null } = {
-      written: false,
-    };
+    const outcome: {
+      written: boolean;
+      marks?: RetargetStoreRead;
+      conflict?: boolean;
+      conflictText?: string;
+      writtenText?: string;
+      noChange?: boolean;
+      sendMark?: SendUnknownMark | null;
+      sendEntries?: SendUnknownEntry[];
+    } = { written: false };
     const result = writeRetarget(key, op, { onShortUnknown, outcome });
     notifyRetargetWrite(result, shortUnknown);
     return {
@@ -522,7 +526,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       conflict: outcome.conflict === true,
       conflictText: outcome.conflictText ?? null,
       writtenText: outcome.writtenText ?? null,
+      noChange: outcome.noChange === true,
       sendMark: outcome.sendMark ?? null,
+      sendEntries: outcome.sendEntries ?? [],
     };
   }, [notifyRetargetWrite]);
 
@@ -722,6 +728,21 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     if (releasedUnknownRef.current.get(key)?.has(generation) ?? false) return;
     retargetUnknownRef.current = { key, generation };
   }, [heldUnknownOf]);
+  // Issue #4877 r3 (INV-4'/r2 P3): align the marks the input holds with the stored value read for it (W7,
+  // the band's load, the pagehide alignment) — one point for both refs (the 4604 count grows by 1 each).
+  const alignHeldMarks = useCallback((key: string, marks: RetargetStoreRead | undefined, sendMark: SendUnknownMark | null): void => {
+    const tags = marks?.kind === 'list' || marks?.kind === 'unknown' ? marks.tags : [];
+    retargetTagsRef.current = { key, tags };
+    const nextUnknown =
+      marks?.kind === 'unknown'
+        ? { key, generation: marks.generation }
+        : retargetUnknownRef.current?.key === key
+          ? null
+          : retargetUnknownRef.current;
+    retargetUnknownRef.current = nextUnknown;
+    holdMarks(key, marks);
+    setUnknownMark(sendMark);
+  }, [holdMarks]);
   // Issue #4535 r5 (review H1・P3-6): why the fence answered `unknown` on the awaited road — shown
   // with the unknown notice of that draft.
   const [unknownReason, setUnknownReason] = useState<{ key: string; text: string; reason: string } | null>(null);
@@ -887,8 +908,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * once that write went in (a write that throws leaves the text and its marks stored). What the value still
    * says "unknown" for (a generation born after its question, N-7) is held (記憶は値から).
    */
-  const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null, guard = false): { removed: boolean; conflict: boolean; conflictText: string | null; marks?: RetargetStoreRead; sendMark: SendUnknownMark | null } => {
-    const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string; sendMark?: SendUnknownMark | null } = { written: false };
+  const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null, guard = false): { removed: boolean; conflict: boolean; conflictText: string | null; marks?: RetargetStoreRead; sendMark: SendUnknownMark | null; sendEntries: SendUnknownEntry[] } => {
+    const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string; sendMark?: SendUnknownMark | null; sendEntries?: SendUnknownEntry[] } = { written: false };
     writeRetarget(key, { kind: 'sent', ids, seen, ...(guard ? { guard: 'known' as const } : {}) }, { outcome });
     if (!outcome.written) {
       return {
@@ -897,6 +918,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         conflictText: outcome.conflictText ?? null,
         marks: outcome.marks,
         sendMark: outcome.sendMark ?? null,
+        sendEntries: outcome.sendEntries ?? [],
       };
     }
     storedTextRef.current = { key, text: '' };
@@ -918,7 +940,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     // The sent text is gone: of the value left, only its "unknown" (the tags of another composer stay its).
     const left = outcome.marks;
     if (left?.kind === 'unknown') holdMarks(key, { kind: 'unknown', generation: left.generation, tags: [] });
-    return { removed: true, conflict: false, conflictText: null, marks: outcome.marks, sendMark: null };
+    return { removed: true, conflict: false, conflictText: null, marks: outcome.marks, sendMark: null, sendEntries: outcome.sendEntries ?? [] };
   }, [holdMarks]);
   /** Issue #4535 r7: a tag for this composer's draft `key` — kept in its state (if shown) and stored. */
   const keepRetargetTag = useCallback((key: string, tag: RetargetTag) => {
@@ -936,7 +958,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * S13 (記憶は値から): the marks the value holds after it are held (a write over what could not be read, or
    * the short value, makes an "unknown" this composer would not know otherwise — R2).
    */
-  const writeDraftText = useCallback((key: string, text: string | null, guard?: 'known' | 'known-append'): OwnDraftWrite => {
+  const saveHeldDraft = useCallback((key: string, text: string | null, guard?: 'known' | 'known-append' | 'band'): OwnDraftWrite => {
     const held = retargetTagsRef.current;
     const outcome = writeRetargetTold(key, {
       kind: 'save',
@@ -950,8 +972,6 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     holdMarks(key, outcome.marks);
     return outcome;
   }, [writeRetargetTold, heldUnknownOf, holdMarks]);
-  const writeDraftSave = useCallback((key: string, text: string | null, guard?: 'known' | 'known-append'): OwnDraftWrite => writeDraftText(key, text, guard), [writeDraftText]);
-  const saveHeldDraft = useCallback((key: string, text: string | null, guard?: 'known' | 'known-append'): OwnDraftWrite => writeDraftSave(key, text, guard), [writeDraftSave]);
   /**
    * Issue #4604 S13 (本文を黙って消さない): the text to save under `key`. When this composer's restore of
    * `key` could not read the store, the store is read again first: once it reads, what it holds comes
@@ -1080,7 +1100,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // scope drops it as before, and an unmount writes nothing on either. Issue #4604: a write that
       // fails says so (the text is gone).
       const saved = saveHeldDraft(pendingSave.key, textToSave(pendingSave.key, pendingSave.message).text, 'known-append');
-      const written = saved.written;
+      const written = saved.written || saved.noChange;
       if (!written) notify(t(PREVIOUS_DRAFT_NOT_SAVED_KEY), 'warning');
       // r4 (P1-6): the tile hears it before its own effect moves that draft (a child's effects run first).
       onPreviousDraftSaved?.(pendingSave.key, written);
@@ -1236,14 +1256,12 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       const pendingSave = pendingDraftSaveRef.current;
       pendingDraftSaveRef.current = null;
       if (!pendingSave) return;
-      // Issue #4877 r2 (INV-9): while this key's band is up, W1 writes nothing (whatever another tab
-      // puts in the store). INV-3 wins when the store is readable and empty: close the band and write.
+      // Issue #4877 r3 (INV-9/H2): the band's keep/close and the write are decided in the road's one read
+      // (`guard: 'band'`): a non-empty or unreadable store keeps the band and writes nothing; a readable
+      // empty store lets this input be written and closes the band. While in the band, the input's text
+      // is passed as it is (not null from a stale storedTextRef).
       const band = draftConflictRef.current;
-      if (band !== null && band.key === pendingSave.key) {
-        const current = readDraft(pendingSave.key);
-        if (!current.textKnown || current.text !== '') return;
-        setDraftConflict((cur) => (cur && cur.key === pendingSave.key ? null : cur));
-      }
+      const inBand = band !== null && band.key === pendingSave.key;
       // Issue #4604 S13: one write — the text with the marks this composer holds. The text it last read or
       // wrote stays as stored (§1.6).
       const synced = storedTextRef.current;
@@ -1252,16 +1270,30 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         // The draft reads again: the composer shows what the store kept, then what was typed.
         setDraftUnreadableKey((key) => (key === pendingSave.key ? null : key));
         if (save.text !== pendingSave.message) setDraft((prev) => (prev.key === pendingSave.key ? { key: pendingSave.key, text: save.text } : prev));
-        const saved = saveHeldDraft(pendingSave.key, save.text, 'known');
-        if (saved.conflict && saved.conflictText !== null) setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
+        const saved = saveHeldDraft(pendingSave.key, save.text, inBand ? 'band' : 'known');
+        if (inBand) {
+          if (saved.written) setDraftConflict(null);
+          else if (saved.conflict && saved.conflictText !== null) setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
+        } else if (saved.conflict && saved.conflictText !== null) {
+          setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
+        }
         return;
       }
       const saved = saveHeldDraft(
         pendingSave.key,
-        synced.key === pendingSave.key && synced.text === pendingSave.message ? null : pendingSave.message,
-        'known',
+        inBand
+          ? pendingSave.message
+          : synced.key === pendingSave.key && synced.text === pendingSave.message
+            ? null
+            : pendingSave.message,
+        inBand ? 'band' : 'known',
       );
-      if (saved.conflict && saved.conflictText !== null) setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
+      if (inBand) {
+        if (saved.written) setDraftConflict(null);
+        else if (saved.conflict && saved.conflictText !== null) setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
+      } else if (saved.conflict && saved.conflictText !== null) {
+        setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
+      }
     }, 500);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft]);
@@ -1278,28 +1310,40 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const marks = heldMarksOf(key, now.marks);
     adoptKnownDraftText(key, storedText, 'load');
     storedTextRef.current = { key, text: storedText };
-    const tags = marks.kind === 'list' || marks.kind === 'unknown' ? marks.tags : [];
-    setRefValue(retargetTagsRef, { key, tags });
-    if (marks.kind === 'unknown') setRefValue(retargetUnknownRef, { key, generation: marks.generation });
-    else if (retargetUnknownRef.current?.key === key) setRefValue(retargetUnknownRef, null);
-    setUnknownMark(now.sendMark);
+    setPaneMarks({ key, entries: now.sendEntries.filter((entry) => entry.via === 'pane') });
+    alignHeldMarks(key, marks, now.sendMark);
     setDraft((prev) => (prev.key === key ? { key, text: storedText } : prev));
     setDraftUnreadableKey((current) => (current === key ? null : current));
     if (unreadableKeyRef.current === key) unreadableKeyRef.current = null;
+    draftConflictRef.current = null;
     setDraftConflict(null);
-  }, [draftConflict]);
+  }, [draftConflict, alignHeldMarks]);
   const overwriteConflictDraft = useCallback(() => {
     if (!draftConflict) return;
     const { key } = draftConflict;
     if (draftKeyRef.current !== key) return;
     const text = draft.key === key ? draft.text : '';
-    const outcome = writeDraftSave(key, text);
+    const outcome = saveHeldDraft(key, text);
     if (outcome.written) {
       setDraftUnreadableKey((current) => (current === key ? null : current));
       if (unreadableKeyRef.current === key) unreadableKeyRef.current = null;
+      draftConflictRef.current = null;
       setDraftConflict(null);
     }
-  }, [draftConflict, draft, writeDraftSave]);
+  }, [draftConflict, draft, saveHeldDraft]);
+  // Issue #4877 r3: show the stored text O the composer adopted (W7's collision, the pagehide alignment) —
+  // the same state, marks and pane entries from the same read.
+  const showStoredDraft = useCallback((key: string, storedText: string, marks: RetargetStoreRead | undefined, sendMark: SendUnknownMark | null, entries: readonly SendUnknownEntry[]): void => {
+    adoptKnownDraftText(key, storedText, 'show');
+    storedTextRef.current = { key, text: storedText };
+    setDraft((prev) => (prev.key === key ? { key, text: storedText } : prev));
+    setDraftConflict((current) => (current && current.key === key ? null : current));
+    draftConflictRef.current = null;
+    setDraftUnreadableKey((current) => (current === key ? null : current));
+    if (unreadableKeyRef.current === key) unreadableKeyRef.current = null;
+    setPaneMarks({ key, entries: entries.filter((entry) => entry.via === 'pane') });
+    alignHeldMarks(key, marks, sendMark);
+  }, [alignHeldMarks]);
 
   /** The draft was sent: forget it (and any save still waiting, so it is not written back). */
   // Issue #4604 S13: one write — the text, its #4503 mark and the marks the send lets go. Returns whether
@@ -1310,23 +1354,10 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     pendingDraftSaveRef.current = null;
     const result = releaseSentTags(draftKey, ids, seen, guard);
     if (result.conflict && result.conflictText !== null) {
-      // Issue #4877 r2 (W7): `sent` was not written — O and its marks stay. The composer is cleared as
-      // usual and shows O; what this page last saw is O. The band closes and a failed restore read is
-      // resolved (O is shown, not appended to again by textToSave). The input's marks are O's marks,
-      // from the same read.
-      const storedText = result.conflictText;
-      adoptKnownDraftText(draftKey, storedText, 'show');
-      storedTextRef.current = { key: draftKey, text: storedText };
-      setDraft((prev) => (prev.key === draftKey ? { key: draftKey, text: storedText } : prev));
-      setDraftConflict((current) => (current && current.key === draftKey ? null : current));
-      setDraftUnreadableKey((current) => (current === draftKey ? null : current));
-      if (unreadableKeyRef.current === draftKey) unreadableKeyRef.current = null;
-      const tags = result.marks?.kind === 'list' || result.marks?.kind === 'unknown' ? result.marks.tags : [];
-      setRefValue(retargetTagsRef, { key: draftKey, tags });
-      if (result.marks?.kind === 'unknown') setRefValue(retargetUnknownRef, { key: draftKey, generation: result.marks.generation });
-      else if (retargetUnknownRef.current?.key === draftKey) setRefValue(retargetUnknownRef, null);
-      holdMarks(draftKey, result.marks);
-      setUnknownMark(result.sendMark);
+      // Issue #4877 r2/r3 (W7): `sent` was not written — O and its marks stay. The composer is cleared as
+      // usual and shows O; the band closes, a failed restore read is resolved, and the input's marks and
+      // pane entries are O's, from the same read.
+      showStoredDraft(draftKey, result.conflictText, result.marks, result.sendMark, result.sendEntries);
       setConfirmedForBoth(null);
       return result.removed;
     }
@@ -1334,18 +1365,24 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     setUnknownMark(null);
     setConfirmedForBoth(null);
     return result.removed;
-  }, [draftKey, setConfirmedForBoth, releaseSentTags, holdMarks]);
+  }, [draftKey, setConfirmedForBoth, releaseSentTags, showStoredDraft]);
 
-  // Issue #4877 r2 (INV-9 × H3): unmount and pagehide flush the band's latest typed text into the store
-  // with the same addition as W2 (INV-8'), without changing the store's shape.
+  // Issue #4877 r2/r3 (INV-9 × H3): unmount and pagehide flush the band's latest typed text into the store
+  // with the same addition as W2 (INV-8'), without changing the store's shape. When the write went in,
+  // the state follows the written whole (band closed, input = written whole, known = whole, pending and
+  // W1 timer cleared); a write that did not go in leaves the state to try again later.
   const flushBandDraft = useCallback(() => {
     const band = draftConflictRef.current;
     if (!band) return;
     const current = draftRef.current;
     if (current.key !== band.key) return;
-    draftConflictRef.current = null;
-    writeDraftText(band.key, current.text, 'known-append');
-  }, [writeDraftText]);
+    const saved = saveHeldDraft(band.key, current.text, 'known-append');
+    if (!saved.written || saved.writtenText === null) return;
+    if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
+    draftSaveTimerRef.current = null;
+    pendingDraftSaveRef.current = null;
+    showStoredDraft(band.key, saved.writtenText, saved.marks, saved.sendMark, saved.sendEntries);
+  }, [saveHeldDraft, showStoredDraft]);
   const flushBandDraftRef = useRef(flushBandDraft);
   flushBandDraftRef.current = flushBandDraft;
   useEffect(() => {

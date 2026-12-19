@@ -308,7 +308,7 @@ export type DraftOp =
       tags: readonly RetargetTag[];
       unknown: string | null;
       seen?: boolean;
-      guard?: 'known' | 'known-append';
+      guard?: 'known' | 'known-append' | 'band';
     }
   /**
    * A composer sent its draft: the text and the #4503 mark go; the marks its send lets go (as `release`).
@@ -389,7 +389,9 @@ export interface RetargetEnv {
    * page's mark, as an "unknown") — what the composer that wrote holds from it (記憶は値から, S13).
    * Issue #4877: `conflict` — a guarded replacement write found a non-empty readable stored text the page
    * did not know (no write unless the op's guard appends); `conflictText` — that stored text;
-   * `writtenText` — the text the value holds after an actual write.
+   * `writtenText` — the text the value holds after an actual write; `noChange` — a guarded W2 had no
+   * difference to add (success with no write); `sendMark` / `sendEntries` — the marks and "did it arrive?"
+   * entries of the same read (for the composer's display).
    */
   outcome?: {
     written: boolean;
@@ -397,7 +399,9 @@ export interface RetargetEnv {
     conflict?: boolean;
     conflictText?: string;
     writtenText?: string;
+    noChange?: boolean;
     sendMark?: SendUnknownMark | null;
+    sendEntries?: SendUnknownEntry[];
   };
 }
 
@@ -839,36 +843,64 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
   outcome.conflict = false;
   outcome.conflictText = undefined;
   outcome.writtenText = undefined;
+  outcome.noChange = false;
   const prev = readDraft(draftKey, { storage });
   /** The marks after the call (`read`: what the value holds), with this page's mark. */
   const after = (read: RetargetStoreRead): void => {
     outcome.marks = heldMarksOf(draftKey, read, { unstorable });
   };
   after(prev.marks);
+  outcome.sendMark = prev.sendMark;
+  outcome.sendEntries = prev.sendEntries;
   // Issue #4877: a guarded replacement write checks the stored text against the one text this page knows
   // (read in this same call). A non-empty readable stored text that differs is a collision: no write,
-  // unless the guard appends this composer's text after the stored one (W2).
+  // unless the guard appends this composer's text after the stored one (W2). Issue #4877 r3: the band's
+  // guard (`band`) decides the band's keep/close and the write in this same read: an unreadable or
+  // non-empty stored text keeps the band (no write); a readable empty store lets the write go (INV-3).
   const known = knownText.get(draftKey);
   const guard = op.kind === 'save' || op.kind === 'sent' ? op.guard : undefined;
-  const conflict =
-    guard !== undefined &&
-    prev.textKnown &&
-    prev.text !== '' &&
-    known !== undefined &&
-    prev.text !== known &&
-    (op.kind === 'sent' || (op.kind === 'save' && op.text !== null));
+  const bandGuard = op.kind === 'save' && guard === 'band';
+  const conflict = bandGuard
+    ? !prev.textKnown || prev.text !== ''
+    : guard !== undefined &&
+      prev.textKnown &&
+      prev.text !== '' &&
+      known !== undefined &&
+      prev.text !== known &&
+      (op.kind === 'sent' || (op.kind === 'save' && op.text !== null));
   const appendOnConflict = conflict && op.kind === 'save' && guard === 'known-append' && op.text !== null;
   let conflictAdded = '';
+  let conflictAsIs = false;
   if (conflict) {
     outcome.conflict = true;
     outcome.conflictText = prev.text;
     outcome.sendMark = prev.sendMark;
+    outcome.sendEntries = prev.sendEntries;
     if (appendOnConflict && op.kind === 'save' && op.text !== null) {
-      // Issue #4877 r2 (INV-8'): add only the part this page added to its known text (the rest of
-      // op.text after known, leading whitespace trimmed); otherwise the whole op.text. No addition: no write.
-      conflictAdded = known !== undefined && op.text.startsWith(known) ? op.text.slice(known.length).trimStart() : op.text;
-      if (conflictAdded === '') {
+      // Issue #4877 r3 (INV-8' PM decision):
+      // (i) typed contains the current stored text as a whole segment → write typed as it is;
+      // (ii) typed starts with known at a boundary (known === '', end, or whitespace right after known)
+      //      → add only the difference after known;
+      // (iii) otherwise → add the whole typed text (never lose the person's text).
+      const typed = op.text;
+      const stored = prev.text;
+      const at = stored === '' ? -1 : typed.indexOf(stored);
+      const containsStored =
+        at >= 0 &&
+        (at === 0 || /\s/.test(typed[at - 1]!)) &&
+        (at + stored.length === typed.length || /\s/.test(typed[at + stored.length]!));
+      if (containsStored) {
+        conflictAsIs = true;
+      } else if (known !== undefined && typed.startsWith(known)) {
+        const boundary = known === '' || typed.length === known.length || /\s/.test(typed[known.length]!);
+        conflictAdded = boundary ? typed.slice(known.length).trimStart() : typed;
+      } else {
+        conflictAdded = typed;
+      }
+      if (!conflictAsIs && conflictAdded === '') {
+        // Nothing this page added: success with no write (not a write failure — Issue #4877 r3 Y7).
         outcome.written = false;
+        outcome.noChange = true;
         after(prev.marks);
         return 'stored';
       }
@@ -897,7 +929,9 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
             ? appendDraftText(prev.text, op.text)
             : prev.text;
   const prevSendMarks = prev.sendEntries;
-  if (appendOnConflict && op.kind === 'save' && op.text !== null) text = appendDraftText(prev.text, conflictAdded);
+  if (appendOnConflict && op.kind === 'save' && op.text !== null) {
+    text = conflictAsIs ? op.text : appendDraftText(prev.text, conflictAdded);
+  }
   // Issue #4638: a send lets go the awaited road's mark (the text it was) — the pane's entries stay
   // (they wait for their own delivery, A → B → A).
   const sendMark =

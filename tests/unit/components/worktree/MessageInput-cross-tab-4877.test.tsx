@@ -327,18 +327,18 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
 
   // Count method: comments are stripped (stripComments), then each identifier is counted as
   // `\b<name>\s*\(` — the definition has `= useCallback(` between the name and `(`, so only call points
-  // are counted. Issue #4877 r3: the one write entry is `writeDraftSave` (the old wrapper names are gone);
+  // are counted. Issue #4877 r3: the one write entry is `saveHeldDraft` (the old wrapper names are gone);
   // its call points include the band's flush (6). A new call point turns this red and extends the table.
   it('MessageInput.tsx call points', () => {
     const src = stripComments(read('src/components/worktree/MessageInput.tsx'));
     const count = (name: string): number => (src.match(new RegExp(`\\b${name}\\s*\\(`, 'g')) ?? []).length;
     expect({
-      writeDraftSave: count('writeDraftSave'),
+      saveHeldDraft: count('saveHeldDraft'),
       releaseSentTags: count('releaseSentTags'),
       clearStoredDraft: count('clearStoredDraft'),
-      saveHeldDraft: count('saveHeldDraft'),
+      writeDraftSave: count('writeDraftSave'),
       writeDraftText: count('writeDraftText'),
-    }).toEqual({ writeDraftSave: 6, releaseSentTags: 2, clearStoredDraft: 2, saveHeldDraft: 0, writeDraftText: 0 });
+    }).toEqual({ saveHeldDraft: 6, releaseSentTags: 2, clearStoredDraft: 2, writeDraftSave: 0, writeDraftText: 0 });
   });
 
   // Issue #4877 r3 INV-10: a counting test is not hidden behind a helper or a wrapper — no function
