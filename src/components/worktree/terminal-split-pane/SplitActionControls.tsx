@@ -49,7 +49,13 @@ export function SplitActionControls({
           onClick={onSearchClick}
           aria-label={searchLabel}
           data-testid={`terminal-search-button-${splitIndex}`}
-          className="flex items-center gap-1 px-1.5 py-0.5 text-xs text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors"
+          // Issue #4873: below the title bar's 410px container width the
+          // inline search is hidden (visibility keeps its layout width so the
+          // row still overflows for #4485's positive controls); the same
+          // action stays in the "…" menu (#3514). The action bar is untouched.
+          className={`${
+            inActionBar ? '' : '@max-[410px]:invisible '
+          }flex items-center gap-1 px-1.5 py-0.5 text-xs text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors`}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -99,7 +105,9 @@ export function SplitActionControls({
                 : t('terminal.maximizeSplit', { split: splitLabel })
             }
             data-testid={`toggle-maximize-${splitIndex}`}
-            className="flex flex-shrink-0 items-center justify-center px-1.5 py-0.5 text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            // Issue #4873: hidden inline in a narrow title bar (still in "…"),
+            // visibility becomes hidden below the header's 410px width.
+            className="flex flex-shrink-0 items-center justify-center px-1.5 py-0.5 text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring @max-[410px]:invisible"
           >
             {isMaximized ? (
               <Minimize2 size={14} aria-hidden="true" />
@@ -118,7 +126,16 @@ export function SplitActionControls({
         <DropdownMenuTrigger
           data-testid={`split-more-menu-${splitIndex}`}
           aria-label={t('terminal.moreActions')}
-          className="flex flex-shrink-0 items-center justify-center px-1 py-0.5 rounded text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:ring-2 data-[state=open]:ring-ring transition-colors"
+          // Issue #4873: in a narrow title bar the "…" trigger leaves the
+          // flow and sits at the right edge so it never spills (Issue #4884:
+          // the surface switch still spills at 210px). Below 270px the row's
+          // padding/gap drops and so does this trigger's horizontal padding
+          // (14px icon) to keep the selector, switch and "…" unoverlapped.
+          className={`${
+            inActionBar
+              ? 'px-1'
+              : 'right-0.5 @min-[270px]:right-2 px-0 @min-[270px]:px-1 @max-[410px]:absolute @max-[410px]:top-1/2 @max-[410px]:-translate-y-1/2'
+          } flex flex-shrink-0 items-center justify-center py-0.5 rounded text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:ring-2 data-[state=open]:ring-ring transition-colors`}
         >
           <MoreHorizontal size={14} aria-hidden="true" />
         </DropdownMenuTrigger>

@@ -1209,14 +1209,31 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           row. `overflow-x-clip` stops Chromium scrolling the pane's outer
           `overflow-hidden` to reveal a focused control that spills out (which
           shifted the composer too) without making this row a scroll container;
-          y stays `visible`, so the note editor below the 30px row is not cut. */}
+          y stays `visible`, so the note editor below the 30px row is not cut.
+          Issue #4873: the row is a size container, so its controls answer to
+          the header's own width instead of the viewport's. Measured header
+          widths: ~300px (3-split 302px), ~239.6px (3-split 240px), ~208.4px
+          (4-split grid 210px), ~427px (4-split 1280px sidebar+Files+History),
+          ~604px (2-split 1440px). With every child the row needs ~406.7px, so
+          below 410px the inline search / [maximize] are hidden by visibility
+          (not display: none: keeping their boxes makes the row still overflow
+          for #4485's header-scroll invariant while taking them out of the Tab
+          order) and the optional note / End × / role-restart that no longer
+          fit are hidden too (the note editor stays in the selector menu, End
+          in "…"). Below 270px the selector (86.4px) + surface toggle (134.3px)
+          + the "…" trigger no longer fit beside the row padding/gap, so the
+          inner row drops to a 2px left pad / no gap / 14px "…" at the right
+          edge; at 210px the surface toggle itself still spills — deferred to
+          Issue #4884 — and the switch stays visible per #2193. */}
       {headerSlots ? null : (
         <div
           data-testid={`split-header-${splitIndex}`}
-          className="relative h-[30px] px-2 flex items-center gap-2 bg-surface-2 border-b border-border flex-shrink-0 overflow-x-clip"
+          className="relative h-[30px] bg-surface-2 border-b border-border flex-shrink-0 overflow-x-clip @container"
         >
-          {sessionControls}
-          {actionControls}
+          <div className="flex h-full w-full items-center gap-2 px-2 @max-[270px]:gap-0 @max-[270px]:pl-0.5 @max-[270px]:pr-0 @max-[410px]:[&_[data-testid^=split-session-note-]]:hidden @max-[410px]:[&_[data-testid^=terminal-end-session-button]]:hidden @max-[410px]:[&_[data-testid^=split-role-restart-]]:hidden">
+            {sessionControls}
+            {actionControls}
+          </div>
           {noteEditor}
         </div>
       )}

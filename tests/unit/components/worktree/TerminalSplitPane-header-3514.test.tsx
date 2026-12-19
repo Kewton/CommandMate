@@ -114,6 +114,21 @@ describe('[#3514] split title bar', () => {
     expect(header.className).toContain('overflow-x-clip');
     expect(header.className).not.toContain('overflow-hidden');
   });
+
+  it('hides the inline search and maximize below the narrow header width, but not "…" (Issue #4873)', () => {
+    renderPane({ onToggleMaximize: vi.fn() });
+    const header = screen.getByTestId('split-header-0');
+    expect(header.className).toContain('@container');
+    const search = screen.getByTestId('terminal-search-button-0');
+    const maximize = screen.getByTestId('toggle-maximize-0');
+    const more = screen.getByTestId('split-more-menu-0');
+    expect(search.className).toContain('@max-[410px]:invisible');
+    expect(maximize.className).toContain('@max-[410px]:invisible');
+    // The "…" trigger stays visible/tabbable at every width (the same actions
+    // live inside it); it only pins to the right edge below the threshold.
+    expect(more.className).not.toContain('invisible');
+    expect(more.className).toContain('@max-[410px]:absolute');
+  });
 });
 
 describe('[#3514] desktop header "+" slot', () => {
