@@ -440,6 +440,45 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
     expect(reasons(mi)).toEqual(['load', 'recover', 'restore', 'show']);
   });
 
+  // Issue #4877 r3 (4604 +1): the two new mark-alignment points are only inside alignHeldMarks; the
+  // counts outside it stay 6 and 4, and no other count (including knownText's assignment) exceeds +1.
+  it('the two new mark points are only in alignHeldMarks and the other memory counts stay', () => {
+    const mi = stripComments(read('src/components/worktree/MessageInput.tsx'));
+    const md = stripComments(read('src/lib/drafts/message-draft.ts'));
+    const start = mi.indexOf('const alignHeldMarks = useCallback(');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const brace = mi.indexOf('{', start);
+    let depth = 0;
+    let end = -1;
+    for (let i = brace; i < mi.length; i += 1) {
+      if (mi[i] === '{') depth += 1;
+      else if (mi[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    expect(end).toBeGreaterThan(brace);
+    const block = mi.slice(start, end);
+    for (const [name, outside] of [
+      ['retargetTagsRef', 6],
+      ['retargetUnknownRef', 4],
+    ] as const) {
+      const re = new RegExp(`\\b${name}\\.current\\s*=(?![=>])`, 'g');
+      const inBlock = (block.match(re) ?? []).length;
+      const total = (mi.match(re) ?? []).length;
+      expect({ name, inBlock, outside: total - inBlock }).toEqual({ name, inBlock: 1, outside });
+    }
+    expect((mi.match(/\breleasedUnknownRef\.current\.(?:set|delete|clear)\(/g) ?? []).length).toBe(1);
+    expect((md.match(/knownText\.(?:set|delete)\s*\(/g) ?? []).length).toBe(1);
+    expect({
+      unstorableSet: (md.match(/\bunstorable\.set\(/g) ?? []).length,
+      unstorableDelete: (md.match(/\bunstorable\.delete\(/g) ?? []).length,
+    }).toEqual({ unstorableSet: 2, unstorableDelete: 2 });
+  });
+
   // The text expression of writeRetarget: the ops that replace a draft's text are save (with a text;
   // a null text keeps prev.text) and sent (''). append/moveIn add after the text read in the same call;
   // moveOut is the move's source side.
