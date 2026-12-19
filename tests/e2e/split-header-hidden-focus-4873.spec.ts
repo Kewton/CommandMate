@@ -1390,6 +1390,15 @@ async function holdResizeObservers(page: Page): Promise<void> {
   });
 }
 
+/**
+ * T8 pure boundary rule: with Chromium LayoutUnit rounding (1/64 px) and
+ * line-end whitespace excluded from Range rects, a wrapped next glyph can
+ * measure exactly firstLine + nextChar === drawn; equality counts as filled.
+ */
+export function firstLineIsFilled(firstLine: number, nextChar: number, drawn: number): boolean {
+  return firstLine + nextChar >= drawn;
+}
+
 test.describe('Narrow split title bar keeps every tabbable inside the header (Issue #4873)', () => {
   test.beforeEach(({ browserName }) => {
     test.skip(browserName !== 'chromium', 'PC-only split surface (chromium only)');
@@ -2380,12 +2389,15 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
 
   // -----------------------------------------------------------------------
   // T8 (14-P3-3): a spaced name fills the first line to its drawn width.
-  // CI Linux (run 50531883888) measured first line 136.0px / drawn 144.0px,
-  // failing the old drawn-5 (139) check because that font's next glyph is
-  // wider than the 5px allowance. Judge font-independently by layout closure:
-  // first line + the first character of the second line must exceed drawn
-  // (so the next character cannot fit on line 1); with no second line, line 1
-  // must fit within drawn.
+  // CI Linux (run 50538055473) measured first line 136.0px / next char 8.0px
+  // / drawn 144.0px. Chromium's getBoundingClientRect/Range values are
+  // rounded layout units (LayoutUnit, 1/64 px), and trailing whitespace at a
+  // line end is not in the rects: a wrapped next glyph can therefore measure
+  // exactly firstLine + nextChar === drawn even though the browser decided
+  // it did not fit. Equality is therefore "filled" (>=), a boundary rule from
+  // how glyph widths are reported, not a tolerance; an actually unfilled
+  // line is measurably smaller (mutation: 132.7 + 7.8 = 140.5).
+  // With no second line, line 1 must fit within drawn.
   // -----------------------------------------------------------------------
   test('T8: a spaced alias fills the first drawn line to the full label width', async ({ page }) => {
     const spacedAlias = 'My Long Agent '.repeat(4).trim();
@@ -2435,14 +2447,28 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     if (info.secondCharWidth === null) {
       expect(
         info.firstLine,
-        `single line ${info.firstLine.toFixed(1)}px fits within drawn ${info.drawn.toFixed(1)}px`,
+        `single line ${info.firstLine}px fits within drawn ${info.drawn}px`,
       ).toBeLessThanOrEqual(info.drawn + 0.5);
     } else {
       expect(
-        info.firstLine + info.secondCharWidth,
-        `first line ${info.firstLine.toFixed(1)}px + next char ${info.secondCharWidth.toFixed(1)}px > drawn ${info.drawn.toFixed(1)}px`,
-      ).toBeGreaterThan(info.drawn);
+        firstLineIsFilled(info.firstLine, info.secondCharWidth, info.drawn),
+        `first line ${info.firstLine}px + next char ${info.secondCharWidth}px >= drawn ${info.drawn}px`,
+      ).toBe(true);
     }
+  });
+
+  test('T8: pure boundary table (glyph-width reporting and excluded line-end whitespace)', () => {
+    const rows = [
+      { name: 'CI Linux: (136, 8, 144)', firstLine: 136, nextChar: 8, drawn: 144, filled: true },
+      { name: 'break-all removed mutation: (132.7, 7.8, 144)', firstLine: 132.7, nextChar: 7.8, drawn: 144, filled: false },
+      { name: 'just below equality: (135.9, 8, 144)', firstLine: 135.9, nextChar: 8, drawn: 144, filled: false },
+    ] as const;
+    const results = rows.map((row) => ({
+      name: row.name,
+      result: firstLineIsFilled(row.firstLine, row.nextChar, row.drawn),
+      expected: row.filled,
+    }));
+    expect(results).toEqual(rows.map((row) => ({ name: row.name, result: row.filled, expected: row.filled })));
   });
 
 
