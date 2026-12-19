@@ -479,6 +479,34 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
     }).toEqual({ unstorableSet: 2, unstorableDelete: 2 });
   });
 
+  // Issue #4877 r5 INV-11: the released-generation judgment lives in one function only; holdMarks and
+  // alignHeldMarks call it (no copy of the rule, no new assignment point).
+  it('INV-11: the released generation judgment is only in keepUnknownGeneration, called by holdMarks and alignHeldMarks', () => {
+    const mi = stripComments(read('src/components/worktree/MessageInput.tsx'));
+    const blockOf = (marker: string): string => {
+      const at = mi.indexOf(marker);
+      if (at < 0) return '';
+      const brace = mi.indexOf('{', at);
+      let depth = 0;
+      for (let i = brace; i < mi.length; i += 1) {
+        if (mi[i] === '{') depth += 1;
+        else if (mi[i] === '}') {
+          depth -= 1;
+          if (depth === 0) return mi.slice(at, i + 1);
+        }
+      }
+      return mi.slice(at);
+    };
+    const keep = blockOf('const keepUnknownGeneration = useCallback(');
+    expect(keep).not.toBe('');
+    const reads = [...mi.matchAll(/releasedUnknownRef\.current\.get\([^)]*\)\?\.has\(/g)].map((m) => m.index ?? -1);
+    expect(reads.length).toBe(1);
+    const keepAt = mi.indexOf('const keepUnknownGeneration = useCallback(');
+    expect(reads.every((at) => at >= keepAt && at < keepAt + keep.length)).toBe(true);
+    expect(blockOf('const holdMarks = useCallback(')).toContain('keepUnknownGeneration(');
+    expect(blockOf('const alignHeldMarks = useCallback(')).toContain('keepUnknownGeneration(');
+  });
+
   // The text expression of writeRetarget: the ops that replace a draft's text are save (with a text;
   // a null text keeps prev.text) and sent (''). append/moveIn add after the text read in the same call;
   // moveOut is the move's source side.
@@ -1650,4 +1678,175 @@ describe('[#4877 r4 Z] released unknown generation and the boundary at a trailin
     expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, 'c'));
     view.unmount();
   });
+});
+
+describe('[#4877 r5 Z1b and generation combinations]', () => {
+  const G = 'g-one-r5';
+  const G2 = 'g-two-r5';
+
+  async function confirmSend(send: ReturnType<typeof vi.fn>, expected: number) {
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    const yes = screen.queryByTestId('message-input-retarget-confirm-yes');
+    expect(yes).not.toBeNull();
+    fireEvent.click(yes!);
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(expected);
+  }
+
+  it('Z1b: released G is not restored and unreleased G2 remains for the next save and send confirmation', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    rawStore().set(valueKey, draftValue({ text: S_TEXT, unknown: G }));
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    // 1-2: confirmed send releases G.
+    await confirmSend(send, 1);
+    expect(rawDraft(key).text).toBe('');
+    // 3: another tab writes an empty text with the unreleased G2, with a storage event.
+    const oldValue = rawStore().get(valueKey);
+    const newValue = draftValue({ text: '', unknown: G2 });
+    rawStore().set(valueKey, newValue);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: valueKey, oldValue, newValue, storageArea: window.localStorage }));
+    });
+    await flushEffects();
+    // 4: B writes O with the old G (no event).
+    rawStore().set(valueKey, draftValue({ text: O_TEXT, unknown: G }));
+    await flushEffects();
+    // 5: type C → 500 ms → band.
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    // 6: pagehide appends O\n\nC.
+    await act(async () => {
+      dispatchPageHide(true);
+    });
+    await flushEffects();
+    // 7: B removes G from the store.
+    rawStore().set(valueKey, draftValue({ text: appendDraftText(O_TEXT, C_TEXT) }));
+    await flushEffects();
+    // 8: A adds EXTRA → 500 ms (W1).
+    fireEvent.change(getTextarea(), { target: { value: `${getTextarea().value}\n\nEXTRA` } });
+    await advance(500);
+    const raw = rawStore().get(valueKey);
+    expect(raw).toContain(G2);
+    expect(raw).not.toContain(G);
+    // 9: the send asks (G2 remains for the confirmation), and is not handed over yet.
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushEffects();
+    expect(screen.queryByTestId('message-input-retarget-confirm')).not.toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  type GenCombo = 'G-released' | 'both-unreleased' | 'both-released';
+  type GenRoad = 'pagehide' | 'W7' | 'load';
+
+  async function runCombo(combo: GenCombo, road: GenRoad) {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    const send = vi.fn();
+    let view: ReturnType<typeof render>;
+    if (combo === 'both-unreleased') {
+      seed(key, S_TEXT);
+      view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+      await flushEffects();
+    } else {
+      rawStore().set(valueKey, draftValue({ text: S_TEXT, unknown: G }));
+      view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+      await flushEffects();
+      await confirmSend(send, 1);
+      if (combo === 'both-released') {
+        rawStore().set(valueKey, draftValue({ text: '', unknown: G2 }));
+        fireEvent.change(getTextarea(), { target: { value: S_TEXT } });
+        await confirmSend(send, 2);
+      }
+    }
+    if (combo !== 'both-released') {
+      const oldValue = rawStore().get(valueKey);
+      const newValue = draftValue({ text: '', unknown: G2 });
+      rawStore().set(valueKey, newValue);
+      await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key: valueKey, oldValue, newValue, storageArea: window.localStorage }));
+      });
+      await flushEffects();
+    }
+    if (road === 'W7') {
+      rawStore().set(valueKey, draftValue({ text: S_TEXT }));
+      await flushEffects();
+      if (getTextarea().value !== S_TEXT) fireEvent.change(getTextarea(), { target: { value: S_TEXT } });
+      const before = send.mock.calls.length;
+      send.mockImplementationOnce(() => {
+        rawStore().set(valueKey, draftValue({ text: O_TEXT, unknown: G }));
+      });
+      await act(async () => {
+        fireEvent.submit(getTextarea().closest('form')!);
+      });
+      await flushAsync();
+      const retargetYes = screen.queryByTestId('message-input-retarget-confirm-yes');
+      if (retargetYes) {
+        fireEvent.click(retargetYes);
+        await flushAsync();
+      }
+      expect(send).toHaveBeenCalledTimes(before + 1);
+    } else {
+      rawStore().set(valueKey, draftValue({ text: O_TEXT, unknown: G }));
+      await flushEffects();
+      fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+      await advance(500);
+      expect(screen.queryByTestId(BAND)).not.toBeNull();
+      if (road === 'pagehide') {
+        await act(async () => {
+          dispatchPageHide(true);
+        });
+        await flushEffects();
+      } else {
+        const o2 = 'SECONDOTHER';
+        rawStore().set(valueKey, draftValue({ text: o2, unknown: G }));
+        await flushEffects();
+        fireEvent.click(screen.getByTestId(BAND_LOAD));
+        await flushEffects();
+      }
+    }
+    const afterRoadText = rawDraft(key).text;
+    expect(getTextarea().value).toBe(afterRoadText);
+    rawStore().set(valueKey, draftValue({ text: afterRoadText }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: `${afterRoadText}\n\nEXTRA` } });
+    await advance(500);
+    const result = {
+      text: rawDraft(key).text,
+      marks: rawDraft(key).marks,
+      raw: rawStore().get(valueKey),
+    };
+    view.unmount();
+    return result;
+  }
+
+  for (const combo of ['G-released', 'both-unreleased', 'both-released'] as const) {
+    for (const road of ['pagehide', 'W7', 'load'] as const) {
+      it(`${combo} × ${road}: released generations do not return, unreleased ones remain`, async () => {
+        const r = await runCombo(combo, road);
+        if (combo === 'G-released') {
+          expect(r.marks).toEqual({ kind: 'unknown', generation: G2, tags: [] });
+          expect(r.raw).not.toContain(G);
+        } else if (combo === 'both-unreleased') {
+          expect(r.marks).toEqual({ kind: 'unknown', generation: G, tags: [] });
+        } else {
+          expect(r.marks).toEqual({ kind: 'absent' });
+          expect(r.raw).not.toContain(G);
+          expect(r.raw).not.toContain(G2);
+        }
+      });
+    }
+  }
 });
