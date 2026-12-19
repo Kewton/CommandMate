@@ -135,19 +135,28 @@ const OTHERS: OtherTab[] = ['none', 'raw', 'event', 'release', 'mark', 'unreadab
 const SEEN: string[] = [S_TEXT, ''];
 
 /**
- * The marks rule of origin/develop 9a76138abfc44dcd88e1598fe25bc069b47456d0
- * src/components/worktree/MessageInput.tsx:685-696 (holdMarks): a generation already held for the same
- * key stays — develop returns it before looking at released (:692 `if (heldUnknownOf(key) !== null) return;`)
- * — and otherwise the saved generation is taken unless released (#4877 INV-12). Every expectation of the
- * r6 table is derived from this one function.
+ * The expectation source for the generation rows (#4877 INV-12), in two stages:
+ * 1. The generations the send confirmation saw are released first — origin/develop
+ *    9a76138abfc44dcd88e1598fe25bc069b47456d0 src/components/worktree/MessageInput.tsx:867-876
+ *    (releaseSentTags): they go into releasedUnknownRef and a held one among them is let go. W7 is a
+ *    collision after the send, so the sent marks are let go even when the store write conflicts (PM
+ *    decision 12-20; r6 applied holdMarks alone to a road develop does not have).
+ * 2. The held marks then follow develop's holdMarks — origin/develop
+ *    src/components/worktree/MessageInput.tsx:685-696: a generation already held for the same key stays
+ *    (before released is looked at, :692 `if (heldUnknownOf(key) !== null) return;`); otherwise the saved
+ *    generation is taken unless released. Every expectation of the r6 table is derived from this function.
  */
 function expectedHeldByDevelopRule(
   saved: string | null,
   held: string | null,
   released: ReadonlySet<string>,
+  sentSeen: readonly string[] = [],
 ): string | null {
-  if (held !== null) return held;
-  if (saved !== null && !released.has(saved)) return saved;
+  const releasedAfterSend = new Set(released);
+  for (const generation of sentSeen) releasedAfterSend.add(generation);
+  const heldAfterSend = held !== null && sentSeen.includes(held) ? null : held;
+  if (heldAfterSend !== null) return heldAfterSend;
+  if (saved !== null && !releasedAfterSend.has(saved)) return saved;
   return null;
 }
 
@@ -1873,18 +1882,20 @@ describe('[#4877 r5 Z1b and generation combinations]', () => {
     for (const road of ['pagehide', 'W7', 'load'] as const) {
       it(`${combo} × ${road}: released generations do not return, unreleased ones remain`, async () => {
         const r = await runCombo(combo, road);
-        if (combo === 'G-released') {
-          expect(r.marks).toEqual({ kind: 'unknown', generation: G2, tags: [] });
-          expect(r.raw).not.toContain(G);
-        } else if (combo === 'both-unreleased') {
-          // table-change: 理由: develop の holdMarks の規則に合わせる（#4877 INV-12、PM の決め 12-20）
-          expect(r.marks).toEqual({
-            kind: 'unknown',
-            generation: expectedHeldByDevelopRule(G, G2, new Set()),
-            tags: [],
-          });
-        } else {
+        const released =
+          combo === 'G-released' ? new Set([G]) : combo === 'both-released' ? new Set([G, G2]) : new Set<string>();
+        const held = combo === 'both-released' ? null : G2;
+        // table-change: 理由: develop の holdMarks の規則に合わせる（#4877 INV-12、PM の決め 12-20）
+        // table-change: 理由: r6 の依頼の段で、develop に無い道へ holdMarks だけを当てた L1 の誤り（PM の決め 12-20）
+        const expectedHeld = expectedHeldByDevelopRule(G, held, released, road === 'W7' && held !== null ? [held] : []);
+        if (expectedHeld === null) {
           expect(r.marks).toEqual({ kind: 'absent' });
+        } else {
+          expect(r.marks).toEqual({ kind: 'unknown', generation: expectedHeld, tags: [] });
+        }
+        if (combo === 'G-released') {
+          expect(r.raw).not.toContain(G);
+        } else if (combo === 'both-released') {
           expect(r.raw).not.toContain(G);
           expect(r.raw).not.toContain(G2);
         }
@@ -1988,7 +1999,9 @@ describe('[#4877 r6 INV-12] develop holdMarks rule: saved G × held G2 × road (
     const { key, valueKey, send, view } = await prepare(saved, held);
     const savedGen = savedGenOf(saved);
     const heldGen = held === 'present' ? G2 : null;
-    const expectedHeld = expectedHeldByDevelopRule(savedGen, heldGen, releasedOf(saved));
+    const sentSeen = road === 'W7' && heldGen !== null ? [heldGen] : [];
+    // table-change: 理由: r6 の依頼の段で、develop に無い道へ holdMarks だけを当てた L1 の誤り（PM の決め 12-20）
+    const expectedHeld = expectedHeldByDevelopRule(savedGen, heldGen, releasedOf(saved), sentSeen);
     if (road === 'W7') {
       rawStore().set(valueKey, draftValue({ text: S_TEXT }));
       await flushEffects();
@@ -2201,7 +2214,9 @@ describe('[#4877 r6 INV-12] develop holdMarks rule: saved G × held G2 × road (
     expect(rawDraft(key).text).toBe(O_TEXT);
     // The next W1 must not write C's tag or generation into O.
     await advance(500);
-    expect(rawDraft(key).marks).toEqual({ kind: 'absent' });
+    // table-change: 理由: r6 の依頼の段で、develop に無い道へ holdMarks だけを当てた L1 の誤り（PM の決め 12-20）
+    const expectedHeld = expectedHeldByDevelopRule(null, G, new Set(), [G]);
+    expect(rawDraft(key).marks).toEqual(expectedMarks(expectedHeld));
     const raw = rawStore().get(valueKey);
     expect(raw).not.toContain(tag.id);
     expect(raw).not.toContain(G);
