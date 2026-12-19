@@ -26,7 +26,7 @@
 
 'use client';
 
-import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   StickyNote,
@@ -163,33 +163,6 @@ const HEADER_HIDDEN_NOTE_CLASS = '[&_[data-testid^=split-session-note-]]:hidden'
 const HEADER_HIDDEN_ROLE_RESTART_CLASS =
   '[&_[data-testid^=split-role-restart-]]:hidden';
 
-/**
- * Issue #3631 + #4873 r4: the name's own width for its `min(48px, width)`
- * floor. The title bar's fit style (line clamp + overflow-wrap:anywhere)
- * reports the clipped box's width in scrollWidth, so measure briefly in the
- * old single-line nowrap shape and restore the fit style before paint.
- */
-function measureSessionNameWidth(label: HTMLElement): number {
-  const saved = {
-    display: label.style.display,
-    whiteSpace: label.style.whiteSpace,
-    overflowWrap: label.style.overflowWrap,
-    lineClamp: label.style.getPropertyValue('-webkit-line-clamp'),
-    boxOrient: label.style.getPropertyValue('-webkit-box-orient'),
-  };
-  label.style.display = 'block';
-  label.style.whiteSpace = 'nowrap';
-  label.style.overflowWrap = 'normal';
-  label.style.removeProperty('-webkit-line-clamp');
-  label.style.removeProperty('-webkit-box-orient');
-  const width = label.scrollWidth;
-  label.style.display = saved.display;
-  label.style.whiteSpace = saved.whiteSpace;
-  label.style.overflowWrap = saved.overflowWrap;
-  if (saved.lineClamp) label.style.setProperty('-webkit-line-clamp', saved.lineClamp);
-  if (saved.boxOrient) label.style.setProperty('-webkit-box-orient', saved.boxOrient);
-  return width;
-}
 /**
  * Issue #3651: the lone split's row of controls in the action bar. One line
  * on the bar; inside the "…" panel (the container marks the slot, a
@@ -1065,32 +1038,18 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   // — the same strings the two chips' own tooltips use.
   const selectorTitle = resolveSelectorTitle(t, inActionBar, agentModel, agentUsage, agentUsageDetail);
 
-  // Issue #3631: in a split's 30px title bar (two or more splits) the name has
-  // a floor — `min(BAR_SESSION_LABEL_MIN_WIDTH, the name's own width)` — so in a
-  // narrow quarter of the 2x2 grid the model / usage / note chips give way and
-  // the name is not clipped to "C". The name's own width caps it so a short
-  // name is never padded (CSS cannot say `min(3rem, max-content)`), hence the
-  // measurement. The action bar keeps #3615's rule (fold behind "…"), so the
-  // floor is cleared there.
-  useLayoutEffect(() => {
-    const label = sessionLabelRef.current;
-    if (!label) return;
-    label.style.minWidth = '';
-    if (inActionBar) return;
-    label.style.minWidth = `${Math.min(measureSessionNameWidth(label), BAR_SESSION_LABEL_MIN_WIDTH)}px`;
-  }, [attachLabel, inActionBar]);
-
-  // Issue #4873 r4: fit the title bar's operations to the row's real width
+  // Issue #4873 r4/r6: fit the title bar's operations to the row's real width
   // (alias, stale mark, note, usage, translation and font included). Until the
   // first measurement every arbitrary operation is hidden; then they are
   // hidden in priority order (role restart → note → End × → search → maximize).
-  // Declared after the #3631 floor effect so its layout measurement sees the
-  // name's floor already applied.
+  // The same hook measures every readable floor (#3631's name floor included)
+  // through the single shared function (INV-F').
   const { hiddenOperations } = useSplitHeaderFit({
     headerRef: headerFitRef,
     rowRef: headerRowRef,
     enabled: !inActionBar,
     readableFloorPx: BAR_SESSION_LABEL_MIN_WIDTH,
+    nameRef: sessionLabelRef,
     contentKey: [
       attachLabel,
       agentModel ?? '',
