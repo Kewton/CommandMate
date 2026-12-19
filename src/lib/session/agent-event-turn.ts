@@ -311,7 +311,11 @@ export function getAgentTurn(
   return effectiveTurn(buildCompositeKey(worktreeId, cliToolId, instanceId), now);
 }
 
-/** {@link getAgentTurn} projected onto the four published fields. */
+/**
+ * {@link getAgentTurn} projected onto the published fields: the four of #1926,
+ * and the closed stop's `closedDetail` since Issue #4613 (filled in by
+ * `derivePublishedTurn` from the record's `displayEvent`).
+ */
 export function getPublishedAgentTurn(
   worktreeId: string,
   cliToolId: CLIToolType,
