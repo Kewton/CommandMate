@@ -1756,7 +1756,14 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
         try {
           process.kill(-server, 'SIGKILL');
         } catch {
-          process.kill(server, 'SIGKILL');
+          // #4860: a pid that leads no group (D2 zombie × down's zombie) — and that may be reaped between isAlive and
+          // here: its parent (perl, in `spawned`) was killed above, so init reaps it. Gone is what this wants.
+          try {
+            process.kill(server, 'SIGKILL');
+          } catch (error) {
+            // gone (ESRCH) is what this wants; anything else is a cleanup that failed, and says so
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+          }
         }
       }
     }
@@ -1788,7 +1795,7 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
     const extra = { ...D_FAULTS[row.failure], ...(row.failure === 'child-exits' ? { CM_UAT_SERVER_ENTRY: exitJs } : {}) };
     const result = script(upArgs(port), extra);
     expect(result.status, result.stderr).toBe(1);
-    expect(stateOf().status).toBe(cell.status);
+    expect(stateOf().status, result.stderr).toBe(cell.status);
     // the wording: the handover's stage, or that the server ended
     if (cell.msg.startsWith('handoff-failed')) expect(result.stderr).toContain(`up: ${cell.msg}`);
     // a child that ends right after go: which of the two is said is decided by time, and both are right (#4559 PR-3b, the human's approval 12-09)
@@ -1840,17 +1847,26 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
       const pause = path.join(root, 'pause');
       fs.mkdirSync(pause);
       // The child pauses right after it made its receipt (before it execs); the parent is killed there.
-      const up = spawn('bash', [RUN_SERVER, ...upArgs(port, runDir, '0')], {
+      // #4858 F8: up's stderr goes to a file and into the failure messages (a parent already gone says why).
+      const upErrFile = path.join(root, 'up.err');
+      const upErrFd = fs.openSync(upErrFile, 'w');
+      const up = spawn('bash', [RUN_SERVER, ...upArgs(port, runDir, '30')], {
         cwd: REPO,
         env: baseEnv({ CM_VERIFY_TEST_HANDOFF: 'pause:acked', CM_VERIFY_TEST_HANDOFF_DIR: pause }),
-        stdio: 'ignore',
+        stdio: ['ignore', 'ignore', upErrFd],
       });
+      fs.closeSync(upErrFd);
       spawned.push(up);
-      expect(await waitFor(() => fs.existsSync(path.join(pause, 'acked.reached')))).toBe(true);
+      const upErr = (): string => `up's stderr:\n${fs.existsSync(upErrFile) ? fs.readFileSync(upErrFile, 'utf8') : '(none)'}`;
+      expect(await waitFor(() => fs.existsSync(path.join(pause, 'acked.reached'))), upErr()).toBe(true);
       const state = stateOf();
       const child = Number(state.server_pid);
-      process.kill(up.pid!, 'SIGKILL');
-      expect(await waitFor(() => !isAlive(up.pid!))).toBe(true);
+      try {
+        process.kill(up.pid!, 'SIGKILL');
+      } catch (error) {
+        throw new Error(`${(error as Error).message} (up was already gone); ${upErr()}`);
+      }
+      expect(await waitFor(() => !isAlive(up.pid!)), upErr()).toBe(true);
       // the parent is gone, the child is at the receipt: T1 names the server and its group
       expect(ownerText()).toContain(`token=${state.run_id}-g${child}\n`);
       expect(ownerText()).toContain(`pgid=${child}\n`);

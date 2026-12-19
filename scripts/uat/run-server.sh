@@ -711,6 +711,7 @@ up_on_exit() {
     local rc=$? st sock_dir
     [ "$UP_DONE" -eq 1 ] && return 0
     [ -n "$UP_TOKEN" ] || return 0
+    up_exit_mark trap
     log "up failed (exit $rc): removing what this run made"
     sock_dir=""
     [ -z "$UP_STATE" ] || [ ! -f "$UP_STATE" ] || sock_dir=$(state_get "$UP_STATE" sock_dir)
@@ -750,6 +751,21 @@ remove_socket_dir_tmux_only() {
     local sock="$1/tmux.sock"
     [ -n "$1" ] && [ -S "$sock" ] || return 0
     tmux -S "$sock" kill-server 2>/dev/null || true
+}
+
+# Test seam only (#4859 r3): with mark:up-exit in CM_VERIFY_TEST_HANDOFF and CM_VERIFY_TEST_HANDOFF_DIR set, each
+# way out of `up`'s after-go part (E1〜E10, OK; and `trap`, up_on_exit's start) appends a line to <dir>/up-exits:
+# `<name> go=<present|absent> t=<now> ack=<ack's mtime|-> dl=<the child's deadline|->` (times by perl's Time::HiRes;
+# "-" when it cannot say; dl is cmd_up's `deadline`, the one handed to the child).
+# Without the seam it does nothing.
+up_exit_mark() { # <name>
+    [ -n "${CM_VERIFY_TEST_HANDOFF_DIR:-}" ] || return 0
+    case ",${CM_VERIFY_TEST_HANDOFF:-}," in *",mark:up-exit,"*) ;; *) return 0 ;; esac
+    local go=absent times
+    [ -n "$UP_GO" ] && [ -d "$UP_GO" ] && go=present
+    times=$(perl -MTime::HiRes=time,stat -e 'my @s = stat($ARGV[0]); printf "t=%.3f ack=%s", time, (@s ? sprintf("%.3f", $s[9]) : "-")' "${UP_ACK:-/nonexistent}" 2>/dev/null) || times="t=- ack=-"
+    printf '%s go=%s %s dl=%s\n' "$1" "$go" "$times" "${deadline:--}" >> "$CM_VERIFY_TEST_HANDOFF_DIR/up-exits" 2>/dev/null || true
+    return 0
 }
 
 fail_up() { # <message> — says why and ends `up`; the state and the release are up_on_exit's
@@ -835,7 +851,7 @@ up_refuse_live_run_dir() {
 }
 
 cmd_up() {
-    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v
+    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit limit_t0
     # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
     # so env sets the later value. Empty otherwise (the expansion below is the
     # bash 3.2 `set -u` safe form of an empty array).
@@ -965,15 +981,91 @@ cmd_up() {
     run_lock_set_pid "$run_id" "$UP_SERVER_PID" "$UP_SERVER_PID" "$UP_GO" || up_handoff_fail "$RUN_LOCK_STAGE"
     UP_PHASE=after-go
 
+    # #4859 (K16): `up` is a success only once the child made its receipt (ack: it goes on to exec the server).
+    # `go` stays until then (the child may look late). ack is read again after each other observation, so a receipt
+    # made in between is never read as its absence:
+    #   - the child ended: with ack (it took the handover, then ended) the server ended — exit 1 at once, the reaped
+    #     pid not looked at again; without ack, stage=ack;
+    #   - the limit (the child's own deadline + 2 s, daily.sh's form) passed: with ack it is a receipt; without, the
+    #     waiting child is sent one KILL — to its group only when ps shows it leads one (never an unchecked number,
+    #     as up_handoff_fail), else to its pid — then looked at every 0.1 s for 2 s (elapsed) and reaped only once it
+    #     has ended (run_lock_child_ended); if it has not ended in 2 s it is not reaped here and is left to down's
+    #     procedure (after-go, up_on_exit). Its group is not drained here. On E6 (the pid alone) its group is then
+    #     watched, never signalled, for 2 s (elapsed) to empty. Then stage=ack.
+    # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
+    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK), the limit's KILL (E5-kill, E6-kill) and the end of
+    # the wait for the child after it (E5-reaped, E6-reaped): times only, not ways.
+    while :; do
+        if [ -d "$UP_ACK" ]; then
+            up_exit_mark E1
+            break
+        fi
+        lock_test_pause up-ack-wait
+        if up_server_ended; then
+            if [ -d "$UP_ACK" ]; then
+                log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+                up_exit_mark E2
+                exit 1
+            fi
+            log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            up_exit_mark E3
+            fail_up "handoff-failed stage=ack"
+        fi
+        if [ "$(date +%s)" -gt $((deadline + 2)) ]; then
+            if [ -d "$UP_ACK" ]; then
+                up_exit_mark E4
+                break
+            fi
+            log "the server (pid $UP_SERVER_PID) did not take the handover by its deadline; stopping it"
+            if [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]; then
+                limit_exit=E5
+                up_exit_mark E5-kill
+                kill -s KILL -- "-$UP_SERVER_PID" 2>/dev/null
+            else
+                limit_exit=E6
+                up_exit_mark E6-kill
+                kill -s KILL "$UP_SERVER_PID" 2>/dev/null
+            fi
+            # Each wait below is cut by elapsed time, not by a count of sleeps: 2 s on `date +%s`'s whole seconds, so
+            # up to 3 s of real time, plus one `sleep 1` where `sleep` takes no fraction.
+            limit_t0=$(date +%s)
+            while [ "$(date +%s)" -le $((limit_t0 + 2)) ]; do
+                if run_lock_child_ended "$UP_SERVER_PID"; then
+                    wait "$UP_SERVER_PID" 2>/dev/null
+                    UP_CHILD_REAPED=1
+                    break
+                fi
+                sleep 0.1 2>/dev/null || sleep 1
+            done
+            up_exit_mark "$limit_exit-reaped"
+            # E6 only: the pid alone was KILLed, so a member of its group may stay. On macOS down cannot verify that
+            # member's environment and leaves it; the group is watched (kill -0, no signal: its number was never
+            # shown) for up to 2 s to empty before `fail_up`. What stays is down's (after-go).
+            if [ "$limit_exit" = E6 ]; then
+                limit_t0=$(date +%s)
+                while [ "$(date +%s)" -le $((limit_t0 + 2)) ] \
+                    && [ "$(lock_obs_kill0 up-limit-group "-$UP_SERVER_PID")" = alive ]; do
+                    sleep 0.1 2>/dev/null || sleep 1
+                done
+            fi
+            up_exit_mark "$limit_exit"
+            fail_up "handoff-failed stage=ack"
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+
     # Record CM_DB_PATH as the running pid sees it, not as this script meant it.
     db=""
     i=0
     while [ $i -lt 50 ] && [ -z "$db" ]; do
         if up_server_ended; then
             log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            up_exit_mark E7
             exit 1
         fi
         db=$(env_value_of "$UP_SERVER_PID" CM_DB_PATH)
+        # Test seam only (fault:up-db-unreadable in CM_VERIFY_TEST_HANDOFF): the environment reads as unreadable.
+        if lock_test_fault up-db-unreadable; then db=""; fi
         [ -n "$db" ] || sleep 0.1
         i=$((i + 1))
     done
@@ -981,6 +1073,7 @@ cmd_up() {
         "$RUN_DIR"/*) ;;
         *)
             log "pid $UP_SERVER_PID has CM_DB_PATH='$db', not under $RUN_DIR"
+            up_exit_mark E8
             exit 1
             ;;
     esac
@@ -989,10 +1082,12 @@ cmd_up() {
     while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID"; do
         if up_server_ended; then
             log "the server (pid $UP_SERVER_PID) exited before it listened on $PORT; see $RUN_DIR/server.log"
+            up_exit_mark E9
             exit 1
         fi
         if [ $i -ge $((WAIT_LISTEN * 10)) ]; then
             log "the server (pid $UP_SERVER_PID) did not listen on $PORT within $WAIT_LISTEN s"
+            up_exit_mark E10
             exit 1
         fi
         sleep 0.1
@@ -1003,6 +1098,7 @@ cmd_up() {
     state_set "$UP_STATE" up_pid ""
     state_set "$UP_STATE" status up
     UP_DONE=1
+    up_exit_mark OK
     trap - EXIT INT TERM
     rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null
     log "up: run $run_id, pid $UP_SERVER_PID, port $PORT, tmux $sock"

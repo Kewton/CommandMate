@@ -325,10 +325,10 @@ lock_release_held() { # <lock-path> [<token>…]
       return 1;;
     missing|corrupt)
       LRH_RESULT=kept
-      machine_lock_release_gen "$lrh_lock" "" || return
+      machine_lock_release_gen "$lrh_lock" "" || return "$?"
       for lrh_t in $lrh_tokens; do lock_release_own_gone "$lrh_lock" "$lrh_t"; done
       machine_lock_finish_gen
-      return;;
+      return "$?";;
   esac
   lrh_mine=0
   for lrh_t in $lrh_tokens $LOCK_GEN_HANDED; do
@@ -336,10 +336,10 @@ lock_release_held() { # <lock-path> [<token>…]
   done
   if [ "$lrh_mine" = 0 ]; then
     LRH_RESULT=kept
-    machine_lock_release_gen "$lrh_lock" "" || return
+    machine_lock_release_gen "$lrh_lock" "" || return "$?"
     for lrh_t in $lrh_tokens; do lock_release_own_gone "$lrh_lock" "$lrh_t"; done
     machine_lock_finish_gen
-    return
+    return "$?"
   fi
   # D12's invariant (PR1a-c): the group first — unless pid = pgid = this shell ($$ leads it and is in
   # it by definition) — then the pid: only this shell's own is removed here.
@@ -357,11 +357,11 @@ lock_release_held() { # <lock-path> [<token>…]
   # (needs-head), as does a main shell whose $$ cannot be shown alive.
   if [ "${BASH_SUBSHELL:-0}" = 0 ] && [ "$LOB_PID" = "$$" ] && [ "$(lock_obs_kill0 pid "$$")" = alive ]; then
     LRH_RESULT=released
-    machine_lock_release_gen "$lrh_lock" "$LOB_TOKEN" || return
+    machine_lock_release_gen "$lrh_lock" "$LOB_TOKEN" || return "$?"
     rm -rf "$lrh_lock" 2>/dev/null || true
     for lrh_t in $lrh_tokens; do lock_release_own_gone "$lrh_lock" "$lrh_t"; done
     machine_lock_finish_gen
-    return
+    return "$?"
   fi
   lrh_pid=$(lock_obs_kill0 pid "$LOB_PID")
   case "$lrh_pid" in

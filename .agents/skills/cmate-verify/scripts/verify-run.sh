@@ -3271,7 +3271,7 @@ lock_forget_held() { # <lock-path> <token>
 lock_release() { # <lock-path> <token>
   if [ -n "$LOCK_GEN_BEACON_DONE" ] && lock_gen_is_held "$1"; then
     lock_gen_finish_end
-    return
+    return "$?"
   fi
   lock_obs_owner release-owner "$1"
   case "$LOB_CLASS" in
@@ -3790,7 +3790,19 @@ lock_recover_only() { # <lock-path> <queue-dir> <budget-seconds>
 # wins), or it could make neither "$go" nor "$ack". The gate's child calls it through
 # lock_handoff_wait with this shell's pid; run-lock's children (UAT's server, daily's run) with their
 # parent's.
+# Test seam only (#4859 r4): with fault:child-member-lingers in CM_VERIFY_TEST_HANDOFF and
+# CM_VERIFY_TEST_HANDOFF_DIR set, the waiting child leaves a member in its own process group (a 30 s
+# sleep, its pid in <dir>/member.pid) that outlives a KILL sent to the child's pid alone. Unset: nothing.
+lock_test_member_lingers() {
+  [ -n "${CM_VERIFY_TEST_HANDOFF_DIR:-}" ] || return 0
+  case ",${CM_VERIFY_TEST_HANDOFF:-}," in *",fault:child-member-lingers,"*) ;; *) return 0;; esac
+  sleep 30 </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "$CM_VERIFY_TEST_HANDOFF_DIR/member.pid"
+  return 0
+}
 lock_child_wait() { # <go> <ack> <deadline-epoch-s> <parent-pid>
+  lock_test_member_lingers
+  lock_test_pause child-first-go # test seam (#4859): a first look at <go> that comes late
   while :; do
     [ -d "$1" ] && break
     if [ "$(lock_obs_kill0 handoff-self "$4")" != alive ] || [ "$(date +%s)" -ge "$3" ]; then
