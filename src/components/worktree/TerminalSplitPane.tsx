@@ -1204,11 +1204,16 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           positioned below this row so that opening it cannot change the header's
           height (and therefore cannot resize the terminal underneath).
           Issue #3592: a fixed 30px, and absent while this is the only split —
-          its controls are then in the action bar (the portals below). */}
+          its controls are then in the action bar (the portals below).
+          Issue #4485: in a narrow pane the controls' minimum width exceeds the
+          row. `overflow-x-clip` stops Chromium scrolling the pane's outer
+          `overflow-hidden` to reveal a focused control that spills out (which
+          shifted the composer too) without making this row a scroll container;
+          y stays `visible`, so the note editor below the 30px row is not cut. */}
       {headerSlots ? null : (
         <div
           data-testid={`split-header-${splitIndex}`}
-          className="relative h-[30px] px-2 flex items-center gap-2 bg-surface-2 border-b border-border flex-shrink-0"
+          className="relative h-[30px] px-2 flex items-center gap-2 bg-surface-2 border-b border-border flex-shrink-0 overflow-x-clip"
         >
           {sessionControls}
           {actionControls}
