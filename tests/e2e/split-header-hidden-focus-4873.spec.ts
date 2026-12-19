@@ -37,7 +37,12 @@
  */
 
 import { test, expect, type Page, type Route, type TestInfo } from '@playwright/test';
-import { E2E_WORKTREE_A, setupSplitTest } from './fixtures/terminal-split-helpers';
+import {
+  E2E_WORKTREE_A,
+  ensureFilesActivityVisible,
+  seedSideBySideLayout,
+  setupSplitTest,
+} from './fixtures/terminal-split-helpers';
 import { mockStartPreview } from './fixtures/start-preview-helpers';
 
 const TOOLS = ['claude', 'codex', 'gemini', 'opencode'] as const;
@@ -250,9 +255,40 @@ interface OpenOptions {
   viewport: { width: number; height: number };
   widths: readonly number[];
   header?: HeaderChildrenOptions;
+  locale?: 'en' | 'ja';
+}
+
+async function waitForHeaderChildren(
+  page: Page,
+  paneCount: number,
+  header?: HeaderChildrenOptions,
+): Promise<void> {
+  for (let i = 0; i < paneCount; i++) {
+    await expect(page.getByTestId(`split-header-${i}`)).toBeVisible();
+  }
+  if (header) {
+    for (let i = 0; i < paneCount; i++) {
+      for (const prefix of ALL_HEADER_CHILD_TEST_IDS) {
+        await expect(page.getByTestId(`${prefix}-${i}`), `${prefix}-${i}`).toBeAttached({
+          timeout: 15_000,
+        });
+      }
+      if (header.roleRestart) {
+        await expect(
+          page.getByTestId(`split-role-restart-${i}`),
+          `split-role-restart-${i}`,
+        ).toBeAttached({ timeout: 15_000 });
+      }
+    }
+  }
 }
 
 async function openSplits(page: Page, options: OpenOptions): Promise<void> {
+  if (options.locale) {
+    await page
+      .context()
+      .addCookies([{ name: 'locale', value: options.locale, domain: 'localhost', path: '/' }]);
+  }
   await page.setViewportSize(options.viewport);
   await page.addInitScript(() => {
     try {
@@ -270,24 +306,40 @@ async function openSplits(page: Page, options: OpenOptions): Promise<void> {
   await expect(page.locator('[data-testid^="terminal-split-pane-"]')).toHaveCount(
     options.widths.length,
   );
-  for (let i = 0; i < options.widths.length; i++) {
-    await expect(page.getByTestId(`split-header-${i}`)).toBeVisible();
-  }
-  if (options.header) {
-    for (let i = 0; i < options.widths.length; i++) {
-      for (const prefix of ALL_HEADER_CHILD_TEST_IDS) {
-        await expect(page.getByTestId(`${prefix}-${i}`), `${prefix}-${i}`).toBeAttached({
-          timeout: 15_000,
-        });
-      }
-      if (options.header.roleRestart) {
-        await expect(
-          page.getByTestId(`split-role-restart-${i}`),
-          `split-role-restart-${i}`,
-        ).toBeAttached({ timeout: 15_000 });
-      }
+  await waitForHeaderChildren(page, options.widths.length, options.header);
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+}
+
+/**
+ * The ~427px real scene: 4-split grid at 1280px with sidebar, Files and
+ * History open (the layout and width measured in TerminalSplitPane's note).
+ */
+async function openSideBySideGrid4(
+  page: Page,
+  locale: 'en' | 'ja',
+  header?: HeaderChildrenOptions,
+): Promise<void> {
+  await page
+    .context()
+    .addCookies([{ name: 'locale', value: locale, domain: 'localhost', path: '/' }]);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem('mcbd-sidebar-open', 'true');
+    } catch {
+      /* non-fatal */
     }
-  }
+  });
+  await setupSplitTest(page, [E2E_WORKTREE_A]);
+  await seedSideBySideLayout(page);
+  await mockInstances(page, header);
+  await page.goto(`/worktrees/${E2E_WORKTREE_A}`);
+  await expect(page.getByTestId('terminal-split-container')).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId('sidebar-container')).toBeVisible();
+  await ensureFilesActivityVisible(page);
+  await page.getByTestId('split-layout-4').click();
+  await expect(page.getByTestId('split-layout-4')).toHaveAttribute('aria-pressed', 'true');
+  await waitForHeaderChildren(page, 4, header);
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
 }
 
@@ -676,20 +728,55 @@ interface SplitLayout {
   surfaceSwitchDeferredTo4884?: boolean;
 }
 
-/** The generated pane-width axis (~210px to ~606px with the sidebar open). */
-const LAYOUTS: readonly SplitLayout[] = [
+/**
+ * The fixed thresholds in TerminalSplitPane / SplitActionControls: inline
+ * search/maximize show from 426px (worst remaining set, chips ja, needs 425px;
+ * #3631's 427px scene keeps them), optional note/End/restart show from 520px
+ * (all + role restart ja needs 508px).
+ */
+const INLINE_ACTIONS_MIN_HEADER_PX = 426;
+const OPTIONAL_CHILDREN_MIN_HEADER_PX = 520;
+
+/**
+ * The width axis is generated from the title bar's own width (not from a
+ * layout's share): 3 splits at 1440px with the sidebar open have 1208px of
+ * pane width, so [paneW, rest, rest] gives pane 0 a header of targetWidth.
+ * 20px steps keep the run light while including the 270-300px band, the
+ * 426/520px thresholds and 620px. The ~427px real scene is a separate row.
+ */
+const HEADER_WIDTH_AXIS = [
+  270, 280, 290, 300, 320, 340, 360, 380, 400, 420, 426, 440, 460, 480, 500, 520, 540, 560,
+  580, 600, 620,
+] as const;
+
+/** Child sets: minimal, all children, and all children + role restart. */
+interface ChildSet {
+  name: string;
+  header?: HeaderChildrenOptions;
+  hasNote: boolean;
+  hasEnd: boolean;
+  hasRestart: boolean;
+}
+
+const CHILD_SETS: readonly ChildSet[] = [
+  { name: 'minimal', hasNote: false, hasEnd: false, hasRestart: false },
   {
-    name: '3-split [0.5,0.25,0.25] at 1440px (~302px pane)',
-    viewport: { width: 1440, height: 900 },
-    widths: [0.5, 0.25, 0.25],
-    pane: 2,
+    name: 'all children',
+    header: ALL_HEADER_CHILDREN,
+    hasNote: true,
+    hasEnd: true,
+    hasRestart: false,
   },
   {
-    name: '3-split [0.5,0.30,0.20] at 1440px (~240px pane)',
-    viewport: { width: 1440, height: 900 },
-    widths: [0.5, 0.3, 0.2],
-    pane: 2,
+    name: 'all children + role restart',
+    header: HIDDEN_OPERATIONS_HEADER,
+    hasNote: true,
+    hasEnd: true,
+    hasRestart: true,
   },
+];
+
+const SPECIAL_LAYOUTS: readonly SplitLayout[] = [
   {
     name: '4-split grid [1,4,1,4] at 1280px (~210px column)',
     viewport: { width: 1280, height: 800 },
@@ -706,20 +793,14 @@ const LAYOUTS: readonly SplitLayout[] = [
   },
 ];
 
-/** The generated child axis: minimal, and every child the title bar can carry. */
-const CHILD_SETS: readonly { name: string; header?: HeaderChildrenOptions }[] = [
-  { name: 'minimal children' },
-  { name: 'all children', header: ALL_HEADER_CHILDREN },
-];
-
 test.describe('Narrow split title bar keeps every tabbable inside the header (Issue #4873)', () => {
   test.beforeEach(({ browserName }) => {
     test.skip(browserName !== 'chromium', 'PC-only split surface (chromium only)');
   });
 
-  for (const layout of LAYOUTS) {
+  for (const layout of SPECIAL_LAYOUTS) {
     for (const childSet of CHILD_SETS) {
-      test(`INV-1: ${layout.name} with ${childSet.name}: every header tabbable is inside the header`, async ({
+      test(`INV-1: ${layout.name} · ${childSet.name}: every header tabbable is inside the header`, async ({
         page,
       }, testInfo) => {
         await openSplits(page, {
@@ -741,6 +822,94 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     }
   }
 
+  for (const headerWidth of HEADER_WIDTH_AXIS) {
+    for (const childSet of CHILD_SETS) {
+      for (const locale of ['en', 'ja'] as const) {
+        test(`INV-1: header ${headerWidth}px · ${childSet.name} · ${locale}: every header tabbable is inside and "…" is reachable`, async ({
+          page,
+        }) => {
+          const paneWidth = headerWidth + 2;
+          const rest = (1208 - paneWidth) / 2;
+          await openSplits(page, {
+            viewport: { width: 1440, height: 900 },
+            widths: [paneWidth, rest, rest],
+            header: childSet.header,
+            locale,
+          });
+          const inlineVisible = headerWidth >= INLINE_ACTIONS_MIN_HEADER_PX;
+          const optionalVisible = headerWidth >= OPTIONAL_CHILDREN_MIN_HEADER_PX;
+          const visibleOrHidden = async (
+            testId: string,
+            exists: boolean,
+            visible: boolean,
+          ): Promise<void> => {
+            if (!exists) return;
+            if (visible) await expect(page.getByTestId(testId)).toBeVisible();
+            else await expect(page.getByTestId(testId)).toBeHidden();
+          };
+          await visibleOrHidden('terminal-search-button-0', true, inlineVisible);
+          await visibleOrHidden('toggle-maximize-0', true, inlineVisible);
+          await visibleOrHidden('split-session-note-0', childSet.hasNote, optionalVisible);
+          await visibleOrHidden(
+            'terminal-end-session-button-0',
+            childSet.hasEnd,
+            optionalVisible,
+          );
+          await visibleOrHidden(
+            'split-role-restart-0',
+            childSet.hasRestart,
+            optionalVisible,
+          );
+          await expectHeaderTabbablesInside(page, 0, {
+            expectInlineActionsVisible: inlineVisible,
+          });
+        });
+      }
+    }
+  }
+
+  test('INV-1: OpenCode pane at the 520px threshold (ja, all children + role restart)', async ({
+    page,
+  }) => {
+    await openSplits(page, {
+      viewport: { width: 1440, height: 900 },
+      // 4-split grid: right column (pane 3, OpenCode) = 1212 * 522 / (690 + 522) = 522px pane / 520px header.
+      widths: [690, 522, 1, 1],
+      header: HIDDEN_OPERATIONS_HEADER,
+      locale: 'ja',
+    });
+    await expect(page.getByTestId('split-role-restart-3')).toBeVisible();
+    await expectHeaderTabbablesInside(page, 3, { expectInlineActionsVisible: true });
+  });
+
+  for (const childSet of CHILD_SETS) {
+    for (const locale of ['en', 'ja'] as const) {
+      test(`INV-1: ~427px 4-split grid at 1280px with sidebar + Files + History · ${childSet.name} · ${locale}: every header tabbable is inside and "…" is reachable`, async ({
+        page,
+      }) => {
+        await openSideBySideGrid4(page, locale, childSet.header);
+        for (let pane = 0; pane < 4; pane++) {
+          // At ~427px: inline search/maximize fit (≥426px, keeping #3631
+          // green); the optional note/End/restart are hidden (<520px).
+          await expect(page.getByTestId(`terminal-search-button-${pane}`)).toBeVisible();
+          await expect(page.getByTestId(`toggle-maximize-${pane}`)).toBeVisible();
+          if (childSet.hasNote) {
+            await expect(page.getByTestId(`split-session-note-${pane}`)).toBeHidden();
+          }
+          if (childSet.hasEnd) {
+            await expect(page.getByTestId(`terminal-end-session-button-${pane}`)).toBeHidden();
+          }
+          if (childSet.hasRestart) {
+            await expect(page.getByTestId(`split-role-restart-${pane}`)).toBeHidden();
+          }
+          await expectHeaderTabbablesInside(page, pane, {
+            expectInlineActionsVisible: true,
+          });
+        }
+      });
+    }
+  }
+
   test('O1: 210px surface switch spill is an observation record (#4884): focusing it keeps scrollLeft 0 and the composer inside the pane', async ({
     page,
   }) => {
@@ -749,9 +918,9 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       widths: [1, 4, 1, 4],
     });
     // #4884 の観測の記録: 4 分割 grid の ~210px 欄では surface の切り替え
-    // （surface-mode-chat-2、11.4px はみ出し・tabbable）が残る。この行は
-    // 陰性の対照ではない（clip を外しても、この部分表示の要素への focus では
-    // pane がスクロールしないため）。#4884 が切り替えを収めたら見直す。
+    // （surface-mode-chat-2、はみ出し・tabbable）が残る。この行は陰性の対照
+    // ではない（clip を外しても、この部分表示の要素への focus では pane が
+    // スクロールしないため）。#4884 が切り替えを収めたら見直す。
     const chat = page.getByTestId('surface-mode-chat-2');
     await expect(chat).toBeVisible();
     await chat.focus();
@@ -785,6 +954,9 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       button.style.flex = '0 0 80px';
       button.style.width = '80px';
       button.style.height = '18px';
+      // Clear the row so the probe sits wholly outside the pane (a partially
+      // visible control does not make Chromium scroll on focus).
+      button.style.marginLeft = '120px';
       row.append(button);
       button.focus();
       return document.activeElement === button;
@@ -798,6 +970,33 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     );
     expect(await horizontalOffsets(page, 2)).toEqual([]);
     await expectComposerInsidePane(page, 2);
+  });
+
+  test('H2: the hidden operation set equals wide-minus-narrow header tabbables (P3-1)', async ({
+    page,
+  }) => {
+    await openSplits(page, {
+      viewport: { width: 1440, height: 900 },
+      widths: [622, 293, 293],
+      header: HIDDEN_OPERATIONS_HEADER,
+    });
+    const wideIds = (await listHeaderTabbables(page, 0)).map((tab) => tab.testId);
+    const narrowPage = await page.context().newPage();
+    await openSplits(narrowPage, {
+      viewport: { width: 1440, height: 900 },
+      widths: [304, 452, 452],
+      header: HIDDEN_OPERATIONS_HEADER,
+    });
+    const narrowIds = (await listHeaderTabbables(narrowPage, 0)).map((tab) => tab.testId);
+    await narrowPage.close();
+    const hidden = wideIds.filter((id) => !narrowIds.includes(id)).sort();
+    expect(hidden).toEqual([
+      'split-role-restart-0',
+      'split-session-note-0',
+      'terminal-end-session-button-0',
+      'terminal-search-button-0',
+      'toggle-maximize-0',
+    ].sort());
   });
 
   test('P1: at 302px with every child, inline maximize/search are hidden and the "…" menu works by keyboard', async ({
@@ -925,6 +1124,9 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
             // Role restart and the hidden End × run the same session-end
             // handler; the visible "…" → End session opens the same dialog.
             await openEndSessionDialogByKeyboard(page, 2);
+            if (operation === 'role-restart') {
+              await expect(page.getByRole('dialog')).toContainText('Gemini');
+            }
             break;
           }
           case 'note': {

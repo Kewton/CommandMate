@@ -1211,26 +1211,33 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
           shifted the composer too) without making this row a scroll container;
           y stays `visible`, so the note editor below the 30px row is not cut.
           Issue #4873: the row is a size container, so its controls answer to
-          the header's own width instead of the viewport's. Measured header
-          widths: ~300px (3-split 302px), ~239.6px (3-split 240px), ~208.4px
-          (4-split grid 210px), ~427px (4-split 1280px sidebar+Files+History),
-          ~604px (2-split 1440px). With every child the row needs ~406.7px, so
-          below 410px the inline search / [maximize] are hidden by visibility
-          (not display: none: keeping their boxes makes the row still overflow
-          for #4485's header-scroll invariant while taking them out of the Tab
-          order) and the optional note / End × / role-restart that no longer
-          fit are hidden too (the note editor stays in the selector menu, End
-          in "…"). Below 270px the selector (86.4px) + surface toggle (134.3px)
-          + the "…" trigger no longer fit beside the row padding/gap, so the
-          inner row drops to a 2px left pad / no gap / 14px "…" at the right
-          edge; at 210px the surface toggle itself still spills — deferred to
-          Issue #4884 — and the switch stays visible per #2193. */}
+          the header's own width instead of the viewport's. Measured required
+          header widths (worst instance OpenCode, default row, binary search):
+          minimal 369px en / 401px ja; model only 377px en / 409px ja;
+          model+usage+role chips 393px en / 425px ja; all children 427px en /
+          459px ja; all children + role restart 480px en / 508px ja. Two
+          thresholds follow: the inline search / [maximize] are display:none
+          below 426px (with the optional controls hidden the widest remaining
+          set, chips ja, needs 425px; the #3631 scene at 427px keeps them
+          visible); the optional note / End × / role restart are display:none
+          below 520px (all children + role restart ja needs 508px). Hidden
+          controls free their width for the model/usage/role chips and leave
+          no invisible gap in the row (their actions stay in the selector
+          menu / "…"). The "…" trigger stays fixed at the right edge at every
+          width (the row reserves its width in the right padding), so "…" is
+          visible and Tab-reachable regardless of content width. Below 310px
+          the row compacts (no gap, no left pad, 14px "…" flush right) so the
+          selector, surface toggle and "…" still fit at ~270px (ja included).
+          At ~210px the surface toggle itself still spills — deferred to Issue
+          #4884 — and the toggle stays visible per #2193. The note chip clips
+          its own content (`overflow-hidden`) when squeezed so its fixed
+          timestamp cannot paint over the tabbables to its right. */}
       {headerSlots ? null : (
         <div
           data-testid={`split-header-${splitIndex}`}
           className="relative h-[30px] bg-surface-2 border-b border-border flex-shrink-0 overflow-x-clip @container"
         >
-          <div className="flex h-full w-full items-center gap-2 px-2 @max-[270px]:gap-0 @max-[270px]:pl-0.5 @max-[270px]:pr-0 @max-[410px]:[&_[data-testid^=split-session-note-]]:hidden @max-[410px]:[&_[data-testid^=terminal-end-session-button]]:hidden @max-[410px]:[&_[data-testid^=split-role-restart-]]:hidden">
+          <div className="flex h-full w-full items-center gap-0 pl-0 pr-[14px] @min-[310px]:gap-2 @min-[310px]:pl-2 @min-[310px]:pr-[38px] @max-[520px]:[&_[data-testid^=split-session-note-]]:hidden @max-[520px]:[&_[data-testid^=terminal-end-session-button]]:hidden @max-[520px]:[&_[data-testid^=split-role-restart-]]:hidden [&_[data-testid^=split-session-note-]]:overflow-hidden">
             {sessionControls}
             {actionControls}
           </div>

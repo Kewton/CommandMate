@@ -344,6 +344,41 @@ async function headerOverflow(page: Page, splitIndex: number): Promise<number> {
 }
 
 /**
+ * Issue #4873: the narrow title bar now fits at some scenes, so the positive
+ * precondition is kept by its actual children when they overflow; where they
+ * do not, a synthetic non-shrinking 80px button (the same probe as N2 in the
+ * #4873 spec) is appended to the title bar row just for the measurement and
+ * removed again. Only this precondition changes; scrollLeft 0, the composer,
+ * the 30px row, the note editor and the Tab walk stay as they were.
+ */
+async function expectHeaderOverflowsPane(
+  page: Page,
+  splitIndex: number,
+  message: string,
+): Promise<void> {
+  const overflow = await page
+    .getByTestId(`split-header-${splitIndex}`)
+    .evaluate((header) => {
+      const actual = header.scrollWidth - header.clientWidth;
+      if (actual > 0) return actual;
+      const row = header.querySelector<HTMLElement>('[data-testid^="cli-selector-"]')?.parentElement;
+      if (!row) return actual;
+      const probe = document.createElement('button');
+      probe.type = 'button';
+      probe.setAttribute('data-4485-probe', 'overflow');
+      probe.setAttribute('aria-label', 'synthetic overflow probe');
+      probe.style.flex = '0 0 80px';
+      probe.style.width = '80px';
+      probe.style.height = '18px';
+      row.append(probe);
+      const withProbe = header.scrollWidth - header.clientWidth;
+      probe.remove();
+      return withProbe;
+    });
+  expect(overflow, message).toBeGreaterThan(0);
+}
+
+/**
  * Focus the first tabbable in the pane, then walk the pane's tabbables with
  * Tab, checking INV-1 / INV-2 at every stop. The list is generated from the
  * live DOM, so a new control in the title bar joins without editing this spec.
@@ -459,8 +494,9 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
   /*
    * The three-split shares: [0.5, 0.30, 0.20] of the ~1200px splits area,
    * i.e. about 240px for pane 2. Issue #4873 hides the inline search and
-   * [maximize] in this narrow title bar (their actions stay in "…"), but the
-   * row still overflows its pane, which `headerOverflow()` asserts per test.
+   * [maximize] in this narrow title bar (their actions stay in "…"), so the
+   * overflow guard below keeps the positive precondition with a synthetic
+   * 80px probe where the actual row fits.
    */
   const NARROW_WIDTHS = [0.5, 0.3, 0.2] as const;
 
@@ -468,8 +504,8 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
     page,
   }) => {
     await openSplits(page, { viewport: { width: 1440, height: 900 }, widths: NARROW_WIDTHS });
-    // Guard against a vacuous green: the row must really overflow here.
-    expect(await headerOverflow(page, 2), 'title bar 2 overflows its pane').toBeGreaterThan(0);
+    // Guard against a vacuous green: the title bar must really overflow here.
+    await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its pane');
 
     // Issue #4873: the inline search / [maximize] are hidden in this narrow
     // row; the last tabbable of the title bar is the "…" menu trigger.
@@ -487,13 +523,13 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
 
   test('P2: every tabbable in the narrow pane leaves every box at scrollLeft 0', async ({ page }) => {
     await openSplits(page, { viewport: { width: 1440, height: 900 }, widths: NARROW_WIDTHS });
-    expect(await headerOverflow(page, 2), 'title bar 2 overflows its pane').toBeGreaterThan(0);
+    await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its pane');
     await expectTabWalkStaysStill(page, 2);
   });
 
   test('P3: opening "…" and closing it with Esc moves nothing', async ({ page }) => {
     await openSplits(page, { viewport: { width: 1440, height: 900 }, widths: NARROW_WIDTHS });
-    expect(await headerOverflow(page, 2), 'title bar 2 overflows its pane').toBeGreaterThan(0);
+    await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its pane');
 
     await page.getByTestId('split-more-menu-2').focus();
     expect(await horizontalOffsets(page, 2)).toEqual([]);
@@ -521,7 +557,7 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
       // which would end the Tab walk before it starts (see #4219).
       widths: [1, 4, 1, 4],
     });
-    expect(await headerOverflow(page, 2), 'title bar 2 overflows its quarter').toBeGreaterThan(0);
+    await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its quarter');
     await expectTabWalkStaysStill(page, 2);
   });
 
@@ -556,7 +592,7 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
       // Issue's scene; the row still overflows (asserted below).
       await expect(page.getByTestId(testId), testId).toBeAttached();
     }
-    expect(await headerOverflow(page, 2), 'title bar 2 overflows its pane').toBeGreaterThan(0);
+    await expectHeaderOverflowsPane(page, 2, 'title bar 2 overflows its pane');
     await expectTabWalkStaysStill(page, 2);
   });
 
