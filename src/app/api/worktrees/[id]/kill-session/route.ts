@@ -37,6 +37,15 @@ import {
 
 const logger = createLogger('api/kill-session');
 
+/**
+ * Issue #4716: destination keys must travel in the query, never in the body.
+ * Exported as the route's `config` constant because Next.js route modules
+ * reject other runtime export names (scripts/check-route-exports.mjs).
+ */
+export const config = {
+  killSessionBodyTargetKeys: ['instanceId', 'instance', 'cliTool', 'cliToolId'] as const,
+};
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -75,6 +84,40 @@ export async function POST(
         { error: 'Invalid instance parameter' },
         { status: 400 }
       );
+    }
+
+    // Issue #4716: the destination is read from the query only. An absent or
+    // empty body (the CLI and the screen send `Content-Type: application/json`
+    // with no body) stays as before. A non-empty body that is not a JSON object,
+    // or that carries a destination key, is refused before ownership, isRunning,
+    // kill, Auto-Yes, starting-state, ledger, message or broadcast side effects.
+    const rawBody = await request.text();
+    if (rawBody.trim().length > 0) {
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        return NextResponse.json(
+          { error: 'Invalid request body' },
+          { status: 400 }
+        );
+      }
+      if (typeof parsedBody !== 'object' || parsedBody === null || Array.isArray(parsedBody)) {
+        return NextResponse.json(
+          { error: 'Invalid request body' },
+          { status: 400 }
+        );
+      }
+      if (
+        config.killSessionBodyTargetKeys.some((key) =>
+          Object.prototype.hasOwnProperty.call(parsedBody, key)
+        )
+      ) {
+        return NextResponse.json(
+          { error: 'Session target must be specified in the query, not the request body' },
+          { status: 400 }
+        );
+      }
     }
 
     // Get CLI tool manager

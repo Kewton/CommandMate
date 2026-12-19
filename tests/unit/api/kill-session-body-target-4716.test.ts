@@ -217,12 +217,12 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
     vi.mocked(releaseAutoYes).mockImplementation(() => {});
     vi.mocked(clearSessionStarting).mockImplementation(() => {});
     vi.mocked(forgetLaunchRoleEvidence).mockImplementation(() => {});
-    vi.mocked(appendSessionKillRecord).mockImplementation(() => {});
+    vi.mocked(appendSessionKillRecord).mockImplementation(() => true);
     vi.mocked(broadcast).mockImplementation(() => {});
     vi.mocked(deleteSessionState).mockImplementation(() => {});
-    vi.mocked(deleteAllMessages).mockImplementation(() => {});
-    vi.mocked(deleteMessagesByCliTool).mockImplementation(() => {});
-    vi.mocked(deleteMessagesByInstance).mockImplementation(() => {});
+    vi.mocked(deleteAllMessages).mockImplementation(() => 0);
+    vi.mocked(deleteMessagesByCliTool).mockImplementation(() => 0);
+    vi.mocked(deleteMessagesByInstance).mockImplementation(() => 0);
     vi.mocked(recomputeLastUserMessage).mockImplementation(() => {});
 
     const manager = CLIToolManager.getInstance();
