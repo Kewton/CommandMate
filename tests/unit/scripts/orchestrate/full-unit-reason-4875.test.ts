@@ -1116,60 +1116,44 @@ function ciMergeSection(): string[] {
 }
 
 /**
- * r2-6 / J2': extract the condition words from the canonical ci-merge.md 6-1-1
- * section (lines 78-80). 「など」 and 「ci-merge.md 6-1-1」 are not drawn from
- * those three sentences, so they are the hand list (ci-merge.md heading line 73
- * and the 3-condition intro line 75-76).
+ * The bullet of 2ce2c7dbe up to the end of the text before its last sentence.
+ * The new J2' binds the diff to the last sentence, so this matches byte for byte.
  */
-function ciMergeConditionWords(): string[] {
-  const section = ciMergeSection();
-  const intro = section.findIndex((line) => line.includes('次の変更に限る:'));
-  if (intro === -1) throw new Error('ci-merge.md 6-1-1 has no 次の変更に限る:');
-  const bullets: string[] = [];
-  for (let i = 1; intro + i < section.length && bullets.length < 3; i++) {
-    const line = section[intro + i];
-    if (line.startsWith('- ')) bullets.push(line.slice(2));
-  }
-  if (bullets.length !== 3) throw new Error('ci-merge.md 6-1-1 does not have 3 condition bullets');
-  const clean = bullets.map((line) => line.replace(/（[^）]*）/g, '').replace(/\*\*/g, '').trim());
-  const setup = clean[0].replace(/を変える.*$/, '');
-  const [renamePart = '', relationPart = ''] = clean[1].split('で、');
-  const relation = relationPart.replace(/が変わる$/, '');
-  const meaning = clean[2].replace(/を変える.*$/, '').replace(/^多くのモジュールが読む/, '');
-  const splitWords = (text: string) =>
-    text
-      .split(/[・、\s]+/)
-      .map((word) => word.trim())
-      .filter(Boolean);
-  const relationWords = [...relation.matchAll(/[A-Za-z][A-Za-z0-9_-]*|[一-龠]{2,}/g)].map((match) => match[0]);
-  const meaningWords = meaning
-    .split(/[・の]+/)
-    .map((word) => word.trim())
-    .filter(Boolean);
-  return [...new Set([...splitWords(setup), ...splitWords(renamePart), ...relationWords, ...meaningWords])];
-}
+const J2_BULLET_PREFIX_2CE2C7DBE = [
+  '- `verify.gates` を絞ると**絞ったゲートしか裁定しない**。`unit-related` は、変更に関係するテストと、',
+  '  リポジトリのファイルを読むテストだけを実行する（`scripts/run-related-unit-tests.mjs`。import されない',
+  '  ファイルが変わってもテスト全体に切り替わらない。#4467）。テスト全体の合否は CI の `Unit Tests` で見るので、',
+  '  `unit-related` で裁定した PR は 6-2 の例外に従う。',
+].join('\n');
+const J2_SENTENCE_BOUNDARY = '従う。';
 
-/** J2': the rule sentence contains the canonical condition words and the hand list. */
+/** J2' (r5): the bullet differs from 2ce2c7dbe only in its last sentence, a pointer without paraphrased conditions. */
 function orchestrateDocObservation(): unknown {
   const file = path.join(REPO, '.claude/commands/orchestrate.md');
-  const text = fs.readFileSync(file, 'utf8');
-  const marker = '`gates: [lint, typecheck, unit]`';
-  const idx = text.indexOf(marker);
-  let sentence = '';
-  if (idx !== -1) {
-    const start = text.lastIndexOf('。', idx) + 1;
-    const after = text.slice(idx);
-    const endRel = after.search(/\n(?:- |\n)/);
-    const end = endRel === -1 ? text.length : idx + endRel;
-    sentence = text.slice(start, end).replace(/\s*\n\s*/g, ' ').trim();
+  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  const start = lines.findIndex((line) => line.startsWith('- `verify.gates`') && line.includes('絞ると'));
+  const bulletLines: string[] = [];
+  if (start !== -1) {
+    bulletLines.push(lines[start]);
+    for (let i = start + 1; i < lines.length && lines[i].startsWith('  '); i++) bulletLines.push(lines[i]);
   }
-  const conditionWords = ciMergeConditionWords();
-  const handWords = ['など', 'ci-merge.md 6-1-1'];
+  const bullet = bulletLines.join('\n');
+  const boundaryAt = bullet.indexOf(J2_SENTENCE_BOUNDARY);
+  const beforeLastSentence =
+    boundaryAt === -1 ? bullet : bullet.slice(0, boundaryAt + J2_SENTENCE_BOUNDARY.length);
+  const lastSentence = boundaryAt === -1 ? '' : bullet.slice(boundaryAt + J2_SENTENCE_BOUNDARY.length);
+  const forbiddenTerms = ['テストの共通設定', 'ヘルパー', 'rename', '移動', 'import', '共有', '意味'];
+  const present = (needle: string) => (lastSentence.includes(needle) ? 'present' : 'missing');
   const size = fs.statSync(file).size;
   return {
-    missingConditions: conditionWords.filter((word) => !sentence.includes(word)),
-    missingHand: handWords.filter((word) => !sentence.includes(word)),
-    size: size <= 118000 ? '<=118000' : String(size),
+    diffRange: beforeLastSentence === J2_BULLET_PREFIX_2CE2C7DBE ? 'last-sentence-only' : 'outside-last-sentence',
+    forbidden: forbiddenTerms.filter((term) => lastSentence.includes(term)),
+    pointer: present('ci-merge.md 6-1-1'),
+    gates: present('`gates: [lint, typecheck, unit]`'),
+    unitReason: present('`unitReason`'),
+    testAll: present('テスト全体'),
+    issue: present('（#2639）'),
+    size: size <= 108000 ? '<=108000' : String(size),
   };
 }
 

@@ -466,7 +466,16 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
     case 'J2':
       return { missing: [], unitReason: 'present', sixOneOne: 'present', size: '<=107974' };
     case "J2'":
-      return { missingConditions: [], missingHand: [], size: '<=118000' };
+      return {
+        diffRange: 'last-sentence-only',
+        forbidden: [],
+        pointer: 'present',
+        gates: 'present',
+        unitReason: 'present',
+        testAll: 'present',
+        issue: 'present',
+        size: '<=108000',
+      };
     case 'J1-STATIC':
       return { waitSpawns: 1, verifySpawns: 1, verifySpawnFunctions: 1 };
     case 'WORK-PLAN':
