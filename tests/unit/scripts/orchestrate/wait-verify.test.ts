@@ -766,6 +766,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
 
   // Review 2 / 4: a failing or slow side query skips the check; it never fails or blocks the call.
   it('an unreadable task list skips the check instead of failing the call', () => {
+    // show も落ちる server down は J1'-r3 で exit 2（full-unit-reason-4875 の直積の all-fail）
     const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     const fakeRun = h.deps.run;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) =>
@@ -776,6 +777,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
   });
 
   it('a task-list query that throws (spawn error, timeout) mid-wait skips the check', () => {
+    // show も落ちる server down は J1'-r3 で exit 2（full-unit-reason-4875 の直積の all-fail）
     const h = harness({ tasks: [t1], tasksDuringWait: newTask });
     const fakeRun = h.deps.run;
     let calls = 0;

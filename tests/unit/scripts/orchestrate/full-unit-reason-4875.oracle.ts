@@ -135,6 +135,7 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
     case 'globstar-setup':
     case 'globstar-mock-api':
     case 'helper-direct-mock-api':
+    case 'helpers-trailing-slash-setup':
       return pass(unitLine('setup', 'テストの共通設定を変える'));
     case 'unit-scope-near-miss':
     case 'helpers-old-near-miss':
@@ -145,6 +146,7 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
     case 'star-brace-setup':
     case 'brace-dot-segments-setup':
     case 'dot-segment-setup':
+    case 'helpers-double-slash-setup':
       return fail([UNIT_REASON_SETUP_SCOPE]);
     default:
       throw new Error(`unknown edge ${String(row.edge)}`);
@@ -477,12 +479,6 @@ const r3OpeningList = (baseline: string) => {
   if (!info) throw new Error(`unknown r3 baseline ${baseline}`);
   return info;
 };
-
-const r3ListCalls = (baseline: string, stops: boolean): number => {
-  const info = r3OpeningList(baseline);
-  const watching = baseline !== 'unlisted-show-fail';
-  return info.initialCalls + (watching ? (stops ? 1 : 3) : 0);
-};
 const R3_GATE_MISMATCH_MESSAGE = mismatchMessage(
   'verify.gates task=["lint","typecheck","unit-related"] file=["lint","typecheck","unit"]'
 );
@@ -526,12 +522,11 @@ export function r3ProductOracle(row: Record<string, unknown>): R3ProductObservat
   const opening = r3OpeningList(baseline);
   const unreadable = show === 'all-fail' || show === 'all-contractless' || show === 'mixed';
   const differs = mismatch === 'gates-mismatch';
-  const stops = unreadable || differs;
   const common = {
     startTaskShowArgs: r3ShowArgs(R3_START_SHOWS[baseline]),
     beforeTaskShowArgs: r3ShowArgs(attempts),
     beforeTaskShowSleeps: r3RetrySleeps(attempts),
-    listCalls: r3ListCalls(baseline, stops),
+    listCalls: opening.initialCalls,
     startListReadable: opening.readable,
     startListContract: opening.contract,
   };
@@ -586,7 +581,7 @@ export function r3ShapeOracle(row: Record<string, unknown>): R3ProductObservatio
     startTaskShowArgs: r3ShowArgs(startShows),
     beforeTaskShowArgs: r3ShowArgs(attempts),
     beforeTaskShowSleeps: r3RetrySleeps(attempts),
-    listCalls: r3ListCalls(baseline, true),
+    listCalls: opening.initialCalls,
     startListReadable: opening.readable,
     startListContract: opening.contract,
   };
@@ -619,26 +614,42 @@ export function r3LaterStartOracle(row: Record<string, unknown>): WaitObservatio
 export interface WhyAgreementObservation {
   generation: 'pass' | 'fail';
   s7: 'pass' | 'fail';
+  namedSeparator: string | null;
 }
 
-const R3_WHY_VERDICTS: Record<string, 'pass' | 'fail'> = {
-  '<why>': 'fail',
-  '<a> <b>': 'fail',
-  '<why><why>': 'fail',
-  '（）': 'fail',
-  '（ci-merge.md 6-1-1）': 'fail',
-  '（ci-merge.md\u30006-1-1）': 'fail',
-  '（ci-merge.md 6-1-1「テスト全体と unit-related の分け方」）': 'fail',
-  '\u3000テストの共通設定を変える': 'pass',
-  'テストの共通設定を変える': 'pass',
+const R3_WHY_VERDICTS: Record<
+  string,
+  { generation: 'pass' | 'fail'; s7: 'pass' | 'fail'; namedSeparator: string | null }
+> = {
+  '<why>': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '<a> <b>': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '<why><why>': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '（）': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '（ci-merge.md 6-1-1）': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '（ci-merge.md\u30006-1-1）': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '（ci-merge.md 6-1-1「テスト全体と unit-related の分け方」）': {
+    generation: 'fail',
+    s7: 'fail',
+    namedSeparator: null,
+  },
+  '\u3000テストの共通設定を変える': { generation: 'pass', s7: 'pass', namedSeparator: null },
+  'テストの共通設定を変える': { generation: 'pass', s7: 'pass', namedSeparator: null },
+  '\u2028旧名の参照を確認する': { generation: 'fail', s7: 'fail', namedSeparator: 'U+2028' },
+  '旧名の参照を確認する\u2028': { generation: 'fail', s7: 'fail', namedSeparator: 'U+2028' },
+  '\u2029旧名の参照を確認する': { generation: 'fail', s7: 'fail', namedSeparator: 'U+2029' },
+  '旧名の参照を確認する\u2029': { generation: 'fail', s7: 'fail', namedSeparator: 'U+2029' },
+  '「ci-merge.md\u30006-1-1」': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '『ci-merge.md 6-1-1』': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '"ci-merge.md 6-1-1"': { generation: 'fail', s7: 'fail', namedSeparator: null },
+  '「実文」（ci-merge.md 6-1-1）': { generation: 'pass', s7: 'pass', namedSeparator: null },
 };
 
-/** r3-3 / r4-3: each why input has its own written pass/fail verdict for both paths. */
+/** r5-1: each why input has its own written verdict for generation and S7. */
 export function whyAgreementOracle(row: Record<string, unknown>): WhyAgreementObservation {
   const why = row.why as string;
   const verdict = R3_WHY_VERDICTS[why];
   if (!verdict) throw new Error(`unknown why input ${JSON.stringify(why)}`);
-  return { generation: verdict, s7: verdict };
+  return { ...verdict };
 }
 
 export interface WhyLineSeparatorObservation {
@@ -684,7 +695,7 @@ export interface J0Observation {
 }
 
 export interface J0KouObservation extends J0Observation {
-  errorOption: string | null;
+  errorMessage: string | null;
 }
 
 export function j0KouOracle(row: Record<string, unknown>): J0KouObservation {
@@ -697,7 +708,7 @@ export function j0KouOracle(row: Record<string, unknown>): J0KouObservation {
     taskShow: false,
     wait: false,
     verify: false,
-    errorOption: flag,
+    errorMessage: `${flag} requires a non-empty value`,
   };
 }
 
@@ -784,6 +795,15 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
           { callee: 'taskContractProblem', form: 'strict-undefined' },
         ],
         otsuInGuards: [],
+      };
+    case 'W-STATIC':
+      return {
+        contractCallsHasUnitReasonBody: true,
+        s7CallsHasUnitReasonBody: true,
+        contractWhyRegexes: 0,
+        s7WhyRegexes: 0,
+        hasSharedFunction: true,
+        bodyFunctions: ['goalHasUnitReason', 'hasUnitReasonBody'],
       };
     case 'WORK-PLAN':
       return {

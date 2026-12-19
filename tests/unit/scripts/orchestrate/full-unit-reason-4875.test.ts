@@ -314,6 +314,18 @@ const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
     gates: ['lint', 'typecheck', 'unit'],
     unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
   },
+  'helpers-trailing-slash-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers/'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helpers-double-slash-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests//helpers/x.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
   'helper-direct-mock-api': {
     ...CONTRACT_BASE,
     scope: ['tests/helpers/mock-api.ts'],
@@ -1252,6 +1264,7 @@ function runR3Fixture(options: R3FixtureOptions): {
   const beforeTaskShowArgs: string[][] = [];
   let verifySpawns = 0;
   let listCalls = 0;
+  let listCallsBeforeWait = 0;
   let waitSpawned = false;
   let startListReadable = false;
   let startListContract: boolean | null = null;
@@ -1284,6 +1297,7 @@ function runR3Fixture(options: R3FixtureOptions): {
       }
       if (args[0] === 'task' && args[1] === 'list') {
         listCalls += 1;
+        if (!waitSpawned) listCallsBeforeWait += 1;
         if (unreadableStart && listCalls <= 3) {
           return { status: 1, stdout: '', stderr: 'HTTP 503' };
         }
@@ -1386,7 +1400,7 @@ function runR3Fixture(options: R3FixtureOptions): {
       startTaskShowArgs,
       beforeTaskShowArgs,
       beforeTaskShowSleeps,
-      listCalls,
+      listCalls: listCallsBeforeWait,
       startListReadable,
       startListContract,
     },
@@ -1498,6 +1512,7 @@ const R3_SHOW_VALUES = [
 ];
 const R3_MISMATCH_VALUES = ['match', 'gates-mismatch'];
 
+// 待ちの後の照会の回数は J1'-r3 が定めない実装の細部。PM 12-20
 const r3ProductTable = defineTableTest<R3ProductObservation>({
   name: 'r3-1 baseline × task show before start × gate match (full product)',
   axes: {
@@ -1566,10 +1581,6 @@ function generationWhyProblems(why: string): string[] {
     }
     throw error;
   }
-}
-
-function generationWhyResult(why: string): 'pass' | 'fail' {
-  return generationWhyProblems(why).length === 0 ? 'pass' : 'fail';
 }
 
 function runS7Why(why: string): 'pass' | 'fail' {
@@ -1669,6 +1680,12 @@ function runS7Why(why: string): 'pass' | 'fail' {
   return exit === 0 ? 'pass' : 'fail';
 }
 
+const R3_WHY_SEPARATOR_LABELS = ['U+2028', 'U+2029', 'U+0085'];
+const r3SeparatorNamedByProblems = (problems: string[]): string | null => {
+  const text = problems.join('\n');
+  return R3_WHY_SEPARATOR_LABELS.find((label) => text.includes(label)) ?? null;
+};
+
 const R3_WHY_INPUTS = [
   '<why>',
   '<a> <b>',
@@ -1679,6 +1696,14 @@ const R3_WHY_INPUTS = [
   '（ci-merge.md 6-1-1「テスト全体と unit-related の分け方」）',
   '\u3000テストの共通設定を変える',
   'テストの共通設定を変える',
+  '\u2028旧名の参照を確認する',
+  '旧名の参照を確認する\u2028',
+  '\u2029旧名の参照を確認する',
+  '旧名の参照を確認する\u2029',
+  '「ci-merge.md\u30006-1-1」',
+  '『ci-merge.md 6-1-1』',
+  '"ci-merge.md 6-1-1"',
+  '「実文」（ci-merge.md 6-1-1）',
 ];
 
 const whyAgreementTable = defineTableTest<WhyAgreementObservation>({
@@ -1692,13 +1717,22 @@ const whyAgreementTable = defineTableTest<WhyAgreementObservation>({
           value: '\u3000テストの共通設定を変える',
           reason: 'same pass as a real sentence: a leading fullwidth space still leaves the body',
         },
+        {
+          value: '「実文」（ci-merge.md 6-1-1）',
+          reason: 'same pass as a real sentence: a quoted body with a reference still leaves text',
+        },
       ],
     },
   },
   oracle: whyAgreementOracle,
   run: (row: TableRow) => {
     const why = row.why as string;
-    return { generation: generationWhyResult(why), s7: runS7Why(why) };
+    const problems = generationWhyProblems(why);
+    return {
+      generation: problems.length === 0 ? 'pass' : 'fail',
+      s7: runS7Why(why),
+      namedSeparator: r3SeparatorNamedByProblems(problems),
+    };
   },
 });
 
@@ -1706,12 +1740,6 @@ const R3_WHY_LINE_SEPARATORS: Record<string, string> = {
   'U+2028': '\u2028',
   'U+2029': '\u2029',
   'U+0085': '\u0085',
-};
-
-const R3_WHY_SEPARATOR_LABELS = ['U+2028', 'U+2029', 'U+0085'];
-const r3SeparatorNamedByProblems = (problems: string[]): string | null => {
-  const text = problems.join('\n');
-  return R3_WHY_SEPARATOR_LABELS.find((label) => text.includes(label)) ?? null;
 };
 
 const whyLineSeparatorTable = defineTableTest<WhyLineSeparatorObservation>({
@@ -1759,7 +1787,7 @@ function j0Argv(flag: string, value: string, runDir: string, worktree: string): 
   return args;
 }
 
-function runJ0CaseCore(flag: string, value: string): { observation: J0Observation; errorOption: string | null } {
+function runJ0CaseCore(flag: string, value: string): { observation: J0Observation; errorMessage: string | null } {
   const dir = tempDir('cm-full-unit-4875-j0-');
   const worktree = path.join(dir, 'wt');
   const runDir = path.join(dir, 'runs');
@@ -1834,11 +1862,10 @@ function runJ0CaseCore(flag: string, value: string): { observation: J0Observatio
   } finally {
     process.chdir(previous);
   }
-  const errorOption =
-    typeof parsed.error === 'string' ? /--[a-z0-9-]+/.exec(parsed.error)?.[0] ?? null : null;
+  const errorMessage = typeof parsed.error === 'string' ? parsed.error : null;
   return {
     observation: { parseError: Boolean(parsed.error), exit, taskShow, wait, verify },
-    errorOption,
+    errorMessage,
   };
 }
 
@@ -1847,8 +1874,8 @@ function runJ0Case(flag: string, value: string): J0Observation {
 }
 
 function runJ0KouCase(flag: string, value: string): J0KouObservation {
-  const { observation, errorOption } = runJ0CaseCore(flag, value);
-  return { ...observation, errorOption };
+  const { observation, errorMessage } = runJ0CaseCore(flag, value);
+  return { ...observation, errorMessage };
 }
 
 const j0KouTable = defineTableTest<J0KouObservation>({
@@ -1973,10 +2000,14 @@ function waitVerifySpawnSitesObservation(): unknown {
     }
     if (ts.isObjectBindingPattern(node)) {
       for (const element of node.elements) {
-        if (element.propertyName && ts.isIdentifier(element.propertyName) && ts.isIdentifier(element.name)) {
-          if (tracked.has(element.propertyName.text) && element.name.text !== element.propertyName.text) {
-            aliases.set(element.name.text, element.propertyName.text);
-          }
+        if (!ts.isIdentifier(element.name)) continue;
+        const propertyName = element.propertyName
+          ? ts.isIdentifier(element.propertyName) || ts.isStringLiteralLike(element.propertyName)
+            ? element.propertyName.text
+            : null
+          : element.name.text;
+        if (propertyName && tracked.has(propertyName) && element.name.text !== propertyName) {
+          aliases.set(element.name.text, propertyName);
         }
       }
     }
@@ -2008,6 +2039,9 @@ function waitVerifySpawnSitesObservation(): unknown {
     }
     return ts.isIdentifier(expr) && waitVariables.has(expr.text);
   };
+  const isRegexObject = (object: ts.Expression): boolean =>
+    ts.isRegularExpressionLiteral(object) ||
+    (ts.isIdentifier(object) && regexIdentifiers.has(object.text));
   const canonicalCallee = (expression: ts.Expression): string | null => {
     if (ts.isIdentifier(expression)) {
       if (tracked.has(expression.text)) return expression.text;
@@ -2016,15 +2050,17 @@ function waitVerifySpawnSitesObservation(): unknown {
     if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.name)) {
       const property = expression.name.text;
       if (!tracked.has(property)) return null;
-      if (property === 'exec') {
-        const object = expression.expression;
-        if (
-          ts.isRegularExpressionLiteral(object) ||
-          (ts.isIdentifier(object) && regexIdentifiers.has(object.text))
-        ) {
-          return null;
-        }
-      }
+      if (property === 'exec' && isRegexObject(expression.expression)) return null;
+      return property;
+    }
+    if (
+      ts.isElementAccessExpression(expression) &&
+      expression.argumentExpression &&
+      ts.isStringLiteralLike(expression.argumentExpression)
+    ) {
+      const property = expression.argumentExpression.text;
+      if (!tracked.has(property)) return null;
+      if (property === 'exec' && isRegexObject(expression.expression)) return null;
       return property;
     }
     return null;
@@ -2130,6 +2166,111 @@ function waitVerifyComparisonGuardsObservation(): unknown {
   visit(sf);
   guards.sort((left, right) => (left.callee < right.callee ? -1 : left.callee > right.callee ? 1 : 0));
   return { guards, otsuInGuards: [...otsuInGuards].sort() };
+}
+
+/** W (static): generation and S7 both call hasUnitReasonBody, with no other why-body regex/function. */
+function unitReasonBodyShapeObservation(): unknown {
+  const contractSource = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/contract.mjs'), 'utf8');
+  const waitSource = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
+  const contractSf = ts.createSourceFile('contract.mjs', contractSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const waitSf = ts.createSourceFile('wait-verify.mjs', waitSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const contains = (sf: ts.SourceFile, parent: ts.Node, child: ts.Node): boolean =>
+    child.getStart(sf) >= parent.getStart(sf) && child.getEnd() <= parent.getEnd();
+  const findVariable = (sf: ts.SourceFile, name: string): ts.VariableDeclaration | null => {
+    let found: ts.VariableDeclaration | null = null;
+    const visit = (node: ts.Node): void => {
+      if (
+        found === null &&
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === name
+      ) {
+        found = node;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return found;
+  };
+  const rawUnitReason = findVariable(contractSf, 'rawUnitReason');
+  const hasUnit = findVariable(contractSf, 'hasUnit');
+  let contractCallsHasUnitReasonBody = false;
+  let contractWhyRegexes = 0;
+  if (rawUnitReason && hasUnit && hasUnit.getStart(contractSf) > rawUnitReason.getStart(contractSf)) {
+    const start = rawUnitReason.getStart(contractSf);
+    const end = hasUnit.getStart(contractSf);
+    const visit = (node: ts.Node): void => {
+      if (node.getStart(contractSf) >= start && node.getEnd() <= end) {
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === 'hasUnitReasonBody'
+        ) {
+          contractCallsHasUnitReasonBody = true;
+        }
+        if (
+          ts.isRegularExpressionLiteral(node) ||
+          (ts.isNewExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === 'RegExp')
+        ) {
+          contractWhyRegexes += 1;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(contractSf);
+  }
+  const waitFunctions: ts.FunctionDeclaration[] = [];
+  const contractFunctions: ts.FunctionDeclaration[] = [];
+  const collectFunctions = (sf: ts.SourceFile, target: ts.FunctionDeclaration[]) => {
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionDeclaration(node) && node.name) target.push(node);
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  };
+  collectFunctions(waitSf, waitFunctions);
+  collectFunctions(contractSf, contractFunctions);
+  const goalHasUnitReason = waitFunctions.find((fn) => fn.name?.text === 'goalHasUnitReason') ?? null;
+  const sharedFunction = waitFunctions.find((fn) => fn.name?.text === 'hasUnitReasonBody') ?? null;
+  let s7CallsHasUnitReasonBody = false;
+  let s7WhyRegexes = 0;
+  if (goalHasUnitReason) {
+    const visit = (node: ts.Node): void => {
+      if (contains(waitSf, goalHasUnitReason, node)) {
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === 'hasUnitReasonBody'
+        ) {
+          s7CallsHasUnitReasonBody = true;
+        }
+        if (
+          ts.isRegularExpressionLiteral(node) ||
+          (ts.isNewExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === 'RegExp')
+        ) {
+          s7WhyRegexes += 1;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(goalHasUnitReason);
+  }
+  const bodyFunctions = [...waitFunctions, ...contractFunctions]
+    .map((fn) => fn.name?.text ?? '')
+    .filter((name) => /UnitReason|ReasonBody/.test(name))
+    .sort();
+  return {
+    contractCallsHasUnitReasonBody,
+    s7CallsHasUnitReasonBody,
+    contractWhyRegexes,
+    s7WhyRegexes,
+    hasSharedFunction: sharedFunction !== null,
+    bodyFunctions,
+  };
 }
 
 function scopeCoversSetupSpec(scope: string[]): boolean {
@@ -2281,6 +2422,7 @@ function runInvariant(invariant: string): unknown {
   }
   if (invariant === "J2''") return orchestrateDocObservation();
   if (invariant === 'J0-STATIC') return waitVerifyComparisonGuardsObservation();
+  if (invariant === 'W-STATIC') return unitReasonBodyShapeObservation();
   if (invariant === 'J1-STATIC') return waitVerifySpawnSitesObservation();
   if (invariant === 'WORK-PLAN') return workPlanExampleObservation();
   if (invariant === 'WORK-PLAN-SCOPE') return workPlanScopeObservation();
@@ -2288,10 +2430,10 @@ function runInvariant(invariant: string): unknown {
 }
 
 defineTableTest<unknown>({
-  name: "I1〜I5, S9, J1', J2'', J0 static, J1 static and the work-plan example",
+  name: "I1〜I5, S9, J1', J2'', J0 static, W static, J1 static and the work-plan example",
   axes: {
     invariant: {
-      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J0-STATIC', 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
+      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J0-STATIC', 'W-STATIC', 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
       neutral: 'I1',
     },
   },
@@ -2299,13 +2441,13 @@ defineTableTest<unknown>({
   run: (row: TableRow) => runInvariant(row.invariant as string),
 });
 
-describe('r6a / r7a table sizes', () => {
+describe('r6a / r7a / r8a table sizes', () => {
   it('every axis product has the fixed number of combinations', () => {
-    expect(edgeTable.rows).toHaveLength(18);
+    expect(edgeTable.rows).toHaveLength(20);
     expect(r3ProductTable.rows).toHaveLength(112);
     expect(r3LaterStartTable.rows).toHaveLength(9);
     expect(r3ShapeTable.rows).toHaveLength(22);
-    expect(whyAgreementTable.rows).toHaveLength(9);
+    expect(whyAgreementTable.rows).toHaveLength(17);
     expect(whyLineSeparatorTable.rows).toHaveLength(3);
     expect(j0KouTable.rows).toHaveLength(24);
     expect(j0OtsuTable.rows).toHaveLength(6);
