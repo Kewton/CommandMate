@@ -9,13 +9,15 @@
  *
  * Rows:
  *   - no body / empty body (Content-Type: application/json) / whitespace-only /
- *     `{}` / an object without target keys / exactly 64 KiB (65536 bytes):
- *     unchanged (same killed set as the query alone)
+ *     `{}` / an object without target keys / BOM + `{}` / exactly 64 KiB
+ *     (65536 bytes, ASCII and multibyte): unchanged (same killed set as the
+ *     query alone)
  *   - each of the four target keys (including a null or empty-string value),
- *     malformed JSON, array, string, number, null, invalid UTF-8, 65537 bytes,
- *     and a Content-Length declaration over 64 KiB: 400 `{ error }`, with no
- *     ownership check, no isRunning, no kill, no releaseAutoYes, no starting
- *     clear, no ledger write, no message delete and no broadcast.
+ *     malformed JSON, array, string, number, null, invalid UTF-8, 65537 bytes
+ *     (ASCII and multibyte), and a Content-Length declaration over 64 KiB:
+ *     400 `{ error }`, with no ownership check, no isRunning, no kill, no
+ *     releaseAutoYes, no starting clear, no ledger write, no message delete
+ *     and no broadcast. The Content-Length over row also reads no body bytes.
  */
 
 export const TARGET_KEYS = ['instanceId', 'instance', 'cliTool', 'cliToolId'] as const;
@@ -42,6 +44,7 @@ const REJECTED_BODIES = new Set([
   'null',
   'invalid-utf8',
   'boundary-65537',
+  'boundary-multibyte-65537',
   'content-length-over',
 ]);
 
@@ -65,6 +68,8 @@ export interface Observation {
   killed: string[];
   errorShape: 'error-only' | 'unexpected' | null;
   zeroChecks: Record<string, number> | null;
+  /** `request.arrayBuffer` calls observed only on the Content-Length over row; null elsewhere. */
+  bodyRead: number | null;
 }
 
 function rejectsBody(body: unknown): boolean {
@@ -84,6 +89,7 @@ export function bodyTargetObservation(row: Record<string, unknown>): Observation
       killed: [],
       errorShape: 'error-only',
       zeroChecks: { ...ZERO_EFFECTS },
+      bodyRead: body === 'content-length-over' ? 0 : null,
     };
   }
   return {
@@ -91,5 +97,6 @@ export function bodyTargetObservation(row: Record<string, unknown>): Observation
     killed: [...KILLED_BY_QUERY[query]].sort(),
     errorShape: null,
     zeroChecks: null,
+    bodyRead: null,
   };
 }

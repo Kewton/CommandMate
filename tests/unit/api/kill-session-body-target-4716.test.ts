@@ -4,11 +4,14 @@
  *
  * The table is the direct product (defineTableTest; oracle
  * `./kill-session-body-target-4716.oracle`, written from the PM disposition and
- * the r1 fixes): body { none, empty (Content-Type: application/json),
- * whitespace-only, `{}`, object without target keys, exactly 64 KiB, each of
- * the four target keys, a target key with null or empty-string value, malformed
- * JSON, array, string, number, null, invalid UTF-8, 65537 bytes, Content-Length
- * claiming over 64 KiB } × query { none, instance, cliTool, both }.
+ * the r1/r2 fixes): body { none, empty (Content-Type: application/json),
+ * whitespace-only, `{}`, object without target keys, BOM + `{}`, exactly 64 KiB
+ * (ASCII and multibyte), each of the four target keys, a target key with null
+ * or empty-string value, malformed JSON, array, string, number, null, invalid
+ * UTF-8, 65537 bytes (ASCII and multibyte), Content-Length claiming over
+ * 64 KiB } × query { none, instance, cliTool, both }. The exact-64 KiB and
+ * 65537-byte ASCII rows declare Content-Length explicitly. The Content-Length
+ * over row also asserts `request.arrayBuffer` was not called.
  *
  * The target key axis is the oracle's four literal keys (not imported from the
  * route). Three separate tests pin the order: missing worktree (404), malformed
@@ -120,7 +123,9 @@ const BODY_AXIS = [
   'whitespace-only',
   'empty-object',
   'no-target-keys',
+  'bom-object',
   'boundary-65536',
+  'boundary-multibyte-65536',
   ...KEY_AXIS.map((key) => `target-key:${key}`),
   'target-key-null',
   'target-key-empty-string',
@@ -131,6 +136,7 @@ const BODY_AXIS = [
   'null',
   'invalid-utf8',
   'boundary-65537',
+  'boundary-multibyte-65537',
   'content-length-over',
 ] as const;
 
@@ -148,13 +154,30 @@ const killed: string[] = [];
 let isRunningCalls = 0;
 let stopPollersSpy: ReturnType<typeof vi.spyOn>;
 
+function paddedBody(base: string, bytes: number): string {
+  const missing = bytes - Buffer.byteLength(base, 'utf8');
+  if (missing < 0) throw new Error(`base is ${Buffer.byteLength(base, 'utf8')} bytes, over ${bytes}`);
+  return base + ' '.repeat(missing);
+}
+
 function paddedObjectBody(bytes: number): string {
-  const base = JSON.stringify({ note: 'ok' });
-  return base + ' '.repeat(bytes - Buffer.byteLength(base));
+  return paddedBody(JSON.stringify({ note: 'ok' }), bytes);
+}
+
+function paddedMultibyteObjectBody(bytes: number): string {
+  const body = paddedBody(JSON.stringify({ note: 'あ' }), bytes);
+  if (Buffer.byteLength(body, 'utf8') !== bytes) {
+    throw new Error(`multibyte body is not ${bytes} bytes`);
+  }
+  return body;
 }
 
 function utf8Bytes(text: string): number[] {
   return Array.from(new TextEncoder().encode(text));
+}
+
+function arrayBufferOf(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
 function requestFor(bodyId: string, query: QueryAxis): NextRequest {
@@ -176,15 +199,25 @@ function requestFor(bodyId: string, query: QueryAxis): NextRequest {
       body: JSON.stringify({ note: 'ok' }),
     });
   }
+  if (bodyId === 'boundary-65536' || bodyId === 'boundary-65537') {
+    const bytes = bodyId === 'boundary-65536' ? 65536 : 65537;
+    return new NextRequest(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Length': String(bytes) },
+      body: paddedObjectBody(bytes),
+    });
+  }
   let body: string | ArrayBuffer;
   if (bodyId === 'empty-object') {
     body = '{}';
   } else if (bodyId === 'no-target-keys') {
     body = JSON.stringify({ foo: 'bar' });
-  } else if (bodyId === 'boundary-65536') {
-    body = paddedObjectBody(65536);
-  } else if (bodyId === 'boundary-65537') {
-    body = paddedObjectBody(65537);
+  } else if (bodyId === 'bom-object') {
+    body = arrayBufferOf(new Uint8Array([0xef, 0xbb, 0xbf, ...utf8Bytes('{}')]));
+  } else if (bodyId === 'boundary-multibyte-65536') {
+    body = paddedMultibyteObjectBody(65536);
+  } else if (bodyId === 'boundary-multibyte-65537') {
+    body = paddedMultibyteObjectBody(65537);
   } else if (bodyId.startsWith('target-key:')) {
     body = JSON.stringify({ [bodyId.slice('target-key:'.length)]: 'opencode' });
   } else if (bodyId === 'target-key-null') {
@@ -202,8 +235,7 @@ function requestFor(bodyId: string, query: QueryAxis): NextRequest {
   } else if (bodyId === 'null') {
     body = 'null';
   } else if (bodyId === 'invalid-utf8') {
-    const bytes = new Uint8Array([...utf8Bytes('{"note":"'), 0xff, ...utf8Bytes('"}')]);
-    body = bytes.buffer as ArrayBuffer;
+    body = arrayBufferOf(new Uint8Array([...utf8Bytes('{"note":"'), 0xff, ...utf8Bytes('"}')]));
   } else {
     throw new Error(`unknown body id: ${bodyId}`);
   }
@@ -315,7 +347,9 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
           { value: 'whitespace-only', reason: '空白だけの本文は空として今のまま' },
           { value: 'empty-object', reason: '{} は宛先の鍵が無いので今のまま' },
           { value: 'no-target-keys', reason: '宛先の鍵の無いオブジェクトは今のまま' },
+          { value: 'bom-object', reason: '先頭 BOM 付きの本文は BOM を外して読むので今のまま' },
           { value: 'boundary-65536', reason: 'ちょうど 64 KiB（65536 バイト）の本文は今のまま' },
+          { value: 'boundary-multibyte-65536', reason: '多バイト文字を含みバイト数でちょうど 64 KiB の本文は今のまま' },
         ],
       },
       query: {
@@ -327,9 +361,16 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
     run: async (row) => {
       const bodyId = row.body as string;
       const query = row.query as QueryAxis;
-      const response = await POST(requestFor(bodyId, query), {
-        params: Promise.resolve({ id: WORKTREE_ID }),
-      });
+      const request = requestFor(bodyId, query);
+      let bodyRead: number | null = null;
+      let response: Response;
+      if (bodyId === 'content-length-over') {
+        const arrayBufferSpy = vi.spyOn(request, 'arrayBuffer');
+        response = await POST(request, { params: Promise.resolve({ id: WORKTREE_ID }) });
+        bodyRead = arrayBufferSpy.mock.calls.length;
+      } else {
+        response = await POST(request, { params: Promise.resolve({ id: WORKTREE_ID }) });
+      }
       const body = (await response.json()) as Record<string, unknown>;
       const keys = Object.keys(body).sort();
       const errorShape =
@@ -363,6 +404,7 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
         killed: [...killed].sort(),
         errorShape: errorShape === 'error-only' ? 'error-only' : errorShape === null ? null : 'unexpected',
         zeroChecks,
+        bodyRead,
       };
     },
   });

@@ -714,7 +714,7 @@ feature/foo
 - 対応API:
   - `POST /api/worktrees/:id/send` - メッセージ送信
   - `POST /api/worktrees/:id/respond` - プロンプト応答
-  - `POST /api/worktrees/:id/kill-session` - セッション終了（宛先はクエリ `?instance` / `?cliTool` で指定し、本文に宛先の鍵がある場合や空でない本文が UTF-8 の JSON オブジェクトとして読めない場合、64 KiB を超える場合は 400。Issue #4716）
+  - `POST /api/worktrees/:id/kill-session` - セッション終了（宛先はクエリ `?instance` / `?cliTool` で指定し、本文は空（長さ 0 か空白だけ）なら従来どおり、宛先の鍵がある場合や空でない本文が UTF-8 の JSON オブジェクトとして読めない場合、64 KiB を超える場合は 400。Issue #4716）
   - `GET /api/worktrees` - ワークツリー一覧（セッション状態含む）
 
 **将来拡張:**
