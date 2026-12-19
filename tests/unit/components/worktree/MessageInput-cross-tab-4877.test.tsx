@@ -35,8 +35,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, fireEvent, act, cleanup, screen } from '@testing-library/react';
+import { render, fireEvent, act, cleanup, screen, within } from '@testing-library/react';
 import { MessageInput } from '@/components/worktree/MessageInput';
+import { SessionTile } from '@/components/sessions/SessionTile';
+import { ToastProvider } from '@/components/common/Toast';
 import { ApiError } from '@/lib/api-client';
 import {
   appendDraftText,
@@ -56,6 +58,7 @@ import {
   type StoreFaults,
 } from '@tests/helpers/draft-store-fault-4604';
 import { mockCommandGroups, getTextarea } from '@tests/helpers/message-input-test-utils';
+import type { Worktree } from '@/types/models';
 
 vi.mock('next-intl', async () => {
   const { createRealIntlMock } = await import('@tests/helpers/real-intl');
@@ -81,6 +84,38 @@ vi.mock('@/hooks/useSlashCommands', () => ({
   })),
 }));
 vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => false }));
+vi.mock('next/navigation', () => ({
+  usePathname: () => '/sessions',
+  useSearchParams: () => new URLSearchParams(),
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
+}));
+vi.mock('next/link', () => ({
+  default: ({ children, href, ...props }: { children: React.ReactNode; href: string; [key: string]: unknown }) =>
+    React.createElement('a', { href, ...props }, children),
+}));
+vi.mock('@/components/worktree/TerminalDisplay', () => ({
+  TerminalDisplay: () => React.createElement('div', { 'data-testid': 'terminal-display' }),
+}));
+vi.mock('@/hooks/useTerminalPanePolling', () => ({
+  useTerminalPanePolling: () => ({
+    terminal: {
+      output: '', realtimeSnippet: '', isRunning: true, isThinking: false, sessionStatus: 'ready',
+      isSelectionListActive: false, isPagerActive: false, isDismissablePanelActive: false,
+      isUnclassifiedActive: false, composerText: '', agentMode: 'unknown', startingSince: null,
+      attaching: false, autoScroll: true,
+    },
+    prompt: { visible: false, data: null, messageId: null, answering: false },
+    agentSession: { session: null, context: null },
+    setAutoScroll: vi.fn(), setPromptAnswering: vi.fn(), clearPrompt: vi.fn(), refresh: vi.fn(),
+  }),
+}));
+vi.mock('@/hooks/useSplitMessages', () => ({
+  useSplitMessages: () => ({ messages: [], isLoading: false, refresh: vi.fn() }),
+}));
+vi.mock('@/components/providers/WorktreesCacheProvider', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/providers/WorktreesCacheProvider')>();
+  return { ...actual, useOptionalWorktreesCacheContext: () => null };
+});
 
 const I1 = 'inst-a';
 const I2 = 'inst-b';
@@ -101,7 +136,7 @@ const SEEN: string[] = [S_TEXT, ''];
 let seq = 0;
 const freshWorktree = (): string => `wt-4877-${++seq}`;
 
-function Composer({ wt, instance, onOptimisticSend }: { wt: string; instance: string; onOptimisticSend?: () => void }) {
+function Composer({ wt, instance, onOptimisticSend, paneUnknownMarks }: { wt: string; instance: string; onOptimisticSend?: () => void; paneUnknownMarks?: boolean }) {
   return (
     <MessageInput
       worktreeId={wt}
@@ -111,6 +146,7 @@ function Composer({ wt, instance, onOptimisticSend }: { wt: string; instance: st
       isSessionRunning
       onOptimisticSend={onOptimisticSend}
       onMessageSent={vi.fn()}
+      paneUnknownMarks={paneUnknownMarks}
     />
   );
 }
@@ -291,16 +327,61 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
 
   // Count method: comments are stripped (stripComments), then each identifier is counted as
   // `\b<name>\s*\(` — the definition has `= useCallback(` between the name and `(`, so only call points
-  // are counted. A new call point (a new write path) turns this red and extends the table.
+  // are counted. Issue #4877 r3: the one write entry is `writeDraftSave` (the old wrapper names are gone);
+  // its call points include the band's flush (6). A new call point turns this red and extends the table.
   it('MessageInput.tsx call points', () => {
     const src = stripComments(read('src/components/worktree/MessageInput.tsx'));
     const count = (name: string): number => (src.match(new RegExp(`\\b${name}\\s*\\(`, 'g')) ?? []).length;
     expect({
-      saveHeldDraft: count('saveHeldDraft'),
+      writeDraftSave: count('writeDraftSave'),
       releaseSentTags: count('releaseSentTags'),
       clearStoredDraft: count('clearStoredDraft'),
-      writeDraftSave: count('writeDraftSave'),
-    }).toEqual({ saveHeldDraft: 4, releaseSentTags: 2, clearStoredDraft: 2, writeDraftSave: 2 });
+      saveHeldDraft: count('saveHeldDraft'),
+      writeDraftText: count('writeDraftText'),
+    }).toEqual({ writeDraftSave: 6, releaseSentTags: 2, clearStoredDraft: 2, saveHeldDraft: 0, writeDraftText: 0 });
+  });
+
+  // Issue #4877 r3 INV-10: a counting test is not hidden behind a helper or a wrapper — no function
+  // whose body only assigns to a ref it was given, and no function whose body only forwards to a write
+  // entry (the write entry itself is `writeDraftSave`, whose body does the work).
+  it('no helper or wrapper hides a ref assignment or a write entry (INV-10)', () => {
+    const files = [
+      stripComments(read('src/components/worktree/MessageInput.tsx')),
+      stripComments(read('src/lib/drafts/message-draft.ts')),
+    ];
+    const writeEntries = ['writeDraftSave', 'writeDraftText', 'saveHeldDraft', 'writeRetarget'];
+    const paramsOf = (params: string): string[] =>
+      params
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => p !== '')
+        .map((p) => p.replace(/^\.\.\./, '').split(/[:=]/)[0]!.trim());
+    const refOnly: string[] = [];
+    const forwarders: string[] = [];
+    for (const src of files) {
+      for (const m of src.matchAll(/function\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)[^{]*\{([^{}]*)\}/g)) {
+        const body = m[3]!.replace(/\s+/g, ' ').trim();
+        const assign = /^([A-Za-z_$][\w$]*)\.current\s*=\s*[^;]+;?$/.exec(body);
+        if (assign && paramsOf(m[2]!).includes(assign[1]!)) refOnly.push(`${m[1]}: ${body}`);
+        const ret = new RegExp(`^return\\s+(${writeEntries.join('|')})\\s*\\(`).exec(body);
+        if (ret) forwarders.push(`${m[1]} -> ${ret[1]}`);
+      }
+      for (const m of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*useCallback\(\s*(?:<[^>]*>)?\s*\(([^)]*)\)[^=]*=>\s*(?:\{\s*return\s+([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*;?\s*\}|([A-Za-z_$][\w$]*)\s*\()/g)) {
+        const called = m[3] ?? m[4];
+        if (called && writeEntries.includes(called)) forwarders.push(`${m[1]} -> ${called}`);
+      }
+      for (const m of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*(?:\{\s*return\s+([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*;?\s*\}|([A-Za-z_$][\w$]*)\s*\()/g)) {
+        const called = m[4] ?? m[5];
+        if (called && writeEntries.includes(called)) forwarders.push(`${m[1]} -> ${called}`);
+      }
+      for (const m of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*\{([^{}]*)\}/g)) {
+        const params = paramsOf(m[2] ?? m[3] ?? '');
+        const body = m[4]!.replace(/\s+/g, ' ').trim();
+        const assign = /^([A-Za-z_$][\w$]*)\.current\s*=\s*[^;]+;?$/.exec(body);
+        if (assign && params.includes(assign[1]!)) refOnly.push(`${m[1]}: ${body}`);
+      }
+    }
+    expect({ refOnly, forwarders }).toEqual({ refOnly: [], forwarders: [] });
   });
 
   // Issue #4877 r2 INV-4': knownText is assigned only inside adoptKnownDraftText; its callers and their
@@ -367,8 +448,12 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
     const start = src.indexOf('export function writeRetarget');
     expect(start).toBeGreaterThanOrEqual(0);
     const body = src.slice(start);
-    const block = body.match(/(?:const|let) text =([\s\S]*?)const prevSendMarks/);
+    // Issue #4877 r3 (codex P3-7): the range runs to the end of the branch that decides the text (past
+    // prevSendMarks, through the conflict's text assignment), up to sendMark.
+    const block = body.match(/(?:const|let) text =([\s\S]*?)const sendMark =/);
     expect(block).not.toBeNull();
+    expect(block![1]).toContain('const prevSendMarks');
+    expect(block![1]).toMatch(/const prevSendMarks[\s\S]*\btext\s*=/);
     const kinds = [...block![1].matchAll(/op\.kind === '([a-zA-Z]+)'/g)].map((m) => m[1]!);
     const replacement = [...new Set(kinds.filter((k) => k !== 'append' && k !== 'moveIn' && k !== 'moveOut'))];
     expect(replacement).toEqual(['sent', 'save']);
@@ -1007,5 +1092,348 @@ describe('[#4877 r2 X3] the other tab\'s own road (two module worlds)', () => {
     expect(stored.match(/\bb2\b/g)?.length ?? 0).toBe(1);
     a.unmount();
     b.unmount();
+  });
+});
+
+function dispatchPageHide(persisted = true) {
+  const event = new Event('pagehide');
+  Object.defineProperty(event, 'persisted', { value: persisted });
+  window.dispatchEvent(event);
+}
+
+function draftValueWithPane(text: string, target: string, entryText = 'PANESEND'): string {
+  return JSON.stringify({
+    v: 1,
+    text,
+    tags: [],
+    unknown: null,
+    sendMark: [{ text: entryText, target, via: 'pane' }],
+  });
+}
+
+function tileWorktree(wt: string, roster: Record<string, 'claude' | 'codex'>): Worktree {
+  return {
+    id: wt,
+    name: 'feature/test',
+    path: '/path/to/wt',
+    repositoryPath: '/path/to/repo',
+    repositoryName: 'MyRepo',
+    agentInstances: Object.entries(roster).map(([id, cliTool], order) => ({ id, cliTool, alias: '', order })),
+    isWaitingForResponse: false,
+    sessionStatusByInstance: Object.fromEntries(
+      Object.keys(roster).map((id) => [id, { isRunning: true, isWaitingForResponse: false, isProcessing: false }]),
+    ),
+  } as Worktree;
+}
+
+describe('[#4877 r3 Y] pagehide alignment and the remaining fixes', () => {
+  async function setUpBand() {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await act(async () => {
+      rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    });
+    await flushEffects();
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    expect(rawDraft(key).text).toBe(O_TEXT);
+    return { wt, key, send, view };
+  }
+
+  it('Y1: band → pagehide(persisted) → render → type C\' → switch keeps O', async () => {
+    const { wt, key, send, view } = await setUpBand();
+    await act(async () => {
+      dispatchPageHide(true);
+    });
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, C_TEXT));
+    const prime = 'TYPEDPRIME';
+    fireEvent.change(getTextarea(), { target: { value: `${getTextarea().value}\n\n${prime}` } });
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(appendDraftText(appendDraftText(O_TEXT, C_TEXT), prime));
+    expect(stored.split(O_TEXT).length - 1).toBe(1);
+    view.unmount();
+  });
+
+  it('Y2: band → type C2 → pagehide before 500 ms → advance 500 ms keeps O\\n\\nC2', async () => {
+    const { key, view } = await setUpBand();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
+    await act(async () => {
+      dispatchPageHide(true);
+    });
+    await flushEffects();
+    await advance(500);
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, C_TEXT_2));
+    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, C_TEXT_2));
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    view.unmount();
+  });
+
+  it('Y3: after Y2, rerender with other props and unmount keeps O and C2', async () => {
+    const { wt, key, view } = await setUpBand();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
+    await act(async () => {
+      dispatchPageHide(true);
+    });
+    await flushEffects();
+    await advance(500);
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={vi.fn()} />);
+    await flushEffects();
+    await act(async () => {
+      view.unmount();
+    });
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, C_TEXT_2));
+  });
+
+  it('Y4-i: typed contains the current stored O → typed is written as is, O once', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const base = appendDraftText(O_TEXT, C_TEXT);
+    seed(key, base);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(base);
+    const typed = `補足\n\n${O_TEXT}\n\n${C_TEXT}`;
+    fireEvent.change(getTextarea(), { target: { value: typed } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(typed);
+    expect(stored.split(O_TEXT).length - 1).toBe(1);
+    view.unmount();
+  });
+
+  it('Y4-ii: typed starts with known at a boundary → only the difference is added', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: `${S_TEXT} c` } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, 'c'));
+    view.unmount();
+  });
+
+  it('Y4-iii-a: mid-word (build → build-cache, stored deploy) → deploy\\n\\nbuild-cache', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, 'build');
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: 'build-cache' } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: 'deploy' }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText('deploy', 'build-cache'));
+    view.unmount();
+  });
+
+  it('Y4-iii-b: edited middle (not starting with known, not containing stored) → whole typed', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    const typed = `edited-${S_TEXT}`;
+    fireEvent.change(getTextarea(), { target: { value: typed } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, typed));
+    view.unmount();
+  });
+
+  it('Y5: three repeated prefix edits and collisions do not keep growing, O once', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const base = appendDraftText(O_TEXT, C_TEXT);
+    seed(key, base);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    const prefixes = ['p1\n\n', 'p2\n\n', 'p3\n\n'];
+    let lengthAfter2 = 0;
+    for (let i = 0; i < 3; i += 1) {
+      rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+      await flushEffects();
+      const prefix = prefixes[i]!;
+      fireEvent.change(getTextarea(), { target: { value: `${prefix}${getTextarea().value}` } });
+      view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+      await flushEffects();
+      const stored = rawDraft(key).text;
+      if (i === 0) expect(stored.split(O_TEXT).length - 1).toBe(1);
+      if (i === 1) lengthAfter2 = stored.length;
+      if (i === 2) {
+        expect(stored.length).toBeLessThanOrEqual(lengthAfter2 + prefix.length);
+        expect(stored.split(O_TEXT).length - 1).toBe(1);
+      }
+      if (i < 2) {
+        view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+        await flushEffects();
+      }
+    }
+    view.unmount();
+  });
+
+  it('Y6: H2 with the input back to S closes the band, stores S, and a reload restores S', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    rawStore().remove(getDraftValueKey(key));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: S_TEXT } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    expect(rawDraft(key).text).toBe(S_TEXT);
+    view.unmount();
+    const reloaded = render(<Composer wt={wt} instance={I1} onOptimisticSend={vi.fn()} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    reloaded.unmount();
+  });
+
+  it('Y7a: W2 with nothing added is not a write failure — no warning, onPreviousDraftSaved true', async () => {
+    const wt = freshWorktree();
+    const key1 = getInstanceDraftKey(wt, I1);
+    const key2 = getInstanceDraftKey(wt, I2);
+    seed(key1, S_TEXT);
+    const send = vi.fn();
+    const showToast = vi.fn();
+    const onPrev = vi.fn();
+    const view = render(
+      <MessageInput
+        worktreeId={wt}
+        cliToolId="claude"
+        instanceId={I1}
+        draftScope="instance"
+        isSessionRunning
+        onOptimisticSend={send}
+        showToast={showToast}
+        onPreviousDraftSaved={onPrev}
+      />,
+    );
+    await flushEffects();
+    rawStore().set(getDraftValueKey(key1), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(
+      <MessageInput
+        worktreeId={wt}
+        cliToolId="claude"
+        instanceId={I2}
+        draftScope="instance"
+        isSessionRunning
+        onOptimisticSend={send}
+        showToast={showToast}
+        onPreviousDraftSaved={onPrev}
+      />,
+    );
+    await flushEffects();
+    expect(showToast).not.toHaveBeenCalled();
+    expect(onPrev).toHaveBeenCalledWith(key1, true);
+    expect(rawDraft(key1).text).toBe(O_TEXT);
+    expect(rawDraft(key2).text).toBe('');
+    view.unmount();
+  });
+
+  it('Y7b: roster auto-switch moves O to the fallback instance', async () => {
+    const wt = freshWorktree();
+    const keyX = getInstanceDraftKey(wt, I1);
+    const keyY = getInstanceDraftKey(wt, I2);
+    seed(keyX, S_TEXT);
+    const tree = (roster: Record<string, 'claude' | 'codex'>, shown?: string) => (
+      <ToastProvider>
+        <SessionTile
+          worktree={tileWorktree(wt, roster)}
+          enabled
+          connectivity={{ offline: false, reachable: true }}
+          instanceIds={shown ? [shown] : undefined}
+        />
+      </ToastProvider>
+    );
+    const view = render(tree({ [I1]: 'claude', [I2]: 'claude' }, I1));
+    await flushEffects();
+    const ta = () => within(screen.getByTestId(`session-tile-composer-${wt}`)).getByTestId('message-input-textarea') as HTMLTextAreaElement;
+    expect(ta().value).toBe(S_TEXT);
+    rawStore().set(getDraftValueKey(keyX), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(tree({ [I2]: 'claude' }));
+    await flushEffects();
+    expect(rawDraft(keyX).text).toBe('');
+    expect(rawDraft(keyY).text).toBe(O_TEXT);
+    view.unmount();
+  });
+
+  it('Y8a: W7 adopting O reflects its pane entries from the same read', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const otherValue = draftValueWithPane(O_TEXT, sendUnknownMarkTarget(wt, I1), 'PANESEND');
+    const send = vi.fn(() => {
+      rawStore().set(getDraftValueKey(key), otherValue);
+    });
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} paneUnknownMarks />);
+    await flushEffects();
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(getTextarea().value).toBe(O_TEXT);
+    expect(rawStore().get(getDraftValueKey(key))).toBe(otherValue);
+    expect(screen.queryByTestId('message-input-send-unknown-text')?.textContent ?? '').toContain('PANESEND');
+    view.unmount();
+  });
+
+  it('Y8b: load adopting O reflects its pane entries from the same read', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} paneUnknownMarks />);
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    const o2 = 'SECONDOTHER';
+    rawStore().set(getDraftValueKey(key), draftValueWithPane(o2, sendUnknownMarkTarget(wt, I1), 'PANESEND'));
+    await flushEffects();
+    fireEvent.click(screen.getByTestId(BAND_LOAD));
+    await flushEffects();
+    expect(getTextarea().value).toBe(o2);
+    expect(screen.queryByTestId('message-input-send-unknown-text')?.textContent ?? '').toContain('PANESEND');
+    view.unmount();
   });
 });
