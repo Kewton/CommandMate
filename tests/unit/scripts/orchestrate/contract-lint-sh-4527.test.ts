@@ -85,7 +85,7 @@ describe('a worktree declaring lint-sh gets it in the contract gates (#4527)', (
 
   it('negative control: a worktree that does not declare lint-sh keeps its gates exactly as before', () => {
     expect(generated(DECLARES_NOT)).toEqual(['lint', 'typecheck', 'unit-related']);
-    expect(generated(DECLARES_NOT, { gates: ['lint', 'unit'] })).toEqual(['lint', 'unit']);
+    expect(generated(DECLARES_NOT, { gates: ['lint', 'unit'], unitReason: { kind: 'rename', why: '広い rename で import の関係が変わる' } })).toEqual(['lint', 'unit']);
     expect(generated(DECLARES_NOT, { kind: 'refactor', scope: ['src/lib/x/**'], refactor: { mergesCopies: true } })).toEqual([
       'lint',
       'typecheck',
@@ -94,11 +94,11 @@ describe('a worktree declaring lint-sh gets it in the contract gates (#4527)', (
 
   it('negative control: no verify.yaml at all changes nothing', () => {
     expect(generated(null)).toEqual(['lint', 'typecheck', 'unit-related']);
-    expect(generated(null, { gates: ['lint', 'unit'] })).toEqual(['lint', 'unit']);
+    expect(generated(null, { gates: ['lint', 'unit'], unitReason: { kind: 'rename', why: '広い rename で import の関係が変わる' } })).toEqual(['lint', 'unit']);
   });
 
   it('does not duplicate one the config already wrote', () => {
-    expect(generated(DECLARES, { gates: ['lint', 'lint-sh', 'unit'] })).toEqual(['lint', 'lint-sh', 'unit']);
+    expect(generated(DECLARES, { gates: ['lint', 'lint-sh', 'unit'], unitReason: { kind: 'rename', why: '広い rename で import の関係が変わる' } })).toEqual(['lint', 'lint-sh', 'unit']);
   });
 
   it('is added before the gate checks, so a full list plus it is refused rather than sent', () => {

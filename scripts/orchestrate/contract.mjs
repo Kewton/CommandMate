@@ -126,6 +126,10 @@ export const UNIT_RELATED_GATE = {
   timeoutSec: 5400,
   mutex: 'cpu.heavy',
 };
+/** Why a contract selects the full `unit` gate (Issue #4875; docs/orchestrate/ci-merge.md 6-1-1). */
+export const UNIT_REASON_KINDS = Object.freeze(['setup', 'rename', 'shared-meaning']);
+const UNIT_REASON_REQUIRED_PROBLEM =
+  'unitReason: gates includes "unit" needs unitReason { kind: setup | rename | shared-meaning, why: "<1 文>" } — 全体の unit は手元で 50〜90 分超（ci-merge.md 6-1-1）。既定は unit-related、全体は CI の Unit Tests が見る';
 
 /**
  * The routes table (#3884): columns are the paths that read or publish a shared
@@ -336,6 +340,19 @@ function declaresGate(worktree, id) {
   }
 }
 
+/** Whether the scope includes one of the paths that makes `kind: setup` mechanical (ci-merge.md 6-1-1). */
+function scopeCoversUnitSetup(scope) {
+  return scope.some(
+    (pattern) =>
+      matchesPath(pattern, 'tests/setup.ts') ||
+      matchesPath(pattern, 'vitest.config.ts') ||
+      matchesPath(pattern, 'tests/helpers/x.ts') ||
+      pattern === 'tests/helpers' ||
+      pattern === 'tests/helpers/' ||
+      pattern.startsWith('tests/helpers/')
+  );
+}
+
 export function touchesFixtures(scope) {
   return scope.some((pattern) => pattern === 'tests/fixtures' || pattern.startsWith('tests/fixtures/'));
 }
@@ -537,6 +554,44 @@ export function normalizeConfig(raw, options = {}) {
     else if (pattern.split('/').includes('..')) problems.push(`${at}: must not escape the worktree root with ".." (got "${pattern}")`);
   });
 
+  const rawUnitReason = raw.unitReason;
+  let unitReason = null;
+  if (rawUnitReason !== undefined && rawUnitReason !== null) {
+    if (typeof rawUnitReason !== 'object' || Array.isArray(rawUnitReason)) {
+      problems.push('unitReason: must be a mapping { kind, why }');
+    } else {
+      for (const key of Object.keys(rawUnitReason)) {
+        if (!['kind', 'why'].includes(key)) problems.push(`unitReason.${key}: unknown key (kind / why)`);
+      }
+      const { kind, why } = rawUnitReason;
+      if (!UNIT_REASON_KINDS.includes(kind)) {
+        problems.push(`unitReason.kind: must be one of ${UNIT_REASON_KINDS.join(' / ')} (got ${kind})`);
+      }
+      const reason = requireReason(why, 'unitReason.why: the reason must be a non-empty string', problems);
+      if (UNIT_REASON_KINDS.includes(kind) && reason !== null) unitReason = { kind, why: reason };
+    }
+  }
+  const hasUnit = gates.includes('unit');
+  if (hasUnit && (rawUnitReason === undefined || rawUnitReason === null)) {
+    problems.push(UNIT_REASON_REQUIRED_PROBLEM);
+  }
+  if (rawUnitReason !== undefined && rawUnitReason !== null && !hasUnit) {
+    problems.push(`unitReason: gates must include "unit" (got ${gates.join(', ') || 'none'})`);
+  }
+  if (
+    hasUnit &&
+    rawUnitReason !== undefined &&
+    rawUnitReason !== null &&
+    typeof rawUnitReason === 'object' &&
+    !Array.isArray(rawUnitReason) &&
+    rawUnitReason.kind === 'setup' &&
+    !scopeCoversUnitSetup(scope)
+  ) {
+    problems.push(
+      'unitReason.kind: "setup" needs the scope to include tests/setup.ts, tests/helpers/** or vitest.config.ts (ci-merge.md 6-1-1)'
+    );
+  }
+
   // 2-4-3: a refactor must not rewrite tests — only the tests the contract names, for their import lines.
   if (kindName === 'refactor') {
     for (const pattern of scope) {
@@ -612,6 +667,7 @@ export function normalizeConfig(raw, options = {}) {
     gates,
     scope,
     decisions,
+    unitReason,
     section,
     bump,
     commitType,
@@ -1039,10 +1095,16 @@ function fill(template, values) {
  * @returns {string}
  */
 export function renderGoal(config) {
+  const decisionItems = [...(config.decisions ?? [])];
+  if (config.unitReason) {
+    decisionItems.push(
+      `【全体の unit】${config.unitReason.kind}: ${config.unitReason.why}（ci-merge.md 6-1-1）`
+    );
+  }
   const decisions =
-    config.decisions.length === 0
+    decisionItems.length === 0
       ? ''
-      : `\n## この契約での決定（Issue の「決めること」への答え。これに従う）\n${config.decisions.map((d) => `- ${d}`).join('\n')}`;
+      : `\n## この契約での決定（Issue の「決めること」への答え。これに従う）\n${decisionItems.map((d) => `- ${d}`).join('\n')}`;
   const issueBody = config.issueBody ? `\n## Issue 本文\n${config.issueBody}` : '';
   // changelog-fragments.mjs: the entry follows the optional `<!-- bump: … -->` line (#3480).
   const fragmentInclude = config.secondWorkItem ? [SECOND_WORK_ITEM_SECTION] : [];

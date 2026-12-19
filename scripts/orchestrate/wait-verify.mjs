@@ -99,6 +99,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import YAML from 'yaml';
 import { appendRecord, envCleanItemsNote, envCleanShared, formatEnvCleanShared, inItem, readRecords } from './run-log.mjs';
 import { dirtyPaths } from './dirty-tree.mjs';
 import { resolveInstanceThroughCli } from './resolve-instance.mjs';
@@ -857,6 +859,83 @@ function readTask(run, cli, taskId, cwd) {
   return task && task.id === taskId ? task : null;
 }
 
+const CONTRACT_CHANGED_MESSAGE = '契約のファイルが task の作成の後に変わった。task を作り直して verify';
+const UNIT_REASON_MARKER = '【全体の unit】';
+
+/** `verify.gates` as the task stores it: absent/null is all gates, entries trimmed. */
+function contractGatesOf(verify) {
+  const gates = verify && typeof verify === 'object' ? verify.gates : undefined;
+  if (gates === undefined || gates === null) return null;
+  return Array.isArray(gates) ? gates.map((id) => (typeof id === 'string' ? id.trim() : id)) : gates;
+}
+
+/** `scope` as the contract parser keeps it: allow and deny lists, missing entries empty, strings trimmed. */
+function contractScopeOf(scope) {
+  const list = (value) => {
+    if (value === undefined || value === null) return [];
+    return Array.isArray(value) ? value.map((p) => (typeof p === 'string' ? p.trim() : p)) : value;
+  };
+  if (scope === undefined || scope === null) return { allow: [], deny: [] };
+  if (typeof scope !== 'object' || Array.isArray(scope)) return scope;
+  return { allow: list(scope.allow), deny: list(scope.deny) };
+}
+
+/** The contract file inside the worktree, or null when absent, unreadable, outside or not a YAML mapping. */
+function readContractYaml(worktree, contractPath) {
+  if (typeof contractPath !== 'string' || contractPath.trim() === '') return null;
+  const root = path.resolve(worktree);
+  const file = path.resolve(root, contractPath);
+  if (file !== root && !file.startsWith(root + path.sep)) return null;
+  try {
+    const parsed = YAML.parse(fs.readFileSync(file, 'utf8'));
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Before a verification of `taskId`, hold the task's stored contract to its
+ * contract file and to the reason line (Issue #4875). Returns 2 when the
+ * verification must not run, else null.
+ */
+function beforeVerifyTaskCheck({ run, cli, cwd, error, taskId, worktree }) {
+  const task = readTask(run, cli, taskId, cwd);
+  if (!task) return null;
+  const contract = task.contract ?? null;
+  const taskGates = contractGatesOf(contract?.verify);
+  const taskScope = contractScopeOf(contract?.scope);
+  const parsed = readContractYaml(worktree, task.contractPath);
+  if (parsed === null) {
+    const shown =
+      typeof task.contractPath === 'string' && task.contractPath.trim() !== '' ? task.contractPath : '-';
+    error(
+      `wait-verify: note: task ${taskId}: contractPath (${shown}) を照らせない（無い・読めない・yaml でない）— 契約のファイルを比べずに verify する`
+    );
+  } else {
+    const fileGates = contractGatesOf(parsed.verify);
+    const fileScope = contractScopeOf(parsed.scope);
+    const gatesDiffer = !isDeepStrictEqual(taskGates, fileGates);
+    const scopeDiffer = !isDeepStrictEqual(taskScope, fileScope);
+    if (gatesDiffer || scopeDiffer) {
+      const details = [];
+      if (gatesDiffer) details.push(`verify.gates task=${JSON.stringify(taskGates)} file=${JSON.stringify(fileGates)}`);
+      if (scopeDiffer) details.push(`scope task=${JSON.stringify(taskScope)} file=${JSON.stringify(fileScope)}`);
+      error(`wait-verify: task ${taskId}: ${CONTRACT_CHANGED_MESSAGE} (${details.join('; ')})`);
+      return 2;
+    }
+  }
+  const goal =
+    typeof task.goal === 'string' ? task.goal : typeof contract?.goal === 'string' ? contract.goal : '';
+  if (Array.isArray(taskGates) && taskGates.includes('unit') && !goal.includes(UNIT_REASON_MARKER)) {
+    error(
+      `wait-verify: task ${taskId}: gates に unit があるが goal に「${UNIT_REASON_MARKER}」が無い。task を作り直して verify (ci-merge.md 6-1-1)`
+    );
+    return 2;
+  }
+  return null;
+}
+
 /** The reason recorded after `unconfirmed:` when a newer task took over the worktree. */
 export function supersededReason(newer, baseline) {
   return `a newer task ${newer.id} was created for this instance after task ${baseline.id ?? '-'}`;
@@ -1484,6 +1563,17 @@ export function main(argv, deps = {}) {
         else signalMissing = seen.reason;
       }
       if (!superseded && !signalMissing) {
+        if (o.taskId) {
+          const stopped = beforeVerifyTaskCheck({
+            run,
+            cli: o.cli,
+            cwd,
+            error,
+            taskId: o.taskId,
+            worktree: o.worktree,
+          });
+          if (stopped !== null) return stopped;
+        }
         // 3-4: `wait` → `verify --task`. The gates are the contract's plus the builtins.
         // The instance is passed as `wait --verify` passes it: OpenCode's work
         // evidence is read per instance, so leaving it out changes the verdict.
