@@ -579,7 +579,7 @@ export interface CurrentOutputResponse {
      *
      * Read off the turn record, so Claude's `idle_prompt` 60 s after the stop —
      * which moves `lastEventType` / `lastEventDetail` — does not change it.
-     * Absent from a server older than #4613 (and when no turn is known), which
+     * Null when no turn is known. Absent from a server older than #4613, which
      * is how `wait` knows to keep its older reading.
      */
     closedDetail?: string | null;

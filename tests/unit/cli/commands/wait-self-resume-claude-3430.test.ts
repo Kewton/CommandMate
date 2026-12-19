@@ -120,6 +120,18 @@ const INCIDENT: TimelineEvent[] = [
   ]),
 ];
 
+/**
+ * The same events with Claude's `Notification(idle_prompt)` 60 s after each stop
+ * that nothing else followed within those 60 s (Issue #4613).
+ */
+function withIdlePrompts(events: TimelineEvent[]): TimelineEvent[] {
+  const idles: TimelineEvent[] = events
+    .filter((e) => e.event === 'stop')
+    .filter((stop) => !events.some((e) => e.at > stop.at && e.at <= stop.at + 60_000))
+    .map((stop) => ({ at: stop.at + 60_000, event: 'notification' as const, detail: 'idle_prompt' }));
+  return [...events, ...idles].sort((a, b) => a.at - b.at);
+}
+
 /** What the server published that night: no detail on any Claude stop. */
 const INCIDENT_WITHOUT_DETAIL = INCIDENT.map((e) => ({ ...e, detail: null }));
 
@@ -310,6 +322,24 @@ describe('the 2026-10-08 incident, replayed (Issue #3430)', () => {
     expect(completedAt()!).toBeGreaterThanOrEqual(FINAL_STOP);
     expect(completedAt()!).toBeLessThan(FINAL_STOP + 6_000);
     // The commit landed at 23:38:32; the run that night started at 23:37:56.
+    expect(verifyRequestedAt()!).toBeGreaterThanOrEqual(FINAL_STOP);
+    expect(lines().find((l) => l.startsWith('Completed:'))).toMatch(
+      /^Completed: wt1 \(basis=hook_stop, heldForSelfResume=\d+s\)$/
+    );
+  });
+
+  it('does the same with closedDetail and an idle_prompt after each stop not woken within 60 s (Issue #4613)', async () => {
+    const replay = withIdlePrompts(INCIDENT);
+    // Three of the stops wait longer than 60 s for their wake, and so does the final one.
+    expect(replay.filter((e) => e.event === 'notification')).toHaveLength(4);
+    const verifyRequestedAt = mockTimeline(replay, { publishClosedDetail: true });
+    const completedAt = completedAtSpy();
+
+    await runWait(['--verify'], T('23:37:30.000'), 12 * 60_000);
+
+    expect(mockExit).toHaveBeenCalledWith(WaitExitCode.SUCCESS);
+    expect(completedAt()!).toBeGreaterThanOrEqual(FINAL_STOP);
+    expect(completedAt()!).toBeLessThan(FINAL_STOP + 6_000);
     expect(verifyRequestedAt()!).toBeGreaterThanOrEqual(FINAL_STOP);
     expect(lines().find((l) => l.startsWith('Completed:'))).toMatch(
       /^Completed: wt1 \(basis=hook_stop, heldForSelfResume=\d+s\)$/

@@ -70,6 +70,7 @@ function closedStopTurn(msBefore: number, openedAt: number | null = null): Publi
     openedAt,
     closedAt: SENT_AT - msBefore,
     closedBy: 'stop',
+    closedDetail: null,
   };
 }
 
@@ -196,7 +197,7 @@ describe('[#2429] every other combination keeps the structured verdict', () => {
       generating(),
       running,
       null,
-      { turnId: 't-1', openedAt: SENT_AT, closedAt: null, closedBy: null },
+      { turnId: 't-1', openedAt: SENT_AT, closedAt: null, closedBy: null, closedDetail: null },
       SENT_AT,
     );
 

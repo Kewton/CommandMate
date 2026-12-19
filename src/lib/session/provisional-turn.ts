@@ -399,11 +399,11 @@ export interface PublishedTurn {
    * turn alone (#1839), so this is the one place the stop's word survives it.
    * `wait` holds a self-resume stop on it.
    *
-   * Present on every turn the server knows of, absent only from {@link NO_TURN}
-   * (nothing to have closed). Absent from a server older than #4613 too, which is
+   * Always present on this server — null in {@link NO_TURN} too, since nothing
+   * was closed. A server older than #4613 does not send the key at all, which is
    * how the CLI tells the two readings apart.
    */
-  closedDetail?: string | null;
+  closedDetail: string | null;
 }
 
 /**
@@ -421,6 +421,7 @@ export const NO_TURN: PublishedTurn = {
   openedAt: null,
   closedAt: null,
   closedBy: null,
+  closedDetail: null,
 };
 
 /**

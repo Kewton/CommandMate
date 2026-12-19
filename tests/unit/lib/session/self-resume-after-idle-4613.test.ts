@@ -35,7 +35,13 @@ vi.mock('@/lib/polling/auto-yes-manager', () => ({
 
 import { captureSessionOutput } from '@/lib/session/cli-session';
 import { buildCurrentOutput } from '@/lib/session/current-output-builder';
-import { clearAgentStopEvents, recordAgentEvent, recordAgentStopEvent } from '@/lib/session/agent-event-state';
+import {
+  beginAgentEventGeneration,
+  clearAgentStopEvents,
+  recordAgentEvent,
+  recordAgentStopEvent,
+} from '@/lib/session/agent-event-state';
+import { TURN_STALE_AFTER_MS } from '@/lib/session/provisional-turn';
 import { SELF_RESUME_PENDING_DETAIL, type AgentEventType } from '@/lib/hooks/agent-event-types';
 
 const db = {} as Database.Database;
@@ -126,6 +132,32 @@ describe('closedDetail on current-output (Issue #4613)', () => {
     const { events } = await structuredEvents();
 
     expect(events.closedBy).toBe('session_end');
+    expect(events.closedDetail).toBeNull();
+  });
+
+  it('is null, not absent, on a response with no turn', async () => {
+    const { events } = await structuredEvents();
+
+    expect(events.turnId).toBeNull();
+    expect(events).toHaveProperty('closedDetail', null);
+  });
+
+  it('is null on a turn closed by generation (I5)', async () => {
+    record('user_prompt_submit', STOP_AT - 300_000);
+    beginAgentEventGeneration(WT, 'claude', 'claude', STOP_AT);
+
+    const { events } = await structuredEvents();
+
+    expect(events.closedBy).toBe('generation');
+    expect(events.closedDetail).toBeNull();
+  });
+
+  it('is null on a turn closed as stale (I5)', async () => {
+    record('user_prompt_submit', Date.now() - TURN_STALE_AFTER_MS - 60_000);
+
+    const { events } = await structuredEvents();
+
+    expect(events.closedBy).toBe('stale');
     expect(events.closedDetail).toBeNull();
   });
 

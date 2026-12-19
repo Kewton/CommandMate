@@ -1323,13 +1323,14 @@ A turn the agent will resume by itself (Issue #2614):
   An agent can end its turn while work of its own is still running in the
   background — antigravity's schedule timer, a command it sent to the
   background — and that work wakes it later with nobody typing anything. When
-  the tool's event source declares stopReportsSelfResume and the agent's stop
-  carries lastEventDetail=self_resume_pending, wait does not report that stop
-  as completion. It keeps polling until the agent wakes (a new turn opens) and
-  judges the stop that ends that turn instead; the completion line then adds
-  heldForSelfResume=<seconds>. A server that publishes
-  structuredEvents.closedDetail (Issue #4613) is read off the turn that stop
-  closed, so Claude's idle_prompt 60 s after the stop does not end the hold.
+  the tool's event source declares stopReportsSelfResume and the turn's
+  structuredEvents.closedDetail is self_resume_pending (on an older server
+  without that field: a stop whose lastEventDetail is self_resume_pending),
+  wait does not report that stop as completion. It keeps polling until the
+  agent wakes (a new turn opens) and judges the stop that ends that turn
+  instead; the completion line then adds heldForSelfResume=<seconds>.
+  closedDetail is read off the turn the stop closed (Issue #4613), so Claude's
+  idle_prompt 60 s after the stop does not end the hold.
 
   The hold is a constant 1800 s after the stop, not a flag: an agent that never
   wakes is completed on its stop with a note, and --timeout / --stall-timeout
