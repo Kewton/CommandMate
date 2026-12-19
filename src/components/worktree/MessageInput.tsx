@@ -705,6 +705,12 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const held = retargetUnknownRef.current;
     return held !== null && held.key === key ? held.generation : null;
   }, []);
+  // Issue #4877 r5 (INV-11): the one place that judges whether a generation may be held (#4616: a
+  // generation this page's own asked send let go is not taken in again). holdMarks and alignHeldMarks
+  // both call it; no copy of the judgment lives elsewhere.
+  const keepUnknownGeneration = useCallback((key: string, generation: string): boolean => {
+    return !(releasedUnknownRef.current.get(key)?.has(generation) ?? false);
+  }, []);
   /**
    * Issue #4604 S13 (記憶は値から, s13/enabler-4604-memory-copy.md §4): this composer holds the marks of the
    * value written or read for its draft `key` (shown now) — the one rule of its four entries: its own write
@@ -725,28 +731,37 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     if (marks.kind !== 'unknown' && !(unreadable && unreadableKeyRef.current !== key)) return;
     if (heldUnknownOf(key) !== null) return;
     const generation = marks.kind === 'unknown' ? marks.generation : newRetargetGeneration();
-    if (releasedUnknownRef.current.get(key)?.has(generation) ?? false) return;
+    if (!keepUnknownGeneration(key, generation)) return;
     retargetUnknownRef.current = { key, generation };
-  }, [heldUnknownOf]);
-  // Issue #4877 r3 (INV-4'/r2 P3): align the marks the input holds with the stored value read for it (W7,
-  // the band's load, the pagehide alignment) — one point for both refs (the 4604 count grows by 1 each).
+  }, [heldUnknownOf, keepUnknownGeneration]);
+  // Issue #4877 r3/r5 (INV-4'/INV-11): align the marks the input holds with the stored value read for
+  // it (W7, the band's load, the pagehide alignment) — one point for both refs (the 4604 count grows
+  // by 1 each). A released stored generation is not taken in; an unreleased generation already held for
+  // the same key stays when the stored one is rejected.
   const alignHeldMarks = useCallback((key: string, marks: RetargetStoreRead | undefined, sendMark: SendUnknownMark | null): void => {
     const tags = marks?.kind === 'list' || marks?.kind === 'unknown' ? marks.tags : [];
     retargetTagsRef.current = { key, tags };
-    const unknownGeneration =
-      marks?.kind === 'unknown' && !(releasedUnknownRef.current.get(key)?.has(marks.generation) ?? false)
-        ? marks.generation
-        : null;
+    const marksUnknown = marks?.kind === 'unknown' ? marks.generation : null;
+    const keptMark = marksUnknown !== null && keepUnknownGeneration(key, marksUnknown) ? marksUnknown : null;
+    const held = retargetUnknownRef.current;
+    const keepHeldWhenRejected =
+      marksUnknown !== null &&
+      keptMark === null &&
+      held !== null &&
+      held.key === key &&
+      keepUnknownGeneration(key, held.generation);
     const nextUnknown =
-      unknownGeneration !== null
-        ? { key, generation: unknownGeneration }
-        : retargetUnknownRef.current?.key === key
-          ? null
-          : retargetUnknownRef.current;
+      keptMark !== null
+        ? { key, generation: keptMark }
+        : keepHeldWhenRejected
+          ? held
+          : held !== null && held.key === key
+            ? null
+            : held;
     retargetUnknownRef.current = nextUnknown;
     holdMarks(key, marks);
     setUnknownMark(sendMark);
-  }, [holdMarks]);
+  }, [holdMarks, keepUnknownGeneration]);
   // Issue #4535 r5 (review H1・P3-6): why the fence answered `unknown` on the awaited road — shown
   // with the unknown notice of that draft.
   const [unknownReason, setUnknownReason] = useState<{ key: string; text: string; reason: string } | null>(null);
