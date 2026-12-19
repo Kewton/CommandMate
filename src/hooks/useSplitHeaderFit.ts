@@ -552,10 +552,10 @@ export function useSplitHeaderFit({
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver((entries) => {
+      observer = new ResizeObserver((entries?: ResizeObserverEntry[]) => {
         if (disposed) return;
         const width =
-          entries[entries.length - 1]?.contentRect.width ??
+          entries?.[entries.length - 1]?.contentRect.width ??
           header.getBoundingClientRect().width;
         applyObservedWidth(width);
       });
