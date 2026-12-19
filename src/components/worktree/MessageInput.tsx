@@ -733,9 +733,13 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   const alignHeldMarks = useCallback((key: string, marks: RetargetStoreRead | undefined, sendMark: SendUnknownMark | null): void => {
     const tags = marks?.kind === 'list' || marks?.kind === 'unknown' ? marks.tags : [];
     retargetTagsRef.current = { key, tags };
+    const unknownGeneration =
+      marks?.kind === 'unknown' && !(releasedUnknownRef.current.get(key)?.has(marks.generation) ?? false)
+        ? marks.generation
+        : null;
     const nextUnknown =
-      marks?.kind === 'unknown'
-        ? { key, generation: marks.generation }
+      unknownGeneration !== null
+        ? { key, generation: unknownGeneration }
         : retargetUnknownRef.current?.key === key
           ? null
           : retargetUnknownRef.current;

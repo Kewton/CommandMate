@@ -877,22 +877,21 @@ export function writeRetarget(draftKey: string, op: DraftOp, env: RetargetEnv = 
     outcome.sendMark = prev.sendMark;
     outcome.sendEntries = prev.sendEntries;
     if (appendOnConflict && op.kind === 'save' && op.text !== null) {
-      // Issue #4877 r3 (INV-8' PM decision):
-      // (i) typed contains the current stored text as a whole segment → write typed as it is;
-      // (ii) typed starts with known at a boundary (known === '', end, or whitespace right after known)
-      //      → add only the difference after known;
+      // Issue #4877 r4 (INV-8' PM decision):
+      // (i) typed includes the current stored text anywhere (no boundary; prev.text empty is not (i)) → write typed as it is;
+      // (ii) typed starts with known at a boundary (known === '', known ends with whitespace/newline, end, or
+      //      whitespace right after known) → add only the difference after known;
       // (iii) otherwise → add the whole typed text (never lose the person's text).
       const typed = op.text;
-      const stored = prev.text;
-      const at = stored === '' ? -1 : typed.indexOf(stored);
-      const containsStored =
-        at >= 0 &&
-        (at === 0 || /\s/.test(typed[at - 1]!)) &&
-        (at + stored.length === typed.length || /\s/.test(typed[at + stored.length]!));
+      const containsStored = prev.text !== '' && typed.includes(prev.text);
       if (containsStored) {
         conflictAsIs = true;
       } else if (known !== undefined && typed.startsWith(known)) {
-        const boundary = known === '' || typed.length === known.length || /\s/.test(typed[known.length]!);
+        const boundary =
+          known === '' ||
+          /\s$/.test(known) ||
+          typed.length === known.length ||
+          /\s/.test(typed[known.length]!);
         conflictAdded = boundary ? typed.slice(known.length).trimStart() : typed;
       } else {
         conflictAdded = typed;

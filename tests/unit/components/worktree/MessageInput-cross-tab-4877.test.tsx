@@ -343,7 +343,7 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
 
   // Issue #4877 r3 INV-10: a counting test is not hidden behind a helper or a wrapper — no function
   // whose body only assigns to a ref it was given, and no function whose body only forwards to a write
-  // entry (the write entry itself is `writeDraftSave`, whose body does the work).
+  // entry (the write entry itself is `saveHeldDraft`, whose body does the work).
   it('no helper or wrapper hides a ref assignment or a write entry (INV-10)', () => {
     const files = [
       stripComments(read('src/components/worktree/MessageInput.tsx')),
