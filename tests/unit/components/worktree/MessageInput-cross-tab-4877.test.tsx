@@ -6,8 +6,9 @@
  * The table's generation sources (high-risk table rule):
  * - `src/lib/drafts/message-draft.ts` `writeRetarget`'s replacement ops: `save` (with a text) and `sent`.
  * - `src/components/worktree/MessageInput.tsx`'s call points of `saveHeldDraft(`, `releaseSentTags(` and
- *   `clearStoredDraft(`. The count is read from the source (comments stripped): current counts are
- *   saveHeldDraft 4, releaseSentTags 2, clearStoredDraft 2. A new call point turns the static test red.
+ *   `clearStoredDraft(` (and Issue #4877 r2: `writeDraftSave(`). The count is read from the source
+ *   (comments stripped): current counts are saveHeldDraft 4, releaseSentTags 2, clearStoredDraft 2,
+ *   writeDraftSave 2. A new call point turns the static test red.
  *
  * Rows: road {W1 no change, W1 change, W2 no change, W2 change, W7} × other tab {none, non-empty O written
  * raw with no event, the same O with a `storage` event, emptied (release), mark only with the same text,
@@ -36,11 +37,15 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, act, cleanup, screen } from '@testing-library/react';
 import { MessageInput } from '@/components/worktree/MessageInput';
+import { ApiError } from '@/lib/api-client';
 import {
   appendDraftText,
+  appendToStoredDraft,
   getDraftValueKey,
   getInstanceDraftKey,
   newRetargetTag,
+  sendUnknownMarkTarget,
+  writeSendUnknownMark,
 } from '@/lib/drafts/message-draft';
 import {
   draftValue,
@@ -96,7 +101,7 @@ const SEEN: string[] = [S_TEXT, ''];
 let seq = 0;
 const freshWorktree = (): string => `wt-4877-${++seq}`;
 
-function Composer({ wt, instance, onOptimisticSend }: { wt: string; instance: string; onOptimisticSend: () => void }) {
+function Composer({ wt, instance, onOptimisticSend }: { wt: string; instance: string; onOptimisticSend?: () => void }) {
   return (
     <MessageInput
       worktreeId={wt}
@@ -294,7 +299,64 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
       saveHeldDraft: count('saveHeldDraft'),
       releaseSentTags: count('releaseSentTags'),
       clearStoredDraft: count('clearStoredDraft'),
-    }).toEqual({ saveHeldDraft: 4, releaseSentTags: 2, clearStoredDraft: 2 });
+      writeDraftSave: count('writeDraftSave'),
+    }).toEqual({ saveHeldDraft: 4, releaseSentTags: 2, clearStoredDraft: 2, writeDraftSave: 2 });
+  });
+
+  // Issue #4877 r2 INV-4': knownText is assigned only inside adoptKnownDraftText; its callers and their
+  // reasons are pinned (a new call site or reason turns this red).
+  it('knownText is assigned only in adoptKnownDraftText, and callers/reasons are pinned', () => {
+    const md = stripComments(read('src/lib/drafts/message-draft.ts'));
+    const mi = stripComments(read('src/components/worktree/MessageInput.tsx'));
+    const fnStart = md.indexOf('function adoptKnownDraftText');
+    expect(fnStart).toBeGreaterThanOrEqual(0);
+    const brace = md.indexOf('{', fnStart);
+    let depth = 0;
+    let fnEnd = -1;
+    for (let i = brace; i < md.length; i += 1) {
+      if (md[i] === '{') depth += 1;
+      else if (md[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          fnEnd = i;
+          break;
+        }
+      }
+    }
+    expect(fnEnd).toBeGreaterThan(brace);
+    const writes = [...md.matchAll(/knownText\.(?:set|delete)\s*\(/g)].map((m) => m.index ?? -1);
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.every((at) => at > brace && at < fnEnd)).toBe(true);
+    expect(mi.match(/knownText\.(?:set|delete)\s*\(/g) ?? []).toEqual([]);
+    const reasons = (src: string): string[] => {
+      const found: string[] = [];
+      const name = 'adoptKnownDraftText';
+      for (let at = src.indexOf(name); at >= 0; at = src.indexOf(name, at + name.length)) {
+        const before = src.slice(Math.max(0, at - 12), at);
+        if (/function\s+$/.test(before)) continue;
+        const open = src.indexOf('(', at + name.length);
+        if (open < 0) continue;
+        let level = 0;
+        let close = -1;
+        for (let i = open; i < src.length; i += 1) {
+          if (src[i] === '(') level += 1;
+          else if (src[i] === ')') {
+            level -= 1;
+            if (level === 0) {
+              close = i;
+              break;
+            }
+          }
+        }
+        if (close < 0) continue;
+        const call = src.slice(open + 1, close);
+        const match = call.match(/'([^']*)'\s*$/);
+        if (match) found.push(match[1]!);
+      }
+      return found.sort();
+    };
+    expect(reasons(md)).toEqual(['append', 'write']);
+    expect(reasons(mi)).toEqual(['load', 'recover', 'restore', 'show']);
   });
 
   // The text expression of writeRetarget: the ops that replace a draft's text are save (with a text;
@@ -504,5 +566,445 @@ describe('[#4877 W7] the collision leaves O, its tag mark and its #4503 mark in 
     });
     expect(getTextarea().value).toBe(O_TEXT);
     view.unmount();
+  });
+});
+
+function fenceNotSent(wt: string): ApiError {
+  return new ApiError('The send target changed', 409, {
+    error: 'The send target changed',
+    code: 'SEND_TARGET_CHANGED',
+    reason: 'dispatch-changed',
+    target: { worktreeId: wt, instanceId: I1, cliToolId: 'claude' },
+    current: null,
+    requestId: 'r-4877',
+    sendOutcome: 'not_sent',
+  });
+}
+
+type X1Pre = 'control' | 'add' | 'release' | 'append' | 'fence';
+type X1Road = 'W1' | 'W2' | 'W7';
+
+async function runX1(pre: X1Pre, road: X1Road) {
+  const wt = freshWorktree();
+  const key = getInstanceDraftKey(wt, I1);
+  const valueKey = getDraftValueKey(key);
+  seed(key, S_TEXT);
+  const send = vi.fn();
+  const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={pre === 'fence' ? undefined : send} />);
+  await flushEffects();
+  expect(getTextarea().value).toBe(S_TEXT);
+  const entry = { text: 'PANESEND', target: sendUnknownMarkTarget(wt, I1), via: 'pane' as const };
+
+  if (pre === 'release') {
+    await act(async () => {
+      writeSendUnknownMark(key, { add: entry });
+    });
+    await flushEffects();
+    const parsed = JSON.parse(rawStore().get(valueKey)!) as { text: string };
+    parsed.text = O_TEXT;
+    rawStore().set(valueKey, JSON.stringify(parsed));
+    await flushEffects();
+    await act(async () => {
+      writeSendUnknownMark(key, { release: entry });
+    });
+    await flushEffects();
+  } else if (pre === 'fence') {
+    rawStore().set(valueKey, draftValue({ text: O_TEXT }));
+    await flushEffects();
+    sendMessageMock.mockRejectedValueOnce(fenceNotSent(wt));
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(rawDraft(key).marks.kind).toBe('list');
+  } else {
+    rawStore().set(valueKey, draftValue({ text: O_TEXT }));
+    await flushEffects();
+    if (pre === 'add') {
+      await act(async () => {
+        writeSendUnknownMark(key, { add: entry });
+      });
+      await flushEffects();
+    } else if (pre === 'append') {
+      await act(async () => {
+        appendToStoredDraft(key, 'APPENDED');
+      });
+      await flushEffects();
+    }
+  }
+
+  if (road === 'W1') {
+    const before = getTextarea().value;
+    fireEvent.change(getTextarea(), { target: { value: `${before}+TYPED` } });
+    await advance(500);
+  } else if (road === 'W2') {
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={pre === 'fence' ? undefined : send} />);
+    await flushEffects();
+  } else {
+    if (pre === 'fence') view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+
+  const result = {
+    stored: rawDraft(key).text,
+    band: screen.queryByTestId(BAND) !== null,
+    shown: getTextarea().value,
+  };
+  view.unmount();
+  return result;
+}
+
+describe('[#4877 r2 X1] a page write between the other tab\'s O and W1/W2/W7', () => {
+  const prefixes: X1Pre[] = ['control', 'add', 'release', 'append', 'fence'];
+  for (const pre of prefixes) {
+    const roads: X1Road[] = pre === 'control' ? ['W1', 'W7'] : ['W1', 'W2', 'W7'];
+    for (const road of roads) {
+      it(`prefix=${pre} | road=${road}`, async () => {
+        const r = await runX1(pre, road);
+        const base = pre === 'append' ? appendDraftText(O_TEXT, 'APPENDED') : O_TEXT;
+        const seenBase = pre === 'append' ? appendDraftText(S_TEXT, 'APPENDED') : S_TEXT;
+        if (road === 'W1') {
+          expect({ stored: r.stored, band: r.band, shown: r.shown }).toEqual({
+            stored: base,
+            band: true,
+            shown: `${seenBase}+TYPED`,
+          });
+        } else if (road === 'W2') {
+          expect({ stored: r.stored, band: r.band }).toEqual({
+            stored: appendDraftText(base, C_TEXT),
+            band: false,
+          });
+        } else {
+          expect({ stored: r.stored, band: r.band, shown: r.shown }).toEqual({
+            stored: base,
+            band: false,
+            shown: base,
+          });
+        }
+      });
+    }
+  }
+});
+
+describe('[#4877 r2 X2] operations after the band', () => {
+  async function setUpBand() {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await act(async () => {
+      rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    });
+    await flushEffects();
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    expect(rawDraft(key).text).toBe(O_TEXT);
+    return { wt, key, send, view };
+  }
+
+  it('(a) switch A→B→A without typing: O\\n\\nC is stored and shown on return', async () => {
+    const { wt, key, send, view } = await setUpBand();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, C_TEXT));
+    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, C_TEXT));
+    view.unmount();
+  });
+
+  it('(a2) type C2 while the band is up, wait 500 ms, then A→B→A: O\\n\\nC2', async () => {
+    const { wt, key, send, view } = await setUpBand();
+    const c2 = `${C_TEXT}2`;
+    fireEvent.change(getTextarea(), { target: { value: c2 } });
+    await advance(500);
+    expect(rawDraft(key).text).toBe(O_TEXT);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, c2));
+    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, c2));
+    view.unmount();
+  });
+
+  it('(b) another tab restores S: W1 does not write and the band stays', async () => {
+    const { key, view } = await setUpBand();
+    rawStore().set(getDraftValueKey(key), draftValue({ text: S_TEXT }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
+    await advance(500);
+    expect(rawDraft(key).text).toBe(S_TEXT);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    view.unmount();
+  });
+
+  it('(b) another tab changes the store to O3: W1 does not write and the band stays', async () => {
+    const { key, view } = await setUpBand();
+    const o3 = 'THIRDWORD';
+    rawStore().set(getDraftValueKey(key), draftValue({ text: o3 }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
+    await advance(500);
+    expect(rawDraft(key).text).toBe(o3);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    view.unmount();
+  });
+
+  it('(b) another tab empties the store (INV-3 × INV-9): the band closes and W1 writes C2', async () => {
+    const { key, view } = await setUpBand();
+    rawStore().remove(getDraftValueKey(key));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
+    await advance(500);
+    expect(rawDraft(key).text).toBe(C_TEXT_2);
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    view.unmount();
+  });
+
+  it('(c) another tab changes the store to O2, then load shows O2 (not the old O)', async () => {
+    const { key, view } = await setUpBand();
+    const o2 = 'SECONDOTHER';
+    rawStore().set(getDraftValueKey(key), draftValue({ text: o2 }));
+    await flushEffects();
+    fireEvent.click(screen.getByTestId(BAND_LOAD));
+    await flushEffects();
+    expect(getTextarea().value).toBe(o2);
+    expect(rawDraft(key).text).toBe(o2);
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    view.unmount();
+  });
+
+  it('(d) sending from a band: C goes to onOptimisticSend, O stays whole, band closes, input shows O', async () => {
+    const { key, send, view } = await setUpBand();
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toBe(C_TEXT);
+    expect(rawStore().get(getDraftValueKey(key))).toBe(draftValue({ text: O_TEXT }));
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    expect(getTextarea().value).toBe(O_TEXT);
+    view.unmount();
+  });
+
+  it('(e1) unmount while the band is up stores O\\n\\nC (same addition as W2)', async () => {
+    const { key, view } = await setUpBand();
+    await act(async () => {
+      view.unmount();
+    });
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, C_TEXT));
+  });
+
+  it('(e2) pagehide while the band is up stores O\\n\\nC (same addition as W2)', async () => {
+    const { key, view } = await setUpBand();
+    await act(async () => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, C_TEXT));
+    view.unmount();
+  });
+});
+
+describe('[#4877 r2 X4] a failed restore read, then W7 shows O, then 500 ms', () => {
+  it('shows O and after 500 ms the stored text is O (not O\\n\\nO)', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    const faults = installStoreFaults([{ method: 'getItem', key: (k) => k === valueKey, when: 'always' }]);
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe('');
+    expect(screen.queryByTestId('message-input-draft-unreadable')).not.toBeNull();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    rawStore().set(valueKey, draftValue({ text: O_TEXT }));
+    faults.restore();
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(getTextarea().value).toBe(O_TEXT);
+    expect(screen.queryByTestId('message-input-draft-unreadable')).toBeNull();
+    await advance(500);
+    expect(rawDraft(key).text).toBe(O_TEXT);
+    expect(getTextarea().value).toBe(O_TEXT);
+    view.unmount();
+  });
+});
+
+describe('[#4877 r2 X5] forward match with known (INV-8\')', () => {
+  it('O="build", C="build-cache" (known is S): W2 stores build\\n\\nbuild-cache', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    rawStore().set(getDraftValueKey(key), draftValue({ text: 'build' }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: 'build-cache' } });
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(appendDraftText('build', 'build-cache'));
+    view.unmount();
+  });
+
+  it('an empty addition (op.text === known) leaves O as it is', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(rawDraft(key).text).toBe(O_TEXT);
+    view.unmount();
+  });
+});
+
+describe('[#4877 r2 X6] H1: append after another tab\'s O, then type and switch (W2)', () => {
+  it('stores O\\n\\nAPPENDED\\n\\nTYPEDWORD with APPENDED once', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    await act(async () => {
+      appendToStoredDraft(key, 'APPENDED');
+    });
+    await flushEffects();
+    expect(getTextarea().value).toBe(appendDraftText(S_TEXT, 'APPENDED'));
+    expect(rawDraft(key).text).toBe(appendDraftText(O_TEXT, 'APPENDED'));
+    fireEvent.change(getTextarea(), { target: { value: `${getTextarea().value}\n\n${C_TEXT}` } });
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(appendDraftText(appendDraftText(O_TEXT, 'APPENDED'), C_TEXT));
+    expect(stored.split('APPENDED').length - 1).toBe(1);
+    view.unmount();
+  });
+});
+
+describe('[#4877 r2 W7 marks] marks held by the input match O after the collision', () => {
+  it('after the collision W7 and the next W1, O\'s tag and #4503 mark stay and the input shows O\'s mark', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={vi.fn()} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    const tag = newRetargetTag({ instanceId: I1, cliToolId: 'claude' });
+    const sendMark = { text: O_TEXT, target: sendUnknownMarkTarget(wt, I1) };
+    const otherValue = draftValue({ text: O_TEXT, tags: [tag], sendMark });
+    rawStore().set(getDraftValueKey(key), otherValue);
+    await flushEffects();
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(rawStore().get(getDraftValueKey(key))).toBe(otherValue);
+    expect(getTextarea().value).toBe(O_TEXT);
+    expect(screen.queryByTestId('message-input-send-unknown')).not.toBeNull();
+    // The next W1 (500 ms after O is shown): no write, the same whole value stays.
+    await advance(500);
+    expect(rawStore().get(getDraftValueKey(key))).toBe(otherValue);
+    expect(screen.queryByTestId('message-input-send-unknown')).not.toBeNull();
+    // A W1 that saves an edit keeps O's marks.
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(rawDraft(key)).toMatchObject({
+      text: C_TEXT,
+      marks: { kind: 'list', tags: [tag] },
+      sendMark,
+    });
+    view.unmount();
+  });
+});
+
+describe('[#4877 r2 X3] the other tab\'s own road (two module worlds)', () => {
+  it('S → B W1 → A W2 → B W2: S once, a, b, b2 once each', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const sendA = vi.fn();
+    const a = render(<Composer wt={wt} instance={I1} onOptimisticSend={sendA} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+
+    vi.resetModules();
+    const React2 = await import('react');
+    const RTL2 = await import('@testing-library/react');
+    const MD2 = await import('@/lib/drafts/message-draft');
+    const { MessageInput: MessageInput2 } = await import('@/components/worktree/MessageInput');
+    expect(typeof MD2.writeRetarget).toBe('function');
+    const props = (instance: string) => ({
+      worktreeId: wt,
+      cliToolId: 'claude' as const,
+      instanceId: instance,
+      draftScope: 'instance' as const,
+      isSessionRunning: true,
+      onOptimisticSend: vi.fn(),
+      onMessageSent: vi.fn(),
+    });
+    const b = RTL2.render(React2.createElement(MessageInput2, props(I1)));
+    const taA = () => a.container.querySelector('[data-testid="message-input-textarea"]') as HTMLTextAreaElement;
+    const taB = () => b.container.querySelector('[data-testid="message-input-textarea"]') as HTMLTextAreaElement;
+    await RTL2.act(async () => {
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(taA().value).toBe(S_TEXT);
+    expect(taB().value).toBe(S_TEXT);
+
+    RTL2.fireEvent.change(taB(), { target: { value: `${S_TEXT} b` } });
+    await RTL2.act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(rawDraft(key).text).toBe(`${S_TEXT} b`);
+
+    fireEvent.change(taA(), { target: { value: `${S_TEXT} a` } });
+    a.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={sendA} />);
+    await flushEffects();
+
+    RTL2.fireEvent.change(taB(), { target: { value: `${S_TEXT} b b2` } });
+    await RTL2.act(async () => {
+      b.rerender(React2.createElement(MessageInput2, props(I2)));
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const stored = rawDraft(key).text;
+    expect(stored).toBe(`${S_TEXT} b\n\na\n\nb2`);
+    expect(stored.match(new RegExp(S_TEXT, 'g'))?.length ?? 0).toBe(1);
+    expect(stored.match(/\ba\b/g)?.length ?? 0).toBe(1);
+    expect(stored.match(/\bb\b/g)?.length ?? 0).toBe(1);
+    expect(stored.match(/\bb2\b/g)?.length ?? 0).toBe(1);
+    a.unmount();
+    b.unmount();
   });
 });
