@@ -3,19 +3,16 @@
  * every session of the worktree.
  *
  * The table is the direct product (defineTableTest; oracle
- * `./kill-session-body-target-4716.oracle`, written from the PM disposition):
- * body { none, empty (Content-Type: application/json), whitespace-only, `{}`,
- * object without target keys, each of the four target keys, malformed JSON,
- * array, string, number, null } × query { none, instance, cliTool, both }.
+ * `./kill-session-body-target-4716.oracle`, written from the PM disposition and
+ * the r1 fixes): body { none, empty (Content-Type: application/json),
+ * whitespace-only, `{}`, object without target keys, exactly 64 KiB, each of
+ * the four target keys, a target key with null or empty-string value, malformed
+ * JSON, array, string, number, null, invalid UTF-8, 65537 bytes, Content-Length
+ * claiming over 64 KiB } × query { none, instance, cliTool, both }.
  *
- * The target key axis is generated from the route's one exported constant
- * (`config.killSessionBodyTargetKeys`); the oracle's four literal keys are
- * merged into the axis and checked against the route constant so the missing
- * key also has its own red row under a mutation.
- *
- * Before the fix the rows with a target key or a broken non-object body are
- * red (the route ignores the body and answers 200), while the empty / `{}` /
- * keyless rows are green before and after.
+ * The target key axis is the oracle's four literal keys (not imported from the
+ * route). Three separate tests pin the order: missing worktree (404), malformed
+ * query (query's 400), and a roster conflict (the body's 400, no `code`).
  *
  * @vitest-environment node
  */
@@ -87,7 +84,7 @@ vi.mock('@/lib/verification/session-kill-ledger', async (importOriginal) => {
   return { ...actual, appendSessionKillRecord: vi.fn() };
 });
 
-import * as killSessionRoute from '@/app/api/worktrees/[id]/kill-session/route';
+import { POST } from '@/app/api/worktrees/[id]/kill-session/route';
 import {
   upsertWorktree,
   deleteSessionState,
@@ -114,15 +111,8 @@ import {
   type QueryAxis,
 } from './kill-session-body-target-4716.oracle';
 
-type RouteWithBodyTargetConfig = typeof killSessionRoute & {
-  config?: { killSessionBodyTargetKeys?: readonly string[] };
-};
-
-const routeKeys = (killSessionRoute as unknown as RouteWithBodyTargetConfig).config
-  ?.killSessionBodyTargetKeys;
-
-/** The route constant drives the key axis; the four oracle keys keep every key's row present. */
-const KEY_AXIS = Array.from(new Set([...(routeKeys ?? []), ...ORACLE_TARGET_KEYS]));
+/** The four target keys are the oracle's literals; the route constant is not imported. */
+const KEY_AXIS = ORACLE_TARGET_KEYS;
 
 const BODY_AXIS = [
   'none',
@@ -130,12 +120,18 @@ const BODY_AXIS = [
   'whitespace-only',
   'empty-object',
   'no-target-keys',
+  'boundary-65536',
   ...KEY_AXIS.map((key) => `target-key:${key}`),
+  'target-key-null',
+  'target-key-empty-string',
   'malformed-json',
   'array',
   'string',
   'number',
   'null',
+  'invalid-utf8',
+  'boundary-65537',
+  'content-length-over',
 ] as const;
 
 const QUERY_STRING: Record<QueryAxis, string> = {
@@ -152,6 +148,15 @@ const killed: string[] = [];
 let isRunningCalls = 0;
 let stopPollersSpy: ReturnType<typeof vi.spyOn>;
 
+function paddedObjectBody(bytes: number): string {
+  const base = JSON.stringify({ note: 'ok' });
+  return base + ' '.repeat(bytes - Buffer.byteLength(base));
+}
+
+function utf8Bytes(text: string): number[] {
+  return Array.from(new TextEncoder().encode(text));
+}
+
 function requestFor(bodyId: string, query: QueryAxis): NextRequest {
   const url = `http://localhost:3000/api/worktrees/${WORKTREE_ID}/kill-session${QUERY_STRING[query]}`;
   if (bodyId === 'none') {
@@ -164,13 +169,28 @@ function requestFor(bodyId: string, query: QueryAxis): NextRequest {
   if (bodyId === 'whitespace-only') {
     return new NextRequest(url, { method: 'POST', headers, body: ' \n\t ' });
   }
-  let body: string;
+  if (bodyId === 'content-length-over') {
+    return new NextRequest(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Length': '65537' },
+      body: JSON.stringify({ note: 'ok' }),
+    });
+  }
+  let body: string | ArrayBuffer;
   if (bodyId === 'empty-object') {
     body = '{}';
   } else if (bodyId === 'no-target-keys') {
     body = JSON.stringify({ foo: 'bar' });
+  } else if (bodyId === 'boundary-65536') {
+    body = paddedObjectBody(65536);
+  } else if (bodyId === 'boundary-65537') {
+    body = paddedObjectBody(65537);
   } else if (bodyId.startsWith('target-key:')) {
     body = JSON.stringify({ [bodyId.slice('target-key:'.length)]: 'opencode' });
+  } else if (bodyId === 'target-key-null') {
+    body = JSON.stringify({ [ORACLE_TARGET_KEYS[0]]: null });
+  } else if (bodyId === 'target-key-empty-string') {
+    body = JSON.stringify({ [ORACLE_TARGET_KEYS[0]]: '' });
   } else if (bodyId === 'malformed-json') {
     body = '{"instanceId":';
   } else if (bodyId === 'array') {
@@ -181,6 +201,9 @@ function requestFor(bodyId: string, query: QueryAxis): NextRequest {
     body = '42';
   } else if (bodyId === 'null') {
     body = 'null';
+  } else if (bodyId === 'invalid-utf8') {
+    const bytes = new Uint8Array([...utf8Bytes('{"note":"'), 0xff, ...utf8Bytes('"}')]);
+    body = bytes.buffer as ArrayBuffer;
   } else {
     throw new Error(`unknown body id: ${bodyId}`);
   }
@@ -245,10 +268,40 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
     vi.restoreAllMocks();
   });
 
-  it('route exports the four target keys as one constant', () => {
-    expect(routeKeys).toBeDefined();
-    expect(routeKeys).toHaveLength(4);
-    expect([...routeKeys!].sort()).toEqual([...ORACLE_TARGET_KEYS].sort());
+  function postWithBody(worktreeId: string, query: string, body: string): Promise<Response> {
+    const request = new NextRequest(
+      `http://localhost:3000/api/worktrees/${worktreeId}/kill-session${query}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      }
+    );
+    return POST(request, { params: Promise.resolve({ id: worktreeId }) });
+  }
+
+  it('answers 404 for a missing worktree before inspecting a body target key', async () => {
+    const response = await postWithBody('wt-4716-missing', '', JSON.stringify({ instanceId: 'opencode' }));
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toMatchObject({ error: expect.stringContaining('not found') });
+    expect(killed).toEqual([]);
+  });
+
+  it('answers the malformed query 400 before inspecting a body target key', async () => {
+    const response = await postWithBody(WORKTREE_ID, '?cliTool=bogus', JSON.stringify({ instanceId: 'opencode' }));
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ error: expect.stringContaining('Invalid cliTool') });
+    expect(killed).toEqual([]);
+  });
+
+  it('answers the body target key 400 (no code) before resolving a roster conflict', async () => {
+    const response = await postWithBody(WORKTREE_ID, '?instance=codex&cliTool=claude', JSON.stringify({ instanceId: 'opencode' }));
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(Object.keys(body)).toEqual(['error']);
+    expect(typeof body.error).toBe('string');
+    expect(body.code).toBeUndefined();
+    expect(killed).toEqual([]);
   });
 
   defineTableTest<Observation>({
@@ -262,6 +315,7 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
           { value: 'whitespace-only', reason: '空白だけの本文は空として今のまま' },
           { value: 'empty-object', reason: '{} は宛先の鍵が無いので今のまま' },
           { value: 'no-target-keys', reason: '宛先の鍵の無いオブジェクトは今のまま' },
+          { value: 'boundary-65536', reason: 'ちょうど 64 KiB（65536 バイト）の本文は今のまま' },
         ],
       },
       query: {
@@ -273,7 +327,7 @@ describe('POST /api/worktrees/:id/kill-session — body target keys (Issue #4716
     run: async (row) => {
       const bodyId = row.body as string;
       const query = row.query as QueryAxis;
-      const response = await killSessionRoute.POST(requestFor(bodyId, query), {
+      const response = await POST(requestFor(bodyId, query), {
         params: Promise.resolve({ id: WORKTREE_ID }),
       });
       const body = (await response.json()) as Record<string, unknown>;

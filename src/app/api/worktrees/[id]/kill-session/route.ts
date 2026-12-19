@@ -39,12 +39,10 @@ const logger = createLogger('api/kill-session');
 
 /**
  * Issue #4716: destination keys must travel in the query, never in the body.
- * Exported as the route's `config` constant because Next.js route modules
- * reject other runtime export names (scripts/check-route-exports.mjs).
+ * Not exported: a route module only exports handlers and segment config.
  */
-export const config = {
-  killSessionBodyTargetKeys: ['instanceId', 'instance', 'cliTool', 'cliToolId'] as const,
-};
+const KILL_SESSION_BODY_TARGET_KEYS = ['instanceId', 'instance', 'cliTool', 'cliToolId'] as const;
+const KILL_SESSION_MAX_BODY_BYTES = 64 * 1024;
 
 export async function POST(
   request: NextRequest,
@@ -86,12 +84,37 @@ export async function POST(
       );
     }
 
-    // Issue #4716: the destination is read from the query only. An absent or
-    // empty body (the CLI and the screen send `Content-Type: application/json`
-    // with no body) stays as before. A non-empty body that is not a JSON object,
-    // or that carries a destination key, is refused before ownership, isRunning,
-    // kill, Auto-Yes, starting-state, ledger, message or broadcast side effects.
-    const rawBody = await request.text();
+    // Issue #4716: the destination is read from the query only. The body check
+    // runs after the query-shape checks and before destination resolution. An
+    // absent or empty body (the CLI and the screen send `Content-Type:
+    // application/json` with no body) stays as before. A body over 64 KiB, a
+    // body that is not valid UTF-8, a non-empty body that is not a JSON object,
+    // or a body that carries a destination key is refused before ownership,
+    // isRunning, kill, Auto-Yes, starting-state, ledger, message or broadcast
+    // side effects.
+    const declaredLength = Number(request.headers.get('content-length'));
+    if (declaredLength > KILL_SESSION_MAX_BODY_BYTES) {
+      return NextResponse.json(
+        { error: 'Invalid request body' },
+        { status: 400 }
+      );
+    }
+    const rawBytes = await request.arrayBuffer();
+    if (rawBytes.byteLength > KILL_SESSION_MAX_BODY_BYTES) {
+      return NextResponse.json(
+        { error: 'Invalid request body' },
+        { status: 400 }
+      );
+    }
+    let rawBody: string;
+    try {
+      rawBody = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(rawBytes));
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid request body' },
+        { status: 400 }
+      );
+    }
     if (rawBody.trim().length > 0) {
       let parsedBody: unknown;
       try {
@@ -109,7 +132,7 @@ export async function POST(
         );
       }
       if (
-        config.killSessionBodyTargetKeys.some((key) =>
+        KILL_SESSION_BODY_TARGET_KEYS.some((key) =>
           Object.prototype.hasOwnProperty.call(parsedBody, key)
         )
       ) {

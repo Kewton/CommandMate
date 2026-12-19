@@ -9,12 +9,13 @@
  *
  * Rows:
  *   - no body / empty body (Content-Type: application/json) / whitespace-only /
- *     `{}` / an object without target keys: unchanged (same killed set as the
- *     query alone)
- *   - each of the four target keys, malformed JSON, array, string, number,
- *     null: 400 `{ error }`, with no ownership check, no isRunning, no kill,
- *     no releaseAutoYes, no starting clear, no ledger write, no message delete
- *     and no broadcast.
+ *     `{}` / an object without target keys / exactly 64 KiB (65536 bytes):
+ *     unchanged (same killed set as the query alone)
+ *   - each of the four target keys (including a null or empty-string value),
+ *     malformed JSON, array, string, number, null, invalid UTF-8, 65537 bytes,
+ *     and a Content-Length declaration over 64 KiB: 400 `{ error }`, with no
+ *     ownership check, no isRunning, no kill, no releaseAutoYes, no starting
+ *     clear, no ledger write, no message delete and no broadcast.
  */
 
 export const TARGET_KEYS = ['instanceId', 'instance', 'cliTool', 'cliToolId'] as const;
@@ -32,11 +33,16 @@ const KILLED_BY_QUERY: Record<QueryAxis, string[]> = {
 };
 
 const REJECTED_BODIES = new Set([
+  'target-key-null',
+  'target-key-empty-string',
   'malformed-json',
   'array',
   'string',
   'number',
   'null',
+  'invalid-utf8',
+  'boundary-65537',
+  'content-length-over',
 ]);
 
 export const ZERO_EFFECTS: Record<string, number> = {
