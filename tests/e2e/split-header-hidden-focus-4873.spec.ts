@@ -52,6 +52,8 @@ interface HeaderChildrenOptions {
   usage?: { cost?: number; tokens?: number; limit?: number; percent?: number };
   note?: string;
   roleName?: string;
+  /** Make the role status restartable (`split-role-restart-<i>`). */
+  roleRestart?: boolean;
   running?: boolean;
 }
 
@@ -61,6 +63,12 @@ const ALL_HEADER_CHILDREN: HeaderChildrenOptions = {
   note: 'E2E 4873 session note',
   roleName: 'Reviewer',
   running: true,
+};
+
+/** Every hidden operation exists at the narrow widths (includes role restart). */
+const HIDDEN_OPERATIONS_HEADER: HeaderChildrenOptions = {
+  ...ALL_HEADER_CHILDREN,
+  roleRestart: true,
 };
 
 const ALL_HEADER_CHILD_TEST_IDS = [
@@ -210,7 +218,7 @@ async function mockInstances(page: Page, header: HeaderChildrenOptions = {}): Pr
               },
               requested: null,
               launched: { id: 'e2e-launch', recordedAt: 1, roleName: header.roleName },
-              restartPending: 'no',
+              restartPending: header.roleRestart ? 'yes' : 'no',
             },
           })),
           toolDefaults: [],
@@ -272,6 +280,12 @@ async function openSplits(page: Page, options: OpenOptions): Promise<void> {
           timeout: 15_000,
         });
       }
+      if (options.header.roleRestart) {
+        await expect(
+          page.getByTestId(`split-role-restart-${i}`),
+          `split-role-restart-${i}`,
+        ).toBeAttached({ timeout: 15_000 });
+      }
     }
   }
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
@@ -305,6 +319,23 @@ async function horizontalOffsets(page: Page, paneIndex: number): Promise<string[
     if (document.scrollingElement) check(document.scrollingElement);
     return offenders;
   }, paneIndex);
+}
+
+/** Issue #4485 property: the composer's textarea and send button stay in the pane. */
+async function expectComposerInsidePane(page: Page, paneIndex: number): Promise<void> {
+  const pane = page.getByTestId(`terminal-split-pane-${paneIndex}`);
+  const paneBox = await pane.boundingBox();
+  expect(paneBox, `pane ${paneIndex} box`).not.toBeNull();
+  for (const testId of ['message-input-textarea', 'send-message-button'] as const) {
+    const target = pane.getByTestId(testId);
+    await expect(target).toBeVisible();
+    const box = await target.boundingBox();
+    expect(box, `${testId} box`).not.toBeNull();
+    expect(box!.x, `${testId} left edge`).toBeGreaterThanOrEqual(paneBox!.x - 0.5);
+    expect(box!.x + box!.width, `${testId} right edge`).toBeLessThanOrEqual(
+      paneBox!.x + paneBox!.width + 0.5,
+    );
+  }
 }
 
 /** The live tabbable set of a title bar, marked for the Tab walk. */
@@ -564,6 +595,71 @@ async function tabToMoreTrigger(page: Page, headerIndex: number): Promise<void> 
   expect(reached, `Tab reaches ${moreId}`).toBe(true);
 }
 
+/** The hidden operations at 302px / 240px must exist, be hidden, and stay reachable. */
+async function expectHiddenHeaderOperationsHidden(page: Page, paneIndex: number): Promise<void> {
+  for (const id of [
+    `terminal-search-button-${paneIndex}`,
+    `toggle-maximize-${paneIndex}`,
+    `terminal-end-session-button-${paneIndex}`,
+    `split-session-note-${paneIndex}`,
+    `split-role-restart-${paneIndex}`,
+  ]) {
+    await expect(page.getByTestId(id), `${id} exists`).toBeAttached();
+    await expect(page.getByTestId(id), `${id} is hidden in the narrow header`).toBeHidden();
+  }
+}
+
+async function currentTestId(page: Page): Promise<string | null> {
+  return page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null);
+}
+
+async function activeMenuItem(page: Page): Promise<{ testId: string | null; text: string }> {
+  return page.evaluate(() => ({
+    testId: document.activeElement?.getAttribute('data-testid') ?? null,
+    text: (document.activeElement?.textContent ?? '').trim(),
+  }));
+}
+
+/** Keyboard: Tab to "…" → Enter opens → arrows to End session → Enter. */
+async function openEndSessionDialogByKeyboard(page: Page, paneIndex: number): Promise<void> {
+  await tabToMoreTrigger(page, paneIndex);
+  await page.keyboard.press('Enter');
+  const endId = `split-more-end-session-${paneIndex}`;
+  await expect(page.getByTestId(endId)).toBeVisible();
+  await expect.poll(() => currentTestId(page)).toBe(`split-more-maximize-${paneIndex}`);
+  await page.keyboard.press('ArrowDown');
+  await expect.poll(() => currentTestId(page)).toBe(`split-more-search-${paneIndex}`);
+  await page.keyboard.press('ArrowDown');
+  await expect.poll(() => currentTestId(page)).toBe(endId);
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('kill-session-confirm-button')).toBeVisible();
+}
+
+/** Keyboard: Tab to the selector → Enter opens → arrows to the note item → Enter. */
+async function openNoteEditorByKeyboard(page: Page, paneIndex: number): Promise<void> {
+  await page.getByTestId(`cli-selector-${paneIndex}`).focus();
+  await page.keyboard.press('Enter');
+  const noteItemId = `split-session-note-menu-item-${paneIndex}`;
+  await expect(page.getByTestId(noteItemId)).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => Boolean(document.activeElement?.closest('[role="menu"]'))))
+    .toBe(true);
+  let reached = false;
+  for (let step = 0; step < 12; step++) {
+    const before = await activeMenuItem(page);
+    if (before.testId === noteItemId) {
+      reached = true;
+      break;
+    }
+    await page.keyboard.press('ArrowDown');
+    await expect.poll(() => activeMenuItem(page)).not.toEqual(before);
+  }
+  expect(reached, `ArrowDown reaches ${noteItemId}`).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId(`split-session-note-editor-${paneIndex}`)).toBeVisible();
+  await expect(page.getByTestId(`split-session-note-input-${paneIndex}`)).toBeVisible();
+}
+
 interface SplitLayout {
   name: string;
   viewport: { width: number; height: number };
@@ -645,6 +741,65 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     }
   }
 
+  test('O1: 210px surface switch spill is an observation record (#4884): focusing it keeps scrollLeft 0 and the composer inside the pane', async ({
+    page,
+  }) => {
+    await openSplits(page, {
+      viewport: { width: 1280, height: 800 },
+      widths: [1, 4, 1, 4],
+    });
+    // #4884 の観測の記録: 4 分割 grid の ~210px 欄では surface の切り替え
+    // （surface-mode-chat-2、11.4px はみ出し・tabbable）が残る。この行は
+    // 陰性の対照ではない（clip を外しても、この部分表示の要素への focus では
+    // pane がスクロールしないため）。#4884 が切り替えを収めたら見直す。
+    const chat = page.getByTestId('surface-mode-chat-2');
+    await expect(chat).toBeVisible();
+    await chat.focus();
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null))
+      .toBe('surface-mode-chat-2');
+    expect(await horizontalOffsets(page, 2)).toEqual([]);
+    await expectComposerInsidePane(page, 2);
+  });
+
+  test('N2: a synthetic 80px button at the end of the 302px title-bar row keeps scrollLeft 0 (Issue #4485 guard)', async ({
+    page,
+  }) => {
+    await openSplits(page, {
+      viewport: { width: 1440, height: 900 },
+      widths: [0.5, 0.25, 0.25],
+    });
+    const header = page.getByTestId('split-header-2');
+    // The overflowing tabbable is synthesized in the browser for this test
+    // only — no product hook (testid / prop / flag) exists for it. With
+    // Issue #4485's overflow-x-clip on the header, focusing it must keep the
+    // pane, every descendant and every ancestor at scrollLeft 0.
+    const inserted = await header.evaluate((el) => {
+      const row = el.querySelector('[data-testid="cli-selector-2"]')?.parentElement;
+      if (!row) return false;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('data-4873-probe', 'overflow');
+      button.setAttribute('aria-label', 'synthetic overflow probe');
+      button.textContent = 'probe';
+      button.style.flex = '0 0 80px';
+      button.style.width = '80px';
+      button.style.height = '18px';
+      row.append(button);
+      button.focus();
+      return document.activeElement === button;
+    });
+    expect(inserted, 'the synthetic 80px button takes focus').toBe(true);
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-4873-probe') ?? null))
+      .toBe('overflow');
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
+    expect(await horizontalOffsets(page, 2)).toEqual([]);
+    await expectComposerInsidePane(page, 2);
+  });
+
   test('P1: at 302px with every child, inline maximize/search are hidden and the "…" menu works by keyboard', async ({
     page,
   }) => {
@@ -714,4 +869,70 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('split-more-maximize-2')).toBeHidden();
   });
+
+  const NARROW_OPERATION_LAYOUTS = [
+    {
+      name: '302px',
+      viewport: { width: 1440, height: 900 },
+      widths: [0.5, 0.25, 0.25] as const,
+    },
+    {
+      name: '240px',
+      viewport: { width: 1440, height: 900 },
+      widths: [0.5, 0.3, 0.2] as const,
+    },
+  ] as const;
+
+  const HIDDEN_OPERATIONS = ['search', 'maximize', 'end-session', 'note', 'role-restart'] as const;
+
+  for (const narrow of NARROW_OPERATION_LAYOUTS) {
+    for (const operation of HIDDEN_OPERATIONS) {
+      test(`H1: hidden ${operation} is reachable and works by keyboard at ${narrow.name}`, async ({
+        page,
+      }) => {
+        await openSplits(page, {
+          viewport: narrow.viewport,
+          widths: narrow.widths,
+          header: HIDDEN_OPERATIONS_HEADER,
+        });
+        await expectHiddenHeaderOperationsHidden(page, 2);
+        switch (operation) {
+          case 'search': {
+            await tabToMoreTrigger(page, 2);
+            await page.keyboard.press('Enter');
+            await expect.poll(() => currentTestId(page)).toBe('split-more-maximize-2');
+            await page.keyboard.press('ArrowDown');
+            await expect.poll(() => currentTestId(page)).toBe('split-more-search-2');
+            await page.keyboard.press('Enter');
+            await expect(
+              page.getByTestId('terminal-split-pane-2').getByRole('search'),
+            ).toBeVisible();
+            break;
+          }
+          case 'maximize': {
+            await tabToMoreTrigger(page, 2);
+            await page.keyboard.press('Enter');
+            await expect(page.getByTestId('split-more-maximize-2')).toBeVisible();
+            await expect.poll(() => currentTestId(page)).toBe('split-more-maximize-2');
+            await page.keyboard.press('Enter');
+            await expect(page.getByTestId('split-wrapper-0')).toHaveAttribute('data-hidden', 'true');
+            await expect(page.getByTestId('split-wrapper-1')).toHaveAttribute('data-hidden', 'true');
+            await expect(page.getByTestId('terminal-split-pane-2')).toBeVisible();
+            break;
+          }
+          case 'end-session':
+          case 'role-restart': {
+            // Role restart and the hidden End × run the same session-end
+            // handler; the visible "…" → End session opens the same dialog.
+            await openEndSessionDialogByKeyboard(page, 2);
+            break;
+          }
+          case 'note': {
+            await openNoteEditorByKeyboard(page, 2);
+            break;
+          }
+        }
+      });
+    }
+  }
 });
