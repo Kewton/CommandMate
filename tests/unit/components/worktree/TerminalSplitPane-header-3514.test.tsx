@@ -104,6 +104,16 @@ describe('[#3514] split title bar', () => {
     expect(screen.getByTestId('toggle-maximize-0')).toBeInTheDocument();
     expect(screen.getByTestId('terminal-search-button-0')).toBeInTheDocument();
   });
+
+  it('clips the title bar horizontally without making it a scroll container (Issue #4485)', () => {
+    renderPane();
+    const header = screen.getByTestId('split-header-0');
+    // `overflow-x-clip` is what stops Chromium scrolling the pane to reveal a
+    // focused control that overflows the row; `hidden` would reintroduce a
+    // scroll container (and clip the note editor below the row on both axes).
+    expect(header.className).toContain('overflow-x-clip');
+    expect(header.className).not.toContain('overflow-hidden');
+  });
 });
 
 describe('[#3514] desktop header "+" slot', () => {
