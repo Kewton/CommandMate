@@ -30,17 +30,23 @@ import {
   contractYaml,
   normalizeConfig,
 } from '../../../../scripts/orchestrate/contract.mjs';
-import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
+import * as waitVerifyModule from '../../../../scripts/orchestrate/wait-verify.mjs';
+import { main as waitVerifyMain, parseArgs } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import {
+  J0_CLASSIFICATION,
   type ContractObservation,
+  type J0Observation,
   type J1SequenceObservation,
   type R3ProductObservation,
   type WaitObservation,
   type WhyAgreementObservation,
+  type WhyLineSeparatorObservation,
   contractOracle,
   edgeContractOracle,
   incidentOracle,
   invariantOracle,
+  j0KouOracle,
+  j0OtsuOracle,
   j1ManifestOracle,
   j1Oracle,
   j1SequenceOracle,
@@ -51,10 +57,12 @@ import {
   taskAcquisitionOracle,
   waitOracle,
   whyAgreementOracle,
+  whyLineSeparatorOracle,
 } from './full-unit-reason-4875.oracle';
 import { parseTaskContract } from '@/lib/tasks/contract-parser';
 
 const REPO = path.resolve(__dirname, '../../../..');
+const FLAGS = (waitVerifyModule as { FLAGS?: Record<string, string> }).FLAGS as Record<string, string>;
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
@@ -284,6 +292,24 @@ const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
   'double-slash-mock-api': {
     ...CONTRACT_BASE,
     scope: ['tests/**/helpers//mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'star-brace-setup': {
+    ...CONTRACT_BASE,
+    scope: ['*{*,src}/tests/helpers/mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'brace-dot-segments-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests/**/helpers/{.,..}/mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'dot-segment-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests/./helpers/mock-api.ts'],
     gates: ['lint', 'typecheck', 'unit'],
     unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
   },
@@ -1225,6 +1251,9 @@ function runR3Fixture(options: R3FixtureOptions): {
   const beforeTaskShowArgs: string[][] = [];
   let verifySpawns = 0;
   let listCalls = 0;
+  let waitSpawned = false;
+  let startListReadable = false;
+  let startListContract: boolean | null = null;
   const startShowKind = r3StartShowKind(options.baseline);
   let startShowsLeft = startShowKind === 'none' ? 0 : 1;
   const unreadableStart = options.baseline.startsWith('unreadable-then-');
@@ -1233,6 +1262,7 @@ function runR3Fixture(options: R3FixtureOptions): {
     spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
       if (args[0] === 'wait') {
+        waitSpawned = true;
         events.push({ tag: 'wait-spawn' });
         fs.writeFileSync(logFile, WAIT_LOG);
         return 0;
@@ -1256,7 +1286,10 @@ function runR3Fixture(options: R3FixtureOptions): {
         if (unreadableStart && listCalls <= 3) {
           return { status: 1, stdout: '', stderr: 'HTTP 503' };
         }
-        return ok(JSON.stringify(r3ListTasks(options.baseline)));
+        const tasks = r3ListTasks(options.baseline);
+        if (!waitSpawned) startListReadable = true;
+        if (startListContract === null && tasks.length > 0) startListContract = Boolean(tasks[0].contract);
+        return ok(JSON.stringify(tasks));
       }
       if (args[0] === 'task' && args[1] === 'show') {
         if (startShowsLeft > 0) {
@@ -1352,6 +1385,9 @@ function runR3Fixture(options: R3FixtureOptions): {
       startTaskShowArgs,
       beforeTaskShowArgs,
       beforeTaskShowSleeps,
+      listCalls,
+      startListReadable,
+      startListContract,
     },
     events: events.map((event) => event.tag),
   };
@@ -1386,6 +1422,7 @@ const R3_SHAPES = [
   'exit-nonzero',
   'bad-json',
   'id-mismatch',
+  'throws',
   'contract-null',
   'contract-missing',
   'contract-array',
@@ -1430,7 +1467,12 @@ function runR3ShapeCase(baseline: string, shape: string): R3ProductObservation {
     baseline,
     fileGates: [...R3_TASK_GATES],
     fileScope: { allow: [], deny: [] },
-    respondBeforeShow: () => r3ShapeResponse(shape),
+    respondBeforeShow: () => {
+      if (shape === 'throws') {
+        throw Object.assign(new Error('spawnSync commandmatedev ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      }
+      return r3ShapeResponse(shape);
+    },
   }).observation;
 }
 
@@ -1461,20 +1503,6 @@ const r3ProductTable = defineTableTest<R3ProductObservation>({
     baseline: {
       values: R3_BASELINE_VALUES,
       neutral: 'listed-contract',
-      alike: [
-        {
-          value: 'listed-contractless',
-          reason: 'same 0 opening task shows and same result from the before-start show column as listed-contract',
-        },
-        {
-          value: 'unreadable-then-listed-contract',
-          reason: 'the opening list retries, but resolves from the list and contributes the same 0 opening task shows',
-        },
-        {
-          value: 'unreadable-then-listed-contractless',
-          reason: 'the opening list retries, but resolves from the list and contributes the same 0 opening task shows',
-        },
-      ],
     },
     show: { values: R3_SHOW_VALUES, neutral: 'ok' },
     mismatch: { values: R3_MISMATCH_VALUES, neutral: 'match' },
@@ -1640,6 +1668,8 @@ const R3_WHY_INPUTS = [
   '<why><why>',
   '（）',
   '（ci-merge.md 6-1-1）',
+  '（ci-merge.md\u30006-1-1）',
+  '（ci-merge.md 6-1-1「テスト全体と unit-related の分け方」）',
   '\u3000テストの共通設定を変える',
   'テストの共通設定を変える',
 ];
@@ -1663,6 +1693,170 @@ const whyAgreementTable = defineTableTest<WhyAgreementObservation>({
     const why = row.why as string;
     return { generation: generationWhyResult(why), s7: runS7Why(why) };
   },
+});
+
+const R3_WHY_LINE_SEPARATORS: Record<string, string> = {
+  'U+2028': '\u2028',
+  'U+2029': '\u2029',
+  'U+0085': '\u0085',
+};
+
+const whyLineSeparatorTable = defineTableTest<WhyLineSeparatorObservation>({
+  name: 'r4-2 why with a Unicode line separator is refused by generation',
+  axes: {
+    separator: {
+      values: Object.keys(R3_WHY_LINE_SEPARATORS),
+      neutral: 'U+2028',
+      alike: [
+        { value: 'U+2029', reason: 'same generation problem as U+2028' },
+        { value: 'U+0085', reason: 'same generation problem as U+2028' },
+      ],
+    },
+  },
+  oracle: whyLineSeparatorOracle,
+  run: (row: TableRow) => ({
+    generation: generationWhyResult(
+      `旧名の参照を確認。${R3_WHY_LINE_SEPARATORS[row.separator as string]}外部参照も確認。`
+    ),
+  }),
+});
+
+const J0_FLAG_KEYS = FLAGS === undefined ? Object.keys(J0_CLASSIFICATION) : Object.keys(FLAGS);
+const J0_KOU_FLAGS = J0_FLAG_KEYS.filter(
+  (flag) => J0_CLASSIFICATION[flag as keyof typeof J0_CLASSIFICATION]?.kind === '甲'
+);
+const J0_OTSU_FLAGS = J0_FLAG_KEYS.filter(
+  (flag) => J0_CLASSIFICATION[flag as keyof typeof J0_CLASSIFICATION]?.kind === '乙'
+);
+const J0_VALUES = ['', ' '];
+
+function j0Argv(flag: string, value: string, runDir: string, worktree: string): string[] {
+  const base: Array<[string, string]> = [
+    ['--run-dir', runDir],
+    ['--issues', '4875'],
+    ['--issue', '4875'],
+    ['--wt', 'wt-1'],
+    ['--worktree', worktree],
+    ['--instance', 'claude'],
+    ['--task', WAIT_TASK_ID],
+  ];
+  const args = base.filter(([name]) => name !== flag).flatMap(([name, val]) => [name, val]);
+  if (flag === '--signal-since') args.push('--after-reinstruct');
+  args.push(flag, value);
+  return args;
+}
+
+function runJ0Case(flag: string, value: string): J0Observation {
+  const dir = tempDir('cm-full-unit-4875-j0-');
+  const worktree = path.join(dir, 'wt');
+  const runDir = path.join(dir, 'runs');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(
+    path.join(worktree, R3_DEFAULT_PATH),
+    JSON.stringify({
+      version: 1,
+      title: 'Issue #4875: t',
+      goal: GOAL_PLAIN,
+      scope: { allow: ['src/lib/a.ts'], deny: [] },
+      verify: { gates: R3_TASK_GATES },
+    })
+  );
+  const argv = j0Argv(flag, value, runDir, worktree);
+  const parsed = parseArgs(argv);
+  let taskShow = false;
+  let wait = false;
+  let verify = false;
+  const deps = {
+    spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
+      if (args[0] === 'wait') wait = true;
+      if (args[0] === 'verify') verify = true;
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, args[0] === 'verify' ? VERIFY_LOG : WAIT_LOG);
+      return 0;
+    },
+    run: (command: string, args: string[]): R3RunResult => {
+      const ok = (stdout: string): R3RunResult => ({ status: 0, stdout, stderr: '' });
+      if (command === 'git') {
+        const sub = args.slice(2);
+        if (sub[0] === 'rev-parse') return ok(`${HEAD}\n`);
+        if (sub[0] === 'log') return ok(`${iso(3)}\n`);
+        if (sub[0] === 'status') return ok('');
+        throw new Error(`unexpected git ${sub.join(' ')}`);
+      }
+      if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([r3Task()]));
+      if (args[0] === 'task' && args[1] === 'show') {
+        taskShow = true;
+        return r3OkTask(r3Task());
+      }
+      if (args[0] === 'capture' && args.includes('--json')) {
+        return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
+      }
+      if (args[0] === 'auto-yes') return ok('');
+      if (args[0] === 'verify' && args[1] === 'show') {
+        return ok(
+          JSON.stringify({
+            run: { id: Number(args[2]), worktreeId: 'wt-1', status: 'passed', startedAt: iso(5) },
+          })
+        );
+      }
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    },
+    resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
+    sleep: () => {},
+    now: () => new Date(T0),
+    home,
+    log: () => {},
+    error: () => {},
+  };
+  const previous = process.cwd();
+  let exit: number;
+  try {
+    process.chdir(dir);
+    exit = waitVerifyMain(argv, deps);
+  } catch {
+    exit = -1;
+  } finally {
+    process.chdir(previous);
+  }
+  return { parseError: Boolean(parsed.error), exit, taskShow, wait, verify };
+}
+
+const j0KouTable = defineTableTest<J0Observation>({
+  name: 'J0 甲 12 options are refused for empty and blank values',
+  axes: {
+    flag: {
+      values: J0_KOU_FLAGS,
+      neutral: J0_KOU_FLAGS[0],
+      alike: J0_KOU_FLAGS.slice(1).map((value) => ({
+        value,
+        reason: 'all 甲 options stop with the same parse error, exit 2 and no calls',
+      })),
+    },
+    value: {
+      values: J0_VALUES,
+      neutral: '',
+      alike: [{ value: ' ', reason: 'both empty and blank are refused for 甲' }],
+    },
+  },
+  oracle: j0KouOracle,
+  run: (row: TableRow) => runJ0Case(row.flag as string, row.value as string),
+});
+
+const j0OtsuTable = defineTableTest<J0Observation>({
+  name: 'J0 乙 3 options keep their current handling for empty and blank values',
+  axes: {
+    flag: {
+      values: J0_OTSU_FLAGS,
+      neutral: '--model',
+      alike: [{ value: '--log', reason: 'the same pass as --model for both empty and blank values' }],
+    },
+    value: { values: J0_VALUES, neutral: '' },
+  },
+  oracle: j0OtsuOracle,
+  run: (row: TableRow) => runJ0Case(row.flag as string, row.value as string),
 });
 
 // ----------------------------------------------------------------------------- invariants and docs
@@ -1727,7 +1921,7 @@ function orchestrateDocObservation(): unknown {
   };
 }
 
-/** r3-7 / J1' (static): every process API and wrapper call in wait-verify.mjs, with its function. */
+/** r4-7 / r3-7 / J1' (static): every process API and wrapper call in wait-verify.mjs, with its function. */
 function waitVerifySpawnSitesObservation(): unknown {
   const source = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
   const sf = ts.createSourceFile('wait-verify.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -1742,6 +1936,37 @@ function waitVerifySpawnSitesObservation(): unknown {
     'defaultSpawnToLog',
     'run',
   ]);
+  const regexIdentifiers = new Set<string>();
+  const aliases = new Map<string, string>();
+  const collectBindings = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      (ts.isRegularExpressionLiteral(node.initializer) ||
+        (ts.isNewExpression(node.initializer) && node.initializer.expression.getText(sf) === 'RegExp') ||
+        (ts.isCallExpression(node.initializer) &&
+          ts.isIdentifier(node.initializer.expression) &&
+          node.initializer.expression.text === 'buildDoneLineRe'))
+    ) {
+      regexIdentifiers.add(node.name.text);
+    }
+    if (ts.isObjectBindingPattern(node)) {
+      for (const element of node.elements) {
+        if (element.propertyName && ts.isIdentifier(element.propertyName) && ts.isIdentifier(element.name)) {
+          if (tracked.has(element.propertyName.text) && element.name.text !== element.propertyName.text) {
+            aliases.set(element.name.text, element.propertyName.text);
+          }
+        }
+      }
+    }
+    if (ts.isImportSpecifier(node)) {
+      const imported = node.propertyName ? node.propertyName.text : node.name.text;
+      if (tracked.has(imported) && node.name.text !== imported) aliases.set(node.name.text, imported);
+    }
+    ts.forEachChild(node, collectBindings);
+  };
+  collectBindings(sf);
   const waitVariables = new Set<string>();
   const collectWaitVariables = (node: ts.Node): void => {
     if (
@@ -1763,6 +1988,27 @@ function waitVerifySpawnSitesObservation(): unknown {
     }
     return ts.isIdentifier(expr) && waitVariables.has(expr.text);
   };
+  const canonicalCallee = (expression: ts.Expression): string | null => {
+    if (ts.isIdentifier(expression)) {
+      if (tracked.has(expression.text)) return expression.text;
+      return aliases.get(expression.text) ?? null;
+    }
+    if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.name)) {
+      const property = expression.name.text;
+      if (!tracked.has(property)) return null;
+      if (property === 'exec') {
+        const object = expression.expression;
+        if (
+          ts.isRegularExpressionLiteral(object) ||
+          (ts.isIdentifier(object) && regexIdentifiers.has(object.text))
+        ) {
+          return null;
+        }
+      }
+      return property;
+    }
+    return null;
+  };
   const calls: string[] = [];
   const verifyEntries: string[] = [];
   const waitEntries: string[] = [];
@@ -1774,14 +2020,16 @@ function waitVerifySpawnSitesObservation(): unknown {
     } else if (ts.isMethodDeclaration(node) && node.name && ts.isIdentifier(node.name)) {
       names = [...functions, node.name.text];
     }
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && tracked.has(node.expression.text)) {
-      const callee = node.expression.text;
-      const token = `${callee}@${[...names].reverse()[0] ?? '<top>'}`;
-      calls.push(token);
-      if (callee === 'spawnToLog' || callee === 'defaultSpawnToLog') {
-        const second = node.arguments[1];
-        if (second && isWaitArg(second)) waitEntries.push(token);
-        else verifyEntries.push(token);
+    if (ts.isCallExpression(node)) {
+      const callee = canonicalCallee(node.expression);
+      if (callee !== null) {
+        const token = `${callee}@${[...names].reverse()[0] ?? '<top>'}`;
+        calls.push(token);
+        if (callee === 'spawnToLog' || callee === 'defaultSpawnToLog') {
+          const second = node.arguments[1];
+          if (second && isWaitArg(second)) waitEntries.push(token);
+          else verifyEntries.push(token);
+        }
       }
     }
     ts.forEachChild(node, (child) => visit(child, names));
@@ -1791,6 +2039,77 @@ function waitVerifySpawnSitesObservation(): unknown {
   verifyEntries.sort();
   waitEntries.sort();
   return { calls, verifyEntries, waitEntries };
+}
+
+/** J0' / J0 (static): the conditions guarding the task-show reread and the contract/S7 check. */
+function waitVerifyComparisonGuardsObservation(): unknown {
+  const source = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
+  const sf = ts.createSourceFile('wait-verify.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const isMember = (node: ts.Node, objectName: string, propertyName: string): boolean =>
+    ts.isPropertyAccessExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === objectName &&
+    node.name.text === propertyName;
+  const isTaskId = (node: ts.Node): boolean => isMember(node, 'o', 'taskId');
+  const isUndefined = (node: ts.Node): boolean => ts.isIdentifier(node) && node.text === 'undefined';
+  const isStrictUndefinedComparison = (node: ts.Node): node is ts.BinaryExpression =>
+    ts.isBinaryExpression(node) &&
+    (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) &&
+    ((isTaskId(node.left) && isUndefined(node.right)) || (isTaskId(node.right) && isUndefined(node.left)));
+  const contains = (parent: ts.Node, child: ts.Node): boolean =>
+    child.getStart(sf) >= parent.getStart(sf) && child.getEnd() <= parent.getEnd();
+  const collectNodes = (node: ts.Node, keep: (candidate: ts.Node) => boolean, found: ts.Node[]): void => {
+    if (keep(node)) found.push(node);
+    ts.forEachChild(node, (child) => collectNodes(child, keep, found));
+  };
+  const guards: Array<{ callee: string; form: string }> = [];
+  const otsuInGuards = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === 'readTaskForCheck' || node.expression.text === 'taskContractProblem')
+    ) {
+      let ancestor: ts.Node | undefined = node.parent;
+      let condition: ts.Expression | null = null;
+      while (ancestor) {
+        if (
+          ts.isIfStatement(ancestor) &&
+          (contains(ancestor.thenStatement, node) ||
+            (ancestor.elseStatement !== undefined && contains(ancestor.elseStatement, node)))
+        ) {
+          condition = ancestor.expression;
+          break;
+        }
+        if (ts.isFunctionDeclaration(ancestor) || ts.isFunctionExpression(ancestor) || ts.isArrowFunction(ancestor)) {
+          break;
+        }
+        ancestor = ancestor.parent;
+      }
+      if (condition === null) {
+        guards.push({ callee: node.expression.text, form: 'none' });
+      } else {
+        const taskIdNodes: ts.Node[] = [];
+        collectNodes(condition, isTaskId, taskIdNodes);
+        const strictNodes: ts.Node[] = [];
+        collectNodes(condition, isStrictUndefinedComparison, strictNodes);
+        const allStrict =
+          taskIdNodes.length > 0 && taskIdNodes.every((occurrence) => strictNodes.some((strict) => contains(strict, occurrence)));
+        const form = taskIdNodes.length === 0 ? 'no-task-id' : allStrict ? 'strict-undefined' : 'truthy';
+        guards.push({ callee: node.expression.text, form });
+        for (const name of ['model', 'log', 'item']) {
+          const members: ts.Node[] = [];
+          collectNodes(condition, (candidate) => isMember(candidate, 'o', name), members);
+          if (members.length > 0) otsuInGuards.add(`o.${name}`);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  guards.sort((left, right) => (left.callee < right.callee ? -1 : left.callee > right.callee ? 1 : 0));
+  return { guards, otsuInGuards: [...otsuInGuards].sort() };
 }
 
 function scopeCoversSetupSpec(scope: string[]): boolean {
@@ -1941,6 +2260,7 @@ function runInvariant(invariant: string): unknown {
     };
   }
   if (invariant === "J2''") return orchestrateDocObservation();
+  if (invariant === 'J0-STATIC') return waitVerifyComparisonGuardsObservation();
   if (invariant === 'J1-STATIC') return waitVerifySpawnSitesObservation();
   if (invariant === 'WORK-PLAN') return workPlanExampleObservation();
   if (invariant === 'WORK-PLAN-SCOPE') return workPlanScopeObservation();
@@ -1948,10 +2268,10 @@ function runInvariant(invariant: string): unknown {
 }
 
 defineTableTest<unknown>({
-  name: "I1〜I5, S9, J1', J2'', J1 static and the work-plan example",
+  name: "I1〜I5, S9, J1', J2'', J0 static, J1 static and the work-plan example",
   axes: {
     invariant: {
-      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
+      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J0-STATIC', 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
       neutral: 'I1',
     },
   },
@@ -1959,13 +2279,29 @@ defineTableTest<unknown>({
   run: (row: TableRow) => runInvariant(row.invariant as string),
 });
 
-describe('r6a table sizes', () => {
+describe('r6a / r7a table sizes', () => {
   it('every axis product has the fixed number of combinations', () => {
-    expect(edgeTable.rows).toHaveLength(15);
+    expect(edgeTable.rows).toHaveLength(18);
     expect(r3ProductTable.rows).toHaveLength(112);
     expect(r3LaterStartTable.rows).toHaveLength(9);
-    expect(r3ShapeTable.rows).toHaveLength(20);
-    expect(whyAgreementTable.rows).toHaveLength(7);
+    expect(r3ShapeTable.rows).toHaveLength(22);
+    expect(whyAgreementTable.rows).toHaveLength(9);
+    expect(whyLineSeparatorTable.rows).toHaveLength(3);
+    expect(j0KouTable.rows).toHaveLength(24);
+    expect(j0OtsuTable.rows).toHaveLength(6);
+  });
+});
+
+describe('J0 classification', () => {
+  it('fixes 甲 12 and 乙 3 for 15 options in all', () => {
+    expect(J0_KOU_FLAGS).toHaveLength(12);
+    expect(J0_OTSU_FLAGS).toHaveLength(3);
+    expect(J0_KOU_FLAGS.length + J0_OTSU_FLAGS.length).toBe(15);
+  });
+
+  it('takes the option list from wait-verify FLAGS', () => {
+    expect(Object.keys(FLAGS)).toHaveLength(15);
+    expect(Object.keys(J0_CLASSIFICATION).sort()).toEqual(Object.keys(FLAGS).sort());
   });
 });
 

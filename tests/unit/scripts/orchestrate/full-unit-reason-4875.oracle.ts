@@ -132,7 +132,6 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
       return fail([UNIT_REASON_UNKNOWN_KEY]);
     case 'trimmed-why':
       return pass(unitLine('rename', '理由'));
-    case 'brace-setup':
     case 'globstar-setup':
     case 'globstar-mock-api':
     case 'helper-direct-mock-api':
@@ -140,8 +139,12 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
     case 'unit-scope-near-miss':
     case 'helpers-old-near-miss':
     case 'setup-test-near-miss':
+    case 'brace-setup':
     case 'brace-globstar-mock-api':
     case 'double-slash-mock-api':
+    case 'star-brace-setup':
+    case 'brace-dot-segments-setup':
+    case 'dot-segment-setup':
       return fail([UNIT_REASON_SETUP_SCOPE]);
     default:
       throw new Error(`unknown edge ${String(row.edge)}`);
@@ -455,6 +458,31 @@ const R3_START_SHOWS: Record<string, number> = {
   'unreadable-then-listed-contractless': 0,
   'unreadable-then-unlisted-show-fail': 1,
 };
+const R3_OPENING_LIST: Record<
+  string,
+  { readable: boolean; contract: boolean | null; initialCalls: number }
+> = {
+  'listed-contract': { readable: true, contract: true, initialCalls: 1 },
+  'listed-contractless': { readable: true, contract: false, initialCalls: 1 },
+  'unlisted-show-ok': { readable: true, contract: null, initialCalls: 1 },
+  'unlisted-show-fail': { readable: true, contract: null, initialCalls: 1 },
+  'unlisted-show-contractless': { readable: true, contract: null, initialCalls: 1 },
+  'unreadable-then-listed-contract': { readable: false, contract: true, initialCalls: 3 },
+  'unreadable-then-listed-contractless': { readable: false, contract: false, initialCalls: 3 },
+  'unreadable-then-unlisted-show-fail': { readable: false, contract: null, initialCalls: 3 },
+};
+
+const r3OpeningList = (baseline: string) => {
+  const info = R3_OPENING_LIST[baseline];
+  if (!info) throw new Error(`unknown r3 baseline ${baseline}`);
+  return info;
+};
+
+const r3ListCalls = (baseline: string, stops: boolean): number => {
+  const info = r3OpeningList(baseline);
+  const watching = baseline !== 'unlisted-show-fail';
+  return info.initialCalls + (watching ? (stops ? 1 : 3) : 0);
+};
 const R3_GATE_MISMATCH_MESSAGE = mismatchMessage(
   'verify.gates task=["lint","typecheck","unit-related"] file=["lint","typecheck","unit"]'
 );
@@ -470,6 +498,9 @@ export interface R3ProductObservation {
   startTaskShowArgs: string[][];
   beforeTaskShowArgs: string[][];
   beforeTaskShowSleeps: number[];
+  listCalls: number;
+  startListReadable: boolean;
+  startListContract: boolean | null;
 }
 
 const r3ShowArgs = (count: number): string[][] =>
@@ -492,12 +523,19 @@ export function r3ProductOracle(row: Record<string, unknown>): R3ProductObservat
     throw new Error(`unknown r3 mismatch ${mismatch}`);
   }
   const attempts = R3_SHOW_ATTEMPTS[show];
+  const opening = r3OpeningList(baseline);
+  const unreadable = show === 'all-fail' || show === 'all-contractless' || show === 'mixed';
+  const differs = mismatch === 'gates-mismatch';
+  const stops = unreadable || differs;
   const common = {
     startTaskShowArgs: r3ShowArgs(R3_START_SHOWS[baseline]),
     beforeTaskShowArgs: r3ShowArgs(attempts),
     beforeTaskShowSleeps: r3RetrySleeps(attempts),
+    listCalls: r3ListCalls(baseline, stops),
+    startListReadable: opening.readable,
+    startListContract: opening.contract,
   };
-  if (show === 'all-fail' || show === 'all-contractless' || show === 'mixed') {
+  if (unreadable) {
     return {
       exit: 2,
       errors: [TASK_UNREADABLE_MESSAGE],
@@ -506,7 +544,6 @@ export function r3ProductOracle(row: Record<string, unknown>): R3ProductObservat
       ...common,
     };
   }
-  const differs = mismatch === 'gates-mismatch';
   return {
     exit: differs ? 2 : 0,
     errors: differs ? [R3_GATE_MISMATCH_MESSAGE] : [],
@@ -527,6 +564,7 @@ export function r3ShapeOracle(row: Record<string, unknown>): R3ProductObservatio
     'exit-nonzero',
     'bad-json',
     'id-mismatch',
+    'throws',
     'contract-null',
     'contract-missing',
     'contract-array',
@@ -537,6 +575,7 @@ export function r3ShapeOracle(row: Record<string, unknown>): R3ProductObservatio
   ];
   if (!shapes.includes(shape)) throw new Error(`unknown r3 shape ${shape}`);
   const startShows = baseline === 'listed-contract' ? 0 : 1;
+  const opening = r3OpeningList(baseline);
   const object = shape === 'contract-object';
   const attempts = object ? 1 : 3;
   return {
@@ -547,6 +586,9 @@ export function r3ShapeOracle(row: Record<string, unknown>): R3ProductObservatio
     startTaskShowArgs: r3ShowArgs(startShows),
     beforeTaskShowArgs: r3ShowArgs(attempts),
     beforeTaskShowSleeps: r3RetrySleeps(attempts),
+    listCalls: r3ListCalls(baseline, true),
+    startListReadable: opening.readable,
+    startListContract: opening.contract,
   };
 }
 
@@ -579,16 +621,85 @@ export interface WhyAgreementObservation {
   s7: 'pass' | 'fail';
 }
 
-/** r3-3: the same why input passes or stops both in generation and in S7. */
+const R3_WHY_VERDICTS: Record<string, 'pass' | 'fail'> = {
+  '<why>': 'fail',
+  '<a> <b>': 'fail',
+  '<why><why>': 'fail',
+  '（）': 'fail',
+  '（ci-merge.md 6-1-1）': 'fail',
+  '（ci-merge.md\u30006-1-1）': 'fail',
+  '（ci-merge.md 6-1-1「テスト全体と unit-related の分け方」）': 'fail',
+  '\u3000テストの共通設定を変える': 'pass',
+  'テストの共通設定を変える': 'pass',
+};
+
+/** r3-3 / r4-3: each why input has its own written pass/fail verdict for both paths. */
 export function whyAgreementOracle(row: Record<string, unknown>): WhyAgreementObservation {
-  let body = row.why as string;
-  body = body
-    .replace(/（ci-merge\.md 6-1-1）/g, '')
-    .replace(/\(ci-merge\.md 6-1-1\)/g, '')
-    .replace(/ci-merge\.md 6-1-1/g, '');
-  body = body.replace(/[\s\u3000（）()]/g, '').replace(/<[^>]*>/g, '');
-  const verdict = body.length === 0 ? 'fail' : 'pass';
+  const why = row.why as string;
+  const verdict = R3_WHY_VERDICTS[why];
+  if (!verdict) throw new Error(`unknown why input ${JSON.stringify(why)}`);
   return { generation: verdict, s7: verdict };
+}
+
+export interface WhyLineSeparatorObservation {
+  generation: 'pass' | 'fail';
+}
+
+/** r4-2: a why containing U+2028, U+2029 or U+0085 is a generation problem. */
+export function whyLineSeparatorOracle(row: Record<string, unknown>): WhyLineSeparatorObservation {
+  const separator = row.separator as string;
+  if (!['U+2028', 'U+2029', 'U+0085'].includes(separator)) {
+    throw new Error(`unknown line separator ${separator}`);
+  }
+  return { generation: 'fail' };
+}
+
+export const J0_CLASSIFICATION = {
+  '--run-dir': { kind: '甲', emptyNow: 'error', blankNow: 'pass', destination: '記録・ログの置き場', reason: '空白の置き場に記録が行き、既存の記録（inheritedBoundary・前の verify）が読めない' },
+  '--issues': { kind: '甲', emptyNow: 'error', blankNow: 'pass', destination: '記録の鍵', reason: '同上（鍵が変わる）' },
+  '--issue': { kind: '甲', emptyNow: 'error', blankNow: 'pass', destination: '記録の鍵・ログ名', reason: '同上' },
+  '--wt': { kind: '甲', emptyNow: 'error', blankNow: 'pass', destination: 'task list・capture・verify の宛先', reason: '照会が落ち querySafely が null → 新しい task の確かめを飛ばす' },
+  '--worktree': { kind: '甲', emptyNow: 'error', blankNow: 'pass', destination: 'cwd・contractPath の基準', reason: '契約のファイルの照合の基準が変わる' },
+  '--instance': { kind: '甲', emptyNow: 'error', blankNow: 'pass', destination: 'wait・verify の --instance', reason: '宛先と帰属が変わる' },
+  '--task': { kind: '甲', emptyNow: 'pass', blankNow: 'pass', destination: '照合・verify --task', reason: "'' で照合の分岐が偽になる（codex r4 P1）" },
+  '--cli': { kind: '甲', emptyNow: 'pass', blankNow: 'pass', destination: '全ての照会・spawn のコマンド', reason: '既定（commandmatedev）を空で上書き。照会が全部落ち querySafely の確かめを飛ばす' },
+  '--timeout': { kind: '甲', emptyNow: 'error', blankNow: 'error', destination: '—', reason: '今も止まる（表で固定するだけ）' },
+  '--signal-timeout': { kind: '甲', emptyNow: 'error', blankNow: 'error', destination: '—', reason: '同上' },
+  '--mutex-retries': { kind: '甲', emptyNow: 'error', blankNow: 'error', destination: '—', reason: '同上' },
+  '--signal-since': { kind: '甲', emptyNow: 'error', blankNow: 'error', destination: '—', reason: '同上' },
+  '--model': { kind: '乙', emptyNow: 'pass', blankNow: 'pass', destination: '記録の model の欄だけ（:1705）', reason: "判定・照合に関わらない。'' は「既定のモデル」として通る（orchestrate.md:795・870 の tasks.tsv の空の列）" },
+  '--log': { kind: '乙', emptyNow: 'pass', blankNow: 'pass', destination: '`o.log ? claimLog : allocateLog`（:1521）', reason: "'' は「既定のログ名」の意味で通る" },
+  '--item': { kind: '乙', emptyNow: 'pass', blankNow: 'error', destination: 'ログ名・記録の item', reason: "'' は「作業項目なし（Issue が作業項目）」の意味で通る。' ' は今も止まる" },
+} as const;
+
+export type J0Flag = keyof typeof J0_CLASSIFICATION;
+
+export interface J0Observation {
+  parseError: boolean;
+  exit: number;
+  taskShow: boolean;
+  wait: boolean;
+  verify: boolean;
+}
+
+export function j0KouOracle(row: Record<string, unknown>): J0Observation {
+  const flag = row.flag as string;
+  const entry = J0_CLASSIFICATION[flag as J0Flag];
+  if (!entry || entry.kind !== '甲') throw new Error(`unknown J0 甲 flag ${flag}`);
+  return { parseError: true, exit: 2, taskShow: false, wait: false, verify: false };
+}
+
+export function j0OtsuOracle(row: Record<string, unknown>): J0Observation {
+  const flag = row.flag as string;
+  const value = row.value as string;
+  if (value !== '' && value !== ' ') throw new Error(`unknown J0 乙 value ${JSON.stringify(value)}`);
+  const entry = J0_CLASSIFICATION[flag as J0Flag];
+  if (!entry || entry.kind !== '乙') throw new Error(`unknown J0 乙 flag ${flag}`);
+  const now = value === '' ? entry.emptyNow : entry.blankNow;
+  if (now === 'error') {
+    return { parseError: true, exit: 2, taskShow: false, wait: false, verify: false };
+  }
+  return { parseError: false, exit: 0, taskShow: true, wait: true, verify: true };
 }
 
 // ----------------------------------------------------------------------------- invariants and docs
@@ -653,6 +764,14 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
         ],
         verifyEntries: ['spawnToLog@runVerifyOnce'],
         waitEntries: ['spawnToLog@main'],
+      };
+    case 'J0-STATIC':
+      return {
+        guards: [
+          { callee: 'readTaskForCheck', form: 'strict-undefined' },
+          { callee: 'taskContractProblem', form: 'strict-undefined' },
+        ],
+        otsuInGuards: [],
       };
     case 'WORK-PLAN':
       return {
