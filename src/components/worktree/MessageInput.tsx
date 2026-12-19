@@ -430,6 +430,31 @@ interface OwnDraftWrite {
   sendEntries: SendUnknownEntry[];
 }
 
+/**
+ * Issue #4877 r6 (INV-12): the held marks develop's holdMarks rule gives for `key` and the marks read
+ * from the store (origin/develop 9a76138abfc44dcd88e1598fe25bc069b47456d0 MessageInput.tsx:685-696):
+ * tags merge into the held ones for the same key (an empty saved list adds nothing); a generation already
+ * held for the same key is never replaced; otherwise the saved one is considered, and the caller judges
+ * it released with keepUnknownGeneration. holdMarks and alignHeldMarks both pass through these.
+ */
+function heldTagsAfterMarks(key: string, marks: RetargetStoreRead, held: HeldRetargetTags): HeldRetargetTags {
+  const tags = marks.kind === 'list' || marks.kind === 'unknown' ? marks.tags : [];
+  return tags.length > 0 && held.key === key ? { key, tags: mergeRetargetTags(held.tags, tags) } : held;
+}
+
+function generationToConsider(
+  key: string,
+  marks: RetargetStoreRead,
+  held: { key: string; generation: string } | null,
+  unreadableKey: string | null,
+  newGeneration: () => string,
+): string | null {
+  const unreadable = marks.kind === 'junk' || marks.kind === 'throws';
+  if (marks.kind !== 'unknown' && !(unreadable && unreadableKey !== key)) return null;
+  if (held !== null && held.key === key) return null;
+  return marks.kind === 'unknown' ? marks.generation : newGeneration();
+}
+
 export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved, paneUnknownMarks = false }: MessageInputProps) {
   const t = useTranslations('worktree');
   const tc = useTranslations('common');
@@ -724,44 +749,26 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    */
   const holdMarks = useCallback((key: string, marks: RetargetStoreRead | undefined): void => {
     if (marks === undefined || draftKeyRef.current !== key) return;
-    const tags = marks.kind === 'list' || marks.kind === 'unknown' ? marks.tags : [];
-    const held = retargetTagsRef.current;
-    if (tags.length > 0 && held.key === key) retargetTagsRef.current = { key, tags: mergeRetargetTags(held.tags, tags) };
-    const unreadable = marks.kind === 'junk' || marks.kind === 'throws';
-    if (marks.kind !== 'unknown' && !(unreadable && unreadableKeyRef.current !== key)) return;
-    if (heldUnknownOf(key) !== null) return;
-    const generation = marks.kind === 'unknown' ? marks.generation : newRetargetGeneration();
+    retargetTagsRef.current = heldTagsAfterMarks(key, marks, retargetTagsRef.current);
+    const generation = generationToConsider(key, marks, retargetUnknownRef.current, unreadableKeyRef.current, newRetargetGeneration);
+    if (generation === null) return;
     if (!keepUnknownGeneration(key, generation)) return;
     retargetUnknownRef.current = { key, generation };
-  }, [heldUnknownOf, keepUnknownGeneration]);
-  // Issue #4877 r3/r5 (INV-4'/INV-11): align the marks the input holds with the stored value read for
-  // it (W7, the band's load, the pagehide alignment) — one point for both refs (the 4604 count grows
-  // by 1 each). A released stored generation is not taken in; an unreleased generation already held for
-  // the same key stays when the stored one is rejected.
+  }, [keepUnknownGeneration]);
+  // Issue #4877 r3/r5/r6 (INV-4'/INV-11/INV-12): align the marks the input holds with the stored value
+  // read for it (W7, the band's load, the pagehide alignment) — one point for both refs (the 4604 count
+  // grows by 1 each). It passes through the same rule as holdMarks: an unreleased generation held for the
+  // same key stays (the saved one does not replace it); otherwise the saved one is taken unless released.
   const alignHeldMarks = useCallback((key: string, marks: RetargetStoreRead | undefined, sendMark: SendUnknownMark | null): void => {
-    const tags = marks?.kind === 'list' || marks?.kind === 'unknown' ? marks.tags : [];
-    retargetTagsRef.current = { key, tags };
-    const marksUnknown = marks?.kind === 'unknown' ? marks.generation : null;
-    const keptMark = marksUnknown !== null && keepUnknownGeneration(key, marksUnknown) ? marksUnknown : null;
-    const held = retargetUnknownRef.current;
-    const keepHeldWhenRejected =
-      marksUnknown !== null &&
-      keptMark === null &&
-      held !== null &&
-      held.key === key &&
-      keepUnknownGeneration(key, held.generation);
-    const nextUnknown =
-      keptMark !== null
-        ? { key, generation: keptMark }
-        : keepHeldWhenRejected
-          ? held
-          : held !== null && held.key === key
-            ? null
-            : held;
-    retargetUnknownRef.current = nextUnknown;
-    holdMarks(key, marks);
+    if (marks !== undefined && draftKeyRef.current === key) {
+      retargetTagsRef.current = heldTagsAfterMarks(key, marks, retargetTagsRef.current);
+      const held = retargetUnknownRef.current;
+      const generation = generationToConsider(key, marks, held, unreadableKeyRef.current, newRetargetGeneration);
+      retargetUnknownRef.current =
+        generation !== null && keepUnknownGeneration(key, generation) ? { key, generation } : held;
+    }
     setUnknownMark(sendMark);
-  }, [holdMarks, keepUnknownGeneration]);
+  }, [keepUnknownGeneration]);
   // Issue #4535 r5 (review H1・P3-6): why the fence answered `unknown` on the awaited road — shown
   // with the unknown notice of that draft.
   const [unknownReason, setUnknownReason] = useState<{ key: string; text: string; reason: string } | null>(null);
