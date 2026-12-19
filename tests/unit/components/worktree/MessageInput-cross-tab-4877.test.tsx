@@ -46,6 +46,7 @@ import {
   getDraftValueKey,
   getInstanceDraftKey,
   newRetargetTag,
+  returnRetargetedText,
   sendUnknownMarkTarget,
   writeSendUnknownMark,
 } from '@/lib/drafts/message-draft';
@@ -135,16 +136,17 @@ const SEEN: string[] = [S_TEXT, ''];
 
 /**
  * The marks rule of origin/develop 9a76138abfc44dcd88e1598fe25bc069b47456d0
- * src/components/worktree/MessageInput.tsx:685-696 (holdMarks): an unreleased generation already held for
- * the same key stays (the saved generation does not replace it); otherwise the saved generation is taken
- * unless released (#4877 INV-12). Every expectation of the r6 table is derived from this one function.
+ * src/components/worktree/MessageInput.tsx:685-696 (holdMarks): a generation already held for the same
+ * key stays — develop returns it before looking at released (:692 `if (heldUnknownOf(key) !== null) return;`)
+ * — and otherwise the saved generation is taken unless released (#4877 INV-12). Every expectation of the
+ * r6 table is derived from this one function.
  */
 function expectedHeldByDevelopRule(
   saved: string | null,
   held: string | null,
   released: ReadonlySet<string>,
 ): string | null {
-  if (held !== null && !released.has(held)) return held;
+  if (held !== null) return held;
   if (saved !== null && !released.has(saved)) return saved;
   return null;
 }
@@ -2121,4 +2123,95 @@ describe('[#4877 r6 INV-12] develop holdMarks rule: saved G × held G2 × road (
       await runRepro4(road);
     });
   }
+
+  // Issue #4877 r6b P3-B: the oracle now follows develop's order (held wins before released is looked at),
+  // and the table gets the row where the held generation is released: saved=G, held=G2, released={G2}.
+  // The product keeps the held G2 there too (guard row).
+  it('r6 table (P3-B): saved=G held=G2 released={G2} road=pagehide keeps the held G2', async () => {
+    const G = 'g-saved-r6b';
+    const G2 = 'g-held-r6b';
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    const send = vi.fn();
+    // This page's own confirmed send releases G2 (releasedUnknownRef[key] gets G2).
+    rawStore().set(valueKey, draftValue({ text: S_TEXT, unknown: G2 }));
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    await confirmSend(send, 1);
+    expect(rawDraft(key).text).toBe('');
+    // Switch away; another tab writes G2 back; switching back restores and holds G2 although it is released.
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={send} />);
+    await flushEffects();
+    rawStore().set(valueKey, draftValue({ text: S_TEXT, unknown: G2 }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(S_TEXT);
+    // Another tab writes O with an unreleased saved G (no event); A types C → band → pagehide.
+    rawStore().set(valueKey, draftValue({ text: O_TEXT, unknown: G }));
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).not.toBeNull();
+    await act(async () => {
+      dispatchPageHide(true);
+    });
+    await flushEffects();
+    const actual = await observeHeldAfterRoad(key, valueKey);
+    const raw = rawStore().get(valueKey);
+    view.unmount();
+    expect(actual).toEqual(expectedMarks(expectedHeldByDevelopRule(G, G2, new Set([G2]))));
+    expect(raw).not.toContain(G);
+  });
+
+  // Issue #4877 r6b P3-A: after W7's collision, the sent C's tag and unknown generation must not stay in
+  // the input or enter the stored O, and sending O must not ask about C.
+  it('r6b P3-A: W7 collision drops the sent C tag and generation; the next W1 and sending O keep O clean', async () => {
+    const G = 'g-sent-c-r6b';
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    const valueKey = getDraftValueKey(key);
+    const tag = newRetargetTag({ instanceId: I2, cliToolId: 'claude' });
+    // C starts under an "unknown" generation; the fence hands C back with its tag (the tag asks a question).
+    rawStore().set(valueKey, draftValue({ text: '', unknown: G }));
+    const send = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={send} />);
+    await flushEffects();
+    await act(async () => {
+      expect(returnRetargetedText(key, { text: C_TEXT, tag })).toBe(true);
+    });
+    await flushEffects();
+    expect(getTextarea().value).toBe(C_TEXT);
+    expect(rawDraft(key).marks).toEqual({ kind: 'unknown', generation: G, tags: [tag] });
+    // Sending C asks first (unknown + tag); on yes the optimistic send's W7 write collides with another tab's O.
+    send.mockImplementationOnce(() => {
+      rawStore().set(valueKey, draftValue({ text: O_TEXT }));
+    });
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    const yes = screen.queryByTestId('message-input-retarget-confirm-yes');
+    expect(yes).not.toBeNull();
+    fireEvent.click(yes!);
+    await flushAsync();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(getTextarea().value).toBe(O_TEXT);
+    expect(rawDraft(key).text).toBe(O_TEXT);
+    // The next W1 must not write C's tag or generation into O.
+    await advance(500);
+    expect(rawDraft(key).marks).toEqual({ kind: 'absent' });
+    const raw = rawStore().get(valueKey);
+    expect(raw).not.toContain(tag.id);
+    expect(raw).not.toContain(G);
+    // Sending O asks nothing about C (no retarget question, no unknown confirmation) and sends once.
+    await act(async () => {
+      fireEvent.submit(getTextarea().closest('form')!);
+    });
+    await flushAsync();
+    expect(screen.queryByTestId('message-input-retarget-confirm')).toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+    view.unmount();
+  });
 });
