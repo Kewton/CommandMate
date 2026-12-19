@@ -34,7 +34,9 @@ import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-ver
 import {
   type ContractObservation,
   type J1SequenceObservation,
+  type R3ProductObservation,
   type WaitObservation,
+  type WhyAgreementObservation,
   contractOracle,
   edgeContractOracle,
   incidentOracle,
@@ -43,8 +45,12 @@ import {
   j1Oracle,
   j1SequenceOracle,
   j1SleepOracle,
+  r3LaterStartOracle,
+  r3ProductOracle,
+  r3ShapeOracle,
   taskAcquisitionOracle,
   waitOracle,
+  whyAgreementOracle,
 } from './full-unit-reason-4875.oracle';
 import { parseTaskContract } from '@/lib/tasks/contract-parser';
 
@@ -269,6 +275,18 @@ const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
     gates: ['lint', 'typecheck', 'unit'],
     unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
   },
+  'brace-globstar-mock-api': {
+    ...CONTRACT_BASE,
+    scope: ['{**,src}/tests/helpers/mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'double-slash-mock-api': {
+    ...CONTRACT_BASE,
+    scope: ['tests/**/helpers//mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
   'helper-direct-mock-api': {
     ...CONTRACT_BASE,
     scope: ['tests/helpers/mock-api.ts'],
@@ -295,7 +313,7 @@ const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
   },
 };
 
-defineTableTest<ContractObservation>({
+const edgeTable = defineTableTest<ContractObservation>({
   name: 'S1〜S5 edge cases from the review dispositions',
   axes: {
     edge: { values: Object.keys(EDGE_CONTRACTS), neutral: 'trimmed-why' },
@@ -764,6 +782,7 @@ interface J1RunOptions {
   manifestMutateAt?: number;
   sleepMutate?: 'list-backoff' | 'busy' | 'task-show';
   trackEvents?: boolean;
+  secondStartShow?: 'all-fail' | 'all-contractless' | 'ok';
 }
 
 interface J1RunResult {
@@ -893,6 +912,14 @@ function runJ1Case(pathName: string, options: J1RunOptions = {}): J1RunResult {
       }
       if (args[0] === 'task' && args[1] === 'show') {
         taskShowArgs.push(args);
+        if (options.secondStartShow && verifySpawns >= 1) {
+          if (options.secondStartShow === 'all-fail') {
+            return { status: 1, stdout: '', stderr: 'HTTP 503' };
+          }
+          if (options.secondStartShow === 'all-contractless') {
+            return ok(JSON.stringify({ task: { ...task, contract: null }, lastVerificationRun: null }));
+          }
+        }
         if (options.sleepMutate === 'task-show' && taskShowArgs.length === 2) {
           return { status: 1, stdout: '', stderr: 'HTTP 503' };
         }
@@ -1088,6 +1115,556 @@ defineTableTest<J1SequenceObservation>({
   run: (row: TableRow) => runJ1Sequence(row.path as string),
 });
 
+// ----------------------------------------------------------------------------- r3-1 / r3-3
+
+type R3RunResult = { status: number; stdout: string; stderr: string };
+
+const R3_TASK_GATES = ['lint', 'typecheck', 'unit-related'];
+const R3_MISMATCH_GATES = ['lint', 'typecheck', 'unit'];
+const R3_DEFAULT_PATH = '.commandmate/tasks/issue-4875.yaml';
+
+function r3Task(): Record<string, unknown> {
+  return {
+    id: WAIT_TASK_ID,
+    cliToolId: 'claude',
+    instanceId: 'claude',
+    title: 'Issue #4875: t',
+    goal: GOAL_PLAIN,
+    contractPath: R3_DEFAULT_PATH,
+    contract: {
+      version: 1,
+      title: 'Issue #4875: t',
+      goal: GOAL_PLAIN,
+      scope: { allow: ['src/lib/a.ts'], deny: [] },
+      verify: { gates: [...R3_TASK_GATES], gateDefinitions: [] },
+      autoYes: { mode: null, allowPromptTypes: [], denyPatterns: [] },
+      success: { requireWorkEvidence: true, requireCommit: true, requireScopeClean: true },
+    },
+    createdAt: iso(-10),
+    status: 'running',
+  };
+}
+
+function r3ContractlessTask(): Record<string, unknown> {
+  return { ...r3Task(), contract: null };
+}
+
+function r3OkTask(task: Record<string, unknown>): R3RunResult {
+  return { status: 0, stdout: JSON.stringify({ task, lastVerificationRun: null }), stderr: '' };
+}
+
+function r3StartShowKind(baseline: string): 'none' | 'ok' | 'fail' | 'contractless' {
+  switch (baseline) {
+    case 'listed-contract':
+    case 'listed-contractless':
+    case 'unreadable-then-listed-contract':
+    case 'unreadable-then-listed-contractless':
+      return 'none';
+    case 'unlisted-show-ok':
+      return 'ok';
+    case 'unlisted-show-fail':
+    case 'unreadable-then-unlisted-show-fail':
+      return 'fail';
+    case 'unlisted-show-contractless':
+      return 'contractless';
+    default:
+      throw new Error(`unknown r3 baseline ${baseline}`);
+  }
+}
+
+function r3ListTasks(baseline: string): Record<string, unknown>[] {
+  switch (baseline) {
+    case 'listed-contract':
+    case 'unreadable-then-listed-contract':
+      return [r3Task()];
+    case 'listed-contractless':
+    case 'unreadable-then-listed-contractless':
+      return [r3ContractlessTask()];
+    case 'unlisted-show-ok':
+    case 'unlisted-show-fail':
+    case 'unlisted-show-contractless':
+    case 'unreadable-then-unlisted-show-fail':
+      return [];
+    default:
+      throw new Error(`unknown r3 baseline ${baseline}`);
+  }
+}
+
+interface R3FixtureOptions {
+  baseline: string;
+  fileGates: string[];
+  fileScope: { allow: string[]; deny: string[] };
+  respondBeforeShow: (attempt: number) => R3RunResult;
+}
+
+function runR3Fixture(options: R3FixtureOptions): {
+  observation: R3ProductObservation;
+  events: string[];
+} {
+  const dir = tempDir('cm-full-unit-4875-r3-');
+  const worktree = path.join(dir, 'wt');
+  const runDir = path.join(dir, 'runs');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(
+    path.join(worktree, R3_DEFAULT_PATH),
+    JSON.stringify({
+      version: 1,
+      title: 'Issue #4875: t',
+      goal: GOAL_PLAIN,
+      scope: options.fileScope,
+      verify: { gates: options.fileGates },
+    })
+  );
+
+  const errors: string[] = [];
+  const events: Array<{ tag: string; ms?: number }> = [];
+  const startTaskShowArgs: string[][] = [];
+  const beforeTaskShowArgs: string[][] = [];
+  let verifySpawns = 0;
+  let listCalls = 0;
+  const startShowKind = r3StartShowKind(options.baseline);
+  let startShowsLeft = startShowKind === 'none' ? 0 : 1;
+  const unreadableStart = options.baseline.startsWith('unreadable-then-');
+
+  const deps = {
+    spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      if (args[0] === 'wait') {
+        events.push({ tag: 'wait-spawn' });
+        fs.writeFileSync(logFile, WAIT_LOG);
+        return 0;
+      }
+      verifySpawns += 1;
+      events.push({ tag: 'verify-spawn' });
+      fs.writeFileSync(logFile, VERIFY_LOG);
+      return 0;
+    },
+    run: (command: string, args: string[]): R3RunResult => {
+      const ok = (stdout: string): R3RunResult => ({ status: 0, stdout, stderr: '' });
+      if (command === 'git') {
+        const sub = args.slice(2);
+        if (sub[0] === 'rev-parse') return ok(`${HEAD}\n`);
+        if (sub[0] === 'log') return ok(`${iso(3)}\n`);
+        if (sub[0] === 'status') return ok('');
+        throw new Error(`unexpected git ${sub.join(' ')}`);
+      }
+      if (args[0] === 'task' && args[1] === 'list') {
+        listCalls += 1;
+        if (unreadableStart && listCalls <= 3) {
+          return { status: 1, stdout: '', stderr: 'HTTP 503' };
+        }
+        return ok(JSON.stringify(r3ListTasks(options.baseline)));
+      }
+      if (args[0] === 'task' && args[1] === 'show') {
+        if (startShowsLeft > 0) {
+          startShowsLeft -= 1;
+          startTaskShowArgs.push(args);
+          events.push({ tag: 'task-show-start' });
+          if (startShowKind === 'fail') {
+            return { status: 1, stdout: '', stderr: 'Error: task not found' };
+          }
+          return r3OkTask(startShowKind === 'contractless' ? r3ContractlessTask() : r3Task());
+        }
+        beforeTaskShowArgs.push(args);
+        events.push({ tag: 'task-show-before' });
+        return options.respondBeforeShow(beforeTaskShowArgs.length);
+      }
+      if (args[0] === 'capture' && args.includes('--json')) {
+        return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
+      }
+      if (args[0] === 'auto-yes') return ok('');
+      if (args[0] === 'verify' && args[1] === 'show') {
+        return ok(
+          JSON.stringify({
+            run: { id: Number(args[2]), worktreeId: 'wt-1', status: 'passed', startedAt: iso(5) },
+          })
+        );
+      }
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    },
+    resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
+    sleep: (ms: number) => {
+      events.push({ tag: 'sleep', ms });
+    },
+    now: () => new Date(T0),
+    home,
+    log: () => {},
+    error: (line: string) => errors.push(line),
+  };
+
+  const manifestFile = path.join(home, '.claude', 'settings.json');
+  const realReadFileSync = fs.readFileSync;
+  const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(file) === manifestFile) events.push({ tag: 'manifest' });
+    return (realReadFileSync as (...args: unknown[]) => unknown).call(fs, file, ...rest);
+  }) as typeof fs.readFileSync);
+  let exit: number;
+  try {
+    exit = waitVerifyMain(
+      [
+        '--run-dir',
+        runDir,
+        '--issues',
+        '4875',
+        '--issue',
+        '4875',
+        '--wt',
+        'wt-1',
+        '--worktree',
+        worktree,
+        '--instance',
+        'claude',
+        '--task',
+        WAIT_TASK_ID,
+      ],
+      deps
+    );
+  } finally {
+    spy.mockRestore();
+  }
+  const waitIndex = events.findIndex((event) => event.tag === 'wait-spawn');
+  const firstVerifyIndex = events.findIndex(
+    (event, index) => index > waitIndex && event.tag === 'verify-spawn'
+  );
+  const verifyManifest = events.some(
+    (event, index) =>
+      event.tag === 'manifest' &&
+      index > waitIndex &&
+      (firstVerifyIndex === -1 || index < firstVerifyIndex)
+  );
+  const beforeIndexes = events.flatMap((event, index) => (event.tag === 'task-show-before' ? [index] : []));
+  const beforeTaskShowSleeps =
+    beforeIndexes.length < 2
+      ? []
+      : events
+          .slice(beforeIndexes[0], beforeIndexes[beforeIndexes.length - 1] + 1)
+          .filter((event) => event.tag === 'sleep')
+          .map((event) => event.ms ?? -1);
+  return {
+    observation: {
+      exit,
+      errors,
+      verifySpawns,
+      verifyManifest,
+      startTaskShowArgs,
+      beforeTaskShowArgs,
+      beforeTaskShowSleeps,
+    },
+    events: events.map((event) => event.tag),
+  };
+}
+
+const R3_SHOW_SEQUENCES: Record<string, Array<'ok' | 'fail' | 'contractless'>> = {
+  ok: ['ok'],
+  'all-fail': ['fail', 'fail', 'fail'],
+  'all-contractless': ['contractless', 'contractless', 'contractless'],
+  recovers: ['fail', 'ok'],
+  'recovers-3rd': ['fail', 'fail', 'ok'],
+  'contractless-then-ok': ['contractless', 'ok'],
+  mixed: ['fail', 'contractless', 'fail'],
+};
+
+function runR3ProductCase(baseline: string, show: string, mismatch: string): R3ProductObservation {
+  const sequence = R3_SHOW_SEQUENCES[show];
+  if (!sequence) throw new Error(`unknown r3 show column ${show}`);
+  return runR3Fixture({
+    baseline,
+    fileGates: mismatch === 'gates-mismatch' ? [...R3_MISMATCH_GATES] : [...R3_TASK_GATES],
+    fileScope: { allow: ['src/lib/a.ts'], deny: [] },
+    respondBeforeShow: (attempt) => {
+      const kind = sequence[Math.min(attempt - 1, sequence.length - 1)];
+      if (kind === 'fail') return { status: 1, stdout: '', stderr: 'Error: task not found' };
+      return r3OkTask(kind === 'ok' ? r3Task() : r3ContractlessTask());
+    },
+  }).observation;
+}
+
+const R3_SHAPES = [
+  'exit-nonzero',
+  'bad-json',
+  'id-mismatch',
+  'contract-null',
+  'contract-missing',
+  'contract-array',
+  'contract-string',
+  'contract-number',
+  'contract-boolean',
+  'contract-object',
+];
+
+function r3ShapeResponse(shape: string): R3RunResult {
+  if (shape === 'exit-nonzero') return { status: 1, stdout: '', stderr: 'Error: task not found' };
+  if (shape === 'bad-json') return { status: 0, stdout: 'not json', stderr: '' };
+  if (shape === 'id-mismatch') {
+    return r3OkTask({ ...r3Task(), id: 'another-task' });
+  }
+  const task = r3Task();
+  switch (shape) {
+    case 'contract-null':
+      return r3OkTask({ ...task, contract: null });
+    case 'contract-missing': {
+      const copy = { ...task };
+      delete copy.contract;
+      return r3OkTask(copy);
+    }
+    case 'contract-array':
+      return r3OkTask({ ...task, contract: [] });
+    case 'contract-string':
+      return r3OkTask({ ...task, contract: 'x' });
+    case 'contract-number':
+      return r3OkTask({ ...task, contract: 7 });
+    case 'contract-boolean':
+      return r3OkTask({ ...task, contract: true });
+    case 'contract-object':
+      return r3OkTask({ ...task, contract: {} });
+    default:
+      throw new Error(`unknown r3 shape ${shape}`);
+  }
+}
+
+function runR3ShapeCase(baseline: string, shape: string): R3ProductObservation {
+  return runR3Fixture({
+    baseline,
+    fileGates: [...R3_TASK_GATES],
+    fileScope: { allow: [], deny: [] },
+    respondBeforeShow: () => r3ShapeResponse(shape),
+  }).observation;
+}
+
+const R3_BASELINE_VALUES = [
+  'listed-contract',
+  'listed-contractless',
+  'unlisted-show-ok',
+  'unlisted-show-fail',
+  'unlisted-show-contractless',
+  'unreadable-then-listed-contract',
+  'unreadable-then-listed-contractless',
+  'unreadable-then-unlisted-show-fail',
+];
+const R3_SHOW_VALUES = [
+  'ok',
+  'all-fail',
+  'all-contractless',
+  'recovers',
+  'recovers-3rd',
+  'contractless-then-ok',
+  'mixed',
+];
+const R3_MISMATCH_VALUES = ['match', 'gates-mismatch'];
+
+const r3ProductTable = defineTableTest<R3ProductObservation>({
+  name: 'r3-1 baseline × task show before start × gate match (full product)',
+  axes: {
+    baseline: {
+      values: R3_BASELINE_VALUES,
+      neutral: 'listed-contract',
+      alike: [
+        {
+          value: 'listed-contractless',
+          reason: 'same 0 opening task shows and same result from the before-start show column as listed-contract',
+        },
+        {
+          value: 'unreadable-then-listed-contract',
+          reason: 'the opening list retries, but resolves from the list and contributes the same 0 opening task shows',
+        },
+        {
+          value: 'unreadable-then-listed-contractless',
+          reason: 'the opening list retries, but resolves from the list and contributes the same 0 opening task shows',
+        },
+      ],
+    },
+    show: { values: R3_SHOW_VALUES, neutral: 'ok' },
+    mismatch: { values: R3_MISMATCH_VALUES, neutral: 'match' },
+  },
+  oracle: r3ProductOracle,
+  run: (row: TableRow) =>
+    runR3ProductCase(row.baseline as string, row.show as string, row.mismatch as string),
+});
+
+const r3ShapeTable = defineTableTest<R3ProductObservation>({
+  name: 'r3-1 G7 repeated task-show response shape × baseline',
+  axes: {
+    shape: { values: R3_SHAPES, neutral: 'contract-object' },
+    baseline: { values: ['listed-contract', 'unlisted-show-fail'], neutral: 'listed-contract' },
+  },
+  oracle: r3ShapeOracle,
+  run: (row: TableRow) => runR3ShapeCase(row.baseline as string, row.shape as string),
+});
+
+const r3LaterStartTable = defineTableTest<WaitObservation>({
+  name: 'r3-1 G5 the second verify start on 409, mutex requeue and re-verification',
+  axes: {
+    path: {
+      values: ['after-409', 'after-mutex', 'after-reverify'],
+      neutral: 'after-409',
+      alike: [
+        {
+          value: 'after-mutex',
+          reason: 'the path only reaches the second start differently; the before-start show check is the same',
+        },
+        {
+          value: 'after-reverify',
+          reason: 'the path only reaches the second start differently; the before-start show check is the same',
+        },
+      ],
+    },
+    secondShow: { values: ['all-fail', 'all-contractless', 'ok'], neutral: 'ok' },
+  },
+  oracle: r3LaterStartOracle,
+  run: (row: TableRow) =>
+    runJ1Case(row.path as string, {
+      secondStartShow: row.secondShow as 'all-fail' | 'all-contractless' | 'ok',
+    }).observation,
+});
+
+function generationWhyResult(why: string): 'pass' | 'fail' {
+  try {
+    buildContract(
+      normalizeConfig({
+        ...CONTRACT_BASE,
+        scope: ['scripts/orchestrate/**'],
+        gates: ['lint', 'typecheck', 'unit'],
+        unitReason: { kind: 'rename', why },
+      })
+    );
+    return 'pass';
+  } catch (error) {
+    if (error instanceof ContractConfigError) return 'fail';
+    throw error;
+  }
+}
+
+function runS7Why(why: string): 'pass' | 'fail' {
+  const dir = tempDir('cm-full-unit-4875-s7-');
+  const worktree = path.join(dir, 'wt');
+  const runDir = path.join(dir, 'runs');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const goal =
+    `${GOAL_PLAIN}\n\n## この契約での決定（Issue の「決めること」への答え。これに従う）\n` +
+    `- 【全体の unit】rename: ${why}（ci-merge.md 6-1-1）`;
+  const scope = { allow: ['src/lib/a.ts'], deny: [] };
+  const gates = ['lint', 'typecheck', 'unit'];
+  fs.writeFileSync(
+    path.join(worktree, R3_DEFAULT_PATH),
+    JSON.stringify({ version: 1, title: 'Issue #4875: t', goal, scope, verify: { gates } })
+  );
+  const task = {
+    id: WAIT_TASK_ID,
+    cliToolId: 'claude',
+    instanceId: 'claude',
+    title: 'Issue #4875: t',
+    goal,
+    contractPath: R3_DEFAULT_PATH,
+    contract: {
+      version: 1,
+      title: 'Issue #4875: t',
+      goal,
+      scope,
+      verify: { gates, gateDefinitions: [] },
+      autoYes: { mode: null, allowPromptTypes: [], denyPatterns: [] },
+      success: { requireWorkEvidence: true, requireCommit: true, requireScopeClean: true },
+    },
+    createdAt: iso(-10),
+    status: 'running',
+  };
+  const deps = {
+    spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, args[0] === 'verify' ? VERIFY_LOG : WAIT_LOG);
+      return 0;
+    },
+    run: (command: string, args: string[]): R3RunResult => {
+      const ok = (stdout: string): R3RunResult => ({ status: 0, stdout, stderr: '' });
+      if (command === 'git') {
+        const sub = args.slice(2);
+        if (sub[0] === 'rev-parse') return ok(`${HEAD}\n`);
+        if (sub[0] === 'log') return ok(`${iso(3)}\n`);
+        if (sub[0] === 'status') return ok('');
+        throw new Error(`unexpected git ${sub.join(' ')}`);
+      }
+      if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([task]));
+      if (args[0] === 'task' && args[1] === 'show') {
+        return ok(JSON.stringify({ task, lastVerificationRun: null }));
+      }
+      if (args[0] === 'capture' && args.includes('--json')) {
+        return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
+      }
+      if (args[0] === 'auto-yes') return ok('');
+      if (args[0] === 'verify' && args[1] === 'show') {
+        return ok(
+          JSON.stringify({
+            run: { id: Number(args[2]), worktreeId: 'wt-1', status: 'passed', startedAt: iso(5) },
+          })
+        );
+      }
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    },
+    resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
+    sleep: () => {},
+    now: () => new Date(T0),
+    home,
+    log: () => {},
+    error: () => {},
+  };
+  const exit = waitVerifyMain(
+    [
+      '--run-dir',
+      runDir,
+      '--issues',
+      '4875',
+      '--issue',
+      '4875',
+      '--wt',
+      'wt-1',
+      '--worktree',
+      worktree,
+      '--instance',
+      'claude',
+      '--task',
+      WAIT_TASK_ID,
+    ],
+    deps
+  );
+  return exit === 0 ? 'pass' : 'fail';
+}
+
+const R3_WHY_INPUTS = [
+  '<why>',
+  '<a> <b>',
+  '<why><why>',
+  '（）',
+  '（ci-merge.md 6-1-1）',
+  '\u3000テストの共通設定を変える',
+  'テストの共通設定を変える',
+];
+
+const whyAgreementTable = defineTableTest<WhyAgreementObservation>({
+  name: 'r3-3 why body passes or stops the same in generation and S7',
+  axes: {
+    why: {
+      values: R3_WHY_INPUTS,
+      neutral: 'テストの共通設定を変える',
+      alike: [
+        {
+          value: '\u3000テストの共通設定を変える',
+          reason: 'same pass as a real sentence: a leading fullwidth space still leaves the body',
+        },
+      ],
+    },
+  },
+  oracle: whyAgreementOracle,
+  run: (row: TableRow) => {
+    const why = row.why as string;
+    return { generation: generationWhyResult(why), s7: runS7Why(why) };
+  },
+});
+
 // ----------------------------------------------------------------------------- invariants and docs
 
 const sha256 = (value: crypto.BinaryLike) => crypto.createHash('sha256').update(value).digest('hex');
@@ -1117,7 +1694,7 @@ function ciMergeSection(): string[] {
 
 /**
  * The bullet of 2ce2c7dbe up to the end of the text before its last sentence.
- * The new J2' binds the diff to the last sentence, so this matches byte for byte.
+ * J2'' binds the diff to that last sentence, so this matches byte for byte.
  */
 const J2_BULLET_PREFIX_2CE2C7DBE = [
   '- `verify.gates` を絞ると**絞ったゲートしか裁定しない**。`unit-related` は、変更に関係するテストと、',
@@ -1127,7 +1704,7 @@ const J2_BULLET_PREFIX_2CE2C7DBE = [
 ].join('\n');
 const J2_SENTENCE_BOUNDARY = '従う。';
 
-/** J2' (r5): the bullet differs from 2ce2c7dbe only in its last sentence, a pointer without paraphrased conditions. */
+/** J2'' (r3-5/r3-6): the bullet differs from 2ce2c7dbe only in its exact last sentence. */
 function orchestrateDocObservation(): unknown {
   const file = path.join(REPO, '.claude/commands/orchestrate.md');
   const lines = fs.readFileSync(file, 'utf8').split('\n');
@@ -1142,25 +1719,29 @@ function orchestrateDocObservation(): unknown {
   const beforeLastSentence =
     boundaryAt === -1 ? bullet : bullet.slice(0, boundaryAt + J2_SENTENCE_BOUNDARY.length);
   const lastSentence = boundaryAt === -1 ? '' : bullet.slice(boundaryAt + J2_SENTENCE_BOUNDARY.length);
-  const forbiddenTerms = ['テストの共通設定', 'ヘルパー', 'rename', '移動', 'import', '共有', '意味'];
-  const present = (needle: string) => (lastSentence.includes(needle) ? 'present' : 'missing');
   const size = fs.statSync(file).size;
   return {
     diffRange: beforeLastSentence === J2_BULLET_PREFIX_2CE2C7DBE ? 'last-sentence-only' : 'outside-last-sentence',
-    forbidden: forbiddenTerms.filter((term) => lastSentence.includes(term)),
-    pointer: present('ci-merge.md 6-1-1'),
-    gates: present('`gates: [lint, typecheck, unit]`'),
-    unitReason: present('`unitReason`'),
-    testAll: present('テスト全体'),
-    issue: present('（#2639）'),
+    lastSentence,
     size: size <= 108000 ? '<=108000' : String(size),
   };
 }
 
-/** J1' (static): one verify-spawning call site in wait-verify.mjs, distinct from the wait spawn. */
+/** r3-7 / J1' (static): every process API and wrapper call in wait-verify.mjs, with its function. */
 function waitVerifySpawnSitesObservation(): unknown {
   const source = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
   const sf = ts.createSourceFile('wait-verify.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const tracked = new Set([
+    'spawn',
+    'spawnSync',
+    'execFile',
+    'execFileSync',
+    'exec',
+    'execSync',
+    'spawnToLog',
+    'defaultSpawnToLog',
+    'run',
+  ]);
   const waitVariables = new Set<string>();
   const collectWaitVariables = (node: ts.Node): void => {
     if (
@@ -1182,34 +1763,34 @@ function waitVerifySpawnSitesObservation(): unknown {
     }
     return ts.isIdentifier(expr) && waitVariables.has(expr.text);
   };
-  const verifySpawnFunctions = new Set<string>();
-  let waitSpawns = 0;
-  let verifySpawns = 0;
+  const calls: string[] = [];
+  const verifyEntries: string[] = [];
+  const waitEntries: string[] = [];
   const visit = (node: ts.Node, functions: string[]): void => {
     let names = functions;
     if (ts.isFunctionDeclaration(node) && node.name) names = [...functions, node.name.text];
     else if ((ts.isFunctionExpression(node) || ts.isArrowFunction(node)) && node.name) {
       names = [...functions, node.name.text];
+    } else if (ts.isMethodDeclaration(node) && node.name && ts.isIdentifier(node.name)) {
+      names = [...functions, node.name.text];
     }
-    if (ts.isCallExpression(node)) {
-      let callee = '';
-      if (ts.isIdentifier(node.expression)) callee = node.expression.text;
-      else if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.name)) {
-        callee = node.expression.name.text;
-      }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && tracked.has(node.expression.text)) {
+      const callee = node.expression.text;
+      const token = `${callee}@${[...names].reverse()[0] ?? '<top>'}`;
+      calls.push(token);
       if (callee === 'spawnToLog' || callee === 'defaultSpawnToLog') {
         const second = node.arguments[1];
-        if (second && isWaitArg(second)) waitSpawns += 1;
-        else {
-          verifySpawns += 1;
-          verifySpawnFunctions.add([...names].reverse()[0] ?? '<anonymous>');
-        }
+        if (second && isWaitArg(second)) waitEntries.push(token);
+        else verifyEntries.push(token);
       }
     }
     ts.forEachChild(node, (child) => visit(child, names));
   };
   visit(sf, []);
-  return { waitSpawns, verifySpawns, verifySpawnFunctions: verifySpawnFunctions.size };
+  calls.sort();
+  verifyEntries.sort();
+  waitEntries.sort();
+  return { calls, verifyEntries, waitEntries };
 }
 
 function scopeCoversSetupSpec(scope: string[]): boolean {
@@ -1290,9 +1871,14 @@ function runInvariant(invariant: string): unknown {
     };
   }
   if (invariant === 'I2') {
+    const source = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
+    const hasNoTaskNote = source
+      .split('\n')
+      .some((line) => line.trimStart().startsWith('//') && line.includes('`--task` の無い道の照合は #4891'));
     return {
       noTask: runWaitScenario('consistent-unit-related', false),
       consistent: runWaitScenario('consistent-unit-related', true),
+      noTaskCheckNote: hasNoTaskNote ? 'present' : 'missing',
     };
   }
   if (invariant === 'I3') {
@@ -1354,7 +1940,7 @@ function runInvariant(invariant: string): unknown {
       ),
     };
   }
-  if (invariant === "J2'") return orchestrateDocObservation();
+  if (invariant === "J2''") return orchestrateDocObservation();
   if (invariant === 'J1-STATIC') return waitVerifySpawnSitesObservation();
   if (invariant === 'WORK-PLAN') return workPlanExampleObservation();
   if (invariant === 'WORK-PLAN-SCOPE') return workPlanScopeObservation();
@@ -1362,15 +1948,25 @@ function runInvariant(invariant: string): unknown {
 }
 
 defineTableTest<unknown>({
-  name: "I1〜I5, S9, J1', J2', J1 static and the work-plan example",
+  name: "I1〜I5, S9, J1', J2'', J1 static and the work-plan example",
   axes: {
     invariant: {
-      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2'", 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
+      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
       neutral: 'I1',
     },
   },
   oracle: invariantOracle,
   run: (row: TableRow) => runInvariant(row.invariant as string),
+});
+
+describe('r6a table sizes', () => {
+  it('every axis product has the fixed number of combinations', () => {
+    expect(edgeTable.rows).toHaveLength(15);
+    expect(r3ProductTable.rows).toHaveLength(112);
+    expect(r3LaterStartTable.rows).toHaveLength(9);
+    expect(r3ShapeTable.rows).toHaveLength(20);
+    expect(whyAgreementTable.rows).toHaveLength(7);
+  });
 });
 
 describe('the generated goal has no extra line when no unitReason is given', () => {

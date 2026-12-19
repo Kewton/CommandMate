@@ -140,6 +140,8 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
     case 'unit-scope-near-miss':
     case 'helpers-old-near-miss':
     case 'setup-test-near-miss':
+    case 'brace-globstar-mock-api':
+    case 'double-slash-mock-api':
       return fail([UNIT_REASON_SETUP_SCOPE]);
     default:
       throw new Error(`unknown edge ${String(row.edge)}`);
@@ -431,6 +433,164 @@ export function taskAcquisitionOracle(row: Record<string, unknown>): WaitObserva
   throw new Error(`unknown task acquisition scenario ${scenario}`);
 }
 
+// ----------------------------------------------------------------------------- r3-1 / r3-3 / r3-7
+
+const R3_START_TASK_RETRY_MS = 5000;
+const R3_SHOW_ATTEMPTS: Record<string, number> = {
+  ok: 1,
+  'all-fail': 3,
+  'all-contractless': 3,
+  recovers: 2,
+  'recovers-3rd': 3,
+  'contractless-then-ok': 2,
+  mixed: 3,
+};
+const R3_START_SHOWS: Record<string, number> = {
+  'listed-contract': 0,
+  'listed-contractless': 0,
+  'unlisted-show-ok': 1,
+  'unlisted-show-fail': 1,
+  'unlisted-show-contractless': 1,
+  'unreadable-then-listed-contract': 0,
+  'unreadable-then-listed-contractless': 0,
+  'unreadable-then-unlisted-show-fail': 1,
+};
+const R3_GATE_MISMATCH_MESSAGE = mismatchMessage(
+  'verify.gates task=["lint","typecheck","unit-related"] file=["lint","typecheck","unit"]'
+);
+const R3_OBJECT_MISMATCH_MESSAGE = mismatchMessage(
+  'verify.gates task=null file=["lint","typecheck","unit-related"]'
+);
+
+export interface R3ProductObservation {
+  exit: number;
+  errors: string[];
+  verifySpawns: number;
+  verifyManifest: boolean;
+  startTaskShowArgs: string[][];
+  beforeTaskShowArgs: string[][];
+  beforeTaskShowSleeps: number[];
+}
+
+const r3ShowArgs = (count: number): string[][] =>
+  Array.from({ length: count }, () => [...TASK_SHOW_ARGS]);
+const r3RetrySleeps = (showCount: number): number[] =>
+  Array.from({ length: showCount - 1 }, () => R3_START_TASK_RETRY_MS);
+
+/**
+ * r3-1 full product: baseline state × the task-show column right before the
+ * start × gate mismatch. J1'-r3 fixes the result by the show column and the
+ * mismatch only; the baseline state contributes its opening task-show count.
+ */
+export function r3ProductOracle(row: Record<string, unknown>): R3ProductObservation {
+  const baseline = row.baseline as string;
+  const show = row.show as string;
+  const mismatch = row.mismatch as string;
+  if (!(baseline in R3_START_SHOWS)) throw new Error(`unknown r3 baseline ${baseline}`);
+  if (!(show in R3_SHOW_ATTEMPTS)) throw new Error(`unknown r3 show column ${show}`);
+  if (mismatch !== 'match' && mismatch !== 'gates-mismatch') {
+    throw new Error(`unknown r3 mismatch ${mismatch}`);
+  }
+  const attempts = R3_SHOW_ATTEMPTS[show];
+  const common = {
+    startTaskShowArgs: r3ShowArgs(R3_START_SHOWS[baseline]),
+    beforeTaskShowArgs: r3ShowArgs(attempts),
+    beforeTaskShowSleeps: r3RetrySleeps(attempts),
+  };
+  if (show === 'all-fail' || show === 'all-contractless' || show === 'mixed') {
+    return {
+      exit: 2,
+      errors: [TASK_UNREADABLE_MESSAGE],
+      verifySpawns: 0,
+      verifyManifest: false,
+      ...common,
+    };
+  }
+  const differs = mismatch === 'gates-mismatch';
+  return {
+    exit: differs ? 2 : 0,
+    errors: differs ? [R3_GATE_MISMATCH_MESSAGE] : [],
+    verifySpawns: differs ? 0 : 1,
+    verifyManifest: true,
+    ...common,
+  };
+}
+
+/** r3-1 G7: one response shape repeated for every task show × two baseline states. */
+export function r3ShapeOracle(row: Record<string, unknown>): R3ProductObservation {
+  const baseline = row.baseline as string;
+  const shape = row.shape as string;
+  if (baseline !== 'listed-contract' && baseline !== 'unlisted-show-fail') {
+    throw new Error(`unknown r3 shape baseline ${baseline}`);
+  }
+  const shapes = [
+    'exit-nonzero',
+    'bad-json',
+    'id-mismatch',
+    'contract-null',
+    'contract-missing',
+    'contract-array',
+    'contract-string',
+    'contract-number',
+    'contract-boolean',
+    'contract-object',
+  ];
+  if (!shapes.includes(shape)) throw new Error(`unknown r3 shape ${shape}`);
+  const startShows = baseline === 'listed-contract' ? 0 : 1;
+  const object = shape === 'contract-object';
+  const attempts = object ? 1 : 3;
+  return {
+    exit: 2,
+    errors: object ? [R3_OBJECT_MISMATCH_MESSAGE] : [TASK_UNREADABLE_MESSAGE],
+    verifySpawns: 0,
+    verifyManifest: object,
+    startTaskShowArgs: r3ShowArgs(startShows),
+    beforeTaskShowArgs: r3ShowArgs(attempts),
+    beforeTaskShowSleeps: r3RetrySleeps(attempts),
+  };
+}
+
+/** r3-1 G5: the task-show response at the second start, on the three later-start paths. */
+export function r3LaterStartOracle(row: Record<string, unknown>): WaitObservation {
+  const secondShow = row.secondShow as string;
+  if (secondShow === 'all-fail' || secondShow === 'all-contractless') {
+    return {
+      exit: 2,
+      errors: [TASK_UNREADABLE_MESSAGE],
+      spawned: [WAIT_ARGS, VERIFY_ARGS],
+      taskShowArgs: r3ShowArgs(4),
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
+  if (secondShow === 'ok') {
+    return {
+      exit: 0,
+      errors: [],
+      spawned: [WAIT_ARGS, VERIFY_ARGS, VERIFY_ARGS],
+      taskShowArgs: r3ShowArgs(2),
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
+  throw new Error(`unknown r3 second show ${secondShow}`);
+}
+
+export interface WhyAgreementObservation {
+  generation: 'pass' | 'fail';
+  s7: 'pass' | 'fail';
+}
+
+/** r3-3: the same why input passes or stops both in generation and in S7. */
+export function whyAgreementOracle(row: Record<string, unknown>): WhyAgreementObservation {
+  let body = row.why as string;
+  body = body
+    .replace(/（ci-merge\.md 6-1-1）/g, '')
+    .replace(/\(ci-merge\.md 6-1-1\)/g, '')
+    .replace(/ci-merge\.md 6-1-1/g, '');
+  body = body.replace(/[\s\u3000（）()]/g, '').replace(/<[^>]*>/g, '');
+  const verdict = body.length === 0 ? 'fail' : 'pass';
+  return { generation: verdict, s7: verdict };
+}
+
 // ----------------------------------------------------------------------------- invariants and docs
 
 export const DOC_GENERATION_LINE =
@@ -450,6 +610,7 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       return {
         noTask: waitObservation('consistent-unit-related', 'without-task'),
         consistent: waitObservation('consistent-unit-related', 'with-task'),
+        noTaskCheckNote: 'present',
       };
     case 'I3':
       return {
@@ -465,19 +626,34 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       return { generationLines: [DOC_GENERATION_LINE], waitVerifyLines: [DOC_WAIT_VERIFY_LINE] };
     case 'J2':
       return { missing: [], unitReason: 'present', sixOneOne: 'present', size: '<=107974' };
-    case "J2'":
+    case "J2''":
       return {
         diffRange: 'last-sentence-only',
-        forbidden: [],
-        pointer: 'present',
-        gates: 'present',
-        unitReason: 'present',
-        testAll: 'present',
-        issue: 'present',
+        lastSentence:
+          'テスト全体が必要な Issue（条件は ci-merge.md 6-1-1「テスト全体と unit-related の分け方」）では\n' +
+          '  `gates: [lint, typecheck, unit]` と `unitReason` にする（#2639）。',
         size: '<=108000',
       };
     case 'J1-STATIC':
-      return { waitSpawns: 1, verifySpawns: 1, verifySpawnFunctions: 1 };
+      return {
+        calls: [
+          'run@disableAutoYes',
+          'run@git',
+          'run@querySafely',
+          'run@readJson',
+          'run@signalSeen',
+          'run@staleCheckoutWarning',
+          'run@staleCheckoutWarning',
+          'spawn@defaultSpawnToLog',
+          'spawnSync@defaultRun',
+          'spawnSync@defaultSpawnToLog',
+          'spawnSync@stopWatched',
+          'spawnToLog@main',
+          'spawnToLog@runVerifyOnce',
+        ],
+        verifyEntries: ['spawnToLog@runVerifyOnce'],
+        waitEntries: ['spawnToLog@main'],
+      };
     case 'WORK-PLAN':
       return {
         blocks: 1,
