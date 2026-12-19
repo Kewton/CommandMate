@@ -59,6 +59,10 @@ interface HeaderChildrenOptions {
   roleName?: string;
   /** Make the role status restartable (`split-role-restart-<i>`). */
   roleRestart?: boolean;
+  /** Long user alias applied to every instance (display name / selector width). */
+  alias?: string;
+  /** First `/instances/roles` read succeeds, every later read fails (stale mark). */
+  staleRoles?: boolean;
   running?: boolean;
 }
 
@@ -76,13 +80,16 @@ const HIDDEN_OPERATIONS_HEADER: HeaderChildrenOptions = {
   roleRestart: true,
 };
 
-const ALL_HEADER_CHILD_TEST_IDS = [
-  'split-agent-model',
-  'split-agent-usage',
-  'split-session-note',
-  'split-role-status',
-  'terminal-end-session-button',
-] as const;
+/**
+ * Issue #4873 r4 axis: the user-supplied alias sits on the selected instance
+ * (within the product's 50-character alias limit) and pushes the selector to
+ * its `max-w-[12rem]` cap. The stale mark is a role read that succeeded once
+ * and then failed on the refresh; both are extra width inputs beside the
+ * default fixture names.
+ */
+const LONG_ALIAS = 'W'.repeat(40);
+/** Worst-name pane for the fixed fixture names: OpenCode is the longest. */
+const WORST_PANE_TOOLS = ['opencode', 'claude', 'codex'] as const;
 
 function fulfillJson(route: Route, body: unknown): Promise<void> {
   return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
@@ -94,7 +101,12 @@ function fulfillJson(route: Route, body: unknown): Promise<void> {
  * endpoints, the same fixture shape as split-header-focus-shift-4485.spec.ts.
  */
 async function mockInstances(page: Page, header: HeaderChildrenOptions = {}): Promise<void> {
-  const instances = TOOLS.map((cliTool, i) => ({ id: cliTool, cliTool, order: i }));
+  const instances = TOOLS.map((cliTool, i) => ({
+    id: cliTool,
+    cliTool,
+    order: i,
+    ...(header.alias ? { alias: header.alias } : {}),
+  }));
   const sessionStatusByInstance = Object.fromEntries(
     instances.map((inst) => [
       inst.id,
@@ -146,7 +158,12 @@ async function mockInstances(page: Page, header: HeaderChildrenOptions = {}): Pr
     const at = 1_760_000_000_000;
     await page.route(
       (url) => url.pathname === `/api/worktrees/${E2E_WORKTREE_A}/current-output`,
-      (route) => {
+      async (route) => {
+        // For the stale-role fixture, let the first role read settle before
+        // the first poll moves `isRunning` (which moves the hook's refreshKey).
+        if (header.staleRoles) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
         // The pane drops an answer whose `cliToolId` is not the one it asked
         // for (useTerminalPanePolling), so every pane must get its own tool.
         const requested = new URL(route.request().url()).searchParams.get('cliTool') ?? 'claude';
@@ -194,18 +211,27 @@ async function mockInstances(page: Page, header: HeaderChildrenOptions = {}): Pr
       },
     );
   }
-  if (header.roleName) {
+  if (header.roleName || header.staleRoles) {
+    let roleReads = 0;
     await page.route(
       (url) => url.pathname === `/api/worktrees/${E2E_WORKTREE_A}/instances/roles`,
-      (route) =>
-        fulfillJson(route, {
+      (route) => {
+        roleReads += 1;
+        if (header.staleRoles && roleReads > 1) {
+          return route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ success: false, error: 'stale-role probe failure' }),
+          });
+        }
+        return fulfillJson(route, {
           success: true,
           rosterRevision: 'e2e-4873-roster',
           rosterSaved: true,
           instances: instances.map((inst) => ({
             instanceId: inst.id,
             cliToolId: inst.cliTool,
-            alias: inst.cliTool,
+            alias: header.alias ?? inst.cliTool,
             supported: true,
             adapterEnabled: true,
             stored: { state: 'inherit' },
@@ -215,27 +241,32 @@ async function mockInstances(page: Page, header: HeaderChildrenOptions = {}): Pr
                 source: 'system',
                 role: {
                   id: 'e2e-role',
-                  name: header.roleName,
+                  name: header.roleName ?? 'Reviewer',
                   bodyVersion: 1,
                   bodyFingerprint: 'e2e-role-fp',
                 },
                 injectionFingerprint: 'e2e-role-fp',
               },
               requested: null,
-              launched: { id: 'e2e-launch', recordedAt: 1, roleName: header.roleName },
+              launched: { id: 'e2e-launch', recordedAt: 1, roleName: header.roleName ?? 'Reviewer' },
               restartPending: header.roleRestart ? 'yes' : 'no',
             },
           })),
           toolDefaults: [],
-        }),
+        });
+      },
     );
   }
   await mockStartPreview(page);
 }
 
 /** Persist the split layout before any app script runs (after setupSplitTest's clear). */
-async function seedSplits(page: Page, widths: readonly number[]): Promise<void> {
-  const splits = TOOLS.slice(0, widths.length).map((cliTool) => ({
+async function seedSplits(
+  page: Page,
+  widths: readonly number[],
+  tools: readonly string[] = TOOLS,
+): Promise<void> {
+  const splits = tools.slice(0, widths.length).map((cliTool) => ({
     cliToolId: cliTool,
     instanceId: cliTool,
   }));
@@ -256,6 +287,8 @@ interface OpenOptions {
   widths: readonly number[];
   header?: HeaderChildrenOptions;
   locale?: 'en' | 'ja';
+  /** Which instances fill the splits, in order (default TOOLS.slice). */
+  splitTools?: readonly string[];
 }
 
 async function waitForHeaderChildren(
@@ -267,17 +300,18 @@ async function waitForHeaderChildren(
     await expect(page.getByTestId(`split-header-${i}`)).toBeVisible();
   }
   if (header) {
+    const expected: string[] = [];
+    if (header.model) expected.push('split-agent-model');
+    if (header.usage) expected.push('split-agent-usage');
+    if (header.note) expected.push('split-session-note');
+    if (header.roleName || header.staleRoles) expected.push('split-role-status');
+    if (header.running) expected.push('terminal-end-session-button');
+    if (header.roleRestart) expected.push('split-role-restart');
     for (let i = 0; i < paneCount; i++) {
-      for (const prefix of ALL_HEADER_CHILD_TEST_IDS) {
+      for (const prefix of expected) {
         await expect(page.getByTestId(`${prefix}-${i}`), `${prefix}-${i}`).toBeAttached({
           timeout: 15_000,
         });
-      }
-      if (header.roleRestart) {
-        await expect(
-          page.getByTestId(`split-role-restart-${i}`),
-          `split-role-restart-${i}`,
-        ).toBeAttached({ timeout: 15_000 });
       }
     }
   }
@@ -298,7 +332,7 @@ async function openSplits(page: Page, options: OpenOptions): Promise<void> {
     }
   });
   await setupSplitTest(page, [E2E_WORKTREE_A]);
-  await seedSplits(page, options.widths);
+  await seedSplits(page, options.widths, options.splitTools);
   await mockInstances(page, options.header);
   await page.goto(`/worktrees/${E2E_WORKTREE_A}`);
   await expect(page.getByTestId('terminal-split-container')).toBeVisible({ timeout: 30_000 });
@@ -398,6 +432,14 @@ interface HeaderTabbable {
   height: number;
   insideHeader: boolean;
   painted: boolean;
+  /** Issue #4873 r4 (INV-A): the 2px focus ring stays inside the clip. */
+  ringInsideHeader?: boolean;
+  /** Issue #4873 r4 (INV-A): painted at center and just before both side edges. */
+  paintedThreePoints?: boolean;
+  /** Geometry for failure messages: element box and header clip range. */
+  boxText?: string;
+  /** Hit elements at the three vertical-centre points (diagnostic). */
+  pointHitsText?: string;
 }
 
 async function listHeaderTabbables(page: Page, headerIndex: number): Promise<HeaderTabbable[]> {
@@ -434,6 +476,34 @@ async function listHeaderTabbables(page: Page, headerIndex: number): Promise<Hea
         rect.width > 0 && rect.height > 0 && inViewport
           ? document.elementFromPoint(centerX, centerY)
           : null;
+      const paintedAt = (x: number): boolean => {
+        if (x < 0 || x >= window.innerWidth || centerY < 0 || centerY >= window.innerHeight) {
+          return false;
+        }
+        const pointHit = document.elementFromPoint(x, centerY);
+        return pointHit !== null && (candidate === pointHit || candidate.contains(pointHit));
+      };
+      const describeHit = (el: Element | null): string => {
+        if (!el) return 'null';
+        const tid = el.getAttribute('data-testid');
+        return `${el.tagName.toLowerCase()}${tid ? `[${tid}]` : ''}`;
+      };
+      const threeXs = [rect.left + 2, centerX, rect.right - 2];
+      const paintedThreePoints =
+        rect.width > 0 && rect.height > 0 && threeXs.every((x) => paintedAt(x));
+      const pointHitsText =
+        rect.width > 0 && rect.height > 0
+          ? threeXs
+              .map(
+                (x) =>
+                  `${x.toFixed(1)}→${describeHit(
+                    x >= 0 && x < window.innerWidth && centerY >= 0 && centerY < window.innerHeight
+                      ? document.elementFromPoint(x, centerY)
+                      : null,
+                  )}`,
+              )
+              .join(', ')
+          : 'no box';
       return {
         mark: index,
         testId: describe(candidate),
@@ -444,7 +514,15 @@ async function listHeaderTabbables(page: Page, headerIndex: number): Promise<Hea
           rect.right <= headerRect.right + 0.5 &&
           rect.top >= headerRect.top - 0.5 &&
           rect.bottom <= headerRect.bottom + 0.5,
+        ringInsideHeader:
+          rect.left - 2 >= headerRect.left - 0.5 &&
+          rect.right + 2 <= headerRect.right + 0.5 &&
+          rect.top - 2 >= headerRect.top - 0.5 &&
+          rect.bottom + 2 <= headerRect.bottom + 0.5,
         painted: hit !== null && (candidate === hit || candidate.contains(hit)),
+        paintedThreePoints,
+        boxText: `x=${rect.left.toFixed(1)}..${rect.right.toFixed(1)} in ${headerRect.left.toFixed(1)}..${headerRect.right.toFixed(1)} w=${rect.width.toFixed(1)}`,
+        pointHitsText,
       };
     });
   }, headerIndex);
@@ -457,6 +535,8 @@ interface HeaderTabStop {
   height: number;
   insideHeader: boolean;
   painted: boolean;
+  ringInsideHeader?: boolean;
+  paintedThreePoints?: boolean;
 }
 
 /**
@@ -469,6 +549,7 @@ async function expectTabWalkInsideHeader(
   headerIndex: number,
   tabbables: readonly HeaderTabbable[],
   exemptTestIds: ReadonlySet<string> = new Set(),
+  strictR4 = false,
 ): Promise<void> {
   const header = page.getByTestId(`split-header-${headerIndex}`);
   await header.evaluate((el) => {
@@ -498,6 +579,13 @@ async function expectTabWalkInsideHeader(
         rect.width > 0 && rect.height > 0 && inViewport
           ? document.elementFromPoint(centerX, centerY)
           : null;
+      const paintedAt = (x: number): boolean => {
+        if (x < 0 || x >= window.innerWidth || centerY < 0 || centerY >= window.innerHeight) {
+          return false;
+        }
+        const pointHit = document.elementFromPoint(x, centerY);
+        return pointHit !== null && (active === pointHit || active.contains(pointHit));
+      };
       return {
         testId,
         mark: mark === null ? null : Number(mark),
@@ -508,7 +596,18 @@ async function expectTabWalkInsideHeader(
           rect.right <= headerRect.right + 0.5 &&
           rect.top >= headerRect.top - 0.5 &&
           rect.bottom <= headerRect.bottom + 0.5,
+        ringInsideHeader:
+          rect.left - 2 >= headerRect.left - 0.5 &&
+          rect.right + 2 <= headerRect.right + 0.5 &&
+          rect.top - 2 >= headerRect.top - 0.5 &&
+          rect.bottom + 2 <= headerRect.bottom + 0.5,
         painted: hit !== null && (active === hit || active.contains(hit)),
+        paintedThreePoints:
+          rect.width > 0 &&
+          rect.height > 0 &&
+          paintedAt(rect.left + 2) &&
+          paintedAt(centerX) &&
+          paintedAt(rect.right - 2),
       };
     }, { idx: headerIndex });
     if (!stop || stop.mark === null) break;
@@ -517,6 +616,16 @@ async function expectTabWalkInsideHeader(
       expect(stop.height, `Tab stop ${step} (${stop.testId}) has height`).toBeGreaterThan(0);
       expect(stop.insideHeader, `Tab stop ${step} (${stop.testId}) is inside the header`).toBe(true);
       expect(stop.painted, `Tab stop ${step} (${stop.testId}) is painted`).toBe(true);
+      if (strictR4) {
+        expect(
+          stop.ringInsideHeader,
+          `Tab stop ${step} (${stop.testId}) focus ring inside the header`,
+        ).toBe(true);
+        expect(
+          stop.paintedThreePoints,
+          `Tab stop ${step} (${stop.testId}) painted at all three points`,
+        ).toBe(true);
+      }
     }
     visited.push(stop.mark);
     await page.keyboard.press('Tab');
@@ -533,7 +642,11 @@ async function expectTabWalkInsideHeader(
 async function expectHeaderTabbablesInside(
   page: Page,
   headerIndex: number,
-  options: { expectInlineActionsVisible?: boolean; exemptFromInv1?: readonly string[] } = {},
+  options: {
+    expectInlineActionsVisible?: boolean;
+    exemptFromInv1?: readonly string[];
+    strictR4?: boolean;
+  } = {},
 ): Promise<void> {
   const tabbables = await listHeaderTabbables(page, headerIndex);
   expect(tabbables.length, `tabbables in split-header-${headerIndex}`).toBeGreaterThan(0);
@@ -549,18 +662,45 @@ async function expectHeaderTabbablesInside(
       `toggle-maximize-${headerIndex}`,
     );
   }
+  const violations: string[] = [];
   for (const tab of tabbables) {
     if (exempt.has(tab.testId)) continue;
-    expect(tab.width, `${tab.testId} width`).toBeGreaterThan(0);
-    expect(tab.height, `${tab.testId} height`).toBeGreaterThan(0);
-    expect(tab.insideHeader, `${tab.testId} box inside split-header-${headerIndex}`).toBe(true);
-    expect(tab.painted, `${tab.testId} painted inside split-header-${headerIndex}`).toBe(true);
+    if (tab.width <= 0) violations.push(`${tab.testId} width ${tab.width}`);
+    if (tab.height <= 0) violations.push(`${tab.testId} height ${tab.height}`);
+    if (!tab.insideHeader) {
+      violations.push(`${tab.testId} box outside split-header-${headerIndex} ${tab.boxText}`);
+    }
+    if (!tab.painted) {
+      violations.push(`${tab.testId} not painted inside split-header-${headerIndex}`);
+    }
+    if (options.strictR4) {
+      if (!tab.ringInsideHeader) {
+        violations.push(
+          `${tab.testId} focus ring clipped by split-header-${headerIndex} ${tab.boxText}`,
+        );
+      }
+      if (!tab.paintedThreePoints) {
+        violations.push(
+          `${tab.testId} overlapped at a three-point check in split-header-${headerIndex} ${tab.boxText} hits=${tab.pointHitsText}`,
+        );
+      }
+    }
   }
+  expect(
+    violations,
+    `INV-A violations in split-header-${headerIndex}`,
+  ).toEqual([]);
   const more = tabbables.find((tab) => tab.testId === moreId);
   expect(more, `"…" is in the header's tabbables`).toBeDefined();
   expect(more!.insideHeader, `"…" box inside split-header-${headerIndex}`).toBe(true);
   await expect(page.getByTestId(moreId)).toBeVisible();
-  await expectTabWalkInsideHeader(page, headerIndex, tabbables, exempt);
+  await expectTabWalkInsideHeader(
+    page,
+    headerIndex,
+    tabbables,
+    exempt,
+    options.strictR4 === true,
+  );
 }
 
 /**
@@ -792,6 +932,341 @@ const SPECIAL_LAYOUTS: readonly SplitLayout[] = [
     expectInlineActionsVisible: true,
   },
 ];
+
+type OperationName = 'search' | 'maximize' | 'end-session' | 'note' | 'role-restart';
+
+function headerOperationControls(paneIndex: number): Record<OperationName, string> {
+  return {
+    search: `terminal-search-button-${paneIndex}`,
+    maximize: `toggle-maximize-${paneIndex}`,
+    'end-session': `terminal-end-session-button-${paneIndex}`,
+    note: `split-session-note-${paneIndex}`,
+    'role-restart': `split-role-restart-${paneIndex}`,
+  };
+}
+
+/** Precondition for the stale-role axis: the mark is visible and restart exists. */
+async function expectStaleMarkAndRestart(
+  page: Page,
+  paneIndex: number,
+  expectRestart = true,
+): Promise<void> {
+  await expect(
+    page.getByTestId(`split-role-stale-${paneIndex}`),
+    `split-role-stale-${paneIndex} visible`,
+  ).toBeVisible({ timeout: 15_000 });
+  if (expectRestart) {
+    await expect(
+      page.getByTestId(`split-role-restart-${paneIndex}`),
+      `split-role-restart-${paneIndex} attached`,
+    ).toBeAttached();
+  } else {
+    await expect(
+      page.getByTestId(`split-role-restart-${paneIndex}`),
+      `split-role-restart-${paneIndex} absent without role restart`,
+    ).toHaveCount(0);
+  }
+}
+
+async function hiddenHeaderOperationIds(
+  page: Page,
+  paneIndex: number,
+): Promise<OperationName[]> {
+  const controls = headerOperationControls(paneIndex);
+  return page.evaluate((map) => {
+    return Object.entries(map)
+      .filter(([, id]) => {
+        const el = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+        if (!el) return false;
+        const style = getComputedStyle(el);
+        return style.display === 'none' || style.visibility === 'hidden' || el.getClientRects().length === 0;
+      })
+      .map(([op]) => op)
+      .sort();
+  }, controls) as Promise<OperationName[]>;
+}
+
+interface HeaderVisibilitySnapshot {
+  tabbableIds: string[];
+  hiddenOps: string[];
+}
+
+async function snapshotHeaderVisibility(
+  page: Page,
+  paneIndex: number,
+): Promise<HeaderVisibilitySnapshot> {
+  const controls = headerOperationControls(paneIndex);
+  return page.evaluate(
+    ({ idx, map }) => {
+      const header = document.querySelector<HTMLElement>(`[data-testid="split-header-${idx}"]`);
+      if (!header) return { tabbableIds: [], hiddenOps: [] };
+      const tabbables = Array.from(
+        header.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]'),
+      )
+        .filter((candidate) => {
+          if (candidate.tabIndex < 0) return false;
+          if ((candidate as HTMLButtonElement).disabled) return false;
+          const style = getComputedStyle(candidate);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          return candidate.getClientRects().length > 0;
+        })
+        .map(
+          (candidate) =>
+            candidate.getAttribute('data-testid') ??
+            candidate.getAttribute('aria-label') ??
+            candidate.tagName.toLowerCase(),
+        )
+        .sort();
+      const hiddenOps = Object.entries(map)
+        .filter(([, id]) => {
+          const el = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+          if (!el) return false;
+          const style = getComputedStyle(el);
+          return (
+            style.display === 'none' || style.visibility === 'hidden' || el.getClientRects().length === 0
+          );
+        })
+        .map(([op]) => op)
+        .sort();
+      return { tabbableIds: tabbables, hiddenOps };
+    },
+    { idx: paneIndex, map: controls },
+  );
+}
+
+async function waitAnimationFrames(page: Page, count: number): Promise<void> {
+  await page.evaluate(
+    (n) =>
+      new Promise<void>((resolve) => {
+        let remaining = n;
+        const tick = (): void => {
+          remaining -= 1;
+          if (remaining <= 0) resolve();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }),
+    count,
+  );
+}
+
+/**
+ * Issue #4873 r4 INV-E: drive the rendered width of pane 0's header 1px at a
+ * time without reloading. The pane wrapper is fixed at an exact flex-basis and
+ * the header is measured after layout.
+ */
+async function setHeaderWidthPx(page: Page, target: number): Promise<void> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await page.evaluate((t) => {
+      const wrapper = document.querySelector<HTMLElement>('[data-testid="split-wrapper-0"]');
+      const header = document.querySelector<HTMLElement>('[data-testid="split-header-0"]');
+      if (!wrapper || !header) throw new Error('split wrapper 0 / header 0 missing');
+      if (!wrapper.hasAttribute('data-4873-width-fixed')) {
+        wrapper.style.flex = `0 0 ${wrapper.getBoundingClientRect().width}px`;
+        wrapper.setAttribute('data-4873-width-fixed', 'true');
+      }
+      const basis = Number.parseFloat(wrapper.style.flexBasis);
+      const currentHeader = header.getBoundingClientRect().width;
+      wrapper.style.flexBasis = `${basis + (t - currentHeader)}px`;
+      return header.getBoundingClientRect().width;
+    }, target);
+    await waitAnimationFrames(page, 2);
+    const after = await page.evaluate(
+      () =>
+        document.querySelector<HTMLElement>('[data-testid="split-header-0"]')!.getBoundingClientRect()
+          .width,
+    );
+    if (Math.abs(after - target) < 0.25) return;
+  }
+  throw new Error(`could not size split-header-0 to ${target}px`);
+}
+
+function threeSplitWidthsForHeader(headerWidth: number): readonly number[] {
+  const paneWidth = headerWidth + 2;
+  const rest = (1208 - paneWidth) / 2;
+  return [paneWidth, rest, rest];
+}
+
+async function openR4Axis(
+  page: Page,
+  options: {
+    headerWidth: number;
+    locale: 'en' | 'ja';
+    header?: HeaderChildrenOptions;
+  },
+): Promise<void> {
+  await openSplits(page, {
+    viewport: { width: 1440, height: 900 },
+    widths: threeSplitWidthsForHeader(options.headerWidth),
+    header: options.header,
+    locale: options.locale,
+    splitTools: WORST_PANE_TOOLS,
+  });
+}
+
+async function expectR4Header(page: Page, paneIndex = 0): Promise<void> {
+  await expectHeaderTabbablesInside(page, paneIndex, { strictR4: true });
+}
+
+async function expectR4Inputs(
+  page: Page,
+  options: { pane?: number; alias?: boolean; stale?: boolean; roleRestart?: boolean },
+): Promise<void> {
+  const pane = options.pane ?? 0;
+  if (options.alias) {
+    await expect(
+      page.getByTestId(`cli-selector-${pane}`),
+      `cli-selector-${pane} shows the long alias`,
+    ).toContainText(LONG_ALIAS);
+  }
+  if (options.stale) {
+    await expectStaleMarkAndRestart(page, pane, options.roleRestart ?? true);
+  }
+}
+
+/** Keyboard path to one operation: hidden controls through the menus, visible inline. */
+async function exerciseOperationByKeyboard(
+  page: Page,
+  paneIndex: number,
+  operation: OperationName,
+  hidden: boolean,
+  instanceLabel: string,
+): Promise<void> {
+  const controls = headerOperationControls(paneIndex);
+  const control = page.getByTestId(controls[operation]);
+  if (!hidden) {
+    await expect(control, `${controls[operation]} is visible inline`).toBeVisible();
+    await control.focus();
+    await page.keyboard.press('Enter');
+    await assertOperationEffect(page, paneIndex, operation, instanceLabel);
+    return;
+  }
+  await expect(control, `${controls[operation]} is hidden`).toBeHidden();
+  switch (operation) {
+    case 'note':
+      await openNoteEditorByKeyboard(page, paneIndex);
+      await expect(page.getByTestId(`split-session-note-input-${paneIndex}`)).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId(`split-session-note-editor-${paneIndex}`)).toBeHidden();
+      break;
+    case 'end-session':
+    case 'role-restart':
+      await openEndSessionDialogByKeyboard(page, paneIndex);
+      await expect(page.getByRole('dialog')).toContainText(instanceLabel);
+      await page.getByRole('dialog').locator('button').first().click();
+      await expect(page.getByRole('dialog')).toBeHidden();
+      break;
+    case 'search': {
+      await tabToMoreTrigger(page, paneIndex);
+      await page.keyboard.press('Enter');
+      await expect(page.getByTestId(`split-more-search-${paneIndex}`)).toBeVisible();
+      await expect.poll(() => currentTestId(page)).toBe(`split-more-maximize-${paneIndex}`);
+      await page.keyboard.press('ArrowDown');
+      await expect.poll(() => currentTestId(page)).toBe(`split-more-search-${paneIndex}`);
+      await page.keyboard.press('Enter');
+      const pane = page.getByTestId(`terminal-split-pane-${paneIndex}`);
+      await expect(pane.getByRole('search')).toBeVisible();
+      await pane.getByRole('search').locator('input').focus();
+      await page.keyboard.press('Escape');
+      await expect(pane.getByRole('search')).toHaveCount(0);
+      break;
+    }
+    case 'maximize':
+      await tabToMoreTrigger(page, paneIndex);
+      await page.keyboard.press('Enter');
+      await expect(page.getByTestId(`split-more-maximize-${paneIndex}`)).toBeVisible();
+      await expect.poll(() => currentTestId(page)).toBe(`split-more-maximize-${paneIndex}`);
+      await page.keyboard.press('Enter');
+      for (let other = 0; other < 3; other++) {
+        if (other !== paneIndex) {
+          await expect(page.getByTestId(`split-wrapper-${other}`)).toHaveAttribute(
+            'data-hidden',
+            'true',
+          );
+        }
+      }
+      await expect(page.getByTestId(`terminal-split-pane-${paneIndex}`)).toBeVisible();
+      break;
+  }
+}
+
+async function assertOperationEffect(
+  page: Page,
+  paneIndex: number,
+  operation: OperationName,
+  instanceLabel: string,
+): Promise<void> {
+  switch (operation) {
+    case 'note':
+      await expect(page.getByTestId(`split-session-note-editor-${paneIndex}`)).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId(`split-session-note-editor-${paneIndex}`)).toBeHidden();
+      break;
+    case 'end-session':
+    case 'role-restart':
+      await expect(page.getByRole('dialog')).toContainText(instanceLabel);
+      await page.getByRole('dialog').locator('button').first().click();
+      await expect(page.getByRole('dialog')).toBeHidden();
+      break;
+    case 'search': {
+      const pane = page.getByTestId(`terminal-split-pane-${paneIndex}`);
+      await expect(pane.getByRole('search')).toBeVisible();
+      await pane.getByRole('search').locator('input').focus();
+      await page.keyboard.press('Escape');
+      await expect(pane.getByRole('search')).toHaveCount(0);
+      break;
+    }
+    case 'maximize':
+      for (let other = 0; other < 3; other++) {
+        if (other !== paneIndex) {
+          await expect(page.getByTestId(`split-wrapper-${other}`)).toHaveAttribute(
+            'data-hidden',
+            'true',
+          );
+        }
+      }
+      await expect(page.getByTestId(`terminal-split-pane-${paneIndex}`)).toBeVisible();
+      break;
+  }
+}
+
+/** Hold ResizeObserver callbacks so the first render can be inspected before measurement. */
+async function holdResizeObservers(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const Native = window.ResizeObserver;
+    const queue: Array<() => void> = [];
+    let released = false;
+    class HeldResizeObserver {
+      private readonly inner: ResizeObserver;
+      constructor(callback: ResizeObserverCallback) {
+        this.inner = new Native((entries, observer) => {
+          if (released) callback(entries, observer);
+          else queue.push(() => callback(entries, observer));
+        });
+      }
+      observe(target: Element, options?: ResizeObserverOptions): void {
+        this.inner.observe(target, options);
+      }
+      unobserve(target: Element): void {
+        this.inner.unobserve(target);
+      }
+      disconnect(): void {
+        this.inner.disconnect();
+      }
+    }
+    Object.defineProperty(window, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: HeldResizeObserver,
+    });
+    (window as unknown as { __4873FlushResizeObservers?: () => void }).__4873FlushResizeObservers =
+      () => {
+        released = true;
+        const pending = queue.splice(0);
+        pending.forEach((run) => run());
+      };
+  });
+}
 
 test.describe('Narrow split title bar keeps every tabbable inside the header (Issue #4873)', () => {
   test.beforeEach(({ browserName }) => {
@@ -1136,5 +1611,378 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
         }
       });
     }
+  }
+
+  // -----------------------------------------------------------------------
+  // Issue #4873 r4: axes from rca-4873-threshold.md §4. The worst-name pane
+  // (OpenCode, the longest default fixture name) is pane 0 in these 3-split
+  // rows; the short-default-name control runs at the same widths/layout.
+  // -----------------------------------------------------------------------
+  interface R4AxisVariant {
+    name: string;
+    build: (base: HeaderChildrenOptions) => HeaderChildrenOptions;
+    alias: boolean;
+    stale: boolean;
+  }
+
+  const R4_ALL_VARIANTS: readonly R4AxisVariant[] = [
+    {
+      name: 'short default',
+      build: (base) => ({ ...base }),
+      alias: false,
+      stale: false,
+    },
+    {
+      name: 'long alias',
+      build: (base) => ({ ...base, alias: LONG_ALIAS }),
+      alias: true,
+      stale: false,
+    },
+    {
+      name: 'stale mark',
+      build: (base) => ({ ...base, staleRoles: true }),
+      alias: false,
+      stale: true,
+    },
+    {
+      name: 'long alias + stale',
+      build: (base) => ({ ...base, alias: LONG_ALIAS, staleRoles: true }),
+      alias: true,
+      stale: true,
+    },
+  ];
+
+  for (const headerWidth of [300, 270] as const) {
+    for (const locale of ['en', 'ja'] as const) {
+      for (const variant of [
+        { name: 'long alias', header: { alias: LONG_ALIAS }, alias: true },
+        { name: 'short default', header: undefined, alias: false },
+      ] as const) {
+        test(`R4 axis: minimal · ${variant.name} · header ${headerWidth}px · ${locale} (OpenCode pane 0)`, async ({
+          page,
+        }) => {
+          await openR4Axis(page, { headerWidth, locale, header: variant.header });
+          await expectR4Inputs(page, { alias: variant.alias });
+          await expectR4Header(page);
+        });
+      }
+    }
+  }
+
+  for (const headerWidth of [425, 426, 440] as const) {
+    for (const locale of ['en', 'ja'] as const) {
+      for (const variant of R4_ALL_VARIANTS) {
+        test(`R4 axis: all children + role restart · ${variant.name} · header ${headerWidth}px · ${locale} (OpenCode pane 0)`, async ({
+          page,
+        }) => {
+          await openR4Axis(page, {
+            headerWidth,
+            locale,
+            header: variant.build(HIDDEN_OPERATIONS_HEADER),
+          });
+          await expectR4Inputs(page, { alias: variant.alias, stale: variant.stale });
+          await expectR4Header(page);
+        });
+      }
+    }
+  }
+
+  for (const locale of ['en', 'ja'] as const) {
+    for (const variant of R4_ALL_VARIANTS) {
+      test(`R4 axis: ~427px real 4-split grid · ${variant.name} · ${locale}: every pane's tabbables inside`, async ({
+        page,
+      }) => {
+        await openSideBySideGrid4(
+          page,
+          locale,
+          variant.build(HIDDEN_OPERATIONS_HEADER),
+        );
+        for (let pane = 0; pane < 4; pane++) {
+          await expectR4Inputs(page, {
+            pane,
+            alias: variant.alias,
+            stale: variant.stale,
+          });
+          await expectHeaderTabbablesInside(page, pane, { strictR4: true });
+        }
+      });
+    }
+  }
+
+  for (const headerWidth of [519, 520, 521, 540] as const) {
+    for (const locale of ['en', 'ja'] as const) {
+      test(`R4 axis: all children + role restart · long alias + stale · header ${headerWidth}px · ${locale} (OpenCode pane 0)`, async ({
+        page,
+      }) => {
+        await openR4Axis(page, {
+          headerWidth,
+          locale,
+          header: {
+            ...HIDDEN_OPERATIONS_HEADER,
+            alias: LONG_ALIAS,
+            staleRoles: true,
+          },
+        });
+        await expectR4Inputs(page, { alias: true, stale: true });
+        await expectR4Header(page);
+      });
+    }
+  }
+
+  for (const headerWidth of [520, 540] as const) {
+    for (const locale of ['en', 'ja'] as const) {
+      test(`R4 axis: all children (no role restart) · long alias + stale · header ${headerWidth}px · ${locale} (OpenCode pane 0)`, async ({
+        page,
+      }) => {
+        await openR4Axis(page, {
+          headerWidth,
+          locale,
+          header: {
+            ...ALL_HEADER_CHILDREN,
+            alias: LONG_ALIAS,
+            staleRoles: true,
+          },
+        });
+        await expectR4Inputs(page, { alias: true, stale: true, roleRestart: false });
+        await expectR4Header(page);
+      });
+    }
+  }
+
+  for (const headerWidth of [520, 540, 620] as const) {
+    for (const locale of ['en', 'ja'] as const) {
+      test(`R4 axis: all children + role restart · short default control · header ${headerWidth}px · ${locale} (OpenCode pane 0)`, async ({
+        page,
+      }) => {
+        await openR4Axis(page, {
+          headerWidth,
+          locale,
+          header: HIDDEN_OPERATIONS_HEADER,
+        });
+        await expectR4Header(page);
+      });
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Issue #4873 r4 / review r2 P1-2: the ~480px band (3 splits at 1440px,
+  // pane 0's header 480px). With the fixed thresholds gone the hidden set is
+  // whatever does not fit; preconditions record it and then exercise each
+  // hidden operation through "…" or the selector menu by keyboard.
+  // -----------------------------------------------------------------------
+  const BAND_480_WIDTHS = [482, 363, 363] as const;
+  const WIDE_620_WIDTHS = [622, 293, 293] as const;
+  const BAND_OPERATIONS: readonly OperationName[] = [
+    'search',
+    'maximize',
+    'end-session',
+    'note',
+    'role-restart',
+  ];
+
+  for (const locale of ['en', 'ja'] as const) {
+    test(`INV-B band (P1-2): wide-minus-band tabbables equal hidden operations at 480px · ${locale}`, async ({
+      page,
+      context,
+    }) => {
+      await openSplits(page, {
+        viewport: { width: 1440, height: 900 },
+        widths: BAND_480_WIDTHS,
+        header: HIDDEN_OPERATIONS_HEADER,
+        locale,
+      });
+      const controls = headerOperationControls(0);
+      for (const id of Object.values(controls)) {
+        await expect(page.getByTestId(id), `${id} exists in the band`).toBeAttached();
+      }
+      const widePage = await context.newPage();
+      await openSplits(widePage, {
+        viewport: { width: 1440, height: 900 },
+        widths: WIDE_620_WIDTHS,
+        header: HIDDEN_OPERATIONS_HEADER,
+        locale,
+      });
+      const wideIds = (await listHeaderTabbables(widePage, 0)).map((tab) => tab.testId);
+      expect(wideIds, 'wide 620px tabbables include every operation control').toEqual(
+        expect.arrayContaining(Object.values(controls)),
+      );
+      await widePage.close();
+      const bandIds = (await listHeaderTabbables(page, 0)).map((tab) => tab.testId);
+      const hiddenByTabbables = wideIds.filter((id) => !bandIds.includes(id)).sort();
+      const hiddenOps = await hiddenHeaderOperationIds(page, 0);
+      expect(
+        hiddenByTabbables,
+        'wide-minus-band tabbables equal the hidden operation controls',
+      ).toEqual(hiddenOps.map((op) => controls[op]).sort());
+      expect(hiddenOps.length, 'the 480px band hides at least one operation').toBeGreaterThan(0);
+      for (const op of hiddenOps) {
+        await expect(page.getByTestId(controls[op]), `${controls[op]} is hidden`).toBeHidden();
+      }
+      await expectR4Header(page, 0);
+    });
+  }
+
+  for (const locale of ['en', 'ja'] as const) {
+    for (const operation of BAND_OPERATIONS) {
+      test(`INV-B band (P1-2): ${operation} reachable by keyboard at 480px · ${locale}`, async ({
+        page,
+      }) => {
+        await openSplits(page, {
+          viewport: { width: 1440, height: 900 },
+          widths: BAND_480_WIDTHS,
+          header: HIDDEN_OPERATIONS_HEADER,
+          locale,
+        });
+        const controls = headerOperationControls(0);
+        await expect(
+          page.getByTestId(controls[operation]),
+          `${controls[operation]} exists in the band`,
+        ).toBeAttached();
+        const hiddenOps = await hiddenHeaderOperationIds(page, 0);
+        const hidden = hiddenOps.includes(operation);
+        if (hidden) {
+          await expect(
+            page.getByTestId(controls[operation]),
+            `${controls[operation]} hidden precondition`,
+          ).toBeHidden();
+        } else {
+          await expect(
+            page.getByTestId(controls[operation]),
+            `${controls[operation]} visible inline precondition`,
+          ).toBeVisible();
+        }
+        await expectR4Header(page, 0);
+        await exerciseOperationByKeyboard(page, 0, operation, hidden, 'Claude');
+      });
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Issue #4873 r4 / INV-E: 1px width steps across the fold settle to the
+  // same set after 2 frames and 300ms; tabbables only shrink descending and
+  // only grow ascending. The first render (before ResizeObserver delivers)
+  // has no tabbable outside the header, including while ResizeObserver is
+  // held back for the first Tab walk.
+  // -----------------------------------------------------------------------
+  for (const locale of ['en', 'ja'] as const) {
+    test(`INV-E boundary: 1px steps across the fold are stable and tabbables change monotonically · all children + role restart · ${locale} (OpenCode pane 0)`, async ({
+      page,
+    }) => {
+      await openSplits(page, {
+        viewport: { width: 1440, height: 900 },
+        widths: [0.5, 0.25, 0.25],
+        header: HIDDEN_OPERATIONS_HEADER,
+        locale,
+        splitTools: WORST_PANE_TOOLS,
+      });
+      await setHeaderWidthPx(page, 620);
+      await waitAnimationFrames(page, 2);
+      const reference = await snapshotHeaderVisibility(page, 0);
+      await expectR4Header(page, 0);
+
+      let previousGoodWidth = 620;
+      let boundary: number | null = null;
+      for (let width = 610; width >= 260; width -= 10) {
+        await setHeaderWidthPx(page, width);
+        await waitAnimationFrames(page, 2);
+        const snapshot = await snapshotHeaderVisibility(page, 0);
+        if (JSON.stringify(snapshot) !== JSON.stringify(reference)) {
+          for (let fine = previousGoodWidth - 1; fine >= width; fine--) {
+            await setHeaderWidthPx(page, fine);
+            await waitAnimationFrames(page, 2);
+            const fineSnapshot = await snapshotHeaderVisibility(page, 0);
+            if (JSON.stringify(fineSnapshot) !== JSON.stringify(reference)) {
+              boundary = fine;
+              break;
+            }
+          }
+          break;
+        }
+        previousGoodWidth = width;
+      }
+      expect(boundary, 'a 1px width boundary where tabbables change exists').not.toBeNull();
+      const fold = boundary!;
+
+      const snapshotAt = async (width: number): Promise<HeaderVisibilitySnapshot> => {
+        await setHeaderWidthPx(page, width);
+        await waitAnimationFrames(page, 2);
+        const afterTwoFrames = await snapshotHeaderVisibility(page, 0);
+        await page.waitForTimeout(300);
+        const after300ms = await snapshotHeaderVisibility(page, 0);
+        expect(after300ms, `header ${width}px display after 2 frames equals after 300ms`).toEqual(
+          afterTwoFrames,
+        );
+        return afterTwoFrames;
+      };
+
+      const descendingWidths = Array.from({ length: 11 }, (_, i) => fold + 5 - i);
+      const descending: HeaderVisibilitySnapshot[] = [];
+      for (const width of descendingWidths) descending.push(await snapshotAt(width));
+      for (let i = 1; i < descending.length; i++) {
+        const previous = descending[i - 1].tabbableIds;
+        const next = descending[i].tabbableIds;
+        expect(
+          next.every((id) => previous.includes(id)),
+          `descending ${descendingWidths[i - 1]}→${descendingWidths[i]}px only hides tabbables`,
+        ).toBe(true);
+      }
+      expect(
+        JSON.stringify(descending[0]),
+        'the wide side of the fold matches the 620px reference',
+      ).toEqual(JSON.stringify(reference));
+      expect(
+        JSON.stringify(descending[descending.length - 1]),
+        'crossing the fold changes the header state',
+      ).not.toEqual(JSON.stringify(reference));
+
+      const ascendingWidths = Array.from({ length: 10 }, (_, i) => fold - 4 + i);
+      const ascending: HeaderVisibilitySnapshot[] = [];
+      for (const width of ascendingWidths) ascending.push(await snapshotAt(width));
+      for (let i = 1; i < ascending.length; i++) {
+        const previous = ascending[i - 1].tabbableIds;
+        const next = ascending[i].tabbableIds;
+        expect(
+          previous.every((id) => next.includes(id)),
+          `ascending ${ascendingWidths[i - 1]}→${ascendingWidths[i]}px only restores tabbables`,
+        ).toBe(true);
+      }
+      expect(
+        JSON.stringify(ascending[ascending.length - 1]),
+        'the wide side after returning matches the 620px reference',
+      ).toEqual(JSON.stringify(reference));
+    });
+  }
+
+  for (const locale of ['en', 'ja'] as const) {
+    test(`INV-E initial: narrow first render before ResizeObserver measurement has no tabbable outside the header · ${locale}`, async ({
+      page,
+    }) => {
+      await holdResizeObservers(page);
+      await openSplits(page, {
+        viewport: { width: 1440, height: 900 },
+        widths: threeSplitWidthsForHeader(320),
+        header: HIDDEN_OPERATIONS_HEADER,
+        locale,
+        splitTools: WORST_PANE_TOOLS,
+      });
+      const widthBefore = await page
+        .getByTestId('split-header-0')
+        .evaluate((el) => el.getBoundingClientRect().width);
+      // ResizeObserver has not delivered yet: the first render is inspected
+      // as-is, then Tab-walked before any measurement can hide a control.
+      await expectR4Header(page, 0);
+      await page.evaluate(() => {
+        (
+          window as unknown as { __4873FlushResizeObservers?: () => void }
+        ).__4873FlushResizeObservers?.();
+      });
+      await waitAnimationFrames(page, 2);
+      await page.waitForTimeout(50);
+      const widthAfter = await page
+        .getByTestId('split-header-0')
+        .evaluate((el) => el.getBoundingClientRect().width);
+      expect(Math.abs(widthAfter - widthBefore), 'the header width did not move').toBeLessThan(0.5);
+      await expectR4Header(page, 0);
+    });
   }
 });
