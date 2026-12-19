@@ -2380,6 +2380,12 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
 
   // -----------------------------------------------------------------------
   // T8 (14-P3-3): a spaced name fills the first line to its drawn width.
+  // CI Linux (run 50531883888) measured first line 136.0px / drawn 144.0px,
+  // failing the old drawn-5 (139) check because that font's next glyph is
+  // wider than the 5px allowance. Judge font-independently by layout closure:
+  // first line + the first character of the second line must exceed drawn
+  // (so the next character cannot fit on line 1); with no second line, line 1
+  // must fit within drawn.
   // -----------------------------------------------------------------------
   test('T8: a spaced alias fills the first drawn line to the full label width', async ({ page }) => {
     const spacedAlias = 'My Long Agent '.repeat(4).trim();
@@ -2390,17 +2396,53 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       const range = document.createRange();
       range.selectNodeContents(label);
       const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
-      if (rects.length === 0) return { drawn, firstLine: 0 };
+      if (rects.length === 0) return { drawn, firstLine: 0, secondCharWidth: null as number | null };
       const top = Math.min(...rects.map((r) => r.top));
       const firstRects = rects.filter((r) => Math.abs(r.top - top) < 1);
       const left = Math.min(...firstRects.map((r) => r.left));
       const right = Math.max(...firstRects.map((r) => r.right));
-      return { drawn, firstLine: right - left };
+      const firstLine = right - left;
+      const topLine2 = rects
+        .map((r) => r.top)
+        .filter((candidate) => candidate > top + 1)
+        .sort((a, b) => a - b)[0];
+      let secondCharWidth: number | null = null;
+      if (topLine2 !== undefined) {
+        const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+        const nodes: Text[] = [];
+        let node = walker.nextNode();
+        while (node) {
+          nodes.push(node as Text);
+          node = walker.nextNode();
+        }
+        const charRange = document.createRange();
+        outer: for (const textNode of nodes) {
+          const text = textNode.data;
+          for (let i = 0; i < text.length; i += 1) {
+            charRange.setStart(textNode, i);
+            charRange.setEnd(textNode, i + 1);
+            for (const rect of Array.from(charRange.getClientRects())) {
+              if (Math.abs(rect.top - topLine2) < 1 && rect.width > 0 && rect.height > 0) {
+                secondCharWidth = rect.width;
+                break outer;
+              }
+            }
+          }
+        }
+      }
+      return { drawn, firstLine, secondCharWidth };
     });
-    expect(
-      info.firstLine,
-      `first line ${info.firstLine.toFixed(1)}px fills drawn ${info.drawn.toFixed(1)}px`,
-    ).toBeGreaterThanOrEqual(info.drawn - 5);
+    if (info.secondCharWidth === null) {
+      expect(
+        info.firstLine,
+        `single line ${info.firstLine.toFixed(1)}px fits within drawn ${info.drawn.toFixed(1)}px`,
+      ).toBeLessThanOrEqual(info.drawn + 0.5);
+    } else {
+      expect(
+        info.firstLine + info.secondCharWidth,
+        `first line ${info.firstLine.toFixed(1)}px + next char ${info.secondCharWidth.toFixed(1)}px > drawn ${info.drawn.toFixed(1)}px`,
+      ).toBeGreaterThan(info.drawn);
+    }
   });
 
 
