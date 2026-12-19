@@ -114,6 +114,7 @@ function applyRelation(canonical: string, relation: Relation): string {
 interface TableRow {
   field: 'text' | 'quote';
   lengthLabel: string;
+  length: number;
   normalization: Normalization;
   relation: Relation;
   expected: boolean;
@@ -128,10 +129,11 @@ const TABLE: TableRow[] = (['text', 'quote'] as const).flatMap((field) =>
       RELATIONS.map((relation) => {
         const canonical = canonicalOf(length);
         const fieldInput = applyNormalization(canonical, normalization);
-        const content = `前置き\n${applyRelation(canonical, relation)}\n後書き`;
+        const content = `${'😀'.repeat(30)}前置き\n${applyRelation(canonical, relation)}\n後書き`;
         return {
           field,
           lengthLabel,
+          length,
           normalization,
           relation,
           expected: relation === 'exact' && length >= 20,
@@ -146,19 +148,17 @@ const TABLE: TableRow[] = (['text', 'quote'] as const).flatMap((field) =>
 describe('一致の表 (R1-R8)', () => {
   it.each(TABLE)(
     '$field × 長さ $lengthLabel × 正規化 $normalization × $relation → 一致=$expected',
-    ({ field, expected, fieldInput, content }) => {
+    ({ field, length, expected, fieldInput, content }) => {
       const canonical = expectedNormalize(fieldInput);
+      expect(Array.from(canonical).length).toBe(length);
       expect(expectedHasMatch(fieldInput, content)).toBe(expected);
 
       const decision = field === 'text' ? { text: fieldInput, quote: null } : { text: '短い本文', quote: fieldInput };
       const sources: PriorRecordSource[] = [{ location: 'doc-a', content }];
       const result = findPriorRecord(decision, sources);
 
-      expect(canonical.length).toBeGreaterThan(0);
-      expect(result.matches.some((match) => match.field === field)).toBe(expected);
-      expect(result.matches.length).toBe(expected ? 1 : 0);
+      expect(result.matches).toEqual(expected ? [{ field, location: 'doc-a', line: 2 }] : []);
       expect(result.checkedSources).toBe(1);
-      if (expected) expect(result.matches[0]).toMatchObject({ field, location: 'doc-a' });
     }
   );
 
@@ -262,6 +262,42 @@ describe('境界', () => {
     const textOnly = findPriorRecord({ text, quote }, [{ location: 'doc', content: text }]);
     expect(textOnly.matches).toEqual([{ field: 'text', location: 'doc', line: 1 }]);
   });
+
+  it.each([
+    ['U+2003', '\u2003'],
+    ['U+2028', '\u2028'],
+    ['U+FEFF', '\uFEFF'],
+    ['\\r', '\r'],
+  ])('\\s に入る %s は半角空白 1 つに崩す', (_label, char) => {
+    const field = `abcdefghij${char}klmnopqrst`;
+    expect(normalizeForPriorRecord(field)).toBe('abcdefghij klmnopqrst');
+    const content = `頭\nabcdefghij klmnopqrst\n尾`;
+    expect(findPriorRecord({ text: field }, [{ location: 'doc', content }]).matches).toEqual([
+      { field: 'text', location: 'doc', line: 2 },
+    ]);
+  });
+
+  it.each([
+    ['U+200B', '\u200B'],
+    ['U+0085', '\u0085'],
+  ])('\\s に入らない %s は崩さない', (_label, char) => {
+    const field = `abcdefghij${char}klmnopqrst`;
+    expect(normalizeForPriorRecord(field)).toBe(field);
+    expect(findPriorRecord({ text: field }, [{ location: 'doc', content: `頭\n${field}\n尾` }]).matches).toEqual([
+      { field: 'text', location: 'doc', line: 2 },
+    ]);
+    expect(
+      findPriorRecord({ text: field }, [{ location: 'doc', content: '頭\nabcdefghij klmnopqrst\n尾' }]).matches
+    ).toEqual([]);
+  });
+
+  it('CRLF の content でも行番号を \\n で数える', () => {
+    const field = 'a'.repeat(20);
+    const content = `一行目\r\n二行目\r\n${field}\r\n四行目`;
+    expect(findPriorRecord({ text: field }, [{ location: 'doc', content }]).matches).toEqual([
+      { field: 'text', location: 'doc', line: 3 },
+    ]);
+  });
 });
 
 describe('場所 (R9)', () => {
@@ -290,6 +326,22 @@ describe('場所 (R9)', () => {
     const content = `一行目\n二行目\n  abcdefghij  \n  klmnopqrst  \n五行目`;
     const result = findPriorRecord({ text: field }, [{ location: 'doc', content }]);
     expect(result.matches).toEqual([{ field: 'text', location: 'doc', line: 3 }]);
+  });
+
+  it('一致の前の行に欄の長さより多いサロゲートペアがあっても行番号は 2', () => {
+    const field = 'a'.repeat(20);
+    const content = `${'😀'.repeat(30)}\n${field}\nzzz`;
+    expect(findPriorRecord({ text: field }, [{ location: 'doc', content }]).matches).toEqual([
+      { field: 'text', location: 'doc', line: 2 },
+    ]);
+  });
+
+  it('サロゲートペアと CRLF を含む content でも折り返しの一致は始まりの行（line 3）', () => {
+    const field = 'abcdefghij klmnopqrst';
+    const content = `${'😀'.repeat(30)}\r\n\t\r\n  abcdefghij  \r\n  klmnopqrst`;
+    expect(findPriorRecord({ text: field }, [{ location: 'doc', content }]).matches).toEqual([
+      { field: 'text', location: 'doc', line: 3 },
+    ]);
   });
 
   it('空行を含めて \\n で数える', () => {
