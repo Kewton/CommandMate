@@ -510,7 +510,7 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
    * i.e. about 240px for pane 2. Issue #4873 hides the inline search and
    * [maximize] in this narrow title bar (their actions stay in "…"), so the
    * overflow guard below keeps the positive precondition with a synthetic
-   * 80px probe where the actual row fits.
+   * header-wide probe where the actual row fits.
    */
   const NARROW_WIDTHS = [0.5, 0.3, 0.2] as const;
 

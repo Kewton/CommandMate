@@ -98,7 +98,7 @@ export function SplitActionControls({
                 : t('terminal.maximizeSplit', { split: splitLabel })
             } — ${t('terminal.maximizeShortcutHint')}`}
             placement="bottom"
-            className="flex-shrink-0"
+            className={`${hideSearch ? 'ml-auto ' : ''}flex-shrink-0`}
           >
             <button
               type="button"

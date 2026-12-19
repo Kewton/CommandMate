@@ -1076,7 +1076,6 @@ async function chipWidthInfo(
   testId: string,
 ): Promise<{ drawn: number; whole: number; rendered: boolean }> {
   return page.getByTestId(testId).evaluate((el) => {
-    const style = getComputedStyle(el);
     let hiddenAncestor = false;
     for (let node: Element | null = el; node; node = node.parentElement) {
       const s = getComputedStyle(node);
@@ -1116,7 +1115,9 @@ const HIDE_PRIORITY: readonly OperationName[] = [
 async function expectFirstHiddenIsNeeded(page: Page, paneIndex: number): Promise<void> {
   const hiddenOps = await hiddenHeaderOperationIds(page, paneIndex);
   if (hiddenOps.length === 0) return;
-  const first = HIDE_PRIORITY.find((op) => hiddenOps.includes(op));
+  // Minimality asks whether the operation hidden last in priority order
+  // (the one that made the prefix fit) would overflow if it were shown again.
+  const first = [...HIDE_PRIORITY].reverse().find((op) => hiddenOps.includes(op));
   if (!first) return;
   const controls = headerOperationControls(paneIndex);
   const result = await page.evaluate(
@@ -1448,8 +1449,11 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       header: HIDDEN_OPERATIONS_HEADER,
       locale: 'ja',
     });
-    await expect(page.getByTestId('split-role-restart-3')).toBeVisible();
-    await expectHeaderTabbablesInside(page, 3, { expectInlineActionsVisible: true });
+    await waitForHeaderFitSettled(page, 3);
+    // Issue #4873 r5 INV-F: readable chip floors make operations give way
+    // before the fixed old threshold picture; pin the actual-fit invariant.
+    expect((await hiddenHeaderOperationIds(page, 3)).length).toBeGreaterThan(0);
+    await expectHeaderTabbablesInside(page, 3, { strictR4: true });
   });
 
   for (const childSet of CHILD_SETS) {
@@ -2127,6 +2131,26 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     });
   }
 
+  test('T1b: a short model chip (whole < 48) uses min(whole, 48) and hides no operation at a roomy width', async ({
+    page,
+  }) => {
+    await openSplits(page, {
+      viewport: { width: 1440, height: 900 },
+      widths: threeSplitWidthsForHeader(620),
+      header: { model: 'o' },
+      locale: 'en',
+      splitTools: WORST_PANE_TOOLS,
+    });
+    await waitForHeaderFitSettled(page, 0);
+    const model = await chipWidthInfo(page, 'split-agent-model-0');
+    expect(model.rendered).toBe(true);
+    expect(model.whole).toBeLessThan(48);
+    expect(model.drawn, `short model drawn ${model.drawn} >= whole ${model.whole}`).toBeGreaterThanOrEqual(
+      Math.min(model.whole, 48) - 0.5,
+    );
+    expect(await hiddenHeaderOperationIds(page, 0), 'no operation is hidden at 620px').toEqual([]);
+  });
+
   // -----------------------------------------------------------------------
   // T2: #3631 floor with the product's nowrap whole-width measurement.
   // -----------------------------------------------------------------------
@@ -2378,4 +2402,8 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       `first line ${info.firstLine.toFixed(1)}px fills drawn ${info.drawn.toFixed(1)}px`,
     ).toBeGreaterThanOrEqual(info.drawn - 5);
   });
+
+
+
+
 });

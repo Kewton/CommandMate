@@ -131,10 +131,12 @@ describe('[#3514] split title bar', () => {
     // hidden/contents wrapper the fit hook toggles.
     const searchWrapper = search.parentElement?.parentElement;
     const maximizeWrapper = maximize.parentElement?.parentElement;
-    expect(searchWrapper?.className).toContain('contents');
-    expect(searchWrapper?.className).not.toContain('hidden');
-    expect(maximizeWrapper?.className).toContain('contents');
-    expect(maximizeWrapper?.className).not.toContain('hidden');
+    // A zero-width jsdom header is unmeasured (INV-H), so the fit hook's
+    // initial all-hidden state remains until a positive width is measured.
+    expect(searchWrapper?.className).toContain('hidden');
+    expect(searchWrapper?.className).not.toContain('contents');
+    expect(maximizeWrapper?.className).toContain('hidden');
+    expect(maximizeWrapper?.className).not.toContain('contents');
     // The "…" trigger stays visible/tabbable at every width (the same actions
     // live inside it); it is always pinned to the right edge of the row, and
     // below 310px keeps a 2px right margin for its focus ring.

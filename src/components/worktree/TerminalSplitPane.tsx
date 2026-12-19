@@ -157,6 +157,7 @@ const SELECTOR_LABEL_FIT_STYLE: React.CSSProperties = {
   WebkitLineClamp: 1,
   overflowWrap: 'anywhere',
   whiteSpace: 'normal',
+  wordBreak: 'break-all',
 };
 const HEADER_HIDDEN_NOTE_CLASS = '[&_[data-testid^=split-session-note-]]:hidden';
 const HEADER_HIDDEN_ROLE_RESTART_CLASS =
@@ -1089,6 +1090,7 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
     headerRef: headerFitRef,
     rowRef: headerRowRef,
     enabled: !inActionBar,
+    readableFloorPx: BAR_SESSION_LABEL_MIN_WIDTH,
     contentKey: [
       attachLabel,
       agentModel ?? '',
