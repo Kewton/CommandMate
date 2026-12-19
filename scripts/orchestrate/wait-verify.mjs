@@ -860,7 +860,7 @@ function readTask(run, cli, taskId, cwd) {
 }
 
 const CONTRACT_CHANGED_MESSAGE = '契約のファイルが task の作成の後に変わった。task を作り直して verify';
-const UNIT_REASON_LINE = /^(?:- )?【全体の unit】(?:setup|rename|shared-meaning):[ \t]*\S/;
+const UNIT_REASON_LINE = /^(?:- )?【全体の unit】(setup|rename|shared-meaning):(.*)$/;
 
 /** `verify.gates` as the task stores it: absent/null is all gates, entries kept as stored. */
 function contractGatesOf(verify) {
@@ -880,15 +880,15 @@ function contractScopeOf(scope) {
   return { allow: list(scope.allow), deny: list(scope.deny) };
 }
 
-/** The contract file inside the worktree (real path too), or null when absent, unreadable, outside or not a YAML mapping. */
+/** The contract file inside the worktree (by its real path), or null when absent, unreadable, outside or not a YAML mapping. */
 function readContractYaml(worktree, contractPath) {
   if (typeof contractPath !== 'string' || contractPath.trim() === '') return null;
   try {
-    const root = fs.realpathSync(worktree);
-    const file = path.resolve(root, contractPath);
-    if (file !== root && !file.startsWith(root + path.sep)) return null;
+    const inputRoot = path.resolve(worktree);
+    const file = path.resolve(inputRoot, contractPath);
+    const realRoot = fs.realpathSync(worktree);
     const real = fs.realpathSync(file);
-    if (real !== root && !real.startsWith(root + path.sep)) return null;
+    if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
     const parsed = YAML.parse(fs.readFileSync(real, 'utf8'));
     return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
@@ -906,11 +906,11 @@ function declaresUnitGate(worktree) {
   }
 }
 
-/** One task by id, reread a limited number of times when the first query fails. */
+/** One task by id with its contract, reread a limited number of times when the answer fails or has no contract. */
 function readTaskForCheck(run, cli, taskId, cwd, sleep) {
   for (let attempt = 1; attempt <= START_TASK_ATTEMPTS; attempt++) {
     const task = readTask(run, cli, taskId, cwd);
-    if (task) return task;
+    if (task && task.contract && typeof task.contract === 'object') return task;
     if (attempt < START_TASK_ATTEMPTS) sleep?.(START_TASK_RETRY_MS);
   }
   return null;
@@ -918,26 +918,25 @@ function readTaskForCheck(run, cli, taskId, cwd, sleep) {
 
 /** Whether the goal has its own `【全体の unit】<kind>: <why>` line (optional leading `- `). */
 function goalHasUnitReason(goal) {
-  return typeof goal === 'string' && goal.split('\n').some((line) => UNIT_REASON_LINE.test(line.trim()));
+  if (typeof goal !== 'string') return false;
+  return goal.split('\n').some((line) => {
+    const match = UNIT_REASON_LINE.exec(line.trim());
+    if (!match) return false;
+    let why = match[2].trim();
+    why = why.replace(/（ci-merge\.md 6-1-1）/g, '').replace(/\(ci-merge\.md 6-1-1\)/g, '');
+    why = why.replace(/[\s\u3000（）()]/g, '');
+    if (why.length === 0) return false;
+    if (/^<[^>]*>$/.test(why)) return false;
+    return true;
+  });
 }
 
 /**
- * Before a verification of `taskId`, hold the task's stored contract to its
- * contract file and to the reason line (Issue #4875). Returns 2 when the
- * verification must not run, else null.
+ * Hold the task's stored contract to its contract file and to the reason line
+ * (Issue #4875). Returns 2 when the verification must not run, else null.
  */
-function beforeVerifyTaskCheck({ run, cli, cwd, error, taskId, worktree, sleep, baselineHasContract }) {
-  // A ledger row without a contract snapshot (the old task-list model) has nothing to compare.
-  if (!baselineHasContract) return null;
-  const task = readTaskForCheck(run, cli, taskId, cwd, sleep);
-  if (!task) {
-    error(
-      `wait-verify: task ${taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
-    );
-    return 2;
-  }
-  const contract = task.contract ?? null;
-  if (!contract) return null;
+function taskContractProblem({ task, worktree, error, taskId }) {
+  const contract = task.contract;
   const taskGates = contractGatesOf(contract?.verify);
   const taskScope = contractScopeOf(contract?.scope);
   const parsed = readContractYaml(worktree, task.contractPath);
@@ -962,9 +961,11 @@ function beforeVerifyTaskCheck({ run, cli, cwd, error, taskId, worktree, sleep, 
   }
   const goal =
     typeof task.goal === 'string' ? task.goal : typeof contract?.goal === 'string' ? contract.goal : '';
+  const definitions = Array.isArray(contract?.verify?.gateDefinitions) ? contract.verify.gateDefinitions : [];
+  const definesUnit = definitions.some((gate) => gate?.id === 'unit');
   const selectsUnit = Array.isArray(taskGates)
     ? taskGates.includes('unit')
-    : taskGates === null && declaresUnitGate(worktree);
+    : taskGates === null && (definesUnit || declaresUnitGate(worktree));
   if (selectsUnit && !goalHasUnitReason(goal)) {
     error(
       `wait-verify: task ${taskId}: gates に unit があるが goal に「【全体の unit】」が無い。task を作り直して verify (ci-merge.md 6-1-1)`
@@ -1230,21 +1231,28 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
   for (let attempt = 1; ; attempt++) {
     // No other heavy run on the machine before this one starts (#4631; heavy-runs.mjs, given only by the entry).
     waitHeavy?.();
-    if (o.taskId && (!baselineHasContract || baselineHasContract())) {
-      const stopped = beforeVerifyTaskCheck({
-        run,
-        cli: o.cli,
-        cwd,
+    let checkedTask = null;
+    if (o.taskId) {
+      const baselineKnown = baselineHasContract ? baselineHasContract() : true;
+      checkedTask = readTaskForCheck(run, o.cli, o.taskId, cwd, baselineKnown ? sleep : undefined);
+      if (!checkedTask && baselineKnown) {
+        error?.(
+          `wait-verify: task ${o.taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
+        );
+        return { exitCode: 2, log: '', notes, superseded: null, stopped: true };
+      }
+    }
+    // The environment this verification starts in (#3883 H-8), before the contract check.
+    onVerifyStart?.();
+    if (o.taskId && checkedTask) {
+      const stopped = taskContractProblem({
+        task: checkedTask,
+        worktree: o.worktree,
         error,
         taskId: o.taskId,
-        worktree: o.worktree,
-        sleep,
-        baselineHasContract: true,
       });
       if (stopped !== null) return { exitCode: stopped, log: '', notes, superseded: null, stopped: true };
     }
-    // The environment this verification starts in (#3883 H-8).
-    onVerifyStart?.();
     const exitCode = spawnToLog(o.cli, args, { cwd, logFile });
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const busy = VERDICT_EXIT_CODES.includes(exitCode) ? null : busyRunOf(log);

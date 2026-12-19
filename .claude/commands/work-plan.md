@@ -174,8 +174,6 @@ scope:
   # worktree ルートからの相対 glob。ディレクトリを書けば配下すべてが対象。
   allow:
     - "tests/setup.ts"
-    - "tests/unit/setup/**"
-    - "docs/module-reference.md"
   deny: []
 verify:
   # キーごと省略すると全ゲート。絞るときは理由をこのコメントに書く。

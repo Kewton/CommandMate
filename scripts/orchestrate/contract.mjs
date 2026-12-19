@@ -347,13 +347,8 @@ function scopeCoversUnitSetup(scope) {
     if (alternatives === null) return false;
     return alternatives.some((alternative) => {
       const trimmed = alternative.replace(/\/+$/, '');
-      return (
-        matchesPath(trimmed, 'tests/setup.ts') ||
-        matchesPath(trimmed, 'vitest.config.ts') ||
-        trimmed === 'tests/helpers' ||
-        trimmed.startsWith('tests/helpers/') ||
-        matchesPath(trimmed, 'tests/helpers/frozen-clock.ts')
-      );
+      if (matchesPath(trimmed, 'tests/setup.ts') || matchesPath(trimmed, 'vitest.config.ts')) return true;
+      return positionsAfter(trimmed.split('/'), ['tests', 'helpers']).length > 0;
     });
   };
   return scope.some(covers);

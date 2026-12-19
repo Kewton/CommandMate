@@ -408,10 +408,7 @@ node scripts/orchestrate/contract.mjs generate \
   `scope.allow` を**前の契約の allow との和集合**にする。scope ゲートは origin/develop 比のブランチ全体の差分を
   見るので、その契約で触る範囲だけを書くと、前の契約で入れたファイルが範囲外になる。
   根拠: docs/orchestrate/contract.md#2-4-和集合にする実測
-- `verify.gates` を絞ると**絞ったゲートしか裁定しない**。`unit-related` は、変更に関係するテストと、
-  リポジトリのファイルを読むテストだけを実行する（`scripts/run-related-unit-tests.mjs`。import されない
-  ファイルが変わってもテスト全体に切り替わらない。#4467）。テスト全体の合否は CI の `Unit Tests` で見るので、
-  `unit-related` で裁定した PR は 6-2 の例外に従う。テストの共通設定・ヘルパーの変更や広い rename でテスト全体が要る Issue は `gates: [lint, typecheck, unit]` と `unitReason`（6-1-1）が要る(#2639)。
+- `verify.gates`を絞ると**絞ったゲートしか裁定しない**。`unit-related`は、変更に関係するテストと、リポジトリのファイルを読むテストだけを実行する（`scripts/run-related-unit-tests.mjs`。importされないファイルが変わってもテスト全体に切り替わらない。#4467）。テスト全体の合否はCIの`Unit Tests`で見るので、`unit-related`で裁定したPRは6-2の例外に従う。テストの共通設定・ヘルパーの変更や広いrename/移動、import関係、共有状態・型の意味などテスト全体は`gates: [lint, typecheck, unit]`と`unitReason`が要る、ci-merge.md 6-1-1（#2639）。
 - **`.sh` を触る Issue**（`scope.allow` に `.sh` が入りうる。`scripts/**` など）では、`gates` に `lint-sh` を足す
   （例: `gates: [lint, lint-sh, typecheck, unit-related]`）。`lint-sh` は `.sh` の変更が無ければ何もせず合格するので、
   迷ったら足してよい。`lint` は ESLint だけで、shellcheck（CI の Lint ジョブの `npm run lint:sh`）は見ない（#3478）。
