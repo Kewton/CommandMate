@@ -17,6 +17,9 @@
  * - P4 (positive): the same walk in the narrow column of the 4-split grid at
  *   1280px (the grid's column ratio is seeded 1:4 so that column really is a
  *   quarter the title bar overflows);
+ * - F1 (positive): the Issue's own scene — 3 splits [0.5, 0.25, 0.25] at
+ *   1440x900 with EVERY child the title bar can carry (model, cost/context,
+ *   session note, role status, End ×), then the same walk;
  * - N1 (negative): a 2-split 1440px layout has no overflow and stays still —
  *   the spec does not go red for a layout that never had the bug;
  * - H1: the note editor still opens below the title bar, which stays 30px —
@@ -25,8 +28,9 @@
  * PC-only surface → self-skip outside chromium, mirroring the split specs.
  */
 
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page, type Route } from '@playwright/test';
 import { E2E_WORKTREE_A, setupSplitTest } from './fixtures/terminal-split-helpers';
+import { mockStartPreview } from './fixtures/start-preview-helpers';
 
 const TOOLS = ['claude', 'codex', 'gemini', 'opencode'] as const;
 const ready = { isRunning: true, isWaitingForResponse: false, isProcessing: false };
@@ -38,41 +42,188 @@ const SPLITS_KEY = `commandmate:terminalSplits:${E2E_WORKTREE_A}`;
 const TABBABLE =
   'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
 
-/** Serves the worktree with four running instances, one per split of the grid. */
-async function mockInstances(page: Page): Promise<void> {
+/**
+ * Marks each element of the generated (filtered) tabbable set, so the walk can
+ * say which of THOSE it stopped on — a test id is not guaranteed, and matching
+ * by tag/index would count an element the filter excluded.
+ */
+const WALK_ATTR = 'data-4485-walk';
+
+/** The header's optional children (row F1 below turns all of them on). */
+interface HeaderChildrenOptions {
+  /** `sessionStatusByInstance[id].model` → `split-agent-model-<i>`. */
+  model?: string;
+  /** `structuredEvents.session` / `sessionContext` → `split-agent-usage-<i>`. */
+  usage?: { cost?: number; tokens?: number; limit?: number; percent?: number };
+  /** The list route's `sessionNotes[id]` → `split-session-note-<i>`. */
+  note?: string;
+  /** `GET .../instances/roles` → `split-role-status-<i>`. */
+  roleName?: string;
+  /** `/current-output` `isRunning` → `terminal-end-session-button-<i>` (End ×). */
+  running?: boolean;
+}
+
+function fulfillJson(route: Route, body: unknown): Promise<void> {
+  return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+}
+
+/**
+ * Serves the worktree with four running instances, one per split of the grid.
+ *
+ * `header` optionally adds every other child the 30px title bar can carry
+ * (model, cost / context, session note, role status and the End × button) —
+ * F1's "all of the header's children" scene. Each source is a different
+ * endpoint, which is why they are mocked together here:
+ * model → the detail route's `sessionStatusByInstance`; usage and End × →
+ * `/current-output`; note → the LIST route's `sessionNotes` (what
+ * `useSessionNote` reads); role → `GET .../instances/roles`.
+ */
+async function mockInstances(page: Page, header: HeaderChildrenOptions = {}): Promise<void> {
   const instances = TOOLS.map((cliTool, i) => ({ id: cliTool, cliTool, order: i }));
   const sessionStatusByInstance = Object.fromEntries(
-    instances.map((inst) => [inst.id, { ...ready }]),
+    instances.map((inst) => [
+      inst.id,
+      header.model ? { ...ready, model: header.model, reasoningEffort: 'high' } : { ...ready },
+    ]),
   );
+  const sessionNotes = header.note
+    ? Object.fromEntries(
+        instances.map((inst) => [
+          inst.id,
+          { text: header.note, updatedAt: 1_760_000_000_000, version: 1 },
+        ]),
+      )
+    : undefined;
+  const worktree = {
+    id: E2E_WORKTREE_A,
+    name: `E2E ${E2E_WORKTREE_A}`,
+    path: `/tmp/${E2E_WORKTREE_A}`,
+    repositoryPath: `/tmp/${E2E_WORKTREE_A}-repo`,
+    repositoryName: 'e2e-repo',
+    repositoryDisplayName: 'E2E Repo',
+    selectedAgents: [...TOOLS],
+    agentInstances: instances,
+    cliToolId: 'claude',
+    status: 'ready',
+    sessionStatusByCli: { claude: ready },
+    sessionStatusByInstance,
+    ...(sessionNotes ? { sessionNotes } : {}),
+    gitStatus: {
+      currentBranch: 'main',
+      initialBranch: 'main',
+      isBranchMismatch: false,
+      commitHash: 'e2e0000',
+      isDirty: false,
+    },
+  };
+
   await page.route(
     (url) => url.pathname === `/api/worktrees/${E2E_WORKTREE_A}`,
-    (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          id: E2E_WORKTREE_A,
-          name: `E2E ${E2E_WORKTREE_A}`,
-          path: `/tmp/${E2E_WORKTREE_A}`,
-          repositoryPath: `/tmp/${E2E_WORKTREE_A}-repo`,
-          repositoryName: 'e2e-repo',
-          repositoryDisplayName: 'E2E Repo',
-          selectedAgents: [...TOOLS],
-          agentInstances: instances,
-          cliToolId: 'claude',
-          status: 'ready',
-          sessionStatusByCli: { claude: ready },
-          sessionStatusByInstance,
-          gitStatus: {
-            currentBranch: 'main',
-            initialBranch: 'main',
-            isBranchMismatch: false,
-            commitHash: 'e2e0000',
-            isDirty: false,
-          },
-        }),
-      }),
+    (route) => fulfillJson(route, worktree),
   );
+  // `useSessionNote` reads the app-wide LIST cache, not the detail route. The
+  // real route answers `{ worktrees, repositories }` (useWorktreesCache reads
+  // `data.worktrees`), so this wraps the same worktree rather than a bare array.
+  if (sessionNotes) {
+    await page.route(
+      (url) => url.pathname === '/api/worktrees',
+      (route) => fulfillJson(route, { worktrees: [worktree], repositories: [] }),
+    );
+  }
+  if (header.usage || header.running) {
+    const at = 1_760_000_000_000;
+    await page.route(
+      (url) => url.pathname === `/api/worktrees/${E2E_WORKTREE_A}/current-output`,
+      (route) => {
+        // The pane drops an answer whose `cliToolId` is not the one it asked
+        // for (useTerminalPanePolling), so every pane must get its own tool.
+        const requested = new URL(route.request().url()).searchParams.get('cliTool') ?? 'claude';
+        return fulfillJson(route, {
+          isRunning: header.running ?? false,
+          cliToolId: requested,
+          isGenerating: false,
+          isPromptWaiting: false,
+          content: '',
+          fullOutput: '',
+          realtimeSnippet: '',
+          thinking: false,
+          isSelectionListActive: false,
+          ...(header.usage
+            ? {
+                structuredEvents: {
+                  session: {
+                    id: 'e2e-session',
+                    title: null,
+                    agent: null,
+                    model: null,
+                    provider: null,
+                    cost: header.usage.cost ?? null,
+                    tokens: {
+                      input: header.usage.tokens ?? null,
+                      output: null,
+                      reasoning: null,
+                      cacheRead: null,
+                      cacheWrite: null,
+                      total: null,
+                    },
+                    at,
+                  },
+                  sessionContext: {
+                    tokens: header.usage.tokens ?? null,
+                    limit: header.usage.limit ?? null,
+                    percent: header.usage.percent ?? null,
+                    sessionAt: at,
+                    at,
+                  },
+                },
+              }
+            : {}),
+        });
+      },
+    );
+  }
+  if (header.roleName) {
+    await page.route(
+      (url) => url.pathname === `/api/worktrees/${E2E_WORKTREE_A}/instances/roles`,
+      (route) =>
+        fulfillJson(route, {
+          success: true,
+          rosterRevision: 'e2e-4485-roster',
+          rosterSaved: true,
+          instances: instances.map((inst) => ({
+            instanceId: inst.id,
+            cliToolId: inst.cliTool,
+            alias: inst.cliTool,
+            supported: true,
+            adapterEnabled: true,
+            stored: { state: 'inherit' },
+            application: {
+              effectiveNext: {
+                kind: 'role',
+                source: 'system',
+                role: {
+                  id: 'e2e-role',
+                  name: header.roleName,
+                  bodyVersion: 1,
+                  bodyFingerprint: 'e2e-role-fp',
+                },
+                injectionFingerprint: 'e2e-role-fp',
+              },
+              requested: null,
+              launched: { id: 'e2e-launch', recordedAt: 1, roleName: header.roleName },
+              restartPending: 'no',
+            },
+          })),
+          toolDefaults: [],
+        }),
+    );
+  }
+  // This spec registers routes of its own (the detail / list / current-output
+  // mocks above), so the #4227 guard judges it by THIS file: a worktree API
+  // mock must answer the send's start preview too. `setupSplitTest` already
+  // registers it through the fixture; this call makes that explicit and keeps
+  // the spec self-contained.
+  await mockStartPreview(page);
 }
 
 /**
@@ -100,6 +251,8 @@ async function seedSplits(page: Page, widths: readonly number[]): Promise<void> 
 interface OpenOptions {
   viewport: { width: number; height: number };
   widths: readonly number[];
+  /** F1: draw every child the 30px title bar can carry. */
+  header?: HeaderChildrenOptions;
 }
 
 async function openSplits(page: Page, options: OpenOptions): Promise<void> {
@@ -113,7 +266,7 @@ async function openSplits(page: Page, options: OpenOptions): Promise<void> {
   });
   await setupSplitTest(page, [E2E_WORKTREE_A]);
   await seedSplits(page, options.widths);
-  await mockInstances(page);
+  await mockInstances(page, options.header);
   await page.goto(`/worktrees/${E2E_WORKTREE_A}`);
   await expect(page.getByTestId('terminal-split-container')).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('sidebar-container')).toBeVisible();
@@ -193,52 +346,109 @@ async function headerOverflow(page: Page, splitIndex: number): Promise<number> {
  * Focus the first tabbable in the pane, then walk the pane's tabbables with
  * Tab, checking INV-1 / INV-2 at every stop. The list is generated from the
  * live DOM, so a new control in the title bar joins without editing this spec.
+ *
+ * The walk proves it was not vacuous (review P3-1): every generated element is
+ * marked, the marks of the elements focus actually stopped on are collected,
+ * and the generated set must all have been visited. The composer is given a
+ * character first, so its send button is enabled and therefore tabbable at all.
  */
 async function expectTabWalkStaysStill(page: Page, paneIndex: number): Promise<void> {
   const pane = page.getByTestId(`terminal-split-pane-${paneIndex}`);
-  const tabbableCount = await pane.evaluate((el, selector) => {
-    const visible = (candidate: Element): boolean => {
-      const rect = candidate.getBoundingClientRect();
-      const style = getComputedStyle(candidate);
-      return (
-        rect.width > 0 &&
-        rect.height > 0 &&
-        style.visibility !== 'hidden' &&
-        style.display !== 'none'
-      );
-    };
-    return Array.from(el.querySelectorAll<HTMLElement>(selector)).filter(
-      (candidate) =>
-        !(candidate as HTMLButtonElement).disabled &&
-        candidate.getAttribute('aria-disabled') !== 'true' &&
-        visible(candidate),
-    ).length;
-  }, TABBABLE);
-  expect(tabbableCount, `tabbables in pane ${paneIndex}`).toBeGreaterThan(0);
+  await pane.getByTestId('message-input-textarea').fill('walk target');
+  await expect(pane.getByTestId('send-message-button')).toBeEnabled();
 
-  const focusedFirst = await pane.evaluate((el, selector) => {
-    const first = el.querySelector<HTMLElement>(selector);
-    first?.focus();
-    return el.contains(document.activeElement);
-  }, TABBABLE);
-  expect(focusedFirst).toBe(true);
-
-  for (let step = 0; step <= tabbableCount; step++) {
-    const activeInPane = await page.evaluate((idx) => {
-      const target = document.querySelector(
-        `[data-testid="terminal-split-pane-${idx}"]`,
+  const generated = await pane.evaluate(
+    (el, { selector, markAttr }) => {
+      const visible = (candidate: Element): boolean => {
+        const rect = candidate.getBoundingClientRect();
+        const style = getComputedStyle(candidate);
+        return (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          style.visibility !== 'hidden' &&
+          style.display !== 'none'
+        );
+      };
+      const candidates = Array.from(el.querySelectorAll<HTMLElement>(selector)).filter(
+        (candidate) =>
+          !(candidate as HTMLButtonElement).disabled &&
+          candidate.getAttribute('aria-disabled') !== 'true' &&
+          // The selector names every input/button; only an element a Tab can
+          // actually stop on belongs to the generated set (an `sr-only` input
+          // under a switch carries tabindex="-1").
+          candidate.tabIndex >= 0 &&
+          visible(candidate),
       );
-      return Boolean(target && document.activeElement && target.contains(document.activeElement));
-    }, paneIndex);
+      candidates.forEach((candidate, index) => candidate.setAttribute(markAttr, String(index)));
+      // The walk must start at the head of the FILTERED set (review r2).
+      candidates[0]?.focus();
+      const describe = (candidate: Element): string => {
+        const testId = candidate.getAttribute('data-testid');
+        if (testId) return testId;
+        const label = candidate.getAttribute('aria-label');
+        return `${candidate.tagName.toLowerCase()}${label ? `[aria-label="${label}"]` : ''}`;
+      };
+      return {
+        count: candidates.length,
+        testIds: candidates.map(describe),
+        focusedFirst: el.contains(document.activeElement),
+      };
+    },
+    { selector: TABBABLE, markAttr: WALK_ATTR },
+  );
+  expect(generated.count, `tabbables in pane ${paneIndex}`).toBeGreaterThan(0);
+  expect(generated.focusedFirst, `first filtered tabbable takes focus`).toBe(true);
+  const required = [
+    `toggle-maximize-${paneIndex}`,
+    'message-input-textarea',
+    'send-message-button',
+  ];
+  for (const testId of required) {
+    expect(generated.testIds, `generated set includes ${testId}`).toContain(testId);
+  }
+
+  const visited: number[] = [];
+  const stoppedIds: string[] = [];
+  for (let step = 0; step <= generated.count; step++) {
+    const stopped = await page.evaluate(
+      ({ idx, markAttr }) => {
+        const target = document.querySelector(`[data-testid="terminal-split-pane-${idx}"]`);
+        if (!target || !document.activeElement || !target.contains(document.activeElement)) {
+          return { inPane: false, mark: null, testId: null };
+        }
+        return {
+          inPane: true,
+          mark: document.activeElement.getAttribute(markAttr),
+          testId:
+            document.activeElement.getAttribute('data-testid') ??
+            `${document.activeElement.tagName.toLowerCase()}${
+              document.activeElement.getAttribute('aria-label')
+                ? `[aria-label="${document.activeElement.getAttribute('aria-label')}"]`
+                : ''
+            }`,
+        };
+      },
+      { idx: paneIndex, markAttr: WALK_ATTR },
+    );
     // A walk that never started would pass without testing anything; only a
     // later stop (focus left the pane after its last tabbable) is expected.
-    expect(activeInPane || step > 0, `focus left pane ${paneIndex} before step ${step}`).toBe(true);
-    if (!activeInPane) break;
+    expect(stopped.inPane || step > 0, `focus left pane ${paneIndex} before step ${step}`).toBe(
+      true,
+    );
+    if (!stopped.inPane) break;
+    expect(stopped.mark, `stop ${step} is one of the generated tabbables`).not.toBeNull();
+    visited.push(Number(stopped.mark));
+    stoppedIds.push(stopped.testId ?? '<no testid>');
     expect(await horizontalOffsets(page, paneIndex), `step ${step}`).toEqual([]);
     await expectComposerInsidePane(page, paneIndex);
-    if (step === tabbableCount) break;
     await page.keyboard.press('Tab');
   }
+  // Every generated element must have been stopped on: a Tab that skipped one
+  // would otherwise leave that element untested.
+  expect(
+    [...visited].sort((a, b) => a - b),
+    `generated: ${generated.testIds.join(', ')} / stopped: ${stoppedIds.join(', ')}`,
+  ).toEqual(Array.from({ length: generated.count }, (_, index) => index));
 }
 
 test.describe('A narrow split stays still when its title bar takes focus (Issue #4485)', () => {
@@ -313,6 +523,41 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
       widths: [1, 4, 1, 4],
     });
     expect(await headerOverflow(page, 2), 'title bar 2 overflows its quarter').toBeGreaterThan(0);
+    await expectTabWalkStaysStill(page, 2);
+  });
+
+  test('F1: with every header child, a 3-split [0.5,0.25,0.25] pane still moves nothing', async ({
+    page,
+  }) => {
+    // The Issue's own scene (RCA §4's "header children: all" axis): the judge's
+    // 0.25 share at 1440x900, with the model / usage / note / role chips and
+    // the End (×) button that a live session adds. Their sources are separate
+    // endpoints; `mockInstances`' `header` option turns all of them on.
+    await openSplits(page, {
+      viewport: { width: 1440, height: 900 },
+      widths: [0.5, 0.25, 0.25],
+      header: {
+        model: 'claude-opus-4-1-20250805-extended-context',
+        usage: { cost: 0.03, tokens: 8500, limit: 200000, percent: 4 },
+        note: 'F1 session note',
+        roleName: 'Reviewer',
+        running: true,
+      },
+    });
+    for (const testId of [
+      'split-agent-model-2',
+      'split-agent-usage-2',
+      'split-session-note-2',
+      'split-role-status-2',
+      'terminal-end-session-button-2',
+    ]) {
+      // Attached rather than visible: measured at 302px, model / usage / role
+      // are drawn 0px wide (the note chip 8px, End × 18px). What F1 pins is
+      // that they are ON the row, so its contents and Tab order are the
+      // Issue's scene; the row still overflows (asserted below).
+      await expect(page.getByTestId(testId), testId).toBeAttached();
+    }
+    expect(await headerOverflow(page, 2), 'title bar 2 overflows its pane').toBeGreaterThan(0);
     await expectTabWalkStaysStill(page, 2);
   });
 
