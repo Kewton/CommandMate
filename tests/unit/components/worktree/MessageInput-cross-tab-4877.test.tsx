@@ -179,10 +179,10 @@ async function runRow(road: Road, other: OtherTab, seen: string): Promise<RowRes
 
   const lateUnreadable = road === 'W7' && other === 'unreadable';
   let faults: StoreFaults | null = null;
-  let lateFaults: StoreFaults | null = null;
+  const late: { faults: StoreFaults | null } = { faults: null };
   if (lateUnreadable) {
     optimisticSend.mockImplementation(() => {
-      lateFaults = applyOtherTab(other, key1, seen);
+      late.faults = applyOtherTab(other, key1, seen);
     });
   } else {
     await act(async () => {
@@ -211,8 +211,8 @@ async function runRow(road: Road, other: OtherTab, seen: string): Promise<RowRes
     await flushAsync();
   }
 
-  faults?.restore();
-  (lateFaults as StoreFaults | null)?.restore();
+  (faults as unknown as StoreFaults | null)?.restore();
+  (late.faults as unknown as StoreFaults | null)?.restore();
   const result: RowResult = {
     stored: rawDraft(key1).text,
     raw: rawStore().get(getDraftValueKey(key1)),
@@ -313,6 +313,30 @@ describe('[#4877 表の生成元] the table sources are pinned in the source', (
   });
 });
 
+describe('[#4877 見た] a restore that showed the stored text does not falsely conflict', () => {
+  it('after the restore shows another tab\'s text, editing it saves without a conflict (seen advances known)', async () => {
+    const wt = freshWorktree();
+    const key = getInstanceDraftKey(wt, I1);
+    seed(key, S_TEXT);
+    const first = render(<Composer wt={wt} instance={I1} onOptimisticSend={vi.fn()} />);
+    await flushEffects();
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT } });
+    await advance(500);
+    expect(rawDraft(key).text).toBe(C_TEXT);
+    first.unmount();
+    // Another tab wrote O while no composer was mounted; the next restore reads and shows O.
+    rawStore().set(getDraftValueKey(key), draftValue({ text: O_TEXT }));
+    const second = render(<Composer wt={wt} instance={I1} onOptimisticSend={vi.fn()} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(O_TEXT);
+    fireEvent.change(getTextarea(), { target: { value: C_TEXT_2 } });
+    await advance(500);
+    expect(screen.queryByTestId(BAND)).toBeNull();
+    expect(rawDraft(key).text).toBe(C_TEXT_2);
+    second.unmount();
+  });
+});
+
 describe('[#4877 帯] W1 collision: no write while the band is up, and the two choices', () => {
   async function setUpConflict() {
     const wt = freshWorktree();
@@ -399,6 +423,33 @@ describe('[#4877 INV-6] the same other-tab write with and without a storage even
 });
 
 describe('[#4877 INV-8] W2 additions do not stack O twice', () => {
+  it('a second collision on the restored text keeps O once', async () => {
+    const wt = freshWorktree();
+    const key1 = getInstanceDraftKey(wt, I1);
+    seed(key1, S_TEXT);
+    const optimisticSend = vi.fn();
+    const view = render(<Composer wt={wt} instance={I1} onOptimisticSend={optimisticSend} />);
+    await flushEffects();
+    rawStore().set(getDraftValueKey(key1), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={optimisticSend} />);
+    await flushEffects();
+    expect(rawDraft(key1).text).toBe(appendDraftText(O_TEXT, S_TEXT));
+    // Back to i1: the composer shows O followed by S. Another tab writes O again; the switch writes
+    // this composer's restored text — O must not be stacked a second time.
+    view.rerender(<Composer wt={wt} instance={I1} onOptimisticSend={optimisticSend} />);
+    await flushEffects();
+    expect(getTextarea().value).toBe(appendDraftText(O_TEXT, S_TEXT));
+    rawStore().set(getDraftValueKey(key1), draftValue({ text: O_TEXT }));
+    await flushEffects();
+    view.rerender(<Composer wt={wt} instance={I2} onOptimisticSend={optimisticSend} />);
+    await flushEffects();
+    const stored = rawDraft(key1).text;
+    expect(stored).toBe(appendDraftText(O_TEXT, S_TEXT));
+    expect(stored.split(O_TEXT).length - 1).toBe(1);
+    view.unmount();
+  });
+
   it('two W2 collisions keep O once', async () => {
     const wt = freshWorktree();
     const key1 = getInstanceDraftKey(wt, I1);

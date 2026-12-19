@@ -26,6 +26,9 @@
     "previousDraftNotSaved": "前の下書きを保存できませんでした",
     "draftUnreadable": "下書きを読めませんでした",
     "draftNotMoved": "下書きを移せませんでした。元のインスタンスの下書きに残っています。",
+    "draftConflict": "この下書きは別のタブで変更されました",
+    "draftConflictLoad": "保存の本文を読み込む（入力を捨てる）",
+    "draftConflictOverwrite": "この入力で上書きする",
     "sendTargetRefreshing": "宛先が替わりました。名簿を読み直しています"
   },
   "interrupt": {

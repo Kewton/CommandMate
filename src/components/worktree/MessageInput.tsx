@@ -62,6 +62,7 @@ import {
   mergeRetargetTags,
   newRetargetGeneration,
   newRetargetTag,
+  noteDraftTextSeen,
   parseDraftValueMarks,
   readDraft,
   readRetargetStore,
@@ -421,6 +422,9 @@ interface OwnDraftWrite {
   result: RetargetWriteResult;
   written: boolean;
   marks: RetargetStoreRead | undefined;
+  conflict: boolean;
+  conflictText: string | null;
+  writtenText: string | null;
 }
 
 export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSent, cliToolId, instanceId, isSessionRunning = false, isSessionStarting = false, pendingInsertText, onInsertConsumed, splitIndex = 0, draftScope = 'split', onFocus, isProcessing = false, showToast, autoYesSlot, agentModeSlot, directInputSlot, onOptimisticSend, heightScope, maxHeight, planReviewActive = false, onSendTargetChanged, sendBlockedReason = null, isSendHeld, onPreviousDraftSaved, paneUnknownMarks = false }: MessageInputProps) {
@@ -470,6 +474,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // Issue #4604: the key the restore read last (a re-run of it for the same key adds nothing typed).
   const restoredKeyRef = useRef<string | null>(null);
   const [draftUnreadableKey, setDraftUnreadableKey] = useState<string | null>(null);
+  // Issue #4877: W1's collision (another tab's stored text O this page does not know) — the band is shown
+  // for this key until the person chooses to load O or to overwrite it with this input.
+  const [draftConflict, setDraftConflict] = useState<{ key: string; storedText: string } | null>(null);
   // Issue #4604: the composer's toasts about its store — the caller's surface, else the app's.
   const { showToast: appToast } = useToast();
   const notify = showToast ?? appToast;
@@ -492,10 +499,19 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const onShortUnknown = () => {
       shortUnknown = true;
     };
-    const outcome: { written: boolean; marks?: RetargetStoreRead } = { written: false };
+    const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string; writtenText?: string } = {
+      written: false,
+    };
     const result = writeRetarget(key, op, { onShortUnknown, outcome });
     notifyRetargetWrite(result, shortUnknown);
-    return { result, written: outcome.written, marks: outcome.marks };
+    return {
+      result,
+      written: outcome.written,
+      marks: outcome.marks,
+      conflict: outcome.conflict === true,
+      conflictText: outcome.conflictText ?? null,
+      writtenText: outcome.writtenText ?? null,
+    };
   }, [notifyRetargetWrite]);
 
   // Hooks for slash command functionality
@@ -859,10 +875,12 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * once that write went in (a write that throws leaves the text and its marks stored). What the value still
    * says "unknown" for (a generation born after its question, N-7) is held (記憶は値から).
    */
-  const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null): boolean => {
-    const outcome: { written: boolean; marks?: RetargetStoreRead } = { written: false };
-    writeRetarget(key, { kind: 'sent', ids, seen }, { outcome });
-    if (!outcome.written) return false;
+  const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null, guard = false): { removed: boolean; conflict: boolean; conflictText: string | null } => {
+    const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string } = { written: false };
+    writeRetarget(key, { kind: 'sent', ids, seen, ...(guard ? { guard: 'known' as const } : {}) }, { outcome });
+    if (!outcome.written) {
+      return { removed: false, conflict: outcome.conflict === true, conflictText: outcome.conflictText ?? null };
+    }
     storedTextRef.current = { key, text: '' };
     if (seen !== null && seen.length > 0) {
       const released = releasedUnknownRef.current.get(key) ?? new Set<string>();
@@ -882,7 +900,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     // The sent text is gone: of the value left, only its "unknown" (the tags of another composer stay its).
     const left = outcome.marks;
     if (left?.kind === 'unknown') holdMarks(key, { kind: 'unknown', generation: left.generation, tags: [] });
-    return true;
+    return { removed: true, conflict: false, conflictText: null };
   }, [holdMarks]);
   /** Issue #4535 r7: a tag for this composer's draft `key` — kept in its state (if shown) and stored. */
   const keepRetargetTag = useCallback((key: string, tag: RetargetTag) => {
@@ -900,19 +918,21 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * S13 (記憶は値から): the marks the value holds after it are held (a write over what could not be read, or
    * the short value, makes an "unknown" this composer would not know otherwise — R2).
    */
-  const saveHeldDraft = useCallback((key: string, text: string | null): boolean => {
+  const writeDraftSave = useCallback((key: string, text: string | null, guard?: 'known' | 'known-append'): OwnDraftWrite => {
     const held = retargetTagsRef.current;
-    const { written, marks } = writeRetargetTold(key, {
+    const outcome = writeRetargetTold(key, {
       kind: 'save',
       text,
       tags: held.key === key ? held.tags : [],
       unknown: heldUnknownOf(key),
       seen: unreadableKeyRef.current !== key,
+      ...(guard ? { guard } : {}),
     });
-    if (written && text !== null) storedTextRef.current = { key, text };
-    holdMarks(key, marks);
-    return written;
+    if (outcome.written && text !== null) storedTextRef.current = { key, text: outcome.writtenText ?? text };
+    holdMarks(key, outcome.marks);
+    return outcome;
   }, [writeRetargetTold, heldUnknownOf, holdMarks]);
+  const saveHeldDraft = useCallback((key: string, text: string | null, guard?: 'known' | 'known-append'): OwnDraftWrite => writeDraftSave(key, text, guard), [writeDraftSave]);
   /**
    * Issue #4604 S13 (本文を黙って消さない): the text to save under `key`. When this composer's restore of
    * `key` could not read the store, the store is read again first: once it reads, what it holds comes
@@ -927,6 +947,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     // 記憶は値から: what it holds now is held (what cannot be read as an "unknown").
     holdMarks(key, heldMarksOf(key, now.marks));
     storedTextRef.current = { key, text: now.text };
+    noteDraftTextSeen(key, now.text);
     const text = now.text.trim() === '' ? message : message.trim() === '' ? now.text : appendDraftText(now.text, message);
     return { text, recovered: true };
   }, [holdMarks]);
@@ -1033,7 +1054,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // was typed for, with its marks (one value). Instance scope only: the worktree screen's split
       // scope drops it as before, and an unmount writes nothing on either. Issue #4604: a write that
       // fails says so (the text is gone).
-      const written = saveHeldDraft(pendingSave.key, textToSave(pendingSave.key, pendingSave.message).text);
+      const saved = saveHeldDraft(pendingSave.key, textToSave(pendingSave.key, pendingSave.message).text, 'known-append');
+      const written = saved.written;
       if (!written) notify(t(PREVIOUS_DRAFT_NOT_SAVED_KEY), 'warning');
       // r4 (P1-6): the tile hears it before its own effect moves that draft (a child's effects run first).
       onPreviousDraftSaved?.(pendingSave.key, written);
@@ -1052,6 +1074,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const unreadable = !stored.textKnown;
     const saved = stored.text;
     storedTextRef.current = { key: draftKey, text: saved };
+    // Issue #4877: the restore's read is what this page last saw for this draft (the guard compares with it).
+    if (stored.textKnown) noteDraftTextSeen(draftKey, saved);
     // Issue #4604 (4 回目・5 回目, N-6): the text is this key's — what is stored (nothing when it cannot
     // be read: the previous draft's text is never left under this key), and after it what was typed
     // for this key between the commit of the switch and this effect.
@@ -1063,6 +1087,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     });
     setDraftUnreadableKey(unreadable ? draftKey : null);
     unreadableKeyRef.current = unreadable ? draftKey : null;
+    setDraftConflict(null);
     // What the restore reads is held here (its tags, and the text's "unknown" — r3 P1-2).
     const restoredTags = stored.marks.kind === 'list' || stored.marks.kind === 'unknown' ? stored.marks.tags : [];
     retargetTagsRef.current =
@@ -1194,26 +1219,63 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         // The draft reads again: the composer shows what the store kept, then what was typed.
         setDraftUnreadableKey((key) => (key === pendingSave.key ? null : key));
         if (save.text !== pendingSave.message) setDraft((prev) => (prev.key === pendingSave.key ? { key: pendingSave.key, text: save.text } : prev));
-        saveHeldDraft(pendingSave.key, save.text);
+        const saved = saveHeldDraft(pendingSave.key, save.text, 'known');
+        if (saved.conflict && saved.conflictText !== null) setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
         return;
       }
-      saveHeldDraft(pendingSave.key, synced.key === pendingSave.key && synced.text === pendingSave.message ? null : pendingSave.message);
+      const saved = saveHeldDraft(
+        pendingSave.key,
+        synced.key === pendingSave.key && synced.text === pendingSave.message ? null : pendingSave.message,
+        'known',
+      );
+      if (saved.conflict && saved.conflictText !== null) setDraftConflict({ key: pendingSave.key, storedText: saved.conflictText });
     }, 500);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft]);
 
+  // Issue #4877: the two choices of W1's collision band (load the stored text, or write this input over it).
+  const loadConflictDraft = useCallback(() => {
+    if (!draftConflict) return;
+    const { key, storedText } = draftConflict;
+    if (draftKeyRef.current !== key) return;
+    noteDraftTextSeen(key, storedText);
+    storedTextRef.current = { key, text: storedText };
+    setDraft((prev) => (prev.key === key ? { key, text: storedText } : prev));
+    setDraftUnreadableKey((current) => (current === key ? null : current));
+    setDraftConflict(null);
+  }, [draftConflict]);
+  const overwriteConflictDraft = useCallback(() => {
+    if (!draftConflict) return;
+    const { key } = draftConflict;
+    if (draftKeyRef.current !== key) return;
+    const text = draft.key === key ? draft.text : '';
+    const outcome = writeDraftSave(key, text);
+    if (outcome.written) {
+      setDraftUnreadableKey((current) => (current === key ? null : current));
+      setDraftConflict(null);
+    }
+  }, [draftConflict, draft, writeDraftSave]);
+
   /** The draft was sent: forget it (and any save still waiting, so it is not written back). */
   // Issue #4604 S13: one write — the text, its #4503 mark and the marks the send lets go. Returns whether
   // it went in.
-  const clearStoredDraft = useCallback((ids: readonly string[], seen: readonly string[] | null): boolean => {
+  const clearStoredDraft = useCallback((ids: readonly string[], seen: readonly string[] | null, guard = false): boolean => {
     if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
     draftSaveTimerRef.current = null;
     pendingDraftSaveRef.current = null;
-    const removed = releaseSentTags(draftKey, ids, seen);
+    const result = releaseSentTags(draftKey, ids, seen, guard);
+    if (result.conflict && result.conflictText !== null) {
+      // Issue #4877 (W7): `sent` was not written — the stored text O (with its marks and #4503 mark) stays.
+      // The composer was cleared as usual and shows O; what this page last saw is O.
+      const storedText = result.conflictText;
+      noteDraftTextSeen(draftKey, storedText);
+      storedTextRef.current = { key: draftKey, text: storedText };
+      setDraft((prev) => (prev.key === draftKey ? { key: draftKey, text: storedText } : prev));
+    }
     // Issue #4503: the draft went — so does its mark (nothing is left to send again).
     setUnknownMark(null);
     setConfirmedForBoth(null);
-    return removed;
+    return result.removed;
   }, [draftKey, setConfirmedForBoth, releaseSentTags]);
 
   /**
@@ -1225,7 +1287,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // Issue #4604 S13: `removed` — whether the sent draft's value went (its text and the marks its send let go).
   const clearSentDraft = useCallback((sentKey: string, sentImagePath: string | null, gate: { seen: string[] | null; ids: string[] }): { onScreen: boolean; removed: boolean } => {
     if (draftKeyRef.current !== sentKey) {
-      const removed = releaseSentTags(sentKey, gate.ids, gate.seen);
+      const { removed } = releaseSentTags(sentKey, gate.ids, gate.seen);
       // The attachment is not per instance: the image that went with the send is still attached
       // and would go again with the next Send — take it off (the text on screen stays).
       if (sentImagePath !== null && attachedImagePathRef.current === sentImagePath) resetAfterSend();
@@ -1423,7 +1485,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       setIsFreeInputMode(false);
       resetAfterSend();
       // Issue #4604 S13: the text and the marks its send lets go — one write.
-      clearStoredDraft(gate.ids, gate.seen);
+      clearStoredDraft(gate.ids, gate.seen, true);
       if (isProcessing) {
         showToast?.(QUEUED_BUSY_TOAST_MESSAGE, 'warning');
       }
@@ -1925,6 +1987,33 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         <p data-testid="message-input-draft-unreadable" className="mb-1 text-xs text-muted-foreground">
           {t(DRAFT_UNREADABLE_KEY)}
         </p>
+      )}
+
+      {/* Issue #4877: W1 found another tab's stored text this page did not know — choose before writing. */}
+      {draftConflict && draftConflict.key === draftKey && (
+        <div
+          data-testid="message-input-draft-conflict"
+          role="alert"
+          className="flex flex-wrap items-center gap-2 rounded border border-warning-border bg-warning-subtle px-2 py-1 text-xs leading-5 text-foreground"
+        >
+          <span>{t('composer.draftConflict')}</span>
+          <button
+            type="button"
+            data-testid="message-input-draft-conflict-load"
+            onClick={loadConflictDraft}
+            className="inline rounded-sm font-medium text-warning-foreground underline underline-offset-2 hover:no-underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring touch-manipulation"
+          >
+            {t('composer.draftConflictLoad')}
+          </button>
+          <button
+            type="button"
+            data-testid="message-input-draft-conflict-overwrite"
+            onClick={overwriteConflictDraft}
+            className="inline rounded-sm text-muted-foreground underline underline-offset-2 hover:no-underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring touch-manipulation"
+          >
+            {t('composer.draftConflictOverwrite')}
+          </button>
+        </div>
       )}
 
       {/* Issue #4535: a text the send fence handed back, and this To is not its target — ask first. */}
