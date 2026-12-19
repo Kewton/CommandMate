@@ -854,6 +854,7 @@ describe('structuredEvents exposure (Issue #1722)', () => {
       openedAt: null,
       closedAt: null,
       closedBy: null,
+      closedDetail: null,
       // Issue #1930: present and empty/zeroed rather than absent, for the same
       // reason `permissionDecision` is present and null — a key that appears
       // only once something has gone wrong is a key nobody knows to look for.
@@ -926,6 +927,7 @@ describe('structuredEvents exposure (Issue #1722)', () => {
       openedAt: null,
       closedAt: null,
       closedBy: null,
+      closedDetail: null,
       // Issue #1930: present and empty/zeroed rather than absent, for the same
       // reason `permissionDecision` is present and null — a key that appears
       // only once something has gone wrong is a key nobody knows to look for.

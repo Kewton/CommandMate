@@ -585,14 +585,16 @@ as before.
 
 An agent can close its turn while background work is still running (a `schedule` timer, a command
 sent to the background, a `Monitor`) and report that it will resume by itself once that work finishes
-(a `stop` whose `structuredEvents.lastEventDetail` is `self_resume_pending`). Even if the worker looks
+(`structuredEvents.closedDetail` is `self_resume_pending`; on an older server without that field, a `stop`
+whose `structuredEvents.lastEventDetail` is `self_resume_pending`). `closedDetail` is read off the `stop` that
+closed the turn, so Claude's `idle_prompt` 60 seconds after the `stop` does not change it (Issue #4613). Even if the worker looks
 finished, `wait` does not report completion then: it **holds that `stop` for up to 30 minutes
 (`SELF_RESUME_HOLD_MS`)**.
 
 - While held, stderr shows `ended its turn with background work still running` and the wait continues
   (the final output carries `heldForSelfResume=<seconds>`)
 - The hold ends when the agent resumes, opens a new turn and the next `stop` arrives; that `stop` completes the wait
-- The 30 minutes are counted from the `stop` (or from this `wait`'s first sight of it, whichever is later).
+- The 30 minutes are counted from the `stop` (from this `wait`'s first sight of it only when clock skew makes the `stop` look like it is in the future).
   If the agent has not resumed by then, `wait` prints `Note: ... completing on that stop` and completes on that `stop`
 - Applies to **Antigravity** (Issue #2614) and **Claude** (Issue #3430: an unfinished `run_in_background`
   `Bash`, `Monitor` or background subagent, read from the transcript; when it cannot be determined the `stop`
@@ -1869,6 +1871,7 @@ function names (`buildCurrentOutput` / `isClaudeRunning`) is the safer way to fi
 | `statusEvidence` / `lastKnownStatus` / `lastKnownStatusAt` | Whether the verdict rests on positive evidence (`'positive'` / `'none'`), and the last status that was positively confirmed with its time (Issue #1926). `lastKnownStatus` is held in server memory (TTL 30 minutes, cleared on restart, dropped when the session stops) |
 | `structuredEvents.*` / `lastStopEventAt` | The last hook event and the last `stop` timestamp. `null` when no hooks have arrived |
 | `structuredEvents.turnId` / `openedAt` / `closedAt` / `closedBy` | A provisional turn boundary (Issue #1926). **Not yet a stable turn identity** |
+| `structuredEvents.closedDetail` | The detail of the `stop` that closed the turn (Issue #4613). Set only when `closedBy` is `'stop'` (`self_resume_pending` means the agent ended its turn with background work of its own still running); `null` while the turn is open, when it was closed by anything but `stop`, or when the stop carried no detail. Unlike `lastEventDetail`, Claude's `idle_prompt` 60 s after the stop does not change it. `null` when no turn is known; absent from a server older than #4613 |
 | `structuredEvents.source` | The identifier and **declared** values of the tool's structured-event source (Issue #1924). It describes the source, not the session, so it is present even with no hooks and with the session stopped. `kind` / `liveness` / `degradedReason` / `probedActivity` say whether the source is alive right now (Issue #2054) |
 | `structuredEvents.sessionContext` / `sessionDiff` / `session` | Context-window usage (Issue #2042), the files this turn touched with their revert state (Issue #2043), and the conversation the agent says it is in (Issue #2040). `null` for tools that do not publish them |
 | `structuredEvents.pendingDecisions[]` | The dialogs the instance is holding (Issue #1930; `kind` / `questionOptions` from Issue #2040) |

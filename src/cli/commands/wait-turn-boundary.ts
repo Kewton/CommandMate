@@ -321,11 +321,27 @@ function reportsSelfResume(data: CurrentOutputResponse): boolean {
  * The instant of the `stop` this agent said it would resume from, or null
  * (Issue #2614).
  *
- * Non-null only while that `stop` is still the newest thing the agent has said.
- * The wake is a `post_tool_use` (antigravity reports the timer's own tool call
- * finishing when it fires), which replaces the displayed event and opens a new
- * turn, so this answers null from the first poll after it — and a later `stop`
- * is a different instant, which is how a hold knows it is about a new one.
+ * ## A server that publishes `closedDetail` (Issue #4613)
+ *
+ * Read off the turn record: non-null while the turn is still the one that
+ * `stop` closed (`closedBy: 'stop'`) and that stop said
+ * {@link SELF_RESUME_PENDING_DETAIL}. The wake opens a new turn, and the
+ * published record is then that turn (open, so `closedBy` is null) — which is
+ * how the hold ends; a later `stop` closes it at a different instant, which is
+ * how a hold knows it is about a new one.
+ *
+ * Not the newest event, because Claude sends `Notification(idle_prompt)` 60 s
+ * after every stop it stays idle at. That becomes `lastEventType` and leaves the
+ * closed turn alone (#1839: not a turn boundary), so reading "the newest event
+ * is that stop" released the hold 60 s after the stop and `wait` reported the
+ * work done while the agent's background run was still going (#4613).
+ *
+ * ## An older server
+ *
+ * Non-null only while that `stop` is still the newest thing the agent has said,
+ * as before. The wake is a `post_tool_use` (antigravity reports the timer's own
+ * tool call finishing when it fires), which replaces the displayed event and
+ * opens a new turn, so this answers null from the first poll after it.
  *
  * On a server that publishes a turn record the `stop` must also be what closed
  * that turn: a turn ended by `generation` or `session_end` belongs to a process
@@ -334,12 +350,25 @@ function reportsSelfResume(data: CurrentOutputResponse): boolean {
 export function pendingSelfResumeStop(data: CurrentOutputResponse): number | null {
   if (!reportsSelfResume(data)) return null;
   const events = data.structuredEvents;
-  if (!events || events.lastEventType !== TURN_CLOSING_EVENT_TYPE) return null;
+  if (!events) return null;
+  if (events.closedDetail !== undefined) return closedSelfResumeStop(events);
+  if (events.lastEventType !== TURN_CLOSING_EVENT_TYPE) return null;
   if (events.lastEventDetail !== SELF_RESUME_PENDING_DETAIL) return null;
   // `closedBy` is the server's close-reason vocabulary; `'stop'` there is the
   // agent's own `Stop`, the only close this hold is about.
   if (publishesTurnRecord(data) && events.closedBy !== 'stop') return null;
   return events.lastEventAt ?? null;
+}
+
+/** {@link pendingSelfResumeStop} on a server that publishes `closedDetail` (Issue #4613). */
+function closedSelfResumeStop(events: NonNullable<CurrentOutputResponse['structuredEvents']>): number | null {
+  if (events.closedBy !== 'stop' || events.closedDetail !== SELF_RESUME_PENDING_DETAIL) return null;
+  const closedAt = events.closedAt;
+  if (closedAt == null) return null;
+  // A turn that opened after this close is a new one; the published record
+  // never pairs the two, and this keeps a payload that did from holding.
+  if (events.openedAt != null && events.openedAt > closedAt) return null;
+  return closedAt;
 }
 
 /** What the chat ledger could tell us about the newest prompt (Issue #1975). */

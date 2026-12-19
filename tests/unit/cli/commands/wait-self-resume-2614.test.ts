@@ -38,6 +38,8 @@ import {
   pollWorktree,
 } from '../../../../src/cli/commands/wait';
 import { ApiClient } from '../../../../src/cli/utils/api-client';
+import { pendingSelfResumeStop } from '../../../../src/cli/commands/wait-turn-boundary';
+import type { CurrentOutputResponse } from '../../../../src/cli/types/api-responses';
 import { SELF_RESUME_PENDING_DETAIL as SERVER_SELF_RESUME_PENDING_DETAIL } from '@/lib/hooks/agent-event-types';
 import { antigravityAgentEventSource } from '@/lib/hooks/sources/antigravity/source';
 import { TURN_STALE_AFTER_MS } from '@/lib/session/provisional-turn';
@@ -60,7 +62,8 @@ const T = (hms: string): number => Date.parse(`2026-09-17T${hms}Z`);
 
 interface TimelineEvent {
   at: number;
-  event: 'stop' | 'post_tool_use';
+  /** `notification` (Issue #4613): moves the newest event, opens no turn and closes none. */
+  event: 'stop' | 'post_tool_use' | 'notification';
   detail: string | null;
 }
 
@@ -94,6 +97,18 @@ const INCIDENT: TimelineEvent[] = [
 const FIRST_STOP = T('01:28:36.149');
 const FINAL_STOP = T('01:33:41.576');
 
+/**
+ * The same events with Claude's `Notification(idle_prompt)` 60 s after each stop
+ * that nothing else followed within those 60 s (Issue #4613).
+ */
+function withIdlePrompts(events: TimelineEvent[]): TimelineEvent[] {
+  const idles: TimelineEvent[] = events
+    .filter((e) => e.event === 'stop')
+    .filter((stop) => !events.some((e) => e.at > stop.at && e.at <= stop.at + 60_000))
+    .map((stop) => ({ at: stop.at + 60_000, event: 'notification' as const, detail: 'idle_prompt' }));
+  return [...events, ...idles].sort((a, b) => a.at - b.at);
+}
+
 /** The same run as the server published it before this Issue: no detail on any stop. */
 const INCIDENT_WITHOUT_DETAIL = INCIDENT.map((e) => ({ ...e, detail: e.event === 'stop' ? null : e.detail }));
 
@@ -115,6 +130,11 @@ interface TimelineOptions {
   capabilities?: Record<string, unknown>;
   /** Epoch ms from which tmux reports the session gone. */
   goneAt?: number;
+  /**
+   * Publish the closed stop's detail on the turn record (`closedDetail`), as a
+   * server with Issue #4613 does. Off by default: every server before it.
+   */
+  publishClosedDetail?: boolean;
 }
 
 /**
@@ -135,9 +155,12 @@ function currentOutputAt(now: number, events: TimelineEvent[], options: Timeline
   };
   let turns = 0;
   let lastStopEventAt: number | null = null;
+  let closedStopDetail: string | null = null;
   for (const e of seen) {
+    if (e.event === 'notification') continue;
     if (e.event === 'stop') {
       lastStopEventAt = e.at;
+      closedStopDetail = e.detail;
       turn =
         turn.openedAt !== null && turn.closedAt === null
           ? { ...turn, closedAt: e.at, closedBy: 'stop' }
@@ -146,9 +169,14 @@ function currentOutputAt(now: number, events: TimelineEvent[], options: Timeline
       turn = { turnId: `turn-${++turns}`, openedAt: e.at, closedAt: null, closedBy: null };
     }
   }
+  const closedDetail = options.publishClosedDetail
+    ? { closedDetail: turn.closedBy === 'stop' ? closedStopDetail : null }
+    : {};
   const last = seen.at(-1) ?? null;
   const gone = options.goneAt !== undefined && now >= options.goneAt;
-  const ready = last?.event === 'stop';
+  // The turn record, not the newest event: the same for every timeline before
+  // #4613, and a `notification` after a stop leaves the turn closed.
+  const ready = turn.closedAt !== null;
   return {
     isRunning: !gone,
     isPromptWaiting: false,
@@ -179,6 +207,7 @@ function currentOutputAt(now: number, events: TimelineEvent[], options: Timeline
         capabilities: options.capabilities ?? AGY_CAPABILITIES,
       },
       ...turn,
+      ...closedDetail,
       pendingDecisions: [],
       dedupDropped: {
         dedupDropped: { identity: 0, timeWindow: 0 },
@@ -293,6 +322,23 @@ describe('the 2026-09-17 incident, replayed (Issue #2614)', () => {
     expect(completedAt()).not.toBeNull();
     expect(completedAt()!).toBeGreaterThanOrEqual(FINAL_STOP);
     // Within one poll of it, not at some bound.
+    expect(completedAt()!).toBeLessThan(FINAL_STOP + 6_000);
+  });
+
+  it('does the same with closedDetail and an idle_prompt after each stop not woken within 60 s (Issue #4613)', async () => {
+    const replay = withIdlePrompts(INCIDENT);
+    // Only the stop before the background run's end waits longer than 60 s, and the final one.
+    expect(replay.filter((e) => e.event === 'notification').map((e) => e.at)).toEqual([
+      T('01:32:57.574'),
+      FINAL_STOP + 60_000,
+    ]);
+    mockTimeline(replay, { publishClosedDetail: true });
+    const completedAt = completedAtSpy();
+
+    await runWait([], T('01:28:00.000'), 7 * 60_000);
+
+    expect(mockExit).toHaveBeenCalledWith(WaitExitCode.SUCCESS);
+    expect(completedAt()!).toBeGreaterThanOrEqual(FINAL_STOP);
     expect(completedAt()!).toBeLessThan(FINAL_STOP + 6_000);
   });
 
@@ -492,12 +538,100 @@ describe('everything else is unchanged (Issue #2614)', () => {
     expect(stderr()).not.toContain('background work');
   });
 
+  it.each(['generation', 'session_end'])(
+    'does not hold a turn closed by %s even if closedDetail still names the stop (Issue #4613)',
+    async (closedBy) => {
+      // `closedBy` decides, whatever the detail says: a server publishes
+      // `closedDetail` only for `closedBy: 'stop'`, and this keeps a payload that
+      // did otherwise from holding a turn whose process is gone.
+      vi.useFakeTimers();
+      vi.setSystemTime(T('01:28:40.000'));
+      const frame = currentOutputAt(T('01:28:40.000'), INCIDENT, { publishClosedDetail: true });
+      expect(frame.structuredEvents).toMatchObject({ closedBy: 'stop', closedDetail: PENDING });
+      frame.structuredEvents.closedBy = closedBy;
+      global.fetch = vi.fn((input: unknown) => {
+        const url = String(input);
+        if (url.includes('/messages?')) return Promise.resolve(json([userMessage(PROMPT_SENT)]));
+        return Promise.resolve(json(frame));
+      }) as unknown as typeof fetch;
+
+      const cmd = await importWait();
+      await cmd.parseAsync(['node', 'wait', 'wt1']);
+
+      expect(mockExit).toHaveBeenCalledWith(WaitExitCode.SUCCESS);
+      expect(stderr()).not.toContain('background work');
+    },
+  );
+
   it('still reports a never-started session as NOT_STARTED', async () => {
     mockTimeline(INCIDENT, { goneAt: 0 });
 
     await runWait([], T('01:28:40.000'), 10_000);
 
     expect(mockExit).toHaveBeenCalledWith(VerifyExitCode.NOT_STARTED);
+  });
+});
+
+describe('a server without closedDetail keeps the reading it had (Issue #4613)', () => {
+  // A notification after the held stop, with no wake: the newest event moves off
+  // the stop while the turn stays closed — the shape Claude's `idle_prompt`
+  // makes 60 s after a stop (#4613).
+  const NOTIFIED_AFTER_STOP: TimelineEvent[] = [
+    { at: T('01:23:05.000'), event: 'post_tool_use', detail: 'view_file' },
+    { at: FIRST_STOP, event: 'stop', detail: PENDING },
+    { at: FIRST_STOP + 60_000, event: 'notification', detail: 'idle_prompt' },
+  ];
+
+  it('ends the hold when the stop is no longer the newest event, as before', async () => {
+    mockTimeline(NOTIFIED_AFTER_STOP);
+    const completedAt = completedAtSpy();
+
+    await runWait([], T('01:28:40.000'), 3 * 60_000);
+
+    expect(mockExit).toHaveBeenCalledWith(WaitExitCode.SUCCESS);
+    expect(stderr()).toContain(`lastEventDetail=${PENDING}`);
+    expect(stderr()).toContain('has moved past the stop it said it would resume from');
+    expect(completedAt()!).toBeGreaterThanOrEqual(FIRST_STOP + 60_000);
+    expect(completedAt()!).toBeLessThan(FIRST_STOP + 66_000);
+  });
+
+  it('does not hold at all when wait starts after that event, as before', async () => {
+    mockTimeline(NOTIFIED_AFTER_STOP);
+    const completedAt = completedAtSpy();
+
+    await runWait([], FIRST_STOP + 61_000, 60_000);
+
+    expect(completedAt()!).toBeLessThan(FIRST_STOP + 67_000);
+    expect(stderr()).not.toContain('background work');
+    expect(lines().find((l) => l.startsWith('Completed:'))).toBe('Completed: wt1 (basis=hook_stop)');
+  });
+
+  it('holds through it on a server that publishes closedDetail — the counterpart', async () => {
+    mockTimeline(NOTIFIED_AFTER_STOP, { publishClosedDetail: true });
+    const completedAt = completedAtSpy();
+
+    await runWait(['--timeout', '300'], FIRST_STOP + 61_000, 6 * 60_000);
+
+    expect(completedAt()).toBeNull();
+    expect(mockExit).toHaveBeenCalledWith(WaitExitCode.TIMEOUT);
+    expect(stderr()).toContain(`closedDetail=${PENDING}`);
+  });
+});
+
+describe('pendingSelfResumeStop on a payload with closedDetail (Issue #4613)', () => {
+  const heldFrame = () => currentOutputAt(T('01:28:40.000'), INCIDENT, { publishClosedDetail: true });
+
+  it('answers the closing instant for a turn a self_resume_pending stop closed', () => {
+    const frame = heldFrame();
+    expect(frame.structuredEvents).toMatchObject({ closedBy: 'stop', closedDetail: PENDING });
+    expect(pendingSelfResumeStop(frame as unknown as CurrentOutputResponse)).toBe(FIRST_STOP);
+  });
+
+  it('answers null when the record says a turn opened after that close', () => {
+    const frame = heldFrame();
+    frame.structuredEvents.openedAt = FIRST_STOP + 1_000;
+    expect(frame.structuredEvents).toMatchObject({ closedBy: 'stop', closedDetail: PENDING, closedAt: FIRST_STOP });
+    expect(pendingSelfResumeStop(frame as unknown as CurrentOutputResponse)).toBeNull();
   });
 });
 
