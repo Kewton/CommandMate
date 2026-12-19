@@ -377,7 +377,7 @@ describe('#4653 the table, more gate sets: the 2-4-2 escape hatch (unit) and a r
       set: 'gates [lint, typecheck, unit]',
       extra: {
         gates: ['lint', 'typecheck', 'unit'],
-        unitReason: { kind: 'rename', why: '広い rename で import の関係が変わる' },
+        unitReason: { kind: 'rename', why: '試験の模型: $row: I1 — whether a forbidden command resolves, and whether it is asked to succeed' },
       },
       resolvesForbidden: true,
     },
