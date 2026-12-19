@@ -918,17 +918,28 @@ function readTaskForCheck(run, cli, taskId, cwd, sleep) {
   return null;
 }
 
-/** Whether the reason has body text: placeholders, parentheses, whitespace and references alone do not count. */
+/**
+ * Whether the reason has body text, judged on the original string before trim:
+ * line separators are refused, and after the reference is removed, bracket and
+ * quote characters and whitespace (fullwidth too) are all removed.
+ */
 export function hasUnitReasonBody(why) {
-  if (typeof why !== 'string' || /[\r\n\u2028\u2029\u0085]/.test(why)) return false;
+  if (typeof why !== 'string') return { ok: false, lineSeparator: null };
+  const separator = /[\r\n\u2028\u2029\u0085]/.exec(why);
+  if (separator) {
+    const code = separator[0].codePointAt(0);
+    const lineSeparator =
+      code === 0x2028 || code === 0x2029 || code === 0x85
+        ? `U+${code.toString(16).toUpperCase().padStart(4, '0')}`
+        : 'CR/LF';
+    return { ok: false, lineSeparator };
+  }
   const body = why
     .replace(/[\s\u3000]+/g, ' ')
-    .replace(/（ci-merge\.md 6-1-1(?: ?「[^」]*」)?）/g, '')
-    .replace(/\(ci-merge\.md 6-1-1(?: ?「[^」]*」)?\)/g, '')
     .replace(/ci-merge\.md 6-1-1(?: ?「[^」]*」)?/g, '')
-    .replace(/[\s\u3000（）()]/g, '')
-    .replace(/<[^>]*>/g, '');
-  return body.length > 0;
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\s\u3000（）()「」『』\[\]【】"']/g, '');
+  return { ok: body.length > 0, lineSeparator: null };
 }
 
 /** Whether the goal has its own `【全体の unit】<kind>: <why>` line (optional leading `- `). */
@@ -936,7 +947,7 @@ function goalHasUnitReason(goal) {
   if (typeof goal !== 'string') return false;
   return goal.split('\n').some((line) => {
     const match = UNIT_REASON_LINE.exec(line.trim());
-    return Boolean(match && hasUnitReasonBody(match[2]));
+    return Boolean(match && hasUnitReasonBody(match[2]).ok);
   });
 }
 

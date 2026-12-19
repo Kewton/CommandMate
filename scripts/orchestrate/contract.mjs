@@ -344,9 +344,9 @@ function declaresGate(worktree, id) {
 function scopeCoversUnitSetup(scope) {
   const covers = (pattern) => {
     if (pattern.includes('{') || pattern.includes('}')) return false;
-    const segments = pattern.split('/');
-    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return false;
     const trimmed = pattern.replace(/\/+$/, '');
+    const segments = trimmed.split('/');
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return false;
     if (matchesPath(trimmed, 'tests/setup.ts') || matchesPath(trimmed, 'vitest.config.ts')) return true;
     return positionsAfter(segments, ['tests', 'helpers']).length > 0;
   };
@@ -569,17 +569,20 @@ export function normalizeConfig(raw, options = {}) {
       if (!UNIT_REASON_KINDS.includes(kind)) {
         problems.push(`unitReason.kind: must be one of ${UNIT_REASON_KINDS.join(' / ')} (got ${kindLabel})`);
       }
-      const reason = requireReason(why, 'unitReason.why: the reason must be a non-empty string', problems);
-      const unicodeSeparator = reason === null ? null : /[\u2028\u2029\u0085]/.exec(reason);
-      if (reason !== null && unicodeSeparator !== null) {
-        const label = `U+${unicodeSeparator[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
-        problems.push(`unitReason.why: the reason must be a single line (contains ${label})`);
-      } else if (reason !== null && /[\r\n]/.test(reason)) {
-        problems.push('unitReason.why: the reason must be a single line');
-      } else if (reason !== null && !hasUnitReasonBody(reason)) {
-        problems.push('unitReason.why: the reason needs body text besides placeholders, parentheses, spaces or references');
-      } else if (UNIT_REASON_KINDS.includes(kind) && reason !== null) {
-        unitReason = { kind, why: reason };
+      const body = hasUnitReasonBody(why);
+      if (body.lineSeparator !== null) {
+        problems.push(
+          body.lineSeparator === 'CR/LF'
+            ? 'unitReason.why: the reason must be a single line'
+            : `unitReason.why: the reason must be a single line (contains ${body.lineSeparator})`
+        );
+      } else {
+        const reason = requireReason(why, 'unitReason.why: the reason must be a non-empty string', problems);
+        if (reason !== null && !body.ok) {
+          problems.push('unitReason.why: the reason needs body text besides placeholders, parentheses, spaces or references');
+        } else if (UNIT_REASON_KINDS.includes(kind) && reason !== null) {
+          unitReason = { kind, why: reason };
+        }
       }
     }
   }
