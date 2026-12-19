@@ -109,7 +109,12 @@ function completion(completedOn: CompletedOn, held: boolean): SelfResumeOutcome 
   return { exit: 0, completedOn, basis: 'hook_stop', held };
 }
 
-export function selfResumeOracle(row: SelfResumeRow): SelfResumeOutcome {
+/** The table's oracle: a row's cells are the axes of {@link SelfResumeRow}. */
+export function selfResumeOracle(cells: Record<string, unknown>): SelfResumeOutcome {
+  return expectedCompletion(cells as unknown as SelfResumeRow);
+}
+
+function expectedCompletion(row: SelfResumeRow): SelfResumeOutcome {
   const start = START_OFFSET_MS[row.start];
   const wake = WAKE_OFFSET_MS[row.wake];
   const wokenStop = wake === null ? null : wake + WOKEN_TURN_MS;

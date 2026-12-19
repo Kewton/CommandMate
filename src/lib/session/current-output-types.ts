@@ -53,7 +53,8 @@ import type { DetectorStaleness } from '@/lib/detection/version-probes';
  * that gap is the measurement the Epic is collecting.
  *
  * Since Issue #1926 it also carries the {@link PublishedTurn} fields
- * (`turnId` / `openedAt` / `closedAt` / `closedBy`). Issue #1930 made them a
+ * (`turnId` / `openedAt` / `closedAt` / `closedBy`, and `closedDetail` since
+ * Issue #4613). Issue #1930 made them a
  * real turn record rather than a derivation from the newest event, so `turnId`
  * IS a turn identity now — stable across the tool calls inside a turn, and not
  * inherited by a session recreated in the same pane. `wait`'s `adoptTurnStart`

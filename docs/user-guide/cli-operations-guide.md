@@ -2447,6 +2447,7 @@ commandmate capture <worktree-id> --instance codex-2 # 追加インスタンス�
 | `structuredEvents.*` / `lastStopEventAt` | hooks の最終イベントと最終 `stop` 時刻。hooks が来ていなければ `null` |
 | `statusEvidence` / `lastKnownStatus` / `lastKnownStatusAt` | 判定が肯定的証拠に基づくか、と直前の確定状態（Issue #1926）。下記参照 |
 | `structuredEvents.turnId` / `openedAt` / `closedAt` / `closedBy` | ターンの暫定境界（Issue #1926）。**まだ安定した turn 同一性ではありません**。下記参照 |
+| `structuredEvents.closedDetail` | ターンを閉じた `stop` の detail（Issue #4613）。`closedBy` が `'stop'` のときだけ値が入り（`self_resume_pending` ならエージェントが裏の作業を残して手番を閉じた）、ターンが開いている・`stop` 以外で閉じた・detail が無いときは `null`。`lastEventDetail` と違い、Claude が `stop` の 60 秒後に出す `idle_prompt` では変わらない。ターンが無いときと #4613 より前のサーバーでは無い |
 | `structuredEvents.source` | そのツールの構造化イベントソースの識別子と**宣言値**（Issue #1924）。セッションの状態ではなく**ソースの性質**なので、hooks が 1 件も来ていなくても・セッションが止まっていても必ず入る。ソース実装が無いツール（`vibe-local`）は互換ソースの「未計測」値（`supportedEvents: []`）を返す |
 | `structuredEvents.source.kind` / `liveness` / `degradedReason` / `probedActivity` | そのソースが**いま生きているか**（Issue #2054）。宣言値と違い**セッションの状態**。下記参照 |
 | `structuredEvents.sessionContext` | コンテキスト窓の使用率（Issue #2042）。publish しないツールでは常に `null`。下記参照 |
@@ -2665,6 +2666,7 @@ commandmate capture "$WT" --json | jq -r 'select(.statusEvidence == "none") | .l
 | `openedAt` | 直近の `user_prompt_submit` / `pre_tool_use` / `post_tool_use` の時刻 |
 | `closedAt` | エージェントがターン終了（`Stop`）を報告した時刻 |
 | `closedBy` | 終了理由: `'stop'`（エージェントの `Stop`）/ `'session_end'` / `'stale'` / `'scraper_evidence'`（画面。hooks のソースの codex では中断を示す画面のときだけ、Issue #3337）/ `'resync_idle'` / `'generation'` |
+| `closedDetail` | `closedBy` が `'stop'` のとき、その `Stop` の detail（例 `self_resume_pending`）。それ以外は `null`（Issue #4613）。ターンが無いときと古いサーバーでは無い |
 
 > **`turnId` はまだ安定したターン同一性ではありません。** 現状サーバーが保持しているのは
 > **最新イベント 1 件だけ**なので、ターン途中の `pre_tool_use` で `openedAt` と `turnId` が

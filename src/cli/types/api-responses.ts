@@ -572,6 +572,18 @@ export interface CurrentOutputResponse {
      */
     closedBy?: string | null;
     /**
+     * The detail of the agent's `stop` that closed the turn, or null when the
+     * turn is open, was closed by anything but `stop`, or the stop carried none
+     * (Issue #4613). `self_resume_pending` means the agent said its own
+     * background work wakes it later.
+     *
+     * Read off the turn record, so Claude's `idle_prompt` 60 s after the stop —
+     * which moves `lastEventType` / `lastEventDetail` — does not change it.
+     * Absent from a server older than #4613 (and when no turn is known), which
+     * is how `wait` knows to keep its older reading.
+     */
+    closedDetail?: string | null;
+    /**
      * The approvals this instance is blocked on, oldest first (Issue #1930).
      *
      * Empty on a session with no dialog open. The agent's own `tool_input` is

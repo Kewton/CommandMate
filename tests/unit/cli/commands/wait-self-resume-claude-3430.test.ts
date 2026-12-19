@@ -446,6 +446,6 @@ defineTableTest<SelfResumeOutcome>({
     close: { values: CLOSED_BY, neutral: 'stop' },
     server: { values: SERVER_SHAPES, neutral: 'closedDetail' },
   },
-  oracle: (row: TableRow) => selfResumeOracle(row as unknown as SelfResumeRow),
+  oracle: selfResumeOracle,
   run: (row: TableRow) => runRow(row as unknown as SelfResumeRow),
 });

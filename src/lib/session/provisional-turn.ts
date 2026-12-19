@@ -387,13 +387,30 @@ export interface PublishedTurn {
   closedAt: number | null;
   /** Why the turn ended, or null while none has. One of {@link TURN_CLOSE_REASONS}. */
   closedBy: string | null;
+  /**
+   * The detail of the agent's `stop` that closed the turn — `self_resume_pending`
+   * when it said its own background work wakes it later — or null: the turn is
+   * open, was closed by anything but `stop`, or the stop carried none
+   * (Issue #4613).
+   *
+   * Read off the turn record ({@link TurnRecord.displayEvent}), not off the newest
+   * event. Claude sends `Notification(idle_prompt)` 60 s after every stop it stays
+   * idle at; that moves `lastEventType` / `lastEventDetail` but leaves a closed
+   * turn alone (#1839), so this is the one place the stop's word survives it.
+   * `wait` holds a self-resume stop on it.
+   *
+   * Present on every turn the server knows of, absent only from {@link NO_TURN}
+   * (nothing to have closed). Absent from a server older than #4613 too, which is
+   * how the CLI tells the two readings apart.
+   */
+  closedDetail?: string | null;
 }
 
 /**
  * Backwards-compatible alias for {@link PublishedTurn}.
  *
  * `StructuredEventsPayload extends ProvisionalTurn` was #1926's spelling and the
- * CLI mirrors the same four fields; keeping the name costs nothing and removing
+ * CLI mirrors the same fields; keeping the name costs nothing and removing
  * it would be a rename with no reader's benefit.
  */
 export type ProvisionalTurn = PublishedTurn;
@@ -420,7 +437,21 @@ export function derivePublishedTurn(turn: TurnRecord | null): PublishedTurn {
     openedAt: turn.openedAt,
     closedAt: turn.closedAt,
     closedBy: turn.closedBy,
+    closedDetail: closedStopDetail(turn),
   };
+}
+
+/**
+ * The detail of the `stop` that closed `turn`, or null (Issue #4613).
+ *
+ * `displayEvent` is what `applyStopToTurn` set it to when the stop closed the
+ * turn; nothing rewrites it on a closed turn (`idle_prompt` and every other
+ * event leave a closed record alone), and `session_end` overwrites `closedBy`,
+ * which is why the reason is checked rather than the event alone.
+ */
+function closedStopDetail(turn: TurnRecord): string | null {
+  if (turn.closedAt === null || turn.closedBy !== 'stop') return null;
+  return turn.displayEvent.event === 'stop' ? turn.displayEvent.detail : null;
 }
 
 /**
