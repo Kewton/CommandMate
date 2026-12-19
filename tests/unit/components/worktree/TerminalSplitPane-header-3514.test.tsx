@@ -190,3 +190,98 @@ describe('[#3612] maximize entries with a lone split', () => {
     expect(screen.getByTestId('split-more-maximize-0')).not.toHaveAttribute('aria-disabled');
   });
 });
+
+describe('[#4873 r6] INV-F′: the name floor is measured again when the alias shrinks', () => {
+  it('U3: a long alias → short name returns the name min-width and floor to the short whole width with no operation hidden', () => {
+    const savedScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollWidth');
+    const savedClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    const savedRO = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+    let nameWhole = 120;
+    const isRow = (el: HTMLElement): boolean =>
+      el.className.includes('flex h-full w-full min-w-0');
+    try {
+      Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (this.matches('span.truncate')) return nameWhole;
+          if (isRow(this)) return 200;
+          return 0;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (isRow(this)) return 300;
+          return 0;
+        },
+      });
+      HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement): DOMRect {
+        if (this.getAttribute('data-testid') === 'split-header-0') {
+          return { width: 300, height: 30, top: 0, left: 0, right: 300, bottom: 30, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+        }
+        if (this.matches('span.truncate')) {
+          const width = Math.max(nameWhole, Number.parseFloat(this.style.minWidth) || 0);
+          return { width, height: 12, top: 0, left: 0, right: width, bottom: 12, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+        }
+        return originalRect.call(this);
+      };
+      class FakeResizeObserver {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      }
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+      const longInst = { ...inst('claude'), alias: 'OpenCode reviewer with a long alias' };
+      const base: React.ComponentProps<typeof TerminalSplitPane> = {
+        worktreeId: 'w-4873-r6',
+        splitIndex: 0,
+        cliToolId: 'claude',
+        instanceId: 'claude',
+        instance: longInst,
+        availableInstances: [longInst],
+        onInstanceChange: vi.fn(),
+        onFocus: vi.fn(),
+        terminal: <div>term</div>,
+        footer: <div>footer</div>,
+        onToggleMaximize: vi.fn(),
+      };
+      const { rerender } = render(<TerminalSplitPane {...base} />);
+      const nameLabel = (): HTMLElement =>
+        screen.getByTestId('cli-selector-0').querySelector('span.truncate') as HTMLElement;
+      const wrappers = (): Array<HTMLElement | null | undefined> => [
+        screen.getByTestId('terminal-search-button-0').parentElement?.parentElement,
+        screen.getByTestId('toggle-maximize-0').parentElement?.parentElement,
+      ];
+      expect(nameLabel().style.minWidth).toBe('48px');
+      expect(nameLabel().getAttribute('data-fit-min-width')).toBe('48');
+      for (const wrapper of wrappers()) {
+        expect(wrapper?.className).toContain('contents');
+        expect(wrapper?.className).not.toContain('hidden');
+      }
+
+      nameWhole = 20;
+      const shortInst = { ...inst('claude'), alias: 'C2' };
+      rerender(
+        <TerminalSplitPane
+          {...base}
+          instance={shortInst}
+          availableInstances={[shortInst]}
+        />,
+      );
+      expect(nameLabel().style.minWidth).toBe('20px');
+      expect(nameLabel().getAttribute('data-fit-min-width')).toBe('20');
+      for (const wrapper of wrappers()) {
+        expect(wrapper?.className).toContain('contents');
+        expect(wrapper?.className).not.toContain('hidden');
+      }
+    } finally {
+      if (savedScroll) Object.defineProperty(HTMLElement.prototype, 'scrollWidth', savedScroll);
+      if (savedClient) Object.defineProperty(HTMLElement.prototype, 'clientWidth', savedClient);
+      HTMLElement.prototype.getBoundingClientRect = originalRect;
+      if (savedRO) Object.defineProperty(globalThis, 'ResizeObserver', savedRO);
+      else delete (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+    }
+  });
+});
