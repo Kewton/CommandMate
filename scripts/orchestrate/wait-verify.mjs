@@ -910,10 +910,24 @@ function declaresUnitGate(worktree) {
 function readTaskForCheck(run, cli, taskId, cwd, sleep) {
   for (let attempt = 1; attempt <= START_TASK_ATTEMPTS; attempt++) {
     const task = readTask(run, cli, taskId, cwd);
-    if (task && task.contract && typeof task.contract === 'object') return task;
+    if (task && task.contract && typeof task.contract === 'object' && !Array.isArray(task.contract)) {
+      return task;
+    }
     if (attempt < START_TASK_ATTEMPTS) sleep?.(START_TASK_RETRY_MS);
   }
   return null;
+}
+
+/** Whether the reason has body text: placeholders, parentheses, whitespace and references alone do not count. */
+export function hasUnitReasonBody(why) {
+  if (typeof why !== 'string') return false;
+  const body = why
+    .replace(/（ci-merge\.md 6-1-1）/g, '')
+    .replace(/\(ci-merge\.md 6-1-1\)/g, '')
+    .replace(/ci-merge\.md 6-1-1/g, '')
+    .replace(/[\s\u3000（）()]/g, '')
+    .replace(/<[^>]*>/g, '');
+  return body.length > 0;
 }
 
 /** Whether the goal has its own `【全体の unit】<kind>: <why>` line (optional leading `- `). */
@@ -921,13 +935,7 @@ function goalHasUnitReason(goal) {
   if (typeof goal !== 'string') return false;
   return goal.split('\n').some((line) => {
     const match = UNIT_REASON_LINE.exec(line.trim());
-    if (!match) return false;
-    let why = match[2].trim();
-    why = why.replace(/（ci-merge\.md 6-1-1）/g, '').replace(/\(ci-merge\.md 6-1-1\)/g, '');
-    why = why.replace(/[\s\u3000（）()]/g, '');
-    if (why.length === 0) return false;
-    if (/^<[^>]*>$/.test(why)) return false;
-    return true;
+    return Boolean(match && hasUnitReasonBody(match[2]));
   });
 }
 
@@ -1226,16 +1234,16 @@ export function runVerify(ctx, args, logFile) {
  *
  * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null }}
  */
-function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, error, baselineHasContract }, args, logFile) {
+function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, error }, args, logFile) {
   const notes = [];
   for (let attempt = 1; ; attempt++) {
     // No other heavy run on the machine before this one starts (#4631; heavy-runs.mjs, given only by the entry).
     waitHeavy?.();
     let checkedTask = null;
+    // `--task` の無い道の照合は #4891
     if (o.taskId) {
-      const baselineKnown = baselineHasContract ? baselineHasContract() : true;
-      checkedTask = readTaskForCheck(run, o.cli, o.taskId, cwd, baselineKnown ? sleep : undefined);
-      if (!checkedTask && baselineKnown) {
+      checkedTask = readTaskForCheck(run, o.cli, o.taskId, cwd, sleep);
+      if (!checkedTask) {
         error?.(
           `wait-verify: task ${o.taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
         );
@@ -1244,7 +1252,7 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
     }
     // The environment this verification starts in (#3883 H-8), before the contract check.
     onVerifyStart?.();
-    if (o.taskId && checkedTask) {
+    if (o.taskId) {
       const stopped = taskContractProblem({
         task: checkedTask,
         worktree: o.worktree,
@@ -1529,18 +1537,10 @@ export function main(argv, deps = {}) {
      * rather than stopping (#3633 B). A `--task` the server does not show
      * either is not in the ledger: unwatched, as before.
      */
-    let baselineHasContract = false;
     const takeBaseline = (tasks) => {
       const listed = baselineTask(tasks, instance, o.taskId, started.getTime());
-      if (listed.found || !o.taskId) {
-        if (listed.found && Array.isArray(tasks)) {
-          const own = tasks.find((t) => t?.id === listed.id);
-          baselineHasContract = Boolean(own && own.contract && typeof own.contract === 'object');
-        }
-        return listed;
-      }
+      if (listed.found || !o.taskId) return listed;
       const own = readTask(run, o.cli, o.taskId, cwd);
-      baselineHasContract = Boolean(own && own.contract && typeof own.contract === 'object');
       const createdAt = own ? Date.parse(own.createdAt) : NaN;
       return Number.isFinite(createdAt) ? { id: o.taskId, createdAt, found: true } : listed;
     };
@@ -1614,7 +1614,6 @@ export function main(argv, deps = {}) {
     let verifyEarlier = [];
     const verifyCtx = {
       spawnToLog, run, sleep, now, o, cwd, supersededBy, error, waitHeavy: deps.waitHeavy,
-      baselineHasContract: () => baselineHasContract,
       onVerifyStart: () => {
         env.verify = manifest();
       },

@@ -49,7 +49,7 @@ import YAML from 'yaml';
 import { SECTION_ORDER } from '../changelog-fragments.mjs';
 import { ITEM_PATTERN } from './execution-key.mjs';
 import { classifyChanges } from '../run-related-unit-tests.mjs';
-import { DONE_LINE_VERDICT, doneLineForm, staleCheckoutWarning } from './wait-verify.mjs';
+import { DONE_LINE_VERDICT, doneLineForm, hasUnitReasonBody, staleCheckoutWarning } from './wait-verify.mjs';
 import { MAX_BRACE_EXPANSIONS, expandBraces, hasBalancedBraces, matchesPath, segmentMatches } from './glob-path.mjs';
 import { AREA_PATHS, RISK_AREAS, areasOf, removeSidecar, requireReason, sidecarPath, writeSidecar } from './table-contract.mjs';
 import { sidecarShapeProblem } from './table-judge.mjs';
@@ -342,10 +342,22 @@ function declaresGate(worktree, id) {
 
 /** Whether the scope includes one of the paths that makes `kind: setup` mechanical (ci-merge.md 6-1-1). */
 function scopeCoversUnitSetup(scope) {
+  const hasGlobstarInBraces = (pattern) => {
+    let depth = 0;
+    for (let i = 0; i < pattern.length; i++) {
+      const char = pattern[i];
+      if (char === '{') depth += 1;
+      else if (char === '}') depth = Math.max(0, depth - 1);
+      else if (depth > 0 && char === '*' && pattern[i + 1] === '*') return true;
+    }
+    return false;
+  };
   const covers = (pattern) => {
+    if (pattern.includes('//') || hasGlobstarInBraces(pattern)) return false;
     const alternatives = hasBalancedBraces(pattern) ? expandBraces(pattern) : [pattern];
     if (alternatives === null) return false;
     return alternatives.some((alternative) => {
+      if (alternative.includes('//')) return false;
       const trimmed = alternative.replace(/\/+$/, '');
       if (matchesPath(trimmed, 'tests/setup.ts') || matchesPath(trimmed, 'vitest.config.ts')) return true;
       return positionsAfter(trimmed.split('/'), ['tests', 'helpers']).length > 0;
@@ -573,6 +585,8 @@ export function normalizeConfig(raw, options = {}) {
       const reason = requireReason(why, 'unitReason.why: the reason must be a non-empty string', problems);
       if (reason !== null && /[\r\n]/.test(reason)) {
         problems.push('unitReason.why: the reason must be a single line');
+      } else if (reason !== null && !hasUnitReasonBody(reason)) {
+        problems.push('unitReason.why: the reason needs body text besides placeholders, parentheses, spaces or references');
       } else if (UNIT_REASON_KINDS.includes(kind) && reason !== null) {
         unitReason = { kind, why: reason };
       }

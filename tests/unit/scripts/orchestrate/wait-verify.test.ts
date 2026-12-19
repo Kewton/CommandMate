@@ -67,7 +67,14 @@ afterEach(() => {
 });
 
 type Call = { command: string; args: string[]; opts?: { timeoutMs?: number } };
-type TaskRow = { id: string; cliToolId: string; instanceId: string | null; createdAt: string; status: string };
+type TaskRow = {
+  id: string;
+  cliToolId: string;
+  instanceId: string | null;
+  createdAt: string;
+  status: string;
+  contract?: unknown;
+};
 
 const T0 = Date.UTC(2026, 9, 9, 1, 0);
 const iso = (minute: number) => new Date(T0 + minute * 60_000).toISOString();
@@ -124,6 +131,7 @@ function harness({
   let commitAt = commitMinute;
   let paneIndex = 0;
   let taskList = tasks;
+  let waitSpawned = false;
   let verifyCalls = 0;
   let replyIndex = 0;
   let captureJsonCalls = 0;
@@ -136,6 +144,7 @@ function harness({
     ) => {
       spawned.push({ command, args });
       const isVerify = args[0] === 'verify';
+      if (args[0] === 'wait') waitSpawned = true;
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
       if (!isVerify && tasksDuringWait) {
         // A second contract arrives while the wait runs, and the watch looks.
@@ -189,8 +198,11 @@ function harness({
         return ok(JSON.stringify(taskList));
       }
       if (args[0] === 'task' && args[1] === 'show') {
-        const one = shown[args[2]];
-        return one ? ok(JSON.stringify({ task: one, lastVerificationRun: null })) : { status: 1, stdout: '', stderr: 'Error: task not found' };
+        const one = shown[args[2]] ?? taskList.find((row) => row.id === args[2]);
+        if (!one && !waitSpawned) return { status: 1, stdout: '', stderr: 'Error: task not found' };
+        const found = one ?? task(args[2], -10);
+        const withContract = found.contract === undefined ? { ...found, contract: {} } : found;
+        return ok(JSON.stringify({ task: withContract, lastVerificationRun: null }));
       }
       if (args[0] === 'reply' && args.includes('--since') && !args[args.indexOf('--since') + 1].startsWith('9999')) {
         // #3883 H-6: this task's reply (`reply --since <task start>`); none by default, as for a tool without a transcript reader.
@@ -754,7 +766,9 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
     const h = harness();
     const fakeRun = h.deps.run;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) =>
-      args[0] === 'task' ? { status: 1, stdout: '', stderr: 'server down' } : fakeRun(command, args, opts);
+      args[0] === 'task' && args[1] === 'list'
+        ? { status: 1, stdout: '', stderr: 'server down' }
+        : fakeRun(command, args, opts);
     expect(main(argv(), h.deps)).toBe(0);
   });
 
@@ -763,7 +777,9 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
     const fakeRun = h.deps.run;
     let calls = 0;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) => {
-      if (args[0] === 'task' && ++calls > 1) throw Object.assign(new Error('spawnSync commandmatedev ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      if (args[0] === 'task' && args[1] === 'list' && ++calls > 1) {
+        throw Object.assign(new Error('spawnSync commandmatedev ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      }
       return fakeRun(command, args, opts);
     };
     expect(main(argv(), h.deps)).toBe(0);
@@ -804,7 +820,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
     const fakeRun = h.deps.run;
     let calls = 0;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) =>
-      args[0] === 'task' && ++calls <= times
+      args[0] === 'task' && args[1] === 'list' && ++calls <= times
         ? { status: 1, stdout: '', stderr: 'server busy' }
         : fakeRun(command, args, opts);
   };
