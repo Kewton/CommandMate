@@ -134,6 +134,8 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
       return pass(unitLine('rename', '理由'));
     case 'brace-setup':
     case 'globstar-setup':
+    case 'globstar-mock-api':
+    case 'helper-direct-mock-api':
       return pass(unitLine('setup', 'テストの共通設定を変える'));
     case 'unit-scope-near-miss':
     case 'helpers-old-near-miss':
@@ -200,7 +202,7 @@ function waitObservation(state: string, call: string): WaitObservation {
   if (state === 'mismatch-gates-3923') {
     return mismatch('verify.gates task=["lint","typecheck","unit"] file=["lint","typecheck","unit-related"]');
   }
-  if (state === 'mismatch-scope') {
+  if (state === 'mismatch-scope' || state === 'symlink-worktree-absolute-mismatch') {
     return mismatch('scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/b.ts"],"deny":[]}');
   }
   if (state === 'mismatch-scope-trailing') {
@@ -220,11 +222,14 @@ function waitObservation(state: string, call: string): WaitObservation {
   if (
     state === 'unit-goal-missing' ||
     state === 'omitted-gates-unit-missing' ||
+    state === 'omitted-gates-task-unit-definition' ||
     state === 'goal-marker-only' ||
     state === 'goal-marker-quoted' ||
     state === 'goal-placeholder' ||
     state === 'goal-unknown-kind' ||
-    state === 'goal-empty-why'
+    state === 'goal-empty-why' ||
+    state === 'goal-empty-why-suffixed' ||
+    state === 'goal-why-placeholder'
   ) {
     return s7Stop();
   }
@@ -345,6 +350,87 @@ export function j1Oracle(row: Record<string, unknown>): WaitObservation {
   throw new Error(`unknown J1 path ${path}`);
 }
 
+const J1_SCOPE_MISMATCH = 'scope task={"allow":["src/lib/a.ts"],"deny":[]} file={"allow":["src/lib/b.ts"],"deny":[]}';
+
+/** r2-2: the contract file changes during the manifest taken just before the target start. */
+export function j1ManifestOracle(row: Record<string, unknown>): WaitObservation {
+  return j1Oracle({ path: row.path, outcome: 'changed' });
+}
+
+/** r2-7: the contract file changes during deps.sleep (backoff / busy / mutex wait). */
+export function j1SleepOracle(row: Record<string, unknown>): WaitObservation {
+  const path = row.path as string;
+  const mismatch = [mismatchMessage(J1_SCOPE_MISMATCH)];
+  if (path === 'after-mutex' || path === 'after-reverify') {
+    return {
+      exit: 2,
+      errors: mismatch,
+      spawned: [WAIT_ARGS, VERIFY_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
+  return j1Oracle({ path, outcome: 'changed' });
+}
+
+export interface J1SequenceObservation {
+  spawns: number;
+  prefixes: string[][];
+}
+
+/** J1' (runtime): before every verify spawn the call column is task show → manifest → spawn. */
+export function j1SequenceOracle(row: Record<string, unknown>): J1SequenceObservation {
+  const path = row.path as string;
+  const spawns = path === 'initial' || path === 'after-heavy' ? 1 : 2;
+  return {
+    spawns,
+    prefixes: Array.from({ length: spawns }, () => ['task-show', 'manifest', 'spawn']),
+  };
+}
+
+/** r2-1: task show at the start of the verify, independent of the opening task list. */
+export function taskAcquisitionOracle(row: Record<string, unknown>): WaitObservation {
+  const scenario = row.scenario as string;
+  const mismatch = [mismatchMessage(J1_SCOPE_MISMATCH)];
+  if (scenario === 'list-missing-mismatch') {
+    return {
+      exit: 2,
+      errors: mismatch,
+      spawned: [WAIT_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: null,
+    };
+  }
+  if (scenario === 'list-missing-match') {
+    return {
+      exit: 0,
+      errors: [],
+      spawned: [WAIT_ARGS, VERIFY_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
+  if (scenario === 'contractless-always') {
+    return {
+      exit: 2,
+      errors: [TASK_UNREADABLE_MESSAGE],
+      spawned: [WAIT_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: null,
+    };
+  }
+  if (scenario === 'contractless-recovers') {
+    return {
+      exit: 0,
+      errors: [],
+      spawned: [WAIT_ARGS, VERIFY_ARGS],
+      taskShowArgs: [TASK_SHOW_ARGS, TASK_SHOW_ARGS],
+      verifyTaskArg: WAIT_TASK_ID,
+    };
+  }
+  throw new Error(`unknown task acquisition scenario ${scenario}`);
+}
+
 // ----------------------------------------------------------------------------- invariants and docs
 
 export const DOC_GENERATION_LINE =
@@ -379,6 +465,10 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       return { generationLines: [DOC_GENERATION_LINE], waitVerifyLines: [DOC_WAIT_VERIFY_LINE] };
     case 'J2':
       return { missing: [], unitReason: 'present', sixOneOne: 'present', size: '<=107974' };
+    case "J2'":
+      return { missingConditions: [], missingHand: [], size: '<=118000' };
+    case 'J1-STATIC':
+      return { waitSpawns: 1, verifySpawns: 1, verifySpawnFunctions: 1 };
     case 'WORK-PLAN':
       return {
         blocks: 1,
@@ -390,6 +480,8 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
         unitLine: { kind: 'setup', why: 'nonempty' },
         criterion: 'present',
       };
+    case 'WORK-PLAN-SCOPE':
+      return { scopeAllow: ['tests/setup.ts'] };
     default:
       throw new Error(`unknown invariant ${String(row.invariant)}`);
   }

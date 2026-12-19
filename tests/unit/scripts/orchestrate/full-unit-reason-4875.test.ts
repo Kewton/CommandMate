@@ -21,7 +21,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import ts from 'typescript';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
   ContractConfigError,
@@ -32,12 +33,17 @@ import {
 import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import {
   type ContractObservation,
+  type J1SequenceObservation,
   type WaitObservation,
   contractOracle,
   edgeContractOracle,
   incidentOracle,
   invariantOracle,
+  j1ManifestOracle,
   j1Oracle,
+  j1SequenceOracle,
+  j1SleepOracle,
+  taskAcquisitionOracle,
   waitOracle,
 } from './full-unit-reason-4875.oracle';
 import { parseTaskContract } from '@/lib/tasks/contract-parser';
@@ -257,6 +263,18 @@ const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
     gates: ['lint', 'typecheck', 'unit'],
     unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
   },
+  'globstar-mock-api': {
+    ...CONTRACT_BASE,
+    scope: ['tests/**/mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helper-direct-mock-api': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers/mock-api.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
   'unit-scope-near-miss': {
     ...CONTRACT_BASE,
     scope: ['tests/unit/**'],
@@ -313,6 +331,9 @@ const GOAL_MARKER_QUOTED = `${GOAL_PLAIN}\n\n規則の「【全体の unit】」
 const GOAL_PLACEHOLDER = `${GOAL_PLAIN}\n\n【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）\n`;
 const GOAL_UNKNOWN_KIND = `${GOAL_PLAIN}\n\n【全体の unit】other: 理由（ci-merge.md 6-1-1）\n`;
 const GOAL_EMPTY_WHY = `${GOAL_PLAIN}\n\n【全体の unit】setup: \n`;
+const GOAL_EMPTY_WHY_SUFFIXED = `${GOAL_PLAIN}\n\n【全体の unit】setup: （ci-merge.md 6-1-1）\n`;
+const GOAL_WHY_PLACEHOLDER = `${GOAL_PLAIN}\n\n【全体の unit】setup: <why>（ci-merge.md 6-1-1）\n`;
+const GOAL_FULLWIDTH_SPACE_WHY = `${GOAL_PLAIN}\n\n【全体の unit】setup:\u3000テストの共通設定を変える\n`;
 const VERIFY_YAML_WITH_UNIT = JSON.stringify({
   version: 1,
   gates: [
@@ -344,6 +365,7 @@ function waitFixture(state: string): WaitFixture {
   let yamlScope: { allow: string[]; deny: string[] } = baseScope;
   let verifyYamlText: string | null = null;
   let symlink: { kind: 'file' | 'parent'; outsideYaml: string } | null = null;
+  let gateDefinitions: Array<Record<string, unknown>> = [];
 
   if (state === 'consistent-unit-goal-present') {
     gates = ['lint', 'typecheck', 'unit'];
@@ -373,10 +395,26 @@ function waitFixture(state: string): WaitFixture {
     gates = ['lint', 'typecheck', 'unit'];
     goal = GOAL_EMPTY_WHY;
     yamlGates = gates;
+  } else if (state === 'goal-empty-why-suffixed') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_EMPTY_WHY_SUFFIXED;
+    yamlGates = gates;
+  } else if (state === 'goal-why-placeholder') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_WHY_PLACEHOLDER;
+    yamlGates = gates;
+  } else if (state === 'goal-fullwidth-space-why') {
+    gates = ['lint', 'typecheck', 'unit'];
+    goal = GOAL_FULLWIDTH_SPACE_WHY;
+    yamlGates = gates;
   } else if (state === 'mismatch-gates-3923') {
     gates = ['lint', 'typecheck', 'unit'];
     yamlGates = ['lint', 'typecheck', 'unit-related'];
-  } else if (state === 'mismatch-scope') {
+  } else if (
+    state === 'mismatch-scope' ||
+    state === 'symlink-worktree-absolute-mismatch' ||
+    state === 'list-missing-mismatch'
+  ) {
     yamlScope = { allow: ['src/lib/b.ts'], deny: [] };
   } else if (state === 'mismatch-scope-trailing') {
     yamlScope = { allow: ['src/lib/a.ts '], deny: [] };
@@ -403,6 +441,11 @@ function waitFixture(state: string): WaitFixture {
     gates = null;
     yamlGates = null;
     verifyYamlText = VERIFY_YAML_NO_UNIT;
+  } else if (state === 'omitted-gates-task-unit-definition') {
+    gates = null;
+    yamlGates = null;
+    verifyYamlText = VERIFY_YAML_NO_UNIT;
+    gateDefinitions = [{ id: 'unit', command: 'true', timeoutSec: 5400 }];
   } else if (state === 'empty-gates-vs-omitted') {
     gates = [];
     yamlGates = null;
@@ -455,7 +498,7 @@ function waitFixture(state: string): WaitFixture {
       title: 'Issue #4875: t',
       goal,
       scope: taskScope,
-      verify: { gates, gateDefinitions: [] },
+      verify: { gates, gateDefinitions },
       autoYes: { mode: null, allowPromptTypes: [], denyPatterns: [] },
       success: { requireWorkEvidence: true, requireCommit: true, requireScopeClean: true },
     },
@@ -473,14 +516,21 @@ function waitFixture(state: string): WaitFixture {
 
 function runWaitScenario(state: string, withTask: boolean): WaitObservation {
   const dir = tempDir('cm-full-unit-4875-');
-  const worktree = path.join(dir, 'wt');
+  const realWorktree = path.join(dir, 'wt');
   const runDir = path.join(dir, 'runs');
   const home = path.join(dir, 'home');
-  fs.mkdirSync(path.join(worktree, '.commandmate'), { recursive: true });
+  fs.mkdirSync(path.join(realWorktree, '.commandmate'), { recursive: true });
   fs.mkdirSync(runDir, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
 
   const fixture = waitFixture(state);
+  let worktree = realWorktree;
+  if (state === 'symlink-worktree-absolute-mismatch' || state === 'symlink-worktree-absolute-match') {
+    const alias = path.join(dir, 'wt-alias');
+    fs.symlinkSync(realWorktree, alias, 'dir');
+    worktree = alias;
+    fixture.task.contractPath = path.join(alias, '.commandmate', 'tasks', 'issue-4875.yaml');
+  }
   if (fixture.symlink) {
     if (fixture.symlink.kind === 'file') {
       fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
@@ -506,6 +556,11 @@ function runWaitScenario(state: string, withTask: boolean): WaitObservation {
   const spawned: string[][] = [];
   const taskShowArgs: string[][] = [];
   const task = fixture.task;
+  const contractlessTask = () => {
+    const copy = { ...task };
+    delete copy.contract;
+    return copy;
+  };
 
   const deps = {
     spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
@@ -523,7 +578,9 @@ function runWaitScenario(state: string, withTask: boolean): WaitObservation {
         if (sub[0] === 'status') return ok('');
         throw new Error(`unexpected git ${sub.join(' ')}`);
       }
-      if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([task]));
+      if (args[0] === 'task' && args[1] === 'list') {
+        return ok(JSON.stringify(state === 'list-missing-mismatch' || state === 'list-missing-match' ? [] : [task]));
+      }
       if (args[0] === 'task' && args[1] === 'show') {
         taskShowArgs.push(args);
         if (state === 'task-show-fail') return { status: 1, stdout: '', stderr: 'Error: task not found' };
@@ -533,6 +590,16 @@ function runWaitScenario(state: string, withTask: boolean): WaitObservation {
         }
         if (state === 'task-show-recovers' && taskShowArgs.length === 1) {
           return { status: 1, stdout: '', stderr: 'HTTP 503' };
+        }
+        if (state === 'list-missing-mismatch' || state === 'list-missing-match') {
+          if (taskShowArgs.length === 1) return { status: 1, stdout: '', stderr: 'Error: task not found' };
+          return ok(JSON.stringify({ task, lastVerificationRun: null }));
+        }
+        if (state === 'contractless-always') {
+          return ok(JSON.stringify({ task: contractlessTask(), lastVerificationRun: null }));
+        }
+        if (state === 'contractless-recovers' && taskShowArgs.length === 1) {
+          return ok(JSON.stringify({ task: contractlessTask(), lastVerificationRun: null }));
         }
         return ok(JSON.stringify({ task, lastVerificationRun: null }));
       }
@@ -616,6 +683,12 @@ defineTableTest<WaitObservation>({
         'task-show-bad-json',
         'task-show-id-mismatch',
         'task-show-recovers',
+        'omitted-gates-task-unit-definition',
+        'goal-empty-why-suffixed',
+        'goal-why-placeholder',
+        'goal-fullwidth-space-why',
+        'symlink-worktree-absolute-mismatch',
+        'symlink-worktree-absolute-match',
       ],
       neutral: 'consistent-unit-related',
       alike: [
@@ -631,12 +704,32 @@ defineTableTest<WaitObservation>({
           value: 'goal-valid-no-dash',
           reason: 'positive control: the reason line without a leading dash passes',
         },
+        {
+          value: 'goal-fullwidth-space-why',
+          reason: 'positive control: a fullwidth space after the colon still leaves the reason text',
+        },
+        {
+          value: 'symlink-worktree-absolute-match',
+          reason: 'positive control: an absolute contractPath under the worktree alias is compared and matches',
+        },
       ],
     },
     call: { values: ['with-task', 'without-task'], neutral: 'with-task' },
   },
   oracle: waitOracle,
   run: (row: TableRow) => runWaitScenario(row.taskState as string, row.call === 'with-task'),
+});
+
+defineTableTest<WaitObservation>({
+  name: 'r2-1 task show at the verify start, independent of the opening list',
+  axes: {
+    scenario: {
+      values: ['list-missing-mismatch', 'list-missing-match', 'contractless-always', 'contractless-recovers'],
+      neutral: 'list-missing-mismatch',
+    },
+  },
+  oracle: taskAcquisitionOracle,
+  run: (row: TableRow) => runWaitScenario(row.scenario as string, true),
 });
 
 const BUSY_LOG =
@@ -666,8 +759,21 @@ const MUTEX_RUN_VIEW = {
   ],
 };
 
+interface J1RunOptions {
+  changed?: boolean;
+  manifestMutateAt?: number;
+  sleepMutate?: 'list-backoff' | 'busy' | 'task-show';
+  trackEvents?: boolean;
+}
+
+interface J1RunResult {
+  observation: WaitObservation;
+  events: string[];
+}
+
 /** J1: one run through one of the five paths that start `verify --task`. */
-function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
+function runJ1Case(pathName: string, options: J1RunOptions = {}): J1RunResult {
+  const changed = options.changed ?? false;
   const dir = tempDir('cm-full-unit-4875-j1-');
   const worktree = path.join(dir, 'wt');
   const runDir = path.join(dir, 'runs');
@@ -714,20 +820,29 @@ function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
   const errors: string[] = [];
   const spawned: string[][] = [];
   const taskShowArgs: string[][] = [];
+  const events: string[] = [];
+  const track = (tag: string) => {
+    if (options.trackEvents) events.push(tag);
+  };
   let clock = T0;
   let verifySpawns = 0;
   let gitLogCalls = 0;
+  let listCalls = 0;
+  let busyRunPolls = 0;
   let mutatedDuringHeavy = false;
+  let sleepMutated = false;
 
   const deps = {
     spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
       spawned.push(args);
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
       if (args[0] === 'wait') {
+        track('wait');
         fs.writeFileSync(logFile, WAIT_LOG);
         if (pathName === 'initial' && changed) mutate();
         return 0;
       }
+      track('spawn');
       verifySpawns += 1;
       clock = Math.max(clock, T0 + verifySpawns * 10 * 60_000);
       if (pathName === 'after-409' && verifySpawns === 1) {
@@ -750,6 +865,15 @@ function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
     },
     run: (command: string, args: string[]) => {
       const ok = (stdout: string) => ({ status: 0, stdout, stderr: '' });
+      const runTag =
+        args[0] === 'task' && args[1] === 'show'
+          ? 'task-show'
+          : args[0] === 'task' && args[1] === 'list'
+            ? 'task-list'
+            : args[0] === 'verify' && args[1] === 'show'
+              ? 'verify-show'
+              : `run:${args[0]}`;
+      track(runTag);
       if (command === 'git') {
         const sub = args.slice(2);
         if (sub[0] === 'rev-parse') return ok(`${HEAD}\n`);
@@ -760,9 +884,18 @@ function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
         if (sub[0] === 'status') return ok('');
         throw new Error(`unexpected git ${sub.join(' ')}`);
       }
-      if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([task]));
+      if (args[0] === 'task' && args[1] === 'list') {
+        listCalls += 1;
+        if (options.sleepMutate === 'list-backoff' && listCalls === 1) {
+          return { status: 1, stdout: '', stderr: 'HTTP 503' };
+        }
+        return ok(JSON.stringify([task]));
+      }
       if (args[0] === 'task' && args[1] === 'show') {
         taskShowArgs.push(args);
+        if (options.sleepMutate === 'task-show' && taskShowArgs.length === 2) {
+          return { status: 1, stdout: '', stderr: 'HTTP 503' };
+        }
         return ok(JSON.stringify({ task, lastVerificationRun: null }));
       }
       if (args[0] === 'capture' && args.includes('--json')) {
@@ -771,6 +904,12 @@ function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
       if (args[0] === 'auto-yes') return ok('');
       if (args[0] === 'verify' && args[1] === 'show') {
         const id = Number(args[2]);
+        if (options.sleepMutate === 'busy' && id === 7) {
+          busyRunPolls += 1;
+          if (busyRunPolls === 1) {
+            return ok(JSON.stringify({ run: { id: 7, worktreeId: 'wt-1', status: 'running', startedAt: iso(5) } }));
+          }
+        }
         if (id === 12 && pathName === 'after-mutex') return ok(JSON.stringify({ run: MUTEX_RUN_VIEW }));
         return ok(
           JSON.stringify({
@@ -781,12 +920,19 @@ function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
       throw new Error(`unexpected ${command} ${args.join(' ')}`);
     },
     resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
-    sleep: () => {},
+    sleep: () => {
+      track('sleep');
+      if (options.sleepMutate && !sleepMutated) {
+        sleepMutated = true;
+        mutate();
+      }
+    },
     now: () => new Date(clock),
     home,
     log: () => {},
     error: (line: string) => errors.push(line),
     waitHeavy: () => {
+      track('heavy');
       if (pathName === 'after-heavy' && changed && !mutatedDuringHeavy) {
         mutatedDuringHeavy = true;
         mutate();
@@ -794,33 +940,69 @@ function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
     },
   };
 
-  const exit = waitVerifyMain(
-    [
-      '--run-dir',
-      runDir,
-      '--issues',
-      '4875',
-      '--issue',
-      '4875',
-      '--wt',
-      'wt-1',
-      '--worktree',
-      worktree,
-      '--instance',
-      'claude',
-      '--task',
-      WAIT_TASK_ID,
-    ],
-    deps
-  );
+  const manifestFile = path.join(home, '.claude', 'settings.json');
+  let manifestCalls = 0;
+  const realReadFileSync = fs.readFileSync;
+  let spy: { mockRestore: () => void } | null = null;
+  if (options.trackEvents || options.manifestMutateAt !== undefined) {
+    spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (String(file) === manifestFile) {
+        manifestCalls += 1;
+        track('manifest');
+        if (options.manifestMutateAt === manifestCalls) mutate();
+      }
+      return (realReadFileSync as (...args: unknown[]) => unknown).call(fs, file, ...rest);
+    }) as typeof fs.readFileSync);
+  }
+
+  let exit: number;
+  try {
+    exit = waitVerifyMain(
+      [
+        '--run-dir',
+        runDir,
+        '--issues',
+        '4875',
+        '--issue',
+        '4875',
+        '--wt',
+        'wt-1',
+        '--worktree',
+        worktree,
+        '--instance',
+        'claude',
+        '--task',
+        WAIT_TASK_ID,
+      ],
+      deps
+    );
+  } finally {
+    spy?.mockRestore();
+  }
   const verifyArgs = spawned.find((args) => args[0] === 'verify') ?? null;
   const taskFlag = verifyArgs === null ? -1 : verifyArgs.indexOf('--task');
   return {
-    exit,
-    errors,
-    spawned,
-    taskShowArgs,
-    verifyTaskArg: taskFlag === -1 ? null : verifyArgs?.[taskFlag + 1] ?? null,
+    observation: {
+      exit,
+      errors,
+      spawned,
+      taskShowArgs,
+      verifyTaskArg: taskFlag === -1 ? null : verifyArgs?.[taskFlag + 1] ?? null,
+    },
+    events,
+  };
+}
+
+function runJ1Scenario(pathName: string, changed: boolean): WaitObservation {
+  return runJ1Case(pathName, { changed }).observation;
+}
+
+function runJ1Sequence(pathName: string): J1SequenceObservation {
+  const { events } = runJ1Case(pathName, { trackEvents: true });
+  const spawnIndexes = events.flatMap((event, index) => (event === 'spawn' ? [index] : []));
+  return {
+    spawns: spawnIndexes.length,
+    prefixes: spawnIndexes.map((index) => events.slice(Math.max(0, index - 2), index + 1)),
   };
 }
 
@@ -841,6 +1023,69 @@ defineTableTest<WaitObservation>({
   },
   oracle: j1Oracle,
   run: (row: TableRow) => runJ1Scenario(row.path as string, row.outcome === 'changed'),
+});
+
+defineTableTest<WaitObservation>({
+  name: "r2-2 the contract file changes during the manifest taken before the start",
+  axes: {
+    path: {
+      values: ['initial', 'after-heavy', 'after-409', 'after-mutex', 'after-reverify'],
+      neutral: 'initial',
+      alike: [
+        {
+          value: 'after-heavy',
+          reason: 'same observation as initial; the manifest before the first start is the same turn',
+        },
+      ],
+    },
+  },
+  oracle: j1ManifestOracle,
+  run: (row: TableRow) => {
+    const pathName = row.path as string;
+    return runJ1Case(pathName, { manifestMutateAt: pathName === 'initial' || pathName === 'after-heavy' ? 2 : 3 })
+      .observation;
+  },
+});
+
+defineTableTest<WaitObservation>({
+  name: 'r2-7 the contract file changes during deps.sleep before the start',
+  axes: {
+    path: {
+      values: ['initial', 'after-heavy', 'after-409', 'after-mutex', 'after-reverify'],
+      neutral: 'initial',
+      alike: [
+        {
+          value: 'after-heavy',
+          reason: 'same observation as initial; the backoff sleep happens during the opening list read',
+        },
+      ],
+    },
+  },
+  oracle: j1SleepOracle,
+  run: (row: TableRow) => {
+    const pathName = row.path as string;
+    const sleepMutate =
+      pathName === 'after-409' ? 'busy' : pathName === 'after-mutex' || pathName === 'after-reverify' ? 'task-show' : 'list-backoff';
+    return runJ1Case(pathName, { sleepMutate }).observation;
+  },
+});
+
+defineTableTest<J1SequenceObservation>({
+  name: "J1' every verify spawn is immediately preceded by task show then manifest",
+  axes: {
+    path: {
+      values: ['initial', 'after-heavy', 'after-409', 'after-mutex', 'after-reverify'],
+      neutral: 'initial',
+      alike: [
+        {
+          value: 'after-heavy',
+          reason: 'same spawn count and prefix as initial',
+        },
+      ],
+    },
+  },
+  oracle: j1SequenceOracle,
+  run: (row: TableRow) => runJ1Sequence(row.path as string),
 });
 
 // ----------------------------------------------------------------------------- invariants and docs
@@ -870,7 +1115,41 @@ function ciMergeSection(): string[] {
   return end === -1 ? rest : rest.slice(0, end);
 }
 
-/** J2: the rule sentence keeps the original words and names unitReason/6-1-1 within the byte cap. */
+/**
+ * r2-6 / J2': extract the condition words from the canonical ci-merge.md 6-1-1
+ * section (lines 78-80). 「など」 and 「ci-merge.md 6-1-1」 are not drawn from
+ * those three sentences, so they are the hand list (ci-merge.md heading line 73
+ * and the 3-condition intro line 75-76).
+ */
+function ciMergeConditionWords(): string[] {
+  const section = ciMergeSection();
+  const intro = section.findIndex((line) => line.includes('次の変更に限る:'));
+  if (intro === -1) throw new Error('ci-merge.md 6-1-1 has no 次の変更に限る:');
+  const bullets: string[] = [];
+  for (let i = 1; intro + i < section.length && bullets.length < 3; i++) {
+    const line = section[intro + i];
+    if (line.startsWith('- ')) bullets.push(line.slice(2));
+  }
+  if (bullets.length !== 3) throw new Error('ci-merge.md 6-1-1 does not have 3 condition bullets');
+  const clean = bullets.map((line) => line.replace(/（[^）]*）/g, '').replace(/\*\*/g, '').trim());
+  const setup = clean[0].replace(/を変える.*$/, '');
+  const [renamePart = '', relationPart = ''] = clean[1].split('で、');
+  const relation = relationPart.replace(/が変わる$/, '');
+  const meaning = clean[2].replace(/を変える.*$/, '').replace(/^多くのモジュールが読む/, '');
+  const splitWords = (text: string) =>
+    text
+      .split(/[・、\s]+/)
+      .map((word) => word.trim())
+      .filter(Boolean);
+  const relationWords = [...relation.matchAll(/[A-Za-z][A-Za-z0-9_-]*|[一-龠]{2,}/g)].map((match) => match[0]);
+  const meaningWords = meaning
+    .split(/[・の]+/)
+    .map((word) => word.trim())
+    .filter(Boolean);
+  return [...new Set([...splitWords(setup), ...splitWords(renamePart), ...relationWords, ...meaningWords])];
+}
+
+/** J2': the rule sentence contains the canonical condition words and the hand list. */
 function orchestrateDocObservation(): unknown {
   const file = path.join(REPO, '.claude/commands/orchestrate.md');
   const text = fs.readFileSync(file, 'utf8');
@@ -884,21 +1163,69 @@ function orchestrateDocObservation(): unknown {
     const end = endRel === -1 ? text.length : idx + endRel;
     sentence = text.slice(start, end).replace(/\s*\n\s*/g, ' ').trim();
   }
-  const required = [
-    'テストの共通設定・ヘルパーの変更',
-    '広い',
-    'rename',
-    'テスト全体',
-    '`gates: [lint, typecheck, unit]`',
-    '#2639',
-  ];
+  const conditionWords = ciMergeConditionWords();
+  const handWords = ['など', 'ci-merge.md 6-1-1'];
   const size = fs.statSync(file).size;
   return {
-    missing: required.filter((word) => !sentence.includes(word)),
-    unitReason: sentence.includes('unitReason') ? 'present' : 'missing',
-    sixOneOne: sentence.includes('6-1-1') ? 'present' : 'missing',
-    size: size <= 107974 ? '<=107974' : String(size),
+    missingConditions: conditionWords.filter((word) => !sentence.includes(word)),
+    missingHand: handWords.filter((word) => !sentence.includes(word)),
+    size: size <= 118000 ? '<=118000' : String(size),
   };
+}
+
+/** J1' (static): one verify-spawning call site in wait-verify.mjs, distinct from the wait spawn. */
+function waitVerifySpawnSitesObservation(): unknown {
+  const source = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
+  const sf = ts.createSourceFile('wait-verify.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const waitVariables = new Set<string>();
+  const collectWaitVariables = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      ts.isArrayLiteralExpression(node.initializer)
+    ) {
+      const first = node.initializer.elements[0];
+      if (first && ts.isStringLiteral(first) && first.text === 'wait') waitVariables.add(node.name.text);
+    }
+    ts.forEachChild(node, collectWaitVariables);
+  };
+  collectWaitVariables(sf);
+  const isWaitArg = (expr: ts.Expression): boolean => {
+    if (ts.isArrayLiteralExpression(expr)) {
+      const first = expr.elements[0];
+      return Boolean(first && ts.isStringLiteral(first) && first.text === 'wait');
+    }
+    return ts.isIdentifier(expr) && waitVariables.has(expr.text);
+  };
+  const verifySpawnFunctions = new Set<string>();
+  let waitSpawns = 0;
+  let verifySpawns = 0;
+  const visit = (node: ts.Node, functions: string[]): void => {
+    let names = functions;
+    if (ts.isFunctionDeclaration(node) && node.name) names = [...functions, node.name.text];
+    else if ((ts.isFunctionExpression(node) || ts.isArrowFunction(node)) && node.name) {
+      names = [...functions, node.name.text];
+    }
+    if (ts.isCallExpression(node)) {
+      let callee = '';
+      if (ts.isIdentifier(node.expression)) callee = node.expression.text;
+      else if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.name)) {
+        callee = node.expression.name.text;
+      }
+      if (callee === 'spawnToLog' || callee === 'defaultSpawnToLog') {
+        const second = node.arguments[1];
+        if (second && isWaitArg(second)) waitSpawns += 1;
+        else {
+          verifySpawns += 1;
+          verifySpawnFunctions.add([...names].reverse()[0] ?? '<anonymous>');
+        }
+      }
+    }
+    ts.forEachChild(node, (child) => visit(child, names));
+  };
+  visit(sf, []);
+  return { waitSpawns, verifySpawns, verifySpawnFunctions: verifySpawnFunctions.size };
 }
 
 function scopeCoversSetupSpec(scope: string[]): boolean {
@@ -948,6 +1275,17 @@ function workPlanExampleObservation(): unknown {
     unitLine,
     criterion,
   };
+}
+
+/** r2-8: the work-plan example's scope is tests/setup.ts only. */
+function workPlanScopeObservation(): unknown {
+  const source = fs.readFileSync(path.join(REPO, '.claude/commands/work-plan.md'), 'utf8');
+  const blocks = [...source.matchAll(/^```yaml\n([\s\S]*?)^```/gm)].map((match) => match[1]);
+  try {
+    return { scopeAllow: parseTaskContract(blocks[0] ?? '', '.claude/commands/work-plan.md').scope.allow };
+  } catch {
+    return { scopeAllow: null };
+  }
 }
 
 function runInvariant(invariant: string): unknown {
@@ -1032,16 +1370,18 @@ function runInvariant(invariant: string): unknown {
       ),
     };
   }
-  if (invariant === 'J2') return orchestrateDocObservation();
+  if (invariant === "J2'") return orchestrateDocObservation();
+  if (invariant === 'J1-STATIC') return waitVerifySpawnSitesObservation();
   if (invariant === 'WORK-PLAN') return workPlanExampleObservation();
+  if (invariant === 'WORK-PLAN-SCOPE') return workPlanScopeObservation();
   throw new Error(`unknown invariant ${invariant}`);
 }
 
 defineTableTest<unknown>({
-  name: 'I1〜I5, S9, J2 and the work-plan example',
+  name: "I1〜I5, S9, J1', J2', J1 static and the work-plan example",
   axes: {
     invariant: {
-      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', 'J2', 'WORK-PLAN'],
+      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2'", 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
       neutral: 'I1',
     },
   },
