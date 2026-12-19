@@ -143,6 +143,8 @@ describe('[#4615 手順 1] a draft that could not be read at the switch is never
           it(`store=${store} read throws ${times} | A="${aText}" | person=${person}`, async () => {
             const r = await runRow(times, aText, store, person);
             // The fault fired as the row names it (always: the restore's reads and the save's read again too).
+            // These counts are the number of reads in this implementation (the restore reads B twice: the fold of
+            // the keys of before, then the value), not a contract of their own.
             if (times === 'always') expect(r.thrown).toBeGreaterThanOrEqual(3);
             else expect(r.thrown).toBe(times);
             // At the switch: B's text, or nothing with the notice — never A's text, never a silent empty.
@@ -207,5 +209,19 @@ describe('[#4615 手順 1] a draft that could not be read at the switch is never
     await settle(600);
     expect(rawStore().get(VALUE_B)).toBe(draftValue({ text: B_TEXT }));
     expect(storedB()).toEqual(B_KEPT);
+  });
+
+  it('positive control (c): no fault — the person empties the shown draft, and it goes after 500 ms', async () => {
+    window.localStorage.setItem(VALUE_B, draftValue({ text: B_TEXT }));
+    window.localStorage.setItem(getDraftValueKey(KEY_A), draftValue({ text: 'a text' }));
+    const view = render(<Composer instance={A} />);
+    await settle();
+    view.rerender(<Composer instance={B} />);
+    await settle();
+    expect(getTextarea().value).toBe(B_TEXT);
+    fireEvent.change(getTextarea(), { target: { value: 'x' } });
+    fireEvent.change(getTextarea(), { target: { value: '' } });
+    await settle(600);
+    expect(storedB()).toEqual(B_GONE);
   });
 });
