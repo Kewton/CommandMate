@@ -6,9 +6,9 @@
  * The table's generation sources (high-risk table rule):
  * - `src/lib/drafts/message-draft.ts` `writeRetarget`'s replacement ops: `save` (with a text) and `sent`.
  * - `src/components/worktree/MessageInput.tsx`'s call points of `saveHeldDraft(`, `releaseSentTags(` and
- *   `clearStoredDraft(` (and Issue #4877 r2: `writeDraftSave(`). The count is read from the source
- *   (comments stripped): current counts are saveHeldDraft 4, releaseSentTags 2, clearStoredDraft 2,
- *   writeDraftSave 2. A new call point turns the static test red.
+ *   `clearStoredDraft(`. The count is read from the source (comments stripped): current counts are
+ *   saveHeldDraft 6, releaseSentTags 2, clearStoredDraft 2, writeDraftSave 0, writeDraftText 0.
+ *   A new call point turns the static test red.
  *
  * Rows: road {W1 no change, W1 change, W2 no change, W2 change, W7} × other tab {none, non-empty O written
  * raw with no event, the same O with a `storage` event, emptied (release), mark only with the same text,
