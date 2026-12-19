@@ -164,33 +164,56 @@ const NOTE_CHIP_MIN_WIDTH = 19;
  */
 export function applyReadableFloor(el: HTMLElement, capPx: number | null): void {
   if (capPx === null || !Number.isFinite(capPx) || capPx <= 0) {
-    el.style.minWidth = '';
+    el.style.removeProperty('min-width');
     return;
   }
-  const savedCssText = el.style.cssText;
+  const savedMinWidth = el.style.getPropertyValue('min-width');
+  const savedMinWidthPriority = el.style.getPropertyPriority('min-width');
+  const savedWhiteSpace = el.style.getPropertyValue('white-space');
+  const savedWhiteSpacePriority = el.style.getPropertyPriority('white-space');
+  const savedOverflowWrap = el.style.getPropertyValue('overflow-wrap');
+  const savedOverflowWrapPriority = el.style.getPropertyPriority('overflow-wrap');
+  const savedDisplay = el.style.getPropertyValue('display');
+  const savedDisplayPriority = el.style.getPropertyPriority('display');
+  const savedLineClamp = el.style.getPropertyValue('-webkit-line-clamp');
+  const savedLineClampPriority = el.style.getPropertyPriority('-webkit-line-clamp');
+  const savedBoxOrient = el.style.getPropertyValue('-webkit-box-orient');
+  const savedBoxOrientPriority = el.style.getPropertyPriority('-webkit-box-orient');
   const fitBox =
-    el.style.display === '-webkit-box' ||
-    el.style.getPropertyValue('-webkit-line-clamp') !== '' ||
-    el.style.getPropertyValue('-webkit-box-orient') !== '';
+    savedDisplay === '-webkit-box' ||
+    savedLineClamp !== '' ||
+    savedBoxOrient !== '';
   let whole = 0;
   try {
     // Remove everything the hook (or the title-bar fit style) wrote before
     // measuring, so the floor comes from the current content's whole width.
-    el.style.minWidth = '';
-    el.style.whiteSpace = 'nowrap';
-    el.style.overflowWrap = 'normal';
+    // Override each known declaration in place with its string name so the
+    // declaration order stays intact.
+    el.style.setProperty('min-width', '0px');
+    el.style.setProperty('white-space', 'nowrap');
+    el.style.setProperty('overflow-wrap', 'normal');
     if (fitBox) {
-      el.style.display = 'block';
-      el.style.removeProperty('-webkit-line-clamp');
-      el.style.removeProperty('-webkit-box-orient');
+      el.style.setProperty('display', 'block');
+      el.style.setProperty('-webkit-line-clamp', 'none');
+      el.style.setProperty('-webkit-box-orient', 'horizontal');
     }
     whole = el.scrollWidth;
   } finally {
-    // Restore the exact declaration order. Assigning cssText records a style
-    // attribute mutation even when the restored text is identical; it is not
-    // "no DOM change" (this hook's own MO does not watch attributes, but an
-    // attribute observer would see it).
-    el.style.cssText = savedCssText;
+    // Restore each of the six names with its saved value and priority.
+    // setProperty still records a style attribute mutation even when the
+    // value is unchanged (this hook's own MO does not watch attributes).
+    if (savedMinWidth === '') el.style.removeProperty('min-width');
+    else el.style.setProperty('min-width', savedMinWidth, savedMinWidthPriority);
+    if (savedWhiteSpace === '') el.style.removeProperty('white-space');
+    else el.style.setProperty('white-space', savedWhiteSpace, savedWhiteSpacePriority);
+    if (savedOverflowWrap === '') el.style.removeProperty('overflow-wrap');
+    else el.style.setProperty('overflow-wrap', savedOverflowWrap, savedOverflowWrapPriority);
+    if (savedDisplay === '') el.style.removeProperty('display');
+    else el.style.setProperty('display', savedDisplay, savedDisplayPriority);
+    if (savedLineClamp === '') el.style.removeProperty('-webkit-line-clamp');
+    else el.style.setProperty('-webkit-line-clamp', savedLineClamp, savedLineClampPriority);
+    if (savedBoxOrient === '') el.style.removeProperty('-webkit-box-orient');
+    else el.style.setProperty('-webkit-box-orient', savedBoxOrient, savedBoxOrientPriority);
   }
   // Only an unlaid-out element (hidden operation / hidden maximized pane:
   // no client rects and no bounding box) keeps the readable cap. A visible
@@ -205,7 +228,7 @@ export function applyReadableFloor(el: HTMLElement, capPx: number | null): void 
   const measured = unlaidOut ? capPx : whole;
   const floor = Math.max(0, Math.min(measured, capPx));
   el.setAttribute(FIT_MIN_WIDTH_ATTR, String(floor));
-  el.style.minWidth = `${floor}px`;
+  el.style.setProperty('min-width', `${floor}px`);
 }
 
 /**

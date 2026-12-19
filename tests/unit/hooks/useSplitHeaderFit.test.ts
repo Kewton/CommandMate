@@ -862,3 +862,67 @@ describe('[#4873 r7] font-only and DOM-only content changes', () => {
   });
 });
 
+/**
+ * Issue #4873 r8 (verify 3944 / #4424 guard disposition): applyReadableFloor
+ * changes only the six named style properties, each by a literal string name.
+ * It must not assign cssText or pass a variable name to setProperty /
+ * removeProperty.
+ */
+describe('[#4873 r8] applyReadableFloor writes only six literal style names', () => {
+  it('allows only the six string names, with no cssText and no variable-name style calls', () => {
+    const six = [
+      'min-width',
+      'white-space',
+      'overflow-wrap',
+      'display',
+      '-webkit-line-clamp',
+      '-webkit-box-orient',
+    ];
+    const allowed = new Set(six);
+    const sourceText = readFileSync(resolve(process.cwd(), 'src/hooks/useSplitHeaderFit.ts'), 'utf8');
+    const sf = ts.createSourceFile('useSplitHeaderFit.ts', sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    let fn: ts.FunctionDeclaration | undefined;
+    const findFn = (node: ts.Node): void => {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === 'applyReadableFloor') fn = node;
+      ts.forEachChild(node, findFn);
+    };
+    findFn(sf);
+    expect(fn, 'applyReadableFloor declaration').toBeTruthy();
+    const usedNames = new Set<string>();
+    const problems: string[] = [];
+    const visit = (node: ts.Node): void => {
+      if (ts.isPropertyAccessExpression(node) && node.name.text === 'cssText') {
+        problems.push(`cssText access at ${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`);
+      }
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isPropertyAccessExpression(node.left.expression) &&
+        node.left.expression.name.text === 'style'
+      ) {
+        const prop = node.left.name.text;
+        if (!allowed.has(prop)) problems.push(`direct style.${prop} write`);
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === 'setProperty' ||
+          node.expression.name.text === 'removeProperty')
+      ) {
+        const method = node.expression.name.text;
+        const first = node.arguments[0];
+        if (!first || !ts.isStringLiteral(first) || !allowed.has(first.text)) {
+          problems.push(`${method} first argument is not one of the six string literals`);
+        } else {
+          usedNames.add(first.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn!);
+    expect(problems).toEqual([]);
+    expect(Array.from(usedNames).sort()).toEqual([...six].sort());
+  });
+});
+
