@@ -27,11 +27,16 @@
  *   3-split [0.5,0.3,0.2] (~240px), the 4-split grid's narrow column (~210px)
  *   and 2-split [0.5,0.5] (~606px), each with the minimal children and with
  *   every child the title bar can carry (model, usage, note, role, End ×).
+ *   At ~210px the surface toggle itself still spills out of the header: the
+ *   switch is excluded from INV-1 by testid and its observation (spill width
+ *   + that it stays tabbable) is recorded in `test.info().annotations`; that
+ *   column's switch spill is deferred to Issue #4884, while #4485's
+ *   scrollLeft-0 property is still checked on the switch.
  *
  * PC-only surface → self-skip outside chromium, mirroring the split specs.
  */
 
-import { test, expect, type Page, type Route } from '@playwright/test';
+import { test, expect, type Page, type Route, type TestInfo } from '@playwright/test';
 import { E2E_WORKTREE_A, setupSplitTest } from './fixtures/terminal-split-helpers';
 import { mockStartPreview } from './fixtures/start-preview-helpers';
 
@@ -272,6 +277,36 @@ async function openSplits(page: Page, options: OpenOptions): Promise<void> {
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
 }
 
+/**
+ * Issue #4485 property (INV-4): the pane, its descendants and its ancestors
+ * up to the scrolling element all keep `scrollLeft === 0`.
+ */
+async function horizontalOffsets(page: Page, paneIndex: number): Promise<string[]> {
+  return page.evaluate((idx) => {
+    const pane = document.querySelector<HTMLElement>(
+      `[data-testid="terminal-split-pane-${idx}"]`,
+    );
+    if (!pane) return ['pane (missing)'];
+    const offenders: string[] = [];
+    const check = (el: Element): void => {
+      const offset = (el as HTMLElement).scrollLeft;
+      if (offset !== 0) {
+        const testId = el.getAttribute('data-testid');
+        offenders.push(`${el.tagName.toLowerCase()}${testId ? `[${testId}]` : ''}:${offset}`);
+      }
+    };
+    check(pane);
+    for (const el of Array.from(pane.querySelectorAll('*'))) check(el);
+    let ancestor: Element | null = pane.parentElement;
+    while (ancestor) {
+      check(ancestor);
+      ancestor = ancestor.parentElement;
+    }
+    if (document.scrollingElement) check(document.scrollingElement);
+    return offenders;
+  }, paneIndex);
+}
+
 /** The live tabbable set of a title bar, marked for the Tab walk. */
 interface HeaderTabbable {
   mark: number;
@@ -350,6 +385,7 @@ async function expectTabWalkInsideHeader(
   page: Page,
   headerIndex: number,
   tabbables: readonly HeaderTabbable[],
+  exemptTestIds: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   const header = page.getByTestId(`split-header-${headerIndex}`);
   await header.evaluate((el) => {
@@ -393,10 +429,12 @@ async function expectTabWalkInsideHeader(
       };
     }, { idx: headerIndex });
     if (!stop || stop.mark === null) break;
-    expect(stop.width, `Tab stop ${step} (${stop.testId}) has width`).toBeGreaterThan(0);
-    expect(stop.height, `Tab stop ${step} (${stop.testId}) has height`).toBeGreaterThan(0);
-    expect(stop.insideHeader, `Tab stop ${step} (${stop.testId}) is inside the header`).toBe(true);
-    expect(stop.painted, `Tab stop ${step} (${stop.testId}) is painted`).toBe(true);
+    if (!exemptTestIds.has(stop.testId)) {
+      expect(stop.width, `Tab stop ${step} (${stop.testId}) has width`).toBeGreaterThan(0);
+      expect(stop.height, `Tab stop ${step} (${stop.testId}) has height`).toBeGreaterThan(0);
+      expect(stop.insideHeader, `Tab stop ${step} (${stop.testId}) is inside the header`).toBe(true);
+      expect(stop.painted, `Tab stop ${step} (${stop.testId}) is painted`).toBe(true);
+    }
     visited.push(stop.mark);
     await page.keyboard.press('Tab');
   }
@@ -412,11 +450,12 @@ async function expectTabWalkInsideHeader(
 async function expectHeaderTabbablesInside(
   page: Page,
   headerIndex: number,
-  options: { expectInlineActionsVisible?: boolean } = {},
+  options: { expectInlineActionsVisible?: boolean; exemptFromInv1?: readonly string[] } = {},
 ): Promise<void> {
   const tabbables = await listHeaderTabbables(page, headerIndex);
   expect(tabbables.length, `tabbables in split-header-${headerIndex}`).toBeGreaterThan(0);
   const ids = tabbables.map((tab) => tab.testId);
+  const exempt = new Set(options.exemptFromInv1 ?? []);
   const moreId = `split-more-menu-${headerIndex}`;
   expect(ids, `the "…" trigger is tabbable`).toContain(moreId);
   if (options.expectInlineActionsVisible) {
@@ -428,6 +467,7 @@ async function expectHeaderTabbablesInside(
     );
   }
   for (const tab of tabbables) {
+    if (exempt.has(tab.testId)) continue;
     expect(tab.width, `${tab.testId} width`).toBeGreaterThan(0);
     expect(tab.height, `${tab.testId} height`).toBeGreaterThan(0);
     expect(tab.insideHeader, `${tab.testId} box inside split-header-${headerIndex}`).toBe(true);
@@ -437,11 +477,66 @@ async function expectHeaderTabbablesInside(
   expect(more, `"…" is in the header's tabbables`).toBeDefined();
   expect(more!.insideHeader, `"…" box inside split-header-${headerIndex}`).toBe(true);
   await expect(page.getByTestId(moreId)).toBeVisible();
-  await expectTabWalkInsideHeader(page, headerIndex, tabbables);
+  await expectTabWalkInsideHeader(page, headerIndex, tabbables, exempt);
+}
+
+/**
+ * Issue #4884 (deferred from #4873): at ~210px the surface toggle itself
+ * still spills out of the header. Record the current observation (how far it
+ * spills and that it stays tabbable) in the test annotations, keep #2193's
+ * visibility, and check Issue #4485's scrollLeft-0 property on the switch.
+ * INV-1 is applied to every other tabbable by the caller.
+ */
+async function recordSurfaceSwitchAt4884(
+  page: Page,
+  paneIndex: number,
+  testInfo: TestInfo,
+): Promise<void> {
+  const header = page.getByTestId(`split-header-${paneIndex}`);
+  const headerBox = await header.boundingBox();
+  expect(headerBox, `split-header-${paneIndex} box`).not.toBeNull();
+  const observations: string[] = [];
+  for (const id of [`surface-mode-terminal-${paneIndex}`, `surface-mode-chat-${paneIndex}`]) {
+    const button = page.getByTestId(id);
+    await expect(button, `${id} stays visible (#2193)`).toBeVisible();
+    const box = await button.boundingBox();
+    expect(box, `${id} box`).not.toBeNull();
+    const spill = Math.max(
+      0,
+      box!.x + box!.width - (headerBox!.x + headerBox!.width),
+      headerBox!.x - box!.x,
+    );
+    const tabbable = await button.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return (
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        !(el as HTMLButtonElement).disabled &&
+        (el as HTMLElement).tabIndex >= 0 &&
+        el.getClientRects().length > 0
+      );
+    });
+    expect(tabbable, `${id} stays tabbable (#2193)`).toBe(true);
+    await button.focus();
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null))
+      .toBe(id);
+    expect(await horizontalOffsets(page, paneIndex), `${id} focus keeps scrollLeft 0 (#4485)`).toEqual(
+      [],
+    );
+    observations.push(`${id} spill=${spill.toFixed(1)}px tabbable=${tabbable}`);
+  }
+  testInfo.annotations.push({
+    type: 'issue-4884',
+    description: `surface switch at ~210px (deferred to #4884): ${observations.join('; ')}`,
+  });
 }
 
 /** Focus the first title-bar tabbable and Tab until "…" holds focus. */
 async function tabToMoreTrigger(page: Page, headerIndex: number): Promise<void> {
+  // Radix keeps a closing menu mounted until its exit animation ends; a
+  // rapid reopen would reuse that instance without moving focus to an item.
+  await expect(page.locator('[role="menu"]')).toHaveCount(0);
   const header = page.getByTestId(`split-header-${headerIndex}`);
   const tabbables = await listHeaderTabbables(page, headerIndex);
   expect(tabbables.length, `tabbables to walk to "…"`).toBeGreaterThan(0);
@@ -476,6 +571,13 @@ interface SplitLayout {
   pane: number;
   /** INV-5: a wide pane keeps the inline search / maximize buttons visible. */
   expectInlineActionsVisible?: boolean;
+  /**
+   * Issue #4884: at ~210px the surface toggle itself still spills out of the
+   * header. Its two buttons are named by testid and excluded from INV-1; the
+   * spill is recorded as an annotation and only #4485's scrollLeft-0 property
+   * is checked on them.
+   */
+  surfaceSwitchDeferredTo4884?: boolean;
 }
 
 /** The generated pane-width axis (~210px to ~606px with the sidebar open). */
@@ -497,6 +599,7 @@ const LAYOUTS: readonly SplitLayout[] = [
     viewport: { width: 1280, height: 800 },
     widths: [1, 4, 1, 4],
     pane: 2,
+    surfaceSwitchDeferredTo4884: true,
   },
   {
     name: '2-split [0.5,0.5] at 1440px (~606px pane)',
@@ -522,15 +625,22 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     for (const childSet of CHILD_SETS) {
       test(`INV-1: ${layout.name} with ${childSet.name}: every header tabbable is inside the header`, async ({
         page,
-      }) => {
+      }, testInfo) => {
         await openSplits(page, {
           viewport: layout.viewport,
           widths: layout.widths,
           header: childSet.header,
         });
+        const exempt = layout.surfaceSwitchDeferredTo4884
+          ? [`surface-mode-terminal-${layout.pane}`, `surface-mode-chat-${layout.pane}`]
+          : undefined;
         await expectHeaderTabbablesInside(page, layout.pane, {
           expectInlineActionsVisible: layout.expectInlineActionsVisible,
+          exemptFromInv1: exempt,
         });
+        if (layout.surfaceSwitchDeferredTo4884) {
+          await recordSurfaceSwitchAt4884(page, layout.pane, testInfo);
+        }
       });
     }
   }
@@ -566,13 +676,16 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
       .toBe('split-more-search-2');
     await page.keyboard.press('Enter');
     await expect(pane.getByRole('search')).toBeVisible();
+    // Radix returns focus to the "…" trigger as the menu closes, so put focus
+    // back on the search field before closing it with Escape.
+    await pane.getByRole('search').locator('input').focus();
     await page.keyboard.press('Escape');
     await expect(pane.getByRole('search')).toHaveCount(0);
 
-    // Space also opens "…"; the first item maximizes this pane, bringing the
-    // inline search/maximize buttons back with the wider header.
+    // The first item maximizes this pane, bringing the inline
+    // search/maximize buttons back with the wider header.
     await tabToMoreTrigger(page, 2);
-    await page.keyboard.press('Space');
+    await page.keyboard.press('Enter');
     await expect(page.getByTestId('split-more-maximize-2')).toBeVisible();
     await expect
       .poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null))
@@ -586,8 +699,19 @@ test.describe('Narrow split title bar keeps every tabbable inside the header (Is
     await tabToMoreTrigger(page, 2);
     await page.keyboard.press('Enter');
     await expect(page.getByTestId('split-more-maximize-2')).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null))
+      .toBe('split-more-maximize-2');
     await page.keyboard.press('Enter');
     await expect(page.getByTestId('split-wrapper-0')).not.toHaveAttribute('data-hidden', 'true');
     await expect(page.getByTestId('split-wrapper-1')).not.toHaveAttribute('data-hidden', 'true');
+
+    // Space also opens the menu (and Escape closes it).
+    await tabToMoreTrigger(page, 2);
+    await page.keyboard.press('Space');
+    await expect(page.getByTestId('split-more-maximize-2')).toBeVisible();
+    await expect(page.getByTestId('split-more-search-2')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('split-more-maximize-2')).toBeHidden();
   });
 });

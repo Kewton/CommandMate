@@ -8,9 +8,10 @@
  * What this proves that the component tests cannot (jsdom has no layout):
  *
  * - P1 (positive): 3 splits [0.5, 0.30, 0.20] at 1440x900; the title bar
- *   really overflows its pane, and Tab from search onto [maximize] leaves the
- *   pane, its descendants and every ancestor at `scrollLeft === 0`, with the
- *   textarea and the send button inside the pane;
+ *   really overflows its pane, and Tab from the surface switch onto the last
+ *   title-bar tabbable ("…") leaves the pane, its descendants and every
+ *   ancestor at `scrollLeft === 0`, with the textarea and the send button
+ *   inside the pane;
  * - P2: every tabbable inside that pane, walked with Tab, keeps them still;
  * - P3: opening "…" and closing it with Esc (focus returns to the trigger)
  *   keeps them still;
@@ -399,7 +400,6 @@ async function expectTabWalkStaysStill(page: Page, paneIndex: number): Promise<v
   expect(generated.count, `tabbables in pane ${paneIndex}`).toBeGreaterThan(0);
   expect(generated.focusedFirst, `first filtered tabbable takes focus`).toBe(true);
   const required = [
-    `toggle-maximize-${paneIndex}`,
     'message-input-textarea',
     'send-message-button',
   ];
@@ -458,29 +458,28 @@ test.describe('A narrow split stays still when its title bar takes focus (Issue 
 
   /*
    * The three-split shares: [0.5, 0.30, 0.20] of the ~1200px splits area,
-   * i.e. about 240px for pane 2. The judge's 0.25 share (302px) predates this
-   * fixture's header, whose minimum is ~333px with no model / usage / note
-   * chips — there [maximize] is still 23px visible, so Chromium does not
-   * scroll for it. At 20% it is fully clipped, which is the condition the
-   * positive control needs (`NARROW_WIDTHS` below); the row still overflows
-   * and `headerOverflow()` asserts that per test.
+   * i.e. about 240px for pane 2. Issue #4873 hides the inline search and
+   * [maximize] in this narrow title bar (their actions stay in "…"), but the
+   * row still overflows its pane, which `headerOverflow()` asserts per test.
    */
   const NARROW_WIDTHS = [0.5, 0.3, 0.2] as const;
 
-  test('P1: Tab onto [maximize] in a narrow 3-split pane moves nothing (positive)', async ({
+  test('P1: Tab onto the last title-bar tabbable ("…") in a narrow 3-split pane moves nothing (positive)', async ({
     page,
   }) => {
     await openSplits(page, { viewport: { width: 1440, height: 900 }, widths: NARROW_WIDTHS });
     // Guard against a vacuous green: the row must really overflow here.
     expect(await headerOverflow(page, 2), 'title bar 2 overflows its pane').toBeGreaterThan(0);
 
-    await page.getByTestId('terminal-search-button-2').focus();
+    // Issue #4873: the inline search / [maximize] are hidden in this narrow
+    // row; the last tabbable of the title bar is the "…" menu trigger.
+    await page.getByTestId('surface-mode-chat-2').focus();
     await page.keyboard.press('Tab');
     await expect
       .poll(() =>
         page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null),
       )
-      .toBe('toggle-maximize-2');
+      .toBe('split-more-menu-2');
 
     expect(await horizontalOffsets(page, 2)).toEqual([]);
     await expectComposerInsidePane(page, 2);
