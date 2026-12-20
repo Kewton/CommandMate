@@ -66,6 +66,19 @@ function shownPath(record) {
   return record.original ? `${record.original} -> ${record.file}` : record.file;
 }
 
+/**
+ * Paths a record is judged on, matching `parsePorcelainStatusEntries` in
+ * src/lib/verification/scope-gate.ts: an R/C record reports `[new, old]`, every
+ * other record its single path. `old -> new` is only the display form.
+ */
+function judgedPaths(record) {
+  return record.original ? [record.file, record.original] : [record.file];
+}
+
+function isIgnoredDirty(file) {
+  return IGNORED_DIRTY.some((prefix) => file.startsWith(prefix));
+}
+
 /** Changed paths other than the contract, dev-reports and declared agent state (`git status --porcelain -z`). */
 export function dirtyPaths(run, worktree) {
   const records = statusRecords(run, worktree).flatMap((record) =>
@@ -73,6 +86,6 @@ export function dirtyPaths(run, worktree) {
   );
   return records
     .filter((record) => !(record.code === '??' && isAgentStatePath(record.file)))
-    .map(shownPath)
-    .filter((file) => !IGNORED_DIRTY.some((prefix) => file.startsWith(prefix)));
+    .filter((record) => judgedPaths(record).some((file) => !isIgnoredDirty(file)))
+    .map(shownPath);
 }
