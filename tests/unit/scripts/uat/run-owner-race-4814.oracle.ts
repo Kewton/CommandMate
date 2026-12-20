@@ -47,7 +47,8 @@ export type Outcome = Record<string, string | number>;
  * before db_path), 7b-i (the file's isolation changed after the stop), 7d-r / 7d-o (a record of another run /
  * of the older form) and 7n (the same lock's next `up` between the stop and the writes: a known limit).
  * r3b adds: 6k (the look again just before down's signal sees another start time) and u-alive / u-ended (`up`
- * cannot read its child's start time: the child is not signalled).
+ * cannot read its child's start time: the child is not signalled); r3 4-1 adds rec-dir (the record's place
+ * holds a directory).
  */
 export const ROW_VALUES: readonly string[] = [
   '1',
@@ -69,6 +70,7 @@ export const ROW_VALUES: readonly string[] = [
   '6k',
   'u-alive',
   'u-ended',
+  'rec-dir',
   '7',
   '7u',
   '7k',
@@ -185,6 +187,9 @@ export function ownerRaceOracle(row: Record<string, unknown>): Outcome {
     case 'u-ended':
       // The child has ended already: reaped, and up fails with the handover's words for a child that ended.
       return { exit: 1, childSignalled: 'no', childWithdrew: 'yes', lock: 'absent', reason: 'exited-at-once' };
+    case 'rec-dir':
+      // The record's place holds a directory: the record is not made, `up` fails before its server (r3 4-1).
+      return { exit: 1, server: 'none', recordInside: 'absent', status: 'failed', lock: 'absent' };
     case '7n':
       // Known limit (r2 §0), in the order made here: O writes nothing into N's state, compares no record of N,
       // and its release answers kept (exit 1); N's server, lock, socket dir and tmux are N's.

@@ -318,24 +318,32 @@ async function realUp(runDir: string, lock: 'a' | 'b', extra: Record<string, str
   if (pid > 0) realServers.push(pid);
   expect(result.status, result.stderr).toBe(0);
   expect(alive(pid)).toBe(true);
-  expectChildEnvSandboxed(runDir);
+  if (extra.CM_UAT_SERVER_ENTRY === undefined) {
+    // The default fixture (LISTEN_JS) writes child-env.json as it starts: wait for it, and a missing one fails.
+    await waitFor(() => fs.existsSync(path.join(runDir, 'child-env.json')), 10_000);
+    expect(childEnvView(runDir)).toStrictEqual(CHILD_ENV_SANDBOXED);
+  }
   return state;
 }
 
-/** The environment the server's child was started with (see the header): no lock place, the rest in the sandbox. */
-function expectChildEnvSandboxed(runDir: string): void {
+/** What the server's child was started with (see the header), as the test compares it. */
+const CHILD_ENV_SANDBOXED = { file: 'present', lockDir: null, lockToken: null, sockBase: null, home: 'inside', codexHome: 'inside', db: 'inside' };
+
+/** The environment the server's child was started with: no lock place, the rest in the sandbox; a missing file says so. */
+function childEnvView(runDir: string): Record<string, string | null> {
   const file = path.join(runDir, 'child-env.json');
-  if (!fs.existsSync(file)) return; // a server entry other than LISTEN_JS
+  if (!fs.existsSync(file)) return { file: 'missing' };
   const seen = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, string | null>;
   const inside = (value: string | null): string => (value !== null && value.startsWith(`${root}/`) ? 'inside' : `outside: ${String(value)}`);
-  expect({
+  return {
+    file: 'present',
     lockDir: seen.CM_RUN_LOCK_DIR,
     lockToken: seen.CM_RUN_LOCK_TOKEN,
     sockBase: seen.CM_UAT_SOCK_BASE,
     home: inside(seen.HOME),
     codexHome: inside(seen.CODEX_HOME),
     db: inside(seen.CM_DB_PATH),
-  }).toStrictEqual({ lockDir: null, lockToken: null, sockBase: null, home: 'inside', codexHome: 'inside', db: 'inside' });
+  };
 }
 
 interface GuardOpts {
@@ -698,6 +706,21 @@ async function row(name: string): Promise<Outcome> {
     case 'u-alive':
     case 'u-ended':
       return lstartUnreadable(runDir, name);
+    case 'rec-dir': {
+      // Something that is not a file stands where the shared-file record goes: `up` fails, it does not go on
+      // without its record (r3 4-1).
+      fs.mkdirSync(path.join(runDir, 'codex-shared.sha256'), { recursive: true });
+      const up = runGuarded(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`, baseEnv('a'), 'up (record place a directory)');
+      const s = readState(runDir);
+      if (Number(s.server_pid) > 0) realServers.push(Number(s.server_pid));
+      return {
+        exit: up.status,
+        server: s.server_pid ? 'started' : 'none',
+        recordInside: fs.readdirSync(path.join(runDir, 'codex-shared.sha256')).length > 0 ? 'present' : 'absent',
+        status: s.status ?? 'absent',
+        lock: present(lockPath('a')),
+      };
+    }
     case '6': {
       const o = await realUp(runDir, 'a');
       const d = down(runDir, 'a');
@@ -880,12 +903,11 @@ async function lstartUnreadable(runDir: string, name: string): Promise<Outcome> 
   const extra: Record<string, string> = { CM_VERIFY_TEST_HANDOFF: 'mark:child-withdrew', CM_VERIFY_TEST_HANDOFF_DIR: seams };
   if (name === 'u-ended') extra.CM_VERIFY_TEST_OBS_FAULT = 'handoff-self=ESRCH';
   const wait = name === 'u-ended' ? 'local i=0; while [ $i -lt 100 ] && ! run_lock_child_ended "$1"; do sleep 0.05; i=$((i + 1)); done; ' : '';
-  const body = [
+  const wrappers = [
     `kill() { case "$1" in -0) ;; *) printf '%s\\n' "$*" >> ${shq(klog)} ;; esac; builtin kill "$@"; }`,
     `server_lstart_of() { printf '%s\\n' "$1" > ${shq(childFile)}; ${wait}:; }`,
-    `main up --port ${await freePort()} --run-dir ${shq(runDir)}`,
   ].join('\n');
-  const up = runGuarded(body, baseEnv('a', extra), 'up (start time unreadable)');
+  const up = runGuarded(`${wrappers}\nmain up --port ${await freePort()} --run-dir ${shq(runDir)}`, baseEnv('a', extra), 'up (start time unreadable)');
   const child = fs.existsSync(childFile) ? Number(fs.readFileSync(childFile, 'utf8').trim()) : 0;
   const withdrew = await waitFor(() => fs.existsSync(path.join(seams, 'child-withdrew.reached')) && !alive(child), 10_000);
   const sent = fs.existsSync(klog) ? fs.readFileSync(klog, 'utf8').split('\n').filter((line) => child > 0 && new RegExp(`(^|[ -])${child}$`).test(line)) : [];
@@ -926,7 +948,7 @@ function lstartOf(pid: number): string {
  * could still get O's values written into N's state: that window is not closed here (#4906).
  */
 async function downMeetsSameLockUp(runDir: string): Promise<Outcome> {
-  await realUp(runDir, 'a');
+  const o = await realUp(runDir, 'a');
   const nScript = path.join(root, 'n-up.sh');
   const nLog = path.join(root, 'n-up.log');
   fs.writeFileSync(nScript, guardedScript(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`));
@@ -936,7 +958,8 @@ async function downMeetsSameLockUp(runDir: string): Promise<Outcome> {
   const n = readState(runDir);
   if (Number(n.server_pid) > 0) realServers.push(Number(n.server_pid));
   expect(d.stderr, nErr).not.toContain('n-up exit');
-  return { exit: d.status, ...newRunKept(n, 'a'), status: n.status, runId: n.run_id === OLD_ID ? 'old' : 'new' };
+  const runId = n.run_id === o.run_id ? 'old' : n.run_id ? 'new' : 'none';
+  return { exit: d.status, ...newRunKept(n, 'a'), status: n.status, runId };
 }
 
 /** Rows 9*: up_refuse_live_run_dir on a state written by hand. */
@@ -1147,7 +1170,9 @@ describe('every real entry of run-server.sh in this file goes through the sandbo
     const helperAt = src.indexOf(`function ${helperName}(`);
     const helperEnd = helperAt < 0 ? -1 : src.indexOf('\n}\n', helperAt);
     const helper = helperAt < 0 ? '' : src.slice(helperAt, helperEnd);
-    const outside = uses.filter((at) => at !== definition && !(at > helperAt && at < helperEnd)).map((at) => lineAt(src, at));
+    // Reading the script's text (a scan) is not running it.
+    const reads = (at: number): boolean => src.slice(Math.max(0, at - 'readFileSync('.length), at) === 'readFileSync(';
+    const outside = uses.filter((at) => at !== definition && !(at > helperAt && at < helperEnd) && !reads(at)).map((at) => lineAt(src, at));
     expect({
       helper: helperAt >= 0 ? 'defined' : 'missing',
       sourcesThenGuards: helper.indexOf(pathName) >= 0 && helper.indexOf('guards(') > helper.indexOf(pathName) ? 'yes' : 'no',
@@ -1202,5 +1227,100 @@ describe("stop_recorded looks at the start time again and sends at once, nothing
     for (const between of ['    log "x"\n', '    describe_pid "$pid" >/dev/null\n', '    x=$(ps -o stat= -p "$pid")\n']) {
       expect(lookThenSendProblems(src.replace(sendLine, `${between}${sendLine}`)).length, between).toBeGreaterThan(0);
     }
+  });
+});
+
+// ------------------------------------------------------------------ r3 4-2: the scans of I-2, made stricter
+
+/** <src> without its block comments and its whole-line // comments. */
+function codeOnly(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('//'))
+    .join('\n');
+}
+
+/** The script's name, built so that this file holds it once (its definition). */
+const SCRIPT_WORD = ['run', 'server'].join('-');
+
+/** The places in <src>'s code that spell run-server.sh's path (a whole literal ending in it, or the name cut up). */
+function pathSpellings(src: string): string[] {
+  const code = codeOnly(src);
+  const res = [
+    new RegExp(`(['"\`])[^'"\`\\s]*${SCRIPT_WORD}\\.sh\\1`, 'g'),
+    new RegExp(`(['"\`])run-\\1\\s*\\+`, 'g'),
+    new RegExp(`(['"\`])server\\.sh\\1`, 'g'),
+  ];
+  return res.flatMap((re) => [...code.matchAll(re)].map((m) => m[0]));
+}
+
+const HELPER_CALL = new RegExp(`\\b(${['run', 'Guarded'].join('')}|${['spawn', 'Guarded'].join('')}|${['guarded', 'Script'].join('')})\\(`, 'g');
+
+/** The `main up / down / cleanup` in <src>'s code that are not inside the arguments of a guarded helper. */
+function entriesOutsideHelpers(src: string): string[] {
+  const code = codeOnly(src);
+  const calls = [...code.matchAll(HELPER_CALL)].map((m) => (m.index ?? 0) + m[0].length - 1);
+  const out: string[] = [];
+  for (const m of code.matchAll(new RegExp(`\\b${'main'} (up|down|cleanup)\\b`, 'g'))) {
+    const at = m.index ?? 0;
+    const inside = calls.some((open) => {
+      if (open > at) return false;
+      let depth = 0;
+      for (let i = open; i < at; i++) {
+        if (code[i] === '(') depth++;
+        else if (code[i] === ')') depth--;
+        if (depth === 0) return false;
+      }
+      return depth > 0;
+    });
+    if (!inside) out.push(`${lineAt(code, at)}: ${m[0]}`);
+  }
+  return out;
+}
+
+/** In the helper that makes the script: run-server.sh sourced, then the guards, then the body — in that order. */
+function guardedOrderProblems(src: string): string[] {
+  const name = ['guarded', 'Script'].join('');
+  const at = src.indexOf(`function ${name}(`);
+  if (at < 0) return ['no helper'];
+  const helper = src.slice(at, src.indexOf('\n}\n', at));
+  const sourced = helper.indexOf(['RUN', 'SERVER'].join('_'));
+  const guarded = helper.indexOf('guards(');
+  const body = helper.search(/\bbody\]/);
+  if (sourced < 0 || guarded < 0 || body < 0) return ['a part is missing'];
+  return sourced < guarded && guarded < body ? [] : [`order: source ${sourced}, guards ${guarded}, body ${body}`];
+}
+
+describe('the scans of I-2, made stricter (#4814 r3 4-2)', () => {
+  const src = fs.readFileSync(__filename, 'utf8');
+
+  it("run-server.sh's path is spelled once in the code (its definition), whole or cut up", () => {
+    expect(pathSpellings(src).length).toBe(1);
+  });
+
+  it('every entry (`main` with up, down or cleanup) is inside the arguments of a guarded helper', () => {
+    expect(entriesOutsideHelpers(src)).toStrictEqual([]);
+  });
+
+  it('the helper sources run-server.sh, then installs the guards, then puts the body last', () => {
+    expect(guardedOrderProblems(src)).toStrictEqual([]);
+  });
+
+  it('negative controls: one more spelling of the path, an entry outside the helpers, a body before the guards are found', () => {
+    const q = "'";
+    const spelled = `${q}scripts/uat/${SCRIPT_WORD}.sh${q}`;
+    expect(pathSpellings(`${src}\nconst again = ${spelled};\n`).length).toBe(2);
+    expect(pathSpellings(`${src}\nconst cut = path.join(${q}uat${q}, ${q}run-${q} + ${q}server.sh${q});\n`).length).toBeGreaterThan(1);
+    const entry = ['main', 'up'].join(' ');
+    expect(entriesOutsideHelpers(`${src}\nspawnSync('bash', ['-c', ${q}${entry} --port 1${q}]);\n`).length).toBe(1);
+    expect(src.includes('guards(opts), body]')).toBe(true);
+    expect(guardedOrderProblems(src.replace('guards(opts), body]', 'body, guards(opts)]')).length).toBe(1);
+  });
+
+  it('negative control: a run dir without child-env.json is not taken for a sandboxed child', () => {
+    const dir = path.join(root, 'no-child-env');
+    fs.mkdirSync(dir);
+    expect(childEnvView(dir)).not.toStrictEqual(CHILD_ENV_SANDBOXED);
   });
 });
