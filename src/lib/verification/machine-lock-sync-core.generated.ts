@@ -1182,7 +1182,7 @@ export function machineLockRootOf(env = process.env) {
 /**
  * The generation directory of the lock at `lockPath` (§3, C7), or the unknown that kept it from being
  * chosen. A lock directly under the machine-lock root (`<root>/<name>.lock`, named or by path alike) has
- * `<root>/<name>.gen`; any other lock — run-lock's `$TMPDIR/commandmate-run.lock`, a lock under another
+ * `<root>/<name>.gen`; any other lock — run-lock's `/tmp/commandmate-run.lock` (or `CM_RUN_LOCK_DIR` when set), a lock under another
  * root — has `<root>/by-path/<hash>.gen`, the hash made from the realpath of the lock's parent and its base
  * name, so `/var/…` and `/private/var/…` are one name. The choice depends on the path only, never on how
  * the caller named the lock: one lock, one chain (S1 and S2 are proved for the writers of one lock that all

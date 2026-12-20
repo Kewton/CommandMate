@@ -34,7 +34,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createVitestRegister, defineTableTest, type TableRow } from '../../../helpers/table-test';
 import { keepOffTheRealServer, restoreFetch } from '../../../helpers/mock-api';
 import { acquireMachineLockSync } from '../../../../src/lib/verification/machine-lock-sync-core.generated';
@@ -284,3 +284,73 @@ defineTableTest<LockOutcome>({
   oracle: askHeadlessLockOracle,
   run: (row: TableRow) => askWithLock(row.lock as LockState),
 }, register);
+
+/**
+ * Issue #4683 (#4740 束 2-3): when the lock root is a regular file, the lock core's
+ * `mkdirSync(root, { recursive: true })` throws EEXIST at the root itself (a root under a
+ * regular file throws ENOTDIR at the root). The second line must say what is wrong (the
+ * root is not a directory) and what to do (move it aside), not ask for the first line to be
+ * reported. An EEXIST at another path (a file at the queue) keeps the report line.
+ */
+describe('ask --headless: the lock root is not a directory (#4683)', () => {
+  async function askOnce(): Promise<LockOutcome> {
+    const exit = await runAsk();
+    const stderr = stderrLines();
+    return {
+      exit,
+      stderr,
+      stackLines: stderr.filter((line) => /^\s+at /.test(line)).length,
+      launches: launches(),
+      lockDirAfter: fs.existsSync(path.join(sandbox.lockRoot, `${LOCK_NAME}.lock`)),
+      again: null,
+    };
+  }
+
+  it('root is a regular file: exit 1, the two lines say what is wrong and what to do, no stack, agy not started', async () => {
+    fs.writeFileSync(sandbox.lockRoot, 'not a directory');
+    expect(await askOnce()).toEqual({
+      exit: 1,
+      stderr: [
+        `Error: the lock ${LOCK_NAME} could not be read (EEXIST at <lockRoot>). Nothing was started.`,
+        '<lockRoot> is not a directory: move it aside (ls -la <lockRoot>), then ask again.',
+      ],
+      stackLines: 0,
+      launches: 0,
+      lockDirAfter: false,
+      again: null,
+    });
+  });
+
+  it('root under a regular file: ENOTDIR at the root gets the same not-a-directory line', async () => {
+    fs.writeFileSync(sandbox.lockRoot, 'not a directory');
+    vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'locks'));
+    expect(await askOnce()).toEqual({
+      exit: 1,
+      stderr: [
+        `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/locks). Nothing was started.`,
+        '<lockRoot>/locks is not a directory: move it aside (ls -la <lockRoot>/locks), then ask again.',
+      ],
+      stackLines: 0,
+      launches: 0,
+      lockDirAfter: false,
+      again: null,
+    });
+  });
+
+  it('a regular file at the queue path: EEXIST at the queue, not the root, keeps the report line', async () => {
+    fs.mkdirSync(sandbox.lockRoot);
+    const queue = path.join(sandbox.lockRoot, `${LOCK_NAME}.queue`);
+    fs.writeFileSync(queue, 'not a queue directory');
+    expect(await askOnce()).toEqual({
+      exit: 1,
+      stderr: [
+        `Error: the lock ${LOCK_NAME} could not be read (EEXIST at <lockRoot>/${LOCK_NAME}.queue). Nothing was started.`,
+        'If asking again gives the same error, report the line above with its reason.',
+      ],
+      stackLines: 0,
+      launches: 0,
+      lockDirAfter: false,
+      again: null,
+    });
+  });
+});
