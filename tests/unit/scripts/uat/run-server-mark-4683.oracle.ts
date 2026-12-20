@@ -38,7 +38,8 @@ export type MarkOutcome = Record<string, string | number>;
 /**
  * The rows of T3 (design §2-3): 1 2 3 3a 3b 4 5 6 7 8 9, and three variants of row 8: 8r (another run's
  * record put at the run's own path before the trap), 8s (the state rewritten by another run, naming that
- * run's record, before the trap) and 8e (`up` fails before the record's point: nothing is written, #4551).
+ * run's record, before the trap) and 8e (`up` fails after go but before the record's point — its CM_DB_PATH
+ * check — and nothing is written: the record is not written before go, #4551).
  */
 export const T3_ROWS: readonly string[] = ['1', '2', '3', '3a', '3b', '4', '5', '6', '7', '8', '8r', '8s', '8e', '9'];
 
@@ -117,7 +118,8 @@ export function markOracle(row: Record<string, unknown>): MarkOutcome {
       // memory and leaves the other one.
       return { exit: 1, calls: 'prepare write remove', seen: 'run-server', own: 'absent', other: 'present' };
     case '8e':
-      // The server ends before the CM_DB_PATH check: the record is never written (not before go, #4551).
+      // up fails at the CM_DB_PATH check (after go, before the record's point): the record is never written —
+      // it is not written before go (#4551).
       return { exit: 1, calls: 'prepare', records: 0 };
     case '9':
       // A child of the server (its group) listening on another port carries no mark (server.ts drops it): a

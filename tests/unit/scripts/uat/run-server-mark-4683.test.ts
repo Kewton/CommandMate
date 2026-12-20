@@ -122,9 +122,6 @@ const t = setInterval(() => {
 setInterval(() => {}, 1 << 30);
 `;
 
-/** Ends at once (row 8e). */
-const EXIT_JS = 'process.exit(3);\n';
-
 /** Logs the verb, then runs the bundled entry as its own main (its exit is the wrapper's). */
 const cliWrapper = (bundle: string): string => `
 const fs = require('fs');
@@ -191,7 +188,8 @@ afterEach(() => {
   if (root && fs.existsSync(root)) {
     spawnSync('tmux', ['-S', paneSock, 'kill-server'], { stdio: 'ignore' });
     for (const name of fs.readdirSync(root)) {
-      if (name.startsWith('cmuat-')) spawnSync('tmux', ['-S', path.join(root, name, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' });
+      const sock = path.join(root, name, 'tmux.sock');
+      if (name.startsWith('cmuat-')) spawnSync('tmux', ['-S', sock, 'kill-server'], { stdio: 'ignore' });
     }
   }
   removeTempDir(root);
@@ -408,7 +406,13 @@ async function runInPane(script: string, env: NodeJS.ProcessEnv, cwd: string): P
 type Where = 'pane' | 'none' | 'inherited';
 
 /** A real `up` of the copy in <lay>, called from <lay.caller>; its server is killed in afterEach. */
-async function up(lay: Layout, port: number, where: Where, waitListen = 10): Promise<Ran & { state: Record<string, string> }> {
+async function up(
+  lay: Layout,
+  port: number,
+  where: Where,
+  waitListen = 10,
+  extra: Record<string, string> = {}
+): Promise<Ran & { state: Record<string, string> }> {
   const script = guardedScript(lay.repo, `main up --port ${port} --run-dir ${shq(lay.runDir)} --wait-listen ${waitListen}`);
   let ran: Ran;
   if (where === 'pane') {
@@ -422,7 +426,7 @@ async function up(lay: Layout, port: number, where: Where, waitListen = 10): Pro
     const [serverPid, pane] = shown.stdout.trim().split(' ');
     ran = runGuarded(script, baseEnv({ TMUX: `${paneSock},${serverPid},0`, TMUX_PANE: pane }), lay.caller, 'run-server.sh up (inherited TMUX)');
   } else {
-    ran = runGuarded(script, baseEnv(), lay.caller, 'run-server.sh up');
+    ran = runGuarded(script, baseEnv(extra), lay.caller, 'run-server.sh up');
   }
   const state = readState(lay.runDir);
   const pid = Number(state.server_pid);
@@ -485,13 +489,20 @@ function verdict(entries: EnvEntry[], worker: string, key: string): Verdict {
   };
 }
 
-/** The real probe of the real server <pid> on <port> (lsof's listing cut to that pid), judged for <worker>. */
+/**
+ * The real probe of the real server <pid> on <port>, judged for <worker>. Its listing is the real lsof's for
+ * that pid alone (`-a -p <pid>`, the same fields): no other process is read, and a loaded machine's full
+ * listing cannot outlast the probe's 5 s.
+ */
 async function judgeServer(port: number, pid: number, worker: string): Promise<Verdict> {
   const deps: EnvProbeDeps = {
     ...DEFAULT_ENV_PROBE_DEPS,
     run: async (command, args, options) => {
-      const result = await DEFAULT_ENV_PROBE_DEPS.run(command, args, options);
-      return command === 'lsof' && args[0] === '-nP' ? { ...result, stdout: onlyPid(result.stdout, pid) } : result;
+      if (command === 'lsof' && args.join(' ') === '-nP -iTCP -sTCP:LISTEN -F pcn') {
+        const result = await DEFAULT_ENV_PROBE_DEPS.run('lsof', ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-F', 'pcn'], options);
+        return { ...result, stdout: onlyPid(result.stdout, pid) };
+      }
+      return DEFAULT_ENV_PROBE_DEPS.run(command, args, options);
     },
   };
   const probe = await probeListeners(deps);
@@ -655,9 +666,11 @@ async function t3(row: string): Promise<MarkOutcome> {
     case '8s':
       return trapRow('s');
     case '8e': {
+      // The CM_DB_PATH check fails after go (run-server.sh's existing seam fault:up-db-unreadable: the server's
+      // environment reads as unreadable, E8): `up` ends before the record's point.
       const lay = layout('outside');
-      makeRepo(lay.repo, EXIT_JS);
-      const ran = await up(lay, await freePort(), 'none', 2);
+      makeRepo(lay.repo, LISTEN_JS);
+      const ran = await up(lay, await freePort(), 'none', 2, { CM_VERIFY_TEST_HANDOFF: 'fault:up-db-unreadable' });
       return { exit: ran.status, calls: calls(), records: recordFiles().length };
     }
     case '9': {

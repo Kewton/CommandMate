@@ -11,16 +11,18 @@ import {
   closeSync,
   constants as fsConstants,
   fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readSync,
   realpathSync,
   renameSync,
   unlinkSync,
   writeSync,
   type Stats,
 } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import { config as dotenvConfig } from 'dotenv';
 import { DaemonStatus, StartOptions } from '../types';
 import { DaemonState, PidManager } from './pid-manager';
@@ -42,11 +44,15 @@ import {
   SERVER_MARK_DEFAULT_BASE,
   SERVER_MARK_ENV,
   SERVER_MARK_LSTART_ENV,
+  SERVER_MARK_MAX_BYTES,
+  SERVER_MARK_RUN_ID_PATTERN,
   SERVER_MARK_SESSION_LOOKUP_FAILED,
   SERVER_MARK_SESSION_NO_TMUX,
   SERVER_MARK_VERSION,
   normalizeLstart,
+  parseServerMarkRecord,
   serverMarkDirName,
+  type ServerMarkLauncher,
   type ServerMarkRecord,
 } from '../types/server-mark';
 
@@ -270,7 +276,7 @@ export interface ServerMarkLauncherDeps {
 /** Bounded: a hung git or tmux must not hold `start` open. */
 const MARK_COMMAND_TIMEOUT_MS = 3000;
 
-const DEFAULT_SERVER_MARK_DEPS: ServerMarkLauncherDeps = {
+export const DEFAULT_SERVER_MARK_DEPS: ServerMarkLauncherDeps = {
   base: () => process.env[SERVER_MARK_BASE_ENV] || SERVER_MARK_DEFAULT_BASE,
   getuid: () => (typeof process.getuid === 'function' ? process.getuid() : -1),
   pid: () => process.pid,
@@ -348,6 +354,75 @@ function launcherSession(deps: ServerMarkLauncherDeps): string {
   return answer[2];
 }
 
+/** What a record's name is: 32 hex digits (as the verifier requires). */
+const RECORD_FILE_NAME = /^[0-9a-f]{32}\.json$/;
+
+/**
+ * The private record directory of this user under `deps.base()`, made (0700) when
+ * it is not there; null when it cannot be made or is not a directory of this
+ * user's with no access for anyone else.
+ */
+function serverMarkDir(deps: ServerMarkLauncherDeps): string | null {
+  const uid = deps.getuid();
+  if (uid < 0) return null;
+  const dir = join(deps.base(), serverMarkDirName(uid));
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+  }
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0) return null;
+  return dir;
+}
+
+/**
+ * Decide where this launch's record goes (Issue #4433): make (or check) the
+ * private record directory and name a new file in it. Nothing is written there.
+ * Null when the directory is not one to use or anything else goes wrong. Never
+ * throws.
+ */
+export function prepareServerMarkPath(deps: ServerMarkLauncherDeps): string | null {
+  try {
+    const dir = serverMarkDir(deps);
+    if (dir === null) return null;
+    const hex = deps.randomHex();
+    if (!/^[0-9a-f]{32}$/.test(hex)) return null;
+    const path = join(dir, `${hex}.json`);
+    if (/\s/.test(path)) return null;
+    return path;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when `path` is a record path {@link prepareServerMarkPath} would name: an
+ * absolute `<32 hex>.json` directly in this user's private record directory under
+ * `deps.base()` (which is made when it is not there). Never throws.
+ */
+export function isServerMarkRecordPath(path: string, deps: ServerMarkLauncherDeps): boolean {
+  try {
+    if (!path.startsWith('/') || /\s|\0/.test(path) || !RECORD_FILE_NAME.test(basename(path))) return false;
+    const dir = serverMarkDir(deps);
+    return dir !== null && dirname(path) === dir;
+  } catch {
+    return false;
+  }
+}
+
+/** Where a launch comes from, read from the launcher's own cwd, git root and tmux pane. */
+function readLaunchOrigin(deps: ServerMarkLauncherDeps): Omit<PreparedServerMark, 'path'> {
+  const cwd = deps.cwd();
+  const top = deps.run('git', ['-C', cwd, 'rev-parse', '--show-toplevel']);
+  const topPath = top.status === 0 ? top.stdout.trim() : '';
+  return {
+    launcherCwd: realpathOr(cwd),
+    worktreeRoot: topPath.startsWith('/') ? realpathOr(topPath) : null,
+    session: launcherSession(deps),
+  };
+}
+
 /**
  * Decide this launch's mark before the spawn (Issue #4433): make (or check) the
  * private record directory and read where the launch comes from. Null — the
@@ -357,34 +432,42 @@ function launcherSession(deps: ServerMarkLauncherDeps): string {
  */
 export function prepareServerMark(deps: ServerMarkLauncherDeps): PreparedServerMark | null {
   try {
-    const uid = deps.getuid();
-    if (uid < 0) return null;
-    const dir = join(deps.base(), serverMarkDirName(uid));
-    try {
-      mkdirSync(dir, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null;
-    }
-    const stat = lstatSync(dir);
-    if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0) return null;
-    const hex = deps.randomHex();
-    if (!/^[0-9a-f]{32}$/.test(hex)) return null;
-    const path = join(dir, `${hex}.json`);
-    if (/\s/.test(path)) return null;
-
-    const cwd = deps.cwd();
-    const top = deps.run('git', ['-C', cwd, 'rev-parse', '--show-toplevel']);
-    const topPath = top.status === 0 ? top.stdout.trim() : '';
-    return {
-      path,
-      launcherCwd: realpathOr(cwd),
-      worktreeRoot: topPath.startsWith('/') ? realpathOr(topPath) : null,
-      session: launcherSession(deps),
-    };
+    const path = prepareServerMarkPath(deps);
+    if (path === null) return null;
+    return { path, ...readLaunchOrigin(deps) };
   } catch {
     return null;
   }
 }
+
+/**
+ * A launch named by run-server.sh (Issue #4814 PR-C): the record path it was
+ * given at `prepare`, with where the launch comes from read now, from `deps.cwd()`
+ * (the caller's cwd before run-server.sh moved into its checkout). Null when the
+ * path is not one {@link prepareServerMarkPath} would name. Never throws.
+ */
+export function preparedServerMarkAt(path: string, deps: ServerMarkLauncherDeps): PreparedServerMark | null {
+  try {
+    if (!isServerMarkRecordPath(path, deps)) return null;
+    return { path, ...readLaunchOrigin(deps) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Who writes a record and for which run (Issue #4814 PR-C, H2: one writer for both
+ * launchers). The daemon's is {@link DAEMON_SERVER_MARK_ORIGIN}.
+ */
+export interface ServerMarkOrigin {
+  launcher: ServerMarkLauncher;
+  /** realpath of run-server.sh's checkout; null for the daemon. */
+  repoRoot: string | null;
+  /** run-server.sh's run id; absent for the daemon. */
+  runId?: string;
+}
+
+export const DAEMON_SERVER_MARK_ORIGIN: Readonly<ServerMarkOrigin> = { launcher: 'daemon', repoRoot: null };
 
 /**
  * Write the record of a launch whose detached child is `pid` (its own process
@@ -392,22 +475,30 @@ export function prepareServerMark(deps: ServerMarkLauncherDeps): PreparedServerM
  * reads it (`LC_ALL=C TZ=UTC0 ps -o lstart=`). Exclusive create, no symlink
  * follow, mode 0600. False — the server then carries a mark nobody can verify,
  * which is judged like no mark — when any of that fails. Never throws.
+ * `origin` is the daemon's unless run-server.sh's entry names its own.
  */
-export function writeServerMarkRecord(mark: PreparedServerMark, pid: number, deps: ServerMarkLauncherDeps): boolean {
+export function writeServerMarkRecord(
+  mark: PreparedServerMark,
+  pid: number,
+  deps: ServerMarkLauncherDeps,
+  origin: Readonly<ServerMarkOrigin> = DAEMON_SERVER_MARK_ORIGIN
+): boolean {
   try {
     const lstart = deps.run('ps', ['-o', 'lstart=', '-p', String(pid)], SERVER_MARK_LSTART_ENV);
     const leaderStartTime = lstart.status === 0 ? normalizeLstart(lstart.stdout) : '';
     if (leaderStartTime === '') return false;
+    if (origin.runId !== undefined && !SERVER_MARK_RUN_ID_PATTERN.test(origin.runId)) return false;
     const record: ServerMarkRecord = {
       v: SERVER_MARK_VERSION,
-      launcher: 'daemon',
+      launcher: origin.launcher,
       pgid: pid,
       leaderStartTime,
       launcherCwd: mark.launcherCwd,
       worktreeRoot: mark.worktreeRoot,
-      repoRoot: null,
+      repoRoot: origin.repoRoot,
       session: mark.session,
       launchedAt: deps.now().toISOString(),
+      ...(origin.runId !== undefined ? { runId: origin.runId } : {}),
     };
     const fd = openSync(
       mark.path,
@@ -420,6 +511,62 @@ export function writeServerMarkRecord(mark: PreparedServerMark, pid: number, dep
     } finally {
       closeSync(fd);
     }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The record a remover may take away: its own launch's, as the launcher fixed it in memory. */
+export interface ServerMarkRemoval {
+  launcher: ServerMarkLauncher;
+  pgid: number;
+  /** As the launcher read it (`LC_ALL=C TZ=UTC0 ps -o lstart=`); compared with whitespace collapsed. */
+  leaderStartTime: string;
+  runId: string;
+}
+
+/**
+ * Remove the record at `path` only when it is the launch `expected` names
+ * (Issue #4814 PR-C, M4): `path` one {@link prepareServerMarkPath} would name, a
+ * regular file of this user's (not a symlink, one link, at most 4 KiB) holding a
+ * complete v1 record of the same launcher, pgid, leader start time and runId.
+ * The file read is the file removed (its device and inode looked at again just
+ * before the unlink). False when anything differs or cannot be read — the record
+ * is then kept, which judges nothing more leniently (M6). Never throws.
+ */
+export function removeServerMarkRecord(path: string, expected: ServerMarkRemoval, deps: ServerMarkLauncherDeps): boolean {
+  try {
+    if (!isServerMarkRecordPath(path, deps)) return false;
+    if (!SERVER_MARK_RUN_ID_PATTERN.test(expected.runId) || normalizeLstart(expected.leaderStartTime) === '') return false;
+    const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    let read: Stats;
+    let text: string;
+    try {
+      read = fstatSync(fd);
+      if (!read.isFile() || read.uid !== deps.getuid() || read.nlink !== 1 || read.size > SERVER_MARK_MAX_BYTES) {
+        return false;
+      }
+      const buffer = Buffer.alloc(SERVER_MARK_MAX_BYTES + 1);
+      const length = readSync(fd, buffer, 0, buffer.length, 0);
+      if (length > SERVER_MARK_MAX_BYTES) return false;
+      text = buffer.subarray(0, length).toString('utf8');
+    } finally {
+      closeSync(fd);
+    }
+    const record = parseServerMarkRecord(text);
+    if (
+      record === null ||
+      record.launcher !== expected.launcher ||
+      record.pgid !== expected.pgid ||
+      record.leaderStartTime !== normalizeLstart(expected.leaderStartTime) ||
+      record.runId !== expected.runId
+    ) {
+      return false;
+    }
+    const now = lstatSync(path);
+    if (now.dev !== read.dev || now.ino !== read.ino) return false;
+    unlinkSync(path);
     return true;
   } catch {
     return false;

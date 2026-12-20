@@ -12,11 +12,12 @@
  *     start time of that group's leader, and where the launch came from (the
  *     launcher's cwd, its git root, its tmux session).
  *
- * The shape also admits `launcher: 'run-server'` with a `repoRoot` (the judge's
- * UAT server, scripts/uat/run-server.sh). Nothing writes it today: that
- * launcher is left unmarked until its run ownership is designed (Sprint 10), so
- * its server is judged like any unmarked one. Accepting the value changes no
- * verdict — a record is still verified only by its group and leader.
+ * `launcher: 'run-server'` records carry a `repoRoot` (the run-server.sh
+ * checkout) and a `runId` (Issue #4814 PR-C). They are written by the same
+ * writer as the daemon's (daemon.ts), which run-server.sh reaches through
+ * `dist/cli/utils/server-mark-cli.js`; a record is still verified only by its
+ * group and leader. `runId` names the run so that run-server.sh removes only
+ * its own record; it is never an input of the verdict.
  *
  * The verifier (src/lib/verification/env-snapshot.ts) accepts a mark only when
  * the listener is in the recorded group and that group's leader is the recorded
@@ -35,7 +36,7 @@ export const SERVER_MARK_BASE_ENV = 'CM_SERVER_MARK_BASE';
 
 /**
  * Fixed, not `os.tmpdir()`: a launcher that starts its server under `env -i`
- * (run-server.sh, once it writes marks) must agree with the daemon about where
+ * (run-server.sh) must agree with the daemon about where
  * records live.
  */
 export const SERVER_MARK_DEFAULT_BASE = '/tmp';
@@ -73,13 +74,21 @@ export interface ServerMarkRecord {
   launcherCwd: string;
   /** realpath of `git rev-parse --show-toplevel` in the launcher's cwd; null outside git. */
   worktreeRoot: string | null;
-  /** run-server.sh's checkout (realpath); null for the daemon (the only writer today). */
+  /** run-server.sh's checkout (realpath); null for the daemon. */
   repoRoot: string | null;
   /** The launcher's tmux session name, {@link SERVER_MARK_SESSION_NO_TMUX} or {@link SERVER_MARK_SESSION_LOOKUP_FAILED}. */
   session: string;
   /** ISO time the record was written. */
   launchedAt: string;
+  /**
+   * run-server.sh's run id (Issue #4814 PR-C): what its removal compares, never
+   * an input of the verdict. Absent from the daemon's records.
+   */
+  runId?: string;
 }
+
+/** The shape of a {@link ServerMarkRecord.runId} (run-server.sh: `<yymmddHHMMSS>-<hex>`). */
+export const SERVER_MARK_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
 
 /** `<prefix><uid>`. */
 export function serverMarkDirName(uid: number): string {
@@ -97,7 +106,8 @@ const isAbsolutePath = (value: unknown): value is string =>
 /**
  * Parse a record. Anything that is not exactly a v1 record — wrong types, a
  * relative path, an empty start time, a non-positive group — is null, which
- * the verifier reads as an invalid mark.
+ * the verifier reads as an invalid mark. `runId` is carried over only when it
+ * has its shape; it decides nothing here (an odd one is dropped, not refused).
  */
 export function parseServerMarkRecord(text: string): ServerMarkRecord | null {
   let value: unknown;
@@ -127,5 +137,6 @@ export function parseServerMarkRecord(text: string): ServerMarkRecord | null {
     repoRoot: r.repoRoot as string | null,
     session: r.session,
     launchedAt: r.launchedAt,
+    ...(typeof r.runId === 'string' && SERVER_MARK_RUN_ID_PATTERN.test(r.runId) ? { runId: r.runId } : {}),
   };
 }

@@ -45,6 +45,14 @@
 #     harm is the state's content only (old values in the new state, or the new run's lines lost); the
 #     destructive acts are decided by memory and stay closed. `up` and `cleanup` refuse (exit 2) a CM_RUN_LOCK_DIR without CM_UAT_SOCK_BASE, or a
 #     relative one of the two (run_lock_require_same_base).
+#   - The launch mark (#4814 PR-C): `up` marks its server the way `commandmate start --daemon` does, through
+#     dist/cli/utils/server-mark-cli.js (daemon.ts's writer: run-server.sh never builds a record). `prepare` names
+#     the record before the fork (the server gets CM_SERVER_MARK=<record>), `write` writes it after the
+#     CM_DB_PATH check and before the wait for the listen (never before go), from the caller's cwd before `up`
+#     moved into the checkout. No entry, an entry that fails or an answer that cannot be read is a server started
+#     unmarked (env-clean judges it as before). `up`'s trap and `down` remove only the record at the path fixed in
+#     memory (down: its one read of the state), and the entry removes it only when it is that run's (pgid, start
+#     time, run id), once the server is shown gone.
 #   - A failed `up` undoes what it made (its own pid, tmux server, socket
 #     directory, lock) before it exits. With --wait-listen, `up` also waits for
 #     the recorded pid to LISTEN on the port and fails when it exits first (for
@@ -83,6 +91,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SOCK_BASE="${CM_UAT_SOCK_BASE:-/tmp}"
 SOCK_BASE="${SOCK_BASE%/}"
 SERVER_ENTRY="${CM_UAT_SERVER_ENTRY:-dist/server/server.js}"
+# The entry over daemon.ts's launch-mark writer (#4814 PR-C); without it the server starts unmarked.
+SERVER_MARK_CLI="$REPO_ROOT/dist/cli/utils/server-mark-cli.js"
 STATE_NAME="uat-run.state"
 # A unix socket path may be at most 104 bytes on macOS, including the NUL.
 SOCK_PATH_MAX=103
@@ -832,6 +842,58 @@ RECORD
     return $rc
 }
 
+# ---------------------------------------------------------------- launch mark
+
+# mark_prepare — sets UP_MARK_PATH to the record path the entry names (`prepare`: the private directory made,
+# nothing written), or leaves it empty: no entry, an entry that failed or an answer that is not one absolute
+# path without blanks is a server started unmarked (#4814 M6). Never fails `up`.
+mark_prepare() {
+    local out
+    UP_MARK_PATH=""
+    if [ ! -f "$SERVER_MARK_CLI" ]; then
+        log "no launch mark: $SERVER_MARK_CLI is not there (the server starts unmarked)"
+        return 0
+    fi
+    if ! out=$(node "$SERVER_MARK_CLI" prepare 2>/dev/null); then
+        log "no launch mark: the record directory cannot be used (the server starts unmarked)"
+        return 0
+    fi
+    case "$out" in
+        /*) ;;
+        *)
+            log "no launch mark: the entry's answer is not a path (the server starts unmarked)"
+            return 0
+            ;;
+    esac
+    case "$out" in
+        *[[:space:]]*)
+            log "no launch mark: the entry's answer is not one path (the server starts unmarked)"
+            return 0
+            ;;
+    esac
+    UP_MARK_PATH=$out
+}
+
+# mark_write <caller's cwd> — the record of this run's server (UP_SERVER_PID leads its group), written by the
+# entry. A record not written is logged: the server then carries a mark nobody can verify (judged as unmarked).
+mark_write() {
+    [ -n "$UP_MARK_PATH" ] || return 0
+    node "$SERVER_MARK_CLI" write --path "$UP_MARK_PATH" --pid "$UP_SERVER_PID" --cwd "$1" --repo-root "$REPO_ROOT" --run-id "$UP_TOKEN" 2>/dev/null ||
+        log "the launch mark record was not written ($UP_MARK_PATH): env-clean judges this server as unmarked"
+}
+
+# mark_remove_recorded <state copy> — removes the record the copy names (mark_path; `up`'s memory or the text
+# of a state read once), by the copy's server_pid, server_lstart and run_id alone: the entry removes it only
+# when it is that run's complete record. One that is not (another run's, broken) is kept, and logged.
+mark_remove_recorded() {
+    local copy=$1 path
+    path=$(text_get "$copy" mark_path)
+    [ -n "$path" ] && [ -e "$path" ] && [ -f "$SERVER_MARK_CLI" ] || return 0
+    node "$SERVER_MARK_CLI" remove --path "$path" --pgid "$(text_get "$copy" server_pid)" \
+        --lstart "$(text_get "$copy" server_lstart)" --run-id "$(text_get "$copy" run_id)" 2>/dev/null ||
+        log "the launch mark record $path is kept: it is not shown to be run $(text_get "$copy" run_id)'s"
+}
+
 # ------------------------------------------------------------------------ up
 
 UP_TOKEN=""
@@ -849,11 +911,13 @@ UP_LOCK_TOKEN=""
 UP_PORT=""
 UP_RUN_DIR=""
 UP_SOCK_DIR=""
+# The launch mark's record path (#4814 PR-C), fixed before the fork; empty for a server started unmarked.
+UP_MARK_PATH=""
 
-# up_memory_copy — this run's memory in the form of a state copy (for down_stop / down_release).
+# up_memory_copy — this run's memory in the form of a state copy (for down_stop / down_release / mark_remove_recorded).
 up_memory_copy() {
-    printf 'run_id=%s\nserver_pid=%s\nserver_lstart=%s\nlock_token=%s\nport=%s\nrun_dir=%s\nsock_dir=%s\n' \
-        "$UP_TOKEN" "$UP_SERVER_PID" "$UP_SERVER_LSTART" "$UP_LOCK_TOKEN" "$UP_PORT" "$UP_RUN_DIR" "$UP_SOCK_DIR"
+    printf 'run_id=%s\nserver_pid=%s\nserver_lstart=%s\nlock_token=%s\nport=%s\nrun_dir=%s\nsock_dir=%s\nmark_path=%s\n' \
+        "$UP_TOKEN" "$UP_SERVER_PID" "$UP_SERVER_LSTART" "$UP_LOCK_TOKEN" "$UP_PORT" "$UP_RUN_DIR" "$UP_SOCK_DIR" "$UP_MARK_PATH"
 }
 
 # Undoes a failed `up`: only what this run made and recorded (design §4.5). Before `go` the server (the
@@ -867,7 +931,9 @@ up_memory_copy() {
 # A release that answers `kept` (the lock is another run's) writes nothing again: with this run's server
 # shown gone that is `failed`, the socket directory removed whole. Before go the child is signalled only
 # when its start time is the one fixed at the fork (UP_SERVER_LSTART); else it is left to withdraw by itself
-# (lock_child_wait gives up once this shell is gone).
+# (lock_child_wait gives up once this shell is gone). After go, once the server is shown gone, the launch
+# mark's record at UP_MARK_PATH is removed when it is this run's (mark_remove_recorded on the memory; before
+# go no record has been written).
 up_on_exit() {
     local rc=$? st expect sock_dir copy
     [ "$UP_DONE" -eq 1 ] && return 0
@@ -881,6 +947,8 @@ up_on_exit() {
         DOWN_REAP_PID=$UP_SERVER_PID
         copy=$(up_memory_copy)
         if down_stop "$copy" t1; then
+            # The server is shown gone: its record goes, by this run's memory alone (#4814 PR-C, M4).
+            [ "$LEADER_STUCK" -eq 1 ] || mark_remove_recorded "$copy"
             expect=failed
             [ "$LEADER_STUCK" -ne 1 ] || expect=failed-server-left
             [ -z "$UP_STATE" ] || state_set_owned "$UP_STATE" "$UP_TOKEN" status "$expect" || true
@@ -1045,13 +1113,17 @@ up_refuse_live_run_dir() {
 }
 
 cmd_up() {
-    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit limit_t0
+    local run_id sock_dir sock tmux_pid db i isolation=1 deadline v limit_exit limit_t0 caller_cwd
+    # The launch mark's launcherCwd / worktreeRoot are the caller's (#4814 PR-C), read before `up` moves anywhere.
+    caller_cwd=$PWD
     # --own-home (#3312): appended after CM_UAT_ISOLATION=1 on the server line,
     # so env sets the later value. Empty otherwise (the expansion below is the
     # bash 3.2 `set -u` safe form of an empty array).
     local own_home_env=()
     # Test seams only, set across env -i (empty in production; ${arr[@]+...} is the bash 3.2 form).
     local test_seams=()
+    # CM_SERVER_MARK=<record> for the server when the launch is marked (#4814 PR-C); empty otherwise.
+    local mark_env=()
     if [ "$OWN_HOME" -eq 1 ]; then
         isolation=own-home
         own_home_env=(CM_UAT_ISOLATION=own-home "CM_UAT_DEDICATED_USER=$(id -un)")
@@ -1141,6 +1213,10 @@ cmd_up() {
     [ -n "$tmux_pid" ] || exit 1
     state_set "$UP_STATE" tmux_pid "$tmux_pid"
 
+    # #4814 PR-C: the record is named before the fork and handed to the server; it is written after go.
+    mark_prepare
+    [ -z "$UP_MARK_PATH" ] || mark_env=("CM_SERVER_MARK=$UP_MARK_PATH")
+
     cd "$REPO_ROOT" || exit 1
     # The handover's signal (go) and receipt (ack) are named by this run: a second `up` on the same run dir
     # (after `down`) never meets an earlier run's. Removed and seen absent before the fork, or nothing starts.
@@ -1169,6 +1245,7 @@ cmd_up() {
         CM_OPENCODE_SESSION_FILE="$RUN_DIR/opencode-sessions.json" \
         CM_OPENCODE_PORT_FILE="$RUN_DIR/opencode-ports.json" \
         ${test_seams[@]+"${test_seams[@]}"} \
+        ${mark_env[@]+"${mark_env[@]}"} \
         nohup /bin/bash -c '. "$1" || exit 75; lock_child_wait "$2" "$3" "$4" "$5" || exit 75; unset CM_VERIFY_TEST_HANDOFF CM_VERIFY_TEST_HANDOFF_DIR CM_VERIFY_TEST_OBS_FAULT CM_VERIFY_TEST_OBS_FAULT_FILE; shift 6; exec "$@"' \
         cm-uat-child "$REPO_ROOT/scripts/lib/machine-lock.sh" "$UP_GO" "$UP_ACK" "$deadline" "$$" -- node "$SERVER_ENTRY" >"$RUN_DIR/server.log" 2>&1 </dev/null &
     UP_SERVER_PID=$!
@@ -1190,7 +1267,8 @@ cmd_up() {
     fi
     if ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" ||
         ! state_set "$UP_STATE" lock_token "$UP_LOCK_TOKEN" ||
-        ! state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART"; then
+        ! state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART" ||
+        { [ -n "$UP_MARK_PATH" ] && ! state_set "$UP_STATE" mark_path "$UP_MARK_PATH"; }; then
         kill -s KILL "$UP_SERVER_PID" 2>/dev/null
         wait "$UP_SERVER_PID" 2>/dev/null
         UP_CHILD_REAPED=1
@@ -1298,6 +1376,9 @@ cmd_up() {
     # #4814 (T2 row 5): the success end writes only its own run's state; another run's there (another lock on
     # the same run dir) fails this `up`, and the trap undoes this run from memory.
     state_set_owned "$UP_STATE" "$run_id" db_path "$db" || fail_up "state-owned-by-another-run"
+    # #4814 PR-C: the launch mark's record, after the CM_DB_PATH check and before the wait for the listen (never
+    # before go, #4551). Whether it is written or not, what follows looks at the server as before.
+    mark_write "$caller_cwd"
     i=0
     while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID"; do
         if up_server_ended; then
@@ -1327,7 +1408,7 @@ cmd_up() {
 # ---------------------------------------------------------------------- down
 
 # The state is read once (the copy) and every decision is the copy's: what is stopped and released, the
-# socket directory, `isolation`, the run whose state and record are written and compared (#4814 M4). The
+# socket directory, the launch mark's record (removed once the server is gone, when it is the copy's run's), `isolation`, the run whose state and record are written and compared (#4814 M4). The
 # writes to the state and the comparison of the shared-file record are made after the stop and before the
 # release (N1): `status` as expected first (stop-refused-lock when the lock's record is another run's, else
 # stopped), written again only when the release answered otherwise (deferred / not-head / unknown, or
@@ -1358,6 +1439,8 @@ cmd_down() {
 
     if down_stop "$copy"; then
         go=1
+        # The server is shown gone: the record the copy names goes, when it is the copy's run's (#4814 PR-C, M4).
+        [ "$LEADER_STUCK" -eq 1 ] || mark_remove_recorded "$copy"
         expect=stopped
         [ "$DOWN_CLASS" != other ] || expect=stop-refused-lock
     else
