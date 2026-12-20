@@ -35,6 +35,13 @@
 #     while any process of the group is alive (docs/design/run-lock-machine-lock-4288.md).
 #     `down` stops the server and what is left of its group (only what is shown to be this
 #     run's), then releases the lock as the head of its queue; it says "stopped" only then.
+#   - Whose run it acts on (#4814): `up` fixes its own run in memory when it forks the server (run id,
+#     server pid and start time, lock token, port, run dir, socket directory), and its failure trap stops,
+#     releases and removes by those alone — never by reading the state again, which another run on the
+#     same run dir may have written. `down` reads the state once and decides by that copy. Both write the
+#     state only while it still records their run, and before the lock is released (the lock is then
+#     still theirs). `up` and `cleanup` refuse (exit 2) a CM_RUN_LOCK_DIR without CM_UAT_SOCK_BASE, or a
+#     relative one of the two (run_lock_require_same_base).
 #   - A failed `up` undoes what it made (its own pid, tmux server, socket
 #     directory, lock) before it exits. With --wait-listen, `up` also waits for
 #     the recorded pid to LISTEN on the port and fails when it exits first (for
@@ -100,7 +107,24 @@ state_set() {
     } >"$tmp" && mv -f "$tmp" "$file"
 }
 
+# state_set_owned <state file> <run id> <key> <value> — state_set, only while the file is there and still
+# records <run id> (#4814 M4): it never makes a state that is gone, nor writes the state of a run that came
+# after (another `up` on the same run dir). 1, logged, when it did not write.
+state_set_owned() {
+    if [ -z "$2" ] || [ ! -f "$1" ] || [ "$(state_get "$1" run_id)" != "$2" ]; then
+        log "${1:-the state} no longer records run ${2:-?}: $3 is not written there"
+        return 1
+    fi
+    state_set "$1" "$3" "$4"
+}
+
 # ------------------------------------------------------------- verification
+
+# server_lstart_of <pid> — the process's start time as ps prints it in the C locale and UTC (blanks squeezed),
+# or nothing when ps cannot say. `up` fixes it when it forks the server; a stop compares it (#4814 M4).
+server_lstart_of() {
+    LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'
+}
 
 # env_value_of <pid> <name> — a variable from the process's own environment.
 env_value_of() {
@@ -164,11 +188,13 @@ drain_members() {
     [ "$(lock_obs_kill0 group "-$g")" = gone ]
 }
 
-# stop_recorded <state file> [new|old]
+# stop_recorded <state copy> [new|old]
 #
-# Stops the server recorded in <state file>, verified: alive, not a zombie, its CM_DB_PATH under
-# the run dir, listening alone on the port (or not yet), and — in the new form — the leader of
-# a group of its own. Sets LEADER_STATE: unrecorded | dead | zombie | alive-unverified |
+# Stops the server recorded in <state copy> (the text of a state read once, or the memory of `up`'s
+# trap; #4814 M4), verified: alive, not a zombie, started when the copy says (server_lstart, when it
+# records one), its CM_DB_PATH under the run dir, listening alone on the port (or not yet), and — in
+# the new form — the leader of a group of its own. server_pid_stopped goes to DOWN_STATE_FILE only
+# while that file still records the copy's run. Sets LEADER_STATE: unrecorded | dead | zombie | alive-unverified |
 # alive-verified, and, for a verified leader in the new form, GROUP_SNAPSHOT (the pids that were in
 # its group while it lived; GROUP_SNAPSHOT_RC 1 when ps could not say). LEADER_STUCK=1 when it was
 # sent TERM and did not end. Returns 0 when it is gone (or was never started), 1 when it refused or
@@ -179,15 +205,18 @@ GROUP_SNAPSHOT=""
 GROUP_SNAPSHOT_RC=0
 # A pid the caller is the parent of (up's trap): reaped with `wait` as soon as it has ended.
 DOWN_REAP_PID=""
+# The state file the procedure below may write (server_pid_stopped), only while it records the copy's run.
+DOWN_STATE_FILE=""
 stop_recorded() {
-    local state=$1 form=${2:-new} pid port run_dir db listeners i kout stat leads
+    local copy=$1 form=${2:-new} pid port run_dir lstart now db listeners i kout stat leads
     LEADER_STATE=unrecorded
     LEADER_STUCK=0
     GROUP_SNAPSHOT=""
     GROUP_SNAPSHOT_RC=0
-    pid=$(state_get "$state" server_pid)
-    port=$(state_get "$state" port)
-    run_dir=$(state_get "$state" run_dir)
+    pid=$(text_get "$copy" server_pid)
+    port=$(text_get "$copy" port)
+    run_dir=$(text_get "$copy" run_dir)
+    lstart=$(text_get "$copy" server_lstart)
     [ -n "$pid" ] || return 0
     kout=$(lock_obs_kill0 pid "$pid")
     case "$kout" in
@@ -212,8 +241,15 @@ stop_recorded() {
     esac
     LEADER_STATE="alive-unverified"
     if [ -z "$run_dir" ] || [ -z "$port" ]; then
-        log "state $state has no run_dir/port: not stopping pid $pid"
+        log "the state has no run_dir/port: not stopping pid $pid"
         return 1
+    fi
+    if [ -n "$lstart" ]; then
+        now=$(server_lstart_of "$pid")
+        if [ "$now" != "$lstart" ]; then
+            log "pid $pid started at '${now:-?}', not at the recorded '$lstart' (its number may be somebody else's now): not stopping it"
+            return 1
+        fi
     fi
     db=$(env_value_of "$pid" CM_DB_PATH)
     case "$db" in
@@ -258,17 +294,17 @@ stop_recorded() {
         return 1
     fi
     if [ "$DOWN_REAP_PID" = "$pid" ]; then wait "$pid" 2>/dev/null; fi
-    state_set "$state" server_pid_stopped "$pid"
+    state_set_owned "$DOWN_STATE_FILE" "$(text_get "$copy" run_id)" server_pid_stopped "$pid" || true
     return 0
 }
 
-# down_classify <state file> — prints what the lock's record is, against uat-run.state (design
-# §2.4): t1 | t0-up-alive | t0-up-dead | old | other | absent.
+# down_classify <state copy> — prints what the lock's record is, against the copy of uat-run.state
+# (design §2.4): t1 | t0-up-alive | t0-up-dead | old | other | absent.
 down_classify() {
-    local state=$1 run_id lock_token server_pid
-    run_id=$(state_get "$state" run_id)
-    lock_token=$(state_get "$state" lock_token)
-    server_pid=$(state_get "$state" server_pid)
+    local copy=$1 run_id lock_token server_pid
+    run_id=$(text_get "$copy" run_id)
+    lock_token=$(text_get "$copy" lock_token)
+    server_pid=$(text_get "$copy" server_pid)
     run_lock_begin "$(run_lock_dir)"
     lock_obs_owner down-owner "$(run_lock_dir)"
     run_lock_end
@@ -297,22 +333,32 @@ down_classify() {
     esac
 }
 
-# down_procedure <state file> [<record class>] — what `down` does, and what the failure trap of `up`
-# does after the signal (design §2.4 tables C and C′): stop the server and, in the new form, what is
-# left of its group when that is shown to be this run's; then release the lock as the head. Sets
-# DOWN_STATUS (stopped | stop-refused | stop-refused-group | stop-refused-lock) and DOWN_SERVER_STOPPED.
-# "stopped" only when the release answered released or missing. Returns 0 only for stopped.
+# What `down` does, and what the failure trap of `up` does after the signal (design §2.4 tables C and
+# C′), in two halves so that its caller writes the state and compares the shared-file record between
+# them — while the lock is still this run's (#4814 N1):
+#
+#   down_stop <state copy> [<record class>] — stop the server and, in the new form, what is left of its
+#     group when that is shown to be this run's. Returns 0 when the release may be asked (the server and
+#     its group are gone, or the leader would not exit: the release then defers), 1 with DOWN_STATUS
+#     (stop-refused | stop-refused-group | stop-refused-lock) otherwise. Sets DOWN_SERVER_STOPPED and
+#     DOWN_CLASS (the lock's record against the copy).
+#   down_release <state copy> — release the lock as the head under the copy's tokens. DOWN_STATUS
+#     stopped only when the release answered released or missing (returns 0), else stop-refused-lock.
+#
+# Everything is decided by the copy (#4814 M4): the text of a state read once, or `up`'s memory. The form
+# (new / old) is the copy's lock_token's.
 DOWN_STATUS=""
 DOWN_SERVER_STOPPED=0
-down_procedure() {
-    local state=$1 class=${2:-} run_id lock_token server_pid run_dir form=new members="" p db unverified="" tokens gs
+DOWN_CLASS=""
+down_stop() {
+    local copy=$1 class=${2:-} lock_token server_pid run_dir form=new members="" p db unverified="" gs
     DOWN_STATUS=stop-refused
     DOWN_SERVER_STOPPED=0
-    run_id=$(state_get "$state" run_id)
-    lock_token=$(state_get "$state" lock_token)
-    server_pid=$(state_get "$state" server_pid)
-    run_dir=$(state_get "$state" run_dir)
-    [ -n "$class" ] || class=$(down_classify "$state")
+    lock_token=$(text_get "$copy" lock_token)
+    server_pid=$(text_get "$copy" server_pid)
+    run_dir=$(text_get "$copy" run_dir)
+    [ -n "$class" ] || class=$(down_classify "$copy")
+    DOWN_CLASS=$class
     case "$class" in
         t0-up-alive)
             log "up (pid $(run_lock_field "$(run_lock_dir)" pid)) is still running and holds the lock: wait for it to finish, or stop it, then run down again"
@@ -321,9 +367,9 @@ down_procedure() {
             ;;
         old) form=old ;;
     esac
-    # The older form is the state file's (design §2.4, as cleanup_leftovers): no lock_token, whatever the lock holds.
+    # The older form is the copy's (design §2.4, as cleanup_leftovers): no lock_token, whatever the lock holds.
     [ -n "$lock_token" ] || form=old
-    if ! stop_recorded "$state" "$form"; then
+    if ! stop_recorded "$copy" "$form"; then
         if [ "$LEADER_STUCK" -ne 1 ]; then
             DOWN_STATUS=stop-refused
             return 1
@@ -380,6 +426,14 @@ down_procedure() {
         fi
     fi
     DOWN_SERVER_STOPPED=1
+    return 0
+}
+
+down_release() {
+    local copy=$1 run_id lock_token server_pid tokens
+    run_id=$(text_get "$copy" run_id)
+    lock_token=$(text_get "$copy" lock_token)
+    server_pid=$(text_get "$copy" server_pid)
     tokens="$run_id"
     [ -z "$lock_token" ] || tokens="$tokens $lock_token"
     # shellcheck disable=SC2086 # the tokens are [A-Za-z0-9-]+
@@ -399,6 +453,16 @@ down_procedure() {
     esac
     DOWN_STATUS=stop-refused-lock
     return 1
+}
+
+# down_procedure <state file> [<record class>] — both halves on one read of <state file>, writing nothing
+# but server_pid_stopped (to that file, while it records the run). Returns 0 only for stopped.
+down_procedure() {
+    local copy=""
+    [ ! -f "$1" ] || copy=$(cat "$1" 2>/dev/null)
+    DOWN_STATE_FILE=$1
+    down_stop "$copy" "${2:-}" || return 1
+    down_release "$copy"
 }
 
 # remove_socket_dir <socket dir> — stops the private tmux server and removes
@@ -429,10 +493,13 @@ text_get() {
 # not be told (EPERM, EIO, a pid that is not a number; a zombie answers alive) or was not recorded.
 OJ_GONE=0
 OJ_WHY=""
+# 1 when the state records no owner at all (no server_pid, no up_pid).
+OJ_NONE=0
 owners_judge() {
     local text=$1 server_pid up_pid lock_token entry key pid kout n=0
     OJ_GONE=0
     OJ_WHY=""
+    OJ_NONE=0
     server_pid=$(text_get "$text" server_pid)
     up_pid=$(text_get "$text" up_pid)
     lock_token=$(text_get "$text" lock_token)
@@ -454,6 +521,7 @@ owners_judge() {
         fi
     done
     if [ "$n" -eq 0 ]; then
+        OJ_NONE=1
         OJ_WHY="no owner recorded (no server_pid, no up_pid)"
         return 0
     fi
@@ -591,6 +659,9 @@ require_run_dir() {
 #                             away from them, and a production server on this machine
 #                             keeps writing them, so a change does not say who did it.
 #                             isolation.checks is what holds the run's server to it.
+#   RUN_ID  <run id>          the run that wrote the record (#4814), last; `down` compares
+#                             the record only when it is its copy's run's (a record
+#                             without the line, from before, is compared as before)
 SHARED_RECORD_NAME="codex-shared.sha256"
 CODEX_SHARED_FILES="hooks.json commandmate/cmate-agent-event.sh"
 
@@ -635,7 +706,7 @@ decide_codex_home() {
     fi
 }
 
-# write_shared_record <record file> — needs CH.
+# write_shared_record <record file> [<run id>] — needs CH.
 write_shared_record() {
     local n
     {
@@ -650,6 +721,7 @@ write_shared_record() {
         for n in "$HOME/.commandmate/opencode-sessions.json" "$HOME/.commandmate/opencode-ports.json"; do
             printf 'OBSERVED  %s  %s\n' "$(sha_of "$n")" "$n"
         done
+        [ -z "${2:-}" ] || printf 'RUN_ID  %s\n' "$2"
     }>"$1"
 }
 
@@ -660,7 +732,7 @@ check_shared_record() {
     local kind rest base="" rc=0 h p
     while read -r kind rest; do
         case "$kind" in
-            '') ;;
+            '' | RUN_ID) ;;
             CODEX_HOME) base="$rest" ;;
             OBSERVED)
                 h=${rest%%  *}
@@ -702,24 +774,59 @@ UP_SERVER_PID=""
 UP_CHILD_REAPED=0
 UP_GO=""
 UP_ACK=""
+# What this run fixed in memory (#4814 M4): its trap decides every destructive act by these alone, never
+# by reading uat-run.state again (another run may have written it meanwhile). UP_TOKEN is the run id.
+UP_SERVER_LSTART=""
+UP_LOCK_TOKEN=""
+UP_PORT=""
+UP_RUN_DIR=""
+UP_SOCK_DIR=""
+
+# up_memory_copy — this run's memory in the form of a state copy (for down_stop / down_release).
+up_memory_copy() {
+    printf 'run_id=%s\nserver_pid=%s\nserver_lstart=%s\nlock_token=%s\nport=%s\nrun_dir=%s\nsock_dir=%s\n' \
+        "$UP_TOKEN" "$UP_SERVER_PID" "$UP_SERVER_LSTART" "$UP_LOCK_TOKEN" "$UP_PORT" "$UP_RUN_DIR" "$UP_SOCK_DIR"
+}
 
 # Undoes a failed `up`: only what this run made and recorded (design §4.5). Before `go` the server (the
 # waiting child) is stopped by pid (before the publish) or by its group (after it) and the lock is
 # released by D12; after `go` it is down's own procedure on the record t1, once a server that ended
 # by itself has been reaped.
+#
+# #4814: what it stops, releases and removes is this run's memory (up_memory_copy, UP_SOCK_DIR), and
+# `status` is written only into a state that still records this run (state_set_owned), before the lock is
+# released (N1): the value it expects first, and again only when the release did not release and the lock
+# is still this run's. A release that answers `kept` (the lock is another run's) writes nothing again:
+# with this run's server shown gone that is `failed`, the socket directory removed whole.
 up_on_exit() {
-    local rc=$? st sock_dir
+    local rc=$? st expect sock_dir copy
     [ "$UP_DONE" -eq 1 ] && return 0
     [ -n "$UP_TOKEN" ] || return 0
     up_exit_mark trap
     log "up failed (exit $rc): removing what this run made"
-    sock_dir=""
-    [ -z "$UP_STATE" ] || [ ! -f "$UP_STATE" ] || sock_dir=$(state_get "$UP_STATE" sock_dir)
+    sock_dir=$UP_SOCK_DIR
+    DOWN_STATE_FILE=$UP_STATE
     if [ "$UP_PHASE" = after-go ]; then
         run_lock_reap_if_ended "$UP_SERVER_PID"
         DOWN_REAP_PID=$UP_SERVER_PID
-        down_procedure "$UP_STATE" t1
-        if [ "$DOWN_STATUS" = stopped ]; then st=failed; else st=failed-server-left; fi
+        copy=$(up_memory_copy)
+        if down_stop "$copy" t1; then
+            expect=failed
+            [ "$LEADER_STUCK" -ne 1 ] || expect=failed-server-left
+            [ -z "$UP_STATE" ] || state_set_owned "$UP_STATE" "$UP_TOKEN" status "$expect" || true
+            down_release "$copy"
+            case "$RUN_LOCK_RESULT" in
+                released | missing) st=failed ;;
+                kept) st=$expect ;;
+                *) st=failed-server-left ;;
+            esac
+            if [ "$st" != "$expect" ] && [ "$RUN_LOCK_RESULT" != kept ] && [ -n "$UP_STATE" ]; then
+                state_set_owned "$UP_STATE" "$UP_TOKEN" status "$st" || true
+            fi
+        else
+            st=failed-server-left
+            [ -z "$UP_STATE" ] || state_set_owned "$UP_STATE" "$UP_TOKEN" status "$st" || true
+        fi
     else
         if [ -n "$UP_SERVER_PID" ] && [ "$UP_CHILD_REAPED" != 1 ]; then
             if [ -n "$RUN_LOCK_G" ]; then
@@ -730,10 +837,15 @@ up_on_exit() {
             fi
             UP_CHILD_REAPED=1
         fi
+        [ -z "$UP_STATE" ] || [ ! -f "$UP_STATE" ] || state_set_owned "$UP_STATE" "$UP_TOKEN" status failed || true
         run_lock_release "$UP_TOKEN"
         case "$RUN_LOCK_RESULT" in
             released | missing | none) st=failed ;;
-            *) st=failed-lock-left ;;
+            *)
+                # The lock is still this run's: written again before anybody else can come in.
+                st=failed-lock-left
+                [ -z "$UP_STATE" ] || [ ! -f "$UP_STATE" ] || state_set_owned "$UP_STATE" "$UP_TOKEN" status "$st" || true
+                ;;
         esac
     fi
     if [ "$st" = failed-server-left ]; then
@@ -742,7 +854,6 @@ up_on_exit() {
     else
         remove_socket_dir "$sock_dir"
     fi
-    if [ -n "$UP_STATE" ] && [ -f "$UP_STATE" ]; then state_set "$UP_STATE" status "$st"; fi
     rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null
     exit "$rc"
 }
@@ -826,11 +937,15 @@ up_server_ended() {
     return 0
 }
 
-# up_refuse_live_run_dir — ends `up` (exit 1) when <run dir>/uat-run.state is there and records a run
-# that has not ended (status other than stopped / cleaned / failed) whose owners are not all shown gone,
-# or cannot be read (#4683 C4): a run under another lock must not lose its record. Such a run may be
-# live, so the message offers another --run-dir first and `down` only for a run known to be the caller's
-# (`down` stops a server it can verify whichever lock it ran under).
+# up_refuse_live_run_dir — ends `up` (exit 1) when <run dir>/uat-run.state is there and records owners
+# that are not all shown gone, or cannot be read (#4683 C4): a run under another lock must not lose its
+# record. The status does not let it through (#4814): an `up` that is still alive keeps its up_pid in a
+# state whose status a `down` wrote as stopped, and its trap would meet the new run. Only an ended status
+# (stopped / cleaned / failed) with no owner recorded at all (an `up` that failed before its fork) is let
+# through as it is. A recorded pid that is alive may be that run's or a number used again; either way it
+# is refused (the safe side). Such a run may be live, so the message offers another --run-dir first and
+# `down` only for a run known to be the caller's (`down` stops a server it can verify whichever lock it
+# ran under).
 # Known limit: two calls on the same run dir under two different locks at once are not excluded from each
 # other (the window between this judgement and the `rm -f` of the state in cmd_up).
 up_refuse_live_run_dir() {
@@ -840,12 +955,15 @@ up_refuse_live_run_dir() {
         why="it cannot be read"
     else
         status=$(text_get "$copy" status)
-        case "$status" in
-            stopped | cleaned | failed) return 0 ;;
-        esac
         owners_judge "$copy"
         [ "$OJ_GONE" -eq 1 ] && return 0
-        why="run $(text_get "$copy" run_id), status ${status:-?}: $OJ_WHY"
+        case "$status" in
+            stopped | cleaned | failed)
+                [ "$OJ_NONE" -eq 1 ] && return 0
+                why="run $(text_get "$copy" run_id), status $status, but $OJ_WHY (that run's, or its number used again)"
+                ;;
+            *) why="run $(text_get "$copy" run_id), status ${status:-?}: $OJ_WHY" ;;
+        esac
     fi
     fail_up "the run dir $RUN_DIR holds the state of a run that is not shown gone ($why); it may be a live run, under this lock or another: use another --run-dir; run scripts/uat/run-server.sh down --run-dir $RUN_DIR only if you know that run is yours (down stops a server it can verify, whichever lock it ran under)"
 }
@@ -872,6 +990,11 @@ cmd_up() {
             exit 2
             ;;
     esac
+    # #4814 M5: the lock and the sockets it guards on one basis, before anything is made.
+    if ! run_lock_require_same_base; then
+        log "$RUN_LOCK_ERROR"
+        exit 2
+    fi
     # Not a child of another run: a token left in the environment would "inherit" a live run's lock.
     unset CM_RUN_LOCK_TOKEN
     # Before anything is made or started (#3358).
@@ -889,6 +1012,8 @@ cmd_up() {
         exit 1
     fi
     UP_TOKEN="$run_id"
+    UP_PORT=$PORT
+    UP_RUN_DIR=$RUN_DIR
     UP_PHASE=before-go
     UP_CHILD_REAPED=0
     UP_SERVER_PID=""
@@ -919,11 +1044,12 @@ cmd_up() {
     state_set "$UP_STATE" port "$PORT"
     state_set "$UP_STATE" run_dir "$RUN_DIR"
     state_set "$UP_STATE" sock_dir "$sock_dir"
+    UP_SOCK_DIR=$sock_dir
     state_set "$UP_STATE" isolation "$isolation"
     state_set "$UP_STATE" status starting
 
     mkdir -p "$RUN_DIR/root" || exit 1
-    write_shared_record "$RUN_DIR/$SHARED_RECORD_NAME" || exit 1
+    write_shared_record "$RUN_DIR/$SHARED_RECORD_NAME" "$run_id" || exit 1
 
     mkdir -m 700 "$sock_dir" || exit 1
     printf '%s\n' "$RUN_DIR" >"$sock_dir/run-dir" || exit 1
@@ -971,8 +1097,12 @@ cmd_up() {
         cm-uat-child "$REPO_ROOT/scripts/lib/machine-lock.sh" "$UP_GO" "$UP_ACK" "$deadline" "$$" -- node "$SERVER_ENTRY" >"$RUN_DIR/server.log" 2>&1 </dev/null &
     UP_SERVER_PID=$!
     set +m
+    # #4814 M4: fixed in memory before anything is written: the trap's stop and release are decided by these.
+    UP_LOCK_TOKEN="$run_id-g$UP_SERVER_PID"
+    UP_SERVER_LSTART=$(server_lstart_of "$UP_SERVER_PID")
     if ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" ||
-        ! state_set "$UP_STATE" lock_token "$run_id-g$UP_SERVER_PID"; then
+        ! state_set "$UP_STATE" lock_token "$UP_LOCK_TOKEN" ||
+        ! { [ -z "$UP_SERVER_LSTART" ] || state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART"; }; then
         kill -s KILL "$UP_SERVER_PID" 2>/dev/null
         wait "$UP_SERVER_PID" 2>/dev/null
         UP_CHILD_REAPED=1
@@ -1077,7 +1207,9 @@ cmd_up() {
             exit 1
             ;;
     esac
-    state_set "$UP_STATE" db_path "$db"
+    # #4814 (T2 row 5): the success end writes only its own run's state; another run's there (another lock on
+    # the same run dir) fails this `up`, and the trap undoes this run from memory.
+    state_set_owned "$UP_STATE" "$run_id" db_path "$db" || fail_up "state-owned-by-another-run"
     i=0
     while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID"; do
         if up_server_ended; then
@@ -1095,8 +1227,8 @@ cmd_up() {
     done
     # The `up` stops being an owner once the run is up (#4683): the server (and its group) is what keeps
     # the run alive from here, and a reused pid must not keep a dead run's leftover.
-    state_set "$UP_STATE" up_pid ""
-    state_set "$UP_STATE" status up
+    state_set_owned "$UP_STATE" "$run_id" up_pid "" || fail_up "state-owned-by-another-run"
+    state_set_owned "$UP_STATE" "$run_id" status up || fail_up "state-owned-by-another-run"
     UP_DONE=1
     up_exit_mark OK
     trap - EXIT INT TERM
@@ -1106,8 +1238,15 @@ cmd_up() {
 
 # ---------------------------------------------------------------------- down
 
+# The state is read once (the copy) and every decision is the copy's: what is stopped and released, the
+# socket directory, `isolation`, the run whose state and record are written and compared (#4814 M4). The
+# writes to the state and the comparison of the shared-file record are made after the stop and before the
+# release, while the lock is still this run's (N1): `status` as expected first (stop-refused-lock when the
+# lock's record is another run's, else stopped), written again only when the release did not release and
+# the lock is still held (deferred / not-head / unknown); `kept` writes nothing again. Every write is to a
+# state that still records the copy's run (state_set_owned).
 cmd_down() {
-    local state sock_dir rc=0
+    local state copy run_id sock_dir rc=0 go=0 expect record recorded_run
     require_run_dir
     RUN_DIR="$(cd "$RUN_DIR" 2>/dev/null && pwd)" || {
         log "no run dir: refusing to stop anything by port"
@@ -1118,38 +1257,62 @@ cmd_down() {
         log "no $state: nothing recorded, and nothing is stopped by port"
         exit 1
     fi
-    sock_dir=$(state_get "$state" sock_dir)
-
-    if down_procedure "$state"; then
-        remove_socket_dir "$sock_dir"
-    else
-        # The lock stays when the server or its group may still be running (or the lock is another run's).
-        if [ "$DOWN_SERVER_STOPPED" -eq 1 ]; then
-            remove_socket_dir "$sock_dir"
-        else
-            remove_socket_dir_tmux_only "$sock_dir"
-        fi
-        rc=1
+    if ! copy=$(cat "$state" 2>/dev/null); then
+        log "$state cannot be read: nothing is stopped"
+        exit 1
     fi
-    state_set "$state" status "$DOWN_STATUS"
+    run_id=$(text_get "$copy" run_id)
+    sock_dir=$(text_get "$copy" sock_dir)
+    record="$RUN_DIR/$SHARED_RECORD_NAME"
+    DOWN_STATE_FILE=$state
+
+    if down_stop "$copy"; then
+        go=1
+        expect=stopped
+        [ "$DOWN_CLASS" != other ] || expect=stop-refused-lock
+    else
+        expect=$DOWN_STATUS
+    fi
+    state_set_owned "$state" "$run_id" status "$expect" || true
 
     # Fail when the run rewrote codex's shared hook or relay script, or
     # antigravity's ~/.gemini/config/hooks.json, or copilot's
     # ~/.copilot/settings.json. Under --own-home (#3312) the change is recorded
     # (the messages, and shared_changed in the state) but is not a failure.
-    if [ -f "$RUN_DIR/$SHARED_RECORD_NAME" ]; then
-        if [ "$(state_get "$state" isolation)" = "own-home" ]; then
-            if check_shared_record "$RUN_DIR/$SHARED_RECORD_NAME"; then
-                state_set "$state" shared_changed no
-            else
-                state_set "$state" shared_changed yes
-                log "own-home: the dedicated user's shared hook files changed (recorded, not a failure)"
-            fi
+    # A record another run wrote (its RUN_ID line) is not compared (#4814).
+    if [ -f "$record" ]; then
+        recorded_run=$(sed -n 's/^RUN_ID  //p' "$record" | tail -n 1)
+        if [ -n "$recorded_run" ] && [ "$recorded_run" != "$run_id" ]; then
+            log "$record is run $recorded_run's, not run ${run_id:-?}'s: it is not compared"
+            rc=1
         else
-            check_shared_record "$RUN_DIR/$SHARED_RECORD_NAME" || rc=1
+            if [ "$(text_get "$copy" isolation)" = "own-home" ]; then
+                if check_shared_record "$RUN_DIR/$SHARED_RECORD_NAME"; then
+                    state_set_owned "$state" "$run_id" shared_changed no || true
+                else
+                    state_set_owned "$state" "$run_id" shared_changed yes || true
+                    log "own-home: the dedicated user's shared hook files changed (recorded, not a failure)"
+                fi
+            else
+                check_shared_record "$RUN_DIR/$SHARED_RECORD_NAME" || rc=1
+            fi
+            state_set_owned "$state" "$run_id" opencode_v1_real_changed "$OBSERVED_CHANGED" || true
         fi
-        state_set "$state" opencode_v1_real_changed "$OBSERVED_CHANGED"
     fi
+
+    if [ "$go" -eq 1 ]; then
+        down_release "$copy"
+        if [ "$DOWN_STATUS" != "$expect" ] && [ "$RUN_LOCK_RESULT" != kept ]; then
+            state_set_owned "$state" "$run_id" status "$DOWN_STATUS" || true
+        fi
+    fi
+    if [ "$DOWN_STATUS" = stopped ] || [ "$DOWN_SERVER_STOPPED" -eq 1 ]; then
+        remove_socket_dir "$sock_dir"
+    else
+        # The lock stays when the server or its group may still be running (or the lock is another run's).
+        remove_socket_dir_tmux_only "$sock_dir"
+    fi
+    [ "$DOWN_STATUS" = stopped ] || rc=1
     exit $rc
 }
 
@@ -1158,6 +1321,11 @@ cmd_down() {
 cmd_cleanup() {
     local token
     token="cleanup-$$-$RANDOM"
+    # #4814 M5: the lock and the sockets it guards on one basis, before anything is made.
+    if ! run_lock_require_same_base; then
+        log "$RUN_LOCK_ERROR"
+        exit 2
+    fi
     unset CM_RUN_LOCK_TOKEN
     if ! run_lock_acquire cleanup $$ "$token"; then
         log "$RUN_LOCK_ERROR"

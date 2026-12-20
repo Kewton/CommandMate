@@ -449,6 +449,12 @@ reclaim_tmux() {
         ledger mark "$file" "$id" unknown "socket directory of $sock does not point back to $run_dir"
         return 1
     fi
+    # #4814 M5: the socket base is looked under only when it is on the lock's basis (run-lock.sh).
+    if ! run_lock_require_same_base; then
+        product_log "tmux $id: $RUN_LOCK_ERROR: not looking for its socket directory"
+        ledger mark "$file" "$id" unknown "$RUN_LOCK_ERROR"
+        return 1
+    fi
     for dir in "${CM_UAT_SOCK_BASE:-/tmp}"/cmuat-*-*; do
         [ -d "$dir" ] && [ -O "$dir" ] && [ -f "$dir/run-dir" ] || continue
         [ "$(cat "$dir/run-dir")" = "$run_dir" ] || continue

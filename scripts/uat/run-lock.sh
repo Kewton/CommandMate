@@ -94,6 +94,35 @@ run_lock_dir() {
     printf '%s\n' /tmp/commandmate-run.lock
 }
 
+# run_lock_require_same_base — the lock and the socket directories it guards (CM_UAT_SOCK_BASE of
+# run-server.sh, product/lib.sh) are placed on one basis (#4814 M5): both at their defaults (/tmp), or the
+# lock named together with the socket base. 1 with RUN_LOCK_ERROR when CM_RUN_LOCK_DIR is set and
+# CM_UAT_SOCK_BASE is not, or when either is not an absolute path; 0 otherwise. It moves nothing and
+# reads nothing but the two variables: `up` and `cleanup` call it before they make anything.
+run_lock_require_same_base() {
+    local lock=${CM_RUN_LOCK_DIR:-} sock=${CM_UAT_SOCK_BASE:-}
+    RUN_LOCK_ERROR=""
+    if [ -n "$lock" ] && [ -z "$sock" ]; then
+        RUN_LOCK_ERROR="CM_RUN_LOCK_DIR=$lock is set and CM_UAT_SOCK_BASE is not: the sockets the lock guards would stay under /tmp; set both, or neither"
+        return 1
+    fi
+    case "$lock" in
+        '' | /*) ;;
+        *)
+            RUN_LOCK_ERROR="CM_RUN_LOCK_DIR=$lock is not an absolute path"
+            return 1
+            ;;
+    esac
+    case "$sock" in
+        '' | /*) ;;
+        *)
+            RUN_LOCK_ERROR="CM_UAT_SOCK_BASE=$sock is not an absolute path"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 # run_lock_field <lock dir> <key> — one value from the owner file, or nothing.
 run_lock_field() {
     [ -f "$1/owner" ] || return 0
