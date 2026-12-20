@@ -1,0 +1,856 @@
+/**
+ * Issue #4814 (PR-B of design-4525-4683r2-v2.md: table T2, M4・N1, `up_refuse`, M5): `run-server.sh` acts
+ * on its own run only.
+ *
+ * Before the fix:
+ *   - `up`'s failure trap read uat-run.state again (`sock_dir`, then down's procedure on the whole file):
+ *     when another run had rewritten the state meanwhile (another lock on the same run dir, or the same
+ *     lock after a `down` let a second `up` in), the trap stopped that run's server or child, killed its
+ *     tmux, removed its socket directory and wrote `status` into its state. Without lock_token in the state
+ *     (the new run between its server_pid and its lock_token) it fell to the older form and stopped a child
+ *     it never checked to lead its group.
+ *   - `down` released the lock first and then wrote `status`, `shared_changed`, `opencode_v1_real_changed`
+ *     and compared the shared-file record: a second `up` let in by the release had its fresh state and
+ *     record read and written by the old `down`.
+ *   - `up`'s success end wrote `db_path`, `up_pid` and `status=up` into whatever state was there.
+ *   - `up_refuse_live_run_dir` let an ended status (stopped / cleaned / failed) through whoever was alive.
+ *   - a lock moved by CM_RUN_LOCK_DIR alone left the sockets it guards under /tmp.
+ *
+ * Two tables (tests/helpers/table-test) held to run-owner-race-4814.oracle.ts, which imports neither src/
+ * nor scripts/: T2 (by row: the actor, the lock, the run and its stage, the act) and M5 (by the two
+ * variables of the place); then three `it`s that show `up`, `cleanup` and product/lib.sh's reclaim ask M5.
+ *
+ * How the rows are made: the run that acts (O) is a real `run-server.sh up` with a small node server where
+ * its server must be real (1, 1r, 2k, 5, 6, 7*, 8), and run-server.sh sourced where one function is the
+ * row (up_on_exit with the memory of a run set by hand, cmd_down with run_lock_release_as_head wrapped to
+ * snapshot the state at the release and put another run's state — and record — in right after it,
+ * up_refuse_live_run_dir, cmd_cleanup). The run that came after (N) is a real `up` (2, 3, 4) or written by
+ * hand at its stage (4p: run_id … sock_dir; 4t: server_pid without lock_token). No seam is added to the
+ * product: the order is made by the wrapper, by the --wait-listen of a server that listens on a file (5),
+ * or by running the functions one after the other.
+ *
+ * Safety: every call runs with CM_UAT_SOCK_BASE and CM_RUN_LOCK_DIR inside this test's mkdtemp dir
+ * (asserted before each call), with HOME / CODEX_HOME there too; tmux always with `-S` on a socket in it.
+ * In the sourced scripts, run_lock_dir and the lock section's entry points that take a place
+ * (lock_acquire_path, lock_release_held, lock_release_as_head) are wrapped: they run only when the lock
+ * and its queue are, letter for letter, this sandbox's a.lock / b.lock and their queues, else the script
+ * exits 97 before anything is done (checked after every call). The real /tmp lock, its queue, /tmp/cmuat-*,
+ * the user's tmux and port 3000 are never touched. Every process started here is killed in afterEach.
+ *
+ * Skipped where tmux or lsof is absent.
+ *
+ * @vitest-environment node
+ */
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { defineTableTest, type TableRow } from '../../../helpers/table-test';
+import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, assertSubprocessCompleted } from '@tests/helpers/real-shell-budget';
+import { deadPid } from '@tests/helpers/dead-pid';
+import { removeTempDir } from '@tests/helpers/temp-dir';
+import { BASE_VALUES, ROW_VALUES, ownerRaceOracle, sameBaseOracle, type Outcome } from './run-owner-race-4814.oracle';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+const RUN_SERVER = path.join(REPO_ROOT, 'scripts/uat/run-server.sh');
+const RUN_LOCK = path.join(REPO_ROOT, 'scripts/uat/run-lock.sh');
+const PRODUCT_LIB = path.join(REPO_ROOT, 'scripts/agent-health/product/lib.sh');
+
+const has = (command: string): boolean =>
+  spawnSync('sh', ['-c', `command -v ${command}`], { encoding: 'utf8' }).status === 0;
+const HAS_TOOLS = has('tmux') && has('lsof');
+
+const LISTEN_JS = `
+const net = require('net');
+const server = net.createServer((s) => s.end());
+server.listen(Number(process.env.CM_PORT || 0), '127.0.0.1');
+setInterval(() => {}, 1 << 30);
+`;
+/** Listens only once <dir of CM_DB_PATH>/listen.go exists (row 5 holds `up` in its --wait-listen). */
+const GATED_LISTEN_JS = `
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const gate = path.join(path.dirname(process.env.CM_DB_PATH), 'listen.go');
+const t = setInterval(() => {
+  if (!fs.existsSync(gate)) return;
+  clearInterval(t);
+  net.createServer((s) => s.end()).listen(Number(process.env.CM_PORT || 0), '127.0.0.1');
+}, 50);
+setInterval(() => {}, 1 << 30);
+`;
+const IDLE_JS = `setInterval(() => {}, 1 << 30);\n`;
+
+/** The run id of the run that acts when it is not a real `up` (O), and of a hand-written later run (N). */
+const OLD_ID = '261220000000-0a1d';
+const NEW_ID = '261220000001-0e0f';
+
+let root = '';
+let listenJs = '';
+let gatedJs = '';
+let idleJs = '';
+const children: ChildProcess[] = [];
+const realServers: number[] = [];
+
+beforeEach(() => {
+  // Short: a socket path under it must stay within macOS's 104 bytes.
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'w'));
+  listenJs = path.join(root, 'listen.js');
+  gatedJs = path.join(root, 'gated.js');
+  idleJs = path.join(root, 'idle.js');
+  fs.writeFileSync(listenJs, LISTEN_JS);
+  fs.writeFileSync(gatedJs, GATED_LISTEN_JS);
+  fs.writeFileSync(idleJs, IDLE_JS);
+  fs.mkdirSync(path.join(root, 'codex'));
+  fs.mkdirSync(path.join(root, 'home'));
+});
+
+/** Running: kill -0 answers and ps does not call it a zombie (a child of this test that was stopped is one until reaped). */
+function alive(pid: number): boolean {
+  if (!(pid > 0)) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  return !spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim().startsWith('Z');
+}
+
+function killHard(pid: number, group: boolean): void {
+  if (!(pid > 0)) return;
+  try {
+    process.kill(group ? -pid : pid, 'SIGKILL');
+  } catch {
+    // gone already
+  }
+}
+
+afterEach(() => {
+  for (const child of children.splice(0)) {
+    if (child.pid) {
+      killHard(child.pid, true);
+      killHard(child.pid, false);
+    }
+  }
+  for (const pid of realServers.splice(0)) {
+    if (alive(pid)) {
+      killHard(pid, true);
+      killHard(pid, false);
+    }
+  }
+  if (root && fs.existsSync(root)) {
+    for (const name of fs.readdirSync(root)) {
+      if (name.startsWith('cmuat-')) {
+        spawnSync('tmux', ['-S', path.join(root, name, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' });
+      }
+    }
+  }
+  removeTempDir(root);
+});
+
+// ------------------------------------------------------------------ helpers
+
+const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+
+function lockPath(name: 'a' | 'b'): string {
+  return path.join(root, `${name}.lock`);
+}
+
+/** CM_UAT_SOCK_BASE and CM_RUN_LOCK_DIR must be inside the sandbox: the defaults are the real /tmp. */
+function assertSandboxed(env: NodeJS.ProcessEnv): void {
+  const tmp = fs.realpathSync(os.tmpdir());
+  if (!fs.realpathSync(root).startsWith(tmp)) throw new Error(`the sandbox ${root} is not under ${tmp}`);
+  for (const key of ['CM_UAT_SOCK_BASE', 'CM_RUN_LOCK_DIR'] as const) {
+    const value = env[key];
+    if (!value || (!value.startsWith(`${root}/`) && value !== root)) {
+      throw new Error(`${key}=${value ?? '(unset)'} is not inside the sandbox ${root}`);
+    }
+  }
+}
+
+function baseEnv(lock: 'a' | 'b', extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.TMUX;
+  delete env.TMUX_PANE;
+  delete env.CM_RUN_LOCK_TOKEN;
+  for (const key of Object.keys(env)) if (key.startsWith('CM_VERIFY_TEST_')) delete env[key];
+  Object.assign(env, {
+    CM_RUN_LOCK_DIR: lockPath(lock),
+    CM_UAT_SOCK_BASE: root,
+    CM_UAT_SERVER_ENTRY: listenJs,
+    CODEX_HOME: path.join(root, 'codex'),
+    HOME: path.join(root, 'home'),
+  });
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  assertSandboxed(env);
+  return env;
+}
+
+interface Ran {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as net.AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitFor(check: () => boolean, ms = 15_000): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return check();
+}
+
+function readState(dir: string): Record<string, string> {
+  return readStateFile(path.join(dir, 'uat-run.state'));
+}
+
+function readStateFile(file: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!fs.existsSync(file)) return out;
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0) out[line.slice(0, at)] = line.slice(at + 1);
+  }
+  return out;
+}
+
+function writeState(dir: string, fields: Record<string, string>): void {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'uat-run.state'), Object.entries(fields).map(([k, v]) => `${k}=${v}\n`).join(''));
+}
+
+function stateText(fields: Record<string, string>): string {
+  return Object.entries(fields).map(([k, v]) => `${k}=${v}\n`).join('');
+}
+
+function tmuxAlive(sockDir: string): 'alive' | 'dead' {
+  const sock = path.join(sockDir, 'tmux.sock');
+  if (!fs.existsSync(sock)) return 'dead';
+  return spawnSync('tmux', ['-S', sock, 'has-session'], { stdio: 'ignore' }).status === 0 ? 'alive' : 'dead';
+}
+
+function present(file: string): 'present' | 'absent' {
+  return fs.existsSync(file) ? 'present' : 'absent';
+}
+
+function lockToken(lock: 'a' | 'b'): string | null {
+  const owner = path.join(lockPath(lock), 'owner');
+  if (!fs.existsSync(owner)) return null;
+  const match = /^token=(.*)$/m.exec(fs.readFileSync(owner, 'utf8'));
+  return match ? match[1] : '';
+}
+
+/** A live process; `leader` makes it lead a group of its own, `db` sets its CM_DB_PATH. */
+function startIdle(opts: { leader?: boolean; db?: string } = {}): number {
+  const env: NodeJS.ProcessEnv = { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin' };
+  if (opts.db) env.CM_DB_PATH = opts.db;
+  const child = spawn(process.execPath, [idleJs], { env, stdio: 'ignore', detached: opts.leader === true });
+  children.push(child);
+  return child.pid!;
+}
+
+/** A socket directory as `up` makes it (with its `run-dir` pointer) and a private tmux server in it. */
+function makeSockDir(sockDir: string, runDir: string): void {
+  fs.mkdirSync(sockDir, { mode: 0o700 });
+  fs.writeFileSync(path.join(sockDir, 'run-dir'), `${runDir}\n`);
+  const result = spawnSync('tmux', ['-S', path.join(sockDir, 'tmux.sock'), 'new-session', '-d', '-s', 'keepalive', 'sleep 600'], {
+    encoding: 'utf8',
+    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  });
+  assertSubprocessCompleted(result, 'tmux new-session');
+  expect(result.status, result.stderr).toBe(0);
+}
+
+/** Another run's record on <lock> (a live holder that is none of this test's runs). */
+function giveLockToAnother(lock: 'a' | 'b'): void {
+  const other = spawn('sleep', ['3600'], { stdio: 'ignore', detached: true });
+  children.push(other);
+  fs.writeFileSync(
+    path.join(lockPath(lock), 'owner'),
+    `pid=${other.pid}\nhost=${os.hostname()}\ntoken=another-run\nstarted_at=2026-01-01T00:00:00Z\nlabel=uat\n`
+  );
+}
+
+/** A real `run-server.sh up` on <runDir> under <lock>; its server is killed in afterEach. */
+async function realUp(runDir: string, lock: 'a' | 'b', extra: Record<string, string> = {}): Promise<Record<string, string>> {
+  const env = baseEnv(lock, extra);
+  const result = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir], {
+    cwd: REPO_ROOT,
+    env,
+    encoding: 'utf8',
+    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  });
+  assertSubprocessCompleted(result, 'run-server.sh up');
+  expect(result.status, result.stderr).toBe(0);
+  const state = readState(runDir);
+  const pid = Number(state.server_pid);
+  if (pid > 0) realServers.push(pid);
+  expect(alive(pid)).toBe(true);
+  return state;
+}
+
+/**
+ * The guards every sourced script starts with: the lock's place and its queue must be this sandbox's,
+ * letter for letter, or nothing of the lock runs (exit 97).
+ */
+function guards(): string {
+  const a = lockPath('a');
+  const b = lockPath('b');
+  return [
+    `SB_A=${shq(a)}`,
+    `SB_B=${shq(b)}`,
+    `SB_QA=${shq(`${a.replace(/\.lock$/, '')}.queue`)}`,
+    `SB_QB=${shq(`${b.replace(/\.lock$/, '')}.queue`)}`,
+    'sb_refuse() { echo "sandbox-guard: $*" >&2; exit 97; }',
+    'sb_lock_ok() { [ "$1" = "$SB_A" ] || [ "$1" = "$SB_B" ]; }',
+    'sb_queue_ok() { [ "$1" = "$SB_QA" ] || [ "$1" = "$SB_QB" ]; }',
+    'eval "sb_orig_run_lock_dir() $(declare -f run_lock_dir | sed 1d)"',
+    'run_lock_dir() { local d; d=$(sb_orig_run_lock_dir); sb_lock_ok "$d" || sb_refuse "run_lock_dir $d"; printf "%s\\n" "$d"; }',
+    'for sb_f in lock_acquire_path lock_release_held lock_release_as_head; do eval "sb_orig_$sb_f() $(declare -f "$sb_f" | sed 1d)"; done',
+    'lock_acquire_path() { { sb_lock_ok "$1" && sb_queue_ok "$2"; } || sb_refuse "lock_acquire_path $1 $2"; sb_orig_lock_acquire_path "$@"; }',
+    'lock_release_held() { sb_lock_ok "$1" || sb_refuse "lock_release_held $1"; sb_orig_lock_release_held "$@"; }',
+    'lock_release_as_head() { { sb_lock_ok "$1" && sb_queue_ok "$2"; } || sb_refuse "lock_release_as_head $1 $2"; sb_orig_lock_release_as_head "$@"; }',
+    `[ "$SOCK_BASE" = ${shq(root)} ] || sb_refuse "SOCK_BASE $SOCK_BASE"`,
+  ].join('\n');
+}
+
+/** run-server.sh sourced, the guards installed, then <body>. */
+function sourced(body: string, env: NodeJS.ProcessEnv): Ran {
+  assertSandboxed(env);
+  const script = ['set -u', `. ${shq(RUN_SERVER)}`, guards(), body].join('\n');
+  const result = spawnSync('bash', ['-c', script], { cwd: REPO_ROOT, env, encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS });
+  assertSubprocessCompleted(result, 'run-server.sh (sourced)');
+  if (result.stderr.includes('sandbox-guard:')) throw new Error(`a lock call outside the sandbox was refused:\n${result.stderr}`);
+  return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+}
+
+interface Memory {
+  runId: string;
+  serverPid: string;
+  lstart: string;
+  lockToken: string;
+  port: string;
+  runDir: string;
+  sockDir: string;
+}
+
+/** The memory of an `up` from its state (what it fixed when it forked). */
+function memoryOf(state: Record<string, string>): Memory {
+  return {
+    runId: state.run_id,
+    serverPid: state.server_pid ?? '',
+    lstart: state.server_lstart ?? '',
+    lockToken: state.lock_token ?? '',
+    port: state.port,
+    runDir: state.run_dir,
+    sockDir: state.sock_dir,
+  };
+}
+
+/** The memory of an `up` whose server is gone (O when N is the real one). */
+async function goneMemory(runDir: string): Promise<Memory> {
+  const port = String(await freePort());
+  const dead = String(deadPid());
+  return { runId: OLD_ID, serverPid: dead, lstart: '', lockToken: `${OLD_ID}-g${dead}`, port, runDir, sockDir: path.join(root, `cmuat-${port}-${OLD_ID}`) };
+}
+
+/** `up`'s failure trap of the run in <memory>, on <runDir>'s state, under <lock>. */
+function trap(memory: Memory, lock: 'a' | 'b', phase: 'after-go' | 'before-go' = 'after-go'): Ran {
+  const body = [
+    `UP_TOKEN=${shq(memory.runId)}`,
+    `UP_STATE=${shq(path.join(memory.runDir, 'uat-run.state'))}`,
+    `UP_PHASE=${phase}`,
+    `UP_SERVER_PID=${shq(phase === 'after-go' ? memory.serverPid : '')}`,
+    `UP_SERVER_LSTART=${shq(memory.lstart)}`,
+    `UP_LOCK_TOKEN=${shq(phase === 'after-go' ? memory.lockToken : '')}`,
+    `UP_PORT=${shq(memory.port)}`,
+    `UP_RUN_DIR=${shq(memory.runDir)}`,
+    `UP_SOCK_DIR=${shq(memory.sockDir)}`,
+    `RUN_DIR=${shq(memory.runDir)}`,
+    `PORT=${shq(memory.port)}`,
+    'false',
+    'up_on_exit',
+  ].join('\n');
+  return sourced(body, baseEnv(lock));
+}
+
+interface DownPlan {
+  /** Another run's state put in right after the release. */
+  swap?: Record<string, string>;
+  /** Rewrite the shared-file record as that run's `up` would, right after the release. */
+  swapRecord?: boolean;
+  fault?: string;
+}
+
+/** `down` on <runDir> (cmd_down sourced) with run_lock_release_as_head wrapped: a snapshot at the release, then the plan. */
+function down(runDir: string, lock: 'a' | 'b', plan: DownPlan = {}): Ran & { snap: Record<string, string> } {
+  const state = path.join(runDir, 'uat-run.state');
+  const snap = path.join(root, 'at-release.state');
+  const swap = path.join(root, 'swap.state');
+  if (plan.swap) fs.writeFileSync(swap, stateText(plan.swap));
+  const body = [
+    'eval "t_orig_release() $(declare -f run_lock_release_as_head | sed 1d)"',
+    'run_lock_release_as_head() {',
+    `  cat ${shq(state)} > ${shq(snap)} 2>/dev/null`,
+    '  t_orig_release "$@"',
+    '  local t_rc=$?',
+    plan.swap ? `  cat ${shq(swap)} > ${shq(state)}` : '  :',
+    plan.swapRecord
+      ? `  decide_codex_home && write_shared_record ${shq(path.join(runDir, 'codex-shared.sha256'))} ${shq(NEW_ID)}`
+      : '  :',
+    '  return $t_rc',
+    '}',
+    `RUN_DIR=${shq(runDir)}`,
+    'cmd_down',
+  ].join('\n');
+  const ran = sourced(body, baseEnv(lock, plan.fault ? { CM_VERIFY_TEST_OBS_FAULT: plan.fault } : {}));
+  return { ...ran, snap: readStateFile(snap) };
+}
+
+/** N's state as a later `up` writes it before its server (run_id … status starting). */
+function laterState(runDir: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    run_id: NEW_ID,
+    up_pid: String(startIdle()),
+    port: '1',
+    run_dir: runDir,
+    sock_dir: path.join(root, `cmuat-1-${NEW_ID}`),
+    isolation: '1',
+    status: 'starting',
+    ...extra,
+  };
+}
+
+function setStateKey(runDir: string, key: string, value: string): void {
+  const file = path.join(runDir, 'uat-run.state');
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter((line) => line !== '' && !line.startsWith(`${key}=`));
+  fs.writeFileSync(file, `${lines.join('\n')}\n${key}=${value}\n`);
+}
+
+/** A shared file the record watches, changed during the run (antigravity's, under the sandbox HOME). */
+function changeSharedFile(): string {
+  const file = path.join(root, 'home', '.gemini', 'config', 'hooks.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{"changed":true}\n');
+  return file;
+}
+
+// ------------------------------------------------------------------ T2 rows
+
+async function row(name: string): Promise<Outcome> {
+  const runDir = path.join(root, 'r');
+  switch (name) {
+    case '1': {
+      const o = await realUp(runDir, 'a');
+      trap(memoryOf(o), 'a');
+      const s = readState(runDir);
+      return { server: alive(Number(o.server_pid)) ? 'alive' : 'dead', sockDir: present(o.sock_dir), lock: present(lockPath('a')), status: s.status };
+    }
+    case '1r': {
+      const o = await realUp(runDir, 'a');
+      trap({ ...memoryOf(o), lstart: 'Thu Jan 1 00:00:00 1970' }, 'a');
+      return { server: alive(Number(o.server_pid)) ? 'alive' : 'dead', lock: present(lockPath('a')), status: readState(runDir).status };
+    }
+    case '2': {
+      // O: a `down` stopped its server and wrote stopped; O's `up` itself is still alive (held), its up_pid kept.
+      const memory = await goneMemory(runDir);
+      writeState(runDir, {
+        run_id: OLD_ID,
+        up_pid: String(startIdle()),
+        port: memory.port,
+        run_dir: runDir,
+        sock_dir: memory.sockDir,
+        isolation: '1',
+        server_pid: memory.serverPid,
+        lock_token: memory.lockToken,
+        server_pid_stopped: memory.serverPid,
+        status: 'stopped',
+      });
+      const env = baseEnv('a');
+      const up = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir], {
+        cwd: REPO_ROOT,
+        env,
+        encoding: 'utf8',
+        timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+      });
+      assertSubprocessCompleted(up, 'run-server.sh up (N)');
+      const n = readState(runDir);
+      const newPid = n.run_id !== OLD_ID ? Number(n.server_pid) : 0;
+      if (newPid > 0) realServers.push(newPid);
+      // O's `up` goes on and fails: its trap.
+      trap(memory, 'a');
+      const s = readState(runDir);
+      return {
+        upExit: up.status ?? -1,
+        newServer: newPid > 0 ? (alive(newPid) ? 'alive' : 'dead') : 'none',
+        runId: s.run_id === OLD_ID ? 'old' : 'new',
+        status: s.status,
+      };
+    }
+    case '2k': {
+      const o = await realUp(runDir, 'a');
+      giveLockToAnother('a');
+      trap(memoryOf(o), 'a');
+      return {
+        server: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+        status: readState(runDir).status,
+        sockDir: present(o.sock_dir),
+        tmux: tmuxAlive(o.sock_dir),
+        lockToken: lockToken('a') === 'another-run' ? 'another' : String(lockToken('a')),
+      };
+    }
+    case '3':
+    case '4': {
+      const n = await realUp(runDir, 'b');
+      trap(await goneMemory(runDir), 'a', name === '3' ? 'before-go' : 'after-go');
+      const s = readState(runDir);
+      const out: Outcome = {
+        newServer: alive(Number(n.server_pid)) ? 'alive' : 'dead',
+        newTmux: tmuxAlive(n.sock_dir),
+        newSockDir: present(n.sock_dir),
+        status: s.status,
+      };
+      if (name === '4') out.lockB = lockToken('b') === n.lock_token ? 'new' : lockToken('b') === null ? 'none' : 'other';
+      return out;
+    }
+    case '4p': {
+      const sockDir = path.join(root, `cmuat-1-${NEW_ID}`);
+      const n = laterState(runDir, { created: sockDir });
+      writeState(runDir, n);
+      makeSockDir(sockDir, runDir);
+      trap(await goneMemory(runDir), 'a');
+      return {
+        newUp: alive(Number(n.up_pid)) ? 'alive' : 'dead',
+        newTmux: tmuxAlive(sockDir),
+        newSockDir: present(sockDir),
+        status: readState(runDir).status,
+      };
+    }
+    case '4t': {
+      const sockDir = path.join(root, `cmuat-1-${NEW_ID}`);
+      fs.mkdirSync(runDir, { recursive: true });
+      const child = startIdle({ leader: true, db: path.join(runDir, 'uat.db') });
+      const n = laterState(runDir, { port: String(await freePort()), created: sockDir, server_pid: String(child) });
+      writeState(runDir, n);
+      makeSockDir(sockDir, runDir);
+      trap(await goneMemory(runDir), 'a');
+      return { newServer: alive(child) ? 'alive' : 'dead', newTmux: tmuxAlive(sockDir), status: readState(runDir).status };
+    }
+    case '5':
+      return successEndMeetsAnother(runDir);
+    case '6': {
+      const o = await realUp(runDir, 'a');
+      const d = down(runDir, 'a');
+      return {
+        exit: d.status,
+        server: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+        status: readState(runDir).status,
+        lock: present(lockPath('a')),
+        sockDir: present(o.sock_dir),
+      };
+    }
+    case '7': {
+      await realUp(runDir, 'a');
+      const d = down(runDir, 'a', { swap: laterState(runDir) });
+      const s = readState(runDir);
+      return { exit: d.status, atRelease: d.snap.status ?? '(none)', status: s.status, runId: s.run_id === NEW_ID ? 'new' : 'old' };
+    }
+    case '7u': {
+      await realUp(runDir, 'a');
+      const d = down(runDir, 'a', { fault: 'release-owner=EIO' });
+      return { exit: d.status, atRelease: d.snap.status ?? '(none)', status: readState(runDir).status };
+    }
+    case '7k': {
+      await realUp(runDir, 'a');
+      giveLockToAnother('a');
+      const d = down(runDir, 'a');
+      return { exit: d.status, atRelease: d.snap.status ?? '(none)', status: readState(runDir).status };
+    }
+    case '7a': {
+      const o = await realUp(runDir, 'a');
+      const d = down(runDir, 'a');
+      return { exit: d.status, atReleaseStopped: d.snap.server_pid_stopped === o.server_pid ? 'recorded' : 'absent' };
+    }
+    case '7b': {
+      await realUp(runDir, 'a');
+      setStateKey(runDir, 'isolation', 'own-home');
+      changeSharedFile();
+      const d = down(runDir, 'a', { swap: laterState(runDir) });
+      return { exit: d.status, atReleaseShared: d.snap.shared_changed ?? 'absent' };
+    }
+    case '7c': {
+      await realUp(runDir, 'a');
+      setStateKey(runDir, 'isolation', 'own-home');
+      const d = down(runDir, 'a', { swap: laterState(runDir, { isolation: 'own-home' }) });
+      const s = readState(runDir);
+      return {
+        atReleaseShared: d.snap.shared_changed ?? 'absent',
+        atReleaseOpencode: d.snap.opencode_v1_real_changed ?? 'absent',
+        newShared: s.shared_changed ?? 'absent',
+        newOpencode: s.opencode_v1_real_changed ?? 'absent',
+      };
+    }
+    case '7d': {
+      await realUp(runDir, 'a');
+      const file = changeSharedFile();
+      const d = down(runDir, 'a', { swap: laterState(runDir), swapRecord: true });
+      return { exit: d.status, named: d.stderr.includes(`shared agent hook file changed during the run: ${file}`) ? 'yes' : 'no' };
+    }
+    case '8': {
+      const o = await realUp(runDir, 'a');
+      fs.rmSync(path.join(runDir, 'uat-run.state'));
+      trap(memoryOf(o), 'a');
+      return {
+        server: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+        lock: present(lockPath('a')),
+        sockDir: present(o.sock_dir),
+        stateFile: present(path.join(runDir, 'uat-run.state')),
+      };
+    }
+    case '9':
+    case '9-cleaned':
+    case '9-failed':
+    case '9r':
+    case '9n':
+    case '9d':
+      return refuse(name, runDir);
+    case '10':
+      return cleanupGone();
+    default:
+      throw new Error(`unknown row ${name}`);
+  }
+}
+
+/** Row 5: O's `up` waits for its server to listen; N's state is put in; then the server listens. */
+async function successEndMeetsAnother(runDir: string): Promise<Outcome> {
+  const env = baseEnv('a', { CM_UAT_SERVER_ENTRY: gatedJs });
+  const up = spawn('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir, '--wait-listen', '30'], {
+    cwd: REPO_ROOT,
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  children.push(up);
+  let stderr = '';
+  up.stderr!.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+  const exited = new Promise<number>((resolve) => up.once('exit', (code) => resolve(code ?? -1)));
+  expect(await waitFor(() => (readState(runDir).db_path ?? '') !== ''), stderr).toBe(true);
+  const o = readState(runDir);
+  realServers.push(Number(o.server_pid));
+  const n = laterState(runDir);
+  writeState(runDir, n);
+  fs.writeFileSync(path.join(runDir, 'listen.go'), '');
+  const exit = await Promise.race([exited, new Promise<number>((resolve) => setTimeout(() => resolve(-2), 40_000))]);
+  const s = readState(runDir);
+  return {
+    exit,
+    reason: stderr.includes('state-owned-by-another-run') ? 'owned-by-another' : 'none',
+    status: s.status,
+    upPid: s.up_pid === n.up_pid ? 'kept' : 'emptied',
+    oldServer: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+    lockA: present(lockPath('a')),
+  };
+}
+
+/** Rows 9*: up_refuse_live_run_dir on a state written by hand. */
+function refuse(name: string, runDir: string): Outcome {
+  const dead = String(deadPid());
+  const base = { run_id: OLD_ID, port: '1', run_dir: runDir, sock_dir: path.join(root, `cmuat-1-${OLD_ID}`), isolation: '1' };
+  let fields: Record<string, string>;
+  switch (name) {
+    case '9':
+    case '9-cleaned':
+    case '9-failed': {
+      const status = name === '9' ? 'stopped' : name.slice(2);
+      fields = { ...base, up_pid: String(startIdle()), server_pid: dead, lock_token: `${OLD_ID}-g${dead}`, status };
+      break;
+    }
+    case '9r':
+      // a recorded pid that is alive now: its number used again by a process of nobody's run (this test's own)
+      fields = { ...base, server_pid: String(process.pid), lock_token: `${OLD_ID}-g${process.pid}`, up_pid: '', status: 'cleaned' };
+      break;
+    case '9n':
+      fields = { ...base, status: 'failed' };
+      break;
+    case '9d': {
+      const dead2 = String(deadPid());
+      fields = { ...base, up_pid: dead2, server_pid: dead, lock_token: `${OLD_ID}-g${dead}`, status: 'stopped' };
+      break;
+    }
+    default:
+      throw new Error(`unknown row ${name}`);
+  }
+  writeState(runDir, fields);
+  const ran = sourced([`RUN_DIR=${shq(runDir)}`, 'up_refuse_live_run_dir', 'echo PASSED'].join('\n'), baseEnv('a'));
+  let verdict = 'other';
+  if (ran.stdout.includes('PASSED')) verdict = 'passed';
+  else if (ran.stderr.includes('is not shown gone')) verdict = 'refused';
+  return { verdict, offersAnotherRunDir: ran.stderr.includes('use another --run-dir') ? 'yes' : 'no' };
+}
+
+/** Row 10: a leftover whose owners are gone, met by cleanup (cmd_cleanup sourced). */
+async function cleanupGone(): Promise<Outcome> {
+  const port = await freePort();
+  const runDir = path.join(root, 'left');
+  const sockDir = path.join(root, `cmuat-${port}-${OLD_ID}`);
+  const dead = String(deadPid());
+  writeState(runDir, {
+    run_id: OLD_ID,
+    port: String(port),
+    run_dir: runDir,
+    sock_dir: sockDir,
+    status: 'up',
+    server_pid: dead,
+    lock_token: `${OLD_ID}-g${dead}`,
+  });
+  makeSockDir(sockDir, runDir);
+  const ran = sourced('cmd_cleanup', baseEnv('a'));
+  return { exit: ran.status, sockDir: present(sockDir), tmux: tmuxAlive(sockDir), status: readState(runDir).status };
+}
+
+// ------------------------------------------------------------------ M5
+
+function classifyBaseError(text: string): string {
+  if (text === '') return 'none';
+  if (text.includes('not an absolute path')) return 'relative';
+  if (text.includes('CM_UAT_SOCK_BASE is not')) return 'lock-without-sock';
+  return `other: ${text}`;
+}
+
+function sameBase(base: string): Outcome {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.CM_RUN_LOCK_DIR;
+  delete env.CM_UAT_SOCK_BASE;
+  const abs = (name: string) => path.join(root, name);
+  switch (base) {
+    case 'lock-only':
+      env.CM_RUN_LOCK_DIR = abs('a.lock');
+      break;
+    case 'relative-lock':
+      env.CM_RUN_LOCK_DIR = 'a.lock';
+      env.CM_UAT_SOCK_BASE = root;
+      break;
+    case 'relative-sock':
+      env.CM_RUN_LOCK_DIR = abs('a.lock');
+      env.CM_UAT_SOCK_BASE = 'sock';
+      break;
+    case 'both':
+      env.CM_RUN_LOCK_DIR = abs('a.lock');
+      env.CM_UAT_SOCK_BASE = root;
+      break;
+    case 'sock-only':
+      env.CM_UAT_SOCK_BASE = root;
+      break;
+    case 'neither':
+      break;
+    default:
+      throw new Error(`unknown base ${base}`);
+  }
+  // Only the judgement runs (run-lock.sh sourced, nothing taken): no place is made or read.
+  const result = spawnSync(
+    'bash',
+    ['-c', `. ${shq(RUN_LOCK)}; run_lock_require_same_base; printf 'rc=%s\\n%s' "$?" "$RUN_LOCK_ERROR"`],
+    { cwd: root, env, encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS }
+  );
+  assertSubprocessCompleted(result, 'run_lock_require_same_base');
+  const [first, ...rest] = result.stdout.split('\n');
+  const rc = Number(/^rc=(\d+)$/.exec(first)?.[1] ?? -1);
+  return { rc, error: classifyBaseError(rest.join('\n').trim()) };
+}
+
+// ------------------------------------------------------------------ the tests
+
+describe.skipIf(!HAS_TOOLS)('run-server.sh acts on its own run only (#4814 PR-B: T2, M4・N1, up_refuse)', () => {
+  defineTableTest<Outcome>({
+    name: 'run-server.sh × T2 row (actor × lock × run・stage × act) → what is stopped, released, removed and written (#4814)',
+    axes: {
+      row: { values: ROW_VALUES, neutral: '6' },
+    },
+    oracle: ownerRaceOracle,
+    run: (r: TableRow) => row(r.row as string),
+  });
+});
+
+describe('the lock and the sockets it guards are placed on one basis (#4814 M5)', () => {
+  defineTableTest<Outcome>({
+    name: 'run_lock_require_same_base × CM_RUN_LOCK_DIR / CM_UAT_SOCK_BASE → refused (exit 2 in up / cleanup) or let through (#4814 M5)',
+    axes: {
+      base: {
+        values: BASE_VALUES,
+        neutral: 'both',
+        alike: [
+          { value: 'neither', reason: 'both at their defaults (/tmp): the same basis, nothing to refuse (§3-4)' },
+          { value: 'sock-only', reason: 'the socket base alone (deadline-guard.sh) is not refused: §3-4 refuses the lock without the socket base' },
+        ],
+      },
+    },
+    oracle: sameBaseOracle,
+    run: (r: TableRow) => sameBase(r.base as string),
+  });
+
+  it('up refuses a relative CM_UAT_SOCK_BASE with exit 2 before it makes the run dir or takes the lock', async () => {
+    const runDir = path.join(root, 'm5');
+    const env: NodeJS.ProcessEnv = { ...baseEnv('a'), CM_UAT_SOCK_BASE: 'rel' };
+    const result = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir], {
+      cwd: root, // the relative base would resolve inside the sandbox
+      env,
+      encoding: 'utf8',
+      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+    });
+    assertSubprocessCompleted(result, 'run-server.sh up (relative socket base)');
+    const pid = Number(readState(runDir).server_pid);
+    if (pid > 0) realServers.push(pid);
+    expect({ exit: result.status, runDir: present(runDir), lock: present(lockPath('a')), rel: present(path.join(root, 'rel')) }).toStrictEqual({
+      exit: 2,
+      runDir: 'absent',
+      lock: 'absent',
+      rel: 'absent',
+    });
+  });
+
+  it('cleanup refuses a relative CM_RUN_LOCK_DIR with exit 2 before it takes the lock', () => {
+    const env: NodeJS.ProcessEnv = { ...baseEnv('a'), CM_RUN_LOCK_DIR: 'rel.lock' };
+    const result = spawnSync('bash', [RUN_SERVER, 'cleanup'], {
+      cwd: root, // the relative lock would be made inside the sandbox
+      env,
+      encoding: 'utf8',
+      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+    });
+    assertSubprocessCompleted(result, 'run-server.sh cleanup (relative lock)');
+    expect({ exit: result.status, lock: present(path.join(root, 'rel.lock')) }).toStrictEqual({ exit: 2, lock: 'absent' });
+  });
+
+  it("product/lib.sh's reclaim of a planned tmux does not look under a socket base that is not on the lock's basis", () => {
+    const runDir = path.join(root, 'run');
+    fs.mkdirSync(runDir);
+    const ledgerLog = path.join(root, 'ledger.log');
+    const env: NodeJS.ProcessEnv = { ...baseEnv('a'), CM_UAT_SOCK_BASE: 'rel', LIB: PRODUCT_LIB, LEDGER_LOG: ledgerLog, RUN: runDir };
+    const result = spawnSync(
+      'bash',
+      ['-c', ['. "$LIB"', 'ledger() { printf \'%s\\n\' "$*" >> "$LEDGER_LOG"; }', 'reclaim_tmux "$LEDGER_LOG.json" tmux-4814 planned - "$RUN"', 'echo "rc=$?"'].join('\n')],
+      { cwd: root, env, encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS }
+    );
+    assertSubprocessCompleted(result, 'reclaim_tmux (relative socket base)');
+    const ledger = fs.existsSync(ledgerLog) ? fs.readFileSync(ledgerLog, 'utf8').trim().split('\n') : [];
+    expect({ rc: result.stdout.trim(), unknown: ledger.filter((line) => / unknown /.test(` ${line} `)).length }).toStrictEqual({ rc: 'rc=1', unknown: 1 });
+  });
+});
