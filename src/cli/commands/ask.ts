@@ -586,10 +586,11 @@ non-zero, its JSON or the lock could not be read, or its group could not be stop
 also when the lock could not be taken (its root or queue not writable). When the lock
 could not be read or taken, stderr's second line says what to do: for a permission reason
 (EACCES, EPERM, EROFS), check with ls -la <root> that the root and what is in it belong to
-you and are writable, then ask again; when the root is not a directory (the root itself is
-a file, EEXIST, or an ancestor of the root is not a directory, ENOTDIR), move aside what
-the second line names or set CM_VERIFY_LOCK_ROOT to a directory, then ask again; for any
-other reason, if asking again gives the same error, report the first line with its reason;
+you and are writable, then ask again; when the root itself is a file (EEXIST), move it
+aside (ls -la <root>), then ask again; when the root or one of its parents is not a
+directory (ENOTDIR), check them with ls -la or set CM_VERIFY_LOCK_ROOT to a directory, then
+ask again; for any other reason, if asking again gives the same error, report the first
+line with its reason;
 124 --timeout ran out, before agy started (nothing started) or while it ran (its
 whole group stopped); 129/130/143 on SIGHUP/SIGINT/SIGTERM (the group stopped).
 --timeout: 1-86400.

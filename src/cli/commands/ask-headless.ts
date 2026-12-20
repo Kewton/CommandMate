@@ -15,9 +15,7 @@
  * @module cli/commands/ask-headless
  */
 
-import path from 'node:path';
 import { ExitCode, HeadlessExitCode, WaitExitCode } from '../types';
-import { makeObserver } from '../../lib/verification/machine-lock-sync-core.generated';
 import type { WorktreeListResponse } from '../types/api-responses';
 import { ApiClient, ApiError, isValidWorktreeId } from '../utils/api-client';
 import { handleCommandError } from '../utils/command-helpers';
@@ -78,32 +76,14 @@ function isLockRootNotDirectory(code: string | null, unreadable: string): code i
   return unreadable === `${code} at ${agyHeadlessLockRoot()}`;
 }
 
-/** The first path at or above `root` that exists and is not a directory; `lstat` failures are skipped. */
-function firstNonDirectoryAtOrAbove(root: string): string | null {
-  const observer = makeObserver();
-  let current = path.resolve(root);
-  for (;;) {
-    const seen = observer.lstat('ask-headless-lock-root', current);
-    if (seen.state === 'dir') return null;
-    if (seen.state === 'other') return current;
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
 /**
  * The second line when the lock root is not a directory (#4683): EEXIST is the root itself (a
- * file); ENOTDIR names the first ancestor that is not a directory, or says one of the parents is
- * when none can be found. Reads only: never throws.
+ * file); ENOTDIR says the root or one of its parents is not a directory, naming only the
+ * configured root (never a path not shown to have blocked the acquisition).
  */
 function lockRootNotDirectoryLine(code: 'EEXIST' | 'ENOTDIR', root: string): string {
   if (code === 'EEXIST') return `${root} is not a directory: move it aside (ls -la ${root}), then ask again.`;
-  const blocker = firstNonDirectoryAtOrAbove(root);
-  if (blocker !== null) {
-    return `${blocker} is not a directory, so ${root} cannot be made: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.`;
-  }
-  return `One of the parents of ${root} is not a directory: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.`;
+  return `${root} or one of its parents is not a directory: check them with ls -la, or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.`;
 }
 
 /** The `ask` options the headless path reads. */

@@ -561,21 +561,7 @@ describe('run-lock.sh (Issue #3359)', () => {
     expect(result.stdout.trim()).toBe('/tmp/commandmate-run.lock');
   });
 
-  function lockLook(target: string): string {
-    try {
-      const st = fs.lstatSync(target);
-      return `present:${st.mtimeMs}:${st.ino}:${st.size}`;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return 'absent';
-      return `unobservable:${code}`;
-    }
-  }
-
-  it('takes the lock at run_lock_dir, not TMPDIR (the real /tmp lock is untouched)', () => {
-    const realLock = '/tmp/commandmate-run.lock';
-    const before = lockLook(realLock);
-    expect(before).not.toMatch(/^unobservable:/);
+  it('takes the lock at run_lock_dir, not TMPDIR (paths outside the sandbox are refused)', () => {
     const ta = path.join(root, 'ta');
     const routed = path.join(root, 'routed.lock');
     fs.mkdirSync(ta);
@@ -585,6 +571,12 @@ describe('run-lock.sh (Issue #3359)', () => {
     const script = [
       `. '${RUN_LOCK}'`,
       `run_lock_dir() { printf '%s\\n' '${routed}'; }`,
+      `SANDBOX='${root}'`,
+      `guard_in_sandbox() { case "$1" in "$SANDBOX"/*) ;; *) echo "OUTSIDE_SANDBOX:$1" >&2; exit 64 ;; esac; }`,
+      `eval "guard_real_lock_acquire_path() $(declare -f lock_acquire_path | sed 1d)"`,
+      `lock_acquire_path() { guard_in_sandbox "$1"; guard_real_lock_acquire_path "$@"; }`,
+      `eval "guard_real_lock_release_held() $(declare -f lock_release_held | sed 1d)"`,
+      `lock_release_held() { guard_in_sandbox "$1"; guard_real_lock_release_held "$@"; }`,
       `if run_lock_acquire uat $$ routed-token '${runDir}'; then echo ACQUIRED; else echo "FAIL:$RUN_LOCK_ERROR"; exit 1; fi`,
       `[ -d '${routed}' ] && [ -f '${routed}/owner' ] && echo LOCK_AT_ROUTED`,
       `[ -e '${ta}/commandmate-run.lock' ] && echo LOCK_AT_TMPDIR || echo NO_TMPDIR_LOCK`,
@@ -603,6 +595,5 @@ describe('run-lock.sh (Issue #3359)', () => {
     expect(result.stdout).toContain('LOCK_AT_ROUTED');
     expect(result.stdout).toContain('NO_TMPDIR_LOCK');
     expect(result.stdout).toContain('ROUTED_GONE');
-    expect(lockLook(realLock)).toBe(before);
   });
 });

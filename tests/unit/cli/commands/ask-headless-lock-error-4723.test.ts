@@ -289,12 +289,12 @@ defineTableTest<LockOutcome>({
 
 /**
  * Issue #4683 (#4740 束 2-3): when the lock root is a regular file, the lock core's
- * `mkdirSync(root, { recursive: true })` throws EEXIST at the root itself; when a parent of
- * the root is not a directory it throws ENOTDIR at the root, and the second line must name
- * the blocking path (found by lstat walking up from the root), not the root that does not
- * exist. The second line says what is wrong and what to do, not ask for the first line to be
- * reported. An EEXIST at another path (a file at the queue) and an EIO at the root keep the
- * report line.
+ * `mkdirSync(root, { recursive: true })` throws EEXIST at the root itself; when the root or
+ * one of its parents is not a directory it throws ENOTDIR at the root, and the second line
+ * names only the configured root (or its parents in words), never an ancestor it cannot show
+ * blocked the acquisition. The second line says what is wrong and what to do, not ask for the
+ * first line to be reported. An EEXIST at another path (a file at the queue) and an EIO at
+ * the root keep the report line.
  */
 describe('ask --headless: the lock root is not a directory (#4683)', () => {
   async function askOnce(): Promise<LockOutcome> {
@@ -325,14 +325,14 @@ describe('ask --headless: the lock root is not a directory (#4683)', () => {
     });
   });
 
-  it('root under a regular file: ENOTDIR names the file that blocks the root', async () => {
+  it('root under a regular file: ENOTDIR names only the configured root, not the parent file', async () => {
     fs.writeFileSync(sandbox.lockRoot, 'not a directory');
     vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'locks'));
     expect(await askOnce()).toEqual({
       exit: 1,
       stderr: [
         `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/locks). Nothing was started.`,
-        '<lockRoot> is not a directory, so <lockRoot>/locks cannot be made: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
+        '<lockRoot>/locks or one of its parents is not a directory: check them with ls -la, or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
       ],
       stackLines: 0,
       launches: 0,
@@ -341,14 +341,14 @@ describe('ask --headless: the lock root is not a directory (#4683)', () => {
     });
   });
 
-  it('root under a regular file two levels up: ENOTDIR names that file', async () => {
+  it('root under a regular file two levels up: ENOTDIR names only the configured root, not the file two levels up', async () => {
     fs.writeFileSync(sandbox.lockRoot, 'not a directory');
     vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'a', 'b'));
     expect(await askOnce()).toEqual({
       exit: 1,
       stderr: [
         `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/a/b). Nothing was started.`,
-        '<lockRoot> is not a directory, so <lockRoot>/a/b cannot be made: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
+        '<lockRoot>/a/b or one of its parents is not a directory: check them with ls -la, or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
       ],
       stackLines: 0,
       launches: 0,
@@ -357,7 +357,7 @@ describe('ask --headless: the lock root is not a directory (#4683)', () => {
     });
   });
 
-  it('ENOTDIR when lstat cannot find the blocking path: says a parent is not a directory, no crash', async () => {
+  it('ENOTDIR with an ancestor that cannot be inspected: same single line for the configured root, no crash', async () => {
     fs.writeFileSync(sandbox.lockRoot, 'not a directory');
     vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'locks'));
     const realLstat = fs.lstatSync;
@@ -372,7 +372,7 @@ describe('ask --headless: the lock root is not a directory (#4683)', () => {
         exit: 1,
         stderr: [
           `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/locks). Nothing was started.`,
-          'One of the parents of <lockRoot>/locks is not a directory: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
+          '<lockRoot>/locks or one of its parents is not a directory: check them with ls -la, or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
         ],
         stackLines: 0,
         launches: 0,
@@ -382,6 +382,24 @@ describe('ask --headless: the lock root is not a directory (#4683)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('ENOTDIR with .. in the root: names only the configured string, not a or b', async () => {
+    fs.mkdirSync(sandbox.lockRoot);
+    fs.writeFileSync(path.join(sandbox.lockRoot, 'a'), 'not a directory');
+    fs.writeFileSync(path.join(sandbox.lockRoot, 'b'), 'not a directory');
+    vi.stubEnv('CM_VERIFY_LOCK_ROOT', `${sandbox.lockRoot}/a/../b/locks`);
+    expect(await askOnce()).toEqual({
+      exit: 1,
+      stderr: [
+        `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/a/../b/locks). Nothing was started.`,
+        '<lockRoot>/a/../b/locks or one of its parents is not a directory: check them with ls -la, or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
+      ],
+      stackLines: 0,
+      launches: 0,
+      lockDirAfter: false,
+      again: null,
+    });
   });
 
   it('EIO at the root: not a missing directory, keeps the report line', async () => {
