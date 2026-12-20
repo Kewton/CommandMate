@@ -7,9 +7,10 @@
  * Pinned here: the shard matrix and the `--shard` argument, the aggregate job and what it
  * requires, the heap probe kept per shard with collision-free artifact names, and that the split
  * left the run settings (heap limit, probe env) of the single job alone. The union of the three
- * shards equalling the whole suite is Playwright's own guarantee; it was checked with
- * `playwright test --list` and is recorded in the commit body (not re-run here: loading
- * playwright.config.ts creates directories under $HOME).
+ * shards equalling the whole suite is Playwright's own guarantee; for the two-shard split it was
+ * checked with `playwright test --list` and recorded in #4308's commit body, and for three shards
+ * the per-shard test counts of the PR's CI run are recorded in the #4897 PR body (not re-run here:
+ * loading playwright.config.ts creates directories under `$HOME`).
  *
  * @vitest-environment node
  */
