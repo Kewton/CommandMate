@@ -648,7 +648,7 @@ probe は `ok` / `unavailable` のどちらかを必ず名乗り、`unavailable`
 | probe | 判定 |
 |---|---|
 | `tmux-sessions` | 名前 `mcbd-<cli>-<worktreeId>[-suffix]` を分解し、自 worktree なら `self`、別 worktree なら `other`、解釈できなければ `unattributed`。worktree id はハイフンを含みうるので曖昧なケースは `self` に倒す（厳しい側）。`<worktreeId>-…` の形は、自 id より長いハイフン区切りの接頭辞に**別の worktree だという証拠**があるときだけ `other`（Issue #4192、下の「`<id>-…` の帰属の証拠」）。ただし**追加のうちタスク自身のエージェントセッションと完全一致する 1 本**は、帰属より先に除外する（Issue #2472） |
-| `listeners` | **起動の印だけで判定する（Issue #4433）。** どれかの pid の cwd、または検証済みの記録の起動元（cwd・git の root・記録にあれば repo root）が自 worktree 配下、または記録の tmux セッションが自 worktree のものなら `self`。そのポートの**全 pid** が検証済みの印を持ち、セッションが別 worktree の CommandMate のもので、起動元と cwd がすべて realpath で自 worktree の外（祖先でもない）なら `other`。それ以外（印なし・検証できない・`no-tmux`・`lookup-failed`・git の root なし・#4433 より前の基準）は `unattributed`。兄弟ディレクトリ・祖先・名前・ポートの一致では免除しない |
+| `listeners` | **起動の印だけで判定する（Issue #4433）。** どれかの pid の cwd、または検証済みの記録の起動元（cwd・git の root・記録にあれば repo root）が自 worktree 配下、または記録の tmux セッションが自 worktree のものなら `self`。そのポートの**全 pid** が検証済みの印を持ち、セッションが別 worktree の CommandMate のもので、起動元と cwd がすべて realpath で自 worktree の外（祖先でもない）なら `other`。それ以外（印なし・検証できない・`no-tmux`・`lookup-failed`・git の root なし）は `unattributed`（#4433 より前の基準の扱いは同じ節の『観測できないもの（M1′）』の行）。兄弟ディレクトリ・祖先・名前・ポートの一致では免除しない |
 | `home-entries` / `commandmate-entries` | ファイルに所有者は無いので常に `unattributed` |
 
 `unattributed` は「たぶん誰のものでもない」ではなく「他人のものだと**示せなかった**」であり、
