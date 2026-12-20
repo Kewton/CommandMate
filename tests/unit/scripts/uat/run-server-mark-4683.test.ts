@@ -32,6 +32,11 @@
  * The observations of rows 8 are made only once a complete v1 record could be read (never on a file that
  * is there but not yet written).
  *
+ * No signal is sent by the wrapper nor by a guarded body (r3 §1-2, scanned below): a server that has to end
+ * (end-in-write, end-between-writes) is the test's own fixture, which ends by itself once a signal file in the
+ * run dir is there; the wrapper and the body only put that file and watch the pid with ps. lstart-given
+ * overrides server_lstart_of so that a start time read from inside mark_write is told apart (FUNCNAME).
+ *
  * Safety: every run of run-server.sh is guardedScript (the copy sourced, then the guards of
  * run-owner-race-4814: the lock and its queue must be this sandbox's a.lock / b.lock, letter for letter,
  * and SOCK_BASE and CM_SERVER_MARK_BASE inside the sandbox, or OUTSIDE_SANDBOX, exit 64, before anything is
@@ -96,6 +101,15 @@ net.createServer((s) => s.end()).listen(Number(process.env.CM_PORT || 0), '127.0
 setInterval(() => {}, 1 << 30);
 `;
 
+/** The file in the run dir that makes SELF_END_JS end by itself. */
+const END_FILE = 'end-now';
+
+/** Listens as LISTEN_JS and ends by itself (exit 0) once <run dir>/end-now is there (no signal needed). */
+const SELF_END_JS = `${LISTEN_JS}
+const endFile = require('path').join(require('path').dirname(process.env.CM_DB_PATH), ${JSON.stringify(END_FILE)});
+setInterval(() => { if (require('fs').existsSync(endFile)) process.exit(0); }, 20);
+`;
+
 /** Listens as LISTEN_JS and does not end on TERM (row stuck: down's leader stays, LEADER_STUCK). */
 const STUCK_JS = `${LISTEN_JS}
 process.on('SIGTERM', () => {});
@@ -146,8 +160,9 @@ setInterval(() => {}, 1 << 30);
 /**
  * Logs the verb, then runs the bundled entry as its own main (its exit is the wrapper's). T_MARK_FAULT (r2 rows):
  * prepare-fails / prepare-answer (\`prepare\` exits 1 / answers no path), write-fails (\`write\` exits 1),
- * lstart-off (\`write\` given another start time than \`up\`'s), end-in-write (the server, --pid, is KILLed and
- * seen ended before \`write\` runs).
+ * lstart-off (\`write\` given another start time than \`up\`'s), end-in-write (T_END_FILE is put — the fixture
+ * server ends by itself — and the --pid is watched with ps until it is gone or a zombie, before \`write\` runs).
+ * The wrapper sends no signal. T_MARK_LSTART, when set, gets the --lstart \`write\` was given.
  */
 const cliWrapper = (bundle: string): string => `
 const fs = require('fs');
@@ -166,9 +181,10 @@ if (verb === 'write' && fault === 'lstart-off') {
   const at = args.indexOf('--lstart');
   if (at >= 0) args[at + 1] = 'Thu Jan  1 00:00:00 1970';
 }
+if (verb === 'write' && process.env.T_MARK_LSTART) fs.writeFileSync(process.env.T_MARK_LSTART, args[args.indexOf('--lstart') + 1] || '');
 if (verb === 'write' && fault === 'end-in-write') {
   const pid = Number(args[args.indexOf('--pid') + 1]);
-  try { process.kill(pid, 'SIGKILL'); } catch {}
+  fs.writeFileSync(process.env.T_END_FILE, '');
   const end = Date.now() + 5000;
   while (Date.now() < end) {
     const stat = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
@@ -684,6 +700,33 @@ const STATE_SET_REFUSES_MARK_PATH = [
   'state_set() { if [ "$2" = mark_path ]; then return 1; fi; t_real_state_set "$@"; }',
 ].join('\n');
 
+/**
+ * run-server.sh's state_set_owned, which — once it wrote `up_pid` — puts <end file> (the fixture server ends by
+ * itself) and watches UP_SERVER_PID with ps until it is gone or a zombie (no signal).
+ */
+const endAfterUpPidWrite = (endFile: string): string =>
+  [
+    'eval "t_real_state_set_owned() $(declare -f state_set_owned | sed 1d)"',
+    'state_set_owned() {',
+    '  t_real_state_set_owned "$@" || return 1',
+    '  [ "$3" = up_pid ] || return 0',
+    `  : > ${shq(endFile)}`,
+    '  local t_i=0 t_st',
+    '  while [ $t_i -lt 100 ]; do',
+    '    t_st=$(ps -o stat= -p "$UP_SERVER_PID" 2>/dev/null | tr -d " ")',
+    '    case "$t_st" in "" | Z*) break ;; esac',
+    '    sleep 0.05',
+    '    t_i=$((t_i + 1))',
+    '  done',
+    '}',
+  ].join('\n');
+
+/** run-server.sh's server_lstart_of, whose answer is marked when it is read from inside mark_write (FUNCNAME). */
+const LSTART_READ_AT_WRITE_TOLD_APART = [
+  'eval "t_real_server_lstart_of() $(declare -f server_lstart_of | sed 1d)"',
+  'server_lstart_of() { if [ "${FUNCNAME[1]:-}" = mark_write ]; then printf "read-at-write %s\\n" "$(t_real_server_lstart_of "$1")"; else t_real_server_lstart_of "$1"; fi; }',
+].join('\n');
+
 async function t3(row: string): Promise<MarkOutcome> {
   switch (row) {
     case '1': {
@@ -762,8 +805,8 @@ async function t3(row: string): Promise<MarkOutcome> {
       return unmarkedRow(true, 'write-fails');
     case 'end-in-write': {
       const lay = layout('outside');
-      makeRepo(lay.repo, LISTEN_JS);
-      const ran = await up(lay, await freePort(), 'none', 0, { T_MARK_FAULT: 'end-in-write' });
+      makeRepo(lay.repo, SELF_END_JS);
+      const ran = await up(lay, await freePort(), 'none', 0, { T_MARK_FAULT: 'end-in-write', T_END_FILE: path.join(lay.runDir, END_FILE) });
       return { exit: ran.status, calls: calls(), records: recordFiles().length, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead' };
     }
     case 'path-unkept': {
@@ -776,14 +819,36 @@ async function t3(row: string): Promise<MarkOutcome> {
       const lay = layout('outside');
       makeRepo(lay.repo, STUCK_JS);
       const ran = await up(lay, await freePort(), 'none');
-      down(lay, 'STOP_WAIT_TENTHS=10');
+      const stopped = down(lay, 'STOP_WAIT_TENTHS=10');
+      // The way of LEADER_STUCK: TERM was sent and the leader did not end in the wait (stop_recorded's words).
+      const waited = new RegExp(`pid ${ran.state.server_pid} did not exit within`).test(stopped.stderr);
       const files = recordFiles();
       let own = 'absent';
       if (files.length > 0) {
         const r = JSON.parse(fs.readFileSync(files[0], 'utf8')) as { runId?: unknown };
         own = r.runId === ran.state.run_id ? 'present:own' : `present:${String(r.runId)}`;
       }
-      return { exit: ran.status, calls: calls(), own, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead' };
+      return { exit: ran.status, calls: calls(), own, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead', down: waited ? 'did-not-exit' : `other (exit ${stopped.status})` };
+    }
+    case 'end-between-writes': {
+      const lay = layout('outside');
+      makeRepo(lay.repo, SELF_END_JS);
+      const ran = await up(lay, await freePort(), 'none', 0, {}, endAfterUpPidWrite(path.join(lay.runDir, END_FILE)));
+      return {
+        exit: ran.status,
+        calls: calls(),
+        records: recordFiles().length,
+        server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead',
+        status: ran.state.status ?? 'none',
+      };
+    }
+    case 'lstart-given': {
+      const lay = layout('outside');
+      makeRepo(lay.repo, LISTEN_JS);
+      const given = path.join(root, 'lstart.given');
+      const ran = await up(lay, await freePort(), 'none', 10, { T_MARK_LSTART: given }, LSTART_READ_AT_WRITE_TOLD_APART);
+      const value = fs.existsSync(given) ? fs.readFileSync(given, 'utf8') : '(none)';
+      return { exit: ran.status, calls: calls(), lstart: value !== '' && value === ran.state.server_lstart ? 'fork' : `other:${value}`, records: recordFiles().length };
     }
     case '9': {
       // Children of the group 5000 listening on other ports, without a mark (server.ts drops CM_SERVER_MARK).
@@ -1004,6 +1069,31 @@ describe('run-server.sh does not build a record: daemon.ts’s writer, through t
     const built = `${sh}\nprintf '{"v":1,"leaderStartTime":"%s"}\\n' "$x" > "$p"\n`;
     expect(writerProblems(built).length).toBeGreaterThan(0);
     expect(writerProblems(sh.split('"$SERVER_MARK_CLI" write').join('"$SERVER_MARK_CLI" w')).length).toBeGreaterThan(0);
+  });
+});
+
+// ------------------------------------------------------------------ no signal from the wrapper or a body (r3 §1-2)
+
+/** Lines of <text> that send a signal (node's process.kill, a kill command), comments aside. */
+function signalSends(text: string): string[] {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith('//') && !line.startsWith('#') && !line.startsWith('*'))
+    .filter((line) => /\bprocess\.kill\b|(^|[\s;&|(`])kill(\s|$)/.test(line));
+}
+
+describe('the entry’s wrapper and the guarded bodies send no signal: a server that has to end ends by itself (#4814 r3)', () => {
+  const texts = (): string[] => [cliWrapper('/bundle.js'), STATE_SET_REFUSES_MARK_PATH, endAfterUpPidWrite('/x/end-now'), LSTART_READ_AT_WRITE_TOLD_APART, 'STOP_WAIT_TENTHS=10'];
+
+  it('no kill / process.kill in the wrapper or in a body', () => {
+    expect(texts().flatMap(signalSends)).toStrictEqual([]);
+  });
+
+  it('negative controls: a process.kill in the wrapper and a kill in a body are found', () => {
+    const wrapper = cliWrapper('/bundle.js').replace("fs.writeFileSync(process.env.T_END_FILE, '');", "process.kill(pid, 'SIGKILL');");
+    expect(signalSends(wrapper).length).toBe(1);
+    expect(signalSends(`${endAfterUpPidWrite('/x/end-now')}\nkill -s KILL "$UP_SERVER_PID"`).length).toBe(1);
   });
 });
 

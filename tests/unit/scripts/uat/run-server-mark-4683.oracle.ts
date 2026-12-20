@@ -56,11 +56,16 @@ export type MarkOutcome = Record<string, string | number>;
  *   m6-write      `write` fails
  *   end-in-write  `up` without --wait-listen (uat.yaml's form) whose server ends while the record is written
  *   path-unkept   the state does not take `mark_path` (only that key)
- *   stuck         `down` of a server that does not end on TERM (LEADER_STUCK)
+ *   stuck         `down` of a server that does not end on TERM (LEADER_STUCK): down says it waited after TERM
+ * Rows of the r3 (reinst-4814c-r3-worker §1):
+ *   end-between-writes  the server ends by itself between `up`'s two last state writes (up_pid, then status up)
+ *   lstart-given        the start time `write` is given is the one `up` fixed at the fork (the state's server_lstart),
+ *                       not one read again when the record is written
  */
 export const T3_ROWS: readonly string[] = [
   '1', '2', '3', '3a', '3b', '4', '5', '6', '7', '8', '8r', '8s', '8e', '9',
   '2l', 'm6-none', 'm6-prepare', 'm6-answer', 'm6-write', 'end-in-write', 'path-unkept', 'stuck',
+  'end-between-writes', 'lstart-given',
 ];
 
 /** The record `up` writes when it runs in the judge's pane (§3-3). */
@@ -167,7 +172,14 @@ export function markOracle(row: Record<string, unknown>): MarkOutcome {
       return { exit: 0, calls: 'prepare', records: 0, server: 'alive' };
     case 'stuck':
       // down's TERM does not end the leader: the server is not shown gone, its record stays (and so does it).
-      return { exit: 0, calls: UP_CALLS, own: 'present:own', server: 'alive' };
+      return { exit: 0, calls: UP_CALLS, own: 'present:own', server: 'alive', down: 'did-not-exit' };
+    case 'end-between-writes':
+      // Looked at once more after the last state write: the ended server is a failed `up` (the trap's down on the
+      // run's memory removes its record and writes status failed).
+      return { exit: 1, calls: 'prepare write remove', records: 0, server: 'dead', status: 'failed' };
+    case 'lstart-given':
+      // The record is written with the start time fixed at the fork.
+      return { exit: 0, calls: UP_CALLS, lstart: 'fork', records: 1 };
     case '9':
       // A child of the server (its group) listening on another port carries no mark (server.ts drops it): a
       // CommandMate command line is judged no-mark; any other command line is not listed.
