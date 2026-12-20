@@ -82,6 +82,9 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
 `unit-related` は、`src/` のコードと `tests/unit`・`tests/helpers` 以外のファイルが変わってもテスト全体に切り替わらない
 （#4467。下の「V3 の後」のとおり `mode=related reason=non-source:<ファイル>`）。全体が要る変更は上の 3 つのとおり契約で `unit` を選ぶ。
 
+- 契約の生成（`scripts/orchestrate/contract.mjs`）は、`gates` に `unit` を含むとき `unitReason: { kind: setup | rename | shared-meaning, why }` を求める。無ければ problems にして生成せず止める（`kind: setup` は scope に `tests/setup.ts`・`tests/helpers/**`（下の path 可）・`vitest.config.ts` のどれかが要る）。理由は goal の決定の節に「【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）」の 1 行で残る
+- `wait-verify.mjs --task` は、verify の前に `task show --json` の task の契約と worktree の `contractPath` の yaml の `verify.gates`・`scope` を照らし、食い違えば verify を出さず exit 2 で「契約のファイルが task の作成の後に変わった。task を作り直して verify」と止める。task の `gates` に `unit` があり goal に「【全体の unit】」が無いときも止める（`contractPath` が無い・読めない・yaml でないときは注 1 行で照らさずに進む）
+
 **手元ではテスト全体に切り替えない。全体は CI に任せる（人の承認 2026-11-19、Sprint 7 のレーン V3 で実装）。**
 実測（2026-11-18、run 3374〜3427）: docs・README・`.claude/**`・`scripts/**` を 1 つ変えるだけで `mode=full` になり、ほぼ全 PR が
 手元で全体（3072 ファイル・約 5.7 万テスト）を 50〜72 分走らせていた。`cpu.heavy` の待ちも 22〜78 分で、25 本中 14 本が待ち切り

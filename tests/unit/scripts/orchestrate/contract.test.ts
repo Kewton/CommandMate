@@ -92,7 +92,7 @@ describe('contract shape', () => {
   });
 
   it('omits gateDefinitions when unit-related is not a gate', () => {
-    const doc = buildContract(normalizeConfig({ ...base, gates: ['lint', 'typecheck', 'unit'] }));
+    const doc = buildContract(normalizeConfig({ ...base, gates: ['lint', 'typecheck', 'unit'], unitReason: { kind: 'rename', why: '試験の模型: omits gateDefinitions when unit-related is not a gate' } }));
     expect(doc.verify).toEqual({ gates: ['lint', 'typecheck', 'unit'], runBy: 'sender' });
   });
 
@@ -517,7 +517,7 @@ describe('refactor rules (2-4-3, moved to templates/refactor-rules.md)', () => {
     const contract = buildContract(normalizeConfig(refactor));
     expect(REFACTOR_DEFAULT_GATES).toEqual(['lint', 'typecheck']);
     expect(contract.verify).toEqual({ gates: ['lint', 'typecheck'], runBy: 'sender' });
-    expect(buildContract(normalizeConfig({ ...refactor, gates: ['lint', 'typecheck', 'unit'] })).verify.gates).toEqual([
+    expect(buildContract(normalizeConfig({ ...refactor, gates: ['lint', 'typecheck', 'unit'], unitReason: { kind: 'rename', why: '試験の模型: defaults a refactor to lint / typecheck (the full suite runs in the PR CI)' } })).verify.gates).toEqual([
       'lint',
       'typecheck',
       'unit',

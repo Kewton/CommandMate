@@ -99,6 +99,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import YAML from 'yaml';
 import { appendRecord, envCleanItemsNote, envCleanShared, formatEnvCleanShared, inItem, readRecords } from './run-log.mjs';
 import { dirtyPaths } from './dirty-tree.mjs';
 import { resolveInstanceThroughCli } from './resolve-instance.mjs';
@@ -857,6 +859,143 @@ function readTask(run, cli, taskId, cwd) {
   return task && task.id === taskId ? task : null;
 }
 
+const CONTRACT_CHANGED_MESSAGE = '契約のファイルが task の作成の後に変わった。task を作り直して verify';
+const UNIT_REASON_LINE = /^(?:- )?【全体の unit】(setup|rename|shared-meaning):(.*)$/;
+
+/** `verify.gates` as the task stores it: absent/null is all gates, entries kept as stored. */
+function contractGatesOf(verify) {
+  const gates = verify && typeof verify === 'object' ? verify.gates : undefined;
+  if (gates === undefined || gates === null) return null;
+  return Array.isArray(gates) ? [...gates] : gates;
+}
+
+/** `scope` as the contract parser keeps it: allow and deny lists, missing entries empty, values as stored. */
+function contractScopeOf(scope) {
+  const list = (value) => {
+    if (value === undefined || value === null) return [];
+    return Array.isArray(value) ? [...value] : value;
+  };
+  if (scope === undefined || scope === null) return { allow: [], deny: [] };
+  if (typeof scope !== 'object' || Array.isArray(scope)) return scope;
+  return { allow: list(scope.allow), deny: list(scope.deny) };
+}
+
+/** The contract file inside the worktree (by its real path), or null when absent, unreadable, outside or not a YAML mapping. */
+function readContractYaml(worktree, contractPath) {
+  if (typeof contractPath !== 'string' || contractPath.trim() === '') return null;
+  try {
+    const inputRoot = path.resolve(worktree);
+    const file = path.resolve(inputRoot, contractPath);
+    const realRoot = fs.realpathSync(worktree);
+    const real = fs.realpathSync(file);
+    if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return null;
+    const parsed = YAML.parse(fs.readFileSync(real, 'utf8'));
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the worktree's verify.yaml declares the `unit` gate. */
+function declaresUnitGate(worktree) {
+  try {
+    const gates = YAML.parse(fs.readFileSync(path.join(worktree, '.commandmate', 'verify.yaml'), 'utf8'))?.gates;
+    return Array.isArray(gates) && gates.some((gate) => gate?.id === 'unit');
+  } catch {
+    return false;
+  }
+}
+
+/** One task by id with its contract, reread a limited number of times when the answer fails or has no contract. */
+function readTaskForCheck(run, cli, taskId, cwd, sleep) {
+  for (let attempt = 1; attempt <= START_TASK_ATTEMPTS; attempt++) {
+    const task = readTask(run, cli, taskId, cwd);
+    if (task && task.contract && typeof task.contract === 'object' && !Array.isArray(task.contract)) {
+      return task;
+    }
+    if (attempt < START_TASK_ATTEMPTS) sleep?.(START_TASK_RETRY_MS);
+  }
+  return null;
+}
+
+/**
+ * Judge whether the reason has body text, returning an object `{ ok, lineSeparator }`
+ * on the original string before trim: line separators are refused, and after the
+ * reference is removed, bracket and quote characters and whitespace (fullwidth too)
+ * are all removed.
+ */
+export function judgeUnitReasonBody(why) {
+  if (typeof why !== 'string') return { ok: false, lineSeparator: null };
+  const separator = /[\r\n\u2028\u2029\u0085]/.exec(why);
+  if (separator) {
+    const code = separator[0].codePointAt(0);
+    const lineSeparator =
+      code === 0x2028 || code === 0x2029 || code === 0x85
+        ? `U+${code.toString(16).toUpperCase().padStart(4, '0')}`
+        : 'CR/LF';
+    return { ok: false, lineSeparator };
+  }
+  const body = why
+    .replace(/[\s\u3000]+/g, ' ')
+    .replace(/ci-merge\.md 6-1-1(?: ?「[^」]*」)?/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\s\u3000（）()「」『』\[\]【】"']/g, '');
+  return { ok: body.length > 0, lineSeparator: null };
+}
+
+/** Whether the goal has its own `【全体の unit】<kind>: <why>` line (optional leading `- `). */
+function goalHasUnitReason(goal) {
+  if (typeof goal !== 'string') return false;
+  return goal.split('\n').some((line) => {
+    const match = UNIT_REASON_LINE.exec(line);
+    return Boolean(match && judgeUnitReasonBody(match[2]).ok);
+  });
+}
+
+/**
+ * Hold the task's stored contract to its contract file and to the reason line
+ * (Issue #4875). Returns 2 when the verification must not run, else null.
+ */
+function taskContractProblem({ task, worktree, error, taskId }) {
+  const contract = task.contract;
+  const taskGates = contractGatesOf(contract?.verify);
+  const taskScope = contractScopeOf(contract?.scope);
+  const parsed = readContractYaml(worktree, task.contractPath);
+  if (parsed === null) {
+    const shown =
+      typeof task.contractPath === 'string' && task.contractPath.trim() !== '' ? task.contractPath : '-';
+    error(
+      `wait-verify: note: task ${taskId}: contractPath (${shown}) を照らせない（無い・読めない・yaml でない）— 契約のファイルを比べずに verify する`
+    );
+  } else {
+    const fileGates = contractGatesOf(parsed.verify);
+    const fileScope = contractScopeOf(parsed.scope);
+    const gatesDiffer = !isDeepStrictEqual(taskGates, fileGates);
+    const scopeDiffer = !isDeepStrictEqual(taskScope, fileScope);
+    if (gatesDiffer || scopeDiffer) {
+      const details = [];
+      if (gatesDiffer) details.push(`verify.gates task=${JSON.stringify(taskGates)} file=${JSON.stringify(fileGates)}`);
+      if (scopeDiffer) details.push(`scope task=${JSON.stringify(taskScope)} file=${JSON.stringify(fileScope)}`);
+      error(`wait-verify: task ${taskId}: ${CONTRACT_CHANGED_MESSAGE} (${details.join('; ')})`);
+      return 2;
+    }
+  }
+  const goal =
+    typeof task.goal === 'string' ? task.goal : typeof contract?.goal === 'string' ? contract.goal : '';
+  const definitions = Array.isArray(contract?.verify?.gateDefinitions) ? contract.verify.gateDefinitions : [];
+  const definesUnit = definitions.some((gate) => gate?.id === 'unit');
+  const selectsUnit = Array.isArray(taskGates)
+    ? taskGates.includes('unit')
+    : taskGates === null && (definesUnit || declaresUnitGate(worktree));
+  if (selectsUnit && !goalHasUnitReason(goal)) {
+    error(
+      `wait-verify: task ${taskId}: gates に unit があるが goal に「【全体の unit】」が無い。task を作り直して verify (ci-merge.md 6-1-1)`
+    );
+    return 2;
+  }
+  return null;
+}
+
 /** The reason recorded after `unconfirmed:` when a newer task took over the worktree. */
 export function supersededReason(newer, baseline) {
   return `a newer task ${newer.id} was created for this instance after task ${baseline.id ?? '-'}`;
@@ -1113,8 +1252,28 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
   for (let attempt = 1; ; attempt++) {
     // No other heavy run on the machine before this one starts (#4631; heavy-runs.mjs, given only by the entry).
     waitHeavy?.();
-    // The environment this verification starts in (#3883 H-8).
+    let checkedTask = null;
+    // `--task` の無い道の照合は #4891
+    if (o.taskId !== undefined) {
+      checkedTask = readTaskForCheck(run, o.cli, o.taskId, cwd, sleep);
+      if (!checkedTask) {
+        error?.(
+          `wait-verify: task ${o.taskId}: task show --json を再照会しても契約を読めない（失敗・JSON 不正・id 不一致）。task を作り直して verify`
+        );
+        return { exitCode: 2, log: '', notes, superseded: null, stopped: true };
+      }
+    }
+    // The environment this verification starts in (#3883 H-8), before the contract check.
     onVerifyStart?.();
+    if (o.taskId !== undefined) {
+      const stopped = taskContractProblem({
+        task: checkedTask,
+        worktree: o.worktree,
+        error,
+        taskId: o.taskId,
+      });
+      if (stopped !== null) return { exitCode: stopped, log: '', notes, superseded: null, stopped: true };
+    }
     const exitCode = spawnToLog(o.cli, args, { cwd, logFile });
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const busy = VERDICT_EXIT_CODES.includes(exitCode) ? null : busyRunOf(log);
@@ -1211,7 +1370,7 @@ export function confirmCompletion(ctx) {
   let reverified = false;
   let earlier = [];
   if (committedAfter || movedSinceSignal || (beforeSignal && dirty.length > 0)) {
-    if (!o.taskId) {
+    if (o.taskId === undefined) {
       return {
         state: 'working',
         exitCode,
@@ -1225,6 +1384,9 @@ export function confirmCompletion(ctx) {
     const reLog = `${o.logFile.replace(/\.log$/, '')}.reverify.log`;
     const reStart = now().getTime();
     const again = runVerify(ctx, ['verify', o.wt, '--task', o.taskId, '--instance', o.instance], reLog);
+    if (again.stopped) {
+      return { state: 'stopped', exitCode: again.exitCode, log, reason: '', reverified: true, earlier: again.earlier ?? [] };
+    }
     ({ exitCode, log } = again);
     reverified = true;
     earlier = again.earlier;
@@ -1253,7 +1415,7 @@ const USAGE = `Usage:
        [--item <work item>] [--mutex-retries <n>] [--signal-since <iso8601>] [--reverify]
   node scripts/orchestrate/wait-verify.mjs --auto-yes-off --wt <worktree-id> --instance <agent> [--cli <commandmatedev>]`;
 
-const FLAGS = {
+export const FLAGS = {
   '--run-dir': 'runDir',
   '--issues': 'issues',
   '--issue': 'issue',
@@ -1270,6 +1432,20 @@ const FLAGS = {
   '--mutex-retries': 'mutexRetries',
   '--signal-since': 'signalSince',
 };
+const EMPTY_REFUSED_FLAGS = new Set([
+  '--run-dir',
+  '--issues',
+  '--issue',
+  '--wt',
+  '--worktree',
+  '--instance',
+  '--task',
+  '--cli',
+  '--timeout',
+  '--signal-timeout',
+  '--mutex-retries',
+  '--signal-since',
+]);
 const SWITCHES = {
   '--after-reinstruct': 'afterReinstruct',
   '--reverify': 'reverify',
@@ -1291,8 +1467,13 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (SWITCHES[arg]) options[SWITCHES[arg]] = true;
-    else if (FLAGS[arg] && i + 1 < argv.length) options[FLAGS[arg]] = argv[++i];
-    else return { error: `unknown or incomplete argument: ${arg}` };
+    else if (FLAGS[arg] && i + 1 < argv.length) {
+      const value = argv[++i];
+      if (EMPTY_REFUSED_FLAGS.has(arg) && value.trim() === '') {
+        return { error: `${arg} requires a non-empty value` };
+      }
+      options[FLAGS[arg]] = value;
+    } else return { error: `unknown or incomplete argument: ${arg}` };
   }
   const required = options.autoYesOff
     ? ['--wt', '--instance']
@@ -1390,7 +1571,7 @@ export function main(argv, deps = {}) {
      */
     const takeBaseline = (tasks) => {
       const listed = baselineTask(tasks, instance, o.taskId, started.getTime());
-      if (listed.found || !o.taskId) return listed;
+      if (listed.found || o.taskId === undefined) return listed;
       const own = readTask(run, o.cli, o.taskId, cwd);
       const createdAt = own ? Date.parse(own.createdAt) : NaN;
       return Number.isFinite(createdAt) ? { id: o.taskId, createdAt, found: true } : listed;
@@ -1495,6 +1676,7 @@ export function main(argv, deps = {}) {
           ['verify', o.wt, ...(verifyTask ? ['--task', verifyTask] : []), '--instance', instance],
           verifyLog
         );
+        if (verified.stopped) return verified.exitCode;
         verifyNotes.push(...verified.notes);
         superseded = verified.superseded;
         verdictLog = o.afterReinstruct ? '' : verdictLog;
@@ -1594,6 +1776,7 @@ export function main(argv, deps = {}) {
     const confirmed = confirmCompletion({
       ...verifyCtx, verdict: { exitCode, log: verdictLog, ...(verifyRunId ? { runId: verifyRunId } : {}) }, signal, since: signalFloor(),
     });
+    if (confirmed.state === 'stopped') return confirmed.exitCode;
     verdictLog = confirmed.log;
     const verdictLine = (view) => summarizeVerdict(confirmed.log, confirmed.exitCode, view).line;
     // A re-verification (3-3) is the run the verdict is now taken on.
