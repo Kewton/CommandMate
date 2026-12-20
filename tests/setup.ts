@@ -1,6 +1,6 @@
 // Vitest setup file
 import { beforeAll, afterAll, afterEach, expect, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import '@testing-library/jest-dom/vitest';
@@ -299,11 +299,15 @@ process.env.CM_RUN_LOCK_DIR = join(tmpdir(), 'commandmate-test-run-lock', String
 process.env.CM_UAT_SOCK_BASE = join(tmpdir(), 'commandmate-test-uat-sock', String(process.pid));
 // Issue #4814 (PR-C, #4526 の 1): where launch-mark records go (`<base>/commandmate-server-marks-<uid>/`,
 // default /tmp) — `commandmate start --daemon` and scripts/uat/run-server.sh (through
-// dist/cli/utils/server-mark-cli.js) write there. A temp dir per test file, set even when the environment
-// already has a value (as the database below); a test that names its own base still wins (it runs later).
-// Made here because the writer makes only the last directory; removed in afterAll.
-const serverMarkBase = mkdtempSync(join(tmpdir(), 'commandmate-test-server-marks-'));
-process.env.CM_SERVER_MARK_BASE = serverMarkBase;
+// dist/cli/utils/server-mark-cli.js) write there. A temp dir per worker process (the files of one process
+// run in turn: each file removes it at its end and the next file makes it again), set even when the
+// environment already has a value (as the database below); a test that names its own base still wins (it
+// runs later). Made here because the writer makes only the last directory; removed in afterAll.
+// The `process.env.CM_* = …;` line closes over process, join and tmpdir only (codex-home-isolation-4146
+// runs it alone).
+process.env.CM_SERVER_MARK_BASE = join(tmpdir(), 'commandmate-test-server-marks', String(process.pid));
+const serverMarkBase = process.env.CM_SERVER_MARK_BASE;
+mkdirSync(serverMarkBase, { recursive: true });
 process.env.CM_PRODUCT_PUBLISH_DIR = join(tmpdir(), 'commandmate-test-product-publish', String(process.pid));
 // Issue #4367: the flow record (`~/.commandmate/flow`, scripts/flow/record.mjs flowDirOf).
 process.env.CM_FLOW_DIR = join(tmpdir(), 'commandmate-test-flow', String(process.pid));
@@ -533,6 +537,6 @@ afterAll(() => {
   // hooks (stack order), so a file that closes its connection itself is fine.
   closeOpenTestDatabases();
   removeTestDatabaseDir(testDatabase.dir);
-  // Issue #4814: the launch-mark records this file's tests left under its own base.
+  // Issue #4814: the launch-mark records this file's tests left under this process's base.
   rmSync(serverMarkBase, { recursive: true, force: true });
 });
