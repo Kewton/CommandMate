@@ -19,7 +19,7 @@ name: CI
 #
 #   job                                    n   median      max   timeout-minutes
 #   E2E Tests                             12    6.2m    16.2m    30
-#   E2E Tests (shard N/2)                  -       -        -    30
+#   E2E Tests (shard N/3)                  -       -        -    30
 #   E2E Tests (aggregate)                  -       -        -    10
 #   Unit Tests (shard N/4)                 -       -        -    30
 #   Unit Tests (aggregate)                 -       -        -    10
@@ -48,8 +48,8 @@ name: CI
 # measured 12.3m median / 13.2m max (n=12, 2026-08-19) and 15.9-17.1m on the six
 # develop push runs before 2026-09-18. Fill the two rows above from post-split runs.
 #
-# [Issue #4308] `E2E Tests` was split the same way: two matrix shards
-# (`npm run test:e2e -- --shard=N/2`, each booting its own dev webServer) plus
+# [Issue #4308] `E2E Tests` was split the same way: three matrix shards
+# (`npm run test:e2e -- --shard=N/3`, each booting its own dev webServer) plus
 # the `E2E Tests` aggregate job that the `main` branch protection requires. The
 # `E2E Tests` row above is the pre-split single job; each shard keeps its 30 as
 # an upper bound until post-split runs are measured.
@@ -692,7 +692,7 @@ jobs:
           NODE_OPTIONS: '--max-old-space-size=6144'
 
   test-e2e:
-    name: E2E Tests (shard ${{ matrix.shard }}/2)
+    name: E2E Tests (shard ${{ matrix.shard }}/3)
     # [self-hosted] This repository's ephemeral self-hosted runners (labels:
     # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
     # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
@@ -702,16 +702,19 @@ jobs:
     # ever running them on our machines. See the identical change in
     # Kewton/commandmate-skills#226.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
-    # [Issue #4308] Two shards, each with its OWN dev webServer. One server for the whole suite
+    # [Issue #4308] Three shards, each with its OWN dev webServer. One server for the whole suite
     # peaked at 6462MB of an 8240MB heap (78.4%, develop push run 43440870882), and the peak sat
-    # at the end of the run: dev-mode compiles accumulate. Splitting the suite halves the routes
-    # each server compiles. Playwright's default split; the union of the two shards is the same
-    # 356 tests as `--list` (no spec, retry or timeout changes). The aggregate `E2E Tests` job
-    # below keeps the required check's name.
+    # at the end of the run: dev-mode compiles accumulate. Splitting the suite divides the routes
+    # each server compiles. Playwright's default split; the union of the three shards is the same as
+    # `--list` (no spec, retry or timeout changes). The aggregate `E2E Tests` job below keeps the
+    # required check's name.
+    # [Issue #4897] Three shards: #4873's 242 tests were concentrated in shard 1 (78-84% of the
+    # heap); three shards reduce the routes each dev server opens, and the union of the shards
+    # stays the same as `--list`.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     # measured 6.2m median / 16.2m max (n=12) before the split — this is the job that hung for
     # 88 minutes in run 32218070769. 30 = ~2x the worst healthy run; kept per shard until measured.
     timeout-minutes: 30
@@ -896,7 +899,7 @@ jobs:
       # `${{` as runner-specific before it can say the real reason, long-running E2E
       # (tests/unit/lib/verification/verify-draft.test.ts).
       - name: Run E2E tests
-        run: npm run test:e2e -- --shard="$E2E_SHARD/2"
+        run: npm run test:e2e -- --shard="$E2E_SHARD/3"
         env:
           E2E_SHARD: ${{ matrix.shard }}
           CI: 'true'
@@ -937,7 +940,7 @@ jobs:
 
   test-e2e-result:
     name: E2E Tests
-    # [Issue #4308] main のブランチ保護の必須チェック `E2E Tests` を、2 本の shard の結果から 1 つにまとめて報告する。
+    # [Issue #4308] main のブランチ保護の必須チェック `E2E Tests` を、3 本の shard の結果から 1 つにまとめて報告する。
     # `Unit Tests` の集約と同じ形。checkout も npm ci もしないので、self-hosted の枠を使わずに GitHub-hosted で走らせる。
     needs: test-e2e
     if: always()
