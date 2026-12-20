@@ -87,7 +87,7 @@ describe('2: build-server when a contract touches src/', () => {
       expect(touchesServerBuild([scope]), scope).toBe(false);
       expect(gatesOf({ scope: [scope] }), scope).toEqual(DEFAULT_GATES);
     }
-    expect(gatesOf({ scope: ['src/lib/x/**'], gates: ['lint', 'unit'] })).toEqual(['lint', 'unit']);
+    expect(gatesOf({ scope: ['src/lib/x/**'], gates: ['lint', 'unit'], unitReason: { kind: 'rename', why: '試験の模型: leaves everything else as it was: other scopes, a list written out, the shared default' } })).toEqual(['lint', 'unit']);
   });
 
   describe('reads a scope the way the scope gate does (scope-gate-glob.ts)', () => {

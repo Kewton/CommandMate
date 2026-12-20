@@ -373,7 +373,14 @@ describe('#4653 the table, more gate sets: the 2-4-2 escape hatch (unit) and a r
     // The default gates: unit-related resolves to a forbidden command.
     { set: 'default gates', extra: {}, resolvesForbidden: true },
     // The escape hatch: `npm run test:unit` is WORKER_FORBIDDEN_COMMANDS[0].
-    { set: 'gates [lint, typecheck, unit]', extra: { gates: ['lint', 'typecheck', 'unit'] }, resolvesForbidden: true },
+    {
+      set: 'gates [lint, typecheck, unit]',
+      extra: {
+        gates: ['lint', 'typecheck', 'unit'],
+        unitReason: { kind: 'rename', why: '試験の模型: $row: I1 — whether a forbidden command resolves, and whether it is asked to succeed' },
+      },
+      resolvesForbidden: true,
+    },
     // A refactor: nothing forbidden resolves, so I1 has nothing to find here — named, not passed by accident.
     { set: 'refactor', extra: { kind: 'refactor', refactor: { mergesCopies: false } }, resolvesForbidden: false },
   ];

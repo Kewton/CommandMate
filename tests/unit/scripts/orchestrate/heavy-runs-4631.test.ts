@@ -349,7 +349,12 @@ function waitVerifyHarness({ commitMinute = 3, withWait = true, busyFirst = fals
         throw new Error(`unexpected git ${sub.join(' ')}`);
       }
       if (args[0] === 'task' && args[1] === 'list') return ok('[]');
-      if (args[0] === 'task' && args[1] === 'show') return { status: 1, stdout: '', stderr: 'not found' };
+      if (args[0] === 'task' && args[1] === 'show') {
+        if (args[2] === 't-1') {
+          return ok(JSON.stringify({ task: { id: 't-1', contract: {} }, lastVerificationRun: null }));
+        }
+        return { status: 1, stdout: '', stderr: 'not found' };
+      }
       if (args[0] === 'verify' && args[1] === 'show') return ok(JSON.stringify({ run: { id: Number(args[2]), worktreeId: 'wt-1', status: 'passed', startedAt: iso(5), gates: TIMED_GATES } }));
       if (args[0] === 'verify' && args[1] === 'history') return ok(JSON.stringify([{ id: 12, startedAt: iso(5) }]));
       if (args[0] === 'capture' && args.includes('--json')) return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
