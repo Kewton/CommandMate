@@ -299,6 +299,14 @@ describe('M1′: an unobservable pid set is not "the same" (#4525)', () => {
     expect(report.split('\n')).toContain(`    · ${OLD_BASELINE_NOTE(KEY)}`);
   });
 
+  it('row 14u: an old baseline and an empty current list are compared by key, with the note', () => {
+    const { before, after } = fixture('14u');
+    const { diff, listeners, report } = judge(before, after);
+    expect(diff.status).toBe('clean');
+    expect(listeners.pidNotes).toEqual([OLD_BASELINE_NOTE(KEY)]);
+    expect(report.split('\n')).toContain(`    · ${OLD_BASELINE_NOTE(KEY)}`);
+  });
+
   it('neither side recorded marks (the fixtures of the earlier tests): clean and no note, as before', () => {
     const { diff, listeners } = judge([entryWithMarks(KEY, NO_FIELD)], [entryWithMarks(KEY, NO_FIELD)]);
     expect(diff.status).toBe('clean');

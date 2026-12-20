@@ -123,7 +123,7 @@ export interface EnvEntry {
    * of a mark is never compared. Absent on snapshots written before #4433,
    * which leaves such a listener judged; a baseline without the field is
    * compared by key only, and a current entry without it (or with no readable
-   * pid) makes the probe unknown on a key the baseline had.
+   * pid) makes the probe unknown on a key whose baseline entry has the field.
    */
   marks?: EnvListenerMark[];
 }
