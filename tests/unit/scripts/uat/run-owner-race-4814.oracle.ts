@@ -46,6 +46,8 @@ export type Outcome = Record<string, string | number>;
  * 3l-same (before go, the child's start time), 3k (before go, the release does not release), 5d (N's state
  * before db_path), 7b-i (the file's isolation changed after the stop), 7d-r / 7d-o (a record of another run /
  * of the older form) and 7n (the same lock's next `up` between the stop and the writes: a known limit).
+ * r3b adds: 6k (the look again just before down's signal sees another start time) and u-alive / u-ended (`up`
+ * cannot read its child's start time: the child is not signalled).
  */
 export const ROW_VALUES: readonly string[] = [
   '1',
@@ -64,6 +66,9 @@ export const ROW_VALUES: readonly string[] = [
   '5',
   '5d',
   '6',
+  '6k',
+  'u-alive',
+  'u-ended',
   '7',
   '7u',
   '7k',
@@ -169,6 +174,17 @@ export function ownerRaceOracle(row: Record<string, unknown>): Outcome {
     case '7d-o':
       // A record of the older form (no RUN_ID): compared as before.
       return { exit: 1, named: 'yes' };
+    case '6k':
+      // The look again just before the signal sees another start time: nothing is sent, the server lives, the
+      // lock stays, down refuses (r3b).
+      return { exit: 1, server: 'alive', status: 'stop-refused', lock: 'present', looks: 'again' };
+    case 'u-alive':
+      // up cannot read its child's start time: no KILL; it fails before go, and the child, never given go,
+      // withdraws by itself once up is gone (r3b §1). The lock is released.
+      return { exit: 1, childSignalled: 'no', childWithdrew: 'yes', lock: 'absent', reason: 'server-lstart-unreadable' };
+    case 'u-ended':
+      // The child has ended already: reaped, and up fails with the handover's words for a child that ended.
+      return { exit: 1, childSignalled: 'no', childWithdrew: 'yes', lock: 'absent', reason: 'exited-at-once' };
     case '7n':
       // Known limit (r2 §0), in the order made here: O writes nothing into N's state, compares no record of N,
       // and its release answers kept (exit 1); N's server, lock, socket dir and tmux are N's.

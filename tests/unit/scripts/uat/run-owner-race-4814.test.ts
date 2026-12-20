@@ -482,6 +482,8 @@ interface DownPlan {
   fault?: string;
   /** Bash run right after down_stop returns (down_stop wrapped), before the writes and the release. */
   afterStop?: string;
+  /** Bash run before cmd_down (after the guards): a function replaced for the row. */
+  preamble?: string;
 }
 
 /** `down` on <runDir> (cmd_down sourced) with run_lock_release_as_head wrapped: a snapshot at the release, then the plan. */
@@ -509,6 +511,7 @@ function down(runDir: string, lock: 'a' | 'b', plan: DownPlan = {}): Ran & { sna
     plan.afterStop ? `  ${plan.afterStop}` : '  :',
     '  return $t_rc',
     '}',
+    plan.preamble ?? ':',
     `RUN_DIR=${shq(runDir)}`,
     'cmd_down',
   ].join('\n');
@@ -674,6 +677,27 @@ async function row(name: string): Promise<Outcome> {
       return successEndMeetsAnother(runDir);
     case '5d':
       return dbPathMeetsAnother(runDir);
+    case '6k': {
+      // The look again just before the signal sees another start time (server_lstart_of wrapped: the first call
+      // answers the real one, every later call another): nothing is sent.
+      const o = await realUp(runDir, 'a');
+      const count = path.join(root, 'lstart.count');
+      const preamble = [
+        'eval "t_real_lstart() $(declare -f server_lstart_of | sed 1d)"',
+        `server_lstart_of() { local n; n=$(cat ${shq(count)} 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > ${shq(count)}; if [ "$n" -ge 2 ]; then echo 'Thu Jan 1 00:00:00 1970'; else t_real_lstart "$1"; fi; }`,
+      ].join('\n');
+      const d = down(runDir, 'a', { preamble });
+      return {
+        exit: d.status,
+        server: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+        status: readState(runDir).status,
+        lock: present(lockPath('a')),
+        looks: fs.existsSync(count) ? Number(fs.readFileSync(count, 'utf8').trim()) >= 2 ? 'again' : 'once' : 'none',
+      };
+    }
+    case 'u-alive':
+    case 'u-ended':
+      return lstartUnreadable(runDir, name);
     case '6': {
       const o = await realUp(runDir, 'a');
       const d = down(runDir, 'a');
@@ -840,6 +864,40 @@ async function dbPathMeetsAnother(runDir: string): Promise<Outcome> {
     oldServer: alive(Number(o.server_pid)) ? 'alive' : 'dead',
     lockA: present(lockPath('a')),
   };
+}
+
+/**
+ * Rows u-alive / u-ended (r3b §1): `up` cannot read the start time of the child it forked (server_lstart_of
+ * wrapped to answer nothing). Every `kill` but `kill -0` of the `up` shell is logged. u-alive: the child waits
+ * for go; u-ended: the child has ended already (it withdrew at once: its look at this shell is made to answer
+ * ESRCH by the existing fault seam), and the wrapper answers only once it has ended.
+ */
+async function lstartUnreadable(runDir: string, name: string): Promise<Outcome> {
+  const seams = path.join(root, 'hs');
+  fs.mkdirSync(seams);
+  const klog = path.join(root, 'kill.log');
+  const childFile = path.join(root, 'child.pid');
+  const extra: Record<string, string> = { CM_VERIFY_TEST_HANDOFF: 'mark:child-withdrew', CM_VERIFY_TEST_HANDOFF_DIR: seams };
+  if (name === 'u-ended') extra.CM_VERIFY_TEST_OBS_FAULT = 'handoff-self=ESRCH';
+  const wait = name === 'u-ended' ? 'local i=0; while [ $i -lt 100 ] && ! run_lock_child_ended "$1"; do sleep 0.05; i=$((i + 1)); done; ' : '';
+  const body = [
+    `kill() { case "$1" in -0) ;; *) printf '%s\\n' "$*" >> ${shq(klog)} ;; esac; builtin kill "$@"; }`,
+    `server_lstart_of() { printf '%s\\n' "$1" > ${shq(childFile)}; ${wait}:; }`,
+    `main up --port ${await freePort()} --run-dir ${shq(runDir)}`,
+  ].join('\n');
+  const up = runGuarded(body, baseEnv('a', extra), 'up (start time unreadable)');
+  const child = fs.existsSync(childFile) ? Number(fs.readFileSync(childFile, 'utf8').trim()) : 0;
+  const withdrew = await waitFor(() => fs.existsSync(path.join(seams, 'child-withdrew.reached')) && !alive(child), 10_000);
+  const sent = fs.existsSync(klog) ? fs.readFileSync(klog, 'utf8').split('\n').filter((line) => child > 0 && new RegExp(`(^|[ -])${child}$`).test(line)) : [];
+  const out: Outcome = {
+    exit: up.status,
+    childSignalled: sent.length > 0 ? 'yes' : 'no',
+    childWithdrew: withdrew ? 'yes' : 'no',
+    lock: present(lockPath('a')),
+  };
+  if (name === 'u-alive') out.reason = up.stderr.includes('server-lstart-unreadable') ? 'server-lstart-unreadable' : 'other';
+  else out.reason = up.stderr.includes('exited at once; see') && up.stderr.includes('handoff-failed') ? 'exited-at-once' : 'other';
+  return out;
 }
 
 /** What a later run N kept: its server, its lock (<lock>'s token is N's), its socket dir and tmux. */
@@ -1095,5 +1153,54 @@ describe('every real entry of run-server.sh in this file goes through the sandbo
       sourcesThenGuards: helper.indexOf(pathName) >= 0 && helper.indexOf('guards(') > helper.indexOf(pathName) ? 'yes' : 'no',
       usesOutsideTheHelper: outside,
     }).toStrictEqual({ helper: 'defined', sourcesThenGuards: 'yes', usesOutsideTheHelper: [] });
+  });
+});
+
+// ------------------------------------------------------------------ r3b: the look again, then the send
+
+/**
+ * The problems of stop_recorded's look again at the start time and its send, in <src> (run-server.sh's text):
+ * the `fi` of the last `if` that calls server_lstart_of "$pid" is followed at once by the send, and nothing
+ * between the look and the send runs a command, logs or describes (r3b §1).
+ */
+function lookThenSendProblems(src: string): string[] {
+  const start = src.indexOf('\nstop_recorded() {');
+  if (start < 0) return ['no stop_recorded'];
+  const end = src.indexOf('\n}\n', start + 1);
+  const lines = src
+    .slice(start + 1, end)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'));
+  const looks = lines.map((line, i) => (line.startsWith('if ') && line.includes('server_lstart_of "$pid"') ? i : -1)).filter((i) => i >= 0);
+  if (looks.length === 0) return ['no look at the start time'];
+  const look = looks[looks.length - 1];
+  const fi = lines.indexOf('fi', look);
+  if (fi < 0) return ['the look has no fi'];
+  const problems: string[] = [];
+  if (lines[fi + 1] !== 'kill "$pid" 2>/dev/null || true') problems.push(`after the look's fi: ${lines[fi + 1] ?? '(nothing)'}`);
+  const send = lines.indexOf('kill "$pid" 2>/dev/null || true');
+  for (const line of lines.slice(fi + 1, send < 0 ? undefined : send)) {
+    if (/describe_pid|(^|[\s;(])log\s|(^|[\s;($])ps\s/.test(line)) problems.push(`between the look and the send: ${line}`);
+  }
+  const described = lines.findIndex((line) => line.includes('describe_pid'));
+  const stopping = lines.findIndex((line) => line.startsWith('log "stopping'));
+  if (stopping > look || (described > look && described < send)) problems.push('the description of the pid comes after the look');
+  return problems;
+}
+
+describe("stop_recorded looks at the start time again and sends at once, nothing between (#4814 r3b)", () => {
+  const src = fs.readFileSync(RUN_SERVER, 'utf8');
+  const sendLine = '    kill "$pid" 2>/dev/null || true\n';
+
+  it('the fi of the look again is followed by kill "$pid" 2>/dev/null || true; describe_pid and the log come before the look', () => {
+    expect(lookThenSendProblems(src)).toStrictEqual([]);
+  });
+
+  it('negative controls: a log or a describe_pid put between the look and the send is found', () => {
+    expect(src.includes(sendLine)).toBe(true);
+    for (const between of ['    log "x"\n', '    describe_pid "$pid" >/dev/null\n', '    x=$(ps -o stat= -p "$pid")\n']) {
+      expect(lookThenSendProblems(src.replace(sendLine, `${between}${sendLine}`)).length, between).toBeGreaterThan(0);
+    }
   });
 });
