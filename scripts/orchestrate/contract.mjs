@@ -49,7 +49,7 @@ import YAML from 'yaml';
 import { SECTION_ORDER } from '../changelog-fragments.mjs';
 import { ITEM_PATTERN } from './execution-key.mjs';
 import { classifyChanges } from '../run-related-unit-tests.mjs';
-import { DONE_LINE_VERDICT, doneLineForm, hasUnitReasonBody, staleCheckoutWarning } from './wait-verify.mjs';
+import { DONE_LINE_VERDICT, doneLineForm, judgeUnitReasonBody, staleCheckoutWarning } from './wait-verify.mjs';
 import { MAX_BRACE_EXPANSIONS, expandBraces, hasBalancedBraces, matchesPath, segmentMatches } from './glob-path.mjs';
 import { AREA_PATHS, RISK_AREAS, areasOf, removeSidecar, requireReason, sidecarPath, writeSidecar } from './table-contract.mjs';
 import { sidecarShapeProblem } from './table-judge.mjs';
@@ -340,17 +340,27 @@ function declaresGate(worktree, id) {
   }
 }
 
+const SETUP_PATH_GLOB_CHARS = ['*', '?', '[', ']', '{', '}', '!'];
+
 /** Whether the scope includes one of the paths that makes `kind: setup` mechanical (ci-merge.md 6-1-1). */
 function scopeCoversUnitSetup(scope) {
-  const covers = (pattern) => {
-    if (pattern.includes('{') || pattern.includes('}')) return false;
-    const trimmed = pattern.replace(/\/+$/, '');
-    const segments = trimmed.split('/');
-    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return false;
-    if (matchesPath(trimmed, 'tests/setup.ts') || matchesPath(trimmed, 'vitest.config.ts')) return true;
-    return positionsAfter(segments, ['tests', 'helpers']).length > 0;
-  };
-  return scope.some(covers);
+  return scope.some((pattern) => {
+    if (pattern === 'tests/setup.ts' || pattern === 'vitest.config.ts' || pattern === 'tests/helpers/**') {
+      return true;
+    }
+    if (!pattern.startsWith('tests/helpers/') || pattern.endsWith('/')) return false;
+    const rest = pattern.slice('tests/helpers/'.length);
+    if (rest === '') return false;
+    return rest
+      .split('/')
+      .every(
+        (segment) =>
+          segment !== '' &&
+          segment !== '.' &&
+          segment !== '..' &&
+          !SETUP_PATH_GLOB_CHARS.some((char) => segment.includes(char))
+      );
+  });
 }
 
 export function touchesFixtures(scope) {
@@ -569,7 +579,7 @@ export function normalizeConfig(raw, options = {}) {
       if (!UNIT_REASON_KINDS.includes(kind)) {
         problems.push(`unitReason.kind: must be one of ${UNIT_REASON_KINDS.join(' / ')} (got ${kindLabel})`);
       }
-      const body = hasUnitReasonBody(why);
+      const body = judgeUnitReasonBody(why);
       if (body.lineSeparator !== null) {
         problems.push(
           body.lineSeparator === 'CR/LF'

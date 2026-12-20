@@ -919,11 +919,12 @@ function readTaskForCheck(run, cli, taskId, cwd, sleep) {
 }
 
 /**
- * Whether the reason has body text, judged on the original string before trim:
- * line separators are refused, and after the reference is removed, bracket and
- * quote characters and whitespace (fullwidth too) are all removed.
+ * Judge whether the reason has body text, returning an object `{ ok, lineSeparator }`
+ * on the original string before trim: line separators are refused, and after the
+ * reference is removed, bracket and quote characters and whitespace (fullwidth too)
+ * are all removed.
  */
-export function hasUnitReasonBody(why) {
+export function judgeUnitReasonBody(why) {
   if (typeof why !== 'string') return { ok: false, lineSeparator: null };
   const separator = /[\r\n\u2028\u2029\u0085]/.exec(why);
   if (separator) {
@@ -946,8 +947,8 @@ export function hasUnitReasonBody(why) {
 function goalHasUnitReason(goal) {
   if (typeof goal !== 'string') return false;
   return goal.split('\n').some((line) => {
-    const match = UNIT_REASON_LINE.exec(line.trim());
-    return Boolean(match && hasUnitReasonBody(match[2]).ok);
+    const match = UNIT_REASON_LINE.exec(line);
+    return Boolean(match && judgeUnitReasonBody(match[2]).ok);
   });
 }
 
