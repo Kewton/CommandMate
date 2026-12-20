@@ -351,7 +351,7 @@ about the product's performance, and each number was measured on a different ver
 |---|---|---|
 | TypeScript / TSX under `src/` | 1,788 files, 468,652 lines | The `v0.55.0` tag; physical lines, blank lines and comments included |
 | Tests | 3,223 files, 59,177 tests | `tests/unit` + `tests/integration`, counted before #4488 in `v0.54.0`; not the `v0.55.0` count, and E2E is not included |
-| PR CI | Lint (ESLint and `shellcheck`), Type Check, Unit Tests (4 shards), Integration Tests, E2E Tests (Playwright, 2 shards), Build, Security Audit | `.github/workflows/ci-pr.yml` (the `v0.55.0` tag) |
+| PR CI | Lint (ESLint and `shellcheck`), Type Check, Unit Tests (4 shards), Integration Tests, E2E Tests (Playwright, 3 shards), Build, Security Audit | `.github/workflows/ci-pr.yml` (the `v0.55.0` tag) |
 
 as observed: one repository's record. Each number was measured on the version in the right-hand column; do not stretch it into a claim about the size of other repositories.
 
