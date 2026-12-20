@@ -59,7 +59,7 @@ export function workflowCheckNames(): string[] {
   return names;
 }
 
-const E2E = ['E2E Tests (shard 1/2)', 'E2E Tests (shard 2/2)', 'E2E Tests'];
+const E2E = ['E2E Tests (shard 1/3)', 'E2E Tests (shard 2/3)', 'E2E Tests (shard 3/3)', 'E2E Tests'];
 const SOME_PENDING = ['Unit Tests (shard 2/4)', 'Integration Tests'];
 const FAILING = 'Security Audit';
 const UNREGISTERED = 'Route export guard';

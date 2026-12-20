@@ -1,12 +1,12 @@
 /**
- * [Issue #4308] E2E runs as two shards, each with its own dev webServer, and the required check
- * `E2E Tests` survives as the aggregate of both (the same shape as `Unit Tests (shard N/4)` +
+ * [Issue #4308] E2E runs as three shards, each with its own dev webServer, and the required check
+ * `E2E Tests` survives as the aggregate of all three (the same shape as `Unit Tests (shard N/4)` +
  * `Unit Tests`). One server for the whole suite peaked at 78.4% of its heap (develop push run
  * 43440870882), with the peak at the end: dev-mode compiles accumulate across the run.
  *
  * Pinned here: the shard matrix and the `--shard` argument, the aggregate job and what it
  * requires, the heap probe kept per shard with collision-free artifact names, and that the split
- * left the run settings (heap limit, probe env) of the single job alone. The union of the two
+ * left the run settings (heap limit, probe env) of the single job alone. The union of the three
  * shards equalling the whole suite is Playwright's own guarantee; it was checked with
  * `playwright test --list` and is recorded in the commit body (not re-run here: loading
  * playwright.config.ts creates directories under $HOME).
@@ -21,7 +21,7 @@ import { parse } from 'yaml';
 
 const CI_WORKFLOW = path.resolve(__dirname, '../../../../.github/workflows/ci-pr.yml');
 const PLAYWRIGHT_CONFIG = path.resolve(__dirname, '../../../../playwright.config.ts');
-const SHARDS = 2;
+const SHARDS = 3;
 
 interface Step {
   name?: string;
@@ -46,9 +46,9 @@ function e2eShardProblems(workflow: { jobs: Record<string, Job> }): string[] {
   const shardJob = workflow.jobs['test-e2e'];
   if (!shardJob) return ['no test-e2e job'];
   const matrix = shardJob.strategy?.matrix?.shard;
-  if (JSON.stringify(matrix) !== JSON.stringify([1, 2])) problems.push(`test-e2e matrix.shard is ${JSON.stringify(matrix)}, not [1, 2]`);
+  if (JSON.stringify(matrix) !== JSON.stringify([1, 2, 3])) problems.push(`test-e2e matrix.shard is ${JSON.stringify(matrix)}, not [1, 2, 3]`);
   if (shardJob.strategy?.['fail-fast'] !== false) problems.push('test-e2e must not fail fast (one shard red must not cancel the other)');
-  if (shardJob.name !== 'E2E Tests (shard ${{ matrix.shard }}/2)') problems.push(`test-e2e name is ${shardJob.name}`);
+  if (shardJob.name !== 'E2E Tests (shard ${{ matrix.shard }}/3)') problems.push(`test-e2e name is ${shardJob.name}`);
 
   const steps = shardJob.steps ?? [];
   const run = steps.find((s) => s.name === 'Run E2E tests');

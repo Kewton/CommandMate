@@ -116,8 +116,8 @@ describe('judgeChecks (6-3)', () => {
 
     it('the E2E shards and their aggregate `E2E Tests` are required (#4308)', () => {
       const names = checkNamesOfWorkflow();
-      expect(names).toEqual(expect.arrayContaining(['E2E Tests (shard 1/2)', 'E2E Tests (shard 2/2)', 'E2E Tests']));
-      expect(LAST_REQUIRED_CHECKS).toEqual(expect.arrayContaining(['E2E Tests (shard 1/2)', 'E2E Tests (shard 2/2)', 'E2E Tests']));
+      expect(names).toEqual(expect.arrayContaining(['E2E Tests (shard 1/3)', 'E2E Tests (shard 2/3)', 'E2E Tests (shard 3/3)', 'E2E Tests']));
+      expect(LAST_REQUIRED_CHECKS).toEqual(expect.arrayContaining(['E2E Tests (shard 1/3)', 'E2E Tests (shard 2/3)', 'E2E Tests (shard 3/3)', 'E2E Tests']));
     });
 
     it('every required check is one the workflow registers, or --last would wait for it until the timeout', () => {
