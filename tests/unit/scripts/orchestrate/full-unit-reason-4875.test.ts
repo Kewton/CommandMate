@@ -40,6 +40,7 @@ import {
   type J1SequenceObservation,
   type R3ProductObservation,
   type WaitObservation,
+  type W2WhyLineObservation,
   type WhyAgreementObservation,
   type WhyLineSeparatorObservation,
   contractOracle,
@@ -56,6 +57,7 @@ import {
   r3ProductOracle,
   r3ShapeOracle,
   taskAcquisitionOracle,
+  w2WhyLineOracle,
   waitOracle,
   whyAgreementOracle,
   whyLineSeparatorOracle,
@@ -323,6 +325,42 @@ const EDGE_CONTRACTS: Record<string, Record<string, unknown>> = {
   'helpers-double-slash-setup': {
     ...CONTRACT_BASE,
     scope: ['tests//helpers/x.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helpers-x-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers/x.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'tests-setup-globstar-slash': {
+    ...CONTRACT_BASE,
+    scope: ['tests/setup.ts/**/'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'tests-setup-globstar': {
+    ...CONTRACT_BASE,
+    scope: ['tests/setup.ts/**'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helpers-star-setup': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers/*.ts'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helpers-globstar-slash': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers/**/'],
+    gates: ['lint', 'typecheck', 'unit'],
+    unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
+  },
+  'helpers-globstar-child': {
+    ...CONTRACT_BASE,
+    scope: ['tests/helpers/**/x.ts'],
     gates: ['lint', 'typecheck', 'unit'],
     unitReason: { kind: 'setup', why: 'テストの共通設定を変える' },
   },
@@ -1762,6 +1800,133 @@ const whyLineSeparatorTable = defineTableTest<WhyLineSeparatorObservation>({
   },
 });
 
+const W2_WHY_LINE_ENDINGS: Record<string, string> = {
+  none: '',
+  'U+2028': '\u2028',
+  'U+2029': '\u2029',
+};
+
+/** r6-1 / W2: S7 reads a hand-written goal line ending with a separator and generation names it. */
+function runW2WhyLine(ending: string): W2WhyLineObservation {
+  const separator = W2_WHY_LINE_ENDINGS[ending];
+  if (separator === undefined) throw new Error(`unknown W2 why ending ${ending}`);
+  const why = `理由${separator}`;
+  const dir = tempDir('cm-full-unit-4875-w2-');
+  const worktree = path.join(dir, 'wt');
+  const runDir = path.join(dir, 'runs');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(worktree, '.commandmate', 'tasks'), { recursive: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const goal =
+    `${GOAL_PLAIN}\n\n## この契約での決定（Issue の「決めること」への答え。これに従う）\n` +
+    `【全体の unit】rename: ${why}`;
+  const scope = { allow: ['src/lib/a.ts'], deny: [] };
+  const gates = ['lint', 'typecheck', 'unit'];
+  fs.writeFileSync(
+    path.join(worktree, R3_DEFAULT_PATH),
+    JSON.stringify({ version: 1, title: 'Issue #4875: t', goal, scope, verify: { gates } })
+  );
+  const task = {
+    id: WAIT_TASK_ID,
+    cliToolId: 'claude',
+    instanceId: 'claude',
+    title: 'Issue #4875: t',
+    goal,
+    contractPath: R3_DEFAULT_PATH,
+    contract: {
+      version: 1,
+      title: 'Issue #4875: t',
+      goal,
+      scope,
+      verify: { gates, gateDefinitions: [] },
+      autoYes: { mode: null, allowPromptTypes: [], denyPatterns: [] },
+      success: { requireWorkEvidence: true, requireCommit: true, requireScopeClean: true },
+    },
+    createdAt: iso(-10),
+    status: 'running',
+  };
+  let verifySpawns = 0;
+  const deps = {
+    spawnToLog: (_command: string, args: string[], { logFile }: { logFile: string }) => {
+      if (args[0] === 'verify') verifySpawns += 1;
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, args[0] === 'verify' ? VERIFY_LOG : WAIT_LOG);
+      return 0;
+    },
+    run: (command: string, args: string[]): R3RunResult => {
+      const ok = (stdout: string): R3RunResult => ({ status: 0, stdout, stderr: '' });
+      if (command === 'git') {
+        const sub = args.slice(2);
+        if (sub[0] === 'rev-parse') return ok(`${HEAD}\n`);
+        if (sub[0] === 'log') return ok(`${iso(3)}\n`);
+        if (sub[0] === 'status') return ok('');
+        throw new Error(`unexpected git ${sub.join(' ')}`);
+      }
+      if (args[0] === 'task' && args[1] === 'list') return ok(JSON.stringify([task]));
+      if (args[0] === 'task' && args[1] === 'show') {
+        return ok(JSON.stringify({ task, lastVerificationRun: null }));
+      }
+      if (args[0] === 'capture' && args.includes('--json')) {
+        return ok(JSON.stringify({ lastStopEventAt: T0 + 4 * 60_000, autoYes: { enabled: false } }));
+      }
+      if (args[0] === 'auto-yes') return ok('');
+      if (args[0] === 'verify' && args[1] === 'show') {
+        return ok(
+          JSON.stringify({
+            run: { id: Number(args[2]), worktreeId: 'wt-1', status: 'passed', startedAt: iso(5) },
+          })
+        );
+      }
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    },
+    resolveTarget: () => ({ instanceId: 'claude', cliToolId: 'claude' }),
+    sleep: () => {},
+    now: () => new Date(T0),
+    home,
+    log: () => {},
+    error: () => {},
+  };
+  const exit = waitVerifyMain(
+    [
+      '--run-dir',
+      runDir,
+      '--issues',
+      '4875',
+      '--issue',
+      '4875',
+      '--wt',
+      'wt-1',
+      '--worktree',
+      worktree,
+      '--instance',
+      'claude',
+      '--task',
+      WAIT_TASK_ID,
+    ],
+    deps
+  );
+  const problems = generationWhyProblems(why);
+  return {
+    generation: problems.length === 0 ? 'pass' : 'fail',
+    namedSeparator: r3SeparatorNamedByProblems(problems),
+    s7Exit: exit,
+    s7VerifySpawns: verifySpawns,
+  };
+}
+
+const w2WhyLineTable = defineTableTest<W2WhyLineObservation>({
+  name: 'r6-1 / W2 a hand-written goal line ending with a separator stops S7 without verify',
+  axes: {
+    ending: {
+      values: Object.keys(W2_WHY_LINE_ENDINGS),
+      neutral: 'none',
+    },
+  },
+  oracle: w2WhyLineOracle,
+  run: (row: TableRow) => runW2WhyLine(row.ending as string),
+});
+
 const J0_FLAG_KEYS = FLAGS === undefined ? Object.keys(J0_CLASSIFICATION) : Object.keys(FLAGS);
 const J0_KOU_FLAGS = J0_FLAG_KEYS.filter(
   (flag) => J0_CLASSIFICATION[flag as keyof typeof J0_CLASSIFICATION]?.kind === '甲'
@@ -2168,7 +2333,20 @@ function waitVerifyComparisonGuardsObservation(): unknown {
   return { guards, otsuInGuards: [...otsuInGuards].sort() };
 }
 
-/** W (static): generation and S7 both call hasUnitReasonBody, with no other why-body regex/function. */
+function scriptFilesUnder(root: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) found.push(path.relative(REPO, full).split(path.sep).join('/'));
+    }
+  };
+  walk(root);
+  return found.sort();
+}
+
+/** W (static): generation and S7 both call judgeUnitReasonBody, with no other why-body regex/function. */
 function unitReasonBodyShapeObservation(): unknown {
   const contractSource = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/contract.mjs'), 'utf8');
   const waitSource = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
@@ -2194,7 +2372,7 @@ function unitReasonBodyShapeObservation(): unknown {
   };
   const rawUnitReason = findVariable(contractSf, 'rawUnitReason');
   const hasUnit = findVariable(contractSf, 'hasUnit');
-  let contractCallsHasUnitReasonBody = false;
+  let contractCallsJudgeUnitReasonBody = false;
   let contractWhyRegexes = 0;
   if (rawUnitReason && hasUnit && hasUnit.getStart(contractSf) > rawUnitReason.getStart(contractSf)) {
     const start = rawUnitReason.getStart(contractSf);
@@ -2204,9 +2382,9 @@ function unitReasonBodyShapeObservation(): unknown {
         if (
           ts.isCallExpression(node) &&
           ts.isIdentifier(node.expression) &&
-          node.expression.text === 'hasUnitReasonBody'
+          node.expression.text === 'judgeUnitReasonBody'
         ) {
-          contractCallsHasUnitReasonBody = true;
+          contractCallsJudgeUnitReasonBody = true;
         }
         if (
           ts.isRegularExpressionLiteral(node) ||
@@ -2233,8 +2411,8 @@ function unitReasonBodyShapeObservation(): unknown {
   collectFunctions(waitSf, waitFunctions);
   collectFunctions(contractSf, contractFunctions);
   const goalHasUnitReason = waitFunctions.find((fn) => fn.name?.text === 'goalHasUnitReason') ?? null;
-  const sharedFunction = waitFunctions.find((fn) => fn.name?.text === 'hasUnitReasonBody') ?? null;
-  let s7CallsHasUnitReasonBody = false;
+  const sharedFunction = waitFunctions.find((fn) => fn.name?.text === 'judgeUnitReasonBody') ?? null;
+  let s7CallsJudgeUnitReasonBody = false;
   let s7WhyRegexes = 0;
   if (goalHasUnitReason) {
     const visit = (node: ts.Node): void => {
@@ -2242,9 +2420,9 @@ function unitReasonBodyShapeObservation(): unknown {
         if (
           ts.isCallExpression(node) &&
           ts.isIdentifier(node.expression) &&
-          node.expression.text === 'hasUnitReasonBody'
+          node.expression.text === 'judgeUnitReasonBody'
         ) {
-          s7CallsHasUnitReasonBody = true;
+          s7CallsJudgeUnitReasonBody = true;
         }
         if (
           ts.isRegularExpressionLiteral(node) ||
@@ -2263,26 +2441,144 @@ function unitReasonBodyShapeObservation(): unknown {
     .map((fn) => fn.name?.text ?? '')
     .filter((name) => /UnitReason|ReasonBody/.test(name))
     .sort();
+  const oldNameInScripts = scriptFilesUnder(path.join(REPO, 'scripts')).filter((rel) =>
+    fs.readFileSync(path.join(REPO, rel), 'utf8').includes('hasUnitReasonBody')
+  );
   return {
-    contractCallsHasUnitReasonBody,
-    s7CallsHasUnitReasonBody,
+    contractCallsJudgeUnitReasonBody,
+    s7CallsJudgeUnitReasonBody,
     contractWhyRegexes,
     s7WhyRegexes,
     hasSharedFunction: sharedFunction !== null,
     bodyFunctions,
+    oldNameInScripts,
   };
 }
 
-function scopeCoversSetupSpec(scope: string[]): boolean {
-  return scope.some(
-    (pattern) =>
-      pattern === 'tests/setup.ts' ||
-      pattern === 'vitest.config.ts' ||
-      pattern === 'tests/helpers' ||
-      pattern === 'tests/helpers/' ||
-      pattern.startsWith('tests/helpers/') ||
-      pattern.includes('tests/helpers/**')
+/** R (static): judgeUnitReasonBody calls are read only through .ok/.lineSeparator (directly or from a const). */
+function unitReasonBodyCallsObservation(): unknown {
+  const files = scriptFilesUnder(path.join(REPO, 'scripts/orchestrate')).filter((rel) =>
+    rel.endsWith('.mjs')
   );
+  const allowedProperties = new Set(['ok', 'lineSeparator']);
+  let judgeCalls = 0;
+  const badUses: string[] = [];
+  for (const rel of files) {
+    const source = fs.readFileSync(path.join(REPO, rel), 'utf8');
+    const sf = ts.createSourceFile(path.basename(rel), source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    const calls: ts.CallExpression[] = [];
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === 'judgeUnitReasonBody'
+      ) {
+        calls.push(node);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    for (const call of calls) {
+      judgeCalls += 1;
+      const line = sf.getLineAndCharacterOfPosition(call.getStart(sf)).line + 1;
+      let outer: ts.Expression = call;
+      while (outer.parent && ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+      const parent = outer.parent;
+      if (
+        parent &&
+        ts.isPropertyAccessExpression(parent) &&
+        parent.expression === outer &&
+        allowedProperties.has(parent.name.text)
+      ) {
+        continue;
+      }
+      if (
+        parent &&
+        ts.isVariableDeclaration(parent) &&
+        parent.initializer === outer &&
+        ts.isIdentifier(parent.name) &&
+        ts.isVariableDeclarationList(parent.parent) &&
+        (parent.parent.flags & ts.NodeFlags.Const) !== 0
+      ) {
+        const name = parent.name.text;
+        const variableStatement = parent.parent.parent;
+        const scope: ts.Node =
+          variableStatement && variableStatement.parent ? variableStatement.parent : sf;
+        const badRefs: string[] = [];
+        const checkRef = (node: ts.Node): void => {
+          if (ts.isIdentifier(node) && node.text === name && node !== parent.name) {
+            const holder = node.parent;
+            const propertyRead =
+              holder &&
+              ts.isPropertyAccessExpression(holder) &&
+              holder.expression === node &&
+              allowedProperties.has(holder.name.text);
+            const propertyName = holder && ts.isPropertyAccessExpression(holder) && holder.name === node;
+            if (!propertyRead && !propertyName) badRefs.push(node.getText(sf));
+          }
+          ts.forEachChild(node, checkRef);
+        };
+        checkRef(scope);
+        if (badRefs.length === 0) continue;
+        badUses.push(`${rel}:${line}: const ${name} used as ${badRefs.join(', ')}`);
+        continue;
+      }
+      const form = parent ? ts.SyntaxKind[parent.kind] : 'none';
+      badUses.push(`${rel}:${line}: judgeUnitReasonBody result used in ${form}`);
+    }
+  }
+  badUses.sort();
+  return { judgeCalls, badUses };
+}
+
+/** W2 (static): S7's goalHasUnitReason does not trim the goal line. */
+function goalHasUnitReasonTrimObservation(): unknown {
+  const source = fs.readFileSync(path.join(REPO, 'scripts/orchestrate/wait-verify.mjs'), 'utf8');
+  const sf = ts.createSourceFile('wait-verify.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  let found = false;
+  let trimCalls = 0;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'goalHasUnitReason' && !found) {
+      found = true;
+      const count = (inner: ts.Node): void => {
+        if (
+          ts.isCallExpression(inner) &&
+          ts.isPropertyAccessExpression(inner.expression) &&
+          inner.expression.name.text === 'trim'
+        ) {
+          trimCalls += 1;
+        }
+        ts.forEachChild(inner, count);
+      };
+      count(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return { found, trimCalls };
+}
+
+const SETUP_PATH_GLOB_CHARS = ['*', '?', '[', ']', '{', '}', '!'];
+
+/** A: setup is mechanical only for the literal allowlist and glob-free paths under tests/helpers/. */
+function scopeCoversSetupSpec(scope: string[]): boolean {
+  return scope.some((pattern) => {
+    if (pattern === 'tests/setup.ts' || pattern === 'vitest.config.ts' || pattern === 'tests/helpers/**') {
+      return true;
+    }
+    if (!pattern.startsWith('tests/helpers/') || pattern.endsWith('/')) return false;
+    const rest = pattern.slice('tests/helpers/'.length);
+    if (rest === '') return false;
+    return rest
+      .split('/')
+      .every(
+        (segment) =>
+          segment !== '' &&
+          segment !== '.' &&
+          segment !== '..' &&
+          !SETUP_PATH_GLOB_CHARS.some((char) => segment.includes(char))
+      );
+  });
 }
 
 /** #4 work-plan example: the template's raw yaml must pass the tightened S7 line rule. */
@@ -2423,6 +2719,8 @@ function runInvariant(invariant: string): unknown {
   if (invariant === "J2''") return orchestrateDocObservation();
   if (invariant === 'J0-STATIC') return waitVerifyComparisonGuardsObservation();
   if (invariant === 'W-STATIC') return unitReasonBodyShapeObservation();
+  if (invariant === 'R-STATIC') return unitReasonBodyCallsObservation();
+  if (invariant === 'W2-STATIC') return goalHasUnitReasonTrimObservation();
   if (invariant === 'J1-STATIC') return waitVerifySpawnSitesObservation();
   if (invariant === 'WORK-PLAN') return workPlanExampleObservation();
   if (invariant === 'WORK-PLAN-SCOPE') return workPlanScopeObservation();
@@ -2433,7 +2731,7 @@ defineTableTest<unknown>({
   name: "I1〜I5, S9, J1', J2'', J0 static, W static, J1 static and the work-plan example",
   axes: {
     invariant: {
-      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J0-STATIC', 'W-STATIC', 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
+      values: ['I1', 'I2', 'I3', 'I4', 'I5', 'S9', "J2''", 'J0-STATIC', 'W-STATIC', 'R-STATIC', 'W2-STATIC', 'J1-STATIC', 'WORK-PLAN', 'WORK-PLAN-SCOPE'],
       neutral: 'I1',
     },
   },
@@ -2443,12 +2741,13 @@ defineTableTest<unknown>({
 
 describe('r6a / r7a / r8a table sizes', () => {
   it('every axis product has the fixed number of combinations', () => {
-    expect(edgeTable.rows).toHaveLength(20);
+    expect(edgeTable.rows).toHaveLength(26);
     expect(r3ProductTable.rows).toHaveLength(112);
     expect(r3LaterStartTable.rows).toHaveLength(9);
     expect(r3ShapeTable.rows).toHaveLength(22);
     expect(whyAgreementTable.rows).toHaveLength(17);
     expect(whyLineSeparatorTable.rows).toHaveLength(3);
+    expect(w2WhyLineTable.rows).toHaveLength(3);
     expect(j0KouTable.rows).toHaveLength(24);
     expect(j0OtsuTable.rows).toHaveLength(6);
   });

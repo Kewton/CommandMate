@@ -132,14 +132,15 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
       return fail([UNIT_REASON_UNKNOWN_KEY]);
     case 'trimmed-why':
       return pass(unitLine('rename', '理由'));
-    case 'globstar-setup':
-    case 'globstar-mock-api':
     case 'helper-direct-mock-api':
-    case 'helpers-trailing-slash-setup':
+    case 'helpers-x-setup':
       return pass(unitLine('setup', 'テストの共通設定を変える'));
     case 'unit-scope-near-miss':
     case 'helpers-old-near-miss':
     case 'setup-test-near-miss':
+    case 'globstar-setup':
+    case 'globstar-mock-api':
+    case 'helpers-trailing-slash-setup':
     case 'brace-setup':
     case 'brace-globstar-mock-api':
     case 'double-slash-mock-api':
@@ -147,6 +148,11 @@ export function edgeContractOracle(row: Record<string, unknown>): ContractObserv
     case 'brace-dot-segments-setup':
     case 'dot-segment-setup':
     case 'helpers-double-slash-setup':
+    case 'tests-setup-globstar-slash':
+    case 'tests-setup-globstar':
+    case 'helpers-star-setup':
+    case 'helpers-globstar-slash':
+    case 'helpers-globstar-child':
       return fail([UNIT_REASON_SETUP_SCOPE]);
     default:
       throw new Error(`unknown edge ${String(row.edge)}`);
@@ -652,6 +658,25 @@ export function whyAgreementOracle(row: Record<string, unknown>): WhyAgreementOb
   return { ...verdict };
 }
 
+export interface W2WhyLineObservation {
+  generation: 'pass' | 'fail';
+  namedSeparator: string | null;
+  s7Exit: number;
+  s7VerifySpawns: number;
+}
+
+/** r6-1 / W2: a hand-written goal line ending with a separator stops S7 without verify, and generation names it. */
+export function w2WhyLineOracle(row: Record<string, unknown>): W2WhyLineObservation {
+  const ending = row.ending as string;
+  if (ending === 'U+2028' || ending === 'U+2029') {
+    return { generation: 'fail', namedSeparator: ending, s7Exit: 2, s7VerifySpawns: 0 };
+  }
+  if (ending === 'none') {
+    return { generation: 'pass', namedSeparator: null, s7Exit: 0, s7VerifySpawns: 1 };
+  }
+  throw new Error(`unknown W2 why ending ${ending}`);
+}
+
 export interface WhyLineSeparatorObservation {
   generation: 'pass' | 'fail';
   namedSeparator: string | null;
@@ -798,13 +823,18 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       };
     case 'W-STATIC':
       return {
-        contractCallsHasUnitReasonBody: true,
-        s7CallsHasUnitReasonBody: true,
+        contractCallsJudgeUnitReasonBody: true,
+        s7CallsJudgeUnitReasonBody: true,
         contractWhyRegexes: 0,
         s7WhyRegexes: 0,
         hasSharedFunction: true,
-        bodyFunctions: ['goalHasUnitReason', 'hasUnitReasonBody'],
+        bodyFunctions: ['goalHasUnitReason', 'judgeUnitReasonBody'],
+        oldNameInScripts: [],
       };
+    case 'R-STATIC':
+      return { judgeCalls: 2, badUses: [] };
+    case 'W2-STATIC':
+      return { found: true, trimCalls: 0 };
     case 'WORK-PLAN':
       return {
         blocks: 1,
