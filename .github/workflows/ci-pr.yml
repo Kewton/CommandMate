@@ -708,9 +708,10 @@ jobs:
     # each server compiles. Playwright's default split; the union of the three shards is the same as
     # `--list` (no spec, retry or timeout changes). The aggregate `E2E Tests` job below keeps the
     # required check's name.
-    # [Issue #4897] Three shards: #4873's 242 tests were concentrated in shard 1 (78-84% of the
-    # heap); three shards reduce the routes each dev server opens, and the union of the shards
-    # stays the same as `--list`.
+    # [Issue #4897] #4873 added 242 tests; Playwright splits by test count, so the route-heavy specs
+    # packed into shard 1, whose dev webServer peaked at 78-84% of its heap limit (the 242 tests
+    # themselves landed mostly in shard 2). Three shards spread those routes over more servers;
+    # the union of the shards stays the same as `--list`.
     strategy:
       fail-fast: false
       matrix:

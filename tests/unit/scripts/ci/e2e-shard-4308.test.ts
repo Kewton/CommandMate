@@ -47,7 +47,7 @@ function e2eShardProblems(workflow: { jobs: Record<string, Job> }): string[] {
   if (!shardJob) return ['no test-e2e job'];
   const matrix = shardJob.strategy?.matrix?.shard;
   if (JSON.stringify(matrix) !== JSON.stringify([1, 2, 3])) problems.push(`test-e2e matrix.shard is ${JSON.stringify(matrix)}, not [1, 2, 3]`);
-  if (shardJob.strategy?.['fail-fast'] !== false) problems.push('test-e2e must not fail fast (one shard red must not cancel the other)');
+  if (shardJob.strategy?.['fail-fast'] !== false) problems.push('test-e2e must not fail fast (one shard red must not cancel the others)');
   if (shardJob.name !== 'E2E Tests (shard ${{ matrix.shard }}/3)') problems.push(`test-e2e name is ${shardJob.name}`);
 
   const steps = shardJob.steps ?? [];
