@@ -49,10 +49,13 @@
 #     dist/cli/utils/server-mark-cli.js (daemon.ts's writer: run-server.sh never builds a record). `prepare` names
 #     the record before the fork (the server gets CM_SERVER_MARK=<record>), `write` writes it after the
 #     CM_DB_PATH check and before the wait for the listen (never before go), from the caller's cwd before `up`
-#     moved into the checkout. No entry, an entry that fails or an answer that cannot be read is a server started
-#     unmarked (env-clean judges it as before). `up`'s trap and `down` remove only the record at the path fixed in
-#     memory (down: its one read of the state), and the entry removes it only when it is that run's (pgid, start
-#     time, run id), once the server is shown gone.
+#     moved into the checkout, and only when the leader's start time is the one fixed at the fork. No entry, an
+#     entry that fails, an answer that cannot be read or a record path the state cannot keep is a server started
+#     unmarked (env-clean judges it as before): a mark never fails `up` nor signals its server. Whether the record
+#     was written or not, `up` looks at its server once more before it says it is up (one that ended fails `up`).
+#     `up`'s trap and `down` remove only the record at the path fixed in memory (down: its one read of the
+#     state), and the entry removes it only when it is that run's (pgid, start time, run id), once the server is
+#     shown gone (a leader that does not end on TERM keeps it).
 #   - A failed `up` undoes what it made (its own pid, tmux server, socket
 #     directory, lock) before it exits. With --wait-listen, `up` also waits for
 #     the recorded pid to LISTEN on the port and fails when it exits first (for
@@ -875,10 +878,13 @@ mark_prepare() {
 }
 
 # mark_write <caller's cwd> — the record of this run's server (UP_SERVER_PID leads its group), written by the
-# entry. A record not written is logged: the server then carries a mark nobody can verify (judged as unmarked).
+# entry, which writes it only when the leader's start time it reads is UP_SERVER_LSTART (fixed at the fork; the
+# record holds the value it compared). A record not written is logged: the server then carries a mark nobody
+# can verify (judged as unmarked), and `up` goes on.
 mark_write() {
     [ -n "$UP_MARK_PATH" ] || return 0
-    node "$SERVER_MARK_CLI" write --path "$UP_MARK_PATH" --pid "$UP_SERVER_PID" --cwd "$1" --repo-root "$REPO_ROOT" --run-id "$UP_TOKEN" 2>/dev/null ||
+    node "$SERVER_MARK_CLI" write --path "$UP_MARK_PATH" --pid "$UP_SERVER_PID" --lstart "$UP_SERVER_LSTART" \
+        --cwd "$1" --repo-root "$REPO_ROOT" --run-id "$UP_TOKEN" 2>/dev/null ||
         log "the launch mark record was not written ($UP_MARK_PATH): env-clean judges this server as unmarked"
 }
 
@@ -1009,7 +1015,7 @@ remove_socket_dir_tmux_only() {
 }
 
 # Test seam only (#4859 r3): with mark:up-exit in CM_VERIFY_TEST_HANDOFF and CM_VERIFY_TEST_HANDOFF_DIR set, each
-# way out of `up`'s after-go part (E1〜E10, OK; and `trap`, up_on_exit's start) appends a line to <dir>/up-exits:
+# way out of `up`'s after-go part (E1〜E11, OK; and `trap`, up_on_exit's start) appends a line to <dir>/up-exits:
 # `<name> go=<present|absent> t=<now> ack=<ack's mtime|-> dl=<the child's deadline|->` (times by perl's Time::HiRes;
 # "-" when it cannot say; dl is cmd_up's `deadline`, the one handed to the child).
 # Without the seam it does nothing.
@@ -1267,12 +1273,17 @@ cmd_up() {
     fi
     if ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" ||
         ! state_set "$UP_STATE" lock_token "$UP_LOCK_TOKEN" ||
-        ! state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART" ||
-        { [ -n "$UP_MARK_PATH" ] && ! state_set "$UP_STATE" mark_path "$UP_MARK_PATH"; }; then
+        ! state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART"; then
         kill -s KILL "$UP_SERVER_PID" 2>/dev/null
         wait "$UP_SERVER_PID" 2>/dev/null
         UP_CHILD_REAPED=1
         fail_up "state-write-failed"
+    fi
+    # #4814 PR-C: the record's path is kept for `down`, but it is not one of the child's must-haves: a state that
+    # does not take it publishes no record (never written, so nothing to remove) and the server runs on unmarked.
+    if [ -n "$UP_MARK_PATH" ] && ! state_set "$UP_STATE" mark_path "$UP_MARK_PATH"; then
+        log "the launch mark's path could not be kept in $UP_STATE: no record is written (env-clean judges this server as unmarked)"
+        UP_MARK_PATH=""
     fi
     run_lock_set_pid "$run_id" "$UP_SERVER_PID" "$UP_SERVER_PID" "$UP_GO" || up_handoff_fail "$RUN_LOCK_STAGE"
     UP_PHASE=after-go
@@ -1289,7 +1300,7 @@ cmd_up() {
     #     procedure (after-go, up_on_exit). Its group is not drained here. On E6 (the pid alone) its group is then
     #     watched, never signalled, for 2 s (elapsed) to empty. Then stage=ack.
     # Test seams only: pause:up-ack-wait (CM_VERIFY_TEST_HANDOFF) holds `up` between its look at ack and the others;
-    # mark:up-exit names each way out (up_exit_mark E1〜E10, OK), the limit's KILL (E5-kill, E6-kill) and the end of
+    # mark:up-exit names each way out (up_exit_mark E1〜E11, OK), the limit's KILL (E5-kill, E6-kill) and the end of
     # the wait for the child after it (E5-reaped, E6-reaped): times only, not ways.
     while :; do
         if [ -d "$UP_ACK" ]; then
@@ -1394,6 +1405,15 @@ cmd_up() {
         sleep 0.1
         i=$((i + 1))
     done
+    # #4814 PR-C (§3-3): whether the record was written or not, the server is looked at once more just before
+    # `up` says it is up (without --wait-listen nothing above looked after the record): still there (not ended)
+    # and started when the fork fixed (UP_SERVER_LSTART). Otherwise exit 1, the way after go (the trap's down on
+    # this run's memory). The state's ownership is looked at by the two writes that follow.
+    if up_server_ended || [ "$(server_lstart_of "$UP_SERVER_PID")" != "$UP_SERVER_LSTART" ]; then
+        log "the server (pid $UP_SERVER_PID) ended, or is no longer the one started at '$UP_SERVER_LSTART', before up's end; see $RUN_DIR/server.log"
+        up_exit_mark E11
+        exit 1
+    fi
     # The `up` stops being an owner once the run is up (#4683): the server (and its group) is what keeps
     # the run alive from here, and a reused pid must not keep a dead run's leftover.
     state_set_owned "$UP_STATE" "$run_id" up_pid "" || fail_up "state-owned-by-another-run"

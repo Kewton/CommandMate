@@ -397,13 +397,29 @@ export function prepareServerMarkPath(deps: ServerMarkLauncherDeps): string | nu
 }
 
 /**
+ * True when `path` has the shape of a record path {@link prepareServerMarkPath}
+ * would name, by its text alone (Issue #4814 PR-C r2): an absolute
+ * `<32 hex>.json` directly in `<deps.base()>/commandmate-server-marks-<uid>`.
+ * Nothing is read or made. Never throws.
+ */
+export function isServerMarkRecordPathShape(path: string, deps: ServerMarkLauncherDeps): boolean {
+  try {
+    if (!path.startsWith('/') || /\s|\0/.test(path) || !RECORD_FILE_NAME.test(basename(path))) return false;
+    const uid = deps.getuid();
+    return uid >= 0 && dirname(path) === join(deps.base(), serverMarkDirName(uid));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * True when `path` is a record path {@link prepareServerMarkPath} would name: an
  * absolute `<32 hex>.json` directly in this user's private record directory under
  * `deps.base()` (which is made when it is not there). Never throws.
  */
 export function isServerMarkRecordPath(path: string, deps: ServerMarkLauncherDeps): boolean {
   try {
-    if (!path.startsWith('/') || /\s|\0/.test(path) || !RECORD_FILE_NAME.test(basename(path))) return false;
+    if (!isServerMarkRecordPathShape(path, deps)) return false;
     const dir = serverMarkDir(deps);
     return dir !== null && dirname(path) === dir;
   } catch {
@@ -465,6 +481,12 @@ export interface ServerMarkOrigin {
   repoRoot: string | null;
   /** run-server.sh's run id; absent for the daemon. */
   runId?: string;
+  /**
+   * The leader's start time the launcher fixed when it forked (run-server.sh's
+   * `server_lstart`; Issue #4814 PR-C r2). When given, the record is written only
+   * if the start time read now is that one; absent for the daemon.
+   */
+  expectedLeaderStartTime?: string;
 }
 
 export const DAEMON_SERVER_MARK_ORIGIN: Readonly<ServerMarkOrigin> = { launcher: 'daemon', repoRoot: null };
@@ -475,7 +497,10 @@ export const DAEMON_SERVER_MARK_ORIGIN: Readonly<ServerMarkOrigin> = { launcher:
  * reads it (`LC_ALL=C TZ=UTC0 ps -o lstart=`). Exclusive create, no symlink
  * follow, mode 0600. False — the server then carries a mark nobody can verify,
  * which is judged like no mark — when any of that fails. Never throws.
- * `origin` is the daemon's unless run-server.sh's entry names its own.
+ * `origin` is the daemon's unless run-server.sh's entry names its own. With
+ * `origin.expectedLeaderStartTime` the start time is read once, compared with it
+ * and, when equal, that same value is the one recorded; a start time that differs
+ * (the pid is another process's now) or cannot be read writes nothing.
  */
 export function writeServerMarkRecord(
   mark: PreparedServerMark,
@@ -487,6 +512,9 @@ export function writeServerMarkRecord(
     const lstart = deps.run('ps', ['-o', 'lstart=', '-p', String(pid)], SERVER_MARK_LSTART_ENV);
     const leaderStartTime = lstart.status === 0 ? normalizeLstart(lstart.stdout) : '';
     if (leaderStartTime === '') return false;
+    if (origin.expectedLeaderStartTime !== undefined && normalizeLstart(origin.expectedLeaderStartTime) !== leaderStartTime) {
+      return false;
+    }
     if (origin.runId !== undefined && !SERVER_MARK_RUN_ID_PATTERN.test(origin.runId)) return false;
     const record: ServerMarkRecord = {
       v: SERVER_MARK_VERSION,

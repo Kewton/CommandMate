@@ -9,22 +9,27 @@
  *     (default /tmp) and print the path of a new record, one line. Nothing is
  *     written there. 1 and no output when the directory is not one to use.
  *
- *   … write --path <record> --pid <server pid> --cwd <caller's cwd> --repo-root <checkout> --run-id <run id>
+ *   … write --path <record> --pid <server pid> --lstart <start time> --cwd <caller's cwd> --repo-root <checkout> --run-id <run id>
  *     Write the record of the server <pid> leads (pgid = pid): launcher
  *     `run-server`, repoRoot and runId as given, launcherCwd / worktreeRoot from
- *     <cwd>, the session of the tmux pane this process runs in. 1 when it was not
- *     written (the leader's start time cannot be read, the file is there, …).
+ *     <cwd>, the session of the tmux pane this process runs in, and the leader's
+ *     start time read now — only when it is <start time> (the one run-server.sh
+ *     fixed at the fork). 1 when it was not written (the start time cannot be read
+ *     or is another, the record directory cannot be used, the file is there, …).
  *
  *   … remove --path <record> --pgid <pid> --lstart <start time> --run-id <run id>
  *     Remove <record> only when it is a complete v1 `run-server` record of that
  *     pgid, leader start time and run (the values run-server.sh fixed in memory).
- *     1 when it is kept (another run's, broken, gone, not a regular file).
+ *     1 when it is kept (another run's, broken, gone, not a regular file, the
+ *     record directory cannot be used).
  *
- * Exit 2 for arguments that are wrong (an unknown verb or option, a missing or
- * repeated one, a relative path, a path that is not a record path, a run id or
- * pid not of their shape). Nothing here throws to the caller: whatever does not
- * work is a server started unmarked (M6), which run-server.sh tells apart only
- * by the exit.
+ * The same line for every verb (r2): exit 2 for arguments not of their shape (an
+ * unknown verb or option, a missing or repeated one, a relative path, a path that
+ * is not `<base>/commandmate-server-marks-<uid>/<32 hex>.json` by its text, a pid,
+ * start time or run id not of its shape); exit 1 for what cannot be used when it
+ * runs (the record directory, the record, the leader). Nothing here throws to the
+ * caller: whatever does not work is a server started unmarked (M6), which
+ * run-server.sh tells apart only by the exit.
  *
  * @module cli/utils/server-mark-cli
  */
@@ -33,6 +38,7 @@ import { realpathSync } from 'fs';
 import { basename } from 'path';
 import {
   DEFAULT_SERVER_MARK_DEPS,
+  isServerMarkRecordPathShape,
   preparedServerMarkAt,
   prepareServerMarkPath,
   removeServerMarkRecord,
@@ -94,17 +100,26 @@ export function runServerMarkCli(
         return SERVER_MARK_CLI_EXIT.done;
       }
       case 'write': {
-        const o = parseOptions(rest, ['path', 'pid', 'cwd', 'repo-root', 'run-id']);
-        if (!o) return usage('write --path <record> --pid <pid> --cwd <dir> --repo-root <dir> --run-id <id>');
+        const o = parseOptions(rest, ['path', 'pid', 'lstart', 'cwd', 'repo-root', 'run-id']);
+        if (!o) return usage('write --path <record> --pid <pid> --lstart <start time> --cwd <dir> --repo-root <dir> --run-id <id>');
         const pid = asPid(o.pid);
-        if (pid === null || !isAbsolute(o.cwd) || !isAbsolute(o['repo-root']) || !SERVER_MARK_RUN_ID_PATTERN.test(o['run-id'])) {
-          return usage('write: --pid must be a pid, --cwd and --repo-root absolute, --run-id [A-Za-z0-9-]');
+        if (
+          pid === null ||
+          o.lstart.trim() === '' ||
+          !isAbsolute(o.cwd) ||
+          !isAbsolute(o['repo-root']) ||
+          !SERVER_MARK_RUN_ID_PATTERN.test(o['run-id'])
+        ) {
+          return usage('write: --pid must be a pid, --lstart not empty, --cwd and --repo-root absolute, --run-id [A-Za-z0-9-]');
         }
+        if (!isServerMarkRecordPathShape(o.path, deps)) return usage(`write: ${o.path} is not a record path`);
         const cwdDeps: ServerMarkLauncherDeps = { ...deps, cwd: () => o.cwd };
+        // The shape is right: a null here is a record directory that cannot be used now.
         const mark = preparedServerMarkAt(o.path, cwdDeps);
-        if (mark === null) return usage(`write: ${o.path} is not a record path`);
+        if (mark === null) return SERVER_MARK_CLI_EXIT.notDone;
         const repoRoot = realpathOrSelf(o['repo-root']);
-        return writeServerMarkRecord(mark, pid, cwdDeps, { launcher: 'run-server', repoRoot, runId: o['run-id'] })
+        const origin = { launcher: 'run-server' as const, repoRoot, runId: o['run-id'], expectedLeaderStartTime: o.lstart };
+        return writeServerMarkRecord(mark, pid, cwdDeps, origin)
           ? SERVER_MARK_CLI_EXIT.done
           : SERVER_MARK_CLI_EXIT.notDone;
       }
@@ -115,6 +130,7 @@ export function runServerMarkCli(
         if (pgid === null || !SERVER_MARK_RUN_ID_PATTERN.test(o['run-id']) || o.lstart.trim() === '') {
           return usage('remove: --pgid must be a pid, --lstart not empty, --run-id [A-Za-z0-9-]');
         }
+        if (!isServerMarkRecordPathShape(o.path, deps)) return usage(`remove: ${o.path} is not a record path`);
         return removeServerMarkRecord(o.path, { launcher: 'run-server', pgid, leaderStartTime: o.lstart, runId: o['run-id'] }, deps)
           ? SERVER_MARK_CLI_EXIT.done
           : SERVER_MARK_CLI_EXIT.notDone;
