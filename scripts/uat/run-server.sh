@@ -288,13 +288,14 @@ stop_recorded() {
             GROUP_SNAPSHOT_RC=1
         fi
     fi
-    # The observations above took time: the start time is looked at again just before the signal.
+    log "stopping $pid ($(describe_pid "$pid"))"
+    # The observations above took time: the start time is looked at again, and the signal follows it at once
+    # (#4814 r3b: no command, log or subshell between the look and the send).
     if [ -n "$lstart" ] && [ "$(server_lstart_of "$pid")" != "$lstart" ]; then
         LEADER_STATE="alive-unverified"
         log "pid $pid no longer started at the recorded '$lstart': not stopping it"
         return 1
     fi
-    log "stopping $pid ($(describe_pid "$pid"))"
     kill "$pid" 2>/dev/null || true
     i=0
     while [ $i -lt $STOP_WAIT_TENTHS ] && ! run_lock_child_ended "$pid"; do
@@ -1152,11 +1153,16 @@ cmd_up() {
     UP_LOCK_TOKEN="$run_id-g$UP_SERVER_PID"
     UP_SERVER_LSTART=$(server_lstart_of "$UP_SERVER_PID")
     if [ -z "$UP_SERVER_LSTART" ]; then
-        # A run of the new form is stopped only by its start time: without one nobody could stop it later.
-        kill -s KILL "$UP_SERVER_PID" 2>/dev/null
-        wait "$UP_SERVER_PID" 2>/dev/null
-        UP_CHILD_REAPED=1
-        fail_up "server-lstart-unreadable (ps -o lstart= said nothing for pid $UP_SERVER_PID)"
+        # A run of the new form is stopped only by its start time: without one nothing is sent to the pid (it
+        # cannot be shown to be the child). `go` is not made: the waiting child withdraws by itself once this
+        # shell is gone (lock_child_wait), and the trap does not signal it (UP_SERVER_LSTART is empty).
+        if run_lock_child_ended "$UP_SERVER_PID"; then
+            wait "$UP_SERVER_PID" 2>/dev/null
+            UP_CHILD_REAPED=1
+            log "the server (pid $UP_SERVER_PID) exited at once; see $RUN_DIR/server.log"
+            fail_up "handoff-failed stage=ack"
+        fi
+        fail_up "server-lstart-unreadable (ps -o lstart= said nothing for pid $UP_SERVER_PID): not signalling it, go is not made"
     fi
     if ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" ||
         ! state_set "$UP_STATE" lock_token "$UP_LOCK_TOKEN" ||
