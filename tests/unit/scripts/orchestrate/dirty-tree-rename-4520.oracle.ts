@@ -44,6 +44,18 @@ export function renameCopyOracle(row: TableRow): string[] {
   return counted ? [`${pair.old} -> ${pair.new}`] : [];
 }
 
+/**
+ * Expected `dirtyPaths` result for one R/C record whose original path is empty
+ * or absent: `parsePorcelainStatusEntries` keeps only `[new]`, so the record is
+ * judged on the destination alone and shown as that path.
+ */
+export function missingOriginalRenameCopyOracle(row: TableRow): string[] {
+  const file = row.file as string;
+  // An R/C record with an empty or missing original path reports [new] only.
+  const paths = [file];
+  return paths.some((path) => !isIgnoredDirty(path)) ? [file] : [];
+}
+
 /** Expected `dirtyPaths` result for one non-R/C record with a single path. */
 export function singlePathOracle(row: TableRow): string[] {
   const file = row.path as string;

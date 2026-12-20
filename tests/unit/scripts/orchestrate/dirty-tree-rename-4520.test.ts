@@ -25,6 +25,7 @@ import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budg
 import { IGNORED_DIRTY, dirtyPaths } from '../../../../scripts/orchestrate/dirty-tree.mjs';
 import {
   agentStateOracle,
+  missingOriginalRenameCopyOracle,
   renameCopyOracle,
   singlePathOracle,
   type PathPair,
@@ -44,9 +45,9 @@ const GIT_ISOLATION = ['-c', 'core.excludesFile=/dev/null'];
 
 function gitEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.GIT_DIR;
-  delete env.GIT_INDEX_FILE;
-  delete env.GIT_WORK_TREE;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) delete env[key];
+  }
   return {
     ...env,
     GIT_CONFIG_GLOBAL: '/dev/null',
@@ -103,6 +104,10 @@ function movedRepo(oldPath: string, newPath: string, changeNew = false): string 
 /** Raw `git status --porcelain -z` output for one record. */
 function fakeRun(code: string, file: string, original: string | null = null): Run {
   const stdout = `${code} ${file}\0${original === null ? '' : `${original}\0`}`;
+  return rawRun(stdout);
+}
+
+function rawRun(stdout: string): Run {
   return () => ({ status: 0, stdout, stderr: '' });
 }
 
@@ -183,6 +188,38 @@ defineTableTest<string[]>({
   },
 });
 
+defineTableTest<string[]>({
+  name: 'dirty-tree: R/C with an empty or missing original path is judged on [new] alone (#4520)',
+  axes: {
+    code: {
+      values: ['R ', 'C '],
+      neutral: 'R ',
+      label: (value) => (value as string).trim(),
+      alike: [
+        { value: 'C ', reason: 'copy drops a missing original path the same way as rename' },
+      ],
+    },
+    end: {
+      values: ['empty', 'missing'],
+      neutral: 'empty',
+      label: (value) => value as string,
+      alike: [
+        { value: 'missing', reason: 'an empty original field and an absent trailing field both leave [new]' },
+      ],
+    },
+    file: {
+      values: ['dev-reports/x.md', 'src/x.ts'],
+      neutral: 'dev-reports/x.md',
+      label: (value) => value as string,
+    },
+  },
+  oracle: missingOriginalRenameCopyOracle,
+  run: (row) => {
+    const suffix = row.end === 'empty' ? '\0\0' : '\0';
+    return dirtyPaths(rawRun(`${row.code as string} ${row.file as string}${suffix}`), '/wt');
+  },
+});
+
 const NON_RENAME_PATHS = ['src/x.ts', 'dev-reports/x.md', '.commandmate/tasks/x.yaml'];
 
 defineTableTest<string[]>({
@@ -230,5 +267,28 @@ defineTableTest<string[]>({
 describe('dirty-tree: the ignored directories are unchanged (#4520)', () => {
   it('IGNORED_DIRTY is still .commandmate/tasks/ and dev-reports/', () => {
     expect(IGNORED_DIRTY).toEqual(['.commandmate/tasks/', 'dev-reports/']);
+  });
+});
+
+describe('dirty-tree: real git runs drop parent GIT_* variables (#4520)', () => {
+  it('P2: R2 (in->out) stays a rename when the parent sets GIT_CONFIG_COUNT and GIT_OBJECT_DIRECTORY', () => {
+    const objects = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cm-dirty-tree-4520-objects-')));
+    tempDirs.push(objects);
+    const keys = ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_OBJECT_DIRECTORY'];
+    const saved = keys.map((key) => [key, process.env[key]] as const);
+    process.env.GIT_CONFIG_COUNT = '1';
+    process.env.GIT_CONFIG_KEY_0 = 'status.renames';
+    process.env.GIT_CONFIG_VALUE_0 = 'false';
+    process.env.GIT_OBJECT_DIRECTORY = objects;
+    try {
+      const repo = movedRepo('dev-reports/x.md', 'src/x.ts');
+      expect(dirtyPaths(realRun(repo), repo)).toEqual(['dev-reports/x.md -> src/x.ts']);
+      expect(fs.readdirSync(objects)).toEqual([]);
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });
