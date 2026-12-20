@@ -11,6 +11,8 @@
  * the stack-frame lines, the fake agy's launches and whether the lock directory is left; the
  * `root-not-writable` row also asks once more with the root writable again (review P3-1: the
  * throw left nothing that keeps the next taker out).
+ * The #4683 rows (the lock root is not a directory) are outside the oracle: their expectations
+ * are written in this file, from the spec.
  * `release()` itself is not spied (an ESM binding): whether the ask released what it took is
  * read from the lock directory left after it, and a release that failed would add its
  * warning line to stderr.
@@ -287,10 +289,12 @@ defineTableTest<LockOutcome>({
 
 /**
  * Issue #4683 (#4740 束 2-3): when the lock root is a regular file, the lock core's
- * `mkdirSync(root, { recursive: true })` throws EEXIST at the root itself (a root under a
- * regular file throws ENOTDIR at the root). The second line must say what is wrong (the
- * root is not a directory) and what to do (move it aside), not ask for the first line to be
- * reported. An EEXIST at another path (a file at the queue) keeps the report line.
+ * `mkdirSync(root, { recursive: true })` throws EEXIST at the root itself; when a parent of
+ * the root is not a directory it throws ENOTDIR at the root, and the second line must name
+ * the blocking path (found by lstat walking up from the root), not the root that does not
+ * exist. The second line says what is wrong and what to do, not ask for the first line to be
+ * reported. An EEXIST at another path (a file at the queue) and an EIO at the root keep the
+ * report line.
  */
 describe('ask --headless: the lock root is not a directory (#4683)', () => {
   async function askOnce(): Promise<LockOutcome> {
@@ -321,20 +325,85 @@ describe('ask --headless: the lock root is not a directory (#4683)', () => {
     });
   });
 
-  it('root under a regular file: ENOTDIR at the root gets the same not-a-directory line', async () => {
+  it('root under a regular file: ENOTDIR names the file that blocks the root', async () => {
     fs.writeFileSync(sandbox.lockRoot, 'not a directory');
     vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'locks'));
     expect(await askOnce()).toEqual({
       exit: 1,
       stderr: [
         `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/locks). Nothing was started.`,
-        '<lockRoot>/locks is not a directory: move it aside (ls -la <lockRoot>/locks), then ask again.',
+        '<lockRoot> is not a directory, so <lockRoot>/locks cannot be made: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
       ],
       stackLines: 0,
       launches: 0,
       lockDirAfter: false,
       again: null,
     });
+  });
+
+  it('root under a regular file two levels up: ENOTDIR names that file', async () => {
+    fs.writeFileSync(sandbox.lockRoot, 'not a directory');
+    vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'a', 'b'));
+    expect(await askOnce()).toEqual({
+      exit: 1,
+      stderr: [
+        `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/a/b). Nothing was started.`,
+        '<lockRoot> is not a directory, so <lockRoot>/a/b cannot be made: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
+      ],
+      stackLines: 0,
+      launches: 0,
+      lockDirAfter: false,
+      again: null,
+    });
+  });
+
+  it('ENOTDIR when lstat cannot find the blocking path: says a parent is not a directory, no crash', async () => {
+    fs.writeFileSync(sandbox.lockRoot, 'not a directory');
+    vi.stubEnv('CM_VERIFY_LOCK_ROOT', path.join(sandbox.lockRoot, 'locks'));
+    const realLstat = fs.lstatSync;
+    const spy = vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, options?: fs.StatOptions) => {
+      if (String(target).startsWith(sandbox.lockRoot)) {
+        throw Object.assign(new Error('EACCES: permission denied, lstat'), { code: 'EACCES' });
+      }
+      return realLstat(target, options as never);
+    }) as typeof fs.lstatSync);
+    try {
+      expect(await askOnce()).toEqual({
+        exit: 1,
+        stderr: [
+          `Error: the lock ${LOCK_NAME} could not be read (ENOTDIR at <lockRoot>/locks). Nothing was started.`,
+          'One of the parents of <lockRoot>/locks is not a directory: move it aside or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.',
+        ],
+        stackLines: 0,
+        launches: 0,
+        lockDirAfter: false,
+        again: null,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('EIO at the root: not a missing directory, keeps the report line', async () => {
+    fakeAcquire.throws = Object.assign(new Error(`EIO: i/o error, mkdir '${sandbox.lockRoot}'`), {
+      code: 'EIO',
+      path: sandbox.lockRoot,
+    });
+    try {
+      expect(await askOnce()).toEqual({
+        exit: 1,
+        stderr: [
+          'Error: the lock agy-headless could not be read (EIO at <lockRoot>). Nothing was started.',
+          'If asking again gives the same error, report the line above with its reason.',
+        ],
+        stackLines: 0,
+        launches: 0,
+        lockDirAfter: false,
+        again: null,
+      });
+    } finally {
+      fakeAcquire.throws = null;
+    }
   });
 
   it('a regular file at the queue path: EEXIST at the queue, not the root, keeps the report line', async () => {
