@@ -1405,19 +1405,20 @@ cmd_up() {
         sleep 0.1
         i=$((i + 1))
     done
-    # #4814 PR-C (§3-3): whether the record was written or not, the server is looked at once more just before
-    # `up` says it is up (without --wait-listen nothing above looked after the record): still there (not ended)
-    # and started when the fork fixed (UP_SERVER_LSTART). Otherwise exit 1, the way after go (the trap's down on
-    # this run's memory). The state's ownership is looked at by the two writes that follow.
+    # The `up` stops being an owner once the run is up (#4683): the server (and its group) is what keeps
+    # the run alive from here, and a reused pid must not keep a dead run's leftover.
+    state_set_owned "$UP_STATE" "$run_id" up_pid "" || fail_up "state-owned-by-another-run"
+    state_set_owned "$UP_STATE" "$run_id" status up || fail_up "state-owned-by-another-run"
+    # #4814 PR-C (§3-3): whether the record was written or not, the server is looked at once more after the last
+    # state write, just before `up` says it is up (without --wait-listen nothing above looked after the record):
+    # still there (not ended) and started when the fork fixed (UP_SERVER_LSTART). Otherwise exit 1, the way after
+    # go (the trap's down on this run's memory, which writes status again). The two writes above looked at the
+    # state's ownership. A server that ends after `up` returned is left to `down` and to the checks (a window kept).
     if up_server_ended || [ "$(server_lstart_of "$UP_SERVER_PID")" != "$UP_SERVER_LSTART" ]; then
         log "the server (pid $UP_SERVER_PID) ended, or is no longer the one started at '$UP_SERVER_LSTART', before up's end; see $RUN_DIR/server.log"
         up_exit_mark E11
         exit 1
     fi
-    # The `up` stops being an owner once the run is up (#4683): the server (and its group) is what keeps
-    # the run alive from here, and a reused pid must not keep a dead run's leftover.
-    state_set_owned "$UP_STATE" "$run_id" up_pid "" || fail_up "state-owned-by-another-run"
-    state_set_owned "$UP_STATE" "$run_id" status up || fail_up "state-owned-by-another-run"
     UP_DONE=1
     up_exit_mark OK
     trap - EXIT INT TERM
