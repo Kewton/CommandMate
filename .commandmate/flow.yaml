@@ -1,10 +1,10 @@
 # Flow settings for this repository (scripts/flow/config.mjs, docs/design/flow-wip-4368.md §7).
 # wip.total: upper bound on unmerged branches (worktree branches + open PRs to the base).
 # Advisory only: `node scripts/orchestrate/flow-wip.mjs check` exits 60 when the count reaches it.
-# 3 = 人の決定 12-04（S17 の計画 v2.1 Q2）: 人の運用の上限 3 に合わせ、正を 1 つにする
+# 8 = 人の承認 2026-12-19（並列度の上限: 枝 8・レーン 5）
 version: 1
 wip:
-  total: 3
+  total: 8
 # relayWatch (#4418, docs/design/flow-relay-watch-4418.md): tick watches the PM's requests.
 # pm: the PM's session. receivers: the sessions only the PM sends to (docs/orchestrate/team.md §1・§2:
 # the judge claude-2 and the dev leader claude-3). A request there with no relay, a relay pending
