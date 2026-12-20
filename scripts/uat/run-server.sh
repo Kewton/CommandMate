@@ -111,8 +111,9 @@ state_set() {
 }
 
 # state_set_owned <state file> <run id> <key> <value> — state_set after looking that the file is there and
-# records <run id> (#4814 M4): it never makes a state that is gone, and does not write a state that records
-# another run. 1, logged, when it did not write. The look and the write are two steps: a run that makes the
+# records <run id> (#4814 M4): a state that is not there when it looks is not written (nor made), and a state
+# that records another run is not written. 1, logged, when it did not write. The look and the write are two
+# steps: a run that makes the
 # state again between them (the same lock's next `up` after a `down` stopped the server, or an `up` under
 # another lock) can still get this value. That window is a known limit (#4906); its harm is the state's
 # content only.
@@ -730,10 +731,16 @@ decide_codex_home() {
 }
 
 # write_shared_record <record file> [<run id>] — needs CH. Published whole (a temporary file moved in): a
-# reader never meets a record without its last line. 1 when the record is not made (as a write that failed),
-# also when <record file> is not a file.
+# reader never meets a record without its last line. 1 when the record is not made (as a write that failed):
+# something at <record file> that is not a regular file (a directory, a FIFO, a symbolic link, anything else)
+# is refused before the temporary file is made or anything is moved; and the move is judged again by what it
+# did. A swap between the look and the move is a deliberate one with the same user's rights (out of scope).
 write_shared_record() {
     local n tmp="$1.tmp.$$"
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        log "$1 is there and is not a regular file: the shared-file record is not made there"
+        return 1
+    fi
     {
         printf 'CODEX_HOME  %s\n' "$CH"
         for n in $CODEX_SHARED_FILES; do
