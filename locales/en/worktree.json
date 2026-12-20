@@ -26,6 +26,9 @@
     "previousDraftNotSaved": "The previous draft could not be saved",
     "draftUnreadable": "The draft could not be read",
     "draftNotMoved": "The draft could not be moved. It stays in the previous instance's draft.",
+    "draftConflict": "This draft was changed in another tab",
+    "draftConflictLoad": "Load the saved text (discard my input)",
+    "draftConflictOverwrite": "Overwrite with my input",
     "sendTargetRefreshing": "The target changed. Reading the roster again"
   },
   "interrupt": {
