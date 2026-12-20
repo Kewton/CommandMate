@@ -893,7 +893,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * once that write went in (a write that throws leaves the text and its marks stored). What the value still
    * says "unknown" for (a generation born after its question, N-7) is held (記憶は値から).
    */
-  const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null, guard = false): { removed: boolean; conflict: boolean; conflictText: string | null; marks?: RetargetStoreRead; sendMark: SendUnknownMark | null; sendEntries: SendUnknownEntry[] } => {
+  const releaseSentTags = useCallback((key: string, ids: readonly string[], seen: readonly string[] | null, guard = false): { removed: boolean; conflict: boolean; conflictText: string | null; sendMark: SendUnknownMark | null; sendEntries: SendUnknownEntry[] } => {
     const outcome: { written: boolean; marks?: RetargetStoreRead; conflict?: boolean; conflictText?: string; sendMark?: SendUnknownMark | null; sendEntries?: SendUnknownEntry[] } = { written: false };
     writeRetarget(key, { kind: 'sent', ids, seen, ...(guard ? { guard: 'known' as const } : {}) }, { outcome });
     if (!outcome.written) {
@@ -901,7 +901,6 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
         removed: false,
         conflict: outcome.conflict === true,
         conflictText: outcome.conflictText ?? null,
-        marks: outcome.marks,
         sendMark: outcome.sendMark ?? null,
         sendEntries: outcome.sendEntries ?? [],
       };
@@ -925,7 +924,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     // The sent text is gone: of the value left, only its "unknown" (the tags of another composer stay its).
     const left = outcome.marks;
     if (left?.kind === 'unknown') holdMarks(key, { kind: 'unknown', generation: left.generation, tags: [] });
-    return { removed: true, conflict: false, conflictText: null, marks: outcome.marks, sendMark: null, sendEntries: outcome.sendEntries ?? [] };
+    return { removed: true, conflict: false, conflictText: null, sendMark: null, sendEntries: outcome.sendEntries ?? [] };
   }, [holdMarks]);
   /** Issue #4535 r7: a tag for this composer's draft `key` — kept in its state (if shown) and stored. */
   const keepRetargetTag = useCallback((key: string, tag: RetargetTag) => {
@@ -1315,8 +1314,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       setDraftConflict(null);
     }
   }, [draftConflict, draft, saveHeldDraft]);
-  // Issue #4877 r3: show the stored text O the composer adopted (W7's collision, the pagehide alignment) —
-  // the same state, marks and pane entries from the same read.
+  // Issue #4877 r2/r3: show the stored text O the composer adopted (W7's collision, the pagehide alignment)
+  // — the text, the #4503 display (sendMark) and the pane entries from the same read. The held tags and
+  // unknown generation are not touched here (develop's holdMarks/releaseSentTags handle them).
   const showStoredDraft = useCallback((key: string, storedText: string, sendMark: SendUnknownMark | null, entries: readonly SendUnknownEntry[]): void => {
     adoptKnownDraftText(key, storedText, 'show');
     storedTextRef.current = { key, text: storedText };
@@ -1338,9 +1338,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     pendingDraftSaveRef.current = null;
     const result = releaseSentTags(draftKey, ids, seen, guard);
     if (result.conflict && result.conflictText !== null) {
-      // Issue #4877 r2/r3 (W7): `sent` was not written — O and its marks stay. The composer is cleared as
-      // usual and shows O; the band closes, a failed restore read is resolved, and the input's marks and
-      // pane entries are O's, from the same read.
+      // Issue #4877 r2/r3 (W7): `sent` was not written — O and its marks stay in the store. The composer
+      // is cleared as usual and shows O; the band closes and a failed restore read is resolved. Only the
+      // #4503 display and pane entries come from O's read; the held tags and generation are not touched.
       showStoredDraft(draftKey, result.conflictText, result.sendMark, result.sendEntries);
       setConfirmedForBoth(null);
       return result.removed;

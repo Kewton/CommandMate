@@ -1650,11 +1650,17 @@ describe('[#4877 r7 INV-2] a failed sent write keeps the held marks (develop)', 
     expect(send).toHaveBeenCalledTimes(1);
     expect(rawDraft(key).text).toBe(C_TEXT);
     faults.restore();
-    // Another tab empties the store; the composer types O and sends. The held C tag and generation remain
-    // (develop lets them go only when the sent write went in), so the send still asks.
+    // Another tab empties the store; the composer types O → 500 ms (W1). The held C tag and generation
+    // remain (develop lets them go only when the sent write went in), so the written value holds both.
     rawStore().remove(valueKey);
     await flushEffects();
     fireEvent.change(getTextarea(), { target: { value: O_TEXT } });
+    await advance(500);
+    expect(rawDraft(key)).toMatchObject({
+      text: O_TEXT,
+      marks: { kind: 'unknown', generation: G, tags: [tag] },
+    });
+    // Sending O still asks (the held marks are C's), and does not hand it over yet.
     await act(async () => {
       fireEvent.submit(getTextarea().closest('form')!);
     });
@@ -1664,4 +1670,3 @@ describe('[#4877 r7 INV-2] a failed sent write keeps the held marks (develop)', 
     view.unmount();
   });
 });
-
