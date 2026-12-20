@@ -31,11 +31,23 @@
  *
  * Safety: every call runs with CM_UAT_SOCK_BASE and CM_RUN_LOCK_DIR inside this test's mkdtemp dir
  * (asserted before each call), with HOME / CODEX_HOME there too; tmux always with `-S` on a socket in it.
- * In the sourced scripts, run_lock_dir and the lock section's entry points that take a place
- * (lock_acquire_path, lock_release_held, lock_release_as_head) are wrapped: they run only when the lock
- * and its queue are, letter for letter, this sandbox's a.lock / b.lock and their queues, else the script
- * exits 97 before anything is done (checked after every call). The real /tmp lock, its queue, /tmp/cmuat-*,
- * the user's tmux and port 3000 are never touched. Every process started here is killed in afterEach.
+ * Every run of run-server.sh — the real `up` and `cleanup` too — is one script made by guardedScript:
+ * run-server.sh sourced, then the guards, then the body (`main up …`, `main cleanup`, `cmd_down`, a function).
+ * The guards wrap run_lock_dir and the lock section's entry points that take a place: lock_acquire_path
+ * (lock, queue), lock_release_held (lock), lock_release_as_head (lock, queue). They call the real one only
+ * when the lock and its queue are, letter for letter, this sandbox's a.lock / b.lock and their own queues
+ * (a.queue / b.queue); anything else — the default /tmp/commandmate-run.*, an empty value, a path with `..`,
+ * a prefix of the sandbox — prints OUTSIDE_SANDBOX and exits 64 before anything is done, and the test fails
+ * on that word. SOCK_BASE is checked the same way. The test below (I-2) holds by a scan of this file that
+ * no line runs run-server.sh by its path.
+ * The server's child (cm-uat-child: it sources scripts/lib/machine-lock.sh and execs the server) is started
+ * by `up` under `env -i`, so no wrapper reaches it. It takes no lock: it only waits for <run dir>/handoff-
+ * <run id>.go and makes .ack (lock_child_wait). That its environment carries no lock place is shown
+ * otherwise: the test's server (LISTEN_JS, what the child execs into with the same environment) writes the
+ * values it was given to child-env.json, and realUp checks them (no CM_RUN_LOCK_*, no CM_UAT_SOCK_BASE;
+ * HOME, CODEX_HOME and CM_DB_PATH inside the sandbox).
+ * The real /tmp lock, its queue, /tmp/cmuat-*, the user's tmux and port 3000 are never touched. Every
+ * process started here is killed in afterEach.
  *
  * Skipped where tmux or lsof is absent.
  *
@@ -64,7 +76,15 @@ const has = (command: string): boolean =>
 const HAS_TOOLS = has('tmux') && has('lsof');
 
 const LISTEN_JS = `
+const fs = require('fs');
 const net = require('net');
+const path = require('path');
+if (process.env.CM_DB_PATH) {
+  const pick = ['CM_RUN_LOCK_DIR', 'CM_RUN_LOCK_TOKEN', 'CM_UAT_SOCK_BASE', 'HOME', 'CODEX_HOME', 'CM_DB_PATH'];
+  const seen = {};
+  for (const key of pick) seen[key] = process.env[key] === undefined ? null : process.env[key];
+  fs.writeFileSync(path.join(path.dirname(process.env.CM_DB_PATH), 'child-env.json'), JSON.stringify(seen));
+}
 const server = net.createServer((s) => s.end());
 server.listen(Number(process.env.CM_PORT || 0), '127.0.0.1');
 setInterval(() => {}, 1 << 30);
@@ -292,27 +312,42 @@ function giveLockToAnother(lock: 'a' | 'b'): void {
 
 /** A real `run-server.sh up` on <runDir> under <lock>; its server is killed in afterEach. */
 async function realUp(runDir: string, lock: 'a' | 'b', extra: Record<string, string> = {}): Promise<Record<string, string>> {
-  const env = baseEnv(lock, extra);
-  const result = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir], {
-    cwd: REPO_ROOT,
-    env,
-    encoding: 'utf8',
-    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-  });
-  assertSubprocessCompleted(result, 'run-server.sh up');
-  expect(result.status, result.stderr).toBe(0);
+  const result = runGuarded(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`, baseEnv(lock, extra), 'run-server.sh up');
   const state = readState(runDir);
   const pid = Number(state.server_pid);
   if (pid > 0) realServers.push(pid);
+  expect(result.status, result.stderr).toBe(0);
   expect(alive(pid)).toBe(true);
+  expectChildEnvSandboxed(runDir);
   return state;
 }
 
+/** The environment the server's child was started with (see the header): no lock place, the rest in the sandbox. */
+function expectChildEnvSandboxed(runDir: string): void {
+  const file = path.join(runDir, 'child-env.json');
+  if (!fs.existsSync(file)) return; // a server entry other than LISTEN_JS
+  const seen = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, string | null>;
+  const inside = (value: string | null): string => (value !== null && value.startsWith(`${root}/`) ? 'inside' : `outside: ${String(value)}`);
+  expect({
+    lockDir: seen.CM_RUN_LOCK_DIR,
+    lockToken: seen.CM_RUN_LOCK_TOKEN,
+    sockBase: seen.CM_UAT_SOCK_BASE,
+    home: inside(seen.HOME),
+    codexHome: inside(seen.CODEX_HOME),
+    db: inside(seen.CM_DB_PATH),
+  }).toStrictEqual({ lockDir: null, lockToken: null, sockBase: null, home: 'inside', codexHome: 'inside', db: 'inside' });
+}
+
+interface GuardOpts {
+  /** The SOCK_BASE run-server.sh must have computed (default: the sandbox root). */
+  sockBase?: string;
+}
+
 /**
- * The guards every sourced script starts with: the lock's place and its queue must be this sandbox's,
- * letter for letter, or nothing of the lock runs (exit 97).
+ * The guards (see the header): the lock's place and its queue must be this sandbox's, letter for letter, or
+ * nothing of the lock runs (OUTSIDE_SANDBOX, exit 64).
  */
-function guards(): string {
+function guards(opts: GuardOpts = {}): string {
   const a = lockPath('a');
   const b = lockPath('b');
   return [
@@ -320,27 +355,64 @@ function guards(): string {
     `SB_B=${shq(b)}`,
     `SB_QA=${shq(`${a.replace(/\.lock$/, '')}.queue`)}`,
     `SB_QB=${shq(`${b.replace(/\.lock$/, '')}.queue`)}`,
-    'sb_refuse() { echo "sandbox-guard: $*" >&2; exit 97; }',
-    'sb_lock_ok() { [ "$1" = "$SB_A" ] || [ "$1" = "$SB_B" ]; }',
-    'sb_queue_ok() { [ "$1" = "$SB_QA" ] || [ "$1" = "$SB_QB" ]; }',
-    'eval "sb_orig_run_lock_dir() $(declare -f run_lock_dir | sed 1d)"',
-    'run_lock_dir() { local d; d=$(sb_orig_run_lock_dir); sb_lock_ok "$d" || sb_refuse "run_lock_dir $d"; printf "%s\\n" "$d"; }',
-    'for sb_f in lock_acquire_path lock_release_held lock_release_as_head; do eval "sb_orig_$sb_f() $(declare -f "$sb_f" | sed 1d)"; done',
-    'lock_acquire_path() { { sb_lock_ok "$1" && sb_queue_ok "$2"; } || sb_refuse "lock_acquire_path $1 $2"; sb_orig_lock_acquire_path "$@"; }',
-    'lock_release_held() { sb_lock_ok "$1" || sb_refuse "lock_release_held $1"; sb_orig_lock_release_held "$@"; }',
-    'lock_release_as_head() { { sb_lock_ok "$1" && sb_queue_ok "$2"; } || sb_refuse "lock_release_as_head $1 $2"; sb_orig_lock_release_as_head "$@"; }',
-    `[ "$SOCK_BASE" = ${shq(root)} ] || sb_refuse "SOCK_BASE $SOCK_BASE"`,
+    'sb_outside() { echo "OUTSIDE_SANDBOX:$*" >&2; exit 64; }',
+    'sb_lock() { if [ "$1" != "$SB_A" ] && [ "$1" != "$SB_B" ]; then sb_outside "lock=$1"; fi; }',
+    'sb_pair() { if ! { [ "$1" = "$SB_A" ] && [ "$2" = "$SB_QA" ]; } && ! { [ "$1" = "$SB_B" ] && [ "$2" = "$SB_QB" ]; }; then sb_outside "lock=$1 queue=$2"; fi; }',
+    'eval "sb_real_run_lock_dir() $(declare -f run_lock_dir | sed 1d)"',
+    'run_lock_dir() { local d; d=$(sb_real_run_lock_dir); sb_lock "$d"; printf "%s\\n" "$d"; }',
+    'for sb_f in lock_acquire_path lock_release_held lock_release_as_head; do eval "sb_real_$sb_f() $(declare -f "$sb_f" | sed 1d)"; done',
+    'lock_acquire_path() { sb_pair "$1" "$2"; sb_real_lock_acquire_path "$@"; }',
+    'lock_release_held() { sb_lock "$1"; sb_real_lock_release_held "$@"; }',
+    'lock_release_as_head() { sb_pair "$1" "$2"; sb_real_lock_release_as_head "$@"; }',
+    `[ "$SOCK_BASE" = ${shq(opts.sockBase ?? root)} ] || sb_outside "SOCK_BASE=$SOCK_BASE"`,
   ].join('\n');
+}
+
+/** The one script every run of run-server.sh is: sourced, the guards installed, then <body>. */
+function guardedScript(body: string, opts: GuardOpts = {}): string {
+  return ['set -u', `. ${shq(RUN_SERVER)}`, guards(opts), body].join('\n');
+}
+
+function throwIfOutside(stderr: string): void {
+  if (stderr.includes('OUTSIDE_SANDBOX')) throw new Error(`a lock call outside the sandbox was refused:\n${stderr}`);
+}
+
+interface RunOpts extends GuardOpts {
+  cwd?: string;
+  /** false for an env whose place is relative on purpose (M5): the guards still stand. */
+  assertEnv?: boolean;
+}
+
+/** guardedScript(<body>) run to its end. */
+function runGuarded(body: string, env: NodeJS.ProcessEnv, label: string, opts: RunOpts = {}): Ran {
+  if (opts.assertEnv !== false) assertSandboxed(env);
+  const result = spawnSync('bash', ['-c', guardedScript(body, opts)], {
+    cwd: opts.cwd ?? REPO_ROOT,
+    env,
+    encoding: 'utf8',
+    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  });
+  assertSubprocessCompleted(result, label);
+  throwIfOutside(result.stderr);
+  return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+}
+
+/** guardedScript(<body>) started in the background (its stderr collected; killed in afterEach). */
+function spawnGuarded(body: string, env: NodeJS.ProcessEnv): { exited: Promise<number>; stderr: () => string } {
+  assertSandboxed(env);
+  const child = spawn('bash', ['-c', guardedScript(body)], { cwd: REPO_ROOT, env, stdio: ['ignore', 'ignore', 'pipe'] });
+  children.push(child);
+  let err = '';
+  child.stderr!.on('data', (chunk: Buffer) => {
+    err += chunk.toString();
+  });
+  const exited = new Promise<number>((resolve) => child.once('exit', (code) => resolve(code ?? -1)));
+  return { exited, stderr: () => err };
 }
 
 /** run-server.sh sourced, the guards installed, then <body>. */
 function sourced(body: string, env: NodeJS.ProcessEnv): Ran {
-  assertSandboxed(env);
-  const script = ['set -u', `. ${shq(RUN_SERVER)}`, guards(), body].join('\n');
-  const result = spawnSync('bash', ['-c', script], { cwd: REPO_ROOT, env, encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS });
-  assertSubprocessCompleted(result, 'run-server.sh (sourced)');
-  if (result.stderr.includes('sandbox-guard:')) throw new Error(`a lock call outside the sandbox was refused:\n${result.stderr}`);
-  return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
+  return runGuarded(body, env, 'run-server.sh (sourced)');
 }
 
 interface Memory {
@@ -373,13 +445,21 @@ async function goneMemory(runDir: string): Promise<Memory> {
   return { runId: OLD_ID, serverPid: dead, lstart: '', lockToken: `${OLD_ID}-g${dead}`, port, runDir, sockDir: path.join(root, `cmuat-${port}-${OLD_ID}`) };
 }
 
+interface TrapOpts {
+  /** Before go: the child the trap meets (unreaped), its pid and start time from the memory. */
+  child?: boolean;
+  /** The shell takes <lock> under its run id first (as `up` does before the fork). */
+  acquire?: boolean;
+  fault?: string;
+}
+
 /** `up`'s failure trap of the run in <memory>, on <runDir>'s state, under <lock>. */
-function trap(memory: Memory, lock: 'a' | 'b', phase: 'after-go' | 'before-go' = 'after-go'): Ran {
+function trap(memory: Memory, lock: 'a' | 'b', phase: 'after-go' | 'before-go' = 'after-go', opts: TrapOpts = {}): Ran {
   const body = [
     `UP_TOKEN=${shq(memory.runId)}`,
     `UP_STATE=${shq(path.join(memory.runDir, 'uat-run.state'))}`,
     `UP_PHASE=${phase}`,
-    `UP_SERVER_PID=${shq(phase === 'after-go' ? memory.serverPid : '')}`,
+    `UP_SERVER_PID=${shq(phase === 'after-go' || opts.child ? memory.serverPid : '')}`,
     `UP_SERVER_LSTART=${shq(memory.lstart)}`,
     `UP_LOCK_TOKEN=${shq(phase === 'after-go' ? memory.lockToken : '')}`,
     `UP_PORT=${shq(memory.port)}`,
@@ -387,10 +467,11 @@ function trap(memory: Memory, lock: 'a' | 'b', phase: 'after-go' | 'before-go' =
     `UP_SOCK_DIR=${shq(memory.sockDir)}`,
     `RUN_DIR=${shq(memory.runDir)}`,
     `PORT=${shq(memory.port)}`,
+    opts.acquire ? 'run_lock_acquire uat $$ "$UP_TOKEN" "$RUN_DIR" || { echo "acquire: $RUN_LOCK_ERROR" >&2; exit 9; }' : ':',
     'false',
     'up_on_exit',
   ].join('\n');
-  return sourced(body, baseEnv(lock));
+  return sourced(body, baseEnv(lock, opts.fault ? { CM_VERIFY_TEST_OBS_FAULT: opts.fault } : {}));
 }
 
 interface DownPlan {
@@ -399,6 +480,8 @@ interface DownPlan {
   /** Rewrite the shared-file record as that run's `up` would, right after the release. */
   swapRecord?: boolean;
   fault?: string;
+  /** Bash run right after down_stop returns (down_stop wrapped), before the writes and the release. */
+  afterStop?: string;
 }
 
 /** `down` on <runDir> (cmd_down sourced) with run_lock_release_as_head wrapped: a snapshot at the release, then the plan. */
@@ -417,6 +500,13 @@ function down(runDir: string, lock: 'a' | 'b', plan: DownPlan = {}): Ran & { sna
     plan.swapRecord
       ? `  decide_codex_home && write_shared_record ${shq(path.join(runDir, 'codex-shared.sha256'))} ${shq(NEW_ID)}`
       : '  :',
+    '  return $t_rc',
+    '}',
+    'eval "t_orig_down_stop() $(declare -f down_stop | sed 1d)"',
+    'down_stop() {',
+    '  t_orig_down_stop "$@"',
+    '  local t_rc=$?',
+    plan.afterStop ? `  ${plan.afterStop}` : '  :',
     '  return $t_rc',
     '}',
     `RUN_DIR=${shq(runDir)}`,
@@ -465,10 +555,42 @@ async function row(name: string): Promise<Outcome> {
       const s = readState(runDir);
       return { server: alive(Number(o.server_pid)) ? 'alive' : 'dead', sockDir: present(o.sock_dir), lock: present(lockPath('a')), status: s.status };
     }
-    case '1r': {
+    case '1r':
+    case '1e': {
       const o = await realUp(runDir, 'a');
-      trap({ ...memoryOf(o), lstart: 'Thu Jan 1 00:00:00 1970' }, 'a');
-      return { server: alive(Number(o.server_pid)) ? 'alive' : 'dead', lock: present(lockPath('a')), status: readState(runDir).status };
+      trap({ ...memoryOf(o), lstart: name === '1r' ? 'Thu Jan 1 00:00:00 1970' : '' }, 'a');
+      return {
+        server: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+        sockDir: present(o.sock_dir),
+        tmux: tmuxAlive(o.sock_dir),
+        lock: present(lockPath('a')),
+        status: readState(runDir).status,
+      };
+    }
+    case '2h': {
+      // N holds lock a (a real up); the state is N's; O's trap (its server gone) runs under the same lock.
+      const n = await realUp(runDir, 'a');
+      trap(await goneMemory(runDir), 'a');
+      return { ...newRunKept(n, 'a'), status: readState(runDir).status, runId: readState(runDir).run_id === n.run_id ? 'new' : 'other' };
+    }
+    case '3l':
+    case '3l-same': {
+      // Before go, the trap meets a child (not reaped) by the memory's pid: a live process whose start time is
+      // not the memory's (its number used again) is not signalled; the same start time is.
+      const memory = await goneMemory(runDir);
+      const child = startIdle();
+      writeState(runDir, { run_id: OLD_ID, up_pid: String(process.pid), port: memory.port, run_dir: runDir, sock_dir: memory.sockDir, status: 'starting' });
+      const lstart = name === '3l' ? 'Thu Jan 1 00:00:00 1970' : lstartOf(child);
+      trap({ ...memory, serverPid: String(child), lstart }, 'a', 'before-go', { child: true });
+      await waitFor(() => !alive(child), name === '3l' ? 500 : 5_000);
+      return { child: alive(child) ? 'alive' : 'dead', status: readState(runDir).status };
+    }
+    case '3k': {
+      // Before go, the release does not release (the owner cannot be read): the status is written again.
+      const memory = await goneMemory(runDir);
+      writeState(runDir, { run_id: OLD_ID, up_pid: String(process.pid), port: memory.port, run_dir: runDir, sock_dir: memory.sockDir, status: 'starting' });
+      trap(memory, 'a', 'before-go', { acquire: true, fault: 'release-owner=EIO' });
+      return { status: readState(runDir).status, lock: present(lockPath('a')) };
     }
     case '2': {
       // O: a `down` stopped its server and wrote stopped; O's `up` itself is still alive (held), its up_pid kept.
@@ -485,14 +607,7 @@ async function row(name: string): Promise<Outcome> {
         server_pid_stopped: memory.serverPid,
         status: 'stopped',
       });
-      const env = baseEnv('a');
-      const up = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir], {
-        cwd: REPO_ROOT,
-        env,
-        encoding: 'utf8',
-        timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-      });
-      assertSubprocessCompleted(up, 'run-server.sh up (N)');
+      const up = runGuarded(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`, baseEnv('a'), 'run-server.sh up (N)');
       const n = readState(runDir);
       const newPid = n.run_id !== OLD_ID ? Number(n.server_pid) : 0;
       if (newPid > 0) realServers.push(newPid);
@@ -557,6 +672,8 @@ async function row(name: string): Promise<Outcome> {
     }
     case '5':
       return successEndMeetsAnother(runDir);
+    case '5d':
+      return dbPathMeetsAnother(runDir);
     case '6': {
       const o = await realUp(runDir, 'a');
       const d = down(runDir, 'a');
@@ -615,6 +732,38 @@ async function row(name: string): Promise<Outcome> {
       const d = down(runDir, 'a', { swap: laterState(runDir), swapRecord: true });
       return { exit: d.status, named: d.stderr.includes(`shared agent hook file changed during the run: ${file}`) ? 'yes' : 'no' };
     }
+    case '7b-i': {
+      // isolation is the copy's: the file's is changed after the stop, before the writes.
+      await realUp(runDir, 'a');
+      setStateKey(runDir, 'isolation', 'own-home');
+      changeSharedFile();
+      const d = down(runDir, 'a', { afterStop: 'state_set "$RUN_DIR/uat-run.state" isolation 1' });
+      return { exit: d.status, shared: readState(runDir).shared_changed ?? 'absent' };
+    }
+    case '7d-r': {
+      // Before the comparison, the record is another run's (its RUN_ID, the files as they are now).
+      await realUp(runDir, 'a');
+      setStateKey(runDir, 'isolation', 'own-home');
+      changeSharedFile();
+      const d = down(runDir, 'a', { afterStop: `decide_codex_home && write_shared_record "$RUN_DIR/codex-shared.sha256" ${shq(NEW_ID)}` });
+      const s = readState(runDir);
+      return {
+        exit: d.status,
+        otherRun: d.stderr.includes(`is run ${NEW_ID}'s`) ? 'yes' : 'no',
+        shared: s.shared_changed ?? 'absent',
+        opencode: s.opencode_v1_real_changed ?? 'absent',
+      };
+    }
+    case '7d-o': {
+      // A record of the older form (no RUN_ID line) is compared as before.
+      await realUp(runDir, 'a');
+      const file = changeSharedFile();
+      const rec = '"$RUN_DIR/codex-shared.sha256"';
+      const d = down(runDir, 'a', { afterStop: `grep -v '^RUN_ID ' ${rec} > "$RUN_DIR/rec.old"; cat "$RUN_DIR/rec.old" > ${rec}` });
+      return { exit: d.status, named: d.stderr.includes(`shared agent hook file changed during the run: ${file}`) ? 'yes' : 'no' };
+    }
+    case '7n':
+      return downMeetsSameLockUp(runDir);
     case '8': {
       const o = await realUp(runDir, 'a');
       fs.rmSync(path.join(runDir, 'uat-run.state'));
@@ -643,33 +792,93 @@ async function row(name: string): Promise<Outcome> {
 /** Row 5: O's `up` waits for its server to listen; N's state is put in; then the server listens. */
 async function successEndMeetsAnother(runDir: string): Promise<Outcome> {
   const env = baseEnv('a', { CM_UAT_SERVER_ENTRY: gatedJs });
-  const up = spawn('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir, '--wait-listen', '30'], {
-    cwd: REPO_ROOT,
-    env,
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  children.push(up);
-  let stderr = '';
-  up.stderr!.on('data', (chunk: Buffer) => {
-    stderr += chunk.toString();
-  });
-  const exited = new Promise<number>((resolve) => up.once('exit', (code) => resolve(code ?? -1)));
-  expect(await waitFor(() => (readState(runDir).db_path ?? '') !== ''), stderr).toBe(true);
+  const up = spawnGuarded(`main up --port ${await freePort()} --run-dir ${shq(runDir)} --wait-listen 30`, env);
+  const { exited } = up;
+  expect(await waitFor(() => (readState(runDir).db_path ?? '') !== ''), up.stderr()).toBe(true);
   const o = readState(runDir);
   realServers.push(Number(o.server_pid));
   const n = laterState(runDir);
   writeState(runDir, n);
   fs.writeFileSync(path.join(runDir, 'listen.go'), '');
   const exit = await Promise.race([exited, new Promise<number>((resolve) => setTimeout(() => resolve(-2), 40_000))]);
+  throwIfOutside(up.stderr());
   const s = readState(runDir);
   return {
     exit,
-    reason: stderr.includes('state-owned-by-another-run') ? 'owned-by-another' : 'none',
+    reason: up.stderr().includes('state-owned-by-another-run') ? 'owned-by-another' : 'none',
     status: s.status,
     upPid: s.up_pid === n.up_pid ? 'kept' : 'emptied',
     oldServer: alive(Number(o.server_pid)) ? 'alive' : 'dead',
     lockA: present(lockPath('a')),
   };
+}
+
+/**
+ * Row 5d: N's state is put in before O's `up` writes db_path. O is held by the existing seams of the handover
+ * (CM_VERIFY_TEST_HANDOFF: the child pauses before its first look at go, `up` pauses in its wait for ack).
+ */
+async function dbPathMeetsAnother(runDir: string): Promise<Outcome> {
+  const seams = path.join(root, 'hs');
+  fs.mkdirSync(seams);
+  const env = baseEnv('a', { CM_VERIFY_TEST_HANDOFF: 'pause:child-first-go,pause:up-ack-wait', CM_VERIFY_TEST_HANDOFF_DIR: seams });
+  const up = spawnGuarded(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`, env);
+  expect(await waitFor(() => fs.existsSync(path.join(seams, 'up-ack-wait.reached'))), up.stderr()).toBe(true);
+  const o = readState(runDir);
+  realServers.push(Number(o.server_pid));
+  const n = laterState(runDir);
+  writeState(runDir, n);
+  fs.writeFileSync(path.join(seams, 'child-first-go.go'), '');
+  fs.writeFileSync(path.join(seams, 'up-ack-wait.go'), '');
+  const exit = await Promise.race([up.exited, new Promise<number>((resolve) => setTimeout(() => resolve(-2), 40_000))]);
+  throwIfOutside(up.stderr());
+  const s = readState(runDir);
+  return {
+    exit,
+    reason: up.stderr().includes('state-owned-by-another-run') ? 'owned-by-another' : 'none',
+    dbPath: s.db_path === undefined ? 'absent' : 'written',
+    status: s.status,
+    oldServer: alive(Number(o.server_pid)) ? 'alive' : 'dead',
+    lockA: present(lockPath('a')),
+  };
+}
+
+/** What a later run N kept: its server, its lock (<lock>'s token is N's), its socket dir and tmux. */
+function newRunKept(n: Record<string, string>, lock: 'a' | 'b'): Outcome {
+  const token = lockToken(lock);
+  return {
+    newServer: alive(Number(n.server_pid)) ? 'alive' : 'dead',
+    [`lock${lock.toUpperCase()}`]: token === n.lock_token ? 'new' : token === null ? 'none' : 'other',
+    newSockDir: present(n.sock_dir),
+    newTmux: tmuxAlive(n.sock_dir),
+  };
+}
+
+/** The start time as run-server.sh's server_lstart_of prints it. */
+function lstartOf(pid: number): string {
+  const out = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).stdout;
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Row 7n (a known limit, r2 §0): after O's `down` stopped its server and group — before its writes and its
+ * release — a real `up` of N under the same lock comes in (the lock's records are all gone: it recovers it),
+ * cleans O's leftover and makes the state again. In this order (N's `up` ends before O writes) O writes
+ * nothing (the state records N), compares no record (N's RUN_ID), and its release answers kept. Nothing of N
+ * is stopped, released or removed. An `up` that comes between state_set_owned's look at run_id and its write
+ * could still get O's values written into N's state: that window is not closed here (#4906).
+ */
+async function downMeetsSameLockUp(runDir: string): Promise<Outcome> {
+  await realUp(runDir, 'a');
+  const nScript = path.join(root, 'n-up.sh');
+  const nLog = path.join(root, 'n-up.log');
+  fs.writeFileSync(nScript, guardedScript(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`));
+  const d = down(runDir, 'a', { afterStop: `bash ${shq(nScript)} > ${shq(nLog)} 2>&1 || echo "n-up exit $?" >&2` });
+  const nErr = fs.existsSync(nLog) ? fs.readFileSync(nLog, 'utf8') : '';
+  throwIfOutside(nErr);
+  const n = readState(runDir);
+  if (Number(n.server_pid) > 0) realServers.push(Number(n.server_pid));
+  expect(d.stderr, nErr).not.toContain('n-up exit');
+  return { exit: d.status, ...newRunKept(n, 'a'), status: n.status, runId: n.run_id === OLD_ID ? 'old' : 'new' };
 }
 
 /** Rows 9*: up_refuse_live_run_dir on a state written by hand. */
@@ -811,13 +1020,12 @@ describe('the lock and the sockets it guards are placed on one basis (#4814 M5)'
   it('up refuses a relative CM_UAT_SOCK_BASE with exit 2 before it makes the run dir or takes the lock', async () => {
     const runDir = path.join(root, 'm5');
     const env: NodeJS.ProcessEnv = { ...baseEnv('a'), CM_UAT_SOCK_BASE: 'rel' };
-    const result = spawnSync('bash', [RUN_SERVER, 'up', '--port', String(await freePort()), '--run-dir', runDir], {
-      cwd: root, // the relative base would resolve inside the sandbox
-      env,
-      encoding: 'utf8',
-      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+    // cwd: the relative base would resolve inside the sandbox
+    const result = runGuarded(`main up --port ${await freePort()} --run-dir ${shq(runDir)}`, env, 'run-server.sh up (relative socket base)', {
+      cwd: root,
+      sockBase: 'rel',
+      assertEnv: false,
     });
-    assertSubprocessCompleted(result, 'run-server.sh up (relative socket base)');
     const pid = Number(readState(runDir).server_pid);
     if (pid > 0) realServers.push(pid);
     expect({ exit: result.status, runDir: present(runDir), lock: present(lockPath('a')), rel: present(path.join(root, 'rel')) }).toStrictEqual({
@@ -830,13 +1038,8 @@ describe('the lock and the sockets it guards are placed on one basis (#4814 M5)'
 
   it('cleanup refuses a relative CM_RUN_LOCK_DIR with exit 2 before it takes the lock', () => {
     const env: NodeJS.ProcessEnv = { ...baseEnv('a'), CM_RUN_LOCK_DIR: 'rel.lock' };
-    const result = spawnSync('bash', [RUN_SERVER, 'cleanup'], {
-      cwd: root, // the relative lock would be made inside the sandbox
-      env,
-      encoding: 'utf8',
-      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-    });
-    assertSubprocessCompleted(result, 'run-server.sh cleanup (relative lock)');
+    // cwd: the relative lock would be made inside the sandbox (and the guards refuse it before)
+    const result = runGuarded('main cleanup', env, 'run-server.sh cleanup (relative lock)', { cwd: root, assertEnv: false });
     expect({ exit: result.status, lock: present(path.join(root, 'rel.lock')) }).toStrictEqual({ exit: 2, lock: 'absent' });
   });
 
