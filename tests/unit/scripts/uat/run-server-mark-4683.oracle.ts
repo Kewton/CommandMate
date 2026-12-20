@@ -23,7 +23,15 @@
  *       leader start time and runId. A record another run put at that path, or another run's record named
  *       by a state rewritten meanwhile, is kept.
  *   M6  a record left behind or removed never loosens the verdict: the old record after `down` is
- *       `leader-gone`, a removed one `record-unreadable`; a record cut short is `record-malformed`.
+ *       `leader-gone`, a removed one `record-unreadable`; a record cut short is `record-malformed`. And a mark
+ *       is never a reason for `up` to fail or to signal its server: no entry, a `prepare` that fails or answers
+ *       something that is not one absolute path → the server starts with no CM_SERVER_MARK at all; a `write`
+ *       that does not write, or a record path the state cannot keep → no record, `up` goes on.
+ *   r2  (reinst-4814c-r2 §1) `write` is given the leader's start time `up` fixed at the fork and writes only
+ *       when the start time it reads is that one (the record holds the value it compared). Whether the record
+ *       was written or not, `up` looks at its server once more just before it says it is up: one that ended
+ *       is a failed `up` (the way after go). The record goes only once the server is shown gone: a leader
+ *       that does not end on TERM (LEADER_STUCK) keeps its record.
  *
  * Words (the test file makes them): `caller` the cwd `up` is called from (another worktree's checkout,
  * a git repository), `repo` the run-server.sh checkout, `judge` the CommandMate session of another
@@ -40,14 +48,31 @@ export type MarkOutcome = Record<string, string | number>;
  * record put at the run's own path before the trap), 8s (the state rewritten by another run, naming that
  * run's record, before the trap) and 8e (`up` fails after go but before the record's point — its CM_DB_PATH
  * check — and nothing is written: the record is not written before go, #4551).
+ *
+ * Rows of the r2 (reinst-4814c-r2 §1; called outside tmux, `up --wait-listen 10` unless said):
+ *   2l            the start time `write` reads is not the one `up` fixed at the fork (row 2 is the matching one)
+ *   m6-none       no entry in the checkout (negative control: the server starts unmarked)
+ *   m6-prepare    `prepare` fails;  m6-answer  `prepare` answers something that is not a path
+ *   m6-write      `write` fails
+ *   end-in-write  `up` without --wait-listen (uat.yaml's form) whose server ends while the record is written
+ *   path-unkept   the state does not take `mark_path` (only that key)
+ *   stuck         `down` of a server that does not end on TERM (LEADER_STUCK)
  */
-export const T3_ROWS: readonly string[] = ['1', '2', '3', '3a', '3b', '4', '5', '6', '7', '8', '8r', '8s', '8e', '9'];
+export const T3_ROWS: readonly string[] = [
+  '1', '2', '3', '3a', '3b', '4', '5', '6', '7', '8', '8r', '8s', '8e', '9',
+  '2l', 'm6-none', 'm6-prepare', 'm6-answer', 'm6-write', 'end-in-write', 'path-unkept', 'stuck',
+];
 
 /** The record `up` writes when it runs in the judge's pane (§3-3). */
 const RECORD_IN_PANE = 'run-server cwd=caller root=caller repo=repo session=judge run=state pgid=server';
 
 /** The calls a successful `up` makes to the entry. */
 const UP_CALLS = 'prepare write';
+
+/** No mark at all (M6): the listener is judged as any unmarked CommandMate server. */
+const UNMARKED = { env: 'absent', records: 0, status: 'violated', where: 'added', owner: 'unattributed', mark: 'absent:no-mark' };
+/** A mark whose record was never written (M6): judged, never excused. */
+const UNWRITTEN = { calls: UP_CALLS, env: 'present', records: 0, status: 'violated', where: 'added', owner: 'unattributed', mark: 'invalid:record-unreadable' };
 
 /** The expected answer, by row (the design's "ワーカーの verify" column). */
 export function markOracle(row: Record<string, unknown>): MarkOutcome {
@@ -121,6 +146,28 @@ export function markOracle(row: Record<string, unknown>): MarkOutcome {
       // up fails at the CM_DB_PATH check (after go, before the record's point): the record is never written —
       // it is not written before go (#4551).
       return { exit: 1, calls: 'prepare', records: 0 };
+    case '2l':
+      // The start time read at `write` is not the one fixed at the fork (the pid is another's now): not written.
+      return { exit: 0, ...UNWRITTEN };
+    case 'm6-none':
+      // No entry: nothing asked, no CM_SERVER_MARK handed on, `up` as before.
+      return { exit: 0, calls: 'none', ...UNMARKED };
+    case 'm6-prepare':
+    case 'm6-answer':
+      // prepare failed or its answer is not one absolute path: no CM_SERVER_MARK (not even an empty one).
+      return { exit: 0, calls: 'prepare', ...UNMARKED };
+    case 'm6-write':
+      // write failed: `up` goes on; the mark names no record.
+      return { exit: 0, ...UNWRITTEN };
+    case 'end-in-write':
+      // The server ended while the record was written: `up` fails (after go), nothing written.
+      return { exit: 1, calls: UP_CALLS, records: 0, server: 'dead' };
+    case 'path-unkept':
+      // mark_path not kept in the state: no record published, the server not signalled, `up` goes on.
+      return { exit: 0, calls: 'prepare', records: 0, server: 'alive' };
+    case 'stuck':
+      // down's TERM does not end the leader: the server is not shown gone, its record stays (and so does it).
+      return { exit: 0, calls: UP_CALLS, own: 'present:own', server: 'alive' };
     case '9':
       // A child of the server (its group) listening on another port carries no mark (server.ts drops it): a
       // CommandMate command line is judged no-mark; any other command line is not listed.
@@ -135,7 +182,10 @@ export function markOracle(row: Record<string, unknown>): MarkOutcome {
 /**
  * The cases of the entry `server-mark-cli` (run in-process): its verbs, their arguments and the machine
  * they meet. Exit 0 = done, 1 = not done (the server starts unmarked, or the record is kept), 2 = the
- * arguments are wrong.
+ * arguments are wrong. The line between 1 and 2 is the same for every verb (r2 §1-6): an argument not of its
+ * shape (an unknown verb or option, a missing one, a relative path, a path that is not
+ * `<base>/commandmate-server-marks-<uid>/<32 hex>.json`, a pid, start time or run id not of its shape) is 2;
+ * what cannot be used when it runs (the record directory, the record, the leader) is 1.
  */
 export const CLI_ROWS: readonly string[] = [
   'prepare',
@@ -148,6 +198,9 @@ export const CLI_ROWS: readonly string[] = [
   'write-bad-run-id',
   'write-path-outside',
   'write-exists',
+  'write-lstart-differs',
+  'write-lstart-empty',
+  'write-dir-not-private',
   'remove',
   'remove-other-run',
   'remove-other-pgid',
@@ -158,6 +211,8 @@ export const CLI_ROWS: readonly string[] = [
   'remove-absent',
   'remove-symlink',
   'remove-missing-arg',
+  'remove-path-outside',
+  'remove-dir-not-private',
   'unknown-verb',
 ];
 
@@ -176,9 +231,16 @@ export function cliOracle(row: Record<string, unknown>): MarkOutcome {
     case 'write-pid-gone':
       // The leader's start time cannot be read: no record.
       return { exit: 1, record: 'none' };
+    case 'write-lstart-differs':
+      // The leader's start time is not the one given (fixed at the fork): no record.
+      return { exit: 1, record: 'none' };
+    case 'write-dir-not-private':
+      // A record path of the right shape whose directory cannot be used: not done.
+      return { exit: 1, record: 'none' };
     case 'write-relative-cwd':
     case 'write-bad-run-id':
     case 'write-path-outside':
+    case 'write-lstart-empty':
       return { exit: 2, record: 'none' };
     case 'write-exists':
       // Exclusive create: what is there stays as it was.
@@ -192,10 +254,12 @@ export function cliOracle(row: Record<string, unknown>): MarkOutcome {
     case 'remove-daemon':
     case 'remove-no-run-id':
     case 'remove-symlink':
+    case 'remove-dir-not-private':
       return { exit: 1, file: 'present' };
     case 'remove-absent':
       return { exit: 1, file: 'absent' };
     case 'remove-missing-arg':
+    case 'remove-path-outside':
     case 'unknown-verb':
       return { exit: 2, file: 'present' };
     default:

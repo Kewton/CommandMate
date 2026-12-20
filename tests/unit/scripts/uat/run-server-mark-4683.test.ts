@@ -24,6 +24,14 @@
  * key+pid count) with the worker's worktree as the context. Rows 1 and 9 are stubs: the moment between
  * the listen and the record, and a child of the server's group.
  *
+ * The r2 rows (reinst-4814c-r2 §1): the entry's wrapper takes a fault from T_MARK_FAULT (test code only,
+ * nothing in the product): `prepare` failing or answering no path, `write` failing, `write` given another
+ * leader start time than `up` fixed, or the server ended while `write` runs. `path-unkept` overrides
+ * run-server.sh's `state_set` for the one key `mark_path` in the guarded body (after the source, as the
+ * guards do); `stuck` serves a server that ignores TERM and shortens STOP_WAIT_TENTHS in the guarded body.
+ * The observations of rows 8 are made only once a complete v1 record could be read (never on a file that
+ * is there but not yet written).
+ *
  * Safety: every run of run-server.sh is guardedScript (the copy sourced, then the guards of
  * run-owner-race-4814: the lock and its queue must be this sandbox's a.lock / b.lock, letter for letter,
  * and SOCK_BASE and CM_SERVER_MARK_BASE inside the sandbox, or OUTSIDE_SANDBOX, exit 64, before anything is
@@ -88,6 +96,11 @@ net.createServer((s) => s.end()).listen(Number(process.env.CM_PORT || 0), '127.0
 setInterval(() => {}, 1 << 30);
 `;
 
+/** Listens as LISTEN_JS and does not end on TERM (row stuck: down's leader stays, LEADER_STUCK). */
+const STUCK_JS = `${LISTEN_JS}
+process.on('SIGTERM', () => {});
+`;
+
 /**
  * Never listens (so \`up --wait-listen\` fails after go and its trap runs). Once the record CM_SERVER_MARK
  * names is there it copies it to <run dir>/seen-record.json; then, by VARIANT: 'r' puts another run's record
@@ -101,12 +114,20 @@ const runDir = path.dirname(process.env.CM_DB_PATH);
 const mark = process.env.CM_SERVER_MARK || '';
 const put = (file, text) => { fs.writeFileSync(file + '.t', text, { mode: 0o600 }); fs.renameSync(file + '.t', file); };
 const t = setInterval(() => {
-  if (!mark || !fs.existsSync(mark)) return;
+  if (!mark) return;
+  // Only a complete v1 record settles it: the writer creates the file, then writes it.
+  let text = '';
+  let record = null;
+  try {
+    text = fs.readFileSync(mark, 'utf8');
+    record = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (!record || record.v !== 1 || typeof record.launcher !== 'string' || typeof record.runId !== 'string' || typeof record.leaderStartTime !== 'string') return;
   clearInterval(t);
-  const text = fs.readFileSync(mark, 'utf8');
-  fs.writeFileSync(path.join(runDir, 'seen-record.json'), text);
+  put(path.join(runDir, 'seen-record.json'), text);
   if (VARIANT === 'r') {
-    const record = JSON.parse(text);
     record.runId = ${JSON.stringify(OTHER_RUN)};
     put(mark, JSON.stringify(record) + '\\n');
   }
@@ -117,17 +138,44 @@ const t = setInterval(() => {
     const state = path.join(runDir, 'uat-run.state');
     put(state, ['run_id=${OTHER_RUN}', 'server_pid=999999', 'server_lstart=${LSTART}', 'mark_path=' + other, 'status=up', ''].join('\\n'));
   }
-  fs.writeFileSync(path.join(runDir, 'seen.done'), '');
+  put(path.join(runDir, 'seen.done'), '');
 }, 20);
 setInterval(() => {}, 1 << 30);
 `;
 
-/** Logs the verb, then runs the bundled entry as its own main (its exit is the wrapper's). */
+/**
+ * Logs the verb, then runs the bundled entry as its own main (its exit is the wrapper's). T_MARK_FAULT (r2 rows):
+ * prepare-fails / prepare-answer (\`prepare\` exits 1 / answers no path), write-fails (\`write\` exits 1),
+ * lstart-off (\`write\` given another start time than \`up\`'s), end-in-write (the server, --pid, is KILLed and
+ * seen ended before \`write\` runs).
+ */
 const cliWrapper = (bundle: string): string => `
 const fs = require('fs');
 const { spawnSync } = require('child_process');
-if (process.env.T_MARK_CALLS) fs.appendFileSync(process.env.T_MARK_CALLS, (process.argv[2] || '') + '\\n');
-const r = spawnSync(process.execPath, [${JSON.stringify(bundle)}, ...process.argv.slice(2)], { stdio: 'inherit' });
+const verb = process.argv[2] || '';
+const fault = process.env.T_MARK_FAULT || '';
+const args = process.argv.slice(2);
+if (process.env.T_MARK_CALLS) fs.appendFileSync(process.env.T_MARK_CALLS, verb + '\\n');
+if (verb === 'prepare' && fault === 'prepare-fails') process.exit(1);
+if (verb === 'prepare' && fault === 'prepare-answer') {
+  process.stdout.write('not-a-path\\n');
+  process.exit(0);
+}
+if (verb === 'write' && fault === 'write-fails') process.exit(1);
+if (verb === 'write' && fault === 'lstart-off') {
+  const at = args.indexOf('--lstart');
+  if (at >= 0) args[at + 1] = 'Thu Jan  1 00:00:00 1970';
+}
+if (verb === 'write' && fault === 'end-in-write') {
+  const pid = Number(args[args.indexOf('--pid') + 1]);
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+  const end = Date.now() + 5000;
+  while (Date.now() < end) {
+    const stat = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+    if (stat === '' || stat.startsWith('Z')) break;
+  }
+}
+const r = spawnSync(process.execPath, [${JSON.stringify(bundle)}, ...args], { stdio: 'inherit' });
 process.exit(r.status === null ? 1 : r.status);
 `;
 
@@ -311,15 +359,15 @@ function layout(repo: 'outside' | 'inside' | 'ancestor', runDir: 'outside' | 'in
   return { repo: repoDir, worker, caller, runDir: runDir === 'inside' ? path.join(worker, 'run') : path.join(root, 'run') };
 }
 
-/** The copy: the scripts byte for byte, the test's server as dist/server/server.js, the entry when there is one. */
-function makeRepo(repo: string, serverJs: string): void {
+/** The copy: the scripts byte for byte, the test's server as dist/server/server.js, the entry when there is one (and <entry>). */
+function makeRepo(repo: string, serverJs: string, entry = true): void {
   for (const rel of [RUN_SERVER_REL, ...SCRIPTS_COPIED]) {
     fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(repo, rel));
   }
   fs.mkdirSync(path.join(repo, 'dist', 'server'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'dist', 'server', 'server.js'), serverJs);
-  if (bundle) {
+  if (bundle && entry) {
     fs.mkdirSync(path.join(repo, 'dist', 'cli', 'utils'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'dist', 'cli', 'utils', 'server-mark-cli.js'), cliWrapper(bundle));
   }
@@ -405,15 +453,20 @@ async function runInPane(script: string, env: NodeJS.ProcessEnv, cwd: string): P
 
 type Where = 'pane' | 'none' | 'inherited';
 
-/** A real `up` of the copy in <lay>, called from <lay.caller>; its server is killed in afterEach. */
+/**
+ * A real `up` of the copy in <lay>, called from <lay.caller>; its server is killed in afterEach. <waitListen> 0
+ * leaves --wait-listen out (uat.yaml's form); <prelude> runs in the guarded body before it.
+ */
 async function up(
   lay: Layout,
   port: number,
   where: Where,
   waitListen = 10,
-  extra: Record<string, string> = {}
+  extra: Record<string, string> = {},
+  prelude = ''
 ): Promise<Ran & { state: Record<string, string> }> {
-  const script = guardedScript(lay.repo, `main up --port ${port} --run-dir ${shq(lay.runDir)} --wait-listen ${waitListen}`);
+  const listen = waitListen > 0 ? ` --wait-listen ${waitListen}` : '';
+  const script = guardedScript(lay.repo, `${prelude}\nmain up --port ${port} --run-dir ${shq(lay.runDir)}${listen}`);
   let ran: Ran;
   if (where === 'pane') {
     ran = await runInPane(script, baseEnv(), lay.caller);
@@ -434,9 +487,9 @@ async function up(
   return { ...ran, state };
 }
 
-/** A real `down` of the copy in <lay>. */
-function down(lay: Layout): Ran {
-  return runGuarded(guardedScript(lay.repo, `main down --run-dir ${shq(lay.runDir)}`), baseEnv(), lay.caller, 'run-server.sh down');
+/** A real `down` of the copy in <lay> (<prelude> before it in the guarded body). */
+function down(lay: Layout, prelude = ''): Ran {
+  return runGuarded(guardedScript(lay.repo, `${prelude}\nmain down --run-dir ${shq(lay.runDir)}`), baseEnv(), lay.caller, 'run-server.sh down');
 }
 
 // ------------------------------------------------------------------ the verdict
@@ -607,6 +660,30 @@ async function trapRow(variant: '' | 'r' | 's'): Promise<MarkOutcome> {
   return out;
 }
 
+/** CM_SERVER_MARK in the environment the server <pid> was started with: absent, empty or present. */
+function markEnv(pid: number): string {
+  const out = spawnSync('ps', ['eww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS });
+  const token = (out.stdout ?? '').split(/\s+/).find((word) => word.startsWith('CM_SERVER_MARK='));
+  return token === undefined ? 'absent' : token === 'CM_SERVER_MARK=' ? 'empty' : 'present';
+}
+
+/** An `up` (outside tmux) of a listening server with the entry missing (<entry> false) or a fault, judged. */
+async function unmarkedRow(entry: boolean, fault = ''): Promise<MarkOutcome> {
+  const lay = layout('outside');
+  makeRepo(lay.repo, LISTEN_JS, entry);
+  const port = await freePort();
+  const ran = await up(lay, port, 'none', 10, fault ? { T_MARK_FAULT: fault } : {});
+  const pid = Number(ran.state.server_pid);
+  const env = markEnv(pid);
+  return { exit: ran.status, calls: calls(), env, records: recordFiles().length, ...(await judgeServer(port, pid, lay.worker)) };
+}
+
+/** run-server.sh's state_set, failing for the one key mark_path (the guarded body, after the source). */
+const STATE_SET_REFUSES_MARK_PATH = [
+  'eval "t_real_state_set() $(declare -f state_set | sed 1d)"',
+  'state_set() { if [ "$2" = mark_path ]; then return 1; fi; t_real_state_set "$@"; }',
+].join('\n');
+
 async function t3(row: string): Promise<MarkOutcome> {
   switch (row) {
     case '1': {
@@ -673,6 +750,41 @@ async function t3(row: string): Promise<MarkOutcome> {
       const ran = await up(lay, await freePort(), 'none', 2, { CM_VERIFY_TEST_HANDOFF: 'fault:up-db-unreadable' });
       return { exit: ran.status, calls: calls(), records: recordFiles().length };
     }
+    case '2l':
+      return unmarkedRow(true, 'lstart-off');
+    case 'm6-none':
+      return unmarkedRow(false);
+    case 'm6-prepare':
+      return unmarkedRow(true, 'prepare-fails');
+    case 'm6-answer':
+      return unmarkedRow(true, 'prepare-answer');
+    case 'm6-write':
+      return unmarkedRow(true, 'write-fails');
+    case 'end-in-write': {
+      const lay = layout('outside');
+      makeRepo(lay.repo, LISTEN_JS);
+      const ran = await up(lay, await freePort(), 'none', 0, { T_MARK_FAULT: 'end-in-write' });
+      return { exit: ran.status, calls: calls(), records: recordFiles().length, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead' };
+    }
+    case 'path-unkept': {
+      const lay = layout('outside');
+      makeRepo(lay.repo, LISTEN_JS);
+      const ran = await up(lay, await freePort(), 'none', 10, {}, STATE_SET_REFUSES_MARK_PATH);
+      return { exit: ran.status, calls: calls(), records: recordFiles().length, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead' };
+    }
+    case 'stuck': {
+      const lay = layout('outside');
+      makeRepo(lay.repo, STUCK_JS);
+      const ran = await up(lay, await freePort(), 'none');
+      down(lay, 'STOP_WAIT_TENTHS=10');
+      const files = recordFiles();
+      let own = 'absent';
+      if (files.length > 0) {
+        const r = JSON.parse(fs.readFileSync(files[0], 'utf8')) as { runId?: unknown };
+        own = r.runId === ran.state.run_id ? 'present:own' : `present:${String(r.runId)}`;
+      }
+      return { exit: ran.status, calls: calls(), own, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead' };
+    }
     case '9': {
       // Children of the group 5000 listening on other ports, without a mark (server.ts drops CM_SERVER_MARK).
       const lay = layout('outside');
@@ -723,6 +835,12 @@ function removalRecord(fields: Record<string, unknown> = {}): string {
   })}\n`;
 }
 
+/** <pid>'s start time as the writer reads it (`LC_ALL=C TZ=UTC0 ps -o lstart=`). */
+function lstartOf(pid: number): string {
+  const out = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' }, timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS });
+  return (out.stdout ?? '').trim().replace(/\s+/g, ' ');
+}
+
 async function cli(c: string): Promise<MarkOutcome> {
   // Imported here: the entry is new (before the fix the import fails and so does the row).
   const mod = (await import('@/cli/utils/server-mark-cli')) as unknown as CliModule;
@@ -755,6 +873,7 @@ async function cli(c: string): Promise<MarkOutcome> {
   if (c.startsWith('write')) {
     fs.mkdirSync(base);
     privateDir();
+    if (c === 'write-dir-not-private') fs.chmodSync(dir, 0o755);
     const cwd = path.join(root, 'wc');
     const repo = path.join(root, 'wr');
     fs.mkdirSync(cwd);
@@ -762,9 +881,11 @@ async function cli(c: string): Promise<MarkOutcome> {
     assertSubprocessCompleted(spawnSync('git', ['init', '-q', cwd], { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS }), 'git init');
     if (c === 'write-exists') fs.writeFileSync(file, 'x', { mode: 0o600 });
     const pid = c === 'write-pid-gone' ? deadPid() : process.pid;
+    const lstart = c === 'write-pid-gone' || c === 'write-lstart-differs' ? LSTART : c === 'write-lstart-empty' ? '' : lstartOf(pid);
     const args: Record<string, string> = {
       '--path': c === 'write-path-outside' ? path.join(root, `${hex}.json`) : file,
       '--pid': String(pid),
+      '--lstart': lstart,
       '--cwd': c === 'write-relative-cwd' ? 'wc' : cwd,
       '--repo-root': repo,
       '--run-id': c === 'write-bad-run-id' ? '../x y' : 'R1',
@@ -796,21 +917,26 @@ async function cli(c: string): Promise<MarkOutcome> {
     'remove-missing-arg': removalRecord(),
     'unknown-verb': removalRecord(),
   };
+  // remove-path-outside: a complete record of the run, at a path that is not a record path (beside the directory).
+  const target = c === 'remove-path-outside' ? path.join(root, `${hex}.json`) : file;
   if (c === 'remove-symlink') {
-    const target = path.join(root, 'target.json');
+    const linked = path.join(root, 'target.json');
+    fs.writeFileSync(linked, removalRecord(), { mode: 0o600 });
+    fs.symlinkSync(linked, file);
+  } else if (c === 'remove-path-outside' || c === 'remove-dir-not-private') {
     fs.writeFileSync(target, removalRecord(), { mode: 0o600 });
-    fs.symlinkSync(target, file);
+    if (c === 'remove-dir-not-private') fs.chmodSync(dir, 0o755);
   } else if (contents[c] !== undefined) {
     fs.writeFileSync(file, contents[c], { mode: 0o600 });
   }
   const argv =
     c === 'unknown-verb'
       ? ['frob', '--path', file]
-      : ['remove', '--path', file, '--pgid', '4300', ...(c === 'remove-missing-arg' ? [] : ['--lstart', LSTART]), '--run-id', 'R1'];
+      : ['remove', '--path', target, '--pgid', '4300', ...(c === 'remove-missing-arg' ? [] : ['--lstart', LSTART]), '--run-id', 'R1'];
   const r = run(argv);
   let present = false;
   try {
-    fs.lstatSync(file);
+    fs.lstatSync(target);
     present = true;
   } catch {
     present = false;
