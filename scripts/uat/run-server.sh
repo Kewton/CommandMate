@@ -110,9 +110,12 @@ state_set() {
     } >"$tmp" && mv -f "$tmp" "$file"
 }
 
-# state_set_owned <state file> <run id> <key> <value> — state_set, only while the file is there and still
-# records <run id> (#4814 M4): it never makes a state that is gone, nor writes the state of a run that came
-# after (another `up` on the same run dir). 1, logged, when it did not write.
+# state_set_owned <state file> <run id> <key> <value> — state_set after looking that the file is there and
+# records <run id> (#4814 M4): it never makes a state that is gone, and does not write a state that records
+# another run. 1, logged, when it did not write. The look and the write are two steps: a run that makes the
+# state again between them (the same lock's next `up` after a `down` stopped the server, or an `up` under
+# another lock) can still get this value. That window is a known limit (#4906); its harm is the state's
+# content only.
 state_set_owned() {
     if [ -z "$2" ] || [ ! -f "$1" ] || [ "$(state_get "$1" run_id)" != "$2" ]; then
         log "${1:-the state} no longer records run ${2:-?}: $3 is not written there"
@@ -727,7 +730,8 @@ decide_codex_home() {
 }
 
 # write_shared_record <record file> [<run id>] — needs CH. Published whole (a temporary file moved in): a
-# reader never meets a record without its last line.
+# reader never meets a record without its last line. 1 when the record is not made (as a write that failed),
+# also when <record file> is not a file.
 write_shared_record() {
     local n tmp="$1.tmp.$$"
     {
@@ -743,9 +747,22 @@ write_shared_record() {
             printf 'OBSERVED  %s  %s\n' "$(sha_of "$n")" "$n"
         done
         [ -z "${2:-}" ] || printf 'RUN_ID  %s\n' "$2"
-    }>"$tmp" && mv -f "$tmp" "$1" && return 0
-    rm -f "$tmp"
-    return 1
+    }>"$tmp" || {
+        rm -f "$tmp"
+        return 1
+    }
+    mv -f "$tmp" "$1" || {
+        rm -f "$tmp"
+        return 1
+    }
+    # Judged after the move, by what it did (no look before it): something that is not a file at <record
+    # file> (a directory takes the temporary file in) is a record not made.
+    if [ ! -f "$1" ] || [ -e "$1/${tmp##*/}" ]; then
+        rm -f "$1/${tmp##*/}" 2>/dev/null
+        log "$1 is not a file: the shared-file record is not made there"
+        return 1
+    fi
+    return 0
 }
 
 # check_shared_record <record file> — 0 when nothing changed, 1 (with one
