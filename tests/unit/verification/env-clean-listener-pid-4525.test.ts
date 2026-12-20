@@ -23,7 +23,12 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { defineTableTest, type TableRow } from '../../helpers/table-test';
-import { diffEnvSnapshots, formatEnvCleanReport, type EnvCleanDiff } from '@/lib/verification/env-clean-gate';
+import {
+  diffEnvSnapshots,
+  evaluateEnvClean,
+  formatEnvCleanReport,
+  type EnvCleanDiff,
+} from '@/lib/verification/env-clean-gate';
 import {
   ENV_SNAPSHOT_VERSION,
   probeListeners,
@@ -37,6 +42,7 @@ import { envCleanItems } from '../../../scripts/orchestrate/wait-verify.mjs';
 import { envCleanItemsNote, envCleanShared } from '../../../scripts/orchestrate/run-log.mjs';
 import {
   OLD_BASELINE_NOTE,
+  UNOBSERVABLE,
   PID_A,
   PID_B,
   PID_C,
@@ -200,8 +206,12 @@ function fixture(row: RowId): { before: EnvEntry[]; after: EnvEntry[] } {
       };
     case '14':
       return { before: [entryWithMarks(KEY, NO_FIELD)], after: [entry(KEY, [noMark(PID_B)])] };
+    case '14u':
+      return { before: [entryWithMarks(KEY, NO_FIELD)], after: [entryWithMarks(KEY, [])] };
     case '15':
       return { before: [entryWithMarks(KEY, null)], after: [entry(KEY, [noMark(PID_B)])] };
+    case '15e':
+      return { before: [entryWithMarks(KEY, [])], after: [entry(KEY, [A, noMark(PID_B)])] };
     case '16':
       return {
         before: [entry(KEY, [noMark(-1)])],
@@ -209,6 +219,10 @@ function fixture(row: RowId): { before: EnvEntry[]; after: EnvEntry[] } {
       };
     case '17':
       return { before: [entry(KEY, [A])], after: [entryWithMarks(KEY, [])] };
+    case '17o':
+      return { before: [entry(KEY, [A])], after: [entryWithMarks(KEY, { pid: PID_A })] };
+    case '17p':
+      return { before: [entry(KEY, [A])], after: [entry(KEY, [noMark(-1)])] };
     case '18':
       return { before: [entry(KEY, [A])], after: [entryWithMarks(KEY, NO_FIELD)] };
     case '19':
@@ -256,6 +270,10 @@ defineTableTest<ListenerOutcome>({
       alike: [
         { value: '3', reason: 'the same pid set: a mark changing state adds no process (negative control)' },
         { value: '14', reason: 'an old baseline is compared by key as before; its note is held by its own test' },
+        {
+          value: '14u',
+          reason: 'an old baseline is compared by key whatever the current side holds (keeps the existing fixtures, design §5)',
+        },
         { value: '19', reason: 'a pid leaving a baseline key is out of scope (D3), as before' },
       ],
     },
@@ -308,18 +326,59 @@ describe('M1′: an unobservable pid set is not "the same" (#4525)', () => {
     for (const row of ['17', '18'] as const) {
       const { before, after } = fixture(row);
       const { diff, listeners, report } = judge(before, after);
+      const why = row === '17' ? 'no process recorded' : 'no marks recorded';
+      const reason = UNOBSERVABLE(KEY, why);
       expect(diff.status).toBe('unknown');
       expect(listeners.status).toBe('unknown');
-      expect(listeners.reason).toContain(KEY);
-      expect(report).toContain('  listeners UNKNOWN (');
+      expect(listeners.reason).toBe(reason);
+      expect(report.split('\n')).toContain(`  listeners UNKNOWN (CommandMate TCP listeners): ${reason}`);
     }
   });
 
-  it('a measured violation elsewhere in the probe still outranks the unobservable key', () => {
+  it('a measured violation elsewhere in the probe still outranks the unobservable key', async () => {
     const { before } = fixture('17');
-    const { diff, listeners } = judge(before, [entryWithMarks(KEY, []), entry('tcp/3999', [noMark(PID_C)])]);
+    const after = [entryWithMarks(KEY, []), entry('tcp/3999', [noMark(PID_C)])];
+    const { diff, listeners, report } = judge(before, after);
     expect(diff.status).toBe('violated');
     expect(listeners.added.map((change) => change.key)).toEqual(['tcp/3999']);
+    // (b) the violation's line and (c) the unobservable key's note, both whole.
+    const note = UNOBSERVABLE(KEY, 'no process recorded');
+    expect(listeners.pidNotes).toEqual([note]);
+    const lines = report.split('\n');
+    expect(lines).toContain(`    + tcp/3999 node pid=${PID_C} mark=no-mark [unattributed]`);
+    expect(lines).toContain(`    · ${note}`);
+    // (a) the gate's verdict: failed, not error.
+    const outcome = await evaluateEnvClean({
+      ...context(),
+      taskId: 'task-4525',
+      baseline: snapshot(before),
+      sources: ['test'],
+      isOtherWorktree: () => false,
+      readSessionKills: () => [],
+      capture: async () => snapshot(after),
+    });
+    expect(outcome.status).toBe('failed');
+    expect(outcome.exitCode).toBe(1);
+  });
+
+  it('an unknown probe still lists its notes and excused additions (#4525 r2)', () => {
+    const before = [entryWithMarks(KEY, NO_FIELD), entry('tcp/3999', [noMark(PID_A)])];
+    const after = [
+      entry(KEY, [noMark(PID_B)]),
+      entryWithMarks('tcp/3999', []),
+      entry('tcp/4000', [verifiedMark(PID_C)]),
+    ];
+    const { diff, listeners, report } = judge(before, after);
+    expect(diff.status).toBe('unknown');
+    expect(listeners.ignoredAdded.map((change) => change.key)).toEqual(['tcp/4000']);
+    const lines = report.split('\n');
+    expect(lines).toContain(
+      `  listeners UNKNOWN (CommandMate TCP listeners): ${UNOBSERVABLE('tcp/3999', 'no process recorded')}`
+    );
+    expect(lines).toContain(`    · ${OLD_BASELINE_NOTE(KEY)}`);
+    expect(lines).toContain('    ignored (attributed to another worktree): tcp/4000');
+    // A `·` line and the excused line are not items: wait-verify reads none from an unknown probe.
+    expect(envCleanItems(`GATE env-clean ERROR\n${report}\n`)).toEqual([]);
   });
 });
 

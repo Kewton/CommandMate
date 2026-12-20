@@ -12,9 +12,11 @@
  *   - The anchor of the judged entry is the first added pid's, never the baseline pid's (7′).
  *   - A pid set that cannot be observed is not "the same" (M1′): a baseline entry with no
  *     `marks` field (written before #4433) is compared by key as before (row 14; its note is
- *     held by a separate test, not here); a baseline whose marks are null or whose pid is not a
- *     number makes every current pid added (15, 16); a current entry whose marks are empty or
- *     missing makes the probe `unknown` (17, 18).
+ *     held by a separate test, not here), whatever the current side holds (14u: kept so the
+ *     existing fixtures keep their expectations, design §5); a baseline whose marks are null,
+ *     an empty list or whose pid is not a number makes every current pid added (15, 15e, 16);
+ *     a current entry whose marks are empty, missing, not a list or carry a pid that is not a
+ *     number makes the probe `unknown` (17, 18, 17o, 17p).
  *   - Pids that left a baseline key are out of scope (D3): row 19 stays clean.
  *
  * Every other probe of the row's snapshots is empty, so the diff's status is the listener's.
@@ -41,9 +43,13 @@ export const ROW_IDS = [
   '12',
   '13',
   '14',
+  '14u',
   '15',
+  '15e',
   '16',
   '17',
+  '17o',
+  '17p',
   '18',
   '19',
 ] as const;
@@ -109,9 +115,16 @@ const EXPECTED: Record<RowId, ListenerOutcome> = {
   '13': excused([PID_B, PID_C]),
   // M1′: what cannot be observed is not "the same".
   '14': NONE,
+  // 14u keeps the expectations of the existing fixtures (design §5): an old baseline is
+  // compared by key whatever the current side holds.
+  '14u': NONE,
   '15': violated([PID_B]),
+  // An empty baseline list knows no pid: every current pid is added.
+  '15e': violated([PID_A, PID_B]),
   '16': violated([PID_A, PID_B]),
   '17': UNKNOWN,
+  '17o': UNKNOWN,
+  '17p': UNKNOWN,
   '18': UNKNOWN,
   // D3: a pid leaving a baseline key is out of scope.
   '19': NONE,
@@ -128,3 +141,8 @@ export function listenerPidOracle(row: Record<string, unknown>): ListenerOutcome
  */
 export const OLD_BASELINE_NOTE = (key: string): string =>
   `${key}: pids not compared — the baseline predates #4433 and recorded no marks, so only the key was compared`;
+
+/** The listeners probe's reason (and, when another change made it violated, its note) for an unobservable key. */
+export const UNOBSERVABLE = (key: string, why: string): string =>
+  `current listener pids unobservable on a key the baseline had: ${key} (${why}) — ` +
+  'the processes on it cannot be compared with the baseline';

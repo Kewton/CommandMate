@@ -1696,6 +1696,25 @@ function describeTaskSession(taskSession: string | null | undefined): string {
   return taskSession;
 }
 
+/**
+ * The lines of a probe that is not violated: what was excused or noted, never
+ * a counted change. Shared by the clean and the unknown branch (#4525).
+ */
+function formatUncountedLines(probe: EnvProbeDiff): string[] {
+  return [
+    ...formatTaskSessionChanges(probe.taskSessionAdded),
+    ...formatRemovedByOtherServer(probe.removedByOtherServer),
+    ...formatRemovedByOtherRepository(probe.removedByOtherRepository),
+    ...formatRemovedExternal(probe.removedExternal),
+    ...formatRemovedStaleDemoVitest(probe.removedStaleDemoVitest),
+    ...formatIgnoredByConfig(probe.ignoredByConfig),
+    ...formatIgnoredBuiltIn(probe.ignoredBuiltIn),
+    ...formatIgnoredAttributed(probe.ignoredAdded),
+    ...formatChangedConfigNotes(probe.configNotes),
+    ...formatPidNotes(probe.pidNotes),
+  ];
+}
+
 /** Render a diff for `log_tail`. */
 export function formatEnvCleanReport(diff: EnvCleanDiff): string {
   const lines: string[] = [];
@@ -1703,6 +1722,9 @@ export function formatEnvCleanReport(diff: EnvCleanDiff): string {
     const label = ENV_PROBE_LABELS[probe.probeId];
     if (probe.status === 'unknown') {
       lines.push(`  ${probe.probeId} UNKNOWN (${label}): ${probe.reason ?? 'no reason recorded'}`);
+      // What was compared is still listed (#4525): a listeners probe can be
+      // unknown for one key while its other keys were excused or noted.
+      lines.push(...formatUncountedLines(probe));
       continue;
     }
     if (probe.status === 'clean') {
@@ -1711,16 +1733,7 @@ export function formatEnvCleanReport(diff: EnvCleanDiff): string {
           ? ` (${probe.ignoredAdded.length} addition(s) attributed to another worktree)`
           : '';
       lines.push(`  ${probe.probeId} clean (${label})${excused}`);
-      lines.push(...formatTaskSessionChanges(probe.taskSessionAdded));
-      lines.push(...formatRemovedByOtherServer(probe.removedByOtherServer));
-      lines.push(...formatRemovedByOtherRepository(probe.removedByOtherRepository));
-      lines.push(...formatRemovedExternal(probe.removedExternal));
-      lines.push(...formatRemovedStaleDemoVitest(probe.removedStaleDemoVitest));
-      lines.push(...formatIgnoredByConfig(probe.ignoredByConfig));
-      lines.push(...formatIgnoredBuiltIn(probe.ignoredBuiltIn));
-      lines.push(...formatIgnoredAttributed(probe.ignoredAdded));
-      lines.push(...formatChangedConfigNotes(probe.configNotes));
-      lines.push(...formatPidNotes(probe.pidNotes));
+      lines.push(...formatUncountedLines(probe));
       continue;
     }
     lines.push(

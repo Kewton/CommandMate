@@ -117,8 +117,13 @@ export interface EnvEntry {
    * `listeners` only (Issue #4433): one reading of the launch mark per process
    * listening on this key, in the order lsof listed them. The only evidence
    * that may excuse an added listener as another worktree's
-   * (`attributeListener` in env-clean-gate); never compared. Absent on
-   * snapshots written before #4433, which leaves such a listener judged.
+   * (`attributeListener` in env-clean-gate). Since #4525 `marks[].pid` is also
+   * what is compared on a key the baseline already had: a pid the baseline did
+   * not record is an added process, attributed by its own mark only. The rest
+   * of a mark is never compared. Absent on snapshots written before #4433,
+   * which leaves such a listener judged; a baseline without the field is
+   * compared by key only, and a current entry without it (or with no readable
+   * pid) makes the probe unknown on a key the baseline had.
    */
   marks?: EnvListenerMark[];
 }
@@ -713,10 +718,13 @@ function ok(entries: EnvEntry[]): EnvProbeResult {
 /**
  * CommandMate processes listening on a TCP port, keyed by port.
  *
- * Keyed by port rather than by pid so a plain restart is invisible: what the
- * gate is asked to notice is a port that stopped answering (the production
- * server was killed) or one that started and stayed (an isolated server was
- * left behind), not that a supervisor replaced a process.
+ * Keyed by port rather than by pid so a restart never reads as a port that
+ * stopped answering: the key stays, and only a port gone from the list is a
+ * removed one (the production server was killed). The pids on a port are
+ * still compared through `marks[].pid` (#4525): a pid the baseline did not
+ * record on a port it had — a restart included — is an added process, excused
+ * only by its own verified mark. A baseline written without marks is compared
+ * by port only.
  *
  * `lsof` failing makes the probe `unavailable` rather than empty, and so does
  * `ps`: without the process table there is no way to tell a CommandMate server
