@@ -855,3 +855,42 @@ describe('the lock and the sockets it guards are placed on one basis (#4814 M5)'
     expect({ rc: result.stdout.trim(), unknown: ledger.filter((line) => / unknown /.test(` ${line} `)).length }).toStrictEqual({ rc: 'rc=1', unknown: 1 });
   });
 });
+
+// ------------------------------------------------------------------ I-2: no entry without the guards
+
+/** The 1-based line of <at> in <text>. */
+function lineAt(text: string, at: number): number {
+  return text.slice(0, at).split('\n').length;
+}
+
+describe('every real entry of run-server.sh in this file goes through the sandbox guards (#4814 r2 I-2)', () => {
+  // The words are built here so that this scan does not find itself.
+  const pathName = ['RUN', 'SERVER'].join('_');
+  const helperName = ['guarded', 'Script'].join('');
+
+  it('no line runs run-server.sh by its path (bash <path> up / cleanup, execFile, an argv holding the path)', () => {
+    const src = fs.readFileSync(__filename, 'utf8');
+    const direct = [
+      new RegExp(`\\[\\s*${pathName}\\b`, 'g'), // spawn('bash', [<path>, 'up', …])
+      new RegExp(`execFile\\w*\\([^)]*(${pathName}|run-server)`, 'g'),
+      new RegExp(`bash\\s+[^\\n'"\`]*run-server\\.sh\\s+(up|down|cleanup)\\b`, 'g'),
+    ];
+    const found = direct.flatMap((re) => [...src.matchAll(re)].map((m) => `${lineAt(src, m.index ?? 0)}: ${m[0]}`));
+    expect(found).toStrictEqual([]);
+  });
+
+  it(`the path of run-server.sh is used once, in ${['guarded', 'Script'].join('')}, which installs the guards before any body`, () => {
+    const src = fs.readFileSync(__filename, 'utf8');
+    const uses = [...src.matchAll(new RegExp(`\\b${pathName}\\b`, 'g'))].map((m) => m.index ?? 0);
+    const definition = src.indexOf(`const ${pathName} = `) + 'const '.length;
+    const helperAt = src.indexOf(`function ${helperName}(`);
+    const helperEnd = helperAt < 0 ? -1 : src.indexOf('\n}\n', helperAt);
+    const helper = helperAt < 0 ? '' : src.slice(helperAt, helperEnd);
+    const outside = uses.filter((at) => at !== definition && !(at > helperAt && at < helperEnd)).map((at) => lineAt(src, at));
+    expect({
+      helper: helperAt >= 0 ? 'defined' : 'missing',
+      sourcesThenGuards: helper.indexOf(pathName) >= 0 && helper.indexOf('guards(') > helper.indexOf(pathName) ? 'yes' : 'no',
+      usesOutsideTheHelper: outside,
+    }).toStrictEqual({ helper: 'defined', sourcesThenGuards: 'yes', usesOutsideTheHelper: [] });
+  });
+});
