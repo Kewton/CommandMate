@@ -36,6 +36,7 @@ import {
   REAL_SHELL_TEST_TIMEOUT_MS,
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
+import { deadPid } from '@tests/helpers/dead-pid';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
@@ -56,6 +57,7 @@ server.listen(port, '127.0.0.1', () => {
 setInterval(() => {}, 1 << 30);
 `;
 const EXIT_JS = `process.exit(1);\n`;
+const IDLE_JS = `setInterval(() => {}, 1 << 30);\n`;
 
 let root: string;
 let runDir: string;
@@ -165,6 +167,40 @@ async function waitFor(check: () => boolean, ms = 10_000): Promise<boolean> {
 function listens(port: number, pid: number): boolean {
   const result = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' });
   return result.stdout.split('\n').includes(String(pid));
+}
+
+function startIdle(): number {
+  const child = spawn(process.execPath, ['-e', IDLE_JS], { stdio: 'ignore' });
+  children.push(child);
+  return child.pid!;
+}
+
+/** A hand-made leftover: a socket dir with its run-dir pointer and private tmux, and the state it names. */
+function craftLeftover(port: number, state: Record<string, string>): { sockDir: string; leftRunDir: string } {
+  const leftRunDir = path.join(root, 'left');
+  const sockDir = path.join(root, `cmuat-${port}-261205000000-4683`);
+  fs.mkdirSync(leftRunDir, { recursive: true });
+  fs.mkdirSync(sockDir, { mode: 0o700 });
+  fs.writeFileSync(path.join(sockDir, 'run-dir'), `${leftRunDir}\n`);
+  const fields = {
+    run_id: '261205000000-4683',
+    port: String(port),
+    run_dir: leftRunDir,
+    sock_dir: sockDir,
+    status: 'up',
+    ...state,
+  };
+  fs.writeFileSync(
+    path.join(leftRunDir, 'uat-run.state'),
+    Object.entries(fields).map(([key, value]) => `${key}=${value}\n`).join('')
+  );
+  const tmux = spawnSync('tmux', ['-S', path.join(sockDir, 'tmux.sock'), 'new-session', '-d', '-s', 'keepalive', 'sleep 600'], {
+    encoding: 'utf8',
+    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  });
+  assertSubprocessCompleted(tmux, 'tmux new-session');
+  expect(tmux.status, tmux.stderr).toBe(0);
+  return { sockDir, leftRunDir };
 }
 
 beforeEach(() => {
@@ -403,6 +439,52 @@ describe.skipIf(!HAS_TOOLS)('run-server.sh (Issue #3359)', () => {
     REAL_SHELL_TEST_TIMEOUT_MS
   );
 
+  it(
+    'cleanup keeps a leftover whose server_pid is dead but whose up_pid is alive',
+    async () => {
+      const port = await freePort();
+      const deadServer = deadPid();
+      const liveUp = startIdle();
+      const crafted = craftLeftover(port, {
+        server_pid: String(deadServer),
+        lock_token: `261205000000-4683-g${deadServer}`,
+        up_pid: String(liveUp),
+      });
+
+      const cleanup = runScript(['cleanup']);
+
+      expect(cleanup.status, cleanup.stderr).toBe(0);
+      expect(cleanup.stderr).toContain(`leftover kept (up_pid ${liveUp} is alive): ${crafted.sockDir}`);
+      expect(fs.existsSync(crafted.sockDir)).toBe(true);
+      const tmux = spawnSync('tmux', ['-S', path.join(crafted.sockDir, 'tmux.sock'), 'has-session'], { stdio: 'ignore' });
+      expect(tmux.status).toBe(0);
+      expect(stateOf(crafted.leftRunDir).status).toBe('up');
+    },
+    REAL_SHELL_TEST_TIMEOUT_MS
+  );
+
+  it(
+    'cleanup stops a leftover when both server_pid and up_pid are dead (negative control)',
+    async () => {
+      const port = await freePort();
+      const deadServer = deadPid();
+      const deadUp = deadPid();
+      const crafted = craftLeftover(port, {
+        server_pid: String(deadServer),
+        lock_token: `261205000000-4683-g${deadServer}`,
+        up_pid: String(deadUp),
+      });
+
+      const cleanup = runScript(['cleanup']);
+
+      expect(cleanup.status, cleanup.stderr).toBe(0);
+      expect(cleanup.stderr).toContain(`leftover stopped (every owner is gone): ${crafted.sockDir}`);
+      expect(fs.existsSync(crafted.sockDir)).toBe(false);
+      expect(stateOf(crafted.leftRunDir).status).toBe('cleaned');
+    },
+    REAL_SHELL_TEST_TIMEOUT_MS
+  );
+
   it('keeps the default socket path within the macOS 104-byte limit', () => {
     // /tmp/cmuat-<port>-<UTC yymmddHHMMSS>-<4 hex>/tmux.sock, widest port.
     const widest = `/tmp/cmuat-65535-261005123456-abcd/tmux.sock`;
@@ -477,5 +559,46 @@ describe('run-lock.sh (Issue #3359)', () => {
       timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
     });
     expect(result.stdout.trim()).toBe('/tmp/commandmate-run.lock');
+  });
+
+  it('takes the lock at run_lock_dir, not TMPDIR (only the prepared lock and queue paths reach the lock core)', () => {
+    const ta = path.join(root, 'ta');
+    const routed = path.join(root, 'routed.lock');
+    const routedQueue = path.join(root, 'routed.queue');
+    fs.mkdirSync(ta);
+    const env: NodeJS.ProcessEnv = { ...baseEnv(), TMPDIR: ta };
+    delete env.CM_RUN_LOCK_DIR;
+    delete env.CM_RUN_LOCK_TOKEN;
+    const script = [
+      `. '${RUN_LOCK}'`,
+      `run_lock_dir() { printf '%s\\n' '${routed}'; }`,
+      `EXPECTED_LOCK='${routed}'`,
+      `EXPECTED_QUEUE='${routedQueue}'`,
+      `guard_pair() { if [ "$1" != "$EXPECTED_LOCK" ]; then echo "OUTSIDE_SANDBOX:$1" >&2; exit 64; fi; if [ "$2" != "$EXPECTED_QUEUE" ]; then echo "OUTSIDE_SANDBOX:$2" >&2; exit 64; fi; }`,
+      `guard_lock() { if [ "$1" != "$EXPECTED_LOCK" ]; then echo "OUTSIDE_SANDBOX:$1" >&2; exit 64; fi; }`,
+      `eval "guard_real_lock_acquire_path() $(declare -f lock_acquire_path | sed 1d)"`,
+      `lock_acquire_path() { guard_pair "$1" "$2"; guard_real_lock_acquire_path "$@"; }`,
+      `eval "guard_real_lock_release_held() $(declare -f lock_release_held | sed 1d)"`,
+      `lock_release_held() { guard_lock "$1"; guard_real_lock_release_held "$@"; }`,
+      `eval "guard_real_lock_release_as_head() $(declare -f lock_release_as_head | sed 1d)"`,
+      `lock_release_as_head() { guard_pair "$1" "$2"; guard_real_lock_release_as_head "$@"; }`,
+      `if run_lock_acquire uat $$ routed-token '${runDir}'; then echo ACQUIRED; else echo "FAIL:$RUN_LOCK_ERROR"; exit 1; fi`,
+      `[ -d '${routed}' ] && [ -f '${routed}/owner' ] && echo LOCK_AT_ROUTED`,
+      `[ -e '${ta}/commandmate-run.lock' ] && echo LOCK_AT_TMPDIR || echo NO_TMPDIR_LOCK`,
+      `run_lock_release routed-token || { echo "RELEASE_FAILED:$RUN_LOCK_ERROR:$RUN_LOCK_RESULT"; exit 1; }`,
+      `[ -e '${routed}' ] && echo ROUTED_LEFT || echo ROUTED_GONE`,
+      '',
+    ].join('\n');
+    const result = spawnSync('bash', ['-c', script], {
+      env,
+      encoding: 'utf8',
+      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+    });
+    assertSubprocessCompleted(result, 'run_lock_acquire at run_lock_dir');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('ACQUIRED');
+    expect(result.stdout).toContain('LOCK_AT_ROUTED');
+    expect(result.stdout).toContain('NO_TMPDIR_LOCK');
+    expect(result.stdout).toContain('ROUTED_GONE');
   });
 });

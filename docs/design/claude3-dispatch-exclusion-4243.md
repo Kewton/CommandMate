@@ -57,7 +57,7 @@
 ### 1.4 既存のロック（`src/lib/agent-health/run-lock.ts`）
 
 - `mkdir` の原子性で 1 者だけが取る。`owner` に `pid=` `started_at=` `label=` `token=`。持ち主の pid が死んでいれば rename で退けて取り直す（`run-lock.ts:106-137`）
-- 置き場所は `$CM_RUN_LOCK_DIR` か `<os.tmpdir()>/commandmate-run.lock`（`run-lock.ts:56-60`）。UAT（`scripts/uat/run-lock.sh`）・`daily.sh`・`run.ts`（`scripts/agent-health/main.ts:226`）が**共有**する
+- 置き場所は `$CM_RUN_LOCK_DIR` か `<os.tmpdir()>/commandmate-run.lock`（#4734 以降は `/tmp/commandmate-run.lock` 固定）（`run-lock.ts:56-60`）。UAT（`scripts/uat/run-lock.sh`）・`daily.sh`・`run.ts`（`scripts/agent-health/main.ts:226`）が**共有**する
 - 期限は無く、生死は pid だけで決まる
 - **rename で退ける方式は、それだけでは排他の根拠にならない**（事前レビュー R4。静的な割込み例で、実再現は未確認）: A が古いと判断 → B が取り直す → A が B の生きたディレクトリを退避 → 空いた名前を C が取る。`run-lock.ts:126-133` は退避後に持ち主の変化を見つけても、C が既に作っていれば B を戻さない（`if (!fs.existsSync(dir))`）ので、B と C が両方「取った」と信じる。生きた持ち主の置き場を一時的に空けること自体が穴
 
