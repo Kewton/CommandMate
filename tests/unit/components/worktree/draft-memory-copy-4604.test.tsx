@@ -281,9 +281,8 @@ function blockAfter(src: string, start: RegExp): string {
  */
 const MEMORY_POINTS: Record<string, Record<string, number>> = {
   [MI]: {
-    // table-change: 書き点を 1 つの関数に集める注の意図に沿う。各 ref +1（#4877 INV-4'）
-    'retargetTagsRef.current =': 7,
-    'retargetUnknownRef.current =': 5,
+    'retargetTagsRef.current =': 6,
+    'retargetUnknownRef.current =': 4,
     'releasedUnknownRef.current.set': 1,
   },
   [LIB]: {
