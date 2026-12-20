@@ -561,9 +561,10 @@ describe('run-lock.sh (Issue #3359)', () => {
     expect(result.stdout.trim()).toBe('/tmp/commandmate-run.lock');
   });
 
-  it('takes the lock at run_lock_dir, not TMPDIR (paths outside the sandbox are refused)', () => {
+  it('takes the lock at run_lock_dir, not TMPDIR (only the prepared lock and queue paths reach the lock core)', () => {
     const ta = path.join(root, 'ta');
     const routed = path.join(root, 'routed.lock');
+    const routedQueue = path.join(root, 'routed.queue');
     fs.mkdirSync(ta);
     const env: NodeJS.ProcessEnv = { ...baseEnv(), TMPDIR: ta };
     delete env.CM_RUN_LOCK_DIR;
@@ -571,12 +572,16 @@ describe('run-lock.sh (Issue #3359)', () => {
     const script = [
       `. '${RUN_LOCK}'`,
       `run_lock_dir() { printf '%s\\n' '${routed}'; }`,
-      `SANDBOX='${root}'`,
-      `guard_in_sandbox() { case "$1" in "$SANDBOX"/*) ;; *) echo "OUTSIDE_SANDBOX:$1" >&2; exit 64 ;; esac; }`,
+      `EXPECTED_LOCK='${routed}'`,
+      `EXPECTED_QUEUE='${routedQueue}'`,
+      `guard_pair() { if [ "$1" != "$EXPECTED_LOCK" ]; then echo "OUTSIDE_SANDBOX:$1" >&2; exit 64; fi; if [ "$2" != "$EXPECTED_QUEUE" ]; then echo "OUTSIDE_SANDBOX:$2" >&2; exit 64; fi; }`,
+      `guard_lock() { if [ "$1" != "$EXPECTED_LOCK" ]; then echo "OUTSIDE_SANDBOX:$1" >&2; exit 64; fi; }`,
       `eval "guard_real_lock_acquire_path() $(declare -f lock_acquire_path | sed 1d)"`,
-      `lock_acquire_path() { guard_in_sandbox "$1"; guard_real_lock_acquire_path "$@"; }`,
+      `lock_acquire_path() { guard_pair "$1" "$2"; guard_real_lock_acquire_path "$@"; }`,
       `eval "guard_real_lock_release_held() $(declare -f lock_release_held | sed 1d)"`,
-      `lock_release_held() { guard_in_sandbox "$1"; guard_real_lock_release_held "$@"; }`,
+      `lock_release_held() { guard_lock "$1"; guard_real_lock_release_held "$@"; }`,
+      `eval "guard_real_lock_release_as_head() $(declare -f lock_release_as_head | sed 1d)"`,
+      `lock_release_as_head() { guard_pair "$1" "$2"; guard_real_lock_release_as_head "$@"; }`,
       `if run_lock_acquire uat $$ routed-token '${runDir}'; then echo ACQUIRED; else echo "FAIL:$RUN_LOCK_ERROR"; exit 1; fi`,
       `[ -d '${routed}' ] && [ -f '${routed}/owner' ] && echo LOCK_AT_ROUTED`,
       `[ -e '${ta}/commandmate-run.lock' ] && echo LOCK_AT_TMPDIR || echo NO_TMPDIR_LOCK`,
