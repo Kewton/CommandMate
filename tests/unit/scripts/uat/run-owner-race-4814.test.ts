@@ -48,6 +48,8 @@
  * HOME, CODEX_HOME and CM_DB_PATH inside the sandbox).
  * The real /tmp lock, its queue, /tmp/cmuat-*, the user's tmux and port 3000 are never touched. Every
  * process started here is killed in afterEach.
+ * The record's place (rows rec-*): something swapped in between write_shared_record's look and its mv is a
+ * deliberate swap with the same user's rights, out of scope; the rows put what they put before `up` starts.
  *
  * Skipped where tmux or lsof is absent.
  *
@@ -58,6 +60,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { defineTableTest, type TableRow } from '../../../helpers/table-test';
@@ -521,9 +524,8 @@ function down(runDir: string, lock: 'a' | 'b', plan: DownPlan = {}): Ran & { sna
     '}',
     plan.preamble ?? ':',
     `RUN_DIR=${shq(runDir)}`,
-    'cmd_down',
   ].join('\n');
-  const ran = sourced(body, baseEnv(lock, plan.fault ? { CM_VERIFY_TEST_OBS_FAULT: plan.fault } : {}));
+  const ran = sourced(`${body}\ncmd_down`, baseEnv(lock, plan.fault ? { CM_VERIFY_TEST_OBS_FAULT: plan.fault } : {}));
   return { ...ran, snap: readStateFile(snap) };
 }
 
@@ -701,11 +703,36 @@ async function row(name: string): Promise<Outcome> {
         status: readState(runDir).status,
         lock: present(lockPath('a')),
         looks: fs.existsSync(count) ? Number(fs.readFileSync(count, 'utf8').trim()) >= 2 ? 'again' : 'once' : 'none',
+        firstLook: d.stderr.includes('not at the recorded') ? 'refused' : 'passed',
+        refusalsOnTheLookAgain: d.stderr.split('\n').filter((line) => line.includes('no longer started at the recorded')).length,
       };
     }
     case 'u-alive':
     case 'u-ended':
       return lstartUnreadable(runDir, name);
+    case 'rec-dir-items':
+    case 'rec-fifo': {
+      // The record's place holds a directory with an item of the temporary file's name (`<record>.tmp.<the up
+      // shell's $$>`, made in the same shell) and one other item / a FIFO: refused before anything is written.
+      const rec = path.join(runDir, 'codex-shared.sha256');
+      const prepare =
+        name === 'rec-fifo'
+          ? `mkdir -p ${shq(runDir)} && mkfifo ${shq(rec)}`
+          : `mkdir -p ${shq(rec)} && printf 'a' > ${shq(rec)}/codex-shared.sha256.tmp.$$ && printf 'b' > ${shq(rec)}/other`;
+      const up = runGuarded(`${prepare} || exit 9\nmain up --port ${await freePort()} --run-dir ${shq(runDir)}`, baseEnv('a'), 'up (record place not a file)');
+      const s = readState(runDir);
+      if (Number(s.server_pid) > 0) realServers.push(Number(s.server_pid));
+      const out: Outcome = { exit: up.status, server: s.server_pid ? 'started' : 'none', status: s.status ?? 'absent', lock: present(lockPath('a')) };
+      if (name === 'rec-fifo') {
+        out.place = fs.lstatSync(rec).isFIFO() ? 'fifo' : fs.lstatSync(rec).isFile() ? 'file' : 'other';
+      } else {
+        const items = fs.readdirSync(rec).sort();
+        const read = (item: string): string => fs.readFileSync(path.join(rec, item), 'utf8');
+        const same = items.length === 2 && /^codex-shared\.sha256\.tmp\.\d+$/.test(items[0]) && read(items[0]) === 'a' && items[1] === 'other' && read(items[1]) === 'b';
+        out.items = same ? 'as-before' : `changed: ${items.join(',')}`;
+      }
+      return out;
+    }
     case 'rec-dir': {
       // Something that is not a file stands where the shared-file record goes: `up` fails, it does not go on
       // without its record (r3 4-1).
@@ -1244,37 +1271,78 @@ function codeOnly(src: string): string {
 /** The script's name, built so that this file holds it once (its definition). */
 const SCRIPT_WORD = ['run', 'server'].join('-');
 
-/** The places in <src>'s code that spell run-server.sh's path (a whole literal ending in it, or the name cut up). */
-function pathSpellings(src: string): string[] {
-  const code = codeOnly(src);
-  const res = [
-    new RegExp(`(['"\`])[^'"\`\\s]*${SCRIPT_WORD}\\.sh\\1`, 'g'),
-    new RegExp(`(['"\`])run-\\1\\s*\\+`, 'g'),
-    new RegExp(`(['"\`])server\\.sh\\1`, 'g'),
-  ];
-  return res.flatMap((re) => [...code.matchAll(re)].map((m) => m[0]));
+/** A literal's text (a template's parts joined by ${}), or null for a node that is not a string literal. */
+function literalText(node: ts.Node): string | null {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  if (ts.isTemplateExpression(node)) return [node.head.text, ...node.templateSpans.map((span) => span.literal.text)].join('${}');
+  return null;
 }
 
-const HELPER_CALL = new RegExp(`\\b(${['run', 'Guarded'].join('')}|${['spawn', 'Guarded'].join('')}|${['guarded', 'Script'].join('')})\\(`, 'g');
+/** The name a call is made by: describe for describe.skipIf(…)(…), runGuarded for runGuarded(…). */
+function calleeName(expr: ts.Expression): string {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr) || ts.isCallExpression(expr)) return calleeName(expr.expression);
+  return '';
+}
 
-/** The `main up / down / cleanup` in <src>'s code that are not inside the arguments of a guarded helper. */
-function entriesOutsideHelpers(src: string): string[] {
+/** A name tag: a test's name, a table's name, a label given to runGuarded / assertSubprocessCompleted. */
+function isNameTag(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (ts.isPropertyAssignment(parent) && parent.initializer === node && parent.name.getText() === 'name') return true;
+  if (!ts.isCallExpression(parent)) return false;
+  const at = parent.arguments.indexOf(node as ts.Expression);
+  const callee = calleeName(parent.expression);
+  if ((callee === 'describe' || callee === 'it') && at === 0) return true;
+  if (callee === ['run', 'Guarded'].join('') && at === 2) return true;
+  return callee === 'assertSubprocessCompleted' && at === 1;
+}
+
+/** Every string literal of <src> (comments are not literals) with its node, name tags left out. */
+function codeLiterals(src: string): { text: string; node: ts.Node; line: number }[] {
+  const file = ts.createSourceFile('scan.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const out: { text: string; node: ts.Node; line: number }[] = [];
+  const visit = (node: ts.Node): void => {
+    const text = literalText(node);
+    if (text !== null) {
+      if (!isNameTag(node)) out.push({ text, node, line: file.getLineAndCharacterOfPosition(node.getStart()).line + 1 });
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return out;
+}
+
+/** The places in <src>'s code that spell run-server.sh's path: a literal holding it (name tags aside), or the name cut up. */
+function pathSpellings(src: string): string[] {
   const code = codeOnly(src);
-  const calls = [...code.matchAll(HELPER_CALL)].map((m) => (m.index ?? 0) + m[0].length - 1);
+  const cut = [new RegExp(`(['"\`])run-\\1\\s*\\+`, 'g'), new RegExp(`(['"\`])server\\.sh\\1`, 'g')];
+  return [
+    ...codeLiterals(src).filter((l) => l.text.includes(`${SCRIPT_WORD}.sh`)).map((l) => `${l.line}: ${l.text}`),
+    ...cut.flatMap((re) => [...code.matchAll(re)].map((m) => m[0])),
+  ];
+}
+
+const HELPERS = new Set([['run', 'Guarded'].join(''), ['spawn', 'Guarded'].join(''), ['guarded', 'Script'].join(''), 'sourced']);
+const ENTRY = new RegExp(`\\b${'main'} (up|down|cleanup)\\b|\\b${'cmd'}_(up|down|cleanup)\\b|(^|[\\s;&|(])(\\.|source)\\s+\\S*${SCRIPT_WORD}`);
+
+/** The entries (main / cmd_ with up, down or cleanup, or a source of run-server.sh) in a literal not inside a guarded helper's arguments. */
+function entriesOutsideHelpers(src: string): string[] {
   const out: string[] = [];
-  for (const m of code.matchAll(new RegExp(`\\b${'main'} (up|down|cleanup)\\b`, 'g'))) {
-    const at = m.index ?? 0;
-    const inside = calls.some((open) => {
-      if (open > at) return false;
-      let depth = 0;
-      for (let i = open; i < at; i++) {
-        if (code[i] === '(') depth++;
-        else if (code[i] === ')') depth--;
-        if (depth === 0) return false;
+  for (const literal of codeLiterals(src)) {
+    const m = ENTRY.exec(literal.text);
+    if (!m) continue;
+    let node: ts.Node = literal.node;
+    let inside = false;
+    while (node.parent) {
+      const parent = node.parent;
+      if (ts.isCallExpression(parent) && HELPERS.has(calleeName(parent.expression)) && parent.arguments.some((arg) => arg === node)) {
+        inside = true;
+        break;
       }
-      return depth > 0;
-    });
-    if (!inside) out.push(`${lineAt(code, at)}: ${m[0]}`);
+      node = parent;
+    }
+    if (!inside) out.push(`${literal.line}: ${m[0].trim()}`);
   }
   return out;
 }
@@ -1316,6 +1384,17 @@ describe('the scans of I-2, made stricter (#4814 r3 4-2)', () => {
     expect(entriesOutsideHelpers(`${src}\nspawnSync('bash', ['-c', ${q}${entry} --port 1${q}]);\n`).length).toBe(1);
     expect(src.includes('guards(opts), body]')).toBe(true);
     expect(guardedOrderProblems(src.replace('guards(opts), body]', 'body, guards(opts)]')).length).toBe(1);
+  });
+
+  it('negative controls (r4): a function that sources run-server.sh and runs cmd_down / cmd_up outside the helpers is found', () => {
+    const q = "'";
+    const dot = `${q}. scripts/uat/${SCRIPT_WORD}.sh; ${['cmd', 'down'].join('_')}${q}`;
+    const source = `${q}source scripts/uat/${SCRIPT_WORD}.sh && RUN_DIR=x ${['cmd', 'up'].join('_')}${q}`;
+    const injected = `${src}\nfunction injected(): void {\n  spawnSync('bash', ['-c', ${dot}]);\n  spawnSync('bash', ['-c', ${source}]);\n}\n`;
+    expect(entriesOutsideHelpers(injected).length).toBe(2);
+    expect(pathSpellings(injected).length).toBe(3);
+    const cmdOnly = `${src}\nspawnSync('bash', ['-c', ${q}${['cmd', 'cleanup'].join('_')}${q}]);\n`;
+    expect(entriesOutsideHelpers(cmdOnly).length).toBe(1);
   });
 
   it('negative control: a run dir without child-env.json is not taken for a sandboxed child', () => {

@@ -48,7 +48,7 @@ export type Outcome = Record<string, string | number>;
  * of the older form) and 7n (the same lock's next `up` between the stop and the writes: a known limit).
  * r3b adds: 6k (the look again just before down's signal sees another start time) and u-alive / u-ended (`up`
  * cannot read its child's start time: the child is not signalled); r3 4-1 adds rec-dir (the record's place
- * holds a directory).
+ * holds a directory); r4 adds rec-dir-items and rec-fifo (refused before the temporary file and the mv).
  */
 export const ROW_VALUES: readonly string[] = [
   '1',
@@ -71,6 +71,8 @@ export const ROW_VALUES: readonly string[] = [
   'u-alive',
   'u-ended',
   'rec-dir',
+  'rec-dir-items',
+  'rec-fifo',
   '7',
   '7u',
   '7k',
@@ -179,7 +181,8 @@ export function ownerRaceOracle(row: Record<string, unknown>): Outcome {
     case '6k':
       // The look again just before the signal sees another start time: nothing is sent, the server lives, the
       // lock stays, down refuses (r3b).
-      return { exit: 1, server: 'alive', status: 'stop-refused', lock: 'present', looks: 'again' };
+      // The first look passed on the real time (no refusal of it); the one refusal is the look again's (r4).
+      return { exit: 1, server: 'alive', status: 'stop-refused', lock: 'present', looks: 'again', firstLook: 'passed', refusalsOnTheLookAgain: 1 };
     case 'u-alive':
       // up cannot read its child's start time: no KILL; it fails before go, and the child, never given go,
       // withdraws by itself once up is gone (r3b §1). The lock is released.
@@ -190,6 +193,13 @@ export function ownerRaceOracle(row: Record<string, unknown>): Outcome {
     case 'rec-dir':
       // The record's place holds a directory: the record is not made, `up` fails before its server (r3 4-1).
       return { exit: 1, server: 'none', recordInside: 'absent', status: 'failed', lock: 'absent' };
+    case 'rec-dir-items':
+      // A directory with an item of the temporary file's name and another: refused before anything is written,
+      // its items as they were, byte for byte (r4).
+      return { exit: 1, server: 'none', status: 'failed', lock: 'absent', items: 'as-before' };
+    case 'rec-fifo':
+      // A FIFO: refused before anything is written, the FIFO left a FIFO (r4).
+      return { exit: 1, server: 'none', status: 'failed', lock: 'absent', place: 'fifo' };
     case '7n':
       // Known limit (r2 §0), in the order made here: O writes nothing into N's state, compares no record of N,
       // and its release answers kept (exit 1); N's server, lock, socket dir and tmux are N's.
