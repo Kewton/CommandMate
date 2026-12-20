@@ -335,7 +335,7 @@ CommandMate 本体のリポジトリを CommandMate 自身で開発したとき�
 |---|---|---|
 | `src/` の TypeScript / TSX | 1,788 ファイル・468,652 行 | `v0.55.0` タグ。空行・コメントも数えた物理行 |
 | テスト | 3,223 ファイル・59,177 試験 | `v0.54.0` の #4488 の変更前に `tests/unit` + `tests/integration` を数えた値。`v0.55.0` の数ではなく、E2E は含まない |
-| PR の CI | Lint（ESLint と `shellcheck`）・Type Check・Unit Tests（4 shard）・Integration Tests・E2E Tests（Playwright、2 shard）・Build・Security Audit | `.github/workflows/ci-pr.yml`（`v0.55.0` タグ） |
+| PR の CI | Lint（ESLint と `shellcheck`）・Type Check・Unit Tests（4 shard）・Integration Tests・E2E Tests（Playwright、3 shard）・Build・Security Audit | `.github/workflows/ci-pr.yml`（#4897 以降の develop） |
 
 as observed（実測した範囲）: 1 つのリポジトリでの記録。測った版は表の右の列のとおりで、ほかのリポジトリの規模の主張には広げない。
 
