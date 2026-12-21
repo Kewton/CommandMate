@@ -1,11 +1,13 @@
 /**
- * [Issue #4691] CI runs the unit suite as six shards, and merge-pr waits for those six.
+ * [Issue #4691] CI runs the unit suite as eight shards, and merge-pr waits for those eight.
  *
  * The number is written in four places — the job's name, its matrix, `--shard`, and
  * LAST_REQUIRED_CHECKS in merge-pr.mjs. Changing only some of them either drops tests from CI
  * without a red (a matrix short of the denominator) or makes merge-pr wait for a check that never
  * registers. The tables read the real ci-pr.yml and merge-pr.mjs; the expectations are written by
  * hand in `unit-shards-4691.oracle.ts`.
+ *
+ * The same change moved every job to GitHub's runners, on two pinned images, so the runner of every job is read too.
  *
  * Which files a shard runs is asked of vitest's own `BaseSequencer.shard()`, not copied here.
  *
@@ -23,14 +25,17 @@ import {
   AGGREGATE_RESULTS,
   LAYOUT_PARTS,
   ORACLE_SHARDS,
+  RUNNER_LAYOUTS,
   SHARD_STATES,
   SPLIT_LAYOUTS,
   aggregateOracle,
   layoutOracle,
   oneShardOracle,
+  runnerOracle,
   splitOracle,
   versionsOracle,
   type LayoutPart,
+  type RunnerLayout,
   type ShardState,
   type SplitLayout,
 } from './unit-shards-4691.oracle';
@@ -46,7 +51,8 @@ interface Job {
   name?: string;
   needs?: unknown;
   if?: string;
-  'runs-on'?: string;
+  'runs-on'?: unknown;
+  container?: unknown;
   'timeout-minutes'?: number;
   strategy?: { 'fail-fast'?: boolean; matrix?: Record<string, unknown[]> };
   steps?: Step[];
@@ -88,7 +94,6 @@ function observeLayout(part: LayoutPart): unknown {
     case 'unit job settings':
       return {
         timeoutMinutes: unitJob['timeout-minutes'],
-        runsOn: unitJob['runs-on'],
         failFast: unitJob.strategy?.['fail-fast'],
         nodeOptions: unitStep?.env?.NODE_OPTIONS,
       };
@@ -108,6 +113,31 @@ function observeLayout(part: LayoutPart): unknown {
   }
 }
 
+/** The `runs-on` ci-pr.yml used from #1863 until #4691. */
+const OLD_RUNS_ON =
+  "${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}";
+
+function observeRunners(layout: RunnerLayout): unknown {
+  const moved: Partial<Record<RunnerLayout, [id: string, runsOn: string]>> = {
+    'build on ubuntu-latest': ['build', 'ubuntu-latest'],
+    'build on the old expression': ['build', OLD_RUNS_ON],
+    'container job on arm': ['legacy-tmux-readmode', 'ubuntu-24.04-arm'],
+  };
+  const [movedId, movedTo] = moved[layout] ?? [];
+  const runners = (layout === 'no jobs' ? [] : Object.entries(jobs)).map(([id, job]) => ({
+    id,
+    container: job.container !== undefined,
+    runsOn: id === movedId ? movedTo : job['runs-on'],
+  }));
+  const idsWhere = (keep: (runner: (typeof runners)[number]) => boolean) => runners.filter(keep).map(({ id }) => id);
+  return {
+    someJobOnArm: runners.some(({ runsOn }) => runsOn === 'ubuntu-24.04-arm'),
+    onX64: idsWhere(({ runsOn }) => runsOn === 'ubuntu-24.04'),
+    onNeither: idsWhere(({ runsOn }) => runsOn !== 'ubuntu-24.04' && runsOn !== 'ubuntu-24.04-arm'),
+    containerOffX64: idsWhere(({ container, runsOn }) => container && runsOn !== 'ubuntu-24.04'),
+  };
+}
+
 /** Every tracked file `vitest run tests/unit` collects (vitest's default `include`). */
 function unitTestFiles(): string[] {
   return execFileSync('git', ['ls-files', '-z', '--', 'tests/unit'], { cwd: REPO, encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024 })
@@ -121,7 +151,7 @@ async function observeSplit(layout: SplitLayout): Promise<unknown> {
   const matrix = (unitJob.strategy?.matrix?.shard ?? []) as number[];
   const indexes = {
     workflow: matrix,
-    'matrix without 6': matrix.filter((index) => index !== 6),
+    'matrix without 8': matrix.filter((index) => index !== 8),
     'matrix with 5 twice': [...matrix, 5],
   }[layout];
 
@@ -144,7 +174,7 @@ async function observeSplit(layout: SplitLayout): Promise<unknown> {
 }
 
 function observeOneShard(shard: number, state: ShardState): unknown {
-  const name = `Unit Tests (shard ${shard}/6)`;
+  const name = `Unit Tests (shard ${shard}/8)`;
   const checks = workflowNames()
     .filter((registered) => !(state === 'unregistered' && registered === name))
     .map((registered) => ({ name: registered, bucket: registered === name ? state : 'pass' }));
@@ -153,10 +183,17 @@ function observeOneShard(shard: number, state: ShardState): unknown {
 }
 
 defineTableTest<unknown>({
-  name: 'the unit suite is six shards wherever the number is written (#4691)',
+  name: 'the unit suite is eight shards wherever the number is written (#4691)',
   axes: { part: { values: LAYOUT_PARTS, neutral: 'job name' } },
   oracle: layoutOracle,
   run: (row) => observeLayout(row.part as LayoutPart),
+});
+
+defineTableTest<unknown>({
+  name: "every job of ci-pr.yml runs on one of two pinned GitHub images (#4691)",
+  axes: { layout: { values: RUNNER_LAYOUTS, neutral: 'workflow' } },
+  oracle: runnerOracle,
+  run: (row) => observeRunners(row.layout as RunnerLayout),
 });
 
 defineTableTest<unknown>({
@@ -182,8 +219,8 @@ defineTableTest<unknown>({
 defineTableTest<unknown>({
   name: 'an old merge-pr on the new CI, and a new one on the old CI, wait rather than merge (#4691)',
   axes: {
-    required: { values: ['six', 'four'], neutral: 'six' },
-    registered: { values: ['six', 'four'], neutral: 'six' },
+    required: { values: ['eight', 'four'], neutral: 'eight' },
+    registered: { values: ['eight', 'four'], neutral: 'eight' },
   },
   oracle: versionsOracle,
   run: (row) => {

@@ -14,6 +14,10 @@
  * `concurrency`, so 32 of 285 PR runs over W35-W36 were still occupying runners
  * for a commit that had already been superseded.
  *
+ * Since #4691 every job is GitHub-hosted again. The condition stays in the
+ * workflow, and both of its sides are still checked here, so a job that moves back
+ * to a self-hosted runner does not bring the slow restore with it.
+ *
  * ## Why a test rather than a comment
  *
  * Both fixes live in a GitHub Actions expression, and an expression is the one
@@ -301,15 +305,13 @@ function readWorkflow(file: string): Workflow {
 const ciWorkflow = readWorkflow(CI_WORKFLOW);
 
 /**
- * Every `actions/setup-node` step of a job that can land on a self-hosted
- * runner. `runs-on` here is itself an expression (fork PRs fall back to
- * `ubuntu-latest`), so the test for "can be self-hosted" is whether the literal
- * appears in it at all — a job pinned to `ubuntu-latest` is genuinely outside
- * this rule and may keep its cache.
+ * Every `actions/setup-node` step of the workflow, whatever its job's `runs-on`.
+ * It used to pick the jobs whose `runs-on` named `self-hosted`; none does since
+ * #4691, and the rule is about the `cache:` input, which must be right on either
+ * kind of runner.
  */
-function selfHostedSetupNodeSteps(): Array<{ jobId: string; step: WorkflowStep }> {
+function setupNodeSteps(): Array<{ jobId: string; step: WorkflowStep }> {
   return Object.entries(ciWorkflow.jobs ?? {}).flatMap(([jobId, job]) => {
-    if (!JSON.stringify(job['runs-on'] ?? '').includes('self-hosted')) return [];
     return (job.steps ?? [])
       .filter((step) => (step.uses ?? '').startsWith('actions/setup-node'))
       .map((step) => ({ jobId, step }));
@@ -365,7 +367,7 @@ describe('evaluator behaviour (positive control for everything below)', () => {
 });
 
 describe(`${CI_WORKFLOW}: npm cache is conditioned on the runner (Issue #2329)`, () => {
-  const steps = selfHostedSetupNodeSteps();
+  const steps = setupNodeSteps();
 
   // Anti-vacuity: if the parse, the filter or the job list ever comes back
   // empty, every assertion below passes over nothing.
