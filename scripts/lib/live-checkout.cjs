@@ -22,7 +22,9 @@
  * | neither can be read | refused; the set is the word `unverified` |
  *
  * Not seen: `NODE_ENV=production npx tsx server.ts`, PM2's cluster mode, a server outside the container
- * that builds, and on macOS a node whose own path holds a space (`ps` joins the words with spaces).
+ * that builds, and on macOS, where `ps` joins the words with spaces, a node whose own path holds a space
+ * or, after node's options, an absolute script whose path holds one. Nor a server that another start
+ * brings up from this checkout after the check: two starts at once are not serialised.
  */
 
 'use strict';
@@ -35,8 +37,13 @@ const { isMainThread } = require('node:worker_threads');
 const SERVER_SCRIPT = 'dist/server/server.js';
 /** The caller's "yes, over these": equal to the set of PIDs in the refusal, or it does nothing. */
 const OVERRIDE_ENV = 'CM_BUILD_OVER_LIVE_PID';
-/** `<pid>:<checkout>` of the build that passed: Next loads the config again in its child processes. */
+/**
+ * `<pid>@<start>:<checkout>` of the build that passed: Next loads the config again in its child processes.
+ * The start tells the build from a later process with the same PID.
+ */
 const PASSED_ENV = 'CM_LIVE_CHECKOUT_PASSED';
+/** The PIDs whose override build-and-start.sh's first check already told about: its later checks do not repeat the line. */
+const TOLD_ENV = 'CM_LIVE_CHECKOUT_TOLD';
 /** The value of the set when not one PID could be named. */
 const UNVERIFIED = 'unverified';
 const READ_TIMEOUT_MS = 10_000;
@@ -108,7 +115,8 @@ function runsServer(words) {
   if (!words[1].startsWith('-')) return isServerScript(words[1]);
   let isHeavyRow;
   try {
-    // An ES module: require() loads it on Node 22.12 and later.
+    // An ES module: require() loads it on Node 22.12 and later. Before that it throws, and a server
+    // started with options is refused as "could not be ruled out"; one without options never gets here.
     ({ isHeavyRow } = require('../orchestrate/heavy-runs.mjs'));
   } catch {
     return null;
@@ -145,6 +153,17 @@ function rowsFromProc(io) {
   return rows;
 }
 
+/**
+ * The words of a `ps` line. `node /a b/dist/server/server.js` arrives as three: with no option before it,
+ * an absolute script is the rest of the line, unless a later word is a path of its own.
+ */
+function wordsOfPsLine(text) {
+  const words = text.trim().split(/\s+/);
+  const script = words.slice(1).join(' ');
+  const isOnePath = script.startsWith('/') && !script.includes(' /') && script.endsWith(`/${SERVER_SCRIPT}`);
+  return isOnePath ? [words[0], script] : words;
+}
+
 /** @returns {{ rows: { pid: number, words: string[] }[] } | { missing: true } | { failed: string }} */
 function readProcesses(io) {
   const proc = io.platform === 'linux' ? rowsFromProc(io) : null;
@@ -156,7 +175,7 @@ function readProcesses(io) {
   const rows = [];
   for (const line of out.stdout.split('\n')) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-    if (match) rows.push({ pid: Number(match[1]), words: match[2].trim().split(/\s+/) });
+    if (match) rows.push({ pid: Number(match[1]), words: wordsOfPsLine(match[2]) });
   }
   return rows.length > 0 ? { rows } : { failed: 'ps: no output' };
 }
@@ -287,19 +306,21 @@ function refusalText(judgement, checkout) {
   return `ERROR: ${head} Next.js was not started, because it would replace the files that server is serving.`;
 }
 
-/** The override holds only when it names exactly the PIDs seen now. */
-function isOverridden(io, judgement) {
-  const given = new Set((io.env[OVERRIDE_ENV] ?? '').split(',').map((word) => word.trim()));
+/** Whether the variable names exactly the PIDs seen now. */
+function namesExactly(io, variable, judgement) {
+  const given = new Set((io.env[variable] ?? '').split(',').map((word) => word.trim()));
   const seen = nameSet(judgement);
   return given.size === seen.length && seen.every((name) => given.has(name));
 }
+
+const isOverridden = (io, judgement) => namesExactly(io, OVERRIDE_ENV, judgement);
 
 /** @returns {string | null} the refusal, or null to go on (having said what there is to say) */
 function settle(io, judgement, checkout) {
   if (judgement.warning) io.warn(judgement.warning);
   if (judgement.state === 'clear') return null;
   if (!isOverridden(io, judgement)) return refusalText(judgement, checkout);
-  io.warn(`WARNING: ${OVERRIDE_ENV}=${nameSet(judgement).join(',')} was given, so this goes on over a server using this checkout (${checkout}).`);
+  if (!namesExactly(io, TOLD_ENV, judgement)) io.warn(`WARNING: ${OVERRIDE_ENV}=${nameSet(judgement).join(',')} was given, so this goes on over a server using this checkout (${checkout}).`);
   return null;
 }
 
@@ -319,6 +340,20 @@ function parentOf(io, pid) {
   return out.errorCode || out.status !== 0 ? NaN : Number(out.stdout.trim());
 }
 
+/** When a process began, as the machine writes it; null when that cannot be read. */
+function startOf(io, pid) {
+  if (io.platform === 'linux') {
+    try {
+      // Field 22. The second, the name in parentheses, may hold spaces and parentheses itself.
+      return io.readFile(`/proc/${pid}/stat`).replace(/^.*\)\s+/s, '').split(/\s+/)[19] || null;
+    } catch {
+      return null;
+    }
+  }
+  const out = io.run('ps', ['-o', 'lstart=', '-p', String(pid)]);
+  return out.errorCode || out.status !== 0 ? null : out.stdout.trim().replace(/\s+/g, ' ') || null;
+}
+
 function isAncestor(io, ancestor) {
   const seen = new Set();
   for (let pid = io.ppid; pid > 0 && !seen.has(pid); pid = parentOf(io, pid)) {
@@ -334,11 +369,13 @@ let passedHere = null;
 /** Whether the build this process belongs to has passed. A mark from anywhere else means checking again. */
 function hasPassed(io, checkout) {
   const mark = io.env[PASSED_ENV];
-  const match = /^(\d+):(.*)$/s.exec(mark ?? '');
-  if (!match || match[2] !== checkout) return false;
+  const match = /^(\d+)@([^/]*):(\/.*)$/s.exec(mark ?? '');
+  if (!match || match[3] !== checkout) return false;
   const pid = Number(match[1]);
-  if (pid === io.pid) return mark === passedHere || !io.isMainThread;
-  return isAncestor(io, pid);
+  if (pid === io.pid && mark === passedHere) return true;
+  const mayBeOurs = pid === io.pid ? !io.isMainThread : isAncestor(io, pid);
+  // A start that could not be read, then or now, proves nothing.
+  return mayBeOurs && match[2] !== '' && match[2] === startOf(io, pid);
 }
 
 /**
@@ -351,7 +388,7 @@ function assertBuildAllowed(dir, overrides) {
   if (hasPassed(io, checkout)) return;
   const refusal = settle(io, judge({ checkout, io }), checkout);
   if (refusal) throw new Error(refusal);
-  passedHere = `${io.pid}:${checkout}`;
+  passedHere = `${io.pid}@${startOf(io, io.pid) ?? ''}:${checkout}`;
   io.env[PASSED_ENV] = passedHere;
 }
 

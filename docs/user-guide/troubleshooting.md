@@ -158,6 +158,9 @@ dev は `.next/types` を作り直さないので、ルートを消した後の 
 
 ビルドが `ERROR: This checkout is in use by a running production server` や `could not be ruled out` で断られたときは、サーバーを止めてからビルドします。`next lint`・`next typegen` も断られます。理由の読み方と、承知のうえで続ける方法は[デプロイガイド](../DEPLOYMENT.md#開発環境git-cloneの場合)にあります。
 
+- 共有の機械で別の利用者の本番が動いていると、作業ディレクトリが読めないので、ビルドは毎回 `could not be ruled out` で断られます。自分の checkout のものでないと分かっていれば、上のガイドの `CM_BUILD_OVER_LIVE_PID` で続けられます
+- 限界: 同じ checkout から 2 つの起動を同時に始めた競争は防ぎきれません。`build-and-start.sh` は始めと `db:init` の直前に確かめ、ビルドも始めに確かめますが、2 回目の確かめと DB の migration の開始の間や、ビルドが始まった後に起動した本番は見つけられません。途中で断ったときも動いているサーバーは止めませんが、ログの回転や DB の更新は済んでいることがあります
+
 確かめ方:
 
 - サーバーの起動時刻（`ps -o lstart= -p <pid>`）と `.next/BUILD_ID` の更新時刻を比べる。ビルドの方が新しければ、ビルドの食い違いです

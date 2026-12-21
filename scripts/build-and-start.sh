@@ -6,7 +6,14 @@
 # Usage:
 #   ./scripts/build-and-start.sh           # Run in foreground
 #   ./scripts/build-and-start.sh --daemon  # Run in background (daemon mode)
+#   ./scripts/build-and-start.sh --print-port  # Print the port it would use, and exit
 #   ./scripts/build-and-start.sh -h        # Show help
+#
+# Limit (Issue #4572): two starts from this checkout at the same time are not
+# serialised. A production server that another start brings up after a check below
+# is met by the next one (before db:init, and in the build), and no server is
+# stopped either way. Between the second check and the migration, and once the
+# build has begun, nothing is left to see it.
 #
 
 set -e
@@ -32,6 +39,13 @@ PORT=${CM_PORT:-${MCBD_PORT:-3000}}
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
     echo 'ERROR: Invalid port number specified in CM_PORT or MCBD_PORT' >&2
     exit 1
+fi
+
+# Issue #4572: check-live-checkout.sh asks for the port here rather than reading
+# .env a second way.
+if [ "$1" = "--print-port" ]; then
+    echo "$PORT"
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -173,6 +187,7 @@ Usage: $(basename "$0") [OPTIONS]
 Options:
     -h, --help      Show this help message
     -d, --daemon    Run server in background (daemon mode)
+    --print-port    Print the port this would use, and exit
 
 Description:
     Refuses, before changing anything, while a production server is running
@@ -202,9 +217,16 @@ fi
 # replace the .next it is serving. A server that was just stopped may still be on
 # its way out (Issue #2488), so it gets the same grace period first. Without the
 # script (a partial copy) the build's own check in next.config.js remains.
-if [ -f "$SCRIPT_DIR/check-live-checkout.sh" ]; then
-    bash "$SCRIPT_DIR/check-live-checkout.sh" --wait "$STOP_GRACE_SECONDS" || exit 1
-fi
+check_live_checkout() {
+    if [ -f "$SCRIPT_DIR/check-live-checkout.sh" ]; then
+        bash "$SCRIPT_DIR/check-live-checkout.sh" "$@"
+    fi
+}
+check_live_checkout --wait "$STOP_GRACE_SECONDS" || exit 1
+
+# An override was told about above. Handed to each later check on its own, not
+# exported: the server started below must not pass it on.
+TOLD=${CM_BUILD_OVER_LIVE_PID:-}
 
 cd "$PROJECT_DIR"
 
@@ -216,6 +238,11 @@ chmod 755 "$DATA_DIR"
 # Rotate log file if needed (before server starts)
 # [S4-006] Symlink checks are performed inside rotate_logs()
 rotate_logs || echo "WARNING: Log rotation failed, continuing with server startup" >&2
+
+# Issue #4572: once more, right before the database. A server that another start
+# brought up since the check above would be left running its old code on a schema
+# this migrates, and could not be started again until it is rebuilt.
+CM_LIVE_CHECKOUT_TOLD="$TOLD" check_live_checkout || exit 1
 
 # Initialize database
 echo "=== Initializing database ==="
@@ -259,7 +286,7 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
 
     # Build first (in foreground to see errors)
     echo "=== Building application ==="
-    npm run build:all
+    CM_LIVE_CHECKOUT_TOLD="$TOLD" npm run build:all
 
     echo ""
     echo "=== Starting production server in background ==="
@@ -292,7 +319,7 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
 else
     # Foreground mode
     echo "=== Building application ==="
-    npm run build:all
+    CM_LIVE_CHECKOUT_TOLD="$TOLD" npm run build:all
 
     echo ""
     echo "=== Starting production server ==="

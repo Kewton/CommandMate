@@ -11,8 +11,10 @@
 #   ./scripts/check-live-checkout.sh [--except-port <port>|auto] [--wait <seconds>]
 #
 #   --except-port  Leave out the server that listens on <port> (the one about to
-#                  be stopped). auto: the port stop.sh would use, i.e. CM_PORT,
-#                  then .env's CM_PORT, then MCBD_PORT, then 3000.
+#                  be stopped). auto: the port stop.sh would use, which is
+#                  printed on stdout for the stop and the start that follow.
+#                  This is the check before a stop, so CM_BUILD_OVER_LIVE_PID is
+#                  not read: it says "build over that server", not "stop another".
 #   --wait         Give the servers found this long to exit before refusing.
 #
 # Exit: 0 go on, 1 refused (the reason is on stderr), 2 usage
@@ -28,11 +30,6 @@ usage_error() {
     echo "ERROR: $1" >&2
     echo "Usage: $(basename "$0") [--except-port <port>|auto] [--wait <seconds>]" >&2
     exit 2
-}
-
-# The value .env would export for <name>: the first assignment, as it is written.
-env_file_value() {
-    sed -n "s/^$1=//p" "$PROJECT_DIR/.env" 2>/dev/null | head -1
 }
 
 EXCEPT_PORT=""
@@ -55,15 +52,20 @@ EXCEPT_PIDS=""
 if [ -n "$EXCEPT_PORT" ]; then
     PORT=$EXCEPT_PORT
     if [ "$PORT" = "auto" ]; then
-        PORT=${CM_PORT:-$(env_file_value CM_PORT)}
-        PORT=${PORT:-${MCBD_PORT:-$(env_file_value MCBD_PORT)}}
-        PORT=${PORT:-3000}
+        # build-and-start.sh reads .env and picks the port as stop.sh does, and
+        # refuses as it does (a CM_DB_PATH that differs from .env, Issue #4916).
+        PORT=$(bash "$SCRIPT_DIR/build-and-start.sh" --print-port) || exit 1
     fi
     if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
         usage_error "not a port number: $PORT"
     fi
     EXCEPT_PIDS=$(find_listen_pids_by_port "$PORT" | tr '\n' ',')
+    unset CM_BUILD_OVER_LIVE_PID
 fi
 
-exec node "$SCRIPT_DIR/lib/live-checkout.cjs" check \
-    --checkout "$PROJECT_DIR" --except-pids "$EXCEPT_PIDS" --wait "$WAIT_SECONDS"
+node "$SCRIPT_DIR/lib/live-checkout.cjs" check \
+    --checkout "$PROJECT_DIR" --except-pids "$EXCEPT_PIDS" --wait "$WAIT_SECONDS" || exit $?
+
+if [ "$EXCEPT_PORT" = "auto" ]; then
+    echo "$PORT"
+fi
