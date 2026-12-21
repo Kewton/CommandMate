@@ -1156,7 +1156,6 @@ export function renderGoal(config) {
     ISSUE_BODY: issueBody,
     ROUTES: config.routes ? routesSection(config.routes) : '',
     TABLE: tableSection(config),
-    SCOPE: config.scope.join(', '),
     TIER_RULE: config.model === 'sonnet' ? `- ${SONNET_RULE}` : '',
     PROCESS_RULE: processRule(config),
     REFACTOR_RULES: refactorRules,

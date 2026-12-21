@@ -148,12 +148,12 @@ const COVERED: readonly {
     ],
   },
   { key: 'type-check › Run TypeScript type check', gate: 'typecheck', ciCommand: 'npx tsc --noEmit' },
-  // CI shards the suite four ways; the gate runs it whole.
+  // CI shards the suite twelve ways; the gate runs it whole.
   {
     key: 'test-unit › Run unit tests',
     gate: 'unit',
     ciCommand: 'npm run test:unit',
-    allow: [{ pattern: /^npm run test:unit -- --shard=\$\{\{ matrix\.shard \}\}\/4$/, why: 'argument: the CI shard of the same suite' }],
+    allow: [{ pattern: /^npm run test:unit -- --shard=\$\{\{ matrix\.shard \}\}\/12$/, why: 'argument: the CI shard of the same suite' }],
   },
   { key: 'test-integration › Run integration tests', gate: 'integration', ciCommand: 'npm run test:integration' },
   { key: 'build › Build Next.js', gate: 'build', ciCommand: 'npm run build' },
@@ -180,7 +180,7 @@ const EXCLUDED: readonly {
   },
   {
     match: { key: 'test-unit-result › Require every shard to pass' },
-    reason: 'Aggregates the four CI shards into one required check. The `unit` gate is unsharded, so there is nothing to aggregate.',
+    reason: 'Aggregates the twelve CI shards into one required check. The `unit` gate is unsharded, so there is nothing to aggregate.',
   },
   {
     match: { key: 'test-e2e-result › Require every shard to pass' },
