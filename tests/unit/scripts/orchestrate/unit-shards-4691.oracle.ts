@@ -15,6 +15,7 @@ export type LayoutPart =
   | 'command'
   | 'matrix'
   | 'unit job settings'
+  | 'skip or forgive'
   | 'aggregate job'
   | 'e2e matrix'
   | 'required names';
@@ -24,6 +25,7 @@ export const LAYOUT_PARTS: readonly LayoutPart[] = [
   'command',
   'matrix',
   'unit job settings',
+  'skip or forgive',
   'aggregate job',
   'e2e matrix',
   'required names',
@@ -43,6 +45,15 @@ export function layoutOracle(row: Record<string, unknown>): unknown {
         timeoutMinutes: 30,
         failFast: false,
         nodeOptions: '--max-old-space-size=6144',
+      };
+    // An `if` that is false, or a forgiven failure, turns a shard green without its tests. Only the
+    // aggregate job has a condition, and it is the one that makes it run after a red shard.
+    case 'skip or forgive':
+      return {
+        unitJob: { if: null, continueOnError: null },
+        unitStep: { if: null, continueOnError: null },
+        aggregateJob: { if: 'always()', continueOnError: null },
+        aggregateStep: { if: null, continueOnError: null },
       };
     case 'aggregate job':
       return { name: 'Unit Tests', needs: 'test-unit', if: 'always()', result: '${{ needs.test-unit.result }}' };

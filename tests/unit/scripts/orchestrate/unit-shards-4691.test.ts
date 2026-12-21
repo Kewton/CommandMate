@@ -46,11 +46,14 @@ interface Step {
   name?: string;
   run?: string;
   env?: Record<string, string>;
+  if?: unknown;
+  'continue-on-error'?: unknown;
 }
 interface Job {
   name?: string;
   needs?: unknown;
-  if?: string;
+  if?: unknown;
+  'continue-on-error'?: unknown;
   'runs-on'?: unknown;
   container?: unknown;
   'timeout-minutes'?: number;
@@ -83,6 +86,10 @@ const withFour = (names: readonly string[]): string[] => [...names.filter((name)
 const judge = (checks: { name: string; bucket: string }[], required: string[]) =>
   judgeChecks(checks, { needBuild: false, needUnit: false, last: true, required });
 
+/** What could let `it` be skipped, or fail without a red. `missing` when there is no such job or step. */
+const conditionsOf = (it: Job | Step | undefined): unknown =>
+  it ? { if: it.if ?? null, continueOnError: it['continue-on-error'] ?? null } : 'missing';
+
 function observeLayout(part: LayoutPart): unknown {
   switch (part) {
     case 'job name':
@@ -96,6 +103,13 @@ function observeLayout(part: LayoutPart): unknown {
         timeoutMinutes: unitJob['timeout-minutes'],
         failFast: unitJob.strategy?.['fail-fast'],
         nodeOptions: unitStep?.env?.NODE_OPTIONS,
+      };
+    case 'skip or forgive':
+      return {
+        unitJob: conditionsOf(unitJob),
+        unitStep: conditionsOf(unitStep),
+        aggregateJob: conditionsOf(aggregateJob),
+        aggregateStep: conditionsOf(aggregateStep),
       };
     case 'aggregate job':
       return { name: aggregateJob.name, needs: aggregateJob.needs, if: aggregateJob.if, result: aggregateStep?.env?.RESULT };
