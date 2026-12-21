@@ -24,6 +24,7 @@ import {
   summarize,
   unmetStage,
 } from '../../../../scripts/orchestrate/run-log.mjs';
+import { passedGates } from '../../../../scripts/orchestrate/precheck.mjs';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const HEAD = 'a'.repeat(40);
@@ -83,6 +84,17 @@ describe('new key env-clean-items-enc= is decoded', () => {
     const note = envCleanItemsNote(['home-entries:+100%20x']);
     expect(envCleanShared([verify(1, note), verify(2, note)])[0].item).toBe('home-entries:+100%20x');
   });
+
+  it('reads the new key only when one record holds both keys', () => {
+    const both = 'exit=20(failed) env-clean-items=home-entries:+old env-clean-items-enc=home-entries:+new';
+    expect(envCleanShared([verify(1, both), verify(2, both)])).toEqual([{ item: 'home-entries:+new', workItems: ['#1', '#2'] }]);
+  });
+
+  it('lists nothing for an empty env-clean-items-enc= value', () => {
+    const empty = 'exit=20(failed) env-clean-items-enc=';
+    expect(envCleanShared([verify(1, empty), verify(2, empty)])).toEqual([]);
+    expect(envCleanShared([verify(1, `${empty} `), verify(2, `${empty} `)])).toEqual([]);
+  });
 });
 
 describe('a record with the new key is still the same verdict', () => {
@@ -94,6 +106,7 @@ describe('a record with the new key is still the same verdict', () => {
     { issue: 4172, stage: 'precheck', result: 'fail', head: HEAD_A, note: 'exit=1' },
   ];
 
+  // note を読まない関数の守り: 鍵や項目が変わっても summarize の裁定と unmetStage は同じ。
   it('unmetStage and status next are the same as with a plain note', () => {
     const items = envCleanItemsNote(['home-entries:+My Tests', 'home-entries:+a,b']);
     const withItems = [...base, verify(4172, `exit=0(passed) passed=lint failed=- ${items}`, 'ok')];
@@ -103,11 +116,25 @@ describe('a record with the new key is still the same verdict', () => {
     expect(unmetStage('verify', withItems.at(-1), { head: HEAD_A, workHead: HEAD_A })).toBeNull();
   });
 
-  it('a failed verify keeps its verdict and its env-clean candidate', () => {
+  it('passedGates returns the same for the new key, the old key, no items and a name holding passed=unit', () => {
+    const plain = { result: 'ok', note: 'exit=0(passed) passed=lint,typecheck failed=-' };
+    const expected = ['lint', 'typecheck'];
+    expect(passedGates(plain)).toEqual(expected);
+    expect(passedGates({ result: 'ok', note: `${plain.note} ${envCleanItemsNote(['home-entries:+My Tests'])}` })).toEqual(expected);
+    expect(passedGates({ result: 'ok', note: `${plain.note} env-clean-items=home-entries:+My Tests` })).toEqual(expected);
+    expect(passedGates({ result: 'ok', note: `${plain.note} ${envCleanItemsNote(['home-entries:+x passed=unit'])}` })).toEqual(expected);
+    const held = `exit=0(passed) failed=- ${envCleanItemsNote(['home-entries:+x passed=unit'])}`;
+    expect(passedGates({ result: 'ok', note: held })).toEqual(passedGates({ result: 'ok', note: 'exit=0(passed) failed=-' }));
+    expect(held).not.toMatch(/\spassed=unit/);
+  });
+
+  it('a failed verify on two work items keeps its verdict and names the env-clean candidate', () => {
     const items = envCleanItemsNote(['home-entries:+My Tests']);
     const failed = verify(4172, `exit=20(failed) passed=lint failed=- ${items}`, 'fail');
     expect(unmetStage('verify', failed, { head: HEAD_A, workHead: HEAD_A })).toBe('verify: fail at aaaaaaa');
-    expect(envCleanShared([failed])).toEqual([]);
+    expect(envCleanShared([failed, { ...failed, item: 'b' }])).toEqual([
+      { item: 'home-entries:+My Tests', workItems: ['#4172', '#4172/b'] },
+    ]);
   });
 
   it('writes the new key to the run file and reads the same candidate back', () => {
@@ -134,6 +161,13 @@ describe('uat-fix-loop.md describes the conflict procedure and merge-pr exit 3',
     expect(loop).not.toContain('git push');
   });
 
+  it('restarts from 4-1 with the resolved HEAD after a conflict', () => {
+    const outcome = loop.split('\n').find((l) => l.includes('解消した HEAD で')) ?? '';
+    expect(outcome).toContain('4-1');
+    expect(outcome).toContain('rebase と force push はしない');
+    expect(outcome).toContain('push はワーカーにさせない');
+  });
+
   it('says exit 3 is the precheck lock wait when develop is not taken in', () => {
     const line = loop.split('\n').find((l) => l.startsWith('echo "exit=$?"') && l.includes('3 →')) ?? '';
     expect(line).toContain('保留');
@@ -157,12 +191,14 @@ describe('docs/orchestrate instructions', () => {
   });
 
   it('contract.md tells the drafter to follow imports from the entry point and look for a namesake (#4292-4)', () => {
-    const start = contract.indexOf('## 2-4 起案の前の洗い出し');
+    expect(contract).not.toContain('## 2-4 起案の前の洗い出し');
+    const start = contract.indexOf('## 2-4 委任の前に本文の前提を確かめる');
     expect(start).toBeGreaterThan(-1);
     const section = contract.slice(start, contract.indexOf('\n## ', start + 1));
-    expect(section).toContain('画面・コマンドの入口から import を辿って確かめる');
-    expect(section).toContain('Tooltip');
-    expect(section).toContain('#4256');
+    const bullet = section.split('\n').find((l) => l.includes('定義・すべての生産者・すべての消費者')) ?? '';
+    expect(bullet).toContain('画面・コマンドの入口から import を辿って確かめる');
+    expect(bullet).toContain('Tooltip');
+    expect(bullet).toContain('#4256');
   });
 
   it('exit-codes.md names the new key env-clean-items-enc= for the verify record', () => {

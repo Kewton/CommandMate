@@ -231,7 +231,7 @@ commandmatedev send <worktree-id> \
 commandmatedev wait <worktree-id> --timeout 3600
 ```
 
-rebase や force push はしない。push はワーカーにさせず、4-2 の `publish-pr.mjs` が行う。
+解消した HEAD で 4-1（記録と precheck）→ 4-2 → 4-3 をやり直す。rebase と force push はしない。push はワーカーにさせない
 
 ---
 
