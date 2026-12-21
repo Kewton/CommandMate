@@ -182,7 +182,44 @@ exit 0
 `;
 
 const FAKE_PS = `#!/bin/bash
+_cm_pid=""
+_cm_prev=""
+for _cm_arg in "$@"; do
+  if [ "$_cm_prev" = "-p" ]; then
+    _cm_pid="$_cm_arg"
+  fi
+  _cm_prev="$_cm_arg"
+done
+if [ -n "\${FAKE_PS_ALIVE_PIDS:-}" ] && [ -n "$_cm_pid" ]; then
+  case " \${FAKE_PS_ALIVE_PIDS} " in
+    *" $_cm_pid "*) ;;
+    *) exit 1 ;;
+  esac
+fi
 printf '%s\\n' 'node dist/server/server.js'
+exit 0
+`;
+
+const FAKE_SLEEP = `#!/bin/bash
+printf 'sleep %s\\n' "$*" >> "$FAKE_LOG"
+if [ -n "\${FAKE_SLEEP_HOOK:-}" ]; then
+  "$FAKE_SLEEP_HOOK"
+fi
+exit 0
+`;
+
+const FAKE_PM2 = `#!/bin/bash
+printf 'pm2 %s\\n' "$*" >> "$FAKE_LOG"
+case "$1" in
+  list)
+    if [ -n "\${FAKE_PM2_LIST:-}" ]; then
+      printf '%s\\n' "$FAKE_PM2_LIST"
+    fi
+    ;;
+  status)
+    printf '%s\\n' "\${FAKE_PM2_STATUS:-commandmate online}"
+    ;;
+esac
 exit 0
 `;
 
@@ -326,12 +363,12 @@ function createSandbox(options: { withPidFile?: boolean; projectName?: string } 
   writeExecutable(path.join(bin, 'npm'), FAKE_NPM);
   writeExecutable(path.join(bin, 'nohup'), FAKE_NOHUP);
   writeExecutable(path.join(bin, 'curl'), FAKE_CURL);
-  writeExecutable(path.join(bin, 'sleep'), FAKE_TOOL('sleep'));
+  writeExecutable(path.join(bin, 'sleep'), FAKE_SLEEP);
   writeExecutable(path.join(bin, 'ps'), FAKE_PS);
   writeExecutable(path.join(bin, 'df'), FAKE_DF);
   writeExecutable(path.join(bin, 'du'), FAKE_DU);
   writeExecutable(path.join(bin, 'free'), FAKE_FREE);
-  writeExecutable(path.join(binWithPm2, 'pm2'), FAKE_TOOL('pm2'));
+  writeExecutable(path.join(binWithPm2, 'pm2'), FAKE_PM2);
 
   fs.mkdirSync(path.join(project, 'scripts', 'lib'), { recursive: true });
   for (const name of SCRIPT_COPIES) {
@@ -605,96 +642,39 @@ function quotedCommand(words: readonly string[]): string {
   return words.map(shellQuoteWord).join(' ');
 }
 
-function lsofMapFor(sandbox: Sandbox): string {
-  return `${sandbox.envPort}:${sandbox.serverPid}\n${sandbox.otherPort}:${sandbox.otherServerPid}`;
-}
-
-function hintCommandsFrom(stderr: string): { inherited: string; meant: string } {
-  const lines = stderr.split('\n');
-  const inheritedPrefix = 'HINT: If CM_PORT was inherited too: ';
-  const inheritedLine = lines.find((line) => line.startsWith(inheritedPrefix));
-  const meantLine = lines.find((line) => /^HINT: If you meant port \d+: /.test(line));
-  if (!inheritedLine) throw new Error(`no inherited HINT line:\n${stderr}`);
-  if (!meantLine) throw new Error(`no meant-port HINT line:\n${stderr}`);
-  return {
-    inherited: inheritedLine.slice(inheritedPrefix.length),
-    meant: meantLine.replace(/^HINT: If you meant port \d+: /, ''),
-  };
-}
-
-function singleHintCommandFrom(stderr: string): string {
-  const prefix = 'HINT: Run the same command with inherited values unset: ';
-  const line = stderr.split('\n').find((candidate) => candidate.startsWith(prefix));
-  if (!line) throw new Error(`no single HINT line:\n${stderr}`);
-  return line.slice(prefix.length);
-}
-
-function runHintCommand(sandbox: Sandbox, command: string, extraEnv: EnvOverrides = {}): RunResult {
-  const result = spawnSync('/bin/bash', ['-c', command], {
-    cwd: sandbox.project,
-    env: baseEnv(sandbox, { extra: extraEnv }),
-    encoding: 'utf8',
-    timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-  });
-  assertSubprocessCompleted(result, `hint: ${command}`);
-  return { result, command };
-}
-
-function expectHintsKillOnlyChosenPort(
-  delta: readonly string[],
-  chosenPort: number,
-  chosenPid: number,
-  otherPort: number,
-  otherPid: number,
-): void {
-  const lsofLines = delta.filter((line) => line.startsWith('lsof '));
-  expect(lsofLines.length).toBeGreaterThan(0);
-  for (const line of lsofLines) expect(line).toBe(lsofLine(chosenPort));
-  expect(delta).toContain(`kill ${chosenPid}`);
-  expect(delta).not.toContain(`kill ${otherPid}`);
-  expect(delta.some((line) => line.includes(`-iTCP:${otherPort}`))).toBe(false);
-}
-
 function unsafeFixedEnvHintLines(content: string): string[] {
   return content
     .split('\n')
-    .filter(
-      (line) =>
-        /\benv\b[^\n]*\s-u\s+CM_(?:DB_PATH|ROOT_DIR)\b/.test(line) && !line.includes('CM_PORT'),
-    );
+    .filter((line) => /\benv\b[^\n]*\s-u\s+CM_/.test(line));
 }
 
-interface PortChoice {
-  value: string;
-  numeric: boolean;
+function forbiddenHintFindings(
+  text: string,
+  scriptNames: readonly string[],
+  args: readonly string[],
+): string[] {
+  const findings: string[] = [];
+  for (const name of scriptNames) {
+    if (text.includes(name)) findings.push(`script:${name}`);
+  }
+  for (const token of ['kill', 'pm2', ...args]) {
+    if (token !== '' && text.includes(token)) findings.push(`token:${token}`);
+  }
+  return findings;
 }
 
-function expectedErrorStderr(
-  envPath: string,
-  keys: readonly string[],
-  command: string,
-  options: { portChoice?: PortChoice } = {},
-): string {
-  const lines = keys.map(
+function expectedErrorStderr(projectDir: string, keys: readonly string[]): string {
+  const envPath = path.join(projectDir, '.env');
+  const errorLines = keys.map(
     (key) =>
       `ERROR: ${key} in the environment differs from .env (${envPath}); refusing to continue with an inherited value.`,
   );
-  const unsetArgs = keys.map((key) => `-u ${key}`).join(' ');
-  if (options.portChoice) {
-    lines.push(
-      'HINT: CM_PORT is also set in the environment; the line you choose decides which server is stopped or started.',
-    );
-    lines.push(`HINT: If CM_PORT was inherited too: env ${unsetArgs} -u CM_PORT ${command}`);
-    if (options.portChoice.numeric) {
-      lines.push(
-        `HINT: If you meant port ${options.portChoice.value}: env ${unsetArgs} CM_PORT=${options.portChoice.value} ${command}`,
-      );
-    }
-  } else {
-    lines.push(`HINT: Run the same command with inherited values unset: env ${unsetArgs} ${command}`);
-  }
-  lines.push(`HINT: Or make the value(s) in ${envPath} match the environment.`);
-  return `${lines.join('\n')}\n`;
+  return [
+    ...errorLines,
+    `HINT: Unset ${keys.join(' ')} and run your command again in the same shell invocation: a separate invocation may inherit the value(s) again. (Also unset CM_PORT and MCBD_PORT unless you set them yourself for this run.)`,
+    `HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): ${projectDir}/scripts/status.sh`,
+    `HINT: Or make the value(s) in ${envPath} match the environment.`,
+  ].join('\n') + '\n';
 }
 
 function expectedPortWarning(envPath: string, port: number): string {
@@ -755,7 +735,9 @@ const STOP_SIDE_SPECS: readonly ScriptSpec[] = [
   },
 ];
 
-const FAILURE_STDOUT: Partial<Record<ScriptId, string>> = {};
+const FAILURE_STDOUT: Partial<Record<ScriptId, string>> = {
+  'restart-nobuild.sh': '=== Restarting CommandMate (no build) ===\n',
+};
 
 function lsofLine(port: number): string {
   return `lsof -nP -iTCP:${port} -sTCP:LISTEN -t`;
@@ -899,19 +881,13 @@ function assertFailure(
   run: RunResult,
   keys: readonly string[],
   options: {
-    portChoice?: PortChoice;
     stdout?: string;
     forbidden?: string[];
-    failureCommand?: string;
   } = {},
 ): void {
   expect(run.result.status, run.result.stderr).not.toBe(0);
   expect(run.result.stdout).toBe(options.stdout ?? '');
-  expect(run.result.stderr).toBe(
-    expectedErrorStderr(envPathOf(sandbox), keys, options.failureCommand ?? run.command, {
-      portChoice: options.portChoice,
-    }),
-  );
+  expect(run.result.stderr).toBe(expectedErrorStderr(sandbox.project, keys));
   expect(readCalls(sandbox)).toEqual([]);
   for (const value of options.forbidden ?? []) {
     expect(run.result.stdout).not.toContain(value);
@@ -1042,8 +1018,8 @@ export function auditLoadEnvConsumers(scriptsRoot: string): {
     let bufferStart = 1;
     rawLines.forEach((raw, index) => {
       if (buffer === '') bufferStart = index + 1;
-      if (/\\\s*$/.test(raw)) {
-        buffer += `${raw.replace(/\\\s*$/, ' ')} `;
+      if (raw.endsWith('\\')) {
+        buffer += raw.slice(0, -1);
         return;
       }
       logicalLines.push({ line: bufferStart, text: buffer + raw });
@@ -1078,7 +1054,6 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
     expect(audit.consumers.map((c) => `${c.file}:${c.guard}`)).toEqual([
       'build-and-start.sh:exit',
       'health-check.sh:warning',
-      'restart-nobuild.sh:exit',
       'start.sh:exit',
       'status.sh:warning',
       'stop-server.sh:exit',
@@ -1106,6 +1081,16 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
     expect(audit.violations).toEqual(['continued.sh:2 sources load-env.sh without a guard']);
   });
 
+  it('joins a continuation inside the file name without adding whitespace (same function)', () => {
+    const dir = makeTempDir('cm-4916-audit-continued-name-');
+    fs.writeFileSync(
+      path.join(dir, 'continued-name.sh'),
+      ['#!/bin/bash', 'source "$SCRIPT_DIR/load-\\', 'env.sh"', ''].join('\n'),
+    );
+    const audit = auditLoadEnvConsumers(dir);
+    expect(audit.violations).toEqual(['continued-name.sh:2 sources load-env.sh without a guard']);
+  });
+
   it('accepts the two guarded forms in the fake directory (negative control)', () => {
     const dir = makeTempDir('cm-4916-audit-ok-');
     fs.writeFileSync(
@@ -1129,8 +1114,6 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
 describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_DIR mismatches', () => {
   for (const spec of STOP_SIDE_SPECS) {
     describe(spec.id, () => {
-      const failureCommandOf = (): string => quotedCommand([spec.script, ...spec.args]);
-
       it('fails on CM_DB_PATH mismatch before stopping or building', () => {
         const sandbox = createSandbox({ withPidFile: true });
         writeEnv(sandbox, failureEnv(sandbox));
@@ -1142,7 +1125,6 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         expect(run.command).toBe([spec.script, ...spec.args].join(' '));
         assertFailure(sandbox, run, ['CM_DB_PATH'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(),
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite', '/dotenv/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1158,7 +1140,6 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_ROOT_DIR'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(),
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/root', '/dotenv/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1174,7 +1155,6 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_DB_PATH', 'CM_ROOT_DIR'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(),
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite', '/inherited/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1188,13 +1168,8 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
           args: spec.args,
           extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
         });
-        expect(run.result.stderr).toContain(
-          `HINT: If CM_PORT was inherited too: env -u CM_DB_PATH -u CM_PORT ${failureCommandOf()}`,
-        );
         assertFailure(sandbox, run, ['CM_DB_PATH'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(),
-          portChoice: { value: String(sandbox.otherPort), numeric: true },
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1210,8 +1185,6 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_DB_PATH'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(),
-          portChoice: { value: String(sandbox.otherPort), numeric: true },
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite', '/dotenv/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1227,8 +1200,6 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_ROOT_DIR'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(),
-          portChoice: { value: String(sandbox.otherPort), numeric: true },
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/root', '/dotenv/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1244,7 +1215,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         const portWarning = expectedPortWarning(envPathOf(sandbox), sandbox.otherPort);
         await assertSuccess(sandbox, spec, run, {
           expectedStderr:
-            spec.id === 'restart-nobuild.sh' ? portWarning + portWarning + portWarning : portWarning,
+            spec.id === 'restart-nobuild.sh' ? portWarning + portWarning : portWarning,
           port: sandbox.otherPort,
         });
         const calls = readCalls(sandbox);
@@ -1717,7 +1688,6 @@ describe('Issue #4916 I5: diagnostics never print secret or path values', () => 
       },
     });
     assertFailure(sandbox, run, ['CM_DB_PATH', 'CM_ROOT_DIR'], {
-      portChoice: { value: String(sandbox.otherPort), numeric: true },
       forbidden: [SECRET],
     });
     expect(run.result.stdout + run.result.stderr).not.toContain(SECRET);
@@ -1753,224 +1723,211 @@ describe('Issue #4916 I5: diagnostics never print secret or path values', () => 
 });
 
 // =============================================================================
-// I6: full HINT text, executing the HINT commands, and quoted paths
+// I9: the mismatch hint has no stop/start command, points at status.sh
 // =============================================================================
 
-describe('Issue #4916 I6: the HINT shows both CM_PORT choices', () => {
-  it('prints the full two-way HINT for an explicit CM_PORT with a DB mismatch', () => {
-    const sandbox = createSandbox({ withPidFile: true });
-    writeEnv(sandbox, failureEnv(sandbox));
-    const before = workspaceSnapshot(sandbox);
-    const run = runScript(sandbox, 'scripts/stop.sh', {
-      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
-    });
-    assertFailure(sandbox, run, ['CM_DB_PATH'], {
-      portChoice: { value: String(sandbox.otherPort), numeric: true },
-      forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite'],
-    });
-    expect(run.result.stderr).toContain(
-      'HINT: CM_PORT is also set in the environment; the line you choose decides which server is stopped or started.',
-    );
-    expect(run.result.stderr).toContain(
-      `HINT: If CM_PORT was inherited too: env -u CM_DB_PATH -u CM_PORT scripts/stop.sh`,
-    );
-    expect(run.result.stderr).toContain(
-      `HINT: If you meant port ${sandbox.otherPort}: env -u CM_DB_PATH CM_PORT=${sandbox.otherPort} scripts/stop.sh`,
-    );
-    expect(workspaceSnapshot(sandbox)).toEqual(before);
-  });
-
-  it('prints no numeric port choice for a non-numeric CM_PORT with a DB mismatch', () => {
-    const sandbox = createSandbox({ withPidFile: true });
-    writeEnv(sandbox, failureEnv(sandbox));
-    const before = workspaceSnapshot(sandbox);
-    const run = runScript(sandbox, 'scripts/stop.sh', {
-      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: `${SECRET}_PORT` },
-    });
-    assertFailure(sandbox, run, ['CM_DB_PATH'], {
-      portChoice: { value: `${SECRET}_PORT`, numeric: false },
-      forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite'],
-    });
-    expect(run.result.stderr).not.toContain('If you meant port');
-    expect(run.result.stderr).not.toContain(SECRET);
-    expect(workspaceSnapshot(sandbox)).toEqual(before);
-  });
-});
-
-async function waitForLogOccurrences(
-  sandbox: Sandbox,
-  line: string,
-  expected: number,
-  timeoutMs = 10_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (readCalls(sandbox).filter((entry) => entry === line).length >= expected) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(
-    `call log had fewer than ${expected} "${line}" lines: ${JSON.stringify(readCalls(sandbox))}`,
-  );
-}
-
-describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen port', () => {
-  async function useHintLine(
-    sandbox: Sandbox,
-    hint: string,
-    options: { expectedNpmStarts?: number } = {},
-  ): Promise<{ result: SpawnSyncReturns<string>; delta: string[] }> {
-    const startIndex = readCalls(sandbox).length;
-    const run = runHintCommand(sandbox, hint, {
-      CM_DB_PATH: '/inherited/db.sqlite',
-      CM_PORT: String(sandbox.otherPort),
-      FAKE_LSOF_MAP: lsofMapFor(sandbox),
-    });
-    if (options.expectedNpmStarts !== undefined) {
-      await waitForLogOccurrences(sandbox, 'npm start', options.expectedNpmStarts);
-    }
-    return { result: run.result, delta: readCalls(sandbox).slice(startIndex) };
-  }
-
-  it('stop.sh: inherited line kills .env port, meant-port line kills the explicit port', async () => {
-    const sandbox = createSandbox({ withPidFile: true });
-    writeEnv(sandbox, failureEnv(sandbox));
-    const before = workspaceSnapshot(sandbox);
-    const failed = runScript(sandbox, 'scripts/stop.sh', {
-      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
-    });
-    assertFailure(sandbox, failed, ['CM_DB_PATH'], {
-      portChoice: { value: String(sandbox.otherPort), numeric: true },
-      forbidden: [SECRET],
-    });
-    expect(workspaceSnapshot(sandbox)).toEqual(before);
-    const hints = hintCommandsFrom(failed.result.stderr);
-
-    const inherited = await useHintLine(sandbox, hints.inherited);
-    expect(inherited.result.status, inherited.result.stderr).toBe(0);
-    expectHintsKillOnlyChosenPort(
-      inherited.delta,
-      sandbox.envPort,
-      sandbox.serverPid,
-      sandbox.otherPort,
-      sandbox.otherServerPid,
-    );
-
-    const meant = await useHintLine(sandbox, hints.meant);
-    expect(meant.result.status, meant.result.stderr).toBe(0);
-    expectHintsKillOnlyChosenPort(
-      meant.delta,
-      sandbox.otherPort,
-      sandbox.otherServerPid,
-      sandbox.envPort,
-      sandbox.serverPid,
-    );
-  });
-
-  it('restart-nobuild child: inherited line kills .env port, meant-port line kills the explicit port', async () => {
-    const sandbox = createSandbox({ withPidFile: true });
-    writeEnv(sandbox, failureEnv(sandbox));
-    const before = workspaceSnapshot(sandbox);
-    const failed = runScript(sandbox, 'scripts/restart-nobuild.sh', {
-      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
-    });
-    const failureCommand = quotedCommand(['scripts/restart-nobuild.sh']);
-    assertFailure(sandbox, failed, ['CM_DB_PATH'], {
-      stdout: '',
-      failureCommand,
-      portChoice: { value: String(sandbox.otherPort), numeric: true },
-      forbidden: [SECRET],
-    });
-    expect(workspaceSnapshot(sandbox)).toEqual(before);
-    const hints = hintCommandsFrom(failed.result.stderr);
-    expect(hints.inherited).toContain('scripts/restart-nobuild.sh');
-    expect(hints.meant).toContain('scripts/restart-nobuild.sh');
-    expect(hints.inherited).not.toContain('stop-server.sh');
-    expect(hints.meant).not.toContain('stop-server.sh');
-
-    const inherited = await useHintLine(sandbox, hints.inherited, { expectedNpmStarts: 1 });
-    expect(inherited.result.status, inherited.result.stderr).toBe(0);
-    expectHintsKillOnlyChosenPort(
-      inherited.delta,
-      sandbox.envPort,
-      sandbox.serverPid,
-      sandbox.otherPort,
-      sandbox.otherServerPid,
-    );
-    expect(inherited.delta).toContain('nohup npm start');
-    expect(inherited.delta).toContain('npm start');
-
-    const meant = await useHintLine(sandbox, hints.meant, { expectedNpmStarts: 2 });
-    expect(meant.result.status, meant.result.stderr).toBe(0);
-    expectHintsKillOnlyChosenPort(
-      meant.delta,
-      sandbox.otherPort,
-      sandbox.otherServerPid,
-      sandbox.envPort,
-      sandbox.serverPid,
-    );
-    expect(meant.delta).toContain('nohup npm start');
-    expect(meant.delta).toContain('npm start');
-  });
-});
-
-describe('Issue #4916: the HINT command keeps the script and options first invoked (r2)', () => {
-  const cases = [
-    { label: 'stop.sh', script: 'scripts/stop.sh', args: [] as string[] },
-    { label: 'stop-server.sh', script: 'scripts/stop-server.sh', args: [] as string[] },
-    { label: 'start.sh --daemon', script: 'scripts/start.sh', args: ['--daemon'] },
-    { label: 'build-and-start.sh --daemon', script: 'scripts/build-and-start.sh', args: ['--daemon'] },
-    { label: 'restart-nobuild.sh', script: 'scripts/restart-nobuild.sh', args: [] as string[] },
+describe('Issue #4916 I9: the mismatch hint is the same for every port combination', () => {
+  const cmPortCases: Array<{ label: string; value: (s: Sandbox) => string | undefined }> = [
+    { label: 'CM_PORT absent', value: () => undefined },
+    { label: 'CM_PORT same as dotenv', value: (s) => String(s.envPort) },
+    { label: 'CM_PORT different', value: (s) => String(s.otherPort) },
+    { label: 'CM_PORT non-numeric', value: () => 'not-a-port' },
+    { label: 'CM_PORT empty', value: () => '' },
+  ];
+  const mcbdCases: Array<{ label: string; value: (s: Sandbox) => string | undefined }> = [
+    { label: 'MCBD_PORT absent', value: () => undefined },
+    { label: 'MCBD_PORT present', value: (s) => String(s.otherPort) },
+  ];
+  const dotenvPortCases: Array<{ label: string; lines: (s: Sandbox) => string[] }> = [
+    { label: '.env CM_PORT', lines: (s) => [`CM_PORT=${s.envPort}`] },
+    { label: '.env MCBD_PORT only', lines: (s) => [`MCBD_PORT=${s.otherPort}`] },
+    {
+      label: '.env both CM_PORT and MCBD_PORT',
+      lines: (s) => [`CM_PORT=${s.envPort}`, `MCBD_PORT=${s.otherPort}`],
+    },
+    { label: '.env no port', lines: () => [] },
+    { label: '.env CM_PORT non-numeric', lines: () => ['CM_PORT=abc'] },
+    { label: '.env CM_PORT quoted', lines: (s) => [`CM_PORT="${s.envPort}"`] },
+  ];
+  const keyCases: Array<{ label: string; keys: string[]; env: EnvOverrides }> = [
+    { label: 'DB', keys: ['CM_DB_PATH'], env: { CM_DB_PATH: '/inherited/db.sqlite' } },
+    { label: 'ROOT', keys: ['CM_ROOT_DIR'], env: { CM_ROOT_DIR: '/inherited/root' } },
+    {
+      label: 'both',
+      keys: ['CM_DB_PATH', 'CM_ROOT_DIR'],
+      env: { CM_DB_PATH: '/inherited/db.sqlite', CM_ROOT_DIR: '/inherited/root' },
+    },
+  ];
+  const argCases: Array<{ label: string; args: string[] }> = [
+    { label: 'no args', args: [] },
+    { label: 'with args', args: ['--marker-4916', 'arg with space'] },
   ];
 
-  for (const item of cases) {
-    it(`${item.label}: both HINT lines name the same script and options`, () => {
-      const sandbox = createSandbox({ withPidFile: true });
-      writeEnv(sandbox, failureEnv(sandbox));
-      const failed = runScript(sandbox, item.script, {
-        args: item.args,
-        extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
+  for (const cmPortCase of cmPortCases) {
+    for (const mcbdCase of mcbdCases) {
+      for (const dotenvCase of dotenvPortCases) {
+        it(`${cmPortCase.label} / ${mcbdCase.label} / ${dotenvCase.label}`, () => {
+          const sandbox = createSandbox();
+          for (const keyCase of keyCases) {
+            for (const argCase of argCases) {
+              writeEnv(
+                sandbox,
+                [
+                  'CM_DB_PATH=/dotenv/db.sqlite',
+                  'CM_ROOT_DIR=/dotenv/root',
+                  ...dotenvCase.lines(sandbox),
+                  `CM_AUTH_TOKEN_HASH=${SECRET}`,
+                  '',
+                ].join('\n'),
+              );
+              const extraEnv: EnvOverrides = { ...keyCase.env };
+              const cmPort = cmPortCase.value(sandbox);
+              if (cmPort !== undefined) extraEnv.CM_PORT = cmPort;
+              const mcbdPort = mcbdCase.value(sandbox);
+              if (mcbdPort !== undefined) extraEnv.MCBD_PORT = mcbdPort;
+              const run = runScript(sandbox, 'scripts/stop.sh', {
+                args: argCase.args,
+                extraEnv,
+              });
+              assertFailure(sandbox, run, keyCase.keys, { forbidden: [SECRET] });
+            }
+          }
+        });
+      }
+    }
+  }
+});
+
+describe('Issue #4916 I9: the hint names no stop/start script, kill, pm2, port, PID or argument', () => {
+  it('prints a project path with spaces literally and unquoted', () => {
+    const sandbox = createSandbox({ projectName: 'project with space' });
+    writeEnv(sandbox, failureEnv(sandbox));
+    const run = runScript(sandbox, 'scripts/stop.sh', {
+      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
+    });
+    assertFailure(sandbox, run, ['CM_DB_PATH'], { forbidden: [SECRET] });
+    expect(run.result.stderr).toContain(
+      `HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): ${sandbox.project}/scripts/status.sh`,
+    );
+    expect(run.result.stderr).not.toContain('\\ ');
+  });
+
+  it('has none of them and goes red for the old command-bearing hint (same function)', () => {
+    const sandbox = createSandbox({ withPidFile: true });
+    writeEnv(sandbox, failureEnv(sandbox));
+    const args = ['--marker-4916', 'arg with space'];
+    const run = runScript(sandbox, 'scripts/stop.sh', {
+      args,
+      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
+    });
+    assertFailure(sandbox, run, ['CM_DB_PATH'], { forbidden: [SECRET] });
+    const scriptNames = listShellFiles(path.join(REPO_ROOT, 'scripts'))
+      .map((file) => path.basename(file))
+      .filter((name) => name.endsWith('.sh') && name !== 'status.sh');
+    expect(forbiddenHintFindings(run.result.stderr, scriptNames, args)).toEqual([]);
+    expect(run.result.stderr).not.toContain(String(sandbox.envPort));
+    expect(run.result.stderr).not.toContain(String(sandbox.otherPort));
+    expect(run.result.stderr).not.toContain(String(sandbox.serverPid));
+    expect(run.result.stderr).not.toContain(String(sandbox.otherServerPid));
+    const oldHint =
+      'HINT: Run the same command with inherited values unset: env -u CM_DB_PATH -u CM_PORT scripts/stop.sh --marker-4916';
+    expect(forbiddenHintFindings(oldHint, scriptNames, args)).toEqual(
+      expect.arrayContaining(['script:stop.sh', 'token:--marker-4916']),
+    );
+  });
+});
+
+describe('Issue #4916 I9: unsetting in the same shell lets the same command succeed', () => {
+  for (const spec of STOP_SIDE_SPECS) {
+    it(`${spec.id}: after unset in the same invocation`, async () => {
+      const sandbox = createSandbox();
+      writeEnv(sandbox, successEnv(sandbox, sandbox.envPort));
+      const command = quotedCommand([spec.script, ...spec.args]);
+      const outerScript = [
+        command,
+        'first=$?',
+        'unset CM_DB_PATH CM_ROOT_DIR CM_PORT MCBD_PORT',
+        command,
+        'second=$?',
+        'printf "FIRST=%s SECOND=%s\\n" "$first" "$second"',
+      ].join('\n');
+      const run = runShell(sandbox, outerScript, {
+        extraEnv: {
+          CM_DB_PATH: '/inherited/db.sqlite',
+          CM_ROOT_DIR: '/inherited/root',
+          CM_PORT: String(sandbox.otherPort),
+          ...successExtras(sandbox, sandbox.envPort, needsListener(spec)),
+        },
       });
-      const expectedCommand = quotedCommand([item.script, ...item.args]);
-      assertFailure(sandbox, failed, ['CM_DB_PATH'], {
-        stdout: '',
-        failureCommand: expectedCommand,
-        portChoice: { value: String(sandbox.otherPort), numeric: true },
-        forbidden: [SECRET],
-      });
-      const hints = hintCommandsFrom(failed.result.stderr);
-      expect(hints.inherited.endsWith(` ${expectedCommand}`)).toBe(true);
-      expect(hints.meant.endsWith(` ${expectedCommand}`)).toBe(true);
+      expect(run.result.status, run.result.stderr).toBe(0);
+      expect(run.result.stdout).toContain('FIRST=1 SECOND=0');
+      expect(run.result.stderr).toContain(
+        expectedErrorStderr(sandbox.project, ['CM_DB_PATH', 'CM_ROOT_DIR']),
+      );
+      expect(run.result.stderr).not.toContain('WARNING:');
+      if (spec.daemon) await waitForLogLine(sandbox, 'npm start');
+      const calls = readCalls(sandbox);
+      if (needsListener(spec)) {
+        expect(calls).toContain(lsofLine(sandbox.envPort));
+        expect(calls).toContain(`kill ${sandbox.serverPid}`);
+        expect(calls.some((line) => line.includes(`-iTCP:${sandbox.otherPort}`))).toBe(false);
+        expect(calls).not.toContain(`kill ${sandbox.otherServerPid}`);
+      } else if (spec.id === 'start.sh foreground' || spec.id === 'build-and-start.sh foreground') {
+        expect(calls).toContain('npm start');
+      } else if (spec.daemon) {
+        expect(calls).toContain(lsofLine(sandbox.envPort));
+        expect(calls).toContain('nohup npm start');
+      }
     });
   }
 });
 
-describe('Issue #4916 I6: HINT command words are quoted for paths with spaces', () => {
-  it('quotes a project path with spaces and the emitted HINT command still works', () => {
-    const sandbox = createSandbox({ projectName: 'project with space' });
+describe('Issue #4916 I10: the status.sh line works from another worktree-shaped directory', () => {
+  it('shows the emitting worktree port and PID when run from another directory', () => {
+    const sandbox = createSandbox({ withPidFile: true });
     writeEnv(sandbox, failureEnv(sandbox));
-    const scriptPath = path.join(sandbox.project, 'scripts/stop.sh');
+    const before = workspaceSnapshot(sandbox);
     const run = runScript(sandbox, 'scripts/stop.sh', {
       absolute: true,
+      cwd: sandbox.other,
       extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
     });
-    expect(run.result.status).not.toBe(0);
-    expect(run.result.stderr).toBe(
-      expectedErrorStderr(
-        envPathOf(sandbox),
-        ['CM_DB_PATH'],
-        quotedCommand([scriptPath]),
-      ),
+    assertFailure(sandbox, run, ['CM_DB_PATH'], { forbidden: [SECRET] });
+    expect(workspaceSnapshot(sandbox)).toEqual(before);
+    const hintLine = run.result.stderr
+      .split('\n')
+      .find((line) => line.startsWith('HINT: Before that,'));
+    expect(hintLine).toBeDefined();
+    const statusScript = (hintLine as string).replace(/^.*too\): /, '');
+    expect(statusScript).toBe(path.join(sandbox.project, 'scripts/status.sh'));
+
+    fs.writeFileSync(
+      path.join(sandbox.other, '.env'),
+      [
+        `CM_DB_PATH=${path.join(sandbox.other, 'other.db')}`,
+        `CM_ROOT_DIR=${path.join(sandbox.other, 'other-root')}`,
+        `CM_PORT=${sandbox.otherPort}`,
+        `CM_AUTH_TOKEN_HASH=${SECRET}_OTHER`,
+        '',
+      ].join('\n'),
     );
-    expect(run.result.stderr).toContain('project\\ with\\ space/scripts/stop.sh');
-    const hint = singleHintCommandFrom(run.result.stderr);
-    const executed = runHintCommand(sandbox, hint, {
-      CM_DB_PATH: '/inherited/db.sqlite',
-      ...successExtras(sandbox, sandbox.envPort, true),
+    fs.mkdirSync(path.join(sandbox.other, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(sandbox.other, 'logs/server.pid'), `${sandbox.otherServerPid}\n`);
+
+    const statusResult = spawnSync('/bin/bash', [statusScript], {
+      cwd: sandbox.other,
+      env: baseEnv(sandbox, { extra: successExtras(sandbox, sandbox.envPort, true) }),
+      encoding: 'utf8',
+      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
     });
-    expect(executed.result.status, executed.result.stderr).toBe(0);
-    const calls = readCalls(sandbox);
-    expect(calls).toContain(lsofLine(sandbox.envPort));
-    expect(calls).toContain(`kill ${sandbox.serverPid}`);
+    assertSubprocessCompleted(statusResult, 'status.sh from another directory');
+    expect(statusResult.status, statusResult.stderr).toBe(0);
+    expect(statusResult.stdout).toContain(`Project: ${sandbox.project}`);
+    expect(statusResult.stdout).toContain(`  Port: ${sandbox.envPort}`);
+    expect(statusResult.stdout).toContain(`  PID: ${sandbox.serverPid}`);
+    expect(statusResult.stdout).toContain(`PID file (logs/server.pid): ${sandbox.serverPid}`);
+    expect(statusResult.stdout).not.toContain(String(sandbox.otherPort));
+    expect(statusResult.stdout).not.toContain(String(sandbox.otherServerPid));
   });
 });
 
@@ -1979,6 +1936,8 @@ describe('Issue #4916: documentation never recommends env -u CM_DB_PATH without 
     '.claude/skills/rebuild/SKILL.md',
     'docs/DEPLOYMENT.md',
     'docs/en/DEPLOYMENT.md',
+    'docs/user-guide/uat-isolation.md',
+    'docs/en/user-guide/uat-isolation.md',
   ] as const;
 
   it('has no fixed env -u CM_DB_PATH example that omits CM_PORT', () => {
@@ -1993,7 +1952,7 @@ describe('Issue #4916: documentation never recommends env -u CM_DB_PATH without 
         '- `env -u CM_DB_PATH -u CM_ROOT_DIR ./scripts/stop.sh && env -u CM_DB_PATH -u CM_ROOT_DIR ./scripts/build-and-start.sh --daemon`',
       ),
     ).toHaveLength(1);
-    expect(unsafeFixedEnvHintLines('env -u CM_DB_PATH -u CM_PORT ./scripts/stop.sh')).toEqual([]);
+    expect(unsafeFixedEnvHintLines('env -u CM_DB_PATH -u CM_PORT ./scripts/stop.sh')).toHaveLength(1);
   });
 });
 
@@ -2061,15 +2020,35 @@ const READ_ONLY_SPECS: ReadonlyArray<{ id: ReadOnlyId; script: string }> = [
   { id: 'health-check.sh', script: 'scripts/health-check.sh' },
 ];
 
-function expectedStatusStdout(sandbox: Sandbox, port: number, dbPath: string): string {
-  return [
+function expectedStatusStdout(
+  sandbox: Sandbox,
+  port: number,
+  dbPath: string,
+  options: { pm2?: boolean; pidFilePid?: number } = {},
+): string {
+  const lines = [
     'CommandMate Status',
     '==================',
+    `Project: ${sandbox.project}`,
     '',
+  ];
+  if (options.pm2) {
+    lines.push('PM2 Status:', 'commandmate online', '');
+  }
+  lines.push(
     'Process:',
     `  Port: ${port}`,
     `  PID: ${sandbox.serverPid}`,
     '',
+  );
+  if (options.pidFilePid !== undefined) {
+    lines.push(
+      `PID file (logs/server.pid): ${options.pidFilePid}`,
+      '  stop-server.sh, and stop.sh when PM2 is not installed, also stop this process, whatever the port.',
+      '',
+    );
+  }
+  lines.push(
     'Health Check:',
     '  ✓ Application is healthy (HTTP 200)',
     '',
@@ -2078,7 +2057,8 @@ function expectedStatusStdout(sandbox: Sandbox, port: number, dbPath: string): s
     '  Size: 4.0K',
     '',
     '',
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 function expectedHealthStdout(port: number, dbPath: string): string {
@@ -2133,7 +2113,7 @@ describe('Issue #4916: status.sh and health-check.sh only warn on a mismatch', (
         expect(run.result.status, run.result.stderr).toBe(0);
         expect(run.result.stdout).toBe(expectedReadOnlyStdout(sandbox, id, sandbox.envPort, envDb));
         expect(run.result.stderr).toBe(
-          expectedErrorStderr(envPathOf(sandbox), ['CM_DB_PATH'], run.command) + READ_ONLY_WARNING,
+          expectedErrorStderr(sandbox.project, ['CM_DB_PATH']) + READ_ONLY_WARNING,
         );
         expect(readCalls(sandbox)).toEqual(expectedReadOnlyCalls(sandbox.envPort));
         expect(run.result.stdout + run.result.stderr).not.toContain(SECRET);
@@ -2159,7 +2139,7 @@ describe('Issue #4916: status.sh and health-check.sh only warn on a mismatch', (
         expect(run.result.status, run.result.stderr).toBe(0);
         expect(run.result.stdout).toBe(expectedReadOnlyStdout(sandbox, id, sandbox.envPort, dotenvDb));
         expect(run.result.stderr).toBe(
-          expectedErrorStderr(envPathOf(sandbox), ['CM_ROOT_DIR'], run.command) + READ_ONLY_WARNING,
+          expectedErrorStderr(sandbox.project, ['CM_ROOT_DIR']) + READ_ONLY_WARNING,
         );
         expect(readCalls(sandbox)).toEqual(expectedReadOnlyCalls(sandbox.envPort));
         expect(run.result.stdout + run.result.stderr).not.toContain(SECRET);
@@ -2238,6 +2218,95 @@ describe('Issue #4916: status.sh and health-check.sh only warn on a mismatch', (
 });
 
 // =============================================================================
+// I10: status.sh shows the three targets and never signals
+// =============================================================================
+
+describe('Issue #4916 I10: status.sh shows PM2, the port listener and the PID file process', () => {
+  it('shows all three targets together and never sends a signal or a non-read pm2 command', () => {
+    const sandbox = createSandbox({ withPidFile: true });
+    const dotenvDb = path.join(sandbox.project, 'dotenv.sqlite');
+    fs.writeFileSync(dotenvDb, 'db');
+    fs.writeFileSync(path.join(sandbox.project, 'logs/server.pid'), `${sandbox.otherServerPid}\n`);
+    writeEnv(
+      sandbox,
+      [
+        `CM_DB_PATH=${dotenvDb}`,
+        `CM_ROOT_DIR=${sandbox.project}/repos`,
+        `CM_PORT=${sandbox.envPort}`,
+        `CM_AUTH_TOKEN_HASH=${SECRET}`,
+        '',
+      ].join('\n'),
+    );
+    const run = runScript(sandbox, 'scripts/status.sh', {
+      pm2: true,
+      extraEnv: {
+        FAKE_PM2_LIST: 'commandmate',
+        FAKE_PS_ALIVE_PIDS: `${sandbox.serverPid} ${sandbox.otherServerPid}`,
+        ...successExtras(sandbox, sandbox.envPort, true),
+      },
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.result.stderr).toBe('');
+    expect(run.result.stdout).toBe(
+      expectedStatusStdout(sandbox, sandbox.envPort, dotenvDb, {
+        pm2: true,
+        pidFilePid: sandbox.otherServerPid,
+      }),
+    );
+    const calls = readCalls(sandbox);
+    expect(calls).toContain('pm2 list');
+    expect(calls).toContain('pm2 status commandmate');
+    expect(calls.filter((line) => line.startsWith('kill '))).toEqual([]);
+    expect(
+      calls.filter(
+        (line) =>
+          line.startsWith('pm2 ') &&
+          !line.startsWith('pm2 list') &&
+          !line.startsWith('pm2 status'),
+      ),
+    ).toEqual([]);
+  });
+
+  const pidFileCases: Array<{ label: string; content: ((s: Sandbox) => string) | null }> = [
+    { label: 'missing', content: null },
+    { label: 'dead', content: (s) => `${s.otherServerPid}\n` },
+    { label: 'non-numeric', content: () => 'not-a-pid\n' },
+  ];
+
+  for (const item of pidFileCases) {
+    it(`omits the PID file section when logs/server.pid is ${item.label}`, () => {
+      const sandbox = createSandbox();
+      const dotenvDb = path.join(sandbox.project, 'dotenv.sqlite');
+      fs.writeFileSync(dotenvDb, 'db');
+      writeEnv(
+        sandbox,
+        [
+          `CM_DB_PATH=${dotenvDb}`,
+          `CM_ROOT_DIR=${sandbox.project}/repos`,
+          `CM_PORT=${sandbox.envPort}`,
+          `CM_AUTH_TOKEN_HASH=${SECRET}`,
+          '',
+        ].join('\n'),
+      );
+      if (item.content !== null) {
+        fs.writeFileSync(path.join(sandbox.project, 'logs/server.pid'), item.content(sandbox));
+      }
+      const run = runScript(sandbox, 'scripts/status.sh', {
+        extraEnv: {
+          FAKE_PS_ALIVE_PIDS: String(sandbox.serverPid),
+          ...successExtras(sandbox, sandbox.envPort, true),
+        },
+      });
+      expect(run.result.status, run.result.stderr).toBe(0);
+      expect(run.result.stderr).toBe('');
+      expect(run.result.stdout).toBe(expectedStatusStdout(sandbox, sandbox.envPort, dotenvDb));
+      expect(run.result.stdout).not.toContain('PID file (logs/server.pid):');
+      expect(readCalls(sandbox).filter((line) => line.startsWith('kill '))).toEqual([]);
+    });
+  }
+});
+
+// =============================================================================
 // I1: indirect paths and /rebuild chain
 // =============================================================================
 
@@ -2252,7 +2321,7 @@ describe('Issue #4916 I1: indirect stop paths and the /rebuild chain do not stop
     expect(run.result.status).not.toBe(0);
     expect(run.result.stdout).toBe('');
     expect(run.result.stderr).toBe(
-      expectedErrorStderr(envPathOf(sandbox), ['CM_DB_PATH'], './scripts/stop.sh'),
+      expectedErrorStderr(sandbox.project, ['CM_DB_PATH']),
     );
     expect(readCalls(sandbox)).toEqual([]);
     expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -2268,8 +2337,8 @@ describe('Issue #4916 I1: indirect stop paths and the /rebuild chain do not stop
     expect(run.result.status).not.toBe(0);
     expect(run.result.stdout).toBe('Restarting CommandMate...\nStopping...\nStarting...\n');
     expect(run.result.stderr).toBe(
-      expectedErrorStderr(envPathOf(sandbox), ['CM_DB_PATH'], './scripts/stop.sh') +
-        expectedErrorStderr(envPathOf(sandbox), ['CM_DB_PATH'], './scripts/start.sh'),
+      expectedErrorStderr(sandbox.project, ['CM_DB_PATH']) +
+        expectedErrorStderr(sandbox.project, ['CM_DB_PATH']),
     );
     expect(readCalls(sandbox)).toEqual(['sleep 2']);
     expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -2282,4 +2351,54 @@ describe('Issue #4916 I1: indirect stop paths and the /rebuild chain do not stop
     const audit = auditLoadEnvConsumers(path.join(REPO_ROOT, 'scripts'));
     expect(audit.consumers.find((c) => c.file === 'build-and-start.sh')?.guard).toBe('exit');
   });
+});
+
+describe('Issue #4916 r5: restart-nobuild uses the .env updated between stop and start', () => {
+  for (const key of ['CM_ROOT_DIR', 'CM_DB_PATH'] as const) {
+    it(`reads the new .env ${key} for start after stop`, async () => {
+      const sandbox = createSandbox();
+      const base = {
+        CM_DB_PATH: `${sandbox.project}/old.db`,
+        CM_ROOT_DIR: `${sandbox.project}/old-root`,
+        CM_PORT: String(sandbox.envPort),
+      };
+      const updated = {
+        ...base,
+        [key]: key === 'CM_DB_PATH' ? `${sandbox.project}/new.db` : `${sandbox.project}/new-root`,
+      };
+      const envFrom = (values: Record<string, string>): string =>
+        [
+          `CM_DB_PATH=${values.CM_DB_PATH}`,
+          `CM_ROOT_DIR=${values.CM_ROOT_DIR}`,
+          `CM_PORT=${values.CM_PORT}`,
+          `CM_AUTH_TOKEN_HASH=${SECRET}`,
+          '',
+        ].join('\n');
+      writeEnv(sandbox, envFrom(base));
+      const marker = path.join(sandbox.root, 'new.env');
+      fs.writeFileSync(marker, envFrom(updated));
+      const hook = path.join(sandbox.root, 'sleep-hook.sh');
+      writeExecutable(
+        hook,
+        ['#!/bin/bash', 'if [ -f "$FAKE_HOOK_ONCE" ]; then mv "$FAKE_HOOK_ONCE" "$FAKE_HOOK_TARGET"; fi', ''].join('\n'),
+      );
+      const spec = STOP_SIDE_SPECS.find(
+        (candidate) => candidate.id === 'restart-nobuild.sh',
+      ) as ScriptSpec;
+      const run = runScript(sandbox, spec.script, {
+        extraEnv: {
+          FAKE_SLEEP_HOOK: hook,
+          FAKE_HOOK_ONCE: marker,
+          FAKE_HOOK_TARGET: envPathOf(sandbox),
+          ...successExtras(sandbox, sandbox.envPort, true),
+        },
+      });
+      await assertSuccess(sandbox, spec, run, {
+        expectedStderr: '',
+        port: sandbox.envPort,
+      });
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(fs.readFileSync(envPathOf(sandbox), 'utf8')).toBe(envFrom(updated));
+    });
+  }
 });
