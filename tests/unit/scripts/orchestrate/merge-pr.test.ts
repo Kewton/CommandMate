@@ -110,7 +110,7 @@ describe('judgeChecks (6-3)', () => {
   describe('LAST_REQUIRED_CHECKS and ci-pr.yml are the same list (#4135)', () => {
     it('every check the workflow registers is required, matrix shards and the aggregate included', () => {
       const names = checkNamesOfWorkflow();
-      expect(names).toEqual(expect.arrayContaining(['Unit Tests (shard 1/4)', 'Unit Tests (shard 4/4)', 'Unit Tests', 'Build']));
+      expect(names).toEqual(expect.arrayContaining(['Unit Tests (shard 1/6)', 'Unit Tests (shard 6/6)', 'Unit Tests', 'Build']));
       expect(names.filter((name) => !LAST_REQUIRED_CHECKS.includes(name))).toEqual([]);
     });
 
@@ -577,13 +577,13 @@ describe('main: merges once', () => {
       expect(code).toBe(124);
       expect(err).toContain('Build (not registered)');
       expect(err).toContain('Unit Tests (not registered)');
-      expect(err).toContain('Unit Tests (shard 1/4) (not registered)');
+      expect(err).toContain('Unit Tests (shard 1/6) (not registered)');
       expect(fake.ghCalls('pr merge')).toHaveLength(0);
     });
 
     it('with --last, any one job that registers late holds it: the rest green is not the full CI', () => {
       recordReady(HEAD_A, FULL);
-      for (const late of ['Security Audit', 'Unit Tests (shard 3/4)', 'Legacy tmux (<3.2) reading-mode no-op']) {
+      for (const late of ['Security Audit', 'Unit Tests (shard 3/6)', 'Legacy tmux (<3.2) reading-mode no-op']) {
         const fake = fakeGit({ prs: [openPr()], checks: [fullCi().filter((check) => check.name !== late)] });
         const { code, err } = runMain(fake, '--last', '--ci-timeout', '60');
         expect(code).toBe(124);

@@ -178,7 +178,7 @@ export function traceableFiles(files, root) {
  * CI=true), all groups at once, each in its own short TMPDIR.
  */
 
-/** Groups run at once. CI runs its unit tests as 4 shards too. */
+/** Groups run at once. CI runs its unit tests as 6 shards. */
 export const MAX_GROUPS = 4;
 
 /**

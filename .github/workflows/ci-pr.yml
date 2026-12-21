@@ -21,7 +21,7 @@ name: CI
 #   E2E Tests                             12    6.2m    16.2m    30
 #   E2E Tests (shard N/3)                  -       -        -    30
 #   E2E Tests (aggregate)                  -       -        -    10
-#   Unit Tests (shard N/4)                 -       -        -    30
+#   Unit Tests (shard N/6)                 -       -        -    30
 #   Unit Tests (aggregate)                 -       -        -    10
 #   Build                                 12    2.3m     2.5m    10
 #   Integration Tests                     12    2.1m     2.4m    10
@@ -47,6 +47,13 @@ name: CI
 # aggregate job that the `main` branch protection requires. Before the split it
 # measured 12.3m median / 13.2m max (n=12, 2026-08-19) and 15.9-17.1m on the six
 # develop push runs before 2026-09-18. Fill the two rows above from post-split runs.
+#
+# [Issue #4691] Six shards since 2026-12-22 (`--shard=N/6`, about 580 files each). Over the 46
+# successful runs of 2026-12-19..21 the four shards took, median / max: 22.3 / 25.5, 23.9 / 27.6,
+# 20.9 / 23.7 and 25.0 / 27.8m (the longest is PR run 50814013602) against the cap of 30. vitest
+# deals the files out by count, not by duration, so the same shard was the longest every time.
+# Replaying the recorded durations over six shards puts the longest at 19.0m median / 20.2m worst;
+# that is a calculation, not a measurement.
 #
 # [Issue #4308] `E2E Tests` was split the same way: three matrix shards
 # (`npm run test:e2e -- --shard=N/3`, each booting its own dev webServer) plus
@@ -550,7 +557,7 @@ jobs:
         run: npx tsc --noEmit
 
   test-unit:
-    name: Unit Tests (shard ${{ matrix.shard }}/4)
+    name: Unit Tests (shard ${{ matrix.shard }}/6)
     # [self-hosted] This repository's ephemeral self-hosted runners (labels:
     # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
     # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
@@ -563,9 +570,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     # [Issue #2638] 1 shard の見込みは 4〜5 分。実測前の暫定値（実測後に `max x 2, floor 10` で見直す）
     # [Issue #4624] 実測 17.7〜19.8 分で 20 分の時間切れが 2 回。人の決定で 30（E2E と同じ）
+    # [Issue #4691] 4 本の最長が 27.8 分（run 50814013602）まで延びたので 6 本に分けた。上限は 30 のまま
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -607,14 +615,14 @@ jobs:
         run: npm ci --no-audit
 
       - name: Run unit tests
-        run: npm run test:unit -- --shard=${{ matrix.shard }}/4
+        run: npm run test:unit -- --shard=${{ matrix.shard }}/6
         env:
           CI: 'true'
           NODE_OPTIONS: '--max-old-space-size=6144'
 
   test-unit-result:
     name: Unit Tests
-    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、4 本の shard の結果から 1 つにまとめて報告する。
+    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、6 本の shard の結果から 1 つにまとめて報告する。
     # checkout も npm ci もしないので、self-hosted の枠を使わずに GitHub-hosted で走らせる。
     needs: test-unit
     if: always()

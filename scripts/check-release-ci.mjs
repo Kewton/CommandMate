@@ -39,7 +39,7 @@ import { execFileSync } from 'child_process';
 /**
  * `main`'s branch protection requires exactly these (measured 2026-10-03:
  * `gh api repos/Kewton/CommandMate/branches/main/protection/required_status_checks`).
- * `Unit Tests` is the aggregate of the four shards (ci-pr.yml `test-unit-result`).
+ * `Unit Tests` is the aggregate of the six shards (ci-pr.yml `test-unit-result`).
  */
 export const DEFAULT_REQUIRED_CHECKS = ['Unit Tests', 'Build'];
 
