@@ -38,11 +38,12 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`restart-nobuild.sh` も `stop-server.sh` の失敗で止まります。
 
-直し方は、そのコマンドだけ環境変数を外すか、`.env` を合わせます:
+直し方は、**script が出す `HINT` の行をそのまま使う**ことです。固定の `env -u ...` の例を当てはめないでください。環境に `CM_PORT` も在るときは、`HINT` は 2 通り（`If CM_PORT was inherited too:` の行と、`If you meant port ...:` の行）を出します。**どちらを選ぶかで、止まるサーバー・起動するポートが変わります。**
 
-```bash
-cd {TARGET_DIR} && env -u CM_DB_PATH -u CM_ROOT_DIR ./scripts/stop.sh && env -u CM_DB_PATH -u CM_ROOT_DIR ./scripts/build-and-start.sh --daemon
-```
+- 継いだ `CM_PORT` も外して `.env` のポートを使うなら、`If CM_PORT was inherited too:` の行を使う。
+- `/rebuild --port {port}` のように、そのポートを意図した（`CM_PORT={port}` を付けた）なら、`If you meant port {port}:` の行を使う。
+
+`HINT` の行は 1 つのコマンド分なので、`/rebuild` の `stop.sh` に `HINT` の `env …` を付けて流したら、続く `build-and-start.sh --daemon` にも同じ `env …`（同じキーの外し方と `CM_PORT` の指定）を付けてください。`.env` を直して合わせる方法もあります。
 
 `CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
 
