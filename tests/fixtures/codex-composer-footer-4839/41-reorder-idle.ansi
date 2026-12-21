@@ -1,0 +1,71 @@
+codex --no-daemon -c features.daemon_auto_start=false --disable hooks -c 'notify=[]' -c 'projects={"/Users/probeuser/codex-probe-0.179.0/repo"={trust_level="trusted"}}' -s read-only -a never -c tui.an
+imations=false "Run the shell command sleep 40, then reply done."[1;7m%[0m
+
+probe-host-xxxxxx% codex --no-daemon -c features.daemon_auto_start=false --disable hooks -c 'notify=[]' -c 'projects={"/Users/probeuser/codex-probe-0.179.0/repo"={trust_level="trusted"}}' -s read-only
+ -a never -c tui.animations=false "Run the shell command sleep 40, then reply done."
+Token usage: total=2,615 input=2,514 (+ 11,520 cached) output=101
+To continue this session, run:
+  [36mcodex resume 00000000-0000-0000-0000-000000000000[39m
+Or run [36mcodex resume --all[39m and select [36mRun sleep 40 command[39m.
+probe-host-xxxxxx% clear
+
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.179.0)[0m
+     [2m~/codex-probe-0.179.0/repo[0m
+
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68m"Run the shell command sleep 12, then reply done."
+
+[39m[49m
+[2m▸ Worked for 17s • 19:32
+[0m
+[2m• [0mdone
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anything[0m
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;2;242;181;144mContext 99% left[39m · [38;2;171;223;167m~/codex-probe-0.179.0/repo[39m · [38;2;143;179;239mmaster[39m · [38;2;246;226;183mGPT-6.3-Astra high[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                                                                                                                               ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view

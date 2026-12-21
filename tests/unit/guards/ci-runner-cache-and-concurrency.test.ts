@@ -14,6 +14,10 @@
  * `concurrency`, so 32 of 285 PR runs over W35-W36 were still occupying runners
  * for a commit that had already been superseded.
  *
+ * Since #4691 every job is GitHub-hosted again. The condition stays in the
+ * workflow, and both of its sides are still checked here, so a job that moves back
+ * to a self-hosted runner does not bring the slow restore with it.
+ *
  * ## Why a test rather than a comment
  *
  * Both fixes live in a GitHub Actions expression, and an expression is the one
@@ -267,7 +271,7 @@ function toDisplayString(value: ExpressionValue): string {
  * is what lets `cancel-in-progress` end up a real boolean.
  */
 function evaluateScalar(source: string, contexts: Contexts): ExpressionValue {
-  const whole = /^\$\{\{([\s\S]*)\}\}$/.exec(source.trim());
+  const whole = /^\$\{\{((?:(?!\}\})[\s\S])*)\}\}$/.exec(source.trim());
   if (whole) return evaluateExpression(whole[1], contexts);
   return source.replace(/\$\{\{([\s\S]*?)\}\}/g, (_match, body: string) =>
     toDisplayString(evaluateExpression(body, contexts))
@@ -301,15 +305,13 @@ function readWorkflow(file: string): Workflow {
 const ciWorkflow = readWorkflow(CI_WORKFLOW);
 
 /**
- * Every `actions/setup-node` step of a job that can land on a self-hosted
- * runner. `runs-on` here is itself an expression (fork PRs fall back to
- * `ubuntu-latest`), so the test for "can be self-hosted" is whether the literal
- * appears in it at all — a job pinned to `ubuntu-latest` is genuinely outside
- * this rule and may keep its cache.
+ * Every `actions/setup-node` step of the workflow, whatever its job's `runs-on`.
+ * It used to pick the jobs whose `runs-on` named `self-hosted`; none does since
+ * #4691, and the rule is about the `cache:` input, which must be right on either
+ * kind of runner.
  */
-function selfHostedSetupNodeSteps(): Array<{ jobId: string; step: WorkflowStep }> {
+function setupNodeSteps(): Array<{ jobId: string; step: WorkflowStep }> {
   return Object.entries(ciWorkflow.jobs ?? {}).flatMap(([jobId, job]) => {
-    if (!JSON.stringify(job['runs-on'] ?? '').includes('self-hosted')) return [];
     return (job.steps ?? [])
       .filter((step) => (step.uses ?? '').startsWith('actions/setup-node'))
       .map((step) => ({ jobId, step }));
@@ -318,6 +320,7 @@ function selfHostedSetupNodeSteps(): Array<{ jobId: string; step: WorkflowStep }
 
 const SELF_HOSTED = { runner: { environment: 'self-hosted', os: 'Linux', arch: 'ARM64' } };
 const GITHUB_HOSTED = { runner: { environment: 'github-hosted', os: 'Linux', arch: 'X64' } };
+const GITHUB_HOSTED_ARM = { runner: { environment: 'github-hosted', os: 'Linux', arch: 'ARM64' } };
 
 const pullRequestRun = (prNumber: number, runId: number): Contexts => ({
   github: {
@@ -362,10 +365,14 @@ describe('evaluator behaviour (positive control for everything below)', () => {
   it('interpolates several expressions into one scalar', () => {
     expect(evaluateScalar("a-${{ 'b' }}-${{ 1 }}", {})).toBe('a-b-1');
   });
+
+  it('interpolates a scalar that both starts and ends with an expression (#4691)', () => {
+    expect(evaluateScalar("${{ 'a' }}-b-${{ 1 }}", {})).toBe('a-b-1');
+  });
 });
 
 describe(`${CI_WORKFLOW}: npm cache is conditioned on the runner (Issue #2329)`, () => {
-  const steps = selfHostedSetupNodeSteps();
+  const steps = setupNodeSteps();
 
   // Anti-vacuity: if the parse, the filter or the job list ever comes back
   // empty, every assertion below passes over nothing.
@@ -407,6 +414,31 @@ describe(`${CI_WORKFLOW}: npm cache is conditioned on the runner (Issue #2329)`,
       ).toBe('npm');
     }
   );
+
+  it.each(steps.map(({ jobId, step }) => [jobId, step] as const))(
+    '%s: caches npm on a GitHub-hosted ARM64 runner, which is where it runs (#4691)',
+    (jobId, step) => {
+      expect(
+        evaluateScalar(step.with?.cache as string, GITHUB_HOSTED_ARM),
+        `${jobId} would run without the npm cache on ubuntu-24.04-arm`
+      ).toBe('npm');
+    }
+  );
+
+  it('keeps the Playwright browsers of x64 and ARM64 under different keys', () => {
+    const cacheSteps = (ciWorkflow.jobs?.['test-e2e']?.steps ?? []).filter((step) =>
+      (step.uses ?? '').startsWith('actions/cache')
+    );
+    expect(cacheSteps, 'the E2E job must have exactly one actions/cache step').toHaveLength(1);
+
+    const steps = { playwright: { outputs: { version: '9.8.7' } } };
+    const keyOn = (runner: Contexts): string =>
+      String(evaluateScalar(String(cacheSteps[0].with?.key), { ...runner, steps }));
+    // The version is in both, so the keys were really evaluated and not both empty.
+    expect(keyOn(GITHUB_HOSTED)).toContain('9.8.7');
+    expect(keyOn(GITHUB_HOSTED_ARM)).toContain('9.8.7');
+    expect(keyOn(GITHUB_HOSTED_ARM)).not.toBe(keyOn(GITHUB_HOSTED));
+  });
 });
 
 describe(`${CI_WORKFLOW}: concurrency (Issue #2329)`, () => {
