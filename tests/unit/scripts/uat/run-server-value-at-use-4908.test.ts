@@ -331,8 +331,8 @@ async function handoffFails(box: Box, stage: string, child: 'leader' | 'member')
   return runGuarded(box, `sb_child ${child}\n${memory(box, '$SB_CHILD', 'before-go')}\nHANDOFF_SETTLE_SEC=0\nup_handoff_fail ${stage}`);
 }
 
-async function upWhole(box: Box): Promise<Ran> {
-  const ran = await runGuarded(box, `${UP(box)} --wait-listen 20 --own-home`);
+async function upWhole(box: Box, extra: Record<string, string> = {}): Promise<Ran> {
+  const ran = await runGuarded(box, `${UP(box)} --wait-listen 20 --own-home`, extra);
   expect(ran.status, ran.stderr).toBe(0);
   return ran;
 }
@@ -961,6 +961,54 @@ describe('a look that does not stop, or not the look it was, must be red (#4908 
     const found = differencesOf(changed(after, `${after}    state_set "$UP_STATE" x y\n`));
     expect(found[0]).toBe('added: state cmd_up: state_set "$UP_STATE" x y');
     expect(found.length).toBeLessThan(4);
+  });
+});
+
+describe('the record of a run is whole, or it is said that it is not (#4908 r2, V14)', () => {
+  /** The records as they were written, each with its end. */
+  const written = (box: Box): string[] => fs.readFileSync(box.trace, 'latin1').match(/[^\n]*\n|[^\n]+$/g) ?? [];
+
+  it('`up` with a PATH of 4000 bytes and more, twice at the same time: no record is over 1000 bytes', async () => {
+    const boxes = [makeBox(SOURCE), makeBox(SOURCE)];
+    try {
+      const long = [process.env.PATH, `/${'x'.repeat(2000)}`, `/${'あ'.repeat(700)}`].join(':');
+      const ran = await Promise.allSettled(boxes.map((box) => upWhole(box, { PATH: long })));
+      const lengths = boxes.flatMap(written).map((record) => record.length);
+      expect(lengths.length).toBeGreaterThan(500);
+      expect(lengths.filter((bytes) => bytes > 1000)).toStrictEqual([]);
+      expect(ran.map(({ status }) => status)).toStrictEqual(['fulfilled', 'fulfilled']);
+    } finally {
+      boxes.forEach(clearBox);
+    }
+  });
+
+  it('a record with another inside it, one that was cut off, one that is too long: each is refused by name', async () => {
+    const box = makeBox(SOURCE);
+    try {
+      await runGuarded(box, 'log one\nlog two');
+      const [first, second] = written(box).slice(-2);
+      expect(readTrace(first + second)).toHaveLength(2);
+      const said = (text: string): string => {
+        try {
+          return `read as ${readTrace(text).length} records`;
+        } catch (error) {
+          return (error as Error).message;
+        }
+      };
+      const wrong: string[] = [];
+      for (let at = 1; at < first.length; at++) {
+        const mixed = said(first.slice(0, at) + second + first.slice(at));
+        if (!mixed.startsWith('the record is mixed up')) wrong.push(`mixed at ${at}: ${mixed}`);
+        const cut = said(second + first.slice(0, at));
+        if (!cut.startsWith('the record is cut off')) wrong.push(`cut at ${at}: ${cut}`);
+      }
+      const last = first.lastIndexOf('\x1f');
+      const long = said(`${first.slice(0, last)}\x1f${'x'.repeat(1200)}${first.slice(last + 1)}${second}`);
+      if (!long.startsWith('the record is too long')) wrong.push(`too long: ${long}`);
+      expect(wrong).toStrictEqual([]);
+    } finally {
+      clearBox(box);
+    }
   });
 });
 
