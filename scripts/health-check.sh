@@ -9,7 +9,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Load .env file (for CM_PORT, CM_DB_PATH etc.)
-source "$SCRIPT_DIR/load-env.sh"
+source "$SCRIPT_DIR/load-env.sh" || echo "WARNING: inherited CM_DB_PATH or CM_ROOT_DIR differs from .env; continuing because this script is read-only." >&2
 # find_listen_pids_by_port (Issue #2473)
 source "$SCRIPT_DIR/lib/port-pids.sh"
 
