@@ -17,6 +17,11 @@
  * calls of the functions that act are held as lists too. What was found missing in the review of 08c529d2a has a
  * control each (`#4908 r1`), and the looks are broken by machine for every act.
  *
+ * Beside the lists, which know only what they look for, the whole file is held by prints (PIECES): any letter of
+ * run-server.sh changed is red. It is that ONE file: what it loads or calls (verify-run.sh, run-lock.sh, machine-lock.sh,
+ * port-pids.sh, server-mark-cli.js), and functions or a BASH_ENV of the environment, are outside. When stage 2 changes
+ * the script and writes new prints, the prints say nothing about that change: the lists do.
+ *
  * A `weak` or a `none` in the oracle is a baseline, not a mark of safety: see its head.
  *
  * The scenes: `up` and `down` whole (one after the other on one run dir); `up` whole with the state made unwritable
@@ -36,6 +41,9 @@
  *     is written down and fails the test. No body and no copy may go round the wrapper (`builtin kill`, a path). The test's own clean-up signals only what is written down there and still has that start time;
  *   - wherever the test is cut (the 60 s limit, a SIGKILL, vitest gone) what it started ends by itself: a scene's shell
  *     and the child it forks have an alarm (LIFE_SEC, kept through exec), the test's server its own timer;
+ *   - a process is told by its number and its start time, and ps gives that in whole seconds: a number used again within
+ *     the same second, and one that changes hands in the moment between the look and the signal, are not told apart
+ *     (nor are they by the script's own looks);
  *   - `tmux` is a stub (no tmux server is started) and the port is not opened: the test's server writes a file and
  *     find_listen_pids_by_port reads it;
  *   - the last describe holds, by a scan of this file, that nothing here starts the script without the guards.
@@ -43,6 +51,7 @@
  * @vitest-environment node
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,13 +71,14 @@ import {
   OLD_FORM,
   OPAQUE,
   OUTSIDE,
+  PIECES,
   POINTS,
   STATIC_ROWS,
   UNGRADED,
   valueAtUseOracle,
   type OraclePoint,
 } from './run-server-value-at-use-4908.oracle';
-import { TRACED, callInside, gradeTrace, hasIdentity, readTrace, scanScript, type Fixed, type Point, type Scan, type Seen, type TraceRecord } from './run-server-value-at-use-4908.scan';
+import { CAPS, TRACED, TraceReadError, callInside, gradeTrace, hasIdentity, piecesOf, readTrace, scanScript, type Fixed, type Point, type Scan, type Seen, type TraceRecord } from './run-server-value-at-use-4908.scan';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const RUN_SERVER = path.join(REPO_ROOT, 'scripts/uat/run-server.sh');
@@ -226,10 +236,23 @@ function guards(box: Box): string {
   ].join('\n');
 }
 
-/** The DEBUG trap: PIPESTATUS (`$?` is 0 after an `if` whose condition was false, PIPESTATUS is not), FUNCNAME, BASH_SUBSHELL, LINENO, `$*`, the variables the looks compare and the command, ended by a record separator. */
-// One line a record: the shell writes its output line by line, and the shells of a pipeline write at the same time.
-const RECORDED = ['${PIPESTATUS[0]:-0}', '${FUNCNAME[*]:-main}', '$BASH_SUBSHELL', '$LINENO', '${*//$SB_NL/ }', ...TRACED.map((name) => `\${${name}-}`), '${BASH_COMMAND//$SB_NL/ }'];
-const RECORD_TRAP = `trap 'printf "${RECORDED.map(() => '%s').join('\\037')}\\036\\n" ${RECORDED.map((v) => `"${v}"`).join(' ')} >>"$SB_ROOT/trace"' DEBUG`;
+/**
+ * The DEBUG trap: a record a command, as readTrace reads it. In one statement, before anything else can change them:
+ * PIPESTATUS (`$?` is 0 after an `if` whose condition was false, PIPESTATUS is not), LINENO, FUNCNAME, `$*`, the
+ * variables the looks compare and the command.
+ *
+ * The shells of a pipeline, and a child and its parent, write at the same time. bash writes a line in one piece only up
+ * to 1024 bytes (measured: rows of 1100 came apart), and its own newline ends a piece: so newlines are made blanks, in every part, and
+ * each part is cut at its CAPS, 1000 bytes in all, with the length it had written beside it. The shell counts bytes, not
+ * characters: boxEnv sets LC_ALL=C. The wrapper `env` below (all the environment as its arguments) is not recorded.
+ */
+const RECORD_TRAP = [
+  `trap 'SB_P="\${PIPESTATUS[0]:-0}" SB_L="$LINENO" SB_F="\${FUNCNAME[*]:-main}" SB_F="\${SB_F//$SB_NL/ }" SB_A="\${*//$SB_NL/ }"`,
+  `SB_V="${TRACED.map((name) => `\${${name}-}`).join('|')}" SB_V="\${SB_V//$SB_NL/ }" SB_C="\${BASH_COMMAND//$SB_NL/ }";`,
+  '[ "${FUNCNAME[0]:-main}" = env ] ||',
+  `printf "\\035%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\036\\n" "$SB_P" "$BASH_SUBSHELL" "$SB_L" "\${#SB_F} \${#SB_A} \${#SB_V} \${#SB_C}"`,
+  `"\${SB_F:0:${CAPS.stack}}" "\${SB_A:0:${CAPS.args}}" "\${SB_V:0:${CAPS.values}}" "\${SB_C:0:${CAPS.command}}" >>"$SB_ROOT/trace"' DEBUG`,
+].join(' ');
 
 /** What signals without the wrapper of `kill`, or takes it away. */
 const ROUND_THE_WRAPPER = /\b(?:builtin|command|env|exec|xargs)\s+(?:-\S+\s+)*kill\b|\/kill\b|\bunset\s+-f\b/;
@@ -251,6 +274,7 @@ function boxEnv(box: Box, extra: Record<string, string>): NodeJS.ProcessEnv {
     HOME: path.join(box.root, 'home'),
     TMPDIR: path.join(box.root, 'tmp'),
     ...extra,
+    LC_ALL: 'C',
   };
 }
 
@@ -260,12 +284,29 @@ interface Ran {
   records: TraceRecord[];
 }
 
+/** The records of <box>'s run of <body>; the functions they name must be those of the copies and of the one script. */
+function recordsOf(box: Box, body: string, known: ReadonlySet<string>): TraceRecord[] {
+  try {
+    return readTrace(fs.readFileSync(box.trace), known);
+  } catch (error) {
+    if (error instanceof TraceReadError) error.message += `\nin the run of: ${body.slice(0, 300)}`;
+    throw error;
+  }
+}
+
+/** The functions <texts> define (the guards keep some of the script's under another name). */
+function knownIn(texts: string[]): Set<string> {
+  const named = texts.flatMap((text) => [...text.matchAll(/([A-Za-z_]\w*)\(\)/g)].map((m) => m[1]));
+  return new Set(['main', ...named, ...named.map((name) => `sb_real_${name}`)]);
+}
+
 /** guardedScript(<body>) run to its end (or until <cut> holds: its shell alone is then SIGKILLed); a refusal of the guards fails here. */
 async function runGuarded(box: Box, body: string, extra: Record<string, string> = {}, cut?: () => boolean): Promise<Ran> {
   const copies = ['scripts/uat/run-server.sh', ...LOADED].map((file) => fs.readFileSync(path.join(box.root, 'repo', file), 'utf8').replace(/^\s*#.*$/gm, ''));
   for (const text of [body, ...copies]) if (ROUND_THE_WRAPPER.test(text)) throw new Error(`goes round the wrapper of kill: ${ROUND_THE_WRAPPER.exec(text)?.[0]}`);
+  const script = guardedScript(box, body);
   fs.writeFileSync(box.trace, '');
-  const child = spawn('perl', [...WITH_LIFE, String(LIFE_SEC), 'bash', '-c', guardedScript(box, body)], { cwd: box.root, env: boxEnv(box, extra), stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn('perl', [...WITH_LIFE, String(LIFE_SEC), 'bash', '-c', script], { cwd: box.root, env: boxEnv(box, extra), stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
   const status = await new Promise<number>((resolve, reject) => {
@@ -285,7 +326,7 @@ async function runGuarded(box: Box, body: string, extra: Record<string, string> 
   });
   const refused = fs.readFileSync(box.refused, 'utf8');
   if (refused !== '') throw new Error(`the guards refused: ${refused}\n${stderr}`);
-  return { status, stderr, records: readTrace(fs.readFileSync(box.trace, 'utf8')) };
+  return { status, stderr, records: recordsOf(box, body, knownIn([script, ...copies])) };
 }
 
 // ------------------------------------------------------------------ the scenes
@@ -451,6 +492,8 @@ function markGrade(observed: Observed, verb: string): Seen {
 function seenIn(observed: Observed | undefined, point: Point): Seen | string {
   if (!observed) return 'no such scene';
   const places = placesOf(observed, point);
+  const cut = observed.records.find((r) => r.fn === point.fn && r.line === point.line && r.cut.has('command') && point.text.startsWith(r.command.slice(0, -1)));
+  if (cut) return `its record was cut: ${cut.command}`;
   if (places.length === 0) return `not reached in ${observed.box.scene}`;
   const all = places.map((at) => (point.kind === 'mark' ? markGrade(observed, point.text.split(' ')[2]) : gradeTrace(observed.records, at, point.kind, observed.box)));
   return all.every((one) => JSON.stringify(one) === JSON.stringify(all[0])) ? all[0] : `not the same each time: ${JSON.stringify(all)}`;
@@ -964,10 +1007,31 @@ describe('a look that does not stop, or not the look it was, must be red (#4908 
   });
 });
 
-/** What is not the same in <script> as in the file the oracle holds, or ''. */
-const wholeFile = (_script: string): string => '';
-/** The records of a trace. */
-const readRecords = (text: string): TraceRecord[] => readTrace(text);
+type Held = readonly (readonly [string, string])[];
+const heldOf = (script: string): Held => piecesOf(script).map(({ name, text }) => [name, createHash('sha256').update(text).digest('hex').slice(0, 16)]);
+
+/** What is not the same in the pieces of <script> as in the oracle's, and what to do; '' when nothing is. */
+function wholeFile(script: string): string {
+  const got = heldOf(script);
+  if (JSON.stringify(got) === JSON.stringify(PIECES)) return '';
+  const left = PIECES.map(([name, print]) => `${name} ${print}`);
+  const said: string[] = [];
+  for (const [name, print] of got) {
+    const at = left.indexOf(`${name} ${print}`);
+    if (at < 0) said.push(`changed or new: ${name} (its print is now '${print}')`);
+    else left.splice(at, 1);
+  }
+  for (const one of left) if (!got.some(([name]) => one.startsWith(`${name} `))) said.push(`gone: ${one}`);
+  if (said.length === 0) said.push(`moved, or one of two gone: ${left.join(', ') || got.filter(([name], i) => name !== PIECES[i]?.[0]).map(([name]) => name).join(', ')}`);
+  return [
+    ...said.map((line) => `run-server.sh, ${line}`),
+    'Read the grades of the acts again (級を見直す): are the lists of the oracle still as strong? Then write the new print into PIECES by hand,',
+    'and `table-change: <the row and why>` into the body of the commit.',
+  ].join('\n');
+}
+
+/** The records of a trace of the script as it is. */
+const readRecords = (text: string): TraceRecord[] => readTrace(text, new Set(['log', 'sb_body', 'main']));
 
 describe('the record of a run is whole, or it is said that it is not (#4908 r2, V14)', () => {
   /** The records as they were written, each with its end. */
@@ -985,6 +1049,39 @@ describe('the record of a run is whole, or it is said that it is not (#4908 r2, 
     } finally {
       clearBox(box);
     }
+  });
+
+  it('what was cut is said to be, by bytes; no act of the 44 and no look was, and reading by one that was is refused', async () => {
+    expect(Object.values(POINTS).filter(({ text }) => Buffer.byteLength(text) >= CAPS.command)).toStrictEqual([]);
+    const cut = Object.values(await playAll()).flatMap(({ records }) => records.filter((r) => r.cut.has('command')));
+    // The fork's `env -i …` line, and nothing else.
+    expect([...new Set(cut.map((r) => `${r.fn}: ${r.command.slice(0, 14)}`))]).toStrictEqual(['cmd_up: env -i HOME="$']);
+
+    const box = makeBox(SOURCE);
+    try {
+      const { records } = await runGuarded(box, `log "${'あ'.repeat(400)}"\nlog "$(printf 'x%.0s' {1..${CAPS.args}})"`);
+      expect(Math.max(...written(box).map((record) => record.length))).toBeLessThan(1001);
+      const inLog = records.filter((r) => r.fn === 'log' && r.stack.startsWith('log sb_body'));
+      expect([...new Set(inLog.map((r) => [...r.cut].join()))].sort()).toStrictEqual(['', 'args', 'args,command']);
+      expect(records.filter((r) => r.command.startsWith('log ') && r.cut.has('command'))).not.toHaveLength(0);
+    } finally {
+      clearBox(box);
+    }
+
+    const record = (command: string, cutAt: ('args' | 'values' | 'command')[] = [], fn = 'f', args = 'a'): TraceRecord => ({
+      status: 0, stack: fn === 'f' ? 'f' : `${fn} f`, subshell: 0, fn, line: 1, args, values: { lstart: 's' }, cut: new Set(cutAt), command, // prettier-ignore
+    });
+    const look = '[ "$(server_lstart_of "$pid")" = "$lstart" ]';
+    const run = (one: TraceRecord, reads: ('args' | 'values' | 'command')[] = []): string => {
+      const records = [one, record('ps', reads, 'server_lstart_of', '7'), record('kill "$pid"'), record('x', [], 'kill', '7')];
+      try {
+        return gradeTrace(records, 2, 'signal', { serverPid: '7', runId: 'r', lstarts: { 7: 's' } }).grade;
+      } catch (error) {
+        return (error as Error).message;
+      }
+    };
+    expect(run(record(look))).toBe('same');
+    for (const said of [run(record(look, ['command'])), run(record(look, ['values'])), run(record(look), ['args'])]) expect(said).toContain('was cut');
   });
 
   it('a record that is not whole, however it came to be so, is refused by name', async () => {
@@ -1048,6 +1145,11 @@ describe('run-server.sh is held whole (#4908 r2, V15)', () => {
     ['up_memory_copy', "    printf 'run_id=%s\\nserver_pid=%s", "    cat \"$UP_STATE\"; return\n    printf 'run_id=%s\\nserver_pid=%s"],
     ['member_in_group', '    kill -0 "$2" 2>/dev/null || return 1\n', '    return 0\n'],
   ];
+
+  it('every letter of the file, cut in its order into the functions and what is between them, is what the oracle holds', () => {
+    expect(piecesOf(SOURCE).map(({ text }) => text).join('')).toBe(SOURCE);
+    expect(heldOf(SOURCE), wholeFile(SOURCE)).toStrictEqual(PIECES);
+  });
 
   it('each change is red, and the function is named with what to do', () => {
     const wrong = changes.flatMap(([name, from, to]) => {
@@ -1253,7 +1355,7 @@ describe('every run of the script in this file goes through the guards (#4908)',
   });
 
   it('callInside reads only what ran inside the command', () => {
-    const record = (stack: string, args: string): TraceRecord => ({ status: 0, stack, subshell: 0, fn: stack.split(' ')[0], line: 1, args, values: {}, command: 'x' });
+    const record = (stack: string, args: string): TraceRecord => ({ status: 0, stack, subshell: 0, fn: stack.split(' ')[0], line: 1, args, values: {}, cut: new Set(), command: 'x' });
     const records = [record('f main', ''), record('g f main', 'a b'), record('f main', ''), record('h f main', 'c')];
     expect([callInside(records, 0, 'g'), callInside(records, 0, 'h')]).toStrictEqual([['a', 'b'], null]);
   });

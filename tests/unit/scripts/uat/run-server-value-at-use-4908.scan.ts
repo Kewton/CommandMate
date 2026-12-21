@@ -13,6 +13,8 @@
  * write of the state (`state_set`, `state_set_owned`) and a success being fixed (`UP_DONE` / `DOWN_STATUS` given a
  * value that is not one of the failures).
  *
+ * piecesOf(text) cuts the whole file for the prints the oracle holds: not a reading, only that no letter changed.
+ *
  * How the static reading walks back (so what it does not see is known):
  *   - an `if … fi` that ended before the act is taken as passed by its condition being false, a `while` as ended by
  *     its condition being false; of `A && B` being false, B is taken as the one that was false. So a look behind
@@ -534,6 +536,32 @@ function stripComments(text: string): string {
 
 export function readBash(src: string): List {
   return new Reader(src).script();
+}
+
+// ------------------------------------------------------------------ the file whole
+
+/**
+ * <src> cut in its order into its functions and what is between them, letter for letter (comments, blanks and all): the
+ * pieces put together are <src>. A function is from its `name() {` at the start of a line to the first line that is `}`;
+ * where that is wrong (a heredoc) the cut is another, but no letter is lost.
+ */
+export function piecesOf(src: string): { name: string; text: string }[] {
+  const out: { name: string; text: string }[] = [];
+  let at = 0;
+  let last = 'the start';
+  const put = (name: string, to: number): void => {
+    if (to > at) out.push({ name, text: src.slice(at, to) });
+    at = to;
+  };
+  for (const m of src.matchAll(/^([A-Za-z_]\w*)[ \t]*\(\)/gm)) {
+    if (m.index < at) continue;
+    put(`after ${last}`, m.index);
+    const end = src.indexOf('\n}\n', m.index);
+    put(m[1], end < 0 ? src.length : end + 3);
+    last = m[1];
+  }
+  put(`after ${last}`, src.length);
+  return out;
 }
 
 // ------------------------------------------------------------------ the acts
@@ -1220,22 +1248,75 @@ export interface TraceRecord {
   args: string;
   /** What the variables a look compares held (TRACED, by name). */
   values: Record<string, string>;
+  /** The parts that were longer than CAPS and are here only as far as that. */
+  cut: ReadonlySet<Capped>;
   command: string;
 }
 
 /** The variables the looks of run-server.sh compare; `2` is the function's second argument. */
 export const TRACED = ['lstart', 'UP_SERVER_LSTART', 'run_id', '2'] as const;
 
-export function readTrace(text: string): TraceRecord[] {
-  return text
-    .split('\x1e\n')
-    .filter((entry) => entry !== '')
-    .map((entry) => {
-      const [status, stack, subshell, line, args, ...rest] = entry.split('\x1f');
-      const values = Object.fromEntries(TRACED.map((name, i) => [name, rest[i]]));
-      const command = rest.slice(TRACED.length);
-      return { status: Number(status), stack, subshell: Number(subshell), fn: stack.split(' ')[0], line: Number(line), args, values, command: tidy(command.join(' ')) };
+/**
+ * The most bytes of each part a record keeps; with the rest of it (the numbers, the separators) under RECORD_BYTES. The
+ * longest today: names 315, an act's command 180. The arguments that are read hold two paths of the box, which a
+ * socket's path (103 bytes) keeps short enough: 190 at most.
+ */
+export const CAPS = { stack: 400, args: 200, values: 100, command: 240 } as const;
+export type Capped = keyof typeof CAPS;
+const RECORD_BYTES = 1000;
+/** Put where a part was cut. */
+const CUT = '…';
+
+export class TraceReadError extends Error {}
+
+/**
+ * The records of a trace: `1D status 1F subshell 1F line 1F lengths 1F stack 1F args 1F values 1F command 1E newline`, the
+ * lengths being those the four parts had before they were cut at CAPS. A record that is not whole is never passed over:
+ * it is refused, by its number and its letters; so is one of a function not in <known>.
+ */
+export function readTrace(trace: string | Buffer, known: ReadonlySet<string>): TraceRecord[] {
+  // By bytes: a part may be cut inside a character.
+  const lines = (typeof trace === 'string' ? Buffer.from(trace, 'latin1') : trace).toString('latin1').split('\n');
+  const refuse = (what: string, i: number): never => {
+    throw new TraceReadError(`${what}: number ${i + 1}, ${lines[i].length} bytes: ${JSON.stringify(lines[i].slice(0, 200))}`);
+  };
+  if (lines[lines.length - 1] !== '') refuse('the record is cut off (記録が途中で切れた)', lines.length - 1);
+  return lines.slice(0, -1).map((line, i) => {
+    const mixed = 'the record is mixed up with another (記録が混ざった)';
+    const parts = line.slice(1, -1).split('\x1f');
+    const [status, subshell, at, lengths, ...texts] = parts;
+    const numbers = [status, subshell, at].every((n) => /^(0|[1-9]\d{0,5})$/.test(n)) && /^\d+ \d+ \d+ \d+$/.test(lengths);
+    const marked = line.lastIndexOf('\x1d') === 0 && line.indexOf('\x1e') === line.length - 1;
+    if (!marked || parts.length !== 8 || !numbers) refuse(mixed, i);
+    if (line.length + 1 > RECORD_BYTES) refuse('the record is too long (記録が長すぎる)', i);
+    const had = lengths.split(' ').map(Number);
+    const cut = new Set<Capped>();
+    (Object.keys(CAPS) as Capped[]).forEach((part, k) => {
+      if (texts[k].length !== Math.min(had[k], CAPS[part])) refuse(mixed, i);
+      if (had[k] > CAPS[part]) cut.add(part);
     });
+    if (cut.has('stack')) refuse('the record is too long, the names of its functions were cut (記録が長すぎる)', i);
+    const [stack, args, values, command] = texts.map((text, k) => Buffer.from(text, 'latin1').toString('utf8') + (had[k] > Object.values(CAPS)[k] ? CUT : ''));
+    if (stack.split(' ').some((fn) => !known.has(fn))) refuse(`${mixed}, a function nobody knows`, i);
+    const held = values.split('|');
+    return {
+      status: Number(status),
+      stack,
+      subshell: Number(subshell),
+      fn: stack.split(' ')[0],
+      line: Number(at),
+      args,
+      values: Object.fromEntries(TRACED.map((name, k) => [name, held[k] ?? ''])),
+      cut,
+      command: tidy(command),
+    };
+  });
+}
+
+/** <record>, when <part> of it is all there: nothing is judged by a part that was cut. */
+function whole(record: TraceRecord, part: Capped): TraceRecord {
+  if (record.cut.has(part)) throw new TraceReadError(`judged by a record whose ${part} was cut (記録が長すぎる): ${record.fn}:${record.line}: ${record.command}`);
+  return record;
 }
 
 export interface Seen {
@@ -1264,14 +1345,15 @@ function isFrame(record: TraceRecord, of: TraceRecord): boolean {
 /** The arguments the first call of <name> inside the command records[at] was given. */
 export function callInside(records: TraceRecord[], at: number, name: string): string[] | null {
   for (let i = at + 1; i < records.length && isInside(records[i], records[at]); i++) {
-    if (records[i].fn === name) return records[i].args.split(' ');
+    if (records[i].fn === name) return whole(records[i], 'args').args.split(' ');
   }
   return null;
 }
 
 /** What the look records[at] was about (the real pid or file), or null when it is no look. */
 function lookAt(records: TraceRecord[], at: number, kind: Kind): { grade: Grade; of: string; compared?: string } | null {
-  const { command } = records[at];
+  // A test cut short may have been a look.
+  const { command } = /^(\[|test |member_in_group )/.test(records[at].command) ? whole(records[at], 'command') : records[at];
   const pid = (value: string | undefined): string => (value ?? '').replace(/^-/, '');
   /** The variable on the other side ('' when it is none). */
   const compared = /(?: !?= "\$(\w+)" \]| "\$(\w+)" !?= ".*" \])$/.exec(command)?.slice(1).find(Boolean) ?? '';
@@ -1302,6 +1384,7 @@ function readAgain(records: TraceRecord[], at: number, name: string, target: str
   const reader = kind === 'state' ? 'state_get' : 'server_lstart_of';
   const gives = name === '2' ? /^set -- / : new RegExp(`^(?:(?:local|declare|typeset|readonly|export) (?:.* )?)?${name}=`);
   for (let i = at - 1; i >= 0; i--) {
+    if (/^(local|declare|typeset|readonly|export|set) /.test(records[i].command)) whole(records[i], 'command');
     if (!gives.test(records[i].command) || (name === '2' && !isFrame(records[i], records[at]))) continue;
     if (callInside(records, i, reader)?.[0] !== target) return false;
     return kind === 'state' || records.slice(0, i).some((r) => r.fn === reader && r.args === target);
@@ -1332,22 +1415,24 @@ export function gradeTrace(records: TraceRecord[], at: number, kind: Exclude<Kin
   let target = fixed.serverPid;
   if (kind === 'signal') target = (callInside(records, at, 'kill') ?? []).pop()?.replace(/^-/, '') ?? '?';
   if (kind === 'state') target = callInside(records, at, 'state_set')?.[0] ?? '?';
-  const between: string[] = [];
+  const between: TraceRecord[] = [];
+  const seen = (grade: Grade): Seen => ({ grade, between: between.map((one) => whole(one, 'command').command) });
   let next = at;
   for (let i = at - 1; i >= 0; i--) {
     const record = records[i];
     if (isInside(record, act)) continue;
     if (!isFrame(record, act)) break;
-    if (release && record.command.startsWith('case "$RUN_LOCK_RESULT"')) return { grade: 'weak', between };
+    if (release && record.command.startsWith('case "$RUN_LOCK_RESULT"')) return seen('weak');
     const look = lookAt(records, i, kind);
     if (look) {
       const held = records[next].status === 0;
       const confirmed = / != /.test(record.command) ? !held : held;
       const right = kind === 'state' ? fixed.runId : fixed.lstarts[target];
-      const sound = look.compared === undefined || (!!right && record.values[look.compared] === right && !readAgain(records, i, look.compared, target, kind));
-      return confirmed && look.of === target && sound ? { grade: look.grade, between } : none;
+      const sound = look.compared === undefined || (!!right && whole(record, 'values').values[look.compared] === right && !readAgain(records, i, look.compared, target, kind));
+      return confirmed && look.of === target && sound ? seen(look.grade) : none;
     }
-    if (!isShellOnlyText(record.command)) between.unshift(record.command);
+    // Of a command that was cut it cannot be said that it is a test and nothing else.
+    if (record.cut.has('command') || !isShellOnlyText(record.command)) between.unshift(record);
     next = i;
   }
   return none;
