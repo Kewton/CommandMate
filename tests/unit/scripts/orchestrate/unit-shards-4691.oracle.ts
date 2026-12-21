@@ -64,37 +64,41 @@ export function layoutOracle(row: Record<string, unknown>): unknown {
   }
 }
 
-/** Which runner the jobs ask for: the workflow's own, and one job moved off its pinned name as controls. */
-export type RunnerLayout = 'workflow' | 'build on ubuntu-latest' | 'build on the old expression' | 'container job on arm' | 'no jobs';
+/** Which runner the jobs ask for: the workflow's own, and one job moved off the pinned name as controls. */
+export type RunnerLayout =
+  | 'workflow'
+  | 'build on ubuntu-latest'
+  | 'build on the old expression'
+  | 'container job on ubuntu-24.04'
+  | 'aggregate on ubuntu-24.04'
+  | 'no jobs';
 export const RUNNER_LAYOUTS: readonly RunnerLayout[] = [
   'workflow',
   'build on ubuntu-latest',
   'build on the old expression',
-  'container job on arm',
+  'container job on ubuntu-24.04',
+  'aggregate on ubuntu-24.04',
   'no jobs',
 ];
 
 /**
- * Two pinned names and nothing else: `ubuntu-24.04` for the container job and the two aggregates,
- * `ubuntu-24.04-arm` for the rest. `ubuntu-latest`, `self-hosted` and any expression are neither.
+ * One pinned name for every job, the container job included. `ubuntu-24.04` is not allowed either:
+ * the self-hosted runners carry a label of that name and take the job. `sawJobs` keeps a workflow
+ * with no job from passing.
  */
 export function runnerOracle(row: Record<string, unknown>): unknown {
-  const right = {
-    someJobOnArm: true,
-    onX64: ['legacy-tmux-readmode', 'test-unit-result', 'test-e2e-result'],
-    onNeither: [],
-    containerOffX64: [],
-  };
   switch (row.layout as RunnerLayout) {
     case 'workflow':
-      return right;
+      return { sawJobs: true, notOnArm: [], containerJobs: ['legacy-tmux-readmode'] };
     case 'build on ubuntu-latest':
     case 'build on the old expression':
-      return { ...right, onNeither: ['build'] };
-    case 'container job on arm':
-      return { ...right, onX64: ['test-unit-result', 'test-e2e-result'], containerOffX64: ['legacy-tmux-readmode'] };
+      return { sawJobs: true, notOnArm: ['build'], containerJobs: ['legacy-tmux-readmode'] };
+    case 'container job on ubuntu-24.04':
+      return { sawJobs: true, notOnArm: ['legacy-tmux-readmode'], containerJobs: ['legacy-tmux-readmode'] };
+    case 'aggregate on ubuntu-24.04':
+      return { sawJobs: true, notOnArm: ['test-unit-result'], containerJobs: ['legacy-tmux-readmode'] };
     case 'no jobs':
-      return { someJobOnArm: false, onX64: [], onNeither: [], containerOffX64: [] };
+      return { sawJobs: false, notOnArm: [], containerJobs: [] };
   }
 }
 

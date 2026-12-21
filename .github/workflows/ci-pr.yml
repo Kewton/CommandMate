@@ -83,11 +83,11 @@ name: CI
 # ---------------------------------------------------------------------------
 # [Issue #4691] RUNNERS
 # ---------------------------------------------------------------------------
-# Every job runs on GitHub's runners, on a pinned image:
+# Every job runs on GitHub's `ubuntu-24.04-arm`, fork PRs included.
 #
-#   `ubuntu-24.04-arm`   every job that is not listed below, fork PRs included
-#   `ubuntu-24.04`       the container job (`legacy-tmux-readmode`) and the two
-#                        aggregates (`Unit Tests`, `E2E Tests`)
+# Never `ubuntu-24.04`: the self-hosted runners described below carry a label of
+# that very name, and GitHub hands a matching job to them. On PR #4927 (run
+# 50862104823) one took the container job and died with `docker: command not found`.
 #
 # Never `ubuntu-latest`: it is Ubuntu 26.04 now, which Playwright does not support,
 # so both E2E shards failed and two of the four unit shards ran into the 30m cap
@@ -100,7 +100,7 @@ name: CI
 # shard 4/4). How much of that was the competition was not isolated.
 #
 # tests/unit/scripts/orchestrate/unit-shards-4691.test.ts fails when a job asks for
-# anything but these two names, or for the wrong one of them.
+# anything but `ubuntu-24.04-arm`.
 #
 # ---------------------------------------------------------------------------
 # [Issue #2329] RUNNER-DEPENDENT CACHING
@@ -284,13 +284,14 @@ jobs:
     # GitHub-hosted, like every job here: see `RUNNERS` in the header. This is the
     # only container job in the workflow (`container: node:18-bullseye`, because the
     # point is a tmux older than the runner image ships), so it needs a runner with
-    # Docker. The self-hosted image had none: it failed at `Set up job` with
-    # `docker: command not found` (run 32339198148).
-    runs-on: ubuntu-24.04
+    # Docker. The self-hosted image has none: it failed at `Set up job` with
+    # `docker: command not found` (run 32339198148, and again in run 50862104823
+    # when the job asked for `ubuntu-24.04`).
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.5m median / 0.8m max (n=12); floor of the policy
     # Debian 11 ships tmux 3.1c — the newest tmux that still lacks display-popup,
     # so it is exactly the version a user most plausibly runs into. Using a
-    # container is what makes an old tmux available at all; ubuntu-24.04 has
+    # container is what makes an old tmux available at all; Ubuntu 24.04 has
     # 3.4+, where this job could never fail.
     container: node:18-bullseye
     steps:
@@ -587,7 +588,7 @@ jobs:
     # checkout も npm ci もしない。
     needs: test-unit
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: Require every shard to pass
@@ -885,7 +886,7 @@ jobs:
     # `Unit Tests` の集約と同じ形。checkout も npm ci もしない。
     needs: test-e2e
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: Require every shard to pass

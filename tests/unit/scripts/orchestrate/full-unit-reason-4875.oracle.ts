@@ -774,7 +774,7 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
     case 'I3':
       return {
         verifyYamlSha: 'c63e60b0de5e4e99900d4094600cafa059033bcb49b6b56db7bc2009670bfbcd',
-        workflowsSha: 'e9d3163e55d85194d10f0a56c4238d7464b4792fa126377450370ccb032c073c',
+        workflowsSha: '380c718431b6cabe23def241ffa307dc43896c0ed349f182e6ae28e1c8f218da',
         gateDefinitions: [{ ...UNIT_RELATED_DEF }],
       };
     case 'I4':

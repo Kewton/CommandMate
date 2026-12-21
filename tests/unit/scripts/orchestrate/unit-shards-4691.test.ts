@@ -7,7 +7,7 @@
  * registers. The tables read the real ci-pr.yml and merge-pr.mjs; the expectations are written by
  * hand in `unit-shards-4691.oracle.ts`.
  *
- * The same change moved every job to GitHub's runners, on two pinned images, so the runner of every job is read too.
+ * The same change moved every job to GitHub's runners, on one pinned image, so the runner of every job is read too.
  *
  * Which files a shard runs is asked of vitest's own `BaseSequencer.shard()`, not copied here.
  *
@@ -135,7 +135,8 @@ function observeRunners(layout: RunnerLayout): unknown {
   const moved: Partial<Record<RunnerLayout, [id: string, runsOn: string]>> = {
     'build on ubuntu-latest': ['build', 'ubuntu-latest'],
     'build on the old expression': ['build', OLD_RUNS_ON],
-    'container job on arm': ['legacy-tmux-readmode', 'ubuntu-24.04-arm'],
+    'container job on ubuntu-24.04': ['legacy-tmux-readmode', 'ubuntu-24.04'],
+    'aggregate on ubuntu-24.04': ['test-unit-result', 'ubuntu-24.04'],
   };
   const [movedId, movedTo] = moved[layout] ?? [];
   const runners = (layout === 'no jobs' ? [] : Object.entries(jobs)).map(([id, job]) => ({
@@ -145,10 +146,9 @@ function observeRunners(layout: RunnerLayout): unknown {
   }));
   const idsWhere = (keep: (runner: (typeof runners)[number]) => boolean) => runners.filter(keep).map(({ id }) => id);
   return {
-    someJobOnArm: runners.some(({ runsOn }) => runsOn === 'ubuntu-24.04-arm'),
-    onX64: idsWhere(({ runsOn }) => runsOn === 'ubuntu-24.04'),
-    onNeither: idsWhere(({ runsOn }) => runsOn !== 'ubuntu-24.04' && runsOn !== 'ubuntu-24.04-arm'),
-    containerOffX64: idsWhere(({ container, runsOn }) => container && runsOn !== 'ubuntu-24.04'),
+    sawJobs: runners.length > 0,
+    notOnArm: idsWhere(({ runsOn }) => runsOn !== 'ubuntu-24.04-arm'),
+    containerJobs: idsWhere(({ container }) => container),
   };
 }
 
@@ -204,7 +204,7 @@ defineTableTest<unknown>({
 });
 
 defineTableTest<unknown>({
-  name: "every job of ci-pr.yml runs on one of two pinned GitHub images (#4691)",
+  name: "every job of ci-pr.yml runs on the one pinned GitHub image (#4691)",
   axes: { layout: { values: RUNNER_LAYOUTS, neutral: 'workflow' } },
   oracle: runnerOracle,
   run: (row) => observeRunners(row.layout as RunnerLayout),
