@@ -87,22 +87,48 @@ proc_lstart() {
 }
 
 # proc_lstart_local <pid> — in the caller's time zone, no mark: what supervisor.lock's owner records (its reader,
-# machine_lock_pid_identity, compares that form) and what a ledger record without the mark is compared with.
+# machine_lock_pid_identity, compares that form). The ledger does not use it.
 proc_lstart_local() {
     LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'
 }
 
-# proc_lstart_marked <recorded start time> — it was recorded in UTC.
+# proc_lstart_legacy <pid> — the same form, for a ledger record without the mark: nothing when ps fails, even
+# when it printed a time.
+proc_lstart_legacy() {
+    local out
+    out=$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null) || return 0
+    printf '%s\n' "$out" | sed 's/^ *//;s/ *$//'
+}
+
+# proc_lstart_marked <recorded start time> — it has the mark; what follows may still be no start time.
 proc_lstart_marked() {
     case "$1" in
-        "$PROC_LSTART_MARK"?*) return 0 ;;
+        "$PROC_LSTART_MARK"*) return 0 ;;
+    esac
+    return 1
+}
+
+# proc_lstart_shaped <start time> — the mark and a start time as ps prints it: `Www Mmm [ d]d hh:mm:ss yyyy`.
+proc_lstart_shaped() {
+    local at=${1#"$PROC_LSTART_MARK"}
+    [ "$at" != "$1" ] || return 1
+    case "$at" in
+        Sun\ * | Mon\ * | Tue\ * | Wed\ * | Thu\ * | Fri\ * | Sat\ *) at=${at#????} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        Jan\ * | Feb\ * | Mar\ * | Apr\ * | May\ * | Jun\ * | Jul\ * | Aug\ * | Sep\ * | Oct\ * | Nov\ * | Dec\ *) at=${at#????} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [\ 123][0-9]\ [012][0-9]:[0-5][0-9]:[0-6][0-9]\ [0-9][0-9][0-9][0-9]) return 0 ;;
     esac
     return 1
 }
 
 # proc_lstart_like <recorded start time> <pid> — the pid's start time now, in the form of the record.
 proc_lstart_like() {
-    if proc_lstart_marked "$1"; then proc_lstart "$2"; else proc_lstart_local "$2"; fi
+    if proc_lstart_marked "$1"; then proc_lstart "$2"; else proc_lstart_legacy "$2"; fi
 }
 
 proc_pgid() {
@@ -130,7 +156,7 @@ proc_matches() {
     elif proc_lstart_marked "$2"; then
         [ "$(proc_lstart "$1")" = "$2" ]
     else
-        [ "$(proc_lstart_local "$1")" = "$2" ]
+        [ "$(proc_lstart_legacy "$1")" = "$2" ]
     fi
 }
 

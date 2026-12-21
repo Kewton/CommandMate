@@ -15,8 +15,10 @@
 #      pid that can be shown to be neither the supervisor nor another process is
 #      held: not stopped, nothing reclaimed or published, said in the log (exit
 #      1, before the deadline too), and the next ledger is looked at. Held are an
-#      empty start time, one of an older version (no UTC mark) that differs, and
-#      one that cannot be read now (Issue #4571)
+#      empty start time, a UTC mark with no start time behind it, one of an older
+#      version (no UTC mark) that differs, and one that cannot be read now. So is
+#      a pid that can be shown neither to run nor to have ended — after the stop
+#      too (Issue #4571)
 #   2. its resources are reclaimed with the same per-resource identity checks
 #      as the supervisor (lib.sh); what does not match is left `unknown`
 #   3. the result is finalized with `reclaim.by = deadline-guard` and published,
@@ -45,15 +47,28 @@ FINAL_AT=$(product_deadline "${CM_PRODUCT_FINAL_AT:-07:50}") || exit 2
 DATE="${CM_PRODUCT_DATE:-$(date +%Y-%m-%d)}"
 export CM_UAT_SOCK_BASE="${CM_UAT_SOCK_BASE:-$PRODUCT_BASE/sock}"
 
-# hold_log <run id> <pid> <reason> <recorded start time> — why a run is held, and what a person can look at.
+# hold_log <run id> <pid> <reason> <recorded start time> [<stopping>] — why a run is held, and what a person can
+# look at. With a fifth argument the supervisor was already told to stop.
 hold_log() {
-    local why
+    local why pid="pid $2 is running and may be its supervisor" did="nothing stopped, reclaimed or published"
     case "$3" in
         empty-record) why="the ledger has no start time for its supervisor" ;;
+        broken-record) why="the ledger's start time for its supervisor ($4) is not one" ;;
         unreadable) why="the start time could not be read" ;;
+        unknown-pid)
+            why="whether its process still runs cannot be told"
+            pid="pid $2 may be its supervisor"
+            ;;
         *) why="the start time in the ledger ($4) is an older version's, without a time zone, and is not this pid's here" ;;
     esac
-    product_log "run $1: held ($3): $why; pid $2 is running and may be its supervisor: nothing stopped, reclaimed or published. Look at it: ps -o pid,lstart,command -p $2 — if it is supervisor.sh past its deadline, stop it and run this guard again; if it is another process, the next supervisor reclaims what the run left"
+    [ -z "${5:-}" ] || did="it was told to stop, nothing reclaimed or published"
+    product_log "run $1: held ($3): $why; $pid: $did. Look at it: ps -o pid,lstart,command -p $2 — if it is supervisor.sh past its deadline, stop it and run this guard again; if it is another process, the next supervisor reclaims what the run left"
+}
+
+# sup_not_running — what $sup_pid is once proc_running has said no: `gone` when it is shown to have ended (ESRCH
+# or a zombie), `unknown-pid` when kill -0 was refused and ps said nothing.
+sup_not_running() {
+    if run_lock_child_ended "$sup_pid"; then echo gone; else echo unknown-pid; fi
 }
 
 rc=0
@@ -70,24 +85,31 @@ for file in "$PRODUCT_BASE"/ledger/*.json; do
     sup_lstart=$(ledger get "$file" supervisorLstart)
 
     # What the pid is, from one read of its start time. Reclaimed below only when the supervisor is gone, is shown
-    # to be another process (a UTC record that differs), or was stopped here.
+    # to be another process (two UTC start times that differ), or was stopped here and has ended.
     sup_is=gone
     if [ -n "$sup_pid" ] && proc_running "$sup_pid"; then
-        sup_now=""
-        [ -z "$sup_lstart" ] || sup_now=$(proc_lstart_like "$sup_lstart" "$sup_pid")
         if [ -z "$sup_lstart" ]; then
             sup_is=empty-record
-        elif [ -z "$sup_now" ]; then
-            # The read fails too when the supervisor has just ended: look once more.
-            sup_is=unreadable
-            proc_running "$sup_pid" || sup_is=gone
-        elif proc_matches "$sup_pid" "$sup_lstart" "$sup_now"; then
-            sup_is=supervisor
-        elif proc_lstart_marked "$sup_lstart"; then
-            sup_is=other
+        elif proc_lstart_marked "$sup_lstart" && ! proc_lstart_shaped "$sup_lstart"; then
+            sup_is=broken-record
         else
-            sup_is=legacy-record
+            sup_now=$(proc_lstart_like "$sup_lstart" "$sup_pid")
+            if [ -z "$sup_now" ]; then
+                # The read fails too when the supervisor has just ended: look once more.
+                sup_is=unreadable
+                proc_running "$sup_pid" || sup_is=$(sup_not_running)
+            elif proc_matches "$sup_pid" "$sup_lstart" "$sup_now"; then
+                sup_is=supervisor
+            elif ! proc_lstart_marked "$sup_lstart"; then
+                sup_is=legacy-record
+            elif proc_lstart_shaped "$sup_now"; then
+                sup_is=other
+            else
+                sup_is=unreadable
+            fi
         fi
+    elif [ -n "$sup_pid" ]; then
+        sup_is=$(sup_not_running) # first look
     fi
 
     case "$sup_is" in
@@ -105,11 +127,18 @@ for file in "$PRODUCT_BASE"/ledger/*.json; do
                 rc=1
                 continue
             fi
+            if ! run_lock_child_ended "$sup_pid"; then
+                hold_log "$run_id" "$sup_pid" unknown-pid "$sup_lstart" stopping
+                held=1
+                handled=1
+                rc=1
+                continue
+            fi
             ;;
         *)
             hold_log "$run_id" "$sup_pid" "$sup_is" "$sup_lstart"
             held=1
-            handled=1
+            handled=1 # held
             rc=1
             continue # held
             ;;

@@ -412,10 +412,9 @@ async function observeGuard(dir: string, row: TableRow, given?: string): Promise
   try {
     // Pid 1 is only read, for a start time that is not this process's.
     const recorded = target === 'reused' ? 1 : child;
-    const [fresh, runnerLstart] = await newRecords(dir, [
-      { zone: writer, pid: recorded },
-      { zone: reader, pid: runner },
-    ]);
+    // The runner matches in every row; its own record is table B's.
+    const runnerLstart = legacyRecord(reader, runner);
+    const fresh = row.record === 'new' && given === undefined ? (await newRecords(dir, [{ zone: writer, pid: recorded }]))[0] : '';
     const lstart =
       given ??
       BROKEN[row.record as string] ??
@@ -478,7 +477,7 @@ const tableA: TableHandle = defineTableTest<GuardOutcome>({
   oracle: guardOracle,
   run: (row) => askA(row),
 });
-const askA = ahead(() => tableA.rows, 8, (row) => observeGuard(product, row));
+const askA = ahead(() => tableA.rows, 12, (row) => observeGuard(product, row));
 
 /** A row of A5c as one of table A: UTC records, and the pid's answers changed at the point. */
 function endedRow(row: TableRow): TableRow {
@@ -525,7 +524,7 @@ const tableEnded: TableHandle = defineTableTest<GuardOutcome>({
   oracle: endedOracle,
   run: (row) => askEnded(row),
 });
-const askEnded = ahead(() => tableEnded.rows, 8, (row) => observeGuard(product, endedRow(row)));
+const askEnded = ahead(() => tableEnded.rows, 10, (row) => observeGuard(product, endedRow(row)));
 
 it.each(['UTC0 Tue Dec  1 10:30:13 2026', 'UTC0 Tue Dec 15 10:30:13 2026'])(
   'Issue #4571 A10 control: "%s" is a start time, and shows another process (A7)',
@@ -714,7 +713,7 @@ const tableC: TableHandle = defineTableTest<LockOutcome>({
   oracle: lockOracle,
   run: (row) => askC(row),
 });
-const askC = ahead(() => tableC.rows, 8, observeLock);
+const askC = ahead(() => tableC.rows, 12, observeLock);
 
 // ------------------------------------------------------------------ the reader itself
 
@@ -974,8 +973,8 @@ const MUTANTS: Mutant[] = [
   {
     name: 'an old record that differs read as another process',
     file: GUARD,
-    from: 'elif ! proc_lstart_marked "$sup_lstart"; then',
-    to: 'elif false; then',
+    from: 'sup_is=legacy-record',
+    to: 'sup_is=other',
     red: 'A3',
     ...onA({ record: 'legacy' }, TAKEN),
   },
@@ -1058,7 +1057,7 @@ const MUTANTS: Mutant[] = [
 ];
 const seenOf = ahead(
   () => MUTANTS as unknown as TableRow[],
-  4,
+  8,
   (row) => {
     const mutant = row as unknown as Mutant;
     return mutant.observe(tree(`mutant-${MUTANTS.indexOf(mutant)}`, mutant));
