@@ -52,9 +52,10 @@ if [ -z "${BASH_SOURCE+x}" ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-# Determine project directory
-_LOAD_ENV_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Determine project directory (physical, same as Node's process.cwd())
+_LOAD_ENV_SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 _LOAD_ENV_PROJECT_DIR="$(dirname "$_LOAD_ENV_SCRIPT_DIR")"
+_LOAD_ENV_PROJECT_PHYSICAL_DIR="$(cd -P "$_LOAD_ENV_PROJECT_DIR" 2>/dev/null && pwd -P)" || _LOAD_ENV_PROJECT_PHYSICAL_DIR="$_LOAD_ENV_PROJECT_DIR"
 
 # Issue #4916: an inherited CM_DB_PATH / CM_ROOT_DIR that disagrees with .env
 # used to win over .env (this loader never overwrites existing variables), so
@@ -136,24 +137,64 @@ _load_env_parse_value() {
     printf '%s\n' "$_out"
 }
 
+# Lexically collapses a path to an absolute one without following symlinks:
+# the same order as Node's path.resolve (relative against the physical project
+# dir, then ./ .. // and a trailing / by text only).
+_load_env_collapse_path() {
+    local _raw=$1
+    local _p _rest _seg _out
+    case "$_raw" in
+        /*) _p="$_raw" ;;
+        *) _p="$_LOAD_ENV_PROJECT_PHYSICAL_DIR/$_raw" ;;
+    esac
+    _out=""
+    _rest="$_p"
+    while [ -n "$_rest" ]; do
+        _seg="${_rest%%/*}"
+        if [ "$_seg" = "$_rest" ]; then
+            _rest=""
+        else
+            _rest="${_rest#*/}"
+        fi
+        case "$_seg" in
+            ''|'.') continue ;;
+            '..')
+                if [ -n "$_out" ]; then
+                    if [ "${_out%/*}" = "$_out" ]; then
+                        _out=""
+                    else
+                        _out="${_out%/*}"
+                    fi
+                fi
+                ;;
+            *)
+                if [ -z "$_out" ]; then
+                    _out="$_seg"
+                else
+                    _out="$_out/$_seg"
+                fi
+                ;;
+        esac
+    done
+    if [ -z "$_out" ]; then
+        printf '/\n'
+    else
+        printf '/%s\n' "$_out"
+    fi
+}
+
 # Canonicalizes a path without realpath / readlink -f / associative arrays
-# (bash 3.2): resolve the deepest existing ancestor with `cd -P` (so a
-# symlinked parent matches its target), then apply the remaining segments
-# lexically (./, .., //, trailing /), relative to the project dir not the cwd.
+# (bash 3.2): collapse ./ .. // trailing / lexically first (Node path.resolve),
+# then resolve the deepest existing ancestor with `cd -P` so a symlinked parent
+# matches its target, and attach the remaining segments.
 _load_env_canon_path() {
     local _raw=$1
-    local _p _prefix _tail _base _canon _rest _seg
+    local _p _prefix _tail _base _canon
     if [ -z "$_raw" ]; then
         printf '\n'
         return 0
     fi
-    case "$_raw" in
-        /*) _p="$_raw" ;;
-        *) _p="$_LOAD_ENV_PROJECT_DIR/$_raw" ;;
-    esac
-    while [ "$_p" != "/" ] && [ "${_p%/}" != "$_p" ]; do
-        _p="${_p%/}"
-    done
+    _p="$(_load_env_collapse_path "$_raw")"
     if [ "$_p" = "/" ]; then
         printf '/\n'
         return 0
@@ -177,33 +218,13 @@ _load_env_canon_path() {
     else
         _canon="$_prefix"
     fi
-    _rest="$_tail"
-    while [ -n "$_rest" ]; do
-        _seg="${_rest%%/*}"
-        if [ "$_seg" = "$_rest" ]; then
-            _rest=""
+    if [ -n "$_tail" ]; then
+        if [ "$_canon" = "/" ]; then
+            _canon="/$_tail"
         else
-            _rest="${_rest#*/}"
+            _canon="$_canon/$_tail"
         fi
-        case "$_seg" in
-            ''|'.') continue ;;
-            '..')
-                if [ "$_canon" != "/" ]; then
-                    _canon="${_canon%/*}"
-                    if [ -z "$_canon" ]; then
-                        _canon="/"
-                    fi
-                fi
-                ;;
-            *)
-                if [ "$_canon" = "/" ]; then
-                    _canon="/$_seg"
-                else
-                    _canon="$_canon/$_seg"
-                fi
-                ;;
-        esac
-    done
+    fi
     printf '%s\n' "$_canon"
 }
 
@@ -224,18 +245,18 @@ _load_env_same_path() {
 }
 
 _load_env_cleanup() {
-    unset _LOAD_ENV_SCRIPT_DIR _LOAD_ENV_PROJECT_DIR \
+    unset _LOAD_ENV_SCRIPT_DIR _LOAD_ENV_PROJECT_DIR _LOAD_ENV_PROJECT_PHYSICAL_DIR \
         _LOAD_ENV_SEEN_DB _LOAD_ENV_DB_FILE_VALUE \
         _LOAD_ENV_SEEN_ROOT _LOAD_ENV_ROOT_FILE_VALUE \
         _LOAD_ENV_SEEN_PORT _LOAD_ENV_PORT_FILE_VALUE \
-        _LOAD_ENV_ENV_VAL _LOAD_ENV_ENV_PARSED _LOAD_ENV_FILE_PARSED \
+        _LOAD_ENV_ENV_VAL _LOAD_ENV_FILE_PARSED \
         _LOAD_ENV_MISMATCH_KEYS _LOAD_ENV_PORT_MISMATCH \
         _LOAD_ENV_ENV_PORT_PRESENT _LOAD_ENV_PORT_HINT_CONFLICT \
-        _LOAD_ENV_ENV_PORT_PARSED _LOAD_ENV_FILE_PORT_PARSED \
+        _LOAD_ENV_ENV_PORT_RAW _LOAD_ENV_FILE_PORT_PARSED \
         _LOAD_ENV_FIX_ARGS _LOAD_ENV_COMMAND _LOAD_ENV_ARG \
         _LOAD_ENV_MISMATCH_KEY \
         line var_name
-    unset -f _load_env_parse_value _load_env_canon_path _load_env_same_path
+    unset -f _load_env_parse_value _load_env_collapse_path _load_env_canon_path _load_env_same_path
 }
 
 if [ -f "$_LOAD_ENV_PROJECT_DIR/.env" ]; then
@@ -281,33 +302,37 @@ _LOAD_ENV_PORT_HINT_CONFLICT=0
 
 if [ "$_LOAD_ENV_SEEN_DB" = 1 ]; then
     _LOAD_ENV_ENV_VAL="${CM_DB_PATH-}"
-    _LOAD_ENV_ENV_PARSED="$(_load_env_parse_value "$_LOAD_ENV_ENV_VAL")"
-    _LOAD_ENV_FILE_PARSED="$(_load_env_parse_value "$_LOAD_ENV_DB_FILE_VALUE")"
-    if ! _load_env_same_path "$_LOAD_ENV_ENV_PARSED" "$_LOAD_ENV_FILE_PARSED"; then
-        _LOAD_ENV_MISMATCH_KEYS="CM_DB_PATH"
+    if [ "$_LOAD_ENV_ENV_VAL" != "$_LOAD_ENV_DB_FILE_VALUE" ]; then
+        _LOAD_ENV_FILE_PARSED="$(_load_env_parse_value "$_LOAD_ENV_DB_FILE_VALUE")"
+        if ! _load_env_same_path "$_LOAD_ENV_ENV_VAL" "$_LOAD_ENV_FILE_PARSED"; then
+            _LOAD_ENV_MISMATCH_KEYS="CM_DB_PATH"
+        fi
     fi
 fi
 
 if [ "$_LOAD_ENV_SEEN_ROOT" = 1 ]; then
     _LOAD_ENV_ENV_VAL="${CM_ROOT_DIR-}"
-    _LOAD_ENV_ENV_PARSED="$(_load_env_parse_value "$_LOAD_ENV_ENV_VAL")"
-    _LOAD_ENV_FILE_PARSED="$(_load_env_parse_value "$_LOAD_ENV_ROOT_FILE_VALUE")"
-    if ! _load_env_same_path "$_LOAD_ENV_ENV_PARSED" "$_LOAD_ENV_FILE_PARSED"; then
-        if [ -n "$_LOAD_ENV_MISMATCH_KEYS" ]; then
-            _LOAD_ENV_MISMATCH_KEYS="$_LOAD_ENV_MISMATCH_KEYS CM_ROOT_DIR"
-        else
-            _LOAD_ENV_MISMATCH_KEYS="CM_ROOT_DIR"
+    if [ "$_LOAD_ENV_ENV_VAL" != "$_LOAD_ENV_ROOT_FILE_VALUE" ]; then
+        _LOAD_ENV_FILE_PARSED="$(_load_env_parse_value "$_LOAD_ENV_ROOT_FILE_VALUE")"
+        if ! _load_env_same_path "$_LOAD_ENV_ENV_VAL" "$_LOAD_ENV_FILE_PARSED"; then
+            if [ -n "$_LOAD_ENV_MISMATCH_KEYS" ]; then
+                _LOAD_ENV_MISMATCH_KEYS="$_LOAD_ENV_MISMATCH_KEYS CM_ROOT_DIR"
+            else
+                _LOAD_ENV_MISMATCH_KEYS="CM_ROOT_DIR"
+            fi
         fi
     fi
 fi
 
 if [ "$_LOAD_ENV_SEEN_PORT" = 1 ] || [ "$_LOAD_ENV_ENV_PORT_PRESENT" = 1 ]; then
-    _LOAD_ENV_ENV_PORT_PARSED="$(_load_env_parse_value "${CM_PORT-}")"
+    _LOAD_ENV_ENV_PORT_RAW="${CM_PORT-}"
 fi
 if [ "$_LOAD_ENV_SEEN_PORT" = 1 ]; then
-    _LOAD_ENV_FILE_PORT_PARSED="$(_load_env_parse_value "$_LOAD_ENV_PORT_FILE_VALUE")"
-    if [ "$_LOAD_ENV_ENV_PORT_PARSED" != "$_LOAD_ENV_FILE_PORT_PARSED" ]; then
-        _LOAD_ENV_PORT_MISMATCH=1
+    if [ "$_LOAD_ENV_ENV_PORT_RAW" != "$_LOAD_ENV_PORT_FILE_VALUE" ]; then
+        _LOAD_ENV_FILE_PORT_PARSED="$(_load_env_parse_value "$_LOAD_ENV_PORT_FILE_VALUE")"
+        if [ "$_LOAD_ENV_ENV_PORT_RAW" != "$_LOAD_ENV_FILE_PORT_PARSED" ]; then
+            _LOAD_ENV_PORT_MISMATCH=1
+        fi
     fi
 fi
 if [ "$_LOAD_ENV_ENV_PORT_PRESENT" = 1 ]; then
@@ -329,8 +354,8 @@ if [ -n "$_LOAD_ENV_MISMATCH_KEYS" ]; then
     if [ "$_LOAD_ENV_PORT_HINT_CONFLICT" = 1 ]; then
         echo "HINT: CM_PORT is also set in the environment; the line you choose decides which server is stopped or started." >&2
         echo "HINT: If CM_PORT was inherited too: env$_LOAD_ENV_FIX_ARGS -u CM_PORT $_LOAD_ENV_COMMAND" >&2
-        if [[ "$_LOAD_ENV_ENV_PORT_PARSED" =~ ^[0-9]+$ ]]; then
-            echo "HINT: If you meant port $_LOAD_ENV_ENV_PORT_PARSED: env$_LOAD_ENV_FIX_ARGS CM_PORT=$_LOAD_ENV_ENV_PORT_PARSED $_LOAD_ENV_COMMAND" >&2
+        if [[ "$_LOAD_ENV_ENV_PORT_RAW" =~ ^[0-9]+$ ]]; then
+            echo "HINT: If you meant port $_LOAD_ENV_ENV_PORT_RAW: env$_LOAD_ENV_FIX_ARGS CM_PORT=$_LOAD_ENV_ENV_PORT_RAW $_LOAD_ENV_COMMAND" >&2
         fi
     else
         echo "HINT: Run the same command with inherited values unset: env$_LOAD_ENV_FIX_ARGS $_LOAD_ENV_COMMAND" >&2
@@ -342,8 +367,8 @@ if [ -n "$_LOAD_ENV_MISMATCH_KEYS" ]; then
 fi
 
 if [ "$_LOAD_ENV_PORT_MISMATCH" = 1 ]; then
-    if [[ "$_LOAD_ENV_ENV_PORT_PARSED" =~ ^[0-9]+$ ]]; then
-        echo "WARNING: CM_PORT in the environment differs from .env ($_LOAD_ENV_PROJECT_DIR/.env); using port $_LOAD_ENV_ENV_PORT_PARSED." >&2
+    if [[ "$_LOAD_ENV_ENV_PORT_RAW" =~ ^[0-9]+$ ]]; then
+        echo "WARNING: CM_PORT in the environment differs from .env ($_LOAD_ENV_PROJECT_DIR/.env); using port $_LOAD_ENV_ENV_PORT_RAW." >&2
     else
         echo "WARNING: CM_PORT in the environment differs from .env ($_LOAD_ENV_PROJECT_DIR/.env); the environment value is not a port number." >&2
     fi

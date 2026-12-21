@@ -36,7 +36,7 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 ## ⚠️ 継いだ CM_DB_PATH / CM_ROOT_DIR が .env と食い違うとき（Issue #4916）
 
-エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`restart-nobuild.sh` も `stop-server.sh` の失敗で止まります。
+エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` / `restart-nobuild.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`HINT` のコマンドは打った script 自身（`restart-nobuild.sh` なら `restart-nobuild.sh`）を名指しします。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` の案内が別々に出るので、同じ `env …` を `restart.sh` 自体に付けて流し直してください。
 
 直し方は、**script が出す `HINT` の行をそのまま使う**ことです。固定の `env -u ...` の例を当てはめないでください。環境に `CM_PORT` も在るときは、`HINT` は 2 通り（`If CM_PORT was inherited too:` の行と、`If you meant port ...:` の行）を出します。**どちらを選ぶかで、止まるサーバー・起動するポートが変わります。**
 
