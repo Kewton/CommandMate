@@ -146,12 +146,14 @@ describe('docs/orchestrate instructions', () => {
   const contract = fs.readFileSync(path.join(REPO_ROOT, 'docs/orchestrate/contract.md'), 'utf8');
   const exitCodes = fs.readFileSync(path.join(REPO_ROOT, 'docs/orchestrate/exit-codes.md'), 'utf8');
 
-  it('contract.md tells a failing contract to use the recorded output verbatim as test input (#4172-6)', () => {
+  it('contract.md already carries the recorded-output rule in its own section and adds no duplicate (#4172-6)', () => {
     const start = contract.indexOf('## 2-4 Issue と契約にコードを載せるとき');
     const end = contract.indexOf('## 2-4 ', start + 1);
     expect(start).toBeGreaterThan(-1);
-    const section = contract.slice(start, end);
-    expect(section).toContain('記録に残った出力を、語を変えずに試験の入力に使う');
+    expect(contract.slice(start, end)).not.toContain('記録に残った出力を、語を変えずに試験の入力に使う');
+    const existing = contract.indexOf('## 2-4 実際に起きた失敗を直す契約');
+    expect(existing).toBeGreaterThan(-1);
+    expect(contract.slice(existing, contract.indexOf('\n## ', existing + 1))).toContain('run の記録・ログに残った出力をそのまま fixture にする');
   });
 
   it('contract.md tells the drafter to follow imports from the entry point and look for a namesake (#4292-4)', () => {
