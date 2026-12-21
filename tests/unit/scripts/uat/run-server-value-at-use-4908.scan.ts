@@ -20,7 +20,19 @@
  *     not told apart here;
  *   - the nearest look of the act's kind decides, whatever it answered: one that denied, or was about something else,
  *     is no look (none), and nothing further back is asked;
- *   - `between` is every command from that look to the act that is more than the shell's own test or assignment.
+ *   - a look counts only when its refusal does not come to the act: the act is in the branch the look opens, or the
+ *     refusal ends in `return` / `exit` / `fail_up`, or it sets the one flag (UP_CHILD_REAPED=1) the act is behind;
+ *   - a look counts only when it compares a variable (not the value read again), and when neither that variable nor
+ *     the target is given a value between it and the act, in whatever spelling and in whatever branch;
+ *   - `look` is the whole statement of that look, its body too (the letters of a `log` made `…`); `between` is every
+ *     command from that look to the act that is more than the shell's own test or assignment, a compound statement
+ *     that holds such a command as a whole.
+ *
+ * Held as lists beside the acts: every statement that gives a value to what a look compares or an act is done to
+ * (`given`: a value read again before the look would make it hold always); every call of a function that acts, with
+ * the nearest test it is behind (`calls`); every use of the two flags that say whether things may be REMOVED
+ * (DOWN_SERVER_STOPPED, OJ_GONE: `flags`, and their being set in `ungraded`). Those two are successes in a way, with
+ * no grade here: candidates for stage 2 to look at.
  *
  * Ways round the scan. Found (each has a control in the test): quotes, a backslash, a line continuation inside the
  * word, `command` / `builtin` / `env` / `xargs` / a path before the word, `eval` / `bash -c` / `trap` with the code
@@ -29,7 +41,8 @@
  * helper of a sourced file) shows up in `outside`; both lists are held by the oracle. NOT found: a change inside a
  * function of a sourced file (run-lock.sh, machine-lock.sh, port-pids.sh) or inside a program that is already called,
  * and a look whose own body was weakened (`server_lstart_of` made to print a constant) — the static reading goes by
- * its name.
+ * its name. Inside a program that is already called is, for one: `node -e '…process.kill…'`, `tmux run-shell "kill …"`,
+ * `sed -n "w <file>"`.
  */
 
 // ------------------------------------------------------------------ the reader of bash
@@ -71,7 +84,10 @@ export interface LoopNode {
   kind: 'loop';
   /** while / until: the condition. */
   cond: List | null;
-  /** for: its words. */
+  /** `until`: it goes on while the condition is false. */
+  until: boolean;
+  /** for: the variable and its words. */
+  variable: string | null;
   words: Word[];
   body: List;
 }
@@ -84,6 +100,8 @@ export interface CaseNode {
 
 export interface GroupNode {
   kind: 'group';
+  /** `( … )`: what it sets, and its `return`, stay in it. */
+  subshell: boolean;
   body: List;
 }
 
@@ -103,6 +121,8 @@ export interface Pipeline {
 export interface AndOr {
   first: Pipeline;
   rest: { op: '&&' | '||'; pipeline: Pipeline }[];
+  /** Ended by `&`. */
+  background: boolean;
   raw: string;
 }
 
@@ -221,6 +241,7 @@ class Reader {
       out.push(this.andOr());
       this.blanks();
       if (this.src.startsWith(';;', this.at)) return out;
+      if (this.src[this.at] === '&') out[out.length - 1].background = true;
       if (this.src[this.at] === ';' || this.src[this.at] === '&') this.at++;
     }
   }
@@ -240,7 +261,7 @@ class Reader {
       rest.push({ op, pipeline: this.pipeline() });
       end = this.at;
     }
-    return { first, rest, raw: tidy(stripComments(this.src.slice(start, end))) };
+    return { first, rest, background: false, raw: tidy(stripComments(this.src.slice(start, end))) };
   }
 
   private pipeline(): Pipeline {
@@ -267,9 +288,9 @@ class Reader {
       this.at++;
       const body = this.list();
       this.expect('}');
-      node = { kind: 'group', body };
+      node = { kind: 'group', subshell: false, body };
     } else if (this.src[this.at] === '(' && this.src[this.at + 1] !== '(') {
-      node = { kind: 'group', body: this.parenthesized() };
+      node = { kind: 'group', subshell: true, body: this.parenthesized() };
     } else if (word === 'function' || word === 'select' || word === 'coproc' || this.src.startsWith('((', this.at)) {
       return this.fail(`a form this reader does not know: ${word || '(('}`);
     } else return this.simple();
@@ -309,13 +330,13 @@ class Reader {
     this.expect('do');
     const body = this.list();
     this.expect('done');
-    return { kind: 'loop', cond, words: [], body };
+    return { kind: 'loop', cond, until: word === 'until', variable: null, words: [], body };
   }
 
   private forNode(): LoopNode {
     this.expect('for');
     this.blanks();
-    this.word();
+    const variable = this.word().raw;
     const words: Word[] = [];
     this.newlines();
     if (this.keyword('in')) {
@@ -326,7 +347,7 @@ class Reader {
     this.expect('do');
     const body = this.list();
     this.expect('done');
-    return { kind: 'loop', cond: null, words, body };
+    return { kind: 'loop', cond: null, until: false, variable, words, body };
   }
 
   private caseNode(): CaseNode {
@@ -528,6 +549,8 @@ export interface Point {
   nth: number;
   text: string;
   grade: Grade;
+  /** The whole statement of the look, its refusal too ('' for none / argument). */
+  look: string;
   /** The commands between the look and the act ([] for none / argument). */
   between: string[];
   /** The statement just before it, in the control flow. */
@@ -543,6 +566,12 @@ export interface Scan {
   opaque: string[];
   /** `<function>: <text>` of every other write, move or removal of a file. */
   files: string[];
+  /** `<function>: <statement>` of every statement that gives a value to what a look compares or an act is done to. */
+  given: string[];
+  /** `<function>: <call> <= <the nearest test it is behind>` of every call of a function that acts. */
+  calls: string[];
+  /** `<function>: <statement>` of every use of a flag that says whether things may be removed. */
+  flags: string[];
   /** The commands called that are neither the shell's own nor functions of the script. */
   outside: string[];
   /** Every command of the script: `<function>:<line>` (the DEBUG trap's records are held to it). */
@@ -557,6 +586,14 @@ const WRAPPERS = new Set(['command', 'builtin', 'exec', 'env', 'nohup', 'xargs',
 const INLINE_CODE = new Set(['awk', 'eval', 'perl', 'python3', 'python', 'bash', 'sh', 'zsh', 'trap', 'ruby', 'osascript', '.', 'source']);
 const FILE_COMMANDS = new Set(['mv', 'cp', 'ln', 'tee', 'touch', 'truncate', 'dd', 'install', 'rm', 'rmdir', 'unlink', 'rsync']);
 const HELPER_SENDS = new Set(['lock_stop_gate', 'lock_drain_group']);
+/** Functions of run-lock.sh that take, hand over or give back the lock: their calls are held as those of the script's own. */
+const LOCK_ACTS = ['run_lock_acquire', 'run_lock_set_pid', 'run_lock_release', 'run_lock_release_as_head'];
+/** The writes of the state: each call is an act already. */
+const STATE_WRITES = new Set(['state_set', 'state_set_owned']);
+/** Whether things may be removed is told by these being anything but 0. */
+const REMOVAL_FLAGS = ['DOWN_SERVER_STOPPED', 'OJ_GONE'];
+/** The one flag a refused look may set instead of leaving: the act is then behind `[ "$UP_CHILD_REAPED" != 1 ]`. */
+const SKIP_FLAG = 'UP_CHILD_REAPED';
 const FAILED: Record<string, Set<string>> = {
   UP_DONE: new Set(['0']),
   DOWN_STATUS: new Set(['', 'stop-refused', 'stop-refused-lock', 'stop-refused-group']),
@@ -568,6 +605,8 @@ interface Resolved {
   args: Word[];
   /** Some word before the name was an expansion. */
   dynamic: boolean;
+  /** The command from its name on, without what stood before it (`env NAME=value … nohup`). */
+  own: Word[];
 }
 
 function resolve(words: Word[]): Resolved {
@@ -575,20 +614,20 @@ function resolve(words: Word[]): Resolved {
   let dynamic = false;
   while (rest.length > 0) {
     const literal = rest[0].literal;
-    if (literal === null) return { name: null, args: rest.slice(1), dynamic: true };
+    if (literal === null) return { name: null, args: rest.slice(1), dynamic: true, own: rest };
     const name = literal.replace(/^.*\//, '');
-    if (!WRAPPERS.has(name)) return { name, args: rest.slice(1), dynamic };
+    if (!WRAPPERS.has(name)) return { name, args: rest.slice(1), dynamic, own: rest };
     let next = 1;
     // Past the wrapper's own options, NAME=value words and expansions (env's).
     while (next < rest.length && (/^-|^\w+=/.test(rest[next].raw) || (name === 'env' && rest[next].raw.startsWith('${')))) {
       if (rest[next].raw.startsWith('${')) dynamic = true;
-      if (name === 'command' && /^-[vV]/.test(rest[next].raw)) return { name, args: rest.slice(1), dynamic };
+      if (name === 'command' && /^-[vV]/.test(rest[next].raw)) return { name, args: rest.slice(1), dynamic, own: rest };
       next++;
     }
-    if (next >= rest.length) return { name, args: rest.slice(1), dynamic };
+    if (next >= rest.length) return { name, args: rest.slice(1), dynamic, own: rest };
     rest = rest.slice(next);
   }
-  return { name: '', args: [], dynamic };
+  return { name: '', args: [], dynamic, own: [] };
 }
 
 /** The signal a `kill` sends: '0', a name, or '?' when it is not written out; null for `kill -l`. */
@@ -603,6 +642,37 @@ function signalOf(args: Word[]): string | null {
 /** "$pid", "-$pid" and $pid name the same thing. */
 function plain(raw: string): string {
   return raw.replace(/"/g, '').replace(/^-/, '').replace(/^\$\{(\w+)\}$/, '$$$1');
+}
+
+/** The positional parameters, as one name. */
+const POSITIONAL = '@';
+const GIVES = new Set(['local', 'declare', 'typeset', 'readonly', 'export', 'unset', 'read', 'let', 'getopts', 'mapfile', 'readarray']);
+
+/** The variables a text goes by; `$1`… are POSITIONAL. */
+function namesIn(text: string): string[] {
+  return [...text.matchAll(/\$\{?([A-Za-z_]\w*|\d)/g)].map((m) => (/\d/.test(m[1]) ? POSITIONAL : m[1]));
+}
+
+/** The variables <node> gives a value to (or takes it from), in this shell. */
+function namesSet(node: Simple): Set<string> {
+  const out = new Set<string>();
+  if (node.words.length === 0) for (const a of node.assigns) out.add(a.name);
+  const { name, args } = resolve(node.words);
+  if (name === 'shift' || (name === 'set' && args.some((w) => w.raw === '--' || !/^[-+]/.test(w.raw)))) out.add(POSITIONAL);
+  if (GIVES.has(name ?? '')) {
+    for (const w of args) {
+      const given = /^["']?([A-Za-z_]\w*)/.exec(w.raw);
+      if (given) out.add(given[1]);
+    }
+  }
+  if (name === 'printf' && /^-v/.test(args[0]?.raw ?? '')) out.add(plain(args[0].raw === '-v' ? (args[1]?.raw ?? '') : args[0].raw.slice(2)));
+  for (const { raw } of [...node.words, ...node.assigns.map((a) => a.value), ...node.redirects.map((r) => r.target)]) {
+    for (const m of raw.matchAll(/\$\{(\w+):?=/g)) out.add(m[1]);
+    for (const [, sum] of raw.matchAll(/\$\(\((.*?)\)\)/gs)) {
+      for (const m of sum.matchAll(/([A-Za-z_]\w*)\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)|(?:\+\+|--)\s*([A-Za-z_]\w*)/g)) out.add(m[1] ?? m[2]);
+    }
+  }
+  return out;
 }
 
 interface Act {
@@ -627,6 +697,7 @@ function actOf(node: Simple, cmd: Resolved): Act | null {
       return m && cmd.name !== '[' && cmd.name !== 'unset' ? [{ name: m[1], value: null }] : [];
     }),
   ];
+  for (const name of namesSet(node)) if (FAILED[name] && cmd.name !== 'unset' && !given.some((g) => g.name === name)) given.push({ name, value: null });
   for (const { name, value } of given) {
     if (FAILED[name] && (value === null || !FAILED[name].has(value))) return { kind: 'success', target: name === 'UP_DONE' ? '$UP_SERVER_PID' : '' };
   }
@@ -645,6 +716,8 @@ interface Look {
   kinds: readonly Kind[];
   grade: Grade;
   target: string;
+  /** What it is compared with, as the script names it; null when that is not a value fixed before (read again, a constant). */
+  compared: string | null;
   /** The exit status of the command that says "it is the one". */
   confirmedBy: boolean;
 }
@@ -653,42 +726,125 @@ const PIDS = ['signal', 'success'] as const;
 
 function lookOf(node: Simple): Look | null {
   const words = node.words;
-  if (words[0]?.literal === 'member_in_group') return { kinds: PIDS, grade: 'weak', target: plain(words[2]?.raw ?? ''), confirmedBy: true };
+  if (words[0]?.literal === 'member_in_group') {
+    const group = plain(words[1]?.raw ?? '');
+    return { kinds: PIDS, grade: 'weak', target: plain(words[2]?.raw ?? ''), compared: /^\$\w+$/.test(group) ? group : null, confirmedBy: true };
+  }
   if (words[0]?.literal !== '[' && words[0]?.literal !== '[[' && words[0]?.literal !== 'test') return null;
-  const operator = words.find((w) => w.raw === '=' || w.raw === '==' || w.raw === '!=')?.raw;
-  if (!operator) return null;
-  for (const list of words.flatMap((w) => w.subs)) {
-    const inner = list[0]?.first.commands[0];
+  const at = words.findIndex((w) => w.raw === '=' || w.raw === '==' || w.raw === '!=');
+  if (at < 0) return null;
+  const confirmedBy = words[at].raw !== '!=';
+  for (const [side, other] of [
+    [words[at - 1], words[at + 1]],
+    [words[at + 1], words[at - 1]],
+  ]) {
+    const inner = side?.subs[0]?.[0]?.first.commands[0];
     if (inner?.kind !== 'simple') continue;
     const name = inner.words[0]?.literal;
     const arg = (i: number): string => plain(inner.words[i]?.raw ?? '');
-    const confirmedBy = operator !== '!=';
-    if (name === 'server_lstart_of') return { kinds: PIDS, grade: 'same', target: arg(1), confirmedBy };
-    if (name === 'lock_obs_pgid' || name === 'lock_obs_kill0') return { kinds: PIDS, grade: 'weak', target: arg(2), confirmedBy };
-    if (name === 'state_get' && arg(2) === 'run_id') return { kinds: ['state'], grade: 'same', target: arg(1), confirmedBy };
+    const text = plain(other?.raw ?? '');
+    const compared = /^\$\w+$/.test(text) ? text : null;
+    if (name === 'server_lstart_of') return { kinds: PIDS, grade: 'same', target: arg(1), compared, confirmedBy };
+    // Of the group's number: that it is the pid's own. Of being there: the word that says so.
+    if (name === 'lock_obs_pgid') return { kinds: PIDS, grade: 'weak', target: arg(2), compared: compared === arg(2) ? compared : null, confirmedBy };
+    if (name === 'lock_obs_kill0') return { kinds: PIDS, grade: 'weak', target: arg(2), compared: text === 'alive' ? '' : null, confirmedBy };
+    if (name === 'state_get' && arg(2) === 'run_id') return { kinds: ['state'], grade: 'same', target: arg(1), compared, confirmedBy };
   }
   return null;
+}
+
+/** What a step is a part of, when it opens or closes the way to what comes after it. */
+interface Guard {
+  /** The statement the step is in, once it ended (null: a branch the act is in). */
+  owner: Command | AndOr | null;
+  text: string;
+  /** What keeps a refusal from the act: the branch, its leaving, the flag it sets; no: nothing does. */
+  refuses: 'branch' | 'leaves' | 'flag' | 'no';
+  /** It decides whether what comes after it is reached. */
+  gate: boolean;
 }
 
 /** A step back in the control flow: a command that ran, and the status it is known to have ended with. */
 interface Step {
   node: Simple;
   status: boolean | null;
+  guard?: Guard;
 }
 interface CaseStep {
   subject: Word;
   arm: string;
+  guard?: Guard;
 }
-type Back = Step | CaseStep;
+/** A compound statement that ended before the act: what its branches hold. */
+interface CompoundStep {
+  compound: Command;
+  text: string;
+  sets: Set<string>;
+  /** Only the shell's own tests and assignments in it. */
+  quiet: boolean;
+}
+type Back = Step | CaseStep | CompoundStep;
 
-const LEAVES = new Set(['return', 'exit', 'break', 'continue', 'fail_up']);
+/** What ends the function (fail_up is held to end in `exit`, see scanScript). */
+const REFUSES = new Set(['return', 'exit', 'fail_up']);
+const LEAVES = new Set([...REFUSES, 'break', 'continue']);
 
-function leaves(pipeline: Pipeline): boolean {
-  const command = pipeline.commands[pipeline.commands.length - 1];
-  if (command.kind === 'simple') return LEAVES.has(command.words[0]?.literal ?? '');
-  if (command.kind !== 'group') return false;
-  const last = command.body[command.body.length - 1];
-  return last !== undefined && last.rest.length === 0 && leaves(last.first);
+function leaves(pipeline: Pipeline, by: Set<string>): boolean {
+  const command = pipeline.commands[0];
+  if (pipeline.commands.length !== 1) return false;
+  if (command.kind === 'simple') return by.has(command.words[0]?.literal ?? '');
+  return command.kind === 'group' && !command.subshell && listLeaves(command.body, by);
+}
+
+/** The list's last statement leaves, whatever came before it. */
+function listLeaves(list: List, by: Set<string>): boolean {
+  const last = list[list.length - 1];
+  return last !== undefined && last.rest.length === 0 && !last.background && leaves(last.first, by);
+}
+
+/** The list sets SKIP_FLAG=1, as a statement of its own. */
+function setsFlag(list: List): boolean {
+  return list.some((item) => {
+    const [command] = item.first.commands;
+    if (item.rest.length > 0 || item.background || item.first.commands.length > 1 || command.kind !== 'simple' || command.words.length > 0) return false;
+    return command.assigns.some((a) => a.name === SKIP_FLAG && a.value.literal === '1');
+  });
+}
+
+function guarded(steps: Back[], guard: Guard): Back[] {
+  return steps.map((step) => ('compound' in step || step.guard ? step : { ...step, guard }));
+}
+
+const branch = (text: string): Guard => ({ owner: null, text, refuses: 'branch', gate: true });
+
+/** Every simple command and loop of <command>, however deep (not in its substitutions). */
+function partsOf(command: Command): (Simple | LoopNode)[] {
+  const inside = (list: List): (Simple | LoopNode)[] => list.flatMap((item) => [item.first, ...item.rest.map((r) => r.pipeline)].flatMap((p) => p.commands.flatMap(partsOf)));
+  switch (command.kind) {
+    case 'simple':
+      return [command];
+    case 'group':
+      return inside(command.body);
+    case 'if':
+      return [...command.clauses.flatMap((c) => [...inside(c.cond), ...inside(c.body)]), ...inside(command.otherwise ?? [])];
+    case 'loop':
+      return [command, ...inside(command.cond ?? []), ...inside(command.body)];
+    case 'case':
+      return command.arms.flatMap((arm) => inside(arm.body));
+    case 'function':
+      return [];
+  }
+}
+
+function compoundStep(compound: Command): CompoundStep {
+  const parts = partsOf(compound);
+  const sets = new Set(parts.flatMap((part) => (part.kind === 'simple' ? [...namesSet(part)] : part.variable ? [part.variable] : [])));
+  const runs = (words: Word[]): boolean => words.some((w) => w.subs.length > 0);
+  const quiet =
+    !(compound.kind === 'case' && runs([compound.subject])) &&
+    parts.every((part) => (part.kind === 'simple' ? isShellOnly(part) : !runs(part.words))) &&
+    !(compound.redirects ?? []).length;
+  return { compound, text: render(compound), sets, quiet };
 }
 
 /** The commands of <list>, last first, when the list ended with <status>. */
@@ -698,11 +854,13 @@ function listBack(list: List, status: boolean | null): Back[] {
 
 function andOrBack(item: AndOr, status: boolean | null): Back[] {
   const parts = [{ op: '', pipeline: item.first }, ...item.rest];
+  const last = parts[parts.length - 1];
   // `A || return 1` that was passed: A held.
-  if (status === null && parts.length > 1 && leaves(parts[parts.length - 1].pipeline)) {
-    return partsBack(parts.slice(0, -1), parts[parts.length - 1].op === '||');
+  if (status === null && parts.length > 1 && !item.background && leaves(last.pipeline, LEAVES)) {
+    const refuses = leaves(last.pipeline, REFUSES) ? 'leaves' : 'no';
+    return guarded(partsBack(parts.slice(0, -1), last.op === '||'), { owner: item, text: renderItem(item), refuses, gate: true });
   }
-  return partsBack(parts, status);
+  return partsBack(parts, item.background ? null : status);
 }
 
 function partsBack(parts: { op: string; pipeline: Pipeline }[], status: boolean | null): Back[] {
@@ -726,13 +884,21 @@ function commandBack(command: Command, status: boolean | null): Back[] {
     case 'simple':
       return [{ node: command, status }];
     case 'group':
-      return listBack(command.body, status);
-    case 'if':
-      return [...command.clauses].reverse().flatMap((clause) => listBack(clause.cond, false));
+      return listBack(command.body, command.subshell ? null : status);
+    case 'if': {
+      const text = render(command);
+      const conditions = [...command.clauses].reverse().flatMap(({ cond, body }) => {
+        const refuses = listLeaves(body, REFUSES) ? 'leaves' : setsFlag(body) ? 'flag' : 'no';
+        return guarded(listBack(cond, false), { owner: command, text, refuses, gate: listLeaves(body, LEAVES) });
+      });
+      return [compoundStep(command), ...conditions];
+    }
     case 'loop':
-      return command.cond ? listBack(command.cond, false) : [];
-    case 'case':
-      return [{ subject: command.subject, arm: '' }];
+      return [compoundStep(command), ...(command.cond ? listBack(command.cond, command.until) : [])];
+    case 'case': {
+      const gate = command.arms.some((arm) => listLeaves(arm.body, LEAVES));
+      return [compoundStep(command), { subject: command.subject, arm: '', guard: { owner: command, text: render(command), refuses: 'no', gate } }];
+    }
     case 'function':
       return [];
   }
@@ -745,13 +911,19 @@ interface Site {
   /** Everything before this command in its function, nearest first. */
   back: () => Back[];
   before: string;
+  /** The statement (or the condition) this command is a part of. */
+  statement: () => string;
+  /** ' &' when that statement is put in the background. */
+  tail: string;
 }
 
 export function scanScript(src: string): Scan {
-  const found: { point: Omit<Point, 'nth' | 'grade' | 'between'>; act: Act; node: Simple; back: Back[] }[] = [];
+  const found: { point: Omit<Point, 'nth' | 'grade' | 'look' | 'between'>; act: Act; node: Simple; back: Back[] }[] = [];
   const functions = new Set<string>();
+  const called: { fn: string; name: string; text: string; gate: () => string }[] = [];
+  const setters: { fn: string; names: Set<string>; text: (of: (name: string) => boolean) => string }[] = [];
   const names = new Set<string>();
-  const scan: Scan = { points: [], ungraded: [], opaque: [], files: [], outside: [], lines: new Set() };
+  const scan: Scan = { points: [], ungraded: [], opaque: [], files: [], given: [], calls: [], flags: [], outside: [], lines: new Set() };
 
   const visitWord = (word: Word, site: Site): void => {
     for (const sub of word.subs) visitList(sub, site);
@@ -771,15 +943,26 @@ export function scanScript(src: string): Scan {
     for (const word of [...node.assigns.map((a) => a.value), ...node.words, ...node.redirects.map((r) => r.target)]) visitWord(word, site);
     visitRedirects(node.redirects, site, node.words[0]?.raw ?? '');
     if (cmd.name) names.add(cmd.name);
-    if (cmd.name === null || cmd.dynamic || INLINE_CODE.has(cmd.name)) scan.opaque.push(say);
+    if (cmd.name === null || cmd.dynamic || INLINE_CODE.has(cmd.name)) {
+      // Of what stands before the command only what makes it load code of its own: another setting is no act.
+      const loads = node.words.slice(0, node.words.length - cmd.own.length).filter((w) => /^"?(BASH_ENV|ENV|NODE_OPTIONS|LD_\w+|DYLD_\w+)=/.test(w.raw));
+      const whole = node.words[0].literal !== 'env';
+      scan.opaque.push(whole ? say : `${site.fn}: ${[...loads, ...cmd.own].map((w) => tidy(w.raw)).join(' ')}`);
+    }
+    if (cmd.name) called.push({ fn: site.fn, name: cmd.name, text: node.raw + site.tail, gate: () => gateOf(site.back()) });
+    const sets = namesSet(node);
+    if (sets.size > 0) setters.push({ fn: site.fn, names: sets, text: (of) => givenText(node, cmd, of) + (/\$\((server_lstart_of|state_get) /.test(node.raw) ? ` (after ${site.before})` : '') });
+    const setsFlagOn = [...sets].some((name) => REMOVAL_FLAGS.includes(name)) && !(node.words.length === 0 && node.assigns.every((a) => a.value.literal === '0'));
+    if (setsFlagOn) scan.ungraded.push(say);
+    else if (cmd.name !== 'log' && namesIn(node.raw).concat([...sets]).some((name) => REMOVAL_FLAGS.includes(name))) scan.flags.push(`${site.fn}: ${site.statement()}`);
     const code = cmd.name === 'eval' || cmd.name === 'trap' ? cmd.args[0] : /^(ba|z)?sh$/.test(cmd.name ?? '') && cmd.args[0]?.literal === '-c' ? cmd.args[1] : undefined;
     if (code?.literal && code.literal !== '-') visitList(new Reader(code.literal, node.line).script(), { ...site, before: `${cmd.name}:` });
     const removesTree = cmd.name === 'rm' && cmd.args.some((w) => /^-\w*[rR]/.test(w.raw) || w.raw === '--recursive');
     const stopsTmux = cmd.name === 'tmux' && cmd.args.some((w) => /^kill-/.test(w.literal ?? ''));
-    if (removesTree || stopsTmux || HELPER_SENDS.has(cmd.name ?? '')) scan.ungraded.push(say);
-    else if (FILE_COMMANDS.has(cmd.name ?? '') || (cmd.name === 'sed' && cmd.args.some((w) => /^-i|^--in-place/.test(w.raw)))) scan.files.push(say);
+    if (removesTree || stopsTmux || HELPER_SENDS.has(cmd.name ?? '')) scan.ungraded.push(say + site.tail);
+    else if (FILE_COMMANDS.has(cmd.name ?? '') || (cmd.name === 'sed' && cmd.args.some((w) => /^-\w*i|^--in-place/.test(w.raw)))) scan.files.push(say);
     const act = actOf(node, cmd);
-    if (act) found.push({ point: { kind: act.kind, fn: site.fn, text: node.raw, before: site.before, line: node.line }, act, node, back: site.back() });
+    if (act) found.push({ point: { kind: act.kind, fn: site.fn, text: node.raw + site.tail, before: site.before, line: node.line }, act, node, back: site.back() });
   };
 
   const visitCommand = (command: Command, site: Site): void => {
@@ -791,12 +974,13 @@ export function scanScript(src: string): Scan {
         return visitList(command.body, site);
       case 'if': {
         let passed: () => Back[] = site.back;
+        const word = (cond: List, then: string): Guard => branch(`if ${renderList(cond)}; ${then}`);
         let before = site.before;
         for (const { cond, body } of command.clauses) {
           const outer = passed;
           visitList(cond, { ...site, back: outer, before });
-          visitList(body, { ...site, back: () => [...listBack(cond, true), ...outer()], before: `then: ${listText(cond)}` });
-          passed = () => [...listBack(cond, false), ...outer()];
+          visitList(body, { ...site, back: () => [...guarded(listBack(cond, true), word(cond, 'then')), ...outer()], before: `then: ${listText(cond)}` });
+          passed = () => [...guarded(listBack(cond, false), word(cond, 'else')), ...outer()];
           before = `else: ${listText(cond)}`;
         }
         if (command.otherwise) visitList(command.otherwise, { ...site, back: passed, before });
@@ -806,19 +990,30 @@ export function scanScript(src: string): Scan {
         for (const word of command.words) visitWord(word, site);
         const cond = command.cond;
         if (cond) visitList(cond, site);
+        const { variable } = command;
+        if (variable) {
+          const text = `for ${variable} in ${command.words.map((w) => tidy(w.raw)).join(' ')}`;
+          setters.push({ fn: site.fn, names: new Set([variable]), text: () => text });
+          if (REMOVAL_FLAGS.includes(variable)) scan.ungraded.push(`${site.fn}: ${text}`);
+          const node: Simple = { kind: 'simple', assigns: [], words: [], redirects: [], line: 0, raw: text };
+          if (FAILED[variable]) found.push({ point: { kind: 'success', fn: site.fn, text, before: site.before, line: 0 }, act: { kind: 'success', target: '' }, node, back: [] });
+        }
+        const head = command.until ? 'until' : 'while';
         const label = cond ? listText(cond) : `for ${command.words.map((w) => w.raw).join(' ')}`;
-        return visitList(command.body, { ...site, back: () => [...(cond ? listBack(cond, true) : []), ...site.back()], before: `do: ${label}` });
+        return visitList(command.body, { ...site, back: () => [...(cond ? guarded(listBack(cond, !command.until), branch(`${head} ${renderList(cond)}; do`)) : []), ...site.back()], before: `do: ${label}` });
       }
       case 'case':
         visitWord(command.subject, site);
         for (const arm of command.arms) {
-          const step: CaseStep = { subject: command.subject, arm: arm.patterns };
+          const step: CaseStep = { subject: command.subject, arm: arm.patterns, guard: branch(`case ${tidy(command.subject.raw)} in ${arm.patterns})`) };
           visitList(arm.body, { ...site, back: () => [step, ...site.back()], before: `case ${tidy(command.subject.raw)} in ${arm.patterns})` });
         }
         return;
       case 'function':
         functions.add(command.name);
-        return visitCommand(command.body, { fn: command.name, back: () => [], before: '{' });
+        // `fail_up` is taken as leaving: it must.
+        if (command.name === 'fail_up' && !(command.body.kind === 'group' && listLeaves(command.body.body, new Set(['exit'])))) scan.opaque.push('fail_up: it does not end in exit');
+        return visitCommand(command.body, { fn: command.name, back: () => [], before: '{', statement: () => '', tail: '' });
     }
   };
 
@@ -827,54 +1022,108 @@ export function scanScript(src: string): Scan {
       const earlier = (): Back[] => [...listBack(list.slice(0, i), null), ...site.back()];
       const parts = [{ op: '', pipeline: item.first }, ...item.rest];
       parts.forEach((part, j) => {
-        const back = (): Back[] => [...(j > 0 ? partsBack(parts.slice(0, j), part.op === '&&') : []), ...earlier()];
+        const sofar = parts.slice(0, j);
+        const back = (): Back[] => [...(j > 0 ? guarded(partsBack(sofar, part.op === '&&'), branch(`${renderParts(sofar)} ${part.op}`)) : []), ...earlier()];
         const before = j > 0 ? `${part.op} ${pipelineText(parts[j - 1].pipeline)}` : i > 0 ? statementText(list[i - 1]) : site.before;
-        for (const command of part.pipeline.commands) visitCommand(command, { fn: site.fn, back, before });
+        for (const command of part.pipeline.commands) visitCommand(command, { fn: site.fn, back, before, statement: () => renderItem(item), tail: item.background ? ' &' : '' });
       });
     });
   };
 
-  visitList(readBash(src), { fn: '(top)', back: () => [], before: '(start)' });
+  visitList(readBash(src), { fn: '(top)', back: () => [], before: '(start)', statement: () => '', tail: '' });
 
   const counts = new Map<string, number>();
+  const used = new Set<string>([SKIP_FLAG]);
+  const usedIn = new Set<string>();
+  const goBy = (fn: string, texts: string[]): void => {
+    for (const name of texts.flatMap(namesIn)) {
+      if (name === POSITIONAL) usedIn.add(fn);
+      else used.add(name);
+    }
+  };
   for (const { point, act, node, back } of found) {
     const key = `${point.kind} ${point.fn}`;
     const nth = (counts.get(key) ?? 0) + 1;
     counts.set(key, nth);
-    scan.points.push({ kind: point.kind, fn: point.fn, nth, text: point.text, ...gradeBack(act, node, back), before: point.before, line: point.line });
+    const { by, ...graded } = gradeBack(act, node, back);
+    goBy(point.fn, by);
+    if (node.words[0]?.literal === 'state_set_owned') goBy(point.fn, node.words.slice(1, 3).map((w) => w.raw));
+    scan.points.push({ kind: point.kind, fn: point.fn, nth, text: point.text, ...graded, before: point.before, line: point.line });
   }
   // A state_set_owned looks inside itself: its calls are as good as the write in it.
   const inner = scan.points.find((p) => p.fn === 'state_set_owned' && p.kind === 'state');
   for (const point of scan.points) {
     if (point.kind === 'state' && point.text.startsWith('state_set_owned ')) {
       point.grade = inner?.grade ?? 'none';
+      point.look = inner?.look ?? '';
       point.between = inner?.between ?? [];
     }
   }
+  for (const { fn, names: given, text } of setters) {
+    const counts = (name: string): boolean => (name === POSITIONAL ? usedIn.has(fn) : used.has(name));
+    if ([...given].some(counts)) scan.given.push(`${fn}: ${text(counts)}`);
+  }
+  // The functions that act, and those that call them.
+  const acting = new Set([...LOCK_ACTS, ...scan.points.map((p) => p.fn), ...scan.ungraded.map((u) => u.slice(0, u.indexOf(':')))]);
+  for (let size = 0; size !== acting.size; ) {
+    size = acting.size;
+    for (const call of called) if (acting.has(call.name)) acting.add(call.fn);
+  }
+  scan.calls = called.filter((c) => acting.has(c.name) && !STATE_WRITES.has(c.name)).map((c) => `${c.fn}: ${c.text} <= ${c.gate()}`);
   scan.outside = [...names].filter((n) => !functions.has(n) && !BUILTINS.has(n)).sort();
   return scan;
 }
 
-function gradeBack(act: Act, node: Simple, back: Back[]): { grade: Grade; between: string[] } {
-  const none = { grade: 'none' as Grade, between: [] };
-  if (act.kind === 'mark') return { grade: hasIdentity(node.words.map((w) => w.raw)) ? 'argument' : 'none', between: [] };
-  const between: string[] = [];
+/** The nearest test that decides whether what follows it is reached. */
+function gateOf(back: Back[]): string {
+  for (const step of back) if (!('compound' in step) && step.guard?.gate) return step.guard.text;
+  return '';
+}
+
+/** What <node> gives a value to, of the names that count: a declaration without its other words. */
+function givenText(node: Simple, cmd: Resolved, counts: (name: string) => boolean): string {
+  if (!/^(local|declare|typeset|readonly|export|unset)$/.test(cmd.name ?? '')) return node.raw;
+  return `${cmd.name} ${cmd.args.filter((w) => counts(/^["']?(\w*)/.exec(w.raw)?.[1] ?? '')).map((w) => tidy(w.raw)).join(' ')}`;
+}
+
+/** <by>: the texts whose variables the look and the act go by. */
+function gradeBack(act: Act, node: Simple, back: Back[]): { grade: Grade; look: string; between: string[]; by: string[] } {
+  const none = { grade: 'none' as Grade, look: '', between: [], by: [] };
+  if (act.kind === 'mark') return { ...none, grade: hasIdentity(node.words.map((w) => w.raw)) ? 'argument' : 'none' };
+  const between: { text: string; owner: Command | null }[] = [];
+  const given: { names: Set<string>; owner: Command | null }[] = [];
+  let behindFlag = false;
+  /** The look counts unless something it goes by, or the act does, was given a value since (its own statement aside). */
+  const counted = (grade: Grade, guard: Guard | undefined, by: string[]): { grade: Grade; look: string; between: string[]; by: string[] } => {
+    const others = <T extends { owner: Command | null }>(list: T[]): T[] => list.filter((one) => one.owner === null || one.owner !== guard?.owner);
+    const goesBy = by.flatMap(namesIn);
+    if (guard?.refuses === 'flag') goesBy.push(SKIP_FLAG);
+    const stops = guard !== undefined && guard.refuses !== 'no' && (guard.refuses !== 'flag' || behindFlag);
+    if (!stops || others(given).some(({ names }) => goesBy.some((name) => names.has(name)))) return none;
+    return { grade, look: guard.text, between: others(between).map(({ text }) => text), by };
+  };
   for (const step of back) {
+    if ('compound' in step) {
+      given.push({ names: step.sets, owner: step.compound });
+      if (!step.quiet) between.unshift({ text: step.text, owner: step.compound });
+      continue;
+    }
     if ('subject' in step) {
       // What a release answered is all DOWN_STATUS=stopped is told by.
       if (act.kind === 'success' && act.target === '' && plain(step.subject.raw) === '$RUN_LOCK_RESULT') {
-        return /\breleased\b/.test(step.arm) ? { grade: 'weak', between } : none;
+        return /\breleased\b/.test(step.arm) ? counted('weak', step.guard, [step.subject.raw]) : none;
       }
-      if (step.subject.subs.length > 0) between.unshift(tidy(step.subject.raw));
+      if (step.subject.subs.length > 0) between.unshift({ text: tidy(step.subject.raw), owner: null });
       continue;
     }
     const look = lookOf(step.node);
     if (look && look.kinds.includes(act.kind)) {
-      return look.target === act.target && step.status === look.confirmedBy ? { grade: look.grade, between } : none;
+      const held = look.target === act.target && look.compared !== null && step.status === look.confirmedBy;
+      return held ? counted(look.grade, step.guard, [act.target, look.compared ?? '']) : none;
     }
-    // The target's own variable given another value after the look: what was looked at is not what is acted on.
-    if (step.node.words.length === 0 && step.node.assigns.some((a) => act.target === `$${a.name}`)) return none;
-    if (!isShellOnly(step.node)) between.unshift(step.node.raw);
+    given.push({ names: namesSet(step.node), owner: null });
+    if (step.node.raw === `[ "$${SKIP_FLAG}" != 1 ]` && step.status === true) behindFlag = true;
+    if (!isShellOnly(step.node)) between.unshift({ text: step.node.raw, owner: null });
   }
   return none;
 }
@@ -882,6 +1131,49 @@ function gradeBack(act: Act, node: Simple, back: Back[]): { grade: Grade; betwee
 /** The mark's entry is given who the record is about: a pid, its start time and the run. */
 export function hasIdentity(words: string[]): boolean {
   return words.some((w) => w === '--pid' || w === '--pgid') && words.includes('--lstart') && words.includes('--run-id');
+}
+
+// A statement written out whole, on one line; of a `log` only that it is one, and what it runs.
+
+function renderList(list: List): string {
+  return list.map(renderItem).join('; ');
+}
+
+function renderItem(item: AndOr): string {
+  return renderParts([{ op: '', pipeline: item.first }, ...item.rest]) + (item.background ? ' &' : '');
+}
+
+function renderParts(parts: { op: string; pipeline: Pipeline }[]): string {
+  return parts.map(({ op, pipeline }) => `${op ? `${op} ` : ''}${pipeline.negated ? '! ' : ''}${pipeline.commands.map(render).join(' | ')}`).join(' ');
+}
+
+function render(command: Command): string {
+  if (command.kind === 'simple') {
+    if (command.words[0]?.literal !== 'log' || namesSet(command).size > 0) return command.raw;
+    return ['log …', ...command.words.flatMap((w) => w.subs).map((sub) => `$(${renderList(sub)})`)].join(' ');
+  }
+  const redirects = (command.redirects ?? []).map((r) => ` ${r.op}${r.target.raw}`).join('');
+  return renderCompound(command) + redirects;
+}
+
+function renderCompound(command: Exclude<Command, Simple>): string {
+  switch (command.kind) {
+    case 'if': {
+      const clauses = command.clauses.map(({ cond, body }) => `if ${renderList(cond)}; then ${renderList(body)}; `).join('el');
+      return `${clauses}${command.otherwise ? `else ${renderList(command.otherwise)}; ` : ''}fi`;
+    }
+    case 'loop': {
+      const words = command.words.map((w) => tidy(w.raw)).join(' ');
+      const head = command.cond ? `${command.until ? 'until' : 'while'} ${renderList(command.cond)}` : `for ${command.variable} in ${words}`;
+      return `${head}; do ${renderList(command.body)}; done`;
+    }
+    case 'case':
+      return `case ${tidy(command.subject.raw)} in ${command.arms.map((arm) => `${arm.patterns}) ${renderList(arm.body)} ;; `).join('')}esac`;
+    case 'group':
+      return command.subshell ? `( ${renderList(command.body)} )` : `{ ${renderList(command.body)}; }`;
+    case 'function':
+      return `${command.name}() ${render(command.body)}`;
+  }
 }
 
 function listText(list: List): string {
@@ -899,11 +1191,11 @@ function commandText(command: Command): string {
     case 'if':
       return `if ${listText(command.clauses[0].cond)} … fi`;
     case 'loop':
-      return `${command.cond ? `while ${listText(command.cond)}` : `for ${command.words.map((w) => w.raw).join(' ')}`} … done`;
+      return `${command.cond ? `${command.until ? 'until' : 'while'} ${listText(command.cond)}` : `for ${command.words.map((w) => w.raw).join(' ')}`} … done`;
     case 'case':
       return `case ${tidy(command.subject.raw)} … esac`;
     case 'group':
-      return `{ ${listText(command.body)}; }`;
+      return command.subshell ? `( ${listText(command.body)} )` : `{ ${listText(command.body)}; }`;
     case 'function':
       return `${command.name}()`;
   }
@@ -926,22 +1218,38 @@ export interface TraceRecord {
   line: number;
   /** `$*` of the function it is in. */
   args: string;
+  /** What the variables a look compares held (TRACED, by name). */
+  values: Record<string, string>;
   command: string;
 }
+
+/** The variables the looks of run-server.sh compare; `2` is the function's second argument. */
+export const TRACED = ['lstart', 'UP_SERVER_LSTART', 'run_id', '2'] as const;
 
 export function readTrace(text: string): TraceRecord[] {
   return text
     .split('\x1e\n')
     .filter((entry) => entry !== '')
     .map((entry) => {
-      const [status, stack, subshell, line, args, ...command] = entry.split('\x1f');
-      return { status: Number(status), stack, subshell: Number(subshell), fn: stack.split(' ')[0], line: Number(line), args, command: tidy(command.join(' ')) };
+      const [status, stack, subshell, line, args, ...rest] = entry.split('\x1f');
+      const values = Object.fromEntries(TRACED.map((name, i) => [name, rest[i]]));
+      const command = rest.slice(TRACED.length);
+      return { status: Number(status), stack, subshell: Number(subshell), fn: stack.split(' ')[0], line: Number(line), args, values, command: tidy(command.join(' ')) };
     });
 }
 
 export interface Seen {
   grade: Grade;
   between: string[];
+}
+
+/** What a scene's own record says is right, whatever the script holds. */
+export interface Fixed {
+  /** The pid a success is about. */
+  serverPid: string;
+  runId: string;
+  /** The start time of each process, as written down when it was started. */
+  lstarts: Record<string, string>;
 }
 
 /** Whether <record> runs inside a command of the frame <of> (a function it called, a substitution). */
@@ -962,16 +1270,18 @@ export function callInside(records: TraceRecord[], at: number, name: string): st
 }
 
 /** What the look records[at] was about (the real pid or file), or null when it is no look. */
-function lookAt(records: TraceRecord[], at: number, kind: Kind): { grade: Grade; of: string } | null {
+function lookAt(records: TraceRecord[], at: number, kind: Kind): { grade: Grade; of: string; compared?: string } | null {
   const { command } = records[at];
   const pid = (value: string | undefined): string => (value ?? '').replace(/^-/, '');
+  /** The variable on the other side ('' when it is none). */
+  const compared = /(?: !?= "\$(\w+)" \]| "\$(\w+)" !?= ".*" \])$/.exec(command)?.slice(1).find(Boolean) ?? '';
   if (kind === 'state') {
     if (!/^\[.*\$\(state_get .* run_id\)/.test(command)) return null;
-    return { grade: 'same', of: callInside(records, at, 'state_get')?.[0] ?? '' };
+    return { grade: 'same', of: callInside(records, at, 'state_get')?.[0] ?? '', compared };
   }
   if (command.startsWith('member_in_group ')) return { grade: 'weak', of: pid(callInside(records, at, 'member_in_group')?.[1]) };
   if (!/^\[.* !?=/.test(command)) return null;
-  if (command.includes('$(server_lstart_of ')) return { grade: 'same', of: pid(callInside(records, at, 'server_lstart_of')?.[0]) };
+  if (command.includes('$(server_lstart_of ')) return { grade: 'same', of: pid(callInside(records, at, 'server_lstart_of')?.[0]), compared };
   for (const name of ['lock_obs_pgid', 'lock_obs_kill0']) {
     if (command.includes(`$(${name} `)) return { grade: 'weak', of: pid(callInside(records, at, name)?.[1]) };
   }
@@ -985,21 +1295,41 @@ function isShellOnlyText(command: string): boolean {
 }
 
 /**
+ * Whether <name> got its value, last before records[at], by reading <target> itself again: its run_id out of the state
+ * file, or its start time when that had been read before (the first reading, at the fork, is what fixes it).
+ */
+function readAgain(records: TraceRecord[], at: number, name: string, target: string, kind: Kind): boolean {
+  const reader = kind === 'state' ? 'state_get' : 'server_lstart_of';
+  const gives = name === '2' ? /^set -- / : new RegExp(`^(?:(?:local|declare|typeset|readonly|export) (?:.* )?)?${name}=`);
+  for (let i = at - 1; i >= 0; i--) {
+    if (!gives.test(records[i].command) || (name === '2' && !isFrame(records[i], records[at]))) continue;
+    if (callInside(records, i, reader)?.[0] !== target) return false;
+    return kind === 'state' || records.slice(0, i).some((r) => r.fn === reader && r.args === target);
+  }
+  return false;
+}
+
+/**
  * The look before the act records[at], read off the record: the nearest look of its frame, what it was really about
  * and how it ended (the status the frame's next command saw). The functions `kill` (the test's wrapper) and `state_set`
- * hold the act's real target in their arguments; <serverPid> is the pid a success is about.
+ * hold the act's real target in their arguments. A look for the same identity counts only when the variable it compares
+ * held the value <fixed> knows to be right, and did not get it by reading the target again.
  */
-export function gradeTrace(records: TraceRecord[], at: number, kind: Exclude<Kind, 'mark'>, serverPid: string): Seen {
+export function gradeTrace(records: TraceRecord[], at: number, kind: Exclude<Kind, 'mark'>, fixed: Fixed): Seen {
   const act = records[at];
   const none: Seen = { grade: 'none', between: [] };
   if (act.command.startsWith('state_set_owned ')) {
     for (let i = at + 1; i < records.length && isInside(records[i], act); i++) {
-      if (records[i].fn === 'state_set_owned' && records[i].command.startsWith('state_set ')) return gradeTrace(records, i, 'state', serverPid);
+      if (records[i].fn === 'state_set_owned' && records[i].command.startsWith('state_set ')) {
+        const token = /^state_set_owned \S+ "\$(\w+)"/.exec(act.command)?.[1];
+        const file = callInside(records, at, 'state_set_owned')?.[0] ?? '';
+        return token && readAgain(records, at, token, file, 'state') ? none : gradeTrace(records, i, 'state', fixed);
+      }
     }
     return none;
   }
   const release = act.command === 'DOWN_STATUS=stopped';
-  let target = serverPid;
+  let target = fixed.serverPid;
   if (kind === 'signal') target = (callInside(records, at, 'kill') ?? []).pop()?.replace(/^-/, '') ?? '?';
   if (kind === 'state') target = callInside(records, at, 'state_set')?.[0] ?? '?';
   const between: string[] = [];
@@ -1013,7 +1343,9 @@ export function gradeTrace(records: TraceRecord[], at: number, kind: Exclude<Kin
     if (look) {
       const held = records[next].status === 0;
       const confirmed = / != /.test(record.command) ? !held : held;
-      return confirmed && look.of === target ? { grade: look.grade, between } : none;
+      const right = kind === 'state' ? fixed.runId : fixed.lstarts[target];
+      const sound = look.compared === undefined || (!!right && record.values[look.compared] === right && !readAgain(records, i, look.compared, target, kind));
+      return confirmed && look.of === target && sound ? { grade: look.grade, between } : none;
     }
     if (!isShellOnlyText(record.command)) between.unshift(record.command);
     next = i;

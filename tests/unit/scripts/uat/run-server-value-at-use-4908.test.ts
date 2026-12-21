@@ -12,6 +12,11 @@
  *   - from a run (`seen`): a DEBUG trap (`set -o functrace`) records every command of a real run of the script, and
  *     the look is judged by the pid / the file it was really given and by how it ended. The order the trap records
  *     was the same on macOS's bash 3.2 and on Linux's bash 5.2, twice each (measured on `up` and `down`).
+ * A look counts only when its refusal does not come to the act, when it compares a value fixed before (not the thing
+ * read again), and when nothing it goes by is given a value after it; the statements that give those values and the
+ * calls of the functions that act are held as lists too. What was found missing in the review of 08c529d2a has a
+ * control each (`#4908 r1`), and the looks are broken by machine for every act.
+ *
  * A `weak` or a `none` in the oracle is a baseline, not a mark of safety: see its head.
  *
  * The scenes: `up` and `down` whole (one after the other on one run dir); `up` whole with the state made unwritable
@@ -27,8 +32,10 @@
  *     lock's functions through only for this sandbox's lock and queue, letter for letter (else OUTSIDE_SANDBOX and
  *     exit 64 before anything is done), as run-owner-race-4814's;
  *   - `kill` is wrapped: a signal goes only to a process this scene started (a child of its shell, one it wrote down
- *     with its start time, or a member of such a one's group); any other is not sent, is written down and fails the
- *     test. The test's own clean-up signals only what is written down there and still has that start time;
+ *     with its start time — the one it still has —, or a member of the group such a one leads); any other is not sent,
+ *     is written down and fails the test. No body and no copy may go round the wrapper (`builtin kill`, a path). The test's own clean-up signals only what is written down there and still has that start time;
+ *   - wherever the test is cut (the 60 s limit, a SIGKILL, vitest gone) what it started ends by itself: a scene's shell
+ *     and the child it forks have an alarm (LIFE_SEC, kept through exec), the test's server its own timer;
  *   - `tmux` is a stub (no tmux server is started) and the port is not opened: the test's server writes a file and
  *     find_listen_pids_by_port reads it;
  *   - the last describe holds, by a scan of this file, that nothing here starts the script without the guards.
@@ -47,8 +54,12 @@ import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budg
 import { deadPid } from '@tests/helpers/dead-pid';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 import {
+  CALLS,
   COUNTS,
   FILES,
+  FLAGS,
+  GIVEN,
+  OLD_FORM,
   OPAQUE,
   OUTSIDE,
   POINTS,
@@ -57,7 +68,7 @@ import {
   valueAtUseOracle,
   type OraclePoint,
 } from './run-server-value-at-use-4908.oracle';
-import { callInside, gradeTrace, hasIdentity, readTrace, scanScript, type Point, type Scan, type Seen, type TraceRecord } from './run-server-value-at-use-4908.scan';
+import { TRACED, callInside, gradeTrace, hasIdentity, readTrace, scanScript, type Fixed, type Point, type Scan, type Seen, type TraceRecord } from './run-server-value-at-use-4908.scan';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const RUN_SERVER = path.join(REPO_ROOT, 'scripts/uat/run-server.sh');
@@ -67,12 +78,17 @@ const SOURCE = fs.readFileSync(RUN_SERVER, 'utf8');
 const SCAN = scanScript(SOURCE);
 
 const RUN_ID = '261222000000-0a1d';
+/** How long anything a scene starts lives at most (V13): its shell, the child it forks and the test's server. */
+const LIFE_SEC = 120;
+/** `perl` sets the alarm and becomes the command: SIGALRM ends that process, whoever is left to look after it. */
+const WITH_LIFE = ['-e', 'alarm shift; exec @ARGV or die'];
 const nameOf = (point: Point): string => `${point.kind} ${point.fn}#${point.nth}`;
 
 // ------------------------------------------------------------------ the sandbox
 
 interface Box {
   root: string;
+  lifeSec: number;
   runDir: string;
   state: string;
   own: string;
@@ -100,7 +116,7 @@ const own = (pid) => {
 own(process.pid);
 if (fs.existsSync(path.join(root, 'with-member'))) own(spawn('sleep', ['60'], { stdio: 'ignore' }).pid);
 fs.writeFileSync(path.join(root, 'listening'), process.pid + '\\n');
-setInterval(() => {}, 1 << 30);
+setTimeout(() => process.exit(0), 1000 * Number(fs.readFileSync(path.join(root, 'life'), 'utf8')));
 `;
 
 const MARK_JS = `
@@ -115,7 +131,7 @@ if (args[0] === 'write') fs.writeFileSync(record, '{}');
 if (args[0] === 'remove') fs.rmSync(record);
 `;
 
-function makeBox(script: string, _lifeSec = 0): Box {
+function makeBox(script: string, lifeSec = LIFE_SEC): Box {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'v'));
   const put = (file: string, text: string): void => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -125,19 +141,29 @@ function makeBox(script: string, _lifeSec = 0): Box {
   put('repo/scripts/uat/run-server.sh', script);
   put('repo/dist/cli/utils/server-mark-cli.js', MARK_JS);
   put('server.js', SERVER_JS);
+  put('life', String(lifeSec));
   put('own', '');
   put('refused', '');
   for (const dir of ['home', 'codex', 'tmp', 'pause', 'run']) fs.mkdirSync(path.join(root, dir));
   const at = (name: string): string => path.join(root, name);
-  return { root, runDir: at('run'), state: at('run/uat-run.state'), own: at('own'), refused: at('refused'), trace: at('trace'), markArgs: at('mark-args') };
+  return { root, lifeSec, runDir: at('run'), state: at('run/uat-run.state'), own: at('own'), refused: at('refused'), trace: at('trace'), markArgs: at('mark-args') };
 }
 
-/** Signals what this box started and is still that process (its start time), then removes the box. */
+/**
+ * Lets a child that still waits at the seam go (its shell is gone: it withdraws by itself), signals what this box
+ * started and is still that process (its start time), then removes the box.
+ */
 function clearBox(box: Box): void {
-  for (const line of new Set(fs.readFileSync(box.own, 'utf8').split('\n'))) {
+  const own = fs.readFileSync(box.own, 'utf8').split('\n');
+  own.push(`${stateValue(box, 'server_pid')} ${stateValue(box, 'server_lstart')}`);
+  fs.writeFileSync(path.join(box.root, 'pause/child-first-go.go'), '');
+  for (const line of new Set(own)) {
     const at = line.indexOf(' ');
     if (at > 0) killOwn(Number(line.slice(0, at)), line.slice(at + 1));
   }
+  // A child cut off before its pid was written down: it is seen by the box's path in its arguments, and waited for.
+  const waits = (): boolean => fs.existsSync(path.join(box.root, 'pause/child-first-go.reached')) && spawnSync('ps', ['-A', '-ww', '-o', 'command='], { encoding: 'utf8' }).stdout.split('\n').some((line) => line.includes(' cm-uat-child ') && line.includes(`${path.basename(box.root)}/`));
+  for (let left = 50; left > 0 && waits(); left--) spawnSync('sleep', ['0.1']);
   removeTempDir(box.root);
 }
 
@@ -156,6 +182,7 @@ const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 function guards(box: Box): string {
   return [
     `SB_ROOT=${shq(box.root)}`,
+    "SB_NL=$'\\n'",
     'SB_LOCK="$SB_ROOT/a.lock"',
     'SB_QUEUE="$SB_ROOT/a.queue"',
     'sb_outside() { echo "OUTSIDE_SANDBOX:$*" | tee -a "$SB_ROOT/refused" >&2; exit 64; }',
@@ -171,9 +198,20 @@ function guards(box: Box): string {
     // No tmux server, no port.
     'tmux() { case "$*" in *display-message*) echo 1 ;; esac; return 0; }',
     'find_listen_pids_by_port() { cat "$SB_ROOT/listening" 2>/dev/null; return 0; }',
-    // A signal goes only to this scene's own processes.
-    'sb_note() { printf "%s %s\\n" "$1" "$(server_lstart_of "$1")" >>"$SB_ROOT/own"; }',
-    'sb_own() { [ -n "$1" ] || return 1; if grep -q "^$1 " "$SB_ROOT/own"; then return 0; fi; [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d " ")" = "$$" ] || return 1; sb_note "$1"; }',
+    // What `up` forks (`env -i … &`, a shell of its own) lives LIFE_SEC at most, through its execs.
+    `env() { [ "$BASH_SUBSHELL" -gt 0 ] || sb_outside "env $*"; exec perl ${WITH_LIFE.map(shq).join(' ')} ${box.lifeSec} env "$@"; }`,
+    // A signal goes only to this scene's own processes: a number written down with the start time it still has, or a
+    // child of this shell nobody wrote down yet.
+    'sb_lstart() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null | tr -s " " | sed "s/^ //; s/ $//"; }',
+    'sb_note() { printf "%s %s\\n" "$1" "$(sb_lstart "$1")" >>"$SB_ROOT/own"; }',
+    'sb_own() {',
+    '  local now',
+    '  [ -n "$1" ] || return 1',
+    '  now=$(sb_lstart "$1"); [ -n "$now" ] || return 1',
+    '  if grep -q "^$1 " "$SB_ROOT/own"; then grep -qxF "$1 $now" "$SB_ROOT/own"; return; fi',
+    '  [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d " ")" = "$$" ] || return 1',
+    '  sb_note "$1"',
+    '}',
     'kill() {',
     '  local t=""',
     '  case "$1 ${2:-}" in "-0 "* | "-s 0" | -l*) builtin kill "$@"; return ;; esac',
@@ -188,9 +226,13 @@ function guards(box: Box): string {
   ].join('\n');
 }
 
-/** The DEBUG trap: PIPESTATUS (`$?` is 0 after an `if` whose condition was false, PIPESTATUS is not), FUNCNAME, BASH_SUBSHELL, LINENO, `$*` and the command, ended by a record separator. */
-const RECORD_TRAP =
-  'trap \'printf "%s\\037%s\\037%s\\037%s\\037%s\\037%s\\036\\n" "${PIPESTATUS[0]:-0}" "${FUNCNAME[*]:-main}" "$BASH_SUBSHELL" "$LINENO" "$*" "$BASH_COMMAND" >>"$SB_ROOT/trace"\' DEBUG';
+/** The DEBUG trap: PIPESTATUS (`$?` is 0 after an `if` whose condition was false, PIPESTATUS is not), FUNCNAME, BASH_SUBSHELL, LINENO, `$*`, the variables the looks compare and the command, ended by a record separator. */
+// One line a record: the shell writes its output line by line, and the shells of a pipeline write at the same time.
+const RECORDED = ['${PIPESTATUS[0]:-0}', '${FUNCNAME[*]:-main}', '$BASH_SUBSHELL', '$LINENO', '${*//$SB_NL/ }', ...TRACED.map((name) => `\${${name}-}`), '${BASH_COMMAND//$SB_NL/ }'];
+const RECORD_TRAP = `trap 'printf "${RECORDED.map(() => '%s').join('\\037')}\\036\\n" ${RECORDED.map((v) => `"${v}"`).join(' ')} >>"$SB_ROOT/trace"' DEBUG`;
+
+/** What signals without the wrapper of `kill`, or takes it away. */
+const ROUND_THE_WRAPPER = /\b(?:builtin|command|env|exec|xargs)\s+(?:-\S+\s+)*kill\b|\/kill\b|\bunset\s+-f\b/;
 
 /** The one script every run is: the copy sourced, the guards, the recording, then <body>. */
 function guardedScript(box: Box, body: string): string {
@@ -220,8 +262,10 @@ interface Ran {
 
 /** guardedScript(<body>) run to its end (or until <cut> holds: its shell alone is then SIGKILLed); a refusal of the guards fails here. */
 async function runGuarded(box: Box, body: string, extra: Record<string, string> = {}, cut?: () => boolean): Promise<Ran> {
+  const copies = ['scripts/uat/run-server.sh', ...LOADED].map((file) => fs.readFileSync(path.join(box.root, 'repo', file), 'utf8').replace(/^\s*#.*$/gm, ''));
+  for (const text of [body, ...copies]) if (ROUND_THE_WRAPPER.test(text)) throw new Error(`goes round the wrapper of kill: ${ROUND_THE_WRAPPER.exec(text)?.[0]}`);
   fs.writeFileSync(box.trace, '');
-  const child = spawn('bash', ['-c', guardedScript(box, body)], { cwd: box.root, env: boxEnv(box, extra), stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn('perl', [...WITH_LIFE, String(LIFE_SEC), 'bash', '-c', guardedScript(box, body)], { cwd: box.root, env: boxEnv(box, extra), stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
   const status = await new Promise<number>((resolve, reject) => {
@@ -275,7 +319,7 @@ const LATE_CHILD = (box: Box): Record<string, string> => ({
 });
 
 interface Observed {
-  box: { scene: string; markArgs: string[][]; serverPid: string; lstart: string; runId: string };
+  box: Fixed & { scene: string; markArgs: string[][]; lstart: string };
   scan: Scan;
   records: TraceRecord[];
 }
@@ -332,6 +376,13 @@ const SCENES: Record<string, Scene> = {
     const body = `sb_child member\n${memory(box, '$SB_CHILD', 'before-go')}\nrun_lock_acquire uat $$ "$UP_TOKEN" "$RUN_DIR" || exit 9\nup_on_exit`;
     return { 'trap-before-go': await runGuarded(box, body, RELEASE_UNKNOWN) };
   },
+  'down-old-form': async (box) => {
+    const fields = 'printf "server_pid=%s\\n" "$SB_CHILD" >>"$SB_ROOT/run/uat-run.state"';
+    fs.writeFileSync(box.state, stateText(box, {}));
+    const ran = await runGuarded(box, `sb_child leader\n${fields}\nmain down --run-dir ${shq(box.runDir)}`);
+    expect(ran.status, ran.stderr).toBe(0);
+    return { 'down-old-form': ran };
+  },
   'handoff-stuck': async (box) => ({ 'handoff-stuck': await handoffFails(box, 'abort', 'member') }),
   'handoff-token': async (box) => ({ 'handoff-token': await handoffFails(box, 'token', 'member') }),
   'handoff-verify': async (box) => ({ 'handoff-verify': await handoffFails(box, 'verify', 'leader') }),
@@ -346,13 +397,18 @@ const SCENES: Record<string, Scene> = {
   }),
 };
 
+/** The start times written down by the box's own processes and by the wrapper of kill. */
+function startTimes(box: Box): Record<string, string> {
+  return Object.fromEntries([...fs.readFileSync(box.own, 'utf8').matchAll(/^(\d+) (.+)$/gm)].map((m) => [m[1], m[2]]));
+}
+
 /** <scene> on a copy of <script>: what each of its runs recorded. */
 async function play(scene: Scene, script: string): Promise<Record<string, Observed>> {
   const box = makeBox(script);
   try {
     const runs = await scene(box);
     const markArgs = fs.existsSync(box.markArgs) ? fs.readFileSync(box.markArgs, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]) : [];
-    const facts = { markArgs, serverPid: stateValue(box, 'server_pid'), lstart: stateValue(box, 'server_lstart'), runId: stateValue(box, 'run_id') };
+    const facts = { markArgs, serverPid: stateValue(box, 'server_pid'), lstart: stateValue(box, 'server_lstart'), runId: stateValue(box, 'run_id'), lstarts: startTimes(box) };
     const scan = script === SOURCE ? SCAN : scanScript(script);
     return Object.fromEntries(Object.entries(runs).map(([name, ran]) => [name, { box: { scene: name, ...facts }, scan, records: ran.records }]));
   } finally {
@@ -396,7 +452,7 @@ function seenIn(observed: Observed | undefined, point: Point): Seen | string {
   if (!observed) return 'no such scene';
   const places = placesOf(observed, point);
   if (places.length === 0) return `not reached in ${observed.box.scene}`;
-  const all = places.map((at) => (point.kind === 'mark' ? markGrade(observed, point.text.split(' ')[2]) : gradeTrace(observed.records, at, point.kind, observed.box.serverPid)));
+  const all = places.map((at) => (point.kind === 'mark' ? markGrade(observed, point.text.split(' ')[2]) : gradeTrace(observed.records, at, point.kind, observed.box)));
   return all.every((one) => JSON.stringify(one) === JSON.stringify(all[0])) ? all[0] : `not the same each time: ${JSON.stringify(all)}`;
 }
 
@@ -410,40 +466,69 @@ defineTableTest({
     const expected = POINTS[row.point as string];
     const point = SCAN.points.find((p) => nameOf(p) === row.point);
     if (!point) throw new Error(`run-server.sh has no act ${String(row.point)}`);
-    const { text, grade, between, before } = point;
+    const { text, grade, look, between, before } = point;
     const seen = expected.scene.startsWith('static: ') ? expected.scene : seenIn((await playAll())[expected.scene], point);
-    return { text, grade, between, before, scene: expected.scene, seen } as ReturnType<typeof valueAtUseOracle>;
+    return { text, grade, look, between, before, scene: expected.scene, seen } as ReturnType<typeof valueAtUseOracle>;
   },
 });
 
-/** Every difference between a scan and the oracle (<points>: another reading of it, for a control). */
-function differences(scan: Scan, points: Record<string, OraclePoint> = POINTS): string[] {
-  const out: string[] = [];
-  const names = scan.points.map(nameOf);
-  for (const name of Object.keys(points)) if (!names.includes(name)) out.push(`gone: ${name}`);
-  for (const point of scan.points) {
-    const expected = points[nameOf(point)];
-    if (!expected) {
-      out.push(`not listed: ${nameOf(point)}: ${point.text}`);
+/**
+ * The scan's acts beside the oracle's: of a function that has as many as it should, one by one; else those with the
+ * same letters are put together (the longest row of them), so that one more in the middle is one line, said first.
+ */
+function paired(scan: Scan, points: Record<string, OraclePoint>): { odd: string[]; pairs: [Point, string][] } {
+  const odd: string[] = [];
+  const pairs: [Point, string][] = [];
+  const groupOf = (name: string): string => name.slice(0, name.indexOf('#'));
+  for (const group of new Set([...Object.keys(points), ...scan.points.map(nameOf)].map(groupOf))) {
+    const want = Object.keys(points).filter((name) => groupOf(name) === group);
+    const have = scan.points.filter((p) => groupOf(nameOf(p)) === group);
+    if (want.length === have.length) {
+      have.forEach((point, i) => pairs.push([point, want[i]]));
       continue;
     }
-    for (const key of ['text', 'grade', 'before'] as const) if (point[key] !== expected[key]) out.push(`${nameOf(point)} ${key}: ${point[key]}`);
-    if (JSON.stringify(point.between) !== JSON.stringify(expected.between)) out.push(`${nameOf(point)} between: ${point.between.join('; ')}`);
+    const row = (i: number, j: number): [Point, string][] => {
+      if (i === have.length || j === want.length) return [];
+      if (have[i].text === points[want[j]].text) return [[have[i], want[j]], ...row(i + 1, j + 1)];
+      const [a, b] = [row(i + 1, j), row(i, j + 1)];
+      return a.length >= b.length ? a : b;
+    };
+    const same = row(0, 0);
+    odd.push(...have.filter((p) => !same.some(([one]) => one === p)).map((p) => `added: ${group}: ${p.text}`));
+    odd.push(...want.filter((name) => !same.some(([, one]) => one === name)).map((name) => `gone: ${name}: ${points[name].text}`));
+    pairs.push(...same);
   }
-  const lists = [
-    ['ungraded', scan.ungraded, UNGRADED],
-    ['opaque', scan.opaque, OPAQUE],
-    ['files', scan.files, FILES],
-    ['outside', scan.outside, OUTSIDE],
-  ] as const;
-  for (const [name, found, expected] of lists) {
+  return { odd, pairs };
+}
+
+/** Every difference between a scan and the oracle (<points>: another reading of it, for a control); the acts added or gone first. */
+function differences(scan: Scan, points: Record<string, OraclePoint> = POINTS): string[] {
+  const { odd: out, pairs } = paired(scan, points);
+  for (const [point, name] of pairs) {
+    const expected = points[name];
+    for (const key of ['text', 'grade', 'look', 'before'] as const) if (point[key] !== expected[key]) out.push(`${name} ${key}: ${point[key]}`);
+    if (JSON.stringify(point.between) !== JSON.stringify(expected.between)) out.push(`${name} between: ${point.between.join('; ')}`);
+  }
+  const lists: [string, readonly string[], readonly string[], boolean][] = [
+    ['ungraded', scan.ungraded, UNGRADED, false],
+    ['opaque', scan.opaque, OPAQUE, false],
+    ['files', scan.files, FILES, false],
+    ['given', scan.given, GIVEN, true],
+    ['calls', scan.calls, CALLS, true],
+    ['flags', scan.flags, FLAGS, true],
+    ['outside', scan.outside, OUTSIDE, false],
+  ];
+  for (const [name, found, expected, inOrder] of lists) {
     const left = [...expected];
+    const said = out.length;
     for (const item of found) {
       const at = left.indexOf(item);
       if (at < 0) out.push(`${name}, not listed: ${item}`);
       else left.splice(at, 1);
     }
     out.push(...left.map((item) => `${name}, gone: ${item}`));
+    const moved = inOrder && out.length === said ? found.find((item, i) => item !== expected[i]) : undefined;
+    if (moved !== undefined) out.push(`${name}, moved: ${moved}`);
   }
   return out;
 }
@@ -458,7 +543,7 @@ function differencesOf(script: string): string[] {
 }
 
 describe('the list is whole (#4908)', () => {
-  it('the acts, the ungraded acts, the commands it cannot see through, the other file writes and the names called are the oracle’s', () => {
+  it('the acts, the ungraded acts, the commands it cannot see through, the other file writes, the values given, the calls, the flags and the names called are the oracle’s', () => {
     expect(differences(SCAN)).toStrictEqual([]);
   });
 
@@ -467,6 +552,16 @@ describe('the list is whole (#4908)', () => {
     for (const point of SCAN.points) counts[point.kind] = (counts[point.kind] ?? 0) + 1;
     expect(counts).toStrictEqual(COUNTS);
     expect(Object.values(POINTS).filter((p) => p.scene.startsWith('static: ')).length).toBe(STATIC_ROWS);
+  });
+
+  it('beside the 44: what an act reads on the older form of the state (no start time), by a run', async () => {
+    const all = await playAll();
+    const point = (name: string): Point | undefined => SCAN.points.find((p) => nameOf(p) === name);
+    const seen = Object.entries(OLD_FORM).map(([name, { scene }]) => {
+      const act = point(name);
+      return [name, act && seenIn(all[scene], act)];
+    });
+    expect(seen).toStrictEqual(Object.entries(OLD_FORM).map(([name, { grade, between }]) => [name, { grade, between }]));
   });
 
   it('the reader knows every command the runs recorded, by function and line (it skipped none)', async () => {
@@ -513,8 +608,8 @@ async function seenOn(script: string, scene: Scene, run: string, name: string): 
 
 describe('controls that must be red (#4908)', () => {
   it('1: a signal added; 2: a write of the state added', () => {
-    expect(differencesOf(changed(SEND, `${SEND}    kill -s KILL "$pid" 2>/dev/null\n`))).toContain('not listed: signal stop_recorded#2: kill -s KILL "$pid" 2>/dev/null');
-    expect(differencesOf(changed(SEND, `${SEND}    state_set "$DOWN_STATE_FILE" status stopped\n`)).join('\n')).toContain('not listed: state stop_recorded#2');
+    expect(differencesOf(changed(SEND, `${SEND}    kill -s KILL "$pid" 2>/dev/null\n`))).toContain('added: signal stop_recorded: kill -s KILL "$pid" 2>/dev/null');
+    expect(differencesOf(changed(SEND, `${SEND}    state_set "$DOWN_STATE_FILE" status stopped\n`)).join('\n')).toContain('added: state stop_recorded: state_set "$DOWN_STATE_FILE" status stopped');
   });
 
   it('3 and 5, by a run: a describe_pid between the look and the send, another pid looked at; the script as it is reads same', async () => {
@@ -669,7 +764,7 @@ const LOOKS: LookText[] = [
     target: 'UP_SERVER_PID',
   },
   {
-    // The 16 calls of state_set_owned are as good as the look in it.
+    // The 14 calls of state_set_owned are as good as the look in it.
     acts: (name) => name === 'state state_set_owned#1' || (POINTS[name]?.text ?? '').startsWith('state_set_owned '),
     start: 'if [ -z "$2" ] || [ ! -f "$1" ]',
     act: 'state_set "$1" "$3" "$4"',
@@ -704,7 +799,7 @@ const LOOKS: LookText[] = [
 ];
 
 /** The ways a value is given to the variable <name>. */
-const GIVEN = (name: string): string[] => [
+const GIVEN_TO = (name: string): string[] => [
   `${name}=$(echo 1)`,
   `local ${name}=1`,
   `declare ${name}=1`,
@@ -733,7 +828,7 @@ function broken(look: LookText): Record<string, string> {
     return SOURCE.slice(0, from) + block.replace(a, () => b) + SOURCE.slice(to);
   };
   const before = (line: string): string => SOURCE.slice(0, to - look.act.length) + `${line}\n${look.act}` + SOURCE.slice(to);
-  const values = /^\w+$/.test(look.target) ? GIVEN(look.target) : [look.target, 'shift', `if [ -L "$HOME" ]; then ${look.target}; fi`];
+  const values = /^\w+$/.test(look.target) ? GIVEN_TO(look.target) : [look.target, 'shift', `if [ -L "$HOME" ]; then ${look.target}; fi`];
   return {
     'its refusal goes on': made(...look.refusal),
     'compared with itself': made(...look.itself),
@@ -777,7 +872,7 @@ describe('a look that does not stop, or not the look it was, must be red (#4908 
   });
   it('c: state_set_owned writes after its refusal', () => {
     const script = changed('is not written there"\n        return 1\n', 'is not written there"\n');
-    expect(says(script, 'state ').filter((d) => d.endsWith(' grade: none'))).toHaveLength(17);
+    expect(says(script, 'state ').filter((d) => d.endsWith(' grade: none'))).toHaveLength(15);
   });
   it('d: E11 says why and goes on to UP_DONE=1', () => {
     expect(says(changed('        up_exit_mark E11\n        exit 1\n', '        up_exit_mark E11\n'), 'success cmd_up#1 grade: none')).toHaveLength(1);
@@ -851,6 +946,14 @@ describe('a look that does not stop, or not the look it was, must be red (#4908 
     expect(differencesOf(changed(SEND, '    kill "$pid" 2>/dev/null &\n')).length).toBeGreaterThan(0);
     const until = changed('    if [ -n "$lstart" ] && [ "$(server_lstart_of "$pid")" != "$lstart" ]; then\n        LEADER_STATE="alive-unverified"\n        log "pid $pid no longer started at the recorded \'$lstart\': not stopping it"\n        return 1\n    fi\n', '    until [ "$(server_lstart_of "$pid")" != "$lstart" ]; do :; done\n');
     expect(says(until, 'signal stop_recorded#1 grade: none')).toHaveLength(1);
+  });
+
+  it('a refusal that only looks like leaving: in a subshell, in the background, in a pipe, behind a test; a fail_up that returns', () => {
+    const [start, end] = ['not stopping it"\n        ', '\n    fi\n    kill "$pid"'];
+    for (const way of ['( return 1 )', 'return 1 &', 'return 1 | cat', '[ -z "$pid" ] && return 1', 'if [ -z "$pid" ]; then return 1; fi', 'continue']) {
+      expect(says(changed(`${start}return 1${end}`, `${start}${way}${end}`), 'signal stop_recorded#1 grade: none'), way).toHaveLength(1);
+    }
+    expect(differencesOf(changed('    log "up: $1"\n    exit 1\n', '    log "up: $1"\n'))).toContain('opaque, not listed: fail_up: it does not end in exit');
   });
 
   it('an act added in the middle is said first, once, and its neighbours are not all said to differ', () => {
@@ -968,18 +1071,18 @@ describe('controls that must change nothing (#4908)', () => {
 
 /**
  * What in <src> (this file's text) starts a process, signals one or names the script outside the functions that may:
- * bash only in runGuarded (whose script is guardedScript's), ps only in lstartOf, process.kill only in killOwn.
+ * bash only in runGuarded (whose script is guardedScript's), ps only in lstartOf and clearBox, process.kill only in killOwn.
  */
 function unguarded(src: string): string[] {
   const file = ts.createSourceFile('scan.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const script = ['run-server', 'sh'].join('.');
   const may: Record<string, string[]> = {
     spawn: ['runGuarded'],
-    spawnSync: ['lstartOf'],
+    spawnSync: ['lstartOf', 'clearBox'],
     'process.kill': ['killOwn'],
     'child.kill': ['runGuarded'],
     guardedScript: ['runGuarded'],
-    [script]: ['RUN_SERVER', 'makeBox', 'guardedScript'],
+    [script]: ['RUN_SERVER', 'makeBox', 'guardedScript', 'runGuarded'],
   };
   const out: string[] = [];
   const visit = (node: ts.Node, owner: string): void => {
@@ -1031,7 +1134,7 @@ describe('every run of the script in this file goes through the guards (#4908)',
   });
 
   it('callInside reads only what ran inside the command', () => {
-    const record = (stack: string, args: string): TraceRecord => ({ status: 0, stack, subshell: 0, fn: stack.split(' ')[0], line: 1, args, command: 'x' });
+    const record = (stack: string, args: string): TraceRecord => ({ status: 0, stack, subshell: 0, fn: stack.split(' ')[0], line: 1, args, values: {}, command: 'x' });
     const records = [record('f main', ''), record('g f main', 'a b'), record('f main', ''), record('h f main', 'c')];
     expect([callInside(records, 0, 'g'), callInside(records, 0, 'h')]).toStrictEqual([['a', 'b'], null]);
   });

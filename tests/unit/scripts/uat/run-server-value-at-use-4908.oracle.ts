@@ -17,12 +17,16 @@
  *   argument  the act is given the fixed identity and looks itself (the launch mark's entry; its inside is out of scope)
  *   none      no look at what is acted on, or the nearest look denied it / was about something else
  *
- * `between` is what ran between the look and the act beyond the shell's own tests and assignments. `before` is the
+ * `look` is the statement that looks, whole — its refusal too, for a look that does not stop is none; the letters of
+ * a `log` in it are `…`. `between` is what ran between the look and the act beyond the shell's own tests and assignments. `before` is the
  * statement just before the act in the control flow (`then: …` / `else: …` / `case … in …)` when the act is the first
  * of its branch): one line put between them changes it. Both are the script's own letters with blanks made one.
  *
  * `scene` names the run that reaches the act (the test's scenes). A row that no scene reaches would say
  * `static: <reason>` there; STATIC_ROWS holds how many there are.
+ *
+ * OLD_FORM: an act that reads otherwise on the older form of the state (no server_lstart, no lock_token). It is not
+ * one of the 44, but it is one for stage 2.
  *
  * No line numbers: an act is its kind, its function and which of the function's acts of that kind it is.
  */
@@ -32,6 +36,7 @@ export type OracleGrade = 'same' | 'weak' | 'argument' | 'none';
 export interface OraclePoint {
   text: string;
   grade: OracleGrade;
+  look: string;
   between: string[];
   before: string;
   scene: string;
@@ -43,18 +48,24 @@ export const STATIC_ROWS = 0;
 /** How many acts there are, by kind. */
 export const COUNTS: Record<string, number> = { signal: 10, mark: 3, state: 29, success: 2 };
 
+const START = '"$(server_lstart_of "$UP_SERVER_PID")" != "$UP_SERVER_LSTART"';
+const ITS_OWN_GROUP = '"$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID"';
+
+/** The look of state_set_owned, next to its write. */
+const OWNED_LOOK = 'if [ -z "$2" ] || [ ! -f "$1" ] || [ "$(state_get "$1" run_id)" != "$2" ]; then log …; return 1; fi';
+
 /** The two looks of up_handoff_fail before it signals a group. */
 const LEADS_ITS_GROUP =
   '[ "$(lock_obs_kill0 pid "$UP_SERVER_PID")" = alive ] && [ "$(lock_obs_pgid handoff-group "$UP_SERVER_PID")" = "$UP_SERVER_PID" ]';
 
 /** A write by state_set_owned looks at the run_id inside state_set_owned, next to the write (the row state_set_owned#1). */
 function owned(text: string, before: string, scene: string): OraclePoint {
-  return { text, grade: 'same', between: [], before, scene };
+  return { text, grade: 'same', look: OWNED_LOOK, between: [], before, scene };
 }
 
 /** `up`'s first writes: it has just removed the state and makes it again; nothing is looked at (#4906 is the window). */
 function fresh(text: string, before: string, scene = 'up'): OraclePoint {
-  return { text, grade: 'none', between: [], before, scene };
+  return { text, grade: 'none', look: '', between: [], before, scene };
 }
 
 const KILL_CHILD = 'kill -s KILL "$UP_SERVER_PID" 2>/dev/null';
@@ -65,14 +76,16 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal signal_member#1': {
     text: 'kill -s "$2" "$3" 2>/dev/null',
     grade: 'weak',
+    look: 'member_in_group "$1" "$3" || return 1',
     between: [],
     before: 'member_in_group "$1" "$3" || return 1',
     scene: 'down',
   },
   'signal stop_recorded#1': {
-    // With no start time in the copy (the older form of the state) this look is skipped: no scene of that form here.
+    // With no start time in the copy (the older form of the state) this look is skipped: OLD_FORM.
     text: 'kill "$pid" 2>/dev/null',
     grade: 'same',
+    look: 'if [ -n "$lstart" ] && [ "$(server_lstart_of "$pid")" != "$lstart" ]; then LEADER_STATE="alive-unverified"; log …; return 1; fi',
     between: [],
     before: 'if [ -n "$lstart" ] && [ "$(server_lstart_of "$pid")" != "$lstart" ] … fi',
     scene: 'down',
@@ -80,6 +93,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal up_on_exit#1': {
     text: KILL_CHILD,
     grade: 'same',
+    look: `if [ -n "$UP_SERVER_PID" ] && [ "$UP_CHILD_REAPED" != 1 ] && { [ -z "$UP_SERVER_LSTART" ] || [ ${START} ]; }; then log …; UP_CHILD_REAPED=1; fi`,
     between: [],
     before: 'else: [ -n "$RUN_LOCK_G" ]',
     scene: 'trap-before-go',
@@ -87,6 +101,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal up_handoff_fail#1': {
     text: KILL_CHILD,
     grade: 'none',
+    look: '',
     between: [],
     before: 'case "$(run_lock_abort_settle "$UP_SERVER_PID" "$UP_ACK")" in stuck)',
     scene: 'handoff-stuck',
@@ -94,6 +109,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal up_handoff_fail#2': {
     text: KILL_CHILD,
     grade: 'none',
+    look: '',
     between: [],
     before: 'case "$stage" in arg | token | group | tmp | mv)',
     scene: 'handoff-token',
@@ -101,6 +117,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal up_handoff_fail#3': {
     text: KILL_GROUP,
     grade: 'weak',
+    look: `if ${LEADS_ITS_GROUP}; then`,
     between: [],
     before: `then: ${LEADS_ITS_GROUP}`,
     scene: 'handoff-verify',
@@ -108,6 +125,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal up_handoff_fail#4': {
     text: KILL_CHILD,
     grade: 'none',
+    look: '',
     between: [],
     before: `else: ${LEADS_ITS_GROUP}`,
     scene: 'handoff-verify-no-group',
@@ -115,6 +133,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal cmd_up#1': {
     text: KILL_CHILD,
     grade: 'none',
+    look: '',
     between: [],
     before:
       'then: ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" || ! state_set "$UP_STATE" lock_token "$UP_LOCK_TOKEN" || ! state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART"',
@@ -123,6 +142,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal cmd_up#2': {
     text: KILL_GROUP,
     grade: 'weak',
+    look: `if [ ${ITS_OWN_GROUP} ]; then`,
     between: ['up_exit_mark E5-kill'],
     before: 'up_exit_mark E5-kill',
     scene: 'up-limit-group',
@@ -130,6 +150,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'signal cmd_up#3': {
     text: KILL_CHILD,
     grade: 'none',
+    look: '',
     between: [],
     before: 'up_exit_mark E6-kill',
     scene: 'up-limit-pid',
@@ -140,6 +161,7 @@ export const POINTS: Record<string, OraclePoint> = {
     // Nobody to look at yet: it only names the record.
     text: 'node "$SERVER_MARK_CLI" prepare 2>/dev/null',
     grade: 'none',
+    look: '',
     between: [],
     before: 'if [ ! -f "$SERVER_MARK_CLI" ] … fi',
     scene: 'up',
@@ -147,6 +169,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'mark mark_write#1': {
     text: 'node "$SERVER_MARK_CLI" write --path "$UP_MARK_PATH" --pid "$UP_SERVER_PID" --lstart "$UP_SERVER_LSTART" --cwd "$1" --repo-root "$REPO_ROOT" --run-id "$UP_TOKEN" 2>/dev/null',
     grade: 'argument',
+    look: '',
     between: [],
     before: '[ -n "$UP_MARK_PATH" ] || return 0',
     scene: 'up',
@@ -154,6 +177,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'mark mark_remove_recorded#1': {
     text: 'node "$SERVER_MARK_CLI" remove --path "$path" --pgid "$(text_get "$copy" server_pid)" --lstart "$(text_get "$copy" server_lstart)" --run-id "$(text_get "$copy" run_id)" 2>/dev/null',
     grade: 'argument',
+    look: '',
     between: [],
     before: '[ -n "$path" ] && [ -e "$path" ] && [ -f "$SERVER_MARK_CLI" ] || return 0',
     scene: 'down',
@@ -163,6 +187,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'state state_set_owned#1': {
     text: 'state_set "$1" "$3" "$4"',
     grade: 'same',
+    look: OWNED_LOOK,
     between: [],
     before: 'if [ -z "$2" ] || [ ! -f "$1" ] || [ "$(state_get "$1" run_id)" != "$2" ] … fi',
     scene: 'down',
@@ -175,6 +200,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'state cleanup_leftovers#1': {
     text: 'state_set "$state" status cleaned',
     grade: 'same',
+    look: 'if [ -f "$state" ] && [ "$(state_get "$state" run_id)" = "$run_id" ]; then',
     between: [],
     before: 'then: [ -f "$state" ] && [ "$(state_get "$state" run_id)" = "$run_id" ]',
     scene: 'cleanup',
@@ -239,6 +265,7 @@ export const POINTS: Record<string, OraclePoint> = {
     // What the release answered (released / missing); whether the server is gone was down_stop's to see, earlier.
     text: 'DOWN_STATUS=stopped',
     grade: 'weak',
+    look: 'case "$RUN_LOCK_RESULT" in released | missing)',
     between: [],
     before: 'case "$RUN_LOCK_RESULT" in released | missing)',
     scene: 'down',
@@ -246,19 +273,28 @@ export const POINTS: Record<string, OraclePoint> = {
   'success cmd_up#1': {
     text: 'UP_DONE=1',
     grade: 'same',
+    look: `if up_server_ended || [ ${START} ]; then log …; up_exit_mark E11; exit 1; fi`,
     between: [],
     before: 'if up_server_ended || [ "$(server_lstart_of "$UP_SERVER_PID")" != "$UP_SERVER_LSTART" ] … fi',
     scene: 'up',
   },
 };
 
+/** What the act reads on the older form of the state, and the scene that runs it. */
+export const OLD_FORM: Record<string, { grade: OracleGrade; between: string[]; scene: string }> = {
+  'signal stop_recorded#1': { grade: 'none', between: [], scene: 'down-old-form' },
+};
+
 /**
  * Acts with no grade: held by their letters and their number only (the tmux servers and the trees removed; the calls
- * of the lock section's own senders, whose bodies are in verify-run.sh).
+ * of the lock section's own senders, whose bodies are in verify-run.sh; and the two flags that say whether things may
+ * be removed — successes in a way: candidates for stage 2 to look at).
  */
 export const UNGRADED: readonly string[] = [
   'cmd_up: rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null',
   'cmd_up: rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null',
+  'down_stop: DOWN_SERVER_STOPPED=1',
+  'owners_judge: OJ_GONE=1',
   'remove_socket_dir: rm -rf "$dir"',
   'remove_socket_dir: tmux -S "$sock" kill-server 2>/dev/null',
   'remove_socket_dir_tmux_only: tmux -S "$sock" kill-server 2>/dev/null',
@@ -267,23 +303,136 @@ export const UNGRADED: readonly string[] = [
   'up_on_exit: rm -rf "$UP_GO" "$UP_ACK" 2>/dev/null',
 ];
 
-/** The child `up` forks: one command, whose shell code the scan reads too. */
+/** The child `up` forks: its shell code (the scan reads it too) and what it is given. Its environment is not held. */
 const FORK = [
-  'env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" LOGNAME="${LOGNAME:-}" SHELL="${SHELL:-/bin/sh}"',
-  'CODEX_HOME="$CH" LANG="${LANG:-en_US.UTF-8}" TERM="${TERM:-xterm-256color}"',
-  'TMUX="$sock,$tmux_pid,0"',
-  'NODE_ENV=production CM_PORT="$PORT" CM_BIND=127.0.0.1 CM_UAT_ISOLATION=1',
-  '${own_home_env[@]+"${own_home_env[@]}"}',
-  'CM_DB_PATH="$RUN_DIR/uat.db" CM_ROOT_DIR="$RUN_DIR/root"',
-  'CM_OPENCODE_V2_DIR="$RUN_DIR/opencode-v2" CM_AGENT_HOOKS_DIR="$RUN_DIR/hooks"',
-  'CM_AGENT_ROLE_ARTIFACTS_DIR="$RUN_DIR/agent-roles"',
-  'CM_OPENCODE_SESSION_FILE="$RUN_DIR/opencode-sessions.json"',
-  'CM_OPENCODE_PORT_FILE="$RUN_DIR/opencode-ports.json"',
-  '${test_seams[@]+"${test_seams[@]}"}',
-  '${mark_env[@]+"${mark_env[@]}"}',
-  'nohup /bin/bash -c \'. "$1" || exit 75; lock_child_wait "$2" "$3" "$4" "$5" || exit 75; unset CM_VERIFY_TEST_HANDOFF CM_VERIFY_TEST_HANDOFF_DIR CM_VERIFY_TEST_OBS_FAULT CM_VERIFY_TEST_OBS_FAULT_FILE; shift 6; exec "$@"\'',
-  'cm-uat-child "$REPO_ROOT/scripts/lib/machine-lock.sh" "$UP_GO" "$UP_ACK" "$deadline" "$$" -- node "$SERVER_ENTRY" >"$RUN_DIR/server.log" 2>&1 </dev/null',
+  '/bin/bash -c \'. "$1" || exit 75; lock_child_wait "$2" "$3" "$4" "$5" || exit 75; unset CM_VERIFY_TEST_HANDOFF CM_VERIFY_TEST_HANDOFF_DIR CM_VERIFY_TEST_OBS_FAULT CM_VERIFY_TEST_OBS_FAULT_FILE; shift 6; exec "$@"\'',
+  'cm-uat-child "$REPO_ROOT/scripts/lib/machine-lock.sh" "$UP_GO" "$UP_ACK" "$deadline" "$$" -- node "$SERVER_ENTRY"',
 ].join(' ');
+
+/**
+ * Every statement that gives a value to what a look compares, or to what an act is done to, in the script's order. A
+ * line here that reads the thing itself again (`server_lstart_of`, `state_get`) makes its look hold always; where the
+ * one there is stands is held too (`after`). Of a declaration, only the names that count.
+ */
+export const GIVEN: readonly string[] = [
+  '(top): DOWN_STATE_FILE=""',
+  'stop_recorded: local copy=$1 pid lstart',
+  'stop_recorded: pid=$(text_get "$copy" server_pid)',
+  'stop_recorded: lstart=$(text_get "$copy" server_lstart)',
+  'down_classify: local copy=$1 run_id',
+  'down_classify: run_id=$(text_get "$copy" run_id)',
+  'down_stop: local copy=$1',
+  'down_release: local copy=$1 run_id',
+  'down_release: run_id=$(text_get "$copy" run_id)',
+  'down_procedure: local copy=""',
+  'down_procedure: copy=$(cat "$1" 2>/dev/null)',
+  'down_procedure: DOWN_STATE_FILE=$1',
+  'owners_judge: local pid',
+  'owners_judge: pid=${entry#*:}',
+  'cleanup_leftovers: local state copy run_id',
+  'cleanup_leftovers: state=""',
+  'cleanup_leftovers: copy=""',
+  'cleanup_leftovers: state="$run_dir/$STATE_NAME"',
+  'cleanup_leftovers: copy=$(cat "$state" 2>/dev/null)',
+  'cleanup_leftovers: run_id=$(text_get "$copy" run_id)',
+  'mark_remove_recorded: local copy=$1',
+  '(top): UP_TOKEN=""',
+  '(top): UP_STATE=""',
+  '(top): UP_SERVER_PID=""',
+  '(top): UP_CHILD_REAPED=0',
+  '(top): UP_SERVER_LSTART=""',
+  'up_on_exit: local copy',
+  'up_on_exit: DOWN_STATE_FILE=$UP_STATE',
+  'up_on_exit: copy=$(up_memory_copy)',
+  'up_on_exit: UP_CHILD_REAPED=1',
+  'up_on_exit: UP_CHILD_REAPED=1',
+  'up_handoff_fail: UP_CHILD_REAPED=1',
+  'up_handoff_fail: UP_CHILD_REAPED=1',
+  'up_handoff_fail: UP_CHILD_REAPED=1',
+  'up_handoff_fail: UP_CHILD_REAPED=1',
+  'up_server_ended: UP_CHILD_REAPED=1',
+  'up_refuse_live_run_dir: local state="$RUN_DIR/$STATE_NAME" copy',
+  'up_refuse_live_run_dir: copy=$(cat "$state" 2>/dev/null)',
+  'cmd_up: local run_id',
+  'cmd_up: run_id="$(date -u +%y%m%d%H%M%S)-$(printf \'%04x\' $RANDOM)"',
+  'cmd_up: UP_TOKEN="$run_id"',
+  'cmd_up: UP_CHILD_REAPED=0',
+  'cmd_up: UP_SERVER_PID=""',
+  'cmd_up: UP_STATE="$RUN_DIR/$STATE_NAME"',
+  'cmd_up: UP_SERVER_PID=$!',
+  'cmd_up: UP_SERVER_LSTART=$(server_lstart_of "$UP_SERVER_PID") (after UP_LOCK_TOKEN="$run_id-g$UP_SERVER_PID")',
+  'cmd_up: UP_CHILD_REAPED=1',
+  'cmd_up: UP_CHILD_REAPED=1',
+  'cmd_up: UP_CHILD_REAPED=1',
+  'cmd_down: local state copy run_id',
+  'cmd_down: state="$RUN_DIR/$STATE_NAME"',
+  'cmd_down: copy=$(cat "$state" 2>/dev/null)',
+  'cmd_down: run_id=$(text_get "$copy" run_id)',
+  'cmd_down: DOWN_STATE_FILE=$state',
+];
+
+const LOCK_TAKEN =
+  'if ! run_lock_acquire uat $$ "$run_id" "$RUN_DIR"; then if [ -n "$RUN_LOCK_HOLDER_RUN_DIR" ]; then log …; else log …; fi; exit 1; fi';
+const CLEANUP_LOCK_TAKEN = 'if ! run_lock_acquire cleanup $$ "$token"; then log …; exit 1; fi';
+const FORK_RECORDED = [
+  'if ! state_set "$UP_STATE" server_pid "$UP_SERVER_PID" || ! state_set "$UP_STATE" lock_token "$UP_LOCK_TOKEN" || ! state_set "$UP_STATE" server_lstart "$UP_SERVER_LSTART"; then',
+  'kill -s KILL "$UP_SERVER_PID" 2>/dev/null; wait "$UP_SERVER_PID" 2>/dev/null; UP_CHILD_REAPED=1; fail_up "state-write-failed"; fi',
+].join(' ');
+
+/**
+ * Every call of a function that acts or calls one that does (and of run-lock.sh's four that take, hand over or give
+ * back the lock), in the script's order: `<function>: <call> <= <the nearest test that decides whether it is reached>`.
+ */
+export const CALLS: readonly string[] = [
+  'drain_members: signal_member "$g" TERM "$p" <= if [ -n "$alive" ]; then',
+  'drain_members: signal_member "$g" KILL "$p" <= if [ -n "$alive" ]; then',
+  'down_stop: stop_recorded "$copy" "$form" <= case "$class" in t0-up-alive) log … $(run_lock_field "$(run_lock_dir)" pid); DOWN_STATUS=stop-refused-lock; return 1 ;; old) form=old ;; esac',
+  'down_stop: drain_members "$server_pid" $members <= if [ "$form" = new ] && [ "$LEADER_STUCK" -ne 1 ] && [ -n "$server_pid" ]; then',
+  'down_release: run_lock_release_as_head $tokens <= ',
+  'down_procedure: down_stop "$copy" "${2:-}" <= ',
+  'down_procedure: down_release "$copy" <= down_stop "$copy" "${2:-}" || return 1',
+  'cleanup_leftovers: owners_judge "$copy" <= if [ "$(basename "$(text_get "$copy" sock_dir)")" != "$(basename "$dir")" ]; else',
+  'cleanup_leftovers: remove_socket_dir "$dir" <= if [ -n "$why" ]; then sock="$dir/tmux.sock"; log …; continue; fi',
+  'up_on_exit: down_stop "$copy" t1 <= if [ "$UP_PHASE" = after-go ]; then',
+  'up_on_exit: mark_remove_recorded "$copy" <= [ "$LEADER_STUCK" -eq 1 ] ||',
+  'up_on_exit: down_release "$copy" <= if down_stop "$copy" t1; then',
+  'up_on_exit: run_lock_release "$UP_TOKEN" <= if [ "$UP_PHASE" = after-go ]; else',
+  'up_on_exit: remove_socket_dir_tmux_only "$sock_dir" <= if [ "$st" = failed-server-left ]; then',
+  'up_on_exit: remove_socket_dir "$sock_dir" <= if [ "$st" = failed-server-left ]; else',
+  'up_refuse_live_run_dir: owners_judge "$copy" <= if ! copy=$(cat "$state" 2>/dev/null); else',
+  'cmd_up: run_lock_acquire uat $$ "$run_id" "$RUN_DIR" <= mkdir -p "$RUN_DIR" || exit 1',
+  `cmd_up: up_on_exit <= ${LOCK_TAKEN}`,
+  `cmd_up: cleanup_leftovers <= ${LOCK_TAKEN}`,
+  `cmd_up: up_refuse_live_run_dir <= ${LOCK_TAKEN}`,
+  'cmd_up: mark_prepare <= [ -n "$tmux_pid" ] || exit 1',
+  `cmd_up: run_lock_set_pid "$run_id" "$UP_SERVER_PID" "$UP_SERVER_PID" "$UP_GO" <= ${FORK_RECORDED}`,
+  'cmd_up: up_handoff_fail "$RUN_LOCK_STAGE" <= run_lock_set_pid "$run_id" "$UP_SERVER_PID" "$UP_SERVER_PID" "$UP_GO" ||',
+  'cmd_up: mark_write "$caller_cwd" <= state_set_owned "$UP_STATE" "$run_id" db_path "$db" || fail_up "state-owned-by-another-run"',
+  'cmd_down: down_stop "$copy" <= if ! copy=$(cat "$state" 2>/dev/null); then log …; exit 1; fi',
+  'cmd_down: mark_remove_recorded "$copy" <= [ "$LEADER_STUCK" -eq 1 ] ||',
+  'cmd_down: down_release "$copy" <= if [ "$go" -eq 1 ]; then',
+  'cmd_down: remove_socket_dir "$sock_dir" <= if [ "$DOWN_STATUS" = stopped ] || [ "$DOWN_SERVER_STOPPED" -eq 1 ]; then',
+  'cmd_down: remove_socket_dir_tmux_only "$sock_dir" <= if [ "$DOWN_STATUS" = stopped ] || [ "$DOWN_SERVER_STOPPED" -eq 1 ]; else',
+  'cmd_cleanup: run_lock_acquire cleanup $$ "$token" <= if ! run_lock_require_same_base; then log …; exit 2; fi',
+  `cmd_cleanup: cleanup_leftovers <= ${CLEANUP_LOCK_TAKEN}`,
+  `cmd_cleanup: run_lock_release "$token" <= ${CLEANUP_LOCK_TAKEN}`,
+  'main: cmd_up <= case "$subcommand" in up)',
+  'main: cmd_down <= case "$subcommand" in down)',
+  'main: cmd_cleanup <= case "$subcommand" in cleanup)',
+  '(top): main "$@" <= if [ "${BASH_SOURCE[0]}" = "$0" ]; then',
+];
+
+/** Every other statement that names a flag that says whether things may be removed: put back to 0, or asked. */
+export const FLAGS: readonly string[] = [
+  '(top): DOWN_SERVER_STOPPED=0',
+  'down_stop: DOWN_SERVER_STOPPED=0',
+  'down_release: DOWN_SERVER_STOPPED=0',
+  '(top): OJ_GONE=0',
+  'owners_judge: OJ_GONE=0',
+  'cleanup_leftovers: [ "$OJ_GONE" -eq 1 ] || why=$OJ_WHY',
+  'up_refuse_live_run_dir: [ "$OJ_GONE" -eq 1 ] && return 0',
+  'cmd_down: [ "$DOWN_STATUS" = stopped ] || [ "$DOWN_SERVER_STOPPED" -eq 1 ]',
+];
 
 /** Commands the scan cannot see through: a word that is not written out, or code in another language or in a string. */
 export const OPAQUE: readonly string[] = [
