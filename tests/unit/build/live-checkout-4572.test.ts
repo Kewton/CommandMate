@@ -91,7 +91,14 @@ interface World {
   kill?: Record<number, 'EPERM' | 'ESRCH'>;
   env?: Record<string, string>;
   realpath?: Record<string, string>;
+  pid?: number;
+  ppid?: number;
+  /** When each process began, where it is not `START`; null when that cannot be read. */
+  starts?: Record<number, number | null>;
 }
+
+/** The minute (`ps`) or the tick (`/proc`) at which the processes of these tests began. */
+const START = 10;
 
 const outcome = (partial: Partial<RunOutcome>): RunOutcome => ({
   errorCode: null,
@@ -113,17 +120,22 @@ function fakeIo(world: World): { io: object; lines: string[]; calls: string[] } 
       .map((pid) => `p${pid}\nfcwd\nn${cwd[pid]}\n`)
       .join('');
   const rows = (world.psFails ? {} : (world.ps ?? {})) as Record<number, string>;
+  const startOf = (pid: number): number | null => (world.starts?.[pid] === undefined ? START : world.starts[pid]);
+  const parents: Record<string, string> = { 900: '800', 800: '700', 700: '1' };
   const io = {
     platform: world.platform ?? 'darwin',
     env: world.env ?? {},
-    pid: 900,
-    ppid: 800,
+    pid: world.pid ?? 900,
+    ppid: world.ppid ?? 800,
     isMainThread: true,
     run(command: string, args: string[]): RunOutcome {
       calls.push(command);
       if (command === 'ps') {
         if (world.psFails) return outcome(world.ps as Partial<RunOutcome>);
-        const parents: Record<string, string> = { 900: '800', 800: '700', 700: '1' };
+        if (args.includes('lstart=')) {
+          const start = startOf(Number(args[args.indexOf('-p') + 1]));
+          return outcome(start === null ? { status: 1 } : { stdout: `Tue Dec 22 09:${start}:00 2026    \n` });
+        }
         if (args.includes('ppid=')) return outcome({ stdout: `  ${parents[args[args.indexOf('-p') + 1]] ?? '0'}\n` });
         const own = '1 /sbin/launchd\n';
         return outcome({ stdout: own + Object.entries(rows).map(([pid, text]) => `  ${pid} ${text}\n`).join('') });
@@ -148,6 +160,10 @@ function fakeIo(world: World): { io: object; lines: string[]; calls: string[] } 
     readFile(file: string): string {
       const proc = /^\/proc\/(\d+)\/cmdline$/.exec(file);
       if (proc) return (rows[Number(proc[1])] ?? '/sbin/init').split(' ').join('\0') + '\0';
+      const own = /^\/proc\/(\d+)\/(stat|status)$/.exec(file);
+      if (own && own[2] === 'status') return `Name:\tnode\nPPid:\t${parents[own[1]] ?? '0'}\n`;
+      // The name in parentheses may itself hold spaces and a parenthesis; field 22 is the start.
+      if (own && startOf(Number(own[1])) !== null) return `${own[1]} (a) b) S ${Array.from({ length: 18 }, (_, i) => i).join(' ')} ${startOf(Number(own[1]))} 5 6\n`;
       if (file === `${HERE}/logs/server.pid` && world.pidFile !== undefined) return world.pidFile;
       throw errno('ENOENT');
     },
@@ -274,7 +290,31 @@ function messageOf(action: () => void): string | null {
   }
 }
 
+// `ps` joins the words with spaces, so a script path that holds one arrives cut (macOS; /proc keeps the words).
+describe('Issue #4572 PR-2: a checkout whose path holds a space', () => {
+  const spaced = '/Users/a b/check out';
+  it.each<[string, string, boolean]>([
+    ['the absolute script', `node ${spaced}/dist/server/server.js`, true],
+    ['the absolute script, by an absolute node', `/opt/homebrew/bin/node ${spaced}/dist/server/server.js`, true],
+    ['the relative script', 'node dist/server/server.js', true],
+    ['another script given an absolute name', `node /tools/send.mjs ${spaced}/dist/server/server.js`, false],
+    ['another script given the relative name', 'node /tools/send.mjs dist/server/server.js', false],
+    ['a longer directory name', 'node /Users/a b/mydist/server/server.js', false],
+  ])('%s', (_label, args, counted) => {
+    expect(pidsSeen({ ps: { 41: args }, cwd: { 41: spaced } }, spaced)).toEqual(counted ? [41] : []);
+  });
+});
+
 describe('Issue #4572 PR-2: the judgement table', () => {
+  it.each(VERDICTS.filter((row) => row.label.startsWith('3:')))('linux $label', ({ world, pids, refused }) => {
+    const { io } = fakeIo({ ...world, platform: 'linux' });
+    expect(live().judge({ checkout: HERE, io })).toMatchObject({ pids, confirmed: false });
+    const message = messageOf(() => live().assertBuildAllowed(HERE, io));
+    if (refused) expect(message).toContain(refused);
+    else expect(message).toBeNull();
+  });
+
+
   it.each(VERDICTS)('$label', ({ world, pids, refused, value }) => {
     expect(live().judge({ checkout: HERE, io: fakeIo(world).io }).pids).toEqual(pids);
     const message = messageOf(() => live().assertBuildAllowed(HERE, fakeIo(world).io));
@@ -332,17 +372,44 @@ describe('Issue #4572 PR-2: CM_BUILD_OVER_LIVE_PID', () => {
     expect(lines.filter((line) => line.includes('CM_BUILD_OVER_LIVE_PID'))).toHaveLength(passes ? 1 : 0);
   });
 
-  it.each<[string, string, World, boolean]>([
-    ['the parent process', `800:${HERE}`, {}, true],
-    ['a further ancestor', `700:${HERE}`, {}, true],
-    ['a process that is not an ancestor', `555:${HERE}`, {}, false],
-    ['the parent, for another checkout', `800:${ELSEWHERE}`, {}, false],
-    ['its own PID, inherited from an ended build', `900:${HERE}`, {}, false],
-    ['not a mark', 'x', {}, false],
-    ['a further ancestor when ps is denied', `700:${HERE}`, { ...PS_DENIED, listeners: { 41: 'node' } }, false],
-  ])('the mark of %s', (_label, mark, extra, trusted) => {
-    const { io } = fakeIo({ ...two, ...extra, env: { CM_LIVE_CHECKOUT_PASSED: mark } });
-    expect(messageOf(() => live().assertBuildAllowed(HERE, io)) === null).toBe(trusted);
+  /** The mark a build leaves when it passes as `pid`. */
+  function markOf(pid: number, checkout: string, world: World = {}): string {
+    const env: Record<string, string> = {};
+    live().assertBuildAllowed(checkout, fakeIo({ ...world, pid, env }).io);
+    return env.CM_LIVE_CHECKOUT_PASSED;
+  }
+
+  describe.each(['darwin', 'linux'] as const)('the mark, %s', (platform) => {
+    it.each<[string, () => string, World, boolean]>([
+      ['the parent process', () => markOf(800, HERE, { platform }), {}, true],
+      ['a further ancestor', () => markOf(700, HERE, { platform }), {}, true],
+      ['a process that is not an ancestor', () => markOf(555, HERE, { platform }), {}, false],
+      ['the parent, for another checkout', () => markOf(800, ELSEWHERE, { platform }), {}, false],
+      ['its own PID, inherited from an ended build', () => markOf(900, HERE, { platform }), {}, false],
+      ['not a mark', () => 'x', {}, false],
+      ['a PID without its start', () => `800:${HERE}`, {}, false],
+      ['the parent, whose PID was an ended build\'s', () => markOf(800, HERE, { platform }), { starts: { 800: 20 } }, false],
+      ['a further ancestor, whose PID was an ended build\'s', () => markOf(700, HERE, { platform }), { starts: { 700: 20 } }, false],
+      ['the parent, its start not readable now', () => markOf(800, HERE, { platform }), { starts: { 800: null } }, false],
+      ['the parent, its start never readable', () => markOf(800, HERE, { platform, starts: { 800: null } }), { starts: { 800: null } }, false],
+    ])('of %s', (_label, mark, extra, trusted) => {
+      const { io } = fakeIo({ ...two, platform, ...extra, env: { CM_LIVE_CHECKOUT_PASSED: mark() } });
+      expect(messageOf(() => live().assertBuildAllowed(HERE, io)) === null).toBe(trusted);
+    });
+  });
+
+  it('the mark of a further ancestor when ps is denied', () => {
+    const { io } = fakeIo({ ...two, ...PS_DENIED, listeners: { 41: 'node' }, env: { CM_LIVE_CHECKOUT_PASSED: markOf(700, HERE) } });
+    expect(messageOf(() => live().assertBuildAllowed(HERE, io))).not.toBeNull();
+  });
+
+  it('a worker thread trusts its own process, not an ended one with the same PID', () => {
+    const judged = (starts: World['starts']): boolean => {
+      const { io } = fakeIo({ ...two, starts, env: { CM_LIVE_CHECKOUT_PASSED: markOf(900, HERE) } });
+      return messageOf(() => live().assertBuildAllowed(HERE, { ...io, isMainThread: false })) === null;
+    };
+    expect(judged({})).toBe(true);
+    expect(judged({ 900: 20 })).toBe(false);
   });
 });
 
@@ -406,6 +473,12 @@ describe('Issue #4572 PR-2: with real processes', () => {
     expect(live().judge({ checkout: neighbour })).toMatchObject({ state: 'clear', pids: [] });
     await stopChild(server);
     expect(live().judge({ checkout })).toMatchObject({ state: 'clear', pids: [] });
+  }, 60_000);
+
+  it('finds a real server started without any option, as npm start does', async () => {
+    const checkout = makeCheckout();
+    const server = await startServer(checkout);
+    expect(live().judge({ checkout })).toMatchObject({ state: 'refused', pids: [server.pid], confirmed: true });
   }, 60_000);
 
   it('next.config.js refuses only in the build phase, wherever it is loaded from', async () => {
