@@ -36,11 +36,11 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 ## ⚠️ 継いだ CM_DB_PATH / CM_ROOT_DIR が .env と食い違うとき（Issue #4916）
 
-エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`HINT` は、外す変数・読むだけの確かめ方（`status.sh`）・`.env` を直す道だけを書きます（止める・起動するコマンドは書きません）。
+エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`HINT` は、外す変数と `.env` を合わせる道だけを書きます。
 
-直し方は、案内のとおり、継いだ変数をそのシェルで外し、`status.sh` で当たる相手（port の待ち受け・`logs/server.pid` のプロセス・PM2）を確かめてから、手順をはじめから流し直すか、`.env` の値を環境に合わせる方法です。`unset` は打ったシェルにだけ効きます。エージェントの Bash のようにコマンドごとに新しいシェルになる所では、変数を外すのと手順の流し直しを同じ 1 回の呼び出しの中で行ってください。`status.sh` で確かめるときも、変数を外した同じ呼び出しで打ってください（継いだ値のまま打つと、継いだ port を見せます）。作業木の場所: その作業木の `status.sh` を絶対のパスで打つか、`cd {TARGET_DIR}` の後で打ってください。別のフォルダで打つと別の作業木を見ます。`MCBD_PORT` を継いでいれば、それも外してください。`status.sh` は port の待ち受け・`logs/server.pid` のプロセス・PM2 の 3 つの相手を見せます。`.env` に port が無ければ既定の 3000 になります。表示される port が自分の止めたいサーバーのものかを確かめてから流し直してください。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` がそれぞれ判定して止まります。
+直し方は 2 つです。継いだ変数をそのシェルで外して同じ 1 回の呼び出しで手順を流し直すか（エージェントの Bash のようにコマンドごとに新しいシェルになる所では、外すのと流し直しを同じ 1 回の呼び出しで行う。自分で指定したのでなければ `CM_PORT`・`MCBD_PORT` も外す）、`.env` の値を環境に合わせるかです。`unset` は打ったシェルにだけ効きます。
 
-`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
+`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` がそれぞれ判定して止まります。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
 
 ## 使用方法
 
@@ -100,11 +100,11 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/
 
 🔧 操作コマンド:
   ログ確認: tail -f {TARGET_DIR}/logs/server.log
-  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh   # logs/server.pid のプロセスも port に関わらず止まる
+  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh   # stop-server.sh はいつも、stop.sh は PM2 が無いとき logs/server.pid のプロセスも止まる
 ```
 
 **注意**:
 - `./scripts/stop.sh` / `./scripts/build-and-start.sh` / `./scripts/start.sh` / `./scripts/restart-nobuild.sh` はプロジェクトルートの `.env` ファイルを自動読み込みする（`CM_PORT`, `CM_DB_PATH` 等）。
 - `--port` オプションで `CM_PORT` を明示指定した場合、`.env` の値より優先される（環境変数が既にセットされている場合は `.env` で上書きされない仕様）。
-- 複数ポートで起動している場合でも、`stop.sh` / `stop-server.sh` は指定した `CM_PORT` の待ち受けに加えて、その作業木の `logs/server.pid` のプロセスも port に関わらず止める。
+- `stop-server.sh` はいつも、`stop.sh` は PM2 が入っていないとき、指定した `CM_PORT` の待ち受けに加えてその作業木の `logs/server.pid` のプロセスも port に関わらず止める。
 - 起動ログに `[env] ...` の警告が出た場合、`.env` は存在するのに 1 変数も読み込めていない（Issue #2132）。その状態では Web Push・DB パス・worktree ルートがすべて既定値になっているので、報告して原因を潰すこと。

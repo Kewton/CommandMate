@@ -336,7 +336,6 @@ if [ -n "$_LOAD_ENV_MISMATCH_KEYS" ]; then
         echo "ERROR: $_LOAD_ENV_MISMATCH_KEY in the environment differs from .env ($_LOAD_ENV_PROJECT_DIR/.env); refusing to continue with an inherited value." >&2
     done
     echo "HINT: Unset $_LOAD_ENV_MISMATCH_KEYS and run your command again in the same shell invocation: a separate invocation may inherit the value(s) again. (Also unset CM_PORT and MCBD_PORT unless you set them yourself for this run.)" >&2
-    echo "HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): $_LOAD_ENV_PROJECT_DIR/scripts/status.sh" >&2
     echo "HINT: Or make the value(s) in $_LOAD_ENV_PROJECT_DIR/.env match the environment." >&2
     _load_env_cleanup
     unset -f _load_env_cleanup
