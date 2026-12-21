@@ -108,9 +108,12 @@ proc_lstart_marked() {
     return 1
 }
 
-# proc_lstart_shaped <start time> — the mark and a start time as ps prints it: `Www Mmm [ d]d hh:mm:ss yyyy`.
+# proc_lstart_shaped <start time> — the mark and a text ps can print behind it: `Www Mmm [ d]d hh:mm:ss yyyy`,
+# every field within its range (a second may be 60). The calendar is not asked: a record that changed into
+# another text of this form (Feb 30, another weekday) is read as another process's start time.
 proc_lstart_shaped() {
-    local at=${1#"$PROC_LSTART_MARK"}
+    # Listed, not a range: in some UTF-8 locales [0-9] takes full-width digits too.
+    local at=${1#"$PROC_LSTART_MARK"} d='[0123456789]'
     [ "$at" != "$1" ] || return 1
     case "$at" in
         Sun\ * | Mon\ * | Tue\ * | Wed\ * | Thu\ * | Fri\ * | Sat\ *) at=${at#????} ;;
@@ -121,7 +124,24 @@ proc_lstart_shaped() {
         *) return 1 ;;
     esac
     case "$at" in
-        [\ 123][0-9]\ [012][0-9]:[0-5][0-9]:[0-6][0-9]\ [0-9][0-9][0-9][0-9]) return 0 ;;
+        \ [123456789]\ * | [12]$d\ * | 3[01]\ *) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [01]$d:* | 2[0123]:*) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [012345]$d:*) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [012345]$d\ * | 60\ *) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    # shellcheck disable=SC2254 # $d is a pattern
+    case "$at" in
+        $d$d$d$d) return 0 ;;
     esac
     return 1
 }
