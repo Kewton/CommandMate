@@ -430,8 +430,13 @@ describe('moved without losing a word (2-4-2 before #3477)', () => {
 
   it('allows the scope and the two fragment files', () => {
     expect(goal()).toContain(
-      '- 変更してよいのは scope.allow の範囲（scripts/orchestrate/**, tests/unit/scripts/orchestrate/**, changelog.d/3477.md）と、下の 2 つの断片ファイル（`changelog.d/3477.md` と `dev-reports/module-reference/issue-3477.md`）だけ。'
+      '- 変更してよいのは scope.allow の範囲（このメッセージの先頭「実行契約」の「変更してよいのは次のパスのみ」の行に並ぶパス）と、下の 2 つの断片ファイル（`changelog.d/3477.md` と `dev-reports/module-reference/issue-3477.md`）だけ。'
     );
+    expect(buildContract(normalizeConfig(base)).scope.allow).toEqual([
+      'scripts/orchestrate/**',
+      'tests/unit/scripts/orchestrate/**',
+      'changelog.d/3477.md',
+    ]);
   });
 
   it('says where to do the checks instead', () => {

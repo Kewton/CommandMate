@@ -94,7 +94,7 @@ CommandMate 本体のリポジトリを CommandMate 自身で開発したとき�
 |---|---|---|---|
 | `src/` の TypeScript / TSX | 1,788 ファイル ・ 468,652 行 | `v0.55.0` タグ（commit `337be86e5`）。空行・コメントも数えた物理行。develop の作業ツリーの値ではない | `v0.55.0` タグに対する `git ls-tree` ・ `git show` ・ `wc -l`（コマンドは表の下） |
 | テスト | 3,223 ファイル ・ 59,177 試験 | `v0.54.0` の #4488 の変更前に測った数（#4488 のガードを足した後は +1 ファイル ・ +2 試験）。`tests/unit` + `tests/integration` を `workspace/` の無い状態で `vitest list` した数。`v0.55.0` の数ではなく、E2E（Playwright）は含まない | `CHANGELOG.md` の `## [0.54.0]` にある #4488 の項 |
-| PR の CI | Lint（ESLint と `shellcheck` の `lint:sh`）・ Type Check ・ Unit Tests（4 shard）・ Integration Tests ・ E2E Tests（Playwright、3 shard）・ Build ・ Security Audit。ほかにサイズ・制御文字・token・route export・旧 tmux のガードのジョブがある | #4897 以降の develop | `.github/workflows/ci-pr.yml` のジョブ `lint` ・ `type-check` ・ `test-unit`（`matrix.shard: [1, 2, 3, 4]`）と `test-unit-result` ・ `test-integration` ・ `test-e2e`（`matrix.shard: [1, 2, 3]`）と `test-e2e-result` ・ `build` ・ `security-audit` |
+| PR の CI | Lint（ESLint と `shellcheck` の `lint:sh`）・ Type Check ・ Unit Tests（12 shard）・ Integration Tests ・ E2E Tests（Playwright、3 shard）・ Build ・ Security Audit。ほかにサイズ・制御文字・token・route export・旧 tmux のガードのジョブがある | #4691 以降の develop | `.github/workflows/ci-pr.yml` のジョブ `lint` ・ `type-check` ・ `test-unit`（`matrix.shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]`）と `test-unit-result` ・ `test-integration` ・ `test-e2e`（`matrix.shard: [1, 2, 3]`）と `test-e2e-result` ・ `build` ・ `security-audit` |
 
 | Milestone | closed / open の Issue | Milestone を閉じた日 | リリース（版の日付） | 出典 |
 |---|---|---|---|---|

@@ -167,6 +167,9 @@ test.describe('roles in the settings on a phone (#4117)', () => {
     );
 
     await page.goto('/more');
+    // The server renders the button before the page is live, and a click then opens nothing. This
+    // row comes from the browser's own read of `/api/roles`, so once it shows, the button works.
+    await expect(page.getByTestId(`agent-role-row-${MARKETER.id}`)).toBeVisible();
     // `click` scrolls by itself and retries; a separate scroll fails if the first paint is replaced.
     await page.getByTestId('agent-role-new').click();
     await page.getByTestId('agent-role-create-name').fill('PM');

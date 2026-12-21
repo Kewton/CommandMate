@@ -285,9 +285,9 @@ describe('lint:sh covers scripts/**.sh (Issue #2734)', () => {
    * version here", not "is shellcheck here". Run 35454963546 is why: apt served
    * `shellcheck (0.9.0-1)` and `lint:sh` failed on two SC2002 (useless cat)
    * findings that **local 0.11.0 does not emit at all** — SC2002 left the default
-   * set in 0.10.0 and is not in `--list-optional`. `ubuntu-latest`, the fork-PR
-   * fallback, is Ubuntu 24.04 and ships the same 0.9.0, so an existence check
-   * would have run 0.9.0 down every path.
+   * set in 0.10.0 and is not in `--list-optional`. Ubuntu 24.04, which
+   * the Lint job runs on, packages that same 0.9.0, so an existence check would
+   * accept it wherever the image ships it.
    *
    * The property being defended is that CI and a developer's machine see the same
    * finding set. This file cannot run shellcheck to measure that (it is not part
