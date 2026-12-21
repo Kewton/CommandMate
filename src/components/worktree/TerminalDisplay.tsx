@@ -20,6 +20,7 @@ import { useTerminalSearch } from '@/hooks/useTerminalSearch';
 import { TerminalSearchBar } from '@/components/worktree/TerminalSearchBar';
 import {
   TERMINAL_SEARCH_OPEN_EVENT,
+  TERMINAL_SEARCH_SPLIT_ATTR,
   shouldOpenTerminalSearchForSplit,
 } from '@/lib/terminal-search-event';
 import {
@@ -230,27 +231,6 @@ export const TerminalDisplay = memo(function TerminalDisplay({
     return () => window.removeEventListener(TERMINAL_SEARCH_OPEN_EVENT, handler);
   }, [openSearch, splitIndex]);
 
-  const searchBarRef = useRef<HTMLDivElement>(null);
-
-  // Issue #4910: TerminalSearchBar focuses its input on mount, but the header's
-  // "…" menu restores focus to its trigger on its own 0ms timer as Radix
-  // closes. Re-assert the input after that timer (nested so it runs after
-  // Radix's, regardless of which was queued first) so a search opened from
-  // either entry point lands in this pane's input.
-  useEffect(() => {
-    if (!isSearchOpen) return;
-    let inner: ReturnType<typeof setTimeout> | null = null;
-    const outer = setTimeout(() => {
-      inner = setTimeout(() => {
-        searchBarRef.current?.querySelector('input')?.focus();
-      }, 0);
-    }, 0);
-    return () => {
-      clearTimeout(outer);
-      if (inner !== null) clearTimeout(inner);
-    };
-  }, [isSearchOpen]);
-
   // Issue #1120: selection-preserving rendering. Instead of replacing the entire
   // innerHTML on every update (which clears any active text selection), we diff
   // the previous vs. next raw output and, on a clean append, push a NEW keyed
@@ -424,7 +404,12 @@ export const TerminalDisplay = memo(function TerminalDisplay({
     <div className="relative h-full flex flex-col">
       {/* [Issue #47] Terminal search bar overlay */}
       {isSearchOpen && (
-        <div ref={searchBarRef} className={`absolute ${searchBarTopClassName} right-2 z-10`}>
+        <div
+          {...(splitIndex === undefined
+            ? {}
+            : { [TERMINAL_SEARCH_SPLIT_ATTR]: String(splitIndex) })}
+          className={`absolute ${searchBarTopClassName} right-2 z-10`}
+        >
           <TerminalSearchBar
             query={searchQuery}
             onQueryChange={setSearchQuery}

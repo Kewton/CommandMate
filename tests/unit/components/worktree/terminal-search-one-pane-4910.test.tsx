@@ -81,15 +81,22 @@ vi.mock('@/hooks/useTerminalPanePolling', () => {
     autoYesEnterSent: false,
     autoYesDecision: null,
   };
+  const agentSession = { session: null, context: null, diff: null };
+  // Stable identities so a rerender that changes only splitIndex does not
+  // accidentally recompute the split's terminalDisplaySlot for another reason.
+  const setAutoScroll = vi.fn();
+  const setPromptAnswering = vi.fn();
+  const clearPrompt = vi.fn();
+  const refresh = vi.fn();
   return {
     useTerminalPanePolling: () => ({
       terminal,
       prompt,
-      agentSession: { session: null, context: null, diff: null },
-      setAutoScroll: vi.fn(),
-      setPromptAnswering: vi.fn(),
-      clearPrompt: vi.fn(),
-      refresh: vi.fn(),
+      agentSession,
+      setAutoScroll,
+      setPromptAnswering,
+      clearPrompt,
+      refresh,
     }),
     UNCLASSIFIED_CONFIRMATION_COUNT: 2,
     UNCLASSIFIED_CONFIRMATION_DELAY_MS: 500,
