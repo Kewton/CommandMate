@@ -73,10 +73,6 @@ _LOAD_ENV_SEEN_ROOT=0
 _LOAD_ENV_ROOT_FILE_VALUE=""
 _LOAD_ENV_SEEN_PORT=0
 _LOAD_ENV_PORT_FILE_VALUE=""
-_LOAD_ENV_ENV_PORT_PRESENT=0
-if [ -n "${CM_PORT+x}" ]; then
-    _LOAD_ENV_ENV_PORT_PRESENT=1
-fi
 
 # Prints the value a dotenv reader would see for a raw assignment value.
 # Applied to both the .env text and the inherited value: a parent script exports
@@ -254,9 +250,7 @@ _load_env_cleanup() {
         _LOAD_ENV_SEEN_PORT _LOAD_ENV_PORT_FILE_VALUE \
         _LOAD_ENV_ENV_VAL _LOAD_ENV_FILE_PARSED \
         _LOAD_ENV_MISMATCH_KEYS _LOAD_ENV_PORT_MISMATCH \
-        _LOAD_ENV_ENV_PORT_PRESENT _LOAD_ENV_PORT_HINT_CONFLICT \
         _LOAD_ENV_ENV_PORT_RAW _LOAD_ENV_FILE_PORT_PARSED \
-        _LOAD_ENV_FIX_ARGS _LOAD_ENV_COMMAND _LOAD_ENV_ARG \
         _LOAD_ENV_MISMATCH_KEY \
         line var_name
     unset -f _load_env_parse_value _load_env_collapse_path _load_env_canon_path _load_env_same_path
@@ -301,7 +295,6 @@ fi
 
 _LOAD_ENV_MISMATCH_KEYS=""
 _LOAD_ENV_PORT_MISMATCH=0
-_LOAD_ENV_PORT_HINT_CONFLICT=0
 
 if [ "$_LOAD_ENV_SEEN_DB" = 1 ]; then
     _LOAD_ENV_ENV_VAL="${CM_DB_PATH-}"
@@ -327,10 +320,8 @@ if [ "$_LOAD_ENV_SEEN_ROOT" = 1 ]; then
     fi
 fi
 
-if [ "$_LOAD_ENV_SEEN_PORT" = 1 ] || [ "$_LOAD_ENV_ENV_PORT_PRESENT" = 1 ]; then
-    _LOAD_ENV_ENV_PORT_RAW="${CM_PORT-}"
-fi
 if [ "$_LOAD_ENV_SEEN_PORT" = 1 ]; then
+    _LOAD_ENV_ENV_PORT_RAW="${CM_PORT-}"
     if [ "$_LOAD_ENV_ENV_PORT_RAW" != "$_LOAD_ENV_PORT_FILE_VALUE" ]; then
         _LOAD_ENV_FILE_PORT_PARSED="$(_load_env_parse_value "$_LOAD_ENV_PORT_FILE_VALUE")"
         if [ "$_LOAD_ENV_ENV_PORT_RAW" != "$_LOAD_ENV_FILE_PORT_PARSED" ]; then
@@ -338,31 +329,13 @@ if [ "$_LOAD_ENV_SEEN_PORT" = 1 ]; then
         fi
     fi
 fi
-if [ "$_LOAD_ENV_ENV_PORT_PRESENT" = 1 ]; then
-    if [ "$_LOAD_ENV_SEEN_PORT" != 1 ] || [ "$_LOAD_ENV_PORT_MISMATCH" = 1 ]; then
-        _LOAD_ENV_PORT_HINT_CONFLICT=1
-    fi
-fi
 
 if [ -n "$_LOAD_ENV_MISMATCH_KEYS" ]; then
-    _LOAD_ENV_FIX_ARGS=""
     for _LOAD_ENV_MISMATCH_KEY in $_LOAD_ENV_MISMATCH_KEYS; do
         echo "ERROR: $_LOAD_ENV_MISMATCH_KEY in the environment differs from .env ($_LOAD_ENV_PROJECT_DIR/.env); refusing to continue with an inherited value." >&2
-        _LOAD_ENV_FIX_ARGS="$_LOAD_ENV_FIX_ARGS -u $_LOAD_ENV_MISMATCH_KEY"
     done
-    _LOAD_ENV_COMMAND="$(printf '%q' "$0")"
-    for _LOAD_ENV_ARG in "$@"; do
-        _LOAD_ENV_COMMAND="$_LOAD_ENV_COMMAND $(printf '%q' "$_LOAD_ENV_ARG")"
-    done
-    if [ "$_LOAD_ENV_PORT_HINT_CONFLICT" = 1 ]; then
-        echo "HINT: CM_PORT is also set in the environment; the line you choose decides which server is stopped or started." >&2
-        echo "HINT: If CM_PORT was inherited too: env$_LOAD_ENV_FIX_ARGS -u CM_PORT $_LOAD_ENV_COMMAND" >&2
-        if [[ "$_LOAD_ENV_ENV_PORT_RAW" =~ ^[0-9]+$ ]]; then
-            echo "HINT: If you meant port $_LOAD_ENV_ENV_PORT_RAW: env$_LOAD_ENV_FIX_ARGS CM_PORT=$_LOAD_ENV_ENV_PORT_RAW $_LOAD_ENV_COMMAND" >&2
-        fi
-    else
-        echo "HINT: Run the same command with inherited values unset: env$_LOAD_ENV_FIX_ARGS $_LOAD_ENV_COMMAND" >&2
-    fi
+    echo "HINT: Unset $_LOAD_ENV_MISMATCH_KEYS and run your command again in the same shell invocation: a separate invocation may inherit the value(s) again. (Also unset CM_PORT and MCBD_PORT unless you set them yourself for this run.)" >&2
+    echo "HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): $_LOAD_ENV_PROJECT_DIR/scripts/status.sh" >&2
     echo "HINT: Or make the value(s) in $_LOAD_ENV_PROJECT_DIR/.env match the environment." >&2
     _load_env_cleanup
     unset -f _load_env_cleanup

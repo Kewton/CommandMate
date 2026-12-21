@@ -36,14 +36,9 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 ## ⚠️ 継いだ CM_DB_PATH / CM_ROOT_DIR が .env と食い違うとき（Issue #4916）
 
-エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` / `restart-nobuild.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`HINT` のコマンドは打った script 自身（`restart-nobuild.sh` なら `restart-nobuild.sh`）を名指しします。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` の案内が別々に出るので、同じ `env …` を `restart.sh` 自体に付けて流し直してください。
+エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`HINT` は、外す変数・読むだけの確かめ方（`status.sh`）・`.env` を直す道だけを書きます（止める・起動するコマンドは書きません）。
 
-直し方は、**script が出す `HINT` の行をそのまま使う**ことです。固定の `env -u ...` の例を当てはめないでください。環境に `CM_PORT` も在るときは、`HINT` は 2 通り（`If CM_PORT was inherited too:` の行と、`If you meant port ...:` の行）を出します。**どちらを選ぶかで、止まるサーバー・起動するポートが変わります。**
-
-- 継いだ `CM_PORT` も外して `.env` のポートを使うなら、`If CM_PORT was inherited too:` の行を使う。
-- `/rebuild --port {port}` のように、そのポートを意図した（`CM_PORT={port}` を付けた）なら、`If you meant port {port}:` の行を使う。
-
-`HINT` の行は 1 つのコマンド分なので、`/rebuild` の `stop.sh` に `HINT` の `env …` を付けて流したら、続く `build-and-start.sh --daemon` にも同じ `env …`（同じキーの外し方と `CM_PORT` の指定）を付けてください。`.env` を直して合わせる方法もあります。
+直し方は、案内のとおり、継いだ変数をそのシェルで外し、`status.sh` で当たる相手（port の待ち受け・`logs/server.pid` のプロセス・PM2）を確かめてから、手順をはじめから流し直すか、`.env` の値を環境に合わせる方法です。`unset` は打ったシェルにだけ効きます。エージェントの Bash のようにコマンドごとに新しいシェルになる所では、変数を外すのと手順の流し直しを同じ 1 回の呼び出しの中で行ってください。`status.sh` で確かめるときも、変数を外した同じ呼び出しで打ってください（継いだ値のまま打つと、継いだ port を見せます）。作業木の場所: その作業木の `status.sh` を絶対のパスで打つか、`cd {TARGET_DIR}` の後で打ってください。別のフォルダで打つと別の作業木を見ます。`MCBD_PORT` を継いでいれば、それも外してください。`status.sh` は port の待ち受け・`logs/server.pid` のプロセス・PM2 の 3 つの相手を見せます。`.env` に port が無ければ既定の 3000 になります。表示される port が自分の止めたいサーバーのものかを確かめてから流し直してください。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` がそれぞれ判定して止まります。
 
 `CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
 
@@ -59,7 +54,7 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 ## パラメータ
 
 - **branch_name**: 対象ブランチ名（省略可）。指定時は `git worktree list` からディレクトリを解決する。
-- **--port {number}**: 起動ポート番号（省略可）。指定時は `CM_PORT` 環境変数を設定してサーバーを起動する。未指定時はデフォルト（3000）。
+- **--port {number}**: 起動ポート番号（省略可）。指定時は `CM_PORT` 環境変数を設定してサーバーを起動する。未指定時は、継いだ `CM_PORT` → `.env` の `CM_PORT` → `MCBD_PORT` → 3000 の順で決まる。
 
 ## 実行手順
 
@@ -99,17 +94,17 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/
   ディレクトリ: {TARGET_DIR}
   ブランチ:     {branch_name}
   PID:          [プロセスID]
-  ポート:       {port} (デフォルト: 3000)
+  ポート:       {port}（決め方: 継いだ CM_PORT → .env の CM_PORT → MCBD_PORT → 3000）
   URL:          http://localhost:{port}
   ログ:         {TARGET_DIR}/logs/server.log
 
 🔧 操作コマンド:
   ログ確認: tail -f {TARGET_DIR}/logs/server.log
-  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh
+  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh   # logs/server.pid のプロセスも port に関わらず止まる
 ```
 
 **注意**:
 - `./scripts/stop.sh` / `./scripts/build-and-start.sh` / `./scripts/start.sh` / `./scripts/restart-nobuild.sh` はプロジェクトルートの `.env` ファイルを自動読み込みする（`CM_PORT`, `CM_DB_PATH` 等）。
 - `--port` オプションで `CM_PORT` を明示指定した場合、`.env` の値より優先される（環境変数が既にセットされている場合は `.env` で上書きされない仕様）。
-- 複数ポートで起動している場合、特定ポートだけ停止するには必ず `CM_PORT={port}` を付けること。
+- 複数ポートで起動している場合でも、`stop.sh` / `stop-server.sh` は指定した `CM_PORT` の待ち受けに加えて、その作業木の `logs/server.pid` のプロセスも port に関わらず止める。
 - 起動ログに `[env] ...` の警告が出た場合、`.env` は存在するのに 1 変数も読み込めていない（Issue #2132）。その状態では Web Push・DB パス・worktree ルートがすべて既定値になっているので、報告して原因を潰すこと。

@@ -67,11 +67,6 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# Load .env before the first message and stop-server.sh, so a mismatch fails
-# here with a HINT that names this script (running stop-server.sh instead
-# would leave the server stopped without starting it again).
-source "$SCRIPT_DIR/load-env.sh" || exit 1
-
 echo "=== Restarting CommandMate (no build) ==="
 
 "$SCRIPT_DIR/stop-server.sh"
