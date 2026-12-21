@@ -203,6 +203,15 @@ describe('[#4921] being typed in the input box', () => {
   });
 });
 
+describe('[#4921] a draft that holds a rule of its own (the 限界 of the closing-row rule)', () => {
+  it('reads as a confirmation when a yes/no row is under that rule, as before', () => {
+    const base = BASES.find(b => b.name === 'claude idle')!;
+    const raw = typedInBox(base, `notes\n  ${'━'.repeat(40)}\n${FORMS[0].row(LIVE)}`);
+    expect(normalizeFrame(raw, 'claude').liveRegion.composerAtBottom).toBe(true);
+    for (const reader of READERS) expect(READ[reader](raw, 'claude'), reader).toContain(LIVE);
+  });
+});
+
 describe('[#4921] live, under the input box: still a confirmation', () => {
   // codex's status chain settles a frame with its composer on it before the
   // prompt step, so its status shows no confirmation here — before the fix as

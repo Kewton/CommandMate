@@ -255,7 +255,7 @@ After completing all test scenarios, verify:
     const det = detectPrompt(stripBoxDrawing(stripAnsi(raw)), buildDetectPromptOptions('claude'));
     ```
 
-  - Auto-Yes・poller と同じ判定の確認: 実経路は `src/lib/auto-yes-poller-tick.ts` が受け取る `detectPromptOnCleanFrame`（`src/lib/polling/response-checker.ts`）で、汎用のパーサの後に、生きている領域で引用された番号リストを棄却する（`isQuotedNumberedPrompt`）などのツール別の判定が入る。「Auto-Yes が答えない」ことを示すにはこの共通の入口にフレームを通す。汎用の `detectPrompt` の結果で代用しない。
+  - Auto-Yes・poller と同じ判定の確認: 実経路は `src/lib/auto-yes-poller-tick.ts` が受け取る `detectPromptOnCleanFrame`（`src/lib/polling/response-checker.ts`）で、汎用のパーサの後に、生きている領域で引用された番号リストを棄却する（`isQuotedPrompt`）などのツール別の判定が入る。「Auto-Yes が答えない」ことを示すにはこの共通の入口にフレームを通す。汎用の `detectPrompt` の結果で代用しない。
 
   `npx tsx --tsconfig <worktree>/tsconfig.json <script>.ts` で `@/` が解決する（`.mts` は export を解決できない）。どちらの段でも、本物のダイアログが残ることを陽性対照として必ず並べる（何でも棄却しているだけでないことを示す）。
 - 実機のターンは、再現で示せない経路（実ペインを実 poller が読む経路など）にだけ使い、刺激を候補が生じる形（質問の行と番号の選択肢）にする。

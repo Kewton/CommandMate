@@ -165,21 +165,47 @@ export function withLiveRegion(frame: NormalizedFrame, tool: CLIToolType): Norma
 `src/lib/detection/tools/live-region.ts`:
 
 ```ts
-/** multiple_choice で、入力欄が下端、かつ composerHidesDialogs のツール → 引用 */
-export function isQuotedNumberedPrompt(region: LiveRegion, prompt: PromptDetectionResult): boolean;
+/**
+ * 入力欄が下端のとき:
+ *  - multiple_choice は composerHidesDialogs のツールだけ → 引用
+ *  - yes_no は全ツール → 引用。ただし箱を閉じる線より下に yes/no の行があれば生きている（#4921）
+ */
+export function isQuotedPrompt(region: LiveRegion, prompt: PromptDetectionResult): boolean;
 /** 入力欄が下端なら、numbered のダイアログ判定は常に、keys は composerHidesDialogs のツールだけ捨てる */
 export function vetoesDialog(region: LiveRegion, verdict: DialogVerdict | null): boolean;
 ```
 
-- `runToolDetection`: プロンプトが見つかったら、`spec.isStalePrompt` の前に `isQuotedNumberedPrompt` を見て無効化する
+- `runToolDetection`: プロンプトが見つかったら、`spec.isStalePrompt` の前に `isQuotedPrompt` を見て無効化する
 - `createToolStatusDetector` が返す `detectDialog` は `vetoesDialog` で包まれる（ツールの `detectDialog` は書き換えない）
-- Auto-Yes 側: `detectPromptOnCleanFrame`（`response-checker.ts`）と `assessPromptAnswerability`（`auto-yes-dialog-gate.ts`）が同じ `isQuotedNumberedPrompt` を同じ region に対して呼ぶ
+- Auto-Yes 側: `detectPromptOnCleanFrame`（`response-checker.ts`）と `assessPromptAnswerability`（`auto-yes-dialog-gate.ts`）が同じ `isQuotedPrompt` を同じ region に対して呼ぶ
 
-`isQuotedNumberedPrompt` が `composerHidesDialogs` を要るのは、入力欄の上に picker を重ねるツールでは「入力欄が下端」が
+`isQuotedPrompt` が番号リストに `composerHidesDialogs` を要るのは、入力欄の上に picker を重ねるツールでは「入力欄が下端」が
 「何も開いていない」の証明にならないから。copilot / opencode / opencode-v2 の番号リストは従来どおりそれぞれのダイアログ規則
 （3 ツールとも Auto-Yes ゲートは `enforce`、opencode-v2 は `requireVouchedPrompt`）が判定する。
 `tests/unit/polling/auto-yes-dialog-gate-opencode-v2-2984.test.ts` と `tests/unit/session/opencode-v2-body-numbered-list-2991.test.ts` は
 「その下の層が拒否する前は、候補として読まれていた」ことを対照として固定しており、この線引きはそれとも整合する。
+
+#### yes/no の問い（Issue #4921）
+
+返事の本文に `(y/n)`・`[y/N]`・`[Y/n]`・`(yes/no)`・`Approve?` で終わる行があると、番号リストと同じく引用なのに確認と読んでいた。
+5 つの形の表は `src/lib/detection/yes-no-patterns.ts` に 1 つだけ置き、`prompt-detector.ts` と `live-region.ts` が読む。
+
+| 5 つの形の行がある所 | 読み |
+|---|---|
+| 入力欄より上、または入力欄の中の書きかけ | 引用（状態は `ready` / `running`、`send` は通り、`prompt-response` は何も打たない） |
+| 箱を閉じる線より下（道具が落ちた後の端末の問いなど） | 確認。上に引用があっても、下の問いを取る |
+| 入力欄の無い画面、入力欄の宣言が無いツール（gemini・vibe-local） | 確認（変更なし） |
+
+「入力欄が下端」は、箱の下に何があっても真になるツールがある（`fencedComposer` は終わりを最後の行とする）。だから下を別に見る。
+**箱を閉じる線**は、入力欄の終わりが測れているツール（antigravity・codex）では `composerEndRow`、終わりが最後の行になるツールでは
+入力欄の記号の行より後で**最初の**罫線（`─` / `━` 10 字以上、または `╹▀`。後ろに字が付いてもよい）。
+最後の罫線にすると、問いのさらに下に罫線がある画面で、本物の問いが箱の中に入って見落とす。
+
+限界:
+
+- 書きかけの中に罫線があり、その下に 5 つの形の行がある時は、確認と読む（見落とさない側）
+- antigravity の書きかけが 5 つの形で終わる時も、確認と読む（目印が字の無い `>` の行のため）
+- antigravity が本物の問いを入力欄の**上**に描く画面があるなら、見落とす（採取が無く、未確認）
 
 ### 2.5 既存の型・公開 API を壊さない理由
 
@@ -199,10 +225,10 @@ export function vetoesDialog(region: LiveRegion, verdict: DialogVerdict | null):
 |---|---|---|
 | `src/lib/detection/tools/types.ts` | `NormalizedFrame`（L47-60）、`ToolDetectorSpec`（L147-219） | 2.1 / 2.2 の型を足す |
 | `src/lib/detection/tools/frame.ts` | `normalizeFrame(output)`（L27） | `tool?` を足し、`liveRegion` を 1 回計算する |
-| `src/lib/detection/tools/live-region.ts`（新規） | — | 部品、`locateLiveRegion`、`isQuotedNumberedPrompt`、`vetoesDialog` |
+| `src/lib/detection/tools/live-region.ts`（新規） | — | 部品、`locateLiveRegion`、`isQuotedPrompt`、`vetoesDialog` |
 | `src/lib/detection/tools/live-region-specs.ts`（新規） / `tools/<tool>/live-region.ts`（新規 7 つ） | — | 7 ツールの宣言 |
 | `src/lib/detection/status-detector.ts` | L230 `normalizeFrame(output)` | `normalizeFrame(output, cliToolId)` |
-| `src/lib/detection/tools/run-detection.ts` | L113-137 で `isStalePrompt` / `requireVouchedPrompt` | その前に `isQuotedNumberedPrompt`。`createToolStatusDetector` で `detectDialog` を包む |
+| `src/lib/detection/tools/run-detection.ts` | L113-137 で `isStalePrompt` / `requireVouchedPrompt` | その前に `isQuotedPrompt`。`createToolStatusDetector` で `detectDialog` を包む |
 | `src/lib/detection/cli-patterns.ts` `codexActiveRegionLines`（L438） | 最下段の `›` 行より下を返す（綴りなし） | **削除**。目印の部分は `findCodexComposerRow`（export）に名前を変え、codex の宣言はこれで region の先頭を決める。`getCodexActiveDialog` / `getCodexLifecycleDialog` は `string \| NormalizedFrame` を受け、フレームなら `liveRegion` の入力欄より下、文字列なら同じ `findCodexComposerRow` で切る（`cli-tools/codex.ts` の起動待ちループは文字列のまま） |
 | `src/lib/detection/cli-patterns.ts` `isCodexPromptReady`（L389） | 最下段のダイアログ行より下に本物の入力行があるか | **残す**。問いが「入力欄が出たか」（起動待ち）で、live region の有無そのもの。中身を `liveRegion.anchor === 'composer'` と、その下にダイアログ行が無いことに書き換えるのは段階 B の任意項目（同じ答えになることを `tests/unit/cli-tools/codex*.test.ts` で確かめてから） |
 | `src/lib/detection/tools/codex/cli-patterns.ts` `isCodexComposerAtBottom`（L490） | 生の SGR → 綴りなしの 2 段で「最下段が入力欄か」 | 関数は残し、**呼ぶのは codex の宣言（`tools/codex/live-region.ts`）だけ**にした（`detector-contract.test.ts` が固定）。`codex/detect.ts` の 3 か所は `liveRegionOf(frame, 'codex').composerAtBottom` を読む |
@@ -211,14 +237,14 @@ export function vetoesDialog(region: LiveRegion, verdict: DialogVerdict | null):
 | `src/lib/detection/tui-detection-frame.ts` | claude の footer で全ツールのフレームを切る（L59-87） | **段階 B では残す**。`detectPrompt` が内部で直接呼び（`prompt-detector.ts:194`、`prompt-detect-multiple-choice.ts:992`）、`NormalizedFrame` を持たない呼び出し元も多い。live region と同じ答えになる fixture（`tests/fixtures/tui-frame-footer-2776/` の 12 本）を `tui-frame-footer-2776.test.ts` が固定しているので、退役は 6 章の未決 6 で別に決める |
 | `src/lib/detection/tools/claude/detect.ts` `selectionFooterRows`（L128） | 入力欄があればその行以降、無ければ末尾 15 行 | `frame.liveRegion.lines` の末尾 15 行に置き換え（同じ入力欄を同じ部品で見つけるので答えは変わらない） |
 | `src/lib/detection/tools/claude/picker-chrome.ts` `hasPickerFooterBelow`（L179） | プレビュー枠の下に footer があるか（parser の中） | **置き換えない**。操作部分の始まりではなく、操作部分の中の枠の判定（1.2-5） |
-| `src/lib/detection/tools/antigravity/detect.ts` L68 / L89 / L116 / L135 | survey・選択画面・番号リストの 3 つで「下に入力欄があれば引用」 | L116 `isAntigravityQuotedNumberedList` と L135 `isStalePrompt` は**削除**（共通拒否 `isQuotedNumberedPrompt` と agy の宣言 `bottomMostComposerRow` に移った）。L68 の survey と L89 の選択画面は**残す**: 判定の材料が「footer の行より下に入力欄があるか」で、入力欄の**下**に描かれる Switch Model picker（`picker-switch-model.txt`）を含むため、入力欄から下を見る live region とは向きが逆 |
+| `src/lib/detection/tools/antigravity/detect.ts` L68 / L89 / L116 / L135 | survey・選択画面・番号リストの 3 つで「下に入力欄があれば引用」 | L116 `isAntigravityQuotedNumberedList` と L135 `isStalePrompt` は**削除**（共通拒否 `isQuotedPrompt` と agy の宣言 `bottomMostComposerRow` に移った）。L68 の survey と L89 の選択画面は**残す**: 判定の材料が「footer の行より下に入力欄があるか」で、入力欄の**下**に描かれる Switch Model picker（`picker-switch-model.txt`）を含むため、入力欄から下を見る live region とは向きが逆 |
 | `src/lib/detection/cli-patterns.ts` `locateAntigravityDialogRegion`（L2629） | footer の下に入力欄があれば null、境界行（`ANTIGRAVITY_DIALOG_BOUNDARY_PATTERN`、L2571）で始まりを決める | **そのまま残し**、agy の `dialogTop` 宣言として呼ぶ（`dialogTopFrom`）。agy の reader（`detectAntigravityNumberedDialogPrompt`）が使う関数でもある |
 | `src/lib/detection/tools/command-code/detect.ts` L191-192 / L303 / L326 と `selection-shape.ts` L289 / L346 / L358 / L370 | フッタが `lastLines` の下端にあるか（#2846） | `beforePrompt` の先頭で `liveRegionOf(frame, 'command-code').composerAtBottom` なら null（3 つのオーバーレイと質問ダイアログはどれも入力欄を消す）。`…AtBottom` の 4 関数は入力欄の無いフレームのために残す |
 | `src/lib/detection/selection-shape.ts` `readSelectionListShape`（L1171）・`hasDismissablePanelFooter`（L400） | クライアント部品が生の文字列から読む | **置き換えない**。ブラウザのバンドルに検出モジュールを入れない（`ChatSurface.tsx` などのクライアント部品）。状態の reason が決まった後の形の読み取りで、引用の判定はサーバ側の reason が先に済ませている |
 | `src/lib/detection/tools/opencode-v2/detect.ts` `requireVouchedPrompt`（L161） | `detectDialog` が認めない番号リストを無効化（#2991） | **残す**。共通拒否は入力欄が見えるときだけ働く。v2 では答えの最中（入力欄がまだ無い）の番号リストもあり、`requireVouchedPrompt` はそれも拒む。2 つは重なるが矛盾しない |
 | `src/lib/detection/tools/opencode/detect.ts` L136 | 承認ストリップを末尾 15 行で読む（窓の距離だけ） | **変えない**。opencode は picker を入力欄の上に重ねる（`composerHidesDialogs: false`）ので、入力欄が下端でも `keys` の判定は捨てない。承認ストリップは入力欄を消して描かれる（§7）ので、入力欄が下端のフレームでこの分岐が当たるのは引用だけだが、その判定は Auto-Yes ゲート（`enforce`）と窓の距離に任せたまま（§8） |
 | `src/lib/detection/tools/copilot/detect.ts` / `cli-patterns.ts` L1860 / L2263 | 最下行の状態バー・picker footer | 宣言の入力欄の目印は既存の `findCopilotChromeStart`（`fencedComposer`）。`isCopilotSelectionFrame` / `readCopilotStatusBar` は残す（picker・状態の判定であり、始まりの判定ではない）。copilot は picker を入力欄の上に重ねるので `composerHidesDialogs: false` |
-| `src/lib/polling/response-checker.ts` `detectPromptOnCleanFrame`（L326） | 汎用 `detectPrompt(cleanOutput)`、agy だけ L404-409 で引用を拒否 | 第 6 引数に `frame?: NormalizedFrame` を足し、渡されたら**全ツールに** `isQuotedNumberedPrompt` をかける。L404-409 の agy 専用の分岐は消す |
+| `src/lib/polling/response-checker.ts` `detectPromptOnCleanFrame`（L326） | 汎用 `detectPrompt(cleanOutput)`、agy だけ L404-409 で引用を拒否 | 第 6 引数に `frame?: NormalizedFrame` を足し、渡されたら**全ツールに** `isQuotedPrompt` をかける。L404-409 の agy 専用の分岐は消す |
 | `src/lib/polling/response-checker.ts` `isNumberedDialogVouched`（L495） | `evaluateDialogPresence(…, frame)`（生） | 変えない（既に生を渡している）。中で `normalizeFrame(frame, tool)` になり live region が効く |
 | `src/lib/polling/auto-yes-dialog-gate.ts` L311-323 | `normalizeFrame(frame)`（Auto-Yes からは綴りなし） | `NormalizedFrame` を受ける。文字列なら `normalizeFrame(frame, tool)` |
 | `src/lib/polling/auto-yes-dialog-gate.ts` `assessPromptAnswerability`（L489-493） | 生の `frame` から `stripBoxDrawing(stripAnsi(frame))` を作り汎用 `detectPrompt` | 生の `frame` で `NormalizedFrame` を 1 回作り、`detectPromptOnCleanFrame(…, frame)` と `evaluateDialogPresence` に同じものを渡す |
@@ -340,7 +366,7 @@ dev-reports/module-reference/**
 
 ### 段階 B の手順（この順で 1 コミットずつ）
 
-1. `isQuotedNumberedPrompt` / `vetoesDialog` と、それを使う `run-detection` の 2 か所。既存テストを全部流して緑を確認
+1. `isQuotedPrompt` / `vetoesDialog` と、それを使う `run-detection` の 2 か所。既存テストを全部流して緑を確認
 2. Auto-Yes の 1 個化（poller → response-checker → gate → answer-sender）。`auto-yes-live-region-3183.test.ts` の ①③
 3. codex: `codexActiveRegionLines` 削除、`isCodexComposerAtBottom` を宣言へ移す、`codex/detect.ts` の 3 か所を消す
 4. agy・command-code・claude・opencode の個別判定を 3 章の表どおり置き換え
@@ -474,7 +500,7 @@ dev-reports/module-reference/**
 | # | 設計時の案 | 実装 | 理由 |
 |---|---|---|---|
 | 1 | `startRow` は生の行の index | `contentLines` の index | 既存規則がすべて `contentLines` を読むため（§2.1） |
-| 2 | 共通拒否は全ツール | `isQuotedNumberedPrompt` は `composerHidesDialogs` のツールだけ。`vetoesDialog` は numbered なら全ツール、keys は `composerHidesDialogs` のツールだけ | 掃引で、copilot の `/model` picker と opencode 系の picker / palette 26 本が「入力欄が下端なのに開いている」と分かった。また `tests/unit/polling/auto-yes-dialog-gate-opencode-v2-2984.test.ts`（3 本）と `tests/unit/session/opencode-v2-body-numbered-list-2991.test.ts`（2 本）は「ゲート・`requireVouchedPrompt` の前の層では候補として読まれる」ことを対照として固定しており、これらの期待値は変えていない |
+| 2 | 共通拒否は全ツール | `isQuotedPrompt` は、番号リストでは `composerHidesDialogs` のツールだけ（yes/no は全ツール。#4921、§2.4）。`vetoesDialog` は numbered なら全ツール、keys は `composerHidesDialogs` のツールだけ | 掃引で、copilot の `/model` picker と opencode 系の picker / palette 26 本が「入力欄が下端なのに開いている」と分かった。また `tests/unit/polling/auto-yes-dialog-gate-opencode-v2-2984.test.ts`（3 本）と `tests/unit/session/opencode-v2-body-numbered-list-2991.test.ts`（2 本）は「ゲート・`requireVouchedPrompt` の前の層では候補として読まれる」ことを対照として固定しており、これらの期待値は変えていない |
 | 3 | agy の入力欄は罫線で囲まれた塊 | 最下段の空の `>` の行（`bottomMostComposerRow`）。下に番号行か `↑/↓ Navigate` があれば下端ではない | #2845 の述語と同じ行を目印にするため。Switch Model picker は入力欄の**下**に描かれる（`picker-switch-model.txt` L41-L58）ので footer も条件に入れた |
 | 4 | codex の目印は SGR を先に読む `codexGlyphComposer()` | region の先頭は `findCodexComposerRow`（#892 の最下段の本物の `›`）、下端かどうかは `isCodexComposerAtBottom`（#2841） | 2 つの既存の読みをそのまま 1 つの目印の 2 つの半分にした。承認ダイアログでは先頭が発話の行になり下端ではない（§7 codex） |
 | 5 | `dialogTop` で、入力欄の無いフレームの引用も落とす | `dialogTop` は求めて `liveRegion` に載せるが、拒否規則は使わない | 入力欄の無いフレームで引用を落とす既存の規則（claude の footer 行頭判定、agy の `locateAntigravityDialogRegion` など）は現状で通っており、置き換える根拠となる失敗例が無い。§4.2 の追加対照（引用の下の本物）が陽性のままであることは既存テストが固定している |
