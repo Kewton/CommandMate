@@ -1,0 +1,75 @@
+codex --no-daemon -c fea
+o_start=false --disable
+=[]' -c 'projects={"/Use
+ex-probe-0.179.0/repo"={
+sted"}}' -s read-only -a
+cap_2026_seen=true[1;7m%[0m
+
+probe-host-xxxxxx% codex
+features.daemon_auto_sta
+le hooks -c 'notify=[]'
+Users/probeuser/codex-pr
+"={trust_level="trusted"
+ -a never -c tui.recap_2
+Error: unknown configura
+recap_2026_seen` for -c/
+dedicated flag or set th
+toml.
+probe-host-xxxxxx% Run t
+ sleep 40, then reply do
+zsh: command not found:
+probe-host-xxxxxx% Queue
+okQueued note 2, reply o
+reply ok
+probe-host-xxxxxx% clear
+
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.1…
+[0m     [2m~/…/repo[0m
+
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mRun the shell command
+  sleep 40, then reply
+  done.
+
+[39m[49m
+[2m• [0mI’ll run [38;2;166;227;161msleep 40[39m and
+  wait for it to finish.
+[2m    ▸ Running sleep 40
+[0m
+■ Conversation
+interrupted - use /
+feedback if something
+went wrong
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[2m  1 background terminal
+[0m
+[38;2;128;128;128m────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anyth[0m
+[38;2;128;128;128m────────────────────────
+[39m  [38;2;246;226;183mGPT-6.3-Astra high[39m ·
+  [38;2;171;223;167m~/codex-probe-0.179.0/
+[39m  [38;2;171;223;167mrepo[39m · [38;2;137;220;235mRun sleep…[39m
+  [1m←[0m for agents

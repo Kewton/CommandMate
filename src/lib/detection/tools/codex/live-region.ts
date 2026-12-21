@@ -67,11 +67,13 @@ export function findCodexContentEnd(contentLines: readonly string[]): number {
  * (Issue #3205).
  *
  * The rows are counted on the RAW capture by {@link findCodexInputBox}, which
- * is what reads the composer's text for `send` (#1890), so both answer with the
- * same rows. `contentLines` has had its blank rows compacted, so the raw index
- * cannot be used as it is; the composer block holds no blank row, though, so
- * its row count carries over once its first row is the same text as
- * `composerRow`. Anything else — no input box found, or a different first row —
+ * is what reads the composer's text for `send` (#1890). Both answer with the same
+ * rows, except with four rows or more under the closing rule: there `send` confirms
+ * the box over a wrapped footer and this does not (`'three-rows'`), so the state side
+ * answers as before. #4839 PR-3 makes the two agree. `contentLines` has had its
+ * blank rows compacted, so the raw index cannot be used as it is; the composer
+ * block holds no blank row, though, so its row count carries over once its first
+ * row is the same text as `composerRow`. Anything else — no input box found, or a different first row —
  * answers `composerRow`: the one-row composer every rule read before #3205.
  */
 export function findCodexComposerEndRow(
@@ -81,7 +83,7 @@ export function findCodexComposerEndRow(
   contentEnd: number,
 ): number {
   const rawLines = raw.split('\n');
-  const box = findCodexInputBox(rawLines);
+  const box = findCodexInputBox(rawLines, 'three-rows');
   if (box === null) return composerRow;
   if (stripAnsi(rawLines[box.firstRow]).trim() !== contentLines[composerRow]?.trim()) return composerRow;
   const end = Math.min(composerRow + (box.lastRow - box.firstRow), contentEnd - 1);

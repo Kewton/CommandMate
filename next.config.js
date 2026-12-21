@@ -1,6 +1,7 @@
 // Build-time version from package.json (not user-configurable, distinct from .env variables)
 const packageJson = require('./package.json');
 const createNextIntlPlugin = require('next-intl/plugin');
+const { PHASE_DEVELOPMENT_SERVER } = require('next/constants');
 
 const withNextIntl = createNextIntlPlugin('./src/i18n.ts');
 
@@ -97,4 +98,19 @@ const nextConfig = {
   },
 }
 
-module.exports = withNextIntl(nextConfig)
+function configFor(phase) {
+  if (phase !== PHASE_DEVELOPMENT_SERVER) {
+    return nextConfig;
+  }
+
+  return {
+    ...nextConfig,
+    distDir: '.next-dev',
+    typescript: {
+      ...nextConfig.typescript,
+      tsconfigPath: 'tsconfig.dev.json',
+    },
+  };
+}
+
+module.exports = (phase) => withNextIntl(configFor(phase))
