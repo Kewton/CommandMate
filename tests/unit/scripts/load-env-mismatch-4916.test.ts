@@ -725,9 +725,16 @@ function auditIssue4916Section(section: string): string[] {
   if (!/(unset|外す|外して)/i.test(section)) findings.push('missing:unset');
   if (/\bPID\b/.test(section)) findings.push('PID');
   if (/server\.pid/.test(section)) findings.push('server.pid');
-  for (const sentence of section.split(/(?<=[。])|(?<=\.)(?=\s)/)) {
+  const sentences = section.split(/(?<=[。])|(?<=\.)(?=\s)/);
+  for (const sentence of sentences) {
     if (!sentence.includes('status.sh')) continue;
-    if (sentence.includes('health-check.sh') && /(warn|警告)/i.test(sentence)) continue;
+    const scrubbed = sentence.replace(/health-check\.sh/g, '').replace(/status\.sh/g, '');
+    const explains = /警告だけ|読むだけ/.test(sentence) || /only warn|read-only/i.test(sentence);
+    const forbidden =
+      /確かめ|確認|相手|流し直|\bcheck\w*|\bverif\w*|\btarget\w*|which server|\brerun\w*/i.test(
+        scrubbed,
+      );
+    if (explains && !forbidden) continue;
     findings.push('status.sh');
   }
   return findings;
@@ -1183,41 +1190,57 @@ function tokenizeShellLine(line: string): ShellToken[] {
   return tokens;
 }
 
+function wholeLineGuard(tokens: ShellToken[]): LoadEnvConsumer['guard'] {
+  const isWord = (token: ShellToken | undefined, value: string): boolean =>
+    Boolean(token && !token.operator && token.value === value);
+  if (tokens.length === 5) {
+    if (
+      tokens[2].operator &&
+      tokens[2].value === '||' &&
+      isWord(tokens[3], 'exit') &&
+      isWord(tokens[4], '1')
+    ) {
+      return 'exit';
+    }
+  }
+  if (tokens.length === 8) {
+    if (
+      tokens[2].operator &&
+      tokens[2].value === '||' &&
+      isWord(tokens[3], 'echo') &&
+      tokens[4] &&
+      !tokens[4].operator &&
+      tokens[4].value.startsWith('WARNING:') &&
+      tokens[5] &&
+      !tokens[5].operator &&
+      tokens[5].value === '>' &&
+      tokens[6] &&
+      tokens[6].operator &&
+      tokens[6].value === '&' &&
+      isWord(tokens[7], '2')
+    ) {
+      return 'warning';
+    }
+  }
+  return 'none';
+}
+
 function sourceGuardsOnLine(line: string): LoadEnvConsumer['guard'][] {
   const tokens = tokenizeShellLine(line);
-  const guards: LoadEnvConsumer['guard'][] = [];
+  const indices: number[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.operator || token.quoted) continue;
     if (token.value !== 'source' && token.value !== '.') continue;
     const argument = tokens[i + 1];
     if (!argument || argument.operator || !argument.value.includes('load-env.sh')) continue;
-    let guard: LoadEnvConsumer['guard'] = 'none';
-    const after = tokens.slice(i + 2);
-    if (after[0] && after[0].operator && after[0].value === '||') {
-      if (
-        after[1] &&
-        !after[1].operator &&
-        after[1].value === 'exit' &&
-        after[2] &&
-        !after[2].operator &&
-        after[2].value === '1'
-      ) {
-        guard = 'exit';
-      } else if (
-        after[1] &&
-        !after[1].operator &&
-        after[1].value === 'echo' &&
-        after[2] &&
-        after[2].value.startsWith('WARNING:') &&
-        line.trimEnd().endsWith('>&2')
-      ) {
-        guard = 'warning';
-      }
-    }
-    guards.push(guard);
+    indices.push(i);
   }
-  return guards;
+  if (indices.length === 0) return [];
+  if (indices.length === 1 && indices[0] === 0) {
+    return [wholeLineGuard(tokens)];
+  }
+  return indices.map(() => 'none');
 }
 
 describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => {
@@ -1293,6 +1316,51 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
       'positions.sh:8 sources load-env.sh without a guard',
       'positions.sh:9 sources load-env.sh without a guard',
       'positions.sh:10 sources load-env.sh without a guard',
+    ]);
+  });
+
+  it('goes red for exit/warning guard shapes that do not end the line and prefixed sources (same function)', () => {
+    const dir = makeTempDir('cm-4916-audit-guard-shapes-');
+    fs.writeFileSync(
+      path.join(dir, 'guard-shapes.sh'),
+      [
+        '#!/bin/bash',
+        'source "$SCRIPT_DIR/load-env.sh" || exit 1 &',
+        'source "$SCRIPT_DIR/load-env.sh" || exit 1 | cat',
+        'source "$SCRIPT_DIR/load-env.sh" || exit 1; echo ok',
+        '( source "$SCRIPT_DIR/load-env.sh" || exit 1 )',
+        '{ source "$SCRIPT_DIR/load-env.sh" || exit 1; } &',
+        'source "$SCRIPT_DIR/load-env.sh" || exit 1 && echo ok',
+        'if source "$SCRIPT_DIR/load-env.sh" || exit 1; then true; fi',
+        'source "$SCRIPT_DIR/load-env.sh" || echo "WARNING: mismatch" >&2 &',
+        'source "$SCRIPT_DIR/load-env.sh" || echo "WARNING: mismatch" >&2; echo ok',
+        '',
+      ].join('\n'),
+    );
+    const audit = auditLoadEnvConsumers(dir);
+    expect(audit.violations).toEqual([
+      'guard-shapes.sh:2 sources load-env.sh without a guard',
+      'guard-shapes.sh:3 sources load-env.sh without a guard',
+      'guard-shapes.sh:4 sources load-env.sh without a guard',
+      'guard-shapes.sh:5 sources load-env.sh without a guard',
+      'guard-shapes.sh:6 sources load-env.sh without a guard',
+      'guard-shapes.sh:7 sources load-env.sh without a guard',
+      'guard-shapes.sh:8 sources load-env.sh without a guard',
+      'guard-shapes.sh:9 sources load-env.sh without a guard',
+      'guard-shapes.sh:10 sources load-env.sh without a guard',
+    ]);
+  });
+
+  it('accepts a line-end comment after || exit 1 as the whole-line guard (same function)', () => {
+    const dir = makeTempDir('cm-4916-audit-comment-guard-');
+    fs.writeFileSync(
+      path.join(dir, 'comment-guard.sh'),
+      ['#!/bin/bash', 'source "$SCRIPT_DIR/load-env.sh" || exit 1 # keep this comment', ''].join('\n'),
+    );
+    const audit = auditLoadEnvConsumers(dir);
+    expect(audit.violations).toEqual([]);
+    expect(audit.consumers.map((c) => `${c.file}:${c.line}:${c.guard}`)).toEqual([
+      'comment-guard.sh:2:exit',
     ]);
   });
 
@@ -2206,6 +2274,24 @@ describe('Issue #4916: documentation has no env -u CM_ example', () => {
     expect(auditIssue4916Section(r6Section)).toEqual(
       expect.arrayContaining(['server.pid', 'status.sh']),
     );
+  });
+
+  it('rejects warning sentences that also tell the reader to check or rerun (same function)', () => {
+    const prefix = [
+      '## Issue #4916',
+      'CM_DB_PATH / CM_ROOT_DIR と .env が食い違えば unset するか .env を合わせます。',
+    ];
+    const ja = [
+      ...prefix,
+      '`status.sh` / `health-check.sh` は警告だけなので、`status.sh` で当たる相手を確かめてから流し直す。',
+    ].join('\n');
+    expect(auditIssue4916Section(ja)).toEqual(expect.arrayContaining(['status.sh']));
+    const en = [
+      '## Issue #4916',
+      'When CM_DB_PATH or CM_ROOT_DIR disagrees with .env, unset it or align .env.',
+      '`status.sh` / `health-check.sh` only warn because they are read-only, so check which server status.sh targets and rerun.',
+    ].join('\n');
+    expect(auditIssue4916Section(en)).toEqual(expect.arrayContaining(['status.sh']));
   });
 });
 
