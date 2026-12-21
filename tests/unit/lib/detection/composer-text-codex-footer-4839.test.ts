@@ -276,6 +276,14 @@ describe('Issue #4839: an old, empty box above, and the one in use not drawn who
 });
 
 describe('Issue #4839: the way up from the bottom is walked once for a frame', () => {
+  it('a rule above the row asked for does not close its box', () => {
+    // No `›` row and no blank one stops the climb, so it arrives at the opening rule itself.
+    const rows = frameOf('idle', 'placeholder', '1 row, footer').split('\n').filter((row) => !row.includes('›'));
+    const opening = rows.findIndex((row) => row.includes('─'));
+    const frame = [...rows.slice(0, opening + 1), '  typed', ...rows.slice(opening + 2)];
+    expect(findCodexRuleClosingRow(frame, opening + 1)).toBe(-1);
+  });
+
   /** How often a row in the middle of the footer is read. */
   const readsOfFooterRow = (count: number): number => {
     const rows = manyRuledRows(count, 30);
