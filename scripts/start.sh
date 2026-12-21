@@ -79,7 +79,7 @@ while [ $# -gt 0 ]; do
 done
 
 # Load .env file (custom server does not auto-load .env)
-source "$SCRIPT_DIR/load-env.sh"
+source "$SCRIPT_DIR/load-env.sh" || exit 1
 # find_listen_pids_by_port (Issue #2473)
 source "$SCRIPT_DIR/lib/port-pids.sh"
 

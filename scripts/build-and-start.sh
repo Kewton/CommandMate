@@ -21,7 +21,7 @@ MAX_LOG_SIZE_MB=10           # Log rotation threshold (MB)
 MAX_LOG_GENERATIONS=3        # Number of log generations to keep
 
 # Load .env file (custom server does not auto-load .env)
-source "$SCRIPT_DIR/load-env.sh"
+source "$SCRIPT_DIR/load-env.sh" || exit 1
 # find_listen_pids_by_port (Issue #2473)
 source "$SCRIPT_DIR/lib/port-pids.sh"
 
