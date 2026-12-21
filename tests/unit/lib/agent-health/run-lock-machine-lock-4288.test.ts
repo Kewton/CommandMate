@@ -2175,7 +2175,8 @@ describe.skipIf(!HAS_UAT_TOOLS)('#4288 PR1b, the UAT flow driven by run-server.s
 
   it('up_on_exit reaps a server that ended by itself before down’s procedure runs (the explicit reap is kept)', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../../../../scripts/uat/run-server.sh'), 'utf8');
-    const body = src.slice(src.indexOf('up_on_exit() {'), src.indexOf('down_procedure "$UP_STATE" t1'));
+    const body = src.slice(src.indexOf('up_on_exit() {'), src.indexOf('down_stop "$copy" t1'));
+    expect(src.indexOf('down_stop "$copy" t1')).toBeGreaterThan(src.indexOf('up_on_exit() {'));
     expect(body).toContain('run_lock_reap_if_ended "$UP_SERVER_PID"');
     expect(body).toContain('DOWN_REAP_PID=$UP_SERVER_PID');
   });

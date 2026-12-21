@@ -228,6 +228,10 @@ describe('the bundled catalog carries descriptionKey through verbatim', () => {
     // the release notes), a name copilot, command-code and antigravity already
     // held ("Display the changelog for CLI versions") — split by hand into
     // `changelog.{claude,copilot,command-code,antigravity}`, shipped wording kept.
+    // Release prep for 0.63.0: the claude docs table (read 2026-12-21) added /project
+    // (set the claude.ai Project for this session's usage reports), a name
+    // opencode-v2 already held ("Open a session or project") — split by hand into
+    // `project.{claude,opencode-v2}`, shipped wording kept.
     expect(overridden.map((e) => e.descriptionKey).sort()).toEqual([
       'slashCommands.descriptions.agent.copilot',
       'slashCommands.descriptions.agents.antigravity',
@@ -290,6 +294,8 @@ describe('the bundled catalog carries descriptionKey through verbatim', () => {
       'slashCommands.descriptions.open.opencode-v2',
       'slashCommands.descriptions.plugin.claude',
       'slashCommands.descriptions.plugin.copilot',
+      'slashCommands.descriptions.project.claude',
+      'slashCommands.descriptions.project.opencode-v2',
       'slashCommands.descriptions.quit.codex',
       'slashCommands.descriptions.quit.opencode-v2',
       'slashCommands.descriptions.recap.claude',

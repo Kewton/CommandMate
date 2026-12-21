@@ -770,16 +770,6 @@
       "source": "standard"
     },
     {
-      "name": "design-login",
-      "descriptionKey": "slashCommands.descriptions.design-login",
-      "category": "standard-util",
-      "cliTools": [
-        "claude"
-      ],
-      "isStandard": true,
-      "source": "standard"
-    },
-    {
       "name": "design-sync",
       "descriptionKey": "slashCommands.descriptions.design-sync",
       "category": "standard-util",
@@ -3671,7 +3661,7 @@
     },
     {
       "name": "project",
-      "descriptionKey": "slashCommands.descriptions.project",
+      "descriptionKey": "slashCommands.descriptions.project.opencode-v2",
       "category": "standard-session",
       "cliTools": [
         "opencode-v2"
@@ -4022,6 +4012,46 @@
     {
       "name": "dot",
       "descriptionKey": "slashCommands.descriptions.dot",
+      "category": "standard-util",
+      "cliTools": [
+        "codex"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "notifications",
+      "descriptionKey": "slashCommands.descriptions.notifications",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "project",
+      "descriptionKey": "slashCommands.descriptions.project.claude",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "tags",
+      "descriptionKey": "slashCommands.descriptions.tags",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
+    },
+    {
+      "name": "persistent",
+      "descriptionKey": "slashCommands.descriptions.persistent",
       "category": "standard-util",
       "cliTools": [
         "codex"
