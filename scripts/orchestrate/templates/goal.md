@@ -7,6 +7,7 @@
 #! `{{TABLE}}` には設定に risk があるときだけ表の契約の節（見出し＋3 行以内。中身は contract.mjs の tableSection）が入る（#4664）。無ければ行ごと消え、goal は変わらない。
 #! 4 の自己確認のコマンド（`{{SELF_CHECK_COMMANDS}}`）は contract.mjs の WORKER_SELF_CHECK_COMMANDS、禁止のコマンド（`{{FULL_SUITE_COMMAND}}`・`{{ALSO_FORBIDDEN_COMMANDS}}`）は WORKER_FORBIDDEN_COMMANDS、締めの行（`{{DONE_LINE}}`・`{{DONE_VERDICT}}`）は wait-verify.mjs の DONE_LINE_RE と同じ語から入る。ここに字で書かない（#4653）。
 #! `{{ISSUE_BODY}}` には Issue 本文（事象 / 原因 / 確定仕様 / 受入基準）が入る。原因は file:line つきで書かれていること。
+#! scope の列挙は goal に写さない（契約の scope.allow と、送るときの先頭の行が持つ。#4626）
 {{ISSUE_URL}} を実装する（{{KIND_LABEL}}）。
 スラッシュコマンドは使わず、このメッセージの手順どおりに直接実装すること。
 確認や質問は求めず、最後まで自分で進めること。
@@ -28,7 +29,7 @@
 5. コマンドはすべてフォアグラウンドで実行し、終わるまで待ってから次へ進む。
 
 ## 作業ルール（厳守）
-- 変更してよいのは scope.allow の範囲（{{SCOPE}}）と、下の 2 つの断片ファイル（`changelog.d/{{ISSUE}}.md` と `dev-reports/module-reference/issue-{{ISSUE}}.md`）だけ。
+- 変更してよいのは scope.allow の範囲（このメッセージの先頭「実行契約」の「変更してよいのは次のパスのみ」の行に並ぶパス）と、下の 2 つの断片ファイル（`changelog.d/{{ISSUE}}.md` と `dev-reports/module-reference/issue-{{ISSUE}}.md`）だけ。
 - 見つけた別の不具合や重複は直さない。「本文に無い指摘」として報告する。
 {{TIER_RULE}}
 {{PROCESS_RULE}}
