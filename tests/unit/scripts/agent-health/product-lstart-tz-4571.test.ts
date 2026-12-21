@@ -1,0 +1,776 @@
+/**
+ * Issue #4571 (the time-zone part): the start time in the product check's ledger does not depend on the time zone,
+ * and the deadline guard leaves alone what it can show to be neither the supervisor nor another process.
+ *
+ * Before the fix `proc_lstart` printed `ps -o lstart` in the caller's time zone, and deadline-guard.sh read every
+ * record that did not match — another time zone, an empty record, a failed read — as "the supervisor is gone": it
+ * reclaimed a live supervisor's resources and published its result.
+ *
+ * Three tables (tests/helpers/table-test), held to product-lstart-tz-4571.oracle.ts: A (the guard and the
+ * supervisor of a ledger), B (reclaim_server, reclaim_runner), C (supervisor.lock: nothing changes). Then the
+ * reader itself (I1, I11), two ledgers on one day (A9), the real supervisor under one zone and the guard under
+ * another, and four mutants of the fix, each red on a named row.
+ *
+ * How the rows are made: the shell files run from a copy of this repository's (tree()), so a mutant goes through
+ * the same functions. Only the copy's `tsx` is a stub: it records what product_finalize was called with. A new
+ * record is what the copy's own proc_lstart prints under the writer's TZ; an old one is the string from before the
+ * fix, read by the test. A reused pid is a live process recorded with pid 1's start time. `ps` on PATH is a wrapper
+ * that counts, fails, or outlives the reads of the start time of one pid; everything else goes to the real ps.
+ *
+ * Safety: HOME (the lock's generation chain), the run directory, the locks and the sockets are all in one mkdtemp
+ * directory; every recorded pid is a process started here, and only those are signalled. They are started by a
+ * nursery(): a parent that waits for nobody, so a stopped one stays a zombie — its pid is not given to another
+ * process before the row ends, and proc_running never sees it vanish between its `kill -0` and its `ps`.
+ *
+ * Rows run a few at a time (ahead()): the file must stay under a minute.
+ *
+ * @vitest-environment node
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { deadPid } from '@tests/helpers/dead-pid';
+import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
+import { makeTempDir, removeTempDir } from '@tests/helpers/temp-dir';
+import { defineTableTest, type TableHandle, type TableRow } from '../../../helpers/table-test';
+import {
+  ZONES,
+  guardOracle,
+  lockOracle,
+  reclaimOracle,
+  type GuardOutcome,
+  type LockOutcome,
+  type ReclaimOutcome,
+} from './product-lstart-tz-4571.oracle';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+const DATE = '2026-10-06';
+const PRODUCT = 'scripts/agent-health/product';
+const LIB = `${PRODUCT}/lib.sh`;
+const GUARD = `${PRODUCT}/deadline-guard.sh`;
+/** Everything lib.sh and deadline-guard.sh load. */
+const TREE_FILES = [
+  LIB,
+  GUARD,
+  `${PRODUCT}/ledger.py`,
+  'scripts/uat/run-lock.sh',
+  'scripts/lib/port-pids.sh',
+  'scripts/lib/machine-lock.sh',
+  '.claude/skills/cmate-verify/scripts/verify-run.sh',
+];
+const REAL_PS = spawnSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+
+const TSX_STUB = `#!/bin/sh
+while [ $# -gt 1 ]; do
+  case "$1" in --run-id) run=$2 ;; --by) by=$2 ;; esac
+  shift
+done
+printf '%s' "$by" >"$CM_PRODUCT_PUBLISH_DIR/$run"
+`;
+
+const PS_WRAPPER = `#!/bin/sh
+case " $* " in
+  *" lstart= "*" \${FAKE_PS_PID:-none} "*)
+    echo read >>"$FAKE_PS_LOG"
+    case "$FAKE_PS_MODE" in
+      fails) exit 1 ;;
+      blank) echo '   '; exit 0 ;;
+      partial) echo 'Mon Dec 21 10:30:13 2026'; exit 1 ;;
+      ends)
+        kill -KILL "$FAKE_PS_PID"
+        while :; do
+          case "$('${REAL_PS}' -o stat= -p "$FAKE_PS_PID")" in '' | Z*) exit 1 ;; esac
+          sleep 0.05
+        done
+        ;;
+    esac
+    ;;
+esac
+exec '${REAL_PS}' "$@"
+`;
+
+let root = '';
+let product = '';
+let seq = 0;
+const open = new Set<() => Promise<void>>();
+const inFlight = new Set<Promise<unknown>>();
+
+beforeAll(() => {
+  // Physical: the guard resolves its base, and the paths are compared as text.
+  root = fs.realpathSync(makeTempDir('lstart-tz-4571-'));
+  for (const dir of ['bin', 'home', 'sock']) fs.mkdirSync(path.join(root, dir));
+  fs.writeFileSync(path.join(root, 'bin/ps'), PS_WRAPPER, { mode: 0o755 });
+  // The interpreter itself: a version manager's shim costs more than ledger.py, ten times a row.
+  const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(path.join(root, 'bin/python3'), `#!/bin/sh\nexec '${python}' "$@"\n`, { mode: 0o755 });
+  product = tree('product');
+});
+
+afterAll(async () => {
+  await Promise.allSettled([...inFlight]);
+  await Promise.all([...open].map((close) => close()));
+  removeTempDir(root);
+});
+
+/** A copy of the shell files, with one text replaced (a mutant). */
+function tree(name: string, change?: { file: string; from: string; to: string }): string {
+  const dir = path.join(root, `tree-${name}`);
+  for (const file of TREE_FILES) {
+    const to = path.join(dir, file);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    let text = fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
+    if (change?.file === file) {
+      expect(text.split(change.from).length - 1, `${name}: the text to change is in ${file} once`).toBe(1);
+      text = text.replace(change.from, () => change.to);
+    }
+    fs.writeFileSync(to, text);
+  }
+  fs.mkdirSync(path.join(dir, 'node_modules/.bin'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules/.bin/tsx'), TSX_STUB, { mode: 0o755 });
+  return dir;
+}
+
+interface Nursery {
+  pids: number[];
+  /** Stops one; it stays a zombie. */
+  end: (pid: number) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+/** Runs each command in the background (its own process group) under a parent that becomes a `sleep`. */
+async function nursery(commands: string[], extra: Record<string, string> = {}): Promise<Nursery> {
+  const script = [
+    'set -m',
+    ...commands.map((command) => `${command} </dev/null >/dev/null 2>&1 & echo $!`),
+    'echo ready',
+    'exec sleep 300',
+  ].join('\n');
+  const parent = spawn('bash', ['-c', script], { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'ignore'] });
+  const pids = await new Promise<number[]>((resolve, reject) => {
+    let out = '';
+    parent.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+      if (out.endsWith('ready\n')) resolve(out.split('\n').slice(0, -2).map(Number));
+    });
+    parent.once('close', () => reject(new Error(`the nursery ended: ${out}`)));
+  });
+  const kill = (pid: number): void => {
+    // Unreaped until the parent ends, so the pid is still this process's.
+    process.kill(pid, 'SIGKILL');
+  };
+  const end = async (pid: number): Promise<void> => {
+    kill(pid);
+    await until(() => !running(pid), `pid ${pid} to become a zombie`);
+  };
+  const close = async (): Promise<void> => {
+    open.delete(close);
+    pids.forEach(kill);
+    const closed = new Promise((resolve) => parent.once('exit', resolve));
+    parent.kill('SIGKILL');
+    await closed;
+  };
+  open.add(close);
+  return { pids, end, close };
+}
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + REAL_SHELL_SUBPROCESS_TIMEOUT_MS;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function running(pid: number): boolean {
+  const stat = spawnSync(REAL_PS, ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+  return stat !== '' && !stat.startsWith('Z');
+}
+
+interface Ran {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function envOf(extra: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    PATH: `${path.join(root, 'bin')}:${process.env.PATH ?? ''}`,
+    HOME: path.join(root, 'home'),
+    TMPDIR: root,
+    CM_PRODUCT_DATE: DATE,
+    CM_UAT_SOCK_BASE: path.join(root, 'sock'),
+    CM_RUN_LOCK_DIR: path.join(root, 'run.lock'),
+    CM_PRODUCT_STOP_WAIT_TENTHS: '100',
+    FAKE_PS_LOG: '/dev/null',
+    ...extra,
+  } as unknown as NodeJS.ProcessEnv;
+}
+
+function bash(args: string[], extra: Record<string, string>): Promise<Ran> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('bash', args, { cwd: REPO_ROOT, env: envOf(extra), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`bash ${args[0]} did not finish within ${REAL_SHELL_SUBPROCESS_TIMEOUT_MS}ms: ${stderr}`));
+    }, REAL_SHELL_SUBPROCESS_TIMEOUT_MS);
+    child.once('error', reject);
+    child.once('close', (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+/** What the tree's own writer records for each pid, each under its time zone. */
+async function newRecords(dir: string, of: Array<{ zone: string; pid: number }>): Promise<string[]> {
+  const script =
+    '. "$0"; while [ $# -gt 0 ]; do ( export TZ="$1"; printf "%s\\n" "$(proc_lstart "$2")" ); shift 2; done';
+  const ran = await bash(['-c', script, path.join(dir, LIB), ...of.flatMap(({ zone, pid }) => [zone, String(pid)])], {});
+  const lines = ran.stdout.split('\n').slice(0, -1);
+  if (lines.length !== of.length || lines.includes('')) throw new Error(`no start times: ${ran.stdout}${ran.stderr}`);
+  return lines;
+}
+
+/** The string of before the fix: `LC_ALL=C ps -o lstart=` in the writer's time zone. */
+function legacyRecord(zone: string, pid: number): string {
+  return spawnSync(REAL_PS, ['-o', 'lstart=', '-p', String(pid)], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', TZ: zone },
+  }).stdout.trim();
+}
+
+/** At most `size` of the jobs at once. */
+function limiter(size: number): <T>(job: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async (job) => {
+    if (active >= size) await new Promise<void>((resolve) => waiting.push(resolve));
+    else active++;
+    try {
+      return await job();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+/** A row's answer; asking for one starts the next few as well (with `-t`, only those few run besides). */
+function ahead<O>(rows: () => TableRow[], size: number, job: (row: TableRow) => Promise<O>): (row: TableRow) => Promise<O> {
+  const limit = limiter(size);
+  const answers = new Map<TableRow, Promise<O>>();
+  const ask = (row: TableRow): Promise<O> => {
+    let answer = answers.get(row);
+    if (!answer) {
+      answer = limit(() => job(row));
+      answers.set(row, answer);
+      inFlight.add(answer);
+      // The row that asks sees the failure; one started ahead must not be an unhandled rejection.
+      answer.catch(() => undefined);
+    }
+    return answer;
+  };
+  return (row) => {
+    const all = rows();
+    const at = all.indexOf(row);
+    for (const next of all.slice(at, at + 2 * size)) void ask(next);
+    return ask(row);
+  };
+}
+
+// ------------------------------------------------------------------ table A
+
+interface Run {
+  id: string;
+  supervisorPid: number;
+  supervisorLstart: string;
+  runner: { pid: number; lstart: string };
+}
+
+interface Bench {
+  base: string;
+  publish: string;
+}
+
+function bench(runs: Run[]): Bench {
+  const base = path.join(root, `b${++seq}`);
+  const publish = path.join(base, 'publish');
+  fs.mkdirSync(path.join(base, 'ledger'), { recursive: true });
+  fs.mkdirSync(publish);
+  for (const run of runs) {
+    const runDir = path.join(base, 'runs', run.id);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, 'run.state'), `date=${DATE}\nrun_id=${run.id}\n`);
+    fs.writeFileSync(
+      path.join(base, 'ledger', `${run.id}.json`),
+      JSON.stringify({
+        runId: run.id,
+        date: DATE,
+        runDir,
+        status: 'open',
+        supervisorPid: String(run.supervisorPid),
+        supervisorLstart: run.supervisorLstart,
+        reclaimedRuns: [],
+        unknownElsewhere: [],
+        resources: [
+          {
+            id: 'runner',
+            kind: 'runner',
+            state: 'acquired',
+            pid: String(run.runner.pid),
+            pgid: String(run.runner.pid),
+            lstart: run.runner.lstart,
+          },
+        ],
+      })
+    );
+  }
+  return { base, publish };
+}
+
+const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+function guard(dir: string, at: Bench, zone: string, when: string, extra: Record<string, string> = {}): Promise<Ran> {
+  return bash([path.join(dir, GUARD)], {
+    TZ: zone,
+    CM_PRODUCT_RUN_DIR: at.base,
+    CM_PRODUCT_PUBLISH_DIR: at.publish,
+    CM_PRODUCT_FINAL_AT: `@${nowSec() + (when === 'before' ? 3600 : -1)}`,
+    ...extra,
+  });
+}
+
+function files(at: Bench, id: string): string {
+  return JSON.stringify([
+    fs.readFileSync(path.join(at.base, 'ledger', `${id}.json`), 'utf8'),
+    fs.readFileSync(path.join(at.base, 'runs', id, 'run.state'), 'utf8'),
+    fs.readdirSync(at.publish).filter((name) => name === id),
+  ]);
+}
+
+function saidOf(stderr: string, id: string, pid: number): GuardOutcome['says'] {
+  const held = new RegExp(`run ${id}: held \\((legacy-record|empty-record|unreadable)\\): .*pid ${pid}\\b.*ps -o `).exec(stderr);
+  if (held) return `held:${held[1]}` as GuardOutcome['says'];
+  if (/ held /.test(stderr)) throw new Error(`a held line without its run id, reason, pid or what to look at: ${stderr}`);
+  if (stderr.includes(`run ${id}: its supervisor (pid ${pid}) is alive and within its deadline`)) return 'within-deadline';
+  if (stderr.includes(`run ${id}: its supervisor (pid ${pid}) is alive past the deadline`)) return 'stopping';
+  return 'nothing';
+}
+
+async function observeGuard(dir: string, row: TableRow): Promise<GuardOutcome> {
+  const [writer, reader, target] = [row.writer as string, row.reader as string, row.target as string];
+  const own = await nursery(['sleep 300', 'sleep 300']);
+  const [child, runner] = own.pids;
+  try {
+    // Pid 1 is only read, for a start time that is not this process's.
+    const recorded = target === 'reused' ? 1 : child;
+    const [fresh, runnerLstart] = await newRecords(dir, [
+      { zone: writer, pid: recorded },
+      { zone: reader, pid: runner },
+    ]);
+    const lstart = row.record === 'new' ? fresh : row.record === 'legacy' ? legacyRecord(writer, recorded) : '';
+    if (target === 'zombie') await own.end(child);
+    const pid = target === 'gone' ? deadPid() : child;
+
+    const id = 'run-a';
+    const at = bench([{ id, supervisorPid: pid, supervisorLstart: lstart, runner: { pid: runner, lstart: runnerLstart } }]);
+    const log = path.join(at.base, 'reads');
+    fs.writeFileSync(log, '');
+    const before = files(at, id);
+    const ran = await guard(dir, at, reader, row.when as string, {
+      FAKE_PS_PID: String(pid),
+      FAKE_PS_MODE: row.ps as string,
+      FAKE_PS_LOG: log,
+    });
+    const ledger = JSON.parse(fs.readFileSync(path.join(at.base, 'ledger', `${id}.json`), 'utf8'));
+    const published = path.join(at.publish, id);
+    const runnerAlive = running(runner);
+    return {
+      exit: ran.status ?? -1,
+      supervisor: running(pid) ? 'alive' : 'dead',
+      ledger: ledger.status,
+      runner: ledger.resources[0].state,
+      runnerProcess: runnerAlive ? 'alive' : 'dead',
+      published: fs.existsSync(published) ? (fs.readFileSync(published, 'utf8') as 'deadline-guard') : 'no',
+      says: saidOf(ran.stderr, id, pid),
+      untouched: runnerAlive && files(at, id) === before,
+      reads: fs.readFileSync(log, 'utf8').split('\n').length - 1,
+    };
+  } finally {
+    await own.close();
+  }
+}
+
+const tableA: TableHandle = defineTableTest<GuardOutcome>({
+  name: 'Issue #4571 table A: the deadline guard and the supervisor of a ledger',
+  axes: {
+    record: { values: ['new', 'legacy', 'empty'], neutral: 'new' },
+    writer: { values: ZONES, neutral: 'UTC0' },
+    reader: { values: ZONES, neutral: 'UTC0' },
+    target: { values: ['supervisor', 'gone', 'zombie', 'reused'], neutral: 'supervisor' },
+    ps: { values: ['reads', 'fails', 'ends'], neutral: 'reads' },
+    when: { values: ['before', 'after'], neutral: 'after' },
+  },
+  exclude: [
+    { when: (r) => r.record === 'empty' && r.writer !== 'UTC0', reason: 'an empty record has no time zone of its writer' },
+    { when: (r) => r.record === 'empty' && r.target === 'reused', reason: 'an empty record says nothing a reused pid could differ from (A4)' },
+    { when: (r) => r.record === 'empty' && r.ps !== 'reads', reason: 'an empty record is not compared, so nothing is read' },
+    { when: (r) => r.target !== 'supervisor' && r.ps !== 'reads', reason: 'gone and zombie are not read; a failed read of a reused pid is A5' },
+    { when: (r) => r.target !== 'supervisor' && r.when === 'before', reason: 'the deadline is asked only of a supervisor; held before it is in A3, A4 and A5' },
+    { when: (r) => r.ps === 'ends' && r.writer !== r.reader, reason: 'nothing is compared once the read failed (A5 runs every pair)' },
+  ],
+  oracle: guardOracle,
+  run: (row) => askA(row),
+});
+const askA = ahead(() => tableA.rows, 8, (row) => observeGuard(product, row));
+
+// ------------------------------------------------------------------ table B
+
+const cellOf = (row: TableRow): string => [row.kind, row.record, row.target].join('-');
+const pairOf = (row: TableRow): string => `${row.writer} ${row.reader}`;
+
+/** One ledger per pair of time zones, holding every resource of the pair; one reclaim_ledger over it. */
+async function reclaimPair(cells: TableRow[]): Promise<Map<string, ReclaimOutcome>> {
+  const { writer, reader } = cells[0] as { writer: string; reader: string };
+  const base = path.join(root, `b${++seq}`);
+  fs.mkdirSync(base);
+  const gone = deadPid();
+  const dbOf = (row: TableRow): string => path.join(base, `${cellOf(row)}.db`);
+  const alive = cells.filter((row) => row.target !== 'gone');
+  // node: macOS hides the environment of its own binaries (`sleep`) from ps.
+  const own = await nursery(
+    alive.map((row) =>
+      row.kind === 'server' ? `CM_DB_PATH='${dbOf(row)}' '${process.execPath}' -e 'setInterval(() => {}, 1 << 30)'` : 'sleep 300'
+    )
+  );
+  try {
+    const made = cells.map((row) => ({ row, db: dbOf(row), pid: row.target === 'gone' ? gone : own.pids[alive.indexOf(row)] }));
+    const servers = made.filter(({ row }) => row.kind === 'server' && row.target !== 'gone');
+    await until(() => {
+      const seen = spawnSync(REAL_PS, ['eww', '-o', 'command=', '-p', servers.map(({ pid }) => pid).join(',')], { encoding: 'utf8' }).stdout;
+      return servers.every(({ db }) => seen.includes(`CM_DB_PATH=${db}`));
+    }, 'the servers to show their environment');
+    const recordedPid = (cell: (typeof made)[number]): number => (cell.row.target === 'recorded' ? cell.pid : 1);
+    const fresh = await newRecords(product, made.map((cell) => ({ zone: writer, pid: recordedPid(cell) })));
+    const file = path.join(base, 'ledger.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        runId: 'run-b',
+        resources: made.map((cell, i) => ({
+          id: cellOf(cell.row),
+          kind: cell.row.kind,
+          state: 'acquired',
+          pid: String(cell.pid),
+          pgid: String(cell.pid),
+          db: cell.db,
+          lstart:
+            cell.row.record === 'new' ? fresh[i] : cell.row.record === 'legacy' ? legacyRecord(writer, recordedPid(cell)) : '',
+        })),
+      })
+    );
+    const ran = await bash(['-c', '. "$0"; reclaim_ledger "$1"', path.join(product, LIB), file], { TZ: reader });
+    const ledger = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      resources: Array<{ id: string; state: ReclaimOutcome['state']; note?: string }>;
+    };
+    return new Map(
+      made.map((cell, i) => {
+        const { id, state, note = ran.stderr } = ledger.resources[i];
+        return [
+          id,
+          {
+            state,
+            note: note.replace(/^pid \d+ /, '') as ReclaimOutcome['note'],
+            process: running(cell.pid) ? 'alive' : 'dead',
+          },
+        ];
+      })
+    );
+  } finally {
+    await own.close();
+  }
+}
+
+const tableB: TableHandle = defineTableTest<ReclaimOutcome>({
+  name: 'Issue #4571 table B: reclaim_server and reclaim_runner',
+  axes: {
+    writer: { values: ZONES, neutral: 'UTC0' },
+    reader: { values: ZONES, neutral: 'UTC0' },
+    kind: {
+      values: ['server', 'runner'],
+      neutral: 'server',
+      alike: [{ value: 'runner', reason: 'both kinds judge the start time by the same proc_matches' }],
+    },
+    record: { values: ['new', 'legacy', 'empty'], neutral: 'new' },
+    target: { values: ['recorded', 'reused', 'gone'], neutral: 'recorded' },
+  },
+  exclude: [
+    { when: (r) => r.record === 'empty' && r.writer !== 'UTC0', reason: 'an empty record has no time zone of its writer' },
+    { when: (r) => r.record === 'empty' && r.target === 'reused', reason: 'an empty record says nothing a reused pid could differ from' },
+  ],
+  oracle: reclaimOracle,
+  run: async (row) => {
+    const cells = tableB.rows.filter((other) => pairOf(other) === pairOf(row));
+    return (await askPair(cells[0])).get(cellOf(row))!;
+  },
+});
+const askPair = ahead(
+  () => tableB.rows.filter((row, i, all) => all.findIndex((other) => pairOf(other) === pairOf(row)) === i),
+  3,
+  (first) => reclaimPair(tableB.rows.filter((row) => pairOf(row) === pairOf(first)))
+);
+
+// ------------------------------------------------------------------ table C
+
+/**
+ * machine_lock_pid_identity reads the clock around its `ps` calls and answers unknown:etime:ECLOCK when they are a
+ * second apart (whole seconds where date has no %N): pinned inside that one function, as in
+ * supervisor-lock-machine-lock-4288.test.ts.
+ */
+const PIN_CLOCK = `eval "orig_$(declare -f lock_now_ms)"
+eval "orig_$(declare -f machine_lock_pid_identity)"
+machine_lock_pid_identity() { local t rc; t=$(orig_lock_now_ms); lock_now_ms() { echo "$t"; }; orig_machine_lock_pid_identity "$@"; rc=$?; lock_now_ms() { orig_lock_now_ms; }; return $rc; }
+`;
+
+async function observeLock(row: TableRow): Promise<LockOutcome> {
+  const [writer, reader] = [row.writer as string, row.reader as string];
+  const base = path.join(root, `b${++seq}`);
+  fs.mkdirSync(base);
+  const own = await nursery(
+    [`bash -c '. "$0"; PRODUCT_BASE=$1; product_lock_acquire supervisor && : >"$1/held"; while :; do sleep 0.5; done' '${path.join(product, LIB)}' '${base}'`, 'sleep 300'],
+    { TZ: writer }
+  );
+  const [holder, reused] = own.pids;
+  try {
+    await until(() => fs.existsSync(path.join(base, 'held')), 'the holder to take the lock');
+    const owner = path.join(base, 'supervisor.lock/owner');
+    const text = fs.readFileSync(owner, 'utf8');
+    const line = /^lstart=(.*)$/m.exec(text)?.[1];
+
+    // The record under test, on its own lock path.
+    const copy = path.join(root, `b${++seq}`);
+    fs.mkdirSync(path.join(copy, 'supervisor.lock'), { recursive: true });
+    let record = text;
+    if (row.target === 'reused') {
+      record = record
+        .replace(/^pid=.*$/m, `pid=${reused}`)
+        .replace(/^lstart=.*$/m, `lstart=${legacyRecord(writer, 1)}`)
+        .replace(/^started_at=.*$/m, `started_at=${new Date(Date.now() - 3_600_000).toISOString().slice(0, 19)}Z`);
+    }
+    if (row.startedAt === 'no') record = record.replace(/^started_at=.*\n/m, '');
+    fs.writeFileSync(path.join(copy, 'supervisor.lock/owner'), record);
+
+    const field = (key: string): string => new RegExp(`^${key}=(.*)$`, 'm').exec(record)?.[1] ?? '';
+    const script = `. "$0"; PRODUCT_BASE=$1
+${PIN_CLOCK}machine_lock_pid_identity "$2" "$3" "$(machine_lock_epoch_ms "$4")"
+product_lock_recover_only; echo "$PRODUCT_LOCK_RESULT"`;
+    const ran = await bash(
+      ['-c', script, path.join(product, LIB), copy, field('pid'), field('lstart'), field('started_at')],
+      { TZ: reader }
+    );
+    const [identity, lock] = ran.stdout.trim().split('\n');
+    expect(fs.existsSync(path.join(copy, 'supervisor.lock/owner')), ran.stderr).toBe(lock === 'kept');
+    return {
+      identity: identity as LockOutcome['identity'],
+      lock: lock as LockOutcome['lock'],
+      written: (line === legacyRecord(writer, holder) ? 'local' : line) as 'local',
+    };
+  } finally {
+    await own.close();
+  }
+}
+
+const tableC: TableHandle = defineTableTest<LockOutcome>({
+  name: 'Issue #4571 table C: the record of supervisor.lock stays as it was',
+  axes: {
+    startedAt: { values: ['yes', 'no'], neutral: 'yes' },
+    writer: { values: ZONES, neutral: 'UTC0' },
+    reader: { values: ZONES, neutral: 'UTC0' },
+    target: { values: ['holder', 'reused'], neutral: 'holder' },
+  },
+  oracle: lockOracle,
+  run: (row) => askC(row),
+});
+const askC = ahead(() => tableC.rows, 8, observeLock);
+
+// ------------------------------------------------------------------ the reader itself
+
+describe('Issue #4571: proc_lstart', () => {
+  const read = async (zone: string, mode: string, body = 'proc_lstart "$1"'): Promise<string> => {
+    const own = await nursery(['sleep 300']);
+    const [pid] = own.pids;
+    try {
+      const ran = await bash(['-c', `. "$0"; ${body}`, path.join(product, LIB), String(pid)], {
+        TZ: zone,
+        FAKE_PS_PID: String(pid),
+        FAKE_PS_MODE: mode,
+      });
+      return ran.stdout.replace(legacyRecord('UTC0', pid), '<utc>');
+    } finally {
+      await own.close();
+    }
+  };
+
+  it.each(ZONES)('prints the UTC time behind the mark under TZ=%s', async (zone) => {
+    expect(await read(zone, 'reads')).toBe('UTC0 <utc>\n');
+  });
+
+  it.each(['fails', 'blank', 'partial'])('prints nothing, not the mark alone, when ps %s (I1)', async (mode) => {
+    expect(await read('Asia/Tokyo', mode)).toBe('');
+  });
+
+  it('keeps UTC0 to the one ps: the shell and its date stay in their own time zone (I11)', async () => {
+    expect(await read('Asia/Tokyo', 'reads', 'proc_lstart "$1" >/dev/null; echo "$TZ $(date +%z)"')).toBe('Asia/Tokyo +0900\n');
+  });
+});
+
+// ------------------------------------------------------------------ two ledgers on one day
+
+describe('Issue #4571 A9: a held ledger and the next one of the day', () => {
+  /** run-1 is held (an empty record); run-2's supervisor is gone, or alive and matching. */
+  async function twoLedgers(second: 'gone' | 'alive', when: string) {
+    const own = await nursery(['sleep 300', 'sleep 300', 'sleep 300', 'sleep 300']);
+    const [held, next, runner1, runner2] = own.pids;
+    try {
+      const [nextLstart, lstart1, lstart2] = await newRecords(
+        product,
+        [next, runner1, runner2].map((pid) => ({ zone: 'UTC0', pid }))
+      );
+      if (second === 'gone') await own.end(next);
+      const at = bench([
+        { id: 'run-1', supervisorPid: held, supervisorLstart: '', runner: { pid: runner1, lstart: lstart1 } },
+        { id: 'run-2', supervisorPid: next, supervisorLstart: nextLstart, runner: { pid: runner2, lstart: lstart2 } },
+      ]);
+      const before = [files(at, 'run-1'), files(at, 'run-2')];
+      const ran = await guard(product, at, 'UTC0', when);
+      return {
+        exit: ran.status,
+        says: saidOf(ran.stderr, 'run-1', held),
+        first: files(at, 'run-1') === before[0] && running(held) && running(runner1),
+        second: files(at, 'run-2') === before[1] && running(runner2),
+        published: fs.readdirSync(at.publish),
+      };
+    } finally {
+      await own.close();
+    }
+  }
+
+  it.each(['before', 'after'])('%s the deadline: the next ledger is reclaimed, the exit stays 1', async (when) => {
+    expect(await twoLedgers('gone', when)).toEqual({
+      exit: 1,
+      says: 'held:empty-record',
+      first: true,
+      second: false,
+      published: ['run-2'],
+    });
+  });
+
+  it('a supervisor within its deadline after a held ledger does not turn the exit into 75', async () => {
+    expect(await twoLedgers('alive', 'before')).toEqual({
+      exit: 1,
+      says: 'held:empty-record',
+      first: true,
+      second: true,
+      published: [],
+    });
+  });
+});
+
+// ------------------------------------------------------------------ the real files, end to end
+
+it('Issue #4571: a real supervisor under Asia/Tokyo and the guard under UTC0 agree (nothing copied, nothing stubbed)', async () => {
+  const at = { base: path.join(root, 'real'), publish: path.join(root, 'real-publish') };
+  fs.mkdirSync(at.publish);
+  const own = await nursery([`bash '${path.join(REPO_ROOT, PRODUCT, 'supervisor.sh')}'`], {
+    TZ: 'Asia/Tokyo',
+    CM_PRODUCT_RUN_DIR: at.base,
+    CM_PRODUCT_PUBLISH_DIR: at.publish,
+    CM_PRODUCT_SHA: 'abcdef1234567',
+    CM_PRODUCT_TEST_PAUSE_AT: 'reclaim',
+    CM_PRODUCT_LATE_START: `@${nowSec() - 60}`,
+    CM_PRODUCT_STOP_AT: `@${nowSec() + 3600}`,
+  });
+  const [supervisor] = own.pids;
+  try {
+    await until(() => fs.existsSync(path.join(at.base, 'paused-reclaim')), 'the supervisor to reach its checkpoint');
+    const early = await guard(REPO_ROOT, at, 'UTC0', 'before');
+    expect(early.status, early.stderr).toBe(75);
+    expect(running(supervisor)).toBe(true);
+    expect(fs.readdirSync(at.publish)).toEqual([]);
+
+    const late = await guard(REPO_ROOT, at, 'UTC0', 'after');
+    expect(late.status, late.stderr).toBe(0);
+    expect(running(supervisor)).toBe(false);
+    const result = JSON.parse(fs.readFileSync(path.join(at.publish, `product-${DATE}.json`), 'utf8'));
+    expect(result.reclaim.by).toBe('deadline-guard');
+  } finally {
+    await own.close();
+  }
+});
+
+// ------------------------------------------------------------------ mutants
+
+describe('Issue #4571: each part of the fix is held by a named row', () => {
+  const row = (over: TableRow): TableRow => ({
+    record: 'new',
+    writer: 'Asia/Tokyo',
+    reader: 'UTC0',
+    target: 'supervisor',
+    ps: 'reads',
+    when: 'after',
+    ...over,
+  });
+  /** A live supervisor whose resources were reclaimed and whose result was published: the defect. */
+  const TAKEN = { supervisor: 'alive', ledger: 'closed', runnerProcess: 'dead', published: 'deadline-guard' };
+
+  it.each([
+    {
+      name: 'the ledger time read without TZ=UTC0',
+      file: LIB,
+      from: 'LC_ALL=C TZ=UTC0 ps',
+      to: 'LC_ALL=C ps',
+      red: 'A1',
+      at: row({}),
+      observed: TAKEN,
+    },
+    {
+      name: 'held turned into a reclaim',
+      file: GUARD,
+      from: 'continue # held',
+      to: ': # held',
+      red: 'A3',
+      at: row({ record: 'legacy' }),
+      observed: TAKEN,
+    },
+    {
+      name: 'an old record that differs read as another process',
+      file: GUARD,
+      from: 'elif proc_lstart_marked "$sup_lstart"; then',
+      to: 'elif true; then',
+      red: 'A3',
+      at: row({ record: 'legacy' }),
+      observed: TAKEN,
+    },
+    {
+      name: 'no second look after a failed read',
+      file: GUARD,
+      from: 'proc_running "$sup_pid" || sup_is=gone',
+      to: ':',
+      red: 'A5b',
+      at: row({ writer: 'UTC0', ps: 'ends' }),
+      observed: { exit: 1, supervisor: 'dead', ledger: 'open', published: 'no', says: 'held:unreadable' },
+    },
+  ])('$name: $red is red', async ({ name, file, from, to, at, observed }) => {
+    expect(tableA.rows).toContainEqual(at);
+    const seen = await observeGuard(tree(`mutant-${name.replace(/\W+/g, '-')}`, { file, from, to }), at);
+    expect(seen).not.toEqual(guardOracle(at));
+    expect(seen).toMatchObject(observed);
+  });
+});
