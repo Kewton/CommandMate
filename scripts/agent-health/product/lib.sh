@@ -8,7 +8,7 @@
 # Reclaim stops a resource only after checking it is the one the ledger
 # recorded, resource by resource:
 #
-#   server  pid, its start time (`ps -o lstart`), and CM_DB_PATH in its own
+#   server  pid, its start time (proc_lstart, in UTC), and CM_DB_PATH in its own
 #           environment; a `planned` one is looked up by CM_DB_PATH (the run
 #           dir holds the run id)
 #   tmux    the socket path the ledger recorded and its owner's uid; a
@@ -72,9 +72,83 @@ product_deadline() {
 
 # ------------------------------------------------------------- processes
 
-# In the C locale: the supervisor (launchd) and the guard must print it alike.
+# In front of every start time read in UTC. A record without it is an older version's, in the local time of
+# whoever wrote it (Issue #4571).
+PROC_LSTART_MARK='UTC0 '
+
+# proc_lstart <pid> — the start time as the ledger records it: in the C locale and in UTC, behind the mark, so
+# that the supervisor (launchd) and the guard print it alike whatever their time zones. Nothing at all, not the
+# mark alone, when ps fails or prints nothing.
 proc_lstart() {
+    local out
+    out=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null) || return 0
+    out=$(printf '%s\n' "$out" | sed 's/^ *//;s/ *$//')
+    [ -z "$out" ] || printf '%s%s\n' "$PROC_LSTART_MARK" "$out"
+}
+
+# proc_lstart_local <pid> — in the caller's time zone, no mark: what supervisor.lock's owner records (its reader,
+# machine_lock_pid_identity, compares that form). The ledger does not use it.
+proc_lstart_local() {
     LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'
+}
+
+# proc_lstart_legacy <pid> — the same form, for a ledger record without the mark: nothing when ps fails, even
+# when it printed a time.
+proc_lstart_legacy() {
+    local out
+    out=$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null) || return 0
+    printf '%s\n' "$out" | sed 's/^ *//;s/ *$//'
+}
+
+# proc_lstart_marked <recorded start time> — it has the mark; what follows may still be no start time.
+proc_lstart_marked() {
+    case "$1" in
+        "$PROC_LSTART_MARK"*) return 0 ;;
+    esac
+    return 1
+}
+
+# proc_lstart_shaped <start time> — the mark and a text ps can print behind it: `Www Mmm [ d]d hh:mm:ss yyyy`,
+# every field within its range (a second may be 60). The calendar is not asked: a record that changed into
+# another text of this form (Feb 30, another weekday) is read as another process's start time.
+proc_lstart_shaped() {
+    # Listed, not a range: in some UTF-8 locales [0-9] takes full-width digits too.
+    local at=${1#"$PROC_LSTART_MARK"} d='[0123456789]'
+    [ "$at" != "$1" ] || return 1
+    case "$at" in
+        Sun\ * | Mon\ * | Tue\ * | Wed\ * | Thu\ * | Fri\ * | Sat\ *) at=${at#????} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        Jan\ * | Feb\ * | Mar\ * | Apr\ * | May\ * | Jun\ * | Jul\ * | Aug\ * | Sep\ * | Oct\ * | Nov\ * | Dec\ *) at=${at#????} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        \ [123456789]\ * | [12]$d\ * | 3[01]\ *) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [01]$d:* | 2[0123]:*) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [012345]$d:*) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    case "$at" in
+        [012345]$d\ * | 60\ *) at=${at#???} ;;
+        *) return 1 ;;
+    esac
+    # shellcheck disable=SC2254 # $d is a pattern
+    case "$at" in
+        $d$d$d$d) return 0 ;;
+    esac
+    return 1
+}
+
+# proc_lstart_like <recorded start time> <pid> — the pid's start time now, in the form of the record.
+proc_lstart_like() {
+    if proc_lstart_marked "$1"; then proc_lstart "$2"; else proc_lstart_legacy "$2"; fi
 }
 
 proc_pgid() {
@@ -90,9 +164,20 @@ proc_running() {
     return 0
 }
 
-# proc_matches <pid> <lstart> — the pid is alive and started at <lstart>.
+# proc_matches <pid> <lstart> [<read>] — the pid is alive and started at <lstart>. With <read>, the start time
+# the caller has just read under the running pid (proc_lstart_like), only that is compared: nothing is read again.
+# False does not mean another process: the record may be empty or an older one, or the read may have failed.
 proc_matches() {
-    proc_running "$1" && [ -n "$2" ] && [ "$(proc_lstart "$1")" = "$2" ]
+    [ -n "$2" ] || return 1
+    if [ $# -ge 3 ]; then
+        [ "$3" = "$2" ]
+    elif ! proc_running "$1"; then
+        return 1
+    elif proc_lstart_marked "$2"; then
+        [ "$(proc_lstart "$1")" = "$2" ]
+    else
+        [ "$(proc_lstart_legacy "$1")" = "$2" ]
+    fi
 }
 
 # stop_and_wait <pid> [group] — TERM, then KILL; 0 when it is gone.
@@ -290,7 +375,7 @@ product_lock_acquire() {
     fi
     dir=$(product_lock_dir)
     product_lock_setup
-    lstart=$(proc_lstart $$)
+    lstart=$(proc_lstart_local $$)
     LOCK_OWNER_EXTRA=$(printf 'label=%s\nlstart=%s' "$1" "$lstart")
     if lock_acquire_path "$dir" "$(product_lock_queue_dir)" 0; then
         PRODUCT_LOCK_RESULT=acquired

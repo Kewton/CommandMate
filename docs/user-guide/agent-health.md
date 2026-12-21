@@ -785,13 +785,14 @@ orchestrate が途中で止まった日でも、手で実行すればその時�
   - 後始末: `run-server.sh down` の後、その run の台帳を回収する
   - 確定: 実行の結果を `CM_PRODUCT_PUBLISH_DIR`（既定 `/Users/Shared/commandmate-check`）の `product-<date>.json` に公開する
 - **台帳** `$CM_PRODUCT_RUN_DIR/ledger/<run id>.json`（一時ファイル → `rename`）。資源を作る**前に** `planned`、作った直後に
-  `acquired`（pid・起動時刻 `ps -o lstart`・識別の情報）を書く。本人確認は、サーバー = pid・起動時刻・環境の `CM_DB_PATH`、
+  `acquired`（pid・起動時刻 `ps -o lstart`（UTC で読み、先頭に印 `UTC0` を付ける）・識別の情報）を書く。本人確認は、サーバー = pid・起動時刻・環境の `CM_DB_PATH`、
   私設 tmux = ソケットのパスとその持ち主の uid、実行役 = pid・起動時刻・プロセスグループ。`planned` だけの資源は run id を含む名前
   （run のディレクトリの `CM_DB_PATH`、ソケットのディレクトリの `run-dir`、実行役の引数 `cmcheck-product-stage-<run id>`）で探す。
   合わないものは止めず `unknown` にし、その日は実行しない（pid の再利用で別のプロセスを止めない）
 - **期限の番人** `scripts/agent-health/product/deadline-guard.sh`: 監督役が生きていてもいなくても、その日の閉じていない台帳を回収し、
   結果を `reclaim.by = deadline-guard` で公開する。期限（既定 07:50）を過ぎて生きている監督役は、台帳の pid と起動時刻が合えば止める。
-  期限の前なら何もしない（exit 75）
+  期限の前なら何もしない（exit 75）。動いている pid が監督役とも別のプロセスとも確かめられない時（起動時刻が空・読めない・
+  印の後ろが壊れている・印の無い旧い記録と合わない）や、pid が居るか判らない時（止めた後も）は、期限の前でも後でも、止めず・回収せず・結果を出さずに残し、理由と見る所をログに出して exit 1
 - **実行の結果**（`src/lib/agent-health/product-result.ts`）: 日付・run id・SHA・開始と終了・段ごとの結果・後始末・回収・`late-start`・
   利用量。認証の情報・プロンプトの本文・返答は載せない。公開は原子的（一時ファイル → `rename`）、`0644`、書き出し先や
   ファイルが symlink なら拒否

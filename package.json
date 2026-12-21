@@ -47,7 +47,7 @@
     "release-notes/"
   ],
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "NODE_ENV=development tsx server.ts",
     "build": "NODE_ENV=production next build",
     "build:cli": "tsc --project tsconfig.cli.json",
     "build:server": "tsc --project tsconfig.server.json && tsc-alias -p tsconfig.server.json",
