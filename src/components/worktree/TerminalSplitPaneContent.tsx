@@ -930,12 +930,14 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
         disableAutoFollow={disableAutoFollow}
         compactTuiLayoutPadding={compactTuiLayoutPadding}
         preservePaintedPanelRows={preservePaintedPanelRows}
+        splitIndex={splitIndex}
       />
     )),
     [
       startingGate.noticeVisible,
       startingGate.revealTerminal,
       startingGate.startingSince,
+      splitIndex,
       cliToolId,
       terminal.output,
       terminal.isRunning,

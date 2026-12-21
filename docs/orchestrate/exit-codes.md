@@ -60,8 +60,8 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
   `(has runners/health/idle)` が付いていたら、後の PR でコマンドを動かす鍵が入っている。置いた人に、その鍵が意図したものか必ず確かめる。`- resource.yaml` は task の初めに在った設定が消えたもの（添え行は初めの sha）で、違反として扱う。既に在る `resource.yaml` の書き換えは、env-clean が名前しか比べないので数えない。書き換えがあれば `    · ~ resource.yaml changed during the task (sha256 <前> → <後>)` の行で見えるだけ（判定は clean のまま。pass のときは wait-verify の記録には載らない）。設定は、なるべく task の無いときに置く。
 
   **外部要因の候補の表示**（#4148）: 2026-11-04 の run では `~/.s185h-operator-tests` が 1 件増えただけで、13:45 以降の検証の `env-clean` が worktree を問わず不合格になった。
-  `wait-verify.mjs` は env-clean が挙げた項目を `verify` の記録に `env-clean-items=<probe>:<+|-><名前>` と残し（`[self]` と免除された task session は除く。名前の空白・カンマ・`=`・`%` は記録の中だけ `%20` のように書く。#4162）、同じ項目を別の Issue／work item の検証でも見たら、
-  `env-clean: <項目> in #4132, #4133 — candidate for an outside cause` と出す。`run-log.mjs status` も同じ行を出す（`--json` は `envCleanShared`）。
+  `wait-verify.mjs` は env-clean が挙げた項目を `verify` の記録に `env-clean-items-enc=<probe>:<+|-><名前>` と残し（`[self]` と免除された task session は除く。名前の空白・カンマ・`=`・`%` は記録の中だけ `%20` のように書く。#4162）、同じ項目を別の Issue／work item の検証でも見たら、
+  `env-clean: <項目> in #4132, #4133 — candidate for an outside cause` と出す。`run-log.mjs status` も同じ行を出す（`--json` は `envCleanShared`）。前の鍵 `env-clean-items=`（#4162 からこの変更まで）の記録は書かれたまま読み、復号しない（この間の記録では `%20` のまま表示される。#4172）。
   **候補は裁定ではない。** 並行するワーカーのテストが同じ名前を作ることもあるので、帰属は下の 3 つで確かめる。作成元の特定は別の作業で、ここでは `$HOME` の項目を調べない・消さない。
 
   帰属は次の 3 つで確かめる:

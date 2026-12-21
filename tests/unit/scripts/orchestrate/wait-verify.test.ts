@@ -2121,7 +2121,7 @@ describe('env-clean items across workers (#4148)', () => {
     appendRecord(runDir, '3477', { issue: 3478, stage: 'verify', result: 'fail', head: HEAD_A, note: OTHER_NOTE });
     const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyLog: ENV_LOG, verifyExit: 20 });
     expect(main(argv(), h.deps)).toBe(20);
-    expect(records().at(-1)?.note).toContain('env-clean-items=home-entries:+.s185h-operator-tests');
+    expect(records().at(-1)?.note).toContain('env-clean-items-enc=home-entries:+.s185h-operator-tests');
     expect(h.out.join('\n')).toContain('env-clean: home-entries:+.s185h-operator-tests in #3478, #3477 — candidate for an outside cause');
   });
 
@@ -2132,5 +2132,6 @@ describe('env-clean items across workers (#4148)', () => {
     const clean = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv(), clean.deps)).toBe(0);
     expect(records().at(-1)?.note).not.toContain('env-clean-items=');
+    expect(records().at(-1)?.note).not.toContain('env-clean-items-enc=');
   });
 });

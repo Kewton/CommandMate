@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
+import { PHASE_PRODUCTION_BUILD } from 'next/constants';
 import { writeConfigurationDefaults } from 'next/dist/lib/typescript/writeConfigurationDefaults';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -27,7 +28,10 @@ interface NextConfigWithTypescript {
 }
 
 function repoNextConfig(): NextConfigWithTypescript {
-  return requireRepo('./next.config.js') as NextConfigWithTypescript;
+  const loadConfig = requireRepo('./next.config.js') as (
+    phase: string,
+  ) => NextConfigWithTypescript;
+  return loadConfig(PHASE_PRODUCTION_BUILD);
 }
 
 function nextConfigViolations(config: NextConfigWithTypescript): string[] {
