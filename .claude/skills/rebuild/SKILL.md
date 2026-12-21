@@ -74,13 +74,15 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 **ポート指定なしの場合:**
 ```bash
-cd {TARGET_DIR} && ./scripts/stop.sh && ./scripts/build-and-start.sh --daemon
+cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/check-live-checkout.sh --except-port auto; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && ./scripts/stop.sh && ./scripts/build-and-start.sh --daemon
 ```
 
 **ポート指定ありの場合:**
 ```bash
-cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/build-and-start.sh --daemon
+cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/check-live-checkout.sh --except-port {port}; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/build-and-start.sh --daemon
 ```
+
+先頭の `check-live-checkout.sh` は、**止める前に**、同じディレクトリから動いている本番のうち、止めるポート以外のものを探す（Issue #4572。`auto` は `stop.sh` と同じ決め方のポート）。見つかったら何も止めずに断るので、出た `ERROR` をそのまま報告して止まる（別のポートの本番を勝手に止めない）。このファイルが無い古いブランチでは、警告を 1 行出して今までどおり進む。
 
 **注意**: ポート競合が発生した場合は `lsof -nP -iTCP:{port} -sTCP:LISTEN -t` で**待ち受け中の**プロセスを特定し、killしてから再試行する。
 `-sTCP:LISTEN` を外すと、そのポートに接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで返り、止めると CommandMate 以外のタブの通信も一斉に切れる（Issue #2473）。

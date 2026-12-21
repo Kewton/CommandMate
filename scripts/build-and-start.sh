@@ -175,6 +175,9 @@ Options:
     -d, --daemon    Run server in background (daemon mode)
 
 Description:
+    Refuses, before changing anything, while a production server is running
+    from this checkout (Issue #4572).
+
     This script performs the following steps:
     1. Creates data directory (if needed)
     2. Initializes database (npm run db:init)
@@ -192,6 +195,15 @@ EOF
 if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
     show_help
     exit 0
+fi
+
+# Issue #4572: refuse while a production server runs from this checkout, before
+# the directories, the log rotation and the migration below: the build would
+# replace the .next it is serving. A server that was just stopped may still be on
+# its way out (Issue #2488), so it gets the same grace period first. Without the
+# script (a partial copy) the build's own check in next.config.js remains.
+if [ -f "$SCRIPT_DIR/check-live-checkout.sh" ]; then
+    bash "$SCRIPT_DIR/check-live-checkout.sh" --wait "$STOP_GRACE_SECONDS" || exit 1
 fi
 
 cd "$PROJECT_DIR"

@@ -484,15 +484,29 @@ git pull origin main
 # 依存関係の更新
 npm install
 
+# サーバー停止（ビルドより先。PM2使用時 / Systemd使用時のどちらか）
+pm2 stop commandmate
+sudo systemctl stop commandmate
+
 # ビルド（Next.js + CLI + サーバー）
 npm run build:all
 
-# PM2使用時
-pm2 restart commandmate
-
-# Systemd使用時
-sudo systemctl restart commandmate
+# 起動（PM2使用時 / Systemd使用時のどちらか）
+pm2 start commandmate
+sudo systemctl start commandmate
 ```
+
+**ビルドの間、サーバーは止まります。** 動かしたままビルドすると、配信中の `.next` が置き換わって開いている画面が壊れるため、この順にします。
+
+#### 本番が動いている checkout ではビルドを断る（Issue #4572）
+
+同じディレクトリから本番サーバー（`node dist/server/server.js`）が動いている間は、`npm run build`・`npx next build`・`./scripts/build-and-start.sh` は理由と PID を出して終わります。サーバー・DB・ログ・`.next`・`dist/` は変わりません。`next lint` と `next typegen` も同じ設定を読むので断られます。`npm run build:cli`・`npm run build:server` の単独は対象外です（`.next` を書きません）。
+
+- 直し方は、上の手順のとおり先に止めることです。検証のためのビルドは、別の worktree で行います
+- 承知のうえで続けるときは、エラーに出た PID を全部、1 回のコマンドの前に付けます: `CM_BUILD_OVER_LIVE_PID=<PID>[,<PID>…] npm run build`。今動いている本番と 1 つでも違えば効きません。PID の所に `unverified` と出たときは、その語を値にします。`export` はしないでください（同じ本番が動いている間、次のビルドも通ってしまいます）
+- `could not be ruled out` は、本番かどうかを確かめられなかったという意味です。`ps` が使えないサンドボックスの中や、別の利用者の CommandMate が同じ機械で動いているとき（作業ディレクトリが読めない）に出ます
+- 見つけられない本番があります: `NODE_ENV=production npx tsx server.ts` の直接実行、PM2 の cluster mode、コンテナの中のビルドから見た外の本番、ビルドの途中で起動した本番
+- `npm run dev` は断られません（`.next-dev` を使います）。ただし `.env` の DB とポートは本番と共有したままです
 
 > **注意**: `npm run build` は Next.js のビルドのみです。PM2 / Systemd はいずれも `npm start`（= `node dist/server/server.js`）を実行するため、`npm run build:all` でサーバー本体（`dist/server`）と CLI（`dist/cli`）も更新してください。
 

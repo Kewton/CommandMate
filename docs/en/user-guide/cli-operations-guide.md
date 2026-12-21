@@ -3489,7 +3489,7 @@ Each of these prints a message and exits 0 without changing anything.
 | Already up to date | Prints `Already up to date` |
 | Local version is newer | Skips (never downgrades) |
 | Local or latest is a prerelease | Skips (versions are not comparable) |
-| Not installed globally (git clone) | Prints the manual steps (`git pull`, `npm install`, `npm run build:all`, restart) |
+| Not installed globally (git clone) | Prints the manual steps (`git pull`, `npm install`, stop, `npm run build:all`, start; the server is down while it builds) |
 
 ### Exit Codes
 

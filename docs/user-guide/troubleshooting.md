@@ -150,11 +150,13 @@ PWA の service worker が `/_next/static/` を先にキャッシュから返す
 
 | 原因 | 直し方 |
 |---|---|
-| 稼働中のサーバーの作業ディレクトリで `npm run build` を実行した（lint・tsc・test・build を一式回す検証を含む） | サーバーを再起動する（ビルドは要らない）。検証は別の worktree で回す |
+| 前の版の checkout、または `CM_BUILD_OVER_LIVE_PID` を付けて、稼働中のサーバーの作業ディレクトリで `npm run build` を実行した（lint・tsc・test・build を一式回す検証を含む） | サーバーを再起動する（ビルドは要らない）。検証は別の worktree で回す。今の版では、本番が動いている間のビルドは断られる |
 | 前の版の checkout で、同じディレクトリで `npm run dev` を実行した（`next dev` は `.next` を消して開発用に作り直す。`/_next/static/*` が 400 になる） | dev を止めても直らない。**ビルドして**再起動する。今の版では dev は `.next-dev` を使い、本番の `.next` に触らない |
 | サーバーの版を入れ替えたのに、前のタブを開いたままにしている | ハードリロード（macOS は Cmd+Shift+R） |
 
 dev は `.next/types` を作り直さないので、ルートを消した後の `tsc` が古い型で赤になるときは、`npm run build` で作り直します（本番が動いている checkout では build しません）。
+
+ビルドが `ERROR: This checkout is in use by a running production server` や `could not be ruled out` で断られたときは、サーバーを止めてからビルドします。`next lint`・`next typegen` も断られます。理由の読み方と、承知のうえで続ける方法は[デプロイガイド](../DEPLOYMENT.md#開発環境git-cloneの場合)にあります。
 
 確かめ方:
 
