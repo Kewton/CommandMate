@@ -64,6 +64,7 @@ import {
   type HandoffPageOperation,
 } from '@/lib/handoff/page-owner';
 import { formatSessionNoteTimestamp } from '@/lib/date-utils';
+import { dispatchTerminalSearchOpen } from '@/lib/terminal-search-event';
 import { useSplitHeaderSlots } from './SplitPaneHeaderControls';
 import { FIT_MIN_WIDTH_ATTR } from '@/hooks/useDesktopHeaderFit';
 import { useSplitHeaderFit } from '@/hooks/useSplitHeaderFit';
@@ -1006,9 +1007,9 @@ export const TerminalSplitPane = memo(function TerminalSplitPane({
   const flushTopClass = inActionBar ? ' border-t-0 rounded-t-none' : '';
 
   const handleSearchClick = useCallback(() => {
-    // Issue #47: dispatch terminal-wide search-open event; TerminalDisplay listens.
-    window.dispatchEvent(new CustomEvent('terminal-search-open'));
-  }, []);
+    // Issue #47 / #4910: address this split; only its TerminalDisplay answers.
+    dispatchTerminalSearchOpen(splitIndex);
+  }, [splitIndex]);
 
   // Bubble-up focus from anywhere inside (textarea, terminal click).
   // We use onFocusCapture so we don't depend on individual children calling onFocus.

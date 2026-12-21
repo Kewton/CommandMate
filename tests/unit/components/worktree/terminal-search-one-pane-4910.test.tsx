@@ -12,7 +12,7 @@
 
 import React from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { TerminalSplitPane } from '@/components/worktree/TerminalSplitPane';
 import { TerminalDisplay } from '@/components/worktree/TerminalDisplay';
 import { TerminalSplitPaneContent } from '@/components/worktree/TerminalSplitPaneContent';
@@ -216,7 +216,7 @@ describe('[#4910] one split searches only its own terminal', () => {
 
   it.each([0, 1, 2])(
     'pane %i: the "…" menu search opens one bar in that pane and focuses its input',
-    (splitIndex) => {
+    async (splitIndex) => {
       renderThreePanes();
 
       openSearchFromMenu(splitIndex);
@@ -226,7 +226,8 @@ describe('[#4910] one split searches only its own terminal', () => {
       }
       const input = searchInputIn(splitIndex);
       expect(input).not.toBeNull();
-      expect(document.activeElement).toBe(input);
+      // Radix restores focus to the menu trigger on a macrotask as it closes.
+      await waitFor(() => expect(document.activeElement).toBe(input));
     },
   );
 

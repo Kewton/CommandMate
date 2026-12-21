@@ -19,6 +19,10 @@ import { useTerminalScroll } from '@/hooks/useTerminalScroll';
 import { useTerminalSearch } from '@/hooks/useTerminalSearch';
 import { TerminalSearchBar } from '@/components/worktree/TerminalSearchBar';
 import {
+  TERMINAL_SEARCH_OPEN_EVENT,
+  shouldOpenTerminalSearchForSplit,
+} from '@/lib/terminal-search-event';
+import {
   measureTerminalFrameColumns,
   type TerminalDisplayDensity,
   type TerminalWrapMode,
@@ -92,6 +96,12 @@ export interface TerminalDisplayProps {
    * notes). The phone passes a lower one so the bar opens below its pill.
    */
   searchBarTopClassName?: string;
+  /**
+   * Issue #4910: the split this display belongs to. A targeted
+   * `terminal-search-open` opens only the display with the same index; a display
+   * without one (phone, `/sessions` tile) answers only no-target events.
+   */
+  splitIndex?: number;
   /** Additional CSS classes */
   className?: string;
 }
@@ -141,6 +151,7 @@ export const TerminalDisplay = memo(function TerminalDisplay({
   wrapMode = 'viewport',
   density = 'regular',
   searchBarTopClassName = 'top-2',
+  splitIndex,
   className = '',
 }: TerminalDisplayProps) {
   // Issue #2445: the two #842 placeholders were the last Japanese string literals
@@ -209,12 +220,36 @@ export const TerminalDisplay = memo(function TerminalDisplay({
     [openSearch]
   );
 
-  // [Issue #47] Listen for custom event from terminal header search button
+  // [Issue #47 / #4910] Listen for custom event from terminal header search button
   useEffect(() => {
-    const handler = () => openSearch();
-    window.addEventListener('terminal-search-open', handler);
-    return () => window.removeEventListener('terminal-search-open', handler);
-  }, [openSearch]);
+    const handler = (event: Event) => {
+      if (!shouldOpenTerminalSearchForSplit(event, splitIndex)) return;
+      openSearch();
+    };
+    window.addEventListener(TERMINAL_SEARCH_OPEN_EVENT, handler);
+    return () => window.removeEventListener(TERMINAL_SEARCH_OPEN_EVENT, handler);
+  }, [openSearch, splitIndex]);
+
+  const searchBarRef = useRef<HTMLDivElement>(null);
+
+  // Issue #4910: TerminalSearchBar focuses its input on mount, but the header's
+  // "…" menu restores focus to its trigger on its own 0ms timer as Radix
+  // closes. Re-assert the input after that timer (nested so it runs after
+  // Radix's, regardless of which was queued first) so a search opened from
+  // either entry point lands in this pane's input.
+  useEffect(() => {
+    if (!isSearchOpen) return;
+    let inner: ReturnType<typeof setTimeout> | null = null;
+    const outer = setTimeout(() => {
+      inner = setTimeout(() => {
+        searchBarRef.current?.querySelector('input')?.focus();
+      }, 0);
+    }, 0);
+    return () => {
+      clearTimeout(outer);
+      if (inner !== null) clearTimeout(inner);
+    };
+  }, [isSearchOpen]);
 
   // Issue #1120: selection-preserving rendering. Instead of replacing the entire
   // innerHTML on every update (which clears any active text selection), we diff
@@ -389,7 +424,7 @@ export const TerminalDisplay = memo(function TerminalDisplay({
     <div className="relative h-full flex flex-col">
       {/* [Issue #47] Terminal search bar overlay */}
       {isSearchOpen && (
-        <div className={`absolute ${searchBarTopClassName} right-2 z-10`}>
+        <div ref={searchBarRef} className={`absolute ${searchBarTopClassName} right-2 z-10`}>
           <TerminalSearchBar
             query={searchQuery}
             onQueryChange={setSearchQuery}
