@@ -103,6 +103,41 @@ function messageOf(contract: TaskContract): string {
   return composeContractMessage(contract, config);
 }
 
+/** The sentence the #4626 goal template points at instead of copying the scope list. */
+const SCOPE_POINTER = 'このメッセージの先頭「実行契約」の「変更してよいのは次のパスのみ」の行に並ぶパス';
+const SCOPE_MARKER = '__SCOPE_LIST__';
+
+/** A copy of goal.md that writes the scope list (`SCOPE_MARKER`) into the goal, as the pre-#4626 template did. */
+function oldShapeTemplateText(): string {
+  const template = fs.readFileSync(GOAL_TEMPLATE, 'utf8');
+  const copyText = template.includes(SCOPE_POINTER)
+    ? template.replace(SCOPE_POINTER, SCOPE_MARKER)
+    : template.replace('{{SCOPE}}', SCOPE_MARKER);
+  expect(copyText).toContain(SCOPE_MARKER);
+  return copyText;
+}
+
+/** Run `render` with GOAL_TEMPLATE read from a tmp copy that has `scopeList` written into the goal. */
+function withOldShapeTemplate<T>(scopeList: string, render: () => T): T {
+  const copyText = oldShapeTemplateText().replace(SCOPE_MARKER, scopeList);
+  const file = path.join(tmp, 'goal-old-shape.md');
+  fs.writeFileSync(file, copyText);
+  const content = fs.readFileSync(file, 'utf8');
+  const realRead = fs.readFileSync.bind(fs);
+  const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((
+    target: fs.PathOrFileDescriptor,
+    ...args: unknown[]
+  ) => {
+    if (target === GOAL_TEMPLATE) return content;
+    return (realRead as (...readArgs: unknown[]) => unknown)(target, ...args);
+  }) as typeof fs.readFileSync);
+  try {
+    return render();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
 /** The property I1 holds to: the goal text is the same for one scope and for the count limit. */
 function goalIsIndependentOfScope(
   goalFor: (scope: string[]) => string,
@@ -123,30 +158,8 @@ describe('#4626 I1: the goal does not change with the scope count or length', ()
   });
 
   it('positive control: a copy of the template that writes the scope list into the goal turns I1 red', () => {
-    const template = fs.readFileSync(GOAL_TEMPLATE, 'utf8');
-    const pointer = 'このメッセージの先頭「実行契約」の「変更してよいのは次のパスのみ」の行に並ぶパス';
-    const marker = '__SCOPE_LIST__';
-    const copyText = template.includes(pointer)
-      ? template.replace(pointer, marker)
-      : template.replace('{{SCOPE}}', marker);
-    expect(copyText).toContain(marker);
-
-    const realRead = fs.readFileSync.bind(fs);
-    let copy: string | null = null;
-    vi.spyOn(fs, 'readFileSync').mockImplementation(((
-      file: fs.PathOrFileDescriptor,
-      ...args: unknown[]
-    ) => {
-      if (file === GOAL_TEMPLATE && copy !== null) return copy;
-      return (realRead as (...readArgs: unknown[]) => unknown)(file, ...args);
-    }) as typeof fs.readFileSync);
-
-    const oldShapeGoalFor = (scope: string[]) => {
-      const file = path.join(tmp, `goal-old-${scope.length}.md`);
-      fs.writeFileSync(file, copyText.replace(marker, scope.join(', ')));
-      copy = realRead(file, 'utf8') as string;
-      return goalOf({ ...base, scope });
-    };
+    const oldShapeGoalFor = (scope: string[]) =>
+      withOldShapeTemplate(scope.join(', '), () => goalOf({ ...base, scope }));
     // Two short paths keep the pre-#4626 shape inside 8000 characters, so the
     // control shows the difference itself rather than the bound.
     const twoScopes = [ONE_SCOPE[0], 'docs/4626/two.md'];
@@ -243,5 +256,20 @@ describe('#4626 I5: everything but the goal stays as it is', () => {
       requireCommit: true,
       requireScopeClean: true,
     });
+  });
+
+  it('only the pointer sentence changed: restoring the scope list matches the old-shape template YAML', () => {
+    const scopes = [
+      ONE_SCOPE,
+      [ONE_SCOPE[0], 'docs/4626/two.md', 'docs/4626/three.md'],
+    ];
+    for (const scope of scopes) {
+      const config = normalized({ ...base, scope });
+      const yaml = contractYaml(config);
+      expect(yaml.split(SCOPE_POINTER).length - 1).toBe(1);
+      const restored = yaml.replace(SCOPE_POINTER, config.scope.join(', '));
+      const oldShapeYaml = withOldShapeTemplate(config.scope.join(', '), () => contractYaml(config));
+      expect(restored).toBe(oldShapeYaml);
+    }
   });
 });
