@@ -218,6 +218,10 @@ const CUT_CSI: Row = [`  ${YELLOW}Approve\u001b[38;2;1`, 'Approve'];
 /** U+1D424, one character and two UTF-16 units. */
 const wide = (count: number): string => '\u{1D424}'.repeat(count);
 
+/** Key hints with the rule's colour taken off, for the row right under it. */
+const HINTS_FIRST: Row = [`${OFF}${AGENTS[0]}`, AGENTS[1]];
+const dim = (text: string): Row => [`  ${DIM}${text}${RESET}`, ''];
+
 export const FOOTERS = {
   // Up to three rows: confirmed whatever they say, as before the fix (1a-1).
   '0 rows': ok([]),
@@ -227,6 +231,7 @@ export const FOOTERS = {
   '2 rows, not footer': ok([[`${OFF}  Continue? (y/n)`, 'Continue? (y/n)'], AGENTS]),
   '3 rows, footer': ok([MODEL, FOLDER, AGENTS]),
   '3 rows, not footer': ok([MODEL, plain('Approve this change?'), plain('Continue? (y/n)')]),
+  '3 rows, key hints first': ok([HINTS_FIRST, MODEL, FOLDER]),
   '3 rows, blank between': no([MODEL, BLANK, AGENTS]),
 
   // Four rows or more, every one a footer row (1a-2).
@@ -240,6 +245,7 @@ export const FOOTERS = {
     [`  repo${OFF} · ${CYAN}Run sleep…${OFF}`, 'repo · Run sleep…'],
     AGENTS,
   ]),
+  '4 rows, a coloured row, then key hints alone': ok([MODEL, AGENTS, INTERRUPT, bold('tab', 'to queue')]),
   '6 rows, every key hint': ok([
     MODEL,
     [`  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts`, '← for agents · ? for shortcuts'],
@@ -305,9 +311,18 @@ export const FOOTERS = {
   '4 rows, a sequence with no end': oneBad(CUT_CSI),
   '4 rows, a sequence with no end, last row': lastBad(CUT_CSI),
 
-  // How far up the closing rule is looked for.
+  // The row right under the rule is a coloured one, or the box is not confirmed (1a-2, 2026-12-21).
+  '4 rows, footer, key hints first': no([HINTS_FIRST, MODEL, FOLDER, TITLE]),
+  '4 rows, key hints alone': no([HINTS_FIRST, INTERRUPT, bold('tab', 'to queue'), bold('?', 'for shortcuts')]),
+  // 限界: a status bar without its colours (the pane lost the focus, colours turned off).
+  '4 rows, 限界: the status bar all dim': no([
+    [`${OFF}  ${DIM}GPT-6.3-Astra high · ~/${RESET}`, ''], dim('codex-probe-0.179.0/repo ·'), dim('Run sleep command'), AGENTS,
+  ]),
+
+  // No upper limit: every row a footer row, the first of them coloured, is enough.
   '40 rows, footer': ok([[`${OFF}  ${YELLOW}part 0${OFF}`, 'part 0'], ...range(39)]),
-  '41 rows, footer': no([[`${OFF}  ${YELLOW}part 0${OFF}`, 'part 0'], ...range(40)]),
+  '41 rows, footer': ok([[`${OFF}  ${YELLOW}part 0${OFF}`, 'part 0'], ...range(40)]),
+  '2000 rows, footer': ok([[`${OFF}  ${YELLOW}part 0${OFF}`, 'part 0'], ...range(1999)]),
 } satisfies Record<string, Footer>;
 export type FooterId = keyof typeof FOOTERS;
 export const FOOTER_IDS = Object.keys(FOOTERS) as FooterId[];
@@ -435,7 +450,6 @@ export function expectedSend(row: Record<string, unknown>): SendReading {
     enter:
       footer.glyphAt !== undefined || footer.glyphDrawn ? 'submitted/F'
       : !content.blank ? 'pending/D'
-      : glyphOutOfReach ? 'indeterminate/F-outside'
       : content.blank === 'ghost' ? 'submitted/F'
       : 'submitted/B-empty',
     ...generating,
@@ -473,6 +487,43 @@ export const CARRIED: Record<string, { rows: string[]; state: Reading['state'] }
     state: 'content',
   },
 };
+
+// An old, empty box above the one in use, of which one or more parts are not drawn: seen in no capture.
+const OLD_BOX = [RULE, PLACEHOLDER, `${RULE}${RESET}`];
+const TOKEN = '\u001b[38;5;6m[Pasted Content 1590 chars]\u001b[39m';
+const HINT_DRAFT = ['  esc to interrupt', '  tab to queue', '  ? for shortcuts'];
+const drafted = (count: number): string[] => Array.from({ length: count }, (_, i) => HINT_DRAFT[i % 3]);
+
+/** Its two rules and its `›` row are missing, and every row of the draft reads as key hints. Refused as before the fix. */
+export const NO_LIVE_BOX = [1, 12, 13, 36, 37, 50];
+export const noLiveBox = (count: number): string =>
+  [...ABOVE.idle, ...OLD_BOX, ...drafted(count), MODEL[0], FOLDER[0], AGENTS[0]].join('\n');
+
+/** The same, but the draft begins with a coloured row. 限界: it reads as the footer of the old box. */
+export const TOKEN_DRAFT_WITHOUT_BOX = [...ABOVE.idle, ...OLD_BOX, `  ${TOKEN}`, ...drafted(2), ...WRAPPED].join('\n');
+/** One part of the box in use is drawn: never an empty composer. */
+export const TOKEN_DRAFT_WITH: Record<string, string> = {
+  'the opening rule': [...ABOVE.idle, ...OLD_BOX, RULE, `  ${TOKEN}`, ...drafted(2), ...WRAPPED].join('\n'),
+  'the › glyph': [...ABOVE.idle, ...OLD_BOX, `${G} ${TOKEN}`, ...drafted(2), ...WRAPPED].join('\n'),
+  'the closing rule': [...ABOVE.idle, ...OLD_BOX, `  ${TOKEN}`, ...drafted(2), RULE, ...WRAPPED].join('\n'),
+};
+
+/** The closing rule of the box in use is not drawn, and what is under its `›` row could be a footer. */
+const REAL_DRAFT = [`${G} REAL`, `  ${TOKEN}`, ...drafted(2)];
+export const OLD_RULES: Record<string, string[]> = {
+  'an old box right above': [...ABOVE.idle, ...OLD_BOX, RULE, ...REAL_DRAFT, ...WRAPPED],
+  'the same, the opening rule not drawn either': [...ABOVE.idle, ...OLD_BOX, ...REAL_DRAFT, ...WRAPPED],
+  'the same, fifty rows more': [...ABOVE.idle, ...OLD_BOX, RULE, ...REAL_DRAFT, ...drafted(50), ...WRAPPED],
+  'a rule in the reply, in the same colour': [RULE, `${G} old`, inked('reply')[0], RULE, inked('reply')[0], RULE, ...REAL_DRAFT, ...WRAPPED],
+  'a rule typed in the draft': [...ABOVE.idle, RULE, `${G} REAL`, DASHES, `  ${TOKEN}`, ...drafted(2), ...WRAPPED],
+};
+
+/** `count` live `›` rows, each under a rule, over `rows` rows of a footer whose closing rule is not drawn. */
+export const manyRuledRows = (count: number, rows: number): string[] => [
+  '',
+  ...Array.from({ length: count }, () => [RULE, `${G} text`]).flat(),
+  ...range(rows).map(([raw]) => raw),
+];
 
 // ---------------------------------------------------------------------------
 // The state side: written down from the code before the fix

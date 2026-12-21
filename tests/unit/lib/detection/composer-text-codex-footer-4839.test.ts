@@ -63,8 +63,12 @@ import {
   FOOTER_IDS,
   GLYPH_ROWS,
   NEUTRAL_FOOTER,
+  NO_LIVE_BOX,
+  OLD_RULES,
   SEND_CONTENTS,
   STATE_FOOTERS,
+  TOKEN_DRAFT_WITH,
+  TOKEN_DRAFT_WITHOUT_BOX,
   bodyOf,
   captureBody,
   captureOf,
@@ -73,6 +77,8 @@ import {
   expectedState,
   frameOf,
   glyphFrame,
+  manyRuledRows,
+  noLiveBox,
   type AboveId,
   type CaptureReading,
   type ContentId,
@@ -243,6 +249,55 @@ describe('Issue #4839: attributes carried into the footer from above it', () => 
   });
 });
 
+describe('Issue #4839: an old, empty box above, and the one in use not drawn whole', () => {
+  const states = (frame: string): string[] =>
+    [readClearComposer(frame, 'codex'), extractComposerText(frame, 'codex'), extractLiveComposerText(frame, 'codex')].map(
+      ({ state }) => state
+    );
+
+  it.each(NO_LIVE_BOX)('neither rule nor › row, a draft of %i rows of key hints: refused as before the fix', (count) => {
+    expect(states(noLiveBox(count))).toEqual(['content', 'no_composer', 'no_composer']);
+  });
+
+  // Allowed by the user on 2026-12-21; composed only, seen in no capture. Before the fix: refused.
+  it('限界: the same with a paste token as its first row reads as an empty composer', () => {
+    expect(states(TOKEN_DRAFT_WITHOUT_BOX)).toEqual(['ghost', 'ghost', 'ghost']);
+  });
+
+  it.each(Object.entries(TOKEN_DRAFT_WITH))('control: with %s drawn it does not', (_name, frame) => {
+    for (const state of states(frame)) expect(['content', 'no_composer']).toContain(state);
+  });
+
+  it.each(Object.entries(OLD_RULES))('no older rule closes the box of a live › row (%s)', (_name, rows) => {
+    const read = readClearComposer(rows.join('\n'), 'codex');
+    expect(read.state).toBe('content');
+    expect(read.text).toContain('REAL\n');
+  });
+});
+
+describe('Issue #4839: the way up from the bottom is walked once for a frame', () => {
+  /** How often a row in the middle of the footer is read. */
+  const readsOfFooterRow = (count: number): number => {
+    const rows = manyRuledRows(count, 30);
+    const watched = String(rows.length - 15);
+    let reads = 0;
+    findCodexInputBox(
+      new Proxy(rows, {
+        get(target, key, receiver) {
+          if (key === watched) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      })
+    );
+    return reads;
+  };
+
+  it('fifty › rows under a rule read the footer as often as two', () => {
+    expect(readsOfFooterRow(2)).toBeGreaterThan(0);
+    expect(readsOfFooterRow(50)).toBe(readsOfFooterRow(2));
+  });
+});
+
 describe("Issue #4839: Auto-Yes's reading of the Enter fallback", () => {
   // Before the fix: `eligible: true`, `composerState: 'no_composer'`. Nothing sends that Enter (#3821).
   it('capture 26 has its composer on screen, so the fallback is not eligible', () => {
@@ -345,8 +400,8 @@ describe('Issue #4839: only the state side keeps the limit of three rows', () =>
       'findCodexInputBox default',
       // Inside `findCodexInputBox`, which hands on what it was given.
       'findCodexRuleClosingRow default',
-      'findCodexRuleClosingRow footerLimit',
-      'findCodexRuleClosingRow footerLimit',
+      'findCodexRuleClosingRow footerLimit, climb',
+      'findCodexRuleClosingRow footerLimit, climb',
     ],
     'lib/detection/tools/codex/live-region.ts': ["findCodexInputBox 'three-rows'"],
   };
