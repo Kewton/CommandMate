@@ -209,6 +209,12 @@ describe('Issue #4839: rows the tables do not cross', () => {
     }
   );
 
+  it('an escape sequence cut short in the footer hides the rows after it: no box', () => {
+    const cut = frameOf('idle', 'placeholder', '4 rows, default colour: Approve this change?').replace('repo\u001b[39m ·', 'repo\u001b[39m ·\u001b]8;;');
+    expect(cut).toContain('\u001b]8;;\n');
+    expect(findCodexInputBox(cut.split('\n'))).toBeNull();
+  });
+
   it('an old box further up is not closed by its own rule over coloured rows and a blank one', () => {
     const [old, live] = [frameOf('idle', 'placeholder', '4 rows, footer'), frameOf('idle', 'one line', '4 rows, dim: Press enter to continue')];
     expect(readClearComposer(`${old}\n\n${live}`, 'codex').state).toBe('content');

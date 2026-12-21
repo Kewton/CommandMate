@@ -127,6 +127,13 @@ export const typedText = (id: ContentId): string => contentOf(id).typed.join('\n
 const rule = (width = PARTS.ruleWidth, sgr = PARTS.ruleSgr): string => `${sgr}${dashes(width)}`;
 const REPLY = [PARTS.reply, ''];
 const F = PARTS.footer;
+/** The status bar over several rows, coloured as in `codex-composer-footer-4839/26-…`. */
+const WRAPPED = [
+  '\u001b[39m  \u001b[38;2;246;226;183mGPT-6.2-Sol high\u001b[39m \u00b7 \u001b[38;2;171;223;167m~/\u001b[39m',
+  '  \u001b[38;2;171;223;167mwork/probe-repo\u001b[39m \u00b7',
+  '  \u001b[38;2;137;220;235mRun sleep command\u001b[39m',
+  '  \u001b[38;2;137;220;235mand one more row\u001b[39m',
+];
 
 interface Shape {
   above: string[];
@@ -165,6 +172,9 @@ export const BOUNDED_SHAPES = {
   'footer-0': bounded({ footer: [] }),
   'footer-1': bounded({ footer: F.slice(0, 1) }),
   'footer-3': bounded({ footer: [...F, PARTS.extraFooter[0]] }),
+  // Issue #4839: a status bar wrapped by a narrow pane. Every row is a footer row.
+  'footer-4-wrapped': bounded({ footer: [WRAPPED[0], WRAPPED[1], WRAPPED[2], F[1]] }),
+  'footer-5-wrapped': bounded({ footer: [...WRAPPED, F[1]] }),
   'rule-width-8': bounded({ top: rule(8), bottom: rule(8) }),
   'rule-width-40': bounded({ top: rule(40), bottom: rule(40) }),
   'rule-dim': bounded({ top: rule(200, '\u001b[2m'), bottom: `${rule(200, '\u001b[2m')}\u001b[0m` }),
