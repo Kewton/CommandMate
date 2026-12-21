@@ -52,8 +52,11 @@ if [ -z "${BASH_SOURCE+x}" ]; then
     return 1 2>/dev/null || exit 1
 fi
 
-# Determine project directory (physical, same as Node's process.cwd())
-_LOAD_ENV_SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# Determine project directory as the logical path where the script was invoked
+# (origin/develop's rule: .env is read from <project>/.env, even when scripts is
+# a symlink). Only relative comparison values use the physical project location
+# below (cd -P, same as Node's process.cwd()).
+_LOAD_ENV_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _LOAD_ENV_PROJECT_DIR="$(dirname "$_LOAD_ENV_SCRIPT_DIR")"
 _LOAD_ENV_PROJECT_PHYSICAL_DIR="$(cd -P "$_LOAD_ENV_PROJECT_DIR" 2>/dev/null && pwd -P)" || _LOAD_ENV_PROJECT_PHYSICAL_DIR="$_LOAD_ENV_PROJECT_DIR"
 
