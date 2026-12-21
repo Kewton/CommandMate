@@ -34,6 +34,18 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 このスクリプトは bash 専用で、zsh から source すると `.env` を 1 変数も読み込みません
 （Issue #2132 以降はエラーで失敗しますが、正しい手段は上記の 2 スクリプトです）。
 
+## ⚠️ 継いだ CM_DB_PATH / CM_ROOT_DIR が .env と食い違うとき（Issue #4916）
+
+エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`restart-nobuild.sh` も `stop-server.sh` の失敗で止まります。
+
+直し方は、そのコマンドだけ環境変数を外すか、`.env` を合わせます:
+
+```bash
+cd {TARGET_DIR} && env -u CM_DB_PATH -u CM_ROOT_DIR ./scripts/stop.sh && env -u CM_DB_PATH -u CM_ROOT_DIR ./scripts/build-and-start.sh --daemon
+```
+
+`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
+
 ## 使用方法
 
 ```bash

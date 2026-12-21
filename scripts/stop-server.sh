@@ -10,7 +10,7 @@ LOG_DIR="$PROJECT_DIR/logs"
 PID_FILE="$LOG_DIR/server.pid"
 
 # Load .env file (for CM_PORT etc.)
-source "$SCRIPT_DIR/load-env.sh"
+source "$SCRIPT_DIR/load-env.sh" || exit 1
 # find_listen_pids_by_port / print_port_targets (Issue #2473)
 source "$SCRIPT_DIR/lib/port-pids.sh"
 
