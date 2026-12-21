@@ -9,6 +9,19 @@
  * codex's STATUS reading, and copilot's while it works, were right before the
  * fix: their own chains settle those screens first. Their other readers were not.
  *
+ * The captures looked at are the `.txt` / `.ansi` files under a `fixtures/`
+ * directory whose path names a tool (`captureTool` in the oracle has the order).
+ * At d70fc3361 that is 611 of 1170 fixture files; the 559 left out are 474 that
+ * are no screens (.md .json .jsonl .ts .ndjson .toml .body .png and the like),
+ * 43 screens saved as .capture / .screen, and 42 .txt with no tool in the path
+ * (logs, shell scripts, reconcile output, and a few screens such as
+ * `strict-respond-3812/permission-run-command.txt` and vibe-local's). What the
+ * suite says of the 611 is only that none holds a yes/no candidate; it does not
+ * compare the three readings before and after the fix.
+ *
+ * Two holes are known and pinned with `it.fails`, both in codex's own files and
+ * both older than this fix: Issue #4933 and #4839 PR-3.
+ *
  * @vitest-environment node
  */
 
@@ -72,6 +85,7 @@ import {
 import { detectPrompt } from '@/lib/detection/prompt-detector';
 import { detectSessionStatus } from '@/lib/detection/status-detector';
 import { normalizeFrame } from '@/lib/detection/tools/frame';
+import { isQuotedPrompt } from '@/lib/detection/tools/live-region';
 import {
   recordAntigravityPermissionReceipt,
   resetAntigravityPermissionReceiptsForTests,
@@ -83,8 +97,14 @@ import { detectPromptWithOptions } from '@/lib/polling/response-checker';
 import {
   bare,
   BASES,
+  captureTool,
   distancesOf,
   FORMS,
+  GATE_ROWS,
+  GATE_SCREENS,
+  GATE_SETTINGS,
+  GATE_TOOLS,
+  leftOut,
   liveInShell,
   liveUnderBox,
   quotedInReply,
@@ -213,12 +233,10 @@ describe('[#4921] a draft that holds a rule of its own (the 限界 of the closin
 });
 
 describe('[#4921] live, under the input box: still a confirmation', () => {
-  // codex's status chain settles a frame with its composer on it before the
-  // prompt step, so its status shows no confirmation here — before the fix as
-  // after it. Its other two readers do.
+  // codex's status misses it; that hole has its own `it.fails` below.
+  const readersOf = (tool: CLIToolType) => READERS.filter(reader => !(tool === 'codex' && reader === 'status'));
   const shows = (reader: Reader, raw: string, tool: CLIToolType, at: string): void => {
-    if (tool === 'codex' && reader === 'status') expect(READ[reader](raw, tool), at).toBeNull();
-    else expect(READ[reader](raw, tool) ?? '(no confirmation)', at).toContain(LIVE);
+    expect(READ[reader](raw, tool) ?? '(no confirmation)', at).toContain(LIVE);
   };
 
   describe.each(BASES.map(b => [b.name, b] as const))('%s', (_n, base) => {
@@ -228,6 +246,8 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
           const raw = liveUnderBox(base, [form.row(LIVE)], under.rows, quote);
           for (const reader of READERS) {
             expect(isCandidate(reader, raw, base.tool), `candidate ${reader} ${form.name}`).toBe(true);
+          }
+          for (const reader of readersOf(base.tool)) {
             shows(reader, raw, base.tool, `${reader} ${form.name} quote=${quote !== undefined}`);
           }
         }
@@ -237,9 +257,21 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
     it('drawn inside a border, or with the choice wrapped to its own row', () => {
       for (const liveRows of [[`│ ${LIVE}? (y/n) │`], [`${LIVE}?`, '(y/n)']]) {
         const raw = liveUnderBox(base, liveRows, []);
-        for (const reader of READERS) shows(reader, raw, base.tool, `${reader} ${liveRows[0]}`);
+        for (const reader of readersOf(base.tool)) shows(reader, raw, base.tool, `${reader} ${liveRows[0]}`);
       }
     });
+  });
+});
+
+describe('[#4921] known hole, Issue #4933: codex\'s status misses a live question under the box', () => {
+  // codex's own `isStalePrompt` drops any prompt on a frame with its composer at
+  // the bottom. When #4933 closes it, these turn red: make them plain `it`s.
+  const screens = BASES.filter(b => b.tool === 'codex').flatMap(base => UNDER_LIVE.map(under => ({
+    name: `${base.name}, ${under.name} below it`, raw: liveUnderBox(base, [FORMS[0].row(LIVE)], under.rows),
+  })));
+
+  it.fails.each(screens.map(s => [s.name, s.raw] as const))('%s: the status is a confirmation', (_n, raw) => {
+    expect(READ.status(raw, 'codex')).toContain(LIVE);
   });
 });
 
@@ -261,20 +293,30 @@ describe('[#4921] what has no input box reads as before', () => {
 
 describe('[#4921] the captures', () => {
   const ROOT = path.resolve(__dirname, '../../..');
-  const toolOf = (file: string): CLIToolType | null =>
-    (['opencode-v2', 'command-code', 'antigravity', 'copilot', 'opencode', 'codex', 'gemini', 'claude'] as const)
-      .find(tool => file.includes(tool)) ?? (file.includes('/canary/') ? 'claude' : null);
-  const files = execFileSync('git', ['ls-files', 'tests'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 26 })
+  const fixtures = execFileSync('git', ['ls-files', 'tests'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 26 })
     .split('\n')
-    .filter(file => /\/fixtures\/.*\.(txt|ansi)$/.test(file) && toolOf(file) !== null);
+    .filter(file => file.includes('/fixtures/'));
+  const files = fixtures.filter(file => leftOut(file) === null);
+  const counts = new Map<string, number>();
+  for (const file of fixtures) {
+    const reason = leftOut(file);
+    if (reason !== null) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+
+  it(`${files.length} of ${fixtures.length} fixtures are looked at; left out: ${[...counts].map(([reason, n]) => `${n} ${reason}`).join('; ')}`, () => {
+    expect(files.length + [...counts.values()].reduce((sum, n) => sum + n, 0)).toBe(fixtures.length);
+    expect(leftOut('tests/fixtures/strict-respond-3812/permission-run-command.txt')).toBe('text, but no tool in its path');
+    expect(leftOut('tests/fixtures/long-body-2464/claude-pasted-one-line.capture')).toContain('another suffix');
+    expect(leftOut('tests/fixtures/canary/idle.raw.txt')).toBeNull();
+  });
 
   // The rule changes a reading only where the generic parser found a yes/no, so
-  // a corpus with no such candidate is a corpus whose readings cannot move.
-  it('none holds a yes/no candidate, so no reading of an approval, a picker or /model can move', () => {
+  // a capture with no such candidate is one whose readings it cannot move.
+  it('none of those looked at holds a yes/no candidate', () => {
     expect(files.length).toBeGreaterThan(500);
     const candidates = files.filter(file => {
       const raw = readFileSync(path.join(ROOT, file), 'utf8');
-      return READERS.some(reader => isCandidate(reader, raw, toolOf(file)!));
+      return READERS.some(reader => isCandidate(reader, raw, captureTool(file)!));
     });
     expect(candidates).toEqual([]);
   }, 60_000);
@@ -284,6 +326,27 @@ describe('[#4921] the captures', () => {
     const raw = readFileSync(path.join(ROOT, file), 'utf8');
     expect(normalizeFrame(raw, 'opencode-v2').liveRegion.composerAtBottom).toBe(true);
     expect(detectPromptWithOptions(raw, 'opencode-v2').promptData?.type).toBe('multiple_choice');
+  });
+
+  it('so does one above copilot\'s input box', () => {
+    const base = BASES.find(b => b.name === 'copilot 1.0.82 done')!;
+    const raw = quotedInReply(base, 'Do you want to proceed?\n❯ 1. Yes\n  2. No', 1);
+    expect(detectPromptWithOptions(raw, 'copilot').promptData?.type).toBe('multiple_choice');
+  });
+
+  // On these two captures the parser reads no numbered list (copilot's `❯`
+  // search row stops it, opencode v1 has no numbered dialogs), so the rule is
+  // asked directly, about the region of the real capture.
+  it.each([
+    ['copilot', 'copilot-live-1885/model-picker.txt'],
+    ['opencode', 'opencode-live-1896/numbered-answer.txt'],
+  ] as const)('%s (%s): the shared rule leaves a numbered list to the tool', (tool, file) => {
+    const raw = readFileSync(path.join(ROOT, 'tests/unit/lib/detection/fixtures', file), 'utf8');
+    const region = normalizeFrame(raw, tool).liveRegion;
+    expect(region.composerAtBottom).toBe(true);
+    const numbered = detectPrompt('Do you want to proceed?\n❯ 1. Yes\n  2. No');
+    expect(numbered.promptData?.type).toBe('multiple_choice');
+    expect(isQuotedPrompt(region, numbered)).toBe(false);
   });
 });
 
@@ -309,6 +372,10 @@ const post = (route: typeof send | typeof promptResponse, name: string, body: un
   route(new Request(`http://localhost/api/worktrees/${WT}/${name}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }) as unknown as NextRequest, { params: Promise.resolve({ id: WT }) });
+
+/** A two-row draft in the box of a 24-column codex whose footer takes four rows. */
+const foldedCodexDraft = (): string =>
+  typedInBox(BASES.find(b => b.name === 'codex 0.179 idle, four rows below')!, 'human draft\n  continued (y/n)');
 
 const IDLE_BASES = TOOLS.map(tool => BASES.find(b => b.tool === tool && b.state === 'idle')!);
 
@@ -336,19 +403,31 @@ describe('[#4921] the routes', () => {
       expect(keysSent()).toBeGreaterThan(0);
     });
 
-    it('send goes through over a quotation, and is refused by a question under the box', async () => {
+    it('send goes through over a quotation', async () => {
       const typed = vi.spyOn(CLIToolManager.getInstance().getTool(tool), 'sendMessage').mockResolvedValue(undefined);
-      capture.frame = liveUnderBox(base, [FORMS[0].row(LIVE)], []);
-      // codex's status shows no confirmation there, before the fix as after it.
-      const refused = tool !== 'codex';
-      expect((await post(send, 'send', { content: 'go on', cliToolId: tool })).status).toBe(refused ? 409 : 201);
-      expect(typed).toHaveBeenCalledTimes(refused ? 0 : 1);
-      typed.mockClear();
-
       capture.frame = quotedInReply(base, FORMS[0].row(SUBJECT), 1);
       expect((await post(send, 'send', { content: 'go on', cliToolId: tool })).status).toBe(201);
       expect(typed).toHaveBeenCalledTimes(1);
     });
+
+    // Known hole, Issue #4933: codex's status misses the question, so the send goes in.
+    (tool === 'codex' ? it.fails : it)('send is refused by a question under the box', async () => {
+      const typed = vi.spyOn(CLIToolManager.getInstance().getTool(tool), 'sendMessage').mockResolvedValue(undefined);
+      capture.frame = liveUnderBox(base, [FORMS[0].row(LIVE)], []);
+      expect((await post(send, 'send', { content: 'go on', cliToolId: tool })).status).toBe(409);
+      expect(typed).not.toHaveBeenCalled();
+    });
+  });
+
+  // Known hole, closed by #4839 PR-3: with four rows or more under codex's box
+  // `findCodexComposerEndRow` cannot measure where it ends and answers its first
+  // row, so the draft's second row reads as drawn under the box.
+  it.fails('codex, footer folded to four rows: nothing is typed at a draft\'s second row', async () => {
+    openDbFor('codex');
+    vi.spyOn(CLIToolManager.getInstance().getTool('codex'), 'isRunning').mockResolvedValue(true);
+    capture.frame = foldedCodexDraft();
+    await post(promptResponse, 'prompt-response', { answer: 'yes', cliTool: 'codex' });
+    expect(keysSent()).toBe(0);
   });
 });
 
@@ -404,7 +483,36 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
   });
 
   it.each(['claude', 'codex', 'copilot', 'opencode', 'opencode-v2'] as const)('%s (gate on): a yes/no is left alone, as before', async tool => {
-    expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual([]);
-    expect(await tick(tool, quotedInReply(idle(tool), FORMS[0].row(SUBJECT), 1))).toEqual([]);
+    for (const raw of [liveInShell(FORMS[0].row(LIVE)), quotedInReply(idle(tool), FORMS[0].row(SUBJECT), 1)]) {
+      await tick(tool, raw);
+      expect(keysSent()).toBe(0);
+    }
+  });
+
+  describe('by setting', () => {
+    const screens = {
+      quoted: (tool: CLIToolType) => quotedInReply(idle(tool), FORMS[0].row(SUBJECT), 1),
+      'live in a shell': () => liveInShell(FORMS[0].row(LIVE)),
+      'live under the box': (tool: CLIToolType) => liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], []),
+    };
+
+    it('covers every tool, setting and screen once', () => {
+      expect(GATE_ROWS).toHaveLength(GATE_TOOLS.length * GATE_SETTINGS.length * GATE_SCREENS.length);
+      expect(GATE_ROWS.filter(row => row.before.length > 0 && row.after.length === 0).length).toBe(11);
+    });
+
+    it.each(GATE_ROWS.map(row => [row.tool, row.setting, row.screen, row] as const))('%s, %s: %s', async (tool, setting, screen, row) => {
+      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', setting === 'unset' ? undefined : setting.replace('tool', tool));
+      await tick(tool, screens[screen](tool));
+      expect(sendKeys.mock.calls.map(call => String(call[1]))).toEqual(row.after);
+      expect(keysSent()).toBe(row.after.length);
+    });
+
+    // The same hole as in the routes above, closed by #4839 PR-3.
+    it.fails('codex=legacy, footer folded to four rows: nothing is typed at a draft\'s second row', async () => {
+      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+      await tick('codex', foldedCodexDraft());
+      expect(keysSent()).toBe(0);
+    });
   });
 });

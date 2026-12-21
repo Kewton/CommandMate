@@ -163,3 +163,70 @@ export function liveInShell(row: string): string {
 export function quotedWithoutBoxRule(row: string): string {
   return pane(['  The script asks:', row, '', '> ']);
 }
+
+// ---------------------------------------------------------------------------
+// Auto-Yes: what reaches the pane, by tool, setting and screen.
+// ---------------------------------------------------------------------------
+
+export const GATE_TOOLS = ['command-code', 'antigravity', 'claude', 'codex'] as const;
+export type GateTool = (typeof GATE_TOOLS)[number];
+
+/** Every way an operator can have `CM_AUTOYES_DIALOG_GATE` set for one tool. */
+export const GATE_SETTINGS = ['unset', 'tool=legacy', 'tool=enforce', '*=legacy'] as const;
+export type GateSetting = (typeof GATE_SETTINGS)[number];
+
+export const GATE_SCREENS = ['quoted', 'live in a shell', 'live under the box'] as const;
+export type GateScreen = (typeof GATE_SCREENS)[number];
+
+/** Typed keys in order: the text, then a bare Enter (an empty text). */
+const ANSWERED: readonly string[] = ['y', ''];
+const NOTHING: readonly string[] = [];
+
+/** The gate each tool runs with nothing set, as the rollout table has had it since #1928 / #2250. */
+const DEFAULT_GATE: Record<GateTool, 'legacy' | 'enforce'> = {
+  'command-code': 'legacy', antigravity: 'legacy', claude: 'enforce', codex: 'enforce',
+};
+
+export interface GateRow {
+  tool: GateTool;
+  setting: GateSetting;
+  screen: GateScreen;
+  /** Measured on 24a2682be, before the fix. */
+  before: readonly string[];
+  after: readonly string[];
+}
+
+/** agy declares no dialog rules, and the gate judges only a tool that does: `enforce` changes nothing for it. */
+const GATE_HAS_NO_RULES: readonly GateTool[] = ['antigravity'];
+
+/** An `enforce` gate answers no yes/no at all; a `legacy` one answers a live one, and used to answer a quoted one. */
+export const GATE_ROWS: readonly GateRow[] = GATE_TOOLS.flatMap(tool => GATE_SETTINGS.flatMap(setting => {
+  const mode = setting === 'unset' ? DEFAULT_GATE[tool] : setting === 'tool=enforce' ? 'enforce' : 'legacy';
+  const open = mode === 'legacy' || GATE_HAS_NO_RULES.includes(tool);
+  const before = open ? ANSWERED : NOTHING;
+  return GATE_SCREENS.map(screen => ({ tool, setting, screen, before, after: screen === 'quoted' ? NOTHING : before }));
+}));
+
+// ---------------------------------------------------------------------------
+// Which captures are looked at.
+// ---------------------------------------------------------------------------
+
+/** A path names its tool by the first of these it contains; `/canary/` without one is claude's. */
+const TOOL_IN_PATH = ['opencode-v2', 'command-code', 'antigravity', 'copilot', 'opencode', 'codex', 'gemini', 'claude'] as const;
+
+export function captureTool(file: string): (typeof TOOL_IN_PATH)[number] | null {
+  return TOOL_IN_PATH.find(tool => file.includes(tool)) ?? (file.includes('/canary/') ? 'claude' : null);
+}
+
+export type LeftOutReason =
+  | 'text, but no tool in its path'
+  | 'a screen saved under another suffix (.capture / .screen)'
+  | 'not a screen (documents, records, code, images)';
+
+/** Why a fixture is not among the captures looked at, or null when it is. */
+export function leftOut(file: string): LeftOutReason | null {
+  if (/\.(txt|ansi)$/.test(file)) return captureTool(file) === null ? 'text, but no tool in its path' : null;
+  return /\.(capture|screen)$/.test(file)
+    ? 'a screen saved under another suffix (.capture / .screen)'
+    : 'not a screen (documents, records, code, images)';
+}
