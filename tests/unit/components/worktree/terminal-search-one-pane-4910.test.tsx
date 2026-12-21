@@ -197,6 +197,55 @@ function dispatchSearchOpenWithEvent(event: Event): void {
   });
 }
 
+function wait(ms: number): Promise<void> {
+  return act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+}
+
+/** Make Radix's menu Presence see an enter/exit CSS animation and wait for animationend. */
+function installMenuCloseAnimation(): () => void {
+  const original = window.getComputedStyle;
+  window.getComputedStyle = ((element: Element, pseudoElement?: string | null) => {
+    const styles = original.call(window, element, pseudoElement ?? undefined);
+    if (element.getAttribute('role') !== 'menu') return styles;
+    return new Proxy(styles, {
+      get(target, property) {
+        if (property === 'animationName') {
+          const state = element.getAttribute('data-state');
+          return state === 'open' ? 'enter' : state === 'closed' ? 'exit' : 'none';
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }) as typeof window.getComputedStyle;
+  return () => {
+    window.getComputedStyle = original;
+  };
+}
+
+/** jsdom has no CSS.escape; Radix's Presence calls it while handling animationend. */
+function installCssEscape(): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'CSS');
+  Object.defineProperty(globalThis, 'CSS', {
+    configurable: true,
+    value: { escape: (value: string) => value },
+  });
+  return () => {
+    if (descriptor) Object.defineProperty(globalThis, 'CSS', descriptor);
+    else delete (globalThis as { CSS?: unknown }).CSS;
+  };
+}
+
+function sendAnimationEnd(element: Element, animationName: string): void {
+  const event = new Event('animationend', { bubbles: true });
+  Object.defineProperty(event, 'animationName', { value: animationName });
+  act(() => {
+    element.dispatchEvent(event);
+  });
+}
+
 describe('[#4910] one split searches only its own terminal', () => {
   it.each([0, 1, 2])(
     'pane %i: the header search button opens one bar in that pane and focuses its input',
@@ -369,5 +418,161 @@ describe('[#4910] TerminalSplitPaneContent passes the split’s own splitIndex t
     fireEvent.click(screen.getByTestId('terminal-search-button-2'));
     expect(within(renderedPane).queryAllByRole('search')).toHaveLength(1);
     expect(document.activeElement).toBe(within(renderedPane).getByRole('textbox'));
+  });
+
+  it('rerendering from splitIndex 2 to 0 uses 0 for events and the button, and ignores 2', () => {
+    const renderContent = (splitIndex: number) => (
+      <TerminalSplitPaneContent
+        worktreeId="wt-4910-content"
+        splitIndex={splitIndex}
+        cliToolId="claude"
+        instanceId="claude"
+        instance={CLAUDE}
+        availableInstances={[CLAUDE]}
+        onInstanceChange={vi.fn()}
+        onFocus={vi.fn()}
+        autoYes={{ onToggle: vi.fn() }}
+      />
+    );
+    const { rerender } = render(renderContent(2));
+    rerender(renderContent(0));
+
+    const renderedPane = screen.getByTestId('terminal-split-pane-0');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('terminal-search-open', { detail: { splitIndex: 2 } }));
+    });
+    expect(within(renderedPane).queryAllByRole('search')).toHaveLength(0);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('terminal-search-open', { detail: { splitIndex: 0 } }));
+    });
+    expect(within(renderedPane).queryAllByRole('search')).toHaveLength(1);
+    expect(document.activeElement).toBe(within(renderedPane).getByRole('textbox'));
+
+    fireEvent.keyDown(within(renderedPane).getByRole('textbox'), { key: 'Escape' });
+    expect(within(renderedPane).queryAllByRole('search')).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId('terminal-search-button-0'));
+    expect(within(renderedPane).queryAllByRole('search')).toHaveLength(1);
+    expect(document.activeElement).toBe(within(renderedPane).getByRole('textbox'));
+  });
+});
+
+describe('[#4910] focus after opening search from the "…" menu', () => {
+  it.each([0, 1, 2])(
+    'pane %i: with the menu close animation, focus lands in that pane’s input after the menu leaves the DOM',
+    async (splitIndex) => {
+      const restoreAnimation = installMenuCloseAnimation();
+      const restoreCss = installCssEscape();
+      try {
+        renderThreePanes();
+
+        openSearchFromMenu(splitIndex);
+        const input = searchInputIn(splitIndex);
+        expect(input).not.toBeNull();
+        const menu = screen.getByRole('menu');
+
+        await wait(150);
+        sendAnimationEnd(menu, 'exit');
+
+        await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+        await waitFor(() => expect(document.activeElement).toBe(input));
+      } finally {
+        restoreCss();
+        restoreAnimation();
+      }
+    },
+  );
+
+  it('choosing search again for a pane that already has its bar open moves focus to its input and keeps the query', async () => {
+    renderThreePanes();
+
+    openSearchFromButton(0);
+    await wait(20);
+    fireEvent.change(searchInputIn(0)!, { target: { value: 'alpha' } });
+
+    openSearchFromMenu(0);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    // Radix runs onCloseAutoFocus on a 0ms timer after the menu unmounts.
+    await wait(20);
+
+    const input = searchInputIn(0);
+    expect(input).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(input).toHaveValue('alpha');
+  });
+
+  it('a pane with no TerminalDisplay keeps focus on the "…" trigger, not body', async () => {
+    render(
+      <TerminalSplitPane
+        worktreeId="wt-4910"
+        splitIndex={0}
+        cliToolId="claude"
+        instanceId="claude"
+        instance={CLAUDE}
+        availableInstances={[CLAUDE]}
+        onInstanceChange={vi.fn()}
+        onFocus={vi.fn()}
+        terminal={<div data-testid="no-terminal-display" />}
+        footer={<div />}
+      />,
+    );
+
+    openSearchFromMenu(0);
+
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('split-more-menu-0')));
+  });
+
+  it('Escape closes the "…" menu and returns focus to its trigger', async () => {
+    renderThreePanes();
+
+    fireEvent.keyDown(screen.getByTestId('split-more-menu-0'), { key: 'Enter' });
+    const menu = screen.getByRole('menu');
+    fireEvent.keyDown(menu, { key: 'Escape' });
+
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('split-more-menu-0')));
+  });
+
+  it('after choosing search once, Escape on the next "…" menu still returns focus to its trigger', async () => {
+    renderThreePanes();
+
+    openSearchFromMenu(0);
+    await waitFor(() => expect(document.activeElement).toBe(searchInputIn(0)));
+
+    fireEvent.keyDown(screen.getByTestId('split-more-menu-0'), { key: 'Enter' });
+    const menu = screen.getByRole('menu');
+    fireEvent.keyDown(menu, { key: 'Escape' });
+
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('split-more-menu-0')));
+  });
+
+  it('moving focus to another field right after opening from the header button is not undone', async () => {
+    render(
+      <TerminalSplitPane
+        worktreeId="wt-4910"
+        splitIndex={0}
+        cliToolId="claude"
+        instanceId="claude"
+        instance={CLAUDE}
+        availableInstances={[CLAUDE]}
+        onInstanceChange={vi.fn()}
+        onFocus={vi.fn()}
+        terminal={<TerminalDisplay output="pane output" isActive splitIndex={0} />}
+        footer={<input data-testid="other-field" />}
+      />,
+    );
+
+    openSearchFromButton(0);
+    const searchInput = screen.getByLabelText('検索キーワード');
+    expect(document.activeElement).toBe(searchInput);
+
+    const other = screen.getByTestId('other-field');
+    other.focus();
+    expect(document.activeElement).toBe(other);
+
+    await wait(20);
+    expect(document.activeElement).toBe(other);
   });
 });
