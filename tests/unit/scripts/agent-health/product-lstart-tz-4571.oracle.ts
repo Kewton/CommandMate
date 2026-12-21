@@ -117,8 +117,9 @@ export interface ReclaimOutcome {
 /** Table B: reclaim_server and reclaim_runner. What does not match is left running, `unknown`. */
 export function reclaimOracle(row: Row): ReclaimOutcome {
   if (row.target === 'gone' || row.target === 'zombie') return { state: 'released', note: 'gone', process: 'dead' };
+  // A time printed by a ps that failed is not a reading.
   const matches =
-    row.target === 'recorded' && (row.record === 'new' || (row.record === 'legacy' && row.writer === row.reader));
+    row.ps !== 'partial' && row.target === 'recorded' && (row.record === 'new' || (row.record === 'legacy' && row.writer === row.reader));
   if (matches) return { state: 'released', note: 'stopped', process: 'dead' };
   return { state: 'unknown', note: 'does not match', process: 'alive' };
 }

@@ -79,7 +79,9 @@ for pid in $FAKE_PS_PID; do
   if [ -e "\${HIDE:-/dev/null/none}" ]; then exit 1; fi
   case " $* " in *" lstart= "*) ;; *) continue ;; esac
   echo read >>"$FAKE_PS_LOG"
-  case "$FAKE_PS_MODE" in
+  mode=$FAKE_PS_MODE
+  case " $FAKE_PS_PARTIAL " in *" $pid "*) mode=partial ;; esac
+  case "$mode" in
     fails) exit 1 ;;
     blank) echo '   '; exit 0 ;;
     partial) '${REAL_PS}' "$@"; exit 1 ;;
@@ -526,7 +528,7 @@ const tableEnded: TableHandle = defineTableTest<GuardOutcome>({
 });
 const askEnded = ahead(() => tableEnded.rows, 10, (row) => observeGuard(product, endedRow(row)));
 
-it.each(['UTC0 Tue Dec  1 10:30:13 2026', 'UTC0 Tue Dec 15 10:30:13 2026'])(
+it.each(['UTC0 Tue Dec  1 10:30:13 2026', 'UTC0 Tue Dec 15 10:30:13 2026', 'UTC0 Thu Dec 31 10:30:13 2026'])(
   'Issue #4571 A10 control: "%s" is a start time, and shows another process (A7)',
   async (record) => {
     const at = { record: 'new', writer: 'UTC0', reader: 'UTC0', target: 'reused', ps: 'reads', when: 'after' };
@@ -534,13 +536,18 @@ it.each(['UTC0 Tue Dec  1 10:30:13 2026', 'UTC0 Tue Dec 15 10:30:13 2026'])(
   }
 );
 
+it('Issue #4571 A10: a record of the day 32 is held', async () => {
+  const at = { record: 'garbage', writer: 'UTC0', reader: 'UTC0', target: 'supervisor', ps: 'reads', when: 'after' };
+  expect(await observeGuard(product, at, 'UTC0 Thu Dec 32 10:30:13 2026')).toEqual(guardOracle(at));
+});
+
 // ------------------------------------------------------------------ table B
 
 const cellOf = (row: TableRow): string => [row.kind, row.record, row.target, row.ps].join('-');
 const pairOf = (row: TableRow): string => `${row.writer} ${row.reader}`;
 
 /** One ledger per pair of time zones, holding every resource of the pair; one reclaim_ledger over it. */
-async function reclaimPair(cells: TableRow[]): Promise<Map<string, ReclaimOutcome>> {
+async function reclaimPair(cells: TableRow[], dir = product): Promise<Map<string, ReclaimOutcome>> {
   const { writer, reader } = cells[0] as { writer: string; reader: string };
   const base = path.join(root, `b${++seq}`);
   fs.mkdirSync(base);
@@ -562,7 +569,7 @@ async function reclaimPair(cells: TableRow[]): Promise<Map<string, ReclaimOutcom
     }, 'the servers to show their environment');
     const recordedPid = (cell: (typeof made)[number]): number => 
       cell.row.target === 'recorded' || cell.row.target === 'zombie' ? cell.pid : 1;
-    const fresh = await newRecords(product, made.map((cell) => ({ zone: writer, pid: recordedPid(cell) })));
+    const fresh = await newRecords(dir, made.map((cell) => ({ zone: writer, pid: recordedPid(cell) })));
     const legacy = made.map((cell) => legacyRecord(writer, recordedPid(cell)));
     for (const { pid } of made.filter(({ row }) => row.target === 'zombie')) await own.end(pid);
     const file = path.join(base, 'ledger.json');
@@ -581,10 +588,11 @@ async function reclaimPair(cells: TableRow[]): Promise<Map<string, ReclaimOutcom
         })),
       })
     );
-    const ran = await bash(['-c', '. "$0"; reclaim_ledger "$1"', path.join(product, LIB), file], {
+    const ran = await bash(['-c', '. "$0"; reclaim_ledger "$1"', path.join(dir, LIB), file], {
       TZ: reader,
-      FAKE_PS_PID: made.filter(({ row }) => row.ps === 'fails').map(({ pid }) => pid).join(' '),
+      FAKE_PS_PID: made.filter(({ row }) => row.ps !== 'reads').map(({ pid }) => pid).join(' '),
       FAKE_PS_MODE: 'fails',
+      FAKE_PS_PARTIAL: made.filter(({ row }) => row.ps === 'partial').map(({ pid }) => pid).join(' '),
     });
     const ledger = JSON.parse(fs.readFileSync(file, 'utf8')) as {
       resources: Array<{ id: string; state: ReclaimOutcome['state']; note?: string }>;
@@ -620,12 +628,16 @@ const tableB: TableHandle = defineTableTest<ReclaimOutcome>({
     record: { values: ['new', 'legacy', 'empty'], neutral: 'new' },
     target: { values: ['recorded', 'reused', 'gone', 'zombie'], neutral: 'recorded' },
     ps: {
-      values: ['reads', 'fails'],
+      values: ['reads', 'fails', 'partial'],
       neutral: 'reads',
       alike: [{ value: 'fails', reason: 'an empty record matches nothing, a failed read included' }],
     },
   },
   exclude: [
+    {
+      when: (r) => r.ps === 'partial' && !(r.record === 'legacy' && r.target === 'recorded' && r.writer === 'UTC0' && r.reader === 'UTC0'),
+      reason: 'the row is an old record that the printed time would match; the guard runs every pair (A5)',
+    },
     { when: (r) => r.ps === 'fails' && !(r.record === 'empty' && r.target === 'recorded'), reason: 'the row is an empty record against an empty read' },
     { when: (r) => r.record === 'empty' && r.writer !== 'UTC0', reason: 'an empty record has no time zone of its writer' },
     { when: (r) => r.record === 'empty' && r.target === 'reused', reason: 'an empty record says nothing a reused pid could differ from' },
@@ -743,6 +755,73 @@ describe('Issue #4571: proc_lstart', () => {
 
   it('keeps UTC0 to the one ps: the shell and its date stay in their own time zone (I11)', async () => {
     expect(await read('Asia/Tokyo', 'reads', 'proc_lstart "$1" >/dev/null; echo "$TZ $(date +%z)"')).toBe('Asia/Tokyo +0900\n');
+  });
+});
+
+/** `UTC0 Mon Dec 21 10:30:13 2026` with some of its parts replaced. */
+function recordOf(parts: { weekday?: string; month?: string; day?: string; time?: string; year?: string }): string {
+  const { weekday = 'Mon', month = 'Dec', day = '21', time = '10:30:13', year = '2026' } = parts;
+  return `UTC0 ${weekday} ${month} ${day} ${time} ${year}`;
+}
+
+/**
+ * What ps can print behind the mark, and what it cannot: the two sides of every field's edge. Whether the date is on
+ * the calendar is not asked, so a record that changed into another time of the right form is read as another
+ * process's (the known limit).
+ */
+const START_TIMES: Record<string, string> = Object.fromEntries([
+  ...[' 1', ' 9', '10', '29', '30', '31'].map((day) => [`day "${day}"`, recordOf({ day })]),
+  ...['00', '19', '20', '23'].map((hour) => [`hour ${hour}`, recordOf({ time: `${hour}:30:13` })]),
+  ...['00', '59'].map((minute) => [`minute ${minute}`, recordOf({ time: `10:${minute}:13` })]),
+  ...['00', '59', '60'].map((second) => [`second ${second}`, recordOf({ time: `10:30:${second}` })]),
+  ...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((weekday) => [`weekday ${weekday}`, recordOf({ weekday })]),
+  ...['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].map((month) => [`month ${month}`, recordOf({ month })]),
+  ['known limit: Feb 30', recordOf({ month: 'Feb', day: '30' })],
+  ['known limit: a weekday that is not the date\'s', recordOf({ weekday: 'Tue' })],
+]);
+const NO_START_TIMES: Record<string, string> = Object.fromEntries([
+  ...[' 0', '00', '01', '32', '39', '1', '0 '].map((day) => [`day "${day}"`, recordOf({ day })]),
+  ...['24', '29', '9', ' 9'].map((hour) => [`hour "${hour}"`, recordOf({ time: `${hour}:30:13` })]),
+  ...['60', '99', '5'].map((minute) => [`minute ${minute}`, recordOf({ time: `10:${minute}:13` })]),
+  ...['61', '69', '5'].map((second) => [`second ${second}`, recordOf({ time: `10:30:${second}` })]),
+  ...['Xxx', 'mon', '月'].map((weekday) => [`weekday ${weekday}`, recordOf({ weekday })]),
+  ...['Yyy', 'dec', '12月'].map((month) => [`month ${month}`, recordOf({ month })]),
+  ...['202', '20260', 'abcd', '２０２６'].map((year) => [`year ${year}`, recordOf({ year })]),
+  ['two spaces after the weekday', 'UTC0 Mon  Dec 21 10:30:13 2026'],
+  ['two spaces before a day of two digits', 'UTC0 Mon Dec  21 10:30:13 2026'],
+  ['two spaces before the time', 'UTC0 Mon Dec 21  10:30:13 2026'],
+  ['two spaces before the year', 'UTC0 Mon Dec 21 10:30:13  2026'],
+  ['no space after the weekday', 'UTC0 MonDec 21 10:30:13 2026'],
+  ['no space before the time', 'UTC0 Mon Dec 2110:30:13 2026'],
+  ['no space before the year', 'UTC0 Mon Dec 21 10:30:132026'],
+  ['a tab for a space', 'UTC0 Mon Dec 21\t10:30:13 2026'],
+  ['something in front', 'UTC0 xMon Dec 21 10:30:13 2026'],
+  ['a space in front', 'UTC0  Mon Dec 21 10:30:13 2026'],
+  ['something behind', `${recordOf({})}x`],
+  ['a space behind', `${recordOf({})} `],
+  ['the mark alone', 'UTC0 '],
+  ['no mark', 'Mon Dec 21 10:30:13 2026'],
+]);
+
+/** proc_lstart_shaped over every text, in one bash; the texts it takes for a start time. */
+async function shaped(dir: string, texts: string[]): Promise<string[]> {
+  const script = '. "$0"; for at; do if proc_lstart_shaped "$at"; then printf "%s\\n" "$at"; fi; done; echo end';
+  // Where the locale exists (macOS), a range of digits takes full-width ones too in bash 3.2.
+  const ran = await bash(['-c', script, path.join(dir, LIB), ...texts], { LC_ALL: 'ja_JP.UTF-8' });
+  const lines = ran.stdout.split('\n');
+  expect(lines.slice(-2), ran.stderr).toEqual(['end', '']);
+  return lines.slice(0, -2);
+}
+
+describe('Issue #4571 A10: proc_lstart_shaped', () => {
+  let answers: Promise<string[]> | undefined;
+  const taken = (): Promise<string[]> => (answers ??= shaped(product, [...Object.values(START_TIMES), ...Object.values(NO_START_TIMES)]));
+
+  it.each(Object.entries(START_TIMES))('takes %s', async (_what, text) => {
+    expect(await taken()).toContain(text);
+  });
+  it.each(Object.entries(NO_START_TIMES))('refuses %s', async (_what, text) => {
+    expect(await taken()).not.toContain(text);
   });
 });
 
@@ -967,7 +1046,44 @@ const onEnded = (point: string, instead: Partial<Record<keyof GuardOutcome, unkn
 /** A live supervisor whose resources were reclaimed and whose result was published: the defect. */
 const TAKEN = { supervisor: 'alive', ledger: 'closed', runnerProcess: 'dead', published: 'deadline-guard' };
 
+/** A part of proc_lstart_shaped loosened (or cut); `row` is the text it then answers wrongly. */
+const shapeMutant = (name: string, from: string, to: string, row: string): Mutant => {
+  const expected = row in START_TIMES ? 'taken' : 'refused';
+  const text = START_TIMES[row] ?? NO_START_TIMES[row];
+  return {
+    name,
+    file: LIB,
+    from,
+    to,
+    red: `A10, ${row}`,
+    observe: async (dir) => ((await shaped(dir, [text])).length === 1 ? 'taken' : 'refused'),
+    expected,
+    instead: expected === 'taken' ? 'refused' : 'taken',
+  };
+};
+
 const MUTANTS: Mutant[] = [
+  shapeMutant('any weekday (S1)', 'Sat\\ *)', 'Sat\\ * | ???\\ *)', 'weekday Xxx'),
+  shapeMutant('any month (S2)', 'Dec\\ *)', 'Dec\\ * | ???\\ *)', 'month Yyy'),
+  shapeMutant('no day of the thirties (S3)', ' | 3[01]\\ *)', ')', 'day "31"'),
+  shapeMutant('days to 39', '3[01]\\ *)', '3$d\\ *)', 'day "32"'),
+  shapeMutant('the day 0', '\\ [123456789]\\ *', '\\ $d\\ *', 'day " 0"'),
+  shapeMutant('a day padded with 0', '[12]$d\\ *', '[012]$d\\ *', 'day "01"'),
+  shapeMutant('hours to 29', '2[0123]:*)', '2$d:*)', 'hour "24"'),
+  shapeMutant('minutes to 99', '[012345]$d:*)', '$d$d:*)', 'minute 60'),
+  shapeMutant('seconds to 69', '60\\ *)', '6$d\\ *)', 'second 61'),
+  shapeMutant('any year (S4)', '$d$d$d$d)', '*)', 'year 202'),
+  shapeMutant('anything behind the year', '$d$d$d$d)', '$d$d$d$d*)', 'year 20260'),
+  {
+    name: 'proc_matches reading an old record without the exit of ps',
+    file: LIB,
+    from: '[ "$(proc_lstart_legacy "$1")" = "$2" ]',
+    to: '[ "$(proc_lstart_local "$1")" = "$2" ]',
+    red: 'table B, legacy, partial',
+    observe: async (dir) => [...(await reclaimPair(tableB.rows.filter((row) => row.ps === 'partial'), dir)).values()].map(({ state }) => state),
+    expected: ['unknown', 'unknown'],
+    instead: ['released', 'released'],
+  },
   { name: 'the ledger time read without TZ=UTC0', file: LIB, from: 'LC_ALL=C TZ=UTC0 ps', to: 'LC_ALL=C ps', red: 'A1', ...onA({}, TAKEN) },
   { name: 'held turned into a reclaim', file: GUARD, from: 'continue # held', to: ': # held', red: 'A3', ...onA({ record: 'legacy' }, TAKEN) },
   {
