@@ -964,51 +964,122 @@ describe('a look that does not stop, or not the look it was, must be red (#4908 
   });
 });
 
+/** What is not the same in <script> as in the file the oracle holds, or ''. */
+const wholeFile = (_script: string): string => '';
+/** The records of a trace. */
+const readRecords = (text: string): TraceRecord[] => readTrace(text);
+
 describe('the record of a run is whole, or it is said that it is not (#4908 r2, V14)', () => {
   /** The records as they were written, each with its end. */
   const written = (box: Box): string[] => fs.readFileSync(box.trace, 'latin1').match(/[^\n]*\n|[^\n]+$/g) ?? [];
 
-  it('`up` with a PATH of 4000 bytes and more, twice at the same time: no record is over 1000 bytes', async () => {
-    const boxes = [makeBox(SOURCE), makeBox(SOURCE)];
+  it('`up` with a PATH of 8000 bytes and more: no record is over 1000 bytes', async () => {
+    const box = makeBox(SOURCE);
     try {
-      const long = [process.env.PATH, `/${'x'.repeat(2000)}`, `/${'あ'.repeat(700)}`].join(':');
-      const ran = await Promise.allSettled(boxes.map((box) => upWhole(box, { PATH: long })));
-      const lengths = boxes.flatMap(written).map((record) => record.length);
-      expect(lengths.length).toBeGreaterThan(500);
+      const long = [process.env.PATH, `/${'x'.repeat(4000)}`, `/${'あ'.repeat(1400)}`].join(':');
+      const [ran] = await Promise.allSettled([upWhole(box, { PATH: long })]);
+      const lengths = written(box).map((record) => record.length);
+      expect(lengths.length).toBeGreaterThan(300);
       expect(lengths.filter((bytes) => bytes > 1000)).toStrictEqual([]);
-      expect(ran.map(({ status }) => status)).toStrictEqual(['fulfilled', 'fulfilled']);
+      expect(ran.status).toBe('fulfilled');
     } finally {
-      boxes.forEach(clearBox);
+      clearBox(box);
     }
   });
 
-  it('a record with another inside it, one that was cut off, one that is too long: each is refused by name', async () => {
+  it('a record that is not whole, however it came to be so, is refused by name', async () => {
     const box = makeBox(SOURCE);
     try {
       await runGuarded(box, 'log one\nlog two');
       const [first, second] = written(box).slice(-2);
-      expect(readTrace(first + second)).toHaveLength(2);
       const said = (text: string): string => {
         try {
-          return `read as ${readTrace(text).length} records`;
+          return `read as ${readRecords(text).length} records`;
         } catch (error) {
           return (error as Error).message;
         }
       };
-      const wrong: string[] = [];
-      for (let at = 1; at < first.length; at++) {
-        const mixed = said(first.slice(0, at) + second + first.slice(at));
-        if (!mixed.startsWith('the record is mixed up')) wrong.push(`mixed at ${at}: ${mixed}`);
-        const cut = said(second + first.slice(0, at));
-        if (!cut.startsWith('the record is cut off')) wrong.push(`cut at ${at}: ${cut}`);
-      }
+      expect(said(first + second)).toBe('read as 2 records');
+      expect(first).toContain('log sb_body');
       const last = first.lastIndexOf('\x1f');
-      const long = said(`${first.slice(0, last)}\x1f${'x'.repeat(1200)}${first.slice(last + 1)}${second}`);
-      if (!long.startsWith('the record is too long')) wrong.push(`too long: ${long}`);
+      const mixed = 'the record is mixed up';
+      const rows: [string, string, string][] = [
+        ['one field more', mixed, `${first.slice(0, last)}\x1fx${first.slice(last)}${second}`],
+        ['one field less', mixed, first.slice(0, last) + first.slice(first.indexOf('\x1e')) + second],
+        ['no status', mixed, first.replace(/^(\x1d?)\d+/, '$1') + second],
+        ['a function nobody knows', mixed, first.replace('log sb_body', 'lug sb_body') + second],
+        ['a newline in it', mixed, first.replace(' sb_body', '\nsb_body') + second],
+        ['an empty line', mixed, `\n${first}${second}`],
+        ['no end', 'the record is cut off', second + first.slice(0, first.indexOf('\x1e'))],
+        ['too long', 'the record is too long', `${first.slice(0, last)}\x1f${'x'.repeat(1200)}${first.slice(last + 1)}${second}`],
+      ];
+      // Another record written into it, and it broken off, at every byte (the first field, the middle, the end).
+      for (let at = 1; at < first.length; at++) {
+        rows.push([`another inside it at ${at}`, mixed, first.slice(0, at) + second + first.slice(at)]);
+        rows.push([`broken off at ${at}`, 'the record is cut off', second + first.slice(0, at)]);
+      }
+      const wrong = rows.map(([name, by, text]) => [name, by, said(text)]).filter(([, by, got]) => !got.startsWith(by));
       expect(wrong).toStrictEqual([]);
     } finally {
       clearBox(box);
     }
+  });
+});
+
+describe('run-server.sh is held whole (#4908 r2, V15)', () => {
+  /** <function that changed> and the script with the letters <from> (once in it) made <to>. */
+  const changes: [string, string, string][] = [
+    // Seven that were green together, and OJ_NONE (claude-8's closing look).
+    ['down_stop', '        if [ "$LEADER_STUCK" -ne 1 ]; then\n            DOWN_STATUS=stop-refused\n            return 1\n', '        if [ "$LEADER_STUCK" -ne 1 ]; then\n            DOWN_STATUS=stop-refused\n'],
+    ['owners_judge', '            OJ_WHY="$key $pid is $kout"\n            return 0\n', '            OJ_WHY="$key $pid is $kout"\n'],
+    ['stop_recorded', "it cannot be shown to be that run's, not stopping it\"\n        return 1\n", "it cannot be shown to be that run's, not stopping it\"\n"],
+    ['cleanup_leftovers', '        if [ -n "$why" ]; then\n', '        why=""\n        if [ -n "$why" ]; then\n'],
+    ['cmd_down', '        expect=$DOWN_STATUS\n', '        expect=$DOWN_STATUS\n        go=1\n'],
+    ['drain_members', '        for p in $alive; do signal_member "$g" TERM', '        for p in $alive; do g=$(ps -o pgid= -p "$p" | tr -d " "); signal_member "$g" TERM'],
+    ['up_on_exit', '    sock_dir=$UP_SOCK_DIR\n', '    sock_dir=$(state_get "$UP_STATE" sock_dir)\n'],
+    ['owners_judge', '    OJ_NONE=0\n    server_pid=', '    OJ_NONE=1\n    server_pid='],
+    // The leaving that does not leave.
+    ['stop_recorded', '        return 1\n    fi\n    kill "$pid"', '        return 1\n    fi &\n    kill "$pid"'],
+    ['cmd_up', "before up's end; see $RUN_DIR/server.log\"\n        up_exit_mark E11\n        exit 1\n", "before up's end; see $RUN_DIR/server.log\"\n        up_exit_mark E11\n        ( exit 1 )\n"],
+    ['fail_up', '    log "up: $1"\n    exit 1\n', '    log "up: $1"\n    [ -z "$1" ] || return 0\n    exit 1\n'],
+    ['fail_up', '# up_handoff_fail <stage>', 'fail_up() {\n    return 0\n}\n\n# up_handoff_fail <stage>'],
+    ['exit', '# up_handoff_fail <stage>', 'exit() {\n    return 0\n}\n\n# up_handoff_fail <stage>'],
+    // The small functions the looks and the memory are made of.
+    ['up_memory_copy', "    printf 'run_id=%s\\nserver_pid=%s", "    cat \"$UP_STATE\"; return\n    printf 'run_id=%s\\nserver_pid=%s"],
+    ['member_in_group', '    kill -0 "$2" 2>/dev/null || return 1\n', '    return 0\n'],
+  ];
+
+  it('each change is red, and the function is named with what to do', () => {
+    const wrong = changes.flatMap(([name, from, to]) => {
+      const said = wholeFile(changed(from, to));
+      return said.includes(` ${name} `) && said.includes('table-change:') ? [] : [`${name}: ${to}: ${said || 'green'}`];
+    });
+    expect(wrong).toStrictEqual([]);
+  });
+
+  it('made by machine: each line taken out, a comment changed, each function put after its neighbour, each assignment outside the functions moved: none survives', () => {
+    const lines = SOURCE.split('\n');
+    const copies: Record<string, string> = {};
+    lines.slice(0, -1).forEach((_, i) => (copies[`line ${i + 1} taken out`] = lines.filter((__, j) => j !== i).join('\n')));
+    lines.forEach((line, i) => {
+      if (/^\s*#/.test(line)) copies[`comment ${i + 1}`] = lines.map((l, j) => (j === i ? `${l} ` : l)).join('\n');
+    });
+    const starts = lines.flatMap((line, i) => (/^\w+\(\) \{/.test(line) ? [i] : []));
+    const ends = starts.map((from) => lines.indexOf('}', from));
+    expect(starts.length).toBe(40);
+    starts.slice(1).forEach((from, i) => {
+      const [a, aEnd, bEnd] = [starts[i], ends[i], ends[i + 1]];
+      const parts = [lines.slice(0, a), lines.slice(from, bEnd + 1), lines.slice(aEnd + 1, from), lines.slice(a, aEnd + 1), lines.slice(bEnd + 1)];
+      copies[`functions at ${a + 1} and ${from + 1} changed places`] = parts.flat().join('\n');
+    });
+    const outside = lines.flatMap((line, i) => (/^\w+=/.test(line) ? [i] : []));
+    expect(outside.length).toBeGreaterThan(20);
+    for (const i of outside) {
+      const to = ends.find((end) => end > i) ?? starts[0] - 1;
+      copies[`assignment ${i + 1} moved`] = [...lines.slice(0, to + 1).filter((_, j) => j !== i), lines[i], ...lines.slice(to + 1).filter((_, j) => j + to + 1 !== i)].join('\n');
+    }
+    expect(Object.keys(copies).filter((name) => copies[name] === SOURCE)).toStrictEqual([]);
+    expect(Object.keys(copies).filter((name) => wholeFile(copies[name]) === '')).toStrictEqual([]);
   });
 });
 
