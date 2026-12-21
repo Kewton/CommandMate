@@ -578,6 +578,16 @@ async function compareNodePathRow(
   }
 }
 
+function prepareSymlinkedScriptsSandbox(): { sandbox: Sandbox; elsewhereDir: string } {
+  const sandbox = createSandbox();
+  const elsewhereDir = path.join(sandbox.root, 'elsewhere');
+  fs.mkdirSync(elsewhereDir, { recursive: true });
+  const elsewhereScripts = path.join(elsewhereDir, 'scripts');
+  fs.renameSync(path.join(sandbox.project, 'scripts'), elsewhereScripts);
+  fs.symlinkSync(elsewhereScripts, path.join(sandbox.project, 'scripts'), 'dir');
+  return { sandbox, elsewhereDir };
+}
+
 // =============================================================================
 // Expected wording
 // =============================================================================
@@ -1559,6 +1569,66 @@ describe('Issue #4916 r2: path comparison follows Node path.resolve order', () =
       expectedStderr: '',
       port: sandbox.envPort,
     });
+  });
+});
+
+describe('Issue #4916 r3: .env stays in <project> when scripts is a symlink', () => {
+  it('reads <project>/.env instead of the symlink target parent .env', () => {
+    const { sandbox, elsewhereDir } = prepareSymlinkedScriptsSandbox();
+    const projectDb = path.join(sandbox.project, 'project.db');
+    const projectRoot = path.join(sandbox.project, 'repos');
+    writeEnv(
+      sandbox,
+      [
+        `CM_DB_PATH=${projectDb}`,
+        `CM_ROOT_DIR=${projectRoot}`,
+        `CM_PORT=${sandbox.envPort}`,
+        `CM_AUTH_TOKEN_HASH=${SECRET}`,
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(elsewhereDir, '.env'),
+      [
+        `CM_DB_PATH=${path.join(elsewhereDir, 'other.db')}`,
+        `CM_ROOT_DIR=${path.join(elsewhereDir, 'other-root')}`,
+        `CM_PORT=${sandbox.otherPort}`,
+        `CM_AUTH_TOKEN_HASH=${SECRET}_OTHER`,
+        '',
+      ].join('\n'),
+    );
+    const run = runShell(
+      sandbox,
+      'source scripts/load-env.sh; rc=$?; printf "%s\\n" "$CM_DB_PATH|$CM_ROOT_DIR|$CM_PORT"; exit $rc',
+      { extraEnv: {} },
+    );
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.result.stderr).toBe('');
+    expect(run.result.stdout).toBe(`${projectDb}|${projectRoot}|${sandbox.envPort}\n`);
+  });
+
+  it('names <project>/.env in the mismatch hint when scripts is a symlink', () => {
+    const { sandbox, elsewhereDir } = prepareSymlinkedScriptsSandbox();
+    writeEnv(sandbox, failureEnv(sandbox));
+    fs.writeFileSync(
+      path.join(elsewhereDir, '.env'),
+      [
+        `CM_DB_PATH=${path.join(elsewhereDir, 'other.db')}`,
+        `CM_ROOT_DIR=${path.join(elsewhereDir, 'other-root')}`,
+        `CM_PORT=${sandbox.otherPort}`,
+        `CM_AUTH_TOKEN_HASH=${SECRET}_OTHER`,
+        '',
+      ].join('\n'),
+    );
+    const before = workspaceSnapshot(sandbox);
+    const run = runScript(sandbox, 'scripts/stop.sh', {
+      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
+    });
+    assertFailure(sandbox, run, ['CM_DB_PATH'], {
+      forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite'],
+    });
+    expect(run.result.stderr).not.toContain(path.join(elsewhereDir, '.env'));
+    expect(workspaceSnapshot(sandbox)).toEqual(before);
   });
 });
 
