@@ -168,44 +168,75 @@ export function quotedWithoutBoxRule(row: string): string {
 // Auto-Yes: what reaches the pane, by tool, setting and screen.
 // ---------------------------------------------------------------------------
 
-export const GATE_TOOLS = ['command-code', 'antigravity', 'claude', 'codex'] as const;
-export type GateTool = (typeof GATE_TOOLS)[number];
+export type GateTool = 'command-code' | 'antigravity' | 'claude' | 'codex';
 
 /** Every way an operator can have `CM_AUTOYES_DIALOG_GATE` set for one tool. */
-export const GATE_SETTINGS = ['unset', 'tool=legacy', 'tool=enforce', '*=legacy'] as const;
-export type GateSetting = (typeof GATE_SETTINGS)[number];
+export type GateSetting = 'unset' | 'tool=legacy' | 'tool=enforce' | '*=legacy';
 
-export const GATE_SCREENS = ['quoted', 'live in a shell', 'live under the box'] as const;
-export type GateScreen = (typeof GATE_SCREENS)[number];
+export type GateScreen = 'quoted' | 'live in a shell' | 'live under the box';
 
-/** Typed keys in order: the text, then a bare Enter (an empty text). */
-const ANSWERED: readonly string[] = ['y', ''];
-const NOTHING: readonly string[] = [];
+/**
+ * One Auto-Yes tick: what `detectAndRespondToPrompt` answered, then every key
+ * that reached the pane (`Enter` is the bare one).
+ */
+export type GateOutcome = string;
+export type GateRow = readonly [tool: GateTool, setting: GateSetting, screen: GateScreen, before: GateOutcome, after: GateOutcome];
 
-/** The gate each tool runs with nothing set, as the rollout table has had it since #1928 / #2250. */
-const DEFAULT_GATE: Record<GateTool, 'legacy' | 'enforce'> = {
-  'command-code': 'legacy', antigravity: 'legacy', claude: 'enforce', codex: 'enforce',
-};
-
-export interface GateRow {
-  tool: GateTool;
-  setting: GateSetting;
-  screen: GateScreen;
-  /** Measured on 24a2682be, before the fix. */
-  before: readonly string[];
-  after: readonly string[];
-}
-
-/** agy declares no dialog rules, and the gate judges only a tool that does: `enforce` changes nothing for it. */
-const GATE_HAS_NO_RULES: readonly GateTool[] = ['antigravity'];
-
-/** An `enforce` gate answers no yes/no at all; a `legacy` one answers a live one, and used to answer a quoted one. */
-export const GATE_ROWS: readonly GateRow[] = GATE_TOOLS.flatMap(tool => GATE_SETTINGS.flatMap(setting => {
-  const mode = setting === 'unset' ? DEFAULT_GATE[tool] : setting === 'tool=enforce' ? 'enforce' : 'legacy';
-  const open = mode === 'legacy' || GATE_HAS_NO_RULES.includes(tool);
-  const before = open ? ANSWERED : NOTHING;
-  return GATE_SCREENS.map(screen => ({ tool, setting, screen, before, after: screen === 'quoted' ? NOTHING : before }));
-}));
+/**
+ * Written out, not derived. `before` was measured on the src of 5f9a207e2 (the
+ * commit with the tests only, so the src from before the fix). antigravity's
+ * `enforce` rows answer because it declares no dialog rules for the gate to ask.
+ */
+export const GATE_ROWS: readonly GateRow[] = [
+  ['command-code', 'unset', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['command-code', 'unset', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['command-code', 'unset', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['command-code', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['command-code', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['command-code', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['command-code', 'tool=enforce', 'quoted', 'no_answer', 'no_prompt'],
+  ['command-code', 'tool=enforce', 'live in a shell', 'no_answer', 'no_answer'],
+  ['command-code', 'tool=enforce', 'live under the box', 'no_answer', 'no_answer'],
+  ['command-code', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['command-code', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['command-code', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', 'unset', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['antigravity', 'unset', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', 'unset', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['antigravity', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', 'tool=enforce', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['antigravity', 'tool=enforce', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', 'tool=enforce', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['antigravity', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['antigravity', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['claude', 'unset', 'quoted', 'no_answer', 'no_prompt'],
+  ['claude', 'unset', 'live in a shell', 'no_answer', 'no_answer'],
+  ['claude', 'unset', 'live under the box', 'no_answer', 'no_answer'],
+  ['claude', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['claude', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['claude', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['claude', 'tool=enforce', 'quoted', 'no_answer', 'no_prompt'],
+  ['claude', 'tool=enforce', 'live in a shell', 'no_answer', 'no_answer'],
+  ['claude', 'tool=enforce', 'live under the box', 'no_answer', 'no_answer'],
+  ['claude', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['claude', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['claude', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['codex', 'unset', 'quoted', 'no_answer', 'no_prompt'],
+  ['codex', 'unset', 'live in a shell', 'no_answer', 'no_answer'],
+  ['codex', 'unset', 'live under the box', 'no_answer', 'no_answer'],
+  ['codex', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['codex', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['codex', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['codex', 'tool=enforce', 'quoted', 'no_answer', 'no_prompt'],
+  ['codex', 'tool=enforce', 'live in a shell', 'no_answer', 'no_answer'],
+  ['codex', 'tool=enforce', 'live under the box', 'no_answer', 'no_answer'],
+  ['codex', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
+  ['codex', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
+  ['codex', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+];
 
 // ---------------------------------------------------------------------------
 // Which captures are looked at.

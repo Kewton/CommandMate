@@ -20,7 +20,9 @@
  * compare the three readings before and after the fix.
  *
  * Two holes are known and pinned with `it.fails`, both in codex's own files and
- * both older than this fix: Issue #4933 and #4839 PR-3.
+ * both older than this fix: Issue #4933 and #4839 PR-3. Each compares the whole
+ * outcome (`stillTheKnownSymptom`), so any other failure turns it red as well,
+ * and an ordinary test next to it runs the same path to its healthy end.
  *
  * @vitest-environment node
  */
@@ -28,6 +30,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextRequest } from 'next/server';
@@ -61,7 +64,7 @@ vi.mock('@/lib/session/cli-session', async (importOriginal) => ({
   captureSessionOutputFresh: vi.fn(async () => capture.frame),
 }));
 
-let db: Database.Database;
+let db: Database.Database | undefined;
 vi.mock('@/lib/db/db-instance', () => ({ getDbInstance: () => db, closeDbInstance: () => undefined }));
 vi.mock('@/lib/polling/response-poller', () => ({ startPolling: vi.fn(), stopPolling: vi.fn() }));
 vi.mock('@/lib/realtime/terminal-broadcast', () => ({
@@ -94,6 +97,7 @@ import { assessPromptAnswerability } from '@/lib/polling/auto-yes-dialog-gate';
 import { clearAutoYesPolicyCache } from '@/lib/polling/auto-yes-policy';
 import { clearPolicySuppressions } from '@/lib/polling/auto-yes-suppression-state';
 import { detectPromptWithOptions } from '@/lib/polling/response-checker';
+import { PROMPT_WAITING_CODE } from '@/lib/session/prompt-waiting-guard';
 import {
   bare,
   BASES,
@@ -101,9 +105,6 @@ import {
   distancesOf,
   FORMS,
   GATE_ROWS,
-  GATE_SCREENS,
-  GATE_SETTINGS,
-  GATE_TOOLS,
   leftOut,
   liveInShell,
   liveUnderBox,
@@ -113,6 +114,7 @@ import {
   typedInBox,
   UNDER_LIVE,
   type Base,
+  type GateRow,
 } from './quoted-yes-no-4921.oracle';
 
 const clean = (raw: string): string => stripBoxDrawing(stripAnsi(raw));
@@ -147,6 +149,21 @@ function isCandidate(reader: Reader, raw: string, tool: CLIToolType): boolean {
     ? stripBoxDrawing(usesFullFramePrompt(tool) ? frame.clean : frame.lastLines)
     : clean(raw);
   return detectPrompt(text, buildDetectPromptOptions(tool)).promptData?.type === 'yes_no';
+}
+
+/**
+ * The body of an `it.fails`: fails only while the outcome is exactly the known
+ * symptom. Fixed, or broken in some other way, it does not fail — and the
+ * `it.fails` around it turns red. `observe` throwing is another way.
+ */
+async function stillTheKnownSymptom<T>(observe: () => T | Promise<T>, symptom: T, wanted: T): Promise<void> {
+  let outcome: T;
+  try {
+    outcome = await observe();
+  } catch {
+    return;
+  }
+  if (isDeepStrictEqual(outcome, symptom)) expect(outcome).toEqual(wanted);
 }
 
 const SUBJECT = 'Delete the notes';
@@ -267,11 +284,22 @@ describe('[#4921] known hole, Issue #4933: codex\'s status misses a live questio
   // codex's own `isStalePrompt` drops any prompt on a frame with its composer at
   // the bottom. When #4933 closes it, these turn red: make them plain `it`s.
   const screens = BASES.filter(b => b.tool === 'codex').flatMap(base => UNDER_LIVE.map(under => ({
-    name: `${base.name}, ${under.name} below it`, raw: liveUnderBox(base, [FORMS[0].row(LIVE)], under.rows),
+    name: `${base.name}, ${under.name} below it`,
+    raw: liveUnderBox(base, [FORMS[0].row(LIVE)], under.rows),
+    symptom: { status: base.state === 'idle' ? 'ready' : 'running', active: false, question: null as string | null },
   })));
+  const statusOf = (raw: string) => {
+    const { status, hasActivePrompt } = detectSessionStatus(raw, 'codex');
+    return { status: status as string, active: hasActivePrompt, question: READ.status(raw, 'codex') };
+  };
+  const confirmation = { status: 'waiting', active: true, question: `${LIVE}?` };
 
-  it.fails.each(screens.map(s => [s.name, s.raw] as const))('%s: the status is a confirmation', (_n, raw) => {
-    expect(READ.status(raw, 'codex')).toContain(LIVE);
+  it('the same reading is a confirmation where codex has no box', () => {
+    expect(statusOf(liveInShell(FORMS[0].row(LIVE)))).toEqual(confirmation);
+  });
+
+  it.fails.each(screens.map(s => [s.name, s] as const))('%s: the status is a confirmation', async (_n, { raw, symptom }) => {
+    await stillTheKnownSymptom(() => statusOf(raw), symptom, confirmation);
   });
 });
 
@@ -373,15 +401,28 @@ const post = (route: typeof send | typeof promptResponse, name: string, body: un
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }) as unknown as NextRequest, { params: Promise.resolve({ id: WT }) });
 
-/** A two-row draft in the box of a 24-column codex whose footer takes four rows. */
-const foldedCodexDraft = (): string =>
-  typedInBox(BASES.find(b => b.name === 'codex 0.179 idle, four rows below')!, 'human draft\n  continued (y/n)');
+/** A draft in the box of a 24-column codex whose footer takes four rows. */
+const foldedCodexDraft = (draft: string): string =>
+  typedInBox(BASES.find(b => b.name === 'codex 0.179 idle, four rows below')!, draft);
+const TWO_ROW_DRAFT = 'human draft\n  continued (y/n)';
 
 const IDLE_BASES = TOOLS.map(tool => BASES.find(b => b.tool === tool && b.state === 'idle')!);
 
+/** One send over `raw`: the answer, and how many messages the driver was handed. */
+async function sendOver(tool: CLIToolType, raw: string): Promise<{ http: number; code: string | undefined; sent: number }> {
+  const typed = vi.spyOn(CLIToolManager.getInstance().getTool(tool), 'sendMessage').mockResolvedValue(undefined);
+  capture.frame = raw;
+  const response = await post(send, 'send', { content: 'go on', cliToolId: tool });
+  const { code } = await response.json();
+  return { http: response.status, code, sent: typed.mock.calls.length };
+}
+
+const REFUSED = { http: 409, code: PROMPT_WAITING_CODE as string | undefined, sent: 0 };
+const WENT_IN = { http: 201, code: undefined as string | undefined, sent: 1 };
+
 describe('[#4921] the routes', () => {
   beforeEach(() => { vi.clearAllMocks(); });
-  afterEach(() => { vi.restoreAllMocks(); db.close(); });
+  afterEach(() => { vi.restoreAllMocks(); db?.close(); });
 
   describe.each(IDLE_BASES.map(b => [b.tool, b] as const))('%s', (tool, base) => {
     beforeEach(() => {
@@ -404,30 +445,54 @@ describe('[#4921] the routes', () => {
     });
 
     it('send goes through over a quotation', async () => {
-      const typed = vi.spyOn(CLIToolManager.getInstance().getTool(tool), 'sendMessage').mockResolvedValue(undefined);
-      capture.frame = quotedInReply(base, FORMS[0].row(SUBJECT), 1);
-      expect((await post(send, 'send', { content: 'go on', cliToolId: tool })).status).toBe(201);
-      expect(typed).toHaveBeenCalledTimes(1);
+      expect(await sendOver(tool, quotedInReply(base, FORMS[0].row(SUBJECT), 1))).toEqual(WENT_IN);
     });
 
-    // Known hole, Issue #4933: codex's status misses the question, so the send goes in.
-    (tool === 'codex' ? it.fails : it)('send is refused by a question under the box', async () => {
-      const typed = vi.spyOn(CLIToolManager.getInstance().getTool(tool), 'sendMessage').mockResolvedValue(undefined);
-      capture.frame = liveUnderBox(base, [FORMS[0].row(LIVE)], []);
-      expect((await post(send, 'send', { content: 'go on', cliToolId: tool })).status).toBe(409);
-      expect(typed).not.toHaveBeenCalled();
+    it('send is refused by a question in a shell, as waiting on a prompt', async () => {
+      expect(await sendOver(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual(REFUSED);
     });
+
+    const underBox = () => sendOver(tool, liveUnderBox(base, [FORMS[0].row(LIVE)], []));
+    if (tool === 'codex') {
+      // Known hole, Issue #4933: codex's status misses the question, so the send goes in.
+      it.fails('send is refused by a question under the box', async () => {
+        await stillTheKnownSymptom(underBox, WENT_IN, REFUSED);
+      });
+    } else {
+      it('send is refused by a question under the box', async () => {
+        expect(await underBox()).toEqual(REFUSED);
+      });
+    }
   });
 
-  // Known hole, closed by #4839 PR-3: with four rows or more under codex's box
-  // `findCodexComposerEndRow` cannot measure where it ends and answers its first
-  // row, so the draft's second row reads as drawn under the box.
-  it.fails('codex, footer folded to four rows: nothing is typed at a draft\'s second row', async () => {
-    openDbFor('codex');
-    vi.spyOn(CLIToolManager.getInstance().getTool('codex'), 'isRunning').mockResolvedValue(true);
-    capture.frame = foldedCodexDraft();
-    await post(promptResponse, 'prompt-response', { answer: 'yes', cliTool: 'codex' });
-    expect(keysSent()).toBe(0);
+  describe('codex, a draft in the box, footer folded to four rows', () => {
+    beforeEach(() => {
+      openDbFor('codex');
+      vi.spyOn(CLIToolManager.getInstance().getTool('codex'), 'isRunning').mockResolvedValue(true);
+    });
+
+    const answerOver = async (raw: string) => {
+      capture.frame = raw;
+      const response = await post(promptResponse, 'prompt-response', { answer: 'yes', cliTool: 'codex' });
+      const { success, reason } = await response.json();
+      return { http: response.status, success, reason, keys: keysSent() };
+    };
+    const refused = { http: 200, success: false, reason: 'prompt_no_longer_active' as string | undefined, keys: 0 };
+
+    it('one row: prompt-response refuses it as gone', async () => {
+      expect(await answerOver(foldedCodexDraft('continued (y/n)'))).toEqual(refused);
+    });
+
+    // Known hole, closed by #4839 PR-3: with four rows or more under codex's box
+    // `findCodexComposerEndRow` cannot measure where it ends and answers its first
+    // row, so the draft's second row reads as drawn under the box.
+    it.fails('two rows: prompt-response refuses it as gone', async () => {
+      await stillTheKnownSymptom(
+        () => answerOver(foldedCodexDraft(TWO_ROW_DRAFT)),
+        { http: 200, success: true, reason: undefined, keys: 2 },
+        refused,
+      );
+    });
   });
 });
 
@@ -438,12 +503,13 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
     clearPolicySuppressions();
     clearAutoYesPolicyCache();
   });
-  afterEach(() => { vi.unstubAllEnvs(); db.close(); });
+  // The two tests of the table itself open no database.
+  afterEach(() => { vi.unstubAllEnvs(); db?.close(); });
 
   let ticks = 0;
 
-  /** One tick over `raw`, on a worktree no earlier answer is held for; the text it typed. */
-  async function tick(tool: CLIToolType, raw: string): Promise<string[]> {
+  /** One tick over `raw`, on a worktree no earlier answer is held for: its result, then every key it sent. */
+  async function tick(tool: CLIToolType, raw: string): Promise<string> {
     const id = `wt-4921-tick-${++ticks}`;
     openDbFor(tool, id);
     capture.frame = raw;
@@ -454,8 +520,12 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
     };
     sendKeys.mockClear();
     sendSpecialKeys.mockClear();
-    await detectAndRespondToPrompt(id, state, tool, clean(raw), clean(raw).split('\n'), tool, raw);
-    return sendKeys.mock.calls.map(call => String(call[1])).filter(text => text !== '');
+    const result = await detectAndRespondToPrompt(id, state, tool, clean(raw), clean(raw).split('\n'), tool, raw);
+    return [
+      result,
+      ...sendKeys.mock.calls.map(call => String(call[1]) || 'Enter'),
+      ...sendSpecialKeys.mock.calls.map(call => `special:${JSON.stringify(call[1])}`),
+    ].join(' ');
   }
 
   const idle = (tool: CLIToolType) => IDLE_BASES.find(b => b.tool === tool)!;
@@ -464,29 +534,26 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
   it.each(LEGACY)('%s (gate off): nothing is typed at a quotation', async tool => {
     if (tool === 'claude') vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'claude=legacy');
     for (const form of FORMS) {
-      expect(await tick(tool, quotedInReply(idle(tool), form.row(SUBJECT), 1)), form.name).toEqual([]);
-      expect(keysSent()).toBe(0);
+      expect(await tick(tool, quotedInReply(idle(tool), form.row(SUBJECT), 1)), form.name).toBe('no_prompt');
     }
   });
 
   it.each(LEGACY)('%s (gate off): a live question gets the answer it got', async tool => {
     if (tool === 'claude') vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'claude=legacy');
     const y = await tick(tool, liveInShell(FORMS[0].row(LIVE)));
-    expect(y).toEqual(['y']);
-    expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], []))).toEqual(y);
-    expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], ['━'.repeat(40)], FORMS[0].row(SUBJECT)))).toEqual(y);
+    expect(y).toBe('responded y Enter');
+    expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], []))).toBe(y);
+    expect(await tick(tool, liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], ['━'.repeat(40)], FORMS[0].row(SUBJECT)))).toBe(y);
   });
 
   it.each(['gemini', 'vibe-local'] as const)('%s: as before, on both', async tool => {
-    expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toEqual(['y']);
-    expect(await tick(tool, quotedWithoutBoxRule(FORMS[0].row(SUBJECT)))).toEqual(['y']);
+    expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toBe('responded y Enter');
+    expect(await tick(tool, quotedWithoutBoxRule(FORMS[0].row(SUBJECT)))).toBe('responded y Enter');
   });
 
   it.each(['claude', 'codex', 'copilot', 'opencode', 'opencode-v2'] as const)('%s (gate on): a yes/no is left alone, as before', async tool => {
-    for (const raw of [liveInShell(FORMS[0].row(LIVE)), quotedInReply(idle(tool), FORMS[0].row(SUBJECT), 1)]) {
-      await tick(tool, raw);
-      expect(keysSent()).toBe(0);
-    }
+    expect(await tick(tool, liveInShell(FORMS[0].row(LIVE)))).toBe('no_answer');
+    expect(await tick(tool, quotedInReply(idle(tool), FORMS[0].row(SUBJECT), 1))).toBe('no_prompt');
   });
 
   describe('by setting', () => {
@@ -496,23 +563,103 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
       'live under the box': (tool: CLIToolType) => liveUnderBox(idle(tool), [FORMS[0].row(LIVE)], []),
     };
 
-    it('covers every tool, setting and screen once', () => {
-      expect(GATE_ROWS).toHaveLength(GATE_TOOLS.length * GATE_SETTINGS.length * GATE_SCREENS.length);
-      expect(GATE_ROWS.filter(row => row.before.length > 0 && row.after.length === 0).length).toBe(11);
+    // Written out here on purpose: a list built from the oracle's own arrays
+    // would shrink together with the table it is there to hold.
+    const EXPECTED_ROWS = [
+      'command-code | unset | quoted',
+      'command-code | unset | live in a shell',
+      'command-code | unset | live under the box',
+      'command-code | tool=legacy | quoted',
+      'command-code | tool=legacy | live in a shell',
+      'command-code | tool=legacy | live under the box',
+      'command-code | tool=enforce | quoted',
+      'command-code | tool=enforce | live in a shell',
+      'command-code | tool=enforce | live under the box',
+      'command-code | *=legacy | quoted',
+      'command-code | *=legacy | live in a shell',
+      'command-code | *=legacy | live under the box',
+      'antigravity | unset | quoted',
+      'antigravity | unset | live in a shell',
+      'antigravity | unset | live under the box',
+      'antigravity | tool=legacy | quoted',
+      'antigravity | tool=legacy | live in a shell',
+      'antigravity | tool=legacy | live under the box',
+      'antigravity | tool=enforce | quoted',
+      'antigravity | tool=enforce | live in a shell',
+      'antigravity | tool=enforce | live under the box',
+      'antigravity | *=legacy | quoted',
+      'antigravity | *=legacy | live in a shell',
+      'antigravity | *=legacy | live under the box',
+      'claude | unset | quoted',
+      'claude | unset | live in a shell',
+      'claude | unset | live under the box',
+      'claude | tool=legacy | quoted',
+      'claude | tool=legacy | live in a shell',
+      'claude | tool=legacy | live under the box',
+      'claude | tool=enforce | quoted',
+      'claude | tool=enforce | live in a shell',
+      'claude | tool=enforce | live under the box',
+      'claude | *=legacy | quoted',
+      'claude | *=legacy | live in a shell',
+      'claude | *=legacy | live under the box',
+      'codex | unset | quoted',
+      'codex | unset | live in a shell',
+      'codex | unset | live under the box',
+      'codex | tool=legacy | quoted',
+      'codex | tool=legacy | live in a shell',
+      'codex | tool=legacy | live under the box',
+      'codex | tool=enforce | quoted',
+      'codex | tool=enforce | live in a shell',
+      'codex | tool=enforce | live under the box',
+      'codex | *=legacy | quoted',
+      'codex | *=legacy | live in a shell',
+      'codex | *=legacy | live under the box',
+    ];
+    /** The rows the fix takes keys away from. */
+    const NO_LONGER_ANSWERED = [
+      'command-code | unset | quoted',
+      'command-code | tool=legacy | quoted',
+      'command-code | *=legacy | quoted',
+      'antigravity | unset | quoted',
+      'antigravity | tool=legacy | quoted',
+      'antigravity | tool=enforce | quoted',
+      'antigravity | *=legacy | quoted',
+      'claude | tool=legacy | quoted',
+      'claude | *=legacy | quoted',
+      'codex | tool=legacy | quoted',
+      'codex | *=legacy | quoted',
+    ];
+    const nameOf = ([tool, setting, screen]: GateRow) => `${tool} | ${setting} | ${screen}`;
+
+    it('the table holds these 48 rows, each once, 16 for each screen', () => {
+      expect(GATE_ROWS.map(nameOf)).toEqual(EXPECTED_ROWS);
+      expect(new Set(EXPECTED_ROWS).size).toBe(48);
+      for (const screen of ['quoted', 'live in a shell', 'live under the box']) {
+        expect(GATE_ROWS.filter(row => row[2] === screen), screen).toHaveLength(16);
+      }
     });
 
-    it.each(GATE_ROWS.map(row => [row.tool, row.setting, row.screen, row] as const))('%s, %s: %s', async (tool, setting, screen, row) => {
+    it('before the fix: these quotations were answered, no other was, and a live question got what it gets', () => {
+      const quoted = GATE_ROWS.filter(row => row[2] === 'quoted');
+      expect(quoted.filter(row => row[3] === 'responded y Enter').map(nameOf)).toEqual(NO_LONGER_ANSWERED);
+      expect(quoted.filter(row => row[3] === 'no_answer')).toHaveLength(16 - NO_LONGER_ANSWERED.length);
+      for (const row of GATE_ROWS.filter(r => r[2] !== 'quoted')) expect(row[3], nameOf(row)).toBe(row[4]);
+    });
+
+    it.each(GATE_ROWS)('%s, %s: %s', async (tool, setting, screen, _before, after) => {
       vi.stubEnv('CM_AUTOYES_DIALOG_GATE', setting === 'unset' ? undefined : setting.replace('tool', tool));
-      await tick(tool, screens[screen](tool));
-      expect(sendKeys.mock.calls.map(call => String(call[1]))).toEqual(row.after);
-      expect(keysSent()).toBe(row.after.length);
+      expect(await tick(tool, screens[screen](tool))).toBe(after);
+    });
+
+    it('codex=legacy, footer folded to four rows: a one-row draft is no prompt', async () => {
+      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+      expect(await tick('codex', foldedCodexDraft('continued (y/n)'))).toBe('no_prompt');
     });
 
     // The same hole as in the routes above, closed by #4839 PR-3.
-    it.fails('codex=legacy, footer folded to four rows: nothing is typed at a draft\'s second row', async () => {
+    it.fails('codex=legacy, footer folded to four rows: a two-row draft is no prompt', async () => {
       vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
-      await tick('codex', foldedCodexDraft());
-      expect(keysSent()).toBe(0);
+      await stillTheKnownSymptom(() => tick('codex', foldedCodexDraft(TWO_ROW_DRAFT)), 'responded y Enter', 'no_prompt');
     });
   });
 });
