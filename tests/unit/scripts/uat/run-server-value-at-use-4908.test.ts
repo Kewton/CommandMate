@@ -115,7 +115,7 @@ if (args[0] === 'write') fs.writeFileSync(record, '{}');
 if (args[0] === 'remove') fs.rmSync(record);
 `;
 
-function makeBox(script: string): Box {
+function makeBox(script: string, _lifeSec = 0): Box {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'v'));
   const put = (file: string, text: string): void => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -218,8 +218,8 @@ interface Ran {
   records: TraceRecord[];
 }
 
-/** guardedScript(<body>) run to its end; a refusal of the guards fails here. */
-async function runGuarded(box: Box, body: string, extra: Record<string, string> = {}): Promise<Ran> {
+/** guardedScript(<body>) run to its end (or until <cut> holds: its shell alone is then SIGKILLed); a refusal of the guards fails here. */
+async function runGuarded(box: Box, body: string, extra: Record<string, string> = {}, cut?: () => boolean): Promise<Ran> {
   fs.writeFileSync(box.trace, '');
   const child = spawn('bash', ['-c', guardedScript(box, body)], { cwd: box.root, env: boxEnv(box, extra), stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
@@ -229,9 +229,13 @@ async function runGuarded(box: Box, body: string, extra: Record<string, string> 
       child.kill('SIGKILL');
       reject(new Error(`a scene did not end within ${REAL_SHELL_SUBPROCESS_TIMEOUT_MS} ms:\n${body}\n${stderr}`));
     }, REAL_SHELL_SUBPROCESS_TIMEOUT_MS);
+    const watch = setInterval(() => {
+      if (cut?.()) child.kill('SIGKILL');
+    }, 20);
     child.once('error', reject);
     child.once('exit', (code) => {
       clearTimeout(timer);
+      clearInterval(watch);
       resolve(code ?? -1);
     });
   });
@@ -603,7 +607,338 @@ describe('controls that must be red (#4908)', () => {
   });
 });
 
+// ------------------------------------------------------------------ V10–V13: the controls of the review (r1)
+
+const RETURN_1 = '        return 1\n';
+const KILLED_CHILD = 'kill -s KILL "$UP_SERVER_PID"';
+const SHOWN_CHILD = '"$(server_lstart_of "$UP_SERVER_PID")"';
+const ITS_GROUP = '"$(lock_obs_pgid handoff-group "$UP_SERVER_PID")"';
+
+/**
+ * Every look the oracle grades `same` or `weak`, by the letters of the script: from <start> to the act <act>. <refusal>:
+ * what makes its refusal stop before the act, and the same without it; <itself>: what it compares made the thing
+ * compared; <target>: a variable the act or the look goes by, or a statement that gives the positional ones anew.
+ */
+interface LookText {
+  acts: (name: string) => boolean;
+  start: string;
+  act: string;
+  refusal: [string, string];
+  itself: [string, string];
+  target: string;
+}
+const LOOKS: LookText[] = [
+  {
+    acts: (name) => name === 'signal signal_member#1',
+    start: 'member_in_group "$1" "$3" || return 1',
+    act: 'kill -s "$2" "$3"',
+    refusal: [' || return 1', ' || :'],
+    itself: ['"$1" "$3" ||', '"$(ps -o pgid= -p "$3" | tr -d " ")" "$3" ||'],
+    target: 'set -- "$1" "$2" 1',
+  },
+  {
+    acts: (name) => name === 'signal stop_recorded#1',
+    start: 'if [ -n "$lstart" ] && [ "$(server_lstart_of "$pid")" != "$lstart" ]; then\n        LEADER_STATE',
+    act: 'kill "$pid"',
+    refusal: [RETURN_1, ''],
+    itself: ['!= "$lstart"', '!= "$(server_lstart_of "$pid")"'],
+    target: 'pid',
+  },
+  {
+    acts: (name) => name === 'signal up_on_exit#1',
+    start: '{ [ -z "$UP_SERVER_LSTART" ] || [',
+    act: KILLED_CHILD,
+    refusal: ['            UP_CHILD_REAPED=1\n        fi\n        if', '        fi\n        if'],
+    itself: ['!= "$UP_SERVER_LSTART" ]; }', `!= ${SHOWN_CHILD} ]; }`],
+    target: 'UP_SERVER_PID',
+  },
+  {
+    acts: (name) => name === 'signal up_handoff_fail#3',
+    start: 'if [ "$(lock_obs_kill0 pid "$UP_SERVER_PID")" = alive ] &&',
+    act: 'kill -s KILL -- "-$UP_SERVER_PID"',
+    refusal: ['= "$UP_SERVER_PID" ]; then', '= "$UP_SERVER_PID" ] || :; then'],
+    itself: ['= "$UP_SERVER_PID" ]; then', `= ${ITS_GROUP} ]; then`],
+    target: 'UP_SERVER_PID',
+  },
+  {
+    acts: (name) => name === 'signal cmd_up#2',
+    start: `if [ ${ITS_GROUP} = "$UP_SERVER_PID" ]; then\n                limit_exit`,
+    act: 'kill -s KILL -- "-$UP_SERVER_PID"',
+    refusal: ['= "$UP_SERVER_PID" ]; then', '= "$UP_SERVER_PID" ] || :; then'],
+    itself: ['= "$UP_SERVER_PID" ]; then', `= ${ITS_GROUP} ]; then`],
+    target: 'UP_SERVER_PID',
+  },
+  {
+    // The 16 calls of state_set_owned are as good as the look in it.
+    acts: (name) => name === 'state state_set_owned#1' || (POINTS[name]?.text ?? '').startsWith('state_set_owned '),
+    start: 'if [ -z "$2" ] || [ ! -f "$1" ]',
+    act: 'state_set "$1" "$3" "$4"',
+    refusal: [RETURN_1, ''],
+    itself: ['!= "$2" ]', '!= "$(state_get "$1" run_id)" ]'],
+    target: 'set -- x "$2" "$3" "$4"',
+  },
+  {
+    acts: (name) => name === 'state cleanup_leftovers#1',
+    start: 'if [ -f "$state" ] && [ "$(state_get "$state" run_id)" = "$run_id" ]; then',
+    act: 'state_set "$state" status cleaned',
+    refusal: ['= "$run_id" ]; then', '= "$run_id" ] || :; then'],
+    itself: ['= "$run_id"', '= "$(state_get "$state" run_id)"'],
+    target: 'state',
+  },
+  {
+    acts: (name) => name === 'success down_release#1',
+    start: 'case "$RUN_LOCK_RESULT" in\n        released | missing)\n            DOWN_STATUS=stopped',
+    act: 'DOWN_STATUS=stopped',
+    refusal: ['released | missing)', 'released | missing | deferred)'],
+    itself: ['case "$RUN_LOCK_RESULT"', 'case "released"'],
+    target: 'RUN_LOCK_RESULT',
+  },
+  {
+    acts: (name) => name === 'success cmd_up#1',
+    start: `if up_server_ended || [ ${SHOWN_CHILD} != "$UP_SERVER_LSTART" ]; then`,
+    act: 'UP_DONE=1',
+    refusal: ['        exit 1\n', ''],
+    itself: ['!= "$UP_SERVER_LSTART" ]', `!= ${SHOWN_CHILD} ]`],
+    target: 'UP_SERVER_PID',
+  },
+];
+
+/** The ways a value is given to the variable <name>. */
+const GIVEN = (name: string): string[] => [
+  `${name}=$(echo 1)`,
+  `local ${name}=1`,
+  `declare ${name}=1`,
+  `typeset ${name}=1`,
+  `readonly ${name}=1`,
+  `export ${name}=1`,
+  `read -r ${name} <"$HOME/x"`,
+  `printf -v ${name} 1`,
+  `unset ${name}`,
+  `: "$((${name}=1))"`,
+  `: "\${${name}:=1}"`,
+  `for ${name} in 1; do :; done`,
+  `if [ -L "$HOME" ]; then ${name}=1; fi`,
+  `case "$HOME" in x) ${name}=1 ;; esac`,
+  `while [ -L "$HOME" ]; do ${name}=1; done`,
+];
+
+/** The copies of the script the look <look> is broken in, by name. */
+function broken(look: LookText): Record<string, string> {
+  const from = SOURCE.indexOf(look.start);
+  const to = SOURCE.indexOf(look.act, from) + look.act.length;
+  const block = SOURCE.slice(from, to);
+  expect(SOURCE.split(look.start).length - 1, look.start).toBe(1);
+  const made = (a: string, b: string): string => {
+    expect(block.split(a).length - 1, `once from the look to the act: ${a}`).toBe(1);
+    return SOURCE.slice(0, from) + block.replace(a, () => b) + SOURCE.slice(to);
+  };
+  const before = (line: string): string => SOURCE.slice(0, to - look.act.length) + `${line}\n${look.act}` + SOURCE.slice(to);
+  const values = /^\w+$/.test(look.target) ? GIVEN(look.target) : [look.target, 'shift', `if [ -L "$HOME" ]; then ${look.target}; fi`];
+  return {
+    'its refusal goes on': made(...look.refusal),
+    'compared with itself': made(...look.itself),
+    'a sleep in an if': before('if [ -L "$HOME" ]; then sleep 5; fi'),
+    'a sleep in a for': before('for one in 1; do sleep 5; done'),
+    'a sleep in a while': before('while [ -L "$HOME" ]; do sleep 5; done'),
+    'a sleep in a case': before('case "$HOME" in x) sleep 5 ;; esac'),
+    ...Object.fromEntries(values.map((line) => [line, before(line)])),
+  };
+}
+
+const LAST_LOOK_E11 = `    if up_server_ended || [ ${SHOWN_CHILD} != "$UP_SERVER_LSTART" ]; then\n`;
+const TRAP_LOOK = '        if [ -n "$UP_SERVER_PID" ] && [ "$UP_CHILD_REAPED" != 1 ] &&\n';
+const TRAP_WRITE = '            [ -z "$UP_STATE" ] || state_set_owned "$UP_STATE" "$UP_TOKEN" status "$expect" || true\n';
+const OWNED_LOOK = '    if [ -z "$2" ] || [ ! -f "$1" ]';
+/** What a look compares, read again just before it (claude-6 P2-1): the look then always holds. */
+const READ_AGAIN: { act: string; script: () => string; scene: string }[] = [
+  { act: 'signal stop_recorded#1', script: () => changed(`    ${LOOK_AGAIN}`, `    lstart=$(server_lstart_of "$pid")\n    ${LOOK_AGAIN}`), scene: 'stop' },
+  { act: 'success cmd_up#1', script: () => changed(LAST_LOOK_E11, `    UP_SERVER_LSTART=$(server_lstart_of "$UP_SERVER_PID")\n${LAST_LOOK_E11}`), scene: 'up' },
+  { act: 'signal up_on_exit#1', script: () => changed(TRAP_LOOK, `        UP_SERVER_LSTART=$(server_lstart_of "$UP_SERVER_PID")\n${TRAP_LOOK}`), scene: 'trap-before-go' },
+  { act: 'state up_on_exit#1', script: () => changed(TRAP_WRITE, `            UP_TOKEN=$(state_get "$UP_STATE" run_id)\n${TRAP_WRITE}`), scene: 'trap-release-unknown' },
+  { act: 'state up_on_exit#1', script: () => changed(OWNED_LOOK, `    set -- "$1" "$(state_get "$1" run_id)" "$3" "$4"\n${OWNED_LOOK}`), scene: 'trap-release-unknown' },
+];
+
+describe('a look that does not stop, or not the look it was, must be red (#4908 r1)', () => {
+  const says = (script: string, start: string): string[] => differencesOf(script).filter((d) => d.startsWith(start));
+
+  it('a: the refusal of the second look of stop_recorded goes on to the TERM', () => {
+    const script = changed('not stopping it"\n        return 1\n    fi\n    kill "$pid"', 'not stopping it"\n    fi\n    kill "$pid"');
+    expect(says(script, 'signal stop_recorded#1 grade: none')).toHaveLength(1);
+  });
+  it('b: the refusal of the trap’s look no longer sets UP_CHILD_REAPED', () => {
+    const script = changed('once this shell is gone"\n            UP_CHILD_REAPED=1\n', 'once this shell is gone"\n');
+    expect(says(script, 'signal up_on_exit#1 grade: none')).toHaveLength(1);
+  });
+  it('b2: the flag is set but the act is no longer behind it, or it is put back', () => {
+    const gate = '        fi\n        if [ -n "$UP_SERVER_PID" ] && [ "$UP_CHILD_REAPED" != 1 ]; then\n';
+    for (const to of ['        fi\n        if [ -n "$UP_SERVER_PID" ]; then\n', gate.replace('fi\n', 'fi\n        UP_CHILD_REAPED=0\n')]) {
+      expect(says(changed(gate, to), 'signal up_on_exit#1 grade: none')).toHaveLength(1);
+    }
+  });
+  it('c: state_set_owned writes after its refusal', () => {
+    const script = changed('is not written there"\n        return 1\n', 'is not written there"\n');
+    expect(says(script, 'state ').filter((d) => d.endsWith(' grade: none'))).toHaveLength(17);
+  });
+  it('d: E11 says why and goes on to UP_DONE=1', () => {
+    expect(says(changed('        up_exit_mark E11\n        exit 1\n', '        up_exit_mark E11\n'), 'success cmd_up#1 grade: none')).toHaveLength(1);
+  });
+  it('e: the trap’s look compares the start time read again, by the text and by a run', async () => {
+    const script = changed('!= "$UP_SERVER_LSTART" ]; }', `!= ${SHOWN_CHILD} ]; }`);
+    expect(says(script, 'signal up_on_exit#1 grade: none')).toHaveLength(1);
+    expect(await seenOn(script, SCENES['trap-before-go'], 'trap-before-go', 'signal up_on_exit#1')).toStrictEqual({ grade: 'none', between: [] });
+  });
+  it('f: an if between the trap’s look and its signal gives another pid and sleeps', () => {
+    const at = '        if [ -n "$UP_SERVER_PID" ] && [ "$UP_CHILD_REAPED" != 1 ]; then\n';
+    const script = changed(at, `        if [ -L "$UP_STATE" ]; then UP_SERVER_PID=$(state_get "$UP_STATE" server_pid); sleep 5; fi\n${at}`);
+    expect(says(script, 'signal up_on_exit#1 grade: none')).toHaveLength(1);
+    const slept = changed(at, `        if [ -L "$UP_STATE" ]; then sleep 5; fi\n${at}`);
+    expect(says(slept, 'signal up_on_exit#1 between: ')).toStrictEqual(['signal up_on_exit#1 between: if [ -L "$UP_STATE" ]; then sleep 5; fi']);
+  });
+  it('g: cleanup_leftovers no longer keeps what owners_judge kept; or it goes on after it said so', () => {
+    expect(differencesOf(changed('                [ "$OJ_GONE" -eq 1 ] || why=$OJ_WHY\n', '')).length).toBeGreaterThan(0);
+    expect(differencesOf(changed('rm -rf $dir"\n            continue\n', 'rm -rf $dir"\n')).length).toBeGreaterThan(0);
+  });
+  it('h: a flag that lets things be removed, set elsewhere', () => {
+    const start = '    LEADER_STATE=unrecorded\n';
+    for (const flag of ['DOWN_SERVER_STOPPED=1', 'OJ_GONE=1']) expect(differencesOf(changed(start, `    ${flag}\n${start}`)), flag).toContain(`ungraded, not listed: stop_recorded: ${flag}`);
+  });
+
+  it('what a look compares, read again before it: the five of the review, by the text and by a run', async () => {
+    const scenes: Record<string, Scene> = { ...SCENES, stop: stopAlone, up: async (box) => ({ up: await upWhole(box) }) };
+    const seen = await Promise.all(READ_AGAIN.map(({ act, script, scene }) => seenOn(script(), scenes[scene], scene, act)));
+    expect(READ_AGAIN.map(({ script }) => differencesOf(script()).length > 0)).toStrictEqual([true, true, true, true, true]);
+    expect(seen).toStrictEqual(READ_AGAIN.map(() => ({ grade: 'none', between: [] })));
+  });
+
+  it('made by machine for the look of each act: no refusal, compared with itself, a compound between, another target: none survives', () => {
+    const looked = Object.keys(POINTS).filter((name) => POINTS[name].grade === 'same' || POINTS[name].grade === 'weak');
+    expect(looked.filter((name) => LOOKS.filter((look) => look.acts(name)).length !== 1)).toStrictEqual([]);
+    const survived: string[] = [];
+    let made = 0;
+    for (const look of LOOKS) {
+      const names = looked.filter(look.acts);
+      for (const [how, script] of Object.entries(broken(look))) {
+        const found = differencesOf(script);
+        made += names.length;
+        for (const name of names) if (!found.some((d) => d.startsWith(`${name} `) && !d.startsWith(`${name} before: `))) survived.push(`${name}: ${how}`);
+      }
+    }
+    expect(survived).toStrictEqual([]);
+    expect(made).toBeGreaterThan(200);
+  });
+
+  it('a call of a function that acts, added; the release after the removal', () => {
+    const calls = [
+      'remove_socket_dir "$run_dir"',
+      'remove_socket_dir_tmux_only "$run_dir"',
+      'run_lock_release x',
+      'run_lock_release_as_head x',
+      'run_lock_set_pid a 1 1 x',
+      'mark_remove_recorded "$copy"',
+      'signal_member "$pid" TERM 1',
+      'drain_members "$pid" 1',
+    ];
+    const start = '    LEADER_STATE=unrecorded\n';
+    expect(calls.filter((call) => differencesOf(changed(start, `${start}    ${call}\n`)).length === 0)).toStrictEqual([]);
+    const gone = '    if [ "$go" -eq 1 ]; then\n        down_release "$copy"\n';
+    expect(differencesOf(changed(gone, `    if [ "$go" -eq 1 ]; then\n        remove_socket_dir "$sock_dir"\n        down_release "$copy"\n`)).length).toBeGreaterThan(0);
+  });
+
+  it('spellings: sed -ni, a success by for, an act put in the background, a look an until ends with', () => {
+    const start = '    LEADER_STATE=unrecorded\n';
+    const ways = ['sed -ni "s/a/b/p" "$DOWN_STATE_FILE"', 'for UP_DONE in 1; do :; done', ': "${UP_DONE:=1}"'];
+    expect(ways.filter((way) => differencesOf(changed(start, `${start}    ${way}\n`)).length === 0)).toStrictEqual([]);
+    expect(differencesOf(changed(SEND, '    kill "$pid" 2>/dev/null &\n')).length).toBeGreaterThan(0);
+    const until = changed('    if [ -n "$lstart" ] && [ "$(server_lstart_of "$pid")" != "$lstart" ]; then\n        LEADER_STATE="alive-unverified"\n        log "pid $pid no longer started at the recorded \'$lstart\': not stopping it"\n        return 1\n    fi\n', '    until [ "$(server_lstart_of "$pid")" != "$lstart" ]; do :; done\n');
+    expect(says(until, 'signal stop_recorded#1 grade: none')).toHaveLength(1);
+  });
+
+  it('an act added in the middle is said first, once, and its neighbours are not all said to differ', () => {
+    const after = '    state_set "$UP_STATE" run_dir "$RUN_DIR"\n';
+    const found = differencesOf(changed(after, `${after}    state_set "$UP_STATE" x y\n`));
+    expect(found[0]).toBe('added: state cmd_up: state_set "$UP_STATE" x y');
+    expect(found.length).toBeLessThan(4);
+  });
+});
+
+describe('what the scenes start ends, and only that is signalled (#4908 r1, V8 / V13)', () => {
+  const until = async (held: () => boolean, ms: number): Promise<boolean> => {
+    for (const end = Date.now() + ms; Date.now() < end; ) {
+      if (held()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return held();
+  };
+
+  it('a child, or a member of a group, written down with another start time is not signalled', async () => {
+    const box = makeBox(SOURCE);
+    const wrong = 'printf "%s Thu Jan 1 00:00:00 1970\\n" "$one" >>"$SB_ROOT/own"';
+    try {
+      await expect(runGuarded(box, `sleep 5 & one=$!\n${wrong}\nkill -s TERM "$one"`)).rejects.toThrow('signal not sent');
+      fs.writeFileSync(box.refused, '');
+      const group = `set -m; bash -c 'sleep 5 & echo $! >"$0"; wait' "$SB_ROOT/member" & one=$!; set +m\n${wrong}\nwhile [ ! -s "$SB_ROOT/member" ]; do sleep 0.05; done`;
+      await expect(runGuarded(box, `${group}\nkill -s TERM "$(cat "$SB_ROOT/member")"`)).rejects.toThrow('signal not sent');
+    } finally {
+      clearBox(box);
+    }
+  });
+
+  it('a scene cut short: the waiting child ends when the box is cleared, and by its own lifetime when it is not', async () => {
+    const boxes = [makeBox(SOURCE), makeBox(SOURCE, 2)];
+    const ids: [number, string][] = [];
+    try {
+      for (const box of boxes) {
+        const held = (): boolean => fs.existsSync(path.join(box.root, 'pause/child-first-go.reached')) && stateValue(box, 'server_lstart') !== '';
+        await runGuarded(box, UP(box), { ...LATE_CHILD(box), CM_VERIFY_TEST_HANDOFF_WAIT_SEC: '60' }, held);
+        ids.push([Number(stateValue(box, 'server_pid')), stateValue(box, 'server_lstart')]);
+      }
+      clearBox(boxes[0]);
+      const gone = await Promise.all(ids.map(([pid, lstart]) => until(() => lstartOf(pid) !== lstart, 10_000)));
+      expect(gone).toStrictEqual([true, true]);
+    } finally {
+      for (const [pid, lstart] of ids) killOwn(pid, lstart);
+      for (const box of boxes) if (fs.existsSync(box.root)) clearBox(box);
+    }
+  });
+
+  it('the test’s server ends by its own lifetime when nobody clears its box', async () => {
+    const box = makeBox(SOURCE, 2);
+    try {
+      await runGuarded(box, 'sb_child leader');
+      const [pid, lstart] = /^(\d+) (.*)$/m.exec(fs.readFileSync(box.own, 'utf8'))?.slice(1) ?? [];
+      expect(lstart).not.toBe('');
+      expect(await until(() => lstartOf(Number(pid)) !== lstart, 10_000)).toBe(true);
+    } finally {
+      clearBox(box);
+    }
+  });
+
+  it('a body, or a copy of the script, that goes round the wrapper of kill is not run', async () => {
+    for (const way of ['builtin kill -0 $$', 'command kill -0 $$', '/bin/kill -0 $$', 'env kill -0 $$', 'unset -f kill']) {
+      for (const [script, body] of [[SOURCE, way], [`${SOURCE}\nnever() { ${way}; }\n`, ':']]) {
+        const box = makeBox(script);
+        try {
+          await expect(runGuarded(box, body), way).rejects.toThrow('goes round the wrapper');
+        } finally {
+          clearBox(box);
+        }
+      }
+    }
+  });
+});
+
 describe('controls that must change nothing (#4908)', () => {
+  it('another variable in the environment of the forked server; the letters of a log in a look’s refusal; a new function of builtins; =~', () => {
+    const start = '    LEADER_STATE=unrecorded\n';
+    const same = [
+      changed('NODE_ENV=production CM_PORT=', 'NODE_ENV=production CM_NEW=1 CM_PORT='),
+      changed('no longer started at the recorded', 'did not start at the recorded'),
+      changed('state_get() {\n', 'say_it() {\n    local text=$1\n    printf "%s\\n" "$text"\n}\n\nstate_get() {\n'),
+      changed(start, `${start}    if [[ "$port" =~ ^[0-9]+$ ]]; then :; fi\n`),
+    ];
+    for (const script of same) expect(differencesOf(script)).toStrictEqual([]);
+  });
+
   it('a comment, the letters of a log, a quoted heredoc, kill -0 and blank lines', () => {
     const quiet = [
       '    # kill -s KILL "$pid"; state_set "$state" status stopped\n',
