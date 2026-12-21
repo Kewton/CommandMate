@@ -132,6 +132,9 @@ exit 0
 
 const FAKE_LSOF = `#!/bin/bash
 printf 'lsof %s\\n' "$*" >> "$FAKE_LOG"
+if [ -n "\${FAKE_LSOF_ENV_LOG:-}" ]; then
+  printf 'lsof CM_DB_PATH=%s|CM_ROOT_DIR=%s\\n' "\${CM_DB_PATH-}" "\${CM_ROOT_DIR-}" >> "$FAKE_LSOF_ENV_LOG"
+fi
 _cm_port=""
 for _cm_a in "$@"; do
   case "$_cm_a" in
@@ -166,6 +169,9 @@ exit 0
 `;
 
 const FAKE_NPM = `#!/bin/bash
+if [ -n "\${FAKE_NPM_ENV_LOG:-}" ]; then
+  printf 'npm CM_DB_PATH=%s|CM_ROOT_DIR=%s\\n' "\${CM_DB_PATH-}" "\${CM_ROOT_DIR-}" >> "$FAKE_NPM_ENV_LOG"
+fi
 printf 'npm %s\\n' "$*" >> "$FAKE_LOG"
 exit 0
 `;
@@ -650,15 +656,27 @@ function unsafeFixedEnvHintLines(content: string): string[] {
 
 function forbiddenHintFindings(
   text: string,
+  projectDir: string,
   scriptNames: readonly string[],
   args: readonly string[],
+  portValues: readonly number[],
 ): string[] {
+  const scrubbed = text.split(projectDir).join('<PROJECT>');
   const findings: string[] = [];
-  for (const name of scriptNames) {
-    if (text.includes(name)) findings.push(`script:${name}`);
+  if (/\bstatus\.sh\b/.test(scrubbed)) findings.push('status.sh');
+  if (/\bPID\b/.test(scrubbed)) findings.push('PID');
+  if (/\bPM2\b/.test(scrubbed) || /\bpm2\b/.test(scrubbed)) findings.push('PM2');
+  for (const port of portValues) {
+    if (new RegExp(`(^|[^0-9])${String(port)}([^0-9]|$)`).test(scrubbed)) findings.push(`port:${port}`);
   }
-  for (const token of ['kill', 'pm2', ...args]) {
-    if (token !== '' && text.includes(token)) findings.push(`token:${token}`);
+  for (const name of scriptNames) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^A-Za-z0-9_.-])${escaped}([^A-Za-z0-9_.-]|$)`).test(scrubbed)) {
+      findings.push(`script:${name}`);
+    }
+  }
+  for (const token of args) {
+    if (token !== '' && scrubbed.includes(token)) findings.push(`token:${token}`);
   }
   return findings;
 }
@@ -672,9 +690,51 @@ function expectedErrorStderr(projectDir: string, keys: readonly string[]): strin
   return [
     ...errorLines,
     `HINT: Unset ${keys.join(' ')} and run your command again in the same shell invocation: a separate invocation may inherit the value(s) again. (Also unset CM_PORT and MCBD_PORT unless you set them yourself for this run.)`,
-    `HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): ${projectDir}/scripts/status.sh`,
     `HINT: Or make the value(s) in ${envPath} match the environment.`,
   ].join('\n') + '\n';
+}
+
+function extractIssue4916Section(content: string): string {
+  const lines = content.split('\n');
+  const index = lines.findIndex((line) => line.includes('Issue #4916'));
+  if (index === -1) return '';
+  if (lines[index].startsWith('#')) {
+    const level = (lines[index].match(/^#+/) as RegExpMatchArray)[0].length;
+    const out: string[] = [lines[index]];
+    for (let i = index + 1; i < lines.length; i += 1) {
+      const heading = /^(#+)\s/.exec(lines[i]);
+      if (heading && heading[1].length <= level) break;
+      out.push(lines[i]);
+    }
+    return out.join('\n');
+  }
+  const out: string[] = [lines[index]];
+  for (let i = index + 1; i < lines.length && lines[i].trim() !== ''; i += 1) {
+    if (lines[i].startsWith('#')) break;
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
+function auditIssue4916Section(section: string): string[] {
+  if (section.trim() === '') return ['missing section'];
+  const findings: string[] = [];
+  for (const token of ['CM_DB_PATH', 'CM_ROOT_DIR', '.env']) {
+    if (!section.includes(token)) findings.push(`missing:${token}`);
+  }
+  if (!/(unset|外す|外して)/i.test(section)) findings.push('missing:unset');
+  if (/\bPID\b/.test(section)) findings.push('PID');
+  if (/server\.pid/.test(section)) findings.push('server.pid');
+  for (const sentence of section.split(/(?<=[。])|(?<=\.)(?=\s)/)) {
+    if (!sentence.includes('status.sh')) continue;
+    if (sentence.includes('health-check.sh') && /(warn|警告)/i.test(sentence)) continue;
+    findings.push('status.sh');
+  }
+  return findings;
+}
+
+function auditIssue4916Document(content: string): string[] {
+  return auditIssue4916Section(extractIssue4916Section(content));
 }
 
 function expectedPortWarning(envPath: string, port: number): string {
@@ -1029,22 +1089,135 @@ export function auditLoadEnvConsumers(scriptsRoot: string): {
     logicalLines.forEach(({ line, text }) => {
       const trimmed = text.trim();
       if (trimmed === '' || trimmed.startsWith('#')) return;
-      if (!trimmed.includes('load-env.sh')) return;
-      if (!/(^|[;&|]\s*)(source|\.)\s+/.test(trimmed)) return;
-      let guard: LoadEnvConsumer['guard'] = 'none';
-      if (/\|\|\s*exit\s+1\s*$/.test(trimmed)) guard = 'exit';
-      else if (/\|\|\s*echo\s+["']WARNING:/.test(trimmed) && />&2\s*$/.test(trimmed)) guard = 'warning';
-      consumers.push({ file: relative, line, guard });
-      if (guard === 'none') {
-        violations.push(`${relative}:${line} sources load-env.sh without a guard`);
-      } else if (guard === 'warning' && relative !== 'status.sh' && relative !== 'health-check.sh') {
-        violations.push(`${relative}:${line} uses a warning-only guard outside status.sh / health-check.sh`);
-      } else if (guard === 'exit' && (relative === 'status.sh' || relative === 'health-check.sh')) {
-        violations.push(`${relative}:${line} exits instead of warning`);
+      for (const guard of sourceGuardsOnLine(text)) {
+        consumers.push({ file: relative, line, guard });
+        if (guard === 'none') {
+          violations.push(`${relative}:${line} sources load-env.sh without a guard`);
+        } else if (guard === 'warning' && relative !== 'status.sh' && relative !== 'health-check.sh') {
+          violations.push(`${relative}:${line} uses a warning-only guard outside status.sh / health-check.sh`);
+        } else if (guard === 'exit' && (relative === 'status.sh' || relative === 'health-check.sh')) {
+          violations.push(`${relative}:${line} exits instead of warning`);
+        }
       }
     });
   }
   return { consumers, violations };
+}
+
+interface ShellToken {
+  value: string;
+  quoted: boolean;
+  operator: boolean;
+}
+
+function tokenizeShellLine(line: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let current = '';
+  let started = false;
+  let quoted = false;
+  let quote: string | null = null;
+  const flush = (): void => {
+    if (!started) return;
+    tokens.push({ value: current, quoted, operator: false });
+    current = '';
+    started = false;
+    quoted = false;
+  };
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"' && i + 1 < line.length) {
+        current += line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < line.length) {
+      current += line[i + 1];
+      started = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '#' && !started) break;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+      quoted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === '|' && line[i + 1] === '|') {
+      flush();
+      tokens.push({ value: '||', quoted: false, operator: true });
+      i += 1;
+      continue;
+    }
+    if (ch === '&' && line[i + 1] === '&') {
+      flush();
+      tokens.push({ value: '&&', quoted: false, operator: true });
+      i += 1;
+      continue;
+    }
+    if ('|&;(){}'.includes(ch)) {
+      flush();
+      tokens.push({ value: ch, quoted: false, operator: true });
+      continue;
+    }
+    if (ch === '!' && !started) {
+      tokens.push({ value: '!', quoted: false, operator: true });
+      continue;
+    }
+    current += ch;
+    started = true;
+  }
+  flush();
+  return tokens;
+}
+
+function sourceGuardsOnLine(line: string): LoadEnvConsumer['guard'][] {
+  const tokens = tokenizeShellLine(line);
+  const guards: LoadEnvConsumer['guard'][] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.operator || token.quoted) continue;
+    if (token.value !== 'source' && token.value !== '.') continue;
+    const argument = tokens[i + 1];
+    if (!argument || argument.operator || !argument.value.includes('load-env.sh')) continue;
+    let guard: LoadEnvConsumer['guard'] = 'none';
+    const after = tokens.slice(i + 2);
+    if (after[0] && after[0].operator && after[0].value === '||') {
+      if (
+        after[1] &&
+        !after[1].operator &&
+        after[1].value === 'exit' &&
+        after[2] &&
+        !after[2].operator &&
+        after[2].value === '1'
+      ) {
+        guard = 'exit';
+      } else if (
+        after[1] &&
+        !after[1].operator &&
+        after[1].value === 'echo' &&
+        after[2] &&
+        after[2].value.startsWith('WARNING:') &&
+        line.trimEnd().endsWith('>&2')
+      ) {
+        guard = 'warning';
+      }
+    }
+    guards.push(guard);
+  }
+  return guards;
 }
 
 describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => {
@@ -1091,6 +1264,56 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
     expect(audit.violations).toEqual(['continued-name.sh:2 sources load-env.sh without a guard']);
   });
 
+  it('goes red for source in if/while/until/!/{/(/then/do/else positions (same function)', () => {
+    const dir = makeTempDir('cm-4916-audit-positions-');
+    fs.writeFileSync(
+      path.join(dir, 'positions.sh'),
+      [
+        '#!/bin/bash',
+        'if source "$SCRIPT_DIR/load-env.sh"; then true; fi',
+        'while source "$SCRIPT_DIR/load-env.sh"; do true; done',
+        'until source "$SCRIPT_DIR/load-env.sh"; do true; done',
+        '! source "$SCRIPT_DIR/load-env.sh"',
+        '{ source "$SCRIPT_DIR/load-env.sh"; }',
+        '( source "$SCRIPT_DIR/load-env.sh" )',
+        'then source "$SCRIPT_DIR/load-env.sh"',
+        'do source "$SCRIPT_DIR/load-env.sh"',
+        'else source "$SCRIPT_DIR/load-env.sh"',
+        '',
+      ].join('\n'),
+    );
+    const audit = auditLoadEnvConsumers(dir);
+    expect(audit.violations).toEqual([
+      'positions.sh:2 sources load-env.sh without a guard',
+      'positions.sh:3 sources load-env.sh without a guard',
+      'positions.sh:4 sources load-env.sh without a guard',
+      'positions.sh:5 sources load-env.sh without a guard',
+      'positions.sh:6 sources load-env.sh without a guard',
+      'positions.sh:7 sources load-env.sh without a guard',
+      'positions.sh:8 sources load-env.sh without a guard',
+      'positions.sh:9 sources load-env.sh without a guard',
+      'positions.sh:10 sources load-env.sh without a guard',
+    ]);
+  });
+
+  it('ignores comments and quoted strings (same function)', () => {
+    const dir = makeTempDir('cm-4916-audit-strings-');
+    fs.writeFileSync(
+      path.join(dir, 'strings.sh'),
+      [
+        '#!/bin/bash',
+        '# source "$SCRIPT_DIR/load-env.sh"',
+        'echo "source scripts/load-env.sh"',
+        "echo 'source scripts/load-env.sh'",
+        'echo "source" "scripts/load-env.sh"',
+        '',
+      ].join('\n'),
+    );
+    const audit = auditLoadEnvConsumers(dir);
+    expect(audit.violations).toEqual([]);
+    expect(audit.consumers).toEqual([]);
+  });
+
   it('accepts the two guarded forms in the fake directory (negative control)', () => {
     const dir = makeTempDir('cm-4916-audit-ok-');
     fs.writeFileSync(
@@ -1108,7 +1331,7 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
 });
 
 // =============================================================================
-// I1/I2/I3/I4/I5/I6/I8: stop-side scripts
+// I1/I2/I3/I4/I5/I8: stop-side scripts
 // =============================================================================
 
 describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_DIR mismatches', () => {
@@ -1160,7 +1383,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         expect(workspaceSnapshot(sandbox)).toEqual(before);
       });
 
-      it('fails on CM_DB_PATH + CM_PORT mismatch and puts CM_PORT in env -u (I6)', () => {
+      it('fails on CM_DB_PATH + CM_PORT mismatch with the fixed hint (I9)', () => {
         const sandbox = createSandbox({ withPidFile: true });
         writeEnv(sandbox, failureEnv(sandbox));
         const before = workspaceSnapshot(sandbox);
@@ -1723,7 +1946,7 @@ describe('Issue #4916 I5: diagnostics never print secret or path values', () => 
 });
 
 // =============================================================================
-// I9: the mismatch hint has no stop/start command, points at status.sh
+// I9': the mismatch hint names only keys and how to align, no command/target
 // =============================================================================
 
 describe('Issue #4916 I9: the mismatch hint is the same for every port combination', () => {
@@ -1762,6 +1985,9 @@ describe('Issue #4916 I9: the mismatch hint is the same for every port combinati
     { label: 'no args', args: [] },
     { label: 'with args', args: ['--marker-4916', 'arg with space'] },
   ];
+  const scriptNames = listShellFiles(path.join(REPO_ROOT, 'scripts')).map(
+    (file) => path.basename(file),
+  );
 
   for (const cmPortCase of cmPortCases) {
     for (const mcbdCase of mcbdCases) {
@@ -1790,6 +2016,13 @@ describe('Issue #4916 I9: the mismatch hint is the same for every port combinati
                 extraEnv,
               });
               assertFailure(sandbox, run, keyCase.keys, { forbidden: [SECRET] });
+              expect(
+                forbiddenHintFindings(run.result.stderr, sandbox.project, scriptNames, argCase.args, [
+                  sandbox.envPort,
+                  sandbox.otherPort,
+                  3000,
+                ]),
+              ).toEqual([]);
             }
           }
         });
@@ -1798,7 +2031,9 @@ describe('Issue #4916 I9: the mismatch hint is the same for every port combinati
   }
 });
 
-describe('Issue #4916 I9: the hint names no stop/start script, kill, pm2, port, PID or argument', () => {
+describe('Issue #4916 I9: the hint names no command, target, port value, PID, status.sh, script name or argument', () => {
+  const scriptNames = listShellFiles(path.join(REPO_ROOT, 'scripts')).map((file) => path.basename(file));
+
   it('prints a project path with spaces literally and unquoted', () => {
     const sandbox = createSandbox({ projectName: 'project with space' });
     writeEnv(sandbox, failureEnv(sandbox));
@@ -1807,12 +2042,12 @@ describe('Issue #4916 I9: the hint names no stop/start script, kill, pm2, port, 
     });
     assertFailure(sandbox, run, ['CM_DB_PATH'], { forbidden: [SECRET] });
     expect(run.result.stderr).toContain(
-      `HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): ${sandbox.project}/scripts/status.sh`,
+      `HINT: Or make the value(s) in ${sandbox.project}/.env match the environment.`,
     );
     expect(run.result.stderr).not.toContain('\\ ');
   });
 
-  it('has none of them and goes red for the old command-bearing hint (same function)', () => {
+  it('has none of them and goes red for the r6 3-line hint (same function)', () => {
     const sandbox = createSandbox({ withPidFile: true });
     writeEnv(sandbox, failureEnv(sandbox));
     const args = ['--marker-4916', 'arg with space'];
@@ -1821,19 +2056,26 @@ describe('Issue #4916 I9: the hint names no stop/start script, kill, pm2, port, 
       extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
     });
     assertFailure(sandbox, run, ['CM_DB_PATH'], { forbidden: [SECRET] });
-    const scriptNames = listShellFiles(path.join(REPO_ROOT, 'scripts'))
-      .map((file) => path.basename(file))
-      .filter((name) => name.endsWith('.sh') && name !== 'status.sh');
-    expect(forbiddenHintFindings(run.result.stderr, scriptNames, args)).toEqual([]);
-    expect(run.result.stderr).not.toContain(String(sandbox.envPort));
-    expect(run.result.stderr).not.toContain(String(sandbox.otherPort));
+    expect(
+      forbiddenHintFindings(run.result.stderr, sandbox.project, scriptNames, args, [
+        sandbox.envPort,
+        sandbox.otherPort,
+        3000,
+      ]),
+    ).toEqual([]);
     expect(run.result.stderr).not.toContain(String(sandbox.serverPid));
     expect(run.result.stderr).not.toContain(String(sandbox.otherServerPid));
-    const oldHint =
-      'HINT: Run the same command with inherited values unset: env -u CM_DB_PATH -u CM_PORT scripts/stop.sh --marker-4916';
-    expect(forbiddenHintFindings(oldHint, scriptNames, args)).toEqual(
-      expect.arrayContaining(['script:stop.sh', 'token:--marker-4916']),
-    );
+    const r6Hint = [
+      'HINT: Unset CM_DB_PATH and run your command again in the same shell invocation: a separate invocation may inherit the value(s) again. (Also unset CM_PORT and MCBD_PORT unless you set them yourself for this run.)',
+      `HINT: Before that, check which server it would act on (read-only; unset the same variables in that invocation too): ${sandbox.project}/scripts/status.sh`,
+      `HINT: Or make the value(s) in ${sandbox.project}/.env match the environment.`,
+    ].join('\n');
+    expect(
+      forbiddenHintFindings(r6Hint, sandbox.project, scriptNames, args, [
+        sandbox.envPort,
+        sandbox.otherPort,
+      ]),
+    ).toEqual(expect.arrayContaining(['status.sh']));
   });
 });
 
@@ -1882,25 +2124,10 @@ describe('Issue #4916 I9: unsetting in the same shell lets the same command succ
   }
 });
 
-describe('Issue #4916 I10: the status.sh line works from another worktree-shaped directory', () => {
+describe('Issue #4916 I10: status.sh works from another worktree-shaped directory', () => {
   it('shows the emitting worktree port and PID when run from another directory', () => {
     const sandbox = createSandbox({ withPidFile: true });
     writeEnv(sandbox, failureEnv(sandbox));
-    const before = workspaceSnapshot(sandbox);
-    const run = runScript(sandbox, 'scripts/stop.sh', {
-      absolute: true,
-      cwd: sandbox.other,
-      extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
-    });
-    assertFailure(sandbox, run, ['CM_DB_PATH'], { forbidden: [SECRET] });
-    expect(workspaceSnapshot(sandbox)).toEqual(before);
-    const hintLine = run.result.stderr
-      .split('\n')
-      .find((line) => line.startsWith('HINT: Before that,'));
-    expect(hintLine).toBeDefined();
-    const statusScript = (hintLine as string).replace(/^.*too\): /, '');
-    expect(statusScript).toBe(path.join(sandbox.project, 'scripts/status.sh'));
-
     fs.writeFileSync(
       path.join(sandbox.other, '.env'),
       [
@@ -1913,6 +2140,7 @@ describe('Issue #4916 I10: the status.sh line works from another worktree-shaped
     );
     fs.mkdirSync(path.join(sandbox.other, 'logs'), { recursive: true });
     fs.writeFileSync(path.join(sandbox.other, 'logs/server.pid'), `${sandbox.otherServerPid}\n`);
+    const statusScript = path.join(sandbox.project, 'scripts/status.sh');
 
     const statusResult = spawnSync('/bin/bash', [statusScript], {
       cwd: sandbox.other,
@@ -1931,7 +2159,7 @@ describe('Issue #4916 I10: the status.sh line works from another worktree-shaped
   });
 });
 
-describe('Issue #4916: documentation never recommends env -u CM_DB_PATH without CM_PORT', () => {
+describe('Issue #4916: documentation has no env -u CM_ example', () => {
   const DOC_FILES = [
     '.claude/skills/rebuild/SKILL.md',
     'docs/DEPLOYMENT.md',
@@ -1940,7 +2168,7 @@ describe('Issue #4916: documentation never recommends env -u CM_DB_PATH without 
     'docs/en/user-guide/uat-isolation.md',
   ] as const;
 
-  it('has no fixed env -u CM_DB_PATH example that omits CM_PORT', () => {
+  it('has no env -u CM_ example', () => {
     for (const rel of DOC_FILES) {
       expect(unsafeFixedEnvHintLines(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')), rel).toEqual([]);
     }
@@ -1953,6 +2181,31 @@ describe('Issue #4916: documentation never recommends env -u CM_DB_PATH without 
       ),
     ).toHaveLength(1);
     expect(unsafeFixedEnvHintLines('env -u CM_DB_PATH -u CM_PORT ./scripts/stop.sh')).toHaveLength(1);
+  });
+
+  it('has an Issue #4916 section in SKILL.md and DEPLOYMENT ja/en without a target-check sentence or PID', () => {
+    for (const rel of ['.claude/skills/rebuild/SKILL.md', 'docs/DEPLOYMENT.md', 'docs/en/DEPLOYMENT.md']) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+      expect(auditIssue4916Document(content), rel).toEqual([]);
+    }
+  });
+
+  it('goes red when the section is removed or still has the r6 target check (same function)', () => {
+    const skill = fs.readFileSync(path.join(REPO_ROOT, '.claude/skills/rebuild/SKILL.md'), 'utf8');
+    const section = extractIssue4916Section(skill);
+    expect(section).not.toBe('');
+    expect(auditIssue4916Document(skill.replace(section, ''))).toEqual(
+      expect.arrayContaining(['missing section']),
+    );
+    const r6Section = [
+      '## ⚠️ 継いだ CM_DB_PATH / CM_ROOT_DIR が .env と食い違うとき（Issue #4916）',
+      'CM_DB_PATH / CM_ROOT_DIR と .env が食い違えば unset するか .env を合わせます。',
+      'status.sh で当たる相手（port の待ち受け・logs/server.pid のプロセス・PM2）を確かめてから流し直します。',
+      'status.sh / health-check.sh は警告だけです。',
+    ].join('\n');
+    expect(auditIssue4916Section(r6Section)).toEqual(
+      expect.arrayContaining(['server.pid', 'status.sh']),
+    );
   });
 });
 
@@ -2382,6 +2635,8 @@ describe('Issue #4916 r5: restart-nobuild uses the .env updated between stop and
         hook,
         ['#!/bin/bash', 'if [ -f "$FAKE_HOOK_ONCE" ]; then mv "$FAKE_HOOK_ONCE" "$FAKE_HOOK_TARGET"; fi', ''].join('\n'),
       );
+      const npmEnvLog = path.join(sandbox.root, 'npm-env.log');
+      const lsofEnvLog = path.join(sandbox.root, 'lsof-env.log');
       const spec = STOP_SIDE_SPECS.find(
         (candidate) => candidate.id === 'restart-nobuild.sh',
       ) as ScriptSpec;
@@ -2390,6 +2645,8 @@ describe('Issue #4916 r5: restart-nobuild uses the .env updated between stop and
           FAKE_SLEEP_HOOK: hook,
           FAKE_HOOK_ONCE: marker,
           FAKE_HOOK_TARGET: envPathOf(sandbox),
+          FAKE_NPM_ENV_LOG: npmEnvLog,
+          FAKE_LSOF_ENV_LOG: lsofEnvLog,
           ...successExtras(sandbox, sandbox.envPort, true),
         },
       });
@@ -2399,6 +2656,23 @@ describe('Issue #4916 r5: restart-nobuild uses the .env updated between stop and
       });
       expect(fs.existsSync(marker)).toBe(false);
       expect(fs.readFileSync(envPathOf(sandbox), 'utf8')).toBe(envFrom(updated));
+      const npmLines = fs
+        .readFileSync(npmEnvLog, 'utf8')
+        .split('\n')
+        .filter((line) => line !== '');
+      expect(npmLines).toEqual([
+        `npm CM_DB_PATH=${updated.CM_DB_PATH}|CM_ROOT_DIR=${updated.CM_ROOT_DIR}`,
+      ]);
+      const lsofLines = fs
+        .readFileSync(lsofEnvLog, 'utf8')
+        .split('\n')
+        .filter((line) => line !== '');
+      const oldLine = `lsof CM_DB_PATH=${base.CM_DB_PATH}|CM_ROOT_DIR=${base.CM_ROOT_DIR}`;
+      const newLine = `lsof CM_DB_PATH=${updated.CM_DB_PATH}|CM_ROOT_DIR=${updated.CM_ROOT_DIR}`;
+      expect(lsofLines.slice(0, lsofLines.length - 1)).toEqual(
+        Array.from({ length: lsofLines.length - 1 }, () => oldLine),
+      );
+      expect(lsofLines[lsofLines.length - 1]).toBe(newLine);
     });
   }
 });
