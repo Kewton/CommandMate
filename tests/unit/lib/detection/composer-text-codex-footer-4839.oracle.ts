@@ -201,11 +201,22 @@ interface Footer {
   padding?: number;
   /** A live `›` row in the footer: the clear reads down from it. */
   glyphAt?: number;
+  /** A `›` row that is not a live one: the check around Enter takes it for the input line. */
+  glyphDrawn?: true;
 }
 const ok = (rows: Row[], over: Partial<Footer> = {}): Footer => ({ rows, box: true, ...over });
 const no = (rows: Row[], over: Partial<Footer> = {}): Footer => ({ rows, box: false, ...over });
 /** Four rows, three of them footer rows. */
 const oneBad = (bad: Row): Footer => no([MODEL, FOLDER, bad, AGENTS]);
+const lastBad = (bad: Row): Footer => no([MODEL, FOLDER, TITLE, bad]);
+/** Colours with a part missing or out of range, and a sequence with no end. The text is `Approve`. */
+const SHORT_RGB: Row = ['  \u001b[38;2;246;226mApprove\u001b[39m', 'Approve'];
+const SHORT_256: Row = ['  \u001b[38;5mApprove\u001b[39m', 'Approve'];
+const WIDE_256: Row = ['  \u001b[38;5;300mApprove\u001b[39m', 'Approve'];
+const SHORT_BACKGROUND: Row = [`  ${YELLOW}\u001b[48;2;1mApprove\u001b[39m`, 'Approve'];
+const CUT_CSI: Row = [`  ${YELLOW}Approve\u001b[38;2;1`, 'Approve'];
+/** U+1D424, one character and two UTF-16 units. */
+const wide = (count: number): string => '\u{1D424}'.repeat(count);
 
 export const FOOTERS = {
   // Up to three rows: confirmed whatever they say, as before the fix (1a-1).
@@ -238,6 +249,13 @@ export const FOOTERS = {
     bold('tab', 'to queue message'),
   ]),
   '4 rows, a key of 12 characters': ok([MODEL, FOLDER, TITLE, bold('ctrl+shift+x', 'to interrupt')]),
+  '4 rows, a key of 12 characters outside the BMP': ok([MODEL, FOLDER, TITLE, bold(wide(12), 'to interrupt')]),
+  '4 rows, every whole form of colour': ok([
+    ['\u001b[39m  \u001b[33mGPT-6.3\u001b[39m · \u001b[96mhigh\u001b[39m', 'GPT-6.3 · high'],
+    ['  \u001b[38;5;246mrepo\u001b[39m', 'repo'],
+    [`  \u001b[1;38;2;0;255;7;48;5;0mRun\u001b[22;39;49m \u001b[48;2;1;2;3;36msleep\u001b[0m`, 'Run sleep'],
+    AGENTS,
+  ]),
   // The limit of the rule: text that looks like a question, but coloured throughout.
   '4 rows, 限界: Approve? · esc to interrupt, all coloured': ok([
     MODEL,
@@ -271,6 +289,21 @@ export const FOOTERS = {
   '4 rows, footer, blank between': no([MODEL, FOLDER, BLANK, TITLE, AGENTS]),
   // Without the `›` rule the row is a key hint (`<key> for agents`).
   '4 rows, footer, a › row between': no([MODEL, FOLDER, [`${G} for agents`, 'for agents'], AGENTS], { glyphAt: 2 }),
+  // The echo of a sent message is a dim `›`; not a live row, and `› to interrupt` is a key hint by its text.
+  '4 rows, footer, a dim › row between': no(
+    [MODEL, FOLDER, ['\u001b[1;2m› \u001b[0mto interrupt', 'to interrupt'], AGENTS],
+    { glyphDrawn: true }
+  ),
+  '4 rows, footer, an indented › row between': no([MODEL, FOLDER, plain('› to interrupt'), AGENTS], { glyphDrawn: true }),
+  '4 rows, a key of 13 characters outside the BMP': oneBad(bold(wide(13), 'to interrupt')),
+  '4 rows, RGB with a part missing': oneBad(SHORT_RGB),
+  '4 rows, RGB with a part missing, last row': lastBad(SHORT_RGB),
+  '4 rows, 256 colours without the number': oneBad(SHORT_256),
+  '4 rows, 256 colours without the number, last row': lastBad(SHORT_256),
+  '4 rows, 256 colours out of range': oneBad(WIDE_256),
+  '4 rows, a background with a part missing': oneBad(SHORT_BACKGROUND),
+  '4 rows, a sequence with no end': oneBad(CUT_CSI),
+  '4 rows, a sequence with no end, last row': lastBad(CUT_CSI),
 
   // How far up the closing rule is looked for.
   '40 rows, footer': ok([[`${OFF}  ${YELLOW}part 0${OFF}`, 'part 0'], ...range(39)]),
@@ -395,12 +428,12 @@ export function expectedSend(row: Record<string, unknown>): SendReading {
     // The body with the rule and the footer after it is more than the body. With a blank row in
     // the body, the frame's last block starts under it and is left out: the body's beginning.
     landed:
-      content.blank || footer.glyphAt !== undefined ? 'unseen'
+      content.blank || footer.glyphAt !== undefined || footer.glyphDrawn ? 'unseen'
       : content.typed.includes('') && !footer.rows.includes(BLANK) ? 'pasting'
       : 'mismatch',
     whole: false,
     enter:
-      footer.glyphAt !== undefined ? 'submitted/F'
+      footer.glyphAt !== undefined || footer.glyphDrawn ? 'submitted/F'
       : !content.blank ? 'pending/D'
       : glyphOutOfReach ? 'indeterminate/F-outside'
       : content.blank === 'ghost' ? 'submitted/F'
@@ -408,6 +441,38 @@ export function expectedSend(row: Record<string, unknown>): SendReading {
     ...generating,
   };
 }
+
+/** A `›` row among footer rows, however it is drawn: `extract` and `clear` with three rows and with four. */
+export const GLYPH_ROWS: Record<string, { row: string; three: [string, string]; four: [string, string] }> = {
+  dim: { row: '\u001b[1;2m› \u001b[0mto interrupt', three: ['ghost', 'ghost'], four: ['no_composer', 'content'] },
+  bold: { row: '\u001b[1m› \u001b[0mto interrupt', three: ['no_composer', 'content'], four: ['no_composer', 'content'] },
+  live: { row: `${G} to interrupt`, three: ['no_composer', 'content'], four: ['no_composer', 'content'] },
+  coloured: { row: `${YELLOW}› to interrupt${OFF}`, three: ['no_composer', 'no_composer'], four: ['no_composer', 'no_composer'] },
+  indented: { row: '  › to interrupt', three: ['ghost', 'ghost'], four: ['no_composer', 'content'] },
+  'indented and coloured': {
+    row: `  ${YELLOW}› to interrupt${OFF}`, three: ['ghost', 'no_composer'], four: ['no_composer', 'no_composer'],
+  },
+};
+export const glyphFrame = (row: string, count: 3 | 4): string =>
+  [...ABOVE.idle, RULE, ...CONTENTS.placeholder.rows, RULE, MODEL[0], ...(count === 4 ? [FOLDER[0]] : []), row, AGENTS[0]].join('\n');
+
+const PLACEHOLDER = CONTENTS.placeholder.rows[0];
+const WRAPPED = [MODEL, FOLDER, TITLE, AGENTS].map(([raw]) => raw);
+/** Attributes set above the footer and carried into it; what the clear answers. */
+export const CARRIED: Record<string, { rows: string[]; state: Reading['state'] }> = {
+  "the last typed row's dim, over the rule and the footer": {
+    rows: [...ABOVE.idle, RULE, `${G} ${DIM}Ask Codex to do anything`, RULE, ...WRAPPED],
+    state: 'content',
+  },
+  "the closing rule's colour, set at the end of the row above it": {
+    rows: [...ABOVE.idle, RULE, `${PLACEHOLDER}${RULE_SGR}`, DASHES, ...WRAPPED],
+    state: 'ghost',
+  },
+  'the same, and it runs on into the first row under the rule': {
+    rows: [...ABOVE.idle, RULE, `${PLACEHOLDER}${RULE_SGR}`, DASHES, '  Approve this change?', ...WRAPPED.slice(1)],
+    state: 'content',
+  },
+};
 
 // ---------------------------------------------------------------------------
 // The state side: written down from the code before the fix

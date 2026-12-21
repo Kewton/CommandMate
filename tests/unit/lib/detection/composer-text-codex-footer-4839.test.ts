@@ -51,14 +51,17 @@ import {
   isCodexTurnInterruptedFrame,
 } from '@/lib/detection/tools/codex/patterns';
 import { normalizeFrame } from '@/lib/detection/tools/frame';
+import { judgeEnterFallback } from '@/lib/polling/auto-yes-enter-fallback';
 import { clearComposer, readClearComposer } from '@/lib/session/composer-clear';
 import { capturePane, clearComposerLine, sendKeys, sendSpecialKeys } from '@/lib/tmux/tmux';
 import {
   ABOVE_IDS,
   CAPTURES,
+  CARRIED,
   CONFIRMED_FOOTERS,
   CONTENT_IDS,
   FOOTER_IDS,
+  GLYPH_ROWS,
   NEUTRAL_FOOTER,
   SEND_CONTENTS,
   STATE_FOOTERS,
@@ -69,6 +72,7 @@ import {
   expectedSend,
   expectedState,
   frameOf,
+  glyphFrame,
   type AboveId,
   type CaptureReading,
   type ContentId,
@@ -218,6 +222,35 @@ describe('Issue #4839: rows the tables do not cross', () => {
   it('an old box further up is not closed by its own rule over coloured rows and a blank one', () => {
     const [old, live] = [frameOf('idle', 'placeholder', '4 rows, footer'), frameOf('idle', 'one line', '4 rows, dim: Press enter to continue')];
     expect(readClearComposer(`${old}\n\n${live}`, 'codex').state).toBe('content');
+  });
+});
+
+describe('Issue #4839: a `›` row under the closing rule', () => {
+  const states = (frame: string): string[] => [extractComposerText(frame, 'codex').state, readClearComposer(frame, 'codex').state];
+
+  it.each(Object.entries(GLYPH_ROWS))('four rows: never an empty composer (%s)', (_name, { row, four }) => {
+    expect(states(glyphFrame(row, 4))).toEqual(four);
+  });
+
+  it.each(Object.entries(GLYPH_ROWS))('three rows: as before the fix (%s)', (_name, { row, three }) => {
+    expect(states(glyphFrame(row, 3))).toEqual(three);
+  });
+});
+
+describe('Issue #4839: attributes carried into the footer from above it', () => {
+  it.each(Object.entries(CARRIED))('%s', (_name, { rows, state }) => {
+    expect(readClearComposer(rows.join('\n'), 'codex').state).toBe(state);
+  });
+});
+
+describe("Issue #4839: Auto-Yes's reading of the Enter fallback", () => {
+  // Before the fix: `eligible: true`, `composerState: 'no_composer'`. Nothing sends that Enter (#3821).
+  it('capture 26 has its composer on screen, so the fallback is not eligible', () => {
+    expect(judgeEnterFallback('codex', captureOf('26-w30-idle-after-interrupt'), { NODE_ENV: 'test' })).toMatchObject({
+      eligible: false,
+      reason: 'composer-visible',
+      composerState: 'ghost',
+    });
   });
 });
 
