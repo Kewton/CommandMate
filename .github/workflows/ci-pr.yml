@@ -21,7 +21,7 @@ name: CI
 #   E2E Tests                             12    6.2m    16.2m    30
 #   E2E Tests (shard N/3)                  -       -        -    30
 #   E2E Tests (aggregate)                  -       -        -    10
-#   Unit Tests (shard N/8)                 -       -        -    30
+#   Unit Tests (shard N/12)                -       -        -    30
 #   Unit Tests (aggregate)                 -       -        -    10
 #   Build                                 12    2.3m     2.5m    10
 #   Integration Tests                     12    2.1m     2.4m    10
@@ -48,12 +48,16 @@ name: CI
 # measured 12.3m median / 13.2m max (n=12, 2026-08-19) and 15.9-17.1m on the six
 # develop push runs before 2026-09-18. Fill the two rows above from post-split runs.
 #
-# [Issue #4691] Eight shards since 2026-12-22 (`--shard=N/8`, about 430 files each). Over the 46
+# [Issue #4691] Twelve shards since 2026-12-22 (`--shard=N/12`, about 290 files each). Over the 46
 # successful runs of 2026-12-19..21 the four shards took, median / max: 22.3 / 25.5, 23.9 / 27.6,
 # 20.9 / 23.7 and 25.0 / 27.8m against the cap of 30. vitest deals the files out by count, not by
-# duration, so the same shard was the longest every time. Eight shards measured 13.5-18.9m on
-# `ubuntu-24.04-arm` (trial run 49936367138, attempt 1: all eight, one sample; four of them
-# ended red. Attempt 2 re-ran only those four: 10.2-15.3m).
+# duration, so the same shard was the longest every time.
+# Eight shards were tried first, on `ubuntu-24.04-arm`: 13.5-18.9m in trial run 49936367138
+# (attempt 1; four of the eight ended red) and 11.0-25.7m in run 50862104823 (one sample each).
+# In the second, shard 8/8 had drawn three heavy files: `machine-lock-owner-atomic-4288` (317s),
+# `send-fence-refusal-table-4534` (216s) and `up-ack-wait-4859` (115s). With the file times of
+# that run, the longest of twelve comes to 20.8m: a calculation, not a measurement. Dealing the
+# files out by duration is #4928.
 #
 # [Issue #4308] `E2E Tests` was split the same way: three matrix shards
 # (`npm run test:e2e -- --shard=N/3`, each booting its own dev webServer) plus
@@ -531,16 +535,16 @@ jobs:
         run: npx tsc --noEmit
 
   test-unit:
-    name: Unit Tests (shard ${{ matrix.shard }}/8)
+    name: Unit Tests (shard ${{ matrix.shard }}/12)
     # GitHub-hosted, like every job here: see `RUNNERS` in the header.
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     # [Issue #2638] 1 shard の見込みは 4〜5 分。実測前の暫定値（実測後に `max x 2, floor 10` で見直す）
     # [Issue #4624] 実測 17.7〜19.8 分で 20 分の時間切れが 2 回。人の決定で 30（E2E と同じ）
-    # [Issue #4691] 4 本の最長が 27.8 分（run 50814013602）まで延びたので 8 本に分けた。上限は 30 のまま
+    # [Issue #4691] 4 本の最長が 27.8 分（run 50814013602）まで延び、8 本でも 1 本が 25.7 分（run 50862104823）だったので 12 本に分けた。上限は 30 のまま
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -577,14 +581,14 @@ jobs:
         run: npm ci --no-audit
 
       - name: Run unit tests
-        run: npm run test:unit -- --shard=${{ matrix.shard }}/8
+        run: npm run test:unit -- --shard=${{ matrix.shard }}/12
         env:
           CI: 'true'
           NODE_OPTIONS: '--max-old-space-size=6144'
 
   test-unit-result:
     name: Unit Tests
-    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、8 本の shard の結果から 1 つにまとめて報告する。
+    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、12 本の shard の結果から 1 つにまとめて報告する。
     # checkout も npm ci もしない。
     needs: test-unit
     if: always()

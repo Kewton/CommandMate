@@ -1,11 +1,11 @@
 /**
- * The reference reading of "CI runs the unit suite as eight shards" (Issue #4691).
+ * The reference reading of "CI runs the unit suite as twelve shards" (Issue #4691).
  *
  * Everything here is written by hand from the brief: no value is read from ci-pr.yml or
  * merge-pr.mjs, so a slip in either one cannot move the expectation with it.
  */
 
-const SHARDS = [1, 2, 3, 4, 5, 6, 7, 8];
+const SHARDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 const unitName = (shard: number, of: number): string => `Unit Tests (shard ${shard}/${of})`;
 
@@ -34,9 +34,9 @@ export const LAYOUT_PARTS: readonly LayoutPart[] = [
 export function layoutOracle(row: Record<string, unknown>): unknown {
   switch (row.part as LayoutPart) {
     case 'job name':
-      return 'Unit Tests (shard ${{ matrix.shard }}/8)';
+      return 'Unit Tests (shard ${{ matrix.shard }}/12)';
     case 'command':
-      return ['npm run test:unit -- --shard=${{ matrix.shard }}/8'];
+      return ['npm run test:unit -- --shard=${{ matrix.shard }}/12'];
     case 'matrix':
       return { shard: SHARDS };
     // The part #4691 must not touch.
@@ -60,7 +60,7 @@ export function layoutOracle(row: Record<string, unknown>): unknown {
     case 'e2e matrix':
       return { shard: [1, 2, 3] };
     case 'required names':
-      return { unit: SHARDS.map((shard) => unitName(shard, 8)), onlyInWorkflow: [], onlyInRequired: [], ofFour: [] };
+      return { unit: SHARDS.map((shard) => unitName(shard, 12)), onlyInWorkflow: [], onlyInRequired: [], ofFour: [] };
   }
 }
 
@@ -103,17 +103,17 @@ export function runnerOracle(row: Record<string, unknown>): unknown {
 }
 
 /** How a set of shards covers the suite: the workflow's own, and two broken ones as controls. */
-export type SplitLayout = 'workflow' | 'matrix without 8' | 'matrix with 5 twice';
-export const SPLIT_LAYOUTS: readonly SplitLayout[] = ['workflow', 'matrix without 8', 'matrix with 5 twice'];
+export type SplitLayout = 'workflow' | 'matrix without 12' | 'matrix with 11 twice';
+export const SPLIT_LAYOUTS: readonly SplitLayout[] = ['workflow', 'matrix without 12', 'matrix with 11 twice'];
 
 export function splitOracle(row: Record<string, unknown>): unknown {
   switch (row.layout as SplitLayout) {
     case 'workflow':
-      return { shards: 8, emptyShards: 0, everyFileRuns: true, noFileRunsTwice: true };
-    case 'matrix without 8':
-      return { shards: 7, emptyShards: 0, everyFileRuns: false, noFileRunsTwice: true };
-    case 'matrix with 5 twice':
-      return { shards: 9, emptyShards: 0, everyFileRuns: true, noFileRunsTwice: false };
+      return { shards: 12, emptyShards: 0, everyFileRuns: true, noFileRunsTwice: true };
+    case 'matrix without 12':
+      return { shards: 11, emptyShards: 0, everyFileRuns: false, noFileRunsTwice: true };
+    case 'matrix with 11 twice':
+      return { shards: 13, emptyShards: 0, everyFileRuns: true, noFileRunsTwice: false };
   }
 }
 
@@ -130,7 +130,7 @@ export function aggregateOracle(row: Record<string, unknown>): unknown {
  */
 export function versionsOracle(row: Record<string, unknown>): unknown {
   if (row.required === row.registered) return { state: 'ok', waiting: [] };
-  const of = row.required === 'four' ? 4 : 8;
+  const of = row.required === 'four' ? 4 : 12;
   return {
     state: 'pending',
     waiting: SHARDS.slice(0, of).map((shard) => `${unitName(shard, of)} (not registered)`),
@@ -143,7 +143,7 @@ export const ORACLE_SHARDS: readonly number[] = SHARDS;
 
 /** One shard differs, every other check of the run is green. */
 export function oneShardOracle(row: Record<string, unknown>): unknown {
-  const name = unitName(row.shard as number, 8);
+  const name = unitName(row.shard as number, 12);
   switch (row.state as ShardState) {
     case 'pass':
       return { state: 'ok', failed: [], waiting: [] };

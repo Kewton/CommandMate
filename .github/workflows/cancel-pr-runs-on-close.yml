@@ -30,7 +30,7 @@ name: Cancel PR runs on close
 # With #2638 it became 16 jobs (Unit Tests became 4 shards plus an aggregate job
 # on ubuntu-latest), 14 of them on our self-hosted runners.
 #
-# Since #4691 it is 24 jobs, all on GitHub's runners. The counts above are what was
+# Since #4691 it is 28 jobs, all on GitHub's runners. The counts above are what was
 # measured at the time; a run nobody reads still holds the jobs the next PR waits for.
 #
 # WHY NOT `concurrency`. Per-PR `concurrency` (#2329) cancels the previous run

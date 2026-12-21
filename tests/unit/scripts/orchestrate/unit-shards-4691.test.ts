@@ -1,5 +1,5 @@
 /**
- * [Issue #4691] CI runs the unit suite as eight shards, and merge-pr waits for those eight.
+ * [Issue #4691] CI runs the unit suite as twelve shards, and merge-pr waits for those twelve.
  *
  * The number is written in four places — the job's name, its matrix, `--shard`, and
  * LAST_REQUIRED_CHECKS in merge-pr.mjs. Changing only some of them either drops tests from CI
@@ -165,8 +165,8 @@ async function observeSplit(layout: SplitLayout): Promise<unknown> {
   const matrix = (unitJob.strategy?.matrix?.shard ?? []) as number[];
   const indexes = {
     workflow: matrix,
-    'matrix without 8': matrix.filter((index) => index !== 8),
-    'matrix with 5 twice': [...matrix, 5],
+    'matrix without 12': matrix.filter((index) => index !== 12),
+    'matrix with 11 twice': [...matrix, 11],
   }[layout];
 
   const files = unitTestFiles();
@@ -188,7 +188,7 @@ async function observeSplit(layout: SplitLayout): Promise<unknown> {
 }
 
 function observeOneShard(shard: number, state: ShardState): unknown {
-  const name = `Unit Tests (shard ${shard}/8)`;
+  const name = `Unit Tests (shard ${shard}/12)`;
   const checks = workflowNames()
     .filter((registered) => !(state === 'unregistered' && registered === name))
     .map((registered) => ({ name: registered, bucket: registered === name ? state : 'pass' }));
@@ -197,7 +197,7 @@ function observeOneShard(shard: number, state: ShardState): unknown {
 }
 
 defineTableTest<unknown>({
-  name: 'the unit suite is eight shards wherever the number is written (#4691)',
+  name: 'the unit suite is twelve shards wherever the number is written (#4691)',
   axes: { part: { values: LAYOUT_PARTS, neutral: 'job name' } },
   oracle: layoutOracle,
   run: (row) => observeLayout(row.part as LayoutPart),
@@ -233,8 +233,8 @@ defineTableTest<unknown>({
 defineTableTest<unknown>({
   name: 'an old merge-pr on the new CI, and a new one on the old CI, wait rather than merge (#4691)',
   axes: {
-    required: { values: ['eight', 'four'], neutral: 'eight' },
-    registered: { values: ['eight', 'four'], neutral: 'eight' },
+    required: { values: ['twelve', 'four'], neutral: 'twelve' },
+    registered: { values: ['twelve', 'four'], neutral: 'twelve' },
   },
   oracle: versionsOracle,
   run: (row) => {
