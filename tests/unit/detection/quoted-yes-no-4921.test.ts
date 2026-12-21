@@ -127,6 +127,7 @@ import {
   TOOLS,
   typedInBox,
   UNDER_LIVE,
+  visible,
   type Base,
   type GateOutcome,
   type GateRow,
@@ -320,11 +321,26 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
   const expected = (base: Base, reader: Reader, prompt: Record<string, unknown>) =>
     (base.tool === 'codex' && reader === 'status' ? silent(base) : asking(prompt))[reader];
 
+  /** Every row that asks one of the two questions, by its place: `raw` ends in the box, one live row and `under` more. */
+  const questionsDrawn = (base: Base, raw: string, under: number): string[][] => {
+    const rows = raw.trimEnd().split('\n').map(visible);
+    const boxAt = rows.length - under - 1 - base.boxRows;
+    expect(rows[boxAt], 'the first row of the box').toMatch(base.boxTop);
+    const place = (at: number) => (at < boxAt ? 'above the box' : at < boxAt + base.boxRows ? 'in the box' : 'under the box');
+    return rows.flatMap((row, at) => (row.includes(SUBJECT) || row.includes(LIVE) ? [[place(at), row]] : []));
+  };
+
   describe.each(BASES.map(b => [b.name, b] as const))('%s', (_n, base) => {
     it.each(UNDER_LIVE.map(u => [u.name, u] as const))('with %s below it', (_u, under) => {
       for (const form of FORMS) {
         for (const quote of [undefined, FORMS[0].row(SUBJECT)]) {
           const raw = liveUnderBox(base, [form.row(LIVE)], under.rows, quote);
+          // Both questions are on the screen, each on its side of the box: without
+          // this, a quotation nobody drew would pass on the live one alone.
+          expect(questionsDrawn(base, raw, under.rows.length), `drawn ${form.name} quote=${quote !== undefined}`).toEqual([
+            ...(quote === undefined ? [] : [['above the box', 'Delete the notes? (y/n)']]),
+            ['under the box', form.row('Overwrite the config').trim()],
+          ]);
           for (const reader of READERS) {
             const at = `${reader} ${form.name} quote=${quote !== undefined}`;
             expect(isCandidate(reader, raw, base.tool), `candidate ${at}`).toBe(true);
