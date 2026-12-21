@@ -75,8 +75,9 @@ _LOAD_ENV_SEEN_PORT=0
 _LOAD_ENV_PORT_FILE_VALUE=""
 
 # Prints the value a dotenv reader would see for a raw assignment value.
-# Applied to both the .env text and the inherited value: a parent script exports
-# the raw .env line (quotes and comments included), so both must normalize alike.
+# Applied only to the .env side. Inherited values are compared literally (the
+# raw value matches only when the inherited string is byte-identical to the raw
+# .env value, e.g. a parent script that exported the raw line).
 _load_env_parse_value() {
     local _raw=$1
     local _first _quote _rest _out _ch _prev_ws _i _len

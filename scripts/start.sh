@@ -59,8 +59,6 @@ EOF
 }
 
 # Parse arguments before touching the environment, so --help always answers.
-# Keep the original arguments so load-env.sh's fix hint names the same command.
-ORIGINAL_ARGS=("$@")
 DAEMON_MODE=false
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -79,9 +77,6 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-
-set -- "${ORIGINAL_ARGS[@]}"
-unset ORIGINAL_ARGS
 
 # Load .env file (custom server does not auto-load .env)
 source "$SCRIPT_DIR/load-env.sh" || exit 1
