@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.63.0] - 2026-12-21
 
-> **Highlight**: 利用者の入力や設定が黙って失われる不具合をまとめて直した。下書きは別のタブの本文を黙って上書きせず（#4877）、リポジトリの mem 設定は上書きの追加・削除で未保存の規則・機能を消さない（#4847）。`wait` は裏の作業を残した Claude の手番を 60 秒後に完了と読まなくなり（#4613）、kill-session は本文の宛先を無視して全セッションを止める代わりに 400 で断る（#4716）。狭い split の見出しは、はみ出した操作を「…」へ移し、focus で pane が横にずれない（#4485・#4873）。 スラッシュコマンドのカタログは、Claude の `/notifications`・`/project`・`/tags` と Codex の `/persistent` を足し、上流で削除された `/design-login` を外して、各 CLI の現行のソースに合わせた（Refs #4828）。
+> **Highlight**: 利用者の入力や設定が黙って失われる不具合をまとめて直した。下書きは別のタブの本文を黙って上書きせず（#4877）、リポジトリの mem 設定は上書きの追加・削除で未保存の規則・機能を消さない（#4847）。`wait` は裏の作業を残した Claude の手番を 60 秒後に完了と読まなくなり（#4613）、kill-session は本文の宛先を無視して全セッションを止める代わりに 400 で断る（#4716）。狭い split の見出しは、入りきらないボタンを隠し（最大化・検索・終了は「…」から使える）、focus で pane が横にずれない（#4485・#4873）。スラッシュコマンドのカタログは、Claude の `/notifications`・`/project`・`/tags` と Codex の `/persistent` を足し、上流で削除された `/design-login` を外して、Claude と Codex の現行のソースに合わせた（Refs #4828）。
 
 ### Added
 

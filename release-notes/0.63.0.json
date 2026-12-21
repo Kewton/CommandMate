@@ -7,14 +7,14 @@
   },
   "added": [
     {
-      "ja": "スラッシュコマンドの候補に、Claude の /notifications・/project・/tags と Codex の /persistent を追加しました。",
-      "en": "Added Claude's /notifications, /project and /tags and Codex's /persistent to the slash command suggestions."
+      "ja": "スラッシュコマンドの候補に、Claude の /notifications・/project・/tags と Codex の /persistent を追加しました。Claude のコマンドは、プランや環境によっては使えません。",
+      "en": "Added Claude's /notifications, /project and /tags and Codex's /persistent to the slash command suggestions. The Claude commands may not be available on every plan or setup."
     }
   ],
   "improved": [
     {
-      "ja": "狭い分割画面では、見出しに入りきらない操作を「…」メニューから使えるようになりました。",
-      "en": "In narrow split views, header controls that do not fit are now available from the \"…\" menu."
+      "ja": "狭い分割画面では、見出しに入りきらないボタンを隠すようにしました。最大化・検索・終了は「…」メニューから使えます。",
+      "en": "In narrow split views, header buttons that do not fit are now hidden. Maximize, search and end session are available from the \"…\" menu."
     },
     {
       "ja": "Claude から削除された /design-login を、スラッシュコマンドの候補から外しました。",
