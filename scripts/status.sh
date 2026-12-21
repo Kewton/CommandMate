@@ -7,14 +7,16 @@
 APP_NAME="commandmate"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 # Load .env file (for CM_PORT, CM_DB_PATH etc.)
-source "$SCRIPT_DIR/load-env.sh"
+source "$SCRIPT_DIR/load-env.sh" || echo "WARNING: inherited CM_DB_PATH or CM_ROOT_DIR differs from .env; continuing because this script is read-only." >&2
 # find_listen_pids_by_port (Issue #2473)
 source "$SCRIPT_DIR/lib/port-pids.sh"
 
 echo "CommandMate Status"
 echo "=================="
+echo "Project: $PROJECT_DIR"
 echo ""
 
 # Check PM2 status
@@ -43,6 +45,17 @@ if [ -n "$PID" ]; then
 else
   echo "Process: Not running on port $PORT"
   echo ""
+fi
+
+# PID file target (same reading as stop.sh: first line, numeric only)
+PID_FILE="$PROJECT_DIR/logs/server.pid"
+if [ -f "$PID_FILE" ]; then
+  PID_FILE_PID=$(head -1 "$PID_FILE" 2>/dev/null | grep -E '^[0-9]+$')
+  if [ -n "$PID_FILE_PID" ] && ps -p "$PID_FILE_PID" >/dev/null 2>&1; then
+    echo "PID file (logs/server.pid): $PID_FILE_PID"
+    echo "  stop-server.sh, and stop.sh when PM2 is not installed, also stop this process, whatever the port."
+    echo ""
+  fi
 fi
 
 # Check health endpoint
