@@ -542,9 +542,16 @@
     },
     "status": {
       "saved": "Saved.",
-      "conflict": "Changed elsewhere. The latest settings are shown; save again.",
+      "conflictOverrides": "Changed elsewhere (branch overrides or the like). The latest overrides are shown; the rules and features you are editing are kept.",
+      "conflictRules": "Changed elsewhere (rules and features). The latest rules and features are loaded.",
+      "conflictUnknown": "Changed elsewhere. The latest settings could not be received; open the settings again.",
       "invalid": "Some values cannot be stored (check the patterns and branch names).",
       "failed": "Could not save."
+    },
+    "conflict": {
+      "message": "Changed elsewhere (rules and features). Your draft is kept. Load the server's values, or overwrite them with your draft.",
+      "load": "Load the server's values (discard the draft)",
+      "keep": "Overwrite with my draft"
     },
     "decisions": {
       "open": "Record decisions in their canonical place",

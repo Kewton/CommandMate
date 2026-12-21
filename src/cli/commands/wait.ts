@@ -846,6 +846,16 @@ async function unsettledTurnStage(
 }
 
 /**
+ * The payload field the self-resume word was read from (Issue #4613): the turn
+ * record's `closedDetail` on a server that publishes it — by then
+ * `lastEventDetail` may already be Claude's `idle_prompt` — else
+ * `lastEventDetail`, as before.
+ */
+function selfResumeDetailField(data: CurrentOutputResponse): string {
+  return data.structuredEvents?.closedDetail !== undefined ? 'closedDetail' : 'lastEventDetail';
+}
+
+/**
  * Stage of a `ready` frame: the turn ended on a `stop` that said the agent will
  * resume by itself (Issue #2614). Held, up to {@link SELF_RESUME_HOLD_MS}.
  */
@@ -880,7 +890,7 @@ function selfResumeHoldStage(
       console.error(
         `Waiting: ${worktreeId} ended its turn with background work still running ` +
           `(stoppedAt=${new Date(selfResumeStopAt).toISOString()}, ` +
-          `lastEventDetail=${SELF_RESUME_PENDING_DETAIL}, ${describeTurnClose(data)}); ` +
+          `${selfResumeDetailField(data)}=${SELF_RESUME_PENDING_DETAIL}, ${describeTurnClose(data)}); ` +
           'it resumes by itself when that work finishes. Not reporting completion ' +
           `(held ${Math.round(heldMs / 1000)}s, at most ${SELF_RESUME_HOLD_MS / 1000}s ` +
           'after the stop).',
@@ -1313,11 +1323,14 @@ A turn the agent will resume by itself (Issue #2614):
   An agent can end its turn while work of its own is still running in the
   background — antigravity's schedule timer, a command it sent to the
   background — and that work wakes it later with nobody typing anything. When
-  the tool's event source declares stopReportsSelfResume and the agent's stop
-  carries lastEventDetail=self_resume_pending, wait does not report that stop
-  as completion. It keeps polling until the agent wakes (a new turn opens) and
-  judges the stop that ends that turn instead; the completion line then adds
-  heldForSelfResume=<seconds>.
+  the tool's event source declares stopReportsSelfResume and the turn's
+  structuredEvents.closedDetail is self_resume_pending (on an older server
+  without that field: a stop whose lastEventDetail is self_resume_pending),
+  wait does not report that stop as completion. It keeps polling until the
+  agent wakes (a new turn opens) and judges the stop that ends that turn
+  instead; the completion line then adds heldForSelfResume=<seconds>.
+  closedDetail is read off the turn the stop closed (Issue #4613), so Claude's
+  idle_prompt 60 s after the stop does not end the hold.
 
   The hold is a constant 1800 s after the stop, not a flag: an agent that never
   wakes is completed on its stop with a note, and --timeout / --stall-timeout

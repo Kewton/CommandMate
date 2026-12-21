@@ -148,7 +148,7 @@ const JA_CONDITIONS = [
   '**unit 全体の合否は、手元ではなくリリース PR の CI で裁定する。**',
   '`ci-pr.yml` の `Unit Tests` は同じ全体を 4 分割（shard 1/4〜4/4）で流し、別マシンで走るので稼働サーバに影響しない。',
   '手元で全体を回すと同じマシンのほかの検証と負荷で食い合う。',
-  'PR を作った後、3-2 で **unit の全 shard と E2E の両 shard（shard 1/2・2/2）を含む全チェックが success** であることを確かめる。',
+  'PR を作った後、3-2 で **unit の全 shard と E2E の全 shard（shard 1/3〜3/3）を含む全チェックが success** であることを確かめる。',
   '1 つでも fail・cancel・未完なら、リリースの可否は出さない（関門は弱めない。手元の lint・typecheck の合格で CI の赤を覆さない）。',
   '**build の検証は CI に委ねる。**',
   'リリース PR の `ci-pr.yml` に Build ジョブがあり、別マシンで実行されるので稼働サーバに影響しない。',

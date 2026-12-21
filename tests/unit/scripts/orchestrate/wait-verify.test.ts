@@ -67,7 +67,15 @@ afterEach(() => {
 });
 
 type Call = { command: string; args: string[]; opts?: { timeoutMs?: number } };
-type TaskRow = { id: string; cliToolId: string; instanceId: string | null; createdAt: string; status: string };
+type TaskRow = {
+  id: string;
+  cliToolId: string;
+  instanceId: string | null;
+  createdAt: string;
+  status: string;
+  contract?: unknown;
+};
+type ShownTask = Partial<TaskRow> & { id: string };
 
 const T0 = Date.UTC(2026, 9, 9, 1, 0);
 const iso = (minute: number) => new Date(T0 + minute * 60_000).toISOString();
@@ -106,7 +114,7 @@ function harness({
   verifyCallForTasks = 1,
   resolved = {} as Record<string, string>,
   resolveError = null as string | null,
-  shown = {} as Record<string, TaskRow>,
+  shown = {} as Record<string, ShownTask>,
   historyStartMinute = undefined as number | undefined,
   runs = {} as Record<string, { startedAt?: string; status?: string; worktreeId?: string; gates?: unknown[] }[]>,
   replies = [] as (string | null)[],
@@ -189,8 +197,10 @@ function harness({
         return ok(JSON.stringify(taskList));
       }
       if (args[0] === 'task' && args[1] === 'show') {
-        const one = shown[args[2]];
-        return one ? ok(JSON.stringify({ task: one, lastVerificationRun: null })) : { status: 1, stdout: '', stderr: 'Error: task not found' };
+        const one = shown[args[2]] ?? taskList.find((row) => row.id === args[2]);
+        return one
+          ? ok(JSON.stringify({ task: one, lastVerificationRun: null }))
+          : { status: 1, stdout: '', stderr: 'Error: task not found' };
       }
       if (args[0] === 'reply' && args.includes('--since') && !args[args.indexOf('--since') + 1].startsWith('9999')) {
         // #3883 H-6: this task's reply (`reply --since <task start>`); none by default, as for a tool without a transcript reader.
@@ -243,6 +253,9 @@ function harness({
   return { deps, spawned, ran, out, err, sleeps, autoYesCalls };
 }
 
+const harnessBase = harness;
+type HarnessOptions = NonNullable<Parameters<typeof harnessBase>[0]>;
+
 const ARGS = ['--issues', '3477', '--issue', '3477', '--wt', 'wt-1', '--worktree', '/wt', '--instance', 'claude', '--model', 'opus', '--task', 't-1'];
 const argv = (...extra: string[]) => ['--run-dir', runDir, ...ARGS, ...extra];
 const records = () => readRecords(runDir, '3477').records;
@@ -277,7 +290,7 @@ describe('summarizeVerdict', () => {
 
 describe('the wait command (3-3)', () => {
   it('always passes --instance, --on-prompt human and --verify', () => {
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv(), h.deps)).toBe(0);
     // #3883 N8: the verification is never started inside `wait` (`wait --verify`): the manifest is taken
     // before it, so `verify` is its own call, with the same instance, right after the wait.
@@ -294,7 +307,7 @@ describe('the wait command (3-3)', () => {
   });
 
   it('after a re-instruction: wait without --verify, then verify --task (3-4, #3118)', () => {
-    const h = harness({ verifyLog: FAIL_LOG, verifyExit: 20 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyLog: FAIL_LOG, verifyExit: 20 });
     expect(main(argv('--after-reinstruct'), h.deps)).toBe(20);
     expect(h.spawned.map((c) => c.args)).toEqual([
       ['wait', 'wt-1', '--instance', 'claude', '--on-prompt', 'human', '--timeout', '10800'],
@@ -323,7 +336,7 @@ describe('Auto-Yes is turned off after a verdict', () => {
     [20, FAIL_LOG],
     [21, 'GATE work-evidence FAIL (commits=0, uncommitted=0)\nRESULT not_started\n'],
   ])('exit %i disables it for the same instance', (exit, log) => {
-    const h = harness({ waitExit: exit, waitLog: log });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, waitExit: exit, waitLog: log });
     expect(main(argv(), h.deps)).toBe(exit);
     expect(h.autoYesCalls()).toEqual([['auto-yes', 'wt-1', '--disable', '--instance', 'claude']]);
     expect(records()[0].note).toContain('auto-yes=off');
@@ -337,22 +350,22 @@ describe('Auto-Yes is turned off after a verdict', () => {
   });
 
   it('warns and records it when the disable fails, and keeps the wait’s exit code', () => {
-    const h = harness({ autoYesExit: 1 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, autoYesExit: 1 });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.err.join('\n')).toMatch(/auto-yes --disable failed for wt-1 \(claude\): server down/);
     expect(records()[0].note).toContain('auto-yes=NOT-disabled');
   });
 
   it('retries the disable, and reads it back: still enabled is not off', () => {
-    const h = harness({ autoYesStuck: true });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, autoYesStuck: true });
     main(argv(), h.deps);
     expect(h.autoYesCalls()).toHaveLength(3);
     expect(records()[0].note).toContain('auto-yes=NOT-disabled');
   });
 
   it('asks again on every call — a failed disable is not remembered as done (#3477 review 4)', () => {
-    main(argv(), harness({ autoYesExit: 1 }).deps);
-    const again = harness();
+    main(argv(), harness({ shown: { 't-1': { id: 't-1', contract: {} } }, autoYesExit: 1 }).deps);
+    const again = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv(), again.deps)).toBe(0);
     expect(again.autoYesCalls()).toHaveLength(1);
     expect(records().map((r: { note: string }) => r.note.match(/auto-yes=\S+/)?.[0])).toEqual([
@@ -372,7 +385,7 @@ describe('Auto-Yes is turned off after a verdict', () => {
 
 describe('the run record', () => {
   it('writes the verify stage with the HEAD, task, agent, model and duration', () => {
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     main(argv(), h.deps);
     expect(records()).toHaveLength(1);
     expect(records()[0]).toMatchObject({
@@ -448,7 +461,7 @@ describe('the waits and the execution of the verification (Issue #3909)', () => 
   });
 
   it('passes the split to the verify record, where run-log.mjs summarize reads it', () => {
-    const h = harness({ verifyLog: TIMED_LOG, runs: { '12': [{ gates: TIMED_RUN }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyLog: TIMED_LOG, runs: { '12': [{ gates: TIMED_RUN }] } });
     appendRecord(runDir, '3477', { issue: 3477, stage: 'send', result: 'ok', head: HEAD_A });
     expect(main(argv(), h.deps)).toBe(0);
     expect(records()).toHaveLength(2);
@@ -459,7 +472,7 @@ describe('the waits and the execution of the verification (Issue #3909)', () => 
   });
 
   it('writes a record without the split for a verification that printed none (negative control)', () => {
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     main(argv(), h.deps);
     for (const field of ['queueSec', 'mutexSec', 'runSec']) expect(records()[0]).not.toHaveProperty(field);
     const [item] = summarize(records());
@@ -513,7 +526,7 @@ describe('the split counts every gate the run recorded, and only the run’s own
 
   it('lines inside a gate’s echoed log are not the run’s: timing, completion check and note all take run 12', () => {
     expect(runIdOf(ECHOED)).toBe('12');
-    const h = harness({ verifyExit: 20, verifyLog: ECHOED, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyExit: 20, verifyLog: ECHOED, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
     main(argv(), h.deps);
     expect(records()[0]).toMatchObject({ stage: 'verify', queueSec: 30, mutexSec: 120, runSec: 600 });
     // The completion check read run 12's start, and nothing of run 99.
@@ -524,7 +537,7 @@ describe('the split counts every gate the run recorded, and only the run’s own
 
   it('a run without an echoed log: the same split, completion check and note (negative control)', () => {
     expect(runIdOf(CLEAN)).toBe('12');
-    const h = harness({ verifyExit: 20, verifyLog: CLEAN, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyExit: 20, verifyLog: CLEAN, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
     main(argv(), h.deps);
     expect(records()[0]).toMatchObject({ stage: 'verify', queueSec: 30, mutexSec: 120, runSec: 600 });
     expect(shows(h)).toEqual(['12', '12']);
@@ -532,7 +545,7 @@ describe('the split counts every gate the run recorded, and only the run’s own
   });
 
   it('the run cannot be read back: no split, even with another run’s lines in the log', () => {
-    const h = harness({ verifyExit: 20, verifyLog: ECHOED, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyExit: 20, verifyLog: ECHOED, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
     const fakeRun = h.deps.run;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) =>
       args[0] === 'verify' && args[1] === 'show' ? { status: 1, stdout: '', stderr: 'HTTP 503' } : fakeRun(command, args, opts);
@@ -541,7 +554,7 @@ describe('the split counts every gate the run recorded, and only the run’s own
   });
 
   it('the run read back: the split is recorded (negative control)', () => {
-    const h = harness({ verifyExit: 20, verifyLog: ECHOED, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyExit: 20, verifyLog: ECHOED, runs: { '12': [{ status: 'failed', gates: RUN_12 }] } });
     main(argv(), h.deps);
     expect(records()[0]).toMatchObject({ queueSec: 30, mutexSec: 120, runSec: 600 });
   });
@@ -550,7 +563,7 @@ describe('the split counts every gate the run recorded, and only the run’s own
 describe('a passed verdict is never reused (#3477 review 1)', () => {
   it('waits and verifies again even with an ok record for the same HEAD', () => {
     appendRecord(runDir, '3477', { issue: 3477, stage: 'verify', result: 'ok', head: HEAD_A, taskId: 't-0' });
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
     expect(records()).toHaveLength(2);
@@ -563,7 +576,7 @@ describe('a passed verdict is never reused (#3477 review 1)', () => {
 
 describe('the verdict is tied to the finished work (3-3, #3477 review 2)', () => {
   it('Antigravity: waits for the IMPL_COMPLETED line before the verdict and Auto-Yes', () => {
-    const h = harness({ pane: ['working…', 'goal: 最後に `IMPL_COMPLETED` とだけ出力する', '\u001b[1m  IMPL_COMPLETED \u001b[0m'] });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['working…', 'goal: 最後に `IMPL_COMPLETED` とだけ出力する', '\u001b[1m  IMPL_COMPLETED \u001b[0m'] });
     const args = argv().map((a) => (a === 'claude' ? 'antigravity' : a));
     expect(main(args, h.deps)).toBe(0);
     expect(h.sleeps.filter((ms) => ms === 30_000)).toHaveLength(2);
@@ -581,6 +594,8 @@ describe('the verdict is tied to the finished work (3-3, #3477 review 2)', () =>
   });
 
   it('Claude does not wait for the signal unless --require-signal', () => {
+    const harness = (options: HarnessOptions = {}) =>
+      harnessBase({ shown: { 't-1': { id: 't-1', contract: {} } }, ...options });
     const h = harness({ pane: ['no signal'] });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.ran.some((c) => c.args.includes('--pane'))).toBe(false);
@@ -588,7 +603,7 @@ describe('the verdict is tied to the finished work (3-3, #3477 review 2)', () =>
   });
 
   it('a commit after the verification started → verify --task again, and the re-verification is recorded', () => {
-    const h = harness({ commitMinute: 7, verifyLog: FAIL_LOG, verifyExit: 20 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, commitMinute: 7, verifyLog: FAIL_LOG, verifyExit: 20 });
     expect(main(argv(), h.deps)).toBe(20);
     // The verification, then its re-verification (#3883 N8: the first is no longer inside `wait`).
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify', 'verify']);
@@ -600,13 +615,13 @@ describe('the verdict is tied to the finished work (3-3, #3477 review 2)', () =>
   });
 
   it('started before the last turn end with changes since → re-verify', () => {
-    const h = harness({ lastStopMinute: 8, status: ' M src/a.ts\n' });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, lastStopMinute: 8, status: ' M src/a.ts\n' });
     main(argv(), h.deps);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify', 'verify']);
   });
 
   it('started before the last turn end, nothing changed since → the verdict stands (3-3)', () => {
-    const h = harness({ lastStopMinute: 8 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, lastStopMinute: 8 });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
     expect(records()[0].note).toContain('timing=before-signal(no change since)');
@@ -621,19 +636,19 @@ describe('the verdict is tied to the finished work (3-3, #3477 review 2)', () =>
   });
 
   it('a commit during the re-verification → exit 3', () => {
-    const h = harness({ commitMinute: 7, commitDuringReverify: true });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, commitMinute: 7, commitDuringReverify: true });
     expect(main(argv(), h.deps)).toBe(3);
     expect(records()[0].note).toMatch(/unconfirmed: a commit landed during the re-verification/);
   });
 
   it('a pass with uncommitted changes is not recorded as ok (exit 3); the contract and dev-reports do not count', () => {
-    const dirty = harness({ status: ' M src/a.ts\n' });
+    const dirty = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, status: ' M src/a.ts\n' });
     expect(main(argv(), dirty.deps)).toBe(3);
     expect(records()[0]).toMatchObject({ result: 'fail' });
     expect(records()[0].note).toMatch(/^unconfirmed: uncommitted changes: src\/a\.ts;/);
     expect(dirty.autoYesCalls()).toHaveLength(1);
 
-    const clean = harness({ status: '?? .commandmate/tasks/issue-3477.yaml\n?? dev-reports/x.md\n' });
+    const clean = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, status: '?? .commandmate/tasks/issue-3477.yaml\n?? dev-reports/x.md\n' });
     expect(main(argv(), clean.deps)).toBe(0);
   });
 
@@ -643,14 +658,14 @@ describe('the verdict is tied to the finished work (3-3, #3477 review 2)', () =>
   });
 
   it('unknown timing (no hook stop, no run history) is noted, not guessed', () => {
-    const h = harness({ lastStopMinute: null, runStartMinute: null });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, lastStopMinute: null, runStartMinute: null });
     expect(main(argv(), h.deps)).toBe(0);
     expect(records()[0].note).toContain('run-start=unknown last-stop=unknown');
   });
 });
 
 describe('a newer task on the same worktree ends the call without a verdict (#3587)', () => {
-  const t1 = task('t-1', -10);
+  const t1 = { ...task('t-1', -10), contract: {} };
   const newTask = [task('t-2', 2), t1];
   const kinds = (h: ReturnType<typeof harness>) => h.spawned.map((c) => c.args[0]);
 
@@ -751,19 +766,25 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
 
   // Review 2 / 4: a failing or slow side query skips the check; it never fails or blocks the call.
   it('an unreadable task list skips the check instead of failing the call', () => {
-    const h = harness();
+    // show も落ちる server down は J1'-r3 で exit 2（full-unit-reason-4875 の直積の all-fail）
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     const fakeRun = h.deps.run;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) =>
-      args[0] === 'task' ? { status: 1, stdout: '', stderr: 'server down' } : fakeRun(command, args, opts);
+      args[0] === 'task' && args[1] === 'list'
+        ? { status: 1, stdout: '', stderr: 'server down' }
+        : fakeRun(command, args, opts);
     expect(main(argv(), h.deps)).toBe(0);
   });
 
   it('a task-list query that throws (spawn error, timeout) mid-wait skips the check', () => {
+    // show も落ちる server down は J1'-r3 で exit 2（full-unit-reason-4875 の直積の all-fail）
     const h = harness({ tasks: [t1], tasksDuringWait: newTask });
     const fakeRun = h.deps.run;
     let calls = 0;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) => {
-      if (args[0] === 'task' && ++calls > 1) throw Object.assign(new Error('spawnSync commandmatedev ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      if (args[0] === 'task' && args[1] === 'list' && ++calls > 1) {
+        throw Object.assign(new Error('spawnSync commandmatedev ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      }
       return fakeRun(command, args, opts);
     };
     expect(main(argv(), h.deps)).toBe(0);
@@ -780,7 +801,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
 
   // Review 2-1: the split verify is judged as `wait --verify` judged it — for the same instance.
   it('the split verify carries the instance the wait used, as wait --verify does', () => {
-    const opencode = { ...task('t-1', -10, 'opencode-2'), cliToolId: 'opencode' };
+    const opencode = { ...task('t-1', -10, 'opencode-2'), cliToolId: 'opencode', contract: {} };
     const h = harness({ resolved: { 'OpenCode 2': 'opencode-2' }, tasks: [opencode] });
     const args = argv().map((a) => (a === 'claude' ? 'OpenCode 2' : a));
     expect(main(args, h.deps)).toBe(0);
@@ -790,7 +811,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
   });
 
   it('unwatched (no task in the ledger): the instance still reaches the verification, through wait --verify', () => {
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     main(argv(), h.deps);
     // #3883 N8: through `verify --instance` after the wait, not `wait --verify`.
     expect(h.spawned.map((c) => c.args)).toEqual([
@@ -804,7 +825,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
     const fakeRun = h.deps.run;
     let calls = 0;
     h.deps.run = (command: string, args: string[], opts?: { timeoutMs?: number }) =>
-      args[0] === 'task' && ++calls <= times
+      args[0] === 'task' && args[1] === 'list' && ++calls <= times
         ? { status: 1, stdout: '', stderr: 'server busy' }
         : fakeRun(command, args, opts);
   };
@@ -842,7 +863,7 @@ describe('a newer task on the same worktree ends the call without a verdict (#35
 
   // Review 2-3: the server resolves --instance; its id is used for everything that follows.
   it('--instance as an alias: the wait, the comparison, capture and Auto-Yes use the resolved id', () => {
-    const codex = (id: string, minute: number) => ({ ...task(id, minute, 'codex-2'), cliToolId: 'codex' });
+    const codex = (id: string, minute: number) => ({ ...task(id, minute, 'codex-2'), cliToolId: 'codex', contract: {} });
     const h = harness({ resolved: { 'codex 2': 'codex-2' }, tasks: [codex('t-1', -10)] });
     const args = argv().map((a) => (a === 'claude' ? 'codex 2' : a));
     expect(main(args, h.deps)).toBe(0);
@@ -1028,7 +1049,7 @@ describe('the instance is resolved through --cli, like every other call (#3633 A
     new Set([...h.ran, ...h.spawned].filter((c) => c.command !== 'git').map((c) => SERVER[c.command] ?? c.command));
 
   it('--cli names a wrapper on another port: the lookup reaches the same server as wait, verify and capture', () => {
-    const h = harness({ resolved: { 'codex 2': 'codex-2' } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, resolved: { 'codex 2': 'codex-2' } });
     const { resolveTarget: _injected, ...deps } = h.deps;
     const args = [...argv(), '--cli', 'cm-3107'].map((a) => (a === 'claude' ? 'codex 2' : a));
     expect(main(args, deps)).toBe(0);
@@ -1039,7 +1060,7 @@ describe('the instance is resolved through --cli, like every other call (#3633 A
   });
 
   it('negative control: the default CLI resolves and waits on the default server', () => {
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     const { resolveTarget: _injected, ...deps } = h.deps;
     expect(main(argv(), deps)).toBe(0);
     expect(servers(h)).toEqual(new Set(['localhost:3000']));
@@ -1055,7 +1076,7 @@ describe('the instance is resolved through --cli, like every other call (#3633 A
 });
 
 describe('the call stays tied to the task it started on (#3633 B)', () => {
-  const t1 = task('t-1', -10);
+  const t1 = { ...task('t-1', -10), contract: {} };
   /** TASK_LIST_LIMIT tasks of another instance, all newer than t-1: t-1 is beyond the list. */
   const others = Array.from({ length: 20 }, (_, i) => task(`o-${i}`, -9 + i / 100, 'codex-2'));
   const kinds = (h: ReturnType<typeof harness>) => h.spawned.map((c) => c.args[0]);
@@ -1113,8 +1134,8 @@ describe('the call stays tied to the task it started on (#3633 B)', () => {
 
 describe('one log, one .exit and one record per execution (#3883)', () => {
   it('two PRs of one Issue waited for at the same time: separate logs, records and resume points', () => {
-    const first = harness();
-    const second = harness({ waitLog: `second PR\n${PASS_LOG}` });
+    const first = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
+    const second = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, waitLog: `second PR\n${PASS_LOG}` });
     const spawn = first.deps.spawnToLog;
     let secondExit: number | null = null;
     // The second call runs while the first is still waiting.
@@ -1141,8 +1162,8 @@ describe('one log, one .exit and one record per execution (#3883)', () => {
   });
 
   it('two attempts of one work item at the same time: the second takes the next log, the first keeps its own', () => {
-    const first = harness();
-    const second = harness({ waitLog: `attempt 2\n${PASS_LOG}` });
+    const first = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
+    const second = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, waitLog: `attempt 2\n${PASS_LOG}` });
     const spawn = first.deps.spawnToLog;
     let secondExit: number | null = null;
     first.deps.spawnToLog = (command, args, opts) => {
@@ -1160,13 +1181,13 @@ describe('one log, one .exit and one record per execution (#3883)', () => {
   it('a --log that already exists is another attempt’s: exit 2, nothing waited for', () => {
     const logFile = path.join(tmp, 'mine.log');
     fs.writeFileSync(logFile, 'an earlier attempt\n');
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv('--log', logFile), h.deps)).toBe(2);
     expect(h.spawned).toEqual([]);
     expect(fs.readFileSync(logFile, 'utf8')).toBe('an earlier attempt\n');
     expect(h.err.join('\n')).toMatch(/already exists/);
     // A new --log is taken as before (negative control).
-    const fresh = harness();
+    const fresh = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv('--log', path.join(tmp, 'new.log')), fresh.deps)).toBe(0);
     expect(fs.readFileSync(path.join(tmp, 'new.log'), 'utf8')).toBe(PASS_LOG);
   });
@@ -1186,7 +1207,7 @@ describe('one log, one .exit and one record per execution (#3883)', () => {
 
   it('the verification start is read by the run id the log printed, not the worktree’s newest run', () => {
     // Run 12 started at 01:05; a later run (01:08) is the newest in history; the commit landed at 01:07.
-    const h = harness({ commitMinute: 7, historyStartMinute: 8 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, commitMinute: 7, historyStartMinute: 8 });
     expect(main(argv(), h.deps)).toBe(0);
     // The verification and its re-verification (run 12's start, 01:05, is before the commit; #3883 N8 adds the first).
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify', 'verify']);
@@ -1202,7 +1223,7 @@ describe('one log, one .exit and one record per execution (#3883)', () => {
   });
 
   it('a run id of another worktree is not this verification’s start', () => {
-    const h = harness({ commitMinute: 7, runs: { '12': [{ worktreeId: 'wt-9' }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, commitMinute: 7, runs: { '12': [{ worktreeId: 'wt-9' }] } });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
     expect(records()[0].note).toContain('run-start=unknown');
@@ -1210,7 +1231,7 @@ describe('one log, one .exit and one record per execution (#3883)', () => {
 });
 
 describe('the completion signal is this task’s, at this HEAD (#3883 H-6, P4)', () => {
-  const t1 = task('t-1', -2);
+  const t1 = { ...task('t-1', -2), contract: {} };
   const agy = (...extra: string[]) => [...argv().map((a) => (a === 'claude' ? 'antigravity' : a)), '--signal-timeout', '60', ...extra];
   const kinds = (h: ReturnType<typeof harness>) => h.spawned.map((c) => c.args[0]);
 
@@ -1285,7 +1306,7 @@ describe('the completion signal is this task’s, at this HEAD (#3883 H-6, P4)',
   });
 
   it('the verification starts once the signal is seen', () => {
-    const h = harness({ pane: ['working…', 'working…', 'IMPL_COMPLETED'] });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['working…', 'working…', 'IMPL_COMPLETED'] });
     expect(main(agy(), h.deps)).toBe(0);
     expect(kinds(h)).toEqual(['wait', 'verify']);
     // The pane was read until the signal, and only then was the verification started (no re-wait after it).
@@ -1294,12 +1315,13 @@ describe('the completion signal is this task’s, at this HEAD (#3883 H-6, P4)',
 });
 
 describe('another run of the worktree is waited out, and only this call’s run is judged (#3883 P4)', () => {
-  const t1 = task('t-1', -10);
+  const t1 = { ...task('t-1', -10), contract: {} };
   const busy = (run: number) => `Error: A verification run is already in progress for 'wt-1' (run ${run}). Wait for it to finish, then retry.\n`;
   const OWN_FAIL = `Verifying: wt-1 (run 13)\n${FAIL_LOG}`;
 
   it('after a re-instruction: the old run is still going → wait for it, verify again, the verdict is the new run’s', () => {
     const h = harness({
+      shown: { 't-1': { id: 't-1', contract: {} } },
       verifySequence: [{ exit: 99, log: busy(7) }, { exit: 20, log: OWN_FAIL }],
       runs: { '7': [{ status: 'running' }, { status: 'cancelled' }] },
     });
@@ -1313,6 +1335,7 @@ describe('another run of the worktree is waited out, and only this call’s run 
   it('wait --verify that hit another run: that run is waited out and this call verifies', () => {
     // #3883 N8: the wait no longer verifies; the verification it is followed by is the one that meets the other run.
     const h = harness({
+      shown: { 't-1': { id: 't-1', contract: {} } },
       waitLog: 'Completed: wt-1 (basis=hook_stop)\n',
       verifySequence: [{ exit: 99, log: busy(7) }, { exit: 0, log: PASS_LOG }],
       runs: { '7': [{ status: 'passed' }] },
@@ -1343,6 +1366,7 @@ describe('another run of the worktree is waited out, and only this call’s run 
   it('#4459 I1: a run queued on the cpu.heavy mutex for longer than 3600 s is still waited for', () => {
     // 200 polls x 30 s = 6000 s of "running" with no gate finished (a mutex wait), then it ends.
     const h = harness({
+      shown: { 't-1': { id: 't-1', contract: {} } },
       verifySequence: [{ exit: 99, log: busy(7) }, { exit: 0, log: PASS_LOG }],
       runs: { '7': [...Array.from({ length: 200 }, () => ({ status: 'running' })), { status: 'passed' }] },
     });
@@ -1354,6 +1378,7 @@ describe('another run of the worktree is waited out, and only this call’s run 
 
   it('#4459 P2-1: the worst single gate (mutex 5400 + slot 1800 + run 5400 = 12600 s) is still waited for', () => {
     const h = harness({
+      shown: { 't-1': { id: 't-1', contract: {} } },
       verifySequence: [{ exit: 99, log: busy(7) }, { exit: 0, log: PASS_LOG }],
       runs: { '7': [...Array.from({ length: 420 }, () => ({ status: 'running' })), { status: 'passed' }] },
     });
@@ -1362,7 +1387,7 @@ describe('another run of the worktree is waited out, and only this call’s run 
   });
 
   it('#4459 negative: a run that makes no progress is still given up on, at the limit', () => {
-    const h = harness({ verifySequence: [{ exit: 99, log: busy(7) }], runs: { '7': [{ status: 'running' }] } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifySequence: [{ exit: 99, log: busy(7) }], runs: { '7': [{ status: 'running' }] } });
     expect(main(argv(), h.deps)).toBe(99);
     expect(records()[0].note).toContain('waited-for=run 7(still running)');
     const waitedSec = h.sleeps.filter((ms) => ms === 30_000).length * 30;
@@ -1416,7 +1441,7 @@ describe('another run of the worktree is waited out, and only this call’s run 
     const states: { status: string; gates?: unknown[] }[] = [];
     for (let g = 0; g <= 3; g++) for (let i = 0; i < 150; i++) states.push({ status: 'running', gates: Array.from({ length: g }, () => ({ status: 'passed' })) });
     states.push({ status: 'passed' });
-    const h = harness({ verifySequence: [{ exit: 99, log: busy(7) }, { exit: 0, log: PASS_LOG }], runs: { '7': states } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifySequence: [{ exit: 99, log: busy(7) }, { exit: 0, log: PASS_LOG }], runs: { '7': states } });
     expect(main(argv(), h.deps)).toBe(0);
     expect(records()[0].note).not.toContain('(still running)');
   });
@@ -1444,7 +1469,7 @@ describe('another run of the worktree is waited out, and only this call’s run 
 
 describe('Auto-Yes that cannot be read back is unknown, not off (#3883 H-7)', () => {
   it('every read-back after --disable fails → auto-yes=unknown, asked again each time', () => {
-    const h = harness({ captureJsonFails: 99 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, captureJsonFails: 99 });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.autoYesCalls()).toHaveLength(3);
     expect(records()[0].note).toContain('auto-yes=unknown');
@@ -1472,7 +1497,7 @@ describe('Auto-Yes that cannot be read back is unknown, not off (#3883 H-7)', ()
 describe('a signal with no task to date it by (#3883, negative control)', () => {
   it('the ledger does not show the task: the pane line is taken as before, noted signal-task=unknown', () => {
     // The worker finished before this call started; nothing says which task the line is of.
-    const h = harness({ pane: ['IMPL_COMPLETED'], lastStopMinute: -30 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['IMPL_COMPLETED'], lastStopMinute: -30 });
     const args = [...argv().map((a) => (a === 'claude' ? 'antigravity' : a)), '--signal-timeout', '60'];
     expect(main(args, h.deps)).toBe(0);
     expect(records()[0].note).toContain('signal=seen signal-task=unknown');
@@ -1512,13 +1537,13 @@ describe('every Antigravity instance waits for the signal, whatever its id (#388
   });
 
   it('the signal seen: the second instance is verified (negative control)', () => {
-    const h = harness({ pane: ['IMPL_COMPLETED'], resolvedTools: { 'antigravity-2': 'antigravity' } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['IMPL_COMPLETED'], resolvedTools: { 'antigravity-2': 'antigravity' } });
     expect(main(base('antigravity-2'), h.deps)).toBe(0);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
   });
 
   it('another tool’s second instance (codex-2) does not wait for the signal (negative control)', () => {
-    const h = harness({ pane: ['no signal'], resolvedTools: { 'codex-2': 'codex' } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['no signal'], resolvedTools: { 'codex-2': 'codex' } });
     expect(main(base('codex-2'), h.deps)).toBe(0);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
     expect(h.ran.some((c) => c.args.includes('--pane'))).toBe(false);
@@ -1545,7 +1570,7 @@ describe('Command Code waits for the completion signal (Issue #4238)', () => {
   });
 
   it('the signal on screen: verified and judged', () => {
-    const h = harness({ pane: ['working…', 'IMPL_COMPLETED'], resolvedTools: { 'command-code': 'command-code' } });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['working…', 'IMPL_COMPLETED'], resolvedTools: { 'command-code': 'command-code' } });
     expect(main(cc('command-code'), h.deps)).toBe(0);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
     expect(records()[0].note).toContain('signal=seen');
@@ -1554,7 +1579,7 @@ describe('Command Code waits for the completion signal (Issue #4238)', () => {
   it('claude does not wait for the signal (negative control)', () => {
     expect(needsCompletionSignal({ instance: 'claude' })).toBe(false);
     expect(needsCompletionSignal({ instance: 'claude-2', cliToolId: 'claude' })).toBe(false);
-    const h = harness({ pane: ['no signal'] });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, pane: ['no signal'] });
     expect(main(argv(), h.deps)).toBe(0);
     expect(h.ran.some((c) => c.args.includes('--pane'))).toBe(false);
   });
@@ -1563,7 +1588,7 @@ describe('Command Code waits for the completion signal (Issue #4238)', () => {
 describe('after a re-instruction, only a signal written after it counts (Issue #4238 review)', () => {
   // The task was created at 00:30, the previous attempt's IMPL_COMPLETED was written at 00:50
   // on the same HEAD (committed 00:40), and the re-instruction went out just before this call (01:00).
-  const t1cc = task('t-1', -30, 'command-code');
+  const t1cc = { ...task('t-1', -30, 'command-code'), contract: {} };
   const OLD = { at: -10, text: 'IMPL_COMPLETED' };
   const cc = (...extra: string[]) =>
     [...argv('--after-reinstruct').map((a) => (a === 'claude' ? 'command-code' : a)), '--signal-timeout', '60', ...extra];
@@ -1714,7 +1739,7 @@ describe('after a re-instruction, only a signal written after it counts (Issue #
 });
 
 describe('the inputs of the execution are kept with the verdict (#3883 H-8)', () => {
-  const t1 = task('t-1', -10);
+  const t1 = { ...task('t-1', -10), contract: {} };
   /** A worktree and a HOME of their own, with the files the manifest reads. */
   function env() {
     const wt = path.join(tmp, 'wt');
@@ -1775,7 +1800,7 @@ describe('the inputs of the execution are kept with the verdict (#3883 H-8)', ()
   it('wait --verify (no split): a change is recorded, not judged — the moment of the verification is not known', () => {
     // #3883 N8: no call verifies inside `wait` any more, so the moment is known for every call: the manifest is
     // taken right before `verify` starts. A change while the worker worked is the work's (recorded, exit 0).
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(go(h, 'wait', globalModel)).toBe(0);
     expect(h.spawned[0].args).not.toContain('--verify');
     expect(records()[0].note).toContain('env-changed=globalModel');
@@ -1787,7 +1812,7 @@ describe('the inputs of the execution are kept with the verdict (#3883 H-8)', ()
   it('a call that was not split before: a change as soon as the verification starts → no verdict (exit 3), Auto-Yes kept (#3883 N8)', () => {
     // The verification of `wait --verify` began right after its turn-end line; a manifest read off the log came
     // after that start. Now the manifest is taken before `verify` is started, so even a change at its first moment counts.
-    const h = harness();
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(go(h, 'verify', globalModel)).toBe(3);
     expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
     expect(records()[0].note).toMatch(/^unconfirmed: the inputs changed during the verification \(globalModel; see wait-3477\.env\.json\)/);
@@ -1795,6 +1820,8 @@ describe('the inputs of the execution are kept with the verdict (#3883 H-8)', ()
   });
 
   it('a call that was not split before, with a log that shows no turn end: a change during the work is the work’s (#3883 N8)', () => {
+    const harness = (options: HarnessOptions = {}) =>
+      harnessBase({ shown: { 't-1': { id: 't-1', contract: {} } }, ...options });
     const noTurnEnd = PASS_LOG.split('\n').filter((line) => !line.startsWith('Completed:')).join('\n');
     expect(go(harness({ waitLog: noTurnEnd }), 'wait', globalModel)).toBe(0);
     expect(records()[0].note).toContain('env-changed=globalModel');
@@ -1805,7 +1832,7 @@ describe('the inputs of the execution are kept with the verdict (#3883 H-8)', ()
 });
 
 describe('a verification that only waited for a mutex is started again (#3938)', () => {
-  const t1 = task('t-1', -10);
+  const t1 = { ...task('t-1', -10), contract: {} };
   const skipTail = (mutex: number) => `${MUTEX_SKIP_TAIL}\n[timing] queue=5.0s mutex=${mutex}.0s run=0.0s`;
   /** The stored run of a verification whose unit-related never got cpu.heavy. */
   const mutexRun = (mutex = 5400) => ({
@@ -2017,7 +2044,7 @@ describe('a verification that only waited for a mutex is started again (#3938)',
 });
 
 describe('a cancelled run and a re-verification without a verdict (#3938 review 1)', () => {
-  const t1 = task('t-1', -10);
+  const t1 = { ...task('t-1', -10), contract: {} };
   const skipTail = `${MUTEX_SKIP_TAIL}\n[timing] queue=5.0s mutex=5400.0s run=0.0s`;
   const mutexGates = [gateRow('lint', 'passed', 30_000, null), gateRow('unit-related', 'skipped', null, skipTail, null)];
   const skipLog = (id: number) =>
@@ -2092,17 +2119,17 @@ describe('env-clean items across workers (#4148)', () => {
 
   it('records the item and names the other worker that saw it', () => {
     appendRecord(runDir, '3477', { issue: 3478, stage: 'verify', result: 'fail', head: HEAD_A, note: OTHER_NOTE });
-    const h = harness({ verifyLog: ENV_LOG, verifyExit: 20 });
+    const h = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyLog: ENV_LOG, verifyExit: 20 });
     expect(main(argv(), h.deps)).toBe(20);
     expect(records().at(-1)?.note).toContain('env-clean-items=home-entries:+.s185h-operator-tests');
     expect(h.out.join('\n')).toContain('env-clean: home-entries:+.s185h-operator-tests in #3478, #3477 — candidate for an outside cause');
   });
 
   it('negative control: the first worker to see it is told nothing yet, and a clean run adds no note', () => {
-    const first = harness({ verifyLog: ENV_LOG, verifyExit: 20 });
+    const first = harness({ shown: { 't-1': { id: 't-1', contract: {} } }, verifyLog: ENV_LOG, verifyExit: 20 });
     expect(main(argv(), first.deps)).toBe(20);
     expect(first.out.join('\n')).not.toContain('candidate for an outside cause');
-    const clean = harness();
+    const clean = harness({ shown: { 't-1': { id: 't-1', contract: {} } } });
     expect(main(argv(), clean.deps)).toBe(0);
     expect(records().at(-1)?.note).not.toContain('env-clean-items=');
   });

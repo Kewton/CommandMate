@@ -585,14 +585,16 @@ as before.
 
 An agent can close its turn while background work is still running (a `schedule` timer, a command
 sent to the background, a `Monitor`) and report that it will resume by itself once that work finishes
-(a `stop` whose `structuredEvents.lastEventDetail` is `self_resume_pending`). Even if the worker looks
+(`structuredEvents.closedDetail` is `self_resume_pending`; on an older server without that field, a `stop`
+whose `structuredEvents.lastEventDetail` is `self_resume_pending`). `closedDetail` is read off the `stop` that
+closed the turn, so Claude's `idle_prompt` 60 seconds after the `stop` does not change it (Issue #4613). Even if the worker looks
 finished, `wait` does not report completion then: it **holds that `stop` for up to 30 minutes
 (`SELF_RESUME_HOLD_MS`)**.
 
 - While held, stderr shows `ended its turn with background work still running` and the wait continues
   (the final output carries `heldForSelfResume=<seconds>`)
 - The hold ends when the agent resumes, opens a new turn and the next `stop` arrives; that `stop` completes the wait
-- The 30 minutes are counted from the `stop` (or from this `wait`'s first sight of it, whichever is later).
+- The 30 minutes are counted from the `stop` (from this `wait`'s first sight of it only when clock skew makes the `stop` look like it is in the future).
   If the agent has not resumed by then, `wait` prints `Note: ... completing on that stop` and completes on that `stop`
 - Applies to **Antigravity** (Issue #2614) and **Claude** (Issue #3430: an unfinished `run_in_background`
   `Bash`, `Monitor` or background subagent, read from the transcript; when it cannot be determined the `stop`
@@ -1049,7 +1051,7 @@ It does not combine with `--agent`, `--async`, `--reply-to` or `--allow-relay-ch
 Headless exit codes (some differ from the tmux `ask` table below):
 
 - **0**: agy answered; stdout is the `response`
-- **1**: agy exited non-zero (`--json`'s `exitCode` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, the lock could not be taken (its root or queue is not writable, for example), or agy's group could not be stopped (stderr says which). → Read stderr (when the lock could not be read or taken for a permission reason (`EACCES`, `EPERM`, `EROFS`), check, as stderr's second line says, that the lock's root and what is in it belong to you and are writable with `ls -la <root>`, then ask again; for any other reason the second line asks you to report the first line, with its reason, if asking again gives the same error)
+- **1**: agy exited non-zero (`--json`'s `exitCode` carries agy's value), its JSON could not be read, agy could not be started, its output passed the limit, the lock could not be read, the lock could not be taken (its root or queue is not writable, for example), or agy's group could not be stopped (stderr says which). → Read stderr (when the lock could not be read or taken for a permission reason (`EACCES`, `EPERM`, `EROFS`), check, as stderr's second line says, that the lock's root and what is in it belong to you and are writable with `ls -la <root>`, then ask again; when the lock's root itself is a file (`EEXIST`), move it aside (`ls -la <root>`), then ask again; when the lock's root or one of its parents is not a directory (`ENOTDIR`), check them with `ls -la` or set `CM_VERIFY_LOCK_ROOT` to a directory, then ask again; for any other reason the second line asks you to report the first line, with its reason, if asking again gives the same error)
 - **2**: Bad arguments, or the target is not an agy instance; nothing was started. → Fix the arguments or `--instance`
 - **33**: The origin is a Schedule run or unknown. **Not about the declaration** (`CM_ANTIGRAVITY_USAGE` does not lift it); nothing was started. → Ask from a terminal or an AI session
 - **35**: Another `ask --headless` holds the lock; nothing was started. → Ask again once it has ended
@@ -1869,6 +1871,7 @@ function names (`buildCurrentOutput` / `isClaudeRunning`) is the safer way to fi
 | `statusEvidence` / `lastKnownStatus` / `lastKnownStatusAt` | Whether the verdict rests on positive evidence (`'positive'` / `'none'`), and the last status that was positively confirmed with its time (Issue #1926). `lastKnownStatus` is held in server memory (TTL 30 minutes, cleared on restart, dropped when the session stops) |
 | `structuredEvents.*` / `lastStopEventAt` | The last hook event and the last `stop` timestamp. `null` when no hooks have arrived |
 | `structuredEvents.turnId` / `openedAt` / `closedAt` / `closedBy` | A provisional turn boundary (Issue #1926). **Not yet a stable turn identity** |
+| `structuredEvents.closedDetail` | The detail of the `stop` that closed the turn (Issue #4613). Set only when `closedBy` is `'stop'` (`self_resume_pending` means the agent ended its turn with background work of its own still running); `null` while the turn is open, when it was closed by anything but `stop`, or when the stop carried no detail. Unlike `lastEventDetail`, Claude's `idle_prompt` 60 s after the stop does not change it. `null` when no turn is known; absent from a server older than #4613 |
 | `structuredEvents.source` | The identifier and **declared** values of the tool's structured-event source (Issue #1924). It describes the source, not the session, so it is present even with no hooks and with the session stopped. `kind` / `liveness` / `degradedReason` / `probedActivity` say whether the source is alive right now (Issue #2054) |
 | `structuredEvents.sessionContext` / `sessionDiff` / `session` | Context-window usage (Issue #2042), the files this turn touched with their revert state (Issue #2043), and the conversation the agent says it is in (Issue #2040). `null` for tools that do not publish them |
 | `structuredEvents.pendingDecisions[]` | The dialogs the instance is holding (Issue #1930; `kind` / `questionOptions` from Issue #2040) |

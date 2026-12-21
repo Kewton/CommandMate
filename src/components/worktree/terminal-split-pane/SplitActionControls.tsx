@@ -27,6 +27,10 @@ export interface SplitActionControlsProps {
   onSearchClick: () => void;
   onToggleMaximize?: () => void;
   onEndSession?: () => void;
+  /** Issue #4873 r4: measured title-bar fit gave up the inline search (its "…" item stays). */
+  hideSearch?: boolean;
+  /** Issue #4873 r4: measured title-bar fit gave up the inline maximize (its "…" item stays). */
+  hideMaximize?: boolean;
 }
 
 export function SplitActionControls({
@@ -39,35 +43,43 @@ export function SplitActionControls({
   onSearchClick,
   onToggleMaximize,
   onEndSession,
+  hideSearch = false,
+  hideMaximize = false,
 }: SplitActionControlsProps): React.ReactElement {
   const t = useTranslations('worktree');
   return (
     <>
-      <Tooltip content={searchLabel} placement="bottom" className="ml-auto">
-        <button
-          type="button"
-          onClick={onSearchClick}
-          aria-label={searchLabel}
-          data-testid={`terminal-search-button-${splitIndex}`}
-          className="flex items-center gap-1 px-1.5 py-0.5 text-xs text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            className="h-3 w-3"
-            fill="none"
-            viewBox="0 0 24 24"
-            stroke="currentColor"
-            strokeWidth={2}
-            aria-hidden="true"
+      <span className={hideSearch ? 'hidden' : 'contents'}>
+        <Tooltip content={searchLabel} placement="bottom" className="ml-auto">
+          <button
+            type="button"
+            onClick={onSearchClick}
+            aria-label={searchLabel}
+            data-testid={`terminal-search-button-${splitIndex}`}
+            // Issue #4873 r4: the title bar gives the inline search up by its
+            // measured width (display:none on the wrapper, so its gap goes
+            // too); the same action stays in the "…" menu (#3514). The action
+            // bar is untouched.
+            className={`flex items-center gap-1 px-1.5 py-0.5 text-xs text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors`}
           >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-            />
-          </svg>
-        </button>
-      </Tooltip>
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              className="h-3 w-3"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+              aria-hidden="true"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+              />
+            </svg>
+          </button>
+        </Tooltip>
+      </span>
 
       {/* Issue #2261: maximize / restore, at the far right of the title bar
           where a window control is looked for. `flex-shrink-0` (and the
@@ -78,36 +90,40 @@ export function SplitActionControls({
           (`toggle-maximize-split`), and two maximize icons side by side for
           one split read as two different things. The "…" menu keeps the item. */}
       {onToggleMaximize && !inActionBar ? (
-        <Tooltip
-          content={`${
-            isMaximized
-              ? t('terminal.restoreSplits')
-              : t('terminal.maximizeSplit', { split: splitLabel })
-          } — ${t('terminal.maximizeShortcutHint')}`}
-          placement="bottom"
-          className="flex-shrink-0"
-        >
-          <button
-            type="button"
-            onClick={onToggleMaximize}
-            disabled={maximizeDisabled && !isMaximized}
-            aria-disabled={maximizeDisabled && !isMaximized}
-            aria-pressed={isMaximized}
-            aria-label={
+        <span className={hideMaximize ? 'hidden' : 'contents'}>
+          <Tooltip
+            content={`${
               isMaximized
                 ? t('terminal.restoreSplits')
                 : t('terminal.maximizeSplit', { split: splitLabel })
-            }
-            data-testid={`toggle-maximize-${splitIndex}`}
-            className="flex flex-shrink-0 items-center justify-center px-1.5 py-0.5 text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            } — ${t('terminal.maximizeShortcutHint')}`}
+            placement="bottom"
+            className={`${hideSearch ? 'ml-auto ' : ''}flex-shrink-0`}
           >
-            {isMaximized ? (
-              <Minimize2 size={14} aria-hidden="true" />
-            ) : (
-              <Maximize2 size={14} aria-hidden="true" />
-            )}
-          </button>
-        </Tooltip>
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              disabled={maximizeDisabled && !isMaximized}
+              aria-disabled={maximizeDisabled && !isMaximized}
+              aria-pressed={isMaximized}
+              aria-label={
+                isMaximized
+                  ? t('terminal.restoreSplits')
+                  : t('terminal.maximizeSplit', { split: splitLabel })
+              }
+              data-testid={`toggle-maximize-${splitIndex}`}
+              // Issue #4873 r4: hidden by measured header fit (display:none on
+              // the wrapper); its action stays in "…".
+              className="flex flex-shrink-0 items-center justify-center px-1.5 py-0.5 text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 rounded transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {isMaximized ? (
+                <Minimize2 size={14} aria-hidden="true" />
+              ) : (
+                <Maximize2 size={14} aria-hidden="true" />
+              )}
+            </button>
+          </Tooltip>
+        </span>
       ) : null}
 
       {/* Issue #3514: the "…" menu — maximize, search and end session in one
@@ -118,7 +134,18 @@ export function SplitActionControls({
         <DropdownMenuTrigger
           data-testid={`split-more-menu-${splitIndex}`}
           aria-label={t('terminal.moreActions')}
-          className="flex flex-shrink-0 items-center justify-center px-1 py-0.5 rounded text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:ring-2 data-[state=open]:ring-ring transition-colors"
+          // Issue #4873 r4: in the title bar the "…" trigger is always fixed at
+          // the right edge (independent of the row's content width), with its
+          // width reserved by the row's right padding (Issue #4884: the
+          // surface toggle still spills at ~210px). Below 310px the row is
+          // compact and the trigger sits 2px from the right edge (right-0.5)
+          // so its 2px focus ring stays inside the header's clip. The action
+          // bar keeps its in-flow trigger.
+          className={`${
+            inActionBar
+              ? 'px-1'
+              : 'absolute right-0.5 top-1/2 -translate-y-1/2 px-0 @min-[310px]:right-2 @min-[310px]:px-1'
+          } flex flex-shrink-0 items-center justify-center py-0.5 rounded text-muted-foreground hover:text-surface-foreground hover:bg-muted-foreground/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:ring-2 data-[state=open]:ring-ring transition-colors`}
         >
           <MoreHorizontal size={14} aria-hidden="true" />
         </DropdownMenuTrigger>

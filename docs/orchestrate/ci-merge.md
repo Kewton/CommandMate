@@ -82,6 +82,9 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
 `unit-related` は、`src/` のコードと `tests/unit`・`tests/helpers` 以外のファイルが変わってもテスト全体に切り替わらない
 （#4467。下の「V3 の後」のとおり `mode=related reason=non-source:<ファイル>`）。全体が要る変更は上の 3 つのとおり契約で `unit` を選ぶ。
 
+- 契約の生成（`scripts/orchestrate/contract.mjs`）は、`gates` に `unit` を含むとき `unitReason: { kind: setup | rename | shared-meaning, why }` を求める。無ければ problems にして生成せず止める（`kind: setup` は scope に `tests/setup.ts`・`tests/helpers/**`（下の path 可）・`vitest.config.ts` のどれかが要る）。理由は goal の決定の節に「【全体の unit】<kind>: <why>（ci-merge.md 6-1-1）」の 1 行で残る
+- `wait-verify.mjs --task` は、verify の前に `task show --json` の task の契約と worktree の `contractPath` の yaml の `verify.gates`・`scope` を照らし、食い違えば verify を出さず exit 2 で「契約のファイルが task の作成の後に変わった。task を作り直して verify」と止める。task の `gates` に `unit` があり goal に「【全体の unit】」が無いときも止める（`contractPath` が無い・読めない・yaml でないときは注 1 行で照らさずに進む）
+
 **手元ではテスト全体に切り替えない。全体は CI に任せる（人の承認 2026-11-19、Sprint 7 のレーン V3 で実装）。**
 実測（2026-11-18、run 3374〜3427）: docs・README・`.claude/**`・`scripts/**` を 1 つ変えるだけで `mode=full` になり、ほぼ全 PR が
 手元で全体（3072 ファイル・約 5.7 万テスト）を 50〜72 分走らせていた。`cpu.heavy` の待ちも 22〜78 分で、25 本中 14 本が待ち切り
@@ -220,7 +223,7 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 
 全チェックの合格は `judgeChecks` の判定そのもの: すべての `bucket` が `pass` か `skipping`。`skipping` は CI が条件で飛ばしたジョブで、待っても結果は変わらないので合格に数える。`pending` は待ち、`fail` / `cancel` はマージしない。
 
-`gh pr checks` は登録済みのチェックしか返さない。登録済みが全部合格でも CI の完走とは限らないので、merge-pr は `LAST_REQUIRED_CHECKS` のすべてが登録されるまで待つ。一覧は `.github/workflows/ci-pr.yml` の全ジョブ（matrix の展開後の `Unit Tests (shard 1/4)`〜`(4/4)` と `E2E Tests (shard 1/2)`・`(2/2)` を含む 19 件。`Unit Tests`・`E2E Tests` は shard をまとめる集約ジョブ）で、ジョブを足す・名前を変えるときは一覧も直す。食い違うと `merge-pr.test.ts` が両方向で落ちる。一覧に無いチェック（ほかのワークフローなど）は、登録されてから完了を待つ。
+`gh pr checks` は登録済みのチェックしか返さない。登録済みが全部合格でも CI の完走とは限らないので、merge-pr は `LAST_REQUIRED_CHECKS` のすべてが登録されるまで待つ。一覧は `.github/workflows/ci-pr.yml` の全ジョブ（matrix の展開後の `Unit Tests (shard 1/4)`〜`(4/4)` と `E2E Tests (shard 1/3)`・`(2/3)`・`(3/3)` を含む 20 件。`Unit Tests`・`E2E Tests` は shard をまとめる集約ジョブ）で、ジョブを足す・名前を変えるときは一覧も直す。食い違うと `merge-pr.test.ts` が両方向で落ちる。一覧に無いチェック（ほかのワークフローなど）は、登録されてから完了を待つ。
 
 対象は `ci-pr.yml` だけでよい（#4148 で見送り。追跡は不要）。PR に対して走るほかのワークフローは `cancel-pr-runs-on-close.yml` だけで、PR を閉じたとき（`types: [closed]`）にしか動かない。`pages.yml` は main への push、`publish.yml` はリリースで走る。PR の開いている間に別のワークフローを足すと `merge-pr.test.ts` が落ちるので、そのときに一覧へ足すかを決める。
 

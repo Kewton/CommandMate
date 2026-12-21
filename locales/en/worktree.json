@@ -26,6 +26,9 @@
     "previousDraftNotSaved": "The previous draft could not be saved",
     "draftUnreadable": "The draft could not be read",
     "draftNotMoved": "The draft could not be moved. It stays in the previous instance's draft.",
+    "draftConflict": "This draft was changed in another tab",
+    "draftConflictLoad": "Load the saved text (discard my input)",
+    "draftConflictOverwrite": "Overwrite with my input",
     "sendTargetRefreshing": "The target changed. Reading the roster again"
   },
   "interrupt": {
@@ -259,7 +262,6 @@
         "opencode-v2": "View debug information"
       },
       "deep-research": "Fan out web searches on a question, fetch and cross-check sources, and synthesize a cited report",
-      "design-login": "Authorize design-system access for /design-sync with your claude.ai account",
       "design-sync": "Convert your repo's React design system and upload it to Claude Design, so designs it produces use your real components",
       "desktop": "Continue the current session in the Claude Code Desktop app",
       "fewer-permission-prompts": "Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts",
@@ -462,7 +464,10 @@
       "codesearch": "Search code in the workspace",
       "continue": "Switch to another session",
       "pair": "Pair another device with this OpenCode",
-      "project": "Open a session or project",
+      "project": {
+        "opencode-v2": "Open a session or project",
+        "claude": "Set the claude.ai Project for this session's usage reports"
+      },
       "projects": "Open a session or project",
       "q": "Exit OpenCode V2",
       "stats": "Show usage statistics",
@@ -483,7 +488,10 @@
       "rc": "manage remote control for the local background server",
       "access": "Open a read-only list of the verification programs your account is in, such as the Cyber Verification Program",
       "eval-builder": "Test /code-review on your repository's past bugs and tune REVIEW.md from the results, or test a Claude Approvals custom classifier",
-      "dot": "Open your Dot conversation"
+      "dot": "Open your Dot conversation",
+      "notifications": "List this session's notifications, such as an expiring login or an MCP server that needs sign-in",
+      "tags": "Choose up to five of your admin's tags for this session's usage reports",
+      "persistent": "Enable persistent mode"
     }
   },
   "session": {

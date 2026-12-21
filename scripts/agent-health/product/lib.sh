@@ -122,8 +122,19 @@ env_db_of() {
     ps eww -o command= -p "$1" 2>/dev/null | tr ' ' '\n' | sed -n 's/^CM_DB_PATH=//p' | head -n 1
 }
 
+# file_uid <path> — the owner's uid as digits only, or nothing. GNU's `stat -c` first: GNU's `-f` is the file
+# system's status and prints a paragraph for `%u` (Issue #4857). Same order as verify-run.sh's stat calls.
 file_uid() {
-    stat -f %u "$1" 2>/dev/null || stat -c %u "$1" 2>/dev/null
+    local out
+    if out=$(LC_ALL=C stat -c %u -- "$1" 2>/dev/null) && [ -n "$out" ] && [ -z "${out//[0-9]/}" ]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if out=$(LC_ALL=C stat -f %u -- "$1" 2>/dev/null) && [ -n "$out" ] && [ -z "${out//[0-9]/}" ]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    return 1
 }
 
 # ------------------------------------------------------ supervisor lock
@@ -266,12 +277,12 @@ product_lock_acquire() {
     PRODUCT_LOCK_RESULT=""
     PRODUCT_LOCK_ERROR=""
     PRODUCT_LOCK_KIND=""
-    [ $# -eq 1 ] || { product_lock_reject product_lock_acquire "takes exactly one argument (the label)"; return; }
-    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_acquire "PRODUCT_BASE is empty"; return; }
+    [ $# -eq 1 ] || { product_lock_reject product_lock_acquire "takes exactly one argument (the label)"; return "$?"; }
+    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_acquire "PRODUCT_BASE is empty"; return "$?"; }
     case "$1" in
-        '' | *$'\n'*) { product_lock_reject product_lock_acquire "the label is empty or has a newline"; return; } ;;
+        '' | *$'\n'*) { product_lock_reject product_lock_acquire "the label is empty or has a newline"; return "$?"; } ;;
     esac
-    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_acquire "this shell already holds a machine lock"; return; }
+    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_acquire "this shell already holds a machine lock"; return "$?"; }
     if [ "$PRODUCT_MACHINE_LOCK_OK" != 0 ]; then
         PRODUCT_LOCK_RESULT=refused
         PRODUCT_LOCK_ERROR=$(product_lock_message loader "" "" "")
@@ -301,9 +312,9 @@ product_lock_release() {
     PRODUCT_LOCK_RESULT=""
     PRODUCT_LOCK_ERROR=""
     PRODUCT_LOCK_KIND=""
-    [ $# -eq 0 ] || { product_lock_reject product_lock_release "takes no argument"; return; }
-    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_release "PRODUCT_BASE is empty"; return; }
-    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_release "called from a subshell"; return; }
+    [ $# -eq 0 ] || { product_lock_reject product_lock_release "takes no argument"; return "$?"; }
+    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_release "PRODUCT_BASE is empty"; return "$?"; }
+    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_release "called from a subshell"; return "$?"; }
     if [ "$PRODUCT_MACHINE_LOCK_OK" != 0 ]; then
         PRODUCT_LOCK_RESULT=none
         return 0
@@ -324,10 +335,10 @@ product_lock_recover_only() {
     PRODUCT_LOCK_RESULT=""
     PRODUCT_LOCK_ERROR=""
     PRODUCT_LOCK_KIND=""
-    [ $# -eq 0 ] || { product_lock_reject product_lock_recover_only "takes no argument"; return; }
-    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_recover_only "PRODUCT_BASE is empty"; return; }
-    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_recover_only "this shell holds the lock (the guard never acquires)"; return; }
-    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_recover_only "called from a subshell"; return; }
+    [ $# -eq 0 ] || { product_lock_reject product_lock_recover_only "takes no argument"; return "$?"; }
+    [ -n "${PRODUCT_BASE:-}" ] || { product_lock_reject product_lock_recover_only "PRODUCT_BASE is empty"; return "$?"; }
+    [ -z "${LOCK_HELD_PATH:-}" ] || { product_lock_reject product_lock_recover_only "this shell holds the lock (the guard never acquires)"; return "$?"; }
+    [ "${BASH_SUBSHELL:-0}" = 0 ] || { product_lock_reject product_lock_recover_only "called from a subshell"; return "$?"; }
     if [ "$PRODUCT_MACHINE_LOCK_OK" != 0 ]; then
         PRODUCT_LOCK_RESULT=unloaded
         PRODUCT_LOCK_ERROR=$(product_lock_message loader "" "" "")
@@ -426,6 +437,7 @@ reclaim_tmux() {
             return 0
         fi
         if [ -e "$sock" ] && [ "$(file_uid "$sock")" != "$(id -u)" ]; then
+            product_log "tmux $id: socket $sock is not owned by $(id -un) (or its owner could not be read): left alone"
             ledger mark "$file" "$id" unknown "socket $sock is not owned by $(id -un)"
             return 1
         fi
@@ -433,7 +445,14 @@ reclaim_tmux() {
             ledger mark "$file" "$id" released stopped
             return 0
         fi
+        product_log "tmux $id: socket directory of $sock does not point back to $run_dir: left alone"
         ledger mark "$file" "$id" unknown "socket directory of $sock does not point back to $run_dir"
+        return 1
+    fi
+    # #4814 M5: the socket base is looked under only when it is on the lock's basis (run-lock.sh).
+    if ! run_lock_require_same_base; then
+        product_log "tmux $id: $RUN_LOCK_ERROR: not looking for its socket directory"
+        ledger mark "$file" "$id" unknown "$RUN_LOCK_ERROR"
         return 1
     fi
     for dir in "${CM_UAT_SOCK_BASE:-/tmp}"/cmuat-*-*; do

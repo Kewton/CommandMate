@@ -722,13 +722,15 @@ exit 0 です。
 
 エージェントが「未完了のバックグラウンド作業（`schedule` のタイマー、バックグラウンドで走らせたコマンド、
 `Monitor` など）を残したまま、作業が終われば自分で再開する」と報告してターンを閉じることがあります
-（`structuredEvents.lastEventDetail` が `self_resume_pending` の `stop`）。ワーカーが作業を終えたように
+（`structuredEvents.closedDetail` が `self_resume_pending`。欄の無い古いサーバーでは `structuredEvents.lastEventDetail` が
+`self_resume_pending` の `stop`）。`closedDetail` はターンを閉じた `stop` から読むので、Claude が `stop` の 60 秒後に出す
+`idle_prompt` では変わりません（Issue #4613）。ワーカーが作業を終えたように
 見えても、このとき `wait` は完了を返さず、**その `stop` を最大 30 分（`SELF_RESUME_HOLD_MS`）保留**します。
 
 - 保留中は stderr に `ended its turn with background work still running` と出し、待機を続けます
   （完了後の出力には `heldForSelfResume=<秒>` が付きます）
 - 保留が解けるのは、エージェントが再開して新しいターンが始まり、次の `stop` が届いたとき。その `stop` で完了とします
-- 30 分は `stop` の時刻（無ければこの `wait` が最初に見た時刻）から数えます。上限に達しても再開しなければ、
+- 30 分は `stop` の時刻から数えます（サーバーとの時計のずれで `stop` が未来に見えるときだけ、この `wait` が最初に見た時刻から）。上限に達しても再開しなければ、
   `Note: ... completing on that stop` を出してその `stop` で完了とします
 - 対象のツールは **Antigravity**（Issue #2614）と **Claude**（Issue #3430。`run_in_background` の `Bash`・
   `Monitor`・バックグラウンドのサブエージェントが未完了のとき。transcript から判定し、判定できなければ
@@ -1246,7 +1248,7 @@ agy の子プロセスは `CM_RUN_ORIGIN=schedule` を持つので、agy の中�
 headless の終了コード（tmux の `ask` の下の表とは別の意味のものがある）:
 
 - **0**: agy が答えた。stdout が `response`
-- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった・錠を取れなかった（錠の root・queue を書けない等）・agy の群れを止められなかった（理由は stderr）。→ stderr を読む（錠を読めなかった・取れなかった理由が権限（`EACCES`・`EPERM`・`EROFS`）のときは、stderr の 2 行目どおり錠の root とその中身の持ち主・書き込み権限を `ls -la <root>` で確かめてから頼み直す。ほかの理由のときの 2 行目は、頼み直しても同じなら 1 行目を理由ごと報告する案内）
+- **1**: agy が 0 以外で終わった（`--json` の `exitCode` に agy の値）・JSON を読めなかった・agy を起こせなかった・出力が上限を超えた・錠を読めなかった・錠を取れなかった（錠の root・queue を書けない等）・agy の群れを止められなかった（理由は stderr）。→ stderr を読む（錠を読めなかった・取れなかった理由が権限（`EACCES`・`EPERM`・`EROFS`）のときは、stderr の 2 行目どおり錠の root とその中身の持ち主・書き込み権限を `ls -la <root>` で確かめてから頼み直す。錠の root がディレクトリでないときは、root 自身がファイル（`EEXIST`）ならそれを退け（`ls -la <root>`）、root かその親のどれかがディレクトリでない（`ENOTDIR`）なら `ls -la` で確かめるか `CM_VERIFY_LOCK_ROOT` をディレクトリに向けてから頼み直す。ほかの理由のときの 2 行目は、頼み直しても同じなら 1 行目を理由ごと報告する案内）
 - **2**: 引数エラー、宛先が agy の instance でない。何も起こしていない。→ 引数・`--instance` を直す
 - **33**: 起点が Schedule か分からない。**申告と無関係**（`CM_ANTIGRAVITY_USAGE` では外れない）。何も起こしていない。→ 端末か AI のセッションから頼む
 - **35**: 別の `ask --headless` が錠を持っている。何も起こしていない。→ 終わってから頼み直す
@@ -2447,6 +2449,7 @@ commandmate capture <worktree-id> --instance codex-2 # 追加インスタンス�
 | `structuredEvents.*` / `lastStopEventAt` | hooks の最終イベントと最終 `stop` 時刻。hooks が来ていなければ `null` |
 | `statusEvidence` / `lastKnownStatus` / `lastKnownStatusAt` | 判定が肯定的証拠に基づくか、と直前の確定状態（Issue #1926）。下記参照 |
 | `structuredEvents.turnId` / `openedAt` / `closedAt` / `closedBy` | ターンの暫定境界（Issue #1926）。**まだ安定した turn 同一性ではありません**。下記参照 |
+| `structuredEvents.closedDetail` | ターンを閉じた `stop` の detail（Issue #4613）。`closedBy` が `'stop'` のときだけ値が入り（`self_resume_pending` ならエージェントが裏の作業を残して手番を閉じた）、ターンが開いている・`stop` 以外で閉じた・detail が無いときは `null`。`lastEventDetail` と違い、Claude が `stop` の 60 秒後に出す `idle_prompt` では変わらない。ターンが無いときも `null`。#4613 より前のサーバーでは無い |
 | `structuredEvents.source` | そのツールの構造化イベントソースの識別子と**宣言値**（Issue #1924）。セッションの状態ではなく**ソースの性質**なので、hooks が 1 件も来ていなくても・セッションが止まっていても必ず入る。ソース実装が無いツール（`vibe-local`）は互換ソースの「未計測」値（`supportedEvents: []`）を返す |
 | `structuredEvents.source.kind` / `liveness` / `degradedReason` / `probedActivity` | そのソースが**いま生きているか**（Issue #2054）。宣言値と違い**セッションの状態**。下記参照 |
 | `structuredEvents.sessionContext` | コンテキスト窓の使用率（Issue #2042）。publish しないツールでは常に `null`。下記参照 |
@@ -2665,6 +2668,7 @@ commandmate capture "$WT" --json | jq -r 'select(.statusEvidence == "none") | .l
 | `openedAt` | 直近の `user_prompt_submit` / `pre_tool_use` / `post_tool_use` の時刻 |
 | `closedAt` | エージェントがターン終了（`Stop`）を報告した時刻 |
 | `closedBy` | 終了理由: `'stop'`（エージェントの `Stop`）/ `'session_end'` / `'stale'` / `'scraper_evidence'`（画面。hooks のソースの codex では中断を示す画面のときだけ、Issue #3337）/ `'resync_idle'` / `'generation'` |
+| `closedDetail` | `closedBy` が `'stop'` のとき、その `Stop` の detail（例 `self_resume_pending`）。それ以外（ターンが無いときも）は `null`（Issue #4613）。古いサーバーでは無い |
 
 > **`turnId` はまだ安定したターン同一性ではありません。** 現状サーバーが保持しているのは
 > **最新イベント 1 件だけ**なので、ターン途中の `pre_tool_use` で `openedAt` と `turnId` が

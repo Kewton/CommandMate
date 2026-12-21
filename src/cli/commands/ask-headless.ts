@@ -7,8 +7,8 @@
  * `personal` (PM Q1; 33), both before any request; the target (2: an antigravity
  * instance the roster or its name gives, and the path from
  * `GET /api/worktrees?includeStatus=0`, bounded by `--timeout`); the machine lock (35, or
- * 1 when it cannot be read or taken, with a line on what to check — ls -la only for a permission
- * reason: #4723); the run
+ * 1 when it cannot be read or taken, with a line on what to check — ls -la for a permission
+ * reason (#4723) or a root that is not a directory (#4683)); the run
  * (0 / 1 / 124 / 128+n; 1 whenever agy's group could not be seen gone, review r2 R1). The lock is released before any exit, and the exit waits for
  * stdout and stderr to be written out (K3).
  *
@@ -62,6 +62,29 @@ const AMBIGUOUS_INSTANCE_ALIAS_CODE = 'ambiguous_instance_alias';
 
 /** Exit code of a CLI ended by a signal: 128 + its number. */
 const SIGNAL_EXITS: Readonly<Record<string, number>> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+
+/** Errno codes that say the lock root is not a directory (or cannot be made under a non-directory). */
+const LOCK_ROOT_NOT_DIRECTORY_CODES: ReadonlySet<string> = new Set(['EEXIST', 'ENOTDIR']);
+
+/**
+ * Whether the lock `agy-headless` could not be read or taken because its root is not a directory
+ * (#4683). The path must be the root itself: an EEXIST at the queue is another matter and keeps
+ * the report line.
+ */
+function isLockRootNotDirectory(code: string | null, unreadable: string): code is 'EEXIST' | 'ENOTDIR' {
+  if (code === null || !LOCK_ROOT_NOT_DIRECTORY_CODES.has(code)) return false;
+  return unreadable === `${code} at ${agyHeadlessLockRoot()}`;
+}
+
+/**
+ * The second line when the lock root is not a directory (#4683): EEXIST is the root itself (a
+ * file); ENOTDIR says the root or one of its parents is not a directory, naming only the
+ * configured root (never a path not shown to have blocked the acquisition).
+ */
+function lockRootNotDirectoryLine(code: 'EEXIST' | 'ENOTDIR', root: string): string {
+  if (code === 'EEXIST') return `${root} is not a directory: move it aside (ls -la ${root}), then ask again.`;
+  return `${root} or one of its parents is not a directory: check them with ls -la, or set CM_VERIFY_LOCK_ROOT to a directory, then ask again.`;
+}
 
 /** The `ask` options the headless path reads. */
 export interface HeadlessAskOptions {
@@ -287,6 +310,9 @@ export async function runHeadlessAsk(worktreeId: string, message: string, option
       if (isAgyHeadlessLockPermissionCode(lockCode)) {
         const root = agyHeadlessLockRoot();
         console.error(`Check that ${root} and what is in it belong to you and are writable (ls -la ${root}), then ask again.`);
+      } else if (isLockRootNotDirectory(lockCode, lock.unreadable)) {
+        const root = agyHeadlessLockRoot();
+        console.error(lockRootNotDirectoryLine(lockCode, root));
       } else {
         console.error('If asking again gives the same error, report the line above with its reason.');
       }

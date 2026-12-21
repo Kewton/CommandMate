@@ -285,6 +285,16 @@ async function waitFor(check: () => boolean, ms = 10_000): Promise<boolean> {
   return check();
 }
 
+function processArgs(pid: number): string {
+  return spawnSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+}
+
+/** The pid runs the server entry (it exec'd), and is no longer the child waiting for `go`. */
+function serverExeced(pid: number): boolean {
+  const args = processArgs(pid);
+  return args.includes(listenJs) && !args.includes('cm-uat-child');
+}
+
 /** A live process; `leader` makes it lead a group of its own, `db` sets its CM_DB_PATH. */
 function startIdle(opts: { leader?: boolean; db?: string } = {}): number {
   const env: NodeJS.ProcessEnv = { NODE_ENV: 'test', PATH: process.env.PATH ?? '/usr/bin:/bin' };
@@ -328,6 +338,9 @@ async function twoUps(row: TableRow): Promise<CleanupOutcome> {
   const first = readState(run1);
   const serverPid = Number(first.server_pid);
   expect(alive(serverPid)).toBe(true);
+  // #4859: the first `up` said `up` only once its child took the handover — the pid runs the server entry
+  // (exec'd), not the waiting bash (whose own argv also names the entry, after `cm-uat-child`). Waited for (S5).
+  expect(await waitFor(() => serverExeced(serverPid)), `pid ${serverPid}: ${processArgs(serverPid)}\n${up1.stderr}`).toBe(true);
   if (row.owner === 'dead') {
     killHard(serverPid, true);
     expect(await waitFor(() => !alive(serverPid))).toBe(true);

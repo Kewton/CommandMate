@@ -104,6 +104,46 @@ describe('[#3514] split title bar', () => {
     expect(screen.getByTestId('toggle-maximize-0')).toBeInTheDocument();
     expect(screen.getByTestId('terminal-search-button-0')).toBeInTheDocument();
   });
+
+  it('clips the title bar horizontally without making it a scroll container (Issue #4485)', () => {
+    renderPane();
+    const header = screen.getByTestId('split-header-0');
+    // `overflow-x-clip` is what stops Chromium scrolling the pane to reveal a
+    // focused control that overflows the row; `hidden` would reintroduce a
+    // scroll container (and clip the note editor below the row on both axes).
+    expect(header.className).toContain('overflow-x-clip');
+    expect(header.className).not.toContain('overflow-hidden');
+  });
+
+  it('hides the inline search and maximize below the narrow header width, but not "…" (Issue #4873)', () => {
+    renderPane({ onToggleMaximize: vi.fn() });
+    const header = screen.getByTestId('split-header-0');
+    expect(header.className).toContain('@container');
+    const search = screen.getByTestId('terminal-search-button-0');
+    const maximize = screen.getByTestId('toggle-maximize-0');
+    const more = screen.getByTestId('split-more-menu-0');
+    // Issue #4873 r4: no fixed container thresholds remain; the measured fit
+    // hook hides the Tooltip wrapper (display:none) in priority order instead
+    // (useSplitHeaderFit.test.ts). Here the box-less jsdom row reports fits.
+    expect(search.className).not.toContain('@max-[426px]:hidden');
+    expect(maximize.className).not.toContain('@max-[426px]:hidden');
+    // The button's parent is the Tooltip wrapper; the second parent is the
+    // hidden/contents wrapper the fit hook toggles.
+    const searchWrapper = search.parentElement?.parentElement;
+    const maximizeWrapper = maximize.parentElement?.parentElement;
+    // A zero-width jsdom header is unmeasured (INV-H), so the fit hook's
+    // initial all-hidden state remains until a positive width is measured.
+    expect(searchWrapper?.className).toContain('hidden');
+    expect(searchWrapper?.className).not.toContain('contents');
+    expect(maximizeWrapper?.className).toContain('hidden');
+    expect(maximizeWrapper?.className).not.toContain('contents');
+    // The "…" trigger stays visible/tabbable at every width (the same actions
+    // live inside it); it is always pinned to the right edge of the row, and
+    // below 310px keeps a 2px right margin for its focus ring.
+    expect(more.className).not.toContain(':hidden');
+    expect(more.className).toContain('absolute');
+    expect(more.className).toContain('right-0.5');
+  });
 });
 
 describe('[#3514] desktop header "+" slot', () => {
@@ -148,5 +188,100 @@ describe('[#3612] maximize entries with a lone split', () => {
     renderPane({ onToggleMaximize: vi.fn(), maximizeDisabled: false });
     openMoreMenu();
     expect(screen.getByTestId('split-more-maximize-0')).not.toHaveAttribute('aria-disabled');
+  });
+});
+
+describe('[#4873 r6] INV-F′: the name floor is measured again when the alias shrinks', () => {
+  it('U3: a long alias → short name returns the name min-width and floor to the short whole width with no operation hidden', () => {
+    const savedScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollWidth');
+    const savedClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    const savedRO = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+    let nameWhole = 120;
+    const isRow = (el: HTMLElement): boolean =>
+      el.className.includes('flex h-full w-full min-w-0');
+    try {
+      Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (this.matches('span.truncate')) return nameWhole;
+          if (isRow(this)) return 200;
+          return 0;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+        configurable: true,
+        get(this: HTMLElement) {
+          if (isRow(this)) return 300;
+          return 0;
+        },
+      });
+      HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement): DOMRect {
+        if (this.getAttribute('data-testid') === 'split-header-0') {
+          return { width: 300, height: 30, top: 0, left: 0, right: 300, bottom: 30, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+        }
+        if (this.matches('span.truncate')) {
+          const width = Math.max(nameWhole, Number.parseFloat(this.style.minWidth) || 0);
+          return { width, height: 12, top: 0, left: 0, right: width, bottom: 12, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+        }
+        return originalRect.call(this);
+      };
+      class FakeResizeObserver {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      }
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+      const longInst = { ...inst('claude'), alias: 'OpenCode reviewer with a long alias' };
+      const base: React.ComponentProps<typeof TerminalSplitPane> = {
+        worktreeId: 'w-4873-r6',
+        splitIndex: 0,
+        cliToolId: 'claude',
+        instanceId: 'claude',
+        instance: longInst,
+        availableInstances: [longInst],
+        onInstanceChange: vi.fn(),
+        onFocus: vi.fn(),
+        terminal: <div>term</div>,
+        footer: <div>footer</div>,
+        onToggleMaximize: vi.fn(),
+      };
+      const { rerender } = render(<TerminalSplitPane {...base} />);
+      const nameLabel = (): HTMLElement =>
+        screen.getByTestId('cli-selector-0').querySelector('span.truncate') as HTMLElement;
+      const wrappers = (): Array<HTMLElement | null | undefined> => [
+        screen.getByTestId('terminal-search-button-0').parentElement?.parentElement,
+        screen.getByTestId('toggle-maximize-0').parentElement?.parentElement,
+      ];
+      expect(nameLabel().style.minWidth).toBe('48px');
+      expect(nameLabel().getAttribute('data-fit-min-width')).toBe('48');
+      for (const wrapper of wrappers()) {
+        expect(wrapper?.className).toContain('contents');
+        expect(wrapper?.className).not.toContain('hidden');
+      }
+
+      nameWhole = 20;
+      const shortInst = { ...inst('claude'), alias: 'C2' };
+      rerender(
+        <TerminalSplitPane
+          {...base}
+          instance={shortInst}
+          availableInstances={[shortInst]}
+        />,
+      );
+      expect(nameLabel().style.minWidth).toBe('20px');
+      expect(nameLabel().getAttribute('data-fit-min-width')).toBe('20');
+      for (const wrapper of wrappers()) {
+        expect(wrapper?.className).toContain('contents');
+        expect(wrapper?.className).not.toContain('hidden');
+      }
+    } finally {
+      if (savedScroll) Object.defineProperty(HTMLElement.prototype, 'scrollWidth', savedScroll);
+      if (savedClient) Object.defineProperty(HTMLElement.prototype, 'clientWidth', savedClient);
+      HTMLElement.prototype.getBoundingClientRect = originalRect;
+      if (savedRO) Object.defineProperty(globalThis, 'ResizeObserver', savedRO);
+      else delete (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+    }
   });
 });

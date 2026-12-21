@@ -470,8 +470,8 @@ npx tsc --noEmit  > /tmp/rel-tsc.log  2>&1; echo "TSC=$?"
 
 **unit 全体の合否は、手元ではなくリリース PR の CI で裁定する。** `ci-pr.yml` の `Unit Tests` は
 同じ全体を 4 分割（shard 1/4〜4/4）で流し、別マシンで走るので稼働サーバに影響しない。手元で全体を回すと
-同じマシンのほかの検証と負荷で食い合う。PR を作った後、3-2 で **unit の全 shard と E2E の両 shard
-（shard 1/2・2/2）を含む全チェックが success** であることを確かめる。1 つでも fail・cancel・未完なら、
+同じマシンのほかの検証と負荷で食い合う。PR を作った後、3-2 で **unit の全 shard と E2E の全 shard
+（shard 1/3〜3/3）を含む全チェックが success** であることを確かめる。1 つでも fail・cancel・未完なら、
 リリースの可否は出さない（関門は弱めない。手元の lint・typecheck の合格で CI の赤を覆さない）。
 
 **build の検証は CI に委ねる。** リリース PR の `ci-pr.yml` に Build ジョブがあり、
@@ -565,7 +565,7 @@ gh pr view <PR番号> --repo Kewton/CommandMate --json mergeable,statusCheckRoll
   -q '"mergeable=\(.mergeable) 非SUCCESS: " + ([.statusCheckRollup[]?|select((.conclusion // .state)!="SUCCESS")|"\(.name // .context)=\(.conclusion // .state)"]|join(" "))'
 ```
 
-unit の全 shard（`Unit Tests (shard 1/4)`〜`(4/4)`）と E2E の両 shard（`E2E Tests (shard 1/2)`・`(2/2)`）を含む全件が
+unit の全 shard（`Unit Tests (shard 1/4)`〜`(4/4)`）と E2E の全 shard（`E2E Tests (shard 1/3)`〜`(3/3)`）を含む全件が
 `SUCCESS` であること（2-3 のとおり、unit 全体は手元で回さずここで裁定する）。
 
 **CI 限定の赤を反射的に flake 扱いしないこと。** ローカル緑・CI 赤は、ロケールや OS 差など
