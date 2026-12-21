@@ -151,7 +151,7 @@ export const UNDER_LIVE: readonly { name: string; rows: readonly string[] }[] = 
 /** LIVE: the question is drawn under the box (a shell's, once the tool has died). */
 export function liveUnderBox(base: Base, liveRows: readonly string[], under: readonly string[], quote?: string): string {
   const { above, box } = parts(base);
-  return pane([...(quote === undefined ? above : withQuote(above, quote, 3)), ...box, ...liveRows, ...under]);
+  return pane([...(quote === undefined ? above : withQuote(above, quote, Math.max(3, base.minDistance ?? 1))), ...box, ...liveRows, ...under]);
 }
 
 /** LIVE: no input box anywhere, a plain shell asking. */
@@ -175,12 +175,23 @@ export type GateSetting = 'unset' | 'tool=legacy' | 'tool=enforce' | '*=legacy';
 
 export type GateScreen = 'quoted' | 'live in a shell' | 'live under the box';
 
-/**
- * One Auto-Yes tick: what `detectAndRespondToPrompt` answered, then every key
- * that reached the pane (`Enter` is the bare one).
- */
-export type GateOutcome = string;
+/** A call that types into the pane: the function's name, then its arguments after the session's name. */
+export type TypedCall = readonly unknown[];
+
+/** One Auto-Yes tick: what `detectAndRespondToPrompt` answered, and every typing call it made, in order. */
+export interface GateOutcome {
+  result: string;
+  keys: readonly TypedCall[];
+}
 export type GateRow = readonly [tool: GateTool, setting: GateSetting, screen: GateScreen, before: GateOutcome, after: GateOutcome];
+
+/** `y` as text (#4303's `literal`) with no Enter on it, then an Enter of its own. */
+const TYPED_Y: GateOutcome = {
+  result: 'responded',
+  keys: [['sendKeys', 'y', false, { literal: true }], ['sendKeys', '', true]],
+};
+const NO_PROMPT: GateOutcome = { result: 'no_prompt', keys: [] };
+const NO_ANSWER: GateOutcome = { result: 'no_answer', keys: [] };
 
 /**
  * Written out, not derived. `before` was measured on the src of 5f9a207e2 (the
@@ -188,54 +199,54 @@ export type GateRow = readonly [tool: GateTool, setting: GateSetting, screen: Ga
  * `enforce` rows answer because it declares no dialog rules for the gate to ask.
  */
 export const GATE_ROWS: readonly GateRow[] = [
-  ['command-code', 'unset', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['command-code', 'unset', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['command-code', 'unset', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['command-code', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['command-code', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['command-code', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['command-code', 'tool=enforce', 'quoted', 'no_answer', 'no_prompt'],
-  ['command-code', 'tool=enforce', 'live in a shell', 'no_answer', 'no_answer'],
-  ['command-code', 'tool=enforce', 'live under the box', 'no_answer', 'no_answer'],
-  ['command-code', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['command-code', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['command-code', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', 'unset', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['antigravity', 'unset', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', 'unset', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['antigravity', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', 'tool=enforce', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['antigravity', 'tool=enforce', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', 'tool=enforce', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['antigravity', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['antigravity', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['claude', 'unset', 'quoted', 'no_answer', 'no_prompt'],
-  ['claude', 'unset', 'live in a shell', 'no_answer', 'no_answer'],
-  ['claude', 'unset', 'live under the box', 'no_answer', 'no_answer'],
-  ['claude', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['claude', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['claude', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['claude', 'tool=enforce', 'quoted', 'no_answer', 'no_prompt'],
-  ['claude', 'tool=enforce', 'live in a shell', 'no_answer', 'no_answer'],
-  ['claude', 'tool=enforce', 'live under the box', 'no_answer', 'no_answer'],
-  ['claude', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['claude', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['claude', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['codex', 'unset', 'quoted', 'no_answer', 'no_prompt'],
-  ['codex', 'unset', 'live in a shell', 'no_answer', 'no_answer'],
-  ['codex', 'unset', 'live under the box', 'no_answer', 'no_answer'],
-  ['codex', 'tool=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['codex', 'tool=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['codex', 'tool=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
-  ['codex', 'tool=enforce', 'quoted', 'no_answer', 'no_prompt'],
-  ['codex', 'tool=enforce', 'live in a shell', 'no_answer', 'no_answer'],
-  ['codex', 'tool=enforce', 'live under the box', 'no_answer', 'no_answer'],
-  ['codex', '*=legacy', 'quoted', 'responded y Enter', 'no_prompt'],
-  ['codex', '*=legacy', 'live in a shell', 'responded y Enter', 'responded y Enter'],
-  ['codex', '*=legacy', 'live under the box', 'responded y Enter', 'responded y Enter'],
+  ['command-code', 'unset', 'quoted', TYPED_Y, NO_PROMPT],
+  ['command-code', 'unset', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['command-code', 'unset', 'live under the box', TYPED_Y, TYPED_Y],
+  ['command-code', 'tool=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['command-code', 'tool=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['command-code', 'tool=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['command-code', 'tool=enforce', 'quoted', NO_ANSWER, NO_PROMPT],
+  ['command-code', 'tool=enforce', 'live in a shell', NO_ANSWER, NO_ANSWER],
+  ['command-code', 'tool=enforce', 'live under the box', NO_ANSWER, NO_ANSWER],
+  ['command-code', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['command-code', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['command-code', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['antigravity', 'unset', 'quoted', TYPED_Y, NO_PROMPT],
+  ['antigravity', 'unset', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['antigravity', 'unset', 'live under the box', TYPED_Y, TYPED_Y],
+  ['antigravity', 'tool=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['antigravity', 'tool=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['antigravity', 'tool=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['antigravity', 'tool=enforce', 'quoted', TYPED_Y, NO_PROMPT],
+  ['antigravity', 'tool=enforce', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['antigravity', 'tool=enforce', 'live under the box', TYPED_Y, TYPED_Y],
+  ['antigravity', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['antigravity', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['antigravity', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['claude', 'unset', 'quoted', NO_ANSWER, NO_PROMPT],
+  ['claude', 'unset', 'live in a shell', NO_ANSWER, NO_ANSWER],
+  ['claude', 'unset', 'live under the box', NO_ANSWER, NO_ANSWER],
+  ['claude', 'tool=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['claude', 'tool=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['claude', 'tool=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['claude', 'tool=enforce', 'quoted', NO_ANSWER, NO_PROMPT],
+  ['claude', 'tool=enforce', 'live in a shell', NO_ANSWER, NO_ANSWER],
+  ['claude', 'tool=enforce', 'live under the box', NO_ANSWER, NO_ANSWER],
+  ['claude', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['claude', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['claude', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['codex', 'unset', 'quoted', NO_ANSWER, NO_PROMPT],
+  ['codex', 'unset', 'live in a shell', NO_ANSWER, NO_ANSWER],
+  ['codex', 'unset', 'live under the box', NO_ANSWER, NO_ANSWER],
+  ['codex', 'tool=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['codex', 'tool=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['codex', 'tool=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+  ['codex', 'tool=enforce', 'quoted', NO_ANSWER, NO_PROMPT],
+  ['codex', 'tool=enforce', 'live in a shell', NO_ANSWER, NO_ANSWER],
+  ['codex', 'tool=enforce', 'live under the box', NO_ANSWER, NO_ANSWER],
+  ['codex', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
+  ['codex', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
+  ['codex', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
 ];
 
 // ---------------------------------------------------------------------------
