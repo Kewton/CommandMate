@@ -528,6 +528,9 @@ export function writeServerMarkRecord(
       launchedAt: deps.now().toISOString(),
       ...(origin.runId !== undefined ? { runId: origin.runId } : {}),
     };
+    // Between the directory check and this open, a process of the same user that swaps the directory on
+    // purpose can have the record written where it now leads (O_EXCL|O_NOFOLLOW refuses a link as the last
+    // component only). A deliberate swap by the same user is out of scope (decided in #4814 PR-C; tracked in #4908).
     const fd = openSync(
       mark.path,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
@@ -594,6 +597,9 @@ export function removeServerMarkRecord(path: string, expected: ServerMarkRemoval
     }
     const now = lstatSync(path);
     if (now.dev !== read.dev || now.ino !== read.ino) return false;
+    // Between that second look and this unlink, a process of the same user that swaps what the name leads
+    // to on purpose can have the swapped-in file removed. A deliberate swap by the same user is out of
+    // scope (decided in #4814 PR-C; tracked in #4908).
     unlinkSync(path);
     return true;
   } catch {
