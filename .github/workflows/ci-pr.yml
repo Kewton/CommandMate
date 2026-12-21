@@ -51,8 +51,9 @@ name: CI
 # [Issue #4691] Eight shards since 2026-12-22 (`--shard=N/8`, about 430 files each). Over the 46
 # successful runs of 2026-12-19..21 the four shards took, median / max: 22.3 / 25.5, 23.9 / 27.6,
 # 20.9 / 23.7 and 25.0 / 27.8m against the cap of 30. vitest deals the files out by count, not by
-# duration, so the same shard was the longest every time. Eight shards measured 10.2-18.9m on
-# `ubuntu-24.04-arm` (trial run 49936367138, one run).
+# duration, so the same shard was the longest every time. Eight shards measured 13.5-18.9m on
+# `ubuntu-24.04-arm` (trial run 49936367138, attempt 1: all eight, one sample; four of them
+# ended red. Attempt 2 re-ran only those four: 10.2-15.3m).
 #
 # [Issue #4308] `E2E Tests` was split the same way: three matrix shards
 # (`npm run test:e2e -- --shard=N/3`, each booting its own dev webServer) plus
@@ -106,6 +107,9 @@ name: CI
 # ---------------------------------------------------------------------------
 # Every job is GitHub-hosted now, so `cache:` below always resolves to `npm`. The
 # condition stays because it is right on either kind of runner; this is why.
+# On an empty string setup-node neither restores nor saves: its main.ts restores only
+# `if (cache && ...)`, and its post step saves nothing while the `CachePackageManager`
+# state is unset.
 #
 # The table above was measured on GitHub-hosted x64. After the move to
 # self-hosted ARM64 (#1863) `Setup Node.js` went from 0.08m to 0.77m in every one

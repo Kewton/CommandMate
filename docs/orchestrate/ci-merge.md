@@ -39,9 +39,15 @@ refresh のやり直し）。
 
 ## 6-1 同時本数の前提
 
+**今の手順（#4691 から。CI は GitHub のランナーで走り、手元と資源を分けない）**: `cancelled` で、所要（`completed_at` − `started_at`）が `timeout-minutes` ちょうどなら、手元の負荷ではなく、本物の遅さか hang を疑い、試験の中身を見る。流し直しで済ませない。
+
+#4691 から CI は GitHub のランナー。次の段落は self-hosted の時（〜2026-12-22）の記録:
+
 CI は使い捨ての self-hosted ランナー 8 台（2026-09-18 時点）で、PR あたり 14 ジョブを回すので
 （#2638 で Unit Tests を 4 本に分割）、同時本数を上げると 1 本あたりが
 伸びる。**が、伸び始めるのは 4 本を超えてからで、3〜4 本まではほぼ無償である。**
+
+#4691 から CI は GitHub のランナー。次の段落は self-hosted の時（〜2026-12-22）の記録:
 
 self-hosted のランナーはローカルのゲートと同じマシンの資源を使う。PR の CI の間に、オーケストレーターのローカルの重い処理だけでなく、稼働中のワーカーが完了間際に回すゲート（build・lint・tsc・integration・unit）も重なると、ジョブが `timeout-minutes` に達して `cancelled` で終わる。`cancelled` を見たら中身のテストを疑う前に、ジョブの `started_at` と `completed_at` の差を見る。timeout ちょうどなら負荷による打ち切り。`gh run rerun --failed` は負荷が引いてから撃つ（同じ時間帯に撃つと同じ結果になる）。
 
@@ -88,7 +94,7 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
 **手元ではテスト全体に切り替えない。全体は CI に任せる（人の承認 2026-11-19、Sprint 7 のレーン V3 で実装）。**
 実測（2026-11-18、run 3374〜3427）: docs・README・`.claude/**`・`scripts/**` を 1 つ変えるだけで `mode=full` になり、ほぼ全 PR が
 手元で全体（3072 ファイル・約 5.7 万テスト）を 50〜72 分走らせていた。`cpu.heavy` の待ちも 22〜78 分で、25 本中 14 本が待ち切り
-（`reason=mutex-wait`、exit 99）で結果が出なかった。CI の `Unit Tests` は同じ全体を 8 分割で流し、CI 全体が 17〜23 分で終わる。
+（`reason=mutex-wait`、exit 99）で結果が出なかった。CI の `Unit Tests` は同じ全体を 4 分割で流し、CI 全体が 17〜23 分で終わる（4 分割・self-hosted の時の値。#4691 から 8 分割・GitHub のランナー）。
 - V3 の後: 非ソースの変更でも `related`（変更から辿れるテスト＋リポのファイルを読む試験＝`findTextScanTests` の全件）だけを流す。
   ログは `mode=related reason=non-source:<ファイル>`
 - マージの関門は変えない: CI の `Unit Tests`（全体）は必須で、merge-pr（既定で全チェック、6-2）が全チェックの合格を待つ。手元で見逃したものは CI で落ち、
@@ -400,9 +406,15 @@ CI のジョブ名は「何を検査するはずだったか」で、落ちた�
 
 ## 6-3 CI が queued のまま進まないとき
 
+**今の手順（#4691 から。CI は GitHub のランナー）**: queued が長いときは、ランナーの基盤ではなく、GitHub の同時ジョブの上限か障害（githubstatus.com）を見る。
+
+#4691 から CI は GitHub のランナー。次の 2 つの段落は self-hosted の時（〜2026-12-22）の記録:
+
 CI が 10 分以上 queued のまま動かないときは、失敗ではなくランナーが居ないことを疑う。`gh api repos/Kewton/CommandMate/actions/runners` で online の数を見て、0 ならランナーの基盤（コンテナの実行環境）を確かめる。基盤の再起動は同じ基盤の上の他のランナーも止めるので、利用者に確かめてから行う。
 
 ジョブが「The self-hosted runner lost communication with the server」で落ちたときは、テストの step が success でもコードの赤ではない。まず annotation を読む（`gh api repos/<repo>/check-runs/<job>/annotations`）。develop の push の run が走っている間は、precheck と次のマージを重ねない。
+
+次の段落の「開発機で確かめても CI の実測にならない」は、今の GitHub のランナーでも同じ（「self-hosted のランナー」を「GitHub のランナー」と読み替える）:
 
 self-hosted のランナーは使い捨てのコンテナで、開発機そのものではない。「CI のランナーにツール X が入っている」は、開発機で `command -v X` を叩いても実測にならない。過去の CI ログに実行の跡があるかを見るか、診断のステップを 1 回流す。確かめられないなら fail-closed のインストール手順を書く（`command -v X || <install>; command -v X || exit 1`）。件数やバージョンを受入基準にするときは、どちらで測った値かを書く。
 
