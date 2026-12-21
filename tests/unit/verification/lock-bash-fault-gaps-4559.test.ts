@@ -381,19 +381,28 @@ describe('#4559 PR-3c-2 G3: every loop passed twice', () => {
     expect(items).toHaveLength(LOOP_COUNT);
     expect(items.length).toBe(ENUM().loops.length);
   });
-  // made in the row that runs the scenes (a run filtered by -t makes none, so nothing is left behind)
+  // made by the first row that asks, whichever it is (#4911): no row reads what another one left, and a run filtered
+  // to rows that never ask makes nothing, so nothing is left behind
   let copy: ReturnType<typeof instrumentedCopy> | null = null;
   afterAll(() => copy?.dispose());
-  const runs: Array<LoopTicks & { why: string }> = [];
+  let made: Array<LoopTicks & { why: string }> | null = null;
+  const loopRuns = (): Array<LoopTicks & { why: string }> => {
+    if (made) return made;
+    copy ??= instrumentedCopy(items);
+    const { dir } = copy;
+    made = LOOP_SCENES.map((s) => ({ id: s.id, why: s.why, ticks: runLoopScene(dir, s) }));
+    return made;
+  };
   it('every scene runs on the instrumented copy', () => {
-    copy = instrumentedCopy(items);
-    for (const s of LOOP_SCENES) runs.push({ id: s.id, why: s.why, ticks: runLoopScene(copy.dir, s) });
+    const runs = loopRuns();
     expect(runs).toHaveLength(LOOP_SCENES.length);
   }, 300_000);
   it('every loop item has a row whose body passed twice (its bound, a stale entry, or iteration)', () => {
+    const runs = loopRuns();
     expect(loopGaps(items, runs)).toEqual([]);
-  });
+  }, 300_000);
   it('negative: without the rows of the bounds, a loop is red', () => {
+    const runs = loopRuns();
     expect(runs.some((r) => r.why === 'bound')).toBe(true);
     expect(
       loopGaps(
@@ -401,14 +410,15 @@ describe('#4559 PR-3c-2 G3: every loop passed twice', () => {
         runs.filter((r) => r.why !== 'bound'),
       ).length,
     ).toBeGreaterThan(0);
-  });
+  }, 300_000);
   it('negative: a body passed once only is red', () => {
+    const runs = loopRuns();
     const once = runs.map((r) => ({
       id: r.id,
       ticks: new Map([...r.ticks].map(([k, v]) => [k, Math.min(v, 1)])),
     }));
     expect(loopGaps(items, once).length).toBeGreaterThan(0);
-  });
+  }, 300_000);
 });
 
 // ------------------------------------------------------------------------------------------- G4

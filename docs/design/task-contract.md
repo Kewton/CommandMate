@@ -648,7 +648,7 @@ probe は `ok` / `unavailable` のどちらかを必ず名乗り、`unavailable`
 | probe | 判定 |
 |---|---|
 | `tmux-sessions` | 名前 `mcbd-<cli>-<worktreeId>[-suffix]` を分解し、自 worktree なら `self`、別 worktree なら `other`、解釈できなければ `unattributed`。worktree id はハイフンを含みうるので曖昧なケースは `self` に倒す（厳しい側）。`<worktreeId>-…` の形は、自 id より長いハイフン区切りの接頭辞に**別の worktree だという証拠**があるときだけ `other`（Issue #4192、下の「`<id>-…` の帰属の証拠」）。ただし**追加のうちタスク自身のエージェントセッションと完全一致する 1 本**は、帰属より先に除外する（Issue #2472） |
-| `listeners` | **起動の印だけで判定する（Issue #4433）。** どれかの pid の cwd、または検証済みの記録の起動元（cwd・git の root・記録にあれば repo root）が自 worktree 配下、または記録の tmux セッションが自 worktree のものなら `self`。そのポートの**全 pid** が検証済みの印を持ち、セッションが別 worktree の CommandMate のもので、起動元と cwd がすべて realpath で自 worktree の外（祖先でもない）なら `other`。それ以外（印なし・検証できない・`no-tmux`・`lookup-failed`・git の root なし・#4433 より前の基準）は `unattributed`。兄弟ディレクトリ・祖先・名前・ポートの一致では免除しない |
+| `listeners` | **起動の印だけで判定する（Issue #4433）。** どれかの pid の cwd、または検証済みの記録の起動元（cwd・git の root・記録にあれば repo root）が自 worktree 配下、または記録の tmux セッションが自 worktree のものなら `self`。そのポートの**全 pid** が検証済みの印を持ち、セッションが別 worktree の CommandMate のもので、起動元と cwd がすべて realpath で自 worktree の外（祖先でもない）なら `other`。それ以外（印なし・検証できない・`no-tmux`・`lookup-failed`・git の root なし）は `unattributed`（#4433 より前の基準の扱いは同じ節の『観測できないもの（M1′）』の行）。兄弟ディレクトリ・祖先・名前・ポートの一致では免除しない |
 | `home-entries` / `commandmate-entries` | ファイルに所有者は無いので常に `unattributed` |
 
 `unattributed` は「たぶん誰のものでもない」ではなく「他人のものだと**示せなかった**」であり、
@@ -669,6 +669,19 @@ package root（開発用ではメインの checkout＝兄弟）なので、ワ�
 | 消えたもの（`-`） | 印は持ち主を示すだけで、誰が止めたかは示さない。基準で別 worktree のものと検証された listener が消えても違反のまま（#1739 の型を通さないため）。報告の行の `mark=verified` を見て override を判断する |
 | 残る穴 | 同じ uid の故意の偽造（TMUX を外して別 worktree に cd して起動する、記録を手で書いて pgid・lstart を合わせる）は防げない。ゲートは作業の副作用を捕まえるもので、故意は対象外。読む側は記録の dir の名前・uid・権限を見るが、置き場所（親が `/tmp` か）は見ない（`CM_SERVER_MARK_BASE` で動かしても照合の強さは pgid と lstart のまま） |
 | 厳しくなったもの | 印の無いサーバー（人が別 worktree で手で立てたもの、foreground の `start`、`npm run dev`）は、兄弟の worktree でも違反になる。override の運用で扱う |
+
+#### `listeners` の「増えた」は key と pid の組で数える（Issue #4525）
+
+以前は key（`tcp/<port>`）だけで差分を取っていたので、基準にある port に、ワーカーが別の pid で同じ port の待ち受けを足しても
+（SO_REUSEPORT など）差分に出なかった。今は、基準にある key でも、基準が記録していない pid は**増えたプロセス**として裁く。
+
+| 項目 | 内容 |
+|---|---|
+| 規則 | 同じ key があれば `new = pids(今) − pids(基準)`（pid は `marks[].pid`）。new が空でなければ、**new の pid の印だけ**でエントリを組み立て、そのまま `attributeListener`（判定は上の表のまま）にかける。anchor は new の先頭の印のもの（基準に残った pid の anchor は引き継がない）。`other` なら `ignored (attributed to another worktree)`、それ以外は違反。免除には **new の pid すべて**の verified の印が要る |
+| 報告の行 | `+ tcp/<port> pid=<n>[,<n>…] (key in baseline) mark=<語>[,<語>…] [<owner>]`。key が先頭、owner が末尾なので、`wait-verify.mjs` の項目名（`listeners:+tcp/<port>`）と外の原因の候補は port の単位のまま。コマンド名は書かない |
+| 観測できないもの（M1′） | pid の集合が観測できないものは「同じ」と数えない。基準のエントリに `marks` の**欄そのものが無い**（#4433 より前の基準）ときだけ key で比べ（今までと同じ。今の側が観測できなくても同じで、既存の fixture の期待を保つ）、今の側に `marks` 欄があれば `    · tcp/<port>: pids not compared — the baseline predates #4433 …` の注を出す。基準の `marks` が null・空の配列・配列でない・pid が数でない（-1 を含む）ときは基準の pid は不明として、今の pid を**すべて**増えたとして裁く。今の側の `marks` が無い・空・配列でない・pid が数でないときは、その probe を `unknown`（gate error、理由に key）にする。同じ probe に測れた違反があればそちらが優先し（判定は failed）、観測できない key は `    · current listener pids unobservable on a key the baseline had: tcp/<port> (…) — …` の注の行に出る。注に観測できない key があるときは、違反を外の原因と裁定しても合格にしない（取り直す。docs/orchestrate/exit-codes.md 3-4）。unknown の probe の報告にも、免除した追加（`ignored (attributed to another worktree)`）と注の行は clean のときと同じに出る |
+| 範囲外 | 基準にある key から pid が減る場合（{A,B}→{A}）は今までどおり数えない（減ったのが key ごと消えたときだけ `-`） |
+| 代償（手の裁定に回るもの） | 次は以前 clean で、今は違反として docs/orchestrate/exit-codes.md 3-4 の手の裁定に回る: (i) 印の無い起動側による同じ port の再起動（tmux の外での本番 3000 の再起動など）、(ii) verified でも別の worktree と示しきれない再起動（cwd が読めない・記録の起動元のパスが消えた・repoRoot が worktree の祖先）、(iii) 審判の UAT サーバー（`scripts/uat/run-server.sh`）の同じ port での再起動（印を付けるまで） |
 
 #### `<id>-…` の帰属の証拠（Issue #4192）
 

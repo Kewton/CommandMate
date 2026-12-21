@@ -431,6 +431,73 @@ function describeListenerMarks(entry: EnvEntry): string | null {
   return `mark=${marks.map((mark) => mark.reason ?? 'verified').join(',')}`;
 }
 
+/** A pid a listener's mark can be compared by: a positive integer (a missing one reads as -1). */
+function isObservedPid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0;
+}
+
+/**
+ * What a listener on a key the baseline already had adds (Issue #4525, design v2 M1・M1′).
+ *
+ *   - `entry`: the processes the baseline did not record, as an entry of their
+ *     own — their pids, their marks, the first one's anchor — to be judged by
+ *     {@link attributeListener} exactly as built (a baseline pid's anchor is
+ *     never carried over: it would make another worktree's process this task's,
+ *     or this task's process another's);
+ *   - `none`: every pid was there at task start (pids that left are out of
+ *     scope, as before);
+ *   - `old-baseline`: the baseline entry has no `marks` field at all (written
+ *     before #4433), so only the key is compared, as before, with a note when
+ *     the current side has pids to compare;
+ *   - `unobservable`: the current side's pids cannot be read (no `marks` field,
+ *     an empty list, not a list, a pid that is not a number) — never "the same".
+ *
+ * The missing field and the broken one are told apart by `'marks' in entry`:
+ * `readListenerMarks` reads both as null. A baseline whose marks are broken
+ * (null, not a list, a pid that is not a number) knows no pid, so every current
+ * pid is added.
+ */
+type ListenerPidDelta =
+  | { kind: 'entry'; entry: EnvEntry }
+  | { kind: 'none' }
+  | { kind: 'old-baseline'; note: string | null }
+  | { kind: 'unobservable'; why: string };
+
+function addedListenerPids(was: EnvEntry, now: EnvEntry): ListenerPidDelta {
+  if (!('marks' in was)) {
+    return {
+      kind: 'old-baseline',
+      note:
+        'marks' in now
+          ? `${now.key}: pids not compared — the baseline predates #4433 and recorded no marks, so only the key was compared`
+          : null,
+    };
+  }
+  if (!('marks' in now)) return { kind: 'unobservable', why: 'no marks recorded' };
+  const nowMarks = readListenerMarks(now);
+  if (nowMarks === null) return { kind: 'unobservable', why: 'marks are not a list' };
+  if (nowMarks.length === 0) return { kind: 'unobservable', why: 'no process recorded' };
+  if (!nowMarks.every((mark) => isObservedPid(mark.pid))) {
+    return { kind: 'unobservable', why: 'a pid is not a number' };
+  }
+  const wasMarks = readListenerMarks(was);
+  const wasPids =
+    wasMarks !== null && wasMarks.every((mark) => isObservedPid(mark.pid))
+      ? new Set(wasMarks.map((mark) => mark.pid))
+      : new Set<number>();
+  const marks = nowMarks.filter((mark) => !wasPids.has(mark.pid));
+  if (marks.length === 0) return { kind: 'none' };
+  return {
+    kind: 'entry',
+    entry: {
+      key: now.key,
+      detail: `pid=${marks.map((mark) => mark.pid).join(',')} (key in baseline)`,
+      anchor: marks[0].anchor,
+      marks,
+    },
+  };
+}
+
 /**
  * The working directory of a live process, or null when the process is gone or
  * its cwd cannot be read. Never throws.
@@ -1100,6 +1167,13 @@ export interface EnvProbeDiff {
    * `+` / `-` line or reported as a change (#4406). Never part of the verdict.
    */
   configNotes: ConfigNote[];
+  /**
+   * `listeners` only (#4525): `    · ` lines about pids that were not compared
+   * on a key the baseline already had — an old baseline (key compared as
+   * before), or a current entry whose pids could not be read while another
+   * change already made the probe violated. Never part of the verdict.
+   */
+  pidNotes: string[];
 }
 
 /**
@@ -1250,6 +1324,7 @@ export function diffEnvSnapshots(
         ignoredByConfig: [],
         ignoredBuiltIn: [],
         configNotes: [],
+        pidNotes: [],
       };
     }
     if (!after || after.status !== 'ok') {
@@ -1269,6 +1344,7 @@ export function diffEnvSnapshots(
         ignoredByConfig: [],
         ignoredBuiltIn: [],
         configNotes: [],
+        pidNotes: [],
       };
     }
 
@@ -1287,8 +1363,25 @@ export function diffEnvSnapshots(
     const taskSessionAdded: EnvChange[] = [];
     const ignoredByConfig: EnvChange[] = [];
     const ignoredBuiltIn: EnvChange[] = [];
+    const pidNotes: string[] = [];
+    const unobservable: string[] = [];
+    const beforeByKey = new Map(before.entries.map((entry) => [entry.key, entry]));
     for (const entry of after.entries) {
-      if (beforeKeys.has(entry.key)) continue;
+      if (beforeKeys.has(entry.key)) {
+        // A key the baseline had: for a listener, the pids it did not record
+        // are added processes, judged by their own marks (#4525).
+        if (probeId !== 'listeners') continue;
+        const delta = addedListenerPids(beforeByKey.get(entry.key)!, entry);
+        if (delta.kind === 'entry') {
+          const owner = attributeListener(delta.entry, context);
+          (owner === 'other' ? ignoredAdded : added).push(toChange(delta.entry, owner));
+        } else if (delta.kind === 'old-baseline' && delta.note !== null) {
+          pidNotes.push(delta.note);
+        } else if (delta.kind === 'unobservable') {
+          unobservable.push(`${entry.key} (${delta.why})`);
+        }
+        continue;
+      }
       const owner = attributeEntry(probeId, entry, context, resolvePidCwd);
       if (isIgnoredByConfig(entry)) {
         ignoredByConfig.push(toChange(entry, owner));
@@ -1361,10 +1454,23 @@ export function diffEnvSnapshots(
     const configNotes =
       probeId === 'commandmate-entries' ? resourceConfigNotes(before.entries, after.entries) : [];
 
+    // A measured violation outranks a key whose pids could not be read; that
+    // key outranks clean (#4525 M1′: what cannot be observed is not "the same").
+    const measured = added.length + removed.length > 0;
+    const unobservableWhy =
+      unobservable.length > 0
+        ? `current listener pids unobservable on a key the baseline had: ${unobservable.join(', ')} — ` +
+          'the processes on it cannot be compared with the baseline'
+        : null;
+    if (measured && unobservableWhy !== null) pidNotes.push(unobservableWhy);
     return {
       probeId,
-      status: added.length + removed.length > 0 ? ('violated' as const) : ('clean' as const),
-      reason: null,
+      status: measured
+        ? ('violated' as const)
+        : unobservableWhy !== null
+          ? ('unknown' as const)
+          : ('clean' as const),
+      reason: measured ? null : unobservableWhy,
       added,
       ignoredAdded,
       taskSessionAdded,
@@ -1377,6 +1483,7 @@ export function diffEnvSnapshots(
       ignoredByConfig,
       ignoredBuiltIn,
       configNotes,
+      pidNotes,
     };
   });
 
@@ -1564,6 +1671,14 @@ function formatIgnoredBuiltIn(changes: EnvChange[]): string[] {
   return [`    ignored (built-in): ${names}`];
 }
 
+/**
+ * Pids not compared on a baseline key (#4525), one `    · ` line each — never a
+ * `+` / `-` line, so wait-verify's `envCleanItems` does not read it as an item.
+ */
+function formatPidNotes(notes: string[]): string[] {
+  return notes.map((note) => `    · ${note}`);
+}
+
 /** Additions excused as another worktree's, named on a clean report (#3683). */
 function formatIgnoredAttributed(changes: EnvChange[]): string[] {
   if (changes.length === 0) return [];
@@ -1581,6 +1696,25 @@ function describeTaskSession(taskSession: string | null | undefined): string {
   return taskSession;
 }
 
+/**
+ * The lines of a probe that is not violated: what was excused or noted, never
+ * a counted change. Shared by the clean and the unknown branch (#4525).
+ */
+function formatUncountedLines(probe: EnvProbeDiff): string[] {
+  return [
+    ...formatTaskSessionChanges(probe.taskSessionAdded),
+    ...formatRemovedByOtherServer(probe.removedByOtherServer),
+    ...formatRemovedByOtherRepository(probe.removedByOtherRepository),
+    ...formatRemovedExternal(probe.removedExternal),
+    ...formatRemovedStaleDemoVitest(probe.removedStaleDemoVitest),
+    ...formatIgnoredByConfig(probe.ignoredByConfig),
+    ...formatIgnoredBuiltIn(probe.ignoredBuiltIn),
+    ...formatIgnoredAttributed(probe.ignoredAdded),
+    ...formatChangedConfigNotes(probe.configNotes),
+    ...formatPidNotes(probe.pidNotes),
+  ];
+}
+
 /** Render a diff for `log_tail`. */
 export function formatEnvCleanReport(diff: EnvCleanDiff): string {
   const lines: string[] = [];
@@ -1588,6 +1722,9 @@ export function formatEnvCleanReport(diff: EnvCleanDiff): string {
     const label = ENV_PROBE_LABELS[probe.probeId];
     if (probe.status === 'unknown') {
       lines.push(`  ${probe.probeId} UNKNOWN (${label}): ${probe.reason ?? 'no reason recorded'}`);
+      // What was compared is still listed (#4525): a listeners probe can be
+      // unknown for one key while its other keys were excused or noted.
+      lines.push(...formatUncountedLines(probe));
       continue;
     }
     if (probe.status === 'clean') {
@@ -1596,15 +1733,7 @@ export function formatEnvCleanReport(diff: EnvCleanDiff): string {
           ? ` (${probe.ignoredAdded.length} addition(s) attributed to another worktree)`
           : '';
       lines.push(`  ${probe.probeId} clean (${label})${excused}`);
-      lines.push(...formatTaskSessionChanges(probe.taskSessionAdded));
-      lines.push(...formatRemovedByOtherServer(probe.removedByOtherServer));
-      lines.push(...formatRemovedByOtherRepository(probe.removedByOtherRepository));
-      lines.push(...formatRemovedExternal(probe.removedExternal));
-      lines.push(...formatRemovedStaleDemoVitest(probe.removedStaleDemoVitest));
-      lines.push(...formatIgnoredByConfig(probe.ignoredByConfig));
-      lines.push(...formatIgnoredBuiltIn(probe.ignoredBuiltIn));
-      lines.push(...formatIgnoredAttributed(probe.ignoredAdded));
-      lines.push(...formatChangedConfigNotes(probe.configNotes));
+      lines.push(...formatUncountedLines(probe));
       continue;
     }
     lines.push(
@@ -1628,6 +1757,7 @@ export function formatEnvCleanReport(diff: EnvCleanDiff): string {
       lines.push(`    · ${excused.key} (ignored: belongs to another worktree)`);
     }
     lines.push(...formatChangedConfigNotes(probe.configNotes));
+    lines.push(...formatPidNotes(probe.pidNotes));
   }
   return lines.join('\n');
 }
