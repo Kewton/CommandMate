@@ -379,6 +379,17 @@ describe('updateCommand', () => {
       expect(output()).toContain('commandmate start --daemon');
     });
 
+    it('should stop the server before the build and start it after (Issue #4572)', async () => {
+      await updateCommand({ yes: true });
+
+      const stop = output().indexOf('commandmate stop');
+      const build = output().indexOf('npm run build:all');
+      const start = output().indexOf('commandmate start --daemon');
+      expect(stop).toBeGreaterThan(-1);
+      expect(build).toBeGreaterThan(stop);
+      expect(start).toBeGreaterThan(build);
+    });
+
     it('should still report versions with --check (D-7)', async () => {
       await updateCommand({ check: true });
 
