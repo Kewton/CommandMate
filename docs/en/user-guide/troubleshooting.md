@@ -151,8 +151,10 @@ Main causes of a build mismatch and fixes:
 | Cause | Fix |
 |---|---|
 | `npm run build` was run in the running server's working directory (including a check that runs lint, tsc, test and build together) | Restart the server (no build needed). Run checks in another worktree |
-| `npm run dev` was run in the same directory (`next dev` wipes `.next` and rebuilds it for development; `/_next/static/*` returns 400) | Stopping dev does not fix it. **Build** and restart |
+| `npm run dev` was run in the same directory in an earlier version's checkout (`next dev` wipes `.next` and rebuilds it for development; `/_next/static/*` returns 400) | Stopping dev does not fix it. **Build** and restart. In the current version, dev uses `.next-dev` and does not touch the production `.next` |
 | The server's version was swapped while an old tab stayed open | Hard reload (Cmd+Shift+R on macOS) |
+
+dev does not regenerate `.next/types`, so when `tsc` fails on stale types after you remove a route, regenerate them with `npm run build` (do not build in a checkout where production is running).
 
 How to confirm:
 
