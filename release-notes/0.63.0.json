@@ -1,0 +1,50 @@
+{
+  "version": "0.63.0",
+  "date": "2026-12-21",
+  "highlight": {
+    "ja": "下書きやメモリの設定が、別のタブや別の操作で知らないうちに消える問題を直しました。狭い分割画面の見出しも使いやすくしました。",
+    "en": "Fixed drafts and memory settings being lost without notice because of another tab or another action. Headers in narrow split views are also easier to use."
+  },
+  "added": [
+    {
+      "ja": "スラッシュコマンドの候補に、Claude の /notifications・/project・/tags と Codex の /persistent を追加しました。",
+      "en": "Added Claude's /notifications, /project and /tags and Codex's /persistent to the slash command suggestions."
+    }
+  ],
+  "improved": [
+    {
+      "ja": "狭い分割画面では、見出しに入りきらない操作を「…」メニューから使えるようになりました。",
+      "en": "In narrow split views, header controls that do not fit are now available from the \"…\" menu."
+    },
+    {
+      "ja": "Claude から削除された /design-login を、スラッシュコマンドの候補から外しました。",
+      "en": "Removed /design-login from the slash command suggestions, because Claude no longer has it."
+    }
+  ],
+  "fixed": [
+    {
+      "ja": "入力中の下書きが、別のタブで保存された下書きを黙って上書きする問題を直しました。どちらを残すか選べます。",
+      "en": "Fixed a draft you are typing silently overwriting one saved in another tab. You can now choose which one to keep."
+    },
+    {
+      "ja": "リポジトリのメモリ設定で、ブランチごとの設定を追加・削除すると、保存前の変更が消える問題を直しました。",
+      "en": "Fixed unsaved changes in a repository's memory settings being lost when a branch override was added or removed."
+    },
+    {
+      "ja": "狭い分割画面で見出しのボタンに移動すると、画面が横にずれて入力欄の左側が切れる問題を直しました。",
+      "en": "Fixed a narrow split pane shifting sideways and cutting off the input box when focus moved to a header button."
+    },
+    {
+      "ja": "Claude が裏の作業を残して手番を閉じたとき、wait コマンドが約 60 秒後に完了と判断する問題を直しました。",
+      "en": "Fixed the wait command reporting completion after about 60 seconds while Claude still had background work running."
+    },
+    {
+      "ja": "セッションを止める API で、対象を本文に書くと全部のセッションが止まる問題を直しました。今はエラーを返します。",
+      "en": "Fixed the API for stopping sessions ending all of them when the target was given in the request body. It now returns an error."
+    },
+    {
+      "ja": "ask コマンドの headless 実行で、ロックの保存先が使えないときの案内を正しくしました。",
+      "en": "Corrected the guidance shown when a headless ask cannot use its lock location."
+    }
+  ]
+}

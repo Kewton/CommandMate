@@ -93,6 +93,15 @@
       "kind": "out-of-scope",
       "reason": "Real upstream, but https://code.claude.com/docs/en/commands.md (read 2026-11-25 against claude 2.1.332) says /motion is \"Available in local sessions in the Desktop app and in Anthropic-hosted cloud sessions, not in the terminal or IDE extensions\". CommandMate runs claude in a terminal (tmux), so a palette entry would send a command that never reaches a handler. Human decision for the 0.56.0 release; removing this row needs a human to re-decide.",
       "issue": 4535
+    },
+    {
+      "name": "buddy",
+      "cliTools": [
+        "claude"
+      ],
+      "kind": "out-of-scope",
+      "reason": "Real upstream, but https://code.claude.com/docs/en/commands.md (read 2026-12-21 against claude 2.1.353) offers /buddy only \"From December 15 through January 3 UTC\". A shipped catalog cannot expire a row, so installs that do not update would keep offering it after the window. Human decision for the 0.63.0 release; when upstream drops the row, delete this one together with the attested name.",
+      "issue": 4828
     }
   ]
 }

@@ -262,7 +262,6 @@
         "opencode-v2": "デバッグ情報を表示"
       },
       "deep-research": "質問に対して web 検索を展開し、出典を突き合わせて引用付きレポートを作成",
-      "design-login": "claude.ai アカウントで /design-sync のデザインシステムアクセスを認可",
       "design-sync": "リポジトリの React デザインシステムを Claude Design にアップロードし、実際のコンポーネントを使わせる",
       "desktop": "現在のセッションを Claude Code デスクトップアプリで継続",
       "fewer-permission-prompts": "履歴から読み取り専用の Bash / MCP 呼び出しを洗い出し、許可リストを .claude/settings.json に追加して権限プロンプトを削減",
@@ -465,7 +464,10 @@
       "codesearch": "ワークスペース内のコードを検索",
       "continue": "別のセッションに切り替え",
       "pair": "この OpenCode に別のデバイスをペアリング",
-      "project": "セッションまたはプロジェクトを開く",
+      "project": {
+        "opencode-v2": "セッションまたはプロジェクトを開く",
+        "claude": "このセッションの使用量レポートに使う claude.ai の Project を設定"
+      },
       "projects": "セッションまたはプロジェクトを開く",
       "q": "OpenCode V2 を終了",
       "stats": "使用量の統計を表示",
@@ -486,7 +488,10 @@
       "rc": "ローカルのバックグラウンドサーバーのリモート操作を管理",
       "access": "アカウントが参加している確認プログラム（Cyber Verification Program など）の読み取り専用リストを表示",
       "eval-builder": "過去のバグで /code-review を試し、結果から REVIEW.md を調整、または Claude Approvals のカスタム分類器を試験",
-      "dot": "Dot との会話を開く"
+      "dot": "Dot との会話を開く",
+      "notifications": "ログイン期限切れの予告やサインインが必要な MCP サーバーなど、このセッションの通知を一覧表示",
+      "tags": "このセッションの使用量レポートに付ける管理者設定のタグを最大 5 つまで選択",
+      "persistent": "persistent モードを有効化"
     }
   },
   "session": {
