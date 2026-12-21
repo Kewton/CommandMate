@@ -9,7 +9,8 @@
  * merged PRs, 44 of them (22.0%) left the final head's `pull_request` run in
  * flight at merge time, median 23.3 minutes past the merge, and the tail was far
  * worse: #2202..#2209 sat queued for 9-14 hours before somebody cancelled them
- * by hand. One such run is 12 jobs, 11 of them on our self-hosted runners.
+ * by hand. One such run was 12 jobs, 11 of them on our self-hosted runners (all of
+ * them are GitHub-hosted since #4691).
  * `.github/workflows/cancel-pr-runs-on-close.yml` stops them at merge/close.
  *
  * ## Why a test rather than a comment

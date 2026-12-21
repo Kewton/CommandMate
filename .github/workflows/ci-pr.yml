@@ -21,7 +21,7 @@ name: CI
 #   E2E Tests                             12    6.2m    16.2m    30
 #   E2E Tests (shard N/3)                  -       -        -    30
 #   E2E Tests (aggregate)                  -       -        -    10
-#   Unit Tests (shard N/4)                 -       -        -    30
+#   Unit Tests (shard N/12)                -       -        -    30
 #   Unit Tests (aggregate)                 -       -        -    10
 #   Build                                 12    2.3m     2.5m    10
 #   Integration Tests                     12    2.1m     2.4m    10
@@ -47,6 +47,17 @@ name: CI
 # aggregate job that the `main` branch protection requires. Before the split it
 # measured 12.3m median / 13.2m max (n=12, 2026-08-19) and 15.9-17.1m on the six
 # develop push runs before 2026-09-18. Fill the two rows above from post-split runs.
+#
+# [Issue #4691] Twelve shards since 2026-12-22 (`--shard=N/12`, about 290 files each). Over the 46
+# successful runs of 2026-12-19..21 the four shards took, median / max: 22.3 / 25.5, 23.9 / 27.6,
+# 20.9 / 23.7 and 25.0 / 27.8m against the cap of 30. vitest deals the files out by count, not by
+# duration, so the same shard was the longest every time.
+# Eight shards were tried first, on `ubuntu-24.04-arm`: 13.5-18.9m in trial run 49936367138
+# (attempt 1; four of the eight ended red) and 11.0-25.7m in run 50862104823 (one sample each).
+# In the second, shard 8/8 had drawn three heavy files: `machine-lock-owner-atomic-4288` (317s),
+# `send-fence-refusal-table-4534` (216s) and `up-ack-wait-4859` (115s). With the file times of
+# that run, the longest of twelve comes to 20.8m: a calculation, not a measurement. Dealing the
+# files out by duration is #4928.
 #
 # [Issue #4308] `E2E Tests` was split the same way: three matrix shards
 # (`npm run test:e2e -- --shard=N/3`, each booting its own dev webServer) plus
@@ -74,14 +85,42 @@ name: CI
 # under .github/workflows/ is added without a `timeout-minutes`.
 #
 # ---------------------------------------------------------------------------
+# [Issue #4691] RUNNERS
+# ---------------------------------------------------------------------------
+# Every job runs on GitHub's `ubuntu-24.04-arm`, fork PRs included.
+#
+# Never `ubuntu-24.04`: the self-hosted runners described below carry a label of
+# that very name, and GitHub hands a matching job to them. On PR #4927 (run
+# 50862104823) one took the container job and died with `docker: command not found`.
+#
+# Never `ubuntu-latest`: it is Ubuntu 26.04 now, which Playwright does not support,
+# so both E2E shards failed and two of the four unit shards ran into the 30m cap
+# (trial run 49825434984, #4853 / #4861).
+#
+# From #1863 until 2026-12-22 most jobs ran on self-hosted ARM64 runners instead
+# (fork PRs excepted). Those runners are containers on the maintainer's own Mac,
+# so CI and the local verification gates competed for the same CPUs, and the unit
+# shards crept up to their cap: 29:48 of 30:00 on PR #4922 (run 50832381437,
+# shard 4/4). How much of that was the competition was not isolated.
+#
+# tests/unit/scripts/orchestrate/unit-shards-4691.test.ts fails when a job asks for
+# anything but `ubuntu-24.04-arm`.
+#
+# ---------------------------------------------------------------------------
 # [Issue #2329] RUNNER-DEPENDENT CACHING
 # ---------------------------------------------------------------------------
+# Every job is GitHub-hosted now, so `cache:` below always resolves to `npm`. The
+# condition stays because it is right on either kind of runner; this is why.
+# On an empty string setup-node neither restores nor saves: its main.ts restores only
+# `if (cache && ...)`, and its post step saves nothing while the `CachePackageManager`
+# state is unset.
+#
 # The table above was measured on GitHub-hosted x64. After the move to
 # self-hosted ARM64 (#1863) `Setup Node.js` went from 0.08m to 0.77m in every one
 # of the seven jobs that install dependencies, while `Install dependencies`
-# barely moved (0.29m -> 0.22m). Two causes, same direction: the ARM64 image has
+# barely moved (0.29m -> 0.22m). Two causes, same direction: the ARM64 image had
 # no Node 22 toolcache (`Attempting to download 22...` instead of `Found in cache
-# @ /opt/hostedtoolcache/...`), and the 287 MB npm cache entry restores at
+# @ /opt/hostedtoolcache/...`), and the 287 MB npm cache entry restored at
 # ~8 MB/s there — about 36s — where the hosted images restore at 130-180 MB/s.
 #
 # Measured inside the runner image (`my-ephemeral-runner:latest`, 2026-09-05):
@@ -92,7 +131,7 @@ name: CI
 # than the install it was meant to accelerate.
 #
 # `cache:` is therefore conditioned on `runner.environment` at all seven sites:
-# `Setup Node.js` 0.77m -> under 0.2m per job, ~3.5 runner-minutes per run.
+# `Setup Node.js` 0.77m -> under 0.2m per job there, ~3.5 runner-minutes per run.
 # `setup-node` itself stays, because downloading Node is the cheap half.
 # `Cache Playwright browsers` in the E2E job is deliberately NOT changed; the
 # reason is at that step.
@@ -108,11 +147,12 @@ on:
     branches: [main, develop]
 
 # [Issue #2329] A push to a PR supersedes the run of its previous head, so cancel
-# the older run rather than let it hold self-hosted runners to a verdict nobody
-# will read. Measured over W35-W36: 32 of 285 PR runs (~11%, ~160 self-hosted
-# jobs a week) were still executing when their branch was pushed again, and W36
-# created 109 of its 228 runs within 10 minutes of the previous one — the queue
-# jams in bursts, which is exactly when a superseded run costs the most.
+# the older run rather than let it hold runners to a verdict nobody will read.
+# Measured over W35-W36, on the self-hosted runners of the time: 32 of 285 PR runs
+# (~11%, ~160 jobs a week) were still executing when their branch was pushed
+# again, and W36 created 109 of its 228 runs within 10 minutes of the previous
+# one — the queue jams in bursts, which is exactly when a superseded run costs
+# the most.
 #
 # Pushes to develop / main are NEVER cancelled. The post-merge run is the only
 # place two independently-green PRs are tested together, and that is where this
@@ -127,15 +167,8 @@ concurrency:
 jobs:
   claudemd-size:
     name: CLAUDE.md size check
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -153,9 +186,8 @@ jobs:
 
   orchestrate-size:
     name: orchestrate.md size check
-    # [self-hosted] See `claudemd-size` above: self-hosted, except for a pull
-    # request opened from a fork, which falls back to `ubuntu-latest`.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # same shape as claudemd-size (one stat of one file); floor of the policy
     steps:
       - name: Checkout
@@ -171,15 +203,8 @@ jobs:
 
   control-chars:
     name: Control character check
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -200,15 +225,8 @@ jobs:
 
   token-discipline:
     name: Token discipline (raw palette guard + token existence)
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.1m median / 0.2m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -237,15 +255,8 @@ jobs:
 
   route-exports:
     name: Route export guard
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.3s locally over 128 route entries; floor of the policy
     steps:
       - name: Checkout
@@ -274,19 +285,17 @@ jobs:
 
   legacy-tmux-readmode:
     name: Legacy tmux (<3.2) reading-mode no-op
-    # [self-hosted] DELIBERATE EXCEPTION: this job stays on `ubuntu-latest`.
-    # It is the only container job in the workflow (`container: node:18-bullseye`,
-    # because the point is a tmux older than the runner image ships), and the
-    # ephemeral self-hosted image has no Docker — the run failed at `Set up job`
-    # with `docker: command not found` before a single step executed
-    # (run 32339198148). Container support is a property of the runner image, not
-    # of this workflow, so the fix belongs there; until it exists this job cannot
-    # move.
-    runs-on: ubuntu-latest
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header. This is the
+    # only container job in the workflow (`container: node:18-bullseye`, because the
+    # point is a tmux older than the runner image ships), so it needs a runner with
+    # Docker. The self-hosted image has none: it failed at `Set up job` with
+    # `docker: command not found` (run 32339198148, and again in run 50862104823
+    # when the job asked for `ubuntu-24.04`).
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.5m median / 0.8m max (n=12); floor of the policy
     # Debian 11 ships tmux 3.1c — the newest tmux that still lacks display-popup,
     # so it is exactly the version a user most plausibly runs into. Using a
-    # container is what makes an old tmux available at all; ubuntu-latest has
+    # container is what makes an old tmux available at all; Ubuntu 24.04 has
     # 3.4+, where this job could never fail.
     container: node:18-bullseye
     steps:
@@ -362,15 +371,8 @@ jobs:
 
   lint:
     name: Lint
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.7m median / 0.9m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -380,14 +382,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
@@ -431,8 +428,8 @@ jobs:
       #     0.10.0 and is not even in `shellcheck --list-optional`, so
       #     `--include=SC2002` on 0.11.0 is also silent (measured).
       #
-      # `ubuntu-latest` — the fallback for fork PRs — is Ubuntu 24.04 and ships the
-      # same 0.9.0, so an existence check would have run 0.9.0 down every path. The
+      # Ubuntu 24.04, which this job runs on, packages that same 0.9.0, so an existence
+      # check would accept it wherever the image ships it. The
       # `--exclude` set stays {SC2086, SC2317, SC2116}: it is pinned by exact match
       # in tests/unit/guards/lint-sh-scope.test.ts and #2739 builds on that set, so
       # adding SC2002 would turn it into a version-difference absorber instead of a
@@ -470,7 +467,7 @@ jobs:
 
           if [ "$(installed)" != "$SHELLCHECK_VERSION" ]; then
             # koalaman publishes linux.x86_64 and linux.aarch64, which is exactly
-            # what `uname -m` reports on both runner flavours; the case is here so
+            # what `uname -m` reports on x64 and ARM64 runners; the case is here so
             # an unknown machine fails loudly instead of 404-ing on a guessed name.
             case "$(uname -m)" in
               x86_64 | amd64) arch=x86_64 ;;
@@ -483,8 +480,8 @@ jobs:
             curl -fsSL "$url" | tar -xJf - -C "$dir"
             sudo install -m 0755 "$dir/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
             rm -rf "$dir"
-            # `installed()` above already executed /usr/bin/shellcheck on
-            # ubuntu-latest, so bash has that path hashed; without this the checks
+            # `installed()` above already executed /usr/bin/shellcheck where
+            # the image ships one, so bash has that path hashed; without this the checks
             # below would keep measuring the 0.9.0 we just replaced.
             hash -r
           fi
@@ -497,15 +494,8 @@ jobs:
 
   type-check:
     name: Type Check
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 1.0m median / 1.1m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -515,14 +505,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
@@ -550,22 +535,16 @@ jobs:
         run: npx tsc --noEmit
 
   test-unit:
-    name: Unit Tests (shard ${{ matrix.shard }}/4)
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    name: Unit Tests (shard ${{ matrix.shard }}/12)
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     # [Issue #2638] 1 shard の見込みは 4〜5 分。実測前の暫定値（実測後に `max x 2, floor 10` で見直す）
     # [Issue #4624] 実測 17.7〜19.8 分で 20 分の時間切れが 2 回。人の決定で 30（E2E と同じ）
+    # [Issue #4691] 4 本の最長が 27.8 分（run 50814013602）まで延び、8 本でも 1 本が 25.7 分（run 50862104823）だったので 12 本に分けた。上限は 30 のまま
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -575,14 +554,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
@@ -607,18 +581,18 @@ jobs:
         run: npm ci --no-audit
 
       - name: Run unit tests
-        run: npm run test:unit -- --shard=${{ matrix.shard }}/4
+        run: npm run test:unit -- --shard=${{ matrix.shard }}/12
         env:
           CI: 'true'
           NODE_OPTIONS: '--max-old-space-size=6144'
 
   test-unit-result:
     name: Unit Tests
-    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、4 本の shard の結果から 1 つにまとめて報告する。
-    # checkout も npm ci もしないので、self-hosted の枠を使わずに GitHub-hosted で走らせる。
+    # [Issue #2638] main のブランチ保護の必須チェック `Unit Tests` を、12 本の shard の結果から 1 つにまとめて報告する。
+    # checkout も npm ci もしない。
     needs: test-unit
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: Require every shard to pass
@@ -630,15 +604,8 @@ jobs:
 
   test-integration:
     name: Integration Tests
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 2.1m median / 2.4m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -648,14 +615,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
@@ -693,15 +655,8 @@ jobs:
 
   test-e2e:
     name: E2E Tests (shard ${{ matrix.shard }}/3)
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     # [Issue #4308] Three shards, each with its OWN dev webServer. One server for the whole suite
     # peaked at 6462MB of an 8240MB heap (78.4%, develop push run 43440870882), and the peak sat
     # at the end of the run: dev-mode compiles accumulate. Splitting the suite divides the routes
@@ -727,14 +682,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
@@ -821,15 +771,10 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Playwright (resolved): $VERSION"
 
-      # [Issue #2329] Left ON, self-hosted included, even though this restore
-      # measures 0.73m there — the same GitHub cache service that made the npm
-      # cache a net loss on those runners. The npm case was decided by measuring
-      # the ALTERNATIVE (a cold `npm ci` inside the runner image), and the
-      # equivalent number here — `npx playwright install chromium` from
-      # cdn.playwright.dev on an ARM64 runner — has not been taken. Every browser
-      # timing in the block above is GitHub-hosted x64, so it does not answer the
-      # question. Take that measurement before putting this step behind the same
-      # `runner.environment` condition.
+      # [Issue #2329] Unconditional, unlike the npm cache: on GitHub's runners it is
+      # free. On the self-hosted runners it measured 0.73m, and the alternative
+      # (`npx playwright install chromium` on ARM64) was never timed; take that
+      # number before putting this step behind `runner.environment`.
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@v4
@@ -841,10 +786,10 @@ jobs:
           # Deliberately no `restore-keys`: a partial-key fallback is precisely
           # how a job ends up running last version's browser. Miss on a bump.
           # `runner.arch` is part of the key because the browser build is
-          # architecture-specific and `runner.os` is `Linux` on both the x64
-          # GitHub-hosted image and the ARM64 self-hosted runners. Without it a
-          # fork PR on x64 and a branch PR on ARM64 share one cache entry, and
-          # whichever lost the race hands the suite a chromium it cannot exec.
+          # architecture-specific and `runner.os` is `Linux` on x64 and ARM64
+          # alike. Without it runners of two architectures (as before #4691) share
+          # one cache entry, and whichever lost the race hands the suite a chromium
+          # it cannot exec.
           key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ steps.playwright.outputs.version }}
 
       - name: Install Playwright system dependencies
@@ -874,7 +819,7 @@ jobs:
         # orange tick nobody reads.
         if: steps.playwright-deps.outcome != 'success'
         run: |
-          echo "::warning title=Playwright system dependencies skipped::The system-dependency step did not finish inside its 6-minute budget (Issue #1844). On ubuntu-latest it only adds font packages, so the suite still runs; failure screenshots may render CJK glyphs as tofu."
+          echo "::warning title=Playwright system dependencies skipped::The system-dependency step did not finish inside its 6-minute budget (Issue #1844). On Ubuntu 24.04 it only adds font packages, so the suite still runs; failure screenshots may render CJK glyphs as tofu."
 
       - name: Install Playwright browser
         # Skipped outright on a cache hit, so a hit fetches nothing from
@@ -942,10 +887,10 @@ jobs:
   test-e2e-result:
     name: E2E Tests
     # [Issue #4308] main のブランチ保護の必須チェック `E2E Tests` を、3 本の shard の結果から 1 つにまとめて報告する。
-    # `Unit Tests` の集約と同じ形。checkout も npm ci もしないので、self-hosted の枠を使わずに GitHub-hosted で走らせる。
+    # `Unit Tests` の集約と同じ形。checkout も npm ci もしない。
     needs: test-e2e
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: Require every shard to pass
@@ -957,15 +902,8 @@ jobs:
 
   build:
     name: Build
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 2.3m median / 2.5m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -975,14 +913,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies
@@ -1022,15 +955,8 @@ jobs:
 
   security-audit:
     name: Security Audit
-    # [self-hosted] This repository's ephemeral self-hosted runners (labels:
-    # self-hosted, Linux, ARM64, ubuntu-24.04), EXCEPT for a pull request opened
-    # from a fork, which falls back to `ubuntu-latest`. CommandMate is public, so
-    # a fork PR is code written by someone else; the runners are ephemeral and
-    # keep nothing between jobs, but the job still executes on hardware we own.
-    # The fallback keeps the full CI verdict on outside contributions without
-    # ever running them on our machines. See the identical change in
-    # Kewton/commandmate-skills#226.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    # GitHub-hosted, like every job here: see `RUNNERS` in the header.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10 # measured 0.5m median / 0.8m max (n=12); floor of the policy
     steps:
       - name: Checkout
@@ -1040,14 +966,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          # [Issue #2329] npm cache only where restoring it is faster than not
-          # restoring it. On the self-hosted runners the 287 MB entry comes back
-          # at ~8 MB/s (36s), longer than the whole cold `npm ci` below (27s
-          # measured in the runner image); GitHub-hosted runners restore at
-          # 130-180 MB/s, so fork PRs — which fall back to `ubuntu-latest` —
-          # keep it. An empty string makes setup-node skip the restore AND the
-          # post-job save (`if (cache && ...)` in its main.ts, and an unset
-          # `CachePackageManager` state in its post step). See the header.
+          # [Issue #2329] `npm` on GitHub's runners, which is where this job runs.
+          # On a self-hosted one the empty string makes setup-node skip the restore
+          # AND the post-job save. See `RUNNER-DEPENDENT CACHING` in the header.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
 
       - name: Install dependencies

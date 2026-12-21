@@ -261,20 +261,42 @@ const CODEX_RULE = /^\u2500{8,}$/;
 /** How many footer rows may sit under the composer's closing rule (two measured, plus one). */
 const CODEX_RULE_FOOTER_MAX_ROWS = 3;
 
+/**
+ * How many rows under the closing rule still confirm the box (Issue #4839).
+ *
+ * - `'wrapped-footer'` (what a caller gets by naming none): three rows of anything,
+ *   or any number, with no upper limit, that are codex's footer
+ *   ({@link isCodexFooterRows}): a status bar wrapped by a narrow pane.
+ * - `'three-rows'`: three rows and no more. Only the state side asks for it
+ *   (`tools/codex/live-region.ts`), until #4839 PR-3 changes what it answers there.
+ */
+export type CodexFooterLimit = 'wrapped-footer' | 'three-rows';
+
+/** One key hint of codex's footer, whole: a key of up to 12 code points without a blank, then what it does. */
+const CODEX_FOOTER_HINT = /^\S{1,12} (?:for agents|for shortcuts|to interrupt|twice to interrupt|to queue|to queue message)$/u;
+
+/** The escape sequences `capture-pane -e` writes: an SGR, or an OSC (a hyperlink) with its end. */
+const CAPTURE_ESCAPES = /\x1b(?:\[([\d;:]*)m|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+
 /** Whether a raw pane row is one of the rules around codex's composer (Issue #4837). */
 export function isCodexRuleRow(line: string | undefined): boolean {
   return line !== undefined && CODEX_RULE.test(stripAnsi(line).trimEnd());
 }
 
 /**
- * How a rule row is drawn: its colour, or `dim`, or null for neither.
- * `capture-pane -e` carries SGR over line ends, so the state is read from the
- * nearest row above that resets every attribute, whatever came before it, or from
- * the top of the capture when there is none.
+ * The row to scan from for the attributes `row` starts with. `capture-pane -e`
+ * carries SGR over line ends, so it is the nearest row above that resets every
+ * attribute, whatever came before it, or the top of the capture when there is none.
  */
-function ruleInk(rows: string[], row: number): string | null {
+function attributeScanStart(rows: string[], row: number): number {
   let from = Math.max(row - 1, 0);
   while (from > 0 && !rows[from].includes('\x1b[0m') && !rows[from].includes('\x1b[m')) from--;
+  return from;
+}
+
+/** How a rule row is drawn: its colour, or `dim`, or null for neither. */
+function ruleInk(rows: string[], row: number): string | null {
+  const from = attributeScanStart(rows, row);
   const last = scanAttributedChars(rows.slice(from, row + 1).join('\n')).filter((c) => c.ch === '\u2500').at(-1);
   return last?.fg ?? (last?.dim ? 'dim' : null);
 }
@@ -291,6 +313,73 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
   if (width(opening) !== width(closing)) return false;
   const ink = ruleInk(rows, opening);
   return ink !== null && ink === ruleInk(rows, closing);
+}
+
+/**
+ * Whether every escape sequence of one raw row is whole, and every colour in it
+ * (38 / 48 / 58) has all its parts, each 0-255 (Issue #4839). {@link applySgr} takes
+ * a colour as it comes; as the proof that a row is a status bar it has to be one.
+ */
+function hasWholeEscapes(row: string): boolean {
+  if (row.replace(CAPTURE_ESCAPES, '').includes('\x1b')) return false;
+  for (const [, params] of row.matchAll(CAPTURE_ESCAPES)) {
+    const parts = (params ?? '').split(';');
+    for (let i = 0; i < parts.length; i++) {
+      if (!/^(?:38|48|58)(?::|$)/.test(parts[i])) continue;
+      const count = parts[i + 1] === '5' ? 1 : parts[i + 1] === '2' ? 3 : 0;
+      const values = parts.slice(i + 2, i + 2 + count);
+      if (count === 0 || values.length < count) return false;
+      if (!values.every((value) => /^\d{1,3}$/.test(value) && Number(value) <= 255)) return false;
+      i += 1 + count;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether every row under the closing rule, down to `end`, is codex's own footer
+ * (Issue #4839). The row right under the rule has to be a status bar; the ones below
+ * it, a status bar or key hints:
+ *
+ *  - it starts with two blanks and every character but blanks and `\u00B7` has a
+ *    colour (a status bar). Dim is not a colour, and neither is the closing rule's
+ *    own: `capture-pane -e` carries that one into the rows below until it is reset.
+ *    A row of `\u00B7` alone has no coloured character and is not one;
+ *  - its whole text is key hints ({@link CODEX_FOOTER_HINT}) joined by ` \u00B7 `.
+ *
+ * A row whose first drawn character is `\u203A` never is, however it is drawn: a sent
+ * message is dim, so {@link isCodexComposerRow} does not stop at it. Nor is anything
+ * when an escape sequence in the rows read is not whole ({@link hasWholeEscapes}).
+ *
+ * The first row is held to more because a draft may be what is under the rule: with an
+ * old, empty box left above and nothing of the box in use drawn but its text, that text
+ * would read as the old box's footer. Typed text has no colour.
+ *
+ * Limits: any other text drawn in colour throughout reads as a status bar, a paste token
+ * at the head of such a draft included; and a status bar without its colours (the pane
+ * lost the focus, colours turned off) is refused.
+ */
+function isCodexFooterRows(rows: string[], closing: number, end: number): boolean {
+  const ink = ruleInk(rows, closing);
+  const from = attributeScanStart(rows, closing);
+  if (!rows.slice(from, end + 1).every(hasWholeEscapes)) return false;
+  // Row by row, each scanned from the attributes the row before it left.
+  let state = NO_ATTRIBUTES;
+  for (let i = from; i <= end; i++) {
+    const chars = scanAttributedChars(`${rows[i]}\n`, state);
+    state = chars[chars.length - 1];
+    if (i > closing && !isCodexFooterRow(chars.slice(0, -1), ink, i > closing + 1)) return false;
+  }
+  return true;
+}
+
+/** {@link isCodexFooterRows} for one row: `ruleColour` is the closing rule's, `hints` whether key hints will do. */
+function isCodexFooterRow(chars: AttributedChar[], ruleColour: string | null, hints: boolean): boolean {
+  const text = chars.map((c) => c.ch).join('');
+  if (text.trimStart().startsWith(CODEX_PROMPT_GLYPH)) return false;
+  if (hints && text.trim().split(' \u00B7 ').every((part) => CODEX_FOOTER_HINT.test(part))) return true;
+  const inked = chars.filter((c) => c.ch.trim() !== '' && c.ch !== '\u00B7');
+  return text.startsWith('  ') && inked.length > 0 && inked.every((c) => !c.dim && c.fg !== null && c.fg !== ruleColour);
 }
 
 /**
@@ -313,10 +402,12 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
  *
  * The closing rule is the BOTTOM-MOST rule of the frame's last block, with at
  * most {@link CODEX_RULE_FOOTER_MAX_ROWS} rows under it and no `\u203A` row among
- * them. Not the first rule under the `\u203A` row: a typed row of `\u2500` would
- * then close the box early and the text under it would read as an empty
- * composer, which the next send splices into (#1880). For the same reason it
- * must pair with the opening rule ({@link isCodexRulePair}), so that a typed row is
+ * them. A pane narrow enough to wrap the status bar has more (0.179.0, 24 and 30
+ * columns: four); then, however many, they must all be its footer
+ * ({@link isCodexFooterRows}, Issue #4839). Not the first rule under the
+ * `\u203A` row: a typed row of `\u2500` would then close the box early and the
+ * text under it would read as an empty composer, which the next send splices into
+ * (#1880). For the same reason it must pair with the opening rule ({@link isCodexRulePair}), so that a typed row is
  * not taken for either rule, also on a frame where the closing one is not drawn (yet).
  *
  * What the readers below hold to, on a frame with a live `\u203A` row directly under a
@@ -329,20 +420,41 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
  *
  * @param rows - Captured pane lines, ANSI intact, down to the bottom of the frame
  * @param firstRow - Index of the composer's `\u203A` row
+ * @param footerLimit - See {@link CodexFooterLimit}; left out by every reader of the send
+ * @param climb - Kept by a caller that asks for several `firstRow`s of one frame: the way up
+ *   from the bottom is the same for all of them, and is as long as the footer
  * @returns The closing rule's index, or -1 when the row above `firstRow` is not a
  *   rule or no rule closes the box — the callers then read on to the end of the
  *   frame when the row above is a rule, and as without rules when it is not
  */
-export function findCodexRuleClosingRow(rows: string[], firstRow: number): number {
+export function findCodexRuleClosingRow(
+  rows: string[],
+  firstRow: number,
+  footerLimit: CodexFooterLimit = 'wrapped-footer',
+  climb: { rule?: number } = {}
+): number {
   const opening = rows[firstRow - 1];
   if (!isCodexRuleRow(opening)) return -1;
+  climb.rule ??= climbToCodexRule(rows, footerLimit);
+  return climb.rule > firstRow && isCodexRulePair(rows, firstRow - 1, climb.rule) ? climb.rule : -1;
+}
+
+/**
+ * The rule reached from the bottom of the frame over nothing but footer rows
+ * ({@link CodexFooterLimit}), or -1. A blank row, a composer row and the top of the
+ * frame end the climb.
+ */
+function climbToCodexRule(rows: string[], footerLimit: CodexFooterLimit): number {
   let end = rows.length - 1;
   while (end >= 0 && isBlankRow(rows[end])) end--;
-  for (let i = end; i > firstRow && end - i <= CODEX_RULE_FOOTER_MAX_ROWS; i--) {
-    if (isCodexRuleRow(rows[i])) {
-      return isCodexRulePair(rows, firstRow - 1, i) ? i : -1;
+  const maxRows = footerLimit === 'three-rows' ? CODEX_RULE_FOOTER_MAX_ROWS : Infinity;
+  for (let i = end; i >= 0 && end - i <= maxRows; i--) {
+    // `includes` first: the climb may be as long as the frame.
+    if (rows[i].includes('\u2500') && isCodexRuleRow(rows[i])) {
+      return end - i <= CODEX_RULE_FOOTER_MAX_ROWS || isCodexFooterRows(rows, i, end) ? i : -1;
     }
-    if (isBlankRow(rows[i]) || isCodexComposerRow(rows[i])) return -1;
+    if (isBlankRow(rows[i])) return -1;
+    if (rows[i].includes(CODEX_PROMPT_GLYPH) && isCodexComposerRow(rows[i])) return -1;
   }
   return -1;
 }
@@ -522,17 +634,22 @@ export function codexDialogBelow(rows: string[], row: number): boolean {
  * the row it took is the composer instead, read to the end of the frame.
  *
  * @param lines - Captured pane lines, ANSI-bearing; trailing blank rows are tolerated
+ * @param footerLimit - See {@link CodexFooterLimit}; left out by every reader of the send
  * @returns The composer's row span, or null when no composer is on screen
  */
-export function findCodexInputBox(lines: string[]): CodexInputBox | null {
+export function findCodexInputBox(
+  lines: string[],
+  footerLimit: CodexFooterLimit = 'wrapped-footer'
+): CodexInputBox | null {
   // The bottom-most live row under a rule whose closing rule is not confirmed.
   let unclosed = -1;
+  const climb = {};
   let blocks = 0;
   for (let first = lines.length - 1; first > 0; first--) {
     if (isBlankRow(lines[first])) continue;
     if (isBlankRow(lines[first + 1]) && ++blocks > CODEX_TRAILING_BLOCK_SCAN) break;
     if (!isCodexRuledComposerRow(lines, first)) continue;
-    const closing = findCodexRuleClosingRow(lines, first);
+    const closing = findCodexRuleClosingRow(lines, first, footerLimit, climb);
     if (closing >= 0) return { firstRow: first, lastRow: Math.min(closing - 1, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
     if (unclosed < 0) unclosed = first;
   }
@@ -543,7 +660,7 @@ export function findCodexInputBox(lines: string[]): CodexInputBox | null {
   const block = findCodexBlockBox(lines);
   for (let first = (block?.firstRow ?? unclosed) - 1; first > 0; first--) {
     if (!isCodexRuledComposerRow(lines, first)) continue;
-    const closing = findCodexRuleClosingRow(lines, first);
+    const closing = findCodexRuleClosingRow(lines, first, footerLimit, climb);
     let end = closing >= 0 ? closing - 1 : lines.length - 1;
     while (end > first && isBlankRow(lines[end])) end--;
     return { firstRow: first, lastRow: Math.min(end, first + CODEX_INPUT_BOX_MAX_ROWS - 1) };
@@ -610,6 +727,8 @@ interface SgrState {
   fg: string | null;
 }
 
+const NO_ATTRIBUTES: SgrState = { dim: false, bold: false, fg: null };
+
 /**
  * Apply one SGR parameter list to the running attribute state.
  *
@@ -653,10 +772,12 @@ function applySgr(params: string, state: SgrState): SgrState {
  * attribute state when it ends in `m` and is otherwise skipped, and OSC
  * (`ESC]…BEL` or `ESC]…ESC\`, which tmux emits for hyperlinks in the status bar)
  * is skipped whole.
+ *
+ * @param from - The attributes `line` starts with, when a row before it left some
  */
-function scanAttributedChars(line: string): AttributedChar[] {
+function scanAttributedChars(line: string, from: SgrState = NO_ATTRIBUTES): AttributedChar[] {
   const out: AttributedChar[] = [];
-  let state: SgrState = { dim: false, bold: false, fg: null };
+  let state = from;
   let i = 0;
   while (i < line.length) {
     const ch = line[i];
