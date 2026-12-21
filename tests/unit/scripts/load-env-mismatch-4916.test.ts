@@ -15,6 +15,7 @@
  * @vitest-environment node
  */
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -478,6 +479,105 @@ function workspaceSnapshot(sandbox: Sandbox): { pid: FileSnapshot; log: FileSnap
   };
 }
 
+const ROTATE_LOG_BYTES = 11 * 1024 * 1024;
+
+function writeRotatingLogs(sandbox: Sandbox): void {
+  const logFile = path.join(sandbox.project, 'logs/server.log');
+  const fd = fs.openSync(logFile, 'w');
+  fs.writeSync(fd, 'BIG_LOG_HEAD\n');
+  fs.ftruncateSync(fd, ROTATE_LOG_BYTES);
+  fs.closeSync(fd);
+  fs.chmodSync(logFile, 0o600);
+  fs.writeFileSync(path.join(sandbox.project, 'logs/server.log.1'), 'GEN1_SENTINEL\n', { mode: 0o600 });
+}
+
+function logFileDigest(file: string): { exists: boolean; size?: number; mode?: number; sha256?: string } {
+  if (!fs.existsSync(file)) return { exists: false };
+  const data = fs.readFileSync(file);
+  return {
+    exists: true,
+    size: data.length,
+    mode: fs.statSync(file).mode,
+    sha256: createHash('sha256').update(data).digest('hex'),
+  };
+}
+
+function rotationSnapshot(sandbox: Sandbox): {
+  entries: string[];
+  log: ReturnType<typeof logFileDigest>;
+  gen1: ReturnType<typeof logFileDigest>;
+} {
+  const logs = path.join(sandbox.project, 'logs');
+  return {
+    entries: fs.readdirSync(logs).sort(),
+    log: logFileDigest(path.join(logs, 'server.log')),
+    gen1: logFileDigest(path.join(logs, 'server.log.1')),
+  };
+}
+
+function nodePathResolved(projectDir: string, value: string): string {
+  const resolved = path.resolve(projectDir, value);
+  let prefix = resolved;
+  const tail: string[] = [];
+  while (prefix !== path.dirname(prefix) && !fs.existsSync(prefix)) {
+    tail.unshift(path.basename(prefix));
+    prefix = path.dirname(prefix);
+  }
+  const real = fs.realpathSync(prefix);
+  return tail.length > 0 ? path.join(real, ...tail) : real;
+}
+
+function prepareNodePathSandbox(): Sandbox {
+  const sandbox = createSandbox();
+  fs.mkdirSync(path.join(sandbox.project, 'work'), { recursive: true });
+  fs.mkdirSync(path.join(sandbox.project, 'work # backup'), { recursive: true });
+  fs.mkdirSync(path.join(sandbox.project, 'exists'), { recursive: true });
+  fs.mkdirSync(path.join(sandbox.project, 'x'), { recursive: true });
+  fs.mkdirSync(path.join(sandbox.project, '".', 'x"'), { recursive: true });
+  const neighbor = path.join(sandbox.root, 'neighbor');
+  fs.mkdirSync(path.join(neighbor, 'nested', 'work'), { recursive: true });
+  fs.mkdirSync(path.join(neighbor, 'work'), { recursive: true });
+  fs.symlinkSync('../neighbor/nested', path.join(sandbox.project, 'link'), 'dir');
+  return sandbox;
+}
+
+async function compareNodePathRow(
+  sandbox: Sandbox,
+  key: 'CM_DB_PATH' | 'CM_ROOT_DIR',
+  inheritedValue: string,
+  dotenvValue: string,
+  expectedSame: boolean,
+): Promise<void> {
+  const sameByNode =
+    nodePathResolved(sandbox.project, inheritedValue) ===
+    nodePathResolved(sandbox.project, dotenvValue);
+  expect(sameByNode, `Node path.resolve agreement for ${key}`).toBe(expectedSame);
+  const otherKey = key === 'CM_DB_PATH' ? 'CM_ROOT_DIR' : 'CM_DB_PATH';
+  const otherValue = otherKey === 'CM_ROOT_DIR' ? './repos' : './data/test.db';
+  writeEnv(
+    sandbox,
+    [
+      `CM_PORT=${sandbox.envPort}`,
+      `${key}=${dotenvValue}`,
+      `${otherKey}=${otherValue}`,
+      `CM_AUTH_TOKEN_HASH=${SECRET}`,
+      '',
+    ].join('\n'),
+  );
+  const spec = STOP_SIDE_SPECS[0];
+  const run = runScript(sandbox, spec.script, {
+    extraEnv: {
+      [key]: inheritedValue,
+      ...successExtras(sandbox, sandbox.envPort, expectedSame),
+    },
+  });
+  if (expectedSame) {
+    await assertSuccess(sandbox, spec, run, { expectedStderr: '', port: sandbox.envPort });
+  } else {
+    assertFailure(sandbox, run, [key], { forbidden: [SECRET] });
+  }
+}
+
 // =============================================================================
 // Expected wording
 // =============================================================================
@@ -645,9 +745,7 @@ const STOP_SIDE_SPECS: readonly ScriptSpec[] = [
   },
 ];
 
-const FAILURE_STDOUT: Partial<Record<ScriptId, string>> = {
-  'restart-nobuild.sh': '=== Restarting CommandMate (no build) ===\n',
-};
+const FAILURE_STDOUT: Partial<Record<ScriptId, string>> = {};
 
 function lsofLine(port: number): string {
   return `lsof -nP -iTCP:${port} -sTCP:LISTEN -t`;
@@ -687,9 +785,19 @@ function startedPidSet(pid: number | undefined): number {
   return pid;
 }
 
-function expectedSuccessStdout(spec: ScriptSpec, sandbox: Sandbox, port: number, startedPid?: number): string {
+function expectedSuccessStdout(
+  spec: ScriptSpec,
+  sandbox: Sandbox,
+  port: number,
+  startedPid?: number,
+  rotationMb?: number,
+): string {
   const logFile = path.join(sandbox.project, 'logs/server.log');
   const pidFile = path.join(sandbox.project, 'logs/server.pid');
+  const rotationPrefix =
+    rotationMb === undefined
+      ? ''
+      : `=== Rotating log file (${rotationMb}MB > 10MB) ===\nLog rotated: ${logFile} -> ${logFile}.1\n`;
   switch (spec.id) {
     case 'stop.sh':
       return `Stopping CommandMate...\nStopping process(es) listening on port ${port}:\n${targetLine(sandbox)}\n✓ Application stopped\n`;
@@ -705,43 +813,55 @@ function expectedSuccessStdout(spec: ScriptSpec, sandbox: Sandbox, port: number,
         '',
       ].join('\n');
     case 'start.sh --daemon':
-      return [
-        'Starting CommandMate...',
-        '=== Starting in daemon mode (no build) ===',
-        `✓ Server started successfully (PID: ${startedPidSet(startedPid)})`,
-        `  Port:     ${port}`,
-        `  Log file: ${logFile}`,
-        `  PID file: ${pidFile}`,
-        '',
-        `To view logs:  tail -f ${logFile}`,
-        'To stop:       ./scripts/stop-server.sh',
-        '',
-      ].join('\n');
+      return (
+        [
+          'Starting CommandMate...',
+          '=== Starting in daemon mode (no build) ===',
+          '',
+        ].join('\n') +
+        rotationPrefix +
+        [
+          `✓ Server started successfully (PID: ${startedPidSet(startedPid)})`,
+          `  Port:     ${port}`,
+          `  Log file: ${logFile}`,
+          `  PID file: ${pidFile}`,
+          '',
+          `To view logs:  tail -f ${logFile}`,
+          'To stop:       ./scripts/stop-server.sh',
+          '',
+        ].join('\n')
+      );
     case 'build-and-start.sh foreground':
-      return [
-        '=== Initializing database ===',
-        '',
-        '=== Building application ===',
-        '',
-        '=== Starting production server ===',
-        '',
-      ].join('\n');
+      return (
+        rotationPrefix +
+        [
+          '=== Initializing database ===',
+          '',
+          '=== Building application ===',
+          '',
+          '=== Starting production server ===',
+          '',
+        ].join('\n')
+      );
     case 'build-and-start.sh --daemon':
-      return [
-        '=== Initializing database ===',
-        '',
-        '=== Starting in daemon mode ===',
-        '=== Building application ===',
-        '',
-        '=== Starting production server in background ===',
-        `✓ Server started successfully (PID: ${startedPidSet(startedPid)})`,
-        `  Log file: ${logFile}`,
-        `  PID file: ${pidFile}`,
-        '',
-        `To view logs:  tail -f ${logFile}`,
-        'To stop:       ./scripts/stop-server.sh',
-        '',
-      ].join('\n');
+      return (
+        rotationPrefix +
+        [
+          '=== Initializing database ===',
+          '',
+          '=== Starting in daemon mode ===',
+          '=== Building application ===',
+          '',
+          '=== Starting production server in background ===',
+          `✓ Server started successfully (PID: ${startedPidSet(startedPid)})`,
+          `  Log file: ${logFile}`,
+          `  PID file: ${pidFile}`,
+          '',
+          `To view logs:  tail -f ${logFile}`,
+          'To stop:       ./scripts/stop-server.sh',
+          '',
+        ].join('\n')
+      );
     case 'restart-nobuild.sh':
       return (
         '=== Restarting CommandMate (no build) ===\n' +
@@ -810,7 +930,12 @@ async function assertSuccess(
   sandbox: Sandbox,
   spec: ScriptSpec,
   run: RunResult,
-  options: { expectedStderr: string; port: number; snapshot?: { pid: FileSnapshot; log: FileSnapshot } },
+  options: {
+    expectedStderr: string;
+    port: number;
+    snapshot?: { pid: FileSnapshot; log: FileSnapshot };
+    rotationMb?: number;
+  },
 ): Promise<void> {
   expect(run.result.status, run.result.stderr).toBe(0);
   expect(run.result.stderr).toBe(options.expectedStderr);
@@ -826,7 +951,9 @@ async function assertSuccess(
     expect(fs.existsSync(pidFile)).toBe(false);
   }
 
-  expect(run.result.stdout).toBe(expectedSuccessStdout(spec, sandbox, options.port, startedPid));
+  expect(run.result.stdout).toBe(
+    expectedSuccessStdout(spec, sandbox, options.port, startedPid, options.rotationMb),
+  );
   expectCallsInEmittedOrder(
     spec,
     readCalls(sandbox),
@@ -899,22 +1026,35 @@ export function auditLoadEnvConsumers(scriptsRoot: string): {
   const violations: string[] = [];
   for (const full of listShellFiles(scriptsRoot)) {
     const relative = path.relative(scriptsRoot, full).split(path.sep).join('/');
-    const lines = fs.readFileSync(full, 'utf8').split('\n');
-    lines.forEach((line, index) => {
-      const trimmed = line.trim();
+    const rawLines = fs.readFileSync(full, 'utf8').split('\n');
+    const logicalLines: Array<{ line: number; text: string }> = [];
+    let buffer = '';
+    let bufferStart = 1;
+    rawLines.forEach((raw, index) => {
+      if (buffer === '') bufferStart = index + 1;
+      if (/\\\s*$/.test(raw)) {
+        buffer += `${raw.replace(/\\\s*$/, ' ')} `;
+        return;
+      }
+      logicalLines.push({ line: bufferStart, text: buffer + raw });
+      buffer = '';
+    });
+    if (buffer !== '') logicalLines.push({ line: bufferStart, text: buffer });
+    logicalLines.forEach(({ line, text }) => {
+      const trimmed = text.trim();
       if (trimmed === '' || trimmed.startsWith('#')) return;
       if (!trimmed.includes('load-env.sh')) return;
       if (!/(^|[;&|]\s*)(source|\.)\s+/.test(trimmed)) return;
       let guard: LoadEnvConsumer['guard'] = 'none';
       if (/\|\|\s*exit\s+1\s*$/.test(trimmed)) guard = 'exit';
       else if (/\|\|\s*echo\s+["']WARNING:/.test(trimmed) && />&2\s*$/.test(trimmed)) guard = 'warning';
-      consumers.push({ file: relative, line: index + 1, guard });
+      consumers.push({ file: relative, line, guard });
       if (guard === 'none') {
-        violations.push(`${relative}:${index + 1} sources load-env.sh without a guard`);
+        violations.push(`${relative}:${line} sources load-env.sh without a guard`);
       } else if (guard === 'warning' && relative !== 'status.sh' && relative !== 'health-check.sh') {
-        violations.push(`${relative}:${index + 1} uses a warning-only guard outside status.sh / health-check.sh`);
+        violations.push(`${relative}:${line} uses a warning-only guard outside status.sh / health-check.sh`);
       } else if (guard === 'exit' && (relative === 'status.sh' || relative === 'health-check.sh')) {
-        violations.push(`${relative}:${index + 1} exits instead of warning`);
+        violations.push(`${relative}:${line} exits instead of warning`);
       }
     });
   }
@@ -928,6 +1068,7 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
     expect(audit.consumers.map((c) => `${c.file}:${c.guard}`)).toEqual([
       'build-and-start.sh:exit',
       'health-check.sh:warning',
+      'restart-nobuild.sh:exit',
       'start.sh:exit',
       'status.sh:warning',
       'stop-server.sh:exit',
@@ -943,6 +1084,16 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
     );
     const audit = auditLoadEnvConsumers(dir);
     expect(audit.violations).toEqual(['unguarded.sh:3 sources load-env.sh without a guard']);
+  });
+
+  it('goes red for an unguarded source continued across lines (same function)', () => {
+    const dir = makeTempDir('cm-4916-audit-continued-');
+    fs.writeFileSync(
+      path.join(dir, 'continued.sh'),
+      ['#!/bin/bash', 'source \\', '  "$SCRIPT_DIR/load-env.sh"', ''].join('\n'),
+    );
+    const audit = auditLoadEnvConsumers(dir);
+    expect(audit.violations).toEqual(['continued.sh:2 sources load-env.sh without a guard']);
   });
 
   it('accepts the two guarded forms in the fake directory (negative control)', () => {
@@ -968,12 +1119,7 @@ describe('Issue #4916 I7: every source of load-env.sh carries its guard', () => 
 describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_DIR mismatches', () => {
   for (const spec of STOP_SIDE_SPECS) {
     describe(spec.id, () => {
-      const failureCommandOf = (sandbox: Sandbox): string =>
-        quotedCommand(
-          spec.id === 'restart-nobuild.sh'
-            ? [path.join(sandbox.project, 'scripts/stop-server.sh')]
-            : [spec.script, ...spec.args],
-        );
+      const failureCommandOf = (): string => quotedCommand([spec.script, ...spec.args]);
 
       it('fails on CM_DB_PATH mismatch before stopping or building', () => {
         const sandbox = createSandbox({ withPidFile: true });
@@ -986,7 +1132,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         expect(run.command).toBe([spec.script, ...spec.args].join(' '));
         assertFailure(sandbox, run, ['CM_DB_PATH'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(sandbox),
+          failureCommand: failureCommandOf(),
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite', '/dotenv/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1002,7 +1148,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_ROOT_DIR'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(sandbox),
+          failureCommand: failureCommandOf(),
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/root', '/dotenv/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1018,7 +1164,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_DB_PATH', 'CM_ROOT_DIR'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(sandbox),
+          failureCommand: failureCommandOf(),
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite', '/inherited/root'],
         });
         expect(workspaceSnapshot(sandbox)).toEqual(before);
@@ -1033,11 +1179,11 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
           extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
         });
         expect(run.result.stderr).toContain(
-          `HINT: If CM_PORT was inherited too: env -u CM_DB_PATH -u CM_PORT ${failureCommandOf(sandbox)}`,
+          `HINT: If CM_PORT was inherited too: env -u CM_DB_PATH -u CM_PORT ${failureCommandOf()}`,
         );
         assertFailure(sandbox, run, ['CM_DB_PATH'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(sandbox),
+          failureCommand: failureCommandOf(),
           portChoice: { value: String(sandbox.otherPort), numeric: true },
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite'],
         });
@@ -1054,7 +1200,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_DB_PATH'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(sandbox),
+          failureCommand: failureCommandOf(),
           portChoice: { value: String(sandbox.otherPort), numeric: true },
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite', '/dotenv/root'],
         });
@@ -1071,7 +1217,7 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         assertFailure(sandbox, run, ['CM_ROOT_DIR'], {
           stdout: FAILURE_STDOUT[spec.id],
-          failureCommand: failureCommandOf(sandbox),
+          failureCommand: failureCommandOf(),
           portChoice: { value: String(sandbox.otherPort), numeric: true },
           forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/root', '/dotenv/root'],
         });
@@ -1087,7 +1233,8 @@ describe('Issue #4916: stop-side scripts refuse inherited CM_DB_PATH / CM_ROOT_D
         });
         const portWarning = expectedPortWarning(envPathOf(sandbox), sandbox.otherPort);
         await assertSuccess(sandbox, spec, run, {
-          expectedStderr: spec.id === 'restart-nobuild.sh' ? portWarning + portWarning : portWarning,
+          expectedStderr:
+            spec.id === 'restart-nobuild.sh' ? portWarning + portWarning + portWarning : portWarning,
           port: sandbox.otherPort,
         });
         const calls = readCalls(sandbox);
@@ -1322,6 +1469,142 @@ describe('Issue #4916 I3: same-location spellings are not mismatches', () => {
 });
 
 // =============================================================================
+// r2: Node path.resolve order, literal inherited values, and log rotation
+// =============================================================================
+
+describe('Issue #4916 r2: path comparison follows Node path.resolve order', () => {
+  for (const key of ['CM_DB_PATH', 'CM_ROOT_DIR'] as const) {
+    it(`${key}: ./link/../work matches Node's project/work destination`, async () => {
+      const sandbox = prepareNodePathSandbox();
+      await compareNodePathRow(sandbox, key, './link/../work', './work', true);
+    });
+
+    it(`${key}: ./link/../work conflicts with the symlink destination ../neighbor/work`, async () => {
+      const sandbox = prepareNodePathSandbox();
+      await compareNodePathRow(sandbox, key, './link/../work', '../neighbor/work', false);
+    });
+
+    it(`${key}: .. through an existing directory collapses like Node`, async () => {
+      const sandbox = prepareNodePathSandbox();
+      await compareNodePathRow(sandbox, key, './exists/../work', './work', true);
+    });
+
+    it(`${key}: .. through a missing directory collapses like Node`, async () => {
+      const sandbox = prepareNodePathSandbox();
+      await compareNodePathRow(sandbox, key, './missing/../work', './work', true);
+    });
+
+    it(`${key}: inherited ./work # backup is literal and conflicts with .env ./work`, async () => {
+      const sandbox = prepareNodePathSandbox();
+      await compareNodePathRow(sandbox, key, './work # backup', './work', false);
+    });
+
+    it(`${key}: inherited "./x" keeps quote characters and conflicts with .env ./x`, async () => {
+      const sandbox = prepareNodePathSandbox();
+      await compareNodePathRow(sandbox, key, '"./x"', './x', false);
+    });
+  }
+
+  it('resolves ../x from a symlinked PROJECT_DIR physical directory', async () => {
+    const sandbox = createSandbox({ projectName: 'deep/project' });
+    const alias = path.join(sandbox.root, 'alias-project');
+    fs.symlinkSync(path.join('deep', 'project'), alias, 'dir');
+    const expectedFromParent = nodePathResolved(sandbox.project, '../x');
+    writeEnv(
+      sandbox,
+      [
+        `CM_PORT=${sandbox.envPort}`,
+        `CM_DB_PATH=${expectedFromParent}`,
+        'CM_ROOT_DIR=./repos',
+        `CM_AUTH_TOKEN_HASH=${SECRET}`,
+        '',
+      ].join('\n'),
+    );
+    const scriptPath = path.join(alias, 'scripts/stop.sh');
+    const result = spawnSync('/bin/bash', [scriptPath], {
+      cwd: sandbox.other,
+      env: baseEnv(sandbox, {
+        extra: {
+          CM_DB_PATH: '../x',
+          ...successExtras(sandbox, sandbox.envPort, true),
+        },
+      }),
+      encoding: 'utf8',
+      timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+    });
+    assertSubprocessCompleted(result, 'symlinked PROJECT_DIR stop.sh');
+    const run: RunResult = { result, command: quotedCommand([scriptPath]) };
+    await assertSuccess(sandbox, STOP_SIDE_SPECS[0], run, {
+      expectedStderr: '',
+      port: sandbox.envPort,
+    });
+  });
+
+  it('treats an inherited raw value byte-identical to .env raw value as the same (quotes/comment/CRLF)', async () => {
+    const sandbox = createSandbox();
+    const rawDb = `"${sandbox.project}/data/test.db" # note\r`;
+    const rawRoot = `'${sandbox.project}/repos'   \r`;
+    writeEnv(
+      sandbox,
+      `CM_PORT=${sandbox.envPort}\nCM_DB_PATH=${rawDb}\nCM_ROOT_DIR=${rawRoot}\nCM_AUTH_TOKEN_HASH=${SECRET}\n`,
+    );
+    const run = runScript(sandbox, 'scripts/stop.sh', {
+      extraEnv: {
+        CM_DB_PATH: rawDb,
+        CM_ROOT_DIR: rawRoot,
+        ...successExtras(sandbox, sandbox.envPort, true),
+      },
+    });
+    await assertSuccess(sandbox, STOP_SIDE_SPECS[0], run, {
+      expectedStderr: '',
+      port: sandbox.envPort,
+    });
+  });
+});
+
+describe('Issue #4916 r2: log rotation waits until after the mismatch check', () => {
+  for (const specId of ['start.sh --daemon', 'build-and-start.sh --daemon'] as const) {
+    const spec = STOP_SIDE_SPECS.find((candidate) => candidate.id === specId) as ScriptSpec;
+
+    it(`${specId}: a mismatch leaves the oversized log and .1 untouched`, () => {
+      const sandbox = createSandbox({ withPidFile: true });
+      writeEnv(sandbox, failureEnv(sandbox));
+      writeRotatingLogs(sandbox);
+      const before = rotationSnapshot(sandbox);
+      const run = runScript(sandbox, spec.script, {
+        args: spec.args,
+        extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
+      });
+      assertFailure(sandbox, run, ['CM_DB_PATH'], {
+        forbidden: [SECRET, '/dotenv/db.sqlite', '/inherited/db.sqlite'],
+      });
+      expect(rotationSnapshot(sandbox)).toEqual(before);
+    });
+
+    it(`${specId}: rotates the log when there is no mismatch (positive control)`, async () => {
+      const sandbox = createSandbox();
+      writeEnv(sandbox, successEnv(sandbox, sandbox.envPort));
+      writeRotatingLogs(sandbox);
+      const run = runScript(sandbox, spec.script, {
+        args: spec.args,
+        extraEnv: successExtras(sandbox, sandbox.envPort, false),
+      });
+      await assertSuccess(sandbox, spec, run, {
+        expectedStderr: '',
+        port: sandbox.envPort,
+        rotationMb: 11,
+      });
+      const logs = path.join(sandbox.project, 'logs');
+      expect(fs.existsSync(path.join(logs, 'server.log'))).toBe(true);
+      expect(fs.statSync(path.join(logs, 'server.log')).size).toBe(0);
+      expect(fs.statSync(path.join(logs, 'server.log.1')).size).toBe(ROTATE_LOG_BYTES);
+      expect(fs.readFileSync(path.join(logs, 'server.log.2'), 'utf8')).toBe('GEN1_SENTINEL\n');
+      expect(fs.existsSync(path.join(logs, 'server.log.3'))).toBe(false);
+    });
+  }
+});
+
+// =============================================================================
 // I4: empty inherited value vs a value in .env
 // =============================================================================
 
@@ -1444,18 +1727,41 @@ describe('Issue #4916 I6: the HINT shows both CM_PORT choices', () => {
   });
 });
 
+async function waitForLogOccurrences(
+  sandbox: Sandbox,
+  line: string,
+  expected: number,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (readCalls(sandbox).filter((entry) => entry === line).length >= expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(
+    `call log had fewer than ${expected} "${line}" lines: ${JSON.stringify(readCalls(sandbox))}`,
+  );
+}
+
 describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen port', () => {
-  function useHintLine(sandbox: Sandbox, hint: string): { result: SpawnSyncReturns<string>; delta: string[] } {
+  async function useHintLine(
+    sandbox: Sandbox,
+    hint: string,
+    options: { expectedNpmStarts?: number } = {},
+  ): Promise<{ result: SpawnSyncReturns<string>; delta: string[] }> {
     const startIndex = readCalls(sandbox).length;
     const run = runHintCommand(sandbox, hint, {
       CM_DB_PATH: '/inherited/db.sqlite',
       CM_PORT: String(sandbox.otherPort),
       FAKE_LSOF_MAP: lsofMapFor(sandbox),
     });
+    if (options.expectedNpmStarts !== undefined) {
+      await waitForLogOccurrences(sandbox, 'npm start', options.expectedNpmStarts);
+    }
     return { result: run.result, delta: readCalls(sandbox).slice(startIndex) };
   }
 
-  it('stop.sh: inherited line kills .env port, meant-port line kills the explicit port', () => {
+  it('stop.sh: inherited line kills .env port, meant-port line kills the explicit port', async () => {
     const sandbox = createSandbox({ withPidFile: true });
     writeEnv(sandbox, failureEnv(sandbox));
     const before = workspaceSnapshot(sandbox);
@@ -1469,7 +1775,7 @@ describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen po
     expect(workspaceSnapshot(sandbox)).toEqual(before);
     const hints = hintCommandsFrom(failed.result.stderr);
 
-    const inherited = useHintLine(sandbox, hints.inherited);
+    const inherited = await useHintLine(sandbox, hints.inherited);
     expect(inherited.result.status, inherited.result.stderr).toBe(0);
     expectHintsKillOnlyChosenPort(
       inherited.delta,
@@ -1479,7 +1785,7 @@ describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen po
       sandbox.otherServerPid,
     );
 
-    const meant = useHintLine(sandbox, hints.meant);
+    const meant = await useHintLine(sandbox, hints.meant);
     expect(meant.result.status, meant.result.stderr).toBe(0);
     expectHintsKillOnlyChosenPort(
       meant.delta,
@@ -1490,26 +1796,28 @@ describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen po
     );
   });
 
-  it('restart-nobuild child: inherited line kills .env port, meant-port line kills the explicit port', () => {
+  it('restart-nobuild child: inherited line kills .env port, meant-port line kills the explicit port', async () => {
     const sandbox = createSandbox({ withPidFile: true });
     writeEnv(sandbox, failureEnv(sandbox));
     const before = workspaceSnapshot(sandbox);
     const failed = runScript(sandbox, 'scripts/restart-nobuild.sh', {
       extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
     });
-    const failureCommand = quotedCommand([path.join(sandbox.project, 'scripts/stop-server.sh')]);
+    const failureCommand = quotedCommand(['scripts/restart-nobuild.sh']);
     assertFailure(sandbox, failed, ['CM_DB_PATH'], {
-      stdout: FAILURE_STDOUT['restart-nobuild.sh'],
+      stdout: '',
       failureCommand,
       portChoice: { value: String(sandbox.otherPort), numeric: true },
       forbidden: [SECRET],
     });
     expect(workspaceSnapshot(sandbox)).toEqual(before);
     const hints = hintCommandsFrom(failed.result.stderr);
-    expect(hints.inherited).toContain(path.join(sandbox.project, 'scripts/stop-server.sh'));
-    expect(hints.meant).toContain(path.join(sandbox.project, 'scripts/stop-server.sh'));
+    expect(hints.inherited).toContain('scripts/restart-nobuild.sh');
+    expect(hints.meant).toContain('scripts/restart-nobuild.sh');
+    expect(hints.inherited).not.toContain('stop-server.sh');
+    expect(hints.meant).not.toContain('stop-server.sh');
 
-    const inherited = useHintLine(sandbox, hints.inherited);
+    const inherited = await useHintLine(sandbox, hints.inherited, { expectedNpmStarts: 1 });
     expect(inherited.result.status, inherited.result.stderr).toBe(0);
     expectHintsKillOnlyChosenPort(
       inherited.delta,
@@ -1518,8 +1826,10 @@ describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen po
       sandbox.otherPort,
       sandbox.otherServerPid,
     );
+    expect(inherited.delta).toContain('nohup npm start');
+    expect(inherited.delta).toContain('npm start');
 
-    const meant = useHintLine(sandbox, hints.meant);
+    const meant = await useHintLine(sandbox, hints.meant, { expectedNpmStarts: 2 });
     expect(meant.result.status, meant.result.stderr).toBe(0);
     expectHintsKillOnlyChosenPort(
       meant.delta,
@@ -1528,7 +1838,40 @@ describe('Issue #4916 I6: the emitted HINT lines send kill only to the chosen po
       sandbox.envPort,
       sandbox.serverPid,
     );
+    expect(meant.delta).toContain('nohup npm start');
+    expect(meant.delta).toContain('npm start');
   });
+});
+
+describe('Issue #4916: the HINT command keeps the script and options first invoked (r2)', () => {
+  const cases = [
+    { label: 'stop.sh', script: 'scripts/stop.sh', args: [] as string[] },
+    { label: 'stop-server.sh', script: 'scripts/stop-server.sh', args: [] as string[] },
+    { label: 'start.sh --daemon', script: 'scripts/start.sh', args: ['--daemon'] },
+    { label: 'build-and-start.sh --daemon', script: 'scripts/build-and-start.sh', args: ['--daemon'] },
+    { label: 'restart-nobuild.sh', script: 'scripts/restart-nobuild.sh', args: [] as string[] },
+  ];
+
+  for (const item of cases) {
+    it(`${item.label}: both HINT lines name the same script and options`, () => {
+      const sandbox = createSandbox({ withPidFile: true });
+      writeEnv(sandbox, failureEnv(sandbox));
+      const failed = runScript(sandbox, item.script, {
+        args: item.args,
+        extraEnv: { CM_DB_PATH: '/inherited/db.sqlite', CM_PORT: String(sandbox.otherPort) },
+      });
+      const expectedCommand = quotedCommand([item.script, ...item.args]);
+      assertFailure(sandbox, failed, ['CM_DB_PATH'], {
+        stdout: '',
+        failureCommand: expectedCommand,
+        portChoice: { value: String(sandbox.otherPort), numeric: true },
+        forbidden: [SECRET],
+      });
+      const hints = hintCommandsFrom(failed.result.stderr);
+      expect(hints.inherited.endsWith(` ${expectedCommand}`)).toBe(true);
+      expect(hints.meant.endsWith(` ${expectedCommand}`)).toBe(true);
+    });
+  }
 });
 
 describe('Issue #4916 I6: HINT command words are quoted for paths with spaces', () => {
