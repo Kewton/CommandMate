@@ -278,8 +278,11 @@ const CODEX_RULE_WRAPPED_FOOTER_MAX_ROWS = 40;
  */
 export type CodexFooterLimit = 'wrapped-footer' | 'three-rows';
 
-/** One key hint of codex's footer, whole: a key without a blank, then what it does. */
-const CODEX_FOOTER_HINT = /^\S{1,12} (?:for agents|for shortcuts|to interrupt|twice to interrupt|to queue|to queue message)$/;
+/** One key hint of codex's footer, whole: a key of up to 12 code points without a blank, then what it does. */
+const CODEX_FOOTER_HINT = /^\S{1,12} (?:for agents|for shortcuts|to interrupt|twice to interrupt|to queue|to queue message)$/u;
+
+/** The escape sequences `capture-pane -e` writes: an SGR, or an OSC (a hyperlink) with its end. */
+const CAPTURE_ESCAPES = /\x1b(?:\[([\d;:]*)m|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
 /** Whether a raw pane row is one of the rules around codex's composer (Issue #4837). */
 export function isCodexRuleRow(line: string | undefined): boolean {
@@ -319,6 +322,27 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
 }
 
 /**
+ * Whether every escape sequence of one raw row is whole, and every colour in it
+ * (38 / 48 / 58) has all its parts, each 0-255 (Issue #4839). {@link applySgr} takes
+ * a colour as it comes; as the proof that a row is a status bar it has to be one.
+ */
+function hasWholeEscapes(row: string): boolean {
+  if (row.replace(CAPTURE_ESCAPES, '').includes('\x1b')) return false;
+  for (const [, params] of row.matchAll(CAPTURE_ESCAPES)) {
+    const parts = (params ?? '').split(';');
+    for (let i = 0; i < parts.length; i++) {
+      if (!/^(?:38|48|58)(?::|$)/.test(parts[i])) continue;
+      const count = parts[i + 1] === '5' ? 1 : parts[i + 1] === '2' ? 3 : 0;
+      const values = parts.slice(i + 2, i + 2 + count);
+      if (count === 0 || values.length < count) return false;
+      if (!values.every((value) => /^\d{1,3}$/.test(value) && Number(value) <= 255)) return false;
+      i += 1 + count;
+    }
+  }
+  return true;
+}
+
+/**
  * Whether every row under the closing rule, down to `end`, is codex's own footer
  * (Issue #4839). A row is one when either holds:
  *
@@ -328,20 +352,24 @@ function isCodexRulePair(rows: string[], opening: number, closing: number): bool
  *    A row of `\u00B7` alone has no coloured character and is not one;
  *  - its whole text is key hints ({@link CODEX_FOOTER_HINT}) joined by ` \u00B7 `.
  *
+ * A row whose first drawn character is `\u203A` never is, however it is drawn: a sent
+ * message is dim, so {@link isCodexComposerRow} does not stop at it. Nor is anything
+ * when an escape sequence in the rows read is not whole ({@link hasWholeEscapes}).
+ *
  * Limit: any other text drawn in colour throughout reads as a status bar.
  */
 function isCodexFooterRows(rows: string[], closing: number, end: number): boolean {
   const ink = ruleInk(rows, closing);
   const from = attributeScanStart(rows, closing);
+  if (!rows.slice(from, end + 1).every(hasWholeEscapes)) return false;
   const drawn: AttributedChar[][] = [[]];
   for (const char of scanAttributedChars(rows.slice(from, end + 1).join('\n'))) {
     if (char.ch === '\n') drawn.push([]);
     else drawn[drawn.length - 1].push(char);
   }
-  // An escape sequence cut short took a row end with it: the rows cannot be told apart.
-  if (drawn.length !== end + 1 - from) return false;
   return drawn.slice(closing + 1 - from).every((chars) => {
     const text = chars.map((c) => c.ch).join('');
+    if (text.trimStart().startsWith(CODEX_PROMPT_GLYPH)) return false;
     if (text.trim().split(' \u00B7 ').every((part) => CODEX_FOOTER_HINT.test(part))) return true;
     const inked = chars.filter((c) => c.ch.trim() !== '' && c.ch !== '\u00B7');
     return text.startsWith('  ') && inked.length > 0 && inked.every((c) => !c.dim && c.fg !== null && c.fg !== ink);
