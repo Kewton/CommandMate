@@ -1,10 +1,11 @@
 /**
  * What a request wrote: a snapshot of every table of a SQLite database and of every
- * file under named directories, and the difference of two snapshots (Issue #4466).
+ * file under one directory, and the difference of two snapshots (Issue #4466).
  *
- * Nothing is named by hand: the tables come from `sqlite_master` (`sqlite_sequence`
- * included — a rolled-back insert shows there) and the files from a walk of each root.
- * Rows are matched by primary key, so a rewrite is one item that names its columns.
+ * What is read is not named by hand, only what is left out: the tables come from
+ * `sqlite_master` (`sqlite_sequence` included, so an AUTOINCREMENT row that was inserted and
+ * deleted again still shows) and the files from a walk of the directory.
+ * Rows are matched by primary key, so a rewrite is one item per column.
  */
 
 import { createHash } from 'node:crypto';
@@ -17,7 +18,7 @@ export type SnapshotRow = Record<string, unknown>;
 export interface WriteSnapshot {
   /** table → key → row. */
   tables: Record<string, Record<string, SnapshotRow>>;
-  /** `<root>/<relative path>` → `<size>:<sha256>` (a link: its target; a directory: `dir`). */
+  /** Relative path → `<size>:<sha256>` (a link: `link:<target>`; a directory: `dir`). */
   files: Record<string, string>;
 }
 
@@ -25,7 +26,14 @@ export interface WriteSnapshot {
 export type WriteItem =
   | { kind: 'row-added' | 'row-removed'; table: string; key: string; row: SnapshotRow }
   | { kind: 'column'; table: string; key: string; column: string; before: unknown; after: unknown; row: SnapshotRow }
-  | { kind: 'file-added' | 'file-removed' | 'file-changed'; path: string };
+  | { kind: 'file-added' | 'file-removed' | 'file-changed'; path: string; before?: string; after?: string };
+
+export interface WriteSnapshotOptions {
+  /** Relative paths left out of the walk (the database's own files). */
+  skip?: readonly string[];
+  /** `[text, name]`: read in a file as `name` before it is measured (a random directory, a port). */
+  aliases?: ReadonlyArray<readonly [string, string]>;
+}
 
 const quoted = (name: string): string => `"${name.replace(/"/g, '""')}"`;
 
@@ -49,28 +57,36 @@ function readTable(db: Database.Database, table: string): Record<string, Snapsho
   return rows;
 }
 
-function readFiles(label: string, root: string, files: Record<string, string>): void {
+function readFiles(root: string, { skip = [], aliases = [] }: WriteSnapshotOptions): Record<string, string> {
+  const files: Record<string, string> = {};
+  const measure = (path: string): string => {
+    // latin1 keeps every byte, so a binary file is measured as it is.
+    let text = readFileSync(path).toString('latin1');
+    for (const [from, to] of aliases) text = text.replaceAll(Buffer.from(from).toString('latin1'), to);
+    return `${text.length}:${createHash('sha256').update(text, 'latin1').digest('hex')}`;
+  };
   const walk = (dir: string): void => {
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name);
-      const at = `${label}/${relative(root, path)}`;
+      const at = relative(root, path);
+      if (skip.includes(at)) continue;
       const stat = lstatSync(path);
       if (stat.isSymbolicLink()) files[at] = `link:${readlinkSync(path)}`;
       else if (stat.isDirectory()) {
         files[at] = 'dir';
         walk(path);
-      } else if (stat.isFile()) files[at] = `${stat.size}:${createHash('sha256').update(readFileSync(path)).digest('hex')}`;
+      } else if (stat.isFile()) files[at] = measure(path);
       else files[at] = 'other';
     }
   };
   walk(root);
+  return files;
 }
 
-/** The whole database and every file under `roots` (label → directory). */
-export function takeWriteSnapshot(db: Database.Database, roots: Record<string, string>): WriteSnapshot {
-  const snapshot: WriteSnapshot = { tables: {}, files: {} };
+/** The whole database and every file under `root`, but for `options.skip`. */
+export function takeWriteSnapshot(db: Database.Database, root: string, options: WriteSnapshotOptions = {}): WriteSnapshot {
+  const snapshot: WriteSnapshot = { tables: {}, files: readFiles(root, options) };
   for (const table of listTables(db)) snapshot.tables[table] = readTable(db, table);
-  for (const [label, root] of Object.entries(roots)) readFiles(label, root, snapshot.files);
   return snapshot;
 }
 
@@ -110,7 +126,7 @@ export function diffWriteSnapshots(
   for (const path of keysOf(before.files, after.files)) {
     const [was, now] = [before.files[path], after.files[path]];
     if (was === now) continue;
-    items.push({ kind: was === undefined ? 'file-added' : now === undefined ? 'file-removed' : 'file-changed', path });
+    items.push({ kind: was === undefined ? 'file-added' : now === undefined ? 'file-removed' : 'file-changed', path, before: was, after: now });
   }
   return items;
 }

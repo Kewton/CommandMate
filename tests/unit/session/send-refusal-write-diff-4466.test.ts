@@ -4,31 +4,44 @@
  *
  * Today's route, drivers and stores run for real over a fake tmux, a temporary database and a
  * temporary HOME. Before and after each send every table (listed from `sqlite_master`) and every
- * file under HOME, the worktree and TMPDIR is read, and each difference must be one line of the
- * oracle's `LEDGER`, in the number the stage says. No agent, no tmux server and no CommandMate
+ * file under the test's own directory (HOME, the worktree, TMPDIR, the log and database
+ * directories) is read, and each difference must be one line of the oracle's `LEDGER`, in the
+ * number the stage says. The second reading is SETTLE_MS of the fake clock after the answer:
+ * a write later than that, or by the agent's own hooks, is outside this gate. No agent, no tmux server and no CommandMate
  * is reached: the fake throws at any command it does not know, and the row prints it.
  *
  * @vitest-environment node
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import SqliteDatabase from 'better-sqlite3';
 import type Database from 'better-sqlite3';
 import type { NextRequest } from 'next/server';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 /**
- * The machine the product talks to: tmux sessions in memory, every key and paste recorded in
- * `sent`, git real but isolated, and anything else refused and recorded in `unexpected`.
+ * The machine the product talks to: tmux sessions in memory, what is typed recorded in
+ * `typed`, git real but isolated, and anything else refused and recorded in `unexpected`.
  */
 const tmux = vi.hoisted(() => ({
   sessions: new Map<string, { cwd: string; command: string; screen: string }>(),
-  sent: [] as string[],
+  /** Everything that reached a pane and is neither a launch line nor a named key. */
+  typed: [] as string[],
+  /** The screens the product read, in order. */
+  frames: [] as string[],
+  /** Commands the fake knows and failed, but for the two questions whose answer is a failure. */
+  failed: [] as string[],
   unexpected: [] as string[],
   gitInFlight: 0,
   gitEnv: {} as Record<string, string | undefined>,
   onLaunch: null as null | ((session: { cwd: string; command: string; screen: string }, line: string) => void),
   onCall: null as null | ((args: string[]) => void),
 }));
+
+const NAMED_KEYS = vi.hoisted(() => new Set(['C-m', 'C-e', 'C-u', 'Enter', 'BSpace', 'Escape', 'Up', 'Down']));
+/** A line that starts a tool: `… '/path/claude' …`, `… 'codex' …`. */
+const LAUNCH_LINE = vi.hoisted(() => / '(?:[^']*\/)?(?:claude|codex)'(?:\s|$)/);
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -54,14 +67,23 @@ vi.mock('child_process', async (importOriginal) => {
     if (['set-option', 'set-hook', 'set-environment', 'new-window', 'resize-window', 'set-window-option', 'delete-buffer'].includes(verb)) return '';
     if (verb === 'show-options' || verb === 'list-clients') return '';
     if (verb === 'show-window-options') return 'manual';
-    if (verb === 'load-buffer') return '';
-    if (!session) throw fail(`can't find session: ${target}`);
+    if (verb === 'load-buffer') {
+      tmux.typed.push(args.join(' '));
+      return '';
+    }
+    if (!session) {
+      if (verb !== 'has-session') tmux.failed.push(args.join(' '));
+      throw fail(`can't find session: ${target}`);
+    }
     if (verb === 'has-session') return '';
     if (verb === 'kill-session') {
       tmux.sessions.delete(target);
       return '';
     }
-    if (verb === 'capture-pane') return session.screen;
+    if (verb === 'capture-pane') {
+      tmux.frames.push(session.screen);
+      return session.screen;
+    }
     if (verb === 'display-message') {
       return args[args.length - 1]
         .replace('#{session_path}', session.cwd)
@@ -71,9 +93,16 @@ vi.mock('child_process', async (importOriginal) => {
         .replace('#{window_width}', '200')
         .replace('#{window_height}', '1000') + '\n';
     }
-    if (verb === 'send-keys' || verb === 'paste-buffer') {
-      tmux.sent.push(args.slice(1).join(' '));
-      if (args[args.length - 1] === 'C-m' && / '(?:[^']*\/)?(?:claude|codex)'(?:\s|$)/.test(args[3] ?? '')) tmux.onLaunch?.(session, args[3]);
+    if (verb === 'send-keys') {
+      const keys = args.slice(args.indexOf('-t') + 2);
+      const launch = session.command === 'zsh' && keys.length === 2 && keys[1] === 'C-m' && LAUNCH_LINE.test(keys[0]);
+      const prepares = session.command === 'zsh' && keys.join(' ') === 'unset CLAUDECODE C-m';
+      if (!launch && !prepares && !keys.every((key) => NAMED_KEYS.has(key))) tmux.typed.push(args.join(' '));
+      if (launch) tmux.onLaunch?.(session, keys[0]);
+      return '';
+    }
+    if (verb === 'paste-buffer') {
+      tmux.typed.push(args.join(' '));
       return '';
     }
     tmux.unexpected.push(`tmux ${args.join(' ')}`);
@@ -109,7 +138,7 @@ vi.mock('child_process', async (importOriginal) => {
     return {
       stdin: new Writable({
         write(chunk, _encoding, next) {
-          tmux.sent.push(`stdin ${String(chunk)}`);
+          tmux.typed.push(`stdin ${String(chunk)}`);
           next();
         },
       }),
@@ -157,7 +186,8 @@ import { createMessage, upsertWorktree } from '@/lib/db';
 import { createRepository } from '@/lib/db/db-repository';
 import { resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
 import { resetLiveBriefClaimsForTest } from '@/lib/session/session-brief';
-import { clearSendAttempts } from '@/lib/session/send-attempt-state';
+import { getLogDir } from '@/config/log-config';
+import { clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { createRelay } from '@/lib/db/relay-db';
 import { setAskVersionProbeForTest } from '@/lib/ask/ask-correlation';
 import { createAgentRole } from '@/lib/db/agent-roles-db';
@@ -172,10 +202,10 @@ import type { Worktree } from '@/types/models';
 import { openMigratedFileDb } from '../../helpers/migrated-file-db';
 import { makeTempDir, removeTempDir } from '../../helpers/temp-dir';
 import { defineTableTest } from '../../helpers/table-test';
-import { diffWriteSnapshots, takeWriteSnapshot, type SnapshotRow, type WriteItem } from '../../helpers/write-diff-snapshot';
+import { diffWriteSnapshots, takeWriteSnapshot, type WriteItem } from '../../helpers/write-diff-snapshot';
 import {
-  CONTEXT_COLUMNS, FRESH_ROWS, LEDGER, ROW_COLUMNS, STAGES, expectedRefusal,
-  type LedgerId, type Refusal, type Stage, type Tool,
+  CONTEXT_COLUMNS, DATABASE_FILES, FRESH_ROWS, LEDGER, MASKED_COLUMNS, REFUSALS, STAGES, expectedRefusal,
+  type LedgerId, type Mask, type Refusal, type Stage, type Tool,
 } from './send-refusal-write-diff-4466.oracle';
 
 const FIXTURES = path.join(process.cwd(), 'tests/fixtures/tool-liveness-2070');
@@ -188,6 +218,8 @@ const BODY = '㊀㊁㊂';
 const WT = 'wt-4466';
 /** The clock of every row: the brief and the relay read it. */
 const NOW = 1_800_000_000_000;
+/** How long after the answer the second snapshot is taken. */
+const SETTLE_MS = 5_000;
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
@@ -198,18 +230,23 @@ async function world(tool: Tool, mem: 'on' | 'off') {
   const home = path.join(dir, 'home');
   const wt = path.join(dir, 'wt');
   const tmp = path.join(dir, 'tmp');
-  mkdirSync(home); mkdirSync(wt); mkdirSync(tmp); mkdirSync(path.join(dir, 'db'));
+  const logs = path.join(dir, 'logs');
+  const dbFile = path.join(dir, 'db', 'cm.db');
+  for (const made of [home, wt, tmp, logs, path.dirname(dbFile)]) mkdirSync(made);
   const saved = { ...process.env };
-  for (const key of Object.keys(process.env)) if (/^(CM_|CODEX_HOME|COPILOT_HOME|XDG_|GIT_|CLAUDE)/.test(key)) delete process.env[key];
+  for (const key of Object.keys(process.env)) if (/^(CM_|MCBD_|DATABASE_PATH|CODEX_HOME|COPILOT_HOME|XDG_|GIT_|CLAUDE)/.test(key)) delete process.env[key];
   process.env.HOME = home;
   process.env.TMPDIR = tmp;
+  // Unset, both fall back to `data/` of the checkout the tests run in.
+  process.env.CM_LOG_DIR = logs;
+  process.env.CM_DB_PATH = dbFile;
   tmux.gitEnv = { PATH: '/usr/bin:/bin', HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
   const real = await vi.importActual<typeof import('child_process')>('child_process');
   const git = (...args: string[]) => real.execFileSync('git', ['-C', wt, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { env: tmux.gitEnv as NodeJS.ProcessEnv });
   git('init', '-q', '-b', 'feature/a');
   writeFileSync(path.join(wt, 'README.md'), 'x\n');
   git('add', '-A'); git('commit', '-q', '-m', 'init');
-  const db = openMigratedFileDb(path.join(dir, 'db', 'cm.db'), { foreignKeys: true });
+  const db = openMigratedFileDb(dbFile, { foreignKeys: true });
   (dbInstance as unknown as { setTestDb: (db: Database.Database | null) => void }).setTestDb(db);
   const repo = createRepository(db, { name: 'repo', path: wt, cloneSource: 'local' });
   upsertWorktree(db, { id: WT, name: WT, path: wt, repositoryPath: wt, repositoryName: 'repo', cliToolId: tool } as Worktree);
@@ -225,12 +262,15 @@ async function world(tool: Tool, mem: 'on' | 'off') {
     db.close();
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
-    tmux.sessions.clear(); tmux.sent.length = 0; tmux.unexpected.length = 0; tmux.onLaunch = null; tmux.onCall = null;
+    tmux.sessions.clear(); tmux.typed.length = 0; tmux.frames.length = 0; tmux.failed.length = 0; tmux.unexpected.length = 0; tmux.onLaunch = null; tmux.onCall = null;
     removeTempDir(dir);
   });
   const run = (screen: string, command: string = tool, cwd = wt) => void tmux.sessions.set(resolveSessionName(tool, WT), { cwd, command, screen });
   const pending = () => openBoundary(db, { worktreeId: WT, instanceId: tool, cliToolId: tool, lifetime: readInstanceLifetime(db, WT, tool), kind: 'launch', evidence: 'launch', openedAt: 1_700_000_000_000 });
-  return { dir, roots: { home, wt, tmp }, wt, db, run, pending };
+  /** Random names of this world, spelled the same in every run. */
+  const aliases: Array<[string, string]> = [[realpathSync(dir), '<dir>'], [dir, '<dir>'], [process.cwd(), '<checkout>'], [repo.id, '<repo>']];
+  const snapshot = () => takeWriteSnapshot(db, dir, { skip: DATABASE_FILES, aliases });
+  return { dir, wt, db, run, pending, aliases, snapshot };
 }
 
 type World = Awaited<ReturnType<typeof world>>;
@@ -245,9 +285,12 @@ async function send(body: Record<string, unknown>) {
     for (let i = 0; i < 10 || tmux.gitInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
     await vi.advanceTimersByTimeAsync(100);
   }
-  for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+  for (let waited = 0; waited < SETTLE_MS; waited += 100) {
+    for (let i = 0; i < 5 || tmux.gitInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(100);
+  }
   if (!response) throw error ?? new Error('no answer');
-  return { status: response.status, body: (await response.json()) as { sendOutcome?: string } };
+  return { status: response.status, body: (await response.json()) as { sendOutcome?: string; error?: string } };
 }
 
 type Prepare = (w: World, tool: Tool) => Record<string, unknown>;
@@ -257,25 +300,32 @@ function launches(screen: string): void {
   tmux.onLaunch = (session) => Object.assign(session, { command: 'node', screen });
 }
 
-/** The tool starts and shows its composer, which is gone by the time the send looks for it. */
-function launchesThenLoses(tool: Tool): void {
+/**
+ * The tool starts and shows its composer, and loses it once the start is over: the route
+ * records the initial branch after the start, and the next reading of the pane is the send's.
+ */
+function launchesThenLoses(w: World, tool: Tool): void {
   launches(READY[tool]);
-  let reads = 0;
+  const started = w.db.prepare('SELECT initial_branch AS branch FROM worktrees WHERE id = ?');
   tmux.onCall = ([verb]) => {
     const [session] = tmux.sessions.values();
-    if (verb === 'capture-pane' && session?.screen === READY[tool] && ++reads > 3) session.screen = LOADING;
+    if (verb === 'capture-pane' && session?.screen === READY[tool] && (started.get(WT) as { branch: string | null }).branch !== null) session.screen = LOADING;
   };
 }
 
-const newRole = (w: World) => ({ state: 'role', roleId: createAgentRole(w.db, { name: 'r', body: 'be brief' }).id });
+function newRole(w: World) {
+  const { id } = createAgentRole(w.db, { name: 'r', body: 'be brief' });
+  w.aliases.push([id, '<role>']);
+  return { state: 'role', roleId: id };
+}
 
 const PREPARE: Record<Stage, { mem?: 'off'; prepare: Prepare }> = {
   'foreign session': { prepare: (w, tool) => { w.run(READY[tool], tool, '/somewhere/else'); return {}; } },
   'launched, composer never shown': { prepare: () => { launches(LOADING); return {}; } },
-  'launched, composer gone': { prepare: (_w, tool) => { launchesThenLoses(tool); return {}; } },
+  'launched, composer gone': { prepare: (w, tool) => { launchesThenLoses(w, tool); return {}; } },
   // The running process has no record of what it was started with, so the asked role is refused.
   'role refused': { prepare: (w, tool) => { w.run(READY[tool]); return { role: newRole(w) }; } },
-  'role launched, composer gone': { prepare: (w, tool) => { launchesThenLoses(tool); return { role: newRole(w) }; } },
+  'role launched, composer gone': { prepare: (w, tool) => { launchesThenLoses(w, tool); return { role: newRole(w) }; } },
   'no brief, composer missing': { mem: 'off', prepare: (w) => { w.pending(); w.run(LOADING); return {}; } },
   'tool had exited, relaunched, composer never shown': {
     prepare: (w, tool) => { w.pending(); w.run(EXITED[tool], 'zsh'); launches(LOADING); return {}; },
@@ -301,57 +351,103 @@ const PREPARE: Record<Stage, { mem?: 'off'; prepare: Prepare }> = {
   },
 };
 
-const named = (row: SnapshotRow, columns: readonly string[]): string => columns.map((name) => `${name}=${JSON.stringify(row[name])}`).join(' ');
+const SHAPES: Record<Mask, RegExp> = {
+  id: /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+  claim: /^[0-9a-f-]{36}:[0-9a-f-]{36}$/,
+  time: /^1[6-9]\d{11}$/,
+  hash: /^[0-9a-f]{12,64}$/,
+  bytes: /^[1-9]\d*$/,
+  path: /^\//,
+};
+
+const aliased = (w: Pick<World, 'aliases'>, text: string): string => w.aliases.reduce((now, [from, to]) => now.replaceAll(from, to), text);
+/** A path without the fingerprints in its file name. */
+const unhashed = (text: string): string => text.replace(/(?<=-)[0-9a-f]{8,}/g, '<hash>');
+
+/** A value as the ledger spells it: masked only where the oracle says so, and only when it has that shape. */
+function spell(w: Pick<World, 'aliases'>, table: string, column: string, raw: unknown): string {
+  const mask = MASKED_COLUMNS[table]?.[column];
+  const text = aliased(w, JSON.stringify(raw) ?? String(raw));
+  if (!mask || raw === null || !SHAPES[mask].test(String(raw))) return text;
+  return mask === 'path' ? unhashed(text) : `<${mask}>`;
+}
 
 /** A write as the ledger spells it. */
-function lineOf(item: WriteItem): string {
-  if ('path' in item) return `${item.kind} ${item.path.replace(/(?<=-)[0-9a-f]{8,}/g, '<hash>')}`;
-  const ids = (text: string): string => text.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, '<id>');
-  const at = ids(`${item.table}${item.key}`);
-  if (item.kind !== 'column') {
-    const columns = ROW_COLUMNS[item.table];
-    return ids(`${item.kind} ${at}${columns ? ` ${named(item.row, columns)}` : ''}`);
+function lineOf(w: Pick<World, 'aliases'>, item: WriteItem): string {
+  if ('path' in item) {
+    return `${item.kind} ${unhashed(aliased(w, item.path))} ${[item.before, item.after].filter((content) => content !== undefined).join(' -> ')}`;
   }
-  const value = (raw: unknown): string => {
-    if (typeof raw === 'number' && raw >= 1_600_000_000_000) return '<time>';
-    if (typeof raw === 'number' && raw > 0 && item.column === 'brief_bytes') return '<bytes>';
-    return ids(JSON.stringify(raw) ?? String(raw));
-  };
-  const context = CONTEXT_COLUMNS[item.table];
-  return `${at}.${item.column}: ${value(item.before)} -> ${value(item.after)}${context ? ` (${named(item.row, context)})` : ''}`;
+  const masked = Object.keys(MASKED_COLUMNS[item.table] ?? {});
+  const at = `${item.table}${masked.includes('id') || masked.includes('ask_id') ? '["<id>"]' : item.key}`;
+  const named = (columns: readonly string[]) => columns.map((name) => `${name}=${spell(w, item.table, name, item.row[name])}`).join(' ');
+  if (item.kind === 'column') {
+    const { table, column } = item;
+    const context = CONTEXT_COLUMNS[table];
+    return `${at}.${column}: ${spell(w, table, column, item.before)} -> ${spell(w, table, column, item.after)}${context ? ` (${named(context)})` : ''}`;
+  }
+  // Every column of the row, but for those FRESH_ROWS compares one by one.
+  const fresh = Object.keys(FRESH_ROWS[item.table] ?? {});
+  return `${item.kind} ${at} ${named(Object.keys(item.row).filter((name) => !fresh.includes(name)))}`;
 }
 
 /** Each write into its one line of the ledger; what has none, or two, is returned with its content. */
-function classify(items: WriteItem[]): Pick<Refusal, 'unlisted' | 'writes'> {
+function classify(w: Pick<World, 'aliases'>, items: WriteItem[]): Pick<Refusal, 'unlisted' | 'writes'> {
   const writes: Partial<Record<LedgerId, number>> = {};
   const unlisted: string[] = [];
   for (const item of items) {
-    const line = lineOf(item);
+    const line = lineOf(w, item);
     const ids = (Object.keys(LEDGER) as LedgerId[]).filter((id) => LEDGER[id].line === line);
     if (ids.length === 1) writes[ids[0]] = (writes[ids[0]] ?? 0) + 1;
-    else unlisted.push(`${ids.length} lines: ${line} ${'row' in item ? JSON.stringify(item.row) : ''}`);
+    else unlisted.push(`${ids.length} lines: ${line}`);
   }
   return { unlisted, writes };
 }
 
-/** What reached the pane as text: a literal key, a paste, or any character of the body. */
-const typedText = (): string[] =>
-  tmux.sent.filter((line) => / -l /.test(line) || line.startsWith('stdin ') || [...BODY].some((character) => line.includes(character)));
+const holdsBody = (text: string): boolean => [...BODY].some((character) => text.includes(character));
+
+/** The writes that hold any character of the body, in a row or in a file. */
+function bodyWrites(w: World, items: WriteItem[]): string[] {
+  return items
+    .filter((item) => {
+      if (!('path' in item)) return holdsBody(JSON.stringify(item.kind === 'column' ? item.after : item.row) ?? '');
+      const file = path.join(w.dir, item.path);
+      return holdsBody(item.path) || (existsSync(file) && statSync(file).isFile() && holdsBody(readFileSync(file, 'utf8')));
+    })
+    .map((item) => lineOf(w, item));
+}
+
+/** The screens read, each named once per run of the same one. */
+function screens(tool: Tool): string[] {
+  const names = tmux.frames.map((screen) =>
+    screen === READY[tool] ? 'composer' : screen === LOADING ? 'loading' : screen === EXITED[tool] ? 'exited' : 'shell'
+  );
+  return names.filter((name, index) => name !== names[index - 1]);
+}
 
 async function refuse(stage: Stage, tool: Tool): Promise<Refusal> {
   const { mem = 'on', prepare } = PREPARE[stage];
   const w = await world(tool, mem);
   const body = prepare(w, tool);
-  const before = takeWriteSnapshot(w.db, w.roots);
+  const before = w.snapshot();
   const answer = await send(body);
-  const after = takeWriteSnapshot(w.db, w.roots);
+  const inTransaction = w.db.inTransaction;
+  const after = w.snapshot();
+  const items = diffWriteSnapshots(before, after, FRESH_ROWS);
+  const said = answer.body.error ?? '';
   return {
     status: answer.status,
     sendOutcome: answer.body.sendOutcome as Refusal['sendOutcome'],
+    reason: getLastSendAttempt({ worktreeId: WT, cliToolId: tool, instanceId: tool })?.reason ?? null,
+    refusal: REFUSALS.find((text) => said.includes(text)) ?? said,
+    screens: screens(tool),
     tables: Object.keys(after.tables).length,
-    typed: typedText(),
+    places: Object.keys(after.files).filter((name) => !name.includes(path.sep)),
+    inTransaction,
+    typed: [...tmux.typed],
+    bodyWrites: bodyWrites(w, items),
     unknownCommands: [...tmux.unexpected],
-    ...classify(diffWriteSnapshots(before, after, FRESH_ROWS)),
+    failedCommands: [...tmux.failed],
+    ...classify(w, items),
   };
 }
 
@@ -366,24 +462,78 @@ defineTableTest<Refusal>({
 });
 
 describe('the gate itself', () => {
+  const ready = (tool: Tool): string => READY[tool].replace(/^([❯›]).*$/gmu, '$1 ');
+
   it.each(['claude', 'codex'] as const)('sees the body when %s is ready and the send types it', async (tool) => {
     const w = await world(tool, 'on');
-    w.run(READY[tool].replace(/^([❯›]).*$/gmu, '$1 '));
+    w.run(ready(tool));
     await send({});
-    expect(typedText()).toEqual([`-t =${resolveSessionName(tool, WT)}: -l -- ${BODY}`]);
+    expect(tmux.typed).toEqual([`send-keys -t =${resolveSessionName(tool, WT)}: -l -- ${BODY}`]);
+  });
+
+  it('sees the body in the rows of a send that went through', async () => {
+    const w = await world('claude', 'on');
+    w.run(ready('claude'));
+    const before = w.snapshot();
+    const answer = await send({});
+    expect(answer.status).toBe(201);
+    expect(bodyWrites(w, diffWriteSnapshots(before, w.snapshot(), FRESH_ROWS)).map((line) => line.split(' ').slice(0, 2).join(' '))).toEqual([
+      'row-added chat_messages["<id>"]',
+      'worktrees["wt-4466"].last_user_message: "before"',
+    ]);
+  });
+
+  it('sees a body that is pasted, from stdin or from a file, and text typed without -l', async () => {
+    const w = await world('claude', 'on');
+    const { execFile } = await import('child_process');
+    w.run(READY.claude);
+    const name = resolveSessionName('claude', WT);
+    const calls: Array<[string[], string?]> = [
+      [['load-buffer', '-b', 'b', '-'], 'pasted'],
+      [['load-buffer', '-b', 'b', '/tmp/body']],
+      [['paste-buffer', '-b', 'b', '-t', `=${name}:`]],
+      [['send-keys', '-t', `=${name}:`, 'stray words']],
+      [['send-keys', '-t', `=${name}:`, 'C-e', 'C-u']],
+    ];
+    for (const [args, input] of calls) {
+      await new Promise<void>((resolve, reject) => {
+        const child = execFile('tmux', args, (error) => (error ? reject(error) : resolve()));
+        if (input !== undefined) child.stdin?.end(input);
+      });
+    }
+    expect(tmux.typed).toEqual([
+      'load-buffer -b b -',
+      'stdin pasted',
+      'load-buffer -b b /tmp/body',
+      `paste-buffer -b b -t =${name}:`,
+      `send-keys -t =${name}: stray words`,
+    ]);
+  });
+
+  it('keeps the log and database directories inside the snapshot, and writes nothing to the checkout', async () => {
+    const checkout = path.join(process.cwd(), 'data');
+    const listed = () => (existsSync(checkout) ? readdirSync(checkout, { recursive: true }).map(String).sort() : null);
+    const before = listed();
+    const w = await world('codex', 'on');
+    expect(getLogDir()).toBe(path.join(w.dir, 'logs'));
+    expect(process.env.CM_DB_PATH).toBe(path.join(w.dir, 'db', 'cm.db'));
+    expect(Object.keys(process.env).filter((key) => /^(MCBD_|DATABASE_PATH)/.test(key))).toEqual([]);
+    PREPARE['launched, composer gone'].prepare(w, 'codex');
+    await send({});
+    expect(listed()).toEqual(before);
   });
 
   it('returns a write the ledger does not name, with its content', () => {
-    const { unlisted, writes } = classify([
-      { kind: 'file-added', path: 'home/.commandmate/stray' },
+    const { unlisted, writes } = classify({ aliases: [] }, [
+      { kind: 'file-added', path: 'home/.commandmate/stray', after: '1:ab' },
       { kind: 'row-added', table: 'tasks', key: '["t"]', row: { title: 'left behind' } },
       { kind: 'column', table: 'worktrees', key: '["wt-4466"]', column: 'initial_branch', before: null, after: 'feature/b', row: {} },
     ]);
     expect(writes).toEqual({});
     expect(unlisted).toEqual([
-      '0 lines: file-added home/.commandmate/stray ',
-      '0 lines: row-added tasks["t"] {"title":"left behind"}',
-      '0 lines: worktrees["wt-4466"].initial_branch: null -> "feature/b" {}',
+      '0 lines: file-added home/.commandmate/stray 1:ab',
+      '0 lines: row-added tasks["t"] title="left behind"',
+      '0 lines: worktrees["wt-4466"].initial_branch: null -> "feature/b"',
     ]);
   });
 
@@ -392,5 +542,52 @@ describe('the gate itself', () => {
     expect(new Set(lines).size).toBe(lines.length);
     const used = new Set(STAGES.flatMap((stage) => (['claude', 'codex'] as const).flatMap((tool) => Object.keys(expectedRefusal(stage, tool).writes))));
     expect([...used].sort()).toEqual(Object.keys(LEDGER).sort());
+  });
+});
+
+describe('the snapshot and its difference', () => {
+  it('reads rows and files that were added, changed and removed, in every directory', () => {
+    const dir = makeTempDir('write-diff-snapshot-');
+    const db = new SqliteDatabase(':memory:');
+    try {
+      db.exec("CREATE TABLE keyed (id TEXT PRIMARY KEY, a TEXT, b INTEGER); CREATE TABLE plain (a TEXT); CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT)");
+      db.exec("INSERT INTO keyed VALUES ('kept', 'x', 1), ('changed', 'x', 1), ('removed', 'x', 1); INSERT INTO plain VALUES ('one')");
+      for (const made of ['one', 'two']) mkdirSync(path.join(dir, made));
+      const at = (name: string) => path.join(dir, name);
+      for (const name of ['one/kept', 'one/changed', 'one/removed', 'two/skipped']) writeFileSync(at(name), 'a');
+      const options = { skip: ['two/skipped'], aliases: [[dir, '<dir>']] as Array<[string, string]> };
+      const before = takeWriteSnapshot(db, dir, options);
+      expect(Object.keys(before.tables)).toEqual(['counted', 'keyed', 'plain', 'sqlite_sequence']);
+
+      db.exec("UPDATE keyed SET a = 'y' WHERE id = 'changed'; DELETE FROM keyed WHERE id = 'removed'; INSERT INTO keyed VALUES ('added', 'z', 2)");
+      db.exec("INSERT INTO plain VALUES ('two'); INSERT INTO counted DEFAULT VALUES; DELETE FROM counted");
+      writeFileSync(at('one/changed'), 'b');
+      unlinkSync(at('one/removed'));
+      writeFileSync(at('one/added'), `in ${dir}`);
+      writeFileSync(at('two/added'), 'a');
+      writeFileSync(at('two/skipped'), 'b');
+      symlinkSync('added', at('two/link'));
+      mkdirSync(at('two/empty'));
+
+      const A = '1:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb';
+      const B = '1:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d';
+      expect(diffWriteSnapshots(before, takeWriteSnapshot(db, dir, options), { keyed: { b: 1 } })).toEqual([
+        { kind: 'row-added', table: 'keyed', key: '["added"]', row: { id: 'added', a: 'z', b: 2 } },
+        { kind: 'column', table: 'keyed', key: '["added"]', column: 'b', before: 1, after: 2, row: { id: 'added', a: 'z', b: 2 } },
+        { kind: 'column', table: 'keyed', key: '["changed"]', column: 'a', before: 'x', after: 'y', row: { id: 'changed', a: 'y', b: 1 } },
+        { kind: 'row-removed', table: 'keyed', key: '["removed"]', row: { id: 'removed', a: 'x', b: 1 } },
+        { kind: 'row-added', table: 'plain', key: '[2]', row: { __rowid: 2, a: 'two' } },
+        { kind: 'row-added', table: 'sqlite_sequence', key: '[1]', row: { __rowid: 1, name: 'counted', seq: 1 } },
+        { kind: 'file-added', path: 'one/added', before: undefined, after: `8:${createHash('sha256').update('in <dir>').digest('hex')}` },
+        { kind: 'file-changed', path: 'one/changed', before: A, after: B },
+        { kind: 'file-removed', path: 'one/removed', before: A, after: undefined },
+        { kind: 'file-added', path: 'two/added', before: undefined, after: A },
+        { kind: 'file-added', path: 'two/empty', before: undefined, after: 'dir' },
+        { kind: 'file-added', path: 'two/link', before: undefined, after: 'link:added' },
+      ]);
+    } finally {
+      db.close();
+      removeTempDir(dir);
+    }
   });
 });
