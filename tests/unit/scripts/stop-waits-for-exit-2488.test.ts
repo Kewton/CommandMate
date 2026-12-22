@@ -58,7 +58,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
-import { fenceSandbox } from './stop-owner-4919-helpers';
+import { endFixtures, fenceSandbox, fixtureOf, type Fixture } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -151,8 +151,11 @@ let fixtureDir: string;
 let orphanCwd: string | undefined;
 let launched = 0;
 
-/** Orphans this file started, by PID; killed outright in afterAll. */
-const orphanPids: number[] = [];
+/**
+ * Orphans this file started; killed outright in afterAll. By PID and start (Issue #4919): most of them end
+ * during the tests, and another process may have the number by the next run, or by afterAll.
+ */
+const orphans: Fixture[] = [];
 /** Children this file started; killed outright in afterAll. */
 const children: ChildProcess[] = [];
 
@@ -188,7 +191,7 @@ function launchOrphan(args: string[]): { pid: number; out: string } {
   assertSubprocessCompleted(result, 'launch.sh');
   const pid = Number(result.stdout.trim());
   expect(Number.isInteger(pid) && pid > 0, `launch.sh printed "${result.stdout}"`).toBe(true);
-  orphanPids.push(pid);
+  orphans.push(fixtureOf(pid));
   return { pid, out };
 }
 
@@ -312,7 +315,7 @@ type EnvOverride = Record<string, string | undefined>;
 /** Issue #4919: never for the port of a real server, and a signal reaches only the orphans of this file. */
 function runScript(sandbox: string, command: string, env: EnvOverride) {
   const fence = fenceSandbox(sandbox);
-  const fenced = fence.env(env.CM_PORT, orphanPids);
+  const fenced = fence.env(env.CM_PORT, orphans);
   const result = spawnSync('bash', ['-c', command], {
     cwd: sandbox,
     encoding: 'utf8',
@@ -354,13 +357,8 @@ beforeAll(() => {
 
 afterAll(async () => {
   for (const child of children.splice(0)) child.kill('SIGKILL');
-  for (const pid of orphanPids.splice(0)) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // already gone, which is what most of these tests assert
-    }
-  }
+  // Most are already gone, which is what most of these tests assert.
+  endFixtures(orphans.splice(0));
   await sleep(200);
   removeTempDir(fixtureDir);
 });
@@ -560,7 +558,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(result.stdout).toContain('✓ Server started successfully');
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphanPids.push(startedPid);
+    orphans.push(fixtureOf(startedPid));
     expect(alive(startedPid)).toBe(true);
   });
 
@@ -608,7 +606,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(alive(npmLike.pid)).toBe(false);
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphanPids.push(startedPid);
+    orphans.push(fixtureOf(startedPid));
     expect(alive(startedPid)).toBe(true);
 
     // #2473 again: the connected client went through both halves untouched.
@@ -637,14 +635,16 @@ describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
 
   it.each(['stop.sh', 'stop-server.sh'])('%s: a signal to a process that is not on the list is not sent, and is red', async (script) => {
     const server = await startSlowListener(0);
-    const listed = orphanPids.splice(0);
+    const listed = orphans.splice(0);
+    // What an orphan that ended leaves on the list, once another process has its number.
+    orphans.push({ pid: server.pid, start: 'Thu Jan 1 00:00:00 1970' });
     try {
       expect(() =>
         runScript(sandbox, `bash scripts/${script}`, { CM_PORT: String(server.port), CM_STOP_GRACE_SECONDS: '1' })
       ).toThrow(/not the test's/);
       expect(alive(server.pid)).toBe(true);
     } finally {
-      orphanPids.push(...listed);
+      orphans.splice(0, orphans.length, ...listed);
     }
   });
 });

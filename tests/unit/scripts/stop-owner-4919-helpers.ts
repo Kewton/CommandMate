@@ -8,8 +8,8 @@
  *   - `runIn` is the one way to run them, and it throws without a port, and for 3000 and 60301. The rows
  *     about the default port run with an `lsof` that never looks at the machine's ports;
  *   - `kill` is replaced twice, as bash's builtin (a function, through BASH_ENV) and as the program xargs
- *     starts (bin/kill). A signal for a process that is not on the list of this test's own is not sent;
- *     it is written down, and `runIn` throws.
+ *     starts (bin/kill). A signal for a process that is not on the list of this test's own, by its number
+ *     and its start, is not sent; it is written down, and `runIn` throws.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
@@ -95,9 +95,46 @@ if (spec.child) {
 }
 `;
 
+/**
+ * A process of the tests. The number alone could be another process's by the time a signal goes to it, so
+ * the start says which one is meant, as in the scripts under test (to the second: `ps` tells no more).
+ */
+export interface Fixture {
+  pid: number;
+  start: string;
+}
+
+/** Empty when there is no such process. The fence reads it in the same words. */
+const startOf = (pid: number): string =>
+  spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { NODE_ENV: 'test', LC_ALL: 'C', TZ: 'UTC0' } })
+    .stdout.trim().replace(/ +/g, ' ');
+
+/** To be taken right after the start of the process. */
+export const fixtureOf = (pid: number): Fixture => ({ pid, start: startOf(pid) });
+
+export const stillThere = ({ pid, start }: Fixture): boolean => start !== '' && startOf(pid) === start;
+
+/** The clean-up: ends those that are still the process they were. */
+export function endFixtures(fixtures: readonly Fixture[]): void {
+  for (const fixture of fixtures) {
+    if (!stillThere(fixture)) continue;
+    try {
+      process.kill(fixture.pid, 'SIGKILL');
+    } catch {
+      // It ended.
+    }
+  }
+}
+
+const allowedLines = (fixtures: readonly Fixture[]): string => fixtures.map(({ pid, start }) => `${pid} ${start}\n`).join('');
+
+/** What the fence compares, for the test that takes the start out of it. */
+export const FENCE_MATCH = 'grep -qxF -e "$pid $start"';
+export const FENCE_MATCH_NUMBER_ONLY = 'grep -q -e "^$pid "';
+
 const FENCE = `
 fenced_kill() {
-  local signal=-TERM arg rc=0 zero=false
+  local signal=-TERM arg pid start rc=0 zero=false
   case "$1" in
     -0) zero=true; signal=-0; shift ;;
     --) shift ;;
@@ -105,10 +142,14 @@ fenced_kill() {
   esac
   [ "$1" = "--" ] && shift
   for arg in "$@"; do
+    pid=\${arg#-}
+    start=$(LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')
     if [ "$zero" = true ]; then
       /bin/kill -0 "$arg" 2>/dev/null || rc=1
-    elif grep -qx -e "\${arg#-}" "$FENCE_DIR/allowed"; then
-      echo "$signal \${arg#-}" >> "$FENCE_DIR/sent"
+    elif [ -z "$start" ] && grep -q -e "^$pid " "$FENCE_DIR/allowed"; then
+      rc=1 # one of the test's, and it ended: there is nobody to signal
+    elif ${FENCE_MATCH} "$FENCE_DIR/allowed"; then
+      echo "$signal $pid" >> "$FENCE_DIR/sent"
       /bin/kill "$signal" -- "$arg" 2>/dev/null || rc=1
     else
       echo "$signal $arg" >> "$FENCE_DIR/blocked"
@@ -122,11 +163,22 @@ fenced_kill() {
 /**
  * Real answers, except that the directory of the PIDs in UNREADABLE cannot be read, and that a look at the
  * ports fails as FAIL_PORTS says, `<which look>/<how>`. The looks are `port`, who listens on the port (from the
- * FAIL_FROM-th time on), and `ports`, which ports a process has; `silent` fails without a word.
+ * FAIL_FROM-th time on), and `ports`, which ports a process has; `silent` fails without a word. `warning` is
+ * a real answer after a warning, which is only told as lsof tells it: not with -w, nor with -t, which means -w,
+ * unless a +w follows.
  */
 const LSOF = `#!/bin/bash
 fail() {
   [ "\${FAIL_PORTS#*/}" = silent ] && exit 2
+  if [ "\${FAIL_PORTS#*/}" = warning ]; then
+    case " $* " in
+      *" +w "*) ;;
+      *" -w "*|*" -t "*) return ;;
+    esac
+    echo "lsof: WARNING: can't stat() fuse file system /mnt/other" >&2
+    echo '      Output information may be incomplete.' >&2
+    return
+  fi
   echo 'lsof: cannot read the kernel tables' >&2
   exit 1
 }
@@ -134,9 +186,9 @@ case " $* " in
   *" -iTCP:"*)
     if [ "\${FAIL_PORTS%%/*}" = port ]; then
       echo look >> "$FENCE_DIR/looks"
-      [ "$(grep -c look "$FENCE_DIR/looks")" -lt "\${FAIL_FROM:-1}" ] || fail
+      [ "$(grep -c look "$FENCE_DIR/looks")" -lt "\${FAIL_FROM:-1}" ] || fail "$@"
     fi ;;
-  *" -iTCP "*) [ "\${FAIL_PORTS%%/*}" != ports ] || fail ;;
+  *" -iTCP "*) [ "\${FAIL_PORTS%%/*}" != ports ] || fail "$@" ;;
 esac
 case " $* " in
   *" -d cwd "*) ;;
@@ -168,22 +220,19 @@ exec ps "$@"
 `;
 
 /**
- * For a machine without lsof: `ss -l` has the listeners, `fuser` everyone with a socket on that local port.
- * SS_LISTENER and SS_CLIENT are PIDs, told while they run; `hidden` is a listener whose PID ss does not tell.
+ * What a machine without lsof may have instead. They would answer with the PID SS_LISTENER, while it runs, and
+ * no script is to ask them: a line of `ss` cannot be read without doubt, and `fuser` names clients too.
  */
 const SS = `#!/bin/bash
-[ -z "$SS_FAILS" ] || exit 1
-case " $* " in *H*) ;; *) echo 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process' ;; esac
-if [ "$SS_LISTENER" = hidden ]; then
-  echo "LISTEN 0 511 127.0.0.1:$CM_PORT 0.0.0.0:*"
-elif [ -n "$SS_LISTENER" ] && /bin/kill -0 "$SS_LISTENER" 2>/dev/null; then
+echo "ss $*" >> "$FENCE_DIR/calls"
+echo 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process'
+if [ -n "$SS_LISTENER" ] && /bin/kill -0 "$SS_LISTENER" 2>/dev/null; then
   echo "LISTEN 0 511 127.0.0.1:$CM_PORT 0.0.0.0:* users:((\\"node\\",pid=$SS_LISTENER,fd=18))"
 fi
 `;
 const FUSER = `#!/bin/bash
-for pid in $SS_LISTENER $SS_CLIENT; do
-  /bin/kill -0 "$pid" 2>/dev/null && printf ' %s' "$pid"
-done
+echo "fuser $*" >> "$FENCE_DIR/calls"
+/bin/kill -0 "$SS_LISTENER" 2>/dev/null && printf ' %s' "$SS_LISTENER"
 `;
 
 /** Makes the box a machine without lsof (for the ports; macOS has no other way to read a directory). */
@@ -216,6 +265,8 @@ export interface Box {
 
 const roots: string[] = [];
 const children: ChildProcess[] = [];
+/** Everything `start` started, children included: what is left when the leader of its group ended. */
+const fixtures: Fixture[] = [];
 
 export function pidAlive(pid: number): boolean {
   try {
@@ -228,6 +279,8 @@ export function pidAlive(pid: number): boolean {
 
 afterEach(async () => {
   for (const child of children.splice(0)) {
+    // Once it was collected, its number is anybody's.
+    if (child.exitCode !== null || child.signalCode !== null) continue;
     try {
       // Its own group: detached, so what it started goes with it and nothing else does.
       process.kill(-child.pid!, 'SIGKILL');
@@ -236,6 +289,7 @@ afterEach(async () => {
     }
     if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
   }
+  endFixtures(fixtures.splice(0));
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -255,7 +309,7 @@ const isForbidden = (port: number): boolean => !Number.isInteger(port) || port <
  */
 export function fenceSandbox(sandbox: string): {
   /** What to add, last, to the environment of a run. Throws for a port that a test may not use. */
-  env: (port: string | undefined, mayBeSignalled: readonly number[]) => Record<string, string>;
+  env: (port: string | undefined, mayBeSignalled: readonly Fixture[]) => Record<string, string>;
   /** To call after the run: throws when a signal was held back. */
   check: () => void;
 } {
@@ -265,7 +319,7 @@ export function fenceSandbox(sandbox: string): {
   return {
     env(port, mayBeSignalled) {
       if (isForbidden(Number(port ?? NaN))) throw new Error(`refusing to run a stop or a start for port ${String(port)}`);
-      fs.writeFileSync(path.join(root, 'allowed'), [...mayBeSignalled, ''].join('\n'));
+      fs.writeFileSync(path.join(root, 'allowed'), allowedLines(mayBeSignalled.filter(stillThere)));
       return {
         CM_PORT: String(port),
         HOME: path.join(root, 'home'),
@@ -356,7 +410,9 @@ export async function start(box: Box, name: string, spec: ProcSpec, childName = 
   if (answer.child) box.procs.set(childName, answer.child.pid);
   if (answer.child?.child) box.procs.set('grandchild', answer.child.child.pid);
   if (answer.sibling) box.procs.set('sibling', answer.sibling.pid);
-  fs.writeFileSync(path.join(box.fence, 'allowed'), [...box.procs.values(), ''].join('\n'));
+  const started = [answer, answer.child, answer.child?.child, answer.sibling].flatMap((one) => (one ? [fixtureOf(one.pid)] : []));
+  fixtures.push(...started);
+  fs.appendFileSync(path.join(box.fence, 'allowed'), allowedLines(started));
   return { pid: answer.pid, port: answer.port ?? answer.child?.port ?? 0 };
 }
 

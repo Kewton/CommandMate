@@ -9,12 +9,16 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  FENCE_MATCH,
+  FENCE_MATCH_NUMBER_ONLY,
   SCENES,
   SKIP,
   TIMEOUT,
   addPm2,
   aliveNames,
   callsOf,
+  endFixtures,
+  fixtureOf,
   freePort,
   makeBox,
   mutate,
@@ -42,6 +46,42 @@ describe.skipIf(SKIP)('Issue #4919: the fence of these tests', () => {
     fs.writeFileSync(path.join(box.fence, 'allowed'), '');
     await expect(runIn(box, command, { port: await freePort(), env: { TARGET: String(pid) } })).rejects.toThrow(/not the test's/);
     expect(pidAlive(pid)).toBe(true);
+  });
+
+  /** A listed number that a later process has by now: the same number, another start. */
+  const ANOTHER_START = 'Thu Jan 1 00:00:00 1970';
+
+  it.each([
+    ['the builtin', 'kill "$TARGET"'],
+    ['xargs', 'echo "$TARGET" | xargs kill -9'],
+  ])('nor one to a process that has the number of a listed one by now: %s', async (_label, command) => {
+    const box = makeBox();
+    const { pid } = await start(box, 'ours', { cwd: box.here });
+    fs.writeFileSync(path.join(box.fence, 'allowed'), `${pid} ${ANOTHER_START}\n`);
+    await expect(runIn(box, command, { port: await freePort(), env: { TARGET: String(pid) } })).rejects.toThrow(/not the test's/);
+    expect(pidAlive(pid)).toBe(true);
+  });
+
+  it('mutation: a fence that looks at the number only lets that one through', async () => {
+    const box = makeBox();
+    const { pid } = await start(box, 'ours', { cwd: box.here });
+    fs.writeFileSync(path.join(box.fence, 'allowed'), `${pid} ${ANOTHER_START}\n`);
+    const file = path.join(box.root, 'bash-env.sh');
+    const text = fs.readFileSync(file, 'utf8');
+    expect(text).toContain(FENCE_MATCH);
+    fs.writeFileSync(file, text.replaceAll(FENCE_MATCH, FENCE_MATCH_NUMBER_ONLY));
+    await runIn(box, 'kill "$TARGET"', { port: await freePort(), env: { TARGET: String(pid) } });
+    expect(sentTo(box)).toEqual([`-TERM ${pid}`]);
+  });
+
+  it('the clean-up passes such a process over, and ends its own', async () => {
+    const box = makeBox();
+    const { pid } = await start(box, 'ours', { cwd: box.here });
+    endFixtures([{ pid, start: ANOTHER_START }]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(pidAlive(pid)).toBe(true);
+    endFixtures([fixtureOf(pid)]);
+    await vi.waitFor(() => expect(pidAlive(pid)).toBe(false));
   });
 
   it.each([3000, 60301, 0, NaN, 'default'] as const)('nothing runs for port %s', async (port) => {

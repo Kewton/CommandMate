@@ -35,7 +35,8 @@ const STOPS = ['stop.sh', 'stop-server.sh'];
 const fileOf = (box: Box): string => fs.readFileSync(pidFileOf(box), 'utf8');
 
 describe.skipIf(SKIP).each(STOPS)('Issue #4919: a look that fails is not "nobody" (%s)', (script) => {
-  it.each(['port/message', 'port/silent', 'ports/message', 'ports/silent'])('%s: nothing is stopped, and the file stays', async (how) => {
+  // A warning may be about the very table that was asked for, and lsof has no answer that proves "nobody".
+  it.each(['port/message', 'port/silent', 'port/warning', 'ports/message', 'ports/silent', 'ports/warning'])('%s: nothing is stopped, and the file stays', async (how) => {
     const box = makeBox();
     const { port } = await SCENES['8 nobody on P, the file names ours on no port'](box);
     const before = fileOf(box);
@@ -46,7 +47,19 @@ describe.skipIf(SKIP).each(STOPS)('Issue #4919: a look that fails is not "nobody
     expect(fileOf(box)).toBe(before);
   });
 
-  it.each(['port/message', 'port/silent'])('%s at the last look: no success, and the file stays', async (how) => {
+  it('a warning with a PID: nothing is stopped, the file stays, and the warning is shown', async () => {
+    const box = makeBox();
+    const { port } = await SCENES['1 ours on P, named by the file'](box);
+    const before = fileOf(box);
+    const result = await runIn(box, `./scripts/${script}`, { port, env: { FAIL_PORTS: 'port/warning' } });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("lsof: WARNING: can't stat() fuse file system /mnt/other");
+    expect(result.stderr).toContain('docs/user-guide/cli-setup-guide.md');
+    expect(sentTo(box)).toEqual([]);
+    expect(fileOf(box)).toBe(before);
+  });
+
+  it.each(['port/message', 'port/silent', 'port/warning'])('%s at the last look: no success, and the file stays', async (how) => {
     const box = makeBox();
     const { port } = await SCENES['1 ours on P, named by the file'](box);
     const before = fileOf(box);
@@ -69,31 +82,33 @@ describe.skipIf(SKIP)('Issue #4919: no start after a look that failed', () => {
 });
 
 describe.skipIf(SKIP).each(STOPS)('Issue #4919: without lsof (%s)', (script) => {
-  async function run(env: (pid: { server: number; client: number }) => Record<string, string>) {
+  it.each([
+    '1 ours on P, named by the file',
+    '8 nobody on P, the file names ours on no port',
+    '9 nobody on P, the file names an ended process',
+  ])('%s: nothing is stopped, the file stays, it says what to do, and ss and fuser are not asked', async (situation) => {
     const box = makeBox();
     withoutLsof(box);
-    // Both run from this checkout: only that one of them listens tells them apart.
-    const { pid: server, port } = await start(box, 'server', { cwd: box.here, listen: 0 });
-    const { pid: client } = await start(box, 'client', { cwd: box.here });
-    const { code } = await runIn(box, `./scripts/${script}`, { port, env: env({ server, client }) });
-    return { code, signalled: signalledNames(box) };
-  }
-
-  it('stops the listener and not its client', async () => {
-    const answer = await run(({ server, client }) => ({ SS_LISTENER: String(server), SS_CLIENT: String(client) }));
-    expect(answer).toEqual({ code: 0, signalled: ['server'] });
+    const { port } = await SCENES[situation](box);
+    const before = fileOf(box);
+    const listener = box.procs.get('child');
+    const result = await runIn(box, `./scripts/${script}`, { port, env: listener ? { SS_LISTENER: String(listener) } : {} });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('ERROR: Nothing was stopped');
+    expect(result.stderr).toContain('lsof was not found. Install it');
+    expect(result.stderr).toContain('docs/user-guide/cli-setup-guide.md');
+    expect(sentTo(box)).toEqual([]);
+    expect(callsOf(box)).toEqual([]);
+    expect(fileOf(box)).toBe(before);
   });
+});
 
-  it('leaves the client of a server that is gone alone', async () => {
-    expect(await run(({ client }) => ({ SS_CLIENT: String(client) }))).toEqual({ code: 0, signalled: [] });
-  });
-
-  it('refuses when the PID of a listener is not told', async () => {
-    expect(await run(({ client }) => ({ SS_LISTENER: 'hidden', SS_CLIENT: String(client) }))).toEqual({ code: 1, signalled: [] });
-  });
-
-  it('refuses when ss fails', async () => {
-    expect(await run(({ client }) => ({ SS_FAILS: '1', SS_CLIENT: String(client) }))).toEqual({ code: 1, signalled: [] });
+describe.skipIf(SKIP)('Issue #4919: no start on a machine without lsof', () => {
+  it.each(['restart.sh', 'restart-nobuild.sh'])('%s', async (script) => {
+    const box = makeBox();
+    withoutLsof(box);
+    expect((await runIn(box, `./scripts/${script}`, { port: await freePort() })).code).toBe(1);
+    expect(callsOf(box)).toEqual([]);
   });
 });
 
@@ -190,6 +205,20 @@ describe.skipIf(SKIP)('Issue #4919: the way by hand in the documents', () => {
     expect(signalledNames(box)).toEqual(['ours']);
   });
 
+  it.each([
+    ['docs/user-guide/cli-setup-guide.md', '### ポート競合', '警告'],
+    ['docs/en/user-guide/cli-setup-guide.md', '### Port Conflict', 'warning'],
+  ])('%s has the section the stop scripts name, for a machine without lsof or with its warnings', (rel, heading, warning) => {
+    const text = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    const section = text.slice(text.indexOf(heading)).split('\n### ')[0];
+    expect(section.startsWith(heading)).toBe(true);
+    expect(section).toContain('ss -ltnp');
+    expect(section).toContain(warning);
+    const helper = fs.readFileSync(path.join(REPO_ROOT, 'scripts/lib/port-pids.sh'), 'utf8');
+    expect(helper).toContain(rel);
+    expect(helper).toContain(heading.replace('### ', ''));
+  });
+
   it('uat.md does not say that stop.sh stops whoever is on the port', () => {
     const text = fs.readFileSync(path.join(REPO_ROOT, '.claude/commands/uat.md'), 'utf8');
     const line = text.split('\n').find((one) => one.startsWith('`./scripts/stop.sh` / `./scripts/build-and-start.sh`'));
@@ -200,12 +229,26 @@ describe.skipIf(SKIP)('Issue #4919: the way by hand in the documents', () => {
 });
 
 describe.skipIf(SKIP)('Issue #4919: mutations of these looks are red', () => {
-  it('a listener without a PID is passed over', async () => {
+  it('without lsof, ss is asked instead', async () => {
     const box = makeBox();
+    mutate(box, 'lib/port-pids.sh', 'told=false  # no lsof', `pids=$(ss -ltnp | sed -n 's/.*pid=\\([0-9]*\\),.*/\\1/p')`);
     withoutLsof(box);
-    mutate(box, 'lib/port-pids.sh', 'grep -qx -- -', 'false');
-    const { code } = await runIn(box, './scripts/stop.sh', { port: await freePort(), env: { SS_LISTENER: 'hidden' } });
-    expect(code).toBe(0);
+    const { pid, port } = await start(box, 'ours', { cwd: box.here, listen: 0 });
+    await runIn(box, './scripts/stop.sh', { port, env: { SS_LISTENER: String(pid) } });
+    expect(signalledNames(box)).toEqual(['ours']);
+  });
+
+  it.each([
+    ['the warnings of the first look are suppressed', 'port/warning', '-sTCP:LISTEN -t +w', '-sTCP:LISTEN -t'],
+    ['the warnings of the first look are passed over', 'port/warning', "grep -qvE '^[0-9]*$'", "grep -vE 'WARNING|incomplete' | grep -qvE '^[0-9]*$'"],
+    ['the warnings about the PID file are suppressed', 'ports/warning', 'lsof +w -nP -a', 'lsof -w -nP -a'],
+    ['the warnings about the PID file are passed over', 'ports/warning', "grep -qvE '^(p", "grep -vE 'WARNING|incomplete' | grep -qvE '^(p"],
+  ])('%s', async (_label, how, from, to) => {
+    const box = makeBox();
+    mutate(box, 'lib/port-pids.sh', from, to);
+    const { port } = await SCENES['8 nobody on P, the file names ours on no port'](box);
+    await runIn(box, './scripts/stop.sh', { port, env: { FAIL_PORTS: how } });
+    expect(signalledNames(box)).toEqual(['parent']);
   });
 
   it('the PID file is removed without a look', async () => {

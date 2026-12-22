@@ -819,7 +819,7 @@ const FAILURE_STDOUT: Partial<Record<ScriptId, string>> = {
 };
 
 function lsofLine(port: number): string {
-  return `lsof -nP -iTCP:${port} -sTCP:LISTEN -t`;
+  return `lsof -nP -iTCP:${port} -sTCP:LISTEN -t +w`;
 }
 
 /** Issue #4919: one look at whose process it is. Linux reads /proc, without a program. */

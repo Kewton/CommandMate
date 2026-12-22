@@ -37,7 +37,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
-import { fenceSandbox } from './stop-owner-4919-helpers';
+import { fenceSandbox, fixtureOf, type Fixture } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const HELPER = path.join(REPO_ROOT, 'scripts/lib/port-pids.sh');
@@ -318,7 +318,7 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
     });
 
     /** Issue #4919: never for the port of a real server, and a signal reaches only `mayBeSignalled`. */
-    function runStop(script: string, port: string | undefined, mayBeSignalled: number[]) {
+    function runStop(script: string, port: string | undefined, mayBeSignalled: Fixture[]) {
       const fence = fenceSandbox(sandbox);
       const fenced = fence.env(port, mayBeSignalled);
       const result = spawnSync('bash', [path.join(sandbox, 'scripts', script)], {
@@ -341,7 +341,9 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
       'Issue #4919: %s: a signal to a process that is not on the list is not sent, and is red',
       async (script) => {
         const fixture = await startListenerWithClient(dir, sandbox);
-        expect(() => runStop(script, String(fixture.port), [])).toThrow(/not the test's/);
+        // Its number is listed, for a process that began at another time.
+        const reused = { pid: fixture.listenerPid, start: 'Thu Jan 1 00:00:00 1970' };
+        expect(() => runStop(script, String(fixture.port), [reused])).toThrow(/not the test's/);
         expect(fixture.listener.exitCode).toBeNull();
         expect(fixture.listener.signalCode).toBeNull();
       }
@@ -351,7 +353,7 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
       const fixture = await startListenerWithClient(dir, sandbox);
       expect(portOnlyPids(fixture.port)).toContain(fixture.clientPid);
 
-      const result = runStop(script, String(fixture.port), [fixture.listenerPid, fixture.clientPid]);
+      const result = runStop(script, String(fixture.port), [fixtureOf(fixture.listenerPid), fixtureOf(fixture.clientPid)]);
       expect(result.status, result.stderr).toBe(0);
 
       // The target was named, by its command line, before it was signalled.
