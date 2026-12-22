@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Highlight**: エージェントの返事の本文にある `(y/n)` などの行を確認画面と読み、送信を断ったり「はい」を依頼として送ったりしていた問題を直しました（#4921）。3 分割の画面で 1 つの枠の検索がほかの枠にも開く問題（#4910）と、狭い窓の codex で入力欄が空でも送信を断る問題（#4839）も直しています。開発用には、本番が動いている checkout でのビルドを何も変えずに断り、dev の出力先を `.next-dev` に分けました（#4572）。CI は全ジョブを `ubuntu-24.04-arm` へ移し、Unit Tests を 12 shard に分けました（#4691）。
 
+### Added
+
+- **chore(catalog): claude の `/big-bets` を組み込みコマンドカタログに追加し、claude の attestation を 2.1.355 で採り直す** (#4828): https://code.claude.com/docs/en/commands.md（2026-12-22 読み取り、claude 2.1.355）に載った `/big-bets`（"Start a cloud session to find the work that could make or save you the most money"、v2.1.354 以降、順に提供中）を claude 向けに追加（人の判断で載せる）。claude の attestation は 126 → 127 件・version 2.1.353 → 2.1.355。attestation は人の委任で PM が代わりに書いた（#4828 は開いたまま）。
+
 ### Changed
 
 - **ci(runner): CI の全ジョブを GitHub の `ubuntu-24.04-arm` へ移し、Unit Tests を 4 shard から 12 shard に分ける** (#4691): `.github/workflows/ci-pr.yml` の `runs-on` を、全ジョブ `ubuntu-24.04-arm` の固定の名にした。self-hosted のランナーは開発機の中のコンテナで、手元の検証と CPU を奪い合うため。`ubuntu-latest` は 26.04 で、Playwright が対応せず E2E が落ちるので使わない（#4861）。`ubuntu-24.04` も、self-hosted のランナーが同じ名の札を持ち、ジョブがそちらに渡るので使わない。`test-unit` は matrix `[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]`・`npm run test:unit -- --shard=N/12`・ジョブ名 `Unit Tests (shard N/12)` にした。12-19〜12-21 の成功した run 46 本で shard 4/4 の最長が 27.8 分に達し、上限 30 分まで 2.2 分しか無かったため。先に 8 本を試し、最長が 25.7 分の run（50862104823）があったので 12 本にした（同じ所要での計算では最長 20.8 分。実測ではない）。流す試験の集合・上限 30 分・集約の名前と判定（main の必須チェック）・E2E の 3 shard は変えない。`scripts/orchestrate/merge-pr.mjs` の `LAST_REQUIRED_CHECKS` も `Unit Tests (shard 1/12)`〜`(12/12)` にした（計 28 件）。分母・matrix・待つ名前のどれかだけを変えるか、`runs-on` を `ubuntu-24.04-arm` から外すと、`tests/unit/scripts/orchestrate/unit-shards-4691.test.ts` が落ちる。**マージ後は、`/12` の一覧を持つ版（最新の develop）の merge-pr で開いている PR を待つ**（古い版は `/4` の名前を待って時間切れになる。早くマージすることはない）。

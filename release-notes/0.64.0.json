@@ -7,15 +7,20 @@
   },
   "added": [
     {
-      "ja": "Claude Code のスラッシュコマンドの候補に /big-bets を追加しました。",
-      "en": "Added /big-bets to the Claude Code slash command suggestions."
+      "ja": "Claude Code のスラッシュコマンドの候補に /big-bets を追加しました（順に提供中のため、メニューに出ないことがあります）。",
+      "en": "Added /big-bets to the Claude Code slash command suggestions (it is rolling out gradually, so it may not appear in your menu yet)."
     }
   ],
-  "improved": [],
+  "improved": [
+    {
+      "ja": "git clone で使っている場合の更新の案内を、サーバーを止めてからビルドする順に直しました。",
+      "en": "For git clone installs, the update instructions now stop the server before building."
+    }
+  ],
   "fixed": [
     {
-      "ja": "返事の本文に (y/n) などで終わる行があると、確認待ちと表示されて送信が断られる問題を直しました。",
-      "en": "Fixed replies ending a line with (y/n) or similar being shown as waiting for confirmation and blocking sending."
+      "ja": "返事の本文に (y/n) などで終わる行があると、確認待ちと表示されて送信が断られる問題を直しました。Auto-Yes もその行に答えなくなります。",
+      "en": "Fixed replies ending a line with (y/n) or similar being shown as waiting for confirmation and blocking sending. Auto-Yes no longer answers such lines either."
     },
     {
       "ja": "3 分割の画面で 1 つの枠のターミナル検索を開くと、ほかの枠にも検索バーが開く問題を直しました。",
