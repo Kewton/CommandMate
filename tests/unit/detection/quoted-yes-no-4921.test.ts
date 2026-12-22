@@ -133,6 +133,7 @@ import {
   typedInBox,
   UNDER_LIVE,
   visible,
+  WRITTEN_OUT,
   type Base,
   type GateOutcome,
   type GateRow,
@@ -388,6 +389,18 @@ describe('[#4921] live, under the input box: still a confirmation', () => {
         }
       }
     });
+  });
+});
+
+describe('[#4921] one screen with the rows it carries written out', () => {
+  it('every reader carries them, and so does the oracle\'s own `carried()`', () => {
+    const base = BASES.find(b => b.name === WRITTEN_OUT.base)!;
+    const raw = liveUnderBox(base, [FORMS[0].row(LIVE)], []);
+    const prompt = { ...CONFIRMATION['(y/n)'](LIVE), ...WRITTEN_OUT.carries };
+    expect(READ.status(raw, base.tool)).toEqual({ status: 'waiting', active: true, detected: true, prompt });
+    expect(READ.answer(raw, base.tool)).toEqual({ active: true, prompt, refusal: null });
+    expect(READ.history(raw, base.tool)).toEqual({ active: true, prompt });
+    expect(carried(raw, base.asks.alone)).toEqual(WRITTEN_OUT.carries);
   });
 });
 
@@ -765,6 +778,9 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
       for (const [tool, screen, before, after] of GATE_PROMPTS) expect(before, `${tool} | ${screen}`).toEqual(after);
     });
 
+    // Compared at the reader (`detectPromptWithOptions`). The captureTop step the
+    // poller lays over it (`withCaptureTopCompleteness`) is seen by the keys of
+    // GATE_ROWS below. `before` is written by hand, checked on a copy of 5f9a207e2's src.
     it.each(GATE_PROMPTS)('%s, %s: the question the answer is decided on', (tool, screen, _before, { reach, ...after }) => {
       const raw = screens[screen](tool);
       expect(READ.history(raw, tool)).toEqual(

@@ -251,6 +251,56 @@ export function carried(raw: string, [top, completeness]: Reach, last?: number):
 }
 
 /**
+ * One screen's rows written out letter by letter, not through `carried()`: a
+ * mistake shared by that function and the product would pass everywhere else.
+ * `opencode done` with `  Overwrite the config? (y/n)` under its box; the rows
+ * are the capture's 37 to 199, without the box's border, blanks folded.
+ */
+export const WRITTEN_OUT: { base: string; carries: Readonly<Record<string, string>> } = {
+  base: 'opencode done',
+  carries: {
+    instructionText: [
+      '1. The SSH client process dies.',
+      "     2. SIGHUP is sent to the SSH session's process group.",
+      '     3. The tmux client receives SIGHUP and exits — but it is just a thin ',
+      '        rendering layer.',
+      '     4. The tmux server is in a completely separate session and receives ',
+      '        nothing. It keeps running.',
+      '     5. Your shell, editor, or long-running build inside tmux never knows ',
+      '        anything happened.',
+      '',
+      '     When you reconnect, a new tmux client attaches to the still-running ',
+      '     server socket, and your session is exactly as you left it.',
+      '',
+      '     ▣  Build · Claude Sonnet 4.6 · 12.1s',
+      '',
+      ' Build · Claude Sonnet 4.6 GitHub Copilot                                 ',
+      '',
+      '   /private/var/folders/07/                            8.9K (1%) ·  ctrl+p ',
+      '   jbhw26n10nj_59d4yp7g5lx80000gn/T/cmate-canary-home-              commands',
+      '   uwFr0l/work/opencode-turn-complete',
+      '  Overwrite the config? (y/n)',
+    ].join('\n'),
+    approvalTarget: [
+      'anything happened.',
+      '',
+      '     When you reconnect, a new tmux client attaches to the still-running',
+      '     server socket, and your session is exactly as you left it.',
+      '',
+      '     ▣  Build · Claude Sonnet 4.6 · 12.1s',
+      '',
+      ' Build · Claude Sonnet 4.6 GitHub Copilot',
+      '',
+      '   /private/var/folders/07/                            8.9K (1%) ·  ctrl+p',
+      '   jbhw26n10nj_59d4yp7g5lx80000gn/T/cmate-canary-home-              commands',
+      '   uwFr0l/work/opencode-turn-complete',
+      '  Overwrite the config? (y/n)',
+    ].join('\n'),
+    approvalTargetCompleteness: 'truncated',
+  },
+};
+
+/**
  * copilot's STATUS settles a working screen from its bottom row and hands the
  * generic parser's reading along with it, not published (`hasActivePrompt` is
  * false). So a quotation within the last 20 rows, or a draft, still rides there:
