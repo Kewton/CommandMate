@@ -131,6 +131,7 @@ const WHOLE: ReadonlyArray<readonly [file: string, roots: readonly string[]]> = 
  * cannot decide it. The third column says where it really goes. The budget applies all the same.
  */
 const ELSEWHERE: ReadonlyArray<readonly [file: string, roots: readonly string[], walks: string]> = [
+  ['tests/helpers/write-diff-snapshot.ts', [UNDECIDED], 'the temp worktree of a row (send-refusal-write-diff-4466)'],
   ['tests/integration/send-operation-table-4466.test.ts', [UNDECIDED], 'the temp worktree of a row'],
   ['tests/integration/skills/mvp-harness.ts', [UNDECIDED], 'the temp worktree a skill is installed into'],
   ['tests/unit/guards/handoff-auth-gateway-4345.test.ts', [UNDECIDED, 'src'], 'src/ of the root handed in: the repository, or a temp copy in the control'],
