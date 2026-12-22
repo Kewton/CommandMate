@@ -61,7 +61,8 @@ const LOGGED = (name: string, rest: string): string => `#!/bin/bash\necho "${nam
 
 /**
  * `FAKE_APPEAR` names the fake at which another start brings a production server up from this checkout, on
- * another port, with its PID file. `FAKE_NEXT` makes the fake build load the real next.config.js.
+ * another port, with its PID file. `FAKE_STEPS` lists the servers of the override table below: before the
+ * second check and before the build's, they come and go as planned. `FAKE_NEXT` makes the fake build load the real next.config.js.
  */
 const FAKES: Record<string, string> = {
   'appear-at': [
@@ -72,11 +73,19 @@ const FAKES: Record<string, string> = {
     'until [ -s "$FAKE_CALLS.up" ]; do /bin/sleep 0.05; done',
     '',
   ].join('\n'),
-  mkdir: '#!/bin/bash\nappear-at mkdir\nPATH=/usr/bin:/bin exec mkdir "$@"\n',
+  'next-step': [
+    '#!/bin/bash',
+    '[ -n "$FAKE_STEPS" ] || exit 0',
+    'echo "$1" > "$FAKE_CALLS.step"',
+    'for file in $FAKE_STEPS; do until [ "$(cat "$file")" = "$1" ]; do /bin/sleep 0.02; done; done',
+    '',
+  ].join('\n'),
+  mkdir: '#!/bin/bash\nappear-at mkdir\nnext-step 2\nPATH=/usr/bin:/bin exec mkdir "$@"\n',
   npm: LOGGED(
     'npm',
     [
       'appear-at "npm $*"',
+      `[ "$*" = 'run build:all' ] && next-step 3`,
       `[ "$*" = 'run build:all' ] && [ -n "$FAKE_NEXT" ] && exec node -e "require('./next.config.js')('phase-production-build')"`,
       'exit 0',
     ].join('\n'),
@@ -271,6 +280,107 @@ describe('Issue #4572 PR-2: build-and-start.sh', () => {
     const box = makeSandbox();
     await startServer(box);
     expect(await run(box, './scripts/build-and-start.sh --help')).toMatchObject({ code: 0, stderr: '' });
+  }, TIMEOUT);
+});
+
+// =============================================================================
+// The override: whichever check accepts it, it is told about exactly once
+// =============================================================================
+
+/** Whether a server is seen by (1) the first check, (2) the one before db:init, (3) the build's own. */
+type Plan = [boolean, boolean, boolean];
+
+/** A production server that is in this checkout only when its plan says so: its PID is known beforehand. */
+async function startPlanned(box: Sandbox, name: string, plan: Plan): Promise<{ pid: number; ack: string }> {
+  const away = path.join(path.dirname(box.project), `away-${name}`);
+  const ack = `${box.calls}.ack-${name}`;
+  fs.mkdirSync(path.join(away, 'dist/server'), { recursive: true });
+  fs.writeFileSync(
+    path.join(away, 'dist/server/server.js'),
+    `const fs = require('node:fs');
+const [step, ack, away, project, plan] = ${JSON.stringify([`${box.calls}.step`, ack, away, box.project, plan])};
+let last = 0;
+setInterval(() => {
+  const now = Number(fs.readFileSync(step, 'utf8'));
+  if (!now || now === last) return;
+  process.chdir(plan[now - 1] ? project : away);
+  fs.writeFileSync(ack, String((last = now)));
+}, 5);
+`,
+  );
+  const child = spawn(path.join(box.bin, 'node'), ['dist/server/server.js'], { cwd: away, stdio: ['ignore', 'ignore', 'inherit'] });
+  children.push(child);
+  while (!fs.existsSync(ack)) await new Promise((resolve) => setTimeout(resolve, 5));
+  return { pid: child.pid!, ack };
+}
+
+interface OverrideRow {
+  flag: string;
+  plans: Plan[];
+  value: string;
+}
+
+const PLANS = [1, 2, 3, 4, 5, 6, 7].map((bits): Plan => [(bits & 1) > 0, (bits & 2) > 0, (bits & 4) > 0]);
+const FROM: Plan[] = [[true, true, true], [false, true, true], [false, false, true]];
+const OVERRIDE_ROWS: OverrideRow[] = [
+  // One server, every way it can come and go.
+  ...['', ' --daemon'].flatMap((flag) =>
+    PLANS.flatMap((plan) => ['A', 'A,1', '1', ''].map((value) => ({ flag, plans: [plan], value }))),
+  ),
+  // Two servers, each first seen by any of the checks.
+  ...FROM.flatMap((a) => FROM.flatMap((b) => ['A', 'B,A'].map((value) => ({ flag: '', plans: [a, b], value })))),
+];
+
+/** The rule itself: each check that sees servers accepts exactly their set, or everything ends there. */
+function expectedRun({ plans, value }: OverrideRow): { accepted: boolean; calls: string[]; refused: boolean } {
+  const names = value.split(',').sort().join();
+  const callsBefore = [[], [], ['npm run db:init', 'npm run build:all']];
+  let accepted = false;
+  for (const check of [0, 1, 2]) {
+    const seen = plans.flatMap((plan, i) => (plan[check] ? ['AB'[i]] : [])).join();
+    if (seen === '') continue;
+    if (seen !== names) return { accepted, calls: callsBefore[check], refused: true };
+    accepted = true;
+  }
+  return { accepted, calls: callsBefore[2], refused: false };
+}
+
+describe('Issue #4572 PR-2: an accepted override is told about exactly once', () => {
+  const show = (plan: Plan): string => plan.map((seen, i) => (seen ? i + 1 : '-')).join('');
+
+  async function runPlanned(row: OverrideRow, extra: Record<string, string> = {}): Promise<{ result: Result; told: string[]; calls: string[] }> {
+    const box = makeSandbox();
+    addNextConfig(box);
+    fs.writeFileSync(`${box.calls}.step`, '1');
+    const servers = await Promise.all(row.plans.map((plan, i) => startPlanned(box, 'AB'[i], plan)));
+    const value = row.value.replace('A', String(servers[0].pid)).replace('B', String(servers[1]?.pid));
+    const result = await run(box, `./scripts/build-and-start.sh${row.flag}`, {
+      CM_PORT: PORT,
+      CM_STOP_GRACE_SECONDS: '1',
+      CM_BUILD_OVER_LIVE_PID: value,
+      FAKE_NEXT: '1',
+      FAKE_STEPS: servers.map((server) => server.ack).join(' '),
+      ...Object.fromEntries(Object.entries(extra).map(([name, text]) => [name, text.replace('A', String(servers[0].pid))])),
+    });
+    return { result, told: result.stderr.split('\n').filter((line) => line.includes('CM_BUILD_OVER_LIVE_PID')), calls: callsOf(box) };
+  }
+
+  it.each(OVERRIDE_ROWS.map((row) => ({ ...row, label: `build-and-start.sh${row.flag}, seen by ${row.plans.map(show).join(' and ')}, "${row.value}"` })))(
+    '$label',
+    async (row) => {
+      const expected = expectedRun(row);
+      const { result, told, calls } = await runPlanned(row);
+      expect(told, result.stderr).toHaveLength(expected.accepted ? 1 : 0);
+      expect(result.code === 0, result.stderr).toBe(!expected.refused);
+      expect(result.stderr.includes('ERROR: This checkout is in use')).toBe(expected.refused);
+      expect(calls.slice(0, 2)).toEqual(expected.calls);
+    },
+    TIMEOUT,
+  );
+
+  it('is not silenced by a mark inherited from outside', async () => {
+    const { told } = await runPlanned({ flag: '', plans: [[true, true, true]], value: 'A' }, { CM_LIVE_CHECKOUT_TOLD: 'A' });
+    expect(told).toHaveLength(1);
   }, TIMEOUT);
 });
 

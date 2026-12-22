@@ -300,8 +300,30 @@ describe('Issue #4572 PR-2: a checkout whose path holds a space', () => {
     ['another script given an absolute name', `node /tools/send.mjs ${spaced}/dist/server/server.js`, false],
     ['another script given the relative name', 'node /tools/send.mjs dist/server/server.js', false],
     ['a longer directory name', 'node /Users/a b/mydist/server/server.js', false],
+    ['another script given ./', 'node /tools/send.mjs ./dist/server/server.js', false],
+    ['another script given a name under build/', 'node /tools/report.js build/dist/server/server.js', false],
+    ['another script given a name under x/', 'node /tools/report.js x/dist/server/server.js', false],
+    ['esbuild given ./', `node ${spaced}/node_modules/.bin/esbuild ./dist/server/server.js`, false],
+    ['the script of another checkout', 'node /Users/a b/other/dist/server/server.js', false],
   ])('%s', (_label, args, counted) => {
     expect(pidsSeen({ ps: { 41: args }, cwd: { 41: spaced } }, spaced)).toEqual(counted ? [41] : []);
+  });
+
+  it('counts the script by its real path, and one whose cwd cannot be read as not ruled out', () => {
+    const args = `node ${spaced}/dist/server/server.js`;
+    expect(pidsSeen({ ps: { 41: args }, cwd: { 41: '/real/check out' }, realpath: { [spaced]: '/real/check out' } }, spaced)).toEqual([41]);
+    const { io } = fakeIo({ ps: { 41: args }, cwd: { 41: 'UNREADABLE' } });
+    expect(live().judge({ checkout: spaced, io })).toMatchObject({ pids: [41], confirmed: false });
+  });
+
+  it.each(['./', 'build/', 'x/'])('does not count another script given %sdist/server/server.js, without a space either', (prefix) => {
+    const world: World = { ps: { 41: `node /tools/report.js ${prefix}dist/server/server.js` }, cwd: { 41: HERE } };
+    expect(pidsSeen(world)).toEqual([]);
+    // Linux when /proc cannot be listed: ps answers there too.
+    const readdir = (): string[] => {
+      throw errno('EACCES');
+    };
+    expect(live().judge({ checkout: HERE, io: { ...fakeIo({ ...world, platform: 'linux' }).io, readdir } }).pids).toEqual([]);
   });
 });
 
@@ -401,6 +423,15 @@ describe('Issue #4572 PR-2: CM_BUILD_OVER_LIVE_PID', () => {
   it('the mark of a further ancestor when ps is denied', () => {
     const { io } = fakeIo({ ...two, ...PS_DENIED, listeners: { 41: 'node' }, env: { CM_LIVE_CHECKOUT_PASSED: markOf(700, HERE) } });
     expect(messageOf(() => live().assertBuildAllowed(HERE, io))).not.toBeNull();
+  });
+
+  it('a child process that has to check again does not repeat the line (ps denied: no start to go by)', () => {
+    const env = { CM_BUILD_OVER_LIVE_PID: 'unverified' };
+    const build = fakeIo({ ...blind, pid: 800, ppid: 700, env });
+    const child = fakeIo({ ...blind, env });
+    live().assertBuildAllowed(HERE, build.io);
+    live().assertBuildAllowed(HERE, child.io);
+    expect([...build.lines, ...child.lines]).toHaveLength(1);
   });
 
   it('a worker thread trusts its own process, not an ended one with the same PID', () => {
