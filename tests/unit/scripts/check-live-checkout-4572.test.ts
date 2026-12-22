@@ -24,6 +24,11 @@ const TIMEOUT = 60_000;
 
 const tempDirs: string[] = [];
 const children: ChildProcess[] = [];
+/** The process groups of `run`: a script, and every fake and server that came out of it. */
+const groups: number[] = [];
+
+/** No fake server outlives this, even when the test run itself is cut off before its clean-up. */
+const SERVER_LIFE_MS = 120_000;
 
 function pidAlive(pid: number): boolean {
   try {
@@ -41,13 +46,33 @@ async function stopChild(child: ChildProcess): Promise<void> {
   await gone;
 }
 
-afterEach(async () => {
-  for (const child of children.splice(0)) await stopChild(child);
-  // The servers that a fake brought up: their parent is gone, so only their PID file names them.
-  for (const dir of tempDirs) {
-    const file = path.join(dir, 'calls.log.pid');
-    if (fs.existsSync(file) && pidAlive(Number(fs.readFileSync(file, 'utf8')))) process.kill(Number(fs.readFileSync(file, 'utf8')), 'SIGKILL');
+/** Whether anything of the group still runs. macOS answers EPERM when only ended ones are left to reap. */
+function groupAlive(group: number): boolean {
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+/** Ends what a run left behind, whoever its parent is by now. */
+async function endGroup(group: number): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (groupAlive(group)) {
+    if (Date.now() > deadline) throw new Error(`process group ${group} did not end`);
+    try {
+      process.kill(-group, 'SIGKILL');
+    } catch {
+      // It ended in between.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+afterEach(async () => {
+  for (const group of groups.splice(0)) await endGroup(group);
+  for (const child of children.splice(0)) await stopChild(child);
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -70,22 +95,37 @@ const FAKES: Record<string, string> = {
     '[ "$FAKE_APPEAR" = "$1" ] && [ ! -e "$FAKE_CALLS.pid" ] || exit 0',
     'node dist/server/server.js 0 > "$FAKE_CALLS.up" 2>&1 < /dev/null &',
     'echo $! | tee "$FAKE_CALLS.pid" > logs/server.pid',
-    'until [ -s "$FAKE_CALLS.up" ]; do /bin/sleep 0.05; done',
+    'until [ -s "$FAKE_CALLS.up" ]; do await-server $! "the server at $1" || exit 1; done',
+    '',
+  ].join('\n'),
+  // One turn of waiting for a fake server. When it ended, or the deadline came, that is a fault of the test
+  // itself: it is written down for `run` to throw, and the fake that waited fails.
+  'await-server': [
+    '#!/bin/bash',
+    'now=$(date +%s)',
+    '[ -s "$FAKE_CALLS.deadline.$PPID" ] || echo $(( now + ${FAKE_DEADLINE:-20} )) > "$FAKE_CALLS.deadline.$PPID"',
+    'fault=""',
+    '/bin/kill -0 "$1" 2>/dev/null || fault="ended before it answered"',
+    '[ "$now" -lt "$(cat "$FAKE_CALLS.deadline.$PPID")" ] || fault="did not answer in time"',
+    '[ -z "$fault" ] || { echo "$2 (PID $1) $fault" >> "$FAKE_CALLS.fault"; exit 1; }',
+    'exec /bin/sleep 0.02',
     '',
   ].join('\n'),
   'next-step': [
     '#!/bin/bash',
     '[ -n "$FAKE_STEPS" ] || exit 0',
     'echo "$1" > "$FAKE_CALLS.step"',
-    'for file in $FAKE_STEPS; do until [ "$(cat "$file")" = "$1" ]; do /bin/sleep 0.02; done; done',
+    'for entry in $FAKE_STEPS; do',
+    '  until [ "$(cat "${entry#*:}")" = "$1" ]; do await-server "${entry%%:*}" "the server at step $1" || exit 1; done',
+    'done',
     '',
   ].join('\n'),
-  mkdir: '#!/bin/bash\nappear-at mkdir\nnext-step 2\nPATH=/usr/bin:/bin exec mkdir "$@"\n',
+  mkdir: '#!/bin/bash\nappear-at mkdir || exit 1\nnext-step 2 || exit 1\nPATH=/usr/bin:/bin exec mkdir "$@"\n',
   npm: LOGGED(
     'npm',
     [
-      'appear-at "npm $*"',
-      `[ "$*" = 'run build:all' ] && next-step 3`,
+      'appear-at "npm $*" || exit 1',
+      `[ "$*" != 'run build:all' ] || next-step 3 || exit 1`,
       `[ "$*" = 'run build:all' ] && [ -n "$FAKE_NEXT" ] && exec node -e "require('./next.config.js')('phase-production-build')"`,
       'exit 0',
     ].join('\n'),
@@ -123,7 +163,7 @@ function makeSandbox(): Sandbox {
   }
   fs.writeFileSync(
     path.join(project, 'dist/server/server.js'),
-    "console.log('up'); const ms = Number(process.argv[2]); if (ms) setTimeout(() => process.exit(0), ms); setInterval(() => {}, 1 << 30);\n",
+    `console.log('up'); const ms = Number(process.argv[2]); setTimeout(() => process.exit(0), ms || ${SERVER_LIFE_MS});\n`,
   );
   fs.writeFileSync(path.join(project, 'data/db.sqlite'), 'db');
   fs.writeFileSync(path.join(project, '.next/BUILD_ID'), 'old');
@@ -169,13 +209,17 @@ async function run(box: Sandbox, command: string, env: Record<string, string> = 
       ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true, // its own process group, for the clean-up
   });
   children.push(child);
+  groups.push(child.pid!);
   let stdout = '';
   let stderr = '';
   child.stdout.on('data', (chunk) => (stdout += String(chunk)));
   child.stderr.on('data', (chunk) => (stderr += String(chunk)));
   const [code] = (await once(child, 'close')) as [number | null];
+  const fault = `${box.calls}.fault`;
+  if (fs.existsSync(fault)) throw new Error(`the fakes failed: ${fs.readFileSync(fault, 'utf8').trim()}`);
   return { code, stdout, stderr };
 }
 
@@ -291,7 +335,7 @@ describe('Issue #4572 PR-2: build-and-start.sh', () => {
 type Plan = [boolean, boolean, boolean];
 
 /** A production server that is in this checkout only when its plan says so: its PID is known beforehand. */
-async function startPlanned(box: Sandbox, name: string, plan: Plan): Promise<{ pid: number; ack: string }> {
+async function startPlanned(box: Sandbox, name: string, plan: Plan): Promise<{ child: ChildProcess; pid: number; ack: string }> {
   const away = path.join(path.dirname(box.project), `away-${name}`);
   const ack = `${box.calls}.ack-${name}`;
   fs.mkdirSync(path.join(away, 'dist/server'), { recursive: true });
@@ -306,12 +350,18 @@ setInterval(() => {
   process.chdir(plan[now - 1] ? project : away);
   fs.writeFileSync(ack, String((last = now)));
 }, 5);
+setTimeout(() => process.exit(0), ${SERVER_LIFE_MS});
 `,
   );
   const child = spawn(path.join(box.bin, 'node'), ['dist/server/server.js'], { cwd: away, stdio: ['ignore', 'ignore', 'inherit'] });
   children.push(child);
-  while (!fs.existsSync(ack)) await new Promise((resolve) => setTimeout(resolve, 5));
-  return { pid: child.pid!, ack };
+  const deadline = Date.now() + 20_000;
+  while (!fs.existsSync(ack)) {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`the planned server ${name} ended before it answered`);
+    if (Date.now() > deadline) throw new Error(`the planned server ${name} did not answer in time`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return { child, pid: child.pid!, ack };
 }
 
 interface OverrideRow {
@@ -345,6 +395,36 @@ function expectedRun({ plans, value }: OverrideRow): { accepted: boolean; calls:
   return { accepted, calls: callsBefore[2], refused: false };
 }
 
+describe('Issue #4572 PR-2: the fakes of this test', () => {
+  // SIGSTOP: alive, and never answering.
+  it.each([
+    ['ended', 'SIGKILL', 'ended before it answered'],
+    ['hangs', 'SIGSTOP', 'did not answer in time'],
+  ] as const)('a planned server that %s fails the run instead of holding it, and nothing is left', async (_label, signal, fault) => {
+    const box = makeSandbox();
+    fs.writeFileSync(`${box.calls}.step`, '1');
+    const { child, pid, ack } = await startPlanned(box, 'A', [false, true, true]);
+    const gone = once(child, 'exit');
+    child.kill(signal);
+    if (signal === 'SIGKILL') await gone;
+    const env = { CM_PORT: PORT, CM_STOP_GRACE_SECONDS: '1', FAKE_DEADLINE: '1', FAKE_STEPS: `${pid}:${ack}` };
+    await expect(run(box, './scripts/build-and-start.sh', env)).rejects.toThrow(`the server at step 2 (PID ${pid}) ${fault}`);
+    expect(callsOf(box)).toEqual([]);
+    const group = groups[groups.length - 1];
+    await endGroup(group);
+    expect(groupAlive(group)).toBe(false);
+  }, TIMEOUT);
+
+  it('the clean-up ends a grandchild whose parent is gone', async () => {
+    const box = makeSandbox();
+    await run(box, '(/bin/sleep 100 > /dev/null 2>&1 & echo $! > orphan)');
+    const orphan = Number(fs.readFileSync(path.join(box.project, 'orphan'), 'utf8'));
+    expect(pidAlive(orphan)).toBe(true);
+    await endGroup(groups[groups.length - 1]);
+    expect(pidAlive(orphan)).toBe(false);
+  }, TIMEOUT);
+});
+
 describe('Issue #4572 PR-2: an accepted override is told about exactly once', () => {
   const show = (plan: Plan): string => plan.map((seen, i) => (seen ? i + 1 : '-')).join('');
 
@@ -359,7 +439,7 @@ describe('Issue #4572 PR-2: an accepted override is told about exactly once', ()
       CM_STOP_GRACE_SECONDS: '1',
       CM_BUILD_OVER_LIVE_PID: value,
       FAKE_NEXT: '1',
-      FAKE_STEPS: servers.map((server) => server.ack).join(' '),
+      FAKE_STEPS: servers.map((server) => `${server.pid}:${server.ack}`).join(' '),
       ...Object.fromEntries(Object.entries(extra).map(([name, text]) => [name, text.replace('A', String(servers[0].pid))])),
     });
     return { result, told: result.stderr.split('\n').filter((line) => line.includes('CM_BUILD_OVER_LIVE_PID')), calls: callsOf(box) };
