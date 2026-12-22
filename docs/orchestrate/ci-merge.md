@@ -73,8 +73,8 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
 - 関係するテストは `tests/unit` に限る（`vitest related --dir tests/unit`）。integration / e2e は CI が見る
 
 - 作業ツリーに契約（`.commandmate/tasks/`）と `dev-reports/` 以外の変更があると、その HEAD の結果にならないので exit 2 で止まる
-- 関係するテスト・テストの段が広いときは `cpu.heavy` を取ってから走らせる（#3884。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。
-  `merge-pr.mjs` が自分で取り込んだ HEAD だけは、その段を走らせず CI に任せる（`--heavy-to-ci`。下の「6-2 取り込み後の重い段」）
+- テストの段はいつも、関係するテストの段は広いときに、`cpu.heavy` を取ってから走らせる（#3884・#4934。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。
+  `merge-pr.mjs` が自分で取り込んだ HEAD だけは、広い段を走らせず CI に任せる（`--heavy-to-ci`。下の「6-2 取り込み後の重い段」）
 
 ## 6-1-1 テスト全体と unit-related の分け方
 
@@ -133,15 +133,24 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
   行の無いゲート（待ちの無いもの・この行ができる前の run）は `timing` を持たない
 - **verify の取消し**: `mutex` を待つ間に枠を返した run を取消すと、枠を取り直さずに閉じる。ロックを取った後の枠待ちも取消せ、
   そのときはロックを返す。ほかの 2 枠が長いゲートを実行中でも、取消しはその終了を待たない
-- **precheck**（`scripts/orchestrate/precheck.mjs`）は、テストの段が広いときだけ `cpu.heavy` を取る:
-  `tests` は、明示したテスト（変更したテスト＋変更したパスを名指しするテスト）が **50 ファイル以上**のとき。`tests/unit/guards`・
-  `tests/unit/docs` は数えない（毎回走る軽い確認で、ここに一律に mutex を付けない）。`related` は、変更した `src/`・`scripts/` の
+- **precheck**（`scripts/orchestrate/precheck.mjs`）は、`tests` の段では明示したテスト（変更したテスト＋変更したパスを名指しするテスト）の本数に関わらず
+  いつも `cpu.heavy` を取り（#4934）、`related` の段では広いときに取る（`merge-pr.mjs`・`merge-train.mjs` の中の precheck では狭いときも取る。
+  待ちの直後に verify が `unit-related` に入ると、待つだけでは重なるため）。`tests` は `tests/unit/guards`・`tests/unit/docs` を毎回一緒に流し、
+  それだけでも取る（名指し 28 本の `tests` は実際には 175 ファイルで、ロック無しで verify の `unit-related` と 305 秒重なり、試験が時間切れになった）。
+  待つのは vitest と `npm run build` の段の**直前ごと**で（`heavy-runs.mjs`）、順は「待ち → ロック → 段」。`merge-pr.mjs`・`merge-train.mjs` の中の
+  precheck も同じに待つ（始める前の 1 回の待ちに足す。#4934）。どちらの段の待ちも、ほかの precheck の本体は数えず、その vitest・build の子を数える。
+  中の precheck の段の待ちは 5400 秒（ロックの待ちの上限と同じ）で締め、来たら段を走らせずに `held`・exit 3 にする（単独の precheck の段の待ちに締めは無い）。
+  待ち・ロックの待ちが明けるごと、最後の段の後、`ok` を記録する直前に HEAD を読み直す。始めに読んだ HEAD と違うのを一度でも見たら（読めなかったときも同じ）、
+  その後に戻っていても `ok` を記録せずに **exit 1** で止まる（#4934。`ok` を書くのは 1 か所で、照らしはその中にある。最後の段まで進んだ後の、
+  落ちた・保留の記録は今までどおり書く）。読み直しと読み直しの間に動いて戻った HEAD は見えない。
+  広い `tests` は、明示したテストが **50 ファイル以上**のとき（guards・docs は数えない）。`tests` ではロックを取るかどうかでなく、
+  `--heavy-to-ci` で CI に任せるかどうかだけを決める（下の「6-2 取り込み後の重い段」）。広い `related` は、変更した `src/`・`scripts/` の
   ファイルに **import をたどって届く** unit テスト（`vitest related` と同じく間接の import も数える。`src/`・`scripts/`・`tests/` の
   静的・動的な import、`@/`・`@tests/` と相対パス。パスで名指しするテストも足す）が **50 ファイル以上**か、変更したファイルが **20 以上**のとき。
   型だけの参照（`import type`・`export type`・指定子がすべて `type` の `import { type A }`）はたどらない（変換で消え、`vitest related` も
   たどらない。一部だけ `type` の import は実行時の参照として数える）。
   直接の import だけ数えると、`env.ts` のように直接の利用者は少ないが `logger.ts` を通じて千を超えるテストに届く変更を軽い扱いにしていた。
-  50 は tests/unit（2026-10-25 時点で 2436 ファイル）の約 2% で、ロック無しで走ってきた guards＋docs（58 ファイル）と同じ程度の量。
+  50 は tests/unit（2026-10-25 時点で 2436 ファイル）の約 2%。
   ロックの待ちの上限は `unit` ゲートと同じ 5400 秒で、待ち切ったらその段は**走らせない**（`<段>=held`）。ほかの段が落ちていなければ
   precheck は**裁定不能**として記録の結果を `skip` にし、**exit 3** で終わる（ok の 0 とも、段が落ちた 1 とも別。資源の衝突を
   テストの不合格にしない）。同じ HEAD で走らせ直せばよい（`skip` は再利用しない）。待ち切った後の重い段は待ち直さずに `held` にする。
@@ -263,13 +272,15 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 `unit` / `integration` / `unit-related` と共有で、並行するワーカーがいる間は空かない。）
 
 `merge-pr.mjs` は、**その実行で develop を取り込んだ HEAD** の precheck に `--heavy-to-ci` を渡す。precheck は
-`cpu.heavy` を取るはずの段（広い `related` / `tests`）を走らせず、ロックも取らずに、記録の要約へ `<段>=ci` と書く
+広い段（広い `related` / `tests`）を走らせず、ロックも取らずに、記録の要約へ `<段>=ci` と書く
 （結果は `ok`。`run-log.mjs status` の `next` も、merge-pr・publish-pr の `unmetStage` も、ほかの `ok` の precheck と同じに読む）。
-手元に残すのは秒で終わる段だけ:
+手元に残すのは次の段だけ:
 
 - 衝突の印の全追跡ファイル走査（precheck の前に merge-pr が行う）
 - changelog・removed-tests・ESLint・lint-sh・suppressions・tsc
-- 広くない `related` / `tests`（ロックを取らない段。guards・docs を含む）
+- 広くない `related` と、広くない `tests`（guards・docs を含む）。どちらも vitest の段の直前に待ち、`merge-pr.mjs`・`merge-train.mjs` の中の
+  precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走る。段の待ちかロックの待ちを待ち切ったら exit 3（保留）になる（#4934）。
+  単独の precheck に手で `--heavy-to-ci` を付けたときは、今までどおりロックを取らずに走る
 
 これらが落ちたら今までどおり push せずに止まる。重い段の確認は、取り込んだ HEAD を push した後の PR の CI が受け持つ。
 マージの条件は変えていない: 6-3 の判定（全チェックの合格。待つ範囲の正本は上の「6-2 「CI が通れば」の許可と全チェックの合格」）で、
@@ -278,7 +289,7 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 重い段を CI に任せた HEAD（precheck の記録に `<段>=ci` がある HEAD）も、CI の `Unit Tests` を含む全チェックが合格するまでマージしない。ワーカーの検証がテスト全体を通していても、それは取り込む前の作業 HEAD の tree で、取り込んだ HEAD の組み合わせを
 手元で見たテストは無いため。#4666 から merge-pr は既定でどの PR も全チェックを待つので、待つ範囲は上の「6-2 「CI が通れば」の許可と全チェックの合格」のとおり（#4666 の前は、全 `unit` の検証がある PR でも `<段>=ci` の HEAD だけは `Unit Tests` を待つ例外だった。記録の `ci` は `unit=pass`）。
 
-次の precheck は今までどおり `cpu.heavy` を取り、待ち切ったら exit 3（保留）になる:
+次の precheck は `--heavy-to-ci` が付かず、広い段も手元で `cpu.heavy` を取って走り、待ち切ったら exit 3（保留）になる:
 
 - publish-pr の前の初回の precheck（6-1-1）
 - merge-pr が取り込みをせずに走らせる precheck（`publish-pr.mjs` が先に push した取り込みの HEAD、前回の実行で取り込んだまま push しなかった HEAD を含む）
