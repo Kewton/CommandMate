@@ -28,23 +28,25 @@
  *                  written) is the one asked for now. The table check (step 7) goes to the log only
  *                  (table-notes.mjs). merge-train passes `table: false`: no read, no seal.
  *
- * A wide `related` / `tests` step runs under the machine-wide `cpu.heavy` lock
- * the verify gates `unit` / `integration` / `unit-related` hold (Issue #3884
- * H-10), so it does not run beside another worktree's suite and flip a verdict
- * by load. A narrow one does not: the guards and docs alone never take the lock
+ * The `tests` step and a wide `related` step run under the machine-wide
+ * `cpu.heavy` lock the verify gates `unit` / `integration` / `unit-related` hold
+ * (Issue #3884 H-10), so they do not run beside another worktree's suite and flip
+ * a verdict by load. `tests` takes it however few tests are named: the guards and
+ * docs it always runs are load enough (Issue #4934). A narrow `related` does not
  * (HEAVY_TEST_FILES / HEAVY_RELATED_SOURCES). The lock wait is recorded apart
  * from the execution (`mutexSec` / `runSec` of the record). A lock that stays
  * held for the whole budget leaves the step unrun and the precheck undecided
  * (`<step>=held`, result `skip`, exit 3) — neither ok nor a failed test, and
  * worth running again once the machine is quieter.
  *
- * `--heavy-to-ci` (Issue #4265): a heavy step is not run and does not wait for
+ * `--heavy-to-ci` (Issue #4265): a wide step is not run and does not wait for
  * the lock; it is recorded as `<step>=ci` — left to the PR's CI, which
  * merge-pr.mjs waits for on that same HEAD before it merges. merge-pr passes it
  * only for the HEAD its own 6-2 refresh made; the first precheck (before
  * publish-pr) and one merge-pr runs without a refresh are not given it. The
  * light steps and a narrow `related` / `tests` run as always, and a failed one
- * fails the precheck. A `<step>=ci` record is reused only by another
+ * fails the precheck. Given by hand, the narrow `tests` runs without the lock, as
+ * before; inside merge-pr and merge-train it takes it (`lockNarrowTests`, #4934). A `<step>=ci` record is reused only by another
  * `--heavy-to-ci` precheck: without the flag the heavy step runs.
  *
  * The result goes to the `precheck` stage of `run-log.mjs` with the HEAD it
@@ -129,13 +131,12 @@ export const ALWAYS_TESTS = ['tests/unit/guards', 'tests/unit/docs'];
  */
 export const HEAVY_MUTEX = 'cpu.heavy';
 /**
- * A test step is heavy from this many test files on, the guards and docs not
- * counted (they run in every precheck and stay outside the lock). 50 is about
- * 2% of tests/unit (2436 files on 2026-10-25) and close to the 58 files of
- * tests/unit/guards + tests/unit/docs that have always run unlocked without a
- * load-flipped verdict on record — so a step under it adds no more than that
- * already-accepted load, and one over it is a slice of the suite worth
- * serializing.
+ * A test step is wide from this many test files on, the guards and docs not
+ * counted: about 2% of tests/unit (2436 files on 2026-10-25). A wide `related`
+ * takes the lock, and `--heavy-to-ci` leaves a wide step to CI. It does not
+ * decide whether `tests` takes the lock — that one always does (#4934: 28 named
+ * tests with the guards and docs were 175 files, and ran 305 s unlocked beside
+ * a verify's `unit-related`).
  */
 export const HEAVY_TEST_FILES = 50;
 /**
@@ -477,14 +478,15 @@ export function countRemovedTests(diffText) {
  * Which steps run, and with what. Pure: the inputs are what git said.
  *
  * @param {{ changed: string[], deleted: string[] }} changes  committed changes against the base
- * A `related` / `tests` step is `heavy` (runs under HEAVY_MUTEX) when it is
- * wide: `relatedTests` is estimateRelatedTests' count for the changed sources.
+ * A `heavy` step runs under HEAVY_MUTEX: `tests` always, `related` when it is
+ * wide (`relatedTests` is estimateRelatedTests' count for the changed sources).
+ * A `wide` step is the one `--heavy-to-ci` leaves to CI.
  *
  * @param {{ base: string, kind?: string, metrics?: boolean, namingTests?: string[], relatedTests?: number }} options
- * @returns {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean }>}
+ * @returns {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean, wide?: boolean }>}
  */
 export function planSteps({ changed, deleted }, { base, kind, metrics = false, build = false, namingTests = [], relatedTests = 0 }) {
-  /** @type {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean }>} */
+  /** @type {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean, wide?: boolean }>} */
   const plan = {};
   const lintable = changed.filter((file) => CODE_FILE.test(file));
   const shChanged = [...changed, ...deleted].some((file) => file.endsWith('.sh'));
@@ -507,16 +509,18 @@ export function planSteps({ changed, deleted }, { base, kind, metrics = false, b
     plan['build-cli'] = { command: ['npm', ['run', 'build:cli']] };
     plan['build-server'] = { command: ['npm', ['run', 'build:server']] };
   }
+  const wideRelated = sources.length >= HEAVY_RELATED_SOURCES || relatedTests >= HEAVY_TEST_FILES;
   // `--dir tests/unit`: the same tree the unit gates cover; integration / e2e are CI's.
   plan.related =
     sources.length > 0
       ? {
           command: ['npx', ['vitest', 'related', '--run', '--dir', 'tests/unit', '--passWithNoTests', ...sources]],
-          heavy: sources.length >= HEAVY_RELATED_SOURCES || relatedTests >= HEAVY_TEST_FILES,
+          heavy: wideRelated,
+          wide: wideRelated,
         }
       : { command: null, reason: 'no changed src/scripts code' };
-  // ALWAYS_TESTS are not counted: the guards alone never take the lock (#3884).
-  plan.tests = { command: ['npx', ['vitest', 'run', ...tests, ...ALWAYS_TESTS]], heavy: tests.length >= HEAVY_TEST_FILES };
+  // Always under the lock: ALWAYS_TESTS alone are load enough to flip a verdict beside another suite (#4934).
+  plan.tests = { command: ['npx', ['vitest', 'run', ...tests, ...ALWAYS_TESTS]], heavy: true, wide: tests.length >= HEAVY_TEST_FILES };
   return plan;
 }
 
@@ -658,7 +662,8 @@ export function parseArgs(argv) {
  *   home?: string,
  *   log?: (line: string) => void,
  *   error?: (line: string) => void,
- *   waitHeavy?: () => void,   before each vitest / next build step runs (#4631); only the entry gives the real one
+ *   waitHeavy?: () => void,   before each vitest / next build step runs (#4631); only an entry gives the real one (merge-pr's and merge-train's pass theirs on, #4934)
+ *   lockNarrowTests?: boolean, with --heavy-to-ci, the narrow `tests` step still run here takes cpu.heavy (merge-pr, merge-train; #4934)
  *   table?: boolean,          false: the table contract is not read and no seal is touched (merge-train, #4664)
  * }} [deps]
  * @returns {number} exit code
@@ -731,7 +736,7 @@ export function main(argv, deps = {}) {
       if (previous && previous.result === 'ok') {
         const done = parseNote(previous.note);
         // A step left to CI counts as done only for another --heavy-to-ci precheck (#4265).
-        const missing = toRun.filter((step) => done[step] !== 'ok' && !(o.heavyToCi && plan[step].heavy && done[step] === TO_CI));
+        const missing = toRun.filter((step) => done[step] !== 'ok' && !(o.heavyToCi && plan[step].wide && done[step] === TO_CI));
         // The fingerprint (`,tin:`) is the seal's to hold (sealHolds); the other options are the token's.
         const sameOptions = (previous.note ?? '').split(/\s+/).map((token) => token.replace(/,tin:[0-9a-f]+$/, '')).includes(opts);
         // The result holds for the environment it was taken in (#3883 N9); one from before env= is reused with a warning.
@@ -789,7 +794,9 @@ export function main(argv, deps = {}) {
     // Set once a heavy step waited out the budget: the steps after it do not wait again.
     let heldBy = null;
     for (const step of steps) {
-      const { command, reason, heavy } = plan[step];
+      const { command, reason, wide } = plan[step];
+      // A narrow `tests` under --heavy-to-ci takes the lock only for the caller that says so (#4934).
+      const heavy = plan[step].heavy && (wide || !o.heavyToCi || deps.lockNarrowTests === true);
       if (step === 'removed-tests') {
         const removed = countRemovedTests(git(run, o.worktree, ['diff', '--unified=0', '--no-color', range, '--', 'tests']));
         fs.appendFileSync(logFile, `\n## removed-tests (${removed.length})\n${removed.join('\n')}\n`);
@@ -809,12 +816,12 @@ export function main(argv, deps = {}) {
         continue;
       }
       const [cmd, args] = command;
-      // A wide test step waits for cpu.heavy (#3884 H-10). A lock that stays held for the
+      // A heavy test step waits for cpu.heavy (#3884 H-10). A lock that stays held for the
       // whole budget leaves the step unrun (N1): running it beside the holder is the
       // load-flipped verdict the lock exists to prevent, and failing it would record
       // a resource conflict as a test failure.
-      // --heavy-to-ci (#4265): the PR's CI on this HEAD runs it; merge-pr waits for that CI.
-      if (heavy && o.heavyToCi) {
+      // --heavy-to-ci (#4265): the PR's CI on this HEAD runs a wide step; merge-pr waits for that CI.
+      if (wide && o.heavyToCi) {
         results[step] = TO_CI;
         fs.appendFileSync(logFile, `\n## ${step}: not run — left to the PR's CI (--heavy-to-ci; ${HEAVY_MUTEX} not taken)\n`);
         log(`  ${step} ${TO_CI} (not run: left to the PR's CI, ${HEAVY_MUTEX} not taken)`);

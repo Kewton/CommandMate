@@ -19,9 +19,10 @@
  *      over the imports, the tests naming a changed path, the guards …) unless
  *      the run record already has `precheck=ok` for that very HEAD. On the HEAD
  *      this run's own refresh made, precheck gets `--heavy-to-ci` (#4265): the
- *      steps that would take `cpu.heavy` are recorded `=ci` and left to the PR's
- *      CI on that HEAD (step 5), so a worker's `wait --verify` holding the lock
- *      does not hold the merge; the light steps run and stop the push as before.
+ *      wide steps are recorded `=ci` and left to the PR's CI on that HEAD
+ *      (step 5), not waited for here; the light steps and the narrow `related` /
+ *      `tests` run and stop the push as before. The precheck waits before each
+ *      vitest step it runs, and its `tests` step takes `cpu.heavy` (#4934).
  *      Without a refresh in this run the precheck takes the lock as before. Only then
  *      `git push`;
  *   5. the PR's checks (6-3): no `fail` / `cancel` in `bucket` — a failed job is
@@ -403,7 +404,7 @@ function validateShared(options) {
  *   lockSleep?: (ms: number) => void,
  *   acquireMergeLock?: typeof acquireMachineLockSync,
  *   mergeOne?: (options: any, deps: any) => number,
- *   waitHeavy?: () => void,   before the inner precheck (#4631); only the entry gives the real one
+ *   waitHeavy?: () => void,   before the inner precheck (#4631) and each vitest step in it (#4934); only the entry gives the real one
  * }} [deps]
  * @returns {number} exit code
  */
@@ -707,6 +708,11 @@ export function mergeOne(o, deps) {
         ],
         {
           run, now, log, error, findTestsNaming: findNaming, home: deps.home,
+          // The wait above is over before the precheck's light steps are: a verify still in its lint
+          // step then may be in its vitest by the first one here (#4934). So the precheck waits again
+          // before each vitest step, and its `tests` holds cpu.heavy even with --heavy-to-ci.
+          ...(deps.waitHeavy ? { waitHeavy: deps.waitHeavy } : {}),
+          lockNarrowTests: true,
           // Test seams of precheck.mjs main, passed through when given.
           ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
           ...(deps.estimateRelatedTests ? { estimateRelatedTests: deps.estimateRelatedTests } : {}),

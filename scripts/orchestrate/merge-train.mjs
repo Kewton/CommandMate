@@ -810,7 +810,8 @@ export function formatReport(report) {
  *   lockRoot?: string, mergeLockRoot?: string, pgid?: number, lockSleep?: (ms: number) => void,
  *   acquireTrainLock?: typeof acquireMachineLockSync, runPrecheck?: typeof runPrecheckMain,
  *   pid?: number, random?: () => string,
- *   waitHeavy?: () => void,   before each train's precheck (#4631); only the entry gives the real one
+ *   waitHeavy?: () => void,   before each train's precheck (#4631) and each vitest step in it (#4934); only the entry gives the real one
+ *   acquireHeavyLock?: (timeoutMs: number) => { acquired: boolean, waitedMs: number, heldBy: string | null, release: () => void },
  * }} [deps]
  * @returns {number} exit code
  */
@@ -999,7 +1000,14 @@ function oneTrain(o, deps) {
     deps.waitHeavy?.();
     // The train judges no table contract (#4664 PR-2b α): no read and no seal in the train's run — each
     // PR's own precheck and merge-pr's step 4 hold the table; a train's green is no merge permission.
-    const code = (deps.runPrecheck ?? runPrecheckMain)(args, { run, now, log, error, home, table: false });
+    const code = (deps.runPrecheck ?? runPrecheckMain)(args, {
+      run, now, log, error, home, table: false,
+      // As in merge-pr (#4934): the precheck waits again before each vitest step, and its `tests` holds cpu.heavy.
+      ...(deps.waitHeavy ? { waitHeavy: deps.waitHeavy } : {}),
+      lockNarrowTests: true,
+      // A test seam of precheck.mjs main, passed through when given.
+      ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+    });
     report.precheck = { args, exit: code };
     if (code !== 0) {
       trainLine('fail', 'stopped', id, `precheck=${code}`);
