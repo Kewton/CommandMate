@@ -393,15 +393,15 @@ WebSocket 接続がアクティブな場合、グレースフルシャットダ�
 **解決策**:
 - 1回目の Ctrl+C でシャットダウン開始（3秒以内に完了）
 - 2回目の Ctrl+C で強制終了
-- または、待ち受けている物の作業ディレクトリ（`n` で始まる行）を見て、**自分が止めてよいサーバーのときだけ**強制終了（別の作業木や別の CommandMate のサーバーかもしれません）：
+- または、そのサーバーを起動した作業木で次を実行（別の作業木のサーバーなら、止めずに場所を表示して終わります）：
 
 ```bash
-lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
-# 自分のサーバーだと確かめてから
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+CM_PORT=3000 ./scripts/stop-server.sh
 ```
 
-> **注意**: `-sTCP:LISTEN` で待ち受け中のサーバーだけに絞っています。外すと 3000 番に接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで対象になり、CommandMate 以外のタブの通信も一斉に切れます。
+`stop-server.sh` が使えないときの手順は、下の「ポートが使用中」にあります。
+
+> **注意**: 手で PID を調べるときは、`-sTCP:LISTEN` で待ち受け中のサーバーだけに絞ります。外すと 3000 番に接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで対象になり、CommandMate 以外のタブの通信も一斉に切れます。
 
 ### ポートが使用中
 
@@ -409,11 +409,20 @@ lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 # ポート使用状況の確認（待ち受け中のプロセスだけを表示）
 lsof -nP -iTCP:3000 -sTCP:LISTEN
 
-# 持ち主の作業ディレクトリの確認（n で始まる行）
-lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# 自分の作業木のサーバーなら止める（別の作業木の物なら、止めずに場所を表示して終わる）
+CM_PORT=3000 ./scripts/stop-server.sh
+```
 
-# 自分のサーバーのときだけ、プロセスを終了（別の作業木の物なら、その作業木で止めるか別のポートを使う）
-kill -9 $(lsof -nP -iTCP:3000 -sTCP:LISTEN -t)
+`stop-server.sh` が使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の作業木の物が混ざっていたら `yes` と答えず、その作業木で止めるか別のポートを使ってください。
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'すべて自分のサーバーなら yes: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### データベースエラー

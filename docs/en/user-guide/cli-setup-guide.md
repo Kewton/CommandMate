@@ -518,13 +518,23 @@ If you see `Error: Port 3000 is already in use`:
 # Start on a different port
 commandmate start --port 3001
 
-# Or check and stop the process listening on the port
-# (without -sTCP:LISTEN this also stops clients merely connected to it, such as your browser)
-lsof -nP -iTCP:3000 -sTCP:LISTEN
-# Check the owner's working directory (the line that starts with n)
-lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
-# Kill it only if it is your server (stop another checkout's from there, or use another port)
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# Or stop the server that the CLI started
+commandmate stop
+
+# A server started from source: in the checkout it was started from (another checkout's is not stopped; the script says where it runs)
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+Only when neither can be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one of them is not yours, do not answer `yes`: use another port. Without `-sTCP:LISTEN`, clients merely connected to port 3000, such as your browser, would be included.
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'Type yes if all of them are your server: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### Server Won't Start

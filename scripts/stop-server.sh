@@ -90,12 +90,16 @@ wait_for_exit() {
 echo "=== Stopping server ==="
 
 stopped=false
-unsent=""  # targets of a `kill` that failed: EPERM reads as gone in `kill -0`
 
 # Decide everything before the first signal (Issue #4919): who listens on the
 # port, and what the process in the PID file is, must be this checkout's own.
 # If one is not, or cannot be told, nothing is signalled and the file stays.
-PIDS=$(find_listen_pids_by_port "$PORT")
+# shellcheck disable=SC2034  # read by find_listen_pids_by_port
+LISTEN_LOOKUP_STRICT=1
+if ! PIDS=$(find_listen_pids_by_port "$PORT"); then
+    echo "ERROR: Nothing was stopped: who listens on port $PORT could not be read." >&2
+    exit 1
+fi
 decide_stop "$PORT" "$PROJECT_DIR" "$PID_FILE" $PIDS || exit 1
 
 # Step 1: the process(es) LISTENING on the port.
@@ -103,24 +107,26 @@ decide_stop "$PORT" "$PROJECT_DIR" "$PID_FILE" $PIDS || exit 1
 # browser showing CommandMate, another session's CLI) is not the server, and
 # the SIGKILL below leaves it no grace period. The cross-platform lookup and
 # the numeric/dedup validation [D1-002] live in lib/port-pids.sh.
-PIDS=$(confirm_targets "$PROJECT_DIR" $STOP_LISTENERS) || exit 1
+PIDS=$STOP_LISTENERS
 
 if [ -n "$PIDS" ]; then
     echo "Stopping process(es) listening on port $PORT:"
     # Name each target before signalling it; a bare PID identifies nothing
-    # once the process is gone.
+    # once the process is gone. signal_targets then looks at each once more.
     print_port_targets "Stopping" $PIDS
-    echo "$PIDS" | xargs kill 2>/dev/null || unsent=$PIDS
+    signal_targets "$PROJECT_DIR" TERM $PIDS || exit 1
+    PIDS=$STOP_SENT
+    [ -z "$PIDS" ] || stopped=true
 
     # SIGTERM -> SIGKILL fallback [D1-002]
     # Issue #2488: the survivors of the grace period, by PID, not by port.
     REMAINING=$(wait_for_exit "$STOP_GRACE_SECONDS" $PIDS)
     # Issue #4919: that number may be another process's by now.
-    REMAINING=$(confirm_targets "$PROJECT_DIR" $REMAINING $unsent) || exit 1
+    REMAINING=$(confirm_targets "$PROJECT_DIR" $REMAINING $STOP_UNSENT) || exit 1
     if [ -n "$REMAINING" ]; then
         echo "Force killing remaining:"
         print_port_targets "Force killing" $REMAINING
-        echo "$REMAINING" | xargs kill -9 2>/dev/null
+        signal_targets "$PROJECT_DIR" KILL $REMAINING || exit 1
         wait_for_exit 2 $REMAINING > /dev/null
         REMAINING=$(confirm_targets "$PROJECT_DIR" $REMAINING) || exit 1
         if [ -n "$REMAINING" ]; then
@@ -128,27 +134,29 @@ if [ -n "$PIDS" ]; then
             exit 1
         fi
     fi
-    stopped=true
 fi
 
 # Step 2 (Issue #2488): the PID file's `npm start`, the parent of the node the
 # port lookup found. It is not a listener, so Step 1 never saw it, and it is
 # exactly the PID that build-and-start.sh / start.sh read back as "Server is
 # already running". Left alone when its server is on another port (Issue #4919).
-if [ -n "$STOP_PARENT" ]; then
-    PID=$STOP_PARENT
+# With it goes what else of that server is ours, also when the parent itself
+# went together with the listener.
+if [ -n "$STOP_GROUP" ]; then
     GROUP=$(confirm_targets "$PROJECT_DIR" $STOP_GROUP) || exit 1
-    if printf '%s\n' "$GROUP" | grep -qx "$PID"; then
-        echo "Stopping npm process (PID: $PID)"
-        # SIGTERM: to it and to the members of its process group that are ours [D1-006]
-        kill $GROUP 2>/dev/null || unsent=$GROUP
+    if [ -n "$GROUP" ]; then
+        print_port_targets "Stopping npm process" $GROUP
+        signal_targets "$PROJECT_DIR" TERM $GROUP || exit 1
+        GROUP=$STOP_SENT
+        [ -z "$GROUP" ] || stopped=true
 
         # Issue #2488: wait for the PIDs themselves, not a fixed time.
         GROUP=$(wait_for_exit "$STOP_GRACE_SECONDS" $GROUP)
-        GROUP=$(confirm_targets "$PROJECT_DIR" $GROUP $unsent) || exit 1
+        GROUP=$(confirm_targets "$PROJECT_DIR" $GROUP $STOP_UNSENT) || exit 1
         if [ -n "$GROUP" ]; then
             # SIGKILL fallback [D1-006]
-            kill -9 $GROUP 2>/dev/null
+            print_port_targets "Force killing" $GROUP
+            signal_targets "$PROJECT_DIR" KILL $GROUP || exit 1
             wait_for_exit 2 $GROUP > /dev/null
             GROUP=$(confirm_targets "$PROJECT_DIR" $GROUP) || exit 1
             if [ -n "$GROUP" ]; then
@@ -157,13 +165,7 @@ if [ -n "$STOP_PARENT" ]; then
                 exit 1
             fi
         fi
-        stopped=true
     fi
-fi
-# Stale or honoured, the file must not outlive the process it names: a
-# leftover PID file is the other half of `Server is already running`.
-if [ "$STOP_PID_FILE" = remove ]; then
-    rm -f "$PID_FILE"
 fi
 
 # Step 3: Final check - make sure port is free [C2-003]
@@ -171,20 +173,30 @@ fi
 # anything still listening here is a server nobody asked us to stop. One of this
 # checkout is a stale orphan and gets SIGKILL as a last resort. Anybody else's
 # has just taken the port and is left alone (Issue #4919).
-REMAINING=$(find_listen_pids_by_port "$PORT")
-decide_stop "$PORT" "$PROJECT_DIR" "" $REMAINING || exit 1
-REMAINING=$(confirm_targets "$PROJECT_DIR" $STOP_LISTENERS) || exit 1
-if [ -n "$REMAINING" ]; then
+if ! LEFTOVER=$(find_listen_pids_by_port "$PORT"); then
+    echo "ERROR: Who listens on port $PORT now could not be read, so the stop is not known to be complete." >&2
+    exit 1
+fi
+decide_stop "$PORT" "$PROJECT_DIR" "" $LEFTOVER || exit 1
+LEFTOVER=$STOP_LISTENERS
+if [ -n "$LEFTOVER" ]; then
     echo "Cleaning up remaining processes:"
-    print_port_targets "Cleaning up" $REMAINING
-    echo "$REMAINING" | xargs kill -9 2>/dev/null
-    wait_for_exit 2 $REMAINING > /dev/null
-    REMAINING=$(confirm_targets "$PROJECT_DIR" $REMAINING) || exit 1
-    if [ -n "$REMAINING" ]; then
-        echo "ERROR: still running after SIGKILL: $(echo $REMAINING | tr '\n' ' ')" >&2
+    print_port_targets "Cleaning up" $LEFTOVER
+    signal_targets "$PROJECT_DIR" KILL $LEFTOVER || exit 1
+    wait_for_exit 2 $LEFTOVER > /dev/null
+    LEFTOVER=$(confirm_targets "$PROJECT_DIR" $LEFTOVER) || exit 1
+    if [ -n "$LEFTOVER" ]; then
+        echo "ERROR: still running after SIGKILL: $(echo $LEFTOVER | tr '\n' ' ')" >&2
         exit 1
     fi
     stopped=true
+fi
+
+# Stale or honoured, the file must not outlive the process it names: a
+# leftover PID file is the other half of `Server is already running`. Last, so
+# that it is still there when any look before this could not be made.
+if [ "$STOP_PID_FILE" = remove ]; then
+    remove_pid_file "$PID_FILE"
 fi
 
 if [ "$stopped" = true ]; then

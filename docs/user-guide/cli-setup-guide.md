@@ -631,13 +631,23 @@ sudo npm install -g commandmate
 # 別ポートで起動
 commandmate start --port 3001
 
-# または待ち受け中のプロセスを確認して停止
-# （-sTCP:LISTEN を外すと、3000 番に接続しているだけのブラウザ等まで止めてしまう）
-lsof -nP -iTCP:3000 -sTCP:LISTEN
-# 持ち主の作業ディレクトリの確認（n で始まる行）
-lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
-# 自分のサーバーのときだけ、プロセスを終了（別の作業木の物なら、その作業木で止めるか別のポートを使う）
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# または、CLI で起動したサーバーを停止
+commandmate stop
+
+# ソースから起動したサーバーは、起動した作業木で（別の作業木の物なら、止めずに場所を表示して終わる）
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+どちらも使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の物が混ざっていたら `yes` と答えず、別のポートを使ってください。`-sTCP:LISTEN` を外すと、3000 番に接続しているだけのブラウザ等まで対象になります。
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'すべて自分のサーバーなら yes: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### サーバーが起動しない

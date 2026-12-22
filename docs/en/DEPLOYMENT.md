@@ -396,15 +396,15 @@ When WebSocket connections are active, graceful shutdown may take time.
 **Solution**:
 - First Ctrl+C initiates shutdown (completes within 3 seconds)
 - Second Ctrl+C forces termination
-- Or look at the working directory of the process that listens (the line that starts with `n`), and **only if it is a server of yours to stop** terminate it forcefully (it may belong to another checkout or another CommandMate):
+- Or run this in the checkout the server was started from (the server of another checkout is not stopped; the script says where it runs and ends):
 
 ```bash
-lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
-# Once you know it is yours
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+CM_PORT=3000 ./scripts/stop-server.sh
 ```
 
-> **Note**: `-sTCP:LISTEN` narrows the lookup to the process listening on the port. Without it, every process that is merely connected to port 3000 (the browser showing CommandMate, via its network service, or another session's CLI) is included too, and stopping it cuts off every other browser tab as well.
+When `stop-server.sh` cannot be used, see "Port Already in Use" below.
+
+> **Note**: When you look the PIDs up by hand, `-sTCP:LISTEN` narrows the lookup to the process listening on the port. Without it, every process that is merely connected to port 3000 (the browser showing CommandMate, via its network service, or another session's CLI) is included too, and stopping it cuts off every other browser tab as well.
 
 ### Port Already in Use
 
@@ -412,11 +412,20 @@ lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 # Check port usage (listening processes only)
 lsof -nP -iTCP:3000 -sTCP:LISTEN
 
-# Check the owner's working directory (the line that starts with n)
-lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# Stop it if it is this checkout's server (another checkout's is not stopped; the script says where it runs)
+CM_PORT=3000 ./scripts/stop-server.sh
+```
 
-# Kill it only if it is your server (stop another checkout's from there, or use another port)
-kill -9 $(lsof -nP -iTCP:3000 -sTCP:LISTEN -t)
+Only when `stop-server.sh` cannot be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one belongs to another checkout, do not answer `yes`: stop it from there, or use another port.
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'Type yes if all of them are your server: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### Database Errors

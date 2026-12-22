@@ -24,21 +24,61 @@
 # find_listen_pids_by_port <port>
 #
 # Prints the PIDs listening on TCP <port>: one per line, numeric,
-# deduplicated [D1-002]. Prints nothing when nobody listens. Always returns 0,
-# so it is safe under `set -e` and inside `$(...)`.
+# deduplicated [D1-002]. Prints nothing when nobody listens. Returns 0, so it is
+# safe under `set -e` and inside `$(...)`.
 #
-# lsof (macOS/Linux) -> ss+fuser fallback (WSL2/Linux). The fallback is left
-# as it was: `fuser <port>/tcp` names the LOCAL port only, so a process that
-# is connected to <port> is not returned there in the first place.
+# With LISTEN_LOOKUP_STRICT set it returns 1 when it could not be told who
+# listens, which is not the same as "nobody" (Issue #4919: a stop must not take
+# the one for the other). The scripts that only report go without.
+#
+# lsof (macOS/Linux) -> ss fallback (WSL2/Linux). Not fuser: it names everyone
+# with a socket on that LOCAL port, so also whoever holds an accepted connection.
 find_listen_pids_by_port() {
-    local port=$1
+    local port=$1 out="" pids="" rc=0 told=true
     if command -v lsof &>/dev/null; then
-        lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | grep -E '^[0-9]+$' | sort -u || true
-    elif command -v ss &>/dev/null && command -v fuser &>/dev/null; then
-        fuser "$port"/tcp 2>/dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' | sort -u || true
+        out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>&1) || rc=$?
+        pids=$(printf '%s\n' "$out" | grep -E '^[0-9]+$' || true)
+        # 1 is "nobody" and also an error, but an error is described. A warning
+        # is about something else, such as a mount that could not be read.
+        if [ "$rc" -gt 1 ] || { [ "$rc" -eq 1 ] && [ -n "$pids" ]; } ||
+            printf '%s\n' "$out" | grep -vE 'WARNING|Output information may be incomplete' | grep -qvE '^[0-9]*$'; then
+            told=false
+        fi
+    elif command -v ss &>/dev/null; then
+        out=$(ss_listeners) || told=false
+        pids=$(printf '%s\n' "$out" | awk -v port="$port" '$1 == port { print $2 }')
+        # Another user's: somebody listens, and who it is stays unknown.
+        if printf '%s\n' "$pids" | grep -qx -- -; then
+            told=false
+        fi
     else
-        echo "WARNING: Neither lsof nor ss+fuser available. Cannot find processes by port." >&2
+        echo "WARNING: Neither lsof nor ss available. Cannot find processes by port." >&2
+        told=false
     fi
+    printf '%s\n' "$pids" | grep -E '^[0-9]+$' | sort -u || true
+    [ "$told" = true ] || [ -z "${LISTEN_LOOKUP_STRICT:-}" ]
+}
+
+# ss_listeners
+#
+# "<port> <pid>" for each process that listens on a TCP port, as ss tells it;
+# "<port> -" for a listener whose process it does not tell. Returns 1 when ss
+# fails or prints no table.
+ss_listeners() {
+    local out
+    out=$(ss -ltnp 2>/dev/null) || return 1
+    printf '%s\n' "$out" | awk '
+        NR == 1 { if ($1 != "State") exit 1; next }
+        $1 == "LISTEN" {
+            port = $4
+            sub(/.*:/, "", port)
+            rest = $0
+            for (n = 0; match(rest, /pid=[0-9]+,fd=/); n++) {
+                print port, substr(rest, RSTART + 4, RLENGTH - 8)
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+            if (n == 0) print port, "-"
+        }'
 }
 
 # describe_pid <pid>
@@ -130,23 +170,49 @@ process_tree() {
         }'
 }
 
+# server_processes <pid>
+#
+# The server logs/server.pid names: that process, every process that came out of
+# it, and the members of its process group. Both, because `nohup npm start &` in
+# a script does not lead a group of its own, and because a member of its group
+# may have lost its parent. Without this very stop: neither what it runs nor what
+# it was started from, should it be run from inside the server.
+server_processes() {
+    ps -axo pid=,ppid=,pgid= 2>/dev/null | awk -v root="$1" -v self="$$" '
+        function under(pid, top, n) {
+            for (n = 0; pid != top && (pid in parent) && n < 1000; n++) pid = parent[pid]
+            return pid == top
+        }
+        { parent[$1] = $2; group[$1] = $3 }
+        END {
+            for (pid in parent) {
+                if (pid != root) {
+                    if (!under(pid, root) && group[pid] != root) continue
+                    if (under(pid, self) || under(self, pid)) continue
+                }
+                print pid
+            }
+        }'
+}
+
 # listen_ports_of <pid>...
 #
 # The TCP ports these processes listen on, lowest first. Returns 1 when that
 # could not be read, which is not the same as "none".
 listen_ports_of() {
-    local out pid
+    local out pid rc=0
     if command -v lsof &>/dev/null; then
-        # With -w, anything that is not a field is an error message.
-        out=$(lsof -w -nP -a -iTCP -sTCP:LISTEN -p "$(echo "$@" | tr ' ' ',')" -Fn 2>&1) || true
-        if printf '%s\n' "$out" | grep -qvE '^([pfn].*)?$'; then
+        # With -w, anything that is not a field is an error message. 1 is also
+        # what it returns when one of the processes listens on nothing.
+        out=$(lsof -w -nP -a -iTCP -sTCP:LISTEN -p "$(echo "$@" | tr ' ' ',')" -Fn 2>&1) || rc=$?
+        if [ "$rc" -gt 1 ] || printf '%s\n' "$out" | grep -qvE '^(p[0-9]+|f[0-9]+|n.*:[0-9]+)?$'; then
             return 1
         fi
         printf '%s\n' "$out" | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p' | sort -un
     elif command -v ss &>/dev/null; then
-        out=$(ss -ltnpH 2>/dev/null) || return 1
+        out=$(ss_listeners) || return 1
         for pid in "$@"; do
-            printf '%s\n' "$out" | awk -v pid="pid=$pid," 'index($0, pid) { sub(/.*:/, "", $4); print $4 }'
+            printf '%s\n' "$out" | awk -v pid="$pid" '$2 == pid { print $1 }'
         done | sort -un
     else
         return 1
@@ -157,10 +223,32 @@ listen_ports_of() {
 # shellcheck disable=SC2034
 {
 STOP_LISTENERS=""   # ours, listening on the port: one PID per line
-STOP_PARENT=""      # the process logs/server.pid names, when it is to be stopped too
-STOP_GROUP=""       # STOP_PARENT and the processes of its group that are ours
+STOP_GROUP=""       # the process logs/server.pid names and what of its server is ours,
+                    # when they are to be stopped too
 STOP_PID_FILE=keep  # keep / remove
+STOP_FILE_STATE=""  # what pid_file_state said when the file was read
 STOP_JUDGED=""      # "<pid> <start>" of each of them, for confirm_targets
+}
+
+# pid_file_state <file>: when it was written, and what it says.
+pid_file_state() {
+    local at
+    at=$(stat -c %y "$1" 2>/dev/null || stat -f %Fm "$1" 2>/dev/null) || return 1
+    printf '%s %s\n' "$at" "$(cat "$1" 2>/dev/null)"
+}
+
+# remove_pid_file <file>
+#
+# Removes it when it is still what decide_stop read. One that was written since
+# is another start's. (A start between this look and the removal is not seen:
+# starts and stops do not take turns, as in live-checkout.cjs.)
+remove_pid_file() {
+    [ -f "$1" ] || return 0
+    if [ "$(pid_file_state "$1")" = "$STOP_FILE_STATE" ]; then
+        rm -f "$1"
+    else
+        echo "logs/server.pid was written again during the stop: another start did that. The file is left as it is."
+    fi
 }
 
 # decide_stop <port> <checkout> <pid file> <pid>...
@@ -170,26 +258,25 @@ STOP_JUDGED=""      # "<pid> <start>" of each of them, for confirm_targets
 # Decides who is to be stopped, without a signal or a write. Returns 1, having
 # said why, when the port or the PID file names a process that is not this
 # checkout's or that cannot be told. With an empty <pid file> it is the last look,
-# after the stop: only at who listens on the port now.
+# after the stop: only at who listens on the port now, and what was decided about
+# the file stands.
 # shellcheck disable=SC2034
 decide_stop() {
     local port=$1 checkout=$2 pid_file=$3 headline pids
     shift 3
     local listeners named="" written="" judged="" refused="" line pid start seconds verdict tree ports
-    STOP_LISTENERS="" STOP_PARENT="" STOP_GROUP="" STOP_PID_FILE=keep STOP_JUDGED=""
+    STOP_LISTENERS="" STOP_JUDGED=""
 
     if [ -n "$pid_file" ]; then
+        STOP_GROUP="" STOP_PID_FILE=keep STOP_FILE_STATE=""
         headline="ERROR: Nothing was stopped. On port $port, or in logs/server.pid, is a process that is not known to be this checkout's:"
     else
         headline="ERROR: Port $port is now used by a process that is not known to be this checkout's. It was left alone:"
     fi
-    if ! command -v lsof &>/dev/null && ! { command -v ss &>/dev/null && command -v fuser &>/dev/null; }; then
-        echo "ERROR: Nothing was stopped: neither lsof nor ss+fuser is available, so who uses port $port is not known." >&2
-        return 1
-    fi
 
     listeners=$(printf '%s\n' "$@")
     if [ -n "$pid_file" ] && [ -f "$pid_file" ]; then
+        STOP_FILE_STATE=$(pid_file_state "$pid_file")
         written=$(stat -c %Y "$pid_file" 2>/dev/null || stat -f %m "$pid_file" 2>/dev/null)
         if [ ! -r "$pid_file" ] || ! [[ "$written" =~ ^[0-9]+$ ]]; then
             echo "ERROR: Nothing was stopped: $pid_file could not be read." >&2
@@ -260,17 +347,29 @@ decide_stop() {
         fi
     fi
 
-    # It was signalled as a process group [D1-006]. A group may also hold what the
-    # server started in other checkouts, so its members are asked about one by one.
-    STOP_PARENT=$named
+    # It was signalled as a process group [D1-006]. It may also hold what the server
+    # started in other checkouts, so its processes are asked about one by one: an
+    # other is left out, and one that cannot be told stops everything.
     STOP_GROUP=$named
-    tree=$(ps -axo pid=,pgid= 2>/dev/null | awk -v group="$named" '$2 == group && $1 != group { print $1 }')
+    tree=$(server_processes "$named" | grep -vx "$named")
     if [ -n "$tree" ]; then
-        while IFS=$'\t' read -r pid start _ verdict _; do
-            [ "$verdict" = own ] || continue
-            STOP_GROUP="$STOP_GROUP"$'\n'"$pid"
-            STOP_JUDGED="$STOP_JUDGED$pid $start"$'\n'
+        while IFS=$'\t' read -r pid start seconds verdict line; do
+            case "$verdict" in
+                own)
+                    STOP_GROUP="$STOP_GROUP"$'\n'"$pid"
+                    STOP_JUDGED="$STOP_JUDGED$pid $start"$'\n'
+                    ;;
+                unreadable) refused="$refused$pid"$'\t'"$start"$'\t'"$seconds"$'\t'"$verdict"$'\t'"$line"$'\n' ;;
+            esac
         done <<< "$(judge_owners "$checkout" $tree)"
+    fi
+    if [ -n "$refused" ]; then
+        STOP_PID_FILE=keep
+        {
+            echo "ERROR: Nothing was stopped. A process of the server in logs/server.pid (PID $named) could not be checked:"
+            printf '%s' "$refused" | print_not_ours "$checkout"
+        } >&2
+        return 1
     fi
     return 0
 }
@@ -305,6 +404,27 @@ confirm_targets() {
         return 1
     fi
     printf '%s' "$confirmed"
+}
+
+STOP_SENT=""    # who got the last signal_targets' signal: one PID per line
+STOP_UNSENT=""  # those of them whose `kill` failed: EPERM reads as gone in `kill -0`
+
+# signal_targets <checkout> TERM|KILL <pid>...
+#
+# The one place that sends a signal. Print the names first (print_port_targets):
+# that takes time, and in that time a process can end or go elsewhere. Here each
+# is looked at once more, and the signal follows with nothing in between.
+# Returns 1, without signalling the rest, when one cannot be confirmed.
+signal_targets() {
+    local checkout=$1 option="" target pid
+    [ "$2" = KILL ] && option=-9
+    shift 2
+    STOP_SENT="" STOP_UNSENT=""
+    for target in "$@"; do
+        pid=$(confirm_targets "$checkout" "$target") || return 1
+        [ -z "$pid" ] || kill $option "$pid" 2>/dev/null || STOP_UNSENT="$STOP_UNSENT$pid"$'\n'
+        [ -z "$pid" ] || STOP_SENT="$STOP_SENT$pid"$'\n'
+    done
 }
 
 # advise_port_in_use <port> <checkout> <pid>...
