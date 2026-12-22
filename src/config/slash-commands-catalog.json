@@ -4058,6 +4058,16 @@
       ],
       "isStandard": true,
       "source": "standard"
+    },
+    {
+      "name": "big-bets",
+      "descriptionKey": "slashCommands.descriptions.big-bets",
+      "category": "standard-util",
+      "cliTools": [
+        "claude"
+      ],
+      "isStandard": true,
+      "source": "standard"
     }
   ]
 }
