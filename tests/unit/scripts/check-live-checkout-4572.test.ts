@@ -331,6 +331,11 @@ describe('Issue #4572 PR-2: build-and-start.sh', () => {
 // The override: whichever check accepts it, it is told about exactly once
 // =============================================================================
 
+// Why these rows are enough: the value of the override does not change during a run, so every check that
+// accepts it accepts the same set. How often it is told about can then only depend on which check accepts
+// it first, and on whether the servers go away and come back in between: the seven plans of one server
+// are all of that. The rows with two servers show that a set is compared as a whole.
+
 /** Whether a server is seen by (1) the first check, (2) the one before db:init, (3) the build's own. */
 type Plan = [boolean, boolean, boolean];
 
@@ -377,8 +382,11 @@ const OVERRIDE_ROWS: OverrideRow[] = [
   ...['', ' --daemon'].flatMap((flag) =>
     PLANS.flatMap((plan) => ['A', 'A,1', '1', ''].map((value) => ({ flag, plans: [plan], value }))),
   ),
-  // Two servers, each first seen by any of the checks.
-  ...FROM.flatMap((a) => FROM.flatMap((b) => ['A', 'B,A'].map((value) => ({ flag: '', plans: [a, b], value })))),
+  // Two servers, each first seen by any of the checks; and one of two that goes away after the first.
+  ...['', ' --daemon'].flatMap((flag) => [
+    ...FROM.flatMap((a) => FROM.flatMap((b) => ['A', 'B,A'].map((value) => ({ flag, plans: [a, b], value })))),
+    { flag, plans: [[true, true, true], [true, false, false]] as Plan[], value: 'B,A' },
+  ]),
 ];
 
 /** The rule itself: each check that sees servers accepts exactly their set, or everything ends there. */
@@ -428,7 +436,7 @@ describe('Issue #4572 PR-2: the fakes of this test', () => {
 describe('Issue #4572 PR-2: an accepted override is told about exactly once', () => {
   const show = (plan: Plan): string => plan.map((seen, i) => (seen ? i + 1 : '-')).join('');
 
-  async function runPlanned(row: OverrideRow, extra: Record<string, string> = {}): Promise<{ result: Result; told: string[]; calls: string[] }> {
+  async function runPlanned(row: OverrideRow, extra: Record<string, string> = {}): Promise<{ result: Result; told: string[]; calls: string[]; alive: boolean }> {
     const box = makeSandbox();
     addNextConfig(box);
     fs.writeFileSync(`${box.calls}.step`, '1');
@@ -442,18 +450,19 @@ describe('Issue #4572 PR-2: an accepted override is told about exactly once', ()
       FAKE_STEPS: servers.map((server) => `${server.pid}:${server.ack}`).join(' '),
       ...Object.fromEntries(Object.entries(extra).map(([name, text]) => [name, text.replace('A', String(servers[0].pid))])),
     });
-    return { result, told: result.stderr.split('\n').filter((line) => line.includes('CM_BUILD_OVER_LIVE_PID')), calls: callsOf(box) };
+    return { result, told: result.stderr.split('\n').filter((line) => line.includes('CM_BUILD_OVER_LIVE_PID')), calls: callsOf(box), alive: servers.every((server) => pidAlive(server.pid)) };
   }
 
   it.each(OVERRIDE_ROWS.map((row) => ({ ...row, label: `build-and-start.sh${row.flag}, seen by ${row.plans.map(show).join(' and ')}, "${row.value}"` })))(
     '$label',
     async (row) => {
       const expected = expectedRun(row);
-      const { result, told, calls } = await runPlanned(row);
+      const { result, told, calls, alive } = await runPlanned(row);
       expect(told, result.stderr).toHaveLength(expected.accepted ? 1 : 0);
       expect(result.code === 0, result.stderr).toBe(!expected.refused);
       expect(result.stderr.includes('ERROR: This checkout is in use')).toBe(expected.refused);
       expect(calls.slice(0, 2)).toEqual(expected.calls);
+      expect(alive).toBe(true);
     },
     TIMEOUT,
   );
