@@ -34,6 +34,8 @@ const tmux = vi.hoisted(() => ({
   failed: [] as string[],
   unexpected: [] as string[],
   gitInFlight: 0,
+  /** Real milliseconds added to each `realpath` of the product: a slow machine. */
+  realpathDelayMs: 0,
   gitEnv: {} as Record<string, string | undefined>,
   onLaunch: null as null | ((session: { cwd: string; command: string; screen: string }, line: string) => void),
   onCall: null as null | ((args: string[]) => void),
@@ -169,6 +171,18 @@ vi.mock('child_process', async (importOriginal) => {
   return { ...mocked, default: mocked };
 });
 
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  // Taken before any row fakes the timers.
+  const realSetTimeout = globalThis.setTimeout;
+  const realpath = async (file: string): Promise<string> => {
+    if (tmux.realpathDelayMs > 0) await new Promise((resolve) => realSetTimeout(resolve, tmux.realpathDelayMs));
+    return actual.realpath(file);
+  };
+  const mocked = { ...actual, realpath };
+  return { ...mocked, default: mocked };
+});
+
 // The product skips several of its writes in a test run; this gate has to see them.
 vi.mock('@/lib/test-run-detection', () => ({ isUnderTest: () => false, isInsideVitestWorker: () => true }));
 vi.mock('@/lib/db/db-instance', () => {
@@ -262,7 +276,7 @@ async function world(tool: Tool, mem: 'on' | 'off') {
     db.close();
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
-    tmux.sessions.clear(); tmux.typed.length = 0; tmux.frames.length = 0; tmux.failed.length = 0; tmux.unexpected.length = 0; tmux.onLaunch = null; tmux.onCall = null;
+    tmux.sessions.clear(); tmux.typed.length = 0; tmux.frames.length = 0; tmux.failed.length = 0; tmux.unexpected.length = 0; tmux.realpathDelayMs = 0; tmux.onLaunch = null; tmux.onCall = null;
     removeTempDir(dir);
   });
   const run = (screen: string, command: string = tool, cwd = wt) => void tmux.sessions.set(resolveSessionName(tool, WT), { cwd, command, screen });
@@ -535,6 +549,12 @@ describe('the gate itself', () => {
       'file-changed logs/old.log',
     ]);
   });
+
+  // 20 ms ran the brief out of its time and 200 ms ran the whole send out, while the fake clock did not wait for the real file.
+  it.each([20, 200])('leaves the same writes on a machine that takes %i ms more to answer each realpath', async (delayMs) => {
+    tmux.realpathDelayMs = delayMs;
+    expect(await refuse('role launched, composer gone', 'claude')).toStrictEqual(expectedRefusal('role launched, composer gone', 'claude'));
+  }, 60_000);
 
   it('returns a write the ledger does not name, with its content', () => {
     const { unlisted, writes } = classify({ aliases: [] }, [
