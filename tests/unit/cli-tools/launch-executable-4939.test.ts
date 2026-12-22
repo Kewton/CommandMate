@@ -8,7 +8,10 @@
  * PATH gives, and nothing changes outside it.
  *
  * Positive controls (red on the code before this Issue): every isolated row of the
- * five tools, the refusals, the `--help` / install-check rows and the relaunch.
+ * five tools, the refusals, the `--help` / install-check rows and the relaunch; and on
+ * the first fix of it: the executable that changes between the check and the start, the
+ * CODEX_HOME in other letters, through a link or swapped later, and the role's file
+ * written before the refusal.
  * Negative controls (green on it): all nine lines with isolation unset, and the
  * four launches isolation does not touch.
  *
@@ -29,67 +32,114 @@ import { removeTempDir } from '../../helpers/temp-dir';
 import { defineTableTest } from '../../helpers/table-test';
 import {
   BIN_DIRECTORIES,
+  CHANGES,
   CODEX_HOME_CASES,
   DRIVERS,
   ISOLATIONS,
+  changedExecutableOracle,
   codexHomeOracle,
+  codexHomeRefusal,
+  codexLine,
   launchLineOracle,
   missingExecutableOracle,
   RESOLVED_DRIVERS,
+  type Change,
   type CodexHomeCase,
   type Driver,
   type Isolation,
   type LaunchOutcome,
+  type Refusal,
   type RefusalOutcome,
+  type Started,
 } from './launch-executable-4939.oracle';
 
-/** What the server itself started, by the file it named, and what it typed. */
+/** What the server itself started and looked up, and what it typed. */
 const seen = vi.hoisted(() => ({
-  exec: [] as string[],
-  spawnSync: [] as string[],
+  processes: [] as string[][],
+  lookups: [] as Array<[string, string | null]>,
   typed: [] as string[],
   sessions: new Set<string>(),
   frames: [] as string[],
+  paneCommand: 'zsh',
   stopAtLine: true,
+  /** Run when a launch asks tmux for its pane: after the install check, before the start. */
+  onPaneLookup: null as (() => void) | null,
+  onPaneCreated: null as (() => void) | null,
+  onTyped: null as ((text: string) => void) | null,
 }));
 
+// Every way child_process starts something, so no lookup can go by unseen.
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
-  // `promisify(exec)` answers `{ stdout, stderr }` only through this symbol.
   const { promisify } = await import('node:util');
-  const runExec = promisify(actual.exec);
-  const exec = (...args: Parameters<typeof actual.exec>) => {
-    seen.exec.push(String(args[0]));
-    return actual.exec(...args);
+  type Loose = (...args: unknown[]) => unknown;
+  const watch = (name: 'exec' | 'execFile' | 'execSync' | 'execFileSync' | 'spawn' | 'spawnSync'): Loose => {
+    const real = actual[name] as unknown as Loose;
+    const note = (args: unknown[]): void => {
+      seen.processes.push([name, String(args[0]), ...(Array.isArray(args[1]) ? args[1].map(String) : [])]);
+    };
+    const watched: Loose = (...args) => {
+      note(args);
+      return real(...args);
+    };
+    if (name === 'exec' || name === 'execFile') {
+      // `promisify()` of these two answers `{ stdout, stderr }` only through this symbol.
+      const promised = promisify(actual[name]) as unknown as Loose;
+      Object.defineProperty(watched, promisify.custom, {
+        value: (...args: unknown[]) => {
+          note(args);
+          return promised(...args);
+        },
+      });
+    }
+    return watched;
   };
-  Object.defineProperty(exec, promisify.custom, {
-    value: (command: string, options: Parameters<typeof runExec>[1]) => {
-      seen.exec.push(command);
-      return runExec(command, options);
+  const watched = {
+    exec: watch('exec'),
+    execFile: watch('execFile'),
+    execSync: watch('execSync'),
+    execFileSync: watch('execFileSync'),
+    spawn: watch('spawn'),
+    spawnSync: watch('spawnSync'),
+  };
+  return { ...actual, ...watched, default: { ...actual, ...watched } };
+});
+vi.mock('@/lib/cli-tools/copilot-executable', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/cli-tools/copilot-executable')>();
+  return {
+    ...actual,
+    findExecutableOnPath: (name: string) => {
+      const found = actual.findExecutableOnPath(name);
+      seen.lookups.push([name, found]);
+      return found;
     },
-  });
-  const spawnSync = (file: string, ...rest: unknown[]) => {
-    seen.spawnSync.push(file);
-    return (actual.spawnSync as unknown as (...a: unknown[]) => unknown)(file, ...rest);
   };
-  return { ...actual, exec, spawnSync, default: { ...actual, exec, spawnSync } };
 });
 
 vi.mock('@/lib/tmux/tmux', () => ({
-  hasSession: vi.fn(async (name: string) => seen.sessions.has(name)),
+  hasSession: vi.fn(async (name: string) => {
+    seen.onPaneLookup?.();
+    return seen.sessions.has(name);
+  }),
   createSession: vi.fn(async ({ sessionName }: { sessionName: string }) => {
     seen.sessions.add(sessionName);
+    seen.onPaneCreated?.();
   }),
   sendKeys: vi.fn(async (_session: string, text: string) => {
     seen.typed.push(text);
+    seen.onTyped?.(text);
     if (seen.stopAtLine && text.includes('CM_PORT=')) throw new Error('stop after the launch line');
   }),
-  sendSpecialKey: vi.fn(async () => undefined),
-  sendSpecialKeys: vi.fn(async () => undefined),
+  sendSpecialKey: vi.fn(async (_session: string, key: string) => {
+    seen.typed.push(`<${key}>`);
+  }),
+  sendSpecialKeys: vi.fn(async (_session: string, keys: string[]) => {
+    seen.typed.push(...keys.map((key) => `<${key}>`));
+  }),
   capturePane: vi.fn(async () => (seen.frames.length > 1 ? seen.frames.shift() : seen.frames[0]) ?? ''),
   killSession: vi.fn(async () => true),
   reconcileSessionGeometry: vi.fn(async () => false),
-  getPaneCurrentCommand: vi.fn(async () => 'zsh'),
+  getPaneCurrentCommand: vi.fn(async () => seen.paneCommand),
   getSessionWorkingDirectory: vi.fn(async () => null),
   exactTarget: (name: string) => `=${name}:`,
 }));
@@ -120,8 +170,15 @@ vi.mock('@/lib/cli-tools/opencode-config', async (importOriginal) => ({
   ensureOpencodeConfig: vi.fn(async () => undefined),
 }));
 
+import Database from 'better-sqlite3';
+import { UatIsolationLaunchRefusedError } from '@/config/uat-isolation';
 import type { BaseCLITool } from '@/lib/cli-tools/base';
-import { AntigravityTool } from '@/lib/cli-tools/antigravity';
+import {
+  AntigravityTool,
+  runAgyAgentList,
+  setAgyAgentListerForTest,
+  setAgyVersionReaderForTest,
+} from '@/lib/cli-tools/antigravity';
 import { ClaudeTool } from '@/lib/cli-tools/claude';
 import { CodexTool } from '@/lib/cli-tools/codex';
 import { CommandCodeTool } from '@/lib/cli-tools/command-code';
@@ -130,10 +187,16 @@ import { GeminiTool } from '@/lib/cli-tools/gemini';
 import { OpenCodeTool } from '@/lib/cli-tools/opencode';
 import { OpenCodeV2Tool } from '@/lib/cli-tools/opencode-v2';
 import { clearOpencodeExecutableCache } from '@/lib/cli-tools/opencode-executable';
-import { resetCodexNoDaemonSupportCacheForTests } from '@/lib/hooks/sources/codex/hooks-config';
+import type { CLIToolType } from '@/lib/cli-tools/types';
+import { createAgentRole, setSystemRoleDefault } from '@/lib/db/agent-roles-db';
+import { runMigrations } from '@/lib/db/db-migrations';
+import { createRepository } from '@/lib/db/db-repository';
+import { isSamePlace, resetCodexNoDaemonSupportCacheForTests } from '@/lib/hooks/sources/codex/hooks-config';
 import { clearCachedClaudePath } from '@/lib/session/claude-session';
 import { resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
+import { resetLaunchRoleStateForTest, setLaunchRoleDatabaseForTest } from '@/lib/session/role-launch';
 import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
+import { SessionStartUnavailableError } from '@/lib/session/session-start-error';
 
 const WT = 'wt-4939';
 const USER = 'uat-4939';
@@ -168,32 +231,63 @@ let home: string;
 let accountHome: string;
 let worktree: string;
 let calls: string;
+let db: Database.Database | null = null;
 
-/** A fake that records the path it was started by; it uses shell builtins only. */
+/**
+ * A fake that records the path it was started by and each argument, one per line, so
+ * two arguments never read as one. Shell builtins only. codex also records its CODEX_HOME.
+ */
 function writeFake(file: string, banner: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `#!/bin/sh\necho "$0" >> '${calls}'\necho '${banner}'\n`, { mode: 0o755 });
+  const home4939 = path.basename(file) === 'codex' ? 'printf \'+CODEX_HOME=%s\\n\' "$CODEX_HOME"; ' : '';
+  fs.writeFileSync(
+    file,
+    `#!/bin/sh\n{ printf '=\\n'; ${home4939}printf '+%s\\n' "$0" "$@"; } >> '${calls}'\necho '${banner}'\n`,
+    { mode: 0o755 }
+  );
 }
 
 /** Make `<root>/<dirName>` the first PATH entry, holding the fakes but `without`. */
-function putBinFirst(dirName: string, without: readonly string[] = []): string {
+function putBinFirst(dirName: string, without: readonly string[] = [], after: readonly string[] = []): string {
   const bin = path.join(root, dirName);
   for (const [name, banner] of Object.entries(FAKES)) {
     if (!without.includes(name)) writeFake(path.join(bin, name), banner);
   }
-  vi.stubEnv('PATH', `${bin}${path.delimiter}${path.join(root, 'sys')}`);
+  vi.stubEnv('PATH', [bin, ...after, path.join(root, 'sys')].join(path.delimiter));
   return bin;
 }
 
-/** The fakes started so far, by the path each was started by. */
-function fakeCalls(): string[] {
-  if (!fs.existsSync(calls)) return [];
-  return fs.readFileSync(calls, 'utf8').split('\n').filter((line) => line !== '');
+/** Every fake that ran; null when none ever did, which is not the same as an empty record. */
+function fakeLog(): Started[] | null {
+  if (!fs.existsSync(calls)) return null;
+  const log: Started[] = [];
+  for (const line of normalized(fs.readFileSync(calls, 'utf8')).split('\n')) {
+    if (line === '=') log.push([]);
+    else if (line !== '') log[log.length - 1].push(line.slice(1));
+  }
+  return log;
+}
+
+/** Everything typed into the pane so far, whole and in order. */
+function typedLines(): string[] {
+  return seen.typed.map(normalized);
+}
+
+function processes(): string[][] {
+  return seen.processes.map((call) => call.map(normalized));
+}
+
+function lookups(): Array<[string, string | null]> {
+  return seen.lookups.map(([name, found]) => [name, found === null ? null : normalized(found)]);
 }
 
 function resetServer(): void {
-  seen.exec.length = 0;
-  seen.spawnSync.length = 0;
+  seen.processes.length = 0;
+  seen.lookups.length = 0;
+  seen.onPaneLookup = null;
+  seen.onPaneCreated = null;
+  seen.onTyped = null;
+  seen.paneCommand = 'zsh';
   seen.typed.length = 0;
   seen.sessions.clear();
   seen.frames = [''];
@@ -209,15 +303,14 @@ function isolate(mode: Isolation): void {
   vi.stubEnv('CM_UAT_ISOLATION', mode === 'unset' ? undefined : mode);
 }
 
-/** Start `tool`; the launch line it typed, or null, and how it ended. */
-async function start(tool: BaseCLITool): Promise<{ line: string | null; error: Error | null }> {
-  let error: Error | null = null;
+/** Start `tool` to its end; what it threw, or null. */
+async function start(tool: BaseCLITool): Promise<Error | null> {
   try {
     await tool.startSession(WT, worktree);
+    return null;
   } catch (caught) {
-    error = caught as Error;
+    return caught as Error;
   }
-  return { line: seen.typed.find((text) => text.includes('CM_PORT=')) ?? null, error };
 }
 
 /**
@@ -251,6 +344,7 @@ beforeEach(() => {
   vi.stubEnv('COPILOT_HOME', path.join(home, '.copilot'));
   vi.stubEnv('XDG_DATA_HOME', path.join(home, 'share'));
   vi.stubEnv('CM_AGENT_HOOKS_DIR', path.join(home, 'hooks'));
+  vi.stubEnv('CM_AGENT_ROLE_ANTIGRAVITY_AGENTS_DIR', path.join(home, 'agents'));
   vi.stubEnv('CM_AGENT_HOOKS_INJECT', undefined);
   vi.stubEnv('CM_CODEX_HOOK_TRUST', undefined);
   vi.stubEnv('CM_AUTH_TOKEN_HASH', undefined);
@@ -275,18 +369,35 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  setAgyAgentListerForTest(null);
+  setAgyVersionReaderForTest(null);
+  resetLaunchRoleStateForTest();
+  db?.close();
+  db = null;
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   removeTempDir(root);
 });
 
+function refusalOf(error: Error): Refusal {
+  const type =
+    error instanceof UatIsolationLaunchRefusedError
+      ? 'UatIsolationLaunchRefusedError'
+      : error instanceof SessionStartUnavailableError
+        ? 'SessionStartUnavailableError'
+        : 'other';
+  return { type, message: normalized(error.message) };
+}
+
+/** `sendKeys` ends a launch at its line; that is a launch that went ahead. */
+const STOPPED = 'stop after the launch line';
+
 /** What one launch left behind, for the refusal tables. */
-function refusalOutcome(result: { line: string | null; error: Error | null }): RefusalOutcome {
-  const typed = result.line !== null;
+function refusalOutcome(error: Error | null): RefusalOutcome {
   return {
-    refusal: typed || result.error === null ? null : normalized(`${result.error.name}: ${result.error.message}`),
-    typed,
-    started: fakeCalls().map(normalized),
+    refusal: error === null || error.message.includes(STOPPED) ? null : refusalOf(error),
+    typed: typedLines(),
+    started: fakeLog(),
     panes: seen.sessions.size,
   };
 }
@@ -305,13 +416,8 @@ defineTableTest<LaunchOutcome>({
     if (driver === 'copilot (gh)') writeFake(path.join(home, 'share', 'gh', 'copilot'), FAKES.copilot);
     await prepareSharedHooks(driver);
     isolate(row.isolation as Isolation);
-    const { line } = await start(MAKE[driver]());
-    return {
-      line: line === null ? null : normalized(line),
-      shellLookups: [...seen.exec],
-      helpProbes: seen.spawnSync.map(normalized),
-      panes: seen.sessions.size,
-    };
+    await start(MAKE[driver]());
+    return { typed: typedLines(), processes: processes(), lookups: lookups(), started: fakeLog(), panes: seen.sessions.size };
   },
 });
 
@@ -326,6 +432,30 @@ defineTableTest<RefusalOutcome>({
     const driver = row.driver as Driver;
     putBinFirst('bin', ['codex', 'agy', 'commandcode', 'gemini', 'copilot']);
     isolate(row.isolation as Isolation);
+    return refusalOutcome(await start(MAKE[driver]()));
+  },
+});
+
+defineTableTest<RefusalOutcome>({
+  name: '[#4939] the executable changes between the install check and the start, another one later on PATH',
+  axes: {
+    driver: { values: RESOLVED_DRIVERS, neutral: 'codex' },
+    isolation: { values: ISOLATIONS, neutral: 'unset' },
+    change: { values: CHANGES, neutral: 'kept' },
+  },
+  oracle: changedExecutableOracle,
+  run: async (row) => {
+    const driver = row.driver as Driver;
+    const later = putBinFirst('later');
+    const bin = putBinFirst('bin', [], [later]);
+    await prepareSharedHooks(driver);
+    isolate(row.isolation as Isolation);
+    const file = path.join(bin, { codex: 'codex', antigravity: 'agy', 'command-code': 'commandcode', gemini: 'gemini' }[driver as string] ?? 'copilot');
+    seen.onPaneLookup = () => {
+      const change = row.change as Change;
+      if (change === 'removed') fs.rmSync(file, { force: true });
+      if (change === 'not executable any more') fs.chmodSync(file, 0o644);
+    };
     return refusalOutcome(await start(MAKE[driver]()));
   },
 });
@@ -375,10 +505,26 @@ defineTableTest<RefusalOutcome>({
         vi.stubEnv('HOME', other);
         vi.stubEnv('CODEX_HOME', undefined);
         break;
+      case 'the account home in capitals, not on disk yet':
+        vi.stubEnv('CODEX_HOME', path.join(accountHome, '.CODEX'));
+        break;
+      case 'a symlink to a directory of the run':
+      case 'a symlink loop':
+        break;
     }
     if (!home4939.endsWith('not on disk yet')) {
       fs.mkdirSync(account);
       await prepareSharedHooks('codex');
+      // After the shared file, which names its relay by the home it was written under.
+      if (home4939 === 'a symlink to a directory of the run') {
+        fs.symlinkSync(path.join(home, 'codex-uat'), path.join(home, 'link-to-uat'));
+        vi.stubEnv('CODEX_HOME', path.join(home, 'link-to-uat'));
+      }
+      if (home4939 === 'a symlink loop') {
+        fs.symlinkSync(path.join(home, 'loop-b'), path.join(home, 'loop-a'));
+        fs.symlinkSync(path.join(home, 'loop-a'), path.join(home, 'loop-b'));
+        vi.stubEnv('CODEX_HOME', path.join(home, 'loop-a'));
+      }
     } else if (row.isolation === 'unset') {
       // Outside isolation codex's own home is made by the launch; a dangling link is not followed.
       fs.mkdirSync(account);
@@ -388,31 +534,323 @@ defineTableTest<RefusalOutcome>({
   },
 });
 
-describe('[#4939] the other roads to the same executable', () => {
-  const FIXTURES = path.join(process.cwd(), 'tests/fixtures/codex-update-dialog-2068');
-  const frame = (name: string): string => fs.readFileSync(path.join(FIXTURES, `${name}-01491.txt`), 'utf8');
+/** Start codex through its own update: dialog, back at the shell, the line again. */
+async function startThroughUpdate(): Promise<Error | null> {
+  vi.stubEnv('CM_CODEX_UPDATE_DIALOG', 'update');
+  seen.stopAtLine = false;
+  seen.frames = [updateFrame('update-dialog'), updateFrame('updated-shell'), '› '];
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  let settled = false;
+  const launch = start(new CodexTool()).finally(() => {
+    settled = true;
+  });
+  while (!settled) {
+    await vi.advanceTimersByTimeAsync(500);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  return launch;
+}
 
+function updateFrame(name: string): string {
+  return fs.readFileSync(path.join(process.cwd(), 'tests/fixtures/codex-update-dialog-2068', `${name}-01491.txt`), 'utf8');
+}
+
+/** Give `tool` a role by default, in a database of this test only. */
+function giveRole(tool: CLIToolType): void {
+  db = new Database(':memory:');
+  runMigrations(db);
+  db.prepare(
+    `INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`
+  ).run(WT, WT, worktree, root);
+  createRepository(db, { name: 'repo', path: root, cloneSource: 'local' });
+  setSystemRoleDefault(db, tool, createAgentRole(db, { name: 'Tester', body: 'ROLE BODY' }).id);
+  setLaunchRoleDatabaseForTest(db);
+}
+
+/** Every file, directory and link under `dir`, by relative path, with a file's text. */
+function tree(dir: string): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const name of (fs.readdirSync(dir, { recursive: true }) as string[]).sort()) {
+    const stat = fs.lstatSync(path.join(dir, name));
+    found[name] = stat.isFile() ? fs.readFileSync(path.join(dir, name), 'utf8') : stat.isDirectory() ? 'dir' : 'link';
+  }
+  return found;
+}
+
+/** Whether the volume of the temporary directory takes `.CODEX` and `.codex` for one name. */
+const LETTERS_IGNORED = ((): boolean => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-4939v-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), '');
+    return fs.existsSync(path.join(dir, 'A'));
+  } finally {
+    removeTempDir(dir);
+  }
+})();
+
+describe('[#4939] the tables cover what the Issue names', () => {
+  it('nine lines, five of them resolved, three modes, eleven homes', () => {
+    expect(DRIVERS).toEqual([
+      'codex', 'antigravity', 'command-code', 'gemini', 'copilot (PATH)', 'copilot (gh)', 'claude', 'opencode', 'opencode-v2',
+    ]);
+    expect(RESOLVED_DRIVERS).toEqual(['codex', 'antigravity', 'command-code', 'gemini', 'copilot (PATH)']);
+    expect(ISOLATIONS).toEqual(['unset', '1', 'own-home']);
+    expect(BIN_DIRECTORIES).toEqual(['bin', "it's a $HOME bin"]);
+    expect(CHANGES).toEqual(['kept', 'removed', 'not executable any more']);
+    expect(CODEX_HOME_CASES).toHaveLength(11);
+  });
+
+  it('no record and an empty record of the fakes are two answers', () => {
+    expect(fakeLog()).toBeNull();
+    fs.writeFileSync(calls, '');
+    expect(fakeLog()).toEqual([]);
+  });
+});
+
+describe("[#4939] CODEX_HOME by what is on disk, not by its letters", () => {
+  const place = (ino: bigint, ...rest: string[]) => ({ path: '/not/compared', dev: 1n, ino, rest });
+
+  it('the comparison itself: the same entry, and for a name not made yet the same parent and the name in any letters', () => {
+    expect(isSamePlace(place(7n), place(7n))).toBe(true);
+    expect(isSamePlace(place(7n), place(8n))).toBe(false);
+    expect(isSamePlace(place(7n), { ...place(7n), dev: 2n })).toBe(false);
+    expect(isSamePlace(place(7n, '.CODEX'), place(7n, '.codex'))).toBe(true);
+    expect(isSamePlace(place(7n, '.CODEX'), place(8n, '.codex'))).toBe(false);
+    expect(isSamePlace(place(7n, 'other'), place(7n, '.codex'))).toBe(false);
+    expect(isSamePlace(place(7n, 'U', '.CODEX'), place(7n, 'u', '.codex'))).toBe(true);
+    // One exists and the other does not: two entries, or one inside the other.
+    expect(isSamePlace(place(7n, '.CODEX'), place(9n))).toBe(false);
+    expect(isSamePlace(place(7n, '.codex', 'inner'), place(7n, '.codex'))).toBe(false);
+  });
+
+  /** `.codex` is on disk and CODEX_HOME says `.CODEX`. */
+  const startInCapitals = async (): Promise<RefusalOutcome> => {
+    putBinFirst('bin');
+    fs.mkdirSync(path.join(accountHome, '.codex'));
+    vi.stubEnv('CODEX_HOME', path.join(accountHome, '.CODEX'));
+    isolate('own-home');
+    return refusalOutcome(await start(new CodexTool()));
+  };
+
+  it.skipIf(!LETTERS_IGNORED)(
+    `the account home on disk, named in capitals, where letters do not count: refused${LETTERS_IGNORED ? '' : ' (skipped: this volume tells .codex and .CODEX apart)'}`,
+    async () => {
+      expect(await startInCapitals()).toEqual({
+        refusal: codexHomeRefusal('own-home', '<root>/home/.CODEX'),
+        typed: [],
+        started: null,
+        panes: 0,
+      });
+    }
+  );
+
+  it.skipIf(LETTERS_IGNORED)(
+    `the account home on disk and another directory .CODEX, where letters count: launched${LETTERS_IGNORED ? ' (skipped: this volume takes .codex and .CODEX for one name)' : ''}`,
+    async () => {
+      fs.mkdirSync(path.join(accountHome, '.CODEX'));
+      expect((await startInCapitals()).typed).toEqual([codexLine('own-home', '<root>/home/.CODEX')]);
+    }
+  );
+});
+
+describe('[#4939] a CODEX_HOME that changes after it was allowed', () => {
+  let link: string;
+  let account: string;
+
+  /** Where `from` led, the stand-in for the account's `.codex` is from now on. */
+  const swap = (from: string): void => {
+    fs.renameSync(from, `${from}-before`);
+    fs.symlinkSync(account, from);
+  };
+
+  beforeEach(async () => {
+    account = path.join(accountHome, '.codex');
+    link = path.join(home, 'link-to-uat');
+    fs.mkdirSync(account);
+    putBinFirst('bin');
+    await prepareSharedHooks('codex');
+    fs.symlinkSync(path.join(home, 'codex-uat'), link);
+    vi.stubEnv('CODEX_HOME', link);
+  });
+
+  it.each<Isolation>(['1', 'own-home'])(
+    'the link is swapped while the pane is made: the pane gets the directory that was checked (isolation %s)',
+    async (isolation) => {
+      isolate(isolation);
+      const before = tree(account);
+      seen.onPaneCreated = () => swap(link);
+      const error = await start(new CodexTool());
+      expect(error?.message).toBe(`Failed to start Codex session: ${STOPPED}`);
+      expect(typedLines()).toEqual([codexLine(isolation, '<root>/home/codex-uat')]);
+      expect(fakeLog()).toEqual([['CODEX_HOME=<root>/home/codex-uat', '<root>/bin/codex', '--help']]);
+      expect(tree(account)).toEqual(before);
+    }
+  );
+
+  it.each<Isolation>(['1', 'own-home'])(
+    'the directory itself is swapped during the update: the relaunch is checked again and refused (isolation %s)',
+    async (isolation) => {
+      isolate(isolation);
+      seen.onTyped = (text) => {
+        if (text === '1') swap(path.join(home, 'codex-uat'));
+      };
+      const error = await startThroughUpdate();
+      expect(refusalOf(error as Error)).toEqual(codexHomeRefusal(isolation, '<root>/home/codex-uat'));
+      expect(typedLines()).toEqual([codexLine(isolation, '<root>/home/codex-uat'), '1']);
+      expect(fakeLog()).toEqual([['CODEX_HOME=<root>/home/codex-uat', '<root>/bin/codex', '--help']]);
+    }
+  );
+
+  it.each<Isolation>(['1', 'own-home'])(
+    'codex is gone after the update: the relaunch is refused, not typed (isolation %s)',
+    async (isolation) => {
+      isolate(isolation);
+      seen.onTyped = (text) => {
+        if (text === '1') fs.rmSync(path.join(root, 'bin', 'codex'));
+      };
+      const error = await startThroughUpdate();
+      expect(refusalOf(error as Error)).toEqual(
+        changedExecutableOracle({ driver: 'codex', isolation, change: 'removed' }).refusal
+      );
+      expect(typedLines()).toEqual([codexLine(isolation, '<root>/home/codex-uat'), '1']);
+    }
+  );
+});
+
+describe("[#4939] a codex with a role, and the account's own ~/.codex", () => {
+  it.each([
+    { isolation: '1' as const, made: true },
+    { isolation: '1' as const, made: false },
+    { isolation: 'own-home' as const, made: true },
+    { isolation: 'own-home' as const, made: false },
+  ])('refused before the role writes anything (isolation $isolation, .codex on disk: $made)', async ({ isolation, made }) => {
+    putBinFirst('bin');
+    giveRole('codex');
+    const account = path.join(accountHome, '.codex');
+    if (made) fs.mkdirSync(account);
+    vi.stubEnv('CODEX_HOME', account);
+    isolate(isolation);
+    const before = tree(home);
+    expect(before).toEqual(made ? { '.codex': 'dir', 'codex-uat': 'dir' } : { 'codex-uat': 'dir' });
+    expect(refusalOutcome(await start(new CodexTool()))).toEqual({
+      refusal: codexHomeRefusal(isolation, '<root>/home/.codex'),
+      typed: [],
+      started: null,
+      panes: 0,
+    });
+    expect(tree(home)).toEqual(before);
+  });
+
+  it('negative control, not isolated: the role is written there and named on the line', async () => {
+    putBinFirst('bin');
+    giveRole('codex');
+    vi.stubEnv('CODEX_HOME', path.join(accountHome, '.codex'));
+    await start(new CodexTool());
+    const profiles = Object.keys(tree(path.join(accountHome, '.codex'))).filter((name) => name.endsWith('.config.toml'));
+    expect(profiles).toHaveLength(1);
+    expect(typedLines()).toEqual([`${codexLine('unset', '<root>/home/.codex')} -p ${profiles[0].replace('.config.toml', '')}`]);
+  });
+
+  it('own-home through a link: the role, the hooks and the line all use the directory that was checked', async () => {
+    putBinFirst('bin');
+    giveRole('codex');
+    const link = path.join(home, 'link-to-uat');
+    fs.symlinkSync(path.join(home, 'codex-uat'), link);
+    vi.stubEnv('CODEX_HOME', link);
+    isolate('own-home');
+    // The first look at the pane comes after the role was written.
+    seen.onPaneLookup = () => {
+      seen.onPaneLookup = null;
+      fs.renameSync(link, `${link}-before`);
+      fs.mkdirSync(path.join(home, 'another'));
+      fs.symlinkSync(path.join(home, 'another'), link);
+    };
+    await start(new CodexTool());
+    const profiles = Object.keys(tree(path.join(home, 'codex-uat'))).filter((name) => name.endsWith('.config.toml'));
+    expect(profiles).toHaveLength(1);
+    expect(typedLines()).toEqual([
+      `${codexLine('own-home', '<root>/home/codex-uat')} -p ${profiles[0].replace('.config.toml', '')}`,
+    ]);
+    expect(tree(path.join(home, 'another'))).toEqual({});
+  });
+
+  it('a codex that is already running is reconnected to, as before: no refusal, nothing typed', async () => {
+    putBinFirst('bin');
+    giveRole('codex');
+    seen.stopAtLine = false;
+    seen.frames = ['› '];
+    seen.paneCommand = 'codex';
+    seen.sessions.add(new CodexTool().getSessionName(WT));
+    vi.stubEnv('CODEX_HOME', path.join(accountHome, '.codex'));
+    isolate('1');
+    expect(await start(new CodexTool())).toBeNull();
+    expect(typedLines()).toEqual([]);
+    expect(fakeLog()).toBeNull();
+  });
+});
+
+describe('[#4939] agy, asked before and after its start', () => {
+  /** The reader of `agy --version` is replaced; what it is told to run is what is under test. */
+  const askVersion = async (tool: AntigravityTool): Promise<string[]> => {
+    const asked: string[] = [];
+    setAgyVersionReaderForTest(async (executable: string) => {
+      asked.push(normalized(executable));
+      return '1.1.18';
+    });
+    await (tool as unknown as { refusalOf: (cause: string) => Promise<Error> }).refusalOf('no-record');
+    return asked;
+  };
+
+  it('own-home with a role: `agy agent` runs the checked file, and `--version` is asked of it even when PATH changes', async () => {
+    putBinFirst('bin');
+    giveRole('antigravity');
+    setAgyAgentListerForTest(runAgyAgentList);
+    isolate('own-home');
+    const tool = new AntigravityTool();
+    await start(tool);
+    expect(fakeLog()).toEqual([['<root>/bin/agy', 'agent']]);
+    expect(lookups()).toEqual([['agy', '<root>/bin/agy']]);
+    putBinFirst('later');
+    expect(await askVersion(tool)).toEqual(['<root>/bin/agy']);
+    // Gone: not asked at all, rather than of the next one on PATH.
+    fs.rmSync(path.join(root, 'bin', 'agy'));
+    expect(await askVersion(tool)).toEqual([]);
+  });
+
+  it('agy goes away while it lists its agents: nothing is typed', async () => {
+    const later = putBinFirst('later');
+    const bin = putBinFirst('bin', [], [later]);
+    giveRole('antigravity');
+    setAgyAgentListerForTest(async (options) => {
+      const listed = await runAgyAgentList(options);
+      fs.rmSync(path.join(bin, 'agy'));
+      return listed;
+    });
+    isolate('own-home');
+    const expected = changedExecutableOracle({ driver: 'antigravity', isolation: 'own-home', change: 'removed' });
+    expect(refusalOutcome(await start(new AntigravityTool()))).toEqual({ ...expected, started: [['<root>/bin/agy', 'agent']] });
+  });
+
+  it('`--version` with no launch before it: the first agy on PATH under isolation, its name outside it', async () => {
+    putBinFirst('bin');
+    expect(await askVersion(new AntigravityTool())).toEqual(['agy']);
+    isolate('1');
+    expect(await askVersion(new AntigravityTool())).toEqual(['<root>/bin/agy']);
+    putBinFirst('without', ['agy']);
+    expect(await askVersion(new AntigravityTool())).toEqual([]);
+  });
+});
+
+describe('[#4939] the other roads to the same executable', () => {
   it.each<Isolation>(['unset', '1', 'own-home'])(
     'codex relaunched after its own update types the same whole line twice (isolation %s)',
     async (isolation) => {
       putBinFirst('bin');
       await prepareSharedHooks('codex');
       isolate(isolation);
-      vi.stubEnv('CM_CODEX_UPDATE_DIALOG', 'update');
-      seen.stopAtLine = false;
-      seen.frames = [frame('update-dialog'), frame('updated-shell'), '› '];
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      let settled = false;
-      const launch = new CodexTool().startSession(WT, worktree).finally(() => {
-        settled = true;
-      });
-      while (!settled) {
-        await vi.advanceTimersByTimeAsync(500);
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      await launch;
-      const line = launchLineOracle({ driver: 'codex', isolation, bin: 'bin' }).line;
-      expect(seen.typed.map(normalized)).toEqual([line, '1', line]);
+      expect(await startThroughUpdate()).toBeNull();
+      const [line] = launchLineOracle({ driver: 'codex', isolation, bin: 'bin' }).typed;
+      expect(typedLines()).toEqual([line, '1', line]);
     }
   );
 
@@ -423,11 +861,12 @@ describe('[#4939] the other roads to the same executable', () => {
     vi.stubEnv('CM_AGENT_HOOKS_INJECT', '0');
     putBinFirst("it's a $HOME bin");
     const prefix = "clear 2>/dev/null; printf '\\033[3J'; CM_PORT='4939' ";
-    expect((await start(MAKE[driver]())).line).toBe(`${prefix}${name}${rest}`);
+    await start(MAKE[driver]());
+    expect(typedLines()).toEqual([`${prefix}${name}${rest}`]);
     resetServer();
     isolate('1');
-    const { line } = await start(MAKE[driver]());
-    expect(normalized(line as string)).toBe(`${prefix}'<root>/it'\\''s a $HOME bin/${name}'${rest}`);
+    await start(MAKE[driver]());
+    expect(typedLines()).toEqual([`${prefix}'<root>/it'\\''s a $HOME bin/${name}'${rest}`]);
   });
 
   it('a relative PATH entry becomes an absolute path: the pane runs in another directory', async () => {
@@ -435,9 +874,10 @@ describe('[#4939] the other roads to the same executable', () => {
     vi.stubEnv('PATH', `${path.relative(process.cwd(), bin)}${path.delimiter}${path.join(root, 'sys')}`);
     await prepareSharedHooks('codex');
     isolate('1');
-    const { line } = await start(new CodexTool());
-    expect(normalized(line as string)).toBe(launchLineOracle({ driver: 'codex', isolation: '1', bin: 'bin' }).line);
-    expect(seen.spawnSync.map(normalized)).toEqual(['<root>/bin/codex']);
+    await start(new CodexTool());
+    const expected = launchLineOracle({ driver: 'codex', isolation: '1', bin: 'bin' });
+    expect(typedLines()).toEqual(expected.typed);
+    expect(processes()).toEqual([['spawnSync', '<root>/bin/codex', '--help']]);
   });
 
   it('isInstalled() answers from the same lookup: true and false, with no `which` under isolation', async () => {
@@ -456,7 +896,18 @@ describe('[#4939] the other roads to the same executable', () => {
       ['gemini', true, false],
       ['copilot (PATH)', true, false],
     ]);
-    expect(seen.exec).toEqual([]);
+    // copilot's own check walks PATH inside its module and asks the file it found.
+    expect(processes()).toEqual([['execFile', '<root>/bin/copilot', '--version']]);
+    expect(lookups()).toEqual([
+      ['codex', '<root>/bin/codex'],
+      ['codex', null],
+      ['agy', '<root>/bin/agy'],
+      ['agy', null],
+      ['commandcode', '<root>/bin/commandcode'],
+      ['commandcode', null],
+      ['gemini', '<root>/bin/gemini'],
+      ['gemini', null],
+    ]);
   });
 
   /**
@@ -473,18 +924,27 @@ describe('[#4939] the other roads to the same executable', () => {
     const uses = (file: string): string[] =>
       read(file).split('\n').filter((line) => line.includes('this.command')).map((line) => line.trim());
 
-    expect(uses('codex.ts')).toEqual(['const executablePath = resolveLaunchExecutable(this.id, this.command);']);
-    expect(uses('antigravity.ts')).toEqual(['const executablePath = resolveLaunchExecutable(this.id, this.command);']);
-    expect(uses('command-code.ts')).toEqual(['const executablePath = resolveLaunchExecutable(this.id, this.command);']);
-    expect(uses('gemini.ts')).toEqual(['const executablePath = resolveLaunchExecutable(this.id, this.command);']);
-    expect(uses('copilot.ts')).toEqual([
-      'return resolveLaunchExecutable(this.id, this.command, resolved.path);',
+    const confirmed = 'const executablePath = confirmedLaunchExecutable(this.id, this.command, checked);';
+    expect(uses('codex.ts')).toEqual([confirmed, 'confirmedLaunchExecutable(this.id, this.command, checked);']);
+    expect(uses('antigravity.ts')).toEqual([
+      confirmed,
+      'confirmedLaunchExecutable(this.id, this.command, checked);',
+      '? resolveLaunchExecutable(this.id, this.command)',
+      ': confirmedLaunchExecutable(this.id, this.command, this.launchedExecutable);',
     ]);
+    expect(uses('command-code.ts')).toEqual([confirmed]);
+    expect(uses('gemini.ts')).toEqual([confirmed]);
+    expect(uses('copilot.ts')).toEqual(['return confirmedLaunchExecutable(this.id, this.command, resolved.path);']);
     expect(uses('base.ts')).toEqual([
       'const located = locateLaunchExecutable(this.id, this.command);',
       'await execAsync(`which ${this.command}`, { timeout: 5000 });',
-      'resolveLaunchExecutable(this.id, this.command);',
+      'const located = locateLaunchExecutable(this.id, this.command);',
+      'if (located.kind === \'on-server-path\') return resolveLaunchExecutable(this.id, this.command, located);',
     ]);
+    // Nor by spelling the name out for a process.
+    for (const file of ['codex.ts', 'antigravity.ts', 'command-code.ts', 'gemini.ts', 'copilot.ts', 'base.ts']) {
+      expect([file, read(file).match(/\b(?:exec|execFile|execAsync|execFileAsync|spawn|spawnSync|execFileSync|execSync)\(\s*['"`](?!which \$)/g)]).toEqual([file, null]);
+    }
     const resolver = read('launch-executable.ts');
     expect(resolver.split('isUatIsolationEnabled()').length - 1).toBe(1);
     expect(resolver).not.toContain('process.env');
