@@ -43,6 +43,7 @@ import {
   FORM_NAMES,
   FORMS,
   LATE_HOOKS,
+  NO_EVIDENCE,
   NOW,
   PENDING,
   SCENARIOS,
@@ -53,6 +54,7 @@ import {
   SWEEP_COUNTS,
   SWEEP_EVENTS,
   SWEEP_LOST,
+  SWEEP_SAID,
   SWEEP_UNSEEN,
   type FormName,
   type Pending,
@@ -72,7 +74,7 @@ function lineOf(line: RecordLine): string {
       ? {
           type: 'task_started',
           ...(line.s === null ? {} : { turn_id: line.s, root_turn_id: line.root ?? line.s }),
-          ...(line.startedAgo === undefined ? {} : { started_at: Math.floor((NOW - line.startedAgo) / 1000) }),
+          ...(line.startedAgo === null ? {} : { started_at: Math.floor((NOW - (line.startedAgo ?? line.ago)) / 1000) }),
         }
       : 'complete' in line
         ? { type: 'task_complete', turn_id: line.complete }
@@ -148,7 +150,7 @@ describe('[#4839 9a] orders of S, U, P and E', () => {
     expect(judgeCodexTurn(marks, query, NOW)).toEqual({
       answer: scenario.answer,
       turnId: scenario.turn?.[0] ?? null,
-      startedAt: scenario.turn ? NOW - scenario.turn[1] : null,
+      startedAt: typeof scenario.turn?.[1] === 'number' ? NOW - scenario.turn[1] : null,
     });
   });
 
@@ -296,22 +298,22 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
     else if (what === 'meta') append('session_meta', { id: conversation, cwd: detail, source: root });
     else if (what === 'S') {
       if (!startedAt.has(detail)) startedAt.set(detail, now);
-      mark('task_started', root ? { root_turn_id: root } : {});
+      mark('task_started', { started_at: Math.floor(now / 1000), ...(root ? { root_turn_id: root } : {}) });
     } else if (what === 'E') mark('task_complete');
-    else if (what === 'copy') {
-      mark('task_started', { started_at: Math.floor(startedAt.get(detail)! / 1000) });
+    else if (what === 'copy' || what === 'bare') {
+      mark('task_started', what === 'bare' ? {} : { started_at: Math.floor(startedAt.get(detail)! / 1000) });
       mark('task_complete');
     } else throw new Error(`no such step: ${text}`);
   }
 
-  it.each([...SEQUENCES, ...LATE_HOOKS].map((row) => [`${row.from}: ${row.name}`, row] as const))('%s', async (_name, row) => {
+  it.each([...SEQUENCES, ...LATE_HOOKS, ...NO_EVIDENCE].map((row) => [`${row.from}: ${row.name}`, row] as const))('%s', async (_name, row) => {
     row.steps.split('; ').forEach(step);
     for (const [conversation, text] of files) writeFileSync(rollout('2027-01-01T10-00-00', `${conversation}.jsonl`), text);
     const query = resolveCodexTurnBinding({ worktreeId: 'wt', instanceId: 'codex' });
     expect(await readCodexTurn(query, { codexHome: home, now })).toEqual({
       answer: row.answer,
       turnId: row.turn?.[0] ?? null,
-      startedAt: row.turn ? NOW + row.turn[1] : null,
+      startedAt: typeof row.turn?.[1] === 'number' ? NOW + row.turn[1] : null,
     });
     // What the row says of itself: an open turn is the one at work, a waiting one is not.
     if (row.answer === 'open' && row.atWork !== null) expect(row.turn?.[0]).toBe(row.atWork);
@@ -328,6 +330,7 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
       atWork: SEQUENCES.filter((row) => row.atWork !== null).length,
     }).toEqual(SEQUENCE_COUNTS);
     expect(LATE_HOOKS).toHaveLength(8);
+    expect(NO_EVIDENCE).toHaveLength(7);
   });
 });
 
@@ -349,7 +352,8 @@ describe('[#4839 N3] every order of two turns and a send, with hooks lost and ma
           const ago = NOW - at(index);
           return [event[0] === 'S' ? { s: event[1], ago } : { complete: event[1], ago }];
         });
-        const marks = parseCodexTurnMarks(textOf(lines), true);
+        const bare = lines.map((line): RecordLine => ('s' in line ? { ...line, startedAgo: null } : line));
+        const marks = SWEEP_SAID.map((said) => parseCodexTurnMarks(textOf(said ? lines : bare), true));
         for (const lost of SWEEP_LOST) {
           resetCodexTurnBindings();
           order.forEach((event, index) => {
@@ -369,18 +373,18 @@ describe('[#4839 N3] every order of two turns and a send, with hooks lost and ma
             }
           });
           const query = resolveCodexTurnBinding(seat);
-          for (const after of SWEEP_AFTER) {
-            const expected = section22(order, [...lost, ...unseen], after);
+          for (const [after, said] of SWEEP_AFTER.flatMap((ms) => SWEEP_SAID.map((value) => [ms, value] as const))) {
+            const expected = section22(order, [...lost, ...unseen], after, said);
             counts.rows += 1;
             counts[expected.answer] += 1;
-            const reading = judgeCodexTurn(marks, query, at(order.length - 1) + after);
-            const said = `${reading.answer} ${reading.turnId} ${reading.startedAt}`;
+            const reading = judgeCodexTurn(marks[SWEEP_SAID.indexOf(said)], query, at(order.length - 1) + after);
+            const answered = `${reading.answer} ${reading.turnId} ${reading.startedAt}`;
             const right =
               expected.answer === 'closed' || expected.answer === 'unknown'
                 ? 'no_record null null'
-                : `${expected.answer} ${expected.turnId} ${at(expected.place)}`;
-            if (said !== right) {
-              wrong.push(`${order.join(' ')} lost=${lost} unseen=${unseen} +${after}: ${said}, not ${right}`);
+                : `${expected.answer} ${expected.turnId} ${said ? at(expected.place) : null}`;
+            if (answered !== right) {
+              wrong.push(`${order.join(' ')} lost=${lost} unseen=${unseen} said=${said} +${after}: ${answered}, not ${right}`);
             }
           }
         }
@@ -553,7 +557,32 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
       expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('no_record - - <- none');
       renameSync(newest, join(home, 'gone'));
       writeFileSync(newest, textOf([{ s: 'D', ago: 500 }]));
-      expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open D 500 <- 2027-01-01T12-00-00 1_6');
+      expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open D 1000 <- 2027-01-01T12-00-00 1_6');
+    });
+  });
+
+  describe('a new file that holds only a copy of A with no started_at settles nothing', () => {
+    const BARE_A: readonly RecordLine[] = [{ s: 'A', ago: 5_000, startedAgo: null }, { complete: 'A', ago: 4_000 }];
+    const SENT = NOW - 9_000;
+    it.each<[string, Partial<CodexTurnQuery>, readonly RecordLine[], string]>([
+      ['a send', { inputAt: SENT }, BARE_A, 'waiting A - <- 2027-01-01T11-00-00 1_3'],
+      ['U(B)', { prompt: { turnId: 'B', at: SENT } }, BARE_A, 'waiting A - <- 2027-01-01T11-00-00 1_3'],
+      [
+        'control: a send, and a turn that says it began after it',
+        { inputAt: SENT },
+        [...BARE_A, { s: 'B', ago: 3_000 }, { complete: 'B', ago: 2_000 }],
+        'no_record - - <- 2027-01-01T11-00-00 1_3',
+      ],
+      [
+        'control: U(D), and a turn that says it began after it',
+        { prompt: { turnId: 'D', at: SENT } },
+        [...BARE_A, { s: 'B', ago: 3_000 }, { complete: 'B', ago: 2_000 }],
+        'no_record - - <- 2027-01-01T11-00-00 1_3',
+      ],
+    ])('%s', async (_name, query, lines, expected) => {
+      writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
+      writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(lines));
+      expect(await read(query)).toBe(expected);
     });
   });
 
@@ -629,7 +658,7 @@ describe('[#4839 B6] how much is read', () => {
     writeFileSync(path, textOf([...CLOSED_A, ...OPEN_B]) + body);
     expect(await read()).toBe('open - - <- 2027-01-01T10-00-00 1');
     appendFileSync(path, textOf([{ s: 'D', ago: 500 }, { complete: 'D', ago: 100 }]));
-    expect(await read()).toBe('waiting D 500 <- 2027-01-01T10-00-00 1');
+    expect(await read()).toBe('waiting D 1000 <- 2027-01-01T10-00-00 1');
   });
 
   it.each([
@@ -659,7 +688,7 @@ describe('[#4839 B6] how much is read', () => {
     const tail = `${start}{"pad":"${'x'.repeat(pad)}"}\n${end}`;
     expect(tail).toHaveLength(CODEX_TURN_TAIL_BYTES);
     writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), textOf(CLOSED_A) + tail);
-    expect(await read()).toBe('waiting D 500 <- 2027-01-01T10-00-00 1');
+    expect(await read()).toBe('waiting D 1000 <- 2027-01-01T10-00-00 1');
   });
 
   it.each([

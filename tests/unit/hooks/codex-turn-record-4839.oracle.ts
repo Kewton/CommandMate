@@ -6,6 +6,12 @@
  * "closed" or "unknown" the answer here is `no_record`, and the row says what PR-2b
  * puts back (`turn: 'closed'`, `in2b`). No row was dropped for it.
  *
+ * The invariant every table here holds to (return 2, codex P2-2):
+ *
+ *   **A record without evidence moves nothing on (根拠の無い記録で状態を進めない).**
+ *   Only a turn known to have begun after U or P settles it. A start with no `started_at`
+ *   says only when it was written, and a copy is written late: it settles neither.
+ *
  * Only kinds, times and ids: no conversation text, and every id is made up.
  */
 
@@ -13,8 +19,11 @@ export const NOW = 1_800_000_000_000;
 
 /** One line of a synthetic rollout. `text` is a line that is not a mark. */
 export type RecordLine =
-  /** `s: null` — a start that names no turn. */
-  | { s: string | null; root?: string; ago: number; startedAgo?: number }
+  /**
+   * `s: null` — a start that names no turn. `startedAgo` is its `started_at`, cut to the
+   * second: when it was written if left out, and null for a start that does not say.
+   */
+  | { s: string | null; root?: string; ago: number; startedAgo?: number | null }
   | { complete: string; ago: number }
   | { aborted: string; ago: number }
   /** A `response_item` of this kind. */
@@ -30,8 +39,8 @@ export interface RecordForm {
   unterminated?: 'whole-line' | 'half-line';
   /** What 2-2 says of the marks alone. PR-2a never answers `closed`: see {@link CLOSED}. */
   turn: 'open' | 'closed' | 'no_record';
-  /** The turn of the last start, and how long ago it began. Null: none is seen. */
-  last: { turnId: string; startedAgo: number } | null;
+  /** The turn of the last start, and how long ago it began (null: not said). Null: none is seen. */
+  last: { turnId: string; startedAgo: number | null } | null;
   why: string;
 }
 
@@ -42,6 +51,12 @@ export const FORMS = {
     turn: 'closed',
     last: { turnId: 'A', startedAgo: 300_000 },
     why: 'the same id',
+  },
+  'S(A) E(A), no started_at': {
+    lines: [{ s: 'A', ago: 300_000, startedAgo: null }, { complete: 'A', ago: 200_000 }],
+    turn: 'closed',
+    last: { turnId: 'A', startedAgo: null },
+    why: 'its end is known by its id; when it began is not',
   },
   'S(A) aborted(A)': {
     lines: [{ s: 'A', ago: 300_000 }, { aborted: 'A', ago: 200_000 }],
@@ -99,6 +114,12 @@ export const FORMS = {
     why: 'only an event_msg is a mark',
   },
   'S(A)': { lines: [{ s: 'A', ago: 300_000 }], turn: 'open', last: { turnId: 'A', startedAgo: 300_000 }, why: 'no end' },
+  'S(A), no started_at': {
+    lines: [{ s: 'A', ago: 300_000, startedAgo: null }],
+    turn: 'open',
+    last: { turnId: 'A', startedAgo: null },
+    why: 'the same, still open',
+  },
   'S(A) E(X)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'X', ago: 200_000 }],
     turn: 'open',
@@ -240,7 +261,8 @@ export function codexTurnOracle(row: Record<string, unknown>): Reading {
   if (row.u !== 'none' && row.uTurnId === 'absent') return NOTHING;
   const answer = turn === 'open' ? 'open' : CLOSED[row.u as Pending][PENDING.indexOf(row.p as Pending)];
   if (answer === 'no_record') return NOTHING;
-  return { answer, turnId: last?.turnId ?? null, startedAt: last === null ? null : NOW - last.startedAgo };
+  const startedAgo = last?.startedAgo ?? null;
+  return { answer, turnId: last?.turnId ?? null, startedAt: startedAgo === null ? null : NOW - startedAgo };
 }
 
 /** Orders of S / U / P / E that the grid cannot spell, each with its literal answer. */
@@ -250,8 +272,8 @@ export interface Scenario {
   u: { turnId: string; ago: number } | null;
   p: number | null;
   answer: Answer;
-  /** The turn answered about and how long ago it began; null for `no_record`. */
-  turn: readonly [turnId: string, startedAgo: number] | null;
+  /** The turn answered about and how long ago it began (null: not said); null for `no_record`. */
+  turn: readonly [turnId: string, startedAgo: number | null] | null;
   /** What section 2-2 says where PR-2a says `no_record`: PR-2b puts it back. */
   in2b?: 'closed' | 'unknown';
 }
@@ -449,6 +471,79 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: null,
     in2b: 'closed',
   },
+  // The invariant: a start that does not say when it began settles nothing.
+  {
+    name: 'no started_at, written after the send: it may be a copy, P is left',
+    lines: [{ s: 'A', ago: 5_000, startedAgo: null }, { complete: 'A', ago: 4_000 }],
+    u: null,
+    p: 9_000,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  {
+    name: 'no started_at, written after U(B): U(B) is left',
+    lines: [{ s: 'A', ago: 5_000, startedAgo: null }, { complete: 'A', ago: 4_000 }],
+    u: { turnId: 'B', ago: 9_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  {
+    name: 'a started_at after the line that says it is no evidence either',
+    lines: [{ s: 'A', ago: 5_000, startedAgo: 3_000 }, { complete: 'A', ago: 2_000 }],
+    u: { turnId: 'B', ago: 9_000 },
+    p: 9_000,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  {
+    name: 'nor is one that is not a number',
+    lines: [
+      {
+        raw: JSON.stringify({
+          timestamp: new Date(NOW - 5_000).toISOString(),
+          type: 'event_msg',
+          payload: { type: 'task_started', turn_id: 'A', started_at: String(NOW / 1_000 - 5) },
+        }),
+      },
+      { complete: 'A', ago: 4_000 },
+    ],
+    u: null,
+    p: 9_000,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  {
+    name: 'a start that says so first, then the same turn with no started_at: the first one counts',
+    lines: [{ s: 'A', ago: 300_000 }, { s: 'A', ago: 5_000, startedAgo: null }, { complete: 'A', ago: 4_000 }],
+    u: null,
+    p: 9_000,
+    answer: 'waiting',
+    turn: ['A', 300_000],
+  },
+  {
+    name: 'control: beside such a start, one that began after the send for certain settles it',
+    lines: [
+      { s: 'A', ago: 8_000, startedAgo: null },
+      { complete: 'A', ago: 8_000 },
+      { s: 'B', ago: 7_000 },
+      { complete: 'B', ago: 6_000 },
+    ],
+    u: { turnId: 'D', ago: 9_000 },
+    p: 9_000,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: 'control: U(A) is settled by the end of A, whatever its start says',
+    lines: [{ s: 'A', ago: 5_000, startedAgo: null }, { complete: 'A', ago: 4_000 }],
+    u: { turnId: 'A', ago: 5_100 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -467,6 +562,7 @@ export const SCENARIOS: readonly Scenario[] = [
  *   P                 CommandMate types a message
  *   S <c> <t> [root]  task_started in the record of c; `E <c> <t>` task_complete
  *   copy <c> <t>      both, copied into the record of c from where they were written first
+ *   bare <c> <t>      the same, from a codex that writes no `started_at`
  *   meta <c> <cwd> <source>   the first line of the record of c
  *   wait <ms>         nothing happens
  *   2: <hook>         the same hook, of the other seat of the worktree
@@ -483,11 +579,11 @@ export interface Sequence {
   /** What a "closed" here would have hidden, or null where the seat is really idle. */
   atWork: string | null;
   /**
-   * The turn answered about, and the ms after the beginning at which it started; null for
-   * `no_record`. An `open` one is the turn at work, unless `atWork` is null (a dead one);
+   * The turn answered about, and the ms after the beginning at which it started (null: its
+   * record does not say); null for `no_record`. An `open` one is the turn at work, unless `atWork` is null (a dead one);
    * a `waiting` one has ended, and the turn at work is the one not seen yet.
    */
-  turn: readonly [turnId: string, startedAfter: number] | null;
+  turn: readonly [turnId: string, startedAfter: number | null] | null;
 }
 
 const A_DONE = 'start c1 startup; U c1 A; S c1 A; E c1 A';
@@ -564,6 +660,17 @@ export const LATE_HOOKS: readonly Sequence[] = [
   { from: 'control', name: 'so is one without a launch', steps: `${A_DONE}; start c2 clear; U c2 B; S c2 B; E c2 B; start c1 resume; U c1 D; S c1 D`, answer: 'open', atWork: 'D', turn: ['D', 11_000] },
 ];
 
+/** A record without evidence moves nothing on: the invariant above, from hook to answer. */
+export const NO_EVIDENCE: readonly Sequence[] = [
+  { from: 'P', name: 'a fork holds only a copy of A with no started_at', steps: `${A_DONE}; start c2 startup; P; bare c2 A`, answer: 'waiting', atWork: 'B', turn: ['A', null] },
+  { from: 'P', name: 'the same, just before 60 s', steps: `${A_DONE}; start c2 startup; P; bare c2 A; wait 58999`, answer: 'waiting', atWork: 'B', turn: ['A', null] },
+  { from: 'P', name: 'and at 60 s: the time settles it, not the copy', steps: `${A_DONE}; start c2 startup; P; bare c2 A; wait 59000`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'U', name: 'the same copy after U(B)', steps: `${A_DONE}; start c2 startup; U c2 B; bare c2 A`, answer: 'waiting', atWork: 'B', turn: ['A', null] },
+  { from: 'U and P', name: 'the same copy after both', steps: `${A_DONE}; start c2 startup; P; U c2 B; bare c2 A`, answer: 'waiting', atWork: 'B', turn: ['A', null] },
+  { from: 'control', name: 'a turn that says it began after P', steps: `${A_DONE}; start c2 startup; P; bare c2 A; S c2 B; E c2 B`, answer: 'no_record', atWork: null, turn: null },
+  { from: 'control', name: 'a turn that says it began after U(B)', steps: `${A_DONE}; start c2 startup; U c2 B; bare c2 A; S c2 D; E c2 D`, answer: 'no_record', atWork: null, turn: null },
+];
+
 /** How many rows, by hand: a row that goes missing is seen. */
 export const SEQUENCE_COUNTS = { rows: 49, open: 8, waiting: 7, no_record: 34, atWork: 41 };
 
@@ -588,8 +695,19 @@ export interface SweepReading {
   place: number;
 }
 
-/** Section 2-2 as it is written, with all of its answers. `missing`: hooks lost and marks unseen. */
-export function section22(order: readonly SweepEvent[], missing: readonly SweepEvent[], afterMs: number): SweepReading {
+/** Whether the starts say when they began. When they do not, no turn is known to be later. */
+export const SWEEP_SAID: readonly boolean[] = [true, false];
+
+/**
+ * Section 2-2 as it is written, with all of its answers. `missing`: hooks lost and marks
+ * unseen. `said`: see {@link SWEEP_SAID}.
+ */
+export function section22(
+  order: readonly SweepEvent[],
+  missing: readonly SweepEvent[],
+  afterMs: number,
+  said: boolean
+): SweepReading {
   /** Where the event stands, or -1 when it is missing. */
   const place = (event: SweepEvent): number => (missing.includes(event) ? -1 : order.indexOf(event));
   const turns = [
@@ -599,7 +717,7 @@ export function section22(order: readonly SweepEvent[], missing: readonly SweepE
   const lastTurn = turns.reduce((a, b) => (a.start > b.start ? a : b));
   const read = (answer: SweepReading['answer']) => ({ answer, turnId: lastTurn.turnId, place: lastTurn.start });
   if (lastTurn.end < lastTurn.start) return read('open');
-  const laterTurnEnded = (at: number) => turns.some((turn) => turn.start > at && turn.end > turn.start);
+  const laterTurnEnded = (at: number) => said && turns.some((turn) => turn.start > at && turn.end > turn.start);
   const lastU = order.filter((event) => (event === 'UA' || event === 'UB') && !missing.includes(event)).pop();
   // The end of U's own turn settles it wherever it stands: a hook may arrive after it.
   const uLeft = lastU !== undefined && !turns.some((turn) => turn.u === lastU && turn.end >= 0) && !laterTurnEnded(place(lastU));
@@ -610,10 +728,10 @@ export function section22(order: readonly SweepEvent[], missing: readonly SweepE
 }
 
 /**
- * 7! orders × 4 × 5 × 2, and how section 2-2 divides them. PR-2a answers `no_record`
+ * 7! orders × 4 × 5 × 2 × 2, and how section 2-2 divides them. PR-2a answers `no_record`
  * for the last two, so they also say how often a "closed" was there to be given.
  *
  * What this sweep does not do, other rows do: two events of one second, a parent and
  * its child, and copied starts are in the forms and the scenarios.
  */
-export const SWEEP_COUNTS = { rows: 201_600, open: 134_400, waiting: 22_176, unknown: 6_888, closed: 38_136 };
+export const SWEEP_COUNTS = { rows: 403_200, open: 268_800, waiting: 55_776, unknown: 16_968, closed: 61_656 };
