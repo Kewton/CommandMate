@@ -9,6 +9,7 @@
  * number the stage says. The second reading is SETTLE_MS of the fake clock after the answer:
  * a write later than that, or by the agent's own hooks, is outside this gate. No agent, no tmux server and no CommandMate
  * is reached: the fake throws at any command it does not know, and the row prints it.
+ * The clock takes the real I/O it counts as 0 seconds, so a timer that fires before that I/O answers (a membership check over its 1.4 s, the brief leaving as `provider_failed`) is outside this gate: #4466 ① handles it.
  *
  * @vitest-environment node
  */
@@ -35,8 +36,8 @@ const tmux = vi.hoisted(() => ({
   unexpected: [] as string[],
   /** Real git commands and real `fs/promises` calls not answered yet: the fake clock stands still for them. */
   realInFlight: 0,
-  /** Real milliseconds added to each `realpath` of the product: a slow machine. */
-  realpathDelayMs: 0,
+  /** The `fs/promises` function that takes `ms` real milliseconds more, and how often it was called: a slow machine. */
+  slow: null as null | { call: string; ms: number; hits: number },
   gitEnv: {} as Record<string, string | undefined>,
   onLaunch: null as null | ((session: { cwd: string; command: string; screen: string }, line: string) => void),
   onCall: null as null | ((args: string[]) => void),
@@ -176,23 +177,16 @@ vi.mock('fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs/promises')>();
   // Taken before any row fakes the timers.
   const realSetTimeout = globalThis.setTimeout;
-  const realpath = async (file: string): Promise<string> => {
-    if (tmux.realpathDelayMs > 0) await new Promise((resolve) => realSetTimeout(resolve, tmux.realpathDelayMs));
-    return actual.realpath(file);
-  };
-  const counted = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+  /** Every function is counted, whatever its name; what answers no promise (`watch`, `glob`) has nothing to wait for. */
+  const counted = (name: string, call: (...args: unknown[]) => unknown) => (...args: unknown[]): unknown => {
+    const slow = tmux.slow?.call === name ? tmux.slow : null;
+    if (slow) slow.hits += 1;
+    const answer = slow ? new Promise((resolve) => realSetTimeout(resolve, slow.ms)).then(() => call(...args)) : call(...args);
+    if (!(answer instanceof Promise)) return answer;
     tmux.realInFlight += 1;
-    try {
-      return await call(...args);
-    } finally {
-      tmux.realInFlight -= 1;
-    }
+    return answer.finally(() => { tmux.realInFlight -= 1; });
   };
-  const { access, open, readdir, stat } = actual;
-  const mocked = {
-    ...actual,
-    realpath: counted(realpath), access: counted(access), open: counted(open), readdir: counted(readdir as never), stat: counted(stat as never),
-  };
+  const mocked = Object.fromEntries(Object.entries(actual).map(([name, value]) => [name, typeof value === 'function' ? counted(name, value as (...args: unknown[]) => unknown) : value]));
   return { ...mocked, default: mocked };
 });
 
@@ -221,6 +215,7 @@ import { createAgentRole } from '@/lib/db/agent-roles-db';
 import { setAgentInstances } from '@/lib/db/agent-instances-db';
 import { getMemSettings, saveMemSettings } from '@/lib/db/mem-db';
 import { openBoundary, readInstanceLifetime } from '@/lib/db/session-brief-db';
+import { clearCachedClaudePath } from '@/lib/session/claude-session';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
 import { resetLaunchRoleStateForTest } from '@/lib/session/role-launch';
@@ -289,7 +284,7 @@ async function world(tool: Tool, mem: 'on' | 'off') {
     db.close();
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
-    tmux.sessions.clear(); tmux.typed.length = 0; tmux.frames.length = 0; tmux.failed.length = 0; tmux.unexpected.length = 0; tmux.realpathDelayMs = 0; tmux.onLaunch = null; tmux.onCall = null;
+    tmux.sessions.clear(); tmux.typed.length = 0; tmux.frames.length = 0; tmux.failed.length = 0; tmux.unexpected.length = 0; tmux.slow = null; tmux.onLaunch = null; tmux.onCall = null;
     removeTempDir(dir);
   });
   const run = (screen: string, command: string = tool, cwd = wt) => void tmux.sessions.set(resolveSessionName(tool, WT), { cwd, command, screen });
@@ -312,11 +307,12 @@ async function send(body: Record<string, unknown>) {
     for (let i = 0; i < 10 || tmux.realInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
     await vi.advanceTimersByTimeAsync(100);
   }
+  const waitedFor = `realInFlight ${tmux.realInFlight}, ${Date.now() - start} ms of the fake clock passed`;
   for (let waited = 0; waited < SETTLE_MS; waited += 100) {
     for (let i = 0; i < 5 || tmux.realInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
     await vi.advanceTimersByTimeAsync(100);
   }
-  if (!response) throw error ?? new Error('no answer');
+  if (!response) throw error ?? new Error(`no answer: ${waitedFor}`);
   return { status: response.status, body: (await response.json()) as { sendOutcome?: string; error?: string } };
 }
 
@@ -338,6 +334,15 @@ function launchesThenLoses(w: World, tool: Tool): void {
     const [session] = tmux.sessions.values();
     if (verb === 'capture-pane' && session?.screen === READY[tool] && (started.get(WT) as { branch: string | null }).branch !== null) session.screen = LOADING;
   };
+}
+
+/** The claude binary is a file CLAUDE_PATH names, not what `which` answers. */
+function namesClaudeByEnv(w: World): void {
+  const file = path.join(w.dir, 'home', 'claude');
+  writeFileSync(file, '', { mode: 0o755 });
+  process.env.CLAUDE_PATH = file;
+  clearCachedClaudePath();
+  cleanups.push(clearCachedClaudePath);
 }
 
 function newRole(w: World) {
@@ -454,10 +459,11 @@ function screens(tool: Tool): string[] {
   return names.filter((name, index) => name !== names[index - 1]);
 }
 
-async function refuse(stage: Stage, tool: Tool): Promise<Refusal> {
+async function refuse(stage: Stage, tool: Tool, arrange?: (w: World) => void): Promise<Refusal> {
   const { mem = 'on', prepare } = PREPARE[stage];
   const w = await world(tool, mem);
   const body = prepare(w, tool);
+  arrange?.(w);
   const before = w.snapshot();
   const answer = await send(body);
   const inTransaction = w.db.inTransaction;
@@ -563,10 +569,17 @@ describe('the gate itself', () => {
     ]);
   });
 
-  // 20 ms ran the brief out of its time and 200 ms ran the whole send out, while the fake clock did not wait for the real file.
-  it.each([20, 200])('leaves the same writes on a machine that takes %i ms more to answer each realpath', async (delayMs) => {
-    tmux.realpathDelayMs = delayMs;
-    expect(await refuse('role launched, composer gone', 'claude')).toStrictEqual(expectedRefusal('role launched, composer gone', 'claude'));
+  // Guards the whole loop of `send()`: while real I/O is awaited the fake clock stands still, whichever `fs/promises` function it is.
+  // Without that, 20 ms ran the brief out of its time and the longer ones ran the whole send out (`no answer`).
+  it.each<{ call: string; ms: number; arrange?: (w: World) => void }>([
+    { call: 'realpath', ms: 20 },
+    { call: 'realpath', ms: 200 },
+    // `getClaudePath()` asks for it when CLAUDE_PATH names the binary.
+    { call: 'access', ms: 1_000, arrange: namesClaudeByEnv },
+  ])('holds the fake clock through the whole send while each real $call takes $ms ms more', async ({ call, ms, arrange }) => {
+    const slow = (tmux.slow = { call, ms, hits: 0 });
+    expect(await refuse('role launched, composer gone', 'claude', arrange)).toStrictEqual(expectedRefusal('role launched, composer gone', 'claude'));
+    expect(slow.hits).toBeGreaterThan(0);
   }, 60_000);
 
   it('returns a write the ledger does not name, with its content', () => {
