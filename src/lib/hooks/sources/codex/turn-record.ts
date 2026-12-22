@@ -8,6 +8,11 @@
  * the last send (P) of the seat, which the caller hands in, say whether a request
  * the record does not show yet is still on its way.
  *
+ * A record without evidence moves nothing on. The lines are judged in one place,
+ * {@link parseCodexTurnMarks}, which hands out a table of turns and no line; two things
+ * it cannot see are judged where they are: a start later than now, and a directory that
+ * could not be listed.
+ *
  * Which file is read is decided by the time in its name, never by its
  * modification time or by a hook's `transcript_path` (a subagent's hook names the
  * subagent's file). `./history` locates a file for another purpose — the reply —
@@ -76,8 +81,8 @@ export interface CodexTurnQuery extends CodexTurnPending {
 export interface CodexTurnReading {
   readonly answer: CodexTurnAnswer;
   /**
-   * The last turn of the record, and the earliest it can have begun: the `started_at` of
-   * its first start, in epoch ms. Null when unseen or not said, and for `no_record`.
+   * The last turn of the record, and the earliest it can have begun, in epoch ms: the
+   * earliest `started_at` of its starts. Null when unseen or not said, and for `no_record`.
    */
   readonly turnId: string | null;
   readonly startedAt: number | null;
@@ -85,20 +90,34 @@ export interface CodexTurnReading {
 
 const NO_RECORD: CodexTurnReading = { answer: 'no_record', turnId: null, startedAt: null };
 
+/** One line, before it is judged against the others. */
 interface TurnMark {
   readonly kind: 'start' | 'end';
+  /** Null when the line names no turn in a turn id's shape. */
   readonly turnId: string | null;
   /** `root_turn_id`, on a start. */
   readonly rootTurnId: string | null;
-  /** On a start: the earliest the turn can have begun; null when the record gives no evidence of it. */
+  /** On a start: the earliest the turn can have begun; null when the line gives no evidence of it. */
   readonly at: number | null;
 }
 
-/** What one read of a file found. */
+/** What a record says of one turn, each decided once. */
+export interface CodexTurn {
+  /** The earliest it can have begun, epoch ms; null when one of its starts does not say, or none is seen. */
+  readonly startedAt: number | null;
+  /** It ended after its last start; or its start is not in what was read, and its end is. */
+  readonly ended: boolean;
+}
+
+/** What one read of a file found: turns, and no line. */
 export interface CodexTurnMarks {
-  readonly marks: readonly TurnMark[];
+  readonly turns: ReadonlyMap<string, CodexTurn>;
+  /** The id of the last turn; null when there is none, or it is not named. */
+  readonly last: string | null;
   /** The whole file was read, not only its end. */
   readonly whole: boolean;
+  /** A mark's line could not be read, or names no turn: what is not seen may be in it. */
+  readonly unreadable: boolean;
   /** Only the end of the file was read, and it holds a turn's content but no mark. */
   readonly contentOnlyTail: boolean;
 }
@@ -109,6 +128,14 @@ const MARK_KINDS: ReadonlyMap<string, TurnMark['kind']> = new Map([
   ['turn_aborted', 'end'],
 ]);
 
+/** The shape a hook's turn id must have too (`agent-event-intake`), so that the two can be compared. */
+const TURN_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function readTurnId(payload: Record<string, unknown>, key: string): string | null {
+  const value = readStringField(payload, key);
+  return value !== null && TURN_ID.test(value) ? value : null;
+}
+
 function parseLine(line: string): Record<string, unknown> | null {
   try {
     const value: unknown = JSON.parse(line);
@@ -118,27 +145,25 @@ function parseLine(line: string): Record<string, unknown> | null {
   }
 }
 
-function readMark(line: string): TurnMark | null {
+/** A line's mark; `unreadable` for a line with a mark's word that is not JSON; null for any other line. */
+function readMark(line: string): TurnMark | 'unreadable' | null {
   // Most lines are content, and content is long: only a line with a mark's word is parsed.
   if (!/task_started|task_complete|turn_aborted/.test(line)) return null;
   const record = parseLine(line);
-  if (record?.type !== 'event_msg' || !isPlainObject(record.payload)) return null;
+  if (record === null) return 'unreadable';
+  if (record.type !== 'event_msg' || !isPlainObject(record.payload)) return null;
   const kind = MARK_KINDS.get(readStringField(record.payload, 'type') ?? '');
   if (kind === undefined) return null;
+  const turnId = readTurnId(record.payload, 'turn_id');
+  if (kind === 'end') return { kind, turnId, rootTurnId: null, at: null };
+  // A copied start is stamped when it was copied, so when it was written is no evidence
+  // of when it began; only `started_at` is, a whole second no later than the line that
+  // says it. It is the earliest the turn can have begun, so "began after the send" is then
+  // certain, and a turn that began in the second of the send leaves the send to wait its 60 s.
   const written = Date.parse(readStringField(record, 'timestamp') ?? '');
-  // A record without evidence moves nothing on. A copied start is stamped when it was
-  // copied, so when it was written is no evidence of when it began; only `started_at` is,
-  // and not one later than the line that says it. It is cut to the second: the earliest
-  // the turn can have begun, so "began after the send" is then certain, and a turn that
-  // began in the second of the send leaves the send to wait its 60 s.
-  const startedAt = record.payload.started_at;
-  const at = typeof startedAt === 'number' && startedAt * 1000 <= written ? startedAt * 1000 : null;
-  return {
-    kind,
-    turnId: readStringField(record.payload, 'turn_id'),
-    rootTurnId: kind === 'start' ? readStringField(record.payload, 'root_turn_id') : null,
-    at: kind === 'start' ? at : null,
-  };
+  const second = record.payload.started_at;
+  const said = typeof second === 'number' && Number.isSafeInteger(second) && second >= 0 && second * 1000 <= written;
+  return { kind, turnId, rootTurnId: readTurnId(record.payload, 'root_turn_id'), at: said ? second * 1000 : null };
 }
 
 /**
@@ -163,8 +188,18 @@ function isTurnContent(line: string): boolean {
   );
 }
 
+/** A turn while the lines are gone through. */
+interface TurnSoFar {
+  startedAt: number | null;
+  /** Of its last start. */
+  rootTurnId: string | null;
+  started: boolean;
+  /** An end that is this turn's came after its last start, or with no start seen. */
+  ended: boolean;
+}
+
 /**
- * The marks of a record's text.
+ * The turns of a record's text. Everything a line is evidence of is decided here, once.
  *
  * A last line without its newline is still being written and is not read, so an
  * append in progress never changes the answer.
@@ -174,12 +209,57 @@ function isTurnContent(line: string): boolean {
 export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMarks {
   const lines = text.split('\n');
   lines.pop();
-  const marks: TurnMark[] = [];
-  for (const line of lines) {
-    const mark = readMark(line);
-    if (mark) marks.push(mark);
+  const read = lines.map(readMark).filter((mark) => mark !== null);
+  const marks = read.filter((mark) => mark !== 'unreadable');
+  // What says "it is not there" is known of the text as a whole, before any line is judged.
+  const unreadable = marks.length < read.length || marks.some(({ turnId }) => turnId === null);
+  const startsSeen = new Set(marks.filter(({ kind }) => kind === 'start').map(({ turnId }) => turnId));
+  /** Only the whole file, with every mark read, shows that a turn never started here. */
+  const neverStarted = (turnId: string): boolean => whole && !unreadable && !startsSeen.has(turnId);
+
+  const turns = new Map<string, TurnSoFar>();
+  let last: TurnMark | null = null;
+  /**
+   * Whether a start, written after the last turn's while that one is open, is known to be
+   * of an older turn: a copy, which must not hide the open one.
+   */
+  const isOlder = (start: TurnMark, current: TurnSoFar | undefined): boolean => {
+    if (current === undefined || current.ended) return false;
+    const seenBefore = start.turnId !== null && turns.get(start.turnId)?.started === true;
+    return seenBefore || (start.at !== null && current.startedAt !== null && start.at < current.startedAt);
+  };
+
+  for (const mark of marks) {
+    const { turnId } = mark;
+    if (mark.kind === 'start') {
+      const lastId: string | null = last?.turnId ?? null;
+      const current = lastId === null || lastId === turnId ? undefined : turns.get(lastId);
+      if (!isOlder(mark, current)) last = mark;
+      if (turnId === null) continue;
+      const before = turns.get(turnId);
+      const startedAt = !before?.started
+        ? mark.at
+        : mark.at === null || before.startedAt === null
+          ? null
+          : Math.min(mark.at, before.startedAt);
+      turns.set(turnId, { startedAt, rootTurnId: mark.rootTurnId, started: true, ended: false });
+    } else if (turnId !== null) {
+      const own = turns.get(turnId);
+      if (own) own.ended = true;
+      else turns.set(turnId, { startedAt: null, rootTurnId: null, started: false, ended: true });
+      // The end of the root is the child's when the root never started here (`/review`).
+      if (neverStarted(turnId)) {
+        for (const turn of turns.values()) if (turn.rootTurnId === turnId) turn.ended = true;
+      }
+    }
   }
-  return { marks, whole, contentOnlyTail: !whole && marks.length === 0 && lines.some(isTurnContent) };
+  return {
+    turns: new Map([...turns].map(([turnId, { startedAt, ended }]) => [turnId, { startedAt, ended }])),
+    last: last?.turnId ?? null,
+    whole,
+    unreadable,
+    contentOnlyTail: !whole && read.length === 0 && lines.some(isTurnContent),
+  };
 }
 
 /** An answer, and whether the file may be the wrong one: U or P is not in it, or it says nothing. */
@@ -211,58 +291,31 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
     return { reading: { ...NO_RECORD, answer: 'open' }, lookAgain: prompt !== null || inputAt !== null };
   }
 
-  /** When each turn first started: a start written again (a copied history) is not a new turn. */
-  const startedAt = new Map<string, number | null>();
-  const lastEnd = new Map<string, number>();
-  let last = -1;
-  marks.marks.forEach((mark, index) => {
-    if (mark.kind === 'start') {
-      last = index;
-      if (mark.turnId !== null && !startedAt.has(mark.turnId)) startedAt.set(mark.turnId, mark.at);
-    } else if (mark.turnId !== null) {
-      lastEnd.set(mark.turnId, index);
-    }
-  });
-  const start = marks.marks[last];
+  const turn = marks.last === null ? undefined : marks.turns.get(marks.last);
   // No start, or one that names no turn: its end could never be told from another's.
-  if (start === undefined || start.turnId === null) return { reading: NO_RECORD, lookAgain: true };
+  if (turn === undefined) return { reading: NO_RECORD, lookAgain: true };
 
-  /**
-   * The turn that starts at `index` ended: by its own id, or its root's when the root
-   * never started here (`/review`). Only the whole file shows that it never did: from the
-   * end of a file, such a turn stays open.
-   */
-  const ended = (index: number): boolean => {
-    const { turnId, rootTurnId } = marks.marks[index];
-    const ids = [turnId, marks.whole && rootTurnId !== null && !startedAt.has(rootTurnId) ? rootTurnId : null];
-    return ids.some((id) => id !== null && (lastEnd.get(id) ?? -1) > index);
-  };
-  /** Some turn known to have begun after `at` has ended. */
+  /** Some turn known to have begun after `at`, and not later than now, has ended. */
   const laterTurnEnded = (at: number): boolean =>
-    marks.marks.some(
-      ({ kind, turnId }, index) =>
-        kind === 'start' && turnId !== null && (startedAt.get(turnId) ?? -Infinity) > at && ended(index)
+    [...marks.turns.values()].some(
+      ({ startedAt, ended }) => ended && startedAt !== null && startedAt > at && startedAt <= now
     );
-  const promptTurnEnded = (promptTurnId: string): boolean =>
-    lastEnd.has(promptTurnId) ||
-    marks.marks.some(({ kind, turnId }, index) => kind === 'start' && turnId === promptTurnId && ended(index));
-
   const promptLeft =
-    prompt !== null && prompt.turnId !== null && !promptTurnEnded(prompt.turnId) && !laterTurnEnded(prompt.at);
+    prompt !== null &&
+    prompt.turnId !== null &&
+    marks.turns.get(prompt.turnId)?.ended !== true &&
+    !laterTurnEnded(prompt.at);
   // Only a turn that began after the send settles it. U does not: it may be another turn's.
   const inputLeft = inputAt !== null && !laterTurnEnded(inputAt);
   const newest = Math.max(promptLeft ? prompt.at : -Infinity, inputLeft ? inputAt : -Infinity);
 
-  const answer: CodexTurnAnswer = !ended(last)
+  const answer: CodexTurnAnswer = !turn.ended
     ? 'open'
     : now - newest < CODEX_TURN_PENDING_MS
       ? 'waiting'
       : 'no_record';
   return {
-    reading:
-      answer === 'no_record'
-        ? NO_RECORD
-        : { answer, turnId: start.turnId, startedAt: startedAt.get(start.turnId) ?? null },
+    reading: answer === 'no_record' ? NO_RECORD : { answer, turnId: marks.last, startedAt: turn.startedAt },
     lookAgain: promptLeft || inputLeft,
   };
 }
@@ -349,14 +402,20 @@ interface Candidate {
 /** A rewind writes `rollout-<time>-<id>_<another id>`. */
 const ROLLOUT_NAME = /^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-([0-9A-Za-z-]+)(?:_[0-9A-Za-z-]+)?\.jsonl(\.zst)?$/;
 
-/** Every file of this conversation under `sessions/`. Reads directories only. */
+/**
+ * Every file of this conversation under `sessions/`. Reads directories only. Throws when
+ * one cannot be listed: a newer file may be in it. One that is gone is empty.
+ */
 async function listCandidates(root: string, conversationId: string): Promise<Candidate[]> {
   const found: Candidate[] = [];
   let listed = 0;
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (listed >= MAX_DIRECTORIES) return;
     listed += 1;
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
     const directories: string[] = [];
     for (const entry of entries) {
       const match = ROLLOUT_NAME.exec(entry.name);
@@ -380,9 +439,10 @@ async function listCandidates(root: string, conversationId: string): Promise<Can
 /**
  * The file the conversation is in: of those with a mark, the one with the newest
  * time in its name. Names go to the second; a tie, or a newest file that cannot be
- * read, is no file — the caller falls back to today's reading rather than to an older
- * file. (Which of a tie to take is decided in PR-2b.) For the same reason nothing older
- * than `reached`, nor another file of its second, is ever chosen.
+ * read or whose marks name no turn, is no file — the caller falls back to today's
+ * reading rather than to an older file. (Which of a tie to take is decided in PR-2b.)
+ * For the same reason nothing older than `reached`, nor another file of its second, is
+ * ever chosen.
  */
 async function chooseFile(
   candidates: readonly Candidate[],
@@ -402,9 +462,9 @@ async function chooseFile(
       if (budget === 0) return null;
       budget -= 1;
       const read = await readFileMarks(candidate.path, files);
-      if (read !== null && (read.marks.length > 0 || read.contentOnlyTail)) usable.push(candidate);
-      // Passed over only when all of it was read: an end that says nothing may hide an open turn.
-      else if (read === null || !read.whole) usable.push({ ...candidate, unreadable: true });
+      if (read !== null && (read.turns.size > 0 || read.contentOnlyTail)) usable.push(candidate);
+      // Passed over only when all of it was read, every mark too: what was not may be an open turn.
+      else if (read === null || !read.whole || read.unreadable) usable.push({ ...candidate, unreadable: true });
     }
     if (usable.length === 0) continue;
     const [chosen, ...others] = usable;
@@ -426,7 +486,10 @@ function recordOf(key: string): ConversationRecord {
 }
 
 async function scan(record: ConversationRecord, root: string, conversationId: string): Promise<void> {
-  const candidates = await listCandidates(root, conversationId);
+  // Until the listing is through, no file is the one.
+  record.path = null;
+  const candidates = await listCandidates(root, conversationId).catch(() => null);
+  if (candidates === null) return;
   const listed = new Set(candidates.map((candidate) => candidate.path));
   for (const path of record.files.keys()) if (!listed.has(path)) record.files.delete(path);
   const chosen = await chooseFile(candidates, record.files, record.reached);
