@@ -29,56 +29,46 @@
 #
 # With LISTEN_LOOKUP_STRICT set it returns 1 when it could not be told who
 # listens, which is not the same as "nobody" (Issue #4919: a stop must not take
-# the one for the other). The scripts that only report go without.
+# the one for the other), and says on stderr why and what to do. The scripts that
+# only report go without.
 #
-# lsof (macOS/Linux) -> ss fallback (WSL2/Linux). Not fuser: it names everyone
-# with a socket on that LOCAL port, so also whoever holds an accepted connection.
+# lsof only. ss prints the name a process gave itself on the line its PID is read
+# from, so that PID can be made up; fuser names everyone with a socket on that
+# LOCAL port, so also whoever holds an accepted connection.
+#
+# +w, because -t means -w: lsof gives a warning when it could not read all of a
+# table, and then has the same answer as for "nobody". Which warnings are about
+# that is not told apart: with any of them it is not known who listens.
 find_listen_pids_by_port() {
     local port=$1 out="" pids="" rc=0 told=true
-    if command -v lsof &>/dev/null; then
-        out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>&1) || rc=$?
-        pids=$(printf '%s\n' "$out" | grep -E '^[0-9]+$' || true)
-        # 1 is "nobody" and also an error, but an error is described. A warning
-        # is about something else, such as a mount that could not be read.
-        if [ "$rc" -gt 1 ] || { [ "$rc" -eq 1 ] && [ -n "$pids" ]; } ||
-            printf '%s\n' "$out" | grep -vE 'WARNING|Output information may be incomplete' | grep -qvE '^[0-9]*$'; then
-            told=false
-        fi
-    elif command -v ss &>/dev/null; then
-        out=$(ss_listeners) || told=false
-        pids=$(printf '%s\n' "$out" | awk -v port="$port" '$1 == port { print $2 }')
-        # Another user's: somebody listens, and who it is stays unknown.
-        if printf '%s\n' "$pids" | grep -qx -- -; then
-            told=false
-        fi
+    if ! command -v lsof &>/dev/null; then
+        told=false  # no lsof
+        [ -n "${LISTEN_LOOKUP_STRICT:-}" ] || echo "WARNING: lsof is not available. Cannot find processes by port." >&2
     else
-        echo "WARNING: Neither lsof nor ss available. Cannot find processes by port." >&2
-        told=false
+        out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t +w 2>&1) || rc=$?
+        pids=$(printf '%s\n' "$out" | grep -E '^[0-9]+$' || true)
+        # 1 is "nobody" and also an error, but an error is described.
+        if [ "$rc" -gt 1 ] || { [ "$rc" -eq 1 ] && [ -n "$pids" ]; } ||
+            printf '%s\n' "$out" | grep -qvE '^[0-9]*$'; then
+            told=false
+        fi
     fi
     printf '%s\n' "$pids" | grep -E '^[0-9]+$' | sort -u || true
-    [ "$told" = true ] || [ -z "${LISTEN_LOOKUP_STRICT:-}" ]
+    [ "$told" = true ] || [ -z "${LISTEN_LOOKUP_STRICT:-}" ] || { explain_failed_look "$out" >&2; return 1; }
 }
 
-# ss_listeners
+# explain_failed_look <what lsof printed>
 #
-# "<port> <pid>" for each process that listens on a TCP port, as ss tells it;
-# "<port> -" for a listener whose process it does not tell. Returns 1 when ss
-# fails or prints no table.
-ss_listeners() {
-    local out
-    out=$(ss -ltnp 2>/dev/null) || return 1
-    printf '%s\n' "$out" | awk '
-        NR == 1 { if ($1 != "State") exit 1; next }
-        $1 == "LISTEN" {
-            port = $4
-            sub(/.*:/, "", port)
-            rest = $0
-            for (n = 0; match(rest, /pid=[0-9]+,fd=/); n++) {
-                print port, substr(rest, RSTART + 4, RLENGTH - 8)
-                rest = substr(rest, RSTART + RLENGTH)
-            }
-            if (n == 0) print port, "-"
-        }'
+# Why a stop does not know who listens, and what its user can do.
+explain_failed_look() {
+    if ! command -v lsof &>/dev/null; then
+        echo "  lsof was not found. Install it, or stop the server by hand:"
+    else
+        echo "  lsof failed, or gave a warning, so its answer may be incomplete:"
+        printf '%s\n' "$1" | grep -vE '^([0-9]+|p[0-9]+|f[0-9]+|n.*:[0-9]+)?$' | head -5 | cut -c1-200 | sed 's/^/    /'
+        echo "  Put that right, or stop the server by hand:"
+    fi
+    echo "    docs/user-guide/cli-setup-guide.md \"ポート競合\" / docs/en/user-guide/cli-setup-guide.md \"Port Conflict\""
 }
 
 # describe_pid <pid>
@@ -198,25 +188,21 @@ server_processes() {
 # listen_ports_of <pid>...
 #
 # The TCP ports these processes listen on, lowest first. Returns 1 when that
-# could not be read, which is not the same as "none".
+# could not be read, which is not the same as "none"; with LISTEN_LOOKUP_STRICT it
+# says why, as find_listen_pids_by_port does.
 listen_ports_of() {
-    local out pid rc=0
+    local out="" rc=0
     if command -v lsof &>/dev/null; then
-        # With -w, anything that is not a field is an error message. 1 is also
-        # what it returns when one of the processes listens on nothing.
-        out=$(lsof -w -nP -a -iTCP -sTCP:LISTEN -p "$(echo "$@" | tr ' ' ',')" -Fn 2>&1) || rc=$?
-        if [ "$rc" -gt 1 ] || printf '%s\n' "$out" | grep -qvE '^(p[0-9]+|f[0-9]+|n.*:[0-9]+)?$'; then
-            return 1
+        # What is not a field is an error message or a warning. 1 is also what it
+        # returns when one of the processes listens on nothing.
+        out=$(lsof +w -nP -a -iTCP -sTCP:LISTEN -p "$(echo "$@" | tr ' ' ',')" -Fn 2>&1) || rc=$?
+        if [ "$rc" -le 1 ] && ! printf '%s\n' "$out" | grep -qvE '^(p[0-9]+|f[0-9]+|n.*:[0-9]+)?$'; then
+            printf '%s\n' "$out" | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p' | sort -un
+            return 0
         fi
-        printf '%s\n' "$out" | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p' | sort -un
-    elif command -v ss &>/dev/null; then
-        out=$(ss_listeners) || return 1
-        for pid in "$@"; do
-            printf '%s\n' "$out" | awk -v pid="$pid" '$2 == pid { print $1 }'
-        done | sort -un
-    else
-        return 1
     fi
+    [ -z "${LISTEN_LOOKUP_STRICT:-}" ] || explain_failed_look "$out" >&2
+    return 1
 }
 
 # What decide_stop decided, for the scripts that source this file to act on.

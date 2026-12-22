@@ -525,7 +525,12 @@ commandmate stop
 CM_PORT=3000 ./scripts/stop-server.sh
 ```
 
-Only when neither can be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one of them is not yours, do not answer `yes`: use another port. Without `-sTCP:LISTEN`, clients merely connected to port 3000, such as your browser, would be included.
+`stop.sh` and `stop-server.sh` ask `lsof` who listens on the port. When that cannot be told, they stop nothing and exit non-zero (they used to look with `ss` and `fuser` on Linux and WSL2 machines without `lsof`).
+
+- **A machine without `lsof`**: install it and try again (for example `sudo apt-get install lsof`). If you cannot, look the PID up with `ss -ltnp 'sport = :3000'` and its working directory with `readlink /proc/<PID>/cwd`, check both yourself, and stop it with `kill <PID>` only if it is your server.
+- **A machine where `lsof` gives a warning** (for example because of a mount it cannot read): the answer may be incomplete, so a single warning is enough for them to stop nothing. Remove the cause of the warning that is shown, or stop the server with the steps below.
+
+Only when neither `commandmate stop` nor `stop-server.sh` can be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one of them is not yours, do not answer `yes`: use another port. Without `-sTCP:LISTEN`, clients merely connected to port 3000, such as your browser, would be included.
 
 ```bash
 pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
