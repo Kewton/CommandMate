@@ -105,7 +105,7 @@ interface TurnMark {
 export interface CodexTurn {
   /** The earliest it can have begun, epoch ms; null when one of its starts does not say, or none is seen. */
   readonly startedAt: number | null;
-  /** It ended after its last start; or its start is not in what was read, and its end is. */
+  /** It ended after its last start; or its end is there, its start is not, and every mark was read. */
   readonly ended: boolean;
 }
 
@@ -194,7 +194,7 @@ interface TurnSoFar {
   /** Of its last start. */
   rootTurnId: string | null;
   started: boolean;
-  /** An end that is this turn's came after its last start, or with no start seen. */
+  /** As {@link CodexTurn.ended}, by the lines gone through. */
   ended: boolean;
 }
 
@@ -245,8 +245,9 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
       turns.set(turnId, { startedAt, rootTurnId: mark.rootTurnId, started: true, ended: false });
     } else if (turnId !== null) {
       const own = turns.get(turnId);
-      if (own) own.ended = true;
-      else turns.set(turnId, { startedAt: null, rootTurnId: null, started: false, ended: true });
+      if (own?.started) own.ended = true;
+      // No start is seen: it is before what was read, unless a mark that was not read may be it.
+      else turns.set(turnId, { startedAt: null, rootTurnId: null, started: false, ended: !unreadable });
       // The end of the root is the child's when the root never started here (`/review`).
       if (neverStarted(turnId)) {
         for (const turn of turns.values()) if (turn.rootTurnId === turnId) turn.ended = true;
