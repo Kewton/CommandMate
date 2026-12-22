@@ -59,7 +59,7 @@
  */
 
 import { normalizeFrame } from '@/lib/detection/tools/frame';
-import { isQuotedNumberedPrompt } from '@/lib/detection/tools/live-region';
+import { isQuotedPrompt } from '@/lib/detection/tools/live-region';
 import { getToolStatusDetector } from '@/lib/detection/tools/registry';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { DialogVerdict, NormalizedFrame } from '@/lib/detection/tools/types';
@@ -698,7 +698,7 @@ export function assessPromptAnswerability(
   // quotation veto and the presence gate alike — the reading the status chain
   // and the Auto-Yes poller apply, so Send is offered exactly when they agree.
   const normalized = normalizeFrame(frame, cliToolId);
-  const promptCheck: PromptDetectionResult = isQuotedNumberedPrompt(normalized.liveRegion, candidate)
+  const promptCheck: PromptDetectionResult = isQuotedPrompt(normalized.liveRegion, candidate)
     ? { isPrompt: false, cleanContent: cleanOutput }
     : candidate;
 

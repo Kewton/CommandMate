@@ -105,7 +105,6 @@ FAIL項目の情報を具体的に含めた修正指示を構築する：
 2. npx tsc --noEmit
 3. npm run test:unit
 4. 修正内容をコミット
-5. git push
 ```
 
 ### 2-2. 送信
@@ -146,7 +145,6 @@ for each worktree:
 - 修正コミットが作成されていること
 - ESLint / TypeScript エラー0件
 - テスト全パス
-- git push が完了していること
 
 ### 3-3. 品質NGの場合
 
@@ -211,7 +209,7 @@ CI の待ち（落ちたジョブは HEAD ごとに 1 回だけ再実行）・de
 ```bash
 node scripts/orchestrate/merge-pr.mjs --run-dir "$RUN_DIR" --issues "$RUN_ISSUES" \
   --issue "$issue" --worktree "$WT_DIR"
-echo "exit=$?"   # 0 → マージ済み / 1 → 出力の欠けたもの・落ちた段を読む（CI 失敗はワーカーに修正指示、最大3回） / 2 → 作業ツリーが汚れている / 3 → 保留（取り込み後の precheck がロック待ち。再実行すれば続きから進む） / 4 → CI 待ちの間に develop が進んだ（再実行で取り込み直す） / 124 → CI が --register-timeout（既定 600 秒）までに 1 つも登録されない、または登録から --ci-timeout（既定 3600 秒）に収まらない
+echo "exit=$?"   # 0 → マージ済み / 1 → 出力の欠けたもの・落ちた段を読む（CI 失敗はワーカーに修正指示、最大3回） / 2 → 作業ツリーが汚れている / 3 → 保留（develop を取り込まない時の precheck がロック待ち。再実行すれば続きから進む） / 4 → CI 待ちの間に develop が進んだ（再実行で取り込み直す） / 124 → CI が --register-timeout（既定 600 秒）までに 1 つも登録されない、または登録から --ci-timeout（既定 3600 秒）に収まらない
 ```
 
 マージ後は develop を更新してビルドを検証する:
@@ -226,12 +224,14 @@ npm run lint && npx tsc --noEmit && npm run test:unit && npm run build
 ```bash
 commandmatedev send <worktree-id> \
   "developの最新を取り込み、コンフリクトを解消してください:
-  git fetch origin develop && git rebase origin/develop
-  解消後 npm run lint && npm run test:unit で確認し、git push --force-with-lease してください" \
+  git fetch origin develop && git merge origin/develop
+  意味で解消してコミットし、npm run lint && npm run test:unit で確認してください" \
   --auto-yes --duration 1h
 
 commandmatedev wait <worktree-id> --timeout 3600
 ```
+
+解消した HEAD で 4-1（記録と precheck）→ 4-2 → 4-3 をやり直す。rebase と force push はしない。push はワーカーにさせない
 
 ---
 

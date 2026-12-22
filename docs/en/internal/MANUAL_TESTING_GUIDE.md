@@ -255,7 +255,7 @@ After completing all test scenarios, verify:
     const det = detectPrompt(stripBoxDrawing(stripAnsi(raw)), buildDetectPromptOptions('claude'));
     ```
 
-  - Checking the same decision as Auto-Yes / the poller: the real path is `detectPromptOnCleanFrame` (`src/lib/polling/response-checker.ts`) that `src/lib/auto-yes-poller-tick.ts` receives; after the generic parser it applies tool-specific decisions such as rejecting a quoted numbered list in the live area (`isQuotedNumberedPrompt`). To show "Auto-Yes does not answer", pass the frame through this shared entry. Do not substitute the generic `detectPrompt` result.
+  - Checking the same decision as Auto-Yes / the poller: the real path is `detectPromptOnCleanFrame` (`src/lib/polling/response-checker.ts`) that `src/lib/auto-yes-poller-tick.ts` receives; after the generic parser it applies tool-specific decisions such as rejecting a quoted numbered list in the live area (`isQuotedPrompt`). To show "Auto-Yes does not answer", pass the frame through this shared entry. Do not substitute the generic `detectPrompt` result.
 
   `npx tsx --tsconfig <worktree>/tsconfig.json <script>.ts` resolves `@/` (`.mts` cannot resolve the exports). In either stage, always put the real dialog that remains side by side as a positive control (to show it is not just rejecting everything).
 - Use a real-machine turn only for a path the reproduction cannot show (such as a real poller reading a real pane), and shape the stimulus so that a candidate arises (a question line and numbered options).

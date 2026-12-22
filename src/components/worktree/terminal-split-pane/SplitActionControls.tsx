@@ -5,9 +5,10 @@
 
 'use client';
 
-import React from 'react';
+import React, { useRef } from 'react';
 import { Maximize2, Minimize2, MoreHorizontal, Search, X } from 'lucide-react';
 import { useTranslations } from 'next-intl';
+import { focusTerminalSearchInput } from '@/lib/terminal-search-event';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -47,6 +48,9 @@ export function SplitActionControls({
   hideMaximize = false,
 }: SplitActionControlsProps): React.ReactElement {
   const t = useTranslations('worktree');
+  // Issue #4910: set only while closing from the "…" menu's search item, read
+  // by onCloseAutoFocus after the menu (and any close animation) has finished.
+  const searchSelectedRef = useRef(false);
   return (
     <>
       <span className={hideSearch ? 'hidden' : 'contents'}>
@@ -149,7 +153,15 @@ export function SplitActionControls({
         >
           <MoreHorizontal size={14} aria-hidden="true" />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-[12rem]">
+        <DropdownMenuContent
+          align="end"
+          className="min-w-[12rem]"
+          onCloseAutoFocus={(event) => {
+            if (!searchSelectedRef.current) return;
+            searchSelectedRef.current = false;
+            if (focusTerminalSearchInput(splitIndex)) event.preventDefault();
+          }}
+        >
           {onToggleMaximize ? (
             <DropdownMenuItem
               data-testid={`split-more-maximize-${splitIndex}`}
@@ -168,7 +180,10 @@ export function SplitActionControls({
           ) : null}
           <DropdownMenuItem
             data-testid={`split-more-search-${splitIndex}`}
-            onSelect={onSearchClick}
+            onSelect={() => {
+              searchSelectedRef.current = true;
+              onSearchClick();
+            }}
           >
             <Search size={14} aria-hidden="true" className="opacity-70" />
             {t('terminal.searchTerminal')}

@@ -36,7 +36,7 @@ import {
 } from '../cli-patterns';
 import { detectPrompt } from '../prompt-detector';
 import { withLiveRegion } from './frame';
-import { isQuotedNumberedPrompt, vetoesDialog } from './live-region';
+import { isQuotedPrompt, vetoesDialog } from './live-region';
 import { activePromptVerdict, positiveVerdictWithPrompt, unreadVerdictWithPrompt } from './verdicts';
 import { STATUS_REASON } from '../status-reason';
 import { resolveIdleEvidenceMode } from '@/config/detection-evidence-config';
@@ -119,10 +119,11 @@ export function runToolDetection(
     : stripBoxDrawing(frame.lastLines);
   let promptDetection = detectPrompt(promptInput, promptOptions);
   if (promptDetection.isPrompt) {
-    if (isQuotedNumberedPrompt(frame.liveRegion, promptDetection)) {
-      // Issue #3183: the input box is the bottom of the pane, so the numbered
-      // list sits in the conversation above it — a reply quoting a dialog
-      // (#2845 / #2991) or a dialog left in the scrollback. The same rule the
+    if (isQuotedPrompt(frame.liveRegion, promptDetection)) {
+      // Issue #3183: the input box is the bottom of the pane, so the prompt
+      // sits in the conversation above it — a reply quoting a dialog
+      // (#2845 / #2991) or a `(y/n)` (#4921), or a dialog left in the
+      // scrollback. The same rule the
       // Auto-Yes path applies (`detectPromptOnCleanFrame`), on the same region.
       promptDetection = { ...promptDetection, isPrompt: false, promptData: undefined };
     } else if (spec.isStalePrompt?.(frame, promptDetection)) {
