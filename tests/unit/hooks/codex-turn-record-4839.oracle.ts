@@ -1043,6 +1043,20 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 40_000],
   },
   {
+    name: '10: so may a start that names no turn, after the end of A',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { s: null, ago: 60_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
     name: '10 control: the same line before the start of A: its end is after both',
     lines: [
       { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
@@ -1513,6 +1527,6 @@ export interface GateCounts {
   hooksAndSends: number;
 }
 export const GATE_COUNTS: Record<'scenarios' | 'sweep', GateCounts> = {
-  scenarios: { held: 161, movedOn: 0, after: 177, afterMovedOn: 4, hooksAndSends: 89 },
+  scenarios: { held: 165, movedOn: 0, after: 179, afterMovedOn: 4, hooksAndSends: 90 },
   sweep: { held: 940_800, movedOn: 0, after: 591_360, afterMovedOn: 70_560, hooksAndSends: 705_600 },
 };
