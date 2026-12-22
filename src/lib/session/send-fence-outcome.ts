@@ -10,7 +10,8 @@
  *    misuse). Another request's refusal (a joined launch) is not this one's.
  * 3. A boundary refusal found neither way (`isInputBoundaryRefusal`, the role's
  *    refusals excepted) → the reservation was lost, as today.
- * 4. Anything else → `null`: the entry's own classification, as today.
+ * 4. Anything else → `null`: the entry's own classification. The send service's
+ *    takes its state from the same ticket ({@link ownTicketState}, Issue #4950).
  *
  * The state: `not-sent` only when nothing of the body can have reached the
  * pane — neither `bodyStarted` nor `dispatchUnknown` on the request's own
@@ -70,8 +71,17 @@ export interface SendFenceOutcome {
 /** How deep a `cause` chain is followed. */
 const MAX_CAUSE_DEPTH = 10;
 
+/**
+ * What the send's own ticket proves of a failure (Issue #4950): `not-sent` until
+ * the body's first key or a dispatch that may have arrived, `indeterminate` from
+ * then on. Never read from the error.
+ */
+export function ownTicketState(own: OwnSendTicket): SendFenceOutcome['state'] {
+  return own.bodyStarted || own.dispatchUnknown ? 'indeterminate' : 'not-sent';
+}
+
 function stateOf(own: OwnSendTicket | null): SendFenceOutcome['state'] {
-  return own !== null && (own.bodyStarted || own.dispatchUnknown) ? 'indeterminate' : 'not-sent';
+  return own === null ? 'not-sent' : ownTicketState(own);
 }
 
 /** `error` and the errors it wraps (`cause`), outermost first; a loop ends the walk. */

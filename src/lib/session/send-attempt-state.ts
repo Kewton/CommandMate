@@ -316,6 +316,11 @@ function carriesCode(error: unknown, code: string): boolean {
  * every other failure is `indeterminate`, because "we do not know" must never
  * read as "safe to resend". The tools wrap these messages
  * (`Failed to send message to <tool>: …`), so they are matched anywhere in it.
+ *
+ * Issue #4950: a refusal in a wording not listed here reads `indeterminate` even
+ * when nothing was typed. A send with its ticket open therefore takes its state
+ * from the ticket (`sendFailure` in `./send-user-message`) and only the reason
+ * from here; do not add a wording to change such a send's state.
  */
 export function classifySendFailure(error: unknown): { state: SendAttemptState; reason: SendAttemptReason } {
   // #4040: opencode's keyboard fallback refused before any key (its cause says
