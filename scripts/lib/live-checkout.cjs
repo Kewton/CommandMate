@@ -8,6 +8,9 @@
  *
  * This file only reads. It never stops, removes or writes anything (`kill` sends signal 0 only).
  *
+ * `owner <pid>...` ({@link runOwner}) is a second question with the same reading of a process: does it run
+ * from this checkout? stop.sh and stop-server.sh ask it before every signal (Issue #4919).
+ *
  * A production server is a process whose `args` start with a `node` and whose script — the first word
  * after node's own options and their values — is `dist/server/server.js`, relative or absolute, and
  * whose cwd is this checkout (equal real paths, never a prefix). `comm` is not read: macOS cuts it.
@@ -63,10 +66,10 @@ function realIo() {
     pid: process.pid,
     ppid: process.ppid,
     isMainThread,
-    run(command, args) {
+    run(command, args, env = {}) {
       const out = spawnSync(command, args, {
         encoding: 'utf8',
-        env: { ...process.env, LC_ALL: 'C' },
+        env: { ...process.env, LC_ALL: 'C', ...env },
         maxBuffer: 64 * 1024 * 1024,
         timeout: READ_TIMEOUT_MS,
       });
@@ -453,6 +456,98 @@ function runCheck(argv, overrides) {
   return 0;
 }
 
-module.exports = { judge, assertBuildAllowed, runCheck };
+// ---------------------------------------------------------------------------
+// The entry of the stop scripts (Issue #4919)
+// ---------------------------------------------------------------------------
 
-if (require.main === module) process.exitCode = runCheck(process.argv.slice(2));
+const OWNER_USAGE = 'usage: node scripts/lib/live-checkout.cjs owner [--checkout <dir>] <pid>...';
+/** The unit of field 22 of `/proc/<pid>/stat` as every program is shown it. */
+const TICKS_PER_SECOND = 100;
+
+/**
+ * When each process began: `token` to tell it from a later process with the same PID, `seconds` since the
+ * epoch to compare with a file. `ended` is one that only waits for its parent to collect it.
+ *
+ * @returns {Map<number, { token: string, seconds: number, ended: boolean }>} without the PIDs that cannot be read
+ */
+function readStarts(io, pids) {
+  const found = new Map();
+  if (io.platform === 'linux') {
+    for (const pid of pids) {
+      try {
+        const boot = Number(/^btime (\d+)$/m.exec(io.readFile('/proc/stat'))[1]);
+        const fields = io.readFile(`/proc/${pid}/stat`).replace(/^.*\)\s+/s, '').split(/\s+/);
+        const seconds = boot + Math.floor(Number(fields[19]) / TICKS_PER_SECOND);
+        if (Number.isFinite(seconds)) found.set(pid, { token: fields[19], seconds, ended: /^[ZX]/.test(fields[0]) });
+      } catch {
+        // It ended, or it is not ours to read: the caller asks whether it is alive.
+      }
+    }
+    return found;
+  }
+  const out = io.run('ps', ['-o', 'pid=,stat=,lstart=', '-p', pids.join(',')], { TZ: 'UTC' });
+  if (out.errorCode) return found;
+  for (const line of out.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+    const seconds = match ? Date.parse(`${match[3]} UTC`) / 1000 : NaN;
+    if (Number.isFinite(seconds)) found.set(Number(match[1]), { token: String(seconds), seconds, ended: match[2].startsWith('Z') });
+  }
+  return found;
+}
+
+/**
+ * Whether each process runs from `checkout`: its cwd is that directory, by equal real paths, never a prefix.
+ * The start is read before the cwd, so a number that is used again in between shows at the next look.
+ *
+ * @param {{ checkout: string, pids: number[], io?: object }} input
+ * @returns {{ pid: number, start: string | null, seconds: number | null, verdict: 'own' | 'other' | 'unreadable' | 'gone', detail: string }[]}
+ */
+function judgeOwners({ checkout: dir, pids, io: overrides }) {
+  const io = withIo(overrides);
+  const starts = readStarts(io, pids);
+  const cwds = readCwds(io, pids) ?? new Map();
+  let checkout = null;
+  try {
+    checkout = io.realpath(dir);
+  } catch {
+    // Every process is then "unreadable".
+  }
+  return pids.map((pid) => {
+    const start = starts.get(pid);
+    const cwd = cwds.get(pid);
+    const answer = (verdict, detail = '') => ({ pid, start: start?.token ?? null, seconds: start?.seconds ?? null, verdict, detail });
+    if (start?.ended || !isAlive(io, pid)) return answer('gone');
+    // One that is just ending loses its cwd a moment before it is gone.
+    for (let look = 0; look < 5 && (!start || cwd === undefined); look += 1) {
+      if (look > 0) io.sleep(POLL_MS);
+      if (readStarts(io, [pid]).get(pid)?.ended || !isAlive(io, pid)) return answer('gone');
+    }
+    if (!start) return answer('unreadable', 'its start time could not be read');
+    if (cwd === undefined) return answer('unreadable', 'its working directory could not be read');
+    if (checkout === null) return answer('unreadable', `${dir} could not be resolved`);
+    return realPathOf(io, cwd) === checkout ? answer('own') : answer('other', cwd);
+  });
+}
+
+/** One line per PID, tabs between: pid, start, start in seconds, verdict, detail. `-` is nothing. */
+function runOwner(argv, overrides) {
+  const io = withIo(overrides);
+  const [, ...rest] = argv;
+  const checkout = rest[0] === '--checkout' ? rest.splice(0, 2)[1] : path.resolve(__dirname, '../..');
+  if (!checkout || rest.length === 0 || !rest.every((word) => /^[1-9]\d{0,9}$/.test(word))) {
+    io.warn(OWNER_USAGE);
+    return 2;
+  }
+  for (const { pid, start, seconds, verdict, detail } of judgeOwners({ checkout, pids: rest.map(Number), io })) {
+    // eslint-disable-next-line no-control-regex
+    io.print([pid, start ?? '-', seconds ?? '-', verdict, detail.replace(/[\x00-\x1f\x7f]/g, '?') || '-'].join('\t'));
+  }
+  return 0;
+}
+
+module.exports = { judge, judgeOwners, assertBuildAllowed, runCheck, runOwner };
+
+if (require.main === module) {
+  const argv = process.argv.slice(2);
+  process.exitCode = argv[0] === 'owner' ? runOwner(argv) : runCheck(argv);
+}

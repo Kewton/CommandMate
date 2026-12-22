@@ -442,8 +442,8 @@ npm run test:e2e -- --project=webkit
 ### サーバーが起動しない
 
 ```bash
-# ポートが使用中の場合（待ち受け中のプロセスだけを止める。-sTCP:LISTEN を外すと接続中のブラウザ等も止まる）
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# ポートが使用中の場合: 自分の作業木のサーバーなら止める（別の作業木の物なら、止めずに場所を表示して終わる）
+CM_PORT=3000 ./scripts/stop-server.sh
 
 # 依存関係を再インストール
 rm -rf node_modules package-lock.json
@@ -452,6 +452,18 @@ npm install
 # ビルドをクリーンアップ
 rm -rf .next
 npm run build
+```
+
+`stop-server.sh` が使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の作業木の物が混ざっていたら `yes` と答えず、その作業木で止めるか別のポートを使ってください。`-sTCP:LISTEN` を外すと、接続中のブラウザ等も対象になります。
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'すべて自分のサーバーなら yes: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### データベースエラー
