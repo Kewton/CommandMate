@@ -19,9 +19,10 @@
  *      over the imports, the tests naming a changed path, the guards …) unless
  *      the run record already has `precheck=ok` for that very HEAD. On the HEAD
  *      this run's own refresh made, precheck gets `--heavy-to-ci` (#4265): the
- *      steps that would take `cpu.heavy` are recorded `=ci` and left to the PR's
- *      CI on that HEAD (step 5), so a worker's `wait --verify` holding the lock
- *      does not hold the merge; the light steps run and stop the push as before.
+ *      wide steps are recorded `=ci` and left to the PR's CI on that HEAD
+ *      (step 5), not waited for here; the light steps and the narrow `related` /
+ *      `tests` run and stop the push as before. The precheck waits before each
+ *      vitest step it runs, and each of them takes `cpu.heavy` (#4934).
  *      Without a refresh in this run the precheck takes the lock as before. Only then
  *      `git push`;
  *   5. the PR's checks (6-3): no `fail` / `cancel` in `bucket` — a failed job is
@@ -102,6 +103,7 @@ import {
   optionsFromNote,
   parseNote,
   passedGates,
+  realStepWaiter,
 } from './precheck.mjs';
 import {
   DEFAULT_BASE_BRANCH,
@@ -404,6 +406,7 @@ function validateShared(options) {
  *   acquireMergeLock?: typeof acquireMachineLockSync,
  *   mergeOne?: (options: any, deps: any) => number,
  *   waitHeavy?: () => void,   before the inner precheck (#4631); only the entry gives the real one
+ *   waitHeavyStep?: (timeoutMs: number) => { timedOut?: boolean } | void,   before each vitest step in it (#4934; default: waitHeavy); only the entry gives the real one
  * }} [deps]
  * @returns {number} exit code
  */
@@ -707,6 +710,11 @@ export function mergeOne(o, deps) {
         ],
         {
           run, now, log, error, findTestsNaming: findNaming, home: deps.home,
+          // The wait above is over before the precheck's light steps are: a verify still in its lint
+          // step then may be in its vitest by the first one here (#4934). So the precheck waits again
+          // before each vitest step, and each of them holds cpu.heavy even with --heavy-to-ci.
+          ...(deps.waitHeavyStep ?? deps.waitHeavy ? { waitHeavy: deps.waitHeavyStep ?? deps.waitHeavy } : {}),
+          lockNarrowTests: true,
           // Test seams of precheck.mjs main, passed through when given.
           ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
           ...(deps.estimateRelatedTests ? { estimateRelatedTests: deps.estimateRelatedTests } : {}),
@@ -714,7 +722,7 @@ export function mergeOne(o, deps) {
       );
       if (code === 3) {
         // precheck exit 3: a heavy step could not take the machine lock — undecided, not failed.
-        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (the heavy-step lock was not taken) — not pushed; run merge-pr again to continue`);
+        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (a heavy step was not run: the lock was not taken, or other heavy runs did not end) — not pushed; run merge-pr again to continue`);
         return 3;
       }
       if (code !== 0) {
@@ -1300,7 +1308,7 @@ if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     // Not inherited further: a merge-pr started by a child (a test) is an outer process of its own.
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-pr' }) }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-pr' }), waitHeavyStep: realStepWaiter('merge-pr') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }
