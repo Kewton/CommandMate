@@ -376,44 +376,73 @@ describe('[#4839 9c, B8, B9] after a server restart', () => {
     expect(seat()).toEqual({ ...EMPTY, launchedAt: relaunchedAt });
   });
 
-  const LEDGER: Array<[string, Array<Partial<OpenBoundaryInput>>, string | null, number | null]> = [
-    ['no row', [], null, null],
-    ['a launch with its id', [{ conversationId: 'c1', openedAt: 5 }], 'c1', 5],
-    ['explicit with no id: passed over', [{ conversationId: 'c1', openedAt: 5 }, { kind: 'explicit', evidence: 'explicit' }], 'c1', 5],
+  type LedgerSays = ReturnType<typeof readBoundaryConversation>;
+  const says = (
+    conversationId: string | null,
+    launchedAt: number | null,
+    retired: string[],
+    current: string[]
+  ): LedgerSays => ({ conversationId, launchedAt, retired, current });
+  const LEDGER: Array<[string, Array<Partial<OpenBoundaryInput>>, LedgerSays]> = [
+    ['no row', [], says(null, null, [], [])],
+    ['a launch with its id', [{ conversationId: 'c1', openedAt: 5 }], says('c1', 5, [], ['c1'])],
+    [
+      'explicit with no id: passed over',
+      [{ conversationId: 'c1', openedAt: 5 }, { kind: 'explicit', evidence: 'explicit' }],
+      says('c1', 5, [], ['c1']),
+    ],
     [
       'explicit with an id: used',
       [{ conversationId: 'c1', openedAt: 5 }, { kind: 'explicit', evidence: 'explicit', conversationId: 'c2' }],
-      'c2',
-      5,
+      says('c2', 5, [], ['c2', 'c1']),
     ],
-    ['launch with no id: stops', [{ conversationId: 'c1' }, { openedAt: 9 }], null, 9],
+    ['launch with no id: stops', [{ conversationId: 'c1' }, { openedAt: 9 }], says(null, 9, ['c1'], [])],
     [
       'explicit with no id over a launch with no id: stops at the launch',
       [{ conversationId: 'c1' }, { openedAt: 9 }, { kind: 'explicit', evidence: 'explicit' }],
-      null,
-      9,
+      says(null, 9, ['c1'], []),
     ],
     [
       'a reset this server typed, with no id: stops, and is not a launch',
       [{ conversationId: 'c1', openedAt: 5 }, { kind: 'reset', evidence: 'send_command', openedAt: 9 }],
-      null,
-      5,
+      says(null, 5, [], ['c1']),
     ],
     [
       'a row a hook opened is not the launch time, even of kind launch',
       [{ conversationId: 'c1', openedAt: 5 }, { evidence: 'hook', conversationId: 'c2', openedAt: 9 }],
-      'c2',
-      5,
+      says('c2', 5, [], ['c2', 'c1']),
     ],
-    ['only a row a hook opened: the launch time is not known', [{ evidence: 'hook', conversationId: 'c2' }], 'c2', null],
-    ['an auto restart is a launch', [{ conversationId: 'c1' }, { kind: 'auto_restart', conversationId: 'c3', openedAt: 9 }], 'c3', 9],
-    ['a hook row whose id is empty is no id', [{ conversationId: 'c1', openedAt: 5 }, { evidence: 'hook', conversationId: '' }], null, 5],
-    ['the id was another tool’s', [{ conversationId: 'c1' }, { cliToolId: 'claude', conversationId: 'k1' }], null, null],
+    [
+      'only a row a hook opened: the launch time is not known',
+      [{ evidence: 'hook', conversationId: 'c2' }],
+      says('c2', null, [], ['c2']),
+    ],
+    [
+      'an auto restart is a launch',
+      [{ conversationId: 'c1' }, { kind: 'auto_restart', conversationId: 'c3', openedAt: 9 }],
+      says('c3', 9, ['c1'], ['c3']),
+    ],
+    [
+      'a hook row whose id is empty is no id',
+      [{ conversationId: 'c1', openedAt: 5 }, { evidence: 'hook', conversationId: '' }],
+      says(null, 5, [], ['c1']),
+    ],
+    [
+      'the id was another tool’s',
+      [{ conversationId: 'c1' }, { cliToolId: 'claude', conversationId: 'k1' }],
+      says(null, null, ['c1'], []),
+    ],
+    [
+      'three launches, the last one resumed the first: that one is not retired',
+      [{ conversationId: 'c1' }, { conversationId: 'c2' }, { conversationId: 'c1', openedAt: 9 }],
+      says('c1', 9, ['c2'], ['c1']),
+    ],
   ];
-  it.each(LEDGER)('%s', (_name, rows, conversationId, launchedAt) => {
+  it.each(LEDGER)('%s', (_name, rows, expected) => {
     rows.forEach(openRow);
-    expect(readBoundaryConversation(db, WT, 'codex', 'codex')).toEqual({ conversationId, launchedAt });
-    expect(seat()).toMatchObject({ conversationId, launchedAt });
+    expect(readBoundaryConversation(db, WT, 'codex', 'codex')).toEqual(expected);
+    const { conversationId, launchedAt } = expected;
+    expect(seat()).toEqual({ ...EMPTY, conversationId, launchedAt });
   });
 
   it('a late stop of an older conversation does not win over the ledger', async () => {
@@ -477,28 +506,47 @@ describe('[#4839 B11] seats do not mix', () => {
 });
 
 describe('[#4839] U, P and a launch, in every order that matters', () => {
-  type Step = 'U1' | 'P' | 'launch' | 'late-stop1' | 'late-U1' | 'U2' | 'start1' | 'U1b' | 'restart';
-  const ORDERS: Array<[Step[], { conversationId: string | null; turnId: string | null; p: boolean }]> = [
-    [['P', 'U1'], { conversationId: 'c1', turnId: 't1', p: true }],
-    [['U1', 'P'], { conversationId: 'c1', turnId: 't1', p: true }],
-    [['P', 'U1', 'launch'], { conversationId: null, turnId: null, p: false }],
-    [['P', 'launch', 'U2'], { conversationId: 'c2', turnId: 't2', p: false }],
-    [['launch', 'P', 'U2'], { conversationId: 'c2', turnId: 't2', p: true }],
-    [['U1', 'launch', 'P'], { conversationId: null, turnId: null, p: true }],
+  type Step = 'U1' | 'P' | 'launch' | 'late-stop1' | 'late-U1' | 'late-start1' | 'U2' | 'U2b' | 'stop2' | 'start1' | 'start2' | 'U1b' | 'restart';
+  /** `<conversation> U=<turn>@<step> stop=<turn>@<step> P=<step> launch=<step>`; steps count from 1. */
+  const ORDERS: Array<[Step[], string]> = [
+    [['P', 'U1'], 'c1 U=t1@2 stop=- P=1 launch=-'],
+    [['U1', 'P'], 'c1 U=t1@1 stop=- P=2 launch=-'],
+    [['P', 'U1', 'P'], 'c1 U=t1@2 stop=- P=3 launch=-'],
+    [['P', 'U1', 'launch'], '- U=- stop=- P=- launch=3'],
+    [['P', 'launch', 'U2'], 'c2 U=t2@3 stop=- P=- launch=2'],
+    [['launch', 'P', 'U2'], 'c2 U=t2@3 stop=- P=2 launch=1'],
+    [['launch', 'P', 'U2', 'stop2'], 'c2 U=t2@3 stop=t2@4 P=2 launch=1'],
+    [['U1', 'launch', 'P'], '- U=- stop=- P=3 launch=2'],
     // The launch retires the conversation the seat was in: a late hook of the old process counts for nothing.
-    [['U1', 'launch', 'late-stop1'], { conversationId: null, turnId: null, p: false }],
-    [['U1', 'launch', 'late-U1'], { conversationId: null, turnId: null, p: false }],
-    [['U1', 'launch', 'launch', 'late-U1'], { conversationId: null, turnId: null, p: false }],
-    [['start1', 'U1', 'restart', 'launch', 'late-U1'], { conversationId: null, turnId: null, p: false }],
-    [['U1', 'launch', 'U2', 'late-U1'], { conversationId: 'c2', turnId: 't2', p: false }],
+    [['U1', 'launch', 'late-stop1'], '- U=- stop=- P=- launch=2'],
+    [['U1', 'launch', 'late-U1'], '- U=- stop=- P=- launch=2'],
+    [['U1', 'launch', 'launch', 'late-U1'], '- U=- stop=- P=- launch=3'],
+    [['start1', 'U1', 'restart', 'launch', 'late-U1'], '- U=- stop=- P=- launch=4'],
+    [['U1', 'launch', 'U2', 'late-U1'], 'c2 U=t2@3 stop=- P=- launch=2'],
+    // … also of the process before that one, and after a restart, when only the ledger knows it.
+    [['U1', 'launch', 'U2', 'launch', 'late-U1'], '- U=- stop=- P=- launch=4'],
+    [['U1', 'launch', 'U2', 'launch', 'U1b'], '- U=- stop=- P=- launch=4'],
+    [['U1', 'launch', 'U2', 'launch', 'P', 'U1b', 'U2b'], '- U=- stop=- P=5 launch=4'],
+    [['start1', 'U1', 'launch', 'start2', 'U2', 'restart', 'late-U1'], 'c2 U=- stop=- P=- launch=3'],
+    [['start1', 'U1', 'launch', 'start2', 'U2', 'restart', 'late-U1', 'U2b'], 'c2 U=t2b@8 stop=- P=- launch=3'],
+    // `startup` always makes a new conversation: one already known is a late delivery.
+    [['late-start1', 'U1', 'launch', 'start2', 'U2', 'late-start1'], 'c2 U=t2@5 stop=- P=- launch=3'],
+    [['late-start1', 'U1', 'start2', 'U2', 'late-start1'], 'c2 U=t2@4 stop=- P=- launch=-'],
+    [['late-start1', 'U1', 'launch', 'late-start1'], '- U=- stop=- P=- launch=3'],
+    [['late-start1', 'U1', 'start2', 'U2', 'restart', 'late-start1'], 'c2 U=- stop=- P=- launch=-'],
+    // A prompt seen before is a copy: neither the turn nor its time moves.
+    [['U1', 'U1b', 'late-U1'], 'c1 U=t1b@2 stop=- P=- launch=-'],
+    [['U1', 'P', 'late-U1'], 'c1 U=t1@1 stop=- P=2 launch=-'],
+    [['U1', 'launch', 'start1', 'U1b', 'late-U1'], 'c1 U=t1b@4 stop=- P=- launch=2'],
     // It is taken again once it starts again (a resume), and only then.
-    [['U1', 'launch', 'start1', 'U1b'], { conversationId: 'c1', turnId: 't1b', p: false }],
-    [['U1', 'launch', 'U2', 'start1', 'U1b'], { conversationId: 'c1', turnId: 't1b', p: false }],
+    [['U1', 'launch', 'start1', 'U1b'], 'c1 U=t1b@4 stop=- P=- launch=2'],
+    [['U1', 'launch', 'U2', 'start1', 'U1b'], 'c1 U=t1b@5 stop=- P=- launch=2'],
+    [['U1', 'launch', 'U2', 'launch', 'start1', 'U1b'], 'c1 U=t1b@6 stop=- P=- launch=4'],
     // A prompt before that start was not counted, and which turn it named is not known: no turn id.
-    [['U1', 'launch', 'U1b', 'start1'], { conversationId: 'c1', turnId: null, p: false }],
-    [['U1', 'launch', 'U1b', 'start1', 'late-U1'], { conversationId: 'c1', turnId: 't1', p: false }],
-    [['U1', 'launch', 'late-stop1', 'P', 'U2'], { conversationId: 'c2', turnId: 't2', p: true }],
-    [['U1', 'launch', 'U2', 'late-stop1'], { conversationId: 'c2', turnId: 't2', p: false }],
+    [['U1', 'launch', 'U1b', 'start1'], 'c1 U=null@3 stop=- P=- launch=2'],
+    [['U1', 'launch', 'U1b', 'start1', 'late-U1'], 'c1 U=null@3 stop=- P=- launch=2'],
+    [['U1', 'launch', 'late-stop1', 'P', 'U2'], 'c2 U=t2@5 stop=- P=4 launch=2'],
+    [['U1', 'launch', 'U2', 'late-stop1'], 'c2 U=t2@3 stop=- P=- launch=2'],
   ];
   it.each(ORDERS.map(([steps, expected]) => [steps.join(' → '), steps, expected] as const))(
     '%s',
@@ -509,12 +557,20 @@ describe('[#4839] U, P and a launch, in every order that matters', () => {
         else if (step === 'launch') launch();
         else if (step === 'restart') restart();
         else if (step === 'start1') await hook('session_start', { sessionId: 'c1', detail: 'resume' });
+        else if (step === 'start2') await hook('session_start', { sessionId: 'c2', detail: 'clear' });
+        else if (step === 'late-start1') await hook('session_start', { sessionId: 'c1', detail: 'startup' });
+        else if (step === 'U2b') await hook('user_prompt_submit', { sessionId: 'c2', turnId: 't2b' });
+        else if (step === 'stop2') await hook('stop', { sessionId: 'c2', turnId: 't2' });
         else if (step === 'U1b') await hook('user_prompt_submit', { sessionId: 'c1', turnId: 't1b' });
         else if (step === 'late-stop1') await hook('stop', { sessionId: 'c1', turnId: 't1' });
         else await hook('user_prompt_submit', step === 'U2' ? { sessionId: 'c2', turnId: 't2' } : { sessionId: 'c1', turnId: 't1' });
       }
-      const { conversationId, prompt, inputAt } = seat();
-      expect({ conversationId, turnId: prompt?.turnId ?? null, p: inputAt !== null }).toEqual(expected);
+      const { conversationId, prompt, stop, inputAt, launchedAt } = seat();
+      const at = (ms: number | null): string => (ms === null ? '-' : String((ms - 1_800_000_000_000) / 10_000));
+      const turn = (value: typeof prompt): string => (value === null ? '-' : `${value.turnId}@${at(value.at)}`);
+      expect(
+        `${conversationId ?? '-'} U=${turn(prompt)} stop=${turn(stop)} P=${at(inputAt)} launch=${at(launchedAt)}`
+      ).toBe(expected);
     }
   );
 });
@@ -607,6 +663,28 @@ describe('[#4839 B12] a binding that fails changes no answer', () => {
     launch();
     setBoundaryDatabaseForTest(db);
     expect(seat().conversationId).toBeNull();
+  });
+
+  it('no database: what this server saw is enough to tell a late start, and a compaction begins nothing', async () => {
+    setBoundaryDatabaseForTest(null);
+    await hook('session_start', { sessionId: 'c1', detail: 'startup' });
+    await hook('user_prompt_submit', { sessionId: 'c1', turnId: 't1' });
+    await hook('session_start', { sessionId: 'c2', detail: 'clear' });
+    const at = tick();
+    await hook('user_prompt_submit', { sessionId: 'c2', turnId: 't2' });
+    const inC2 = { ...EMPTY, conversationId: 'c2', prompt: { turnId: 't2', at } };
+    expect(seat('codex')).toEqual(inC2);
+    tick();
+    await hook('session_start', { sessionId: 'c1', detail: 'startup' });
+    expect(seat('codex')).toEqual(inC2);
+    await hook('session_start', { sessionId: 'c9', detail: 'compact' });
+    expect(seat('codex')).toEqual(inC2);
+    launch();
+    await hook('session_start', { sessionId: 'c1', detail: 'startup' });
+    await hook('session_start', { sessionId: 'c2', detail: 'clear' });
+    expect(seat('codex')).toEqual(EMPTY);
+    await hook('session_start', { sessionId: 'c1', detail: 'resume' });
+    expect(seat('codex')).toEqual({ ...EMPTY, conversationId: 'c1' });
   });
 
   it('no database, and one that cannot be read: the memory alone', async () => {

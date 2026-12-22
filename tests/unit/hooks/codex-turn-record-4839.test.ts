@@ -14,7 +14,7 @@
 
 import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
 import { upsertWorktree } from '@/lib/db';
@@ -36,12 +36,13 @@ import {
   resetCodexTurnBindings,
   resolveCodexTurnBinding,
 } from '@/lib/session/codex-turn-binding';
-import { setBoundaryDatabaseForTest } from '@/lib/session/session-boundary';
+import { observeHookBoundary, setBoundaryDatabaseForTest } from '@/lib/session/session-boundary';
 import { defineTableTest } from '../../helpers/table-test';
 import {
   codexTurnOracle,
   FORM_NAMES,
   FORMS,
+  LATE_HOOKS,
   NOW,
   PENDING,
   SCENARIOS,
@@ -133,7 +134,7 @@ defineTableTest({
           : { turnId: row.uTurnId === 'absent' ? null : u === 'done' ? 'A' : 'B', at: NOW - agoOf(u) },
       inputAt: p === 'none' ? null : NOW - agoOf(p),
     };
-    return judgeCodexTurn(marksOf(FORMS[row.record as FormName]), query, NOW).answer;
+    return judgeCodexTurn(marksOf(FORMS[row.record as FormName]), query, NOW);
   },
 });
 
@@ -144,7 +145,11 @@ describe('[#4839 9a] orders of S, U, P and E', () => {
       prompt: scenario.u ? { turnId: scenario.u.turnId, at: NOW - scenario.u.ago } : null,
       inputAt: scenario.p === null ? null : NOW - scenario.p,
     };
-    expect(judgeCodexTurn(marks, query, NOW).answer).toBe(scenario.answer);
+    expect(judgeCodexTurn(marks, query, NOW)).toEqual({
+      answer: scenario.answer,
+      turnId: scenario.turn?.[0] ?? null,
+      startedAt: scenario.turn ? NOW - scenario.turn[1] : null,
+    });
   });
 
   it('names the turn it answered about and its start; no record names nothing', () => {
@@ -198,8 +203,22 @@ const OPEN_B: readonly RecordLine[] = [{ s: 'B', ago: 1_000 }];
 /** A send of this very moment: a record that ended answers `waiting`, and no record `no_record`. */
 const P_NOW = { inputAt: NOW };
 
-const read = async (query: Partial<CodexTurnQuery> = P_NOW, now = NOW) =>
-  (await readCodexTurn({ conversationId: CONV, prompt: null, inputAt: null, ...query }, { codexHome: home, now })).answer;
+/** The file chosen for a conversation: the time in its name, then the last digits of its ids. */
+function chosen(conversationId: string | null): string {
+  for (const [key, record] of globalThis.__codexTurnRecords ?? []) {
+    if (key !== `${join(home, 'sessions')}\0${conversationId}` || record.path === null) continue;
+    const [, time, ids] = /^rollout-(.{19})-(.*)\.jsonl$/.exec(basename(record.path))!;
+    return `${time} ${ids.split('_').map((one) => Number(one.split('-').pop())).join('_')}`;
+  }
+  return 'none';
+}
+
+/** The whole reading and the file it came from: `<answer> <turn> <ms since it started> <- <file>`. */
+const read = async (query: Partial<CodexTurnQuery> = P_NOW, now = NOW): Promise<string> => {
+  const full = { conversationId: CONV, prompt: null, inputAt: null, ...query };
+  const { answer, turnId, startedAt } = await readCodexTurn(full, { codexHome: home, now });
+  return `${answer} ${turnId ?? '-'} ${startedAt === null ? '-' : NOW - startedAt} <- ${chosen(full.conversationId)}`;
+};
 
 describe('[#4839 N2] the sequences that once answered "closed" while the seat was at work', () => {
   let db: Database.Database;
@@ -213,6 +232,7 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
     setBoundaryDatabaseForTest(db);
     resetCodexTurnBindings();
     files.clear();
+    startedAt.clear();
     now = NOW;
   });
   afterEach(() => {
@@ -220,7 +240,7 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
     db.close();
   });
 
-  const ledger = (instanceId: string, row: Pick<OpenBoundaryInput, 'kind' | 'evidence'> & { conversationId?: string }) =>
+  const openRow = (instanceId: string, row: Pick<OpenBoundaryInput, 'kind' | 'evidence'>) =>
     openBoundary(db, {
       worktreeId: 'wt',
       instanceId,
@@ -229,6 +249,9 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
       openedAt: now,
       ...row,
     });
+
+  /** When each turn was first written, epoch ms. */
+  const startedAt = new Map<string, number>();
 
   function step(text: string): void {
     const other = text.startsWith('2: ');
@@ -242,48 +265,57 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
       return;
     }
     now += 1_000;
-    const hook = (event: string, turnId: string | null) =>
-      noteCodexTurnHook({
+    /** As the receiver does: the ledger first, then the seat; the ledger never sees a dropped copy. */
+    const hook = (event: string, turnId: string | null) => {
+      const observed = {
         ...seat,
         identified: true,
         event,
         detail: event === 'session_start' ? detail : null,
         sessionId: conversation,
-        turnId,
-        fromSubagent: false,
-        duplicate,
         at: now,
-      });
-    const append = (type: string) =>
+      };
+      if (!duplicate) observeHookBoundary(observed);
+      noteCodexTurnHook({ ...observed, turnId, fromSubagent: false, duplicate });
+    };
+    const append = (type: string, payload: object) =>
       files.set(
         conversation,
-        `${files.get(conversation) ?? ''}${JSON.stringify({
-          timestamp: new Date(now).toISOString(),
-          type: 'event_msg',
-          payload: { type, turn_id: detail, ...(root ? { root_turn_id: root } : {}) },
-        })}\n`
+        `${files.get(conversation) ?? ''}${JSON.stringify({ timestamp: new Date(now).toISOString(), type, payload })}\n`
       );
+    const mark = (type: string, more: object = {}) => append('event_msg', { type, turn_id: detail, ...more });
     if (what === 'launch') {
       beginCodexTurnSeat(seat);
-      ledger(instanceId, { kind: 'launch', evidence: 'launch' });
+      openRow(instanceId, { kind: 'launch', evidence: 'launch' });
     } else if (what === 'restart') resetCodexTurnBindings();
-    else if (what === 'reset') ledger(instanceId, { kind: 'reset', evidence: 'send_command' });
+    else if (what === 'reset') openRow(instanceId, { kind: 'reset', evidence: 'send_command' });
     else if (what === 'P') noteCodexInputStart(seat, new Date(now));
-    else if (what === 'start') {
-      hook('session_start', null);
-      if (detail !== 'compact') ledger(instanceId, { kind: 'reset', evidence: 'hook', conversationId: conversation });
-    } else if (what === 'U') hook('user_prompt_submit', detail === '-' ? null : detail);
+    else if (what === 'start') hook('session_start', null);
+    else if (what === 'U') hook('user_prompt_submit', detail === '-' ? null : detail);
     else if (what === 'stop') hook('stop', detail);
-    else if (what === 'S') append('task_started');
-    else if (what === 'E') append('task_complete');
-    else throw new Error(`no such step: ${text}`);
+    else if (what === 'meta') append('session_meta', { id: conversation, cwd: detail, source: root });
+    else if (what === 'S') {
+      if (!startedAt.has(detail)) startedAt.set(detail, now);
+      mark('task_started', root ? { root_turn_id: root } : {});
+    } else if (what === 'E') mark('task_complete');
+    else if (what === 'copy') {
+      mark('task_started', { started_at: Math.floor(startedAt.get(detail)! / 1000) });
+      mark('task_complete');
+    } else throw new Error(`no such step: ${text}`);
   }
 
-  it.each(SEQUENCES.map((row) => [`${row.from}: ${row.name}`, row] as const))('%s', async (_name, row) => {
+  it.each([...SEQUENCES, ...LATE_HOOKS].map((row) => [`${row.from}: ${row.name}`, row] as const))('%s', async (_name, row) => {
     row.steps.split('; ').forEach(step);
     for (const [conversation, text] of files) writeFileSync(rollout('2027-01-01T10-00-00', `${conversation}.jsonl`), text);
     const query = resolveCodexTurnBinding({ worktreeId: 'wt', instanceId: 'codex' });
-    expect((await readCodexTurn(query, { codexHome: home, now })).answer).toBe(row.answer);
+    expect(await readCodexTurn(query, { codexHome: home, now })).toEqual({
+      answer: row.answer,
+      turnId: row.turn?.[0] ?? null,
+      startedAt: row.turn ? NOW + row.turn[1] : null,
+    });
+    // What the row says of itself: an open turn is the one at work, a waiting one is not.
+    if (row.answer === 'open' && row.atWork !== null) expect(row.turn?.[0]).toBe(row.atWork);
+    if (row.answer === 'waiting') expect(row.turn?.[0]).not.toBe(row.atWork);
   });
 
   it('none of the rows is missing', () => {
@@ -295,6 +327,7 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
       no_record: count('no_record'),
       atWork: SEQUENCES.filter((row) => row.atWork !== null).length,
     }).toEqual(SEQUENCE_COUNTS);
+    expect(LATE_HOOKS).toHaveLength(8);
   });
 });
 
@@ -339,10 +372,15 @@ describe('[#4839 N3] every order of two turns and a send, with hooks lost and ma
           for (const after of SWEEP_AFTER) {
             const expected = section22(order, [...lost, ...unseen], after);
             counts.rows += 1;
-            counts[expected] += 1;
-            const { answer } = judgeCodexTurn(marks, query, at(order.length - 1) + after);
-            if (answer !== (expected === 'closed' || expected === 'unknown' ? 'no_record' : expected)) {
-              wrong.push(`${order.join(' ')} lost=${lost} unseen=${unseen} +${after}: ${answer}, not ${expected}`);
+            counts[expected.answer] += 1;
+            const reading = judgeCodexTurn(marks, query, at(order.length - 1) + after);
+            const said = `${reading.answer} ${reading.turnId} ${reading.startedAt}`;
+            const right =
+              expected.answer === 'closed' || expected.answer === 'unknown'
+                ? 'no_record null null'
+                : `${expected.answer} ${expected.turnId} ${at(expected.place)}`;
+            if (said !== right) {
+              wrong.push(`${order.join(' ')} lost=${lost} unseen=${unseen} +${after}: ${said}, not ${right}`);
             }
           }
         }
@@ -356,63 +394,66 @@ describe('[#4839 N3] every order of two turns and a send, with hooks lost and ma
 
 describe('[#4839 9b] nothing to read: no record, never a throw', () => {
   it('no sessions directory, no conversation id, no file of this conversation', async () => {
-    expect(await read()).toBe('no_record');
-    expect(await read({ ...P_NOW, conversationId: null })).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
+    expect(await read({ ...P_NOW, conversationId: null })).toBe('no_record - - <- none');
     writeFileSync(rollout('2027-01-01T10-00-00', `${id(2)}.jsonl`), textOf(CLOSED_A));
     resetCodexTurnRecords();
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
   it('a compressed file', async () => {
     writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl.zst`), textOf(CLOSED_A));
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
   it('a compressed file newer than a plain one: the plain one is not what the seat is in', async () => {
     writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), textOf(CLOSED_A));
     writeFileSync(rollout('2027-01-02T10-00-00', `${CONV}_${id(3)}.jsonl.zst`), 'x');
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
   it('a link that points nowhere, and a directory of that name', async () => {
     symlinkSync(join(home, 'gone.jsonl'), rollout('2027-01-01T10-00-00', `${CONV}.jsonl`));
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
     resetCodexTurnRecords();
     mkdirSync(rollout('2027-01-02T10-00-00', `${CONV}.jsonl`));
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
   it.each([['../../etc/passwd'], ['a/b'], [''], ['.*'], ['x'.repeat(300)]])(
     'a conversation id that is not one (%#)',
     async (conversationId) => {
       writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), textOf(CLOSED_A));
-      expect(await read({ ...P_NOW, conversationId })).toBe('no_record');
+      expect(await read({ ...P_NOW, conversationId })).toBe('no_record - - <- none');
     }
   );
 
   it('a file of broken lines, and bytes that are not UTF-8', async () => {
     writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), '{"task_started\n\n[]\nnull\n"task_complete"\n');
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
     resetCodexTurnRecords();
     writeFileSync(rollout('2027-01-02T10-00-00', `${CONV}.jsonl`), Buffer.from([0xff, 0xfe, 0x0a, 0x80]));
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
-  it('a link that took the place of a file read before is not followed', async () => {
+  // Only the last part of the path is looked at: a directory above it that is a link is followed.
+  it('a rollout file that a link replaced after it was read is not followed (the last path component only)', async () => {
     const path = rollout('2027-01-01T10-00-00', `${CONV}.jsonl`);
     writeFileSync(path, textOf(CLOSED_A));
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     renameSync(path, join(home, 'moved.jsonl'));
     symlinkSync(join(home, 'moved.jsonl'), path);
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- 2027-01-01T10-00-00 1');
+    expect(await read(P_NOW, NOW + 5_000)).toBe('no_record - - <- none');
   });
 
   it('a file that went away after it was read', async () => {
     const path = rollout('2027-01-01T10-00-00', `${CONV}.jsonl`);
     writeFileSync(path, textOf(CLOSED_A));
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     rmSync(path);
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- 2027-01-01T10-00-00 1');
+    expect(await read(P_NOW, NOW + 5_000)).toBe('no_record - - <- none');
   });
 });
 
@@ -424,30 +465,30 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
   it('a rewind whose new file was there before the prompt', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
-    expect(await read({ prompt: U_B })).toBe('open');
+    expect(await read({ prompt: U_B })).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it('a rewind whose new file appears after the prompt, looked for again 5 s later', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
-    expect(await read({ prompt: U_B }, NOW)).toBe('waiting');
+    expect(await read({ prompt: U_B }, NOW)).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
-    expect(await read({ prompt: U_B }, NOW + 4_999)).toBe('waiting');
-    expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('open');
+    expect(await read({ prompt: U_B }, NOW + 4_999)).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
+    expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it('is still looked for after 60 s, for a hook and for a send alone', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
-    expect(await read({ prompt: U_B }, NOW + 90_000)).toBe('no_record');
-    expect(await read({ inputAt: NOW - 2_000 }, NOW + 100_000)).toBe('no_record');
+    expect(await read({ prompt: U_B }, NOW + 90_000)).toBe('no_record - - <- 2027-01-01T10-00-00 1');
+    expect(await read({ inputAt: NOW - 2_000 }, NOW + 100_000)).toBe('no_record - - <- 2027-01-01T10-00-00 1');
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
-    expect(await read({ inputAt: NOW - 2_000 }, NOW + 105_000)).toBe('open');
+    expect(await read({ inputAt: NOW - 2_000 }, NOW + 105_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it('is looked for while the old file is still open (a rewind of a turn that never ended)', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf([{ s: 'A', ago: 300_000 }]));
-    expect(await read({ prompt: U_B }, NOW)).toBe('open');
+    expect(await read({ prompt: U_B }, NOW)).toBe('open A 300000 <- 2027-01-01T10-00-00 1');
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf([{ s: 'B', ago: 1_000 }, { complete: 'B', ago: 500 }]));
-    expect(await read({ prompt: U_B, inputAt: NOW }, NOW + 5_000)).toBe('waiting');
+    expect(await read({ prompt: U_B, inputAt: NOW }, NOW + 5_000)).toBe('waiting B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it('a late append to the old file does not bring it back', async () => {
@@ -457,8 +498,63 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
     appendFileSync(old, textOf([{ s: 'Z', ago: 100 }, { complete: 'Z', ago: 50 }]));
     const later = new Date(Date.now() + 3_600_000);
     utimesSync(old, later, later);
-    expect(await read({ prompt: U_B }, NOW)).toBe('open');
-    expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open');
+    expect(await read({ prompt: U_B }, NOW)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+    expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+  });
+
+  it('nor does one that leaves the old file with an open turn', async () => {
+    const old = rollout(OLD, `${CONV}.jsonl`);
+    writeFileSync(old, textOf(CLOSED_A));
+    writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
+    expect(await read({ prompt: U_B }, NOW)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+    appendFileSync(old, textOf([{ s: 'Z', ago: 100 }]));
+    expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+  });
+
+  describe('once the new file was chosen, an older one never stands in', () => {
+    let old: string;
+    let rewound: string;
+    beforeEach(async () => {
+      old = rollout(OLD, `${CONV}.jsonl`);
+      rewound = rollout(NEW, `${CONV}_${id(3)}.jsonl`);
+      writeFileSync(old, textOf([{ s: 'A', ago: 300_000 }]));
+      writeFileSync(rewound, textOf(OPEN_B));
+      expect(await read({ prompt: U_B }, NOW)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+    });
+
+    it('it went away: no record, however often it is looked for', async () => {
+      rmSync(rewound);
+      expect((await read({ prompt: U_B }, NOW + 1)).split(' <-')[0]).toBe('no_record - -');
+      expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('no_record - - <- none');
+      expect(await read({ prompt: U_B }, NOW + 60_000)).toBe('no_record - - <- none');
+    });
+
+    it('it lost its marks: no record', async () => {
+      writeFileSync(rewound, '');
+      expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('no_record - - <- none');
+    });
+
+    it('another file of its second is not it', async () => {
+      renameSync(rewound, rollout(NEW, `${CONV}_${id(4)}.jsonl`));
+      expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('no_record - - <- none');
+    });
+
+    it('it comes back: read again', async () => {
+      rmSync(rewound);
+      expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('no_record - - <- none');
+      writeFileSync(rewound, textOf(OPEN_B));
+      expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+    });
+
+    it('a newer one that cannot be read, then one that can', async () => {
+      rmSync(rewound);
+      const newest = rollout('2027-01-01T12-00-00', `${CONV}_${id(6)}.jsonl`);
+      symlinkSync(old, newest);
+      expect(await read({ prompt: U_B }, NOW + 5_000)).toBe('no_record - - <- none');
+      renameSync(newest, join(home, 'gone'));
+      writeFileSync(newest, textOf([{ s: 'D', ago: 500 }]));
+      expect(await read({ prompt: U_B }, NOW + 10_000)).toBe('open D 500 <- 2027-01-01T12-00-00 1_6');
+    });
   });
 
   it('the day directory does not decide, the name does', async () => {
@@ -466,13 +562,13 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
     mkdirSync(dirname(misplaced), { recursive: true });
     writeFileSync(misplaced, textOf(OPEN_B));
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
-    expect(await read()).toBe('open');
+    expect(await read()).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it('a newer file with no mark yet is passed over', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf([{ content: 'reasoning', ago: 10 }]));
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
   });
 
   // A newer file whose start is out of reach: nothing in its last 4 MiB names a turn.
@@ -483,14 +579,14 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
     const line = `${JSON.stringify({ type: 'response_item', payload: { pad: 'x'.repeat(size) } })}\n`;
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B) + line.repeat(count));
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
   it('a clock that went back does not put the search off', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
-    expect(await read({ prompt: U_B }, NOW)).toBe('waiting');
+    expect(await read({ prompt: U_B }, NOW)).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
-    expect(await read({ prompt: U_B }, NOW - 1)).toBe('open');
+    expect(await read({ prompt: U_B }, NOW - 1)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it.each([
@@ -500,13 +596,13 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
     writeFileSync(rollout(OLD, `${CONV}_${id(5)}.jsonl`), textOf(CLOSED_A));
     writeFileSync(rollout(NEW, a), textOf(CLOSED_A));
     writeFileSync(rollout(NEW, b), textOf(OPEN_B));
-    expect(await read()).toBe('no_record');
+    expect(await read()).toBe('no_record - - <- none');
   });
 
   it('another conversation that names this one as its second id is not this one', async () => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
     writeFileSync(rollout(NEW, `${id(9)}_${CONV}.jsonl`), textOf(OPEN_B));
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
   });
 });
 
@@ -516,14 +612,14 @@ describe('[#4839 B6] how much is read', () => {
     writeFileSync(path, textOf(CLOSED_A));
     const { atime, mtime, size } = statSync(path);
     utimesSync(path, atime, mtime);
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     // Same bytes in length, another turn in content, the time put back.
     writeFileSync(path, textOf(CLOSED_A).replace('"task_complete","turn_id":"A"', '"task_complete","turn_id":"Y"'));
     utimesSync(path, atime, mtime);
     expect(statSync(path).size).toBe(size);
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     appendFileSync(path, textOf(OPEN_B));
-    expect(await read()).toBe('open');
+    expect(await read()).toBe('open B 1000 <- 2027-01-01T10-00-00 1');
   });
 
   it('only the end of a long file is read: a turn with its start before it is open', async () => {
@@ -531,19 +627,29 @@ describe('[#4839 B6] how much is read', () => {
     const filler = `${JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', pad: 'x'.repeat(1_000) } })}\n`;
     const body = filler.repeat(Math.ceil(CODEX_TURN_TAIL_BYTES / filler.length) + 2);
     writeFileSync(path, textOf([...CLOSED_A, ...OPEN_B]) + body);
-    expect(await read()).toBe('open');
+    expect(await read()).toBe('open - - <- 2027-01-01T10-00-00 1');
     appendFileSync(path, textOf([{ s: 'D', ago: 500 }, { complete: 'D', ago: 100 }]));
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting D 500 <- 2027-01-01T10-00-00 1');
+  });
+
+  it.each([
+    ['whole', 0],
+    ['its end only, the start of the root cut off', CODEX_TURN_TAIL_BYTES],
+  ])('a child whose root started in the file is open after the root’s end, with a new send: %s', async (_name, pad) => {
+    const lines = [{ s: 'C', root: 'R', ago: 290_000 }, { complete: 'R', ago: 200_000 }];
+    const filler = `${JSON.stringify({ type: 'response_item', payload: { type: 'message', pad: 'x'.repeat(pad) } })}\n`;
+    writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), textOf([{ s: 'R', ago: 300_000 }]) + filler + textOf(lines));
+    expect(await read()).toBe('open C 290000 <- 2027-01-01T10-00-00 1');
   });
 
   it('the same size with another time is read again', async () => {
     const path = rollout('2027-01-01T10-00-00', `${CONV}.jsonl`);
     writeFileSync(path, textOf(CLOSED_A));
     utimesSync(path, 1_000, 1_000);
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     writeFileSync(path, textOf([CLOSED_A[0], { complete: 'Y', ago: 200_000 }]));
     utimesSync(path, 1_000, 1_001);
-    expect(await read()).toBe('open');
+    expect(await read()).toBe('open A 300000 <- 2027-01-01T10-00-00 1');
   });
 
   it('a cut right at the start of a line keeps that line', async () => {
@@ -553,12 +659,12 @@ describe('[#4839 B6] how much is read', () => {
     const tail = `${start}{"pad":"${'x'.repeat(pad)}"}\n${end}`;
     expect(tail).toHaveLength(CODEX_TURN_TAIL_BYTES);
     writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), textOf(CLOSED_A) + tail);
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting D 500 <- 2027-01-01T10-00-00 1');
   });
 
   it.each([
-    [7, 'waiting'],
-    [8, 'no_record'],
+    [7, 'waiting A 300000 <- 2027-01-01T09-00-00 1'],
+    [8, 'no_record - - <- none'],
   ])('eight files are read per search: %i newer ones without a mark → %s', async (count, answer) => {
     writeFileSync(rollout('2027-01-01T09-00-00', `${CONV}.jsonl`), textOf(CLOSED_A));
     for (let n = 0; n < count; n += 1) {
@@ -568,13 +674,13 @@ describe('[#4839 B6] how much is read', () => {
   });
 
   it.each([
-    [255, 'waiting'],
-    [256, 'open'],
+    [255, 'waiting A 300000 <- 2027-01-01T10-00-00 1'],
+    [256, 'open A 300000 <- 2027-01-01T10-00-00 1'],
   ])('256 conversations are remembered: after %i others the first is %s', async (others, answer) => {
     const path = rollout('2027-01-01T10-00-00', `${CONV}.jsonl`);
     writeFileSync(path, textOf(CLOSED_A));
     utimesSync(path, 1_000, 1_000);
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     // Neither the size nor the time shows the change: only a forgotten file is read again.
     writeFileSync(path, textOf([CLOSED_A[0], { complete: 'Y', ago: 200_000 }]));
     utimesSync(path, 1_000, 1_000);
@@ -590,12 +696,16 @@ describe('[#4839 B6] how much is read', () => {
       }
     }
     writeFileSync(rollout('2026-06-01T10-00-00', `${CONV}.jsonl`), textOf(CLOSED_A));
-    expect(await read()).toBe('waiting');
+    expect(await read()).toBe('waiting A 300000 <- 2026-06-01T10-00-00 1');
   });
 
   it('two conversations read at once do not mix', async () => {
     writeFileSync(rollout('2027-01-01T10-00-00', `${CONV}.jsonl`), textOf(CLOSED_A));
     writeFileSync(rollout('2027-01-01T10-00-01', `${id(2)}.jsonl`), textOf(OPEN_B));
-    expect(await Promise.all([read(), read({ ...P_NOW, conversationId: id(2) }), read()])).toEqual(['waiting', 'open', 'waiting']);
+    expect(await Promise.all([read(), read({ ...P_NOW, conversationId: id(2) }), read()])).toEqual([
+      'waiting A 300000 <- 2027-01-01T10-00-00 1',
+      'open B 1000 <- 2027-01-01T10-00-01 2',
+      'waiting A 300000 <- 2027-01-01T10-00-00 1',
+    ]);
   });
 });

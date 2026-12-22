@@ -106,13 +106,14 @@ describe('[#4839 9e] the database is only read', () => {
     expect(code(read(RECORD))).not.toMatch(/lib\/db\//);
   });
 
-  it('that reader is two SELECTs', () => {
+  it('that reader holds no SQL of its own: it reads the rows the ledger already lists', () => {
     const source = code(read('src/lib/db/session-brief-db.ts'));
     const start = source.indexOf('export function readBoundaryConversation');
     const body = source.slice(start, source.indexOf('\nexport ', start + 1));
     expect(start).toBeGreaterThan(-1);
-    expect(body.match(/\bSELECT\b/g)).toHaveLength(2);
-    expect(body).not.toMatch(/\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b|\.(run|exec|transaction)\(/);
+    expect(body).toContain('listRetainedBoundaries(');
+    expect(body).not.toMatch(/\bSELECT\b/);
+    expect(body).not.toMatch(WRITE);
   });
 });
 

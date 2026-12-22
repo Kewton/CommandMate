@@ -30,6 +30,8 @@ export interface RecordForm {
   unterminated?: 'whole-line' | 'half-line';
   /** What 2-2 says of the marks alone. PR-2a never answers `closed`: see {@link CLOSED}. */
   turn: 'open' | 'closed' | 'no_record';
+  /** The turn of the last start, and how long ago it began. Null: none is seen. */
+  last: { turnId: string; startedAgo: number } | null;
   why: string;
 }
 
@@ -38,44 +40,52 @@ export const FORMS = {
   'S(A) E(A)': {
     lines: [{ s: 'A', ago: 300_000 }, { content: 'reasoning', ago: 250_000 }, { complete: 'A', ago: 200_000 }],
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'the same id',
   },
   'S(A) aborted(A)': {
     lines: [{ s: 'A', ago: 300_000 }, { aborted: 'A', ago: 200_000 }],
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'an abort is an end',
   },
   'review: S(C root A) E(A)': {
     lines: [{ s: 'C', root: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }],
     turn: 'closed',
+    last: { turnId: 'C', startedAgo: 300_000 },
     why: 'the end names the root, whose own start is not in the file',
   },
   'S(A) E(A) E(X)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { complete: 'X', ago: 199_000 }],
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'an unrelated end changes nothing',
   },
   'S(A) E(A) + S(B) without a newline': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { s: 'B', ago: 1_000 }],
     unterminated: 'whole-line',
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'a last line without its newline is not there yet',
   },
   'S(A) E(A) + half of S(B)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { s: 'B', ago: 1_000 }],
     unterminated: 'half-line',
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'the same, cut inside the line',
   },
   'tail: S(A) E(A)': {
     lines: [{ content: 'reasoning', ago: 400_000 }, { s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }],
     whole: false,
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'the marks are in the part that was read',
   },
   'S(A) E(A) + a broken line': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { raw: '{"type":"event_msg","payload":' }],
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'a line that is not JSON is skipped',
   },
   'S(A) E(A) + the words quoted in content': {
@@ -85,95 +95,111 @@ export const FORMS = {
       { raw: '{"type":"response_item","payload":{"type":"task_started","turn_id":"Q"}}' },
     ],
     turn: 'closed',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'only an event_msg is a mark',
   },
-  'S(A)': { lines: [{ s: 'A', ago: 300_000 }], turn: 'open', why: 'no end' },
+  'S(A)': { lines: [{ s: 'A', ago: 300_000 }], turn: 'open', last: { turnId: 'A', startedAgo: 300_000 }, why: 'no end' },
   'S(A) E(X)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'X', ago: 200_000 }],
     turn: 'open',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'the last record is an end, of another turn',
   },
   'S(A) S(C root A) E(A)': {
     lines: [{ s: 'A', ago: 300_000 }, { s: 'C', root: 'A', ago: 290_000 }, { complete: 'A', ago: 200_000 }],
     turn: 'open',
+    last: { turnId: 'C', startedAgo: 290_000 },
     why: 'the root has its own start in the file, so its end is not the child’s',
   },
   'S(A) E(A) S(B)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { s: 'B', ago: 100_000 }],
     turn: 'open',
+    last: { turnId: 'B', startedAgo: 100_000 },
     why: 'the last start has no end',
   },
   'S(A) S(B) E(A)': {
     lines: [{ s: 'A', ago: 300_000 }, { s: 'B', ago: 100_000 }, { complete: 'A', ago: 90_000 }],
     turn: 'open',
+    last: { turnId: 'B', startedAgo: 100_000 },
     why: 'the end of the turn before, written late',
   },
   'E(A) S(A)': {
     lines: [{ complete: 'A', ago: 300_000 }, { s: 'A', ago: 200_000 }],
     turn: 'open',
+    last: { turnId: 'A', startedAgo: 200_000 },
     why: 'an end before the start is not its end, though the id is the same',
   },
   'S(A) + E(A) without a newline': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 1_000 }],
     unterminated: 'whole-line',
     turn: 'open',
+    last: { turnId: 'A', startedAgo: 300_000 },
     why: 'the end is not there yet',
   },
   'tail: content only': {
     lines: [{ content: 'function_call', ago: 5_000 }, { content: 'function_call_output', ago: 1_000 }],
     whole: false,
     turn: 'open',
+    last: null,
     why: 'the start is before the part that was read',
   },
   'tail: custom tool content only': {
     lines: [{ content: 'custom_tool_call', ago: 5_000 }, { content: 'custom_tool_call_output', ago: 1_000 }],
     whole: false,
     turn: 'open',
+    last: null,
     why: 'the same, for the other tool lines',
   },
   'tail: reasoning only': {
     lines: [{ content: 'reasoning', ago: 5_000 }],
     whole: false,
     turn: 'open',
+    last: null,
     why: 'the same, before the first tool',
   },
   'tail: a message only': {
     lines: [{ content: 'message', ago: 5_000 }],
     whole: false,
     turn: 'no_record',
+    last: null,
     why: 'a message is written outside a turn too',
   },
   'tail: item_completed only': {
     lines: [{ raw: '{"type":"event_msg","payload":{"type":"item_completed","turn_id":"A"}}' }],
     whole: false,
     turn: 'no_record',
+    last: null,
     why: 'a background command that ends after its turn writes one',
   },
   'tail: S(C root A) E(A), S(A) cut off': {
     lines: [{ s: 'C', root: 'A', ago: 290_000 }, { complete: 'A', ago: 200_000 }],
     whole: false,
-    turn: 'closed',
-    why: 'whole, this is open (the root started); the end of the file cannot tell, and PR-2a answers no record',
+    turn: 'open',
+    last: { turnId: 'C', startedAgo: 290_000 },
+    why: 'whole, this is open (the root started); the end of the file cannot show that the root did not start',
   },
   'whole file: content only': {
     lines: [{ content: 'function_call', ago: 5_000 }, { content: 'function_call_output', ago: 1_000 }],
     turn: 'no_record',
+    last: null,
     why: 'the whole file was read and holds no mark',
   },
-  'E(A) only': { lines: [{ complete: 'A', ago: 200_000 }], turn: 'no_record', why: 'an end with no start' },
+  'E(A) only': { lines: [{ complete: 'A', ago: 200_000 }], turn: 'no_record', last: null, why: 'an end with no start' },
   'S(A) E(A) S(no id)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { s: null, ago: 100_000 }],
     turn: 'no_record',
+    last: null,
     why: 'the last start names no turn, so its end could not be told',
   },
-  'an empty file': { lines: [], turn: 'no_record', why: 'nothing in it' },
+  'an empty file': { lines: [], turn: 'no_record', last: null, why: 'nothing in it' },
   'only S(A), without a newline': {
     lines: [{ s: 'A', ago: 1_000 }],
     unterminated: 'whole-line',
     turn: 'no_record',
+    last: null,
     why: 'nothing is there yet',
   },
-  'no file': { lines: null, turn: 'no_record', why: 'nothing to read' },
+  'no file': { lines: null, turn: 'no_record', last: null, why: 'nothing to read' },
 } as const satisfies Record<string, RecordForm>;
 
 export type FormName = keyof typeof FORMS;
@@ -184,6 +210,14 @@ export type Pending = 'none' | 'done' | 59_999 | 60_000 | 60_001;
 export const PENDING: readonly Pending[] = ['none', 'done', 59_999, 60_000, 60_001];
 
 export type Answer = 'open' | 'waiting' | 'no_record';
+
+/** The whole of what is answered. */
+export interface Reading {
+  answer: Answer;
+  turnId: string | null;
+  startedAt: number | null;
+}
+const NOTHING: Reading = { answer: 'no_record', turnId: null, startedAt: null };
 
 /**
  * A record whose last turn ended. Rows: the prompt hook (U). Columns: the send (P), in
@@ -199,13 +233,14 @@ const CLOSED: Record<Pending, readonly Answer[]> = {
   60_001: /**/ ['no_record', 'no_record', 'waiting', 'no_record', 'no_record'],
 };
 
-export function codexTurnOracle(row: Record<string, unknown>): Answer {
-  const { turn } = FORMS[row.record as FormName];
-  if (turn === 'no_record') return 'no_record';
+export function codexTurnOracle(row: Record<string, unknown>): Reading {
+  const { turn, last } = FORMS[row.record as FormName];
+  if (turn === 'no_record') return NOTHING;
   // A hook without a turn id: the seat does not use the record.
-  if (row.u !== 'none' && row.uTurnId === 'absent') return 'no_record';
-  if (turn === 'open') return 'open';
-  return CLOSED[row.u as Pending][PENDING.indexOf(row.p as Pending)];
+  if (row.u !== 'none' && row.uTurnId === 'absent') return NOTHING;
+  const answer = turn === 'open' ? 'open' : CLOSED[row.u as Pending][PENDING.indexOf(row.p as Pending)];
+  if (answer === 'no_record') return NOTHING;
+  return { answer, turnId: last?.turnId ?? null, startedAt: last === null ? null : NOW - last.startedAgo };
 }
 
 /** Orders of S / U / P / E that the grid cannot spell, each with its literal answer. */
@@ -215,6 +250,8 @@ export interface Scenario {
   u: { turnId: string; ago: number } | null;
   p: number | null;
   answer: Answer;
+  /** The turn answered about and how long ago it began; null for `no_record`. */
+  turn: readonly [turnId: string, startedAgo: number] | null;
   /** What section 2-2 says where PR-2a says `no_record`: PR-2b puts it back. */
   in2b?: 'closed' | 'unknown';
 }
@@ -226,6 +263,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'A', ago: 30_000 },
     p: 40_000,
     answer: 'waiting',
+    turn: ['A', 50_000],
   },
   {
     name: 'the same order, 60 s after P(B): only P is left',
@@ -233,6 +271,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'A', ago: 30_000 },
     p: 60_000,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -241,6 +280,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: null,
     p: 40_000,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -249,6 +289,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: null,
     p: 40_000,
     answer: 'waiting',
+    turn: ['B', 40_000],
   },
   {
     name: 'U(B) aborted before it started, then a later turn ended: settled',
@@ -256,6 +297,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 40_000 },
     p: null,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -264,6 +306,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 40_000 },
     p: null,
     answer: 'waiting',
+    turn: ['A', 300_000],
   },
   {
     name: 'a turn that began before the send and never ended does not hold P once a later one ended',
@@ -271,6 +314,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: null,
     p: 25_000,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -279,6 +323,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'C', ago: 50_001 },
     p: null,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -287,6 +332,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 90_000 },
     p: 91_000,
     answer: 'no_record',
+    turn: null,
     in2b: 'unknown',
   },
   {
@@ -295,6 +341,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 90_000 },
     p: 91_000,
     answer: 'open',
+    turn: ['B', 20_000],
   },
   {
     name: '… E(B): ended',
@@ -307,6 +354,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 90_000 },
     p: 91_000,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -315,6 +363,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 61_000 },
     p: 10_000,
     answer: 'waiting',
+    turn: ['A', 300_000],
   },
   {
     name: 'a settled U does not extend the wait of an old P',
@@ -322,6 +371,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'A', ago: 10_000 },
     p: 70_000,
     answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
   {
@@ -330,6 +380,7 @@ export const SCENARIOS: readonly Scenario[] = [
     u: null,
     p: 10_000,
     answer: 'waiting',
+    turn: ['A', 300_000],
   },
   {
     name: 'the same copy after U(B)',
@@ -337,13 +388,65 @@ export const SCENARIOS: readonly Scenario[] = [
     u: { turnId: 'B', ago: 10_000 },
     p: null,
     answer: 'waiting',
+    turn: ['A', 300_000],
+  },
+  // `started_at` is whole seconds, so it only says "not before". The second below begins 10 s ago.
+  {
+    name: 'started at .100, sent at .500, copied in the next second: not known to be after the send',
+    lines: [{ s: 'A', ago: 8_900, startedAgo: 9_900 }, { complete: 'A', ago: 8_800 }],
+    u: null,
+    p: 9_500,
+    answer: 'waiting',
+    turn: ['A', 10_000],
   },
   {
-    name: 'started_at is cut to the second: a turn that began after the send in the same second still settles it',
-    lines: [{ s: 'B', ago: 9_500, startedAgo: 10_000 }, { complete: 'B', ago: 4_000 }],
+    name: 'the same, copied at .900 of that very second',
+    lines: [{ s: 'A', ago: 9_100, startedAgo: 9_900 }, { complete: 'A', ago: 9_050 }],
+    u: null,
+    p: 9_500,
+    answer: 'waiting',
+    turn: ['A', 10_000],
+  },
+  {
+    name: 'started at .500, the very ms of the send, copied in the next second',
+    lines: [{ s: 'A', ago: 8_900, startedAgo: 9_500 }, { complete: 'A', ago: 8_800 }],
+    u: null,
+    p: 9_500,
+    answer: 'waiting',
+    turn: ['A', 10_000],
+  },
+  {
+    name: 'started at .100, U(B) at .500, copied in the next second',
+    lines: [{ s: 'A', ago: 8_900, startedAgo: 9_900 }, { complete: 'A', ago: 8_800 }],
+    u: { turnId: 'B', ago: 9_500 },
+    p: null,
+    answer: 'waiting',
+    turn: ['A', 10_000],
+  },
+  {
+    name: 'a turn that began in the second of the send is not told from such a copy: the send waits its 60 s',
+    lines: [{ s: 'B', ago: 9_500, startedAgo: 9_500 }, { complete: 'B', ago: 4_000 }],
     u: null,
     p: 9_700,
+    answer: 'waiting',
+    turn: ['B', 10_000],
+  },
+  {
+    name: 'started in the second after the send, copied later: after it for certain',
+    lines: [{ s: 'B', ago: 7_000, startedAgo: 8_900 }, { complete: 'B', ago: 6_900 }],
+    u: null,
+    p: 9_500,
     answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: 'the same, the start of that second and the last ms before it',
+    lines: [{ s: 'B', ago: 7_000, startedAgo: 9_000 }, { complete: 'B', ago: 6_900 }],
+    u: { turnId: 'D', ago: 9_001 },
+    p: 9_001,
+    answer: 'no_record',
+    turn: null,
     in2b: 'closed',
   },
 ];
@@ -363,6 +466,8 @@ export const SCENARIOS: readonly Scenario[] = [
  *   stop <c> <t>      the Stop hook
  *   P                 CommandMate types a message
  *   S <c> <t> [root]  task_started in the record of c; `E <c> <t>` task_complete
+ *   copy <c> <t>      both, copied into the record of c from where they were written first
+ *   meta <c> <cwd> <source>   the first line of the record of c
  *   wait <ms>         nothing happens
  *   2: <hook>         the same hook, of the other seat of the worktree
  *
@@ -377,72 +482,90 @@ export interface Sequence {
   answer: Answer;
   /** What a "closed" here would have hidden, or null where the seat is really idle. */
   atWork: string | null;
+  /**
+   * The turn answered about, and the ms after the beginning at which it started; null for
+   * `no_record`. An `open` one is the turn at work, unless `atWork` is null (a dead one);
+   * a `waiting` one has ended, and the turn at work is the one not seen yet.
+   */
+  turn: readonly [turnId: string, startedAfter: number] | null;
 }
 
 const A_DONE = 'start c1 startup; U c1 A; S c1 A; E c1 A';
 
 export const SEQUENCES: readonly Sequence[] = [
   // check-4839-planA-codex.md
-  { from: 'planA P1-1', name: 'a message typed after A, before B is seen', steps: `${A_DONE}; P`, answer: 'waiting', atWork: 'B' },
-  { from: 'planA P1-1', name: 'the same, 60 s later', steps: `${A_DONE}; P; wait 60000`, answer: 'no_record', atWork: 'B' },
-  { from: 'planA P1-2', name: 'typed in the terminal in the second of an attach: nothing shows it', steps: `${A_DONE}; wait 500`, answer: 'no_record', atWork: 'B' },
-  { from: 'planA P1-3', name: 'another seat in the same conversation ends its B while A runs', steps: 'start c1 resume; U c1 A; S c1 A; 2: U c1 B; S c1 B; E c1 B', answer: 'no_record', atWork: 'A' },
-  { from: 'planA P2-1', name: 'a part of the body went in, then the send failed', steps: `launch; ${A_DONE}; P; wait 59999`, answer: 'waiting', atWork: 'unknown' },
-  { from: 'planA P2-2', name: 'relaunched after the record was read', steps: `${A_DONE}; launch`, answer: 'no_record', atWork: null },
+  { from: 'planA P1-1', name: 'a message typed after A, before B is seen', steps: `${A_DONE}; P`, answer: 'waiting', atWork: 'B', turn: ['A', 3_000] },
+  { from: 'planA P1-1', name: 'the same, 60 s later', steps: `${A_DONE}; P; wait 60000`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'planA P1-2', name: 'typed in the terminal in the second of an attach: nothing shows it', steps: `${A_DONE}; wait 500`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'planA P1-3', name: 'another seat in the same conversation ends its B while A runs', steps: 'start c1 resume; U c1 A; S c1 A; 2: U c1 B; S c1 B; E c1 B', answer: 'no_record', atWork: 'A', turn: null },
+  { from: 'planA P2-1', name: 'a part of the body went in, then the send failed', steps: `launch; ${A_DONE}; P; wait 59999`, answer: 'waiting', atWork: 'unknown', turn: ['A', 4_000] },
+  { from: 'planA P2-2', name: 'relaunched after the record was read', steps: `${A_DONE}; launch`, answer: 'no_record', atWork: null, turn: null },
   // check2-4839-planA-codex.md
-  { from: 'planA r2 P1-1a', name: 'a queued Q runs before the message K that was sent', steps: 'start c1 startup; U c1 A; S c1 A; P; E c1 A; U c1 Q; S c1 Q; E c1 Q', answer: 'no_record', atWork: 'K' },
-  { from: 'planA r2 P1-1b', name: 'the send said "not entered", the body arrives late', steps: `${A_DONE}; P; wait 61000`, answer: 'no_record', atWork: 'K' },
-  { from: 'planA r2 P1-1c', name: 'K is queued, a later send joins A, A ends', steps: 'start c1 startup; U c1 A; S c1 A; P; P; E c1 A', answer: 'waiting', atWork: 'K' },
-  { from: 'planA r2 P1-1c', name: 'the same, 60 s later', steps: 'start c1 startup; U c1 A; S c1 A; P; P; E c1 A; wait 60000', answer: 'no_record', atWork: 'K' },
-  { from: 'planA r2 P1-1d', name: 'the Enter of an answer lands after A and starts B', steps: 'start c1 startup; U c1 A; S c1 A; E c1 A; stop c1 A; wait 2000', answer: 'no_record', atWork: 'B' },
-  { from: 'planA r2 P1-2', name: 'two monitors type outside CommandMate', steps: `${A_DONE}; stop c1 A; wait 3000`, answer: 'no_record', atWork: 'B' },
-  { from: 'planA r2 P1-3', name: 'the other seat’s B is older than this seat’s resume, and still open', steps: '2: U c1 B; S c1 B; launch; start c1 resume; U c1 A; S c1 A; E c1 A', answer: 'no_record', atWork: 'B' },
+  { from: 'planA r2 P1-1a', name: 'a queued Q runs before the message K that was sent', steps: 'start c1 startup; U c1 A; S c1 A; P; E c1 A; U c1 Q; S c1 Q; E c1 Q', answer: 'no_record', atWork: 'K', turn: null },
+  { from: 'planA r2 P1-1b', name: 'the send said "not entered", the body arrives late', steps: `${A_DONE}; P; wait 61000`, answer: 'no_record', atWork: 'K', turn: null },
+  { from: 'planA r2 P1-1c', name: 'K is queued, a later send joins A, A ends', steps: 'start c1 startup; U c1 A; S c1 A; P; P; E c1 A', answer: 'waiting', atWork: 'K', turn: ['A', 3_000] },
+  { from: 'planA r2 P1-1c', name: 'the same, 60 s later', steps: 'start c1 startup; U c1 A; S c1 A; P; P; E c1 A; wait 60000', answer: 'no_record', atWork: 'K', turn: null },
+  { from: 'planA r2 P1-1d', name: 'the Enter of an answer lands after A and starts B', steps: 'start c1 startup; U c1 A; S c1 A; E c1 A; stop c1 A; wait 2000', answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'planA r2 P1-2', name: 'two monitors type outside CommandMate', steps: `${A_DONE}; stop c1 A; wait 3000`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'planA r2 P1-3', name: 'the other seat’s B is older than this seat’s resume, and still open', steps: '2: U c1 B; S c1 B; launch; start c1 resume; U c1 A; S c1 A; E c1 A', answer: 'no_record', atWork: 'B', turn: null },
   // close-planB-v2-fresh.md
-  { from: 'W1', name: '/cd, /new, a request; both hooks lost', steps: `launch; ${A_DONE}; S c2 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'W2', name: '/resume of a conversation begun today in another folder', steps: `S c3 Z; E c3 Z; launch; ${A_DONE}; S c3 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'W3', name: '/resume of a conversation `codex exec` began', steps: `S c4 Z; E c4 Z; launch; ${A_DONE}; stop c1 A; S c4 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'W4', name: '/resume of a conversation another seat named', steps: `2: start c3 startup; 2: U c3 Z; S c3 Z; E c3 Z; ${A_DONE}; S c3 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'W5', name: 'a record nobody named, not written to for 30 minutes', steps: `${A_DONE}; S c2 B; wait 1800000`, answer: 'no_record', atWork: 'B' },
-  { from: 'W6', name: 'a side conversation with no file, past 30 minutes', steps: `${A_DONE}; start side startup; U side T; wait 1800000`, answer: 'no_record', atWork: 'T' },
-  { from: 'W7', name: 'its second turn, 20 s in, after a restart', steps: `${A_DONE}; start side startup; U side T; stop side T; restart; wait 20000`, answer: 'no_record', atWork: 'T2' },
+  { from: 'W1', name: '/cd, /new, a request; both hooks lost', steps: `launch; ${A_DONE}; meta c2 /elsewhere cli; S c2 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'W2', name: '/resume of a conversation begun today in another folder', steps: `meta c3 /elsewhere cli; S c3 Z; E c3 Z; launch; ${A_DONE}; S c3 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'W3', name: '/resume of a conversation `codex exec` began', steps: `meta c4 /wt-4839 exec; S c4 Z; E c4 Z; launch; ${A_DONE}; stop c1 A; S c4 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'W4', name: '/resume of a conversation another seat named', steps: `2: start c3 startup; 2: U c3 Z; S c3 Z; E c3 Z; ${A_DONE}; S c3 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'W5', name: 'a record nobody named, not written to for 30 minutes', steps: `${A_DONE}; S c2 B; wait 1800000`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'W6', name: 'a side conversation with no file, past 30 minutes', steps: `${A_DONE}; start side startup; U side T; wait 1800000`, answer: 'no_record', atWork: 'T', turn: null },
+  { from: 'W7', name: 'its second turn, 20 s in, after a restart', steps: `${A_DONE}; start side startup; U side T; S side T; E side T; stop side T; restart; S side T2; wait 20000`, answer: 'open', atWork: 'T2', turn: ['T2', 11_000] },
   // review-planB-fresh.md
-  { from: 'M1', name: 'a side with no file runs beside a main that ends', steps: 'start c1 startup; start side startup; U side T; S c1 A; U c1 A; E c1 A', answer: 'no_record', atWork: 'T' },
-  { from: 'M2', name: 'main and side, a restart, one hook of main', steps: 'start c1 startup; U c1 A; S c1 A; start c2 startup; U c2 T; S c2 T; restart; E c1 A; stop c1 A', answer: 'open', atWork: 'T' },
-  { from: 'M2', name: '/new whose start is lost, then a restart', steps: `${A_DONE}; reset; U c2 B; S c2 B; restart`, answer: 'no_record', atWork: 'B' },
-  { from: 'M3', name: 'a side, a restart, then main goes on', steps: `${A_DONE}; start side startup; U side T; stop side T; restart; S c1 B; E c1 B`, answer: 'no_record', atWork: null },
-  { from: 'M4', name: 'back to main after a side that ended; the prompt is lost', steps: `${A_DONE}; start c2 startup; U c2 T; S c2 T; E c2 T; S c1 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'M5', name: 'codex started again by hand', steps: `launch; ${A_DONE}; wait 5000; S c2 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'M5', name: 'the same, the one before died in the middle of A (2-3 R3 takes this one back)', steps: 'launch; start c1 startup; U c1 A; S c1 A; S c2 B; E c2 B', answer: 'open', atWork: null },
-  { from: 'M6', name: '/review: the prompt is the child’s, the end the parent’s', steps: 'start c1 startup; U c1 C; S c1 C R; E c1 R; wait 60000', answer: 'no_record', atWork: null },
-  { from: 'M7', name: 'a new conversation whose hooks are lost until its stop', steps: `${A_DONE}; S c2 B; stop c2 B`, answer: 'no_record', atWork: null },
-  { from: 'M7', name: 'the same, sent from CommandMate, past 60 s', steps: `${A_DONE}; P; S c2 B; wait 60000`, answer: 'no_record', atWork: 'B' },
+  { from: 'M1', name: 'a side with no file runs beside a main that ends', steps: 'start c1 startup; start side startup; U side T; S c1 A; U c1 A; E c1 A', answer: 'no_record', atWork: 'T', turn: null },
+  { from: 'M2', name: 'main and side, a restart, one hook of main', steps: 'start c1 startup; U c1 A; S c1 A; start c2 startup; U c2 T; S c2 T; restart; E c1 A; stop c1 A', answer: 'open', atWork: 'T', turn: ['T', 6_000] },
+  { from: 'M2', name: '/new whose start is lost, then a restart', steps: `${A_DONE}; reset; U c2 B; S c2 B; restart`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'M3', name: 'a side, a restart, then main goes on', steps: `${A_DONE}; start side startup; U side T; stop side T; restart; S c1 B; E c1 B`, answer: 'no_record', atWork: null, turn: null },
+  { from: 'M4', name: 'back to main after a side that ended; the prompt is lost', steps: `${A_DONE}; start c2 startup; U c2 T; S c2 T; E c2 T; S c1 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'M5', name: 'codex started again by hand', steps: `launch; ${A_DONE}; wait 5000; S c2 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'M5', name: 'the same, the one before died in the middle of A (2-3 R3 takes this one back)', steps: 'launch; start c1 startup; U c1 A; S c1 A; S c2 B; E c2 B', answer: 'open', atWork: null, turn: ['A', 4_000] },
+  { from: 'M6', name: '/review: the prompt is the child’s, the end the parent’s', steps: 'start c1 startup; U c1 C; S c1 C R; E c1 R; wait 60000', answer: 'no_record', atWork: null, turn: null },
+  { from: 'M7', name: 'a new conversation whose hooks are lost until its stop', steps: `${A_DONE}; S c2 B; stop c2 B`, answer: 'no_record', atWork: null, turn: null },
+  { from: 'M7', name: 'the same, sent from CommandMate, past 60 s', steps: `${A_DONE}; P; S c2 B; wait 60000`, answer: 'no_record', atWork: 'B', turn: null },
   // table-4839-pr2a-planB-v2.md, section 4
-  { from: 'L1', name: 'a side whose hooks are both lost', steps: `${A_DONE}; wait 10000`, answer: 'no_record', atWork: 'T' },
-  { from: 'L2', name: '/resume of a conversation older than the launch, both hooks lost', steps: `S c3 Z; E c3 Z; wait 86400000; launch; ${A_DONE}; S c3 B`, answer: 'no_record', atWork: 'B' },
-  { from: 'L3', name: 'one turn of a side longer than 30 minutes', steps: 'start side startup; U side T; wait 1800001', answer: 'no_record', atWork: 'T' },
-  { from: 'L4', name: 'the start is not written for 60 s after the send', steps: 'start c1 startup; P; U c1 A; wait 60000', answer: 'no_record', atWork: 'A' },
+  { from: 'L1', name: 'a side whose hooks are both lost', steps: `${A_DONE}; wait 10000`, answer: 'no_record', atWork: 'T', turn: null },
+  { from: 'L2', name: '/resume of a conversation older than the launch, both hooks lost', steps: `S c3 Z; E c3 Z; wait 86400000; launch; ${A_DONE}; S c3 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'L3', name: 'one turn of a side longer than 30 minutes', steps: 'start side startup; U side T; wait 1800001', answer: 'no_record', atWork: 'T', turn: null },
+  { from: 'L4', name: 'the start is not written for 60 s after the send', steps: 'start c1 startup; P; U c1 A; wait 60000', answer: 'no_record', atWork: 'A', turn: null },
   // The reviews of the version before (99e4d9683): late hooks
-  { from: 'claude-5 P2-2', name: 'a late stop after a relaunch', steps: `${A_DONE}; launch; stop c1 A`, answer: 'no_record', atWork: null },
-  { from: 'claude-5 P2-2', name: 'a late stop of c1 after a restart in c2', steps: 'start c1 startup; U c1 A; S c1 A; start c2 clear; S c2 B; E c2 B; restart; stop c1 A', answer: 'no_record', atWork: null },
-  { from: 'claude-14 P2-1', name: 'a late prompt of a process killed in the middle of A', steps: 'start c1 startup; U c1 A; S c1 A; launch; U c1 A; P', answer: 'no_record', atWork: null },
-  { from: 'claude-5 close P2-1', name: 'back in the retired c1 without its start', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; S c1 D; U c1 D`, answer: 'no_record', atWork: 'D' },
-  { from: 'claude-5 close P2-1', name: 'the same, sent from CommandMate', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; P; S c1 D; U c1 D`, answer: 'waiting', atWork: 'D' },
-  { from: 'codex P2-2', name: 'a late start of c1, of a compaction, during B', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; start c1 compact`, answer: 'open', atWork: 'B' },
-  { from: 'codex P2-2', name: 'a prompt of two launches ago during D', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; launch; start c3 startup; U c3 D; S c3 D; U c1 A`, answer: 'no_record', atWork: 'D' },
+  { from: 'claude-5 P2-2', name: 'a late stop after a relaunch', steps: `${A_DONE}; launch; stop c1 A`, answer: 'no_record', atWork: null, turn: null },
+  { from: 'claude-5 P2-2', name: 'a late stop of c1 after a restart in c2', steps: 'start c1 startup; U c1 A; S c1 A; start c2 clear; S c2 B; E c2 B; restart; stop c1 A', answer: 'no_record', atWork: null, turn: null },
+  { from: 'claude-14 P2-1', name: 'a late prompt of a process killed in the middle of A', steps: 'start c1 startup; U c1 A; S c1 A; launch; U c1 A; P', answer: 'no_record', atWork: null, turn: null },
+  { from: 'claude-5 close P2-1', name: 'back in the retired c1 without its start', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; S c1 D; U c1 D`, answer: 'no_record', atWork: 'D', turn: null },
+  { from: 'claude-5 close P2-1', name: 'the same, sent from CommandMate', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; P; S c1 D; U c1 D`, answer: 'waiting', atWork: 'D', turn: ['B', 8_000] },
+  { from: 'codex P2-2', name: 'a late start of c1, of a compaction, during B', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; start c1 compact`, answer: 'open', atWork: 'B', turn: ['B', 8_000] },
+  { from: 'codex P2-2', name: 'a prompt of two launches ago during D', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; launch; start c3 startup; U c3 D; S c3 D; U c1 A`, answer: 'open', atWork: 'D', turn: ['D', 13_000] },
   // … copies
-  { from: 'codex P2-3', name: 'a late copy of U(A) after U(B)', steps: `${A_DONE}; U c1 B; dup U c1 A`, answer: 'no_record', atWork: 'B' },
-  { from: 'codex P2-1', name: 'the history of A written again after a send', steps: `${A_DONE}; P; S c1 A; E c1 A`, answer: 'waiting', atWork: 'B' },
-  { from: 'codex P2-1', name: 'the start of A written again after a send', steps: 'start c1 startup; U c1 A; S c1 A; P; S c1 A; E c1 A', answer: 'waiting', atWork: 'B' },
-  { from: 'claude-14 P3-1', name: 'a copy that names no turn, after the one that does', steps: 'start c1 startup; U c1 A; dup U c1 -; S c1 A', answer: 'open', atWork: 'A' },
-  { from: 'claude-14 P3-1', name: 'and before it', steps: 'start c1 startup; U c1 -; dup U c1 A; S c1 A', answer: 'open', atWork: 'A' },
-  { from: 'P2-3 of the old relay', name: 'only a copy that names no turn', steps: 'start c1 startup; U c1 -; S c1 A', answer: 'no_record', atWork: 'A' },
+  { from: 'codex P2-3', name: 'a late copy of U(A) after U(B)', steps: `${A_DONE}; U c1 B; dup U c1 A`, answer: 'waiting', atWork: 'B', turn: ['A', 3_000] },
+  { from: 'codex P2-1', name: 'a fork: its record holds only the copy of A, written after the send', steps: `${A_DONE}; start c2 startup; P; copy c2 A`, answer: 'waiting', atWork: 'B', turn: ['A', 3_000] },
+  { from: 'codex P2-1', name: 'the start of A written again after a send', steps: 'start c1 startup; U c1 A; S c1 A; P; S c1 A; E c1 A', answer: 'waiting', atWork: 'B', turn: ['A', 3_000] },
+  { from: 'claude-14 P3-1', name: 'a copy that names no turn, after the one that does', steps: 'start c1 startup; U c1 A; dup U c1 -; S c1 A', answer: 'open', atWork: 'A', turn: ['A', 4_000] },
+  { from: 'claude-14 P3-1', name: 'and before it', steps: 'start c1 startup; U c1 -; dup U c1 A; S c1 A', answer: 'open', atWork: 'A', turn: ['A', 4_000] },
+  { from: 'P2-3 of the old relay', name: 'only a copy that names no turn', steps: 'start c1 startup; U c1 -; S c1 A', answer: 'no_record', atWork: 'A', turn: null },
   // … and a resume, which must still work
-  { from: 'claude-14 P2-1', name: 'a resume after a relaunch', steps: `${A_DONE}; launch; start c1 resume; U c1 B; S c1 B`, answer: 'open', atWork: 'B' },
-  { from: 'claude-5 close', name: 'a resume whose prompt came before its start', steps: `${A_DONE}; launch; U c1 B; start c1 resume; S c1 B`, answer: 'no_record', atWork: 'B' },
+  { from: 'claude-14 P2-1', name: 'a resume after a relaunch', steps: `${A_DONE}; launch; start c1 resume; U c1 B; S c1 B`, answer: 'open', atWork: 'B', turn: ['B', 8_000] },
+  { from: 'claude-5 close', name: 'a resume whose prompt came before its start', steps: `${A_DONE}; launch; U c1 B; start c1 resume; S c1 B`, answer: 'no_record', atWork: 'B', turn: null },
+];
+
+/** Hooks of the past that come late (return 1, codex P2-4): the seat and its prompt stay. */
+export const LATE_HOOKS: readonly Sequence[] = [
+  { from: 'startup', name: 'the start of the conversation a launch retired, during B', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; start c1 startup`, answer: 'open', atWork: 'B', turn: ['B', 8_000] },
+  { from: 'startup', name: 'the start of the conversation before /clear, during B', steps: `${A_DONE}; start c2 clear; U c2 B; S c2 B; start c1 startup`, answer: 'open', atWork: 'B', turn: ['B', 7_000] },
+  { from: 'startup', name: 'the same with D not seen yet: U(D) is kept', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; U c2 D; start c1 startup`, answer: 'waiting', atWork: 'D', turn: ['B', 8_000] },
+  { from: 'three launches', name: 'a prompt of the first, after a restart: the ledger knows it', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; launch; start c3 startup; U c3 D; S c3 D; restart; U c1 A`, answer: 'open', atWork: 'D', turn: ['D', 13_000] },
+  { from: 'copy', name: 'U(A) again after U(B), past the duplicate window', steps: `${A_DONE}; U c1 B; wait 9000; U c1 A`, answer: 'waiting', atWork: 'B', turn: ['A', 3_000] },
+  { from: 'copy', name: 'U(B) again does not put its 60 s off', steps: `${A_DONE}; U c1 B; wait 59000; dup U c1 B`, answer: 'no_record', atWork: 'B', turn: null },
+  { from: 'control', name: 'a resume of the first of three launches is taken', steps: `${A_DONE}; launch; start c2 startup; U c2 B; S c2 B; E c2 B; launch; start c1 resume; U c1 D; S c1 D`, answer: 'open', atWork: 'D', turn: ['D', 13_000] },
+  { from: 'control', name: 'so is one without a launch', steps: `${A_DONE}; start c2 clear; U c2 B; S c2 B; E c2 B; start c1 resume; U c1 D; S c1 D`, answer: 'open', atWork: 'D', turn: ['D', 11_000] },
 ];
 
 /** How many rows, by hand: a row that goes missing is seen. */
-export const SEQUENCE_COUNTS = { rows: 49, open: 6, waiting: 6, no_record: 37, atWork: 41 };
+export const SEQUENCE_COUNTS = { rows: 49, open: 8, waiting: 7, no_record: 34, atWork: 41 };
 
 // ---------------------------------------------------------------------------
 // Every order of two turns and a send, with hooks lost
@@ -454,35 +577,43 @@ export type SweepEvent = (typeof SWEEP_EVENTS)[number];
 /** Hooks that never arrive. */
 export const SWEEP_LOST: ReadonlyArray<readonly SweepEvent[]> = [[], ['UA'], ['UB'], ['UA', 'UB']];
 /** Marks the record does not show yet. */
-export const SWEEP_UNSEEN: ReadonlyArray<readonly SweepEvent[]> = [[], ['SB', 'EB']];
+export const SWEEP_UNSEEN: ReadonlyArray<readonly SweepEvent[]> = [[], ['SB', 'EB'], ['EB'], ['SA', 'EA'], ['EA']];
 /** Read right after the last event, and when even the last one is 60 s old. */
 export const SWEEP_AFTER = [0, 60_000] as const;
 
+export interface SweepReading {
+  answer: 'open' | 'waiting' | 'unknown' | 'closed';
+  /** The turn of the last start, and its place in the order. */
+  turnId: string;
+  place: number;
+}
+
 /** Section 2-2 as it is written, with all of its answers. `missing`: hooks lost and marks unseen. */
-export function section22(
-  order: readonly SweepEvent[],
-  missing: readonly SweepEvent[],
-  afterMs: number
-): 'open' | 'waiting' | 'unknown' | 'closed' {
-  const place = (event: SweepEvent): number => order.indexOf(event);
+export function section22(order: readonly SweepEvent[], missing: readonly SweepEvent[], afterMs: number): SweepReading {
+  /** Where the event stands, or -1 when it is missing. */
+  const place = (event: SweepEvent): number => (missing.includes(event) ? -1 : order.indexOf(event));
   const turns = [
-    { u: 'UA', start: place('SA'), end: place('EA') },
-    { u: 'UB', start: place('SB'), end: place('EB') },
-  ].filter((turn) => turn.u === 'UA' || !missing.includes('SB'));
+    { turnId: 'A', u: 'UA', start: place('SA'), end: place('EA') },
+    { turnId: 'B', u: 'UB', start: place('SB'), end: place('EB') },
+  ].filter((turn) => turn.start >= 0);
   const lastTurn = turns.reduce((a, b) => (a.start > b.start ? a : b));
-  if (lastTurn.end < lastTurn.start) return 'open';
+  const read = (answer: SweepReading['answer']) => ({ answer, turnId: lastTurn.turnId, place: lastTurn.start });
+  if (lastTurn.end < lastTurn.start) return read('open');
   const laterTurnEnded = (at: number) => turns.some((turn) => turn.start > at && turn.end > turn.start);
   const lastU = order.filter((event) => (event === 'UA' || event === 'UB') && !missing.includes(event)).pop();
   // The end of U's own turn settles it wherever it stands: a hook may arrive after it.
-  const uLeft = lastU !== undefined && !turns.some((turn) => turn.u === lastU) && !laterTurnEnded(place(lastU));
+  const uLeft = lastU !== undefined && !turns.some((turn) => turn.u === lastU && turn.end >= 0) && !laterTurnEnded(place(lastU));
   const pLeft = !laterTurnEnded(place('P'));
   const newest = Math.max(uLeft && lastU ? place(lastU) : -Infinity, pLeft ? place('P') : -Infinity);
-  if ((order.length - 1 - newest) * 1_000 + afterMs < 60_000) return 'waiting';
-  return uLeft ? 'unknown' : 'closed';
+  if ((order.length - 1 - newest) * 1_000 + afterMs < 60_000) return read('waiting');
+  return read(uLeft ? 'unknown' : 'closed');
 }
 
 /**
- * 7! orders × 4 × 2 × 2, and how section 2-2 divides them. PR-2a answers `no_record`
+ * 7! orders × 4 × 5 × 2, and how section 2-2 divides them. PR-2a answers `no_record`
  * for the last two, so they also say how often a "closed" was there to be given.
+ *
+ * What this sweep does not do, other rows do: two events of one second, a parent and
+ * its child, and copied starts are in the forms and the scenarios.
  */
-export const SWEEP_COUNTS = { rows: 80_640, open: 47_040, waiting: 10_794, unknown: 2_730, closed: 20_076 };
+export const SWEEP_COUNTS = { rows: 201_600, open: 134_400, waiting: 22_176, unknown: 6_888, closed: 38_136 };

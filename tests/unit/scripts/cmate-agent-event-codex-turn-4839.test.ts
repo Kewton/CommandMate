@@ -14,7 +14,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import Database from 'better-sqlite3';
 import { NextRequest } from 'next/server';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { upsertWorktree } from '@/lib/db';
@@ -96,25 +96,224 @@ const PAYLOADS = {
 } as const;
 type PayloadName = keyof typeof PAYLOADS;
 
-/** What followed `"cwd":"/tmp/wt"` before this Issue, copied from the old relay's output (the same for all six tools). */
-const DETAIL: Record<(typeof EVENTS)[number], string> = {
-  stop: '',
-  notification: ',"detail":"idle"',
-  session_start: ',"detail":"startup"',
-  user_prompt_submit: '',
-  session_end: ',"detail":"exit"',
-  pre_tool_use: ',"detail":"Bash"',
-  post_tool_use: ',"detail":"Bash"',
-};
-const SESSION: Record<PayloadName, string> = {
-  both: ',"sessionId":"s-1"',
-  'turn_id only': ',"sessionId":"t-1"',
-  neither: ',"sessionId":"s-1"',
-  null: ',"sessionId":"s-1"',
-  'no session_id': ',"sessionId":"t-1"',
-};
-const oldBody = (tool: string, event: (typeof EVENTS)[number], payload: PayloadName): string =>
-  `{"tool":"${tool}","event":"${event}","cwd":"/tmp/wt"${SESSION[payload]}${payload === 'turn_id only' ? '' : DETAIL[event]}}`;
+/**
+ * What the relay of develop 44f303920 — before this Issue — posted for each cell, run as
+ * it was: by tool, then event, then payload, in the orders above.
+ */
+const OLD_BODIES = `
+{"tool":"claude","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"claude","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"claude","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"claude","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"claude","event":"notification","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"claude","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"claude","event":"notification","cwd":"/tmp/wt","sessionId":"t-1","detail":"idle"}
+{"tool":"claude","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"claude","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"claude","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"claude","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1","detail":"startup"}
+{"tool":"claude","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"claude","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"claude","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"claude","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"claude","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"claude","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"claude","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1","detail":"exit"}
+{"tool":"claude","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"claude","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"claude","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"claude","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"claude","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"claude","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"claude","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"claude","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"claude","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"codex","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"codex","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"codex","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"codex","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"codex","event":"notification","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"codex","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"codex","event":"notification","cwd":"/tmp/wt","sessionId":"t-1","detail":"idle"}
+{"tool":"codex","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"codex","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"codex","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"codex","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1","detail":"startup"}
+{"tool":"codex","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"codex","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"codex","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"codex","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"codex","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"codex","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"codex","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1","detail":"exit"}
+{"tool":"codex","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"codex","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"codex","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"codex","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"codex","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"codex","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"codex","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"codex","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"codex","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"copilot","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"copilot","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"copilot","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"copilot","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"copilot","event":"notification","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"copilot","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"copilot","event":"notification","cwd":"/tmp/wt","sessionId":"t-1","detail":"idle"}
+{"tool":"copilot","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"copilot","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"copilot","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"copilot","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1","detail":"startup"}
+{"tool":"copilot","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"copilot","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"copilot","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"copilot","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"copilot","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"copilot","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"copilot","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1","detail":"exit"}
+{"tool":"copilot","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"copilot","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"copilot","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"copilot","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"copilot","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"copilot","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"copilot","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"copilot","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"copilot","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"gemini","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"gemini","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"gemini","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"gemini","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"gemini","event":"notification","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"gemini","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"gemini","event":"notification","cwd":"/tmp/wt","sessionId":"t-1","detail":"idle"}
+{"tool":"gemini","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"gemini","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"gemini","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"gemini","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1","detail":"startup"}
+{"tool":"gemini","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"gemini","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"gemini","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"gemini","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"gemini","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"gemini","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"gemini","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1","detail":"exit"}
+{"tool":"gemini","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"gemini","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"gemini","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"gemini","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"gemini","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"gemini","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"gemini","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"gemini","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"gemini","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"antigravity","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"antigravity","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"antigravity","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"antigravity","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"antigravity","event":"notification","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"antigravity","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"antigravity","event":"notification","cwd":"/tmp/wt","sessionId":"t-1","detail":"idle"}
+{"tool":"antigravity","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"antigravity","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"antigravity","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"antigravity","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1","detail":"startup"}
+{"tool":"antigravity","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"antigravity","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"antigravity","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"antigravity","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"antigravity","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"antigravity","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"antigravity","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1","detail":"exit"}
+{"tool":"antigravity","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"antigravity","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"antigravity","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"antigravity","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"antigravity","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"antigravity","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"antigravity","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"antigravity","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"antigravity","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"command-code","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"command-code","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"command-code","event":"stop","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"command-code","event":"stop","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"command-code","event":"notification","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"command-code","event":"notification","cwd":"/tmp/wt","sessionId":"s-1","detail":"idle"}
+{"tool":"command-code","event":"notification","cwd":"/tmp/wt","sessionId":"t-1","detail":"idle"}
+{"tool":"command-code","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"command-code","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"command-code","event":"session_start","cwd":"/tmp/wt","sessionId":"s-1","detail":"startup"}
+{"tool":"command-code","event":"session_start","cwd":"/tmp/wt","sessionId":"t-1","detail":"startup"}
+{"tool":"command-code","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"command-code","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"command-code","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"s-1"}
+{"tool":"command-code","event":"user_prompt_submit","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"command-code","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"command-code","event":"session_end","cwd":"/tmp/wt","sessionId":"s-1","detail":"exit"}
+{"tool":"command-code","event":"session_end","cwd":"/tmp/wt","sessionId":"t-1","detail":"exit"}
+{"tool":"command-code","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"command-code","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"command-code","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"command-code","event":"pre_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+{"tool":"command-code","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"command-code","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1"}
+{"tool":"command-code","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"command-code","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"s-1","detail":"Bash"}
+{"tool":"command-code","event":"post_tool_use","cwd":"/tmp/wt","sessionId":"t-1","detail":"Bash"}
+`
+  .trim()
+  .split('\n');
 
 /** The six bodies that change, in full. */
 const CHANGED: Record<string, string> = {
@@ -133,16 +332,18 @@ describe('[#4839 9o] 210 bodies', () => {
   it.each(TOOLS)(
     '%s: 35 bodies are what they were, but for codex’s six',
     async (tool) => {
+      expect(OLD_BODIES).toHaveLength(210);
+      const old = OLD_BODIES.slice(TOOLS.indexOf(tool) * 35);
       const cells = EVENTS.flatMap((event) => (Object.keys(PAYLOADS) as PayloadName[]).map((payload) => ({ event, payload })));
       const bodies: Record<string, string> = {};
       const expected: Record<string, string> = {};
       // Five at a time: the machine is shared.
       for (let at = 0; at < cells.length; at += 5) {
         await Promise.all(
-          cells.slice(at, at + 5).map(async ({ event, payload }) => {
+          cells.slice(at, at + 5).map(async ({ event, payload }, index) => {
             const name = `${tool} ${event} ${payload}`;
             bodies[name] = await relay(tool, event, JSON.stringify(PAYLOADS[payload]));
-            expected[name] = CHANGED[name] ?? oldBody(tool, event, payload);
+            expected[name] = CHANGED[name] ?? old[at + index];
           })
         );
       }
@@ -166,36 +367,68 @@ describe('[#4839 9o] from codex’s payload to the seat', () => {
     clearAgentStopEvents();
     discardAgentEventState(WT, 'codex', 'codex-2');
     resetCodexTurnBindings();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
   });
+  afterEach(() => vi.useRealTimers());
 
-  async function deliver(event: string, payload: object, named = true): Promise<void> {
+  const NOW = 1_800_000_000_000;
+  const EMPTY = { conversationId: null, launchedAt: null, prompt: null, stop: null, inputAt: null };
+
+  /** The n-th hook arrives n minutes after the beginning. Answers with the body the relay sent. */
+  async function deliver(event: string, payload: object, named = true): Promise<string> {
+    vi.setSystemTime(Date.now() + 60_000);
     const extra = ['--cwd', dir, ...(named ? ['--worktree-id', WT, '--instance-id', 'codex-2'] : [])];
     const body = await relay('codex', event, JSON.stringify(payload), extra);
     const response = await POST(new NextRequest('http://localhost/api/hooks/agent-event', { method: 'POST', body }));
     expect([response.status, await response.json()]).toEqual([202, { accepted: true }]);
+    return body;
   }
   const seat = () => resolveCodexTurnBinding({ worktreeId: WT, instanceId: 'codex-2' });
 
   it('U and the stop carry their turn; a subagent’s prompt is not U', async () => {
     await deliver('user_prompt_submit', { session_id: 's-1', turn_id: 't-1', prompt: REST.prompt });
-    expect(seat()).toMatchObject({ conversationId: 's-1', prompt: { turnId: 't-1' }, stop: null });
+    const prompt = { turnId: 't-1', at: NOW + 60_000 };
+    expect(seat()).toEqual({ ...EMPTY, conversationId: 's-1', prompt });
     await deliver('user_prompt_submit', { session_id: 's-1', turn_id: 't-child', agent_id: 'a-1', prompt: 'x' });
-    expect(seat().prompt?.turnId).toBe('t-1');
+    expect(seat()).toEqual({ ...EMPTY, conversationId: 's-1', prompt });
     await deliver('stop', { session_id: 's-1', turn_id: 't-1' });
-    expect(seat()).toMatchObject({ prompt: { turnId: 't-1' }, stop: { turnId: 't-1' } });
+    expect(seat()).toEqual({ ...EMPTY, conversationId: 's-1', prompt, stop: { turnId: 't-1', at: NOW + 180_000 } });
   }, 30_000);
 
   it('words inside the prompt are not the turn, nor a subagent’s mark', async () => {
     await deliver('user_prompt_submit', { session_id: 's-1', prompt: `${REST.prompt} \\` });
-    expect(seat().prompt).toMatchObject({ turnId: null });
+    expect(seat()).toEqual({ ...EMPTY, conversationId: 's-1', prompt: { turnId: null, at: NOW + 60_000 } });
     await deliver('user_prompt_submit', { session_id: 's-1', turn_id: 't-2', prompt: 'line\n"turn_id":"FAKE"\\' });
-    expect(seat().prompt?.turnId).toBe('t-2');
+    expect(seat()).toEqual({ ...EMPTY, conversationId: 's-1', prompt: { turnId: 't-2', at: NOW + 120_000 } });
   }, 30_000);
 
   it('a hook that names no instance leaves the seat alone', async () => {
     await deliver('user_prompt_submit', { session_id: 's-9', turn_id: 't-9' }, false);
     expect(getLastAgentEvent(WT, 'codex')?.sessionId).toBe('s-9');
-    expect(seat()).toMatchObject({ conversationId: null, prompt: null });
-    expect(resolveCodexTurnBinding({ worktreeId: WT })).toMatchObject({ conversationId: null, prompt: null });
+    expect(seat()).toEqual(EMPTY);
+    expect(resolveCodexTurnBinding({ worktreeId: WT })).toEqual(EMPTY);
+  }, 30_000);
+
+  // Values codex does not write: the body stays JSON, and the receiver takes the turn as not named.
+  it.each([
+    ['a quote and a backslash', 't"1\\2', ',"turnId":"t\\\\"'],
+    ['a line break', 't\n1', ',"turnId":"t\\\\n1"'],
+    ['129 characters', 'x'.repeat(129), `,"turnId":"${'x'.repeat(129)}"`],
+    ['a number', 7, ''],
+  ])('a turn id with %s is none', async (_name, turnId, sent) => {
+    const target = `"cwd":"${dir}","sessionId":"s-1","worktreeId":"${WT}","instanceId":"codex-2"`;
+    expect(await deliver('user_prompt_submit', { session_id: 's-1', turn_id: turnId })).toBe(
+      `{"tool":"codex","event":"user_prompt_submit",${target}${sent}}`
+    );
+    expect(await deliver('stop', { session_id: 's-1', turn_id: turnId })).toBe(
+      `{"tool":"codex","event":"stop",${target}${sent}}`
+    );
+    expect(seat()).toEqual({
+      ...EMPTY,
+      conversationId: 's-1',
+      prompt: { turnId: null, at: NOW + 60_000 },
+      stop: { turnId: null, at: NOW + 120_000 },
+    });
   }, 30_000);
 });
