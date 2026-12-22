@@ -17,6 +17,9 @@
  *   - an `ok` is written only right after a look at HEAD: wherever HEAD moved between the last step and the
  *     line, there is no line, a reason is said and the exit is 1. A failed or a held precheck needs no such
  *     look: its line is written as ever, exit 1 / 3;
+ *   - HEAD is looked at after each step wait, after each lock wait, after the last step and right before the
+ *     line. Once one look saw another HEAD, no `ok` is written, though HEAD came back since: what ran in
+ *     between was the other HEAD's. A move and return between two looks is not seen, and is no row here;
  *   - the inner wait counts another precheck by its vitest child, not by itself;
  *   - the inner wait ends at 5400 s, the budget of the lock wait, not before: the vitest steps are then
  *     `held`, not run, and the exit is 3.
@@ -143,5 +146,27 @@ export function recordOracle(row: Record<string, unknown>): RecordObservation {
   if (result === 'fail') return { recorded: 'fail', exit: 1, saidHeadMoved: false };
   if (result === 'held') return { recorded: 'skip', exit: 3, saidHeadMoved: false };
   if (row.point === 'never') return { recorded: 'ok', exit: 0, saidHeadMoved: false };
+  return { recorded: null, exit: 1, saidHeadMoved: true };
+}
+
+/**
+ * Where HEAD goes away and where it is back, in the order the precheck passes them. Between a place to leave
+ * at and any later one there is a look: a wait and a lock are looked after, and so is the last step's run.
+ */
+const AWAY_PLACES = ['related wait', 'related lock', 'tests wait', 'tests lock', 'tests run'] as const;
+export type AwayPlace = (typeof AWAY_PLACES)[number];
+export type BackPlace = AwayPlace | RecordPoint;
+
+/** Every pair of them: HEAD leaves at `away` and is back at `back`. */
+export const ROUND_TRIPS: Record<string, { away: AwayPlace; back: BackPlace }> = Object.fromEntries(
+  AWAY_PLACES.flatMap((away, i) =>
+    [...AWAY_PLACES.slice(i + 1), ...RECORD_POINTS.slice(RECORD_POINTS.indexOf('before the end manifest is taken'))].map(
+      (back) => [`${away} -> ${back}`, { away, back }]
+    )
+  )
+);
+
+export function roundTripOracle(row: Record<string, unknown>): RecordObservation {
+  if (row.trip === 'never') return { recorded: 'ok', exit: 0, saidHeadMoved: false };
   return { recorded: null, exit: 1, saidHeadMoved: true };
 }

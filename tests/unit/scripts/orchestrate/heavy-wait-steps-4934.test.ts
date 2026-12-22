@@ -29,6 +29,7 @@ import * as precheckModule from '../../../../scripts/orchestrate/precheck.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergePrMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as mergeTrainMain } from '../../../../scripts/orchestrate/merge-train.mjs';
 import {
+  type AwayPlace,
   type BudgetObservation,
   type Caller,
   type HeadMove,
@@ -42,11 +43,13 @@ import {
   type Sight,
   type StepEvent,
   RECORD_POINTS,
+  ROUND_TRIPS,
   budgetOracle,
   headMoveOracle,
   heavyStepsOracle,
   peersOracle,
   recordOracle,
+  roundTripOracle,
 } from './heavy-wait-steps-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -151,7 +154,7 @@ function observe(events: StepEvent[], runDir: string, issues: string): HeavyStep
 
 // --- alone and merge-pr: git is the fake ------------------------------------
 
-function fakeCall(caller: Caller, related: Related, named: number, hooks: (setHead: (sha: string) => void) => Hooks = () => ({})) {
+function fakeCall(caller: Caller, related: Related, named: number, hooks: (setHead: (sha: string) => void, headNow: () => string) => Hooks = () => ({})) {
   const issues = '3477';
   const runDir = path.join(tmp, 'runs', '2026-12-22');
   const worktree = path.join(tmp, 'wt');
@@ -159,7 +162,7 @@ function fakeCall(caller: Caller, related: Related, named: number, hooks: (setHe
   fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', 'issue-3477.md'), '追記なし\n');
   const rec = recorder(hooks((sha) => {
     fake.state.head = sha;
-  }));
+  }, () => fake.state.head));
   const fake = fakeGit({
     checks: [LAST_REQUIRED_CHECKS.map((name) => ({ name, bucket: 'pass' }))],
     changed: ['docs/x.md', 'changelog.d/3477.md', ...sourceFiles(related)],
@@ -368,6 +371,8 @@ defineTableTest<HeadMoveObservation>({
   },
 });
 
+/** A HEAD no fake gives by itself (the one a refresh makes may be HEAD_B). */
+const ELSEWHERE = 'e'.repeat(40);
 const SELF = 100;
 const OWN_ROWS = '  90     1 node node /w/a/scripts/orchestrate/merge-pr.mjs --issue 1\n 100    90 node node /w/a/scripts/orchestrate/merge-pr.mjs --issue 1\n';
 const OTHER_ROWS: Record<OtherRun, string> = {
@@ -545,6 +550,99 @@ defineTableTest<RecordObservation>({
       recorded: writtenPrechecks(r.runDir, r.issues).at(-1)?.result ?? null,
       exit: r.code,
       saidHeadMoved: r.errors.some((line) => line.includes('HEAD moved')),
+    };
+  },
+});
+
+/** The event that is one of the places before the last step's end. */
+function isPlace(place: AwayPlace, event: StepEvent, events: StepEvent[]): boolean {
+  if (place === 'related lock') return event === 'lock' && !events.includes('vitest related');
+  return movesAt(place, event, events);
+}
+
+defineTableTest<RecordObservation>({
+  name: 'a HEAD that was seen elsewhere and came back leaves no ok (#4934, the flag that stays)',
+  axes: {
+    trip: { values: ['never', ...Object.keys(ROUND_TRIPS)], neutral: 'never' },
+    caller: {
+      values: ['alone', 'merge-pr', 'merge-pr-refresh', 'merge-train'],
+      neutral: 'alone',
+      alike: ['merge-pr', 'merge-pr-refresh', 'merge-train'].map((value) => ({ value, reason: 'the looks and the flag are the precheck\'s own, whoever runs it' })),
+    },
+  },
+  exclude: [
+    {
+      when: (row) => row.caller === 'alone' && String(row.trip).includes('related lock'),
+      reason: 'a narrow related takes no lock in a precheck run by itself, so there is no such place',
+    },
+    {
+      when: (row) => row.caller === 'merge-train' && row.trip === 'never',
+      reason: 'a train whose precheck passes goes on to its push and its CI, which this file does not play',
+    },
+    {
+      when: (row) => row.caller === 'merge-train' && !String(row.trip).startsWith('tests run'),
+      reason: 'real git, most of a second a row: the earlier places are merge-pr\'s rows, whose precheck is given the same waits and locks',
+    },
+  ],
+  oracle: roundTripOracle,
+  run: (row) => {
+    const trip = row.trip === 'never' ? null : ROUND_TRIPS[row.trip as string];
+    const seen = { away: false, back: false };
+    const hooksFor = (leave: () => void, comeBack: () => void): Hooks => {
+      const goBack = () => {
+        seen.back = true;
+        comeBack();
+      };
+      const endsAt = trip && RECORD_POINTS.includes(trip.back as RecordPoint) ? (trip.back as RecordPoint) : 'never';
+      const at = moveAt(endsAt, goBack);
+      return {
+        changelog: 0,
+        onLog: at.onLog,
+        onNow: at.onNow,
+        on: (event, events) => {
+          if (!trip) return;
+          if (!seen.away && isPlace(trip.away, event, events)) {
+            seen.away = true;
+            leave();
+          } else if (seen.away && !seen.back && endsAt === 'never' && isPlace(trip.back as AwayPlace, event, events)) {
+            goBack();
+          }
+        },
+      };
+    };
+    let trainHead: string | null = null;
+    const r =
+      row.caller === 'merge-train'
+        ? trainCall('narrow', 0, {
+            ...hooksFor(
+              () => {
+                trainHead = HEAD_B;
+              },
+              () => {
+                trainHead = null;
+              }
+            ),
+            headOfTrain: () => trainHead,
+          })
+        : fakeCall(row.caller as Caller, 'narrow', 0, (setHead, headNow) => {
+            let own = '';
+            return hooksFor(
+              () => {
+                own = headNow();
+                setHead(ELSEWHERE);
+              },
+              () => setHead(own)
+            );
+          });
+    if (trip && !seen.away) throw new Error(`HEAD never left: the precheck did not pass "${trip.away}"`);
+    // Seen in a wait or a lock, the precheck stops at once; seen after the last step, it goes on to its end.
+    if (trip?.away === 'tests run' && !seen.back) throw new Error(`HEAD never came back: the precheck did not pass "${trip.back}"`);
+    const other = row.caller === 'merge-train' ? HEAD_B : ELSEWHERE;
+    return {
+      recorded: writtenPrechecks(r.runDir, r.issues).at(-1)?.result ?? null,
+      exit: r.code,
+      // The HEAD it names is the one it saw, not the one it is back on.
+      saidHeadMoved: r.errors.some((line) => line.includes('HEAD moved') && line.includes(`to ${other.slice(0, 7)}`)),
     };
   },
 });
