@@ -13,7 +13,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fileMark, runWithProgress, treeMark, waitForAllProgress, waitForProgress, type Peer } from '@tests/helpers/progress-wait';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 
-/** A clock that only `sleep` moves; `at` runs once when the clock passes its time. */
+const STALL = REAL_SHELL_SUBPROCESS_TIMEOUT_MS;
+
+/**
+ * A clock that only `sleep` moves; `at` runs once when the clock passes its time. A wait that never ends is an error
+ * here: its turns are microtasks, so the budget of the `it` could not stop it.
+ */
 function fakeClock(at: Record<number, () => void> = {}) {
   let t = 0;
   const pending = Object.entries(at).map(([ms, run]) => ({ ms: Number(ms), run }));
@@ -21,6 +26,7 @@ function fakeClock(at: Record<number, () => void> = {}) {
     now: () => t,
     sleep: async (ms: number) => {
       t += ms;
+      if (t > STALL * 10) throw new Error('the wait never ended');
       for (const item of pending.filter((p) => p.ms <= t)) {
         pending.splice(pending.indexOf(item), 1);
         item.run();
@@ -33,7 +39,6 @@ function fakePeer(state: { ended: string | null; stderr: string }): Peer {
   return { label: 'the supervisor', pid: undefined, ended: () => state.ended, stderr: () => state.stderr };
 }
 
-const STALL = REAL_SHELL_SUBPROCESS_TIMEOUT_MS;
 /** Above the stall length, so a stall is what speaks first. */
 const TIMEOUT = REAL_SHELL_TEST_TIMEOUT_MS;
 
@@ -199,8 +204,9 @@ describe('runWithProgress (Issue #4949)', () => {
 
   it('a run longer than the stall length passes while its files move', async () => {
     // The child makes 1..4 and waits for the answer to each, so every move is seen however slow the machine is; the
-    // clock goes on by almost a stall length at each.
+    // clock goes on by almost a stall length at each. The answer is given one look later, a look at which nothing moved.
     let t = 0;
+    let seen = 0;
     let answered = 0;
     const res = await runWithProgress('/bin/sh', ['-c', 'for i in 1 2 3 4; do : > "$0/$i"; while [ ! -e "$0/$i.go" ]; do sleep 0.05; done; done', dir], {
       label: 'moving',
@@ -208,10 +214,12 @@ describe('runWithProgress (Issue #4949)', () => {
       now: () => t,
       marks: () => {
         const tree = treeMark(dir);
-        if (fs.existsSync(path.join(dir, String(answered + 1)))) {
-          answered += 1;
-          t += STALL - 1_000;
+        if (seen > answered) {
+          answered = seen;
           fs.writeFileSync(path.join(dir, `${answered}.go`), '');
+        } else if (fs.existsSync(path.join(dir, String(answered + 1)))) {
+          seen = answered + 1;
+          t += STALL - 1_000;
         }
         return { tree };
       },
