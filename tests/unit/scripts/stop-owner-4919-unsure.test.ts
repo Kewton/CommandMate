@@ -18,6 +18,7 @@ import {
   freePort,
   makeBox,
   mutate,
+  pidAlive,
   pidFileOf,
   runIn,
   sentTo,
@@ -109,6 +110,89 @@ describe.skipIf(SKIP)('Issue #4919: no start on a machine without lsof', () => {
     withoutLsof(box);
     expect((await runIn(box, `./scripts/${script}`, { port: await freePort() })).code).toBe(1);
     expect(callsOf(box)).toEqual([]);
+  });
+});
+
+/** `no lsof`, or how a look at the port fails. */
+const BLIND = ['no lsof', 'port/message', 'port/silent', 'port/warning'];
+const blind = (box: Box, how: string): Record<string, string> => {
+  if (how !== 'no lsof') return { FAIL_PORTS: how };
+  withoutLsof(box);
+  return {};
+};
+const NOT_KNOWN = /^WARNING: .*who listens on port \d+ is not known for sure/m;
+
+describe.skipIf(SKIP)('Issue #4919: what only reports or starts warns, and takes nothing away', () => {
+  it.each(BLIND)('the lookup itself: returns 0, with a warning (%s)', async (how) => {
+    const box = makeBox();
+    const env = blind(box, how);
+    const result = await runIn(box, 'source scripts/lib/port-pids.sh; find_listen_pids_by_port "$CM_PORT"', { port: await freePort(), env });
+    expect(result).toMatchObject({ code: 0, stdout: '' });
+    expect(result.stderr).toMatch(NOT_KNOWN);
+  });
+
+  it.each(BLIND)('start.sh --daemon tries to start, and leaves who is there alone (%s)', async (how) => {
+    const box = makeBox();
+    const { pid, port } = await start(box, 'ours', { cwd: box.here, listen: 0 });
+    const env = blind(box, how);
+    const result = await runIn(box, './scripts/start.sh --daemon', { port, env });
+    expect(result.stderr).toMatch(NOT_KNOWN);
+    // With a warning lsof still names the listener, and that is enough not to start.
+    expect(callsOf(box)).toEqual(how === 'port/warning' ? [] : ['npm start']);
+    expect(result.code).toBe(1);
+    expect(sentTo(box)).toEqual([]);
+    expect(pidAlive(pid)).toBe(true);
+  });
+
+  it.each(BLIND)('start.sh --daemon keeps the PID file of a server that runs (%s)', async (how) => {
+    const box = makeBox();
+    const { port } = await SCENES['1 ours on P, named by the file'](box);
+    const before = fileOf(box);
+    const env = { ...blind(box, how), CM_STOP_GRACE_SECONDS: '1' };
+    expect((await runIn(box, './scripts/start.sh --daemon', { port, env })).code).toBe(1);
+    expect(callsOf(box)).toEqual([]);
+    expect(sentTo(box)).toEqual([]);
+    expect(fileOf(box)).toBe(before);
+  });
+
+  it.each(BLIND)('status.sh only reports (%s)', async (how) => {
+    const box = makeBox();
+    const { port } = await SCENES['8 nobody on P, the file names ours on no port'](box);
+    const before = fileOf(box);
+    const result = await runIn(box, './scripts/status.sh', { port, env: blind(box, how) });
+    expect(result.stderr).toMatch(NOT_KNOWN);
+    expect(callsOf(box)).toEqual([]);
+    expect(sentTo(box)).toEqual([]);
+    expect(fileOf(box)).toBe(before);
+  });
+});
+
+// The build replaces the .next that a server of this checkout may be using. check-live-checkout.sh knows a
+// production server without the port; a development server is only seen on it.
+describe.skipIf(SKIP)('Issue #4919: no build over a port that could not be looked at', () => {
+  it.each(BLIND)('build-and-start.sh --daemon stops before the build (%s)', async (how) => {
+    const box = makeBox();
+    const { pid, port } = await start(box, 'ours', { cwd: box.here, listen: 0 });
+    const result = await runIn(box, './scripts/build-and-start.sh --daemon', { port, env: blind(box, how) });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('ERROR: Nothing was built');
+    expect(callsOf(box)).toEqual(['npm run db:init']);
+    expect(sentTo(box)).toEqual([]);
+    expect(pidAlive(pid)).toBe(true);
+  });
+
+  it('control: nobody on the port, and the build and the start follow', async () => {
+    const box = makeBox();
+    await runIn(box, './scripts/build-and-start.sh --daemon', { port: await freePort() });
+    expect(callsOf(box)).toEqual(['npm run db:init', 'npm run build:all', 'npm start']);
+  });
+
+  it('mutation: taken for free, it is built over', async () => {
+    const box = makeBox();
+    mutate(box, 'build-and-start.sh', 'LISTEN_LOOKUP_STRICT=1', ':');
+    const { port } = await start(box, 'ours', { cwd: box.here, listen: 0 });
+    await runIn(box, './scripts/build-and-start.sh --daemon', { port, env: blind(box, 'no lsof') });
+    expect(callsOf(box)).toContain('npm run build:all');
   });
 });
 
@@ -214,6 +298,7 @@ describe.skipIf(SKIP)('Issue #4919: the way by hand in the documents', () => {
     expect(section.startsWith(heading)).toBe(true);
     expect(section).toContain('ss -ltnp');
     expect(section).toContain(warning);
+    for (const script of ['start.sh', 'status.sh', 'build-and-start.sh']) expect(section).toContain(script);
     const helper = fs.readFileSync(path.join(REPO_ROOT, 'scripts/lib/port-pids.sh'), 'utf8');
     expect(helper).toContain(rel);
     expect(helper).toContain(heading.replace('### ', ''));
