@@ -69,7 +69,7 @@
  *
  * Exit code: 0 ok (or reused), 1 a step failed, or HEAD was seen elsewhere —
  * after a wait before a step, after the last step, or when an ok was to be
- * recorded — even if it came back since (nothing is recorded: an ok would belong
+ * recorded — or could not be read there, even if it came back since (nothing is recorded: an ok would belong
  * to neither HEAD, #4934; headFlag, recordResult) —, 2 usage
  * error or a dirty tree (the result would not belong to HEAD), 3 held: a heavy
  * step could not take cpu.heavy within HEAVY_LOCK_TIMEOUT_SEC — or, inside
@@ -682,33 +682,42 @@ function git(run, worktree, args) {
 }
 
 /**
- * The flag of one run (Issue #4934): give it each HEAD read, and it answers the first one that was not
- * `head`, or null while there was none. It never goes back to null: a HEAD that came back does not undo
- * the steps that ran on the other one. A move and return between two reads is not seen.
+ * The flag of one run (Issue #4934): give it each read of HEAD, and it answers why no `ok` may be written,
+ * or null while every read was `head`. A read that fails raises it as another HEAD does, and is not thrown:
+ * a failed or held precheck still has its line to write. It keeps the first reason and never goes back to
+ * null: a HEAD that came back does not undo the steps that ran on the other one. A move and return between
+ * two reads is not seen.
  *
- * @returns {(current: string) => string | null}
+ * @returns {(read: () => string) => string | null}
  */
 function headFlag(head) {
-  let movedTo = null;
-  return (current) => {
-    if (movedTo === null && current !== head) movedTo = current;
-    return movedTo;
+  let reason = null;
+  return (read) => {
+    let seen = null;
+    try {
+      const current = read().trim();
+      if (current !== head) seen = `HEAD moved from ${head.slice(0, 7)} to ${current.slice(0, 7)}`;
+    } catch (err) {
+      seen = `HEAD could not be read (${err instanceof Error ? err.message : String(err)})`;
+    }
+    reason ??= seen;
+    return reason;
   };
 }
 
 /**
  * Write the precheck's line, the only place that does (Issue #4934). An `ok` is written only right after
- * HEAD is read here, is still `record.head`, and was never seen elsewhere in this run (`seenHead`, the
+ * HEAD is read here, is still `record.head`, and was so at every look of this run (`seenHead`, the
  * run's {@link headFlag}): it is what a later precheck reuses and merge-pr merges on, and the end
  * manifest names no HEAD. The look is in here, with nothing between it and the write, so that
  * no caller can leave it out or put work after it. A failed or held line passes as it is: it lets nothing through.
  *
- * @returns {{ file: string } | { movedTo: string }} `movedTo`: nothing was written
+ * @returns {{ file: string } | { refused: string }} `refused`: nothing was written, and why
  */
 function recordResult({ run, worktree, runDir, issues, seenHead }, record, at) {
   if (record.result === 'ok') {
-    const movedTo = seenHead(git(run, worktree, ['rev-parse', 'HEAD']).trim());
-    if (movedTo !== null) return { movedTo };
+    const refused = seenHead(() => git(run, worktree, ['rev-parse', 'HEAD']));
+    if (refused !== null) return { refused };
   }
   return { file: appendRecord(runDir, issues, record, at).file };
 }
@@ -906,9 +915,9 @@ export function main(argv, deps = {}) {
     // HEAD's. merge-pr looks again after its own wait; this is for the ones here, so that the step does not
     // run. What keeps a moved HEAD out of the record is recordResult: its own look, and the flag these raise.
     const seenHead = headFlag(head);
-    const lookAtHead = () => seenHead(git(run, o.worktree, ['rev-parse', 'HEAD']).trim());
-    const stopMoved = (current) => {
-      const line = `HEAD moved from ${short} to ${current.slice(0, 7)} during the precheck — stopped, nothing recorded; run the precheck again`;
+    const lookAtHead = () => seenHead(() => git(run, o.worktree, ['rev-parse', 'HEAD']));
+    const stopMoved = (why) => {
+      const line = `${why} during the precheck — stopped, nothing recorded; run the precheck again`;
       fs.appendFileSync(logFile, `\n## ${line}\n`);
       error(`precheck ${name}: ${line}`);
       return 1;
@@ -965,8 +974,8 @@ export function main(argv, deps = {}) {
           hold(step);
           continue;
         }
-        const movedTo = lookAtHead();
-        if (movedTo !== null) return stopMoved(movedTo);
+        const moved = lookAtHead();
+        if (moved !== null) return stopMoved(moved);
       }
       const lock = heavy ? acquireHeavyLock(HEAVY_LOCK_TIMEOUT_SEC * 1000) : null;
       let waitNote = '';
@@ -984,8 +993,8 @@ export function main(argv, deps = {}) {
       const t0 = Date.now();
       let out;
       try {
-        const movedTo = lock ? lookAtHead() : null;
-        if (movedTo !== null) return stopMoved(movedTo);
+        const moved = lock ? lookAtHead() : null;
+        if (moved !== null) return stopMoved(moved);
         out = run(cmd, args, { cwd: o.worktree });
       } finally {
         lock?.release();
@@ -1037,7 +1046,7 @@ export function main(argv, deps = {}) {
       },
       now()
     );
-    if ('movedTo' in recorded) return stopMoved(recorded.movedTo);
+    if ('refused' in recorded) return stopMoved(recorded.refused);
     log(`precheck ${name} ${short} ${result}: ${note}`);
     if (result === 'skip') {
       log(`  undecided: ${othersRan ? heldBy : `${HEAVY_MUTEX} was not free within ${HEAVY_LOCK_TIMEOUT_SEC}s`} — not a test failure; run the precheck again (exit ${EXIT_HELD})`);
