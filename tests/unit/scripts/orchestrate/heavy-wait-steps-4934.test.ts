@@ -9,8 +9,11 @@
  *
  * The precheck, merge-pr and merge-train are the real `main`s; the wait, cpu.heavy, vitest, tsc and gh are
  * fakes (no `ps` is read: inside vitest a real wait would never end). `git` is ./pr-fake.ts, and for
- * merge-train real repositories under os.tmpdir(), removed after each test. The changelog step is made to
- * fail, so that every caller stops after its precheck: nothing is pushed.
+ * merge-train real repositories under os.tmpdir(), removed after each test. In the first table the changelog
+ * step is made to fail, so that every caller stops after its precheck: nothing is pushed.
+ *
+ * The other tables hold what the review of the first version found: a HEAD that moves during the added waits,
+ * another precheck counted by its body, and a wait with no end. `git push` and `gh` stay the fake's.
  *
  * @vitest-environment node
  */
@@ -19,14 +22,35 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { afterEach, beforeEach } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
-import { main as precheckMain, parseNote } from '../../../../scripts/orchestrate/precheck.mjs';
+import * as precheckModule from '../../../../scripts/orchestrate/precheck.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergePrMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as mergeTrainMain } from '../../../../scripts/orchestrate/merge-train.mjs';
-import { type Caller, type HeavyStepsObservation, type Related, type StepEvent, heavyStepsOracle } from './heavy-wait-steps-4934.oracle';
-import { HEAD_A, fakeGit, openPr } from './pr-fake';
+import {
+  type BudgetObservation,
+  type Caller,
+  type HeadMove,
+  type HeadMoveObservation,
+  type HeavyStepsObservation,
+  type OtherRun,
+  type Related,
+  type Sight,
+  type StepEvent,
+  budgetOracle,
+  headMoveOracle,
+  heavyStepsOracle,
+  peersOracle,
+} from './heavy-wait-steps-4934.oracle';
+import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
+
+const { main: precheckMain, parseNote } = precheckModule;
+
+type StepWait = (timeoutMs: number) => { waitedMs: number; timedOut: boolean };
+/** Read by name: before it exists, the rows that need it fail on their own (not the file at load). */
+const stepHeavyWaiter = (deps: { label: string; readPs: () => { ok: boolean; text: string }; sleep: (ms: number) => void; now: () => number; error: (line: string) => void; selfPid: number }): StepWait =>
+  (precheckModule as unknown as { stepHeavyWaiter: (d: typeof deps) => StepWait }).stepHeavyWaiter(deps);
 
 let tmp: string;
 beforeEach(() => {
@@ -43,45 +67,67 @@ const SOURCES: Record<Related, number> = { none: 0, narrow: 1, wide: 20 };
 const sourceFiles = (related: Related) => Array.from({ length: SOURCES[related] }, (_, i) => `scripts/fixture/m${i}.mjs`);
 const testFiles = (named: number) => Array.from({ length: named }, (_, i) => `tests/unit/many/t${i}.test.ts`);
 
+interface Hooks {
+  /** The changelog step's exit; 1 stops every caller after its precheck. */
+  changelog?: number;
+  /** Called after each event is recorded. */
+  on?: (event: StepEvent, events: StepEvent[]) => void;
+  /** The step wait, given the shared clock; without it the inner steps use the recorded `waitHeavy`. */
+  stepWait?: (clock: { now: () => number; sleep: (ms: number) => void }) => StepWait;
+}
+
 /** The fakes every caller is given, and what they saw. */
-function recorder() {
+function recorder({ changelog = 1, on, stepWait }: Hooks = {}) {
   const events: StepEvent[] = [];
+  const errors: string[] = [];
   let clock = T0;
+  const record = (event: StepEvent) => {
+    events.push(event);
+    on?.(event, events);
+  };
+  const sleep = (ms: number) => {
+    clock += ms;
+  };
   return {
     events,
-    /** Called for each command that is not git / gh. The changelog step fails; every other one passes. */
+    errors,
+    /** Called for each command that is not git / gh. Every step but the changelog's passes. */
     step(command: string, args: string[]) {
-      if (command === 'npx' && args[0] === 'tsc') events.push('tsc');
-      if (command === 'npx' && args[0] === 'vitest') events.push(`vitest ${args[1]}` as StepEvent);
-      return { status: args.includes('scripts/changelog-fragments.mjs') ? 1 : 0, stdout: '', stderr: '' };
+      if (command === 'npx' && args[0] === 'tsc') record('tsc');
+      if (command === 'npx' && args[0] === 'vitest') record(`vitest ${args[1]}` as StepEvent);
+      return { status: args.includes('scripts/changelog-fragments.mjs') ? changelog : 0, stdout: '', stderr: '' };
     },
     deps: {
       waitHeavy: () => {
-        events.push('wait');
+        record('wait');
       },
+      ...(stepWait ? { waitHeavyStep: stepWait({ now: () => clock, sleep }) } : {}),
       acquireHeavyLock: () => {
-        events.push('lock');
+        record('lock');
         return {
           acquired: true,
           waitedMs: 0,
           heldBy: null,
           release: () => {
-            events.push('release');
+            record('release');
           },
         };
       },
-      sleep: (ms: number) => {
-        clock += ms;
-      },
+      sleep,
       now: () => new Date(clock),
       log: () => {},
-      error: () => {},
+      error: (line: string) => {
+        errors.push(line);
+      },
     },
   };
 }
 
+const lastPrecheck = (runDir: string, issues: string) =>
+  readRecords(runDir, issues).records.filter((r: { stage: string }) => r.stage === 'precheck').at(-1);
+
 function observe(events: StepEvent[], runDir: string, issues: string): HeavyStepsObservation {
-  const precheck = readRecords(runDir, issues).records.filter((r: { stage: string }) => r.stage === 'precheck').at(-1);
+  const precheck = lastPrecheck(runDir, issues);
   const steps = parseNote(precheck?.note);
   if (steps.changelog !== 'fail') throw new Error(`the precheck of this row did not run: ${precheck?.note}`);
   return { events, related: steps.related, tests: steps.tests };
@@ -89,14 +135,17 @@ function observe(events: StepEvent[], runDir: string, issues: string): HeavyStep
 
 // --- alone and merge-pr: git is the fake ------------------------------------
 
-function fakeRun(caller: Caller, related: Related, named: number): HeavyStepsObservation {
+function fakeCall(caller: Caller, related: Related, named: number, hooks: (setHead: (sha: string) => void) => Hooks = () => ({})) {
   const issues = '3477';
   const runDir = path.join(tmp, 'runs', '2026-12-22');
   const worktree = path.join(tmp, 'wt');
   fs.mkdirSync(path.join(worktree, 'dev-reports', 'module-reference'), { recursive: true });
   fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', 'issue-3477.md'), '追記なし\n');
-  const rec = recorder();
+  const rec = recorder(hooks((sha) => {
+    fake.state.head = sha;
+  }));
   const fake = fakeGit({
+    checks: [LAST_REQUIRED_CHECKS.map((name) => ({ name, bucket: 'pass' }))],
     changed: ['docs/x.md', 'changelog.d/3477.md', ...sourceFiles(related)],
     prs: [openPr()],
     behind: caller === 'merge-pr-refresh',
@@ -110,8 +159,9 @@ function fakeRun(caller: Caller, related: Related, named: number): HeavyStepsObs
     home: tmp,
   };
   const argv = ['--run-dir', runDir, '--issues', issues, '--issue', issues, '--worktree', worktree];
+  let code: number;
   if (caller === 'alone') {
-    precheckMain(argv, deps);
+    code = precheckMain(argv, deps);
   } else {
     // Without a refresh, only a HEAD whose precheck did not pass is prechecked again; its line gives the options (#4617).
     const before = caller === 'merge-pr' ? 'fail' : 'ok';
@@ -119,10 +169,15 @@ function fakeRun(caller: Caller, related: Related, named: number): HeavyStepsObs
       appendRecord(runDir, issues, { issue: 3477, stage, result: 'ok', head: HEAD_A, note: stage === 'verify' ? 'exit=0(passed) passed=lint failed=-' : '' });
     }
     appendRecord(runDir, issues, { issue: 3477, stage: 'precheck', result: before, head: HEAD_A, note: `tsc=${before} tests=ok ${OPTS}` });
-    mergePrMain(argv, { ...deps, lockRoot: path.join(tmp, 'locks') } as Parameters<typeof mergePrMain>[1]);
-    if (fake.gitCalls('push').length > 0) throw new Error('merge-pr pushed: its precheck was to fail');
+    code = mergePrMain(argv, { ...deps, lockRoot: path.join(tmp, 'locks') } as Parameters<typeof mergePrMain>[1]);
   }
-  return observe(rec.events, runDir, issues);
+  return { code, fake, runDir, issues, events: rec.events, errors: rec.errors };
+}
+
+function fakeRun(caller: Caller, related: Related, named: number): HeavyStepsObservation {
+  const { fake, events, runDir, issues } = fakeCall(caller, related, named);
+  if (fake.gitCalls('push').length > 0) throw new Error('the caller pushed: its precheck was to fail');
+  return observe(events, runDir, issues);
 }
 
 // --- merge-train: git is real, in repositories under tmp ----------------------
@@ -147,7 +202,7 @@ function write(root: string, file: string, text: string) {
 }
 
 /** One PR of Issue 4401 over `develop`, and a train of that PR alone. */
-function trainRun(related: Related, named: number): HeavyStepsObservation {
+function trainCall(related: Related, named: number, hooks: Hooks = {}) {
   const issue = 4401;
   const pr = 5401;
   const issues = '4401-4409';
@@ -202,8 +257,8 @@ function trainRun(related: Related, named: number): HeavyStepsObservation {
     }
     throw new Error(`unexpected gh ${args.join(' ')}`);
   };
-  const rec = recorder();
-  mergeTrainMain(['--run-dir', runDir, '--issues', issues, '--queue', String(issue), '--poll', '30'], {
+  const rec = recorder(hooks);
+  const code = mergeTrainMain(['--run-dir', runDir, '--issues', issues, '--queue', String(issue), '--poll', '30'], {
     ...rec.deps,
     run: (command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
       if (command === 'git') return realGit(args, opts);
@@ -218,8 +273,13 @@ function trainRun(related: Related, named: number): HeavyStepsObservation {
     mergeLockRoot: path.join(tmp, 'locks', 'merge'),
     out: () => {},
   } as Parameters<typeof mergeTrainMain>[1]);
-  if (g(repo, 'ls-remote', 'origin', 'refs/heads/train/*') !== '') throw new Error('merge-train pushed: its precheck was to fail');
-  return observe(rec.events, path.join(runDir, 'train'), issues);
+  if (g(repo, 'ls-remote', 'origin', 'refs/heads/train/*') !== '') throw new Error('merge-train pushed: its precheck was not to pass');
+  return { code, events: rec.events, runDir: path.join(runDir, 'train'), issues };
+}
+
+function trainRun(related: Related, named: number): HeavyStepsObservation {
+  const { events, runDir, issues } = trainCall(related, named);
+  return observe(events, runDir, issues);
 }
 
 defineTableTest<HeavyStepsObservation>({
@@ -242,4 +302,142 @@ defineTableTest<HeavyStepsObservation>({
     const named = row.named as number;
     return row.caller === 'merge-train' ? trainRun(related, named) : fakeRun(row.caller as Caller, related, named);
   },
+});
+
+const VITEST_STEPS: StepEvent[] = ['vitest related', 'vitest run'];
+const stepsRunOf = (events: StepEvent[]) => events.filter((e) => VITEST_STEPS.includes(e));
+
+/** The event at which HEAD moves: the last one of its kind before the step the move is named after. */
+function movesAt(move: HeadMove, event: StepEvent, events: StepEvent[]): boolean {
+  const relatedDone = events.includes('vitest related');
+  if (move === 'related wait') return event === 'wait' && events.includes('tsc') && !relatedDone;
+  if (move === 'tests wait') return event === 'wait' && relatedDone;
+  if (move === 'tests lock') return event === 'lock' && relatedDone;
+  return move === 'tests run' && event === 'vitest run';
+}
+
+defineTableTest<HeadMoveObservation>({
+  name: 'a HEAD that moves while the precheck waits or runs (#4934, codex P1-2)',
+  axes: {
+    move: { values: ['never', 'related wait', 'tests wait', 'tests lock', 'tests run'], neutral: 'never' },
+    caller: {
+      values: ['alone', 'merge-pr', 'merge-pr-refresh'],
+      neutral: 'alone',
+      alike: ['merge-pr', 'merge-pr-refresh'].map((value) => ({ value, reason: 'the check is the precheck\'s own: whoever runs it, the answer is the same' })),
+    },
+  },
+  oracle: headMoveOracle,
+  run: (row) => {
+    const move = row.move as HeadMove;
+    const r = fakeCall(row.caller as Caller, 'narrow', 0, (setHead) => ({
+      changelog: 0,
+      on: (event, events) => {
+        if (movesAt(move, event, events)) setHead(HEAD_B);
+      },
+    }));
+    const written = readRecords(r.runDir, r.issues).records.filter(
+      // The lines this run wrote, not the ones the row's work was recorded with (they have no `key=`).
+      (rec: { stage: string; note?: string }) => rec.stage === 'precheck' && /(^| )key=/.test(rec.note ?? '')
+    );
+    return {
+      exitZero: r.code === 0,
+      okRecorded: written.some((rec: { result: string }) => rec.result === 'ok'),
+      stepsRun: stepsRunOf(r.events),
+      locksKept: r.events.filter((e) => e === 'lock').length - r.events.filter((e) => e === 'release').length,
+      saidHeadMoved: r.errors.some((line) => line.includes('HEAD moved')),
+    };
+  },
+});
+
+const SELF = 100;
+const OWN_ROWS = '  90     1 node node /w/a/scripts/orchestrate/merge-pr.mjs --issue 1\n 100    90 node node /w/a/scripts/orchestrate/merge-pr.mjs --issue 1\n';
+const OTHER_ROWS: Record<OtherRun, string> = {
+  nothing: '',
+  'a precheck in its light steps': ' 200     1 node node /w/b/scripts/orchestrate/precheck.mjs --issue 2\n 201   200 node node /w/b/node_modules/.bin/tsc --noEmit\n',
+  'a precheck and its vitest child': ' 200     1 node node /w/b/scripts/orchestrate/precheck.mjs --issue 2\n 201   200 node node /w/b/node_modules/.bin/vitest run tests/unit/guards\n',
+  "a verify's vitest": ' 300     1 node node /w/c/node_modules/.bin/vitest related --run src/a.ts\n',
+  'the waiting merge-pr itself': '',
+};
+
+defineTableTest<{ waits: boolean }>({
+  name: 'what the inner wait counts (#4934, codex P2-1 / claude-14 P3-1)',
+  axes: {
+    other: {
+      values: Object.keys(OTHER_ROWS),
+      neutral: 'nothing',
+      alike: [
+        { value: 'a precheck in its light steps', reason: 'the point: its body is not a run, so merge-pr does not hold its lock through it' },
+        { value: 'the waiting merge-pr itself', reason: 'the waiter and its ancestors are never counted' },
+      ],
+    },
+  },
+  oracle: peersOracle,
+  run: (row) => {
+    let slept = 0;
+    // The other run is there at the first read and gone at the next.
+    const wait = stepHeavyWaiter({
+      label: 't',
+      readPs: () => ({ ok: true, text: OWN_ROWS + (slept === 0 ? OTHER_ROWS[row.other as OtherRun] : '') }),
+      sleep: (ms) => {
+        slept += ms;
+      },
+      now: () => slept,
+      error: () => {},
+      selfPid: SELF,
+    });
+    expect(wait(5_400_000).timedOut).toBe(false);
+    return { waits: slept > 0 };
+  },
+});
+
+/** A step wait that sees another vitest from its first read on, for `forMs`; `waited` adds up what it slept. */
+function sightedWait(forMs: number, waited: { ms: number }): NonNullable<Hooks['stepWait']> {
+  return ({ now, sleep }) => {
+    let since: number | null = null;
+    return stepHeavyWaiter({
+      label: 't',
+      readPs: () => {
+        since ??= now();
+        return { ok: true, text: OWN_ROWS + (now() - since < forMs ? OTHER_ROWS["a verify's vitest"] : '') };
+      },
+      sleep: (ms) => {
+        waited.ms += ms;
+        if (waited.ms > 20_000_000) throw new Error('the wait did not end');
+        sleep(ms);
+      },
+      now,
+      error: () => {},
+      selfPid: SELF,
+    });
+  };
+}
+
+const SIGHT_MS: Record<Sight, number> = { none: 0, 'gone at 5400 s': 5_400_000, 'for ever': Infinity };
+
+defineTableTest<BudgetObservation>({
+  name: 'the inner wait ends at 5400 s with the steps held (#4934, codex P2-2)',
+  axes: {
+    sight: { values: ['none', 'gone at 5400 s', 'for ever'], neutral: 'none' },
+    caller: {
+      values: ['merge-pr', 'merge-pr-refresh'],
+      neutral: 'merge-pr',
+      alike: [{ value: 'merge-pr-refresh', reason: 'the narrow steps run here either way, under the same wait' }],
+    },
+  },
+  oracle: budgetOracle,
+  run: (row) => {
+    const waited = { ms: 0 };
+    const r = fakeCall(row.caller as Caller, 'narrow', 0, () => ({ changelog: 0, stepWait: sightedWait(SIGHT_MS[row.sight as Sight], waited) }));
+    const steps = parseNote(lastPrecheck(r.runDir, r.issues)?.note);
+    return { exit: r.code, related: steps.related, tests: steps.tests, stepsRun: stepsRunOf(r.events), waitedSec: waited.ms / 1000 };
+  },
+});
+
+it('merge-train: a vitest in sight for ever ends in held and exit 3 after 5400 s too', () => {
+  const waited = { ms: 0 };
+  const r = trainCall('narrow', 0, { changelog: 0, stepWait: sightedWait(Infinity, waited) });
+  expect(r.code).toBe(3);
+  expect(waited.ms).toBe(5_400_000);
+  expect(stepsRunOf(r.events)).toEqual([]);
+  expect(parseNote(lastPrecheck(r.runDir, r.issues)?.note)).toMatchObject({ related: 'held', tests: 'held' });
 });

@@ -301,6 +301,16 @@ describe("表 B: only precheck's entry leaves the other prechecks out of its wai
       if (!peersOff) expect(options).not.toContain('precheckPeers');
     }
   });
+
+  // #4934: the precheck merge-pr / merge-train run inside waits as precheck does (its peers by their vitest
+  // child only), and to a deadline; what that wait counts is heavy-wait-steps-4934.test.ts. The wait each of
+  // the two makes itself, before that precheck, is the row above.
+  it.each(['merge-pr', 'merge-train'])("%s.mjs: its entry gives the inner precheck precheck's own step wait", (tool) => {
+    const text = fs.readFileSync(path.join(REPO_ROOT, `scripts/orchestrate/${tool}.mjs`), 'utf8');
+    const at = text.lastIndexOf('\nif (isMain)');
+    expect(text.slice(at)).toContain(`waitHeavyStep: realStepWaiter('${tool}')`);
+    expect(text.slice(0, at)).not.toContain('realStepWaiter(');
+  });
 });
 
 // --- wait-verify ------------------------------------------------------------
@@ -708,7 +718,7 @@ describe('表 B: merge-pr waits before its inner precheck (重なり: develop �
     expect(code).toBe(1);
     // The one wait merge-pr has always made, before the precheck; then one before each vitest step.
     expect(events[0]).toBe('heavy');
-    expect(events.slice(events.indexOf('run npx tsc --noEmit') + 1)).toEqual(['heavy', 'run npx vitest related', 'heavy', 'lock', 'run npx vitest run']);
+    expect(events.slice(events.indexOf('run npx tsc --noEmit') + 1)).toEqual(['heavy', 'lock', 'run npx vitest related', 'heavy', 'lock', 'run npx vitest run']);
     expect(events.filter((e) => e === 'heavy')).toHaveLength(3);
   });
 

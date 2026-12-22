@@ -7,10 +7,16 @@
  *   - merge-pr and merge-train wait once before their precheck starts (#4631; unchanged);
  *   - every precheck, a caller's inner one included, waits right before each vitest step it runs, and
  *     before no other step;
- *   - `related` holds cpu.heavy when it is wide; `tests` holds it whatever number of tests it names, the
- *     guards and docs alone included. The order is wait, lock, step, release;
+ *   - `tests` holds cpu.heavy whatever number of tests it names, the guards and docs alone included.
+ *     `related` holds it when it is wide, and inside merge-pr / merge-train when it is narrow too: a verify
+ *     may start its vitest right after the wait. The order is wait, lock, step, release;
  *   - a precheck given `--heavy-to-ci` (merge-pr on the HEAD its own refresh made, and every train) leaves
- *     a wide step to CI: neither waited for, nor locked, nor run. A narrow one still runs here (#4265).
+ *     a wide step to CI: neither waited for, nor locked, nor run. A narrow one still runs here (#4265);
+ *   - a HEAD that moved during a wait, a lock wait or a step ends the precheck: not exit 0, a reason said,
+ *     no step started after it was seen, no cpu.heavy kept, and nothing recorded as `ok`;
+ *   - the inner wait counts another precheck by its vitest child, not by itself;
+ *   - the inner wait ends at 5400 s, the budget of the lock wait, not before: the vitest steps are then
+ *     `held`, not run, and the exit is 3.
  */
 
 /** Who runs the precheck. `merge-pr` made no refresh in this run; `merge-pr-refresh` did. */
@@ -40,7 +46,8 @@ export function heavyStepsOracle(row: Record<string, unknown>): HeavyStepsObserv
   const events: StepEvent[] = caller === 'alone' ? ['tsc'] : ['wait', 'tsc'];
   let relatedStatus = 'ok';
   if (related === 'none') relatedStatus = 'skip';
-  else if (related === 'narrow') events.push('wait', 'vitest related');
+  else if (related === 'narrow' && caller === 'alone') events.push('wait', 'vitest related');
+  else if (related === 'narrow') events.push('wait', 'lock', 'vitest related', 'release');
   else if (wideGoesToCi) relatedStatus = 'ci';
   else events.push('wait', 'lock', 'vitest related', 'release');
 
@@ -49,4 +56,61 @@ export function heavyStepsOracle(row: Record<string, unknown>): HeavyStepsObserv
   else events.push('wait', 'lock', 'vitest run', 'release');
 
   return { events, related: relatedStatus, tests: testsStatus };
+}
+
+/** When the worktree's HEAD moves, in a precheck of a narrow `related` and a narrow `tests`. */
+export type HeadMove = 'never' | 'related wait' | 'tests wait' | 'tests lock' | 'tests run';
+
+export interface HeadMoveObservation {
+  exitZero: boolean;
+  /** Whether an `ok` precheck line was written by this run. */
+  okRecorded: boolean;
+  stepsRun: StepEvent[];
+  /** cpu.heavy taken and not given back. */
+  locksKept: number;
+  saidHeadMoved: boolean;
+}
+
+export function headMoveOracle(row: Record<string, unknown>): HeadMoveObservation {
+  const both: StepEvent[] = ['vitest related', 'vitest run'];
+  const stepsRun: Record<HeadMove, StepEvent[]> = {
+    never: both,
+    'related wait': [],
+    'tests wait': ['vitest related'],
+    'tests lock': ['vitest related'],
+    'tests run': both,
+  };
+  const move = row.move as HeadMove;
+  const moved = move !== 'never';
+  return { exitZero: !moved, okRecorded: !moved, stepsRun: stepsRun[move], locksKept: 0, saidHeadMoved: moved };
+}
+
+/** What else runs on the machine while the inner precheck waits. */
+export type OtherRun = 'nothing' | 'a precheck in its light steps' | 'a precheck and its vitest child' | "a verify's vitest" | 'the waiting merge-pr itself';
+
+export function peersOracle(row: Record<string, unknown>): { waits: boolean } {
+  return { waits: row.other === 'a precheck and its vitest child' || row.other === "a verify's vitest" };
+}
+
+/** How long another vitest stays in sight from the first step's wait on. */
+export type Sight = 'none' | 'gone at 5400 s' | 'for ever';
+
+export interface BudgetObservation {
+  exit: number;
+  related: string;
+  tests: string;
+  stepsRun: StepEvent[];
+  /** What the step waits slept in all. */
+  waitedSec: number;
+}
+
+export function budgetOracle(row: Record<string, unknown>): BudgetObservation {
+  if (row.sight === 'for ever') return { exit: 3, related: 'held', tests: 'held', stepsRun: [], waitedSec: 5400 };
+  return {
+    exit: 0,
+    related: 'ok',
+    tests: 'ok',
+    stepsRun: ['vitest related', 'vitest run'],
+    waitedSec: row.sight === 'none' ? 0 : 5400,
+  };
 }
