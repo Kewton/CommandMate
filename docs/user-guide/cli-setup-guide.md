@@ -642,6 +642,7 @@ CM_PORT=3000 ./scripts/stop-server.sh
 
 - **`lsof` が無い機械**: `lsof` を入れてからやり直します（例: `sudo apt-get install lsof`）。入れられないときは、`ss -ltnp 'sport = :3000'` で PID を、`readlink /proc/<PID>/cwd` で作業ディレクトリを自分の目で確かめ、自分のサーバーのときだけ `kill <PID>` で止めます。
 - **`lsof` が警告を出す機械**（読めないマウントがあるときなど）: 答えが欠けているかもしれないので、警告が 1 行でも出れば止めません。表示された警告の原因を直すか、下の手順で止めます。
+- **ほかの script**: 調べられないとき、`start.sh --daemon` と `status.sh` は `WARNING: … who listens on port 3000 is not known for sure.` と表示して続けます。`start.sh` はポートの使用中を先に見つけられないので、使用中なら起動したサーバーがポートを取れずに終わります（動いているサーバーは止まりません。`logs/server.log` を見てください）。`status.sh` の「Not running」も確かではありません。`build-and-start.sh --daemon` は、動いているサーバーのファイルを書き換えないように、ビルドの前に止まります。
 
 `commandmate stop` も `stop-server.sh` も使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の物が混ざっていたら `yes` と答えず、別のポートを使ってください。`-sTCP:LISTEN` を外すと、3000 番に接続しているだけのブラウザ等まで対象になります。
 

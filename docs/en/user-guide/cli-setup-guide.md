@@ -529,6 +529,7 @@ CM_PORT=3000 ./scripts/stop-server.sh
 
 - **A machine without `lsof`**: install it and try again (for example `sudo apt-get install lsof`). If you cannot, look the PID up with `ss -ltnp 'sport = :3000'` and its working directory with `readlink /proc/<PID>/cwd`, check both yourself, and stop it with `kill <PID>` only if it is your server.
 - **A machine where `lsof` gives a warning** (for example because of a mount it cannot read): the answer may be incomplete, so a single warning is enough for them to stop nothing. Remove the cause of the warning that is shown, or stop the server with the steps below.
+- **The other scripts**: when that cannot be told, `start.sh --daemon` and `status.sh` print `WARNING: … who listens on port 3000 is not known for sure.` and go on. `start.sh` then cannot see beforehand that the port is taken; if it is, the server it starts cannot get the port and ends (the running server is not stopped; see `logs/server.log`). "Not running" from `status.sh` is not certain either. `build-and-start.sh --daemon` stops before the build, so as not to replace the files of a running server.
 
 Only when neither `commandmate stop` nor `stop-server.sh` can be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one of them is not yours, do not answer `yes`: use another port. Without `-sTCP:LISTEN`, clients merely connected to port 3000, such as your browser, would be included.
 

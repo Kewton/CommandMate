@@ -29,8 +29,10 @@
 #
 # With LISTEN_LOOKUP_STRICT set it returns 1 when it could not be told who
 # listens, which is not the same as "nobody" (Issue #4919: a stop must not take
-# the one for the other), and says on stderr why and what to do. The scripts that
-# only report go without.
+# the one for the other), and says on stderr why and what to do. So for whatever
+# takes something away when nobody listens: a stop, and a build that replaces
+# .next. A script that only reports, or starts (a server that finds its port taken
+# ends before it touches anything), goes without and gets one warning line.
 #
 # lsof only. ss prints the name a process gave itself on the line its PID is read
 # from, so that PID can be made up; fuser names everyone with a socket on that
@@ -40,10 +42,10 @@
 # table, and then has the same answer as for "nobody". Which warnings are about
 # that is not told apart: with any of them it is not known who listens.
 find_listen_pids_by_port() {
-    local port=$1 out="" pids="" rc=0 told=true
+    local port=$1 out="" pids="" rc=0 told=true why="lsof failed or gave a warning"
     if ! command -v lsof &>/dev/null; then
         told=false  # no lsof
-        [ -n "${LISTEN_LOOKUP_STRICT:-}" ] || echo "WARNING: lsof is not available. Cannot find processes by port." >&2
+        why="lsof was not found"
     else
         out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t +w 2>&1) || rc=$?
         pids=$(printf '%s\n' "$out" | grep -E '^[0-9]+$' || true)
@@ -54,7 +56,12 @@ find_listen_pids_by_port() {
         fi
     fi
     printf '%s\n' "$pids" | grep -E '^[0-9]+$' | sort -u || true
-    [ "$told" = true ] || [ -z "${LISTEN_LOOKUP_STRICT:-}" ] || { explain_failed_look "$out" >&2; return 1; }
+    [ "$told" = false ] || return 0
+    if [ -n "${LISTEN_LOOKUP_STRICT:-}" ]; then
+        explain_failed_look "$out" >&2
+        return 1
+    fi
+    echo "WARNING: $why, so who listens on port $port is not known for sure." >&2
 }
 
 # explain_failed_look <what lsof printed>
