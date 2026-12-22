@@ -1216,6 +1216,12 @@ describe('P/N: on by default, listed before a new process (§8.4)', () => {
       pane.exists = false;
       forgetLaunchRoleEvidence(TARGET);
       pane.events = [];
+      // Issue #4939: an isolated launch needs an agy on the server's PATH. A fake, first
+      // on it, so the row does not depend on this machine's agy and never names it.
+      const fakeBin = path.join(dir, 'fake-bin');
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(path.join(fakeBin, 'agy'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      vi.stubEnv('PATH', `${fakeBin}${path.delimiter}${process.env.PATH ?? ''}`);
       vi.stubEnv('CM_UAT_ISOLATION', '1');
       const error = await expectStartedButHeld(await launchShowingRole(), 'not-confirmed');
       expect(error.message).toContain('was not checked before the start');

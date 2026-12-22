@@ -36,21 +36,28 @@
      ある値だけを書く。本番ログ（`logs/server.log*`）を自分で開いて行の中身（worktree の ID・パス・エラーの文面）を写さない（リポジトリは公開）
    - ci（`ci-flaky`。develop の push の CI で落ちたテスト）の Issue も、計測 JSON の `title`・`evidence`・`summary` にある値
      （テストのファイル名と名前、回数、SHA）だけを書く。CI のログを自分で開いて中身（パス・環境変数・エラーの文面）を写さない
-   - 既存の Issue を探す（識別子は `key` そのもの。例 `metrics:npm-audit:ws`）:
+   - 既存の Issue を探す（読むだけのスクリプト。`<key>` は `queue[].key` をそのまま。例 `metrics:npm-audit:ws`）:
      ```bash
-     gh issue list --repo Kewton/CommandMate --label metrics --state open --search "\"<key>\" in:body" --json number,title,body
+     npx tsx scripts/agent-health/metrics-find-issue.ts --key '<key>' --date "$(TZ=Asia/Tokyo date +%F)"; echo "FIND_EXIT=$?"
      ```
-     検索結果のうち本文の先頭行が `<!-- <key> -->` と完全に一致するものだけを同じ Issue とみなす
-   - **見つかった**とき:
-     - `source: "candidate"`（今日新しく超えた・悪化した）なら、今日の値をコメントする。本文の 1 行目は
-       `<!-- metrics-date:<YYYY-MM-DD> -->` にし、続けて `summary` と `evidence` を書く。
-       同じ日に 2 回コメントしない（`gh issue view <番号> --repo Kewton/CommandMate --json comments --jq '.comments[].body'`
-       に今日の `metrics-date` があれば何もしない）
+     本文のどこかに `<!-- <key> -->` の行を持つ open の Issue（その key だけの Issue か、複数の key をまとめた親）を探す。
+     自分で検索し直したり、本文を読んで判断し直したりしない。出力で次のとおり分ける
+   - `FIND_EXIT=0` 以外: その key は飛ばす（立てない・コメントしない）。最後の報告の `find_failed` に書き、次の key へ進む
+   - **見つかった**とき（`found=<番号> …`。`others=` は同じ key を持つほかの Issue で、そちらには何もしない）:
+     - `source: "candidate"`（今日新しく超えた・悪化した）で `commented_today=0` なら、今日の値をコメントする。
+       本文は次の形にする（1 行目が日付、2 行目が key。この 2 行で同じ日・同じ key の 2 回目を防ぐので変えない。
+       1 行目の `<YYYY-MM-DD>` は `--date` に渡したのと同じ JST の日付）
+       ```
+       <!-- metrics-date:<YYYY-MM-DD> -->
+       <!-- <key> -->
+       <summary と evidence>
+       ```
        ```bash
        gh issue comment <番号> --repo Kewton/CommandMate --body-file <file>
        ```
+     - `source: "candidate"` で `commented_today=1` なら何もしない（今日この key はコメント済み）
      - `source: "outstanding"`（前から続いている）なら何もしない
-   - **見つからない**とき:
+   - **見つからない**とき（`found=none`）:
      - この実行で立てた Issue が 4 件未満なら、`docs/agent-health/metrics-issue-template.md` の形で立てる。
        目標と受入基準は、ひな形の表から `metricId` の行を選び、`evidence` の具体的な値（版・行数・関数名・率）で埋める
        ```bash
@@ -74,3 +81,4 @@
    AGENT_HEALTH_METRICS date=<YYYY-MM-DD> issues_created=<番号をカンマ区切り> issues_commented=<番号をカンマ区切り> skipped=<見送った queue の件数> exit=<EXIT の値>
    ```
    - `skipped` は、4 件の上限で立てなかったものの件数（既存 Issue があって何もしなかった `outstanding` は数えない）
+   - `FIND_EXIT=0` 以外で飛ばした key があるときだけ、行の末尾に ` find_failed=<key をカンマ区切り>` を足す（`skipped` には数えない）

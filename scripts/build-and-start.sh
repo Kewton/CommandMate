@@ -267,7 +267,7 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
             echo "Previous server (PID: $OLD_PID) is still exiting, waiting up to ${STOP_GRACE_SECONDS}s..."
             if [ -n "$(wait_for_exit "$STOP_GRACE_SECONDS" "$OLD_PID")" ]; then
                 echo "Server is already running (PID: $OLD_PID)"
-                echo "Use ./scripts/stop-server.sh to stop it first"
+                advise_running "$PORT" "$OLD_PID"
                 exit 1
             fi
             echo "Previous server (PID: $OLD_PID) has exited."
@@ -281,10 +281,18 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
     # stop-server.sh Step 1 (port-based stop) can handle this without a PID file.
     # Listeners only (Issue #2473): a process that is merely connected to the
     # port is not a server.
-    PORT_PIDS=$(find_listen_pids_by_port "$PORT")
+    # Not known is not free (Issue #4919): the build below replaces the .next that
+    # a development server of this checkout may be using, and the checks above
+    # know only a production server.
+    # shellcheck disable=SC2034  # read by find_listen_pids_by_port
+    LISTEN_LOOKUP_STRICT=1
+    if ! PORT_PIDS=$(find_listen_pids_by_port "$PORT"); then
+        echo "ERROR: Nothing was built: who listens on port $PORT could not be read, and the build replaces the files a server may be using." >&2
+        exit 1
+    fi
     if [ -n "$PORT_PIDS" ]; then
         echo "Port $PORT is already in use by process(es): $(echo $PORT_PIDS | tr '\n' ' ')"
-        echo "Use ./scripts/stop-server.sh to stop it first"
+        advise_port_in_use "$PORT" "$PROJECT_DIR" $PORT_PIDS
         exit 1
     fi
 
@@ -314,7 +322,7 @@ if [ "$1" = "--daemon" ] || [ "$1" = "-d" ]; then
         echo "  PID file: $PID_FILE"
         echo ""
         echo "To view logs:  tail -f $LOG_FILE"
-        echo "To stop:       ./scripts/stop-server.sh"
+        echo "To stop:       CM_PORT=$PORT ./scripts/stop-server.sh"
     else
         echo "✗ Server failed to start. Check logs: $LOG_FILE"
         rm -f "$PID_FILE"
