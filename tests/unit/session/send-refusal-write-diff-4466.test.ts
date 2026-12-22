@@ -17,7 +17,7 @@ import SqliteDatabase from 'better-sqlite3';
 import type Database from 'better-sqlite3';
 import type { NextRequest } from 'next/server';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -202,9 +202,9 @@ import type { Worktree } from '@/types/models';
 import { openMigratedFileDb } from '../../helpers/migrated-file-db';
 import { makeTempDir, removeTempDir } from '../../helpers/temp-dir';
 import { defineTableTest } from '../../helpers/table-test';
-import { diffWriteSnapshots, takeWriteSnapshot, type WriteItem } from '../../helpers/write-diff-snapshot';
+import { diffWriteSnapshots, measureFile, takeWriteSnapshot, type WriteItem } from '../../helpers/write-diff-snapshot';
 import {
-  CONTEXT_COLUMNS, DATABASE_FILES, FRESH_ROWS, LEDGER, MASKED_COLUMNS, REFUSALS, STAGES, expectedRefusal,
+  CONTEXT_COLUMNS, COPIED_FILES, DATABASE_FILES, FRESH_ROWS, LEDGER, MASKED_COLUMNS, REFUSALS, STAGES, expectedRefusal,
   type LedgerId, type Mask, type Refusal, type Stage, type Tool,
 } from './send-refusal-write-diff-4466.oracle';
 
@@ -375,7 +375,10 @@ function spell(w: Pick<World, 'aliases'>, table: string, column: string, raw: un
 /** A write as the ledger spells it. */
 function lineOf(w: Pick<World, 'aliases'>, item: WriteItem): string {
   if ('path' in item) {
-    return `${item.kind} ${unhashed(aliased(w, item.path))} ${[item.before, item.after].filter((content) => content !== undefined).join(' -> ')}`;
+    const source = COPIED_FILES[item.path];
+    const copied = source && measureFile(path.join(process.cwd(), source), w.aliases);
+    const contents = [item.before, item.after].filter((content) => content !== undefined);
+    return `${item.kind} ${unhashed(aliased(w, item.path))} ${contents.map((content) => (content === copied ? `<same as ${source}>` : content)).join(' -> ')}`;
   }
   const masked = Object.keys(MASKED_COLUMNS[item.table] ?? {});
   const at = `${item.table}${masked.includes('id') || masked.includes('ask_id') ? '["<id>"]' : item.key}`;
@@ -510,17 +513,27 @@ describe('the gate itself', () => {
     ]);
   });
 
-  it('keeps the log and database directories inside the snapshot, and writes nothing to the checkout', async () => {
-    const checkout = path.join(process.cwd(), 'data');
-    const listed = () => (existsSync(checkout) ? readdirSync(checkout, { recursive: true }).map(String).sort() : null);
-    const before = listed();
+  // The checkout's own `data/` is not looked at: a running server writes there too.
+  it('keeps the log and database directories of the send inside the snapshot, where a new and an overwritten log show', async () => {
     const w = await world('codex', 'on');
     expect(getLogDir()).toBe(path.join(w.dir, 'logs'));
     expect(process.env.CM_DB_PATH).toBe(path.join(w.dir, 'db', 'cm.db'));
     expect(Object.keys(process.env).filter((key) => /^(MCBD_|DATABASE_PATH)/.test(key))).toEqual([]);
     PREPARE['launched, composer gone'].prepare(w, 'codex');
+    const log = path.join(getLogDir(), 'old.log');
+    writeFileSync(log, 'a');
+    const before = w.snapshot();
     await send({});
-    expect(listed()).toEqual(before);
+    expect(getLogDir()).toBe(path.join(w.dir, 'logs'));
+    expect(classify(w, diffWriteSnapshots(before, w.snapshot(), FRESH_ROWS)).unlisted).toEqual([]);
+
+    const sent = w.snapshot();
+    writeFileSync(log, 'b');
+    writeFileSync(path.join(getLogDir(), 'new.log'), 'a');
+    expect(diffWriteSnapshots(sent, w.snapshot(), FRESH_ROWS).map((item) => ('path' in item ? `${item.kind} ${item.path}` : item.table))).toEqual([
+      'file-added logs/new.log',
+      'file-changed logs/old.log',
+    ]);
   });
 
   it('returns a write the ledger does not name, with its content', () => {

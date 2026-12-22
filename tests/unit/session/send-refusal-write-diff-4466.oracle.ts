@@ -21,7 +21,10 @@
  *
  * Adding an `ALLOWED` line for a write that is not in §2, or loosening an expectation, is a change
  * of the promise, not a fix of a test. A size and sha256 that move because the product's own hook
- * script or settings changed are neither: look at the change, then write the new value.
+ * settings (`§2-6 claude hooks`, `§2-6 codex hooks`) or the text around a role (`§2-6 claude role`,
+ * `§2-6 codex role`) changed are neither: look at the change, then write the new value. codex's
+ * hook script is compared with the checkout's own ({@link COPIED_FILES}), so editing it moves nothing.
+ * The permissions of a file are not compared.
  *
  * Not looked at here: §2 rows 7, 8, 11 and 13. No stage gives them a chance to be written, so
  * this gate says nothing about them (row 11, a notice given back, included).
@@ -34,7 +37,8 @@ export interface LedgerEntry {
   /** What has to be merged, besides form C, before the line can go away. */
   dependsOn?: string;
   /**
-   * The write as the test prints it: every column of an added row, a file with its size and sha256.
+   * The write as the test prints it: every column of an added row, a file with its size and sha256
+   * (`<same as …>` for a copy that equals its source, see {@link COPIED_FILES}).
    * Masked are the columns of {@link MASKED_COLUMNS}, the random names `<dir>` (the test's own
    * directory), `<checkout>`, `<repo>` and `<role>`, and the fingerprint in a file name.
    */
@@ -49,6 +53,11 @@ export const PLACES = ['db', 'home', 'logs', 'tmp', 'wt'];
 
 /** The only files not read: the database is compared by its rows. */
 export const DATABASE_FILES = ['db/cm.db', 'db/cm.db-journal', 'db/cm.db-shm', 'db/cm.db-wal'];
+
+/** Files the product copies as they are → the file of the checkout they must equal. */
+export const COPIED_FILES: Record<string, string> = {
+  'home/.codex/commandmate/cmate-agent-event.sh': 'scripts/hooks/cmate-agent-event.sh',
+};
 
 export type Mask = 'id' | 'claim' | 'time' | 'hash' | 'bytes' | 'path';
 
@@ -124,7 +133,7 @@ export const LEDGER = {
   '§2-6 codex dir': { list: 'ALLOWED', line: 'file-added home/.codex dir' },
   '§2-6 codex hooks': { list: 'ALLOWED', line: 'file-added home/.codex/hooks.json 1970:d91bdc591520e682b70eeda620120027cd4d0107ff134df542c62d9c3566ef6d' },
   '§2-6 codex role': { list: 'ALLOWED', line: 'file-added home/.codex/cm-role-<hash>-<role>-<hash>.config.toml 332:7435a8ab93a2ef0d269a1f48f2ac7737589779a874c3bc36a7f5e36811ed2dea' },
-  '§2-6 codex script': { list: 'ALLOWED', line: 'file-added home/.codex/commandmate/cmate-agent-event.sh 15577:512c6806c59610ea72ed087b29589ad409eab5e067d671dea47f1c5a8c8820eb' },
+  '§2-6 codex script': { list: 'ALLOWED', line: 'file-added home/.codex/commandmate/cmate-agent-event.sh <same as scripts/hooks/cmate-agent-event.sh>' },
   '§2-6 codex script dir': { list: 'ALLOWED', line: 'file-added home/.codex/commandmate dir' },
   '§2-10 answer': { list: 'ALLOWED', line: 'row-added chat_messages["<id>"] id=<id> worktree_id="wt-4466" role="assistant" content="Loading the workspace, please wait" summary=null timestamp=<time> log_file_name=null request_id=null message_type="normal" prompt_data=null cli_tool_id="codex" archived=0 instance_id="codex"' },
   '§2-10 answer of the exited tool': { list: 'ALLOWED', line: 'row-added chat_messages["<id>"] id=<id> worktree_id="wt-4466" role="assistant" content="To continue this session, run codex resume 00000000-0000-4000-8000-000000000001\\nlocaluser@EXAMPLEMac-Studio work-codex %\\nlocaluser@EXAMPLEMac-Studio work-codex %" summary=null timestamp=<time> log_file_name=null request_id=null message_type="normal" prompt_data=null cli_tool_id="codex" archived=1 instance_id="codex"' },

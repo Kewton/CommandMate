@@ -6,6 +6,7 @@
  * `sqlite_master` (`sqlite_sequence` included, so an AUTOINCREMENT row that was inserted and
  * deleted again still shows) and the files from a walk of the directory.
  * Rows are matched by primary key, so a rewrite is one item per column.
+ * The permissions of a file (0600 and the like) are not compared.
  */
 
 import { createHash } from 'node:crypto';
@@ -57,14 +58,16 @@ function readTable(db: Database.Database, table: string): Record<string, Snapsho
   return rows;
 }
 
+/** `<size>:<sha256>` of a file, measured after the aliases are replaced. */
+export function measureFile(path: string, aliases: WriteSnapshotOptions['aliases'] = []): string {
+  // latin1 keeps every byte, so a binary file is measured as it is.
+  let text = readFileSync(path).toString('latin1');
+  for (const [from, to] of aliases) text = text.replaceAll(Buffer.from(from).toString('latin1'), to);
+  return `${text.length}:${createHash('sha256').update(text, 'latin1').digest('hex')}`;
+}
+
 function readFiles(root: string, { skip = [], aliases = [] }: WriteSnapshotOptions): Record<string, string> {
   const files: Record<string, string> = {};
-  const measure = (path: string): string => {
-    // latin1 keeps every byte, so a binary file is measured as it is.
-    let text = readFileSync(path).toString('latin1');
-    for (const [from, to] of aliases) text = text.replaceAll(Buffer.from(from).toString('latin1'), to);
-    return `${text.length}:${createHash('sha256').update(text, 'latin1').digest('hex')}`;
-  };
   const walk = (dir: string): void => {
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name);
@@ -75,7 +78,7 @@ function readFiles(root: string, { skip = [], aliases = [] }: WriteSnapshotOptio
       else if (stat.isDirectory()) {
         files[at] = 'dir';
         walk(path);
-      } else if (stat.isFile()) files[at] = measure(path);
+      } else if (stat.isFile()) files[at] = measureFile(path, aliases);
       else files[at] = 'other';
     }
   };
