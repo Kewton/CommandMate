@@ -68,6 +68,8 @@ export interface Boundary {
 export interface SendResult {
   status: number;
   sendOutcome: string;
+  /** The instance's `lastSend` record. */
+  attempt: { state: string; reason: string } | null;
   relay: { state: string; hold: string | null };
   /** The instance's brief boundaries, oldest first. */
   boundaries: Boundary[];
@@ -88,6 +90,21 @@ const BODY_TRIES: Record<Stop, number> = {
   'enter fails': 1,
   'dispatch unanswered': 1,
 };
+
+/** The tools whose composer wait ends in a wording that names no reason (the Issue's table); the others say `prompt not ready`. */
+const NAMELESS_WAIT: readonly Tool[] = ['claude', 'opencode-v2'];
+
+/**
+ * `send-error` on a `not-sent` record: the wording said "not known", and the ticket said
+ * "not sent". It is what tells that a row took the Issue's road, not a refusal known before it.
+ */
+function attemptOf(tool: Tool, stop: Stop, outcome: string): SendResult['attempt'] {
+  if (outcome === 'sent') return { state: 'sent', reason: 'submitted' };
+  if (stop === 'dispatch unanswered') return { state: 'indeterminate', reason: 'dispatch-unknown' };
+  if (outcome === 'unknown') return { state: 'indeterminate', reason: 'send-error' };
+  const named = stop === 'dispatch refused, composer never shown' || (stop === 'composer never shown' && !NAMELESS_WAIT.includes(tool));
+  return { state: 'not-sent', reason: named ? 'prompt-not-ready' : 'send-error' };
+}
 
 const UNKNOWN: readonly Stop[] = ['body key fails', 'enter fails', 'dispatch unanswered'];
 
@@ -118,6 +135,7 @@ export function sendOracle(row: Record<string, unknown>): SendResult {
   return {
     status: outcome === 'sent' ? 201 : 500,
     sendOutcome: outcome,
+    attempt: attemptOf(tool, stop, outcome),
     relay,
     boundaries: boundariesOf(tool, stop, outcome),
     bodyTries: BODY_TRIES[stop],
@@ -141,12 +159,25 @@ export const WORDINGS = [
   'Enter was not pressed, so nothing was submitted',
 ] as const;
 
+/** The reason a wording names, where the state it speaks of is the ticket's; any other pair is `send-error`. */
+const NAMED: Readonly<Partial<Record<(typeof WORDINGS)[number], { state: string; reason: string }>>> = {
+  'Codex prompt not ready: timed out': { state: 'not-sent', reason: 'prompt-not-ready' },
+  'submit could not be confirmed': { state: 'indeterminate', reason: 'submit-unconfirmed' },
+  'Enter was not pressed, so nothing was submitted': { state: 'indeterminate', reason: 'body-not-landed' },
+};
+function wordedAttempt(wording: (typeof WORDINGS)[number], state: string): SendResult['attempt'] {
+  const named = NAMED[wording];
+  return { state, reason: named?.state === state ? named.reason : 'send-error' };
+}
+
 export function wordingOracle(row: Record<string, unknown>): Omit<SendResult, 'bodyTries'> {
   const phase = row.phase as Phase;
+  const wording = row.wording as (typeof WORDINGS)[number];
   if (phase === 'before the body' || phase === 'dispatch refused') {
     return {
       status: 500,
       sendOutcome: 'not_sent',
+      attempt: wordedAttempt(wording, 'not-sent'),
       relay: { state: 'failed', hold: null },
       boundaries: [{ state: 'pending', attempts: 1, lastOutcome: 'not_sent' }],
     };
@@ -154,6 +185,7 @@ export function wordingOracle(row: Record<string, unknown>): Omit<SendResult, 'b
   return {
     status: 500,
     sendOutcome: 'unknown',
+    attempt: wordedAttempt(wording, 'indeterminate'),
     relay: { state: 'unknown', hold: 'send_unknown' },
     boundaries: [{ state: 'unknown', attempts: 0, lastOutcome: 'unknown' }],
   };

@@ -11,6 +11,7 @@
  * @vitest-environment node
  */
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { execFile } from 'child_process';
 import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -90,7 +91,9 @@ import { setBoundaryDatabaseForTest } from '@/lib/session/session-boundary';
 import { clearSendAttempts, getLastSendAttempt } from '@/lib/session/send-attempt-state';
 import { noteDispatchFailed, noteDispatchStart, noteInputStart, resetInstanceInputLocks } from '@/lib/session/instance-input-lock';
 import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-flight';
-import { resetFenceForTests } from '@/lib/session/terminal-fence';
+import { FenceMisuseError, readOwnSendTicket, resetFenceForTests } from '@/lib/session/terminal-fence';
+import { setAskVersionProbeForTest } from '@/lib/ask/ask-correlation';
+import { sendKeys } from '@/lib/tmux/tmux';
 import { clearCachedClaudePath } from '@/lib/session/claude-session';
 import { resetCacheForTesting } from '@/lib/tmux/tmux-capture-cache';
 import { pumpRelayDeliveries, resetRelayDeliveryState } from '@/lib/relay/relay-delivery';
@@ -141,6 +144,27 @@ const LOADING = 'Loading the workspace, please wait\n';
 const SHELL = 'user@host repo % ';
 const PICKER = (): string => fixture('opencode-v2-live-2971', 'select-model.txt');
 
+/** The brief the fake provider puts in front of a body: a part of what is typed. */
+const BRIEF = '[[brief]]';
+/** Makes a call fail, for the stops; asked after {@link seeBody}. */
+let failing: ((out: Out) => void) | null = null;
+/** Every call that carried the body to the agent, and whether the send's ticket was marked by then. */
+const carried: Array<{ line: string; marked: boolean }> = [];
+
+/**
+ * The state of a failed send is read from its ticket alone, so a path that types, pastes or posts
+ * the body without marking the ticket first would read as "nothing was sent". Looked at below every
+ * driver, in the call's own context, before the call can fail.
+ */
+function seeBody(out: Out): void {
+  if (out.cls !== 'change') return;
+  const posted = out.via === 'fetch';
+  if (!posted && !out.line.includes(BODY) && !out.line.includes(BRIEF) && !out.line.startsWith('paste-buffer')) return;
+  const own = readOwnSendTicket();
+  carried.push({ line: out.line, marked: (posted ? own?.dispatchUnknown : own?.bodyStarted) === true });
+}
+const unmarked = (): string[] => carried.filter((call) => !call.marked).map((call) => call.line);
+
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 afterAll(() => {
@@ -159,6 +183,9 @@ function setup(tool: Tool) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'], now: NOW });
   resetWorld();
   world.path = sandbox.wt;
+  failing = null;
+  carried.length = 0;
+  world.onCall = (out) => { seeBody(out); failing?.(out); };
   const execAnswer = world.execAnswer;
   world.execAnswer = (line) => (/\s--version$/.test(line) ? (/opencode2/.test(line) ? '2.1.0' : '1.18.33') : execAnswer(line));
   const db = new Database(':memory:');
@@ -179,7 +206,7 @@ function setup(tool: Tool) {
   });
   setBriefProviderForTest({
     id: 'fake', minBytes: 16, defaultBytes: 4096,
-    build: (request) => ({ body: '[[brief]]', includedNoticeIds: [], mode: request.membership.mode }),
+    build: (request) => ({ body: BRIEF, includedNoticeIds: [], mode: request.membership.mode }),
     settle: () => undefined,
   });
   openBoundary(db, { worktreeId: WT, instanceId: tool, cliToolId: tool, lifetime: readInstanceLifetime(db, WT, tool), kind: 'launch', evidence: 'launch', openedAt: NOW - 1000 });
@@ -202,7 +229,7 @@ function setup(tool: Tool) {
     resetSessionLaunchFlightsForTest(); resetInstanceInputLocks(); resetFenceForTests(); resetRelayDeliveryState();
     clearSendAttempts(); clearCachedClaudePath(); resetCacheForTesting(); resetLiveBriefClaimsForTest();
     setBriefProviderForTest(null); setBriefMemTargetDepsForTest(undefined); setBoundaryDatabaseForTest(undefined);
-    setTestDb(null);
+    setAskVersionProbeForTest(null); setTestDb(null);
     db.close();
   });
   return { tool, db, session, screen };
@@ -223,7 +250,7 @@ function onDriverEntry(tool: Tool, change: () => void): void {
 
 /** Every tmux call `when` matches fails, once the driver was entered. */
 function failCalls(when: (line: string) => boolean): void {
-  world.onCall = (out: Out) => {
+  failing = (out) => {
     if (out.session !== null && when(out.line)) throw new Error(`Command failed: tmux ${out.line}`);
   };
 }
@@ -287,6 +314,11 @@ const boundRelay = ({ db, tool }: World): string =>
     from: { worktreeId: OTHER, instanceId: 'claude' }, to: { worktreeId: WT, instanceId: tool }, hops: 1, expiresAt: NOW + 86_400_000, now: NOW, bindMode: 'bound',
   }).id;
 
+const lastSend = (tool: Tool): SendResult['attempt'] => {
+  const last = getLastSendAttempt({ worktreeId: WT, cliToolId: tool, instanceId: tool });
+  return last && { state: last.state, reason: last.reason };
+};
+
 async function send(w: World): Promise<Omit<SendResult, 'bodyTries'>> {
   const relayId = boundRelay(w);
   const response = await settled(callRoute(JSON.stringify({ content: BODY, cliToolId: w.tool, relayId })));
@@ -294,6 +326,7 @@ async function send(w: World): Promise<Omit<SendResult, 'bodyTries'>> {
   return {
     status: response.status,
     sendOutcome: answer.sendOutcome,
+    attempt: lastSend(w.tool),
     relay: w.db.prepare('SELECT send_state AS state, hold_reason AS hold FROM session_relays WHERE id = ?').get(relayId) as SendResult['relay'],
     boundaries: listRetainedBoundaries(w.db, WT, w.tool)
       .sort((a, b) => a.seq - b.seq)
@@ -324,7 +357,9 @@ defineTableTest<SendResult>({
   run: async (row) => {
     const w = setup(row.tool as Tool);
     STOP_AT[row.stop as Stop](w);
-    return { ...(await send(w)), bodyTries: bodyTries() };
+    const result = { ...(await send(w)), bodyTries: bodyTries() };
+    expect(unmarked()).toEqual([]);
+    return result;
   },
 });
 
@@ -361,11 +396,6 @@ defineTableTest<Omit<SendResult, 'bodyTries'>>({
 });
 
 describe('the reason recorded beside the state', () => {
-  const lastSend = (tool: Tool) => {
-    const last = getLastSendAttempt({ worktreeId: WT, cliToolId: tool, instanceId: tool });
-    return last && { state: last.state, reason: last.reason };
-  };
-
   it.each([
     ['claude', 'composer never shown', { state: 'not-sent', reason: 'send-error' }],
     ['opencode-v2', 'picker open', { state: 'not-sent', reason: 'send-error' }],
@@ -471,5 +501,200 @@ describe('what reads the outcome', () => {
     expect(held).toEqual({ state: 'pending', delivery: 'uncertain', reason: 'send-error', waiting: BODY });
     expect(await deliver(w, relayId)).toEqual(held);
     expect(bodyTries()).toBe(1);
+  });
+});
+
+describe('a call that carries the body comes after the ticket was marked', () => {
+  /** Drivers that forget the mark, each by one way out, and what must be seen of them. */
+  const FORGETFUL: ReadonlyArray<[string, (session: string) => Promise<unknown>, RegExp]> = [
+    ['typed', (session) => sendKeys(session, BODY, false, { literal: true }), /^send-keys .*hello 4950$/],
+    ['pasted', (session) => new Promise<void>((resolve) => void execFile('tmux', ['paste-buffer', '-b', 'x', '-t', `=${session}:`], () => resolve())), /^paste-buffer /],
+    ['posted', () => fakeFetch(() => ({}))('http://127.0.0.1:4835/session/x/prompt', { method: 'POST' }), /^POST /],
+  ];
+  it.each(FORGETFUL)('a driver that forgets the mark is seen: %s', async (_way, carry, seen) => {
+    const w = setup('claude');
+    vi.spyOn(driver('claude'), 'sendMessage').mockImplementation(async () => {
+      await carry(w.session);
+      throw new Error('lost after the body');
+    });
+    // What the forgotten mark costs: the body went out, and the send says it did not.
+    expect((await send(w)).sendOutcome).toBe('not_sent');
+    expect(unmarked()).toEqual([expect.stringMatching(seen)]);
+  });
+
+  it('a driver that marks the ticket first is not', async () => {
+    const w = setup('claude');
+    vi.spyOn(driver('claude'), 'sendMessage').mockImplementation(async () => {
+      noteInputStart();
+      await sendKeys(w.session, BODY, false, { literal: true });
+      throw new Error('lost after the body');
+    });
+    expect((await send(w)).sendOutcome).toBe('unknown');
+    expect(carried).toEqual([{ line: expect.stringContaining(BODY), marked: true }]);
+  });
+
+  // Past the size the shared sender types, so it pastes.
+  const LONG = `${BODY} ${'x'.repeat(4_000)}`;
+  it.each(TOOLS.flatMap((tool) => [[tool, 'typed', BODY], [tool, 'pasted', LONG]] as const))('%s, %s', async (tool, way, content) => {
+    const w = setup(tool);
+    await settled(callRoute(JSON.stringify({ content, cliToolId: tool })));
+    expect(unmarked()).toEqual([]);
+    expect(carried.map((call) => (call.line.startsWith('paste-buffer') ? 'pasted' : 'typed'))).toEqual([way]);
+    expect(w.tool).toBe(tool);
+  });
+
+  it('copilot, a command with a selection list', async () => {
+    setup('copilot');
+    await settled(callRoute(JSON.stringify({ content: `/agent ${BODY}`, cliToolId: 'copilot' })));
+    expect(carried).toEqual([{ line: expect.stringContaining(BODY), marked: true }]);
+  });
+
+  it('opencode, over HTTP', async () => {
+    setup('opencode');
+    serveOpencode(500);
+    await settled(callRoute(JSON.stringify({ content: BODY, cliToolId: 'opencode' })));
+    expect(carried).toEqual([{ line: expect.stringMatching(/^POST /), marked: true }]);
+  });
+});
+
+describe('a refusal the wording must not decide', () => {
+  it.each([
+    ['before the body', (): void => undefined, { state: 'not-sent', reason: 'fence-misuse' }, 'not_sent'],
+    ['after the body', (): void => noteInputStart(), { state: 'indeterminate', reason: 'fence-misuse' }, 'unknown'],
+  ] as const)('a misuse of the fence, %s', async (_at, reach, attempt, sendOutcome) => {
+    const w = setup('claude');
+    vi.spyOn(driver('claude'), 'sendMessage').mockImplementation(async () => {
+      reach();
+      throw new FenceMisuseError('batch-ended', 'a step after its creation ended', readOwnSendTicket()!.requestId);
+    });
+    expect(await send(w)).toMatchObject({ attempt, sendOutcome });
+  });
+
+  // No relay: its ledger refuses the second dispatch by itself.
+  it.each([
+    ['unknown', 'not_sent', 'unknown'],
+    ['not_sent', 'unknown', 'unknown'],
+    ['not_sent', 'not_sent', 'not_sent'],
+  ] as const)('two dispatches that ended %s, then %s, and a keyboard that refused: %s', async (first, second, sendOutcome) => {
+    const w = setup('claude');
+    vi.spyOn(driver('claude'), 'sendMessage').mockImplementation(async () => {
+      for (const verdict of [first, second]) { noteDispatchStart(); noteDispatchFailed(verdict); }
+      throw new Error('OpenCode prompt not ready: timed out');
+    });
+    const response = await settled(callRoute(JSON.stringify({ content: BODY, cliToolId: w.tool })));
+    expect(((await response.json()) as { sendOutcome: string }).sendOutcome).toBe(sendOutcome);
+    expect(lastSend('claude')?.state).toBe(sendOutcome === 'unknown' ? 'indeterminate' : 'not-sent');
+  });
+});
+
+describe('two sends to one instance', () => {
+  const ASK = { A: '7a1f2c3d-0000-4000-8000-00000000000a', B: '7a1f2c3d-0000-4000-8000-00000000000b' };
+
+  /** A send with a relay and an ask of its own, on its way. */
+  function start(name: 'A' | 'B', w: World, over: { relayId?: string; askId?: string; content?: string } = {}) {
+    const relayId = over.relayId ?? boundRelay(w);
+    const askId = over.askId ?? ASK[name];
+    const work = callRoute(JSON.stringify({ content: over.content ?? `${BODY} ${name}`, cliToolId: w.tool, relayId, ask: { id: askId, protocol: 1 } }))
+      .then(async (response) => ({ status: response.status, body: (await response.json()) as Record<string, unknown> }));
+    return { relayId, askId, work };
+  }
+  const relayRow = (w: World, id: string) =>
+    w.db.prepare('SELECT state, send_state, hold_reason, bind_attempt_id FROM session_relays WHERE id = ?').get(id) as Record<string, unknown>;
+  const askRow = (w: World, id: string) =>
+    w.db.prepare('SELECT send_state, attribution_state, reason FROM ask_correlations WHERE ask_id = ?').get(id) as Record<string, unknown>;
+  const brief = (w: World) =>
+    listRetainedBoundaries(w.db, WT, w.tool).map(({ state, attempts, lastOutcome, claimToken }) => ({ state, attempts, lastOutcome, claimToken }));
+
+  /** Move the fake clock until `reached`. */
+  async function until(reached: () => boolean): Promise<void> {
+    for (let step = 0; !reached() && step < 2_000; step++) {
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+      if (!reached()) await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(reached()).toBe(true);
+  }
+
+  /** claude refuses the first send it is handed, and holds the second until `release`. */
+  function refuseThenHold(w: World) {
+    const cliTool = driver(w.tool);
+    const real = cliTool.sendMessage.bind(cliTool);
+    let entered = 0;
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(cliTool, 'sendMessage').mockImplementation(async (...args) => {
+      entered += 1;
+      if (entered === 1) w.screen.override = LOADING;
+      else {
+        w.screen.override = null;
+        await held;
+      }
+      return real(...args);
+    });
+    return { entered: () => entered, release: () => release() };
+  }
+
+  it('one refused before its body settles its own relay, ask and brief, and none of the next one’s', async () => {
+    const w = setup('claude');
+    setAskVersionProbeForTest(async () => '99.0.0');
+    const agent = refuseThenHold(w);
+
+    const a = start('A', w);
+    await until(() => agent.entered() === 1);
+    const tokenOfA = brief(w)[0].claimToken;
+    expect(tokenOfA).toEqual(expect.any(String));
+    const b = start('B', w);
+    await until(() => relayRow(w, b.relayId).bind_attempt_id !== null);
+
+    const answerA = await settled(a.work);
+    await until(() => agent.entered() === 2);
+    expect(answerA).toMatchObject({ status: 500, body: { sendOutcome: 'not_sent', relayId: a.relayId, ask: { id: a.askId, sendState: 'not_sent' } } });
+    expect(answerA.body).not.toHaveProperty('relaySettled');
+    expect(relayRow(w, a.relayId)).toMatchObject({ send_state: 'failed', hold_reason: null });
+    expect(askRow(w, a.askId)).toEqual({ send_state: 'not_sent', attribution_state: 'unmatched', reason: 'not_sent' });
+
+    // B holds what it reserved and claimed.
+    const reservedB = relayRow(w, b.relayId);
+    expect(reservedB).toEqual({ state: 'pending', send_state: 'awaiting', hold_reason: null, bind_attempt_id: expect.any(String) });
+    expect(reservedB.bind_attempt_id).not.toBe(relayRow(w, a.relayId).bind_attempt_id);
+    expect(askRow(w, b.askId)).toEqual({ send_state: 'reserved', attribution_state: 'pending', reason: null });
+    const [claimed] = brief(w);
+    expect(claimed).toEqual({ state: 'claimed', attempts: 1, lastOutcome: 'not_sent', claimToken: expect.any(String) });
+    expect(claimed.claimToken).not.toBe(tokenOfA);
+    expect(carried).toEqual([]);
+
+    const settledA = [relayRow(w, a.relayId), askRow(w, a.askId)];
+    agent.release();
+    expect(await settled(b.work)).toMatchObject({ status: 201, body: { sendOutcome: 'sent', ask: { id: b.askId, sendState: 'sent' } } });
+    expect(relayRow(w, b.relayId)).toMatchObject({ send_state: 'sent', bind_attempt_id: reservedB.bind_attempt_id });
+    expect(askRow(w, b.askId)).toMatchObject({ send_state: 'sent' });
+    expect(brief(w)).toEqual([expect.objectContaining({ state: 'sent', attempts: 1, lastOutcome: 'sent', claimToken: claimed.claimToken })]);
+    expect([relayRow(w, a.relayId), askRow(w, a.askId)]).toEqual(settledA);
+    expect(carried.map((call) => [call.line.includes(`${BODY} A`), call.line.includes(`${BODY} B`)])).toEqual([[false, true]]);
+  });
+
+  it.each([
+    ['the same ask again', (first: { relayId: string; askId: string }) => ({ askId: first.askId, content: `${BODY} A` }), { status: 200, body: { ask: { sendState: 'reserved' } } }],
+    ['the same relay again', (first: { relayId: string; askId: string }) => ({ relayId: first.relayId }), { status: 409, body: { code: 'RELAY_BIND_CONFLICT', sendOutcome: 'unknown' } }],
+  ] as const)('%s leaves the first one’s records as they are', async (_name, over, expected) => {
+    const w = setup('claude');
+    setAskVersionProbeForTest(async () => '99.0.0');
+    const agent = refuseThenHold(w);
+    const a = start('A', w);
+    await until(() => agent.entered() === 1);
+    const before = [relayRow(w, a.relayId), askRow(w, a.askId), brief(w)];
+    expect(before[0]).toMatchObject({ send_state: 'awaiting' });
+
+    const again = start('B', w, over(a));
+    let answer: unknown = null;
+    void again.work.then((value) => { answer = value; });
+    // Without moving the clock: the first one is still waiting when the second is answered.
+    for (let i = 0; answer === null && i < 500; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(answer).toMatchObject(expected);
+    expect([relayRow(w, a.relayId), askRow(w, a.askId), brief(w)]).toEqual(before);
+    expect(agent.entered()).toBe(1);
+
+    await settled(a.work);
+    expect(relayRow(w, a.relayId)).toMatchObject({ send_state: 'failed' });
+    expect(askRow(w, a.askId)).toMatchObject({ send_state: 'not_sent' });
   });
 });
