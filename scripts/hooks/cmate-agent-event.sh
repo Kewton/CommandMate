@@ -339,6 +339,28 @@ if [ "$EVENT" = "post_tool_use" ] && [ "$TOOL" = "antigravity" ] && [ -n "$HOOK_
     BODY="$BODY,\"stepIdx\":$STEP_IDX"
   fi
 fi
+# Issue #4839. codex names the turn a `UserPromptSubmit` or `Stop` is about
+# (`turn_id`), and marks a subagent's prompt with `agent_id`. The server pairs the
+# prompt with the end of that turn in codex's own record, and does not count a
+# subagent's prompt as the instance's. Forwarded on those two events of codex only,
+# and only when the payload has a value, so every other body is what it was. Text
+# inside the prompt cannot produce either: its quotes are escaped.
+if [ "$TOOL" = "codex" ] && [ -n "$HOOK_JSON" ]; then
+  case "$EVENT" in
+    user_prompt_submit|stop)
+      TURN_ID="$(json_string_field "$HOOK_JSON" 'turn_id')"
+      if [ -n "$TURN_ID" ]; then
+        BODY="$BODY,\"turnId\":\"$(json_escape "$TURN_ID")\""
+      fi
+      ;;
+  esac
+  if [ "$EVENT" = "user_prompt_submit" ]; then
+    AGENT_ID="$(json_string_field "$HOOK_JSON" 'agent_id')"
+    if [ -n "$AGENT_ID" ]; then
+      BODY="$BODY,\"agentId\":\"$(json_escape "$AGENT_ID")\""
+    fi
+  fi
+fi
 BODY="$BODY}"
 
 # Token via --header rather than the command line of a subprocess: argv is world

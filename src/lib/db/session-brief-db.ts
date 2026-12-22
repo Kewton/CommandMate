@@ -172,6 +172,43 @@ export function listRetainedBoundaries(db: Database.Database, worktreeId: string
 }
 
 /**
+ * The conversation an instance's rows say it is in, and when its process was launched
+ * (Issue #4839, section 2-4). Read only.
+ *
+ *  - The conversation is the newest row's, passing over an `explicit` row with no id
+ *    (`--with-brief` opens one while the conversation goes on). Any other row with no
+ *    id is a conversation that began and has not said its id: null, never an older one's.
+ *  - The launch is the newest row whose evidence is the launch itself. A row a hook or
+ *    a reset opened is dated after the first turn began, so it never stands in.
+ *
+ * Rows of another tool (the instance id was used by it) say nothing about this one.
+ */
+export function readBoundaryConversation(
+  db: Database.Database,
+  worktreeId: string,
+  instanceId: string,
+  cliToolId: string
+): { conversationId: string | null; launchedAt: number | null } {
+  const newest = db
+    .prepare(
+      `SELECT conversation_id AS id, cli_tool_id AS tool FROM session_brief_boundaries
+       WHERE worktree_id = ? AND instance_id = ? AND NOT (kind = 'explicit' AND COALESCE(conversation_id, '') = '')
+       ORDER BY seq DESC LIMIT 1`
+    )
+    .get(worktreeId, instanceId) as { id: string | null; tool: string } | undefined;
+  const launch = db
+    .prepare(
+      `SELECT opened_at AS at, cli_tool_id AS tool FROM session_brief_boundaries
+       WHERE worktree_id = ? AND instance_id = ? AND evidence = 'launch' ORDER BY seq DESC LIMIT 1`
+    )
+    .get(worktreeId, instanceId) as { at: number; tool: string } | undefined;
+  return {
+    conversationId: newest?.tool === cliToolId ? newest.id || null : null,
+    launchedAt: launch?.tool === cliToolId ? launch.at : null,
+  };
+}
+
+/**
  * How long the instance has been the same thing (design §3.7): #4221's incarnation,
  * how it was issued (#4222's `issued_by`), and whether the instance is on the roster.
  */

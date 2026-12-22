@@ -65,6 +65,8 @@ import {
   promptWaitingMessage,
   PROMPT_WAITING_CODE,
 } from '@/lib/session/prompt-waiting-guard';
+import { noteCodexInputStart } from '@/lib/session/codex-turn-binding';
+import { observeInputStart } from '@/lib/session/instance-input-lock';
 import { createLogger } from '@/lib/logger';
 import { classifySendFailure } from '@/lib/session/send-attempt-state';
 import { PLAN_REVIEW_SEND_REFUSED_CODE } from '@/lib/session/send-attempt-types';
@@ -257,7 +259,12 @@ export async function POST(
           { worktreeId: id, instanceId, cliToolId: target.cliToolId, resolvedBy: target.resolvedBy },
           [sessionName]
         ),
-        () => cliTool.sendMessage(id, command, instanceId),
+        // Issue #4839: when the body started going in is noted, as for `sendUserMessage`.
+        () =>
+          observeInputStart(
+            () => cliTool.sendMessage(id, command, instanceId),
+            (at) => noteCodexInputStart({ worktreeId: id, cliToolId: target.cliToolId, instanceId }, at)
+          ),
         (opened) => {
           ticket = opened;
         }
