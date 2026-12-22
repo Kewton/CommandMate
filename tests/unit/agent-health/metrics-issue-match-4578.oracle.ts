@@ -4,9 +4,9 @@
  * hand from the invariants I1–I3 and I6 of the Issue's brief.
  *
  *   I1  a line of the body equals `<!-- key -->` exactly (only a trailing CR is dropped); a line inside a
- *       ``` fence is not counted
+ *       ``` or ~~~ fence is not counted
  *   I2  the first line wins, as it always did
- *   I3  several Issues: one matching on its first line, else the smallest number; the rest are reported
+ *   I3  several Issues: one matching on its first line, else a later line; the smallest number among equals; the rest are reported
  *   I6  never twice for the same key on the same day, but another key's comment does not silence this one
  */
 
@@ -18,6 +18,8 @@ export type MatchedOn = 'first-line' | 'later-line';
 export const TARGET = 4579;
 /** A newer Issue that has the key on its first line. */
 export const NEWER_FIRST = 5000;
+/** An older Issue that has the key on its first line. */
+export const OLDER_FIRST = 2000;
 /** Older Issues that have the key on a later line. */
 export const OLDER_LATER = 4000;
 export const OLDEST_LATER = 3000;
@@ -30,6 +32,7 @@ export const PLACES = {
   'third line, CRLF body': 'later-line',
   'last line, no newline after it': 'later-line',
   'after a closed fence': 'later-line',
+  'after a closed tilde fence': 'later-line',
   'after a line that only looks like a fence': 'later-line',
   absent: null,
   'trailing space': null,
@@ -40,6 +43,10 @@ export const PLACES = {
   'inside a fence with a language': null,
   'inside a long fence that holds a short one': null,
   'inside a fence that never closes': null,
+  'inside a tilde fence': null,
+  // A fence is closed by its own character only.
+  'inside a tilde fence, after a line of backticks': null,
+  'inside a fence, after a line of tildes': null,
   'only a longer key that starts with it': null,
   'only a shorter key it starts with': null,
 } as const satisfies Record<string, MatchedOn | null>;
@@ -49,6 +56,7 @@ export const ISSUE_SETS = [
   'target only',
   'no issue',
   'target, and a newer one matching on its first line',
+  'target, and an older one matching on its first line',
   'target, and two older ones matching on a later line',
 ] as const;
 export type IssueSet = (typeof ISSUE_SETS)[number];
@@ -69,6 +77,8 @@ export function findOracle(row: Row): FoundIssue | null {
     case 'target, and a newer one matching on its first line':
       if (target === 'first-line') return { number: 4579, matchedOn: 'first-line', others: [5000] };
       return { number: 5000, matchedOn: 'first-line', others: target === null ? [] : [4579] };
+    case 'target, and an older one matching on its first line':
+      return { number: 2000, matchedOn: 'first-line', others: target === null ? [] : [4579] };
     case 'target, and two older ones matching on a later line':
       if (target === 'first-line') return { number: 4579, matchedOn: 'first-line', others: [3000, 4000] };
       return { number: 3000, matchedOn: 'later-line', others: target === null ? [4000] : [4000, 4579] };

@@ -14,6 +14,7 @@ import {
   COMMENTS,
   ISSUE_SETS,
   NEWER_FIRST,
+  OLDER_FIRST,
   OLDER_LATER,
   OLDEST_LATER,
   PLACES,
@@ -38,6 +39,7 @@ const BODIES: Record<Place, string> = {
   'third line, CRLF body': `${OTHER_LINE}\r\n<!-- metrics:file-size:src/a.ts -->\r\n${LINE}\r\n# 親\r\n`,
   'last line, no newline after it': `${OTHER_LINE}\n# 親\n${LINE}`,
   'after a closed fence': `${OTHER_LINE}\n\`\`\`\nx\n\`\`\`\n${LINE}\n`,
+  'after a closed tilde fence': `${OTHER_LINE}\n~~~\nx\n~~~\n${LINE}\n`,
   'after a line that only looks like a fence': `${OTHER_LINE}\n\`\`\`x\`\`\` は例\n${LINE}\n`,
   absent: `${OTHER_LINE}\n# 親\n`,
   'trailing space': `${OTHER_LINE}\n${LINE} \n`,
@@ -48,6 +50,9 @@ const BODIES: Record<Place, string> = {
   'inside a fence with a language': `${OTHER_LINE}\n\`\`\`markdown\n${LINE}\n\`\`\`\n`,
   'inside a long fence that holds a short one': `${OTHER_LINE}\n\`\`\`\`\n\`\`\`\nx\n\`\`\`\n${LINE}\n\`\`\`\`\n`,
   'inside a fence that never closes': `${OTHER_LINE}\n\`\`\`\n${LINE}\n`,
+  'inside a tilde fence': `${OTHER_LINE}\n~~~\n${LINE}\n~~~\n`,
+  'inside a tilde fence, after a line of backticks': `${OTHER_LINE}\n~~~\n\`\`\`\n${LINE}\n~~~\n`,
+  'inside a fence, after a line of tildes': `${OTHER_LINE}\n\`\`\`\n~~~\n${LINE}\n\`\`\`\n`,
   'only a longer key that starts with it': `${OTHER_LINE}\n<!-- ${KEY}.bak -->\n`,
   'only a shorter key it starts with': `${OTHER_LINE}\n<!-- metrics:complexity:src/app/api/worktrees/[id]/send -->\n`,
 };
@@ -61,6 +66,8 @@ function issuesOf(set: IssueSet, place: Place): MetricsIssue[] {
       return [target];
     case 'target, and a newer one matching on its first line':
       return [target, { number: NEWER_FIRST, body: `${LINE}\n` }];
+    case 'target, and an older one matching on its first line':
+      return [target, { number: OLDER_FIRST, body: `${LINE}\n` }];
     case 'target, and two older ones matching on a later line':
       // The smallest number is neither the first nor the last of the list.
       return [
@@ -120,7 +127,7 @@ defineTableTest({
 });
 
 describe('the size of the tables (#4578)', () => {
-  it('has 18 places, 4 issue sets and 9 comment sets', () => {
-    expect([Object.keys(PLACES).length, ISSUE_SETS.length, Object.keys(COMMENTS).length]).toEqual([18, 4, 9]);
+  it('has 22 places, 5 issue sets and 9 comment sets', () => {
+    expect([Object.keys(PLACES).length, ISSUE_SETS.length, Object.keys(COMMENTS).length]).toEqual([22, 5, 9]);
   });
 });

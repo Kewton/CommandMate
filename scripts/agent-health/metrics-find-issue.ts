@@ -8,8 +8,9 @@
  * Prints one line and exits 0:
  *   found=<n> matched=<first-line|later-line> commented_today=<0|1> [others=<n,…>]
  *   found=none
- * Exits 2 with nothing on stdout when the arguments are wrong or gh did not answer: "could not look" must
- * never read as "not found", which files a new Issue.
+ * Exits 2 with nothing on stdout when the arguments are wrong, gh did not answer, no Issue matched in a list
+ * cut at its limit, or the Issue has too many comments to have seen them all: "could not look" must never
+ * read as "not found" (which files a new Issue) or as "not commented today" (which comments again).
  */
 
 import { spawnSync } from 'child_process';
@@ -20,6 +21,10 @@ import {
 } from '../../src/lib/agent-health/metrics-issue-match';
 
 const REPO = 'Kewton/CommandMate';
+/** gh cuts the list here without saying so. */
+const LIST_LIMIT = 200;
+/** From this many comments on, `gh issue view` is not taken to have returned all of them. */
+const COMMENTS_LIMIT = 100;
 const USAGE = 'Usage: npx tsx scripts/agent-health/metrics-find-issue.ts --key <metrics:…> --date <YYYY-MM-DD>';
 
 export interface ExecResult {
@@ -85,7 +90,8 @@ export function main(argv: readonly string[], overrides: Partial<MetricsFindIssu
   }
 
   const listed = deps.exec('gh', [
-    'issue', 'list', '--repo', REPO, '--label', 'metrics', '--state', 'open', '--limit', '200', '--json', 'number,body',
+    'issue', 'list', '--repo', REPO, '--label', 'metrics', '--state', 'open', '--limit', String(LIST_LIMIT),
+    '--json', 'number,body',
   ]);
   const issues = listed.status === 0 ? parseJson(listed.stdout) : undefined;
   if (!Array.isArray(issues) || !issues.every(isIssue)) {
@@ -95,6 +101,10 @@ export function main(argv: readonly string[], overrides: Partial<MetricsFindIssu
 
   const match = findMetricsIssue(args.key, issues);
   if (!match) {
+    if (issues.length >= LIST_LIMIT) {
+      deps.stderr(`open な metrics の Issue が ${LIST_LIMIT} 件以上あり、全部は見られなかった`);
+      return 2;
+    }
     deps.stdout('found=none');
     return 0;
   }
@@ -104,6 +114,11 @@ export function main(argv: readonly string[], overrides: Partial<MetricsFindIssu
     viewed.status === 0 ? (parseJson(viewed.stdout) as { comments?: unknown } | null | undefined)?.comments : undefined;
   if (!Array.isArray(comments) || !comments.every(isComment)) {
     deps.stderr(`#${match.number} のコメントを gh から取得できなかった`);
+    return 2;
+  }
+
+  if (comments.length >= COMMENTS_LIMIT) {
+    deps.stderr(`#${match.number} のコメントが ${COMMENTS_LIMIT} 件以上あり、全部を見られたと言えない`);
     return 2;
   }
 

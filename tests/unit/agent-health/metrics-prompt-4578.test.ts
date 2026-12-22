@@ -40,4 +40,8 @@ describe('docs/agent-health/metrics-prompt.md (#4578)', () => {
   it('puts the date on line 1 of a comment and the key on line 2', () => {
     expect(PROMPT).toMatch(/\n *<!-- metrics-date:<YYYY-MM-DD> -->\n *<!-- <key> -->\n *<summary と evidence>\n/);
   });
+
+  it('takes the date of the comment from the same JST date as --date', () => {
+    expect(PROMPT).toContain('1 行目の `<YYYY-MM-DD>` は `--date` に渡したのと同じ JST の日付');
+  });
 });

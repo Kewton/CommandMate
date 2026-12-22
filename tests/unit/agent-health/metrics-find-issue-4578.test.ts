@@ -69,6 +69,10 @@ function comments(...bodies: string[]): { comments: { body: string }[] } {
   return { comments: bodies.map((body) => ({ body })) };
 }
 
+function withoutKey(count: number): { number: number; body: string }[] {
+  return Array.from({ length: count }, (_, i) => ({ number: i + 1, body: '<!-- metrics:complexity:src/b.ts -->' }));
+}
+
 function find(args: readonly string[] = ['--key', KEY, '--date', DATE]): {
   status: number | null;
   stdout: string;
@@ -134,6 +138,42 @@ describe('metrics-find-issue (#4578)', () => {
     expect(run.stdout).toBe('found=none\n');
     expect(run.status).toBe(0);
     expect(run.calls).toEqual([LIST]);
+  });
+
+  it('says found=none for 199 Issues without the key: the list is complete', () => {
+    answer('list', withoutKey(199));
+    expect(find()).toMatchObject({ status: 0, stdout: 'found=none\n', calls: [LIST] });
+  });
+
+  it('exits 2, not found=none, when the list is as long as its limit: the rest was not seen', () => {
+    answer('list', withoutKey(200));
+    const run = find();
+    expect(run.status).toBe(2);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toContain('[metrics-find-issue]');
+    expect(run.calls).toEqual([LIST]);
+  });
+
+  it('still answers with an Issue it saw in a list as long as its limit', () => {
+    answer('list', [...withoutKey(199), PARENT]);
+    answer('view', comments());
+    expect(find()).toMatchObject({ status: 0, stdout: 'found=4579 matched=later-line commented_today=0\n' });
+  });
+
+  it('answers for an Issue with 99 comments', () => {
+    answer('list', [PARENT]);
+    answer('view', comments(...Array.from({ length: 99 }, () => 'x')));
+    expect(find()).toMatchObject({ status: 0, stdout: 'found=4579 matched=later-line commented_today=0\n' });
+  });
+
+  it('exits 2 without a found= line for an Issue with 100 comments: there may be more', () => {
+    answer('list', [PARENT]);
+    answer('view', comments(...Array.from({ length: 100 }, () => 'x')));
+    const run = find();
+    expect(run.status).toBe(2);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toContain('[metrics-find-issue]');
+    expect(run.calls).toEqual([LIST, view(4579)]);
   });
 
   it.each([

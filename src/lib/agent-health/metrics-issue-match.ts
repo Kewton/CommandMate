@@ -24,22 +24,26 @@ export interface MetricsIssueMatch {
 /** Any key's identifier line (`metricKey` in metrics-rules.ts always starts with `metrics:`). */
 const KEY_LINE = /^<!-- metrics:.* -->$/;
 
-/** Three or more backticks; an info string holds none (```` ```x``` ```` is inline code, not a fence). */
-const FENCE = /^ {0,3}(`{3,})([^`]*)$/;
+/**
+ * Three or more backticks or tildes, then the info string. After backticks it holds no backtick
+ * (```` ```x``` ```` is inline code, not a fence).
+ */
+const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$/;
 
 /**
- * The lines of a text without a trailing CR; null for a line that belongs to a ``` fence, where a key is an
- * example and not an identifier. As on GitHub, a fence that never closes runs to the end.
+ * The lines of a text without a trailing CR; null for a line that belongs to a ``` or ~~~ fence, where a key is an
+ * example and not an identifier. As on GitHub, a fence is closed by its own
+ * character, at least as many of them, and one that never closes runs to the end.
  */
 function linesOutsideFences(text: string): (string | null)[] {
-  let fence: number | null = null;
+  let fence: string | null = null;
   return text.split('\n').map((raw) => {
     const line = raw.replace(/\r$/, '');
     const marker = FENCE.exec(line);
     if (fence === null) {
       if (!marker) return line;
-      fence = marker[1].length;
-    } else if (marker && marker[1].length >= fence && marker[2].trim() === '') {
+      fence = marker[1];
+    } else if (marker && marker[1].startsWith(fence) && marker[2].trim() === '') {
       fence = null;
     }
     return null;
