@@ -33,7 +33,8 @@ const tmux = vi.hoisted(() => ({
   /** Commands the fake knows and failed, but for the two questions whose answer is a failure. */
   failed: [] as string[],
   unexpected: [] as string[],
-  gitInFlight: 0,
+  /** Real git commands and real `fs/promises` calls not answered yet: the fake clock stands still for them. */
+  realInFlight: 0,
   /** Real milliseconds added to each `realpath` of the product: a slow machine. */
   realpathDelayMs: 0,
   gitEnv: {} as Record<string, string | undefined>,
@@ -129,10 +130,10 @@ vi.mock('child_process', async (importOriginal) => {
   const execFile = (file: string, args: string[], options?: unknown, callback?: unknown): unknown => {
     const done = (typeof options === 'function' ? options : callback) as Done | undefined;
     if (file === 'git') {
-      tmux.gitInFlight += 1;
+      tmux.realInFlight += 1;
       const given = (typeof options === 'object' ? options : {}) as Record<string, unknown>;
       return actual.execFile('git', args, { ...given, env: tmux.gitEnv as NodeJS.ProcessEnv, encoding: 'utf8' }, (error, stdout, stderr) => {
-        tmux.gitInFlight -= 1;
+        tmux.realInFlight -= 1;
         done?.(error, String(stdout), String(stderr));
       });
     }
@@ -179,7 +180,19 @@ vi.mock('fs/promises', async (importOriginal) => {
     if (tmux.realpathDelayMs > 0) await new Promise((resolve) => realSetTimeout(resolve, tmux.realpathDelayMs));
     return actual.realpath(file);
   };
-  const mocked = { ...actual, realpath };
+  const counted = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+    tmux.realInFlight += 1;
+    try {
+      return await call(...args);
+    } finally {
+      tmux.realInFlight -= 1;
+    }
+  };
+  const { access, open, readdir, stat } = actual;
+  const mocked = {
+    ...actual,
+    realpath: counted(realpath), access: counted(access), open: counted(open), readdir: counted(readdir as never), stat: counted(stat as never),
+  };
   return { ...mocked, default: mocked };
 });
 
@@ -296,11 +309,11 @@ async function send(body: Record<string, unknown>) {
   void POST(request as unknown as NextRequest, { params: Promise.resolve({ id: WT }) }).then((r) => { response = r; }, (e) => { error = e; });
   const start = Date.now();
   while (!response && !error && Date.now() - start < 200_000) {
-    for (let i = 0; i < 10 || tmux.gitInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 10 || tmux.realInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
     await vi.advanceTimersByTimeAsync(100);
   }
   for (let waited = 0; waited < SETTLE_MS; waited += 100) {
-    for (let i = 0; i < 5 || tmux.gitInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 5 || tmux.realInFlight > 0; i++) await new Promise((resolve) => setImmediate(resolve));
     await vi.advanceTimersByTimeAsync(100);
   }
   if (!response) throw error ?? new Error('no answer');
