@@ -954,6 +954,20 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 40_000],
   },
   {
+    name: '8: nor does the end written twice',
+    lines: [
+      { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"A' },
+      { complete: 'A', ago: 60_000 },
+      { complete: 'A', ago: 59_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
     name: '8 control: the start of A is before the part that was read: its end settles U(A)',
     lines: [
       { complete: 'A', ago: 60_000 },
