@@ -34,6 +34,14 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 このスクリプトは bash 専用で、zsh から source すると `.env` を 1 変数も読み込みません
 （Issue #2132 以降はエラーで失敗しますが、正しい手段は上記の 2 スクリプトです）。
 
+## ⚠️ 継いだ CM_DB_PATH / CM_ROOT_DIR が .env と食い違うとき（Issue #4916）
+
+エージェントのシェルが既定の tmux サーバーなどから継いだ `CM_DB_PATH` / `CM_ROOT_DIR` と `.env` の値が食い違うと、`stop.sh` / `stop-server.sh` / `start.sh` / `build-and-start.sh` は**サーバーを止める前・ビルドの前に**理由（鍵の名前と `.env` のパス）と直し方を出して 0 以外で終わります。値そのものは表示しません。`HINT` は、外す変数と `.env` を合わせる道だけを書きます。
+
+直し方は 2 つです。継いだ変数をそのシェルで外して同じ 1 回の呼び出しで手順を流し直すか（エージェントの Bash のようにコマンドごとに新しいシェルになる所では、外すのと流し直しを同じ 1 回の呼び出しで行う。自分で指定したのでなければ `CM_PORT`・`MCBD_PORT` も外す）、`.env` の値を環境に合わせるかです。`unset` は打ったシェルにだけ効きます。
+
+`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` がそれぞれ判定して止まります。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
+
 ## 使用方法
 
 ```bash
@@ -46,7 +54,7 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 ## パラメータ
 
 - **branch_name**: 対象ブランチ名（省略可）。指定時は `git worktree list` からディレクトリを解決する。
-- **--port {number}**: 起動ポート番号（省略可）。指定時は `CM_PORT` 環境変数を設定してサーバーを起動する。未指定時はデフォルト（3000）。
+- **--port {number}**: 起動ポート番号（省略可）。指定時は `CM_PORT` 環境変数を設定してサーバーを起動する。未指定時は、継いだ `CM_PORT` → `.env` の `CM_PORT` → `MCBD_PORT` → 3000 の順で決まる。
 
 ## 実行手順
 
@@ -66,13 +74,15 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 **ポート指定なしの場合:**
 ```bash
-cd {TARGET_DIR} && ./scripts/stop.sh && ./scripts/build-and-start.sh --daemon
+cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then CM_PORT="$(./scripts/check-live-checkout.sh --except-port auto)" && export CM_PORT; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && ./scripts/stop.sh && ./scripts/build-and-start.sh --daemon
 ```
 
 **ポート指定ありの場合:**
 ```bash
-cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/build-and-start.sh --daemon
+cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/check-live-checkout.sh --except-port {port}; else echo 'WARNING: scripts/check-live-checkout.sh is not in this branch; continuing without the check.' >&2; fi; } && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/build-and-start.sh --daemon
 ```
+
+先頭の `check-live-checkout.sh` は、**止める前に**、同じディレクトリから動いている本番のうち、止めるポート以外のものを探す（Issue #4572。`auto` は `stop.sh` と同じ決め方のポートで、そのポートを `CM_PORT` として停止と起動にも渡す）。`CM_BUILD_OVER_LIVE_PID` はここでは効かない。見つかったら何も止めずに断るので、出た `ERROR` をそのまま報告して止まる（別のポートの本番を勝手に止めない）。このファイルが無い古いブランチでは、警告を 1 行出して今までどおり進む。
 
 **注意**: ポート競合が発生した場合は `lsof -nP -iTCP:{port} -sTCP:LISTEN -t` で**待ち受け中の**プロセスを特定し、killしてから再試行する。
 `-sTCP:LISTEN` を外すと、そのポートに接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで返り、止めると CommandMate 以外のタブの通信も一斉に切れる（Issue #2473）。
@@ -86,17 +96,17 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh && CM_PORT={port} ./scripts/
   ディレクトリ: {TARGET_DIR}
   ブランチ:     {branch_name}
   PID:          [プロセスID]
-  ポート:       {port} (デフォルト: 3000)
+  ポート:       {port}（決め方: 継いだ CM_PORT → .env の CM_PORT → MCBD_PORT → 3000）
   URL:          http://localhost:{port}
   ログ:         {TARGET_DIR}/logs/server.log
 
 🔧 操作コマンド:
   ログ確認: tail -f {TARGET_DIR}/logs/server.log
-  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh
+  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh   # stop-server.sh はいつも、stop.sh は PM2 が無いとき logs/server.pid のプロセスも止まる
 ```
 
 **注意**:
 - `./scripts/stop.sh` / `./scripts/build-and-start.sh` / `./scripts/start.sh` / `./scripts/restart-nobuild.sh` はプロジェクトルートの `.env` ファイルを自動読み込みする（`CM_PORT`, `CM_DB_PATH` 等）。
 - `--port` オプションで `CM_PORT` を明示指定した場合、`.env` の値より優先される（環境変数が既にセットされている場合は `.env` で上書きされない仕様）。
-- 複数ポートで起動している場合、特定ポートだけ停止するには必ず `CM_PORT={port}` を付けること。
+- `stop-server.sh` はいつも、`stop.sh` は PM2 が入っていないとき、指定した `CM_PORT` の待ち受けに加えてその作業木の `logs/server.pid` のプロセスも port に関わらず止める。
 - 起動ログに `[env] ...` の警告が出た場合、`.env` は存在するのに 1 変数も読み込めていない（Issue #2132）。その状態では Web Push・DB パス・worktree ルートがすべて既定値になっているので、報告して原因を潰すこと。

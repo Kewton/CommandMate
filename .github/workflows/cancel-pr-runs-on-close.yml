@@ -27,8 +27,11 @@ name: Cancel PR runs on close
 # One ci-pr.yml run was 12 jobs, 11 of them on our self-hosted runners, ~33
 # runner-minutes total (measured on run 33745109236, the run for PR #2280).
 #
-# Since #2638 it is 16 jobs (Unit Tests became 4 shards plus an aggregate job
+# With #2638 it became 16 jobs (Unit Tests became 4 shards plus an aggregate job
 # on ubuntu-latest), 14 of them on our self-hosted runners.
+#
+# Since #4691 it is 28 jobs, all on GitHub's runners. The counts above are what was
+# measured at the time; a run nobody reads still holds the jobs the next PR waits for.
 #
 # WHY NOT `concurrency`. Per-PR `concurrency` (#2329) cancels the previous run
 # when a NEW PUSH lands on the same PR. Merging is not a push to the PR, and
@@ -62,10 +65,8 @@ permissions:
 jobs:
   cancel:
     name: Cancel in-flight CI runs of the closed PR
-    # A fork PR gets a read-only GITHUB_TOKEN, so `gh run cancel` would 403; and
-    # a fork PR's ci-pr.yml jobs fall back to `ubuntu-latest` anyway (see the
-    # `runs-on` expression there), so there is no self-hosted capacity to
-    # reclaim. Skipping is the honest outcome, not a failure.
+    # A fork PR gets a read-only GITHUB_TOKEN, so `gh run cancel` would 403.
+    # Skipping is the honest outcome, not a failure.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     # [Issue #1830] No checkout, no npm, two API calls per run. Measured at a

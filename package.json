@@ -1,6 +1,6 @@
 {
   "name": "commandmate",
-  "version": "0.63.0",
+  "version": "0.64.0",
   "description": "No long blocks of time? Run an AI team from your phone. Git worktree sessions, task contracts and verification gates for Claude Code, Codex, Gemini CLI, Copilot, OpenCode, Antigravity and Command Code.",
   "keywords": [
     "ai-agents",
@@ -47,7 +47,7 @@
     "release-notes/"
   ],
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "NODE_ENV=development tsx server.ts",
     "build": "NODE_ENV=production next build",
     "build:cli": "tsc --project tsconfig.cli.json",
     "build:server": "tsc --project tsconfig.server.json && tsc-alias -p tsconfig.server.json",

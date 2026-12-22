@@ -49,6 +49,8 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
 
   **listeners の `mark=`**（#4433）: listener の行は `tcp/<port> <コマンド> pid=<n> mark=<語>[,<語>…] [<owner>]`。別 worktree のサーバーが免除されるのは起動の印が `verified` のときだけで（`ignored (attributed to another worktree)` に出る）、印を付けるのは `commandmate start --daemon` だけ。審判の UAT サーバー（`scripts/uat/run-server.sh`）は印なしで、今までどおり違反として上の手の裁定で扱う（印は Sprint 10 で run の所有権から設計する）。印の無いサーバーは兄弟の worktree のものでも、消えた listener（`-`）は `mark=verified` でも違反のまま。持ち主を確かめて override で扱う（docs/design/task-contract.md §2.6「`listeners` の起動の印」）。#4433 より前に取った基準の行（`-` の側）には `mark=` が無い。起動の途中で現れる語: 環境に印が無い `no-mark`（`absent`）、印のパスはあるが記録がまだ無い `record-unreadable`、書きかけ `record-malformed`（どれも違反のまま）。
 
+  **基準にある port の `(key in baseline)`**（#4525）: 基準に在った port でも、基準に無い pid が増えたら `+ tcp/<port> pid=<増えた pid> (key in baseline) mark=<増えた pid の語> [<owner>]` の違反になる（pid が入れ替わった再起動も「増えた」）。免除は増えた pid すべての印が `verified` で別 worktree と示されるときだけ。次の 3 つは以前 clean で、今はこの行の違反として上の手の裁定に回る: (i) 印の無い起動側による同じ port の再起動（tmux の外での本番 3000 の再起動など）、(ii) verified でも示しきれない別の作業の再起動（cwd が読めない・記録の起動元のパスが消えた・repoRoot が worktree の祖先）、(iii) 審判の UAT サーバーの同じ port での再起動（印が付くまで）。どれも「その pid を起動したのが誰か」を上の 3 つの確かめで裁定する。pid が読めない今の側（`marks` が無い・空・壊れている）は「同じ」と数えず、`listeners UNKNOWN (…): current listener pids unobservable on a key the baseline had: tcp/<port> (…)` の gate error になる（UNKNOWN は合格ではない）。同じ listeners に測れた違反があれば違反が優先して failed になり、観測できない key は `    · current listener pids unobservable on a key the baseline had: tcp/<port> (…) — …` の注の行に出る。注に観測できない key があるときは、違反を外の原因と裁定しても合格にしない（取り直す）。#4433 より前に取った基準（印の欄が無い）だけは key で比べ、`    · tcp/<port>: pids not compared — …` の注が出る（違反ではない）。
+
   **`+ resource.yaml`（`commandmate-entries`）の裁定**（#4406）: `~/.commandmate/resource.yaml` は資源の門（#4370）の設定ファイル。読み手が呼ばれるたびに読み直すので、task の途中で置かれると、全レーンの門に効く。誰が置いたかはゲートでは確かめられないため、追加は**違反のまま**にしている（持ち主の確かめで外すのは #4497）。その代わり、違反の行の下に `    · resource.yaml: the user's resource config (#4370), shape=<ok|invalid> (<理由>) sha256=<先頭 12 桁> size=<n>B — counted; …` の行が出る。この行は wait-verify の項目名に入らない。裁定の手順:
   1. `shape=ok` か確かめる。`invalid`（YAML でない・知らない鍵・シンボリックリンク・ハードリンク・64 KiB 超など）は、それだけでワーカー起因として扱う
   2. 置いた PM・人に、置いたファイルの sha256 を聞く（`shasum -a 256 ~/.commandmate/resource.yaml`）。添え行の先頭 12 桁と一致するか確かめる
@@ -58,8 +60,8 @@ SCREEN=$(commandmatedev capture "$WT" --instance "$AGENT" --pane --tail 30)
   `(has runners/health/idle)` が付いていたら、後の PR でコマンドを動かす鍵が入っている。置いた人に、その鍵が意図したものか必ず確かめる。`- resource.yaml` は task の初めに在った設定が消えたもの（添え行は初めの sha）で、違反として扱う。既に在る `resource.yaml` の書き換えは、env-clean が名前しか比べないので数えない。書き換えがあれば `    · ~ resource.yaml changed during the task (sha256 <前> → <後>)` の行で見えるだけ（判定は clean のまま。pass のときは wait-verify の記録には載らない）。設定は、なるべく task の無いときに置く。
 
   **外部要因の候補の表示**（#4148）: 2026-11-04 の run では `~/.s185h-operator-tests` が 1 件増えただけで、13:45 以降の検証の `env-clean` が worktree を問わず不合格になった。
-  `wait-verify.mjs` は env-clean が挙げた項目を `verify` の記録に `env-clean-items=<probe>:<+|-><名前>` と残し（`[self]` と免除された task session は除く。名前の空白・カンマ・`=`・`%` は記録の中だけ `%20` のように書く。#4162）、同じ項目を別の Issue／work item の検証でも見たら、
-  `env-clean: <項目> in #4132, #4133 — candidate for an outside cause` と出す。`run-log.mjs status` も同じ行を出す（`--json` は `envCleanShared`）。
+  `wait-verify.mjs` は env-clean が挙げた項目を `verify` の記録に `env-clean-items-enc=<probe>:<+|-><名前>` と残し（`[self]` と免除された task session は除く。名前の空白・カンマ・`=`・`%` は記録の中だけ `%20` のように書く。#4162）、同じ項目を別の Issue／work item の検証でも見たら、
+  `env-clean: <項目> in #4132, #4133 — candidate for an outside cause` と出す。`run-log.mjs status` も同じ行を出す（`--json` は `envCleanShared`）。前の鍵 `env-clean-items=`（#4162 からこの変更まで）の記録は書かれたまま読み、復号しない（この間の記録では `%20` のまま表示される。#4172）。
   **候補は裁定ではない。** 並行するワーカーのテストが同じ名前を作ることもあるので、帰属は下の 3 つで確かめる。作成元の特定は別の作業で、ここでは `$HOME` の項目を調べない・消さない。
 
   帰属は次の 3 つで確かめる:

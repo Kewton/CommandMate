@@ -249,6 +249,8 @@ CM_PORT=3011 ./scripts/restart-nobuild.sh
 
 > **Note**: If a `.env` exists at startup and not one of its variables reached the process, the server prints an `[env] ...` warning to the startup log (Issue #2132). That warning means the whole environment is missing, so Web Push, the database path and the worktree root are all on their defaults.
 
+> **Note (inherited environment variables that disagree with `.env`, Issue #4916)**: When an inherited `CM_DB_PATH` or `CM_ROOT_DIR` (for example from the default tmux server) disagrees with `.env`, `stop.sh`, `stop-server.sh`, `start.sh` and `build-and-start.sh` exit non-zero **before stopping the server or building**, naming the key, the `.env` path and the fix (only the variables to unset and the `.env` alignment — no stop or start command); they never print the values. To fix it, unset the inherited variables in that shell and rerun the procedure in the same single invocation (where each command gets a new shell, such as in an agent's Bash tool, do both in that same invocation; also unset `CM_PORT` and `MCBD_PORT` unless you set them yourself for this run), or align the value in `.env`. `unset` only affects the shell you run it in. `restart-nobuild.sh` also stops (its inner `stop-server.sh` makes the check). `restart.sh` (the path without PM2) stops in its inner `stop.sh` and `start.sh`. A `CM_PORT`-only difference prints the port in use and continues as before (`CM_PORT=3011 ./scripts/...` and `/rebuild --port` keep working). `status.sh` and `health-check.sh` only warn because they are read-only, and keep their stdout and exit code unchanged. Different spellings of the same location (relative vs absolute, `./`, `..`, `//`, a trailing `/`, a symlinked parent, one pair of surrounding quotes, CRLF, trailing whitespace and a trailing ` # comment`) are not mismatches. When there is no `.env`, or the key is absent from `.env`, there is nothing to compare, so this guard does not apply and the inherited value is used silently. Direct `npm start` / `npm run dev` / `npm run db:init`, the PM2 route of `restart.sh`, and legacy `MCBD_*` / `DATABASE_PATH` are out of scope.
+
 ### Process Management (PM2 Recommended)
 
 PM2 deployment example:
@@ -485,15 +487,29 @@ git pull origin main
 # Update dependencies
 npm install
 
+# Stop the server, before the build (PM2 or Systemd, whichever you use)
+pm2 stop commandmate
+sudo systemctl stop commandmate
+
 # Build (Next.js + CLI + server)
 npm run build:all
 
-# When using PM2
-pm2 restart commandmate
-
-# When using Systemd
-sudo systemctl restart commandmate
+# Start it again (PM2 or Systemd, whichever you use)
+pm2 start commandmate
+sudo systemctl start commandmate
 ```
+
+**The server is down while it builds.** Building while it runs would replace the `.next` it is serving and break the screens that are open, hence this order.
+
+#### Builds are refused in a checkout where production is running (Issue #4572)
+
+While a production server (`node dist/server/server.js`) runs from the same directory, `npm run build`, `npx next build` and `./scripts/build-and-start.sh` end with the reason and its PID. The server, DB, logs, `.next` and `dist/` stay unchanged. `next lint` and `next typegen` read the same config, so they are refused too. `npm run build:cli` and `npm run build:server` on their own are not covered (they do not write `.next`).
+
+- The fix is to stop the server first, as in the steps above. For a build that is only a check, use another worktree
+- To go on knowingly, put every PID from the error in front of that one command: `CM_BUILD_OVER_LIVE_PID=<PID>[,<PID>…] npm run build`. It has no effect if it differs at all from the servers running now. If the error shows `unverified` in place of a PID, use that word as the value. Do not `export` it (later builds would also go through while the same server runs)
+- `could not be ruled out` means it could not be determined whether production is running. It appears in a sandbox where `ps` is unavailable, or when another user's CommandMate runs on the same machine (its working directory cannot be read)
+- Some servers are not found: `NODE_ENV=production npx tsx server.ts` run directly, PM2's cluster mode, a server outside the container that builds, and a server started while the build is under way
+- `npm run dev` is not refused (it uses `.next-dev`), but it still shares the DB and port in `.env` with production
 
 > **Note**: `npm run build` only builds Next.js. Both PM2 and Systemd run `npm start` (= `node dist/server/server.js`), so use `npm run build:all` to also rebuild the server (`dist/server`) and the CLI (`dist/cli`).
 

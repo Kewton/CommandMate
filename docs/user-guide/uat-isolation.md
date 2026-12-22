@@ -45,7 +45,7 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 
 #### 環境は `env -i` で全部渡し、動いているプロセスで確かめる
 
-- 作業のシェルには本番の `CM_PORT`・`CM_DB_PATH`・`CM_ROOT_DIR`・`NODE_ENV` などが export されていることがある。最初に `env | grep '^CM_'` を見る。`scripts/load-env.sh` も dotenv も既にある変数を上書きしないので、worktree に `.env` を書いても本番の値が勝つ。「別のポートで動いた」は別の DB の証拠にならない。
+- 作業のシェルには本番の `CM_PORT`・`CM_DB_PATH`・`CM_ROOT_DIR`・`NODE_ENV` などが export されていることがある。最初に `env | grep '^CM_'` を見る。stop/start 系の script は `CM_DB_PATH`・`CM_ROOT_DIR` が `.env` と食い違えば止まり（#4916）、`npm start` などの直打ちと dotenv では既にある変数が上書きされず本番の値が勝つ。`.env` にその鍵を書いたときだけ止まる。鍵が無いと継いだ値を無言で使う。「別のポートで動いた」は別の DB の証拠にならない。
 - 起動は要る変数を全部書く（`env -i HOME="$HOME" PATH="$PATH" … CM_PORT=<port> CM_BIND=127.0.0.1 CM_DB_PATH=<run>/uat.db CM_ROOT_DIR=<run>/root node dist/server/server.js`）。`dist/server/server.js` は `npm run build:all` で作られる（`npm run build` だけでは無く、起動してすぐ落ちる）。dev モード（`tsx server.ts`）は `NODE_ENV=development` を明示する（シェルの `NODE_ENV=production` を拾うと production の build を探して落ちる）。隔離の worktree の `npm install` には `--include=dev` を付ける。
 - `CM_DB_PATH` は、worktree のビルドでは `/tmp` などのシステムディレクトリだと起動が失敗する（グローバルの CLI では HOME の下でないと失敗する）。run の下（worktree の中）に置く。
 - 確かめるのは設定ではなくプロセス。`ps eww -p <pid> | tr ' ' '\n' | grep -E '^(CM_|TMUX|HOME|NODE_ENV)'` で渡った値を、`lsof -p <pid> | grep -E '\.(db|sqlite)'` で開いている DB を見る。`GET /api/repositories` が使い捨てのリポジトリだけを返すことも確かめる。起動ログの `scheduleCount: 0` は DB が開けずに落ちたときにも出るので証拠にしない。本番の DB の mtime は WAL のため書き込みがあっても動かないことがあり、弱い証拠にとどまる。

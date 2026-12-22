@@ -4368,7 +4368,7 @@ Update available: yes
 | すでに最新 | `Already up to date` を表示 |
 | ローカルの方が新しい | ダウングレードせずスキップ |
 | ローカルまたはlatestがプレリリース | 比較不能としてスキップ |
-| 非グローバルインストール（git clone環境） | 手動更新手順（`git pull` → `npm install` → `npm run build:all` → 再起動）を案内 |
+| 非グローバルインストール（git clone環境） | 手動更新手順（`git pull` → `npm install` → 停止 → `npm run build:all` → 起動。ビルドの間サーバーは止まる）を案内 |
 
 ### 終了コード
 

@@ -635,9 +635,12 @@ In a git clone (development) environment, `commandmate update` does not update a
 ```bash
 git pull
 npm install
+commandmate stop             # the server stays down while it builds
 npm run build:all
-commandmate stop && commandmate start --daemon   # or: npm start
+commandmate start --daemon   # or: npm start
 ```
+
+> Stop before you build. A build is refused while production runs from the same directory ([Deployment Guide](../DEPLOYMENT.md#development-environment-git-clone)).
 
 > Run `npm run build:all`, not `npm run build`. The latter only builds Next.js and leaves the server (`dist/server`) and the CLI (`dist/cli`) stale.
 

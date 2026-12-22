@@ -1,6 +1,7 @@
 // Build-time version from package.json (not user-configurable, distinct from .env variables)
 const packageJson = require('./package.json');
 const createNextIntlPlugin = require('next-intl/plugin');
+const { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } = require('next/constants');
 
 const withNextIntl = createNextIntlPlugin('./src/i18n.ts');
 
@@ -97,4 +98,26 @@ const nextConfig = {
   },
 }
 
-module.exports = withNextIntl(nextConfig)
+function configFor(phase) {
+  if (phase !== PHASE_DEVELOPMENT_SERVER) {
+    return nextConfig;
+  }
+
+  return {
+    ...nextConfig,
+    distDir: '.next-dev',
+    typescript: {
+      ...nextConfig.typescript,
+      tsconfigPath: 'tsconfig.dev.json',
+    },
+  };
+}
+
+module.exports = (phase) => {
+  if (phase === PHASE_PRODUCTION_BUILD) {
+    // Issue #4572: a build replaces the .next a running production server serves. Loaded only here, so
+    // that the production server and dev start without scripts/.
+    require('./scripts/lib/live-checkout.cjs').assertBuildAllowed(__dirname);
+  }
+  return withNextIntl(configFor(phase));
+}

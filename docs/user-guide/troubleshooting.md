@@ -150,9 +150,18 @@ PWA の service worker が `/_next/static/` を先にキャッシュから返す
 
 | 原因 | 直し方 |
 |---|---|
-| 稼働中のサーバーの作業ディレクトリで `npm run build` を実行した（lint・tsc・test・build を一式回す検証を含む） | サーバーを再起動する（ビルドは要らない）。検証は別の worktree で回す |
-| 同じディレクトリで `npm run dev` を実行した（`next dev` は `.next` を消して開発用に作り直す。`/_next/static/*` が 400 になる） | dev を止めても直らない。**ビルドして**再起動する |
+| 前の版の checkout、または `CM_BUILD_OVER_LIVE_PID` を付けて、稼働中のサーバーの作業ディレクトリで `npm run build` を実行した（lint・tsc・test・build を一式回す検証を含む） | サーバーを再起動する（ビルドは要らない）。検証は別の worktree で回す。今の版では、本番が動いている間のビルドは断られる |
+| 前の版の checkout で、同じディレクトリで `npm run dev` を実行した（`next dev` は `.next` を消して開発用に作り直す。`/_next/static/*` が 400 になる） | dev を止めても直らない。**ビルドして**再起動する。今の版では dev は `.next-dev` を使い、本番の `.next` に触らない |
 | サーバーの版を入れ替えたのに、前のタブを開いたままにしている | ハードリロード（macOS は Cmd+Shift+R） |
+
+dev は `.next/types` を作り直さないので、ルートを消した後の `tsc` が古い型で赤になるときは、`npm run build` で作り直します（本番が動いている checkout では build しません）。
+
+ビルドが `ERROR: This checkout is in use by a running production server` や `could not be ruled out` で断られたときは、サーバーを止めてからビルドします。`next lint`・`next typegen` も断られます。理由の読み方と、承知のうえで続ける方法は[デプロイガイド](../DEPLOYMENT.md#開発環境git-cloneの場合)にあります。
+
+- 共有の機械で別の利用者の本番が動いていると、作業ディレクトリが読めないので、ビルドは毎回 `could not be ruled out` で断られます。自分の checkout のものでないと分かっていれば、上のガイドの `CM_BUILD_OVER_LIVE_PID` で続けられます
+- 限界: 同じ checkout から 2 つの起動を同時に始めた競争は防ぎきれません。`build-and-start.sh` は始めと `db:init` の直前に確かめ、ビルドも始めに確かめますが、2 回目の確かめと DB の migration の開始の間や、ビルドが始まった後に起動した本番は見つけられません。途中で断ったときも動いているサーバーは止めませんが、ログの回転や DB の更新は済んでいることがあります
+- `--daemon` の起動を 2 つ同時に始めると、先の起動が後の起動の `logs/server.pid` を消すことがあります（サーバーは動いたままです）。`server.pid` が無くても、`CM_PORT=<ポート> ./scripts/stop-server.sh` が待ち受けのポートからプロセスを探して止めます。先に `lsof -nP -iTCP:<ポート> -sTCP:LISTEN` で相手を確かめてください
+- `scripts/check-live-checkout.sh` が欠けた写しでは、`build-and-start.sh` の 2 回の確かめは飛ばされます。残るのはビルド（`next.config.js`）の確かめだけで、断られる前にログの回転と DB の更新が進みます
 
 確かめ方:
 
