@@ -443,6 +443,9 @@ npm run test:e2e -- --project=webkit
 
 ```bash
 # ポートが使用中の場合（待ち受け中のプロセスだけを止める。-sTCP:LISTEN を外すと接続中のブラウザ等も止まる）
+# 持ち主の作業ディレクトリの確認（n で始まる行）
+lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# 自分のサーバーのときだけ、プロセスを終了（別の作業木の物なら、その作業木で止めるか別のポートを使う）
 lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 
 # 依存関係を再インストール

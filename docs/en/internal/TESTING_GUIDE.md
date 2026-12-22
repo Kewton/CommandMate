@@ -664,6 +664,9 @@ expected value → replace → confirm the old pattern is 0 and the new pattern 
 
 ```bash
 # If the port is in use (stop only the listener; without -sTCP:LISTEN, connected clients such as your browser are stopped too)
+# Check the owner's working directory (the line that starts with n)
+lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# Kill it only if it is your server (stop another checkout's from there, or use another port)
 lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 
 # Reinstall dependencies

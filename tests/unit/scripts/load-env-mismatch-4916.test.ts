@@ -2692,12 +2692,10 @@ describe('Issue #4916 I1: indirect stop paths and the /rebuild chain do not stop
       extraEnv: { CM_DB_PATH: '/inherited/db.sqlite' },
     });
     expect(run.result.status).not.toBe(0);
-    expect(run.result.stdout).toBe('Restarting CommandMate...\nStopping...\nStarting...\n');
-    expect(run.result.stderr).toBe(
-      expectedErrorStderr(sandbox.project, ['CM_DB_PATH']) +
-        expectedErrorStderr(sandbox.project, ['CM_DB_PATH']),
-    );
-    expect(readCalls(sandbox)).toEqual(['sleep 2']);
+    // Issue #4919: no start after a stop that failed.
+    expect(run.result.stdout).toBe('Restarting CommandMate...\nStopping...\n');
+    expect(run.result.stderr).toBe(expectedErrorStderr(sandbox.project, ['CM_DB_PATH']));
+    expect(readCalls(sandbox)).toEqual([]);
     expect(workspaceSnapshot(sandbox)).toEqual(before);
   });
 

@@ -521,6 +521,9 @@ commandmate start --port 3001
 # Or check and stop the process listening on the port
 # (without -sTCP:LISTEN this also stops clients merely connected to it, such as your browser)
 lsof -nP -iTCP:3000 -sTCP:LISTEN
+# Check the owner's working directory (the line that starts with n)
+lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# Kill it only if it is your server (stop another checkout's from there, or use another port)
 lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 ```
 

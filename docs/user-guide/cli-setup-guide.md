@@ -634,6 +634,9 @@ commandmate start --port 3001
 # または待ち受け中のプロセスを確認して停止
 # （-sTCP:LISTEN を外すと、3000 番に接続しているだけのブラウザ等まで止めてしまう）
 lsof -nP -iTCP:3000 -sTCP:LISTEN
+# 持ち主の作業ディレクトリの確認（n で始まる行）
+lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# 自分のサーバーのときだけ、プロセスを終了（別の作業木の物なら、その作業木で止めるか別のポートを使う）
 lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 ```
 
