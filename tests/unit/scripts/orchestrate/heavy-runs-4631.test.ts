@@ -576,7 +576,8 @@ describe('表 B: precheck waits before each vitest / next build step it starts (
     const waits = h.events.filter((e) => e.startsWith('heavy'));
     // Before related: B is only a precheck (not counted); before tests: B's vitest, two sleeps, then none.
     expect(waits).toEqual(['heavy sleeps=0 unreadable=null', 'heavy sleeps=2 unreadable=null']);
-    expect(h.events[h.events.indexOf('run npx vitest run') - 1]).toBe('heavy sleeps=2 unreadable=null');
+    // The wait, then the lock `tests` always takes (#4934), then the step.
+    expect(h.events[h.events.indexOf('run npx vitest run') - 2]).toBe('heavy sleeps=2 unreadable=null');
   });
 
   it('negative control: a run of light steps only (heavy steps left to CI) does not wait', () => {

@@ -49,7 +49,7 @@ afterEach(() => {
 const manyTests = (n: number) => Array.from({ length: n }, (_, i) => `tests/unit/many/t${i}.test.ts`);
 
 describe('planSteps: which test steps are heavy', () => {
-  it('never makes the guards and docs alone heavy', () => {
+  it('makes the test step heavy for the guards and docs alone', () => {
     // #4934 B(1): turned round — they are 175 files with a few named tests, and overlapped a verify unlocked.
     const plan = planSteps({ changed: ['docs/x.md'], deleted: [] }, { base });
     expect(plan.tests.command).toEqual(['npx', ['vitest', 'run', ...ALWAYS_TESTS]]);
@@ -57,7 +57,7 @@ describe('planSteps: which test steps are heavy', () => {
     expect(plan.related.command).toBeNull();
   });
 
-  it('makes the test step heavy from HEAVY_TEST_FILES explicit test files on', () => {
+  it('makes the test step heavy whatever the number of explicit test files, and wide from HEAVY_TEST_FILES on', () => {
     const below = planSteps({ changed: [], deleted: [] }, { base, namingTests: manyTests(HEAVY_TEST_FILES - 1) });
     const at = planSteps({ changed: [], deleted: [] }, { base, namingTests: manyTests(HEAVY_TEST_FILES) });
     // #4934 B(1): heavy on both sides; from HEAVY_TEST_FILES on it is also wide, which --heavy-to-ci leaves to CI.
@@ -230,7 +230,7 @@ function harness({ naming = [] as string[], changed = ['scripts/orchestrate/prec
 const argv = () => ['--run-dir', runDir, '--issues', '3884', '--issue', '3884', '--worktree', '/wt'];
 
 describe('main: the lock is taken around a heavy step only', () => {
-  it('runs a narrow precheck without the lock, and records the split with no wait', () => {
+  it('holds the lock for the test step of a narrow precheck too, not for its narrow related, and records the split with no wait', () => {
     const h = harness();
     expect(main(argv(), h.deps)).toBe(0);
     // #4934 B(1): the narrow `related` runs unlocked as before; `tests` holds the lock however few tests it names.
