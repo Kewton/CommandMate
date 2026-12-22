@@ -518,10 +518,29 @@ If you see `Error: Port 3000 is already in use`:
 # Start on a different port
 commandmate start --port 3001
 
-# Or check and stop the process listening on the port
-# (without -sTCP:LISTEN this also stops clients merely connected to it, such as your browser)
-lsof -nP -iTCP:3000 -sTCP:LISTEN
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# Or stop the server that the CLI started
+commandmate stop
+
+# A server started from source: in the checkout it was started from (another checkout's is not stopped; the script says where it runs)
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+`stop.sh` and `stop-server.sh` ask `lsof` who listens on the port. When that cannot be told, they stop nothing and exit non-zero (they used to look with `ss` and `fuser` on Linux and WSL2 machines without `lsof`).
+
+- **A machine without `lsof`**: install it and try again (for example `sudo apt-get install lsof`). If you cannot, look the PID up with `ss -ltnp 'sport = :3000'` and its working directory with `readlink /proc/<PID>/cwd`, check both yourself, and stop it with `kill <PID>` only if it is your server.
+- **A machine where `lsof` gives a warning** (for example because of a mount it cannot read): the answer may be incomplete, so a single warning is enough for them to stop nothing. Remove the cause of the warning that is shown, or stop the server with the steps below.
+- **The other scripts**: when that cannot be told, `start.sh --daemon` and `status.sh` print `WARNING: … who listens on port 3000 is not known for sure.` and go on. `start.sh` then cannot see beforehand that the port is taken; if it is, the server it starts cannot get the port and ends (the running server is not stopped; see `logs/server.log`). "Not running" from `status.sh` is not certain either. `build-and-start.sh --daemon` stops before the build, so as not to replace the files of a running server.
+
+Only when neither `commandmate stop` nor `stop-server.sh` can be used, stop it by hand. This looks the PIDs up once, shows them (`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer `yes`. With nothing listening it does nothing. If one of them is not yours, do not answer `yes`: use another port. Without `-sTCP:LISTEN`, clients merely connected to port 3000, such as your browser, would be included.
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'Type yes if all of them are your server: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### Server Won't Start

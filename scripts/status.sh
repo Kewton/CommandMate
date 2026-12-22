@@ -53,7 +53,7 @@ if [ -f "$PID_FILE" ]; then
   PID_FILE_PID=$(head -1 "$PID_FILE" 2>/dev/null | grep -E '^[0-9]+$')
   if [ -n "$PID_FILE_PID" ] && ps -p "$PID_FILE_PID" >/dev/null 2>&1; then
     echo "PID file (logs/server.pid): $PID_FILE_PID"
-    echo "  stop-server.sh, and stop.sh when PM2 is not installed, also stop this process, whatever the port."
+    echo "  stop-server.sh, and stop.sh when PM2 is not installed, also stop this process if it runs from this checkout and serves no other port."
     echo ""
   fi
 fi
