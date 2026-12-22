@@ -204,7 +204,7 @@ import { makeTempDir, removeTempDir } from '../../helpers/temp-dir';
 import { defineTableTest } from '../../helpers/table-test';
 import { diffWriteSnapshots, measureFile, takeWriteSnapshot, type WriteItem } from '../../helpers/write-diff-snapshot';
 import {
-  CONTEXT_COLUMNS, COPIED_FILES, DATABASE_FILES, FRESH_ROWS, LEDGER, MASKED_COLUMNS, REFUSALS, STAGES, expectedRefusal,
+  CONTEXT_COLUMNS, COPIED_FILES, DATABASE_FILES, FRESH_ROWS, LEDGER, MASKED_COLUMNS, REFUSALS, STAGES, expectedRefusal, refusalOracle,
   type LedgerId, type Mask, type Refusal, type Stage, type Tool,
 } from './send-refusal-write-diff-4466.oracle';
 
@@ -460,7 +460,7 @@ defineTableTest<Refusal>({
     stage: { values: STAGES, neutral: 'foreign session' },
     tool: { values: ['claude', 'codex'], neutral: 'claude' },
   },
-  oracle: (row) => expectedRefusal(row.stage as Stage, row.tool as Tool),
+  oracle: refusalOracle,
   run: (row) => refuse(row.stage as Stage, row.tool as Tool),
 });
 
@@ -547,6 +547,17 @@ describe('the gate itself', () => {
       '0 lines: file-added home/.commandmate/stray 1:ab',
       '0 lines: row-added tasks["t"] title="left behind"',
       '0 lines: worktrees["wt-4466"].initial_branch: null -> "feature/b"',
+    ]);
+  });
+
+  it('leaves to form C only the boundary of a send with no brief, and allows the relay and ask records by name', () => {
+    const idsIn = (list: string) => Object.entries(LEDGER).filter(([, entry]) => entry.list === list).map(([id]) => id);
+    expect(idsIn('CURRENT_EXTRA')).toEqual([
+      '§2-9 at claude', '§2-9 at codex', '§2-9 reason claude', '§2-9 reason codex', '§2-9 skipped claude', '§2-9 skipped codex',
+    ]);
+    expect(idsIn('ALLOWED').filter((id) => !id.startsWith('§2-'))).toEqual([
+      'relay attempt claude', 'relay attempt codex', 'relay failed codex', 'relay owner claude', 'relay owner codex',
+      'relay updated claude', 'relay updated codex', 'ask claude', 'ask codex',
     ]);
   });
 

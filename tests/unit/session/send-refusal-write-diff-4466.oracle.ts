@@ -7,17 +7,21 @@
  * - `ALLOWED` — may stay after a refusal. `§2-n` is the row of the comparison document
  *   (`compare-4466-shapes-v2.md` §2). `§2-16` is added here: the record of a launch, a fact
  *   like §2-3 (written on every claude / codex launch, with or without a role).
+ *   The `relay …` and `ask …` lines (C and D: `session_relays`, `ask_correlations`) are the named
+ *   exceptions to the promise: a refused send that carried a relay or an ask keeps the record of
+ *   its refusal. Source: 人 12-22 20:24、#4466 の約束の名指しの例外.
  * - `CURRENT_EXTRA` — today's `/send` leaves it, and form C takes it away. Form C empties this list.
  * - `KNOWN_LIMIT` — the named exception to form C's promise. claude's wait for its composer ends
  *   with `Prompt detection timeout`, which is read as "may have been typed" although nothing was,
  *   so the brief and the relay of that send are used up as `unknown`. Same as today's `/send`.
  *   When #4950 is merged the brief's lines go away and claude's two lines of §2-12 (`attempts`
  *   +1, `last_outcome` "not_sent") take their place. §2-12 is already a row of §2, so adding
- *   them is not a new promise. Where the relay's lines go follows the decision on the relay
- *   and ask lines (C and D).
+ *   them is not a new promise. #4950 のマージで relay の failed の行（ALLOWED の C）に置き換わる:
+ *   the relay's `unknown` lines become claude's own `failed` line.
  *
- * `dependsOn` names the issue a line needs besides form C: claude's `CURRENT_EXTRA` lines carry
- * `unknown` for the same reason, so form C alone does not take them all away.
+ * `dependsOn` names the issue that changes or takes away a line, besides form C. claude's
+ * `CURRENT_EXTRA` lines need it as well as form C. claude's `relay …` and `ask claude` lines stay,
+ * but are printed with `unknown` until then (`send_unknown` for the ask, `not_sent` afterwards).
  *
  * Adding an `ALLOWED` line for a write that is not in §2, or loosening an expectation, is a change
  * of the promise, not a fix of a test. A size and sha256 that move because the product's own hook
@@ -34,7 +38,7 @@ export type LedgerList = 'ALLOWED' | 'CURRENT_EXTRA' | 'KNOWN_LIMIT';
 
 export interface LedgerEntry {
   list: LedgerList;
-  /** What has to be merged, besides form C, before the line can go away. */
+  /** The issue whose merge changes the line or takes it away, besides form C. */
   dependsOn?: string;
   /**
    * The write as the test prints it: every column of an added row, a file with its size and sha256
@@ -163,17 +167,19 @@ export const LEDGER = {
   '§2-9 reason codex': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].skip_reason: null -> "off" (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="skipped")' },
   '§2-9 skipped claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].state: "pending" -> "skipped" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
   '§2-9 skipped codex': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].state: "pending" -> "skipped" (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="skipped")' },
-  // `relayId`: reserved before the launch, settled after the refusal.
-  'relay attempt claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
-  'relay attempt codex': { list: 'CURRENT_EXTRA', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
-  'relay failed codex': { list: 'CURRENT_EXTRA', line: 'session_relays["<id>"].send_state: "awaiting" -> "failed" (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
-  'relay owner claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
-  'relay owner codex': { list: 'CURRENT_EXTRA', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
-  'relay updated claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
-  'relay updated codex': { list: 'CURRENT_EXTRA', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
-  // `ask`: reserved before the launch, settled after the refusal.
-  'ask claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" body_digest=<hash> send_state="send_unknown" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="pending" reason=null created_at=<time> updated_at=<time>' },
-  'ask codex': { list: 'CURRENT_EXTRA', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" body_digest=<hash> send_state="not_sent" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="unmatched" reason="not_sent" created_at=<time> updated_at=<time>' },
+  // C, `relayId`: reserved before the launch, settled after the refusal.
+  // 人 12-22 20:24、#4466 の約束の名指しの例外.
+  'relay attempt claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  'relay attempt codex': { list: 'ALLOWED', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
+  'relay failed codex': { list: 'ALLOWED', line: 'session_relays["<id>"].send_state: "awaiting" -> "failed" (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
+  'relay owner claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  'relay owner codex': { list: 'ALLOWED', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
+  'relay updated claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  'relay updated codex': { list: 'ALLOWED', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
+  // D, `ask`: reserved before the launch, settled after the refusal.
+  // 人 12-22 20:24、#4466 の約束の名指しの例外.
+  'ask claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" body_digest=<hash> send_state="send_unknown" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="pending" reason=null created_at=<time> updated_at=<time>' },
+  'ask codex': { list: 'ALLOWED', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" body_digest=<hash> send_state="not_sent" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="unmatched" reason="not_sent" created_at=<time> updated_at=<time>' },
   // Nothing was typed, and the send is read as `unknown`. claude only. The size of the brief follows
   // its wording, which is not this ledger's subject.
   '#4950 brief at': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].settled_at: null -> <time> (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
@@ -357,4 +363,9 @@ export function expectedRefusal(stage: Stage, tool: Tool): Refusal {
     ...answer, screens: [...screens], tables: TABLE_COUNT, places: [...PLACES], inTransaction: false,
     typed: [], bodyWrites: [], unknownCommands: [], failedCommands: [], unlisted: [], writes: { ...writes },
   };
+}
+
+/** The expectation of one row of the table, as `defineTableTest` asks for it. */
+export function refusalOracle(row: Readonly<Record<string, unknown>>): Refusal {
+  return expectedRefusal(row.stage as Stage, row.tool as Tool);
 }
