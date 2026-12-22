@@ -29,6 +29,13 @@ export const FORMS: readonly { name: string; row: (subject: string) => string }[
   { name: 'Approve?', row: s => `  ${s}. Approve?` },
 ];
 
+/**
+ * What a live question's `approvalTarget` is, read off the capture by hand: how
+ * its top row begins, and whether the target is marked cut short. The rows from
+ * there down to the question are the target.
+ */
+export type Reach = readonly [top: string, completeness?: 'truncated'];
+
 /** Rows above the input box, the last ones straddling the 20-row window. */
 export const DISTANCES: readonly number[] = [1, 5, 19, 20, 21];
 
@@ -49,6 +56,21 @@ export interface Base {
   rewriteLast?: string;
   /** The working row is the last thing above the box: a reply never sits under it. */
   minDistance?: number;
+  /**
+   * The target of a question under the box: drawn two columns in like `FORMS`,
+   * the same with a quotation three rows above the box, and drawn at column 0.
+   * It ends at the box's own `❯` / `›` / `>` where there is one (a `>` may be a
+   * here-document's, so that is `truncated`). A box without one (opencode,
+   * copilot 1.0.82) lets it reach into the reply, up to 12 rows; a quotation it
+   * reaches makes it `truncated` too.
+   */
+  asks: { alone: Reach; underQuote: Reach; flushLeft: Reach };
+  /**
+   * The same for a STATUS whose 15 rows (`STATUS_READS_15_ROWS`) end below the
+   * top above: the target then starts at the first of them, and today nothing
+   * marks it cut. `underQuoteAndRow` has one more row under the question.
+   */
+  statusAsks?: { alone: Reach; underQuote: Reach; underQuoteAndRow: Reach; flushLeft: Reach };
 }
 
 const RULE = /^─{10,}$/;
@@ -56,33 +78,58 @@ const F = (file: string): string => path.join(FIXTURES, file);
 const L = (file: string): string => path.join(LIB_FIXTURES, file);
 
 export const BASES: readonly Base[] = [
-  { tool: 'claude', state: 'idle', name: 'claude idle', file: F('canary/idle.raw.txt'), boxRows: 5, boxTop: RULE, inputRow: 1 },
-  { tool: 'claude', state: 'working', name: 'claude generating', file: F('canary/generating.raw.txt'), boxRows: 4, boxTop: RULE, inputRow: 1 },
-  { tool: 'antigravity', state: 'idle', name: 'agy idle', file: F('antigravity-live-2364/idle-after-deny.txt'), boxRows: 4, boxTop: RULE, inputRow: 1 },
+  { tool: 'claude', state: 'idle', name: 'claude idle', file: F('canary/idle.raw.txt'), boxRows: 5, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['⏸ manual mode on'], underQuote: ['⏸ manual mode on'], flushLeft: ['⏸ manual mode on'] } },
+  { tool: 'claude', state: 'working', name: 'claude generating', file: F('canary/generating.raw.txt'), boxRows: 4, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['⏸ manual mode on'], underQuote: ['⏸ manual mode on'], flushLeft: ['⏸ manual mode on'] } },
+  { tool: 'antigravity', state: 'idle', name: 'agy idle', file: F('antigravity-live-2364/idle-after-deny.txt'), boxRows: 4, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['? for shortcuts', 'truncated'], underQuote: ['? for shortcuts', 'truncated'], flushLeft: ['? for shortcuts', 'truncated'] } },
   // No capture of agy working exists: its footer reads `esc to cancel` then (#989).
-  { tool: 'antigravity', state: 'working', name: 'agy working (footer reworded)', file: F('antigravity-live-2364/idle-after-deny.txt'), boxRows: 4, boxTop: RULE, inputRow: 1, rewriteLast: 'esc to cancel' },
-  { tool: 'command-code', state: 'idle', name: 'command-code done', file: F('command-code-live-2250/turn-done-1490.txt'), boxRows: 4, boxTop: RULE, inputRow: 1 },
-  { tool: 'command-code', state: 'working', name: 'command-code thinking', file: F('command-code-live-2250/turn-thinking-1490.txt'), boxRows: 4, boxTop: RULE, inputRow: 1 },
-  { tool: 'copilot', state: 'idle', name: 'copilot 1.0.82 done', file: L('copilot-live-2269/turn-complete.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2 },
-  { tool: 'copilot', state: 'working', name: 'copilot 1.0.82 working', file: L('copilot-live-2269/turn-running.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2 },
-  { tool: 'copilot', state: 'idle', name: 'copilot 1.0.80 done', file: L('copilot-live-1885/turn-complete.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2 },
-  { tool: 'copilot', state: 'working', name: 'copilot 1.0.80 working', file: L('copilot-live-1885/turn-running-thinking.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2 },
-  { tool: 'opencode', state: 'idle', name: 'opencode done', file: F('canary/opencode-turn-complete.raw.txt'), boxRows: 8, boxTop: /^┃$/, inputRow: 1 },
-  { tool: 'opencode', state: 'working', name: 'opencode generating', file: F('canary/opencode-generating.raw.txt'), boxRows: 6, boxTop: /^┃$/, inputRow: 1 },
-  { tool: 'opencode-v2', state: 'idle', name: 'opencode-v2 done', file: F('opencode-v2-live-2934/turn-done.txt'), boxRows: 6, boxTop: /^┃$/, inputRow: 1 },
-  { tool: 'opencode-v2', state: 'working', name: 'opencode-v2 running', file: F('opencode-v2-live-2934/turn-running.txt'), boxRows: 6, boxTop: /^┃$/, inputRow: 1 },
-  { tool: 'codex', state: 'idle', name: 'codex 0.157 idle (no rules)', file: F('codex-dialogs-0157/idle.txt'), boxRows: 4, boxTop: /^›/, inputRow: 0 },
-  { tool: 'codex', state: 'working', name: 'codex 0.157 working (no rules)', file: F('codex-dialogs-0157/running.txt'), boxRows: 4, boxTop: /^›/, inputRow: 0, minDistance: 5 },
-  { tool: 'codex', state: 'idle', name: 'codex 0.179 idle, four rows below', file: F('codex-composer-footer-4839/27-w24-idle-after-interrupt.ansi'), boxRows: 7, boxTop: RULE, inputRow: 1 },
-  { tool: 'codex', state: 'working', name: 'codex 0.179 working, queue above', file: F('codex-composer-footer-4839/22-w40-working-queue3.ansi'), boxRows: 6, boxTop: RULE, inputRow: 1 },
+  { tool: 'antigravity', state: 'working', name: 'agy working (footer reworded)', file: F('antigravity-live-2364/idle-after-deny.txt'), boxRows: 4, boxTop: RULE, inputRow: 1, rewriteLast: 'esc to cancel',
+    asks: { alone: ['esc to cancel', 'truncated'], underQuote: ['esc to cancel', 'truncated'], flushLeft: ['esc to cancel', 'truncated'] } },
+  { tool: 'command-code', state: 'idle', name: 'command-code done', file: F('command-code-live-2250/turn-done-1490.txt'), boxRows: 4, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['? for shortcuts'], underQuote: ['? for shortcuts'], flushLeft: ['? for shortcuts'] } },
+  { tool: 'command-code', state: 'working', name: 'command-code thinking', file: F('command-code-live-2250/turn-thinking-1490.txt'), boxRows: 4, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['? for shortcuts'], underQuote: ['? for shortcuts'], flushLeft: ['? for shortcuts'] } },
+  { tool: 'copilot', state: 'idle', name: 'copilot 1.0.82 done', file: L('copilot-live-2269/turn-complete.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2,
+    asks: { alone: ['/private/tmp/claude-501/'], underQuote: ['/private/tmp/claude-501/'], flushLeft: ['/private/tmp/claude-501/', 'truncated'] } },
+  { tool: 'copilot', state: 'working', name: 'copilot 1.0.82 working', file: L('copilot-live-2269/turn-running.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2,
+    asks: { alone: ['/private/tmp/claude-501/'], underQuote: ['Delete the notes? (y/n)', 'truncated'], flushLeft: ['/private/tmp/claude-501/', 'truncated'] } },
+  { tool: 'copilot', state: 'idle', name: 'copilot 1.0.80 done', file: L('copilot-live-1885/turn-complete.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2,
+    asks: { alone: ['← open sidebar'], underQuote: ['← open sidebar'], flushLeft: ['← open sidebar'] } },
+  { tool: 'copilot', state: 'working', name: 'copilot 1.0.80 working', file: L('copilot-live-1885/turn-running-thinking.txt'), boxRows: 5, boxTop: /^\/private\//, inputRow: 2,
+    asks: { alone: ['◉ Working'], underQuote: ['◉ Working'], flushLeft: ['◉ Working'] } },
+  { tool: 'opencode', state: 'idle', name: 'opencode done', file: F('canary/opencode-turn-complete.raw.txt'), boxRows: 8, boxTop: /^┃$/, inputRow: 1,
+    asks: { alone: ['anything happened.', 'truncated'], underQuote: ['When you reconnect', 'truncated'], flushLeft: ['anything happened.', 'truncated'] } },
+  { tool: 'opencode', state: 'working', name: 'opencode generating', file: F('canary/opencode-generating.raw.txt'), boxRows: 6, boxTop: /^┃$/, inputRow: 1,
+    asks: { alone: ['Without using any tools'], underQuote: ['Without using any tools', 'truncated'], flushLeft: ['Without using any tools'] } },
+  { tool: 'opencode-v2', state: 'idle', name: 'opencode-v2 done', file: F('opencode-v2-live-2934/turn-done.txt'), boxRows: 6, boxTop: /^┃$/, inputRow: 1,
+    asks: { alone: ['Reply with exactly', 'truncated'], underQuote: ['tools.', 'truncated'], flushLeft: ['Reply with exactly', 'truncated'] },
+    statusAsks: { alone: ['+ Thought'], underQuote: ['+ Thought', 'truncated'], underQuoteAndRow: ['+ Thought', 'truncated'], flushLeft: ['+ Thought'] } },
+  { tool: 'opencode-v2', state: 'working', name: 'opencode-v2 running', file: F('opencode-v2-live-2934/turn-running.txt'), boxRows: 6, boxTop: /^┃$/, inputRow: 1,
+    asks: { alone: ['⠴ New session'], underQuote: ['⠴ New session', 'truncated'], flushLeft: ['⠴ New session'] },
+    statusAsks: { alone: ['⠴ New session'], underQuote: ['⠴ New session', 'truncated'], underQuoteAndRow: ['Reply with exactly', 'truncated'], flushLeft: ['⠴ New session'] } },
+  { tool: 'codex', state: 'idle', name: 'codex 0.157 idle (no rules)', file: F('codex-dialogs-0157/idle.txt'), boxRows: 4, boxTop: /^›/, inputRow: 0,
+    asks: { alone: ['GPT-6-Sol low'], underQuote: ['GPT-6-Sol low'], flushLeft: ['GPT-6-Sol low'] } },
+  { tool: 'codex', state: 'working', name: 'codex 0.157 working (no rules)', file: F('codex-dialogs-0157/running.txt'), boxRows: 4, boxTop: /^›/, inputRow: 0, minDistance: 5,
+    asks: { alone: ['GPT-6-Sol low'], underQuote: ['GPT-6-Sol low'], flushLeft: ['GPT-6-Sol low'] } },
+  { tool: 'codex', state: 'idle', name: 'codex 0.179 idle, four rows below', file: F('codex-composer-footer-4839/27-w24-idle-after-interrupt.ansi'), boxRows: 7, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['GPT-6.3-Astra high'], underQuote: ['GPT-6.3-Astra high'], flushLeft: ['GPT-6.3-Astra high'] } },
+  { tool: 'codex', state: 'working', name: 'codex 0.179 working, queue above', file: F('codex-composer-footer-4839/22-w40-working-queue3.ansi'), boxRows: 6, boxTop: RULE, inputRow: 1,
+    asks: { alone: ['GPT-6.3-Astra high'], underQuote: ['GPT-6.3-Astra high'], flushLeft: ['GPT-6.3-Astra high'] } },
 ];
 
 export const distancesOf = (base: Base): readonly number[] => DISTANCES.filter(d => d >= (base.minDistance ?? 1));
 
+/** A row with its escapes gone. */
+function withoutEscapes(row: string): string {
+  // eslint-disable-next-line no-control-regex
+  return row.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
 /** A row as the eye sees it: escapes gone, ends trimmed. */
 export function visible(row: string): string {
-  // eslint-disable-next-line no-control-regex
-  return row.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').trim();
+  return withoutEscapes(row).trim();
 }
 
 /** The capture's rows with the padding under the last one gone and runs of blanks folded. */
@@ -163,6 +210,120 @@ export function liveInShell(row: string): string {
 export function quotedWithoutBoxRule(row: string): string {
   return pane(['  The script asks:', row, '', '> ']);
 }
+
+// ---------------------------------------------------------------------------
+// The rows a question carries with it: `instructionText` and `approvalTarget`.
+// ---------------------------------------------------------------------------
+
+/** Runs of blank rows folded into one, those at the end gone. */
+function folded(rows: readonly string[]): string[] {
+  const kept = rows.filter((row, i) => row.trim() !== '' || i === 0 || rows[i - 1].trim() !== '');
+  while (kept.length > 0 && kept[kept.length - 1].trim() === '') kept.pop();
+  return kept;
+}
+
+/** A row without the border drawn around it; a row that is only border is blank. */
+function withoutBorder(row: string): string {
+  if (/^[│┃╭╮╯╰─╹▀█\s]+$/.test(row)) return '';
+  return row.replace(/^\s*[│┃]\s?/, '').replace(/\s*[│┃█]$/, '');
+}
+
+/** The text rows of a screen, or of its last `last` rows. */
+function textRows(raw: string, last?: number): string[] {
+  const rows = folded(raw.split('\n').map(withoutEscapes));
+  return folded((last === undefined ? rows : rows.slice(-last)).map(withoutBorder));
+}
+
+/** The tools whose STATUS reads the last 15 rows; the rest, and the other readers, read all of them. */
+export const STATUS_READS_15_ROWS: readonly string[] = ['antigravity', 'command-code', 'opencode-v2', 'gemini', 'vibe-local'];
+
+/** The rows the lowest question on the screen carries: the last 20 as they are, and its target. */
+export function carried(raw: string, [top, completeness]: Reach, last?: number): Record<string, unknown> {
+  const rows = textRows(raw, last);
+  const asking = rows.map(row => /(?:\(y\/n\)|\[y\/N\]|\[Y\/n\]|\(yes\/no\)|Approve\?)\s*$/.test(row)).lastIndexOf(true);
+  const from = rows.map((row, i) => i <= asking && row.trimStart().startsWith(top)).lastIndexOf(true);
+  if (from < 0) throw new Error(`no row above the question begins with ${JSON.stringify(top)}`);
+  return {
+    instructionText: rows.slice(-20).join('\n').trim(),
+    approvalTarget: rows.slice(from, asking + 1).map(row => row.trimEnd()).join('\n').trim(),
+    ...(completeness !== undefined && { approvalTargetCompleteness: completeness }),
+  };
+}
+
+/**
+ * One screen's rows written out letter by letter, not through `carried()`: a
+ * mistake shared by that function and the product would pass everywhere else.
+ * `opencode done` with `  Overwrite the config? (y/n)` under its box; the rows
+ * are the capture's 37 to 199, without the box's border, blanks folded.
+ */
+export const WRITTEN_OUT: { base: string; carries: Readonly<Record<string, string>> } = {
+  base: 'opencode done',
+  carries: {
+    instructionText: [
+      '1. The SSH client process dies.',
+      "     2. SIGHUP is sent to the SSH session's process group.",
+      '     3. The tmux client receives SIGHUP and exits — but it is just a thin ',
+      '        rendering layer.',
+      '     4. The tmux server is in a completely separate session and receives ',
+      '        nothing. It keeps running.',
+      '     5. Your shell, editor, or long-running build inside tmux never knows ',
+      '        anything happened.',
+      '',
+      '     When you reconnect, a new tmux client attaches to the still-running ',
+      '     server socket, and your session is exactly as you left it.',
+      '',
+      '     ▣  Build · Claude Sonnet 4.6 · 12.1s',
+      '',
+      ' Build · Claude Sonnet 4.6 GitHub Copilot                                 ',
+      '',
+      '   /private/var/folders/07/                            8.9K (1%) ·  ctrl+p ',
+      '   jbhw26n10nj_59d4yp7g5lx80000gn/T/cmate-canary-home-              commands',
+      '   uwFr0l/work/opencode-turn-complete',
+      '  Overwrite the config? (y/n)',
+    ].join('\n'),
+    approvalTarget: [
+      'anything happened.',
+      '',
+      '     When you reconnect, a new tmux client attaches to the still-running',
+      '     server socket, and your session is exactly as you left it.',
+      '',
+      '     ▣  Build · Claude Sonnet 4.6 · 12.1s',
+      '',
+      ' Build · Claude Sonnet 4.6 GitHub Copilot',
+      '',
+      '   /private/var/folders/07/                            8.9K (1%) ·  ctrl+p',
+      '   jbhw26n10nj_59d4yp7g5lx80000gn/T/cmate-canary-home-              commands',
+      '   uwFr0l/work/opencode-turn-complete',
+      '  Overwrite the config? (y/n)',
+    ].join('\n'),
+    approvalTargetCompleteness: 'truncated',
+  },
+};
+
+/**
+ * copilot's STATUS settles a working screen from its bottom row and hands the
+ * generic parser's reading along with it, not published (`hasActivePrompt` is
+ * false). So a quotation within the last 20 rows, or a draft, still rides there:
+ * these do, by screen, and nothing rides on any other.
+ */
+export const SET_ASIDE: Readonly<Record<string, {
+  /** By the quotation's distance from the box. */
+  quoted: Readonly<Record<number, Reach>>;
+  typed: Reach;
+  /** What the draft's row begins with, once its border is gone. */
+  draftGlyph: string;
+}>> = {
+  'copilot 1.0.82 working': {
+    quoted: { 1: ['Delete the notes'], 5: ['Delete the notes'] },
+    typed: ['/private/tmp/claude-501/', 'truncated'],
+    draftGlyph: '',
+  },
+  'copilot 1.0.80 working': {
+    quoted: { 1: ['The user wants an essay', 'truncated'], 5: ['⌄ Thinking…'] },
+    typed: ['requirements without overshooting.', 'truncated'],
+    draftGlyph: '❯ ',
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Auto-Yes: what reaches the pane, by tool, setting and screen.
@@ -247,6 +408,29 @@ export const GATE_ROWS: readonly GateRow[] = [
   ['codex', '*=legacy', 'quoted', TYPED_Y, NO_PROMPT],
   ['codex', '*=legacy', 'live in a shell', TYPED_Y, TYPED_Y],
   ['codex', '*=legacy', 'live under the box', TYPED_Y, TYPED_Y],
+];
+
+/** A live question as Auto-Yes reads it: the fields an answer or a deny pattern is decided on. */
+export interface GatePrompt {
+  question: string;
+  options: readonly string[];
+  defaultOption: 'yes' | 'no' | undefined;
+  reach: Reach;
+}
+
+const overwrite = (...reach: Reach): GatePrompt =>
+  ({ question: 'Overwrite the config?', options: ['yes', 'no'], defaultOption: undefined, reach });
+
+/** The live screens of `GATE_ROWS`, read before the fix (same src as `before` above) and after it. */
+export const GATE_PROMPTS: readonly (readonly [GateTool, Exclude<GateScreen, 'quoted'>, before: GatePrompt, after: GatePrompt])[] = [
+  ['command-code', 'live in a shell', overwrite('~/work/repo $ rm -i notes.txt'), overwrite('~/work/repo $ rm -i notes.txt')],
+  ['command-code', 'live under the box', overwrite('? for shortcuts'), overwrite('? for shortcuts')],
+  ['antigravity', 'live in a shell', overwrite('~/work/repo $ rm -i notes.txt'), overwrite('~/work/repo $ rm -i notes.txt')],
+  ['antigravity', 'live under the box', overwrite('? for shortcuts', 'truncated'), overwrite('? for shortcuts', 'truncated')],
+  ['claude', 'live in a shell', overwrite('~/work/repo $ rm -i notes.txt'), overwrite('~/work/repo $ rm -i notes.txt')],
+  ['claude', 'live under the box', overwrite('⏸ manual mode on'), overwrite('⏸ manual mode on')],
+  ['codex', 'live in a shell', overwrite('~/work/repo $ rm -i notes.txt'), overwrite('~/work/repo $ rm -i notes.txt')],
+  ['codex', 'live under the box', overwrite('GPT-6-Sol low'), overwrite('GPT-6-Sol low')],
 ];
 
 // ---------------------------------------------------------------------------

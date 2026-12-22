@@ -83,10 +83,11 @@
  * @module lib/hooks/sources/codex/hooks-config
  */
 
+import { AsyncLocalStorage } from 'async_hooks';
 import { spawnSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { homedir } from 'os';
-import { dirname, join } from 'path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'fs';
+import os, { homedir } from 'os';
+import { basename, dirname, join, resolve } from 'path';
 import { resolveSafeAbsoluteDirectory } from '@/config/safe-directory';
 import { isVirtualFilesystemPath } from '@/config/system-directories';
 import {
@@ -259,6 +260,9 @@ export function buildCodexHelpProbeEnv(): NodeJS.ProcessEnv {
   if (codexHome && isVirtualFilesystemPath(codexHome)) {
     delete env[CODEX_HOME_ENV_VAR];
   }
+  // Issue #4939: an isolated launch's probe gets the home the launch confirmed.
+  const confirmed = launchCodexHome.getStore()?.confirmed;
+  if (confirmed) env[CODEX_HOME_ENV_VAR] = confirmed;
   return env;
 }
 
@@ -468,13 +472,133 @@ export function shouldTrustCodexHooks(worktreePath: string): boolean {
  * keeps "the file we wrote" and "the file codex reads" one file, the same
  * direction #4191 (`CM_AGENT_HOOKS_DIR`) and #4210 (`COPILOT_HOME`) took.
  * See docs/design/relative-config-home-4233.md.
+ *
+ * Issue #4939: inside an isolated launch, the real path that launch confirmed.
  */
 export function getCodexHome(options: CodexHookOptions = {}): string {
   const fallback = join(homedir(), '.codex');
   if (options.codexHome) {
     return resolveSafeAbsoluteDirectory(options.codexHome, fallback, 'CodexHookOptions.codexHome');
   }
+  const confirmed = launchCodexHome.getStore()?.confirmed;
+  if (confirmed) return confirmed;
   return resolveSafeAbsoluteDirectory(process.env[CODEX_HOME_ENV_VAR], fallback, CODEX_HOME_ENV_VAR);
+}
+
+/**
+ * The `CODEX_HOME` of the launch in progress (Issue #4939), empty until
+ * {@link confirmLaunchCodexHome} has checked one. Only UAT isolation ever fills it.
+ */
+const launchCodexHome = new AsyncLocalStorage<{ confirmed: string | null }>();
+
+/** Run one launch, in which {@link getCodexHome} answers the home that launch confirmed. */
+export function runWithLaunchCodexHome<T>(launch: () => T): T {
+  return launchCodexHome.run({ confirmed: null }, launch);
+}
+
+/** More links than a real path has; past it nothing is known about the target. */
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * A place on disk: its nearest entry that exists, every symlink followed, and the
+ * names below it that do not exist yet.
+ */
+export interface DiskPlace {
+  /** The real path: the entry's own, with `rest` appended. */
+  path: string;
+  dev: bigint;
+  ino: bigint;
+  rest: readonly string[];
+}
+
+/** Where `target` is, a dangling link counting as the place it points to; null when that cannot be told. */
+function placeOf(target: string, hops = 0): DiskPlace | null {
+  const isAbsent = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
+  try {
+    const real = realpathSync.native(target);
+    const { dev, ino } = statSync(real, { bigint: true });
+    return { path: real, dev, ino, rest: [] };
+  } catch (error) {
+    // A loop, an unreadable directory, a file where a directory should be: not known.
+    if (!isAbsent(error)) return null;
+  }
+  try {
+    if (lstatSync(target).isSymbolicLink()) {
+      if (hops >= MAX_SYMLINK_HOPS) return null;
+      const from = realpathSync.native(dirname(target));
+      return placeOf(resolve(from, readlinkSync(target)), hops + 1);
+    }
+    // It was not there a moment ago and is now.
+    return null;
+  } catch (error) {
+    if (!isAbsent(error)) return null;
+  }
+  const parent = dirname(target);
+  const above = parent === target ? null : placeOf(parent, hops);
+  if (above === null) return null;
+  const name = basename(target);
+  return { ...above, path: join(above.path, name), rest: [...above.rest, name] };
+}
+
+/**
+ * Whether two places are one. What exists is compared by its entry (`dev`, `ino`), so
+ * the letters of a name do not matter there. A name not made yet has no entry: on a
+ * volume that ignores case `.CODEX` and `.codex` would become one directory, so below
+ * the same parent they count as one, also on a volume that would tell them apart.
+ */
+export function isSamePlace(a: DiskPlace, b: DiskPlace): boolean {
+  const letters = (name: string): string => name.normalize('NFC').toLowerCase();
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.rest.length === b.rest.length &&
+    a.rest.every((name, index) => letters(name) === letters(b.rest[index]))
+  );
+}
+
+/**
+ * Under UAT isolation, refuse a codex launch whose home is the account's own
+ * `~/.codex` (Issue #4939): the login, history and trust of the person (or of the
+ * dedicated user) whose account runs this server. One whose home cannot be compared is
+ * refused too. A no-op outside isolation.
+ *
+ * "The account's" is the account database's home, not `$HOME`, which a UAT may have
+ * moved while `CODEX_HOME` still names the real one.
+ *
+ * The real path that passed is the launch's home from then on ({@link getCodexHome}):
+ * the role's file, the hooks, the `--help` probe and the launch line all use it, so a
+ * link swapped afterwards leads none of them elsewhere. Called again within the launch
+ * it checks that path again, for the directory itself can be swapped.
+ *
+ * Called by the role's gate, the driver and the relaunch, and not by
+ * {@link buildCodexLaunchPlan}, because it has to come before every codex process and
+ * every write, and is about launching, not about the hooks file.
+ *
+ * @throws {UatIsolationLaunchRefusedError}
+ */
+export function confirmLaunchCodexHome(): void {
+  if (!isUatIsolationEnabled()) return;
+  const configured = getCodexHome();
+  const accounts = join(os.userInfo().homedir, '.codex');
+  const place = placeOf(configured);
+  const accountsPlace = placeOf(accounts);
+  const refuse = (reason: string): never => {
+    throw new UatIsolationLaunchRefusedError(
+      CODEX_CLI_TOOL_ID,
+      reason,
+      `Set ${CODEX_HOME_ENV_VAR} to a directory made for this UAT before starting the server.`
+    );
+  };
+  if (place === null || accountsPlace === null) {
+    return refuse(
+      `it cannot be told whether its ${CODEX_HOME_ENV_VAR} (${configured}) is the codex home of the user who runs this server (${accounts})`
+    );
+  }
+  if (isSamePlace(place, accountsPlace)) {
+    return refuse(`its ${CODEX_HOME_ENV_VAR} (${configured}) is the codex home of the user who runs this server (${accounts})`);
+  }
+  const launch = launchCodexHome.getStore();
+  if (launch && launch.confirmed === null) launch.confirmed = place.path;
 }
 
 /** Absolute path of the hooks file codex reads. */
