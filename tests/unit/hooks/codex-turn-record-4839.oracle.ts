@@ -659,6 +659,18 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['C', 50_000],
   },
   {
+    name: '3: the start of the parent is cut before the word of a mark: its end is not the child’s',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
     name: '3: the same, with a send',
     lines: [
       { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"R' },
@@ -968,6 +980,19 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 40_000],
   },
   {
+    name: '8: nor when the start of A is cut before the word of a mark',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { complete: 'A', ago: 60_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
     name: '8 control: the start of A is before the part that was read: its end settles U(A)',
     lines: [
       { complete: 'A', ago: 60_000 },
@@ -980,6 +1005,15 @@ export const SCENARIOS: readonly Scenario[] = [
     answer: 'no_record',
     turn: null,
     in2b: 'closed',
+  },
+  {
+    name: '9: a line cut before the word of a mark at the end of a long file, then content: not known to be open',
+    lines: [{ raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' }, { content: 'function_call', ago: 5_000 }],
+    whole: false,
+    u: null,
+    p: 10_000,
+    answer: 'no_record',
+    turn: null,
   },
   {
     name: '9: a broken end at the end of a long file, then content: not known to be open',

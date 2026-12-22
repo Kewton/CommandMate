@@ -607,6 +607,7 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
     const BROKEN = '{"type":"event_msg","payload":{"type":"task_started","turn_id":"B';
     it.each<[string, readonly RecordLine[]]>([
       ['a broken start', [{ raw: BROKEN }]],
+      ['a line cut before the word of a mark', [{ raw: '{"timestamp":"2027-01-01T11:00:00.000Z","type":"event_msg","payl' }]],
       ['an end that names no turn', [{ raw: NAMELESS_END }]],
       ['an end whose id is blank', [{ complete: ' ', ago: 100 }]],
       ['a start that names no turn', [{ s: null, ago: 1_000 }]],
