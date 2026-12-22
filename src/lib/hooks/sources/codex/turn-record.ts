@@ -105,8 +105,15 @@ interface TurnMark {
 export interface CodexTurn {
   /** The earliest it can have begun, epoch ms; null when one of its starts does not say, or none is seen. */
   readonly startedAt: number | null;
-  /** It ended after its last start; or its end is there, its start is not, and every line was read. */
+  /** It ended after its last start; or its end is there, its start is not, and every line of what was read could be. */
   readonly ended: boolean;
+  /** Its end is the end of its own prompt: it ended, and no line that could not be read is after that end. */
+  readonly settlesPrompt: boolean;
+  /**
+   * Once ended, it settles what was asked before this, epoch ms. `startedAt`, or null when a
+   * line could not be read: that line may be an earlier start of it.
+   */
+  readonly settlesBefore: number | null;
 }
 
 /** What one read of a file found: turns, and no line. */
@@ -136,20 +143,22 @@ function readTurnId(payload: Record<string, unknown>, key: string): string | nul
   return value !== null && TURN_ID.test(value) ? value : null;
 }
 
-function parseLine(line: string): Record<string, unknown> | null {
+/** The object a line holds; `unreadable` when it is cut or broken; null when it is empty or another JSON value. */
+function parseLine(line: string): Record<string, unknown> | 'unreadable' | null {
+  if (line === '') return null;
   try {
     const value: unknown = JSON.parse(line);
     return isPlainObject(value) ? value : null;
   } catch {
-    return null;
+    return 'unreadable';
   }
 }
 
-/** A line's mark; `unreadable` for a line that is not a JSON object; null for any other line. */
+/** A line's mark; `unreadable` for one that is not empty and not JSON; null for any other line. */
 function readMark(line: string): TurnMark | 'unreadable' | null {
   // Every line is parsed, not only one with a mark's word: a mark cut before its word has none.
   const record = parseLine(line);
-  if (record === null) return 'unreadable';
+  if (record === null || record === 'unreadable') return record;
   if (record.type !== 'event_msg' || !isPlainObject(record.payload)) return null;
   const kind = MARK_KINDS.get(readStringField(record.payload, 'type') ?? '');
   if (kind === undefined) return null;
@@ -181,6 +190,7 @@ function isTurnContent(line: string): boolean {
   if (!line.includes('"response_item"')) return false;
   const record = parseLine(line);
   return (
+    record !== 'unreadable' &&
     record?.type === 'response_item' &&
     isPlainObject(record.payload) &&
     TURN_CONTENT_KINDS.has(readStringField(record.payload, 'type') ?? '')
@@ -193,8 +203,11 @@ interface TurnSoFar {
   /** Of its last start. */
   rootTurnId: string | null;
   started: boolean;
-  /** As {@link CodexTurn.ended}, by the lines gone through. */
+  /** As in {@link CodexTurn}, by the lines gone through. */
   ended: boolean;
+  settlesPrompt: boolean;
+  /** A line that could not be read is before its first start. */
+  afterUnread: boolean;
 }
 
 /**
@@ -209,15 +222,20 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
   const lines = text.split('\n');
   lines.pop();
   const read = lines.map(readMark).filter((mark) => mark !== null);
+  /** A line that could not be read, or a mark that names no turn. */
+  const isUnread = (mark: TurnMark | 'unreadable'): boolean => mark === 'unreadable' || mark.turnId === null;
   const marks = read.filter((mark) => mark !== 'unreadable');
   // What says "it is not there" is known of the text as a whole, before any line is judged.
-  const unreadable = marks.length < read.length || marks.some(({ turnId }) => turnId === null);
+  const unreadable = read.some(isUnread);
   const startsSeen = new Set(marks.filter(({ kind }) => kind === 'start').map(({ turnId }) => turnId));
   /** Only the whole file, with every mark read, shows that a turn never started here. */
   const neverStarted = (turnId: string): boolean => whole && !unreadable && !startsSeen.has(turnId);
 
   const turns = new Map<string, TurnSoFar>();
   let last: TurnMark | null = null;
+  let unreadSoFar = false;
+  /** Open turns a later start took the place of, though that start may be the copy. */
+  const mayBeLast: string[] = [];
   /**
    * Whether a start, written after the last turn's while that one is open, is known to be
    * of an older turn: a copy, which must not hide the open one.
@@ -228,12 +246,22 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
     return seenBefore || (start.at !== null && current.startedAt !== null && start.at < current.startedAt);
   };
 
-  for (const mark of marks) {
+  for (const mark of read) {
+    if (isUnread(mark)) {
+      // It may be a later start of any turn that ended so far.
+      for (const turn of turns.values()) turn.settlesPrompt = false;
+      unreadSoFar = true;
+    }
+    if (mark === 'unreadable') continue;
     const { turnId } = mark;
     if (mark.kind === 'start') {
       const lastId: string | null = last?.turnId ?? null;
       const current = lastId === null || lastId === turnId ? undefined : turns.get(lastId);
-      if (!isOlder(mark, current)) last = mark;
+      if (!isOlder(mark, current)) {
+        // Unless the line that could not be read was an earlier start of this one: then it is the copy.
+        if (lastId !== null && current?.afterUnread && !current.ended) mayBeLast.push(lastId);
+        last = mark;
+      }
       if (turnId === null) continue;
       const before = turns.get(turnId);
       const startedAt = !before?.started
@@ -241,21 +269,40 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
         : mark.at === null || before.startedAt === null
           ? null
           : Math.min(mark.at, before.startedAt);
-      turns.set(turnId, { startedAt, rootTurnId: mark.rootTurnId, started: true, ended: false });
+      turns.set(turnId, {
+        startedAt,
+        rootTurnId: mark.rootTurnId,
+        started: true,
+        ended: false,
+        settlesPrompt: false,
+        afterUnread: before?.started ? before.afterUnread : unreadSoFar,
+      });
     } else if (turnId !== null) {
       const own = turns.get(turnId);
-      if (own?.started) own.ended = true;
+      if (own?.started) own.ended = own.settlesPrompt = true;
       // No start is seen: it is before what was read, unless a mark that was not read may be it.
-      else turns.set(turnId, { startedAt: null, rootTurnId: null, started: false, ended: !unreadable });
+      else {
+        const ended = !unreadable;
+        turns.set(turnId, { startedAt: null, rootTurnId: null, started: false, ended, settlesPrompt: ended, afterUnread: false });
+      }
       // The end of the root is the child's when the root never started here (`/review`).
       if (neverStarted(turnId)) {
-        for (const turn of turns.values()) if (turn.rootTurnId === turnId) turn.ended = true;
+        for (const turn of turns.values()) if (turn.rootTurnId === turnId) turn.ended = turn.settlesPrompt = true;
       }
     }
   }
+  const lastId: string | null = last?.turnId ?? null;
+  // What may be the last turn and has no end is not passed over for one that ended.
+  const lastEnded = lastId !== null && turns.get(lastId)?.ended === true;
+  const open = lastEnded ? mayBeLast.findLast((turnId) => turns.get(turnId)?.ended === false) : undefined;
   return {
-    turns: new Map([...turns].map(([turnId, { startedAt, ended }]) => [turnId, { startedAt, ended }])),
-    last: last?.turnId ?? null,
+    turns: new Map(
+      [...turns].map(([turnId, { startedAt, ended, settlesPrompt }]) => [
+        turnId,
+        { startedAt, ended, settlesPrompt, settlesBefore: unreadable ? null : startedAt },
+      ])
+    ),
+    last: open ?? lastId,
     whole,
     unreadable,
     contentOnlyTail: !whole && read.length === 0 && lines.some(isTurnContent),
@@ -298,12 +345,12 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
   /** Some turn known to have begun after `at`, and not later than now, has ended. */
   const laterTurnEnded = (at: number): boolean =>
     [...marks.turns.values()].some(
-      ({ startedAt, ended }) => ended && startedAt !== null && startedAt > at && startedAt <= now
+      ({ ended, settlesBefore }) => ended && settlesBefore !== null && settlesBefore > at && settlesBefore <= now
     );
   const promptLeft =
     prompt !== null &&
     prompt.turnId !== null &&
-    marks.turns.get(prompt.turnId)?.ended !== true &&
+    marks.turns.get(prompt.turnId)?.settlesPrompt !== true &&
     !laterTurnEnded(prompt.at);
   // Only a turn that began after the send settles it. U does not: it may be another turn's.
   const inputLeft = inputAt !== null && !laterTurnEnded(inputAt);

@@ -125,11 +125,12 @@ describe('[#4839] the lines of a record are judged in one place', () => {
 
   it('the judge is handed a table of turns, and no list of marks', () => {
     expectTypeOf<ListsIn<Handed>>().toEqualTypeOf<never>();
-    expectTypeOf<keyof TurnOf<Handed>>().toEqualTypeOf<'startedAt' | 'ended'>();
+    expectTypeOf<keyof TurnOf<Handed>>().toEqualTypeOf<'startedAt' | 'ended' | 'settlesPrompt' | 'settlesBefore'>();
     const line = JSON.stringify({ timestamp: '2027-01-01T00:00:00Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'A' } });
     const table = parseCodexTurnMarks(`${line}\n`, true);
     expect(Object.values(table).filter((value) => Array.isArray(value))).toEqual([]);
-    expect(table).toMatchObject({ last: 'A', turns: new Map([['A', { startedAt: null, ended: false }]]) });
+    const open = { startedAt: null, ended: false, settlesPrompt: false, settlesBefore: null };
+    expect(table).toMatchObject({ last: 'A', turns: new Map([['A', open]]) });
   });
 
   it('and reads neither a place, a kind nor a root id', () => {
