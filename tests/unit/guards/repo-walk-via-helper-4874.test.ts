@@ -24,6 +24,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { startsRealSubprocess } from '../../helpers/real-shell-budget';
 import {
   findOwnWalks,
+  reachedRepoReader,
   readsWholeRepo,
   REPO_READ_TEST_TIMEOUT_MS,
   SHARED_REPO_READERS,
@@ -151,6 +152,15 @@ const ALLOWED = new Map<string, readonly string[]>(
   [...REAL_SHELL, ...NARROW, ...WHOLE, ...ELSEWHERE].map(([file, roots]) => [file, roots])
 );
 
+/** `judge()`, its fault naming the file: setup falls back to the budget and says nothing. */
+function judged<T>(file: string, judge: () => T): T {
+  try {
+    return judge();
+  } catch (cause) {
+    throw new Error(`${file}: the judgement threw`, { cause });
+  }
+}
+
 /** The roots each module under `root/tests` walks by hand; the shared readers excepted. */
 function ownWalksUnder(view: RepoView): Map<string, string[]> {
   const found = new Map<string, string[]>();
@@ -159,7 +169,11 @@ function ownWalksUnder(view: RepoView): Map<string, string[]> {
     if (!/\.[cm]?tsx?$/.test(name)) return undefined;
     const file = path.relative(view.root, full).split(path.sep).join('/');
     if (SHARED_REPO_READERS.includes(file)) return undefined;
-    const roots = findOwnWalks(full, view.read(full) ?? '', view).flatMap((walk) => walk.roots);
+    const roots = judged(file, () => {
+      const source = view.read(full) ?? '';
+      reachedRepoReader(full, source, view); // for its fault only: setup swallows it
+      return findOwnWalks(full, source, view).flatMap((walk) => walk.roots);
+    });
     if (roots.length > 0) found.set(file, [...new Set(roots)].sort());
     return undefined;
   });
@@ -191,9 +205,13 @@ describe('a whole-repository walk goes through a shared reader (#4874)', () => {
     expect(rows.length).toBe(ALLOWED.size);
     const source = (file: string): string => readFileSync(path.join(THIS_REPO.root, file), 'utf8');
     expect(REAL_SHELL.filter(([file]) => !startsRealSubprocess(source(file)))).toEqual([]);
-    expect(NARROW.filter(([, roots]) => !roots.every((root) => /^(?:src|scripts)\/./.test(root)))).toEqual([]);
+    // `*` is a segment the syntax does not decide: `src/*` may be any part of src/.
+    expect(NARROW.filter(([, roots]) => !roots.every((root) => /^(?:src|scripts)\/[^*]+$/.test(root)))).toEqual([]);
     expect(WHOLE.filter(([, roots]) => !roots.some((root) => ['.', 'src', 'scripts'].includes(root)))).toEqual([]);
     expect(ELSEWHERE.filter(([, roots, walks]) => !roots.includes(UNDECIDED) || walks.trim() === '')).toEqual([]);
+    // A helper's own walk gives its importers no budget. One that reads src/ or
+    // scripts/ belongs in SHARED_REPO_READERS, not here.
+    expect([...REAL_SHELL, ...NARROW, ...WHOLE].filter(([file]) => !file.includes('.test.'))).toEqual([]);
   });
 
   it('gives a listed file the budget all the same', () => {
@@ -215,6 +233,15 @@ describe('the budget reaches a running test (#4874)', () => {
     expect(startsRealSubprocess(readFileSync(__filename, 'utf8'))).toBe(false);
     expect(REPO_READ_TEST_TIMEOUT_MS).toBe(20_000);
     expect(ctx.task.timeout).toBe(REPO_READ_TEST_TIMEOUT_MS);
+  });
+
+  it('is wired into tests/setup.ts, whatever the mode', () => {
+    // Under CI=true the default already is 20 seconds, so the two checks around
+    // this one stay green with the wiring gone. Read off the text, as #1950 does.
+    const setup = readFileSync(path.join(THIS_REPO.root, 'tests/setup.ts'), 'utf8');
+    expect(setup).toMatch(
+      /^ *const budget = repoReadBudgetMs\(currentTestPath, source, process\.env\.CI === 'true'\);\n *if \(budget !== undefined\) vi\.setConfig\(\{ testTimeout: budget, hookTimeout: budget \}\);$/m
+    );
   });
 
   it('gives its hooks the same', () => {

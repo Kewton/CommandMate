@@ -57,11 +57,15 @@ const WALKING_SHAPES = [
   'worklist',
   'glob',
   'fs.promises.glob',
+  'fast-glob',
+  'fast-glob sync',
   'git ls-files',
   'git wrapper',
   'git grep',
   'find',
   'grep -r',
+  'rg',
+  'rg --files',
   'shell line',
 ];
 

@@ -166,12 +166,16 @@ const SHAPES: Record<string, (root: string) => string> = {
     `const todo = [${r}];\nwhile (todo.length > 0) {\n  const dir = todo.pop()!;\n  for (const name of readdirSync(dir)) todo.push(path.join(dir, name));\n}`,
   glob: (r) => `globSync('**/*.ts', { cwd: ${r} });`,
   'fs.promises.glob': (r) => `for await (const file of fs.promises.glob(['**/*.ts'], { cwd: ${r} })) use(file);`,
+  'fast-glob': (r) => `import fg from 'fast-glob';\nawait fg('**/*.ts', { cwd: ${r} });`,
+  'fast-glob sync': (r) => `import fg from 'fast-glob';\nfg.sync(['**/*.ts'], { cwd: ${r} });`,
   'git ls-files': (r) => `execFileSync('git', ['ls-files', '-z'], { cwd: ${r} });`,
   'git wrapper': (r) =>
     `const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd });\ngit(${r}, 'status');\ngit(${r}, 'ls-files');`,
   'git grep': (r) => `spawnSync('git', ['grep', '-l', 'needle'], { cwd: ${r} });`,
   find: (r) => `execFileSync('find', [${r}, '-name', '*.ts']);`,
   'grep -r': (r) => `execFileSync('grep', ['-rl', 'needle', ${r}, '--include=*.ts']);`,
+  rg: (r) => `execFileSync('rg', ['-l', 'needle', ${r}]);`,
+  'rg --files': (r) => `execFileSync('rg', ['--files', ${r}]);`,
   'shell line': (r) => `execSync('git ls-files', { cwd: ${r} });`,
 };
 
@@ -227,6 +231,16 @@ defineTableTest({
     const view = tree({ [PLAIN]: '', 'tests/helpers/tolerant-walk.ts': '' });
     return repoReadBudgetMs(SAMPLE, MARKS[String(row.mark)], row.ci === true, view) ?? null;
   },
+});
+
+describe('a judgement that throws (#4874)', () => {
+  const broken: RepoView = { root: ROOT, read: () => { throw new Error('unreadable'); } };
+
+  it('gives the budget rather than failing the file it is asked about', () => {
+    expect(() => reachedRepoReader(SAMPLE, MARKS.none, broken)).toThrow('unreadable');
+    expect(repoReadBudgetMs(SAMPLE, MARKS.none, false, broken)).toBe(20_000);
+    expect(repoReadBudgetMs(SAMPLE, MARKS.none, true, broken)).toBeUndefined();
+  });
 });
 
 describe('the budget reaches a running test (#4874)', () => {

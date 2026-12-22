@@ -33,9 +33,14 @@
  * file's own constants, parameters and call sites. A root that cannot be decided
  * is reported as {@link UNDECIDED}, not dropped.
  *
- * Not seen: a listing reached through a name assembled at run time, a walk done by
- * a shell script the test starts, nested non-recursive listings to a fixed depth,
- * and a walk inside an imported module (the guard judges that module itself).
+ * Four accepted limits, seen by neither mark nor by the guard:
+ *
+ *   1. a listing reached through a name assembled at run time;
+ *   2. a walk done by a shell script the test starts;
+ *   3. nested non-recursive listings to a fixed depth;
+ *   4. a walk inside a module outside `tests/` (`src/`, `scripts/`) that the test
+ *      imports. Modules under `tests/` are followed by (A) and judged by the guard;
+ *      product modules are not, and do not belong in {@link SHARED_REPO_READERS}.
  *
  * This module is loaded by every test file, so it must stay cheap: `typescript` is
  * required only once the text says a walk is possible.
@@ -141,9 +146,10 @@ export interface OwnWalk {
   readonly roots: readonly string[];
 }
 
-const LISTING_TEXT = /readdir|opendir|glob/i;
+/** `global` is in a quarter of the test files and lists nothing. */
+const LISTING_TEXT = /readdir|opendir|glob(?!al)/i;
 const SUBPROCESS_TEXT = /\bexec|\bspawn/;
-const SUBPROCESS_LISTING_TEXT = /ls-files|ls-tree|\bgrep\b|\bfind\b/;
+const SUBPROCESS_LISTING_TEXT = /ls-files|ls-tree|\bgrep\b|\brg\b|\bfind\b/;
 
 function mayWalk(source: string): boolean {
   return LISTING_TEXT.test(source) || (SUBPROCESS_TEXT.test(source) && SUBPROCESS_LISTING_TEXT.test(source));
@@ -711,7 +717,8 @@ class FileReading {
       return this.below([base], words.map((spec) => this.patternRoot(spec, true)));
     }
     if (program === 'rg' || (program === 'grep' && rest.some((word) => /^-\w*[rR]|^--recursive$/.test(word)))) {
-      words = plain(rest).slice(1);
+      // `rg --files` takes no pattern: every word is a directory.
+      words = plain(rest).slice(rest.includes('--files') ? 0 : 1);
       return words.length > 0 ? words : ['.'];
     }
     return [];
@@ -828,7 +835,16 @@ export function readsWholeRepo(file: string, source: string, view: RepoView = TH
 /**
  * The per-test budget `file` needs, or `undefined` to keep the default. Under
  * `CI=true` the default already is this value, so nothing is judged there.
+ *
+ * A judgement that throws gives the budget instead of failing the whole file from
+ * inside setup: too much is harmless here. The fault is not hidden, because the
+ * guard runs the same judgement over every file and names the one that throws.
  */
 export function repoReadBudgetMs(file: string, source: string, ci: boolean, view: RepoView = THIS_REPO): number | undefined {
-  return !ci && readsWholeRepo(file, source, view) ? REPO_READ_TEST_TIMEOUT_MS : undefined;
+  if (ci) return undefined;
+  try {
+    return readsWholeRepo(file, source, view) ? REPO_READ_TEST_TIMEOUT_MS : undefined;
+  } catch {
+    return REPO_READ_TEST_TIMEOUT_MS;
+  }
 }
