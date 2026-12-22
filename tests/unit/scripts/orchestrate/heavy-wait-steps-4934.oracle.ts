@@ -20,6 +20,8 @@
  *   - HEAD is looked at after each step wait, after each lock wait, after the last step and right before the
  *     line. Once one look saw another HEAD, no `ok` is written, though HEAD came back since: what ran in
  *     between was the other HEAD's. A move and return between two looks is not seen, and is no row here;
+ *   - a look that could not read HEAD counts as one that saw another: no `ok`, a reason said, exit 1, though
+ *     the next look can read it again. A failed or a held precheck still writes its line, exit 1 / 3;
  *   - the inner wait counts another precheck by its vitest child, not by itself;
  *   - the inner wait ends at 5400 s, the budget of the lock wait, not before: the vitest steps are then
  *     `held`, not run, and the exit is 3.
@@ -169,4 +171,24 @@ export const ROUND_TRIPS: Record<string, { away: AwayPlace; back: BackPlace }> =
 export function roundTripOracle(row: Record<string, unknown>): RecordObservation {
   if (row.trip === 'never') return { recorded: 'ok', exit: 0, saidHeadMoved: false };
   return { recorded: null, exit: 1, saidHeadMoved: true };
+}
+
+/** The look that cannot read HEAD: the first one after this place. */
+export const UNREAD_PLACES = ['never', 'related wait', 'related lock', 'tests wait', 'tests lock', 'the last step ended', 'right before the line is written'] as const;
+export type UnreadPlace = (typeof UNREAD_PLACES)[number];
+
+export interface UnreadObservation {
+  recorded: string | null;
+  exit: number;
+  /** Whether it was said that HEAD could not be read. */
+  saidUnread: boolean;
+  locksKept: number;
+}
+
+export function unreadOracle(row: Record<string, unknown>): UnreadObservation {
+  const result = row.result as PrecheckResult;
+  if (result === 'fail') return { recorded: 'fail', exit: 1, saidUnread: false, locksKept: 0 };
+  if (result === 'held') return { recorded: 'skip', exit: 3, saidUnread: false, locksKept: 0 };
+  if (row.place === 'never') return { recorded: 'ok', exit: 0, saidUnread: false, locksKept: 0 };
+  return { recorded: null, exit: 1, saidUnread: true, locksKept: 0 };
 }

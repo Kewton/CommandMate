@@ -42,14 +42,18 @@ import {
   type Related,
   type Sight,
   type StepEvent,
+  type UnreadObservation,
+  type UnreadPlace,
   RECORD_POINTS,
   ROUND_TRIPS,
+  UNREAD_PLACES,
   budgetOracle,
   headMoveOracle,
   heavyStepsOracle,
   peersOracle,
   recordOracle,
   roundTripOracle,
+  unreadOracle,
 } from './heavy-wait-steps-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -90,6 +94,8 @@ interface Hooks {
   onNow?: () => void;
   /** merge-train only (its git is real): HEAD of the train's own tree, once it has moved. */
   headOfTrain?: () => string | null;
+  /** Not merge-train: asked at each `rev-parse HEAD`; an answer is given (or thrown) in place of HEAD. */
+  headRead?: () => { status: number; stdout: string; stderr: string } | null;
 }
 
 /** The fakes every caller is given, and what they saw. */
@@ -160,9 +166,10 @@ function fakeCall(caller: Caller, related: Related, named: number, hooks: (setHe
   const worktree = path.join(tmp, 'wt');
   fs.mkdirSync(path.join(worktree, 'dev-reports', 'module-reference'), { recursive: true });
   fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', 'issue-3477.md'), '追記なし\n');
-  const rec = recorder(hooks((sha) => {
+  const given = hooks((sha) => {
     fake.state.head = sha;
-  }, () => fake.state.head));
+  }, () => fake.state.head);
+  const rec = recorder(given);
   const fake = fakeGit({
     checks: [LAST_REQUIRED_CHECKS.map((name) => ({ name, bucket: 'pass' }))],
     changed: ['docs/x.md', 'changelog.d/3477.md', ...sourceFiles(related)],
@@ -171,8 +178,11 @@ function fakeCall(caller: Caller, related: Related, named: number, hooks: (setHe
   });
   const deps = {
     ...rec.deps,
-    run: (command: string, args: string[], opts?: Parameters<typeof fake.run>[2]) =>
-      command === 'git' || command === 'gh' ? fake.run(command, args, opts) : rec.step(command, args),
+    run: (command: string, args: string[], opts?: Parameters<typeof fake.run>[2]) => {
+      const unread = command === 'git' && args.slice(-2).join(' ') === 'rev-parse HEAD' ? given.headRead?.() : null;
+      if (unread) return unread;
+      return command === 'git' || command === 'gh' ? fake.run(command, args, opts) : rec.step(command, args);
+    },
     findTestsNaming: () => testFiles(named),
     estimateRelatedTests: () => 0,
     home: tmp,
@@ -643,6 +653,75 @@ defineTableTest<RecordObservation>({
       exit: r.code,
       // The HEAD it names is the one it saw, not the one it is back on.
       saidHeadMoved: r.errors.some((line) => line.includes('HEAD moved') && line.includes(`to ${other.slice(0, 7)}`)),
+    };
+  },
+});
+
+defineTableTest<UnreadObservation>({
+  name: 'a look that cannot read HEAD raises the flag and loses no failed or held line (#4934, codex P2)',
+  axes: {
+    place: { values: UNREAD_PLACES, neutral: 'never' },
+    how: {
+      values: ['exit 128', 'throws'],
+      neutral: 'exit 128',
+      alike: [{ value: 'throws', reason: 'the point: git that cannot be started is a HEAD not read, as a non-zero exit is' }],
+    },
+    result: { values: ['ok', 'fail', 'held'], neutral: 'ok' },
+    caller: {
+      values: ['alone', 'merge-pr'],
+      neutral: 'alone',
+      alike: [{ value: 'merge-pr', reason: 'the looks are the precheck\'s own, whoever runs it' }],
+    },
+  },
+  exclude: [
+    {
+      when: (row) => row.caller === 'alone' && row.place === 'related lock',
+      reason: 'a narrow related takes no lock in a precheck run by itself, so there is no such place',
+    },
+    {
+      when: (row) => row.result !== 'ok' && /wait|lock/.test(String(row.place)),
+      reason: 'seen before a step, the precheck stops there as for a HEAD that moved: it has no result yet',
+    },
+    {
+      when: (row) => row.result !== 'ok' && row.caller === 'merge-pr' && row.place === 'right before the line is written',
+      reason: 'only an ok is looked at there: the next look would be merge-pr\'s own, after the precheck',
+    },
+  ],
+  oracle: unreadOracle,
+  run: (row) => {
+    const place = row.place as UnreadPlace;
+    const result = row.result as PrecheckResult;
+    const afterSteps = RECORD_POINTS.includes(place as RecordPoint);
+    // Only the first look after the place fails; the next one can read HEAD again.
+    const look: { state: 'before' | 'armed' | 'failed' } = { state: 'before' };
+    const arm = () => {
+      if (look.state === 'before') look.state = 'armed';
+    };
+    const r = fakeCall(row.caller as Caller, 'narrow', 0, () => {
+      const at = moveAt(afterSteps ? (place as RecordPoint) : 'never', arm);
+      return {
+        changelog: result === 'fail' ? 1 : 0,
+        lockFree: result !== 'held',
+        onLog: at.onLog,
+        onNow: at.onNow,
+        on: (event, events) => {
+          if (!afterSteps && isPlace(place as AwayPlace, event, events)) arm();
+        },
+        headRead: () => {
+          if (look.state !== 'armed') return null;
+          look.state = 'failed';
+          if (row.how === 'throws') throw new Error('spawnSync git EAGAIN');
+          return { status: 128, stdout: '', stderr: 'fatal: cannot read HEAD' };
+        },
+      };
+    });
+    if (place !== 'never' && look.state === 'before') throw new Error(`the precheck did not pass "${place}"`);
+    if (place !== 'never' && result === 'ok' && look.state !== 'failed') throw new Error(`no look at HEAD after "${place}"`);
+    return {
+      recorded: writtenPrechecks(r.runDir, r.issues).at(-1)?.result ?? null,
+      exit: r.code,
+      saidUnread: r.errors.some((line) => line.includes('HEAD could not be read')),
+      locksKept: result === 'held' ? 0 : r.events.filter((e) => e === 'lock').length - r.events.filter((e) => e === 'release').length,
     };
   },
 });
