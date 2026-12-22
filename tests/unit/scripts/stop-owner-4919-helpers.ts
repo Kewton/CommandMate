@@ -519,7 +519,8 @@ export function mutate(box: Box, name: string, from: string, to: string): void {
   const file = path.join(box.here, 'scripts', name);
   const text = fs.readFileSync(file, 'utf8');
   if (!text.includes(from)) throw new Error(`the mutation did not land in ${name}: ${from}`);
-  fs.writeFileSync(file, text.replaceAll(from, to));
+  // A function: in a string, `$'` would stand for the text that follows.
+  fs.writeFileSync(file, text.replaceAll(from, () => to));
 }
 
 export interface Scene {
