@@ -784,6 +784,47 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 70_000],
   },
   {
+    name: '5: a child whose root’s end is not its own is open too: the copy does not hide it',
+    lines: [
+      { s: 'R', ago: 60_000 },
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+      { s: 'A', ago: 30_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 30_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
+    name: '5: nor when a line broken further down may be the start of the root',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+      { s: 'A', ago: 30_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 30_000 },
+      { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"R' },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
+    name: '5 control: a child that its root’s end did end: the last start is the copy',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+      { s: 'A', ago: 30_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 30_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
     name: '5 control: neither the id nor the time tells: the place does',
     lines: [
       { s: 'B', ago: 70_000 },
