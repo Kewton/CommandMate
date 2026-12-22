@@ -914,6 +914,46 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 40_000],
   },
   {
+    name: '8: the start of A is a broken line: its end alone does not settle U(A)',
+    lines: [
+      { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"A' },
+      { complete: 'A', ago: 60_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
+    name: '8: nor when the broken line is after that end',
+    lines: [
+      { complete: 'A', ago: 60_000 },
+      { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"A' },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
+    name: '8: nor in the end of a long file, when a start there names no turn',
+    lines: [
+      { complete: 'A', ago: 60_000 },
+      { s: null, ago: 50_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    whole: false,
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
     name: '8 control: the start of A is before the part that was read: its end settles U(A)',
     lines: [
       { complete: 'A', ago: 60_000 },
