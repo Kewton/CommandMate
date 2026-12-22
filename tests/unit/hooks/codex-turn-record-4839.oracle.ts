@@ -102,7 +102,7 @@ export const FORMS = {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { raw: '{"type":"event_msg","payload":' }],
     turn: 'closed',
     last: { turnId: 'A', startedAgo: 300_000 },
-    why: 'a line that is not JSON is skipped',
+    why: 'a line that is not JSON may be any mark, but shows no turn that is open',
   },
   'S(A) E(A) + the words quoted in content': {
     lines: [
@@ -1027,6 +1027,233 @@ export const SCENARIOS: readonly Scenario[] = [
     answer: 'no_record',
     turn: null,
   },
+  // Return 6: an end is after its turn's last start only if every line after that end was read.
+  {
+    name: '10: a line cut after the end of A may be a later start of A: U(A) is left',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
+    name: '10 control: the same line before the start of A: its end is after both',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '10: a line cut before the start of B may be an earlier start of B: the send is left',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 39_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: null,
+    p: 40_000,
+    answer: 'waiting',
+    turn: ['B', 39_000],
+  },
+  {
+    name: '10: the same with U(D), whose turn never started',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 39_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: { turnId: 'D', ago: 40_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 39_000],
+  },
+  {
+    name: '10 control: the same send, 60 s old',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 39_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: null,
+    p: 60_000,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'unknown',
+  },
+  {
+    name: '10: a line cut before A, which never ended, may make B the copy: A is open',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 90_000 },
+      { s: 'B', ago: 80_000 },
+      { complete: 'B', ago: 70_000 },
+    ],
+    u: null,
+    p: 60_000,
+    answer: 'open',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '10: and when A ended, B is open',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 90_000 },
+      { s: 'B', ago: 80_000 },
+      { complete: 'A', ago: 70_000 },
+    ],
+    u: null,
+    p: 60_000,
+    answer: 'open',
+    turn: ['B', 80_000],
+  },
+  {
+    name: '10 control: cut after the start of A, B is the later one either way',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 80_000 },
+      { complete: 'B', ago: 70_000 },
+    ],
+    u: null,
+    p: 60_000,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'unknown',
+  },
+  // A line cut short is neither empty nor JSON: these are no mark, and hide none.
+  {
+    name: '11: an empty line hides no start of the parent: its end is the child’s',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { raw: '' },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: null hides no start of the parent: its end is the child’s',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { raw: 'null' },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: an array hides no start of the parent: its end is the child’s',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { raw: '[]' },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: a number hides no start of the parent: its end is the child’s',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { raw: '0' },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: a string hides no start of the parent: its end is the child’s',
+    lines: [
+      { s: 'C', root: 'R', ago: 50_000 },
+      { raw: '"task_started"' },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: nor does an empty line hide the start of A: it is before the part that was read',
+    lines: [
+      { raw: '' },
+      { complete: 'A', ago: 60_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    whole: false,
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: nor an end, before content at the end of a long file: an empty line',
+    lines: [
+      { raw: '' },
+      { content: 'function_call', ago: 5_000 },
+    ],
+    whole: false,
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: null,
+  },
+  {
+    name: '11: nor does null hide the start of A: it is before the part that was read',
+    lines: [
+      { raw: 'null' },
+      { complete: 'A', ago: 60_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    whole: false,
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '11: nor an end, before content at the end of a long file: null',
+    lines: [
+      { raw: 'null' },
+      { content: 'function_call', ago: 5_000 },
+    ],
+    whole: false,
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: null,
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1218,3 +1445,74 @@ export function section22(
  * its child, and copied starts are in the forms and the scenarios.
  */
 export const SWEEP_COUNTS = { rows: 403_200, open: 268_800, waiting: 55_926, unknown: 17_892, closed: 60_582 };
+
+// ---------------------------------------------------------------------------
+// The gate: a line that cannot be read, put into every record, and all it may have been
+// ---------------------------------------------------------------------------
+
+/** A line cut before the word of a mark. */
+export const CUT_LINE = '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl';
+
+/** The turn a start line names; null for any other line. */
+export function startedIn(line: string): string | null {
+  if (!line.includes('"task_started"')) return null;
+  try {
+    const { type, payload } = JSON.parse(line);
+    const named = type === 'event_msg' && payload.type === 'task_started' && /^[A-Za-z0-9_-]{1,128}$/.test(payload.turn_id ?? '');
+    return named ? payload.turn_id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every line the cut one may have been, written at `at`: a start and an end of each turn of
+ * `ids` and of one nobody has seen, and a line that is no mark. `said`: see {@link SWEEP_SAID}.
+ */
+export function repairsOf(ids: readonly string[], at: number, said = true): { name: string; line: string }[] {
+  const line = (payload: object) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload });
+  return [
+    { name: 'no mark', line: line({ type: 'token_count' }) },
+    ...[...new Set([...ids, 'New'])].flatMap((turnId) => [
+      {
+        name: `S(${turnId})`,
+        line: line({ type: 'task_started', turn_id: turnId, ...(said ? { started_at: Math.floor(at / 1000) } : {}) }),
+      },
+      { name: `E(${turnId})`, line: line({ type: 'task_complete', turn_id: turnId }) },
+    ]),
+  ];
+}
+
+/**
+ * The invariant, one way: "no record" with a line that cannot be read stands only if no
+ * line it may have been answers `waiting`, or `open` about a turn whose start is read.
+ * One way, because `no_record` is both "nothing to say" and what 2-2 calls closed.
+ */
+export function movedOn(answer: Reading, repaired: Reading, started: ReadonlySet<string>): boolean {
+  if (answer.answer !== 'no_record') return false;
+  return repaired.answer === 'waiting' || (repaired.answer === 'open' && repaired.turnId !== null && started.has(repaired.turnId));
+}
+
+/**
+ * What the gate goes through, one count for each line put in × U and P × when it is read.
+ *
+ * `held`: put before the last start that is read. None of them may have moved on.
+ *
+ * Left out, and counted so that nobody takes them for held:
+ * - `after`: put after that last start. It may be the start of a turn that is open now, which
+ *   PR-2b decides (P2-2 of the check, and 'S(A) E(A) + a broken line' above). `afterMovedOn`
+ *   of them would not hold.
+ * - `hooksAndSends`: the U and P of the rows. They are no line of a record, so no line that
+ *   is cut may have been one.
+ */
+export interface GateCounts {
+  held: number;
+  movedOn: number;
+  after: number;
+  afterMovedOn: number;
+  hooksAndSends: number;
+}
+export const GATE_COUNTS: Record<'scenarios' | 'sweep', GateCounts> = {
+  scenarios: { held: 161, movedOn: 0, after: 177, afterMovedOn: 4, hooksAndSends: 89 },
+  sweep: { held: 940_800, movedOn: 0, after: 591_360, afterMovedOn: 70_560, hooksAndSends: 705_600 },
+};

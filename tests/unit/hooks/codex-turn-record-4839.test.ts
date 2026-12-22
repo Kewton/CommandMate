@@ -40,16 +40,21 @@ import { observeHookBoundary, setBoundaryDatabaseForTest } from '@/lib/session/s
 import { defineTableTest } from '../../helpers/table-test';
 import {
   codexTurnOracle,
+  CUT_LINE,
   FORM_NAMES,
   FORMS,
+  GATE_COUNTS,
   LATE_HOOKS,
+  movedOn,
   NO_EVIDENCE,
   NOW,
   PENDING,
+  repairsOf,
   SCENARIOS,
   section22,
   SEQUENCE_COUNTS,
   SEQUENCES,
+  startedIn,
   SWEEP_AFTER,
   SWEEP_COUNTS,
   SWEEP_EVENTS,
@@ -57,6 +62,7 @@ import {
   SWEEP_SAID,
   SWEEP_UNSEEN,
   type FormName,
+  type GateCounts,
   type Pending,
   type RecordForm,
   type RecordLine,
@@ -350,12 +356,12 @@ describe('[#4839 N2] the sequences that once answered "closed" while the seat wa
   });
 });
 
-describe('[#4839 N3] every order of two turns and a send, with hooks lost and marks unseen', () => {
-  const orders = (events: readonly SweepEvent[]): SweepEvent[][] =>
-    events.length === 0
-      ? [[]]
-      : events.flatMap((event) => orders(events.filter((other) => other !== event)).map((rest) => [event, ...rest]));
+const orders = (events: readonly SweepEvent[]): SweepEvent[][] =>
+  events.length === 0
+    ? [[]]
+    : events.flatMap((event) => orders(events.filter((other) => other !== event)).map((rest) => [event, ...rest]));
 
+describe('[#4839 N3] every order of two turns and a send, with hooks lost and marks unseen', () => {
   it('answers as section 2-2 does, and `no_record` wherever that says closed or unknown', () => {
     const counts = { rows: 0, open: 0, waiting: 0, unknown: 0, closed: 0 };
     const wrong: string[] = [];
@@ -410,6 +416,102 @@ describe('[#4839 N3] every order of two turns and a send, with hooks lost and ma
     expect(wrong.slice(0, 5)).toEqual([]);
     expect(counts).toEqual(SWEEP_COUNTS);
   }, 60_000);
+});
+
+describe('[#4839 gate] a line that cannot be read, put anywhere before the last start: "no record" stands whatever it was', () => {
+  interface Asked {
+    name: string;
+    prompt: CodexTurnQuery['prompt'];
+    inputAt: number | null;
+    now: number;
+  }
+  interface Base {
+    lines: readonly string[];
+    whole: boolean;
+    /** When a line put before line `index` was written. */
+    writtenAt: (index: number) => number;
+    ids: readonly string[];
+    said: boolean;
+    asked: readonly Asked[];
+  }
+
+  function goThrough(bases: Iterable<Base>): { counts: GateCounts; examples: string[] } {
+    const counts: GateCounts = { held: 0, movedOn: 0, after: 0, afterMovedOn: 0, hooksAndSends: 0 };
+    const examples: string[] = [];
+    for (const { lines, whole, writtenAt, ids, said, asked } of bases) {
+      const starts = lines.map(startedIn);
+      const lastStart = starts.findLastIndex((turnId) => turnId !== null);
+      const started = new Set(starts.filter((turnId) => turnId !== null));
+      for (const { prompt, inputAt } of asked) counts.hooksAndSends += Number(prompt !== null) + Number(inputAt !== null);
+      for (let index = 0; index <= lines.length; index += 1) {
+        const marksWith = (line: string) =>
+          parseCodexTurnMarks([...lines.slice(0, index), line, ...lines.slice(index), ''].join('\n'), whole);
+        const cut = marksWith(CUT_LINE);
+        const repairs = repairsOf(ids, writtenAt(index), said).map(({ name, line }) => ({ name, marks: marksWith(line) }));
+        const held = index <= lastStart;
+        for (const { name, now, ...pending } of asked) {
+          counts[held ? 'held' : 'after'] += 1;
+          const answer = judgeCodexTurn(cut, pending, now);
+          const wrong = repairs.find(({ marks }) => movedOn(answer, judgeCodexTurn(marks, pending, now), started));
+          if (wrong === undefined) continue;
+          counts[held ? 'movedOn' : 'afterMovedOn'] += 1;
+          if (held && examples.length < 20) {
+            const { answer: other, turnId } = judgeCodexTurn(wrong.marks, pending, now);
+            examples.push(`${name}, cut before line ${index}: ${answer.answer}, but ${other} ${turnId} if it was ${wrong.name}`);
+          }
+        }
+      }
+    }
+    return { counts, examples };
+  }
+
+  it('in the orders of 9a', () => {
+    const bases = SCENARIOS.map(({ name, lines, whole, u, p }): Base => ({
+      lines: lines.map(lineOf),
+      whole: whole ?? true,
+      writtenAt: (index) => NOW - 1 - (lines.slice(index).find((line) => 'ago' in line)?.ago ?? 0),
+      ids: [
+        ...lines.flatMap((line) =>
+          's' in line ? [line.s, line.root] : 'complete' in line ? [line.complete] : 'aborted' in line ? [line.aborted] : []
+        ),
+        u?.turnId,
+      ].filter((turnId) => typeof turnId === 'string'),
+      said: true,
+      asked: [{ name, prompt: u && { turnId: u.turnId, at: NOW - u.ago }, inputAt: p === null ? null : NOW - p, now: NOW }],
+    }));
+    expect(goThrough(bases)).toEqual({ counts: GATE_COUNTS.scenarios, examples: [] });
+  });
+
+  it('in every order of two turns and a send, none left out', () => {
+    const at = (index: number) => NOW + index * 1_000;
+    function* bases(): Generator<Base> {
+      for (const order of orders(SWEEP_EVENTS)) {
+        const end = order.length - 1;
+        for (const unseen of SWEEP_UNSEEN) {
+          const asked = SWEEP_LOST.flatMap((lost) => {
+            const lastU = order.filter((event) => event[0] === 'U' && !lost.includes(event)).pop();
+            const prompt = lastU ? { turnId: lastU[1], at: at(order.indexOf(lastU)) } : null;
+            return SWEEP_AFTER.map((after) => ({
+              name: `${order.join(' ')} lost=${lost} unseen=${unseen} +${after}`,
+              prompt,
+              inputAt: at(order.indexOf('P')),
+              now: at(end) + after,
+            }));
+          });
+          const places = order.flatMap((event, index) => (/^[SE]/.test(event) && !unseen.includes(event) ? [index] : []));
+          for (const said of SWEEP_SAID) {
+            const lines = places.map((index) => {
+              const ago = NOW - at(index);
+              const [kind, turnId] = order[index];
+              return lineOf(kind === 'S' ? { s: turnId, ago, ...(said ? {} : { startedAgo: null }) } : { complete: turnId, ago });
+            });
+            yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, ids: ['A', 'B'], said, asked };
+          }
+        }
+      }
+    }
+    expect(goThrough(bases())).toEqual({ counts: GATE_COUNTS.sweep, examples: [] });
+  }, 180_000);
 });
 
 describe('[#4839 9b] nothing to read: no record, never a throw', () => {
@@ -618,6 +720,12 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
       expect(await read()).toBe('no_record - - <- none');
       rmSync(rewound);
       expect(await read(P_NOW, NOW + 5_000)).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
+    });
+
+    it.each([['an empty line', ''], ['null', 'null']])('control: a new file of only %s holds no mark, and is passed over', async (_name, raw) => {
+      writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
+      writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf([{ raw }]));
+      expect(await read()).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
     });
 
     it('control: beside one that can be used, it is read', async () => {

@@ -145,7 +145,7 @@ describe('[#4839 N1] three answers', () => {
     const source = code(read(RECORD));
     const union = /export type CodexTurnAnswer =([^;]*);/.exec(source)?.[1] ?? '';
     expect([...union.matchAll(/'([^']*)'/g)].map((match) => match[1])).toEqual(['open', 'waiting', 'no_record']);
-    expect(source).not.toMatch(/'(closed|unknown)'/);
+    expect(source).not.toMatch(/(['"`])(closed|unknown)\1/);
   });
 });
 
