@@ -559,6 +559,10 @@ interface MetricsReport {
 - 依頼文 `docs/agent-health/metrics-prompt.md`、Issue のひな形 `docs/agent-health/metrics-issue-template.md`。
   識別子 `metrics:<metricId>:<対象>` で open の Issue を探し、あれば（その日の新規・悪化のときだけ）コメント、
   無ければ起票する。**新規起票は 1 日 4 件まで**（`queue` の順: security の新規 → 悪化幅の大きい保守性 → performance の新規 → ci の新規 → 続いている security → 続いている performance → 続いている ci）
+  同じ Issue かどうかは `scripts/agent-health/metrics-find-issue.ts` が判定する（読むだけ）。本文のどれかの行が `<!-- <key> -->` と
+  完全に一致すれば同じ Issue とみなす（コードフェンス（``` と ~~~）の中は数えない。複数の key をまとめた親も見つかる）。
+  gh の失敗や、open の Issue が 200 件以上・その Issue のコメントが 100 件以上で全部を見られたと言えないなどで判定できなかった key は、立てずに最後の 1 行の末尾へ `find_failed=<key,…>` と書く（あるときだけ）。
+  コメントが 100 件に達した Issue は止まり続ける（毎日 `find_failed=` に出る）ので、親を新しくするなど人の対応が要る
 - ラベル `metrics`・`enhancement`（security は `security` も）を使う。無ければ作る:
   `gh label create metrics --repo Kewton/CommandMate --description "日次メトリクス計測が自動登録した改善 Issue"`
   （`security`・`enhancement` も同様。依頼文の手順 2 でも確かめる）
