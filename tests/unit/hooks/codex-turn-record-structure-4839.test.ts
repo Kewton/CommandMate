@@ -12,7 +12,8 @@ import { execFileSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import { judgeCodexTurn, parseCodexTurnMarks } from '@/lib/hooks/sources/codex/turn-record';
 
 const RECORD = 'src/lib/hooks/sources/codex/turn-record.ts';
 const BINDING = 'src/lib/session/codex-turn-binding.ts';
@@ -114,6 +115,28 @@ describe('[#4839 9e] the database is only read', () => {
     expect(body).toContain('listRetainedBoundaries(');
     expect(body).not.toMatch(/\bSELECT\b/);
     expect(body).not.toMatch(WRITE);
+  });
+});
+
+describe('[#4839] the lines of a record are judged in one place', () => {
+  type Handed = NonNullable<Parameters<typeof judgeCodexTurn>[0]>;
+  type ListsIn<T> = { [K in keyof T]-?: T[K] extends readonly unknown[] ? K : never }[keyof T];
+  type TurnOf<T> = T extends { turns: ReadonlyMap<string, infer Turn> } ? Turn : 'no table of turns';
+
+  it('the judge is handed a table of turns, and no list of marks', () => {
+    expectTypeOf<ListsIn<Handed>>().toEqualTypeOf<never>();
+    expectTypeOf<keyof TurnOf<Handed>>().toEqualTypeOf<'startedAt' | 'ended'>();
+    const line = JSON.stringify({ timestamp: '2027-01-01T00:00:00Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'A' } });
+    const table = parseCodexTurnMarks(`${line}\n`, true);
+    expect(Object.values(table).filter((value) => Array.isArray(value))).toEqual([]);
+    expect(table).toMatchObject({ last: 'A', turns: new Map([['A', { startedAt: null, ended: false }]]) });
+  });
+
+  it('and reads neither a place, a kind nor a root id', () => {
+    const source = code(read(RECORD));
+    const start = source.indexOf('\nfunction judge(');
+    expect(start).toBeGreaterThan(-1);
+    expect(source.slice(start, source.indexOf('\n}', start))).not.toMatch(/\b(index|lastEnd|kind|rootTurnId|unreadable)\b/);
   });
 });
 

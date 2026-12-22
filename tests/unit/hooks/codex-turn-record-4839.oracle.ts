@@ -22,8 +22,9 @@ export type RecordLine =
   /**
    * `s: null` — a start that names no turn. `startedAgo` is its `started_at`, cut to the
    * second: when it was written if left out, and null for a start that does not say.
+   * `startedRaw`: the value as it stands in the line.
    */
-  | { s: string | null; root?: string; ago: number; startedAgo?: number | null }
+  | { s: string | null; root?: string; ago: number; startedAgo?: number | null; startedRaw?: unknown }
   | { complete: string; ago: number }
   | { aborted: string; ago: number }
   /** A `response_item` of this kind. */
@@ -269,6 +270,8 @@ export function codexTurnOracle(row: Record<string, unknown>): Reading {
 export interface Scenario {
   name: string;
   lines: readonly RecordLine[];
+  /** False: only the end of the file was read. */
+  whole?: boolean;
   u: { turnId: string; ago: number } | null;
   p: number | null;
   answer: Answer;
@@ -514,12 +517,12 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['A', null],
   },
   {
-    name: 'a start that says so first, then the same turn with no started_at: the first one counts',
+    name: 'a start that says so first, then the same turn with no started_at: when it began is not known',
     lines: [{ s: 'A', ago: 300_000 }, { s: 'A', ago: 5_000, startedAgo: null }, { complete: 'A', ago: 4_000 }],
     u: null,
     p: 9_000,
     answer: 'waiting',
-    turn: ['A', 300_000],
+    turn: ['A', null],
   },
   {
     name: 'control: beside such a start, one that began after the send for certain settles it',
@@ -543,6 +546,357 @@ export const SCENARIOS: readonly Scenario[] = [
     answer: 'no_record',
     turn: null,
     in2b: 'closed',
+  },
+  // Return 3: what one line, or a line that cannot be read, is no evidence of. The number is the place in the sweep.
+  {
+    name: '1: a started_at that is no whole second is none: B may have begun before the send',
+    lines: [
+      { s: 'B', ago: 9_000, startedRaw: NOW / 1_000 - 9.1 },
+      { complete: 'B', ago: 8_000 },
+    ],
+    u: null,
+    p: 9_500,
+    answer: 'waiting',
+    turn: ['B', null],
+  },
+  {
+    name: '1: nor is one before 1970',
+    lines: [
+      { s: 'B', ago: 9_000, startedRaw: -1 },
+      { complete: 'B', ago: 8_000 },
+    ],
+    u: null,
+    p: 9_500,
+    answer: 'waiting',
+    turn: ['B', null],
+  },
+  {
+    name: '1 control: the next whole second',
+    lines: [
+      { s: 'B', ago: 8_000, startedAgo: 9_000 },
+      { complete: 'B', ago: 7_000 },
+    ],
+    u: null,
+    p: 9_500,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '2: a turn whose id is blank settles nothing, with a copy of A after it',
+    lines: [
+      { s: ' ', ago: 5_000 },
+      { complete: ' ', ago: 4_000 },
+      { s: 'A', ago: 3_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 2_000 },
+    ],
+    u: { turnId: 'B', ago: 10_000 },
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '2: a turn whose id is with a dot settles nothing, with a copy of A after it',
+    lines: [
+      { s: 'a.b', ago: 5_000 },
+      { complete: 'a.b', ago: 4_000 },
+      { s: 'A', ago: 3_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 2_000 },
+    ],
+    u: { turnId: 'B', ago: 10_000 },
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '2: a turn whose id is of 129 characters settles nothing, with a copy of A after it',
+    lines: [
+      { s: 'x'.repeat(129), ago: 5_000 },
+      { complete: 'x'.repeat(129), ago: 4_000 },
+      { s: 'A', ago: 3_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 2_000 },
+    ],
+    u: { turnId: 'B', ago: 10_000 },
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '2: nor is such an id a root whose end ends the child',
+    lines: [
+      { s: 'C', root: ' ', ago: 50_000 },
+      { complete: ' ', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
+    name: '2 control: an id of 128 characters',
+    lines: [
+      { s: 'x'.repeat(128), ago: 5_000 },
+      { complete: 'x'.repeat(128), ago: 4_000 },
+      { s: 'A', ago: 3_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 2_000 },
+    ],
+    u: { turnId: 'B', ago: 10_000 },
+    p: 10_000,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '3: the start of the parent is a broken line: its end is not the child’s',
+    lines: [
+      { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"R' },
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
+    name: '3: the same, with a send',
+    lines: [
+      { raw: '{"type":"event_msg","payload":{"type":"task_started","turn_id":"R' },
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
+    name: '3: a start that names no turn may be the parent’s',
+    lines: [
+      { s: null, ago: 60_000 },
+      { s: 'C', root: 'R', ago: 50_000 },
+      { complete: 'R', ago: 40_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['C', 50_000],
+  },
+  {
+    name: '4: two starts of A disagree, the later one first: the earlier one counts',
+    lines: [
+      { s: 'A', ago: 5_000 },
+      { s: 'A', ago: 4_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 3_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '4: the same, the earlier one first',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { s: 'A', ago: 5_000 },
+      { complete: 'A', ago: 3_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '4: one of the two does not say: when A began is not known',
+    lines: [
+      { s: 'A', ago: 5_000, startedAgo: null },
+      { s: 'A', ago: 4_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 3_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  {
+    name: '4 control: two starts that agree',
+    lines: [
+      { s: 'B', ago: 5_000 },
+      { s: 'B', ago: 4_000, startedAgo: 5_000 },
+      { complete: 'B', ago: 3_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '5: a copy of A written after the start of B does not hide B, which is open',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { s: 'B', ago: 70_000 },
+      { s: 'A', ago: 60_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 60_000 },
+    ],
+    u: { turnId: 'B', ago: 70_000 },
+    p: null,
+    answer: 'open',
+    turn: ['B', 70_000],
+  },
+  {
+    name: '5: known by the id alone',
+    lines: [
+      { s: 'A', ago: 90_000, startedAgo: null },
+      { complete: 'A', ago: 80_000 },
+      { s: 'B', ago: 70_000 },
+      { s: 'A', ago: 60_000, startedAgo: null },
+      { complete: 'A', ago: 60_000 },
+    ],
+    u: { turnId: 'B', ago: 70_000 },
+    p: null,
+    answer: 'open',
+    turn: ['B', 70_000],
+  },
+  {
+    name: '5: known by the time alone',
+    lines: [
+      { s: 'B', ago: 70_000 },
+      { s: 'A', ago: 60_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 60_000 },
+    ],
+    u: { turnId: 'B', ago: 70_000 },
+    p: null,
+    answer: 'open',
+    turn: ['B', 70_000],
+  },
+  {
+    name: '5: a copy without its end does not stay open once B ended',
+    lines: [
+      { s: 'B', ago: 70_000 },
+      { s: 'A', ago: 60_000, startedAgo: 90_000 },
+      { complete: 'B', ago: 50_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['B', 70_000],
+  },
+  {
+    name: '5 control: neither the id nor the time tells: the place does',
+    lines: [
+      { s: 'B', ago: 70_000 },
+      { s: 'A', ago: 60_000, startedAgo: null },
+      { complete: 'A', ago: 50_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  {
+    name: '5 control: when B began is not known either',
+    lines: [
+      { s: 'B', ago: 70_000, startedAgo: null },
+      { s: 'A', ago: 60_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 50_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '5 control: B had ended: the last start is the copy',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { s: 'B', ago: 70_000 },
+      { complete: 'B', ago: 65_000 },
+      { s: 'A', ago: 60_000, startedAgo: 90_000 },
+      { complete: 'A', ago: 60_000 },
+    ],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['A', 90_000],
+  },
+  {
+    name: '7: a start later than now is not known to be after the send',
+    lines: [
+      { s: 'B', ago: -100_000 },
+      { complete: 'B', ago: -101_000 },
+    ],
+    u: { turnId: 'D', ago: 10_000 },
+    p: 10_000,
+    answer: 'waiting',
+    turn: ['B', -100_000],
+  },
+  {
+    name: '7 control: a start of this very moment',
+    lines: [
+      { s: 'B', ago: 0 },
+      { complete: 'B', ago: 0 },
+    ],
+    u: { turnId: 'D', ago: 10_000 },
+    p: 10_000,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '8: an end of A before its start does not settle U(A)',
+    lines: [
+      { complete: 'A', ago: 60_000 },
+      { s: 'A', ago: 50_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
+    name: '8: nor does one before its last start',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { s: 'A', ago: 50_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
+    name: '8 control: the start of A is before the part that was read: its end settles U(A)',
+    lines: [
+      { complete: 'A', ago: 60_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    whole: false,
+    u: { turnId: 'A', ago: 10_000 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '9: a broken end at the end of a long file, then content: not known to be open',
+    lines: [
+      { raw: '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"A' },
+      { content: 'function_call', ago: 5_000 },
+    ],
+    whole: false,
+    u: null,
+    p: 10_000,
+    answer: 'no_record',
+    turn: null,
   },
 ];
 
@@ -719,8 +1073,8 @@ export function section22(
   if (lastTurn.end < lastTurn.start) return read('open');
   const laterTurnEnded = (at: number) => said && turns.some((turn) => turn.start > at && turn.end > turn.start);
   const lastU = order.filter((event) => (event === 'UA' || event === 'UB') && !missing.includes(event)).pop();
-  // The end of U's own turn settles it wherever it stands: a hook may arrive after it.
-  const uLeft = lastU !== undefined && !turns.some((turn) => turn.u === lastU && turn.end >= 0) && !laterTurnEnded(place(lastU));
+  // The end of U's own turn settles it whenever U arrives, if it is the end of that start.
+  const uLeft = lastU !== undefined && !turns.some((turn) => turn.u === lastU && turn.end > turn.start) && !laterTurnEnded(place(lastU));
   const pLeft = !laterTurnEnded(place('P'));
   const newest = Math.max(uLeft && lastU ? place(lastU) : -Infinity, pLeft ? place('P') : -Infinity);
   if ((order.length - 1 - newest) * 1_000 + afterMs < 60_000) return read('waiting');
@@ -734,4 +1088,4 @@ export function section22(
  * What this sweep does not do, other rows do: two events of one second, a parent and
  * its child, and copied starts are in the forms and the scenarios.
  */
-export const SWEEP_COUNTS = { rows: 403_200, open: 268_800, waiting: 55_776, unknown: 16_968, closed: 61_656 };
+export const SWEEP_COUNTS = { rows: 403_200, open: 268_800, waiting: 55_926, unknown: 17_892, closed: 60_582 };

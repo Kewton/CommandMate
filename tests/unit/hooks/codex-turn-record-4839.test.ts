@@ -16,7 +16,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, s
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { upsertWorktree } from '@/lib/db';
 import { runMigrations } from '@/lib/db/db-migrations';
 import { openBoundary, type OpenBoundaryInput } from '@/lib/db/session-brief-db';
@@ -63,6 +63,17 @@ import {
   type SweepEvent,
 } from './codex-turn-record-4839.oracle';
 
+/** Directories whose listing fails, and with which code. */
+const failing = vi.hoisted(() => new Map<string, string>());
+vi.mock('fs/promises', async (importOriginal) => {
+  const real = await importOriginal<typeof import('fs/promises')>();
+  const readdir = (dir: string, options: { withFileTypes: true }) => {
+    const code = failing.get(dir);
+    return code ? Promise.reject(Object.assign(new Error(code), { code })) : real.readdir(dir, options);
+  };
+  return { ...real, readdir };
+});
+
 function lineOf(line: RecordLine): string {
   if ('raw' in line) return line.raw;
   const timestamp = new Date(NOW - line.ago).toISOString();
@@ -74,7 +85,11 @@ function lineOf(line: RecordLine): string {
       ? {
           type: 'task_started',
           ...(line.s === null ? {} : { turn_id: line.s, root_turn_id: line.root ?? line.s }),
-          ...(line.startedAgo === null ? {} : { started_at: Math.floor((NOW - (line.startedAgo ?? line.ago)) / 1000) }),
+          ...('startedRaw' in line
+            ? { started_at: line.startedRaw }
+            : line.startedAgo === null
+              ? {}
+              : { started_at: Math.floor((NOW - (line.startedAgo ?? line.ago)) / 1000) }),
         }
       : 'complete' in line
         ? { type: 'task_complete', turn_id: line.complete }
@@ -142,7 +157,7 @@ defineTableTest({
 
 describe('[#4839 9a] orders of S, U, P and E', () => {
   it.each(SCENARIOS.map((scenario) => [scenario.name, scenario] as const))('%s', (_name, scenario) => {
-    const marks = parseCodexTurnMarks(textOf(scenario.lines), true);
+    const marks = parseCodexTurnMarks(textOf(scenario.lines), scenario.whole ?? true);
     const query = {
       prompt: scenario.u ? { turnId: scenario.u.turnId, at: NOW - scenario.u.ago } : null,
       inputAt: scenario.p === null ? null : NOW - scenario.p,
@@ -186,6 +201,7 @@ let home: string;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'cm4839-record-'));
   resetCodexTurnRecords();
+  failing.clear();
 });
 
 afterEach(() => {
@@ -583,6 +599,57 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
       writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
       writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(lines));
       expect(await read(query)).toBe(expected);
+    });
+  });
+
+  describe('a new file whose marks cannot be used is a file that cannot be read', () => {
+    const NAMELESS_END = '{"type":"event_msg","payload":{"type":"task_complete"}}';
+    const BROKEN = '{"type":"event_msg","payload":{"type":"task_started","turn_id":"B';
+    it.each<[string, readonly RecordLine[]]>([
+      ['a broken start', [{ raw: BROKEN }]],
+      ['an end that names no turn', [{ raw: NAMELESS_END }]],
+      ['an end whose id is blank', [{ complete: ' ', ago: 100 }]],
+      ['a start that names no turn', [{ s: null, ago: 1_000 }]],
+    ])('%s: the older one does not stand in, until the new one is gone', async (_name, lines) => {
+      const rewound = rollout(NEW, `${CONV}_${id(3)}.jsonl`);
+      writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
+      writeFileSync(rewound, textOf(lines));
+      expect(await read()).toBe('no_record - - <- none');
+      rmSync(rewound);
+      expect(await read(P_NOW, NOW + 5_000)).toBe('waiting A 300000 <- 2027-01-01T10-00-00 1');
+    });
+
+    it('control: beside one that can be used, it is read', async () => {
+      writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(CLOSED_A));
+      writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf([{ raw: BROKEN }, { raw: NAMELESS_END }, ...OPEN_B]));
+      expect(await read()).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+    });
+  });
+
+  describe('a directory that cannot be listed', () => {
+    const NEXT_DAY = '2027-01-02T10-00-00';
+    let day: string;
+    beforeEach(() => {
+      writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf([{ s: 'A', ago: 300_000 }]));
+      const rewound = rollout(NEXT_DAY, `${CONV}_${id(3)}.jsonl`);
+      writeFileSync(rewound, textOf(OPEN_B));
+      day = dirname(rewound);
+    });
+
+    it.each([
+      ['EMFILE', 'a send', P_NOW],
+      ['EACCES', 'a send', P_NOW],
+      ['EMFILE', 'nothing', {}],
+    ])('%s, with %s pending: the older file does not stand in, and it is looked for again', async (code, _name, query) => {
+      failing.set(day, code);
+      expect(await read(query)).toBe('no_record - - <- none');
+      failing.clear();
+      expect(await read(query, NOW + 5_000)).toBe('open B 1000 <- 2027-01-02T10-00-00 1_3');
+    });
+
+    it('control: one that is gone (ENOENT) is empty', async () => {
+      failing.set(day, 'ENOENT');
+      expect(await read()).toBe('open A 300000 <- 2027-01-01T10-00-00 1');
     });
   });
 
