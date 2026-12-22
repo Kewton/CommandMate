@@ -140,16 +140,18 @@ async function reapAll(): Promise<void> {
   await Promise.all(live.map((child) => exited(child, `fixture pid ${child.pid}`)));
 }
 
-function start(dir: string, script: string, args: string[] = []): ChildProcess {
+function start(dir: string, script: string, args: string[] = [], cwd?: string): ChildProcess {
   const child = spawn(process.execPath, [path.join(dir, script), ...args], {
+    cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   spawned.push(child);
   return child;
 }
 
-async function startListenerWithClient(dir: string): Promise<ListenerWithClient> {
-  const listener = start(dir, 'listener.js');
+/** `cwd`: where the listener runs. A stop script stops only its own checkout's (Issue #4919). */
+async function startListenerWithClient(dir: string, cwd?: string): Promise<ListenerWithClient> {
+  const listener = start(dir, 'listener.js', [], cwd);
   const port = Number(await firstLine(listener, 'listener'));
   expect(port).toBeGreaterThan(0);
   const client = start(dir, 'client.js', [String(port)]);
@@ -300,9 +302,11 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
     beforeAll(() => {
       sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-stop-2473-'));
       fs.mkdirSync(path.join(sandbox, 'scripts', 'lib'), { recursive: true });
-      for (const name of ['stop.sh', 'stop-server.sh', 'load-env.sh', 'lib/port-pids.sh']) {
+      for (const name of ['stop.sh', 'stop-server.sh', 'load-env.sh', 'lib/port-pids.sh', 'lib/live-checkout.cjs']) {
         fs.copyFileSync(path.join(REPO_ROOT, 'scripts', name), path.join(sandbox, 'scripts', name));
       }
+      fs.mkdirSync(path.join(sandbox, 'bin'));
+      fs.symlinkSync(process.execPath, path.join(sandbox, 'bin/node'));
       dir = makeFixtureDir();
     });
 
@@ -313,14 +317,14 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
     });
 
     it.each(['stop.sh', 'stop-server.sh'])('%s', async (script) => {
-      const fixture = await startListenerWithClient(dir);
+      const fixture = await startListenerWithClient(dir, sandbox);
       expect(portOnlyPids(fixture.port)).toContain(fixture.clientPid);
 
       const result = spawnSync('bash', [path.join(sandbox, 'scripts', script)], {
         cwd: sandbox,
         encoding: 'utf8',
         timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-        env: { NODE_ENV: 'test', PATH: MINIMAL_PATH, CM_PORT: String(fixture.port) },
+        env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, CM_PORT: String(fixture.port) },
       });
       assertSubprocessCompleted(result, `bash ${script}`);
       expect(result.status, result.stderr).toBe(0);

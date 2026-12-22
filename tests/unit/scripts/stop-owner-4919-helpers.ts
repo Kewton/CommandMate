@@ -198,6 +198,8 @@ export function makeBox(): Box {
   executable(path.join(box.bin, 'kill'), `#!/bin/bash\n${FENCE}\nfenced_kill "$@"\n`);
   executable(path.join(box.bin, 'lsof'), LSOF);
   executable(path.join(box.bin, 'npm'), '#!/bin/bash\necho "npm $*" >> "$FENCE_DIR/calls"\n');
+  // The fixed waits of the start and restart scripts, not the steps of 0.1 in which a stop waits.
+  executable(path.join(box.bin, 'sleep'), '#!/bin/bash\ncase "$1" in [123]) set -- 0.1 ;; esac\nexec /bin/sleep "$1"\n');
   fs.symlinkSync(process.execPath, path.join(box.bin, 'node'));
   return box;
 }

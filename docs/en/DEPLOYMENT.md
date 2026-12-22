@@ -243,13 +243,15 @@ CM_PORT=3011 ./scripts/restart-nobuild.sh
 ./scripts/restart-nobuild.sh --help
 ```
 
-`--daemon` starts `nohup npm start` in the background, writes the PID to `logs/server.pid` (`chmod 600`) and the output to `logs/server.log`. Stop it with `./scripts/stop-server.sh`.
+`--daemon` starts `nohup npm start` in the background, writes the PID to `logs/server.pid` (`chmod 600`) and the output to `logs/server.log`. Stop it with `./scripts/stop-server.sh` (if you started it with `CM_PORT`, use `CM_PORT=<port> ./scripts/stop-server.sh`, as the start prints).
+
+> **Note (what a stop reaches, Issue #4919)**: `stop.sh` and `stop-server.sh` stop **only the server that runs from the checkout they are run in**. When the process on the port, or the one in `logs/server.pid`, has another working directory, or it cannot be determined (also when `node` is not on PATH), they stop nothing, print its PID and location and exit non-zero, and `restart-nobuild.sh` / `restart.sh` do not go on to the start. Stop another checkout's server from that checkout. When this checkout's server is running on another port, they leave it alone, tell you that port and exit 0. On a machine with PM2, `stop.sh` and `restart.sh` are outside this rule: as before, they act on PM2's `commandmate`, whichever checkout it runs from.
 
 > **Note**: Because `./scripts/start.sh --daemon` never builds, it refuses to start when `dist/server/server.js` is missing. Run `./scripts/build-and-start.sh --daemon` once to produce it.
 
 > **Note**: If a `.env` exists at startup and not one of its variables reached the process, the server prints an `[env] ...` warning to the startup log (Issue #2132). That warning means the whole environment is missing, so Web Push, the database path and the worktree root are all on their defaults.
 
-> **Note (inherited environment variables that disagree with `.env`, Issue #4916)**: When an inherited `CM_DB_PATH` or `CM_ROOT_DIR` (for example from the default tmux server) disagrees with `.env`, `stop.sh`, `stop-server.sh`, `start.sh` and `build-and-start.sh` exit non-zero **before stopping the server or building**, naming the key, the `.env` path and the fix (only the variables to unset and the `.env` alignment — no stop or start command); they never print the values. To fix it, unset the inherited variables in that shell and rerun the procedure in the same single invocation (where each command gets a new shell, such as in an agent's Bash tool, do both in that same invocation; also unset `CM_PORT` and `MCBD_PORT` unless you set them yourself for this run), or align the value in `.env`. `unset` only affects the shell you run it in. `restart-nobuild.sh` also stops (its inner `stop-server.sh` makes the check). `restart.sh` (the path without PM2) stops in its inner `stop.sh` and `start.sh`. A `CM_PORT`-only difference prints the port in use and continues as before (`CM_PORT=3011 ./scripts/...` and `/rebuild --port` keep working). `status.sh` and `health-check.sh` only warn because they are read-only, and keep their stdout and exit code unchanged. Different spellings of the same location (relative vs absolute, `./`, `..`, `//`, a trailing `/`, a symlinked parent, one pair of surrounding quotes, CRLF, trailing whitespace and a trailing ` # comment`) are not mismatches. When there is no `.env`, or the key is absent from `.env`, there is nothing to compare, so this guard does not apply and the inherited value is used silently. Direct `npm start` / `npm run dev` / `npm run db:init`, the PM2 route of `restart.sh`, and legacy `MCBD_*` / `DATABASE_PATH` are out of scope.
+> **Note (inherited environment variables that disagree with `.env`, Issue #4916)**: When an inherited `CM_DB_PATH` or `CM_ROOT_DIR` (for example from the default tmux server) disagrees with `.env`, `stop.sh`, `stop-server.sh`, `start.sh` and `build-and-start.sh` exit non-zero **before stopping the server or building**, naming the key, the `.env` path and the fix (only the variables to unset and the `.env` alignment — no stop or start command); they never print the values. To fix it, unset the inherited variables in that shell and rerun the procedure in the same single invocation (where each command gets a new shell, such as in an agent's Bash tool, do both in that same invocation; also unset `CM_PORT` and `MCBD_PORT` unless you set them yourself for this run), or align the value in `.env`. `unset` only affects the shell you run it in. `restart-nobuild.sh` also stops (its inner `stop-server.sh` makes the check). `restart.sh` (the path without PM2) stops in its inner `stop.sh` and does not go on to the start. A `CM_PORT`-only difference prints the port in use and continues as before (`CM_PORT=3011 ./scripts/...` and `/rebuild --port` keep working). `status.sh` and `health-check.sh` only warn because they are read-only, and keep their stdout and exit code unchanged. Different spellings of the same location (relative vs absolute, `./`, `..`, `//`, a trailing `/`, a symlinked parent, one pair of surrounding quotes, CRLF, trailing whitespace and a trailing ` # comment`) are not mismatches. When there is no `.env`, or the key is absent from `.env`, there is nothing to compare, so this guard does not apply and the inherited value is used silently. Direct `npm start` / `npm run dev` / `npm run db:init`, the PM2 route of `restart.sh`, and legacy `MCBD_*` / `DATABASE_PATH` are out of scope.
 
 ### Process Management (PM2 Recommended)
 
@@ -394,9 +396,11 @@ When WebSocket connections are active, graceful shutdown may take time.
 **Solution**:
 - First Ctrl+C initiates shutdown (completes within 3 seconds)
 - Second Ctrl+C forces termination
-- Or forcefully terminate with:
+- Or look at the working directory of the process that listens (the line that starts with `n`), and **only if it is a server of yours to stop** terminate it forcefully (it may belong to another checkout or another CommandMate):
 
 ```bash
+lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+# Once you know it is yours
 lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 ```
 
@@ -408,7 +412,10 @@ lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
 # Check port usage (listening processes only)
 lsof -nP -iTCP:3000 -sTCP:LISTEN
 
-# Kill the process
+# Check the owner's working directory (the line that starts with n)
+lsof -a -d cwd -p "$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)" -Fpn
+
+# Kill it only if it is your server (stop another checkout's from there, or use another port)
 kill -9 $(lsof -nP -iTCP:3000 -sTCP:LISTEN -t)
 ```
 
