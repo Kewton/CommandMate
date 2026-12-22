@@ -38,7 +38,8 @@ Options:
 
 Description:
     Restarts the production server in the background without building:
-    1. ./scripts/stop-server.sh   — stop by port, then by PID file
+    1. ./scripts/stop-server.sh   — stop this checkout's server on the port; if
+                                    that fails, nothing is started
     2. ./scripts/start.sh --daemon — start with nohup, no build
 
     Because nothing is rebuilt, .next/BUILD_ID does not change and browser tabs
@@ -69,7 +70,9 @@ done
 
 echo "=== Restarting CommandMate (no build) ==="
 
-"$SCRIPT_DIR/stop-server.sh"
+# A stop that refused or failed ends the restart (Issue #4919): nothing is
+# started while another checkout's server, or our old one, is on the port.
+"$SCRIPT_DIR/stop-server.sh" || exit 1
 
 # stop-server.sh already waits for the port to clear; this covers the kernel's
 # own TIME_WAIT on the listening socket before the new process binds it.

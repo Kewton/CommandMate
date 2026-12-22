@@ -663,8 +663,8 @@ expected value → replace → confirm the old pattern is 0 and the new pattern 
 ### Server Won't Start
 
 ```bash
-# If the port is in use (stop only the listener; without -sTCP:LISTEN, connected clients such as your browser are stopped too)
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# If the port is in use: stop it if it is this checkout's server (another checkout's is not stopped; the script says where it runs)
+CM_PORT=3000 ./scripts/stop-server.sh
 
 # Reinstall dependencies
 rm -rf node_modules package-lock.json
@@ -673,6 +673,22 @@ npm install
 # Clean up the build
 rm -rf .next
 npm run build
+```
+
+Only when `stop-server.sh` cannot be used, stop it by hand. This looks the PIDs up once, shows them
+(`p` lines) with their working directories (`n` lines), and stops those same PIDs when you answer
+`yes`. With nothing listening it does nothing. If one belongs to another checkout, do not answer
+`yes`: stop it from there, or use another port. Without `-sTCP:LISTEN`, connected clients such as
+your browser would be included.
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'Type yes if all of them are your server: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### Database Errors

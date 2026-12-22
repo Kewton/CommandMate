@@ -58,6 +58,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
+import { fenceSandbox, fixtureOf } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -146,6 +147,8 @@ const LAUNCH_SH = ['#!/bin/bash', 'out=$1', 'shift', 'nohup "$@" > "$out" 2>&1 &
 const NPM_STUB = ['#!/bin/sh', 'exec sleep 120', ''].join('\n');
 
 let fixtureDir: string;
+/** Issue #4919: where the orphans run, the sandbox of the suite: a stop script stops no other checkout's. */
+let orphanCwd: string | undefined;
 let launched = 0;
 
 /** Orphans this file started, by PID; killed outright in afterAll. */
@@ -180,7 +183,7 @@ function launchOrphan(args: string[]): { pid: number; out: string } {
   const result = spawnSync(
     'bash',
     [path.join(fixtureDir, 'launch.sh'), out, process.execPath, path.join(fixtureDir, 'slow-exit.js'), ...args],
-    { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS }
+    { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS, cwd: orphanCwd }
   );
   assertSubprocessCompleted(result, 'launch.sh');
   const pid = Number(result.stdout.trim());
@@ -285,7 +288,7 @@ function listenPidsOn(port: number): number[] {
 // Sandbox: the scripts, run from a copy with no .env and no build
 // =============================================================================
 
-const SANDBOX_SCRIPTS = ['stop.sh', 'stop-server.sh', 'start.sh', 'load-env.sh', 'lib/port-pids.sh'] as const;
+const SANDBOX_SCRIPTS = ['stop.sh', 'stop-server.sh', 'start.sh', 'load-env.sh', 'lib/port-pids.sh', 'lib/live-checkout.cjs'] as const;
 
 function makeSandbox(): string {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-stop-sandbox-2488-'));
@@ -299,19 +302,28 @@ function makeSandbox(): string {
   // `npm start` stands in for the real one: it just stays up.
   fs.mkdirSync(path.join(sandbox, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(sandbox, 'bin/npm'), NPM_STUB, { mode: 0o755 });
+  // Issue #4919: the stop scripts ask node whose process it is.
+  fs.symlinkSync(process.execPath, path.join(sandbox, 'bin/node'));
   return sandbox;
 }
 
 type EnvOverride = Record<string, string | undefined>;
 
+/**
+ * Issue #4919: never for the port of a real server, and a signal reaches only the orphans of this file. They are
+ * known by number, whose start is read here; a number that was used again is not told apart (Issue #4947).
+ */
 function runScript(sandbox: string, command: string, env: EnvOverride) {
+  const fence = fenceSandbox(sandbox);
+  const fenced = fence.env(env.CM_PORT, orphanPids.map(fixtureOf));
   const result = spawnSync('bash', ['-c', command], {
     cwd: sandbox,
     encoding: 'utf8',
     timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-    env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env },
+    env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env, ...fenced },
   });
   assertSubprocessCompleted(result, command);
+  fence.check();
   return result;
 }
 
@@ -361,6 +373,7 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
 
   beforeAll(() => {
     sandbox = makeSandbox();
+    orphanCwd = sandbox;
   });
 
   afterAll(() => {
@@ -528,6 +541,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
 
   beforeAll(() => {
     sandbox = makeSandbox();
+    orphanCwd = sandbox;
   });
 
   afterAll(() => {
@@ -604,6 +618,37 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     await sleep(200);
     expect(client.exitCode).toBeNull();
     expect(client.signalCode).toBeNull();
+  });
+});
+
+describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
+  let sandbox: string;
+
+  beforeAll(() => {
+    sandbox = makeSandbox();
+    orphanCwd = sandbox;
+  });
+
+  afterAll(() => {
+    removeTempDir(sandbox);
+  });
+
+  it.each(['3000', '60301', undefined])('nothing runs for port %s', (port) => {
+    expect(() => runScript(sandbox, 'echo ran > ran', { CM_PORT: port })).toThrow(/refusing to run/);
+    expect(fs.existsSync(path.join(sandbox, 'ran'))).toBe(false);
+  });
+
+  it.each(['stop.sh', 'stop-server.sh'])('%s: a signal to a process that is not on the list is not sent, and is red', async (script) => {
+    const server = await startSlowListener(0);
+    const listed = orphanPids.splice(0);
+    try {
+      expect(() =>
+        runScript(sandbox, `bash scripts/${script}`, { CM_PORT: String(server.port), CM_STOP_GRACE_SECONDS: '1' })
+      ).toThrow(/not the test's/);
+      expect(alive(server.pid)).toBe(true);
+    } finally {
+      orphanPids.push(...listed);
+    }
   });
 });
 

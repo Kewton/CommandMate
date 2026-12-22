@@ -40,7 +40,7 @@ cd {TARGET_DIR} && CM_PORT={port} ./scripts/restart-nobuild.sh   # ポート指�
 
 直し方は 2 つです。継いだ変数をそのシェルで外して同じ 1 回の呼び出しで手順を流し直すか（エージェントの Bash のようにコマンドごとに新しいシェルになる所では、外すのと流し直しを同じ 1 回の呼び出しで行う。自分で指定したのでなければ `CM_PORT`・`MCBD_PORT` も外す）、`.env` の値を環境に合わせるかです。`unset` は打ったシェルにだけ効きます。
 
-`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh`・`start.sh` がそれぞれ判定して止まります。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
+`CM_PORT` だけの食い違い（`/rebuild --port` や `CM_PORT=3011`）は使うポートを stderr に表示してそのまま続きます。`status.sh` / `health-check.sh` は警告だけです。同じ場所を指す表記の違い（相対と絶対、`./`・`..`・`//`・末尾の `/`、symlink の親、前後の引用符 1 組、CRLF・末尾の空白・行末の ` # コメント`）は食い違いとしません。`.env` が無い・その鍵が `.env` に無い場合は比べる相手が無いので守られず、継いだ値を無言で使います。`restart-nobuild.sh` も止まります（中の `stop-server.sh` が判定）。`restart.sh`（PM2 が無い道）は中の `stop.sh` が判定して止まり、起動へ進みません。`npm start` などの直打ち、`restart.sh` の PM2 の道、`MCBD_*` / `DATABASE_PATH` は対象外です。
 
 ## 使用方法
 
@@ -84,7 +84,7 @@ cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/
 
 先頭の `check-live-checkout.sh` は、**止める前に**、同じディレクトリから動いている本番のうち、止めるポート以外のものを探す（Issue #4572。`auto` は `stop.sh` と同じ決め方のポートで、そのポートを `CM_PORT` として停止と起動にも渡す）。`CM_BUILD_OVER_LIVE_PID` はここでは効かない。見つかったら何も止めずに断るので、出た `ERROR` をそのまま報告して止まる（別のポートの本番を勝手に止めない）。このファイルが無い古いブランチでは、警告を 1 行出して今までどおり進む。
 
-**注意**: ポート競合が発生した場合は `lsof -nP -iTCP:{port} -sTCP:LISTEN -t` で**待ち受け中の**プロセスを特定し、killしてから再試行する。
+**注意**: `stop.sh` が止めるのは `{TARGET_DIR}` で動いているサーバーだけ（Issue #4919）。停止・起動が断られたら（ポートが別の作業木の物・持ち主が分からない・ポート競合）、**止めずに、出た PID と場所をそのまま報告して終わる**。`lsof -nP -iTCP:{port} -sTCP:LISTEN -t` で待ち受け中のプロセスを見るのはよいが、手で kill しない・別の作業木で止め直さない。
 `-sTCP:LISTEN` を外すと、そのポートに接続しているだけのプロセス（CommandMate を開いているブラウザの network service、他セッションの CLI など）まで返り、止めると CommandMate 以外のタブの通信も一斉に切れる（Issue #2473）。
 
 ## 完了報告形式
@@ -102,11 +102,11 @@ cd {TARGET_DIR} && { if [ -f ./scripts/check-live-checkout.sh ]; then ./scripts/
 
 🔧 操作コマンド:
   ログ確認: tail -f {TARGET_DIR}/logs/server.log
-  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh   # stop-server.sh はいつも、stop.sh は PM2 が無いとき logs/server.pid のプロセスも止まる
+  停止:     cd {TARGET_DIR} && CM_PORT={port} ./scripts/stop.sh   # この作業木のサーバーだけを止める（PM2 がある機械の stop.sh は PM2 の commandmate）
 ```
 
 **注意**:
 - `./scripts/stop.sh` / `./scripts/build-and-start.sh` / `./scripts/start.sh` / `./scripts/restart-nobuild.sh` はプロジェクトルートの `.env` ファイルを自動読み込みする（`CM_PORT`, `CM_DB_PATH` 等）。
 - `--port` オプションで `CM_PORT` を明示指定した場合、`.env` の値より優先される（環境変数が既にセットされている場合は `.env` で上書きされない仕様）。
-- `stop-server.sh` はいつも、`stop.sh` は PM2 が入っていないとき、指定した `CM_PORT` の待ち受けに加えてその作業木の `logs/server.pid` のプロセスも port に関わらず止める。
+- `stop-server.sh` はいつも、`stop.sh` は PM2 が入っていないとき、その作業木のサーバーだけを止める。よその物・確かめられない物がポートか `logs/server.pid` にあれば、1 つも止めずに 0 以外で終わる。その作業木のサーバーが別のポートで動いているときは、止めずにそのポートを知らせて 0 で終わる（Issue #4919）。
 - 起動ログに `[env] ...` の警告が出た場合、`.env` は存在するのに 1 変数も読み込めていない（Issue #2132）。その状態では Web Push・DB パス・worktree ルートがすべて既定値になっているので、報告して原因を潰すこと。
