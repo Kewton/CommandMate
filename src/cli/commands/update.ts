@@ -619,6 +619,9 @@ function printNpxPostUpdateNotes(): void {
  *
  * Must say `npm run build:all`: `npm run build` is `next build` only and would
  * leave dist/server (used by `npm start`) and dist/cli stale (D-8 / S1-006).
+ *
+ * The stop comes before the build: a build replaces the `.next` a running
+ * server is serving, and is refused while one runs from the checkout (#4572).
  */
 function printManualUpgradeSteps(): void {
   console.log('');
@@ -628,8 +631,9 @@ function printManualUpgradeSteps(): void {
   console.log('To upgrade it manually:');
   console.log('  git pull');
   console.log('  npm install');
+  console.log(`  ${PACKAGE_NAME} stop             # the server stays down while it builds`);
   console.log('  npm run build:all');
-  console.log(`  ${PACKAGE_NAME} stop && ${PACKAGE_NAME} start --daemon   # or: npm start`);
+  console.log(`  ${PACKAGE_NAME} start --daemon   # or: npm start`);
   console.log('');
 }
 

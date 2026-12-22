@@ -150,11 +150,18 @@ Main causes of a build mismatch and fixes:
 
 | Cause | Fix |
 |---|---|
-| `npm run build` was run in the running server's working directory (including a check that runs lint, tsc, test and build together) | Restart the server (no build needed). Run checks in another worktree |
+| `npm run build` was run in the running server's working directory, in an earlier version's checkout or with `CM_BUILD_OVER_LIVE_PID` (including a check that runs lint, tsc, test and build together) | Restart the server (no build needed). Run checks in another worktree. In the current version, builds are refused while production is running |
 | `npm run dev` was run in the same directory in an earlier version's checkout (`next dev` wipes `.next` and rebuilds it for development; `/_next/static/*` returns 400) | Stopping dev does not fix it. **Build** and restart. In the current version, dev uses `.next-dev` and does not touch the production `.next` |
 | The server's version was swapped while an old tab stayed open | Hard reload (Cmd+Shift+R on macOS) |
 
 dev does not regenerate `.next/types`, so when `tsc` fails on stale types after you remove a route, regenerate them with `npm run build` (do not build in a checkout where production is running).
+
+When a build is refused with `ERROR: This checkout is in use by a running production server` or `could not be ruled out`, stop the server and then build. `next lint` and `next typegen` are refused too. The [Deployment Guide](../DEPLOYMENT.md#development-environment-git-clone) explains the reasons and how to go on knowingly.
+
+- On a shared machine where another user's production server is running, its working directory cannot be read, so every build is refused with `could not be ruled out`. If you know that it is not from your checkout, go on with `CM_BUILD_OVER_LIVE_PID` as the guide above describes
+- Limit: two starts from the same checkout at the same time are not fully prevented. `build-and-start.sh` checks at the beginning and again right before `db:init`, and the build checks when it begins, but a production server that starts between the second check and the DB migration, or once the build is under way, is not found. A refusal partway through never stops a running server, but the logs may already be rotated or the DB updated
+- When two `--daemon` starts run at the same time, the earlier one may remove the later one's `logs/server.pid` (the server keeps running). Without `server.pid`, `CM_PORT=<port> ./scripts/stop-server.sh` still finds the process listening on that port and stops it. First confirm what it is with `lsof -nP -iTCP:<port> -sTCP:LISTEN`
+- In a copy that lacks `scripts/check-live-checkout.sh`, both checks of `build-and-start.sh` are skipped. Only the build's own check (`next.config.js`) remains, and the logs are rotated and the DB updated before it refuses
 
 How to confirm:
 

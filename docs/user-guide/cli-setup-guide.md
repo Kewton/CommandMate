@@ -748,9 +748,12 @@ git clone した開発環境（グローバルインストールではない環�
 ```bash
 git pull
 npm install
+commandmate stop             # ビルドの間、サーバーは止まる
 npm run build:all
-commandmate stop && commandmate start --daemon   # または npm start
+commandmate start --daemon   # または npm start
 ```
+
+> 止めるのはビルドより先です。同じディレクトリから本番が動いている間は、ビルドは断られます（[デプロイガイド](../DEPLOYMENT.md#開発環境git-cloneの場合)）。
 
 > `npm run build` ではなく `npm run build:all` を実行してください。`npm run build` は Next.js のビルドのみで、サーバー本体（`dist/server`）と CLI（`dist/cli`）が更新されません。
 
