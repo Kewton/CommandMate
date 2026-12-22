@@ -18,7 +18,7 @@ import {
   isAntigravityUnansweredNumberedScreen,
 } from '@/lib/detection/tools/antigravity/dialog';
 import { liveRegionOf, normalizeFrame } from '@/lib/detection/tools/frame';
-import { isQuotedNumberedPrompt } from '@/lib/detection/tools/live-region';
+import { isQuotedPrompt } from '@/lib/detection/tools/live-region';
 import type { NormalizedFrame } from '@/lib/detection/tools/types';
 import { readCommandCodeQuestionDialog } from '@/lib/detection/tools/command-code/dialog';
 import type { PromptDetectionResult } from '@/lib/detection/prompt-detector';
@@ -377,7 +377,8 @@ export function detectPromptOnCleanFrame(
     precomputedLines ? { ...promptOptions, precomputedLines } : promptOptions,
   );
 
-  // Issue #3183 (agy-only before, #2851): a numbered list on a frame whose
+  // Issue #3183 (agy-only before, #2851): a numbered list — or a yes/no question
+  // (#4921), unless it is under the box — on a frame whose
   // input box is the bottom of the pane is a quotation — a reply quoting a
   // dialog, or one left in the scrollback — and is not a prompt to answer. The
   // status side declines the same candidate with the same rule on the same
@@ -393,7 +394,7 @@ export function detectPromptOnCleanFrame(
     const liveRegion = frame !== undefined
       ? liveRegionOf(frame, cliToolId)
       : normalizeFrame(rawFrame ?? cleanOutput, cliToolId).liveRegion;
-    if (isQuotedNumberedPrompt(liveRegion, result)) {
+    if (isQuotedPrompt(liveRegion, result)) {
       return { isPrompt: false, cleanContent: cleanOutput.trim() };
     }
   }

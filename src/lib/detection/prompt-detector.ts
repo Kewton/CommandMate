@@ -13,6 +13,7 @@ import { findYesNoApprovalContextRange } from './prompt-detect-multiple-choice-a
 import type { ApprovalContextReading, DetectPromptOptions, PromptDetectionResult } from './types';
 import { normalizeTuiFrameForDetection } from './tui-detection-frame';
 import { truncateRawContent } from './truncate-raw-content';
+import { matchYesNoSpellings } from './yes-no-patterns';
 
 // Re-export types for backward compatibility (existing import paths)
 export type { DetectPromptOptions, PromptDetectionResult } from './types';
@@ -32,35 +33,6 @@ const logger = createLogger('prompt-detector');
  * @internal
  */
 let lastOutputTail: string | null = null;
-
-/**
- * Yes/no pattern definitions for data-driven matching.
- * Each entry defines a regex pattern and its associated default option.
- *
- * Issue #3881 (H-4): every pattern's every match in the tail window is a
- * candidate, and the LATEST one (the lowest on the pane) is the prompt — see
- * {@link findYesNoCandidates}. Before, the patterns were tried in this order
- * and the first match of the first pattern won, so an older `(y/n)` quoted in
- * the transcript beat the live `[y/N]` under it, and the deny patterns were
- * judged against the old prompt's rows.
- *
- * Pattern format:
- *   - regex: Must have a capture group (1) for the question text
- *   - defaultOption: 'yes', 'no', or undefined (no default)
- */
-const YES_NO_PATTERNS: ReadonlyArray<{
-  regex: RegExp;
-  defaultOption?: 'yes' | 'no';
-}> = [
-  // (y/n) - no default
-  { regex: /^(.+)\s+\(y\/n\)\s*$/m },
-  // [y/N] - default no
-  { regex: /^(.+)\s+\[y\/N\]\s*$/m, defaultOption: 'no' },
-  // [Y/n] - default yes
-  { regex: /^(.+)\s+\[Y\/n\]\s*$/m, defaultOption: 'yes' },
-  // (yes/no) - no default
-  { regex: /^(.+)\s+\(yes\/no\)\s*$/m },
-];
 
 /**
  * Where in `lines` a regex match against the joined tail window started and ended.
@@ -92,14 +64,13 @@ interface YesNoCandidate {
 }
 
 /**
- * Pattern 5: `Approve?` on its own line or at the end of one. A candidate on
- * the same terms as {@link YES_NO_PATTERNS} (Issue #3881, review N1), after
- * them in the tie-break order.
- */
-const APPROVE_PATTERN = /^(.*?)Approve\?\s*$/m;
-
-/**
  * Every yes/no match in the tail window, oldest first (Issue #3881, H-4).
+ *
+ * Every spelling's every match is a candidate, and the LATEST one (the lowest
+ * on the pane) is the prompt. Before, the spellings were tried in order and the
+ * first match of the first one won, so an older `(y/n)` quoted in the
+ * transcript beat the live `[y/N]` under it, and the deny patterns were judged
+ * against the old prompt's rows.
  *
  * Matched against the same joined window with the same patterns as before, so
  * a line reads as a candidate exactly when it read as a prompt before; only
@@ -112,26 +83,14 @@ const APPROVE_PATTERN = /^(.*?)Approve\?\s*$/m;
  * live `Approve?` under it, and left `Approve?`s in one block uncompared.
  */
 function findYesNoCandidates(lastLines: string, tailStart: number): YesNoCandidate[] {
-  const candidates: (YesNoCandidate & { offset: number; order: number })[] = [];
-  const spellings = [
-    ...YES_NO_PATTERNS.map(p => ({ regex: p.regex, defaultOption: p.defaultOption, approve: false })),
-    { regex: APPROVE_PATTERN, defaultOption: undefined, approve: true },
-  ];
-  spellings.forEach((pattern, order) => {
-    const global = new RegExp(pattern.regex.source, `${pattern.regex.flags}g`);
-    for (const match of lastLines.matchAll(global)) {
-      const { startLine, endLine } = locateMatchLines(lastLines, tailStart, match);
-      candidates.push({
-        match,
-        defaultOption: pattern.defaultOption,
-        approve: pattern.approve,
-        startLine,
-        endLine,
-        offset: match.index ?? 0,
-        order,
-      });
-    }
-  });
+  const candidates = matchYesNoSpellings(lastLines).map(({ spelling, order, match }) => ({
+    match,
+    defaultOption: spelling.defaultOption,
+    approve: spelling.approve,
+    ...locateMatchLines(lastLines, tailStart, match),
+    offset: match.index ?? 0,
+    order,
+  }));
   candidates.sort((a, b) => a.endLine - b.endLine || a.offset - b.offset || a.order - b.order);
   return candidates;
 }
@@ -180,7 +139,7 @@ interface YesNoApprovalBlock {
 /**
  * Creates a yes/no prompt detection result.
  * Centralizes the repeated construction of yes_no PromptDetectionResult objects
- * used by both YES_NO_PATTERNS matching and Approve pattern matching.
+ * used by both the bracketed spellings and `Approve?`.
  *
  * @param question - The question text
  * @param cleanContent - The clean content string

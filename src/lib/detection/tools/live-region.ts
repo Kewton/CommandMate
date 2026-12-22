@@ -10,8 +10,9 @@
  * each tool's {@link LiveRegionSpec}; the status chain and the Auto-Yes path
  * then apply the SAME two rules to it:
  *
- *  - {@link isQuotedNumberedPrompt}: a numbered list on a frame whose input box
- *    is the bottom of the pane is conversation text, not a dialog;
+ *  - {@link isQuotedPrompt}: a numbered list, or a yes/no question that is not
+ *    under the input box, on a frame whose input box is the bottom of the pane
+ *    is conversation text, not a dialog;
  *  - {@link vetoesDialog}: likewise for a tool's own dialog reading.
  *
  * This file holds the shared parts the per-tool declarations are built from and
@@ -21,6 +22,8 @@
 
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { PromptDetectionResult } from '../prompt-detector';
+import { stripBoxDrawing } from '../shared/strip-box-drawing';
+import { matchYesNoSpellings } from '../yes-no-patterns';
 import type {
   DialogVerdict,
   LiveRegion,
@@ -84,30 +87,71 @@ export function locateLiveRegion(
   return wholeFrameRegion(tool, contentLines);
 }
 
+/** The row the operator types on, first row: claude / Command Code / copilot's glyph, or a gutter. */
+const COMPOSER_GLYPH_ROW = /^\s*[>❯┃│]/;
+
+/** A row that closes an input box. Text may follow the rule (a side panel). */
+const COMPOSER_CLOSING_ROW = /^\s*(?:[─━]{10,}|╹▀)/;
+
 /**
- * Is the numbered list the generic parser read a quotation? (Issue #3183)
+ * Index into `region.lines` of the row that closes the input box (Issue #4921).
  *
- * True when it is a `multiple_choice` reading on a frame whose input box is the
- * bottom of the pane, for a tool whose every answerable screen replaces the
- * input box ({@link LiveRegion.composerHidesDialogs}): the list then sits in
- * the conversation above it — an agent's reply quoting a dialog, or a dialog
- * left in the scrollback.
- *
- * For copilot and the opencode family a composer at the bottom does not prove
- * that much (their pickers are drawn over it), and their numbered candidates
- * stay with their own dialog rules — the Auto-Yes gate, which both enforce, and
- * opencode-v2's `requireVouchedPrompt`.
- *
- * The one rule both the status chain (`run-detection.ts`) and the Auto-Yes
- * path (`response-checker.ts`'s `detectPromptOnCleanFrame`) apply.
+ * A marker that measured where its composer ends (agy, codex) has answered
+ * already. One whose block runs to the last content row has the status bar in
+ * it, so there it is the FIRST rule under the row the operator types on. Never
+ * the last one: a rule drawn under a live question would put the question
+ * inside the box and hide it. The price is a draft that itself holds a rule
+ * with a yes/no row under it, which reads as a confirmation.
  */
-export function isQuotedNumberedPrompt(region: LiveRegion, prompt: PromptDetectionResult): boolean {
-  return (
-    prompt.isPrompt &&
-    prompt.promptData?.type === 'multiple_choice' &&
-    region.composerAtBottom &&
-    region.composerHidesDialogs
-  );
+function composerClosingRow(region: LiveRegion): number {
+  const end = (region.composerEndRow ?? region.startRow) - region.startRow;
+  if (end < lastContentRow(region.lines)) return end;
+  const glyph = region.lines.findIndex(row => COMPOSER_GLYPH_ROW.test(row));
+  const closing = region.lines.findIndex((row, i) => i > glyph && COMPOSER_CLOSING_ROW.test(row));
+  return closing < 0 ? end : closing;
+}
+
+/**
+ * Is one of the five yes/no spellings drawn under the input box? (Issue #4921)
+ *
+ * Read on the text the generic parser reads (borders stripped), from the top of
+ * the region, so a question wrapped across rows matches here as it does there.
+ * What counts is the row the spelling itself is on.
+ */
+function hasYesNoUnderComposer(region: LiveRegion): boolean {
+  const closing = composerClosingRow(region);
+  const text = region.lines.map(stripBoxDrawing).join('\n');
+  return matchYesNoSpellings(text).some(({ match }) => {
+    const upToSpelling = text.slice(0, match.index) + match[0].trimEnd();
+    return upToSpelling.split('\n').length - 1 > closing;
+  });
+}
+
+/**
+ * Is the prompt the generic parser read a quotation? (Issue #3183, #4921)
+ *
+ * Only ever on a frame whose input box is the bottom of the pane: what was read
+ * then sits in the conversation above it — an agent's reply quoting a dialog, or
+ * a dialog left in the scrollback — or in the box, being typed.
+ *
+ * - `multiple_choice`: for a tool whose every answerable screen replaces the
+ *   input box ({@link LiveRegion.composerHidesDialogs}). For copilot and the
+ *   opencode family a composer at the bottom does not prove that much (their
+ *   pickers are drawn over it), and their numbered candidates stay with their
+ *   own dialog rules — the Auto-Yes gate, which both enforce, and opencode-v2's
+ *   `requireVouchedPrompt`.
+ * - `yes_no`: for every tool, unless one is drawn UNDER the box. "At the bottom"
+ *   holds whatever is under the box, and a question there is live — a shell's,
+ *   after the tool has died with its box still on the pane.
+ *
+ * The one rule the status chain (`run-detection.ts`), the Auto-Yes path
+ * (`response-checker.ts`'s `detectPromptOnCleanFrame`) and the reading before an
+ * answer (`auto-yes-dialog-gate.ts`'s `assessPromptAnswerability`) apply.
+ */
+export function isQuotedPrompt(region: LiveRegion, prompt: PromptDetectionResult): boolean {
+  if (!prompt.isPrompt || !region.composerAtBottom) return false;
+  if (prompt.promptData?.type === 'yes_no') return !hasYesNoUnderComposer(region);
+  return prompt.promptData?.type === 'multiple_choice' && region.composerHidesDialogs;
 }
 
 /**
