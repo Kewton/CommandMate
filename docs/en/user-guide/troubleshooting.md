@@ -160,6 +160,8 @@ When a build is refused with `ERROR: This checkout is in use by a running produc
 
 - On a shared machine where another user's production server is running, its working directory cannot be read, so every build is refused with `could not be ruled out`. If you know that it is not from your checkout, go on with `CM_BUILD_OVER_LIVE_PID` as the guide above describes
 - Limit: two starts from the same checkout at the same time are not fully prevented. `build-and-start.sh` checks at the beginning and again right before `db:init`, and the build checks when it begins, but a production server that starts between the second check and the DB migration, or once the build is under way, is not found. A refusal partway through never stops a running server, but the logs may already be rotated or the DB updated
+- When two `--daemon` starts run at the same time, the earlier one may remove the later one's `logs/server.pid` (the server keeps running). Without `server.pid`, `CM_PORT=<port> ./scripts/stop-server.sh` still finds the process listening on that port and stops it. First confirm what it is with `lsof -nP -iTCP:<port> -sTCP:LISTEN`
+- In a copy that lacks `scripts/check-live-checkout.sh`, both checks of `build-and-start.sh` are skipped. Only the build's own check (`next.config.js`) remains, and the logs are rotated and the DB updated before it refuses
 
 How to confirm:
 

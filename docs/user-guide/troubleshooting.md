@@ -160,6 +160,8 @@ dev は `.next/types` を作り直さないので、ルートを消した後の 
 
 - 共有の機械で別の利用者の本番が動いていると、作業ディレクトリが読めないので、ビルドは毎回 `could not be ruled out` で断られます。自分の checkout のものでないと分かっていれば、上のガイドの `CM_BUILD_OVER_LIVE_PID` で続けられます
 - 限界: 同じ checkout から 2 つの起動を同時に始めた競争は防ぎきれません。`build-and-start.sh` は始めと `db:init` の直前に確かめ、ビルドも始めに確かめますが、2 回目の確かめと DB の migration の開始の間や、ビルドが始まった後に起動した本番は見つけられません。途中で断ったときも動いているサーバーは止めませんが、ログの回転や DB の更新は済んでいることがあります
+- `--daemon` の起動を 2 つ同時に始めると、先の起動が後の起動の `logs/server.pid` を消すことがあります（サーバーは動いたままです）。`server.pid` が無くても、`CM_PORT=<ポート> ./scripts/stop-server.sh` が待ち受けのポートからプロセスを探して止めます。先に `lsof -nP -iTCP:<ポート> -sTCP:LISTEN` で相手を確かめてください
+- `scripts/check-live-checkout.sh` が欠けた写しでは、`build-and-start.sh` の 2 回の確かめは飛ばされます。残るのはビルド（`next.config.js`）の確かめだけで、断られる前にログの回転と DB の更新が進みます
 
 確かめ方:
 

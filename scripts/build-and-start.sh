@@ -12,8 +12,13 @@
 # Limit (Issue #4572): two starts from this checkout at the same time are not
 # serialised. A production server that another start brings up after a check below
 # is met by the next one (before db:init, and in the build), and no server is
-# stopped either way. Between the second check and the migration, and once the
-# build has begun, nothing is left to see it.
+# stopped either way. What that leaves:
+#   - between the second check and the migration, and once the build has begun,
+#     nothing is left to see it;
+#   - two --daemon starts: one may remove the logs/server.pid the other has just
+#     written. That server keeps running; stop it by its port.
+# In a copy without check-live-checkout.sh both checks here are skipped, and only
+# the build's own, in next.config.js, remains.
 #
 
 set -e
@@ -222,11 +227,10 @@ check_live_checkout() {
         bash "$SCRIPT_DIR/check-live-checkout.sh" "$@"
     fi
 }
-check_live_checkout --wait "$STOP_GRACE_SECONDS" || exit 1
-
-# An override was told about above. Handed to each later check on its own, not
-# exported: the server started below must not pass it on.
-TOLD=${CM_BUILD_OVER_LIVE_PID:-}
+# TOLD: the servers an accepted override was told about so far, for the next check
+# not to repeat it. Empty until a check accepts one. Handed to each check on its
+# own, not exported: the server started below must not pass it on.
+TOLD=$(CM_LIVE_CHECKOUT_TOLD="" check_live_checkout --wait "$STOP_GRACE_SECONDS") || exit 1
 
 cd "$PROJECT_DIR"
 
@@ -242,7 +246,7 @@ rotate_logs || echo "WARNING: Log rotation failed, continuing with server startu
 # Issue #4572: once more, right before the database. A server that another start
 # brought up since the check above would be left running its old code on a schema
 # this migrates, and could not be started again until it is rebuilt.
-CM_LIVE_CHECKOUT_TOLD="$TOLD" check_live_checkout || exit 1
+TOLD=$(CM_LIVE_CHECKOUT_TOLD="$TOLD" check_live_checkout) || exit 1
 
 # Initialize database
 echo "=== Initializing database ==="

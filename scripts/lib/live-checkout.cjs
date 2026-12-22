@@ -24,7 +24,8 @@
  * Not seen: `NODE_ENV=production npx tsx server.ts`, PM2's cluster mode, a server outside the container
  * that builds, and on macOS, where `ps` joins the words with spaces, a node whose own path holds a space
  * or, after node's options, an absolute script whose path holds one. Nor a server that another start
- * brings up from this checkout after the check: two starts at once are not serialised.
+ * brings up from this checkout after the check: two starts at once are not serialised (build-and-start.sh
+ * lists what that leaves).
  */
 
 'use strict';
@@ -42,7 +43,10 @@ const OVERRIDE_ENV = 'CM_BUILD_OVER_LIVE_PID';
  * The start tells the build from a later process with the same PID.
  */
 const PASSED_ENV = 'CM_LIVE_CHECKOUT_PASSED';
-/** The PIDs whose override build-and-start.sh's first check already told about: its later checks do not repeat the line. */
+/**
+ * The PIDs whose accepted override was told about. Each check that accepts one hands it on (runCheck on
+ * stdout, a build to its child processes), so one start says the line once, whichever check is the first.
+ */
 const TOLD_ENV = 'CM_LIVE_CHECKOUT_TOLD';
 /** The value of the set when not one PID could be named. */
 const UNVERIFIED = 'unverified';
@@ -73,6 +77,7 @@ function realIo() {
     kill: (pid) => process.kill(pid, 0),
     sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     warn: (line) => process.stderr.write(`${line}\n`),
+    print: (line) => process.stdout.write(`${line}\n`),
   };
 }
 
@@ -129,6 +134,18 @@ function runsServer(words) {
   });
 }
 
+/**
+ * A `ps` line whose words were cut inside this checkout's own path: `node /a b/dist/server/server.js`.
+ * What follows `node` is one path only if it is this checkout's script; anything else is a script and
+ * its arguments. (A counted server's cwd is this checkout, so this is its cwd's script too.)
+ */
+function runsServerOf(io, checkout, { words, line }) {
+  if (line === undefined || path.posix.basename(words[0]) !== 'node') return false;
+  const script = line.slice(words[0].length).trim();
+  const suffix = `/${SERVER_SCRIPT}`;
+  return script.startsWith('/') && script.endsWith(suffix) && realPathOf(io, script.slice(0, -suffix.length)) === checkout;
+}
+
 // ---------------------------------------------------------------------------
 // Reading the machine
 // ---------------------------------------------------------------------------
@@ -153,18 +170,7 @@ function rowsFromProc(io) {
   return rows;
 }
 
-/**
- * The words of a `ps` line. `node /a b/dist/server/server.js` arrives as three: with no option before it,
- * an absolute script is the rest of the line, unless a later word is a path of its own.
- */
-function wordsOfPsLine(text) {
-  const words = text.trim().split(/\s+/);
-  const script = words.slice(1).join(' ');
-  const isOnePath = script.startsWith('/') && !script.includes(' /') && script.endsWith(`/${SERVER_SCRIPT}`);
-  return isOnePath ? [words[0], script] : words;
-}
-
-/** @returns {{ rows: { pid: number, words: string[] }[] } | { missing: true } | { failed: string }} */
+/** @returns {{ rows: { pid: number, words: string[], line?: string }[] } | { missing: true } | { failed: string }} */
 function readProcesses(io) {
   const proc = io.platform === 'linux' ? rowsFromProc(io) : null;
   if (proc) return { rows: proc };
@@ -175,7 +181,7 @@ function readProcesses(io) {
   const rows = [];
   for (const line of out.stdout.split('\n')) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
-    if (match) rows.push({ pid: Number(match[1]), words: wordsOfPsLine(match[2]) });
+    if (match) rows.push({ pid: Number(match[1]), words: match[2].trim().split(/\s+/), line: match[2].trim() });
   }
   return rows.length > 0 ? { rows } : { failed: 'ps: no output' };
 }
@@ -283,7 +289,8 @@ function judge({ checkout: dir, exceptPids = [], io: overrides }) {
   }
   if (table.failed) return judgeWithoutPs(io, checkout, exceptPids, table.failed);
 
-  const shapes = new Map(table.rows.filter((row) => !exceptPids.includes(row.pid)).map((row) => [row.pid, runsServer(row.words)]));
+  const rows = table.rows.filter((row) => !exceptPids.includes(row.pid));
+  const shapes = new Map(rows.map((row) => [row.pid, runsServerOf(io, checkout, row) || runsServer(row.words)]));
   const candidates = [...shapes].filter(([, shape]) => shape !== false).map(([pid]) => pid);
   const cwds = readCwds(io, candidates) ?? new Map();
   const here = candidates.filter((pid) => {
@@ -315,12 +322,18 @@ function namesExactly(io, variable, judgement) {
 
 const isOverridden = (io, judgement) => namesExactly(io, OVERRIDE_ENV, judgement);
 
-/** @returns {string | null} the refusal, or null to go on (having said what there is to say) */
+/**
+ * @returns {string | null} the refusal, or null to go on, having said what there is to say. An override
+ *   that was accepted is then in `io.env[TOLD_ENV]`.
+ */
 function settle(io, judgement, checkout) {
   if (judgement.warning) io.warn(judgement.warning);
   if (judgement.state === 'clear') return null;
   if (!isOverridden(io, judgement)) return refusalText(judgement, checkout);
-  if (!namesExactly(io, TOLD_ENV, judgement)) io.warn(`WARNING: ${OVERRIDE_ENV}=${nameSet(judgement).join(',')} was given, so this goes on over a server using this checkout (${checkout}).`);
+  if (namesExactly(io, TOLD_ENV, judgement)) return null;
+  const names = nameSet(judgement).join(',');
+  io.warn(`WARNING: ${OVERRIDE_ENV}=${names} was given, so this goes on over a server using this checkout (${checkout}).`);
+  io.env[TOLD_ENV] = names;
   return null;
 }
 
@@ -399,6 +412,8 @@ function assertBuildAllowed(dir, overrides) {
 const USAGE = 'usage: node scripts/lib/live-checkout.cjs check [--checkout <dir>] [--except-pids <pid,...>] [--wait <seconds>]';
 
 /**
+ * Prints the PIDs of an override told about, by this check or (`CM_LIVE_CHECKOUT_TOLD`) before it.
+ *
  * @returns {number} 0 to go on, 1 refused, 2 usage. With `--wait` the servers found get that long to
  *   exit first: one that was just stopped is still there for a moment (Issue #2488).
  */
@@ -428,8 +443,12 @@ function runCheck(argv, overrides) {
     judgement = judge({ checkout, exceptPids, io });
   }
   const refusal = settle(io, judgement, checkout);
-  if (refusal) io.warn(refusal);
-  return refusal ? 1 : 0;
+  if (refusal) {
+    io.warn(refusal);
+    return 1;
+  }
+  if (io.env[TOLD_ENV]) io.print(io.env[TOLD_ENV]);
+  return 0;
 }
 
 module.exports = { judge, assertBuildAllowed, runCheck };

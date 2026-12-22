@@ -17,6 +17,10 @@
 #                  not read: it says "build over that server", not "stop another".
 #   --wait         Give the servers found this long to exit before refusing.
 #
+# Without --except-port, stdout is the PIDs of a CM_BUILD_OVER_LIVE_PID that was
+# accepted and told about, by this check or by the one before it
+# (CM_LIVE_CHECKOUT_TOLD): build-and-start.sh hands them to its next check.
+#
 # Exit: 0 go on, 1 refused (the reason is on stderr), 2 usage
 #
 
@@ -60,7 +64,7 @@ if [ -n "$EXCEPT_PORT" ]; then
         usage_error "not a port number: $PORT"
     fi
     EXCEPT_PIDS=$(find_listen_pids_by_port "$PORT" | tr '\n' ',')
-    unset CM_BUILD_OVER_LIVE_PID
+    unset CM_BUILD_OVER_LIVE_PID CM_LIVE_CHECKOUT_TOLD
 fi
 
 node "$SCRIPT_DIR/lib/live-checkout.cjs" check \
