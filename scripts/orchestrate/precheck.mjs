@@ -67,9 +67,10 @@
  * `precheck-<issue>[-<item>]-<short>[.a<n>].log` — a rerun on the same HEAD
  * does not overwrite the log of the run before.
  *
- * Exit code: 0 ok (or reused), 1 a step failed, or HEAD moved — during a wait
- * before a step, or by the time an ok was to be recorded (nothing is recorded: an
- * ok would belong to neither HEAD, #4934; recordResult) —, 2 usage
+ * Exit code: 0 ok (or reused), 1 a step failed, or HEAD was seen elsewhere —
+ * after a wait before a step, after the last step, or when an ok was to be
+ * recorded — even if it came back since (nothing is recorded: an ok would belong
+ * to neither HEAD, #4934; headFlag, recordResult) —, 2 usage
  * error or a dirty tree (the result would not belong to HEAD), 3 held: a heavy
  * step could not take cpu.heavy within HEAVY_LOCK_TIMEOUT_SEC — or, inside
  * merge-pr and merge-train, the machine's other heavy runs did not end within the
@@ -680,24 +681,34 @@ function git(run, worktree, args) {
   return stdout;
 }
 
-/** The HEAD `worktree` is on now when it is not `head`, else null. */
-function movedHead(run, worktree, head) {
-  const current = git(run, worktree, ['rev-parse', 'HEAD']).trim();
-  return current === head ? null : current;
+/**
+ * The flag of one run (Issue #4934): give it each HEAD read, and it answers the first one that was not
+ * `head`, or null while there was none. It never goes back to null: a HEAD that came back does not undo
+ * the steps that ran on the other one. A move and return between two reads is not seen.
+ *
+ * @returns {(current: string) => string | null}
+ */
+function headFlag(head) {
+  let movedTo = null;
+  return (current) => {
+    if (movedTo === null && current !== head) movedTo = current;
+    return movedTo;
+  };
 }
 
 /**
  * Write the precheck's line, the only place that does (Issue #4934). An `ok` is written only right after
- * HEAD is read here and is still `record.head`: it is what a later precheck reuses and merge-pr merges on,
- * and the end manifest names no HEAD. The look is in here, with nothing between it and the write, so that
+ * HEAD is read here, is still `record.head`, and was never seen elsewhere in this run (`seenHead`, the
+ * run's {@link headFlag}): it is what a later precheck reuses and merge-pr merges on, and the end
+ * manifest names no HEAD. The look is in here, with nothing between it and the write, so that
  * no caller can leave it out or put work after it. A failed or held line passes as it is: it lets nothing through.
  *
  * @returns {{ file: string } | { movedTo: string }} `movedTo`: nothing was written
  */
-function recordResult({ run, worktree, runDir, issues }, record, at) {
+function recordResult({ run, worktree, runDir, issues, seenHead }, record, at) {
   if (record.result === 'ok') {
-    const current = git(run, worktree, ['rev-parse', 'HEAD']).trim();
-    if (current !== record.head) return { movedTo: current };
+    const movedTo = seenHead(git(run, worktree, ['rev-parse', 'HEAD']).trim());
+    if (movedTo !== null) return { movedTo };
   }
   return { file: appendRecord(runDir, issues, record, at).file };
 }
@@ -893,7 +904,9 @@ export function main(argv, deps = {}) {
     };
     // A wait is long enough for the worktree to move on (#4934): what runs after it would be another
     // HEAD's. merge-pr looks again after its own wait; this is for the ones here, so that the step does not
-    // run. What keeps a moved HEAD out of the record is recordResult's own look, not this one.
+    // run. What keeps a moved HEAD out of the record is recordResult: its own look, and the flag these raise.
+    const seenHead = headFlag(head);
+    const lookAtHead = () => seenHead(git(run, o.worktree, ['rev-parse', 'HEAD']).trim());
     const stopMoved = (current) => {
       const line = `HEAD moved from ${short} to ${current.slice(0, 7)} during the precheck — stopped, nothing recorded; run the precheck again`;
       fs.appendFileSync(logFile, `\n## ${line}\n`);
@@ -952,7 +965,7 @@ export function main(argv, deps = {}) {
           hold(step);
           continue;
         }
-        const movedTo = movedHead(run, o.worktree, head);
+        const movedTo = lookAtHead();
         if (movedTo !== null) return stopMoved(movedTo);
       }
       const lock = heavy ? acquireHeavyLock(HEAVY_LOCK_TIMEOUT_SEC * 1000) : null;
@@ -971,7 +984,7 @@ export function main(argv, deps = {}) {
       const t0 = Date.now();
       let out;
       try {
-        const movedTo = lock ? movedHead(run, o.worktree, head) : null;
+        const movedTo = lock ? lookAtHead() : null;
         if (movedTo !== null) return stopMoved(movedTo);
         out = run(cmd, args, { cwd: o.worktree });
       } finally {
@@ -984,6 +997,9 @@ export function main(argv, deps = {}) {
       log(`  ${step} ${results[step]} (exit ${out.status}, ${(stepMs / 1000).toFixed(1)}s${waitNote})`);
     }
 
+    // The last step may have run on another HEAD that is gone by the time of the record. Only the flag is
+    // raised: a failed or held precheck is recorded as ever.
+    lookAtHead();
     const envEnd = takeManifest({ worktree: o.worktree, home });
     const envMoved = diffManifest(envStart, envEnd);
     const envFile = `${logFile.replace(/\.log$/, '')}.env.json`;
@@ -1005,7 +1021,7 @@ export function main(argv, deps = {}) {
     const note = `${recordedSteps.map((step) => `${step}=${results[step]}`).join(' ')} ${opts}${tableSeal.tin ? `,tin:${tableSeal.tin}` : ''} ${envNote}`;
     const durationSec = Math.round((now().getTime() - started.getTime()) / 1000);
     const recorded = recordResult(
-      { run, worktree: o.worktree, runDir: o.runDir, issues: o.issues },
+      { run, worktree: o.worktree, runDir: o.runDir, issues: o.issues, seenHead },
       {
         issue,
         item,
