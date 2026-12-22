@@ -13,8 +13,8 @@ UAT や日次の実機確認で CommandMate のサーバーと CLI を動かす�
 | 対象 | `CM_UAT_ISOLATION=1` のときの動き |
 |------|----------------------------------|
 | codex の `hooks.json` と relay | 書かない。本番が書いたものが、このビルドが空のファイルに書く内容とバイト単位で同じ（CommandMate の hook だけ）なら、そのまま使う（送り先は起動時の環境変数 `CM_HOOK_URL` で UAT のサーバーになる）。違えば**起動を拒否する**（セッションの開始が `CM_UAT_ISOLATION=1: refusing to start codex …` で失敗する）。利用者が独自に足した hook が混ざっている場合も拒否する（本番へ直接送る hook もありうるため。拒否の文がその理由を言う）。素の codex も共有の `hooks.json` を読むので、「hook なしで起動」すると本番の信頼済みの hook が動いてしまうため。`CM_AGENT_HOOKS_INJECT=0` との組み合わせも同じ理由で拒否する |
-| codex・antigravity（`agy`）・command-code・gemini と、`PATH` にある copilot の実行ファイル | サーバーの `PATH` で最初に当たる物の**絶対パス**を起動の行に書く。インストールの確認と codex の `--help` も同じパスを使う。ペインのログインシェルが `PATH` を作り直しても、別の実行ファイルは起動しない。`PATH` に無ければ**起動を拒否する**。gh が自分用に入れた copilot（`gh copilot`）・claude・opencode・opencode-v2 の起動の行は変わらない（claude と opencode は前から絶対パス。Issue #4939） |
-| `CODEX_HOME` がサーバーを動かす利用者の `~/.codex` | codex の**起動を拒否する**。codex のプロセスは `--help` も含めて 1 つも起こさない。`$HOME` ではなくアカウントの情報のホームで比べ、symlink はたどる。`CODEX_HOME` を渡さなければ `~/.codex` になるので、これに当たる。`own-home` でも同じ（Issue #4939） |
+| codex・antigravity（`agy`）・command-code・gemini と、`PATH` にある copilot の実行ファイル | サーバーの `PATH` で最初に当たる物の**絶対パス**を起動の行に書く。インストールの確認と codex の `--help` も同じパスを使う。ペインのログインシェルが `PATH` を作り直しても、別の実行ファイルは起動しない。`PATH` に無ければ**起動を拒否する**。確かめた後、起動の前に消えた・実行できなくなった時も、`PATH` の次の物を選ばずに拒否する。gh が自分用に入れた copilot（`gh copilot`）・claude・opencode・opencode-v2 の起動の行は変わらない（claude と opencode は前から絶対パス。Issue #4939） |
+| `CODEX_HOME` がサーバーを動かす利用者の `~/.codex` | codex の**起動を拒否する**。codex のプロセスは `--help` も含めて 1 つも起こさない。`$HOME` ではなくアカウントの情報のホームで比べ、symlink はたどる。まだ無いディレクトリは、名前の大文字小文字の違いを無視して比べる。比べられない時（symlink の輪など）も拒否する。ロールのファイルも、拒否の前には書かない。`CODEX_HOME` を渡さなければ `~/.codex` になるので、これに当たる。`own-home` でも同じ（Issue #4939） |
 | 私的な・空の `CODEX_HOME`（`hooks.json` が無い） | codex の**起動を拒否する**（上の行の「無い」に当たる。#3360 の設計どおりで、共有の `CODEX_HOME` に書かず、素の codex は本番の hook を走らせるため。`buildCodexLaunchPlan` の `fallback()`）。codex を起こすには、下の「偽のエージェントが動いたことを確かめる」のとおり先に `hooks.json` を作るか、`own-home`（末尾の節）か、「codex をサーバーを通さずに測る」の手順を使う |
 | codex の hook の信頼 | 信頼を与えない（与えると codex が `config.toml` に書く）。確認の画面が出たら「信頼せずに続ける」で答え、そのセッションは hook なしになる |
 | antigravity の `~/.gemini/config/hooks.json` | 書かない。CommandMate の hook だけで同じ内容が既にあれば使い、無い・違う・独自の hook が混ざっていれば**起動を拒否する**（agy は共有のファイルを必ず読むため。codex と同じ理由） |
@@ -118,10 +118,12 @@ env -i HOME="$RUN_DIR/client-home" PATH="$PATH" CM_UAT_ISOLATION=1 \
 
 サーバーの `which` や `--help` に偽が答えても、ペインで動いたのが偽だという証拠にはならない（Issue #4939 では、確かめは偽、起動は本物だった）。
 
-- 偽の codex を使うときは、run 専用の `CODEX_HOME` を作り、このビルドの `hooks.json` と relay を先に書いてから、同じ `CODEX_HOME` を付けて `run-server.sh up` を呼ぶ。本物のログイン情報（`auth.json`）は写さない。
+- 偽の codex を使うときは、run 専用の `CODEX_HOME` を作り、このビルドの `hooks.json` と relay を先に書いてから、同じ `CODEX_HOME` を付けて `run-server.sh up` を呼ぶ。`CODEX_HOME` は**実体のパス**（`pwd -P` の答え。macOS の `/tmp` は symlink）で渡す。隔離の codex は symlink をたどった先のパスで起動し、`hooks.json` は書いた時のパスで relay を指すので、symlink の名前で書くと `differs from what this build writes` で拒否される。本物のログイン情報（`auth.json`）は写さない。
 
   ```bash
-  CM_UAT_ISOLATION= CODEX_HOME="$RUN_DIR/codex-home" npx tsx -e \
+  mkdir -p "$RUN_DIR/codex-home"
+  export CODEX_HOME="$(cd "$RUN_DIR/codex-home" && pwd -P)"
+  CM_UAT_ISOLATION= npx tsx -e \
     "import('./src/lib/hooks/sources/codex/hooks-config.ts').then((m) => (m.writeCodexHookSettings ?? m.default.writeCodexHookSettings)())"
   ```
 

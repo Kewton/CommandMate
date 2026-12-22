@@ -17,7 +17,7 @@
  */
 
 import { BaseCLITool } from './base';
-import { resolveLaunchExecutable } from './launch-executable';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { enterSendLayer, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -458,7 +458,7 @@ export class CopilotTool extends BaseCLITool {
    */
   private launchExecutable(resolved: CopilotExecutable): string {
     if (resolved.source !== 'path') return COPILOT_LAUNCH_COMMAND;
-    return resolveLaunchExecutable(this.id, this.command, resolved.path);
+    return confirmedLaunchExecutable(this.id, this.command, resolved.path);
   }
 
   /**
@@ -484,6 +484,9 @@ export class CopilotTool extends BaseCLITool {
       relaunchAction: 'copilot-session-relaunch',
     });
     if (live) return;
+
+    // Issue #4939: outside the try, so a refusal is thrown as the refusal it is.
+    const executablePath = this.launchExecutable(resolved);
 
     // Issue #1761: fence this session off from the previous copilot process's
     // events. The state is keyed by (worktree, tool, instance), a key the new
@@ -521,7 +524,7 @@ export class CopilotTool extends BaseCLITool {
       // `isRunning()` reports as a started copilot.
       const launchCommand = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: COPILOT_CLI_TOOL_ID, instanceId },
-        executablePath: this.launchExecutable(resolved),
+        executablePath,
         worktreePath,
       });
 

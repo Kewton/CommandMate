@@ -98,6 +98,7 @@ import {
   type RoleResolverDeps,
 } from '@/lib/agent-roles/resolve';
 import { getUatIsolationMode, UatIsolationLaunchRefusedError } from '@/config/uat-isolation';
+import { confirmLaunchCodexHome } from '@/lib/hooks/sources/codex/hooks-config';
 import type { HeadlessRoleArguments } from '@/lib/session/claude-executor';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import { isUnderTest } from '@/lib/test-run-detection';
@@ -541,15 +542,17 @@ export function launchCwdRecheck(readLaunchCwd: RoleLaunchCwdReader | undefined)
  *
  * @returns The refusal, or null when the launch may go on
  */
-export function gateLaunchRole(): RoleLaunchRefusedError | null {
+export function gateLaunchRole(): RoleLaunchRefusedError | UatIsolationLaunchRefusedError | null {
   const store = scope().getStore();
   if (!store) return null;
   if (store.snapshot.refusal) return store.snapshot.refusal;
   try {
+    // Issue #4939: the role's file goes into CODEX_HOME, so the home is checked first.
+    if (store.snapshot.target.cliToolId === 'codex') confirmLaunchCodexHome();
     store.prepared = prepareRoleLaunch(store.snapshot);
     return null;
   } catch (error) {
-    if (error instanceof RoleLaunchRefusedError) return error;
+    if (error instanceof RoleLaunchRefusedError || error instanceof UatIsolationLaunchRefusedError) return error;
     throw error;
   }
 }

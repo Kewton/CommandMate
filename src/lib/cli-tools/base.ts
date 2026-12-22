@@ -31,6 +31,7 @@ import { missingToolError } from './install-hints';
 import { locateLaunchExecutable, resolveLaunchExecutable } from './launch-executable';
 import { stripAnsi } from '../detection/ansi';
 import { getServerPort } from '../env';
+import { runWithLaunchCodexHome } from '../hooks/sources/codex/hooks-config';
 import { AGENT_EVENT_URL_ENV_VAR } from '../hooks/sources/launch-command';
 import { createLogger, type Logger } from '../logger';
 import { getErrorMessage } from '../errors';
@@ -366,11 +367,12 @@ export abstract class BaseCLITool implements ICLITool {
     // launch's record and never a later launch's of the same instance.
     const startingToken = issueSessionStartingToken();
     try {
-      await runWithSessionStartingToken(startingToken, () =>
+      // Issue #4939: one CODEX_HOME for the whole launch, once an isolated one has checked it.
+      await runWithLaunchCodexHome(() => runWithSessionStartingToken(startingToken, () =>
         role === null
           ? this.launchSession(worktreeId, worktreePath, instanceId, model)
           : runWithLaunchRole(role, () => this.launchSessionWithRole(worktreeId, worktreePath, instanceId, model))
-      );
+      ));
     } catch (error: unknown) {
       // Issue #2429: a launch that threw is reported as a failed start and as
       // nothing else. The mark is dropped rather than left behind so a later,
@@ -410,7 +412,8 @@ export abstract class BaseCLITool implements ICLITool {
    * The file is prepared before the driver creates a pane, so a refusal leaves no
    * empty pane behind for a later send to read as a running agent. A refusal does
    * not stop a reconnect: a process already there keeps the role it started with,
-   * and the driver's reuse branch builds no launch line.
+   * and the driver's reuse branch builds no launch line. Issue #4939: a home the
+   * launch may not use is refused by the same gate, before the file is written.
    */
   private async launchSessionWithRole(
     worktreeId: string,
@@ -856,13 +859,15 @@ export abstract class BaseCLITool implements ICLITool {
    * executable its launch line then names, so there the check and the line come
    * from one measurement.
    *
+   * @returns Under UAT isolation (Issue #4939) the path that was found, which the
+   *   launch hands to `confirmedLaunchExecutable`; else null, and the name is typed
    * @throws SessionStartUnavailableError when {@link isInstalled} answers false
-   * @throws {UatIsolationLaunchRefusedError} The same, under UAT isolation (Issue #4939)
+   * @throws {UatIsolationLaunchRefusedError} The same, under UAT isolation
    */
-  protected async requireInstalled(): Promise<void> {
-    if (await this.isInstalled()) return;
-    // Issue #4939: an isolated launch is refused for its PATH, not with an install hint.
-    resolveLaunchExecutable(this.id, this.command);
+  protected async requireInstalled(): Promise<string | null> {
+    const located = locateLaunchExecutable(this.id, this.command);
+    if (located.kind === 'on-server-path') return resolveLaunchExecutable(this.id, this.command, located);
+    if (await this.isInstalled()) return null;
     throw missingToolError(this);
   }
 
