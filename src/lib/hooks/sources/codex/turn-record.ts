@@ -105,7 +105,7 @@ interface TurnMark {
 export interface CodexTurn {
   /** The earliest it can have begun, epoch ms; null when one of its starts does not say, or none is seen. */
   readonly startedAt: number | null;
-  /** It ended after its last start; or its end is there, its start is not, and every mark was read. */
+  /** It ended after its last start; or its end is there, its start is not, and every line was read. */
   readonly ended: boolean;
 }
 
@@ -116,7 +116,7 @@ export interface CodexTurnMarks {
   readonly last: string | null;
   /** The whole file was read, not only its end. */
   readonly whole: boolean;
-  /** A mark's line could not be read, or names no turn: what is not seen may be in it. */
+  /** A line could not be read, or a mark names no turn: what is not seen may be in it. */
   readonly unreadable: boolean;
   /** Only the end of the file was read, and it holds a turn's content but no mark. */
   readonly contentOnlyTail: boolean;
@@ -145,10 +145,9 @@ function parseLine(line: string): Record<string, unknown> | null {
   }
 }
 
-/** A line's mark; `unreadable` for a line with a mark's word that is not JSON; null for any other line. */
+/** A line's mark; `unreadable` for a line that is not a JSON object; null for any other line. */
 function readMark(line: string): TurnMark | 'unreadable' | null {
-  // Most lines are content, and content is long: only a line with a mark's word is parsed.
-  if (!/task_started|task_complete|turn_aborted/.test(line)) return null;
+  // Every line is parsed, not only one with a mark's word: a mark cut before its word has none.
   const record = parseLine(line);
   if (record === null) return 'unreadable';
   if (record.type !== 'event_msg' || !isPlainObject(record.payload)) return null;
