@@ -170,6 +170,7 @@ vi.mock('@/lib/cli-tools/opencode-config', async (importOriginal) => ({
   ensureOpencodeConfig: vi.fn(async () => undefined),
 }));
 
+import { execFile } from 'child_process';
 import Database from 'better-sqlite3';
 import { UatIsolationLaunchRefusedError } from '@/config/uat-isolation';
 import type { BaseCLITool } from '@/lib/cli-tools/base';
@@ -199,6 +200,7 @@ import { resetSessionLaunchFlightsForTest } from '@/lib/session/session-launch-f
 import { SessionStartUnavailableError } from '@/lib/session/session-start-error';
 
 const WT = 'wt-4939';
+const OTHER_WT = 'wt-4939-other';
 const USER = 'uat-4939';
 
 const MAKE: Record<Driver, () => BaseCLITool> = {
@@ -304,9 +306,9 @@ function isolate(mode: Isolation): void {
 }
 
 /** Start `tool` to its end; what it threw, or null. */
-async function start(tool: BaseCLITool): Promise<Error | null> {
+async function start(tool: BaseCLITool, worktreeId = WT): Promise<Error | null> {
   try {
-    await tool.startSession(WT, worktree);
+    await tool.startSession(worktreeId, worktree);
     return null;
   } catch (caught) {
     return caught as Error;
@@ -562,6 +564,9 @@ function giveRole(tool: CLIToolType): void {
   db.prepare(
     `INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`
   ).run(WT, WT, worktree, root);
+  db.prepare(
+    `INSERT INTO worktrees (id, name, path, repository_path, repository_name) VALUES (?, ?, ?, ?, 'repo')`
+  ).run(OTHER_WT, OTHER_WT, path.join(root, 'other-wt'), root);
   createRepository(db, { name: 'repo', path: root, cloneSource: 'local' });
   setSystemRoleDefault(db, tool, createAgentRole(db, { name: 'Tester', body: 'ROLE BODY' }).id);
   setLaunchRoleDatabaseForTest(db);
@@ -790,16 +795,105 @@ describe("[#4939] a codex with a role, and the account's own ~/.codex", () => {
 });
 
 describe('[#4939] agy, asked before and after its start', () => {
-  /** The reader of `agy --version` is replaced; what it is told to run is what is under test. */
-  const askVersion = async (tool: AntigravityTool): Promise<string[]> => {
-    const asked: string[] = [];
-    setAgyVersionReaderForTest(async (executable: string) => {
-      asked.push(normalized(executable));
-      return '1.1.18';
-    });
-    await (tool as unknown as { refusalOf: (cause: string) => Promise<Error> }).refusalOf('no-record');
-    return asked;
+  /**
+   * A send's role gate for one session, which refuses here: the fakes list no agent, or there is
+   * no record. Its words read agy's version, for real, of whatever file the product names.
+   */
+  const refusedSend = async (tool: AntigravityTool, worktreeId = WT): Promise<string> => {
+    setAgyVersionReaderForTest(
+      (executable) =>
+        new Promise((resolve) => {
+          execFile(executable, ['--version'], (error, stdout) => resolve(error ? null : String(stdout).trim()));
+        })
+    );
+    const gate = tool as unknown as { openRoleGate: (target: object) => Promise<unknown> };
+    return gate.openRoleGate({ worktreeId, cliToolId: 'antigravity', instanceId: undefined }).then(
+      () => 'the gate let the send through',
+      (error: Error) => normalized(error.message)
+    );
   };
+
+  /** What the fakes ran since the last call. */
+  const ranSince = (): Started[] | null => {
+    const log = fakeLog();
+    fs.rmSync(calls, { force: true });
+    return log;
+  };
+
+  /** The refusal for a session whose agent `agy agent` did not list, with the version it read. */
+  const notListed = (version: string): string => {
+    const [name] = fs.readdirSync(path.join(home, 'agents'));
+    return (
+      'The role could not be confirmed for this Antigravity session, so nothing was sent. Stop the session and start it again. ' +
+      `(agy agent did not list the agent before the start, so agy runs without the role; agent ${name}; file <root>/home/agents/${name}/agent.md; agy ${version}, checked on 1.5.8) (role launch refused: not-applied)`
+    );
+  };
+  const NO_RECORD = (version: string): string =>
+    'The role could not be confirmed for this Antigravity session, so nothing was sent. Stop the session and start it again. ' +
+    '(there is no record of the role being confirmed for the process now running ' +
+    '(it was stopped, the server restarted, or the role was set after it started); ' +
+    `agy ${version}, checked on 1.5.8) (role launch refused: not-confirmed)`;
+
+  it('two sessions of one tool started from two executables: each refusal asks its own launch\'s, and a new launch replaces it', async () => {
+    const first = path.join(root, 'first');
+    const second = path.join(root, 'second');
+    writeFake(path.join(first, 'agy'), '1.1.1');
+    writeFake(path.join(second, 'agy'), '2.2.2');
+    const use = (bin: string): void => {
+      vi.stubEnv('PATH', [bin, path.join(root, 'sys')].join(path.delimiter));
+    };
+    giveRole('antigravity');
+    setAgyAgentListerForTest(runAgyAgentList);
+    isolate('own-home');
+    const tool = new AntigravityTool();
+
+    use(first);
+    await start(tool, WT);
+    use(second);
+    await start(tool, OTHER_WT);
+    expect(ranSince()).toEqual([
+      ['<root>/first/agy', 'agent'],
+      ['<root>/second/agy', 'agent'],
+    ]);
+
+    expect(await refusedSend(tool, WT)).toBe(notListed('1.1.1'));
+    expect(ranSince()).toEqual([['<root>/first/agy', '--version']]);
+    expect(await refusedSend(tool, OTHER_WT)).toBe(notListed('2.2.2'));
+    expect(ranSince()).toEqual([['<root>/second/agy', '--version']]);
+
+    // The first session is launched again, now from the second executable.
+    seen.sessions.clear();
+    await start(tool, WT);
+    expect(ranSince()).toEqual([['<root>/second/agy', 'agent']]);
+    expect(await refusedSend(tool, WT)).toBe(notListed('2.2.2'));
+    expect(ranSince()).toEqual([['<root>/second/agy', '--version']]);
+  });
+
+  it.each<Isolation>(['1', 'own-home'])(
+    'a session with no launch on record (a pane kept over a server restart): no `--version` at all, and the words say unknown (isolation %s)',
+    async (isolation) => {
+      putBinFirst('bin');
+      giveRole('antigravity');
+      isolate(isolation);
+      const tool = new AntigravityTool();
+      seen.sessions.add(tool.getSessionName(WT));
+      // Another session of the same tool has a launch on record; it is not this one's.
+      await start(tool, OTHER_WT);
+      ranSince();
+      seen.lookups.length = 0;
+      expect(await refusedSend(tool, WT)).toBe(NO_RECORD('unknown'));
+      expect(ranSince()).toBeNull();
+      expect(lookups()).toEqual([]);
+    }
+  );
+
+  it('negative control, not isolated: with no launch on record agy is asked by its name, as before', async () => {
+    putBinFirst('bin');
+    giveRole('antigravity');
+    expect(await refusedSend(new AntigravityTool(), WT)).toBe(NO_RECORD('1.1.18'));
+    // git is the role's own look at the worktree.
+    expect(processes().filter(([, file]) => file !== 'git')).toEqual([['execFile', 'agy', '--version']]);
+  });
 
   it('own-home with a role: `agy agent` runs the checked file, and `--version` is asked of it even when PATH changes', async () => {
     putBinFirst('bin');
@@ -810,11 +904,14 @@ describe('[#4939] agy, asked before and after its start', () => {
     await start(tool);
     expect(fakeLog()).toEqual([['<root>/bin/agy', 'agent']]);
     expect(lookups()).toEqual([['agy', '<root>/bin/agy']]);
+    ranSince();
     putBinFirst('later');
-    expect(await askVersion(tool)).toEqual(['<root>/bin/agy']);
+    expect(await refusedSend(tool)).toBe(notListed('1.1.18'));
+    expect(ranSince()).toEqual([['<root>/bin/agy', '--version']]);
     // Gone: not asked at all, rather than of the next one on PATH.
     fs.rmSync(path.join(root, 'bin', 'agy'));
-    expect(await askVersion(tool)).toEqual([]);
+    expect(await refusedSend(tool)).toBe(notListed('unknown'));
+    expect(ranSince()).toBeNull();
   });
 
   it('agy goes away while it lists its agents: nothing is typed', async () => {
@@ -829,15 +926,6 @@ describe('[#4939] agy, asked before and after its start', () => {
     isolate('own-home');
     const expected = changedExecutableOracle({ driver: 'antigravity', isolation: 'own-home', change: 'removed' });
     expect(refusalOutcome(await start(new AntigravityTool()))).toEqual({ ...expected, started: [['<root>/bin/agy', 'agent']] });
-  });
-
-  it('`--version` with no launch before it: the first agy on PATH under isolation, its name outside it', async () => {
-    putBinFirst('bin');
-    expect(await askVersion(new AntigravityTool())).toEqual(['agy']);
-    isolate('1');
-    expect(await askVersion(new AntigravityTool())).toEqual(['<root>/bin/agy']);
-    putBinFirst('without', ['agy']);
-    expect(await askVersion(new AntigravityTool())).toEqual([]);
   });
 });
 
@@ -929,8 +1017,7 @@ describe('[#4939] the other roads to the same executable', () => {
     expect(uses('antigravity.ts')).toEqual([
       confirmed,
       'confirmedLaunchExecutable(this.id, this.command, checked);',
-      '? resolveLaunchExecutable(this.id, this.command)',
-      ': confirmedLaunchExecutable(this.id, this.command, this.launchedExecutable);',
+      'executable = confirmedLaunchExecutable(this.id, this.command, view?.executable ?? null);',
     ]);
     expect(uses('command-code.ts')).toEqual([confirmed]);
     expect(uses('gemini.ts')).toEqual([confirmed]);

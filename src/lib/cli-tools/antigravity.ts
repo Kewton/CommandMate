@@ -13,7 +13,7 @@
  */
 
 import { BaseCLITool } from './base';
-import { confirmedLaunchExecutable, resolveLaunchExecutable } from './launch-executable';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { isFenceRefusal, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -406,9 +406,6 @@ export class AntigravityTool extends BaseCLITool {
   readonly name = 'Antigravity CLI';
   readonly command = 'agy';
 
-  /** Under UAT isolation, the path the last launch started (Issue #4939); null before one, and outside it. */
-  private launchedExecutable: string | null = null;
-
   /**
    * Start a new Antigravity session for a worktree.
    *
@@ -435,7 +432,6 @@ export class AntigravityTool extends BaseCLITool {
 
     // Issue #4939: under UAT isolation, the path the install check found, and no other.
     const executablePath = confirmedLaunchExecutable(this.id, this.command, checked);
-    this.launchedExecutable = checked;
 
     // Issue #4385 D3: before a new process with a role, ask agy whether it lists
     // the agent (agy's TUI runs on its default agent otherwise). The process
@@ -921,16 +917,15 @@ export class AntigravityTool extends BaseCLITool {
   }
 
   /**
-   * agy's version, asked of the executable the last launch here started (Issue #4939):
-   * null when that one is gone, rather than the answer of another on `PATH`.
+   * agy's version, asked of the executable the refused session's own launch started
+   * (Issue #4939). Under UAT isolation a session with no launch on record here (its pane
+   * outlived a server restart) is not asked: its agy is not known, and the one on `PATH`
+   * may be another.
    */
-  private async readVersion(): Promise<string | null> {
+  private async readVersion(view: RoleApplicationView | null): Promise<string | null> {
     let executable: string;
     try {
-      executable =
-        this.launchedExecutable === null
-          ? resolveLaunchExecutable(this.id, this.command)
-          : confirmedLaunchExecutable(this.id, this.command, this.launchedExecutable);
+      executable = confirmedLaunchExecutable(this.id, this.command, view?.executable ?? null);
     } catch {
       return null;
     }
@@ -944,7 +939,7 @@ export class AntigravityTool extends BaseCLITool {
     toolName: string | null = null,
     listProblem: string | null = null
   ): Promise<RoleLaunchRefusedError> {
-    const runningVersion = await this.readVersion();
+    const runningVersion = await this.readVersion(view);
     logger.warn('antigravity-role-not-confirmed', { cause, ...(toolName !== null ? { toolName } : {}) });
     return antigravityRoleRefusal({
       cause,
