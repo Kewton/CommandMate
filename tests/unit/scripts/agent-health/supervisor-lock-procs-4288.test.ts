@@ -31,7 +31,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadPid } from '@tests/helpers/dead-pid';
-import { fileMark, followChild, treeMark, waitForProgress, type Marks, type Peer } from '@tests/helpers/progress-wait';
+import { fileMark, followChild, treeMark, waitForAllProgress, waitForProgress, type Marks, type Peer, type ProgressJob } from '@tests/helpers/progress-wait';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { writeOut } from '../../verification/lock-legacy-copies-4559-harness';
 import { D3_PROCS } from '../../verification/lock-bash-generation-covered-its-4559';
@@ -181,8 +181,10 @@ async function waitFile(p: Proc, ...files: string[]): Promise<string> {
   return hit()!;
 }
 
+const end = (p: Proc): ProgressJob => ({ what: `${p.label} to finish`, reached: () => p.peer.ended() !== null, marks: p.marks });
+
 async function finish(p: Proc): Promise<void> {
-  await waitForProgress({ what: `${p.label} to finish`, reached: () => p.peer.ended() !== null, marks: p.marks });
+  await waitForProgress(end(p));
   const code = await p.exited;
   expect(code, `${p.label} exit`).toBe(0);
 }
@@ -279,6 +281,8 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
     async () => {
       const run = setup();
       const ps = [start(run, 'sup', 'S1', 25), start(run, 'sup', 'S2', 25), start(run, 'guard', 'G', 25)];
+      // All at once: whichever stops is named one stall length later, not when its turn comes (#4949).
+      await waitForAllProgress(ps.map(end));
       for (const p of ps) await finish(p);
       const v = judge(events(run));
       expectNoBreak(v);

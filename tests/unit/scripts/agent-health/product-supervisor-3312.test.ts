@@ -23,7 +23,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as lockSync from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import { fileMark, followChild, runWithProgress, treeMark, waitForProgress, type Marks, type Peer, type ProgressRunResult } from '@tests/helpers/progress-wait';
 import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
@@ -73,7 +73,6 @@ let root: string;
 let base: string;
 let publish: string;
 let children: ChildProcess[];
-let extraPids: number[];
 let port: number;
 
 async function freePort(): Promise<number> {
@@ -240,15 +239,19 @@ beforeEach(async () => {
   fs.writeFileSync(path.join(root, 'bin', 'tmux'), FAKE_TMUX, { mode: 0o755 });
   fs.writeFileSync(path.join(root, 'server.js'), SERVER_JS);
   children = [];
-  extraPids = [];
   port = await freePort();
 });
 
-afterEach(() => {
+/** Only a child that has not ended: the pid of one that has may be another process by now (#4949). */
+function stopChildren(): void {
   for (const child of children) {
-    if (child.pid && alive(child.pid)) process.kill(child.pid, 'SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
-  for (const pid of [...extraPids, ...pidsUnderRoot()]) {
+}
+
+afterEach(() => {
+  stopChildren();
+  for (const pid of pidsUnderRoot()) {
     try {
       process.kill(pid, 'SIGKILL');
     } catch {
@@ -256,6 +259,35 @@ afterEach(() => {
     }
   }
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('the cleanup of this file (Issue #4949)', () => {
+  it('sends no signal to a child that has ended, and SIGKILL to one that runs', async () => {
+    const ended = spawn('true', [], { stdio: 'ignore' });
+    const running = spawn('sleep', ['60'], { stdio: 'ignore' });
+    children.push(ended, running);
+    await waitFor(() => ended.exitCode !== null, 'the short child to end');
+    // Recorded, and not sent: `ended`'s pid may be anyone's.
+    const sent: string[] = [];
+    const byPid = vi.spyOn(process, 'kill').mockImplementation((pid) => {
+      sent.push(`pid ${pid}`);
+      return true;
+    });
+    const toEnded = vi.spyOn(ended, 'kill').mockImplementation(() => {
+      sent.push('ended');
+      return true;
+    });
+    const toRunning = vi.spyOn(running, 'kill');
+    try {
+      stopChildren();
+    } finally {
+      byPid.mockRestore();
+      toEnded.mockRestore();
+    }
+    expect(sent).toEqual([]);
+    expect(toRunning.mock.calls).toEqual([['SIGKILL']]);
+    await waitFor(() => running.signalCode === 'SIGKILL', 'the running child to be killed');
+  }, TEST_TIMEOUT);
 });
 
 describe.skipIf(!HAS_TOOLS)('supervisor.sh (Issue #3312)', () => {
@@ -434,7 +466,7 @@ describe.skipIf(!HAS_TOOLS)('supervisor.sh (Issue #3312)', () => {
     async () => {
       // Positive control below: the same ledger with the right start time is stopped.
       const sleeper = spawn('sleep', ['60'], { stdio: 'ignore' });
-      extraPids.push(sleeper.pid!);
+      children.push(sleeper);
       const runId = 'old-run';
       fs.mkdirSync(path.join(base, 'ledger'), { recursive: true });
       const ledgerFile = path.join(base, 'ledger', `${runId}.json`);
@@ -491,7 +523,7 @@ describe.skipIf(!HAS_TOOLS)('supervisor.sh (Issue #3312)', () => {
     'positive control for the reused pid: the same runner entry with its real start time and group is stopped',
     async () => {
       const sleeper = spawn('sleep', ['60'], { stdio: 'ignore', detached: true });
-      extraPids.push(sleeper.pid!);
+      children.push(sleeper);
       const runId = 'old-run';
       fs.mkdirSync(path.join(base, 'ledger'), { recursive: true });
       fs.writeFileSync(
@@ -648,7 +680,7 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
     expect(res.stderr).toContain('being taken by another supervisor');
     expect(fs.existsSync(lockDir())).toBe(true);
     expect(ledgers()).toEqual([]);
-  });
+  }, TEST_TIMEOUT);
 
   it('an ownerless lock older than a minute is taken over (its maker died)', async () => {
     fs.mkdirSync(lockDir(), { recursive: true });
@@ -656,7 +688,7 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
     const res = await libRun('product_lock_acquire test && echo HELD');
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout).toContain('HELD');
-  });
+  }, TEST_TIMEOUT);
 
   it('a lock whose owner is dead is taken over; one whose owner is alive is not', async () => {
     fs.mkdirSync(lockDir(), { recursive: true });
@@ -690,7 +722,7 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
     const legacy = `verify-run: machine-lock-legacy-writer ${lockDir()} pid=${process.pid}`;
     expect(lines.filter((l) => !recovered.test(l) && l !== legacy)).toEqual([]);
     expect(fs.readFileSync(path.join(lockDir(), 'owner'), 'utf8')).toContain('label=alive');
-  });
+  }, TEST_TIMEOUT);
 
   it('of supervisors racing for the lock, exactly one gets it', async () => {
     const racer = `( if product_lock_acquire race; then echo GOT; sleep 2; product_lock_release; else echo LOST; fi ) &`;
@@ -699,14 +731,14 @@ describe.skipIf(!HAS_TOOLS)('the supervisor lock (Issue #3312, review of PR #340
     const lines = res.stdout.split('\n').filter(Boolean);
     expect(lines).toHaveLength(8);
     expect(lines.filter((line) => line === 'GOT')).toHaveLength(1);
-  });
+  }, TEST_TIMEOUT);
 
   it('release removes only its own lock', async () => {
     fs.mkdirSync(lockDir(), { recursive: true });
     fs.writeFileSync(path.join(lockDir(), 'owner'), `pid=${process.pid}\nlstart=x\nlabel=other\ntoken=theirs\n`);
     await libRun('PRODUCT_LOCK_TOKEN=mine\nproduct_lock_release');
     expect(fs.existsSync(lockDir())).toBe(true);
-  });
+  }, TEST_TIMEOUT);
 });
 
 describe.skipIf(!HAS_TOOLS)('deadline-guard.sh and a supervisor starting at the same time (Issue #3312)', () => {
@@ -744,7 +776,7 @@ describe.skipIf(!HAS_TOOLS)('deadline-guard.sh and a supervisor starting at the 
     expect(status, stderr).toBe(0);
     expect(fs.existsSync(next), 'the swap happened during the stale check').toBe(false);
     expect(fs.readFileSync(path.join(lock, 'owner'), 'utf8')).toContain('token=new');
-  });
+  }, TEST_TIMEOUT);
 
   it('control: with no supervisor starting, the stale lock is taken away', async () => {
     const lock = path.join(base, 'supervisor.lock');
@@ -753,5 +785,5 @@ describe.skipIf(!HAS_TOOLS)('deadline-guard.sh and a supervisor starting at the 
     const res = await guard();
     expect(res.status, res.stderr).toBe(0);
     expect(fs.existsSync(lock)).toBe(false);
-  });
+  }, TEST_TIMEOUT);
 });

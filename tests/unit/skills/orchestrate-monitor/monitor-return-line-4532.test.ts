@@ -30,6 +30,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { fileMark, runWithProgress } from '@tests/helpers/progress-wait';
+import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 
 const MONITOR = path.join(process.cwd(), '.claude/skills/orchestrate-monitor/scripts/monitor.sh');
 const LIB = path.join(process.cwd(), '.claude/skills/orchestrate-monitor/scripts/monitor-lib.sh');
@@ -213,14 +214,14 @@ describe('the monitor names the ending of every CLI (Issue #4532, 3 × 3)', () =
       expect(reported[0]).toContain(line);
       expect(reported[0]).toMatch(new RegExp(`return line ${shape}`));
     }
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
   it.each(TOOLS)('on %s: a permission prompt is reported as PROMPT (#4532 review P2-1)', async (tool) => {
     const run = await runLoop(promptFrame(tool), 2, { args: ['--no-auto-approve'] });
     expect(jsonPolls(run)).toHaveLength(2);
     // The hold is the visible report (auto-approve would be silent, by design).
     expect(run.stdout).toContain('PROMPT held, no Enter sent');
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
   it.each(TOOLS)('on %s: IMPL_COMPLETED is reported as SHAPE_OUTSIDE, never as a return line', async (tool) => {
     const run = await runLoop(frame(tool, ['done', 'IMPL_COMPLETED']), 2);
@@ -230,13 +231,13 @@ describe('the monitor names the ending of every CLI (Issue #4532, 3 × 3)', () =
     // The shape-outside ending must never be dressed up as any of the three.
     expect(reportLines(run.stdout)).toHaveLength(1);
     expect(run.stdout).not.toMatch(/return line (DONE|WAIT|STOP)/);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
   it.each(TOOLS)('on %s: a turn that has not ended reports nothing (negative control)', async (tool) => {
     const run = await runLoop(frame(tool, ['still working on the tests']), 2);
     expect(jsonPolls(run)).toHaveLength(2);
     expect(reportLines(run.stdout)).toEqual([]);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
 
 describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1)', () => {
@@ -260,7 +261,7 @@ describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1
     const reported = reportLines(run.stdout);
     expect(reported).toHaveLength(1);
     expect(reported[0]).toContain(`DONE: #4527 ${HEAD} verify exit 0`);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
   it('a claude pane with no visible rows in --json is re-read with --pane too (#4532 review P1-1)', async () => {
     const payload = { ...frame('claude', []), content: '', realtimeSnippet: '  \n' };
@@ -269,12 +270,12 @@ describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1
     const run = await runLoop(payload, 1, { pane });
     expect(run.captureCalls).toEqual(['capture w1 --json', 'capture w1 --pane']);
     expect(reportLines(run.stdout)).toHaveLength(1);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
   it('Command Code is read from --pane even when --json carries the line (argv is pinned)', async () => {
     const run = await runLoop(frame('command-code', ['working…', ENDINGS.DONE]), 1);
     expect(run.captureCalls).toEqual(['capture w1 --json', 'capture w1 --pane']);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
   it('the goal text that NAMES the three shapes is not read as an ending', async () => {
     // The instruction itself is in the pane (the worker echoes its contract), and
@@ -284,7 +285,7 @@ describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1
     const run = await runLoop(frame('claude', [goalText]), 2);
     expect(jsonPolls(run)).toHaveLength(2);
     expect(reportLines(run.stdout)).toEqual([]);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
 
 describe('the DONE shape is one definition for the monitor and wait-verify (#4532 review P3-3)', () => {
@@ -296,5 +297,5 @@ describe('the DONE shape is one definition for the monitor and wait-verify (#453
 
     const short = await runLoop(frame('command-code', ['DONE: #4527 a verify exit 0']), 2);
     expect(reportLines(short.stdout)).toEqual([]);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
