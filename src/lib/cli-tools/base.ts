@@ -28,8 +28,10 @@ import { reportSessionStartFailure, reportStaleHookUrl } from './start-availabil
 import { asRetraction, enterSendLayer, isFenceRefusal } from '../session/terminal-fence';
 import { classifyOwnSendFenceOutcome } from '../session/send-fence-outcome';
 import { missingToolError } from './install-hints';
+import { locateLaunchExecutable, resolveLaunchExecutable } from './launch-executable';
 import { stripAnsi } from '../detection/ansi';
 import { getServerPort } from '../env';
+import { runWithLaunchCodexHome } from '../hooks/sources/codex/hooks-config';
 import { AGENT_EVENT_URL_ENV_VAR } from '../hooks/sources/launch-command';
 import { createLogger, type Logger } from '../logger';
 import { getErrorMessage } from '../errors';
@@ -196,8 +198,13 @@ export abstract class BaseCLITool implements ICLITool {
   /**
    * Check if CLI tool is installed
    * Uses 'which' command to check if the tool is available in PATH
+   *
+   * Under UAT isolation the answer is the lookup the launch line is written from
+   * (Issue #4939), so the check and the line cannot name two executables.
    */
   async isInstalled(): Promise<boolean> {
+    const located = locateLaunchExecutable(this.id, this.command);
+    if (located.kind === 'on-server-path') return located.path !== null;
     try {
       await execAsync(`which ${this.command}`, { timeout: 5000 });
       return true;
@@ -360,11 +367,12 @@ export abstract class BaseCLITool implements ICLITool {
     // launch's record and never a later launch's of the same instance.
     const startingToken = issueSessionStartingToken();
     try {
-      await runWithSessionStartingToken(startingToken, () =>
+      // Issue #4939: one CODEX_HOME for the whole launch, once an isolated one has checked it.
+      await runWithLaunchCodexHome(() => runWithSessionStartingToken(startingToken, () =>
         role === null
           ? this.launchSession(worktreeId, worktreePath, instanceId, model)
           : runWithLaunchRole(role, () => this.launchSessionWithRole(worktreeId, worktreePath, instanceId, model))
-      );
+      ));
     } catch (error: unknown) {
       // Issue #2429: a launch that threw is reported as a failed start and as
       // nothing else. The mark is dropped rather than left behind so a later,
@@ -404,7 +412,8 @@ export abstract class BaseCLITool implements ICLITool {
    * The file is prepared before the driver creates a pane, so a refusal leaves no
    * empty pane behind for a later send to read as a running agent. A refusal does
    * not stop a reconnect: a process already there keeps the role it started with,
-   * and the driver's reuse branch builds no launch line.
+   * and the driver's reuse branch builds no launch line. Issue #4939: a home the
+   * launch may not use is refused by the same gate, before the file is written.
    */
   private async launchSessionWithRole(
     worktreeId: string,
@@ -850,13 +859,16 @@ export abstract class BaseCLITool implements ICLITool {
    * executable its launch line then names, so there the check and the line come
    * from one measurement.
    *
+   * @returns Under UAT isolation (Issue #4939) the path that was found, which the
+   *   launch hands to `confirmedLaunchExecutable`; else null, and the name is typed
    * @throws SessionStartUnavailableError when {@link isInstalled} answers false
+   * @throws {UatIsolationLaunchRefusedError} The same, under UAT isolation
    */
-  protected async requireInstalled(): Promise<void> {
-    const available = await this.isInstalled();
-    if (!available) {
-      throw missingToolError(this);
-    }
+  protected async requireInstalled(): Promise<string | null> {
+    const located = locateLaunchExecutable(this.id, this.command);
+    if (located.kind === 'on-server-path') return resolveLaunchExecutable(this.id, this.command, located);
+    if (await this.isInstalled()) return null;
+    throw missingToolError(this);
   }
 
   /**
