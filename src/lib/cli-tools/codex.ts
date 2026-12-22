@@ -4,6 +4,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -33,10 +34,11 @@ import {
   releaseAgentUpdateLock,
   type UpdatableAgentTool,
 } from '@/lib/updates';
+import { UatIsolationLaunchRefusedError } from '@/config/uat-isolation';
 import { createLogger } from '@/lib/logger';
 import { forgetLaunchAnswerSkip, newLaunchAnswerSkips, noteLaunchAnswerSkipped, type LaunchAnswerSkips } from './launch-answer-skips';
 import { CODEX_CLI_TOOL_ID } from '@/lib/hooks/sources';
-import { shouldTrustCodexHooks } from '@/lib/hooks/sources/codex/hooks-config';
+import { confirmLaunchCodexHome, shouldTrustCodexHooks } from '@/lib/hooks/sources/codex/hooks-config';
 import {
   beginAgentSession,
   buildAgentLaunchCommandLine,
@@ -267,7 +269,7 @@ export class CodexTool extends BaseCLITool {
    */
   protected async launchSession(worktreeId: string, worktreePath: string, instanceId?: string): Promise<void> {
     // Check if Codex is installed
-    await this.requireInstalled();
+    const checked = await this.requireInstalled();
 
     // Issue #2070: this branch used to return unconditionally, and that is
     // the second half of the reported bug. codex's own "1. Update now"
@@ -283,6 +285,11 @@ export class CodexTool extends BaseCLITool {
       relaunchAction: 'codex-session-relaunch',
     });
     if (live) return;
+
+    // Issue #4939: before any codex process, the `--help` probe included.
+    confirmLaunchCodexHome();
+    // Issue #4939: under UAT isolation, the path the install check found, and no other.
+    const executablePath = confirmedLaunchExecutable(this.id, this.command, checked);
 
     // Issue #1760: everything the previous codex process reported through this
     // (worktreeId, instanceId) belongs to a session that no longer exists, and
@@ -313,7 +320,7 @@ export class CodexTool extends BaseCLITool {
       // not leave an empty pane that `isRunning()` reports as a started codex.
       const launchCommand = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: CODEX_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
 
@@ -333,6 +340,9 @@ export class CodexTool extends BaseCLITool {
       // process, and events the dead one filed under this key must not be read
       // as the new one's.
       const relaunchIntoSamePane = async (): Promise<void> => {
+        // Issue #4939: a new process, so what the first one was checked for is checked again.
+        confirmLaunchCodexHome();
+        confirmedLaunchExecutable(this.id, this.command, checked);
         beginAgentSession({ worktreeId, cliToolId: CODEX_CLI_TOOL_ID, instanceId });
         // Issue #3981: one writer's turn, as the first launch line below.
         await this.typeLaunchLines(sessionName, [withLaunchScreenCleared(launchCommand)]);
@@ -360,6 +370,8 @@ export class CodexTool extends BaseCLITool {
       logger.info('started-codex-session');
     } catch (error: unknown) {
       rethrowFenceRefusal(error);
+      // Issue #4939: a launch refused under UAT isolation is thrown as the refusal it is.
+      if (error instanceof UatIsolationLaunchRefusedError) throw error;
       const errorMessage = getErrorMessage(error);
       throw new Error(`Failed to start Codex session: ${errorMessage}`);
     }
@@ -753,6 +765,8 @@ export class CodexTool extends BaseCLITool {
       } catch (error: unknown) {
         rethrowFenceRefusal(error);
         // Capture may fail during initialization - continue polling
+        // Issue #4939: but not past a refused relaunch, which ends the launch.
+        if (error instanceof UatIsolationLaunchRefusedError) throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, CODEX_POLL_INTERVAL_MS));
       }

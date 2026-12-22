@@ -13,6 +13,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { confirmedLaunchExecutable } from './launch-executable';
 import { isFenceRefusal, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -263,13 +264,13 @@ export function readAntigravityRoleFrame(output: string): AntigravityRoleFrame {
 const AGY_VERSION_TIMEOUT_MS = 5000;
 const AGY_VERSION_MAX_BYTES = 256;
 
-type AgyVersionReader = () => Promise<string | null>;
+type AgyVersionReader = (executable: string) => Promise<string | null>;
 
-function readAgyVersionFromProcess(): Promise<string | null> {
+function readAgyVersionFromProcess(executable: string): Promise<string | null> {
   return new Promise((resolve) => {
     try {
       execFile(
-        'agy',
+        executable,
         ['--version'],
         { timeout: AGY_VERSION_TIMEOUT_MS, maxBuffer: AGY_VERSION_MAX_BYTES },
         (error, stdout) => resolve(error ? null : String(stdout).trim())
@@ -287,10 +288,10 @@ export function setAgyVersionReaderForTest(reader: AgyVersionReader | null): voi
   agyVersionReader = reader;
 }
 
-async function readAgyVersion(): Promise<string | null> {
-  if (agyVersionReader !== null) return agyVersionReader().catch(() => null);
+async function readAgyVersion(executable: string): Promise<string | null> {
+  if (agyVersionReader !== null) return agyVersionReader(executable).catch(() => null);
   if (isUnderTest()) return null;
-  return readAgyVersionFromProcess();
+  return readAgyVersionFromProcess(executable);
 }
 
 /** `agy agent`'s limits (Issue #4385 D3): SIGKILL after 10 s, 64 KiB of stdout, 4 KiB of stderr read. */
@@ -420,7 +421,7 @@ export class AntigravityTool extends BaseCLITool {
     // Issue #4452: the user aimed at antigravity, so its version may be read from now on.
     noteAntigravityUse();
     // Check if agy is installed
-    await this.requireInstalled();
+    const checked = await this.requireInstalled();
 
     const { sessionName, exists, live } = await this.resolveLaunchPane(worktreeId, worktreePath, instanceId, {
       logger,
@@ -428,6 +429,9 @@ export class AntigravityTool extends BaseCLITool {
       relaunchAction: 'antigravity-session-relaunch',
     });
     if (live) return;
+
+    // Issue #4939: under UAT isolation, the path the install check found, and no other.
+    const executablePath = confirmedLaunchExecutable(this.id, this.command, checked);
 
     // Issue #4385 D3: before a new process with a role, ask agy whether it lists
     // the agent (agy's TUI runs on its default agent otherwise). The process
@@ -437,12 +441,14 @@ export class AntigravityTool extends BaseCLITool {
     // `checkLaunchRoleAgentListed`; a launch without a role returns there at once.
     await checkLaunchRoleAgentListed(async () => {
       const target = { worktreeId, cliToolId: ANTIGRAVITY_CLI_TOOL_ID, instanceId };
-      const options: AgyAgentListOptions = { command: this.command, cwd: worktreePath, env: await agyAgentListEnv(target) };
+      const options: AgyAgentListOptions = { command: executablePath, cwd: worktreePath, env: await agyAgentListEnv(target) };
       if (agyAgentLister !== null) return agyAgentLister(options);
       // No test starts agy: one that launches with a role says what agy lists.
       if (isUnderTest()) return { kind: 'failed', why: 'agy is not run in a test' };
       return runAgyAgentList(options);
     });
+    // Issue #4939: the listing can take seconds; the file it ran is still the one to start.
+    confirmedLaunchExecutable(this.id, this.command, checked);
 
     // Issue #1762: fence this instance's structured events off from the process
     // that used to hold the same (worktree, tool, instance) key. Creation path
@@ -469,7 +475,7 @@ export class AntigravityTool extends BaseCLITool {
       // produce makes the plan throw.
       const base = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: ANTIGRAVITY_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
       const launchCommand = model ? `${base} --model ${shellSingleQuote(model)}` : base;
@@ -910,6 +916,22 @@ export class AntigravityTool extends BaseCLITool {
     return this.refusalOf(view.refusal?.cause ?? 'grace-expired', view, view.refusal?.toolName ?? null, view.refusal?.listProblem ?? null);
   }
 
+  /**
+   * agy's version, asked of the executable the refused session's own launch started
+   * (Issue #4939). Under UAT isolation a session with no launch on record here (its pane
+   * outlived a server restart) is not asked: its agy is not known, and the one on `PATH`
+   * may be another.
+   */
+  private async readVersion(view: RoleApplicationView | null): Promise<string | null> {
+    let executable: string;
+    try {
+      executable = confirmedLaunchExecutable(this.id, this.command, view?.executable ?? null);
+    } catch {
+      return null;
+    }
+    return readAgyVersion(executable);
+  }
+
   /** The refusal's words, with agy's version read only now (D2). */
   private async refusalOf(
     cause: AntigravityRoleCause,
@@ -917,7 +939,7 @@ export class AntigravityTool extends BaseCLITool {
     toolName: string | null = null,
     listProblem: string | null = null
   ): Promise<RoleLaunchRefusedError> {
-    const runningVersion = await readAgyVersion();
+    const runningVersion = await this.readVersion(view);
     logger.warn('antigravity-role-not-confirmed', { cause, ...(toolName !== null ? { toolName } : {}) });
     return antigravityRoleRefusal({
       cause,
