@@ -478,12 +478,12 @@ describe('[#4939] the other roads to the same executable', () => {
     expect(uses('command-code.ts')).toEqual(['const executablePath = resolveLaunchExecutable(this.id, this.command);']);
     expect(uses('gemini.ts')).toEqual(['const executablePath = resolveLaunchExecutable(this.id, this.command);']);
     expect(uses('copilot.ts')).toEqual([
-      "return resolved.source === 'path' ? resolveLaunchExecutable(this.id, this.command, resolved.path) : COPILOT_LAUNCH_COMMAND;",
+      'return resolveLaunchExecutable(this.id, this.command, resolved.path);',
     ]);
     expect(uses('base.ts')).toEqual([
       'const located = locateLaunchExecutable(this.id, this.command);',
       'await execAsync(`which ${this.command}`, { timeout: 5000 });',
-      'if (!available) resolveLaunchExecutable(this.id, this.command);',
+      'resolveLaunchExecutable(this.id, this.command);',
     ]);
     const resolver = read('launch-executable.ts');
     expect(resolver.split('isUatIsolationEnabled()').length - 1).toBe(1);

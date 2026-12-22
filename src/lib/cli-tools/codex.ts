@@ -4,6 +4,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { resolveLaunchExecutable } from './launch-executable';
 import { rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -36,7 +37,7 @@ import {
 import { createLogger } from '@/lib/logger';
 import { forgetLaunchAnswerSkip, newLaunchAnswerSkips, noteLaunchAnswerSkipped, type LaunchAnswerSkips } from './launch-answer-skips';
 import { CODEX_CLI_TOOL_ID } from '@/lib/hooks/sources';
-import { shouldTrustCodexHooks } from '@/lib/hooks/sources/codex/hooks-config';
+import { assertCodexHomeIsNotTheAccounts, shouldTrustCodexHooks } from '@/lib/hooks/sources/codex/hooks-config';
 import {
   beginAgentSession,
   buildAgentLaunchCommandLine,
@@ -284,6 +285,11 @@ export class CodexTool extends BaseCLITool {
     });
     if (live) return;
 
+    // Issue #4939: before any codex process, the `--help` probe included.
+    assertCodexHomeIsNotTheAccounts();
+    // Issue #4939: under UAT isolation, the absolute path on the server's PATH.
+    const executablePath = resolveLaunchExecutable(this.id, this.command);
+
     // Issue #1760: everything the previous codex process reported through this
     // (worktreeId, instanceId) belongs to a session that no longer exists, and
     // the key is reused verbatim by the one about to be created. Without this
@@ -313,7 +319,7 @@ export class CodexTool extends BaseCLITool {
       // not leave an empty pane that `isRunning()` reports as a started codex.
       const launchCommand = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: CODEX_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
 

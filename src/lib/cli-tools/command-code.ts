@@ -36,6 +36,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { resolveLaunchExecutable } from './launch-executable';
 import { rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import type { NavigationKeySpec } from '@/types/cli-tool-contracts';
@@ -274,6 +275,9 @@ export class CommandCodeTool extends BaseCLITool {
     });
     if (live) return;
 
+    // Issue #4939: under UAT isolation, the absolute path on the server's PATH.
+    const executablePath = resolveLaunchExecutable(this.id, this.command);
+
     // Issue #2251, seam S8: fence this instance's structured events off from the
     // process that used to hold the same (worktree, tool, instance) key. On the
     // creation path and on #2070's relaunch path — the reuse branch above has
@@ -298,7 +302,7 @@ export class CommandCodeTool extends BaseCLITool {
       // wait below stays outside it.
       const launchCommand = buildCommandCodeLaunchCommand({
         target: { worktreeId, cliToolId: COMMAND_CODE_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
       await this.typeLaunchLines(sessionName, [withLaunchScreenCleared(launchCommand)]);

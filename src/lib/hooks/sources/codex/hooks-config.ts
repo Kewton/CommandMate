@@ -84,9 +84,9 @@
  */
 
 import { spawnSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { homedir } from 'os';
-import { dirname, join } from 'path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'fs';
+import os, { homedir } from 'os';
+import { basename, dirname, join, resolve } from 'path';
 import { resolveSafeAbsoluteDirectory } from '@/config/safe-directory';
 import { isVirtualFilesystemPath } from '@/config/system-directories';
 import {
@@ -475,6 +475,56 @@ export function getCodexHome(options: CodexHookOptions = {}): string {
     return resolveSafeAbsoluteDirectory(options.codexHome, fallback, 'CodexHookOptions.codexHome');
   }
   return resolveSafeAbsoluteDirectory(process.env[CODEX_HOME_ENV_VAR], fallback, CODEX_HOME_ENV_VAR);
+}
+
+/** More links than a real path has; past it the target is taken as it is written. */
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Where `target` is once every symlink is followed, whether or not it exists yet:
+ * the part that does not exist is appended to its nearest existing ancestor, and a
+ * dangling link counts as the place it points to.
+ */
+function followSymlinks(target: string, hops = 0): string {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    // Not there (yet), or a link to something that is not.
+  }
+  try {
+    if (hops < MAX_SYMLINK_HOPS && lstatSync(target).isSymbolicLink()) {
+      return followSymlinks(resolve(dirname(target), readlinkSync(target)), hops + 1);
+    }
+  } catch {
+    // No entry at all: judged by its parent below.
+  }
+  const parent = dirname(target);
+  return parent === target ? target : join(followSymlinks(parent, hops), basename(target));
+}
+
+/**
+ * Under UAT isolation, refuse a codex launch whose home is the account's own
+ * `~/.codex` (Issue #4939): the login, history and trust of the person (or of the
+ * dedicated user) whose account runs this server. A no-op outside isolation.
+ *
+ * "The account's" is the account database's home, not `$HOME`, which a UAT may have
+ * moved while `CODEX_HOME` still names the real one.
+ *
+ * Called by the driver and not by {@link buildCodexLaunchPlan}, because it has to
+ * come before every codex process and is about launching, not about the hooks file.
+ *
+ * @throws {UatIsolationLaunchRefusedError}
+ */
+export function assertCodexHomeIsNotTheAccounts(): void {
+  if (!isUatIsolationEnabled()) return;
+  const configured = getCodexHome();
+  const accounts = join(os.userInfo().homedir, '.codex');
+  if (followSymlinks(configured) !== followSymlinks(accounts)) return;
+  throw new UatIsolationLaunchRefusedError(
+    CODEX_CLI_TOOL_ID,
+    `its ${CODEX_HOME_ENV_VAR} (${configured}) is the codex home of the user who runs this server (${accounts})`,
+    `Set ${CODEX_HOME_ENV_VAR} to a directory made for this UAT before starting the server.`
+  );
 }
 
 /** Absolute path of the hooks file codex reads. */

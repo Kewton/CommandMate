@@ -13,6 +13,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { resolveLaunchExecutable } from './launch-executable';
 import { isFenceRefusal, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -429,6 +430,9 @@ export class AntigravityTool extends BaseCLITool {
     });
     if (live) return;
 
+    // Issue #4939: under UAT isolation, the absolute path on the server's PATH.
+    const executablePath = resolveLaunchExecutable(this.id, this.command);
+
     // Issue #4385 D3: before a new process with a role, ask agy whether it lists
     // the agent (agy's TUI runs on its default agent otherwise). The process
     // starts either way; a generation whose agent was not seen listed can never
@@ -437,7 +441,7 @@ export class AntigravityTool extends BaseCLITool {
     // `checkLaunchRoleAgentListed`; a launch without a role returns there at once.
     await checkLaunchRoleAgentListed(async () => {
       const target = { worktreeId, cliToolId: ANTIGRAVITY_CLI_TOOL_ID, instanceId };
-      const options: AgyAgentListOptions = { command: this.command, cwd: worktreePath, env: await agyAgentListEnv(target) };
+      const options: AgyAgentListOptions = { command: executablePath, cwd: worktreePath, env: await agyAgentListEnv(target) };
       if (agyAgentLister !== null) return agyAgentLister(options);
       // No test starts agy: one that launches with a role says what agy lists.
       if (isUnderTest()) return { kind: 'failed', why: 'agy is not run in a test' };
@@ -469,7 +473,7 @@ export class AntigravityTool extends BaseCLITool {
       // produce makes the plan throw.
       const base = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: ANTIGRAVITY_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
       const launchCommand = model ? `${base} --model ${shellSingleQuote(model)}` : base;

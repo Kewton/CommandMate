@@ -28,6 +28,7 @@ import { reportSessionStartFailure, reportStaleHookUrl } from './start-availabil
 import { asRetraction, enterSendLayer, isFenceRefusal } from '../session/terminal-fence';
 import { classifyOwnSendFenceOutcome } from '../session/send-fence-outcome';
 import { missingToolError } from './install-hints';
+import { locateLaunchExecutable, resolveLaunchExecutable } from './launch-executable';
 import { stripAnsi } from '../detection/ansi';
 import { getServerPort } from '../env';
 import { AGENT_EVENT_URL_ENV_VAR } from '../hooks/sources/launch-command';
@@ -196,8 +197,13 @@ export abstract class BaseCLITool implements ICLITool {
   /**
    * Check if CLI tool is installed
    * Uses 'which' command to check if the tool is available in PATH
+   *
+   * Under UAT isolation the answer is the lookup the launch line is written from
+   * (Issue #4939), so the check and the line cannot name two executables.
    */
   async isInstalled(): Promise<boolean> {
+    const located = locateLaunchExecutable(this.id, this.command);
+    if (located.kind === 'on-server-path') return located.path !== null;
     try {
       await execAsync(`which ${this.command}`, { timeout: 5000 });
       return true;
@@ -851,12 +857,13 @@ export abstract class BaseCLITool implements ICLITool {
    * from one measurement.
    *
    * @throws SessionStartUnavailableError when {@link isInstalled} answers false
+   * @throws {UatIsolationLaunchRefusedError} The same, under UAT isolation (Issue #4939)
    */
   protected async requireInstalled(): Promise<void> {
-    const available = await this.isInstalled();
-    if (!available) {
-      throw missingToolError(this);
-    }
+    if (await this.isInstalled()) return;
+    // Issue #4939: an isolated launch is refused for its PATH, not with an install hint.
+    resolveLaunchExecutable(this.id, this.command);
+    throw missingToolError(this);
   }
 
   /**

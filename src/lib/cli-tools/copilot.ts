@@ -17,6 +17,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { resolveLaunchExecutable } from './launch-executable';
 import { enterSendLayer, rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -451,9 +452,13 @@ export class CopilotTool extends BaseCLITool {
    * downloaded for itself: it is not on PATH by design, and gh prefers PATH, so
    * gh runs exactly the file that was probed. Because the probe already proved
    * that file exists, this branch cannot trigger gh's download either.
+   *
+   * Under UAT isolation a copilot on `PATH` is named by the path that was probed
+   * (Issue #4939); the `gh copilot` branch is the same in every mode.
    */
   private launchExecutable(resolved: CopilotExecutable): string {
-    return resolved.source === 'path' ? this.command : COPILOT_LAUNCH_COMMAND;
+    if (resolved.source !== 'path') return COPILOT_LAUNCH_COMMAND;
+    return resolveLaunchExecutable(this.id, this.command, resolved.path);
   }
 
   /**

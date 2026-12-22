@@ -9,6 +9,7 @@
  */
 
 import { BaseCLITool } from './base';
+import { resolveLaunchExecutable } from './launch-executable';
 import { rethrowFenceRefusal } from '../session/terminal-fence';
 import type { CLIToolType } from './types';
 import {
@@ -129,6 +130,9 @@ export class GeminiTool extends BaseCLITool {
     });
     if (live) return;
 
+    // Issue #4939: under UAT isolation, the absolute path on the server's PATH.
+    const executablePath = resolveLaunchExecutable(this.id, this.command);
+
     // Issue #1762: fence this instance's structured events off from the process
     // that used to hold the same (worktree, tool, instance) key. On the creation
     // path only — the reuse branch above has already returned — and before the
@@ -164,7 +168,7 @@ export class GeminiTool extends BaseCLITool {
       // config that cannot be written costs the events and nothing else.
       const launchCommand = buildAgentLaunchCommandLine({
         target: { worktreeId, cliToolId: GEMINI_CLI_TOOL_ID, instanceId },
-        executablePath: this.command,
+        executablePath,
         worktreePath,
       });
       // Issue #3776: from the launch line to the end of `waitForReady`, the
