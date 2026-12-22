@@ -76,8 +76,8 @@ export interface CodexTurnQuery extends CodexTurnPending {
 export interface CodexTurnReading {
   readonly answer: CodexTurnAnswer;
   /**
-   * The last turn of the record, and the earliest it can have begun: its first start,
-   * cut to the second where codex says one. Epoch ms. Null when unseen, and for `no_record`.
+   * The last turn of the record, and the earliest it can have begun: the `started_at` of
+   * its first start, in epoch ms. Null when unseen or not said, and for `no_record`.
    */
   readonly turnId: string | null;
   readonly startedAt: number | null;
@@ -90,7 +90,7 @@ interface TurnMark {
   readonly turnId: string | null;
   /** `root_turn_id`, on a start. */
   readonly rootTurnId: string | null;
-  /** When it was written; for a start, no later than when the turn began. */
+  /** On a start: the earliest the turn can have begun; null when the record gives no evidence of it. */
   readonly at: number | null;
 }
 
@@ -126,16 +126,18 @@ function readMark(line: string): TurnMark | null {
   const kind = MARK_KINDS.get(readStringField(record.payload, 'type') ?? '');
   if (kind === undefined) return null;
   const written = Date.parse(readStringField(record, 'timestamp') ?? '');
-  // A copied start is stamped when it was copied; `started_at` is not, but is cut to the
-  // second. So the earliest it can have been: "began after the send" is then certain, and
-  // a turn that began in the second of the send leaves the send to wait its 60 s.
+  // A record without evidence moves nothing on. A copied start is stamped when it was
+  // copied, so when it was written is no evidence of when it began; only `started_at` is,
+  // and not one later than the line that says it. It is cut to the second: the earliest
+  // the turn can have begun, so "began after the send" is then certain, and a turn that
+  // began in the second of the send leaves the send to wait its 60 s.
   const startedAt = record.payload.started_at;
-  const at = kind === 'start' && typeof startedAt === 'number' ? Math.min(written, startedAt * 1000) : written;
+  const at = typeof startedAt === 'number' && startedAt * 1000 <= written ? startedAt * 1000 : null;
   return {
     kind,
     turnId: readStringField(record.payload, 'turn_id'),
     rootTurnId: kind === 'start' ? readStringField(record.payload, 'root_turn_id') : null,
-    at: Number.isNaN(at) ? null : at,
+    at: kind === 'start' ? at : null,
   };
 }
 
@@ -235,7 +237,7 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
     const ids = [turnId, marks.whole && rootTurnId !== null && !startedAt.has(rootTurnId) ? rootTurnId : null];
     return ids.some((id) => id !== null && (lastEnd.get(id) ?? -1) > index);
   };
-  /** Some turn that began after `at` has ended. */
+  /** Some turn known to have begun after `at` has ended. */
   const laterTurnEnded = (at: number): boolean =>
     marks.marks.some(
       ({ kind, turnId }, index) =>
