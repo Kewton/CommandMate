@@ -14,6 +14,9 @@
  *     a wide step to CI: neither waited for, nor locked, nor run. A narrow one still runs here (#4265);
  *   - a HEAD that moved during a wait, a lock wait or a step ends the precheck: not exit 0, a reason said,
  *     no step started after it was seen, no cpu.heavy kept, and nothing recorded as `ok`;
+ *   - an `ok` is written only right after a look at HEAD: wherever HEAD moved between the last step and the
+ *     line, there is no line, a reason is said and the exit is 1. A failed or a held precheck needs no such
+ *     look: its line is written as ever, exit 1 / 3;
  *   - the inner wait counts another precheck by its vitest child, not by itself;
  *   - the inner wait ends at 5400 s, the budget of the lock wait, not before: the vitest steps are then
  *     `held`, not run, and the exit is 3.
@@ -113,4 +116,32 @@ export function budgetOracle(row: Record<string, unknown>): BudgetObservation {
     stepsRun: ['vitest related', 'vitest run'],
     waitedSec: row.sight === 'none' ? 0 : 5400,
   };
+}
+
+/** Where HEAD moves after the last step, in the order the precheck passes them. */
+export const RECORD_POINTS = [
+  'never',
+  'the last step ended',
+  'before the end manifest is taken',
+  'after the end manifest is taken',
+  'after its JSON is saved',
+  'after the result is put together',
+  'right before the line is written',
+] as const;
+export type RecordPoint = (typeof RECORD_POINTS)[number];
+export type PrecheckResult = 'ok' | 'fail' | 'held';
+
+export interface RecordObservation {
+  /** The `result` of the precheck line this run wrote; null for none. */
+  recorded: string | null;
+  exit: number;
+  saidHeadMoved: boolean;
+}
+
+export function recordOracle(row: Record<string, unknown>): RecordObservation {
+  const result = row.result as PrecheckResult;
+  if (result === 'fail') return { recorded: 'fail', exit: 1, saidHeadMoved: false };
+  if (result === 'held') return { recorded: 'skip', exit: 3, saidHeadMoved: false };
+  if (row.point === 'never') return { recorded: 'ok', exit: 0, saidHeadMoved: false };
+  return { recorded: null, exit: 1, saidHeadMoved: true };
 }

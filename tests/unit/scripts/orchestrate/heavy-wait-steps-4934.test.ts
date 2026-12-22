@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import * as precheckModule from '../../../../scripts/orchestrate/precheck.mjs';
@@ -35,13 +35,18 @@ import {
   type HeadMoveObservation,
   type HeavyStepsObservation,
   type OtherRun,
+  type PrecheckResult,
+  type RecordObservation,
+  type RecordPoint,
   type Related,
   type Sight,
   type StepEvent,
+  RECORD_POINTS,
   budgetOracle,
   headMoveOracle,
   heavyStepsOracle,
   peersOracle,
+  recordOracle,
 } from './heavy-wait-steps-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -57,6 +62,7 @@ beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-heavy-wait-steps-4934-'));
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -74,10 +80,17 @@ interface Hooks {
   on?: (event: StepEvent, events: StepEvent[]) => void;
   /** The step wait, given the shared clock; without it the inner steps use the recorded `waitHeavy`. */
   stepWait?: (clock: { now: () => number; sleep: (ms: number) => void }) => StepWait;
+  /** Whether cpu.heavy is given (default) or stays held for the whole budget. */
+  lockFree?: boolean;
+  /** Called with each line a tool logs, and before each time it is told. */
+  onLog?: (line: string) => void;
+  onNow?: () => void;
+  /** merge-train only (its git is real): HEAD of the train's own tree, once it has moved. */
+  headOfTrain?: () => string | null;
 }
 
 /** The fakes every caller is given, and what they saw. */
-function recorder({ changelog = 1, on, stepWait }: Hooks = {}) {
+function recorder({ changelog = 1, on, stepWait, lockFree = true, onLog, onNow }: Hooks = {}) {
   const events: StepEvent[] = [];
   const errors: string[] = [];
   let clock = T0;
@@ -105,17 +118,20 @@ function recorder({ changelog = 1, on, stepWait }: Hooks = {}) {
       acquireHeavyLock: () => {
         record('lock');
         return {
-          acquired: true,
+          acquired: lockFree,
           waitedMs: 0,
-          heldBy: null,
+          heldBy: lockFree ? null : 'pid 1 on elsewhere',
           release: () => {
             record('release');
           },
         };
       },
       sleep,
-      now: () => new Date(clock),
-      log: () => {},
+      now: () => {
+        onNow?.();
+        return new Date(clock);
+      },
+      log: (line: string) => onLog?.(line),
       error: (line: string) => {
         errors.push(line);
       },
@@ -261,7 +277,8 @@ function trainCall(related: Related, named: number, hooks: Hooks = {}) {
   const code = mergeTrainMain(['--run-dir', runDir, '--issues', issues, '--queue', String(issue), '--poll', '30'], {
     ...rec.deps,
     run: (command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
-      if (command === 'git') return realGit(args, opts);
+      const moved = args[0] === '-C' && args[1] !== repo && args.slice(2).join(' ') === 'rev-parse HEAD' ? hooks.headOfTrain?.() : null;
+      if (command === 'git') return moved ? ok(`${moved}\n`) : realGit(args, opts);
       return command === 'gh' ? gh(args) : rec.step(command, args);
     },
     random: () => '000001',
@@ -274,7 +291,7 @@ function trainCall(related: Related, named: number, hooks: Hooks = {}) {
     out: () => {},
   } as Parameters<typeof mergeTrainMain>[1]);
   if (g(repo, 'ls-remote', 'origin', 'refs/heads/train/*') !== '') throw new Error('merge-train pushed: its precheck was not to pass');
-  return { code, events: rec.events, runDir: path.join(runDir, 'train'), issues };
+  return { code, events: rec.events, errors: rec.errors, runDir: path.join(runDir, 'train'), issues };
 }
 
 function trainRun(related: Related, named: number): HeavyStepsObservation {
@@ -305,6 +322,11 @@ defineTableTest<HeavyStepsObservation>({
 });
 
 const VITEST_STEPS: StepEvent[] = ['vitest related', 'vitest run'];
+/** The precheck lines this run wrote, not the ones the row's work was recorded with (they have no `key=`). */
+const writtenPrechecks = (runDir: string, issues: string): { result: string }[] =>
+  readRecords(runDir, issues).records.filter(
+    (rec: { stage: string; note?: string }) => rec.stage === 'precheck' && /(^| )key=/.test(rec.note ?? '')
+  );
 const stepsRunOf = (events: StepEvent[]) => events.filter((e) => VITEST_STEPS.includes(e));
 
 /** The event at which HEAD moves: the last one of its kind before the step the move is named after. */
@@ -335,10 +357,7 @@ defineTableTest<HeadMoveObservation>({
         if (movesAt(move, event, events)) setHead(HEAD_B);
       },
     }));
-    const written = readRecords(r.runDir, r.issues).records.filter(
-      // The lines this run wrote, not the ones the row's work was recorded with (they have no `key=`).
-      (rec: { stage: string; note?: string }) => rec.stage === 'precheck' && /(^| )key=/.test(rec.note ?? '')
-    );
+    const written = writtenPrechecks(r.runDir, r.issues);
     return {
       exitZero: r.code === 0,
       okRecorded: written.some((rec: { result: string }) => rec.result === 'ok'),
@@ -440,4 +459,102 @@ it('merge-train: a vitest in sight for ever ends in held and exit 3 after 5400 s
   expect(waited.ms).toBe(5_400_000);
   expect(stepsRunOf(r.events)).toEqual([]);
   expect(parseNote(lastPrecheck(r.runDir, r.issues)?.note)).toMatchObject({ related: 'held', tests: 'held' });
+});
+
+/**
+ * Moves HEAD at one point after the last step. The points are read from what the precheck does on its way to
+ * the line — its log of the last step, the first read of the end manifest, the write of `<log>.env.json`, and
+ * the two times it asks for (the duration, once the note is put together, and the line's own `at`, last) —
+ * so they do not depend on where the product looks at HEAD.
+ */
+function moveAt(point: RecordPoint, move: () => void): Pick<Hooks, 'onLog' | 'onNow'> & { reached: () => boolean } {
+  const passed: RecordPoint[] = [];
+  let ended = false;
+  const pass = (at: RecordPoint) => {
+    if (!ended || passed.includes(at)) return;
+    passed.push(at);
+    if (at === point) move();
+  };
+  const readFile = fs.readFileSync;
+  vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    if (String(file).endsWith(path.join('.claude', 'settings.json'))) pass('before the end manifest is taken');
+    return (readFile as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.readFileSync);
+  const writeFile = fs.writeFileSync;
+  vi.spyOn(fs, 'writeFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    const isManifest = String(file).endsWith('.env.json');
+    if (isManifest) pass('after the end manifest is taken');
+    (writeFile as (...args: unknown[]) => void)(file, ...rest);
+    if (isManifest) pass('after its JSON is saved');
+  }) as typeof fs.writeFileSync);
+  return {
+    onLog: (line) => {
+      if (/^ {2}tests (ok|held|fail) /.test(line)) {
+        ended = true;
+        pass('the last step ended');
+      }
+    },
+    onNow: () => {
+      if (!passed.includes('after its JSON is saved')) return;
+      pass(passed.includes('after the result is put together') ? 'right before the line is written' : 'after the result is put together');
+    },
+    reached: () => point === 'never' || passed.includes(point),
+  };
+}
+
+defineTableTest<RecordObservation>({
+  name: 'an ok line is written only right after a look at HEAD (#4934, codex P1-2 again)',
+  axes: {
+    point: { values: RECORD_POINTS, neutral: 'never' },
+    result: { values: ['ok', 'fail', 'held'], neutral: 'ok' },
+    caller: {
+      values: ['alone', 'merge-pr', 'merge-pr-refresh', 'merge-train'],
+      neutral: 'alone',
+      alike: ['merge-pr', 'merge-pr-refresh', 'merge-train'].map((value) => ({ value, reason: 'the line is written by the precheck itself, whoever runs it' })),
+    },
+  },
+  exclude: [
+    {
+      when: (row) => row.caller === 'merge-train' && row.point === 'never' && row.result === 'ok',
+      reason: 'a train whose precheck passes goes on to its push and its CI, which this file does not play',
+    },
+  ],
+  oracle: recordOracle,
+  run: (row) => {
+    const result = row.result as PrecheckResult;
+    const caller = row.caller as Caller;
+    const outcome = { changelog: result === 'fail' ? 1 : 0, lockFree: result !== 'held' };
+    let reached = () => false;
+    let trainHead: string | null = null;
+    const hooksFor = (move: () => void): Hooks => {
+      const at = moveAt(row.point as RecordPoint, move);
+      reached = at.reached;
+      return { ...outcome, onLog: at.onLog, onNow: at.onNow };
+    };
+    const r =
+      caller === 'merge-train'
+        ? trainCall('narrow', 0, {
+            ...hooksFor(() => {
+              trainHead = HEAD_B;
+            }),
+            headOfTrain: () => trainHead,
+          })
+        : fakeCall(caller, 'narrow', 0, (setHead) => hooksFor(() => setHead(HEAD_B)));
+    if (!reached()) throw new Error(`HEAD was never moved: the precheck did not pass "${row.point}"`);
+    return {
+      recorded: writtenPrechecks(r.runDir, r.issues).at(-1)?.result ?? null,
+      exit: r.code,
+      saidHeadMoved: r.errors.some((line) => line.includes('HEAD moved')),
+    };
+  },
+});
+
+it('the run record is written in one place of precheck.mjs, and that function looks at HEAD itself first', () => {
+  const text = fs.readFileSync(path.resolve(__dirname, '../../../../scripts/orchestrate/precheck.mjs'), 'utf8');
+  const calls = [...text.matchAll(/(?<![\w$.])appendRecord\(/g)].map((m) => m.index);
+  expect(calls).toHaveLength(1);
+  // The top-level function around the call, from its first line to the call: not `main`, and the look is inside it.
+  const start = text.lastIndexOf('\nfunction ', calls[0]);
+  expect(start).toBeGreaterThan(text.lastIndexOf('\nexport function ', calls[0]));
+  expect(text.slice(start, calls[0])).toContain("'rev-parse', 'HEAD'");
 });
