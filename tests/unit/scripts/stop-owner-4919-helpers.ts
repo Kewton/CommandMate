@@ -54,6 +54,15 @@ const spec = JSON.parse(process.env.PROC_SPEC);
 setTimeout(() => process.exit(0), ${LIFE_MS});
 const ready = (more) => process.stdout.write(JSON.stringify({ pid: process.pid, ...more }) + '\\n');
 const server = net.createServer((socket) => socket.on('error', () => {}));
+if (spec.movesTo) {
+  const fs = require('node:fs');
+  const watch = setInterval(() => {
+    if (!fs.existsSync(spec.movesTo.cue)) return;
+    clearInterval(watch);
+    process.chdir(spec.movesTo.dir);
+    fs.writeFileSync(spec.movesTo.cue + '.done', '');
+  }, 5);
+}
 if (spec.ignoreTerm) process.on('SIGTERM', () => {});
 if (spec.exitAfterTermMs) {
   process.on('SIGTERM', () => {
@@ -61,13 +70,19 @@ if (spec.exitAfterTermMs) {
     setTimeout(() => process.exit(0), spec.exitAfterTermMs);
   });
 }
-if (spec.child) {
+const begin = (one, then) => {
   const child = spawn(process.execPath, [__filename], {
-    cwd: spec.child.cwd,
-    env: { ...process.env, PROC_SPEC: JSON.stringify(spec.child) },
+    cwd: one.cwd,
+    env: { ...process.env, PROC_SPEC: JSON.stringify(one) },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
-  child.stdout.once('data', (text) => ready({ child: JSON.parse(text) }));
+  child.stdout.once('data', (text) => then(JSON.parse(text)));
+  return child;
+};
+if (spec.child) {
+  const child = begin(spec.child, (answer) =>
+    spec.sibling ? begin(spec.sibling, (sibling) => ready({ child: answer, sibling })) : ready({ child: answer }));
+  if (spec.endsWithChild) child.once('exit', () => process.exit(0));
 } else if (spec.takes) {
   // Binds the port as soon as its holder lets go.
   server.on('error', () => setTimeout(() => server.listen(spec.takes, '127.0.0.1'), 5));
@@ -104,8 +119,25 @@ fenced_kill() {
 }
 `;
 
-/** Real answers, except that the directory of the PIDs in UNREADABLE cannot be read. */
+/**
+ * Real answers, except that the directory of the PIDs in UNREADABLE cannot be read, and that a look at the
+ * ports fails as FAIL_PORTS says, `<which look>/<how>`. The looks are `port`, who listens on the port (from the
+ * FAIL_FROM-th time on), and `ports`, which ports a process has; `silent` fails without a word.
+ */
 const LSOF = `#!/bin/bash
+fail() {
+  [ "\${FAIL_PORTS#*/}" = silent ] && exit 2
+  echo 'lsof: cannot read the kernel tables' >&2
+  exit 1
+}
+case " $* " in
+  *" -iTCP:"*)
+    if [ "\${FAIL_PORTS%%/*}" = port ]; then
+      echo look >> "$FENCE_DIR/looks"
+      [ "$(grep -c look "$FENCE_DIR/looks")" -lt "\${FAIL_FROM:-1}" ] || fail
+    fi ;;
+  *" -iTCP "*) [ "\${FAIL_PORTS%%/*}" != ports ] || fail ;;
+esac
 case " $* " in
   *" -d cwd "*) ;;
   *)
@@ -123,6 +155,43 @@ case " $* " in
 esac
 exec lsof "$@"
 `;
+
+/** Real, but the SHOW_NUMBER-th time a command line is read, to be shown, ON_SHOW happens first. */
+const PS = `#!/bin/bash
+case " $* " in
+  *" command= "*)
+    echo shown >> "$FENCE_DIR/shown"
+    [ -z "$ON_SHOW" ] || [ "$(grep -c shown "$FENCE_DIR/shown")" != "\${SHOW_NUMBER:-1}" ] || eval "$ON_SHOW" ;;
+esac
+PATH=${SYSTEM_PATH}
+exec ps "$@"
+`;
+
+/**
+ * For a machine without lsof: `ss -l` has the listeners, `fuser` everyone with a socket on that local port.
+ * SS_LISTENER and SS_CLIENT are PIDs, told while they run; `hidden` is a listener whose PID ss does not tell.
+ */
+const SS = `#!/bin/bash
+[ -z "$SS_FAILS" ] || exit 1
+case " $* " in *H*) ;; *) echo 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process' ;; esac
+if [ "$SS_LISTENER" = hidden ]; then
+  echo "LISTEN 0 511 127.0.0.1:$CM_PORT 0.0.0.0:*"
+elif [ -n "$SS_LISTENER" ] && /bin/kill -0 "$SS_LISTENER" 2>/dev/null; then
+  echo "LISTEN 0 511 127.0.0.1:$CM_PORT 0.0.0.0:* users:((\\"node\\",pid=$SS_LISTENER,fd=18))"
+fi
+`;
+const FUSER = `#!/bin/bash
+for pid in $SS_LISTENER $SS_CLIENT; do
+  /bin/kill -0 "$pid" 2>/dev/null && printf ' %s' "$pid"
+done
+`;
+
+/** Makes the box a machine without lsof (for the ports; macOS has no other way to read a directory). */
+export function withoutLsof(box: Box): void {
+  mutate(box, 'lib/port-pids.sh', 'command -v lsof ', 'command -v lsof-is-not-here ');
+  executable(path.join(box.bin, 'ss'), SS);
+  executable(path.join(box.bin, 'fuser'), FUSER);
+}
 
 /** Linux reads /proc, which no program on PATH stands in front of. */
 const HIDE_CWD_JS = `
@@ -172,6 +241,46 @@ afterEach(async () => {
 
 const executable = (file: string, text: string): void => fs.writeFileSync(file, text, { mode: 0o755 });
 
+function installFence(root: string, bin: string, fence: string): void {
+  fs.writeFileSync(path.join(root, 'bash-env.sh'), `${FENCE}\nkill() { fenced_kill "$@"; }\n`);
+  for (const name of ['allowed', 'sent', 'blocked', 'calls']) fs.writeFileSync(path.join(fence, name), '');
+  executable(path.join(bin, 'kill'), `#!/bin/bash\n${FENCE}\nfenced_kill "$@"\n`);
+}
+
+const isForbidden = (port: number): boolean => !Number.isInteger(port) || port < 1 || FORBIDDEN_PORTS.includes(port);
+
+/**
+ * The same fence for the older tests that run a copy of the stop scripts (Issue #2488, Issue #2473).
+ * `sandbox` is their copy, and `sandbox/bin` must be first on PATH.
+ */
+export function fenceSandbox(sandbox: string): {
+  /** What to add, last, to the environment of a run. Throws for a port that a test may not use. */
+  env: (port: string | undefined, mayBeSignalled: readonly number[]) => Record<string, string>;
+  /** To call after the run: throws when a signal was held back. */
+  check: () => void;
+} {
+  const root = path.join(sandbox, 'fence');
+  for (const dir of [path.join(root, 'home'), path.join(root, 'tmp'), path.join(sandbox, 'bin')]) fs.mkdirSync(dir, { recursive: true });
+  installFence(root, path.join(sandbox, 'bin'), root);
+  return {
+    env(port, mayBeSignalled) {
+      if (isForbidden(Number(port ?? NaN))) throw new Error(`refusing to run a stop or a start for port ${String(port)}`);
+      fs.writeFileSync(path.join(root, 'allowed'), [...mayBeSignalled, ''].join('\n'));
+      return {
+        CM_PORT: String(port),
+        HOME: path.join(root, 'home'),
+        TMPDIR: path.join(root, 'tmp'),
+        BASH_ENV: path.join(root, 'bash-env.sh'),
+        FENCE_DIR: root,
+      };
+    },
+    check() {
+      const blocked = fs.readFileSync(path.join(root, 'blocked'), 'utf8').trim();
+      if (blocked !== '') throw new Error(`a signal was sent to a process that is not the test's: ${blocked}`);
+    },
+  };
+}
+
 export function makeBox(): Box {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'stop-owner-4919-')));
   roots.push(root);
@@ -193,10 +302,9 @@ export function makeBox(): Box {
   fs.writeFileSync(path.join(box.here, 'dist/server/server.js'), '// stub\n');
   fs.writeFileSync(path.join(root, 'proc.cjs'), PROC_JS);
   fs.writeFileSync(path.join(root, 'hide-cwd.cjs'), HIDE_CWD_JS);
-  fs.writeFileSync(path.join(root, 'bash-env.sh'), `${FENCE}\nkill() { fenced_kill "$@"; }\n`);
-  for (const name of ['allowed', 'sent', 'blocked', 'calls']) fs.writeFileSync(path.join(box.fence, name), '');
-  executable(path.join(box.bin, 'kill'), `#!/bin/bash\n${FENCE}\nfenced_kill "$@"\n`);
+  installFence(root, box.bin, box.fence);
   executable(path.join(box.bin, 'lsof'), LSOF);
+  executable(path.join(box.bin, 'ps'), PS);
   executable(path.join(box.bin, 'npm'), '#!/bin/bash\necho "npm $*" >> "$FENCE_DIR/calls"\n');
   // The fixed waits of the start and restart scripts, not the steps of 0.1 in which a stop waits.
   executable(path.join(box.bin, 'sleep'), '#!/bin/bash\ncase "$1" in [123]) set -- 0.1 ;; esac\nexec /bin/sleep "$1"\n');
@@ -218,6 +326,19 @@ export interface ProcSpec {
   /** On SIGTERM close the port at once, and exit this much later. */
   exitAfterTermMs?: number;
   child?: ProcSpec;
+  /** A second child, on the list as `sibling`. */
+  sibling?: ProcSpec;
+  /** Exit as soon as `child` does. */
+  endsWithChild?: boolean;
+  /** Go to `dir` when the file `cue` appears, and answer with `<cue>.done`. */
+  movesTo?: { cue: string; dir: string };
+}
+
+interface ProcAnswer {
+  pid: number;
+  port?: number;
+  child?: ProcAnswer;
+  sibling?: ProcAnswer;
 }
 
 /** Starts a process and puts it, and its child under `childName`, on the list of what may be signalled. */
@@ -230,9 +351,11 @@ export async function start(box: Box, name: string, spec: ProcSpec, childName = 
   });
   children.push(child);
   const [text] = (await once(child.stdout!, 'data')) as [Buffer];
-  const answer = JSON.parse(String(text)) as { pid: number; port?: number; child?: { pid: number; port?: number } };
+  const answer = JSON.parse(String(text)) as ProcAnswer;
   box.procs.set(name, answer.pid);
   if (answer.child) box.procs.set(childName, answer.child.pid);
+  if (answer.child?.child) box.procs.set('grandchild', answer.child.child.pid);
+  if (answer.sibling) box.procs.set('sibling', answer.sibling.pid);
   fs.writeFileSync(path.join(box.fence, 'allowed'), [...box.procs.values(), ''].join('\n'));
   return { pid: answer.pid, port: answer.port ?? answer.child?.port ?? 0 };
 }
@@ -297,7 +420,7 @@ export interface RunResult {
 /** The only way these tests run a script. `command` is given to bash in the box's checkout. */
 export async function runIn(box: Box, command: string, options: RunOptions): Promise<RunResult> {
   const { port, fakeListener } = options;
-  if (port === 'default' ? fakeListener === undefined : !Number.isInteger(port) || port < 1 || FORBIDDEN_PORTS.includes(port)) {
+  if (port === 'default' ? fakeListener === undefined : isForbidden(port)) {
     throw new Error(`refusing to run "${command}" for port ${String(port)}`);
   }
   if (options.env && ['PATH', 'BASH_ENV', 'FENCE_DIR', 'CM_PORT', 'MCBD_PORT', 'FAKE_LISTENERS'].some((key) => key in options.env!)) {

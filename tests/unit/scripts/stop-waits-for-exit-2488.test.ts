@@ -58,6 +58,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
+import { fenceSandbox } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -308,14 +309,18 @@ function makeSandbox(): string {
 
 type EnvOverride = Record<string, string | undefined>;
 
+/** Issue #4919: never for the port of a real server, and a signal reaches only the orphans of this file. */
 function runScript(sandbox: string, command: string, env: EnvOverride) {
+  const fence = fenceSandbox(sandbox);
+  const fenced = fence.env(env.CM_PORT, orphanPids);
   const result = spawnSync('bash', ['-c', command], {
     cwd: sandbox,
     encoding: 'utf8',
     timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-    env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env },
+    env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env, ...fenced },
   });
   assertSubprocessCompleted(result, command);
+  fence.check();
   return result;
 }
 
@@ -610,6 +615,37 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     await sleep(200);
     expect(client.exitCode).toBeNull();
     expect(client.signalCode).toBeNull();
+  });
+});
+
+describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
+  let sandbox: string;
+
+  beforeAll(() => {
+    sandbox = makeSandbox();
+    orphanCwd = sandbox;
+  });
+
+  afterAll(() => {
+    removeTempDir(sandbox);
+  });
+
+  it.each(['3000', '60301', undefined])('nothing runs for port %s', (port) => {
+    expect(() => runScript(sandbox, 'echo ran > ran', { CM_PORT: port })).toThrow(/refusing to run/);
+    expect(fs.existsSync(path.join(sandbox, 'ran'))).toBe(false);
+  });
+
+  it.each(['stop.sh', 'stop-server.sh'])('%s: a signal to a process that is not on the list is not sent, and is red', async (script) => {
+    const server = await startSlowListener(0);
+    const listed = orphanPids.splice(0);
+    try {
+      expect(() =>
+        runScript(sandbox, `bash scripts/${script}`, { CM_PORT: String(server.port), CM_STOP_GRACE_SECONDS: '1' })
+      ).toThrow(/not the test's/);
+      expect(alive(server.pid)).toBe(true);
+    } finally {
+      orphanPids.push(...listed);
+    }
   });
 });
 

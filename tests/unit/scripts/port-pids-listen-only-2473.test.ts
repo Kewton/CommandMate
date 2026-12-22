@@ -37,6 +37,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
+import { fenceSandbox } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const HELPER = path.join(REPO_ROOT, 'scripts/lib/port-pids.sh');
@@ -316,17 +317,41 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
       removeTempDir(dir);
     });
 
-    it.each(['stop.sh', 'stop-server.sh'])('%s', async (script) => {
-      const fixture = await startListenerWithClient(dir, sandbox);
-      expect(portOnlyPids(fixture.port)).toContain(fixture.clientPid);
-
+    /** Issue #4919: never for the port of a real server, and a signal reaches only `mayBeSignalled`. */
+    function runStop(script: string, port: string | undefined, mayBeSignalled: number[]) {
+      const fence = fenceSandbox(sandbox);
+      const fenced = fence.env(port, mayBeSignalled);
       const result = spawnSync('bash', [path.join(sandbox, 'scripts', script)], {
         cwd: sandbox,
         encoding: 'utf8',
         timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-        env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, CM_PORT: String(fixture.port) },
+        env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...fenced },
       });
       assertSubprocessCompleted(result, `bash ${script}`);
+      fence.check();
+      return result;
+    }
+
+    it.each(['3000', '60301', undefined])('Issue #4919: nothing runs for port %s', (port) => {
+      // A script that is not there: were it let through, it would still reach nothing.
+      expect(() => runStop('not-there.sh', port, [])).toThrow(/refusing to run/);
+    });
+
+    it.each(['stop.sh', 'stop-server.sh'])(
+      'Issue #4919: %s: a signal to a process that is not on the list is not sent, and is red',
+      async (script) => {
+        const fixture = await startListenerWithClient(dir, sandbox);
+        expect(() => runStop(script, String(fixture.port), [])).toThrow(/not the test's/);
+        expect(fixture.listener.exitCode).toBeNull();
+        expect(fixture.listener.signalCode).toBeNull();
+      }
+    );
+
+    it.each(['stop.sh', 'stop-server.sh'])('%s', async (script) => {
+      const fixture = await startListenerWithClient(dir, sandbox);
+      expect(portOnlyPids(fixture.port)).toContain(fixture.clientPid);
+
+      const result = runStop(script, String(fixture.port), [fixture.listenerPid, fixture.clientPid]);
       expect(result.status, result.stderr).toBe(0);
 
       // The target was named, by its command line, before it was signalled.
