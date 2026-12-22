@@ -13,15 +13,16 @@
  * - `CURRENT_EXTRA` — today's `/send` leaves it, and form C takes it away. Form C empties this list.
  * - `KNOWN_LIMIT` — the named exception to form C's promise. claude's wait for its composer ends
  *   with `Prompt detection timeout`, which is read as "may have been typed" although nothing was,
- *   so the brief and the relay of that send are used up as `unknown`. Same as today's `/send`.
+ *   so the brief, the relay and the ask of that send are used up as `unknown`. Same as today's `/send`.
  *   When #4950 is merged the brief's lines go away and claude's two lines of §2-12 (`attempts`
  *   +1, `last_outcome` "not_sent") take their place. §2-12 is already a row of §2, so adding
  *   them is not a new promise. #4950 のマージで relay の failed の行（ALLOWED の C）に置き換わる:
  *   the relay's `unknown` lines become claude's own `failed` line.
+ *   #4950 のマージで ask の not_sent の行（ALLOWED の D）に置き換わる: the same for `#4950 ask`.
  *
  * `dependsOn` names the issue that changes or takes away a line, besides form C. claude's
- * `CURRENT_EXTRA` lines need it as well as form C. claude's `relay …` and `ask claude` lines stay,
- * but are printed with `unknown` until then (`send_unknown` for the ask, `not_sent` afterwards).
+ * `CURRENT_EXTRA` lines need it as well as form C. claude's `relay …` lines stay,
+ * but are printed with `send_state="unknown"` until then.
  *
  * Adding an `ALLOWED` line for a write that is not in §2, or loosening an expectation, is a change
  * of the promise, not a fix of a test. A size and sha256 that move because the product's own hook
@@ -178,7 +179,6 @@ export const LEDGER = {
   'relay updated codex': { list: 'ALLOWED', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
   // D, `ask`: reserved before the launch, settled after the refusal.
   // 人 12-22 20:24、#4466 の約束の名指しの例外.
-  'ask claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" body_digest=<hash> send_state="send_unknown" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="pending" reason=null created_at=<time> updated_at=<time>' },
   'ask codex': { list: 'ALLOWED', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" body_digest=<hash> send_state="not_sent" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="unmatched" reason="not_sent" created_at=<time> updated_at=<time>' },
   // Nothing was typed, and the send is read as `unknown`. claude only. The size of the brief follows
   // its wording, which is not this ledger's subject.
@@ -190,6 +190,7 @@ export const LEDGER = {
   '#4950 brief state': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].state: "pending" -> "unknown" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
   '#4950 relay hold': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_relays["<id>"].hold_reason: null -> "send_unknown" (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
   '#4950 relay state': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_relays["<id>"].send_state: "awaiting" -> "unknown" (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  '#4950 ask': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" body_digest=<hash> send_state="send_unknown" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="pending" reason=null created_at=<time> updated_at=<time>' },
 } as const satisfies Record<string, LedgerEntry>;
 
 export type LedgerId = keyof typeof LEDGER;
@@ -352,7 +353,7 @@ const EXPECTED: Record<Stage, Record<Tool, Expected>> = {
     },
   },
   'ask, composer missing': {
-    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, 'ask claude': 1 } },
+    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, '#4950 ask': 1 } },
     codex: { ...CODEX_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, ...ANSWER_CODEX, 'ask codex': 1 } },
   },
 };
