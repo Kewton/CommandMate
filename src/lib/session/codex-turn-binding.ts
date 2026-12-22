@@ -58,12 +58,21 @@ interface SeatState {
 
 interface SeatMemory extends SeatState {
   /**
-   * The conversation the seat was in when this codex was launched. A hook naming it is
-   * a late one of the process before, until the conversation starts again (a resume).
-   * `promptAt`: when a prompt naming it was last left out.
+   * The conversations of the processes before this one, and when a prompt naming each was
+   * last left out. A hook naming one is a late one, until it starts again (a resume).
    */
-  retired: { readonly conversationId: string; promptAt: number | null } | null;
+  retired: Map<string, number | null>;
+  /** The conversations of this process. */
+  seen: Set<string>;
+  /** The turns whose prompt arrived: the same turn again is a copy. */
+  turns: Set<string>;
+  /** `retired` holds what the ledger knows, too. */
+  ledgerRead: boolean;
 }
+
+/** Conversations and turns remembered per seat; the ledger retains 20 rows of a seat. */
+const MAX_CONVERSATIONS = 20;
+const MAX_TURNS = 64;
 
 /** What is known of a seat. Fits `readCodexTurn`'s query. */
 export interface CodexTurnBinding extends Readonly<SeatState> {
@@ -92,7 +101,24 @@ function keyOf(seat: CodexTurnSeat): string {
   return buildCompositeKey(seat.worktreeId, CODEX_CLI_TOOL_ID, seat.instanceId);
 }
 
-const emptySeat = (): SeatMemory => ({ conversationId: null, prompt: null, stop: null, inputAt: null, retired: null });
+const emptySeat = (): SeatMemory => ({
+  conversationId: null,
+  prompt: null,
+  stop: null,
+  inputAt: null,
+  retired: new Map(),
+  seen: new Set(),
+  turns: new Set(),
+  ledgerRead: false,
+});
+
+/** Drop the oldest entries over `max`. */
+function trim(entries: Map<string, unknown> | Set<string>, max: number): void {
+  for (const key of entries.keys()) {
+    if (entries.size <= max) return;
+    entries.delete(key);
+  }
+}
 
 function remember(seat: CodexTurnSeat, memory: SeatMemory): void {
   const key = keyOf(seat);
@@ -135,16 +161,26 @@ function readLedger(seat: CodexTurnSeat): ReturnType<typeof readBoundaryConversa
 
 /**
  * A new codex process in this seat (`beginAgentSession`, before the ledger opens its
- * row): the id, U and P were the old one's, and its conversation is retired. A second
- * launch with no conversation in between keeps the one retired by the first.
+ * row): the id, U and P were the old one's, and every conversation known is retired.
  */
 export function beginCodexTurnSeat(seat: CodexTurnSeat): void {
   forCodex(seat, 'launch', () => {
     const before = seats.get(keyOf(seat));
-    const conversationId =
-      before?.conversationId ?? readLedger(seat)?.conversationId ?? before?.retired?.conversationId ?? null;
-    if (conversationId === null) seats.delete(keyOf(seat));
-    else remember(seat, { ...emptySeat(), retired: { conversationId, promptAt: null } });
+    const ledger = readLedger(seat);
+    const memory = { ...emptySeat(), turns: before?.turns ?? new Set<string>(), ledgerRead: ledger !== null };
+    // Oldest first: the oldest are forgotten first.
+    const known = [
+      ...[...(ledger?.current ?? []), ...(ledger?.retired ?? [])].reverse(),
+      ...(before?.retired.keys() ?? []),
+      ...(before?.seen ?? []),
+    ];
+    for (const conversationId of known) {
+      memory.retired.delete(conversationId);
+      memory.retired.set(conversationId, null);
+    }
+    trim(memory.retired, MAX_CONVERSATIONS);
+    if (memory.retired.size === 0) seats.delete(keyOf(seat));
+    else remember(seat, memory);
   });
 }
 
@@ -184,32 +220,68 @@ export function noteCodexTurnHook(hook: CodexHookObservation): void {
     // A payload with no `session_id`: the relay sends the turn's id in its place.
     const conversationId = hook.sessionId !== null && hook.sessionId !== hook.turnId ? hook.sessionId : null;
     const memory = memoryOf(hook);
-    const { retired } = memory;
-    if (retired !== null && retired.conversationId === conversationId) {
+    // The first hook after a restart: what the ledger says of the processes before.
+    if (!memory.ledgerRead) {
+      const ledger = readLedger(hook);
+      memory.ledgerRead = ledger !== null;
+      for (const id of ledger?.retired.reverse() ?? []) {
+        if (!memory.retired.has(id) && !memory.seen.has(id)) memory.retired.set(id, null);
+      }
+    }
+    if (isStart && conversationId !== null && isLateStart(hook, memory, conversationId)) return;
+    if (conversationId !== null && memory.retired.has(conversationId)) {
       if (!isStart) {
-        if (isPrompt) retired.promptAt = hook.at;
+        if (isPrompt) memory.retired.set(conversationId, hook.at);
         return;
       }
       // Resumed. A prompt left out before this may have been the new process's: a prompt
       // with no turn id, so the record is not used until the next one says its turn.
-      memory.retired = null;
-      memory.conversationId = conversationId;
-      memory.prompt = retired.promptAt === null ? null : { turnId: null, at: retired.promptAt };
+      const promptAt = memory.retired.get(conversationId) ?? null;
+      memory.retired.delete(conversationId);
+      enter(memory, conversationId);
+      memory.prompt = promptAt === null ? null : { turnId: null, at: promptAt };
       return;
     }
-    // A copy from an older relay names no turn; the prompt it copies does.
-    if (hook.duplicate && isPrompt && hook.turnId === null && memory.prompt !== null && memory.conversationId === conversationId) {
-      return;
+    if (isPrompt) {
+      // The same turn again: a copy, or one that comes late. It moves neither the turn nor its time.
+      if (hook.turnId !== null && memory.turns.has(hook.turnId)) return;
+      // A copy from an older relay names no turn; the prompt it copies does.
+      if (hook.duplicate && hook.turnId === null && memory.prompt !== null && memory.conversationId === conversationId) {
+        return;
+      }
     }
     // Only what begins something names the conversation: a late `Stop` of the one before
     // must neither take the seat back nor win over the ledger.
     if (conversationId !== null && (isPrompt || isStart) && memory.conversationId !== conversationId) {
-      memory.prompt = null;
-      memory.conversationId = conversationId;
+      enter(memory, conversationId);
     }
-    if (isPrompt) memory.prompt = { turnId: hook.turnId, at: hook.at };
-    else if (hook.event === 'stop') memory.stop = { turnId: hook.turnId, at: hook.at };
+    if (isPrompt) {
+      memory.prompt = { turnId: hook.turnId, at: hook.at };
+      if (hook.turnId !== null) memory.turns.add(hook.turnId);
+      trim(memory.turns, MAX_TURNS);
+    } else if (hook.event === 'stop') memory.stop = { turnId: hook.turnId, at: hook.at };
   });
+}
+
+/** The seat is in this conversation now, with no prompt of it yet. */
+function enter(memory: SeatMemory, conversationId: string): void {
+  memory.conversationId = conversationId;
+  memory.prompt = null;
+  memory.seen.delete(conversationId);
+  memory.seen.add(conversationId);
+  trim(memory.seen, MAX_CONVERSATIONS);
+}
+
+/**
+ * Whether a start is a late delivery. Only a resume goes back to a conversation: any
+ * other start of one already known is late. And the ledger, which saw this hook first and
+ * knows the starts of before a restart, must have taken it: the two never disagree.
+ */
+function isLateStart(hook: CodexHookObservation, memory: SeatMemory, conversationId: string): boolean {
+  if (memory.conversationId === conversationId) return false;
+  if (hook.detail !== 'resume' && (memory.retired.has(conversationId) || memory.seen.has(conversationId))) return true;
+  const ledger = readLedger(hook);
+  return ledger !== null && ledger.conversationId !== conversationId;
 }
 
 /**
@@ -220,10 +292,11 @@ export function resolveCodexTurnBinding(seat: Omit<CodexTurnSeat, 'cliToolId'>):
   const codexSeat = { ...seat, cliToolId: CODEX_CLI_TOOL_ID };
   const memory = forCodex(codexSeat, 'resolve', () => seats.get(keyOf(codexSeat)));
   const ledger = readLedger(codexSeat);
-  // The ledger still names the retired conversation when it could not record the launch.
-  const fromLedger = ledger?.conversationId === memory?.retired?.conversationId ? null : ledger?.conversationId;
+  // The ledger still names a retired conversation when it could not record the launch.
+  const fromLedger = ledger?.conversationId ?? null;
+  const usable = fromLedger !== null && !memory?.retired.has(fromLedger) ? fromLedger : null;
   return {
-    conversationId: memory?.conversationId ?? fromLedger ?? null,
+    conversationId: memory?.conversationId ?? usable,
     launchedAt: ledger?.launchedAt ?? null,
     prompt: memory?.prompt ?? null,
     stop: memory?.stop ?? null,

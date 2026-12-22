@@ -366,8 +366,7 @@ export function dropDuplicateAgentEvent(
   }
   // Issue #4839: the window keys on the session, not on the turn, so what it drops may
   // be another turn's prompt (right after a subagent's, or after an abort, which has no
-  // `Stop`). A copy of an older turn's prompt that lands after the newer one does
-  // replace it; the record then reads as nothing pending, which is `no_record`.
+  // `Stop`). The seat takes a turn it has not seen, and leaves a copy of one it has.
   noteHookTurn(ctx, true);
   // Issue #3330: the mark is not part of the key, so the copy that carried
   // it can be the one dropped — an unmarked relay copy landed first and

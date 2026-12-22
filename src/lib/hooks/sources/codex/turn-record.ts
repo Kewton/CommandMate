@@ -75,7 +75,10 @@ export interface CodexTurnQuery extends CodexTurnPending {
 
 export interface CodexTurnReading {
   readonly answer: CodexTurnAnswer;
-  /** The last turn of the record and its start (epoch ms). Null when unseen, and for `no_record`. */
+  /**
+   * The last turn of the record, and the earliest it can have begun: its first start,
+   * cut to the second where codex says one. Epoch ms. Null when unseen, and for `no_record`.
+   */
   readonly turnId: string | null;
   readonly startedAt: number | null;
 }
@@ -87,6 +90,7 @@ interface TurnMark {
   readonly turnId: string | null;
   /** `root_turn_id`, on a start. */
   readonly rootTurnId: string | null;
+  /** When it was written; for a start, no later than when the turn began. */
   readonly at: number | null;
 }
 
@@ -122,9 +126,11 @@ function readMark(line: string): TurnMark | null {
   const kind = MARK_KINDS.get(readStringField(record.payload, 'type') ?? '');
   if (kind === undefined) return null;
   const written = Date.parse(readStringField(record, 'timestamp') ?? '');
-  // A copied start is stamped when it was copied; `started_at` (whole seconds) is not.
+  // A copied start is stamped when it was copied; `started_at` is not, but is cut to the
+  // second. So the earliest it can have been: "began after the send" is then certain, and
+  // a turn that began in the second of the send leaves the send to wait its 60 s.
   const startedAt = record.payload.started_at;
-  const at = kind === 'start' && typeof startedAt === 'number' ? Math.min(written, startedAt * 1000 + 999) : written;
+  const at = kind === 'start' && typeof startedAt === 'number' ? Math.min(written, startedAt * 1000) : written;
   return {
     kind,
     turnId: readStringField(record.payload, 'turn_id'),
@@ -219,10 +225,14 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
   // No start, or one that names no turn: its end could never be told from another's.
   if (start === undefined || start.turnId === null) return { reading: NO_RECORD, lookAgain: true };
 
-  /** The turn that starts at `index` ended: by its own id, or its root's when the root never started here (`/review`). */
+  /**
+   * The turn that starts at `index` ended: by its own id, or its root's when the root
+   * never started here (`/review`). Only the whole file shows that it never did: from the
+   * end of a file, such a turn stays open.
+   */
   const ended = (index: number): boolean => {
     const { turnId, rootTurnId } = marks.marks[index];
-    const ids = [turnId, rootTurnId !== null && !startedAt.has(rootTurnId) ? rootTurnId : null];
+    const ids = [turnId, marks.whole && rootTurnId !== null && !startedAt.has(rootTurnId) ? rootTurnId : null];
     return ids.some((id) => id !== null && (lastEnd.get(id) ?? -1) > index);
   };
   /** Some turn that began after `at` has ended. */
@@ -247,7 +257,10 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
       ? 'waiting'
       : 'no_record';
   return {
-    reading: answer === 'no_record' ? NO_RECORD : { answer, turnId: start.turnId, startedAt: start.at },
+    reading:
+      answer === 'no_record'
+        ? NO_RECORD
+        : { answer, turnId: start.turnId, startedAt: startedAt.get(start.turnId) ?? null },
     lookAgain: promptLeft || inputLeft,
   };
 }
@@ -267,6 +280,8 @@ interface ConversationRecord {
   scannedAt: number;
   /** The file chosen then, or null. */
   path: string | null;
+  /** The last file ever chosen. Only a newer one takes its place, also when it is gone. */
+  reached: Candidate | null;
   /** What was read of each file, by path. */
   files: Map<string, FileRead>;
   /** A search in progress, shared by everybody who asks meanwhile. */
@@ -289,7 +304,8 @@ export function resetCodexTurnRecords(): void {
 async function readFileMarks(path: string, files: Map<string, FileRead>): Promise<CodexTurnMarks | null> {
   let file: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    // A link is not followed, also when it took the place of a file read before.
+    // A link is not followed, also when it took the place of a file read before. This is
+    // about the file itself, the last part of the path: a directory above it may be a link.
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = await file.stat();
     if (!stats.isFile()) throw new Error('not a file');
@@ -363,12 +379,18 @@ async function listCandidates(root: string, conversationId: string): Promise<Can
  * The file the conversation is in: of those with a mark, the one with the newest
  * time in its name. Names go to the second; a tie, or a newest file that cannot be
  * read, is no file — the caller falls back to today's reading rather than to an older
- * file. (Which of a tie to take is decided in PR-2b.)
+ * file. (Which of a tie to take is decided in PR-2b.) For the same reason nothing older
+ * than `reached`, nor another file of its second, is ever chosen.
  */
-async function chooseFile(candidates: readonly Candidate[], files: Map<string, FileRead>): Promise<string | null> {
+async function chooseFile(
+  candidates: readonly Candidate[],
+  files: Map<string, FileRead>,
+  reached: Candidate | null
+): Promise<Candidate | null> {
   const times = [...new Set(candidates.map((candidate) => candidate.time))].sort().reverse();
   let budget = MAX_FILES_READ;
   for (const time of times) {
+    if (reached !== null && time < reached.time) return null;
     const usable: Candidate[] = [];
     for (const candidate of candidates.filter((entry) => entry.time === time)) {
       if (candidate.unreadable) {
@@ -384,13 +406,14 @@ async function chooseFile(candidates: readonly Candidate[], files: Map<string, F
     }
     if (usable.length === 0) continue;
     const [chosen, ...others] = usable;
-    return others.length > 0 || chosen.unreadable ? null : chosen.path;
+    if (others.length > 0 || chosen.unreadable) return null;
+    return reached !== null && time === reached.time && chosen.path !== reached.path ? null : chosen;
   }
   return null;
 }
 
 function recordOf(key: string): ConversationRecord {
-  const record = conversations.get(key) ?? { scannedAt: -Infinity, path: null, files: new Map(), scanning: null };
+  const record = conversations.get(key) ?? { scannedAt: -Infinity, path: null, reached: null, files: new Map(), scanning: null };
   conversations.delete(key);
   conversations.set(key, record);
   if (conversations.size > MAX_CONVERSATIONS) {
@@ -404,7 +427,9 @@ async function scan(record: ConversationRecord, root: string, conversationId: st
   const candidates = await listCandidates(root, conversationId);
   const listed = new Set(candidates.map((candidate) => candidate.path));
   for (const path of record.files.keys()) if (!listed.has(path)) record.files.delete(path);
-  record.path = await chooseFile(candidates, record.files);
+  const chosen = await chooseFile(candidates, record.files, record.reached);
+  record.path = chosen?.path ?? null;
+  record.reached = chosen ?? record.reached;
 }
 
 /**

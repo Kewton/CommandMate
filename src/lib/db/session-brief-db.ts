@@ -171,6 +171,15 @@ export function listRetainedBoundaries(db: Database.Database, worktreeId: string
   ).map(toRow);
 }
 
+/** What the retained rows of an instance say of its conversations. */
+export interface BoundaryConversations {
+  conversationId: string | null;
+  launchedAt: number | null;
+  /** The conversations of the processes before the newest launch, and of it, without repeats. */
+  retired: string[];
+  current: string[];
+}
+
 /**
  * The conversation an instance's rows say it is in, and when its process was launched
  * (Issue #4839, section 2-4). Read only.
@@ -188,23 +197,19 @@ export function readBoundaryConversation(
   worktreeId: string,
   instanceId: string,
   cliToolId: string
-): { conversationId: string | null; launchedAt: number | null } {
-  const newest = db
-    .prepare(
-      `SELECT conversation_id AS id, cli_tool_id AS tool FROM session_brief_boundaries
-       WHERE worktree_id = ? AND instance_id = ? AND NOT (kind = 'explicit' AND COALESCE(conversation_id, '') = '')
-       ORDER BY seq DESC LIMIT 1`
-    )
-    .get(worktreeId, instanceId) as { id: string | null; tool: string } | undefined;
-  const launch = db
-    .prepare(
-      `SELECT opened_at AS at, cli_tool_id AS tool FROM session_brief_boundaries
-       WHERE worktree_id = ? AND instance_id = ? AND evidence = 'launch' ORDER BY seq DESC LIMIT 1`
-    )
-    .get(worktreeId, instanceId) as { at: number; tool: string } | undefined;
+): BoundaryConversations {
+  const rows = listRetainedBoundaries(db, worktreeId, instanceId);
+  const newest = rows.find((row) => row.kind !== 'explicit' || row.conversationId);
+  const launch = rows.findIndex((row) => row.evidence === 'launch');
+  const idsOf = (some: BoundaryRow[]): string[] => [
+    ...new Set(some.flatMap((row) => (row.cliToolId === cliToolId && row.conversationId ? [row.conversationId] : []))),
+  ];
+  const current = idsOf(launch === -1 ? rows : rows.slice(0, launch + 1));
   return {
-    conversationId: newest?.tool === cliToolId ? newest.id || null : null,
-    launchedAt: launch?.tool === cliToolId ? launch.at : null,
+    conversationId: newest?.cliToolId === cliToolId ? newest.conversationId || null : null,
+    launchedAt: launch !== -1 && rows[launch].cliToolId === cliToolId ? rows[launch].openedAt : null,
+    retired: launch === -1 ? [] : idsOf(rows.slice(launch + 1)).filter((id) => !current.includes(id)),
+    current,
   };
 }
 
