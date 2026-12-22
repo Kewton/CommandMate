@@ -23,7 +23,9 @@
  *
  * Not seen: `NODE_ENV=production npx tsx server.ts`, PM2's cluster mode, a server outside the container
  * that builds, and on macOS, where `ps` joins the words with spaces, a node whose own path holds a space
- * or, after node's options, an absolute script whose path holds one. Nor a server that another start
+ * or, after node's options, an absolute script whose path holds one. Also not seen on macOS: a server.js
+ * of another place, given by an absolute path that holds a space, with this checkout as its cwd (the
+ * first version of this check missed it too). Nor a server that another start
  * brings up from this checkout after the check: two starts at once are not serialised (build-and-start.sh
  * lists what that leaves).
  */

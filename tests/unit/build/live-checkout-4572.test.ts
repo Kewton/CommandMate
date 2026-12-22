@@ -304,7 +304,7 @@ describe('Issue #4572 PR-2: a checkout whose path holds a space', () => {
     ['another script given a name under build/', 'node /tools/report.js build/dist/server/server.js', false],
     ['another script given a name under x/', 'node /tools/report.js x/dist/server/server.js', false],
     ['esbuild given ./', `node ${spaced}/node_modules/.bin/esbuild ./dist/server/server.js`, false],
-    ['the script of another checkout', 'node /Users/a b/other/dist/server/server.js', false],
+    ['a server.js of another place whose path holds a space, run from this checkout (a known miss)', 'node /Users/a b/other/dist/server/server.js', false],
   ])('%s', (_label, args, counted) => {
     expect(pidsSeen({ ps: { 41: args }, cwd: { 41: spaced } }, spaced)).toEqual(counted ? [41] : []);
   });
