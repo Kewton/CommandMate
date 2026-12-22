@@ -491,7 +491,8 @@
       "dot": "Open your Dot conversation",
       "notifications": "List this session's notifications, such as an expiring login or an MCP server that needs sign-in",
       "tags": "Choose up to five of your admin's tags for this session's usage reports",
-      "persistent": "Enable persistent mode"
+      "persistent": "Enable persistent mode",
+      "big-bets": "Start a cloud session to find the work that could make or save you the most money"
     }
   },
   "session": {

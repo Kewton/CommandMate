@@ -1,0 +1,29 @@
+{
+  "version": "0.64.0",
+  "date": "2026-12-22",
+  "highlight": {
+    "ja": "エージェントの返事の本文にある (y/n) などの行を確認画面と読み、送信を断ったり「はい」を依頼として送ったりしていた問題を直しました。",
+    "en": "Fixed lines such as (y/n) in an agent's reply being read as a confirmation screen, which blocked sending or sent \"yes\" as a request."
+  },
+  "added": [
+    {
+      "ja": "Claude Code のスラッシュコマンドの候補に /big-bets を追加しました。",
+      "en": "Added /big-bets to the Claude Code slash command suggestions."
+    }
+  ],
+  "improved": [],
+  "fixed": [
+    {
+      "ja": "返事の本文に (y/n) などで終わる行があると、確認待ちと表示されて送信が断られる問題を直しました。",
+      "en": "Fixed replies ending a line with (y/n) or similar being shown as waiting for confirmation and blocking sending."
+    },
+    {
+      "ja": "3 分割の画面で 1 つの枠のターミナル検索を開くと、ほかの枠にも検索バーが開く問題を直しました。",
+      "en": "Fixed opening the terminal search in one pane of the three-pane view also opening it in the other panes."
+    },
+    {
+      "ja": "狭い窓で codex の状態バーが折れると、入力欄が空でも送信が断られる問題を直しました。",
+      "en": "Fixed sending being refused with an empty input box when the codex status bar wraps in a narrow window."
+    }
+  ]
+}
