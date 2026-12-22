@@ -672,6 +672,45 @@ describe('表 B: merge-pr waits before its inner precheck (重なり: develop �
     expect(r.events).toEqual(['precheck']);
   });
 
+  it('R1 (#4934): the inner precheck waits again right before each vitest step it runs, after the light ones', () => {
+    const runDir = path.join(tmp, 'runs', '2026-11-27');
+    const worktree = path.join(tmp, 'wt');
+    fs.mkdirSync(path.join(worktree, 'dev-reports', 'module-reference'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', 'issue-3477.md'), '追記なし\n');
+    recordWork(runDir, HEAD_A);
+    // The refresh, as in the overlap of #4571; the changelog step fails so that nothing is pushed.
+    const fake = fakeGit({ prs: [openPr()], behind: true, failCommands: ['changelog-fragments'] });
+    const events: string[] = [];
+    let clock = T0;
+    // No `runPrecheck`: the real one runs, with what merge-pr gives it.
+    const code = mergePrMain(['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', worktree], {
+      run: (command: string, args: string[], opts?: Parameters<typeof fake.run>[2]) => {
+        if (command !== 'git' && command !== 'gh') events.push(`run ${command} ${args.slice(0, 2).join(' ')}`);
+        return fake.run(command, args, opts);
+      },
+      sleep: (ms: number) => {
+        clock += ms;
+      },
+      now: () => new Date(clock),
+      findTestsNaming: () => [],
+      estimateRelatedTests: () => 0,
+      acquireHeavyLock: () => {
+        events.push('lock');
+        return { acquired: true, waitedMs: 0, heldBy: null, release: () => {} };
+      },
+      home: tmp,
+      lockRoot: path.join(tmp, 'locks'),
+      log: () => {},
+      error: () => {},
+      waitHeavy: () => events.push('heavy'),
+    } as Parameters<typeof mergePrMain>[1]);
+    expect(code).toBe(1);
+    // The one wait merge-pr has always made, before the precheck; then one before each vitest step.
+    expect(events[0]).toBe('heavy');
+    expect(events.slice(events.indexOf('run npx tsc --noEmit') + 1)).toEqual(['heavy', 'run npx vitest related', 'heavy', 'lock', 'run npx vitest run']);
+    expect(events.filter((e) => e === 'heavy')).toHaveLength(3);
+  });
+
   it('negative control: no precheck to run, no wait', () => {
     recordWork(path.join(tmp, 'runs', '2026-11-27'), HEAD_A);
     const r = runMerge(fakeGit({ prs: [openPr()], checks: [LAST_REQUIRED_CHECKS.map((name) => ({ name, bucket: 'pass' }))] }));
@@ -767,9 +806,23 @@ function trainWorld(issues: number[]) {
   };
   let clock = Date.parse('2026-11-27T00:00:00.000Z');
   let seq = 0;
-  const go = (queue: string, { withWait = true, events = [] as string[] } = {}) => {
+  const go = (queue: string, { withWait = true, events = [] as string[], realPrecheck = false } = {}) => {
     const code = mergeTrainMain(['--run-dir', runDir, '--issues', ISSUES, '--queue', queue, '--poll', '30'], {
       run,
+      // R2 (#4934): the real precheck, its steps faked; the changelog step fails so that nothing is pushed.
+      ...(realPrecheck
+        ? {
+            run: (command: string, args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+              if (command === 'git' || command === 'gh') return run(command, args, opts);
+              events.push(`run ${command} ${args.slice(0, 2).join(' ')}`);
+              return { status: args[0] === 'scripts/changelog-fragments.mjs' ? 1 : 0, stdout: '', stderr: '' };
+            },
+            acquireHeavyLock: () => {
+              events.push('lock');
+              return { acquired: true, waitedMs: 0, heldBy: null, release: () => {} };
+            },
+          }
+        : {}),
       sleep: (ms: number) => {
         clock += ms;
       },
@@ -784,10 +837,12 @@ function trainWorld(issues: number[]) {
       log: () => {},
       error: () => {},
       out: () => {},
-      runPrecheck: () => {
-        events.push('precheck');
-        return 1;
-      },
+      runPrecheck: realPrecheck
+        ? undefined
+        : () => {
+            events.push('precheck');
+            return 1;
+          },
       ...(withWait ? { waitHeavy: () => events.push('heavy') } : {}),
     } as Parameters<typeof mergeTrainMain>[1]);
     return { code, events };
@@ -801,6 +856,20 @@ describe('表 B: merge-train waits before each inner precheck (重なり: 列車
     const events: string[] = [];
     for (const queue of ['4401', '4402', '4403']) expect(w.go(queue, { events }).code).toBe(1);
     expect(events).toEqual(['heavy', 'precheck', 'heavy', 'precheck', 'heavy', 'precheck']);
+  });
+
+  it('R2 (#4934): the inner precheck waits again right before the vitest step it runs, after the light ones', () => {
+    const { code, events } = trainWorld([4401]).go('4401', { realPrecheck: true });
+    expect(code).toBe(1);
+    // The PR changes no source (no `related`), so one vitest step: the train's own wait, then that step's.
+    expect(events).toEqual([
+      'heavy',
+      'run node scripts/changelog-fragments.mjs check',
+      'run npx tsc --noEmit',
+      'heavy',
+      'lock',
+      'run npx vitest run',
+    ]);
   });
 
   it('negative control (I4 / I6): without waitHeavy the precheck runs as before, with the same exit', () => {
