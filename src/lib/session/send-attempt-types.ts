@@ -142,7 +142,11 @@ export type SendAttemptReason =
    * not be read), so the send is not reported `sent` (#4775).
    */
   | 'opencode-v2-session-model-after-send'
-  /** `indeterminate`: any other failure; where it stopped is not known. */
+  /**
+   * Any other failure: one whose wording gives no reason, or gives one that
+   * contradicts the state. `not-sent` when neither the body nor a dispatch that
+   * may have arrived had started (#4950), else `indeterminate`.
+   */
   | 'send-error';
 
 /** The last send attempt as `prompt --json` publishes it (`lastSend`). */

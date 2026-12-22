@@ -744,7 +744,8 @@ that it cannot arrive twice.
   `composer-residue`, ...), a failure after the send was confirmed (`threw-after-sent`), a failure before any
   outcome was known (`send-threw`), a server restart during the send (`server-restarted`) — is **held**
   (`uncertain`). A server that stopped right before the send, having typed nothing, also leaves the attempt
-  behind and it is held after the restart (it cannot be told apart, so the safe side is taken)
+  behind and it is held after the restart (it cannot be told apart, so the safe side is taken).
+  `send-error` comes with `not-sent` when the send failed before any body input and before any dispatch that may have arrived, and is then retried automatically (Issue #4950)
 - While a payload is held, the relay's later deliveries (a reply that finished after a prompt notice
   included) wait behind it. Other relays go on
 - A hold is read with `commandmate relays` (`# delivery not confirmed, not resent`), `commandmate relays

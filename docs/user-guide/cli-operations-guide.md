@@ -857,7 +857,8 @@ CommandMate はその payload を**自動で再送しません**。二重に届�
 - それ以外 — `indeterminate`（`prompt-unreported`・`submit-unconfirmed`・`send-error`・`composer-residue` など）、
   送信を確かめた後の例外（`threw-after-sent`）、結末が分かる前の例外（`send-threw`）、送信中のサーバー再起動
   （`server-restarted`）— は**保留**（`uncertain`）にします。サーバーが送信の直前に止まり実際は何も打っていなかった
-  場合も、試行中のまま残るので再起動後は保留になります（確かめられないため、安全側に倒します）
+  場合も、試行中のまま残るので再起動後は保留になります（確かめられないため、安全側に倒します）。
+  `send-error` は、本文の入力も、届いたかもしれない dispatch も始まる前の失敗なら `not-sent` に付き、そのときは自動で再送します（Issue #4950）
 - 保留中は、その relay の後の配送（確認の通知の後にできた返答も）を止めます。ほかの relay は進みます
 - 保留は `commandmate relays`（`# delivery not confirmed, not resent`）・`commandmate relays --id <relay-id>`・
   `GET /api/relays`（`held`）・`GET /api/relays/:id`（`deliveryHold`）で読めます。行には `delivery=uncertain`・
