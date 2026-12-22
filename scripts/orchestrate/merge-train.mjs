@@ -41,7 +41,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, inItem, precheckFor, readRecords } from './run-log.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
-import { machineLockRoot, main as runPrecheckMain, optionsFromNote } from './precheck.mjs';
+import { machineLockRoot, main as runPrecheckMain, optionsFromNote, realStepWaiter } from './precheck.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
 import {
   DEFAULT_CI_TIMEOUT_SEC,
@@ -810,7 +810,8 @@ export function formatReport(report) {
  *   lockRoot?: string, mergeLockRoot?: string, pgid?: number, lockSleep?: (ms: number) => void,
  *   acquireTrainLock?: typeof acquireMachineLockSync, runPrecheck?: typeof runPrecheckMain,
  *   pid?: number, random?: () => string,
- *   waitHeavy?: () => void,   before each train's precheck (#4631) and each vitest step in it (#4934); only the entry gives the real one
+ *   waitHeavy?: () => void,   before each train's precheck (#4631); only the entry gives the real one
+ *   waitHeavyStep?: (timeoutMs: number) => { timedOut?: boolean } | void,   before each vitest step in it (#4934; default: waitHeavy); only the entry gives the real one
  *   acquireHeavyLock?: (timeoutMs: number) => { acquired: boolean, waitedMs: number, heldBy: string | null, release: () => void },
  * }} [deps]
  * @returns {number} exit code
@@ -1002,8 +1003,8 @@ function oneTrain(o, deps) {
     // PR's own precheck and merge-pr's step 4 hold the table; a train's green is no merge permission.
     const code = (deps.runPrecheck ?? runPrecheckMain)(args, {
       run, now, log, error, home, table: false,
-      // As in merge-pr (#4934): the precheck waits again before each vitest step, and its `tests` holds cpu.heavy.
-      ...(deps.waitHeavy ? { waitHeavy: deps.waitHeavy } : {}),
+      // As in merge-pr (#4934): the precheck waits again before each vitest step, and each of them holds cpu.heavy.
+      ...(deps.waitHeavyStep ?? deps.waitHeavy ? { waitHeavy: deps.waitHeavyStep ?? deps.waitHeavy } : {}),
       lockNarrowTests: true,
       // A test seam of precheck.mjs main, passed through when given.
       ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
@@ -1165,7 +1166,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-train' }) }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-train' }), waitHeavyStep: realStepWaiter('merge-train') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }

@@ -134,10 +134,13 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
 - **verify の取消し**: `mutex` を待つ間に枠を返した run を取消すと、枠を取り直さずに閉じる。ロックを取った後の枠待ちも取消せ、
   そのときはロックを返す。ほかの 2 枠が長いゲートを実行中でも、取消しはその終了を待たない
 - **precheck**（`scripts/orchestrate/precheck.mjs`）は、`tests` の段では明示したテスト（変更したテスト＋変更したパスを名指しするテスト）の本数に関わらず
-  いつも `cpu.heavy` を取り（#4934）、`related` の段では広いときだけ取る。`tests` は `tests/unit/guards`・`tests/unit/docs` を毎回一緒に流し、
+  いつも `cpu.heavy` を取り（#4934）、`related` の段では広いときに取る（`merge-pr.mjs`・`merge-train.mjs` の中の precheck では狭いときも取る。
+  待ちの直後に verify が `unit-related` に入ると、待つだけでは重なるため）。`tests` は `tests/unit/guards`・`tests/unit/docs` を毎回一緒に流し、
   それだけでも取る（名指し 28 本の `tests` は実際には 175 ファイルで、ロック無しで verify の `unit-related` と 305 秒重なり、試験が時間切れになった）。
   待つのは vitest と `npm run build` の段の**直前ごと**で（`heavy-runs.mjs`）、順は「待ち → ロック → 段」。`merge-pr.mjs`・`merge-train.mjs` の中の
-  precheck も同じに待つ（始める前の 1 回の待ちに足す。#4934）。
+  precheck も同じに待つ（始める前の 1 回の待ちに足す。#4934）。どちらの段の待ちも、ほかの precheck の本体は数えず、その vitest・build の子を数える。
+  中の precheck の段の待ちは 5400 秒（ロックの待ちの上限と同じ）で締め、来たら段を走らせずに `held`・exit 3 にする（単独の precheck の段の待ちに締めは無い）。
+  待ち・ロックの待ちが明けるごとと、結果を記録する直前に HEAD を読み直し、始めに読んだ HEAD から動いていれば何も記録せずに **exit 1** で止まる（#4934）。
   広い `tests` は、明示したテストが **50 ファイル以上**のとき（guards・docs は数えない）。`tests` ではロックを取るかどうかでなく、
   `--heavy-to-ci` で CI に任せるかどうかだけを決める（下の「6-2 取り込み後の重い段」）。広い `related` は、変更した `src/`・`scripts/` の
   ファイルに **import をたどって届く** unit テスト（`vitest related` と同じく間接の import も数える。`src/`・`scripts/`・`tests/` の
@@ -273,8 +276,8 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 
 - 衝突の印の全追跡ファイル走査（precheck の前に merge-pr が行う）
 - changelog・removed-tests・ESLint・lint-sh・suppressions・tsc
-- 広くない `related`（ロックを取らない）と、広くない `tests`（guards・docs を含む）。どちらも vitest の段の直前に待つ。広くない `tests` は、
-  `merge-pr.mjs`・`merge-train.mjs` の中の precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走り、待ち切ったら exit 3（保留）になる（#4934）。
+- 広くない `related` と、広くない `tests`（guards・docs を含む）。どちらも vitest の段の直前に待ち、`merge-pr.mjs`・`merge-train.mjs` の中の
+  precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走る。段の待ちかロックの待ちを待ち切ったら exit 3（保留）になる（#4934）。
   単独の precheck に手で `--heavy-to-ci` を付けたときは、今までどおりロックを取らずに走る
 
 これらが落ちたら今までどおり push せずに止まる。重い段の確認は、取り込んだ HEAD を push した後の PR の CI が受け持つ。

@@ -581,14 +581,14 @@ claudemd-size / route-exports。各 0.1〜0.3s）は失敗を秒で返すため�
 |---|---|
 | `gate-runner.ts` の `runGateAttempt` | `mutex` を宣言したゲートの試行ごと（CommandMate の runner） |
 | `.claude/skills/cmate-verify/scripts/verify-run.sh`（＋ `.agents/...` のコピー） | 同じく試行ごと（standalone runner、同じパス規約） |
-| `scripts/orchestrate/precheck.mjs`（`acquireMachineLockSync`） | `/orchestrate` 6-1-1 の `related` / `tests` の段が広いときだけ `cpu.heavy` を取る（#3884 H-10。ガードと docs だけの狭い段は取らない） |
+| `scripts/orchestrate/precheck.mjs`（`acquireMachineLockSync`） | `/orchestrate` 6-1-1 の `tests` の段では、名指しの本数に関わらず（ガードと docs だけでも）`cpu.heavy` を取る。`related` の段では広いときに取り、`merge-pr.mjs`・`merge-train.mjs` の中の precheck では狭いときも取る。単独の precheck に手で `--heavy-to-ci` を付けたときの狭い段は取らない（#3884 H-10・#4934） |
 | `scripts/orchestrate/merge-pr.mjs`（`machine-lock-sync.mjs`） | マージの間ずっと、base ごとの `merge.<owner>.<repo>.<base>` を取る（#4277。置き場は root の下の `merge/`。`mutex` は root 直下なので、同じ名前の `mutex` でもマージのロックに届かない。owner に `pgid` と `phase`） |
 
 札（#4277）には 4 つとも追従している: `gate-runner.ts`（`machine-lock.ts`）・`verify-run.sh`（bash。`.claude` と `.agents` はバイト一致）・
 precheck・merge-pr（`machine-lock-sync.mjs`）。札を知らないのは旧版だけ（再ビルド前の本番サーバー、`commandmate-skills` の写し。移植は別途）で、
 旧版と混在する間の排他は死んだ保有者が無いときに限る（docs/design/merge-queue-fair-lock-4277.md §2.4・§8）。
 
-したがって `cpu.heavy` が保証するのは「**ゲートとして、または precheck の広い段として**起動された
+したがって `cpu.heavy` が保証するのは「**ゲートとして、または precheck のロックを取る段（上の表）として**起動された
 重いスイートは同時に 1 本」までであって、ワーカーや開発者が手で叩く `npm run test:unit`
 （`NODE_ENV=test vitest run tests/unit`）はこの枠の外側にある。
 
