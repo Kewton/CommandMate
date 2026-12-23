@@ -34,7 +34,7 @@ import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-ver
 import { readPsReal, waitForNoHeavy } from '../../../../scripts/orchestrate/heavy-runs.mjs';
 import { acquireMachineLockSync, lockPathOf, queueDirOf, sleepSync, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import {
-  COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, heldOf, unconfirmedOf,
+  COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, WAIT_FIRST, heldOf, unconfirmedOf,
 } from './resource-budget-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -427,6 +427,13 @@ function heldObs(rig: Rig, exitText: string, precheckNote: string, holder: numbe
   };
 }
 
+/** What the hold's message says to do before the tool is run again: the wait first, then the same call. */
+function hintObs(rig: Rig): Obs {
+  const line = [...rig.errors, ...rig.logs].find((text) => text.includes('again with the same arguments')) ?? '';
+  const wait = line.indexOf(WAIT_FIRST);
+  return { waitFirst: wait >= 0 && wait < line.indexOf('again with the same arguments'), wideHere: line.includes('--heavy-to-ci') };
+}
+
 /** The steps that are neither git nor gh: every one passes, but for the ESLint of a row that says so. */
 function stepRunner(ran: string[], eslintFails: boolean) {
   const names: Record<string, string> = { 'vitest related': 'related', 'vitest run': 'tests', 'run build': 'build', 'run build:cli': 'build-cli', 'run build:server': 'build-server' };
@@ -450,6 +457,8 @@ interface EntryKnobs extends Knobs {
   acquire?: () => unknown;
   build?: boolean;
   eslintFails?: boolean;
+  /** develop is ahead: merge-pr takes it in before the wait. */
+  behind?: boolean;
   /** During the first wait before the precheck. */
   meanwhile?: (at: { trainDir: () => string; moveHead: () => void }) => void;
   headFails?: boolean;
@@ -460,7 +469,7 @@ interface Unit { issue: number; pr: number; merged?: boolean }
 const UNITS: Unit[] = [{ issue: 4245, pr: 4263 }];
 const ISSUES = '4243-4257';
 
-function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false }: EntryKnobs = {}) {
+function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, behind = false }: EntryKnobs = {}) {
   const runDir = path.join(tmp, 'runs', '2026-12-23');
   const wts = units.map((unit) => {
     const wt = path.join(tmp, `wt-${unit.issue}`);
@@ -477,6 +486,7 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false }: 
     add('pr', 'ok', `pr=#${unit.pr} opened`);
     const fake = fakeGit({
       branch,
+      behind,
       prs: [openPr({ number: unit.pr, headRefName: branch, state: unit.merged ? 'MERGED' : 'OPEN' })],
       checks: [LAST_REQUIRED_CHECKS.map((name) => ({ name, bucket: 'pass' }))],
       changelogStatus: `A\tchangelog.d/${unit.issue}.md`,
@@ -551,6 +561,7 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false }: 
     const precheck = precheckObs(runDir, ISSUES);
     const obs: Obs = {
       exit, steps: ran, merges, ...waits, ...precheck.obs, ...heldObs(rig, exitText, precheck.note, knobs.holder ?? null),
+      hint: hintObs(rig),
       pushes: wts.reduce((n, w) => n + w.fake.gitCalls('push').length, 0),
       retrySleeps: mainSleeps.filter((ms) => ms >= 60_000).length,
       attempts: queue.filter((r) => r.issue === stopped?.issue && r.note.startsWith('state=running')).length,
@@ -712,6 +723,7 @@ function mt(knobs: EntryKnobs = {}): Obs {
   const precheck = precheckObs(path.join(runDir, 'train'), issues);
   return {
     exit, steps: ran, merges: [], pushes, ...waits, ...precheck.obs, ...heldObs(rig, note(trains.at(-1)?.note), precheck.note, knobs.holder ?? null),
+    hint: hintObs(rig),
     trains: new Set(trains.map((r) => /train=(\S+)/.exec(r.note)?.[1])).size,
     reachedPush: looked.size > 0,
     lockFree: rig.canTake(trainLockName('Kewton/CommandMate', 'develop'), path.join(tmp, 'locks', 'train')),
@@ -1148,10 +1160,11 @@ const SCENES: Record<string, Scene> = {
   X10: () => precheckAlone((rig) => ({ waitHeavy: rig.step })),
   X11: async () => {
     const doc = fs.readFileSync(path.resolve(ORCH, '../../docs/orchestrate/exit-codes.md'), 'utf8');
-    const stages = parts({ mp: () => mp(BUSY_PS), mt: () => mt(BUSY_PS), wv: () => wv(BUSY_PS) }) as Record<string, Obs>;
+    const stages = parts({ mp: () => mp(BUSY_PS), refreshed: () => mp({ ...BUSY_PS, behind: true }), mt: () => mt(BUSY_PS), wv: () => wv(BUSY_PS) }) as Record<string, Obs>;
     fresh();
     const acquire = (await holding(mp, { real: true, budgetMs: LOCK_MS })()).held as { stage?: string; cause?: string } | null;
     return {
+      waitFirstDoc: doc.includes(WAIT_FIRST), hints: { mp: stages.mp.hint, refreshed: stages.refreshed.hint, mt: stages.mt.hint },
       heldDoc: doc.includes(HELD_DOC), unconfirmedDoc: doc.includes(UNCONFIRMED_DOC),
       outer: stages.mp.held !== null && stages.mt.held !== null, acquire: acquire?.stage === 'acquire' && acquire.cause === 'unconfirmed', unconfirmed: stages.wv.held !== null,
     };
@@ -1173,6 +1186,23 @@ const SCENES: Record<string, Scene> = {
     entries: ENTRIES.slice(1).map((file) => noPeersOption(sourceOf(file))),
     copy: noPeersOption(withCall(sourceOf('merge-pr.mjs'), "const early = () => budgetedOuterWait({ label: 'merge-pr', precheckPeers: false });")),
   }),
+  X18: () => {
+    const at = { t: 0, reads: 0 };
+    const own = `${process.pid} 1 node node /w/scripts/orchestrate/merge-pr.mjs\n`;
+    const answer = steps.stepHeavyWaiter({
+      label: 't', selfPid: process.pid, error: () => {}, now: () => at.t,
+      readPs: () => {
+        at.reads += 1;
+        return { ok: true, text: at.t < 5_385_000 ? `${own}999999 1 node node /w/node_modules/.bin/vitest run\n` : own };
+      },
+      sleep: (ms: number) => {
+        at.t += ms;
+        if (at.t > 6_000_000) throw new Error('the wait did not end');
+      },
+    })(5_400_000) as { state?: string; timedOut: boolean; waitedMs: number };
+    // Before S1b the answer had no `state`: not timed out was free.
+    return { free: answer.state === undefined ? answer.timedOut === false : answer.state === 'free', waitedSec: answer.waitedMs / 1000, reads: at.reads };
+  },
 
   F1: () => wv(NO_PS),
   F2: () => mp(NO_PS),

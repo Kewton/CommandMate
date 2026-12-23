@@ -8,7 +8,7 @@
  *   reader  the design's reader symbol (§3-1) and where the fault is put
  *   expect  what is seen; an object is compared by the keys it has
  *
- * G 42 + S 27 + X 35 + F 19 + A 5 + M 28 = 156. The A rows run in
+ * G 42 + S 27 + X 36 + F 19 + A 5 + M 28 = 157. The A rows run in
  * tests/unit/guards/unobservable-not-free-4934.test.ts. The M rows are mutations of the product, put in by
  * hand and taken out again; here they are data only: which rows must turn red. One of the 28 (M14b) is
  * expected to change nothing (`equivalent` says why): it is put in once all the same, and its rows stay green.
@@ -60,6 +60,8 @@ export const UNCONFIRMED_TEXT =
 /** The same two forms as docs/orchestrate/exit-codes.md writes them (X11). */
 export const HELD_DOC =
   'held=<stage> reason=<deadline|unobservable|unknown>[ cause=unconfirmed held-by=<字>] waited=<秒>s[ point=<point> errno=<errno>][ release=unconfirmed][ step=<段>]';
+/** What the hint and the document name to run before the tool, outside its lock (design §7, 10th version). */
+export const WAIT_FIRST = 'node scripts/orchestrate/heavy-runs.mjs wait';
 export const UNCONFIRMED_DOC = 'heavy-wait outer <deadline|unobservable> (attempt <k> not started); waited=<秒>s[ point=<point> errno=<errno>] task=<id|unknown>';
 
 /** What {@link HELD_TEXT} says, with null for a part that is not there; null when there is no hold in the text. */
@@ -261,7 +263,10 @@ const X: Row[] = [
   row('X9b', 'WV', '保留の記録: 確認の道', 'wait-verify.mjs:recordHeld', `R1 readPsBounded。2 回目の待ちで ${EXIT1}`, wvHold(PS_EXIT, { verifies: 1, held: { ...PS_EXIT, attempt: 2 } })),
   row('X9c', 'WV', '保留の記録が書けない: stderr に出し、exit 3 のまま', 'wait-verify.mjs:recordHeld', `R17 recordHeld（書き手）・R1 readPsBounded。run log を chmod 000、${EXIT1}`, { exit: 3, verifies: 0, saidNotRecorded: true }),
   row('X10', '-', '単独の precheck: 待ちも錠も今のまま', PRE, 'R1 readPsBounded・R3 acquireMachineLockSync。故障なし', { exit: 0, steps: BOTH, stepReads: 2, lockCaps: [5_400_000], releases: ['released'] }, 'green'),
-  row('X11', '-', '保留の注の形が exit-codes.md の行と合う', 'resource-budget.mjs:holdFields', 'R13 precheck の答え・R16 guard。S1〜S24 の形の出力と文書の字', { heldDoc: true, unconfirmedDoc: true, outer: true, acquire: true, unconfirmed: true }),
+  row('X11', '-', '保留の注の形が exit-codes.md の行と合い、打ち直しの案内が文書と同じ順を言う', 'resource-budget.mjs:holdFields', 'R13 precheck の答え・R16 guard。S1〜S24 の形の出力と文書の字。develop の取り込みは偽の git', {
+    waitFirstDoc: true, hints: { mp: { waitFirst: true, wideHere: false }, refreshed: { waitFirst: true, wideHere: true }, mt: { waitFirst: true, wideHere: false } },
+    heldDoc: true, unconfirmedDoc: true, outer: true, acquire: true, unconfirmed: true,
+  }),
   row('X17', 'WV', '並び直しの 2 回目の待ちで保留', 'wait-verify.mjs:runVerify', `R1 readPsBounded。${BUSY}`, wvHold(DEADLINE, { verifies: 1, held: { ...DEADLINE, attempt: 2 }, notes: ['mutex-runs=12 '], verdictUsed: false })),
   row('X12', '-', 'acquireMachineLockSync が投げる', TAKE, `R3 acquireMachineLockSync。${NO_QUEUE}`, { acquired: false, outcome: 'unobservable', unknown: { point: 'acquire-throw', code: 'EACCES' } }),
   row('X13a', 'MP', '列: 先頭は merge 済み。打ち直しても発行しない', 'merge-pr.mjs:resolveEntries', 'R15 resolveEntries。偽の gh が MERGED', { exit: 0, merges: [4264] }, 'green'),
@@ -271,6 +276,7 @@ const X: Row[] = [
   row('X14', '-', 'precheck の expectHead が違う: 記録なし、exit 1、段 0', PRE, 'R7 rev-parse。別の SHA', { exit: 1, steps: [], prechecks: 0 }),
   row('X15', '-', 'heavyWaiter( と budgetedOuterWait( は if (isMain) の後ろだけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで main の中へ 1 つ足す', { entries: [true, true, true, true], copy: false }, 'green'),
   row('X16', '-', 'precheckPeers は precheck の入口だけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで足す', { entries: [true, true, true], copy: false }, 'green'),
+  row('X18', '-', '段の待ち 5400 秒: ほかの vitest が 5385 秒で消えれば、空いたと見て進む', 'precheck.mjs:stepHeavyWaiter', 'R1 readPs（渡した偽の表）・R10 grant。偽の時計', { free: true, waitedSec: 5385, reads: 360 }, 'green'),
 ];
 
 const F: Row[] = [
@@ -345,7 +351,7 @@ export const MUTATIONS: readonly Mutation[] = [
 ];
 
 /** The sizes the design counts (§4-6). */
-export const COUNTS = { G: 42, S: 27, X: 35, F: 19, A: 5, M: 28 };
+export const COUNTS = { G: 42, S: 27, X: 36, F: 19, A: 5, M: 28 };
 /** Of the 28 mutations, the ones expected to stay green. */
 export const EQUIVALENT_MUTATIONS = ['M14b'];
-export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X15', 'X16', 'F36', 'F43', 'F45'];
+export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X15', 'X16', 'X18', 'F36', 'F43', 'F45'];

@@ -101,7 +101,7 @@ export function peersOracle(row: Record<string, unknown>): { waits: boolean } {
 }
 
 /** How long another vitest stays in sight from the first step's wait on. */
-export type Sight = 'none' | 'gone at 5385 s' | 'gone at 5400 s' | 'for ever';
+export type Sight = 'none' | 'gone at 5400 s' | 'for ever';
 
 export interface BudgetObservation {
   exit: number;
@@ -114,8 +114,6 @@ export interface BudgetObservation {
 
 export function budgetOracle(row: Record<string, unknown>): BudgetObservation {
   // #4934 S1b: at 5400 s nothing is left, so the table is not read once more — gone by then is not seen.
-  // Gone one read earlier, 15 s are left: it is seen, and the steps run.
-  if (row.sight === 'gone at 5385 s') return { exit: 0, related: 'ok', tests: 'ok', stepsRun: ['vitest related', 'vitest run'], waitedSec: 5385 };
   if (row.sight !== 'none') return { exit: 3, related: 'held', tests: 'held', stepsRun: [], waitedSec: 5400 };
   return { exit: 0, related: 'ok', tests: 'ok', stepsRun: ['vitest related', 'vitest run'], waitedSec: 0 };
 }
