@@ -58,6 +58,7 @@ import {
   section22,
   SEQUENCE_COUNTS,
   SEQUENCES,
+  SHORT_LINES,
   startedIn,
   SWEEP_AFTER,
   SWEEP_COUNTS,
@@ -65,12 +66,15 @@ import {
   SWEEP_LOST,
   SWEEP_SAID,
   SWEEP_UNSEEN,
+  UNREAD_COUNTS,
+  unreadLines,
   type FormName,
   type GateCounts,
   type Pending,
   type RecordForm,
   type RecordLine,
   type SweepEvent,
+  type UnreadCounts,
 } from './codex-turn-record-4839.oracle';
 
 /** Directories whose listing fails, and with which code. */
@@ -422,22 +426,134 @@ describe('[#4839 N3] every order of two turns and a send, with hooks lost and ma
   }, 60_000);
 });
 
-describe('[#4839 gate] a line that cannot be read, put anywhere before the last start: "no record" stands whatever it was', () => {
-  interface Asked {
-    name: string;
-    prompt: CodexTurnQuery['prompt'];
-    inputAt: number | null;
-    now: number;
+interface Asked {
+  name: string;
+  prompt: CodexTurnQuery['prompt'];
+  inputAt: number | null;
+  now: number;
+}
+interface Base {
+  lines: readonly string[];
+  whole: boolean;
+  /** When a line put before line `index` was written. */
+  writtenAt: (index: number) => number;
+  ids: readonly string[];
+  asked: readonly Asked[];
+}
+
+function scenarioBases(): Base[] {
+  return SCENARIOS.map(({ name, lines, whole, u, p }): Base => ({
+    lines: lines.map(lineOf),
+    whole: whole ?? true,
+    writtenAt: (index) => NOW - 1 - (lines.slice(index).find((line) => 'ago' in line)?.ago ?? 0),
+    ids: [
+      ...lines.flatMap((line) =>
+        's' in line ? [line.s, line.root] : 'complete' in line ? [line.complete] : 'aborted' in line ? [line.aborted] : []
+      ),
+      u?.turnId,
+    ].filter((turnId) => typeof turnId === 'string'),
+    asked: [{ name, prompt: u && { turnId: u.turnId, at: NOW - u.ago }, inputAt: p === null ? null : NOW - p, now: NOW }],
+  }));
+}
+
+function* sweepBases(unseen: readonly SweepEvent[]): Generator<Base> {
+  const at = (index: number) => NOW + index * 1_000;
+  for (const order of orders(SWEEP_EVENTS)) {
+    const end = order.length - 1;
+    const places = order.flatMap((event, index) => (/^[SE]/.test(event) && !unseen.includes(event) ? [index] : []));
+    const asked = SWEEP_LOST.flatMap((lost) => {
+      const lastU = order.filter((event) => event[0] === 'U' && !lost.includes(event)).pop();
+      const prompt = lastU ? { turnId: lastU[1], at: at(order.indexOf(lastU)) } : null;
+      // Without the send too: a send that is left would hide what becomes of the prompt.
+      return [at(order.indexOf('P')), null].flatMap((inputAt) => {
+        const newest = Math.max(at(places[places.length - 1]), prompt?.at ?? -Infinity, inputAt ?? -Infinity);
+        // And at the last moment the invariant holds.
+        return [...SWEEP_AFTER.map((after) => at(end) + after), newest + GATE_MS - 1].map((now) => ({
+          name: `${order.join(' ')} lost=${lost} unseen=${unseen} P=${inputAt !== null}, ${now - newest} ms after the newest`,
+          prompt,
+          inputAt,
+          now,
+        }));
+      });
+    });
+    for (const said of SWEEP_SAID) {
+      const lines = places.map((index) => {
+        const ago = NOW - at(index);
+        const [kind, turnId] = order[index];
+        return lineOf(kind === 'S' ? { s: turnId, ago, ...(said ? {} : { startedAgo: null }) } : { complete: turnId, ago });
+      });
+      yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, ids: ['A', 'B'], asked };
+    }
   }
-  interface Base {
-    lines: readonly string[];
-    whole: boolean;
-    /** When a line put before line `index` was written. */
-    writtenAt: (index: number) => number;
-    ids: readonly string[];
-    asked: readonly Asked[];
+}
+
+/** Every record of up to three {@link SHORT_LINES}, a second apart, whole or the end of a longer one. */
+function* shortBases(): Generator<Base> {
+  const at = (index: number) => NOW + index * 1_000;
+  let made: ((at: number) => RecordLine)[][] = [[]];
+  for (let length = 0; length <= 3; length += 1) {
+    for (const makers of made) {
+      const early = NOW - 5_000;
+      const late = at(length);
+      const pending: Pick<Asked, 'prompt' | 'inputAt'>[] = [
+        { prompt: null, inputAt: null },
+        { prompt: { turnId: 'A', at: late }, inputAt: null },
+        { prompt: null, inputAt: early },
+        { prompt: { turnId: 'X', at: early }, inputAt: late },
+      ];
+      const lines = makers.map((make, index) => lineOf(make(at(index))));
+      const asked = pending.flatMap(({ prompt, inputAt }) =>
+        [0, GATE_MS - 1, GATE_MS, 2 * GATE_MS].map((after) => {
+          const now = Math.max(at(length - 1), prompt?.at ?? -Infinity, inputAt ?? -Infinity) + after;
+          return { name: `${lines.join(' ')} U=${prompt?.turnId} P=${inputAt} +${after}`, prompt, inputAt, now };
+        })
+      );
+      for (const whole of [true, false]) yield { lines, whole, writtenAt: (index) => at(index) - 1, ids: [], asked };
+    }
+    made = made.flatMap((makers) => SHORT_LINES.map((make) => [...makers, make]));
+  }
+}
+
+describe('[#4839 gate] with a line that cannot be read, put anywhere, nothing is settled within 60 s of the newest evidence', () => {
+  function goThroughUnread(bases: Iterable<Base>): { counts: UnreadCounts; examples: string[] } {
+    const counts: UnreadCounts = { inTime: 0, noRecordInTime: 0, past: 0, waitingPast: 0, open: {} };
+    const examples: string[] = [];
+    for (const { lines, whole, writtenAt, asked } of bases) {
+      for (let index = 0; index <= lines.length; index += 1) {
+        for (const { name: put, line } of unreadLines(writtenAt(index))) {
+          const record = [...lines.slice(0, index), line, ...lines.slice(index)];
+          const marks = parseCodexTurnMarks([...record, ''].join('\n'), whole);
+          const lastWritten = newestEvidence(record);
+          for (const { name, prompt, inputAt, now } of asked) {
+            const { answer, turnId } = judgeCodexTurn(marks, { prompt, inputAt }, now);
+            const inTime = now - Math.max(lastWritten, prompt?.at ?? -Infinity, inputAt ?? -Infinity) < GATE_MS;
+            counts[inTime ? 'inTime' : 'past'] += 1;
+            if (answer === 'open') counts.open[turnId ?? '-'] = (counts.open[turnId ?? '-'] ?? 0) + 1;
+            if (answer !== (inTime ? 'no_record' : 'waiting')) continue;
+            counts[inTime ? 'noRecordInTime' : 'waitingPast'] += 1;
+            if (examples.length < 20) examples.push(`${name}, ${put} before line ${index}: ${answer}`);
+          }
+        }
+      }
+    }
+    return { counts, examples };
   }
 
+  it('in the orders of 9a', () => {
+    expect(goThroughUnread(scenarioBases())).toEqual({ counts: UNREAD_COUNTS.scenarios, examples: [] });
+  }, 180_000);
+
+  it('in every record of up to three lines', () => {
+    expect(goThroughUnread(shortBases())).toEqual({ counts: UNREAD_COUNTS.short, examples: [] });
+  }, 180_000);
+
+  const parts = SWEEP_UNSEEN.map((unseen, part) => ({ unseen, part, missing: unseen.join(' ') || 'nothing' }));
+  it.each(parts)('in every order of two turns and a send, none left out: $missing not in the record yet', ({ unseen, part }) => {
+    expect(goThroughUnread(sweepBases(unseen))).toEqual({ counts: UNREAD_COUNTS.sweep[part], examples: [] });
+  }, 180_000);
+});
+
+describe('[#4839 gate] a line that cannot be read, put anywhere before the last start: "no record" stands whatever it was', () => {
   function goThrough(bases: Iterable<Base>): { counts: GateCounts; examples: string[] } {
     const counts: GateCounts = { held: 0, movedOn: 0, past: 0, pastMovedOn: 0, after: 0, afterMovedOn: 0, hooksAndSends: 0 };
     const examples: string[] = [];
@@ -484,55 +600,13 @@ describe('[#4839 gate] a line that cannot be read, put anywhere before the last 
   }
 
   it('in the orders of 9a', () => {
-    const bases = SCENARIOS.map(({ name, lines, whole, u, p }): Base => ({
-      lines: lines.map(lineOf),
-      whole: whole ?? true,
-      writtenAt: (index) => NOW - 1 - (lines.slice(index).find((line) => 'ago' in line)?.ago ?? 0),
-      ids: [
-        ...lines.flatMap((line) =>
-          's' in line ? [line.s, line.root] : 'complete' in line ? [line.complete] : 'aborted' in line ? [line.aborted] : []
-        ),
-        u?.turnId,
-      ].filter((turnId) => typeof turnId === 'string'),
-      asked: [{ name, prompt: u && { turnId: u.turnId, at: NOW - u.ago }, inputAt: p === null ? null : NOW - p, now: NOW }],
-    }));
-    expect(goThrough(bases)).toEqual({ counts: GATE_COUNTS.scenarios, examples: [] });
+    expect(goThrough(scenarioBases())).toEqual({ counts: GATE_COUNTS.scenarios, examples: [] });
   }, 180_000);
 
   // One part for each entry of SWEEP_UNSEEN, so that no part is long under load; together they leave nothing out.
   const parts = SWEEP_UNSEEN.map((unseen, part) => ({ unseen, part, missing: unseen.join(' ') || 'nothing' }));
   it.each(parts)('in every order of two turns and a send, none left out: $missing not in the record yet', ({ unseen, part }) => {
-    const at = (index: number) => NOW + index * 1_000;
-    function* bases(): Generator<Base> {
-      for (const order of orders(SWEEP_EVENTS)) {
-        const end = order.length - 1;
-        const places = order.flatMap((event, index) => (/^[SE]/.test(event) && !unseen.includes(event) ? [index] : []));
-        const asked = SWEEP_LOST.flatMap((lost) => {
-          const lastU = order.filter((event) => event[0] === 'U' && !lost.includes(event)).pop();
-          const prompt = lastU ? { turnId: lastU[1], at: at(order.indexOf(lastU)) } : null;
-          // Without the send too: a send that is left would hide what becomes of the prompt.
-          return [at(order.indexOf('P')), null].flatMap((inputAt) => {
-            const newest = Math.max(at(places[places.length - 1]), prompt?.at ?? -Infinity, inputAt ?? -Infinity);
-            // And at the last moment the invariant holds.
-            return [...SWEEP_AFTER.map((after) => at(end) + after), newest + GATE_MS - 1].map((now) => ({
-              name: `${order.join(' ')} lost=${lost} unseen=${unseen} P=${inputAt !== null}, ${now - newest} ms after the newest`,
-              prompt,
-              inputAt,
-              now,
-            }));
-          });
-        });
-        for (const said of SWEEP_SAID) {
-          const lines = places.map((index) => {
-            const ago = NOW - at(index);
-            const [kind, turnId] = order[index];
-            return lineOf(kind === 'S' ? { s: turnId, ago, ...(said ? {} : { startedAgo: null }) } : { complete: turnId, ago });
-          });
-          yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, ids: ['A', 'B'], asked };
-        }
-      }
-    }
-    expect(goThrough(bases())).toEqual({ counts: GATE_COUNTS.sweep[part], examples: [] });
+    expect(goThrough(sweepBases(unseen))).toEqual({ counts: GATE_COUNTS.sweep[part], examples: [] });
   }, 180_000);
 
   /** The fields of each kind of mark that are read, as they are read: `payload.turn_id`; `*` when all are gone through. */
@@ -689,6 +763,26 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
     expect(await read({ inputAt: NOW - 2_000 }, NOW + 100_000)).toBe('no_record - - <- 2027-01-01T10-00-00 1');
     writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
     expect(await read({ inputAt: NOW - 2_000 }, NOW + 105_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
+  });
+
+  it.each<[string, readonly RecordLine[], Partial<CodexTurnQuery>, string]>([
+    [
+      'a line cut after the end of its turn, for a hook',
+      [...CLOSED_A, { raw: CUT_LINE }],
+      { prompt: { turnId: 'A', at: NOW - 2_000 } },
+      'waiting A 300000',
+    ],
+    [
+      'a line cut before a turn that began after the send',
+      [{ raw: CUT_LINE }, { s: 'D', ago: 90_000 }, { complete: 'D', ago: 2_000 }],
+      { inputAt: NOW - 100_000 },
+      'waiting D 90000',
+    ],
+  ])('is looked for while the old file may not have settled it: %s', async (_name, lines, query, before) => {
+    writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(lines));
+    expect(await read(query, NOW)).toBe(`${before} <- 2027-01-01T10-00-00 1`);
+    writeFileSync(rollout(NEW, `${CONV}_${id(3)}.jsonl`), textOf(OPEN_B));
+    expect(await read(query, NOW + 5_000)).toBe('open B 1000 <- 2027-01-01T11-00-00 1_3');
   });
 
   it('is looked for while the old file is still open (a rewind of a turn that never ended)', async () => {

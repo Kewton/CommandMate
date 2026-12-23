@@ -275,7 +275,7 @@ export interface Scenario {
   u: { turnId: string; ago: number } | null;
   p: number | null;
   answer: Answer;
-  /** The turn answered about and how long ago it began (null: not said); null for `no_record`. */
+  /** The turn answered about and how long ago it began (null: not said); null for `no_record`, and when none is named. */
   turn: readonly [turnId: string, startedAgo: number | null] | null;
   /** What section 2-2 says where PR-2a says `no_record`: PR-2b puts it back. */
   in2b?: 'closed' | 'unknown';
@@ -1290,6 +1290,82 @@ export const SCENARIOS: readonly Scenario[] = [
     answer: 'waiting',
     turn: ['B', 100_000],
   },
+  // Return 8: with a line that could not be read, nothing is settled for 60 s from the newest evidence.
+  {
+    name: '13: one cut line, and the only start says it is an old one: a turn that is not seen may be open',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 5_000, startedAgo: 300_000 },
+      { complete: 'A', ago: 4_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['A', 300_000],
+  },
+  {
+    name: '13 control: the same copy, its end 60 s old',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 61_000, startedAgo: 300_000 },
+      { complete: 'A', ago: 60_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '13: a cut line, then only an end: no turn to name, and the send is left',
+    lines: [{ raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' }, { complete: 'A', ago: 200_000 }],
+    u: null,
+    p: 10_000,
+    answer: 'waiting',
+    turn: null,
+  },
+  {
+    name: '13 control: that send is 60 s old',
+    lines: [{ raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' }, { complete: 'A', ago: 200_000 }],
+    u: null,
+    p: 60_000,
+    answer: 'no_record',
+    turn: null,
+  },
+  {
+    name: '13: the last start names no turn: waited for from that line',
+    lines: [{ s: 'A', ago: 90_000 }, { complete: 'A', ago: 80_000 }, { s: null, ago: 5_000 }],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: null,
+  },
+  {
+    name: '13: a cut line at the end of a long file, then content: waited for from that content',
+    lines: [{ raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' }, { content: 'function_call', ago: 5_000 }],
+    whole: false,
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: null,
+  },
+  {
+    name: '13: of two open turns the one that was the last one last is open: A, written again after C',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 90_000 },
+      { s: 'C', ago: 80_000 },
+      { s: 'D', ago: 70_000 },
+      { complete: 'D', ago: 65_000 },
+      { s: 'A', ago: 50_000, startedAgo: 90_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['A', 90_000],
+  },
   // A line cut short is neither empty nor JSON: these are no mark, and hide none.
   {
     name: '11: an empty line hides no start of the parent: its end is the child’s',
@@ -1750,12 +1826,70 @@ export interface GateCounts {
 }
 /** `sweep`: one part for each entry of {@link SWEEP_UNSEEN}, in its order. */
 export const GATE_COUNTS: { scenarios: GateCounts; sweep: readonly GateCounts[] } = {
-  scenarios: { held: 177, movedOn: 0, past: 26, pastMovedOn: 6, after: 199, afterMovedOn: 14, hooksAndSends: 92 },
+  scenarios: { held: 187, movedOn: 0, past: 28, pastMovedOn: 6, after: 217, afterMovedOn: 19, hooksAndSends: 94 },
   sweep: [
     { held: 537_600, movedOn: 0, past: 268_800, pastMovedOn: 3_360, after: 403_200, afterMovedOn: 64_708, hooksAndSends: 302_400 },
     { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
     { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 24_444, hooksAndSends: 302_400 },
     { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
     { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 24_444, hooksAndSends: 302_400 },
+  ],
+};
+
+// ---------------------------------------------------------------------------
+// The gate for every shape: nothing is asked about what the line may have been
+// ---------------------------------------------------------------------------
+
+/** The two kinds of line that cannot be read, written at `at`: a cut one, and a mark that names no turn. */
+export function unreadLines(at: number): { name: string; line: string }[] {
+  const nameless = (type: string) =>
+    JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload: { type } });
+  return [
+    { name: 'a cut line', line: CUT_LINE },
+    { name: 'a start with no id', line: nameless('task_started') },
+    { name: 'an end with no id', line: nameless('task_complete') },
+  ];
+}
+
+/** Every line a record of the third part is made of, written at `at`. */
+export const SHORT_LINES: readonly ((at: number) => RecordLine)[] = [
+  (at) => ({ s: 'A', ago: NOW - at }),
+  (at) => ({ s: 'A', ago: NOW - at, startedAgo: NOW - at + 300_000 }),
+  (at) => ({ s: 'A', ago: NOW - at, startedAgo: null }),
+  (at) => ({ complete: 'A', ago: NOW - at }),
+  (at) => ({ s: 'B', ago: NOW - at }),
+  (at) => ({ complete: 'B', ago: NOW - at }),
+  (at) => ({ s: 'C', root: 'A', ago: NOW - at }),
+  (at) => ({ content: 'function_call', ago: NOW - at }),
+];
+
+/**
+ * **A record with a line that cannot be read, put anywhere, settles nothing within
+ * {@link GATE_MS} of the newest evidence, whatever its shape**: `noRecordInTime` is 0. After
+ * that it waits no longer: `waitingPast` is 0. One count for each line put in × U and P × when
+ * it is read; no place is left out.
+ *
+ * An `open` has no end in time, so the gate cannot tell a wrong one from a right one: they are
+ * counted by the turn that is named, as 707692c9c answers them, and may not become more.
+ *
+ * Not seen: a cut line that is the last of its record. When it was written cannot be read.
+ */
+export interface UnreadCounts {
+  inTime: number;
+  noRecordInTime: number;
+  past: number;
+  waitingPast: number;
+  open: Record<string, number>;
+}
+export const UNREAD_COUNTS: { scenarios: UnreadCounts; short: UnreadCounts; sweep: readonly UnreadCounts[] } = {
+  scenarios: { inTime: 1_165, noRecordInTime: 0, past: 131, waitingPast: 0, open: { A: 72, B: 69, C: 137, X: 9 } },
+  short: { inTime: 113_010, noRecordInTime: 0, past: 103_662, waitingPast: 0, open: { A: 82_272, B: 37_696, C: 42_592 } },
+  // One part for each entry of SWEEP_UNSEEN, in its order.
+  sweep: [
+    { inTime: 2_327_040, noRecordInTime: 0, past: 1_301_760, waitingPast: 0, open: { A: 1_169_280, B: 1_169_280 } },
+    { inTime: 1_405_440, noRecordInTime: 0, past: 771_840, waitingPast: 0, open: { A: 967_680 } },
+    { inTime: 1_866_240, noRecordInTime: 0, past: 1_036_800, waitingPast: 0, open: { A: 887_040, B: 1_411_200 } },
+    { inTime: 1_405_440, noRecordInTime: 0, past: 771_840, waitingPast: 0, open: { B: 967_680 } },
+    { inTime: 1_866_240, noRecordInTime: 0, past: 1_036_800, waitingPast: 0, open: { A: 1_411_200, B: 887_040 } },
   ],
 };
