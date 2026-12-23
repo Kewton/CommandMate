@@ -277,7 +277,7 @@ describe('表 B: the real wait is given only by each entry (I6)', () => {
     const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
     const entry = text.lastIndexOf('\nif (isMain)');
     expect(entry).toBeGreaterThan(0);
-    const calls = [...text.matchAll(/heavyWaiter\(/g)].map((m) => m.index ?? -1);
+    const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(/g)].map((m) => m.index ?? -1);
     expect(calls.length).toBeGreaterThan(0);
     for (const at of calls) expect(at).toBeGreaterThan(entry);
   });
@@ -296,7 +296,7 @@ describe("表 B: only precheck's entry leaves the other prechecks out of its wai
   it.each(ENTRY_PEERS)('$file: precheckPeers: false given by its entry = $peersOff', ({ file, peersOff }) => {
     const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
     const entry = text.slice(text.lastIndexOf('\nif (isMain)'));
-    const waiters = [...entry.matchAll(/heavyWaiter\(\{([^}]*)\}\)/g)].map((m) => m[1]);
+    const waiters = [...entry.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(\{([^}]*)\}\)/g)].map((m) => m[1]);
     expect(waiters.length).toBeGreaterThan(0);
     for (const options of waiters) {
       expect(/\bprecheckPeers:\s*false\b/.test(options)).toBe(peersOff);
