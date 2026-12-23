@@ -811,8 +811,8 @@ export function formatReport(report) {
  *   lockRoot?: string, mergeLockRoot?: string, pgid?: number, lockSleep?: (ms: number) => void,
  *   acquireTrainLock?: typeof acquireMachineLockSync, runPrecheck?: typeof runPrecheckMain,
  *   pid?: number, random?: () => string,
- *   waitHeavy?: () => void,   before each train's precheck (#4631); only the entry gives the real one
- *   waitHeavyStep?: (limit: object | number) => { state?: string, timedOut?: boolean } | void,   before each vitest step in it (#4934; default: waitHeavy); only the entry gives the real one. `limit`: the budget, or — without one — the milliseconds
+ *   waitHeavy?: (budget?: object) => { state?: string, waitedMs?: number } | void,   before each train's precheck (#4631), asked with the budget when there is one (#4934 S1b); only the entry gives the real one (entryWaits)
+ *   waitHeavyStep?: (limit: object | number) => { state?: string, timedOut?: boolean } | void,   before each heavy step in it (#4934); only the entry gives the real one (entryWaits). `limit`: the budget, which needs this wait — without it the precheck is not started; with no budget, the milliseconds, and waitHeavy stands in for it
  *   resourceBudgetMs?: number,   the budget of those waits and of cpu.heavy (#4934 S1b); only the entry gives it, and without it they wait as before
  *   resourceTimers?: { clock?: () => number, sleep?: (ms: number) => void },   a test's clock for that budget
  *   acquireHeavyLock?: (timeoutMs: number) => { acquired: boolean, waitedMs: number, heldBy: string | null, release: () => void },

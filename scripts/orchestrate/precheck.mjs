@@ -771,7 +771,7 @@ export function parseArgs(argv) {
  *   error?: (line: string) => void,
  *   waitHeavy?: (timeoutMs: number) => { state?: string, timedOut?: boolean } | void,   before each vitest / next build step runs (#4631); only an entry gives the real one. stepWaitHeld judges the answer (#4934)
  *   expectHead?: string,      the HEAD the caller decided on: another one is not checked, nothing is recorded, exit 1
- *   holdAllHeavy?: boolean,   after the first hold no heavy step and no build step runs, all for that one cause (budgetedPrecheckDeps)
+ *   holdAllHeavy?: boolean,   after the first hold no heavy step and no build step runs, all for that one cause. The caller has a budget (budgetedPrecheckDeps): expectHead, onHeld, waitHeavy, acquireHeavyLock and lockNarrowTests are then required — one missing is exit 1, nothing run or recorded
  *   onHeld?: (cause: import('./resource-budget.mjs').HoldCause) => void,   the first hold's cause, once
  *   lockNarrowTests?: boolean, a narrow `related` / `tests` step takes cpu.heavy too, --heavy-to-ci or not (merge-pr, merge-train; #4934)
  *   table?: boolean,          false: the table contract is not read and no seal is touched (merge-train, #4664)

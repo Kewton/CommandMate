@@ -207,6 +207,8 @@ heavy-wait outer <deadline|unobservable> (attempt <k> not started); waited=<秒>
 段の失敗と保留が重なったら exit 1（失敗が裁定）で、走らせなかった段の原因を `also not run: held=…` と添える。
 `merge-pr.mjs` が自分で取り込んだ HEAD の precheck では、広い段はロックを取らずに `<段>=ci` と記録して PR の CI に任せる（#4265）。始める前の待ちと、手元に残る狭い段では、ここでも保留になりうる。
 
+次の字の exit 1 は保留ではなく、道具の中の配線の欠け（資源待ちの予算か待ちが渡っていない。#4934）。重い段・push・merge・verify はしていない。打ち直しても同じなので、道具を直す: `asked without its budget`・`(waitHeavyStep) was not given with the budget`・`the caller has a budget and did not give <鍵>`。
+
 ## 6-1-1 precheck の負荷による timeout
 
 precheck のうち全ファイルを走査するガードのテスト（`tests/unit/guards` の下）が `Test timed out in 5000ms` で落ちるのは、多くの場合マシンの負荷（同じマシンの CI ランナーなど）によるもので、作業とは関係しない。ワーカーへ再指示しない。すぐに再実行しても同じ負荷で落ちる。1 分の load average が論理 CPU 数の目安を下回るまで待ってから、同じ HEAD で precheck を再実行する。
