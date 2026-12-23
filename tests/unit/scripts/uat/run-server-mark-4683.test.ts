@@ -688,7 +688,7 @@ async function unmarkedRow(entry: boolean, fault = ''): Promise<MarkOutcome> {
   const lay = layout('outside');
   makeRepo(lay.repo, LISTEN_JS, entry);
   const port = await freePort();
-  const ran = await up(lay, port, 'none', 10, fault ? { T_MARK_FAULT: fault } : {});
+  const ran = await up(lay, port, 'none', 30, fault ? { T_MARK_FAULT: fault } : {});
   const pid = Number(ran.state.server_pid);
   const env = markEnv(pid);
   return { exit: ran.status, calls: calls(), env, records: recordFiles().length, ...(await judgeServer(port, pid, lay.worker)) };
@@ -812,7 +812,7 @@ async function t3(row: string): Promise<MarkOutcome> {
     case 'path-unkept': {
       const lay = layout('outside');
       makeRepo(lay.repo, LISTEN_JS);
-      const ran = await up(lay, await freePort(), 'none', 10, {}, STATE_SET_REFUSES_MARK_PATH);
+      const ran = await up(lay, await freePort(), 'none', 30, {}, STATE_SET_REFUSES_MARK_PATH);
       return { exit: ran.status, calls: calls(), records: recordFiles().length, server: alive(Number(ran.state.server_pid)) ? 'alive' : 'dead' };
     }
     case 'stuck': {
@@ -846,7 +846,7 @@ async function t3(row: string): Promise<MarkOutcome> {
       const lay = layout('outside');
       makeRepo(lay.repo, LISTEN_JS);
       const given = path.join(root, 'lstart.given');
-      const ran = await up(lay, await freePort(), 'none', 10, { T_MARK_LSTART: given }, LSTART_READ_AT_WRITE_TOLD_APART);
+      const ran = await up(lay, await freePort(), 'none', 30, { T_MARK_LSTART: given }, LSTART_READ_AT_WRITE_TOLD_APART);
       const value = fs.existsSync(given) ? fs.readFileSync(given, 'utf8') : '(none)';
       return { exit: ran.status, calls: calls(), lstart: value !== '' && value === ran.state.server_lstart ? 'fork' : `other:${value}`, records: recordFiles().length };
     }

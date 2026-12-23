@@ -9,7 +9,10 @@
  * a small node server. A stand-in for lsof is first on `up`'s PATH (in this test's dir): it writes down each look at
  * a port with its form — narrow with `-p`, wide without — sleeps the row's seconds for that form and hands over to
  * the real one. In other-listens its narrow form adds one line to the real answer, the server's number with a 0
- * after it, so that a success read by a part of a line shows. Times are `up`'s own marks (mark:up-exit, perl's Time::HiRes) and the stand-in's.
+ * after it, so that a success read by a part of a line shows. It does so only until `up` has marked E10: a clean-up
+ * that looked narrowly would get the real answer (nobody) and stop the server. In listens-wide-slow the server listens
+ * only after the second look has begun, so the first one had ended without it. Times are `up`'s own marks
+ * (mark:up-exit, perl's Time::HiRes) and the stand-in's.
  *
  * Known limit: no row has a narrow look slower than 1 s. The looks are made one after the other, so a server's end
  * is noticed only after the look under way; a narrow look of over 3 s would be late.
@@ -54,15 +57,22 @@ const pathOf = (command: string): string =>
 const REAL_LSOF = pathOf('lsof');
 const HAS_TOOLS = pathOf('tmux') !== '' && REAL_LSOF !== '';
 
-/** W2: E1 → E10 with N = 2. */
+/** W2: E1 → E10 with N = 2. The longest is never-wide-slow's; never-slow's is a number of looks (see the oracle). */
 const WAIT_MIN_SEC = 2;
 const WAIT_MAX_SEC = 5;
+const NEVER_SLOW_MAX_LOOKS = 3;
 /** W4: the server's end → E9. */
 const NOTICE_SEC = 3;
 
+/** Listens once <its dir>/listen exists. */
 const LISTEN_JS = `
-require('net').createServer((s) => s.end()).listen(Number(process.env.CM_PORT), '127.0.0.1');
-setInterval(() => {}, 1 << 30);
+const fs = require('fs');
+const go = require('path').join(require('path').dirname(process.argv[1]), 'listen');
+const timer = setInterval(() => {
+  if (!fs.existsSync(go)) return;
+  clearInterval(timer);
+  require('net').createServer((s) => s.end()).listen(Number(process.env.CM_PORT), '127.0.0.1');
+}, 20);
 `;
 const IDLE_JS = `setInterval(() => {}, 1 << 30);\n`;
 /** Ends, without having listened, once <its dir>/die exists. */
@@ -167,7 +177,7 @@ if [ -n "$form" ]; then
     perl -MTime::HiRes=time -e 'printf "%s %.3f\\n", $ARGV[0], time' "$form" >>'${looksFile}'
     if [ "$form" = narrow ]; then sleep ${narrowSec}; else sleep ${wideSec}; fi
 fi
-if [ "$form" = narrow ] && [ '${longerPid ? 'longer' : ''}' = longer ]; then
+if [ "$form" = narrow ] && [ '${longerPid ? 'longer' : ''}' = longer ] && ! grep -q '^E10 ' '${markDir}/up-exits' 2>/dev/null; then
     '${REAL_LSOF}' "$@"
     echo "\${pid}0"
     exit 0
@@ -259,6 +269,11 @@ async function waitRow(row: TableRow): Promise<WaitOutcome> {
     await waitFor(() => !alive(pid), 'the end of the server');
     serverEnd = Date.now() / 1000;
   }
+  if (setup.server === 'listens') {
+    // The second look, not the first: a look is written down before the real lsof runs, so the first could still see it.
+    await waitFor(() => looks().length > 1, 'the second look of the wait');
+    fs.writeFileSync(path.join(root, 'listen'), '');
+  }
 
   const { exit, stderr } = await running;
   const all = marks();
@@ -270,16 +285,18 @@ async function waitRow(row: TableRow): Promise<WaitOutcome> {
   const exits = ways.map((mark) => mark.name).join('>');
   observed.push({ row: name, exits, forms: FORMS.filter((form) => seen.some((look) => look.name === form)) });
 
+  const inWait = seen.filter((look) => look.t >= from && !(out && look.t > out.t));
+
   let waited: WaitOutcome['waited'] = 'n/a';
   let lookTook: WaitOutcome['lookTook'] = 'n/a';
   if (setup.server === 'never-listens') {
     const sec = at('E10') - from;
-    // no E10 at all (`up` was killed at its limit) is late too
-    waited = sec < WAIT_MIN_SEC ? 'early' : sec <= WAIT_MAX_SEC ? 'in-window' : 'late';
+    // no E10 at all (`up` was killed at its limit) is late too: sec is NaN
+    const inTime = name === 'never-slow' ? sec >= WAIT_MIN_SEC && inWait.length <= NEVER_SLOW_MAX_LOOKS : sec <= WAIT_MAX_SEC;
+    waited = sec < WAIT_MIN_SEC ? 'early' : inTime ? 'in-window' : 'late';
     const took = /did not listen on \d+ within 2 s \(the last look took (\d+) s\)/.exec(stderr);
     lookTook = took === null ? 'absent' : Number(took[1]) >= setup.narrowSec ? 'shown' : 'wrong';
   }
-  const inWait = seen.filter((look) => look.t >= from && !(out && look.t > out.t));
   const outcome: WaitOutcome = {
     exits,
     exit,

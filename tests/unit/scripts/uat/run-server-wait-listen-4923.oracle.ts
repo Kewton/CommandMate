@@ -8,7 +8,10 @@
  *   W1  `up` ends with 0 only after the server it started was itself seen listening on the port. Somebody else's
  *       listening there is no success, nor is a number that only begins with the server's.
  *   W2  N is seconds by the clock, not a number of looks: a slow look does not multiply it. The clock is read in
- *       whole seconds, so E10 comes more than N s after the wait began and, with looks of up to 1 s, by N + 3.
+ *       whole seconds, so E10 comes more than N s after the wait began. When it is late is said by the row:
+ *       never-wide-slow (quick looks): after N + 3 s. never-slow: from the 4th look of the wait on, not by seconds.
+ *       Each look sleeps 1 s or more, so the third ends over 3 s after the wait began, past N = 2 in whole seconds:
+ *       a right wait makes at most 3, however slow the machine.
  *   W3  the looks of the wait ask about the server's pid alone (the narrow form). The look at the whole port (the
  *       wide form), which takes many seconds on a busy machine, is not made during the wait.
  *   W4  a server that ends while `up` waits is noticed within 3 s (E9).
@@ -19,6 +22,7 @@
  *
  * ## The cells: the form of the look × what the server does (LOOK_CELLS)
  * A cell is reached by the rows named, or is `never` with the reason. The test counts them from what the rows did.
+ * Not counted: the pairs of a look's seconds and N, and `--wait-listen 0` (up-ack-wait-4859 has it).
  */
 
 /** never-slow・never-wide-slow・other-listens: N = 2; ends-wide-slow・listens-wide-slow: N = 30. */
@@ -39,7 +43,7 @@ export interface RowSetup {
   /** How long the stand-in for the look sleeps before the real one, by form. */
   narrowSec: number;
   wideSec: number;
-  /** The narrow form also answers the server's number with a 0 after it (the real answer is kept). */
+  /** Until E10 the narrow form also answers the server's number with a 0 after it (the real answer is kept). */
   longerPid?: true;
 }
 export const ROW_SETUPS: Readonly<Record<RowName, RowSetup>> = {
@@ -66,7 +70,10 @@ export interface WaitOutcome {
   /** The ways `up` marked, in order. */
   exits: string;
   exit: number;
-  /** W2: E1 → E10, 2 s to 5 s. n/a: not timed in this row. */
+  /**
+   * W2, E1 → E10. early: under 2 s. late: no E10, or over 5 s (never-wide-slow) / 4 looks or more (never-slow).
+   * n/a: not judged in this row.
+   */
   waited: 'in-window' | 'early' | 'late' | 'n/a';
   /** W4: the server's end → E9, at most 3 s. */
   noticed: 'prompt' | 'late' | 'n/a';
