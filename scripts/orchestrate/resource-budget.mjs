@@ -295,7 +295,9 @@ export function holdFields(cause) {
 
 /**
  * What to do about the hold before `tool` is run again. The hold gave the tool's lock back, so the next run
- * queues for it again at the end: the machine is waited for before that, not while holding it.
+ * queues for it again at the end: the machine is waited for before that, not while holding it. What could not
+ * be read is looked at before that wait: `ps`, or the lock's place. An answer that was none (`wait-answer`,
+ * `acquire-answer`) is a fault of the tool: the same call ends the same way.
  *
  * @param {HoldCause} cause
  * @param {'merge-pr' | 'merge-train'} tool
@@ -303,12 +305,15 @@ export function holdFields(cause) {
  *   taken in already does not pass --heavy-to-ci (#4265)
  */
 export function rerunHint(cause, tool, { refreshed = false } = {}) {
+  const { point } = cause;
+  if (point === 'wait-answer' || point === 'acquire-answer') return `a fault in the tool, not in the machine: ${tool} would end the same way — fix what gives it its waits (docs/orchestrate/exit-codes.md 6-1-1)`;
   const lock = tool === 'merge-train' ? 'train' : 'merge';
   const again =
     `outside the ${lock} lock, let \`node scripts/orchestrate/heavy-runs.mjs wait\` end first, then run ${tool} again with the same arguments (it queues for the ${lock} lock again, at the end)` +
     `${refreshed ? '; develop is taken in already, so that run may not pass --heavy-to-ci and may run the wide steps here' : ''}`;
   if (cause.releaseUnconfirmed) return `look at the cpu.heavy lock directory first (its <lock> may be left there), then ${again}`;
   if (cause.unconfirmed) return `why the lock was not taken is not confirmed: start from held-by, then ${again}`;
-  if (cause.point?.startsWith('ps-')) return `${again}; if it stays, run \`ps -axo pid=,ppid=,comm=,args=\` by hand and see whether it answers`;
+  if (point?.startsWith('ps-')) return `run \`ps -axo pid=,ppid=,comm=,args=\` by hand first and see whether it answers; when it does, ${again}`;
+  if (point) return `look at the place of the cpu.heavy lock first (its permissions, a broken file: ${point}), then ${again}`;
   return again;
 }

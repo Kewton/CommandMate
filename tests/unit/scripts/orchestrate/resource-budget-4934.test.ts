@@ -79,6 +79,7 @@ interface BudgetModule {
   /** Until `entryWaits` (the 9th version), as `realStepWaiter` below. */
   budgetedOuterWait?: (o: Record<string, unknown>) => (budget: unknown) => WaitAnswer;
   budgetedAcquire: (o: Record<string, unknown>) => Lock;
+  rerunHint: (cause: Record<string, unknown>, tool: string) => string;
 }
 const ORCH = path.resolve(__dirname, '../../../../scripts/orchestrate');
 const BUDGET_PATH = path.join(ORCH, 'resource-budget.mjs');
@@ -1435,6 +1436,12 @@ describe('#4934 S1b: the table itself', () => {
         expect({ tool, key, ok: typeof given === 'string' ? value : right && reds.length > 0 }).toEqual({ tool, key, ok: true });
       }
     }
+  });
+
+  it.each([['wait-answer', ''], ['acquire-answer', ''], ['ps-exit', '`ps -axo'], ['ps-timeout', '`ps -axo'], ['list-queue', 'place of the cpu.heavy lock'], ['lock-owner', 'place of the cpu.heavy lock'], ['acquire-throw', 'place of the cpu.heavy lock'], [undefined, 'outside the merge lock']])('the hint of a hold with point=%s names first: %s', (point, first) => {
+    const hint = product().rerunHint({ stage: 'acquire', reason: point ? 'unobservable' : 'deadline', point }, 'merge-pr');
+    const at = [first || 'fault in the tool', WAIT_FIRST, 'again with the same arguments'].map((words) => hint.indexOf(words));
+    expect({ named: at[0] >= 0, thenAgain: at[0] < at[1] && at[1] < at[2], again: at[2] >= 0 }).toEqual({ named: true, thenAgain: first !== '', again: first !== '' });
   });
 
   it('does not run as root, where a chmod is no fault', () => {

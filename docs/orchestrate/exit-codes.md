@@ -190,7 +190,9 @@ held=<stage> reason=<deadline|unobservable|unknown>[ cause=unconfirmed held-by=<
 heavy-wait outer <deadline|unobservable> (attempt <k> not started); waited=<秒>s[ point=<point> errno=<errno>] task=<id|unknown>
 ```
 
-`<stage>` は `outer`（precheck の前の待ち）・`step-ps`（段の前の待ち）・`acquire`（`cpu.heavy` の取得）・`precheck`（原因の名が無い。`waited` も無い）。打ち直し方:
+`<stage>` は `outer`（precheck の前の待ち）・`step-ps`（段の前の待ち）・`acquire`（`cpu.heavy` の取得）・`precheck`（原因の名が無い。`waited` も無い）。
+
+`merge-pr.mjs`・`merge-train.mjs` の打ち直し方（`wait-verify.mjs` は `--reverify --task <id>` で検証し直す。[3-4 3 の対応](#3-4-3-の対応)）。先に下の「打ち直す前に見る物」に当たるかを見る:
 
 1. **マージ・train のロックの外で** `node scripts/orchestrate/heavy-runs.mjs wait` を通す（ほかの重い走りが無くなると終わる。ロックを持ったまま待つと、ほかのマージも止まる）
 2. **同じ引数で打ち直す**。保留でロックの札は返しているので、打ち直しは列の最後に並び直す。待ちの後にまた別の重い走りが始まれば、もう一度保留になりうる
@@ -202,7 +204,9 @@ heavy-wait outer <deadline|unobservable> (attempt <k> not started); waited=<秒>
 
 - `release=unconfirmed`: 遅れて取れたロックを返せたか確かめられていない。先に lock root の `cpu.heavy.lock` を見る（残っていると次は取れない）
 - `cause=unconfirmed`: 期限までに取れなかった。原因は確かめていないので、`held-by` の字（持ち主・札・読めなかった場所）から見る
-- `point=ps-exit`・`ps-timeout` が続く: `ps -axo pid=,ppid=,comm=,args=` を手で流し、答えるかを見る
+- `point=ps-exit`・`ps-timeout`: 先に `ps -axo pid=,ppid=,comm=,args=` を手で流し、答えるかを見る。答えたら上の 1・2
+- `stage` が `acquire` で `point` がロックの場所の名（`list-queue`・`lock-owner`・`acquire-throw` など）: 先に lock root の `cpu.heavy` の置き場（権限・壊れたファイル）を見る。直したら上の 1・2
+- `point=wait-answer`・`acquire-answer`: 待ちや取得の答えが形になっていない。道具の中の誤りで、打ち直しても同じ（`wait-verify.mjs` の `wait-answer` も）。打ち直さず、道具を直す（exit 3 のままで、重い段・push・merge・verify はしていない）
 
 段の失敗と保留が重なったら exit 1（失敗が裁定）で、走らせなかった段の原因を `also not run: held=…` と添える。
 `merge-pr.mjs` が自分で取り込んだ HEAD の precheck では、広い段はロックを取らずに `<段>=ci` と記録して PR の CI に任せる（#4265）。始める前の待ちと、手元に残る狭い段では、ここでも保留になりうる。
