@@ -1114,7 +1114,7 @@ echo "exit=$?"   # 0 → マージ済み / 1 → 出力を読む / 2 → ツリ�
 node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$DATE" --issues "$RUN_ISSUES" --queue "$MERGE_ISSUES"  # 4245,3883/d1,3883@3889
 ```
 
-列は exit 4 だけを自動でやり直す（3 は止まる。`held=` の読み方は docs/orchestrate/exit-codes.md の 6-1-1）。根拠: docs/orchestrate/ci-merge.md#6-2-マージの列--queue
+列は exit 4 だけを自動でやり直す。根拠: docs/orchestrate/ci-merge.md#6-2-マージの列--queue
 
 衝突で止まったときは、意味を見て解消（機械解決は module-reference などの共有ファイルだけ）してコミットし、同じ引数で再実行する。
 
