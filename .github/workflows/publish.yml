@@ -162,8 +162,9 @@ jobs:
       # `main` push of ci-pr.yml had already run on this very commit. Instead,
       # require that run's verdict: the latest github-actions check runs named
       # `Unit Tests` and `Build` (main's required checks) on the tag commit must
-      # be completed/success. A failure, a check that never appears or never
-      # finishes within 45 minutes, or a `gh` error all exit 1 here, before
+      # be completed/success, and so must every `Unit Tests` / `E2E Tests` shard,
+      # which the script reads whatever `--checks` says (#4926).
+      # A failure, a check that never appears or never finishes within 45 minutes, or a `gh` error all exit 1 here, before
       # anything is built or published. Logic and tests:
       # scripts/check-release-ci.mjs, tests/unit/scripts/release/.
       - name: Require CI to have passed on the tag commit
