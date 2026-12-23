@@ -337,7 +337,7 @@ export const INNER_KEYS: readonly string[] = ['waitHeavy', 'acquireHeavyLock', '
 export const NO_BUDGETS: readonly unknown[] = [Infinity, NaN, 0, -1, 1.5, null, '120000', Object.create(null)];
 /** Answers without a `state`, as waits gave them before S1b: none lets a step run where there is a budget. */
 export const OLD_ANSWERS: Readonly<Record<string, unknown>> = { nothing: undefined, notTimedOut: { timedOut: false }, unread: { timedOut: false, unreadable: 'ps failed' } };
-const NO_ANSWER = Object.fromEntries(Object.keys(OLD_ANSWERS).map((name) => [name, inner('step-ps', { reason: 'unobservable', point: 'wait-answer', ...PLAIN }, { okRecorded: false, heavyFree: true })]));
+const NO_ANSWER = Object.fromEntries(Object.keys(OLD_ANSWERS).map((name) => [name, inner('step-ps', { reason: 'unobservable', point: 'wait-answer', ...PLAIN }, { okRecorded: false, heavyFree: true, sameCause: true })]));
 const MAY_MISS_BOTH = {
   run: '無ければ本物の spawnSync で同じ段を流す。待ち・錠・HEAD の照らしは残るので、保留が成功に変わらない',
   now: '無ければ本物の時計。記録の時刻と秒だけに使い、待ちの長さは予算の時計が決める',
@@ -481,7 +481,7 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M33', '予算の値の確かめを外す', 'resource-budget.mjs:budgetProblem', 'R10 grant', 'W13a W13b W13c'),
   m('M34', 'precheck の必須の確かめから holdAllHeavy と budget を外す', PRE, 'R13 precheck の答え', 'W4f W4g W5f W5g W14a W14b W16a W16b'),
   m('M35', 'CI に任せる判定を、保留の判定より先に戻す', PRE, 'R13 precheck の答え', 'S28 S29'),
-  m('M36', 'precheck の記録からだけ point を落とす', PRE, 'R13 precheck の答え', 'F4 F5 F9 F10 S25 S26 S27 S28 S29'),
+  m('M36', 'precheck の記録からだけ point を落とす', PRE, 'R13 precheck の答え', 'F4 F5 F9 F10 S25 S26 S27 S28 S29 W15a W15b'),
   m('M37', 'wait-verify の案内が原因を見ない', 'wait-verify.mjs:recordHeld', 'R11 askWait', 'X19'),
   m('M38', 'merge-train の報告の reason から原因を落とす', MT, 'R13 precheck の答え', 'F3 F5 F8 F10 S24 S29'),
   m('M39', '段の前の待ちの答えを askWait に通さず、昔の形で読む', PRE, 'R11 askWait', 'W15a W15b'),
