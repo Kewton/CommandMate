@@ -28,6 +28,12 @@ export interface UseOptimisticPaneMessagesArgs {
   worktreeId: string;
   /** The server-side transcript the pending bubbles are merged into. */
   serverMessages: ChatMessage[];
+  /**
+   * Issue #4962: the seat `serverMessages` is the transcript of (instance id, else the tool id). A pane
+   * keeps its mount when its seat is switched: pass it always, so another seat's message of the same text
+   * never confirms a row.
+   */
+  seat?: string;
   /** Refetch after a send resolves, so reconciliation is prompt. */
   onSent: () => void | Promise<void>;
   /**
@@ -69,6 +75,7 @@ export interface UseOptimisticPaneMessagesArgs {
 export function useOptimisticPaneMessages({
   worktreeId,
   serverMessages,
+  seat,
   onSent,
   onNotSent,
   retargetDraftKey,
@@ -150,6 +157,7 @@ export function useOptimisticPaneMessages({
   return usePendingMessages({
     worktreeId,
     serverMessages,
+    seat,
     sendFn: sendMessageFn,
     onSent,
     connectivity: pendingConnectivity,

@@ -728,6 +728,8 @@ function SessionTileCard({
   } = usePendingMessages({
     worktreeId: worktree.id,
     serverMessages,
+    // Issue #4962: the transcript is the shown instance's; a row sent to another one waits for its own.
+    seat: resolvedInstanceId,
     sendFn: sendThroughStaleTargetGate,
     onSent: refreshMessages,
     connectivity,
