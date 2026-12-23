@@ -1063,6 +1063,7 @@ function oneTrain(o, deps) {
         Object.assign(verified, { runId: ev.run.id, checkSuiteId: ev.run.checkSuiteId, attempt: ev.run.attempt });
         report.ci = { summary: verdict.summary, failed: verdict.failed.map((c) => `${c.name}:${c.bucket}`), statuses: ev.statuses, others: ev.others };
         if (verdict.state === 'fail') {
+          // Also true when a check was skipped: ownFailed is empty then too (see judgeTrain, #4926).
           const onlyOthers = verdict.ownFailed.length === 0;
           if (rerunFrom !== null || onlyOthers) {
             trainLine('fail', 'red', id, `T=${T}`);
