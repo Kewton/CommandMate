@@ -690,7 +690,7 @@ export function mergeOne(o, deps) {
       if (waited.state !== 'free') {
         const cause = waitHold('outer', waited);
         deps.onHeld?.(cause);
-        error(`merge #${issue}: on hold before the precheck of ${head.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr')}`);
+        error(`merge #${issue}: on hold before the precheck of ${head.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr', { refreshed })}`);
         return HELD_EXIT;
       }
       records = readRecords(o.runDir, o.issues).records;
@@ -759,7 +759,7 @@ export function mergeOne(o, deps) {
         // precheck exit 3: a heavy step was not run — undecided, not failed.
         const cause = held ?? UNNAMED_HOLD;
         deps.onHeld?.(cause);
-        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (a heavy step was not run): ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr')}`);
+        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (a heavy step was not run): ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr', { refreshed })}`);
         return HELD_EXIT;
       }
       if (code !== 0) {

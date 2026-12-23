@@ -72,10 +72,12 @@
  * recorded — or could not be read there, even if it came back since (nothing is recorded: an ok would belong
  * to neither HEAD, #4934; headFlag, recordResult) —, 2 usage
  * error or a dirty tree (the result would not belong to HEAD), 3 held: a heavy
- * step could not take cpu.heavy within HEAVY_LOCK_TIMEOUT_SEC, the machine's other
- * heavy runs did not end, or one of the two could not be read — inside merge-pr
- * and merge-train both waits share their budget (resource-budget.mjs, #4934) — and
- * was not run (EXIT_HELD; run it again).
+ * step could not take cpu.heavy within HEAVY_LOCK_TIMEOUT_SEC (or the lock could
+ * not be read) and was not run (EXIT_HELD; run it again). The wait for the machine's
+ * other heavy runs holds a step only inside merge-pr and merge-train: there it shares
+ * a budget with cpu.heavy (resource-budget.mjs, #4934), and running out or a `ps`
+ * that cannot be read is a hold. On its own this script waits for them without an
+ * end, and goes on when `ps` cannot be read (heavy-runs.mjs).
  *
  * Usage:
  *   node scripts/orchestrate/precheck.mjs --run-dir <dir> --issues <range> --issue <N> --worktree <path>
