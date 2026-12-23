@@ -402,7 +402,7 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M3a', '残り 0 で ps を呼ぶ', WAIT, 'R10 grant', 'G1 G2 G3 G5 X1 X5'),
   m('M3b', '残りを 2 度採る', 'resource-budget.mjs:makeResourceBudget', 'R10 grant', 'X1b'),
   m('M4', '遅れた取得をそのまま使う', TAKE, 'R3 acquireMachineLockSync', 'X3a S14 S16 S23 S24'),
-  m('M4b', 'kept を「返した」と読む', TAKE, 'R4 release', 'X3c'),
+  m('M4b', 'kept を「返した」と読む', 'resource-budget.mjs:givenBack', 'R4 release', 'X3c'),
   m('M5', 'hooks.startOf を渡さない', TAKE, 'R2 boundedStartOf', 'X4a X4b'),
   m('M5e', '前後の壁時計を照らさない', START, 'R2 boundedStartOf', 'X4g'),
   m('M5f', '2 枚目の札の前に残りを見ない', START, 'R2 boundedStartOf・R10 grant', 'X4b'),
