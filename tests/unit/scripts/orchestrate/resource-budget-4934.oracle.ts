@@ -278,8 +278,8 @@ const X: Row[] = [
     exit: 3, merges: [4264], firstOuterCap: 10_000, outerReads: 9, waited: 75, capsOk: true, inBudget: true, held: { stage: 'outer', ...DEADLINE },
   }),
   row('X14', '-', 'precheck の expectHead が違う: 記録なし、exit 1、段 0', PRE, 'R7 rev-parse。別の SHA', { exit: 1, steps: [], prechecks: 0 }),
-  row('X15', '-', 'heavyWaiter( と budgetedOuterWait( は if (isMain) の後ろだけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで main の中へ 1 つ足す', { entries: [true, true, true, true], copy: false }, 'green'),
-  row('X16', '-', 'precheckPeers は precheck の入口だけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで足す', { entries: [true, true, true], copy: false }, 'green'),
+  row('X15', '-', '待ちは if (isMain) の後ろで 1 回だけ作り、main へそのまま渡す: precheck は heavyWaiter(、ほかの 3 つは entryWaits(', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで、main の中へ 1 つ足す・返りを捨てる・後ろで上書きする', { entries: [true, true, true, true], copies: Array(3).fill({ changed: true, given: false }) }),
+  row('X16', '-', 'precheckPeers は precheck の入口だけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで足す', { entries: [true, true, true], copy: false }),
   row('X18', '-', '段の待ち 5400 秒: ほかの vitest が 5385 秒で消えれば、空いたと見て進む', 'precheck.mjs:stepHeavyWaiter', 'R1 readPs（渡した偽の表）・R10 grant。偽の時計', { free: true, waitedSec: 5385, reads: 360 }, 'green'),
 ];
 
@@ -445,5 +445,5 @@ export const OUTSIDE_REDS: Readonly<Record<string, readonly string[]>> = {
 export const COUNTS = { G: 42, S: 27, X: 36, F: 19, W: 30, A: 5, M: 46 };
 /** Of the 46 mutations, the ones expected to stay green. */
 export const EQUIVALENT_MUTATIONS = ['M14b'];
-export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X15', 'X16', 'X18', 'F36', 'F43', 'F45',
+export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X18', 'F36', 'F43', 'F45',
   'W7', 'W8', 'W9a', 'W9b', 'W10a', 'W10b', 'W11a', 'W11b'];

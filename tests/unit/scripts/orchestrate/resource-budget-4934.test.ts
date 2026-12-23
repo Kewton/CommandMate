@@ -997,13 +997,15 @@ function smallBudget(totalMs: number) {
 const ENTRIES = ['precheck.mjs', 'merge-pr.mjs', 'merge-train.mjs', 'wait-verify.mjs'];
 const sourceOf = (file: string) => fs.readFileSync(path.join(ORCH, file), 'utf8');
 const withCall = (text: string, call: string) => text.replace('\nif (isMain)', () => `\n${call}\nif (isMain)`);
-const givenByEntryOnly = (text: string): boolean => {
+/** Made once, in the entry: precheck's by heavyWaiter; the others' by entryWaits, spread last into the one call of `main`. */
+const givenByEntryOnly = (text: string, own = text.includes("label: 'precheck'")): boolean => {
   const entry = text.lastIndexOf('\nif (isMain)');
-  const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(/g)].map((c) => c.index ?? -1);
-  return entry > 0 && calls.length > 0 && calls.every((at) => at > entry);
+  const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait|entryWaits)\(/g)].map((c) => c.index ?? -1);
+  const given = own ? /\bmain\(process\.argv\.slice\(2\), \{ waitHeavy: heavyWaiter\(/ : /\bmain\(process\.argv\.slice\(2\), \{ (?:[^{}]*, )?\.\.\.entryWaits\('[\w-]+'\) \}\)/;
+  return entry > 0 && calls.length === 1 && calls[0] > entry && given.test(text.slice(entry)) && text.slice(entry).match(/\bmain\(/g)?.length === 1;
 };
 const noPeersOption = (text: string): boolean => {
-  const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(\{([^}]*)\}\)/g)];
+  const calls = [...text.matchAll(/entryWaits\(([^)]*)\)/g)];
   return calls.length > 0 && calls.every((c) => !c[1].includes('precheckPeers'));
 };
 
@@ -1286,11 +1288,16 @@ const SCENES: Record<string, Scene> = {
   X14: () => precheckAlone(() => ({ expectHead: HEAD_B })),
   X15: () => ({
     entries: ENTRIES.map((file) => givenByEntryOnly(sourceOf(file))),
-    copy: givenByEntryOnly(withCall(sourceOf('merge-pr.mjs'), "const early = () => budgetedOuterWait({ label: 'merge-pr' });")),
+    copies: [
+      withCall(sourceOf('merge-pr.mjs'), "const early = () => entryWaits('merge-pr');"),
+      // Its answer dropped; a key of it overwritten behind it.
+      sourceOf('merge-pr.mjs').replace(/(\n *)(process\.exit\(main\(.*), \.\.\.(entryWaits\('merge-pr'\)) /, '$1$3;$1$2 '),
+      sourceOf('merge-pr.mjs').replace("...entryWaits('merge-pr') }", "...entryWaits('merge-pr'), resourceBudgetMs: 1 }"),
+    ].map((text) => ({ changed: text !== sourceOf('merge-pr.mjs'), given: givenByEntryOnly(text) })),
   }),
   X16: () => ({
     entries: ENTRIES.slice(1).map((file) => noPeersOption(sourceOf(file))),
-    copy: noPeersOption(withCall(sourceOf('merge-pr.mjs'), "const early = () => budgetedOuterWait({ label: 'merge-pr', precheckPeers: false });")),
+    copy: noPeersOption(withCall(sourceOf('merge-pr.mjs'), "const early = () => entryWaits('merge-pr', { precheckPeers: false });")),
   }),
   X18: () => {
     const at = { t: 0, reads: 0 };
