@@ -29,6 +29,7 @@ import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from 'node:child_process';
 import ts from 'typescript';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toolChildEnv } from '../../../helpers/orchestrate-tool-child';
 import { walkTree } from '../../../helpers/tolerant-walk';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import * as precheckModule from '../../../../scripts/orchestrate/precheck.mjs';
@@ -1069,7 +1070,7 @@ const played = (id: string, keys: readonly string[], scene: (key: string) => Obs
 const withoutKey = (id: string, tool: Tool, entry: Entry) => played(id, ENTRY_KEYS[tool], (drop) => parts({
   waits: () => judged(entry({ drop })),
   skipped: () => {
-    process.env.CM_HEAVY_RUNS_NO_WAIT = '1';
+    Object.assign(process.env, toolChildEnv());
     return judged(entry({ drop }));
   },
 }));
