@@ -39,7 +39,7 @@ import { readPsReal, waitForNoHeavy } from '../../../../scripts/orchestrate/heav
 import { acquireMachineLockSync, lockPathOf, queueDirOf, sleepSync, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import {
   COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, WAIT_FIRST, heldOf, unconfirmedOf,
-  BUDGETS, ENTRY_KEYS, INNER_KEYS, OUTSIDE_REDS, eachKey, type Tool,
+  BUDGETS, ENTRY_KEYS, INNER_KEYS, MAY_MISS, NOT_GIVEN, OUTSIDE_REDS, WAIT_VALUES, eachKey, type Tool,
 } from './resource-budget-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -1043,8 +1043,7 @@ function depsReadByMain(more = ''): { names: string[]; hidden: string[] } {
 }
 
 /** The files under scripts/ that can be started by themselves and take a wait, or precheck's `main`; and the two parts. */
-function waitingEntries(): string[] {
-  const root = path.resolve(ORCH, '..');
+function waitingEntries(root = path.resolve(ORCH, '..')): string[] {
   const found: string[] = [];
   walkTree(root, (full, name, stat) => {
     if (name === 'node_modules') return false;
@@ -1353,9 +1352,13 @@ const SCENES: Record<string, Scene> = {
   ...played('W5', INNER_KEYS, (dropInner) => judged(mt({ dropInner }))),
   W6: () => ({ entries: (Object.keys(BUDGETS) as Tool[]).map((tool) => Object.keys(entryWaitsOf(tool)).sort()), mp: mp().inner, mt: mt().inner }),
   W7: () => ({ ...depsReadByMain(), copies: ['  other(deps);', "  const v = deps['x' + argv];", '  const { ...all } = deps;'].map((code) => depsReadByMain(code).hidden.length) }),
-  W8: () => ({ files: waitingEntries() }),
+  W8: () => {
+    for (const [name, from] of [['new-entry', 'resource-budget'], ['other-entry', 'run-log']]) write(tmp, `placed/${name}.mjs`, `import { x } from './${from}.mjs';\nconst isMain = true;\n`);
+    return { files: waitingEntries(), placed: waitingEntries(path.join(tmp, 'placed')) };
+  },
   ...both('W9', { ps: when('step', 'precheck') }),
   ...both('W10', { ps: when('outer', 'precheck') }),
+  W10c: () => wv({ ps: when('outer', 'precheck') }),
   ...both('W11', { movedAfterLook: true }),
   ...played('W12', Object.keys(BUDGETS), (tool) => ({ ms: entryWaitsOf(tool as Tool).resourceBudgetMs })),
 };
@@ -1376,7 +1379,7 @@ describe('#4934 S1b: the waits of merge-pr, merge-train and wait-verify end with
   it.each(ROWS)('$id $entry: $title', async ({ id, expect: expected }) => {
     const seen = await SCENES[id]();
     // The tool may have caught what the fake sleep threw: not the same as a wrong answer.
-    if (endless) throw new Error('the wait did not end');
+    expect({ ended: !endless }).toEqual({ ended: true });
     expect(seenAs(expected, seen)).toEqual(expected);
   }, 60_000);
 });
@@ -1412,10 +1415,26 @@ describe('#4934 S1b: the table itself', () => {
 
   it('every mutation names rows of the table that are red when it is in', () => {
     expect(MUTATIONS.filter((r) => r.equivalent !== undefined).map((r) => r.id)).toEqual(EQUIVALENT_MUTATIONS);
-    // X7a, X15 and the W rows show by a mutation only that they can be red.
+    // X7a, X15 and the green W rows show by a mutation that they can be red; W7 and W8 by the copies in the row.
     const red = new Set(ROWS.filter((r) => r.now === 'red' || /^(?:X7a|X15|W\d+[a-z]?)$/.test(r.id)).map((r) => r.id));
     expect(Object.keys(OUTSIDE_REDS).filter((id) => !MUTATIONS.some((r) => r.id === id))).toEqual([]);
     for (const { id, reds } of MUTATIONS) expect({ id, unknown: reds.filter((name) => !red.has(name)), some: reds.length > 0 }).toEqual({ id, unknown: [], some: true });
+  });
+
+  it('every value entryWaits gives has a row that sees it, and a mutation that turns it red; no name precheck reads is left out', () => {
+    for (const [tool, entry] of [['merge-pr', 'MP'], ['merge-train', 'MT'], ['wait-verify', 'WV']] as const) {
+      const values = WAIT_VALUES[tool];
+      expect(Object.keys(values)).toEqual(['resourceBudgetMs', 'waitHeavy', 'waitHeavyStep']);
+      expect(Object.keys(values).filter((key) => typeof values[key] !== 'string').sort()).toEqual(Object.keys(entryWaitsOf(tool)).sort());
+      if (tool !== 'wait-verify') expect([...INNER_KEYS, ...Object.keys(MAY_MISS[tool]), ...Object.keys(NOT_GIVEN[tool])].sort()).toEqual(depsReadByMain().names);
+      for (const [key, given] of Object.entries(values)) {
+        const [value, row, only] = typeof given === 'string' ? [given !== '', '-'] : given;
+        const sees = ROWS.find((r) => r.id === row);
+        const reds = MUTATIONS.filter((m) => m.reds.includes(row) && (key !== 'waitHeavy' || (m.id === only && m.title.startsWith(`${tool} だけ`) && m.reds.length === 1)));
+        const right = key === 'resourceBudgetMs' ? sees?.title.startsWith(tool) && sees.expect.ms === value : sees?.entry === entry && (sees.expect.held !== null) === value;
+        expect({ tool, key, ok: typeof given === 'string' ? value : right && reds.length > 0 }).toEqual({ tool, key, ok: true });
+      }
+    }
   });
 
   it('does not run as root, where a chmod is no fault', () => {
