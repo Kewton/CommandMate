@@ -1217,6 +1217,20 @@ export const SCENARIOS: readonly Scenario[] = [
     in2b: 'closed',
   },
   {
+    name: '12: a start of A written again after the cut line leaves it before that line: nothing is open without end',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 70_000, startedAgo: 90_000 },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
     name: '12 control: one line makes one copy, and two turns began after X',
     lines: [
       { s: 'X', ago: 90_000 },
@@ -1736,7 +1750,7 @@ export interface GateCounts {
 }
 /** `sweep`: one part for each entry of {@link SWEEP_UNSEEN}, in its order. */
 export const GATE_COUNTS: { scenarios: GateCounts; sweep: readonly GateCounts[] } = {
-  scenarios: { held: 173, movedOn: 0, past: 26, pastMovedOn: 6, after: 197, afterMovedOn: 14, hooksAndSends: 92 },
+  scenarios: { held: 177, movedOn: 0, past: 26, pastMovedOn: 6, after: 199, afterMovedOn: 14, hooksAndSends: 92 },
   sweep: [
     { held: 537_600, movedOn: 0, past: 268_800, pastMovedOn: 3_360, after: 403_200, afterMovedOn: 64_708, hooksAndSends: 302_400 },
     { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
