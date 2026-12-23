@@ -42,6 +42,7 @@ import { defineTableTest } from '../../helpers/table-test';
 import {
   codexTurnOracle,
   CUT_LINE,
+  EDGES,
   FORM_NAMES,
   FORMS,
   GATE_MS,
@@ -195,6 +196,21 @@ describe('[#4839 9a] orders of S, U, P and E', () => {
 
   it('has three answers, and "closed" is not one', () => {
     expectTypeOf<CodexTurnAnswer>().toEqualTypeOf<'open' | 'waiting' | 'no_record'>();
+  });
+});
+
+describe('[#4839 9a] the edges of a time', () => {
+  it.each(EDGES.map((edge) => [edge.name, edge] as const))('%s', (_name, edge) => {
+    const marks = parseCodexTurnMarks(textOf(edge.lines), edge.whole ?? true);
+    const query = {
+      prompt: edge.u ? { turnId: edge.u.turnId, at: NOW - edge.u.ago } : null,
+      inputAt: edge.p === null ? null : NOW - edge.p,
+    };
+    expect(judgeCodexTurn(marks, query, NOW)).toEqual({
+      answer: edge.answer,
+      turnId: edge.turn?.[0] ?? null,
+      startedAt: typeof edge.turn?.[1] === 'number' ? NOW - edge.turn[1] : null,
+    });
   });
 });
 

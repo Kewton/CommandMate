@@ -1506,6 +1506,74 @@ export const SCENARIOS: readonly Scenario[] = [
   },
 ];
 
+/**
+ * Return 12: rows on four edges of a time that no other row stands on. A table of its own: the
+ * gate is not built on it. Each expectation follows from the rule its note names, not from what
+ * the source answers. The second that begins 10 s ago holds the starts that are of one second.
+ */
+export const EDGES: readonly Scenario[] = [
+  // Sweep (ii) 1: `started_at` counts only when it is not after its line. This one is, by half a
+  // second, so when A began is not known; then it settles no send (return 2), and P is 4.7 s old.
+  {
+    name: 'edge 1: a started_at half a second after its line says nothing: P is left',
+    lines: [{ s: 'A', ago: 4_500, startedRaw: NOW / 1_000 - 4 }, { complete: 'A', ago: 2_000 }],
+    u: null,
+    p: 4_700,
+    answer: 'waiting',
+    turn: ['A', null],
+  },
+  // Sweep (ii) 4: a later start is passed over only when it is known to be the older one, that is
+  // earlier. In one second neither is: B is the last start, and 2-2 pairs its end with it.
+  {
+    name: 'edge 2: A and B began in the same second and B ended: B is the last turn, A is not open',
+    lines: [{ s: 'A', ago: 9_900 }, { s: 'B', ago: 9_400 }, { complete: 'B', ago: 5_000 }],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  // The same rule; with no end of B, 2-2 says the last start is open.
+  {
+    name: 'edge 2: A and B began in the same second: B is the one that is open',
+    lines: [{ s: 'A', ago: 9_900 }, { s: 'B', ago: 9_400 }],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['B', 10_000],
+  },
+  // Sweep (ii) 1: a whole number from 0 up counts, so 0 is a time that is said: the epoch.
+  {
+    name: 'edge 3: a started_at of 0 is said: A began at the epoch',
+    lines: [{ s: 'A', ago: 5_000, startedRaw: 0 }],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['A', NOW],
+  },
+  // Sweep (ii) 1 and 4: both starts are said and that of B is the earlier one, so B is a copy of an
+  // old turn and does not hide A, which has no end (2-2).
+  {
+    name: 'edge 3: a start of 0 after an open turn is an older one: A is still open',
+    lines: [{ s: 'A', ago: 9_000 }, { s: 'B', ago: 5_000, startedRaw: 0 }],
+    u: null,
+    p: null,
+    answer: 'open',
+    turn: ['A', 9_000],
+  },
+  // 2-2: the end of the root, whose start is not in the file, is the end of the child, and U is
+  // done once its own turn ended, whenever that began. Nothing is left.
+  {
+    name: 'edge 4: review: the parent’s end settles U(child), the child begun in the second of U',
+    lines: [{ s: 'C', root: 'R', ago: 9_400 }, { complete: 'R', ago: 5_000 }],
+    u: { turnId: 'C', ago: 9_700 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+];
+
 // ---------------------------------------------------------------------------
 // Sequences: everything that once answered "closed" while the seat was at work
 // ---------------------------------------------------------------------------
