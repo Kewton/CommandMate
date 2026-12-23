@@ -28,7 +28,8 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { NO_WAIT_ENV, toolChildEnv } from '@tests/helpers/orchestrate-tool-child';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
-import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
+import { main as waitVerifyMain, parseArgs as waitVerifyArgs } from '../../../../scripts/orchestrate/wait-verify.mjs';
+import { parseArgs as launchWorkerArgs } from '../../../../scripts/orchestrate/launch-worker.mjs';
 import { HEAVY_TEST_FILES, main as precheckMain } from '../../../../scripts/orchestrate/precheck.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergePrMain } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { main as mergeTrainMain } from '../../../../scripts/orchestrate/merge-train.mjs';
@@ -921,18 +922,25 @@ const WAITER_ROWS: RowK[] = [
 const TABLE_K: RowK[] = [
   // A: a request body carries every heavy word, and the row is `commandmate send` (not a run).
   { name: 'A: commandmate send with the v4 line in the body', comm: 'node', args: `node /w/bin/commandmate.js send wt-1 ${V4_LINE} --instance c`, count: false },
+  { name: 'A: commandmate send with `commandmate verify` as words of the body', comm: 'node', args: 'node /w/bin/commandmate.js send wt-1 run commandmate verify wt-2 --gates vitest --instance c', count: false },
   // B: 値の語ではなく、サブコマンドの位置で数える。#4880 (the CLI's verify starts a run in the server, whatever --gates names).
   { name: 'B: commandmate verify --gates vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates vitest', count: true },
   { name: 'B: commandmate verify --gates lint,vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint,vitest', count: true },
   { name: 'B: commandmate verify --gates lint (no heavy word at all)', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint', count: true },
   { name: 'B: commandmate verify without --gates', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1', count: true },
   { name: 'B: the published CLI (the basename is commandmate)', comm: 'node', args: 'node /usr/local/bin/commandmate verify wt-1', count: true },
+  { name: 'B: the development CLI (the symlink commandmatedev, as wait-verify starts it)', comm: 'node', args: 'node /Users/x/bin/commandmatedev verify wt-1 --instance claude', count: true },
+  { name: 'B: commandmate verify --gates lint before the worktree id', comm: 'node', args: 'node /w/bin/commandmate.js verify --gates lint wt-1', count: true },
+  { name: 'B: commandmate verify with show as an option value after the worktree id', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --instance show', count: true },
+  // 申告した取りこぼし。直すなら期待を変える。
+  { name: 'B: まだ落とす: commandmate verify --instance show before the worktree id', comm: 'node', args: 'node /w/bin/commandmate.js verify --instance show wt-1', count: false },
   // B: the subcommands of verify that start no run (wait-verify asks `verify show <id> --json` again and again).
   { name: 'B: commandmate verify show', comm: 'node', args: 'node /w/bin/commandmate.js verify show 12 --json', count: false },
   { name: 'B: commandmate verify --json show (an option before the subcommand)', comm: 'node', args: 'node /w/bin/commandmate.js verify --json show 12', count: false },
   { name: 'B: commandmate verify history', comm: 'node', args: 'node /w/bin/commandmate.js verify history --limit 5', count: false },
   { name: 'B: commandmate verify init', comm: 'node', args: 'node /w/bin/commandmate.js verify init --dry-run', count: false },
   { name: 'B: the published CLI, verify show', comm: 'node', args: 'node /usr/local/bin/commandmate verify show 12 --json', count: false },
+  { name: 'B: the development CLI, verify show', comm: 'node', args: 'node /Users/x/bin/commandmatedev verify show 12 --json', count: false },
   { name: 'B: another script with verify next', comm: 'node', args: 'node /w/scripts/other.mjs verify wt-1', count: false },
   // C–G: the real runs count as before.
   { name: 'C: the vitest main', comm: 'node', args: 'node /w/node_modules/.bin/vitest run tests/unit/a.test.ts', count: true },
@@ -996,6 +1004,20 @@ describe('表 K: the role by the script position, not by a word in the args (#46
     const text = verify(10, 1, 'wt-1') + '  11    10 /bin/zsh zsh\n' + verify(12, 11, 'wt-1') + verify(20, 1, 'wt-2');
     expect(heavyRuns(text, { selfPid: 12 }).map((r) => r.pid)).toEqual([20]);
     expect(heavyRuns(text, { selfPid: 20 }).map((r) => r.pid)).toEqual([10, 12]);
+  });
+
+  it('#4880: the CLI that wait-verify and launch-worker start by default is a name that counts', async () => {
+    const { heavyRuns } = await loadHeavy();
+    // The names are read from the tools, not copied: a default heavy-runs.mjs does not know fails here.
+    const defaults = {
+      'wait-verify': waitVerifyArgs(['--auto-yes-off', '--wt', 'wt-1', '--instance', 'claude']).options?.cli,
+      'launch-worker': launchWorkerArgs(['check-model', '--wt', 'wt-1', '--model', 'opus']).options?.cli,
+    };
+    for (const [tool, cli] of Object.entries(defaults)) {
+      expect(cli, tool).toBeTruthy();
+      const runs = heavyRuns(psRow(700, 'node', `node /Users/x/bin/${cli} verify wt-1 --instance claude`));
+      expect(runs.map((r) => r.pid), `${tool}: ${cli}`).toEqual([700]);
+    }
   });
 
   it('#4880 control: live-checkout.cjs, which asks isHeavyRow where the script is, takes no CLI verify for a server', () => {

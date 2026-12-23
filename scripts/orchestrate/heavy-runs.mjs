@@ -9,8 +9,9 @@
  * The set of heavy runs is close to v4's (I1), but the role is read from the position of the script, not
  * from a word anywhere in the args (#4651) — so it differs from v4 where a word sat in the args alone.
  * v4 looked at the whole args, so a request body or an option value that named `vitest` / `next build` /
- * `precheck.mjs` / `verify-run.sh` counted — a `commandmate send` with a request in its body,
- * `verify --gates vitest` — and every wait on the machine stopped. Here the words after `node` are read
+ * `precheck.mjs` / `verify-run.sh` counted — a `commandmate send` with a request in its body — and every
+ * wait on the machine stopped (`verify --gates vitest` counted by that value too; it still counts, but by
+ * the subcommand, not the value: #4880). Here the words after `node` are read
  * left to right (the args split on whitespace; a path with a space is read by its words, the same miss v4
  * has), node's own options and the value of those that take one are skipped, and the first word left is the
  * script. A `node` row counts when that script is
@@ -21,10 +22,12 @@
  *     this parent too, and the child `node …/vitest` counts as well; but npm rewrites `process.title` to
  *     `npm exec vitest …` right after start (comm becomes npm), so the parent row is countable only for the
  *     instant before that — it is the child that holds the role for the length of the run,
- *   - `commandmate` / `commandmate.js` with the subcommand `verify` next (#4880), whatever `--gates` names:
+ *   - `commandmate` / `commandmate.js` / `commandmatedev` (the symlink on PATH that wait-verify starts; `ps`
+ *     shows its name) with the subcommand `verify` next (#4880), whatever `--gates` names:
  *     the run is the server's, so this row is what `ps` shows of it. `verify show` / `history` / `init` start
  *     no run and are not counted, nor is `wait --verify` (it waits for an agent first). Not seen: a run
- *     started from the screen, the API or `wait --verify`, and one whose CLI left at its `--timeout`;
+ *     started from the screen, the API or `wait --verify`, one whose CLI left at its `--timeout`, and one
+ *     whose CLI was started without going through bin (`tsx src/cli/index.ts`, `dist/cli/index.js`);
  *   with `-e` / `--eval` / `-p` / `--print` (or a bundle holding `e` / `p`, like `-pe`) there is no script,
  *   so nothing is counted; `--` ends node's options and the word after it is the script.
  * A `bash` row counts when its script, after its options, is `verify-run.sh`; a `-c` string is not a script,
@@ -148,6 +151,9 @@ function scriptIndex(words) {
 /** A `vitest` script by name (the path holding `/vitest/` is checked by {@link isHeavyScript}). */
 const isVitestName = (word) => word !== undefined && (baseName(word) === 'vitest' || baseName(word) === 'vitest.mjs');
 
+/** The names the CLI is started by: the published bin, the file itself, and the development symlink. */
+const CLI_NAMES = new Set(['commandmate', 'commandmate.js', 'commandmatedev']);
+
 /** The subcommands of `commandmate verify` that start no run: they read past runs, or draft the config. */
 const VERIFY_WITHOUT_RUN = new Set(['show', 'history', 'init']);
 
@@ -176,7 +182,7 @@ function isHeavyScript(words, at, precheckPeers) {
   if (name === 'precheck.mjs') return precheckPeers;
   if (name === 'npx' || name === 'npx-cli.js') return isVitestName(words[at + 1]);
   if (name === 'npm' || name === 'npm-cli.js') return words[at + 1] === 'exec' && isVitestName(words[at + 2]);
-  if (name === 'commandmate' || name === 'commandmate.js') return startsVerifyRun(words.slice(at + 1));
+  if (CLI_NAMES.has(name)) return startsVerifyRun(words.slice(at + 1));
   return false;
 }
 
