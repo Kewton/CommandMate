@@ -82,12 +82,12 @@ interface ListenerWithClient {
   client: ChildProcess;
   listenerPid: number;
   clientPid: number;
-  /** The two processes, listener first: whom a stop script may signal. */
-  started: { pid: number }[];
+  /** The two processes, listener first, as they were at their start (Issue #4947): whom a stop script may signal. */
+  started: Fixture[];
 }
 
 /** What a run is given as the processes it may signal. */
-const signallable = ({ started }: ListenerWithClient): Fixture[] => started.map(({ pid }) => fixtureOf(pid));
+const signallable = ({ started }: ListenerWithClient): Fixture[] => started;
 
 /** Every child this file started, so that nothing outlives it whatever fails. */
 const spawned: ChildProcess[] = [];
@@ -146,30 +146,34 @@ async function reapAll(): Promise<void> {
   await Promise.all(live.map((child) => exited(child, `fixture pid ${child.pid}`)));
 }
 
-function start(dir: string, script: string, args: string[] = [], cwd?: string): ChildProcess {
+/**
+ * The start is read at once, before node can collect the child: until then its number is nobody else's, so the
+ * pair is certainly of this child.
+ */
+function start(dir: string, script: string, args: string[] = [], cwd?: string): { child: ChildProcess; noted: Fixture } {
   const child = spawn(process.execPath, [path.join(dir, script), ...args], {
     cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   spawned.push(child);
-  return child;
+  if (child.pid === undefined) throw new Error('fixture has no PID');
+  return { child, noted: fixtureOf(child.pid) };
 }
 
 /** `cwd`: where the listener runs. A stop script stops only its own checkout's (Issue #4919). */
 async function startListenerWithClient(dir: string, cwd?: string): Promise<ListenerWithClient> {
-  const listener = start(dir, 'listener.js', [], cwd);
+  const { child: listener, noted: notedListener } = start(dir, 'listener.js', [], cwd);
   const port = Number(await firstLine(listener, 'listener'));
   expect(port).toBeGreaterThan(0);
-  const client = start(dir, 'client.js', [String(port)]);
+  const { child: client, noted: notedClient } = start(dir, 'client.js', [String(port)]);
   expect(await firstLine(client, 'client')).toBe('connected');
-  if (listener.pid === undefined || client.pid === undefined) throw new Error('fixture has no PID');
   return {
     port,
     listener,
     client,
-    listenerPid: listener.pid,
-    clientPid: client.pid,
-    started: [{ pid: listener.pid }, { pid: client.pid }],
+    listenerPid: notedListener.pid,
+    clientPid: notedClient.pid,
+    started: [notedListener, notedClient],
   };
 }
 

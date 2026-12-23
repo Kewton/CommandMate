@@ -58,7 +58,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
-import { fenceSandbox, fixtureOf, stillThere, type Fixture } from './stop-owner-4919-helpers';
+import { endFixtures, fenceSandbox, fixtureOf, stillThere, type Fixture } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -151,7 +151,10 @@ let fixtureDir: string;
 let orphanCwd: string | undefined;
 let launched = 0;
 
-/** Orphans this file started; killed outright in afterAll. */
+/**
+ * Orphans this file started, each with the start that was read right after its launch (Issue #4947): a number
+ * alone may be another process's by the time it is used. Those that are still the same are killed in afterAll.
+ */
 const orphans: Fixture[] = [];
 /** Children this file started; killed outright in afterAll. */
 const children: ChildProcess[] = [];
@@ -175,6 +178,12 @@ function alive(pid: number): boolean {
   }
 }
 
+/** To be called right after the launch. One that ended already has no start to know it by, and is left out. */
+function noteOrphan(pid: number): void {
+  const orphan = fixtureOf(pid);
+  if (orphan.start !== '') orphans.push(orphan);
+}
+
 /** Starts `slow-exit.js` detached, and returns its PID plus its output file. */
 function launchOrphan(args: string[]): { pid: number; out: string } {
   launched += 1;
@@ -188,19 +197,21 @@ function launchOrphan(args: string[]): { pid: number; out: string } {
   assertSubprocessCompleted(result, 'launch.sh');
   const pid = Number(result.stdout.trim());
   expect(Number.isInteger(pid) && pid > 0, `launch.sh printed "${result.stdout}"`).toBe(true);
-  orphans.push(fixtureOf(pid));
+  noteOrphan(pid);
   return { pid, out };
 }
 
 /** The clean-up of the orphans: afterAll calls it, and so does the test of what it may reach. */
 function endOrphans(): void {
-  for (const { pid } of orphans.splice(0)) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // already gone, which is what most of these tests assert
-    }
+  endFixtures(orphans.splice(0));
+}
+
+/** SIGTERM, for an orphan that is still the process that was launched. */
+function terminateOrphan(pid: number): void {
+  if (!orphans.some((orphan) => orphan.pid === pid && stillThere(orphan))) {
+    throw new Error(`${pid} is not an orphan of this file, or not any more`);
   }
+  process.kill(pid, 'SIGTERM');
 }
 
 /**
@@ -321,12 +332,12 @@ function makeSandbox(): string {
 type EnvOverride = Record<string, string | undefined>;
 
 /**
- * Issue #4919: never for the port of a real server, and a signal reaches only the orphans of this file. They are
- * known by number, whose start is read here; a number that was used again is not told apart (Issue #4947).
+ * Issue #4919: never for the port of a real server, and a signal reaches only the orphans of this file, as they
+ * were noted at their launch. Their start is not read again here: it could be another process's (Issue #4947).
  */
 function runScript(sandbox: string, command: string, env: EnvOverride) {
   const fence = fenceSandbox(sandbox);
-  const fenced = fence.env(env.CM_PORT, orphans.map(({ pid }) => fixtureOf(pid)));
+  const fenced = fence.env(env.CM_PORT, orphans);
   const result = spawnSync('bash', ['-c', command], {
     cwd: sandbox,
     encoding: 'utf8',
@@ -398,7 +409,7 @@ describe.skipIf(SKIP)('Issue #2488: the stop scripts wait for the process, not f
     await startClient(server.port);
     expect(listenPidsOn(server.port)).toEqual([server.pid]);
 
-    process.kill(server.pid, 'SIGTERM');
+    terminateOrphan(server.pid);
     await lineOf(server.out, 'closed', 'held slow listener');
 
     expect(listenPidsOn(server.port)).toEqual([]);
@@ -568,7 +579,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(result.stdout).toContain('✓ Server started successfully');
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphans.push(fixtureOf(startedPid));
+    noteOrphan(startedPid);
     expect(alive(startedPid)).toBe(true);
   });
 
@@ -616,7 +627,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(alive(npmLike.pid)).toBe(false);
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphans.push(fixtureOf(startedPid));
+    noteOrphan(startedPid);
     expect(alive(startedPid)).toBe(true);
 
     // #2473 again: the connected client went through both halves untouched.
