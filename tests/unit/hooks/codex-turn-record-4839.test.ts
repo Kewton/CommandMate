@@ -569,7 +569,10 @@ describe('[#4839 gate] a line that cannot be read, put anywhere before the last 
       return watched(value, '', seen);
     });
     try {
-      for (const whole of [true, false]) parseCodexTurnMarks([...lines, ''].join('\n'), whole);
+      // All together, and each on its own: some fields are read of the last line only.
+      for (const record of [lines, ...lines.map((line) => [line])]) {
+        for (const whole of [true, false]) parseCodexTurnMarks([...record, ''].join('\n'), whole);
+      }
     } finally {
       spy.mockRestore();
     }
