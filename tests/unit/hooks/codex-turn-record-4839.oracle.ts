@@ -1697,7 +1697,7 @@ export function section22(
 export const SWEEP_COUNTS = { rows: 403_200, open: 268_800, waiting: 55_926, unknown: 17_892, closed: 60_582 };
 
 // ---------------------------------------------------------------------------
-// What a line that cannot be read may have been, and the fields of a mark that are read
+// A line that cannot be read, and the fields of a mark that are read
 // ---------------------------------------------------------------------------
 
 /** A line cut before the word of a mark. */
@@ -1716,10 +1716,11 @@ function startedIn(line: string): string | null {
 }
 
 /**
- * How a field of a mark is compared, which says the values that make a difference:
+ * How {@link repairsOf} fills a field of a mark, and nothing more: no test compares what the
+ * source answers for each of these values.
  *
- * - `fixed`: the same in every mark of the kind, or it would be none.
- * - `place`: when the line was written, so where it stands says it.
+ * - `fixed`: the same in every mark of the kind, or it would be none. Not varied.
+ * - `place`: when the line was written. Not varied.
  * - `same`: an id, compared with other ids. None, each id there is, and one nobody has seen.
  * - `order`: a time, compared with other times. Before the first start that is read, when
  *   the line was written, after that, and none.
@@ -1727,9 +1728,10 @@ function startedIn(line: string): string | null {
 export type FieldClass = 'fixed' | 'place' | 'same' | 'order';
 
 /**
- * Every field of a line that is read, for each kind of mark. The lines the cut one may have
- * been are made from this, never listed by hand; a test holds it to the fields the source
- * reads, so a field read from now on is red until it has its class here.
+ * Every field of a line that is read, for each kind of mark. {@link repairsOf} makes from it
+ * lines that have all of them, and a test holds it to the fields the source reads, so a field
+ * read from now on is red until it has its class here. The class alone does not test the field:
+ * whoever adds one adds rows to 9a too, for what the source answers.
  */
 export const MARK_FIELDS: Readonly<Record<string, Readonly<Record<string, FieldClass>>>> = {
   task_started: {
@@ -1767,35 +1769,33 @@ function firstStartSecond(lines: readonly string[]): number | null {
   return Number.isSafeInteger(payload.started_at) ? payload.started_at : Math.floor(Date.parse(timestamp) / 1000);
 }
 
-/** Every line the cut one among `lines` may have been, written at `at`: all the values of all the fields. */
-export function repairsOf(lines: readonly string[], ids: readonly string[], at: number): { name: string; line: string }[] {
+/** Lines written at `at` that have every field of {@link MARK_FIELDS}, with all the values of its class, and one that is no mark. */
+export function repairsOf(lines: readonly string[], ids: readonly string[], at: number): string[] {
   const first = firstStartSecond(lines);
   const written = Math.floor(at / 1000);
-  const values: Record<'same' | 'order', readonly (readonly [string, unknown])[]> = {
-    same: [undefined, ...new Set(ids), 'New'].map((id) => [id ?? '-', id]),
+  const values: Record<'same' | 'order', readonly unknown[]> = {
+    same: [undefined, ...new Set(ids), 'New'],
     order: [
-      ...(first === null ? [] : [['before', Math.min(first, written) - 1] as const]),
-      ['written', written],
-      ['after', written + 1],
-      ['-', undefined],
+      ...(first === null ? [] : [Math.min(first, written) - 1]),
+      written,
+      written + 1,
+      undefined,
     ],
   };
   const lineWith = (payload: object) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload });
   const made = Object.entries(MARK_FIELDS).flatMap(([type, fields]) => {
-    let payloads: { name: string; payload: Record<string, unknown> }[] = [{ name: type, payload: { type } }];
+    let payloads: Record<string, unknown>[] = [{ type }];
     for (const [field, compared] of Object.entries(fields)) {
       if (compared !== 'same' && compared !== 'order') continue;
       const key = field.replace('payload.', '');
-      payloads = payloads.flatMap(({ name, payload }) =>
-        values[compared].map(([said, value]) => ({ name: `${name} ${key}=${said}`, payload: { ...payload, [key]: value } }))
-      );
+      payloads = payloads.flatMap((payload) => values[compared].map((value) => ({ ...payload, [key]: value })));
     }
-    return payloads.map(({ name, payload }) => ({ name, line: lineWith(payload) }));
+    return payloads.map(lineWith);
   });
-  return [{ name: 'no mark', line: lineWith({ type: NO_MARK }) }, ...made];
+  return [lineWith({ type: NO_MARK }), ...made];
 }
 
-/** How long the invariant holds: nothing is waited for longer. */
+/** How long a record with a line that cannot be read is waited for, and no longer: see {@link UnreadCounts}. */
 export const GATE_MS = 60_000;
 
 /** When the newest evidence is of: the last line of the record that says when it was written, U, or P. */

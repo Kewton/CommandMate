@@ -598,7 +598,7 @@ describe('[#4839 gate] the fields of a mark that are read', () => {
 
   it('the lines it may have been are made of every field that is read, and of no other', () => {
     const lines = [
-      ...repairsOf([lineOf({ s: 'A', ago: 90_000 })], ['A', 'B'], NOW).map(({ line }) => line),
+      ...repairsOf([lineOf({ s: 'A', ago: 90_000 })], ['A', 'B'], NOW),
       ...SCENARIOS.flatMap((row) => row.lines.map(lineOf)),
     ];
     expect(fieldsRead(lines)).toEqual(
@@ -607,7 +607,7 @@ describe('[#4839 gate] the fields of a mark that are read', () => {
   });
 
   it('a start is made with every pair of its ids and every time, an end with every id', () => {
-    const made = repairsOf([lineOf({ s: 'A', ago: 90_000 })], ['A', 'B'], NOW).map(({ line }) => JSON.parse(line).payload);
+    const made = repairsOf([lineOf({ s: 'A', ago: 90_000 })], ['A', 'B'], NOW).map((line) => JSON.parse(line).payload);
     const count = (type: string) => made.filter((payload) => payload.type === type).length;
     expect([count('task_started'), count('task_complete'), count('turn_aborted'), made.length]).toEqual([64, 4, 4, 73]);
     const second = NOW / 1000;
