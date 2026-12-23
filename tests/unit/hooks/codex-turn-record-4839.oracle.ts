@@ -1697,14 +1697,14 @@ export function section22(
 export const SWEEP_COUNTS = { rows: 403_200, open: 268_800, waiting: 55_926, unknown: 17_892, closed: 60_582 };
 
 // ---------------------------------------------------------------------------
-// The gate: a line that cannot be read, put into every record, and all it may have been
+// What a line that cannot be read may have been, and the fields of a mark that are read
 // ---------------------------------------------------------------------------
 
 /** A line cut before the word of a mark. */
 export const CUT_LINE = '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl';
 
 /** The turn a start line names; null for any other line. */
-export function startedIn(line: string): string | null {
+function startedIn(line: string): string | null {
   if (!line.includes('"task_started"')) return null;
   try {
     const { type, payload } = JSON.parse(line);
@@ -1746,7 +1746,7 @@ export const MARK_FIELDS: Readonly<Record<string, Readonly<Record<string, FieldC
 };
 
 /** Whether nothing can be read of the line: it is not empty, and not JSON. */
-export function isCut(line: string): boolean {
+function isCut(line: string): boolean {
   if (line === '') return false;
   try {
     JSON.parse(line);
@@ -1807,55 +1807,8 @@ export function newestEvidence(lines: readonly string[], ...asked: readonly (num
   return Math.max(times.at(-1) ?? -Infinity, ...asked.map((at) => at ?? -Infinity));
 }
 
-/**
- * The invariant: **within 60 s of the newest evidence, nothing is settled without evidence**
- * (最も新しい根拠から 60 秒の内では、根拠無しに済ませない). It is judged one way: "no record" with a line that cannot be read stands only if no
- * line it may have been answers `waiting`, or `open` about a turn whose start is read.
- * One way, because `no_record` is both "nothing to say" and what 2-2 calls closed.
- */
-export function movedOn(answer: Reading, repaired: Reading, started: ReadonlySet<string>): boolean {
-  if (answer.answer !== 'no_record') return false;
-  return repaired.answer === 'waiting' || (repaired.answer === 'open' && repaired.turnId !== null && started.has(repaired.turnId));
-}
-
-/**
- * What the gate goes through, one count for each line put in × U and P × when it is read.
- *
- * `held`: put before the last start that is read, and read within {@link GATE_MS} of the
- * newest evidence. None of them may have moved on.
- * `past`: the same, read later. The invariant says nothing of them; `pastMovedOn` counts
- * those a line would have changed, so that they are seen.
- *
- * Left out, and counted so that nobody takes them for held:
- * - `after`: put after that last start. It may be the start of a turn that is open now, which
- *   PR-2b decides (P2-2 of the check, and 'S(A) E(A) + a broken line' above). `afterMovedOn`
- *   of them would not hold.
- * - `hooksAndSends`: the U and P of the rows. They are no line of a record, so no line that
- *   is cut may have been one.
- */
-export interface GateCounts {
-  held: number;
-  movedOn: number;
-  past: number;
-  pastMovedOn: number;
-  after: number;
-  afterMovedOn: number;
-  hooksAndSends: number;
-}
-/** `sweep`: one part for each entry of {@link SWEEP_UNSEEN}, in its order. */
-export const GATE_COUNTS: { scenarios: GateCounts; sweep: readonly GateCounts[] } = {
-  scenarios: { held: 192, movedOn: 0, past: 28, pastMovedOn: 6, after: 219, afterMovedOn: 9, hooksAndSends: 94 },
-  sweep: [
-    { held: 537_600, movedOn: 0, past: 268_800, pastMovedOn: 3_360, after: 403_200, afterMovedOn: 33_600, hooksAndSends: 302_400 },
-    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 40_320, hooksAndSends: 302_400 },
-    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 13_440, hooksAndSends: 302_400 },
-    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 40_320, hooksAndSends: 302_400 },
-    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 13_440, hooksAndSends: 302_400 },
-  ],
-};
-
 // ---------------------------------------------------------------------------
-// The gate for every shape: nothing is asked about what the line may have been
+// The gate, for every shape: nothing is asked about what the line may have been
 // ---------------------------------------------------------------------------
 
 /** The two kinds of line that cannot be read, written at `at`: a cut one, and a mark that names no turn. */

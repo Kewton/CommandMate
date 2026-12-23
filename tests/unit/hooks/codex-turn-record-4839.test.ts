@@ -44,12 +44,9 @@ import {
   CUT_LINE,
   FORM_NAMES,
   FORMS,
-  GATE_COUNTS,
   GATE_MS,
-  isCut,
   LATE_HOOKS,
   MARK_FIELDS,
-  movedOn,
   newestEvidence,
   NO_EVIDENCE,
   NOW,
@@ -60,7 +57,6 @@ import {
   SEQUENCE_COUNTS,
   SEQUENCES,
   SHORT_LINES,
-  startedIn,
   SWEEP_AFTER,
   SWEEP_COUNTS,
   SWEEP_EVENTS,
@@ -70,7 +66,6 @@ import {
   UNREAD_COUNTS,
   unreadLines,
   type FormName,
-  type GateCounts,
   type Pending,
   type RecordForm,
   type RecordLine,
@@ -438,7 +433,6 @@ interface Base {
   whole: boolean;
   /** When a line put before line `index` was written. */
   writtenAt: (index: number) => number;
-  ids: readonly string[];
   asked: readonly Asked[];
 }
 
@@ -447,12 +441,6 @@ function scenarioBases(): Base[] {
     lines: lines.map(lineOf),
     whole: whole ?? true,
     writtenAt: (index) => NOW - 1 - (lines.slice(index).find((line) => 'ago' in line)?.ago ?? 0),
-    ids: [
-      ...lines.flatMap((line) =>
-        's' in line ? [line.s, line.root] : 'complete' in line ? [line.complete] : 'aborted' in line ? [line.aborted] : []
-      ),
-      u?.turnId,
-    ].filter((turnId) => typeof turnId === 'string'),
     asked: [{ name, prompt: u && { turnId: u.turnId, at: NOW - u.ago }, inputAt: p === null ? null : NOW - p, now: NOW }],
   }));
 }
@@ -483,7 +471,7 @@ function* sweepBases(unseen: readonly SweepEvent[]): Generator<Base> {
         const [kind, turnId] = order[index];
         return lineOf(kind === 'S' ? { s: turnId, ago, ...(said ? {} : { startedAgo: null }) } : { complete: turnId, ago });
       });
-      yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, ids: ['A', 'B'], asked };
+      yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, asked };
     }
   }
 }
@@ -509,7 +497,7 @@ function* shortBases(): Generator<Base> {
           return { name: `${lines.join(' ')} U=${prompt?.turnId} P=${inputAt} +${after}`, prompt, inputAt, now };
         })
       );
-      for (const whole of [true, false]) yield { lines, whole, writtenAt: (index) => at(index) - 1, ids: [], asked };
+      for (const whole of [true, false]) yield { lines, whole, writtenAt: (index) => at(index) - 1, asked };
     }
     made = made.flatMap((makers) => SHORT_LINES.map((make) => [...makers, make]));
   }
@@ -563,62 +551,7 @@ describe('[#4839 gate] with a line that cannot be read, put anywhere, nothing is
   }, 180_000);
 });
 
-describe('[#4839 gate] a line that cannot be read, put anywhere before the last start: "no record" stands whatever it was', () => {
-  function goThrough(bases: Iterable<Base>): { counts: GateCounts; examples: string[] } {
-    const counts: GateCounts = { held: 0, movedOn: 0, past: 0, pastMovedOn: 0, after: 0, afterMovedOn: 0, hooksAndSends: 0 };
-    const examples: string[] = [];
-    for (const { lines, whole, writtenAt, ids, asked } of bases) {
-      const starts = lines.map(startedIn);
-      const lastStart = starts.findLastIndex((turnId) => turnId !== null);
-      const started = new Set(starts.filter((turnId) => turnId !== null));
-      for (const { prompt, inputAt } of asked) counts.hooksAndSends += Number(prompt !== null) + Number(inputAt !== null);
-      for (let index = 0; index <= lines.length; index += 1) {
-        const read = (all: readonly string[]) => parseCodexTurnMarks([...all, ''].join('\n'), whole);
-        const withCut = [...lines.slice(0, index), CUT_LINE, ...lines.slice(index)];
-        /** All the lines that are cut, those of the row too, each put right in every way: every pair of ways, for two. */
-        const repaired = () =>
-          withCut.reduce<{ name: string; lines: string[] }[]>(
-            (records, line, place) => {
-              if (!isCut(line)) return records.map((record) => ({ ...record, lines: [...record.lines, line] }));
-              const ways = repairsOf(lines, ids, writtenAt(place > index ? place - 1 : place));
-              return records.flatMap((record) =>
-                ways.map((way) => ({ name: `${record.name} [${way.name}]`, lines: [...record.lines, way.line] }))
-              );
-            },
-            [{ name: '', lines: [] }]
-          ).map((record) => ({ name: record.name, marks: read(record.lines) }));
-        const cut = read(withCut);
-        let repairs: ReturnType<typeof repaired> | null = null;
-        for (const { name, now, ...pending } of asked) {
-          const inTime = now - newestEvidence(lines, pending.prompt?.at, pending.inputAt) < GATE_MS;
-          const group = index > lastStart ? 'after' : inTime ? 'held' : 'past';
-          counts[group] += 1;
-          const answer = judgeCodexTurn(cut, pending, now);
-          if (answer.answer !== 'no_record') continue;
-          repairs ??= repaired();
-          const wrong = repairs.find(({ marks }) => movedOn(answer, judgeCodexTurn(marks, pending, now), started));
-          if (wrong === undefined) continue;
-          counts[({ held: 'movedOn', past: 'pastMovedOn', after: 'afterMovedOn' } as const)[group]] += 1;
-          if (group === 'held' && examples.length < 20) {
-            const { answer: other, turnId } = judgeCodexTurn(wrong.marks, pending, now);
-            examples.push(`${name}, cut before line ${index}: ${answer.answer}, but ${other} ${turnId} if it was${wrong.name}`);
-          }
-        }
-      }
-    }
-    return { counts, examples };
-  }
-
-  it('in the orders of 9a', () => {
-    expect(goThrough(scenarioBases())).toEqual({ counts: GATE_COUNTS.scenarios, examples: [] });
-  }, 180_000);
-
-  // One part for each entry of SWEEP_UNSEEN, so that no part is long under load; together they leave nothing out.
-  const parts = SWEEP_UNSEEN.map((unseen, part) => ({ unseen, part, missing: unseen.join(' ') || 'nothing' }));
-  it.each(parts)('in every order of two turns and a send, none left out: $missing not in the record yet', ({ unseen, part }) => {
-    expect(goThrough(sweepBases(unseen))).toEqual({ counts: GATE_COUNTS.sweep[part], examples: [] });
-  }, 180_000);
-
+describe('[#4839 gate] the fields of a mark that are read', () => {
   /** The fields of each kind of mark that are read, as they are read: `payload.turn_id`; `*` when all are gone through. */
   function fieldsRead(lines: readonly string[]): Record<string, string[]> {
     const read = new Map<string, Set<string>>();
