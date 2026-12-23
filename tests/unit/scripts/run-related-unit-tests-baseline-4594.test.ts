@@ -98,7 +98,7 @@ describe('Issue #4594 T1: no record at all — the C1 set splits under 15 minute
     const baseline = readBaseline(REPO_ROOT);
     const merged = api.mergeDurations(files, new Map(), [], baseline.durations);
     const plan = api.splitLpt(files, merged.durations, api.MAX_GROUPS);
-    expect(plan.groups.length).toBe(4);
+    expect(plan.groups.length).toBe(api.MAX_GROUPS);
     // I3: the same files, each once.
     expect(plan.groups.flat().sort()).toEqual(files);
     const loads = trueLoads(plan.groups, real);

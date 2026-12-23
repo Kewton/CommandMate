@@ -1,5 +1,5 @@
 /**
- * Issue #4594: unit-related's 4 groups all write vitest's one results cache, so
+ * Issue #4594: unit-related's groups (4 then, 8 since #4963) all write vitest's one results cache, so
  * only the last group's files keep a duration (273 of 1092 after a run), and a
  * split from that partial record skewed one group to 17.4 min. The script now
  * keeps every group's durations in its own store and reads it first.
@@ -30,7 +30,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { main, splitLpt } from '../../../scripts/run-related-unit-tests.mjs';
+import { MAX_GROUPS, main, splitLpt } from '../../../scripts/run-related-unit-tests.mjs';
 import { removeTempDir } from '@tests/helpers/temp-dir';
 
 type Env = Record<string, string | undefined>;
@@ -213,9 +213,9 @@ describe('#4594 the own duration store', () => {
   it('C1 (N1): after a 4-group run, every file run keeps its duration (not only the last group\'s)', async () => {
     const h = harness(root, { files: FILES, truth: TRUTH, vitestCache: true });
     expect(await h.run()).toBe(0);
-    expect(h.calls).toHaveLength(4);
+    expect(h.calls).toHaveLength(MAX_GROUPS);
     // vitest's own cache shows the loss the store makes up for: the last group only.
-    expect(readVitestCache(root).size).toBe(h.handed()[3].length);
+    expect(readVitestCache(root).size).toBe(h.handed()[MAX_GROUPS - 1].length);
     expect(readStoreFile(root)).toEqual(Object.fromEntries(TRUTH));
   });
 
@@ -229,14 +229,14 @@ describe('#4594 the own duration store', () => {
   });
 
   it('C2 (N1): the next run reads every duration from the own store, ahead of a partial / stale vitest cache', async () => {
-    // A stale vitest cache from before: every file 1ms. The 4 groups then leave
+    // A stale vitest cache from before: every file 1ms. The groups then leave
     // fresh values there for the last group's files only.
     writeVitestCache(root, new Map(FILES.map((f) => [f, 1])));
     const h = harness(root, { files: FILES, truth: TRUTH, vitestCache: true });
     expect(await h.run()).toBe(0);
     expect(await h.run()).toBe(0);
     expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:40 peer:0 default:0 peers=0');
-    expect(h.handed()).toEqual(splitLpt(FILES, TRUTH, 4).groups.map((g) => g.slice().sort()));
+    expect(h.handed()).toEqual(splitLpt(FILES, TRUTH, MAX_GROUPS).groups.map((g) => g.slice().sort()));
   });
 
   it('C2 (N1): another worktree\'s own store is read too (its store, then its vitest cache)', async () => {
@@ -250,7 +250,7 @@ describe('#4594 the own duration store', () => {
       });
       expect(await h.run()).toBe(0);
       expect(durationsLine(h.logs)).toBe(`run-related-unit-tests: durations=own:0 peer:40(${path.basename(peer)}:40) default:0 peers=1`);
-      expect(h.handed()).toEqual(splitLpt(FILES, TRUTH, 4).groups.map((g) => g.slice().sort()));
+      expect(h.handed()).toEqual(splitLpt(FILES, TRUTH, MAX_GROUPS).groups.map((g) => g.slice().sort()));
     } finally {
       removeTempDir(peer);
     }
@@ -275,7 +275,7 @@ describe('#4594 the own duration store', () => {
     fs.utimesSync(vitestCachePath(root), t, t);
     const h = harness(root, { files: FILES, truth: TRUTH });
     expect(await h.run()).toBe(0);
-    expect(h.handed()).toEqual(splitLpt(FILES, NEW, 4).groups.map((g) => g.slice().sort()));
+    expect(h.handed()).toEqual(splitLpt(FILES, NEW, MAX_GROUPS).groups.map((g) => g.slice().sort()));
   });
 
   it.each<[string, () => void]>([
@@ -290,7 +290,7 @@ describe('#4594 the own duration store', () => {
     touch();
     const h = harness(root, { files: FILES, truth: TRUTH });
     expect(await h.run()).toBe(0);
-    expect(h.handed()).toEqual(splitLpt(FILES, TRUTH, 4).groups.map((g) => g.slice().sort()));
+    expect(h.handed()).toEqual(splitLpt(FILES, TRUTH, MAX_GROUPS).groups.map((g) => g.slice().sort()));
   });
 
   it('C6: vitest\'s results.json is not written by the script (bytes and mtime kept, nothing added under .vite)', async () => {
@@ -397,13 +397,13 @@ describe('#4594 C4 (N3): a store that is missing, broken or unwritable never cha
     expect(await pass.run()).toBe(0);
     expect(pass.calls.flatMap((c) => groupFiles(c.args)).sort()).toEqual(FILES);
     expect(storeLines(pass.logs)).toHaveLength(lines);
-    expect(pass.logs[pass.logs.length - 1]).toBe('run-related-unit-tests: result exit=0 groups=4 union=12');
+    expect(pass.logs[pass.logs.length - 1]).toBe(`run-related-unit-tests: result exit=0 groups=${MAX_GROUPS} union=12`);
 
     prepare();
     const fail = harness(root, { files: FILES, truth: TRUTH, failed: [FILES[5]] });
     expect(await fail.run()).toBe(1);
     expect(fail.logs).toContain(`run-related-unit-tests: failed ${FILES[5]} > case of ${FILES[5]}`);
-    expect(fail.logs[fail.logs.length - 1]).toBe('run-related-unit-tests: result exit=1 groups=4 union=12');
+    expect(fail.logs[fail.logs.length - 1]).toBe(`run-related-unit-tests: result exit=1 groups=${MAX_GROUPS} union=12`);
   });
 
   it('a group that wrote no report or was signalled: its files keep no new record, the verdict stays a failure', async () => {
@@ -413,7 +413,7 @@ describe('#4594 C4 (N3): a store that is missing, broken or unwritable never cha
       outcome: (i) => (i === 2 ? { code: null, signal: 'SIGTERM' } : { code: 0, signal: null }),
     });
     expect(await h.run()).toBe(1);
-    expect(h.logs[h.logs.length - 1]).toBe('run-related-unit-tests: result exit=1 groups=4 union=12');
+    expect(h.logs[h.logs.length - 1]).toBe(`run-related-unit-tests: result exit=1 groups=${MAX_GROUPS} union=12`);
   });
 });
 
@@ -435,15 +435,15 @@ describe('#4594 C5 (N4): the existing log lines keep their fields and order', ()
       expect(h.logs.slice(0, 4)).toEqual([
         'run-related-unit-tests: mode=related changed=1 textscan=0',
         'run-related-unit-tests: set related=9 textscan=0 overlap=0 union=9',
-        expect.stringMatching(new RegExp(`^run-related-unit-tests: split=lpt groups=4 cache=missing known=${known}/9 default-weight=\\d+ms$`)),
+        expect.stringMatching(new RegExp(`^run-related-unit-tests: split=lpt groups=${MAX_GROUPS} cache=missing known=${known}/9 default-weight=\\d+ms$`)),
         `run-related-unit-tests: durations=own:${known} peer:0 default:${9 - known} peers=0`,
       ]);
-      const groups = h.logs.filter((l) => / group \d\/4 /.test(l));
-      expect(groups).toHaveLength(4);
+      const groups = h.logs.filter((l) => new RegExp(` group \\d/${MAX_GROUPS} `).test(l));
+      expect(groups).toHaveLength(MAX_GROUPS);
       for (const l of groups) {
-        expect(l).toMatch(/^run-related-unit-tests: group \d\/4 files=\d+ expected=(\d+\.\d+s|-) actual=\d+\.\ds ran=\d+ exit=\d+$/);
+        expect(l).toMatch(new RegExp(`^run-related-unit-tests: group \\d\\/${MAX_GROUPS} files=\\d+ expected=(\\d+\\.\\d+s|-) actual=\\d+\\.\\ds ran=\\d+ exit=\\d+$`));
       }
-      expect(h.logs[h.logs.length - 1]).toBe('run-related-unit-tests: result exit=1 groups=4 union=9');
+      expect(h.logs[h.logs.length - 1]).toBe(`run-related-unit-tests: result exit=1 groups=${MAX_GROUPS} union=9`);
       expect(storeLines(h.logs)).toEqual([]);
     }
   });

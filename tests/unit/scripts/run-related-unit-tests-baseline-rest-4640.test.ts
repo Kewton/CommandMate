@@ -198,7 +198,7 @@ describe('R1 (P3-2): only the baseline is left — the estimate is the size of t
 
     const plan = api.splitLpt(files, merged.durations, api.MAX_GROUPS, optionsFor(merged));
     // I3: the same files, each once.
-    expect(plan.groups).toHaveLength(4);
+    expect(plan.groups).toHaveLength(api.MAX_GROUPS);
     expect(plan.groups.flat().sort()).toEqual(files);
     expect(plan.defaultWeight).toBe(300);
 

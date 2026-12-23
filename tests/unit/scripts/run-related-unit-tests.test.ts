@@ -311,7 +311,7 @@ describe('main', () => {
   });
 
   it('handles related mode: exit 1 on failure, runs both, logs outputs and passes --changed, mergeBase, --passWithNoTests', async () => {
-    // #4577: 2 回の起動は 1 回の和集合 × LPT 4 組に替わった（名前は #4577 の前のまま）
+    // #4577: 2 回の起動は 1 回の和集合 × LPT（最大 MAX_GROUPS 組）に替わった（名前は #4577 の前のまま）
     const calls: GroupCall[] = [];
     const logs: string[] = [];
     const vitest = fakeVitest('/dummy', ['tests/unit/feature.test.ts']);
@@ -472,7 +472,7 @@ describe('main: non-source changes stay related (Issue #4467)', () => {
   });
 
   it('(2) non-source + src: vitest related on the existing traceable files, then the text-scan tests', async () => {
-    // #4577: 2 回の起動は 1 回の和集合 × LPT 4 組に替わった（名前は #4577 の前のまま）
+    // #4577: 2 回の起動は 1 回の和集合 × LPT（最大 MAX_GROUPS 組）に替わった（名前は #4577 の前のまま）
     touch('src/lib/a.ts');
     // src/lib/gone.ts is a deletion: it does not exist, so it is not handed to vitest related.
     const { exitCode, ran, logs, seen } = await runMain(['docs/guide.md', 'src/lib/a.ts', 'src/lib/gone.ts']);
@@ -513,7 +513,7 @@ describe('main: non-source changes stay related (Issue #4467)', () => {
   });
 
   it('fails when either the related run or the text-scan run fails', async () => {
-    // #4577: 2 回の起動は 1 回の和集合 × LPT 4 組に替わった（名前は #4577 の前のまま）
+    // #4577: 2 回の起動は 1 回の和集合 × LPT（最大 MAX_GROUPS 組）に替わった（名前は #4577 の前のまま）
     touch('scripts/foo.mjs');
     expect((await runMain(['scripts/foo.mjs'], [RELATED[0]])).exitCode).toBe(1);
     expect((await runMain(['scripts/foo.mjs'], [TEXTSCAN[1]])).exitCode).toBe(1);
@@ -525,7 +525,7 @@ describe('main: non-source changes stay related (Issue #4467)', () => {
   });
 
   it('negative control: src/tests only keeps the --changed run (unchanged argv)', async () => {
-    // #4577: 2 回の起動は 1 回の和集合 × LPT 4 組に替わった（名前は #4577 の前のまま）
+    // #4577: 2 回の起動は 1 回の和集合 × LPT（最大 MAX_GROUPS 組）に替わった（名前は #4577 の前のまま）
     // The --changed selection is unchanged: vitest is asked for `changed: <mergeBase>` under tests/unit.
     touch('src/lib/a.ts');
     const { ran, logs, seen } = await runMain(['src/lib/a.ts']);

@@ -1,6 +1,6 @@
 /**
  * Issue #4577: unit-related runs the union of the related set and the text-scan
- * set ONCE, split into at most 4 groups by LPT over vitest's own recorded file
+ * set ONCE, split into at most MAX_GROUPS groups by LPT over vitest's own recorded file
  * durations, each group a serial `vitest run <files>` in its own short TMPDIR.
  *
  * Invariants (docs: the #4577 design, I1-I5):
@@ -20,6 +20,7 @@ import os from 'os';
 import path from 'path';
 import { execFileSync, spawn } from 'child_process';
 import {
+  MAX_GROUPS,
   SHARD_TMP_PREFIX,
   main as mainSharded,
   readDurationCache,
@@ -344,13 +345,13 @@ describe('mainSharded: never turns a bad group into a pass (I3)', () => {
     ['one group ran fewer files than it was given', 1, { report: (i, call, files) => writeReport(call.args, root, i === 3 ? files.slice(1) : files) }],
     ['one group ran more files than it was given', 1, { report: (i, call, files) => writeReport(call.args, root, i === 2 ? [...files, 'tests/unit/extra.test.ts'] : files) }],
     ['one group wrote no report', 1, { report: (i, call, files) => { if (i !== 0) writeReport(call.args, root, files); } }],
-    ['the LAST group fails (not only the first counts)', 1, { outcome: (i) => ({ code: i === 3 ? 1 : 0, signal: null }) }],
+    ['the LAST group fails (not only the first counts)', 1, { outcome: (i) => ({ code: i === MAX_GROUPS - 1 ? 1 : 0, signal: null }) }],
     ['the FIRST group fails (not only the last counts)', 1, { outcome: (i) => ({ code: i === 0 ? 1 : 0, signal: null }) }],
     ['every group exits 0 and ran all its files', 0, {}],
   ])('%s -> exit %i', async (_label, expected, opts) => {
     const h = harness(root, { related: FILES, ...opts });
     expect(await h.run()).toBe(expected);
-    expect(h.calls).toHaveLength(4);
+    expect(h.calls).toHaveLength(MAX_GROUPS);
   });
 
   it('returns 2 without running anything when the set cannot be collected', async () => {
@@ -381,7 +382,7 @@ describe('mainSharded: never turns a bad group into a pass (I3)', () => {
     const h = harness(root, { related: FILES });
     await h.run();
     const joined = h.outs.join('');
-    const idx = [1, 2, 3, 4].map((i) => joined.indexOf(`log of group ${i}`));
+    const idx = Array.from({ length: MAX_GROUPS }, (_, i) => i + 1).map((i) => joined.indexOf(`log of group ${i}`));
     expect(idx.every((n) => n >= 0)).toBe(true);
     expect(idx).toEqual(idx.slice().sort((a, b) => a - b));
   });
@@ -409,7 +410,7 @@ describe('mainSharded: the cache shapes only the split, never the set (I4)', () 
     const handed = h.calls.flatMap((c) => groupFiles(c.args));
     expect(handed.slice().sort()).toEqual(FILES);
     expect(new Set(handed).size).toBe(handed.length);
-    expect(h.logs.some((l) => l.startsWith(`run-related-unit-tests: split=lpt groups=4 cache=${status} `))).toBe(true);
+    expect(h.logs.some((l) => l.startsWith(`run-related-unit-tests: split=lpt groups=${Math.min(MAX_GROUPS, FILES.length)} cache=${status} `))).toBe(true);
   });
 });
 
@@ -672,7 +673,9 @@ describe('the gate script as a child process (stdout piped)', () => {
           "  for (let i = 0; i < 400; i++) console.log('x'.repeat(100) + ' ' + i);\n  expect(1).toBe(1);\n});\n";
       }
       files['tests/unit/fail.test.ts'] =
-        "import { it, expect } from 'vitest';\n" + SCAN_MARK + "it('known failing 4577', () => { expect(1).toBe(2); });\n";
+        "import { it, expect } from 'vitest';\n" + SCAN_MARK +
+        // It names its TMPDIR too: with 9 files in 8 groups it is alone in its group.
+        "it('known failing 4577', () => { console.log('TMPDIR_IS=' + process.env.TMPDIR); expect(1).toBe(2); });\n";
       root = makeProbe('cm-4577-cli-', files);
       commitAll(root, 'probe');
       fs.writeFileSync(path.join(root, 'README.md'), 'changed\n');
@@ -680,13 +683,13 @@ describe('the gate script as a child process (stdout piped)', () => {
       const r = await runCli(root, { ...childEnv(), CI: 'true', TMPDIR: privateTmp });
       expect(r.code).toBe(1);
       expect(r.stdout.length).toBeGreaterThan(2 * 65_536);
-      for (const i of [1, 2, 3, 4]) expect(r.stdout).toContain(`--- run-related-unit-tests: group ${i}/4 ---`);
+      for (let i = 1; i <= MAX_GROUPS; i++) expect(r.stdout).toContain(`--- run-related-unit-tests: group ${i}/${MAX_GROUPS} ---`);
       expect(r.stdout).toContain('run-related-unit-tests: failed tests/unit/fail.test.ts > known failing 4577');
-      expect(r.stdout.trimEnd().split('\n').pop()).toBe('run-related-unit-tests: result exit=1 groups=4 union=9');
+      expect(r.stdout.trimEnd().split('\n').pop()).toBe(`run-related-unit-tests: result exit=1 groups=${MAX_GROUPS} union=9`);
 
       // The default base: short (a macOS unix socket allows 104 bytes), one per group, removed.
       const dirs = [...new Set([...r.stdout.matchAll(/TMPDIR_IS=(\S+)/g)].map((m) => m[1]))];
-      expect(dirs).toHaveLength(4);
+      expect(dirs).toHaveLength(MAX_GROUPS);
       for (const d of dirs) {
         expect(d.startsWith(SHARD_TMP_PREFIX)).toBe(true);
         expect(d.length).toBeLessThanOrEqual(SHARD_TMP_PREFIX.length + 6);
@@ -908,6 +911,8 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
   let wtA: string;
   let wtB: string;
   const FILES = Array.from({ length: 7 }, (_, i) => `tests/unit/f${i + 1}.test.ts`);
+  /** What main splits the 7 files into. */
+  const GROUPS = Math.min(MAX_GROUPS, FILES.length);
   const PEER = Object.fromEntries(FILES.map((f, i) => [f, i === 6 ? 50_000 : (i + 1) * 1000]));
 
   function addWorktree(name: string): string {
@@ -962,9 +967,9 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
     writeCache(main, cacheBody(PEER));
     const h = harness(wtB, { related: FILES });
     expect(await h.run()).toBe(0);
-    const want = splitLpt(FILES, new Map(Object.entries(PEER)), 4).groups.map((g) => g.slice().sort());
+    const want = splitLpt(FILES, new Map(Object.entries(PEER)), MAX_GROUPS).groups.map((g) => g.slice().sort());
     expect(handedGroups(h)).toEqual(want);
-    expect(h.logs).toContain('run-related-unit-tests: split=lpt groups=4 cache=missing known=7/7 default-weight=4000ms');
+    expect(h.logs).toContain(`run-related-unit-tests: split=lpt groups=${GROUPS} cache=missing known=7/7 default-weight=4000ms`);
     expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:0 peer:7(main:7) default:0 peers=2');
   });
 
@@ -977,7 +982,7 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
     const merged = new Map(Object.entries(PEER));
     merged.set(FILES[0], 90_000);
     merged.set(FILES[6], 1);
-    expect(handedGroups(h)).toEqual(splitLpt(FILES, merged, 4).groups.map((g) => g.slice().sort()));
+    expect(handedGroups(h)).toEqual(splitLpt(FILES, merged, MAX_GROUPS).groups.map((g) => g.slice().sort()));
     expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:2 peer:5(main:5) default:0 peers=2');
   });
 
@@ -993,7 +998,7 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
       [FILES[2], 3],
       [FILES[1], 2],
     ]);
-    expect(handedGroups(h)).toEqual(splitLpt(FILES, merged, 4).groups.map((g) => g.slice().sort()));
+    expect(handedGroups(h)).toEqual(splitLpt(FILES, merged, MAX_GROUPS).groups.map((g) => g.slice().sort()));
     expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:0 peer:3(wt-a:2,main:1) default:4 peers=2');
   });
 
@@ -1025,8 +1030,8 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
       },
     });
     expect(await h.run()).toBe(1);
-    expect(handedGroups(h)).toEqual(splitLpt(FILES, new Map(), 4).groups.map((g) => g.slice().sort()));
-    expect(h.logs).toContain('run-related-unit-tests: split=lpt groups=4 cache=missing known=0/7 default-weight=1ms');
+    expect(handedGroups(h)).toEqual(splitLpt(FILES, new Map(), MAX_GROUPS).groups.map((g) => g.slice().sort()));
+    expect(h.logs).toContain(`run-related-unit-tests: split=lpt groups=${GROUPS} cache=missing known=0/7 default-weight=1ms`);
     expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:0 peer:0 default:7 peers=unavailable');
   });
 
@@ -1035,7 +1040,7 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
     try {
       const h = harness(lone, { related: FILES });
       expect(await h.run()).toBe(0);
-      expect(handedGroups(h)).toEqual(splitLpt(FILES, new Map(), 4).groups.map((g) => g.slice().sort()));
+      expect(handedGroups(h)).toEqual(splitLpt(FILES, new Map(), MAX_GROUPS).groups.map((g) => g.slice().sort()));
       expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:0 peer:0 default:7 peers=unavailable');
     } finally {
       removeTempDir(lone);
@@ -1055,8 +1060,8 @@ describe('mainSharded: durations from the other worktrees (#4577 段 2, P1-P4)',
   it('negative control: no record anywhere -> the same split and summary as before', async () => {
     const h = harness(wtB, { related: FILES });
     expect(await h.run()).toBe(0);
-    expect(handedGroups(h)).toEqual(splitLpt(FILES, new Map(), 4).groups.map((g) => g.slice().sort()));
-    expect(h.logs).toContain('run-related-unit-tests: split=lpt groups=4 cache=missing known=0/7 default-weight=1ms');
+    expect(handedGroups(h)).toEqual(splitLpt(FILES, new Map(), MAX_GROUPS).groups.map((g) => g.slice().sort()));
+    expect(h.logs).toContain(`run-related-unit-tests: split=lpt groups=${GROUPS} cache=missing known=0/7 default-weight=1ms`);
     expect(durationsLine(h.logs)).toBe('run-related-unit-tests: durations=own:0 peer:0 default:7 peers=2');
   });
 
