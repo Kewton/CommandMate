@@ -73,15 +73,15 @@ import {
   type UnreadCounts,
 } from './codex-turn-record-4839.oracle';
 
-/** Directories whose listing fails, and with which code. */
+/** Directories whose listing fails, and with which code. Nothing is walked here: only a temporary `CODEX_HOME` is listed. */
 const failing = vi.hoisted(() => new Map<string, string>());
 vi.mock('fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof import('fs/promises')>();
-  const readdir = (dir: string, options: { withFileTypes: true }) => {
+  const listOrFail = (dir: string) => {
     const code = failing.get(dir);
-    return code ? Promise.reject(Object.assign(new Error(code), { code })) : real.readdir(dir, options);
+    return code ? Promise.reject(Object.assign(new Error(code), { code })) : real.readdir(dir, { withFileTypes: true });
   };
-  return { ...real, readdir };
+  return { ...real, readdir: listOrFail };
 });
 
 function lineOf(line: RecordLine): string {

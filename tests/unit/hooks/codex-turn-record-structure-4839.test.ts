@@ -8,12 +8,12 @@
  * @vitest-environment node
  */
 
-import { execFileSync } from 'child_process';
 import { readFileSync } from 'fs';
-import { join } from 'path';
+import { join, relative, sep } from 'path';
 import ts from 'typescript';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { judgeCodexTurn, parseCodexTurnMarks } from '@/lib/hooks/sources/codex/turn-record';
+import { walkTree } from '../../helpers/tolerant-walk';
 
 const RECORD = 'src/lib/hooks/sources/codex/turn-record.ts';
 const BINDING = 'src/lib/session/codex-turn-binding.ts';
@@ -24,9 +24,11 @@ const read = (file: string): string => readFileSync(join(process.cwd(), file), '
  */
 const code = (text: string): string => text.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
 
-const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src'], { encoding: 'utf8' })
-  .split('\n')
-  .filter((file) => /\.(ts|tsx)$/.test(file));
+/** Every `.ts` and `.tsx` file under `src/`, as a path from the repository's root. */
+const files: string[] = [];
+walkTree(join(process.cwd(), 'src'), (full, name, stat) => {
+  if (stat.isFile() && /\.(ts|tsx)$/.test(name)) files.push(relative(process.cwd(), full).split(sep).join('/'));
+});
 
 /** Whether the text loads the module: `import`, `export … from`, `import()`, `require()`, read by the compiler. */
 const loads = (text: string, module: string): boolean =>
