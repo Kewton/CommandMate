@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { appendRecord, inItem, precheckFor, readRecords } from './run-log.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
 import { budgetedPrecheckDeps, machineLockRoot, main as runPrecheckMain, optionsFromNote } from './precheck.mjs';
-import { UNNAMED_HOLD, askWait, budgetOf, entryWaits, holdFields, rerunHint, waitHold, waitWithoutBudget } from './resource-budget.mjs';
+import { UNNAMED_HOLD, askWait, budgetOf, budgetProblem, entryWaits, holdFields, rerunHint, waitHold, waitWithoutBudget } from './resource-budget.mjs';
 import {
   DEFAULT_CI_TIMEOUT_SEC,
   DEFAULT_POLL_SEC,
@@ -836,6 +836,8 @@ export function main(argv, deps = {}) {
   };
   const parsed = parseArgs(argv);
   if ('error' in parsed) return early(2, parsed.refused ? parsed.error : `${parsed.error}\n${USAGE}`);
+  const noBudget = budgetProblem(deps);
+  if (noBudget) return early(1, noBudget);
   const o = parsed.options;
   const repoDir = deps.repoDir ?? process.cwd();
   const home = deps.home ?? os.homedir();

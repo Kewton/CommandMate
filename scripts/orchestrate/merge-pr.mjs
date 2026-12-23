@@ -97,6 +97,7 @@ import {
   UNNAMED_HOLD,
   askWait,
   budgetOf,
+  budgetProblem,
   entryWaits,
   holdFields,
   rerunHint,
@@ -438,6 +439,8 @@ export function main(argv, deps = {}) {
     error(`${parsed.error}\n${USAGE}`);
     return 2;
   }
+  const noBudget = budgetProblem(deps);
+  if (noBudget) { error(noBudget); return 1; }
   const o = parsed.options;
   if (o.queue !== undefined) {
     const queue = parseQueue(o.queue);

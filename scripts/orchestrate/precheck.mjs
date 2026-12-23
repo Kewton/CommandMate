@@ -590,6 +590,7 @@ function notTakenWords(answer, waitedMs) {
 export function budgetedPrecheckDeps({ budget, waiter, expectHead, onHeld, home = os.homedir(), sleep, acquireHeavyLock }) {
   if (typeof waiter !== 'function') throw new Error('the wait before each heavy step (waitHeavyStep) was not given with the budget — the precheck is not started');
   return {
+    budget,
     expectHead,
     onHeld,
     lockNarrowTests: true,
@@ -771,7 +772,8 @@ export function parseArgs(argv) {
  *   error?: (line: string) => void,
  *   waitHeavy?: (timeoutMs: number) => { state?: string, timedOut?: boolean } | void,   before each vitest / next build step runs (#4631); only an entry gives the real one. stepWaitHeld judges the answer (#4934)
  *   expectHead?: string,      the HEAD the caller decided on: another one is not checked, nothing is recorded, exit 1
- *   holdAllHeavy?: boolean,   after the first hold no heavy step and no build step runs, all for that one cause. The caller has a budget (budgetedPrecheckDeps): expectHead, onHeld, waitHeavy, acquireHeavyLock and lockNarrowTests are then required — one missing is exit 1, nothing run or recorded
+ *   holdAllHeavy?: boolean,   after the first hold no heavy step and no build step runs, all for that one cause
+ *   budget?: object,          what the waits are taken from. Given, or with holdAllHeavy, the caller has a budget (budgetedPrecheckDeps): all it gives is then required — one missing is exit 1, nothing run or recorded
  *   onHeld?: (cause: import('./resource-budget.mjs').HoldCause) => void,   the first hold's cause, once
  *   lockNarrowTests?: boolean, a narrow `related` / `tests` step takes cpu.heavy too, --heavy-to-ci or not (merge-pr, merge-train; #4934)
  *   table?: boolean,          false: the table contract is not read and no seal is touched (merge-train, #4664)
@@ -797,6 +799,8 @@ export function main(argv, deps = {}) {
 
   // A caller with a budget gives all of budgetedPrecheckDeps: without one of them the precheck would wait, lock or judge as if there were none.
   const wired = {
+    budget: typeof deps.budget?.open === 'function',
+    holdAllHeavy: deps.holdAllHeavy === true,
     expectHead: typeof deps.expectHead === 'string',
     onHeld: typeof deps.onHeld === 'function',
     waitHeavy: typeof deps.waitHeavy === 'function',
@@ -804,7 +808,8 @@ export function main(argv, deps = {}) {
     lockNarrowTests: deps.lockNarrowTests === true,
   };
   const unwired = Object.keys(wired).filter((key) => !wired[key]);
-  if (deps.holdAllHeavy === true && unwired.length > 0) {
+  // Without a budget merge-pr and merge-train give expectHead, onHeld and lockNarrowTests too: only these two tell.
+  if ((deps.budget !== undefined || deps.holdAllHeavy === true) && unwired.length > 0) {
     error(`precheck ${name}: the caller has a budget and did not give ${unwired.join(', ')} — not started, nothing recorded`);
     return 1;
   }
@@ -979,7 +984,8 @@ export function main(argv, deps = {}) {
       // load-flipped verdict the lock exists to prevent, and failing it would record
       // a resource conflict as a test failure.
       // --heavy-to-ci (#4265): the PR's CI on this HEAD runs a wide step; merge-pr waits for that CI.
-      if (wide && o.heavyToCi) {
+      // Not after a hold with a budget (#4934 S1b): nothing is pushed then, so no CI runs it.
+      if (wide && o.heavyToCi && !(holdAll && heldBy !== null)) {
         results[step] = TO_CI;
         fs.appendFileSync(logFile, `\n## ${step}: not run — left to the PR's CI (--heavy-to-ci; ${HEAVY_MUTEX} not taken)\n`);
         log(`  ${step} ${TO_CI} (not run: left to the PR's CI, ${HEAVY_MUTEX} not taken)`);

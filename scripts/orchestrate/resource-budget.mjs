@@ -40,6 +40,8 @@ const BUDGET_OUT = Symbol('the acquisition used up its budget');
  * `totalMs` of waiting, on a clock that does not step back. Each wait opens a window; only the time inside
  * windows counts. One window at a time. What is left is never given out as a number: `grant(cap)` reads the
  * clock once and answers how long the next operation may take (1 ms or more), or null — do not start it.
+ * Whether the budget ran out is judged at the last grant of a wait or an acquisition: a process stopped after
+ * that starts what it waited for that much later (it holds the lock).
  *
  * @param {number} totalMs
  * @param {{ clock?: () => number }} [timers]
@@ -67,6 +69,12 @@ export function makeResourceBudget(totalMs, { clock = () => performance.now() } 
       };
     },
   };
+}
+
+/** Why `resourceBudgetMs` is no budget, or null. Asked before a `main` does anything: NaN or Infinity would never run out. */
+export function budgetProblem({ resourceBudgetMs: ms }) {
+  if (ms === undefined || (Number.isInteger(ms) && ms >= 1)) return null;
+  return `resourceBudgetMs must be a whole number of ms, 1 or more (got ${typeof ms} ${String(ms)}) — nothing is started`;
 }
 
 /** The budget an entry's `resourceBudgetMs` asks for, or null: a `main` given none waits as before. */
@@ -305,12 +313,17 @@ export function holdFields(cause) {
  *   taken in already does not pass --heavy-to-ci (#4265)
  */
 export function rerunHint(cause, tool, { refreshed = false } = {}) {
-  const { point } = cause;
-  if (point === 'wait-answer' || point === 'acquire-answer') return `a fault in the tool, not in the machine: ${tool} would end the same way — fix what gives it its waits (docs/orchestrate/exit-codes.md 6-1-1)`;
   const lock = tool === 'merge-train' ? 'train' : 'merge';
   const again =
     `outside the ${lock} lock, let \`node scripts/orchestrate/heavy-runs.mjs wait\` end first, then run ${tool} again with the same arguments (it queues for the ${lock} lock again, at the end)` +
     `${refreshed ? '; develop is taken in already, so that run may not pass --heavy-to-ci and may run the wide steps here' : ''}`;
+  return holdHint(cause, tool, again);
+}
+
+/** `again` — how to ask for the same once more — behind what the cause says to look at first; not said at all for a fault of the tool. */
+export function holdHint(cause, tool, again) {
+  const { point } = cause;
+  if (point === 'wait-answer' || point === 'acquire-answer') return `a fault in the tool, not in the machine: ${tool} would end the same way — fix what gives it its waits (docs/orchestrate/exit-codes.md 6-1-1)`;
   if (cause.releaseUnconfirmed) return `look at the cpu.heavy lock directory first (its <lock> may be left there), then ${again}`;
   if (cause.unconfirmed) return `why the lock was not taken is not confirmed: start from held-by, then ${again}`;
   if (point?.startsWith('ps-')) return `run \`ps -axo pid=,ppid=,comm=,args=\` by hand first and see whether it answers; when it does, ${again}`;

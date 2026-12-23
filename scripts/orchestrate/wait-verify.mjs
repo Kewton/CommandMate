@@ -109,7 +109,7 @@ import { dirtyPaths } from './dirty-tree.mjs';
 import { resolveInstanceThroughCli } from './resolve-instance.mjs';
 import { allocateLog, claimLog, executionKey, itemProblem, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest } from './env-manifest.mjs';
-import { askWait, budgetOf, entryWaits, waitHold, waitWithoutBudget, waitedFields } from './resource-budget.mjs';
+import { askWait, budgetOf, budgetProblem, entryWaits, holdHint, waitHold, waitWithoutBudget, waitedFields } from './resource-budget.mjs';
 
 export const DEFAULT_TIMEOUT_SEC = 10800;
 export const DEFAULT_SIGNAL_TIMEOUT_SEC = 1800;
@@ -1546,6 +1546,8 @@ export function main(argv, deps = {}) {
     error(`${parsed.error}\n${USAGE}`);
     return 2;
   }
+  const noBudget = budgetProblem(deps);
+  if (noBudget) { error(noBudget); return 1; }
   const o = parsed.options;
   const cwd = process.cwd();
 
@@ -1795,7 +1797,7 @@ export function main(argv, deps = {}) {
       } catch (err) {
         error(`wait-verify: the hold could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
       }
-      error(`wait-verify #${workItemName(issue, o.item)}: on hold, unconfirmed: ${text} — ${next}`);
+      error(`wait-verify #${workItemName(issue, o.item)}: on hold, unconfirmed: ${text} — ${holdHint(cause, 'wait-verify', next)}`);
       return UNCONFIRMED_EXIT;
     };
     if (held) return recordHeld(held);
