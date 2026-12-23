@@ -98,7 +98,7 @@ import { allocateLog, executionKey, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest, verifyEnvState } from './env-manifest.mjs';
 import { LOCK_POLL_MS, acquireMachineLockSync as acquireTicketedLockSync } from './machine-lock-sync.mjs';
 import { heavyWaiter } from './heavy-runs.mjs';
-import { acquireHold, askWait, budgetedAcquire, budgetedWait, holdFields, makeResourceBudget, waitHold, waitSkipped } from './resource-budget.mjs';
+import { acquireHold, askWait, budgetedAcquire, budgetedWait, holdFields, makeResourceBudget, waitHold } from './resource-budget.mjs';
 import { readTableInput } from './table-read.mjs';
 import { applySeal, readSeal, sealAllows, sealFor, sealPath } from './table-seal.mjs';
 import { readTableNotes } from './table-notes.mjs';
@@ -566,23 +566,6 @@ export function stepHeavyWaiter({ label, readPs, sleep, now, error, selfPid }) {
 }
 
 /**
- * The same wait on the real `ps` and clock: what merge-pr's and merge-train's entries give as
- * `waitHeavyStep`, and only they (heavy-runs.mjs I6). `limit` is their budget, or — without one — the
- * milliseconds this wait may take. A test's child that sets CM_HEAVY_RUNS_NO_WAIT=1 skips it as it skips
- * {@link heavyWaiter} (#4544).
- *
- * @param {string} label
- * @param {{ error?: (line: string) => void, sleep?: (ms: number) => void }} [seams]
- */
-export function realStepWaiter(label, { error = (line) => console.error(line), sleep } = {}) {
-  return (limit) => {
-    if (waitSkipped(label, error)) return { state: 'free', skipped: true, waitedMs: 0, timedOut: false };
-    const budget = typeof limit === 'number' ? makeResourceBudget(limit) : limit;
-    return budgetedWait({ budget, label, error, sleep, precheckPeers: false });
-  };
-}
-
-/**
  * Whether the wait before a step leaves it unrun. An answer with a `state` lets it run only when free; one
  * without (nothing, a number, the standalone entry's heavyWaiter) as before, unless it says `timedOut`.
  */
@@ -597,13 +580,19 @@ function notTakenWords(answer, waitedMs) {
 }
 
 /**
- * What merge-pr and merge-train give their precheck when they have a budget (#4934 S1b): the wait before
- * each heavy step and cpu.heavy within what is left of it, and no heavy or build step after the first hold.
+ * All the wiring merge-pr and merge-train give their precheck when they have a budget (#4934 S1b): the wait
+ * before each heavy step and cpu.heavy within what is left of it, cpu.heavy for the narrow steps too, no heavy
+ * or build step after the first hold, whose cause goes to `onHeld`, and the HEAD they decided on. `main` below
+ * stops when one of them is missing. No `waiter` (their `waitHeavyStep`): thrown, before the precheck starts.
  *
- * @param {{ budget: object, waiter: Function | undefined, home?: string, sleep?: (ms: number) => void, acquireHeavyLock?: Function }} given
+ * @param {{ budget: object, waiter: Function | undefined, expectHead: string, onHeld: Function, home?: string, sleep?: (ms: number) => void, acquireHeavyLock?: Function }} given
  */
-export function budgetedPrecheckDeps({ budget, waiter, home = os.homedir(), sleep, acquireHeavyLock }) {
+export function budgetedPrecheckDeps({ budget, waiter, expectHead, onHeld, home = os.homedir(), sleep, acquireHeavyLock }) {
+  if (typeof waiter !== 'function') throw new Error('the wait before each heavy step (waitHeavyStep) was not given with the budget — the precheck is not started');
   return {
+    expectHead,
+    onHeld,
+    lockNarrowTests: true,
     waitHeavy: () => askWait(budget, waiter),
     acquireHeavyLock: acquireHeavyLock ?? (() => budgetedAcquire({ budget, name: HEAVY_MUTEX, root: machineLockRoot(home), sleep })),
     holdAllHeavy: true,
@@ -805,6 +794,20 @@ export function main(argv, deps = {}) {
   const issue = Number(o.issue);
   const item = o.item;
   const name = `#${issue}${item ? `/${item}` : ''}`;
+
+  // A caller with a budget gives all of budgetedPrecheckDeps: without one of them the precheck would wait, lock or judge as if there were none.
+  const wired = {
+    expectHead: typeof deps.expectHead === 'string',
+    onHeld: typeof deps.onHeld === 'function',
+    waitHeavy: typeof deps.waitHeavy === 'function',
+    acquireHeavyLock: typeof deps.acquireHeavyLock === 'function',
+    lockNarrowTests: deps.lockNarrowTests === true,
+  };
+  const unwired = Object.keys(wired).filter((key) => !wired[key]);
+  if (deps.holdAllHeavy === true && unwired.length > 0) {
+    error(`precheck ${name}: the caller has a budget and did not give ${unwired.join(', ')} — not started, nothing recorded`);
+    return 1;
+  }
 
   try {
     const head = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();

@@ -42,8 +42,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, inItem, precheckFor, readRecords } from './run-log.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
-import { budgetedPrecheckDeps, machineLockRoot, main as runPrecheckMain, optionsFromNote, realStepWaiter } from './precheck.mjs';
-import { RESOURCE_BUDGET_MS, UNNAMED_HOLD, askWait, budgetOf, budgetedOuterWait, holdFields, rerunHint, waitHold, waitWithoutBudget } from './resource-budget.mjs';
+import { budgetedPrecheckDeps, machineLockRoot, main as runPrecheckMain, optionsFromNote } from './precheck.mjs';
+import { UNNAMED_HOLD, askWait, budgetOf, entryWaits, holdFields, rerunHint, waitHold, waitWithoutBudget } from './resource-budget.mjs';
 import {
   DEFAULT_CI_TIMEOUT_SEC,
   DEFAULT_POLL_SEC,
@@ -1012,24 +1012,27 @@ function oneTrain(o, deps) {
       trainLine('fail', 'stopped', id, `exit=3 ${holdFields(cause)}`);
       return finish('stopped', 3, `on hold before checking ${T.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-train')}`);
     }
-    const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
     let held = null;
+    const onHeld = (cause) => {
+      held = cause;
+    };
+    const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
     // The train judges no table contract (#4664 PR-2b α): no read and no seal in the train's run — each
     // PR's own precheck and merge-pr's step 4 hold the table; a train's green is no merge permission.
     const code = (deps.runPrecheck ?? runPrecheckMain)(args, {
       run, now, log, error, home, table: false,
-      // As in merge-pr (#4934): the precheck waits again before each vitest step, and each of them holds cpu.heavy.
-      ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
-      lockNarrowTests: true,
-      // A test seam of precheck.mjs main, passed through when given.
-      ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+      // As in merge-pr (#4934): the precheck waits again before each vitest step, and each of them holds
+      // cpu.heavy; with a budget, all of the wiring is budgetedPrecheckDeps's.
       ...(deps.budget
-        ? budgetedPrecheckDeps({ budget: deps.budget, waiter: stepWaiter, home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock })
-        : {}),
-      expectHead: T,
-      onHeld: (cause) => {
-        held = cause;
-      },
+        ? budgetedPrecheckDeps({
+            budget: deps.budget, waiter: deps.waitHeavyStep, expectHead: T, onHeld,
+            home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock,
+          })
+        : {
+            ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
+            ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+            lockNarrowTests: true, expectHead: T, onHeld,
+          }),
     });
     report.precheck = { args, exit: code };
     if (code !== 0) {
@@ -1191,12 +1194,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), {
-      pgid: process.pid,
-      resourceBudgetMs: RESOURCE_BUDGET_MS,
-      waitHeavy: budgetedOuterWait({ label: 'merge-train' }),
-      waitHeavyStep: realStepWaiter('merge-train'),
-    }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, ...entryWaits('merge-train') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }

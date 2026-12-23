@@ -109,7 +109,7 @@ import { dirtyPaths } from './dirty-tree.mjs';
 import { resolveInstanceThroughCli } from './resolve-instance.mjs';
 import { allocateLog, claimLog, executionKey, itemProblem, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest } from './env-manifest.mjs';
-import { VERIFY_BUDGET_MS, askWait, budgetOf, budgetedOuterWait, waitHold, waitWithoutBudget, waitedFields } from './resource-budget.mjs';
+import { askWait, budgetOf, entryWaits, waitHold, waitWithoutBudget, waitedFields } from './resource-budget.mjs';
 
 export const DEFAULT_TIMEOUT_SEC = 10800;
 export const DEFAULT_SIGNAL_TIMEOUT_SEC = 1800;
@@ -1888,5 +1888,5 @@ if (isMain) {
   // First on stderr when this checkout is behind origin/develop (#4574 N-V).
   const stale = staleCheckoutWarning(path.dirname(fileURLToPath(import.meta.url)), { tool: 'wait-verify.mjs' });
   if (stale) console.error(stale);
-  process.exit(main(process.argv.slice(2), { resourceBudgetMs: VERIFY_BUDGET_MS, waitHeavy: budgetedOuterWait({ label: 'wait-verify' }) }));
+  process.exit(main(process.argv.slice(2), { ...entryWaits('wait-verify') }));
 }

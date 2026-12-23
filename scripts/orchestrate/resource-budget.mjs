@@ -95,12 +95,13 @@ export function readPsBounded(ms) {
  *   label: string,
  *   sleep?: (ms: number) => void,
  *   error?: (line: string) => void,
- *   precheckPeers?: boolean,
+ *   precheckPeers: boolean,   whether another precheck counts as such, or by its vitest / next build child only: said by every caller
  *   selfPid?: number,
  *   readPs?: (ms: number) => { ok: boolean, text: string, detail?: string, point?: string, errno?: string },
  * }} options
  */
-export function budgetedWait({ budget, label, sleep = sleepSync, error = (line) => console.error(line), precheckPeers = true, selfPid = process.pid, readPs = readPsBounded }) {
+export function budgetedWait({ budget, label, sleep = sleepSync, error = (line) => console.error(line), precheckPeers, selfPid = process.pid, readPs = readPsBounded }) {
+  if (typeof precheckPeers !== 'boolean') throw new Error(`${label}: the wait for the machine was not told whether it counts the other prechecks (precheckPeers)`);
   const window = budget.open();
   let failed = null;
   const answer = (state, more = {}) => ({ state, waitedMs: window.waitedMs(), timedOut: state === 'deadline', ...more });
@@ -149,9 +150,28 @@ export function waitSkipped(label, error) {
   return true;
 }
 
-/** The wait an entry gives its `main` as `waitHeavy` (heavy-runs.mjs I6), asked with the budget. */
-export function budgetedOuterWait({ label, error = (line) => console.error(line), sleep = sleepSync }) {
-  return (budget) => (waitSkipped(label, error) ? { state: 'free', skipped: true, waitedMs: 0 } : budgetedWait({ budget, label, error, sleep }));
+/** A wait asked with the budget. Without one it throws, told to be skipped or not: the caller lost a part of its wiring. */
+function waitWithin({ label, precheckPeers, error = (line) => console.error(line), sleep = sleepSync }) {
+  return (budget) => {
+    if (typeof budget?.open !== 'function') throw new Error(`${label}: the wait for the machine was asked without its budget (resourceBudgetMs) — nothing is started`);
+    return waitSkipped(label, error) ? { state: 'free', skipped: true, waitedMs: 0 } : budgetedWait({ budget, label, error, sleep, precheckPeers });
+  };
+}
+
+/**
+ * All that an entry gives its `main` for its waits (heavy-runs.mjs I6), made in this one place: the budget,
+ * the wait before the tool's own start (`waitHeavy`), and — for the two that run a precheck inside — the wait
+ * before each heavy step of it (`waitHeavyStep`). That one counts what precheck's own wait counts: another
+ * precheck only by its vitest / next build child. A `main` given a part of these stops; it does not wait as before.
+ *
+ * @param {'merge-pr' | 'merge-train' | 'wait-verify'} tool
+ * @param {{ error?: (line: string) => void, sleep?: (ms: number) => void }} [seams] a test's; the budget is not one of them
+ */
+export function entryWaits(tool, { error, sleep } = {}) {
+  const waitHeavy = waitWithin({ label: tool, precheckPeers: true, error, sleep });
+  if (tool === 'wait-verify') return { resourceBudgetMs: VERIFY_BUDGET_MS, waitHeavy };
+  if (tool !== 'merge-pr' && tool !== 'merge-train') throw new Error(`entryWaits: ${tool} is not a tool that waits within a budget`);
+  return { resourceBudgetMs: RESOURCE_BUDGET_MS, waitHeavy, waitHeavyStep: waitWithin({ label: tool, precheckPeers: false, error, sleep }) };
 }
 
 /**

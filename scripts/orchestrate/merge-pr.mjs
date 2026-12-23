@@ -94,11 +94,10 @@ import { fileURLToPath } from 'node:url';
 import { appendRecord, findLatest, inItem, latestByStage, precheckFor, readRecords, unmetStage } from './run-log.mjs';
 import { verifyEnvState } from './env-manifest.mjs';
 import {
-  RESOURCE_BUDGET_MS,
   UNNAMED_HOLD,
   askWait,
   budgetOf,
-  budgetedOuterWait,
+  entryWaits,
   holdFields,
   rerunHint,
   waitHold,
@@ -119,7 +118,6 @@ import {
   optionsFromNote,
   parseNote,
   passedGates,
-  realStepWaiter,
 } from './precheck.mjs';
 import {
   DEFAULT_BASE_BRANCH,
@@ -724,8 +722,11 @@ export function mergeOne(o, deps) {
         );
         return 1;
       }
-      const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
       let held = null;
+      const onHeld = (cause) => {
+        held = cause;
+      };
+      const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
       const code = (deps.runPrecheck ?? runPrecheck)(
         [
           '--run-dir', o.runDir, '--issues', o.issues, '--issue', String(issue), '--worktree', o.worktree,
@@ -740,18 +741,19 @@ export function mergeOne(o, deps) {
           // The wait above is over before the precheck's light steps are: a verify still in its lint
           // step then may be in its vitest by the first one here (#4934). So the precheck waits again
           // before each vitest step, and each of them holds cpu.heavy even with --heavy-to-ci.
-          // With a budget, that wait and cpu.heavy take what the wait above left of it (#4934 S1b).
-          ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
-          lockNarrowTests: true,
-          // Test seams of precheck.mjs main, passed through when given.
-          ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+          // With a budget, that wait and cpu.heavy take what the wait above left of it, and all of the
+          // wiring is budgetedPrecheckDeps's (#4934 S1b): the entry's own step wait, never the one above.
           ...(deps.budget
-            ? budgetedPrecheckDeps({ budget: deps.budget, waiter: stepWaiter, home: deps.home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock })
-            : {}),
-          expectHead: head,
-          onHeld: (cause) => {
-            held = cause;
-          },
+            ? budgetedPrecheckDeps({
+                budget: deps.budget, waiter: deps.waitHeavyStep, expectHead: head, onHeld,
+                home: deps.home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock,
+              })
+            : {
+                ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
+                ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+                lockNarrowTests: true, expectHead: head, onHeld,
+              }),
+          // A test seam of precheck.mjs main, passed through when given.
           ...(deps.estimateRelatedTests ? { estimateRelatedTests: deps.estimateRelatedTests } : {}),
         }
       );
@@ -1358,12 +1360,7 @@ if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     // Not inherited further: a merge-pr started by a child (a test) is an outer process of its own.
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), {
-      pgid: process.pid,
-      resourceBudgetMs: RESOURCE_BUDGET_MS,
-      waitHeavy: budgetedOuterWait({ label: 'merge-pr' }),
-      waitHeavyStep: realStepWaiter('merge-pr'),
-    }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, ...entryWaits('merge-pr') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }
