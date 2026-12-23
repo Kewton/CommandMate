@@ -1,0 +1,343 @@
+/**
+ * The table of Issue #4934 S1b (design 4934-s1b §4): what merge-pr (MP), merge-train (MT) and wait-verify
+ * (WV) answer when the budget of their waits runs out, or when `ps` / the machine lock cannot be read.
+ *
+ * Written by hand from the design, never from the product. One row is one id of the design; the columns are
+ *   now     whether the row is red before S1b, or a green control
+ *   source  the function that makes the answer (`<file>:<function>`), checked to exist by the test
+ *   reader  the design's reader symbol (§3-1) and where the fault is put
+ *   expect  what is seen; an object is compared by the keys it has
+ *
+ * G 42 + S 27 + X 35 + F 19 + A 5 + M 28 = 156. The A rows run in
+ * tests/unit/guards/unobservable-not-free-4934.test.ts. The M rows are mutations of the product, put in by
+ * hand and taken out again; here they are data only: which rows must turn red.
+ */
+
+export type Now = 'red' | 'green';
+export type Entry = 'MP' | 'MT' | 'WV' | '-';
+
+/** The hold as an entry writes it: `held=<stage> reason=…`, or wait-verify's `unconfirmed: heavy-wait …`. */
+export interface Held {
+  stage?: string;
+  reason?: string;
+  cause?: string | null;
+  heldBy?: string | null;
+  point?: string | null;
+  errno?: string | null;
+  release?: string | null;
+  step?: string | null;
+  attempt?: number;
+}
+
+export interface Row {
+  id: string;
+  entry: Entry;
+  now: Now;
+  title: string;
+  source: string;
+  reader: string;
+  expect: Record<string, unknown>;
+}
+
+export interface Mutation {
+  id: string;
+  title: string;
+  source: string;
+  reader: string;
+  /** The rows that turn red. */
+  reds: string[];
+}
+
+/** The text of a hold in merge-pr's stderr and queue record, and in merge-train's report. */
+export const HELD_TEXT =
+  /held=(outer|step-ps|acquire|precheck) reason=(deadline|unobservable|unknown)(?: cause=(unconfirmed) held-by=(.*?)(?= waited=\d+s))?(?: waited=(\d+)s)?(?: point=([\w-]+) errno=([\w-]+))?(?: release=(unconfirmed))?(?: step=([\w-]+))?(?=$|\s|;)/;
+/** The text of a hold in wait-verify's record. */
+export const UNCONFIRMED_TEXT =
+  /unconfirmed: heavy-wait outer (deadline|unobservable) \(attempt (\d+) not started\); waited=(\d+)s(?: point=([\w-]+) errno=([\w-]+))? task=(\S+)/;
+/** The same two forms as docs/orchestrate/exit-codes.md writes them (X11). */
+export const HELD_DOC =
+  'held=<stage> reason=<deadline|unobservable|unknown>[ cause=unconfirmed held-by=<字>] waited=<秒>s[ point=<point> errno=<errno>][ release=unconfirmed][ step=<段>]';
+export const UNCONFIRMED_DOC = 'heavy-wait outer <deadline|unobservable> (attempt <k> not started); waited=<秒>s[ point=<point> errno=<errno>] task=<id|unknown>';
+
+/** What {@link HELD_TEXT} says, with null for a part that is not there; null when there is no hold in the text. */
+export function heldOf(text: string): (Held & { waitedSec: number | null }) | null {
+  const m = HELD_TEXT.exec(text);
+  if (!m) return null;
+  return {
+    stage: m[1], reason: m[2], cause: m[3] ?? null, heldBy: m[4] ?? null, waitedSec: m[5] === undefined ? null : Number(m[5]),
+    point: m[6] ?? null, errno: m[7] ?? null, release: m[8] ?? null, step: m[9] ?? null,
+  };
+}
+
+export function unconfirmedOf(text: string): (Held & { waitedSec: number; task: string }) | null {
+  const m = UNCONFIRMED_TEXT.exec(text);
+  if (!m) return null;
+  return { stage: 'outer', reason: m[1], attempt: Number(m[2]), waitedSec: Number(m[3]), point: m[4] ?? null, errno: m[5] ?? null, cause: null, release: null, task: m[6] };
+}
+
+const BOTH = ['related', 'tests'];
+const PLAIN = { cause: null, release: null };
+const DEADLINE = { reason: 'deadline', point: null, errno: null, ...PLAIN };
+const PS_EXIT = { reason: 'unobservable', point: 'ps-exit', errno: 'exit-1', ...PLAIN };
+const PS_TIMEOUT = { reason: 'unobservable', point: 'ps-timeout', errno: 'ETIMEDOUT', ...PLAIN };
+
+/** Nothing was started, nothing went out, the waits kept to the budget, the entry's own lock was given back. */
+const STOPPED = { steps: [], merges: [], pushes: 0, capsOk: true, inBudget: true, lockFree: true };
+const HOLD = { exit: 3, ...STOPPED };
+/** A hold of the wait before the precheck: no precheck line was written, and cpu.heavy is free. */
+const outer = (held: Held, more: Record<string, unknown> = {}) => ({ ...HOLD, heavyFree: true, prechecks: 0, held: { stage: 'outer', step: null, ...held }, ...more });
+/** A hold inside the precheck: its line says `held` for both heavy steps. */
+const inner = (stage: string, held: Held, more: Record<string, unknown> = {}) => ({
+  ...HOLD, prechecks: 1, status: { related: 'held', tests: 'held' }, held: { stage, step: 'related', ...held }, ...more,
+});
+const UNCONFIRMED_CAUSE = { cause: 'unconfirmed', release: null, point: null, errno: null };
+/** merge-pr goes on to the merge; merge-train goes on to its push (the test stops it there, exit 1). */
+const mpGoes = { exit: 0, steps: BOTH, merges: [4263], capsOk: true, inBudget: true, lockFree: true, heavyFree: true, held: null };
+const mtGoes = { exit: 1, steps: BOTH, prechecks: 1, precheckResult: 'ok', reachedPush: true, capsOk: true, inBudget: true, lockFree: true, heavyFree: true, held: null };
+const wvGoes = { exit: 0, verifies: 1, result: 'ok', capsOk: true, inBudget: true, held: null };
+const wvHold = (held: Held, more: Record<string, unknown> = {}) => ({
+  exit: 3, verifies: 0, records: 1, result: 'fail', capsOk: true, inBudget: true, heavyFree: true, autoYesKept: true, held: { stage: 'outer', attempt: 1, ...held }, ...more,
+});
+
+const MP = 'merge-pr.mjs:mergeOne';
+const MPQ = 'merge-pr.mjs:runQueue';
+const MT = 'merge-train.mjs:oneTrain';
+const WV = 'wait-verify.mjs:runVerifyOnce';
+const PRE = 'precheck.mjs:main';
+const WAIT = 'resource-budget.mjs:budgetedWait';
+const TAKE = 'resource-budget.mjs:budgetedAcquire';
+const START = 'resource-budget.mjs:boundedStartOf';
+
+const row = (id: string, entry: Entry, title: string, source: string, reader: string, expect: Record<string, unknown>, now: Now = 'red'): Row => ({
+  id, entry, now, title, source, reader, expect,
+});
+
+const BUSY = 'ps は vitest の行を出し続ける';
+const CLOCK = '偽の時計を進める';
+const EXIT1 = 'ps を exit 1 に';
+const HANG = '偽の ps が眠る';
+const SELF_ROWS = 'ps は自分の行だけ、読む間に偽の時計を進める';
+
+const G: Row[] = [
+  row('G1', 'MP', 't1 期限切れ: 残り 0 では読まない', MP, `R10 grant。${CLOCK}`, outer(DEADLINE, { reads: 0, tickets: 0 })),
+  row('G2', 'MT', 't1 期限切れ: 残り 0 では読まない', MT, `R10 grant。${CLOCK}`, outer(DEADLINE, { reads: 0, tickets: 0 })),
+  row('G3', 'WV', 't1 期限切れ: 残り 0 では読まず起動もしない', WV, `R10 grant。${CLOCK}`, wvHold(DEADLINE, { reads: 0, task: 't-1' })),
+  row('G4', 'MP', 't2 空いた: 残りの内なら進み、読んだ後に残り 0 なら期限切れ', WAIT, `R1 readPsBounded・R10 grant。${SELF_ROWS}`, { free: mpGoes, late: outer(DEADLINE, { reads: 1, inBudget: true }) }),
+  row('G5', 'MP', 't2 期限切れ: 1 回の待ちで 3 回読み、締め切りは固定', WAIT, `R1 readPsBounded・R10 grant。${BUSY}`, outer(DEADLINE, { reads: 3, waited: 40 })),
+  row('G6', 'MP', 't2 観測不能: ps が残りより長く眠る', WAIT, `R1 readPsBounded。${HANG}`, outer(PS_TIMEOUT, { reads: 1, zeroTimeouts: 0 })),
+  row('G7', 'MT', 't2 空いた: G4 と同じ', WAIT, `R1 readPsBounded・R10 grant。${SELF_ROWS}`, { free: mtGoes, late: outer(DEADLINE, { reads: 1 }) }),
+  row('G8', 'MT', 't2 期限切れ: G5 と同じ', WAIT, `R1 readPsBounded・R10 grant。${BUSY}`, outer(DEADLINE, { reads: 3, waited: 40 })),
+  row('G9', 'MT', 't2 観測不能: G6 と同じ', WAIT, `R1 readPsBounded。${HANG}`, outer(PS_TIMEOUT, { reads: 1, zeroTimeouts: 0 })),
+  row('G10', 'WV', 't2 空いた: 残りの内なら起動 1 回、読んだ後に残り 0 なら起動 0', WV, `R1 readPsBounded・R10 grant。${SELF_ROWS}`, { free: wvGoes, late: wvHold(DEADLINE, { reads: 1 }) }),
+  row('G11', 'WV', 't2 期限切れ', WV, `R1 readPsBounded・R10 grant。${BUSY}`, wvHold(DEADLINE, { reads: 32, waited: 480 })),
+  row('G12', 'WV', 't2 観測不能', WV, `R1 readPsBounded。${HANG}`, wvHold(PS_TIMEOUT, { reads: 1, zeroTimeouts: 0 })),
+  row('G13', 'MP', 't3 空いた: entry 1 の 100 秒の後、entry 2 は残りの 20 秒', MPQ, `R1 readPsBounded・R10 grant。${CLOCK}`, { exit: 0, merges: [4263, 4264], capsOk: true, inBudget: true, lastOuterCap: 5000, held: null }),
+  row('G14', 'MP', 't3 期限切れ: entry 2 で尽きる。再試行も後ろの entry も無い', MPQ, `R1 readPsBounded・R10 grant。${BUSY}`, {
+    exit: 3, merges: [4263], capsOk: true, inBudget: true, lockFree: true, retrySleeps: 0, attempts: 1,
+    queue: ['4245:merged', '4257:stopped', '4243:waiting'], held: { stage: 'outer', ...DEADLINE }, waited: 20,
+  }),
+  row('G15', 'MP', 't3 観測不能: G14 と同じ', MPQ, `R1 readPsBounded。${EXIT1}`, {
+    exit: 3, merges: [4263], capsOk: true, inBudget: true, lockFree: true, retrySleeps: 0, attempts: 1,
+    queue: ['4245:merged', '4257:stopped', '4243:waiting'], held: { stage: 'outer', ...PS_EXIT },
+  }),
+  row('G16', 'MT', 't3 空いた: rebuild の 2 回目も同じ予算の残りだけ', 'merge-train.mjs:main', `R1 readPsBounded・R10 grant。${CLOCK}`, { trains: 2, prechecks: 2, capsOk: true, inBudget: true, lastOuterCap: 5000, held: null }),
+  row('G17', 'MT', 't3 期限切れ: rebuild の 2 回目で尽きる', 'merge-train.mjs:main', `R1 readPsBounded・R10 grant。${BUSY}`, { exit: 3, trains: 2, prechecks: 1, capsOk: true, inBudget: true, lockFree: true, held: { stage: 'outer', ...DEADLINE }, waited: 20 }),
+  row('G18', 'MT', 't3 観測不能: rebuild の 2 回目で読めない', 'merge-train.mjs:main', `R1 readPsBounded。${EXIT1}`, { exit: 3, trains: 2, prechecks: 1, capsOk: true, inBudget: true, lockFree: true, held: { stage: 'outer', ...PS_EXIT } }),
+  row('G19', 'WV', 't3 空いた: 409 の後・並び直し・再検証の 2 回目は 480 秒の残りで締める', 'wait-verify.mjs:runVerify', `R1 readPsBounded・R10 grant。${CLOCK}`, {
+    busy: { exit: 0, verifies: 2, capsOk: true, inBudget: true, lastOuterCap: 5000 },
+    requeue: { exit: 0, verifies: 2, capsOk: true, inBudget: true, lastOuterCap: 5000 },
+    reverify: { exit: 0, verifies: 2, capsOk: true, inBudget: true, lastOuterCap: 5000 },
+  }),
+  row('G20', 'WV', 't3 期限切れ: 2 回目で尽きる。注は残り、前の run の裁定は使わない', 'wait-verify.mjs:runVerify', `R1 readPsBounded・R10 grant。${BUSY}`, {
+    busy: wvHold(DEADLINE, { verifies: 1, held: { ...DEADLINE, attempt: 2 }, waited: 20, notes: ['waited-for=run 11'], verdictUsed: false }),
+    requeue: wvHold(DEADLINE, { verifies: 1, held: { ...DEADLINE, attempt: 2 }, waited: 20, notes: ['mutex-runs=12 '], verdictUsed: false }),
+  }),
+  row('G21', 'WV', 't3 観測不能: 2 回目が読めない。確認の再検証の道でも記録が抜けない', 'wait-verify.mjs:confirmCompletion', `R1 readPsBounded。${EXIT1}`, {
+    busy: wvHold(PS_EXIT, { verifies: 1, held: { ...PS_EXIT, attempt: 2 }, notes: ['waited-for=run 11'], verdictUsed: false }),
+    reverify: wvHold(PS_EXIT, { verifies: 1, held: { ...PS_EXIT, attempt: 2 }, verdictUsed: false }),
+  }),
+  row('G22', 'MP', 't4a 空いた: 待ちの間に HEAD が動いた', MP, 'R7 rev-parse。偽の run が別の SHA を返す', { exit: 1, steps: [], merges: [], pushes: 0, prechecks: 0, lockFree: true, saidMoved: true }, 'green'),
+  row('G23', 'MP', 't4a 期限切れ: HEAD の照らしが先', MP, `R7 rev-parse・R1 readPsBounded。別の SHA、${BUSY}`, { exit: 1, ...STOPPED, prechecks: 0, saidMoved: true, held: null }),
+  row('G24', 'MP', 't4a 観測不能: HEAD の照らしが先（今と違うのは、ps に渡す上限）', MP, `R7 rev-parse・R1 readPsBounded。別の SHA、${EXIT1}`, { exit: 1, ...STOPPED, prechecks: 0, saidMoved: true, held: null }),
+  row('G25', 'MT', 't4a 空いた: 作業木が T′ に進んだ', MT, 'R7 rev-parse。本物の git で T′ へ', { exit: 1, ...STOPPED, prechecks: 0, saidMoved: true, held: null }),
+  row('G26', 'MT', 't4a 期限切れ: T′ の exit 1 が先', MT, `R7 rev-parse・R1 readPsBounded。T′、${BUSY}`, { exit: 1, ...STOPPED, prechecks: 0, saidMoved: true, held: null }),
+  row('G27', 'MT', 't4a 観測不能: T′ の exit 1 が先', MT, `R7 rev-parse・R1 readPsBounded。T′、${EXIT1}`, { exit: 1, ...STOPPED, prechecks: 0, saidMoved: true, held: null }),
+  row('G31', 'MP', 't4b 空いた: 記録を読み直して決め直す', MP, 'R14 decidePrecheck。待ちの間に 1 行足す', { exit: 0, steps: [], merges: [4263], prechecks: 0, lockFree: true }, 'green'),
+  row('G32', 'MP', 't4b 期限切れ: 読み直さずに exit 3', MP, `R14 decidePrecheck・R1 readPsBounded。1 行足す、${BUSY}`, outer(DEADLINE)),
+  row('G33', 'MP', 't4b 観測不能: 読み直さずに exit 3', MP, `R14 decidePrecheck・R1 readPsBounded。1 行足す、${EXIT1}`, outer(PS_EXIT)),
+  row('G37', 'MP', 't5 空いた: 対照。後から別の取得が取れる', MP, 'R3 acquireMachineLockSync。故障なし', { exit: 0, merges: [4263], lockFree: true, heavyFree: true }, 'green'),
+  row('G38', 'MP', 't5 期限切れ: merge の錠と cpu.heavy を別の取得が取れる', 'merge-pr.mjs:runOne', `R3 acquireMachineLockSync・R1 readPsBounded。${BUSY}`, outer(DEADLINE)),
+  row('G39', 'MP', 't5 観測不能: 同上', 'merge-pr.mjs:runOne', `R3 acquireMachineLockSync・R1 readPsBounded。${EXIT1}`, outer(PS_EXIT)),
+  row('G40', 'MT', 't5 空いた: 対照', 'merge-train.mjs:main', 'R3 acquireMachineLockSync。故障なし', { steps: BOTH, precheckResult: 'ok', reachedPush: true, lockFree: true, heavyFree: true }, 'green'),
+  row('G41', 'MT', 't5 期限切れ: train の錠と cpu.heavy を別の取得が取れる', 'merge-train.mjs:main', `R3 acquireMachineLockSync・R1 readPsBounded。${BUSY}`, outer(DEADLINE)),
+  row('G42', 'MT', 't5 観測不能: 同上', 'merge-train.mjs:main', `R3 acquireMachineLockSync・R1 readPsBounded。${EXIT1}`, outer(PS_EXIT)),
+  row('G43', 'WV', 't5 空いた: 対照', 'wait-verify.mjs:main', 'R3 acquireMachineLockSync・R1 readPsBounded。ps は自分の行だけ', { exit: 0, verifies: 1, result: 'ok', heavyFree: true }, 'green'),
+  row('G44', 'WV', 't5 期限切れ: 起動 0、--reverify が進む', 'wait-verify.mjs:main', `R3 acquireMachineLockSync・R1 readPsBounded。${BUSY}`, { first: wvHold(DEADLINE), again: wvGoes }),
+  row('G45', 'WV', 't5 観測不能: 起動 0、--reverify が進む', 'wait-verify.mjs:main', `R3 acquireMachineLockSync・R1 readPsBounded。${EXIT1}`, { first: wvHold(PS_EXIT), again: wvGoes }),
+  row('G46', 'MT', 't4b 空いた: run log が増えても答えは同じ', MT, 'R14 decidePrecheck。1 行足す', { steps: BOTH, precheckResult: 'ok', reachedPush: true, lockFree: true }, 'green'),
+  row('G47', 'MT', 't4b 期限切れ', MT, `R14 decidePrecheck・R1 readPsBounded。1 行足す、${BUSY}`, outer(DEADLINE)),
+  row('G48', 'MT', 't4b 観測不能', MT, `R14 decidePrecheck・R1 readPsBounded。1 行足す、${EXIT1}`, outer(PS_EXIT)),
+];
+
+const HOLDER = '他の生きたプロセスが cpu.heavy を持つ';
+const NO_LIST = 'queue の dir を chmod 300';
+const NO_QUEUE = 'queue の dir を chmod 000';
+const LATE = '本物の取得が返る直前に偽の時計を進める';
+const LIST_QUEUE = { reason: 'unobservable', point: 'list-queue', errno: 'EACCES', ...PLAIN };
+const THROWN = { reason: 'unobservable', point: 'acquire-throw', errno: 'EACCES', ...PLAIN };
+const HELD_BY_PID = { reason: 'deadline', ...UNCONFIRMED_CAUSE };
+
+const S: Row[] = [
+  row('S1', 'MP', '外側の ps の期限切れ', MP, `R1 readPsBounded・R10 grant。${BUSY}`, outer(DEADLINE, { waited: 120 })),
+  row('S2', 'MP', '外側の ps の観測不能（1 本の呼び出しの stderr）', MP, `R1 readPsBounded。${EXIT1}`, outer(PS_EXIT)),
+  row('S3', 'MP', '段の前の ps の期限切れ', PRE, `R1 readPsBounded・R13 precheck の答え。外側の後から${BUSY}`, inner('step-ps', DEADLINE, { heavyFree: true, waited: 120 })),
+  row('S4', 'MP', '段の前の ps の観測不能', PRE, `R1 readPsBounded・R13 precheck の答え。外側の後から${EXIT1}`, inner('step-ps', PS_EXIT, { heavyFree: true })),
+  row('S5', 'MP', '取得の期限切れ', TAKE, `R3 acquireMachineLockSync・R13 precheck の答え。${HOLDER}`, inner('acquire', HELD_BY_PID, { heldByHolder: true })),
+  row('S6', 'MP', '取得の観測不能', TAKE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_LIST}`, inner('acquire', LIST_QUEUE)),
+  row('S7', 'MT', '外側の ps の期限切れ', MT, `R1 readPsBounded・R10 grant。${BUSY}`, outer(DEADLINE, { waited: 120 })),
+  row('S8', 'MT', '外側の ps の観測不能', MT, `R1 readPsBounded。${EXIT1}`, outer(PS_EXIT)),
+  row('S9', 'MT', '段の前の ps の期限切れ', PRE, `R1 readPsBounded・R13 precheck の答え。外側の後から${BUSY}`, inner('step-ps', DEADLINE, { heavyFree: true, waited: 120 })),
+  row('S10', 'MT', '段の前の ps の観測不能', PRE, `R1 readPsBounded・R13 precheck の答え。外側の後から${EXIT1}`, inner('step-ps', PS_EXIT, { heavyFree: true })),
+  row('S11', 'MT', '取得の期限切れ', TAKE, `R3 acquireMachineLockSync・R13 precheck の答え。${HOLDER}`, inner('acquire', HELD_BY_PID, { heldByHolder: true })),
+  row('S12', 'MT', '取得の観測不能', TAKE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_LIST}`, inner('acquire', LIST_QUEUE)),
+  row('S13', 'MP', '取得の中で尽きる', TAKE, `R3 acquireMachineLockSync・R10 grant。${HOLDER}、${CLOCK}`, inner('acquire', HELD_BY_PID, { heldByHolder: true })),
+  row('S14', 'MP', '遅れて取れた錠は返し、段は走らない', TAKE, `R3 acquireMachineLockSync・R4 release・R10 grant。${LATE}`, inner('acquire', DEADLINE, { heavyFree: true })),
+  row('S15', 'MT', 'S13 と同じ', TAKE, `R3 acquireMachineLockSync・R10 grant。${HOLDER}、${CLOCK}`, inner('acquire', HELD_BY_PID, { heldByHolder: true })),
+  row('S16', 'MT', 'S14 と同じ', TAKE, `R3 acquireMachineLockSync・R4 release・R10 grant。${LATE}`, inner('acquire', DEADLINE, { heavyFree: true })),
+  row('S17', 'MP', '外側 100 秒・段の前 15 秒の後、取得は残りの 5 秒以下', MP, `R1 readPsBounded・R3 acquireMachineLockSync・R10 grant。${CLOCK}`, { exit: 0, steps: BOTH, lockCaps: [4000, 4000], capsOk: true, inBudget: true, held: null }),
+  row('S18', 'MP', '段の前の 1 回の待ちで複数回読んでも締め切りは固定', WAIT, `R1 readPsBounded・R10 grant。${BUSY}`, inner('step-ps', DEADLINE, { stepReads: 3, waited: 40 })),
+  row('S19', 'MP', '段の前で空きを読んだ後に残り 0', WAIT, `R1 readPsBounded・R10 grant。${SELF_ROWS}`, inner('step-ps', DEADLINE, { stepReads: 1 })),
+  row('S20', 'MT', 'S19 と同じ', WAIT, `R1 readPsBounded・R10 grant。${SELF_ROWS}`, inner('step-ps', DEADLINE, { stepReads: 1 })),
+  row('S21', 'MP', '予算ありで取れる: 本物の handle が渡り、返すのは 1 回', TAKE, 'R3 acquireMachineLockSync・R4 release。故障なし', { ...mpGoes, releases: ['released', 'released'], mutexFromHandle: true }),
+  row('S22', 'MT', 'S21 と同じ', TAKE, 'R3 acquireMachineLockSync・R4 release。故障なし', { ...mtGoes, releases: ['released', 'released'], mutexFromHandle: true }),
+  row('S23', 'MP', '連鎖の保留: どの記録も最初の原因（related・release=unconfirmed）', PRE, `R3 acquireMachineLockSync・R4 release・R10 grant・R13 precheck の答え。${LATE}。同時に <lock> を chmod 000`, inner('acquire', { reason: 'deadline', cause: null, release: 'unconfirmed' }, { sameCause: true, lockTries: 1 })),
+  row('S24', 'MT', 'S23 と同じ', PRE, `R3 acquireMachineLockSync・R4 release・R10 grant・R13 precheck の答え。${LATE}。同時に <lock> を chmod 000`, inner('acquire', { reason: 'deadline', cause: null, release: 'unconfirmed' }, { sameCause: true, lockTries: 1 })),
+  row('S25', 'MP', '内側の保留の後は build の 3 段も同じ原因で held', PRE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_QUEUE}`, inner('acquire', THROWN, {
+    status: { related: 'held', tests: 'held', build: 'held', 'build-cli': 'held', 'build-server': 'held' }, sameCause: true, heldLines: 5,
+  })),
+  row('S26', 'MP', '失敗と保留が重なれば exit 1、両方の原因を出す', PRE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_QUEUE}。eslint は偽の run の exit 1`, {
+    exit: 1, ...STOPPED, status: { eslint: 'fail', related: 'held', tests: 'held' }, held: { stage: 'acquire', step: 'related', ...THROWN }, alsoNotRun: true, sameCause: true,
+  }),
+  row('S27', 'MT', 'S26 と同じ', PRE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_QUEUE}。eslint は偽の run の exit 1`, {
+    exit: 1, ...STOPPED, status: { eslint: 'fail', related: 'held', tests: 'held' }, held: { stage: 'acquire', step: 'related', ...THROWN }, alsoNotRun: true, sameCause: true,
+  }),
+];
+
+const X: Row[] = [
+  row('X1', '-', '残り 0.5 ms: ps も取得も呼ばない', 'resource-budget.mjs:makeResourceBudget', `R10 grant。${CLOCK}`, { wait: 'deadline', acquire: 'not-started', reads: 0, tickets: 0, zeroTimeouts: 0 }),
+  row('X1b', '-', '残り 1.2 ms を採った後に 0.8 ms へ: 採った 1 をそのまま使う', 'resource-budget.mjs:makeResourceBudget', `R10 grant。${CLOCK}`, { granted: 1, clockReads: 1, next: null, given: [1], wait: 'deadline' }),
+  row('X2a', '-', '他の者が持つ間に尽きる', TAKE, `R3 acquireMachineLockSync。${HOLDER}`, { acquired: false, outcome: 'gave-up', heldByHolder: true, unknown: null }),
+  row('X2b', '-', '自分の世代を作った後、取れる前に尽きる。後で別の取得が取れる', TAKE, 'R3 acquireMachineLockSync・R2 boundedStartOf。<lock> を世代の無い古い形の生きた owner が持つ', { acquired: false, outcome: 'gave-up', heldByHolder: true, laterTaken: true }),
+  row('X3a', '-', '期限の後に取れた錠は返す', TAKE, `R3 acquireMachineLockSync・R4 release・R10 grant。${LATE}`, { acquired: false, outcome: 'late-returned', releases: ['released'], laterTaken: true }),
+  row('X3b', '-', 'release が 3 回とも deferred', TAKE, 'R4 release。<lock> を chmod 000', { acquired: false, outcome: 'release-unconfirmed', releases: ['deferred', 'deferred', 'deferred'] }),
+  row('X3c', '-', '1 回目が例外、2 回目が kept: 返したと読まない', TAKE, 'R4 release。錠の root を chmod 555', { acquired: false, outcome: 'release-unconfirmed', firstReleases: ['threw', 'kept'] }),
+  row('X4a', '-', '生きた札の ps が眠る: 1 秒以内に打ち切り、生きた札として待つ', START, `R2 boundedStartOf・R3 acquireMachineLockSync。${HANG}。札は実ファイル`, { acquired: false, outcome: 'gave-up', heldByQueue: true, unknown: null, etimeWithinSecond: true }),
+  row('X4b', '-', '札が 2 枚、残り 300 ms: 1 枚目は expired で退き、2 枚目の ps は始めない', START, `R2 boundedStartOf・R10 grant。${HANG}。札は実ファイル`, { acquired: false, outcome: 'gave-up', etimeReads: 1, firstRetired: true, secondRetired: false }),
+  row('X4c', '-', '壁時計が戻っても単調時計で取り消す', TAKE, 'R10 grant・R3 acquireMachineLockSync。Date.now だけ戻す', { acquired: false, outcome: 'gave-up', soon: true }),
+  row('X4g', '-', '壁時計が etime を読む間に戻る: null で、札は退かない', START, 'R2 boundedStartOf・R3 acquireMachineLockSync。壁時計を ps の前後で変える。札は実ファイル', { acquired: false, outcome: 'gave-up', heldByQueue: true, firstRetired: false }),
+  row('X4d', '-', '残り 3 秒: 錠の締め切りは 1 秒短く、unknown が残る', TAKE, `R3 acquireMachineLockSync。${NO_LIST}`, { acquired: false, outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 2000 }),
+  row('X4e', '-', '短い残りでは半分（300 ms と 1,500 ms）', TAKE, `R3 acquireMachineLockSync。${NO_LIST}`, {
+    ms300: { outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 150 },
+    ms1500: { outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 750 },
+  }),
+  row('X4f', 'MP', '取り消しで返る: 原因は確かめていない、と書く', TAKE, `R3 acquireMachineLockSync・R10 grant。${NO_LIST}。眠りの中で偽の時計を進める`, inner('acquire', HELD_BY_PID, { heldByUnknown: true })),
+  row('X5', 'MP', '段の待ちで残り 0: 読まずに hold', 'precheck.mjs:stepWaitHeld', `R10 grant。${CLOCK}`, inner('step-ps', DEADLINE, { stepReads: 0 })),
+  row('X6', '-', '予算の無い段の待ちでも、読めなければ hold', 'precheck.mjs:stepHeavyWaiter', 'R1 readPsBounded。偽の ps が exit 1', { exit: 3, steps: [], status: { related: 'held', tests: 'held' }, saidPoint: true }),
+  row('X7a', '-', '予算を渡さない main では undefined・数は空き', 'resource-budget.mjs:waitWithoutBudget', 'R11 askWait。入れ物が undefined・1', {
+    nothing: { exit: 0, steps: BOTH, merges: [4263], lockCaps: [5_400_000, 5_400_000] }, number: { exit: 0, steps: BOTH, merges: [4263], lockCaps: [5_400_000, 5_400_000] },
+  }, 'green'),
+  row('X7b', 'MP', '予算ありで undefined は読めなかった答え', 'resource-budget.mjs:askWait', 'R11 askWait。入れ物が undefined', outer({ reason: 'unobservable', point: 'wait-answer', ...PLAIN })),
+  row('X7c', 'MP', '錠の要る段で取得が undefined: 段は走らない（予算あり・なし）', PRE, 'R18 取得の答えの判定。入れ物が undefined', {
+    budget: inner('acquire', { reason: 'unobservable', point: 'acquire-answer', ...PLAIN }), none: { exit: 3, steps: [], status: { related: 'held', tests: 'held' }, saidPoint: true },
+  }),
+  row('X7d', 'MP', '段の待ちが空いた後、取得の前に残り 0: 札も取らない', TAKE, `R10 grant・R18 取得の答えの判定。${CLOCK}`, inner('acquire', DEADLINE, { tickets: 0, lockTries: 0 })),
+  row('X8a', 'WV', '保留の記録に signal-since= が残り、次の --reverify がその時刻で進む', 'wait-verify.mjs:recordHeld', `R1 readPsBounded。${BUSY} → 次は自分の行だけ`, { first: wvHold(DEADLINE), again: { exit: 0, verifies: 1 }, sinceKept: true }),
+  row('X8b', 'WV', '--task なし、基準 A: task=A。--reverify --task A で進む', 'wait-verify.mjs:recordHeld', `R1 readPsBounded。${BUSY} → 次は自分の行だけ`, { first: wvHold(DEADLINE, { task: 'A' }), again: { exit: 0, verifies: 1 } }),
+  row('X8c', 'WV', '--task なし、基準なし: task=unknown', 'wait-verify.mjs:recordHeld', `R1 readPsBounded。task の一覧は []、${EXIT1}`, wvHold(PS_EXIT, { task: 'unknown' })),
+  row('X9a', 'WV', '保留の記録: 初回の道', 'wait-verify.mjs:recordHeld', `R1 readPsBounded。${EXIT1}`, wvHold(PS_EXIT)),
+  row('X9b', 'WV', '保留の記録: 確認の道', 'wait-verify.mjs:recordHeld', `R1 readPsBounded。2 回目の待ちで ${EXIT1}`, wvHold(PS_EXIT, { verifies: 1, held: { ...PS_EXIT, attempt: 2 } })),
+  row('X9c', 'WV', '保留の記録が書けない: stderr に出し、exit 3 のまま', 'wait-verify.mjs:recordHeld', `R17 recordHeld（書き手）・R1 readPsBounded。run log を chmod 000、${EXIT1}`, { exit: 3, verifies: 0, saidNotRecorded: true }),
+  row('X10', '-', '単独の precheck: 待ちも錠も今のまま', PRE, 'R1 readPsBounded・R3 acquireMachineLockSync。故障なし', { exit: 0, steps: BOTH, stepReads: 2, lockCaps: [5_400_000], releases: ['released'] }, 'green'),
+  row('X11', '-', '保留の注の形が exit-codes.md の行と合う', 'resource-budget.mjs:holdFields', 'R13 precheck の答え・R16 guard。S1〜S24 の形の出力と文書の字', { heldDoc: true, unconfirmedDoc: true, outer: true, acquire: true, unconfirmed: true }),
+  row('X17', 'WV', '並び直しの 2 回目の待ちで保留', 'wait-verify.mjs:runVerify', `R1 readPsBounded。${BUSY}`, wvHold(DEADLINE, { verifies: 1, held: { ...DEADLINE, attempt: 2 }, notes: ['mutex-runs=12 '], verdictUsed: false })),
+  row('X12', '-', 'acquireMachineLockSync が投げる', TAKE, `R3 acquireMachineLockSync。${NO_QUEUE}`, { acquired: false, outcome: 'unobservable', unknown: { point: 'acquire-throw', code: 'EACCES' } }),
+  row('X13a', 'MP', '列: 先頭は merge 済み。打ち直しても発行しない', 'merge-pr.mjs:resolveEntries', 'R15 resolveEntries。偽の gh が MERGED', { exit: 0, merges: [4264] }, 'green'),
+  row('X13b', 'MP', 'X13a の次の entry は新しい予算（120 秒）で始まる', 'merge-pr.mjs:runQueue', `R10 grant・R1 readPsBounded。${CLOCK}`, { exit: 3, merges: [], firstOuterCap: 10_000, waited: 120, capsOk: true, inBudget: true, held: { stage: 'outer', ...DEADLINE } }),
+  row('X14', '-', 'precheck の expectHead が違う: 記録なし、exit 1、段 0', PRE, 'R7 rev-parse。別の SHA', { exit: 1, steps: [], prechecks: 0 }),
+  row('X15', '-', 'heavyWaiter( と budgetedOuterWait( は if (isMain) の後ろだけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで main の中へ 1 つ足す', { entries: [true, true, true, true], copy: false }, 'green'),
+  row('X16', '-', 'precheckPeers は precheck の入口だけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで足す', { entries: [true, true, true], copy: false }, 'green'),
+];
+
+const F: Row[] = [
+  row('F1', 'WV', 'ps exit 1: 外側', WV, 'R1 readPsBounded。PATH の偽の ps', wvHold(PS_EXIT)),
+  row('F2', 'MP', 'ps exit 1: 外側', MP, 'R1 readPsBounded。PATH の偽の ps', outer(PS_EXIT)),
+  row('F3', 'MT', 'ps exit 1: 外側', MT, 'R1 readPsBounded。PATH の偽の ps', outer(PS_EXIT)),
+  row('F4', 'MP', 'ps exit 1: 段の前', PRE, 'R1 readPsBounded。PATH の偽の ps', inner('step-ps', PS_EXIT)),
+  row('F5', 'MT', 'ps exit 1: 段の前', PRE, 'R1 readPsBounded。PATH の偽の ps', inner('step-ps', PS_EXIT)),
+  row('F6', 'WV', 'ps が残りより長く眠る: 外側', WV, 'R1 readPsBounded。PATH の偽の ps', wvHold(PS_TIMEOUT)),
+  row('F7', 'MP', 'ps が残りより長く眠る: 外側', MP, 'R1 readPsBounded。PATH の偽の ps', outer(PS_TIMEOUT)),
+  row('F8', 'MT', 'ps が残りより長く眠る: 外側', MT, 'R1 readPsBounded。PATH の偽の ps', outer(PS_TIMEOUT)),
+  row('F9', 'MP', 'ps が残りより長く眠る: 段の前', PRE, 'R1 readPsBounded。PATH の偽の ps', inner('step-ps', PS_TIMEOUT)),
+  row('F10', 'MT', 'ps が残りより長く眠る: 段の前', PRE, 'R1 readPsBounded。PATH の偽の ps', inner('step-ps', PS_TIMEOUT)),
+  row('F36', 'MP', 'HEAD: 待ちの後の rev-parse が exit 128', MP, 'R7 rev-parse。偽の run の exit', { exit: 1, steps: [], merges: [], pushes: 0, prechecks: 0, lockFree: true }, 'green'),
+  row('F37', 'MT', 'HEAD: 待ちの後に作業木の .git が消える', MT, 'R7 rev-parse。本物の作業木の .git を消す', { exit: 1, ...STOPPED, prechecks: 0, precheckStarted: false }),
+  row('F38', 'MP', '取得: queue を一覧できない', TAKE, `R3 acquireMachineLockSync。${NO_LIST}`, inner('acquire', LIST_QUEUE)),
+  row('F39', 'MP', '取得: queue に書けない', TAKE, `R3 acquireMachineLockSync。${NO_QUEUE}`, inner('acquire', THROWN)),
+  row('F40', 'MP', '取得: owner が読めない', TAKE, 'R3 acquireMachineLockSync。<lock>/owner を chmod 000', inner('acquire', { reason: 'unobservable', point: 'lock-owner', errno: 'EACCES', ...PLAIN })),
+  row('F41', 'MP', '取得: owner が壊れた JSON', TAKE, 'R3 acquireMachineLockSync。<lock>/owner を壊す', inner('acquire', { ...HELD_BY_PID, heldBy: '-' })),
+  row('F42', 'MP', '取得: 先の札が壊れた JSON', TAKE, 'R3 acquireMachineLockSync。札を壊す', inner('acquire', HELD_BY_PID, { heldByUnreadableTicket: true })),
+  row('F43', '-', '対照: ps が自分の行だけなら 5 つの場所すべてで進む', WAIT, 'R1 readPsBounded。故障なし', {
+    mp: { exit: 0, steps: BOTH, merges: [4263], outerReads: 1, stepReads: 2 }, mt: { steps: BOTH, precheckResult: 'ok', reachedPush: true, outerReads: 1, stepReads: 2 }, wv: { exit: 0, verifies: 1, outerReads: 1 },
+  }, 'green'),
+  row('F45', 'MP', '対照: 錠が空いていれば取れて段が走る', TAKE, 'R3 acquireMachineLockSync。故障なし', { exit: 0, steps: BOTH, releases: ['released', 'released'], heavyFree: true }, 'green'),
+];
+
+export const ROWS: readonly Row[] = [...G, ...S, ...X, ...F];
+
+/** What the A rows hold (the rules are in the guard, by id). */
+export const GUARD_ROWS: readonly Pick<Row, 'id' | 'now' | 'title' | 'source' | 'reader'>[] = [
+  { id: 'A1', now: 'red', title: 'machine-lock-sync.mjs から取る名は 3 つだけ', source: TAKE, reader: 'R16 guard。listQueue・readHolder を取る写し' },
+  { id: 'A3', now: 'red', title: '待ちと取得の答えを捨てる文が無い', source: MP, reader: 'R16 guard。答えを捨てる 3 つの写し' },
+  { id: 'A5', now: 'red', title: '答えの判定は肯定の答えとの照らしだけ', source: PRE, reader: 'R16 guard。真偽で読む 6 つの写し' },
+  { id: 'A5b', now: 'red', title: 'timedOut を読むのは stepWaitHeld だけ', source: 'precheck.mjs:stepWaitHeld', reader: 'R16 guard。main で読む写し' },
+  { id: 'A6', now: 'red', title: '読めない時に null・[]・false・undefined を返すのは boundedStartOf だけ', source: START, reader: 'R16 guard。readX を 1 本足した写し' },
+];
+
+const m = (id: string, title: string, source: string, reader: string, reds: string): Mutation => ({
+  id, title, source, reader: `${reader}。変異は写しでなく product の差し替え`, reds: reds.split(' '),
+});
+
+export const MUTATIONS: readonly Mutation[] = [
+  m('M1b', 'ps の失敗を「空いた」とする', WAIT, 'R1 readPsBounded', 'F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 G6 G9 G12 G15 G18 G21 S2 S4 S8 S10 X6'),
+  m('M2', '再試行ごとに予算を戻す', 'resource-budget.mjs:makeResourceBudget', 'R10 grant', 'G13 G14 G15 G16 G17 G18 G19 G20 G21'),
+  m('M3a', '残り 0 で ps を呼ぶ', 'resource-budget.mjs:makeResourceBudget', 'R10 grant', 'G1 G2 G3 G5 X1 X5'),
+  m('M3b', '残りを 2 度採る', 'resource-budget.mjs:makeResourceBudget', 'R10 grant', 'X1b'),
+  m('M4', '遅れた取得をそのまま使う', TAKE, 'R3 acquireMachineLockSync', 'X3a S14 S16 S23 S24'),
+  m('M4b', 'kept を「返した」と読む', TAKE, 'R4 release', 'X3c'),
+  m('M5', 'hooks.startOf を渡さない', TAKE, 'R2 boundedStartOf', 'X4a X4b'),
+  m('M5e', '前後の壁時計を照らさない', START, 'R2 boundedStartOf', 'X4g'),
+  m('M5f', '2 枚目の札の前に残りを見ない', START, 'R2 boundedStartOf・R10 grant', 'X4b'),
+  m('M5b', '錠へ渡す timeoutMs を短くしない', TAKE, 'R3 acquireMachineLockSync', 'X4d X4e S6 S12 F38'),
+  m('M5c', '余りを残りが 2 秒を越える時だけ取る', TAKE, 'R3 acquireMachineLockSync', 'X4e'),
+  m('M5d', 'unknown の無い時間切れに cause=unconfirmed を書かない', 'resource-budget.mjs:acquireHold', 'R3 acquireMachineLockSync', 'X4f S5 S13 F41 F42'),
+  m('M6', 'QUEUE_RETRIES に 3 を残す', MPQ, 'R13 precheck の答え', 'G14 G15'),
+  m('M8', '段の待ちに予算を結ばない', MP, 'R1 readPsBounded・R10 grant', 'S3 S9 S17 S18 S19 S20'),
+  m('M9', '取得を今の物に戻す', MP, 'R3 acquireMachineLockSync', 'S5 S11 S13 S14 S15 S16 S17'),
+  m('M10', '試験の main の側で予算を渡す', 'resource-budget.mjs:waitWithoutBudget', 'R11 askWait', 'X7a'),
+  m('M10b', 'askWait を通さず undefined を空きと読む', 'resource-budget.mjs:askWait', 'R11 askWait', 'X7b'),
+  m('M11', '待ちの終わりにだけ使った分を数える', 'resource-budget.mjs:makeResourceBudget', 'R10 grant', 'G5 G8 G11 S18'),
+  m('M12', 'train の T との照らしを外す', MT, 'R7 rev-parse', 'G25 G26 G27 F37'),
+  m('M13', 'precheck が expectHead を見ない', PRE, 'R7 rev-parse', 'X14'),
+  m('M14', '受け口の原因を記録へ渡さない', MP, 'R13 precheck の答え', 'X11 S3 S5 S9 S11'),
+  m('M14b', '受け口を後の通知で上書きする', PRE, 'R13 precheck の答え', 'S23 S24'),
+  m('M15', '空きを読んだ後の残りの確かめを外す', WAIT, 'R10 grant', 'G4 G7 G10 S19 S20'),
+  m('M19', 'lock が無い時に段を走らせる', PRE, 'R18 取得の答えの判定', 'X7c'),
+  m('M20', '最初の保留の後、build の 3 段を止めない', PRE, 'R13 precheck の答え', 'S25'),
+  m('M21', 'exit 1 の時に保留の原因を出さない', PRE, 'R13 precheck の答え', 'S26 S27'),
+  m('M17', '取得の成功で容器を返し handle を渡さない', TAKE, 'R3 acquireMachineLockSync・R4 release', 'S21 S22'),
+  m('M18', 'wait-verify が保留の後も spawn する', WV, 'R1 readPsBounded・R10 grant', 'G3 G11 G12 G20 G21 X9a X9b X17'),
+];
+
+/** The sizes the design counts (§4-6). */
+export const COUNTS = { G: 42, S: 27, X: 35, F: 19, A: 5, M: 28 };
+export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X15', 'X16', 'F36', 'F43', 'F45'];
