@@ -12,6 +12,7 @@
  * @vitest-environment node
  */
 
+import { createHash } from 'crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
@@ -516,26 +517,35 @@ function* shortBases(): Generator<Base> {
 
 describe('[#4839 gate] with a line that cannot be read, put anywhere, nothing is settled within 60 s of the newest evidence', () => {
   function goThroughUnread(bases: Iterable<Base>): { counts: UnreadCounts; examples: string[] } {
-    const counts: UnreadCounts = { inTime: 0, noRecordInTime: 0, past: 0, waitingPast: 0, open: {} };
+    const counts: UnreadCounts = { inTime: 0, noRecordInTime: 0, past: 0, waitingPast: 0, open: {}, openHash: '' };
     const examples: string[] = [];
+    const opens = createHash('sha256');
+    let base = -1;
     for (const { lines, whole, writtenAt, asked } of bases) {
+      base += 1;
+      let opened = '';
       for (let index = 0; index <= lines.length; index += 1) {
-        for (const { name: put, line } of unreadLines(writtenAt(index))) {
+        for (const [kind, { name: put, line }] of unreadLines(writtenAt(index)).entries()) {
           const record = [...lines.slice(0, index), line, ...lines.slice(index)];
           const marks = parseCodexTurnMarks([...record, ''].join('\n'), whole);
           const lastWritten = newestEvidence(record);
-          for (const { name, prompt, inputAt, now } of asked) {
+          for (const [question, { name, prompt, inputAt, now }] of asked.entries()) {
             const { answer, turnId } = judgeCodexTurn(marks, { prompt, inputAt }, now);
             const inTime = now - Math.max(lastWritten, prompt?.at ?? -Infinity, inputAt ?? -Infinity) < GATE_MS;
             counts[inTime ? 'inTime' : 'past'] += 1;
-            if (answer === 'open') counts.open[turnId ?? '-'] = (counts.open[turnId ?? '-'] ?? 0) + 1;
+            if (answer === 'open') {
+              counts.open[turnId ?? '-'] = (counts.open[turnId ?? '-'] ?? 0) + 1;
+              opened += `${base} ${index} ${kind} ${question} ${turnId ?? '-'}\n`;
+            }
             if (answer !== (inTime ? 'no_record' : 'waiting')) continue;
             counts[inTime ? 'noRecordInTime' : 'waitingPast'] += 1;
             if (examples.length < 20) examples.push(`${name}, ${put} before line ${index}: ${answer}`);
           }
         }
       }
+      opens.update(opened);
     }
+    counts.openHash = opens.digest('hex').slice(0, 16);
     return { counts, examples };
   }
 

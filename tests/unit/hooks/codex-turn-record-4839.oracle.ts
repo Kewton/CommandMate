@@ -1887,10 +1887,16 @@ export const SHORT_LINES: readonly ((at: number) => RecordLine)[] = [
  * that it waits no longer: `waitingPast` is 0. One count for each line put in × U and P × when
  * it is read; no place is left out.
  *
- * An `open` has no end in time, so the gate cannot tell a wrong one from a right one: they are
- * counted by the turn that is named, as 707692c9c answers them, and may not become more.
+ * An `open` has no end in time, so the gate cannot tell a wrong one from a right one: in no
+ * record may there be one that 707692c9c does not answer. `openHash` holds which record,
+ * place, line and question are answered `open`, and about which turn; `open` counts them by
+ * that turn, which alone would not see two mirrored records change places. Both are what the
+ * source of 707692c9c answers. A row that is added changes them: take them from that source
+ * again, never from the one under test.
  *
- * Not seen: a cut line that is the last of its record. When it was written cannot be read.
+ * A cut line is put last too. When it was written cannot be read, so the 60 s are counted from
+ * the last line before it that says when (or U or P), as for any last line whose `timestamp` is
+ * missing or cannot be read. How far that is from when it was really written is not seen.
  */
 export interface UnreadCounts {
   inTime: number;
@@ -1898,16 +1904,46 @@ export interface UnreadCounts {
   past: number;
   waitingPast: number;
   open: Record<string, number>;
+  /** The first 16 digits of the SHA-256 of `<base> <place> <line put in> <question> <turn>`, one line for each `open`. */
+  openHash: string;
 }
 export const UNREAD_COUNTS: { scenarios: UnreadCounts; short: UnreadCounts; sweep: readonly UnreadCounts[] } = {
-  scenarios: { inTime: 1_186, noRecordInTime: 0, past: 131, waitingPast: 0, open: { A: 74, B: 69, C: 137, X: 9 } },
-  short: { inTime: 113_010, noRecordInTime: 0, past: 103_662, waitingPast: 0, open: { A: 82_272, B: 37_696, C: 42_592 } },
+  scenarios: {
+    inTime: 1_186, noRecordInTime: 0, past: 131, waitingPast: 0,
+    open: { A: 74, B: 69, C: 137, X: 9 },
+    openHash: '45464565c2ccde11',
+  },
+  short: {
+    inTime: 113_010, noRecordInTime: 0, past: 103_662, waitingPast: 0,
+    open: { A: 82_272, B: 37_696, C: 42_592 },
+    openHash: '8940f4f39a8fa54d',
+  },
   // One part for each entry of SWEEP_UNSEEN, in its order.
   sweep: [
-    { inTime: 2_327_040, noRecordInTime: 0, past: 1_301_760, waitingPast: 0, open: { A: 1_169_280, B: 1_169_280 } },
-    { inTime: 1_405_440, noRecordInTime: 0, past: 771_840, waitingPast: 0, open: { A: 967_680 } },
-    { inTime: 1_866_240, noRecordInTime: 0, past: 1_036_800, waitingPast: 0, open: { A: 887_040, B: 1_411_200 } },
-    { inTime: 1_405_440, noRecordInTime: 0, past: 771_840, waitingPast: 0, open: { B: 967_680 } },
-    { inTime: 1_866_240, noRecordInTime: 0, past: 1_036_800, waitingPast: 0, open: { A: 1_411_200, B: 887_040 } },
+    {
+      inTime: 2_327_040, noRecordInTime: 0, past: 1_301_760, waitingPast: 0,
+      open: { A: 1_169_280, B: 1_169_280 },
+      openHash: '6882acf0a89c2a21',
+    },
+    {
+      inTime: 1_405_440, noRecordInTime: 0, past: 771_840, waitingPast: 0,
+      open: { A: 967_680 },
+      openHash: '80c0498a2e0dccba',
+    },
+    {
+      inTime: 1_866_240, noRecordInTime: 0, past: 1_036_800, waitingPast: 0,
+      open: { A: 887_040, B: 1_411_200 },
+      openHash: '42b426373f37d8d7',
+    },
+    {
+      inTime: 1_405_440, noRecordInTime: 0, past: 771_840, waitingPast: 0,
+      open: { B: 967_680 },
+      openHash: '43b556300e93bb42',
+    },
+    {
+      inTime: 1_866_240, noRecordInTime: 0, past: 1_036_800, waitingPast: 0,
+      open: { A: 1_411_200, B: 887_040 },
+      openHash: '3ea1c7b362e11274',
+    },
   ],
 };
