@@ -132,7 +132,8 @@ afterEach(async () => {
     const pid = serverPid();
     if (alive(pid)) killHard(pid);
     for (const name of fs.readdirSync(root).filter((entry) => entry.startsWith('cmuat-'))) {
-      spawnSync('tmux', ['-S', path.join(root, name, 'tmux.sock'), 'kill-server'], { stdio: 'ignore' });
+      const sock = path.join(root, name, 'tmux.sock');
+      spawnSync('tmux', ['-S', sock, 'kill-server'], { stdio: 'ignore' });
     }
   }
   removeTempDir(root);
