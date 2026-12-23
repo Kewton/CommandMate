@@ -706,7 +706,8 @@ describe('the gate script as a child process (stdout piped)', () => {
       const marks = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-4577-marks-'));
       try {
         const files: Record<string, string> = {};
-        for (const n of ['a', 'b', 'c', 'd']) {
+        // 8 files: the 8 groups of the gate (#4963).
+        for (const n of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
           files[`tests/unit/${n}.test.ts`] =
             "import { it } from 'vitest';\nimport fs from 'fs';\n" + SCAN_MARK +
             `it('waits ${n}', async () => {\n` +
@@ -719,9 +720,11 @@ describe('the gate script as a child process (stdout piped)', () => {
 
         let pid = 0;
         const done = runCli(root, { ...childEnv(), CI: 'true', TMPDIR: privateTmp, MARK_DIR: marks }, ['--base', 'HEAD'], (p) => (pid = p));
-        expect(await waitFor(() => fs.readdirSync(marks).length === 4, 90_000)).toBe(true);
+        expect(await waitFor(() => fs.readdirSync(marks).length === 8, 90_000)).toBe(true);
         const seen = fs.readdirSync(marks).map((f) => JSON.parse(fs.readFileSync(path.join(marks, f), 'utf-8')) as { tmpdir: string; pid: number; ppid: number });
         for (const m of seen) expect(fs.existsSync(m.tmpdir)).toBe(true);
+        // 8 groups: 8 TMPDIRs, 8 vitest processes, 8 workers.
+        for (const key of ['tmpdir', 'ppid', 'pid'] as const) expect(new Set(seen.map((m) => m[key])).size, key).toBe(8);
 
         process.kill(pid, 'SIGTERM');
         const r = await done;

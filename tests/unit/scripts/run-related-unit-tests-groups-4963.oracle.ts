@@ -16,7 +16,8 @@
  *   I2 a group is one `vitest run <files>` under the inherited CI=true
  *   I3 a failing file fails the gate, by the same name and the same exit
  *   I4 no two groups share a TMPDIR, a report or a log, all of them run at once,
- *      and every file's duration is kept afterwards
+ *      and every file's duration of this run is kept afterwards: 500 ms each,
+ *      never the value recorded before (whole seconds)
  */
 
 export type Red = 'none' | 'one' | 'two';
@@ -39,8 +40,8 @@ export interface GroupsObservation {
   collisions: string[];
   /** TMPDIRs, reports and logs left after the end. */
   left: string[];
-  /** The files whose duration the script's own store holds afterwards, sorted. */
-  kept: string[];
+  /** What the script's own store holds afterwards: each file and its duration (ms). */
+  kept: Record<string, number>;
 }
 
 const GROUPS: Record<string, string> = {
@@ -110,6 +111,6 @@ export function groupsOracle(row: Record<string, unknown>): GroupsObservation {
     how: files === 0 ? [] : ['CI=true NODE_ENV=test run --passWithNoTests --reporter=default --reporter=json --outputFile.json'],
     collisions: [],
     left: [],
-    kept: all,
+    kept: Object.fromEntries(all.map((file) => [file, 500])),
   };
 }

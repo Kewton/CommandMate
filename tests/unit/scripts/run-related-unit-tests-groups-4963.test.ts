@@ -57,10 +57,10 @@ afterEach(() => {
 const names = (n: number): string[] =>
   Array.from({ length: n }, (_, i) => `tests/unit/f${String(i + 1).padStart(2, '0')}.test.ts`);
 
-function readKept(): string[] {
+function readKept(): Record<string, number> {
   const file = path.join(root, STORE_REL);
-  if (!fs.existsSync(file)) return [];
-  return Object.keys((JSON.parse(fs.readFileSync(file, 'utf-8')) as { durations: Record<string, number> }).durations).sort();
+  if (!fs.existsSync(file)) return {};
+  return (JSON.parse(fs.readFileSync(file, 'utf-8')) as { durations: Record<string, number> }).durations;
 }
 
 /** Runs `main` in the temp root with every outside effect faked, and reads what happened. */
@@ -125,7 +125,8 @@ async function observe(options: RunOptions): Promise<GroupsObservation> {
             status,
             message: '',
             startTime: 1_700_000_000_000,
-            endTime: 1_700_000_001_000,
+            // 500 ms: no recorded duration (k seconds) equals it, so an old record kept as it was shows.
+            endTime: 1_700_000_000_500,
             assertionResults: [{ fullName: `case of ${file}`, status }],
           };
         }),
