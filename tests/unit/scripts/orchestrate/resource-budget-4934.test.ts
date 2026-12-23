@@ -176,7 +176,7 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
   const sleep = (ms: number) => {
     rig.t += ms;
     rig.slept += ms;
-    if (rig.slept > 20_000_000) throw new Error('the wait did not end');
+    if (rig.slept > 1_000_000) throw new Error('the wait did not end');
   };
   const error = (line: string) => void rig.errors.push(line);
   const log = (line: string) => void rig.logs.push(line);
@@ -861,7 +861,7 @@ const MT_HEAD: EntryKnobs = { meanwhile: (at) => void g(at.trainDir(), '-c', 'co
 const QUEUE: Unit[] = [{ issue: 4245, pr: 4263 }, { issue: 4257, pr: 4264 }, { issue: 4243, pr: 4265 }];
 const TWO = QUEUE.slice(0, 2);
 const LANDED: Unit[] = [{ ...QUEUE[0], merged: true }, QUEUE[1]];
-/** The first wait takes all but 20 s; the second finds a heavy run once (15 s), then is free or not. */
+/** The first wait takes `first` ms of the budget; the second finds a heavy run (once: 15 s; or for ever), or cannot read. */
 const shared = (first: number, second: PsMode, forever: boolean): Knobs => ({
   ...slowRead('outer', 1, first),
   ps: (r) => (r.stage === 'outer' && (forever ? r.n >= 2 : r.n === 2) ? second : 'idle'),
@@ -934,10 +934,11 @@ const SCENES: Record<string, Scene> = {
   G12: () => wv(HANGING),
   G13: () => mp(shared(100_000, 'busy', false), TWO),
   G14: () => mp(shared(100_000, 'busy', true), QUEUE),
-  G15: () => mp(shared(100_000, 'fail', true), QUEUE),
+  // 5 s are left: a budget given back whole would hand the second read 10 s (M2).
+  G15: () => mp(shared(115_000, 'fail', true), QUEUE),
   G16: () => mt({ ...shared(100_000, 'busy', false), rebuild: true }),
   G17: () => mt({ ...shared(100_000, 'busy', true), rebuild: true }),
-  G18: () => mt({ ...shared(100_000, 'fail', true), rebuild: true }),
+  G18: () => mt({ ...shared(115_000, 'fail', true), rebuild: true }),
   G19: () => parts({
     busy: () => wv({ ...shared(460_000, 'busy', false), first: 'busy' }),
     requeue: () => wv({ ...shared(460_000, 'busy', false), first: 'requeue' }),
@@ -948,8 +949,8 @@ const SCENES: Record<string, Scene> = {
     requeue: () => wv({ ...shared(460_000, 'busy', true), first: 'requeue' }),
   }),
   G21: () => parts({
-    busy: () => wv({ ps: when('outer', 'fail', 2), first: 'busy' }),
-    reverify: () => wv({ ps: when('outer', 'fail', 2), first: 'reverify' }),
+    busy: () => wv({ ...shared(475_000, 'fail', true), first: 'busy' }),
+    reverify: () => wv({ ...shared(475_000, 'fail', true), first: 'reverify' }),
   }),
   G22: () => mp(MP_HEAD),
   G23: () => mp({ ...MP_HEAD, ...BUSY_PS }),
