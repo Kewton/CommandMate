@@ -1432,7 +1432,7 @@ describe('#4934 S1b: the table itself', () => {
         const [value, row, only] = typeof given === 'string' ? [given !== '', '-'] : given;
         const sees = ROWS.find((r) => r.id === row);
         const reds = MUTATIONS.filter((m) => m.reds.includes(row) && (key !== 'waitHeavy' || (m.id === only && m.title.startsWith(`${tool} だけ`) && m.reds.length === 1)));
-        const right = key === 'resourceBudgetMs' ? sees?.title.startsWith(tool) && sees.expect.ms === value : sees?.entry === entry && (sees.expect.held !== null) === value;
+        const right = key === 'resourceBudgetMs' ? sees?.title.startsWith(tool) && sees.expect.ms === value : sees?.entry === entry && sees.reader.includes('ほかの precheck の行だけを足す') && sees.expect.held !== undefined && (sees.expect.held !== null) === value;
         expect({ tool, key, ok: typeof given === 'string' ? value : right && reds.length > 0 }).toEqual({ tool, key, ok: true });
       }
     }
