@@ -44,8 +44,12 @@ import {
   FORM_NAMES,
   FORMS,
   GATE_COUNTS,
+  GATE_MS,
+  isCut,
   LATE_HOOKS,
+  MARK_FIELDS,
   movedOn,
+  newestEvidence,
   NO_EVIDENCE,
   NOW,
   PENDING,
@@ -431,33 +435,47 @@ describe('[#4839 gate] a line that cannot be read, put anywhere before the last 
     /** When a line put before line `index` was written. */
     writtenAt: (index: number) => number;
     ids: readonly string[];
-    said: boolean;
     asked: readonly Asked[];
   }
 
   function goThrough(bases: Iterable<Base>): { counts: GateCounts; examples: string[] } {
-    const counts: GateCounts = { held: 0, movedOn: 0, after: 0, afterMovedOn: 0, hooksAndSends: 0 };
+    const counts: GateCounts = { held: 0, movedOn: 0, past: 0, pastMovedOn: 0, after: 0, afterMovedOn: 0, hooksAndSends: 0 };
     const examples: string[] = [];
-    for (const { lines, whole, writtenAt, ids, said, asked } of bases) {
+    for (const { lines, whole, writtenAt, ids, asked } of bases) {
       const starts = lines.map(startedIn);
       const lastStart = starts.findLastIndex((turnId) => turnId !== null);
       const started = new Set(starts.filter((turnId) => turnId !== null));
       for (const { prompt, inputAt } of asked) counts.hooksAndSends += Number(prompt !== null) + Number(inputAt !== null);
       for (let index = 0; index <= lines.length; index += 1) {
-        const marksWith = (line: string) =>
-          parseCodexTurnMarks([...lines.slice(0, index), line, ...lines.slice(index), ''].join('\n'), whole);
-        const cut = marksWith(CUT_LINE);
-        const repairs = repairsOf(ids, writtenAt(index), said).map(({ name, line }) => ({ name, marks: marksWith(line) }));
-        const held = index <= lastStart;
+        const read = (all: readonly string[]) => parseCodexTurnMarks([...all, ''].join('\n'), whole);
+        const withCut = [...lines.slice(0, index), CUT_LINE, ...lines.slice(index)];
+        /** All the lines that are cut, those of the row too, each put right in every way: every pair of ways, for two. */
+        const repaired = () =>
+          withCut.reduce<{ name: string; lines: string[] }[]>(
+            (records, line, place) => {
+              if (!isCut(line)) return records.map((record) => ({ ...record, lines: [...record.lines, line] }));
+              const ways = repairsOf(lines, ids, writtenAt(place > index ? place - 1 : place));
+              return records.flatMap((record) =>
+                ways.map((way) => ({ name: `${record.name} [${way.name}]`, lines: [...record.lines, way.line] }))
+              );
+            },
+            [{ name: '', lines: [] }]
+          ).map((record) => ({ name: record.name, marks: read(record.lines) }));
+        const cut = read(withCut);
+        let repairs: ReturnType<typeof repaired> | null = null;
         for (const { name, now, ...pending } of asked) {
-          counts[held ? 'held' : 'after'] += 1;
+          const inTime = now - newestEvidence(lines, pending.prompt?.at, pending.inputAt) < GATE_MS;
+          const group = index > lastStart ? 'after' : inTime ? 'held' : 'past';
+          counts[group] += 1;
           const answer = judgeCodexTurn(cut, pending, now);
+          if (answer.answer !== 'no_record') continue;
+          repairs ??= repaired();
           const wrong = repairs.find(({ marks }) => movedOn(answer, judgeCodexTurn(marks, pending, now), started));
           if (wrong === undefined) continue;
-          counts[held ? 'movedOn' : 'afterMovedOn'] += 1;
-          if (held && examples.length < 20) {
+          counts[({ held: 'movedOn', past: 'pastMovedOn', after: 'afterMovedOn' } as const)[group]] += 1;
+          if (group === 'held' && examples.length < 20) {
             const { answer: other, turnId } = judgeCodexTurn(wrong.marks, pending, now);
-            examples.push(`${name}, cut before line ${index}: ${answer.answer}, but ${other} ${turnId} if it was ${wrong.name}`);
+            examples.push(`${name}, cut before line ${index}: ${answer.answer}, but ${other} ${turnId} if it was${wrong.name}`);
           }
         }
       }
@@ -476,42 +494,106 @@ describe('[#4839 gate] a line that cannot be read, put anywhere before the last 
         ),
         u?.turnId,
       ].filter((turnId) => typeof turnId === 'string'),
-      said: true,
       asked: [{ name, prompt: u && { turnId: u.turnId, at: NOW - u.ago }, inputAt: p === null ? null : NOW - p, now: NOW }],
     }));
     expect(goThrough(bases)).toEqual({ counts: GATE_COUNTS.scenarios, examples: [] });
-  });
+  }, 180_000);
 
-  it('in every order of two turns and a send, none left out', () => {
+  // One part for each entry of SWEEP_UNSEEN, so that no part is long under load; together they leave nothing out.
+  const parts = SWEEP_UNSEEN.map((unseen, part) => ({ unseen, part, missing: unseen.join(' ') || 'nothing' }));
+  it.each(parts)('in every order of two turns and a send, none left out: $missing not in the record yet', ({ unseen, part }) => {
     const at = (index: number) => NOW + index * 1_000;
     function* bases(): Generator<Base> {
       for (const order of orders(SWEEP_EVENTS)) {
         const end = order.length - 1;
-        for (const unseen of SWEEP_UNSEEN) {
-          const asked = SWEEP_LOST.flatMap((lost) => {
-            const lastU = order.filter((event) => event[0] === 'U' && !lost.includes(event)).pop();
-            const prompt = lastU ? { turnId: lastU[1], at: at(order.indexOf(lastU)) } : null;
-            return SWEEP_AFTER.map((after) => ({
-              name: `${order.join(' ')} lost=${lost} unseen=${unseen} +${after}`,
+        const places = order.flatMap((event, index) => (/^[SE]/.test(event) && !unseen.includes(event) ? [index] : []));
+        const asked = SWEEP_LOST.flatMap((lost) => {
+          const lastU = order.filter((event) => event[0] === 'U' && !lost.includes(event)).pop();
+          const prompt = lastU ? { turnId: lastU[1], at: at(order.indexOf(lastU)) } : null;
+          // Without the send too: a send that is left would hide what becomes of the prompt.
+          return [at(order.indexOf('P')), null].flatMap((inputAt) => {
+            const newest = Math.max(at(places[places.length - 1]), prompt?.at ?? -Infinity, inputAt ?? -Infinity);
+            // And at the last moment the invariant holds.
+            return [...SWEEP_AFTER.map((after) => at(end) + after), newest + GATE_MS - 1].map((now) => ({
+              name: `${order.join(' ')} lost=${lost} unseen=${unseen} P=${inputAt !== null}, ${now - newest} ms after the newest`,
               prompt,
-              inputAt: at(order.indexOf('P')),
-              now: at(end) + after,
+              inputAt,
+              now,
             }));
           });
-          const places = order.flatMap((event, index) => (/^[SE]/.test(event) && !unseen.includes(event) ? [index] : []));
-          for (const said of SWEEP_SAID) {
-            const lines = places.map((index) => {
-              const ago = NOW - at(index);
-              const [kind, turnId] = order[index];
-              return lineOf(kind === 'S' ? { s: turnId, ago, ...(said ? {} : { startedAgo: null }) } : { complete: turnId, ago });
-            });
-            yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, ids: ['A', 'B'], said, asked };
-          }
+        });
+        for (const said of SWEEP_SAID) {
+          const lines = places.map((index) => {
+            const ago = NOW - at(index);
+            const [kind, turnId] = order[index];
+            return lineOf(kind === 'S' ? { s: turnId, ago, ...(said ? {} : { startedAgo: null }) } : { complete: turnId, ago });
+          });
+          yield { lines, whole: true, writtenAt: (index) => at(places[index] ?? end) - 1, ids: ['A', 'B'], asked };
         }
       }
     }
-    expect(goThrough(bases())).toEqual({ counts: GATE_COUNTS.sweep, examples: [] });
+    expect(goThrough(bases())).toEqual({ counts: GATE_COUNTS.sweep[part], examples: [] });
   }, 180_000);
+
+  /** The fields of each kind of mark that are read, as they are read: `payload.turn_id`; `*` when all are gone through. */
+  function fieldsRead(lines: readonly string[]): Record<string, string[]> {
+    const read = new Map<string, Set<string>>();
+    const parse = JSON.parse;
+    const watched = (value: object, path: string, seen: Set<string>): object =>
+      new Proxy(value, {
+        get(target, key) {
+          const inner: unknown = Reflect.get(target, key);
+          if (typeof key === 'symbol') return inner;
+          seen.add(path + key);
+          return typeof inner === 'object' && inner !== null ? watched(inner, `${path}${key}.`, seen) : inner;
+        },
+        has(target, key) {
+          seen.add(path + String(key));
+          return Reflect.has(target, key);
+        },
+        getOwnPropertyDescriptor(target, key) {
+          seen.add(path + String(key));
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+        ownKeys(target) {
+          seen.add(`${path}*`);
+          return Reflect.ownKeys(target);
+        },
+      });
+    const spy = vi.spyOn(JSON, 'parse').mockImplementation((text: string) => {
+      const value = parse(text);
+      const kind = value?.type === 'event_msg' ? value.payload?.type : undefined;
+      if (!(kind in MARK_FIELDS)) return value;
+      const seen = read.get(kind) ?? new Set<string>();
+      read.set(kind, seen);
+      return watched(value, '', seen);
+    });
+    try {
+      for (const whole of [true, false]) parseCodexTurnMarks([...lines, ''].join('\n'), whole);
+    } finally {
+      spy.mockRestore();
+    }
+    return Object.fromEntries([...read].map(([kind, seen]) => [kind, [...seen].sort()]));
+  }
+
+  it('the lines it may have been are made of every field that is read, and of no other', () => {
+    const lines = [
+      ...repairsOf([lineOf({ s: 'A', ago: 90_000 })], ['A', 'B'], NOW).map(({ line }) => line),
+      ...SCENARIOS.flatMap((row) => row.lines.map(lineOf)),
+    ];
+    expect(fieldsRead(lines)).toEqual(
+      Object.fromEntries(Object.entries(MARK_FIELDS).map(([kind, fields]) => [kind, Object.keys(fields).sort()]))
+    );
+  });
+
+  it('a start is made with every pair of its ids and every time, an end with every id', () => {
+    const made = repairsOf([lineOf({ s: 'A', ago: 90_000 })], ['A', 'B'], NOW).map(({ line }) => JSON.parse(line).payload);
+    const count = (type: string) => made.filter((payload) => payload.type === type).length;
+    expect([count('task_started'), count('task_complete'), count('turn_aborted'), made.length]).toEqual([64, 4, 4, 73]);
+    const second = NOW / 1000;
+    const times = made.filter(({ type }) => type === 'task_started').map((payload) => payload.started_at);
+    expect(new Set(times)).toEqual(new Set([second - 91, second, second + 1, undefined]));
+  });
 });
 
 describe('[#4839 9b] nothing to read: no record, never a throw', () => {

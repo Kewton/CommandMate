@@ -1148,6 +1148,134 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: null,
     in2b: 'unknown',
   },
+  // Return 7: the cut line may be an earlier start of B. Then this one is a copy, and A is open.
+  {
+    name: '12: a line cut after the start of A, which never ended, may make B the copy: 60 s are waited from the last line',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 40_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
+  },
+  {
+    name: '12: the last line is 59.999 s old',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 70_000 },
+      { complete: 'B', ago: 59_999 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 70_000],
+  },
+  {
+    name: '12 control: the last line is 60 s old',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 70_000 },
+      { complete: 'B', ago: 60_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '12: a prompt newer than the last line is waited from, its own turn ended or not',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 80_000 },
+      { complete: 'B', ago: 70_000 },
+    ],
+    u: { turnId: 'B', ago: 59_999 },
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 80_000],
+  },
+  {
+    name: '12 control: that prompt is 60 s old',
+    lines: [
+      { s: 'A', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 80_000 },
+      { complete: 'B', ago: 70_000 },
+    ],
+    u: { turnId: 'B', ago: 60_000 },
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '12 control: one line makes one copy, and two turns began after X',
+    lines: [
+      { s: 'X', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 40_000 },
+      { complete: 'A', ago: 30_000 },
+      { s: 'B', ago: 20_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'no_record',
+    turn: null,
+    in2b: 'closed',
+  },
+  {
+    name: '12: two lines make two',
+    lines: [
+      { s: 'X', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 40_000 },
+      { complete: 'A', ago: 30_000 },
+      { s: 'B', ago: 20_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 20_000],
+  },
+  {
+    name: '12: so may two lines before the only turn: the start of an open one, and an earlier start of B',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'B', ago: 20_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 20_000],
+  },
+  {
+    name: '12: a start that says it is older than X needs no line to be a copy',
+    lines: [
+      { s: 'X', ago: 90_000 },
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 40_000 },
+      { complete: 'A', ago: 30_000 },
+      { s: 'B', ago: 20_000, startedAgo: 100_000 },
+      { complete: 'B', ago: 10_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 100_000],
+  },
   // A line cut short is neither empty nor JSON: these are no mark, and hide none.
   {
     name: '11: an empty line hides no start of the parent: its end is the child’s',
@@ -1480,25 +1608,100 @@ export function startedIn(line: string): string | null {
 }
 
 /**
- * Every line the cut one may have been, written at `at`: a start and an end of each turn of
- * `ids` and of one nobody has seen, and a line that is no mark. `said`: see {@link SWEEP_SAID}.
+ * How a field of a mark is compared, which says the values that make a difference:
+ *
+ * - `fixed`: the same in every mark of the kind, or it would be none.
+ * - `place`: when the line was written, so where it stands says it.
+ * - `same`: an id, compared with other ids. None, each id there is, and one nobody has seen.
+ * - `order`: a time, compared with other times. Before the first start that is read, when
+ *   the line was written, after that, and none.
  */
-export function repairsOf(ids: readonly string[], at: number, said = true): { name: string; line: string }[] {
-  const line = (payload: object) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload });
-  return [
-    { name: 'no mark', line: line({ type: 'token_count' }) },
-    ...[...new Set([...ids, 'New'])].flatMap((turnId) => [
-      {
-        name: `S(${turnId})`,
-        line: line({ type: 'task_started', turn_id: turnId, ...(said ? { started_at: Math.floor(at / 1000) } : {}) }),
-      },
-      { name: `E(${turnId})`, line: line({ type: 'task_complete', turn_id: turnId }) },
-    ]),
-  ];
+export type FieldClass = 'fixed' | 'place' | 'same' | 'order';
+
+/**
+ * Every field of a line that is read, for each kind of mark. The lines the cut one may have
+ * been are made from this, never listed by hand; a test holds it to the fields the source
+ * reads, so a field read from now on is red until it has its class here.
+ */
+export const MARK_FIELDS: Readonly<Record<string, Readonly<Record<string, FieldClass>>>> = {
+  task_started: {
+    type: 'fixed',
+    payload: 'fixed',
+    'payload.type': 'fixed',
+    timestamp: 'place',
+    'payload.turn_id': 'same',
+    'payload.root_turn_id': 'same',
+    'payload.started_at': 'order',
+  },
+  task_complete: { type: 'fixed', payload: 'fixed', 'payload.type': 'fixed', timestamp: 'place', 'payload.turn_id': 'same' },
+  turn_aborted: { type: 'fixed', payload: 'fixed', 'payload.type': 'fixed', timestamp: 'place', 'payload.turn_id': 'same' },
+};
+
+/** Whether nothing can be read of the line: it is not empty, and not JSON. */
+export function isCut(line: string): boolean {
+  if (line === '') return false;
+  try {
+    JSON.parse(line);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** A line that is no mark. */
+const NO_MARK = 'token_count';
+
+/** When the first start that is read says it began, or was written, in whole seconds. */
+function firstStartSecond(lines: readonly string[]): number | null {
+  const first = lines.find((line) => startedIn(line) !== null);
+  if (first === undefined) return null;
+  const { timestamp, payload } = JSON.parse(first);
+  return Number.isSafeInteger(payload.started_at) ? payload.started_at : Math.floor(Date.parse(timestamp) / 1000);
+}
+
+/** Every line the cut one among `lines` may have been, written at `at`: all the values of all the fields. */
+export function repairsOf(lines: readonly string[], ids: readonly string[], at: number): { name: string; line: string }[] {
+  const first = firstStartSecond(lines);
+  const written = Math.floor(at / 1000);
+  const values: Record<'same' | 'order', readonly (readonly [string, unknown])[]> = {
+    same: [undefined, ...new Set(ids), 'New'].map((id) => [id ?? '-', id]),
+    order: [
+      ...(first === null ? [] : [['before', Math.min(first, written) - 1] as const]),
+      ['written', written],
+      ['after', written + 1],
+      ['-', undefined],
+    ],
+  };
+  const lineWith = (payload: object) => JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload });
+  const made = Object.entries(MARK_FIELDS).flatMap(([type, fields]) => {
+    let payloads: { name: string; payload: Record<string, unknown> }[] = [{ name: type, payload: { type } }];
+    for (const [field, compared] of Object.entries(fields)) {
+      if (compared !== 'same' && compared !== 'order') continue;
+      const key = field.replace('payload.', '');
+      payloads = payloads.flatMap(({ name, payload }) =>
+        values[compared].map(([said, value]) => ({ name: `${name} ${key}=${said}`, payload: { ...payload, [key]: value } }))
+      );
+    }
+    return payloads.map(({ name, payload }) => ({ name, line: lineWith(payload) }));
+  });
+  return [{ name: 'no mark', line: lineWith({ type: NO_MARK }) }, ...made];
+}
+
+/** How long the invariant holds: nothing is waited for longer. */
+export const GATE_MS = 60_000;
+
+/** When the newest evidence is of: the last line of the record that says when it was written, U, or P. */
+export function newestEvidence(lines: readonly string[], ...asked: readonly (number | null | undefined)[]): number {
+  const times = lines.flatMap((line) => {
+    const at = line === '' || isCut(line) ? NaN : Date.parse(JSON.parse(line)?.timestamp);
+    return Number.isNaN(at) ? [] : [at];
+  });
+  return Math.max(times.at(-1) ?? -Infinity, ...asked.map((at) => at ?? -Infinity));
 }
 
 /**
- * The invariant, one way: "no record" with a line that cannot be read stands only if no
+ * The invariant: **within 60 s of the newest evidence, nothing is settled without evidence**
+ * (最も新しい根拠から 60 秒の内では、根拠無しに済ませない). It is judged one way: "no record" with a line that cannot be read stands only if no
  * line it may have been answers `waiting`, or `open` about a turn whose start is read.
  * One way, because `no_record` is both "nothing to say" and what 2-2 calls closed.
  */
@@ -1510,7 +1713,10 @@ export function movedOn(answer: Reading, repaired: Reading, started: ReadonlySet
 /**
  * What the gate goes through, one count for each line put in × U and P × when it is read.
  *
- * `held`: put before the last start that is read. None of them may have moved on.
+ * `held`: put before the last start that is read, and read within {@link GATE_MS} of the
+ * newest evidence. None of them may have moved on.
+ * `past`: the same, read later. The invariant says nothing of them; `pastMovedOn` counts
+ * those a line would have changed, so that they are seen.
  *
  * Left out, and counted so that nobody takes them for held:
  * - `after`: put after that last start. It may be the start of a turn that is open now, which
@@ -1522,11 +1728,20 @@ export function movedOn(answer: Reading, repaired: Reading, started: ReadonlySet
 export interface GateCounts {
   held: number;
   movedOn: number;
+  past: number;
+  pastMovedOn: number;
   after: number;
   afterMovedOn: number;
   hooksAndSends: number;
 }
-export const GATE_COUNTS: Record<'scenarios' | 'sweep', GateCounts> = {
-  scenarios: { held: 165, movedOn: 0, after: 179, afterMovedOn: 4, hooksAndSends: 90 },
-  sweep: { held: 940_800, movedOn: 0, after: 591_360, afterMovedOn: 70_560, hooksAndSends: 705_600 },
+/** `sweep`: one part for each entry of {@link SWEEP_UNSEEN}, in its order. */
+export const GATE_COUNTS: { scenarios: GateCounts; sweep: readonly GateCounts[] } = {
+  scenarios: { held: 173, movedOn: 0, past: 26, pastMovedOn: 6, after: 197, afterMovedOn: 14, hooksAndSends: 92 },
+  sweep: [
+    { held: 537_600, movedOn: 0, past: 268_800, pastMovedOn: 3_360, after: 403_200, afterMovedOn: 64_708, hooksAndSends: 302_400 },
+    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
+    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 24_444, hooksAndSends: 302_400 },
+    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
+    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 24_444, hooksAndSends: 302_400 },
+  ],
 };
