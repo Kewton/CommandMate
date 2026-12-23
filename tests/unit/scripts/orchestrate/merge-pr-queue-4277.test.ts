@@ -233,7 +233,7 @@ describe('--queue: one PR at a time (acceptance: the queue)', () => {
     expect(readRecords(runDir, ISSUES).records.filter((x: { stage: string; result: string }) => x.stage === 'merge' && x.result === 'ok')).toHaveLength(3);
   });
 
-  it('retries exit 3 (60 s apart) and exit 4 (at once), and ends with 0', () => {
+  it('stops at exit 3 without a retry, and retries exit 4 (at once)', () => {
     const w = world([{ issue: 4245, pr: 4263 }, { issue: 4257, pr: 4264 }, { issue: 4243, pr: 4265 }]);
     // #4934 S1b: exit 4 is retried as before; exit 3 (a hold) stops the queue at its first answer.
     const answers: Record<string, number[]> = { '4245': [0], '4257': [4, 0], '4243': [3, 0] };
@@ -265,7 +265,7 @@ describe('--queue: one PR at a time (acceptance: the queue)', () => {
     expect(latest).toEqual(['4245:merged', '4257:stopped', '4243:waiting']);
   });
 
-  it('negative control: past the retry limits it stops with that exit (3 after 3 tries, 4 after 6)', () => {
+  it('negative control: past the retry limits it stops with that exit (3 after 1 try, 4 after 6)', () => {
     // #4934 S1b: 3 is not retried (1 try).
     for (const [exit, tries] of [[3, 1], [4, 6]]) {
       fs.rmSync(runDir, { recursive: true, force: true });
