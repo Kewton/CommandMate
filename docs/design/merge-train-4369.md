@@ -28,7 +28,7 @@
 | もの | 場所 | 中身 |
 |---|---|---|
 | 1 本ずつのマージ | `scripts/orchestrate/merge-pr.mjs:438` `mergeOne` | 1 未マージ → 2 tree が clean → 3 記録（verify/review/findings）と断片 → 4 develop の取り込み（`:532-545`）・衝突の印の走査（`:568-573`）・precheck（`:579-628`、取り込んだ HEAD は `--heavy-to-ci`）・push（`:633-639`）→ 5 CI 待ち（`:642-775`）→ 6 `gh pr merge --squash --match-head-commit`（`:784`）と Issue の close（`:456-466`） |
-| 必須チェックの判定 | `merge-pr.mjs:188` `judgeChecks` | `bucket` が `fail`/`cancel` なら fail、`--last` は全チェックが `pass`/`skipping` かつ `LAST_REQUIRED_CHECKS`（`:150-170`、19 件）が登録済み。`--last` が無いと `Unit Tests`・`Build` 以外の `pending` は待たない（`:32-41`） |
+| 必須チェックの判定 | `merge-pr.mjs:188` `judgeChecks` | `bucket` が `fail`/`cancel`/`skipping` なら fail（#4926）、`--last` は全チェックが `pass` かつ `LAST_REQUIRED_CHECKS`（`:150-170`、19 件）が登録済み。`--last` が無いと `Unit Tests`・`Build` 以外の `pending` は待たない（`:32-41`） |
 | 列の `last` | `merge-pr.mjs:1089-1103` | `--queue` は実行の順で最後の entry に `last: o.last \|\| index === lastIndex` を付ける。CLI の `--last` があれば全 entry。試験 `tests/unit/scripts/orchestrate/merge-pr-queue-4277.test.ts:235-246` |
 | 落ちたジョブの再実行 | `merge-pr.mjs:706-760` | HEAD ごとに 1 回、run の完走を待ってから（`runIdsOf :208`・`runsStillGoing :216`） |
 | CI 待ち中の base の移動 | `merge-pr.mjs:695-704` | チェックを読んだ**後で** fetch、base がマージする SHA の祖先でなければ exit 4 |
