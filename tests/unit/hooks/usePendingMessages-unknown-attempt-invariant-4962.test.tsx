@@ -42,9 +42,12 @@ import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
   SEATS_NAMED,
   unknownAttemptOracle,
+  unreadTranscriptOracle,
   type Result,
   type UnknownAttemptObservation,
   type UnknownAttemptRow,
+  type UnreadTranscriptObservation,
+  type UnreadTranscriptRow,
 } from './usePendingMessages-unknown-attempt-invariant-4962.oracle';
 import { readSrcFiles } from '../components/send-choke-point-scan-4622';
 
@@ -99,7 +102,7 @@ const tick = (ms = 1) => act(async () => { await vi.advanceTimersByTimeAsync(ms)
 const goTo = (ms: number) => tick(T0 + ms - Date.now());
 
 /** The hook wired as the screens wire it, on one mount, with the seat's transcript the screen shows. */
-function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
+function open(start: PendingConnectivity, seat: string | undefined = SEAT, first: ChatMessage[] = [message('old-1')]) {
   const calls: Call[] = [];
   const count = { ofA: 0 };
   const sendFn = async () => {
@@ -110,7 +113,7 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
     if (answer instanceof Error) throw answer;
     return answer;
   };
-  let props: Props = { serverMessages: [message('old-1')], connectivity: start, seat };
+  let props: Props = { serverMessages: first, connectivity: start, seat };
   const hook = renderHook(
     (p: Props) =>
       usePendingMessages(withSeat({
@@ -356,7 +359,61 @@ const table = defineTableTest<UnknownAttemptObservation>({
   run: runRow,
 });
 
+/** The attempt leaves while the seat's transcript is (or is not) read; then it is read; then the echo comes. */
+async function runUnread(tableRow: TableRow): Promise<UnreadTranscriptObservation> {
+  const row = tableRow as unknown as UnreadTranscriptRow;
+  vi.setSystemTime(T0);
+  const old = message('old-1');
+  const screen = open(ONLINE, SEAT, row.transcript === 'first-open' ? [] : [old]);
+  let a = '';
+  await goTo(1000);
+  if (row.entry === 'row-retry') {
+    screen.calls.push({ result: 'unknown' });
+    a = await screen.send();
+  }
+  if (row.transcript === 'switched') {
+    await screen.switchTo(OTHER_SEAT, [message('other-note', 'a note')]);
+    await screen.switchTo(SEAT, []);
+  }
+  await goTo(2000);
+  screen.calls.push({ result: row.result });
+  if (row.entry === 'row-retry') await screen.press(a, true);
+  else a = await screen.send();
+  const left = () => screen.pending().map((p) => (p.tempId === a ? 'A' : p.tempId));
+  const status = (screen.pending().find((p) => p.tempId === a)?.status ?? 'gone') as UnreadTranscriptObservation['status'];
+  const posts = screen.count.ofA;
+  await screen.render({ serverMessages: [old] });
+  const leftAfterLoad = left();
+  await screen.render({ serverMessages: [old, message('echo-1')] });
+  const leftAfterEcho = left();
+  screen.unmount();
+  return { status, posts, leftAfterLoad, leftAfterEcho };
+}
+
+const unread = defineTableTest<UnreadTranscriptObservation>({
+  name: '[#4962] a message from before the attempt is not its echo, even when the transcript is read after it left',
+  axes: {
+    entry: { values: ['composer-send', 'row-retry'], neutral: 'composer-send', label: String },
+    transcript: {
+      values: ['loaded', 'first-open', 'switched'],
+      neutral: 'loaded',
+      label: String,
+      alike: [
+        { value: 'first-open', reason: '履歴をまだ読んでいないことは、行の決まりを変えない（これがこの表の約束）' },
+        { value: 'switched', reason: '席の往復で履歴が空の間も、行の決まりを変えない（これがこの表の約束）' },
+      ],
+    },
+    result: { values: ['not_sent', 'unknown', 'created'], neutral: 'not_sent', label: String },
+  },
+  oracle: unreadTranscriptOracle,
+  run: runUnread,
+});
+
 describe('[#4962] around the table', () => {
+  it('the second table has every pair: 2 x 3 x 3, nothing excluded', () => {
+    expect({ total: unread.total, kept: unread.rows.length }).toEqual({ total: 18, kept: 18 });
+  });
+
   it('the table has every pair: 5 x 4 x 9 x 2 x 2, less the four named exclusions', () => {
     expect({ total: table.total, kept: table.rows.length, excluded: table.excluded }).toEqual({ total: 720, kept: 360, excluded: 360 });
     expect(new Set(table.names).size).toBe(360);
