@@ -49,6 +49,7 @@ import { beginCodexTurnSeat } from '@/lib/session/codex-turn-binding';
 import { invalidateInstanceInput } from '@/lib/session/instance-input-lock';
 import { notePromptSubmitSession } from '@/lib/session/prompt-submit-receipt';
 import { noteLaunchProcessReplaced, renderLaunchCommandWithRole } from '@/lib/session/role-launch';
+import { quoteResolvedExecutable } from '@/lib/cli-tools/launch-executable';
 import { resolveSessionName } from '@/lib/cli-tools/session-name';
 import { openLaunchBoundary } from '@/lib/session/session-boundary';
 import { createLogger } from '@/lib/logger';
@@ -216,5 +217,6 @@ export function buildAgentLaunchCommandLine(context: AgentLaunchContext): string
   // Issue #4115: the role, when this runs inside a launch that has one. Applied
   // here because every driver gets its line here, and outside `prepareLaunch`
   // because that one fails open, and a role must not.
-  return renderLaunchCommandWithRole(context, prepareAgentLaunch(context));
+  // Issue #4939: an absolute path some sources hand back unquoted is quoted here.
+  return renderLaunchCommandWithRole(context, quoteResolvedExecutable(context, prepareAgentLaunch(context)));
 }

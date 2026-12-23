@@ -49,19 +49,20 @@ afterEach(() => {
 const manyTests = (n: number) => Array.from({ length: n }, (_, i) => `tests/unit/many/t${i}.test.ts`);
 
 describe('planSteps: which test steps are heavy', () => {
-  it('never makes the guards and docs alone heavy', () => {
-    // Negative control: the step every precheck runs keeps running unlocked.
+  it('makes the test step heavy for the guards and docs alone', () => {
+    // #4934 B(1): turned round — they are 175 files with a few named tests, and overlapped a verify unlocked.
     const plan = planSteps({ changed: ['docs/x.md'], deleted: [] }, { base });
     expect(plan.tests.command).toEqual(['npx', ['vitest', 'run', ...ALWAYS_TESTS]]);
-    expect(plan.tests.heavy).toBe(false);
+    expect(plan.tests.heavy).toBe(true);
     expect(plan.related.command).toBeNull();
   });
 
-  it('makes the test step heavy from HEAVY_TEST_FILES explicit test files on', () => {
+  it('makes the test step heavy whatever the number of explicit test files, and wide from HEAVY_TEST_FILES on', () => {
     const below = planSteps({ changed: [], deleted: [] }, { base, namingTests: manyTests(HEAVY_TEST_FILES - 1) });
     const at = planSteps({ changed: [], deleted: [] }, { base, namingTests: manyTests(HEAVY_TEST_FILES) });
-    expect(below.tests.heavy).toBe(false);
-    expect(at.tests.heavy).toBe(true);
+    // #4934 B(1): heavy on both sides; from HEAVY_TEST_FILES on it is also wide, which --heavy-to-ci leaves to CI.
+    expect(below.tests).toMatchObject({ heavy: true, wide: false });
+    expect(at.tests).toMatchObject({ heavy: true, wide: true });
     // The command is the same either way: the lock decides when it runs, not what.
     expect(at.tests.command?.[1].slice(-ALWAYS_TESTS.length)).toEqual(ALWAYS_TESTS);
   });
@@ -229,10 +230,12 @@ function harness({ naming = [] as string[], changed = ['scripts/orchestrate/prec
 const argv = () => ['--run-dir', runDir, '--issues', '3884', '--issue', '3884', '--worktree', '/wt'];
 
 describe('main: the lock is taken around a heavy step only', () => {
-  it('runs a narrow precheck without the lock, and records the split with no wait', () => {
+  it('holds the lock for the test step of a narrow precheck too, not for its narrow related, and records the split with no wait', () => {
     const h = harness();
     expect(main(argv(), h.deps)).toBe(0);
-    expect(h.events.filter((e) => e.startsWith('lock') || e === 'release')).toEqual([]);
+    // #4934 B(1): the narrow `related` runs unlocked as before; `tests` holds the lock however few tests it names.
+    const around = h.events.filter((e) => e.startsWith('lock') || e === 'release' || e.startsWith('run npx vitest'));
+    expect(around).toEqual(['run npx vitest related', `lock ${HEAVY_LOCK_TIMEOUT_SEC * 1000}`, 'run npx vitest run', 'release']);
     const [record] = readRecords(runDir, '3884').records;
     expect(record).toMatchObject({ stage: 'precheck', result: 'ok', mutexSec: 0 });
     expect(record.runSec).toBeGreaterThanOrEqual(0);

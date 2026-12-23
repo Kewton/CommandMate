@@ -13,7 +13,9 @@ A server and CLI started with `CM_UAT_ISOLATION=1` behave as follows. Without it
 | Target | With `CM_UAT_ISOLATION=1` |
 |--------|---------------------------|
 | codex `hooks.json` and relay | Not written. When the file production wrote is byte-identical to what this build writes into an empty file (CommandMate's hooks only), it is used as it is (the launch environment's `CM_HOOK_URL` makes the UAT server the receiver). Otherwise the **launch is refused** (the session start fails with `CM_UAT_ISOLATION=1: refusing to start codex …`): a bare codex still reads the shared `hooks.json`, so "start without hooks" would run production's trusted hooks. A file that also holds hooks the user added is refused too (one may post straight to production; the refusal says so). `CM_AGENT_HOOKS_INJECT=0` is refused for the same reason |
-| a private, empty `CODEX_HOME` (no `hooks.json`) | The codex **launch is refused** (the "missing" case of the row above; by design of #3360: the shared `CODEX_HOME` is not written, and a bare codex would run production's hooks; `fallback()` in `buildCodexLaunchPlan`). To start codex, use `own-home` (the section at the end) or launch codex without the server (a private tmux, as in the Japanese guide's 「codex をサーバーを通さずに測る」) |
+| the executable of codex, antigravity (`agy`), command-code, gemini and a copilot on `PATH` | The launch line names the **absolute path** of the first match on the server's `PATH`. The install check and codex's `--help` use the same path, so a pane whose login shell rebuilds `PATH` cannot start another executable. Not on `PATH`: the **launch is refused**. So is one whose executable is gone, or no longer executable, between the check and the start: the next match on `PATH` is not taken. The launch lines of the copilot gh installed for itself (`gh copilot`), claude, opencode and opencode-v2 are unchanged (claude and opencode already used an absolute path; Issue #4939) |
+| `CODEX_HOME` is the `~/.codex` of the user who runs the server | The codex **launch is refused**, before any codex process starts, `--help` included. The home compared is the account database's, not `$HOME`, and symlinks are followed. A directory that does not exist yet is compared without regard to upper and lower case, and one that cannot be compared (a symlink loop, for example) is refused too. A role's file is not written before the refusal. Without a `CODEX_HOME` the value is `~/.codex`, so that is refused too. The same under `own-home` (Issue #4939) |
+| a private, empty `CODEX_HOME` (no `hooks.json`) | The codex **launch is refused** (the "missing" case of the row above; by design of #3360: the shared `CODEX_HOME` is not written, and a bare codex would run production's hooks; `fallback()` in `buildCodexLaunchPlan`). To start codex, write `hooks.json` first as in "Confirm that the fake agent is what ran" below, use `own-home` (the section at the end), or follow "Measure codex without going through the server" |
 | codex hook trust | Never granted (granting is codex writing `config.toml`). The review screen, if shown, is answered "continue without trusting", and that session has no hooks |
 | antigravity `~/.gemini/config/hooks.json` | Not written. Used when it already holds the same content and only CommandMate's hook; missing, different or mixed with the user's own hooks, the **launch is refused** (agy always reads the shared file, the same reason as codex) |
 | copilot `~/.copilot/settings.json` | Not written (no `.cmate-backup`, no lock file either). When it is byte-identical to what this build writes into an empty file (CommandMate's hooks only), it is used as it is (the correlation keys and the port travel in the launch environment, so the UAT server is the receiver). Missing, different, mixed with the user's own hooks (or other keys), or with a `hooks` key in copilot's `config.json` (copilot migrates it over `settings.json` at startup) or an unreadable one, the **launch is refused** (a bare copilot always reads the shared file, the same reason as codex). The refusal is decided before the tmux session is created. `CM_AGENT_HOOKS_INJECT=0` is refused too (Issue #3391) |
@@ -111,7 +113,30 @@ A UAT of a refactor is weak if it only shows "it ran". Build the pre-change comm
 #### Create the state without relying on the real thing
 
 - proxy: point the CLI's `CM_PORT` at a small HTTP proxy that answers only particular requests with a fixed response (a 409, say), and you can reliably produce a failure path that otherwise only happens under concurrency.
-- fake TUI: put a shim with the same name as the agent CLI first on the run's `PATH`, have it show a fixed screen only in a chosen folder, and record the keys it receives. That demonstrates "it does not press Enter" by measurement. A shim that answers only `--version` and does not launch the real thing also prevents an accident where a send, when the session has gone, launches the real CLI. Some CLIs are not caught by a shim, so confirm the process that started.
+- fake TUI: put a shim with the same name as the agent CLI first on the run's `PATH`, have it show a fixed screen only in a chosen folder, and record the keys it receives. That demonstrates "it does not press Enter" by measurement. A shim that answers only `--version` and does not launch the real thing also prevents an accident where a send, when the session has gone, launches the real CLI. Some CLIs are not caught by a shim, so confirm the process that started (next section).
+
+#### Confirm that the fake agent is what ran
+
+A fake that answers the server's `which` or `--help` does not prove that the fake is what ran in the pane (in Issue #4939 the check met the fake and the launch started the real one).
+
+- For a fake codex, make a `CODEX_HOME` for the run, write this build's `hooks.json` and relay into it first, then call `run-server.sh up` with that same `CODEX_HOME`. Give `CODEX_HOME` as its **real path** (what `pwd -P` answers; `/tmp` is a symlink on macOS): an isolated codex is started with the path the symlinks lead to, and `hooks.json` names the relay by the path it was written under, so one written through a symlink's name is refused with `differs from what this build writes`. Do not copy the real login (`auth.json`).
+
+  ```bash
+  mkdir -p "$RUN_DIR/codex-home"
+  export CODEX_HOME="$(cd "$RUN_DIR/codex-home" && pwd -P)"
+  CM_UAT_ISOLATION= npx tsx -e \
+    "import('./src/lib/hooks/sources/codex/hooks-config.ts').then((m) => (m.writeCodexHookSettings ?? m.default.writeCodexHookSettings)())"
+  ```
+
+- Have the fake record the path and arguments it was started with (`$0` and `$*`) and the keys it receives in a file under the run. A record of `--help` or `--version` alone is not enough: look for one carrying the launch line's arguments (`-c features.daemon_auto_start=false` for codex).
+- Look at what is running in the pane. For a fake that is a script, `#{pane_current_command}` is the interpreter's name (`sh`, `python3` and so on). A fake can also carry the real one's name, so go on to the process's path and confirm that it is the absolute path where the fake is.
+
+  ```bash
+  tmux -S <sock> list-panes -a -F '#{session_name} #{pane_current_command} #{pane_pid}'
+  ps -o pid=,command= -p "$(pgrep -P <pane_pid> | paste -sd, -)"
+  ```
+
+- Unless all three agree (the pane's `#{pane_current_command}`, the process's path, the fake's record), do not use the result of that scenario.
 
 ## Measurements (2026-10-05, claude 2.1.289 / codex-cli 0.160.0)
 
@@ -140,6 +165,7 @@ During the measurement, an `ls --json` with neither `CM_PORT` nor `.env` sent on
 | Scenario | Skip when |
 |----------|-----------------------------------|
 | every codex scenario (launch refused) | The codex session start failed with `CM_UAT_ISOLATION=1: refusing to start codex` (the server log also has one of `codex-hooks-shared-absent-readonly`, `codex-hooks-shared-differs-readonly`, `codex-hooks-shared-foreign-readonly`, `codex-hooks-shared-relay-differs-readonly`). The shared `hooks.json` or relay is missing, differs from this build, or also holds the user's own hooks, so no codex scenario can run until the UAT uses the same build as production |
+| scenarios that start the real codex from the server | Skip while `CODEX_HOME` is the user's own `~/.codex` (refused with `… is the codex home of the user who runs this server`). Another `CODEX_HOME` has no login, so only scenarios with a fake codex can run |
 | scenarios that observe codex hooks | The hook review screen appeared (trust does not match). It is answered without trust, so that session's hooks do not run; only screen-based judgements apply |
 | every codex scenario | Skip in a check that allows no change at all under `~/.codex`. codex itself writes folder trust (paths under `{run_dir}`) to `config.toml` and the update-notice answer to `version.json`; that cannot be prevented. Changes to `hooks.json` and the relay are detected by `run-server.sh down` (`env.down`) |
 | every antigravity scenario (launch refused) | The antigravity session start failed with `CM_UAT_ISOLATION=1: refusing to start antigravity` (the server log may also have `antigravity-hooks-config-differs-readonly`). The shared file names the relay by checkout path, so this is almost always the case for a worktree build |
@@ -167,6 +193,7 @@ CM_UAT_SOCK_BASE="$HOME/run" CM_RUN_LOCK_DIR="$HOME/run/run.lock" \
 
 **Checked before every agent launch:** otherwise that launch is refused (`CM_UAT_ISOLATION=own-home: refusing to start <tool>: <reason>`).
 
+- For codex, `CODEX_HOME` is not that user's `~/.codex` (use another directory inside HOME; Issue #4939)
 - The user running the process (`os.userInfo().username`) is `CM_UAT_DEDICATED_USER`
 - `HOME` resolves to the same place as that user's home directory (from the account database, not `$HOME`) and is owned by that user
 - Every write target (`CODEX_HOME`, `hooks.json`, the relay and its `.tmp`, `config.toml`, `~/.gemini/config/hooks.json`, `~/.copilot/` and `settings.json` with its backup, temp file and lock, `CM_AGENT_HOOKS_DIR` and claude's settings file itself) resolves, symlinks followed, to a path inside HOME owned by that user (a file not created yet is judged by its nearest existing ancestor). A dangling symlink is refused

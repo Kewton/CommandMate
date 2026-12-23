@@ -631,10 +631,29 @@ sudo npm install -g commandmate
 # 別ポートで起動
 commandmate start --port 3001
 
-# または待ち受け中のプロセスを確認して停止
-# （-sTCP:LISTEN を外すと、3000 番に接続しているだけのブラウザ等まで止めてしまう）
-lsof -nP -iTCP:3000 -sTCP:LISTEN
-lsof -nP -iTCP:3000 -sTCP:LISTEN -t | xargs kill -9
+# または、CLI で起動したサーバーを停止
+commandmate stop
+
+# ソースから起動したサーバーは、起動した作業木で（別の作業木の物なら、止めずに場所を表示して終わる）
+CM_PORT=3000 ./scripts/stop-server.sh
+```
+
+`stop.sh`・`stop-server.sh` は、ポートで待ち受けている物を `lsof` で調べます。調べられないときは、何も止めずに 0 以外で終わります（以前は `lsof` が無い Linux・WSL2 では `ss` と `fuser` で探して止めていました）。
+
+- **`lsof` が無い機械**: `lsof` を入れてからやり直します（例: `sudo apt-get install lsof`）。入れられないときは、`ss -ltnp 'sport = :3000'` で PID を、`readlink /proc/<PID>/cwd` で作業ディレクトリを自分の目で確かめ、自分のサーバーのときだけ `kill <PID>` で止めます。
+- **`lsof` が警告を出す機械**（読めないマウントがあるときなど）: 答えが欠けているかもしれないので、警告が 1 行でも出れば止めません。表示された警告の原因を直すか、下の手順で止めます。
+- **ほかの script**: 調べられないとき、`start.sh --daemon` と `status.sh` は `WARNING: … who listens on port 3000 is not known for sure.` と表示して続けます。`start.sh` はポートの使用中を先に見つけられないので、使用中なら起動したサーバーがポートを取れずに終わります（動いているサーバーは止まりません。`logs/server.log` を見てください）。`status.sh` の「Not running」も確かではありません。`build-and-start.sh --daemon` は、動いているサーバーのファイルを書き換えないように、ビルドの前に止まります。
+
+`commandmate stop` も `stop-server.sh` も使えないときだけ、手で止めます。PID を 1 度だけ調べ、その PID（`p` の行）と作業ディレクトリ（`n` の行）を表示してから、`yes` と答えたときに同じ PID を止めます。待ち受けている物が無ければ何もしません。別の物が混ざっていたら `yes` と答えず、別のポートを使ってください。`-sTCP:LISTEN` を外すと、3000 番に接続しているだけのブラウザ等まで対象になります。
+
+```bash
+pids=$(lsof -nP -iTCP:3000 -sTCP:LISTEN -t | paste -sd, -)
+if [ -n "$pids" ]; then
+  lsof -a -d cwd -p "$pids" -Fpn
+  printf 'すべて自分のサーバーなら yes: '
+  read -r answer
+  if [ "$answer" = yes ]; then kill -9 $(echo "$pids" | tr ',' ' '); fi
+fi
 ```
 
 ### サーバーが起動しない
