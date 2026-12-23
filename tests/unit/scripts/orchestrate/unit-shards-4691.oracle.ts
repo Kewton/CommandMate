@@ -137,8 +137,11 @@ export function versionsOracle(row: Record<string, unknown>): unknown {
   };
 }
 
-export type ShardState = 'pass' | 'fail' | 'cancel' | 'pending' | 'unregistered';
-export const SHARD_STATES: readonly ShardState[] = ['pass', 'fail', 'cancel', 'pending', 'unregistered'];
+/** Every value `gh pr checks --json bucket` can give (its help: pass, fail, pending, skipping, or cancel). */
+export const GH_BUCKETS = ['pass', 'fail', 'pending', 'skipping', 'cancel'] as const;
+
+export type ShardState = 'pass' | 'fail' | 'cancel' | 'pending' | 'skipping' | 'unregistered';
+export const SHARD_STATES: readonly ShardState[] = ['pass', 'fail', 'cancel', 'pending', 'skipping', 'unregistered'];
 export const ORACLE_SHARDS: readonly number[] = SHARDS;
 
 /** One shard differs, every other check of the run is green. */
@@ -147,12 +150,54 @@ export function oneShardOracle(row: Record<string, unknown>): unknown {
   switch (row.state as ShardState) {
     case 'pass':
       return { state: 'ok', failed: [], waiting: [] };
+    // #4926: a skipped shard ran no test, and waiting does not change that: not a pass, not a wait.
     case 'fail':
     case 'cancel':
+    case 'skipping':
       return { state: 'fail', failed: [name], waiting: [] };
     case 'pending':
       return { state: 'pending', failed: [], waiting: [name] };
     case 'unregistered':
       return { state: 'pending', failed: [], waiting: [`${name} (not registered)`] };
   }
+}
+
+/** A check of another workflow: it is in no list, so nothing says it may be skipped. */
+export const UNLISTED_CHECK = 'Some other workflow';
+
+const RAN_NO_TEST = 'a shard that was skipped ran none of its tests';
+const NO_CONDITION = 'its job has no `if` in ci-pr.yml, so a skip means it did not check anything';
+
+/**
+ * Whether each check may be `skipping` and still count as passed, by name (#4926). Today none may:
+ * the only `if` on a job of ci-pr.yml is the two aggregates' `always()`. A job given a condition
+ * later gets its own line here and in merge-pr's list.
+ */
+export const SKIP_RULES: readonly { name: string; maySkip: boolean; why: string }[] = [
+  ...SHARDS.map((shard) => ({ name: unitName(shard, 12), maySkip: false, why: RAN_NO_TEST })),
+  { name: 'E2E Tests (shard 1/3)', maySkip: false, why: RAN_NO_TEST },
+  { name: 'E2E Tests (shard 2/3)', maySkip: false, why: RAN_NO_TEST },
+  { name: 'E2E Tests (shard 3/3)', maySkip: false, why: RAN_NO_TEST },
+  { name: 'Unit Tests', maySkip: false, why: 'the aggregate runs always(); skipped, it judged no shard' },
+  { name: 'E2E Tests', maySkip: false, why: 'the aggregate runs always(); skipped, it judged no shard' },
+  { name: 'Build', maySkip: false, why: "required by main's branch protection, and has no `if`" },
+  { name: 'Integration Tests', maySkip: false, why: NO_CONDITION },
+  { name: 'Lint', maySkip: false, why: NO_CONDITION },
+  { name: 'Type Check', maySkip: false, why: NO_CONDITION },
+  { name: 'CLAUDE.md size check', maySkip: false, why: NO_CONDITION },
+  { name: 'orchestrate.md size check', maySkip: false, why: NO_CONDITION },
+  { name: 'Control character check', maySkip: false, why: NO_CONDITION },
+  { name: 'Token discipline (raw palette guard + token existence)', maySkip: false, why: NO_CONDITION },
+  { name: 'Route export guard', maySkip: false, why: NO_CONDITION },
+  { name: 'Legacy tmux (<3.2) reading-mode no-op', maySkip: false, why: NO_CONDITION },
+  { name: 'Security Audit', maySkip: false, why: NO_CONDITION },
+  { name: UNLISTED_CHECK, maySkip: false, why: 'a name outside the list is not allowed to be skipped' },
+];
+
+/** One check is as the row says, every other check of the run is green. */
+export function skipRuleOracle(row: Record<string, unknown>): unknown {
+  const rule = SKIP_RULES.find(({ name }) => name === row.name);
+  if (!rule) throw new Error(`no skip rule for ${String(row.name)}`);
+  if (row.bucket === 'pass' || rule.maySkip) return { state: 'ok', failed: [], waiting: [] };
+  return { state: 'fail', failed: [rule.name], waiting: [] };
 }

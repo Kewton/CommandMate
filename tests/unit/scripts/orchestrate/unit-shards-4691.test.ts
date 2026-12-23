@@ -17,21 +17,26 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { describe, expect, it } from 'vitest';
 import { BaseSequencer, type TestSpecification, type Vitest } from 'vitest/node';
 import { parse } from 'yaml';
 import { defineTableTest } from '@tests/helpers/table-test';
 import { LAST_REQUIRED_CHECKS, judgeChecks } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import {
   AGGREGATE_RESULTS,
+  GH_BUCKETS,
   LAYOUT_PARTS,
   ORACLE_SHARDS,
   RUNNER_LAYOUTS,
   SHARD_STATES,
+  SKIP_RULES,
   SPLIT_LAYOUTS,
+  UNLISTED_CHECK,
   aggregateOracle,
   layoutOracle,
   oneShardOracle,
   runnerOracle,
+  skipRuleOracle,
   splitOracle,
   versionsOracle,
   type LayoutPart,
@@ -196,6 +201,14 @@ function observeOneShard(shard: number, state: ShardState): unknown {
   return { state: verdict.state, failed: verdict.failed.map((check: { name: string }) => check.name), waiting: verdict.waiting };
 }
 
+/** The whole CI green but for one check; a name the workflow does not have is one more check beside it. */
+function observeSkip(name: string, bucket: string): unknown {
+  const names = workflowNames();
+  const checks = [...names, ...(names.includes(name) ? [] : [name])].map((each) => ({ name: each, bucket: each === name ? bucket : 'pass' }));
+  const verdict = judge(checks, LAST_REQUIRED_CHECKS);
+  return { state: verdict.state, failed: verdict.failed.map((check: { name: string }) => check.name), waiting: verdict.waiting };
+}
+
 defineTableTest<unknown>({
   name: 'the unit suite is twelve shards wherever the number is written (#4691)',
   axes: { part: { values: LAYOUT_PARTS, neutral: 'job name' } },
@@ -253,4 +266,25 @@ defineTableTest<unknown>({
   },
   oracle: oneShardOracle,
   run: (row) => observeOneShard(row.shard as number, row.state as ShardState),
+});
+
+defineTableTest<unknown>({
+  name: 'a skipped check is not a passed one, whichever it is (#4926)',
+  axes: {
+    name: { values: SKIP_RULES.map(({ name }) => name), neutral: 'Unit Tests' },
+    bucket: { values: ['pass', 'skipping'], neutral: 'pass' },
+  },
+  oracle: skipRuleOracle,
+  run: (row) => observeSkip(row.name as string, row.bucket as string),
+});
+
+describe('the tables above leave nothing out (#4926)', () => {
+  it('the shard states are every bucket GitHub gives, and not registered', () => {
+    expect([...SHARD_STATES].sort()).toEqual([...GH_BUCKETS, 'unregistered'].sort());
+  });
+
+  it('every check the workflow registers has its own skip rule with a reason, and one name stands for the rest', () => {
+    expect(SKIP_RULES.map(({ name }) => name).sort()).toEqual([...workflowNames(), UNLISTED_CHECK].sort());
+    expect(SKIP_RULES.filter(({ why }) => why.trim() === '')).toEqual([]);
+  });
 });
