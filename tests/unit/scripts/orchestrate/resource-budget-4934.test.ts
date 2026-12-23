@@ -1263,12 +1263,18 @@ const SCENES: Record<string, Scene> = {
     return { ...obs, laterTaken: rig.canTake(HEAVY, heavyRoot) };
   },
   X3b: () => acquireAlone(LATE_AND_SEALED).obs,
-  X3c: () => acquireAlone({
-    onLock: () => {
+  X3c: () => {
+    const rig = makeRig({ onLock: () => {
       current().t += BUDGET_MS;
       chmod(heavyRoot, 0o555);
-    },
-  }).obs,
+    } });
+    // Node 24 removes the owner before the 1st release throws, Node 22 leaves it: gone in both before the 2nd.
+    const lock = product().budgetedAcquire({ budget: product().makeResourceBudget(rig.budgetMs, rig.budgetDeps.resourceTimers), name: HEAVY, root: heavyRoot, sleep: (ms: number) => {
+      if (rig.releases.join() === 'threw') fs.rmSync(path.join(lockPathOf(heavyRoot, HEAVY), 'owner'), { force: true });
+      rig.lockSleep(ms);
+    } });
+    return { ...rig.waits(), acquired: lock.acquired, outcome: lock.outcome ?? null, firstReleases: rig.releases.slice(0, 2) };
+  },
   X4a: () => {
     putTicket(1, recordOf(startSleeper().pid));
     const { obs, rig } = acquireAlone({ real: true, budgetMs: 2500, etime: 'hang' });
