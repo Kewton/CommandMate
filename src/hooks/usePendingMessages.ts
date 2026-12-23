@@ -69,9 +69,6 @@
  * row waiting for the answer (`awaitingResponse`) instead of failing it. Omitted, both behave as
  * before #4503.
  *
- * Issue #4950: "not sent" speaks of one attempt. A row whose earlier attempt is `unknown` goes back to
- * `unknown` when its resend was not sent ({@link afterNotSent}) — never `error`, never parked.
- *
  * Issue #4417: every answer is applied only when it answers the row's latest attempt — a late
  * answer to an attempt that was retried leaves the row and its in-flight mark alone.
  */
@@ -248,11 +245,6 @@ export interface PendingMessage {
    * `holdInFlightOnTimeout`). Paired with `status: 'sending'`: the row waits for the answer.
    */
   awaitingResponse?: boolean;
-  /**
-   * Issue #4950: this row is the resend of an attempt whose outcome is `unknown` — that attempt's send
-   * time and reconcile baseline, to go back to when the resend was not sent.
-   */
-  unknownBefore?: Pick<PendingMessage, 'timestamp' | 'baselineUserIds'>;
   /**
    * Issue #4638 S15 t3 (I-2′ 3): the yes this row was sent with (a confirmed resend) — it lives and goes
    * with the row (not sent, failed, discarded, unknown again: never told on), and its delivery tells it.
@@ -517,15 +509,6 @@ function toChatMessage(p: PendingMessage, worktreeId: string): ChatMessage {
   };
 }
 
-/**
- * Issue #4950: a row whose latest attempt was not sent — `error` with a direct [retry], unless an earlier
- * attempt may have arrived: then `unknown` as before the resend, sent again only when confirmed.
- */
-function afterNotSent(p: PendingMessage): PendingMessage {
-  const settled = { ...p, queued: false, awaitingResponse: false };
-  return p.unknownBefore ? { ...settled, ...p.unknownBefore, status: 'unknown' } : { ...settled, status: 'error' };
-}
-
 export function usePendingMessages({
   worktreeId,
   serverMessages,
@@ -641,8 +624,6 @@ export function usePendingMessages({
       setPending((prev) =>
         prev.map((p) => {
           if (p.tempId !== tempId || p.status !== 'sending') return p;
-          // Issue #4950: before the parking below, which would send it again without a confirmation.
-          if (p.unknownBefore && !p.accepted) return afterNotSent(p);
           if (offlineRef.current && !p.autoResendAttempted) {
             return p.queued ? p : { ...p, queued: true };
           }
@@ -846,8 +827,11 @@ export function usePendingMessages({
             prev.map((cur) =>
               sameAttempt(cur)
                 ? {
-                    ...afterNotSent(cur),
+                    ...cur,
+                    status: 'error',
+                    queued: false,
                     roleRefusal,
+                    awaitingResponse: false,
                     returnedToComposer: cur.returnedToComposer || handedBack,
                   }
                 : cur,
@@ -872,7 +856,10 @@ export function usePendingMessages({
               prev.map((cur) =>
                 sameAttempt(cur)
                   ? {
-                      ...afterNotSent(cur),
+                      ...cur,
+                      status: 'error',
+                      queued: false,
+                      awaitingResponse: false,
                       returnedToComposer: cur.returnedToComposer || handedBack,
                       targetChanged,
                     }
@@ -950,9 +937,6 @@ export function usePendingMessages({
         gateHeld: false,
         roleRefusal: undefined,
         awaitingResponse: false,
-        ...(target.status === 'unknown'
-          ? { unknownBefore: { timestamp: target.timestamp, baselineUserIds: target.baselineUserIds } }
-          : {}),
       };
       setPending((prev) =>
         prev.map((p) => (p.tempId === tempId ? revived : p)),
