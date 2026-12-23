@@ -21,7 +21,12 @@
  * running. So "pending" and "not created yet" are polled until a deadline; only
  * a completed run decides.
  *
- * Exit 0 only when every required check's latest run is `completed/success`.
+ * The aggregates alone are not enough (#4926): on another repository a shard cancelled before it
+ * got a runner left its aggregate green. So once the required checks have all passed, every shard
+ * merge-pr.mjs waits for (SHARD_CHECKS) is read too, whatever `--checks` says, and judged alike.
+ * They are read only then to keep the poll small: `GITHUB_TOKEN` has 1000 requests an hour.
+ *
+ * Exit 0 only when the latest run of every required check and of every shard is `completed/success`.
  * Every other outcome exits 1 and the job stops before `npm publish`:
  *   - a required check completed with any other conclusion (failure, cancelled,
  *     skipped, timed_out ...) — immediately, without waiting further
@@ -35,6 +40,7 @@
  */
 
 import { execFileSync } from 'child_process';
+import { LAST_REQUIRED_CHECKS } from './orchestrate/merge-pr.mjs';
 
 /**
  * `main`'s branch protection requires exactly these (measured 2026-10-03:
@@ -42,6 +48,9 @@ import { execFileSync } from 'child_process';
  * `Unit Tests` is the aggregate of the twelve shards (ci-pr.yml `test-unit-result`).
  */
 export const DEFAULT_REQUIRED_CHECKS = ['Unit Tests', 'Build'];
+
+/** Every matrix shard of ci-pr.yml, picked out of the one list merge-pr waits for (#4926). */
+export const SHARD_CHECKS = LAST_REQUIRED_CHECKS.filter((name) => / \(shard \d+\/\d+\)$/.test(name));
 
 /** The GitHub Actions app. ci-pr.yml's check runs are all created by it. */
 export const GITHUB_ACTIONS_APP_ID = 15368;
@@ -97,12 +106,14 @@ export function fetchCheckRuns(runGh, repo, sha, name) {
 }
 
 /**
- * Poll until every required check is decided or the deadline passes.
+ * Poll until every required check is decided or the deadline passes. `shards` are read in a poll
+ * whose `checks` all passed, and must all have passed in that same poll.
  *
  * @param {{
  *   repo: string,
  *   sha: string,
  *   checks?: string[],
+ *   shards?: string[],
  *   timeoutMs?: number,
  *   intervalMs?: number,
  *   runGh: RunGh,
@@ -116,6 +127,7 @@ export async function checkReleaseCi({
   repo,
   sha,
   checks = DEFAULT_REQUIRED_CHECKS,
+  shards = [],
   timeoutMs = 20 * 60_000,
   intervalMs = 30_000,
   runGh,
@@ -129,26 +141,32 @@ export async function checkReleaseCi({
   for (;;) {
     /** @type {Record<string, CheckState>} */
     const states = {};
-    for (const name of checks) {
-      try {
-        states[name] = classifyCheckRuns(fetchCheckRuns(runGh, repo, sha, name));
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        return { ok: false, reason: `could not read check runs for '${name}': ${message}` };
+    /** @type {string[]} */
+    const read = [];
+    for (const group of [checks, shards]) {
+      if (read.some((n) => states[n].state !== 'success')) break;
+      for (const name of group) {
+        try {
+          states[name] = classifyCheckRuns(fetchCheckRuns(runGh, repo, sha, name));
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          return { ok: false, reason: `could not read check runs for '${name}': ${message}` };
+        }
+        read.push(name);
       }
     }
-    log(checks.map((n) => `${n}: ${states[n].state} (${states[n].detail})`).join(' | '));
+    log(read.map((n) => `${n}: ${states[n].state} (${states[n].detail})`).join(' | '));
 
-    const failed = checks.filter((n) => states[n].state === 'failure');
+    const failed = read.filter((n) => states[n].state === 'failure');
     if (failed.length > 0) {
       return { ok: false, reason: `CI did not pass on ${sha}: ${failed.map((n) => `${n} ${states[n].detail}`).join(', ')}` };
     }
-    if (checks.every((n) => states[n].state === 'success')) {
-      return { ok: true, reason: `CI passed on ${sha}: ${checks.join(', ')}` };
+    if ([...checks, ...shards].every((n) => states[n]?.state === 'success')) {
+      return { ok: true, reason: `CI passed on ${sha}: ${read.join(', ')}` };
     }
 
     if (now() >= deadline) {
-      const undecided = checks.filter((n) => states[n].state !== 'success');
+      const undecided = read.filter((n) => states[n].state !== 'success');
       return {
         ok: false,
         reason: `gave up after ${Math.round(timeoutMs / 60_000)} min waiting for CI on ${sha}: ${undecided
@@ -175,17 +193,22 @@ function parseArgs(argv) {
   return out;
 }
 
-/** @param {string[]} argv */
-async function main(argv) {
+/**
+ * @param {string[]} argv
+ * @param {{ runGh?: RunGh, sleep?: (ms: number) => Promise<void>, now?: () => number, log?: (line: string) => void }} [deps]
+ * @returns {Promise<number>} exit code
+ */
+export async function main(argv, deps = {}) {
+  const log = deps.log ?? ((line) => console.log(line));
   let args;
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.log(`::error::${e instanceof Error ? e.message : e}`);
+    log(`::error::${e instanceof Error ? e.message : e}`);
     return 2;
   }
   if (!args.repo || !args.sha) {
-    console.log('::error::usage: check-release-ci.mjs --repo <owner/repo> --sha <sha> [--checks "A,B"] [--timeout-minutes N] [--interval-seconds N]');
+    log('::error::usage: check-release-ci.mjs --repo <owner/repo> --sha <sha> [--checks "A,B"] [--timeout-minutes N] [--interval-seconds N]');
     return 2;
   }
   const checks = args.checks
@@ -195,23 +218,26 @@ async function main(argv) {
   const intervalSeconds = Number(args['interval-seconds'] ?? 30);
   // A NaN deadline never passes, so a typo here would poll until the job cap.
   if (!(timeoutMinutes > 0) || !(intervalSeconds > 0)) {
-    console.log('::error::--timeout-minutes and --interval-seconds must be positive numbers');
+    log('::error::--timeout-minutes and --interval-seconds must be positive numbers');
     return 2;
   }
   const verdict = await checkReleaseCi({
     repo: args.repo,
     sha: args.sha,
     checks,
+    shards: SHARD_CHECKS,
     timeoutMs: timeoutMinutes * 60_000,
     intervalMs: intervalSeconds * 1000,
-    runGh: (ghArgs) => execFileSync('gh', ghArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }),
-    log: (line) => console.log(line),
+    runGh: deps.runGh ?? ((ghArgs) => execFileSync('gh', ghArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })),
+    sleep: deps.sleep,
+    now: deps.now,
+    log,
   });
   if (verdict.ok) {
-    console.log(verdict.reason);
+    log(verdict.reason);
     return 0;
   }
-  console.log(`::error title=Release CI check::${verdict.reason}. Not publishing. See Issue #3111.`);
+  log(`::error title=Release CI check::${verdict.reason}. Not publishing. See Issue #3111.`);
   return 1;
 }
 
