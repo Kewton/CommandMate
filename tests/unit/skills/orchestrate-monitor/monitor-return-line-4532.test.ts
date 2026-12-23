@@ -29,17 +29,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import {
-  REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
-  assertSubprocessCompleted,
-} from '@tests/helpers/real-shell-budget';
+import { fileMark, runWithProgress } from '@tests/helpers/progress-wait';
+import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 
 const MONITOR = path.join(process.cwd(), '.claude/skills/orchestrate-monitor/scripts/monitor.sh');
 const LIB = path.join(process.cwd(), '.claude/skills/orchestrate-monitor/scripts/monitor-lib.sh');
 const FIXTURES = path.join(process.cwd(), 'tests/fixtures');
 const INTERVAL_SEC = 0;
 const IDLE_THRESHOLD = 1;
-const HARD_TIMEOUT_MS = REAL_SHELL_SUBPROCESS_TIMEOUT_MS;
 
 const HEAD = '00c08aaf7';
 
@@ -103,8 +100,11 @@ interface RunOptions {
   pane?: string;
 }
 
-/** Run the loop against a fixed payload for `polls` rounds, with logging shims. */
-function runLoop(payload: Record<string, unknown>, polls: number, opts: RunOptions = {}): RunResult {
+/**
+ * Run the loop against a fixed payload for `polls` rounds, with logging shims. Two polls start more than 60 processes,
+ * so the run is waited for by its progress (its output and the shims' logs), not by one clock over all of it (#4949).
+ */
+async function runLoop(payload: Record<string, unknown>, polls: number, opts: RunOptions = {}): Promise<RunResult> {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'monitor-return-line-4532-'));
   try {
     const tmuxLog = path.join(dir, 'tmux.log');
@@ -141,7 +141,7 @@ function runLoop(payload: Record<string, unknown>, polls: number, opts: RunOptio
     writeFileSync(tmuxLog, '');
     writeFileSync(captureLog, '');
 
-    const proc = spawnSync(
+    const proc = await runWithProgress(
       'bash',
       [
         MONITOR,
@@ -154,12 +154,15 @@ function runLoop(payload: Record<string, unknown>, polls: number, opts: RunOptio
         ...(opts.args ?? []),
         'w1',
       ],
-      { encoding: 'utf8', timeout: HARD_TIMEOUT_MS, env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}`, CM: cmShim } },
+      {
+        label: 'monitor.sh',
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}`, CM: cmShim },
+        marks: () => ({ captures: fileMark(captureLog), tmux: fileMark(tmuxLog) }),
+      },
     );
-    assertSubprocessCompleted(proc, 'monitor-return-line-4532.test.ts');
 
     return {
-      stdout: proc.stdout ?? '',
+      stdout: proc.stdout,
       status: proc.status,
       signal: proc.signal,
       captureCalls: readFileSync(captureLog, 'utf8').split('\n').filter(Boolean),
@@ -198,10 +201,10 @@ function mlReturnLine(payload: Record<string, unknown>): string {
 }
 
 describe('the monitor names the ending of every CLI (Issue #4532, 3 × 3)', () => {
-  it.each(TOOLS)('on %s: all three endings are reported, each once', (tool) => {
+  it.each(TOOLS)('on %s: all three endings are reported, each once', async (tool) => {
     for (const [shape, line] of Object.entries(ENDINGS)) {
       // Two polls: enough for the report to be fired and then not repeated.
-      const run = runLoop(frame(tool, ['working…', line]), 2);
+      const run = await runLoop(frame(tool, ['working…', line]), 2);
       expect({ status: run.status, signal: run.signal }).toEqual({ status: 0, signal: null });
       // Prove the loop really polled the frame before believing its stdout.
       expect(jsonPolls(run)).toHaveLength(2);
@@ -211,34 +214,34 @@ describe('the monitor names the ending of every CLI (Issue #4532, 3 × 3)', () =
       expect(reported[0]).toContain(line);
       expect(reported[0]).toMatch(new RegExp(`return line ${shape}`));
     }
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
-  it.each(TOOLS)('on %s: a permission prompt is reported as PROMPT (#4532 review P2-1)', (tool) => {
-    const run = runLoop(promptFrame(tool), 2, { args: ['--no-auto-approve'] });
+  it.each(TOOLS)('on %s: a permission prompt is reported as PROMPT (#4532 review P2-1)', async (tool) => {
+    const run = await runLoop(promptFrame(tool), 2, { args: ['--no-auto-approve'] });
     expect(jsonPolls(run)).toHaveLength(2);
     // The hold is the visible report (auto-approve would be silent, by design).
     expect(run.stdout).toContain('PROMPT held, no Enter sent');
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
-  it.each(TOOLS)('on %s: IMPL_COMPLETED is reported as SHAPE_OUTSIDE, never as a return line', (tool) => {
-    const run = runLoop(frame(tool, ['done', 'IMPL_COMPLETED']), 2);
+  it.each(TOOLS)('on %s: IMPL_COMPLETED is reported as SHAPE_OUTSIDE, never as a return line', async (tool) => {
+    const run = await runLoop(frame(tool, ['done', 'IMPL_COMPLETED']), 2);
     expect(jsonPolls(run)).toHaveLength(2);
 
     expect(run.stdout).toContain('monitor[w1]: SHAPE_OUTSIDE ending — IMPL_COMPLETED (not a return line; not completion)');
     // The shape-outside ending must never be dressed up as any of the three.
     expect(reportLines(run.stdout)).toHaveLength(1);
     expect(run.stdout).not.toMatch(/return line (DONE|WAIT|STOP)/);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
-  it.each(TOOLS)('on %s: a turn that has not ended reports nothing (negative control)', (tool) => {
-    const run = runLoop(frame(tool, ['still working on the tests']), 2);
+  it.each(TOOLS)('on %s: a turn that has not ended reports nothing (negative control)', async (tool) => {
+    const run = await runLoop(frame(tool, ['still working on the tests']), 2);
     expect(jsonPolls(run)).toHaveLength(2);
     expect(reportLines(run.stdout)).toEqual([]);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
 
 describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1)', () => {
-  it('a Command Code pane whose --json window is blank: --json alone sees nothing, --pane sees the DONE', () => {
+  it('a Command Code pane whose --json window is blank: --json alone sees nothing, --pane sees the DONE', async () => {
     // #4434's frame: content is empty (the CLI prints "No transcript yet") and
     // realtimeSnippet is blank padding (top-anchored 200x1000 pane, #4245). The
     // return line is on the pane and nowhere in the `--json` window.
@@ -247,7 +250,7 @@ describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1
     // Control: the reader the loop used before the fix finds nothing.
     expect(mlReturnLine(payload)).toBe('none');
 
-    const run = runLoop(payload, 2, { pane });
+    const run = await runLoop(payload, 2, { pane });
     // The same payload the loop already polls, plus the pane read.
     expect(run.captureCalls).toEqual([
       'capture w1 --json',
@@ -258,41 +261,41 @@ describe('the ending is read from `capture --pane`, all lines (#4532 review P1-1
     const reported = reportLines(run.stdout);
     expect(reported).toHaveLength(1);
     expect(reported[0]).toContain(`DONE: #4527 ${HEAD} verify exit 0`);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
-  it('a claude pane with no visible rows in --json is re-read with --pane too (#4532 review P1-1)', () => {
+  it('a claude pane with no visible rows in --json is re-read with --pane too (#4532 review P1-1)', async () => {
     const payload = { ...frame('claude', []), content: '', realtimeSnippet: '  \n' };
     expect(mlReturnLine(payload)).toBe('none');
     const pane = ['working…', `DONE: #4527 ${HEAD} verify exit 0`].join('\n');
-    const run = runLoop(payload, 1, { pane });
+    const run = await runLoop(payload, 1, { pane });
     expect(run.captureCalls).toEqual(['capture w1 --json', 'capture w1 --pane']);
     expect(reportLines(run.stdout)).toHaveLength(1);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
-  it('Command Code is read from --pane even when --json carries the line (argv is pinned)', () => {
-    const run = runLoop(frame('command-code', ['working…', ENDINGS.DONE]), 1);
+  it('Command Code is read from --pane even when --json carries the line (argv is pinned)', async () => {
+    const run = await runLoop(frame('command-code', ['working…', ENDINGS.DONE]), 1);
     expect(run.captureCalls).toEqual(['capture w1 --json', 'capture w1 --pane']);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 
-  it('the goal text that NAMES the three shapes is not read as an ending', () => {
+  it('the goal text that NAMES the three shapes is not read as an ending', async () => {
     // The instruction itself is in the pane (the worker echoes its contract), and
     // a substring match would report a DONE the worker never printed.
     const goalText =
       '手番の最後の行は `DONE: #4527 <sha> verify exit <n>`・`WAIT: <理由>`・`STOP: <理由>` のどれかにする';
-    const run = runLoop(frame('claude', [goalText]), 2);
+    const run = await runLoop(frame('claude', [goalText]), 2);
     expect(jsonPolls(run)).toHaveLength(2);
     expect(reportLines(run.stdout)).toEqual([]);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
 
 describe('the DONE shape is one definition for the monitor and wait-verify (#4532 review P3-3)', () => {
-  it('a 7-40 hex sha is a DONE; a 1-character token is not', () => {
+  it('a 7-40 hex sha is a DONE; a 1-character token is not', async () => {
     const seven = '00c08aa';
-    const ok = runLoop(frame('command-code', [`DONE: #4527 ${seven} verify exit 0`]), 2);
+    const ok = await runLoop(frame('command-code', [`DONE: #4527 ${seven} verify exit 0`]), 2);
     expect(reportLines(ok.stdout)).toHaveLength(1);
     expect(reportLines(ok.stdout)[0]).toContain('return line DONE');
 
-    const short = runLoop(frame('command-code', ['DONE: #4527 a verify exit 0']), 2);
+    const short = await runLoop(frame('command-code', ['DONE: #4527 a verify exit 0']), 2);
     expect(reportLines(short.stdout)).toEqual([]);
-  });
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
