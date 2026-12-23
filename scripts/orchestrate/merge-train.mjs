@@ -812,7 +812,9 @@ export function formatReport(report) {
  *   acquireTrainLock?: typeof acquireMachineLockSync, runPrecheck?: typeof runPrecheckMain,
  *   pid?: number, random?: () => string,
  *   waitHeavy?: () => void,   before each train's precheck (#4631); only the entry gives the real one
- *   waitHeavyStep?: (timeoutMs: number) => { timedOut?: boolean } | void,   before each vitest step in it (#4934; default: waitHeavy); only the entry gives the real one
+ *   waitHeavyStep?: (limit: object | number) => { state?: string, timedOut?: boolean } | void,   before each vitest step in it (#4934; default: waitHeavy); only the entry gives the real one. `limit`: the budget, or — without one — the milliseconds
+ *   resourceBudgetMs?: number,   the budget of those waits and of cpu.heavy (#4934 S1b); only the entry gives it, and without it they wait as before
+ *   resourceTimers?: { clock?: () => number, sleep?: (ms: number) => void },   a test's clock for that budget
  *   acquireHeavyLock?: (timeoutMs: number) => { acquired: boolean, waitedMs: number, heldBy: string | null, release: () => void },
  * }} [deps]
  * @returns {number} exit code

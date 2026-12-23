@@ -588,6 +588,12 @@ function stepWaitHeld(answer) {
   return typeof answer?.state === 'string' ? answer.state !== 'free' : Boolean(answer?.timedOut);
 }
 
+/** Why cpu.heavy was not taken, for the log. What the lock could not observe (#4288) is point, path and errno — not an ordinary conflict. */
+function notTakenWords(answer, waitedMs) {
+  const unknown = answer?.unknown ? `; unknown point=${answer.unknown.point} path=${answer.unknown.path} errno=${answer.unknown.code}` : '';
+  return `${HEAVY_MUTEX} held${answer?.heldBy ? ` by ${answer.heldBy}` : ''} for ${(waitedMs / 1000).toFixed(1)}s${unknown}`;
+}
+
 /**
  * What merge-pr and merge-train give their precheck when they have a budget (#4934 S1b): the wait before
  * each heavy step and cpu.heavy within what is left of it, and no heavy or build step after the first hold.
@@ -1006,9 +1012,7 @@ export function main(argv, deps = {}) {
         mutexMs += lockMs;
         // No answer is not a lock either (#4934 S1b): a step that needs it runs with the handle of a taken one only.
         if (lock?.acquired !== true) {
-          // What the lock could not observe (#4288): point, path and errno — not an ordinary conflict.
-          const unknown = lock?.unknown ? `; unknown point=${lock.unknown.point} path=${lock.unknown.path} errno=${lock.unknown.code}` : '';
-          nameHold(acquireHold(step, lock), `${HEAVY_MUTEX} held${lock?.heldBy ? ` by ${lock.heldBy}` : ''} for ${(lockMs / 1000).toFixed(1)}s${unknown}`);
+          nameHold(acquireHold(step, lock), notTakenWords(lock, lockMs));
           hold(step);
           continue;
         }
