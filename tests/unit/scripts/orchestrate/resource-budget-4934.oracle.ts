@@ -8,9 +8,9 @@
  *   reader  the design's reader symbol (§3-1) and where the fault is put
  *   expect  what is seen; an object is compared by the keys it has
  *
- * G 42 + S 27 + X 36 + F 19 + W 31 + A 5 + M 49 = 209. The A rows run in
+ * G 42 + S 29 + X 38 + F 19 + W 40 + A 5 + M 55 = 228. The A rows run in
  * tests/unit/guards/unobservable-not-free-4934.test.ts. The M rows are mutations of the product, put in by
- * hand and taken out again; here they are data only: which rows must turn red. One of the 49 (M14b) is
+ * hand and taken out again; here they are data only: which rows must turn red. One of the 55 (M14b) is
  * expected to change nothing (`equivalent` says why): it is put in once all the same, and its rows stay green.
  *
  * The W rows (design §12) hold the wiring: with a budget, a key that is missing stops the tool. Their `now` is
@@ -230,8 +230,12 @@ const S: Row[] = [
   row('S27', 'MT', 'S26 と同じ', PRE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_QUEUE}。eslint は偽の run の exit 1`, {
     exit: 1, ...STOPPED, status: { eslint: 'fail', related: 'held', tests: 'held' }, held: { stage: 'acquire', step: 'related', ...THROWN }, alsoNotRun: true, sameCause: true,
   }),
+  row('S28', 'MP', '狭い related の保留の後は、CI に任せる広い tests も同じ原因で held', PRE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_QUEUE}。develop の取り込みと名指し 50 本は偽の run`, inner('acquire', THROWN, { sameCause: true, heldLines: 2 })),
+  row('S29', 'MT', 'S28 と同じ', PRE, `R3 acquireMachineLockSync・R13 precheck の答え。${NO_QUEUE}。PR が試験を 50 本変える`, inner('acquire', THROWN, { sameCause: true, heldLines: 2 })),
 ];
 
+const PS_FIRST = { fault: false, psFirst: true, again: true, byHand: false };
+const FAULT = { fault: true, psFirst: false, again: false, byHand: false };
 const X: Row[] = [
   row('X1', '-', '残り 0.5 ms: ps も取得も呼ばない', 'resource-budget.mjs:makeResourceBudget', `R10 grant。${CLOCK}`, { wait: 'deadline', acquire: 'not-started', reads: 0, tickets: 0, zeroTimeouts: 0 }),
   row('X1b', '-', '残り 1.2 ms を採った後に 0.8 ms へ: 採った 1 をそのまま使う', 'resource-budget.mjs:makeResourceBudget', `R10 grant。${CLOCK}`, { granted: 1, clockReads: 1, next: null, given: [1], wait: 'deadline' }),
@@ -281,8 +285,22 @@ const X: Row[] = [
   row('X15', '-', '待ちは if (isMain) の後ろで 1 回だけ作り、main へそのまま渡す: precheck は heavyWaiter(、ほかの 3 つは entryWaits(', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで、main の中へ 1 つ足す・返りを捨てる・後ろで上書きする', { entries: [true, true, true, true], copies: Array(3).fill({ changed: true, given: false }) }),
   row('X16', '-', 'precheckPeers は precheck の入口だけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで足す', { entries: [true, true, true], copy: false }),
   row('X18', '-', '段の待ち 5400 秒: ほかの vitest が 5385 秒で消えれば、空いたと見て進む', 'precheck.mjs:stepHeavyWaiter', 'R1 readPs（渡した偽の表）・R10 grant。偽の時計', { free: true, waitedSec: 5385, reads: 360 }, 'green'),
+  row('X19', 'WV', '保留の案内: 道具の誤りは打ち直しを勧めず、ps は手で見るのが先', 'resource-budget.mjs:holdHint', `R11 askWait・R1 readPsBounded。入れ物が undefined、${EXIT1}、${HANG}、${BUSY}`, {
+    answer: { hint: FAULT }, exit: { hint: PS_FIRST }, timeout: { hint: PS_FIRST }, deadline: { hint: { ...PS_FIRST, psFirst: false } },
+    unknown: { hint: { ...PS_FIRST, byHand: true } }, unknownAnswer: { hint: FAULT },
+  }),
+  row('X20', 'MP', 'home を渡す呼び出し: 中へも渡せばやり直し、中で落とすと別の環境の ok を使い回す', PRE, 'R14 precheckFor・env の指紋。一時の home が 2 つ、既定の home もその 1 つ', {
+    kept: { steps: BOTH, prechecks: 2 }, dropped: { steps: [], prechecks: 1 },
+  }, 'green'),
 ];
 
+/** `ps` could not be read: the cause at every place the entry tells it — its last record, its stderr, the precheck's note (null: none was started), merge-train's report. */
+const toldEverywhere = (r: Row): Row => {
+  const { stage, point, errno } = r.expect.held as Held;
+  const said = `point=${point} errno=${errno}`;
+  const inside = { MP: { precheck: stage === 'outer' ? null : said }, MT: { precheck: stage === 'outer' ? null : said, report: said }, WV: {}, '-': {} }[r.entry];
+  return { ...r, expect: { ...r.expect, told: { record: said, stderr: said, ...inside } } };
+};
 const F: Row[] = [
   row('F1', 'WV', 'ps exit 1: 外側', WV, 'R1 readPsBounded。PATH の偽の ps', wvHold(PS_EXIT)),
   row('F2', 'MP', 'ps exit 1: 外側', MP, 'R1 readPsBounded。PATH の偽の ps', outer(PS_EXIT)),
@@ -305,7 +323,7 @@ const F: Row[] = [
     mp: { exit: 0, steps: BOTH, merges: [4263], outerReads: 1, stepReads: 2 }, mt: { steps: BOTH, precheckResult: 'ok', reachedPush: true, outerReads: 1, stepReads: 2 }, wv: { exit: 0, verifies: 1, outerReads: 1 },
   }, 'green'),
   row('F45', 'MP', '対照: 錠が空いていれば取れて段が走る', TAKE, 'R3 acquireMachineLockSync。故障なし', { exit: 0, steps: BOTH, releases: ['released', 'released'], heavyFree: true }, 'green'),
-];
+].map((r) => (r.title.startsWith('ps ') ? toldEverywhere(r) : r));
 
 // ------------------------------------------------------------------ the wiring (design §12)
 
@@ -314,14 +332,15 @@ export const BUDGETS: Readonly<Record<Tool, number>> = { 'merge-pr': 120_000, 'm
 /** What each entry gives its `main`, and what the precheck inside merge-pr and merge-train cannot do without: each is taken out once (W1 to W5). */
 const WAITS = ['resourceBudgetMs', 'waitHeavy', 'waitHeavyStep'];
 export const ENTRY_KEYS: Readonly<Record<Tool, readonly string[]>> = { 'merge-pr': WAITS, 'merge-train': WAITS, 'wait-verify': WAITS.slice(0, 2) };
-export const INNER_KEYS: readonly string[] = ['waitHeavy', 'acquireHeavyLock', 'expectHead', 'onHeld', 'lockNarrowTests'];
+export const INNER_KEYS: readonly string[] = ['waitHeavy', 'acquireHeavyLock', 'expectHead', 'onHeld', 'lockNarrowTests', 'holdAllHeavy', 'budget'];
+/** Given as `resourceBudgetMs`, each is refused before anything is done. */
+export const NO_BUDGETS: readonly unknown[] = [Infinity, NaN, 0, -1, 1.5, null, '120000'];
 const MAY_MISS_BOTH = {
-  holdAllHeavy: '予算の印そのもの。落とすと、残りの鍵の確かめが止まり、最初の保留の後に build の段が走り出し、記録に held= が付かない。それでも保留の段が残るので、失敗が無ければ exit 3 のままで ok にならない。落とす行は作らず、S25 と M25 が受ける',
   run: '無ければ本物の spawnSync で同じ段を流す。待ち・錠・HEAD の照らしは残るので、保留が成功に変わらない',
   now: '無ければ本物の時計。記録の時刻と秒だけに使い、待ちの長さは予算の時計が決める',
   log: '無ければ console.log。出る場所だけが変わる',
   error: '無ければ console.error。出る場所だけが変わる',
-  home: '無ければ os.homedir()。錠の場所は組む時に acquireHeavyLock へ結んであり、残る使い道は環境の指紋だけ。指紋が違えば前の ok を使い回さず走り直す。本物の home へ行くので、落とす行は作らない',
+  home: '本番の入口は home を渡さないので、落としても同じ。渡す呼び出しで落とすと、別の環境で取った ok を使い回しうる（X20）',
 };
 /** What it can do without, and why the tool does not go on where it should have stopped. */
 export const MAY_MISS: Readonly<Record<'merge-pr' | 'merge-train', Readonly<Record<string, string>>>> = {
@@ -363,10 +382,10 @@ const W: Row[] = [
   row('W6', '-', '渡す鍵は、落とす鍵と落としてよい鍵の和とちょうど同じ', 'resource-budget.mjs:entryWaits', 'R16 guard。実物の返りと、中の precheck が受け取った鍵', {
     entries: Object.values(ENTRY_KEYS).map((keys) => [...keys].sort()), mp: innerKeys('merge-pr'), mt: innerKeys('merge-train'),
   }),
-  row('W7', '-', 'precheck の main が deps から読む名は 14', PRE, 'R16 guard。写しで丸ごと渡す・計算した名で読む・残りを取る', {
-    names: ['acquireHeavyLock', 'error', 'estimateRelatedTests', 'expectHead', 'findTestsNaming', 'holdAllHeavy', 'home', 'lockNarrowTests', 'log', 'now', 'onHeld', 'run', 'table', 'waitHeavy'],
+  row('W7', '-', 'precheck の main が deps から読む名は 15', PRE, 'R16 guard。写しで丸ごと渡す・計算した名で読む・残りを取る', {
+    names: ['acquireHeavyLock', 'budget', 'error', 'estimateRelatedTests', 'expectHead', 'findTestsNaming', 'holdAllHeavy', 'home', 'lockNarrowTests', 'log', 'now', 'onHeld', 'run', 'table', 'waitHeavy'],
     hidden: [], copies: [1, 1, 1],
-  }, 'green'),
+  }),
   row('W8', '-', '待ちの部品か precheck の main を使う入口は 5 つ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。scripts/ の全部を読む。対照は一時の場所の、待ちを使う入口 1 つと使わない入口 1 つ', {
     placed: ['new-entry.mjs'],
     files: ['heavy-runs', 'merge-pr', 'merge-train', 'precheck', 'wait-verify'].map((name) => `orchestrate/${name}.mjs`),
@@ -379,6 +398,11 @@ const W: Row[] = [
   row('W11a', 'MP', '外側の照らしの後に HEAD が動く: 中の precheck が止める', PRE, MOVED, { ...NOT_ON, exit: 1, saidHead: true }, 'green'),
   row('W11b', 'MT', 'W11a と同じ', PRE, MOVED, { ...NOT_ON, exit: 1, saidHead: true }, 'green'),
   ...eachKey('W12', Object.keys(BUDGETS), (id, tool) => row(id, '-', `${tool} の予算の値`, 'resource-budget.mjs:entryWaits', 'R10 grant。実物の返り', { ms: BUDGETS[tool as Tool] })),
+  ...eachKey('W13', Object.keys(BUDGETS), (id, tool) => row(id, (['MP', 'MT', 'WV'] as const)[Object.keys(BUDGETS).indexOf(tool)], '予算の値が不正: 何も始めずに止まる', 'resource-budget.mjs:budgetProblem', 'R10 grant。main へ値を渡す', {
+    seen: NO_BUDGETS.map(() => ({ exit: 1, touched: [], reads: 0, records: false, locks: [], said: true })),
+  })),
+  row('W14a', 'MP', '中の precheck の holdAllHeavy が false: 鍵の名を言って止まる', PRE, TAKEN_OUT_INSIDE, { ...NOT_ON, exit: 1, saidKey: true }),
+  row('W14b', 'MT', 'W14a と同じ', PRE, TAKEN_OUT_INSIDE, { ...NOT_ON, exit: 1, saidKey: true }),
 ];
 
 export const ROWS: readonly Row[] = [...G, ...S, ...X, ...F, ...W];
@@ -436,17 +460,23 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M24b', 'merge-train の呼び手から expectHead を外す', MT, 'R7 rev-parse', 'W6 W11b'),
   m('M24c', 'merge-pr が expectHead に、その場で読み直した HEAD を渡す', MP, 'R7 rev-parse', 'W11a'),
   m('M24d', 'merge-train が expectHead に、その場で読み直した HEAD を渡す', MT, 'R7 rev-parse', 'W11b'),
-  m('M25', '組む関数から holdAllHeavy を外す', 'precheck.mjs:budgetedPrecheckDeps', 'R13 precheck の答え', 'S25 W6'),
+  m('M25', '組む関数から holdAllHeavy を外す', 'precheck.mjs:budgetedPrecheckDeps', 'R13 precheck の答え', 'S25 S28 S29 W4g W5g W6 W9a W9b W11a W11b'),
   m('M26a', '段の待ちの precheckPeers を true にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W9a W9b'),
   m('M26b', '段の待ちの precheckPeers を渡さない', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W9a W9b'),
   m('M27', 'waitHeavyStep を外側の待ちに替える', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W9a W9b'),
-  m('M28', 'precheck の main の、鍵が揃っているかの確かめを外す', PRE, 'R13 precheck の答え', 'W4a W4b W4c W4d W4e W5a W5b W5c W5d W5e'),
+  m('M28', 'precheck の main の、鍵が揃っているかの確かめを外す', PRE, 'R13 precheck の答え', 'W4a W4b W4c W4d W4e W4f W4g W5a W5b W5c W5d W5e W5f W5g W14a W14b'),
   m('M29', 'merge-pr・merge-train の waitHeavyStep を waitHeavy で代える', MP, 'R11 askWait', 'W1c W2c'),
   m('M30', '予算なしで呼ばれた待ちが断らない', 'resource-budget.mjs:waitWithin', 'R11 askWait', 'W1a W2a W3a'),
   m('M31', 'merge-pr の入口が entryWaits の返りを main に渡さない', MP, 'R16 guard', 'X15'),
   m('M32a', 'merge-pr だけ、外側の待ちの precheckPeers を false にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W10a'),
   m('M32b', 'merge-train だけ、外側の待ちの precheckPeers を false にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W10b'),
   m('M32c', 'wait-verify だけ、外側の待ちの precheckPeers を false にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W10c'),
+  m('M33', '予算の値の確かめを外す', 'resource-budget.mjs:budgetProblem', 'R10 grant', 'W13a W13b W13c'),
+  m('M34', 'precheck の必須の確かめから holdAllHeavy と budget を外す', PRE, 'R13 precheck の答え', 'W4f W4g W5f W5g W14a W14b'),
+  m('M35', 'CI に任せる判定を、保留の判定より先に戻す', PRE, 'R13 precheck の答え', 'S28 S29'),
+  m('M36', 'precheck の記録からだけ point を落とす', PRE, 'R13 precheck の答え', 'F4 F5 F9 F10 S25 S26 S27 S28 S29'),
+  m('M37', 'wait-verify の案内が原因を見ない', 'wait-verify.mjs:recordHeld', 'R11 askWait', 'X19'),
+  m('M38', 'merge-train の報告の reason から原因を落とす', MT, 'R13 precheck の答え', 'F3 F5 F8 F10 S24 S29'),
 ];
 
 /** The reds of a mutation outside this table: the names of the tests in heavy-runs-4631.test.ts. */
@@ -458,8 +488,8 @@ export const OUTSIDE_REDS: Readonly<Record<string, readonly string[]>> = {
 };
 
 /** The sizes the design counts (§4-6, §12). */
-export const COUNTS = { G: 42, S: 27, X: 36, F: 19, W: 31, A: 5, M: 49 };
-/** Of the 49 mutations, the ones expected to stay green. */
+export const COUNTS = { G: 42, S: 29, X: 38, F: 19, W: 40, A: 5, M: 55 };
+/** Of the 55 mutations, the ones expected to stay green. */
 export const EQUIVALENT_MUTATIONS = ['M14b'];
-export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X18', 'F36', 'F43', 'F45',
-  'W7', 'W8', 'W9a', 'W9b', 'W10a', 'W10b', 'W10c', 'W11a', 'W11b'];
+export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X18', 'X20', 'F36', 'F43', 'F45',
+  'W8', 'W9a', 'W9b', 'W10a', 'W10b', 'W10c', 'W11a', 'W11b'];

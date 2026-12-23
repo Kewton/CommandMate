@@ -39,7 +39,7 @@ import { readPsReal, waitForNoHeavy } from '../../../../scripts/orchestrate/heav
 import { acquireMachineLockSync, lockPathOf, queueDirOf, sleepSync, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import {
   COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, WAIT_FIRST, heldOf, unconfirmedOf,
-  BUDGETS, ENTRY_KEYS, INNER_KEYS, MAY_MISS, NOT_GIVEN, OUTSIDE_REDS, WAIT_VALUES, eachKey, type Tool,
+  BUDGETS, ENTRY_KEYS, INNER_KEYS, MAY_MISS, NO_BUDGETS, NOT_GIVEN, OUTSIDE_REDS, WAIT_VALUES, eachKey, type Tool,
 } from './resource-budget-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -126,6 +126,8 @@ interface Knobs {
   /** A key taken out of what the entry gives its `main`; of what merge-pr / merge-train give their precheck. */
   drop?: string;
   dropInner?: string;
+  /** What the precheck gets under `dropInner` instead of nothing. */
+  innerAs?: unknown;
 }
 
 const HEAVY = 'cpu.heavy';
@@ -358,7 +360,7 @@ beforeEach(() => {
     'esac',
     '',
   ].join('\n'), { mode: 0o755 });
-  for (const name of ['PATH', 'CM_VERIFY_LOCK_ROOT', 'CM_HEAVY_RUNS_NO_WAIT']) savedEnv[name] = process.env[name];
+  for (const name of ['HOME', 'PATH', 'CM_VERIFY_LOCK_ROOT', 'CM_HEAVY_RUNS_NO_WAIT']) savedEnv[name] = process.env[name];
   process.env.PATH = `${bin}${path.delimiter}${process.env.PATH ?? ''}`;
   process.env.CM_VERIFY_LOCK_ROOT = heavyRoot;
   delete process.env.CM_HEAVY_RUNS_NO_WAIT;
@@ -453,6 +455,9 @@ function heldObs(rig: Rig, exitText: string, precheckNote: string, holder: numbe
   };
 }
 
+/** The cause as each place tells it; null: not told there. */
+const toldOf = (places: Record<string, string>): Obs => Object.fromEntries(Object.entries(places).map(([place, text]) => [place, /point=\S+ errno=[\w-]+/.exec(text)?.[0] ?? null]));
+
 /** What the hold's message says to do before the tool is run again: the wait first, then the same call. */
 function hintObs(rig: Rig): Obs {
   const line = [...rig.errors, ...rig.logs].find((text) => text.includes('again with the same arguments')) ?? '';
@@ -463,11 +468,11 @@ function hintObs(rig: Rig): Obs {
 /** The real precheck with what merge-pr or merge-train gave it, less the key the row takes out. */
 const innerPrecheck = (rig: Rig) => (argv: string[], deps: Obs) => {
   rig.inner = Object.keys(deps).filter((key) => deps[key] !== undefined).sort();
-  return precheckMain(argv, { ...deps, ...(rig.knobs.dropInner ? { [rig.knobs.dropInner]: undefined } : {}) } as unknown as Parameters<typeof precheckMain>[1]);
+  return precheckMain(argv, { ...deps, ...(rig.knobs.dropInner ? { [rig.knobs.dropInner]: rig.knobs.innerAs } : {}) } as unknown as Parameters<typeof precheckMain>[1]);
 };
 const innerObs = (rig: Rig): Obs => ({
   inner: rig.inner,
-  saidKey: rig.errors.some((line) => line.startsWith('precheck ') && new RegExp(`\\b${rig.knobs.dropInner}\\b`).test(line)),
+  saidKey: rig.errors.some((line) => line.startsWith('precheck ') && new RegExp(`did not give [^—]*\\b${rig.knobs.dropInner}\\b`).test(line)),
   saidHead: rig.errors.some((line) => /HEAD is \w+, not \w+ the caller decided on/.test(line)),
 });
 
@@ -503,10 +508,14 @@ interface EntryKnobs extends Knobs {
   movedAfterLook?: boolean;
   holder?: number;
   rebuild?: boolean;
+  home?: string;
+  /** The `tests` step names 50 files: --heavy-to-ci leaves it to CI. */
+  wideTests?: boolean;
 }
 interface Unit { issue: number; pr: number; merged?: boolean }
 const UNITS: Unit[] = [{ issue: 4245, pr: 4263 }];
 const ISSUES = '4243-4257';
+const WIDE = Array.from({ length: 50 }, (_, i) => `tests/unit/fixture/w${i}.test.ts`);
 
 function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, behind = false }: EntryKnobs = {}) {
   const runDir = path.join(tmp, 'runs', '2026-12-23');
@@ -584,9 +593,9 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, be
         mainSleeps.push(ms);
         rig.wall += ms;
       },
-      now: rig.now, log: rig.log, error: rig.error, home: tmp, repoDir: tmp,
+      now: rig.now, log: rig.log, error: rig.error, home: knobs.home ?? tmp, repoDir: tmp,
       lockRoot: path.join(tmp, 'locks', 'merge'),
-      findTestsNaming: () => [],
+      findTestsNaming: () => (knobs.wideTests ? WIDE : []),
       estimateRelatedTests: () => 0,
       runPrecheck: innerPrecheck(rig),
       ...rig.entry,
@@ -605,7 +614,7 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, be
     const precheck = precheckObs(runDir, ISSUES);
     const obs: Obs = {
       exit, steps: ran, merges, ...waits, ...precheck.obs, ...heldObs(rig, exitText, precheck.note, knobs.holder ?? null),
-      hint: hintObs(rig), ...innerObs(rig),
+      hint: hintObs(rig), ...innerObs(rig), told: toldOf({ record: exitText, stderr: rig.errors.join('\n'), precheck: precheck.note }),
       pushes: wts.reduce((n, w) => n + w.fake.gitCalls('push').length, 0),
       retrySleeps: mainSleeps.filter((ms) => ms >= 60_000).length,
       attempts: queue.filter((r) => r.issue === stopped?.issue && r.note.startsWith('state=running')).length,
@@ -685,6 +694,7 @@ function mt(knobs: EntryKnobs = {}): Obs {
   g(repo, 'worktree', 'add', '-q', '-b', branch, wt, 'develop');
   write(wt, 'changelog.d/4401.md', '<!-- ### Added -->\n- **feat(x): y** (#4401): z\n');
   write(wt, 'scripts/fixture/m0.mjs', 'export const m = 1;\n');
+  if (knobs.wideTests) for (const file of WIDE) write(wt, file, 'export {};\n');
   g(wt, 'add', '-A');
   g(wt, 'commit', '-q', '-m', 'feat: #4401');
   g(wt, 'push', '-q', 'origin', branch);
@@ -777,9 +787,11 @@ function mt(knobs: EntryKnobs = {}): Obs {
   const waits = rig.waits();
   const trains = readRecords(runDir, issues).logRecords.filter((r: { stage: string }) => r.stage === 'train') as { note: string }[];
   const precheck = precheckObs(path.join(runDir, 'train'), issues);
+  const report = rig.errors.map((line) => /^ {2}report: (.+)$/m.exec(line)?.[1]).find(Boolean);
   return {
     exit, steps: ran, merges: [], pushes, ...waits, ...precheck.obs, ...heldObs(rig, note(trains.at(-1)?.note), precheck.note, knobs.holder ?? null),
     hint: hintObs(rig), ...innerObs(rig),
+    told: toldOf({ record: note(trains.at(-1)?.note), stderr: rig.errors.join('\n'), precheck: precheck.note, report: report ? note(JSON.parse(fs.readFileSync(report, 'utf8')).reason) : '' }),
     trains: new Set(trains.map((r) => /train=(\S+)/.exec(r.note)?.[1])).size,
     reachedPush: looked.size > 0,
     lockFree: rig.canTake(trainLockName('Kewton/CommandMate', 'develop'), path.join(tmp, 'locks', 'train')),
@@ -802,6 +814,7 @@ interface VerifyKnobs extends Knobs {
   flags?: string[];
   /** The run log cannot be written from the first wait on. */
   sealLog?: boolean;
+  outerWait?: () => unknown;
 }
 
 function wv(knobs: VerifyKnobs = {}): Obs {
@@ -862,7 +875,7 @@ function wv(knobs: VerifyKnobs = {}): Obs {
     },
     now: rig.now, log: rig.log, error: rig.error, home: tmp,
     ...rig.entry,
-    waitHeavy: rig.outer,
+    waitHeavy: knobs.outerWait ?? rig.outer,
     ...rig.budgetDeps,
     ...rig.absent,
   } as unknown as Parameters<typeof waitVerifyMain>[1]);
@@ -872,7 +885,10 @@ function wv(knobs: VerifyKnobs = {}): Obs {
   const records = (readRecords(runDir, '4934').records as { stage: string; result: string; note?: string }[]).slice(before).filter((r) => r.stage === 'verify');
   const text = note(records.at(-1)?.note);
   const held = unconfirmedOf(text);
+  const said = rig.errors.find((line) => line.includes('on hold, unconfirmed: ')) ?? '';
+  const [ps, again] = ['`ps -axo', '--reverify --task'].map((words) => said.indexOf(words));
   return {
+    told: toldOf({ record: text, stderr: said }), hint: { fault: said.includes('a fault in the tool'), psFirst: ps >= 0 && ps < again, again: again >= 0, byHand: said.includes('find the task by hand') },
     exit, verifies, ...waits, records: records.length, result: records.at(-1)?.result ?? null, held, waited: held?.waitedSec ?? null, task: held?.task ?? null,
     note: text,
     verdictUsed: /\bexit=\d+\(/.test(text),
@@ -1010,6 +1026,39 @@ const noPeersOption = (text: string): boolean => {
   return calls.length > 0 && calls.every((c) => !c[1].includes('precheckPeers'));
 };
 
+/** What a `main` given `ms` as its budget did before it stopped. */
+function refused(tool: Tool, ms: unknown): Obs {
+  const rig = makeRig({}, tool);
+  const touched: string[] = [];
+  const seam = (name: string, answer: unknown) => () => {
+    touched.push(name);
+    return answer;
+  };
+  const runDir = path.join(tmp, 'runs', tool);
+  const [main, own] = ({
+    'merge-pr': [mergePrMain, ['--issue', '4245', '--worktree', tmp]], 'merge-train': [mergeTrainMain, ['--queue', '4401']],
+    'wait-verify': [waitVerifyMain, ['--issue', '4934', '--wt', 'wt-1', '--worktree', tmp, '--instance', 'claude']],
+  } as unknown as Record<Tool, [(argv: string[], deps: Obs) => number, string[]]>)[tool];
+  const exit = main(['--run-dir', runDir, '--issues', '4243-4934', ...own], {
+    run: seam('run', { status: 1, stdout: '', stderr: 'no' }), spawnToLog: seam('spawn', 1), resolveTarget: seam('resolve', { error: 'no' }), runPrecheck: seam('precheck', 1),
+    sleep: rig.sleep, now: rig.now, log: rig.log, error: rig.error, home: tmp, tmpdir: tmp, repoDir: tmp, ...rig.entry, waitHeavy: seam('wait', undefined), resourceBudgetMs: ms,
+  });
+  return { exit, touched, reads: rig.reads.length, records: fs.existsSync(runDir), locks: fs.readdirSync(heavyRoot), said: rig.errors.some((line) => line.includes('resourceBudgetMs')) };
+}
+
+/** An ok precheck taken in one home, and merge-pr called with another; the default home is the first. */
+function otherHome(dropInner?: string): Obs {
+  const [first, second] = ['home-1', 'home-2'].map((name) => path.join(tmp, name));
+  for (const home of [first, second]) write(home, '.claude/settings.json', JSON.stringify({ model: home }));
+  process.env.HOME = first;
+  if (os.homedir() !== first) throw new Error('the default home is not the temporary one');
+  const { wts: [{ wt, fake }], runDir, call } = mpWorld();
+  precheckMain(['--run-dir', runDir, '--issues', ISSUES, '--issue', '4245', '--worktree', wt], {
+    run: fake.run, home: first, log: () => {}, error: () => {}, findTestsNaming: () => [], estimateRelatedTests: () => 0,
+  } as unknown as Parameters<typeof precheckMain>[1]);
+  return call({ home: second, dropInner }).obs;
+}
+
 /** No success of any kind: neither the exit code nor a record. */
 const judged = (obs: Obs): Obs => ({ ...obs, passed: obs.exit === 0, okRecorded: obs.result === 'ok' || obs.precheckResult === 'ok' });
 const played = (id: string, keys: readonly string[], scene: (key: string) => Obs) => Object.fromEntries(eachKey(id, keys, (row, key) => [row, () => scene(key)] as const));
@@ -1144,6 +1193,8 @@ const SCENES: Record<string, Scene> = {
   S25: unwritable(mp, { build: true }),
   S26: unwritable(mp, { eslintFails: true }),
   S27: unwritable(mt, { eslintFails: true }),
+  S28: unwritable(mp, { behind: true, wideTests: true }),
+  S29: unwritable(mt, { wideTests: true }),
 
   X1: () => {
     const rig = makeRig();
@@ -1316,6 +1367,11 @@ const SCENES: Record<string, Scene> = {
     // Before S1b the answer had no `state`: not timed out was free.
     return { free: answer.state === undefined ? answer.timedOut === false : answer.state === 'free', waitedSec: answer.waitedMs / 1000, reads: at.reads };
   },
+  X19: () => parts({
+    answer: () => wv({ outerWait: () => undefined }), exit: () => wv(NO_PS), timeout: () => wv(HANGING), deadline: () => wv(BUSY_PS),
+    unknown: () => wv({ ...NO_PS, task: null }), unknownAnswer: () => wv({ outerWait: () => undefined, task: null }),
+  }),
+  X20: () => parts({ kept: () => otherHome(), dropped: () => otherHome('home') }),
 
   F1: () => wv(NO_PS),
   F2: () => mp(NO_PS),
@@ -1362,6 +1418,8 @@ const SCENES: Record<string, Scene> = {
   W10c: () => wv({ ps: when('outer', 'precheck') }),
   ...both('W11', { movedAfterLook: true }),
   ...played('W12', Object.keys(BUDGETS), (tool) => ({ ms: entryWaitsOf(tool as Tool).resourceBudgetMs })),
+  ...played('W13', Object.keys(BUDGETS), (tool) => ({ seen: NO_BUDGETS.map((ms) => refused(tool as Tool, ms)) })),
+  ...both('W14', { dropInner: 'holdAllHeavy', innerAs: false }),
 };
 
 // ------------------------------------------------------------------ the table
