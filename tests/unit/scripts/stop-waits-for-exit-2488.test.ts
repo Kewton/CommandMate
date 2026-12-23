@@ -58,7 +58,7 @@ import {
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
-import { fenceSandbox, fixtureOf } from './stop-owner-4919-helpers';
+import { fenceSandbox, fixtureOf, stillThere, type Fixture } from './stop-owner-4919-helpers';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 
@@ -151,8 +151,8 @@ let fixtureDir: string;
 let orphanCwd: string | undefined;
 let launched = 0;
 
-/** Orphans this file started, by PID; killed outright in afterAll. */
-const orphanPids: number[] = [];
+/** Orphans this file started; killed outright in afterAll. */
+const orphans: Fixture[] = [];
 /** Children this file started; killed outright in afterAll. */
 const children: ChildProcess[] = [];
 
@@ -188,8 +188,19 @@ function launchOrphan(args: string[]): { pid: number; out: string } {
   assertSubprocessCompleted(result, 'launch.sh');
   const pid = Number(result.stdout.trim());
   expect(Number.isInteger(pid) && pid > 0, `launch.sh printed "${result.stdout}"`).toBe(true);
-  orphanPids.push(pid);
+  orphans.push(fixtureOf(pid));
   return { pid, out };
+}
+
+/** The clean-up of the orphans: afterAll calls it, and so does the test of what it may reach. */
+function endOrphans(): void {
+  for (const { pid } of orphans.splice(0)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // already gone, which is what most of these tests assert
+    }
+  }
 }
 
 /**
@@ -315,7 +326,7 @@ type EnvOverride = Record<string, string | undefined>;
  */
 function runScript(sandbox: string, command: string, env: EnvOverride) {
   const fence = fenceSandbox(sandbox);
-  const fenced = fence.env(env.CM_PORT, orphanPids.map(fixtureOf));
+  const fenced = fence.env(env.CM_PORT, orphans.map(({ pid }) => fixtureOf(pid)));
   const result = spawnSync('bash', ['-c', command], {
     cwd: sandbox,
     encoding: 'utf8',
@@ -357,13 +368,7 @@ beforeAll(() => {
 
 afterAll(async () => {
   for (const child of children.splice(0)) child.kill('SIGKILL');
-  for (const pid of orphanPids.splice(0)) {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // already gone, which is what most of these tests assert
-    }
-  }
+  endOrphans();
   await sleep(200);
   removeTempDir(fixtureDir);
 });
@@ -563,7 +568,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(result.stdout).toContain('✓ Server started successfully');
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphanPids.push(startedPid);
+    orphans.push(fixtureOf(startedPid));
     expect(alive(startedPid)).toBe(true);
   });
 
@@ -611,7 +616,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(alive(npmLike.pid)).toBe(false);
 
     const startedPid = Number(fs.readFileSync(pidFileOf(sandbox), 'utf8').trim());
-    orphanPids.push(startedPid);
+    orphans.push(fixtureOf(startedPid));
     expect(alive(startedPid)).toBe(true);
 
     // #2473 again: the connected client went through both halves untouched.
@@ -640,14 +645,44 @@ describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
 
   it.each(['stop.sh', 'stop-server.sh'])('%s: a signal to a process that is not on the list is not sent, and is red', async (script) => {
     const server = await startSlowListener(0);
-    const listed = orphanPids.splice(0);
+    const listed = orphans.splice(0);
     try {
       expect(() =>
         runScript(sandbox, `bash scripts/${script}`, { CM_PORT: String(server.port), CM_STOP_GRACE_SECONDS: '1' })
       ).toThrow(/not the test's/);
       expect(alive(server.pid)).toBe(true);
     } finally {
-      orphanPids.push(...listed);
+      orphans.push(...listed);
+    }
+  });
+
+  it('Issue #4947: a number that was used again is neither on the list nor reached by the clean-up', async () => {
+    // It runs for 1.5 seconds, so what comes after it began in another second, which is all that `ps` tells.
+    const ended = launchOrphan(['0', 'nolisten', '1500']);
+    const entry = orphans.find(({ pid }) => pid === ended.pid);
+    if (!entry) throw new Error('the orphan was not noted');
+    await until(() => !stillThere(entry));
+    expect(stillThere(entry)).toBe(false);
+
+    // The process that got the number next, played by a child of this test: no number is waited for.
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    entry.pid = next.pid;
+    try {
+      const port = String(await freePort());
+      expect(() => runScript(sandbox, `kill ${next.pid}`, { CM_PORT: port })).toThrow(/not the test's/);
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${next.pid} `, 'm'));
+
+      endOrphans();
+      await sleep(200);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      // Off the list while the number is still its own: afterAll must not meet it there once it was collected.
+      if (orphans.includes(entry)) orphans.splice(orphans.indexOf(entry), 1);
+      next.kill('SIGKILL');
     }
   });
 });
