@@ -30,7 +30,8 @@
  *      so a rerun after a crash does not re-run it again), once its run has finished:
  *      GitHub refuses a run still going, and an early failure is always inside one (#4162).
  *      That wait is under --ci-timeout, and a base or PR head that moves during it stops
- *      the run; every check is `pass` or `skipping` and LAST_REQUIRED_CHECKS have registered
+ *      the run; a `skipping` check is not a passed one (#4926): it stops the run at once, without the
+ *      re-run, which would skip it again; every check is `pass` and LAST_REQUIRED_CHECKS have registered
  *      (`gh pr checks` lists only what has registered). This is the default of every call, a
  *      `--queue` entry included; `--last` is accepted and changes nothing, and there is no form
  *      that waits for less (#4666, docs/orchestrate/ci-merge.md 6-2). --register-timeout bounds the time until this
@@ -176,8 +177,13 @@ export const LAST_REQUIRED_CHECKS = [
   BUILD_CHECK,
   'Security Audit',
 ];
-/** `bucket` values that settle a check without failing it. */
-const SETTLED_OK = ['pass', 'skipping'];
+/**
+ * The checks that may be `skipping` and still count as passed, by name (#4926). None today: the only
+ * `if` on a job of ci-pr.yml is the aggregates' `always()`, so a skipped check is one that did not
+ * run. A job given a condition later is named here (docs/orchestrate/ci-merge.md 6-2).
+ */
+const MAY_SKIP = [];
+export const SKIP_NOT_PASSED = 'skip は合格に数えない';
 
 /** The squash commit's subject: the PR title ending in `(#<PR>)`, once. */
 export function squashSubject(title, number) {
@@ -187,7 +193,8 @@ export function squashSubject(title, number) {
 }
 
 /**
- * 6-3 over `gh pr checks --json name,bucket,link`.
+ * 6-3 over `gh pr checks --json name,bucket,link`. A check that was skipped is among `failed`
+ * unless MAY_SKIP names it: waiting does not change it (#4926).
  *
  * @param {{ name: string, bucket: string, link?: string }[]} checks
  * @param {{ needBuild: boolean, needUnit: boolean, last: boolean, required?: string[] }} need
@@ -197,19 +204,25 @@ export function judgeChecks(checks, { needBuild, needUnit, last, required = [] }
   const counts = {};
   for (const check of checks) counts[check.bucket] = (counts[check.bucket] ?? 0) + 1;
   const summary = Object.entries(counts).map(([bucket, n]) => `${bucket}:${n}`).join(',') || 'none';
-  const failed = checks.filter((check) => check.bucket === 'fail' || check.bucket === 'cancel');
+  const settledOk = (check) => check.bucket === 'pass' || (check.bucket === 'skipping' && MAY_SKIP.includes(check.name));
+  const failed = checks.filter((check) => ['fail', 'cancel', 'skipping'].includes(check.bucket) && !settledOk(check));
   if (failed.length > 0) return { state: 'fail', failed, waiting: [], summary };
   if (checks.length === 0) return { state: 'pending', failed, waiting: ['(no checks yet)'], summary };
   const waiting = [];
   const passed = (name) => checks.some((check) => check.name === name && check.bucket === 'pass');
   if (last) {
-    waiting.push(...checks.filter((check) => !SETTLED_OK.includes(check.bucket)).map((check) => check.name));
+    waiting.push(...checks.filter((check) => !settledOk(check)).map((check) => check.name));
     waiting.push(...required.filter((name) => !checks.some((check) => check.name === name)).map((name) => `${name} (not registered)`));
   } else {
     if (needBuild && !passed(BUILD_CHECK)) waiting.push(BUILD_CHECK);
     if (needUnit && !passed(UNIT_CHECK)) waiting.push(UNIT_CHECK);
   }
   return { state: waiting.length > 0 ? 'pending' : 'ok', failed, waiting, summary };
+}
+
+/** Of judgeChecks' `failed`, the skipped ones: a re-run skips them again, so none is sent for them (#4926). */
+export function skippedOf(failed) {
+  return failed.filter((check) => check.bucket === 'skipping');
 }
 
 /** Workflow run ids in the checks' links (`…/actions/runs/<id>/job/<id>`). */
@@ -837,6 +850,12 @@ export function mergeOne(o, deps) {
         rerunWait = [];
         if (verdict.state === 'fail') {
           const names = verdict.failed.map((check) => `${check.name}:${check.bucket}`).join(',');
+          const skipped = skippedOf(verdict.failed);
+          if (skipped.length > 0) {
+            record('ci', 'fail', head, `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}`, workHead);
+            error(`merge #${issue}: not merged — ${names} (6-3); ${SKIP_NOT_PASSED}: ${skipped.map((check) => check.name).join(', ')}`);
+            return 1;
+          }
           const ids = runIdsOf(verdict.failed);
           if (rerun || ids.length === 0) {
             record('ci', 'fail', head, `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}`, workHead);

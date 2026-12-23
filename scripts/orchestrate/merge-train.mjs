@@ -48,7 +48,9 @@ import {
   DEFAULT_POLL_SEC,
   DEFAULT_REGISTER_TIMEOUT_SEC,
   LAST_REQUIRED_CHECKS,
+  SKIP_NOT_PASSED,
   judgeChecks,
+  skippedOf,
   mergeLockName,
   mergeLockRoot,
   parseQueue,
@@ -314,7 +316,8 @@ export function collectCiEvidence(run, { repo, sha, ref, workflow, minAttempt = 
 /**
  * The verdict on read evidence: the run's jobs under `judgeChecks(…, { last: true, required })` (the
  * required names must be the run's own jobs), and every other check / status settled and not failed.
- * A run not `completed` is not green.
+ * A run not `completed` is not green. `ownFailed` is what a re-run of the run could change: empty when
+ * a check was skipped, which a re-run skips again (#4926).
  *
  * @returns {{ state: 'ok' | 'pending' | 'fail', failed: any[], ownFailed: any[], waiting: string[], summary: string }}
  */
@@ -324,7 +327,7 @@ export function judgeTrain(evidence, { required }) {
   const restVerdict = rest.length > 0 ? judgeChecks(rest, { needBuild: true, needUnit: true, last: true, required: [] }) : { state: 'ok', failed: [], waiting: [], summary: 'none' };
   const failed = [...own.failed, ...restVerdict.failed];
   const summary = `run:${own.summary} other:${restVerdict.summary}`;
-  if (failed.length > 0) return { state: 'fail', failed, ownFailed: own.failed, waiting: [], summary };
+  if (failed.length > 0) return { state: 'fail', failed, ownFailed: skippedOf(failed).length > 0 ? [] : own.failed, waiting: [], summary };
   const waiting = [...own.waiting, ...restVerdict.waiting];
   if (evidence.run.status !== 'completed') waiting.push(`(run ${evidence.run.id} ${evidence.run.status || 'not completed'})`);
   return { state: waiting.length > 0 ? 'pending' : 'ok', failed, ownFailed: [], waiting, summary };
@@ -551,7 +554,8 @@ export function classifyEntries(o, deps) {
     if (checks === null) throw new TrainStop(1, `gh pr checks ${pr.number} failed: ${(checksOut.stderr || checksOut.stdout).trim()}`);
     const ci = judgeChecks(checks, { needBuild: true, needUnit: true, last: true, required: o.required });
     if (ci.state !== 'ok') {
-      drop(`pr-ci=${ci.state}`);
+      const skipped = skippedOf(ci.failed);
+      drop(`pr-ci=${ci.state}${skipped.length > 0 ? ` (${SKIP_NOT_PASSED}: ${skipped.map((check) => check.name).join(', ')})` : ''}`);
       continue;
     }
     // C7
@@ -1062,7 +1066,9 @@ function oneTrain(o, deps) {
           const onlyOthers = verdict.ownFailed.length === 0;
           if (rerunFrom !== null || onlyOthers) {
             trainLine('fail', 'red', id, `T=${T}`);
-            return finish('red', 1, `CI failed on ${T.slice(0, 7)} (PRs ${built.adopted.map((a) => `#${a.pr}`).join(', ')})${rerunFrom !== null ? ' after the re-run' : ''}`, { verified });
+            const skipped = skippedOf(verdict.failed);
+            const skipNote = skipped.length > 0 ? `; ${SKIP_NOT_PASSED}: ${skipped.map((c) => c.name).join(', ')}` : '';
+            return finish('red', 1, `CI failed on ${T.slice(0, 7)} (PRs ${built.adopted.map((a) => `#${a.pr}`).join(', ')})${rerunFrom !== null ? ' after the re-run' : ''}${skipNote}`, { verified });
           }
           if (ev.run.status === 'completed') {
             const before = ev.run.attempt;

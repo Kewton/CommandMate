@@ -5,8 +5,8 @@
  * job's `name`, once per combination of its matrix), and the rule is written out here as the
  * brief states it —
  *
- *   - a `fail` or `cancel` check: not merged (exit 1);
- *   - otherwise a check that is not `pass` / `skipping`, or a workflow check that has not
+ *   - a `fail`, `cancel` or `skipping` check: not merged (exit 1; a skip is not a pass, #4926);
+ *   - otherwise a check that is not `pass`, or a workflow check that has not
  *     registered: waited for, and not merged (exit 124 at --ci-timeout);
  *   - otherwise merged (exit 0), and the `ci` record says `last=all-pass`.
  *
@@ -80,10 +80,10 @@ export function checksOf(state: CheckState): PlainCheck[] {
 /** The answer for a row. Only the check state decides it. */
 export function defaultWaitsAllOracle(row: Record<string, unknown>): MergeOutcome {
   const checks = checksOf(row.checks as CheckState);
-  if (checks.some((check) => check.bucket === 'fail' || check.bucket === 'cancel')) {
+  if (checks.some((check) => ['fail', 'cancel', 'skipping'].includes(check.bucket))) {
     return { merged: false, exit: 1, waiting: [], ciLast: null };
   }
-  const unsettled = checks.filter((check) => check.bucket !== 'pass' && check.bucket !== 'skipping').map((check) => check.name);
+  const unsettled = checks.filter((check) => check.bucket !== 'pass').map((check) => check.name);
   const unregistered = workflowCheckNames()
     .filter((name) => !checks.some((check) => check.name === name))
     .map((name) => `${name} (not registered)`);
