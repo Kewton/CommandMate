@@ -17,6 +17,9 @@
  * answer may take 20 s for real, whatever cap the tool gave it (the cap is noted, and judged by `capsOk`);
  * one that is to hang is killed at the tool's own cap, 1 s or less.
  *
+ * The waits are the ones the entries give (`entryWaits`, with a fake `error` and `sleep`), and the precheck
+ * inside gets what merge-pr and merge-train gave it. A row changes the budget's number, or takes one key out.
+ *
  * @vitest-environment node
  */
 
@@ -26,6 +29,7 @@ import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from 'node:child_process';
 import ts from 'typescript';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { walkTree } from '../../../helpers/tolerant-walk';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import * as precheckModule from '../../../../scripts/orchestrate/precheck.mjs';
 import { LAST_REQUIRED_CHECKS, main as mergePrMain, mergeLockName } from '../../../../scripts/orchestrate/merge-pr.mjs';
@@ -35,6 +39,7 @@ import { readPsReal, waitForNoHeavy } from '../../../../scripts/orchestrate/heav
 import { acquireMachineLockSync, lockPathOf, queueDirOf, sleepSync, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import {
   COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, WAIT_FIRST, heldOf, unconfirmedOf,
+  BUDGETS, ENTRY_KEYS, INNER_KEYS, OUTSIDE_REDS, eachKey, type Tool,
 } from './resource-budget-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -70,7 +75,9 @@ interface WaitAnswer { state?: string; point?: string; errno?: string }
 interface BudgetModule {
   makeResourceBudget: (totalMs: number, timers?: Timers) => Budget;
   budgetedWait: (o: Record<string, unknown>) => WaitAnswer;
-  budgetedOuterWait: (o: Record<string, unknown>) => (budget: unknown) => WaitAnswer;
+  entryWaits?: (tool: string, seams?: Record<string, unknown>) => Obs;
+  /** Until `entryWaits` (the 9th version), as `realStepWaiter` below. */
+  budgetedOuterWait?: (o: Record<string, unknown>) => (budget: unknown) => WaitAnswer;
   budgetedAcquire: (o: Record<string, unknown>) => Lock;
 }
 const ORCH = path.resolve(__dirname, '../../../../scripts/orchestrate');
@@ -84,16 +91,21 @@ const product = (): BudgetModule => {
   if (!budgetModule) throw new Error('scripts/orchestrate/resource-budget.mjs does not exist');
   return budgetModule;
 };
+const entryWaitsOf = (tool: Tool, seams?: Record<string, unknown>): Obs => {
+  const { entryWaits } = product();
+  if (!entryWaits) throw new Error('scripts/orchestrate/resource-budget.mjs entryWaits does not exist');
+  return entryWaits(tool, seams);
+};
 const { main: precheckMain, parseNote } = precheckModule;
 const steps = precheckModule as unknown as {
-  realStepWaiter: (label: string, seams: Record<string, unknown>) => (limit: unknown) => unknown;
+  realStepWaiter?: (label: string, seams: Record<string, unknown>) => (limit: unknown) => unknown;
   stepHeavyWaiter: (deps: Record<string, unknown>) => (timeoutMs: number) => unknown;
 };
 
 // ------------------------------------------------------------------ the rig of one row
 
 type Stage = 'before' | 'outer' | 'between' | 'step';
-type PsMode = 'idle' | 'busy' | 'fail' | 'hang' | 'real';
+type PsMode = 'idle' | 'busy' | 'precheck' | 'fail' | 'hang' | 'real';
 interface Read { stage: Stage; n: number; ms: unknown; left: number }
 interface Knobs {
   budgetMs?: number;
@@ -110,12 +122,15 @@ interface Knobs {
   handleWaitedMs?: number;
   etime?: PsMode;
   aroundEtime?: { before?: () => void; after?: () => void };
+  /** A key taken out of what the entry gives its `main`; of what merge-pr / merge-train give their precheck. */
+  drop?: string;
+  dropInner?: string;
 }
 
 const HEAVY = 'cpu.heavy';
 const T0 = Date.UTC(2026, 11, 23, 0, 0);
-const BUDGET_MS = 120_000;
-const VERIFY_BUDGET_MS = 480_000;
+const BUDGET_MS = BUDGETS['merge-pr'];
+const VERIFY_BUDGET_MS = BUDGETS['wait-verify'];
 /** What a fake `ps` that answers may really take on a crowded machine. */
 const PS_ANSWER_MS = 20_000;
 
@@ -130,9 +145,17 @@ interface Rig {
   releases: string[];
   errors: string[];
   logs: string[];
-  budgetDeps: { resourceBudgetMs: number; resourceTimers: Timers };
-  outer: (budget: unknown) => WaitAnswer | { waitedMs: number };
+  knobs: Knobs;
+  /** What the entry gives its `main`, and the key the row takes out of it. */
+  entry: Obs;
+  absent: Obs;
+  /** The keys the precheck inside was given; null: none was started. */
+  inner: string[] | null;
+  budgetDeps: { resourceBudgetMs: unknown; resourceTimers: Timers };
+  outer: (budget: unknown) => unknown;
   step: (limit: unknown) => unknown;
+  /** The step wait of a `main` without a budget (precheck.mjs stepHeavyWaiter). */
+  plainStep: (timeoutMs: number) => unknown;
   error: (line: string) => void;
   log: (line: string) => void;
   sleep: (ms: number) => void;
@@ -149,6 +172,8 @@ const current = (): Rig => {
   return running;
 };
 
+/** A fake sleep was cut off: the row did not end by itself. */
+let endless = false;
 let tmp: string;
 let heavyRoot: string;
 let modeFile: string;
@@ -164,13 +189,13 @@ function restoreModes() {
   for (const target of locked.splice(0).reverse()) if (fs.existsSync(target)) fs.chmodSync(target, 0o755);
 }
 
-function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
-  const budgetMs = knobs.budgetMs ?? defaultBudgetMs;
+function makeRig(knobs: Knobs = {}, tool: Tool = 'merge-pr'): Rig {
+  const budgetMs = knobs.budgetMs ?? (budgetModule?.entryWaits?.(tool).resourceBudgetMs as number | undefined) ?? BUDGETS[tool];
   const rig = {
     knobs, budgetMs, t: 0, slept: 0, lockedMs: 0, lockFrom: null as number | null, wall: 0, jump: 0, stage: 'before' as Stage, probing: false,
     counts: { before: 0, outer: 0, between: 0, step: 0 } as Record<Stage, number>,
     reads: [] as Read[], etimes: [] as unknown[], lockCaps: [] as number[], lockLeft: [] as number[], releases: [] as string[],
-    errors: [] as string[], logs: [] as string[],
+    errors: [] as string[], logs: [] as string[], inner: null as string[] | null,
   };
   const elapsed = () => rig.t + rig.lockedMs + (rig.lockFrom === null ? 0 : performance.now() - rig.lockFrom);
   const left = () => budgetMs - elapsed();
@@ -183,7 +208,8 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
   const sleep = (ms: number) => {
     rig.t += ms;
     rig.slept += ms;
-    if (rig.slept > 1_000_000) throw new Error('the wait did not end');
+    endless = rig.slept > 1_000_000;
+    if (endless) throw new Error('the wait did not end');
   };
   const lockSleep = (ms: number) => (rig.lockFrom === null ? sleep(ms) : sleepSync(ms));
   const error = (line: string) => void rig.errors.push(line);
@@ -253,19 +279,16 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
     }
   };
   const seams = { label: 't', error, sleep };
-  /** What the entries give (I6): the budgeted waits, or — before they exist — today's. */
-  const outer = (budget: unknown) =>
-    during('outer', () =>
-      budgetModule
-        ? budgetModule.budgetedOuterWait(seams)(budget)
-        : waitForNoHeavy({ readPs: readPsReal, sleep, now: () => rig.t, error, selfPid: process.pid, label: 't' })
-    );
+  const plain = { ...seams, readPs: readPsReal, now: () => rig.t, selfPid: process.pid };
+  const plainWait = steps.stepHeavyWaiter(plain);
+  /** What the entry gives (I6), from the function it calls; before that exists, what the entry then made. */
+  const entry: Obs = budgetModule?.entryWaits || knobs.drop
+    ? entryWaitsOf(tool, { error, sleep })
+    : { resourceBudgetMs: budgetMs, waitHeavy: budgetModule?.budgetedOuterWait?.(seams) ?? (() => waitForNoHeavy(plain)), waitHeavyStep: budgetModule ? steps.realStepWaiter?.('t', seams) : plainWait };
+  const outer = (budget: unknown) => during('outer', () => (entry.waitHeavy as (b: unknown) => unknown)(budget));
+  const plainStep = (timeoutMs: number) => during('step', () => plainWait(timeoutMs));
   const step = (limit: unknown) => {
-    const answer = during('step', () =>
-      budgetModule
-        ? steps.realStepWaiter('t', seams)(limit)
-        : steps.stepHeavyWaiter({ label: 't', readPs: readPsReal, sleep, now: () => rig.t, error, selfPid: process.pid })(limit as number)
-    );
+    const answer = during('step', () => (entry.waitHeavyStep as (b: unknown) => unknown)(limit));
     if (knobs.zeroAt === 'lock') rig.jump = budgetMs;
     return answer;
   };
@@ -300,8 +323,8 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
     saidMoved: rig.errors.some((line) => /HEAD(?: of the train)? moved from/.test(line)),
   });
   running = Object.assign(rig, {
-    outer, step, error, log, sleep, lockSleep, canTake, waits, now: () => new Date(T0 + rig.wall + rig.t),
-    budgetDeps: { resourceBudgetMs: budgetMs, resourceTimers: { clock, sleep: lockSleep } },
+    entry, absent: knobs.drop ? { [knobs.drop]: undefined } : {}, outer, step, plainStep, error, log, sleep, lockSleep, canTake, waits, now: () => new Date(T0 + rig.wall + rig.t),
+    budgetDeps: { resourceBudgetMs: knobs.budgetMs ?? entry.resourceBudgetMs, resourceTimers: { clock, sleep: lockSleep } },
   });
   return running;
 }
@@ -315,6 +338,7 @@ function ticketsLeft(): number {
 }
 
 beforeEach(() => {
+  endless = false;
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-resource-budget-4934-'));
   heavyRoot = path.join(tmp, 'locks');
   const bin = path.join(tmp, 'bin');
@@ -328,6 +352,7 @@ beforeEach(() => {
     "  fail) echo 'ps: no' >&2; exit 1 ;;",
     '  hang) exec /bin/sleep 5 ;;',
     `  busy) ${own}; echo '999999 1 node node /w/node_modules/.bin/vitest run' ;;`,
+    `  precheck) ${own}; echo '999998 1 node node /w/b/scripts/orchestrate/precheck.mjs --issue 2' ;;`,
     `  *) ${own} ;;`,
     'esac',
     '',
@@ -434,6 +459,17 @@ function hintObs(rig: Rig): Obs {
   return { waitFirst: wait >= 0 && wait < line.indexOf('again with the same arguments'), wideHere: line.includes('--heavy-to-ci') };
 }
 
+/** The real precheck with what merge-pr or merge-train gave it, less the key the row takes out. */
+const innerPrecheck = (rig: Rig) => (argv: string[], deps: Obs) => {
+  rig.inner = Object.keys(deps).filter((key) => deps[key] !== undefined).sort();
+  return precheckMain(argv, { ...deps, ...(rig.knobs.dropInner ? { [rig.knobs.dropInner]: undefined } : {}) } as unknown as Parameters<typeof precheckMain>[1]);
+};
+const innerObs = (rig: Rig): Obs => ({
+  inner: rig.inner,
+  saidKey: rig.errors.some((line) => line.startsWith('precheck ') && new RegExp(`\\b${rig.knobs.dropInner}\\b`).test(line)),
+  saidHead: rig.errors.some((line) => /HEAD is \w+, not \w+ the caller decided on/.test(line)),
+});
+
 /** The steps that are neither git nor gh: every one passes, but for the ESLint of a row that says so. */
 function stepRunner(ran: string[], eslintFails: boolean) {
   const names: Record<string, string> = { 'vitest related': 'related', 'vitest run': 'tests', 'run build': 'build', 'run build:cli': 'build-cli', 'run build:server': 'build-server' };
@@ -462,6 +498,8 @@ interface EntryKnobs extends Knobs {
   /** During the first wait before the precheck. */
   meanwhile?: (at: { trainDir: () => string; moveHead: () => void }) => void;
   headFails?: boolean;
+  /** HEAD moves right after the first look at it that follows the first wait. */
+  movedAfterLook?: boolean;
   holder?: number;
   rebuild?: boolean;
 }
@@ -510,7 +548,9 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, be
         const target = wts.find((w) => w.wt === args[1]);
         if (!target) throw new Error(`git in an unknown worktree ${args[1]}`);
         if (knobs.headFails && rig.stage === 'between' && args.slice(2).join(' ') === 'rev-parse HEAD') return failed('fatal: not a git repository', 128);
-        return target.fake.run(command, args, opts);
+        const out = target.fake.run(command, args, opts);
+        if (knobs.movedAfterLook && rig.stage === 'between' && args.slice(2).join(' ') === 'rev-parse HEAD') target.fake.state.head = HEAD_B;
+        return out;
       }
       if (command !== 'gh') return runStep(command, args);
       const key = args.slice(0, 2).join(' ');
@@ -547,10 +587,13 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, be
       lockRoot: path.join(tmp, 'locks', 'merge'),
       findTestsNaming: () => [],
       estimateRelatedTests: () => 0,
+      runPrecheck: innerPrecheck(rig),
+      ...rig.entry,
       waitHeavy: outer,
       waitHeavyStep: knobs.outerWait ? () => knobs.outerWait?.() : rig.step,
       ...(knobs.acquire ? { acquireHeavyLock: knobs.acquire } : {}),
-      ...(knobs.budget === false ? {} : rig.budgetDeps),
+      ...(knobs.budget === false ? { resourceBudgetMs: undefined } : rig.budgetDeps),
+      ...rig.absent,
     } as unknown as Parameters<typeof mergePrMain>[1]);
 
     const waits = rig.waits();
@@ -561,7 +604,7 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, be
     const precheck = precheckObs(runDir, ISSUES);
     const obs: Obs = {
       exit, steps: ran, merges, ...waits, ...precheck.obs, ...heldObs(rig, exitText, precheck.note, knobs.holder ?? null),
-      hint: hintObs(rig),
+      hint: hintObs(rig), ...innerObs(rig),
       pushes: wts.reduce((n, w) => n + w.fake.gitCalls('push').length, 0),
       retrySleeps: mainSleeps.filter((ms) => ms >= 60_000).length,
       attempts: queue.filter((r) => r.issue === stopped?.issue && r.note.startsWith('state=running')).length,
@@ -614,6 +657,9 @@ function write(root: string, file: string, text: string) {
   fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
   fs.writeFileSync(path.join(root, file), text);
 }
+
+/** One more commit in the train's worktree. */
+const moveTrain = (dir: string) => void g(dir, '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'moved');
 
 /** One PR of Issue 4401 over `develop`, and a train of that PR alone. Its push is stopped by the test. */
 function mt(knobs: EntryKnobs = {}): Obs {
@@ -678,12 +724,13 @@ function mt(knobs: EntryKnobs = {}): Obs {
     throw new Error(`unexpected gh ${args.join(' ')}`);
   };
 
-  const rig = makeRig(knobs);
+  const rig = makeRig(knobs, 'merge-train');
   const ran: string[] = [];
   const looked = new Set<string>();
   let pushes = 0;
   let seq = 0;
   let first = true;
+  let moved = false;
   const runStep = stepRunner(ran, knobs.eslintFails === true);
   const trainDir = () => path.join(tmpdir, fs.readdirSync(tmpdir).find((name) => name.startsWith('cm-train-')) ?? 'no-train');
   const exit = mergeTrainMain(['--run-dir', runDir, '--issues', issues, '--queue', String(issue), '--poll', '30', ...(knobs.rebuild ? ['--rebuild-max', '1'] : [])], {
@@ -698,7 +745,12 @@ function mt(knobs: EntryKnobs = {}): Obs {
         moveBase();
       }
       if (args.includes('push')) pushes += 1;
-      return realGit(args, opts);
+      const out = realGit(args, opts);
+      if (knobs.movedAfterLook && !moved && rig.stage === 'between' && args.slice(2).join(' ') === 'rev-parse HEAD') {
+        moved = true;
+        moveTrain(args[1]);
+      }
+      return out;
     },
     sleep: (ms: number) => {
       rig.wall += ms;
@@ -708,6 +760,8 @@ function mt(knobs: EntryKnobs = {}): Obs {
     pid: 4934, home, repoDir: repo, tmpdir,
     lockRoot: path.join(tmp, 'locks', 'train'),
     mergeLockRoot: path.join(tmp, 'locks', 'merge'),
+    runPrecheck: innerPrecheck(rig),
+    ...rig.entry,
     waitHeavy: (budget: unknown) => {
       const answer = rig.outer(budget);
       if (first) knobs.meanwhile?.({ trainDir, moveHead: () => {} });
@@ -716,6 +770,7 @@ function mt(knobs: EntryKnobs = {}): Obs {
     },
     waitHeavyStep: rig.step,
     ...rig.budgetDeps,
+    ...rig.absent,
   } as unknown as Parameters<typeof mergeTrainMain>[1]);
 
   const waits = rig.waits();
@@ -723,7 +778,7 @@ function mt(knobs: EntryKnobs = {}): Obs {
   const precheck = precheckObs(path.join(runDir, 'train'), issues);
   return {
     exit, steps: ran, merges: [], pushes, ...waits, ...precheck.obs, ...heldObs(rig, note(trains.at(-1)?.note), precheck.note, knobs.holder ?? null),
-    hint: hintObs(rig),
+    hint: hintObs(rig), ...innerObs(rig),
     trains: new Set(trains.map((r) => /train=(\S+)/.exec(r.note)?.[1])).size,
     reachedPush: looked.size > 0,
     lockFree: rig.canTake(trainLockName('Kewton/CommandMate', 'develop'), path.join(tmp, 'locks', 'train')),
@@ -749,7 +804,7 @@ interface VerifyKnobs extends Knobs {
 }
 
 function wv(knobs: VerifyKnobs = {}): Obs {
-  const rig = makeRig(knobs, VERIFY_BUDGET_MS);
+  const rig = makeRig(knobs, 'wait-verify');
   const runDir = path.join(tmp, 'runs', '2026-12-23');
   const worktree = path.join(tmp, 'wt');
   fs.mkdirSync(worktree, { recursive: true });
@@ -805,8 +860,10 @@ function wv(knobs: VerifyKnobs = {}): Obs {
       rig.wall += ms;
     },
     now: rig.now, log: rig.log, error: rig.error, home: tmp,
+    ...rig.entry,
     waitHeavy: rig.outer,
     ...rig.budgetDeps,
+    ...rig.absent,
   } as unknown as Parameters<typeof waitVerifyMain>[1]);
 
   if (knobs.sealLog) restoreModes();
@@ -886,7 +943,7 @@ const addPrecheck = (issues: string, issue: number) => () =>
 const MP_RECORD: EntryKnobs = { meanwhile: addPrecheck(ISSUES, 4245) };
 const MT_RECORD: EntryKnobs = { meanwhile: addPrecheck('4401-4409', 4401) };
 const MP_HEAD: EntryKnobs = { meanwhile: (at) => at.moveHead() };
-const MT_HEAD: EntryKnobs = { meanwhile: (at) => void g(at.trainDir(), '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'moved') };
+const MT_HEAD: EntryKnobs = { meanwhile: (at) => moveTrain(at.trainDir()) };
 
 const QUEUE: Unit[] = [{ issue: 4245, pr: 4263 }, { issue: 4257, pr: 4264 }, { issue: 4243, pr: 4265 }];
 const TWO = QUEUE.slice(0, 2);
@@ -949,6 +1006,55 @@ const noPeersOption = (text: string): boolean => {
   const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(\{([^}]*)\}\)/g)];
   return calls.length > 0 && calls.every((c) => !c[1].includes('precheckPeers'));
 };
+
+/** No success of any kind: neither the exit code nor a record. */
+const judged = (obs: Obs): Obs => ({ ...obs, passed: obs.exit === 0, okRecorded: obs.result === 'ok' || obs.precheckResult === 'ok' });
+const played = (id: string, keys: readonly string[], scene: (key: string) => Obs) => Object.fromEntries(eachKey(id, keys, (row, key) => [row, () => scene(key)] as const));
+/** Played with the waits told to be skipped too: that is no way around a missing key. */
+const withoutKey = (id: string, tool: Tool, entry: Entry) => played(id, ENTRY_KEYS[tool], (drop) => parts({
+  waits: () => judged(entry({ drop })),
+  skipped: () => {
+    process.env.CM_HEAVY_RUNS_NO_WAIT = '1';
+    return judged(entry({ drop }));
+  },
+}));
+/** The same row for merge-pr (a) and merge-train (b). */
+const both = (id: string, knobs: EntryKnobs) => ({ [`${id}a`]: () => judged(mp(knobs)), [`${id}b`]: () => judged(mt(knobs)) });
+
+/** The names precheck.mjs `main` reads from its `deps`, and every use of `deps` that hides a name. */
+function depsReadByMain(more = ''): { names: string[]; hidden: string[] } {
+  const names = new Set<string>();
+  const hidden: string[] = [];
+  const text = sourceOf('precheck.mjs').replace('  const parsed = parseArgs(argv);\n', (at) => `${more}\n${at}`);
+  const visit = (node: ts.Node) => {
+    const up = node.parent;
+    if (ts.isIdentifier(node) && node.text === 'deps' && !ts.isParameter(up)) {
+      const taken = ts.isVariableDeclaration(up) && ts.isObjectBindingPattern(up.name) ? up.name.elements.map((e) => (e.dotDotDotToken ? null : e.propertyName ?? e.name)) : [null];
+      if (ts.isPropertyAccessExpression(up) && up.expression === node) names.add(up.name.text);
+      else if (taken.every((name) => name !== null && ts.isIdentifier(name))) for (const name of taken) names.add((name as ts.Identifier).text);
+      else hidden.push(up.getText());
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const s of ts.createSourceFile('precheck.mjs', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS).statements) if (ts.isFunctionDeclaration(s) && s.name?.text === 'main') visit(s);
+  return { names: [...names].sort(), hidden };
+}
+
+/** The files under scripts/ that can be started by themselves and take a wait, or precheck's `main`; and the two parts. */
+function waitingEntries(): string[] {
+  const root = path.resolve(ORCH, '..');
+  const found: string[] = [];
+  walkTree(root, (full, name, stat) => {
+    if (name === 'node_modules') return false;
+    if (!stat.isFile() || !/\.[cm]?[jt]s$/.test(name)) return undefined;
+    const text = fs.readFileSync(full, 'utf8');
+    const imports = [...text.matchAll(/import\s*(\*|\{[^}]*\}|\()[^;]*?\b(heavy-runs|resource-budget|precheck)\.mjs['"]/g)];
+    const waits = imports.some(([, names, from]) => from === 'resource-budget' || /^[*(]/.test(names) || (from === 'precheck' ? /\bmain\b/ : /\b(?:heavyWaiter|waitForNoHeavy)\b/).test(names));
+    if (/\bisMain\b/.test(text) && (waits || /^(?:heavy-runs|resource-budget)\.mjs$/.test(name))) found.push(path.relative(root, full));
+    return undefined;
+  });
+  return found.sort();
+}
 
 const SCENES: Record<string, Scene> = {
   G1: () => mp({ zeroAt: 'outer' }),
@@ -1043,7 +1149,7 @@ const SCENES: Record<string, Scene> = {
     const spent = budget.open();
     at.t += BUDGET_MS - 0.5;
     spent.close();
-    const answer = product().budgetedWait({ budget, label: 't', error: rig.error, sleep: rig.sleep });
+    const answer = product().budgetedWait({ budget, label: 't', error: rig.error, sleep: rig.sleep, precheckPeers: true });
     const lock = product().budgetedAcquire({ budget, name: HEAVY, root: heavyRoot, sleep: rig.sleep });
     return { ...rig.waits(), wait: answer.state, acquire: lock.outcome ?? null };
   },
@@ -1059,7 +1165,7 @@ const SCENES: Record<string, Scene> = {
     const given: number[] = [];
     const again = smallBudget(1.2);
     const answer = product().budgetedWait({
-      budget: again.budget, label: 't', error: rig.error, sleep: rig.sleep,
+      budget: again.budget, label: 't', error: rig.error, sleep: rig.sleep, precheckPeers: true,
       readPs: (ms: number) => {
         given.push(ms);
         again.at.t = 0.4;
@@ -1139,7 +1245,7 @@ const SCENES: Record<string, Scene> = {
   },
   X4f: unlisted(mp, { budgetMs: 5000 }),
   X5: () => mp({ zeroAt: 'step' }),
-  X6: () => precheckAlone((rig) => ({ waitHeavy: rig.step, lockNarrowTests: true }), NO_STEP_PS),
+  X6: () => precheckAlone((rig) => ({ waitHeavy: rig.plainStep, lockNarrowTests: true }), NO_STEP_PS),
   X7a: () => parts({ nothing: () => mp({ budget: false, outerWait: () => undefined }), number: () => mp({ budget: false, outerWait: () => 1 }) }),
   X7b: () => mp({ outerWait: () => undefined }),
   X7c: () => parts({
@@ -1157,7 +1263,7 @@ const SCENES: Record<string, Scene> = {
   X9a: () => wv(NO_PS),
   X9b: () => wv({ ps: when('outer', 'fail', 2), first: 'reverify' }),
   X9c: () => wv({ ...NO_PS, sealLog: true }),
-  X10: () => precheckAlone((rig) => ({ waitHeavy: rig.step })),
+  X10: () => precheckAlone((rig) => ({ waitHeavy: rig.plainStep })),
   X11: async () => {
     const doc = fs.readFileSync(path.resolve(ORCH, '../../docs/orchestrate/exit-codes.md'), 'utf8');
     const stages = parts({ mp: () => mp(BUSY_PS), refreshed: () => mp({ ...BUSY_PS, behind: true }), mt: () => mt(BUSY_PS), wv: () => wv(BUSY_PS) }) as Record<string, Obs>;
@@ -1232,6 +1338,19 @@ const SCENES: Record<string, Scene> = {
   },
   F43: () => parts({ mp: () => mp(), mt: () => mt(), wv: () => wv() }),
   F45: () => mp(),
+
+  ...withoutKey('W1', 'merge-pr', mp),
+  ...withoutKey('W2', 'merge-train', mt),
+  ...withoutKey('W3', 'wait-verify', wv),
+  ...played('W4', INNER_KEYS, (dropInner) => judged(mp({ dropInner }))),
+  ...played('W5', INNER_KEYS, (dropInner) => judged(mt({ dropInner }))),
+  W6: () => ({ entries: (Object.keys(BUDGETS) as Tool[]).map((tool) => Object.keys(entryWaitsOf(tool)).sort()), mp: mp().inner, mt: mt().inner }),
+  W7: () => ({ ...depsReadByMain(), copies: ['  other(deps);', "  const v = deps['x' + argv];", '  const { ...all } = deps;'].map((code) => depsReadByMain(code).hidden.length) }),
+  W8: () => ({ files: waitingEntries() }),
+  ...both('W9', { ps: when('step', 'precheck') }),
+  ...both('W10', { ps: when('outer', 'precheck') }),
+  ...both('W11', { movedAfterLook: true }),
+  ...played('W12', Object.keys(BUDGETS), (tool) => ({ ms: entryWaitsOf(tool as Tool).resourceBudgetMs })),
 };
 
 // ------------------------------------------------------------------ the table
@@ -1249,6 +1368,8 @@ function seenAs(expected: Obs, seen: unknown): unknown {
 describe('#4934 S1b: the waits of merge-pr, merge-train and wait-verify end within a budget, as a hold', () => {
   it.each(ROWS)('$id $entry: $title', async ({ id, expect: expected }) => {
     const seen = await SCENES[id]();
+    // The tool may have caught what the fake sleep threw: not the same as a wrong answer.
+    if (endless) throw new Error('the wait did not end');
     expect(seenAs(expected, seen)).toEqual(expected);
   }, 60_000);
 });
@@ -1267,7 +1388,7 @@ describe('#4934 S1b: the table itself', () => {
 
   it('has the rows the design counts, each played once, and names its green controls', () => {
     const count = (letter: string) => ROWS.filter((r) => r.id.startsWith(letter)).length;
-    expect({ G: count('G'), S: count('S'), X: count('X'), F: count('F'), A: GUARD_ROWS.length, M: MUTATIONS.length }).toEqual(COUNTS);
+    expect({ G: count('G'), S: count('S'), X: count('X'), F: count('F'), W: count('W'), A: GUARD_ROWS.length, M: MUTATIONS.length }).toEqual(COUNTS);
     const ids = [...ROWS, ...GUARD_ROWS, ...MUTATIONS].map((r) => r.id);
     expect(new Set(ids).size).toBe(ids.length);
     expect(Object.keys(SCENES).sort()).toEqual(ROWS.map((r) => r.id).sort());
@@ -1284,7 +1405,9 @@ describe('#4934 S1b: the table itself', () => {
 
   it('every mutation names rows of the table that are red when it is in', () => {
     expect(MUTATIONS.filter((r) => r.equivalent !== undefined).map((r) => r.id)).toEqual(EQUIVALENT_MUTATIONS);
-    const red = new Set(ROWS.filter((r) => r.now === 'red' || r.id === 'X7a').map((r) => r.id));
+    // X7a, X15 and the W rows show by a mutation only that they can be red.
+    const red = new Set(ROWS.filter((r) => r.now === 'red' || /^(?:X7a|X15|W\d+[a-z]?)$/.test(r.id)).map((r) => r.id));
+    expect(Object.keys(OUTSIDE_REDS).filter((id) => !MUTATIONS.some((r) => r.id === id))).toEqual([]);
     for (const { id, reds } of MUTATIONS) expect({ id, unknown: reds.filter((name) => !red.has(name)), some: reds.length > 0 }).toEqual({ id, unknown: [], some: true });
   });
 
