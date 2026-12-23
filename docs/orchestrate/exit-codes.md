@@ -209,9 +209,11 @@ heavy-wait outer <deadline|unobservable> (attempt <k> not started); waited=<秒>
 - `point=wait-answer`・`acquire-answer`: 待ちや取得の答えが形になっていない。道具の中の誤りで、打ち直しても同じ（`wait-verify.mjs` の `wait-answer` も）。打ち直さず、道具を直す（exit 3 のままで、重い段・push・merge・verify はしていない）
 
 段の失敗と保留が重なったら exit 1（失敗が裁定）で、走らせなかった段の原因を `also not run: held=…` と添える。
-`merge-pr.mjs` が自分で取り込んだ HEAD の precheck では、広い段はロックを取らずに `<段>=ci` と記録して PR の CI に任せる（#4265）。始める前の待ちと、手元に残る狭い段では、ここでも保留になりうる。
+`merge-pr.mjs` が自分で取り込んだ HEAD の precheck では、広い段はロックを取らずに `<段>=ci` と記録して PR の CI に任せる（#4265）。始める前の待ちと、手元に残る狭い段では、ここでも保留になりうる。最初の保留の後は、広い段も `ci` でなく同じ原因の `held` になる（push しないので、CI は走らない）。
 
-次の字の exit 1 は保留ではなく、道具の中の配線の欠け（資源待ちの予算か待ちが渡っていない。#4934）。重い段・push・merge・verify はしていない。打ち直しても同じなので、道具を直す: `asked without its budget`・`(waitHeavyStep) was not given with the budget`・`the caller has a budget and did not give <鍵>`。
+予算が尽きたかは、待ち・取得の最後の確かめの時刻で決める。その後にプロセスが止まった分だけ、始まりが遅れることがある（ロックは持っている）。
+
+次の字の exit 1 は保留ではなく、道具の中の配線の欠け（資源待ちの予算か待ちが渡っていないか、予算の値が 1 以上の整数でない。#4934）。重い段・push・merge・verify はしていない。打ち直しても同じなので、道具を直す: `resourceBudgetMs must be a whole number of ms`・`asked without its budget`・`(waitHeavyStep) was not given with the budget`・`the caller has a budget and did not give <鍵>`。
 
 ## 6-1-1 precheck の負荷による timeout
 
