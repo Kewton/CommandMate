@@ -55,8 +55,8 @@
  *
  * `--queue <entry,...>` (#4277): the entries `<issue>[/<item>][@<pr>]` one after another in this one
  * process, each through the same steps 1-6. Every entry is resolved (PR → branch → worktree) before
- * anything is written; exit 3 and 4 are retried (3: twice, 60 s apart; 4: five times, at once), any
- * other non-zero stops the queue. The queue's state is the run record's `queue` lines (run-log.mjs
+ * anything is written; exit 4 is retried (five times, at once), any other non-zero stops the queue — exit 3
+ * too: the budget of its waits is the whole queue's (#4934 S1b). The queue's state is the run record's `queue` lines (run-log.mjs
  * LOG_STAGES: no HEAD, not progress). docs/orchestrate/ci-merge.md#6-2-マージの列--queue
  *
  * One merge at a time per base: every merge-pr — one PR or a queue — holds the merge lock
@@ -66,6 +66,11 @@
  * left, so a push or merge its dead parent left running is never overlapped. A holder that died
  * while writing (`phase` push / merge / close) leaves an unresolved record beside the lock: every
  * later merge-pr on that base stops until a run that names that PR has finished it.
+ *
+ * The waits for the machine's other heavy runs and for cpu.heavy share one budget of 120 s per holding of
+ * the merge lock (resource-budget.mjs, #4934 S1b). When it runs out, or `ps` / cpu.heavy cannot be read,
+ * nothing is checked, pushed or merged any more: exit 3, with `held=<stage> reason=…` on stderr and in the
+ * queue's line.
  *
  * Exit code: 0 merged (or already merged), 1 a condition or a command failed,
  * 2 usage error or a dirty tree, 3 the precheck is on hold, 4 the base moved during the CI wait,
@@ -88,7 +93,17 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, findLatest, inItem, latestByStage, precheckFor, readRecords, unmetStage } from './run-log.mjs';
 import { verifyEnvState } from './env-manifest.mjs';
-import { heavyWaiter } from './heavy-runs.mjs';
+import {
+  RESOURCE_BUDGET_MS,
+  UNNAMED_HOLD,
+  askWait,
+  budgetOf,
+  budgetedOuterWait,
+  holdFields,
+  rerunHint,
+  waitHold,
+  waitWithoutBudget,
+} from './resource-budget.mjs';
 import { itemProblem } from './execution-key.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
 import { readTableInput } from './table-read.mjs';
@@ -97,6 +112,7 @@ import { originUrlProblem, recoverGate, tableGate } from './table-permit.mjs';
 import {
   BUILD_STEPS,
   TO_CI,
+  budgetedPrecheckDeps,
   findTestsNaming,
   machineLockRoot,
   main as runPrecheck,
@@ -133,8 +149,8 @@ export const HELD_EXIT = 3;
 /** The merge lock's wait (#4277): the default, and the cap a ticket's deadline may be given. */
 export const DEFAULT_MERGE_LOCK_TIMEOUT_SEC = 14400;
 export const MAX_MERGE_LOCK_TIMEOUT_SEC = 86400;
-/** `--queue`'s retries of one entry (#4277): exit 3 twice, 60 s apart; exit 4 five times, at once. */
-export const QUEUE_RETRIES = { [HELD_EXIT]: { max: 2, waitSec: 60 }, [BASE_MOVED_EXIT]: { max: 5, waitSec: 0 } };
+/** `--queue`'s retries of one entry (#4277): exit 4 five times, at once. A hold (exit 3) is not retried under the lock (#4934 S1b). */
+export const QUEUE_RETRIES = { [BASE_MOVED_EXIT]: { max: 5, waitSec: 0 } };
 /** The phases in which the merge lock's holder writes outside: a holder that died in one leaves the write unconfirmed. */
 export const WRITE_PHASES = ['push', 'merge', 'close'];
 /** Set in the inner process (its own process group) the command re-starts itself as (#4277). */
@@ -659,14 +675,21 @@ export function mergeOne(o, deps) {
     if (decided.rerun) {
       phase('precheck');
       // No other heavy run on the machine before the precheck starts its own (#4631).
-      deps.waitHeavy?.();
-      // After the wait (#4664 PR-2b α, r6.5 §1-4): (a) the HEAD is still the one decided on; (b) the
+      const waited = deps.budget ? askWait(deps.budget, deps.waitHeavy) : waitWithoutBudget(deps.waitHeavy);
+      // After the wait (#4664 PR-2b α, r6.5 §1-4): (a) the HEAD is still the one decided on — before a
+      // hold, which would ask to run the same thing again (#4934 S1b); (b) the
       // record is read again and the decision made again (the same function); a decision not to run
       // goes the way it goes before the wait (R-e 7: (c)(d) are not applied).
       const headAfterWait = git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
       if (headAfterWait !== head) {
         error(`merge #${issue}: HEAD moved from ${head.slice(0, 7)} to ${headAfterWait.slice(0, 7)} while the precheck waited — not pushed; run merge-pr again`);
         return 1;
+      }
+      if (waited.state !== 'free') {
+        const cause = waitHold('outer', waited);
+        deps.onHeld?.(cause);
+        error(`merge #${issue}: on hold before the precheck of ${head.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr')}`);
+        return HELD_EXIT;
       }
       records = readRecords(o.runDir, o.issues).records;
       decided = decidePrecheck(records, { issue, item, head, workHead, unrefreshedHead, deferred, where: step4Where });
@@ -699,6 +722,8 @@ export function mergeOne(o, deps) {
         );
         return 1;
       }
+      const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
+      let held = null;
       const code = (deps.runPrecheck ?? runPrecheck)(
         [
           '--run-dir', o.runDir, '--issues', o.issues, '--issue', String(issue), '--worktree', o.worktree,
@@ -713,20 +738,34 @@ export function mergeOne(o, deps) {
           // The wait above is over before the precheck's light steps are: a verify still in its lint
           // step then may be in its vitest by the first one here (#4934). So the precheck waits again
           // before each vitest step, and each of them holds cpu.heavy even with --heavy-to-ci.
-          ...(deps.waitHeavyStep ?? deps.waitHeavy ? { waitHeavy: deps.waitHeavyStep ?? deps.waitHeavy } : {}),
+          // With a budget, that wait and cpu.heavy take what the wait above left of it (#4934 S1b).
+          ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
           lockNarrowTests: true,
           // Test seams of precheck.mjs main, passed through when given.
           ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+          ...(deps.budget
+            ? budgetedPrecheckDeps({ budget: deps.budget, waiter: stepWaiter, home: deps.home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock })
+            : {}),
+          expectHead: head,
+          onHeld: (cause) => {
+            held = cause;
+          },
           ...(deps.estimateRelatedTests ? { estimateRelatedTests: deps.estimateRelatedTests } : {}),
         }
       );
-      if (code === 3) {
-        // precheck exit 3: a heavy step could not take the machine lock — undecided, not failed.
-        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (a heavy step was not run: the lock was not taken, or other heavy runs did not end) — not pushed; run merge-pr again to continue`);
-        return 3;
+      if (code === HELD_EXIT) {
+        // precheck exit 3: a heavy step was not run — undecided, not failed.
+        const cause = held ?? UNNAMED_HOLD;
+        deps.onHeld?.(cause);
+        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} is on hold (a heavy step was not run): ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-pr')}`);
+        return HELD_EXIT;
       }
       if (code !== 0) {
-        error(`merge #${issue}: the precheck of ${head.slice(0, 7)} did not pass${refreshed ? ' after the refresh' : ''} — not pushed`);
+        if (held !== null) deps.onHeld?.(held);
+        error(
+          `merge #${issue}: the precheck of ${head.slice(0, 7)} did not pass${refreshed ? ' after the refresh' : ''} — not pushed` +
+            `${held !== null ? `; also not run: ${holdFields(held)}` : ''}`
+        );
         return 1;
       }
     }
@@ -1031,6 +1070,8 @@ function runOne(o, deps) {
     let mine = [];
     const code = mergeOne(o, {
       ...deps,
+      // One budget per holding of the merge lock (#4934 S1b).
+      budget: budgetOf(deps),
       phase: (p, fields = {}) => lock.setOwnerFields({ phase: p, entry: o.item ? `${o.issue}/${o.item}` : String(o.issue), issue: Number(o.issue), item: o.item, ...fields }),
       beforeWrite: (prNumber) => {
         const pending = readUnresolved(root, name);
@@ -1186,6 +1227,8 @@ export function runQueue(o, deps) {
     return 124;
   }
   try {
+    // One budget for the whole queue: it is one holding of the merge lock (#4934 S1b).
+    const budget = budgetOf(deps);
     for (const r of recovered) {
       record(entries[0], r.write ? 'fail' : 'skip', 'recovered', `from=${describeUnresolved(r.owner).replace(/ /g, '_')} phase=${r.owner.phase ?? '-'}`);
     }
@@ -1211,7 +1254,7 @@ export function runQueue(o, deps) {
     }
 
     for (const [index, entry] of order.entries()) {
-      const tries = { [HELD_EXIT]: 0, [BASE_MOVED_EXIT]: 0 };
+      const tries = { [BASE_MOVED_EXIT]: 0 };
       for (let attempt = 1; ; attempt++) {
         record(entry, 'skip', 'running', `attempt=${attempt}`);
         const options = {
@@ -1224,8 +1267,13 @@ export function runQueue(o, deps) {
           close: entry.close,
           last: o.last,
         };
+        let held = null;
         const code = (deps.mergeOne ?? mergeOne)(options, {
           ...deps,
+          budget,
+          onHeld: (cause) => {
+            held = cause;
+          },
           phase: (p, fields = {}) => lock.setOwnerFields({ phase: p, entry: entry.text, issue: entry.issue, item: entry.item, pr: entry.pr, ...fields }),
         });
         lock.setOwnerFields({ phase: 'idle' });
@@ -1241,7 +1289,7 @@ export function runQueue(o, deps) {
           if (retry.waitSec > 0) sleep(retry.waitSec * 1000);
           continue;
         }
-        record(entry, 'fail', 'stopped', `attempt=${attempt} exit=${code}`);
+        record(entry, 'fail', 'stopped', `attempt=${attempt} exit=${code}${held !== null ? ` ${holdFields(held)}` : ''}`);
         const rest = order.slice(index + 1).map((e) => e.text);
         error(`merge --queue: stopped at ${entry.text} (exit ${code}${retry ? `, after ${tries[code]} retr${tries[code] === 1 ? 'y' : 'ies'}` : ''})${rest.length > 0 ? ` — not started: ${rest.join(', ')}` : ''}`);
         return code;
@@ -1308,7 +1356,12 @@ if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     // Not inherited further: a merge-pr started by a child (a test) is an outer process of its own.
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-pr' }), waitHeavyStep: realStepWaiter('merge-pr') }));
+    process.exit(main(process.argv.slice(2), {
+      pgid: process.pid,
+      resourceBudgetMs: RESOURCE_BUDGET_MS,
+      waitHeavy: budgetedOuterWait({ label: 'merge-pr' }),
+      waitHeavyStep: realStepWaiter('merge-pr'),
+    }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }
