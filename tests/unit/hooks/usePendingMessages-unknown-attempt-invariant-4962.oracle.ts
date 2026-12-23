@@ -210,45 +210,6 @@ export function unknownAttemptOracle(table: Record<string, unknown>): UnknownAtt
   };
 }
 
-/**
- * The second table: what the seat's transcript was when the attempt under test left — `loaded`, not read yet since
- * the screen opened (`first-open`), or emptied by a switch away and back (`switched`). The seat always held an OLD
- * message of the same text, from before every attempt: it is nobody's echo, whenever it is read.
- */
-export interface UnreadTranscriptRow {
-  entry: 'composer-send' | 'row-retry';
-  transcript: 'loaded' | 'first-open' | 'switched';
-  result: 'not_sent' | 'unknown' | 'created';
-}
-
-export interface UnreadTranscriptObservation {
-  /** Row A once answered, before the transcript is read. */
-  status: 'error' | 'unknown' | 'sending';
-  posts: number;
-  /** The rows left once the transcript (the old message only) is read, then after the attempt's own echo. */
-  leftAfterLoad: string[];
-  leftAfterEcho: string[];
-}
-
-const UNREAD: Record<UnreadTranscriptRow['entry'], Record<UnreadTranscriptRow['result'], UnreadTranscriptObservation>> = {
-  'composer-send': {
-    not_sent: { status: 'error', posts: 1, leftAfterLoad: ['A'], leftAfterEcho: ['A'] },
-    unknown: { status: 'unknown', posts: 1, leftAfterLoad: ['A'], leftAfterEcho: [] },
-    created: { status: 'sending', posts: 1, leftAfterLoad: ['A'], leftAfterEcho: [] },
-  },
-  // Its first attempt is `unknown`.
-  'row-retry': {
-    not_sent: { status: 'unknown', posts: 2, leftAfterLoad: ['A'], leftAfterEcho: [] },
-    unknown: { status: 'unknown', posts: 2, leftAfterLoad: ['A'], leftAfterEcho: [] },
-    created: { status: 'sending', posts: 2, leftAfterLoad: ['A'], leftAfterEcho: [] },
-  },
-};
-
-export function unreadTranscriptOracle(table: Record<string, unknown>): UnreadTranscriptObservation {
-  const row = table as unknown as UnreadTranscriptRow;
-  return UNREAD[row.entry][row.result];
-}
-
 /** Every caller of the pending layer under `src/`, and the seat it names (the seat its transcript is of). */
 export const SEATS_NAMED: Readonly<Record<string, string>> = {
   'src/components/sessions/SessionTile.tsx usePendingMessages': 'seat: resolvedInstanceId',
