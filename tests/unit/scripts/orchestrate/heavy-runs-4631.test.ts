@@ -21,6 +21,7 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -913,15 +914,26 @@ const WAITER_ROWS: RowK[] = [
   { name: 'merge-train with precheck.mjs in its args', comm: 'node', args: 'node /w/scripts/orchestrate/merge-train.mjs --queue 1 precheck.mjs', count: false },
   { name: 'heavy-runs wait', comm: 'node', args: 'node /w/scripts/orchestrate/heavy-runs.mjs wait', count: false },
   { name: 'commandmate wait with vitest in its args', comm: 'node', args: 'node /w/bin/commandmate.js wait wt-1 --instance c --timeout 60 --gates vitest', count: false },
+  { name: 'commandmate wait --verify (the gates run in the server, under cpu.heavy)', comm: 'node', args: 'node /w/bin/commandmate.js wait wt-1 --instance c --timeout 60 --verify', count: false },
 ];
 
-/** The row of the script position: A / B (the false positives) and C–G (what still counts). */
+/** The row of the script position: A (the false positive), B (the CLI's verify) and C–G (what still counts). */
 const TABLE_K: RowK[] = [
   // A: a request body carries every heavy word, and the row is `commandmate send` (not a run).
   { name: 'A: commandmate send with the v4 line in the body', comm: 'node', args: `node /w/bin/commandmate.js send wt-1 ${V4_LINE} --instance c`, count: false },
-  // B: the value of an option is not a script.
-  { name: 'B: commandmate verify --gates vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates vitest', count: false },
-  { name: 'B: commandmate verify --gates lint,vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint,vitest', count: false },
+  // B: 値の語ではなく、サブコマンドの位置で数える。#4880 (the CLI's verify starts a run in the server, whatever --gates names).
+  { name: 'B: commandmate verify --gates vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates vitest', count: true },
+  { name: 'B: commandmate verify --gates lint,vitest', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint,vitest', count: true },
+  { name: 'B: commandmate verify --gates lint (no heavy word at all)', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1 --gates lint', count: true },
+  { name: 'B: commandmate verify without --gates', comm: 'node', args: 'node /w/bin/commandmate.js verify wt-1', count: true },
+  { name: 'B: the published CLI (the basename is commandmate)', comm: 'node', args: 'node /usr/local/bin/commandmate verify wt-1', count: true },
+  // B: the subcommands of verify that start no run (wait-verify asks `verify show <id> --json` again and again).
+  { name: 'B: commandmate verify show', comm: 'node', args: 'node /w/bin/commandmate.js verify show 12 --json', count: false },
+  { name: 'B: commandmate verify --json show (an option before the subcommand)', comm: 'node', args: 'node /w/bin/commandmate.js verify --json show 12', count: false },
+  { name: 'B: commandmate verify history', comm: 'node', args: 'node /w/bin/commandmate.js verify history --limit 5', count: false },
+  { name: 'B: commandmate verify init', comm: 'node', args: 'node /w/bin/commandmate.js verify init --dry-run', count: false },
+  { name: 'B: the published CLI, verify show', comm: 'node', args: 'node /usr/local/bin/commandmate verify show 12 --json', count: false },
+  { name: 'B: another script with verify next', comm: 'node', args: 'node /w/scripts/other.mjs verify wt-1', count: false },
   // C–G: the real runs count as before.
   { name: 'C: the vitest main', comm: 'node', args: 'node /w/node_modules/.bin/vitest run tests/unit/a.test.ts', count: true },
   { name: 'D: the vitest worker (forks.js under /vitest/)', comm: 'node', args: 'node /w/node_modules/vitest/dist/workers/forks.js', count: true },
@@ -976,6 +988,45 @@ describe('表 K: the role by the script position, not by a word in the args (#46
         asOther: [],
       });
     }
+  });
+
+  it('#4880: the CLI verify that is this process or an ancestor of it is not counted; another one is', async () => {
+    const { heavyRuns } = await loadHeavy();
+    const verify = (pid: number, ppid: number, wt: string) => `  ${pid}     ${ppid} node node /w/bin/commandmate.js verify ${wt}\n`;
+    const text = verify(10, 1, 'wt-1') + '  11    10 /bin/zsh zsh\n' + verify(12, 11, 'wt-1') + verify(20, 1, 'wt-2');
+    expect(heavyRuns(text, { selfPid: 12 }).map((r) => r.pid)).toEqual([20]);
+    expect(heavyRuns(text, { selfPid: 20 }).map((r) => r.pid)).toEqual([10, 12]);
+  });
+
+  it('#4880 control: live-checkout.cjs, which asks isHeavyRow where the script is, takes no CLI verify for a server', () => {
+    const here = '/work/checkout';
+    const rows: Record<number, string> = {
+      50: 'node --import tsx dist/server/server.js',
+      51: 'node --import tsx /w/bin/commandmate.js dist/server/server.js',
+      52: 'node --import tsx /w/bin/commandmate.js verify dist/server/server.js',
+      53: 'node --import tsx /w/bin/commandmate.js verify --json dist/server/server.js',
+      54: 'node --import tsx /w/bin/commandmate.js verify wt-1 dist/server/server.js',
+      55: 'node --import tsx /w/bin/commandmate.js verify show dist/server/server.js',
+    };
+    const io = {
+      platform: 'darwin',
+      env: {},
+      realpath: (p: string) => p,
+      kill: () => {},
+      run: (command: string, args: string[]) => ({
+        errorCode: null,
+        status: 0,
+        stderr: '',
+        stdout:
+          command === 'ps'
+            ? Object.entries(rows).map(([pid, text]) => `  ${pid} ${text}\n`).join('')
+            : args[args.indexOf('-p') + 1].split(',').map((pid) => `p${pid}\nfcwd\nn${here}\n`).join(''),
+      }),
+    };
+    const { judge } = createRequire(import.meta.url)(path.join(REPO_ROOT, 'scripts/lib/live-checkout.cjs')) as {
+      judge: (input: { checkout: string; io: object }) => { state: string; pids: number[]; confirmed: boolean };
+    };
+    expect(judge({ checkout: here, io })).toMatchObject({ state: 'refused', pids: [50], confirmed: true });
   });
 });
 
