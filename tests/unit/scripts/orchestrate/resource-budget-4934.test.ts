@@ -180,6 +180,15 @@ const current = (): Rig => {
 
 /** A fake sleep was cut off: the row did not end by itself. */
 let endless = false;
+/** What a row found gone when it read it: the row is red for that, whatever its keys say. Read by `readOr`, which gives a text no row expects, never an exception. */
+const unread: string[] = [];
+function readOr<T>(what: string, read: () => T): T | string {
+  try {
+    return read();
+  } catch (err) {
+    return `not read (${unread.push(`${what}: ${err}`)})`;
+  }
+}
 let tmp: string;
 let heavyRoot: string;
 let modeFile: string;
@@ -338,13 +347,14 @@ function makeRig(knobs: Knobs = {}, tool: Tool = 'merge-pr'): Rig {
 function ticketsLeft(): number {
   try {
     return fs.readdirSync(queueDirOf(heavyRoot, HEAVY)).filter((name) => /^\d{12}$/.test(name)).length;
-  } catch {
-    return 0;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : -1;
   }
 }
 
 beforeEach(() => {
   endless = false;
+  unread.length = 0;
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-resource-budget-4934-'));
   heavyRoot = path.join(tmp, 'locks');
   const bin = path.join(tmp, 'bin');
@@ -421,11 +431,12 @@ function putTicket(n: number, text: string): string {
 }
 const recordOf = (pid: number, more: Record<string, unknown> = {}) =>
   JSON.stringify({ pid, host: os.hostname(), token: `of-${pid}-${JSON.stringify(more).length}`, createdAt: Date.now(), deadline: Date.now() + 3_600_000, ...more });
-const isDone = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8')).done === true;
+const isDone = (file: string) => readOr('ticket', () => JSON.parse(fs.readFileSync(file, 'utf8')).done === true);
 
 // ------------------------------------------------------------------ what every entry writes
 
 const note = (text: unknown) => String(text ?? '');
+const logOf = (log: ReturnType<typeof readRecords>) => (readOr('run log', () => fs.statSync(log.file)), log.logRecords);
 /** The precheck lines a run wrote; the ones the row's work was recorded with have no `key=`. */
 const writtenPrechecks = (runDir: string, issues: string): { result: string; note?: string; mutexSec?: number }[] =>
   readRecords(runDir, issues).records.filter((r: { stage: string; note?: string }) => r.stage === 'precheck' && /(^| )key=/.test(r.note ?? ''));
@@ -611,7 +622,7 @@ function mpWorld(units: Unit[] = UNITS, { build = false, eslintFails = false, be
     } as unknown as Parameters<typeof mergePrMain>[1]);
 
     const waits = rig.waits();
-    const queue = readRecords(runDir, ISSUES).logRecords.filter((r: { stage: string }) => r.stage === 'queue') as { issue: number; note: string }[];
+    const queue = logOf(readRecords(runDir, ISSUES)).filter((r: { stage: string }) => r.stage === 'queue') as { issue: number; note: string }[];
     const states = new Map(queue.map((r) => [r.issue, /state=(\S+)/.exec(r.note)?.[1]]));
     const stopped = queue.filter((r) => r.note.startsWith('state=stopped')).at(-1);
     const exitText = knobs.single ? rig.errors.join('\n') : note(stopped?.note);
@@ -779,7 +790,7 @@ function mt(knobs: EntryKnobs = {}): Obs {
     ...rig.entry,
     waitHeavy: (budget: unknown) => {
       const answer = rig.outer(budget);
-      if (first) knobs.meanwhile?.({ trainDir, moveHead: () => {} });
+      if (first) readOr('train', () => knobs.meanwhile?.({ trainDir, moveHead: () => {} }));
       first = false;
       return answer;
     },
@@ -789,13 +800,13 @@ function mt(knobs: EntryKnobs = {}): Obs {
   } as unknown as Parameters<typeof mergeTrainMain>[1]);
 
   const waits = rig.waits();
-  const trains = readRecords(runDir, issues).logRecords.filter((r: { stage: string }) => r.stage === 'train') as { note: string }[];
+  const trains = logOf(readRecords(runDir, issues)).filter((r: { stage: string }) => r.stage === 'train') as { note: string }[];
   const precheck = precheckObs(path.join(runDir, 'train'), issues);
   const report = rig.errors.map((line) => /^ {2}report: (.+)$/m.exec(line)?.[1]).find(Boolean);
   return {
     exit, steps: ran, merges: [], pushes, ...waits, ...precheck.obs, ...heldObs(rig, note(trains.at(-1)?.note), precheck.note, knobs.holder ?? null),
     hint: hintObs(rig), ...innerObs(rig),
-    told: toldOf({ record: note(trains.at(-1)?.note), stderr: rig.errors.join('\n'), precheck: precheck.note, report: report ? note(JSON.parse(fs.readFileSync(report, 'utf8')).reason) : '' }),
+    told: toldOf({ record: note(trains.at(-1)?.note), stderr: rig.errors.join('\n'), precheck: precheck.note, report: report ? note(readOr('report', () => JSON.parse(fs.readFileSync(report, 'utf8'))).reason) : '' }),
     trains: new Set(trains.map((r) => /train=(\S+)/.exec(r.note)?.[1])).size,
     reachedPush: looked.size > 0,
     lockFree: rig.canTake(trainLockName('Kewton/CommandMate', 'develop'), path.join(tmp, 'locks', 'train')),
@@ -1105,7 +1116,7 @@ function waitingEntries(root = path.resolve(ORCH, '..')): string[] {
   walkTree(root, (full, name, stat) => {
     if (name === 'node_modules') return false;
     if (!stat.isFile() || !/\.[cm]?[jt]s$/.test(name)) return undefined;
-    const text = fs.readFileSync(full, 'utf8');
+    const text = readOr('source', () => fs.readFileSync(full, 'utf8'));
     const imports = [...text.matchAll(/import\s*(\*|\{[^}]*\}|\()[^;]*?\b(heavy-runs|resource-budget|precheck)\.mjs['"]/g)];
     const waits = imports.some(([, names, from]) => from === 'resource-budget' || /^[*(]/.test(names) || (from === 'precheck' ? /\bmain\b/ : /\b(?:heavyWaiter|waitForNoHeavy)\b/).test(names));
     if (/\bisMain\b/.test(text) && (waits || /^(?:heavy-runs|resource-budget)\.mjs$/.test(name))) found.push(path.relative(root, full));
@@ -1450,6 +1461,7 @@ describe('#4934 S1b: the waits of merge-pr, merge-train and wait-verify end with
     // The tool may have caught what the fake sleep threw: not the same as a wrong answer.
     expect({ ended: !endless }).toEqual({ ended: true });
     expect(seenAs(expected, seen)).toEqual(expected);
+    expect({ unread }).toEqual({ unread: [] });
   }, 60_000);
 });
 
