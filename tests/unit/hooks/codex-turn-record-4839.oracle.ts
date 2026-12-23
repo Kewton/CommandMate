@@ -38,8 +38,11 @@ export interface RecordForm {
   whole?: boolean;
   /** Bytes of the last line that never got its newline. */
   unterminated?: 'whole-line' | 'half-line';
-  /** What 2-2 says of the marks alone. PR-2a never answers `closed`: see {@link CLOSED}. */
-  turn: 'open' | 'closed' | 'no_record';
+  /**
+   * What 2-2 says of the marks alone. PR-2a never answers `closed`: see {@link CLOSED}.
+   * `unnamed`: a mark names no turn, so nothing is settled for 60 s. Here U and P are the newest.
+   */
+  turn: 'open' | 'closed' | 'unnamed' | 'no_record';
   /** The turn of the last start, and how long ago it began (null: not said). Null: none is seen. */
   last: { turnId: string; startedAgo: number | null } | null;
   why: string;
@@ -209,9 +212,9 @@ export const FORMS = {
   'E(A) only': { lines: [{ complete: 'A', ago: 200_000 }], turn: 'no_record', last: null, why: 'an end with no start' },
   'S(A) E(A) S(no id)': {
     lines: [{ s: 'A', ago: 300_000 }, { complete: 'A', ago: 200_000 }, { s: null, ago: 100_000 }],
-    turn: 'no_record',
+    turn: 'unnamed',
     last: null,
-    why: 'the last start names no turn, so its end could not be told',
+    why: 'the last start names no turn, so its end could not be told: only what was asked is waited for',
   },
   'an empty file': { lines: [], turn: 'no_record', last: null, why: 'nothing in it' },
   'only S(A), without a newline': {
@@ -1012,7 +1015,7 @@ export const SCENARIOS: readonly Scenario[] = [
     whole: false,
     u: null,
     p: 10_000,
-    answer: 'no_record',
+    answer: 'waiting',
     turn: null,
   },
   {
@@ -1024,7 +1027,7 @@ export const SCENARIOS: readonly Scenario[] = [
     whole: false,
     u: null,
     p: 10_000,
-    answer: 'no_record',
+    answer: 'waiting',
     turn: null,
   },
   // Return 6: an end is after its turn's last start only if every line after that end was read.
@@ -1057,6 +1060,7 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 40_000],
   },
   {
+    // Return 8: a control of what the cut line may have been; that is not asked any more.
     name: '10 control: the same line before the start of A: its end is after both',
     lines: [
       { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
@@ -1067,9 +1071,8 @@ export const SCENARIOS: readonly Scenario[] = [
     ],
     u: { turnId: 'A', ago: 10_000 },
     p: null,
-    answer: 'no_record',
-    turn: null,
-    in2b: 'closed',
+    answer: 'waiting',
+    turn: ['B', 40_000],
   },
   {
     name: '10: a line cut before the start of B may be an earlier start of B: the send is left',
@@ -1096,6 +1099,7 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 39_000],
   },
   {
+    // Return 8: the last line is 10 s old.
     name: '10 control: the same send, 60 s old',
     lines: [
       { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
@@ -1104,9 +1108,8 @@ export const SCENARIOS: readonly Scenario[] = [
     ],
     u: null,
     p: 60_000,
-    answer: 'no_record',
-    turn: null,
-    in2b: 'unknown',
+    answer: 'waiting',
+    turn: ['B', 39_000],
   },
   {
     name: '10: a line cut before A, which never ended, may make B the copy: A is open',
@@ -1231,6 +1234,7 @@ export const SCENARIOS: readonly Scenario[] = [
     turn: ['B', 40_000],
   },
   {
+    // Return 8: a control of what the cut line may have been; that is not asked any more.
     name: '12 control: one line makes one copy, and two turns began after X',
     lines: [
       { s: 'X', ago: 90_000 },
@@ -1242,9 +1246,8 @@ export const SCENARIOS: readonly Scenario[] = [
     ],
     u: null,
     p: null,
-    answer: 'no_record',
-    turn: null,
-    in2b: 'closed',
+    answer: 'waiting',
+    turn: ['B', 20_000],
   },
   {
     name: '12: two lines make two',
@@ -1365,6 +1368,21 @@ export const SCENARIOS: readonly Scenario[] = [
     p: null,
     answer: 'open',
     turn: ['A', 90_000],
+  },
+  {
+    name: '13: a turn that had ended when B took its place is not open for a start written again: nothing is open without end',
+    lines: [
+      { raw: '{"timestamp":"2027-01-01T09:59:00.000Z","type":"event_msg","payl' },
+      { s: 'A', ago: 90_000 },
+      { complete: 'A', ago: 80_000 },
+      { s: 'B', ago: 40_000 },
+      { s: 'A', ago: 35_000, startedAgo: 90_000 },
+      { complete: 'B', ago: 30_000 },
+    ],
+    u: null,
+    p: null,
+    answer: 'waiting',
+    turn: ['B', 40_000],
   },
   // A line cut short is neither empty nor JSON: these are no mark, and hide none.
   {
@@ -1826,13 +1844,13 @@ export interface GateCounts {
 }
 /** `sweep`: one part for each entry of {@link SWEEP_UNSEEN}, in its order. */
 export const GATE_COUNTS: { scenarios: GateCounts; sweep: readonly GateCounts[] } = {
-  scenarios: { held: 187, movedOn: 0, past: 28, pastMovedOn: 6, after: 217, afterMovedOn: 19, hooksAndSends: 94 },
+  scenarios: { held: 192, movedOn: 0, past: 28, pastMovedOn: 6, after: 219, afterMovedOn: 9, hooksAndSends: 94 },
   sweep: [
-    { held: 537_600, movedOn: 0, past: 268_800, pastMovedOn: 3_360, after: 403_200, afterMovedOn: 64_708, hooksAndSends: 302_400 },
-    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
-    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 24_444, hooksAndSends: 302_400 },
-    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 70_056, hooksAndSends: 302_400 },
-    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 24_444, hooksAndSends: 302_400 },
+    { held: 537_600, movedOn: 0, past: 268_800, pastMovedOn: 3_360, after: 403_200, afterMovedOn: 33_600, hooksAndSends: 302_400 },
+    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 40_320, hooksAndSends: 302_400 },
+    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 13_440, hooksAndSends: 302_400 },
+    { held: 241_920, movedOn: 0, past: 120_960, pastMovedOn: 0, after: 362_880, afterMovedOn: 40_320, hooksAndSends: 302_400 },
+    { held: 430_080, movedOn: 0, past: 215_040, pastMovedOn: 6_720, after: 322_560, afterMovedOn: 13_440, hooksAndSends: 302_400 },
   ],
 };
 
@@ -1882,7 +1900,7 @@ export interface UnreadCounts {
   open: Record<string, number>;
 }
 export const UNREAD_COUNTS: { scenarios: UnreadCounts; short: UnreadCounts; sweep: readonly UnreadCounts[] } = {
-  scenarios: { inTime: 1_165, noRecordInTime: 0, past: 131, waitingPast: 0, open: { A: 72, B: 69, C: 137, X: 9 } },
+  scenarios: { inTime: 1_186, noRecordInTime: 0, past: 131, waitingPast: 0, open: { A: 74, B: 69, C: 137, X: 9 } },
   short: { inTime: 113_010, noRecordInTime: 0, past: 103_662, waitingPast: 0, open: { A: 82_272, B: 37_696, C: 42_592 } },
   // One part for each entry of SWEEP_UNSEEN, in its order.
   sweep: [

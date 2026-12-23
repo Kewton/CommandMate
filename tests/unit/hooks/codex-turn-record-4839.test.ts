@@ -778,6 +778,12 @@ describe('[#4839 9d] the file is chosen by the time in its name', () => {
       { inputAt: NOW - 100_000 },
       'waiting D 90000',
     ],
+    [
+      'an end whose start may be the cut line, for a hook of that turn',
+      [{ raw: CUT_LINE }, { complete: 'A', ago: 200_000 }, { s: 'D', ago: 90_000 }, { complete: 'D', ago: 2_000 }],
+      { prompt: { turnId: 'A', at: NOW - 2_000 } },
+      'waiting D 90000',
+    ],
   ])('is looked for while the old file may not have settled it: %s', async (_name, lines, query, before) => {
     writeFileSync(rollout(OLD, `${CONV}.jsonl`), textOf(lines));
     expect(await read(query, NOW)).toBe(`${before} <- 2027-01-01T10-00-00 1`);
