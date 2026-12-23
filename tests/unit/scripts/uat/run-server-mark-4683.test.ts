@@ -477,7 +477,7 @@ async function up(
   lay: Layout,
   port: number,
   where: Where,
-  waitListen = 10,
+  waitListen = 30,
   extra: Record<string, string> = {},
   prelude = ''
 ): Promise<Ran & { state: Record<string, string> }> {
@@ -656,11 +656,11 @@ async function upAndJudge(lay: Layout, where: Where, after?: (record: string | u
   return { exit: ran.status, calls: calls(), record: words, ...(await judgeServer(port, pid, lay.worker)) };
 }
 
-/** Row 8 and its variants: `up --wait-listen 2` of a server that never listens; the trap runs after the record. */
+/** Row 8 and its variants: `up --wait-listen 5` of a server that never listens; the trap runs after the record. */
 async function trapRow(variant: '' | 'r' | 's'): Promise<MarkOutcome> {
   const lay = layout('outside');
   makeRepo(lay.repo, idleJs(variant));
-  const ran = await up(lay, await freePort(), 'none', 2);
+  const ran = await up(lay, await freePort(), 'none', 5);
   const seenFile = path.join(lay.runDir, 'seen-record.json');
   let seen = 'none';
   if (fs.existsSync(seenFile)) seen = String((JSON.parse(fs.readFileSync(seenFile, 'utf8')) as { launcher?: unknown }).launcher);

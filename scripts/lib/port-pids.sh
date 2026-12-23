@@ -21,7 +21,7 @@
 #
 # bash 3.2 compatible (macOS /bin/bash).
 
-# find_listen_pids_by_port <port>
+# find_listen_pids_by_port <port> [<pid>]
 #
 # Prints the PIDs listening on TCP <port>: one per line, numeric,
 # deduplicated [D1-002]. Prints nothing when nobody listens. Returns 0, so it is
@@ -41,13 +41,15 @@
 # +w, because -t means -w: lsof gives a warning when it could not read all of a
 # table, and then has the same answer as for "nobody". Which warnings are about
 # that is not told apart: with any of them it is not known who listens.
+#
+# With <pid>, only whether that process listens there (quick on a busy machine). -a: without it, "or".
 find_listen_pids_by_port() {
     local port=$1 out="" pids="" rc=0 told=true why="lsof failed or gave a warning"
     if ! command -v lsof &>/dev/null; then
         told=false  # no lsof
         why="lsof was not found"
     else
-        out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t +w 2>&1) || rc=$?
+        out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t +w ${2:+-a -p "$2"} 2>&1) || rc=$?
         pids=$(printf '%s\n' "$out" | grep -E '^[0-9]+$' || true)
         # 1 is "nobody" and also an error, but an error is described.
         if [ "$rc" -gt 1 ] || { [ "$rc" -eq 1 ] && [ -n "$pids" ]; } ||
