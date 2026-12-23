@@ -566,8 +566,9 @@ export function stepHeavyWaiter({ label, readPs, sleep, now, error, selfPid }) {
 }
 
 /**
- * Whether the wait before a step leaves it unrun. An answer with a `state` lets it run only when free; one
- * without (nothing, a number, the standalone entry's heavyWaiter) as before, unless it says `timedOut`.
+ * Whether the wait before a step leaves it unrun: an answer with a `state` lets it run only when free. One
+ * without (nothing, a number, the standalone entry's heavyWaiter) lets it run unless it says `timedOut` — only
+ * where there is no budget: with one, `main` asks through askWait, whose answer always has a `state`.
  */
 function stepWaitHeld(answer) {
   return typeof answer?.state === 'string' ? answer.state !== 'free' : Boolean(answer?.timedOut);
@@ -808,8 +809,8 @@ export function main(argv, deps = {}) {
     lockNarrowTests: deps.lockNarrowTests === true,
   };
   const unwired = Object.keys(wired).filter((key) => !wired[key]);
-  // Without a budget merge-pr and merge-train give expectHead, onHeld and lockNarrowTests too: only these two tell.
-  if ((deps.budget !== undefined || deps.holdAllHeavy === true) && unwired.length > 0) {
+  // Without a budget merge-pr and merge-train give expectHead, onHeld and lockNarrowTests too: only these two tell, given with whatever value.
+  if ((deps.budget !== undefined || deps.holdAllHeavy !== undefined) && unwired.length > 0) {
     error(`precheck ${name}: the caller has a budget and did not give ${unwired.join(', ')} — not started, nothing recorded`);
     return 1;
   }
@@ -1000,7 +1001,8 @@ export function main(argv, deps = {}) {
       // counted, and another precheck's vitest that started in that gap is waited for here. Not a lock
       // and not counted in mutexSec / runSec (only in durationSec): the split stays the lock's and the steps'.
       if (startsHeavyRun(command) && deps.waitHeavy) {
-        const waited = deps.waitHeavy(HEAVY_LOCK_TIMEOUT_SEC * 1000);
+        const ask = () => deps.waitHeavy(HEAVY_LOCK_TIMEOUT_SEC * 1000);
+        const waited = deps.budget !== undefined ? askWait(deps.budget, ask) : ask();
         if (stepWaitHeld(waited)) {
           othersRan = true;
           const cause = waitHold('step-ps', waited, step);

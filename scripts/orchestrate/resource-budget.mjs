@@ -41,7 +41,8 @@ const BUDGET_OUT = Symbol('the acquisition used up its budget');
  * windows counts. One window at a time. What is left is never given out as a number: `grant(cap)` reads the
  * clock once and answers how long the next operation may take (1 ms or more), or null — do not start it.
  * Whether the budget ran out is judged at the last grant of a wait or an acquisition: a process stopped after
- * that starts what it waited for that much later (it holds the lock).
+ * that starts what it waited for that much later. After an acquisition it holds cpu.heavy; after a wait it
+ * does not yet, and another heavy run may start in between.
  *
  * @param {number} totalMs
  * @param {{ clock?: () => number }} [timers]
@@ -74,7 +75,9 @@ export function makeResourceBudget(totalMs, { clock = () => performance.now() } 
 /** Why `resourceBudgetMs` is no budget, or null. Asked before a `main` does anything: NaN or Infinity would never run out. */
 export function budgetProblem({ resourceBudgetMs: ms }) {
   if (ms === undefined || (Number.isInteger(ms) && ms >= 1)) return null;
-  return `resourceBudgetMs must be a whole number of ms, 1 or more (got ${typeof ms} ${String(ms)}) — nothing is started`;
+  // Only these two are written out: another value may have no text, and asking for it would throw.
+  const got = typeof ms === 'number' || typeof ms === 'string' ? `${typeof ms} ${ms}` : typeof ms;
+  return `resourceBudgetMs must be a whole number of ms, 1 or more (got ${got}) — nothing is started`;
 }
 
 /** The budget an entry's `resourceBudgetMs` asks for, or null: a `main` given none waits as before. */

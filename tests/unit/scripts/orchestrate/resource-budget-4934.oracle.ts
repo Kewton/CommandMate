@@ -8,9 +8,9 @@
  *   reader  the design's reader symbol (§3-1) and where the fault is put
  *   expect  what is seen; an object is compared by the keys it has
  *
- * G 42 + S 29 + X 38 + F 19 + W 40 + A 5 + M 55 = 228. The A rows run in
+ * G 42 + S 29 + X 38 + F 19 + W 44 + A 5 + M 57 = 234. The A rows run in
  * tests/unit/guards/unobservable-not-free-4934.test.ts. The M rows are mutations of the product, put in by
- * hand and taken out again; here they are data only: which rows must turn red. One of the 55 (M14b) is
+ * hand and taken out again; here they are data only: which rows must turn red. One of the 57 (M14b) is
  * expected to change nothing (`equivalent` says why): it is put in once all the same, and its rows stay green.
  *
  * The W rows (design §12) hold the wiring: with a budget, a key that is missing stops the tool. Their `now` is
@@ -334,7 +334,10 @@ const WAITS = ['resourceBudgetMs', 'waitHeavy', 'waitHeavyStep'];
 export const ENTRY_KEYS: Readonly<Record<Tool, readonly string[]>> = { 'merge-pr': WAITS, 'merge-train': WAITS, 'wait-verify': WAITS.slice(0, 2) };
 export const INNER_KEYS: readonly string[] = ['waitHeavy', 'acquireHeavyLock', 'expectHead', 'onHeld', 'lockNarrowTests', 'holdAllHeavy', 'budget'];
 /** Given as `resourceBudgetMs`, each is refused before anything is done. */
-export const NO_BUDGETS: readonly unknown[] = [Infinity, NaN, 0, -1, 1.5, null, '120000'];
+export const NO_BUDGETS: readonly unknown[] = [Infinity, NaN, 0, -1, 1.5, null, '120000', Object.create(null)];
+/** Answers without a `state`, as waits gave them before S1b: none lets a step run where there is a budget. */
+export const OLD_ANSWERS: Readonly<Record<string, unknown>> = { nothing: undefined, notTimedOut: { timedOut: false }, unread: { timedOut: false, unreadable: 'ps failed' } };
+const NO_ANSWER = Object.fromEntries(Object.keys(OLD_ANSWERS).map((name) => [name, inner('step-ps', { reason: 'unobservable', point: 'wait-answer', ...PLAIN }, { okRecorded: false, heavyFree: true })]));
 const MAY_MISS_BOTH = {
   run: '無ければ本物の spawnSync で同じ段を流す。待ち・錠・HEAD の照らしは残るので、保留が成功に変わらない',
   now: '無ければ本物の時計。記録の時刻と秒だけに使い、待ちの長さは予算の時計が決める',
@@ -403,6 +406,10 @@ const W: Row[] = [
   })),
   row('W14a', 'MP', '中の precheck の holdAllHeavy が false: 鍵の名を言って止まる', PRE, TAKEN_OUT_INSIDE, { ...NOT_ON, exit: 1, saidKey: true }),
   row('W14b', 'MT', 'W14a と同じ', PRE, TAKEN_OUT_INSIDE, { ...NOT_ON, exit: 1, saidKey: true }),
+  row('W15a', 'MP', '段の前の待ちが state の無い昔の形で答える: 段を走らせず、読めなかった答えの保留', PRE, 'R11 askWait。中の precheck の waitHeavy を替える', NO_ANSWER),
+  row('W15b', 'MT', 'W15a と同じ', PRE, 'R11 askWait。中の precheck の waitHeavy を替える', NO_ANSWER),
+  row('W16a', 'MP', '中の precheck の budget が無く holdAllHeavy が false: 両方の名を言って止まる', PRE, TAKEN_OUT_INSIDE, { ...NOT_ON, exit: 1, saidKey: true }),
+  row('W16b', 'MT', 'W16a と同じ', PRE, TAKEN_OUT_INSIDE, { ...NOT_ON, exit: 1, saidKey: true }),
 ];
 
 export const ROWS: readonly Row[] = [...G, ...S, ...X, ...F, ...W];
@@ -437,7 +444,7 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M8', '段の待ちに予算を結ばない', 'precheck.mjs:budgetedPrecheckDeps', 'R1 readPsBounded・R10 grant', 'S3 S9 S17 S18 S19 S20'),
   m('M9', '取得を今の物に戻す', 'precheck.mjs:budgetedPrecheckDeps', 'R3 acquireMachineLockSync', 'S5 S11 S13 S14 S15 S16 S17'),
   m('M10', '試験の main の側で予算を渡す', 'resource-budget.mjs:budgetOf', 'R11 askWait', 'X7a'),
-  m('M10b', 'askWait を通さず undefined を空きと読む', 'resource-budget.mjs:askWait', 'R11 askWait', 'X7b W1b W2b W3b'),
+  m('M10b', 'askWait を通さず undefined を空きと読む', 'resource-budget.mjs:askWait', 'R11 askWait', 'X7b W1b W2b W3b W15a W15b'),
   m('M11', '待ちの終わりにだけ使った分を数える', 'resource-budget.mjs:makeResourceBudget', 'R10 grant', 'G5 G8 G11 S18'),
   m('M12', 'train の T との照らしを外す', MT, 'R7 rev-parse', 'G25 G26 G27 F37'),
   m('M13', 'precheck が expectHead を見ない', PRE, 'R7 rev-parse', 'X14'),
@@ -460,11 +467,11 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M24b', 'merge-train の呼び手から expectHead を外す', MT, 'R7 rev-parse', 'W6 W11b'),
   m('M24c', 'merge-pr が expectHead に、その場で読み直した HEAD を渡す', MP, 'R7 rev-parse', 'W11a'),
   m('M24d', 'merge-train が expectHead に、その場で読み直した HEAD を渡す', MT, 'R7 rev-parse', 'W11b'),
-  m('M25', '組む関数から holdAllHeavy を外す', 'precheck.mjs:budgetedPrecheckDeps', 'R13 precheck の答え', 'S25 S28 S29 W4g W5g W6 W9a W9b W11a W11b'),
+  m('M25', '組む関数から holdAllHeavy を外す', 'precheck.mjs:budgetedPrecheckDeps', 'R13 precheck の答え', 'S25 S28 S29 W4g W5g W6 W9a W9b W11a W11b W15a W15b'),
   m('M26a', '段の待ちの precheckPeers を true にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W9a W9b'),
   m('M26b', '段の待ちの precheckPeers を渡さない', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W9a W9b'),
   m('M27', 'waitHeavyStep を外側の待ちに替える', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W9a W9b'),
-  m('M28', 'precheck の main の、鍵が揃っているかの確かめを外す', PRE, 'R13 precheck の答え', 'W4a W4b W4c W4d W4e W4f W4g W5a W5b W5c W5d W5e W5f W5g W14a W14b'),
+  m('M28', 'precheck の main の、鍵が揃っているかの確かめを外す', PRE, 'R13 precheck の答え', 'W4a W4b W4c W4d W4e W4f W4g W5a W5b W5c W5d W5e W5f W5g W14a W14b W16a W16b'),
   m('M29', 'merge-pr・merge-train の waitHeavyStep を waitHeavy で代える', MP, 'R11 askWait', 'W1c W2c'),
   m('M30', '予算なしで呼ばれた待ちが断らない', 'resource-budget.mjs:waitWithin', 'R11 askWait', 'W1a W2a W3a'),
   m('M31', 'merge-pr の入口が entryWaits の返りを main に渡さない', MP, 'R16 guard', 'X15'),
@@ -472,11 +479,13 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M32b', 'merge-train だけ、外側の待ちの precheckPeers を false にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W10b'),
   m('M32c', 'wait-verify だけ、外側の待ちの precheckPeers を false にする', 'resource-budget.mjs:entryWaits', 'R1 readPsBounded', 'W10c'),
   m('M33', '予算の値の確かめを外す', 'resource-budget.mjs:budgetProblem', 'R10 grant', 'W13a W13b W13c'),
-  m('M34', 'precheck の必須の確かめから holdAllHeavy と budget を外す', PRE, 'R13 precheck の答え', 'W4f W4g W5f W5g W14a W14b'),
+  m('M34', 'precheck の必須の確かめから holdAllHeavy と budget を外す', PRE, 'R13 precheck の答え', 'W4f W4g W5f W5g W14a W14b W16a W16b'),
   m('M35', 'CI に任せる判定を、保留の判定より先に戻す', PRE, 'R13 precheck の答え', 'S28 S29'),
   m('M36', 'precheck の記録からだけ point を落とす', PRE, 'R13 precheck の答え', 'F4 F5 F9 F10 S25 S26 S27 S28 S29'),
   m('M37', 'wait-verify の案内が原因を見ない', 'wait-verify.mjs:recordHeld', 'R11 askWait', 'X19'),
   m('M38', 'merge-train の報告の reason から原因を落とす', MT, 'R13 precheck の答え', 'F3 F5 F8 F10 S24 S29'),
+  m('M39', '段の前の待ちの答えを askWait に通さず、昔の形で読む', PRE, 'R11 askWait', 'W15a W15b'),
+  m('M40', '予算の印を、holdAllHeavy が true の時だけに戻す', PRE, 'R13 precheck の答え', 'W16a W16b'),
 ];
 
 /** The reds of a mutation outside this table: the names of the tests in heavy-runs-4631.test.ts. */
@@ -488,8 +497,8 @@ export const OUTSIDE_REDS: Readonly<Record<string, readonly string[]>> = {
 };
 
 /** The sizes the design counts (§4-6, §12). */
-export const COUNTS = { G: 42, S: 29, X: 38, F: 19, W: 40, A: 5, M: 55 };
-/** Of the 55 mutations, the ones expected to stay green. */
+export const COUNTS = { G: 42, S: 29, X: 38, F: 19, W: 44, A: 5, M: 57 };
+/** Of the 57 mutations, the ones expected to stay green. */
 export const EQUIVALENT_MUTATIONS = ['M14b'];
 export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X18', 'X20', 'F36', 'F43', 'F45',
   'W8', 'W9a', 'W9b', 'W10a', 'W10b', 'W10c', 'W11a', 'W11b'];

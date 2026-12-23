@@ -39,7 +39,7 @@ import { readPsReal, waitForNoHeavy } from '../../../../scripts/orchestrate/heav
 import { acquireMachineLockSync, lockPathOf, queueDirOf, sleepSync, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import {
   COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, WAIT_FIRST, heldOf, unconfirmedOf,
-  BUDGETS, ENTRY_KEYS, INNER_KEYS, MAY_MISS, NO_BUDGETS, NOT_GIVEN, OUTSIDE_REDS, WAIT_VALUES, eachKey, type Tool,
+  BUDGETS, ENTRY_KEYS, INNER_KEYS, MAY_MISS, NO_BUDGETS, NOT_GIVEN, OLD_ANSWERS, OUTSIDE_REDS, WAIT_VALUES, eachKey, type Tool,
 } from './resource-budget-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -128,6 +128,8 @@ interface Knobs {
   dropInner?: string;
   /** What the precheck gets under `dropInner` instead of nothing. */
   innerAs?: unknown;
+  /** More of what the precheck gets, over what it was given. */
+  innerAlso?: Obs;
 }
 
 const HEAVY = 'cpu.heavy';
@@ -468,11 +470,12 @@ function hintObs(rig: Rig): Obs {
 /** The real precheck with what merge-pr or merge-train gave it, less the key the row takes out. */
 const innerPrecheck = (rig: Rig) => (argv: string[], deps: Obs) => {
   rig.inner = Object.keys(deps).filter((key) => deps[key] !== undefined).sort();
-  return precheckMain(argv, { ...deps, ...(rig.knobs.dropInner ? { [rig.knobs.dropInner]: rig.knobs.innerAs } : {}) } as unknown as Parameters<typeof precheckMain>[1]);
+  return precheckMain(argv, { ...deps, ...(rig.knobs.dropInner ? { [rig.knobs.dropInner]: rig.knobs.innerAs } : {}), ...rig.knobs.innerAlso } as unknown as Parameters<typeof precheckMain>[1]);
 };
 const innerObs = (rig: Rig): Obs => ({
   inner: rig.inner,
-  saidKey: rig.errors.some((line) => line.startsWith('precheck ') && new RegExp(`did not give [^—]*\\b${rig.knobs.dropInner}\\b`).test(line)),
+  saidKey: [rig.knobs.dropInner, ...Object.keys(rig.knobs.innerAlso ?? {})].every((key) =>
+    rig.errors.some((line) => line.startsWith('precheck ') && new RegExp(`did not give [^—]*\\b${key}\\b`).test(line))),
   saidHead: rig.errors.some((line) => /HEAD is \w+, not \w+ the caller decided on/.test(line)),
 });
 
@@ -1072,6 +1075,9 @@ const withoutKey = (id: string, tool: Tool, entry: Entry) => played(id, ENTRY_KE
 }));
 /** The same row for merge-pr (a) and merge-train (b). */
 const both = (id: string, knobs: EntryKnobs) => ({ [`${id}a`]: () => judged(mp(knobs)), [`${id}b`]: () => judged(mt(knobs)) });
+/** The step wait inside answers in each of the old forms. */
+const oldAnswers = (entry: Entry) => () => parts(Object.fromEntries(Object.entries(OLD_ANSWERS).map(([name, answer]) =>
+  [name, () => judged(entry({ dropInner: 'waitHeavy', innerAs: () => answer }))])));
 
 /** The names precheck.mjs `main` reads from its `deps`, and every use of `deps` that hides a name. */
 function depsReadByMain(more = ''): { names: string[]; hidden: string[] } {
@@ -1420,6 +1426,9 @@ const SCENES: Record<string, Scene> = {
   ...played('W12', Object.keys(BUDGETS), (tool) => ({ ms: entryWaitsOf(tool as Tool).resourceBudgetMs })),
   ...played('W13', Object.keys(BUDGETS), (tool) => ({ seen: NO_BUDGETS.map((ms) => refused(tool as Tool, ms)) })),
   ...both('W14', { dropInner: 'holdAllHeavy', innerAs: false }),
+  W15a: oldAnswers(mp),
+  W15b: oldAnswers(mt),
+  ...both('W16', { dropInner: 'budget', innerAlso: { holdAllHeavy: false } }),
 };
 
 // ------------------------------------------------------------------ the table
