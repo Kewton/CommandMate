@@ -126,6 +126,8 @@ interface Ticket {
   bodyStarted: boolean;
   /** `noteDispatchStart` passed and the dispatch was not settled `not_sent`. */
   dispatchUnknown: boolean;
+  /** A dispatch started while an earlier one was not settled `not_sent`: that one may have arrived. */
+  earlierDispatchUnknown: boolean;
   readonly names: Set<string>;
 }
 
@@ -343,13 +345,18 @@ export function noteFenceBodyStarted(): void {
 /** `noteDispatchStart` passed: a dispatch may have gone out. */
 export function noteFenceDispatchStarted(): void {
   const ticket = liveTicket();
-  if (ticket !== null) ticket.dispatchUnknown = true;
+  if (ticket === null) return;
+  if (ticket.dispatchUnknown) ticket.earlierDispatchUnknown = true;
+  ticket.dispatchUnknown = true;
 }
 
-/** The dispatch was settled `not_sent`: nothing went out after all. */
+/**
+ * The dispatch was settled `not_sent`: nothing of it went out after all. It says
+ * nothing of an earlier one, whose `unknown` stays (Issue #4950).
+ */
 export function noteFenceDispatchNotSent(): void {
   const ticket = liveTicket();
-  if (ticket !== null) ticket.dispatchUnknown = false;
+  if (ticket !== null && !ticket.earlierDispatchUnknown) ticket.dispatchUnknown = false;
 }
 
 /** What the request's own open ticket says, when it refused (classification order 1). */
@@ -431,6 +438,7 @@ export function openSendTicket(init: SendTicketInit): SendTicketHandle {
     closed: false,
     bodyStarted: false,
     dispatchUnknown: false,
+    earlierDispatchUnknown: false,
     names,
   };
   for (const name of names) countName(name, 1);
