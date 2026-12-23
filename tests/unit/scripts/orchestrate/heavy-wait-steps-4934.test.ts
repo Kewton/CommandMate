@@ -446,12 +446,12 @@ function sightedWait(forMs: number, waited: { ms: number }): NonNullable<Hooks['
   };
 }
 
-const SIGHT_MS: Record<Sight, number> = { none: 0, 'gone at 5400 s': 5_400_000, 'for ever': Infinity };
+const SIGHT_MS: Record<Sight, number> = { none: 0, 'gone at 5385 s': 5_385_000, 'gone at 5400 s': 5_400_000, 'for ever': Infinity };
 
 defineTableTest<BudgetObservation>({
   name: 'the inner wait ends at 5400 s with the steps held (#4934, codex P2-2)',
   axes: {
-    sight: { values: ['none', 'gone at 5400 s', 'for ever'], neutral: 'none' },
+    sight: { values: ['none', 'gone at 5385 s', 'gone at 5400 s', 'for ever'], neutral: 'none' },
     caller: {
       values: ['merge-pr', 'merge-pr-refresh'],
       neutral: 'merge-pr',

@@ -10,7 +10,8 @@
  *
  * G 42 + S 27 + X 35 + F 19 + A 5 + M 28 = 156. The A rows run in
  * tests/unit/guards/unobservable-not-free-4934.test.ts. The M rows are mutations of the product, put in by
- * hand and taken out again; here they are data only: which rows must turn red.
+ * hand and taken out again; here they are data only: which rows must turn red. One of the 28 (M14b) is
+ * expected to change nothing (`equivalent` says why): it is put in once all the same, and its rows stay green.
  */
 
 export type Now = 'red' | 'green';
@@ -44,8 +45,10 @@ export interface Mutation {
   title: string;
   source: string;
   reader: string;
-  /** The rows that turn red. */
+  /** The rows that turn red; for an equivalent one, the rows that look where it is put in. */
   reds: string[];
+  /** Why no row can tell it from the product: expected to stay green. */
+  equivalent?: string;
 }
 
 /** The text of a hold in merge-pr's stderr and queue record, and in merge-train's report. */
@@ -232,12 +235,12 @@ const X: Row[] = [
   row('X3b', '-', 'release が 3 回とも deferred', TAKE, 'R4 release。<lock> を chmod 000', { acquired: false, outcome: 'release-unconfirmed', releases: ['deferred', 'deferred', 'deferred'] }),
   row('X3c', '-', '1 回目が例外、2 回目が kept: 返したと読まない', TAKE, 'R4 release。錠の root を chmod 555', { acquired: false, outcome: 'release-unconfirmed', firstReleases: ['threw', 'kept'] }),
   row('X4a', '-', '生きた札の ps が眠る: 1 秒以内に打ち切り、生きた札として待つ', START, `R2 boundedStartOf・R3 acquireMachineLockSync。${HANG}。札は実ファイル`, { acquired: false, outcome: 'gave-up', heldByQueue: true, unknown: null, etimeWithinSecond: true }),
-  row('X4b', '-', '札が 2 枚、残り 300 ms: 1 枚目は expired で退き、2 枚目の ps は始めない', START, `R2 boundedStartOf・R10 grant。${HANG}。札は実ファイル`, { acquired: false, outcome: 'gave-up', etimeReads: 1, firstRetired: true, secondRetired: false }),
+  row('X4b', '-', '札が 2 枚、残り 900 ms: 1 枚目は expired で退き、2 枚目の ps は始めない', START, `R2 boundedStartOf・R10 grant。${HANG}。札は実ファイル`, { acquired: false, outcome: 'gave-up', etimeReads: 1, firstRetired: true, secondRetired: false }),
   row('X4c', '-', '壁時計が戻っても単調時計で取り消す', TAKE, 'R10 grant・R3 acquireMachineLockSync。Date.now だけ戻す', { acquired: false, outcome: 'gave-up', soon: true }),
   row('X4g', '-', '壁時計が etime を読む間に戻る: null で、札は退かない', START, 'R2 boundedStartOf・R3 acquireMachineLockSync。壁時計を ps の前後で変える。札は実ファイル', { acquired: false, outcome: 'gave-up', heldByQueue: true, firstRetired: false }),
   row('X4d', '-', '残り 3 秒: 錠の締め切りは 1 秒短く、unknown が残る', TAKE, `R3 acquireMachineLockSync。${NO_LIST}`, { acquired: false, outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 2000 }),
-  row('X4e', '-', '短い残りでは半分（300 ms と 1,500 ms）', TAKE, `R3 acquireMachineLockSync。${NO_LIST}`, {
-    ms300: { outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 150 },
+  row('X4e', '-', '短い残りでは半分（1,000 ms と 1,500 ms）', TAKE, `R3 acquireMachineLockSync。${NO_LIST}`, {
+    ms1000: { outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 500 },
     ms1500: { outcome: 'unobservable', unknown: { point: 'list-queue', code: 'EACCES' }, lockCapAtMost: 750 },
   }),
   row('X4f', 'MP', '取り消しで返る: 原因は確かめていない、と書く', TAKE, `R3 acquireMachineLockSync・R10 grant。${NO_LIST}。眠りの中で偽の時計を進める`, inner('acquire', HELD_BY_PID, { heldByUnknown: true })),
@@ -262,7 +265,9 @@ const X: Row[] = [
   row('X17', 'WV', '並び直しの 2 回目の待ちで保留', 'wait-verify.mjs:runVerify', `R1 readPsBounded。${BUSY}`, wvHold(DEADLINE, { verifies: 1, held: { ...DEADLINE, attempt: 2 }, notes: ['mutex-runs=12 '], verdictUsed: false })),
   row('X12', '-', 'acquireMachineLockSync が投げる', TAKE, `R3 acquireMachineLockSync。${NO_QUEUE}`, { acquired: false, outcome: 'unobservable', unknown: { point: 'acquire-throw', code: 'EACCES' } }),
   row('X13a', 'MP', '列: 先頭は merge 済み。打ち直しても発行しない', 'merge-pr.mjs:resolveEntries', 'R15 resolveEntries。偽の gh が MERGED', { exit: 0, merges: [4264] }, 'green'),
-  row('X13b', 'MP', 'X13a の次の entry は新しい予算（120 秒）で始まる', 'merge-pr.mjs:runQueue', `R10 grant・R1 readPsBounded。${CLOCK}`, { exit: 3, merges: [], firstOuterCap: 10_000, waited: 120, capsOk: true, inBudget: true, held: { stage: 'outer', ...DEADLINE } }),
+  row('X13b', 'MP', '打ち直した列の予算は新しい 120 秒が 1 つ: merge 済みの次の entry が 45 秒使い、その次は残りの 75 秒で尽きる', 'merge-pr.mjs:runQueue', `R10 grant・R1 readPsBounded。偽の gh が MERGED、ps は 3 回 vitest の行を出し 1 回空き、また出し続ける`, {
+    exit: 3, merges: [4264], firstOuterCap: 10_000, outerReads: 9, waited: 75, capsOk: true, inBudget: true, held: { stage: 'outer', ...DEADLINE },
+  }),
   row('X14', '-', 'precheck の expectHead が違う: 記録なし、exit 1、段 0', PRE, 'R7 rev-parse。別の SHA', { exit: 1, steps: [], prechecks: 0 }),
   row('X15', '-', 'heavyWaiter( と budgetedOuterWait( は if (isMain) の後ろだけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで main の中へ 1 つ足す', { entries: [true, true, true, true], copy: false }, 'green'),
   row('X16', '-', 'precheckPeers は precheck の入口だけ', 'heavy-runs.mjs:heavyWaiter', 'R16 guard。写しで足す', { entries: [true, true, true], copy: false }, 'green'),
@@ -303,8 +308,8 @@ export const GUARD_ROWS: readonly Pick<Row, 'id' | 'now' | 'title' | 'source' | 
   { id: 'A6', now: 'red', title: '読めない時に null・[]・false・undefined を返すのは boundedStartOf だけ', source: START, reader: 'R16 guard。readX を 1 本足した写し' },
 ];
 
-const m = (id: string, title: string, source: string, reader: string, reds: string): Mutation => ({
-  id, title, source, reader: `${reader}。変異は写しでなく product の差し替え`, reds: reds.split(' '),
+const m = (id: string, title: string, source: string, reader: string, reds: string, equivalent?: string): Mutation => ({
+  id, title, source, reader: `${reader}。変異は写しでなく product の差し替え`, reds: reds.split(' '), ...(equivalent ? { equivalent } : {}),
 });
 
 export const MUTATIONS: readonly Mutation[] = [
@@ -320,7 +325,7 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M5b', '錠へ渡す timeoutMs を短くしない', TAKE, 'R3 acquireMachineLockSync', 'X4d X4e S6 S12 F38'),
   m('M5c', '余りを残りが 2 秒を越える時だけ取る', TAKE, 'R3 acquireMachineLockSync', 'X4e'),
   m('M5d', 'unknown の無い時間切れに cause=unconfirmed を書かない', 'resource-budget.mjs:acquireHold', 'R3 acquireMachineLockSync', 'X4f S5 S13 F41 F42'),
-  m('M6', 'QUEUE_RETRIES に 3 を残す', MPQ, 'R13 precheck の答え', 'G14 G15'),
+  m('M6', 'QUEUE_RETRIES に 3 を残し、runQueue の tries にも 3 を戻す', MPQ, 'R13 precheck の答え', 'G14 G15'),
   m('M8', '段の待ちに予算を結ばない', MP, 'R1 readPsBounded・R10 grant', 'S3 S9 S17 S18 S19 S20'),
   m('M9', '取得を今の物に戻す', MP, 'R3 acquireMachineLockSync', 'S5 S11 S13 S14 S15 S16 S17'),
   m('M10', '試験の main の側で予算を渡す', 'resource-budget.mjs:waitWithoutBudget', 'R11 askWait', 'X7a'),
@@ -329,7 +334,8 @@ export const MUTATIONS: readonly Mutation[] = [
   m('M12', 'train の T との照らしを外す', MT, 'R7 rev-parse', 'G25 G26 G27 F37'),
   m('M13', 'precheck が expectHead を見ない', PRE, 'R7 rev-parse', 'X14'),
   m('M14', '受け口の原因を記録へ渡さない', MP, 'R13 precheck の答え', 'X11 S3 S5 S9 S11'),
-  m('M14b', '受け口を後の通知で上書きする', PRE, 'R13 precheck の答え', 'S23 S24'),
+  m('M14b', '受け口を後の通知で上書きする', PRE, 'R13 precheck の答え', 'S23 S24',
+    '等価の見込み: holdAllHeavy では、最初の保留の後の重い段と build の段は通知の前に held で飛ばされるので、受け口は 1 回の precheck で 2 度呼ばれない'),
   m('M15', '空きを読んだ後の残りの確かめを外す', WAIT, 'R10 grant', 'G4 G7 G10 S19 S20'),
   m('M19', 'lock が無い時に段を走らせる', PRE, 'R18 取得の答えの判定', 'X7c'),
   m('M20', '最初の保留の後、build の 3 段を止めない', PRE, 'R13 precheck の答え', 'S25'),
@@ -340,4 +346,6 @@ export const MUTATIONS: readonly Mutation[] = [
 
 /** The sizes the design counts (§4-6). */
 export const COUNTS = { G: 42, S: 27, X: 35, F: 19, A: 5, M: 28 };
+/** Of the 28 mutations, the ones expected to stay green. */
+export const EQUIVALENT_MUTATIONS = ['M14b'];
 export const GREEN_CONTROLS = ['G22', 'G31', 'G37', 'G40', 'G43', 'G46', 'X7a', 'X10', 'X13a', 'X15', 'X16', 'F36', 'F43', 'F45'];

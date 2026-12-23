@@ -11,8 +11,11 @@
  * between the two. The one exception is a lock asked for with no way to abandon it and more than 10 s to
  * wait — what the tools did before S1b: it is noted as asked, and tried for 500 ms.
  *
- * A row's clock is a number the fake sleep moves; the rows in which `ps` or the lock takes real time
- * (`real`) use the real one with a budget of at most 3 s.
+ * A row's clock is a number the fake sleep moves. In a row that waits for the lock in real time (`real`, with
+ * a budget of at most 3 s) that number also takes in the time inside the lock's own call, and nothing else:
+ * how long the fake `ps` takes to start is no part of any budget. For the same reason a `ps` that is to
+ * answer may take 20 s for real, whatever cap the tool gave it (the cap is noted, and judged by `capsOk`);
+ * one that is to hang is killed at the tool's own cap, 1 s or less.
  *
  * @vitest-environment node
  */
@@ -29,9 +32,9 @@ import { LAST_REQUIRED_CHECKS, main as mergePrMain, mergeLockName } from '../../
 import { main as mergeTrainMain, trainLockName } from '../../../../scripts/orchestrate/merge-train.mjs';
 import { main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import { readPsReal, waitForNoHeavy } from '../../../../scripts/orchestrate/heavy-runs.mjs';
-import { acquireMachineLockSync, lockPathOf, queueDirOf, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
+import { acquireMachineLockSync, lockPathOf, queueDirOf, sleepSync, ticketName } from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
 import {
-  COUNTS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, heldOf, unconfirmedOf,
+  COUNTS, EQUIVALENT_MUTATIONS, GREEN_CONTROLS, GUARD_ROWS, HELD_DOC, HELD_TEXT, MUTATIONS, ROWS, UNCONFIRMED_DOC, heldOf, unconfirmedOf,
 } from './resource-budget-4934.oracle';
 import { HEAD_A, HEAD_B, fakeGit, openPr } from './pr-fake';
 
@@ -94,7 +97,7 @@ type PsMode = 'idle' | 'busy' | 'fail' | 'hang' | 'real';
 interface Read { stage: Stage; n: number; ms: unknown; left: number }
 interface Knobs {
   budgetMs?: number;
-  /** The real clock and sleep. */
+  /** The time inside the lock's own call is real, and so are its sleeps. */
   real?: boolean;
   ps?: (read: Read) => PsMode;
   /** After `ps` answered, before the tool reads the answer. */
@@ -113,6 +116,8 @@ const HEAVY = 'cpu.heavy';
 const T0 = Date.UTC(2026, 11, 23, 0, 0);
 const BUDGET_MS = 120_000;
 const VERIFY_BUDGET_MS = 480_000;
+/** What a fake `ps` that answers may really take on a crowded machine. */
+const PS_ANSWER_MS = 20_000;
 
 interface Rig {
   t: number;
@@ -125,12 +130,14 @@ interface Rig {
   releases: string[];
   errors: string[];
   logs: string[];
-  budgetDeps: { resourceBudgetMs: number; resourceTimers?: Timers };
+  budgetDeps: { resourceBudgetMs: number; resourceTimers: Timers };
   outer: (budget: unknown) => WaitAnswer | { waitedMs: number };
   step: (limit: unknown) => unknown;
   error: (line: string) => void;
   log: (line: string) => void;
   sleep: (ms: number) => void;
+  /** What the acquisition sleeps with: for real inside the lock's own call of a `real` row. */
+  lockSleep: (ms: number) => void;
   now: () => Date;
   canTake: (name: string, root: string) => boolean;
   waits: () => Obs;
@@ -160,15 +167,15 @@ function restoreModes() {
 function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
   const budgetMs = knobs.budgetMs ?? defaultBudgetMs;
   const rig = {
-    knobs, budgetMs, t: 0, slept: 0, wall: 0, jump: 0, stage: 'before' as Stage, probing: false,
+    knobs, budgetMs, t: 0, slept: 0, lockedMs: 0, lockFrom: null as number | null, wall: 0, jump: 0, stage: 'before' as Stage, probing: false,
     counts: { before: 0, outer: 0, between: 0, step: 0 } as Record<Stage, number>,
     reads: [] as Read[], etimes: [] as unknown[], lockCaps: [] as number[], lockLeft: [] as number[], releases: [] as string[],
     errors: [] as string[], logs: [] as string[],
   };
-  const left = () => (knobs.real ? budgetMs : budgetMs - rig.t);
+  const elapsed = () => rig.t + rig.lockedMs + (rig.lockFrom === null ? 0 : performance.now() - rig.lockFrom);
+  const left = () => budgetMs - elapsed();
   const clock = () => {
-    if (knobs.real) return performance.now();
-    const at = rig.t;
+    const at = elapsed();
     rig.t += rig.jump;
     rig.jump = 0;
     return at;
@@ -178,6 +185,7 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
     rig.slept += ms;
     if (rig.slept > 1_000_000) throw new Error('the wait did not end');
   };
+  const lockSleep = (ms: number) => (rig.lockFrom === null ? sleep(ms) : sleepSync(ms));
   const error = (line: string) => void rig.errors.push(line);
   const log = (line: string) => void rig.logs.push(line);
 
@@ -196,8 +204,10 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
     }
     const read: Read = { stage: rig.stage, n: ++rig.counts[rig.stage], ms: options.timeout, left: left() };
     rig.reads.push(read);
-    fs.writeFileSync(modeFile, knobs.ps?.(read) ?? 'idle');
-    const out = go();
+    const mode = knobs.ps?.(read) ?? 'idle';
+    fs.writeFileSync(modeFile, mode);
+    const answers = mode !== 'hang' && Number(options.timeout) > 0;
+    const out = answers ? (real as RealSpawn)(command, argv, { ...options, timeout: PS_ANSWER_MS }) : go();
     knobs.onRead?.(read);
     return out;
   };
@@ -208,7 +218,14 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
     rig.lockCaps.push(options.timeoutMs);
     rig.lockLeft.push(left());
     const endless = options.timeoutMs > 10_000 && !options.shouldAbandon;
-    const lock = take(name, endless ? { ...options, timeoutMs: 500 } : options);
+    if (knobs.real) rig.lockFrom = performance.now();
+    let lock: Lock;
+    try {
+      lock = take(name, endless ? { ...options, timeoutMs: 500 } : options);
+    } finally {
+      if (rig.lockFrom !== null) rig.lockedMs += performance.now() - rig.lockFrom;
+      rig.lockFrom = null;
+    }
     if (!lock.acquired) return lock;
     const release = lock.release;
     lock.release = () => {
@@ -235,7 +252,7 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
       rig.stage = 'between';
     }
   };
-  const seams = { label: 't', error, ...(knobs.real ? {} : { sleep }) };
+  const seams = { label: 't', error, sleep };
   /** What the entries give (I6): the budgeted waits, or — before they exist — today's. */
   const outer = (budget: unknown) =>
     during('outer', () =>
@@ -283,8 +300,8 @@ function makeRig(knobs: Knobs = {}, defaultBudgetMs = BUDGET_MS): Rig {
     saidMoved: rig.errors.some((line) => /HEAD(?: of the train)? moved from/.test(line)),
   });
   running = Object.assign(rig, {
-    outer, step, error, log, sleep, canTake, waits, now: () => new Date(T0 + rig.wall + rig.t),
-    budgetDeps: { resourceBudgetMs: budgetMs, ...(knobs.real ? {} : { resourceTimers: { clock, sleep } }) },
+    outer, step, error, log, sleep, lockSleep, canTake, waits, now: () => new Date(T0 + rig.wall + rig.t),
+    budgetDeps: { resourceBudgetMs: budgetMs, resourceTimers: { clock, sleep: lockSleep } },
   });
   return running;
 }
@@ -803,7 +820,7 @@ function acquireAlone(knobs: Knobs & { holder?: number }): { obs: Obs; rig: Rig 
   const rig = makeRig(knobs);
   const budget = product().makeResourceBudget(rig.budgetMs, rig.budgetDeps.resourceTimers);
   if (knobs.zeroAt === 'lock') rig.jump = rig.budgetMs;
-  const lock = product().budgetedAcquire({ budget, name: HEAVY, root: heavyRoot, ...(knobs.real ? {} : { sleep: rig.sleep }) });
+  const lock = product().budgetedAcquire({ budget, name: HEAVY, root: heavyRoot, sleep: rig.lockSleep });
   const by = note(lock.heldBy);
   return {
     rig,
@@ -832,11 +849,12 @@ const slowRead = (stage: Stage, n: number, ms: number): Knobs => ({
 });
 const BUSY_PS: Knobs = { ps: when('outer', 'busy') };
 const NO_PS: Knobs = { ps: when('outer', 'fail') };
-/** `ps` really sleeps: the budget is what `spawnSync` really waits. */
+/** `ps` really sleeps: what is left of the budget is what `spawnSync` really waits for it. */
 const HANGING: Knobs = { ps: when('outer', 'hang'), budgetMs: 900 };
 const NO_STEP_PS: Knobs = { ps: when('step', 'fail') };
 const HANGING_STEP: Knobs = { ps: when('step', 'hang'), budgetMs: 900 };
-const LOCK_MS = 1200;
+/** The lock is waited for in real time: it gives up at 2 s, and 1 s is left for its answer to come within the budget. */
+const LOCK_MS = 3000;
 
 /** What an earlier part of the row left is gone (the fake `ps` and the locks stay). */
 function fresh() {
@@ -861,6 +879,7 @@ const MT_HEAD: EntryKnobs = { meanwhile: (at) => void g(at.trainDir(), '-c', 'co
 const QUEUE: Unit[] = [{ issue: 4245, pr: 4263 }, { issue: 4257, pr: 4264 }, { issue: 4243, pr: 4265 }];
 const TWO = QUEUE.slice(0, 2);
 const LANDED: Unit[] = [{ ...QUEUE[0], merged: true }, QUEUE[1]];
+const LANDED_AND_TWO: Unit[] = [...LANDED, QUEUE[2]];
 /** The first wait takes `first` ms of the budget; the second finds a heavy run (once: 15 s; or for ever), or cannot read. */
 const shared = (first: number, second: PsMode, forever: boolean): Knobs => ({
   ...slowRead('outer', 1, first),
@@ -1069,7 +1088,7 @@ const SCENES: Record<string, Scene> = {
   X4b: () => {
     const first = putTicket(1, recordOf(startSleeper().pid, { deadline: Date.now() - 120_000 }));
     const second = putTicket(2, recordOf(startSleeper().pid));
-    const { obs } = acquireAlone({ real: true, budgetMs: 300, etime: 'hang' });
+    const { obs } = acquireAlone({ real: true, budgetMs: 900, etime: 'hang' });
     return { ...obs, firstRetired: isDone(first), secondRetired: isDone(second) };
   },
   X4c: async () => {
@@ -1102,7 +1121,7 @@ const SCENES: Record<string, Scene> = {
   X4e: () => {
     sealQueue(0o300);
     return {
-      ms300: atMost(acquireAlone({ real: true, budgetMs: 300 }).obs, 150),
+      ms1000: atMost(acquireAlone({ real: true, budgetMs: 1000 }).obs, 500),
       ms1500: atMost(acquireAlone({ real: true, budgetMs: 1500 }).obs, 750),
     };
   },
@@ -1143,7 +1162,8 @@ const SCENES: Record<string, Scene> = {
     return acquireAlone({}).obs;
   },
   X13a: () => mp({}, LANDED),
-  X13b: () => mp(BUSY_PS, LANDED),
+  // The entry that runs first finds a heavy run three times (45 s) and goes on; the one after it finds one for ever.
+  X13b: () => mp({ ps: (r) => (r.stage === 'outer' && r.n !== 4 ? 'busy' : 'idle') }, LANDED_AND_TWO),
   X14: () => precheckAlone(() => ({ expectHead: HEAD_B })),
   X15: () => ({
     entries: ENTRIES.map((file) => givenByEntryOnly(sourceOf(file))),
@@ -1233,6 +1253,7 @@ describe('#4934 S1b: the table itself', () => {
   });
 
   it('every mutation names rows of the table that are red when it is in', () => {
+    expect(MUTATIONS.filter((r) => r.equivalent !== undefined).map((r) => r.id)).toEqual(EQUIVALENT_MUTATIONS);
     const red = new Set(ROWS.filter((r) => r.now === 'red' || r.id === 'X7a').map((r) => r.id));
     for (const { id, reds } of MUTATIONS) expect({ id, unknown: reds.filter((name) => !red.has(name)), some: reds.length > 0 }).toEqual({ id, unknown: [], some: true });
   });
