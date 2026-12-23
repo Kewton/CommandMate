@@ -61,7 +61,11 @@ const MAX_CONVERSATIONS = 256;
 export type CodexTurnAnswer =
   /** The last turn has no end yet. */
   | 'open'
-  /** The last turn ended, and a request sent less than 60 s ago is not in the record yet. */
+  /**
+   * The last turn ended, and a request sent less than 60 s ago is not in the record yet; or
+   * the record has a line that could not be read, an earlier turn may be open, and its last
+   * line or the last prompt is less than 60 s old.
+   */
   | 'waiting'
   /** Nothing to say: the caller keeps reading the seat as it does today. */
   | 'no_record';
@@ -121,6 +125,13 @@ export interface CodexTurnMarks {
   readonly turns: ReadonlyMap<string, CodexTurn>;
   /** The id of the last turn; null when there is none, or it is not named. */
   readonly last: string | null;
+  /**
+   * The last turn ended, but a line that could not be read may show that its last start is a
+   * copy, written while an earlier turn, which has no end, goes on.
+   */
+  readonly lastMayBeCopy: boolean;
+  /** When the last line that says so was written, epoch ms; null when none says it. */
+  readonly lastLineAt: number | null;
   /** The whole file was read, not only its end. */
   readonly whole: boolean;
   /** A line could not be read, or a mark names no turn: what is not seen may be in it. */
@@ -186,6 +197,14 @@ const TURN_CONTENT_KINDS: ReadonlySet<string> = new Set([
   'reasoning',
 ]);
 
+/** When a line was written, epoch ms; null when it does not say. */
+function writtenAt(line: string): number | null {
+  const record = parseLine(line);
+  if (record === null || record === 'unreadable') return null;
+  const at = Date.parse(readStringField(record, 'timestamp') ?? '');
+  return Number.isNaN(at) ? null : at;
+}
+
 function isTurnContent(line: string): boolean {
   if (!line.includes('"response_item"')) return false;
   const record = parseLine(line);
@@ -233,9 +252,12 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
 
   const turns = new Map<string, TurnSoFar>();
   let last: TurnMark | null = null;
-  let unreadSoFar = false;
-  /** Open turns a later start took the place of, though that start may be the copy. */
-  const mayBeLast: string[] = [];
+  let unreadLines = 0;
+  /**
+   * The turns that were last and open when a later start, which may be a copy, took their
+   * place; and with each the turns that began since, less the starts known to be older.
+   */
+  const replaced = new Map<string, Set<string>>();
   /**
    * Whether a start, written after the last turn's while that one is open, is known to be
    * of an older turn: a copy, which must not hide the open one.
@@ -250,7 +272,7 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
     if (isUnread(mark)) {
       // It may be a later start of any turn that ended so far.
       for (const turn of turns.values()) turn.settlesPrompt = false;
-      unreadSoFar = true;
+      unreadLines += 1;
     }
     if (mark === 'unreadable') continue;
     const { turnId } = mark;
@@ -259,10 +281,15 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
       const current = lastId === null || lastId === turnId ? undefined : turns.get(lastId);
       if (!isOlder(mark, current)) {
         // Unless the line that could not be read was an earlier start of this one: then it is the copy.
-        if (lastId !== null && current?.afterUnread && !current.ended) mayBeLast.push(lastId);
+        if (lastId !== null && current?.ended === false && unreadLines > 0) {
+          // Put in again at the end: the order says which was replaced last.
+          replaced.delete(lastId);
+          replaced.set(lastId, new Set());
+        }
         last = mark;
       }
       if (turnId === null) continue;
+      for (const [open, since] of replaced) if (open !== turnId && !isOlder(mark, turns.get(open))) since.add(turnId);
       const before = turns.get(turnId);
       const startedAt = !before?.started
         ? mark.at
@@ -275,7 +302,7 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
         started: true,
         ended: false,
         settlesPrompt: false,
-        afterUnread: before?.started ? before.afterUnread : unreadSoFar,
+        afterUnread: before?.started ? before.afterUnread : unreadLines > 0,
       });
     } else if (turnId !== null) {
       const own = turns.get(turnId);
@@ -294,7 +321,12 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
   const lastId: string | null = last?.turnId ?? null;
   // What may be the last turn and has no end is not passed over for one that ended.
   const lastEnded = lastId !== null && turns.get(lastId)?.ended === true;
-  const open = lastEnded ? mayBeLast.findLast((turnId) => turns.get(turnId)?.ended === false) : undefined;
+  const stillOpen = lastEnded ? [...replaced.keys()].filter((turnId) => turns.get(turnId)?.ended === false) : [];
+  const open = stillOpen.findLast((turnId) => turns.get(turnId)?.afterUnread);
+  // One line that could not be read makes a copy of one turn's start, not of two turns'. The
+  // open turn is one whose start is read, or one that such a line, one more, was the start of.
+  const openIsSeen = stillOpen.some((turnId) => (replaced.get(turnId)?.size ?? 0) <= unreadLines);
+  const openIsUnseen = [...turns.values()].filter(({ started }) => started).length < unreadLines;
   return {
     turns: new Map(
       [...turns].map(([turnId, { startedAt, ended, settlesPrompt }]) => [
@@ -303,6 +335,8 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
       ])
     ),
     last: open ?? lastId,
+    lastMayBeCopy: lastEnded && open === undefined && (openIsSeen || openIsUnseen),
+    lastLineAt: lines.reduceRight<number | null>((at, line) => at ?? writtenAt(line), null),
     whole,
     unreadable,
     contentOnlyTail: !whole && read.length === 0 && lines.some(isTurnContent),
@@ -354,7 +388,10 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
     !laterTurnEnded(prompt.at);
   // Only a turn that began after the send settles it. U does not: it may be another turn's.
   const inputLeft = inputAt !== null && !laterTurnEnded(inputAt);
-  const newest = Math.max(promptLeft ? prompt.at : -Infinity, inputLeft ? inputAt : -Infinity);
+  // An earlier turn may still be open: that is waited for from the newest there is. The send
+  // is not named: a record with a line that could not be read settles none, so it is left.
+  const doubtAt = marks.lastMayBeCopy ? Math.max(marks.lastLineAt ?? -Infinity, prompt?.at ?? -Infinity) : -Infinity;
+  const newest = Math.max(promptLeft ? prompt.at : -Infinity, inputLeft ? inputAt : -Infinity, doubtAt);
 
   const answer: CodexTurnAnswer = !turn.ended
     ? 'open'
