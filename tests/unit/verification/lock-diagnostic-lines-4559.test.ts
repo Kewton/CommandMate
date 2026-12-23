@@ -20,8 +20,9 @@
  * releaseAsHead), never the same observation as an acquisition's `lock-owner`, so D6 alone covers it.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
 import { machineLockPath } from '@/lib/verification/machine-lock';
+import { runWithProgress, treeMark } from '@tests/helpers/progress-wait';
+import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import * as lockSync from '../../../scripts/orchestrate/machine-lock-sync.mjs';
 import { bashSection, cleanRoots, deadPid, freshRoot, VERIFY_RUN, writeDeadHolder } from './lock-holder-identity-4558-harness';
 
@@ -116,7 +117,8 @@ const BASH_PRIME: Record<Acquisition, string> = {
   'after-d6': 'REREAD=once; lock_recover_only "$LK" "${LK%.lock}.queue" 0',
 };
 
-function bashCell(acquisition: Acquisition, event: Event) {
+/** One cell starts hundreds of processes: waited for by its progress (its lines, the lock's files), not by one clock (#4949). */
+async function bashCell(acquisition: Acquisition, event: Event) {
   const root = freshRoot(`r6-bash-${acquisition}-${event}`);
   const lockPath = machineLockPath('x', root);
   const s = SETUP[event];
@@ -127,25 +129,25 @@ R_N=0; J_N=0; REREAD=${s.reread}; JUDGE=${s.judge}
 echo "--- cell" >&2
 dead_holder
 lock_acquire x ${s.budgetSec}; echo "rc=$?"`;
-  const r = spawnSync('bash', ['-c', bashSection(body), 'bash', VERIFY_RUN], {
-    encoding: 'utf8',
-    timeout: 30000,
+  const r = await runWithProgress('bash', ['-c', bashSection(body), 'bash', VERIFY_RUN], {
+    label: `bash ${acquisition} × ${event}`,
+    marks: () => ({ files: treeMark(root) }),
     // #4621: the dead holder's liveness is the seam's (ESRCH on exactly its pid, before any kill is sent), never a real
     // kill -0: under a heavy run the pid of the exited `sh` can be reused by a live process, and D6 / the judgement then
     // read the holder as alive (the stage before names nothing: `before` 0, or the cell's rc moves).
     env: { ...process.env, CM_VERIFY_LOCK_ROOT: root, LK: lockPath, DEAD: String(deadPid()), CM_VERIFY_TEST_OBS_FAULT: `pid@@${deadPid()}=ESRCH` },
   });
-  const [before, cell] = (r.stderr ?? '').split('--- cell');
-  return { rc: (r.stdout ?? '').trim().split('\n').pop(), before: (before ?? '').split('\n'), lines: (cell ?? '').split('\n') };
+  const [before, cell] = r.stderr.split('--- cell');
+  return { rc: r.stdout.trim().split('\n').pop(), before: (before ?? '').split('\n'), lines: (cell ?? '').split('\n') };
 }
 
 describe.each(CELLS)('bash: $acquisition × $event', ({ acquisition, event, lines }) => {
-  it(`R / T lines: EIO ${lines.eio}, EACCES ${lines.eacces}`, () => {
-    const got = bashCell(acquisition, event);
+  it(`R / T lines: EIO ${lines.eio}, EACCES ${lines.eacces}`, async () => {
+    const got = await bashCell(acquisition, event);
     // The premise of the later acquisitions: the stage before named the same observation once.
     expect({ before: count(got.before, 'EIO') }).toEqual({ before: acquisition === 'first' ? 0 : 1 });
     expect({ rc: got.rc, eio: count(got.lines, 'EIO'), eacces: count(got.lines, 'EACCES') }).toEqual({ rc: TAKEN[event] ? 'rc=0' : 'rc=1', ...lines });
-  }, 30000);
+  }, REAL_SHELL_TEST_TIMEOUT_MS);
 });
 
 // --- sync JS (the control: not changed) ----------------------------------------------------------------
