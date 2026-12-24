@@ -602,13 +602,10 @@ describe('the gate itself', () => {
       '§2-9 at claude', '§2-9 at codex', '§2-9 reason claude', '§2-9 reason codex', '§2-9 skipped claude', '§2-9 skipped codex',
     ]);
     expect(idsIn('ALLOWED').filter((id) => !id.startsWith('§2-'))).toEqual([
-      'relay attempt claude', 'relay attempt codex', 'relay failed codex', 'relay owner claude', 'relay owner codex',
-      'relay updated claude', 'relay updated codex', 'ask codex',
+      'relay attempt claude', 'relay attempt codex', 'relay failed claude', 'relay failed codex', 'relay owner claude', 'relay owner codex',
+      'relay updated claude', 'relay updated codex', 'ask claude', 'ask codex',
     ]);
-    expect(idsIn('KNOWN_LIMIT')).toEqual([
-      '#4950 brief at', '#4950 brief bytes', '#4950 brief claim', '#4950 brief mode', '#4950 brief outcome', '#4950 brief state',
-      '#4950 relay hold', '#4950 relay state', '#4950 ask',
-    ]);
+    expect(idsIn('KNOWN_LIMIT')).toEqual([]);
   });
 
   it('names every write once, and has no line that no stage leaves', () => {
