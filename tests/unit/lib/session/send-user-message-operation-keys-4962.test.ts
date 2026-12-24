@@ -260,6 +260,27 @@ describe('sendUserMessage operation keys (Issue #4962)', () => {
     expect(rowsIn(db)).toHaveLength(0);
   });
 
+  it('I1d a keyed send refused before typing writes no row', async () => {
+    sendMessage.mockImplementationOnce(async () => {
+      throw new Error('prompt not ready');
+    });
+    const attempts: string[] = [];
+
+    const result = await sendUserMessage(db, {
+      worktreeId: WT,
+      content: 'hello',
+      cliToolId: 'claude',
+      operationKey: K1,
+      onAttempt: (attempt) => {
+        attempts.push(attempt.state);
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(attempts[attempts.length - 1]).toBe('not-sent');
+    expect(rowsIn(db)).toHaveLength(0);
+  });
+
   it('I2 recordUserTurn adopts a keyed send row and keeps its key', async () => {
     const content = 'prompt for adoption';
     const result = await send(db, content, { operationKey: K1 });

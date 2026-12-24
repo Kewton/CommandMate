@@ -700,7 +700,9 @@ PRAGMA integrity_check;
 sqlite3 -batch -bail <DB> < drop-v75.sql
 ```
 
-6. Check that `ok` is printed and that the command from step 3 now returns `74`. If either differs, do not start the earlier version; restore the snapshot from step 2 (the same way as the page linked in (a)).
+6. Check that `ok` is printed and that the command from step 3 now returns `74`. If not, do not start the earlier version.
+   - Still `75`: the database has not changed. Do not restore the snapshot; check that every server is stopped and read the error that was printed.
+   - `74` but no `ok`: make sure every server is stopped, then restore the snapshot from step 2 (the same way as the page linked in (a)). The snapshot is at version 75, so start the current version, not the earlier one.
 7. Install the earlier version and start it.
 
 ---
