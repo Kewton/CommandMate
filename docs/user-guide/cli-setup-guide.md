@@ -782,6 +782,33 @@ commandmate start --daemon   # または npm start
 commandmate --version
 ```
 
+### 前のバージョンへ戻す（データベースの版 75）
+
+版 75 で `chat_messages` に列 `operation_keys`（送信の番号）を追加しました。版 75 のデータベースは、それより前の CommandMate では起動を拒否されます。
+
+戻し方は 2 つあります。
+
+- (a) 移行の直前に自動で取られるスナップショットに戻す: スナップショットより後の記録は失われます。
+- (b) 列だけを削除する: 記録は残り、失うのは送信の番号だけです。
+
+(b) の手順:
+
+1. そのデータベースを使うサーバーを**すべて**停止する（`--issue` のサーバーも含む）。
+2. スナップショットを取る: `sqlite3 <DB> "VACUUM INTO '<写し>'"`。データベースのファイルだけをコピーしないでください（WAL にある新しい記録が抜けることがあります）。
+3. `sqlite3 -bail <DB>` に下の SQL を流す。`-bail` は必ず付けてください（無いと、列を削除できなくても次へ進み、版の行だけが消えます）。
+4. `ok` が出たのを確認してから、前のバージョンをインストールして起動する。
+
+**版 75 が最新の間だけの手順です**: `SELECT MAX(version) FROM schema_version` が 75 でないときは実行しないでください。
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS idx_chat_messages_operation_keys;
+ALTER TABLE chat_messages DROP COLUMN operation_keys;
+DELETE FROM schema_version WHERE version = 75;
+COMMIT;
+PRAGMA integrity_check;
+```
+
 ---
 
 ## アンインストール

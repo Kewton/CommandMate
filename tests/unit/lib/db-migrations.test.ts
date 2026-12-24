@@ -39,8 +39,8 @@ describe('db-migrations', () => {
 
   describe('CURRENT_SCHEMA_VERSION', () => {
     it('should be 61 after Migration #61 (session notes, #2427)', () => {
-      // #4538: v74 (the relay's requester tool) is the head.
-      expect(CURRENT_SCHEMA_VERSION).toBe(74);
+      // #4962: v75 (the send operation keys on the chat_messages row) is the head.
+      expect(CURRENT_SCHEMA_VERSION).toBe(75);
     });
   });
 

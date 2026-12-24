@@ -669,6 +669,33 @@ After upgrading, verify the version:
 commandmate --version
 ```
 
+### Going Back to an Earlier Version (database version 75)
+
+Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate refuses to start on a version 75 database.
+
+There are two ways back:
+
+- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost.
+- (b) Drop only the column: the records remain and only the send operation keys are lost.
+
+Steps for (b):
+
+1. Stop **all** servers using that database (including `--issue` servers).
+2. Take a snapshot: `sqlite3 <DB> "VACUUM INTO '<copy>'"`. Do not copy only the database file (new records in the WAL may be missing).
+3. Feed the SQL below to `sqlite3 -bail <DB>`. Always pass `-bail` (without it, sqlite3 carries on after a failed column drop, and only the version row is removed).
+4. After `ok` appears, install the earlier version and start it.
+
+**Only while version 75 is the latest**: do not run this when `SELECT MAX(version) FROM schema_version` is not 75.
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS idx_chat_messages_operation_keys;
+ALTER TABLE chat_messages DROP COLUMN operation_keys;
+DELETE FROM schema_version WHERE version = 75;
+COMMIT;
+PRAGMA integrity_check;
+```
+
 ---
 
 ## Uninstalling

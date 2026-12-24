@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { liveWorktreeSql } from './migrations/worktree-archive';
 import type { ChatMessage, MessageType, PromptAnsweredBy, PromptData } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
+import { isSendOperationKey } from '@/types/send-operation-key';
 import { createLogger } from '@/lib/logger';
 
 const logger = createLogger('chat-db');
@@ -76,10 +77,17 @@ type ChatMessageRow = {
   cli_tool_id: string | null;
   instance_id: string | null;
   archived: number;
+  operation_keys: string | null;
 };
+
+function parseOperationKeys(raw: string | null): string[] {
+  if (!raw) return [];
+  return raw.split(/\s+/).filter(isSendOperationKey);
+}
 
 function mapChatMessage(row: ChatMessageRow): ChatMessage {
   const cliToolId = (row.cli_tool_id as CLIToolType | null) ?? 'claude';
+  const operationKeys = parseOperationKeys(row.operation_keys);
   return {
     id: row.id,
     worktreeId: row.worktree_id,
@@ -94,6 +102,7 @@ function mapChatMessage(row: ChatMessageRow): ChatMessage {
     cliToolId,
     instanceId: row.instance_id ?? cliToolId,
     archived: row.archived === 1,
+    ...(operationKeys.length > 0 ? { operationKeys } : {}),
   };
 }
 
@@ -190,11 +199,15 @@ export function createMessage(
   const cliToolId = message.cliToolId || 'claude';
   // Issue #868: instance_id defaults to the primary instance (=== cliToolId).
   const instanceId = message.instanceId || cliToolId;
+  const operationKeysValue =
+    message.operationKeys && message.operationKeys.length > 0
+      ? message.operationKeys.join(' ')
+      : null;
 
   const stmt = db.prepare(`
     INSERT INTO chat_messages
-    (id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, operation_keys)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   stmt.run(
@@ -209,7 +222,8 @@ export function createMessage(
     message.messageType || 'normal',
     message.promptData ? JSON.stringify(message.promptData) : null,
     cliToolId,
-    instanceId
+    instanceId,
+    operationKeysValue
   );
 
   // Update worktree's updated_at timestamp
@@ -220,7 +234,13 @@ export function createMessage(
     updateLastUserMessage(db, message.worktreeId, message.content, message.timestamp);
   }
 
-  return { id, ...message, archived: false };
+  const { operationKeys, ...fields } = message;
+  return {
+    id,
+    ...fields,
+    ...(operationKeys && operationKeys.length > 0 ? { operationKeys } : {}),
+    archived: false,
+  };
 }
 
 /**
@@ -317,7 +337,7 @@ export function getMessages(
     return { clause, params };
   };
 
-  const SELECT_COLS = `SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived`;
+  const SELECT_COLS = `SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys`;
 
   // Issue #1407: pair-unit paging. Resolve a timestamp cutoff so the newest `limit`
   // user turns are fully included (with all their assistant rows). This keeps the
@@ -362,7 +382,7 @@ export function getLastUserMessage(
   worktreeId: string
 ): ChatMessage | null {
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ? AND role = 'user' ${ACTIVE_FILTER}
     ORDER BY timestamp DESC
@@ -401,7 +421,7 @@ export function findMessageByRequestId(
   requestId: string
 ): ChatMessage | null {
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ? AND request_id = ?
     ORDER BY timestamp DESC
@@ -506,7 +526,7 @@ export function findUnkeyedUserMessages(
     : 'AND request_id IS NULL';
 
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ?
       AND role = 'user'
@@ -574,7 +594,7 @@ export function getLastMessage(
   worktreeId: string
 ): ChatMessage | null {
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ? ${ACTIVE_FILTER}
     ORDER BY timestamp DESC
@@ -786,7 +806,7 @@ export function getMessagesByDateRange(
   const { after, before, includeArchived = false } = options;
 
   let query = `
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE timestamp >= ? AND timestamp < ?
       AND ${liveWorktreeSql('worktree_id')}
@@ -812,7 +832,7 @@ export function getMessageById(
   messageId: string
 ): ChatMessage | null {
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE id = ?
   `);
@@ -873,7 +893,7 @@ export function markPendingPromptsAsAnswered(
   // publishes a `ChatMessage`, and re-reading each row afterwards would be a
   // second query per prompt for data this statement already has to visit.
   const selectStmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ?
       AND instance_id = ?
@@ -1124,7 +1144,7 @@ export interface ChatMessageWithRowId {
 }
 
 /** The columns every rowid read returns, with the rowid in front. */
-const ROWID_SELECT_COLS = `SELECT rowid AS rowid, id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived`;
+const ROWID_SELECT_COLS = `SELECT rowid AS rowid, id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys`;
 
 type ChatMessageRowWithRowId = ChatMessageRow & { rowid: number };
 
@@ -1298,7 +1318,7 @@ export function getLastUserMessageForInstance(
   instanceId: string
 ): ChatMessage | null {
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ? AND role = 'user' ${ACTIVE_FILTER}
       AND COALESCE(cli_tool_id, 'claude') = ?
@@ -1326,7 +1346,7 @@ export function getLatestOpenPromptMessage(
   instanceId: string
 ): ChatMessage | null {
   const stmt = db.prepare(`
-    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
     FROM chat_messages
     WHERE worktree_id = ? AND message_type = 'prompt' ${ACTIVE_FILTER}
       AND COALESCE(cli_tool_id, 'claude') = ?

@@ -59,6 +59,7 @@ import {
   updateLastUserMessage,
   clearInProgressMessageId,
   getMessages,
+  getMessageById,
   deleteMessageById,
 } from '@/lib/db';
 import { CLIToolManager } from '@/lib/cli-tools/manager';
@@ -144,6 +145,13 @@ export interface SendUserMessageParams {
    * one is measured from.
    */
   requestId?: string;
+  /**
+   * Issue #4962: this send's operation key, written to
+   * `chat_messages.operation_keys`. Not put in `requestId`, which means something
+   * else and would make history import miss the keyed row. Only the send route
+   * passes it; relay and timer do not.
+   */
+  operationKey?: string;
   /** Validated absolute image path (send API only; Timer never sets this). */
   absoluteImagePath?: string;
   /** Validated Copilot model to switch to before sending (send API only). */
@@ -697,6 +705,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
   // the poller recorded during the `/model` wait is the newest row by then, so
   // the user row above it is no longer mistaken for one nobody answered.
   let orphanedMessageIdToDelete: string | null = null;
+  let orphanedOperationKeys: string[] = [];
   try {
     const recentMessages = getMessages(db, worktreeId, {
       limit: 1,
@@ -710,6 +719,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       recentMessages[0].content === content
     ) {
       orphanedMessageIdToDelete = recentMessages[0].id;
+      orphanedOperationKeys = recentMessages[0].operationKeys ?? [];
     }
   } catch (error) {
     // Log but don't fail - cleanup candidate discovery is best-effort
@@ -899,6 +909,24 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       ? inputStartedAt
       : pendingResponseTimestamp;
 
+  // Issue #4962: the orphan may have received keys while this send waited to type;
+  // re-read it so the retry inherits them. Any failure keeps the earlier read.
+  let previousOperationKeys = orphanedOperationKeys;
+  if (orphanedMessageIdToDelete) {
+    try {
+      const previous = getMessageById(db, orphanedMessageIdToDelete);
+      if (previous) previousOperationKeys = previous.operationKeys ?? [];
+    } catch (error) {
+      logger.warn('failed-to-reread-orphaned-operation-keys', { error: getErrorMessage(error) });
+    }
+  }
+  const operationKeys = Array.from(
+    new Set([
+      ...(params.operationKey ? [params.operationKey] : []),
+      ...previousOperationKeys,
+    ])
+  );
+
   // 5. Create user message in database (History source: chat_messages).
   const message = createMessage(db, {
     worktreeId,
@@ -909,6 +937,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
     cliToolId,
     instanceId,
     requestId: params.requestId,
+    ...(operationKeys.length > 0 ? { operationKeys } : {}),
   });
 
   // 5b. Broadcast the user row (Issue #2195).
