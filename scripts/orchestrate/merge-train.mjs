@@ -23,8 +23,9 @@
  * report. The precheck of the train writes to `<run-dir>/train/`, never to the run record merge-pr reads.
  *
  * Exit code: 0 green (or no candidate left), 1 red / a condition or a command failed / green only after
- * a re-run (`green-after-rerun-unverified`, design I5 and V9), 2 usage / not eligible, 3 the precheck is
- * on hold, 4 the base moved (rebuild limit reached), 124 lock / registration / CI timeout.
+ * a re-run (`green-after-rerun-unverified`, design I5 and V9), 2 usage / not eligible, 3 on hold: the waits
+ * for the machine's other heavy runs and for cpu.heavy used up their budget (120 s per holding of the train
+ * lock, rebuilds included: resource-budget.mjs, #4934 S1b) or could not be read — nothing was pushed —, 4 the base moved (rebuild limit reached), 124 lock / registration / CI timeout.
  *
  * Usage:
  *   node scripts/orchestrate/merge-train.mjs --run-dir <dir> --issues <range> --queue <issue[/item][@pr],...>
@@ -41,8 +42,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { appendRecord, inItem, precheckFor, readRecords } from './run-log.mjs';
 import { acquireMachineLockSync, describeOwner, lockPathOf, readHolder } from './machine-lock-sync.mjs';
-import { machineLockRoot, main as runPrecheckMain, optionsFromNote, realStepWaiter } from './precheck.mjs';
-import { heavyWaiter } from './heavy-runs.mjs';
+import { budgetedPrecheckDeps, machineLockRoot, main as runPrecheckMain, optionsFromNote } from './precheck.mjs';
+import { UNNAMED_HOLD, askWait, budgetOf, budgetProblem, entryWaits, holdFields, rerunHint, waitHold, waitWithoutBudget } from './resource-budget.mjs';
 import {
   DEFAULT_CI_TIMEOUT_SEC,
   DEFAULT_POLL_SEC,
@@ -810,8 +811,10 @@ export function formatReport(report) {
  *   lockRoot?: string, mergeLockRoot?: string, pgid?: number, lockSleep?: (ms: number) => void,
  *   acquireTrainLock?: typeof acquireMachineLockSync, runPrecheck?: typeof runPrecheckMain,
  *   pid?: number, random?: () => string,
- *   waitHeavy?: () => void,   before each train's precheck (#4631); only the entry gives the real one
- *   waitHeavyStep?: (timeoutMs: number) => { timedOut?: boolean } | void,   before each vitest step in it (#4934; default: waitHeavy); only the entry gives the real one
+ *   waitHeavy?: (budget?: object) => { state?: string, waitedMs?: number } | void,   before each train's precheck (#4631), asked with the budget when there is one (#4934 S1b); only the entry gives the real one (entryWaits)
+ *   waitHeavyStep?: (limit: object | number) => { state?: string, timedOut?: boolean } | void,   before each heavy step in it (#4934); only the entry gives the real one (entryWaits). `limit`: the budget, which needs this wait — without it the precheck is not started; with no budget, the milliseconds, and waitHeavy stands in for it
+ *   resourceBudgetMs?: number,   the budget of those waits and of cpu.heavy (#4934 S1b); only the entry gives it, and without it they wait as before
+ *   resourceTimers?: { clock?: () => number, sleep?: (ms: number) => void },   a test's clock for that budget
  *   acquireHeavyLock?: (timeoutMs: number) => { acquired: boolean, waitedMs: number, heldBy: string | null, release: () => void },
  * }} [deps]
  * @returns {number} exit code
@@ -833,6 +836,8 @@ export function main(argv, deps = {}) {
   };
   const parsed = parseArgs(argv);
   if ('error' in parsed) return early(2, parsed.refused ? parsed.error : `${parsed.error}\n${USAGE}`);
+  const noBudget = budgetProblem(deps);
+  if (noBudget) return early(1, noBudget);
   const o = parsed.options;
   const repoDir = deps.repoDir ?? process.cwd();
   const home = deps.home ?? os.homedir();
@@ -869,9 +874,11 @@ export function main(argv, deps = {}) {
   }
 
   try {
+    // One budget for the train lock's holding, a rebuild included (#4934 S1b).
+    const budget = budgetOf(deps);
     let rebuilds = 0;
     for (;;) {
-      const result = oneTrain(o, { ...deps, run, sleep, now, log, error, repoDir, home, lock, trainLine, rebuilds });
+      const result = oneTrain(o, { ...deps, run, sleep, now, log, error, repoDir, home, lock, trainLine, rebuilds, budget });
       if (result.rebuild && rebuilds < Number(o.rebuildMax)) {
         rebuilds += 1;
         continue;
@@ -998,21 +1005,44 @@ function oneTrain(o, deps) {
     }
     const args = precheckArgs({ runDir: o.runDir, issues: o.issues, worktree: trainDir, B0, candidates: kept });
     // No other heavy run on the machine before the train's precheck starts its own (#4631).
-    deps.waitHeavy?.();
+    const waited = deps.budget ? askWait(deps.budget, deps.waitHeavy) : waitWithoutBudget(deps.waitHeavy);
+    // The tree is still the train's after the wait — before a hold, which would ask to run the same thing again (#4934 S1b).
+    const headAfterWait = git(run, trainDir, ['rev-parse', 'HEAD']).trim();
+    if (headAfterWait !== T) throw new TrainStop(1, `HEAD of the train moved from ${T.slice(0, 7)} to ${headAfterWait.slice(0, 7)} during the wait — not pushed`);
+    if (waited.state !== 'free') {
+      const cause = waitHold('outer', waited);
+      trainLine('fail', 'stopped', id, `exit=3 ${holdFields(cause)}`);
+      return finish('stopped', 3, `on hold before checking ${T.slice(0, 7)}: ${holdFields(cause)}; not pushed — ${rerunHint(cause, 'merge-train')}`);
+    }
+    let held = null;
+    const onHeld = (cause) => {
+      held = cause;
+    };
+    const stepWaiter = deps.waitHeavyStep ?? deps.waitHeavy;
     // The train judges no table contract (#4664 PR-2b α): no read and no seal in the train's run — each
     // PR's own precheck and merge-pr's step 4 hold the table; a train's green is no merge permission.
     const code = (deps.runPrecheck ?? runPrecheckMain)(args, {
       run, now, log, error, home, table: false,
-      // As in merge-pr (#4934): the precheck waits again before each vitest step, and each of them holds cpu.heavy.
-      ...(deps.waitHeavyStep ?? deps.waitHeavy ? { waitHeavy: deps.waitHeavyStep ?? deps.waitHeavy } : {}),
-      lockNarrowTests: true,
-      // A test seam of precheck.mjs main, passed through when given.
-      ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+      // As in merge-pr (#4934): the precheck waits again before each vitest step, and each of them holds
+      // cpu.heavy; with a budget, all of the wiring is budgetedPrecheckDeps's.
+      ...(deps.budget
+        ? budgetedPrecheckDeps({
+            budget: deps.budget, waiter: deps.waitHeavyStep, expectHead: T, onHeld,
+            home, sleep: deps.resourceTimers?.sleep, acquireHeavyLock: deps.acquireHeavyLock,
+          })
+        : {
+            ...(stepWaiter ? { waitHeavy: stepWaiter } : {}),
+            ...(deps.acquireHeavyLock ? { acquireHeavyLock: deps.acquireHeavyLock } : {}),
+            lockNarrowTests: true, expectHead: T, onHeld,
+          }),
     });
     report.precheck = { args, exit: code };
     if (code !== 0) {
-      trainLine('fail', 'stopped', id, `precheck=${code}`);
-      return finish('stopped', code === 3 ? 3 : 1, `the precheck of ${T.slice(0, 7)} exited ${code} — not pushed`);
+      // A failure beside a hold stays exit 1; the step that was not run is named with it (#4934 S1b).
+      const cause = held ?? (code === 3 ? UNNAMED_HOLD : null);
+      trainLine('fail', 'stopped', id, `precheck=${code}${cause ? ` ${holdFields(cause)}` : ''}`);
+      const why = cause ? `; ${code === 3 ? `${holdFields(cause)}; ${rerunHint(cause, 'merge-train')}` : `also not run: ${holdFields(cause)}`}` : '';
+      return finish('stopped', code === 3 ? 3 : 1, `the precheck of ${T.slice(0, 7)} exited ${code} — not pushed${why}`);
     }
 
     phase('push');
@@ -1166,7 +1196,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   if (process.env[INNER_ENV] === '1') {
     delete process.env[INNER_ENV];
-    process.exit(main(process.argv.slice(2), { pgid: process.pid, waitHeavy: heavyWaiter({ label: 'merge-train' }), waitHeavyStep: realStepWaiter('merge-train') }));
+    process.exit(main(process.argv.slice(2), { pgid: process.pid, ...entryWaits('merge-train') }));
   } else {
     runOuter(process.argv.slice(2)).then((code) => process.exit(code));
   }
