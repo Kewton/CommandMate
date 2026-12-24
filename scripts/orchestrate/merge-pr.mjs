@@ -1268,8 +1268,12 @@ export function mergeOne(o, deps) {
                 condition === 'stage' && reason === 'step-name'
                   ? 'a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, '
                   : '';
+              const failedJobsLabel =
+                condition === 'run' && reason === 'attempt'
+                  ? 'failed jobs of attempt 1 (the red now may differ): '
+                  : 'failed jobs: ';
               error(
-                `merge #${issue}: not merged — ${names} (6-3); no-rerun=${condition}:${reason}; failed jobs: ${describeFailedJobs(reads, ids)}${detail}; ${warning}run by hand: ${commands}`
+                `merge #${issue}: not merged — ${names} (6-3); no-rerun=${condition}:${reason}; ${failedJobsLabel}${describeFailedJobs(reads, ids)}${detail}; ${warning}run by hand: ${commands}`
               );
               return 1;
             };
