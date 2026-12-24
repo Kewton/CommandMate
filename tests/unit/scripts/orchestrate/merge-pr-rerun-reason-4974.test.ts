@@ -16,6 +16,7 @@
  * @vitest-environment node
  */
 
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -204,6 +205,18 @@ function runMerge(w: World, fake: Fake, options: { run?: RunFn; onSleep?: (look:
   return { code, err: errors.join('\n'), errors, log: logs.join('\n') };
 }
 
+/** How the run last ended, for the I1 table: '' when merged, else the stop in the last record. */
+function stoppedOf(w: World, merged: boolean): string {
+  if (merged) return '';
+  const last = readRecords(w.runDir, '3477').records.at(-1) as { note?: string } | undefined;
+  const note = last?.note ?? '';
+  const noRerun = /(?:^|\s)no-rerun=([^\s]+)/.exec(note);
+  if (noRerun) return noRerun[1];
+  if (/(?:^|\s)after-rerun(?:\s|$)/.test(note)) return 'after-rerun';
+  if (note.includes('base-moved')) return 'base-moved';
+  return `unknown:${note}`;
+}
+
 const RUN_LINK = linkOf(RUN, 1);
 const OTHER_RUN_LINK = linkOf('777', 2);
 
@@ -241,6 +254,7 @@ defineTableTest<MainOutcome>({
     priorRerun: { values: [false, true], neutral: false },
     attempt: { values: [1, 2], neutral: 1 },
     developMove: { values: ['stay', 'moves'], neutral: 'stay' },
+    next: { values: ['red', 'green'], neutral: 'red' },
   },
   oracle: i1Oracle,
   run: (row: TableRow): MainOutcome => {
@@ -257,9 +271,10 @@ defineTableTest<MainOutcome>({
     if (failure === 'cancelled' || failure === 'cancel') {
       runJobs = { '555': [{ ...jobWithFailedStep(1, 'Lint', 'Install dependencies'), conclusion: 'cancelled' }] };
     }
+    const answers = failure !== 'green' && row.next === 'green' ? [checks, GREEN_CHECKS] : [checks];
     const fake = fakeGit({
       prs: [openPr()],
-      checks: [checks],
+      checks: answers,
       rangeFiles: row.diff === 'package' ? ['package.json', 'src/x.ts'] : ['src/x.ts'],
       runJobs,
       ...(row.attempt === 2 ? { runAttempt: { '555': 2 } } : {}),
@@ -278,10 +293,13 @@ defineTableTest<MainOutcome>({
         fake.state.behind = true;
       } : undefined,
     });
+    expect(fake.unexpected).toEqual([]);
+    const merged = fake.ghCalls('pr merge').length > 0;
     return {
       exit: result.code,
-      merged: fake.ghCalls('pr merge').length > 0,
+      merged,
       reruns: fake.ghCalls('run rerun').length,
+      stopped: stoppedOf(w, merged),
     };
   },
 });
@@ -824,6 +842,70 @@ describe('#4974 I2 (main): the diff read pins --no-renames, -z and the waited SH
   });
 });
 
+describe('#4974 I2 (main): real git rename and deletion of package.json stop as diff:guarded', () => {
+  it('先に赤: git diff --no-renames lists the old path on a rename and the path on a deletion', () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-rerun-rename-4974-'));
+    dirs.push(repo);
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
+    env.GIT_CONFIG_GLOBAL = '/dev/null';
+    env.GIT_CONFIG_NOSYSTEM = '1';
+    const runGit = (args: string[]) => {
+      const out = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args], {
+        cwd: repo,
+        encoding: 'utf8',
+        env,
+      });
+      return { status: out.status ?? 1, stdout: String(out.stdout ?? ''), stderr: String(out.stderr ?? '') };
+    };
+    const git = (args: string[]): string => {
+      const out = runGit(args);
+      if (out.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${out.stderr}`);
+      return out.stdout;
+    };
+
+    git(['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(repo, 'package.json'), '{"name":"fixture"}\n');
+    git(['add', 'package.json']);
+    git(['commit', '-q', '-m', 'base']);
+    const base = git(['rev-parse', 'HEAD']).trim();
+
+    git(['checkout', '-q', '-b', 'renamed']);
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    git(['mv', 'package.json', 'docs/moved.json']);
+    git(['commit', '-q', '-m', 'rename to docs/moved.json']);
+    const renamed = git(['rev-parse', 'HEAD']).trim();
+
+    git(['checkout', '-q', '-b', 'deleted', base]);
+    fs.rmSync(path.join(repo, 'package.json'));
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'delete package.json']);
+    const deleted = git(['rev-parse', 'HEAD']).trim();
+
+    const renameDiff = runGit(['diff', '--no-renames', '--name-only', '-z', `${base}...${renamed}`]);
+    const deleteDiff = runGit(['diff', '--no-renames', '--name-only', '-z', `${base}...${deleted}`]);
+    expect(renameDiff.status).toBe(0);
+    expect(deleteDiff.status).toBe(0);
+    expect(judgeRerun({ head: renamed, diff: renameDiff, failed: [], runs: {} })).toEqual({
+      send: false,
+      condition: 'diff',
+      reason: 'guarded',
+      paths: ['package.json'],
+    });
+    expect(judgeRerun({ head: deleted, diff: deleteDiff, failed: [], runs: {} })).toEqual({
+      send: false,
+      condition: 'diff',
+      reason: 'guarded',
+      paths: ['package.json'],
+    });
+
+    const detected = runGit(['diff', '-M', '--name-only', '-z', `${base}...${renamed}`]);
+    expect(detected.status).toBe(0);
+    expect(detected.stdout.split('\0')).toContain('docs/moved.json');
+    expect(detected.stdout.split('\0')).not.toContain('package.json');
+  });
+});
+
 describe('#4974 I7: all runs are judged before sending, and the attempt is read again right before sending', () => {
   it('先に赤: two runs, the second one not allowed — nothing is sent', () => {
     const w = world();
@@ -833,7 +915,7 @@ describe('#4974 I7: all runs are judged before sending, and the attempt is read 
     });
     const fake = fakeGit({
       prs: [openPr()],
-      checks: [checks],
+      checks: [checks, GREEN_CHECKS],
       runJobs: {
         '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')],
         '777': [jobWithFailedStep(2, 'Integration Tests', 'Run integration tests')],
@@ -846,13 +928,15 @@ describe('#4974 I7: all runs are judged before sending, and the attempt is read 
     expect(fake.ghCalls('api')).toHaveLength(4);
     expect(r.err).toContain('no-rerun=stage:step-name');
     expect(lastCiNote(w)).toContain('no-rerun=stage:step-name');
+    expect(r.err).toContain('a red of the code is fixed, not re-run');
+    expect(fake.unexpected).toEqual([]);
   });
 
   it('先に赤: the attempt moves to 2 after the judgement and before sending — nothing is sent', () => {
     const w = world();
     const fake = fakeGit({
       prs: [openPr()],
-      checks: [fullChecks({ Lint: { bucket: 'fail' } })],
+      checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
       runJobs: jobsFor(E3_LINT),
     });
     let moved = false;
@@ -871,13 +955,19 @@ describe('#4974 I7: all runs are judged before sending, and the attempt is read 
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
     expect(r.err).toContain('no-rerun=attempt:2');
     expect(lastCiNote(w)).toContain('no-rerun=attempt:2');
+    expect(r.err).toContain('Lint(Install dependencies:failure)');
+    expect(fake.unexpected).toEqual([]);
   });
 
   it('先に赤: after already running is refused, the next look sees a test failure — no extra send, exit 1', () => {
     const w = world();
     const fake = fakeGit({
       prs: [openPr()],
-      checks: [fullChecks({ Lint: { bucket: 'fail' } })],
+      checks: [
+        fullChecks({ Lint: { bucket: 'fail' } }),
+        fullChecks({ Lint: { bucket: 'fail' } }),
+        GREEN_CHECKS,
+      ],
       runJobs: jobsFor(E3_LINT),
       rerunFailures: ['run 555 cannot be rerun; This workflow is already running'],
     });
@@ -891,7 +981,9 @@ describe('#4974 I7: all runs are judged before sending, and the attempt is read 
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
     expect(r.err).toContain('no-rerun=stage:step-name');
     expect(lastCiNote(w)).toContain('no-rerun=stage:step-name');
+    expect(r.err).toContain('a red of the code is fixed, not re-run');
     expect(readRecords(w.runDir, '3477').records.some((r: { note?: string }) => /(^| )rerun=/.test(r.note ?? ''))).toBe(false);
+    expect(fake.unexpected).toEqual([]);
   });
 });
 
@@ -907,7 +999,7 @@ describe('#4974 I8: after a re-run was sent, another execution on the same HEAD 
     expect(first.ghCalls('run rerun')).toHaveLength(1);
     const second = fakeGit({
       prs: [openPr()],
-      checks: [fullChecks({ Lint: { bucket: 'fail' } })],
+      checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
       runJobs: jobsFor(E3_LINT),
     });
     const r = runMerge(w, second);
@@ -915,6 +1007,9 @@ describe('#4974 I8: after a re-run was sent, another execution on the same HEAD 
     expect(second.ghCalls('run rerun')).toHaveLength(0);
     expect(second.ghCalls('api')).toHaveLength(0);
     expect(second.ghCalls('pr merge')).toHaveLength(0);
+    expect(lastCiNote(w)).toContain('after-rerun');
+    expect(first.unexpected).toEqual([]);
+    expect(second.unexpected).toEqual([]);
   });
 });
 
@@ -929,7 +1024,7 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
       '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')],
       '777': [jobWithFailedStep(2, 'Integration Tests', 'Install dependencies')],
     };
-    const fake = fakeGit({ prs: [openPr()], checks: [checks], runJobs: jobs });
+    const fake = fakeGit({ prs: [openPr()], checks: [checks, GREEN_CHECKS], runJobs: jobs });
     const run: RunFn = (command, args, opts) => {
       if (command === 'gh' && args[0] === 'run' && args[1] === 'view' && args[2] === '777') {
         return { status: 0, stdout: JSON.stringify({ status: 'completed', attempt: 2 }), stderr: '' };
@@ -946,11 +1041,14 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
     );
     expect(rerun).toHaveLength(1);
     expect(rerun[0].note).toContain('rerun=555 why=E3');
-    const second = fakeGit({ prs: [openPr()], checks: [checks], runJobs: jobs });
+    const second = fakeGit({ prs: [openPr()], checks: [checks, GREEN_CHECKS], runJobs: jobs });
     const later = runMerge(w, second);
     expect(later.code).toBe(1);
     expect(second.ghCalls('run rerun')).toHaveLength(0);
     expect(second.ghCalls('api')).toHaveLength(0);
+    expect(lastCiNote(w)).toContain('after-rerun');
+    expect(fake.unexpected).toEqual([]);
+    expect(second.unexpected).toEqual([]);
   });
 
   it('対照: first of two E3 runs is sent, the second is refused already running, then the PR head moves — no "not re-run", one rerun=555 record', () => {
@@ -962,6 +1060,7 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
           Lint: { bucket: 'fail' },
           'Integration Tests': { bucket: 'fail', link: OTHER_RUN_LINK },
         }),
+        GREEN_CHECKS,
       ],
       runJobs: {
         '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')],
@@ -990,6 +1089,95 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
     expect(rerun).toHaveLength(1);
     expect(rerun[0].note).toContain('rerun=555');
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.code).toBe(124);
+    expect(fake.unexpected).toEqual([]);
+  });
+});
+
+describe('#4974 I7 (main): stopped messages show the failed jobs and steps', () => {
+  it('先に赤: diff:guarded names the failed job and step, without the manual re-run warning', () => {
+    const w = world();
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
+      rangeFiles: ['package.json'],
+      runJobs: jobsFor(E3_LINT),
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.err).toContain('no-rerun=diff:guarded');
+    expect(r.err).toContain('Lint(Install dependencies:failure)');
+    expect(r.err).not.toContain('a red of the code is fixed, not re-run');
+    expect(fake.unexpected).toEqual([]);
+  });
+
+  it('先に赤: run:attempt names the failed job and step and run=555', () => {
+    const w = world();
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
+      runJobs: jobsFor(E3_LINT),
+      runAttempt: { '555': 2 },
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.err).toContain('no-rerun=run:attempt');
+    expect(r.err).toContain('Lint(Install dependencies:failure)');
+    expect(r.err).toContain('run=555');
+    expect(fake.unexpected).toEqual([]);
+  });
+
+  it('先に赤: a red check without a run id stops with no-rerun=checks:link, no send, exit 1', () => {
+    const w = world();
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [
+        fullChecks({
+          Lint: { bucket: 'fail', link: 'https://github.com/Kewton/CommandMate/actions/runs/no-number/job/1' },
+        }),
+        GREEN_CHECKS,
+      ],
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.err).toContain('no-rerun=checks:link');
+    expect(lastCiNote(w)).toContain('no-rerun=checks:link');
+    expect(fake.unexpected).toEqual([]);
+  });
+
+  it('先に赤: a rerun answered 504 whose confirmation read is also 5xx says it could not read whether it went through', () => {
+    const w = world();
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
+      runJobs: jobsFor(E3_LINT),
+    });
+    let sends = 0;
+    let views = 0;
+    const run: RunFn = (command, args, opts) => {
+      if (command === 'gh' && args[0] === 'run' && args[1] === 'view' && args[2] === '555') {
+        views += 1;
+        if (views > 1) return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      if (command === 'gh' && args[0] === 'run' && args[1] === 'rerun' && args[2] === '555') {
+        sends += 1;
+        return { status: 1, stdout: '', stderr: 'HTTP 504: Gateway Timeout' };
+      }
+      return fake.run(command, args, opts);
+    };
+    const r = runMerge(w, fake, { run });
+    expect(r.code).toBe(1);
+    expect(sends).toBe(1);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.err).toContain('could not read whether it went through');
+    expect(r.err).not.toContain('it did not go through');
+    expect(fake.unexpected).toEqual([]);
   });
 });
 
@@ -1145,7 +1333,7 @@ describe('#4974 I9 (main): unreadable or malformed reads stop with no-rerun and 
       const w = world();
       const fake = fakeGit({
         prs: [openPr()],
-        checks: [fullChecks({ Lint: { bucket: 'fail' } })],
+        checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
         runJobs: jobsFor(E3_LINT),
       });
       const r = runMerge(w, fake, { run: testCase.makeRun(fake) });
@@ -1156,6 +1344,8 @@ describe('#4974 I9 (main): unreadable or malformed reads stop with no-rerun and 
       expect(lastCiNote(w)).toContain(`no-rerun=${testCase.expected}`);
       expect(r.err).not.toContain('unexpected gh');
       expect(r.err).not.toContain('unexpected git');
+      if (testCase.expected === 'jobs:unreadable') expect(r.err).toContain('jobs unreadable');
+      expect(fake.unexpected).toEqual([]);
     });
   }
 });
@@ -1191,6 +1381,55 @@ describe('#4974 I10: the green record carries attempt= and after-rerun=', () => 
     const note = lastCiOkNote(w);
     expect(note).toContain('attempt=2');
     expect(note).toContain('after-rerun=555');
+  });
+
+  it('先に赤: a green on a HEAD an earlier execution re-ran records after-rerun=555', () => {
+    const w = world();
+    appendRecord(w.runDir, '3477', {
+      issue: 3477,
+      stage: 'ci',
+      result: 'fail',
+      head: HEAD,
+      note: 'checks=fail:1 failed=Lint:fail rerun=555 why=E3',
+    });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [GREEN_CHECKS],
+      runAttempt: { '555': 2 },
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    const note = lastCiOkNote(w);
+    expect(note).toContain('after-rerun=555');
+    expect(note).toContain('attempt=2');
+    expect(/after-rerun=([^\s]+)/.exec(note)?.[1]).toBe('555');
+    expect(note).not.toContain('after-rerun=555,555');
+    expect(fake.unexpected).toEqual([]);
+  });
+
+  it('対照: an earlier re-run on another HEAD does not add after-rerun', () => {
+    const w = world();
+    appendRecord(w.runDir, '3477', {
+      issue: 3477,
+      stage: 'ci',
+      result: 'fail',
+      head: 'b'.repeat(40),
+      note: 'checks=fail:1 failed=Lint:fail rerun=555 why=E3',
+    });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [GREEN_CHECKS],
+      runAttempt: { '555': 2 },
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    const note = lastCiOkNote(w);
+    expect(note).not.toContain('after-rerun');
+    expect(note).toContain('attempt=2');
   });
 
   it('先に赤: a manually re-run green has attempt=2 only', () => {
@@ -1317,6 +1556,15 @@ describe('#4974 I11: the stage names the re-run rule reads are in ci-pr.yml, bef
     expect(problems).toEqual([]);
   });
 
+  it('対照: a parse -> stringify copy with no word changed is []', () => {
+    const base = fs.readFileSync(CI_PATH, 'utf8');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-rerun-stage-4974-'));
+    dirs.push(dir);
+    const copy = path.join(dir, 'ci-pr.yml');
+    fs.writeFileSync(copy, stringify(parse(base)));
+    expect(workflowProblems(fs.readFileSync(copy, 'utf8'))).toEqual([]);
+  });
+
   it('対照（陰性）: copies of ci-pr.yml with one stage name changed are red', () => {
     const base = fs.readFileSync(CI_PATH, 'utf8');
     const mutations: Array<{ from: string; to: string }> = [
@@ -1357,6 +1605,10 @@ const LIFECYCLE_SCRIPTS = [
   'preprepare',
   'prepare',
   'postprepare',
+  // `npm ci`'s arborist reify also runs these; not confirmed for the npm version in CI.
+  'predependencies',
+  'dependencies',
+  'postdependencies',
 ] as const;
 const DEP_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
 const isFileOrLink = (value: unknown): boolean =>

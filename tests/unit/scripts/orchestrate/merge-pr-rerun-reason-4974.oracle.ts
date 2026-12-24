@@ -168,26 +168,48 @@ export interface MainOutcome {
   exit: number;
   merged: boolean;
   reruns: number;
+  /** The reason the run stopped, `''` when merged. */
+  stopped: string;
 }
 
 /**
- * I1's reference reading, by hand:
+ * I1's reference reading, by hand, in this order:
  *   - green checks merge (exit 0, no re-run), whatever the other axes say;
- *   - a HEAD already re-run stops (exit 1, no merge, no second re-run) before reading;
- *   - a red run is re-run only when its failed job is E3 (`Install dependencies`), the diff is
- *     safe, and the run is still attempt 1; otherwise it stops (exit 1) without a re-run;
- *   - after that re-run, a base that moved during the wait stops with exit 4, otherwise the
- *     same red checks stop with exit 1.
+ *   - a HEAD already re-run stops `after-rerun` (exit 1, no merge, no second re-run);
+ *   - a diff touching the closed paths stops `diff:guarded`; attempt 2 stops `run:attempt`;
+ *   - a test red stops `stage:step-name`; cancelled / cancel stop `stage:job-conclusion`;
+ *   - an E3 red sends one re-run: a base that moved during the wait stops `base-moved`
+ *     (exit 4); staying red (`next=red`) stops `after-rerun` (exit 1); turning green
+ *     (`next=green`) merges with the one re-run (exit 0).
+ * Unknown axis values throw.
  */
 export function i1Oracle(row: TableRow): MainOutcome {
-  const failure = String(row.failure);
-  const diff = String(row.diff);
-  const priorRerun = row.priorRerun === true;
-  const attempt = Number(row.attempt);
-  const developMove = String(row.developMove);
-  if (failure === 'green') return { exit: 0, merged: true, reruns: 0 };
-  if (priorRerun) return { exit: 1, merged: false, reruns: 0 };
-  const sends = failure === 'e3' && diff === 'safe' && attempt === 1;
-  if (!sends) return { exit: 1, merged: false, reruns: 0 };
-  return { exit: developMove === 'moves' ? 4 : 1, merged: false, reruns: 1 };
+  const failure = row.failure;
+  const diff = row.diff;
+  const priorRerun = row.priorRerun;
+  const attempt = row.attempt;
+  const developMove = row.developMove;
+  const next = row.next;
+  if (!['e3', 'test-red', 'cancelled', 'cancel', 'green'].includes(failure as string)) {
+    throw new Error(`unknown I1 failure: ${String(failure)}`);
+  }
+  if (!['safe', 'package'].includes(diff as string)) throw new Error(`unknown I1 diff: ${String(diff)}`);
+  if (typeof priorRerun !== 'boolean') throw new Error(`unknown I1 priorRerun: ${String(priorRerun)}`);
+  if (attempt !== 1 && attempt !== 2) throw new Error(`unknown I1 attempt: ${String(attempt)}`);
+  if (!['stay', 'moves'].includes(developMove as string)) {
+    throw new Error(`unknown I1 developMove: ${String(developMove)}`);
+  }
+  if (!['red', 'green'].includes(next as string)) throw new Error(`unknown I1 next: ${String(next)}`);
+
+  if (failure === 'green') return { exit: 0, merged: true, reruns: 0, stopped: '' };
+  if (priorRerun) return { exit: 1, merged: false, reruns: 0, stopped: 'after-rerun' };
+  if (diff === 'package') return { exit: 1, merged: false, reruns: 0, stopped: 'diff:guarded' };
+  if (attempt === 2) return { exit: 1, merged: false, reruns: 0, stopped: 'run:attempt' };
+  if (failure === 'test-red') return { exit: 1, merged: false, reruns: 0, stopped: 'stage:step-name' };
+  if (failure === 'cancelled' || failure === 'cancel') {
+    return { exit: 1, merged: false, reruns: 0, stopped: 'stage:job-conclusion' };
+  }
+  if (developMove === 'moves') return { exit: 4, merged: false, reruns: 1, stopped: 'base-moved' };
+  if (next === 'red') return { exit: 1, merged: false, reruns: 1, stopped: 'after-rerun' };
+  return { exit: 0, merged: true, reruns: 1, stopped: '' };
 }
