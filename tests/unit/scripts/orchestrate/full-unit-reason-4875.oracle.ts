@@ -762,8 +762,8 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
   switch (row.invariant as string) {
     case 'I1':
       return {
-        defaultSha: 'b435a2785016f98a407749f0d0900fc266a9b17b5c0b7871ea91f7a7270eda60',
-        explicitUnitRelatedSha: 'b435a2785016f98a407749f0d0900fc266a9b17b5c0b7871ea91f7a7270eda60',
+        defaultSha: 'f2ef4c47cc46a02932f7c382da07a57a65fcfdd80faf32039d1ae1459683957a',
+        explicitUnitRelatedSha: 'f2ef4c47cc46a02932f7c382da07a57a65fcfdd80faf32039d1ae1459683957a',
       };
     case 'I2':
       return {
