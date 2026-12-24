@@ -921,12 +921,14 @@ function writeBaseline(argv, { root, log, now, readCache, readStore, readBaselin
 /** Where an untracked, uncommitted or ignored file changes what the self-check reads. */
 const SELFCHECK_WATCHED = ['src', 'tests', 'scripts'];
 
-/** Never committed (the contract and a worker's own notes): no part of the diff, no news on stderr. */
+/** Where a worker keeps its contract and notes. An untracked file here is not of the diff and not news; a tracked one is both. */
 const SELFCHECK_OWN_NOTES = /^(\.commandmate\/tasks|dev-reports)\//;
 
 const SELFCHECK_CODE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const SELFCHECK_GUARDS = 'tests/unit/guards/';
 const SELFCHECK_DOCS = 'tests/unit/docs/';
+/** The last line of the list. Whoever runs the list looks for it: a list without it is cut short. */
+const SELFCHECK_LAST_LINE = 'tests/unit/docs';
 
 /** Every route exports some of these; a route is matched by its path and its directory. */
 const HTTP_METHOD_EXPORTS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
@@ -976,14 +978,15 @@ const splitNul = (text) => text.split('\0').filter(Boolean);
  * followed by its old path, and both count.
  *
  * @param {string} text
- * @returns {string[]}
+ * @returns {{ file: string, untracked: boolean }[]}
  */
 function statusPaths(text) {
   const fields = splitNul(text);
   const paths = [];
   for (let i = 0; i < fields.length; i++) {
-    paths.push(fields[i].slice(3));
-    if (/[RC]/.test(fields[i].slice(0, 2)) && i + 1 < fields.length) paths.push(fields[++i]);
+    const code = fields[i].slice(0, 2);
+    paths.push({ file: fields[i].slice(3), untracked: code === '??' });
+    if (/[RC]/.test(code) && i + 1 < fields.length) paths.push({ file: fields[++i], untracked: false });
   }
   return paths;
 }
@@ -1003,10 +1006,10 @@ function selfcheckState(root) {
   const ignored = splitNul(
     selfcheckGit(root, ['ls-files', '-o', '-i', '--exclude-standard', '-z', '--', ...SELFCHECK_WATCHED])
   ).filter((file) => SELFCHECK_CODE.test(file));
-  const outside = statusPaths(selfcheckGit(root, status)).filter(
-    (file) => !SELFCHECK_WATCHED.includes(file.split('/')[0]) && !SELFCHECK_OWN_NOTES.test(file)
-  );
-  const uncommitted = statusPaths(watched);
+  const outside = statusPaths(selfcheckGit(root, status))
+    .filter(({ file, untracked }) => !SELFCHECK_WATCHED.includes(file.split('/')[0]) && !(untracked && SELFCHECK_OWN_NOTES.test(file)))
+    .map(({ file }) => file);
+  const uncommitted = statusPaths(watched).map(({ file }) => file);
   return { head, uncommitted, ignored, outside, key: JSON.stringify([head, watched, ignored, outside]) };
 }
 
@@ -1264,10 +1267,40 @@ async function buildSelfcheckList(root, base, deps) {
 }
 
 /**
+ * From here on this process fails unless the returned function was called. node
+ * ends with exit 0 when nothing said otherwise: a promise of vitest's API that
+ * never settles, or a `process.exit(0)` in what it loads, would pass for a list.
+ *
+ * Never removed: between a failure and the end, something else can still exit 0.
+ * It ends the process itself, so a later `exit` listener cannot set 0 again, and
+ * keeps a code that is not 0 (3 stays 3).
+ *
+ * @returns {() => void}
+ */
+function failUnlessListed() {
+  let listed = false;
+  process.once('exit', () => {
+    if (listed) return;
+    if (!process.exitCode) {
+      try {
+        fs.writeSync(2, `${LOG_PREFIX} list-selfcheck: ended before the list was written\n`);
+      } catch {
+        // stderr is gone: the exit code still says it
+      }
+    }
+    process.exit(process.exitCode || 2);
+  });
+  return () => {
+    listed = true;
+  };
+}
+
+/**
  * `--list-selfcheck --base <ref>` (#4868): the self-check's test files on stdout,
  * everything else on stderr. Runs no test and writes no record.
  *
- * exit 0: the whole list was written (one line or more, every guard in it).
+ * exit 0: the whole list was written, every guard in it, and its last line is
+ *   SELFCHECK_LAST_LINE.
  * exit 2: usage, not at the root, git or the related set failed, an empty set, or
  *   the write failed (only then can a part of the list be on stdout).
  * exit 3: something under src/, tests/, scripts/ is not committed, or the
@@ -1279,10 +1312,12 @@ async function buildSelfcheckList(root, base, deps) {
  *   collectSet?: typeof collectRelatedSet,
  *   findTextScanTests?: typeof findTextScanTests,
  *   writeList?: (text: string) => void,
+ *   watchExit?: typeof failUnlessListed,
  * }} deps
  * @returns {Promise<number>}
  */
 async function listSelfcheck(argv, deps) {
+  const listed = (deps.watchExit ?? failUnlessListed)();
   if (argv.length !== 3 || argv[1] !== '--base' || !argv[2] || argv[2].startsWith('-')) {
     console.error('Usage: node scripts/run-related-unit-tests.mjs --list-selfcheck --base <ref>');
     return 2;
@@ -1294,12 +1329,14 @@ async function listSelfcheck(argv, deps) {
   );
   try {
     const { files, notes } = await buildSelfcheckList(deps.root ?? process.cwd(), argv[2], deps);
-    for (const note of notes) console.error(`${LOG_PREFIX} ${note}`);
     try {
-      (deps.writeList ?? writeAllToStdout)(`${files.join('\n')}\n`);
+      (deps.writeList ?? writeAllToStdout)(`${[...files, SELFCHECK_LAST_LINE].join('\n')}\n`);
     } catch (error) {
       throw new SelfcheckStop(2, [`could not write the list: ${/** @type {Error} */ (error).message}`]);
     }
+    listed();
+    // After the list: the `base=` line in a worker's return stands for a list that was written.
+    for (const note of notes) console.error(`${LOG_PREFIX} ${note}`);
     return 0;
   } catch (error) {
     const lines = error instanceof SelfcheckStop ? error.lines : [/** @type {Error} */ (error).message || String(error)];
