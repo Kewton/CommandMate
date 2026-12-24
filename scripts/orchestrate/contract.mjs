@@ -16,8 +16,8 @@
  *                            # tells the worker to fold into develop's changelog.d/<issue>.md (a key suffix alone does not)
  *   title: "<Issue title>"   # required
  *   kind: feature            # feature | bug | refactor | docs
- *   agent: claude            # claude | command-code (antigravity was replaced by command-code, #4238)
- *   model: opus              # opus | sonnet ("-" / omitted for command-code)
+ *   agent: claude            # claude | command-code | opencode-v2 (antigravity was replaced by command-code, #4238)
+ *   model: opus              # opus | sonnet ("-" / omitted for command-code / opencode-v2)
  *   gates: [lint, typecheck, unit-related]   # omitted: the kind's default, with build-server when the scope reaches the server build and --worktree's verify.yaml declares it
  *   scope: ["scripts/orchestrate/**"]   # changelog.d/<issue>.md is added for you
  *   decisions: ["…"]         # answers to the Issue's open questions
@@ -377,7 +377,7 @@ const KINDS = {
   refactor: { label: '整理', section: 'Changed', type: 'refactor' },
   docs: { label: 'ドキュメント', section: 'Documentation', type: 'docs' },
 };
-const AGENTS = ['claude', 'command-code'];
+const AGENTS = ['claude', 'command-code', 'opencode-v2'];
 /**
  * Workers that no longer take the easy tier (Issue #4238): the config is refused
  * with the worker that replaced it, so a config written before the switch does

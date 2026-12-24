@@ -164,11 +164,11 @@ unit ゲートで同型を弾くが、契約側にも明示すること。
 - **goal が 8,000 文字を超えると生成が失敗する**（契約の上限）。Issue 本文を要点に縮めた `issueBodyFile` を渡し直す。検査するのは parser が数える文字列と同じで（末尾に改行を足さない。YAML は `|-`）、ちょうど 8,000 文字は生成も送信も通る（#4135）
 - `scope` に `CHANGELOG.md` / `docs/module-reference.md` を書くと生成が失敗する（2-4-1）。`requireCommit: true` は常に入る
 - 同じ設定で再実行しても契約は変わらない（`unchanged`）。中身の違う契約が既にあると止まる。送信前に直すときだけ `--force`
-- `agent` は `claude` か `command-code`（易、#4238）。`agent: antigravity` は契約を作らず、`command-code` に置き換えた旨を出して止まる（exit 1）。`command-code` に `model` は書かない（docs/orchestrate/command-code.md）
+- `agent` は `claude` か `command-code`（易、#4238）か `opencode-v2`（#4878）。`agent: antigravity` は契約を作らず、`command-code` に置き換えた旨を出して止まる（exit 1）。`command-code` と `opencode-v2` に `model` は書かない（docs/orchestrate/command-code.md、docs/orchestrate/workers.md）
 
 ## 2-4 src を触る契約の build-server
 
-`typecheck`（`npx tsc --noEmit`）は `tsconfig.json` だけを読み、`lib` は `esnext`。サーバーのビルドの `tsconfig.server.json` は `tsconfig.base.json` の `ES2022` までで、`include` も別にある。
+`typecheck`（`NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit`）は `tsconfig.json` だけを読み、`lib` は `esnext`。サーバーのビルドの `tsconfig.server.json` は `tsconfig.base.json` の `ES2022` までで、`include` も別にある。
 だから「サーバーのビルドだけで落ちる型エラー」は `typecheck` を通る。実例（#4124）: #4114 のコードが #4115 で初めてサーバーのビルドに入り、`isWellFormed` が CI の `Build` で落ちた。
 
 決定（#4135）: 新しいゲートは足さず、既にある `build-server` を、生成器の既定に入れる。`gates` を省略し、scope が `src/` の下か `server.ts`・`tsconfig.server.json`・`tsconfig.base.json` に届くときだけ `[lint, typecheck, build-server, unit-related]` になる。「届く」は scope ゲートの意味（`src/lib/verification/scope-gate-glob.ts`）で読む: `src` 単独、`**/*.ts`、`{src,docs}/**` も届く。
