@@ -103,8 +103,7 @@ function runSingle(flags: string[], state: CheckState): MergeOutcome {
   if (state === 'one-fail') {
     const said = err.join('\n');
     expect(said).toContain('no-rerun=stage:step-name');
-    expect(said).toContain('Security Audit');
-    expect(said).toContain('Run security audit');
+    expect(said).toContain('Security Audit(Run security audit:failure)');
     expect(said).not.toContain('unexpected gh');
     expect(said).not.toContain('unexpected git');
     expect(fake.unexpected).toEqual([]);
@@ -189,8 +188,7 @@ function runQueued(flags: string[], state: CheckState, position: 'middle' | 'las
   if (state === 'one-fail') {
     const said = err.join('\n');
     expect(said).toContain('no-rerun=stage:step-name');
-    expect(said).toContain('Security Audit');
-    expect(said).toContain('Run security audit');
+    expect(said).toContain('Security Audit(Run security audit:failure)');
     expect(said).not.toContain('unexpected gh');
     expect(said).not.toContain('unexpected git');
     expect(targetFake.unexpected).toEqual([]);

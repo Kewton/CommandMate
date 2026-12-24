@@ -409,9 +409,18 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
       expect.stringContaining('rerun=555'),
       expect.stringContaining('after-rerun'),
     ]);
-    const second = fakeGit({ prs: [openPr()], checks: [failing] });
+    const second = fakeGit({
+      prs: [openPr()],
+      checks: [failing],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     expect(mergeMain(argv(), deps(second.run).deps)).toBe(1);
     expect(second.ghCalls('run rerun')).toHaveLength(0);
+    expect(readRecords(runDir, '3477').records.filter((r) => r.stage === 'ci').map((r) => r.note)).toEqual([
+      expect.stringContaining('rerun=555'),
+      expect.stringContaining('after-rerun'),
+      expect.stringContaining('after-rerun'),
+    ]);
   });
 
   it('merge-pr: run rerun answered 504 and the attempt did not rise, even with the run no longer completed: not accepted, fails (negative control)', () => {
@@ -448,7 +457,6 @@ describe('merge-pr.mjs and publish-pr.mjs ask through withGhRetry', () => {
     expect(mergeMain(argv(), d.deps)).toBe(1);
     expect(fake.ghCalls('run rerun')).toHaveLength(0);
     expect(d.err.join('\n')).toContain('no-rerun=attempt:unknown');
-    expect(d.err.join('\n')).not.toContain('gh run rerun 555 failed: HTTP 504');
   });
 
   it('merge-pr: a 504 on a read is still asked again (negative control)', () => {

@@ -196,6 +196,7 @@ describe('item 2: 落ちたジョブの再実行は run の完走を待つ', () 
     expect(merge(second).code).toBe(1);
     expect(second.ghCalls('run rerun')).toHaveLength(0);
     expect(second.ghCalls('api')).toHaveLength(0);
+    expect(ciNotes().filter((note) => /(^| )after-rerun( |$)/.test(note))).toHaveLength(2);
   });
 
   it('negative control: a run already finished is re-run at the first look, with no wait', () => {

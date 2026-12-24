@@ -838,7 +838,6 @@ describe('#4974 I2 (main): the diff read pins --no-renames, -z and the waited SH
     const diffs = fake.gitCalls('diff').filter((c) => c.args.includes('-z') && c.args.includes('--name-only'));
     expect(diffs).toHaveLength(1);
     expect(diffs[0].args).toEqual(['-C', w.worktree, 'diff', '--no-renames', '--name-only', '-z', `origin/develop...${HEAD}`]);
-    expect(diffs[0].args).not.toContain('HEAD');
   });
 });
 
@@ -1007,7 +1006,12 @@ describe('#4974 I8: after a re-run was sent, another execution on the same HEAD 
     expect(second.ghCalls('run rerun')).toHaveLength(0);
     expect(second.ghCalls('api')).toHaveLength(0);
     expect(second.ghCalls('pr merge')).toHaveLength(0);
-    expect(lastCiNote(w)).toContain('after-rerun');
+    expect(second.ghCalls('pr checks')).toHaveLength(1);
+    const afterRerun = readRecords(w.runDir, '3477').records.filter(
+      (record: { stage: string; note?: string }) =>
+        record.stage === 'ci' && /(^| )after-rerun( |$)/.test(record.note ?? '')
+    );
+    expect(afterRerun).toHaveLength(2);
     expect(first.unexpected).toEqual([]);
     expect(second.unexpected).toEqual([]);
   });
@@ -1036,6 +1040,7 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
     expect(fake.ghCalls('run rerun')).toHaveLength(1);
     expect(fake.ghCalls('run rerun')[0].args[2]).toBe('555');
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.err).toContain('sent rerun=555; failed jobs: Lint(Install dependencies:failure)');
     const rerun = readRecords(w.runDir, '3477').records.filter(
       (record: { stage: string; note?: string }) => record.stage === 'ci' && /(^| )rerun=/.test(record.note ?? '')
     );
@@ -1087,7 +1092,7 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
       (record: { stage: string; note?: string }) => record.stage === 'ci' && /(^| )rerun=/.test(record.note ?? '')
     );
     expect(rerun).toHaveLength(1);
-    expect(rerun[0].note).toContain('rerun=555');
+    expect(rerun[0].note).toContain('rerun=555 why=E3');
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
     expect(r.code).toBe(124);
     expect(fake.unexpected).toEqual([]);
@@ -1109,6 +1114,7 @@ describe('#4974 I7 (main): stopped messages show the failed jobs and steps', () 
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
     expect(r.err).toContain('no-rerun=diff:guarded');
     expect(r.err).toContain('Lint(Install dependencies:failure)');
+    expect(r.err).toContain('failed jobs: Lint(Install dependencies:failure)');
     expect(r.err).not.toContain('a red of the code is fixed, not re-run');
     expect(fake.unexpected).toEqual([]);
   });
@@ -1126,9 +1132,33 @@ describe('#4974 I7 (main): stopped messages show the failed jobs and steps', () 
     expect(fake.ghCalls('run rerun')).toHaveLength(0);
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
     expect(r.err).toContain('no-rerun=run:attempt');
-    expect(r.err).toContain('Lint(Install dependencies:failure)');
+    expect(r.err).toContain('failed jobs of attempt 1 (the red now may differ): Lint(Install dependencies:failure)');
     expect(r.err).toContain('run=555');
     expect(fake.unexpected).toEqual([]);
+  });
+
+  it('先に赤: run:attempt with another red at attempt 1 says the names are of attempt 1', () => {
+    const w = world();
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [fullChecks({ Lint: { bucket: 'fail' } }), GREEN_CHECKS],
+      runJobs: jobsFor({
+        '555': [
+          { id: 1, name: 'Lint', step: 'Install dependencies' },
+          { id: 2, name: 'Integration Tests', step: 'Install dependencies' },
+        ],
+      }),
+      runAttempt: { '555': 2 },
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(fake.unexpected).toEqual([]);
+    expect(r.err).toContain('no-rerun=run:attempt');
+    expect(r.err).toContain(
+      'failed jobs of attempt 1 (the red now may differ): Lint(Install dependencies:failure); Integration Tests(Install dependencies:failure)'
+    );
   });
 
   it('先に赤: a red check without a run id stops with no-rerun=checks:link, no send, exit 1', () => {
@@ -1178,6 +1208,35 @@ describe('#4974 I7 (main): stopped messages show the failed jobs and steps', () 
     expect(r.err).toContain('could not read whether it went through');
     expect(r.err).not.toContain('it did not go through');
     expect(fake.unexpected).toEqual([]);
+  });
+
+  it('先に赤: stage:job-conclusion lists every failed job', () => {
+    const w = world();
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [
+        fullChecks({
+          Lint: { bucket: 'fail', link: linkOf(RUN, 1) },
+          'Integration Tests': { bucket: 'fail', link: linkOf(RUN, 2) },
+        }),
+        GREEN_CHECKS,
+      ],
+      runJobs: {
+        '555': [
+          jobWithFailedStep(1, 'Lint', 'Install dependencies'),
+          { ...jobWithFailedStep(2, 'Integration Tests', 'Install dependencies'), conclusion: 'cancelled' },
+        ],
+      },
+    });
+    const r = runMerge(w, fake);
+    expect(r.code).toBe(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(fake.unexpected).toEqual([]);
+    expect(r.err).toContain('no-rerun=stage:job-conclusion');
+    expect(r.err).toContain(
+      'failed jobs: Lint(Install dependencies:failure); Integration Tests(Install dependencies:failure)'
+    );
   });
 });
 
@@ -1392,6 +1451,13 @@ describe('#4974 I10: the green record carries attempt= and after-rerun=', () => 
       head: HEAD,
       note: 'checks=fail:1 failed=Lint:fail rerun=555 why=E3',
     });
+    appendRecord(w.runDir, '3477', {
+      issue: 3477,
+      stage: 'ci',
+      result: 'fail',
+      head: HEAD,
+      note: 'checks=fail:1 failed=Lint:fail rerun=555 why=E3',
+    });
     const fake = fakeGit({
       prs: [openPr()],
       checks: [GREEN_CHECKS],
@@ -1405,7 +1471,6 @@ describe('#4974 I10: the green record carries attempt= and after-rerun=', () => 
     expect(note).toContain('after-rerun=555');
     expect(note).toContain('attempt=2');
     expect(/after-rerun=([^\s]+)/.exec(note)?.[1]).toBe('555');
-    expect(note).not.toContain('after-rerun=555,555');
     expect(fake.unexpected).toEqual([]);
   });
 
@@ -1610,6 +1675,18 @@ const LIFECYCLE_SCRIPTS = [
   'dependencies',
   'postdependencies',
 ] as const;
+const LIFECYCLE_NAMES_BY_HAND = [
+  'preinstall',
+  'install',
+  'postinstall',
+  'prepublish',
+  'preprepare',
+  'prepare',
+  'postprepare',
+  'predependencies',
+  'dependencies',
+  'postdependencies',
+] as const;
 const DEP_SECTIONS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
 const isFileOrLink = (value: unknown): boolean =>
   typeof value === 'string' && (value.startsWith('file:') || value.startsWith('link:'));
@@ -1734,7 +1811,7 @@ describe('#4974 I12: the premise that only the root is read by npm ci', () => {
   });
 
   it('対照（陰性）: breaking each premise in a copy under os.tmpdir() turns it red', () => {
-    for (const name of LIFECYCLE_SCRIPTS) {
+    for (const name of LIFECYCLE_NAMES_BY_HAND) {
       const dir = premiseCopies({
         pkg: (pkg) => {
           const scripts = (pkg.scripts ??= {}) as Record<string, string>;
