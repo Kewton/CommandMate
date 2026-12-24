@@ -91,6 +91,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { subscribeServerReachability } from '@/hooks/useConnectivity';
 import type { ChatMessage, OptimisticSendState, RetryPendingOptions, SendRoleRefusalReason } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { SendTargetChangedRefusal } from '@/components/worktree/send-refusal-notice';
@@ -683,6 +684,14 @@ export function usePendingMessages({
 
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
+  // Issue #4962: a response is itself the proof the server answers, reported before its send settles — the
+  // render that says so may come after. Read here, so a "not sent" decides the same in either order.
+  useEffect(
+    () => subscribeServerReachability((answered) => {
+      if (answered && navigator.onLine !== false) offlineRef.current = false;
+    }),
+    [],
+  );
 
   const seqRef = useRef(0);
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -1195,6 +1204,7 @@ export function usePendingMessages({
    * Issue #4962: `offline` going away with a message still parked owes one more round. The WebSocket can stay
    * up while an HTTP request fails, so "offline" and "reachable" are both true for a while; the round that ran
    * then left the message parked, and neither of the other two facts changes when the next request succeeds.
+   * As a dependency it starts a round in both directions: the one as `offline` comes is wasted, and harmless.
    *
    * **Firing** — the refetch is awaited rather than fired and forgotten because
    * it IS the duplicate check: `POST /send` has no dedupe key, so the only thing
@@ -1273,7 +1283,9 @@ export function usePendingMessages({
    *     to come. The clock is restarted, and the row is no longer parked, so that clock can end it.
    *   - an older attempt is still in flight → the clock only.
    *   - {@link mayResend} → resent, budget spent.
-   *   - else → nothing: its answer has already settled the row.
+   *   - `held` → nothing: the person sends it.
+   *   - else its answer settled the row — unless a callback threw first, which left it `sending` with no clock:
+   *     `unknown` is settled as such (a clock would fail it, with a direct [retry]), not sent gets its clock.
    */
   useEffect(() => {
     if (recoveryToken === 0) return;
@@ -1305,6 +1317,14 @@ export function usePendingMessages({
         // The answer already carries the budget: `answerWhenNotSent` never says `unsent-parked` for an
         // attempt whose automatic resend is spent.
         resend.push(p);
+      } else if (record.answer !== 'held' && !timersRef.current.has(p.tempId)) {
+        // A row settled since the render is not `sending` any more: neither of these changes it.
+        if (record.answer === 'unknown') {
+          settleUnknown(p.tempId);
+        } else {
+          restart.push(p.tempId);
+          unpark.add(p.tempId);
+        }
       }
     }
 
@@ -1312,7 +1332,7 @@ export function usePendingMessages({
     // Issue #4962: not while offline — the caller may say "offline" and "reachable" at once (#2535), and the
     // row would be parked again at once, owing another round: a refetch without end.
     if (unpark.size > 0 && !offlineRef.current) {
-      setPending((prev) => prev.map((p) => (unpark.has(p.tempId) && p.queued ? { ...p, queued: false } : p)));
+      setPending((prev) => prev.map((p) => (unpark.has(p.tempId) && p.status === 'sending' && p.queued ? { ...p, queued: false } : p)));
     }
     if (resend.length === 0) return;
 
@@ -1333,7 +1353,7 @@ export function usePendingMessages({
         { ...p, queued: true, autoResendAttempted: false, heldNotSent: true },
       );
     });
-  }, [recoveryToken, startTimer, dispatchSend]);
+  }, [recoveryToken, startTimer, dispatchSend, settleUnknown]);
 
   // Clear all timers on unmount.
   useEffect(() => {

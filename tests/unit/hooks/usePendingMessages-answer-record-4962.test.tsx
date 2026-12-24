@@ -28,7 +28,11 @@ import {
   type OptimisticSendOptions,
   type PendingConnectivity,
   type PendingMessage,
+  type UsePendingMessagesOptions,
 } from '@/hooks/usePendingMessages';
+import { reportServerReachability } from '@/hooks/useConnectivity';
+import { readSendRoleRefusal } from '@/components/worktree/role-refusal-notice';
+import { readSendTargetChanged } from '@/components/worktree/send-refusal-notice';
 import { ApiError } from '@/lib/api-client';
 import type { ChatMessage } from '@/types/models';
 
@@ -46,13 +50,17 @@ const GRACE_MS = 5;
 /** A real macrotask, taken before the fake clock: React's own scheduler runs on them. */
 const realImmediate = setImmediate;
 
-type Result = 'created' | 'not_sent' | 'unknown' | 'page-gate';
+type Result = 'created' | 'not_sent' | 'unknown' | 'page-gate' | 'role-409' | 'target-unknown';
 
 function answerOf(result: Result): unknown {
   switch (result) {
     case 'not_sent': return new ApiError('refused', 500, { error: 'refused', sendOutcome: 'not_sent' });
     case 'unknown': return new ApiError('refused', 500, { error: 'refused', sendOutcome: 'unknown' });
     case 'page-gate': return PAGE_REFUSED;
+    case 'role-409':
+      return new ApiError('refused', 409, { code: 'ROLE_LAUNCH_REFUSED', roleRefusal: 'not-applied', sendOutcome: 'not_sent' });
+    case 'target-unknown':
+      return new ApiError('refused', 409, { code: 'SEND_TARGET_CHANGED', reason: 'target-gone', sendOutcome: 'unknown' });
     default: return { id: 'srv' };
   }
 }
@@ -64,9 +72,12 @@ const message = (id: string, content = TEXT): ChatMessage => ({
 const tick = (ms = 1) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const oneClock = () => tick(CLOCK_MS + 10);
 
-interface Props { serverMessages: ChatMessage[]; connectivity: PendingConnectivity }
+interface Props { serverMessages: ChatMessage[]; connectivity: PendingConnectivity | undefined }
 
-function open(start: PendingConnectivity, { hold = true, onDelivered }: { hold?: boolean; onDelivered?: () => void } = {}) {
+/** What the screen is told, and the refetch: a test makes one throw. */
+type Told = Pick<UsePendingMessagesOptions, 'onDelivered' | 'onSent' | 'onRoleRefused' | 'onTargetChanged'>;
+
+function open(start: PendingConnectivity | undefined, { hold = true, ...told }: { hold?: boolean } & Told = {}) {
   const answers: Array<{ result: Result; until?: Promise<void> }> = [];
   /** The texts handed to the send, in order. */
   const sent: string[] = [];
@@ -94,7 +105,9 @@ function open(start: PendingConnectivity, { hold = true, onDelivered }: { hold?:
         isOutcomeUnknown: isSendOutcomeUnknown,
         holdInFlightOnTimeout: hold,
         isNotSent: (error) => error === PAGE_REFUSED,
-        onDelivered,
+        readRoleRefusal: readSendRoleRefusal,
+        readTargetChanged: readSendTargetChanged,
+        ...told,
       });
       useLayoutEffect(() => {
         const run = gap.run;
@@ -168,9 +181,26 @@ async function inTheGap(screen: Screen, run: () => void, settled: () => boolean)
   await tick(40);
 }
 
+/** Runs `run`; the rejections nobody handled meanwhile are returned, not reported as the test run's failure. */
+async function unhandledDuring(run: () => Promise<void>): Promise<unknown[]> {
+  const before = process.listeners('unhandledRejection');
+  const seen: unknown[] = [];
+  process.removeAllListeners('unhandledRejection');
+  process.on('unhandledRejection', (reason) => { seen.push(reason); });
+  try {
+    await run();
+    for (let i = 0; i < 2; i += 1) await new Promise<void>((resolve) => { realImmediate(() => resolve()); });
+  } finally {
+    process.removeAllListeners('unhandledRejection');
+    before.forEach((listener) => process.on('unhandledRejection', listener as (reason: unknown) => void));
+  }
+  return seen;
+}
+
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -290,9 +320,10 @@ describe('[#4962] a row the connection went under still ends', () => {
   });
 });
 
-describe('[#4962] an attempt is answered once', () => {
-  const throwing = () => { throw new TypeError('a listener failed'); };
+const LISTENER_FAILED = new TypeError('a listener failed');
+const throwing = (): never => { throw LISTENER_FAILED; };
 
+describe('[#4962] an attempt is answered once', () => {
   it('T1: 201 while offline and `onDelivered` throws: back online it is not sent again', async () => {
     const screen = open(ONLINE, { onDelivered: throwing });
     const { answer } = screen.hold('created');
@@ -308,7 +339,106 @@ describe('[#4962] an attempt is answered once', () => {
   it('T1, online: `onDelivered` throws after the 201: the row is not failed (no direct [retry])', async () => {
     const screen = open(ONLINE, { onDelivered: throwing });
     const id = await screen.send(TEXT, 'created');
-    expect(screen.row(id)).toMatchObject({ status: 'sending', accepted: true });
+    expect(screen.row(id)).toMatchObject({ status: 'sending', accepted: true, awaitingResponse: false });
+  });
+
+  it('T1, online: `onSent` throws after the 201: the same', async () => {
+    const screen = open(ONLINE, { onSent: throwing });
+    const id = await screen.send(TEXT, 'created');
+    expect(screen.row(id)).toMatchObject({ status: 'sending', accepted: true, awaitingResponse: false });
+    expect(screen.sent).toEqual([TEXT]);
+  });
+});
+
+describe('[#4962] a callback threw before the answer settled the row: the recovery ends it, and sends nothing', () => {
+  it('a role’s 409 (not sent), `onRoleRefused` throws: it gets its clock, which fails it', async () => {
+    const screen = open(ONLINE, { onRoleRefused: throwing });
+    let id = '';
+    expect(await unhandledDuring(async () => { id = await screen.send(TEXT, 'role-409'); })).toEqual([LISTENER_FAILED]);
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false });
+    await screen.render({ connectivity: OFFLINE });
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    await oneClock();
+    expect(screen.row(id)).toMatchObject({ status: 'error', queued: false });
+    expect(screen.sent).toEqual([TEXT]);
+  });
+
+  it('the target changed and nobody knows, `onTargetChanged` throws, the clock runs out offline: unknown, never failed', async () => {
+    const screen = open(ONLINE, { onTargetChanged: throwing });
+    let id = '';
+    expect(await unhandledDuring(async () => { id = await screen.send(TEXT, 'target-unknown'); })).toEqual([LISTENER_FAILED]);
+    await screen.render({ connectivity: OFFLINE });
+    await oneClock();
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'unknown', queued: false });
+    await oneClock();
+    expect(screen.row(id)?.status).toBe('unknown');
+    expect(screen.sent).toEqual([TEXT]);
+  });
+});
+
+describe('[#4962] “not sent” in a response that is itself the proof the server answers', () => {
+  /** Unanswered while the server is measured down. */
+  async function whileDown() {
+    const screen = open(ONLINE);
+    const { release } = screen.hold('not_sent');
+    const id = await screen.send(TEXT);
+    await screen.render({ connectivity: OFFLINE });
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    return { screen, id, release };
+  }
+
+  it.each([
+    ['(a) reported, answered, then rendered', false],
+    ['(b) reported, rendered, then answered', true],
+  ])('%s: failed, and not sent again unasked', async (_name, renderedFirst) => {
+    const { screen, id, release } = await whileDown();
+    if (renderedFirst) {
+      act(() => reportServerReachability(true));
+      await screen.render({ connectivity: ONLINE });
+      await act(async () => { release(); });
+    } else {
+      await act(async () => {
+        reportServerReachability(true);
+        release();
+      });
+      await screen.render({ connectivity: ONLINE });
+    }
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'error', queued: false });
+    expect(screen.sent).toEqual([TEXT]);
+  });
+
+  it('(c) the device itself is off the network: as before, sent once when it is back', async () => {
+    const { screen, id, release } = await whileDown();
+    const onLine = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
+    await act(async () => {
+      reportServerReachability(true);
+      release();
+    });
+    await tick();
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    onLine.mockReturnValue(true);
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, autoResendAttempted: true });
+    expect(screen.sent).toEqual([TEXT, TEXT]);
+  });
+
+  it('a caller that passes no `connectivity`: the report changes nothing', async () => {
+    const screen = open(undefined);
+    const { release } = screen.hold('not_sent');
+    const id = await screen.send(TEXT);
+    await act(async () => {
+      reportServerReachability(true);
+      release();
+    });
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'error', queued: false });
+    expect(screen.sent).toEqual([TEXT]);
   });
 });
 
