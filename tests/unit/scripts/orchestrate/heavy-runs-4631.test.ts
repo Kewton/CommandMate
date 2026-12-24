@@ -272,12 +272,27 @@ describe('表 C: the count / wait entry', () => {
 // 表 B: each tool waits before the heavy run it starts
 // ---------------------------------------------------------------------------
 
+/** merge-pr, merge-train and wait-verify take all their waits from resource-budget.mjs entryWaits, once, in their entry (#4934 S1b). */
+function expectEntryWaits(file: string) {
+  const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
+  const at = text.lastIndexOf('\nif (isMain)');
+  expect(at).toBeGreaterThan(0);
+  expect(text.slice(0, at)).not.toMatch(/\b(?:entryWaits|budgetedOuterWait|heavyWaiter)\(/);
+  const entry = text.slice(at);
+  expect(entry.match(/\bentryWaits\([^)]*\)/g)).toEqual([`entryWaits('${file.replace('.mjs', '')}')`]);
+  // Its answer is spread into the one call of `main`, last: neither dropped nor overwritten behind it.
+  expect(entry.match(/\bmain\(/g)).toHaveLength(1);
+  expect(entry).toMatch(/\bmain\(process\.argv\.slice\(2\), \{ (?:[^{}]*, )?\.\.\.entryWaits\('[\w-]+'\) \}\)/);
+  expect(entry).not.toContain('heavyWaiter(');
+}
+
 describe('表 B: the real wait is given only by each entry (I6)', () => {
   it.each(['wait-verify.mjs', 'precheck.mjs', 'merge-pr.mjs', 'merge-train.mjs'])('%s passes heavyWaiter only inside `if (isMain)`', (file) => {
+    if (file !== 'precheck.mjs') return expectEntryWaits(file);
     const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
     const entry = text.lastIndexOf('\nif (isMain)');
     expect(entry).toBeGreaterThan(0);
-    const calls = [...text.matchAll(/heavyWaiter\(/g)].map((m) => m.index ?? -1);
+    const calls = [...text.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(/g)].map((m) => m.index ?? -1);
     expect(calls.length).toBeGreaterThan(0);
     for (const at of calls) expect(at).toBeGreaterThan(entry);
   });
@@ -294,9 +309,10 @@ describe("表 B: only precheck's entry leaves the other prechecks out of its wai
     { file: 'merge-train.mjs', peersOff: false },
   ];
   it.each(ENTRY_PEERS)('$file: precheckPeers: false given by its entry = $peersOff', ({ file, peersOff }) => {
+    if (!peersOff) return expectEntryWaits(file);
     const text = fs.readFileSync(path.join(REPO_ROOT, 'scripts/orchestrate', file), 'utf8');
     const entry = text.slice(text.lastIndexOf('\nif (isMain)'));
-    const waiters = [...entry.matchAll(/heavyWaiter\(\{([^}]*)\}\)/g)].map((m) => m[1]);
+    const waiters = [...entry.matchAll(/(?:heavyWaiter|budgetedOuterWait)\(\{([^}]*)\}\)/g)].map((m) => m[1]);
     expect(waiters.length).toBeGreaterThan(0);
     for (const options of waiters) {
       expect(/\bprecheckPeers:\s*false\b/.test(options)).toBe(peersOff);
@@ -305,13 +321,10 @@ describe("表 B: only precheck's entry leaves the other prechecks out of its wai
   });
 
   // #4934: the precheck merge-pr / merge-train run inside waits as precheck does (its peers by their vitest
-  // child only), and to a deadline; what that wait counts is heavy-wait-steps-4934.test.ts. The wait each of
+  // child only), and to a deadline; what that wait counts is W9 and W10 of resource-budget-4934.test.ts. The wait each of
   // the two makes itself, before that precheck, is the row above.
   it.each(['merge-pr', 'merge-train'])("%s.mjs: its entry gives the inner precheck precheck's own step wait", (tool) => {
-    const text = fs.readFileSync(path.join(REPO_ROOT, `scripts/orchestrate/${tool}.mjs`), 'utf8');
-    const at = text.lastIndexOf('\nif (isMain)');
-    expect(text.slice(at)).toContain(`waitHeavyStep: realStepWaiter('${tool}')`);
-    expect(text.slice(0, at)).not.toContain('realStepWaiter(');
+    expectEntryWaits(`${tool}.mjs`);
   });
 });
 
