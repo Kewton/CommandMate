@@ -882,6 +882,24 @@ function type0(text: string): void {
 // T6・T7: after the confirmation; offline
 // ---------------------------------------------------------------------------
 
+/**
+ * Issue #4962: a confirmed resend of A refused offline is `unknown` again, never queued — A's first send may
+ * have arrived. On the chat surface that row (the later of A's two) is discarded: its text does not go back
+ * to the composer, and the first row stays.
+ */
+async function discardRefusedResend(): Promise<void> {
+  const states = () => screen.getAllByTestId(`row-${A}`).map((r) => r.getAttribute('data-optimistic'));
+  await toggleSurface();
+  expect(states()).toEqual(['unknown', 'unknown']);
+  await act(async () => {
+    fireEvent.click(within(screen.getAllByTestId(`row-${A}`)[1]!).getByTestId(`discard-${A}`));
+  });
+  await flush();
+  expect(states()).toEqual(['unknown']);
+  await toggleSurface();
+  expect(textarea().value).toBe('');
+}
+
 describe('[#4638 S15 T6・R-f] the confirmed resend (R4’s TC12): the entry goes only when it arrives', () => {
   it('(i) the resend answered S1: the entry goes; A again is sent at once (m11)', async () => {
     await renderPane();
@@ -911,7 +929,7 @@ describe('[#4638 S15 T6・R-f] the confirmed resend (R4’s TC12): the entry goe
     await expectAskedThenOneMore(A);
   });
 
-  it('(iii) the resend held offline (queued), its row discarded and the text back: Enter asks (the row is seen), POST 0; ［送り直す］ +1 (m4, m24)', async () => {
+  it('(iii) the resend refused offline (unknown again, not queued), its row discarded and the text not back: A typed again asks (the row is seen), POST 0; ［送り直す］ +1 (m4, m24)', async () => {
     await renderPane();
     await sentUnknown(A);
     await send(A);
@@ -919,25 +937,16 @@ describe('[#4638 S15 T6・R-f] the confirmed resend (R4’s TC12): the entry goe
     goOffline();
     await pressYes();
     expect(posts).toHaveLength(1);
-    // The chat surface draws the rows: the queued one is discarded, its text goes back to the composer.
-    await toggleSurface();
-    const rows = screen.getAllByTestId(`row-${A}`);
-    const queuedRow = rows.find((r) => r.getAttribute('data-optimistic') !== 'unknown');
-    expect(queuedRow).toBeDefined();
-    await act(async () => {
-      fireEvent.click(within(queuedRow!).getByTestId(`discard-${A}`));
-    });
-    await flush();
-    await toggleSurface();
-    expect(textarea().value).toBe(A);
+    await discardRefusedResend();
     goOnline();
     await flush(400);
     expect(posts).toHaveLength(1);
-    await pressEnter();
+    expect(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    await send(A);
     await expectAskedThenOneMore(A);
   });
 
-  it('(iii) the resend held offline, the connection back: sent once on its own, with a new key', async () => {
+  it('(iii) the resend refused offline, the connection back: not sent on its own; asked and confirmed again, sent once, with a new key', async () => {
     await renderPane();
     await sentUnknown(A);
     await send(A);
@@ -945,17 +954,20 @@ describe('[#4638 S15 T6・R-f] the confirmed resend (R4’s TC12): the entry goe
     goOffline();
     await pressYes();
     expect(posts).toHaveLength(1);
-    queue.push(s1(A));
     goOnline();
-    await waitFor(() => expect(posts).toHaveLength(2), { timeout: 2000 });
-    await flush(400);
+    // Past the automatic resend's window (`DEFAULT_RESEND_GRACE_MS`): one would have left by now.
+    await flush(2400);
+    expect(posts).toHaveLength(1);
+    expectNoticeFor(A);
+    await send(A);
+    await expectAskedThenOneMore(A);
     expect(posts).toHaveLength(2);
     expect(posts[1]!.operationKey).not.toBe(posts[0]!.operationKey);
   });
 });
 
 describe('[#4638 S15 T7] offline (the fake clock)', () => {
-  it('A unknown, then offline: Enter of A asks (fetch not called); ［送り直す］ is held, and sent once when the connection is back (m12)', async () => {
+  it('A unknown, then offline: Enter of A asks (fetch not called); ［送り直す］ sends nothing, nor does the connection coming back; asked and confirmed again, sent once, with a new key (m12)', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     await renderPane();
     await sentUnknown(A);
@@ -966,16 +978,19 @@ describe('[#4638 S15 T7] offline (the fake clock)', () => {
     expect((global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(fetchCalls);
     await pressYes();
     expect(posts).toHaveLength(1);
-    queue.push(s1(A));
     goOnline();
+    // Past the automatic resend's window (`DEFAULT_RESEND_GRACE_MS`): one would have left by now.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(3000);
     });
-    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts).toHaveLength(1);
+    await send(A);
+    await expectAskedThenOneMore(A);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
     expect(posts).toHaveLength(2);
+    expect(posts[1]!.operationKey).not.toBe(posts[0]!.operationKey);
   });
 });
 
@@ -1534,18 +1549,11 @@ const UNARRIVED_ENDINGS: Array<[string, () => Promise<void>]> = [
     await waitFor(() => expect(posts).toHaveLength(2));
     await flush();
   }],
-  ['held offline (queued), its row discarded and the text back', async () => {
+  ['refused offline (unknown again, not queued), its row discarded and the text not back', async () => {
     goOffline();
     await pressYes();
     expect(posts).toHaveLength(1);
-    await toggleSurface();
-    const queuedRow = screen.getAllByTestId(`row-${A}`).find((r) => r.getAttribute('data-optimistic') !== 'unknown');
-    expect(queuedRow).toBeDefined();
-    await act(async () => {
-      fireEvent.click(within(queuedRow!).getByTestId(`discard-${A}`));
-    });
-    await flush();
-    await toggleSurface();
+    await discardRefusedResend();
     goOnline();
     await flush(400);
     expect(posts).toHaveLength(1);

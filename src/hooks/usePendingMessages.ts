@@ -69,6 +69,18 @@
  * row waiting for the answer (`awaitingResponse`) instead of failing it. Omitted, both behave as
  * before #4503.
  *
+ * Issue #4962 (with #4950): the resend of an `unknown` row, and the composer's confirmed resend (`resendOf`),
+ * know that an earlier attempt may have arrived ({@link hasEarlierUnknown}). "Not sent" speaks of the latest
+ * attempt only: such a row goes back to `unknown` ({@link afterNotSent}), not to `error`; it is not parked
+ * while unanswered, nor resent by the recovery. With `seat`, only its own target's transcript confirms it.
+ * Not closed here:
+ *   - a row knows its own attempts only: another row of the same text being `unknown` does not hold it back;
+ *   - an echo is judged by text and baseline, so an older message of the same text that comes into view later
+ *     (first load, archived rows, a larger limit) is taken for one;
+ *   - `retry()` while another seat is shown takes that seat's ids as the baseline: back on its own seat, an
+ *     older message of the same text is taken for the echo;
+ *   - when the array and the seat change in one render, that array is read as the new seat's, whoever's it is.
+ *
  * Issue #4417: every answer is applied only when it answers the row's latest attempt — a late
  * answer to an attempt that was retried leaves the row and its in-flight mark alone.
  */
@@ -246,6 +258,12 @@ export interface PendingMessage {
    */
   awaitingResponse?: boolean;
   /**
+   * Issue #4962: this row is the resend of an attempt whose outcome is `unknown` — the FIRST such
+   * attempt's send time and reconcile baseline, to go back to when a resend was not sent. A later
+   * attempt that is unknown too does not replace it.
+   */
+  unknownBefore?: Pick<PendingMessage, 'timestamp' | 'baselineUserIds'>;
+  /**
    * Issue #4638 S15 t3 (I-2′ 3): the yes this row was sent with (a confirmed resend) — it lives and goes
    * with the row (not sent, failed, discarded, unknown again: never told on), and its delivery tells it.
    */
@@ -278,6 +296,12 @@ export interface UsePendingMessagesOptions {
   worktreeId: string;
   /** Latest server-fetched messages for this pane (from useSplitMessages). */
   serverMessages: ChatMessage[];
+  /**
+   * Issue #4962: the seat (instance id; the primary's is its tool id) `serverMessages` is the transcript
+   * of, for a caller that shows another seat on the same mount: only rows sent to it are matched against
+   * it. Any string is a seat, the empty one too. Omitted (`undefined`): every row is, as before.
+   */
+  seat?: string;
   /** Performs the real send (e.g. worktreeApi.sendMessage bound to the worktree). */
   sendFn: SendFn;
   /**
@@ -435,11 +459,15 @@ interface ReconcileResult {
  * earlier passes and have since been pruned from state. Excluding them prevents
  * a later identical pending from re-claiming the same echo once its partner is
  * gone (which would otherwise drop a message that has not actually been sent).
+ *
+ * Issue #4962: `seat` is whose transcript `serverMessages` is. A row sent to another seat is no candidate:
+ * a message of the same text there is not its echo.
  */
 function computeReconciliation(
   pending: PendingMessage[],
   serverMessages: ChatMessage[],
   alreadyConsumed: Set<string>,
+  seat: string | undefined,
 ): ReconcileResult {
   const reconciledTempIds = new Set<string>();
   const consumedServerIds = new Set<string>();
@@ -448,7 +476,11 @@ function computeReconciliation(
   // was answered as not sent): a user message of the same text is another send, never its echo.
   // Issue #4622: unless its earlier attempt is `unknown` (the held row kept that status): that attempt may
   // have arrived, so its echo still confirms the row.
-  const sending = pending.filter((p) => p.status === 'unknown' || (!p.gateHeld && p.status === 'sending'));
+  const sending = pending.filter(
+    (p) =>
+      (seat === undefined || rowTarget(p.options) === seat) &&
+      (p.status === 'unknown' || (!p.gateHeld && p.status === 'sending')),
+  );
   if (sending.length === 0) return { reconciledTempIds, consumedServerIds };
 
   const serverUser = serverMessages
@@ -509,9 +541,29 @@ function toChatMessage(p: PendingMessage, worktreeId: string): ChatMessage {
   };
 }
 
+/**
+ * Issue #4962: whether an attempt before the row's latest one may have arrived — the row's own
+ * (`unknownBefore`), or the one a composer's confirmed resend was asked about (`resendOf`, a new row).
+ * The one place this is decided.
+ */
+function hasEarlierUnknown(p: PendingMessage): boolean {
+  return p.unknownBefore !== undefined || p.resendOf !== undefined;
+}
+
+/**
+ * Issue #4962 (with #4950): a row whose latest attempt was not sent — `error` with a direct [retry], unless
+ * an earlier attempt may have arrived: then `unknown`, sent again only when confirmed, with the first
+ * unknown attempt's time and baseline (its own when that attempt was another row's).
+ */
+function afterNotSent(p: PendingMessage): PendingMessage {
+  const settled = { ...p, queued: false, awaitingResponse: false };
+  return hasEarlierUnknown(p) ? { ...settled, ...p.unknownBefore, status: 'unknown' } : { ...settled, status: 'error' };
+}
+
 export function usePendingMessages({
   worktreeId,
   serverMessages,
+  seat,
   sendFn,
   onSent,
   timeoutMs = DEFAULT_PENDING_TIMEOUT_MS,
@@ -541,6 +593,12 @@ export function usePendingMessages({
   // without re-subscribing on every render.
   const serverMessagesRef = useRef(serverMessages);
   serverMessagesRef.current = serverMessages;
+  // Issue #4962: the seat the transcript in hand belongs to. A caller that switches its seat renders once
+  // with the new seat and the old seat's array (`useSplitMessages` empties it in an effect): until the array
+  // is replaced, it is still the old seat's.
+  const transcriptRef = useRef({ serverMessages, seat });
+  if (transcriptRef.current.serverMessages !== serverMessages) transcriptRef.current = { serverMessages, seat };
+  const transcriptSeat = transcriptRef.current.seat;
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const onSentRef = useRef(onSent);
@@ -624,6 +682,8 @@ export function usePendingMessages({
       setPending((prev) =>
         prev.map((p) => {
           if (p.tempId !== tempId || p.status !== 'sending') return p;
+          // Issue #4962: before the parking below, which would send it again without a confirmation.
+          if (hasEarlierUnknown(p) && !p.accepted) return afterNotSent(p);
           if (offlineRef.current && !p.autoResendAttempted) {
             return p.queued ? p : { ...p, queued: true };
           }
@@ -635,7 +695,7 @@ export function usePendingMessages({
               ? { ...p, status: 'unknown', queued: false, awaitingResponse: false }
               : { ...p, awaitingResponse: true };
           }
-          return { ...p, status: 'error', queued: false };
+          return afterNotSent(p);
         }),
       );
     },
@@ -827,11 +887,8 @@ export function usePendingMessages({
             prev.map((cur) =>
               sameAttempt(cur)
                 ? {
-                    ...cur,
-                    status: 'error',
-                    queued: false,
+                    ...afterNotSent(cur),
                     roleRefusal,
-                    awaitingResponse: false,
                     returnedToComposer: cur.returnedToComposer || handedBack,
                   }
                 : cur,
@@ -856,10 +913,7 @@ export function usePendingMessages({
               prev.map((cur) =>
                 sameAttempt(cur)
                   ? {
-                      ...cur,
-                      status: 'error',
-                      queued: false,
-                      awaitingResponse: false,
+                      ...afterNotSent(cur),
                       returnedToComposer: cur.returnedToComposer || handedBack,
                       targetChanged,
                     }
@@ -937,6 +991,10 @@ export function usePendingMessages({
         gateHeld: false,
         roleRefusal: undefined,
         awaitingResponse: false,
+        // Issue #4962: the first attempt that may have arrived, kept over every later one.
+        ...(target.status === 'unknown'
+          ? { unknownBefore: target.unknownBefore ?? { timestamp: target.timestamp, baselineUserIds: target.baselineUserIds } }
+          : {}),
       };
       setPending((prev) =>
         prev.map((p) => (p.tempId === tempId ? revived : p)),
@@ -980,14 +1038,18 @@ export function usePendingMessages({
       prev,
       serverMessages,
       consumedServerIdsRef.current,
+      transcriptSeat,
     );
 
     // Rebuild the consumed set: keep previously-consumed ids still in view plus
     // the ids claimed this pass. Bounds growth to the fetched window.
+    // Issue #4962: with a seat, an id out of view may only be another seat's: it is kept while a row is
+    // left, or the echo that took one row would take a second one when its seat is shown again.
+    const keepUnseen = transcriptSeat !== undefined && prev.length > reconciledTempIds.size;
     const presentIds = new Set(serverMessages.map((m) => m.id));
     const nextConsumed = new Set<string>();
     consumedServerIdsRef.current.forEach((id) => {
-      if (presentIds.has(id)) nextConsumed.add(id);
+      if (keepUnseen || presentIds.has(id)) nextConsumed.add(id);
     });
     consumedServerIds.forEach((id) => nextConsumed.add(id));
     consumedServerIdsRef.current = nextConsumed;
@@ -1006,7 +1068,7 @@ export function usePendingMessages({
     reconciledTempIds.forEach(clearTimer);
     reconciledTempIds.forEach((id) => attemptsRef.current.delete(id));
     setPending((cur) => cur.filter((p) => !reconciledTempIds.has(p.tempId)));
-  }, [serverMessages, clearTimer]);
+  }, [serverMessages, transcriptSeat, clearTimer]);
 
   // ==========================================================================
   // Issue #2503: connectivity
@@ -1026,11 +1088,14 @@ export function usePendingMessages({
    * Messages whose automatic resend is already spent are left alone: they are
    * on their last attempt by design, and parking them again would hand recovery
    * a second budget it is not supposed to have.
+   *
+   * Issue #4962: so is an unanswered one with an earlier attempt that may have arrived — parked, it would be
+   * sent again unasked. Its clock runs on. Once answered 201 it is parked as any other: nothing is left to send.
    */
   useEffect(() => {
     if (!offline) return;
     const parkable = pending.filter(
-      (p) => p.status === 'sending' && !p.queued && !p.autoResendAttempted,
+      (p) => p.status === 'sending' && !p.queued && !p.autoResendAttempted && (p.accepted || !hasEarlierUnknown(p)),
     );
     if (parkable.length === 0) return;
     const ids = new Set(parkable.map((p) => p.tempId));
@@ -1146,6 +1211,7 @@ export function usePendingMessages({
       current,
       serverMessagesRef.current,
       consumedServerIdsRef.current,
+      transcriptRef.current.seat,
     );
 
     const resend: PendingMessage[] = [];
@@ -1155,10 +1221,11 @@ export function usePendingMessages({
         continue;
       if (p.accepted || inFlightRef.current.has(p.tempId)) {
         restart.push(p.tempId);
-      } else if (p.queued && !p.heldNotSent) {
+      } else if (p.queued && !p.heldNotSent && !hasEarlierUnknown(p)) {
         // `queued` already carries the budget: nothing parks a message whose
         // automatic resend is spent (see the offline effect and `failPending`),
         // so a parked message is by construction one that has an attempt left.
+        // Issue #4962: never one an earlier attempt of which may have arrived — it gets its clock below.
         resend.push(p);
       } else if (!p.heldNotSent && !timersRef.current.has(p.tempId)) {
         // (Issue #4345 1c 再指示 2: a message held as not sent gets no clock either — it is not failed.)
@@ -1203,12 +1270,13 @@ export function usePendingMessages({
       pending,
       serverMessages,
       consumedServerIdsRef.current,
+      transcriptSeat,
     );
     const extra = pending
       .filter((p) => !reconciledTempIds.has(p.tempId))
       .map((p) => toChatMessage(p, worktreeId));
     return extra.length === 0 ? serverMessages : [...serverMessages, ...extra];
-  }, [serverMessages, pending, worktreeId]);
+  }, [serverMessages, transcriptSeat, pending, worktreeId]);
 
   return { messages, pending, sendOptimistic, retry, discard };
 }
