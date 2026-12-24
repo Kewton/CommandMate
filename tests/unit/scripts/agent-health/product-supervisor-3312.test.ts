@@ -25,8 +25,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as lockSync from '../../../../scripts/orchestrate/machine-lock-sync.mjs';
-import { fileMark, followChild, runWithProgress, treeMark, waitForProgress, type Marks, type Peer, type ProgressRunResult } from '@tests/helpers/progress-wait';
-import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
+import { descendantsMark, fileMark, followChild, runWithProgress, treeMark, waitForProgress, type Marks, type Peer, type ProgressRunResult } from '@tests/helpers/progress-wait';
+import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 
 import { judgeProductRun } from '@/lib/agent-health/product-judgement';
 import { parseProductRunResult, type ProductRunResult } from '@/lib/agent-health/product-result';
@@ -113,9 +113,31 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return out as unknown as NodeJS.ProcessEnv;
 }
 
-/** What a supervisor or a guard moves while it works: every ledger, run.state and uat-run.state (#4949). */
-function runMarks(): Marks {
-  const marks: Marks = {};
+/**
+ * Whether the run `peer` itself supervises (its pid is in that run's ledger) is between the start of its isolation stage
+ * and the result of it. Whatever cannot be read is a no: the wait is then judged by the files alone, which fails sooner.
+ */
+function inIsolation(peer: Peer): boolean {
+  const dir = path.join(base, 'ledger');
+  const own = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter((name) => {
+    try {
+      return JSON.parse(fileMark(path.join(dir, name))).supervisorPid === String(peer.pid);
+    } catch {
+      return false;
+    }
+  });
+  if (own.length !== 1) return false;
+  const state = fileMark(path.join(base, 'runs', path.basename(own[0], '.json'), 'run.state'));
+  return /^stages=(?:.* )?isolation$/m.test(state) && !/^stage_isolation=/m.test(state);
+}
+
+/**
+ * What a supervisor or a guard moves while it works: every ledger, run.state and uat-run.state (#4949). The isolation
+ * stage runs its checks one after another and writes nothing until the last, so the pids below the supervisor are a mark
+ * there, and only there: other stages wait in loops of short `sleep`s, which would move it with nothing going on.
+ */
+function runMarks(peer?: Peer): Marks {
+  const marks: Marks = peer && inIsolation(peer) ? { descendants: descendantsMark(peer) } : {};
   const names = (dir: string): string[] => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []);
   for (const name of names(path.join(base, 'ledger'))) marks[`ledger/${name}`] = fileMark(path.join(base, 'ledger', name));
   for (const runId of names(path.join(base, 'runs'))) {
@@ -166,7 +188,7 @@ function waitFor(predicate: () => boolean, what: string, peer?: Peer): Promise<v
     what,
     reached: predicate,
     peer,
-    marks: () => ({ ...runMarks(), ...(peer ? { stderr: peer.stderr() } : {}) }),
+    marks: () => ({ ...runMarks(peer), ...(peer ? { stderr: peer.stderr() } : {}) }),
     stage: runStage,
   });
 }
@@ -287,6 +309,101 @@ describe('the cleanup of this file (Issue #4949)', () => {
     expect(sent).toEqual([]);
     expect(toRunning.mock.calls).toEqual([['SIGKILL']]);
     await waitFor(() => running.signalCode === 'SIGKILL', 'the running child to be killed');
+  }, TEST_TIMEOUT);
+});
+
+describe('the pids below the supervisor as a mark (Issue #4949)', () => {
+  const RESULT = 'stage_isolation=pass\nstage_isolation_reason=\n';
+
+  /** What supervisor.sh writes for a run: its ledger with its pid, and run.state (null: not there). */
+  function writeRun(runId: string, supervisorPid: number, state: string | null): string {
+    const runDir = path.join(base, 'runs', runId);
+    fs.mkdirSync(path.join(base, 'ledger'), { recursive: true });
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(base, 'ledger', `${runId}.json`), JSON.stringify({ runId, supervisorPid: String(supervisorPid) }));
+    if (state !== null) fs.writeFileSync(path.join(runDir, 'run.state'), state);
+    return path.join(runDir, 'run.state');
+  }
+
+  /** A process with one child below it at a time. stopChildren stops it; its child then ends by itself. */
+  function parent(script: string): Peer {
+    const child = spawn('/bin/sh', ['-c', script], { stdio: ['pipe', 'ignore', 'pipe'] });
+    children.push(child);
+    return followChild('the parent', child);
+  }
+
+  it.each<[state: string, text: string | null, added: boolean]>([
+    ['in the middle of isolation', 'sha=x\nstages=reclaim safety up isolation\n', true],
+    ['not there', null, false],
+    ['not readable', 'a directory', false],
+    ['in a stage before it', 'stages=reclaim safety up\n', false],
+    ['in a stage after it', 'stages=reclaim safety up isolation run\n', false],
+    ['with isolation done and no next stage yet', `stages=reclaim safety up isolation\n${RESULT}`, false],
+  ])('run.state %s: added or not', async (state, text, added) => {
+    const peer = parent('cat; :');
+    await waitFor(() => descendantsMark(peer) !== '', 'the child of the parent');
+    const file = writeRun('own', peer.pid!, state === 'not readable' ? null : text);
+    if (state === 'not readable') fs.mkdirSync(file);
+    expect(runMarks(peer).descendants).toBe(added ? descendantsMark(peer) : undefined);
+  }, TEST_TIMEOUT);
+
+  it('only the run of the process waited for decides, not one an earlier supervisor left', async () => {
+    const peer = parent('cat; :');
+    await waitFor(() => descendantsMark(peer) !== '', 'the child of the parent');
+    const isolation = 'stages=reclaim safety up isolation\n';
+    writeRun('earlier', process.pid, isolation);
+    expect(runMarks(peer)).not.toHaveProperty('descendants');
+    const own = writeRun('own', peer.pid!, 'stages=reclaim\n');
+    expect(runMarks(peer)).not.toHaveProperty('descendants');
+    writeRun('earlier', process.pid, 'stages=reclaim\n');
+    fs.writeFileSync(own, isolation);
+    expect(runMarks(peer).descendants).toBe(descendantsMark(peer));
+  }, TEST_TIMEOUT);
+
+  it('a run stage that stopped in a loop of short sleeps is told as stopped, with its stage and its marks', async () => {
+    const peer = parent('while :; do sleep 0.05; done');
+    writeRun('own', peer.pid!, 'stages=reclaim safety up isolation run\n');
+    // Every turn of the clock lasts until the loop has another child, so the pids would move at every look.
+    let t = 0;
+    const wait = waitForProgress({
+      what: 'the runner to end',
+      reached: () => false,
+      peer,
+      marks: () => runMarks(peer),
+      stage: runStage,
+      now: () => t,
+      sleep: async () => {
+        t += REAL_SHELL_SUBPROCESS_TIMEOUT_MS / 4;
+        if (t > REAL_SHELL_SUBPROCESS_TIMEOUT_MS * 2) throw new Error('not told as stopped');
+        const before = descendantsMark(peer);
+        await waitFor(() => !['', before].includes(descendantsMark(peer)), 'the next sleep of the loop');
+      },
+    });
+    await expect(wait).rejects.toThrow(
+      /^stopped while waiting for the runner to end: no mark moved for 60000ms\nstage: own: reclaim safety up isolation run\nlast mark that moved: none since the wait began\nmarks:\n[^]*runs\/own\/run\.state: stages=/,
+    );
+  }, TEST_TIMEOUT);
+
+  it('an isolation check that never returns is told as stopped, though the pids are a mark there', async () => {
+    const peer = parent('cat; :');
+    await waitFor(() => descendantsMark(peer) !== '', 'the child of the parent');
+    writeRun('own', peer.pid!, 'stages=reclaim safety up isolation\n');
+    let t = 0;
+    const wait = waitForProgress({
+      what: 'the checks to end',
+      reached: () => false,
+      peer,
+      marks: () => runMarks(peer),
+      stage: runStage,
+      now: () => t,
+      sleep: async () => {
+        t += REAL_SHELL_SUBPROCESS_TIMEOUT_MS / 4;
+        if (t > REAL_SHELL_SUBPROCESS_TIMEOUT_MS * 2) throw new Error('not told as stopped');
+      },
+    });
+    await expect(wait).rejects.toThrow(
+      /^stopped while waiting for the checks to end: no mark moved for 60000ms\nstage: own: reclaim safety up isolation\nlast mark that moved: none since the wait began\nmarks:\n[^]*descendants: \d+\n/,
+    );
   }, TEST_TIMEOUT);
 });
 
