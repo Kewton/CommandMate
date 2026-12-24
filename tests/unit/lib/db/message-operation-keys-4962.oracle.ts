@@ -20,11 +20,13 @@ export const KEYS_STATES: readonly KeysState[] = ['none', 'one', 'two'];
  * `rowid` is one row of the table for the two rowid readers together:
  * `getActiveMessageWithRowId` and `getMessagesAfterRowId`. The neutral value
  * is `getMessages`.
+ * `findUserMessageByOperationKey` looks a row up by its key, so a row with no keys is not found by it; the test observes that as no field.
  */
 export type Mouth =
   | 'getMessages'
   | 'getLastUserMessage'
   | 'findMessageByRequestId'
+  | 'findUserMessageByOperationKey'
   | 'findUnkeyedUserMessages'
   | 'getLastMessage'
   | 'getMessagesByDateRange'
@@ -34,11 +36,12 @@ export type Mouth =
   | 'getLastUserMessageForInstance'
   | 'getLatestOpenPromptMessage';
 
-/** The eleven read mouths, in order; the neutral value is 'getMessages'. */
+/** The twelve read mouths, in order; the neutral value is 'getMessages'. */
 export const MOUTHS: readonly Mouth[] = [
   'getMessages',
   'getLastUserMessage',
   'findMessageByRequestId',
+  'findUserMessageByOperationKey',
   'findUnkeyedUserMessages',
   'getLastMessage',
   'getMessagesByDateRange',

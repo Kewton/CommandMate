@@ -433,6 +433,37 @@ export function findMessageByRequestId(
   return row ? mapChatMessage(row) : null;
 }
 
+/**
+ * Find the user message that recorded `operationKey` (Issue #4962).
+ *
+ * `ACTIVE_FILTER` is deliberately not applied: an archived row is still the row
+ * a send wrote, and skipping it would make a resend after recreating a session
+ * type twice. `LIKE` is not used because `_` in a key matches any single
+ * character there. Spaces are added on both sides so the whole key is compared,
+ * never a part of another key.
+ *
+ * @param operationKey - The send operation key to find
+ * @returns The user message row, or null when no row recorded the key
+ */
+export function findUserMessageByOperationKey(
+  db: Database.Database,
+  worktreeId: string,
+  operationKey: string
+): ChatMessage | null {
+  const stmt = db.prepare(`
+    SELECT id, worktree_id, role, content, summary, timestamp, log_file_name, request_id, message_type, prompt_data, cli_tool_id, instance_id, archived, operation_keys
+    FROM chat_messages
+    WHERE worktree_id = ? AND role = 'user' AND operation_keys IS NOT NULL
+      AND instr(' ' || operation_keys || ' ', ' ' || ? || ' ') > 0
+    ORDER BY timestamp DESC
+    LIMIT 1
+  `);
+
+  const row = stmt.get(worktreeId, operationKey) as ChatMessageRow | undefined;
+
+  return row ? mapChatMessage(row) : null;
+}
+
 /** Which rows {@link findUnkeyedUserMessages} will consider. */
 export interface UserTurnCandidateQuery {
   readonly worktreeId: string;

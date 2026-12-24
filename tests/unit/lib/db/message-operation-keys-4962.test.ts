@@ -1,6 +1,6 @@
 /**
  * Issue #4962 I4: the operation keys on a chat_messages row survive every read
- * mouth. The table is the 11 read mouths × the number of stored keys (none,
+ * mouth. The table is the 12 read mouths × the number of stored keys (none,
  * one, two); the expectation is in `./message-operation-keys-4962.oracle`
  * (which imports nothing from src/). Before the column and the reads are added,
  * every row fails in setup because `chat_messages.operation_keys` does not exist.
@@ -18,6 +18,7 @@ import { upsertWorktree } from '@/lib/db';
 import {
   findMessageByRequestId,
   findUnkeyedUserMessages,
+  findUserMessageByOperationKey,
   getActiveMessageWithRowId,
   getLastMessage,
   getLastUserMessage,
@@ -33,6 +34,7 @@ import type { ChatMessage } from '@/types/models';
 import {
   expectedObservation,
   KEYS_STATES,
+  KEY_1,
   MOUTHS,
   storedKeys,
   type KeysState,
@@ -124,6 +126,19 @@ function run(row: Record<string, unknown>): Observation {
       return observe(requireRow(getLastUserMessage(db, 'wt-1'), 'getLastUserMessage'));
     case 'findMessageByRequestId':
       return observe(requireRow(findMessageByRequestId(db, 'wt-1', 'req-4962'), 'findMessageByRequestId'));
+    case 'findUserMessageByOperationKey': {
+      const stored = storedKeys(keys);
+      if (stored.length === 0) {
+        // This mouth finds a row by its key: a row with no keys must not be found.
+        const found = findUserMessageByOperationKey(db, 'wt-1', KEY_1);
+        if (found) throw new Error(`findUserMessageByOperationKey: found ${found.id} by a key it does not have`);
+        return { hasField: false, operationKeys: null };
+      }
+      const seen = stored.map((key) =>
+        observe(requireRow(findUserMessageByOperationKey(db, 'wt-1', key), `findUserMessageByOperationKey ${key}`))
+      );
+      return seen.reduce((a, b) => sameObservation(a, b, 'findUserMessageByOperationKey'));
+    }
     case 'findUnkeyedUserMessages':
       return observe(
         exactlyOne(
@@ -200,13 +215,13 @@ defineTableTest<Observation>({
 });
 
 describe('[#4962 I4] the hand-written chat_messages column lists', () => {
-  it('there are exactly 11 lines naming instance_id, archived, and every one names operation_keys', () => {
+  it('there are exactly 12 lines naming instance_id, archived, and every one names operation_keys', () => {
     const source = readFileSync(path.resolve(process.cwd(), 'src/lib/db/chat-db.ts'), 'utf8');
     const selecting = source
       .split('\n')
       .map((text, index) => ({ text, line: index + 1 }))
       .filter(({ text }) => text.includes('instance_id, archived'));
-    expect(selecting).toHaveLength(11);
+    expect(selecting).toHaveLength(12);
     const missing = selecting
       .filter(({ text }) => !text.includes('operation_keys'))
       .map(({ line }) => line);
