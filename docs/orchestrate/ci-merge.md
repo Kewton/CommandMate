@@ -386,6 +386,7 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
   作業用のツリーは `os.tmpdir()` の下の `git clone --shared` で、リポジトリの `git worktree list` には載らない（終わりに消す）。
 - **報告**: `<run-dir>/train/<train ID>.json`（`--json` で標準出力にも）と、run の記録の `train` の行（HEAD を持たず進捗に数えない。`run-log.mjs status` の `train:`）。
   precheck の記録は `<run-dir>/train/` に書き、merge-pr が読む run の記録には書かない。
+  報告のファイルを書けなければ `verdict: stopped`・exit 1 になり、`reason` の `before that:` の後ろに、元の verdict・exit・理由が残る（#4974）。
 - **exit**: 0 緑（または候補 0 本）・1 赤／条件・コマンドの失敗／再実行の後の緑（`green-after-rerun-unverified`。人向けの文の先頭に「赤ではない（再実行の後の緑。未確認）」）・
   2 使い方／不適格（依存が違う・`merge=` の属性 など）・3 precheck の保留・4 CI 待ちの間に base が動いた・124 ロック／CI の登録／CI の時間切れ。
 - **4 つの決まり**（`tests/unit/docs/ci-merge-train-4369.test.ts` が固定する）:
