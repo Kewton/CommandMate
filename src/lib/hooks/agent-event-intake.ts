@@ -32,6 +32,7 @@ import {
   shortSessionTag,
 } from '@/lib/session/agent-event-state';
 import { isSessionRunning } from '@/lib/session/cli-session';
+import { noteCodexTurnHook } from '@/lib/session/codex-turn-binding';
 import { observeHookBoundary } from '@/lib/session/session-boundary';
 import { noteLedgerToolCallEnded } from '@/lib/polling/auto-yes-confirmation-ledger';
 import { MAX_STRUCTURED_PROMPT_MESSAGE_LENGTH } from '@/lib/session/structured-prompt';
@@ -247,7 +248,9 @@ export function readAgentEventRequest(
   }
   // Issue #4274: whether the event named both its worktree and its instance — what
   // an interactive launch's hooks always send, and a headless run's never do.
-  identifiedPayloads.set(payload, target.worktreeIdParam !== undefined && target.instanceParam !== undefined);
+  const identified = target.worktreeIdParam !== undefined && target.instanceParam !== undefined;
+  identifiedPayloads.set(payload, identified);
+  hookTurns.set(normalized, { identified, ...readHookTurn(payload) });
 
   return { tool, source, receivedAt, normalized, event, sessionId: session.sessionId, ...target };
 }
@@ -258,6 +261,50 @@ export function readAgentEventRequest(
  * hands on to {@link applyAgentEventToState}. Only those are boundary evidence.
  */
 const identifiedPayloads = new WeakMap<Record<string, unknown>, boolean>();
+
+/** What a hook says of the turn it is about (Issue #4839). */
+interface HookTurn {
+  turnId: string | null;
+  fromSubagent: boolean;
+}
+
+/** Issue #4839: {@link HookTurn} of each request, by the event the route hands on in {@link ResolvedAgentEvent}. */
+const hookTurns = new WeakMap<NormalizedAgentEvent, HookTurn & { identified: boolean }>();
+
+/** A turn id as codex writes one: bounded, and nothing but an identifier. */
+const HOOK_TURN_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * The turn id and the subagent mark, from the relay's body or the agent's own payload
+ * (Issue #4839). Never refuses the request: a turn id that is not one is none, and
+ * any subagent mark counts as one, since a subagent's prompt taken for the seat's is
+ * worse than one not counted.
+ */
+function readHookTurn(payload: Record<string, unknown>): HookTurn {
+  const turnId = readString(payload, 'turnId') ?? readString(payload, 'turn_id');
+  const agentId = payload.agentId ?? payload.agent_id;
+  return {
+    turnId: turnId !== undefined && HOOK_TURN_ID.test(turnId) ? turnId : null,
+    fromSubagent: agentId !== undefined && agentId !== null && agentId !== '',
+  };
+}
+
+/** Hand codex's hook to the seat it names (Issue #4839). Recording only; never throws. */
+function noteHookTurn(ctx: ResolvedAgentEvent, duplicate: boolean): void {
+  const turn = hookTurns.get(ctx.normalized);
+  if (turn === undefined) return;
+  noteCodexTurnHook({
+    worktreeId: ctx.worktree.id,
+    cliToolId: ctx.tool,
+    instanceId: ctx.instanceParam,
+    event: ctx.event,
+    detail: ctx.detail,
+    sessionId: ctx.sessionId ?? null,
+    at: ctx.receivedAt,
+    duplicate,
+    ...turn,
+  });
+}
 
 /** The worktree the event names: by id when one was sent, else by `cwd`. */
 export function resolveAgentEventWorktree(
@@ -317,6 +364,10 @@ export function dropDuplicateAgentEvent(
   if (!isDuplicateAgentEvent(worktree.id, tool, instanceParam, event, sessionId, receivedAt, detail)) {
     return false;
   }
+  // Issue #4839: the window keys on the session, not on the turn, so what it drops may
+  // be another turn's prompt (right after a subagent's, or after an abort, which has no
+  // `Stop`). The seat takes a turn it has not seen, and leaves a copy of one it has.
+  noteHookTurn(ctx, true);
   // Issue #3330: the mark is not part of the key, so the copy that carried
   // it can be the one dropped — an unmarked relay copy landed first and
   // re-opened the running turn. The mark still decides that turn.
@@ -412,6 +463,8 @@ export function applyAgentEventToState(
       sessionId: sessionId ?? null,
       at: receivedAt,
     });
+    // Issue #4839: the same events, and only those: a held one is not noted either.
+    noteHookTurn(ctx, false);
   }
 
   if (!recordOutcome.recorded) {
