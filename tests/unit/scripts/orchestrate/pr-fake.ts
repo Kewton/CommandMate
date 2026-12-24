@@ -24,6 +24,30 @@ export type Pr = {
 };
 export type Check = { name: string; bucket: string; link?: string };
 export type Call = { command: string; args: string[]; env?: Record<string, string>; input?: string };
+export type JobStep = { name: string; conclusion: string };
+/** One job of `gh api …/attempts/<n>/jobs` (#4974). */
+export type Job = { id: number; name: string; conclusion: string; steps: JobStep[] };
+
+/**
+ * A job red at `stepName` (the setup steps succeed unless that is the red one): the
+ * shape of an E1..E3 failure (#4974) when `stepName` is `Set up job`, `Checkout`,
+ * `Setup Node.js` or `Install dependencies`, and a test failure for `Run unit tests`.
+ */
+export function jobWithFailedStep(id: number, name: string, stepName: string): Job {
+  const steps: JobStep[] = [
+    { name: 'Set up job', conclusion: stepName === 'Set up job' ? 'failure' : 'success' },
+    { name: 'Checkout', conclusion: stepName === 'Checkout' ? 'failure' : 'success' },
+    { name: 'Setup Node.js', conclusion: stepName === 'Setup Node.js' ? 'failure' : 'success' },
+    { name: 'Install dependencies', conclusion: stepName === 'Install dependencies' ? 'failure' : 'success' },
+  ];
+  if (!steps.some((step) => step.name === stepName)) steps.push({ name: stepName, conclusion: 'failure' });
+  return { id, name, conclusion: 'failure', steps };
+}
+
+/** The default jobs answer (#4974): one job red at `Run unit tests` — a test failure, not E1..E3. */
+export function testRedJob(): Job {
+  return jobWithFailedStep(1, 'Unit Tests (shard 1/12)', 'Run unit tests');
+}
 
 export interface FakeState {
   head: string;
@@ -66,6 +90,14 @@ export interface FakeState {
   runStatus: Record<string, string>;
   /** `gh run view <id> --json attempt` by run id; 1 when absent. `gh run rerun` adds 1. */
   runAttempt: Record<string, number>;
+  /** `git diff --no-renames --name-only -z <base>...<head>`: the paths it lists; default `changed`. */
+  rangeFiles?: string[];
+  /** `gh api repos/<repo>/actions/runs/<id>` fields overriding the defaults (completed, head, ci-pr.yml, pull_request, run attempt 1). */
+  runs?: Record<string, Record<string, unknown>>;
+  /** `gh api repos/<repo>/actions/runs/<id>/attempts/<n>/jobs` jobs by run id; default one job red at `Run unit tests`. */
+  runJobs?: Record<string, Job[]>;
+  /** `total_count` of that answer by run id; default the jobs' length. */
+  jobsTotalCount?: Record<string, number>;
   /** `git remote get-url origin` (#4664 PR-2b β, H1); the default is --repo's default. */
   originUrl?: string;
   /** `git remote get-url --push --all origin`, one per line; the default is [originUrl]. */
@@ -136,6 +168,10 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
       if (verb === 'diff' && sub.includes('--diff-filter=ACMR')) return ok(state.changed.join('\n'));
       if (verb === 'diff' && sub.includes('--diff-filter=D')) return ok('');
       if (verb === 'diff' && sub.includes('--unified=0')) return ok('');
+      // #4974: the PR's diff against the fixed head, NUL-separated paths (`--no-renames` already).
+      if (verb === 'diff' && sub.includes('--name-only') && sub.includes('-z') && sub.includes('--no-renames')) {
+        return ok((state.rangeFiles ?? state.changed).map((file) => `${file}\0`).join(''));
+      }
       if (verb === 'fetch') return ok();
       if (verb === 'merge-base') return state.behind ? failed('', 1) : ok();
       if (verb === 'merge' && sub.includes('--abort')) return ok();
@@ -205,6 +241,30 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
         const answer = state.checks[Math.min(checksIndex++, state.checks.length - 1)];
         const pending = answer.some((c) => c.bucket === 'pending');
         return { status: pending ? 8 : 0, stdout: JSON.stringify(answer), stderr: '' };
+      }
+      if (args[0] === 'api') {
+        const apiPath = String(args[1] ?? '');
+        // #4974: the run's metadata and its attempt's jobs (the first attempt is what is judged).
+        const runMatch = /^repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/.exec(apiPath);
+        if (runMatch) {
+          const id = runMatch[1];
+          return ok(JSON.stringify({
+            id: Number(id),
+            status: state.runStatus[id] ?? 'completed',
+            head_sha: state.head,
+            path: '.github/workflows/ci-pr.yml',
+            event: 'pull_request',
+            run_attempt: state.runAttempt[id] ?? 1,
+            ...(state.runs?.[id] ?? {}),
+          }));
+        }
+        const jobsMatch = /^repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs(?:\?.*)?$/.exec(apiPath);
+        if (jobsMatch) {
+          if (Number(jobsMatch[2]) !== 1) throw new Error(`unexpected gh ${args.join(' ')}`);
+          const id = jobsMatch[1];
+          const jobs = state.runJobs?.[id] ?? [testRedJob()];
+          return ok(JSON.stringify({ total_count: state.jobsTotalCount?.[id] ?? jobs.length, jobs }));
+        }
       }
       if (key === 'run rerun') {
         const refusal = state.rerunFailures.shift();

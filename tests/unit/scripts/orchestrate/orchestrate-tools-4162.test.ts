@@ -22,7 +22,7 @@ import { main as publishMain } from '../../../../scripts/orchestrate/publish-pr.
 import { appendRecord, envCleanItemsNote, envCleanShared, formatEnvCleanShared, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { envCleanItems } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import { passedGates } from '../../../../scripts/orchestrate/precheck.mjs';
-import { HEAD_A, type Check, DEVELOP, fakeGit, openPr } from './pr-fake';
+import { HEAD_A, type Check, DEVELOP, fakeGit, jobWithFailedStep, openPr } from './pr-fake';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const RUN_A = 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1';
@@ -98,7 +98,11 @@ describe('item 2: 落ちたジョブの再実行は run の完走を待つ', () 
 
   it('sends nothing while the run is going, then re-runs once and merges', () => {
     ready();
-    const fake = fakeGit({ prs: [openPr()], checks: [going, going, finished, rerunning, allGreen] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [going, going, finished, rerunning, allGreen],
+      runJobs: { '555': [jobWithFailedStep(1, 'Integration Tests', 'Install dependencies')] },
+    });
     let rerunsWhileGoing = -1;
     const { code, out } = merge(fake, ['--poll', '30'], (look) => {
       if (look === 1) rerunsWhileGoing = fake.ghCalls('run rerun').length;
@@ -148,7 +152,12 @@ describe('item 2: 落ちたジョブの再実行は run の完走を待つ', () 
   it('a refusal the checks did not show (already running) goes back to waiting, and does not count as the re-run', () => {
     ready();
     const refusal = "run 555 cannot be rerun; This workflow is already running";
-    const fake = fakeGit({ prs: [openPr()], checks: [finished, finished, rerunning, allGreen], rerunFailures: [refusal] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [finished, finished, rerunning, allGreen],
+      rerunFailures: [refusal],
+      runJobs: { '555': [jobWithFailedStep(1, 'Integration Tests', 'Install dependencies')] },
+    });
     const { code } = merge(fake, ['--poll', '30']);
     expect(code).toBe(0);
     expect(fake.ghCalls('run rerun')).toHaveLength(2);
@@ -157,7 +166,12 @@ describe('item 2: 落ちたジョブの再実行は run の完走を待つ', () 
 
   it('a refusal for any other reason still stops (negative control)', () => {
     ready();
-    const fake = fakeGit({ prs: [openPr()], checks: [finished], rerunFailures: ['HTTP 403: Resource not accessible'] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [finished],
+      rerunFailures: ['HTTP 403: Resource not accessible'],
+      runJobs: { '555': [jobWithFailedStep(1, 'Integration Tests', 'Install dependencies')] },
+    });
     const { code, err } = merge(fake);
     expect(code).toBe(1);
     expect(err).toContain('gh run rerun 555 failed: HTTP 403');
@@ -165,17 +179,32 @@ describe('item 2: 落ちたジョブの再実行は run の完走を待つ', () 
 
   it('once per HEAD: a failure after the re-run stops, also in a later process', () => {
     ready();
-    const first = fakeGit({ prs: [openPr()], checks: [going, finished, finished] });
+    const first = fakeGit({
+      prs: [openPr()],
+      checks: [going, finished, finished],
+      runJobs: { '555': [jobWithFailedStep(1, 'Integration Tests', 'Install dependencies')] },
+    });
     expect(merge(first).code).toBe(1);
     expect(first.ghCalls('run rerun')).toHaveLength(1);
-    const second = fakeGit({ prs: [openPr()], checks: [going, finished] });
+    // The second failing look after the re-run does not come back to read or judge.
+    expect(first.ghCalls('api')).toHaveLength(2);
+    const second = fakeGit({
+      prs: [openPr()],
+      checks: [going, finished],
+      runJobs: { '555': [jobWithFailedStep(1, 'Integration Tests', 'Install dependencies')] },
+    });
     expect(merge(second).code).toBe(1);
     expect(second.ghCalls('run rerun')).toHaveLength(0);
+    expect(second.ghCalls('api')).toHaveLength(0);
   });
 
   it('negative control: a run already finished is re-run at the first look, with no wait', () => {
     ready();
-    const fake = fakeGit({ prs: [openPr()], checks: [finished, rerunning, allGreen] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [finished, rerunning, allGreen],
+      runJobs: { '555': [jobWithFailedStep(1, 'Integration Tests', 'Install dependencies')] },
+    });
     const { code, out } = merge(fake);
     expect(code).toBe(0);
     expect(fake.ghCalls('run rerun')).toHaveLength(1);

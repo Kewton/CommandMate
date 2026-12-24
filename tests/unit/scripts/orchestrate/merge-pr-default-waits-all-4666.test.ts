@@ -23,7 +23,7 @@ import { afterEach } from 'vitest';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { main, mergeOne } from '../../../../scripts/orchestrate/merge-pr.mjs';
-import { HEAD_A, type Check, fakeGit, openPr } from './pr-fake';
+import { HEAD_A, type Check, fakeGit, jobWithFailedStep, openPr } from './pr-fake';
 import { type CheckState, type MergeOutcome, checksOf, defaultWaitsAllOracle } from './merge-pr-default-waits-all-4666.oracle';
 
 const RUN_LINK = 'https://github.com/Kewton/CommandMate/actions/runs/555/job/1';
@@ -90,12 +90,26 @@ function runSingle(flags: string[], state: CheckState): MergeOutcome {
   fs.mkdirSync(path.join(worktree, 'dev-reports', 'module-reference'), { recursive: true });
   fs.writeFileSync(path.join(worktree, 'dev-reports', 'module-reference', 'issue-3477.md'), '追記なし\n');
   recordReady(runDir, '3477', 3477);
-  const fake = fakeGit({ prs: [openPr()], checks: [withLink(state)] });
+  const fake = fakeGit({
+    prs: [openPr()],
+    checks: [withLink(state)],
+    runJobs: { '555': [jobWithFailedStep(1, 'Security Audit', 'Run security audit')] },
+  });
   const err: string[] = [];
   const exit = main(
     ['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', worktree, ...flags, ...WAIT_FLAGS],
     deps(fake.run, tmp, err)
   );
+  if (state === 'one-fail') {
+    const said = err.join('\n');
+    expect(said).toContain('no-rerun=stage:step-name');
+    expect(said).toContain('Security Audit');
+    expect(said).toContain('Run security audit');
+    expect(said).not.toContain('unexpected gh');
+    expect(said).not.toContain('unexpected git');
+    expect(fake.ghCalls('run rerun')).toHaveLength(0);
+    expect(fake.ghCalls('api')).toHaveLength(2);
+  }
   return {
     merged: fake.ghCalls('pr merge').length > 0,
     exit,
@@ -128,6 +142,7 @@ function runQueued(flags: string[], state: CheckState, position: 'middle' | 'las
       checks: [unit === target ? withLink(state) : withLink('all-pass')],
       changelogStatus: `A\tchangelog.d/${unit.issue}.md`,
       changed: [`changelog.d/${unit.issue}.md`, 'scripts/orchestrate/merge-pr.mjs'],
+      runJobs: { '555': [jobWithFailedStep(1, 'Security Audit', 'Run security audit')] },
     });
     return { ...unit, branch, wt, fake };
   });
@@ -170,6 +185,16 @@ function runQueued(flags: string[], state: CheckState, position: 'middle' | 'las
   if (seen === null) throw new Error(`the queue never ran #${target.issue}:\n${err.join('\n')}`);
   const { exit } = seen as { exit: number };
   const targetUnit = units.find((u) => u.issue === target.issue)!;
+  if (state === 'one-fail') {
+    const said = err.join('\n');
+    expect(said).toContain('no-rerun=stage:step-name');
+    expect(said).toContain('Security Audit');
+    expect(said).toContain('Run security audit');
+    expect(said).not.toContain('unexpected gh');
+    expect(said).not.toContain('unexpected git');
+    expect(targetFake.ghCalls('run rerun')).toHaveLength(0);
+    expect(targetFake.ghCalls('api')).toHaveLength(2);
+  }
   return {
     merged: targetUnit.fake.ghCalls('pr merge').length > 0,
     exit,
