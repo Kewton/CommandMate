@@ -5,12 +5,22 @@
  *
  * @vitest-environment node
  */
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { fileMark, runWithProgress, treeMark, waitForAllProgress, waitForProgress, type Peer } from '@tests/helpers/progress-wait';
+import {
+  descendantsMark,
+  fileMark,
+  followChild,
+  runWithProgress,
+  treeMark,
+  waitForAllProgress,
+  waitForProgress,
+  type Peer,
+} from '@tests/helpers/progress-wait';
 import { REAL_SHELL_SUBPROCESS_TIMEOUT_MS, REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 
 const STALL = REAL_SHELL_SUBPROCESS_TIMEOUT_MS;
@@ -295,4 +305,101 @@ describe('fileMark and treeMark (Issue #4949)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe('descendantsMark (Issue #4949)', () => {
+  let dir: string;
+  let child: ChildProcess | undefined;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'progress-wait-4949-pids-'));
+    child = undefined;
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    // Its stdin closes: every `cat` below ends by itself, and no pid is signalled.
+    child?.stdin?.destroy();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A shell with a grandchild (sh -> sh -> cat), all of it there until the stdin closes. */
+  function family(): Peer {
+    child = spawn('/bin/sh', ['-c', '/bin/sh -c "cat; :"; :'], { stdio: ['pipe', 'ignore', 'pipe'] });
+    return followChild('the family', child);
+  }
+  const count = (mark: string): number => mark.split(' ').filter(Boolean).length;
+
+  it('lists the children and the grandchildren, stays the same while they do, and is empty once the peer has ended', async () => {
+    const peer = family();
+    await waitForProgress({ what: 'the grandchild', reached: () => count(descendantsMark(peer)) === 2, peer });
+    const mark = descendantsMark(peer);
+    expect(descendantsMark(peer)).toBe(mark);
+    expect(mark.split(' ')).not.toContain(String(peer.pid));
+    child?.stdin?.end();
+    await waitForProgress({ what: 'the family to end', reached: () => peer.ended() !== null });
+    expect(descendantsMark(peer)).toBe('');
+  }, TIMEOUT);
+
+  it('one child after another moves it, though the peer writes nothing', async () => {
+    // The first child ends when it is told to, after it was seen, so both are seen however slow the machine is.
+    child = spawn('/bin/sh', ['-c', '/bin/sh -c "read line"; cat; :'], { stdio: ['pipe', 'ignore', 'pipe'] });
+    const peer = followChild('the checks', child);
+    await waitForProgress({ what: 'the first check', reached: () => count(descendantsMark(peer)) === 1, peer });
+    const first = descendantsMark(peer);
+    child.stdin?.write('go\n');
+    await waitForProgress({ what: 'the second check', reached: () => !['', first].includes(descendantsMark(peer)), peer });
+    expect(count(first)).toBe(1);
+  }, TIMEOUT);
+
+  it('the pgrep that reads it is not in it, even below the process that starts the pgrep', async () => {
+    const peer = family();
+    // The same pgrep, which first writes down the pid it runs under.
+    const pids = path.join(dir, 'pids');
+    const real = ['/usr/bin/pgrep', '/bin/pgrep'].find((file) => fs.existsSync(file));
+    const recorded = path.join(dir, 'recorded');
+    fs.writeFileSync(recorded, `#!/bin/sh\necho $$ >> '${pids}'\nexec ${real} "$@"\n`, { mode: 0o755 });
+    const mark = descendantsMark({ pid: process.pid, ended: () => null }, [recorded]).split(' ');
+    expect(mark).toContain(String(peer.pid));
+    const watchers = fs.readFileSync(pids, 'utf8').split('\n').filter(Boolean);
+    expect(watchers.length).toBeGreaterThan(1);
+    expect(mark.filter((pid) => watchers.includes(pid))).toEqual([]);
+  }, TIMEOUT);
+
+  it('a pgrep, ps or lsof put first on PATH is not used', async () => {
+    const peer = family();
+    await waitForProgress({ what: 'the grandchild', reached: () => count(descendantsMark(peer)) === 2, peer });
+    const mark = descendantsMark(peer);
+    const used = path.join(dir, 'used');
+    const bin = path.join(dir, 'bin');
+    fs.mkdirSync(bin);
+    for (const name of ['pgrep', 'ps', 'lsof']) fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho ${name} >> '${used}'\nexit 1\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    expect(descendantsMark(peer)).toBe(mark);
+    expect(fs.existsSync(used)).toBe(false);
+  }, TIMEOUT);
+
+  it('no pgrep, or one that fails, is an error by name, not an empty mark', () => {
+    const self = { pid: process.pid, ended: () => null };
+    expect(() => descendantsMark(self, [path.join(dir, 'missing')])).toThrow(/descendantsMark: no pgrep at .*missing/);
+    const broken = path.join(dir, 'broken');
+    fs.writeFileSync(broken, '#!/bin/sh\necho no table >&2\nexit 3\n', { mode: 0o755 });
+    expect(() => descendantsMark(self, [broken])).toThrow(/broken -P failed \(exit 3\): no table/);
+  }, TIMEOUT);
+
+  it('runWithProgress hands the run to its marks, so a silent run can be followed by its children', async () => {
+    const seen: string[] = [];
+    const res = await runWithProgress('/bin/sh', ['-c', 'while [ ! -e "$0" ]; do sleep 0.05; done', path.join(dir, 'go')], {
+      label: 'silent',
+      env: { ...process.env },
+      marks: (run) => {
+        const mark = descendantsMark(run);
+        if (mark !== '') {
+          seen.push(mark);
+          fs.writeFileSync(path.join(dir, 'go'), '');
+        }
+        return { descendants: mark };
+      },
+    });
+    expect(res.status).toBe(0);
+    expect(seen.length).toBeGreaterThan(0);
+  }, TIMEOUT);
 });
