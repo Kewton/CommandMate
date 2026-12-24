@@ -604,6 +604,9 @@ describe('#4868 本物の子プロセス（先に赤）', () => {
   );
 });
 
+/** Written to stderr by the fake right before its late process.exit(0): the row is void without it. */
+const LATE_EXIT = 'LATE-EXIT-0';
+
 /** What the fake `vitest/node` does when the tool asks it for the related set, by ending. */
 const FAKE_VITEST: Partial<Record<Ending, string>> = {
   throws: "throw new Error('no config');",
@@ -611,7 +614,7 @@ const FAKE_VITEST: Partial<Record<Ending, string>> = {
   'exit(0) midway': 'process.exit(0);',
   // Past the tool's own catch, before its last write calls back.
   'throws, then exit(0)':
-    "let late = Promise.resolve(); for (let i = 0; i < 30; i++) late = late.then(() => {}); late.then(() => process.exit(0)); throw new Error('no config');",
+    `let late = Promise.resolve(); for (let i = 0; i < 30; i++) late = late.then(() => {}); late.then(() => { writeSync(2, '${LATE_EXIT}\\n'); process.exit(0); }); throw new Error('no config');`,
   'error swallowed': "process.on('uncaughtException', () => {}); setImmediate(() => { throw new Error('lost'); }); await never;",
   'late listener sets 0': "process.on('exit', () => { process.exitCode = 0; }); await never;",
   SIGTERM: "setTimeout(() => {}, 30_000); process.kill(process.pid, 'SIGTERM'); await never;",
@@ -640,6 +643,7 @@ defineTableTest<Ended>({
       repo,
       'node_modules/vitest/node.mjs',
       [
+        "import { writeSync } from 'node:fs';",
         'const never = new Promise(() => {});',
         'const api = (names) => ({',
         '  getRelevantTestSpecifications: async () => names.map((name) => ({ moduleId: `${process.cwd()}/tests/unit/${name}.test.ts` })),',
@@ -682,8 +686,14 @@ defineTableTest<Ended>({
     const line = bash(limit + command.replace(TOOL_CALL, () => call));
     // A tool that ended without a list says why, once; twice when exit(0) wiped the code of a failure already told.
     const reasons = tool.stderr.match(/list-selfcheck: /g)?.length ?? 0;
-    if (ending === 'throws, then exit(0)') expect([1, 2], tool.stderr).toContain(reasons);
-    else if (tool.status === 2 || tool.status === 3) expect(reasons, tool.stderr).toBe(1);
+    if (ending === 'throws, then exit(0)') {
+      expect([1, 2], tool.stderr).toContain(reasons);
+      // It did call exit(0), and only after the tool had caught the failure and said so.
+      const told = tool.stderr.indexOf('list-selfcheck: no config');
+      expect(told, tool.stderr).toBeGreaterThanOrEqual(0);
+      expect(tool.stderr.indexOf(LATE_EXIT), tool.stderr).toBeGreaterThan(told);
+    }
+    if (ending !== 'throws, then exit(0)' && (tool.status === 2 || tool.status === 3)) expect(reasons, tool.stderr).toBe(1);
     return {
       exit: tool.status ?? -1,
       last: text.endsWith(`\n${LAST_LINE}\n`),
