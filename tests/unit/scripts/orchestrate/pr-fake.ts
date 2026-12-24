@@ -139,6 +139,7 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
     ...overrides,
   };
   const calls: Call[] = [];
+  const unexpected: string[] = [];
   let checksIndex = 0;
   const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
   const failed = (stderr: string, status = 1) => ({ status, stdout: '', stderr });
@@ -204,7 +205,9 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
         return ok(state.changed.map((file) => `M\0${file}\0`).join(''));
       }
       if (verb === 'rev-list' && sub.includes('--parents')) return ok('');
-      throw new Error(`unexpected git ${sub.join(' ')}`);
+      const unexpectedGit = `unexpected git ${sub.join(' ')}`;
+      unexpected.push(unexpectedGit);
+      throw new Error(unexpectedGit);
     }
     if (command === 'gh') {
       const key = args.slice(0, 2).join(' ');
@@ -260,7 +263,11 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
         }
         const jobsMatch = /^repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs(?:\?.*)?$/.exec(apiPath);
         if (jobsMatch) {
-          if (Number(jobsMatch[2]) !== 1) throw new Error(`unexpected gh ${args.join(' ')}`);
+          if (Number(jobsMatch[2]) !== 1) {
+            const unexpectedGh = `unexpected gh ${args.join(' ')}`;
+            unexpected.push(unexpectedGh);
+            throw new Error(unexpectedGh);
+          }
           const id = jobsMatch[1];
           const jobs = state.runJobs?.[id] ?? [testRedJob()];
           return ok(JSON.stringify({ total_count: state.jobsTotalCount?.[id] ?? jobs.length, jobs }));
@@ -290,7 +297,9 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
         state.issueState = 'CLOSED';
         return ok();
       }
-      throw new Error(`unexpected gh ${args.join(' ')}`);
+      const unexpectedGh = `unexpected gh ${args.join(' ')}`;
+      unexpected.push(unexpectedGh);
+      throw new Error(unexpectedGh);
     }
     const name = `${command} ${args.slice(0, 2).join(' ')}`;
     return state.failCommands.some((f) => name.includes(f)) ? failed(`${name} failed`) : ok(`${name} ok\n`);
@@ -298,7 +307,7 @@ export function fakeGit(overrides: Partial<FakeState> = {}) {
 
   const ghCalls = (prefix: string) => calls.filter((c) => c.command === 'gh' && c.args.join(' ').startsWith(prefix));
   const gitCalls = (verb: string) => calls.filter((c) => c.command === 'git' && c.args[2] === verb);
-  return { state, calls, run, ghCalls, gitCalls };
+  return { state, calls, run, ghCalls, gitCalls, unexpected };
 }
 
 export function openPr(overrides: Partial<Pr> = {}): Pr {

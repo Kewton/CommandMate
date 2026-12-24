@@ -28,10 +28,10 @@
  *   5. the PR's checks (6-3): no `fail` / `cancel` in `bucket` — a red run is re-run
  *      at most once per HEAD, and only when the PR's diff is safe and every failed job is
  *      a failure at exactly one E1–E3 step (`judgeRerun`, #4974; prepare stages, not test
- *      reds). The rerun is recorded in the `ci` stage (`rerun=<id> why=<E1..E3>`), so a
- *      rerun after a crash does not re-run it again, once its run has finished:
- *      GitHub refuses a run still going, and an early failure is always inside one (#4162).
- *      That wait is under --ci-timeout, and a base or PR head that moves during it stops
+ *      reds). It is re-run only after its run has finished: GitHub refuses a run still
+ *      going, and an early failure is always inside one (#4162). The rerun is recorded in
+ *      the `ci` stage (`rerun=<id> why=<E1..E3>`), so an execution after a crash does not
+ *      send a second one. That wait is under --ci-timeout, and a base or PR head that moves during it stops
  *      the run; every check is `pass` or `skipping` and LAST_REQUIRED_CHECKS have registered
  *      (`gh pr checks` lists only what has registered). This is the default of every call, a
  *      `--queue` entry included; `--last` is accepted and changes nothing, and there is no form
@@ -241,6 +241,59 @@ const RUN_STILL_GOING = /already running/i;
 export function runsStillGoing(checks, ids) {
   const going = runIdsOf(checks.filter((check) => check.bucket === 'pending'));
   return ids.filter((id) => going.includes(id));
+}
+
+/**
+ * The failed jobs and their red steps as read for `ids`, for the stop messages of 6-3
+ * (#4974 review). No I/O; never throws, whatever shape the answers have.
+ */
+function describeFailedJobs(reads, ids) {
+  const list = Array.isArray(ids) ? ids : [];
+  const source = reads && typeof reads === 'object' ? reads : {};
+  const out = [];
+  for (const id of list) {
+    const jobsRead = source[id]?.jobs;
+    if (!jobsRead || typeof jobsRead !== 'object' || jobsRead.status !== 0 || typeof jobsRead.stdout !== 'string') {
+      out.push(`run ${id}: jobs unreadable`);
+      continue;
+    }
+    let page;
+    try {
+      page = JSON.parse(jobsRead.stdout);
+    } catch {
+      out.push(`run ${id}: jobs unreadable`);
+      continue;
+    }
+    if (!page || typeof page !== 'object' || !Array.isArray(page.jobs)) {
+      out.push(`run ${id}: jobs unreadable`);
+      continue;
+    }
+    const failed = page.jobs.filter((job) => job?.conclusion !== 'success' && job?.conclusion !== 'skipped');
+    if (failed.length === 0) {
+      out.push(`run ${id}: no failed job`);
+      continue;
+    }
+    for (const job of failed) {
+      const name = typeof job?.name === 'string' ? job.name : '(unnamed)';
+      if (!Array.isArray(job?.steps)) {
+        out.push(`${name}(steps unreadable)`);
+        continue;
+      }
+      const red = job.steps.filter((step) => step?.conclusion !== 'success' && step?.conclusion !== 'skipped');
+      if (red.length === 0) {
+        out.push(`${name}(no-red-step)`);
+        continue;
+      }
+      const steps = red
+        .map((step) => {
+          const stepName = typeof step?.name === 'string' ? step.name : '(unnamed)';
+          return `${stepName}:${String(step?.conclusion)}`;
+        })
+        .join(',');
+      out.push(`${name}(${steps})`);
+    }
+  }
+  return out.join('; ');
 }
 
 /**
@@ -1073,6 +1126,13 @@ export function mergeOne(o, deps) {
     const rerunDone = records.some(
       (r) => r.issue === issue && inItem(r, item) && r.stage === 'ci' && r.head === head && /(^| )rerun=/.test(r.note ?? '')
     );
+    const rerunIds = [];
+    for (const r of records) {
+      if (r.issue !== issue || !inItem(r, item) || r.stage !== 'ci' || r.head !== head) continue;
+      if (!/(^| )rerun=/.test(r.note ?? '')) continue;
+      const token = /(?:^| )rerun=([^\s]+)/.exec(r.note ?? '')?.[1] ?? '';
+      for (const id of token.split(',').filter(Boolean)) if (!rerunIds.includes(id)) rerunIds.push(id);
+    }
     let rerun = rerunDone;
     // The runs whose end the re-run is waiting for; only ever set at a look where current.headRefOid === head.
     let rerunWait = [];
@@ -1124,12 +1184,14 @@ export function mergeOne(o, deps) {
         }
         if (checks === null) throw new Error(`gh pr checks ${pr.number} failed: ${(out.stderr || out.stdout).trim()}`);
         verdict = judgeChecks(checks, need);
-        // On a green look the attempts are read before the base check: after the base check the only
-        // call left before merging is `gh pr merge` (#4974 I13; judgeChecks has no I/O).
+        // Reads added by this change are never placed after the base check; the gate's reads
+        // (gate.perform) were already there (#4974 I13; judgeChecks has no I/O).
         if (verdict.state === 'ok') greenAttempt = greenAttemptOf(checks);
         // The HEAD being waited for was refreshed on the base as it was then (step 4). Read after the
         // checks, so nothing of the base goes unread between the last green answer and the merge:
-        // --match-head-commit pins the PR's head, not the base. A rerun is not sent for a stale HEAD either.
+        // --match-head-commit pins the PR's head, not the base. If the base has moved at the check,
+        // no rerun is sent; if it moves during the reads that follow, one rerun may be sent, and the
+        // next look stops with exit 4 without merging.
         // Asked of `head`, the SHA that merge names: the worktree's HEAD can move on its own during the wait.
         baseUnread = run('git', ['-C', o.worktree, 'fetch', 'origin', o.base]).status !== 0;
         if (!baseUnread && run('git', ['-C', o.worktree, 'merge-base', '--is-ancestor', baseRef, head]).status !== 0) {
@@ -1143,8 +1205,17 @@ export function mergeOne(o, deps) {
           const names = verdict.failed.map((check) => `${check.name}:${check.bucket}`).join(',');
           const ids = runIdsOf(verdict.failed);
           if (rerun || ids.length === 0) {
-            record('ci', 'fail', head, `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}`, workHead);
-            error(`merge #${issue}: not merged — ${names} (6-3)`);
+            const linkless = !rerun && ids.length === 0;
+            record(
+              'ci',
+              'fail',
+              head,
+              `checks=${verdict.summary} failed=${names}${rerun ? ' after-rerun' : ''}${linkless ? ' no-rerun=checks:link' : ''}`,
+              workHead
+            );
+            error(
+              `merge #${issue}: not merged — ${names} (6-3)${linkless ? '; no-rerun=checks:link; no run id in the links of the failed checks' : ''}`
+            );
             return 1;
           }
           rerunWait = runsStillGoing(checks, ids);
@@ -1176,26 +1247,41 @@ export function mergeOne(o, deps) {
             }
             const decision = judgeRerun({ head, diff: diffRead, failed: verdict.failed, runs: reads });
             const commands = ids.map((id) => `gh run rerun ${id} --failed --repo ${o.repo}`).join(' ; ');
-            const refuse = (condition, reason, detail) => {
+            const answerFields = decision.send
+              ? ''
+              : [
+                  ['run', decision.run],
+                  ['job', decision.job],
+                  ['check', decision.check],
+                  ['missing', decision.missing],
+                  ['extra', decision.extra],
+                  ['paths', decision.paths],
+                ]
+                  .filter(([, value]) =>
+                    Array.isArray(value) ? value.length > 0 : value !== undefined && value !== null && value !== ''
+                  )
+                  .map(([name, value]) => `; ${name}=${Array.isArray(value) ? value.join(',') : value}`)
+                  .join('');
+            const refuse = (condition, reason, detail = '') => {
               record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} no-rerun=${condition}:${reason}`, workHead);
-              error(`merge #${issue}: not merged — ${names} (6-3); no-rerun=${condition}:${reason}; ${detail}; run by hand: ${commands}`);
+              const warning =
+                condition === 'stage' && reason === 'step-name'
+                  ? 'a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, '
+                  : '';
+              error(
+                `merge #${issue}: not merged — ${names} (6-3); no-rerun=${condition}:${reason}; failed jobs: ${describeFailedJobs(reads, ids)}${detail}; ${warning}run by hand: ${commands}`
+              );
               return 1;
             };
-            if (!decision.send) {
-              const jobsText = (decision.jobs ?? [])
-                .map(
-                  (job) =>
-                    `${job.name}(${(job.redSteps ?? []).map((step) => `${step.name}:${step.conclusion}`).join(',') || 'no-red-step'})`
-                )
-                .join('; ');
-              const extra = decision.paths?.length ? `; paths=${decision.paths.join(',')}` : '';
-              return refuse(decision.condition, decision.reason, `failed jobs: ${jobsText || names}${extra}`);
-            }
+            if (!decision.send) return refuse(decision.condition, decision.reason, answerFields);
             const why = decision.why.join(',');
+            const attemptOrThrow = (id) => {
+              const n = Number(ghJson(run, ['run', 'view', id, '--repo', o.repo, '--json', 'attempt']).attempt);
+              return Number.isInteger(n) && n > 0 ? n : null;
+            };
             const attemptOf = (id) => {
               try {
-                const n = Number(ghJson(run, ['run', 'view', id, '--repo', o.repo, '--json', 'attempt']).attempt);
-                return Number.isInteger(n) && n > 0 ? n : null;
+                return attemptOrThrow(id);
               } catch {
                 return null;
               }
@@ -1206,9 +1292,9 @@ export function mergeOne(o, deps) {
               const before = attemptOf(id);
               if (before !== 1) {
                 const shown = before === null ? 'unknown' : String(before);
-                if (sent.length === 0) return refuse('attempt', shown, `run ${id} is not at attempt 1 before sending`);
+                if (sent.length === 0) return refuse('attempt', shown, `; run ${id} is not at attempt 1 before sending`);
                 record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')} why=${why}`, workHead);
-                error(`merge #${issue}: not merged — ${names} (6-3); run ${id} is not at attempt 1 before sending (attempt=${shown}); sent rerun=${sent.join(',')}; run by hand: ${commands}`);
+                error(`merge #${issue}: not merged — ${names} (6-3); run ${id} is not at attempt 1 before sending (attempt=${shown}); sent rerun=${sent.join(',')}; failed jobs: ${describeFailedJobs(reads, ids)}; run by hand: ${commands}`);
                 return 1;
               }
               // A rerun that is accepted raises the run's attempt number, whatever
@@ -1217,7 +1303,7 @@ export function mergeOne(o, deps) {
               const again = ghWrite(run, ['run', 'rerun', id, '--failed', '--repo', o.repo], {
                 notice: error,
                 confirm: () => {
-                  const after = attemptOf(id);
+                  const after = attemptOrThrow(id);
                   return after !== null && after > before ? '' : null;
                 },
               });
@@ -1236,6 +1322,7 @@ export function mergeOne(o, deps) {
             if (sent.length > 0) {
               rerun = true;
               rerunWait = [];
+              for (const id of sent) if (!rerunIds.includes(id)) rerunIds.push(id);
               record('ci', 'fail', head, `checks=${verdict.summary} failed=${names} rerun=${sent.join(',')} why=${why}`, workHead);
             }
           }
@@ -1255,13 +1342,6 @@ export function mergeOne(o, deps) {
         return 124;
       }
       sleep(Number(o.poll) * 1000);
-    }
-    const rerunIds = [];
-    for (const r of readRecords(o.runDir, o.issues).records) {
-      if (r.issue !== issue || !inItem(r, item) || r.stage !== 'ci' || r.head !== head) continue;
-      if (!/(^| )rerun=/.test(r.note ?? '')) continue;
-      const token = /(?:^| )rerun=([^\s]+)/.exec(r.note ?? '')?.[1] ?? '';
-      for (const id of token.split(',').filter(Boolean)) if (!rerunIds.includes(id)) rerunIds.push(id);
     }
     const afterRerun = rerunIds.length > 0 ? ` after-rerun=${rerunIds.join(',')}` : '';
     record('ci', 'ok', head, `checks=${verdict.summary} build=${needBuild ? 'pass' : 'precheck'} unit=${need.needUnit ? 'pass' : '-'}${o.last ? ' last=all-pass' : ''} attempt=${greenAttempt}${afterRerun}`, workHead);

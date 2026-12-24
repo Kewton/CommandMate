@@ -107,6 +107,7 @@ function runSingle(flags: string[], state: CheckState): MergeOutcome {
     expect(said).toContain('Run security audit');
     expect(said).not.toContain('unexpected gh');
     expect(said).not.toContain('unexpected git');
+    expect(fake.unexpected).toEqual([]);
     expect(fake.ghCalls('run rerun')).toHaveLength(0);
     expect(fake.ghCalls('api')).toHaveLength(2);
   }
@@ -192,6 +193,7 @@ function runQueued(flags: string[], state: CheckState, position: 'middle' | 'las
     expect(said).toContain('Run security audit');
     expect(said).not.toContain('unexpected gh');
     expect(said).not.toContain('unexpected git');
+    expect(targetFake.unexpected).toEqual([]);
     expect(targetFake.ghCalls('run rerun')).toHaveLength(0);
     expect(targetFake.ghCalls('api')).toHaveLength(2);
   }
