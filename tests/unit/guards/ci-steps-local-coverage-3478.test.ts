@@ -21,7 +21,8 @@
  * lists below:
  *
  *   COVERED  — a verify gate runs the same check. The gate's command is the CI
- *              command itself, or (for `lint-sh`) a script that runs it.
+ *              command itself, (for `lint-sh`) a script that runs it, or (for
+ *              `typecheck`) the command behind the CI step's own NODE_OPTIONS.
  *   EXCLUDED — deliberately not a local check, with the reason.
  *
  * A step added to CI with neither fails here, naming the step. Entries that no
@@ -53,6 +54,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
 import { loadVerifyConfig } from '@/lib/verification/verify-config';
+import { planSteps } from '../../../scripts/orchestrate/precheck.mjs';
 
 const REPO_ROOT = process.cwd();
 const CI_WORKFLOW = join(REPO_ROOT, '.github', 'workflows', 'ci-pr.yml');
@@ -61,6 +63,7 @@ interface WorkflowStep {
   name?: string;
   uses?: string;
   run?: string;
+  env?: Record<string, unknown>;
 }
 
 interface Workflow {
@@ -113,13 +116,16 @@ const ciRunSteps = Object.entries(workflow.jobs).flatMap(([jobId, job]) =>
  * CI step → the verify gate that runs the same check locally.
  *
  * `ciCommand` must appear in the step's `run:`. The gate runs `ciCommand`
- * verbatim, unless `via` names the script that runs it on the gate's behalf.
+ * verbatim, unless `via` names the script that runs it on the gate's behalf, or
+ * `heapFromCi` puts the CI step's NODE_OPTIONS (read from ci-pr.yml) before it.
  */
 const COVERED: readonly {
   key: string;
   gate: string;
   ciCommand: string;
   via?: string;
+  /** The gate runs `NODE_OPTIONS=<the CI step's value> <ciCommand>` (Issue #4981). No other prefix is accepted. */
+  heapFromCi?: true;
   /** Invocation lines besides `ciCommand` the step may carry. */
   allow?: readonly Allowed[];
 }[] = [
@@ -147,7 +153,7 @@ const COVERED: readonly {
       { pattern: /^\*\) echo "::error::no pinned shellcheck build for \$\(uname -m\)"; exit 1 ;;$/, why: 'setup: unknown runner architecture' },
     ],
   },
-  { key: 'type-check › Run TypeScript type check', gate: 'typecheck', ciCommand: 'npx tsc --noEmit' },
+  { key: 'type-check › Run TypeScript type check', gate: 'typecheck', ciCommand: 'npx tsc --noEmit', heapFromCi: true },
   // CI shards the suite twelve ways; the gate runs it whole.
   {
     key: 'test-unit › Run unit tests',
@@ -272,6 +278,24 @@ const accountingFor = (key: string, stepName: string | undefined) => {
 
 const gateById = (id: string) => config?.gates.find((gate) => gate.id === id);
 
+/** The NODE_OPTIONS ci-pr.yml gives a step, as written there. */
+const ciNodeOptions = (key: string): unknown => ciRunSteps.find((entry) => entry.key === key)?.step.env?.NODE_OPTIONS;
+
+/** A NODE_OPTIONS that is a heap cap and nothing else. A missing or empty value is not one. */
+const HEAP_CAP = /^--max-old-space-size=[1-9]\d*$/;
+
+/**
+ * Where the two local type checks differ from CI's (Issue #4981): the gate's command and what the precheck's tsc step
+ * adds to its environment. A CI value that is missing or not a heap cap is a finding, so that nothing compares equal to nothing.
+ */
+function heapProblems({ ci, gateCommand, precheckEnv }: { ci: unknown; gateCommand: string | undefined; precheckEnv: Record<string, string> | undefined }): string[] {
+  if (typeof ci !== 'string' || !HEAP_CAP.test(ci)) return [`ci: ${String(ci)} is not a heap cap`];
+  const problems: string[] = [];
+  if (gateCommand !== `NODE_OPTIONS=${ci} npx tsc --noEmit`) problems.push(`verify.yaml: ${gateCommand}`);
+  if (JSON.stringify(precheckEnv) !== JSON.stringify({ NODE_OPTIONS: ci })) problems.push(`precheck: ${JSON.stringify(precheckEnv)}`);
+  return problems;
+}
+
 describe('CI steps vs local checks (Issue #3478)', () => {
   it('reads a non-trivial CI workflow and verify.yaml', () => {
     // A parse that silently found nothing would make every assertion below vacuous.
@@ -316,7 +340,7 @@ describe('CI steps vs local checks (Issue #3478)', () => {
     }
   });
 
-  describe.each(COVERED)('$key', ({ key, gate, ciCommand, via }) => {
+  describe.each(COVERED)('$key', ({ key, gate, ciCommand, via, heapFromCi }) => {
     it(`CI still runs \`${ciCommand}\``, () => {
       const found = ciRunSteps.find((entry) => entry.key === key);
       expect(found?.step.run).toContain(ciCommand);
@@ -326,12 +350,46 @@ describe('CI steps vs local checks (Issue #3478)', () => {
       const declared = gateById(gate);
       expect(declared, `.commandmate/verify.yaml declares no '${gate}' gate`).toBeDefined();
       if (via === undefined) {
-        expect(declared?.command).toBe(ciCommand);
+        expect(declared?.command).toBe(heapFromCi ? `NODE_OPTIONS=${String(ciNodeOptions(key))} ${ciCommand}` : ciCommand);
         return;
       }
       expect(declared?.command).toContain(`node ${via}`);
       const npmScript = ciCommand.replace(/^npm run /, '');
       expect(readFileSync(join(REPO_ROOT, via), 'utf-8')).toContain(`'${npmScript}'`);
+    });
+  });
+
+  describe('the heap cap of the type check: CI, verify.yaml and precheck.mjs (Issue #4981)', () => {
+    const TYPE_CHECK = 'type-check › Run TypeScript type check';
+    const real = () => ({
+      ci: ciNodeOptions(TYPE_CHECK),
+      gateCommand: gateById('typecheck')?.command,
+      precheckEnv: planSteps({ changed: [], deleted: [] }, { base: 'origin/develop' }).tsc.env,
+    });
+
+    it('is the same in all three', () => {
+      expect(heapProblems(real())).toEqual([]);
+    });
+
+    it('is given to no other gate', () => {
+      const others = config?.gates.filter(({ id, command }) => id !== 'typecheck' && command.includes('NODE_OPTIONS')) ?? [];
+      expect(others.map(({ id }) => id)).toEqual([]);
+    });
+
+    // Values built from the one CI has, never written here: the controls must not pass because of a copy.
+    const cap = String(ciNodeOptions(TYPE_CHECK));
+    const other = `${cap}0`;
+    it.each([
+      ['the precheck has no env', { precheckEnv: undefined }, ['precheck: undefined']],
+      ['the precheck has another value', { precheckEnv: { NODE_OPTIONS: other } }, [`precheck: {"NODE_OPTIONS":"${other}"}`]],
+      ['the gate has no cap', { gateCommand: 'npx tsc --noEmit' }, ['verify.yaml: npx tsc --noEmit']],
+      ['the gate has another value', { gateCommand: `NODE_OPTIONS=${other} npx tsc --noEmit` }, [`verify.yaml: NODE_OPTIONS=${other} npx tsc --noEmit`]],
+      ['the gate has another prefix too', { gateCommand: `CI=true NODE_OPTIONS=${cap} npx tsc --noEmit` }, [`verify.yaml: CI=true NODE_OPTIONS=${cap} npx tsc --noEmit`]],
+      ['CI has another value', { ci: other }, [`verify.yaml: NODE_OPTIONS=${cap} npx tsc --noEmit`, `precheck: {"NODE_OPTIONS":"${cap}"}`]],
+      ['CI has none, and neither do the two', { ci: undefined, gateCommand: 'npx tsc --noEmit', precheckEnv: undefined }, ['ci: undefined is not a heap cap']],
+      ['all three are empty', { ci: '', gateCommand: 'NODE_OPTIONS= npx tsc --noEmit', precheckEnv: { NODE_OPTIONS: '' } }, ['ci:  is not a heap cap']],
+    ])('positive control: %s', (_name, change, expected) => {
+      expect(heapProblems({ ...real(), ...change })).toEqual(expected);
     });
   });
 
