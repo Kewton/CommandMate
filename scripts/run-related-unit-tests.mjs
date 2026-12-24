@@ -16,6 +16,8 @@
  * CHANGELOG.md, docs/module-reference.md).
  *
  * Usage: node scripts/run-related-unit-tests.mjs --base <ref>
+ *        node scripts/run-related-unit-tests.mjs --list-selfcheck --base <ref>
+ *          prints the tests a worker's self-check runs, and runs none (Issue #4868)
  */
 import fs from 'fs';
 import path from 'path';
@@ -908,6 +910,406 @@ function writeBaseline(argv, { root, log, now, readCache, readStore, readBaselin
   return 0;
 }
 
+/*
+ * Issue #4868: `--list-selfcheck --base <ref>` prints the tests a worker's
+ * self-check should run, one path a line, and runs nothing. The list is the
+ * union of four sets: the gate's related set, every guard, the text-scan tests
+ * whose text names something the diff touched, and the tests that walk the tree.
+ * The gate (`--base <ref>`) shares the functions above and is not changed by it.
+ */
+
+/** Where an untracked, uncommitted or ignored file changes what the self-check reads. */
+const SELFCHECK_WATCHED = ['src', 'tests', 'scripts'];
+
+/** Never committed (the contract and a worker's own notes): no part of the diff, no news on stderr. */
+const SELFCHECK_OWN_NOTES = /^(\.commandmate\/tasks|dev-reports)\//;
+
+const SELFCHECK_CODE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
+const SELFCHECK_GUARDS = 'tests/unit/guards/';
+const SELFCHECK_DOCS = 'tests/unit/docs/';
+
+/** Every route exports some of these; a route is matched by its path and its directory. */
+const HTTP_METHOD_EXPORTS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
+/** A test that walks the tree: a walking call, and the text of a root it could walk. Both. */
+const WALK_CALL = /\breaddirSync\b|\breaddir\(|\bwalkTree\b|globSync|ls-files|['"]grep['"]/;
+const WALK_ROOT = /['"`](?:\.\.?\/)*(src|tests|scripts)(\/(unit|lib|app|components|cli))?\/?['"`]/;
+
+/** Why there is no list: `code` 2 (it could not be made) or 3 (commit first). */
+class SelfcheckStop extends Error {
+  /**
+   * @param {number} code
+   * @param {string[]} lines
+   */
+  constructor(code, lines) {
+    super(lines.join('\n'));
+    this.code = code;
+    this.lines = lines;
+  }
+}
+
+/**
+ * @param {string} root
+ * @param {string[]} args
+ * @returns {string}
+ */
+function selfcheckGit(root, args) {
+  try {
+    return execFileSync('git', args, {
+      cwd: root,
+      encoding: 'utf-8',
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    const e = /** @type {Error & { stderr?: string }} */ (error);
+    const why = (e.stderr ? String(e.stderr).trim() : '') || e.message;
+    throw new SelfcheckStop(2, [`git ${args[0]} failed: ${why}`]);
+  }
+}
+
+/** @param {string} text */
+const splitNul = (text) => text.split('\0').filter(Boolean);
+
+/**
+ * The paths of `git status --porcelain=v1 -z`: a rename or copy record is
+ * followed by its old path, and both count.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function statusPaths(text) {
+  const fields = splitNul(text);
+  const paths = [];
+  for (let i = 0; i < fields.length; i++) {
+    paths.push(fields[i].slice(3));
+    if (/[RC]/.test(fields[i].slice(0, 2)) && i + 1 < fields.length) paths.push(fields[++i]);
+  }
+  return paths;
+}
+
+/**
+ * What git says about the worktree now.
+ *
+ * @param {string} root
+ * @returns {{ head: string, uncommitted: string[], ignored: string[], outside: string[], key: string }}
+ *   uncommitted / ignored: under SELFCHECK_WATCHED; outside: uncommitted elsewhere; key: equal only when nothing changed
+ */
+function selfcheckState(root) {
+  const head = selfcheckGit(root, ['rev-parse', 'HEAD']).trim();
+  // --untracked-files=all also overrides status.showUntrackedFiles=no.
+  const status = ['status', '--porcelain=v1', '-z', '--untracked-files=all'];
+  const watched = selfcheckGit(root, [...status, '--', ...SELFCHECK_WATCHED]);
+  const ignored = splitNul(
+    selfcheckGit(root, ['ls-files', '-o', '-i', '--exclude-standard', '-z', '--', ...SELFCHECK_WATCHED])
+  ).filter((file) => SELFCHECK_CODE.test(file));
+  const outside = statusPaths(selfcheckGit(root, status)).filter(
+    (file) => !SELFCHECK_WATCHED.includes(file.split('/')[0]) && !SELFCHECK_OWN_NOTES.test(file)
+  );
+  const uncommitted = statusPaths(watched);
+  return { head, uncommitted, ignored, outside, key: JSON.stringify([head, watched, ignored, outside]) };
+}
+
+/** @param {string[]} files */
+const firstFew = (files) => `${files.slice(0, 5).join(', ')}${files.length > 5 ? ', …' : ''}`;
+
+/**
+ * Every test file under tests/unit with its text.
+ *
+ * @param {string} root
+ * @returns {Map<string, string>} path relative to root → text
+ */
+function readUnitTests(root) {
+  /** @type {Map<string, string>} */
+  const texts = new Map();
+  /** @param {string} rel */
+  const scan = (rel) => {
+    for (const entry of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
+      const file = `${rel}/${entry.name}`;
+      if (entry.isDirectory()) scan(file);
+      else if (entry.isFile() && /\.test\.tsx?$/.test(entry.name)) {
+        texts.set(file, fs.readFileSync(path.join(root, file), 'utf-8'));
+      }
+    }
+  };
+  scan('tests/unit');
+  return texts;
+}
+
+/**
+ * The tests that walk the tree, whatever the diff is (#4868 ④).
+ *
+ * @param {{ root: string, texts?: Map<string, string> }} options
+ * @returns {string[]}
+ */
+export function findTreeWalkTests({ root, texts = readUnitTests(root) }) {
+  return [...texts].filter(([, text]) => WALK_CALL.test(text) && WALK_ROOT.test(text)).map(([file]) => file).sort();
+}
+
+/**
+ * The names a module exports, read from its syntax. `export *` and the default
+ * export have no name of their own and are left out.
+ *
+ * @param {typeof import('typescript')} ts
+ * @param {string} file
+ * @param {string} source
+ * @returns {Set<string>}
+ */
+function exportedNames(ts, file, source) {
+  const kind = file.endsWith('.tsx') ? ts.ScriptKind.TSX : file.endsWith('.ts') ? ts.ScriptKind.TS : ts.ScriptKind.JSX;
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false, kind);
+  /** @type {Set<string>} */
+  const names = new Set();
+  /** @param {import('typescript').BindingName} name */
+  const addBinding = (name) => {
+    if (ts.isIdentifier(name)) names.add(name.text);
+    else for (const element of name.elements) if (ts.isBindingElement(element)) addBinding(element.name);
+  };
+  for (const statement of sf.statements) {
+    if (ts.isExportDeclaration(statement)) {
+      const clause = statement.exportClause;
+      if (clause && ts.isNamedExports(clause)) for (const element of clause.elements) names.add(element.name.text);
+      else if (clause && ts.isNamespaceExport(clause)) names.add(clause.name.text);
+      continue;
+    }
+    const modifiers = ts.canHaveModifiers(statement) ? ts.getModifiers(statement) ?? [] : [];
+    if (!modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    if (modifiers.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)) continue;
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) addBinding(declaration.name);
+    } else {
+      const name = /** @type {{ name?: { text?: string } }} */ (/** @type {unknown} */ (statement)).name;
+      if (name && typeof name.text === 'string') names.add(name.text);
+    }
+  }
+  names.delete('default');
+  return names;
+}
+
+/**
+ * The export names of `src/` and `scripts/` that are there now and were not at
+ * the merge base.
+ *
+ * @param {{ root: string, mergeBase: string, files: string[] }} options
+ * @returns {Promise<string[]>}
+ */
+async function addedExportNames({ root, mergeBase, files }) {
+  const code = files.filter(
+    (file) => /^(src|scripts)\//.test(file) && SELFCHECK_CODE.test(file) && fs.existsSync(path.join(root, file))
+  );
+  if (code.length === 0) return [];
+  // Loaded here only: the gate and contract.mjs import this module and must not pay for it.
+  const loaded = await import('typescript');
+  const ts = loaded.default ?? loaded;
+  const before = new Set(splitNul(selfcheckGit(root, ['ls-tree', '-r', '-z', '--name-only', mergeBase, '--', 'src', 'scripts'])));
+  /** @type {Set<string>} */
+  const added = new Set();
+  for (const file of code) {
+    const old = before.has(file) ? exportedNames(ts, file, selfcheckGit(root, ['show', `${mergeBase}:${file}`])) : new Set();
+    for (const name of exportedNames(ts, file, fs.readFileSync(path.join(root, file), 'utf-8'))) {
+      if (!old.has(name) && !HTTP_METHOD_EXPORTS.has(name)) added.add(name);
+    }
+  }
+  return [...added].sort();
+}
+
+/**
+ * Every path the diff touched, a rename as its old and its new path.
+ *
+ * @param {string} root
+ * @param {string} mergeBase
+ * @returns {string[]}
+ */
+function selfcheckDiffPaths(root, mergeBase) {
+  const diff = ['diff', '--name-only', '--no-renames', '-z'];
+  const untracked = splitNul(selfcheckGit(root, ['ls-files', '-o', '--exclude-standard', '-z']));
+  return [
+    ...new Set([
+      ...splitNul(selfcheckGit(root, [...diff, mergeBase, 'HEAD'])),
+      ...splitNul(selfcheckGit(root, [...diff, 'HEAD'])),
+      ...untracked.filter((file) => !SELFCHECK_OWN_NOTES.test(file)),
+    ]),
+  ].sort();
+}
+
+/**
+ * Does a test's text name something of the diff: a path, its directory, or an
+ * added export (as a whole identifier)? A directory without a `/` (`src`,
+ * `scripts`, `.`) names nothing: hundreds of tests hold those words.
+ *
+ * @param {string[]} paths
+ * @param {string[]} names
+ * @returns {(text: string) => boolean}
+ */
+function diffNamer(paths, names) {
+  const parents = paths.map((file) => path.posix.dirname(file)).filter((dir) => dir.includes('/'));
+  const words = [...new Set([...paths, ...parents])];
+  const identifiers =
+    names.length === 0
+      ? null
+      : new RegExp(`(?<![\\w$])(?:${names.map((name) => name.replace(/[^\w]/g, '\\$&')).join('|')})(?![\\w$])`);
+  return (text) => words.some((word) => text.includes(word)) || (identifiers !== null && identifiers.test(text));
+}
+
+/**
+ * Writes all of `text` to stdout before it returns, or throws. exitAfterFlush
+ * does not look at a failed write, so a list cut short by a full disk would end
+ * with exit 0 there.
+ *
+ * @param {string} text
+ */
+function writeAllToStdout(text) {
+  const bytes = Buffer.from(text, 'utf-8');
+  let done = 0;
+  while (done < bytes.length) {
+    try {
+      const wrote = fs.writeSync(1, bytes, done, bytes.length - done);
+      if (wrote === 0) throw new Error('nothing was written');
+      done += wrote;
+    } catch (error) {
+      // A slow reader's full pipe, not a failure: wait and write the rest.
+      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EAGAIN') throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
+/**
+ * The recorded seconds of `files` one after another, for the summary line only:
+ * `-` when nothing is recorded or the records cannot be read.
+ *
+ * @param {string} root
+ * @param {string[]} files
+ * @returns {string}
+ */
+function recordedSeconds(root, files) {
+  try {
+    const cache = readDurationCache({ root });
+    const own = ownDurations(readDurationStore({ root }), { durations: cache.durations, signature: vitestCacheSignature({ root }) });
+    const { durations } = mergeDurations(files, own, readPeerDurationCaches({ root }).peers, readBaselineDurations({ root }).durations);
+    if (durations.size === 0) return '-';
+    const ms = [...durations.values()].reduce((sum, d) => sum + d, 0);
+    return `${Math.round(ms / 1000)}s(known=${durations.size}/${files.length})`;
+  } catch {
+    return '-';
+  }
+}
+
+/**
+ * @param {string} root
+ * @param {string} base
+ * @param {{ collectSet?: typeof collectRelatedSet, findTextScanTests?: typeof findTextScanTests }} deps
+ * @returns {Promise<{ files: string[], notes: string[] }>}
+ */
+async function buildSelfcheckList(root, base, deps) {
+  const top = selfcheckGit(root, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
+  if (fs.realpathSync(top) !== fs.realpathSync(root)) {
+    throw new SelfcheckStop(2, [`run it at the root of the repository (${top})`]);
+  }
+  const state = selfcheckState(root);
+  /** @type {string[]} */
+  const stops = [];
+  if (state.uncommitted.length > 0) {
+    stops.push(
+      `${state.uncommitted.length} untracked or uncommitted path(s) under src/, tests/, scripts/: ${firstFew(state.uncommitted)} — コミットしてから流し直す`
+    );
+  }
+  if (state.ignored.length > 0) {
+    stops.push(
+      `${state.ignored.length} code file(s) under src/, tests/, scripts/ are ignored by .gitignore: ${firstFew(state.ignored)} — 無視されている。\`git add -f\` が要る`
+    );
+  }
+  if (stops.length > 0) throw new SelfcheckStop(3, stops);
+
+  // Resolved once: another worktree's fetch can move `base` while this runs.
+  const { mergeBase, files: changed } = collectChangedFiles({ cwd: root, base });
+  const { mode, considered } = classifyChanges(changed);
+  const related =
+    mode === 'none'
+      ? []
+      : await (deps.collectSet ?? collectRelatedSet)({ root, mode, mergeBase, traced: mode === 'full' ? traceableFiles(considered, root) : [] });
+
+  const texts = readUnitTests(root);
+  const guards = [...texts.keys()].filter((file) => file.startsWith(SELFCHECK_GUARDS));
+  const scanners = (deps.findTextScanTests ?? findTextScanTests)({ root });
+  const walkers = findTreeWalkTests({ root, texts });
+  for (const [what, set] of /** @type {[string, string[]][]} */ ([['guards', guards], ['text-scan tests', scanners], ['tree-walking tests', walkers]])) {
+    if (set.length === 0) throw new SelfcheckStop(2, [`found no ${what} under tests/unit`]);
+  }
+
+  const paths = selfcheckDiffPaths(root, mergeBase);
+  const names = diffNamer(paths, await addedExportNames({ root, mergeBase, files: paths }));
+  const named = scanners.filter((file) => names(texts.get(file) ?? ''));
+
+  const others = new Set([...related, ...guards, ...named]);
+  const files = [...new Set([...others, ...walkers])].sort();
+  // The caller hands the list to xargs, which splits on these.
+  const unsafe = files.filter((file) => /[\s'"\\]/.test(file));
+  if (unsafe.length > 0) throw new SelfcheckStop(2, [`a path xargs would split: ${firstFew(unsafe)}`]);
+
+  const inList = new Set(files);
+  const docs = [...texts.keys()].filter((file) => file.startsWith(SELFCHECK_DOCS) && !inList.has(file)).length;
+  const notes = [];
+  if (state.outside.length > 0) {
+    notes.push(`note: ${state.outside.length} uncommitted path(s) outside src/, tests/, scripts/: ${firstFew(state.outside)}`);
+  }
+  notes.push(
+    `selfcheck base=${base} merge-base=${mergeBase.slice(0, 12)} head=${state.head.slice(0, 12)} related=${related.length} guards=${guards.length} named=${named.length} walk=${walkers.length} walk-only=${walkers.filter((file) => !others.has(file)).length} union=${files.length} docs-extra=${docs} test-files=${files.length + docs} serial=${recordedSeconds(root, files)}`
+  );
+
+  if (selfcheckState(root).key !== state.key) {
+    throw new SelfcheckStop(3, ['HEAD or the uncommitted files changed while the list was made — コミットしてから流し直す']);
+  }
+  return { files, notes };
+}
+
+/**
+ * `--list-selfcheck --base <ref>` (#4868): the self-check's test files on stdout,
+ * everything else on stderr. Runs no test and writes no record.
+ *
+ * exit 0: the whole list was written (one line or more, every guard in it).
+ * exit 2: usage, not at the root, git or the related set failed, an empty set, or
+ *   the write failed (only then can a part of the list be on stdout).
+ * exit 3: something under src/, tests/, scripts/ is not committed, or the
+ *   worktree changed while the list was made.
+ *
+ * @param {string[]} argv
+ * @param {{
+ *   root?: string,
+ *   collectSet?: typeof collectRelatedSet,
+ *   findTextScanTests?: typeof findTextScanTests,
+ *   writeList?: (text: string) => void,
+ * }} deps
+ * @returns {Promise<number>}
+ */
+async function listSelfcheck(argv, deps) {
+  if (argv.length !== 3 || argv[1] !== '--base' || !argv[2] || argv[2].startsWith('-')) {
+    console.error('Usage: node scripts/run-related-unit-tests.mjs --list-selfcheck --base <ref>');
+    return 2;
+  }
+  // vitest's API may print while it loads the config; stdout is the list alone.
+  const stdoutWrite = process.stdout.write;
+  process.stdout.write = /** @type {typeof process.stdout.write} */ (
+    (/** @type {any[]} */ ...args) => /** @type {any} */ (process.stderr).write(...args)
+  );
+  try {
+    const { files, notes } = await buildSelfcheckList(deps.root ?? process.cwd(), argv[2], deps);
+    for (const note of notes) console.error(`${LOG_PREFIX} ${note}`);
+    try {
+      (deps.writeList ?? writeAllToStdout)(`${files.join('\n')}\n`);
+    } catch (error) {
+      throw new SelfcheckStop(2, [`could not write the list: ${/** @type {Error} */ (error).message}`]);
+    }
+    return 0;
+  } catch (error) {
+    const lines = error instanceof SelfcheckStop ? error.lines : [/** @type {Error} */ (error).message || String(error)];
+    for (const line of lines) console.error(`${LOG_PREFIX} list-selfcheck: ${line}`);
+    return error instanceof SelfcheckStop ? error.code : 2;
+  } finally {
+    process.stdout.write = stdoutWrite;
+  }
+}
+
 /**
  * Entry point for run-related-unit-tests (sharded since Issue #4577).
  *
@@ -964,6 +1366,10 @@ export async function main(argv, deps = {}) {
 
   if (Array.isArray(argv) && argv[0] === '--write-baseline') {
     return writeBaseline(argv.slice(1), { root, log, now: deps.now ?? (() => new Date()), readCache, readStore, readBaseline });
+  }
+
+  if (Array.isArray(argv) && argv[0] === '--list-selfcheck') {
+    return listSelfcheck(argv, deps);
   }
 
   if (!(Array.isArray(argv) && argv.length === 2 && argv[0] === '--base' && argv[1])) {
