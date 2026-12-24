@@ -671,7 +671,7 @@ async function handleSend(
       inputBoundary: roleConditionBoundary(roleGate, roleTarget, relay.binding?.hooks()),
       // Issue #4344: the reserved ask's envelope goes on the typed text (M3); none without one.
       askEnvelopeId: ask.askId ?? undefined,
-      ...(validated.value.operationKey !== undefined ? { operationKey: validated.value.operationKey } : {}),
+      operationKey: validated.value.operationKey,
     }));
 
     if (!result.ok) {

@@ -383,6 +383,7 @@ const CALLS: Record<string, CallTreatment> = {
   'src/lib/timer-manager.ts::executeTimer::getTimerById()': 'status-check',
   'src/lib/timer-manager.ts::executeTimer::getTimerById()#2': 'status-check',
   'src/lib/session/send-target-names.ts::timerSendTicketInit::getTimerById()': 'status-check',
+  'src/lib/session/send-user-message.ts::sendUserMessage::getMessageById()': 'via-live',
 };
 
 function compare<T extends string>(found: Found[], listed: Record<string, T>): { unlisted: string[]; gone: string[] } {
