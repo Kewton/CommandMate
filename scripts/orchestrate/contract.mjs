@@ -86,11 +86,15 @@ export const CONTRACT_RUN_BY = 'sender';
  * the template is filled from it (`{{FULL_SUITE_COMMAND}}` is the first, the rest
  * go to `{{ALSO_FORBIDDEN_COMMANDS}}`) instead of spelling them out. The coherence
  * test reads it to check that no preamble row asks one of them to succeed.
+ * An entry forbids every command that begins with it. run-related-unit-tests.mjs is
+ * listed by its two running forms, not by its name: `--list-selfcheck` runs no test
+ * and is the first self-check command below (#4868).
  */
 export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
   'npm run test:unit',
   'npx vitest run tests/unit',
-  'node scripts/run-related-unit-tests.mjs',
+  'node scripts/run-related-unit-tests.mjs --base',
+  'node scripts/run-related-unit-tests.mjs --write-baseline',
 ]);
 /**
  * The commands goal.md step 4 tells a worker to use for its self-check (#4653) — the
@@ -98,9 +102,11 @@ export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
  * typecheck) are also gates the sender runs, which is why the product's sender row
  * says 「ゲートとしてはあなたは実行しない」 and not a bare "do not run these"; the
  * coherence test reads this list to check that.
+ * The first one takes its files from `--list-selfcheck` (#4868), not from the worker's
+ * judgement. The list goes through a file: when the tool fails, vitest does not start.
  */
 export const WORKER_SELF_CHECK_COMMANDS = Object.freeze([
-  'npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs',
+  'L=$(mktemp) && { node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop && echo tests/unit/docs; } > "$L" && xargs npx vitest run < "$L"',
   'npm run lint',
   'npx tsc --noEmit',
 ]);

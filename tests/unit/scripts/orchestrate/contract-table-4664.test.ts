@@ -103,10 +103,11 @@ const noteLines = (stderr: string) => stderr.split('\n').filter((line) => /^cont
 /**
  * sha256 of `contractYaml(normalizeConfig(base))` and of the same with scope ['docs/x/**'], taken
  * from develop (b63301a33, before PR-2a) — I1: a config without risk / table generates what it did; re-taken for #4626 (the goal no longer copies the scope)
+ * and #4868 (steps 4 and 5: the self-check list comes from the tool)
  */
 const DEVELOP_YAML_SHA = {
-  base: '837a21b26d567015227b7bc8d457497373527f6eaef07683f3da33aae1f4b6cb',
-  docs: 'ae31c7c56482a4d0c646a7a86d11c4150dd67c0cb7481e49110d5e74b3381deb',
+  base: '0df415dcb13ec4f399fb88a649115e0fb7570e5e54ae7a430eced636fb2664f2',
+  docs: '0eb02a26565078222446083229ad186196b5e75a21a981a51e83c0d61c43768c',
 };
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
