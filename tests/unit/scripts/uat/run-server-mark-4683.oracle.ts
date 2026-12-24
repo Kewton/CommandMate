@@ -49,7 +49,7 @@ export type MarkOutcome = Record<string, string | number>;
  * run's record, before the trap) and 8e (`up` fails after go but before the record's point — its CM_DB_PATH
  * check — and nothing is written: the record is not written before go, #4551).
  *
- * Rows of the r2 (reinst-4814c-r2 §1; called outside tmux, `up --wait-listen 10` unless said):
+ * Rows of the r2 (reinst-4814c-r2 §1; called outside tmux, `up --wait-listen 30` unless said):
  *   2l            the start time `write` reads is not the one `up` fixed at the fork (row 2 is the matching one)
  *   m6-none       no entry in the checkout (negative control: the server starts unmarked)
  *   m6-prepare    `prepare` fails;  m6-answer  `prepare` answers something that is not a path

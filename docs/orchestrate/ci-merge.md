@@ -139,7 +139,8 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
   それだけでも取る（名指し 28 本の `tests` は実際には 175 ファイルで、ロック無しで verify の `unit-related` と 305 秒重なり、試験が時間切れになった）。
   待つのは vitest と `npm run build` の段の**直前ごと**で（`heavy-runs.mjs`）、順は「待ち → ロック → 段」。`merge-pr.mjs`・`merge-train.mjs` の中の
   precheck も同じに待つ（始める前の 1 回の待ちに足す。#4934）。どちらの段の待ちも、ほかの precheck の本体は数えず、その vitest・build の子を数える。
-  中の precheck の段の待ちは 5400 秒（ロックの待ちの上限と同じ）で締め、来たら段を走らせずに `held`・exit 3 にする（単独の precheck の段の待ちに締めは無い）。
+  中の precheck の段の待ちとロックの待ちは、始める前の待ちと合わせて 120 秒の予算（マージ・train のロックを持つ 1 回につき 1 つ。`resource-budget.mjs`）で締め、
+  尽きるか `ps`・ロックが読めなければ、その後の重い段と build の段を走らせずに `held`・exit 3 にする（単独の precheck の段の待ちに締めは無い）。
   待ち・ロックの待ちが明けるごと、最後の段の後、`ok` を記録する直前に HEAD を読み直す。始めに読んだ HEAD と違うのを一度でも見たら（読めなかったときも同じ）、
   その後に戻っていても `ok` を記録せずに **exit 1** で止まる（#4934。`ok` を書くのは 1 か所で、照らしはその中にある。最後の段まで進んだ後の、
   落ちた・保留の記録は今までどおり書く）。読み直しと読み直しの間に動いて戻った HEAD は見えない。
@@ -279,7 +280,7 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 - 衝突の印の全追跡ファイル走査（precheck の前に merge-pr が行う）
 - changelog・removed-tests・ESLint・lint-sh・suppressions・tsc
 - 広くない `related` と、広くない `tests`（guards・docs を含む）。どちらも vitest の段の直前に待ち、`merge-pr.mjs`・`merge-train.mjs` の中の
-  precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走る。段の待ちかロックの待ちを待ち切ったら exit 3（保留）になる（#4934）。
+  precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走る。段の待ちとロックの待ちの予算（始める前の待ちと合わせて 120 秒）が尽きたら exit 3（保留）になる（#4934）。
   単独の precheck に手で `--heavy-to-ci` を付けたときは、今までどおりロックを取らずに走る
 
 これらが落ちたら今までどおり push せずに止まる。重い段の確認は、取り込んだ HEAD を push した後の PR の CI が受け持つ。
@@ -292,7 +293,8 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 次の precheck は `--heavy-to-ci` が付かず、広い段も手元で `cpu.heavy` を取って走り、待ち切ったら exit 3（保留）になる:
 
 - publish-pr の前の初回の precheck（6-1-1）
-- merge-pr が取り込みをせずに走らせる precheck（`publish-pr.mjs` が先に push した取り込みの HEAD、前回の実行で取り込んだまま push しなかった HEAD を含む）
+- merge-pr が取り込みをせずに走らせる precheck（`publish-pr.mjs` が先に push した取り込みの HEAD、前回の実行で取り込んだまま push しなかった HEAD を含む。
+  取り込んだ後に exit 3 の保留で止まり、打ち直した時もこれに当たる）
 
 `<段>=ci` の記録は、`--heavy-to-ci` の precheck どうしでだけ再利用する。フラグ無しの precheck は同じ HEAD でも重い段を走らせ直す。
 
@@ -341,8 +343,10 @@ node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$D
 - **旧い run の同じ Issue の 2 本**（work item の無い記録が 2 つの PR を指す形）は `3883@3889,3883@3895` と PR を名指す。PR が違えば別の entry で、
   Issue を閉じるのは**その Issue の最後の entry だけ**（それより前は閉じない）。work item の entry は閉じない（1 本の呼び出しと同じ規則）。
 - **待つ範囲**: どの entry も全チェックを待つ（上の「6-2 「CI が通れば」の許可と全チェックの合格」。`--last` は付けても同じ）。**`--close -`**: 全 entry で閉じない。
-- **やり直し**（entry ごと）: exit 3（precheck の保留）は 60 秒おいて 2 回まで、exit 4（CI 待ちの間に develop が進んだ）はすぐに 5 回まで。
-  それ以外の非 0（1・2・124）と、上限を超えた 3・4 は**列を止め**、後ろの entry は流さない（記録は `waiting` のまま）。列の exit は止めた entry の exit。
+- **やり直し**（entry ごと）: exit 4（CI 待ちの間に develop が進んだ）だけを、すぐに 5 回まで。exit 3（資源待ちの保留）はやり直さない
+  （予算 120 秒は列の全体で 1 つなので、同じロックの中で待ち直しても残りは増えない。#4934）。打ち直しは、マージのロックの外で
+  `node scripts/orchestrate/heavy-runs.mjs wait` を通してから同じ引数で行う（ロックの列の最後に並び直す）。原因の読み方は [exit-codes.md の 6-1-1](./exit-codes.md)。
+  それ以外の非 0（1・2・3・124）と、上限を超えた 4 は**列を止め**、後ろの entry は流さない（記録は `waiting` のまま）。列の exit は止めた entry の exit。
 - **マージのロック**: 1 本の呼び出しも列も、base ごとのロック `merge.<owner>.<repo>.<base>`（例 `merge.Kewton.CommandMate.develop`、
   置き場は lock root（`CM_VERIFY_LOCK_ROOT` か `~/.commandmate/locks`）の下の専用の `merge/`。verify.yaml の `mutex` は root 直下なので、
   同じ名前の `mutex` を書いたゲートでもマージのロックに触れない）を**実行の間ずっと**持つ。待ちは札の順（先着順）で、`--merge-lock-timeout`
