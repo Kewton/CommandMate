@@ -73,6 +73,7 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
 - 関係するテストは `tests/unit` に限る（`vitest related --dir tests/unit`）。integration / e2e は CI が見る
 - 表の契約が別の work item のもの（sidecar の item と `--item` が違う。`other-item`）なら、ほかの段を 1 つも始めずに exit 1 で止まる。記録の段は `table=fail` だけ（#4974）。
   表のほかの不合格では、今までどおりほかの段も走る
+- `ok` は、流す予定の全部の段が `ok`・`skip`（流す物が無い段だけ）・`ci`（`--heavy-to-ci` の広い段だけ）のときだけ。知らない字や字の無い段があれば `fail`（#4974）
 
 - 作業ツリーに契約（`.commandmate/tasks/`）と `dev-reports/` 以外の変更があると、その HEAD の結果にならないので exit 2 で止まる
 - テストの段はいつも、関係するテストの段は広いときに、`cpu.heavy` を取ってから走らせる（#3884・#4934。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。

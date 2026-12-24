@@ -1532,6 +1532,7 @@ export function parseArgs(argv) {
  *   error?: (line: string) => void,
  *   waitHeavy?: (budget?: object) => { state?: string } | void,   before each `verify` starts (#4631); only the entry gives the real one
  *   resourceBudgetMs?: number,   the budget of those waits, one for the call (#4934 S1b); only the entry gives it
+ *   confirmCompletion?: typeof confirmCompletion,   a test's answer in place of the real one (#4974)
  * }} [deps]
  * @returns {number} exit code
  */
@@ -1820,7 +1821,7 @@ export function main(argv, deps = {}) {
       return exitCode;
     }
 
-    const confirmed = confirmCompletion({
+    const confirmed = (deps.confirmCompletion ?? confirmCompletion)({
       ...verifyCtx, verdict: { exitCode, log: verdictLog, ...(verifyRunId ? { runId: verifyRunId } : {}) }, signal, since: signalFloor(),
     });
     if (confirmed.state === 'stopped') return confirmed.exitCode;
@@ -1836,8 +1837,10 @@ export function main(argv, deps = {}) {
       verifyRunId = runIdOf(confirmed.log);
       verifyEarlier = confirmed.earlier ?? [];
     }
-    if (confirmed.state === 'working') {
-      record('fail', headNow(), (view) => `unconfirmed: ${confirmed.reason}; ${verdictLine(view)} ${extraNotes()} auto-yes=kept`);
+    // Only these two go on to a verdict (#4974): `working`, or a state this script does not know, is unconfirmed.
+    if (confirmed.state !== 'confirmed' && confirmed.state !== 'dirty') {
+      const why = confirmed.state === 'working' ? confirmed.reason : `the completion check answered an unknown state (${String(confirmed.state)})`;
+      record('fail', headNow(), (view) => `unconfirmed: ${why}; ${verdictLine(view)} ${extraNotes()} auto-yes=kept`);
       return UNCONFIRMED_EXIT;
     }
     // Last check before the verdict is taken and Auto-Yes goes off (a re-verification or the signal wait may have run).

@@ -867,7 +867,7 @@ export function main(argv, deps = {}) {
     ownerFields: { phase: 'idle', repo: o.repo, base: o.base },
     warn: (line) => log(`train lock: ${line}`),
   });
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     const owner = readHolder(lockPathOf(root, lockName));
     trainLine('fail', 'lock-timeout', null, `waited=${Math.round((lock.waitedMs ?? 0) / 1000)}s`);
     return early(124, `train lock ${lockName} held by ${owner ? `${describeOwner(owner)}${owner.pgid ? ` (pgid ${owner.pgid})` : ''}` : lock.heldBy ?? 'nobody readable'} (--lock-timeout ${o.lockTimeout})`);

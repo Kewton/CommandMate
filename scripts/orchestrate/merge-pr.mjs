@@ -1068,7 +1068,7 @@ function heldByLine(root, name, lock) {
 function runOne(o, deps) {
   const recovered = [];
   const { lock, root, name } = takeMergeLock(o, deps, recovered);
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     deps.error(`merge #${o.issue}: merge lock ${name} held by ${heldByLine(root, name, lock)} for ${Math.round(lock.waitedMs / 1000)}s (--merge-lock-timeout ${o.mergeLockTimeout}) — not started`);
     return 124;
   }
@@ -1227,7 +1227,7 @@ export function runQueue(o, deps) {
 
   const recovered = [];
   const { lock, root, name } = takeMergeLock(o, deps, recovered);
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     const holder = heldByLine(root, name, lock);
     record(entries[0], 'fail', 'lock-timeout', `waited=${Math.round(lock.waitedMs / 1000)}s`);
     error(`merge --queue: merge lock ${name} held by ${holder} for ${Math.round(lock.waitedMs / 1000)}s (--merge-lock-timeout ${o.mergeLockTimeout}) — not started`);
