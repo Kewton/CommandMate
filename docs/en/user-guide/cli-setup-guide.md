@@ -675,17 +675,15 @@ Version 75 added the `operation_keys` column (send operation keys) to `chat_mess
 
 There are two ways back:
 
-- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost.
+- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost. Follow [Roll the database back to before a migration after an update?](./troubleshooting.md#roll-the-database-back-to-before-a-migration-after-an-update) (it also covers the `-wal` and `-shm` files).
 - (b) Drop only the column: the records remain and only the send operation keys are lost.
 
 Steps for (b):
 
 1. Stop **all** servers using that database (including `--issue` servers).
 2. Take a snapshot: `sqlite3 <DB> "VACUUM INTO '<copy>'"`. Do not copy only the database file (new records in the WAL may be missing).
-3. Feed the SQL below to `sqlite3 -bail <DB>`. Always pass `-bail` (without it, sqlite3 carries on after a failed column drop, and only the version row is removed).
-4. After `ok` appears, install the earlier version and start it.
-
-**Only while version 75 is the latest**: do not run this when `SELECT MAX(version) FROM schema_version` is not 75.
+3. Check that `sqlite3 <DB> "SELECT MAX(version) FROM schema_version"` returns `75`. **If it does not, stop here** (these steps work only while version 75 is the latest).
+4. Save the SQL below to a file named `drop-v75.sql`.
 
 ```sql
 BEGIN IMMEDIATE;
@@ -695,6 +693,15 @@ DELETE FROM schema_version WHERE version = 75;
 COMMIT;
 PRAGMA integrity_check;
 ```
+
+5. Run it from the file. Do not paste the SQL at the `sqlite>` prompt (there `-bail` has no effect: sqlite3 carries on after a failed column drop, and only the version row is removed).
+
+```bash
+sqlite3 -batch -bail <DB> < drop-v75.sql
+```
+
+6. Check that `ok` is printed and that the command from step 3 now returns `74`. If either differs, do not start the earlier version; restore the snapshot from step 2 (the same way as the page linked in (a)).
+7. Install the earlier version and start it.
 
 ---
 
