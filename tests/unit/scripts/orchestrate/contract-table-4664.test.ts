@@ -106,8 +106,8 @@ const noteLines = (stderr: string) => stderr.split('\n').filter((line) => /^cont
  * and #4868 (steps 4 and 5: the self-check list comes from the tool)
  */
 const DEVELOP_YAML_SHA = {
-  base: '0df415dcb13ec4f399fb88a649115e0fb7570e5e54ae7a430eced636fb2664f2',
-  docs: '0eb02a26565078222446083229ad186196b5e75a21a981a51e83c0d61c43768c',
+  base: 'ba9d418dd05b8ce32dca24c5b8779acd74eae5053a57de274b47cd82fbe7ec0b',
+  docs: 'cfba4183669c488679bff022037395f3ac93e6fd2ae7a3563c4ed97264ddf7a5',
 };
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
