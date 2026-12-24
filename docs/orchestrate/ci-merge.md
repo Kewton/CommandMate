@@ -403,7 +403,7 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
 
 （#4162。1 ジョブが早く落ちると、同じ run の残りが走っている間は `gh run rerun` が `already running` で拒まれ、`merge-pr.mjs` が exit 1 で止まっていた。#3783・#4149 で実測。）
 
-`merge-pr.mjs` は落ちたジョブの run に `pending` のチェックが残っている間は再実行を送らず、完走を待つ。以前は「追加の API は呼ばない」だったが、#4974 で読む物を増やした: `gh pr checks` の `link` に加えて、PR の差分 `git diff --no-renames --name-only -z <base>...<HEAD>`、関わる run の `gh api repos/<repo>/actions/runs/<id>` と、その attempt 1 の job 一覧 `gh api repos/<repo>/actions/runs/<id>/attempts/1/jobs?per_page=100` を読む。全部の run の判定を終えてから 1 回だけ判定し、送る。
+`merge-pr.mjs` は落ちたジョブの run に `pending` のチェックが残っている間は再実行を送らず、完走を待つ。以前は「追加の API は呼ばない」だったが、#4974 で読む物を増やした: `gh pr checks` の `link` に加えて、PR の差分 `git diff --no-renames --name-only -z <base>...<HEAD>`、関わる run の `gh api repos/<repo>/actions/runs/<id>` と、その attempt 1 の job 一覧 `gh api repos/<repo>/actions/runs/<id>/attempts/1/jobs?per_page=100` を読む。全部の run を読み終えてから 1 回だけ判定し、送る。
 
 自動で再実行を送るのは、次の 1〜5 を全部満たし、送る直前に読み直した attempt も 1 のときだけ:
 1. PR の差分が、直下の `package.json`・`package-lock.json`・`npm-shrinkwrap.json`・`.npmrc`・`binding.gyp` と `.github/` の下に触らない（読めなければ止める）
@@ -412,12 +412,12 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
 4. 落ちた job（`success`・`skipped` 以外）が 1 つ以上在り、`total_count` と受け取った数が合う
 5. 落ちた job の全部が `failure` で、赤の段がちょうど 1 つ・その conclusion が `failure`、名前が E1 `Set up job`・E2 `Checkout` か `Setup Node.js`・E3 `Install dependencies` のどれか（完全一致）。まとめの `Unit Tests`・`E2E Tests` は赤の段が `Require every shard to pass` で、同じ run の対応する shard に落ちた物が 1 つ以上あり、その全部が 5 を満たすときだけ数えない
 
-1 つでも欠けるか読めなければ送らず、`ci fail` を 1 行（`failed=` と `no-rerun=<condition>:<reason>`）記録して exit 1。送る直前にも run ごとに attempt を読み直し、1 でなければ（読めなければ）送らない。`already running` で拒まれたら、送っていないものとして判定を捨て、次の見る回で最初から読み直す
+1 つでも欠けるか読めなければ送らず、`ci fail` を 1 行（`failed=` と `no-rerun=<condition>:<reason>`）記録して exit 1。送る直前にも run ごとに attempt を読み直し、1 でなければ（読めなければ）送らない。`already running` で拒まれたら、送っていないものとして判定を捨て、次の見る回で最初から読み直す。
 
-止まったときは stderr に止まった条件・落ちた job と段の名前・手で流すコマンド（`gh run rerun <id> --failed --repo <repo>`）を出し、`pr merge` は 0。人かリーダーがそのコマンドで流し直すか、落ちた段がコードの赤なら直してワーカーに再指示する。`--queue` では、この exit 1 で列の全体が止まる（後ろの entry は流れない）。
+止まったときは stderr に止まった条件・落ちた job と段の名前・手で流すコマンド（`gh run rerun <id> --failed --repo <repo>`）を出し、`pr merge` は 0。段がコードの赤（`stage:step-name`）のときは、手で流すコマンドの前に `a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, ` と出し、流し直しではなく直す事を先に勧める。人かリーダーがそのコマンドで流し直すか、落ちた段がコードの赤なら直してワーカーに再指示する。`--queue` では、この exit 1 で列の全体が止まる（後ろの entry は流れない）。
 
 - **待機の期限**: `--ci-timeout`（別の上限は設けない）。超えたら exit 124 で、`waiting for run <id> to finish before re-running it` と出す
-- **develop が進んだとき**: 見るたびの確認（「6-2 CI 待ちの間に develop が動いたとき」）で exit 4。再実行は送らない
+- **develop が進んだとき**: 見るたびの確認（「6-2 CI 待ちの間に develop が動いたとき」）で exit 4。確かめた時に進んでいれば送らない。確かめた後の読みの間に進んだ時は 1 回送りうるが、次に見た時に exit 4 で止まり、マージはしない
 - **PR の HEAD が進んだとき**: 待ちの間に動いたら exit 1（`ci` 段に `head-moved <sha>` を記録）。古い HEAD の run を再実行しても、マージする HEAD の確認にならない。新しい HEAD で再実行すれば続きから進む
 - **記録**: 流し直しの行は `rerun=<id>` に `why=<E1..E3>` を足す。緑の行は常に `attempt=`（1 回目は `1`、読めなければ `unknown`、run が複数なら `<run>:<n>` を `,` で並べる）を持ち、この HEAD で道具が流し直していれば `after-rerun=<ids>` も持つ。attempt が読めなくてもマージは止めない
 - **再実行の回数**: 同じ HEAD で 1 回のまま。受理された分だけを `rerun=<id>` と記録するので、待っている間に `merge-pr.mjs` が止まっても、再開後に 1 回送る。受理の後は、また落ちれば `after-rerun` で止まる
@@ -559,7 +559,7 @@ fold や develop の取り込みで work HEAD と異なるときも、merge の�
 
 例外は publish と merge の表の関門（`table-permit.mjs`、上の「6-2 publish と merge の直前の表の関門」）: 関門の読み（`gh pr view`・`gh pr list --state open`）は `withGhRetry` で包まない run で読み、5xx・接続エラーのときは関門が試みを最初からやり直す（読んだ値は全部捨て、同じ 10・30・60 秒・最大 4 回）。関門の後の `pr create`・`pr merge` の確かめと書いた後の view も包まない run で 1 回だけ読み、読めなければ確かめられなかったとして止まる（記録しない）。
 
-書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR の一覧がちょうど 1 件で、その base と head が create の許可証の base・push した SHA と同じか、`pr merge` は PR が `MERGED` で head が merge の許可証の SHA（`--match-head-commit` に渡した `pin.head`）か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る前に試行番号が読めなかったときは受理と判断しない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいない（または確かめる読み取りも失敗した）ときは `— not sent again; it did not go through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
+書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR の一覧がちょうど 1 件で、その base と head が create の許可証の base・push した SHA と同じか、`pr merge` は PR が `MERGED` で head が merge の許可証の SHA（`--match-head-commit` に渡した `pin.head`）か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る直前に試行番号が 1 と読めなければ、送らない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいない（または確かめる読み取りも失敗した）ときは `— not sent again; it did not go through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
 
 ## 6-2 Unit Tests と Build を待つ例外
 
