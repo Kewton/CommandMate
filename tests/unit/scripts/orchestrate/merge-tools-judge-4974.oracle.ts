@@ -1,7 +1,7 @@
 /**
  * Reference reading of "the result of a precheck, from the words its steps wrote" (Issue #4974, hole 3).
  *
- * It imports nothing. `ruleOf` is written by hand from the goal:
+ * It imports one type and no code. `ruleOf` is written by hand from the goal:
  *
  *   1. a `fail`, or inputs that changed during the check                       → fail
  *   2. else a `held`                                                           → skip (exit 3, undecided)
@@ -13,6 +13,8 @@
  * `developRule` is the expression precheck.mjs had at develop 114bc7341, copied and fixed here: it is the
  * "before" side of the comparison, and is not read from the product.
  */
+
+import type { TableRow } from '../../../helpers/table-test';
 
 export type Result = 'ok' | 'fail' | 'skip';
 
@@ -54,6 +56,20 @@ export function ruleOf({ steps, heavyToCi, envChanged }: JudgeCase): Result {
   for (const step of steps) if (step.word === 'held') return 'skip';
   for (const step of steps) if (!allowed(step, heavyToCi)) return 'fail';
   return 'ok';
+}
+
+/** The case a row of the one-step table stands for. */
+export function caseOf(row: TableRow): JudgeCase {
+  return {
+    steps: [{ word: row.word as Word, runs: row.runs as boolean, wide: row.wide as boolean }],
+    heavyToCi: row.heavyToCi as boolean,
+    envChanged: row.envChanged as boolean,
+  };
+}
+
+/** The table's oracle: `ruleOf` on the case of the row. */
+export function oracleOfRow(row: TableRow): { result: Result } {
+  return { result: ruleOf(caseOf(row)) };
 }
 
 /** develop 114bc7341: `Object.values(results).includes('fail') || envMoved.length > 0 ? 'fail' : held ? 'skip' : 'ok'`. */

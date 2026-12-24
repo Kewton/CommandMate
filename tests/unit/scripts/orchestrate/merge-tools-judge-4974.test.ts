@@ -31,7 +31,7 @@ import { formatReport, main as mergeTrainMain } from '../../../../scripts/orches
 import { appendRecord, precheckFor, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { UNCONFIRMED_EXIT, confirmCompletion, main as waitVerifyMain } from '../../../../scripts/orchestrate/wait-verify.mjs';
 import {
-  COUNTS, EARLY_STOP, JUDGE_CASES, LOCK_NOT_TAKEN_EXIT, NOT_TRUE, NO_WORD, WORDS, developRule, ruleOf, type JudgeCase, type Result, type Word,
+  COUNTS, EARLY_STOP, JUDGE_CASES, LOCK_NOT_TAKEN_EXIT, NOT_TRUE, NO_WORD, WORDS, caseOf, developRule, oracleOfRow, ruleOf, type JudgeCase, type Result,
 } from './merge-tools-judge-4974.oracle';
 import { fakeGit, openPr } from './pr-fake';
 
@@ -112,16 +112,9 @@ defineTableTest<{ result: Result }>({
     heavyToCi: { values: [false, true], neutral: false },
     envChanged: { values: [false, true], neutral: false },
   },
-  oracle: (row: TableRow) => ({ result: ruleOf(caseOf(row)) }),
+  oracle: oracleOfRow,
   run: (row: TableRow) => ({ result: productResult(caseOf(row)) }),
 });
-function caseOf(row: TableRow): JudgeCase {
-  return {
-    steps: [{ word: row.word as Word, runs: row.runs as boolean, wide: row.wide as boolean }],
-    heavyToCi: row.heavyToCi as boolean,
-    envChanged: row.envChanged as boolean,
-  };
-}
 
 describe('#4974 hole 3: every combination of one and two steps, before and after', () => {
   const rows = JUDGE_CASES.map((given) => ({
