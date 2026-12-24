@@ -77,7 +77,10 @@
  * (10 prompt / 124 timeout …), so 3-4's table still applies. 3 means the
  * verdict could not be tied to the finished work (no completion signal, a
  * commit after the verification started without a task to re-verify, or
- * uncommitted changes behind a pass, or a newer task for the same instance).
+ * uncommitted changes behind a pass, or a newer task for the same instance), or
+ * that no verification was started: the waits for the machine's other heavy
+ * runs used up the call's budget (VERIFY_BUDGET_MS, resource-budget.mjs), or
+ * `ps` could not be read (`unconfirmed: heavy-wait outer …`, #4934 S1b).
  * A 99 whose run SKIPped gates only for `reason=mutex-wait` is not returned
  * at once: the verification is started again up to `--mutex-retries` times
  * (default DEFAULT_MUTEX_RETRIES, #3938), and 99 is returned once that limit
@@ -106,7 +109,7 @@ import { dirtyPaths } from './dirty-tree.mjs';
 import { resolveInstanceThroughCli } from './resolve-instance.mjs';
 import { allocateLog, claimLog, executionKey, itemProblem, workItemName } from './execution-key.mjs';
 import { diffManifest, manifestHash, takeManifest } from './env-manifest.mjs';
-import { heavyWaiter } from './heavy-runs.mjs';
+import { askWait, budgetOf, budgetProblem, entryWaits, holdHint, waitHold, waitWithoutBudget, waitedFields } from './resource-budget.mjs';
 
 export const DEFAULT_TIMEOUT_SEC = 10800;
 export const DEFAULT_SIGNAL_TIMEOUT_SEC = 1800;
@@ -1200,7 +1203,10 @@ export function inheritedBoundary(records, key, sinceFile) {
  * runs sent back are returned as `earlier`, so the record's split is the sum
  * of all tries, and the note names them (`mutex-requeue=<n>`).
  *
- * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null, earlier: object[] }}
+ * A try that was not started — the wait before it was not answered free (#4934 S1b) — is `held` (its cause and
+ * which start of the call it would have been): the tries before it are all `earlier`, and none gives the verdict.
+ *
+ * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null, earlier: object[], held?: { cause: object, attempt: number, head: string } }}
  */
 export function runVerify(ctx, args, logFile) {
   const { run, o, cwd, supersededBy } = ctx;
@@ -1226,6 +1232,10 @@ export function runVerify(ctx, args, logFile) {
   for (let attempt = 1; ; attempt++) {
     const one = runVerifyOnce(ctx, args, tryLogFile(logFile, attempt));
     notes.push(...one.notes);
+    if (one.held) {
+      if (tries.length > 0) notes.push(`mutex-requeue=${tries.length - 1}`, `mutex-runs=${tries.map((t) => t.runId).join(',')}`);
+      return { ...one, notes, earlier: tries.map((t) => t.view), held: { ...one.held, head } };
+    }
     if (one.superseded || one.exitCode !== NO_VERDICT_EXIT) return finish(one, false);
     const runId = runIdOf(one.log);
     const view = readRun(run, o.cli, o.wt, runId, cwd);
@@ -1245,13 +1255,20 @@ export function runVerify(ctx, args, logFile) {
  * taking the 409's exit 99 as the result. The verdict is the run this call
  * started (its `Verifying: … (run <id>)` line), never the run waited for.
  *
- * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null }}
+ * `starts` counts the starts of the whole call, for the attempt a hold names.
+ *
+ * @returns {{ exitCode: number, log: string, notes: string[], superseded: string | null, held?: { cause: object, attempt: number } }}
  */
-function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, error }, args, logFile) {
+function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVerifyStart, waitHeavy, budget, starts = { count: 0 }, error }, args, logFile) {
   const notes = [];
   for (let attempt = 1; ; attempt++) {
-    // No other heavy run on the machine before this one starts (#4631; heavy-runs.mjs, given only by the entry).
-    waitHeavy?.();
+    // No other heavy run on the machine before this one starts (#4631; given only by the entry, with the
+    // budget of the call: #4934 S1b). Not answered free: nothing is prepared and nothing is started.
+    const waited = budget ? askWait(budget, waitHeavy) : waitWithoutBudget(waitHeavy);
+    starts.count += 1;
+    if (waited.state !== 'free') {
+      return { exitCode: UNCONFIRMED_EXIT, log: '', notes, superseded: null, held: { cause: waitHold('outer', waited), attempt: starts.count } };
+    }
     let checkedTask = null;
     // `--task` の無い道の照合は #4891
     if (o.taskId !== undefined) {
@@ -1278,12 +1295,12 @@ function runVerifyOnce({ spawnToLog, run, sleep, now, o, cwd, supersededBy, onVe
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const busy = VERDICT_EXIT_CODES.includes(exitCode) ? null : busyRunOf(log);
     if (!busy) return { exitCode, log, notes, superseded: null };
-    const waited = awaitRunEnd({ run, sleep, now, o, cwd, supersededBy }, busy.runId);
+    const other = awaitRunEnd({ run, sleep, now, o, cwd, supersededBy }, busy.runId);
     // Why the wait gave up, on stderr only: the record's note keeps its shape (#4463 I4).
-    if (waited.gaveUp) error?.(`wait-verify: run ${busy.runId}: busy-gave-up=${waited.gaveUp}`);
-    notes.push(`waited-for=run ${busy.runId ?? '?'}${waited.ended ? '' : '(still running)'}`);
-    if (waited.superseded) return { exitCode, log, notes, superseded: waited.superseded };
-    if (!waited.ended || attempt >= VERIFY_BUSY_ATTEMPTS) return { exitCode, log, notes, superseded: null };
+    if (other.gaveUp) error?.(`wait-verify: run ${busy.runId}: busy-gave-up=${other.gaveUp}`);
+    notes.push(`waited-for=run ${busy.runId ?? '?'}${other.ended ? '' : '(still running)'}`);
+    if (other.superseded) return { exitCode, log, notes, superseded: other.superseded };
+    if (!other.ended || attempt >= VERIFY_BUSY_ATTEMPTS) return { exitCode, log, notes, superseded: null };
   }
 }
 
@@ -1333,7 +1350,9 @@ function awaitRunEnd({ run, sleep, now, o, cwd, supersededBy }, runId) {
  * A re-verification's runs that a mutex wait sent back (runVerify, #3938) are
  * returned as `earlier`, for the record's split.
  *
- * @returns {{ state: 'confirmed' | 'working' | 'dirty', exitCode: number, log: string, reason: string, reverified: boolean, earlier?: object[] }}
+ * A re-verification that was not started is `held`: the verdict before it is not used (#4934 S1b).
+ *
+ * @returns {{ state: 'confirmed' | 'working' | 'dirty' | 'stopped' | 'held', exitCode: number, log: string, reason: string, reverified: boolean, earlier?: object[] }}
  */
 export function confirmCompletion(ctx) {
   const { run, now, o, cwd, verdict } = ctx;
@@ -1387,6 +1406,7 @@ export function confirmCompletion(ctx) {
     if (again.stopped) {
       return { state: 'stopped', exitCode: again.exitCode, log, reason: '', reverified: true, earlier: again.earlier ?? [] };
     }
+    if (again.held) return { state: 'held', exitCode: again.exitCode, log: '', reason: '', reverified: true, earlier: again.earlier, held: again.held, notes: again.notes };
     ({ exitCode, log } = again);
     reverified = true;
     earlier = again.earlier;
@@ -1510,7 +1530,8 @@ export function parseArgs(argv) {
  *   home?: string,
  *   log?: (line: string) => void,
  *   error?: (line: string) => void,
- *   waitHeavy?: () => void,   before each `verify` starts (#4631); only the entry gives the real one
+ *   waitHeavy?: (budget?: object) => { state?: string } | void,   before each `verify` starts (#4631); only the entry gives the real one
+ *   resourceBudgetMs?: number,   the budget of those waits, one for the call (#4934 S1b); only the entry gives it
  * }} [deps]
  * @returns {number} exit code
  */
@@ -1525,6 +1546,8 @@ export function main(argv, deps = {}) {
     error(`${parsed.error}\n${USAGE}`);
     return 2;
   }
+  const noBudget = budgetProblem(deps);
+  if (noBudget) { error(noBudget); return 1; }
   const o = parsed.options;
   const cwd = process.cwd();
 
@@ -1645,7 +1668,7 @@ export function main(argv, deps = {}) {
     /** The runs before it that a mutex wait sent back (#3938): their waits count in the record's split. */
     let verifyEarlier = [];
     const verifyCtx = {
-      spawnToLog, run, sleep, now, o, cwd, supersededBy, error, waitHeavy: deps.waitHeavy,
+      spawnToLog, run, sleep, now, o, cwd, supersededBy, error, waitHeavy: deps.waitHeavy, budget: budgetOf(deps), starts: { count: 0 },
       onVerifyStart: () => {
         env.verify = manifest();
       },
@@ -1654,6 +1677,8 @@ export function main(argv, deps = {}) {
     const verifyNotes = [];
     let signal = null;
     let signalMissing = null;
+    /** The verification that was not started: the wait before it ran out or could not be read (#4934 S1b). */
+    let held = null;
 
     const verifiable = exitCode === 0 || (!o.afterReinstruct && exitCode === NOT_STARTED_EXIT);
     if (verifiable && !superseded) {
@@ -1679,6 +1704,7 @@ export function main(argv, deps = {}) {
         if (verified.stopped) return verified.exitCode;
         verifyNotes.push(...verified.notes);
         superseded = verified.superseded;
+        held = verified.held ?? null;
         verdictLog = o.afterReinstruct ? '' : verdictLog;
         verdictLog += verified.log;
         verifyRunId = runIdOf(verified.log);
@@ -1688,7 +1714,7 @@ export function main(argv, deps = {}) {
       }
     }
     // A newer task that came while the verification ran: its verdict is not the old task's.
-    if (!superseded && !signalMissing && VERDICT_EXIT_CODES.includes(exitCode)) superseded = supersededBy();
+    if (!superseded && !signalMissing && !held && VERDICT_EXIT_CODES.includes(exitCode)) superseded = supersededBy();
     /**
      * The end manifest, taken once and kept next to the log under this call's
      * key. `duringVerify`: inputs that changed after the last verification
@@ -1755,6 +1781,27 @@ export function main(argv, deps = {}) {
     };
     const headNow = () => git(run, o.worktree, ['rev-parse', 'HEAD']).trim();
 
+    /**
+     * The one line of a verification that was not started (#4934 S1b), at the HEAD it was meant for. The
+     * verdict of a run before it is not used, and Auto-Yes stays. A record that cannot be written is said on
+     * stderr; the call is a hold all the same.
+     */
+    const recordHeld = ({ cause, attempt, head }) => {
+      verdictLog = '';
+      verifyRunId = null;
+      const task = o.taskId ?? (baseline.found ? baseline.id : 'unknown');
+      const text = `heavy-wait outer ${cause.reason} (attempt ${attempt} not started);${waitedFields(cause)} task=${task}`;
+      const next = task === 'unknown' ? 'find the task by hand (never the newest one unasked), then verify again with --reverify --task <id>' : `verify again with --reverify --task ${task}`;
+      try {
+        record('fail', head, `unconfirmed: ${text} ${extraNotes()} auto-yes=kept`);
+      } catch (err) {
+        error(`wait-verify: the hold could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      error(`wait-verify #${workItemName(issue, o.item)}: on hold, unconfirmed: ${text} — ${holdHint(cause, 'wait-verify', next)}`);
+      return UNCONFIRMED_EXIT;
+    };
+    if (held) return recordHeld(held);
+
     if (superseded) {
       // The worker is working on the newer task: Auto-Yes stays, and no verdict is taken on the old one.
       record('fail', headNow(), (view) => `unconfirmed: ${superseded}; ${summarizeVerdict(verdictLog, exitCode, view).line} ${extraNotes()} auto-yes=kept`);
@@ -1777,6 +1824,11 @@ export function main(argv, deps = {}) {
       ...verifyCtx, verdict: { exitCode, log: verdictLog, ...(verifyRunId ? { runId: verifyRunId } : {}) }, signal, since: signalFloor(),
     });
     if (confirmed.state === 'stopped') return confirmed.exitCode;
+    if (confirmed.state === 'held') {
+      verifyNotes.push(...confirmed.notes);
+      verifyEarlier = confirmed.earlier;
+      return recordHeld(confirmed.held);
+    }
     verdictLog = confirmed.log;
     const verdictLine = (view) => summarizeVerdict(confirmed.log, confirmed.exitCode, view).line;
     // A re-verification (3-3) is the run the verdict is now taken on.
@@ -1838,5 +1890,5 @@ if (isMain) {
   // First on stderr when this checkout is behind origin/develop (#4574 N-V).
   const stale = staleCheckoutWarning(path.dirname(fileURLToPath(import.meta.url)), { tool: 'wait-verify.mjs' });
   if (stale) console.error(stale);
-  process.exit(main(process.argv.slice(2), { waitHeavy: heavyWaiter({ label: 'wait-verify' }) }));
+  process.exit(main(process.argv.slice(2), { ...entryWaits('wait-verify') }));
 }
