@@ -203,7 +203,7 @@ echo "exit=$?"   # 0 → PR がある / 1 → 欠けた記録・断片を埋め�
 
 ### 4-3. CI 通過待ち・マージ（順次）
 
-CI の待ち（落ちたジョブは HEAD ごとに 1 回だけ再実行）・develop の取り込みと試しのマージの検査・squash でのマージは `merge-pr.mjs` が行う。
+CI の待ち（準備の段だけの赤は HEAD ごとに 1 回再実行）・develop の取り込みと試しのマージの検査・squash でのマージは `merge-pr.mjs` が行う。
 マージするたびに残りの PR でも呼ぶ。どの PR も CI の全チェックを待つ（既定。`--last` は付けても同じ。docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。Issue を閉じないときは `--close -`。
 
 ```bash
