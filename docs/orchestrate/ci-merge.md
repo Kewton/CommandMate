@@ -71,6 +71,8 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
   同じ HEAD の `verify=ok` が通した verify.yaml のゲートのうち、同じ確認になるもの（`lint` → ESLint、`typecheck` → tsc、`lint-sh` → lint-sh）の段も走らせない。
   契約が定義したゲート（`<id>@contract`）と、テストのゲート（`unit` / `unit-related`。選ぶテストが違う）は、どの段の代わりにもならない
 - 関係するテストは `tests/unit` に限る（`vitest related --dir tests/unit`）。integration / e2e は CI が見る
+- 表の契約が別の work item のもの（sidecar の item と `--item` が違う。`other-item`）なら、ほかの段を 1 つも始めずに exit 1 で止まる。記録の段は `table=fail` だけ（#4974）。
+  表のほかの不合格では、今までどおりほかの段も走る
 
 - 作業ツリーに契約（`.commandmate/tasks/`）と `dev-reports/` 以外の変更があると、その HEAD の結果にならないので exit 2 で止まる
 - テストの段はいつも、関係するテストの段は広いときに、`cpu.heavy` を取ってから走らせる（#3884・#4934。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。
