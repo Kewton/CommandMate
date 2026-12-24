@@ -22,6 +22,7 @@
  * @vitest-environment jsdom
  */
 import { join } from 'node:path';
+import { useLayoutEffect } from 'react';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
@@ -57,6 +58,9 @@ const TO_SEAT: OptimisticSendOptions = { cliToolId: 'claude', instanceId: SEAT }
 const ONLINE: PendingConnectivity = { offline: false, reachable: true };
 const OFFLINE: PendingConnectivity = { offline: true, reachable: false };
 const PAGE_REFUSED = new Error('the page gate refused it');
+const CLOCK_MS = 600_000;
+/** A real macrotask, taken before the fake clock: React's own scheduler runs on them. */
+const realImmediate = setImmediate;
 
 const message = (id: string, content = TEXT): ChatMessage => ({
   id, worktreeId: 'w1', role: 'user', content, timestamp: new Date(Date.now()), messageType: 'normal', archived: false,
@@ -111,21 +115,29 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
     return answer;
   };
   let props: Props = { serverMessages: [message('old-1')], connectivity: start, seat };
+  const gap: { run: (() => void) | null } = { run: null };
   const hook = renderHook(
-    (p: Props) =>
-      usePendingMessages(withSeat({
+    (p: Props) => {
+      const result = usePendingMessages(withSeat({
         worktreeId: 'w1',
         serverMessages: p.serverMessages,
         connectivity: p.connectivity,
         sendFn,
         resendGraceMs: 5,
-        timeoutMs: 600_000,
+        timeoutMs: CLOCK_MS,
         isOutcomeUnknown: isSendOutcomeUnknown,
         holdInFlightOnTimeout: true,
         isNotSent: (error) => error === PAGE_REFUSED,
         readRoleRefusal: readSendRoleRefusal,
         readTargetChanged: readSendTargetChanged,
-      }, p.seat)),
+      }, p.seat));
+      useLayoutEffect(() => {
+        const run = gap.run;
+        gap.run = null;
+        run?.();
+      });
+      return result;
+    },
     { initialProps: props },
   );
   const render = async (next: Partial<Props>) => {
@@ -138,6 +150,11 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
     count,
     render,
     pending: () => hook.result.current.pending,
+    row: (id: string) => hook.result.current.pending.find((p) => p.tempId === id),
+    /** Runs `run` once, after the next commit and before that commit's passive effects. */
+    beforeEffects: (run: () => void) => { gap.run = run; },
+    /** [retry] outside `act`, for {@link beforeEffects}. */
+    retryNow: (id: string) => hook.result.current.retry(id),
     shown: (id: string) => hook.result.current.messages.find((m) => m.id === id)?.optimisticState ?? null,
     drawn: () => hook.result.current.messages.filter((m) => m.optimisticState !== undefined).map((m) => m.id),
     send: async (options: OptimisticSendOptions = TO_SEAT): Promise<string> => {
@@ -417,5 +434,196 @@ describe('[#4962] around the table', () => {
       visit(ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS));
     }
     expect(found).toEqual(SEATS_NAMED);
+  });
+});
+
+/** One call of the send, unanswered until `answer`. */
+function heldCall(screen: Screen, result: Result): { release: () => void; answer: () => Promise<void> } {
+  let release!: () => void;
+  const until = new Promise<void>((resolve) => { release = resolve; });
+  screen.calls.push({ result, until });
+  return {
+    release,
+    answer: async () => {
+      await act(async () => { release(); });
+      await tick();
+    },
+  };
+}
+
+/**
+ * A's first send may have arrived (second 0); its confirmed resend is in flight (second 2, the transcript one
+ * message longer): the row's own [retry], or the composer's new row. `first`: what a not-sent answer goes back to.
+ */
+async function confirmedResend(screen: Screen, kind: 'row' | 'composer', result: Result) {
+  screen.calls.push({ result: 'unknown' });
+  let id = await screen.send();
+  await goTo(1000);
+  await screen.render({ serverMessages: [message('old-1'), message('old-2', 'note')] });
+  await goTo(2000);
+  const call = heldCall(screen, result);
+  if (kind === 'row') await screen.press(id, true);
+  else id = await screen.send({ ...TO_SEAT, resendOf: { key: 'draft', text: TEXT, target: SEAT } });
+  expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, accepted: false });
+  expect(screen.count.ofA).toBe(2);
+  const latest = { timestamp: new Date(T0 + 2000), baselineUserIds: new Set(['old-1', 'old-2']) };
+  const first = kind === 'row' ? { timestamp: new Date(T0), baselineUserIds: new Set(['old-1']) } : latest;
+  return { ...call, id, first, latest };
+}
+
+/**
+ * The connection is back, and the answer comes after React committed the recovery pass's render and before its
+ * effect ran: that effect still reads the row as it was. Outside `act`, which leaves no such gap; React's
+ * scheduler yields one macrotask there. `settled`: the status the answer leaves.
+ */
+async function answeredBeforeTheRecoveryPass(screen: Screen, id: string, release: () => void, settled: PendingMessage['status']) {
+  await screen.render({ connectivity: ONLINE });
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const before = env.IS_REACT_ACT_ENVIRONMENT;
+  let ran = false;
+  env.IS_REACT_ACT_ENVIRONMENT = false;
+  try {
+    screen.beforeEffects(() => {
+      ran = true;
+      release();
+    });
+    vi.advanceTimersByTime(5);
+    for (let i = 0; i < 100 && !(ran && screen.row(id)?.status === settled); i += 1) {
+      await new Promise<void>((resolve) => { realImmediate(() => resolve()); });
+    }
+  } finally {
+    env.IS_REACT_ACT_ENVIRONMENT = before;
+  }
+  expect({ ran, status: screen.row(id)?.status }).toEqual({ ran: true, status: settled });
+  await tick(40);
+}
+
+const oneClock = () => tick(CLOCK_MS + 10);
+
+describe('[#4962] the connection and the clock, around a row with an earlier attempt that may have arrived', () => {
+  beforeEach(() => { vi.setSystemTime(T0); });
+
+  describe.each([
+    ['the row’s own [retry] (unknownBefore)', 'row'],
+    ['the composer’s new row (resendOf)', 'composer'],
+  ] as const)('its confirmed resend: %s', (_name, kind) => {
+    it('G1: in flight when the connection goes, it is not parked; answered not sent it is unknown, and the recovery sends nothing', async () => {
+      const screen = open(ONLINE);
+      const { id, answer, first } = await confirmedResend(screen, kind, 'not_sent');
+      await screen.render({ connectivity: OFFLINE });
+      expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false });
+      await answer();
+      expect(screen.row(id)).toMatchObject({ status: 'unknown', queued: false, ...first });
+      await screen.render({ connectivity: ONLINE });
+      await tick(40);
+      expect(screen.row(id)?.status).toBe('unknown');
+      expect(screen.count.ofA).toBe(2);
+    });
+
+    it('G1: its clock runs on while offline: it waits for the answer, which then decides', async () => {
+      const screen = open(ONLINE);
+      const { id, answer, first } = await confirmedResend(screen, kind, 'not_sent');
+      await screen.render({ connectivity: OFFLINE });
+      await oneClock();
+      expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, awaitingResponse: true });
+      await answer();
+      expect(screen.row(id)).toMatchObject({ status: 'unknown', awaitingResponse: false, ...first });
+      expect(screen.count.ofA).toBe(2);
+    });
+
+    it('G2: answered not sent between the recovery pass’s render and its effect, it is not sent again', async () => {
+      const screen = open(ONLINE);
+      const { id, release } = await confirmedResend(screen, kind, 'not_sent');
+      await screen.render({ connectivity: OFFLINE });
+      await answeredBeforeTheRecoveryPass(screen, id, release, 'unknown');
+      expect(screen.count.ofA).toBe(2);
+    });
+
+    // The one way found to a parked, unanswered row past G1's gate: the 201 row is parked by an effect that chose
+    // it before the row was sent again. No screen offers [retry] on such a row; the hook's API takes it.
+    it('G2: parked all the same (sent again as the connection went), the recovery pass itself does not send it', async () => {
+      const screen = open(ONLINE);
+      const { id, answer } = await confirmedResend(screen, kind, 'created');
+      await answer();
+      expect(screen.row(id)).toMatchObject({ status: 'sending', accepted: true });
+      const again = heldCall(screen, 'not_sent');
+      screen.beforeEffects(() => screen.retryNow(id));
+      await screen.render({ connectivity: OFFLINE });
+      expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true, accepted: false });
+      expect(screen.count.ofA).toBe(3);
+      await answeredBeforeTheRecoveryPass(screen, id, again.release, 'unknown');
+      expect(screen.count.ofA).toBe(3);
+    });
+
+    it('answered 201, no echo: one clock leaves it waiting, a second one makes it unknown with its own time', async () => {
+      const screen = open(ONLINE);
+      const { id, answer, latest } = await confirmedResend(screen, kind, 'created');
+      await answer();
+      await oneClock();
+      expect(screen.row(id)).toMatchObject({ status: 'sending', awaitingResponse: true });
+      await oneClock();
+      expect(screen.row(id)).toMatchObject({ status: 'unknown', awaitingResponse: false, ...latest });
+      expect(screen.count.ofA).toBe(2);
+    });
+
+    it('its clock ran out in flight, then answered not sent: unknown, with the first attempt’s time and baseline', async () => {
+      const screen = open(ONLINE);
+      const { id, answer, first } = await confirmedResend(screen, kind, 'not_sent');
+      await oneClock();
+      expect(screen.row(id)).toMatchObject({ status: 'sending', awaitingResponse: true });
+      await answer();
+      expect(screen.row(id)).toMatchObject({ status: 'unknown', awaitingResponse: false, ...first });
+      expect(screen.count.ofA).toBe(2);
+    });
+
+    it('answered 201, then the connection goes and comes back: it is not sent again', async () => {
+      const screen = open(ONLINE);
+      const { id, answer } = await confirmedResend(screen, kind, 'created');
+      await answer();
+      await screen.render({ connectivity: OFFLINE });
+      expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true, accepted: true });
+      await screen.render({ connectivity: ONLINE });
+      await tick(40);
+      expect(screen.row(id)).toMatchObject({ status: 'sending', accepted: true });
+      expect(screen.count.ofA).toBe(2);
+    });
+  });
+
+  it('control, G1’s order with one attempt only: parked, and sent once on its own when the connection is back', async () => {
+    const screen = open(ONLINE);
+    const { answer } = heldCall(screen, 'not_sent');
+    const id = await screen.send();
+    await screen.render({ connectivity: OFFLINE });
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    await answer();
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    expect(screen.count.ofA).toBe(1);
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, autoResendAttempted: true });
+    expect(screen.count.ofA).toBe(2);
+  });
+
+  it('control, G2’s order with one attempt only: sent once on its own (the gap is there)', async () => {
+    const screen = open(ONLINE);
+    const { release } = heldCall(screen, 'not_sent');
+    const id = await screen.send();
+    await screen.render({ connectivity: OFFLINE });
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    await answeredBeforeTheRecoveryPass(screen, id, release, 'error');
+    expect(screen.count.ofA).toBe(2);
+  });
+
+  it('one attempt only, parked, another seat with the same text on screen when the connection is back: sent once', async () => {
+    const screen = open(OFFLINE);
+    screen.calls.push({ result: 'offline' });
+    const id = await screen.send();
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    expect(screen.count.ofA).toBe(0);
+    await screen.switchTo(OTHER_SEAT, [message('other-1')]);
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, autoResendAttempted: true });
+    expect(screen.count.ofA).toBe(1);
   });
 });
