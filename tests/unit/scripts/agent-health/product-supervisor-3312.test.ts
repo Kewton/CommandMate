@@ -337,7 +337,7 @@ describe('the pids below the supervisor as a mark (Issue #4949)', () => {
     ['not there', null, false],
     ['not readable', 'a directory', false],
     ['in a stage before it', 'stages=reclaim safety up\n', false],
-    ['in a stage after it', `${RESULT}stages=reclaim safety up isolation run\n`, false],
+    ['in a stage after it', 'stages=reclaim safety up isolation run\n', false],
     ['with isolation done and no next stage yet', `stages=reclaim safety up isolation\n${RESULT}`, false],
   ])('run.state %s: added or not', async (state, text, added) => {
     const peer = parent('cat; :');
@@ -381,6 +381,28 @@ describe('the pids below the supervisor as a mark (Issue #4949)', () => {
     });
     await expect(wait).rejects.toThrow(
       /^stopped while waiting for the runner to end: no mark moved for 60000ms\nstage: own: reclaim safety up isolation run\nlast mark that moved: none since the wait began\nmarks:\n[^]*runs\/own\/run\.state: stages=/,
+    );
+  }, TEST_TIMEOUT);
+
+  it('an isolation check that never returns is told as stopped, though the pids are a mark there', async () => {
+    const peer = parent('cat; :');
+    await waitFor(() => descendantsMark(peer) !== '', 'the child of the parent');
+    writeRun('own', peer.pid!, 'stages=reclaim safety up isolation\n');
+    let t = 0;
+    const wait = waitForProgress({
+      what: 'the checks to end',
+      reached: () => false,
+      peer,
+      marks: () => runMarks(peer),
+      stage: runStage,
+      now: () => t,
+      sleep: async () => {
+        t += REAL_SHELL_SUBPROCESS_TIMEOUT_MS / 4;
+        if (t > REAL_SHELL_SUBPROCESS_TIMEOUT_MS * 2) throw new Error('not told as stopped');
+      },
+    });
+    await expect(wait).rejects.toThrow(
+      /^stopped while waiting for the checks to end: no mark moved for 60000ms\nstage: own: reclaim safety up isolation\nlast mark that moved: none since the wait began\nmarks:\n[^]*descendants: \d+\n/,
     );
   }, TEST_TIMEOUT);
 });
