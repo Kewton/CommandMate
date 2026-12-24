@@ -1192,6 +1192,9 @@ export function usePendingMessages({
    * nothing is ever owed. So the debt is now recorded from a *standing* fact
    * instead: a parked message is itself proof that a round is outstanding,
    * whether or not the transition it was parked by was ever rendered.
+   * Issue #4962: `offline` going away with a message still parked owes one more round. The WebSocket can stay
+   * up while an HTTP request fails, so "offline" and "reachable" are both true for a while; the round that ran
+   * then left the message parked, and neither of the other two facts changes when the next request succeeds.
    *
    * **Firing** — the refetch is awaited rather than fired and forgotten because
    * it IS the duplicate check: `POST /send` has no dedupe key, so the only thing
@@ -1232,7 +1235,7 @@ export function usePendingMessages({
     recoveryOwedRef.current = false;
     if (!pendingRef.current.some((p) => p.status === 'sending')) return;
     setRecoveryRequest((n) => n + 1);
-  }, [reachable, parkedCount]);
+  }, [reachable, parkedCount, offline]);
 
   useEffect(() => {
     if (recoveryRequest === 0) return;

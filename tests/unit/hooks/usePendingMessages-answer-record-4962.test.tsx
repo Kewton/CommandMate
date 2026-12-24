@@ -4,12 +4,12 @@
  * The invariants:
  * - only an attempt answered "not sent" while offline is sent again by the recovery, once;
  * - an attempt is answered once: what goes wrong after a 201 does not turn it into "not sent" (T1);
- * - a row whose connection went and came back still ends: its answer, its echo, or the clock (R4〜R7).
+ * - a row whose connection went and came back still ends: its answer, its echo, or the clock (R4〜R7, T2).
  *
  * "The gap" is the time between the commit of the recovery pass's render and its effect: an answer that lands
  * there is not in the rows that effect sees. Before this change the effect read those rows, and sent the text a
  * second time (R1〜R3). R1〜R7 are red on the hook before this change; T1 is red when an answer may be written
- * twice.
+ * twice; T2 is red without `offline` among the triggers of a recovery round.
  *
  * @vitest-environment jsdom
  */
@@ -458,5 +458,49 @@ describe('[#4962] G6: the shape of the hook', () => {
     const changed = change(HOOK);
     expect(changed).not.toBe(HOOK);
     expect(shapeOf(changed)).not.toEqual(SHAPE);
+  });
+});
+
+describe('[#4962] offline goes away while the server was reachable all along (the WebSocket stayed up)', () => {
+  it('T2: a row parked meanwhile gets its clock: 201, no echo, unknown after two clocks', async () => {
+    const screen = open(BOTH);
+    const { answer } = screen.hold('created');
+    const id = await screen.send(TEXT);
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    await answer();
+    await oneClock();
+    await oneClock();
+    expect(screen.row(id)).toMatchObject({ status: 'unknown', queued: false });
+    expect(screen.sent).toEqual([TEXT]);
+  });
+
+  /** `offline` back and forth, inside the settle window and past it. */
+  async function flap(screen: Screen) {
+    for (const ms of [1, 40, 1, 1, 40]) {
+      await screen.render({ connectivity: ONLINE });
+      await tick(ms);
+      await screen.render({ connectivity: BOTH });
+      await tick(ms);
+    }
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+  }
+
+  it('T3: `offline` back and forth: an unanswered row is sent once', async () => {
+    const screen = open(BOTH);
+    screen.hold('created');
+    await screen.send(TEXT);
+    await flap(screen);
+    expect(screen.sent).toEqual([TEXT]);
+  });
+
+  it('T3: `offline` back and forth: a row answered “not sent” gets its one automatic resend, and no more', async () => {
+    const screen = open(BOTH);
+    await screen.send(TEXT, 'not_sent');
+    await flap(screen);
+    expect(screen.sent).toEqual([TEXT, TEXT]);
   });
 });
