@@ -16,7 +16,7 @@
  * state REAL_SHELL_TEST_TIMEOUT_MS there, since a file that only uses this helper may be outside the real-shell family,
  * and vitest's default would then end the test before a stall is told.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -145,8 +145,8 @@ export interface ProgressRunOptions {
   label: string;
   cwd?: string;
   env: NodeJS.ProcessEnv;
-  /** Marks beside the run's own stdout and stderr, which are always marks. */
-  marks?: () => Marks;
+  /** Marks beside the run's own stdout and stderr, which are always marks. Given the run, for `descendantsMark`. */
+  marks?: (run: Peer) => Marks;
   stage?: () => string;
   stallMs?: number;
   now?: () => number;
@@ -191,7 +191,7 @@ export async function runWithProgress(command: string, args: string[], options: 
     await waitForProgress({
       what: `${options.label} to finish`,
       reached: () => closed,
-      marks: () => ({ ...options.marks?.(), stdout, stderr: peer.stderr() }),
+      marks: () => ({ ...options.marks?.(peer), stdout, stderr: peer.stderr() }),
       stage: options.stage,
       stallMs: options.stallMs,
       now: options.now,
@@ -204,6 +204,35 @@ export async function runWithProgress(command: string, args: string[], options: 
   }
   if (child.pid === undefined) throw new Error(`${options.label} ${peer.ended() ?? 'could not be started'}`);
   return { status: child.exitCode, signal: child.signalCode, stdout, stderr: peer.stderr() };
+}
+
+/** By path, never by PATH: a test may put its own process tools there. macOS and Linux (procps) have the first. */
+const PGREP_PATHS = ['/usr/bin/pgrep', '/bin/pgrep'];
+
+/**
+ * The pids of every descendant of `peer`, parents first, as a mark: a job that starts one child after another moves it
+ * even while it writes nothing (supervisor.sh's isolation checks). '' once the peer has ended, since its pid may then be
+ * anyone's. Only what is below the peer is read, so the pgrep started here is never in it. A job that waits in a loop
+ * of short `sleep`s moves it too, with nothing going on, so add it only where the job has no such loop. Without a working
+ * pgrep this throws: an empty mark would read as "nothing moved".
+ */
+export function descendantsMark(peer: Pick<Peer, 'pid' | 'ended'>, pgrepPaths: readonly string[] = PGREP_PATHS): string {
+  if (peer.pid === undefined || peer.ended() !== null) return '';
+  const pgrep = pgrepPaths.find((file) => fs.existsSync(file));
+  if (pgrep === undefined) throw new Error(`descendantsMark: no pgrep at ${pgrepPaths.join(' or ')}`);
+  const seen = new Set<string>();
+  let parents = [String(peer.pid)];
+  while (parents.length > 0) {
+    const res = spawnSync(pgrep, ['-P', parents.join(',')], { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS });
+    // 0: some, 1: none; anything else is not an answer.
+    if (res.error || (res.status !== 0 && res.status !== 1)) {
+      throw new Error(`descendantsMark: ${pgrep} -P failed (${res.error?.message ?? `exit ${res.status}`}): ${res.stderr ?? ''}`);
+    }
+    // A pid reused between two looks could come back as its own descendant.
+    parents = res.stdout.split('\n').filter((pid) => pid !== '' && !seen.has(pid));
+    for (const pid of parents) seen.add(pid);
+  }
+  return [...seen].join(' ');
 }
 
 /** The content of a file as a mark; '' while it is not there. */
