@@ -10,6 +10,8 @@
  *
  * Every repository here is a real git one under os.tmpdir(), removed after each test. The related set is a
  * fake except in the one child that loads vitest's API. No test of the fixture is ever run.
+ * The table of endings runs a copy of the tool as its own process, with a fake `vitest/node` (偽の部品): the
+ * real one has not been seen to end that way.
  *
  * @vitest-environment node
  */
@@ -29,14 +31,19 @@ import {
 } from '../../../scripts/orchestrate/contract.mjs';
 import * as related from '../../../scripts/run-related-unit-tests.mjs';
 import {
+  ENDINGS,
   FORMS,
+  LAST_LINE,
   OLD_FORBIDDEN_ENTRY,
   PAST_MISSES,
   PLACES,
   SELF_CHECK_LINE,
   STATES,
   UNTRACKED_SETTINGS,
+  endingOracle,
   stateOracle,
+  type Ended,
+  type Ending,
   type Observed,
 } from './run-related-selfcheck-list-4868.oracle';
 
@@ -49,6 +56,9 @@ const api = related as unknown as {
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const SCRIPT = path.join(REPO_ROOT, 'scripts/run-related-unit-tests.mjs');
 const LIST = ['--list-selfcheck', '--base', 'base'];
+
+// Most of these start real processes; the limit is said here, not left to the setup file.
+vi.setConfig({ testTimeout: REAL_SHELL_TEST_TIMEOUT_MS });
 
 const GUARDS = ['tests/unit/guards/nested/plain.test.tsx', 'tests/unit/guards/rule.test.ts'];
 const WALKERS = ['tests/unit/walk/aliased.test.tsx', 'tests/unit/walk/helper.test.ts'];
@@ -64,6 +74,7 @@ const FILES: Record<string, string> = {
   // Printed while vitest's API loads the config: it must not reach the list.
   'vitest.config.mjs': "console.log('NOISE-FROM-CONFIG');\nexport default { test: { globals: true } };\n",
   'docs/notes.md': 'notes\n',
+  '.commandmate/tasks/kept.yaml': 'a: 1\n',
   'src/app/api/things/route.ts': 'export async function GET() {}\n',
   'src/lib/deep/old.ts': 'export const old = 1;\n',
   'src/lib/names/m.ts': 'export const keptName = 1;\n',
@@ -173,7 +184,11 @@ interface Answer {
   exit: number;
   stdout: string;
   stderr: string;
+  /** The list without its last line. */
   files: string[];
+  /** The watch on this process's end was set, and told that the list was written. */
+  watched: number;
+  listed: number;
   started: number;
   records: number;
 }
@@ -187,6 +202,9 @@ async function ask(argv: string[] = LIST, deps: Record<string, unknown> = {}): P
   });
   const runGroup = vi.fn(async () => ({ code: 0, signal: null }));
   const writeStore = vi.fn(() => ({ status: 'written', count: 0 }));
+  // The real watch would stay on the process that runs this test and end it.
+  const listed = vi.fn();
+  const watchExit = vi.fn(() => listed);
   try {
     const exit = await api.main(argv, {
       root: repo,
@@ -202,10 +220,21 @@ async function ask(argv: string[] = LIST, deps: Record<string, unknown> = {}): P
       collectSet: async () => [],
       runGroup,
       writeStore,
+      watchExit,
       ...deps,
     });
     const files = stdout.split('\n').filter(Boolean);
-    return { exit, stdout, stderr: errors.join('\n'), files, started: runGroup.mock.calls.length, records: writeStore.mock.calls.length };
+    if (exit === 0) expect(files.pop()).toBe(LAST_LINE);
+    return {
+      exit,
+      stdout,
+      stderr: errors.join('\n'),
+      files,
+      watched: watchExit.mock.calls.length,
+      listed: listed.mock.calls.length,
+      started: runGroup.mock.calls.length,
+      records: writeStore.mock.calls.length,
+    };
   } finally {
     spy.mockRestore();
   }
@@ -377,7 +406,9 @@ describe('#4868 I3・I5: 止まる形は何も出さず、何も走らせない'
 
   it('先に赤: 書き込みの失敗は exit 2', async () => {
     const answer = await ask(LIST, { writeList: () => { throw new Error('disk full'); } });
-    expect(answer.exit).toBe(2);
+    expect(answer).toMatchObject({ exit: 2, watched: 1, listed: 0 });
+    // The `base=` line stands for a list that was written.
+    expect(answer.stderr).not.toContain('base=');
     expect(answer.stderr).toContain('could not write the list: disk full');
   });
 
@@ -410,6 +441,69 @@ describe('#4868 I3・I5: 止まる形は何も出さず、何も走らせない'
     expect(stderr).not.toContain('note:');
   });
 
+  it('先に赤: .commandmate/tasks の追跡中のファイルの変更は、コミット済みなら差分に入る', async () => {
+    put(repo, 'tests/unit/misc/tasks-dir.test.ts', reads("'.commandmate/tasks/x.yaml'"));
+    commit(repo);
+    git(repo, 'branch', '-f', 'base');
+    put(repo, '.commandmate/tasks/kept.yaml', 'a: 2\n');
+    commit(repo);
+    const { exit, files, stderr } = await ask();
+    expect(exit).toBe(0);
+    expect(files).toEqual(sorted([...ALWAYS, 'tests/unit/misc/tasks-dir.test.ts']));
+    expect(stderr).not.toContain('note:');
+  });
+
+  it('先に赤: 同じ変更が未コミットなら、差分にも注にも入る', async () => {
+    put(repo, 'tests/unit/misc/tasks-dir.test.ts', reads("'.commandmate/tasks/x.yaml'"));
+    commit(repo);
+    git(repo, 'branch', '-f', 'base');
+    put(repo, '.commandmate/tasks/kept.yaml', 'a: 2\n');
+    put(repo, '.commandmate/tasks/untracked.yaml', 'x\n');
+    const { exit, files, stderr } = await ask();
+    expect(exit).toBe(0);
+    expect(files).toEqual(sorted([...ALWAYS, 'tests/unit/misc/tasks-dir.test.ts']));
+    expect(stderr).toContain('note: 1 uncommitted path(s) outside src/, tests/, scripts/: .commandmate/tasks/kept.yaml');
+  });
+
+  it('先に赤: 終わりの見張りは、この口に入ったら必ず付き、全部書いた後にだけ「済み」になる', async () => {
+    const order: string[] = [];
+    const deps = {
+      watchExit: () => {
+        order.push('watch');
+        return () => order.push('listed');
+      },
+      writeList: (text: string) => order.push(text.endsWith(`\n${LAST_LINE}\n`) ? 'whole list' : 'part'),
+    };
+    // `ask` reads the list from its own writeList, so the exit is read here instead.
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await api.main(LIST, { root: repo, collectSet: async () => [], ...deps })).toBe(0);
+    expect(order).toEqual(['watch', 'whole list', 'listed']);
+    order.length = 0;
+    expect(await api.main(['--list-selfcheck'], { root: repo, ...deps })).toBe(2);
+    expect(order).toEqual(['watch']);
+  });
+
+  it('対照（I1）: ゲートの --base では見張りを付けない', async () => {
+    withDiff();
+    const before = process.listenerCount('exit');
+    const seen: number[] = [];
+    const watchExit = vi.fn();
+    const exit = await api.main(['--base', 'base'], {
+      root: repo,
+      log: () => {},
+      watchExit,
+      findTextScanTests: () => [],
+      collectSet: async () => {
+        seen.push(process.listenerCount('exit'));
+        return [];
+      },
+    });
+    expect(exit).toBe(0);
+    expect(seen).toEqual([before]);
+    expect(process.listenerCount('exit')).toBe(before);
+    expect(watchExit).not.toHaveBeenCalled();
+  });
+
   it('先に赤: その 2 つの外の未追跡は、差分にも注にも入る', async () => {
     put(repo, 'tests/unit/misc/docs-dir.test.ts', reads("'docs/fresh/x.md'"));
     commit(repo);
@@ -440,7 +534,8 @@ describe('#4868 本物の子プロセス（先に赤）', () => {
       [
         `import { main } from ${JSON.stringify(SCRIPT)};`,
         `const long = Array.from({ length: ${LONG} }, (_, i) => \`tests/unit/long/a-rather-long-directory-name/file-\${String(i).padStart(5, '0')}.test.ts\`);`,
-        `process.exitCode = await main(${JSON.stringify(LIST)}, { collectSet: async () => long });`,
+        // No top-level await: node turns one that never settles into exit 13, and hides the hole.
+        `main(${JSON.stringify(LIST)}, { collectSet: async () => long }).then((code) => { process.exitCode = code; });`,
         '',
       ].join('\n')
     );
@@ -469,6 +564,7 @@ describe('#4868 本物の子プロセス（先に赤）', () => {
       expect(run.status, run.stderr).toBe(0);
       const lines = run.stdout.split('\n');
       expect(lines.pop()).toBe('');
+      expect(lines.pop()).toBe(LAST_LINE);
       expect(lines.filter((line) => !/\.test\.tsx?$/.test(line) || !fs.existsSync(path.join(repo, line)))).toEqual([]);
       expect(lines).toEqual(sorted([...new Set(lines)]));
       expect(lines).toEqual(expect.arrayContaining([...ALWAYS, 'tests/unit/rel/imports-old.test.ts']));
@@ -486,7 +582,7 @@ describe('#4868 本物の子プロセス（先に赤）', () => {
       const whole = bash('"$1" "$2" > "$3"', runner, out);
       expect(whole.status, whole.stderr).toBe(0);
       const full = fs.statSync(out).size;
-      expect(fs.readFileSync(out, 'utf8').trimEnd().split('\n').length).toBe(LONG + ALWAYS.length + 1);
+      expect(fs.readFileSync(out, 'utf8').trimEnd().split('\n').length).toBe(LONG + ALWAYS.length + 1 + 1);
 
       const cut = bash('ulimit -f 40; "$1" "$2" > "$3"', runner, out);
       expect(cut.status, cut.stderr).toBe(2);
@@ -502,10 +598,99 @@ describe('#4868 本物の子プロセス（先に赤）', () => {
     () => {
       const run = bash('"$1" "$2" | { sleep 4; cat; }; exit "${PIPESTATUS[0]}"', longRunner());
       expect(run.status, run.stderr).toBe(0);
-      expect(run.stdout.trimEnd().split('\n').length).toBe(LONG + ALWAYS.length + 1);
+      expect(run.stdout.trimEnd().split('\n').length).toBe(LONG + ALWAYS.length + 1 + 1);
     },
     REAL_SHELL_TEST_TIMEOUT_MS
   );
+});
+
+/** What the fake `vitest/node` does when the tool asks it for the related set, by ending. */
+const FAKE_VITEST: Partial<Record<Ending, string>> = {
+  throws: "throw new Error('no config');",
+  'never settles': 'await never;',
+  'exit(0) midway': 'process.exit(0);',
+  // Past the tool's own catch, before its last write calls back.
+  'throws, then exit(0)':
+    "let late = Promise.resolve(); for (let i = 0; i < 30; i++) late = late.then(() => {}); late.then(() => process.exit(0)); throw new Error('no config');",
+  'error swallowed': "process.on('uncaughtException', () => {}); setImmediate(() => { throw new Error('lost'); }); await never;",
+  'late listener sets 0': "process.on('exit', () => { process.exitCode = 0; }); await never;",
+  SIGTERM: "setTimeout(() => {}, 30_000); process.kill(process.pid, 'SIGTERM'); await never;",
+  'write cut short': "return api(Array.from({ length: 5000 }, (_, i) => `a-rather-long-directory-name/file-${i}`));",
+  'listeners removed': "process.removeAllListeners('exit'); await never;",
+  'reallyExit(0)': 'process.reallyExit(0);',
+};
+
+const TOOL_CALL = 'node scripts/run-related-unit-tests.mjs';
+
+defineTableTest<Ended>({
+  name: '#4868 I3（先に赤の行を含む）: 終わり方ごとに、欠けた一覧で vitest が始まらない（vitest/node と npx は偽の部品）',
+  axes: { ending: { values: Object.keys(ENDINGS), neutral: 'normal', label: String } },
+  oracle: endingOracle,
+  run: ({ ending }) => {
+    // The product's own file as a process of its own: its entry, its `.then`, its last flush.
+    put(repo, 'scripts/run-related-unit-tests.mjs', fs.readFileSync(SCRIPT, 'utf8'));
+    commit(repo);
+    git(repo, 'update-ref', 'refs/remotes/origin/develop', 'HEAD');
+    put(repo, 'src/lib/deep/old.ts', 'export const old = 2;\n');
+    commit(repo);
+    fs.mkdirSync(path.join(repo, 'node_modules/vitest'), { recursive: true });
+    fs.symlinkSync(path.join(REPO_ROOT, 'node_modules/typescript'), path.join(repo, 'node_modules/typescript'));
+    put(repo, 'node_modules/vitest/package.json', '{ "name": "vitest", "type": "module", "exports": { "./node": "./node.mjs" } }\n');
+    put(
+      repo,
+      'node_modules/vitest/node.mjs',
+      [
+        'const never = new Promise(() => {});',
+        'const api = (names) => ({',
+        '  getRelevantTestSpecifications: async () => names.map((name) => ({ moduleId: `${process.cwd()}/tests/unit/${name}.test.ts` })),',
+        '  close: async () => {},',
+        '});',
+        'export async function createVitest() {',
+        `  ${FAKE_VITEST[ending as Ending] ?? ''}`,
+        "  return api(['rel/imports-old']);",
+        '}',
+        '',
+      ].join('\n')
+    );
+    if (ending === 'uncommitted') put(repo, 'src/lib/deep/new.ts', 'void 0;\n');
+
+    const bin = tempDir('cm-selfcheck-4868-bin-');
+    const calls = path.join(bin, 'calls.txt');
+    const out = path.join(bin, 'out.txt');
+    fs.writeFileSync(path.join(bin, 'npx'), `#!/bin/sh\necho started >> '${calls}'\n`, { mode: 0o755 });
+    fs.symlinkSync(repo, path.join(bin, 'link'));
+    // This node, whatever PATH holds. `exec` keeps the pid, so a signal is the tool's own.
+    fs.writeFileSync(path.join(bin, 'node'), `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
+
+    const limit = ending === 'write cut short' ? 'ulimit -f 40; ' : '';
+    const call = ending === 'through a symlink' ? `node '${bin}/link/scripts/run-related-unit-tests.mjs'` : TOOL_CALL;
+    const bash = (line: string) => {
+      const run = spawnSync('bash', ['-c', line], {
+        cwd: repo,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: bin },
+        encoding: 'utf8',
+        timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+      });
+      expect(run.error, run.stderr).toBeUndefined();
+      return run;
+    };
+    const tool = bash(`${limit}${call} --list-selfcheck --base origin/develop > '${out}'; exit $?`);
+    const text = fs.readFileSync(out, 'utf8');
+
+    const command = WORKER_SELF_CHECK_COMMANDS[0];
+    expect(command.split(TOOL_CALL).length, 'the goal calls the tool once').toBe(2);
+    const line = bash(limit + command.replace(TOOL_CALL, () => call));
+    // A tool that ended without a list says why, once; twice when exit(0) wiped the code of a failure already told.
+    const reasons = tool.stderr.match(/list-selfcheck: /g)?.length ?? 0;
+    if (ending === 'throws, then exit(0)') expect([1, 2], tool.stderr).toContain(reasons);
+    else if (tool.status === 2 || tool.status === 3) expect(reasons, tool.stderr).toBe(1);
+    return {
+      exit: tool.status ?? -1,
+      last: text.endsWith(`\n${LAST_LINE}\n`),
+      starts: fs.existsSync(calls),
+      green: line.status === 0,
+    };
+  },
 });
 
 describe('#4868 I6: 禁止は新しい口の分しか緩まない', () => {
@@ -540,15 +725,18 @@ describe('#4868 雛形（先に赤）', () => {
 
   it('goal は、コミットの後に流す事・exit 3・照らす数・1 ファイルの例外・背景の例外を言う', () => {
     const text = goal();
-    for (const words of ['コミットの後', 'exit 3', '`--amend`', '`base=`', '`test-files=`', '`npx vitest run <試験のファイル>`', '手番を終えずに']) {
+    for (const words of ['コミットの後', 'exit 3', '`--amend`', '`base=`', '`test-files=`', '行が無い', '`git status --porcelain`', '`STOP`', '`| tee`', '`npx vitest run <試験のファイル>`', '手番を終えずに']) {
       expect(text).toContain(words);
     }
   });
 
   it.each([
     ['一覧の道具が落ちる', 'echo tests/unit/partial.test.ts; exit 3', 'exit 0', 3, 0],
-    ['一覧が出て、試験が赤', 'echo tests/unit/a.test.ts', 'exit 1', 'non-zero', 1],
-    ['一覧が出て、試験が緑', 'echo tests/unit/a.test.ts', 'exit 0', 0, 1],
+    ['exit 0 でも最後の行が無い', 'echo tests/unit/a.test.ts', 'exit 0', 'non-zero', 0],
+    ['exit 0 で 0 行', 'exit 0', 'exit 0', 'non-zero', 0],
+    ['最後の行が在っても exit 3', 'echo tests/unit/docs; exit 3', 'exit 0', 3, 0],
+    ['一覧が出て、試験が赤', 'echo tests/unit/a.test.ts; echo tests/unit/docs', 'exit 1', 'non-zero', 1],
+    ['一覧が出て、試験が緑', 'echo tests/unit/a.test.ts; echo tests/unit/docs', 'exit 0', 0, 1],
   ])('1 行のコマンドの exit: %s', (_label, tool, vitest, exit, starts) => {
     const bin = tempDir('cm-selfcheck-4868-bin-');
     const calls = path.join(bin, 'calls.txt');

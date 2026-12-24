@@ -70,9 +70,62 @@ export const FORMS: readonly FormCase[] = [
   },
 ];
 
+/** The last line of a whole list. Without it, or without exit 0, vitest must not start. */
+export const LAST_LINE = 'tests/unit/docs';
+
+/**
+ * How the tool can end, and what is left of it (I3). `exit` is the tool's own; `last` says the list has its
+ * last line; `starts` says the goal's one-line command starts vitest; `green` says that command ends with 0.
+ *
+ * Only a whole list may start vitest. The tool answers 2 when it ended without a list (3 stays 3, a signal
+ * stays 128 + its number). In the last three the tool cannot answer: its `exit` listener is gone, skipped or
+ * never set. There the missing last line alone keeps vitest from starting.
+ */
+export const ENDINGS = {
+  normal: 'the list is written',
+  uncommitted: 'an untracked file under src/',
+  throws: "vitest's API throws",
+  'never settles': 'a promise that never settles',
+  'exit(0) midway': 'process.exit(0) while the related set is collected',
+  'throws, then exit(0)': 'it throws, and something else calls process.exit(0) before the end',
+  'error swallowed': 'an exception another listener swallows, and nothing left to wait for',
+  'late listener sets 0': 'an exit listener added later sets process.exitCode = 0',
+  SIGTERM: 'a SIGTERM while the related set is collected',
+  'write cut short': 'the file size limit cuts the list',
+  'listeners removed': "process.removeAllListeners('exit'), then nothing left to wait for",
+  'reallyExit(0)': 'process.reallyExit(0): no exit listener is called',
+  'through a symlink': 'the tool called by an absolute path through a symlink: its main is not called',
+} as const;
+export type Ending = keyof typeof ENDINGS;
+
+export interface Ended {
+  exit: number;
+  last: boolean;
+  starts: boolean;
+  green: boolean;
+}
+
+export function endingOracle(row: TableRow): Ended {
+  const nothing = { last: false, starts: false, green: false };
+  switch (row.ending as Ending) {
+    case 'normal':
+      return { exit: 0, last: true, starts: true, green: true };
+    case 'uncommitted':
+      return { exit: 3, ...nothing };
+    case 'SIGTERM':
+      return { exit: 143, ...nothing };
+    case 'listeners removed':
+    case 'reallyExit(0)':
+    case 'through a symlink':
+      return { exit: 0, ...nothing };
+    default:
+      return { exit: 2, ...nothing };
+  }
+}
+
 /** The first self-check command of the goal, to the character. */
 export const SELF_CHECK_LINE =
-  'L=$(mktemp) && { node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop && echo tests/unit/docs; } > "$L" && xargs npx vitest run < "$L"';
+  'L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"';
 
 /** Past misses that walk the tree: in the list whatever the diff is. */
 export const PAST_MISSES = [
