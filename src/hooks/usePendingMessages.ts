@@ -1284,8 +1284,9 @@ export function usePendingMessages({
    *   - an older attempt is still in flight → the clock only.
    *   - {@link mayResend} → resent, budget spent.
    *   - `held` → nothing: the person sends it.
-   *   - else its answer settled the row — unless a callback threw first, which left it `sending` with no clock:
-   *     `unknown` is settled as such (a clock would fail it, with a direct [retry]), not sent gets its clock.
+   *   - else its answer settled the row — unless a callback threw first, which left it `sending`: `unknown` is
+   *     settled as such, its clock running or not (it would fail the row, with a direct [retry]); one not sent
+   *     gets a clock when it has none.
    */
   useEffect(() => {
     if (recoveryToken === 0) return;
@@ -1317,14 +1318,13 @@ export function usePendingMessages({
         // The answer already carries the budget: `answerWhenNotSent` never says `unsent-parked` for an
         // attempt whose automatic resend is spent.
         resend.push(p);
+      } else if (record.answer === 'unknown') {
+        // Settled already since the render, it stays as it is; a row its clock failed becomes unknown too.
+        settleUnknown(p.tempId);
       } else if (record.answer !== 'held' && !timersRef.current.has(p.tempId)) {
-        // A row settled since the render is not `sending` any more: neither of these changes it.
-        if (record.answer === 'unknown') {
-          settleUnknown(p.tempId);
-        } else {
-          restart.push(p.tempId);
-          unpark.add(p.tempId);
-        }
+        // Settled since the render, it is not `sending` any more, and neither of these changes it.
+        restart.push(p.tempId);
+        unpark.add(p.tempId);
       }
     }
 

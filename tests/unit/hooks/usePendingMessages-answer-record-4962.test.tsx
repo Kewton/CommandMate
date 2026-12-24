@@ -378,6 +378,20 @@ describe('[#4962] a callback threw before the answer settled the row: the recove
     expect(screen.row(id)?.status).toBe('unknown');
     expect(screen.sent).toEqual([TEXT]);
   });
+
+  it('the same, back before its clock runs out: unknown, and that clock does not fail it', async () => {
+    const screen = open(ONLINE, { onTargetChanged: throwing });
+    let id = '';
+    expect(await unhandledDuring(async () => { id = await screen.send(TEXT, 'target-unknown'); })).toEqual([LISTENER_FAILED]);
+    await screen.render({ connectivity: OFFLINE });
+    expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false });
+    await screen.render({ connectivity: ONLINE });
+    await tick(40);
+    expect(screen.row(id)).toMatchObject({ status: 'unknown', queued: false });
+    await oneClock();
+    expect(screen.row(id)?.status).toBe('unknown');
+    expect(screen.sent).toEqual([TEXT]);
+  });
 });
 
 describe('[#4962] “not sent” in a response that is itself the proof the server answers', () => {
