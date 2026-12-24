@@ -69,12 +69,17 @@
  * row waiting for the answer (`awaitingResponse`) instead of failing it. Omitted, both behave as
  * before #4503.
  *
- * Issue #4962 (with #4950): while one attempt of a text to a target may have arrived, its row is never
- * `error` and never sent without a confirmation. "Not sent" speaks of one attempt: a row with an earlier
- * one that may have arrived ({@link hasEarlierUnknown}) goes back to `unknown` ({@link afterNotSent}),
- * never parked. It ends only by an echo in its own target's transcript (`seat`) or by a discard.
- * Not closed here: "echo" is still judged by text and baseline within that transcript, so an older message
- * of the same text that comes into view later (first load, archived rows, a larger limit) is taken for one.
+ * Issue #4962 (with #4950): the resend of an `unknown` row, and the composer's confirmed resend (`resendOf`),
+ * know that an earlier attempt may have arrived ({@link hasEarlierUnknown}). "Not sent" speaks of the latest
+ * attempt only: such a row goes back to `unknown` ({@link afterNotSent}), not to `error`; it is not parked
+ * while unanswered, nor resent by the recovery. With `seat`, only its own target's transcript confirms it.
+ * Not closed here:
+ *   - a row knows its own attempts only: another row of the same text being `unknown` does not hold it back;
+ *   - an echo is judged by text and baseline, so an older message of the same text that comes into view later
+ *     (first load, archived rows, a larger limit) is taken for one;
+ *   - `retry()` while another seat is shown takes that seat's ids as the baseline: back on its own seat, an
+ *     older message of the same text is taken for the echo;
+ *   - when the array and the seat change in one render, that array is read as the new seat's, whoever's it is.
  *
  * Issue #4417: every answer is applied only when it answers the row's latest attempt — a late
  * answer to an attempt that was retried leaves the row and its in-flight mark alone.
@@ -1083,11 +1088,14 @@ export function usePendingMessages({
    * Messages whose automatic resend is already spent are left alone: they are
    * on their last attempt by design, and parking them again would hand recovery
    * a second budget it is not supposed to have.
+   *
+   * Issue #4962: so is an unanswered one with an earlier attempt that may have arrived — parked, it would be
+   * sent again unasked. Its clock runs on. Once answered 201 it is parked as any other: nothing is left to send.
    */
   useEffect(() => {
     if (!offline) return;
     const parkable = pending.filter(
-      (p) => p.status === 'sending' && !p.queued && !p.autoResendAttempted,
+      (p) => p.status === 'sending' && !p.queued && !p.autoResendAttempted && (p.accepted || !hasEarlierUnknown(p)),
     );
     if (parkable.length === 0) return;
     const ids = new Set(parkable.map((p) => p.tempId));
@@ -1213,10 +1221,11 @@ export function usePendingMessages({
         continue;
       if (p.accepted || inFlightRef.current.has(p.tempId)) {
         restart.push(p.tempId);
-      } else if (p.queued && !p.heldNotSent) {
+      } else if (p.queued && !p.heldNotSent && !hasEarlierUnknown(p)) {
         // `queued` already carries the budget: nothing parks a message whose
         // automatic resend is spent (see the offline effect and `failPending`),
         // so a parked message is by construction one that has an attempt left.
+        // Issue #4962: never one an earlier attempt of which may have arrived — it gets its clock below.
         resend.push(p);
       } else if (!p.heldNotSent && !timersRef.current.has(p.tempId)) {
         // (Issue #4345 1c 再指示 2: a message held as not sent gets no clock either — it is not failed.)

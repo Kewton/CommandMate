@@ -358,7 +358,7 @@ const table = defineTableTest<UnknownAttemptObservation>({
     },
     {
       when: (row) => !is(row, 'prior', 'none') && is(row, 'entry', 'auto-resend'),
-      reason: '未確定の試みがある行は駐車されないので、自動の再送の入口に来ない（result=offline の行の postsAfterRecovery が縛る）',
+      reason: '未確定の試みがある行は、答えが来るまで駐車されず、201 の後は送り直されないので、自動の再送の入口に来ない（result=offline の行の postsAfterRecovery と、表の外の G1・G2 が縛る）',
     },
     {
       when: (row) => is(row, 'prior', 'row-unknown-1', 'row-unknown-2') && is(row, 'entry', 'retry-after-gate'),
