@@ -169,7 +169,7 @@ describe('the existing gates and options are untouched', () => {
   it('still declares lint / typecheck / unit with their original commands', () => {
     const byId = new Map(verifyConfig.gates.map((g) => [g.id, g.command]));
     expect(byId.get('lint')).toBe('npm run lint');
-    expect(byId.get('typecheck')).toBe('npx tsc --noEmit');
+    expect(byId.get('typecheck')).toBe('NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit');
     expect(byId.get('unit')).toBe('npm run test:unit');
   });
 

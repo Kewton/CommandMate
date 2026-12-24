@@ -10,7 +10,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defaultRun as mergeToolsRun } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import {
   ALWAYS_TESTS,
@@ -400,5 +402,100 @@ describe('#3477 review of PR 3: precheck of another HEAD', () => {
     ]);
     expect(optionsFromNote('opts=base:origin/main,kind:-,metrics:false,allow-removed:false,build:false')).toEqual(['--base', 'origin/main']);
     expect(optionsFromNote(undefined, 'origin/develop')).toEqual(['--base', 'origin/develop']);
+  });
+});
+
+describe('the heap cap of the tsc step (#4981)', () => {
+  // The value itself is held to CI's by tests/unit/guards/ci-steps-local-coverage-3478.test.ts.
+  const planned = () => planSteps({ changed: ['src/a.ts', 'scripts/x.sh'], deleted: [] }, { base: 'origin/develop', kind: 'refactor', build: true });
+
+  it('only the tsc step is planned with an env, one NODE_OPTIONS', () => {
+    const plan = planned();
+    expect(Object.keys(plan).filter((step) => plan[step].env !== undefined)).toEqual(['tsc']);
+    expect(plan.tsc.env).toEqual({ NODE_OPTIONS: expect.stringMatching(/^--max-old-space-size=\d+$/) });
+  });
+
+  it('main gives that env to the run of tsc, and the options of every other run stay { cwd }', () => {
+    const h = harness({ changed: ['src/a.ts', 'scripts/x.sh'] });
+    const seen: Array<{ name: string; options: unknown }> = [];
+    const deps = {
+      ...h.deps,
+      run: (command: string, args: string[], options?: unknown) => {
+        if (command !== 'git') seen.push({ name: `${command} ${args.slice(0, 2).join(' ')}`, options });
+        return h.deps.run(command, args);
+      },
+      acquireHeavyLock: () => ({ acquired: true, waitedMs: 0, heldBy: null, release: () => {} }),
+    };
+    expect(main(argv('--build', '--kind', 'refactor'), deps)).toBe(0);
+    // toEqual takes a missing env for an undefined one: without this line, no env at all would pass.
+    expect(planned().tsc.env).toBeDefined();
+    expect(seen.filter(({ name }) => name === 'npx tsc --noEmit').map(({ options }) => options)).toEqual([{ cwd: '/wt', env: planned().tsc.env }]);
+    const others = seen.filter(({ name }) => name !== 'npx tsc --noEmit');
+    // changelog, eslint, lint-sh, suppressions, the three builds, related, tests
+    expect(others).toHaveLength(9);
+    for (const { name, options } of others) expect(options, name).toEqual({ cwd: '/wt' });
+  });
+
+  describe('what the children see, with real processes', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    /** A repository with one change on `base`, and npx / npm / node replaced on PATH by a script that writes what it was given. */
+    function children(run?: typeof mergeToolsRun) {
+      const repo = path.join(tmp, 'repo');
+      const bin = path.join(tmp, 'bin');
+      const seenFile = path.join(tmp, 'seen.txt');
+      fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+      fs.mkdirSync(bin);
+      const git = (...args: string[]) => {
+        const out = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8' });
+        expect(out.status, out.stderr).toBe(0);
+      };
+      git('init', '-q');
+      git('commit', '-q', '--allow-empty', '-m', 'base');
+      git('branch', 'base');
+      fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export {};\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'change');
+      for (const name of ['npx', 'npm', 'node']) {
+        fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $1 $2|$NODE_OPTIONS|$CM_TEST_4981" >> '${seenFile}'\n`, { mode: 0o755 });
+      }
+      vi.stubEnv('PATH', `${bin}${path.delimiter}${process.env.PATH}`);
+      vi.stubEnv('NODE_OPTIONS', '--max-http-header-size=16384');
+      vi.stubEnv('CM_TEST_4981', 'inherited');
+      const err: string[] = [];
+      const code = main(['--run-dir', runDir, '--issues', '3477', '--issue', '3477', '--worktree', repo, '--base', 'base', '--build'], {
+        ...(run ? { run } : {}),
+        home: path.join(tmp, 'home'),
+        table: false,
+        findTestsNaming: () => [],
+        estimateRelatedTests: () => 0,
+        acquireHeavyLock: () => ({ acquired: true, waitedMs: 0, heldBy: null, release: () => {} }),
+        log: () => {},
+        error: (line: string) => err.push(line),
+      });
+      expect(code, err.join('\n')).toBe(0);
+      return fs.readFileSync(seenFile, 'utf8').trim().split('\n');
+    }
+
+    it.each([
+      ["precheck.mjs's own run", undefined],
+      ['the run merge-pr and merge-train give', mergeToolsRun],
+    ])('%s: tsc gets the cap over the inherited environment, the other steps the inherited one', (_name, run) => {
+      const cap = planned().tsc.env?.NODE_OPTIONS;
+      expect(cap).toBeTruthy();
+      const inherited = '--max-http-header-size=16384|inherited';
+      expect(children(run)).toEqual([
+        `node scripts/changelog-fragments.mjs check|${inherited}`,
+        `npx eslint src/a.ts|${inherited}`,
+        `npx tsc --noEmit|${cap}|inherited`,
+        `npx vitest related|${inherited}`,
+        `npx vitest run|${inherited}`,
+        `npm run build|${inherited}`,
+        `npm run build:cli|${inherited}`,
+        `npm run build:server|${inherited}`,
+      ]);
+    });
   });
 });

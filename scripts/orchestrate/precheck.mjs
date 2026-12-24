@@ -10,7 +10,7 @@
  *   eslint         ESLint on the changed .js/.ts files
  *   lint-sh        node scripts/run-lint-sh-if-changed.mjs (only when a .sh changed, #3478)
  *   suppressions   node scripts/count-suppressions.mjs (refactor / metrics Issues only, #3483)
- *   tsc            npx tsc --noEmit
+ *   tsc            npx tsc --noEmit, with the heap cap of CI's Type Check (TSC_ENV, #4981)
  *   build          npm run build        ┐ only with --build: the three steps of CI's `Build` job
  *   build-cli      npm run build:cli    │ (.github/workflows/ci-pr.yml), so build / build-cli /
  *   build-server   npm run build:server ┘ build-server all ok stands in for it (6-2 / 6-3)
@@ -162,13 +162,19 @@ export const HEAVY_TEST_FILES = 50;
 export const HEAVY_RELATED_SOURCES = 20;
 /** The wait budget: the `timeoutSec` of the `unit` gate the lock is shared with (verify.yaml). */
 export const HEAVY_LOCK_TIMEOUT_SEC = 5400;
+/**
+ * What the `tsc` step adds to the inherited environment (Issue #4981): the default ~4 GB heap ran out with no type
+ * error printed. The value is ci-pr.yml's Type Check's; ci-steps-local-coverage-3478.test.ts holds them equal.
+ */
+const TSC_ENV = Object.freeze({ NODE_OPTIONS: '--max-old-space-size=6144' });
 const CODE_FILE = /\.(?:[cm]?js|jsx|tsx?)$/;
 const TEST_FILE = /^tests\/unit\/.+\.test\.tsx?$/;
 const RELATED_SOURCE = /^(?:src|scripts)\/.+\.(?:[cm]?js|jsx|tsx?)$/;
 const TEST_CALL = /^\s*(?:it|test|describe)(?:\.[A-Za-z]+(?:\([^)]*\))?)*\s*\(/;
 
-function defaultRun(command, args, { cwd } = {}) {
-  const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+/** `env` is laid over the inherited environment, as in pr-common.mjs's defaultRun (the `run` merge-pr and merge-train give). */
+function defaultRun(command, args, { cwd, env } = {}) {
+  const result = spawnSync(command, args, { cwd, ...(env ? { env: { ...process.env, ...env } } : {}), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   if (result.error) throw result.error;
   return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
@@ -495,12 +501,13 @@ export function countRemovedTests(diffText) {
  * A `heavy` step runs under HEAVY_MUTEX: `tests` always, `related` when it is
  * wide (`relatedTests` is estimateRelatedTests' count for the changed sources).
  * A `wide` step is the one `--heavy-to-ci` leaves to CI.
+ * `env` is laid over the inherited environment of that step only (`tsc`, #4981).
  *
- * @param {{ base: string, kind?: string, metrics?: boolean, namingTests?: string[], relatedTests?: number }} options
- * @returns {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean, wide?: boolean }>}
+ * @param {{ base: string, kind?: string, metrics?: boolean, build?: boolean, namingTests?: string[], relatedTests?: number }} options
+ * @returns {Record<string, { command: [string, string[]] | null, env?: Record<string, string>, reason?: string, heavy?: boolean, wide?: boolean }>}
  */
 export function planSteps({ changed, deleted }, { base, kind, metrics = false, build = false, namingTests = [], relatedTests = 0 }) {
-  /** @type {Record<string, { command: [string, string[]] | null, reason?: string, heavy?: boolean, wide?: boolean }>} */
+  /** @type {Record<string, { command: [string, string[]] | null, env?: Record<string, string>, reason?: string, heavy?: boolean, wide?: boolean }>} */
   const plan = {};
   const lintable = changed.filter((file) => CODE_FILE.test(file));
   const shChanged = [...changed, ...deleted].some((file) => file.endsWith('.sh'));
@@ -517,7 +524,7 @@ export function planSteps({ changed, deleted }, { base, kind, metrics = false, b
     kind === 'refactor' || metrics
       ? { command: ['node', ['scripts/count-suppressions.mjs', '--base', base]] }
       : { command: null, reason: 'not a refactor / metrics Issue' };
-  plan.tsc = { command: ['npx', ['tsc', '--noEmit']] };
+  plan.tsc = { command: ['npx', ['tsc', '--noEmit']], env: { ...TSC_ENV } };
   if (build) {
     plan.build = { command: ['npm', ['run', 'build']] };
     plan['build-cli'] = { command: ['npm', ['run', 'build:cli']] };
@@ -1000,7 +1007,7 @@ export function main(argv, deps = {}) {
     }
     const stepsHere = otherItem ? [] : steps;
     for (const step of stepsHere) {
-      const { command, reason, wide } = plan[step];
+      const { command, env: stepEnv, reason, wide } = plan[step];
       // A narrow `related`, and a narrow `tests` under --heavy-to-ci, take the lock only for the caller
       // that says so (#4934): the wait alone leaves a verify room to start its vitest right after it.
       const heavy =
@@ -1080,7 +1087,7 @@ export function main(argv, deps = {}) {
       try {
         const moved = heavy ? lookAtHead() : null;
         if (moved !== null) return stopMoved(moved);
-        out = run(cmd, args, { cwd: o.worktree });
+        out = run(cmd, args, { cwd: o.worktree, ...(stepEnv ? { env: stepEnv } : {}) });
       } finally {
         lock?.release();
       }

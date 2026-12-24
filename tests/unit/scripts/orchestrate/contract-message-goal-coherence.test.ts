@@ -80,7 +80,7 @@ const GOLDEN_PREAMBLE_WITHOUT_RUN_BY = [
       'env-clean（タスク開始時に在ったポート・tmux セッション・$HOME / ~/.commandmate 直下のエントリが、増えても減っても不合格）',
       'npm run lint',
       'node scripts/run-lint-sh-if-changed.mjs --base origin/develop',
-      'npx tsc --noEmit',
+      'NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit',
       'node scripts/run-related-unit-tests.mjs --base origin/develop',
     ].join(' / '),
 ].join('\n');
@@ -103,7 +103,7 @@ const GOLDEN_PREAMBLE_SENDER = [
       'env-clean（タスク開始時に在ったポート・tmux セッション・$HOME / ~/.commandmate 直下のエントリが、増えても減っても不合格）',
       'npm run lint',
       'node scripts/run-lint-sh-if-changed.mjs --base origin/develop',
-      'npx tsc --noEmit',
+      'NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit',
       'node scripts/run-related-unit-tests.mjs --base origin/develop',
     ].join(' / '),
 ].join('\n');
