@@ -27,6 +27,10 @@
  *                  record is reused only when sealAllows says the seal on disk (read before it is
  *                  written) is the one asked for now. The table check (step 7) goes to the log only
  *                  (table-notes.mjs). merge-train passes `table: false`: no read, no seal.
+ *                  A contract of another work item (`other-item`: the sidecar's item is not --item) ends
+ *                  the precheck here, before any other step: exit 1, and the record names `table=fail`
+ *                  alone, its options and environment as ever (#4974). Any other `table=fail` lets the
+ *                  other steps run.
  *
  * The `tests` step and a wide `related` step run under the machine-wide
  * `cpu.heavy` lock the verify gates `unit` / `integration` / `unit-related` hold
@@ -574,6 +578,36 @@ function stepWaitHeld(answer) {
   return typeof answer?.state === 'string' ? answer.state !== 'free' : Boolean(answer?.timedOut);
 }
 
+/**
+ * The result of a precheck from what its steps wrote (Issue #4974). `ok` is given only when every planned
+ * step wrote a word that allows it, never because no bad word was seen:
+ *   - `ok`;
+ *   - `skip`, for a step with nothing to run (`runs: false`);
+ *   - `ci`, under --heavy-to-ci, for a wide step.
+ * A `fail`, or inputs that changed meanwhile, is `fail`; else a held step is `skip` (exit 3, #3884 N1); any
+ * other word, or a planned step without one, is `fail`.
+ *
+ * @param {{
+ *   planned: Array<{ step: string, runs: boolean, wide: boolean }>,   the steps to run, `table` included when it has one
+ *   results: Record<string, string | undefined>,
+ *   heavyToCi: boolean,
+ *   envChanged: boolean,
+ * }} given
+ * @returns {'ok' | 'fail' | 'skip'}
+ */
+export function resultOfSteps({ planned, results, heavyToCi, envChanged }) {
+  const words = Object.values(results);
+  if (words.includes('fail') || envChanged !== false) return 'fail';
+  if (words.includes(HELD)) return 'skip';
+  const allows = ({ step, runs, wide }) => {
+    const word = results[step];
+    if (word === 'ok') return true;
+    if (word === 'skip') return runs === false;
+    return word === TO_CI && heavyToCi === true && wide === true;
+  };
+  return planned.length > 0 && planned.every(allows) ? 'ok' : 'fail';
+}
+
 /** Why cpu.heavy was not taken, for the log. What the lock could not observe (#4288) is point, path and errno — not an ordinary conflict. */
 function notTakenWords(answer, waitedMs) {
   const unknown = answer?.unknown ? `; unknown point=${answer.unknown.point} path=${answer.unknown.path} errno=${answer.unknown.code}` : '';
@@ -852,7 +886,8 @@ export function main(argv, deps = {}) {
       }
     );
     const steps = [...STEPS, ...OPTIONAL_STEPS.filter((step) => plan[step])];
-    const toRun = steps.filter((step) => plan[step].command !== null || step === 'removed-tests');
+    const hasWork = (step) => plan[step].command !== null || step === 'removed-tests';
+    const toRun = steps.filter(hasWork);
     const opts = optionsToken(o);
 
     const { records } = readRecords(o.runDir, o.issues);
@@ -955,7 +990,16 @@ export function main(argv, deps = {}) {
       error(`precheck ${name}: ${line}`);
       return 1;
     };
-    for (const step of steps) {
+    // The contract at hand is another work item's (#4974): no step here can make this precheck pass, so none
+    // is started and none gets a word. The line keeps its options: merge-pr takes them from it.
+    const otherItem = tableSeal.step === 'fail' ? (sealed.judged?.reasons ?? []).find((tableReason) => tableReason.code === 'other-item') : undefined;
+    if (otherItem) {
+      const line = `stopped before the other steps, none was run: ${otherItem.code}: ${otherItem.message}`;
+      fs.appendFileSync(logFile, `\n## ${line}\n`);
+      log(`  ${line}`);
+    }
+    const stepsHere = otherItem ? [] : steps;
+    for (const step of stepsHere) {
       const { command, reason, wide } = plan[step];
       // A narrow `related`, and a narrow `tests` under --heavy-to-ci, take the lock only for the caller
       // that says so (#4934): the wait alone leaves a verify room to start its vitest right after it.
@@ -1064,11 +1108,11 @@ export function main(argv, deps = {}) {
       results.table = tableSeal.step;
       log(`  table ${tableSeal.step} (${tableSeal.lines[0]})`);
     }
-    const held = Object.values(results).includes(HELD);
-    const result = Object.values(results).includes('fail') || envMoved.length > 0 ? 'fail' : held ? 'skip' : 'ok';
+    const planned = stepsHere.map((step) => ({ step, runs: hasWork(step), wide: plan[step].wide === true }));
+    if (tableSeal.step !== null) planned.push({ step: 'table', runs: true, wide: false });
+    const result = resultOfSteps({ planned, results, heavyToCi: o.heavyToCi, envChanged: envMoved.length > 0 });
     const envNote = `key=${key} env=${manifestHash(envEnd)}${envMoved.length > 0 ? ` env-changed-during-precheck=${envMoved.join(',')}` : ''}`;
-    const recordedSteps = tableSeal.step !== null ? [...steps, 'table'] : steps;
-    const note = `${recordedSteps.map((step) => `${step}=${results[step]}`).join(' ')} ${opts}${tableSeal.tin ? `,tin:${tableSeal.tin}` : ''} ${envNote}${holdAll && firstHold !== null ? ` ${holdFields(firstHold)}` : ''}`;
+    const note = `${planned.map(({ step }) => `${step}=${results[step]}`).join(' ')} ${opts}${tableSeal.tin ? `,tin:${tableSeal.tin}` : ''} ${envNote}${holdAll && firstHold !== null ? ` ${holdFields(firstHold)}` : ''}`;
     const durationSec = Math.round((now().getTime() - started.getTime()) / 1000);
     const recorded = recordResult(
       { run, worktree: o.worktree, runDir: o.runDir, issues: o.issues, seenHead },

@@ -71,6 +71,9 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
   同じ HEAD の `verify=ok` が通した verify.yaml のゲートのうち、同じ確認になるもの（`lint` → ESLint、`typecheck` → tsc、`lint-sh` → lint-sh）の段も走らせない。
   契約が定義したゲート（`<id>@contract`）と、テストのゲート（`unit` / `unit-related`。選ぶテストが違う）は、どの段の代わりにもならない
 - 関係するテストは `tests/unit` に限る（`vitest related --dir tests/unit`）。integration / e2e は CI が見る
+- 表の契約が別の work item のもの（sidecar の item と `--item` が違う。`other-item`）なら、ほかの段を 1 つも始めずに exit 1 で止まる。記録の段は `table=fail` だけ（#4974）。
+  表のほかの不合格では、今までどおりほかの段も走る
+- `ok` は、流す予定の全部の段が `ok`・`skip`（流す物が無い段だけ）・`ci`（`--heavy-to-ci` の広い段だけ）のときだけ。知らない字や字の無い段があれば `fail`（#4974）
 
 - 作業ツリーに契約（`.commandmate/tasks/`）と `dev-reports/` 以外の変更があると、その HEAD の結果にならないので exit 2 で止まる
 - テストの段はいつも、関係するテストの段は広いときに、`cpu.heavy` を取ってから走らせる（#3884・#4934。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。
@@ -383,6 +386,7 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
   作業用のツリーは `os.tmpdir()` の下の `git clone --shared` で、リポジトリの `git worktree list` には載らない（終わりに消す）。
 - **報告**: `<run-dir>/train/<train ID>.json`（`--json` で標準出力にも）と、run の記録の `train` の行（HEAD を持たず進捗に数えない。`run-log.mjs status` の `train:`）。
   precheck の記録は `<run-dir>/train/` に書き、merge-pr が読む run の記録には書かない。
+  報告のファイルを書けなければ `verdict: stopped`・exit 1 になり、`reason` の `before that:` の後ろに、元の verdict・exit・理由が残る（#4974）。
 - **exit**: 0 緑（または候補 0 本）・1 赤／条件・コマンドの失敗／再実行の後の緑（`green-after-rerun-unverified`。人向けの文の先頭に「赤ではない（再実行の後の緑。未確認）」）・
   2 使い方／不適格（依存が違う・`merge=` の属性 など）・3 precheck の保留・4 CI 待ちの間に base が動いた・124 ロック／CI の登録／CI の時間切れ。
 - **4 つの決まり**（`tests/unit/docs/ci-merge-train-4369.test.ts` が固定する）:

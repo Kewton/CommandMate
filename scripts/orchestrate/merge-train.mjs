@@ -867,7 +867,7 @@ export function main(argv, deps = {}) {
     ownerFields: { phase: 'idle', repo: o.repo, base: o.base },
     warn: (line) => log(`train lock: ${line}`),
   });
-  if (!lock.acquired) {
+  if (lock.acquired !== true) {
     const owner = readHolder(lockPathOf(root, lockName));
     trainLine('fail', 'lock-timeout', null, `waited=${Math.round((lock.waitedMs ?? 0) / 1000)}s`);
     return early(124, `train lock ${lockName} held by ${owner ? `${describeOwner(owner)}${owner.pgid ? ` (pgid ${owner.pgid})` : ''}` : lock.heldBy ?? 'nobody readable'} (--lock-timeout ${o.lockTimeout})`);
@@ -892,7 +892,9 @@ export function main(argv, deps = {}) {
           saved = path.join(dir, `${report.id}.json`);
           fs.writeFileSync(saved, `${JSON.stringify(report, null, 2)}\n`);
         } catch (err) {
-          const failed = buildReport({ ...report, verdict: 'stopped', exit: 1, reason: `the report could not be written: ${describeError(err)}` });
+          // What the train had come to is said too: there is no file to read it from (#4974).
+          const before = `${report.verdict} exit=${report.exit}${report.reason ? ` — ${report.reason}` : ''}`;
+          const failed = buildReport({ ...report, verdict: 'stopped', exit: 1, reason: `the report could not be written: ${describeError(err)}; before that: ${before}` });
           error(formatReport(failed));
           if (json) out(JSON.stringify(failed, null, 2));
           return 1;
