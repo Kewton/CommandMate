@@ -119,8 +119,11 @@ gates:
   - id: build
     command: "npm run build"
     timeoutSec: 1800
+  # [Issue #4981] ヒープの上限は CI の Type Check（ci-pr.yml）の NODE_OPTIONS と同じ値にする。
+  # 既定の約 4 GB では、型の誤りが 0 件のままメモリ切れで落ちることがある。
+  # 値の一致は tests/unit/guards/ci-steps-local-coverage-3478.test.ts が固定している。
   - id: typecheck
-    command: "npx tsc --noEmit"
+    command: "NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit"
     timeoutSec: 900
   # ===========================================================================
   # [Issue #1994] mutex を付けるか付けないかの判断

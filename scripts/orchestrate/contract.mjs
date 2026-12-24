@@ -16,8 +16,8 @@
  *                            # tells the worker to fold into develop's changelog.d/<issue>.md (a key suffix alone does not)
  *   title: "<Issue title>"   # required
  *   kind: feature            # feature | bug | refactor | docs
- *   agent: claude            # claude | command-code (antigravity was replaced by command-code, #4238)
- *   model: opus              # opus | sonnet ("-" / omitted for command-code)
+ *   agent: claude            # claude | command-code | opencode-v2 (antigravity was replaced by command-code, #4238)
+ *   model: opus              # opus | sonnet ("-" / omitted for command-code / opencode-v2)
  *   gates: [lint, typecheck, unit-related]   # omitted: the kind's default, with build-server when the scope reaches the server build and --worktree's verify.yaml declares it
  *   scope: ["scripts/orchestrate/**"]   # changelog.d/<issue>.md is added for you
  *   decisions: ["…"]         # answers to the Issue's open questions
@@ -86,11 +86,16 @@ export const CONTRACT_RUN_BY = 'sender';
  * the template is filled from it (`{{FULL_SUITE_COMMAND}}` is the first, the rest
  * go to `{{ALSO_FORBIDDEN_COMMANDS}}`) instead of spelling them out. The coherence
  * test reads it to check that no preamble row asks one of them to succeed.
+ * An entry forbids the command itself and the command followed by a space and more
+ * (`npx vitest run tests/unit/x.test.ts` is not forbidden by the second entry).
+ * run-related-unit-tests.mjs is listed by its two running forms, not by its name:
+ * `--list-selfcheck` runs no test and is the first self-check command below (#4868).
  */
 export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
   'npm run test:unit',
   'npx vitest run tests/unit',
-  'node scripts/run-related-unit-tests.mjs',
+  'node scripts/run-related-unit-tests.mjs --base',
+  'node scripts/run-related-unit-tests.mjs --write-baseline',
 ]);
 /**
  * The commands goal.md step 4 tells a worker to use for its self-check (#4653) — the
@@ -98,9 +103,12 @@ export const WORKER_FORBIDDEN_COMMANDS = Object.freeze([
  * typecheck) are also gates the sender runs, which is why the product's sender row
  * says 「ゲートとしてはあなたは実行しない」 and not a bare "do not run these"; the
  * coherence test reads this list to check that.
+ * The first one takes its files from `--list-selfcheck` (#4868), not from the worker's
+ * judgement. The list goes through a file, and vitest starts only when the tool ended
+ * with 0 and the list has its last line: an exit code alone can be 0 for a list cut short.
  */
 export const WORKER_SELF_CHECK_COMMANDS = Object.freeze([
-  'npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs',
+  'L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"',
   'npm run lint',
   'npx tsc --noEmit',
 ]);
@@ -377,7 +385,7 @@ const KINDS = {
   refactor: { label: '整理', section: 'Changed', type: 'refactor' },
   docs: { label: 'ドキュメント', section: 'Documentation', type: 'docs' },
 };
-const AGENTS = ['claude', 'command-code'];
+const AGENTS = ['claude', 'command-code', 'opencode-v2'];
 /**
  * Workers that no longer take the easy tier (Issue #4238): the config is refused
  * with the worker that replaced it, so a config written before the switch does

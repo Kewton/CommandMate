@@ -49,6 +49,8 @@ import type Database from 'better-sqlite3';
 import {
   classifyOwnSendFenceOutcome,
   fenceAttemptReason,
+  ownTicketState,
+  readOwnSendTicket,
   reportSendFenceOutcome,
   type SendFenceOutcome,
 } from '@/lib/session/send-fence-outcome';
@@ -296,25 +298,41 @@ function getErrorMessage(error: unknown): string {
 type SendFailure = { state: SendAttemptState; reason: SendAttemptReason };
 
 /**
+ * Issue #4950: a failure no fence refused (order 4). The state is what this
+ * send's own ticket says it did — `not-sent` only while neither the body nor a
+ * dispatch had started — whatever the error says: the tools word their refusals
+ * each in their own way. The error gives only the reason, and `send-error` when
+ * its reading contradicts the ticket. With no ticket open the error is all there is.
+ *
+ * This holds only while every path that types, pastes or posts the body calls
+ * `noteInputStart` / `noteDispatchStart` BEFORE its first key or request: a new path
+ * that forgets it fails as "safe to resend" with the body out. Add it to the paths
+ * `tests/unit/session/send-not-sent-before-body-4950.test.ts` watches.
+ */
+function sendFailure(error: unknown): SendFailure {
+  const read = classifySendFailure(error);
+  const own = readOwnSendTicket();
+  if (own === null) return read;
+  const state = ownTicketState(own);
+  return state === read.state ? read : { state, reason: 'send-error' };
+}
+
+/**
  * Issue #4534 (PR-B, design v2 §3.2・§3.4): the attempt of a classified refusal
  * (orders 1–3). One reason per attempt — `target-changed` > `relay-reservation-lost`
  * (#3992) > `fence-misuse` — and the fence's state: `not-sent` only with the
  * proof (the request's own refusal, neither the body nor a dispatch started).
- * A misuse proves nothing about the pane, so its state is the one the entry
- * read without the fence (`todayState`), made `indeterminate` when the fence
- * says the body or a dispatch may have gone. Null for order 4.
+ * A misuse too (Issue #4950): the ticket says it, never the wording. Null for order 4.
  */
-function fenceFailure(fence: SendFenceOutcome | null, todayState: () => SendAttemptState): SendFailure | null {
-  if (fence === null) return null;
-  if (fence.kind !== 'fence-misuse') return { state: fence.state, reason: fenceAttemptReason(fence.kind) };
-  return { state: fence.state === 'indeterminate' ? 'indeterminate' : todayState(), reason: 'fence-misuse' };
+function fenceFailure(fence: SendFenceOutcome | null): SendFailure | null {
+  return fence === null ? null : { state: fence.state, reason: fenceAttemptReason(fence.kind) };
 }
 
-/** What escaped the delivery (the lock, the brief's claim): a classified refusal, else today's classification. */
+/** What escaped the delivery (the lock, the brief's claim): a classified refusal, else {@link sendFailure}. */
 function lockedDeliveryFailure(error: unknown): { error: unknown; failure: SendFailure; fence?: SendFenceOutcome } {
   const fence = classifyOwnSendFenceOutcome(error);
   reportSendFenceOutcome('deliver', fence);
-  const failure = fenceFailure(fence, () => classifySendFailure(error).state) ?? classifySendFailure(error);
+  const failure = fenceFailure(fence) ?? sendFailure(error);
   return fence !== null ? { error, failure, fence } : { error, failure };
 }
 
@@ -584,7 +602,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       // 409 (`fence` on the result); the attempt carries the fence's reason.
       const fence = classifyOwnSendFenceOutcome(error);
       reportSendFenceOutcome('model', fence);
-      const fenced = fenceFailure(fence, () => 'not-sent');
+      const fenced = fenceFailure(fence);
       if (fence !== null && fenced !== null) {
         settle(fenced.state, fenced.reason);
         return { ok: false, stage: 'model', error: getErrorMessage(error), fence };
@@ -737,15 +755,15 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       // neither the body nor a dispatch had started.
       const fence = classifyOwnSendFenceOutcome(error);
       reportSendFenceOutcome('deliver', fence);
-      const fenced = fenceFailure(fence, () => classifySendFailure(error).state);
+      const fenced = fenceFailure(fence);
       if (fence !== null && fenced !== null) return { error, failure: fenced, fence };
       // Issue #4115: the role this send was conditional on, or the role a driver's
       // relaunch resolved, refused it before the first key.
       if (isRoleConditionUnmet(error) || readRoleLaunchRefusal(error) !== null) {
-        return { error, failure: classifySendFailure(error) };
+        return { error, failure: sendFailure(error) };
       }
-      // Issue #3759: not-sent only when the error says the body was never typed.
-      let failure = classifySendFailure(error);
+      // Issue #3759: not-sent only when the body was never typed (#4950: by the ticket).
+      let failure = sendFailure(error);
       if (
         (failure.reason === 'submit-unconfirmed' || failure.reason === 'prompt-unreported') &&
         (await composerStillHolds(worktreeId, cliToolId, instanceId, typedText))
