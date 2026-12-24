@@ -113,14 +113,9 @@ export interface BudgetObservation {
 }
 
 export function budgetOracle(row: Record<string, unknown>): BudgetObservation {
-  if (row.sight === 'for ever') return { exit: 3, related: 'held', tests: 'held', stepsRun: [], waitedSec: 5400 };
-  return {
-    exit: 0,
-    related: 'ok',
-    tests: 'ok',
-    stepsRun: ['vitest related', 'vitest run'],
-    waitedSec: row.sight === 'none' ? 0 : 5400,
-  };
+  // #4934 S1b: at 5400 s nothing is left, so the table is not read once more — gone by then is not seen.
+  if (row.sight !== 'none') return { exit: 3, related: 'held', tests: 'held', stepsRun: [], waitedSec: 5400 };
+  return { exit: 0, related: 'ok', tests: 'ok', stepsRun: ['vitest related', 'vitest run'], waitedSec: 0 };
 }
 
 /** Where HEAD moves after the last step, in the order the precheck passes them. */

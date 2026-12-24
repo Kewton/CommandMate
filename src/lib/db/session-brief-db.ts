@@ -171,6 +171,48 @@ export function listRetainedBoundaries(db: Database.Database, worktreeId: string
   ).map(toRow);
 }
 
+/** What the retained rows of an instance say of its conversations. */
+export interface BoundaryConversations {
+  conversationId: string | null;
+  launchedAt: number | null;
+  /** The conversations of the processes before the newest launch, and of it, without repeats. */
+  retired: string[];
+  current: string[];
+}
+
+/**
+ * The conversation an instance's rows say it is in, and when its process was launched
+ * (Issue #4839, section 2-4). Read only.
+ *
+ *  - The conversation is the newest row's, passing over an `explicit` row with no id
+ *    (`--with-brief` opens one while the conversation goes on). Any other row with no
+ *    id is a conversation that began and has not said its id: null, never an older one's.
+ *  - The launch is the newest row whose evidence is the launch itself. A row a hook or
+ *    a reset opened is dated after the first turn began, so it never stands in.
+ *
+ * Rows of another tool (the instance id was used by it) say nothing about this one.
+ */
+export function readBoundaryConversation(
+  db: Database.Database,
+  worktreeId: string,
+  instanceId: string,
+  cliToolId: string
+): BoundaryConversations {
+  const rows = listRetainedBoundaries(db, worktreeId, instanceId);
+  const newest = rows.find((row) => row.kind !== 'explicit' || row.conversationId);
+  const launch = rows.findIndex((row) => row.evidence === 'launch');
+  const idsOf = (some: BoundaryRow[]): string[] => [
+    ...new Set(some.flatMap((row) => (row.cliToolId === cliToolId && row.conversationId ? [row.conversationId] : []))),
+  ];
+  const current = idsOf(launch === -1 ? rows : rows.slice(0, launch + 1));
+  return {
+    conversationId: newest?.cliToolId === cliToolId ? newest.conversationId || null : null,
+    launchedAt: launch !== -1 && rows[launch].cliToolId === cliToolId ? rows[launch].openedAt : null,
+    retired: launch === -1 ? [] : idsOf(rows.slice(launch + 1)).filter((id) => !current.includes(id)),
+    current,
+  };
+}
+
 /**
  * How long the instance has been the same thing (design §3.7): #4221's incarnation,
  * how it was issued (#4222's `issued_by`), and whether the instance is on the roster.

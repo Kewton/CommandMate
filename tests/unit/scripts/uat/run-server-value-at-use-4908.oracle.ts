@@ -230,7 +230,7 @@ export const POINTS: Record<string, OraclePoint> = {
   'state cmd_up#14': owned('state_set_owned "$UP_STATE" "$run_id" db_path "$db"', 'case "$db" … esac', 'up'),
   'state cmd_up#15': owned(
     'state_set_owned "$UP_STATE" "$run_id" up_pid ""',
-    'while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" | grep -qx "$UP_SERVER_PID" … done',
+    'while [ "$WAIT_LISTEN" -gt 0 ] && ! find_listen_pids_by_port "$PORT" "$UP_SERVER_PID" | grep -qx "$UP_SERVER_PID" … done',
     'up',
   ),
   'state cmd_up#16': owned(
@@ -600,7 +600,7 @@ export const PIECES: readonly (readonly [string, string])[] = [
   ['after up_server_ended', '461dc315da286d73'],
   ['up_refuse_live_run_dir', 'af72a703f6e9977c'],
   ['after up_refuse_live_run_dir', '01ba4719c80b6fe9'],
-  ['cmd_up', 'aa310ba349864cc3'],
+  ['cmd_up', 'cf4c51761b2ca443'],
   ['after cmd_up', '535ed392df004741'],
   ['cmd_down', 'dbcbc13b60129182'],
   ['after cmd_down', '0300f2856b9b0b17'],

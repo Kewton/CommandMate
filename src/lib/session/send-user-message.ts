@@ -104,6 +104,7 @@ import {
   type BriefRequestPin,
   type BriefSendMode,
 } from '@/lib/session/session-brief';
+import { noteCodexInputStart } from '@/lib/session/codex-turn-binding';
 import { runInSendScope, type LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import type { CopilotTool } from '@/lib/cli-tools/copilot';
 import { formatImagePathFallbackMessage } from '@/lib/cli-tools/opencode';
@@ -729,6 +730,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
           // Issue #4065: input noted before any body lock was told — copilot's
           // selection-list keys, under its own lock.
           if (inputGeneration === undefined) inputNotedWithoutTicket = true;
+          noteCodexInputStart({ worktreeId, cliToolId, instanceId }, at); // Issue #4839: never throws.
           params.onInputStart?.(at);
         },
         params.inputBoundary,

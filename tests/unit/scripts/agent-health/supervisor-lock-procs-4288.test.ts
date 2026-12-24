@@ -22,8 +22,8 @@
  * Nothing waits on wall time for its order: the stops and resumes are the pause seams of the lock section
  * (CM_VERIFY_TEST_HANDOFF=pause:<stage>, `<stage>.reached` / `<stage>.go` files), the ticket deadline is
  * passed with a fake clock (lock_now_ms / lock_pid_start_ms shifted by 200 s in the one process that has
- * to see it, standing for a stall past the deadline + 60 s), and every budget is 0 (one round). The polls
- * below only wait for a file or an exit, bounded by a count.
+ * to see it, standing for a stall past the deadline + 60 s), and every budget is 0 (one round). The waits
+ * below are for a file or an exit; each ends when its participant ends or stops moving, not at a total time (#4949).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -31,13 +31,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deadPid } from '@tests/helpers/dead-pid';
+import { fileMark, followChild, treeMark, waitForAllProgress, waitForProgress, type Marks, type Peer, type ProgressJob } from '@tests/helpers/progress-wait';
+import { REAL_SHELL_TEST_TIMEOUT_MS } from '@tests/helpers/real-shell-budget';
 import { writeOut } from '../../verification/lock-legacy-copies-4559-harness';
 import { D3_PROCS } from '../../verification/lock-bash-generation-covered-its-4559';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const LIB_SH = path.join(REPO_ROOT, 'scripts/agent-health/product/lib.sh');
 const HOST = os.hostname();
-const TIMEOUT = 60_000;
+// #4949: a stopped participant is named by the waits below; this only bounds one that keeps moving.
+const TIMEOUT = REAL_SHELL_TEST_TIMEOUT_MS;
 
 /** One participant. $1 role (sup | guard), $2 label, $3 rounds. */
 const CHILD_SH = `set -u
@@ -101,6 +104,9 @@ interface Proc {
   label: string;
   proc: ChildProcess;
   exited: Promise<number | null>;
+  peer: Peer;
+  /** What this participant alone moves: its lines in the events file, its own files, its stderr. */
+  marks: () => Marks;
 }
 
 const roots: string[] = [];
@@ -148,26 +154,37 @@ function start(run: Run, role: 'sup' | 'guard', label: string, rounds: number, e
       ...env,
     } as unknown as NodeJS.ProcessEnv,
   });
-  proc.stderr?.resume();
+  const peer = followChild(label, proc);
   const exited = new Promise<number | null>((resolve) => proc.on('exit', (code) => resolve(code)));
-  const p = { label, proc, exited };
+  const marks = (): Marks => {
+    const own = events(run).filter((l) => l.startsWith(`${label} `));
+    return {
+      [`${label} events`]: `${own.length} lines, last: ${own.at(-1) ?? 'none'}`,
+      [`${label} files`]: [treeMark(path.join(run.out, label)), ...['acquired', 'failed', 'done'].map((n) => fileMark(path.join(run.out, `${label}.${n}`)))].join('\n').trim(),
+      [`${label} stderr`]: peer.stderr(),
+    };
+  };
+  const p = { label, proc, exited, peer, marks };
   procs.push(p);
   return p;
 }
 
-const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 50));
-
-/** Waits for the first of the files; bounded by a count of polls (a hang is a failure, not a pass). */
-async function waitFile(...files: string[]): Promise<string> {
-  for (let i = 0; i < 800; i++) {
-    const hit = files.find((f) => fs.existsSync(f));
-    if (hit) return hit;
-    await tick();
-  }
-  throw new Error(`none of ${files.join(', ')} appeared`);
+/** Waits for the first of the files that `p` is to make; `p` ending or stopping before it is a failure. */
+async function waitFile(p: Proc, ...files: string[]): Promise<string> {
+  const hit = (): string | undefined => files.find((f) => fs.existsSync(f));
+  await waitForProgress({
+    what: `${p.label} to make one of ${files.map((f) => path.basename(f)).join(', ')}`,
+    reached: () => hit() !== undefined,
+    peer: p.peer,
+    marks: p.marks,
+  });
+  return hit()!;
 }
 
+const end = (p: Proc): ProgressJob => ({ what: `${p.label} to finish`, reached: () => p.peer.ended() !== null, marks: p.marks });
+
 async function finish(p: Proc): Promise<void> {
+  await waitForProgress(end(p));
   const code = await p.exited;
   expect(code, `${p.label} exit`).toBe(0);
 }
@@ -264,6 +281,8 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
     async () => {
       const run = setup();
       const ps = [start(run, 'sup', 'S1', 25), start(run, 'sup', 'S2', 25), start(run, 'guard', 'G', 25)];
+      // All at once: whichever stops is named one stall length later, not when its turn comes (#4949).
+      await waitForAllProgress(ps.map(end));
       for (const p of ps) await finish(p);
       const v = judge(events(run));
       expectNoBreak(v);
@@ -278,7 +297,7 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
     async () => {
       const run = setup();
       const h = start(run, 'sup', 'H', 1, { HOLD: '1' });
-      await waitFile(path.join(run.out, 'H.acquired'));
+      await waitFile(h, path.join(run.out, 'H.acquired'));
       const th = fs.readFileSync(path.join(run.out, 'H.acquired'), 'utf8').trim();
       expect(ownerToken(run)).toBe(th);
       await killHolder(run, h);
@@ -303,7 +322,7 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
     async () => {
       const run = setup();
       const h = start(run, 'sup', 'H', 1, { HOLD: '1' });
-      await waitFile(path.join(run.out, 'H.acquired'));
+      await waitFile(h, path.join(run.out, 'H.acquired'));
       // while H lives, the waiter is refused and H's owner stays
       const w = start(run, 'sup', 'W', 1);
       await finish(w);
@@ -344,24 +363,24 @@ describe('Issue #4288 PR1c AC-3: supervisor.lock held by separate processes (two
         const legacy = legacyLib(run);
         const r = start(run, s.role, 'R', 1, { CM_VERIFY_TEST_HANDOFF: `pause:${s.judged},pause:recover-moved` }, s.role === 'sup' ? legacy : LIB_SH);
         const rdir = path.join(run.out, 'R');
-        await waitFile(path.join(rdir, `${s.judged}.reached`));
+        await waitFile(r, path.join(rdir, `${s.judged}.reached`));
 
         const a = start(run, 'sup', 'A', 1, { HOLD: '1', CLOCK_OFFSET_MS: '200000' });
-        await waitFile(path.join(run.out, 'A.acquired'), path.join(run.out, 'A.done'));
+        await waitFile(a, path.join(run.out, 'A.acquired'), path.join(run.out, 'A.done'));
         const ta = fs.readFileSync(path.join(run.out, 'A.acquired'), 'utf8').trim();
         expect(ownerToken(run)).toBe(ta);
 
         const b = start(run, 'sup', 'B', 1, { HOLD: '1', PAUSE_AFTER_SETTLE: '1', CM_VERIFY_TEST_HANDOFF: 'pause:after-settle' }, legacy);
         const bdir = path.join(run.out, 'B');
-        await waitFile(path.join(bdir, 'after-settle.reached'));
+        await waitFile(b, path.join(bdir, 'after-settle.reached'));
 
         fs.writeFileSync(path.join(rdir, `${s.judged}.go`), '');
-        const where = await waitFile(path.join(rdir, 'recover-moved.reached'), path.join(run.out, 'R.done'));
+        const where = await waitFile(r, path.join(rdir, 'recover-moved.reached'), path.join(run.out, 'R.done'));
         const moved = where.endsWith('recover-moved.reached');
         const afterR = { owner: ownerToken(run), gone: goneDirs(run).length };
 
         fs.writeFileSync(path.join(bdir, 'after-settle.go'), '');
-        await waitFile(path.join(run.out, 'B.acquired'), path.join(run.out, 'B.done'));
+        await waitFile(b, path.join(run.out, 'B.acquired'), path.join(run.out, 'B.done'));
         const bTook = fs.existsSync(path.join(run.out, 'B.acquired'));
         if (moved) fs.writeFileSync(path.join(rdir, 'recover-moved.go'), '');
         await finish(r);
