@@ -433,11 +433,11 @@ describe('#4653 I6: the message does not tell the agent not to run the self-chec
 
   it('WORKER_SELF_CHECK_COMMANDS is the step-4 list, filled into the goal rather than written in goal.md', () => {
     const selfCheck = workerSelfCheckCommands();
-    expect(selfCheck).toEqual(['L=$(mktemp) && { node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop && echo tests/unit/docs; } > "$L" && xargs npx vitest run < "$L"', 'npm run lint', 'npx tsc --noEmit']);
+    expect(selfCheck).toEqual(['L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"', 'npm run lint', 'npx tsc --noEmit']);
     const template = readTemplate(GOAL_TEMPLATE);
     expect(selfCheck.filter((command) => template.includes(command)), 'written out in goal.md').toEqual([]);
     expect(buildContract(orchestrateConfig()).goal).toContain(
-      '4. 確認に使うコマンドは `L=$(mktemp) && { node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop && echo tests/unit/docs; } > "$L" && xargs npx vitest run < "$L"`、`npm run lint`、`npx tsc --noEmit` だけにする（**ガードのテスト `tests/unit/guards` は必ず含める**）。'
+      '4. 確認に使うコマンドは `L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"`、`npm run lint`、`npx tsc --noEmit` だけにする（**ガードのテスト `tests/unit/guards` は必ず含める**）。'
     );
   });
 });
