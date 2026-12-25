@@ -236,6 +236,7 @@ describe('[#4962 R3] a resend answer’s notice, in three forms and two language
     await flush();
     expect.soft(toast.showToast.mock.calls).toEqual([[kind[lang], kind.type]]);
     expect.soft(posts).toHaveLength(2);
+    expect.soft(keyOf(0)).toMatch(/^[0-9a-f]{32}$/);
     expect.soft(keyOf(1)).toBe(keyOf(0));
   });
 
