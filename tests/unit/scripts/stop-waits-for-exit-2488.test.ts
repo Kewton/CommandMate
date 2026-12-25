@@ -417,6 +417,8 @@ function runScript(sandbox: string, command: string, env: EnvOverride) {
     encoding: 'utf8',
     timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
     env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env, ...fenced },
+    // With a socket for stdin and no SHLVL, `bash -c` does not read BASH_ENV: its `kill` would be the real one.
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   assertSubprocessCompleted(result, command);
   fence.check();
