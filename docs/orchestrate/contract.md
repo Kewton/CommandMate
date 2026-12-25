@@ -366,3 +366,36 @@ table:
 - 判定は専用の封（seal）`<run-dir>/table-seal/<issue>[-<item>]-<HEAD>` に残す（`table-seal.mjs`）。表の段が効いて合格なら受理の字 `canonical({ v: 1, issue, item, head, baseRef, tin, judge })`（記録は `table=ok`、`opts=` の末尾に `,tin:<sha256>`）、入力が読めない・fail・効くか不明なら拒否の字（`table=fail`）、効かない（`table-judge.mjs` の `actsOf` が false）ならファイルを消す（`table` の段は書かない。記録は今のまま）。`judge` は判定のコード 5 file（table-judge・table-read・table-shape・table-seal・glob-path）の digest で、コードが変わった版の seal は一致しない（precheck を手で流し直す）。書く・消すに失敗したら `table=fail`
 - precheck の再利用は今の条件に「seal が今の判定の求める字と一致（効かないなら seal が無い）」を足す。merge-pr の step 4 は precheck を走らせ直すと決めた後、重い実行の待ちの後で HEAD と台帳を読み直して決め直し、入力が読めない・seal があって今の入力の受理の字と一致しない・その HEAD の最新の precheck が `table=fail` なら走らせ直さずに止まる（判定はしない。字を比べるだけ）。merge-train の precheck は表を読まない（`table: false`）。publish・merge の push・create・merge の直前は `table-permit.mjs` の関門が seal の字を `table-seal.mjs` の `sealGate` で比べ（seal が無いときだけ `actsOf` を訊く）、合わなければ書かない（#4664 PR-2b β。ci-merge.md「6-2 publish と merge の直前の表の関門」）
 - 表そのものの照合（試験と oracle・1 コミット目・閉包の `table-change:`・書き手）は `table-notes.mjs` の note で、precheck のログの `## table notes` に出るだけ（合否・seal・記録に入らない）
+
+## 2-4 変えるファイルを固定している試験の知らせ（contract: pins:）
+
+`contract.mjs generate` は `--worktree` を付けたとき、契約と sidecar を書き終えた後に stderr へ `contract: pins: #<N>:` の行を出す（`contract: note:` ではない）。知らせるだけで止めない（契約の YAML・stdout・exit code は変わらない）。`[text]` に出る試験のほとんどは変えずに済む試験なので、当たりを止める条件にはしない。
+
+行の印と読む順（上から最初に当たった印だけに数える）:
+
+1. `[sha]` — 試験がファイルの今の中身の sha256 を持つ。期待の更新が要る。
+2. `[size]` — 試験がパスと `process.cwd()` / `__dirname` / `import.meta`、`.size` / `byteLength`、`toBeLessThan` / `toBeLessThanOrEqual` と上限の数を持つ。`bytes`・`size`（`x.bytes`・`x.size` も）・`byteLength(…)` を `<`・`<=`・`>`・`>=` で 4 桁以上の数か同じ試験の `const 名前 = 数`（大文字）と比べる形も見る。上限には比べた相手の数だけを使い、`toBeLessThan` / `toBeLessThanOrEqual` の道は今のまま。ただし `byteLength(…)` は括弧の中に括弧が在る形（例 `Buffer.byteLength(fs.readFileSync(f)) <= 108000`）には当たらない。出す数は上限 − 今の bytes。残りを goal に書いた上限と比べる。試験が `toBeLessThan` か `toBeLessThanOrEqual` かで残りが 1 byte 違い得る。
+3. `[text]` — 試験がパスの名前と 12 字以上の 1 行の文字列を持つ。名前を見て、変える字を固定しているなら、その試験を scope か goal に入れる。
+4. 名前だけ — パスの名前だけを持つ。数だけ出す。
+
+試験のパスが scope に当たるか、ファイル名が goal の字に在るときは「言及あり」として `[sha]`・`[text]` に出さない（数だけ言う）。`[size]` は言及があっても出る（`（言及あり）`）。
+
+拾えない形は出力の最後の行にいつも出る 8 つ: フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、toBeLessThan・toBeLessThanOrEqual でも bytes・size・byteLength(…) と 4 桁以上の数の比べでもない大きさの上限（byteLength の括弧の中に括弧が在る物を含む）。0 件は「無い」ではない。「名前だけ」は数に入るだけで安全という意味ではない。`.github/workflows` の全部をまとめた sha を固定する試験（#4973）は出ない例。
+
+誤って当たる形: `path.join(DOCS_DIR, 'CLAUDE.md')` のように変数を挟むと、変数の指す先が字では分からないので直下の `CLAUDE.md` に当たる。一時の木に同じ名前のファイルを書くだけの試験も `[text]` に出る。
+
+契約を作る側は `scope-pins.mjs` を子の node（`--max-old-space-size=512`、時間切れ 10 秒、`SIGKILL`、maxBuffer 4 MB、環境変数は足さない）で起こし、時間切れ・signal・0 以外の exit・maxBuffer 超え・起動の失敗・JSON でない出力・行の頭の違いは「調べていない: <理由>」の 1 行にして exit は変えない。子の stderr はそのまま流さない。1 MB（1,048,576 bytes）を超える試験は解析せず、最初の行に `大きい試験=<数>` を出す。
+
+実測（L1、2026-12-25。土台は各契約の作られた develop。試験の本数で、重なりは 1 と数える）:
+
+| 契約 | [sha] | [size] | [text] | 計 | 名前だけ（組） |
+|---|---|---|---|---|---|
+| #4981 の 1 回目 | 1 | 0 | 20 | 21 | 51 |
+| #4878 | 0 | 5 | 54 | 56 | 10 |
+| #4868 | 0 | 1 | 15 | 16 | 4 |
+| #4974 B | 0 | 5 | 46 | 49 | 9 |
+| #4950 | 0 | 0 | 28 | 28 | 4 |
+
+- 見落としていた 3 本: #4981 の `full-unit-reason-4875.oracle` が `[sha]`、`contract-message-goal-coherence` が `[text]`、#4878 の `orchestrate-size-headroom-4276` が `[size]`（残り 8）に出る。
+- 関係の無い当たり: #4981 の 21 本を 1 本ずつ見て 5 本（verify-draft・contract-lint-sh-4527・require-commit-conformance・record-scenes・lint-sh-notice-3478。どれも scope の本物のファイルを読まない）。ほかの 4 件は数えていない。table-contract-4664 は全部のコードを歩いて本物を読むので関係が在る。
+- 所要: 試験 約 3,770 本で、子の node の起動も入れて 0.3〜1.4 秒（引くファイルの数で変わる。load1 15〜20 の時の値）。

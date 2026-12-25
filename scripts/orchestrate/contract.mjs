@@ -8,6 +8,9 @@
  * it. The worker-facing rules live in `templates/` — this directory owns them,
  * and `.claude/commands/orchestrate.md` 2-4-1 / 2-4-2 only point here.
  *
+ * `generate --worktree` also writes `contract: pins: #<N>:` lines on stderr after the contract and sidecar are
+ * written (tests that pin files the scope changes, never a stop); see docs/orchestrate/contract.md「2-4 変えるファイルを固定している試験の知らせ（contract: pins:）」.
+ *
  * Config: one YAML or JSON file per Issue.
  *
  *   issue: 3477              # required
@@ -41,6 +44,7 @@
  * Usage:
  *   node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force]
  */
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -1248,6 +1252,58 @@ export function writeContract({ configFile, worktree = process.cwd(), out, force
 const USAGE =
   'Usage: node scripts/orchestrate/contract.mjs generate --config <file> [--worktree <dir>] [--out <file>] [--stdout] [--force]';
 
+export const SCOPE_PINS_SCRIPT = path.join(HERE, 'scope-pins.mjs');
+
+/**
+ * Run scope-pins.mjs in a child node; failures become one 「調べていない」 line.
+ *
+ * @param {Record<string, unknown>} config
+ * @param {{ worktree?: string, goal?: (() => string) | string, script?: string, timeoutMs?: number }} [options]
+ * @returns {string[]}
+ */
+export function runScopePinsChild(config, { worktree, goal = '', script = SCOPE_PINS_SCRIPT, timeoutMs = 10_000 } = {}) {
+  const at = `contract: pins: #${config.issue}:`;
+  const fail = (reason) => [`${at} 調べていない: ${reason}`];
+  let input;
+  try {
+    const goalText = typeof goal === 'function' ? goal() : goal;
+    input = JSON.stringify({ issue: config.issue, scope: config.scope, worktree, goal: goalText });
+  } catch {
+    return fail('引数を作れない');
+  }
+  let child;
+  try {
+    child = spawnSync(
+      process.execPath,
+      ['--max-old-space-size=512', script, input],
+      {
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+  } catch {
+    return fail('起動できない');
+  }
+  if (child.error) {
+    const code = child.error.code;
+    return fail(code === 'E2BIG' ? '引数が長い' : code === 'ETIMEDOUT' ? '時間切れ' : code === 'ENOBUFS' ? '出力が大きい' : '起動できない');
+  }
+  if (child.signal) return fail(`signal ${child.signal}`);
+  if (child.status !== 0) return fail(`終了コード ${child.status}`);
+  let lines;
+  try {
+    lines = JSON.parse(child.stdout);
+  } catch {
+    return fail('出力が JSON ではない');
+  }
+  if (!Array.isArray(lines) || lines.some((line) => typeof line !== 'string')) return fail('出力が字の配列ではない');
+  if (lines.some((line) => !line.startsWith(at))) return fail('行の頭が違う');
+  return lines;
+}
+
 function main(argv) {
   const [command, ...rest] = argv;
   if (command !== 'generate') {
@@ -1284,6 +1340,10 @@ function main(argv) {
     }
     // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output.
     if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
+    // #4985: report tests that pin files of the scope; stderr only, after the contract and sidecar are written.
+    for (const line of runScopePinsChild(config, { worktree: options.worktree, goal: () => renderGoal(config) })) {
+      console.error(line);
+    }
     return 0;
   } catch (error) {
     console.error(error.message);
