@@ -145,7 +145,7 @@ export function answerFromSendOperationRow(row: SendOperationRow): NextResponse 
  * Issue #4673 (design §2-4): the answer of a request whose key was not its own to take — another
  * body under it (409, not sent), the first one's answer (`replayed`), or the first one still in
  * flight past the wait (409, unknown). Nothing of the flow runs for it.
- * 3 つ目は、行を読めなかった警告に書く番号だけに使う。
+ * The operation key is only for the warning that the row could not be read.
  */
 export async function answerClaimedOperation(
   claim: Exclude<SendOperationClaim, { kind: 'first' } | { kind: 'untracked' }>,
