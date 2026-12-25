@@ -23,7 +23,7 @@ export const RELATED_FILES = [
   'tests/unit/rel/d.test.ts',
 ] as const;
 
-/** Row names: the number first; R and U1 say `先に赤`, N and L say `対照`. */
+/** Row names: the number first; R, U1 and U2 say `先に赤`, N and L say `対照`. */
 export const ENDINGS = {
   R1: 'R1（先に赤）: createVitest の約束が決着しない',
   R2: 'R2（先に赤）: getRelevantTestSpecifications の約束が決着しない',
@@ -38,7 +38,10 @@ export const ENDINGS = {
   R11: 'R11（先に赤）: 組が落ちて 1 と決めた後の exit(0)',
   R12: 'R12（先に赤）: 組が落ちて 1 と決めた後、聞き手が exitCode = 0',
   R13: 'R13（先に赤）: main が組の途中で投げ、2 と決めた後の exit(0)',
+  R14: 'R14（先に赤）: 決める前の process.exit(256)',
+  R15: 'R15（先に赤）: 組が落ちて 1 と決めた後、聞き手が exitCode = 256',
   U1: 'U1（先に赤）: 集めている途中の、拾われない例外',
+  U2: 'U2（先に赤）: 集めている途中の SIGTERM（vitest と同じ聞き手つき）',
   N1: 'N1（対照）: 4 組とも合格',
   N2: 'N2（対照）: 1 組が不合格、後から足した聞き手が呼ばれる',
   N3: 'N3（対照）: 組は exit 0 だが、報告に 1 ファイル足りない',
@@ -48,11 +51,12 @@ export const ENDINGS = {
   'N7-missing-base': 'N7（対照）: --base の値が無い',
   'N7-bad-ref': 'N7（対照）: 在りもしない ref',
   'N7-collect-throws': 'N7（対照）: 集める所が投げる',
-  N8: 'N8（対照）: 集めている途中の SIGTERM',
+  N8: 'N8（対照）: 集めている途中の SIGTERM（聞き手の無い時）',
   N9: 'N9（対照）: main が組の途中で投げ、そのまま終わる',
   'L1-listeners-removed': "L1（対照）: removeAllListeners('exit')",
   'L1-really-exit': 'L1（対照）: process.reallyExit(0)',
   'L1-symlink': 'L1（対照）: symlink 越しの絶対パス',
+  'L1-listener-exits': 'L1（対照）: 決めた 1 の後、前に並ぶ聞き手の中の process.exit(0)',
 } as const;
 
 export type Ending = keyof typeof ENDINGS;
@@ -119,9 +123,18 @@ export function endingOracle(row: TableRow): Observed {
     // Decided 2 after main threw midway, then something else called exit(0).
     case 'R13':
       return { exit: 2, reason: 'after', reasonLines: 1, decided: 2, ...fourCalls(true) };
+    // process.exit(256) is truncated to 0 at the OS: before deciding it ends as 2 with the before line.
+    case 'R14':
+      return { exit: 2, reason: 'before', reasonLines: 1, decided: null, ...noCalls(false) };
+    // Decided 1 and a listener set exitCode = 256 (also 0 at the OS): 1 stays with the after line.
+    case 'R15':
+      return { exit: 1, reason: 'after', reasonLines: 1, decided: 1, ...fourCalls(true) };
     // An uncaught exception keeps its 1 and gains one reason line.
     case 'U1':
       return { exit: 1, reason: 'before', reasonLines: 1, decided: null, ...noCalls(false) };
+    // With vitest's cleanup listener a SIGTERM sets exitCode 143 and exits: 143 stays with one before line.
+    case 'U2':
+      return { exit: 143, reason: 'before', reasonLines: 1, decided: null, ...noCalls(false) };
     // Controls: every normal ending keeps its old exit and output.
     case 'N1':
       return { exit: 0, reason: 'none', reasonLines: 0, decided: null, ...fourCalls(false) };
@@ -137,7 +150,8 @@ export function endingOracle(row: TableRow): Observed {
     case 'N7-bad-ref':
     case 'N7-collect-throws':
       return { exit: 2, reason: 'none', reasonLines: 0, decided: null, ...noCalls(false) };
-    // A signal stays the signal, with no reason line.
+    // With no signal listener a signal stays the signal and no reason line is written.
+    // Real vitest installs cleanup listeners, so its ending is U2 instead.
     case 'N8':
       return { exit: 'SIGTERM', reason: 'none', reasonLines: 0, decided: null, ...noCalls(false) };
     // main throws midway and ends as it did: 2, no reason line, the error printed.
@@ -148,6 +162,9 @@ export function endingOracle(row: TableRow): Observed {
     case 'L1-really-exit':
     case 'L1-symlink':
       return { exit: 0, reason: 'none', reasonLines: 0, decided: null, ...noCalls(false) };
+    // An earlier exit listener calls process.exit(0) after the decided 1: it cuts the watch, still 0.
+    case 'L1-listener-exits':
+      return { exit: 0, reason: 'none', reasonLines: 0, decided: null, ...fourCalls(true) };
     default:
       throw new Error(`unknown ending: ${String(ending)}`);
   }

@@ -228,6 +228,13 @@ function fakeNodeSource(ending: Ending): string {
     `    return 0;`,
     `  }`,
     `};`,
+    `// Waits for exitAfterFlush to set process.exitCode; does not count microtask turns.`,
+    `const afterDecided = async () => {`,
+    `  for (let i = 0; i < 1000 && process.exitCode === undefined; i++) await null;`,
+    `  if (process.exitCode === undefined) return; // no mark: the test says it missed its target`,
+    `  writeSync(2, MARK + '\\n');`,
+    `  process.exit(0);`,
+    `};`,
   ];
   const normal = normalApi();
   let body: string[];
@@ -302,12 +309,7 @@ function fakeNodeSource(ending: Ending): string {
     case 'R10':
       body = [
         `export async function createVitest() {`,
-        `  let late = Promise.resolve();`,
-        `  for (let i = 0; i < 30; i++) late = late.then(() => {});`,
-        `  late.then(() => {`,
-        `    writeSync(2, MARK + '\\n');`,
-        `    process.exit(0);`,
-        `  });`,
+        `  void afterDecided();`,
         `  throw new Error('no config');`,
         `}`,
       ];
@@ -322,12 +324,7 @@ function fakeNodeSource(ending: Ending): string {
         `  const chunk = typeof first === 'string' ? first : Buffer.isBuffer(first) ? first.toString('utf8') : '';`,
         `  if (!lateArmed && chunk.includes('result exit=1')) {`,
         `    lateArmed = true;`,
-        `    let late = Promise.resolve();`,
-        `    for (let i = 0; i < 30; i++) late = late.then(() => {});`,
-        `    late.then(() => {`,
-        `      writeSync(2, MARK + '\\n');`,
-        `      process.exit(0);`,
-        `    });`,
+        `    void afterDecided();`,
         `  }`,
         `  return result;`,
         `};`,
@@ -367,22 +364,49 @@ function fakeNodeSource(ending: Ending): string {
         `  const chunk = typeof first === 'string' ? first : Buffer.isBuffer(first) ? first.toString('utf8') : '';`,
         `  if (!lateArmed && chunk.includes('MAIN-THROWS-MIDWAY')) {`,
         `    lateArmed = true;`,
-        `    let late = Promise.resolve();`,
-        `    for (let i = 0; i < 30; i++) late = late.then(() => {});`,
-        `    late.then(() => {`,
-        `      writeSync(2, MARK + '\\n');`,
-        `      process.exit(0);`,
-        `    });`,
+        `    void afterDecided();`,
         `  }`,
         `  return result;`,
         `};`,
         ...normal,
       ];
       break;
+    case 'R14':
+      body = [`export async function createVitest() {`, `  process.exit(256);`, `}`];
+      break;
+    case 'R15':
+      body = [
+        `export async function createVitest() {`,
+        `  process.on('exit', () => {`,
+        `    writeSync(2, MARK + '\\n');`,
+        `    process.exitCode = 256;`,
+        `  });`,
+        `  return {`,
+        `    getRelevantTestSpecifications: async () => specs(),`,
+        `    close: async () => {},`,
+        `  };`,
+        `}`,
+      ];
+      break;
     case 'U1':
       body = [
         `export async function createVitest() {`,
         `  setImmediate(() => { throw new Error('UNCAUGHT-IN-COLLECT'); });`,
+        `  await never;`,
+        `}`,
+      ];
+      break;
+    case 'U2':
+      body = [
+        `export async function createVitest() {`,
+        `  // Same shape as vitest 4.1.2's Logger addCleanupListeners.`,
+        `  const onExit = (signal, n) => {`,
+        `    if (process.exitCode === undefined) process.exitCode = n !== undefined ? 128 + n : Number(signal);`,
+        `    setTimeout(() => process.exit(), 1);`,
+        `  };`,
+        `  process.once('SIGINT', onExit); process.once('SIGTERM', onExit); process.once('exit', onExit);`,
+        `  setTimeout(() => {}, 30_000);`,
+        `  process.kill(process.pid, 'SIGTERM');`,
         `  await never;`,
         `}`,
       ];
@@ -448,6 +472,20 @@ function fakeNodeSource(ending: Ending): string {
       break;
     case 'L1-really-exit':
       body = [`export async function createVitest() {`, `  process.reallyExit(0);`, `}`];
+      break;
+    case 'L1-listener-exits':
+      body = [
+        `export async function createVitest() {`,
+        `  process.on('exit', () => {`,
+        `    writeSync(2, MARK + '\\n');`,
+        `    process.exit(0);`,
+        `  });`,
+        `  return {`,
+        `    getRelevantTestSpecifications: async () => specs(),`,
+        `    close: async () => {},`,
+        `  };`,
+        `}`,
+      ];
       break;
     default:
       body = normal;
@@ -537,7 +575,7 @@ function fakeBinSource(): string {
     `  done();`,
     `  process.exit(0);`,
     `}`,
-    `if ((ending === 'N2' || ending === 'R11' || ending === 'R12') && files.includes(FAIL_FILE)) {`,
+    `if ((ending === 'N2' || ending === 'R11' || ending === 'R12' || ending === 'R15' || ending === 'L1-listener-exits') && files.includes(FAIL_FILE)) {`,
     `  writeReport('failed');`,
     `  done();`,
     `  process.exit(1);`,
@@ -566,11 +604,13 @@ const ORDER_ROWS: Partial<Record<Ending, string>> = {
   R11: `${LOG_PREFIX} result exit=1`,
   R12: `${LOG_PREFIX} result exit=1`,
   R13: 'MAIN-THROWS-MIDWAY',
+  R15: `${LOG_PREFIX} result exit=1`,
   N2: `${LOG_PREFIX} result exit=1`,
   N9: 'MAIN-THROWS-MIDWAY',
+  'L1-listener-exits': `${LOG_PREFIX} result exit=1`,
 };
 
-/** Rows whose fake always writes the mark; N2 and R12 are left to the returned `mark` (their late listener may not run). */
+/** Rows whose fake always writes the mark; N2, R12, R15 and L1-listener-exits are left to the returned `mark` (their listener may not run). */
 const MARK_REQUIRED = new Set<Ending>(['R7', 'R10', 'R11', 'R13', 'N9']);
 
 async function runEnding(ending: Ending): Promise<Observed> {
