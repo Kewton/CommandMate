@@ -292,7 +292,7 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
   };
   /** `k1` is the key of A's first send, `k2` the next different one. */
   const named = (list: readonly string[]) => {
-    const order = [...new Set(screen.keys.ofA)];
+    const order = [...new Set(screen.keys.ofA)].filter((key) => key !== NO_KEY);
     return list.map((key) => (order.includes(key) ? `k${order.indexOf(key) + 1}` : key));
   };
   const p: PendingMessage | undefined = screen.pending().find((cur) => cur.tempId === a);
@@ -373,11 +373,11 @@ function firstAnswer(row: UnknownAttemptRow): Result {
 async function runRow(table: TableRow): Promise<UnknownAttemptObservation> {
   const row = table as unknown as UnknownAttemptRow;
   const pressed = await play(row, 'press');
-  const { leftAfterEcho, leftAfterForeign, badKeys: _echoBadKeys, ...same } = await play(row, 'echo');
+  const { leftAfterEcho, leftAfterForeign, badKeys: badInEcho, ...same } = await play(row, 'echo');
   // The two plays are one story up to the answer; they part after it (a press, or an echo).
-  expect.soft(pressed.badKeys).toEqual([]);
-  expect(pressed).toMatchObject(same);
-  const { badKeys: _pressedBadKeys, ...observation } = pressed;
+  const { badKeys: badInPress, ...observation } = pressed;
+  expect.soft({ badInPress, badInEcho }).toEqual({ badInPress: [], badInEcho: [] });
+  expect(observation).toMatchObject(same);
   return { ...observation, leftAfterEcho, leftAfterForeign } as UnknownAttemptObservation;
 }
 
