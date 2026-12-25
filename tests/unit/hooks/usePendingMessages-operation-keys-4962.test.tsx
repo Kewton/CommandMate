@@ -113,6 +113,11 @@ interface Props {
   connectivity: PendingConnectivity;
 }
 
+type Told = {
+  onSent?: () => void | Promise<void>;
+  holdInFlightOnTimeout?: boolean;
+};
+
 /** What a send was called with: its text and a copy of its options. */
 interface SentCall {
   content: string;
@@ -127,7 +132,7 @@ const keyOf = (call: SentCall | undefined): string => {
 
 function open(
   start: PendingConnectivity = ONLINE,
-  told: { onSent?: () => void | Promise<void> } = {},
+  told: Told = {},
   TO: OptimisticSendOptions = { cliToolId: 'claude' },
 ) {
   const answers: Array<{ result: Answer; until?: Promise<void> }> = [];
@@ -159,7 +164,7 @@ function open(
       resendGraceMs: GRACE_MS,
       timeoutMs: CLOCK_MS,
       isOutcomeUnknown: isSendOutcomeUnknown,
-      holdInFlightOnTimeout: true,
+      holdInFlightOnTimeout: told.holdInFlightOnTimeout ?? true,
       isNotSent: (error) => error === PAGE_REFUSED,
       readRoleRefusal: readSendRoleRefusal,
       readTargetChanged: readSendTargetChanged,
@@ -200,8 +205,8 @@ function open(
       await tick();
       return id;
     },
-    press: async (id: string, result: Answer, confirmedResend = false) => {
-      answers.push({ result });
+    press: async (id: string, result?: Answer, confirmedResend = false) => {
+      if (result !== undefined) answers.push({ result });
       act(() => hook.result.current.retry(id, confirmedResend ? { confirmedResend } : undefined));
       await tick();
     },
@@ -220,6 +225,9 @@ const SEATS: ReadonlyArray<readonly [string, OptimisticSendOptions]> = [
 ];
 
 const HOOK = readFileSync(join(__dirname, '../../../src/hooks/usePendingMessages.ts'), 'utf8');
+const Q1_KEYS_SEEN = [[0, 0], [1, 0], [1, 1], [2, 0], [2, 1], [2, 2]] as const;
+const Q1_ANSWERS = ['created', 'not-sent', 'unknown', 'lost'] as const;
+const Q1_SCENES = ['same-page', 'reopened'] as const;
 
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
@@ -229,7 +237,7 @@ afterEach(() => {
 
 describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
   const TO = seatTo;
-  const openScreen = (start: PendingConnectivity = ONLINE, told: { onSent?: () => void | Promise<void> } = {}) => open(start, told, TO);
+  const openScreen = (start: PendingConnectivity = ONLINE, told: Told = {}) => open(start, told, TO);
   const resendOf = (firstKeys: string[]): OptimisticResendOf => ({
     key: 'draft-4962',
     text: TEXT,
@@ -341,6 +349,7 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     const screen = openScreen();
     const id = await screen.send(TEXT, 'lost');
     await screen.press(id, 'conflict', true);
+    expect.soft(screen.calls).toHaveLength(2);
     await tick(50);
     expect.soft(screen.ids()).toEqual([id]);
     expect.soft(screen.row(id)?.status).toBe('unknown');
@@ -452,6 +461,7 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     const screen = openScreen();
     await screen.render({ serverMessages: [row({ id: 'first', key: FIRST, archived })] });
     await screen.send(TEXT, 'not-sent', { ...TO, resendOf: resendOf([FIRST]) });
+    expect.soft(screen.calls).toHaveLength(1);
     await tick(50);
     expect.soft(screen.ids()).toEqual([]);
     expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(1);
@@ -643,6 +653,7 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     const screen = openScreen();
     const id = await screen.send(TEXT, 'lost');
     await screen.press(id, 'in-progress-replayed', true);
+    expect.soft(screen.calls).toHaveLength(2);
     await tick(50);
     expect.soft(screen.ids()).toEqual([id]);
     expect.soft(screen.row(id)?.status).toBe('unknown');
@@ -696,6 +707,139 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     await screen.render({ serverMessages: [row({ id: 'own', key: firstKey })] });
     await tick(50);
     expect.soft(screen.ids()).toEqual([]);
+  });
+
+  const Q1_CASES = Q1_KEYS_SEEN.flatMap(([keys, seen]) =>
+    Q1_ANSWERS.flatMap((answer) =>
+      Q1_SCENES.map((scene) => ({ keys, seen, answer, scene })),
+    ),
+  );
+
+  it.each(Q1_CASES)(
+    'Q1: $keys keys, $seen visible, resend $answer ($scene): only not-sent with every key seen ends it',
+    async ({ keys, seen, answer, scene }) => {
+      const screen = openScreen();
+      const ends = answer === 'not-sent' && keys > 0 && seen === keys;
+      if (scene === 'same-page') {
+        const firstIds: string[] = [];
+        const firstKeys: string[] = [];
+        for (let i = 0; i < keys; i += 1) {
+          firstIds.push(await screen.send(TEXT, 'lost'));
+          firstKeys.push(keyOf(screen.calls[i]));
+        }
+        const c = await screen.send(TEXT, answer, { ...TO, resendOf: resendOf(firstKeys) });
+        await screen.render({ serverMessages: firstKeys.slice(0, seen).map((key, i) => row({ id: `seen-${i}`, key })) });
+        await tick(50);
+        expect.soft(screen.calls).toHaveLength(keys + 1);
+        expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(ends ? 1 : 0);
+        if (ends) {
+          expect.soft(screen.onResendAnswered).toHaveBeenCalledWith('arrived');
+          expect.soft(screen.row(c)).toBeUndefined();
+        } else {
+          expect.soft(screen.row(c)?.status).toBe(answer === 'created' ? 'sending' : 'unknown');
+        }
+        for (let i = 0; i < keys; i += 1) {
+          const first = firstIds[i] ?? 'no row';
+          expect.soft(screen.row(first) === undefined).toBe(i < seen);
+          if (i >= seen) expect.soft(screen.row(first)?.status).toBe('unknown');
+        }
+      } else {
+        const constKeys = [FIRST, OTHER_KEY];
+        await screen.render({ serverMessages: constKeys.slice(0, seen).map((key, i) => row({ id: `seen-${i}`, key })) });
+        await tick(50);
+        const c = await screen.send(TEXT, answer, { ...TO, resendOf: resendOf(constKeys.slice(0, keys)) });
+        await tick(50);
+        expect.soft(screen.calls).toHaveLength(1);
+        expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(ends ? 1 : 0);
+        if (ends) {
+          expect.soft(screen.onResendAnswered).toHaveBeenCalledWith('arrived');
+          expect.soft(screen.row(c)).toBeUndefined();
+        } else {
+          expect.soft(screen.row(c)?.status).toBe(answer === 'created' ? 'sending' : 'unknown');
+        }
+      }
+    },
+  );
+
+  it.each([
+    ['replayed', 'arrived'],
+    ['replayed-archived', 'arrived-before-session'],
+  ] as const)('Q2: the key row before the %s answer ends the row, tells once and delivers once', async (answer, kind) => {
+    const screen = openScreen();
+    const id = await screen.send(TEXT, 'lost');
+    const key = keyOf(screen.calls[0]);
+    const heldAnswer = screen.hold(answer);
+    await screen.press(id, undefined, true);
+    expect.soft(screen.calls).toHaveLength(2);
+    await screen.render({ serverMessages: [row({ id: 'own', key })] });
+    await tick(50);
+    expect.soft(screen.ids()).toEqual([]);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
+    await heldAnswer.answer();
+    await tick(50);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(1);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledWith(kind);
+    expect.soft(screen.onDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('Q3: discarded while the resend answer is held tells nothing', async () => {
+    const screen = openScreen();
+    const id = await screen.send(TEXT, 'lost');
+    const heldAnswer = screen.hold('replayed');
+    await screen.press(id, undefined, true);
+    await screen.discard(id);
+    await heldAnswer.answer();
+    await tick(50);
+    expect.soft(screen.calls).toHaveLength(2);
+    expect.soft(screen.ids()).toEqual([]);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
+  });
+
+  it('Q4: discarded while the refetch after the replay waits tells nothing and delivers once', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const screen = openScreen(ONLINE, { onSent: () => gate });
+    const id = await screen.send(TEXT, 'lost');
+    await screen.press(id, 'replayed', true);
+    await screen.discard(id);
+    expect.soft(screen.ids()).toEqual([]);
+    await act(async () => { release(); });
+    await tick(50);
+    expect.soft(screen.calls).toHaveLength(2);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
+    expect.soft(screen.onDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('Q5: retried while the first created answer is held stays not-unknown; the replay tells once', async () => {
+    const screen = openScreen(ONLINE, { holdInFlightOnTimeout: false });
+    screen.hold('created');
+    const id = await screen.send(TEXT);
+    await oneClock();
+    expect.soft(screen.row(id)?.status).toBe('error');
+    await screen.press(id, 'not-sent');
+    expect.soft(screen.calls).toHaveLength(2);
+    expect.soft(screen.ids()).toEqual([id]);
+    expect.soft(screen.row(id)?.status).not.toBe('unknown');
+    expect.soft(screen.row(id)?.status).toBe('error');
+    await screen.press(id, 'replayed', true);
+    await tick(50);
+    expect.soft(screen.ids()).toEqual([]);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(1);
+  });
+
+  it('Q5: with resendOf([FIRST]) while the first answer is held, the FIRST row does not end the row', async () => {
+    const screen = openScreen(ONLINE, { holdInFlightOnTimeout: false });
+    screen.hold('created');
+    const id = await screen.send(TEXT, undefined, { ...TO, resendOf: resendOf([FIRST]) });
+    await oneClock();
+    expect.soft(screen.row(id)?.status).toBe('unknown');
+    await screen.press(id, 'not-sent', true);
+    expect.soft(screen.calls).toHaveLength(2);
+    expect.soft(screen.row(id)?.status).toBe('unknown');
+    await screen.render({ serverMessages: [row({ id: 'first', key: FIRST })] });
+    await tick(50);
+    expect.soft(screen.ids()).toEqual([id]);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
   });
 
   it('S1: computeReconciliation has no content, timestamp or instanceId identifier', () => {

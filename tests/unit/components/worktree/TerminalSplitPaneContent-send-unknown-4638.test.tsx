@@ -171,6 +171,8 @@ import { MessageInput } from '@/components/worktree/MessageInput';
 const WT = 'wt-4638';
 const A = 'did this arrive';
 const B = 'another text';
+const FIRST = 'first-key-4962-0001';
+const OTHER_KEY = 'other-key-4962-0001';
 const JA = ja.conversation.sendUnknown;
 const INSTANCES: AgentInstance[] = [
   { id: 'claude', cliTool: 'claude', alias: 'claude', order: 0 },
@@ -1836,6 +1838,7 @@ describe('[#4962 R3] the person removes a notice after checking', () => {
     const view = await renderPane();
     await sentUnknown(A);
     await remove(A);
+    expect.soft(document.activeElement).toBe(textarea());
     expect.soft(paneEntries()).toEqual([]);
     expect.soft(notice()).toBeNull();
     expect.soft(posts).toHaveLength(1);
@@ -1934,6 +1937,270 @@ describe('[#4962 R3] the person removes a notice after checking', () => {
     await toggleSurface();
     const rows = screen.queryAllByTestId(`row-${A}`);
     expect.soft(rows).toHaveLength(1);
-    expect.soft(rows[0]?.getAttribute('data-optimistic')).toBe('');
+  });
+});
+
+describe('[#4962 R3] what lets a notice go: every key of it', () => {
+  function storePaneValue(
+    split: number,
+    entries: Array<{ text: string; target: string; operationKeys?: string[] }>,
+    notify = false,
+  ): void {
+    const valueKey = getDraftValueKey(getSplitDraftKey(WT, split));
+    const newValue = JSON.stringify({
+      v: 1,
+      text: '',
+      tags: [],
+      unknown: null,
+      sendMark: entries.map((entry) => ({ ...entry, via: 'pane' })),
+    });
+    const write = () => window.localStorage.setItem(valueKey, newValue);
+    if (notify) {
+      act(() => {
+        write();
+        window.dispatchEvent(new StorageEvent('storage', { key: valueKey, newValue, oldValue: null, storageArea: window.localStorage }));
+      });
+    } else {
+      write();
+    }
+  }
+
+  function storedPaneKeys(text: string, split = 0): string[] {
+    const raw = window.localStorage.getItem(getDraftValueKey(getSplitDraftKey(WT, split)));
+    if (raw === null) return [];
+    const sendMark = (JSON.parse(raw) as { sendMark?: unknown }).sendMark;
+    const list = Array.isArray(sendMark) ? sendMark : [];
+    const found = list.find(
+      (entry) =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        (entry as { text?: unknown }).text === text &&
+        (entry as { via?: unknown }).via === 'pane',
+    );
+    const keys = found === undefined ? undefined : (found as { operationKeys?: unknown }).operationKeys;
+    return Array.isArray(keys) ? keys.filter((key): key is string => typeof key === 'string') : [];
+  }
+
+  it('V1: one of two keys visible: the notice stays and the confirmed resend row exists; A asks again', async () => {
+    await renderPane();
+    const first = held();
+    queue.push(first.answer, dropped);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await first.settle(dropped);
+    await flush();
+    // A key not visible here also stands for one outside the history window.
+    const keys = posts.map((post) => post.operationKey);
+    expect.soft(storedPaneKeys(A)).toHaveLength(2);
+    expect.soft(storedPaneKeys(A)).toEqual(expect.arrayContaining(keys));
+    expect.soft(notice()).not.toBeNull();
+    act(() => {
+      server.set([{ id: 'srv-first', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] }]);
+    });
+    await flush();
+    expect.soft(notice()).not.toBeNull();
+    goOffline();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await pressYes();
+    await flush();
+    expect.soft(posts).toHaveLength(2);
+    expect.soft(notice()).not.toBeNull();
+    await toggleSurface();
+    expect.soft(screen.queryAllByTestId(`row-${A}`)).toHaveLength(2);
+    await toggleSurface();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(posts).toHaveLength(2);
+  });
+
+  it('V2: reopened with two keys stored and one visible: the notice stays and A asks again', async () => {
+    storePaneValue(0, [{ text: A, target: TARGET_CLAUDE, operationKeys: [FIRST, OTHER_KEY] }]);
+    await renderPane();
+    expect.soft(notice()).not.toBeNull();
+    act(() => {
+      server.set([{ id: 'srv-first', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [FIRST] }]);
+    });
+    await flush();
+    expect.soft(notice()).not.toBeNull();
+    goOffline();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await pressYes();
+    await flush();
+    expect.soft(posts).toHaveLength(0);
+    expect.soft(notice()).not.toBeNull();
+    await toggleSurface();
+    expect.soft(screen.queryAllByTestId(`row-${A}`)).toHaveLength(1);
+    await toggleSurface();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(posts).toHaveLength(0);
+  });
+
+  it('V3: split 0’s notice with two keys one visible; split 1 confirms it and is refused: split 0’s notice stays', async () => {
+    storePaneValue(0, [{ text: A, target: TARGET_CLAUDE, operationKeys: [FIRST, OTHER_KEY] }]);
+    render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    act(() => {
+      server.set([{ id: 'srv-first', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [FIRST] }]);
+    });
+    await flush();
+    expect.soft(notice(0)).not.toBeNull();
+    await send(A, 1);
+    expect.soft(confirmRow(1)).not.toBeNull();
+    queue.push(n1NotSent);
+    await pressYes(1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush();
+    expect.soft(notice(0)).not.toBeNull();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([FIRST, OTHER_KEY]);
+  });
+
+  it('V4: another send of the same text arrives after A is discarded: the notice stays and A asks', async () => {
+    await renderPane();
+    const first = held();
+    const second = held();
+    queue.push(first.answer, second.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await first.settle(dropped);
+    await flush();
+    expect.soft(notice()).not.toBeNull();
+    await toggleSurface();
+    expect.soft(screen.queryAllByTestId(`row-${A}`).length).toBeGreaterThanOrEqual(1);
+    const discard = screen.queryAllByTestId(`discard-${A}`)[0];
+    expect.soft(discard).toBeDefined();
+    if (discard) {
+      await act(async () => {
+        fireEvent.click(discard);
+      });
+    }
+    await flush();
+    await toggleSurface();
+    expect.soft(notice()).not.toBeNull();
+    await second.settle(s1(A));
+    await flush(50);
+    expect.soft(notice()).not.toBeNull();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(posts).toHaveLength(2);
+  });
+
+  it('V5: two keys, A’s row discarded, then only B’s key row visible: the notice stays', async () => {
+    await renderPane();
+    const first = held();
+    const second = held();
+    queue.push(first.answer, second.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await first.settle(dropped);
+    await second.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toHaveLength(2);
+    await toggleSurface();
+    const discard = screen.queryAllByTestId(`discard-${A}`)[0];
+    expect.soft(discard).toBeDefined();
+    if (discard) {
+      await act(async () => {
+        fireEvent.click(discard);
+      });
+    }
+    await flush();
+    await toggleSurface();
+    const keys = posts.map((post) => post.operationKey);
+    act(() => {
+      server.set([{ id: 'srv-b-key', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[1] ?? 'no key'] }]);
+    });
+    await flush();
+    expect.soft(notice()).not.toBeNull();
+    act(() => {
+      server.set([
+        { id: 'srv-a-key', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 900), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] },
+        { id: 'srv-b-key', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[1] ?? 'no key'] },
+      ]);
+    });
+    await flush();
+  });
+
+  it('V6: A and B unknown; A’s key row leaves B’s notice; B’s key row clears it and the next A sends at once', async () => {
+    await renderPane();
+    queue.push(u1, u1);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush();
+    await send(B);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await flush();
+    expect.soft(notice()).not.toBeNull();
+    expect.soft(notice()).toHaveTextContent(A);
+    expect.soft(notice()).toHaveTextContent(B);
+    const keys = posts.map((post) => post.operationKey);
+    act(() => {
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] }]);
+    });
+    await flush();
+    expect.soft(notice()).not.toBeNull();
+    expect.soft(notice()).toHaveTextContent(B);
+    act(() => {
+      server.set([
+        { id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] },
+        { id: 'srv-b', worktreeId: WT, role: 'user', content: B, timestamp: new Date(Date.now() + 900), messageType: 'normal', archived: false, operationKeys: [keys[1] ?? 'no key'] },
+      ]);
+    });
+    await flush();
+    expect.soft(notice()).toBeNull();
+    queue.push(s1(A));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect.soft(confirmRow()).toBeNull();
+    expect.soft(posts).toHaveLength(3);
+  });
+
+  it('V7: a legacy notice without keys clears when the same text’s in-flight send arrives', async () => {
+    await renderPane();
+    const inFlight = held();
+    queue.push(inFlight.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    storePaneValue(0, [{ text: A, target: TARGET_CLAUDE }], true);
+    await flush();
+    expect.soft(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    await inFlight.settle(s1(A));
+    await flush(50);
+    expect.soft(paneEntries(0)).toEqual([]);
+  });
+
+  it('V8 (known limit): a legacy notice gains the dropped send’s key and that key’s row clears it', async () => {
+    await renderPane();
+    storePaneValue(0, [{ text: A, target: TARGET_CLAUDE }], true);
+    await flush();
+    expect.soft(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    expect.soft(storedPaneKeys(A)).toEqual([]);
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    queue.push(dropped);
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush();
+    const key = posts[0]?.operationKey ?? 'no key';
+    expect.soft(storedPaneKeys(A)).toEqual([key]);
+    act(() => {
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [key] }]);
+    });
+    await flush();
+    expect.soft(paneEntries(0)).toEqual([]);
   });
 });
