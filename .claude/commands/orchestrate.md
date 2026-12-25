@@ -1126,7 +1126,7 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 
 上記が通っても、マージは**どの PR もフル CI の完走を待つ**（merge-pr の既定。正本: ci-merge.md 6-2）。
 
-**merge-pr は既定でどの PR も全チェックの合格を待つ**（「CI が通れば」の run も同じ。`--last` は付けても同じ。全 `bucket` が `pass` か `skipping`・全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。正本: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
+**merge-pr は既定でどの PR も全チェックの合格を待つ**（「CI が通れば」の run も同じ。`--last` は付けても同じ。全 `bucket` が `pass`・全ジョブの登録も待つ・`pending` は待ち・`fail` / `cancel` はマージしない。正本: docs/orchestrate/ci-merge.md#6-2-ci-が通ればの許可と全チェックの合格）。
 
 **#4666 の前の例外（今は効かない、正本は ci-merge.md 6-2）:** 契約の `gates` が `unit-related` の PR は、CI の `Unit Tests` が `pass` になってからマージする。整理の契約（`lint`・`typecheck` だけ、2-4-3）も同じ。また、CI の `Build` のチェックも `pass` になってからマージする（`build=ok` の precheck があれば待たない）。
 
