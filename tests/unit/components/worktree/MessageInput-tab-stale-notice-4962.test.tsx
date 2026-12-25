@@ -89,6 +89,8 @@ interface PostRecord {
 }
 let postsLog: PostRecord[] = [];
 const posts = (): PostRecord[] => [...postsLog];
+let unknownAnswerCount = 0;
+let refuseValueWrites = false;
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -103,6 +105,10 @@ function installFetch(): void {
       const operationKey = typeof body.operationKey === 'string' ? body.operationKey : '';
       const instanceId = typeof body.instanceId === 'string' ? body.instanceId : null;
       postsLog.push({ content, operationKey, instanceId });
+      if (unknownAnswerCount > 0) {
+        unknownAnswerCount -= 1;
+        return jsonResponse(500, { error: 'submit could not be confirmed', sendOutcome: 'unknown' });
+      }
       return jsonResponse(201, {
         id: `srv-4962-${postsLog.length}`, worktreeId: WT, role: 'user', content,
         timestamp: new Date().toISOString(), messageType: 'normal',
@@ -294,10 +300,16 @@ function draftSnapshot(): unknown {
 beforeEach(() => {
   window.localStorage.clear();
   postsLog = [];
+  unknownAnswerCount = 0;
+  refuseValueWrites = false;
   installFetch();
   fetchStartPreviewMock.mockReset();
   fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
-  ledger = installDraftLedger({ drafts: [K], tabs: ['a', 'b'] });
+  ledger = installDraftLedger({
+    drafts: [K],
+    tabs: ['a', 'b'],
+    refuse: (key) => refuseValueWrites && key === getDraftValueKey(K),
+  });
 });
 
 afterEach(() => {
@@ -583,17 +595,21 @@ describe('[#4962 T8] value events: gone, unreadable and another draft', () => {
 
   it('T8-other another draft\'s value event: tab 2\'s pane notice is unchanged', async () => {
     seedPane(A, T1, A_KEYS);
+    seedPane(B, T1, [KEY_B]);
     mountTab('a', I1);
     const b = mountTab('b', I1);
-    const before = shown(b);
-    expect.soft(before).toEqual([A]);
+    expect.soft(shown(b)).toEqual([A, B]);
+    writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
+    ledger.dropQueue();
+    expect.soft(stored(T1)).toEqual([B]);
+    expect.soft(shown(b)).toEqual([A, B]);
     ledger.as('a', () => act(() => {
       writeSendUnknownMark(K_OTHER, { add: paneEntry(E, T1, [KEY_E]) });
     }));
     const delivered = await ledger.deliver();
     expect.soft(delivered.delivered).toBeGreaterThan(0);
-    expect.soft(shown(b)).toEqual(before);
-    expect.soft(readPaneUnknownMarks(K).map((entry) => entry.text)).toEqual([A]);
+    expect.soft(shown(b)).toEqual([A, B]);
+    expect.soft(stored(T1)).toEqual([B]);
   });
 });
 
@@ -685,5 +701,92 @@ describe('[#4962 T10] the judge\'s reproduction: three notices, one arrives', ()
     expect.soft(confirmRow(pair.b)).toBeNull();
     expect.soft(posts().length).toBe(1);
     expect.soft(posts()[0]?.content).toBe(B);
+  });
+});
+
+describe('[#4962 L1] a delayed event after tab 2 adds its own pane notice', () => {
+  it('L1 tab 1 removes A, tab 2 adds D, then the delayed event arrives: tab 2 shows B and D', async () => {
+    const pair = arrangeStandard();
+    writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
+    writeMark('b', { add: paneEntry(D, T1, [KEY_D]) });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(stored(T1)).toEqual([B, D]);
+    expect.soft(shown(pair.b)).toEqual([B, D]);
+  });
+});
+
+describe('[#4962 L2] a delayed event after tab 2 removes B', () => {
+  it('L2 tab 1 adds D, tab 2 removes B, then the delayed event arrives: tab 2 shows A and D; B sends without asking (1 POST)', async () => {
+    const pair = arrangeStandard();
+    addD();
+    expect.soft(clickRemove(pair.b, B)).toBe(true);
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(stored(T1)).toEqual([A, D]);
+    expect.soft(shown(pair.b)).toEqual([A, D]);
+    expect.soft(shown(pair.b)).not.toContain(B);
+    typeText(pair.b, B);
+    enterKey(pair.b);
+    await settle('b', 80);
+    expect.soft(confirmRow(pair.b)).toBeNull();
+    expect.soft(posts().length).toBe(1);
+    expect.soft(posts()[0]?.content).toBe(B);
+  });
+});
+
+describe('[#4962 U1] an awaited mark that could not be stored stays visible and asks', () => {
+  it('U1 a mark that could not be stored survives tab 1\'s event and asks before sending again (POST 0 more)', async () => {
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    refuseValueWrites = true;
+    unknownAnswerCount = 1;
+    typeText(b, AW);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(1);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    expect.soft(textarea(b).value).toBe(AW);
+    refuseValueWrites = false;
+    writeMark('a', { add: paneEntry(D, T2, [KEY_D]) });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    expect.soft(shown(b)).toEqual([]);
+    expect.soft(notice(b)).not.toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(confirmRow(b)).not.toBeNull();
+    expect.soft(posts().length).toBe(1);
+    expect.soft(textarea(b).value).toBe(AW);
+  });
+});
+
+describe('[#4962 U2] another text\'s awaited mark written by tab 1 does not replace the visible one', () => {
+  it('U2 tab 1 writes another text\'s awaited mark: tab 2\'s own mark stays and asks (POST 0 more)', async () => {
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    refuseValueWrites = true;
+    unknownAnswerCount = 1;
+    typeText(b, AW);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(1);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    refuseValueWrites = false;
+    writeMark('a', { set: { text: B, target: T1 } });
+    expect.soft(readSendUnknownMark(K)?.text).toBe(B);
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(readSendUnknownMark(K)?.text).toBe(B);
+    expect.soft(shown(b)).toEqual([]);
+    expect.soft(notice(b)).not.toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(confirmRow(b)).not.toBeNull();
+    expect.soft(posts().length).toBe(1);
+    expect.soft(textarea(b).value).toBe(AW);
   });
 });
