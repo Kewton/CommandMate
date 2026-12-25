@@ -470,6 +470,7 @@ describe('[#4962 T5] tab 2 writes nothing for the event; draft text, marks and e
 describe('[#4962 T6] confirming resend × arrived', () => {
   it('T6 confirming resend × arrived: the question stays up, A stays visible; [Send again] sends once', async () => {
     const pair = arrangeStandard('confirming');
+    await settle('b', 80);
     expect.soft(confirmRow(pair.b)).not.toBeNull();
     expect.soft(posts().length).toBe(0);
     writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
@@ -487,6 +488,7 @@ describe('[#4962 T6] confirming resend × arrived', () => {
 describe('[#4962 T6b] confirming resend × arrived, Enter again while the question is up', () => {
   it('T6b Enter again while the question is up: the question stays up and nothing is sent (POST 0); [Send again] sends once', async () => {
     const pair = arrangeStandard('confirming');
+    await settle('b', 80);
     expect.soft(confirmRow(pair.b)).not.toBeNull();
     expect.soft(posts().length).toBe(0);
     writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
