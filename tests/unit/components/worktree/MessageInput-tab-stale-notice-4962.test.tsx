@@ -10,11 +10,11 @@
  * @vitest-environment jsdom
  */
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, within, type RenderResult } from '@testing-library/react';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { MessageInput } from '@/components/worktree/MessageInput';
+import { MessageInput, type MessageInputProps } from '@/components/worktree/MessageInput';
 import { mockCommandGroups } from '@tests/helpers/message-input-test-utils';
 import {
   getDraftValueKey,
@@ -121,10 +121,16 @@ function installFetch(): void {
 
 let ledger: DraftLedger;
 
+type OptimisticSend = NonNullable<MessageInputProps['onOptimisticSend']>;
+
 interface BoxProps {
   instanceId: string;
+  paneUnknownMarks?: boolean;
+  onOptimisticSend?: OptimisticSend;
 }
-function Composer({ instanceId }: BoxProps) {
+type BoxOptions = Omit<Partial<BoxProps>, 'instanceId'>;
+
+function Composer({ instanceId, paneUnknownMarks = true, onOptimisticSend }: BoxProps) {
   return (
     <MessageInput
       worktreeId={WT}
@@ -133,7 +139,8 @@ function Composer({ instanceId }: BoxProps) {
       splitIndex={0}
       isSessionRunning
       onMessageSent={vi.fn()}
-      paneUnknownMarks
+      paneUnknownMarks={paneUnknownMarks}
+      onOptimisticSend={onOptimisticSend}
     />
   );
 }
@@ -177,14 +184,14 @@ function writeMark(tab: Tab, change: SendMarkChange): void {
   }));
 }
 
-function mountTab(name: Tab, instanceId = I1): TabView {
-  const props = { instanceId };
+function mountTab(name: Tab, instanceId = I1, options: BoxOptions = {}): TabView {
+  const props: BoxProps = { instanceId, ...options };
   const view = ledger.as(name, () => render(<Composer {...props} />));
   return { name, view, props };
 }
 
-function rerenderTab(tab: TabView, instanceId: string): void {
-  tab.props = { ...tab.props, instanceId };
+function rerenderTab(tab: TabView, instanceId: string, options: BoxOptions = {}): void {
+  tab.props = { ...tab.props, instanceId, ...options };
   ledger.as(tab.name, () => tab.view.rerender(<Composer {...tab.props} />));
 }
 
@@ -869,5 +876,293 @@ describe('[#4962 U2] another text\'s awaited mark written by tab 1 does not repl
     expect.soft(confirmRow(b)).not.toBeNull();
     expect.soft(posts().length).toBe(1);
     expect.soft(textarea(b).value).toBe(AW);
+  });
+});
+
+type QKind = 'own' | 'split' | 'awaited';
+type GroupShape = '待' | '渡';
+type GroupEvent =
+  | 'none' | 'b-arrives' | 'b-stops' | 'b-unknown' | 'to-chat'
+  | 'other-tab' | 'no' | 'target-back' | 'edit-back' | 'remove';
+type Expectation = '問' | '送' | '—';
+
+const Q_KINDS: readonly QKind[] = ['own', 'split', 'awaited'];
+const GROUP_SHAPES: readonly GroupShape[] = ['待', '渡'];
+const GROUP_EVENTS: readonly GroupEvent[] = [
+  'none', 'b-arrives', 'b-stops', 'b-unknown', 'to-chat',
+  'other-tab', 'no', 'target-back', 'edit-back', 'remove',
+];
+const EXPECTED_TABLE: Record<GroupEvent, Record<QKind, Expectation>> = {
+  none: { own: '問', split: '問', awaited: '問' },
+  'b-arrives': { own: '問', split: '問', awaited: '送' },
+  'b-stops': { own: '問', split: '問', awaited: '問' },
+  'b-unknown': { own: '問', split: '問', awaited: '送' },
+  'to-chat': { own: '送', split: '送', awaited: '問' },
+  'other-tab': { own: '問', split: '問', awaited: '問' },
+  no: { own: '問', split: '問', awaited: '問' },
+  'target-back': { own: '問', split: '問', awaited: '問' },
+  'edit-back': { own: '問', split: '問', awaited: '問' },
+  remove: { own: '送', split: '—', awaited: '—' },
+};
+
+function isExcludedGroup(q: QKind, shape: GroupShape, event: GroupEvent): boolean {
+  if (event === 'b-unknown' && shape === '渡') return true;
+  return event === 'remove' && (q === 'split' || q === 'awaited');
+}
+
+interface Group {
+  q: QKind;
+  shape: GroupShape;
+  event: GroupEvent;
+  name: string;
+  expected: '問' | '送';
+}
+const ALL_GROUPS = Q_KINDS.flatMap((q) => GROUP_SHAPES.flatMap((shape) => GROUP_EVENTS.map((event) => ({
+  q, shape, event, name: `${q} × ${shape} × ${event}`, expected: EXPECTED_TABLE[event][q],
+}))));
+const EXCLUDED_NAMES = ALL_GROUPS.filter((g) => isExcludedGroup(g.q, g.shape, g.event)).map((g) => g.name);
+const GROUPS: Group[] = ALL_GROUPS.flatMap((g) => (
+  isExcludedGroup(g.q, g.shape, g.event) || g.expected === '—'
+    ? []
+    : [{ q: g.q, shape: g.shape, event: g.event, name: g.name, expected: g.expected }]
+));
+
+let currentShape: GroupShape = '待';
+let optimisticLog: Array<{ content: string; cliToolId: string; instanceId?: string }> = [];
+
+function recordOptimisticSend(content: string, options: Parameters<OptimisticSend>[1]): void {
+  optimisticLog.push({
+    content,
+    cliToolId: options.cliToolId,
+    ...(options.instanceId !== undefined ? { instanceId: options.instanceId } : {}),
+  });
+}
+
+function sentCount(): number {
+  return currentShape === '待' ? posts().length : optimisticLog.length;
+}
+
+function sentRecords(): Array<{ content: string; target: string }> {
+  if (currentShape === '待') {
+    return posts().map((post) => ({
+      content: post.content,
+      target: sendUnknownMarkTarget(WT, post.instanceId ?? 'claude'),
+    }));
+  }
+  return optimisticLog.map((sent) => ({
+    content: sent.content,
+    target: sendUnknownMarkTarget(WT, sent.instanceId ?? sent.cliToolId),
+  }));
+}
+
+function writeMarkOther(tab: Tab, change: SendMarkChange): void {
+  ledger.as(tab, () => act(() => {
+    writeSendUnknownMark(K_OTHER, change);
+  }));
+}
+
+function storedOther(target: string): string[] {
+  return readPaneUnknownMarks(K_OTHER)
+    .filter((entry) => entry.target === target)
+    .map((entry) => entry.text);
+}
+
+function askShown(tab: TabView): boolean {
+  const q = within(tab.view.container);
+  return (
+    q.queryByTestId('message-input-send-unknown') !== null &&
+    q.queryByTestId('message-input-resend-confirm') !== null &&
+    q.queryByTestId('message-input-resend-confirm-yes') !== null &&
+    q.queryByTestId('message-input-resend-confirm-no') !== null
+  );
+}
+
+function noticeShowsA(tab: TabView): boolean {
+  if (shown(tab).includes(A)) return true;
+  const q = within(tab.view.container);
+  const field = q.queryByTestId('message-input-textarea');
+  const value = field instanceof HTMLTextAreaElement ? field.value : null;
+  return (
+    value === A &&
+    q.queryByTestId('message-input-send-unknown') !== null &&
+    shown(tab).length === 0
+  );
+}
+
+function seedQuestion(q: QKind): void {
+  if (q === 'own') {
+    seedPane(A, T1, A_KEYS);
+    return;
+  }
+  if (q === 'split') {
+    writeMarkOther('a', { add: paneEntry(A, T1, A_KEYS) });
+    ledger.dropQueue();
+    return;
+  }
+  writeMark('a', { set: { text: A, target: T1 } });
+  ledger.dropQueue();
+}
+
+interface GroupRecord {
+  name: string;
+  noticeShowsA: boolean;
+  askShown: boolean;
+  sentIncrease: number;
+}
+const groupRecords: GroupRecord[] = [];
+
+async function applyBSendEvent(tab: TabView, q: QKind, event: GroupEvent): Promise<void> {
+  if (event === 'b-arrives') {
+    typeText(tab, B);
+    enterKey(tab);
+    await settle('b', 80);
+    expect.soft(sentCount()).toBe(1);
+    expect.soft(sentRecords()[0]?.content).toBe(B);
+    return;
+  }
+  if (event === 'b-stops') {
+    fetchStartPreviewMock.mockResolvedValueOnce(null);
+    typeText(tab, B);
+    enterKey(tab);
+    await settle('b', 80);
+    expect.soft(fetchStartPreviewMock.mock.calls.length).toBeGreaterThan(0);
+    expect.soft(sentCount()).toBe(0);
+    return;
+  }
+  unknownAnswerCount = 1;
+  typeText(tab, B);
+  enterKey(tab);
+  await settle('b', 80);
+  expect.soft(sentCount()).toBe(1);
+  expect.soft(sentRecords()[0]?.content).toBe(B);
+  expect.soft(readSendUnknownMark(K)).toEqual({ text: B, target: T1 });
+  if (q === 'awaited') {
+    expect.soft(readDraft(K).sendEntries).toEqual([{ text: B, target: T1 }]);
+  }
+}
+
+async function applyOtherEvent(tab: TabView, q: QKind, event: GroupEvent): Promise<void> {
+  if (event === 'to-chat') {
+    rerenderTab(tab, I1, { paneUnknownMarks: false });
+    expect.soft(shown(tab)).toEqual([]);
+    return;
+  }
+  if (event === 'other-tab') {
+    if (q === 'own') {
+      writeMark('a', { dismiss: paneEntry(A, T1, A_KEYS) });
+      const delivered = await ledger.deliver();
+      expect.soft(delivered.delivered).toBeGreaterThan(0);
+      expect.soft(stored(T1)).toEqual([]);
+      return;
+    }
+    if (q === 'split') {
+      writeMarkOther('a', { dismiss: paneEntry(A, T1, A_KEYS) });
+      await ledger.deliver();
+      expect.soft(storedOther(T1)).toEqual([]);
+      return;
+    }
+    writeMark('a', { set: null });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    return;
+  }
+  if (event === 'no') {
+    expect.soft(pressNo(tab)).toBe(true);
+    expect.soft(askShown(tab)).toBe(false);
+    return;
+  }
+  if (event === 'target-back') {
+    rerenderTab(tab, I2);
+    expect.soft(askShown(tab)).toBe(false);
+    rerenderTab(tab, I1);
+    return;
+  }
+  if (event === 'edit-back') {
+    typeText(tab, B);
+    expect.soft(sentCount()).toBe(0);
+    typeText(tab, A);
+    return;
+  }
+  if (event === 'remove') {
+    expect.soft(clickRemove(tab, A)).toBe(true);
+    expect.soft(stored(T1)).toEqual([]);
+  }
+}
+
+async function applyGroupEvent(tab: TabView, group: Group): Promise<void> {
+  if (group.event === 'b-arrives' || group.event === 'b-stops' || group.event === 'b-unknown') {
+    await applyBSendEvent(tab, group.q, group.event);
+    return;
+  }
+  await applyOtherEvent(tab, group.q, group.event);
+}
+
+describe('[#4962 T11] 問いを開いたまま起きる事の組（Q × 形 × 起きる事）', () => {
+  beforeAll(() => {
+    groupRecords.length = 0;
+  });
+
+  it('T11-groups: 3 軸の直積 60 組から 7 組を除いた 53 組と、除いた 7 組の名', () => {
+    const expectedExcluded = [
+      'awaited × 待 × remove',
+      'awaited × 渡 × b-unknown',
+      'awaited × 渡 × remove',
+      'own × 渡 × b-unknown',
+      'split × 待 × remove',
+      'split × 渡 × b-unknown',
+      'split × 渡 × remove',
+    ];
+    expect.soft(ALL_GROUPS.length).toBe(60);
+    expect.soft(GROUPS.length).toBe(53);
+    expect.soft(EXCLUDED_NAMES.length).toBe(7);
+    expect.soft([...EXCLUDED_NAMES].sort()).toEqual(expectedExcluded);
+    expect.soft(ALL_GROUPS.every((g) => typeof EXPECTED_TABLE[g.event][g.q] === 'string')).toBe(true);
+  });
+
+  it.each(GROUPS.map((group) => [group.name, group] as const))(
+    'T11 %s: 起きた事の後の A の Enter は表のとおり（問 = 見えて送信 0、送 = 見えず A 1 回）',
+    async (_name, group) => {
+      currentShape = group.shape;
+      optimisticLog = [];
+      seedQuestion(group.q);
+      const options: BoxOptions = group.shape === '渡' ? { onOptimisticSend: recordOptimisticSend } : {};
+      const tab = mountTab('b', I1, options);
+      typeText(tab, A);
+      enterKey(tab);
+      await settle('b', 80);
+      expect.soft(askShown(tab)).toBe(true);
+      expect.soft(sentCount()).toBe(0);
+      await applyGroupEvent(tab, group);
+      typeText(tab, A);
+      const beforeNotice = noticeShowsA(tab);
+      const beforeCount = sentCount();
+      enterKey(tab);
+      await settle('b', 80);
+      const sentIncrease = sentCount() - beforeCount;
+      const askAfter = askShown(tab);
+      if (group.expected === '問') {
+        expect.soft(askAfter).toBe(true);
+        expect.soft(sentIncrease).toBe(0);
+        expect.soft(pressYes(tab)).toBe(true);
+        await settle('b', 80);
+        const aSends = sentRecords().filter((sent) => sent.content === A);
+        expect.soft(aSends.length).toBe(1);
+        expect.soft(aSends[0]?.target).toBe(T1);
+        expect.soft(askShown(tab)).toBe(false);
+      } else {
+        expect.soft(askAfter).toBe(false);
+        expect.soft(sentIncrease).toBe(1);
+        expect.soft(sentRecords().at(-1)?.content).toBe(A);
+      }
+      groupRecords.push({ name: group.name, noticeShowsA: beforeNotice, askShown: askAfter, sentIncrease });
+    },
+  );
+
+  it('T11-summary: 控え 53 組、「見えずに送信 0」「直前に見えていて送信 1 以上」「問いが見えていて送信 1 以上」が 0 組', () => {
+    expect.soft(groupRecords.length).toBe(53);
+    expect.soft(groupRecords.filter((r) => !r.askShown && r.sentIncrease === 0).map((r) => r.name)).toEqual([]);
+    expect.soft(groupRecords.filter((r) => r.noticeShowsA && r.sentIncrease >= 1).map((r) => r.name)).toEqual([]);
+    expect.soft(groupRecords.filter((r) => r.askShown && r.sentIncrease >= 1).map((r) => r.name)).toEqual([]);
   });
 });
