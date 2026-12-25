@@ -189,6 +189,11 @@ const EXCLUDED: readonly {
     reason: 'Aggregates the twelve CI shards into one required check. The `unit` gate is unsharded, so there is nothing to aggregate.',
   },
   {
+    match: { key: 'test-unit › Require the tools the tests skip without' },
+    reason:
+      'Checks that the CI image has lsof and tmux (Issue #4926). On a local machine without them the tests that need them skip themselves; this makes a CI image without them red instead of silently short of tests.',
+  },
+  {
     match: { key: 'test-e2e-result › Require every shard to pass' },
     reason: 'Aggregates the two CI E2E shards into the one required check `E2E Tests` (Issue #4308). E2E is not a local gate, so there is nothing to aggregate.',
   },

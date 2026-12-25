@@ -21,6 +21,7 @@ import {
   classifyCheckRuns,
   DEFAULT_REQUIRED_CHECKS,
   GITHUB_ACTIONS_APP_ID,
+  main,
 } from '../../../../scripts/check-release-ci.mjs';
 
 const SCRIPT = resolve(__dirname, '../../../../scripts/check-release-ci.mjs');
@@ -131,5 +132,79 @@ describe('check-release-ci (Issue #3111)', () => {
     const r = spawnSync(process.execPath, [SCRIPT, '--repo', REPO], { encoding: 'utf8' });
     expect(r.status).toBe(2);
     expect(r.stdout).toContain('::error::');
+  });
+});
+
+/**
+ * [Issue #4926] A green aggregate does not say that every shard ran: one cancelled before it got a
+ * runner can leave it green. The names and the answers are written by hand from that rule, not read
+ * from the script or from merge-pr's list.
+ */
+describe('every shard must have passed, not only the aggregate (Issue #4926)', () => {
+  const SHARDS = [
+    ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => `Unit Tests (shard ${n}/12)`),
+    ...[1, 2, 3].map((n) => `E2E Tests (shard ${n}/3)`),
+  ];
+  const done = (name: string, conclusion: string, id = 1): Run => ({ id, name, status: 'completed', conclusion });
+  // The arguments publish.yml passes: its `--checks` names the aggregates only.
+  const ARGS = ['--repo', REPO, '--sha', SHA, '--checks', 'Unit Tests,Build', '--timeout-minutes', '1', '--interval-seconds', '30'];
+
+  /** The CLI's `main` over a green CI in which `odd` says what the named check's runs are. */
+  async function release(odd: Record<string, Run[]>, args = ARGS) {
+    const { runGh, calls } = fakeGh((name) => odd[name] ?? [ok(name)]);
+    const out: string[] = [];
+    const code = await main(args, { runGh, ...fakeClock(), log: (line) => out.push(line) });
+    const asked = calls.map((call) => new URL(`https://x/${call[1]}`).searchParams.get('check_name'));
+    return { code, out: out.join('\n'), asked };
+  }
+
+  it('publishes when the aggregates and all fifteen shards passed, having asked for each', async () => {
+    const { code, asked } = await release({});
+    expect(code).toBe(0);
+    expect(asked).toEqual(['Unit Tests', 'Build', ...SHARDS]);
+  });
+
+  it('reads the shards when --checks is not given too', async () => {
+    const { code, asked } = await release({ 'Unit Tests (shard 5/12)': [done('Unit Tests (shard 5/12)', 'cancelled')] }, ARGS.slice(0, 4));
+    expect(code).toBe(1);
+    expect(asked).toEqual(['Unit Tests', 'Build', ...SHARDS]);
+  });
+
+  it.each(SHARDS)('does not publish when %s was cancelled under a green aggregate', async (shard) => {
+    const { code, out } = await release({ [shard]: [done(shard, 'cancelled')] });
+    expect(code).toBe(1);
+    expect(out).toContain(`${shard} conclusion=cancelled`);
+  });
+
+  const SHARD = 'Unit Tests (shard 7/12)';
+  it.each([
+    { what: 'skipped', runs: [done(SHARD, 'skipped')], code: 1, says: 'conclusion=skipped' },
+    { what: 'neutral', runs: [done(SHARD, 'neutral')], code: 1, says: 'conclusion=neutral' },
+    { what: 'failed', runs: [done(SHARD, 'failure')], code: 1, says: 'conclusion=failure' },
+    { what: 'timed out', runs: [done(SHARD, 'timed_out')], code: 1, says: 'conclusion=timed_out' },
+    { what: 'not there', runs: [], code: 1, says: 'no check run found' },
+    { what: 'still running at the deadline', runs: [{ id: 1, name: SHARD, status: 'in_progress', conclusion: null }], code: 1, says: 'status=in_progress' },
+    { what: 'cancelled, then re-run to success', runs: [done(SHARD, 'cancelled', 1), done(SHARD, 'success', 2)], code: 0, says: 'CI passed' },
+    { what: 'passed, then re-run and cancelled', runs: [done(SHARD, 'success', 1), done(SHARD, 'cancelled', 2)], code: 1, says: 'conclusion=cancelled' },
+    { what: 're-run to success, the latest listed first', runs: [done(SHARD, 'success', 2), done(SHARD, 'cancelled', 1)], code: 0, says: 'CI passed' },
+  ])('a shard that is $what: exit $code', async ({ runs, code, says }) => {
+    const verdict = await release({ [SHARD]: runs });
+    expect(verdict.code).toBe(code);
+    expect(verdict.out).toContain(says);
+  });
+
+  it('waits for a shard still running, and publishes once it passed', async () => {
+    let looks = 0;
+    const { runGh } = fakeGh((name) =>
+      name === SHARD && ++looks === 1 ? [{ id: 1, name, status: 'in_progress', conclusion: null }] : [ok(name)]
+    );
+    expect(await main(ARGS, { runGh, ...fakeClock(), log: () => {} })).toBe(0);
+    expect(looks).toBe(2);
+  });
+
+  it('does not ask for the shards while an aggregate is undecided', async () => {
+    const { code, asked } = await release({ 'Unit Tests': [{ id: 1, name: 'Unit Tests', status: 'in_progress', conclusion: null }] });
+    expect(code).toBe(1);
+    expect(new Set(asked)).toEqual(new Set(['Unit Tests', 'Build']));
   });
 });

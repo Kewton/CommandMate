@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { appendRecord, readRecords, summarize } from '../../../../scripts/orchestrate/run-log.mjs';
 import { LAST_REQUIRED_CHECKS, judgeChecks, judgedByUnitRelated, main, parseArgs, runIdsOf, squashSubject, validate } from '../../../../scripts/orchestrate/merge-pr.mjs';
+import { bucketOf, judgeTrain } from '../../../../scripts/orchestrate/merge-train.mjs';
 import { workHeads } from '../../../../scripts/orchestrate/pr-common.mjs';
 import { DEVELOP, HEAD_A, HEAD_B, HEAD_M, type Check, fakeGit, jobWithFailedStep, openPr } from './pr-fake';
 
@@ -141,10 +142,24 @@ describe('judgeChecks (6-3)', () => {
     expect(judgeChecks([pending('Build')], { ...need, needBuild: false }).state).toBe('ok');
   });
 
-  it('waits for every check of the last PR, skipping counts as settled', () => {
+  it('waits for every check of the last PR, and a skipped one is a failure, not a settled one (#4926)', () => {
     const checks = [pass('Build'), { name: 'E2E', bucket: 'skipping' }, pending('Integration Tests')];
-    expect(judgeChecks(checks, { ...need, last: true }).waiting).toEqual(['Integration Tests']);
-    expect(judgeChecks([pass('Build'), { name: 'E2E', bucket: 'skipping' }], { ...need, last: true }).state).toBe('ok');
+    expect(judgeChecks([pass('Build'), pending('Integration Tests')], { ...need, last: true }).waiting).toEqual(['Integration Tests']);
+    expect(judgeChecks(checks, { ...need, last: true })).toMatchObject({ state: 'fail', failed: [{ name: 'E2E' }], waiting: [] });
+    expect(judgeChecks([pass('Build'), { name: 'E2E', bucket: 'skipping' }], { ...need, last: true }).state).toBe('fail');
+  });
+
+  it('the train reads a skip the same way: red, and nothing left for a re-run to change (#4926)', () => {
+    const run = { id: 1, attempt: 1, checkSuiteId: 1, status: 'completed' };
+    const evidence = (jobs: Check[], others: Check[] = []) => ({ run, jobs, others, statuses: [] });
+    const train = (jobs: Check[], others: Check[] = []) => judgeTrain(evidence(jobs, others), { required: LAST_REQUIRED_CHECKS });
+    expect(train(fullCi())).toMatchObject({ state: 'ok', failed: [], ownFailed: [] });
+    expect(train(fullCi({ Lint: 'skipping' }))).toMatchObject({ state: 'fail', failed: [{ name: 'Lint' }], ownFailed: [] });
+    expect(train(fullCi({ Lint: 'skipping', Build: 'fail' }))).toMatchObject({ state: 'fail', ownFailed: [] });
+    // `neutral` of another check suite is `skipping` too (bucketOf).
+    const neutral = { name: 'Other', bucket: bucketOf({ status: 'completed', conclusion: 'neutral' }) };
+    expect(train(fullCi(), [neutral])).toMatchObject({ state: 'fail', failed: [{ name: 'Other' }], ownFailed: [] });
+    expect(train(fullCi({ Build: 'fail' }))).toMatchObject({ state: 'fail', ownFailed: [{ name: 'Build' }] });
   });
 
   it('treats no checks yet as pending', () => {
@@ -572,11 +587,31 @@ describe('main: merges once', () => {
       expect(fake.ghCalls('pr merge')).toHaveLength(0);
     });
 
-    it('with --last, passing means pass or skipping, and a job CI skipped does not hold it', () => {
+    it('with --last, passing means pass alone, and a job CI skipped is not merged past (#4926)', () => {
       recordReady(HEAD_A, FULL);
-      const fake = fakeGit({ prs: [openPr()], checks: [fullCi({ 'E2E Tests': 'skipping' })] });
-      expect(runMain(fake, '--last').code).toBe(0);
-      expect(fake.ghCalls('pr merge')).toHaveLength(1);
+      const fake = fakeGit({
+        prs: [openPr()],
+        checks: [fullCi({ 'E2E Tests': 'skipping' })],
+        runJobs: { '555': [jobWithFailedStep(1, 'E2E Tests', 'Install dependencies')] },
+      });
+      const { code, err } = runMain(fake, '--last');
+      expect(code).toBe(1);
+      expect(fake.ghCalls('pr merge')).toHaveLength(0);
+      expect(err).toContain('skip は合格に数えない: E2E Tests');
+      // A re-run would skip it again: none is sent, though this job's red step is one that is re-run (#4974),
+      // so only the look at the skipped check holds it back.
+      expect(fake.ghCalls('run rerun')).toHaveLength(0);
+      expect(stages()).toContain('ci=fail');
+    });
+
+    it('a skipped check beside a failed one stops the run too, without the re-run (#4926)', () => {
+      recordReady(HEAD_A, FULL);
+      const fake = fakeGit({ prs: [openPr()], checks: [fullCi({ Lint: 'fail', 'Unit Tests (shard 4/12)': 'skipping' })] });
+      const { code, err } = runMain(fake);
+      expect(code).toBe(1);
+      expect(err).toContain('skip は合格に数えない: Unit Tests (shard 4/12)');
+      expect(fake.ghCalls('run rerun')).toHaveLength(0);
+      expect(fake.ghCalls('pr merge')).toHaveLength(0);
     });
 
     it('with --last, a required check that is not registered yet is waited for: all registered and green is not enough', () => {
@@ -601,11 +636,21 @@ describe('main: merges once', () => {
       }
     });
 
-    it('with --last, merges once the required checks have registered and settled, a skipped one included', () => {
+    it('with --last, does not merge when a required check settles as skipped (#4926)', () => {
       recordReady(HEAD_A, FULL);
       const fake = fakeGit({
         prs: [openPr()],
         checks: [[pass('Lint')], fullCi({ Build: 'pending', 'Unit Tests': 'pending' }), fullCi({ 'Unit Tests': 'skipping' })],
+      });
+      expect(runMain(fake, '--last').code).toBe(1);
+      expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    });
+
+    it('with --last, merges once the required checks have registered and passed', () => {
+      recordReady(HEAD_A, FULL);
+      const fake = fakeGit({
+        prs: [openPr()],
+        checks: [[pass('Lint')], fullCi({ Build: 'pending', 'Unit Tests': 'pending' }), fullCi()],
       });
       expect(runMain(fake, '--last').code).toBe(0);
       expect(fake.ghCalls('pr merge')).toHaveLength(1);

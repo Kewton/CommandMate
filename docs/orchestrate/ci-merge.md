@@ -232,7 +232,7 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
 
 ## 6-2 「CI が通れば」の許可と全チェックの合格
 
-**`merge-pr.mjs` は既定で CI の全チェックの合格を待つ**（11-29 の人の決定、#4666。下の決定 89aee71f と「`--last` を付ける」規則を置き換える）。1 本の呼び出しも `--queue` のどの entry も同じで、`LAST_REQUIRED_CHECKS` の全部の登録と、全 `bucket` が `pass` か `skipping` になるのを待つ。`--last` は受けて何もしない（今までの呼び出しをそのまま通すため）。待つ範囲を狭める形（オプション・環境変数）は無い。この段落が正本で、ほかの文書の `--last` の説明はここを指す。
+**`merge-pr.mjs` は既定で CI の全チェックの合格を待つ**（11-29 の人の決定、#4666。下の決定 89aee71f と「`--last` を付ける」規則を置き換える）。1 本の呼び出しも `--queue` のどの entry も同じで、`LAST_REQUIRED_CHECKS` の全部の登録と、全 `bucket` が `pass` になるのを待つ（`skipping` は合格に数えず、待たずに止まる。#4926）。`--last` は受けて何もしない（今までの呼び出しをそのまま通すため）。待つ範囲を狭める形（オプション・環境変数）は無い。この段落が正本で、ほかの文書の `--last` の説明はここを指す。
 develop への全マージが E2E の分だけ長くなる。全 `unit` の検証・`--build` の precheck による `Build`・`Unit Tests` の免除（下の「6-2 Unit Tests と Build を待つ例外」）は、全チェックを待つので効かなくなった。
 
 以下は #4666 の前の経緯。`--last` なしの `merge-pr.mjs` は、全 `unit` の検証と `--build` の precheck がある PR の `Build` も `Unit Tests` も待たなかった。利用者の許可の「CI が通れば」とは食い違っていた。
@@ -240,7 +240,8 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 
 その後の決定（#4135 の「どの PR にも `--last` を付ける」、決定 89aee71f の「`--last` なしは `Build`・`Unit Tests` だけを待つ」）は、付け忘れで CI の途中にマージする道を残したので、上の既定に置き換えた（docs/orchestrate/history.md）。
 
-全チェックの合格は `judgeChecks` の判定そのもの: すべての `bucket` が `pass` か `skipping`。`skipping` は CI が条件で飛ばしたジョブで、待っても結果は変わらないので合格に数える。`pending` は待ち、`fail` / `cancel` はマージしない。
+全チェックの合格は `judgeChecks` の判定そのもの: すべての `bucket` が `pass`。`pending` は待ち、`fail` / `cancel` / `skipping` はマージしない。`skipping`（GitHub の `skipped` と `neutral`）は走らなかったジョブで、待っても流し直しても変わらないので、自動の流し直しをせずに、名前と「skip は合格に数えない」を出して止まる（#4926。merge-train も同じ判定）。
+将来、条件つきで飛ぶジョブを足すときは、`merge-pr.mjs` の `judgeChecks` が見る一覧 `MAY_SKIP` にそのチェックを名指しする（今は空。理由は表の試験 `unit-shards-4691.oracle.ts` の `SKIP_RULES` に書く）。
 
 `gh pr checks` は登録済みのチェックしか返さない。登録済みが全部合格でも CI の完走とは限らないので、merge-pr は `LAST_REQUIRED_CHECKS` のすべてが登録されるまで待つ。一覧は `.github/workflows/ci-pr.yml` の全ジョブ（matrix の展開後の `Unit Tests (shard 1/12)`〜`(12/12)` と `E2E Tests (shard 1/3)`・`(2/3)`・`(3/3)` を含む 28 件。`Unit Tests`・`E2E Tests` は shard をまとめる集約ジョブ）で、ジョブを足す・名前を変えるときは一覧も直す。食い違うと `merge-pr.test.ts` が両方向で落ちる。一覧に無いチェック（ほかのワークフローなど）は、登録されてから完了を待つ。
 

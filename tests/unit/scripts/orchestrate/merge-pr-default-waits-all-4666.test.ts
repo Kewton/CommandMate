@@ -218,7 +218,6 @@ defineTableTest<MergeOutcome>({
       values: ['all-pass', 'some-pending', 'one-fail', 'e2e-pending', 'required-unregistered', 'pass-and-skipping'],
       neutral: 'all-pass',
       label: (value) => String(value),
-      alike: [{ value: 'pass-and-skipping', reason: 'I1: skipping は pass と同じく決着とみなす（全 pass と同じ答えが正しい）' }],
     },
     position: {
       values: ['single', 'middle', 'last'],
