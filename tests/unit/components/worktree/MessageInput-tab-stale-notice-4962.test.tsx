@@ -22,12 +22,14 @@ import {
   readDraft,
   readPaneUnknownMarks,
   readSendUnknownMark,
+  newRetargetTag,
   sendUnknownMarkTarget,
+  writeRetarget,
   writeSendUnknownMark,
   type SendMarkChange,
   type SendUnknownEntry,
 } from '@/lib/drafts/message-draft';
-import { releasePageMarks, stripComments } from '@tests/helpers/draft-store-fault-4604';
+import { draftValue, rawStore, releasePageMarks, stripComments } from '@tests/helpers/draft-store-fault-4604';
 import { installDraftLedger, type DraftLedger, type Tab } from '@tests/helpers/draft-ledger-4604';
 
 vi.mock('next-intl', async () => {
@@ -91,6 +93,7 @@ let postsLog: PostRecord[] = [];
 const posts = (): PostRecord[] => [...postsLog];
 let unknownAnswerCount = 0;
 let refuseValueWrites = false;
+let postGate: Promise<void> | null = null;
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -105,6 +108,11 @@ function installFetch(): void {
       const operationKey = typeof body.operationKey === 'string' ? body.operationKey : '';
       const instanceId = typeof body.instanceId === 'string' ? body.instanceId : null;
       postsLog.push({ content, operationKey, instanceId });
+      if (postGate !== null) {
+        const gate = postGate;
+        postGate = null;
+        await gate;
+      }
       if (unknownAnswerCount > 0) {
         unknownAnswerCount -= 1;
         return jsonResponse(500, { error: 'submit could not be confirmed', sendOutcome: 'unknown' });
@@ -125,16 +133,18 @@ type OptimisticSend = NonNullable<MessageInputProps['onOptimisticSend']>;
 
 interface BoxProps {
   instanceId: string;
+  cliToolId?: MessageInputProps['cliToolId'];
   paneUnknownMarks?: boolean;
   onOptimisticSend?: OptimisticSend;
+  onRender?: () => void;
 }
 type BoxOptions = Omit<Partial<BoxProps>, 'instanceId'>;
 
-function Composer({ instanceId, paneUnknownMarks = true, onOptimisticSend }: BoxProps) {
-  return (
+function Composer({ instanceId, cliToolId = 'claude', paneUnknownMarks = true, onOptimisticSend, onRender }: BoxProps) {
+  const input = (
     <MessageInput
       worktreeId={WT}
-      cliToolId="claude"
+      cliToolId={cliToolId}
       instanceId={instanceId}
       splitIndex={0}
       isSessionRunning
@@ -143,6 +153,7 @@ function Composer({ instanceId, paneUnknownMarks = true, onOptimisticSend }: Box
       onOptimisticSend={onOptimisticSend}
     />
   );
+  return onRender ? <React.Profiler id="message-input-composer" onRender={onRender}>{input}</React.Profiler> : input;
 }
 
 interface TabView {
@@ -201,6 +212,18 @@ function typeText(tab: TabView, value: string): void {
 
 function enterKey(tab: TabView): void {
   ledger.as(tab.name, () => fireEvent.keyDown(textarea(tab), { key: 'Enter', code: 'Enter' }));
+}
+
+const BRIEF_CHECK_FAILED = 'session-start-brief-check-failed';
+
+function briefCheckFailedShown(tab: TabView): boolean {
+  return within(tab.view.container).queryByTestId(BRIEF_CHECK_FAILED) !== null;
+}
+
+function expectStopEvidence(tab: TabView, previewCallsBefore: number, sentIncrease: number): void {
+  expect.soft(fetchStartPreviewMock.mock.calls.length).toBeGreaterThanOrEqual(previewCallsBefore + 1);
+  expect.soft(briefCheckFailedShown(tab)).toBe(true);
+  expect.soft(sentIncrease).toBe(0);
 }
 
 function pressNo(tab: TabView): boolean {
@@ -309,6 +332,7 @@ beforeEach(() => {
   postsLog = [];
   unknownAnswerCount = 0;
   refuseValueWrites = false;
+  postGate = null;
   installFetch();
   fetchStartPreviewMock.mockReset();
   fetchStartPreviewMock.mockResolvedValue(NOT_SHOWN);
@@ -1023,10 +1047,10 @@ async function applyBSendEvent(tab: TabView, q: QKind, event: GroupEvent): Promi
   if (event === 'b-stops') {
     fetchStartPreviewMock.mockResolvedValueOnce(null);
     typeText(tab, B);
+    const previewCallsBefore = fetchStartPreviewMock.mock.calls.length;
     enterKey(tab);
     await settle('b', 80);
-    expect.soft(fetchStartPreviewMock.mock.calls.length).toBeGreaterThan(0);
-    expect.soft(sentCount()).toBe(0);
+    expectStopEvidence(tab, previewCallsBefore, sentCount());
     return;
   }
   unknownAnswerCount = 1;
@@ -1164,5 +1188,426 @@ describe('[#4962 T11] 問いを開いたまま起きる事の組（Q × 形 × �
     expect.soft(groupRecords.filter((r) => !r.askShown && r.sentIncrease === 0).map((r) => r.name)).toEqual([]);
     expect.soft(groupRecords.filter((r) => r.noticeShowsA && r.sentIncrease >= 1).map((r) => r.name)).toEqual([]);
     expect.soft(groupRecords.filter((r) => r.askShown && r.sentIncrease >= 1).map((r) => r.name)).toEqual([]);
+  });
+});
+
+describe('[#4962 H3] awaited A visible, B stops, then A asks again', () => {
+  it('H3 awaited A visible → B Enter stops → A Enter asks (POST 0) → [Send again] sends A once', async () => {
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    expect.soft(noticeShowsA(b)).toBe(true);
+    fetchStartPreviewMock.mockResolvedValueOnce(null);
+    typeText(b, B);
+    const previewBefore = fetchStartPreviewMock.mock.calls.length;
+    const sentBeforeB = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expectStopEvidence(b, previewBefore, posts().length - sentBeforeB);
+    typeText(b, A);
+    const sentBeforeA = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(sentBeforeA);
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(posts().filter((post) => post.content === A).length).toBe(1);
+    expect.soft(askShown(b)).toBe(false);
+  });
+});
+
+describe('[#4962 H5] awaited mark written by tab 1 before the event asks', () => {
+  it('H5 tab 2 input A with no notice, tab 1 writes awaited A without deliver → Enter asks visible (POST 0)', async () => {
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    expect.soft(notice(b)).toBeNull();
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    expect.soft(readSendUnknownMark(K)?.text).toBe(A);
+    expect.soft(notice(b)).toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+  });
+});
+
+describe('[#4962 H6] an answer unknown after the composer is rebuilt', () => {
+  it('H6 A sent, composer rebuilt while waiting, unknown arrives and mark stored → Enter asks visible (POST not increased)', async () => {
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    ledger.as('b', () => act(() => { ledger.fireSaves('b'); }));
+    ledger.dropQueue();
+    expect.soft(readDraft(K).text).toBe(A);
+    let release: (() => void) | null = null;
+    postGate = new Promise<void>((resolve) => { release = () => resolve(); });
+    unknownAnswerCount = 1;
+    enterKey(b);
+    await settle('b', 20);
+    expect.soft(posts().length).toBe(1);
+    b.view.unmount();
+    const rebuilt = mountTab('b', I1);
+    await settle('b', 20);
+    expect.soft(textarea(rebuilt).value).toBe(A);
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    release?.();
+    await settle('b', 80);
+    expect.soft(readSendUnknownMark(K)?.text).toBe(A);
+    const before = posts().length;
+    enterKey(rebuilt);
+    await settle('b', 80);
+    expect.soft(askShown(rebuilt)).toBe(true);
+    expect.soft(posts().length).toBe(before);
+    expect.soft(textarea(rebuilt).value).toBe(A);
+  });
+});
+
+describe('[#4962 H7] own unsaved AW visible while store holds awaited B', () => {
+  it('H7 own unstoreable AW visible, store awaited B → B Enter asks visible and sends nothing more', async () => {
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    refuseValueWrites = true;
+    unknownAnswerCount = 1;
+    typeText(b, AW);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(1);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    expect.soft(textarea(b).value).toBe(AW);
+    refuseValueWrites = false;
+    writeMark('a', { set: { text: B, target: T1 } });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(readSendUnknownMark(K)?.text).toBe(B);
+    expect.soft(notice(b)).not.toBeNull();
+    typeText(b, B);
+    const before = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(before);
+    expect.soft(textarea(b).value).toBe(B);
+  });
+});
+
+describe('[#4962 H8] question open, another tab clears mark and writes O, then load', () => {
+  it('H8 awaited A question → tab 1 clears mark and writes O → edit shows band → load → A Enter: visible 0 or unseen A once, never unseen 0', async () => {
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    rawStore().set(getDraftValueKey(K), draftValue({ text: OTHER }));
+    typeText(b, C);
+    ledger.as('b', () => act(() => { ledger.fireSaves('b'); }));
+    expect.soft(within(b.view.container).queryByTestId('message-input-draft-conflict')).not.toBeNull();
+    expect.soft(readDraft(K).text).toBe(OTHER);
+    const load = within(b.view.container).queryByTestId('message-input-draft-conflict-load');
+    expect.soft(load).not.toBeNull();
+    if (load !== null) ledger.as('b', () => act(() => { fireEvent.click(load); }));
+    expect.soft(within(b.view.container).queryByTestId('message-input-draft-conflict')).toBeNull();
+    expect.soft(textarea(b).value).toBe(OTHER);
+    const before = posts().length;
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    const asked = askShown(b);
+    const posted = posts().slice(before).map((post) => post.content);
+    expect.soft((asked && posted.length === 0) || (!asked && posted.length === 1 && posted[0] === A)).toBe(true);
+    expect.soft(!(!asked && posted.length === 0)).toBe(true);
+  });
+});
+
+describe('[#4962 E1] editing the text while own/split question is open', () => {
+  it.each(['own', 'split'] as const)('E1 %s: change to C hides the two question buttons; own notice stays; A Enter asks again (POST 0)', async (kind) => {
+    seedQuestion(kind);
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    typeText(b, C);
+    await settle('b', 20);
+    const q = within(b.view.container);
+    expect.soft(q.queryByTestId('message-input-resend-confirm-yes')).toBeNull();
+    expect.soft(q.queryByTestId('message-input-resend-confirm-no')).toBeNull();
+    expect.soft(askShown(b)).toBe(false);
+    if (kind === 'own') expect.soft(notice(b)).not.toBeNull();
+    typeText(b, A);
+    const before = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(before);
+  });
+});
+
+describe('[#4962 W1] resending after changing the text to C', () => {
+  it('W1 own question → change to C → press [Send again] if present → C is sent 0 times', async () => {
+    seedQuestion('own');
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    typeText(b, C);
+    await settle('b', 20);
+    const yes = within(b.view.container).queryByTestId('message-input-resend-confirm-yes');
+    if (yes !== null) ledger.as('b', () => act(() => { fireEvent.click(yes); }));
+    await settle('b', 80);
+    expect.soft(posts().filter((post) => post.content === C).length).toBe(0);
+  });
+});
+
+describe('[#4962 R1] switching to chat while an own question is open', () => {
+  it('R1 own question → chat → A Enter sends A once → back to terminal: no question, notice A visible', async () => {
+    seedQuestion('own');
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    rerenderTab(b, I1, { paneUnknownMarks: false });
+    await settle('b', 20);
+    const before = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(posts().slice(before).filter((post) => post.content === A).length).toBe(1);
+    rerenderTab(b, I1, { paneUnknownMarks: true });
+    await settle('b', 20);
+    expect.soft(askShown(b)).toBe(false);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(shown(b)).toContain(A);
+  });
+});
+
+describe('[#4962 S2] leftover yes after the same instance tool changes', () => {
+  it('S2 pane mark + tag → resend question → retarget question → tool only matches original → A Enter asks visible (POST 0)', async () => {
+    writeMark('a', { add: paneEntry(A, T1, A_KEYS) });
+    ledger.as('a', () => act(() => {
+      writeRetarget(K, { kind: 'add', tags: [newRetargetTag({ instanceId: I1, cliToolId: 'codex' })] });
+    }));
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 20);
+    expect.soft(within(b.view.container).queryByTestId('message-input-retarget-confirm')).not.toBeNull();
+    expect.soft(posts().length).toBe(0);
+    rerenderTab(b, I1, { cliToolId: 'codex' });
+    await settle('b', 20);
+    expect.soft(textarea(b).value).toBe(A);
+    expect.soft(posts().length).toBe(0);
+    const before = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(before);
+  });
+});
+
+describe('[#4962 P31] own and another split hold A; tab 1 removes only own', () => {
+  it('P31 A in K and split 1, tab 1 removes K A without deliver → Enter asks → [Send again] sends A once and the question is gone', async () => {
+    writeMark('a', { add: paneEntry(A, T1, A_KEYS) });
+    writeMarkOther('a', { add: paneEntry(A, T1, A_KEYS) });
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    writeMark('a', { dismiss: paneEntry(A, T1, A_KEYS) });
+    ledger.dropQueue();
+    expect.soft(stored(T1)).toEqual([]);
+    expect.soft(storedOther(T1)).toEqual([A]);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(posts().filter((post) => post.content === A).length).toBe(1);
+    expect.soft(askShown(b)).toBe(false);
+  });
+});
+
+describe('[#4962 L1b] awaited A in K and pane A in another split', () => {
+  it('L1b awaited mark A (K) and split 1 pane A → Enter asks → [Send again] sends A once and the question is gone', async () => {
+    writeMark('a', { set: { text: A, target: T1 } });
+    writeMarkOther('a', { add: paneEntry(A, T1, A_KEYS) });
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(posts().filter((post) => post.content === A).length).toBe(1);
+    expect.soft(askShown(b)).toBe(false);
+  });
+});
+
+describe('[#4962 P32] resend stops on failed preview, then Enter asks again', () => {
+  it('P32 U2 shape → AW Enter asks → [Send again] stops by failed preview → Enter asks visible, POST not increased', async () => {
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    refuseValueWrites = true;
+    unknownAnswerCount = 1;
+    typeText(b, AW);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(1);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    refuseValueWrites = false;
+    writeMark('a', { set: { text: B, target: T1 } });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(readSendUnknownMark(K)?.text).toBe(B);
+    expect.soft(notice(b)).not.toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(1);
+    fetchStartPreviewMock.mockResolvedValueOnce(null);
+    const previewBefore = fetchStartPreviewMock.mock.calls.length;
+    const sentBefore = posts().length;
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 80);
+    expectStopEvidence(b, previewBefore, posts().length - sentBefore);
+    expect.soft(askShown(b)).toBe(false);
+    const before = posts().length;
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(before);
+  });
+});
+
+describe('[#4962 P34] unreadable store while B notice is visible', () => {
+  it('P34 B notice visible → store unreadable (no event) → E Enter: B notice stays visible', async () => {
+    seedPane(B, T1, [KEY_B]);
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    expect.soft(shown(b)).toEqual([B]);
+    expect.soft(notice(b)).not.toBeNull();
+    rawStore().set(getDraftValueKey(K), '{not-json-4962');
+    typeText(b, E);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(shown(b)).toEqual([B]);
+    expect.soft(notice(b)).not.toBeNull();
+  });
+});
+
+describe('[#4962 P35] a text-only save with the same notices does not redraw tab 2', () => {
+  it('P35 same-notice text-only save: delivered ≥1, tab 2 renders +0; positive control adding D renders ≥1', async () => {
+    seedStandard();
+    let renders = 0;
+    const a = mountTab('a', I1);
+    const b = mountTab('b', I1, { onRender: () => { renders += 1; } });
+    await settle('b', 20);
+    typeText(a, OTHER);
+    ledger.as('a', () => act(() => { ledger.fireSaves('a'); }));
+    const before = renders;
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(readDraft(K).text).toBe(OTHER);
+    expect.soft(stored(T1)).toEqual([A, B]);
+    expect.soft(readSendUnknownMark(K)?.text).toBe(AW);
+    expect.soft(renders - before).toBe(0);
+    const beforeD = renders;
+    writeMark('a', { add: paneEntry(D, T1, [KEY_D]) });
+    const deliveredD = await ledger.deliver();
+    expect.soft(deliveredD.delivered).toBeGreaterThan(0);
+    expect.soft(stored(T1)).toEqual([A, B, D]);
+    expect.soft(renders - beforeD).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('[#4962 P36] onOptimisticSend resendOf carries the asked item and its keys', () => {
+  it('P36 T3 arrived: before the event Enter asks (optimistic 0) → [Send again] sends once with resendOf {K, A, T1, A_KEYS}', async () => {
+    const sends: Array<{ content: string; options: Parameters<OptimisticSend>[1] }> = [];
+    const send: OptimisticSend = (content, options) => { sends.push({ content, options }); };
+    seedStandard();
+    const b = mountTab('b', I1, { onOptimisticSend: send });
+    writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
+    const before = sends.length;
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(sends.length).toBe(before);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(sends.length).toBe(1);
+    expect.soft(sends[0]?.content).toBe(A);
+    expect.soft(sends[0]?.options.resendOf).toEqual({ key: K, text: A, target: T1, operationKeys: A_KEYS });
+    expect.soft(posts().length).toBe(0);
+  });
+
+  it('P36 T6b arrived while confirming: Enter again keeps the question (optimistic 0); [Send again] sends once with resendOf {K, A, T1, A_KEYS}', async () => {
+    const sends: Array<{ content: string; options: Parameters<OptimisticSend>[1] }> = [];
+    const send: OptimisticSend = (content, options) => { sends.push({ content, options }); };
+    seedStandard();
+    const b = mountTab('b', I1, { onOptimisticSend: send });
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(sends.length).toBe(0);
+    writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(askShown(b)).toBe(true);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(sends.length).toBe(0);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(pressYes(b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(sends.length).toBe(1);
+    expect.soft(sends[0]?.content).toBe(A);
+    expect.soft(sends[0]?.options.resendOf).toEqual({ key: K, text: A, target: T1, operationKeys: A_KEYS });
+    expect.soft(posts().length).toBe(0);
+  });
+});
+
+describe('[#4962 ST1] static: syncNoticesFromStore compares no keys', () => {
+  it('ST1 static: syncNoticesFromStore body has no allKeysArrived( and no operationKeys', () => {
+    const ui = readSource('src/components/worktree/MessageInput.tsx');
+    const block = arrowBody(ui, 'const syncNoticesFromStore =');
+    expect.soft(block).not.toBeNull();
+    expect.soft(block ?? '').not.toContain('allKeysArrived(');
+    expect.soft(block ?? '').not.toContain('operationKeys');
+  });
+});
+
+describe('[#4962 ST2] static: holdsUnconfirmedResend returns only through ask', () => {
+  it('ST2 static: holdsUnconfirmedResend has 0 return true outside ask and at least one return ask(', () => {
+    const ui = readSource('src/components/worktree/MessageInput.tsx');
+    const block = arrowBody(ui, 'const holdsUnconfirmedResend =');
+    expect.soft(block).not.toBeNull();
+    const askBlock = arrowBody(block ?? '', 'const ask =');
+    expect.soft(askBlock).not.toBeNull();
+    const outsideAsk = (block ?? '').replace(askBlock ?? '', '');
+    const directTrue = outsideAsk.match(/\breturn true\b/g) ?? [];
+    const viaAsk = (block ?? '').match(/\breturn ask\(/g) ?? [];
+    expect.soft(directTrue.length).toBe(0);
+    expect.soft(viaAsk.length).toBeGreaterThanOrEqual(1);
   });
 });
