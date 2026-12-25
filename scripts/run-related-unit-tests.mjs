@@ -1708,9 +1708,13 @@ function exitAfterFlush(code) {
  * loads, would pass for a green gate.
  *
  * A decided 1 or 2 is moved behind the other exit listeners, so they still run,
- * and the end forces the decided code even if a later listener set 0. Not closed:
- * `process.reallyExit(0)`, removing every `exit` listener, and an absolute path
- * through a symlink (`main` is not called there).
+ * and the end forces the decided code even if a later listener set 0. Exit
+ * listeners added after a decided 1 or 2 are not called. Not closed:
+ * `process.reallyExit(0)` and `process.execve`; removing every `exit` listener or
+ * adding one before this watch (`prependListener`); an exit listener ahead of the
+ * watch that calls `process.exit(0)` after a decided 1 or 2 (vitest 4.1.2's
+ * listener calls `process.exit()` only in a timer); and an absolute path through
+ * a symlink (`main` is not called there).
  *
  * @returns {(code: number) => void}
  */
@@ -1718,7 +1722,9 @@ function failUnlessDecided() {
   let decided = null;
   const end = () => {
     if (decided === 0) return;
-    if (decided === null || !process.exitCode) {
+    // Only the low 8 bits of an exit code reach the OS: 256 is the same as 0.
+    const now = (Number(process.exitCode) || 0) & 0xff;
+    if (decided === null || !now) {
       try {
         fs.writeSync(
           2,
@@ -1730,7 +1736,7 @@ function failUnlessDecided() {
         // stderr is gone: the exit code still says it
       }
     }
-    process.exit(process.exitCode || decided || 2);
+    process.exit(now || decided || 2);
   };
   process.once('exit', end);
   return (code) => {
@@ -1751,8 +1757,8 @@ if (isMain) {
       exitAfterFlush(exitCode);
     },
     (error) => {
-      console.error(error);
       if (decide) decide(2);
+      console.error(error);
       exitAfterFlush(2);
     }
   );
