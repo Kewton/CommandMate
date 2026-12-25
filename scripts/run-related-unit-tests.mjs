@@ -1713,9 +1713,8 @@ function exitAfterFlush(code) {
  * `process.reallyExit(0)` and `process.execve`; removing every `exit` listener or
  * adding one before this watch (`prependListener`); an exit listener ahead of the
  * watch that calls `process.exit` after a decided 1 or 2 while the code reaching
- * the OS is 0 (with 0, with a multiple of 256, or with no argument when
- * `exitCode` is one of those; vitest 4.1.2's listener calls it only in a timer);
- * and an absolute path through a symlink (`main` is not called there).
+ * the OS is 0 (vitest 4.1.2's listener calls it only in a timer); and an absolute
+ * path through a symlink (`main` is not called there).
  *
  * @returns {(code: number) => void}
  */
