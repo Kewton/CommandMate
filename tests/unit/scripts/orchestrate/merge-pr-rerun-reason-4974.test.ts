@@ -1056,6 +1056,52 @@ describe('#4974 I7 (added) / fix 2: first of two runs is sent, the second stops'
     expect(second.unexpected).toEqual([]);
   });
 
+  it('対照: first of two E3 runs is sent, the second send fails with 403 — 555 is recorded, exit 1, no merge, and a later execution with only 777 red sends nothing', () => {
+    const w = world();
+    const checks = fullChecks({
+      Lint: { bucket: 'fail' },
+      'Integration Tests': { bucket: 'fail', link: OTHER_RUN_LINK },
+    });
+    const jobs = {
+      '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')],
+      '777': [jobWithFailedStep(2, 'Integration Tests', 'Install dependencies')],
+    };
+    const fake = fakeGit({ prs: [openPr()], checks: [checks, GREEN_CHECKS], runJobs: jobs });
+    let sends777 = 0;
+    const run: RunFn = (command, args, opts) => {
+      if (command === 'gh' && args[0] === 'run' && args[1] === 'rerun' && args[2] === '777') {
+        sends777 += 1;
+        return { status: 1, stdout: '', stderr: 'HTTP 403: Resource not accessible' };
+      }
+      return fake.run(command, args, opts);
+    };
+    const r = runMerge(w, fake, { run });
+    expect(sends777).toBe(1);
+    expect(fake.ghCalls('run rerun')).toHaveLength(1);
+    expect(r.code).toBe(1);
+    expect(fake.ghCalls('pr merge')).toHaveLength(0);
+    expect(r.err).toContain('gh run rerun 777 failed: HTTP 403');
+    const rerun = readRecords(w.runDir, '3477').records.filter(
+      (record: { stage: string; note?: string }) => record.stage === 'ci' && /(^| )rerun=/.test(record.note ?? '')
+    );
+    expect(rerun).toHaveLength(1);
+    expect(rerun[0].note).toContain('rerun=555 why=E3');
+
+    const second = fakeGit({
+      prs: [openPr()],
+      checks: [fullChecks({ 'Integration Tests': { bucket: 'fail', link: OTHER_RUN_LINK } }), GREEN_CHECKS],
+      runJobs: { '777': [jobWithFailedStep(2, 'Integration Tests', 'Install dependencies')] },
+    });
+    const later = runMerge(w, second);
+    expect(later.code).toBe(1);
+    expect(second.ghCalls('run rerun')).toHaveLength(0);
+    expect(second.ghCalls('api')).toHaveLength(0);
+    expect(second.ghCalls('pr merge')).toHaveLength(0);
+    expect(lastCiNote(w)).toContain('after-rerun');
+    expect(fake.unexpected).toEqual([]);
+    expect(second.unexpected).toEqual([]);
+  });
+
   it('対照: first of two E3 runs is sent, the second is refused already running, then the PR head moves — no "not re-run", one rerun=555 record', () => {
     const w = world();
     const fake = fakeGit({
@@ -1113,7 +1159,6 @@ describe('#4974 I7 (main): stopped messages show the failed jobs and steps', () 
     expect(fake.ghCalls('run rerun')).toHaveLength(0);
     expect(fake.ghCalls('pr merge')).toHaveLength(0);
     expect(r.err).toContain('no-rerun=diff:guarded');
-    expect(r.err).toContain('Lint(Install dependencies:failure)');
     expect(r.err).toContain('failed jobs: Lint(Install dependencies:failure)');
     expect(r.err).not.toContain('a red of the code is fixed, not re-run');
     expect(fake.unexpected).toEqual([]);
