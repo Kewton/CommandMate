@@ -45,7 +45,11 @@ import {
 import { archiveSupersededSessionMessages } from '@/lib/session/session-generation-archive';
 import { markSessionStarting } from '@/lib/session/session-starting-state';
 import { beginEnterFallbackSession } from '@/lib/polling/auto-yes-enter-fallback-state';
-import { beginCodexTurnSeat } from '@/lib/session/codex-turn-binding';
+import {
+  beginCodexTurnSeat,
+  moveCodexTurnSeats,
+  type CodexTurnSeatMove,
+} from '@/lib/session/codex-turn-binding';
 import { invalidateInstanceInput } from '@/lib/session/instance-input-lock';
 import { notePromptSubmitSession } from '@/lib/session/prompt-submit-receipt';
 import { noteLaunchProcessReplaced, renderLaunchCommandWithRole } from '@/lib/session/role-launch';
@@ -170,6 +174,14 @@ export function beginAgentSession(target: AgentInstanceRef, at: number = Date.no
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+/**
+ * A session rename changes only the session name, not the codex process (Issue #4839).
+ * Carry the memory that a launch clears to each renamed seat.
+ */
+export function moveSessionTurnMemory(moves: ReadonlyArray<CodexTurnSeatMove>): void {
+  moveCodexTurnSeats(moves);
 }
 
 /**

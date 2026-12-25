@@ -17,8 +17,9 @@
  * `prompt-submit-receipt` (#4035) is not reused: it knows only sessions this server
  * started, is moved by hooks that name no instance, and keeps no turn id.
  *
- * Nothing here throws, so no send, launch or hook answer depends on it. Only kinds,
- * times and ids are kept: no prompt text.
+ * Nothing here throws, so no send, launch or hook answer depends on it — except
+ * `moveCodexTurnSeats`, whose caller records the error. Only kinds, times and ids
+ * are kept: no prompt text.
  *
  * @module lib/session/codex-turn-binding
  */
@@ -184,6 +185,54 @@ export function beginCodexTurnSeat(seat: CodexTurnSeat): void {
   });
 }
 
+/** One seat whose worktree ID a successful session rename moved (Issue #4839). */
+export interface CodexTurnSeatMove {
+  readonly cliToolId: string;
+  readonly instanceId?: string;
+  readonly oldWorktreeId: string;
+  readonly newWorktreeId: string;
+  /** False when a new codex began in the old seat during the rename (K1c). */
+  readonly moveMemory: boolean;
+}
+
+/**
+ * Carry the memory of codex seats whose sessions moved (Issue #4839). All old memories
+ * are read before any key changes, so swaps and chains do not mix; a seat that is not
+ * moved keeps its old key, and every destination's old memory is dropped
+ * unconditionally. Throws so the caller can record it.
+ */
+export function moveCodexTurnSeats(moves: ReadonlyArray<CodexTurnSeatMove>): void {
+  const codexMoves = moves
+    .filter((move) => move.cliToolId === CODEX_CLI_TOOL_ID)
+    .map((move) => {
+      const oldSeat: CodexTurnSeat = {
+        worktreeId: move.oldWorktreeId,
+        cliToolId: move.cliToolId,
+        instanceId: move.instanceId,
+      };
+      const newSeat: CodexTurnSeat = {
+        worktreeId: move.newWorktreeId,
+        cliToolId: move.cliToolId,
+        instanceId: move.instanceId,
+      };
+      return {
+        oldKey: keyOf(oldSeat),
+        newKey: keyOf(newSeat),
+        newSeat,
+        moveMemory: move.moveMemory,
+      };
+    });
+  const held = codexMoves.map((move) => ({ ...move, memory: seats.get(move.oldKey) }));
+  for (const move of held) {
+    if (move.moveMemory) seats.delete(move.oldKey);
+  }
+  for (const move of held) seats.delete(move.newKey);
+  for (const move of held) {
+    const memory = move.memory;
+    if (move.moveMemory && memory !== undefined) remember(move.newSeat, memory);
+  }
+}
+
 /** The body of a send started going into the composer (P). */
 export function noteCodexInputStart(seat: CodexTurnSeat, at: Date): void {
   forCodex(seat, 'input', () => {
@@ -231,7 +280,9 @@ export function noteCodexTurnHook(hook: CodexHookObservation): void {
     if (isStart && conversationId !== null && isLateStart(hook, memory, conversationId)) return;
     if (conversationId !== null && memory.retired.has(conversationId)) {
       if (!isStart) {
-        if (isPrompt) memory.retired.set(conversationId, hook.at);
+        if (isPrompt && (hook.turnId === null || !memory.turns.has(hook.turnId))) {
+          memory.retired.set(conversationId, hook.at);
+        }
         return;
       }
       // Resumed. A prompt left out before this may have been the new process's: a prompt

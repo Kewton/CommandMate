@@ -69,6 +69,7 @@
  */
 
 import { moveLaunchRoleEvidence } from '@/lib/session/role-launch';
+import { moveSessionTurnMemory } from '@/lib/session/agent-session-lifecycle';
 import type Database from 'better-sqlite3';
 import { CLIToolManager } from '@/lib/cli-tools/manager';
 import { buildInstanceId, isCliToolType, type CLIToolType } from '@/lib/cli-tools/types';
@@ -667,6 +668,32 @@ function moveAutoYesPartialAnswers(
 }
 
 /**
+ * Carry the codex seat memories of the sessions that moved (Issue #4839), with
+ * the same pre-rename epoch that decides whether Auto-Yes's partial answers move.
+ */
+function moveCompletedTurnMemory(
+  completed: ReadonlyArray<SessionRenamePlan>,
+  sourceEpochs: ReadonlyMap<SessionRenamePlan, number>,
+  result: ReconcileWorktreeSessionsResult
+): void {
+  const moves = completed.map((plan) => ({
+    cliToolId: plan.cliToolId,
+    instanceId: plan.instanceId,
+    oldWorktreeId: plan.rename.oldId,
+    newWorktreeId: plan.rename.newId,
+    moveMemory:
+      sourceEpochs.get(plan) === getEnterFallbackSessionEpoch(autoYesKeyOf(plan, plan.rename.oldId)),
+  }));
+  try {
+    moveSessionTurnMemory(moves);
+  } catch (error) {
+    result.errors.push(
+      `codex turn seats: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+/**
  * Move the in-process state that is keyed on a worktree ID.
  *
  * Runs for every requested pair, not only the ones that had a live tmux
@@ -873,6 +900,7 @@ export async function reconcileWorktreeSessions(
     // stopped part-way (and of a send still in flight) follows exactly the
     // sessions that moved, before any poller restarts below.
     moveAutoYesPartialAnswers(completed, sourceEpochs);
+    moveCompletedTurnMemory(completed, sourceEpochs, result);
   }
 
   // Runtime state moves after the sessions: a poller that ticks in between
