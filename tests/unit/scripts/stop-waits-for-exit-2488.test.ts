@@ -32,10 +32,12 @@
  * "The process is gone" is asserted with `kill -0`, and a dead CHILD of this
  * process answers `kill -0` successfully until node reaps it — which cannot
  * happen while `spawnSync` is blocking the event loop. So the processes whose
- * DEATH is asserted are launched through `launch.sh` (`nohup … &`, the same
- * shape as `nohup npm start`) and are nobody's child here; the client, whose
- * SURVIVAL is asserted, stays a child, because `ChildProcess.exitCode` is the
- * authoritative answer for that direction.
+ * DEATH is asserted are launched through `launch.cjs` (node `spawn('nohup', …)`, the same
+ * shape as `nohup npm start`), which reads the child's pid and start in the same synchronous
+ * step, before node can collect it: the pair is certainly of a process this file started
+ * (Issue #4947), never a number that may have been used again. The client, whose SURVIVAL is
+ * asserted, stays a child, because `ChildProcess.exitCode` is the authoritative answer for
+ * that direction.
  *
  * Skipped where lsof is absent, and where pm2 is on the minimal PATH (stop.sh
  * hands over to `pm2 stop` and never looks at the port).
@@ -55,6 +57,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
+  REAL_SHELL_TEST_TIMEOUT_MS,
   assertSubprocessCompleted,
 } from '@tests/helpers/real-shell-budget';
 import { removeTempDir } from '@tests/helpers/temp-dir';
@@ -86,12 +89,16 @@ const SHUTDOWN_MS = 3000;
 // =============================================================================
 
 /**
- * `slow-exit.js <shutdownMs> <listen|nolisten> [selfExitMs] [holdFile]`
+ * `slow-exit.js <shutdownMs> <listen|nolisten> [selfExitMs] [holdFile] [lifetimeMs]`
  *
  * server.ts's shutdown timing with nothing else in it. `shutdownMs < 0` is a
  * process that ignores SIGTERM outright — the case the SIGKILL fallback is for.
  * `selfExitMs` makes it exit on its own, with no signal at all, which is how a
  * predecessor that is already on its way out is staged for the start scripts.
+ * `lifetimeMs` ends it on its own in case nobody else does (Issue #4947):
+ * it defaults to `REAL_SHELL_TEST_TIMEOUT_MS`, the it() budget, so nothing this
+ * file started can outlive the file even when a signal cannot be sent. A test
+ * shortens it with the fifth argument.
  *
  * Issue #4544: on SIGTERM the fixture prints `closed` once the listening
  * socket is closed, and `exiting` right before it exits — events a test can
@@ -107,6 +114,7 @@ const SLOW_EXIT_JS = [
   "const listening = process.argv[3] === 'listen';",
   'const selfExitMs = Number(process.argv[4] ?? 0);',
   'const holdFile = process.argv[5];',
+  `const lifetimeMs = process.argv[6] ? Number(process.argv[6]) : ${REAL_SHELL_TEST_TIMEOUT_MS};`,
   "const fs = require('fs');",
   'let server = null;',
   'if (listening) {',
@@ -129,7 +137,7 @@ const SLOW_EXIT_JS = [
   '  setTimeout(exitWhenReleased, shutdownMs);',
   '});',
   'if (selfExitMs > 0) setTimeout(() => process.exit(0), selfExitMs);',
-  'setInterval(() => {}, 1 << 30);',
+  'setTimeout(() => process.exit(0), lifetimeMs);',
 ].join('\n');
 
 /** Connects to argv[2] and outlives the connection, so a kill of it is visible. */
@@ -163,8 +171,17 @@ const LAUNCH_CJS = [
   '',
 ].join('\n');
 
-/** A stand-in for `npm start` that just stays up until it is killed. */
-const NPM_STUB = ['#!/bin/sh', 'exec sleep 120', ''].join('\n');
+/**
+ * A stand-in for `npm start`: it writes its own start (in the same `LC_ALL=C TZ=UTC0`
+ * shape as `ps -o lstart=`) to `<this script>.<pid>` before `exec sleep 120`, so the
+ * start survives the exec (same pid and start). With no file the caller does not note it.
+ */
+const NPM_STUB = [
+  '#!/bin/sh',
+  'LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p $$ > "$0.$$"',
+  'exec sleep 120',
+  '',
+].join('\n');
 
 let fixtureDir: string;
 /** Issue #4919: where the orphans run, the sandbox of the suite: a stop script stops no other checkout's. */
@@ -204,10 +221,16 @@ const OTHER_START = 'Thu Jan 1 00:00:00 1970';
 /** Where the npm stand-in writes its own start before `exec sleep`, named for its PID (Issue #4947). */
 const npmStubStartOf = (pid: number): string => path.join(orphanCwd ?? '', 'bin', `npm.${pid}`);
 
-/** To be called right after the launch. One that ended already has no start to know it by, and is left out. */
+/**
+ * Notes the daemon `start.sh` started, from the start its npm stand-in wrote under the
+ * number in the PID file. No file (or an empty one) is not noted: the stand-in ends on
+ * its own when its 120 seconds are up.
+ */
 function noteOrphan(pid: number): void {
-  const orphan = fixtureOf(pid);
-  if (orphan.start !== '') orphans.push(orphan);
+  const file = npmStubStartOf(pid);
+  if (!fs.existsSync(file)) return;
+  const start = fs.readFileSync(file, 'utf8').trim().replace(/ +/g, ' ');
+  if (start !== '') orphans.push({ pid, start });
 }
 
 interface LaunchResult {
@@ -238,7 +261,9 @@ function launchOrphan(args: string[], launcher: Launcher = launchWithCjs): { pid
   const result = { stdout: JSON.stringify(launchedPair) };
   const pid = Number(launchedPair.pid);
   expect(Number.isInteger(pid) && pid > 0, `launch.sh printed "${result.stdout}"`).toBe(true);
-  noteOrphan(pid);
+  const start = typeof launchedPair.start === 'string' ? launchedPair.start : '';
+  if (start === '') throw new Error(`no start for ${pid}: ${result.stdout}`);
+  orphans.push({ pid, start });
   return { pid, out };
 }
 
@@ -293,7 +318,7 @@ async function startHeldSlowListener(): Promise<{
   return { ...server, release: () => fs.rmSync(holdFile, { force: true }) };
 }
 
-/** Waits for `launch.sh`'s child to announce itself, and returns that first line. */
+/** Waits for the launched orphan to announce itself, and returns that first line. */
 async function firstLineOf(file: string, label: string, timeoutMs = 15_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
