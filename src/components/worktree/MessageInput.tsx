@@ -645,16 +645,55 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   // screen. `confirmedFor` (Issue #4638 S15 t3, I-2′): the person said to send again the one item asked
   // about ({its key, text, target}) — for that one send only (this mount only — a reload asks again).
   const [unknownMark, setUnknownMark] = useState<SendUnknownMark | null>(null);
+  // Issue #4962: the notice displays and the "shown now" refs move together, at the moment of the change
+  // (a send right after it must see the new value without waiting for the render).
+  const unknownMarkRef = useRef<{ key: string; mark: SendUnknownMark; stored: boolean } | null>(null);
   // Issue #4638: the pane entries of the draft `key` (its value's "did it arrive?" set, `via: 'pane'`) —
   // made from the value only (the restore, the page's notice, the read when a send asks); never written
   // back. `paneAsk`: the entry the question up now is about (it may be another split's, read only);
   // `askedRef`: the item the question up now is about (its key — another split's too — text and target).
   const [paneMarks, setPaneMarks] = useState<{ key: string; entries: SendUnknownEntry[] }>({ key: '', entries: [] });
+  const paneMarksRef = useRef<{ key: string; entries: SendUnknownEntry[] }>({ key: '', entries: [] });
   const [paneAsk, setPaneAsk] = useState<SendUnknownEntry | null>(null);
   const askedRef = useRef<ConfirmedSendUnknown | null>(null);
   const paneUnknownMarksRef = useRef(paneUnknownMarks);
   paneUnknownMarksRef.current = paneUnknownMarks;
   const [confirmingResend, setConfirmingResend] = useState(false);
+  const resendAskUpRef = useRef(false);
+  const showPaneMarks = useCallback((key: string, entries: readonly SendUnknownEntry[]) => {
+    const next = { key, entries: entries.filter((entry) => entry.via === 'pane') };
+    paneMarksRef.current = next;
+    setPaneMarks(next);
+  }, []);
+  const showUnknownMark = useCallback((key: string, mark: SendUnknownMark | null, stored: boolean) => {
+    unknownMarkRef.current = mark === null ? null : { key, mark, stored };
+    setUnknownMark(mark);
+  }, []);
+  const closeResendAsk = useCallback(() => {
+    resendAskUpRef.current = false;
+    setConfirmingResend(false);
+  }, []);
+  // Issue #4962: the notices follow the store from one read, never written back. A mark that could not be
+  // stored is this composer's own — another tab's event must not drop or replace it. An open question for
+  // the visible mark keeps the mark on screen until the person answers it.
+  const syncNoticesFromStore = useCallback((key: string) => {
+    const now = readDraft(key);
+    if (now.marks.kind === 'junk' || now.marks.kind === 'throws') return;
+    showPaneMarks(key, now.sendEntries);
+    const visible = unknownMarkRef.current;
+    if (visible !== null && visible.key === key) {
+      if (!visible.stored) return;
+      const asked = askedRef.current;
+      if (
+        resendAskUpRef.current &&
+        asked !== null &&
+        asked.key === visible.key &&
+        asked.text === visible.mark.text &&
+        asked.target === visible.mark.target
+      ) return;
+    }
+    showUnknownMark(key, now.sendMark, true);
+  }, [showPaneMarks, showUnknownMark]);
   const [confirmedFor, setConfirmedFor] = useState<ConfirmedSendUnknown | null>(null);
   const confirmedForRef = useRef<ConfirmedSendUnknown | null>(null);
   const setConfirmedForBoth = useCallback((value: ConfirmedSendUnknown | null) => {
@@ -735,7 +774,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     previewKeyRef.current = previewKey;
     return () => {
       // Issue #4503: the mark stays with the draft; a question or a confirmation was for this target.
-      setConfirmingResend(false);
+      closeResendAsk();
       setConfirmedForBoth(null);
       // The target changes (or the composer goes): a send waiting on the old target's preview is void.
       sendAttemptRef.current += 1;
@@ -746,7 +785,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // next target's draft — the `/sessions` tile switches instances under the same composer.
       setBriefAsk(null);
     };
-  }, [previewKey, setConfirmedForBoth]);
+  }, [previewKey, setConfirmedForBoth, closeResendAsk]);
   useEffect(() => {
     return () => {
       // Issue #4535: the yes to sending a handed-back text here was for this To — Issue #4607 r3: the
@@ -786,14 +825,32 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const yesFor = (itemKey: string): boolean => yes !== null && yes.key === itemKey && yes.text === text && yes.target === target;
     const ask = (item: ConfirmedSendUnknown, entry: SendUnknownEntry | null): true => {
       askedRef.current = item;
+      resendAskUpRef.current = true;
       setPaneAsk(entry);
       setConfirmingResend(true);
       return true;
     };
+    // Issue #4962: the text under an open question is still visible — another Enter keeps it unasked.
+    if (resendAskUpRef.current) {
+      const asked = askedRef.current;
+      if (asked !== null && asked.text === text && asked.target === target && !yesFor(asked.key)) return true;
+    }
+    // Issue #4962: a mark on screen asks before the store's copy is read (a mark that could not be stored is
+    // not in the store; the store may hold another text's mark).
+    const visible = unknownMarkRef.current;
+    if (
+      visible !== null &&
+      visible.key === key &&
+      visible.mark.text === text &&
+      visible.mark.target === target &&
+      !yesFor(key)
+    ) {
+      return ask({ key, text, target }, null);
+    }
     const mark = readSendUnknownMark(key);
     if (mark && mark.text !== text) {
       // Issue #4604 S13: the send that follows lets the mark go with the text (one write).
-      setUnknownMark(null);
+      showUnknownMark(key, null, true);
     } else if (mark && mark.target === target && !yesFor(key)) {
       return ask({ key, text, target }, null);
     }
@@ -801,13 +858,18 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     // worktree's other splits' (read only: I-5). Another text is another send, and its entry stays (it
     // waits for its own delivery). Read from the store, so an entry another tab or a composer drawn
     // before wrote is asked about too; what is found is held here first, so the question is seen.
+    // Issue #4962: an entry shown before a storage event (or just removed in the store) is still visible.
     // The first item found (this key, then the splits in order) is the one asked about and the one a yes
     // passes — the same store gives the same item, so one yes never asks twice.
     if (!paneUnknownMarksRef.current) return false;
+    const shownPane = paneMarksRef.current.key === key ? paneMarksRef.current.entries : [];
     const own = readPaneUnknownMarks(key);
-    setPaneMarks({ key, entries: own });
+    showPaneMarks(key, own);
     let foundKey = key;
     let found = own.find((entry) => entry.text === text && entry.target === target);
+    if (found === undefined) {
+      found = shownPane.find((entry) => entry.text === text && entry.target === target);
+    }
     for (let i = 0; found === undefined && i < MAX_SPLITS; i += 1) {
       const other = getSplitDraftKey(worktreeId, i);
       if (other === key) continue;
@@ -824,7 +886,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       },
       found,
     );
-  }, [worktreeId]);
+  }, [worktreeId, showPaneMarks, showUnknownMark]);
   /**
    * Issue #4535 r7: this composer's tags for the draft `key` (none while they are another draft's).
    * Issue #4604 (W-1): `key` is the key of the text being sent (`draft.key`), never a passive copy.
@@ -1018,11 +1080,15 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       retargetUnknownRef.current = { key, generation: marks.generation };
     }
     setUnknownReason(null);
-    if (draftKeyRef.current === key) setUnknownMark(mark);
+    if (draftKeyRef.current === key) {
+      const storedMark = readSendUnknownMark(key);
+      const stored = storedMark !== null && storedMark.text === text && storedMark.target === target;
+      showUnknownMark(key, mark, stored);
+    }
     setError(null);
-    setConfirmingResend(false);
+    closeResendAsk();
     setConfirmedForBoth(null);
-  }, [setConfirmedForBoth, heldUnknownOf]);
+  }, [setConfirmedForBoth, heldUnknownOf, showUnknownMark, closeResendAsk]);
   useEffect(() => {
     planReviewActiveRef.current = !!planReviewActive;
   }, [planReviewActive]);
@@ -1147,10 +1213,10 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
               ? { key: draftKey, generation: newRetargetGeneration() }
               : null;
     // Issue #4503: the draft's mark comes back with it (a question or a confirmation does not).
-    setUnknownMark(stored.sendMark);
+    showUnknownMark(draftKey, stored.sendMark, true);
     // Issue #4638: and its pane entries (made from the value).
-    setPaneMarks({ key: draftKey, entries: stored.sendEntries.filter((entry) => entry.via === 'pane') });
-    setConfirmingResend(false);
+    showPaneMarks(draftKey, stored.sendEntries);
+    closeResendAsk();
     setConfirmedForBoth(null);
     return () => {
       if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
@@ -1189,9 +1255,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     () =>
       subscribeSendMark(draftKey, (entries, marks) => {
         holdMarks(draftKey, marks);
-        setPaneMarks({ key: draftKey, entries: entries.filter((entry) => entry.via === 'pane') });
+        showPaneMarks(draftKey, entries);
       }),
-    [draftKey, holdMarks],
+    [draftKey, holdMarks, showPaneMarks],
   );
 
   // Issue #4535 r7 (INV-V2a): a text the send fence handed back into this draft, with its tag — both
@@ -1232,10 +1298,12 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       }
       // Its "unknown": held unless one is held, or this composer's own asked send let it go (#4616).
       if (incoming.kind === 'unknown') holdMarks(draftKey, { kind: 'unknown', generation: incoming.generation, tags: [] });
+      // Issue #4962: the notices follow the store from one read (the event's value may be older than the store).
+      syncNoticesFromStore(draftKey);
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [draftKey, holdMarks]);
+  }, [draftKey, holdMarks, syncNoticesFromStore]);
 
   // Debounced save of draft message to localStorage (per-split key, Issue #728; per-instance key
   // for the tile, Issue #4419)
@@ -1302,14 +1370,14 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     const storedText = now.text;
     adoptKnownDraftText(key, storedText, 'load');
     storedTextRef.current = { key, text: storedText };
-    setPaneMarks({ key, entries: now.sendEntries.filter((entry) => entry.via === 'pane') });
-    setUnknownMark(now.sendMark);
+    showPaneMarks(key, now.sendEntries);
+    showUnknownMark(key, now.sendMark, true);
     setDraft((prev) => (prev.key === key ? { key, text: storedText } : prev));
     setDraftUnreadableKey((current) => (current === key ? null : current));
     if (unreadableKeyRef.current === key) unreadableKeyRef.current = null;
     draftConflictRef.current = null;
     setDraftConflict(null);
-  }, [draftConflict]);
+  }, [draftConflict, showPaneMarks, showUnknownMark]);
   const overwriteConflictDraft = useCallback(() => {
     if (!draftConflict) return;
     const { key } = draftConflict;
@@ -1334,9 +1402,9 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     draftConflictRef.current = null;
     setDraftUnreadableKey((current) => (current === key ? null : current));
     if (unreadableKeyRef.current === key) unreadableKeyRef.current = null;
-    setPaneMarks({ key, entries: entries.filter((entry) => entry.via === 'pane') });
-    setUnknownMark(sendMark);
-  }, []);
+    showPaneMarks(key, entries);
+    showUnknownMark(key, sendMark, true);
+  }, [showPaneMarks, showUnknownMark]);
 
   /** The draft was sent: forget it (and any save still waiting, so it is not written back). */
   // Issue #4604 S13: one write — the text, its #4503 mark and the marks the send lets go. Returns whether
@@ -1355,10 +1423,10 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       return result.removed;
     }
     // Issue #4503: the draft went — so does its mark (nothing is left to send again).
-    setUnknownMark(null);
+    showUnknownMark(draftKey, null, true);
     setConfirmedForBoth(null);
     return result.removed;
-  }, [draftKey, setConfirmedForBoth, releaseSentTags, showStoredDraft]);
+  }, [draftKey, setConfirmedForBoth, releaseSentTags, showStoredDraft, showUnknownMark]);
 
   // Issue #4877 r2/r3 (INV-9 × H3): unmount and pagehide flush the band's latest typed text into the store
   // with the same addition as W2 (INV-8'), without changing the store's shape. When the write went in,
@@ -1767,14 +1835,16 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
 
   /** Issue #4503: the person confirmed sending the same draft again — a new send. */
   const confirmResend = useCallback(() => {
-    setConfirmingResend(false);
+    closeResendAsk();
     // Issue #4638 S15 t3 (I-2′): the yes names the item the question was about.
     setConfirmedForBoth(askedRef.current);
     void submitMessage();
-  }, [submitMessage, setConfirmedForBoth]);
+  }, [submitMessage, setConfirmedForBoth, closeResendAsk]);
   const cancelResend = useCallback(() => {
-    setConfirmingResend(false);
-  }, []);
+    closeResendAsk();
+    // Issue #4962: after the question closes, the notices follow the store (a mark gone there goes here too).
+    syncNoticesFromStore(draftKey);
+  }, [closeResendAsk, syncNoticesFromStore, draftKey]);
   /**
    * Issue #4962: the person checked the terminal and lets this draft's notice go. A send the server itself could
    * not tell about has its key on no message, so nothing else ends the notice. Nothing is sent and the text
@@ -1792,11 +1862,11 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       asked.text === entry.text &&
       asked.target === entry.target
     ) {
-      setConfirmingResend(false);
+      closeResendAsk();
       setPaneAsk(null);
     }
     textareaRef.current?.focus();
-  }, [draftKey, confirmingResend, paneAsk]);
+  }, [draftKey, confirmingResend, paneAsk, closeResendAsk]);
   /** Issue #4535: the person said yes — send the handed-back text to this To (a new send). */
   // Issue #4607: the yes to a store that cannot be read holds for this one send only.
   // Issue #4607 r3 (INV-V2c''): the yes is to the To the question named — if the To is another now,
