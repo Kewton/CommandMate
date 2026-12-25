@@ -1144,7 +1144,7 @@ describe('[#4638 S15 T14] the delivery lets go only its own entry', () => {
     await waitFor(() => expect(posts).toHaveLength(2));
     await flush();
     act(() => {
-      server.set([{ id: 'srv-b', worktreeId: WT, role: 'user', content: B, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false }]);
+      server.set([{ id: 'srv-b', worktreeId: WT, role: 'user', content: B, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[1]!.operationKey] }]);
     });
     await flush();
     expect(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }]);
@@ -1154,10 +1154,13 @@ describe('[#4638 S15 T14] the delivery lets go only its own entry', () => {
 
   it('A unknown, then A’s echo: the entry goes; the notice goes; A again is sent at once (I-3)', async () => {
     await renderPane();
-    await sentUnknown(A);
+    queue.push(dropped);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush();
     expectNoticeFor(A);
     act(() => {
-      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false }]);
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[0]!.operationKey] }]);
     });
     await flush();
     expect(paneEntries()).toEqual([]);
@@ -1808,5 +1811,129 @@ describe('[#4638 S15 t5 R08・I-2′ 3] a confirmed resend of another split’s 
     await send(A, 1);
     expect(confirmRow(1), 'A is asked').not.toBeNull();
     expect(posts).toHaveLength(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #4962 R3: the person removes a notice after checking
+// ---------------------------------------------------------------------------
+
+describe('[#4962 R3] the person removes a notice after checking', () => {
+  const removeButton = (text: string, split = 0) =>
+    composer(split).queryByRole('button', { name: JA.removeAria.replace('{text}', text) });
+  async function remove(text: string, split = 0): Promise<void> {
+    const button = removeButton(text, split);
+    expect.soft(button, 'the remove button').not.toBeNull();
+    if (button !== null) {
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      await flush();
+    }
+  }
+
+  it('M-a: A unknown → ［消す］: the entry and notice go, the notice stays gone, A’s Enter sends', async () => {
+    const view = await renderPane();
+    await sentUnknown(A);
+    await remove(A);
+    expect.soft(paneEntries()).toEqual([]);
+    expect.soft(notice()).toBeNull();
+    expect.soft(posts).toHaveLength(1);
+    view.unmount();
+    await renderPane();
+    expect.soft(notice()).toBeNull();
+    queue.push(s1(A));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect.soft(posts).toHaveLength(2);
+    expect.soft(confirmRow()).toBeNull();
+  });
+
+  it('M-b: both unknown → B’s ［消す］: only A stays, its notice is up, B’s button is gone, POST stays 2', async () => {
+    await renderPane();
+    await bothUnknown();
+    expect.soft(removeButton(A)).not.toBeNull();
+    expect.soft(removeButton(B)).not.toBeNull();
+    await remove(B);
+    expect.soft(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    expectNoticeFor(A);
+    expect.soft(removeButton(B)).toBeNull();
+    expect.soft(posts).toHaveLength(2);
+  });
+
+  it('M-c: A unknown → type “typed after” → ［消す］: the typed text stays, POST stays 1', async () => {
+    await renderPane();
+    await sentUnknown(A);
+    type('typed after');
+    await flush();
+    await remove(A);
+    expect.soft(textarea().value).toBe('typed after');
+    expect.soft(posts).toHaveLength(1);
+  });
+
+  it('M-d: A unknown → A’s Enter asks → A’s ［消す］: the question closes, A stays, the next Enter sends', async () => {
+    await renderPane();
+    await sentUnknown(A);
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await remove(A);
+    expect.soft(confirmRow()).toBeNull();
+    expect.soft(textarea().value).toBe(A);
+    expect.soft(posts).toHaveLength(1);
+    queue.push(s1(A));
+    await pressEnter();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect.soft(posts).toHaveLength(2);
+  });
+
+  it('M-e: both unknown → A’s Enter asks → B’s ［消す］: A’s question stays, only A stays, POST 2', async () => {
+    await renderPane();
+    await bothUnknown();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await remove(B);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }]);
+    expect.soft(posts).toHaveLength(2);
+    await expectAskedThenOneMore(A);
+  });
+
+  it('M-f: the same seat’s two splits: split 1 has no ［消す］ for split 0’s A, split 0 has one', async () => {
+    render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} instanceId="claude" />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    await sentUnknown(A);
+    await send(A, 1);
+    expect.soft(confirmRow(1), 'split 1 asks').not.toBeNull();
+    expect.soft(removeButton(A, 1)).toBeNull();
+    expect.soft(removeButton(A, 0)).not.toBeNull();
+  });
+
+  it('M-g: A dropped → offline Enter asks → ［送り直す］ refused → the first key’s row ends both rows and the entry', async () => {
+    await renderPane();
+    queue.push(dropped);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush();
+    goOffline();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(posts).toHaveLength(1);
+    await pressYes();
+    expect.soft(posts).toHaveLength(1);
+    act(() => {
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[0]!.operationKey] }]);
+    });
+    await flush();
+    expect.soft(paneEntries()).toEqual([]);
+    await toggleSurface();
+    const rows = screen.queryAllByTestId(`row-${A}`);
+    expect.soft(rows).toHaveLength(1);
+    expect.soft(rows[0]?.getAttribute('data-optimistic')).toBe('');
   });
 });
