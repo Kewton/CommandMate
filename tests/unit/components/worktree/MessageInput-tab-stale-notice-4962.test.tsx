@@ -474,6 +474,33 @@ describe('[#4962 T4] an awaited mark removed by tab 1', () => {
   });
 });
 
+describe('[#4962 T4c] [Do not send] after an awaited mark removed by tab 1, before the event arrives', () => {
+  it('T4c awaited mark removed by tab 1, Enter asks, [Do not send]: display matches the saved null mark; Enter sends A once', async () => {
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    expect.soft(notice(b)).not.toBeNull();
+    writeMark('a', { set: null });
+    ledger.dropQueue();
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(pressNo(b)).toBe(true);
+    expect.soft(readSendUnknownMark(K)).toBeNull();
+    expect.soft(notice(b)).toBeNull();
+    expect.soft(posts().length).toBe(0);
+    expect.soft(textarea(b).value).toBe(A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(false);
+    expect.soft(posts().length).toBe(1);
+    expect.soft(posts()[0]?.content).toBe(A);
+  });
+});
+
 describe('[#4962 T5] tab 2 writes nothing for the event; draft text, marks and entries stay', () => {
   const states: StateName[] = ['confirming', 'typing', 'other'];
   const cases: Array<[EventName | 'added', StateName]> = [
@@ -1230,6 +1257,28 @@ describe('[#4962 H5] awaited mark written by tab 1 before the event asks', () =>
     enterKey(b);
     await settle('b', 80);
     expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+  });
+});
+
+describe('[#4962 H5b] changing the text away and back hides the question and shows the notice', () => {
+  it('H5b H5 shape → Enter asks (POST 0) → C → A (no [Do not send], no Enter): notice shown, no question, POST 0', async () => {
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    expect.soft(notice(b)).toBeNull();
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    expect.soft(readSendUnknownMark(K)?.text).toBe(A);
+    expect.soft(notice(b)).toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(askShown(b)).toBe(true);
+    expect.soft(posts().length).toBe(0);
+    typeText(b, C);
+    expect.soft(askShown(b)).toBe(false);
+    typeText(b, A);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(askShown(b)).toBe(false);
     expect.soft(posts().length).toBe(0);
   });
 });
