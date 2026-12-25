@@ -7,6 +7,7 @@
  * @vitest-environment node
  */
 
+import { inspect } from 'node:util';
 import { vi, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import type { NextRequest } from 'next/server';
@@ -31,7 +32,7 @@ import {
 const mockState = vi.hoisted(() => ({
   makeClaim: null as null | (() => unknown),
   row: 'none',
-  warnings: [] as unknown[][],
+  logs: [] as { level: string; args: unknown[] }[],
   sent: 0,
 }));
 
@@ -111,13 +112,14 @@ vi.mock('@/lib/realtime/terminal-broadcast', async (importOriginal) => ({
 }));
 vi.mock('@/lib/ws-server', () => ({ broadcastMessage: vi.fn() }));
 vi.mock('@/lib/logger', () => {
+  const record = (level: string) => (...args: unknown[]) => {
+    mockState.logs.push({ level, args });
+  };
   const makeLogger = () => ({
-    info: () => {},
-    warn: (...args: unknown[]) => {
-      mockState.warnings.push(args);
-    },
-    error: () => {},
-    debug: () => {},
+    info: record('info'),
+    warn: record('warn'),
+    error: record('error'),
+    debug: record('debug'),
     withContext: () => makeLogger(),
   });
   return { createLogger: () => makeLogger() };
@@ -304,18 +306,20 @@ function buildClaim(
   }
 }
 
+// The message text is searched in every log of every level, whatever its event name.
 function collectWarnings(): RowWarning[] {
   const warnings: RowWarning[] = [];
-  for (const args of mockState.warnings) {
-    const event = args[0];
-    if (typeof event !== 'string' || !event.startsWith('send-operation-row-')) continue;
-
-    const serialized = JSON.stringify(args) ?? '';
+  for (const { level, args } of mockState.logs) {
+    const serialized = inspect(args, { depth: null, maxStringLength: null });
     for (const text of ['first line 4962', 'second line 4962', 'another body 4962']) {
       if (serialized.includes(text)) {
-        throw new Error(`Row warning logged message text: ${serialized}`);
+        throw new Error(`A ${level} log has message text: ${serialized}`);
       }
     }
+
+    const event = args[0];
+    if (typeof event !== 'string' || !event.startsWith('send-operation-row-')) continue;
+    if (level !== 'warn') throw new Error(`${event} was logged as ${level}, not warn`);
 
     const data = (
       typeof args[1] === 'object' && args[1] !== null ? args[1] : {}
@@ -330,7 +334,7 @@ function collectWarnings(): RowWarning[] {
 }
 
 async function run(row: Record<string, unknown>): Promise<Observation> {
-  mockState.warnings.length = 0;
+  mockState.logs.length = 0;
   mockState.sent = 0;
   mockState.makeClaim = null;
   finished.length = 0;
