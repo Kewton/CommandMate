@@ -1128,7 +1128,7 @@ describe('[#4638 S15 T12] the typing’s save and the entry', () => {
     type(B);
     await first.settle(u1);
     await flush(700);
-    const raw = JSON.parse(window.localStorage.getItem(getDraftValueKey(getSplitDraftKey(WT, 0)))!) as { text: string };
+    const raw = JSON.parse(window.localStorage.getItem(getDraftValueKey(getSplitDraftKey(WT, 0))) ?? '{}') as { text: string };
     expect(raw.text).toBe(B);
     expect(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }]);
     expectNoticeFor(A);
@@ -1144,7 +1144,7 @@ describe('[#4638 S15 T14] the delivery lets go only its own entry', () => {
     await waitFor(() => expect(posts).toHaveLength(2));
     await flush();
     act(() => {
-      server.set([{ id: 'srv-b', worktreeId: WT, role: 'user', content: B, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[1]!.operationKey] }]);
+      server.set([{ id: 'srv-b', worktreeId: WT, role: 'user', content: B, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[1]?.operationKey ?? 'no key'] }]);
     });
     await flush();
     expect(paneEntries()).toEqual([{ text: A, target: TARGET_CLAUDE }]);
@@ -1160,7 +1160,7 @@ describe('[#4638 S15 T14] the delivery lets go only its own entry', () => {
     await flush();
     expectNoticeFor(A);
     act(() => {
-      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[0]!.operationKey] }]);
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[0]?.operationKey ?? 'no key'] }]);
     });
     await flush();
     expect(paneEntries()).toEqual([]);
@@ -1927,7 +1927,7 @@ describe('[#4962 R3] the person removes a notice after checking', () => {
     await pressYes();
     expect.soft(posts).toHaveLength(1);
     act(() => {
-      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[0]!.operationKey] }]);
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [posts[0]?.operationKey ?? 'no key'] }]);
     });
     await flush();
     expect.soft(paneEntries()).toEqual([]);

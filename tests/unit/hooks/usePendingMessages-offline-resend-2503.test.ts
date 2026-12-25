@@ -363,7 +363,7 @@ describe('usePendingMessages — automatic resend on recovery (Issue #2503)', ()
     rerender({ serverMessages: [], connectivity: OFFLINE });
     await flush();
     act(() => {
-      result.current.retry(result.current.pending[0].tempId);
+      result.current.retry(result.current.pending[0]?.tempId ?? 'no row');
     });
     await flush();
     expect(sendFn).toHaveBeenCalledTimes(3);

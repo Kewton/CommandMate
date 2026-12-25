@@ -102,8 +102,8 @@ async function runRow(row: { prev: PrevOutcome; held: boolean; echo: boolean }):
   state.answers = [FIRST[row.prev]];
   act(() => hook.result.current.sendOptimistic('hello', TO_X));
   await wait(60);
-  const id = hook.result.current.pending[0]!.tempId;
-  expect(hook.result.current.pending[0]!.status).toBe(row.prev === 'sent' || row.prev === 'not_sent' || row.prev === 'failed' ? 'error' : 'unknown');
+  const id = hook.result.current.pending[0]?.tempId ?? 'no row';
+  expect(hook.result.current.pending[0]?.status).toBe(row.prev === 'sent' || row.prev === 'not_sent' || row.prev === 'failed' ? 'error' : 'unknown');
   if (row.prev === 'held-unknown') {
     state.held = true;
     act(() => hook.result.current.retry(id, { confirmedResend: true }));
@@ -115,11 +115,11 @@ async function runRow(row: { prev: PrevOutcome; held: boolean; echo: boolean }):
   // The person's retry: confirmed for an `unknown` row (its question), the plain [retry] otherwise (a held row's).
   act(() => hook.result.current.retry(id, row.prev === 'unknown' ? { confirmedResend: true } : undefined));
   await wait(10);
-  const p = hook.result.current.pending.find((cur) => cur.tempId === id)!;
-  const shown = hook.result.current.messages.find((m) => m.id === id)!;
-  const status = p.status as HeldUnknownObservation['status'];
-  const display = shown.optimisticState as HeldUnknownObservation['display'];
-  const gateHeld = p.gateHeld === true;
+  const p = hook.result.current.pending.find((cur) => cur.tempId === id);
+  const shown = hook.result.current.messages.find((m) => m.id === id);
+  const status = (p?.status ?? 'no row') as HeldUnknownObservation['status'];
+  const display = (shown?.optimisticState ?? 'no row') as HeldUnknownObservation['display'];
+  const gateHeld = p?.gateHeld === true;
   const postsAtHold = state.posts;
   if (row.echo) {
     const key = row.prev === 'failed' || row.prev === 'not_sent'
@@ -253,16 +253,16 @@ describe('[#4622] around the table', () => {
     state.answers = [first];
     act(() => hook.result.current.sendOptimistic('hello', TO_X));
     await wait(30);
-    const id = hook.result.current.pending[0]!.tempId;
+    const id = hook.result.current.pending[0]?.tempId ?? 'no row';
     // The retried attempt's clock is armed with the short timeout (20 ms) and the gate holds it.
     state.held = true;
     act(() => hook.result.current.retry(id, { confirmedResend: true }));
     await wait(5);
-    expect(hook.result.current.pending[0]!.status).toBe(status);
+    expect(hook.result.current.pending[0]?.status).toBe(status);
     await wait(80);
-    const p = hook.result.current.pending.find((cur) => cur.tempId === id)!;
-    expect(p.status).toBe(status);
-    expect(p.gateHeld).toBe(true);
+    const p = hook.result.current.pending.find((cur) => cur.tempId === id);
+    expect(p?.status).toBe(status);
+    expect(p?.gateHeld).toBe(true);
     expect(hook.result.current.messages.find((m) => m.id === id)?.optimisticState).toBe('held');
     expect(state.posts).toBe(1);
     hook.unmount();
@@ -275,7 +275,7 @@ describe('[#4622] around the table', () => {
       state.answers = [first];
       act(() => hook.result.current.sendOptimistic('hello', TO_X));
       await wait(30);
-      const id = hook.result.current.pending[0]!.tempId;
+      const id = hook.result.current.pending[0]?.tempId ?? 'no row';
       state.held = true;
       act(() => hook.result.current.retry(id, { confirmedResend: true }));
       await wait(10);

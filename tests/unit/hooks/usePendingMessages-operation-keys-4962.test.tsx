@@ -196,7 +196,7 @@ function open(
       if (result !== undefined) answers.push({ result });
       const before = new Set(hook.result.current.pending.map((p) => p.tempId));
       act(() => hook.result.current.sendOptimistic(text, options ?? TO));
-      const id = hook.result.current.pending.find((p) => !before.has(p.tempId))!.tempId;
+      const id = hook.result.current.pending.find((p) => !before.has(p.tempId))?.tempId ?? 'no row';
       await tick();
       return id;
     },

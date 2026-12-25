@@ -311,15 +311,17 @@ function collectWarnings(): RowWarning[] {
   const warnings: RowWarning[] = [];
   for (const { level, args } of mockState.logs) {
     const serialized = inspect(args, { depth: null, maxStringLength: null });
-    for (const text of ['first line 4962', 'second line 4962', 'another body 4962']) {
-      if (serialized.includes(text)) {
-        throw new Error(`A ${level} log has message text: ${serialized}`);
-      }
+    if (['first line 4962', 'second line 4962', 'another body 4962'].some((text) => serialized.includes(text))) {
+      warnings.push({ event: `message text in a ${level} log`, operationKey: null, messageId: null });
+      continue;
     }
 
     const event = args[0];
     if (typeof event !== 'string' || !event.startsWith('send-operation-row-')) continue;
-    if (level !== 'warn') throw new Error(`${event} was logged as ${level}, not warn`);
+    if (level !== 'warn') {
+      warnings.push({ event: `${event} logged as ${level}`, operationKey: null, messageId: null });
+      continue;
+    }
 
     const data = (
       typeof args[1] === 'object' && args[1] !== null ? args[1] : {}

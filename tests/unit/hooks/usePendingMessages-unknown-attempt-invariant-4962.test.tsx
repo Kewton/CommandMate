@@ -182,7 +182,7 @@ function open(start: PendingConnectivity) {
     send: async (options: OptimisticSendOptions = TO_SEAT, text: string = TEXT): Promise<string> => {
       const before = new Set(hook.result.current.pending.map((p) => p.tempId));
       act(() => hook.result.current.sendOptimistic(text, options));
-      const id = hook.result.current.pending.find((p) => !before.has(p.tempId))!.tempId;
+      const id = hook.result.current.pending.find((p) => !before.has(p.tempId))?.tempId ?? 'no row';
       await tick();
       return id;
     },

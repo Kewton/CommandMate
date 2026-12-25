@@ -60,12 +60,12 @@ describe('[#4962 R3] operation keys on the "did it arrive?" pane entries', () =>
   it('[D-2] an add without keys or with an empty list writes the pre-#4962 string and reads no keys', () => {
     writeSendUnknownMark(K, { add: paneItem('hello', 'plain-target') });
     expect.soft(raw()).toBe(BEFORE_4962);
-    expect.soft('operationKeys' in readPaneUnknownMarks(K)[0]!).toBe(false);
+    expect.soft('operationKeys' in (readPaneUnknownMarks(K)[0] ?? { operationKeys: 'no entry' })).toBe(false);
 
     window.localStorage.clear();
     writeSendUnknownMark(K, { add: paneItem('hello', 'plain-target', []) });
     expect.soft(raw()).toBe(BEFORE_4962);
-    expect.soft('operationKeys' in readPaneUnknownMarks(K)[0]!).toBe(false);
+    expect.soft('operationKeys' in (readPaneUnknownMarks(K)[0] ?? { operationKeys: 'no entry' })).toBe(false);
   });
 
   it('[D-3] adding the same text and target with more keys merges keys in place and keeps entry order', () => {
@@ -144,7 +144,7 @@ describe('[#4962 R3] operation keys on the "did it arrive?" pane entries', () =>
       expect.soft(draft.marks.kind).toBe('absent');
       expect.soft(draft.text).toBe('draft');
       expect.soft(entries).toEqual([paneItem('other', TARGET), paneItem('hello', TARGET)]);
-      expect.soft('operationKeys' in entries[1]!).toBe(false);
+      expect.soft('operationKeys' in (entries[1] ?? { operationKeys: 'no entry' })).toBe(false);
     },
   );
 

@@ -213,7 +213,7 @@ describe('[#4503] U1・U2: an unknown outcome is not a failure, and is never res
     await flush();
     let restored: string | undefined = 'unset';
     act(() => {
-      restored = result.current.discard(result.current.pending[0].tempId);
+      restored = result.current.discard(result.current.pending[0]?.tempId ?? 'no row');
     });
     expect(restored).toBeUndefined();
     expect(result.current.messages).toHaveLength(0);
@@ -256,14 +256,14 @@ describe('[#4503] U1・U2: an unknown outcome is not a failure, and is never res
     const { result, rerender } = renderPending(sendFn, {}, { timeoutMs: 60_000 });
     act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
     await flush();
-    expect(result.current.messages[0].optimisticState).toBe('unknown');
+    expect(result.current.messages[0]?.optimisticState).toBe('unknown');
     act(() => result.current.sendOptimistic('hello', { cliToolId: 'antigravity' }));
     await flush();
     const [, newer] = result.current.pending.map((p) => p.tempId);
     rerender({ serverMessages: [serverUserMessage('hello', 's1', Date.now() + 1000, sentKeys(sendFn, 0))], connectivity: ONLINE, timeoutMs: 60_000 });
     await flush();
     expect(result.current.pending.map((p) => p.tempId)).toEqual([newer]);
-    expect(result.current.pending[0].status).toBe('sending');
+    expect(result.current.pending[0]?.status).toBe('sending');
     expect(sendFn).toHaveBeenCalledTimes(2);
   });
 

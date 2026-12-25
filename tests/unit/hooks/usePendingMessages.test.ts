@@ -247,7 +247,7 @@ describe('usePendingMessages', () => {
     act(() => {
       result.current.sendOptimistic('bye', { cliToolId: 'claude' });
     });
-    const tempId = result.current.pending[0].tempId;
+    const tempId = result.current.pending[0]?.tempId ?? 'no row';
 
     let returned: string | undefined;
     act(() => {

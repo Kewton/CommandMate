@@ -129,7 +129,7 @@ function open(start: PendingConnectivity | undefined, { hold = true, ...told }: 
   const newRow = async (text: string) => {
     const before = new Set(hook.result.current.pending.map((p) => p.tempId));
     act(() => hook.result.current.sendOptimistic(text, TO));
-    const id = hook.result.current.pending.find((p) => !before.has(p.tempId))!.tempId;
+    const id = hook.result.current.pending.find((p) => !before.has(p.tempId))?.tempId ?? 'no row';
     await tick();
     return id;
   };
