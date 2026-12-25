@@ -20,6 +20,8 @@
  * @module lib/drafts/message-draft
  */
 
+import { isSendOperationKey } from '@/types/send-operation-key';
+
 /** localStorage key prefix for draft message persistence */
 export const DRAFT_STORAGE_KEY_PREFIX = 'commandmate:draft-message:';
 
@@ -256,6 +258,8 @@ export interface SendUnknownEntry {
   text: string;
   target: string;
   via?: 'pane';
+  /** Issue #4962: the keys of the sends this entry stands for (a pane entry only), when they are known. Not part of what makes two entries the same. */
+  operationKeys?: string[];
 }
 
 /**
@@ -268,6 +272,8 @@ export interface ConfirmedSendUnknown {
   key: string;
   text: string;
   target: string;
+  /** Issue #4962: the item's keys, handed to the row (`resendOf`). Not part of what the yes is for (`key`, `text`, `target`). */
+  operationKeys?: string[];
 }
 
 /** Issue #4638: what {@link writeSendUnknownMark} is asked to do to a draft's set. */
@@ -460,13 +466,26 @@ function parseSendUnknownMark(value: unknown): SendUnknownMark | null {
   return typeof text === 'string' && typeof target === 'string' ? { text, target } : null;
 }
 
+/** Issue #4962: the keys of a stored entry — those of the agreed shape, once each; none: undefined (the entry itself stays). */
+function readEntryKeys(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const keys: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !isSendOperationKey(item) || keys.includes(item)) continue;
+    keys.push(item);
+  }
+  return keys.length > 0 ? keys : undefined;
+}
+
 /** Issue #4638: one entry of the set's array (null: not one — the value is junk). */
 function parseSendUnknownEntry(value: unknown): SendUnknownEntry | null {
   const mark = Array.isArray(value) ? null : parseSendUnknownMark(value);
   if (mark === null) return null;
-  const via = (value as { via?: unknown }).via;
+  const { via, operationKeys } = value as { via?: unknown; operationKeys?: unknown };
   if (via === undefined) return mark;
-  return via === 'pane' ? { ...mark, via: 'pane' } : null;
+  if (via !== 'pane') return null;
+  const keys = readEntryKeys(operationKeys);
+  return keys === undefined ? { ...mark, via: 'pane' } : { ...mark, via: 'pane', operationKeys: keys };
 }
 
 /**
@@ -495,7 +514,13 @@ function parseSendMarkColumn(value: unknown): SendUnknownEntry[] | null {
 function encodeSendMarkColumn(entries: readonly SendUnknownEntry[]): SendUnknownMark | SendUnknownEntry[] | null {
   if (entries.length === 0) return null;
   if (entries.length === 1 && entries[0]!.via === undefined) return { text: entries[0]!.text, target: entries[0]!.target };
-  return entries.map((entry) => (entry.via === 'pane' ? { text: entry.text, target: entry.target, via: 'pane' as const } : { text: entry.text, target: entry.target }));
+  return entries.map((entry) => {
+    if (entry.via !== 'pane') return { text: entry.text, target: entry.target };
+    const keys = entry.operationKeys;
+    return keys !== undefined && keys.length > 0
+      ? { text: entry.text, target: entry.target, via: 'pane' as const, operationKeys: keys }
+      : { text: entry.text, target: entry.target, via: 'pane' as const };
+  });
 }
 
 const awaitedOf = (entries: readonly SendUnknownEntry[]): SendUnknownMark | null => {
@@ -507,9 +532,9 @@ const sameEntry = (a: SendUnknownEntry, b: SendUnknownEntry): boolean => a.text 
 
 /**
  * Issue #4638 (design §3-2 (c)): the set after `change` — the awaited road holds at most one (a new one
- * replaces it, first in the set); the same pane entry is one; at most {@link PANE_UNKNOWN_MARKS_MAX} pane
- * entries (the oldest goes); a release lets only that pane entry go (the awaited mark of the same text is
- * another road's).
+ * replaces it, first in the set); the same pane entry is one (its keys add up, the earlier ones first);
+ * at most {@link PANE_UNKNOWN_MARKS_MAX} pane entries (the oldest goes); a release lets only that pane
+ * entry go (the awaited mark of the same text is another road's).
  */
 function nextSendMarks(prev: readonly SendUnknownEntry[], change: SendMarkChange): SendUnknownEntry[] {
   if ('set' in change) {
@@ -517,8 +542,23 @@ function nextSendMarks(prev: readonly SendUnknownEntry[], change: SendMarkChange
     return change.set === null ? panes : [{ text: change.set.text, target: change.set.target }, ...panes];
   }
   if ('add' in change) {
-    const entry: SendUnknownEntry = { text: change.add.text, target: change.add.target, via: 'pane' };
-    if (prev.some((cur) => sameEntry(cur, entry))) return [...prev];
+    const addedKeys = readEntryKeys(change.add.operationKeys);
+    const entry: SendUnknownEntry = {
+      text: change.add.text,
+      target: change.add.target,
+      via: 'pane',
+      ...(addedKeys !== undefined ? { operationKeys: addedKeys } : {}),
+    };
+    const at = prev.findIndex((cur) => sameEntry(cur, entry));
+    if (at !== -1) {
+      if (addedKeys === undefined) return [...prev];
+      const existing = prev[at]!.operationKeys ?? [];
+      const keys = readEntryKeys([...existing, ...addedKeys]);
+      if (keys === undefined) return [...prev];
+      const next = [...prev];
+      next[at] = { ...prev[at]!, operationKeys: keys };
+      return next;
+    }
     const next = [...prev, entry];
     const panes = next.filter(isPaneEntry);
     if (panes.length <= PANE_UNKNOWN_MARKS_MAX) return next;
