@@ -140,8 +140,28 @@ const CLIENT_JS = [
   'setInterval(() => {}, 1 << 30);',
 ].join('\n');
 
-/** `launch.sh <outFile> <command...>` -> the PID of an orphan, on stdout. */
-const LAUNCH_SH = ['#!/bin/bash', 'out=$1', 'shift', 'nohup "$@" > "$out" 2>&1 &', 'echo $!', ''].join('\n');
+/**
+ * `launch.cjs <outFile> <command...>` -> one JSON line `{pid, start}` of the orphan, on stdout.
+ *
+ * node does not collect its child until the event loop runs again, so the `ps` read in the same
+ * synchronous step as the spawn still names the child that was just started: its number cannot
+ * have been given to anyone else yet (Issue #4947).
+ */
+const LAUNCH_CJS = [
+  "const { spawn, spawnSync } = require('child_process');",
+  "const fs = require('fs');",
+  'const [out, command, ...args] = process.argv.slice(2);',
+  'const fd = fs.openSync(out, "a");',
+  "const child = spawn('nohup', [command, ...args], { stdio: ['ignore', fd, fd] });",
+  'fs.closeSync(fd);',
+  "const start = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {",
+  '  encoding: "utf8",',
+  "  env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },",
+  "}).stdout.trim().replace(/ +/g, ' ');",
+  "process.stdout.write(JSON.stringify({ pid: child.pid, start }) + '\\n');",
+  'child.unref();',
+  '',
+].join('\n');
 
 /** A stand-in for `npm start` that just stays up until it is killed. */
 const NPM_STUB = ['#!/bin/sh', 'exec sleep 120', ''].join('\n');
@@ -163,7 +183,7 @@ function makeFixtureDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-stop-2488-'));
   fs.writeFileSync(path.join(dir, 'slow-exit.js'), SLOW_EXIT_JS);
   fs.writeFileSync(path.join(dir, 'client.js'), CLIENT_JS);
-  fs.writeFileSync(path.join(dir, 'launch.sh'), LAUNCH_SH, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'launch.cjs'), LAUNCH_CJS);
   return dir;
 }
 
@@ -178,24 +198,45 @@ function alive(pid: number): boolean {
   }
 }
 
+/** A start that is not the stand-in's own: the epoch, as `ps` prints it (Issue #4947). */
+const OTHER_START = 'Thu Jan 1 00:00:00 1970';
+
+/** Where the npm stand-in writes its own start before `exec sleep`, named for its PID (Issue #4947). */
+const npmStubStartOf = (pid: number): string => path.join(orphanCwd ?? '', 'bin', `npm.${pid}`);
+
 /** To be called right after the launch. One that ended already has no start to know it by, and is left out. */
 function noteOrphan(pid: number): void {
   const orphan = fixtureOf(pid);
   if (orphan.start !== '') orphans.push(orphan);
 }
 
+interface LaunchResult {
+  pid: number;
+  start: string;
+}
+
+/** The launcher answers the orphan's PID and start: launch.cjs does, and so may a test's stand-in. */
+type Launcher = (args: string[], out: string) => LaunchResult;
+
+/** Runs launch.cjs, which answers `{pid, start}` on stdout. */
+function launchWithCjs(args: string[], out: string): LaunchResult {
+  const result = spawnSync(
+    process.execPath,
+    [path.join(fixtureDir, 'launch.cjs'), out, process.execPath, path.join(fixtureDir, 'slow-exit.js'), ...args],
+    { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS, cwd: orphanCwd }
+  );
+  assertSubprocessCompleted(result, 'launch.cjs');
+  return JSON.parse(result.stdout.trim()) as LaunchResult;
+}
+
 /** Starts `slow-exit.js` detached, and returns its PID plus its output file. */
-function launchOrphan(args: string[]): { pid: number; out: string } {
+function launchOrphan(args: string[], launcher: Launcher = launchWithCjs): { pid: number; out: string } {
   launched += 1;
   const out = path.join(fixtureDir, `orphan-${launched}.out`);
   fs.writeFileSync(out, '');
-  const result = spawnSync(
-    'bash',
-    [path.join(fixtureDir, 'launch.sh'), out, process.execPath, path.join(fixtureDir, 'slow-exit.js'), ...args],
-    { encoding: 'utf8', timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS, cwd: orphanCwd }
-  );
-  assertSubprocessCompleted(result, 'launch.sh');
-  const pid = Number(result.stdout.trim());
+  const launchedPair = launcher(args, out);
+  const result = { stdout: JSON.stringify(launchedPair) };
+  const pid = Number(launchedPair.pid);
   expect(Number.isInteger(pid) && pid > 0, `launch.sh printed "${result.stdout}"`).toBe(true);
   noteOrphan(pid);
   return { pid, out };
@@ -695,6 +736,105 @@ describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
       if (orphans.includes(entry)) orphans.splice(orphans.indexOf(entry), 1);
       next.kill('SIGKILL');
     }
+  });
+
+  it('Issue #4947: a pair answered by the launcher is noted as it is, and the stand-in it names is not signalled', async () => {
+    // The launcher answers the stand-in's number with another start: the pair is not the stand-in's.
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      const before = orphans.length;
+      const launched = launchOrphan(['0', 'nolisten'], () => ({ pid, start: OTHER_START }));
+      expect(launched.pid).toBe(pid);
+      expect(orphans.slice(before)).toEqual([{ pid, start: OTHER_START }]);
+
+      const port = String(await freePort());
+      expect(() => runScript(sandbox, `kill ${pid}`, { CM_PORT: port })).toThrow(/not the test's/);
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${pid} `, 'm'));
+
+      endOrphans();
+      await sleep(200);
+      expect(alive(pid)).toBe(true);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: the start the daemon stand-in wrote is noted as it is, and the stand-in it names is not signalled', async () => {
+    // The daemon's stand-in: the start written for its number is used as written, not read again from the process.
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      const before = orphans.length;
+      fs.writeFileSync(npmStubStartOf(pid), `${OTHER_START}\n`);
+      noteOrphan(pid);
+      expect(orphans.slice(before)).toEqual([{ pid, start: OTHER_START }]);
+
+      const port = String(await freePort());
+      expect(() => runScript(sandbox, `kill ${pid}`, { CM_PORT: port })).toThrow(/not the test's/);
+      const allowed = fs.readFileSync(path.join(sandbox, 'fence/allowed'), 'utf8');
+      expect(allowed).not.toMatch(new RegExp(`^${pid} `, 'm'));
+
+      endOrphans();
+      await sleep(200);
+      expect(alive(pid)).toBe(true);
+      expect(next.exitCode).toBeNull();
+      expect(next.signalCode).toBeNull();
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: no start means nothing is noted — the launch throws, and a missing daemon file leaves the list alone', async () => {
+    const next = spawn('sleep', ['120'], { stdio: 'ignore' });
+    children.push(next);
+    if (next.pid === undefined) throw new Error('the stand-in has no PID');
+    const pid = next.pid;
+    try {
+      const before = orphans.length;
+      expect(() => launchOrphan(['0', 'nolisten'], () => ({ pid, start: '' }))).toThrow();
+      expect(orphans.length).toBe(before);
+
+      fs.rmSync(npmStubStartOf(pid), { force: true });
+      noteOrphan(pid);
+      expect(orphans.length).toBe(before);
+    } finally {
+      for (let i = orphans.length - 1; i >= 0; i -= 1) {
+        if (orphans[i].pid === pid) orphans.splice(i, 1);
+      }
+      next.kill('SIGKILL');
+    }
+  });
+
+  it('Issue #4947: control — the clean-up ends a SIGTERM-ignoring orphan whose noted pair is its own', async () => {
+    const launched = launchOrphan([String(-1), 'nolisten']);
+    const entry = orphans.find((orphan) => orphan.pid === launched.pid);
+    if (!entry) throw new Error('the orphan was not noted');
+    expect(entry).toEqual(fixtureOf(launched.pid));
+
+    endOrphans();
+    await until(() => !alive(launched.pid));
+    expect(alive(launched.pid)).toBe(false);
+  });
+
+  it('Issue #4947: an orphan that ignores SIGTERM still ends by itself when its lifetime is up', async () => {
+    // The fifth argument shortens the fixture's own lifetime: this test sends no signal.
+    const ended = launchOrphan(['-1', 'nolisten', '0', '', '1500']);
+    await until(() => !alive(ended.pid));
+    expect(alive(ended.pid)).toBe(false);
   });
 });
 
