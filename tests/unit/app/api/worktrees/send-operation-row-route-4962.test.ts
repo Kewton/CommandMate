@@ -11,6 +11,8 @@
  * - F3 an archived row still answers
  * - F4 another body under the key is refused, and the first body still answers
  * - F5 another instance under the key is refused
+ * - S1 each kind of seat (primary, second, another tool) is answered from its row and refused for
+ *   another seat or body
  * - F6 an answer from the row reaches no pin, no roster mark, no ask and no relay reservation
  * - K1a a key that is the front, the back or the middle of a stored key is another key
  * - K1b an underscore in a key matches only itself
@@ -340,6 +342,34 @@ describe('send operation row route (Issue #4962 R2a)', () => {
     expect(conflict).toEqual({ status: 409, body: CONFLICT_BODY });
 
     expect(await post(body)).toEqual({ status: 200, body: replayBody(stored[0]) });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(rows()).toEqual(stored);
+  });
+
+  it.each([
+    ['the primary claude', { cliToolId: 'claude' }, { cliToolId: 'codex' }],
+    ['a second claude', { cliToolId: 'claude', instanceId: 'claude-2' }, { cliToolId: 'claude' }],
+    ['codex', { cliToolId: 'codex' }, { cliToolId: 'claude' }],
+  ])('S1 the row of %s answers its own seat and refuses another seat or body', async (_who, seat, other) => {
+    const content = 'S1 body 4962';
+    const body = { content, ...seat, operationKey: K1 };
+    const instanceId = 'instanceId' in seat ? seat.instanceId : seat.cliToolId;
+    const first = await post(body);
+    const stored = rows();
+    // The seat is taken from the request, not from the row.
+    expect(first).toEqual({ status: 201, body: { ...sentBody(stored[0]), ...seat } });
+
+    clearSendOperationKeys();
+    expect(await post(body)).toEqual({
+      status: 200,
+      body: { ...replayBody(stored[0]), cliToolId: seat.cliToolId, instanceId },
+    });
+
+    clearSendOperationKeys();
+    const otherSeat = await post({ content, ...other, operationKey: K1 });
+    expect(otherSeat).toEqual({ status: 409, body: CONFLICT_BODY });
+    const otherBody = await post({ ...body, content: 'S1 other body 4962' });
+    expect(otherBody).toEqual({ status: 409, body: CONFLICT_BODY });
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(rows()).toEqual(stored);
   });
