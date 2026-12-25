@@ -674,6 +674,7 @@ describe.skipIf(SKIP)('Issue #2488: a start waits out a predecessor that is stil
     expect(result.status).toBe(1);
     expect(result.stdout).toContain(`Server is already running (PID: ${live.pid})`);
     expect(result.stdout).toContain('Use ./scripts/stop-server.sh to stop it first');
+    await sleep(200);
     expect(alive(live.pid)).toBe(true);
   });
 
@@ -737,6 +738,7 @@ describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
       expect(() =>
         runScript(sandbox, `bash scripts/${script}`, { CM_PORT: String(server.port), CM_STOP_GRACE_SECONDS: '1' })
       ).toThrow(/not the test's/);
+      await sleep(200);
       expect(alive(server.pid)).toBe(true);
     } finally {
       orphans.push(...listed);
@@ -900,7 +902,7 @@ describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
     expect(NPM_STUB).toMatch(/^exec sleep 120$/m);
   });
 
-  it('Issue #4947: SIGTERM is refused for a number whose noted start is another one', () => {
+  it('Issue #4947: SIGTERM is refused for a number whose noted start is another one', async () => {
     const next = spawn('sleep', ['120'], { stdio: 'ignore' });
     children.push(next);
     if (next.pid === undefined) throw new Error('the stand-in has no PID');
@@ -908,6 +910,7 @@ describe.skipIf(SKIP)('Issue #4919: the runs of this file are fenced', () => {
     try {
       orphans.push({ pid, start: OTHER_START });
       expect(() => terminateOrphan(pid)).toThrow(/not an orphan of this file/);
+      await sleep(200); // a signal that was sent shows only after this
       expect(alive(pid)).toBe(true);
       expect(next.exitCode).toBeNull();
       expect(next.signalCode).toBeNull();

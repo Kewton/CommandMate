@@ -360,6 +360,7 @@ describe.skipIf(!HAS_LSOF || PM2_ON_MINIMAL_PATH)(
         // Its number is listed, for a process that began at another time.
         const reused = { pid: fixture.listenerPid, start: 'Thu Jan 1 00:00:00 1970' };
         expect(() => runStop(script, String(fixture.port), [reused])).toThrow(/not the test's/);
+        await new Promise((resolve) => setTimeout(resolve, 200));
         expect(fixture.listener.exitCode).toBeNull();
         expect(fixture.listener.signalCode).toBeNull();
       }
