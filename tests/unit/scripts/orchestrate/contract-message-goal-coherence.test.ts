@@ -80,7 +80,7 @@ const GOLDEN_PREAMBLE_WITHOUT_RUN_BY = [
       'env-clean（タスク開始時に在ったポート・tmux セッション・$HOME / ~/.commandmate 直下のエントリが、増えても減っても不合格）',
       'npm run lint',
       'node scripts/run-lint-sh-if-changed.mjs --base origin/develop',
-      'npx tsc --noEmit',
+      'NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit',
       'node scripts/run-related-unit-tests.mjs --base origin/develop',
     ].join(' / '),
 ].join('\n');
@@ -103,7 +103,7 @@ const GOLDEN_PREAMBLE_SENDER = [
       'env-clean（タスク開始時に在ったポート・tmux セッション・$HOME / ~/.commandmate 直下のエントリが、増えても減っても不合格）',
       'npm run lint',
       'node scripts/run-lint-sh-if-changed.mjs --base origin/develop',
-      'npx tsc --noEmit',
+      'NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit',
       'node scripts/run-related-unit-tests.mjs --base origin/develop',
     ].join(' / '),
 ].join('\n');
@@ -433,11 +433,11 @@ describe('#4653 I6: the message does not tell the agent not to run the self-chec
 
   it('WORKER_SELF_CHECK_COMMANDS is the step-4 list, filled into the goal rather than written in goal.md', () => {
     const selfCheck = workerSelfCheckCommands();
-    expect(selfCheck).toEqual(['npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs', 'npm run lint', 'npx tsc --noEmit']);
+    expect(selfCheck).toEqual(['L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"', 'npm run lint', 'npx tsc --noEmit']);
     const template = readTemplate(GOAL_TEMPLATE);
     expect(selfCheck.filter((command) => template.includes(command)), 'written out in goal.md').toEqual([]);
     expect(buildContract(orchestrateConfig()).goal).toContain(
-      '4. 確認に使うコマンドは `npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs`、`npm run lint`、`npx tsc --noEmit` だけにする（**ガードのテスト `tests/unit/guards` は必ず含める**）。'
+      '4. 確認に使うコマンドは `L=$(mktemp) && node scripts/run-related-unit-tests.mjs --list-selfcheck --base origin/develop > "$L" && [ "$(tail -n 1 "$L")" = tests/unit/docs ] && xargs npx vitest run < "$L"`、`npm run lint`、`npx tsc --noEmit` だけにする（**ガードのテスト `tests/unit/guards` は必ず含める**）。'
     );
   });
 });
@@ -463,7 +463,8 @@ describe('#4653 WORKER_FORBIDDEN_COMMANDS is pinned and covers the gates that ru
     expect(workerForbiddenCommands()).toEqual([
       'npm run test:unit',
       'npx vitest run tests/unit',
-      'node scripts/run-related-unit-tests.mjs',
+      'node scripts/run-related-unit-tests.mjs --base',
+      'node scripts/run-related-unit-tests.mjs --write-baseline',
     ]);
   });
 

@@ -49,6 +49,8 @@ import type Database from 'better-sqlite3';
 import {
   classifyOwnSendFenceOutcome,
   fenceAttemptReason,
+  ownTicketState,
+  readOwnSendTicket,
   reportSendFenceOutcome,
   type SendFenceOutcome,
 } from '@/lib/session/send-fence-outcome';
@@ -57,6 +59,7 @@ import {
   updateLastUserMessage,
   clearInProgressMessageId,
   getMessages,
+  getMessageById,
   deleteMessageById,
 } from '@/lib/db';
 import { CLIToolManager } from '@/lib/cli-tools/manager';
@@ -102,6 +105,7 @@ import {
   type BriefRequestPin,
   type BriefSendMode,
 } from '@/lib/session/session-brief';
+import { noteCodexInputStart } from '@/lib/session/codex-turn-binding';
 import { runInSendScope, type LaunchBoundaryRecord } from '@/lib/session/session-boundary';
 import type { CopilotTool } from '@/lib/cli-tools/copilot';
 import { formatImagePathFallbackMessage } from '@/lib/cli-tools/opencode';
@@ -141,6 +145,13 @@ export interface SendUserMessageParams {
    * one is measured from.
    */
   requestId?: string;
+  /**
+   * Issue #4962: this send's operation key, written to
+   * `chat_messages.operation_keys`. Not put in `requestId`, which means something
+   * else and would make history import miss the keyed row. Only the send route
+   * passes it; relay and timer do not.
+   */
+  operationKey?: string;
   /** Validated absolute image path (send API only; Timer never sets this). */
   absoluteImagePath?: string;
   /** Validated Copilot model to switch to before sending (send API only). */
@@ -295,25 +306,41 @@ function getErrorMessage(error: unknown): string {
 type SendFailure = { state: SendAttemptState; reason: SendAttemptReason };
 
 /**
+ * Issue #4950: a failure no fence refused (order 4). The state is what this
+ * send's own ticket says it did — `not-sent` only while neither the body nor a
+ * dispatch had started — whatever the error says: the tools word their refusals
+ * each in their own way. The error gives only the reason, and `send-error` when
+ * its reading contradicts the ticket. With no ticket open the error is all there is.
+ *
+ * This holds only while every path that types, pastes or posts the body calls
+ * `noteInputStart` / `noteDispatchStart` BEFORE its first key or request: a new path
+ * that forgets it fails as "safe to resend" with the body out. Add it to the paths
+ * `tests/unit/session/send-not-sent-before-body-4950.test.ts` watches.
+ */
+function sendFailure(error: unknown): SendFailure {
+  const read = classifySendFailure(error);
+  const own = readOwnSendTicket();
+  if (own === null) return read;
+  const state = ownTicketState(own);
+  return state === read.state ? read : { state, reason: 'send-error' };
+}
+
+/**
  * Issue #4534 (PR-B, design v2 §3.2・§3.4): the attempt of a classified refusal
  * (orders 1–3). One reason per attempt — `target-changed` > `relay-reservation-lost`
  * (#3992) > `fence-misuse` — and the fence's state: `not-sent` only with the
  * proof (the request's own refusal, neither the body nor a dispatch started).
- * A misuse proves nothing about the pane, so its state is the one the entry
- * read without the fence (`todayState`), made `indeterminate` when the fence
- * says the body or a dispatch may have gone. Null for order 4.
+ * A misuse too (Issue #4950): the ticket says it, never the wording. Null for order 4.
  */
-function fenceFailure(fence: SendFenceOutcome | null, todayState: () => SendAttemptState): SendFailure | null {
-  if (fence === null) return null;
-  if (fence.kind !== 'fence-misuse') return { state: fence.state, reason: fenceAttemptReason(fence.kind) };
-  return { state: fence.state === 'indeterminate' ? 'indeterminate' : todayState(), reason: 'fence-misuse' };
+function fenceFailure(fence: SendFenceOutcome | null): SendFailure | null {
+  return fence === null ? null : { state: fence.state, reason: fenceAttemptReason(fence.kind) };
 }
 
-/** What escaped the delivery (the lock, the brief's claim): a classified refusal, else today's classification. */
+/** What escaped the delivery (the lock, the brief's claim): a classified refusal, else {@link sendFailure}. */
 function lockedDeliveryFailure(error: unknown): { error: unknown; failure: SendFailure; fence?: SendFenceOutcome } {
   const fence = classifyOwnSendFenceOutcome(error);
   reportSendFenceOutcome('deliver', fence);
-  const failure = fenceFailure(fence, () => classifySendFailure(error).state) ?? classifySendFailure(error);
+  const failure = fenceFailure(fence) ?? sendFailure(error);
   return fence !== null ? { error, failure, fence } : { error, failure };
 }
 
@@ -583,7 +610,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       // 409 (`fence` on the result); the attempt carries the fence's reason.
       const fence = classifyOwnSendFenceOutcome(error);
       reportSendFenceOutcome('model', fence);
-      const fenced = fenceFailure(fence, () => 'not-sent');
+      const fenced = fenceFailure(fence);
       if (fence !== null && fenced !== null) {
         settle(fenced.state, fenced.reason);
         return { ok: false, stage: 'model', error: getErrorMessage(error), fence };
@@ -678,6 +705,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
   // the poller recorded during the `/model` wait is the newest row by then, so
   // the user row above it is no longer mistaken for one nobody answered.
   let orphanedMessageIdToDelete: string | null = null;
+  let orphanedOperationKeys: string[] = [];
   try {
     const recentMessages = getMessages(db, worktreeId, {
       limit: 1,
@@ -691,6 +719,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       recentMessages[0].content === content
     ) {
       orphanedMessageIdToDelete = recentMessages[0].id;
+      orphanedOperationKeys = recentMessages[0].operationKeys ?? [];
     }
   } catch (error) {
     // Log but don't fail - cleanup candidate discovery is best-effort
@@ -711,6 +740,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
           // Issue #4065: input noted before any body lock was told — copilot's
           // selection-list keys, under its own lock.
           if (inputGeneration === undefined) inputNotedWithoutTicket = true;
+          noteCodexInputStart({ worktreeId, cliToolId, instanceId }, at); // Issue #4839: never throws.
           params.onInputStart?.(at);
         },
         params.inputBoundary,
@@ -735,15 +765,15 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       // neither the body nor a dispatch had started.
       const fence = classifyOwnSendFenceOutcome(error);
       reportSendFenceOutcome('deliver', fence);
-      const fenced = fenceFailure(fence, () => classifySendFailure(error).state);
+      const fenced = fenceFailure(fence);
       if (fence !== null && fenced !== null) return { error, failure: fenced, fence };
       // Issue #4115: the role this send was conditional on, or the role a driver's
       // relaunch resolved, refused it before the first key.
       if (isRoleConditionUnmet(error) || readRoleLaunchRefusal(error) !== null) {
-        return { error, failure: classifySendFailure(error) };
+        return { error, failure: sendFailure(error) };
       }
-      // Issue #3759: not-sent only when the error says the body was never typed.
-      let failure = classifySendFailure(error);
+      // Issue #3759: not-sent only when the body was never typed (#4950: by the ticket).
+      let failure = sendFailure(error);
       if (
         (failure.reason === 'submit-unconfirmed' || failure.reason === 'prompt-unreported') &&
         (await composerStillHolds(worktreeId, cliToolId, instanceId, typedText))
@@ -879,6 +909,24 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
       ? inputStartedAt
       : pendingResponseTimestamp;
 
+  // Issue #4962: the orphan may have received keys while this send waited to type;
+  // re-read it so the retry inherits them. Any failure keeps the earlier read.
+  let previousOperationKeys = orphanedOperationKeys;
+  if (orphanedMessageIdToDelete) {
+    try {
+      const previous = getMessageById(db, orphanedMessageIdToDelete);
+      if (previous) previousOperationKeys = previous.operationKeys ?? [];
+    } catch (error) {
+      logger.warn('failed-to-reread-orphaned-operation-keys', { error: getErrorMessage(error) });
+    }
+  }
+  const operationKeys = Array.from(
+    new Set([
+      ...(params.operationKey ? [params.operationKey] : []),
+      ...previousOperationKeys,
+    ])
+  );
+
   // 5. Create user message in database (History source: chat_messages).
   const message = createMessage(db, {
     worktreeId,
@@ -889,6 +937,7 @@ export async function sendUserMessage<P extends SendUserMessageRequest>(
     cliToolId,
     instanceId,
     requestId: params.requestId,
+    ...(operationKeys.length > 0 ? { operationKeys } : {}),
   });
 
   // 5b. Broadcast the user row (Issue #2195).

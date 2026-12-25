@@ -73,9 +73,16 @@
       "checkTerminal": "Check the terminal",
       "resend": "Send again",
       "resendAria": "Send the same text again after checking",
-      "resendConfirm": "If the earlier send arrived, the same text will be sent twice. Checked the terminal and still send it again?",
+      "resendConfirm": "If the earlier send arrived, the same text may be sent twice. Checked the terminal and still send it again?",
       "resendConfirmYes": "Send again",
-      "resendConfirmNo": "Cancel"
+      "resendConfirmNo": "Cancel",
+      "remove": "Checked, remove",
+      "removeAria": "Checked, remove: {text}"
+    },
+    "resendAnswered": {
+      "arrived": "The earlier send had arrived, so it was not sent again. If you do not see it in the history, it is in the previous session's history",
+      "arrivedBeforeSession": "The earlier send arrived in the previous session, so it was not sent again. To send it to the current session, use the input box",
+      "stillUnknown": "The server could not tell whether the earlier send arrived either. If it is not in the terminal, press [Send again] once more to send it as a new message"
     },
     "attachmentNotReturned": "The unsent text is back in the input box, but the attached image could not be put back. Attach it again before sending",
     "roleRefusal": {

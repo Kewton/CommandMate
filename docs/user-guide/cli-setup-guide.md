@@ -782,6 +782,42 @@ commandmate start --daemon   # または npm start
 commandmate --version
 ```
 
+### 前のバージョンへ戻す（データベースの版 75）
+
+版 75 で `chat_messages` に列 `operation_keys`（送信の番号）を追加しました。版 75 のデータベースは、それより前の CommandMate では起動を拒否されます。
+
+戻し方は 2 つあります。
+
+- (a) 移行の直前に自動で取られるスナップショットに戻す: スナップショットより後の記録は失われます。手順は [アップデート後に DB を migration の前へ戻したい？](./troubleshooting.md#アップデート後に-db-を-migration-の前へ戻したい) を参照してください（`-wal`・`-shm` の扱いも書いてあります）。
+- (b) 列だけを削除する: 記録は残り、失うのは送信の番号だけです。
+
+(b) の手順:
+
+1. そのデータベースを使うサーバーを**すべて**停止する（`--issue` のサーバーも含む）。
+2. スナップショットを取る: `sqlite3 <DB> "VACUUM INTO '<写し>'"`。データベースのファイルだけをコピーしないでください（WAL にある新しい記録が抜けることがあります）。
+3. `sqlite3 <DB> "SELECT MAX(version) FROM schema_version"` が `75` を返すことを確認する。**`75` でないときは、ここで中止してください**（この手順は、版 75 が最新の間だけ使えます）。
+4. 下の SQL を `drop-v75.sql` というファイルに保存する。
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS idx_chat_messages_operation_keys;
+ALTER TABLE chat_messages DROP COLUMN operation_keys;
+DELETE FROM schema_version WHERE version = 75;
+COMMIT;
+PRAGMA integrity_check;
+```
+
+5. ファイルから流す。`sqlite>` の画面に SQL を貼り付けないでください（貼り付けると `-bail` が効かず、列を削除できなくても次へ進み、版の行だけが消えます）。
+
+```bash
+sqlite3 -batch -bail <DB> < drop-v75.sql
+```
+
+6. `ok` が表示され、手順 3 と同じコマンドが `74` を返すことを確認する。違うときは、前のバージョンを起動しないでください。
+   - `75` のままのとき: データベースは変わっていません。スナップショットには戻さず、すべてのサーバーが停止しているかと、表示されたエラーを確認する。
+   - `74` なのに `ok` が出ないとき: すべてのサーバーが停止していることを確認してから、手順 2 のスナップショットに戻す（戻し方は (a) のリンク先と同じ）。スナップショットは版 75 なので、起動するのは今のバージョンです。
+7. 前のバージョンをインストールして起動する。
+
 ---
 
 ## アンインストール

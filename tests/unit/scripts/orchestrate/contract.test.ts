@@ -639,10 +639,68 @@ describe('the easy tier is Command Code, not Antigravity (Issue #4238)', () => {
   });
 
   it('an unknown agent is still the plain "must be one of" (negative control)', () => {
-    expect(() => normalizeConfig({ ...base, agent: 'codex' })).toThrow(/agent: must be one of claude \/ command-code \(got codex\)/);
+    expect(() => normalizeConfig({ ...base, agent: 'codex' })).toThrow(/agent: must be one of claude \/ command-code \/ opencode-v2 \(got codex\)/);
   });
 
   it('claude stays as it was (negative control)', () => {
     expect(normalizeConfig(base)).toMatchObject({ agent: 'claude', model: 'opus' });
+  });
+});
+
+describe('opencode-v2 is a worker a contract can be generated for (Issue #4878)', () => {
+  const v2 = { ...base, agent: 'opencode-v2', model: undefined };
+  const accepted: [string, string, string | null][] = [
+    ['claude', 'opus', 'opus'],
+    ['command-code', '-', null],
+    ['opencode-v2', '-', null],
+  ];
+  const rejected: [string, RegExp][] = [
+    ['codex', /agent: must be one of claude \/ command-code \/ opencode-v2 \(got codex\)/],
+    ['opencode', /agent: must be one of claude \/ command-code \/ opencode-v2 \(got opencode\)/],
+    ['opencode-v3', /agent: must be one of claude \/ command-code \/ opencode-v2 \(got opencode-v3\)/],
+    ['opencode-v2-2', /agent: must be one of claude \/ command-code \/ opencode-v2 \(got opencode-v2-2\)/],
+    [
+      'antigravity',
+      /agent: antigravity was replaced by command-code for the easy tier \(#4238\); write agent: command-code \(no contract generated\)/,
+    ],
+  ];
+
+  it.each(accepted)('agent: %s generates a contract the parser accepts (positive control)', (agent, model, configModel) => {
+    const config = normalizeConfig({ ...base, agent, model });
+    expect(config).toMatchObject({ agent, model: configModel });
+    const contract = buildContract(config);
+    const parsed = parseTaskContract(contractYaml(config), 'generated');
+    expect(parsed.title).toBe(contract.title);
+    expect(parsed.goal.trimEnd()).toBe(contract.goal.trimEnd());
+    expect(parsed.scope).toEqual(contract.scope);
+    expect(contract.goal.trimEnd().endsWith(RETURN_LINE_TAIL)).toBe(true);
+  });
+
+  it('builds the opencode-v2 goal with the command-code goal, byte for byte', () => {
+    const goalOf = (config: Record<string, unknown>) => buildContract(normalizeConfig(config)).goal;
+    const commandCode = { ...base, agent: 'command-code', model: '-' };
+    expect(goalOf(v2)).toBe(goalOf(commandCode));
+    expect(goalOf(v2)).not.toContain(SONNET_RULE);
+    expect(goalOf(v2)).not.toContain('最後に `IMPL_COMPLETED` とだけ出力する');
+  });
+
+  it('refuses a model for opencode-v2, as for command-code', () => {
+    expect(normalizeConfig({ ...v2, model: '-' }).model).toBeNull();
+    expect(() => normalizeConfig({ ...v2, model: 'sonnet' })).toThrow(
+      /only a claude worker has a model \(got sonnet for opencode-v2\)/
+    );
+    expect(() => normalizeConfig({ ...v2, model: 'opus' })).toThrow(
+      /only a claude worker has a model \(got opus for opencode-v2\)/
+    );
+  });
+
+  it('claude generates its contract as before (negative control)', () => {
+    expect(normalizeConfig(base)).toMatchObject({ agent: 'claude', model: 'opus' });
+    expect(buildContract(normalizeConfig(base)).goal).toContain('`DONE: #3477 <sha> verify exit <n>`');
+    expect(buildContract(normalizeConfig({ ...base, model: 'sonnet' })).goal).toContain(`- ${SONNET_RULE}`);
+  });
+
+  it.each(rejected)('agent: %s generates no contract (negative control)', (agent, expected) => {
+    expect(() => normalizeConfig({ ...base, agent, model: undefined })).toThrow(expected);
   });
 });

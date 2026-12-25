@@ -71,6 +71,9 @@ self-hosted のランナーはローカルのゲートと同じマシンの資�
   同じ HEAD の `verify=ok` が通した verify.yaml のゲートのうち、同じ確認になるもの（`lint` → ESLint、`typecheck` → tsc、`lint-sh` → lint-sh）の段も走らせない。
   契約が定義したゲート（`<id>@contract`）と、テストのゲート（`unit` / `unit-related`。選ぶテストが違う）は、どの段の代わりにもならない
 - 関係するテストは `tests/unit` に限る（`vitest related --dir tests/unit`）。integration / e2e は CI が見る
+- 表の契約が別の work item のもの（sidecar の item と `--item` が違う。`other-item`）なら、ほかの段を 1 つも始めずに exit 1 で止まる。記録の段は `table=fail` だけ（#4974）。
+  表のほかの不合格では、今までどおりほかの段も走る
+- `ok` は、流す予定の全部の段が `ok`・`skip`（流す物が無い段だけ）・`ci`（`--heavy-to-ci` の広い段だけ）のときだけ。知らない字や字の無い段があれば `fail`（#4974）
 
 - 作業ツリーに契約（`.commandmate/tasks/`）と `dev-reports/` 以外の変更があると、その HEAD の結果にならないので exit 2 で止まる
 - テストの段はいつも、関係するテストの段は広いときに、`cpu.heavy` を取ってから走らせる（#3884・#4934。しきい値と記録は下の「6-1-1 重い検証の資源制御と待ちの記録」）。
@@ -139,7 +142,8 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
   それだけでも取る（名指し 28 本の `tests` は実際には 175 ファイルで、ロック無しで verify の `unit-related` と 305 秒重なり、試験が時間切れになった）。
   待つのは vitest と `npm run build` の段の**直前ごと**で（`heavy-runs.mjs`）、順は「待ち → ロック → 段」。`merge-pr.mjs`・`merge-train.mjs` の中の
   precheck も同じに待つ（始める前の 1 回の待ちに足す。#4934）。どちらの段の待ちも、ほかの precheck の本体は数えず、その vitest・build の子を数える。
-  中の precheck の段の待ちは 5400 秒（ロックの待ちの上限と同じ）で締め、来たら段を走らせずに `held`・exit 3 にする（単独の precheck の段の待ちに締めは無い）。
+  中の precheck の段の待ちとロックの待ちは、始める前の待ちと合わせて 120 秒の予算（マージ・train のロックを持つ 1 回につき 1 つ。`resource-budget.mjs`）で締め、
+  尽きるか `ps`・ロックが読めなければ、その後の重い段と build の段を走らせずに `held`・exit 3 にする（単独の precheck の段の待ちに締めは無い）。
   待ち・ロックの待ちが明けるごと、最後の段の後、`ok` を記録する直前に HEAD を読み直す。始めに読んだ HEAD と違うのを一度でも見たら（読めなかったときも同じ）、
   その後に戻っていても `ok` を記録せずに **exit 1** で止まる（#4934。`ok` を書くのは 1 か所で、照らしはその中にある。最後の段まで進んだ後の、
   落ちた・保留の記録は今までどおり書く）。読み直しと読み直しの間に動いて戻った HEAD は見えない。
@@ -161,7 +165,7 @@ CI の `Unit Tests` が `pass` になってからマージする（6-2 の例外
 - **ゲートの `status: running` は「実行中」とは限らない**: `cpu.heavy` を待っている間も `running` と出る。始まったかは
   `log_tail` の `[mutex] waited=` の行（ロックを取ると出る）か、`vitest` のプロセスがその worktree で動いているかで確かめる
   （2026-11-18、PM が `running` を開始と読み違え、A1 の順の調整を誤った）
-- **1 コミットに verify は 1 本**: 契約の verify（ワーカーの完了の後に `wait --verify`・`wait-verify` の中で走るもの。ワーカーは `commandmate verify` を流さない。契約の雛形 scripts/orchestrate/templates/goal.md の「確認に使うコマンドは `npx vitest run <関係するテスト> tests/unit/guards tests/unit/docs`、`npm run lint`、`npx tsc --noEmit` だけにする」）が走っている同じコミットに、リーダーの手の `wait-verify` や再試行を重ねない。
+- **1 コミットに verify は 1 本**: 契約の verify（ワーカーの完了の後に `wait --verify`・`wait-verify` の中で走るもの。ワーカーは `commandmate verify` を流さない。ワーカーが流すのは、契約の雛形 scripts/orchestrate/templates/goal.md の手順 4 の自己確認だけ）が走っている同じコミットに、リーダーの手の `wait-verify` や再試行を重ねない。
   古いコミットの run が列に残ると、同じ worktree の新しい verify は 409 で断られる。run の取消し（`POST /api/worktrees/<id>/verify/runs/<run>/cancel`）は
   エージェントからは自動の許可の判定で断られることがある。そのときは迂回せず、PM が人へ取消しを頼む（承認は run ごと）。
   **同じ worktree の古い head の verify run は、PM が取り消してよい**（人の決定、mem c31afe28）。古い head の run は新しいコミットの裁定にならず、列と mutex を塞ぐだけだから。
@@ -279,7 +283,7 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 - 衝突の印の全追跡ファイル走査（precheck の前に merge-pr が行う）
 - changelog・removed-tests・ESLint・lint-sh・suppressions・tsc
 - 広くない `related` と、広くない `tests`（guards・docs を含む）。どちらも vitest の段の直前に待ち、`merge-pr.mjs`・`merge-train.mjs` の中の
-  precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走る。段の待ちかロックの待ちを待ち切ったら exit 3（保留）になる（#4934）。
+  precheck では `--heavy-to-ci` でも `cpu.heavy` を取って走る。段の待ちとロックの待ちの予算（始める前の待ちと合わせて 120 秒）が尽きたら exit 3（保留）になる（#4934）。
   単独の precheck に手で `--heavy-to-ci` を付けたときは、今までどおりロックを取らずに走る
 
 これらが落ちたら今までどおり push せずに止まる。重い段の確認は、取り込んだ HEAD を push した後の PR の CI が受け持つ。
@@ -292,7 +296,8 @@ develop への全マージが E2E の分だけ長くなる。全 `unit` の検�
 次の precheck は `--heavy-to-ci` が付かず、広い段も手元で `cpu.heavy` を取って走り、待ち切ったら exit 3（保留）になる:
 
 - publish-pr の前の初回の precheck（6-1-1）
-- merge-pr が取り込みをせずに走らせる precheck（`publish-pr.mjs` が先に push した取り込みの HEAD、前回の実行で取り込んだまま push しなかった HEAD を含む）
+- merge-pr が取り込みをせずに走らせる precheck（`publish-pr.mjs` が先に push した取り込みの HEAD、前回の実行で取り込んだまま push しなかった HEAD を含む。
+  取り込んだ後に exit 3 の保留で止まり、打ち直した時もこれに当たる）
 
 `<段>=ci` の記録は、`--heavy-to-ci` の precheck どうしでだけ再利用する。フラグ無しの precheck は同じ HEAD でも重い段を走らせ直す。
 
@@ -341,8 +346,10 @@ node scripts/orchestrate/merge-pr.mjs --run-dir "workspace/orchestration/runs/$D
 - **旧い run の同じ Issue の 2 本**（work item の無い記録が 2 つの PR を指す形）は `3883@3889,3883@3895` と PR を名指す。PR が違えば別の entry で、
   Issue を閉じるのは**その Issue の最後の entry だけ**（それより前は閉じない）。work item の entry は閉じない（1 本の呼び出しと同じ規則）。
 - **待つ範囲**: どの entry も全チェックを待つ（上の「6-2 「CI が通れば」の許可と全チェックの合格」。`--last` は付けても同じ）。**`--close -`**: 全 entry で閉じない。
-- **やり直し**（entry ごと）: exit 3（precheck の保留）は 60 秒おいて 2 回まで、exit 4（CI 待ちの間に develop が進んだ）はすぐに 5 回まで。
-  それ以外の非 0（1・2・124）と、上限を超えた 3・4 は**列を止め**、後ろの entry は流さない（記録は `waiting` のまま）。列の exit は止めた entry の exit。
+- **やり直し**（entry ごと）: exit 4（CI 待ちの間に develop が進んだ）だけを、すぐに 5 回まで。exit 3（資源待ちの保留）はやり直さない
+  （予算 120 秒は列の全体で 1 つなので、同じロックの中で待ち直しても残りは増えない。#4934）。打ち直しは、マージのロックの外で
+  `node scripts/orchestrate/heavy-runs.mjs wait` を通してから同じ引数で行う（ロックの列の最後に並び直す）。原因の読み方は [exit-codes.md の 6-1-1](./exit-codes.md)。
+  それ以外の非 0（1・2・3・124）と、上限を超えた 4 は**列を止め**、後ろの entry は流さない（記録は `waiting` のまま）。列の exit は止めた entry の exit。
 - **マージのロック**: 1 本の呼び出しも列も、base ごとのロック `merge.<owner>.<repo>.<base>`（例 `merge.Kewton.CommandMate.develop`、
   置き場は lock root（`CM_VERIFY_LOCK_ROOT` か `~/.commandmate/locks`）の下の専用の `merge/`。verify.yaml の `mutex` は root 直下なので、
   同じ名前の `mutex` を書いたゲートでもマージのロックに触れない）を**実行の間ずっと**持つ。待ちは札の順（先着順）で、`--merge-lock-timeout`
@@ -379,6 +386,7 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
   作業用のツリーは `os.tmpdir()` の下の `git clone --shared` で、リポジトリの `git worktree list` には載らない（終わりに消す）。
 - **報告**: `<run-dir>/train/<train ID>.json`（`--json` で標準出力にも）と、run の記録の `train` の行（HEAD を持たず進捗に数えない。`run-log.mjs status` の `train:`）。
   precheck の記録は `<run-dir>/train/` に書き、merge-pr が読む run の記録には書かない。
+  報告のファイルを書けなければ `verdict: stopped`・exit 1 になり、`reason` の `before that:` の後ろに、元の verdict・exit・理由が残る（#4974）。
 - **exit**: 0 緑（または候補 0 本）・1 赤／条件・コマンドの失敗／再実行の後の緑（`green-after-rerun-unverified`。人向けの文の先頭に「赤ではない（再実行の後の緑。未確認）」）・
   2 使い方／不適格（依存が違う・`merge=` の属性 など）・3 precheck の保留・4 CI 待ちの間に base が動いた・124 ロック／CI の登録／CI の時間切れ。
 - **4 つの決まり**（`tests/unit/docs/ci-merge-train-4369.test.ts` が固定する）:
@@ -395,14 +403,26 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
 
 （#4162。1 ジョブが早く落ちると、同じ run の残りが走っている間は `gh run rerun` が `already running` で拒まれ、`merge-pr.mjs` が exit 1 で止まっていた。#3783・#4149 で実測。）
 
-`merge-pr.mjs` は落ちたジョブの run に `pending` のチェックが残っている間は再実行を送らず、完走を待つ。追加の API は呼ばない（`gh pr checks` の `link` で run を見分ける）。チェックに現れていないのに `already running` で拒まれたときも、送っていないものとして待ちに戻る。
+`merge-pr.mjs` は落ちたジョブの run に `pending` のチェックが残っている間は再実行を送らず、完走を待つ。以前は「追加の API は呼ばない」だったが、#4974 で読む物を増やした: `gh pr checks` の `link` に加えて、PR の差分 `git diff --no-renames --name-only -z <base>...<HEAD>`、関わる run の `gh api repos/<repo>/actions/runs/<id>` と、その attempt 1 の job 一覧 `gh api repos/<repo>/actions/runs/<id>/attempts/1/jobs?per_page=100` を読む。全部の run を読み終えてから 1 回だけ判定し、送る。
+
+自動で再実行を送るのは、次の 1〜5 を全部満たし、送る直前に読み直した attempt も 1 のときだけ:
+1. PR の差分が、直下の `package.json`・`package-lock.json`・`npm-shrinkwrap.json`・`.npmrc`・`binding.gyp` と `.github/` の下に触らない（読めなければ止める）
+2. 赤のチェックの全部に run と job の番号（`/actions/runs/<id>/job/<id>`）が在り、読んだ落ちた job と 1 対 1 で合う
+3. 関わる run の全部が `completed`・`head_sha` が待つ HEAD・`.github/workflows/ci-pr.yml`・`pull_request`・`run_attempt` が 1
+4. 落ちた job（`success`・`skipped` 以外）が 1 つ以上在り、`total_count` と受け取った数が合う
+5. 落ちた job の全部が `failure` で、赤の段がちょうど 1 つ・その conclusion が `failure`、名前が E1 `Set up job`・E2 `Checkout` か `Setup Node.js`・E3 `Install dependencies` のどれか（完全一致）。まとめの `Unit Tests`・`E2E Tests` は赤の段が `Require every shard to pass` で、同じ run の対応する shard に落ちた物が 1 つ以上あり、その全部が 5 を満たすときだけ数えない
+
+1 つでも欠けるか読めなければ送らず、`ci fail` を 1 行（`failed=` と `no-rerun=<condition>:<reason>`）記録して exit 1。送る直前にも run ごとに attempt を読み直し、1 でなければ（読めなければ）送らない。`already running` で拒まれたら、送っていないものとして判定を捨て、次の見る回で最初から読み直す。
+
+止まったときは stderr に止まった条件・落ちた job と段の名前・手で流すコマンド（`gh run rerun <id> --failed --repo <repo>`）を出し、`pr merge` は 0。赤のチェックの link から run の番号が読めないとき（`no-rerun=checks:link`）は、流すコマンドを出せない。流し直した後にまた落ちて止まるとき（`after-rerun`）は、落ちた job と段の名前・流すコマンドを出さない。`run:attempt` で止まったときの job と段の名前は 1 回目の実行の物で（`failed jobs of attempt 1 (the red now may differ):`）、今の赤と違いうる。段がコードの赤（`stage:step-name`）のときは、手で流すコマンドの前に `a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, ` と出し、流し直しではなく直す事を先に勧める。人かリーダーがそのコマンドで流し直すか、落ちた段がコードの赤なら直してワーカーに再指示する。`--queue` では、この exit 1 で列の全体が止まる（後ろの entry は流れない）。
 
 - **待機の期限**: `--ci-timeout`（別の上限は設けない）。超えたら exit 124 で、`waiting for run <id> to finish before re-running it` と出す
-- **develop が進んだとき**: 見るたびの確認（「6-2 CI 待ちの間に develop が動いたとき」）で exit 4。再実行は送らない
+- **develop が進んだとき**: 見るたびの確認（「6-2 CI 待ちの間に develop が動いたとき」）で exit 4。確かめた時に進んでいれば送らない。確かめた後の読みの間に進んだ時は 1 回送りうるが、次に見た時に exit 4 で止まり、マージはしない
 - **PR の HEAD が進んだとき**: 待ちの間に動いたら exit 1（`ci` 段に `head-moved <sha>` を記録）。古い HEAD の run を再実行しても、マージする HEAD の確認にならない。新しい HEAD で再実行すれば続きから進む
+- **記録**: 流し直しの行は `rerun=<id>` に `why=<E1..E3>` を足す。緑の行は常に `attempt=`（1 回目は `1`、読めなければ `unknown`、run が複数なら `<run>:<n>` を `,` で並べる）を持ち、この HEAD で道具が流し直していれば `after-rerun=<ids>` も持つ。attempt が読めなくてもマージは止めない
 - **再実行の回数**: 同じ HEAD で 1 回のまま。受理された分だけを `rerun=<id>` と記録するので、待っている間に `merge-pr.mjs` が止まっても、再開後に 1 回送る。受理の後は、また落ちれば `after-rerun` で止まる
 
-`Security Audit`（`npm audit`）は registry への接続失敗（HTTP 522 などの HTML がログに出る）で落ちることがある。監査の結果ではなく接続の失敗なので、ログで 5xx を確かめたら落ちたジョブだけを再実行する（`gh run rerun <run-id> --failed`）。ログで確かめずに CI だけの赤を一過性と決めない。
+`Security Audit`（`npm audit`）は registry への接続失敗（HTTP 522 などの HTML がログに出る）で落ちることがある。監査の結果ではなく接続の失敗なので、ログで 5xx を確かめたら落ちたジョブだけを人かリーダーが手で再実行する（`gh run rerun <run-id> --failed`）。ログで確かめずに CI だけの赤を一過性と決めない。
 
 ## 6-3 落ちたジョブの理由をステップで読む
 
@@ -539,7 +559,7 @@ fold や develop の取り込みで work HEAD と異なるときも、merge の�
 
 例外は publish と merge の表の関門（`table-permit.mjs`、上の「6-2 publish と merge の直前の表の関門」）: 関門の読み（`gh pr view`・`gh pr list --state open`）は `withGhRetry` で包まない run で読み、5xx・接続エラーのときは関門が試みを最初からやり直す（読んだ値は全部捨て、同じ 10・30・60 秒・最大 4 回）。関門の後の `pr create`・`pr merge` の確かめと書いた後の view も包まない run で 1 回だけ読み、読めなければ確かめられなかったとして止まる（記録しない）。
 
-書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR の一覧がちょうど 1 件で、その base と head が create の許可証の base・push した SHA と同じか、`pr merge` は PR が `MERGED` で head が merge の許可証の SHA（`--match-head-commit` に渡した `pin.head`）か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る前に試行番号が読めなかったときは受理と判断しない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいない（または確かめる読み取りも失敗した）ときは `— not sent again; it did not go through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
+書き込みの `gh`（`pr create` / `pr merge` / `run rerun` / `issue close`）は 1 回だけ送る（`ghWrite`）。504 は「GitHub が処理を終えたが応答が届かなかった」こともあるので、送り直すと PR が 2 本立つ・同じ HEAD の run を 2 回 rerun することがありうる。5xx・接続エラーで失敗したときは送り直さず、読み取りで 1 回確かめる: `pr create` はブランチの open な PR の一覧がちょうど 1 件で、その base と head が create の許可証の base・push した SHA と同じか、`pr merge` は PR が `MERGED` で head が merge の許可証の SHA（`--match-head-commit` に渡した `pin.head`）か、`run rerun` は run の試行番号（`gh run view <id> --json attempt`。送る前に読んでおく）が増えたか（status は見ない。`completed` は再実行の前にも、受理された再実行が確かめるまでに終わった後にもなる。送る直前に試行番号が 1 と読めなければ、送らない）、`issue close` は Issue が `CLOSED` か。済んでいれば stderr に `— not sent again; it went through` を出して成功として続け、済んでいないときは `— not sent again; it did not go through`、確かめる読み取りも失敗したときは `— not sent again; could not read whether it went through` を出して今までどおり失敗で止まる。HEAD ごとに rerun は 1 回の制御（`ci` の段の `rerun=`）は変わらない。
 
 ## 6-2 Unit Tests と Build を待つ例外
 

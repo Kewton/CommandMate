@@ -73,25 +73,54 @@
  * checked the same way; the id the server answers is the one every call uses.
  * An `--instance` the server cannot resolve sends nothing (2).
  *
+ * OpenCode V2 (Issue #4878) is told by the tool the server resolves
+ * (`cliToolId` `opencode-v2`; an alias and `opencode-v2-<n>` too), or — only
+ * when the server names no tool — by the id `opencode-v2` or `opencode-v2-<n>`
+ * (digits; `opencode` V1 is not V2). Nothing is written to `.claude/` (no
+ * `git check-ignore` either). It starts without a model (`--model -`), or with
+ * `--model <providerID>/<modelID>#<variant>` passed to the starting message
+ * only (a variant-less `--model` is refused by the server, so it is never
+ * passed to the CLI nor to the contract's send). The model checked is the
+ * modelID (`<providerID>/<modelID>` or before `#`), compared after trimming
+ * both ends and exactly — never by substring; `--model -` takes the user's
+ * default and logs the model read. While the reported model is empty and
+ * `sessionStatus` is `running`, V2 re-reads every READY_POLL_SEC without
+ * counting those reads against MODEL_READS, capped at READY_MAX_POLLS ×
+ * READY_POLL_SEC per start (using it up is unreadable); non-running nulls and
+ * unreadable answers still count to MODEL_READS, MODEL_READ_INTERVAL_SEC apart.
+ * The reported model has no providerID or
+ * variant, and the log says they were not checked. `opus` / `sonnet` and
+ * malformed model values are usage errors (exit 2, nothing sent). Every
+ * `capture --json` answer after the starting message (model and ready reads)
+ * is checked for `structuredEvents.lastEventDetail` or `closedDetail` being
+ * `error`: a `lastEventAt` before the starting message was sent is an earlier
+ * conversation's, while a missing or non-numeric timestamp counts. It stops
+ * the session and returns 1 (`start FAILED`) without a restart, even when the
+ * model was read or ready; a server with no `structuredEvents` proceeds.
+ *
  * Exit code (send): 0 sent (and for Claude the model matched before the
- * contract went out); 40 the model did not match after one restart; 41 the
- * model could not be read after one restart (the session is stopped and the
- * contract not sent in both); 42 a stop could not be confirmed (nothing more
- * sent); 43 Auto-Yes could not be confirmed off before the start, which includes
- * an instance list or roles that could not be read (nothing sent); 44 the role fixed at the starting message no longer holds (stopped, not
- * sent); 45 a Command Code worktree whose permissions default is `ask`, or
- * cannot be read (nothing sent); 2 a usage error (a Claude model for Command Code too), an `--instance` that cannot be resolved, or a settings file git does not ignore (nothing
- * sent); 1 any other failure (the session did not come back ready after the
- * starting message: stopped, contract not sent; or — Issue #4476 — the composer did not
- * read clean twice in a row after a starting message that was not confirmed: nothing
- * cleared, the session NOT stopped, contract not sent); otherwise the `send`'s own
- * exit code (99 = not sent, 3-1's cold start; 31 / 32, see
- * docs/orchestrate/workers.md "3-1 send とワーカーの起動の exit code").
+ * contract went out); 40 the model did not match after one restart (OpenCode V2:
+ * the modelID did not match); 41 the model could not be read after one restart
+ * (the session is stopped and the contract not sent in both); 42 a stop could
+ * not be confirmed (nothing more sent); 43 Auto-Yes could not be confirmed off
+ * before the start, which includes an instance list or roles that could not be
+ * read (nothing sent); 44 the role fixed at the starting message no longer
+ * holds (stopped, not sent); 45 a Command Code worktree whose permissions
+ * default is `ask`, or cannot be read (nothing sent); 2 a usage error (a Claude
+ * model for Command Code too, and a model a seat does not take), an
+ * `--instance` that cannot be resolved, or a settings file git does not ignore
+ * (nothing sent); 1 any other failure (the session did not come back ready
+ * after the starting message, or OpenCode V2 read a starting-message error in
+ * `structuredEvents`: stopped, contract not sent; or — Issue #4476 — the
+ * composer did not read clean twice in a row after a starting message that was
+ * not confirmed: nothing cleared, the session NOT stopped, contract not sent);
+ * otherwise the `send`'s own exit code (99 = not sent, 3-1's cold start; 31 /
+ * 32, see docs/orchestrate/workers.md "3-1 send とワーカーの起動の exit code").
  *
  * Usage:
  *   node scripts/orchestrate/launch-worker.mjs send --run-dir <dir> --issue <N> [--item <work item>]
  *        --wt <worktree-id> --worktree <path> --instance <agent> --contract <file>
- *        [--model <opus|sonnet|->] [--duration <1h..24h>] [--cli <commandmatedev>]
+ *        [--model <opus|sonnet|->|<providerID>/<modelID>[#<variant>]] [--duration <1h..24h>] [--cli <commandmatedev>]
  *   node scripts/orchestrate/launch-worker.mjs set-model --worktree <path> --model <opus|sonnet>
  *   node scripts/orchestrate/launch-worker.mjs check-model --wt <worktree-id> --model <opus|sonnet>
  *        [--instance <id>] [--cli <commandmatedev>]
@@ -172,6 +201,101 @@ export function isCommandCodeInstance(instance) {
  */
 export function isCommandCodeTarget({ instanceId, cliToolId }) {
   return cliToolId ? cliToolId === COMMAND_CODE_INSTANCE : isCommandCodeInstance(instanceId);
+}
+
+/** The roster's tool id of OpenCode V2 (`opencode-v2`, `opencode-v2-2`, …). */
+export const OPENCODE_V2_INSTANCE = 'opencode-v2';
+
+/**
+ * Whether an instance id is an OpenCode V2 instance's: `opencode-v2` or
+ * `opencode-v2-<n>` (digits only). An older server that resolves no
+ * `cliToolId` leaves only this form to tell V2 from V1 (`opencode` is not V2).
+ */
+export function isOpencodeV2Instance(instance) {
+  return instance === OPENCODE_V2_INSTANCE || /^opencode-v2-[0-9]+$/.test(String(instance ?? ''));
+}
+
+/**
+ * Whether the resolved target runs OpenCode V2 (Issue #4878): the tool the
+ * server named (`cliToolId`) decides, so an alias and a second instance are V2
+ * too; a server that names no tool leaves the id's form. `opencode` (V1) is
+ * not V2.
+ *
+ * @param {{ instanceId: string, cliToolId?: string }} target
+ */
+export function isOpencodeV2Target({ instanceId, cliToolId }) {
+  return cliToolId ? cliToolId === OPENCODE_V2_INSTANCE : isOpencodeV2Instance(instanceId);
+}
+
+/**
+ * An OpenCode V2 `--model` value: `<providerID>/<modelID>[#<variant>]`. The
+ * character classes are copied from OPENCODE_V2_MODEL_PATTERN in
+ * src/lib/cli-tools/opencode-v2-model.ts (this .mjs cannot import TypeScript);
+ * only the variant is optional here — a value without one names the modelID to
+ * match and is not passed to the CLI (the server refuses `--model` without a
+ * variant). `modelID` runs from the first `/` to `#`
+ * (`openrouter/anthropic/x#high` → `anthropic/x`).
+ */
+export const OPENCODE_V2_MODEL_PATTERN =
+  /^([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._:/@+-]*)(?:#([A-Za-z0-9][A-Za-z0-9._-]*))?$/;
+/** Same bound as MAX_OPENCODE_V2_MODEL_NAME_LENGTH in src/lib/cli-tools/opencode-v2-model.ts. */
+export const MAX_OPENCODE_V2_MODEL_NAME_LENGTH = 128;
+
+/**
+ * Parse an OpenCode V2 `--model` value into its parts, or null when it is not
+ * one (control characters, longer than 128 characters, or another shape).
+ *
+ * @returns {{ providerID: string, modelID: string, variant: string | null } | null}
+ */
+export function parseOpencodeV2Model(value) {
+  if (typeof value !== 'string') return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(value)) return null;
+  if (value.length > MAX_OPENCODE_V2_MODEL_NAME_LENGTH) return null;
+  const match = OPENCODE_V2_MODEL_PATTERN.exec(value);
+  if (!match) return null;
+  return { providerID: match[1], modelID: match[2], variant: match[3] ?? null };
+}
+
+/**
+ * The model check for OpenCode V2 (Issue #4878): `capture --json`'s `model`
+ * carries only the modelID (no providerID or variant), compared after trimming
+ * both ends and exactly — a substring `includes` is not a match. With no
+ * modelID (`--model -`) any readable model is `ok`.
+ *
+ * @param {string} got
+ * @param {string | null} modelID
+ * @returns {'ok' | 'unknown' | 'mismatch'}
+ */
+export function classifyOpencodeV2Model(got, modelID) {
+  const reported = typeof got === 'string' ? got.trim() : '';
+  if (!reported) return 'unknown';
+  if (modelID === null) return 'ok';
+  return reported === modelID ? 'ok' : 'mismatch';
+}
+
+/**
+ * The starting message's error in one `capture --json` answer (Issue #4878):
+ * `structuredEvents.lastEventDetail` or `closedDetail` is `error`. A
+ * `lastEventAt` (ms) before the starting message was sent belongs to an
+ * earlier conversation and is not counted; a timestamp that is missing or not
+ * a number counts (fail toward not sending). A server that reports no
+ * `structuredEvents` has no error to report (older server, proceed as before).
+ *
+ * @param {unknown} answer
+ * @param {number} startedAt epoch ms when the starting message was sent
+ * @returns {string | null} the field(s) that said error, or null
+ */
+export function startErrorOf(answer, startedAt) {
+  const events = answer !== null && typeof answer === 'object' ? answer.structuredEvents : undefined;
+  if (events === undefined || events === null) return null;
+  const fields = [];
+  if (events.lastEventDetail === 'error') fields.push('lastEventDetail');
+  if (events.closedDetail === 'error') fields.push('closedDetail');
+  if (fields.length === 0) return null;
+  const at = events.lastEventAt;
+  if (typeof at === 'number' && Number.isFinite(at) && at < startedAt) return null;
+  return fields.join(' / ');
 }
 
 /** `--instance` (an id or an alias) resolved by the server, through the CLI the script was given (resolve-instance.mjs). */
@@ -301,26 +425,59 @@ export function classifyModel(got, want) {
  * The model the session reports (`capture --json`'s `model`), read up to
  * MODEL_READS times while it is empty or unreadable.
  *
+ * With `waitRunning` (OpenCode V2 only, #4878), an empty model while
+ * `sessionStatus` is `running` is not one of those reads: it re-reads every
+ * READY_POLL_SEC, with the running waits of one call capped at
+ * READY_MAX_POLLS × READY_POLL_SEC. Using the cap up reads as unreadable.
+ * Non-running nulls, capture failures and broken JSON still count toward
+ * MODEL_READS, MODEL_READ_INTERVAL_SEC apart.
+ *
  * @returns {{ verdict: 'ok' | 'unknown' | 'mismatch', got: string }}
  */
-export function checkModel({ run, sleep, cli, wt, instance, want, onAnswer }) {
+export function checkModel({
+  run,
+  sleep,
+  cli,
+  wt,
+  instance,
+  want,
+  onAnswer,
+  classify = classifyModel,
+  waitRunning = false,
+}) {
   let got = '';
-  for (let read = 1; read <= MODEL_READS; read++) {
+  let reads = 0;
+  let runningWaitMs = 0;
+  const runningWaitCapMs = READY_MAX_POLLS * READY_POLL_SEC * 1000;
+  for (;;) {
     const out = run(cli, ['capture', wt, '--instance', instance, '--json']);
+    let stop = false;
+    let status = null;
     if (out.status === 0) {
       try {
         const answer = JSON.parse(out.stdout);
-        onAnswer?.(answer);
+        stop = onAnswer?.(answer) === false;
         const model = answer?.model;
         got = typeof model === 'string' ? model.trim() : '';
+        status = answer?.sessionStatus ?? null;
       } catch {
         got = '';
+        status = null;
       }
     }
-    if (got) break;
-    if (read < MODEL_READS) sleep(MODEL_READ_INTERVAL_SEC * 1000);
+    if (stop || got) break;
+    if (waitRunning && status === 'running') {
+      if (runningWaitMs >= runningWaitCapMs) break;
+      const pause = Math.min(READY_POLL_SEC * 1000, runningWaitCapMs - runningWaitMs);
+      sleep(pause);
+      runningWaitMs += pause;
+      continue;
+    }
+    reads += 1;
+    if (reads >= MODEL_READS) break;
+    sleep(MODEL_READ_INTERVAL_SEC * 1000);
   }
-  return { verdict: classifyModel(got, want), got };
+  return { verdict: classify(got, want), got };
 }
 
 /** The instance's row of `instances --json`: the row, undefined when the list has none, null when it cannot be read. */
@@ -432,7 +589,7 @@ export function waitReady({ run, sleep, cli, wt, instance, onAnswer }) {
     let status = null;
     try {
       const answer = out.status === 0 ? JSON.parse(out.stdout) : null;
-      if (answer !== null) onAnswer?.(answer);
+      if (answer !== null && onAnswer?.(answer) === false) return false;
       status = answer?.sessionStatus ?? null;
     } catch {
       status = null;
@@ -639,7 +796,7 @@ export const DURATION_FLAG_PATTERN = /^(?:[1-9]|1[0-9]|2[0-4])h$/;
 const USAGE = `Usage:
   node scripts/orchestrate/launch-worker.mjs send --run-dir <dir> --issue <N> [--item <work item>]
        --wt <worktree-id> --worktree <path> --instance <agent> --contract <file>
-       [--model <opus|sonnet|->] [--duration <1h..24h>] [--cli <commandmatedev>]
+       [--model <opus|sonnet|->|<providerID>/<modelID>[#<variant>]] [--duration <1h..24h>] [--cli <commandmatedev>]
   node scripts/orchestrate/launch-worker.mjs set-model --worktree <path> --model <opus|sonnet>
   node scripts/orchestrate/launch-worker.mjs check-model --wt <worktree-id> --model <opus|sonnet> [--instance <id>] [--cli <commandmatedev>]`;
 
@@ -674,7 +831,11 @@ export function parseArgs(argv) {
     if (!options[FLAGS[flag]] || (flag === '--model' && options.model === '-')) return { error: `${flag} is required` };
   }
   const models = command === 'send' ? ['-', ...Object.keys(MODEL_SETTINGS)] : Object.keys(MODEL_SETTINGS);
-  if (!models.includes(options.model)) return { error: `--model must be one of ${models.join(' / ')} (got ${options.model})` };
+  const opencodeV2Model = command === 'send' && !models.includes(options.model) && parseOpencodeV2Model(options.model) !== null;
+  if (!models.includes(options.model) && !opencodeV2Model) {
+    const allowed = command === 'send' ? `${models.join(' / ')} or <providerID>/<modelID>[#<variant>]` : models.join(' / ');
+    return { error: `--model must be one of ${allowed} (got ${options.model})` };
+  }
   if (command === 'send') {
     if (!/^[1-9]\d*$/.test(options.issue)) return { error: `--issue must be a positive integer (got ${options.issue})` };
     if (!DURATION_FLAG_PATTERN.test(options.duration)) return { error: `--duration must be 1h..24h in whole hours (got ${options.duration})` };
@@ -690,6 +851,7 @@ export function parseArgs(argv) {
  *   run?: (command: string, args: string[], opts?: { cwd?: string, timeoutMs?: number }) => { status: number, stdout: string, stderr: string },
  *   resolveTarget?: typeof defaultResolveTarget,
  *   sleep?: (ms: number) => void,
+ *   now?: () => number,
  *   out?: (line: string) => void,
  *   log?: (line: string) => void,
  *   error?: (line: string) => void,
@@ -697,7 +859,7 @@ export function parseArgs(argv) {
  * @returns {number} exit code
  */
 export function main(argv, deps = {}) {
-  const { run = defaultRun, sleep = defaultSleep } = deps;
+  const { run = defaultRun, sleep = defaultSleep, now = Date.now } = deps;
   // stdout carries the task id (send) or the model (check-model) only; everything else goes to stderr.
   const out = deps.out ?? ((line) => console.log(line));
   const log = deps.log ?? ((line) => console.error(line));
@@ -733,6 +895,23 @@ export function main(argv, deps = {}) {
     o.instance = target.instanceId;
     if (given !== o.instance) log(`instance ${given} -> ${o.instance}${target.cliToolId ? ` (${target.cliToolId})` : ''}`);
     const commandCode = isCommandCodeTarget(target);
+    const opencodeV2 = isOpencodeV2Target(target);
+    /** OpenCode V2's parsed `--model` (#4878); null for `--model -` and for other seats. */
+    let v2Model = null;
+    if (opencodeV2) {
+      if (o.model !== '-') {
+        v2Model = parseOpencodeV2Model(o.model);
+        if (v2Model === null) {
+          error(
+            `--model ${o.model} is not an OpenCode V2 model; ${o.instance} (OpenCode V2) takes --model - or <providerID>/<modelID>[#<variant>] (nothing sent)\n${USAGE}`
+          );
+          return 2;
+        }
+      }
+    } else if (!commandCode && !['-', ...Object.keys(MODEL_SETTINGS)].includes(o.model)) {
+      error(`--model ${o.model} is an OpenCode V2 model; ${o.instance} takes ${['-', ...Object.keys(MODEL_SETTINGS)].join(' / ')} (nothing sent)\n${USAGE}`);
+      return 2;
+    }
 
     const issue = Number(o.issue);
     const workItem = workItemName(issue, o.item);
@@ -760,7 +939,7 @@ export function main(argv, deps = {}) {
     if (commandCode) {
       // No Claude model for Command Code (#4238): nothing goes to .claude/, and a model given is a mistake of the caller.
       if (o.model !== '-') {
-        error(`--model ${o.model} is a Claude model; ${o.instance} (Command Code) takes --model - (nothing sent)\n${USAGE}`);
+        error(`--model ${o.model}: Command Code takes --model - (${o.instance}; nothing sent)\n${USAGE}`);
         return 2;
       }
       const permission = commandCodePermissionMode(o.worktree);
@@ -774,7 +953,7 @@ export function main(argv, deps = {}) {
       // settings are fixed, and the send would reuse it. Stopped first, so the send starts one on the mode read above.
       if (!stopped('Command Code reads its permissions when the session starts')) return EXIT_STOP_UNCONFIRMED;
     }
-    if (o.model === '-') {
+    if (o.model === '-' && !opencodeV2) {
       const sent = sendTo('send', contractArgs);
       log(`send exit=${sent.status} issue=${workItem} task=${sent.taskId || '-'} (${sent.name})`);
       if (sent.taskId) out(sent.taskId);
@@ -782,16 +961,25 @@ export function main(argv, deps = {}) {
     }
     for (let attempt = 1; attempt <= LAUNCH_ATTEMPTS; attempt++) {
       // The model is read when the session starts: stop a running one, write the model, start it without the contract.
-      if (!stopped('before writing the model')) return EXIT_STOP_UNCONFIRMED;
+      if (!stopped(opencodeV2 ? 'before the starting message' : 'before writing the model')) return EXIT_STOP_UNCONFIRMED;
       // A grant left on would answer the starting session's screens before its model is known.
       const disarm = disarmAutoYes(ctx);
       if (!disarm.ok) {
         log(`auto-yes UNCONFIRMED ${o.instance} of ${o.wt}: ${disarm.detail}; nothing is sent — turn it off by hand`);
         return EXIT_AUTO_YES_UNCONFIRMED;
       }
-      const { value } = setModel(run, o.worktree, o.model);
-      log(`model ${value} -> ${path.join(o.worktree, SETTINGS_FILE)}`);
-      const init = sendTo('send-init', [INIT_MESSAGE, '--instance', o.instance]);
+      if (!opencodeV2) {
+        const { value } = setModel(run, o.worktree, o.model);
+        log(`model ${value} -> ${path.join(o.worktree, SETTINGS_FILE)}`);
+      }
+      // OpenCode V2 (#4878): `--model` goes only to the starting message and only with a variant
+      // (a value without one is refused by the server); the contract's send never carries one.
+      const initStartedAt = now();
+      const init = sendTo('send-init', [
+        INIT_MESSAGE,
+        '--instance', o.instance,
+        ...(opencodeV2 && v2Model?.variant ? ['--model', o.model] : []),
+      ]);
       log(`start exit=${init.status} issue=${workItem} (${init.name}, no contract, no Auto-Yes)`);
       // 99 = the message was not delivered (initialization timeout / prompt not ready / composer-not-empty), but the
       // session may be up: the starting message asks for no work, so a model read off the screen is as good (#3904).
@@ -799,13 +987,36 @@ export function main(argv, deps = {}) {
       // The role is what the starting message started (Issue #4115): the last answer
       // of the model check fixes it, and the last answer before the contract must agree.
       let rolePin = null;
-      const { verdict, got } = checkModel({ ...ctx, want: o.model, onAnswer: (answer) => (rolePin = rolePinOf(answer)) });
+      /** The starting-message error read off a `capture --json` answer (#4878, I9), latched for this attempt. */
+      let startFailure = null;
+      const noteStart = (answer) => {
+        if (!opencodeV2 || startFailure) return;
+        startFailure = startErrorOf(answer, initStartedAt);
+      };
+      const { verdict, got } = checkModel({
+        ...ctx,
+        want: o.model,
+        ...(opencodeV2 ? { waitRunning: true, classify: (reported) => classifyOpencodeV2Model(reported, v2Model ? v2Model.modelID : null) } : {}),
+        onAnswer: (answer) => {
+          rolePin = rolePinOf(answer);
+          noteStart(answer);
+          return startFailure ? false : undefined;
+        },
+      });
+      if (startFailure) {
+        log(`start FAILED ${o.instance} of ${o.wt}: structuredEvents reported error (${startFailure}) after the starting message; contract not sent`);
+        return stopped('the starting message reported error') ? 1 : EXIT_STOP_UNCONFIRMED;
+      }
       if (init.status !== 0 && got) {
         const note = `start exit=${init.status} but the prompt was reached (model read: ${got}); continuing\n`;
         fs.appendFileSync(path.join(o.runDir, `${init.name.replace(/\.out$/, '')}.err`), note);
         log(`start exit=${init.status} issue=${workItem}: ${note.trim()}`);
       }
-      log(`model ${verdict === 'ok' ? 'ok' : verdict.toUpperCase()} issue=${workItem} want=${o.model} got=${got || '-'} attempt=${attempt}`);
+      const wantShown = opencodeV2 ? (v2Model ? v2Model.modelID : '-') : o.model;
+      log(
+        `model ${verdict === 'ok' ? 'ok' : verdict.toUpperCase()} issue=${workItem} want=${wantShown} got=${got || '-'} attempt=${attempt}` +
+          (opencodeV2 ? '; 課金先（providerID）と variant は確かめていない' : '')
+      );
       if (verdict !== 'ok') {
         // Not the contract's model (or not known to be): the contract does not go to this session.
         if (!stopped(`model ${verdict} on attempt ${attempt}`)) return EXIT_STOP_UNCONFIRMED;
@@ -817,8 +1028,15 @@ export function main(argv, deps = {}) {
       const readAnswer = (answer) => {
         lastAnswer = answer;
         roleNow = rolePinOf(answer);
+        noteStart(answer);
+        return startFailure ? false : undefined;
       };
-      if (!waitReady({ ...ctx, onAnswer: readAnswer })) {
+      const ready = waitReady({ ...ctx, onAnswer: readAnswer });
+      if (startFailure) {
+        log(`start FAILED ${o.instance} of ${o.wt}: structuredEvents reported error (${startFailure}) after the starting message; contract not sent`);
+        return stopped('the starting message reported error') ? 1 : EXIT_STOP_UNCONFIRMED;
+      }
+      if (!ready) {
         log(`not ready: ${o.instance} of ${o.wt} did not read ready ${READY_STREAK} times in a row after the starting message; contract not sent`);
         return stopped('not ready after the starting message') ? 1 : EXIT_STOP_UNCONFIRMED;
       }
