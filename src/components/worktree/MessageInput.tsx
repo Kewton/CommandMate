@@ -815,7 +815,15 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       found = readPaneUnknownMarks(other).find((entry) => entry.text === text && entry.target === target);
     }
     if (found === undefined || yesFor(foundKey)) return false;
-    return ask({ key: foundKey, text, target }, found);
+    return ask(
+      {
+        key: foundKey,
+        text,
+        target,
+        ...(found.operationKeys !== undefined ? { operationKeys: found.operationKeys } : {}),
+      },
+      found,
+    );
   }, [worktreeId]);
   /**
    * Issue #4535 r7: this composer's tags for the draft `key` (none while they are another draft's).
@@ -995,9 +1003,10 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     keepRetargetTag(key, newRetargetTag({ instanceId: original.instanceId, cliToolId: original.cliToolId }));
   }, [t, keepRetargetTag, onSendTargetChanged]);
   /**
-   * Issue #4503・#4638: this composer writes a draft's "did it arrive?" set at two points, both calling
-   * `writeSendUnknownMark` directly — its awaited mark here (`{set}`), and the release of the item a confirmed
-   * resend through the brief choice was asked about (`{release}`, S15 t3, I-2′ 4: in the key that holds it).
+   * Issue #4503・#4638・#4962: this composer writes a draft's "did it arrive?" set at three points, all calling
+   * `writeSendUnknownMark` directly — its awaited mark here (`{set}`), the release of the item a confirmed
+   * resend through the brief choice was asked about (`{release}`, S15 t3, I-2′ 4: in the key that holds it),
+   * and the release of a pane entry the person removes (`{release}`, this draft's key only).
    * The composers showing that draft hear it through the page's notice (`subscribeSendMark` → `holdMarks`).
    */
   const markSendUnknown = useCallback((key: string, text: string, target: string) => {
@@ -1763,6 +1772,27 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
   const cancelResend = useCallback(() => {
     setConfirmingResend(false);
   }, []);
+  /**
+   * Issue #4962: the person checked the terminal and lets this draft's notice go. A send the server itself could
+   * not tell about has its key on no message, so nothing else ends the notice. Nothing is sent and the text
+   * stays; the same text is then sent without the question. Another split's item is read only here (I-5): no
+   * button for it.
+   */
+  const removePaneUnknown = useCallback((entry: SendUnknownEntry) => {
+    writeSendUnknownMark(draftKey, { release: { text: entry.text, target: entry.target, via: 'pane' } });
+    const asked = askedRef.current;
+    if (
+      confirmingResend &&
+      paneAsk !== null &&
+      asked !== null &&
+      asked.key === draftKey &&
+      asked.text === entry.text &&
+      asked.target === entry.target
+    ) {
+      setConfirmingResend(false);
+      setPaneAsk(null);
+    }
+  }, [draftKey, confirmingResend, paneAsk]);
   /** Issue #4535: the person said yes — send the handed-back text to this To (a new send). */
   // Issue #4607: the yes to a store that cannot be read holds for this one send only.
   // Issue #4607 r3 (INV-V2c''): the yes is to the To the question named — if the To is another now,
@@ -2042,11 +2072,29 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
           <span className="font-medium">{t('conversation.sendUnknown.status')}</span>{' '}
           {t('conversation.sendUnknown.guidance')}
           {/* Issue #4638: the [terminal] surface's sends whose answer said nobody knows — the text of each. */}
-          {paneUnknownShown.map((entry) => (
-            <span key={entry.text} data-testid="message-input-send-unknown-text" className="block whitespace-pre-wrap break-words">
-              {t('conversation.sendUnknown.lastText', { text: entry.text })}
-            </span>
-          ))}
+          {paneUnknownShown.map((entry) => {
+            const own =
+              paneMarks.key === draftKey &&
+              paneMarks.entries.some((cur) => cur.text === entry.text && cur.target === entry.target);
+            return (
+              <React.Fragment key={entry.text}>
+                <span data-testid="message-input-send-unknown-text" className="block whitespace-pre-wrap break-words">
+                  {t('conversation.sendUnknown.lastText', { text: entry.text })}
+                </span>
+                {own && (
+                  <button
+                    type="button"
+                    data-testid="message-input-send-unknown-remove"
+                    aria-label={t('conversation.sendUnknown.removeAria', { text: entry.text })}
+                    onClick={() => removePaneUnknown(entry)}
+                    className="inline rounded-sm text-muted-foreground underline underline-offset-2 hover:no-underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring touch-manipulation"
+                  >
+                    {t('conversation.sendUnknown.remove')}
+                  </button>
+                )}
+              </React.Fragment>
+            );
+          })}
           {/* Issue #4535 r5: the send fence said why (its `unknown`). */}
           {sendUnknownShown && unknownReason !== null && unknownReason.key === draftKey && unknownReason.text === unknownMark?.text && (
             <span data-testid="message-input-send-unknown-reason" className="block">
