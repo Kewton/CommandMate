@@ -1792,6 +1792,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       setConfirmingResend(false);
       setPaneAsk(null);
     }
+    textareaRef.current?.focus();
   }, [draftKey, confirmingResend, paneAsk]);
   /** Issue #4535: the person said yes — send the handed-back text to this To (a new send). */
   // Issue #4607: the yes to a store that cannot be read holds for this one send only.

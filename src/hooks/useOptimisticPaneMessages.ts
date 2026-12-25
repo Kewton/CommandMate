@@ -19,6 +19,7 @@ import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import type { ChatMessage } from '@/types/models';
 import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
 import {
+  readPaneUnknownMarks,
   returnRetargetedText,
   sendUnknownMarkTarget,
   writeSendUnknownMark,
@@ -132,8 +133,20 @@ export function useOptimisticPaneMessages({
     },
     [markKey, worktreeId],
   );
+  const waitingKeys = useCallback(
+    (content: string, options: OptimisticSendOptions): readonly string[] | undefined => {
+      if (markKey === undefined) return undefined;
+      const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
+      return readPaneUnknownMarks(markKey).find((e) => e.text === content && e.target === target)?.operationKeys;
+    },
+    [markKey, worktreeId],
+  );
   const onDelivered = useCallback(
-    (content: string, options: OptimisticSendOptions, { liveSame, resendOf }: { liveSame: boolean; resendOf?: OptimisticResendOf }) => {
+    (
+      content: string,
+      options: OptimisticSendOptions,
+      { liveSame, keysMissing, resendOf }: { liveSame: boolean; keysMissing?: boolean; resendOf?: OptimisticResendOf },
+    ) => {
       if (markKey === undefined) return;
       const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
       const entry = { text: content, target, via: 'pane' as const };
@@ -144,7 +157,7 @@ export function useOptimisticPaneMessages({
         if (resendOf.key !== markKey) writeSendUnknownMark(markKey, { release: entry });
         return;
       }
-      if (liveSame) return;
+      if (liveSame || keysMissing) return;
       writeSendUnknownMark(markKey, { release: entry });
     },
     [markKey, worktreeId],
@@ -169,6 +182,7 @@ export function useOptimisticPaneMessages({
     onAttachmentNotReturned,
     onOutcomeUnknown: markKey === undefined ? undefined : onOutcomeUnknown,
     onDelivered: markKey === undefined ? undefined : onDelivered,
+    waitingKeys: markKey === undefined ? undefined : waitingKeys,
     onResendAnswered,
   });
 }
