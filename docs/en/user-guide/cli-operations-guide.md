@@ -674,7 +674,8 @@ its request** (a new CLI with a new server).
   delivered goes out after the notice
 - The send API answers `sendOutcome` (`sent` / `not_sent` / `unknown`). The CLI (`send` / `ask`) reads the
   send from **that request's answer only** as `sent`, `not_sent` (proven to have typed nothing) or `unknown`
-  (neither can be said) (Issue #4535). It reads `not_sent` from a JSON answer with `sendOutcome: "not_sent"`
+  (neither can be said) (Issue #4535). `not_sent` means that this request typed nothing; it does not say that
+  an earlier send was not typed. It reads `not_sent` from a JSON answer with `sendOutcome: "not_sent"`
   or a `code` the route answers only before the send (`model_refused`, `RELAY_BIND_INVALID` and so on, for
   older servers), from the authentication and IP refusals (401 `AUTH_REQUIRED`, 403 `IP_DENIED`), from a
   tool-policy refusal (exit 33), from an `ask` `sendState: "not_sent"`, and from a refused connection
