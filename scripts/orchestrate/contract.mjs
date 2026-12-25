@@ -8,6 +8,9 @@
  * it. The worker-facing rules live in `templates/` — this directory owns them,
  * and `.claude/commands/orchestrate.md` 2-4-1 / 2-4-2 only point here.
  *
+ * `generate --worktree` also writes `contract: pins: #<N>:` lines on stderr after the contract and sidecar are
+ * written (tests that pin files the scope changes, never a stop); see docs/orchestrate/contract.md「2-4 変えるファイルを固定している試験の知らせ（contract: pins:）」.
+ *
  * Config: one YAML or JSON file per Issue.
  *
  *   issue: 3477              # required
@@ -54,6 +57,7 @@ import { MAX_BRACE_EXPANSIONS, expandBraces, hasBalancedBraces, matchesPath, seg
 import { AREA_PATHS, RISK_AREAS, areasOf, removeSidecar, requireReason, sidecarPath, writeSidecar } from './table-contract.mjs';
 import { sidecarShapeProblem } from './table-judge.mjs';
 import { SIDECAR_SHAPE, checkShape } from './table-shape.mjs';
+import { scopePins } from './scope-pins.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const TEMPLATE_DIR = path.join(HERE, 'templates');
@@ -1284,6 +1288,14 @@ function main(argv) {
     }
     // #4664: only a generation given --worktree writes or removes that tree's sidecar, whatever the output.
     if (options.worktree !== undefined) syncTableSidecar(config, options.worktree);
+    // #4985: report tests that pin files of the scope; stderr only, after the contract and sidecar are written.
+    try {
+      for (const line of scopePins(config, { worktree: options.worktree, goal: renderGoal(config) })) {
+        console.error(line);
+      }
+    } catch (error) {
+      console.error(`contract: pins: #${config.issue}: 調べていない: ${error instanceof Error ? error.message : String(error)}`);
+    }
     return 0;
   } catch (error) {
     console.error(error.message);
