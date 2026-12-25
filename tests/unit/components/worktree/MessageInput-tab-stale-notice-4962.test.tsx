@@ -12,7 +12,7 @@
 import React from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, within, type RenderResult } from '@testing-library/react';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { MessageInput, type MessageInputProps } from '@/components/worktree/MessageInput';
 import { mockCommandGroups } from '@tests/helpers/message-input-test-utils';
@@ -31,6 +31,7 @@ import {
 } from '@/lib/drafts/message-draft';
 import { draftValue, rawStore, releasePageMarks, stripComments } from '@tests/helpers/draft-store-fault-4604';
 import { installDraftLedger, type DraftLedger, type Tab } from '@tests/helpers/draft-ledger-4604';
+import { walkTree } from '@tests/helpers/tolerant-walk';
 
 vi.mock('next-intl', async () => {
   const { createRealIntlMock } = await import('@tests/helpers/real-intl');
@@ -773,11 +774,9 @@ function arrowBody(source: string, marker: string): string | null {
 
 function sourceFiles(dir: string): string[] {
   const files: string[] = [];
-  for (const name of readdirSync(dir)) {
-    const full = join(dir, name);
-    if (statSync(full).isDirectory()) files.push(...sourceFiles(full));
-    else if (/\.(?:ts|tsx|js|jsx)$/.test(name)) files.push(full);
-  }
+  walkTree(dir, (full, name, stat) => {
+    if (!stat.isDirectory() && /\.(?:ts|tsx|js|jsx)$/.test(name)) files.push(full);
+  });
   return files;
 }
 
