@@ -296,7 +296,7 @@ afterEach(async () => {
 const executable = (file: string, text: string): void => fs.writeFileSync(file, text, { mode: 0o755 });
 
 function installFence(root: string, bin: string, fence: string): void {
-  fs.writeFileSync(path.join(root, 'bash-env.sh'), `echo loaded >> "$FENCE_DIR/loaded"\n${FENCE}\nkill() { fenced_kill "$@"; }\n`);
+  fs.writeFileSync(path.join(root, 'bash-env.sh'), `${FENCE}\nkill() { fenced_kill "$@"; }\necho loaded >> "$FENCE_DIR/loaded"\n`);
   for (const name of ['allowed', 'sent', 'blocked', 'calls', 'loaded']) fs.writeFileSync(path.join(fence, name), '');
   executable(path.join(bin, 'kill'), `#!/bin/bash\n${FENCE}\nfenced_kill "$@"\n`);
 }

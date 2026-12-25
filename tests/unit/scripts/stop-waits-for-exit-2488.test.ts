@@ -418,6 +418,7 @@ function runScript(sandbox: string, command: string, env: EnvOverride) {
     timeout: REAL_SHELL_SUBPROCESS_TIMEOUT_MS,
     env: { NODE_ENV: 'test', PATH: `${sandbox}/bin:${MINIMAL_PATH}`, ...env, ...fenced },
     // With a socket for stdin and no SHLVL, `bash -c` does not read BASH_ENV: its `kill` would be the real one.
+    // The fence's trace is left by any bash of the run: do not mix a direct `kill` and a nested bash in one command.
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   assertSubprocessCompleted(result, command);
