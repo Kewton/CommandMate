@@ -800,7 +800,8 @@ relay 配送（`ask --async` / `send --reply-to`）は、relay を**その依頼
   まだ開いている確認だけを伝えます。確認の通知を送っている最中に返答ができたら、通知の後に届けます
 - 送信 API は応答に `sendOutcome`（`sent` / `not_sent` / `unknown`）を返します。CLI（`send` / `ask`）は
   **その要求の応答だけ**から、送信を `sent`・`not_sent`（何も入力していないと証明できた）・`unknown`
-  （どちらとも言えない）に読みます（Issue #4535）。`not_sent` と読むのは、JSON の応答が `sendOutcome: "not_sent"`
+  （どちらとも言えない）に読みます（Issue #4535）。`not_sent` は、この要求は打っていない、の意味で、
+  1 回目の送信が打たれていない事までは言いません。`not_sent` と読むのは、JSON の応答が `sendOutcome: "not_sent"`
   か送信の前にだけ返す `code`（`model_refused`・`RELAY_BIND_INVALID` など、古いサーバー向け）を持つとき、
   認証・IP 制限の拒否（401 `AUTH_REQUIRED`・403 `IP_DENIED`）、ツールの利用方針の拒否（exit 33）、
   `ask` の `sendState: "not_sent"`、接続そのものの拒否（`ECONNREFUSED`。IPv4・IPv6 の両方を試したときは
