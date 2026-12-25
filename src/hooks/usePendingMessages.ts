@@ -35,20 +35,23 @@
  *              so it reads as "on its way" rather than "failed") and its
  *              timeout stops counting — 30s of no network is not evidence the
  *              send is lost.
- *   reachable → each parked pending is resent automatically, ONCE. A second
- *              failure lands on 'error', where the existing manual retry /
- *              discard take over. The budget is per message and is refilled by
- *              an explicit `retry()`, so recovery can never turn into a loop.
+ *   reachable → each parked pending answered "not sent" is resent automatically,
+ *              ONCE. A second failure lands on 'error', where the existing manual
+ *              retry / discard take over. The budget is per message and is refilled
+ *              by an explicit `retry()`, so recovery can never turn into a loop.
  *
  * `POST /send` is not idempotent, so the automatic resend is gated on positive
  * evidence that nothing arrived:
  *
  *   1. `onSent()` (the caller's refetch) is awaited *before* the resend, and the
  *      pending is dropped if the refreshed transcript contains its echo.
- *   2. A request still in flight is never resent — its outcome is unknown, so
- *      the clock is restarted instead and the user decides after it expires.
- *   3. A send that resolves un-parks its pending, so a request that was parked
- *      mid-flight and then succeeded is not a resend candidate at all.
+ *   2. Issue #4962: parking and resending are decided on the record of the row's latest attempt
+ *      ({@link AttemptRecord}), written the moment its answer comes — not on the rendered row, which does
+ *      not know an answer that came after it was drawn. Only an attempt answered "not sent" while offline
+ *      goes out again ({@link mayResend}). One answered so just after the connection came back is failed,
+ *      and the person retries it.
+ *   3. An attempt still unanswered, or answered 201, only gets its clock back and is no longer parked: it
+ *      ends as any other send does (its answer, its echo, or the clock).
  *
  * "Back online" is taken from #2501's `useConnectivity`, never from
  * `navigator.onLine === true` — see `isServerConfirmedReachable`.
@@ -88,6 +91,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { subscribeServerReachability } from '@/hooks/useConnectivity';
 import type { ChatMessage, OptimisticSendState, RetryPendingOptions, SendRoleRefusalReason } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { SendTargetChangedRefusal } from '@/components/worktree/send-refusal-notice';
@@ -551,6 +555,54 @@ function hasEarlierUnknown(p: PendingMessage): boolean {
 }
 
 /**
+ * Issue #4962: what one attempt was answered.
+ * - `waiting`: nothing yet (the clock running out is not an answer)
+ * - `unsent`: not sent, and nothing sends it again on its own
+ * - `unsent-parked`: not sent, answered while offline: the recovery sends it again, once
+ * - `held`: a gate on this side did not let it out
+ * - `unknown`: nobody knows whether it arrived
+ * - `sent`: 201
+ */
+export type AttemptAnswer = 'waiting' | 'unsent' | 'unsent-parked' | 'held' | 'unknown' | 'sent';
+
+/** Issue #4962: one attempt (the object `dispatchSend` sent) and its answer. */
+interface AttemptRecord {
+  readonly attempt: PendingMessage;
+  answer: AttemptAnswer;
+}
+
+/**
+ * Issue #4962: the one place an answer is written. An attempt is answered once: only `waiting` changes, so what
+ * goes wrong after a 201 cannot turn it into "not sent". The one exception is `unsent-parked` → `held`: the
+ * page's gate refused its automatic resend, and the person sends it. Returns whether it was written.
+ * Called when the answer comes, never inside a `setPending` updater (React runs those later).
+ */
+function recordAnswer(record: AttemptRecord, answer: AttemptAnswer): boolean {
+  const open = record.answer === 'waiting' || (record.answer === 'unsent-parked' && answer === 'held');
+  if (open) record.answer = answer;
+  return open;
+}
+
+/** Issue #4962: the answer of an attempt that failed as not sent — whether the recovery may send it again. */
+export function answerWhenNotSent(offline: boolean, attempt: PendingMessage): 'unsent' | 'unsent-parked' {
+  return offline && !attempt.autoResendAttempted && !hasEarlierUnknown(attempt) ? 'unsent-parked' : 'unsent';
+}
+
+/** Issue #4962: whether the recovery may send a row again unasked, from its latest attempt's answer. */
+export function mayResend(answer: AttemptAnswer, earlierUnknown: boolean): boolean {
+  return answer === 'unsent-parked' && !earlierUnknown;
+}
+
+/**
+ * Issue #4962: whether going offline parks a row, from its latest attempt: nothing is left to send (`sent`), or
+ * it may still turn out not sent and no earlier attempt may have arrived. Never once its resend is spent.
+ */
+function mayPark({ attempt, answer }: AttemptRecord): boolean {
+  if (attempt.autoResendAttempted) return false;
+  return answer === 'sent' || ((answer === 'waiting' || answer === 'unsent-parked') && !hasEarlierUnknown(attempt));
+}
+
+/**
  * Issue #4962 (with #4950): a row whose latest attempt was not sent — `error` with a direct [retry], unless
  * an earlier attempt may have arrived: then `unknown`, sent again only when confirmed, with the first
  * unknown attempt's time and baseline (its own when that attempt was another row's).
@@ -632,6 +684,14 @@ export function usePendingMessages({
 
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
+  // Issue #4962: a response is itself the proof the server answers, reported before its send settles — the
+  // render that says so may come after. Read here, so a "not sent" decides the same in either order.
+  useEffect(
+    () => subscribeServerReachability((answered) => {
+      if (answered && navigator.onLine !== false) offlineRef.current = false;
+    }),
+    [],
+  );
 
   const seqRef = useRef(0);
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -654,10 +714,9 @@ export function usePendingMessages({
   // the prune decided, read rather than recomputed. One short string per
   // confirmed send, for the life of the mount.
   const reconciledTempIdsRef = useRef<Set<string>>(new Set());
-  // Issue #4385 再指示 1: each row's latest attempt (the object `dispatchSend` sent), so a late
-  // answer is applied only to the attempt it answers. Removed when the row is discarded or
-  // confirmed.
-  const attemptsRef = useRef<Map<string, PendingMessage>>(new Map());
+  // Issue #4385 再指示 1: each row's latest attempt, so a late answer is applied only to the attempt
+  // it answers. Removed when the row is discarded or confirmed. Issue #4962: with its answer.
+  const attemptsRef = useRef<Map<string, AttemptRecord>>(new Map());
 
   const clearTimer = useCallback((tempId: string) => {
     const timer = timersRef.current.get(tempId);
@@ -675,16 +734,19 @@ export function usePendingMessages({
    * the pending is parked rather than failed. Once its one automatic resend has
    * been spent the fork closes and the next failure is a failure — that is what
    * bounds recovery to a single attempt per message.
+   *
+   * Issue #4962: `offlineAtEnd` is read once by the caller, when the answer came (or the clock ran out), so the
+   * row and its attempt's record are decided on the same value.
    */
   const failPending = useCallback(
-    (tempId: string) => {
+    (tempId: string, offlineAtEnd: boolean) => {
       clearTimer(tempId);
       setPending((prev) =>
         prev.map((p) => {
           if (p.tempId !== tempId || p.status !== 'sending') return p;
           // Issue #4962: before the parking below, which would send it again without a confirmation.
           if (hasEarlierUnknown(p) && !p.accepted) return afterNotSent(p);
-          if (offlineRef.current && !p.autoResendAttempted) {
+          if (offlineAtEnd && !p.autoResendAttempted) {
             return p.queued ? p : { ...p, queued: true };
           }
           // Issue #4503 (review 2 P2-2): the server answered 201 — it typed the text — and only the
@@ -730,7 +792,7 @@ export function usePendingMessages({
         // Issue #4503: the clock says nothing about a request still on its way (the send itself
         // may run far longer, `getSendTimeoutMs()`): the row waits for the answer instead.
         if (holdInFlightOnTimeoutRef.current) {
-          const latest = attemptsRef.current.get(tempId);
+          const latest = attemptsRef.current.get(tempId)?.attempt;
           if (latest && inFlightRef.current.get(tempId)?.has(latest)) {
             setPending((prev) =>
               prev.map((p) =>
@@ -742,7 +804,7 @@ export function usePendingMessages({
             return;
           }
         }
-        failPending(tempId);
+        failPending(tempId, offlineRef.current);
       }, timeoutMs);
       timersRef.current.set(tempId, timer);
     },
@@ -769,18 +831,23 @@ export function usePendingMessages({
   /**
    * Issue #4345 1c 再指示 2: the attempt `p` was not sent — the row goes back to `previous` (its state
    * before this attempt), or, for a new send (none), leaves with its text handed back.
+   * Issue #4962: `record` is this attempt's, `prior` the one before it.
    */
   const revertNotSent = useCallback(
-    (p: PendingMessage, previous: PendingMessage | undefined, priorAttempt: PendingMessage | undefined) => {
+    (record: AttemptRecord, previous: PendingMessage | undefined, prior: AttemptRecord | undefined) => {
+      const p = record.attempt;
       clearTimer(p.tempId);
       if (previous) {
         // Issue #4385 再指示 2: the row goes back, and so does which attempt it belongs to — the one
         // before this attempt (say a timed-out send whose answer is still to come), so its late
         // answer is still applied to the row. Only when this attempt is still the row's latest.
-        if (attemptsRef.current.get(p.tempId) === p) {
-          if (priorAttempt) attemptsRef.current.set(p.tempId, priorAttempt);
+        if (attemptsRef.current.get(p.tempId) === record) {
+          if (prior) attemptsRef.current.set(p.tempId, prior);
           else attemptsRef.current.delete(p.tempId);
         }
+        // Issue #4962: the automatic resend was refused — left `unsent-parked`, the next recovery would send
+        // it unasked. (A person's retry of a held row comes here too: its record is `held` already.)
+        if (prior && previous.heldNotSent) recordAnswer(prior, 'held');
         setPending((prev) => prev.map((cur) => (cur.tempId === p.tempId ? previous : cur)));
         return;
       }
@@ -794,18 +861,21 @@ export function usePendingMessages({
 
   const dispatchSend = useCallback(
     async (p: PendingMessage, previous?: PendingMessage) => {
-      const priorAttempt = attemptsRef.current.get(p.tempId);
-      attemptsRef.current.set(p.tempId, p);
+      const prior = attemptsRef.current.get(p.tempId);
+      const record: AttemptRecord = { attempt: p, answer: 'waiting' };
+      attemptsRef.current.set(p.tempId, record);
       startTimer(p.tempId);
       const attemptsInFlight = inFlightRef.current.get(p.tempId) ?? new Set<PendingMessage>();
       attemptsInFlight.add(p);
       inFlightRef.current.set(p.tempId, attemptsInFlight);
       try {
         const result = await sendFnRef.current(p.content, p.options);
+        // Issue #4962: before anything else, and also when a newer attempt has taken the row.
+        recordAnswer(record, isSendHeldByGate(result) ? 'held' : 'sent');
         // Issue #4604＋#4606 r3c: the caller's gate did not send it — the row stays, waiting (not
         // removed, not failed, not unknown): parked as not sent, until the person retries.
         if (isSendHeldByGate(result)) {
-          if (attemptsRef.current.get(p.tempId) !== p) return;
+          if (attemptsRef.current.get(p.tempId) !== record) return;
           clearTimer(p.tempId);
           // Issue #4622: a row whose earlier attempt is `unknown` (a confirmed resend) keeps what it was —
           // `unknown`, with that attempt's send time and reconcile baseline — so the echo of that attempt
@@ -829,7 +899,7 @@ export function usePendingMessages({
         // Issue #4417: an answer to an attempt that is no longer the row's latest (retried,
         // discarded, confirmed) changes nothing on the row. The refetch still runs: its echo is
         // what confirms the row if this older attempt is the one that arrived.
-        if (attemptsRef.current.get(p.tempId) !== p) {
+        if (attemptsRef.current.get(p.tempId) !== record) {
           void onSentRef.current?.();
           return;
         }
@@ -859,12 +929,22 @@ export function usePendingMessages({
         // Stays 'sending' until the server echo reconciles it (or the timeout
         // fires as a fallback if the echo never arrives).
       } catch (error) {
+        // Issue #4962: read what the answer says, and record it, before anything acts on it.
+        const offlineAtAnswer = offlineRef.current;
+        const notSent = isNotSentRef.current?.(error) === true;
+        const roleRefusal = notSent ? null : (readRoleRefusalRef.current?.(error) ?? null);
+        const targetChanged = notSent || roleRefusal !== null ? null : (readTargetChangedRef.current?.(error) ?? null);
+        const refused = notSent || roleRefusal !== null || targetChanged?.sendOutcome === 'not_sent';
+        const outcomeUnknown = !refused && isOutcomeUnknownRef.current?.(error) === true;
+        const answer = refused ? 'unsent' : outcomeUnknown ? 'unknown' : answerWhenNotSent(offlineAtAnswer, p);
+        // Issue #4962: answered already — a callback threw after the 201. The text arrived: not a failure.
+        if (!recordAnswer(record, answer)) return;
         // Issue #4417: a late answer to an older attempt (after a retry or an automatic resend) or
         // to a row that was discarded or confirmed changes nothing — whatever kind it is.
-        if (attemptsRef.current.get(p.tempId) !== p) return;
+        if (attemptsRef.current.get(p.tempId) !== record) return;
         // Issue #4345 1c 再指示 2 (K1): not sent — not a failure (no error row, no resend spent).
-        if (isNotSentRef.current?.(error)) {
-          revertNotSent(p, previous, priorAttempt);
+        if (notSent) {
+          revertNotSent(record, previous, prior);
           return;
         }
         // Issue #4385: refused because of the role (409, nothing typed). The server answered, so
@@ -874,9 +954,7 @@ export function usePendingMessages({
         // record that its text went back, so a discard does not hand it back again. Only the row's
         // latest attempt (`attemptsRef`) counts: a late answer to an older attempt (after a retry
         // or an automatic resend) or to a row that was discarded or confirmed changes nothing.
-        const roleRefusal = readRoleRefusalRef.current?.(error) ?? null;
         if (roleRefusal !== null) {
-          if (attemptsRef.current.get(p.tempId) !== p) return;
           const sameAttempt = (cur: PendingMessage) =>
             cur.tempId === p.tempId && (cur.status === 'sending' || cur.status === 'error');
           clearTimer(p.tempId);
@@ -900,7 +978,6 @@ export function usePendingMessages({
         // is said either way. `not_sent`: the road of the role refusal above — the row fails now
         // with its text handed back once (a new send's only); `unknown`: never handed back, the
         // row goes on to the unknown outcome below.
-        const targetChanged = readTargetChangedRef.current?.(error) ?? null;
         if (targetChanged !== null) {
           const firstAttempt = previous === undefined;
           if (targetChanged.sendOutcome === 'not_sent') {
@@ -925,13 +1002,13 @@ export function usePendingMessages({
           onTargetChangedRef.current?.(p.content, targetChanged, { firstAttempt });
         }
         // Issue #4503: nobody knows whether it arrived — not a failure, and nothing to retry.
-        if (isOutcomeUnknownRef.current?.(error)) {
+        if (outcomeUnknown) {
           settleUnknown(p.tempId);
           // Issue #4638: told once, outside the updater (the row's latest attempt: checked above).
           onOutcomeUnknownRef.current?.(p.content, p.options);
           return;
         }
-        failPending(p.tempId);
+        failPending(p.tempId, offlineAtAnswer);
       } finally {
         // Issue #4385 再指示 2: only this attempt stops being in flight; a newer one may still be.
         const attemptsLeft = inFlightRef.current.get(p.tempId);
@@ -1091,17 +1168,20 @@ export function usePendingMessages({
    *
    * Issue #4962: so is an unanswered one with an earlier attempt that may have arrived — parked, it would be
    * sent again unasked. Its clock runs on. Once answered 201 it is parked as any other: nothing is left to send.
+   * All of it is read from the record of the row's latest attempt ({@link mayPark}): the rows here are the
+   * rendered ones, and a row sent again since then keeps its new clock.
    */
   useEffect(() => {
     if (!offline) return;
-    const parkable = pending.filter(
-      (p) => p.status === 'sending' && !p.queued && !p.autoResendAttempted && (p.accepted || !hasEarlierUnknown(p)),
-    );
+    const parkable = pending.filter((p) => {
+      const record = attemptsRef.current.get(p.tempId);
+      return p.status === 'sending' && !p.queued && record !== undefined && mayPark(record);
+    });
     if (parkable.length === 0) return;
     const ids = new Set(parkable.map((p) => p.tempId));
     ids.forEach(clearTimer);
     setPending((prev) =>
-      prev.map((p) => (ids.has(p.tempId) ? { ...p, queued: true } : p)),
+      prev.map((p) => (ids.has(p.tempId) && p.status === 'sending' && !p.queued ? { ...p, queued: true } : p)),
     );
   }, [offline, pending, clearTimer]);
 
@@ -1121,6 +1201,10 @@ export function usePendingMessages({
    * nothing is ever owed. So the debt is now recorded from a *standing* fact
    * instead: a parked message is itself proof that a round is outstanding,
    * whether or not the transition it was parked by was ever rendered.
+   * Issue #4962: `offline` going away with a message still parked owes one more round. The WebSocket can stay
+   * up while an HTTP request fails, so "offline" and "reachable" are both true for a while; the round that ran
+   * then left the message parked, and neither of the other two facts changes when the next request succeeds.
+   * As a dependency it starts a round in both directions: the one as `offline` comes is wasted, and harmless.
    *
    * **Firing** — the refetch is awaited rather than fired and forgotten because
    * it IS the duplicate check: `POST /send` has no dedupe key, so the only thing
@@ -1161,7 +1245,7 @@ export function usePendingMessages({
     recoveryOwedRef.current = false;
     if (!pendingRef.current.some((p) => p.status === 'sending')) return;
     setRecoveryRequest((n) => n + 1);
-  }, [reachable, parkedCount]);
+  }, [reachable, parkedCount, offline]);
 
   useEffect(() => {
     if (recoveryRequest === 0) return;
@@ -1190,16 +1274,19 @@ export function usePendingMessages({
    * One automatic resend per parked message, on the transcript the refetch just
    * produced.
    *
-   * Four classes come out of the same pass:
-   *   - reconciled → it arrived after all; the pruning effect removes it and
-   *     nothing is sent.
-   *   - already accepted → the send API answered before the line went down, so
-   *     the server has it; only its echo is late. The clock is restarted.
-   *   - still in flight → outcome unknown, so only the clock is restarted. This
-   *     is the deliberately conservative branch: an unanswered request is not
-   *     evidence of a lost message, and duplicating a prompt into an agent's
-   *     session is worse than making the user press 再試行.
-   *   - parked with its budget intact → resent, budget spent.
+   * Issue #4962: decided on the record of the row's latest attempt, not on the rendered row — an answer may
+   * have come after that render. The first that holds:
+   *   - reconciled → it arrived after all; the pruning effect removes it and nothing is sent.
+   *   - no record → discarded or confirmed since the render: nothing.
+   *   - `waiting` or `sent` → an unanswered request is not evidence of a lost message (duplicating a prompt
+   *     into an agent's session is worse than making the user press 再試行), and a 201 leaves only the echo
+   *     to come. The clock is restarted, and the row is no longer parked, so that clock can end it.
+   *   - an older attempt is still in flight → the clock only.
+   *   - {@link mayResend} → resent, budget spent.
+   *   - `held` → nothing: the person sends it.
+   *   - else its answer settled the row — unless a callback threw first, which left it `sending`: `unknown` is
+   *     settled as such, its clock running or not (it would fail the row, with a direct [retry]); one not sent
+   *     gets a clock when it has none.
    */
   useEffect(() => {
     if (recoveryToken === 0) return;
@@ -1216,24 +1303,37 @@ export function usePendingMessages({
 
     const resend: PendingMessage[] = [];
     const restart: string[] = [];
+    const unpark = new Set<string>();
     for (const p of live) {
       if (reconciledTempIds.has(p.tempId) || reconciledTempIdsRef.current.has(p.tempId))
         continue;
-      if (p.accepted || inFlightRef.current.has(p.tempId)) {
+      const record = attemptsRef.current.get(p.tempId);
+      if (!record) continue;
+      if (record.answer === 'waiting' || record.answer === 'sent') {
         restart.push(p.tempId);
-      } else if (p.queued && !p.heldNotSent && !hasEarlierUnknown(p)) {
-        // `queued` already carries the budget: nothing parks a message whose
-        // automatic resend is spent (see the offline effect and `failPending`),
-        // so a parked message is by construction one that has an attempt left.
-        // Issue #4962: never one an earlier attempt of which may have arrived — it gets its clock below.
+        unpark.add(p.tempId);
+      } else if (inFlightRef.current.has(p.tempId)) {
+        restart.push(p.tempId);
+      } else if (mayResend(record.answer, hasEarlierUnknown(record.attempt))) {
+        // The answer already carries the budget: `answerWhenNotSent` never says `unsent-parked` for an
+        // attempt whose automatic resend is spent.
         resend.push(p);
-      } else if (!p.heldNotSent && !timersRef.current.has(p.tempId)) {
-        // (Issue #4345 1c 再指示 2: a message held as not sent gets no clock either — it is not failed.)
+      } else if (record.answer === 'unknown') {
+        // Settled already since the render, it stays as it is; a row its clock failed becomes unknown too.
+        settleUnknown(p.tempId);
+      } else if (record.answer !== 'held' && !timersRef.current.has(p.tempId)) {
+        // Settled since the render, it is not `sending` any more, and neither of these changes it.
         restart.push(p.tempId);
+        unpark.add(p.tempId);
       }
     }
 
     restart.forEach(startTimer);
+    // Issue #4962: not while offline — the caller may say "offline" and "reachable" at once (#2535), and the
+    // row would be parked again at once, owing another round: a refetch without end.
+    if (unpark.size > 0 && !offlineRef.current) {
+      setPending((prev) => prev.map((p) => (unpark.has(p.tempId) && p.status === 'sending' && p.queued ? { ...p, queued: false } : p)));
+    }
     if (resend.length === 0) return;
 
     const ids = new Set(resend.map((p) => p.tempId));
@@ -1253,7 +1353,7 @@ export function usePendingMessages({
         { ...p, queued: true, autoResendAttempted: false, heldNotSent: true },
       );
     });
-  }, [recoveryToken, startTimer, dispatchSend]);
+  }, [recoveryToken, startTimer, dispatchSend, settleUnknown]);
 
   // Clear all timers on unmount.
   useEffect(() => {

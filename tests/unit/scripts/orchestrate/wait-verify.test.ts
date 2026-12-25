@@ -1585,6 +1585,77 @@ describe('Command Code waits for the completion signal (Issue #4238)', () => {
   });
 });
 
+describe('OpenCode V2 waits for the completion signal (Issue #4878)', () => {
+  const v2 = (instance: string, ...extra: string[]) =>
+    [...argv().map((a) => (a === 'claude' ? instance : a)), '--signal-timeout', '60', ...extra];
+
+  it('lists opencode-v2 among the tools that need the signal', () => {
+    expect(SIGNAL_INSTANCES).toContain('opencode-v2');
+    expect(needsCompletionSignal({ instance: 'opencode-v2' })).toBe(true);
+    expect(needsCompletionSignal({ instance: 'opencode-v2-2' })).toBe(true);
+    expect(needsCompletionSignal({ instance: 'v2 alias', cliToolId: 'opencode-v2' })).toBe(true);
+  });
+
+  it('a turn end without the signal starts no verification and keeps Auto-Yes (positive control)', () => {
+    const h = harness({ pane: ['working…'], resolvedTools: { 'opencode-v2': 'opencode-v2' } });
+    expect(main(v2('opencode-v2'), h.deps)).toBe(3);
+    expect(h.spawned.map((c) => c.args[0])).toEqual(['wait']);
+    expect(h.autoYesCalls()).toEqual([]);
+    expect(records()[0].note).toMatch(/no IMPL_COMPLETED line within 60s/);
+  });
+
+  it('a second instance (opencode-v2-2) does not start verification before the signal', () => {
+    const h = harness({ pane: ['working…'], resolvedTools: { 'opencode-v2-2': 'opencode-v2' } });
+    expect(main(v2('opencode-v2-2'), h.deps)).toBe(3);
+    expect(h.spawned.map((c) => c.args[0])).toEqual(['wait']);
+    expect(h.autoYesCalls()).toEqual([]);
+  });
+
+  it('an alias whose cliToolId is opencode-v2 does not start verification before the signal', () => {
+    const h = harness({
+      pane: ['working…'],
+      resolved: { 'v2 alias': 'opencode-v2-2' },
+      resolvedTools: { 'v2 alias': 'opencode-v2' },
+    });
+    expect(main(v2('v2 alias'), h.deps)).toBe(3);
+    expect(h.spawned.map((c) => c.args[0])).toEqual(['wait']);
+    expect(h.spawned[0].args).toContain('opencode-v2-2');
+    expect(h.autoYesCalls()).toEqual([]);
+  });
+
+  it('a server that does not name the tool: an id of the form opencode-v2-<n> still needs the signal', () => {
+    const h = harness({ pane: ['working…'] });
+    expect(main(v2('opencode-v2-2'), h.deps)).toBe(3);
+    expect(h.spawned.map((c) => c.args[0])).toEqual(['wait']);
+  });
+
+  it('the signal on screen: verified and judged (negative control)', () => {
+    const h = harness({
+      shown: { 't-1': { id: 't-1', contract: {} } },
+      pane: ['working…', 'IMPL_COMPLETED'],
+      resolvedTools: { 'opencode-v2': 'opencode-v2' },
+    });
+    expect(main(v2('opencode-v2'), h.deps)).toBe(0);
+    expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
+    expect(records()[0].note).toContain('signal=seen');
+  });
+
+  it('cliToolId opencode (1.x) does not wait for the signal (negative control)', () => {
+    expect(needsCompletionSignal({ instance: 'opencode' })).toBe(false);
+    expect(needsCompletionSignal({ instance: 'opencode-2' })).toBe(false);
+    expect(needsCompletionSignal({ instance: 'opencode', cliToolId: 'opencode' })).toBe(false);
+    expect(needsCompletionSignal({ instance: 'opencode-2', cliToolId: 'opencode' })).toBe(false);
+    const h = harness({
+      shown: { 't-1': { id: 't-1', contract: {} } },
+      pane: ['no signal'],
+      resolvedTools: { 'opencode-2': 'opencode' },
+    });
+    expect(main(v2('opencode-2'), h.deps)).toBe(0);
+    expect(h.spawned.map((c) => c.args[0])).toEqual(['wait', 'verify']);
+    expect(h.ran.some((c) => c.args.includes('--pane'))).toBe(false);
+  });
+});
+
 describe('after a re-instruction, only a signal written after it counts (Issue #4238 review)', () => {
   // The task was created at 00:30, the previous attempt's IMPL_COMPLETED was written at 00:50
   // on the same HEAD (committed 00:40), and the re-instruction went out just before this call (01:00).

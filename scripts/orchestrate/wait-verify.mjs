@@ -12,7 +12,7 @@
  *     before winning over the one being generated, #2429), `wait` reads that
  *     turn end as completion, and the verification then judges an unfinished
  *     tree. A verdict is taken only after the completion signal
- *     (`IMPL_COMPLETED`, Command Code and Antigravity, #4238) is on
+ *     (`IMPL_COMPLETED`, Command Code and Antigravity, #4238; OpenCode V2, #4878) is on
  *     screen, no commit landed after the verification started, and the tree is
  *     clean; a verification that saw an earlier state is redone with
  *     `verify --task`;
@@ -181,9 +181,10 @@ export const UNCONFIRMED_EXIT = 3;
  * instance (`antigravity-2`) and an alias of it need the signal too (#3883).
  * Command Code took the easy tier over (#4238): its previous turn's `hook_stop`
  * can win while the contract's turn is still generating (#2429). Antigravity
- * stays, for a run that still has one of its workers.
+ * stays, for a run that still has one of its workers. OpenCode V2 waits for the
+ * signal too (#4878); OpenCode 1.x (`opencode`) is not matched.
  */
-export const SIGNAL_INSTANCES = ['antigravity', 'command-code'];
+export const SIGNAL_INSTANCES = ['antigravity', 'command-code', 'opencode-v2'];
 
 /**
  * Whether the completion signal is needed before a verdict: `--require-signal`,
