@@ -296,8 +296,8 @@ afterEach(async () => {
 const executable = (file: string, text: string): void => fs.writeFileSync(file, text, { mode: 0o755 });
 
 function installFence(root: string, bin: string, fence: string): void {
-  fs.writeFileSync(path.join(root, 'bash-env.sh'), `${FENCE}\nkill() { fenced_kill "$@"; }\n`);
-  for (const name of ['allowed', 'sent', 'blocked', 'calls']) fs.writeFileSync(path.join(fence, name), '');
+  fs.writeFileSync(path.join(root, 'bash-env.sh'), `${FENCE}\nkill() { fenced_kill "$@"; }\necho loaded >> "$FENCE_DIR/loaded"\n`);
+  for (const name of ['allowed', 'sent', 'blocked', 'calls', 'loaded']) fs.writeFileSync(path.join(fence, name), '');
   executable(path.join(bin, 'kill'), `#!/bin/bash\n${FENCE}\nfenced_kill "$@"\n`);
 }
 
@@ -310,7 +310,7 @@ const isForbidden = (port: number): boolean => !Number.isInteger(port) || port <
 export function fenceSandbox(sandbox: string): {
   /** What to add, last, to the environment of a run. Throws for a port that a test may not use. */
   env: (port: string | undefined, mayBeSignalled: readonly Fixture[]) => Record<string, string>;
-  /** To call after the run: throws when a signal was held back. */
+  /** To call after the run: throws when a signal was held back, or when the fence was not loaded. */
   check: () => void;
 } {
   const root = path.join(sandbox, 'fence');
@@ -331,6 +331,9 @@ export function fenceSandbox(sandbox: string): {
     check() {
       const blocked = fs.readFileSync(path.join(root, 'blocked'), 'utf8').trim();
       if (blocked !== '') throw new Error(`a signal was sent to a process that is not the test's: ${blocked}`);
+      if (fs.readFileSync(path.join(root, 'loaded'), 'utf8') === '') {
+        throw new Error('the fence was not loaded: bash did not read BASH_ENV, so its kill was the real one');
+      }
     },
   };
 }
