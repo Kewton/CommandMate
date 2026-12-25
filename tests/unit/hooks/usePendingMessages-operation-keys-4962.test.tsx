@@ -842,6 +842,27 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
   });
 
+  it.each([
+    { first: true, second: true, kind: 'arrived-before-session' as const },
+    { first: true, second: false, kind: 'arrived' as const },
+    { first: false, second: true, kind: 'arrived' as const },
+  ])('Q6: two keys, both visible, resend not sent (archived $first, $second): tells $kind once', async ({ first, second, kind }) => {
+    const screen = openScreen();
+    await screen.render({
+      serverMessages: [
+        row({ id: 'first', key: FIRST, archived: first }),
+        row({ id: 'second', key: OTHER_KEY, archived: second }),
+      ],
+    });
+    await tick(50);
+    await screen.send(TEXT, 'not-sent', { ...TO, resendOf: resendOf([FIRST, OTHER_KEY]) });
+    await tick(50);
+    expect.soft(screen.calls).toHaveLength(1);
+    expect.soft(screen.ids()).toEqual([]);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(1);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledWith(kind);
+  });
+
   it('S1: computeReconciliation has no content, timestamp or instanceId identifier', () => {
     const file = ts.createSourceFile('hook.ts', HOOK, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     let found: ts.FunctionDeclaration | undefined;

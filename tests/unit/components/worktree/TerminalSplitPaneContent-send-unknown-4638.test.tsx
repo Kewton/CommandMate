@@ -2133,34 +2133,37 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
       ]);
     });
     await flush();
+    // A’s row was discarded by the person: nothing clears the notice, so it stays (the extra side of the limit).
+    expect.soft(notice()).not.toBeNull();
   });
 
-  it('V6: A and B unknown; A’s key row leaves B’s notice; B’s key row clears it and the next A sends at once', async () => {
+  it('V6: the same text twice unknown; the first key’s row leaves the notice; both keys’ rows clear it and the next A sends at once', async () => {
     await renderPane();
-    queue.push(u1, u1);
+    const first = held();
+    queue.push(first.answer, dropped);
     await send(A);
     await waitFor(() => expect(posts).toHaveLength(1));
-    await flush();
-    await send(B);
+    await send(A);
     await waitFor(() => expect(posts).toHaveLength(2));
+    await first.settle(dropped);
     await flush();
-    expect.soft(notice()).not.toBeNull();
-    expect.soft(notice()).toHaveTextContent(A);
-    expect.soft(notice()).toHaveTextContent(B);
     const keys = posts.map((post) => post.operationKey);
+    expect.soft(storedPaneKeys(A)).toHaveLength(2);
+    expect.soft(storedPaneKeys(A)).toEqual(expect.arrayContaining(keys));
+    expect.soft(notice()).not.toBeNull();
     act(() => {
-      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] }]);
+      server.set([{ id: 'srv-first', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] }]);
     });
     await flush();
     expect.soft(notice()).not.toBeNull();
-    expect.soft(notice()).toHaveTextContent(B);
     act(() => {
       server.set([
-        { id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] },
-        { id: 'srv-b', worktreeId: WT, role: 'user', content: B, timestamp: new Date(Date.now() + 900), messageType: 'normal', archived: false, operationKeys: [keys[1] ?? 'no key'] },
+        { id: 'srv-first', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [keys[0] ?? 'no key'] },
+        { id: 'srv-second', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1100), messageType: 'normal', archived: false, operationKeys: [keys[1] ?? 'no key'] },
       ]);
     });
     await flush();
+    expect.soft(paneEntries()).toEqual([]);
     expect.soft(notice()).toBeNull();
     queue.push(s1(A));
     await send(A);
@@ -2185,18 +2188,20 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
 
   it('V8 (known limit): a legacy notice gains the dropped send’s key and that key’s row clears it', async () => {
     await renderPane();
+    const inFlight = held();
+    queue.push(inFlight.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
     storePaneValue(0, [{ text: A, target: TARGET_CLAUDE }], true);
     await flush();
     expect.soft(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
     expect.soft(storedPaneKeys(A)).toEqual([]);
-    await send(A);
-    expect.soft(confirmRow()).not.toBeNull();
-    queue.push(dropped);
-    await pressYes();
-    await waitFor(() => expect(posts).toHaveLength(1));
+    expect.soft(confirmRow()).toBeNull();
+    await inFlight.settle(dropped);
     await flush();
     const key = posts[0]?.operationKey ?? 'no key';
     expect.soft(storedPaneKeys(A)).toEqual([key]);
+    expect.soft(confirmRow()).toBeNull();
     act(() => {
       server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [key] }]);
     });
