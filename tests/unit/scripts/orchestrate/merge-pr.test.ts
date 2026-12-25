@@ -589,12 +589,17 @@ describe('main: merges once', () => {
 
     it('with --last, passing means pass alone, and a job CI skipped is not merged past (#4926)', () => {
       recordReady(HEAD_A, FULL);
-      const fake = fakeGit({ prs: [openPr()], checks: [fullCi({ 'E2E Tests': 'skipping' })] });
+      const fake = fakeGit({
+        prs: [openPr()],
+        checks: [fullCi({ 'E2E Tests': 'skipping' })],
+        runJobs: { '555': [jobWithFailedStep(1, 'E2E Tests', 'Install dependencies')] },
+      });
       const { code, err } = runMain(fake, '--last');
       expect(code).toBe(1);
       expect(fake.ghCalls('pr merge')).toHaveLength(0);
       expect(err).toContain('skip は合格に数えない: E2E Tests');
-      // A re-run would skip it again: none is sent, though the check links to a run.
+      // A re-run would skip it again: none is sent, though this job's red step is one that is re-run (#4974),
+      // so only the look at the skipped check holds it back.
       expect(fake.ghCalls('run rerun')).toHaveLength(0);
       expect(stages()).toContain('ci=fail');
     });
