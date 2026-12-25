@@ -23,6 +23,8 @@ import { v72_migrations } from '@/lib/db/migrations/v72-ask-correlations';
 import { v73_migrations } from '@/lib/db/migrations/v73-worktree-history';
 // Issue #4538: v74 (the relay's requester tool) sits above them all and goes back first.
 import { v74_migrations } from '@/lib/db/migrations/v74-relay-requester-tool';
+// Issue #4962: v75 (the send operation keys on the chat_messages row) sits above them all and goes back first.
+import { v75_migrations } from '@/lib/db/migrations/v75-message-operation-keys';
 
 describe('migration v66: mem store', () => {
   let db: Database.Database;
@@ -53,6 +55,8 @@ describe('migration v66: mem store', () => {
     try {
       fresh.pragma('foreign_keys = ON');
       runMigrations(fresh);
+      v75_migrations[0].down!(fresh);
+      fresh.prepare('DELETE FROM schema_version WHERE version = 75').run();
       v74_migrations[0].down!(fresh);
       fresh.prepare('DELETE FROM schema_version WHERE version = 74').run();
       v73_migrations[0].down!(fresh);

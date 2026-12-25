@@ -390,7 +390,7 @@ describe('#4490 I11: v73 rebuilds the nine tables without losing a row, a rowid 
     deleteWorktreesByIds(db, ['wt1']);
     const before = fullImage(db);
     expect(() => rollbackMigrations(db, 72)).toThrow(/cannot be rolled back/);
-    expect(getCurrentVersion(db)).toBe(74);
+    expect(getCurrentVersion(db)).toBe(75);
     expect(fullImage(db)).toEqual(before);
     db.close();
   });

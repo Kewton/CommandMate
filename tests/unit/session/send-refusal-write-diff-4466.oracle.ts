@@ -11,18 +11,11 @@
  *   exceptions to the promise: a refused send that carried a relay or an ask keeps the record of
  *   its refusal. Source: 人 12-22 20:24、#4466 の約束の名指しの例外.
  * - `CURRENT_EXTRA` — today's `/send` leaves it, and form C takes it away. Form C empties this list.
- * - `KNOWN_LIMIT` — the named exception to form C's promise. claude's wait for its composer ends
- *   with `Prompt detection timeout`, which is read as "may have been typed" although nothing was,
- *   so the brief, the relay and the ask of that send are used up as `unknown`. Same as today's `/send`.
- *   When #4950 is merged the brief's lines go away and claude's two lines of §2-12 (`attempts`
- *   +1, `last_outcome` "not_sent") take their place. §2-12 is already a row of §2, so adding
- *   them is not a new promise. #4950 のマージで relay の failed の行（ALLOWED の C）に置き換わる:
- *   the relay's `unknown` lines become claude's own `failed` line.
- *   #4950 のマージで ask の not_sent の行（ALLOWED の D）に置き換わる: the same for `#4950 ask`.
+ * - `KNOWN_LIMIT` — the named exceptions to form C's promise. Empty since #4950: a send refused before
+ *   its body is `not_sent` for claude too, so its brief, relay and ask leave codex's lines
+ *   (§2-12, `relay failed`, `ask`).
  *
- * `dependsOn` names the issue that changes or takes away a line, besides form C. claude's
- * `CURRENT_EXTRA` lines need it as well as form C. claude's `relay …` lines stay,
- * but are printed with `send_state="unknown"` until then.
+ * `dependsOn` names the issue that changes or takes away a line, besides form C. None does today.
  *
  * Adding an `ALLOWED` line for a write that is not in §2, or loosening an expectation, is a change
  * of the promise, not a fix of a test. A size and sha256 that move because the product's own hook
@@ -140,16 +133,18 @@ export const LEDGER = {
   '§2-6 codex role': { list: 'ALLOWED', line: 'file-added home/.codex/cm-role-<hash>-<role>-<hash>.config.toml 332:7435a8ab93a2ef0d269a1f48f2ac7737589779a874c3bc36a7f5e36811ed2dea' },
   '§2-6 codex script': { list: 'ALLOWED', line: 'file-added home/.codex/commandmate/cmate-agent-event.sh <same as scripts/hooks/cmate-agent-event.sh>' },
   '§2-6 codex script dir': { list: 'ALLOWED', line: 'file-added home/.codex/commandmate dir' },
-  '§2-10 answer': { list: 'ALLOWED', line: 'row-added chat_messages["<id>"] id=<id> worktree_id="wt-4466" role="assistant" content="Loading the workspace, please wait" summary=null timestamp=<time> log_file_name=null request_id=null message_type="normal" prompt_data=null cli_tool_id="codex" archived=0 instance_id="codex"' },
-  '§2-10 answer of the exited tool': { list: 'ALLOWED', line: 'row-added chat_messages["<id>"] id=<id> worktree_id="wt-4466" role="assistant" content="To continue this session, run codex resume 00000000-0000-4000-8000-000000000001\\nlocaluser@EXAMPLEMac-Studio work-codex %\\nlocaluser@EXAMPLEMac-Studio work-codex %" summary=null timestamp=<time> log_file_name=null request_id=null message_type="normal" prompt_data=null cli_tool_id="codex" archived=1 instance_id="codex"' },
+  '§2-10 answer': { list: 'ALLOWED', line: 'row-added chat_messages["<id>"] id=<id> worktree_id="wt-4466" role="assistant" content="Loading the workspace, please wait" summary=null timestamp=<time> log_file_name=null request_id=null message_type="normal" prompt_data=null cli_tool_id="codex" archived=0 instance_id="codex" operation_keys=null' },
+  '§2-10 answer of the exited tool': { list: 'ALLOWED', line: 'row-added chat_messages["<id>"] id=<id> worktree_id="wt-4466" role="assistant" content="To continue this session, run codex resume 00000000-0000-4000-8000-000000000001\\nlocaluser@EXAMPLEMac-Studio work-codex %\\nlocaluser@EXAMPLEMac-Studio work-codex %" summary=null timestamp=<time> log_file_name=null request_id=null message_type="normal" prompt_data=null cli_tool_id="codex" archived=1 instance_id="codex" operation_keys=null' },
   '§2-10 position': { list: 'ALLOWED', line: 'row-added session_states["wt-4466","codex"] worktree_id="wt-4466" cli_tool_id="codex" instance_id="codex" last_captured_line=1 in_progress_message_id=null' },
   '§2-10 position of the exited tool': { list: 'ALLOWED', line: 'row-added session_states["wt-4466","codex"] worktree_id="wt-4466" cli_tool_id="codex" instance_id="codex" last_captured_line=3 in_progress_message_id=null' },
   '§2-10 updated': { list: 'ALLOWED', line: 'worktrees["wt-4466"].updated_at: <time> -> <time>' },
   // §2-12: the claim goes back to `pending`, and the row keeps that it was tried.
   // `superseded`: the same on a row the relaunch inside the send had already superseded.
   '§2-12 attempts': { list: 'ALLOWED', line: 'session_brief_boundaries["<id>"].attempts: 0 -> 1 (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="pending")' },
+  '§2-12 attempts claude': { list: 'ALLOWED', line: 'session_brief_boundaries["<id>"].attempts: 0 -> 1 (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="pending")' },
   '§2-12 attempts superseded': { list: 'ALLOWED', line: 'session_brief_boundaries["<id>"].attempts: 0 -> 1 (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="superseded")' },
   '§2-12 outcome': { list: 'ALLOWED', line: 'session_brief_boundaries["<id>"].last_outcome: null -> "not_sent" (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="pending")' },
+  '§2-12 outcome claude': { list: 'ALLOWED', line: 'session_brief_boundaries["<id>"].last_outcome: null -> "not_sent" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="pending")' },
   '§2-12 outcome superseded': { list: 'ALLOWED', line: 'session_brief_boundaries["<id>"].last_outcome: null -> "not_sent" (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="superseded")' },
   '§2-14 explicit claude': { list: 'ALLOWED', line: 'row-added session_brief_boundaries["<id>"] id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" instance_incarnation=<id> on_roster=1 seq=1 kind="explicit" evidence="explicit" conversation_id=null late=0 opened_at=<time> observation_key=null opened_by_send=null reset_send_token=null' },
   '§2-14 explicit codex': { list: 'ALLOWED', line: 'row-added session_brief_boundaries["<id>"] id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" instance_incarnation=<id> on_roster=1 seq=1 kind="explicit" evidence="explicit" conversation_id=null late=0 opened_at=<time> observation_key=null opened_by_send=null reset_send_token=null' },
@@ -162,35 +157,26 @@ export const LEDGER = {
   '§2-16 requested codex': { list: 'ALLOWED', line: 'row-added agent_role_launch_records["<id>"] id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" phase="requested" session_generation=<id> source="fallback" repository_id=null role_id=null role_name=null body_version=null body_fingerprint=null injection_fingerprint=null artifact_fingerprint=null adapter_id=null adapter_version=null wrapper_version=null artifact_path=null effective_agent=null composition_source_fingerprint=null no_role_reason="no-default" recorded_at=<time>' },
   '§2-16 requested codex with role': { list: 'ALLOWED', line: 'row-added agent_role_launch_records["<id>"] id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" phase="requested" session_generation=<id> source="instance" repository_id="<repo>" role_id="<role>" role_name="r" body_version=1 body_fingerprint=<hash> injection_fingerprint=<hash> artifact_fingerprint=<hash> adapter_id="codex" adapter_version="1" wrapper_version="1" artifact_path="<dir>/home/.codex/cm-role-<hash>-<role>-<hash>.config.toml" effective_agent=null composition_source_fingerprint=null no_role_reason=null recorded_at=<time>' },
   // §2-9: a send with no brief uses the boundary up before it is known to have been sent.
-  '§2-9 at claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].settled_at: null -> <time> (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
+  '§2-9 at claude': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].settled_at: null -> <time> (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
   '§2-9 at codex': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].settled_at: null -> <time> (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="skipped")' },
-  '§2-9 reason claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].skip_reason: null -> "off" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
+  '§2-9 reason claude': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].skip_reason: null -> "off" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
   '§2-9 reason codex': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].skip_reason: null -> "off" (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="skipped")' },
-  '§2-9 skipped claude': { list: 'CURRENT_EXTRA', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].state: "pending" -> "skipped" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
+  '§2-9 skipped claude': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].state: "pending" -> "skipped" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="skipped")' },
   '§2-9 skipped codex': { list: 'CURRENT_EXTRA', line: 'session_brief_boundaries["<id>"].state: "pending" -> "skipped" (worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" state="skipped")' },
   // C, `relayId`: reserved before the launch, settled after the refusal.
   // 人 12-22 20:24、#4466 の約束の名指しの例外.
-  'relay attempt claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  'relay attempt claude': { list: 'ALLOWED', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="failed")' },
   'relay attempt codex': { list: 'ALLOWED', line: 'session_relays["<id>"].bind_attempt_id: null -> <id> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
+  'relay failed claude': { list: 'ALLOWED', line: 'session_relays["<id>"].send_state: "awaiting" -> "failed" (to_worktree_id="wt-4466" to_instance_id="claude" send_state="failed")' },
   'relay failed codex': { list: 'ALLOWED', line: 'session_relays["<id>"].send_state: "awaiting" -> "failed" (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
-  'relay owner claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  'relay owner claude': { list: 'ALLOWED', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="failed")' },
   'relay owner codex': { list: 'ALLOWED', line: 'session_relays["<id>"].bind_owner: null -> <id> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
-  'relay updated claude': { list: 'ALLOWED', dependsOn: '#4950', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
+  'relay updated claude': { list: 'ALLOWED', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="claude" send_state="failed")' },
   'relay updated codex': { list: 'ALLOWED', line: 'session_relays["<id>"].updated_at: <time> -> <time> (to_worktree_id="wt-4466" to_instance_id="codex" send_state="failed")' },
   // D, `ask`: reserved before the launch, settled after the refusal.
   // 人 12-22 20:24、#4466 の約束の名指しの例外.
+  'ask claude': { list: 'ALLOWED', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" body_digest=<hash> send_state="not_sent" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="unmatched" reason="not_sent" created_at=<time> updated_at=<time>' },
   'ask codex': { list: 'ALLOWED', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="codex" cli_tool_id="codex" body_digest=<hash> send_state="not_sent" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="unmatched" reason="not_sent" created_at=<time> updated_at=<time>' },
-  // Nothing was typed, and the send is read as `unknown`. claude only. The size of the brief follows
-  // its wording, which is not this ledger's subject.
-  '#4950 brief at': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].settled_at: null -> <time> (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
-  '#4950 brief bytes': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].brief_bytes: null -> <bytes> (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
-  '#4950 brief claim': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].claim_token: null -> <claim> (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
-  '#4950 brief mode': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].brief_mode: null -> "on" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
-  '#4950 brief outcome': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].last_outcome: null -> "unknown" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
-  '#4950 brief state': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_brief_boundaries["<id>"].state: "pending" -> "unknown" (worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" state="unknown")' },
-  '#4950 relay hold': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_relays["<id>"].hold_reason: null -> "send_unknown" (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
-  '#4950 relay state': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'session_relays["<id>"].send_state: "awaiting" -> "unknown" (to_worktree_id="wt-4466" to_instance_id="claude" send_state="unknown")' },
-  '#4950 ask': { list: 'KNOWN_LIMIT', dependsOn: '#4950', line: 'row-added ask_correlations["<id>"] ask_id=<id> worktree_id="wt-4466" instance_id="claude" cli_tool_id="claude" body_digest=<hash> send_state="send_unknown" sent_message_id=null native_session_id=null native_input_id=null native_turn_key=null assistant_message_ids="[]" turn_open_at_send=null notified=0 duplicate_seen=0 absorbed_seen=0 reply_digest=null reply_length=null attribution_state="pending" reason=null created_at=<time> updated_at=<time>' },
 } as const satisfies Record<string, LedgerEntry>;
 
 export type LedgerId = keyof typeof LEDGER;
@@ -245,9 +231,7 @@ const LAUNCH_CODEX = {
   ...FILES_CODEX, ...ANSWER_CODEX, '§2-12 attempts': 1, '§2-12 outcome': 1,
 } as const;
 const RECORDS_CODEX = { '§2-16 requested codex': 1, '§2-16 launched codex': 1 } as const;
-const UNKNOWN_BRIEF_CLAUDE = {
-  '#4950 brief state': 1, '#4950 brief outcome': 1, '#4950 brief at': 1, '#4950 brief claim': 1, '#4950 brief mode': 1, '#4950 brief bytes': 1,
-} as const;
+const TRIED_BRIEF_CLAUDE = { '§2-12 attempts claude': 1, '§2-12 outcome claude': 1 } as const;
 
 /** How each check answers: the HTTP status, the outcome, the send record's reason and the text. */
 const FOREIGN = { status: 409, sendOutcome: 'not_sent', reason: 'foreign-session', refusal: 'belongs to another CommandMate server' } as const;
@@ -255,8 +239,7 @@ const STARTING = { status: 503, sendOutcome: 'not_sent', reason: 'session-starti
 const NO_ROLE = {
   status: 409, sendOutcome: 'not_sent', reason: 'role-condition-failed', refusal: 'This server has no record of what the running process was started with',
 } as const;
-/** #4950: nothing was typed, and it says `unknown`. */
-const CLAUDE_WAIT = { status: 500, sendOutcome: 'unknown', reason: 'send-error', refusal: 'Prompt detection timeout (10000ms)' } as const;
+const CLAUDE_WAIT = { status: 500, sendOutcome: 'not_sent', reason: 'send-error', refusal: 'Prompt detection timeout (10000ms)' } as const;
 const CODEX_WAIT = {
   status: 500, sendOutcome: 'not_sent', reason: 'prompt-not-ready',
   refusal: 'Codex prompt not ready: timed out waiting for the input prompt before sending',
@@ -278,7 +261,7 @@ const EXPECTED: Record<Stage, Record<Tool, Expected>> = {
       ...CLAUDE_WAIT, screens: ['composer', 'loading'],
       writes: {
         ...LAUNCH_CLAUDE, '§2-3 launch claude': 1, '§2-5 initial branch': 1,
-        '§2-16 requested claude': 1, '§2-16 launched claude': 1, ...UNKNOWN_BRIEF_CLAUDE,
+        '§2-16 requested claude': 1, '§2-16 launched claude': 1, ...TRIED_BRIEF_CLAUDE,
       },
     },
     codex: { ...CODEX_WAIT, screens: ['composer', 'loading'], writes: { ...LAUNCH_CODEX, ...RECORDS_CODEX } },
@@ -293,7 +276,7 @@ const EXPECTED: Record<Stage, Record<Tool, Expected>> = {
       writes: {
         ...LAUNCH_CLAUDE, '§2-2 role claude': 1, '§2-3 launch claude': 1, '§2-5 initial branch': 1,
         '§2-6 claude roles dir': 1, '§2-6 claude roles tool dir': 1, '§2-6 claude role': 1,
-        '§2-16 requested claude with role': 1, '§2-16 launched claude with role': 1, ...UNKNOWN_BRIEF_CLAUDE,
+        '§2-16 requested claude with role': 1, '§2-16 launched claude with role': 1, ...TRIED_BRIEF_CLAUDE,
       },
     },
     codex: {
@@ -327,11 +310,11 @@ const EXPECTED: Record<Stage, Record<Tool, Expected>> = {
     },
   },
   'brief claimed, composer missing': {
-    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, ...UNKNOWN_BRIEF_CLAUDE } },
+    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, ...TRIED_BRIEF_CLAUDE } },
     codex: { ...CODEX_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, ...ANSWER_CODEX, '§2-12 attempts': 1, '§2-12 outcome': 1 } },
   },
   'explicit brief, composer missing': {
-    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, '§2-14 explicit claude': 1, ...UNKNOWN_BRIEF_CLAUDE } },
+    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, '§2-14 explicit claude': 1, ...TRIED_BRIEF_CLAUDE } },
     codex: {
       ...CODEX_WAIT, screens: ['loading'],
       writes: { '§2-1 incarnation': 1, '§2-14 explicit codex': 1, ...ANSWER_CODEX, '§2-12 attempts': 1, '§2-12 outcome': 1 },
@@ -341,8 +324,7 @@ const EXPECTED: Record<Stage, Record<Tool, Expected>> = {
     claude: {
       ...CLAUDE_WAIT, screens: ['loading'],
       writes: {
-        '§2-1 incarnation': 1, 'relay attempt claude': 1, 'relay owner claude': 1, 'relay updated claude': 1,
-        '#4950 relay state': 1, '#4950 relay hold': 1,
+        '§2-1 incarnation': 1, 'relay attempt claude': 1, 'relay owner claude': 1, 'relay updated claude': 1, 'relay failed claude': 1,
       },
     },
     codex: {
@@ -353,7 +335,7 @@ const EXPECTED: Record<Stage, Record<Tool, Expected>> = {
     },
   },
   'ask, composer missing': {
-    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, '#4950 ask': 1 } },
+    claude: { ...CLAUDE_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, 'ask claude': 1 } },
     codex: { ...CODEX_WAIT, screens: ['loading'], writes: { '§2-1 incarnation': 1, ...ANSWER_CODEX, 'ask codex': 1 } },
   },
 };

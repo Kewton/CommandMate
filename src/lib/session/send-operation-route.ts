@@ -8,6 +8,10 @@
  * - {@link routeOperationFingerprint}: the route's name is in the fingerprint, so the same key on
  *   another route is a conflict (409 `SEND_OPERATION_KEY_CONFLICT`, not sent), never its replay.
  * - {@link answerClaimedOperation}: the answer of a request whose key was not its own to take.
+ * - {@link readSendOperationRow}: read the user row that recorded a key and tell whether it is
+ *   the same send or another body/tool/instance (Issue #4962).
+ * - {@link answerFromSendOperationRow}: the answer from that row — the 200 replay, the 409
+ *   conflict, or null when no row recorded the key.
  * - {@link finishRouteOperation}: the key routes finish their first request's key with its answer.
  *   They claim with `{ keepWhenNotSent: true }` (the human's decision 11-30): a first that typed
  *   nothing is kept too, and the resend of the same press is that answer again.
@@ -15,8 +19,12 @@
  *   hand their whole POST body to it, and it finishes the key in its own `finally`.
  */
 
+import type Database from 'better-sqlite3';
 import { NextResponse } from 'next/server';
 import { createLogger } from '@/lib/logger';
+import { findUserMessageByOperationKey } from '@/lib/db/chat-db';
+import { afterDeliveredBrief, normalizeUserTurnContent } from '@/lib/history/user-turn-recorder';
+import { classifySendAnswer } from '@/lib/send-outcome/classify-send-answer';
 import {
   replayedSendAnswer,
   sendOperationFingerprint,
@@ -29,6 +37,8 @@ import {
   SEND_OPERATION_KEY_CONFLICT_CODE,
   type SendOperationKey,
 } from '@/types/send-operation-key';
+import type { ChatMessage } from '@/types/models';
+import type { CLIToolType } from '@/lib/cli-tools/types';
 
 const logger = createLogger('send-operation-route');
 
@@ -79,23 +89,71 @@ export function withoutOperationKey(body: Record<string, unknown>): Record<strin
   return fields;
 }
 
+function keyConflictAnswer(): NextResponse {
+  return NextResponse.json(
+    {
+      error: 'This operationKey was used for another message or another agent; nothing was sent',
+      code: SEND_OPERATION_KEY_CONFLICT_CODE,
+      sendOutcome: 'not_sent',
+    },
+    { status: 409 },
+  );
+}
+
+export interface SendOperationRowQuery {
+  worktreeId: string;
+  operationKey: SendOperationKey;
+  cliToolId: CLIToolType;
+  /** The resolved instance; the primary one is the tool's own id. */
+  instanceId: string;
+  content: string;
+}
+
+export type SendOperationRow =
+  | { kind: 'none' }
+  | { kind: 'same'; message: ChatMessage }
+  | { kind: 'conflict'; operationKey: SendOperationKey; messageId: string };
+
+/** Read the row that recorded the key and tell whether it is this send, another one, or absent. */
+export function readSendOperationRow(
+  db: Database.Database,
+  query: SendOperationRowQuery,
+): SendOperationRow {
+  const row = findUserMessageByOperationKey(db, query.worktreeId, query.operationKey);
+  if (!row) return { kind: 'none' };
+  if (row.cliToolId !== query.cliToolId || row.instanceId !== query.instanceId) {
+    return { kind: 'conflict', operationKey: query.operationKey, messageId: row.id };
+  }
+  const wanted = normalizeUserTurnContent(query.content);
+  const written = normalizeUserTurnContent(row.content);
+  if (written !== wanted && afterDeliveredBrief(written) !== wanted) {
+    return { kind: 'conflict', operationKey: query.operationKey, messageId: row.id };
+  }
+  return { kind: 'same', message: row };
+}
+
+/** The answer for a row that recorded the key: the 200 replay, the 409 conflict, or null. */
+export function answerFromSendOperationRow(row: SendOperationRow): NextResponse | null {
+  if (row.kind === 'none') return null;
+  if (row.kind === 'same') {
+    return NextResponse.json({ ...row.message, replayed: true }, { status: 200 });
+  }
+  return keyConflictAnswer();
+}
+
 /**
  * Issue #4673 (design §2-4): the answer of a request whose key was not its own to take — another
  * body under it (409, not sent), the first one's answer (`replayed`), or the first one still in
  * flight past the wait (409, unknown). Nothing of the flow runs for it.
+ * The operation key is only for the warning that the row could not be read.
  */
 export async function answerClaimedOperation(
   claim: Exclude<SendOperationClaim, { kind: 'first' } | { kind: 'untracked' }>,
+  recheckUnknown?: () => SendOperationRow,
+  operationKey?: SendOperationKey,
 ): Promise<NextResponse> {
   if (claim.kind === 'conflict') {
-    return NextResponse.json(
-      {
-        error: 'This operationKey was used for another message or another agent; nothing was sent',
-        code: SEND_OPERATION_KEY_CONFLICT_CODE,
-        sendOutcome: 'not_sent',
-      },
-      { status: 409 },
-    );
+    return keyConflictAnswer();
   }
   const answer = claim.kind === 'replay' ? claim.answer : await claim.answer;
   if (!answer) {
@@ -107,6 +165,37 @@ export async function answerClaimedOperation(
       },
       { status: 409 },
     );
+  }
+  if (
+    recheckUnknown &&
+    !(answer.status >= 200 && answer.status < 300) &&
+    classifySendAnswer({
+      kind: 'response',
+      status: answer.status,
+      contentType: 'application/json',
+      bodyText: JSON.stringify(answer.body),
+    }).fact === 'unknown'
+  ) {
+    let rechecked: SendOperationRow | null = null;
+    try {
+      rechecked = recheckUnknown();
+    } catch (error) {
+      logger.warn('send-operation-row-read-failed', {
+        ...(operationKey !== undefined ? { operationKey } : {}),
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (rechecked?.kind === 'same') {
+      const fromRow = answerFromSendOperationRow(rechecked);
+      if (fromRow) return fromRow;
+    }
+    if (rechecked?.kind === 'conflict') {
+      // The first send may have been typed; never answer a conflict here with "not sent".
+      logger.warn('send-operation-row-mismatch', {
+        operationKey: rechecked.operationKey,
+        messageId: rechecked.messageId,
+      });
+    }
   }
   const replayed = replayedSendAnswer(answer);
   return NextResponse.json(replayed.body, { status: replayed.status });

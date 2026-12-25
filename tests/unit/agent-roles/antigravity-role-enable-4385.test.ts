@@ -270,8 +270,10 @@ describe('D3: runAgyAgentList runs agy agent once and keeps no output of agy\'s'
   it('P6 a timeout: the child is killed, and only the limit is said', async () => {
     const pidFile = path.join(base, 'pid');
     const started = Date.now();
-    const outcome = await run(fakeAgy(`echo $$ > '${pidFile}'\nexec sleep 30`), { timeoutMs: 300 });
-    expect(outcome).toEqual({ kind: 'failed', why: 'no answer within 0.3 s' });
+    // Issue #4669: room for the child to write its pid before the limit kills it. The first start of
+    // a new script takes ~0.2 s on a quiet macOS; 3 s does not cover the worst seen when jammed (5.2 s).
+    const outcome = await run(fakeAgy(`echo $$ > '${pidFile}'\nexec sleep 30`), { timeoutMs: 3_000 });
+    expect(outcome).toEqual({ kind: 'failed', why: 'no answer within 3 s' });
     expect(Date.now() - started).toBeLessThan(10_000);
     const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
     // Killed with SIGKILL: the process is gone once it has been reaped.

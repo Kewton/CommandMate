@@ -669,6 +669,42 @@ After upgrading, verify the version:
 commandmate --version
 ```
 
+### Going Back to an Earlier Version (database version 75)
+
+Version 75 added the `operation_keys` column (send operation keys) to `chat_messages`. An earlier CommandMate refuses to start on a version 75 database.
+
+There are two ways back:
+
+- (a) Restore the automatic snapshot taken just before the migration: records written after the snapshot are lost. Follow [Roll the database back to before a migration after an update?](./troubleshooting.md#roll-the-database-back-to-before-a-migration-after-an-update) (it also covers the `-wal` and `-shm` files).
+- (b) Drop only the column: the records remain and only the send operation keys are lost.
+
+Steps for (b):
+
+1. Stop **all** servers using that database (including `--issue` servers).
+2. Take a snapshot: `sqlite3 <DB> "VACUUM INTO '<copy>'"`. Do not copy only the database file (new records in the WAL may be missing).
+3. Check that `sqlite3 <DB> "SELECT MAX(version) FROM schema_version"` returns `75`. **If it does not, stop here** (these steps work only while version 75 is the latest).
+4. Save the SQL below to a file named `drop-v75.sql`.
+
+```sql
+BEGIN IMMEDIATE;
+DROP INDEX IF EXISTS idx_chat_messages_operation_keys;
+ALTER TABLE chat_messages DROP COLUMN operation_keys;
+DELETE FROM schema_version WHERE version = 75;
+COMMIT;
+PRAGMA integrity_check;
+```
+
+5. Run it from the file. Do not paste the SQL at the `sqlite>` prompt (there `-bail` has no effect: sqlite3 carries on after a failed column drop, and only the version row is removed).
+
+```bash
+sqlite3 -batch -bail <DB> < drop-v75.sql
+```
+
+6. Check that `ok` is printed and that the command from step 3 now returns `74`. If not, do not start the earlier version.
+   - Still `75`: the database has not changed. Do not restore the snapshot; check that every server is stopped and read the error that was printed.
+   - `74` but no `ok`: make sure every server is stopped, then restore the snapshot from step 2 (the same way as the page linked in (a)). The snapshot is at version 75, so start the current version, not the earlier one.
+7. Install the earlier version and start it.
+
 ---
 
 ## Uninstalling

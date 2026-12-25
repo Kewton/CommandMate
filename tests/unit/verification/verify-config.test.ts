@@ -857,7 +857,7 @@ describe('the repository\'s own .commandmate/verify.yaml', () => {
       'npm run lint',
       'node scripts/run-lint-sh-if-changed.mjs --base origin/develop',
       'npm run build',
-      'npx tsc --noEmit',
+      'NODE_OPTIONS=--max-old-space-size=6144 npx tsc --noEmit',
       'npm run test:integration',
       'npm run test:unit',
     ]);

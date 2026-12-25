@@ -177,6 +177,7 @@ function createWorktree(overrides: Partial<Worktree> = {}): Worktree {
 }
 
 function serverUserRow(id: string, content: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+  const { operationKeys, ...rest } = extra;
   return {
     id,
     worktreeId: 'wt-1',
@@ -186,8 +187,19 @@ function serverUserRow(id: string, content: string, extra: Partial<ChatMessage> 
     messageType: 'normal',
     archived: false,
     cliToolId: 'claude',
-    ...extra,
+    ...rest,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
   } as ChatMessage;
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(call: number): string[] | undefined {
+  const options = sendMessageMock.mock.calls[call]?.[2];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
 }
 
 function rows(): { content: string | null; optimistic: string | null }[] {
@@ -240,7 +252,10 @@ describe('SessionTile composer (Issue #2512)', () => {
     // Issue #4227 G-PR6: the composer reads the start preview before it sends (tests/setup.ts
     // answers it unattended), so the send is asynchronous — it still never waits on the API.
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
-    expect(sendMessageMock).toHaveBeenCalledWith('wt-1', 'continue', { cliToolId: 'claude' });
+    expect(sendMessageMock).toHaveBeenCalledWith('wt-1', 'continue', {
+      cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
     expect(rows()).toEqual([{ content: 'continue', optimistic: 'sending' }]);
     // The composer cleared itself rather than waiting for the send.
     const composer = screen.getByTestId('session-tile-composer-wt-1');
@@ -270,6 +285,7 @@ describe('SessionTile composer (Issue #2512)', () => {
     expect(sendMessageMock).toHaveBeenCalledWith('wt-1', 'yes', {
       cliToolId: 'claude',
       instanceId: 'claude-2',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
     // The history the tile polls is that instance's — the same scope the
     // worktree screen's split reads for `claude-2`.
@@ -281,7 +297,7 @@ describe('SessionTile composer (Issue #2512)', () => {
     expect(rows()).toEqual([{ content: 'yes', optimistic: 'sending' }]);
 
     // The echo `/send` wrote arrives through the history poll.
-    act(() => transcript.set([serverUserRow('srv-1', 'yes', { instanceId: 'claude-2' })]));
+    act(() => transcript.set([serverUserRow('srv-1', 'yes', { instanceId: 'claude-2', operationKeys: sentKeys(0) })]));
 
     expect(rows()).toEqual([{ content: 'yes', optimistic: '' }]);
   });
@@ -346,7 +362,7 @@ describe('SessionTile composer (Issue #2512)', () => {
     expect(rows().filter((row) => row.optimistic === 'sending')).toHaveLength(2);
 
     // The first echo lands: one bubble is confirmed, the other keeps waiting.
-    act(() => transcript.set([...transcript.rows, serverUserRow('srv-1', 'yes')]));
+    act(() => transcript.set([...transcript.rows, serverUserRow('srv-1', 'yes', { operationKeys: sentKeys(0) })]));
     expect(rows()).toEqual([
       { content: 'yes', optimistic: '' },
       { content: 'yes', optimistic: '' },
@@ -354,7 +370,7 @@ describe('SessionTile composer (Issue #2512)', () => {
     ]);
 
     // The second lands: three rows for three messages, none of them doubled.
-    act(() => transcript.set([...transcript.rows, serverUserRow('srv-2', 'yes')]));
+    act(() => transcript.set([...transcript.rows, serverUserRow('srv-2', 'yes', { operationKeys: sentKeys(1) })]));
     expect(rows()).toEqual([
       { content: 'yes', optimistic: '' },
       { content: 'yes', optimistic: '' },
@@ -379,7 +395,12 @@ describe('SessionTile composer (Issue #2512)', () => {
     await settle();
 
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
-    expect(sendMessageMock).toHaveBeenLastCalledWith('wt-1', 'when we are back', { cliToolId: 'claude' });
+    expect(sendMessageMock).toHaveBeenLastCalledWith('wt-1', 'when we are back', {
+      cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
+    expect(sentKeys(0)).toHaveLength(1);
+    expect(sentKeys(1)).toEqual(sentKeys(0));
   });
 
   it('fails the old way when the verdict says the server is there (control)', async () => {

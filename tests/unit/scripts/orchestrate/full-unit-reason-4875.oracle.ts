@@ -762,8 +762,8 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
   switch (row.invariant as string) {
     case 'I1':
       return {
-        defaultSha: 'b435a2785016f98a407749f0d0900fc266a9b17b5c0b7871ea91f7a7270eda60',
-        explicitUnitRelatedSha: 'b435a2785016f98a407749f0d0900fc266a9b17b5c0b7871ea91f7a7270eda60',
+        defaultSha: 'f2ef4c47cc46a02932f7c382da07a57a65fcfdd80faf32039d1ae1459683957a',
+        explicitUnitRelatedSha: 'f2ef4c47cc46a02932f7c382da07a57a65fcfdd80faf32039d1ae1459683957a',
       };
     case 'I2':
       return {
@@ -773,8 +773,8 @@ export function invariantOracle(row: Record<string, unknown>): unknown {
       };
     case 'I3':
       return {
-        verifyYamlSha: 'c63e60b0de5e4e99900d4094600cafa059033bcb49b6b56db7bc2009670bfbcd',
-        workflowsSha: 'c2971a13512e8c6d4554cf3137db6fe65b4b2759fbf02295bc7097189fb5ed4d',
+        verifyYamlSha: 'd4dab05e60073818b6804c612050fb5017437e4fdf8f4f55e9197b46f2438483',
+        workflowsSha: '908035c3c3c8c63062a3275ef66b460b00560a39cd393e2e478b25438755efe8',
         gateDefinitions: [{ ...UNIT_RELATED_DEF }],
       };
     case 'I4':

@@ -534,6 +534,10 @@ jobs:
 
       - name: Run TypeScript type check
         run: npx tsc --noEmit
+        env:
+          # [Issue #4973] The default ~4 GB heap OOM'd on #4972 (exit 134, no type error printed). Same cap as Unit / Integration / Build.
+          # heapUsed at the end was ~4.65 GB on develop, measured locally with the cap at 8192: not the minimum needed (develop passed CI without a cap).
+          NODE_OPTIONS: '--max-old-space-size=6144'
 
   test-unit:
     name: Unit Tests (shard ${{ matrix.shard }}/12)
