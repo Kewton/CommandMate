@@ -5,7 +5,7 @@
  * row into `sending` + `gateHeld` whatever it was before, and `computeReconciliation` leaves `gateHeld` rows out:
  * the first attempt — which may have arrived — lost its reconciliation. Its echo arriving later confirmed
  * nothing, and the [retry] after the gate opened sent the same text to the same To a second time. Now the row
- * that was `unknown` stays `unknown` (with its first attempt's reconcile baseline) and is drawn as held; an
+ * that was `unknown` stays `unknown` (with the first attempt's operation keys) and is drawn as held; an
  * ordinary failure held is as before (the negative control: not widened to `unknown`).
  *
  * Item 2. The static count of the page's sends (`send-choke-point-static-4604.test.ts`) misses four shapes
@@ -48,12 +48,13 @@ type Answer = 'created' | 'unknown' | 'not_sent' | 'failed';
 
 /** The tile's gate in front of `POST /send`: while held nothing is POSTed; otherwise each POST takes the next answer. */
 function gatedSend() {
-  const state = { held: false, posts: 0, answers: [] as Answer[] };
-  const sendFn = vi.fn(async () => {
+  const state = { held: false, posts: 0, keys: [] as Array<string | undefined>, answers: [] as Answer[] };
+  const sendFn = vi.fn(async (_content: string, options?: OptimisticSendOptions) => {
     if (state.held) return SEND_HELD_BY_GATE;
     state.posts += 1;
+    state.keys.push(options?.operationKey);
     const answer = state.answers.shift() ?? 'created';
-    if (answer === 'unknown') throw new ApiError('submit could not be confirmed', 500, { error: 'x', sendOutcome: 'unknown' });
+    if (answer === 'unknown') throw new ApiError('Failed to fetch', 0, undefined, 'network');
     if (answer === 'not_sent') throw new ApiError('prompt waiting', 409, { error: 'x', sendOutcome: 'not_sent' });
     if (answer === 'failed') throw new Error('boom');
     return {};
@@ -61,7 +62,7 @@ function gatedSend() {
   return { state, sendFn };
 }
 
-const echo = (id: string): ChatMessage => ({
+const echo = (id: string, key?: string): ChatMessage => ({
   id,
   worktreeId: 'w1',
   role: 'user',
@@ -69,6 +70,7 @@ const echo = (id: string): ChatMessage => ({
   timestamp: new Date(Date.now() + 1000),
   messageType: 'normal',
   archived: false,
+  ...(key === undefined ? {} : { operationKeys: [key] }),
 });
 
 interface Props {
@@ -120,7 +122,10 @@ async function runRow(row: { prev: PrevOutcome; held: boolean; echo: boolean }):
   const gateHeld = p.gateHeld === true;
   const postsAtHold = state.posts;
   if (row.echo) {
-    hook.rerender({ serverMessages: [echo('srv-1')], timeoutMs: 60_000 });
+    const key = row.prev === 'failed' || row.prev === 'not_sent'
+      ? (row.held ? undefined : state.keys[1])
+      : state.keys[0];
+    hook.rerender({ serverMessages: [echo('srv-1', key)], timeoutMs: 60_000 });
     await wait(10);
   }
   const reconciled = !hook.result.current.pending.some((cur) => cur.tempId === id);
@@ -144,7 +149,6 @@ defineTableTest<HeldUnknownObservation>({
       neutral: 'failed',
       alike: [
         { value: 'not_sent', reason: '陰性対照: 送っていないと言われた失敗からの止めは今のまま（sending・held・照合の外）' },
-        { value: 'sent', reason: '陰性対照: 201 の後に時計が切れた失敗からの止めは今のまま（契約の決定: sent からの止めは広げない）' },
         { value: 'held-unknown', reason: '止めの後の止めも unknown の答えと同じ（元の状態を保ち続ける）' },
       ],
     },
@@ -183,20 +187,20 @@ describe('[#4622] around the table', () => {
     for (const id of ids) act(() => hook.result.current.retry(id, { confirmedResend: true }));
     await wait(10);
     expect(state.posts).toBe(2);
-    hook.rerender({ serverMessages: [echo('srv-1')], timeoutMs: 60_000 });
+    hook.rerender({ serverMessages: [echo('srv-1', state.keys[0])], timeoutMs: 60_000 });
     await wait(10);
     expect(hook.result.current.pending).toHaveLength(1);
     // The same echo again (a refetch) confirms nothing more.
-    hook.rerender({ serverMessages: [echo('srv-1')], timeoutMs: 60_000 });
+    hook.rerender({ serverMessages: [echo('srv-1', state.keys[0])], timeoutMs: 60_000 });
     await wait(10);
     expect(hook.result.current.pending).toHaveLength(1);
-    hook.rerender({ serverMessages: [echo('srv-1'), echo('srv-2')], timeoutMs: 60_000 });
+    hook.rerender({ serverMessages: [echo('srv-1', state.keys[0]), echo('srv-2', state.keys[1])], timeoutMs: 60_000 });
     await wait(10);
     expect(hook.result.current.pending).toHaveLength(0);
     expect(state.posts).toBe(2);
   });
 
-  it('A1 (the send time kept): of two unknown rows, the older one — held on its confirmed resend — still takes the first echo', async () => {
+  it('A1: of two unknown rows, the older one — held on its confirmed resend — is ended by its own message', async () => {
     const { state, sendFn } = gatedSend();
     const hook = renderGated(sendFn);
     state.answers = ['unknown'];
@@ -212,9 +216,31 @@ describe('[#4622] around the table', () => {
     state.held = true;
     act(() => hook.result.current.retry(older!, { confirmedResend: true }));
     await wait(10);
-    hook.rerender({ serverMessages: [echo('srv-1')], timeoutMs: 60_000 });
+    hook.rerender({ serverMessages: [echo('srv-1', state.keys[0])], timeoutMs: 60_000 });
     await wait(10);
     expect(hook.result.current.pending.map((p) => p.tempId)).toEqual([newer]);
+    expect(state.posts).toBe(2);
+  });
+
+  it('A1: of two unknown rows, the newer one is ended by its own message, while the older held one stays', async () => {
+    const { state, sendFn } = gatedSend();
+    const hook = renderGated(sendFn);
+    state.answers = ['unknown'];
+    act(() => hook.result.current.sendOptimistic('hello', TO_X));
+    await wait(15);
+    state.answers = ['unknown'];
+    act(() => hook.result.current.sendOptimistic('hello', TO_X));
+    await wait(15);
+    const [older, newer] = hook.result.current.pending.map((p) => p.tempId);
+    expect(hook.result.current.pending.map((p) => p.status)).toEqual(['unknown', 'unknown']);
+    hook.rerender({ serverMessages: [], timeoutMs: 60_000 });
+    await wait(5);
+    state.held = true;
+    act(() => hook.result.current.retry(older!, { confirmedResend: true }));
+    await wait(10);
+    hook.rerender({ serverMessages: [echo('srv-1', state.keys[1])], timeoutMs: 60_000 });
+    await wait(10);
+    expect(hook.result.current.pending.map((p) => p.tempId)).toEqual([older]);
     expect(state.posts).toBe(2);
   });
 
