@@ -2009,7 +2009,7 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
     expect.soft(posts).toHaveLength(2);
     expect.soft(notice()).not.toBeNull();
     await toggleSurface();
-    expect.soft(screen.queryAllByTestId(`row-${A}`)).toHaveLength(2);
+    expect(screen.queryAllByTestId(`row-${A}`).filter((r) => r.getAttribute('data-optimistic') === 'unknown')).toHaveLength(2);
     await toggleSurface();
     await send(A);
     expect.soft(confirmRow()).not.toBeNull();
@@ -2033,7 +2033,7 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
     expect.soft(posts).toHaveLength(0);
     expect.soft(notice()).not.toBeNull();
     await toggleSurface();
-    expect.soft(screen.queryAllByTestId(`row-${A}`)).toHaveLength(1);
+    expect(screen.queryAllByTestId(`row-${A}`).filter((r) => r.getAttribute('data-optimistic') === 'unknown')).toHaveLength(1);
     await toggleSurface();
     await send(A);
     expect.soft(confirmRow()).not.toBeNull();
@@ -2207,5 +2207,42 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
     });
     await flush();
     expect.soft(paneEntries(0)).toEqual([]);
+  });
+
+  it('V9: the notice looks only at the items of the same text and target; other items keep their keys', async () => {
+    await renderPane();
+    const inFlight = held();
+    queue.push(inFlight.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    storePaneValue(
+      0,
+      [
+        { text: A, target: TARGET_CLAUDE_2, operationKeys: [FIRST] },
+        { text: B, target: TARGET_CLAUDE, operationKeys: [OTHER_KEY] },
+      ],
+      true,
+    );
+    await flush();
+    await inFlight.settle(dropped);
+    await flush();
+    const key = posts[0]?.operationKey ?? 'no key';
+    const storedMarks = (): unknown => {
+      const raw = window.localStorage.getItem(getDraftValueKey(getSplitDraftKey(WT, 0)));
+      return raw === null ? null : (JSON.parse(raw) as { sendMark?: unknown }).sendMark;
+    };
+    expect(storedMarks()).toEqual([
+      { text: A, target: TARGET_CLAUDE_2, via: 'pane', operationKeys: [FIRST] },
+      { text: B, target: TARGET_CLAUDE, via: 'pane', operationKeys: [OTHER_KEY] },
+      { text: A, target: TARGET_CLAUDE, via: 'pane', operationKeys: [key] },
+    ]);
+    act(() => {
+      server.set([{ id: 'srv-a', worktreeId: WT, role: 'user', content: A, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false, operationKeys: [key] }]);
+    });
+    await flush();
+    expect(storedMarks()).toEqual([
+      { text: A, target: TARGET_CLAUDE_2, via: 'pane', operationKeys: [FIRST] },
+      { text: B, target: TARGET_CLAUDE, via: 'pane', operationKeys: [OTHER_KEY] },
+    ]);
   });
 });

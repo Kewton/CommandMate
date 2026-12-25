@@ -863,6 +863,31 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     expect.soft(screen.onResendAnswered).toHaveBeenCalledWith(kind);
   });
 
+  it('Q7: two replayed answers for one row: the arrived sentence is told once per row', async () => {
+    const screen = openScreen(ONLINE, { holdInFlightOnTimeout: false });
+    const id = await screen.send(TEXT, 'lost');
+    expect(screen.row(id)?.status).toBe('unknown');
+    const firstAnswer = screen.hold('replayed');
+    await screen.press(id, undefined, true);
+    expect(screen.calls).toHaveLength(2);
+    await oneClock();
+    expect(screen.row(id)?.status).toBe('unknown');
+    const secondAnswer = screen.hold('replayed');
+    await screen.press(id, undefined, true);
+    expect(screen.calls).toHaveLength(3);
+    const key = keyOf(screen.calls[0]);
+    await screen.render({ serverMessages: [row({ id: 'own', key })] });
+    await tick(50);
+    expect(screen.ids()).toEqual([]);
+    expect(screen.onResendAnswered).toHaveBeenCalledTimes(0);
+    await firstAnswer.answer();
+    await tick(50);
+    expect(screen.onResendAnswered).toHaveBeenCalledTimes(1);
+    await secondAnswer.answer();
+    await tick(50);
+    expect(screen.onResendAnswered).toHaveBeenCalledTimes(1);
+  });
+
   it('S1: computeReconciliation has no content, timestamp or instanceId identifier', () => {
     const file = ts.createSourceFile('hook.ts', HOOK, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     let found: ts.FunctionDeclaration | undefined;
