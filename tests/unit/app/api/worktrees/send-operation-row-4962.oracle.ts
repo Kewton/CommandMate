@@ -189,7 +189,7 @@ function unknownReplay(rowKind: RowKind, sendOutcome: 'unknown' | null): Observa
         warnings: [
           {
             event: 'send-operation-row-read-failed',
-            operationKey: null,
+            operationKey: REQUEST_KEY,
             messageId: null,
           },
         ],

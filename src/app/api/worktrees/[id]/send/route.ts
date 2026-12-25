@@ -388,7 +388,7 @@ async function handleSend(
         operation.first = claim;
       } else if (claim.kind !== 'untracked') {
         operation.answered = true;
-        return answerClaimedOperation(claim, readRow);
+        return answerClaimedOperation(claim, readRow, operationKey);
       }
       const fromRow = answerFromSendOperationRow(readRow());
       if (fromRow) {
