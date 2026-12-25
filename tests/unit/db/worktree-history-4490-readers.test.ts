@@ -40,6 +40,7 @@ import {
   getLastUserMessage,
   getMessages,
   findMessageByRequestId,
+  findUserMessageByOperationKey,
 } from '@/lib/db/chat-db';
 import { getMemosByWorktreeId } from '@/lib/db/memo-db';
 import { getTodosByWorktreeId } from '@/lib/db/worktree-todo-db';
@@ -236,6 +237,7 @@ const SQL: Record<string, SqlTreatment> = {
   'src/lib/db/chat-db.ts::getMessages::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::getLastUserMessage::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::findMessageByRequestId::chat_messages': 'live-id',
+  'src/lib/db/chat-db.ts::findUserMessageByOperationKey::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::findUnkeyedUserMessages::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::getLastMessage::chat_messages': 'live-id',
   'src/lib/db/chat-db.ts::deleteMessageById::chat_messages': 'live-filter',
@@ -383,6 +385,7 @@ const CALLS: Record<string, CallTreatment> = {
   'src/lib/timer-manager.ts::executeTimer::getTimerById()': 'status-check',
   'src/lib/timer-manager.ts::executeTimer::getTimerById()#2': 'status-check',
   'src/lib/session/send-target-names.ts::timerSendTicketInit::getTimerById()': 'status-check',
+  'src/lib/session/send-user-message.ts::sendUserMessage::getMessageById()': 'via-live',
 };
 
 function compare<T extends string>(found: Found[], listed: Record<string, T>): { unlisted: string[]; gone: string[] } {
@@ -504,6 +507,7 @@ const I5_READERS: Record<string, (db: Database.Database) => number> = {
   getLastUserMessage: (db) => (getLastUserMessage(db, WT) ? 1 : 0),
   getLastAssistantMessageAt: (db) => (getLastAssistantMessageAt(db, WT) ? 1 : 0),
   findMessageByRequestId: (db) => (findMessageByRequestId(db, WT, 'req-old') ? 1 : 0),
+  findUserMessageByOperationKey: (db) => (findUserMessageByOperationKey(db, WT, 'op-old-4962-key-0001') ? 1 : 0),
   getMemosByWorktreeId: (db) => getMemosByWorktreeId(db, WT).length,
   getTodosByWorktreeId: (db) => getTodosByWorktreeId(db, WT).length,
   getLatestRoleLaunchRecords: (db) => {
@@ -537,8 +541,8 @@ function seedOld(db: Database.Database): void {
   ).run(WT, T0 + DAY, T0);
   for (const [id, role] of [['m-user', 'user'], ['m-assistant', 'assistant']] as const) {
     db.prepare(
-      `INSERT INTO chat_messages (id, worktree_id, role, content, timestamp, request_id, cli_tool_id, instance_id)
-       VALUES (?, ?, ?, 'c', ?, 'req-old', 'claude', 'claude')`
+      `INSERT INTO chat_messages (id, worktree_id, role, content, timestamp, request_id, cli_tool_id, instance_id, operation_keys)
+       VALUES (?, ?, ?, 'c', ?, 'req-old', 'claude', 'claude', 'op-old-4962-key-0001')`
     ).run(id, WT, role, T0);
   }
   db.prepare(`INSERT INTO worktree_memos (id, worktree_id, position, created_at, updated_at) VALUES ('memo-old', ?, 0, ?, ?)`).run(WT, T0, T0);

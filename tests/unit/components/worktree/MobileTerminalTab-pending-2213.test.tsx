@@ -244,6 +244,7 @@ describe('[#2213] mobile chat surface optimistic send', () => {
     expect(sendMessageMock).toHaveBeenCalledWith(WORKTREE_ID, 'deploy please', {
       cliToolId: 'claude',
       instanceId: undefined,
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
 
     act(() => resolveSend(serverRow('srv-1', 'deploy please')));

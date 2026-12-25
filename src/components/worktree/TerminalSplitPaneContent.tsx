@@ -594,8 +594,6 @@ export const TerminalSplitPaneContent = memo(function TerminalSplitPaneContent({
   } = useOptimisticPaneMessages({
     worktreeId,
     serverMessages: splitMessages,
-    // Issue #4962: this split keeps its mount when its instance is switched.
-    seat: resolvedInstanceId,
     onSent: refreshSplitMessages,
     // Issue #4345 1c 再指示 2: a send not sent (the page's gate refused it) goes back to the composer.
     onNotSent: onHistoryInsertToMessage,

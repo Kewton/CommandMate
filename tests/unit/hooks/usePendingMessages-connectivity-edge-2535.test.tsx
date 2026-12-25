@@ -149,6 +149,29 @@ async function flush(): Promise<void> {
   });
 }
 
+function serverUserMessage(content: string, id: string, timeMs: number, operationKeys?: string[]): ChatMessage {
+  return {
+    id,
+    worktreeId: 'w1',
+    role: 'user',
+    content,
+    timestamp: new Date(timeMs),
+    messageType: 'normal',
+    archived: false,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
+  };
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
+}
+
 /**
  * The exact three lines `TerminalSplitPaneContent` and `MobileTerminalTab` both
  * carry. Written out rather than imported so this file pins the *shape* of the
@@ -291,7 +314,11 @@ describe('offline send → online resend, through the real composition (Issue #2
     await flush();
 
     expect(sendFn).toHaveBeenCalledTimes(2);
-    expect(sendFn).toHaveBeenLastCalledWith('圏外から送った', { cliToolId: 'claude' });
+    expect(sendFn).toHaveBeenLastCalledWith('圏外から送った', {
+      cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
+    expect(sentKeys(sendFn, 1)).toEqual(sentKeys(sendFn, 0));
   });
 
   it('resends when the socket never dropped and only the device flag moved', async () => {
@@ -319,17 +346,7 @@ describe('offline send → online resend, through the real composition (Issue #2
       // The refetch the recovery pass awaits: the transcript comes back with
       // the message in it, so there is nothing left to send.
       rerender({
-        serverMessages: [
-          {
-            id: 's1',
-            worktreeId: 'w1',
-            role: 'user',
-            content: '届いていた',
-            timestamp: new Date(1),
-            messageType: 'normal',
-            archived: false,
-          },
-        ],
+        serverMessages: [serverUserMessage('届いていた', 's1', 1, sentKeys(sendFn, 0))],
       });
       return Promise.resolve();
     });

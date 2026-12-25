@@ -110,7 +110,9 @@ import {
 } from '@/lib/session/send-operation-keys';
 import {
   answerClaimedOperation,
+  answerFromSendOperationRow,
   readAnswer,
+  readSendOperationRow,
   routeOperationFingerprint,
   withoutOperationKey,
 } from '@/lib/session/send-operation-route';
@@ -375,11 +377,23 @@ async function handleSend(
           instanceId: instanceId ?? cliToolId,
         }),
       );
+      const operationKey = validated.value.operationKey;
+      // Issue #4962: even if the slot forgot the key (10 min, restart, full), a history
+      // row still means it was sent. Do not catch a read throw: nothing was typed, so
+      // the outer 500 `not_sent` is right and the slot is freed.
+      const readRow = () => readSendOperationRow(db, {
+        worktreeId: id, operationKey, cliToolId, instanceId: instanceId ?? cliToolId, content: trimmedContent,
+      });
       if (claim.kind === 'first') {
         operation.first = claim;
       } else if (claim.kind !== 'untracked') {
         operation.answered = true;
-        return answerClaimedOperation(claim);
+        return answerClaimedOperation(claim, readRow, operationKey);
+      }
+      const fromRow = answerFromSendOperationRow(readRow());
+      if (fromRow) {
+        operation.answered = true;
+        return fromRow;
       }
     }
     // Issue #4224 (step 2): the instance's lifetime, in the stretch it is resolved in.
@@ -671,6 +685,7 @@ async function handleSend(
       inputBoundary: roleConditionBoundary(roleGate, roleTarget, relay.binding?.hooks()),
       // Issue #4344: the reserved ask's envelope goes on the typed text (M3); none without one.
       askEnvelopeId: ask.askId ?? undefined,
+      operationKey: validated.value.operationKey,
     }));
 
     if (!result.ok) {

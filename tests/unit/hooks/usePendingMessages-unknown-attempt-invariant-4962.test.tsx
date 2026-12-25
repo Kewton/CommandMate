@@ -2,8 +2,8 @@
  * Issue #4962 — a row never forgets that an earlier attempt of its text may have arrived.
  *
  * The invariant: while one attempt of a text to a target may have arrived, its row is never `error` and is never
- * sent (an automatic resend included) without a confirmation; it ends only by an echo in that target's own
- * transcript, past the attempt's baseline, or by the person's discard.
+ * sent (an automatic resend included) without a confirmation; it ends only by a transcript row that holds one of
+ * the row's keys, or by the person's discard.
  *
  * What broke it before #4962 (named rows below, R1〜R6):
  * - the composer's confirmed resend (`resendOf`) is a new row: refused, it became `error` (R1・R2), and offline it
@@ -12,15 +12,17 @@
  *   of the same text took the row — unknown (R4) or still on its way (R5);
  * - a resend that was unknown again replaced the first attempt's time and baseline (R6).
  *
- * The table is the direct product of the five axes. Each switch of the seat goes through the three frames
- * `useSplitMessages` commits: the new seat with the OLD seat's transcript, an empty one, then its own.
+ * The table is the direct product of the five axes. `seat` shows another seat's transcript on screen: even the
+ * same text without a key ends nothing. Each switch goes through the two transcripts `useSplitMessages` commits
+ * after the seat changed: an empty one, then the other seat's.
  * The expectations are `./usePendingMessages-unknown-attempt-invariant-4962.oracle.ts` (no `src/` import there).
  *
  * Not axis values, because no screen has them: a page split or the phone switching its seat is, for the hook, the
- * tile's switch (`seat` changes under one mount) — their own wiring is in `SessionTile-seat-switch-echo-4962`.
+ * tile's switch (the transcript changes under one mount) — their own wiring is in `SessionTile-seat-switch-echo-4962`.
  *
  * @vitest-environment jsdom
  */
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { useLayoutEffect } from 'react';
 import ts from 'typescript';
@@ -33,7 +35,6 @@ import {
   type OptimisticSendOptions,
   type PendingConnectivity,
   type PendingMessage,
-  type UsePendingMessagesOptions,
 } from '@/hooks/usePendingMessages';
 import { readSendRoleRefusal } from '@/components/worktree/role-refusal-notice';
 import { readSendTargetChanged } from '@/components/worktree/send-refusal-notice';
@@ -41,13 +42,18 @@ import { ApiError } from '@/lib/api-client';
 import type { ChatMessage } from '@/types/models';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import {
-  SEATS_NAMED,
   unknownAttemptOracle,
   type Result,
   type UnknownAttemptObservation,
   type UnknownAttemptRow,
 } from './usePendingMessages-unknown-attempt-invariant-4962.oracle';
-import { readSrcFiles } from '../components/send-choke-point-scan-4622';
+
+/** The key of the composer's first send, which this mount never made (it came with `resendOf`). */
+const FIRST_KEY = 'op4962-first-send-key-0001';
+/** The key of a send that is none of the rows' here. */
+const FOREIGN_KEY = 'op4962-foreign-key-0001';
+/** What the harness writes down when a send, or a row, carries no key: never thrown, so that a check fails on it. */
+const NO_KEY = 'no key';
 
 const TEXT = 'hello';
 /** Another text to the same seat: a row that shows the recovery pass ran and does send what it may. */
@@ -55,7 +61,6 @@ const OTHER_TEXT = 'another message';
 const T0 = new Date('2026-12-23T00:00:00.000Z').getTime();
 /** The seat the rows go to (an extra instance), and the other seat of the same screen (the primary). */
 const SEAT = 'claude-2';
-const OTHER_SEAT = 'claude';
 const TO_SEAT: OptimisticSendOptions = { cliToolId: 'claude', instanceId: SEAT };
 const ONLINE: PendingConnectivity = { offline: false, reachable: true };
 const OFFLINE: PendingConnectivity = { offline: true, reachable: false };
@@ -64,8 +69,9 @@ const CLOCK_MS = 600_000;
 /** A real macrotask, taken before the fake clock: React's own scheduler runs on them. */
 const realImmediate = setImmediate;
 
-const message = (id: string, content = TEXT): ChatMessage => ({
+const message = (id: string, content = TEXT, operationKeys?: string[]): ChatMessage => ({
   id, worktreeId: 'w1', role: 'user', content, timestamp: new Date(Date.now()), messageType: 'normal', archived: false,
+  ...(operationKeys ? { operationKeys } : {}),
 });
 
 /** What one call of the send answers. `echo` is a 201 whose message is in the seat's transcript at once. */
@@ -78,12 +84,15 @@ function answerOf(result: Result): unknown {
     case 'page-gate': return PAGE_REFUSED;
     case 'held': return SEND_HELD_BY_GATE;
     case 'offline': return new ApiError('No network connection', 0, undefined, 'offline');
-    case 'unknown': return refused(500, { sendOutcome: 'unknown' });
+    case 'unknown': return new ApiError('Failed to fetch', 0, undefined, 'network');
+    case 'unknown-by-server': return refused(500, { sendOutcome: 'unknown' });
     default: return { id: 'srv' };
   }
 }
 /** Refused on this side: no `POST /send` left. */
 const NEVER_LEFT: ReadonlySet<Result> = new Set<Result>(['page-gate', 'held', 'offline']);
+/** The answers after which the text may be in the agent's session, and its key on a transcript row. */
+const MAY_HAVE_ARRIVED: ReadonlySet<Result> = new Set<Result>(['unknown', 'created', 'echo']);
 
 interface Call {
   result: Result;
@@ -95,33 +104,40 @@ interface Call {
 interface Props {
   serverMessages: ChatMessage[];
   connectivity: PendingConnectivity;
-  seat: string | undefined;
 }
-
-/** `seat` is passed through a variable, so this file also compiles against the hook before #4962. */
-const withSeat = (options: UsePendingMessagesOptions, seat: string | undefined) => ({ ...options, seat });
 
 const tick = (ms = 1) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const goTo = (ms: number) => tick(T0 + ms - Date.now());
 
 /** The hook wired as the screens wire it, on one mount, with the seat's transcript the screen shows. */
-function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
+function open(start: PendingConnectivity) {
   const calls: Call[] = [];
   const count = { ofA: 0, ofOtherText: 0 };
-  const sendFn = async (content: string) => {
+  /** Every key the send was called with, in order, by whose row it was; `arrived`: A's last one that may be in the session. */
+  const keys = { ofA: [] as string[], ofB: [] as string[], arrived: null as string | null };
+  const sendFn = async (content: string, options: OptimisticSendOptions) => {
     const call = calls.shift() ?? { result: 'created' as const };
     if (content === OTHER_TEXT) count.ofOtherText += 1;
-    else if (!call.ofB && !NEVER_LEFT.has(call.result)) count.ofA += 1;
+    else {
+      const key = options.operationKey ?? NO_KEY;
+      if (call.ofB) keys.ofB.push(key);
+      else {
+        keys.ofA.push(key);
+        if (MAY_HAVE_ARRIVED.has(call.result)) keys.arrived = key;
+        if (call.result === 'unknown-by-server') keys.arrived = null;
+      }
+      if (!call.ofB && !NEVER_LEFT.has(call.result)) count.ofA += 1;
+    }
     if (call.until) await call.until;
     const answer = answerOf(call.result);
     if (answer instanceof Error) throw answer;
     return answer;
   };
-  let props: Props = { serverMessages: [message('old-1')], connectivity: start, seat };
+  let props: Props = { serverMessages: [message('old-1')], connectivity: start };
   const gap: { run: (() => void) | null } = { run: null };
   const hook = renderHook(
     (p: Props) => {
-      const result = usePendingMessages(withSeat({
+      const result = usePendingMessages({
         worktreeId: 'w1',
         serverMessages: p.serverMessages,
         connectivity: p.connectivity,
@@ -133,7 +149,7 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
         isNotSent: (error) => error === PAGE_REFUSED,
         readRoleRefusal: readSendRoleRefusal,
         readTargetChanged: readSendTargetChanged,
-      }, p.seat));
+      });
       useLayoutEffect(() => {
         const run = gap.run;
         gap.run = null;
@@ -151,6 +167,9 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
   return {
     calls,
     count,
+    keys,
+    /** Every key the send was called with, of either row, has the shape of a new key. */
+    checkKeys: () => expect.soft([...keys.ofA, ...keys.ofB].filter((key) => !/^[0-9a-f]{32}$/.test(key))).toEqual([]),
     render,
     pending: () => hook.result.current.pending,
     row: (id: string) => hook.result.current.pending.find((p) => p.tempId === id),
@@ -163,7 +182,7 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
     send: async (options: OptimisticSendOptions = TO_SEAT, text: string = TEXT): Promise<string> => {
       const before = new Set(hook.result.current.pending.map((p) => p.tempId));
       act(() => hook.result.current.sendOptimistic(text, options));
-      const id = hook.result.current.pending.find((p) => !before.has(p.tempId))!.tempId;
+      const id = hook.result.current.pending.find((p) => !before.has(p.tempId))?.tempId ?? 'no row';
       await tick();
       return id;
     },
@@ -171,10 +190,8 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
       act(() => hook.result.current.retry(id, confirmedResend ? { confirmedResend } : undefined));
       await tick();
     },
-    /** The screen shows another seat: the three frames `useSplitMessages` commits. */
-    switchTo: async (to: string, transcript: ChatMessage[]) => {
-      props = { ...props, seat: to };
-      hook.rerender(props);
+    /** The screen shows another seat's transcript: emptied, then that seat's. */
+    switchTo: async (transcript: ChatMessage[]) => {
       await render({ serverMessages: [] });
       await render({ serverMessages: transcript });
     },
@@ -184,11 +201,23 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
 
 type Screen = ReturnType<typeof open>;
 
+type Played = Partial<UnknownAttemptObservation> & { badKeys: string[] };
+
 /** Plays a row up to its last attempt's answer; then the person presses [retry], or the seat's echo comes. */
-async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<Partial<UnknownAttemptObservation>> {
+async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<Played> {
   vi.setSystemTime(T0);
   const screen: Screen = open(row.entry === 'auto-resend' ? OFFLINE : ONLINE);
   const { calls } = screen;
+  /** The one row of this text that reaches the seat's transcript: whose send it is follows from what was answered, never from the hook. */
+  const realRow = (): ChatMessage => {
+    if (row.result === 'unknown-by-server') return message('echo-1');
+    const heldNow = ['held', 'page-gate'].includes(row.result) && row.entry !== 'row-retry';
+    const key = screen.keys.arrived
+      ?? (row.prior === 'composer-mark' && !heldNow ? FIRST_KEY : undefined)
+      ?? screen.keys.ofB[0]
+      ?? FOREIGN_KEY;
+    return message('echo-1', TEXT, [key]);
+  };
   let transcript = [message('old-1')];
   /** The clock at `second`, the transcript one message longer than at the second before it. */
   const comeTo = async (second: number) => {
@@ -205,7 +234,9 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
     b = await screen.send();
   };
   const options: OptimisticSendOptions =
-    row.prior === 'composer-mark' ? { ...TO_SEAT, resendOf: { key: 'draft', text: TEXT, target: SEAT } } : TO_SEAT;
+    row.prior === 'composer-mark'
+      ? { ...TO_SEAT, resendOf: { key: 'draft', text: TEXT, target: SEAT, operationKeys: [FIRST_KEY] } }
+      : TO_SEAT;
 
   // Before the attempt under test: second 1, B at 1.5 (0.5 when A has no earlier attempt), second 2.
   let second = 1;
@@ -244,12 +275,12 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
 
   // Answered — while another seat is on screen when the seat is switched.
   const away = row.seat === 'switched';
-  if (away) await screen.switchTo(OTHER_SEAT, [message('other-1')]);
+  if (away) await screen.switchTo([message('other-1')]);
   if (row.result === 'offline') await screen.render({ connectivity: OFFLINE });
   await act(async () => { release(); });
   await tick();
   if (row.result === 'echo') {
-    transcript = [...transcript, message('echo-1')];
+    transcript = [...transcript, realRow()];
     if (!away) await screen.render({ serverMessages: transcript });
   }
   const names = (ids: string[]) => ids.map((id) => (id === a ? 'A' : id === b ? 'B' : id)).sort();
@@ -259,13 +290,18 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
     expect(names(screen.drawn())).toEqual(kept);
     return kept;
   };
+  /** `k1` is the key of A's first send, `k2` the next different one. */
+  const named = (list: readonly string[]) => {
+    const order = [...new Set(screen.keys.ofA)].filter((key) => key !== NO_KEY);
+    return list.map((key) => (order.includes(key) ? `k${order.indexOf(key) + 1}` : key));
+  };
   const p: PendingMessage | undefined = screen.pending().find((cur) => cur.tempId === a);
   const settled = {
     status: (p?.status ?? 'gone') as UnknownAttemptObservation['status'],
     shown: screen.shown(a) as UnknownAttemptObservation['shown'],
     queued: p?.queued ?? null,
     since: p ? (p.timestamp.getTime() - T0) / 1000 : null,
-    baseline: p ? [...p.baselineUserIds].sort() : null,
+    keys: p ? named(p.operationKeys ?? [NO_KEY]) : null,
     posts: screen.count.ofA,
   };
 
@@ -275,9 +311,9 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
   const postsAfterRecovery = screen.count.ofA;
   let leftWhileAway: string[] | null = null;
   if (away) {
-    await screen.render({ serverMessages: [message('other-1'), message('other-2')] });
+    await screen.render({ serverMessages: [message('other-1'), message('other-2', TEXT, [FOREIGN_KEY])] });
     leftWhileAway = left();
-    await screen.switchTo(SEAT, transcript);
+    await screen.switchTo(transcript);
   }
 
   if (finish === 'press') {
@@ -285,6 +321,8 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
     let asks: boolean | null = null;
     let postsAfterPlainRetry: number | null = null;
     let postsAfterConfirmedRetry: number | null = null;
+    let retryKey: UnknownAttemptObservation['retryKey'] = null;
+    let keysAfterRetry: string[] | null = null;
     if (offersRetry) {
       await screen.press(a, false);
       postsAfterPlainRetry = screen.count.ofA;
@@ -293,24 +331,36 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
         await screen.press(a, true);
         postsAfterConfirmedRetry = screen.count.ofA;
       }
+      retryKey = named([screen.keys.ofA[screen.keys.ofA.length - 1]])[0] as UnknownAttemptObservation['retryKey'];
+      keysAfterRetry = named(screen.row(a)?.operationKeys ?? [NO_KEY]);
     }
     screen.unmount();
-    return { ...settled, postsAfterRecovery, leftWhileAway, asks, postsAfterPlainRetry, postsAfterConfirmedRetry };
+    const badKeys = [...screen.keys.ofA, ...screen.keys.ofB].filter((key) => !/^[0-9a-f]{32}$/.test(key));
+    return { ...settled, postsAfterRecovery, leftWhileAway, asks, postsAfterPlainRetry, postsAfterConfirmedRetry, retryKey, keysAfterRetry, badKeys };
   }
 
+  // Two messages of the same text that are nobody's here: one without a key, then one with another send's key.
+  transcript = [...transcript, message('foreign-1')];
+  await screen.render({ serverMessages: transcript });
+  const afterKeyless = left();
+  transcript = [...transcript, message('foreign-2', TEXT, [FOREIGN_KEY])];
+  await screen.render({ serverMessages: transcript });
+  const leftAfterForeign = left().filter((name) => afterKeyless.includes(name));
+
   if (row.result !== 'echo') {
-    transcript = [...transcript, message('echo-1')];
+    transcript = [...transcript, realRow()];
     await screen.render({ serverMessages: transcript });
   }
   const leftAfterEcho = left();
   if (away) {
     // The echo took its one row: seen again after another trip, it takes no second one.
-    await screen.switchTo(OTHER_SEAT, [message('other-1')]);
-    await screen.switchTo(SEAT, transcript);
+    await screen.switchTo([message('other-1')]);
+    await screen.switchTo(transcript);
     expect(left()).toEqual(leftAfterEcho);
   }
   screen.unmount();
-  return { ...settled, postsAfterRecovery, leftWhileAway, leftAfterEcho };
+  const badKeys = [...screen.keys.ofA, ...screen.keys.ofB].filter((key) => !/^[0-9a-f]{32}$/.test(key));
+  return { ...settled, postsAfterRecovery, leftWhileAway, leftAfterEcho, leftAfterForeign, badKeys };
 }
 
 /** What A's first attempt was answered, when it has one before the attempt under test. */
@@ -323,10 +373,12 @@ function firstAnswer(row: UnknownAttemptRow): Result {
 async function runRow(table: TableRow): Promise<UnknownAttemptObservation> {
   const row = table as unknown as UnknownAttemptRow;
   const pressed = await play(row, 'press');
-  const { leftAfterEcho, ...same } = await play(row, 'echo');
+  const { leftAfterEcho, leftAfterForeign, badKeys: badInEcho, ...same } = await play(row, 'echo');
   // The two plays are one story up to the answer; they part after it (a press, or an echo).
-  expect(pressed).toMatchObject(same);
-  return { ...pressed, leftAfterEcho } as UnknownAttemptObservation;
+  const { badKeys: badInPress, ...observation } = pressed;
+  expect.soft({ badInPress, badInEcho }).toEqual({ badInPress: [], badInEcho: [] });
+  expect(observation).toMatchObject(same);
+  return { ...observation, leftAfterEcho, leftAfterForeign } as UnknownAttemptObservation;
 }
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -338,12 +390,12 @@ afterEach(() => {
 const is = (row: TableRow, axis: keyof UnknownAttemptRow, ...values: unknown[]) => values.includes(row[axis]);
 
 const table = defineTableTest<UnknownAttemptObservation>({
-  name: '[#4962] a row whose text may have arrived is never `error`, never sent unasked, and only its own seat’s echo ends it',
+  name: '[#4962] a row whose text may have arrived is never `error`, never sent unasked, and only its own key ends it',
   axes: {
     prior: { values: ['none', 'row-unknown-1', 'row-unknown-2', 'composer-mark', 'gate-held-unknown'], neutral: 'none', label: String },
     entry: { values: ['row-retry', 'composer-send', 'auto-resend', 'retry-after-gate'], neutral: 'row-retry', label: String },
     result: {
-      values: ['not_sent', 'role-409', 'target-409', 'page-gate', 'held', 'offline', 'unknown', 'created', 'echo'],
+      values: ['not_sent', 'role-409', 'target-409', 'page-gate', 'held', 'offline', 'unknown', 'unknown-by-server', 'created', 'echo'],
       neutral: 'not_sent',
       label: String,
       alike: [
@@ -377,9 +429,9 @@ const table = defineTableTest<UnknownAttemptObservation>({
 });
 
 describe('[#4962] around the table', () => {
-  it('the table has every pair: 5 x 4 x 9 x 2 x 2, less the four named exclusions', () => {
-    expect({ total: table.total, kept: table.rows.length, excluded: table.excluded }).toEqual({ total: 720, kept: 360, excluded: 360 });
-    expect(new Set(table.names).size).toBe(360);
+  it('the table has every pair: 5 x 4 x 10 x 2 x 2, less the four named exclusions', () => {
+    expect({ total: table.total, kept: table.rows.length, excluded: table.excluded }).toEqual({ total: 800, kept: 400, excluded: 400 });
+    expect(new Set(table.names).size).toBe(400);
   });
 
   it.each([
@@ -394,49 +446,58 @@ describe('[#4962] around the table', () => {
     ['control: refused on its only attempt', 'prior=none, entry=composer-send, result=not_sent, seat=same, rows=1'],
     ['control: the page gate hands the composer’s resend back', 'prior=composer-mark, entry=composer-send, result=page-gate, seat=same, rows=1'],
     ['control: held by the gate', 'prior=row-unknown-1, entry=row-retry, result=held, seat=same, rows=1'],
+    ['answered `unknown` by the server itself', 'prior=none, entry=composer-send, result=unknown-by-server, seat=same, rows=1'],
   ])('%s is a row of it: %s', (_name, rowName) => {
     expect(table.names).toContain(rowName);
   });
 
-  /** One `unknown` row to `to`, then one message of the same text in the transcript shown as `seat`'s. */
-  async function takenBy(seat: string | undefined, to: OptimisticSendOptions): Promise<boolean> {
+  /** One `unknown` row to `to`, then one message of the same text in the transcript shown; with `withKey`, it carries the row's own key. */
+  async function takenBy(to: OptimisticSendOptions, withKey: boolean): Promise<boolean> {
     vi.setSystemTime(T0);
-    const screen = open(ONLINE, seat);
+    const screen = open(ONLINE);
     screen.calls.push({ result: 'unknown' });
     const id = await screen.send(to);
     expect(screen.shown(id)).toBe('unknown');
-    await screen.render({ serverMessages: [message('old-1'), message('echo-1')] });
+    const echo = withKey ? message('echo-1', TEXT, [screen.keys.ofA[0]]) : message('echo-1');
+    await screen.render({ serverMessages: [message('old-1'), echo] });
     const taken = screen.pending().length === 0;
+    screen.checkKeys();
     screen.unmount();
     return taken;
   }
 
   it.each([
-    ['no seat named: matched as before #4962', undefined, TO_SEAT, true],
-    ['the row’s own seat', SEAT, TO_SEAT, true],
-    ['another seat', OTHER_SEAT, TO_SEAT, false],
-    ['an empty seat is a seat, not “none named”', '', TO_SEAT, false],
-    ['a row to the primary is named by its tool', 'claude', { cliToolId: 'claude' }, true],
-    ['a row to the primary, another tool’s seat', 'codex', { cliToolId: 'claude' }, false],
-  ] as const)('the echo and the seat: %s', async (_name, seat, to, taken) => {
-    expect(await takenBy(seat, to)).toBe(taken);
+    ['the row’s own key, an extra seat', TO_SEAT, true],
+    ['no key, an extra seat', TO_SEAT, false],
+    ['the row’s own key, the primary seat', { cliToolId: 'claude' }, true],
+    ['no key, the primary seat', { cliToolId: 'claude' }, false],
+    ['the row’s own key, another tool’s seat', { cliToolId: 'codex' }, true],
+    ['no key, another tool’s seat', { cliToolId: 'codex' }, false],
+  ] as const)('the message’s key and the seat: %s', async (_name, to, taken) => {
+    expect(await takenBy(to, taken)).toBe(taken);
   });
 
-  it('every caller of the pending layer names the seat its transcript is of', () => {
-    const found: Record<string, string> = {};
-    for (const { file, source } of readSrcFiles(join(__dirname, '..', '..', '..'))) {
-      if (!/use(Pending|OptimisticPane)Messages\(/.test(source)) continue;
-      const visit = (node: ts.Node): void => {
-        if (ts.isCallExpression(node) && /^use(Pending|OptimisticPane)Messages$/.test(node.expression.getText())) {
-          const arg = node.arguments[0];
-          const seat = arg && ts.isObjectLiteralExpression(arg) ? arg.properties.find((prop) => prop.name?.getText() === 'seat') : undefined;
-          found[`${file} ${node.expression.getText()}`] = seat?.getText() ?? 'no seat';
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS));
-    }
-    expect(found).toEqual(SEATS_NAMED);
+  it('the pending layer never reads the text of a transcript row', () => {
+    const file = join(__dirname, '..', '..', '..', 'src', 'hooks', 'usePendingMessages.ts');
+    const source = readFileSync(file, 'utf8');
+    const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const receivers: string[] = [];
+    let reconcile: ts.FunctionDeclaration | undefined;
+    const visit = (node: ts.Node): void => {
+      if (ts.isPropertyAccessExpression(node) && node.name.text === 'content') receivers.push(node.expression.getText());
+      if (ts.isFunctionDeclaration(node) && node.name?.text === 'computeReconciliation') reconcile = node;
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    expect([...new Set(receivers)].sort()).toEqual(['p', 'target']);
+    expect(reconcile).toBeDefined();
+    const names: string[] = [];
+    const namesIn = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && ['content', 'timestamp', 'instanceId'].includes(node.text)) names.push(node.text);
+      ts.forEachChild(node, namesIn);
+    };
+    if (reconcile) namesIn(reconcile);
+    expect(names).toEqual([]);
   });
 });
 
@@ -466,11 +527,15 @@ async function confirmedResend(screen: Screen, kind: 'row' | 'composer', result:
   await goTo(2000);
   const call = heldCall(screen, result);
   if (kind === 'row') await screen.press(id, true);
-  else id = await screen.send({ ...TO_SEAT, resendOf: { key: 'draft', text: TEXT, target: SEAT } });
+  else id = await screen.send({ ...TO_SEAT, resendOf: { key: 'draft', text: TEXT, target: SEAT, operationKeys: [screen.keys.ofA[0]] } });
   expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, accepted: false });
   expect(screen.count.ofA).toBe(2);
-  const latest = { timestamp: new Date(T0 + 2000), baselineUserIds: new Set(['old-1', 'old-2']) };
-  const first = kind === 'row' ? { timestamp: new Date(T0), baselineUserIds: new Set(['old-1']) } : latest;
+  const keys = [kind === 'row' ? screen.keys.ofA[0] : screen.keys.ofA[1]];
+  expect(screen.keys.ofA[1] === screen.keys.ofA[0]).toBe(kind === 'row');
+  expect(screen.row(id)?.operationKeys).toEqual(keys);
+  const latest = { timestamp: new Date(T0 + 2000), operationKeys: keys };
+  const first = kind === 'row' ? { timestamp: new Date(T0), operationKeys: keys } : latest;
+  screen.checkKeys();
   return { ...call, id, first, latest };
 }
 
@@ -570,7 +635,7 @@ describe('[#4962] the connection and the clock, around a row with an earlier att
       expect(screen.count.ofA).toBe(2);
     });
 
-    it('its clock ran out in flight, then answered not sent: unknown, with the first attempt’s time and baseline', async () => {
+    it('its clock ran out in flight, then answered not sent: unknown, with the first attempt’s time and keys', async () => {
       const screen = open(ONLINE);
       const { id, answer, first } = await confirmedResend(screen, kind, 'not_sent');
       await oneClock();
@@ -630,7 +695,7 @@ describe('[#4962] the connection and the clock, around a row with an earlier att
     const id = await screen.send();
     expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
     expect(screen.count.ofA).toBe(0);
-    await screen.switchTo(OTHER_SEAT, [message('other-1')]);
+    await screen.switchTo([message('other-1')]);
     await screen.render({ connectivity: ONLINE });
     await tick(40);
     expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, autoResendAttempted: true });

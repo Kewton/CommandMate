@@ -63,6 +63,8 @@ import { v72_migrations } from './v72-ask-correlations';
 import { v73_migrations } from './v73-worktree-history';
 // Issue #4538: the relay's requester tool, recorded when the relay is opened.
 import { v74_migrations } from './v74-relay-requester-tool';
+// Issue #4962: the send operation keys kept on the chat_messages row.
+import { v75_migrations } from './v75-message-operation-keys';
 
 /**
  * Complete ordered list of all migrations.
@@ -125,4 +127,5 @@ export const migrations: Migration[] = [
   ...v72_migrations,
   ...v73_migrations,
   ...v74_migrations,
+  ...v75_migrations,
 ];

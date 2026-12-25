@@ -104,6 +104,16 @@ const { sendMessageMock, refreshMock } = vi.hoisted(() => ({
   refreshMock: vi.fn(() => Promise.resolve()),
 }));
 
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(call: number): string[] | undefined {
+  const options = sendMessageMock.mock.calls[call]?.[2];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
+}
+
 vi.mock('@/lib/api-client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api-client')>();
   return {
@@ -261,7 +271,10 @@ describe('[#2503] PC split composer', () => {
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
     expect(sendMessageMock).toHaveBeenLastCalledWith(WORKTREE_ID, TEXT, {
       cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
     });
+    expect(sentKeys(0)).toHaveLength(1);
+    expect(sentKeys(1)).toEqual(sentKeys(0));
     expect(bubbleState()).toBe('sending');
   });
 });
@@ -316,6 +329,8 @@ describe('[#2503] mobile chat composer', () => {
     await settle();
 
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(sentKeys(0)).toHaveLength(1);
+    expect(sentKeys(1)).toEqual(sentKeys(0));
     expect(bubbleState()).toBe('sending');
   });
 

@@ -523,7 +523,7 @@ const WRITE_POINTS: Record<string, Record<string, number>> = {
   'src/components/worktree/MessageInput.tsx': {
     'localStorage.removeItem': 1,
     writeRetarget: 4,
-    writeSendUnknownMark: 2, // #4638 S15: markSendUnknown の {set} と brief の選択の手放しの {release}
+    writeSendUnknownMark: 3, // #4638 S15: markSendUnknown の {set} と brief の選択の手放しの {release}、と、人が消す時の {release}（#4962）
     writeRetargetTold: 2,
     clearStoredDraft: 2,
     releaseSentTags: 2,

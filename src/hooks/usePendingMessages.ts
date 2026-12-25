@@ -14,12 +14,10 @@
  *     → …unless the app is offline, in which case it is parked as `queued`
  *       and resent when the server answers again (see Connectivity below)
  *
- * Reconciliation matches a pending to a server message by (role === 'user' &&
- * identical content) that was NOT already present when the pending was created
- * (baseline snapshot). This is robust against re-sending identical text: an old
- * identical message can never satisfy the "not in baseline" condition. Matching
- * is one-to-one and ordered by send time so rapid consecutive sends (連投) of the
- * same text each consume a distinct server echo.
+ * Reconciliation matches a pending to a server message by the send's keys, never by text: a user
+ * message carrying one of the row's `operationKeys`, or the message id its 201 answered with. An
+ * older message of the same text, or another seat's transcript, matches nothing; one server message
+ * may end more than one row on screen.
  *
  * The reconcile computation is also applied inside the merge memo so a confirmed
  * message is hidden on the very render its server echo arrives (no flicker /
@@ -44,7 +42,7 @@
  * evidence that nothing arrived:
  *
  *   1. `onSent()` (the caller's refetch) is awaited *before* the resend, and the
- *      pending is dropped if the refreshed transcript contains its echo.
+ *      pending is dropped if the refreshed transcript holds its message (its key or id).
  *   2. Issue #4962: parking and resending are decided on the record of the row's latest attempt
  *      ({@link AttemptRecord}), written the moment its answer comes — not on the rendered row, which does
  *      not know an answer that came after it was drawn. Only an attempt answered "not sent" while offline
@@ -72,17 +70,14 @@
  * row waiting for the answer (`awaitingResponse`) instead of failing it. Omitted, both behave as
  * before #4503.
  *
- * Issue #4962 (with #4950): the resend of an `unknown` row, and the composer's confirmed resend (`resendOf`),
- * know that an earlier attempt may have arrived ({@link hasEarlierUnknown}). "Not sent" speaks of the latest
- * attempt only: such a row goes back to `unknown` ({@link afterNotSent}), not to `error`; it is not parked
- * while unanswered, nor resent by the recovery. With `seat`, only its own target's transcript confirms it.
- * Not closed here:
- *   - a row knows its own attempts only: another row of the same text being `unknown` does not hold it back;
- *   - an echo is judged by text and baseline, so an older message of the same text that comes into view later
- *     (first load, archived rows, a larger limit) is taken for one;
- *   - `retry()` while another seat is shown takes that seat's ids as the baseline: back on its own seat, an
- *     older message of the same text is taken for the echo;
- *   - when the array and the seat change in one render, that array is read as the new seat's, whoever's it is.
+ * Issue #4962 (with #4950): a row ends by its send's keys — a user message holding one of its
+ * `operationKeys`, the message id its 201 answered with, or — for an `unknown` confirmed resend not yet
+ * known to have arrived — every one of the first send's keys (`resendOf.operationKeys`). Text, seat and
+ * time are not looked at: a message of the same text that was there before, or another seat's transcript,
+ * takes nothing. A send the server itself answered `unknown` has its key on no transcript row, so its row
+ * stays for the person even if the text arrived. After the server forgets keys (ten minutes, or a restart:
+ * no row), resending such an unanswered send types it again — the person confirms it. "Not sent" speaks of
+ * the latest attempt only: such a row goes back to `unknown` ({@link afterNotSent}), not to `error`.
  *
  * Issue #4417: every answer is applied only when it answers the row's latest attempt — a late
  * answer to an attempt that was retried leaves the row and its in-flight mark alone.
@@ -92,9 +87,16 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { subscribeServerReachability } from '@/hooks/useConnectivity';
+import { allKeysArrived } from '@/lib/drafts/message-draft';
 import type { ChatMessage, OptimisticSendState, RetryPendingOptions, SendRoleRefusalReason } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { SendTargetChangedRefusal } from '@/components/worktree/send-refusal-notice';
+import {
+  newSendOperationKey,
+  SEND_OPERATION_IN_PROGRESS_CODE,
+  SEND_OPERATION_KEY_CONFLICT_CODE,
+  type SendOperationKey,
+} from '@/types/send-operation-key';
 
 /** Default: mark an unconfirmed 'sending' message as errored after this long. */
 export const DEFAULT_PENDING_TIMEOUT_MS = 30_000;
@@ -164,6 +166,11 @@ export interface OptimisticSendOptions {
    * ({@link PendingMessage.resendOf}) and its delivery hands it to {@link UsePendingMessagesOptions.onDelivered}.
    */
   resendOf?: OptimisticResendOf;
+  /**
+   * Issue #4962: set on the call of {@link SendFn} only; a row's `options`, and what the callbacks are
+   * handed, never carry it.
+   */
+  operationKey?: SendOperationKey;
 }
 
 /** Issue #4638 S15 t3: the item a confirmed resend was asked about (see `ConfirmedSendUnknown`). */
@@ -171,6 +178,8 @@ export interface OptimisticResendOf {
   key: string;
   text: string;
   target: string;
+  /** Issue #4962: the keys of the send that was asked about, when they are known. */
+  operationKeys?: string[];
 }
 
 export type SendFn = (
@@ -201,8 +210,6 @@ export interface PendingMessage {
   options: OptimisticSendOptions;
   timestamp: Date;
   status: OptimisticSendState;
-  /** Server user-message ids present when this pending was created (reconcile baseline). */
-  baselineUserIds: Set<string>;
   /**
    * Issue #2503: held for connectivity rather than failed — "waiting to send".
    * Always paired with `status: 'sending'` so the bubble reads as in-flight
@@ -263,15 +270,25 @@ export interface PendingMessage {
   awaitingResponse?: boolean;
   /**
    * Issue #4962: this row is the resend of an attempt whose outcome is `unknown` — the FIRST such
-   * attempt's send time and reconcile baseline, to go back to when a resend was not sent. A later
-   * attempt that is unknown too does not replace it.
+   * attempt's send time, to go back to when a resend was not sent. A later attempt that is unknown too
+   * does not replace it.
    */
-  unknownBefore?: Pick<PendingMessage, 'timestamp' | 'baselineUserIds'>;
+  unknownBefore?: Pick<PendingMessage, 'timestamp'>;
   /**
    * Issue #4638 S15 t3 (I-2′ 3): the yes this row was sent with (a confirmed resend) — it lives and goes
    * with the row (not sent, failed, discarded, unknown again: never told on), and its delivery tells it.
    */
   resendOf?: OptimisticResendOf;
+  /** Issue #4962: every key this row was sent with, the first one first; the last is the one it is sent with next, unless `nextKeyIsNew`. */
+  operationKeys: SendOperationKey[];
+  /** Issue #4962: the next attempt takes a new key ({@link takesNewKey}: the server itself said so). */
+  nextKeyIsNew?: boolean;
+  /** Issue #4962: an earlier attempt with the current key may have arrived (a new key clears it). */
+  keyMayHaveArrived?: boolean;
+  /** Issue #4962: one of this row's own attempts may have arrived, whatever its key. */
+  ownMayHaveArrived?: boolean;
+  /** Issue #4962: the id of the message the server answered with (201, or a replayed 200). */
+  serverMessageId?: string;
 }
 
 /**
@@ -296,16 +313,16 @@ export interface PendingConnectivity {
   reachable: boolean;
 }
 
+/**
+ * Issue #4962: what a resend found about its earlier send: it had arrived (in the history), it arrived in an
+ * earlier session, or the server could not tell either. Told once per event.
+ */
+export type ResendAnswered = 'arrived' | 'arrived-before-session' | 'still-unknown';
+
 export interface UsePendingMessagesOptions {
   worktreeId: string;
   /** Latest server-fetched messages for this pane (from useSplitMessages). */
   serverMessages: ChatMessage[];
-  /**
-   * Issue #4962: the seat (instance id; the primary's is its tool id) `serverMessages` is the transcript
-   * of, for a caller that shows another seat on the same mount: only rows sent to it are matched against
-   * it. Any string is a seat, the empty one too. Omitted (`undefined`): every row is, as before.
-   */
-  seat?: string;
   /** Performs the real send (e.g. worktreeApi.sendMessage bound to the worktree). */
   sendFn: SendFn;
   /**
@@ -390,20 +407,32 @@ export interface UsePendingMessagesOptions {
    * Issue #4638: the answer of a row's latest attempt says nobody knows whether it arrived
    * ({@link isOutcomeUnknown}) — once per answer, outside the state's updater. Not for the clock's
    * unknown (a 201 whose echo did not come: its answer said it arrived), a not-sent answer, or an older
-   * attempt's late answer. Omitted: nothing is told.
+   * attempt's late answer. Issue #4962: `info.operationKeys` is every key of the row, copied. Omitted:
+   * nothing is told.
    */
-  onOutcomeUnknown?: (content: string, options: OptimisticSendOptions) => void;
+  onOutcomeUnknown?: (content: string, options: OptimisticSendOptions, info: { operationKeys: string[] }) => void;
   /**
    * Issue #4638: the text arrived — the send resolved (S1・S2), or the echo took a row still `sending` or
    * `unknown`. `liveSame`: another row of the same text to the same target is still live (`sending` —
-   * parked included — or `unknown`), so what waits for that text must not be let go yet. Omitted: nothing
-   * is told.
+   * parked included — or `unknown`), so what waits for that text must not be let go yet. Issue #4962 R3:
+   * with `tellArrivedKeys`, `arrivedKeys` is the keys known to have arrived (the row's own keys and the
+   * user messages' keys in the history now). Omitted: nothing is told.
    */
   onDelivered?: (
     content: string,
     options: OptimisticSendOptions,
-    info: { liveSame: boolean; resendOf?: OptimisticResendOf },
+    info: { liveSame: boolean; resendOf?: OptimisticResendOf; arrivedKeys?: string[] },
   ) => void;
+  /**
+   * Issue #4962 R3: when true, {@link onDelivered}'s `info` carries `arrivedKeys` — the row's own
+   * `operationKeys` ∪ the user messages' keys in the history now. False/omitted: the field is not added.
+   */
+  tellArrivedKeys?: boolean;
+  /**
+   * Issue #4962: a resend's earlier send was found — it had arrived (in the history), it arrived in an
+   * earlier session, or the server could not tell either. Told once per event; omitted, nothing is told.
+   */
+  onResendAnswered?: (kind: ResendAnswered) => void;
 }
 
 /** Issue #4638: the target a row went to (its instance, else its tool) — what "the same send" compares. */
@@ -438,83 +467,75 @@ export interface UsePendingMessagesResult {
   discard: (tempId: string) => string | undefined;
 }
 
-/** Collect the ids of all user-role messages (reconcile baseline). */
-function userMessageIds(messages: ChatMessage[]): Set<string> {
-  const ids = new Set<string>();
-  for (const m of messages) {
-    if (m.role === 'user') ids.add(m.id);
-  }
-  return ids;
-}
-
+/** Issue #4962: what ended a row. `first-send`: the keys of the send its confirmed resend was asked about. */
 interface ReconcileResult {
-  /** tempIds of pending messages confirmed by a server echo this pass. */
   reconciledTempIds: Set<string>;
-  /** Server message ids that were newly claimed by a pending this pass. */
-  consumedServerIds: Set<string>;
+  /** Of those, the rows the first send's keys ended, and whether every one of those messages is an earlier session's. */
+  endedByFirstSend: Map<string, { archived: boolean }>;
 }
 
 /**
- * Determine which pending messages have been confirmed by a server echo.
- * Ordered by send time with one-to-one server-message consumption so repeated
- * identical sends each reconcile against a distinct new server message.
+ * Issue #4962: which rows have ended. Text, seat and time are not looked at: an older message of the same text
+ * that was there before, or another seat's transcript, ends nothing. A send the server itself answered `unknown`
+ * has its key on no transcript row: that row stays for the person to discard. One server row may end more than
+ * one row on screen.
  *
- * `alreadyConsumed` holds server ids claimed by pendings that were reconciled in
- * earlier passes and have since been pruned from state. Excluding them prevents
- * a later identical pending from re-claiming the same echo once its partner is
- * gone (which would otherwise drop a message that has not actually been sent).
- *
- * Issue #4962: `seat` is whose transcript `serverMessages` is. A row sent to another seat is no candidate:
- * a message of the same text there is not its echo.
+ * A row ends, in this order, by any of its `operationKeys` on a user message, by its `serverMessageId` on one, or
+ * — when it is `unknown`, not `ownMayHaveArrived`, and is the confirmed resend of a first send — when every key
+ * of `resendOf.operationKeys` is on user messages ({@link allKeysArrived}; reported in `endedByFirstSend`,
+ * archived only when all of those messages are an earlier session's). A row held by a gate (`sending`) or `error`
+ * never ends by the first send's keys.
  */
-function computeReconciliation(
-  pending: PendingMessage[],
-  serverMessages: ChatMessage[],
-  alreadyConsumed: Set<string>,
-  seat: string | undefined,
-): ReconcileResult {
+function computeReconciliation(pending: PendingMessage[], serverMessages: ChatMessage[]): ReconcileResult {
   const reconciledTempIds = new Set<string>();
-  const consumedServerIds = new Set<string>();
-  // Issue #4503: an `unknown` row's echo proves it was delivered after all.
-  // Issue #4606 r4: a row a send gate held back sent nothing on its latest attempt (and its earlier one
-  // was answered as not sent): a user message of the same text is another send, never its echo.
-  // Issue #4622: unless its earlier attempt is `unknown` (the held row kept that status): that attempt may
-  // have arrived, so its echo still confirms the row.
-  const sending = pending.filter(
-    (p) =>
-      (seat === undefined || rowTarget(p.options) === seat) &&
-      (p.status === 'unknown' || (!p.gateHeld && p.status === 'sending')),
-  );
-  if (sending.length === 0) return { reconciledTempIds, consumedServerIds };
-
-  const serverUser = serverMessages
-    .filter((m) => m.role === 'user' && !alreadyConsumed.has(m.id))
-    .sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-  const consumed = new Set<string>();
-
-  // Issue #4503 (review P3-6): the rows still on their way take an echo first, the unknown ones
-  // after. A later send of the same text must not lose its echo to an older unknown row — it would
-  // then run out its clock with no echo, while the unknown row (which may never have arrived)
-  // vanished as if delivered. An unknown row left over stays unknown: safe, it never resends itself.
-  const ordered = [...sending].sort(
-    (a, b) =>
-      Number(a.status === 'unknown') - Number(b.status === 'unknown') ||
-      a.timestamp.getTime() - b.timestamp.getTime(),
-  );
-  for (const p of ordered) {
-    const match = serverUser.find(
-      (m) =>
-        !consumed.has(m.id) &&
-        !p.baselineUserIds.has(m.id) &&
-        m.content === p.content,
-    );
-    if (match) {
-      consumed.add(match.id);
-      reconciledTempIds.add(p.tempId);
-      consumedServerIds.add(match.id);
+  const endedByFirstSend = new Map<string, { archived: boolean }>();
+  const byKey = new Map<string, { archived: boolean }>();
+  const ids = new Set<string>();
+  for (const m of serverMessages) {
+    if (m.role !== 'user') continue;
+    ids.add(m.id);
+    for (const key of m.operationKeys ?? []) {
+      if (!byKey.has(key)) byKey.set(key, { archived: m.archived });
     }
   }
-  return { reconciledTempIds, consumedServerIds };
+  for (const p of pending) {
+    if (p.operationKeys.some((key) => byKey.has(key))) {
+      reconciledTempIds.add(p.tempId);
+      continue;
+    }
+    if (p.serverMessageId !== undefined && ids.has(p.serverMessageId)) {
+      reconciledTempIds.add(p.tempId);
+      continue;
+    }
+    if (p.status === 'unknown' && !p.ownMayHaveArrived) {
+      const firstKeys = p.resendOf?.operationKeys;
+      if (firstKeys !== undefined && allKeysArrived(firstKeys, (key) => byKey.has(key))) {
+        reconciledTempIds.add(p.tempId);
+        endedByFirstSend.set(p.tempId, { archived: firstKeys.every((key) => byKey.get(key)!.archived) });
+      }
+    }
+  }
+  return { reconciledTempIds, endedByFirstSend };
+}
+
+/**
+ * Issue #4962 R3: what {@link UsePendingMessagesOptions.onDelivered} is told of a row that arrived — the one
+ * place both calls assemble it. With `tellArrivedKeys`, `arrivedKeys` is the row's own `operationKeys` ∪ the
+ * user messages' keys in the history now; otherwise the field is not added.
+ */
+function deliveryInfo(
+  p: PendingMessage,
+  liveSame: boolean,
+  serverMessages: ChatMessage[],
+  tellArrivedKeys: boolean | undefined,
+): { liveSame: boolean; resendOf?: OptimisticResendOf; arrivedKeys?: string[] } {
+  if (!tellArrivedKeys) return { liveSame, resendOf: p.resendOf };
+  const arrived = new Set<string>(p.operationKeys);
+  for (const m of serverMessages) {
+    if (m.role !== 'user') continue;
+    for (const key of m.operationKeys ?? []) arrived.add(key);
+  }
+  return { liveSame, resendOf: p.resendOf, arrivedKeys: [...arrived] };
 }
 
 /**
@@ -605,17 +626,72 @@ function mayPark({ attempt, answer }: AttemptRecord): boolean {
 /**
  * Issue #4962 (with #4950): a row whose latest attempt was not sent — `error` with a direct [retry], unless
  * an earlier attempt may have arrived: then `unknown`, sent again only when confirmed, with the first
- * unknown attempt's time and baseline (its own when that attempt was another row's).
+ * unknown attempt's time (its own when that attempt was another row's).
  */
 function afterNotSent(p: PendingMessage): PendingMessage {
   const settled = { ...p, queued: false, awaitingResponse: false };
   return hasEarlierUnknown(p) ? { ...settled, ...p.unknownBefore, status: 'unknown' } : { ...settled, status: 'error' };
 }
 
+/**
+ * Issue #4962: whether the next attempt needs a new key — in two cases only. The server itself answered
+ * `unknown` (HTTP 400 or more, `sendOutcome: 'unknown'`; not `SEND_OPERATION_IN_PROGRESS`, whose first request is
+ * still running): under the same key it would only repeat that answer. Or the key was taken by another send
+ * (`SEND_OPERATION_KEY_CONFLICT`). An `unknown` made on this side (no answer, a 2xx that could not be read) keeps
+ * the key: that is how the server knows the resend for the same send.
+ */
+function takesNewKey(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const { status, data } = error as { status?: unknown; data?: unknown };
+  if (typeof status !== 'number') return false;
+  const body = data !== null && typeof data === 'object' ? (data as { code?: unknown; sendOutcome?: unknown }) : undefined;
+  if (body?.code === SEND_OPERATION_KEY_CONFLICT_CODE && status === 409) return true;
+  return status >= 400 && body?.sendOutcome === 'unknown' && body?.code !== SEND_OPERATION_IN_PROGRESS_CODE;
+}
+
+/** Issue #4962: the keys the next attempt of `p` is sent with. */
+function keysOfNextAttempt(p: PendingMessage): Pick<PendingMessage, 'operationKeys' | 'nextKeyIsNew' | 'keyMayHaveArrived'> {
+  if (p.nextKeyIsNew) {
+    return {
+      operationKeys: [...p.operationKeys, newSendOperationKey()],
+      nextKeyIsNew: false,
+      keyMayHaveArrived: false,
+    };
+  }
+  return { operationKeys: p.operationKeys, nextKeyIsNew: false, keyMayHaveArrived: p.keyMayHaveArrived };
+}
+
+/** Issue #4962: the server's answer to a send: the message id, and whether it replayed an existing send. */
+function readSentAnswer(result: unknown): { messageId?: string; replayed: boolean; archived: boolean } {
+  if (result === null || typeof result !== 'object') return { replayed: false, archived: false };
+  const body = result as { id?: unknown; replayed?: unknown; archived?: unknown };
+  const messageId = typeof body.id === 'string' && body.id !== '' ? body.id : undefined;
+  return {
+    ...(messageId !== undefined ? { messageId } : {}),
+    replayed: body.replayed === true,
+    archived: body.archived === true,
+  };
+}
+
+/** Issue #4962: whether the server answered "still unknown" for this key on a replayed request. */
+function stillUnknownReplay(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const { status, data } = error as { status?: unknown; data?: unknown };
+  if (typeof status !== 'number' || status < 400) return false;
+  const body =
+    data !== null && typeof data === 'object'
+      ? (data as { code?: unknown; sendOutcome?: unknown; replayed?: unknown })
+      : undefined;
+  return (
+    body?.sendOutcome === 'unknown' &&
+    body?.replayed === true &&
+    body?.code !== SEND_OPERATION_IN_PROGRESS_CODE
+  );
+}
+
 export function usePendingMessages({
   worktreeId,
   serverMessages,
-  seat,
   sendFn,
   onSent,
   timeoutMs = DEFAULT_PENDING_TIMEOUT_MS,
@@ -633,6 +709,8 @@ export function usePendingMessages({
   onAttachmentNotReturned,
   onOutcomeUnknown,
   onDelivered,
+  tellArrivedKeys,
+  onResendAnswered,
 }: UsePendingMessagesOptions): UsePendingMessagesResult {
   const [pending, setPending] = useState<PendingMessage[]>([]);
 
@@ -645,12 +723,6 @@ export function usePendingMessages({
   // without re-subscribing on every render.
   const serverMessagesRef = useRef(serverMessages);
   serverMessagesRef.current = serverMessages;
-  // Issue #4962: the seat the transcript in hand belongs to. A caller that switches its seat renders once
-  // with the new seat and the old seat's array (`useSplitMessages` empties it in an effect): until the array
-  // is replaced, it is still the old seat's.
-  const transcriptRef = useRef({ serverMessages, seat });
-  if (transcriptRef.current.serverMessages !== serverMessages) transcriptRef.current = { serverMessages, seat };
-  const transcriptSeat = transcriptRef.current.seat;
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const onSentRef = useRef(onSent);
@@ -681,6 +753,10 @@ export function usePendingMessages({
   onOutcomeUnknownRef.current = onOutcomeUnknown;
   const onDeliveredRef = useRef(onDelivered);
   onDeliveredRef.current = onDelivered;
+  const tellArrivedKeysRef = useRef(tellArrivedKeys);
+  tellArrivedKeysRef.current = tellArrivedKeys;
+  const onResendAnsweredRef = useRef(onResendAnswered);
+  onResendAnsweredRef.current = onResendAnswered;
 
   const offlineRef = useRef(offline);
   offlineRef.current = offline;
@@ -702,21 +778,19 @@ export function usePendingMessages({
   // settling — a late answer after a retry — does not clear the in-flight mark of the attempt that
   // is still travelling. A tempId is in flight while any of its attempts is.
   const inFlightRef = useRef<Map<string, Set<PendingMessage>>>(new Map());
-  // Server ids already claimed by reconciled (and pruned) pendings. Persisted
-  // across renders so a single echo can only ever confirm one pending. Bounded
-  // to ids still present in serverMessages so it does not grow unbounded.
-  const consumedServerIdsRef = useRef<Set<string>>(new Set());
-  // Issue #2503: every tempId a pruning pass has confirmed. The recovery pass
-  // can land in the same commit as a prune — and by then the prune has already
-  // folded that echo into `consumedServerIdsRef`, so re-deriving the answer from
-  // `computeReconciliation` alone reports the pending as unreconciled and
-  // resends a message the server demonstrably has. This is the memory of what
-  // the prune decided, read rather than recomputed. One short string per
-  // confirmed send, for the life of the mount.
+  // Issue #2503: every tempId a pruning pass has ended. The recovery pass
+  // can land in the same commit as a prune — by then the prune has already
+  // recorded it here, so re-deriving the answer from `computeReconciliation`
+  // alone would report the pending as unreconciled and resend a message the
+  // server demonstrably has. This is the memory of what the prune decided, read
+  // rather than recomputed. One short string per ended send, for the life of the mount.
   const reconciledTempIdsRef = useRef<Set<string>>(new Set());
   // Issue #4385 再指示 1: each row's latest attempt, so a late answer is applied only to the attempt
   // it answers. Removed when the row is discarded or confirmed. Issue #4962: with its answer.
   const attemptsRef = useRef<Map<string, AttemptRecord>>(new Map());
+  // Issue #4962: rows whose "the earlier send had arrived" sentence was told — once per row, whichever of
+  // the answer or the history row came first.
+  const resendAnsweredRef = useRef<Set<string>>(new Set());
 
   const clearTimer = useCallback((tempId: string) => {
     const timer = timersRef.current.get(tempId);
@@ -859,6 +933,44 @@ export function usePendingMessages({
     [clearTimer, noteAttachmentNotReturned],
   );
 
+  /**
+   * Issue #4962: tell once per row that its earlier send had arrived (`arrived` / `arrived-before-session`).
+   * The answer and the history row may come in either order; a row the person discarded is not told.
+   */
+  const tellResendAnswered = useCallback((tempId: string, archived: boolean) => {
+    if (resendAnsweredRef.current.has(tempId)) return;
+    resendAnsweredRef.current.add(tempId);
+    onResendAnsweredRef.current?.(archived ? 'arrived-before-session' : 'arrived');
+  }, []);
+
+  /**
+   * Issue #4962: the server answered that this send's key had already arrived (`replayed`). Refetch so the
+   * history holds it, then end the row. A refetch that fails still ends the row. Tell once if an earlier
+   * attempt of this key may have arrived, only when this ended the row or the history's pruning effect already
+   * did (a row the person discarded is not told); `onDelivered` was already told when the 201 came.
+   */
+  const endAfterRefetch = useCallback(
+    async (p: PendingMessage, record: AttemptRecord, archived: boolean) => {
+      try {
+        await onSentRef.current?.();
+      } catch {
+        // The refetch failed: end the row all the same.
+      }
+      let ended = false;
+      if (attemptsRef.current.get(p.tempId) === record) {
+        reconciledTempIdsRef.current.add(p.tempId);
+        clearTimer(p.tempId);
+        attemptsRef.current.delete(p.tempId);
+        setPending((prev) => prev.filter((cur) => cur.tempId !== p.tempId));
+        ended = true;
+      } else if (reconciledTempIdsRef.current.has(p.tempId)) {
+        ended = true;
+      }
+      if (ended && p.keyMayHaveArrived) tellResendAnswered(p.tempId, archived);
+    },
+    [clearTimer, tellResendAnswered],
+  );
+
   const dispatchSend = useCallback(
     async (p: PendingMessage, previous?: PendingMessage) => {
       const prior = attemptsRef.current.get(p.tempId);
@@ -869,7 +981,10 @@ export function usePendingMessages({
       attemptsInFlight.add(p);
       inFlightRef.current.set(p.tempId, attemptsInFlight);
       try {
-        const result = await sendFnRef.current(p.content, p.options);
+        const result = await sendFnRef.current(p.content, {
+          ...p.options,
+          operationKey: p.operationKeys[p.operationKeys.length - 1],
+        });
         // Issue #4962: before anything else, and also when a newer attempt has taken the row.
         recordAnswer(record, isSendHeldByGate(result) ? 'held' : 'sent');
         // Issue #4604＋#4606 r3c: the caller's gate did not send it — the row stays, waiting (not
@@ -878,9 +993,9 @@ export function usePendingMessages({
           if (attemptsRef.current.get(p.tempId) !== record) return;
           clearTimer(p.tempId);
           // Issue #4622: a row whose earlier attempt is `unknown` (a confirmed resend) keeps what it was —
-          // `unknown`, with that attempt's send time and reconcile baseline — so the echo of that attempt
-          // still confirms it (and its [retry] after the gate opens has nothing left to send). An ordinary
-          // failure held is as before: `sending`, out of reconciliation.
+          // `unknown`, with that attempt's send time — so its send's message still confirms it (and its [retry]
+          // after the gate opens has nothing left to send). An ordinary failure held is `sending`: only its own
+          // keys or message id end it, never the first send's key.
           if (previous?.status === 'unknown') {
             setPending((prev) =>
               prev.map((cur) => (cur.tempId === p.tempId ? { ...previous, gateHeld: true } : cur)),
@@ -896,11 +1011,17 @@ export function usePendingMessages({
           );
           return;
         }
+        // Issue #4962: the answer's id, when the server gave one.
+        const answered = readSentAnswer(result);
         // Issue #4417: an answer to an attempt that is no longer the row's latest (retried,
         // discarded, confirmed) changes nothing on the row. The refetch still runs: its echo is
         // what confirms the row if this older attempt is the one that arrived.
         if (attemptsRef.current.get(p.tempId) !== record) {
           void onSentRef.current?.();
+          // Issue #4962: the row already ended by its key; the replayed answer still tells once.
+          if (answered.replayed && p.keyMayHaveArrived && reconciledTempIdsRef.current.has(p.tempId)) {
+            tellResendAnswered(p.tempId, answered.archived);
+          }
           return;
         }
         // Issue #4503: a row that was waiting for this answer (its clock ran out in flight) gets
@@ -913,19 +1034,33 @@ export function usePendingMessages({
         // once it has been answered — it stays parked (no clock while there is
         // no network) but it is no longer something to send.
         setPending((prev) =>
-          prev.map((cur) =>
-            cur.tempId === p.tempId && (!cur.accepted || cur.awaitingResponse)
-              ? { ...cur, accepted: true, awaitingResponse: false }
-              : cur,
-          ),
+          prev.map((cur) => {
+            if (cur.tempId !== p.tempId) return cur;
+            const marked: PendingMessage = {
+              ...cur,
+              ...(answered.messageId !== undefined ? { serverMessageId: answered.messageId } : {}),
+              keyMayHaveArrived: true,
+              ownMayHaveArrived: true,
+            };
+            return !cur.accepted || cur.awaitingResponse
+              ? { ...marked, accepted: true, awaitingResponse: false }
+              : marked;
+          }),
         );
         if (waited) startTimer(p.tempId);
         // Issue #4638: it arrived (S1・S2) — told once, outside the updater (this attempt is the row's latest).
-        onDeliveredRef.current?.(p.content, p.options, {
-          liveSame: hasLiveSame(pendingRef.current, p.content, p.options, new Set([p.tempId])),
-          resendOf: p.resendOf,
-        });
-        void onSentRef.current?.();
+        onDeliveredRef.current?.(
+          p.content,
+          p.options,
+          deliveryInfo(
+            p,
+            hasLiveSame(pendingRef.current, p.content, p.options, new Set([p.tempId])),
+            serverMessagesRef.current,
+            tellArrivedKeysRef.current,
+          ),
+        );
+        if (answered.replayed) void endAfterRefetch(p, record, answered.archived);
+        else void onSentRef.current?.();
         // Stays 'sending' until the server echo reconciles it (or the timeout
         // fires as a fallback if the echo never arrives).
       } catch (error) {
@@ -947,6 +1082,11 @@ export function usePendingMessages({
           revertNotSent(record, previous, prior);
           return;
         }
+        const marks = {
+          ...(takesNewKey(error) ? { nextKeyIsNew: true } : {}),
+          ...(outcomeUnknown ? { keyMayHaveArrived: true, ownMayHaveArrived: true } : {}),
+        };
+        if (Object.keys(marks).length > 0) setPending((prev) => prev.map((cur) => (cur.tempId === p.tempId ? { ...cur, ...marks } : cur)));
         // Issue #4385: refused because of the role (409, nothing typed). The server answered, so
         // the row fails now (never parked) with the reason; a new send's text goes back to the
         // composer, which clears only what the server took. Also when the answer is late — the
@@ -1005,7 +1145,10 @@ export function usePendingMessages({
         if (outcomeUnknown) {
           settleUnknown(p.tempId);
           // Issue #4638: told once, outside the updater (the row's latest attempt: checked above).
-          onOutcomeUnknownRef.current?.(p.content, p.options);
+          onOutcomeUnknownRef.current?.(p.content, p.options, { operationKeys: [...p.operationKeys] });
+          if (p.keyMayHaveArrived && stillUnknownReplay(error)) {
+            onResendAnsweredRef.current?.('still-unknown');
+          }
           return;
         }
         failPending(p.tempId, offlineAtAnswer);
@@ -1016,7 +1159,7 @@ export function usePendingMessages({
         if (attemptsLeft && attemptsLeft.size === 0) inFlightRef.current.delete(p.tempId);
       }
     },
-    [startTimer, failPending, revertNotSent, clearTimer, settleUnknown, noteAttachmentNotReturned],
+    [startTimer, failPending, revertNotSent, clearTimer, settleUnknown, noteAttachmentNotReturned, endAfterRefetch, tellResendAnswered],
   );
 
   const sendOptimistic = useCallback(
@@ -1029,9 +1172,9 @@ export function usePendingMessages({
         content,
         options,
         ...(resendOf ? { resendOf } : {}),
+        operationKeys: [newSendOperationKey()],
         timestamp: new Date(),
         status: 'sending',
-        baselineUserIds: userMessageIds(serverMessagesRef.current),
         queued: false,
         accepted: false,
         autoResendAttempted: false,
@@ -1053,11 +1196,18 @@ export function usePendingMessages({
       // after the gate opens is that confirmed resend.
       if (target.status === 'unknown' && !target.gateHeld && options?.confirmedResend !== true) return;
       if (target.status === 'sending' && target.awaitingResponse) return;
+      const nextKeys = keysOfNextAttempt(target);
+      const waiting = attemptsRef.current.get(tempId)?.answer === 'waiting';
+      const sameKey =
+        nextKeys.operationKeys[nextKeys.operationKeys.length - 1] ===
+        target.operationKeys[target.operationKeys.length - 1];
       const revived: PendingMessage = {
         ...target,
+        ...nextKeys,
+        // Issue #4962: an attempt still waiting may have arrived with the key it was sent with.
+        ...(waiting ? { ownMayHaveArrived: true, ...(sameKey ? { keyMayHaveArrived: true } : {}) } : {}),
         status: 'sending',
         timestamp: new Date(),
-        baselineUserIds: userMessageIds(serverMessagesRef.current),
         // Issue #2503: an explicit retry refills the automatic-resend budget —
         // the user asking again is a new attempt, not a continuation of the one
         // recovery already spent.
@@ -1070,7 +1220,7 @@ export function usePendingMessages({
         awaitingResponse: false,
         // Issue #4962: the first attempt that may have arrived, kept over every later one.
         ...(target.status === 'unknown'
-          ? { unknownBefore: target.unknownBefore ?? { timestamp: target.timestamp, baselineUserIds: target.baselineUserIds } }
+          ? { unknownBefore: target.unknownBefore ?? { timestamp: target.timestamp } }
           : {}),
       };
       setPending((prev) =>
@@ -1106,46 +1256,44 @@ export function usePendingMessages({
     [clearTimer],
   );
 
-  // Prune pending messages whose server echo has arrived, and stop their timers.
-  // Side effects (timer clears, consumed-set update) are kept OUT of the
+  // Prune pending messages whose send has ended, and stop their timers.
+  // Side effects (timer clears, reconciled-set update) are kept OUT of the
   // setPending updater so the updater stays pure (React may double-invoke it).
+  // Issue #4962: `pending` is a dependency too. A push can bring a history row before the 201 answer, and the
+  // first send's key can already be in view when a later "not sent" changes only the row: the history does not
+  // move, the row does.
   useEffect(() => {
-    const prev = pendingRef.current;
-    const { reconciledTempIds, consumedServerIds } = computeReconciliation(
-      prev,
-      serverMessages,
-      consumedServerIdsRef.current,
-      transcriptSeat,
-    );
-
-    // Rebuild the consumed set: keep previously-consumed ids still in view plus
-    // the ids claimed this pass. Bounds growth to the fetched window.
-    // Issue #4962: with a seat, an id out of view may only be another seat's: it is kept while a row is
-    // left, or the echo that took one row would take a second one when its seat is shown again.
-    const keepUnseen = transcriptSeat !== undefined && prev.length > reconciledTempIds.size;
-    const presentIds = new Set(serverMessages.map((m) => m.id));
-    const nextConsumed = new Set<string>();
-    consumedServerIdsRef.current.forEach((id) => {
-      if (keepUnseen || presentIds.has(id)) nextConsumed.add(id);
-    });
-    consumedServerIds.forEach((id) => nextConsumed.add(id));
-    consumedServerIdsRef.current = nextConsumed;
-
+    const { reconciledTempIds, endedByFirstSend } = computeReconciliation(pending, serverMessages);
+    for (const p of pending) {
+      if (reconciledTempIds.has(p.tempId) && reconciledTempIdsRef.current.has(p.tempId)) {
+        reconciledTempIds.delete(p.tempId);
+        endedByFirstSend.delete(p.tempId);
+      }
+    }
     if (reconciledTempIds.size === 0) return;
     // Issue #4638: a row still `sending` or `unknown` that its echo took — its text arrived. Told outside
-    // the updater, once per row (an echo is consumed once).
-    for (const p of prev) {
+    // the updater, once per row (a row ends once).
+    for (const p of pending) {
       if (!reconciledTempIds.has(p.tempId) || (p.status !== 'sending' && p.status !== 'unknown')) continue;
-      onDeliveredRef.current?.(p.content, p.options, {
-        liveSame: hasLiveSame(prev, p.content, p.options, reconciledTempIds),
-        resendOf: p.resendOf,
-      });
+      onDeliveredRef.current?.(
+        p.content,
+        p.options,
+        deliveryInfo(
+          p,
+          hasLiveSame(pending, p.content, p.options, reconciledTempIds),
+          serverMessages,
+          tellArrivedKeysRef.current,
+        ),
+      );
     }
+    endedByFirstSend.forEach(({ archived }, tempId) => {
+      tellResendAnswered(tempId, archived);
+    });
     reconciledTempIds.forEach((id) => reconciledTempIdsRef.current.add(id));
     reconciledTempIds.forEach(clearTimer);
     reconciledTempIds.forEach((id) => attemptsRef.current.delete(id));
     setPending((cur) => cur.filter((p) => !reconciledTempIds.has(p.tempId)));
-  }, [serverMessages, transcriptSeat, clearTimer]);
+  }, [serverMessages, pending, clearTimer, tellResendAnswered]);
 
   // ==========================================================================
   // Issue #2503: connectivity
@@ -1294,12 +1442,7 @@ export function usePendingMessages({
     const live = current.filter((p) => p.status === 'sending');
     if (live.length === 0) return;
 
-    const { reconciledTempIds } = computeReconciliation(
-      current,
-      serverMessagesRef.current,
-      consumedServerIdsRef.current,
-      transcriptRef.current.seat,
-    );
+    const { reconciledTempIds } = computeReconciliation(current, serverMessagesRef.current);
 
     const resend: PendingMessage[] = [];
     const restart: string[] = [];
@@ -1337,19 +1480,19 @@ export function usePendingMessages({
     if (resend.length === 0) return;
 
     const ids = new Set(resend.map((p) => p.tempId));
+    const nextKeys = new Map(resend.map((p) => [p.tempId, keysOfNextAttempt(p)] as const));
     setPending((prev) =>
       prev.map((p) =>
-        ids.has(p.tempId) ? { ...p, queued: false, autoResendAttempted: true } : p,
+        ids.has(p.tempId) ? { ...p, ...nextKeys.get(p.tempId)!, queued: false, autoResendAttempted: true } : p,
       ),
     );
-    // The baseline is intentionally NOT recomputed (unlike `retry`): the echo
-    // this message is waiting for may still be the one the original send
-    // produced, and a fresh baseline would make the hook stop recognising it.
+    // Issue #4962: the key is kept as it was (unless the row needs a new one): the same key
+    // tells the server this is the resend of the same send.
     // Issue #4345 1c 再指示 2: not sent (the page's gate refused it), the row stays parked with its
     // automatic resend not spent — the person retries after the recovery.
     resend.forEach((p) => {
       void dispatchSend(
-        { ...p, queued: false, autoResendAttempted: true },
+        { ...p, ...nextKeys.get(p.tempId)!, queued: false, autoResendAttempted: true },
         { ...p, queued: true, autoResendAttempted: false, heldNotSent: true },
       );
     });
@@ -1366,17 +1509,12 @@ export function usePendingMessages({
 
   const messages = useMemo(() => {
     if (pending.length === 0) return serverMessages;
-    const { reconciledTempIds } = computeReconciliation(
-      pending,
-      serverMessages,
-      consumedServerIdsRef.current,
-      transcriptSeat,
-    );
+    const { reconciledTempIds } = computeReconciliation(pending, serverMessages);
     const extra = pending
       .filter((p) => !reconciledTempIds.has(p.tempId))
       .map((p) => toChatMessage(p, worktreeId));
     return extra.length === 0 ? serverMessages : [...serverMessages, ...extra];
-  }, [serverMessages, transcriptSeat, pending, worktreeId]);
+  }, [serverMessages, pending, worktreeId]);
 
   return { messages, pending, sendOptimistic, retry, discard };
 }
