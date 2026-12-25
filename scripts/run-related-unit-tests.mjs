@@ -1701,12 +1701,58 @@ function exitAfterFlush(code) {
   });
 }
 
+/**
+ * From here on this process fails unless the returned function was called with
+ * the code main decided. node ends with exit 0 when nothing said otherwise: a
+ * promise of vitest's API that never settles, or a `process.exit(0)` in what it
+ * loads, would pass for a green gate.
+ *
+ * A decided 1 or 2 is moved behind the other exit listeners, so they still run,
+ * and the end forces the decided code even if a later listener set 0. Not closed:
+ * `process.reallyExit(0)`, removing every `exit` listener, and an absolute path
+ * through a symlink (`main` is not called there).
+ *
+ * @returns {(code: number) => void}
+ */
+function failUnlessDecided() {
+  let decided = null;
+  const end = () => {
+    if (decided === 0) return;
+    if (decided === null || !process.exitCode) {
+      try {
+        fs.writeSync(
+          2,
+          decided === null
+            ? `${LOG_PREFIX} ended before every group was judged\n`
+            : `${LOG_PREFIX} decided exit=${decided}, then something else ended it with 0\n`
+        );
+      } catch {
+        // stderr is gone: the exit code still says it
+      }
+    }
+    process.exit(process.exitCode || decided || 2);
+  };
+  process.once('exit', end);
+  return (code) => {
+    decided = code;
+    process.removeListener('exit', end);
+    process.once('exit', end);
+  };
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  main(process.argv.slice(2)).then(
-    (exitCode) => exitAfterFlush(exitCode),
+  const argv = process.argv.slice(2);
+  // Only the gate's `--base` ending: the other mouths keep their own watch.
+  const decide = argv[0] === '--base' ? failUnlessDecided() : null;
+  main(argv).then(
+    (exitCode) => {
+      if (decide) decide(exitCode);
+      exitAfterFlush(exitCode);
+    },
     (error) => {
       console.error(error);
+      if (decide) decide(2);
       exitAfterFlush(2);
     }
   );
