@@ -1006,7 +1006,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * Issue #4503・#4638・#4962: this composer writes a draft's "did it arrive?" set at three points, all calling
    * `writeSendUnknownMark` directly — its awaited mark here (`{set}`), the release of the item a confirmed
    * resend through the brief choice was asked about (`{release}`, S15 t3, I-2′ 4: in the key that holds it),
-   * and the release of a pane entry the person removes (`{release}`, this draft's key only).
+   * and the person's removal of a pane entry (`{dismiss}`, this draft's key only).
    * The composers showing that draft hear it through the page's notice (`subscribeSendMark` → `holdMarks`).
    */
   const markSendUnknown = useCallback((key: string, text: string, target: string) => {
@@ -1714,7 +1714,10 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
       // Issue #4638 S15 t3 (I-2′ 4): a confirmed resend of a pane item arrived through the choice — the
       // item goes from the key that holds it (nothing is written when it is not there).
       if (yes !== null && yes.text === trimmed && yes.target === previewKey) {
-        writeSendUnknownMark(yes.key, { release: { text: yes.text, target: yes.target, via: 'pane' } });
+        writeSendUnknownMark(yes.key, {
+          release: { text: yes.text, target: yes.target, via: 'pane' },
+          known: yes.operationKeys ?? [],
+        });
       }
       if (cleared.onScreen) setBriefAsk(null);
       if (created?.brief?.state === 'consumed') showToast?.(tc('mem.startBrief.consumed'), 'info');
@@ -1779,7 +1782,7 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
    * button for it.
    */
   const removePaneUnknown = useCallback((entry: SendUnknownEntry) => {
-    writeSendUnknownMark(draftKey, { release: { text: entry.text, target: entry.target, via: 'pane' } });
+    writeSendUnknownMark(draftKey, { dismiss: { text: entry.text, target: entry.target, via: 'pane' } });
     const asked = askedRef.current;
     if (
       confirmingResend &&

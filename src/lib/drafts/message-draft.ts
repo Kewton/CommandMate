@@ -276,14 +276,30 @@ export interface ConfirmedSendUnknown {
   operationKeys?: string[];
 }
 
+/**
+ * Issue #4962 R3: whether every one of `keys` has arrived. No keys (absent or empty) is not "every".
+ */
+export function allKeysArrived(
+  keys: readonly string[] | undefined,
+  arrived: (key: string) => boolean,
+): boolean {
+  return keys !== undefined && keys.length > 0 && keys.every(arrived);
+}
+
 /** Issue #4638: what {@link writeSendUnknownMark} is asked to do to a draft's set. */
 export type SendMarkChange =
   /** The awaited road's mark (null: it goes); the pane's entries stay. */
   | { set: SendUnknownMark | null }
   /** A pane entry comes in (the same one is one entry). */
   | { add: SendUnknownEntry }
-  /** A pane entry goes (it arrived); nothing is written when it is not there. */
-  | { release: SendUnknownEntry };
+  /**
+   * A pane entry goes (it arrived) when every key of the stored entry is known: `known` is the keys
+   * known to have arrived (or been answered). The comparison is here only — with the entry as stored
+   * at this writing moment, never by the caller; an entry without keys goes as before.
+   */
+  | { release: SendUnknownEntry; known: readonly string[] }
+  /** The person removes a pane entry (［消す］): it goes whatever keys it holds. */
+  | { dismiss: SendUnknownEntry };
 
 /** Issue #4638: the pane entries one draft holds at most (design §9 Q2: the oldest goes first). */
 export const PANE_UNKNOWN_MARKS_MAX = 8;
@@ -533,8 +549,10 @@ const sameEntry = (a: SendUnknownEntry, b: SendUnknownEntry): boolean => a.text 
 /**
  * Issue #4638 (design §3-2 (c)): the set after `change` — the awaited road holds at most one (a new one
  * replaces it, first in the set); the same pane entry is one (its keys add up, the earlier ones first);
- * at most {@link PANE_UNKNOWN_MARKS_MAX} pane entries (the oldest goes); a release lets only that pane
- * entry go (the awaited mark of the same text is another road's).
+ * at most {@link PANE_UNKNOWN_MARKS_MAX} pane entries (the oldest goes); a release lets a pane entry go
+ * only when every key the stored entry holds is in `known` — the keys are compared here only, at the
+ * writing moment, with the entry as stored now (no keys: as before). The awaited mark of the same text
+ * is another road's. A dismiss lets the entry go without looking at its keys.
  */
 function nextSendMarks(prev: readonly SendUnknownEntry[], change: SendMarkChange): SendUnknownEntry[] {
   if ('set' in change) {
@@ -565,8 +583,17 @@ function nextSendMarks(prev: readonly SendUnknownEntry[], change: SendMarkChange
     const oldest = panes[0]!;
     return next.filter((cur) => cur !== oldest);
   }
+  if ('dismiss' in change) {
+    const gone: SendUnknownEntry = { text: change.dismiss.text, target: change.dismiss.target, via: 'pane' };
+    return prev.filter((cur) => !sameEntry(cur, gone));
+  }
   const gone: SendUnknownEntry = { text: change.release.text, target: change.release.target, via: 'pane' };
-  return prev.filter((cur) => !sameEntry(cur, gone));
+  const known = new Set(change.known ?? []);
+  return prev.filter((cur) => {
+    if (!sameEntry(cur, gone)) return true;
+    if (cur.operationKeys === undefined || cur.operationKeys.length === 0) return false;
+    return !allKeysArrived(cur.operationKeys, (key) => known.has(key));
+  });
 }
 
 /** Issue #4604 S13: a raw `<draftKey>:value`, or null when it is not one (junk). */
@@ -710,7 +737,7 @@ export function subscribeSendMark(draftKey: string, listener: SendMarkListener):
 }
 
 const isSendMarkChange = (value: SendMarkChange | SendUnknownMark): value is SendMarkChange =>
-  'set' in value || 'add' in value || 'release' in value;
+  'set' in value || 'add' in value || 'release' in value || 'dismiss' in value;
 
 /**
  * Issue #4503: set (or let go, null) a draft's send-unknown mark — one write of its value. Issue #4604 S13:

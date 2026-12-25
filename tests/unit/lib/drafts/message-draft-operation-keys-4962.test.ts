@@ -123,7 +123,7 @@ describe('[#4962 R3] operation keys on the "did it arrive?" pane entries', () =>
   it.each(releaseCases)('[D-7] release %s removes the same text and target entry', (_name, release) => {
     writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_A]) });
     writeSendUnknownMark(K, { add: paneItem('keep', TARGET, [KEY_C]) });
-    writeSendUnknownMark(K, { release });
+    writeSendUnknownMark(K, { release, known: [KEY_A] });
     expect.soft(readPaneUnknownMarks(K)).toEqual([paneItem('keep', TARGET, [KEY_C])]);
   });
 

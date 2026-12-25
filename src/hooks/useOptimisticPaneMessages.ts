@@ -19,7 +19,6 @@ import { useHandoffPageOwner } from '@/hooks/useHandoffPageOwner';
 import type { ChatMessage } from '@/types/models';
 import { useSendRefusalNotice } from '@/hooks/useSendRefusalNotice';
 import {
-  readPaneUnknownMarks,
   returnRetargetedText,
   sendUnknownMarkTarget,
   writeSendUnknownMark,
@@ -133,32 +132,27 @@ export function useOptimisticPaneMessages({
     },
     [markKey, worktreeId],
   );
-  const waitingKeys = useCallback(
-    (content: string, options: OptimisticSendOptions): readonly string[] | undefined => {
-      if (markKey === undefined) return undefined;
-      const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
-      return readPaneUnknownMarks(markKey).find((e) => e.text === content && e.target === target)?.operationKeys;
-    },
-    [markKey, worktreeId],
-  );
   const onDelivered = useCallback(
     (
       content: string,
       options: OptimisticSendOptions,
-      { liveSame, keysMissing, resendOf }: { liveSame: boolean; keysMissing?: boolean; resendOf?: OptimisticResendOf },
+      { liveSame, resendOf, arrivedKeys = [] }: { liveSame: boolean; resendOf?: OptimisticResendOf; arrivedKeys?: string[] },
     ) => {
       if (markKey === undefined) return;
       const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
       const entry = { text: content, target, via: 'pane' as const };
       // Issue #4638 S15 t3 (I-2′ 3): the person's confirmed resend of the item asked about arrived — the
       // item goes from the key that holds it (another split's too: P2), and from this split's own.
+      // Issue #4962 R3: both writes get the keys known so far (plus the keys it was asked about); the
+      // release itself compares them with the entry as stored then (nextSendMarks).
       if (resendOf !== undefined && resendOf.text === content && resendOf.target === target) {
-        writeSendUnknownMark(resendOf.key, { release: entry });
-        if (resendOf.key !== markKey) writeSendUnknownMark(markKey, { release: entry });
+        const known = [...arrivedKeys, ...(resendOf.operationKeys ?? [])];
+        writeSendUnknownMark(resendOf.key, { release: entry, known });
+        if (resendOf.key !== markKey) writeSendUnknownMark(markKey, { release: entry, known });
         return;
       }
-      if (liveSame || keysMissing) return;
-      writeSendUnknownMark(markKey, { release: entry });
+      if (liveSame) return;
+      writeSendUnknownMark(markKey, { release: entry, known: arrivedKeys });
     },
     [markKey, worktreeId],
   );
@@ -182,7 +176,7 @@ export function useOptimisticPaneMessages({
     onAttachmentNotReturned,
     onOutcomeUnknown: markKey === undefined ? undefined : onOutcomeUnknown,
     onDelivered: markKey === undefined ? undefined : onDelivered,
-    waitingKeys: markKey === undefined ? undefined : waitingKeys,
+    tellArrivedKeys: true,
     onResendAnswered,
   });
 }

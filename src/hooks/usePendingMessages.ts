@@ -87,6 +87,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { subscribeServerReachability } from '@/hooks/useConnectivity';
+import { allKeysArrived } from '@/lib/drafts/message-draft';
 import type { ChatMessage, OptimisticSendState, RetryPendingOptions, SendRoleRefusalReason } from '@/types/models';
 import type { CLIToolType } from '@/lib/cli-tools/types';
 import type { SendTargetChangedRefusal } from '@/components/worktree/send-refusal-notice';
@@ -413,21 +414,20 @@ export interface UsePendingMessagesOptions {
   /**
    * Issue #4638: the text arrived — the send resolved (S1・S2), or the echo took a row still `sending` or
    * `unknown`. `liveSame`: another row of the same text to the same target is still live (`sending` —
-   * parked included — or `unknown`), so what waits for that text must not be let go yet. Issue #4962:
-   * `keysMissing` (present only when true) says the notice of this text and target has keys, and not every
-   * one of them has arrived yet. Omitted: nothing is told.
+   * parked included — or `unknown`), so what waits for that text must not be let go yet. Issue #4962 R3:
+   * with `tellArrivedKeys`, `arrivedKeys` is the keys known to have arrived (the row's own keys and the
+   * user messages' keys in the history now). Omitted: nothing is told.
    */
   onDelivered?: (
     content: string,
     options: OptimisticSendOptions,
-    info: { liveSame: boolean; resendOf?: OptimisticResendOf; keysMissing?: boolean },
+    info: { liveSame: boolean; resendOf?: OptimisticResendOf; arrivedKeys?: string[] },
   ) => void;
   /**
-   * Issue #4962: the keys of the notice this text and target has (a draft's pane entry), when known. At
-   * {@link onDelivered}, a notice with keys stays until every one of them has arrived (`keysMissing`).
-   * Omitted: the notice is let go as before.
+   * Issue #4962 R3: when true, {@link onDelivered}'s `info` carries `arrivedKeys` — the row's own
+   * `operationKeys` ∪ the user messages' keys in the history now. False/omitted: the field is not added.
    */
-  waitingKeys?: (content: string, options: OptimisticSendOptions) => readonly string[] | undefined;
+  tellArrivedKeys?: boolean;
   /**
    * Issue #4962: a resend's earlier send was found — it had arrived (in the history), it arrived in an
    * earlier session, or the server could not tell either. Told once per event; omitted, nothing is told.
@@ -475,16 +475,6 @@ interface ReconcileResult {
 }
 
 /**
- * Issue #4962: whether every one of `keys` has arrived. No keys (absent or empty) is not "every".
- */
-export function allKeysArrived(
-  keys: readonly string[] | undefined,
-  arrived: (key: string) => boolean,
-): boolean {
-  return keys !== undefined && keys.length > 0 && keys.every(arrived);
-}
-
-/**
  * Issue #4962: which rows have ended. Text, seat and time are not looked at: an older message of the same text
  * that was there before, or another seat's transcript, ends nothing. A send the server itself answered `unknown`
  * has its key on no transcript row: that row stays for the person to discard. One server row may end more than
@@ -529,31 +519,23 @@ function computeReconciliation(pending: PendingMessage[], serverMessages: ChatMe
 }
 
 /**
- * Issue #4962: what {@link UsePendingMessagesOptions.onDelivered} is told of a row that arrived — the one
- * place both calls assemble it. The arrived keys are the row's own `operationKeys` and the user messages'
- * keys in the history now. `keysMissing` is added only when the notice has keys and not all of them arrived.
+ * Issue #4962 R3: what {@link UsePendingMessagesOptions.onDelivered} is told of a row that arrived — the one
+ * place both calls assemble it. With `tellArrivedKeys`, `arrivedKeys` is the row's own `operationKeys` ∪ the
+ * user messages' keys in the history now; otherwise the field is not added.
  */
 function deliveryInfo(
   p: PendingMessage,
   liveSame: boolean,
   serverMessages: ChatMessage[],
-  waitingKeys: UsePendingMessagesOptions['waitingKeys'],
-): { liveSame: boolean; resendOf?: OptimisticResendOf; keysMissing?: boolean } {
-  const keys = waitingKeys?.(p.content, p.options);
-  let keysMissing = false;
-  if (keys !== undefined && keys.length > 0) {
-    const arrived = new Set<string>(p.operationKeys);
-    for (const m of serverMessages) {
-      if (m.role !== 'user') continue;
-      for (const key of m.operationKeys ?? []) arrived.add(key);
-    }
-    keysMissing = !allKeysArrived(keys, (key) => arrived.has(key));
+  tellArrivedKeys: boolean | undefined,
+): { liveSame: boolean; resendOf?: OptimisticResendOf; arrivedKeys?: string[] } {
+  if (!tellArrivedKeys) return { liveSame, resendOf: p.resendOf };
+  const arrived = new Set<string>(p.operationKeys);
+  for (const m of serverMessages) {
+    if (m.role !== 'user') continue;
+    for (const key of m.operationKeys ?? []) arrived.add(key);
   }
-  return {
-    liveSame,
-    resendOf: p.resendOf,
-    ...(keysMissing ? { keysMissing: true } : {}),
-  };
+  return { liveSame, resendOf: p.resendOf, arrivedKeys: [...arrived] };
 }
 
 /**
@@ -727,7 +709,7 @@ export function usePendingMessages({
   onAttachmentNotReturned,
   onOutcomeUnknown,
   onDelivered,
-  waitingKeys,
+  tellArrivedKeys,
   onResendAnswered,
 }: UsePendingMessagesOptions): UsePendingMessagesResult {
   const [pending, setPending] = useState<PendingMessage[]>([]);
@@ -771,8 +753,8 @@ export function usePendingMessages({
   onOutcomeUnknownRef.current = onOutcomeUnknown;
   const onDeliveredRef = useRef(onDelivered);
   onDeliveredRef.current = onDelivered;
-  const waitingKeysRef = useRef(waitingKeys);
-  waitingKeysRef.current = waitingKeys;
+  const tellArrivedKeysRef = useRef(tellArrivedKeys);
+  tellArrivedKeysRef.current = tellArrivedKeys;
   const onResendAnsweredRef = useRef(onResendAnswered);
   onResendAnsweredRef.current = onResendAnswered;
 
@@ -1074,7 +1056,7 @@ export function usePendingMessages({
             p,
             hasLiveSame(pendingRef.current, p.content, p.options, new Set([p.tempId])),
             serverMessagesRef.current,
-            waitingKeysRef.current,
+            tellArrivedKeysRef.current,
           ),
         );
         if (answered.replayed) void endAfterRefetch(p, record, answered.archived);
@@ -1300,7 +1282,7 @@ export function usePendingMessages({
           p,
           hasLiveSame(pending, p.content, p.options, reconciledTempIds),
           serverMessages,
-          waitingKeysRef.current,
+          tellArrivedKeysRef.current,
         ),
       );
     }

@@ -692,7 +692,7 @@ async function runX1(pre: X1Pre, road: X1Road) {
     rawStore().set(valueKey, JSON.stringify(parsed));
     await flushEffects();
     await act(async () => {
-      writeSendUnknownMark(key, { release: entry });
+      writeSendUnknownMark(key, { release: entry, known: [] });
     });
     await flushEffects();
   } else if (pre === 'fence') {
