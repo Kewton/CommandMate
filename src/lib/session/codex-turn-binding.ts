@@ -231,7 +231,9 @@ export function noteCodexTurnHook(hook: CodexHookObservation): void {
     if (isStart && conversationId !== null && isLateStart(hook, memory, conversationId)) return;
     if (conversationId !== null && memory.retired.has(conversationId)) {
       if (!isStart) {
-        if (isPrompt) memory.retired.set(conversationId, hook.at);
+        if (isPrompt && (hook.turnId === null || !memory.turns.has(hook.turnId))) {
+          memory.retired.set(conversationId, hook.at);
+        }
         return;
       }
       // Resumed. A prompt left out before this may have been the new process's: a prompt

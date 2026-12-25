@@ -11,10 +11,11 @@
  * A record without evidence moves nothing on. While a line could not be read, the answer is
  * `open` when the last turn is known to be, and otherwise `waiting` until the newest evidence
  * (the last line, U or P) is 60 s old, whatever the record looks like: what the line may have
- * been is not asked. The lines are judged in one place,
- * {@link parseCodexTurnMarks}, which hands out a table of turns and no line; two things
- * it cannot see are judged where they are: a start later than now, and a directory that
- * could not be listed.
+ * been is not asked. Of U and P only a time not later than now can be the reason to wait;
+ * the last line counts even when its time is later than now. The lines are judged in one
+ * place, {@link parseCodexTurnMarks}, which hands out a table of turns and no line; what it
+ * cannot see is judged where it is: a start, U or P later than now, a name's time that does
+ * not exist or is too far ahead, and a directory that could not be listed.
  *
  * Which file is read is decided by the time in its name, never by its
  * modification time or by a hook's `transcript_path` (a subagent's hook names the
@@ -124,6 +125,8 @@ export interface CodexTurn {
   readonly settlesBefore: number | null;
 }
 
+declare const CODEX_TURN_MARKS: unique symbol;
+
 /** What one read of a file found: turns, and no line. */
 export interface CodexTurnMarks {
   readonly turns: ReadonlyMap<string, CodexTurn>;
@@ -140,6 +143,8 @@ export interface CodexTurnMarks {
   readonly unreadable: boolean;
   /** Only the end of the file was read, and it holds a turn's content but no mark. */
   readonly contentOnlyTail: boolean;
+  /** Type-only mark: a hand-built table lacks it; a copy keeps it (Issue #4839). */
+  readonly [CODEX_TURN_MARKS]: true;
 }
 
 const MARK_KINDS: ReadonlyMap<string, TurnMark['kind']> = new Map([
@@ -329,7 +334,7 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
   };
   const open = lastEnded ? [...replaced].findLast(isOpenAfterUnread) : undefined;
   const lastLineAt = lines.reduceRight<number | null>((at, line) => at ?? writtenAt(line), null);
-  return {
+  const table: Omit<CodexTurnMarks, typeof CODEX_TURN_MARKS> = {
     turns: new Map(
       [...turns].map(([turnId, { startedAt, ended, settlesPrompt }]) => [
         turnId,
@@ -342,6 +347,7 @@ export function parseCodexTurnMarks(text: string, whole: boolean): CodexTurnMark
     unreadable,
     contentOnlyTail: !whole && read.length === 0 && lines.some(isTurnContent),
   };
+  return table as CodexTurnMarks;
 }
 
 /** An answer, and whether the file may be the wrong one: U or P is not in it, or it says nothing. */
@@ -373,9 +379,14 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
     return { reading: { ...NO_RECORD, answer: 'open' }, lookAgain: prompt !== null || inputAt !== null };
   }
 
+  // A time later than now is no evidence yet; exactly now is (Issue #4839).
+  const waitedAt = (at: number | null | undefined): number =>
+    at === null || at === undefined || at > now ? -Infinity : at;
   // With a line that could not be read nothing is known to be settled, U and P neither.
   const unsettledAt =
-    marks.unsettledFrom === null ? -Infinity : Math.max(marks.unsettledFrom, prompt?.at ?? -Infinity, inputAt ?? -Infinity);
+    marks.unsettledFrom === null
+      ? -Infinity
+      : Math.max(marks.unsettledFrom, waitedAt(prompt?.at), waitedAt(inputAt));
   const isWaitedFrom = (at: number): boolean => now - at < CODEX_TURN_PENDING_MS;
 
   const turn = marks.last === null ? undefined : marks.turns.get(marks.last);
@@ -396,7 +407,11 @@ function judge(marks: CodexTurnMarks | null, pending: CodexTurnPending, now: num
     !laterTurnEnded(prompt.at);
   // Only a turn that began after the send settles it. U does not: it may be another turn's.
   const inputLeft = inputAt !== null && !laterTurnEnded(inputAt);
-  const newest = Math.max(promptLeft ? prompt.at : -Infinity, inputLeft ? inputAt : -Infinity, unsettledAt);
+  const newest = Math.max(
+    promptLeft ? waitedAt(prompt.at) : -Infinity,
+    inputLeft ? waitedAt(inputAt) : -Infinity,
+    unsettledAt
+  );
 
   const answer: CodexTurnAnswer = !turn.ended ? 'open' : isWaitedFrom(newest) ? 'waiting' : 'no_record';
   return {
@@ -480,18 +495,36 @@ interface Candidate {
   readonly path: string;
   /** The time in the name, `yyyy-mm-ddThh-mm-ss`: sorts as it reads. */
   readonly time: string;
-  /** Not a plain `.jsonl` file: compressed, a link, a directory. */
+  /** Not a plain `.jsonl` file (compressed, a link, a directory), or its name's time does not exist or is too far ahead. */
   readonly unreadable: boolean;
 }
 
 /** A rewind writes `rollout-<time>-<id>_<another id>`. */
 const ROLLOUT_NAME = /^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-([0-9A-Za-z-]+)(?:_[0-9A-Za-z-]+)?\.jsonl(\.zst)?$/;
 
+/** A name's time is local and now is UTC, so the real span is 24 h minus the time-zone offset (at most 14 h). */
+const MAX_NAME_AHEAD_MS = 24 * 60 * 60 * 1000;
+
+/** UTC ms of a time in a file's name, or null when no such date and time exists. */
+function nameTimeMs(time: string): number | null {
+  const [year, month, day, hour, minute, second] = time.split(/[-T]/).map(Number);
+  const at = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (!Number.isFinite(at)) return null;
+  const rebuilt = new Date(at).toISOString().slice(0, 19).replace(/:/g, '-');
+  return rebuilt === time ? at : null;
+}
+
+/** A name's time that does not exist or is later than now + 24 h is unreadable. */
+function nameTimeUnreadable(time: string, now: number): boolean {
+  const at = nameTimeMs(time);
+  return at === null || at > now + MAX_NAME_AHEAD_MS;
+}
+
 /**
  * Every file of this conversation under `sessions/`. Reads directories only. Throws when
  * one cannot be listed: a newer file may be in it. One that is gone is empty.
  */
-async function listCandidates(root: string, conversationId: string): Promise<Candidate[]> {
+async function listCandidates(root: string, conversationId: string, now: number): Promise<Candidate[]> {
   const found: Candidate[] = [];
   let listed = 0;
   const walk = async (dir: string, depth: number): Promise<void> => {
@@ -509,7 +542,10 @@ async function listCandidates(root: string, conversationId: string): Promise<Can
         found.push({
           path: join(dir, entry.name),
           time: match[1],
-          unreadable: match[3] !== undefined || !entry.isFile(),
+          unreadable:
+            match[3] !== undefined ||
+            !entry.isFile() ||
+            nameTimeUnreadable(match[1], now),
         });
       } else if (entry.isDirectory() && depth < MAX_DEPTH) {
         directories.push(entry.name);
@@ -570,10 +606,15 @@ function recordOf(key: string): ConversationRecord {
   return record;
 }
 
-async function scan(record: ConversationRecord, root: string, conversationId: string): Promise<void> {
+async function scan(
+  record: ConversationRecord,
+  root: string,
+  conversationId: string,
+  now: number
+): Promise<void> {
   // Until the listing is through, no file is the one.
   record.path = null;
-  const candidates = await listCandidates(root, conversationId).catch(() => null);
+  const candidates = await listCandidates(root, conversationId, now).catch(() => null);
   if (candidates === null) return;
   const listed = new Set(candidates.map((candidate) => candidate.path));
   for (const path of record.files.keys()) if (!listed.has(path)) record.files.delete(path);
@@ -592,7 +633,7 @@ async function scan(record: ConversationRecord, root: string, conversationId: st
  * Never throws.
  *
  * @param query - The seat's conversation, U and P (`resolveCodexTurnBinding`)
- * @param options - Test seams; `codexHome` defaults to `$CODEX_HOME`, else `~/.codex`
+ * @param options - Test seams; `codexHome` defaults to `$CODEX_HOME`, else `~/.codex`; `now` is taken after U and P are copied (earlier, a later U or P would look like a future time)
  */
 export async function readCodexTurn(
   query: CodexTurnQuery,
@@ -615,7 +656,7 @@ export async function readCodexTurn(
         const due = now - record.scannedAt >= CODEX_TURN_RESCAN_MS || now < record.scannedAt;
         if (!due) return reading;
         record.scannedAt = now;
-        record.scanning = scan(record, root, conversationId).finally(() => {
+        record.scanning = scan(record, root, conversationId, now).finally(() => {
           record.scanning = null;
         });
       }
