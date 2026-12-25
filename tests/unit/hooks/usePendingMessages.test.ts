@@ -13,7 +13,7 @@ import { renderHook, act } from '@testing-library/react';
 import { usePendingMessages } from '@/hooks/usePendingMessages';
 import type { ChatMessage } from '@/types/models';
 
-function serverUserMessage(content: string, id: string, timeMs: number): ChatMessage {
+function serverUserMessage(content: string, id: string, timeMs: number, operationKeys?: string[]): ChatMessage {
   return {
     id,
     worktreeId: 'w1',
@@ -22,7 +22,18 @@ function serverUserMessage(content: string, id: string, timeMs: number): ChatMes
     timestamp: new Date(timeMs),
     messageType: 'normal',
     archived: false,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
   };
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
 }
 
 /** Let floating microtasks (the fire-and-forget send) settle. */
@@ -53,7 +64,10 @@ describe('usePendingMessages', () => {
     expect(bubble.content).toBe('hello');
     expect(bubble.role).toBe('user');
     expect(bubble.optimisticState).toBe('sending');
-    expect(sendFn).toHaveBeenCalledWith('hello', { cliToolId: 'claude' });
+    expect(sendFn).toHaveBeenCalledWith('hello', {
+      cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
   });
 
   it('reconciles the pending with the server echo without duplicating', async () => {
@@ -71,7 +85,7 @@ describe('usePendingMessages', () => {
     expect(result.current.messages).toHaveLength(1);
 
     // Server echo arrives on the next poll.
-    rerender({ serverMessages: [serverUserMessage('hello', 's1', 1000)] });
+    rerender({ serverMessages: [serverUserMessage('hello', 's1', 1000, sentKeys(sendFn, 0))] });
 
     expect(result.current.messages).toHaveLength(1);
     expect(result.current.messages[0].id).toBe('s1');
@@ -129,7 +143,7 @@ describe('usePendingMessages', () => {
     expect(result.current.messages).toHaveLength(2);
 
     // Only ONE server echo so far: exactly one pending should remain.
-    rerender({ serverMessages: [serverUserMessage('dup', 's1', 1000)] });
+    rerender({ serverMessages: [serverUserMessage('dup', 's1', 1000, sentKeys(sendFn, 0))] });
     expect(result.current.messages).toHaveLength(2);
     expect(
       result.current.messages.filter((m) => m.optimisticState === 'sending'),
@@ -138,8 +152,8 @@ describe('usePendingMessages', () => {
     // Second echo arrives: both reconciled, no pending left.
     rerender({
       serverMessages: [
-        serverUserMessage('dup', 's1', 1000),
-        serverUserMessage('dup', 's2', 2000),
+        serverUserMessage('dup', 's1', 1000, sentKeys(sendFn, 0)),
+        serverUserMessage('dup', 's2', 2000, sentKeys(sendFn, 1)),
       ],
     });
     expect(result.current.messages).toHaveLength(2);
@@ -167,7 +181,7 @@ describe('usePendingMessages', () => {
 
     // A genuinely new echo reconciles it.
     rerender({
-      serverMessages: [...initial, serverUserMessage('hello', 'new', 1500)],
+      serverMessages: [...initial, serverUserMessage('hello', 'new', 1500, sentKeys(sendFn, 0))],
     });
     expect(result.current.pending).toHaveLength(0);
     expect(result.current.messages).toHaveLength(2);

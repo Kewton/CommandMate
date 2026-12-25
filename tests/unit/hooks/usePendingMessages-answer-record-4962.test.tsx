@@ -65,8 +65,9 @@ function answerOf(result: Result): unknown {
   }
 }
 
-const message = (id: string, content = TEXT): ChatMessage => ({
+const message = (id: string, content = TEXT, operationKeys?: string[]): ChatMessage => ({
   id, worktreeId: 'w1', role: 'user', content, timestamp: new Date(Date.now()), messageType: 'normal', archived: false,
+  ...(operationKeys === undefined ? {} : { operationKeys }),
 });
 
 const tick = (ms = 1) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -81,9 +82,12 @@ function open(start: PendingConnectivity | undefined, { hold = true, ...told }: 
   const answers: Array<{ result: Result; until?: Promise<void> }> = [];
   /** The texts handed to the send, in order. */
   const sent: string[] = [];
+  /** The operation keys handed to the send, in order. */
+  const keys: Array<string | undefined> = [];
   const refetch = vi.fn(() => Promise.resolve());
-  const sendFn = async (content: string) => {
+  const sendFn = async (content: string, options?: OptimisticSendOptions) => {
     sent.push(content);
+    keys.push(options?.operationKey);
     const { result, until } = answers.shift() ?? { result: 'created' as const };
     if (until) await until;
     const answer = answerOf(result);
@@ -137,6 +141,7 @@ function open(start: PendingConnectivity | undefined, { hold = true, ...told }: 
   };
   return {
     sent,
+    keys,
     refetch,
     rerender,
     hold: hold1,
@@ -252,7 +257,8 @@ describe('[#4962] an answer in the gap before the recovery pass: never sent agai
     expect(screen.sent).toEqual([TEXT, OTHER]);
     act(() => {
       vi.advanceTimersByTime(GRACE_MS);
-      screen.rerender({ serverMessages: [message('echo-1')] });
+      const key = screen.keys[0];
+      screen.rerender({ serverMessages: [message('echo-1', TEXT, key === undefined ? undefined : [key])] });
     });
     expect(screen.sent).toEqual([TEXT, OTHER, OTHER]);
     await tick(40);
@@ -509,12 +515,12 @@ describe('[#4962] the two rules', () => {
   });
 
   const attempt = (more: Partial<PendingMessage>): PendingMessage => ({
-    tempId: 'pending-0', content: TEXT, options: TO, timestamp: new Date(0), status: 'sending', baselineUserIds: new Set(),
+    tempId: 'pending-0', content: TEXT, options: TO, timestamp: new Date(0), status: 'sending', operationKeys: [],
     queued: false, accepted: false, autoResendAttempted: false, ...more,
   });
   const EARLIER: Array<[string, Partial<PendingMessage>]> = [
     ['none', {}],
-    ['the row’s own', { unknownBefore: { timestamp: new Date(0), baselineUserIds: new Set() } }],
+    ['the row’s own', { unknownBefore: { timestamp: new Date(0) } }],
     ['the composer’s mark', { resendOf: { key: 'draft', text: TEXT, target: 'claude' } }],
   ];
   it.each(
