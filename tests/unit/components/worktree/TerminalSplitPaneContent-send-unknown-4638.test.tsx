@@ -2440,7 +2440,7 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
     await send(A);
     expect.soft(confirmRow()).not.toBeNull();
     await pressYes();
-    expect(await screen.findByTestId('session-start-brief-dialog')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId('session-start-brief-dialog')).not.toBeNull());
     expect.soft(posts).toHaveLength(0);
     storePaneValue(0, [{ text: A, target: TARGET_CLAUDE, operationKeys: [FIRST, OTHER_KEY] }], true);
     await flush();
