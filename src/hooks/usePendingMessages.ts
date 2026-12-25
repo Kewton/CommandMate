@@ -948,8 +948,8 @@ export function usePendingMessages({
           clearTimer(p.tempId);
           // Issue #4622: a row whose earlier attempt is `unknown` (a confirmed resend) keeps what it was —
           // `unknown`, with that attempt's send time — so its send's message still confirms it (and its [retry]
-          // after the gate opens has nothing left to send). An ordinary failure held is as before: `sending`,
-          // out of reconciliation.
+          // after the gate opens has nothing left to send). An ordinary failure held is `sending`: only its own
+          // keys or message id end it, never the first send's key.
           if (previous?.status === 'unknown') {
             setPending((prev) =>
               prev.map((cur) => (cur.tempId === p.tempId ? { ...previous, gateHeld: true } : cur)),
@@ -989,7 +989,7 @@ export function usePendingMessages({
             const marked: PendingMessage = {
               ...cur,
               ...(answered.messageId !== undefined ? { serverMessageId: answered.messageId } : {}),
-              keyMayHaveArrived: p.keyMayHaveArrived,
+              keyMayHaveArrived: true,
               ownMayHaveArrived: true,
             };
             return !cur.accepted || cur.awaitingResponse
