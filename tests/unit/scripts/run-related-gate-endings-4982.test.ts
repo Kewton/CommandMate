@@ -228,7 +228,7 @@ function fakeNodeSource(ending: Ending): string {
     `    return 0;`,
     `  }`,
     `};`,
-    `// Waits for exitAfterFlush to set process.exitCode; does not count microtask turns.`,
+    `// Waits, for at most 1000 microtask turns, until exitAfterFlush has set process.exitCode: from the trigger to the decision there are only microtasks. If that changes, no mark is written and the row fails.`,
     `const afterDecided = async () => {`,
     `  for (let i = 0; i < 1000 && process.exitCode === undefined; i++) await null;`,
     `  if (process.exitCode === undefined) return; // no mark: the test says it missed its target`,
