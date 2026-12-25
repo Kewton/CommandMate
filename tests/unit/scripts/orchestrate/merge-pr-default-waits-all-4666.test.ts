@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach } from 'vitest';
+import { afterEach, expect } from 'vitest';
 import { defineTableTest, type TableRow } from '@tests/helpers/table-test';
 import { appendRecord, readRecords } from '../../../../scripts/orchestrate/run-log.mjs';
 import { main, mergeOne } from '../../../../scripts/orchestrate/merge-pr.mjs';

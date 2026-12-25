@@ -116,7 +116,7 @@ function inputWith(
   overrides: {
     diff?: { status: number; stdout: string } | null;
     failed?: Array<{ name?: string; link?: string | null }>;
-    runs?: Record<string, unknown>;
+    runs?: Parameters<typeof judgeRerun>[0]['runs'];
   } = {}
 ) {
   return {
@@ -752,9 +752,9 @@ const I9_LABELS: Record<string, string> = {
 
 function i9Input(id: string) {
   const job = E3_JOB();
-  const withRunInfo = (info: unknown) =>
+  const withRunInfo = (info: Raw) =>
     inputWith({ runs: { [RUN]: { info, jobs: raw({ total_count: 1, jobs: [job] }) } } });
-  const withJobs = (jobsRead: unknown) =>
+  const withJobs = (jobsRead: Raw) =>
     inputWith({ runs: { [RUN]: { info: raw(metaOf()), jobs: jobsRead } } });
   switch (id) {
     case 'ok':
