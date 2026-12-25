@@ -1040,7 +1040,7 @@ PR を出す前に、次も確かめる:
 PR の作成とマージは、次の 2 本のスクリプトを呼ぶ（#3477）。ワーカーに `/create-pr` を送る流れは使わない。止まる条件と run の記録を持たないためである。
 
 - `scripts/orchestrate/publish-pr.mjs`（6-1）: push・module-reference の断片の控え（`runs/$DATE/module-reference-<N>[-<item>].md`）・PR の作成。記録の `pr` 段
-- `scripts/orchestrate/merge-pr.mjs`（6-2・6-3）: develop が進んでいれば試しのマージ・CI の待ち（落ちたジョブは HEAD ごとに 1 回だけ再実行）・
+- `scripts/orchestrate/merge-pr.mjs`（6-2・6-3）: develop が進んでいれば試しのマージ・CI の待ち（準備の段だけの赤は HEAD ごとに 1 回再実行）・
   squash でマージ・Issue のクローズ（`--close -` なら閉じない。1 本の Issue を複数の PR に分けたときの途中の PR など）。記録の `ci`・`merge` 段
 
 **止まる条件。** どちらも、run の記録に作業の HEAD の `verify=ok`・`review=ok`・`findings=ok` と、**公開する HEAD**（push する・マージする HEAD）の `precheck=ok` が無ければ、何も公開せずに止まり、欠けたものを出す（exit 1）。**5-2b の対象でない Issue は `review` 段に `skip` を記録しておく**。衝突の印が追跡ファイルにある・`changelog.d/<N>.md` がコミットに無い・module-reference の断片が無いときも止まる（6-4）。
@@ -1143,7 +1143,7 @@ CHANGELOG の断片は Issue ごとの別ファイル（`changelog.d/<N>.md`）�
 
 根拠: docs/orchestrate/ci-merge.md#6-3-fail-を見落とした実例
 
-`merge-pr.mjs`（`--queue` は entry ごと）がこの判定を行う（落ちたジョブは HEAD ごとに 1 回だけ `gh run rerun --failed` で再実行し、それでも落ちればマージしない）。
+`merge-pr.mjs`（`--queue` は entry ごと）がこの判定を行う（準備の段だけの赤は HEAD ごとに 1 回 `gh run rerun --failed` で再実行し、ほかの赤はマージしない）。
 
 既存の揺れは 2 回目で再実行をやめ担当を決める（根拠: docs/orchestrate/ci-merge.md#6-3-既存の揺れが再発したときの担当）。
 `pending` の扱いは 6-2 に従う: **`pending` のチェックはマージしない（決着まで待つ）**。
