@@ -1,14 +1,16 @@
 /**
  * Issue #4839 (PR-2b-1, before the readers) — the fixes to make before any reader
- * imports `turn-record`: B (U/P times ahead of now), C (a marks table only
- * `parseCodexTurnMarks` can make), D (a time in a file name that does not exist or
- * is too far ahead).
+ * imports `turn-record`: B (U/P times ahead of now), C (a hand-built marks table
+ * rejected by tsc), D (a time in a file name that does not exist or is too far
+ * ahead) and E (a copy prompt of a retired conversation does not move its
+ * retirement time).
  *
  * The B and D tables register through `defineTableTest`; each row's name ends in
  * 先に赤 (red before the fix) or 対照 (a control, green before and after). C is
- * judged by `tsc` alone: vitest does not type-check, so the C test stays green in
- * vitest both before and after the fix and the `@ts-expect-error` line is what
- * turns red before it.
+ * judged by `tsc` alone: a hand-built table is rejected while a copy is allowed,
+ * and vitest does not type-check, so the C test stays green in vitest both before
+ * and after the fix and the `@ts-expect-error` line is what turns red before it.
+ * E enters through the hook receiver.
  *
  * @vitest-environment node
  */
@@ -17,7 +19,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { isDeepStrictEqual } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   judgeCodexTurn,
   parseCodexTurnMarks,
@@ -25,6 +27,13 @@ import {
   resetCodexTurnRecords,
   type CodexTurnQuery,
 } from '@/lib/hooks/sources/codex/turn-record';
+import {
+  beginCodexTurnSeat,
+  noteCodexTurnHook,
+  resetCodexTurnBindings,
+  resolveCodexTurnBinding,
+} from '@/lib/session/codex-turn-binding';
+import { setBoundaryDatabaseForTest } from '@/lib/session/session-boundary';
 import {
   buildTable,
   createVitestRegister,
@@ -41,9 +50,11 @@ import {
   B_RECORD_VALUES,
   codexTurnOracle,
   dCodexTurnOracle,
+  D_INVALID_READING,
   D_NAMES,
   D_NAME_VALUES,
   D_NOW,
+  D_OPEN_READING,
   D_OLD_FILE_READING,
   D_OLD_LABELS,
   D_OLD_VALUES,
@@ -255,9 +266,9 @@ describe('[#4839 B K4][対照] the fix changes only waiting → no_record, and n
 // C: the marks table cannot be hand-built (tsc only)
 // ---------------------------------------------------------------------------
 
-describe('[#4839 C] only parseCodexTurnMarks can make a marks table (K5)', () => {
+describe('[#4839 C] tsc rejects a hand-built marks table (K5)', () => {
   it('[#4839 C][先に赤] a hand-built marks table is rejected by tsc (vitest does not type-check)', () => {
-    const handBuilt = {
+    const handBuilt: Omit<ReturnType<typeof parseCodexTurnMarks>, symbol> = {
       turns: new Map<
         string,
         { startedAt: number | null; ended: boolean; settlesPrompt: boolean; settlesBefore: number | null }
@@ -298,6 +309,18 @@ function writeRollout(
   text: string
 ): void {
   writeFileSync(rolloutPath(home, time, conversationId), text);
+}
+
+/** A temporary codex home, with the record cache reset before and after. */
+async function withTempHome<T>(run: (home: string) => Promise<T>): Promise<T> {
+  const home = mkdtempSync(join(tmpdir(), 'cm4839-before-'));
+  try {
+    resetCodexTurnRecords();
+    return await run(home);
+  } finally {
+    resetCodexTurnRecords();
+    rmSync(home, { recursive: true, force: true });
+  }
 }
 
 /** The newer file (if usable) holds an open turn B; the older one holds a closed A. */
@@ -391,5 +414,328 @@ describe('[#4839 D] a rejected name does not block the older file forever', () =
       resetCodexTurnRecords();
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B-look / B-old / B-seen
+// ---------------------------------------------------------------------------
+
+const B_LOOK_CONV = 'conv-blook-4839';
+
+describe('[#4839 B-look] a future U or P still makes the file looked for again', () => {
+  it('[#4839 B-look][対照] 先の U でも新しいファイルを探し直す', async () => {
+    await withTempHome(async (home) => {
+      writeRollout(
+        home,
+        '2027-01-01T10-00-00',
+        B_LOOK_CONV,
+        asText([
+          startLine('A', NOW - 300_000, NOW - 300_000),
+          endLine('A', NOW - 200_000),
+        ])
+      );
+      const query: CodexTurnQuery = {
+        conversationId: B_LOOK_CONV,
+        prompt: { turnId: 'B', at: NOW + 3_600_000 },
+        inputAt: null,
+      };
+      await readCodexTurn(query, { codexHome: home, now: NOW });
+      writeRollout(
+        home,
+        '2027-01-01T11-00-00',
+        B_LOOK_CONV,
+        asText([startLine('B', NOW - 1_000, NOW - 1_000)])
+      );
+      expect(await readCodexTurn(query, { codexHome: home, now: NOW + 5_000 })).toEqual({
+        answer: 'open',
+        turnId: 'B',
+        startedAt: NOW - 1_000,
+      });
+    });
+  });
+
+  it('[#4839 B-look][対照] 先の P でも新しいファイルを探し直す', async () => {
+    await withTempHome(async (home) => {
+      writeRollout(
+        home,
+        '2027-01-01T10-00-00',
+        B_LOOK_CONV,
+        asText([
+          startLine('A', NOW - 300_000, NOW - 300_000),
+          endLine('A', NOW - 200_000),
+        ])
+      );
+      const query: CodexTurnQuery = {
+        conversationId: B_LOOK_CONV,
+        prompt: null,
+        inputAt: NOW + 3_600_000,
+      };
+      await readCodexTurn(query, { codexHome: home, now: NOW });
+      writeRollout(
+        home,
+        '2027-01-01T11-00-00',
+        B_LOOK_CONV,
+        asText([startLine('B', NOW - 1_000, NOW - 1_000)])
+      );
+      expect(await readCodexTurn(query, { codexHome: home, now: NOW + 5_000 })).toEqual({
+        answer: 'open',
+        turnId: 'B',
+        startedAt: NOW - 1_000,
+      });
+    });
+  });
+
+  it('[#4839 B-look][対照] turnId の無い先の U は、記録を使わない', () => {
+    const marks = parseCodexTurnMarks(
+      asText([startLine('A', NOW - 300_000, NOW - 300_000)]),
+      true
+    );
+    expect(
+      judgeCodexTurn(
+        marks,
+        { prompt: { turnId: null, at: NOW + 3_600_000 }, inputAt: null },
+        NOW
+      )
+    ).toEqual(D_INVALID_READING);
+  });
+});
+
+describe('[#4839 B-old] a future U or P is no basis when the newest line is old', () => {
+  const marks = () =>
+    parseCodexTurnMarks(
+      asText([
+        startLine('A', NOW - 300_000, NOW - 300_000),
+        endLine('A', NOW - 200_000),
+        CUT_RAW,
+        contentLine(NOW - 120_000),
+      ]),
+      true
+    );
+
+  it('[#4839 B-old][先に赤] 読めない行が在り最後の行が 120 秒前: 先の U だけ', () => {
+    expect(
+      judgeCodexTurn(
+        marks(),
+        { prompt: { turnId: 'B', at: NOW + 3_600_000 }, inputAt: null },
+        NOW
+      )
+    ).toEqual(D_INVALID_READING);
+  });
+
+  it('[#4839 B-old][先に赤] 読めない行が在り最後の行が 120 秒前: 先の P だけ', () => {
+    expect(
+      judgeCodexTurn(marks(), { prompt: null, inputAt: NOW + 3_600_000 }, NOW)
+    ).toEqual(D_INVALID_READING);
+  });
+});
+
+describe('[#4839 B-seen] a future U of a turn that ended in the record', () => {
+  it('[#4839 B-seen][対照] 記録に在る終わったターンの U が先', () => {
+    const marks = parseCodexTurnMarks(
+      asText([
+        startLine('A', NOW - 300_000, NOW - 300_000),
+        endLine('A', NOW - 200_000),
+      ]),
+      true
+    );
+    expect(
+      judgeCodexTurn(
+        marks,
+        { prompt: { turnId: 'A', at: NOW + 3_600_000 }, inputAt: null },
+        NOW
+      )
+    ).toEqual(D_INVALID_READING);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D-tz / D-back
+// ---------------------------------------------------------------------------
+
+describe('[#4839 D-tz] the name time is read in UTC, not the local zone', () => {
+  it('[#4839 D-tz][対照] 東京のふつうの名前', async () => {
+    try {
+      process.env.TZ = 'Asia/Tokyo';
+      expect(new Date(D_NOW).getTimezoneOffset()).toBe(-540);
+      await withTempHome(async (home) => {
+        writeRollout(home, '2027-03-02T08-00-00', D_CONV, D_OPEN_B);
+        const query: CodexTurnQuery = { conversationId: D_CONV, prompt: null, inputAt: null };
+        expect(await readCodexTurn(query, { codexHome: home, now: D_NOW })).toEqual(
+          D_OPEN_READING
+        );
+      });
+    } finally {
+      process.env.TZ = 'UTC';
+    }
+  });
+
+  it('[#4839 D-tz][対照] ニューヨークの夏時間で飛ぶ時刻', async () => {
+    const nyNow = Date.parse('2027-03-15T00:00:00Z');
+    try {
+      process.env.TZ = 'America/New_York';
+      expect(new Date('2027-03-14T12:00:00Z').getTimezoneOffset()).toBe(240);
+      await withTempHome(async (home) => {
+        writeRollout(
+          home,
+          '2027-03-14T02-30-00',
+          D_CONV,
+          asText([startLine('B', nyNow - 1_000, nyNow - 1_000)])
+        );
+        const query: CodexTurnQuery = { conversationId: D_CONV, prompt: null, inputAt: null };
+        expect(await readCodexTurn(query, { codexHome: home, now: nyNow })).toEqual({
+          answer: 'open',
+          turnId: 'B',
+          startedAt: nyNow - 1_000,
+        });
+      });
+    } finally {
+      process.env.TZ = 'UTC';
+    }
+  });
+});
+
+describe('[#4839 D-back] a clock that went back does not return to the older file', () => {
+  it('[#4839 D-back][先に赤] 選んだ後に時計が 48 時間戻り、また進む', async () => {
+    await withTempHome(async (home) => {
+      writeRollout(
+        home,
+        D_OLD_TIME,
+        D_CONV,
+        asText([startLine('A', D_NOW - 72 * 60 * 60 * 1000, D_NOW - 72 * 60 * 60 * 1000)])
+      );
+      writeRollout(home, D_NAMES.normal.time, D_CONV, D_OPEN_B);
+      const query: CodexTurnQuery = {
+        conversationId: D_CONV,
+        prompt: { turnId: 'C', at: D_NOW - 2_000 },
+        inputAt: null,
+      };
+      expect(await readCodexTurn(query, { codexHome: home, now: D_NOW })).toEqual(
+        D_OPEN_READING
+      );
+      expect(
+        await readCodexTurn(query, { codexHome: home, now: D_NOW - 48 * 60 * 60 * 1000 })
+      ).toEqual(D_INVALID_READING);
+      expect(await readCodexTurn(query, { codexHome: home, now: D_NOW })).toEqual(
+        D_OPEN_READING
+      );
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E: a copy prompt of a retired conversation does not move its retirement time
+// ---------------------------------------------------------------------------
+
+describe('[#4839 E] a copy prompt of a retired conversation leaves its time alone (K7)', () => {
+  const seat = { worktreeId: 'wt-alpha' };
+
+  beforeEach(() => {
+    resetCodexTurnBindings();
+    setBoundaryDatabaseForTest(null);
+  });
+
+  afterEach(() => {
+    resetCodexTurnBindings();
+    setBoundaryDatabaseForTest(undefined);
+  });
+
+  function note(
+    event: string,
+    fields: {
+      sessionId?: string | null;
+      turnId?: string | null;
+      detail?: string | null;
+      duplicate?: boolean;
+      at: number;
+    }
+  ): void {
+    noteCodexTurnHook({
+      worktreeId: seat.worktreeId,
+      cliToolId: 'codex',
+      instanceId: 'codex',
+      identified: true,
+      event,
+      detail: fields.detail ?? null,
+      sessionId: fields.sessionId ?? null,
+      turnId: fields.turnId ?? null,
+      fromSubagent: false,
+      duplicate: fields.duplicate ?? false,
+      at: fields.at,
+    });
+  }
+
+  function setup(): void {
+    note('user_prompt_submit', { sessionId: 'c1', turnId: 't1', at: 1_000 });
+    beginCodexTurnSeat({ worktreeId: seat.worktreeId, cliToolId: 'codex' });
+  }
+
+  function resume() {
+    note('session_start', { sessionId: 'c1', detail: 'resume', at: 7_000 });
+    return resolveCodexTurnBinding({ worktreeId: seat.worktreeId });
+  }
+
+  it('[#4839 E][先に赤] 写しの U → 再開: 退役の時刻は動かない', () => {
+    setup();
+    note('user_prompt_submit', {
+      sessionId: 'c1',
+      turnId: 't1',
+      duplicate: true,
+      at: 5_000,
+    });
+    expect(resume()).toEqual({
+      conversationId: 'c1',
+      launchedAt: null,
+      prompt: null,
+      stop: null,
+      inputAt: null,
+    });
+  });
+
+  it('[#4839 E][対照] 初めての U → 再開: 今と同じに退役の時刻を持つ', () => {
+    setup();
+    note('user_prompt_submit', { sessionId: 'c1', turnId: 't2', at: 5_000 });
+    expect(resume()).toEqual({
+      conversationId: 'c1',
+      launchedAt: null,
+      prompt: { turnId: null, at: 5_000 },
+      stop: null,
+      inputAt: null,
+    });
+  });
+
+  it('[#4839 E][対照] id の無い U → 再開: 今と同じに退役の時刻を持つ', () => {
+    setup();
+    note('user_prompt_submit', { sessionId: 'c1', turnId: null, at: 5_000 });
+    expect(resume()).toEqual({
+      conversationId: 'c1',
+      launchedAt: null,
+      prompt: { turnId: null, at: 5_000 },
+      stop: null,
+      inputAt: null,
+    });
+  });
+
+  it('[#4839 E][先に赤] 写しを 2 回 → 再開: 退役の時刻は動かない', () => {
+    setup();
+    note('user_prompt_submit', {
+      sessionId: 'c1',
+      turnId: 't1',
+      duplicate: true,
+      at: 5_000,
+    });
+    note('user_prompt_submit', {
+      sessionId: 'c1',
+      turnId: 't1',
+      duplicate: true,
+      at: 6_000,
+    });
+    expect(resume()).toEqual({
+      conversationId: 'c1',
+      launchedAt: null,
+      prompt: null,
+      stop: null,
+      inputAt: null,
+    });
   });
 });
