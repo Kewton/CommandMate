@@ -484,6 +484,58 @@ describe('[#4962 T6] confirming resend × arrived', () => {
   });
 });
 
+describe('[#4962 T6b] confirming resend × arrived, Enter again while the question is up', () => {
+  it('T6b Enter again while the question is up: the question stays up and nothing is sent (POST 0); [Send again] sends once', async () => {
+    const pair = arrangeStandard('confirming');
+    expect.soft(confirmRow(pair.b)).not.toBeNull();
+    expect.soft(posts().length).toBe(0);
+    writeMark('a', { release: paneEntry(A, T1, A_KEYS), known: A_KEYS });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(confirmRow(pair.b)).not.toBeNull();
+    expect.soft([...shown(pair.b)].sort()).toEqual([A, B].sort());
+    enterKey(pair.b);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(confirmRow(pair.b)).not.toBeNull();
+    expect.soft(textarea(pair.b).value).toBe(A);
+    expect.soft(pressYes(pair.b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(1);
+    expect.soft(posts()[0]?.content).toBe(A);
+  });
+});
+
+describe('[#4962 T6c] confirming resend × awaited mark removed by tab 1, Enter again and [Do not send]', () => {
+  it('T6c awaited mark removed while confirming: the question and notice stay; Enter sends nothing (POST 0); [Do not send] clears the notice', async () => {
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(confirmRow(b)).not.toBeNull();
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(posts().length).toBe(0);
+    writeMark('a', { set: null });
+    const delivered = await ledger.deliver();
+    expect.soft(delivered.delivered).toBeGreaterThan(0);
+    expect.soft(confirmRow(b)).not.toBeNull();
+    expect.soft(notice(b)).not.toBeNull();
+    enterKey(b);
+    await settle('b', 80);
+    expect.soft(posts().length).toBe(0);
+    expect.soft(confirmRow(b)).not.toBeNull();
+    expect.soft(textarea(b).value).toBe(A);
+    expect.soft(pressNo(b)).toBe(true);
+    await settle('b', 80);
+    expect.soft(confirmRow(b)).toBeNull();
+    expect.soft(notice(b)).toBeNull();
+    expect.soft(readDraft(K).sendEntries).toEqual([]);
+  });
+});
+
 describe('[#4962 T7] negative controls: a text without its own shown notice sends without asking', () => {
   it('T7 only another text B is shown, and E is neither stored nor shown: Enter sends without asking (1 POST)', async () => {
     seedPane(B, T1, [KEY_B]);
