@@ -414,7 +414,7 @@ node scripts/orchestrate/merge-train.mjs --run-dir "workspace/orchestration/runs
 
 1 つでも欠けるか読めなければ送らず、`ci fail` を 1 行（`failed=` と `no-rerun=<condition>:<reason>`）記録して exit 1。送る直前にも run ごとに attempt を読み直し、1 でなければ（読めなければ）送らない。`already running` で拒まれたら、送っていないものとして判定を捨て、次の見る回で最初から読み直す。
 
-止まったときは stderr に止まった条件・落ちた job と段の名前・手で流すコマンド（`gh run rerun <id> --failed --repo <repo>`）を出し、`pr merge` は 0。赤のチェックの link から run の番号が読めないとき（`no-rerun=checks:link`）は、流すコマンドを出せない。`run:attempt` で止まったときの job と段の名前は 1 回目の実行の物で（`failed jobs of attempt 1 (the red now may differ):`）、今の赤と違いうる。段がコードの赤（`stage:step-name`）のときは、手で流すコマンドの前に `a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, ` と出し、流し直しではなく直す事を先に勧める。人かリーダーがそのコマンドで流し直すか、落ちた段がコードの赤なら直してワーカーに再指示する。`--queue` では、この exit 1 で列の全体が止まる（後ろの entry は流れない）。
+止まったときは stderr に止まった条件・落ちた job と段の名前・手で流すコマンド（`gh run rerun <id> --failed --repo <repo>`）を出し、`pr merge` は 0。赤のチェックの link から run の番号が読めないとき（`no-rerun=checks:link`）は、流すコマンドを出せない。流し直した後にまた落ちて止まるとき（`after-rerun`）は、落ちた job と段の名前・流すコマンドを出さない。`run:attempt` で止まったときの job と段の名前は 1 回目の実行の物で（`failed jobs of attempt 1 (the red now may differ):`）、今の赤と違いうる。段がコードの赤（`stage:step-name`）のときは、手で流すコマンドの前に `a red of the code is fixed, not re-run; only when the environment is confirmed as the cause, ` と出し、流し直しではなく直す事を先に勧める。人かリーダーがそのコマンドで流し直すか、落ちた段がコードの赤なら直してワーカーに再指示する。`--queue` では、この exit 1 で列の全体が止まる（後ろの entry は流れない）。
 
 - **待機の期限**: `--ci-timeout`（別の上限は設けない）。超えたら exit 124 で、`waiting for run <id> to finish before re-running it` と出す
 - **develop が進んだとき**: 見るたびの確認（「6-2 CI 待ちの間に develop が動いたとき」）で exit 4。確かめた時に進んでいれば送らない。確かめた後の読みの間に進んだ時は 1 回送りうるが、次に見た時に exit 4 で止まり、マージはしない
