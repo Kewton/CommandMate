@@ -1569,7 +1569,7 @@ describe('[#4962 P35] a text-only save with the same notices does not redraw tab
     seedStandard();
     let renders = 0;
     const a = mountTab('a', I1);
-    const b = mountTab('b', I1, { onRender: () => { renders += 1; } });
+    mountTab('b', I1, { onRender: () => { renders += 1; } });
     await settle('b', 20);
     typeText(a, OTHER);
     ledger.as('a', () => act(() => { ledger.fireSaves('a'); }));
