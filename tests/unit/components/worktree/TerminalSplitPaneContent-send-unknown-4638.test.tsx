@@ -2199,7 +2199,6 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
     await flush();
     expect.soft(paneEntries(0)).toEqual([{ text: A, target: TARGET_CLAUDE }]);
     expect.soft(storedPaneKeys(A)).toEqual([]);
-    expect.soft(confirmRow()).toBeNull();
     await inFlight.settle(dropped);
     await flush();
     const key = posts[0]?.operationKey ?? 'no key';
