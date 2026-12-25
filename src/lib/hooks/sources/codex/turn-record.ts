@@ -11,10 +11,11 @@
  * A record without evidence moves nothing on. While a line could not be read, the answer is
  * `open` when the last turn is known to be, and otherwise `waiting` until the newest evidence
  * (the last line, U or P) is 60 s old, whatever the record looks like: what the line may have
- * been is not asked. The lines are judged in one place,
- * {@link parseCodexTurnMarks}, which hands out a table of turns and no line; two things
- * it cannot see are judged where they are: a start later than now, and a directory that
- * could not be listed.
+ * been is not asked. Of U and P only a time not later than now can be the reason to wait;
+ * the last line counts even when its time is later than now. The lines are judged in one
+ * place, {@link parseCodexTurnMarks}, which hands out a table of turns and no line; what it
+ * cannot see is judged where it is: a start, U or P later than now, a name's time that does
+ * not exist or is too far ahead, and a directory that could not be listed.
  *
  * Which file is read is decided by the time in its name, never by its
  * modification time or by a hook's `transcript_path` (a subagent's hook names the
@@ -142,7 +143,7 @@ export interface CodexTurnMarks {
   readonly unreadable: boolean;
   /** Only the end of the file was read, and it holds a turn's content but no mark. */
   readonly contentOnlyTail: boolean;
-  /** Type-only mark: only {@link parseCodexTurnMarks} makes one (Issue #4839). */
+  /** Type-only mark: a hand-built table lacks it; a copy keeps it (Issue #4839). */
   readonly [CODEX_TURN_MARKS]: true;
 }
 
@@ -501,7 +502,7 @@ interface Candidate {
 /** A rewind writes `rollout-<time>-<id>_<another id>`. */
 const ROLLOUT_NAME = /^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-([0-9A-Za-z-]+)(?:_[0-9A-Za-z-]+)?\.jsonl(\.zst)?$/;
 
-/** The name is the codex machine's local time (time zones differ by up to 14 h); allow 24 h ahead. */
+/** A name's time is local and now is UTC, so the real span is 24 h minus the time-zone offset (at most 14 h). */
 const MAX_NAME_AHEAD_MS = 24 * 60 * 60 * 1000;
 
 /** UTC ms of a time in a file's name, or null when no such date and time exists. */
@@ -632,7 +633,7 @@ async function scan(
  * Never throws.
  *
  * @param query - The seat's conversation, U and P (`resolveCodexTurnBinding`)
- * @param options - Test seams; `codexHome` defaults to `$CODEX_HOME`, else `~/.codex`
+ * @param options - Test seams; `codexHome` defaults to `$CODEX_HOME`, else `~/.codex`; `now` is taken after U and P are copied (earlier, a later U or P would look like a future time)
  */
 export async function readCodexTurn(
   query: CodexTurnQuery,
