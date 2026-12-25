@@ -22,7 +22,7 @@ const MAX_GLOB_FILES = 40;
 const TEXT_BYTES_LIMIT = 1024 * 1024;
 
 const NOT_SHOWN =
-  'フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、上の比べの形でない大きさの上限は、ここに出ない。0 件は『無い』ではない';
+  'フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、toBeLessThan・toBeLessThanOrEqual でも bytes・size・byteLength(…) と 4 桁以上の数の比べでもない大きさの上限（byteLength の括弧の中に括弧が在る物を含む）は、ここに出ない。0 件は『無い』ではない';
 const NOT_FOUND = '見つからなかった（無い事の証拠ではない）';
 
 const isExcludedPath = (rel) =>

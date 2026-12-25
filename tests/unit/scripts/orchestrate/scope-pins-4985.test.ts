@@ -628,7 +628,7 @@ describe('S8: five forms that cannot be seen', () => {
       'import だけの試験',
       '根の印が無く相対のパスで読む試験',
       '正規表現や 12 字より短い字だけで固定する試験',
-      '上の比べの形でない大きさの上限',
+      'toBeLessThan・toBeLessThanOrEqual でも bytes・size・byteLength(…) と 4 桁以上の数の比べでもない大きさの上限（byteLength の括弧の中に括弧が在る物を含む）',
     ]) {
       expect(lines[lines.length - 1]).toContain(form);
     }
@@ -1272,20 +1272,25 @@ describe('S16: 子の node・大きい試験・template の ${…}（レビュ�
     expect(lines).toEqual([`contract: pins: #${ISSUE}: 調べていない: ${reason}`]);
   }
 
-  const CHILD_FAILURES: Array<[string, string, string]> = [
-    ['時間切れ', 'setInterval(() => {}, 1000);\n', '時間切れ'],
-    ['signal (process.abort)', 'process.abort();\n', 'signal SIGABRT'],
-    ['exit 3', 'process.exit(3);\n', '終了コード 3'],
-    ['JSON でない字', "process.stdout.write('not json');\n", '出力が JSON ではない'],
-    ['4 MB 超', "process.stdout.write('x'.repeat(5 * 1024 * 1024));\n", '出力が大きい'],
-    ['頭の違う行', "process.stdout.write(JSON.stringify(['contract: pins: #9999: wrong']));\n", '行の頭が違う'],
-    ['字の配列でない', "process.stdout.write(JSON.stringify(['ok', 1]));\n", '出力が字の配列ではない'],
+  const CHILD_FAILURES: Array<[string, string, string, number]> = [
+    ['時間切れ', 'setInterval(() => {}, 1000);\n', '時間切れ', 250],
+    ['signal (process.abort)', 'process.abort();\n', 'signal SIGABRT', 10_000],
+    ['exit 3', 'process.exit(3);\n', '終了コード 3', 10_000],
+    ['JSON でない字', "process.stdout.write('not json');\n", '出力が JSON ではない', 10_000],
+    ['4 MB 超', "process.stdout.write('x'.repeat(5 * 1024 * 1024));\n", '出力が大きい', 10_000],
+    ['頭の違う行', "process.stdout.write(JSON.stringify(['contract: pins: #9999: wrong']));\n", '行の頭が違う', 10_000],
+    ['字の配列でない', "process.stdout.write(JSON.stringify(['ok', 1]));\n", '出力が字の配列ではない', 10_000],
   ];
 
-  for (const [label, source, reason] of CHILD_FAILURES) {
-    it(`S16: 子の失敗 ${label} -> 調べていない 1 行`, () => {
-      expectNotInspected(runFake(source, 250), reason);
-    });
+  for (const [label, source, reason, timeoutMs] of CHILD_FAILURES) {
+    const check = () => {
+      expectNotInspected(runFake(source, timeoutMs), reason);
+    };
+    if (timeoutMs === 250) {
+      it(`S16: 子の失敗 ${label} -> 調べていない 1 行`, check);
+    } else {
+      it(`S16: 子の失敗 ${label} -> 調べていない 1 行`, check, 30_000);
+    }
   }
 
   it('S16: 子の node には --max-old-space-size=512 が渡る（process.execArgv）', () => {

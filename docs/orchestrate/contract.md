@@ -374,13 +374,13 @@ table:
 行の印と読む順（上から最初に当たった印だけに数える）:
 
 1. `[sha]` — 試験がファイルの今の中身の sha256 を持つ。期待の更新が要る。
-2. `[size]` — 試験がパスと `process.cwd()` / `__dirname` / `import.meta`、`.size` / `byteLength`、`toBeLessThan` / `toBeLessThanOrEqual` と上限の数を持つ。`bytes`・`size`（`x.bytes`・`x.size` も）・`byteLength(…)` を `<`・`<=`・`>`・`>=` で 4 桁以上の数か同じ試験の `const 名前 = 数`（大文字）と比べる形も見る。上限には比べた相手の数だけを使い、`toBeLessThan` / `toBeLessThanOrEqual` の道は今のまま。出す数は上限 − 今の bytes。残りを goal に書いた上限と比べる。試験が `toBeLessThan` か `toBeLessThanOrEqual` かで残りが 1 byte 違い得る。
+2. `[size]` — 試験がパスと `process.cwd()` / `__dirname` / `import.meta`、`.size` / `byteLength`、`toBeLessThan` / `toBeLessThanOrEqual` と上限の数を持つ。`bytes`・`size`（`x.bytes`・`x.size` も）・`byteLength(…)` を `<`・`<=`・`>`・`>=` で 4 桁以上の数か同じ試験の `const 名前 = 数`（大文字）と比べる形も見る。上限には比べた相手の数だけを使い、`toBeLessThan` / `toBeLessThanOrEqual` の道は今のまま。ただし `byteLength(…)` は括弧の中に括弧が在る形（例 `Buffer.byteLength(fs.readFileSync(f)) <= 108000`）には当たらない。出す数は上限 − 今の bytes。残りを goal に書いた上限と比べる。試験が `toBeLessThan` か `toBeLessThanOrEqual` かで残りが 1 byte 違い得る。
 3. `[text]` — 試験がパスの名前と 12 字以上の 1 行の文字列を持つ。名前を見て、変える字を固定しているなら、その試験を scope か goal に入れる。
 4. 名前だけ — パスの名前だけを持つ。数だけ出す。
 
 試験のパスが scope に当たるか、ファイル名が goal の字に在るときは「言及あり」として `[sha]`・`[text]` に出さない（数だけ言う）。`[size]` は言及があっても出る（`（言及あり）`）。
 
-拾えない形は出力の最後の行にいつも出る 8 つ: フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、上の比べの形でない大きさの上限。0 件は「無い」ではない。「名前だけ」は数に入るだけで安全という意味ではない。`.github/workflows` の全部をまとめた sha を固定する試験（#4973）は出ない例。
+拾えない形は出力の最後の行にいつも出る 8 つ: フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、toBeLessThan・toBeLessThanOrEqual でも bytes・size・byteLength(…) と 4 桁以上の数の比べでもない大きさの上限（byteLength の括弧の中に括弧が在る物を含む）。0 件は「無い」ではない。「名前だけ」は数に入るだけで安全という意味ではない。`.github/workflows` の全部をまとめた sha を固定する試験（#4973）は出ない例。
 
 誤って当たる形: `path.join(DOCS_DIR, 'CLAUDE.md')` のように変数を挟むと、変数の指す先が字では分からないので直下の `CLAUDE.md` に当たる。一時の木に同じ名前のファイルを書くだけの試験も `[text]` に出る。
 
