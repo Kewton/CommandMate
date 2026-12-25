@@ -15,7 +15,7 @@ import { parse } from 'yaml';
 import { appendRecord, readRecords, summarize } from '../../../../scripts/orchestrate/run-log.mjs';
 import { LAST_REQUIRED_CHECKS, judgeChecks, judgedByUnitRelated, main, parseArgs, runIdsOf, squashSubject, validate } from '../../../../scripts/orchestrate/merge-pr.mjs';
 import { workHeads } from '../../../../scripts/orchestrate/pr-common.mjs';
-import { DEVELOP, HEAD_A, HEAD_B, HEAD_M, type Check, fakeGit, openPr } from './pr-fake';
+import { DEVELOP, HEAD_A, HEAD_B, HEAD_M, type Check, fakeGit, jobWithFailedStep, openPr } from './pr-fake';
 
 let tmp: string;
 let runDir: string;
@@ -210,7 +210,11 @@ describe('main: stops before merging', () => {
 
   it('does not merge with fail in the checks after one re-run of the failed jobs', () => {
     recordReady();
-    const fake = fakeGit({ prs: [openPr()], checks: [[pass('Build'), fail('Lint')]] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [[pass('Build'), fail('Lint')]],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     const { code, err } = runMain(fake);
     expect(code).toBe(1);
     expect(err).toContain('Lint:fail');
@@ -222,16 +226,21 @@ describe('main: stops before merging', () => {
 
   it('does not re-run again when run again after the re-run was recorded', () => {
     recordReady();
-    const first = fakeGit({ prs: [openPr()], checks: [[fail('Lint')]] });
+    const e3 = { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] };
+    const first = fakeGit({ prs: [openPr()], checks: [[fail('Lint')]], runJobs: e3 });
     runMain(first);
-    const second = fakeGit({ prs: [openPr()], checks: [[fail('Lint')]] });
+    const second = fakeGit({ prs: [openPr()], checks: [[fail('Lint')]], runJobs: e3 });
     expect(runMain(second).code).toBe(1);
     expect(second.ghCalls('run rerun')).toHaveLength(0);
   });
 
   it('merges when the re-run passes', () => {
     recordReady();
-    const fake = fakeGit({ prs: [openPr()], checks: [[pass('Build'), fail('Lint')], fillCi([pass('Build'), pending('Lint')]), GREEN] });
+    const fake = fakeGit({
+      prs: [openPr()],
+      checks: [[pass('Build'), fail('Lint')], fillCi([pass('Build'), pending('Lint')]), GREEN],
+      runJobs: { '555': [jobWithFailedStep(1, 'Lint', 'Install dependencies')] },
+    });
     expect(runMain(fake).code).toBe(0);
     expect(fake.ghCalls('pr merge')).toHaveLength(1);
   });

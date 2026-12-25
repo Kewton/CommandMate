@@ -50,6 +50,8 @@ import {
 import { readSrcFiles } from '../components/send-choke-point-scan-4622';
 
 const TEXT = 'hello';
+/** Another text to the same seat: a row that shows the recovery pass ran and does send what it may. */
+const OTHER_TEXT = 'another message';
 const T0 = new Date('2026-12-23T00:00:00.000Z').getTime();
 /** The seat the rows go to (an extra instance), and the other seat of the same screen (the primary). */
 const SEAT = 'claude-2';
@@ -105,10 +107,11 @@ const goTo = (ms: number) => tick(T0 + ms - Date.now());
 /** The hook wired as the screens wire it, on one mount, with the seat's transcript the screen shows. */
 function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
   const calls: Call[] = [];
-  const count = { ofA: 0 };
-  const sendFn = async () => {
+  const count = { ofA: 0, ofOtherText: 0 };
+  const sendFn = async (content: string) => {
     const call = calls.shift() ?? { result: 'created' as const };
-    if (!call.ofB && !NEVER_LEFT.has(call.result)) count.ofA += 1;
+    if (content === OTHER_TEXT) count.ofOtherText += 1;
+    else if (!call.ofB && !NEVER_LEFT.has(call.result)) count.ofA += 1;
     if (call.until) await call.until;
     const answer = answerOf(call.result);
     if (answer instanceof Error) throw answer;
@@ -157,9 +160,9 @@ function open(start: PendingConnectivity, seat: string | undefined = SEAT) {
     retryNow: (id: string) => hook.result.current.retry(id),
     shown: (id: string) => hook.result.current.messages.find((m) => m.id === id)?.optimisticState ?? null,
     drawn: () => hook.result.current.messages.filter((m) => m.optimisticState !== undefined).map((m) => m.id),
-    send: async (options: OptimisticSendOptions = TO_SEAT): Promise<string> => {
+    send: async (options: OptimisticSendOptions = TO_SEAT, text: string = TEXT): Promise<string> => {
       const before = new Set(hook.result.current.pending.map((p) => p.tempId));
-      act(() => hook.result.current.sendOptimistic(TEXT, options));
+      act(() => hook.result.current.sendOptimistic(text, options));
       const id = hook.result.current.pending.find((p) => !before.has(p.tempId))!.tempId;
       await tick();
       return id;
@@ -539,9 +542,10 @@ describe('[#4962] the connection and the clock, around a row with an earlier att
       expect(screen.count.ofA).toBe(2);
     });
 
-    // The one way found to a parked, unanswered row past G1's gate: the 201 row is parked by an effect that chose
-    // it before the row was sent again. No screen offers [retry] on such a row; the hook's API takes it.
-    it('G2: parked all the same (sent again as the connection went), the recovery pass itself does not send it', async () => {
+    // The effect that parks sees the 201 row it was rendered with, and the row was sent again since: it reads the
+    // latest attempt, and leaves the row (and its clock) alone. No screen offers [retry] on such a row; the hook's
+    // API takes it. The recovery pass's own gate is `mayResend` (`usePendingMessages-answer-record-4962`, G4).
+    it('G2: sent again as the connection went, it is not parked, and the recovery pass does not send it', async () => {
       const screen = open(ONLINE);
       const { id, answer } = await confirmedResend(screen, kind, 'created');
       await answer();
@@ -549,7 +553,7 @@ describe('[#4962] the connection and the clock, around a row with an earlier att
       const again = heldCall(screen, 'not_sent');
       screen.beforeEffects(() => screen.retryNow(id));
       await screen.render({ connectivity: OFFLINE });
-      expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true, accepted: false });
+      expect(screen.row(id)).toMatchObject({ status: 'sending', queued: false, accepted: false });
       expect(screen.count.ofA).toBe(3);
       await answeredBeforeTheRecoveryPass(screen, id, again.release, 'unknown');
       expect(screen.count.ofA).toBe(3);
@@ -604,14 +608,20 @@ describe('[#4962] the connection and the clock, around a row with an earlier att
     expect(screen.count.ofA).toBe(2);
   });
 
-  it('control, G2’s order with one attempt only: sent once on its own (the gap is there)', async () => {
+  it('G2’s order with one attempt only: failed, not sent again unasked; a row parked as not sent is, once, in the same pass', async () => {
     const screen = open(ONLINE);
     const { release } = heldCall(screen, 'not_sent');
     const id = await screen.send();
     await screen.render({ connectivity: OFFLINE });
     expect(screen.row(id)).toMatchObject({ status: 'sending', queued: true });
+    screen.calls.push({ result: 'not_sent' });
+    const other = await screen.send(TO_SEAT, OTHER_TEXT);
+    expect(screen.row(other)).toMatchObject({ status: 'sending', queued: true });
+    expect(screen.count).toEqual({ ofA: 1, ofOtherText: 1 });
     await answeredBeforeTheRecoveryPass(screen, id, release, 'error');
-    expect(screen.count.ofA).toBe(2);
+    expect(screen.count).toEqual({ ofA: 1, ofOtherText: 2 });
+    expect(screen.row(id)).toMatchObject({ status: 'error', queued: false });
+    expect(screen.row(other)).toMatchObject({ status: 'sending', queued: false, autoResendAttempted: true });
   });
 
   it('one attempt only, parked, another seat with the same text on screen when the connection is back: sent once', async () => {

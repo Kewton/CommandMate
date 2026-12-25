@@ -420,11 +420,13 @@ describe('offline send → online resend, through the real composition (Issue #2
 // ---------------------------------------------------------------------------
 
 /**
- * The composition above can no longer produce a message that is parked while
- * the connection reads as reachable — the two evidence helpers are now mutually
- * exclusive, which is half of this fix. The hook's boundary is wider than that:
- * `offline` and `reachable` arrive as two independent booleans, and the
- * contradictory pair is exactly what the broken wiring handed it.
+ * A device that says it is off the network no longer reads as reachable, which
+ * is half of this fix. The two evidence helpers are still not exclusive
+ * (Issue #4962): while the WebSocket stays connected and an HTTP request fails,
+ * the server is measured down *and* confirmed reachable, so the composition can
+ * hand the hook the contradictory pair and a message can be parked under it.
+ * `offline` and `reachable` arrive as two independent booleans, and that pair is
+ * exactly what the broken wiring handed it.
  *
  * What is pinned here is that the hook does not *depend* on the composition
  * getting it right. A parked message is a standing debt, and it is discharged
