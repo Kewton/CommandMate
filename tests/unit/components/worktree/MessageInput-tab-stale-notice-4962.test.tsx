@@ -614,6 +614,33 @@ describe('[#4962 T7c] same tab arrival then Enter in one act', () => {
   });
 });
 
+describe('[#4962 T7d] the awaited mark ref moves with the display', () => {
+  it('T7d awaited mark removed, delivered and Entered in one act: the notice was still drawn yet Enter sends without asking (1 POST)', async () => {
+    writeMark('a', { set: { text: A, target: T1 } });
+    ledger.dropQueue();
+    mountTab('a', I1);
+    const b = mountTab('b', I1);
+    typeText(b, A);
+    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(readSendUnknownMark(K)?.text).toBe(A);
+    writeMark('a', { set: null });
+    let deliveredCount = 0;
+    let noticeBeforeEnter = false;
+    await act(async () => {
+      const delivered = await ledger.deliver();
+      deliveredCount = delivered.delivered;
+      noticeBeforeEnter = notice(b) !== null;
+      enterKey(b);
+    });
+    await settle('b', 80);
+    expect.soft(deliveredCount).toBeGreaterThan(0);
+    expect.soft(noticeBeforeEnter).toBe(true);
+    expect.soft(confirmRow(b)).toBeNull();
+    expect.soft(posts().length).toBe(1);
+    expect.soft(posts()[0]?.content).toBe(A);
+  });
+});
+
 describe('[#4962 T8] value events: gone, unreadable and another draft', () => {
   it('T8-null newValue null: the only notice is removed in tab 1; after deliver tab 2 shows no pane notice', async () => {
     seedPane(A, T1, A_KEYS);
