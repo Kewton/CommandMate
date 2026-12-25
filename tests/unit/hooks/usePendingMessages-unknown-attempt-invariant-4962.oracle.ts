@@ -4,19 +4,29 @@
  * here imports `src/`.
  *
  * The invariant: while one attempt of a text to a target may have arrived, its row is never `error` and is never
- * sent (an automatic resend included) without a confirmation. It ends only by an echo in THAT target's
- * transcript, past the attempt's baseline, or by the person's discard.
+ * sent (an automatic resend included) without a confirmation. It ends only by a transcript row holding one of its
+ * keys, or by the person's discard; text, seat and time are not looked at. A composer's confirmed resend of which
+ * no POST left, or every one was answered not sent, also ends by the first send's key.
+ *
+ * The key of a send the server itself answered `unknown` is never attached to any transcript row: even when a row
+ * of the same text arrives without a key, the row remains.
  *
  * Row A is the row under test. It is sent (or pressed) at the seconds 1, 2, 3 — its last attempt is the one
  * `result` answers. With `rows = 2`, row B is another row of the same text to the same target, `unknown`, sent at
  * second 1.5 (0.5 when A's only attempt is the composer's). `since` is the second whose send time the row
- * carries, and the baseline is the transcript of that second (`old-1` … `old-<since>`).
+ * carries.
+ *
+ * `leftAfterEcho`'s one row is the one holding A's key when A may have arrived, the first send's key when nothing
+ * of the composer's confirmed resend can have arrived, and B's key otherwise (a held gate included); for
+ * `unknown-by-server` it holds no key.
  */
 
 export type Prior = 'none' | 'row-unknown-1' | 'row-unknown-2' | 'composer-mark' | 'gate-held-unknown';
 export type Entry = 'row-retry' | 'composer-send' | 'auto-resend' | 'retry-after-gate';
+// `unknown` = the answer never reached the screen (a lost connection);
+// `unknown-by-server` = the server itself answered `unknown` (HTTP 500).
 export type Result =
-  | 'not_sent' | 'role-409' | 'target-409' | 'page-gate' | 'held' | 'offline' | 'unknown' | 'created' | 'echo';
+  | 'not_sent' | 'role-409' | 'target-409' | 'page-gate' | 'held' | 'offline' | 'unknown' | 'unknown-by-server' | 'created' | 'echo';
 export type Seat = 'same' | 'switched';
 
 export interface UnknownAttemptRow {
@@ -34,7 +44,14 @@ export interface UnknownAttemptObservation {
   shown: 'error' | 'unknown' | 'sending' | 'held' | null;
   queued: boolean | null;
   since: number | null;
-  baseline: string[] | null;
+  /** The keys row A holds, first first: `k1` is the key of its first send. Null: the row is gone. */
+  keys: string[] | null;
+  /** The key the pressed (and, when it asks, confirmed) POST carried: `k1` the same, `k2` a new one. Null: no [retry]. */
+  retryKey: 'k1' | 'k2' | null;
+  /** The keys row A holds after that press. Null: no [retry]. */
+  keysAfterRetry: string[] | null;
+  /** The rows left after two messages of the same text that are nobody's here: one with no key, one with a foreign key. */
+  leftAfterForeign: string[];
   /** POSTs of A that left, once answered. */
   posts: number;
   /** … after the connection is back (an automatic resend is one more). */
@@ -58,7 +75,7 @@ type Line = readonly [
   postsAfterRecovery: number,
   asks: boolean | null,
   leftOfOne: '' | 'A',
-  leftOfTwo: '' | 'A' | 'B',
+  leftOfTwo: '' | 'A' | 'B' | 'AB',
 ];
 
 const F = false;
@@ -74,7 +91,8 @@ export const ENTRANCES = {
     'page-gate': ['gone', null, null, null, 0, 0, null, '', ''],
     held: ['sending', 'held', T, 1, 0, 0, F, 'A', 'A'],
     offline: ['sending', 'sending', T, 1, 0, 1, null, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 1, 1, 1, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 1, 1, 1, null, '', 'B'],
     echo: ['gone', null, null, null, 1, 1, null, '', 'B'],
   },
@@ -85,19 +103,21 @@ export const ENTRANCES = {
     'page-gate': ['error', 'error', F, 1, 1, 1, F, 'A', 'A'],
     held: ['sending', 'held', T, 2, 1, 1, F, 'A', 'A'],
     offline: ['sending', 'sending', T, 2, 1, 2, null, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 2, 2, 2, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 2, 2, 2, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 2, 2, 2, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 2, 2, 2, null, '', 'B'],
     echo: ['gone', null, null, null, 2, 2, null, '', 'B'],
   },
-  // The automatic resend keeps the first send's time and baseline.
+  // The automatic resend keeps the first send's time and key.
   'none/auto-resend': {
     not_sent: ['error', 'error', F, 1, 1, 1, F, 'A', 'A'],
     'role-409': ['error', 'error', F, 1, 1, 1, F, 'A', 'A'],
     'target-409': ['error', 'error', F, 1, 1, 1, F, 'A', 'A'],
-    'page-gate': ['sending', 'error', T, 1, 0, 0, F, '', 'B'],
+    'page-gate': ['sending', 'error', T, 1, 0, 0, F, 'A', 'A'],
     held: ['sending', 'held', T, 1, 0, 0, F, 'A', 'A'],
     offline: ['error', 'error', F, 1, 0, 0, F, 'A', 'A'],
     unknown: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 1, 1, 1, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 1, 1, 1, null, '', 'B'],
     echo: ['gone', null, null, null, 1, 1, null, '', 'B'],
   },
@@ -108,7 +128,8 @@ export const ENTRANCES = {
     'page-gate': ['sending', 'held', T, 2, 1, 1, F, 'A', 'A'],
     held: ['sending', 'held', T, 3, 1, 1, F, 'A', 'A'],
     offline: ['sending', 'sending', T, 3, 1, 2, null, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 3, 2, 2, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 3, 2, 2, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 3, 2, 2, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 3, 2, 2, null, '', 'B'],
     echo: ['gone', null, null, null, 2, 2, null, '', 'B'],
   },
@@ -120,7 +141,8 @@ export const ENTRANCES = {
     'page-gate': ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
     held: ['unknown', 'held', F, 1, 1, 1, F, '', 'B'],
     offline: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 2, 2, 2, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 2, 2, 2, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 2, 2, 2, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 2, 2, 2, null, '', 'B'],
     echo: ['gone', null, null, null, 2, 2, null, '', 'B'],
   },
@@ -129,22 +151,24 @@ export const ENTRANCES = {
     not_sent: ['unknown', 'unknown', F, 1, 3, 3, T, '', 'B'],
     'role-409': ['unknown', 'unknown', F, 1, 3, 3, T, '', 'B'],
     'target-409': ['unknown', 'unknown', F, 1, 3, 3, T, '', 'B'],
-    'page-gate': ['unknown', 'unknown', F, 2, 2, 2, T, '', 'A'],
-    held: ['unknown', 'held', F, 2, 2, 2, F, '', 'A'],
+    'page-gate': ['unknown', 'unknown', F, 2, 2, 2, T, '', 'B'],
+    held: ['unknown', 'held', F, 2, 2, 2, F, '', 'B'],
     offline: ['unknown', 'unknown', F, 1, 2, 2, T, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 3, 3, 3, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 3, 3, 3, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 3, 3, 3, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 3, 3, 3, null, '', 'B'],
     echo: ['gone', null, null, null, 3, 3, null, '', 'B'],
   },
-  // The composer's confirmed resend is a new row: it has its own time and baseline only.
+  // The composer's confirmed resend is a new row: it has its own time, and the first send's key beside its own.
   'composer-mark/composer-send': {
-    not_sent: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'A'],
-    'role-409': ['unknown', 'unknown', F, 1, 1, 1, T, '', 'A'],
-    'target-409': ['unknown', 'unknown', F, 1, 1, 1, T, '', 'A'],
+    not_sent: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
+    'role-409': ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
+    'target-409': ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
     'page-gate': ['gone', null, null, null, 0, 0, null, '', ''],
     held: ['sending', 'held', T, 1, 0, 0, F, 'A', 'A'],
-    offline: ['unknown', 'unknown', F, 1, 0, 0, T, '', 'A'],
-    unknown: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'A'],
+    offline: ['unknown', 'unknown', F, 1, 0, 0, T, '', 'B'],
+    unknown: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 1, 1, 1, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 1, 1, 1, null, '', 'B'],
     echo: ['gone', null, null, null, 1, 1, null, '', 'B'],
   },
@@ -155,19 +179,21 @@ export const ENTRANCES = {
     'page-gate': ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
     held: ['unknown', 'held', F, 1, 1, 1, F, '', 'B'],
     offline: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 2, 2, 2, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 2, 2, 2, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 2, 2, 2, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 2, 2, 2, null, '', 'B'],
     echo: ['gone', null, null, null, 2, 2, null, '', 'B'],
   },
   // The held attempt was the confirmed one and sent nothing: the press after the gate asks nothing (#4622).
   'composer-mark/retry-after-gate': {
-    not_sent: ['unknown', 'unknown', F, 2, 1, 1, T, '', 'A'],
-    'role-409': ['unknown', 'unknown', F, 2, 1, 1, T, '', 'A'],
-    'target-409': ['unknown', 'unknown', F, 2, 1, 1, T, '', 'A'],
+    not_sent: ['unknown', 'unknown', F, 2, 1, 1, T, '', 'B'],
+    'role-409': ['unknown', 'unknown', F, 2, 1, 1, T, '', 'B'],
+    'target-409': ['unknown', 'unknown', F, 2, 1, 1, T, '', 'B'],
     'page-gate': ['sending', 'held', T, 1, 0, 0, F, 'A', 'A'],
     held: ['sending', 'held', T, 2, 0, 0, F, 'A', 'A'],
-    offline: ['unknown', 'unknown', F, 2, 0, 0, T, '', 'A'],
-    unknown: ['unknown', 'unknown', F, 2, 1, 1, T, '', 'A'],
+    offline: ['unknown', 'unknown', F, 2, 0, 0, T, '', 'B'],
+    unknown: ['unknown', 'unknown', F, 2, 1, 1, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 2, 1, 1, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 2, 1, 1, null, '', 'B'],
     echo: ['gone', null, null, null, 1, 1, null, '', 'B'],
   },
@@ -178,13 +204,12 @@ export const ENTRANCES = {
     'page-gate': ['unknown', 'held', F, 1, 1, 1, F, '', 'B'],
     held: ['unknown', 'held', F, 1, 1, 1, F, '', 'B'],
     offline: ['unknown', 'unknown', F, 1, 1, 1, T, '', 'B'],
-    unknown: ['unknown', 'unknown', F, 3, 2, 2, T, '', 'A'],
+    unknown: ['unknown', 'unknown', F, 3, 2, 2, T, '', 'B'],
+    'unknown-by-server': ['unknown', 'unknown', F, 3, 2, 2, T, 'A', 'AB'],
     created: ['sending', 'sending', F, 3, 2, 2, null, '', 'B'],
     echo: ['gone', null, null, null, 2, 2, null, '', 'B'],
   },
 } as const satisfies Record<string, Record<Result, Line>>;
-
-const BASELINE = { 1: ['old-1'], 2: ['old-1', 'old-2'], 3: ['old-1', 'old-2', 'old-3'] } as const;
 
 /** Takes a table row as the mouth hands it; its axes are {@link UnknownAttemptRow}. */
 export function unknownAttemptOracle(table: Record<string, unknown>): UnknownAttemptObservation {
@@ -194,12 +219,17 @@ export function unknownAttemptOracle(table: Record<string, unknown>): UnknownAtt
   // An echo that lands while another seat is shown is not seen yet: until the way back the row waits, as after a 201.
   const [status, shown, queued, since, posts, postsAfterRecovery] = lines[away && row.result === 'echo' ? 'created' : row.result];
   const [, , , , , , asks, leftOfOne, leftOfTwo] = lines[row.result];
+  const byServer = row.result === 'unknown-by-server';
+  const others = row.rows === 2 ? ['B'] : [];
   return {
     status,
     shown,
     queued,
     since,
-    baseline: since === null ? null : [...BASELINE[since]],
+    keys: status === 'gone' ? null : ['k1'],
+    retryKey: asks === null ? null : byServer ? 'k2' : 'k1',
+    keysAfterRetry: asks === null ? null : byServer ? ['k1', 'k2'] : ['k1'],
+    leftAfterForeign: status === 'gone' || row.result === 'echo' ? others : ['A', ...others],
     posts,
     postsAfterRecovery,
     asks,
@@ -209,11 +239,3 @@ export function unknownAttemptOracle(table: Record<string, unknown>): UnknownAtt
     leftAfterEcho: [...(row.rows === 1 ? leftOfOne : leftOfTwo)],
   };
 }
-
-/** Every caller of the pending layer under `src/`, and the seat it names (the seat its transcript is of). */
-export const SEATS_NAMED: Readonly<Record<string, string>> = {
-  'src/components/sessions/SessionTile.tsx usePendingMessages': 'seat: resolvedInstanceId',
-  'src/components/worktree/MobileTerminalTab.tsx useOptimisticPaneMessages': 'seat: instanceId ?? cliToolId',
-  'src/components/worktree/TerminalSplitPaneContent.tsx useOptimisticPaneMessages': 'seat: resolvedInstanceId',
-  'src/hooks/useOptimisticPaneMessages.ts usePendingMessages': 'seat',
-};
