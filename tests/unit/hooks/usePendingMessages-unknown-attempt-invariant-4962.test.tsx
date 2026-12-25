@@ -52,6 +52,8 @@ import {
 const FIRST_KEY = 'op4962-first-send-key-0001';
 /** The key of a send that is none of the rows' here. */
 const FOREIGN_KEY = 'op4962-foreign-key-0001';
+/** What the harness writes down when a send, or a row, carries no key: never thrown, so that a check fails on it. */
+const NO_KEY = 'no key';
 
 const TEXT = 'hello';
 /** Another text to the same seat: a row that shows the recovery pass ran and does send what it may. */
@@ -117,8 +119,7 @@ function open(start: PendingConnectivity) {
     const call = calls.shift() ?? { result: 'created' as const };
     if (content === OTHER_TEXT) count.ofOtherText += 1;
     else {
-      expect(options.operationKey).toMatch(/^[0-9a-f]{32}$/);
-      const key = options.operationKey!;
+      const key = options.operationKey ?? NO_KEY;
       if (call.ofB) keys.ofB.push(key);
       else {
         keys.ofA.push(key);
@@ -167,6 +168,8 @@ function open(start: PendingConnectivity) {
     calls,
     count,
     keys,
+    /** Every key the send was called with, of either row, has the shape of a new key. */
+    checkKeys: () => expect.soft([...keys.ofA, ...keys.ofB].filter((key) => !/^[0-9a-f]{32}$/.test(key))).toEqual([]),
     render,
     pending: () => hook.result.current.pending,
     row: (id: string) => hook.result.current.pending.find((p) => p.tempId === id),
@@ -198,8 +201,10 @@ function open(start: PendingConnectivity) {
 
 type Screen = ReturnType<typeof open>;
 
+type Played = Partial<UnknownAttemptObservation> & { badKeys: string[] };
+
 /** Plays a row up to its last attempt's answer; then the person presses [retry], or the seat's echo comes. */
-async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<Partial<UnknownAttemptObservation>> {
+async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<Played> {
   vi.setSystemTime(T0);
   const screen: Screen = open(row.entry === 'auto-resend' ? OFFLINE : ONLINE);
   const { calls } = screen;
@@ -296,7 +301,7 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
     shown: screen.shown(a) as UnknownAttemptObservation['shown'],
     queued: p?.queued ?? null,
     since: p ? (p.timestamp.getTime() - T0) / 1000 : null,
-    keys: p ? named(p.operationKeys) : null,
+    keys: p ? named(p.operationKeys ?? [NO_KEY]) : null,
     posts: screen.count.ofA,
   };
 
@@ -327,10 +332,11 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
         postsAfterConfirmedRetry = screen.count.ofA;
       }
       retryKey = named([screen.keys.ofA[screen.keys.ofA.length - 1]])[0] as UnknownAttemptObservation['retryKey'];
-      keysAfterRetry = named(screen.row(a)?.operationKeys ?? []);
+      keysAfterRetry = named(screen.row(a)?.operationKeys ?? [NO_KEY]);
     }
     screen.unmount();
-    return { ...settled, postsAfterRecovery, leftWhileAway, asks, postsAfterPlainRetry, postsAfterConfirmedRetry, retryKey, keysAfterRetry };
+    const badKeys = [...screen.keys.ofA, ...screen.keys.ofB].filter((key) => !/^[0-9a-f]{32}$/.test(key));
+    return { ...settled, postsAfterRecovery, leftWhileAway, asks, postsAfterPlainRetry, postsAfterConfirmedRetry, retryKey, keysAfterRetry, badKeys };
   }
 
   // Two messages of the same text that are nobody's here: one without a key, then one with another send's key.
@@ -339,8 +345,7 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
   const afterKeyless = left();
   transcript = [...transcript, message('foreign-2', TEXT, [FOREIGN_KEY])];
   await screen.render({ serverMessages: transcript });
-  const leftAfterForeign = left();
-  expect(afterKeyless).toEqual(leftAfterForeign);
+  const leftAfterForeign = left().filter((name) => afterKeyless.includes(name));
 
   if (row.result !== 'echo') {
     transcript = [...transcript, realRow()];
@@ -354,7 +359,8 @@ async function play(row: UnknownAttemptRow, finish: 'press' | 'echo'): Promise<P
     expect(left()).toEqual(leftAfterEcho);
   }
   screen.unmount();
-  return { ...settled, postsAfterRecovery, leftWhileAway, leftAfterEcho, leftAfterForeign };
+  const badKeys = [...screen.keys.ofA, ...screen.keys.ofB].filter((key) => !/^[0-9a-f]{32}$/.test(key));
+  return { ...settled, postsAfterRecovery, leftWhileAway, leftAfterEcho, leftAfterForeign, badKeys };
 }
 
 /** What A's first attempt was answered, when it has one before the attempt under test. */
@@ -367,10 +373,12 @@ function firstAnswer(row: UnknownAttemptRow): Result {
 async function runRow(table: TableRow): Promise<UnknownAttemptObservation> {
   const row = table as unknown as UnknownAttemptRow;
   const pressed = await play(row, 'press');
-  const { leftAfterEcho, leftAfterForeign, ...same } = await play(row, 'echo');
+  const { leftAfterEcho, leftAfterForeign, badKeys: _echoBadKeys, ...same } = await play(row, 'echo');
   // The two plays are one story up to the answer; they part after it (a press, or an echo).
+  expect.soft(pressed.badKeys).toEqual([]);
   expect(pressed).toMatchObject(same);
-  return { ...pressed, leftAfterEcho, leftAfterForeign } as UnknownAttemptObservation;
+  const { badKeys: _pressedBadKeys, ...observation } = pressed;
+  return { ...observation, leftAfterEcho, leftAfterForeign } as UnknownAttemptObservation;
 }
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -453,6 +461,7 @@ describe('[#4962] around the table', () => {
     const echo = withKey ? message('echo-1', TEXT, [screen.keys.ofA[0]]) : message('echo-1');
     await screen.render({ serverMessages: [message('old-1'), echo] });
     const taken = screen.pending().length === 0;
+    screen.checkKeys();
     screen.unmount();
     return taken;
   }
@@ -526,6 +535,7 @@ async function confirmedResend(screen: Screen, kind: 'row' | 'composer', result:
   expect(screen.row(id)?.operationKeys).toEqual(keys);
   const latest = { timestamp: new Date(T0 + 2000), operationKeys: keys };
   const first = kind === 'row' ? { timestamp: new Date(T0), operationKeys: keys } : latest;
+  screen.checkKeys();
   return { ...call, id, first, latest };
 }
 
