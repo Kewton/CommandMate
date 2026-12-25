@@ -2454,4 +2454,56 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
     expect.soft(storedPaneKeys(A)).toEqual([FIRST, OTHER_KEY]);
     expect.soft(notice()).not.toBeNull();
   });
+
+  it('V16: two splits — split 1’s notice [K2] stays when C is refused and K1 arrives; next A there is asked', async () => {
+    render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    const dSend = held();
+    queue.push(dSend.answer);
+    await send(A, 1);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const kD = posts[0]?.operationKey ?? 'no key';
+    const aSend = held();
+    queue.push(aSend.answer);
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    const kA = posts[1]?.operationKey ?? 'no key';
+    await aSend.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([kA]);
+    expect.soft(notice(0)).not.toBeNull();
+    await send(A, 1);
+    expect.soft(confirmRow(1)).not.toBeNull();
+    const cSend = held();
+    queue.push(cSend.answer);
+    await pressYes(1);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    await dSend.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A, 1)).toEqual([kD]);
+    expect.soft(notice(1)).not.toBeNull();
+    await cSend.settle(n1NotSent);
+    await flush();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([kA]);
+    expect.soft(storedPaneKeys(A, 1)).toEqual([kD]);
+    expect.soft(notice(0)).not.toBeNull();
+    expect.soft(notice(1)).not.toBeNull();
+    act(() => {
+      server.set([historyRowWithKey('srv-k1', kA)]);
+    });
+    await flush();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([]);
+    expect.soft(notice(0)).toBeNull();
+    expect.soft(storedPaneKeys(A, 1)).toEqual([kD]);
+    expect.soft(notice(1)).not.toBeNull();
+    await send(A, 1);
+    expect.soft(confirmRow(1)).not.toBeNull();
+    expect.soft(posts).toHaveLength(3);
+  });
 });

@@ -802,7 +802,7 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     expect.soft(screen.calls).toHaveLength(2);
   });
 
-  it('Q3: tellArrivedKeys adds arrivedKeys — own key plus user rows, never a non-user row', async () => {
+  it('Q8: tellArrivedKeys adds arrivedKeys — own key plus user rows, never a non-user row', async () => {
     const screen = openScreen(ONLINE, { tellArrivedKeys: true });
     await screen.render({
       serverMessages: [
