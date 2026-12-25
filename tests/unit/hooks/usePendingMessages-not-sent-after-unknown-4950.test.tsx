@@ -34,12 +34,24 @@ const wait = (ms = 10) => act(async () => new Promise((resolve) => setTimeout(re
 /** The answers of `POST /send`, as `fetchApi` turns them into errors. */
 const answered = (status: number, error: string, more: Record<string, unknown> = {}) => new ApiError(error, status, { error, ...more });
 const unknown = () => answered(500, 'submit could not be confirmed', { sendOutcome: 'unknown' });
+const lost = () => new ApiError('Failed to fetch', 0, undefined, 'network');
 const notSent = (error: string) => answered(500, error, { sendOutcome: 'not_sent' });
 const created = () => ({ id: 's1' });
 
-const echo = (id: string): ChatMessage => ({
+const echo = (id: string, operationKeys?: string[]): ChatMessage => ({
   id, worktreeId: 'w1', role: 'user', content: TEXT, timestamp: new Date(Date.now() + 1000), messageType: 'normal', archived: false,
+  ...(operationKeys === undefined ? {} : { operationKeys }),
 });
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
+}
 
 /** The hook wired as the production surfaces wire it; each POST takes the next of `answers`. */
 function open(tool: OptimisticSendOptions['cliToolId'], answers: unknown[], initial: PendingConnectivity = ONLINE) {
@@ -139,10 +151,10 @@ describe('[#4950] the unknown attempt is not forgotten', () => {
   const refused = () => notSent('Codex prompt not ready: timed out');
 
   it('its echo, arriving after the refusal, confirms the row', async () => {
-    const at = open('codex', [unknown(), refused()]);
+    const at = open('codex', [lost(), refused()]);
     await at.send();
     await at.retry(true);
-    at.rerender({ serverMessages: [echo('late')], connectivity: ONLINE });
+    at.rerender({ serverMessages: [echo('late', sentKeys(at.sendFn, 0))], connectivity: ONLINE });
     await wait();
     expect(at.row()).toBeUndefined();
     expect(at.sendFn).toHaveBeenCalledTimes(2);
