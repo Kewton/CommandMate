@@ -116,6 +116,7 @@ interface Props {
 type Told = {
   onSent?: () => void | Promise<void>;
   holdInFlightOnTimeout?: boolean;
+  tellArrivedKeys?: boolean;
 };
 
 /** What a send was called with: its text and a copy of its options. */
@@ -168,6 +169,7 @@ function open(
       isNotSent: (error) => error === PAGE_REFUSED,
       readRoleRefusal: readSendRoleRefusal,
       readTargetChanged: readSendTargetChanged,
+      ...(told.tellArrivedKeys === true ? { tellArrivedKeys: true } : {}),
     } satisfies UsePendingMessagesOptions),
     { initialProps: props },
   );
@@ -227,7 +229,7 @@ const SEATS: ReadonlyArray<readonly [string, OptimisticSendOptions]> = [
 const HOOK = readFileSync(join(__dirname, '../../../src/hooks/usePendingMessages.ts'), 'utf8');
 const Q1_KEYS_SEEN = [[0, 0], [1, 0], [1, 1], [2, 0], [2, 1], [2, 2]] as const;
 const Q1_ANSWERS = ['created', 'not-sent', 'unknown', 'lost'] as const;
-const Q1_SCENES = ['same-page', 'reopened'] as const;
+const Q1_SCENES = ['same-page', 'no first rows'] as const;
 
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
@@ -780,6 +782,51 @@ describe.each(SEATS)('[#4962] %s', (_seatName, seatTo) => {
     expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(1);
     expect.soft(screen.onResendAnswered).toHaveBeenCalledWith(kind);
     expect.soft(screen.onDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('Q2: the key row before a created answer ends the row, tells nothing, and calls stay 2', async () => {
+    const screen = openScreen();
+    const id = await screen.send(TEXT, 'lost');
+    const key = keyOf(screen.calls[0]);
+    const heldAnswer = screen.hold('created');
+    await screen.press(id, undefined, true);
+    expect.soft(screen.calls).toHaveLength(2);
+    await screen.render({ serverMessages: [row({ id: 'own', key })] });
+    await tick(50);
+    expect.soft(screen.ids()).toEqual([]);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
+    await heldAnswer.answer();
+    await tick(50);
+    expect.soft(screen.onResendAnswered).toHaveBeenCalledTimes(0);
+    expect.soft(screen.ids()).toEqual([]);
+    expect.soft(screen.calls).toHaveLength(2);
+  });
+
+  it('Q3: tellArrivedKeys adds arrivedKeys — own key plus user rows, never a non-user row', async () => {
+    const screen = openScreen(ONLINE, { tellArrivedKeys: true });
+    await screen.render({
+      serverMessages: [
+        row({ id: 'user-row', key: FIRST }),
+        row({ id: 'assistant-row', key: OTHER_KEY, role: 'assistant' }),
+      ],
+    });
+    await screen.send(TEXT, 'created');
+    const key = keyOf(screen.calls[0]);
+    expect.soft(screen.onDelivered).toHaveBeenCalledTimes(1);
+    const info = screen.onDelivered.mock.calls[0]?.[2] as { arrivedKeys?: string[] } | undefined;
+    expect.soft([...(info?.arrivedKeys ?? [])].sort()).toEqual([key, FIRST].sort());
+
+    const without = openScreen();
+    await without.render({
+      serverMessages: [
+        row({ id: 'user-row', key: FIRST }),
+        row({ id: 'assistant-row', key: OTHER_KEY, role: 'assistant' }),
+      ],
+    });
+    await without.send(TEXT, 'created');
+    expect.soft(without.onDelivered).toHaveBeenCalledTimes(1);
+    const plain = without.onDelivered.mock.calls[0]?.[2] as object | undefined;
+    expect.soft(plain !== undefined && 'arrivedKeys' in plain).toBe(false);
   });
 
   it('Q3: discarded while the resend answer is held tells nothing', async () => {

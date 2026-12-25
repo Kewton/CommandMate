@@ -205,3 +205,42 @@ describe('[#4962 R3] operation keys on the "did it arrive?" pane entries', () =>
     );
   });
 });
+
+describe('[#4962 R3] release compares the stored entry’s keys at the writing point', () => {
+  it('[W1] keys added after the read: release with known [K1] keeps [K1, K2] whole', () => {
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_A]) });
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_B]) });
+    writeSendUnknownMark(K, { release: paneItem('hello', TARGET, [KEY_A]), known: [KEY_A] });
+    expect.soft(readPaneUnknownMarks(K)).toEqual([paneItem('hello', TARGET, [KEY_A, KEY_B])]);
+  });
+
+  it('[W2] release with all stored keys known in any order removes the entry; other texts and targets stay', () => {
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_A]) });
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_B]) });
+    writeSendUnknownMark(K, { add: paneItem('keep', TARGET, [KEY_C]) });
+    writeSendUnknownMark(K, { add: paneItem('hello', OTHER_TARGET, [KEY_D]) });
+    writeSendUnknownMark(K, { release: paneItem('hello', TARGET, [KEY_A]), known: [KEY_B, KEY_A] });
+    expect.soft(readPaneUnknownMarks(K)).toEqual([
+      paneItem('keep', TARGET, [KEY_C]),
+      paneItem('hello', OTHER_TARGET, [KEY_D]),
+    ]);
+  });
+
+  it('[W3] an entry without keys is released with known empty as before', () => {
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET) });
+    writeSendUnknownMark(K, { release: paneItem('hello', TARGET), known: [] });
+    expect.soft(readPaneUnknownMarks(K)).toEqual([]);
+  });
+
+  it('[W4] dismiss removes the entry whatever keys it holds; other entries stay', () => {
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_A]) });
+    writeSendUnknownMark(K, { add: paneItem('hello', TARGET, [KEY_B]) });
+    writeSendUnknownMark(K, { add: paneItem('keep', TARGET, [KEY_C]) });
+    writeSendUnknownMark(K, { add: paneItem('hello', OTHER_TARGET, [KEY_D]) });
+    writeSendUnknownMark(K, { dismiss: paneItem('hello', TARGET, [KEY_A, KEY_B]) });
+    expect.soft(readPaneUnknownMarks(K)).toEqual([
+      paneItem('keep', TARGET, [KEY_C]),
+      paneItem('hello', OTHER_TARGET, [KEY_D]),
+    ]);
+  });
+});

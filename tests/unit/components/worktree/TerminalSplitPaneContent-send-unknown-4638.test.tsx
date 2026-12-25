@@ -2087,6 +2087,9 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
       });
     }
     await flush();
+    const afterDiscard = screen.queryAllByTestId(`row-${A}`).map((row) => row.getAttribute('data-optimistic'));
+    expect.soft(afterDiscard.filter((state) => state === 'sending')).toHaveLength(1);
+    expect.soft(afterDiscard.filter((state) => state === 'unknown')).toHaveLength(0);
     await toggleSurface();
     expect.soft(notice()).not.toBeNull();
     await second.settle(s1(A));
@@ -2244,5 +2247,211 @@ describe('[#4962 R3] what lets a notice go: every key of it', () => {
       { text: A, target: TARGET_CLAUDE_2, via: 'pane', operationKeys: [FIRST] },
       { text: B, target: TARGET_CLAUDE, via: 'pane', operationKeys: [OTHER_KEY] },
     ]);
+  });
+
+  /** One user row of the history carrying `key` (the K1 / K2 rows of the dropped sends). */
+  function historyRowWithKey(id: string, key: string) {
+    return {
+      id,
+      worktreeId: WT,
+      role: 'user' as const,
+      content: A,
+      timestamp: new Date(Date.now() + 1000),
+      messageType: 'normal' as const,
+      archived: false,
+      operationKeys: [key],
+    };
+  }
+
+  /**
+   * V10's way up to the K1 row: A (K1) and D (K2) held; A dropped → notice [K1]; same text asked and
+   * confirmed, C (K3) held; D dropped → notice [K1, K2]; C refused (N1 not_sent); K1 row drawn.
+   */
+  async function throughK1Row(): Promise<{ k1: string; k2: string }> {
+    await renderPane();
+    const first = held();
+    const second = held();
+    queue.push(first.answer, second.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    const k1 = posts[0]?.operationKey ?? 'no key';
+    const k2 = posts[1]?.operationKey ?? 'no key';
+    await first.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1]);
+    expect.soft(notice()).not.toBeNull();
+    const third = held();
+    queue.push(third.answer);
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(3));
+    await second.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1, k2]);
+    await third.settle(n1NotSent);
+    await flush();
+    act(() => {
+      server.set([historyRowWithKey('srv-k1', k1)]);
+    });
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1, k2]);
+    return { k1, k2 };
+  }
+
+  it('V10: C ends by the first send’s key, but the notice [K1, K2] stays and the same text is asked again', async () => {
+    const { k1, k2 } = await throughK1Row();
+    await toggleSurface();
+    expect.soft(screen.queryAllByTestId(`row-${A}`).filter((row) => row.getAttribute('data-optimistic') === 'unknown')).toHaveLength(1);
+    await toggleSurface();
+    expect.soft(storedPaneKeys(A)).toEqual([k1, k2]);
+    expect.soft(notice()).not.toBeNull();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(posts).toHaveLength(3);
+  });
+
+  it('V11: drawing K2’s row after V10 lets the notice go; the next same text is sent without asking', async () => {
+    const { k1, k2 } = await throughK1Row();
+    act(() => {
+      server.set([historyRowWithKey('srv-k1', k1), historyRowWithKey('srv-k2', k2)]);
+    });
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([]);
+    expect.soft(notice()).toBeNull();
+    queue.push(s1(A));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(4));
+    expect.soft(confirmRow()).toBeNull();
+    expect.soft(posts).toHaveLength(4);
+  });
+
+  it('V12: two splits — split 0’s notice [K1, K2] stays when split 1’s confirmed resend C is refused and K1 arrives', async () => {
+    render(
+      <>
+        <Pane splitIndex={0} />
+        <Pane splitIndex={1} />
+      </>,
+    );
+    await screen.findByTestId('split-composer-1');
+    await flush();
+    const first = held();
+    const second = held();
+    queue.push(first.answer, second.answer);
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await send(A, 0);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    const k1 = posts[0]?.operationKey ?? 'no key';
+    const k2 = posts[1]?.operationKey ?? 'no key';
+    await first.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([k1]);
+    expect.soft(notice(0)).not.toBeNull();
+    await send(A, 1);
+    expect.soft(confirmRow(1)).not.toBeNull();
+    const third = held();
+    queue.push(third.answer);
+    await pressYes(1);
+    await waitFor(() => expect(posts).toHaveLength(3));
+    await second.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([k1, k2]);
+    await third.settle(n1NotSent);
+    await flush();
+    act(() => {
+      server.set([historyRowWithKey('srv-k1', k1)]);
+    });
+    await flush();
+    expect.soft(storedPaneKeys(A, 0)).toEqual([k1, k2]);
+    expect.soft(notice(0)).not.toBeNull();
+    expect.soft(notice(1)).toBeNull();
+    await send(A, 0);
+    expect.soft(confirmRow(0)).not.toBeNull();
+    expect.soft(posts).toHaveLength(3);
+  });
+
+  it('V13: without D no key is added; C refused and the K1 row lets the notice go as before', async () => {
+    await renderPane();
+    const first = held();
+    queue.push(first.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const k1 = posts[0]?.operationKey ?? 'no key';
+    await first.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1]);
+    const third = held();
+    queue.push(third.answer);
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await third.settle(n1NotSent);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1]);
+    act(() => {
+      server.set([historyRowWithKey('srv-k1', k1)]);
+    });
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([]);
+    expect.soft(notice()).toBeNull();
+  });
+
+  it('V14: same as V10 but C is answered 201: the notice [K1, K2] stays and the next same text is asked', async () => {
+    await renderPane();
+    const first = held();
+    const second = held();
+    queue.push(first.answer, second.answer);
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await send(A);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    const k1 = posts[0]?.operationKey ?? 'no key';
+    const k2 = posts[1]?.operationKey ?? 'no key';
+    await first.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1]);
+    const third = held();
+    queue.push(third.answer);
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await pressYes();
+    await waitFor(() => expect(posts).toHaveLength(3));
+    await second.settle(dropped);
+    await flush();
+    expect.soft(storedPaneKeys(A)).toEqual([k1, k2]);
+    await third.settle(s1(A));
+    await flush(50);
+    expect.soft(storedPaneKeys(A)).toEqual([k1, k2]);
+    expect.soft(notice()).not.toBeNull();
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    expect.soft(posts).toHaveLength(3);
+  });
+
+  it('V15: the brief choice road — a key added while the brief dialog is up keeps the notice after the 201', async () => {
+    storePaneValue(0, [{ text: A, target: TARGET_CLAUDE, operationKeys: [FIRST] }]);
+    await renderPane();
+    expect.soft(notice()).not.toBeNull();
+    fetchStartPreviewMock.mockResolvedValue(SHOWN);
+    await send(A);
+    expect.soft(confirmRow()).not.toBeNull();
+    await pressYes();
+    expect(await screen.findByTestId('session-start-brief-dialog')).toBeInTheDocument();
+    expect.soft(posts).toHaveLength(0);
+    storePaneValue(0, [{ text: A, target: TARGET_CLAUDE, operationKeys: [FIRST, OTHER_KEY] }], true);
+    await flush();
+    queue.push(s1(A));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('session-start-brief-decline'));
+    });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    await flush(50);
+    expect.soft(posts).toHaveLength(1);
+    expect.soft(storedPaneKeys(A)).toEqual([FIRST, OTHER_KEY]);
+    expect.soft(notice()).not.toBeNull();
   });
 });
