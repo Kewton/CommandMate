@@ -488,8 +488,6 @@ const MobileChatSurface = memo(function MobileChatSurface({
   } = useOptimisticPaneMessages({
     worktreeId,
     serverMessages,
-    // Issue #4962: this surface keeps its mount when the shown instance is switched.
-    seat: instanceId ?? cliToolId,
     onSent: refresh,
     // Issue #4345 1c 再指示 2: a send not sent (the page's gate refused it) goes back to the composer.
     onNotSent: (content) => insertToComposerRef.current?.(content),
