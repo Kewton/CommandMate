@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runScopePinsChild } from '../../../../scripts/orchestrate/contract.mjs';
 import { scopePins } from '../../../../scripts/orchestrate/scope-pins.mjs';
 import { walkTree } from '../../../helpers/tolerant-walk';
 
@@ -521,6 +522,21 @@ describe('S6: mention by the scope glob or by the generated goal', () => {
     },
     30_000
   );
+
+  it(
+    'S6: 陰性 goal に long-contract.test.ts、試験は contract.test.ts -> 言及なし',
+    () => {
+      const testRel = 'tests/unit/contract.test.ts';
+      const { wt } = tree(testRel);
+      const config = { ...baseConfig, key: '4985-s6-boundary', scope: ['docs/x.md'], issueBody: 'goal に long-contract.test.ts と contract.test.tsx' };
+      const run = generate(config, ['--worktree', wt, '--stdout']);
+      const lines = pinLines(run.stderr);
+      expect(lines[0]).toContain('言及の無い試験=1');
+      expect(lines[0]).toContain('言及の在る試験=0');
+      expect(lines).toContain(`contract: pins: #${ISSUE}: [text] docs/x.md — ${testRel}`);
+    },
+    30_000
+  );
 });
 
 describe('S7: scope expansion', () => {
@@ -565,7 +581,7 @@ describe('S7: scope expansion', () => {
 });
 
 describe('S8: five forms that cannot be seen', () => {
-  it('S8: each of the five forms is absent from the hits, the last line names them, and zero says it is not proof', () => {
+  it('S8: each of the eight forms is absent from the hits, the last line names them, and zero says it is not proof', () => {
     const wt = tempDir('cm-scope-pins-4985-s8-');
     const a = 'export const a = 1;\n';
     const b = 'export const b = 2;\n';
@@ -610,6 +626,9 @@ describe('S8: five forms that cannot be seen', () => {
       '組み立てたパス',
       '関数や表の名前だけで固定する試験',
       'import だけの試験',
+      '根の印が無く相対のパスで読む試験',
+      '正規表現や 12 字より短い字だけで固定する試験',
+      '上の比べの形でない大きさの上限',
     ]) {
       expect(lines[lines.length - 1]).toContain(form);
     }
@@ -785,6 +804,82 @@ describe('S9〜S12: the contract, exit codes and stderr are not changed by pins'
   );
 
   it(
+    'S9: 対照: 病的な scope は 10 秒で止まり、試験の無い木と stdout・契約・sidecar・exit が同じ',
+    () => {
+      const a = 'a'.repeat(120);
+      const config = {
+        ...baseConfig,
+        key: '4985-s9-glob',
+        scope: ['docs/*a*a*a*a*a*a*b', '.commandmate/verify.yaml'],
+      };
+      const makeTree = (withTests: boolean) => {
+        const wt = tempDir('cm-scope-pins-4985-s9-glob-');
+        writeFile(wt, `docs/${a}`, 'long-name-file');
+        writeFile(wt, '.commandmate/verify.yaml', 'gates: []\n');
+        if (withTests) writeFile(wt, 'tests/unit/any.test.ts', 'const x = 1;\n');
+        return wt;
+      };
+      const withWt = makeTree(true);
+      const withoutWt = makeTree(false);
+      const start = Date.now();
+      const withRun = generate(config, ['--worktree', withWt, '--stdout']);
+      const elapsed = Date.now() - start;
+      const withoutRun = generate(config, ['--worktree', withoutWt, '--stdout']);
+      expect(withRun.status).toBe(0);
+      expect(withoutRun.status).toBe(0);
+      expect(withRun.stdout).toBe(withoutRun.stdout);
+      expect(fs.readFileSync(sidecarOf(withWt)).equals(fs.readFileSync(sidecarOf(withoutWt)))).toBe(true);
+      const lines = pinLines(withRun.stderr);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('調べていない');
+      expect(elapsed).toBeGreaterThanOrEqual(9000);
+      expect(elapsed).toBeLessThan(20000);
+    },
+    30000
+  );
+
+  it(
+    'S9: 対照: 20 MB の試験の木も、試験の無い木と stdout・契約・sidecar・exit が同じ',
+    () => {
+      const config = {
+        ...baseConfig,
+        key: '4985-s9-big',
+        scope: ['docs/big-target.md', '.commandmate/verify.yaml'],
+      };
+      const makeTree = (withBigTest: boolean) => {
+        const wt = tempDir('cm-scope-pins-4985-s9-big-');
+        writeFile(wt, 'docs/big-target.md', 'big-target-content');
+        writeFile(wt, '.commandmate/verify.yaml', 'gates: []\n');
+        if (withBigTest) {
+          const prefix = Buffer.from(
+            "const ROOT = path.resolve(__dirname, '../../..');\nconst FILE = path.join(ROOT, 'docs', 'big-target.md');\n"
+          );
+          const big = Buffer.concat([prefix, Buffer.alloc(20 * 1024 * 1024 - prefix.length, 0x20)]);
+          writeFile(wt, 'tests/unit/big.test.ts', big);
+        }
+        return wt;
+      };
+      const bigWt = makeTree(true);
+      const plainWt = makeTree(false);
+      try {
+        const bigRun = generate(config, ['--worktree', bigWt, '--stdout']);
+        const plainRun = generate(config, ['--worktree', plainWt, '--stdout']);
+        expect(bigRun.status).toBe(0);
+        expect(plainRun.status).toBe(0);
+        expect(bigRun.stdout).toBe(plainRun.stdout);
+        expect(fs.readFileSync(sidecarOf(bigWt)).equals(fs.readFileSync(sidecarOf(plainWt)))).toBe(true);
+        const lines = pinLines(bigRun.stderr);
+        expect(lines.length).toBeGreaterThan(0);
+        expect(lines[0]).toContain('大きい試験=1');
+        expect(lines[0]).not.toContain('調べていない');
+      } finally {
+        fs.rmSync(bigWt, { recursive: true, force: true });
+      }
+    },
+    30000
+  );
+
+  it(
     'S12: 対照: S1 and S2 have no contract: note: line and write only the contract and the sidecar',
     () => {
       const s1 = s1Tree();
@@ -818,6 +913,7 @@ describe('S13〜S14: outside the worktree, large/binary files', () => {
     writeFile(outer, 'outside/abs.txt', secret);
     writeFile(outer, 'outside/dir/inner.txt', secret);
     writeFile(wt, 'ok.txt', 'inside-only-content');
+    writeFile(wt, 'walk/real.txt', 'inside-walk-content');
     writeFile(
       wt,
       'tests/unit/inside.test.ts',
@@ -827,6 +923,8 @@ describe('S13〜S14: outside the worktree, large/binary files', () => {
     fs.symlinkSync(path.join(outer, 'outside', 'dir'), path.join(wt, 'link-dir'));
     fs.symlinkSync(path.join(outer, 'outside', 'abs.txt'), path.join(wt, 'tests', 'unit', 'outside-link.test.ts'));
     fs.symlinkSync('..', path.join(wt, 'tests', 'unit', 'loop'));
+    fs.symlinkSync(path.join(outer, 'outside', 'abs.txt'), path.join(wt, 'walk', 'link-out.txt'));
+    fs.symlinkSync(path.join(outer, 'outside', 'dir'), path.join(wt, 'walk', 'link-dir-out'));
     const lines = scopePins(
       {
         issue: ISSUE,
@@ -837,14 +935,15 @@ describe('S13〜S14: outside the worktree, large/binary files', () => {
           'link-dir/**',
           'ok.txt',
           'tests/unit/loop/**',
+          'walk/**',
         ],
       },
       { worktree: wt }
     );
     const text = lines.join('\n');
-    expect(lines[0]).toContain('引いたファイル=1');
+    expect(lines[0]).toContain('引いたファイル=2');
     expect(lines[0]).toContain('まだ無いファイル=0');
-    expect(lines[0]).toContain('引いていない=6');
+    expect(lines[0]).toContain('引いていない=8');
     expect(lines[0]).toContain('見た試験=1');
     expect(lines[0]).toContain('名前だけ=0');
     expectNoDetailMarks(lines);
@@ -901,5 +1000,427 @@ describe('S13〜S14: outside the worktree, large/binary files', () => {
     );
     expect(text).not.toContain('[text] data/over.bin');
     expect(text).not.toContain('[text] data/nul.bin');
+  });
+});
+
+describe('S15: 大きさの上限の形（本物の試験の行から・1 形 1 本の木）', () => {
+  function runSizeShape(fileRel: string, fileSize: number, testSource: string): string[] {
+    const wt = tempDir('cm-scope-pins-4985-size-');
+    writeFile(wt, fileRel, 'x'.repeat(fileSize));
+    writeFile(wt, 'tests/unit/size-shape.test.ts', testSource);
+    return scopePins({ issue: ISSUE, scope: [fileRel] }, { worktree: wt });
+  }
+
+  function expectNoSize(lines: string[]): void {
+    expect(hitLines(lines).some((line) => line.includes('[size]'))).toBe(false);
+    expect(lines[0]).toContain('名前だけ=1');
+  }
+
+  it('S15: module-reference-size-guard-3754: bytes: Buffer.byteLength(text, utf8) / size.bytes > MAX_BYTES / const MAX_BYTES = 2_200 -> [size] 2200', () => {
+    const source = [
+      "const REPO_ROOT = path.resolve(__dirname, '../../..');",
+      "const DOC = path.join(REPO_ROOT, 'docs/module-reference.md');",
+      'const MAX_BYTES = 2_200;',
+      'interface Size { bytes: number; }',
+      'export function measure(text: string): Size {',
+      "  return { bytes: Buffer.byteLength(text, 'utf8') };",
+      '}',
+      'export function overCeiling(size: Size): string[] {',
+      '  const over: string[] = [];',
+      "  if (size.bytes > MAX_BYTES) over.push('bytes');",
+      '  return over;',
+      '}',
+    ].join('\n');
+    const lines = runSizeShape('docs/module-reference.md', 2100, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/module-reference.md 上限 2200・今 2100・残り 100 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: orchestrate-team-size-4546: size <= TEAM_MD_SIZE_LIMIT_BYTES / export const = 24000 -> [size] 24000', () => {
+    const source = [
+      "const REPO_ROOT = path.resolve(__dirname, '../../..');",
+      "export const TEAM_MD_RELATIVE_PATH = 'docs/orchestrate/team.md';",
+      'export const TEAM_MD_SIZE_LIMIT_BYTES = 24000;',
+      'const file = path.join(REPO_ROOT, TEAM_MD_RELATIVE_PATH);',
+      'const size = fs.statSync(file).size;',
+      'const result = { size, limit: TEAM_MD_SIZE_LIMIT_BYTES, ok: size <= TEAM_MD_SIZE_LIMIT_BYTES };',
+    ].join('\n');
+    const lines = runSizeShape('docs/orchestrate/team.md', 23000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/orchestrate/team.md 上限 24000・今 23000・残り 1000 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: full-unit-reason-4875: size <= 108000 ? ... -> [size] 108000', () => {
+    const source = [
+      "const REPO = path.resolve(__dirname, '../../..');",
+      "const file = path.join(REPO, '.claude/commands/orchestrate.md');",
+      'const size = fs.statSync(file).size;',
+      'const result = {',
+      "  size: size <= 108000 ? '<=108000' : String(size),",
+      '};',
+    ].join('\n');
+    const lines = runSizeShape('.claude/commands/orchestrate.md', 107992, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] .claude/commands/orchestrate.md 上限 108000・今 107992・残り 8 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: full-unit-reason-4875: 上の形と比べに使わない 5400（5400 より小さい 5380-byte package.json）-> [size] に出ない', () => {
+    const source = [
+      "const REPO = path.resolve(__dirname, '../../..');",
+      "const file = path.join(REPO, 'package.json');",
+      'const size = fs.statSync(file).size;',
+      'const result = {',
+      "  size: size <= 108000 ? '<=108000' : String(size),",
+      '  near: 5400,',
+      '};',
+    ].join('\n');
+    const lines = runSizeShape('package.json', 5380, source);
+    expectNoSize(lines);
+  });
+
+  it('S15: orchestrate-s12-fields-4643: toBeLessThanOrEqual(MAX_ROLE_BODY_BYTES = 16384) 対照 -> [size] 16384', () => {
+    const source = [
+      "const REPO_ROOT = path.resolve(__dirname, '../../..');",
+      "export const PM = 'docs/orchestrate/roles/project-manager.md';",
+      'const MAX_ROLE_BODY_BYTES = 16384;',
+      'expect(fs.statSync(path.join(REPO_ROOT, PM)).size).toBeLessThanOrEqual(MAX_ROLE_BODY_BYTES);',
+    ].join('\n');
+    const lines = runSizeShape('docs/orchestrate/roles/project-manager.md', 16000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/orchestrate/roles/project-manager.md 上限 16384・今 16000・残り 384 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: check-claudemd-size: toBeLessThanOrEqual(35000) 対照 -> [size] 35000', () => {
+    const source = [
+      "const REPO_ROOT = path.resolve(__dirname, '../../..');",
+      "const CLAUDE_MD = path.join(REPO_ROOT, 'CLAUDE.md');",
+      'const result = { size: fs.statSync(CLAUDE_MD).size };',
+      'expect(result.size).toBeLessThanOrEqual(35000);',
+    ].join('\n');
+    const lines = runSizeShape('CLAUDE.md', 34000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] CLAUDE.md 上限 35000・今 34000・残り 1000 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: dev-team-doc-4239: Buffer.byteLength toBeLessThanOrEqual(118000) 対照 -> [size] 118000', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const o = fs.readFileSync(path.join(ROOT, '.claude/commands/orchestrate.md'), 'utf8');",
+      'expect(Buffer.byteLength(o)).toBeLessThanOrEqual(118000);',
+    ].join('\n');
+    const lines = runSizeShape('.claude/commands/orchestrate.md', 107992, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] .claude/commands/orchestrate.md 上限 118000・今 107992・残り 10008 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: orchestrate-claude-model-tier-2770: toBeLessThanOrEqual(118_000) 対照 -> [size] 118000', () => {
+    const source = [
+      "const REPO_ROOT = path.resolve(__dirname, '../../..');",
+      "const ORCHESTRATE_PATH = '.claude/commands/orchestrate.md';",
+      "const orchestrate = fs.readFileSync(path.join(REPO_ROOT, ORCHESTRATE_PATH), 'utf-8');",
+      "expect(Buffer.byteLength(orchestrate, 'utf-8')).toBeLessThanOrEqual(118_000);",
+    ].join('\n');
+    const lines = runSizeShape('.claude/commands/orchestrate.md', 107992, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] .claude/commands/orchestrate.md 上限 118000・今 107992・残り 10008 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: landing-page: toBeLessThan(1_000_000) 対照 -> [size] 1000000', () => {
+    const source = [
+      "const REPO_ROOT = path.resolve(__dirname, '../../..');",
+      "const WEBSITE_DIR = path.join(REPO_ROOT, 'website');",
+      "const MEDIA_DIR = path.join('assets', 'media');",
+      "const PHONE_DEMO = 'phone-team.mp4';",
+      "const PHONE_DEMO_PATH = 'website/assets/media/phone-team.mp4';",
+      'const size = (file: string): number => fs.statSync(path.join(WEBSITE_DIR, MEDIA_DIR, file)).size;',
+      'expect(size(PHONE_DEMO)).toBeLessThan(1_000_000);',
+    ].join('\n');
+    const lines = runSizeShape('website/assets/media/phone-team.mp4', 950000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] website/assets/media/phone-team.mp4 上限 1000000・今 950000・残り 50000 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: 新しい比べ <: ok: bytes < CAP (const CAP = 10_000) -> [size] 10000', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const CAP = 10_000;',
+      "const text = fs.readFileSync(FILE, 'utf8');",
+      "const bytes = Buffer.byteLength(text, 'utf8');",
+      'const ok = bytes < CAP;',
+    ].join('\n');
+    const lines = runSizeShape('docs/target.md', 9000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/target.md 上限 10000・今 9000・残り 1000 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: 新しい比べ <=: size <= CAP (const CAP = 10_000) -> [size] 10000', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const CAP = 10_000;',
+      'const size = fs.statSync(FILE).size;',
+      'const ok = size <= CAP;',
+    ].join('\n');
+    const lines = runSizeShape('docs/target.md', 9500, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/target.md 上限 10000・今 9500・残り 500 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: 新しい比べ >: size.bytes > CAP (const CAP = 10_000) -> [size] 10000', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const CAP = 10_000;',
+      "const bytes = Buffer.byteLength(fs.readFileSync(FILE, 'utf8'), 'utf8');",
+      'const size = { bytes: fs.statSync(FILE).size };',
+      "if (size.bytes > CAP) throw new Error('over');",
+    ].join('\n');
+    const lines = runSizeShape('docs/target.md', 9000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/target.md 上限 10000・今 9000・残り 1000 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: 新しい比べ >=: if (bytes >= CAP) fail (const CAP = 10_000) -> [size] 10000', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const CAP = 10_000;',
+      "const bytes = Buffer.byteLength(fs.readFileSync(FILE, 'utf8'), 'utf8');",
+      "if (bytes >= CAP) throw new Error('over');",
+    ].join('\n');
+    const lines = runSizeShape('docs/target.md', 9000, source);
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [size] docs/target.md 上限 10000・今 9000・残り 1000 bytes — tests/unit/size-shape.test.ts`
+    );
+  });
+
+  it('S15: 陰性 names.size > 0（4 桁より小さい数）-> [size] に出ない', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      "const names = new Set(['a']);",
+      "if (names.size > 0) throw new Error('empty');",
+    ].join('\n');
+    expectNoSize(runSizeShape('docs/target.md', 60, source));
+  });
+
+  it('S15: 陰性 seen.size < 64（4 桁より小さい数）-> [size] に出ない', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const seen = new Map();',
+      "if (seen.size < 64) throw new Error('few');",
+    ].join('\n');
+    expectNoSize(runSizeShape('docs/target.md', 60, source));
+  });
+
+  it('S15: 陰性 import した定数だけ（CAP）-> [size] に出ない', () => {
+    const source = [
+      "import { CAP } from '../../../src/cap.mjs';",
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const size = fs.statSync(FILE).size;',
+      "if (size >= CAP) throw new Error('over');",
+    ].join('\n');
+    expectNoSize(runSizeShape('docs/target.md', 9000, source));
+  });
+
+  it('S15: 陰性 fontsize > 1000 / maxbytes < CAP / $byteLength(...) > 1000（ファイル 900 bytes は 1000 の [size] に当たる数）-> [size] に出ない', () => {
+    const source = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'target.md');",
+      'const CAP = 1_000;',
+      'const fontsize = 1000;',
+      'const maxbytes = 1000;',
+      "const text = fs.readFileSync(FILE, 'utf8');",
+      "if (fontsize > 1000) throw new Error('font');",
+      "if (maxbytes < CAP) throw new Error('bytes');",
+      "if ($byteLength(text) > 1000) throw new Error('byteLength');",
+    ].join('\n');
+    expectNoSize(runSizeShape('docs/target.md', 900, source));
+  });
+});
+
+describe('S16: 子の node・大きい試験・template の ${…}（レビューの直し）', () => {
+  function fakeScript(source: string): string {
+    const dir = tempDir('cm-scope-pins-4985-fake-');
+    const file = path.join(dir, 'fake.mjs');
+    fs.writeFileSync(file, source);
+    return file;
+  }
+
+  function runFake(source: string, timeoutMs = 1000): string[] {
+    return runScopePinsChild(
+      { issue: ISSUE, scope: ['docs/x.md'] },
+      { worktree: tempDir('cm-scope-pins-4985-fake-wt-'), script: fakeScript(source), timeoutMs }
+    );
+  }
+
+  function expectNotInspected(lines: string[], reason: string): void {
+    expect(lines).toEqual([`contract: pins: #${ISSUE}: 調べていない: ${reason}`]);
+  }
+
+  const CHILD_FAILURES: Array<[string, string, string]> = [
+    ['時間切れ', 'setInterval(() => {}, 1000);\n', '時間切れ'],
+    ['signal (process.abort)', 'process.abort();\n', 'signal SIGABRT'],
+    ['exit 3', 'process.exit(3);\n', '終了コード 3'],
+    ['JSON でない字', "process.stdout.write('not json');\n", '出力が JSON ではない'],
+    ['4 MB 超', "process.stdout.write('x'.repeat(5 * 1024 * 1024));\n", '出力が大きい'],
+    ['頭の違う行', "process.stdout.write(JSON.stringify(['contract: pins: #9999: wrong']));\n", '行の頭が違う'],
+    ['字の配列でない', "process.stdout.write(JSON.stringify(['ok', 1]));\n", '出力が字の配列ではない'],
+  ];
+
+  for (const [label, source, reason] of CHILD_FAILURES) {
+    it(`S16: 子の失敗 ${label} -> 調べていない 1 行`, () => {
+      expectNotInspected(runFake(source, 250), reason);
+    });
+  }
+
+  it('S16: 子の node には --max-old-space-size=512 が渡る（process.execArgv）', () => {
+    const lines = runFake(
+      "process.stdout.write(JSON.stringify(['contract: pins: #4985: ' + process.execArgv.join(' ')]));\n"
+    );
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('--max-old-space-size=512');
+  });
+
+  it('S16: goal の関数が投げても 1 行の 調べていない を返し、投げない', () => {
+    const lines = runScopePinsChild(
+      { issue: ISSUE, scope: ['docs/x.md'] },
+      {
+        worktree: tempDir('cm-scope-pins-4985-goal-throw-'),
+        goal: () => {
+          throw new Error('goal failed');
+        },
+        script: fakeScript("process.stdout.write(JSON.stringify(['contract: pins: #4985: ok']));\n"),
+      }
+    );
+    expectNotInspected(lines, '引数を作れない');
+  });
+
+  it('S16: JSON.stringify が投げても 1 行の 調べていない を返し、投げない', () => {
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    const lines = runScopePinsChild(
+      { issue: ISSUE, scope: [loop] },
+      { worktree: tempDir('cm-scope-pins-4985-stringify-throw-'), script: fakeScript("process.stdout.write('[]');\n") }
+    );
+    expectNotInspected(lines, '引数を作れない');
+  });
+
+  it('S16: 子の stderr はそのまま流さない', () => {
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const lines = runFake(
+        "process.stderr.write('CHILD-STDERR-LEAK');\nprocess.stdout.write(JSON.stringify(['contract: pins: #4985: ok']));\n"
+      );
+      expect(lines).toEqual(['contract: pins: #4985: ok']);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  function hugeTest(size: number): string {
+    const head = [
+      "const ROOT = path.resolve(__dirname, '../../..');",
+      "const FILE = path.join(ROOT, 'docs', 'big-target.md');",
+      "const needle = 'big-target-content-4985';",
+    ].join('\n');
+    return head + ' '.repeat(size - head.length);
+  }
+
+  it('S16: ちょうど 1 MB の試験は解析する（[text] に出て 大きい試験=0）', () => {
+    const wt = tempDir('cm-scope-pins-4985-1mb-exact-');
+    writeFile(wt, 'docs/big-target.md', 'big-target-content-4985');
+    writeFile(wt, 'tests/unit/big.test.ts', hugeTest(1048576));
+    const lines = scopePins({ issue: ISSUE, scope: ['docs/big-target.md'] }, { worktree: wt });
+    expect(lines[0]).toContain('見た試験=1');
+    expect(lines[0]).toContain('大きい試験=0');
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [text] docs/big-target.md — tests/unit/big.test.ts`
+    );
+  });
+
+  it('S16: 1 MB + 1 byte の試験は解析しない（大きい試験=1、当たらない）', () => {
+    const wt = tempDir('cm-scope-pins-4985-1mb-over-');
+    writeFile(wt, 'docs/big-target.md', 'big-target-content-4985');
+    writeFile(wt, 'tests/unit/big.test.ts', hugeTest(1048577));
+    const lines = scopePins({ issue: ISSUE, scope: ['docs/big-target.md'] }, { worktree: wt });
+    expect(lines[0]).toContain('見た試験=1');
+    expect(lines[0]).toContain('大きい試験=1');
+    expect(lines[0]).toContain('名前だけ=0');
+    expectNoDetailMarks(lines);
+  });
+
+  it('S16: template の ${…} の中の正規表現の後ろの字も見る（本物の replace 行）', () => {
+    const wt = tempDir('cm-scope-pins-4985-template-regex-');
+    writeFile(wt, 'docs/tricky.md', 'tricky-file-content-4985');
+    writeFile(
+      wt,
+      'tests/unit/tricky.test.ts',
+      [
+        "const ROOT = path.resolve(__dirname, '../../..');",
+        "const FILE = path.join(ROOT, 'docs', 'tricky.md');",
+        "const s = 'x';",
+        "const quoted = `'${s.replace(/'/g, `'\\\\''`)}'`;",
+        "const needle = 'tricky-file-content-4985';",
+      ].join('\n')
+    );
+    const lines = scopePins({ issue: ISSUE, scope: ['docs/tricky.md'] }, { worktree: wt });
+    expect(lines).toContain(`contract: pins: #${ISSUE}: [text] docs/tricky.md — tests/unit/tricky.test.ts`);
+  });
+
+  it('S16: template の ${…} の中のブロックコメントの後ろの字も見る', () => {
+    const wt = tempDir('cm-scope-pins-4985-template-block-comment-');
+    writeFile(wt, 'docs/comment-tricky.md', 'comment-tricky-content-4985');
+    writeFile(
+      wt,
+      'tests/unit/comment-tricky.test.ts',
+      [
+        "const ROOT = path.resolve(__dirname, '../../..');",
+        "const FILE = path.join(ROOT, 'docs', 'comment-tricky.md');",
+        "const s = 'x';",
+        "const value = `${s /* it's } */ + 'x'}`;",
+        "const needle = 'comment-tricky-content-4985';",
+      ].join('\n')
+    );
+    const lines = scopePins({ issue: ISSUE, scope: ['docs/comment-tricky.md'] }, { worktree: wt });
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [text] docs/comment-tricky.md — tests/unit/comment-tricky.test.ts`
+    );
+  });
+
+  it('S16: template の ${…} の中の行コメントの後ろの字も見る', () => {
+    const wt = tempDir('cm-scope-pins-4985-template-line-comment-');
+    writeFile(wt, 'docs/line-comment-tricky.md', 'line-comment-tricky-content');
+    writeFile(
+      wt,
+      'tests/unit/line-comment-tricky.test.ts',
+      [
+        "const ROOT = path.resolve(__dirname, '../../..');",
+        "const FILE = path.join(ROOT, 'docs', 'line-comment-tricky.md');",
+        "const s = 'x';",
+        "const value = `${s // it's }",
+        " + 'x'}`;",
+        "const needle = 'line-comment-tricky-content';",
+      ].join('\n')
+    );
+    const lines = scopePins({ issue: ISSUE, scope: ['docs/line-comment-tricky.md'] }, { worktree: wt });
+    expect(lines).toContain(
+      `contract: pins: #${ISSUE}: [text] docs/line-comment-tricky.md — tests/unit/line-comment-tricky.test.ts`
+    );
   });
 });

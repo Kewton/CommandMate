@@ -374,26 +374,28 @@ table:
 行の印と読む順（上から最初に当たった印だけに数える）:
 
 1. `[sha]` — 試験がファイルの今の中身の sha256 を持つ。期待の更新が要る。
-2. `[size]` — 試験がパスと `process.cwd()` / `__dirname` / `import.meta`、`.size` / `byteLength`、`toBeLessThan` / `toBeLessThanOrEqual` と上限の数を持つ。出す数は上限 − 今の bytes。残りを goal に書いた上限と比べる。試験が `toBeLessThan` か `toBeLessThanOrEqual` かで残りが 1 byte 違い得る。
+2. `[size]` — 試験がパスと `process.cwd()` / `__dirname` / `import.meta`、`.size` / `byteLength`、`toBeLessThan` / `toBeLessThanOrEqual` と上限の数を持つ。`bytes`・`size`（`x.bytes`・`x.size` も）・`byteLength(…)` を `<`・`<=`・`>`・`>=` で 4 桁以上の数か同じ試験の `const 名前 = 数`（大文字）と比べる形も見る。上限には比べた相手の数だけを使い、`toBeLessThan` / `toBeLessThanOrEqual` の道は今のまま。出す数は上限 − 今の bytes。残りを goal に書いた上限と比べる。試験が `toBeLessThan` か `toBeLessThanOrEqual` かで残りが 1 byte 違い得る。
 3. `[text]` — 試験がパスの名前と 12 字以上の 1 行の文字列を持つ。名前を見て、変える字を固定しているなら、その試験を scope か goal に入れる。
 4. 名前だけ — パスの名前だけを持つ。数だけ出す。
 
 試験のパスが scope に当たるか、ファイル名が goal の字に在るときは「言及あり」として `[sha]`・`[text]` に出さない（数だけ言う）。`[size]` は言及があっても出る（`（言及あり）`）。
 
-拾えない形は出力の最後の行にいつも出る 5 つ: フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験。0 件は「無い」ではない。`.github/workflows` の全部をまとめた sha を固定する試験（#4973）は出ない例。
+拾えない形は出力の最後の行にいつも出る 8 つ: フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、上の比べの形でない大きさの上限。0 件は「無い」ではない。「名前だけ」は数に入るだけで安全という意味ではない。`.github/workflows` の全部をまとめた sha を固定する試験（#4973）は出ない例。
 
 誤って当たる形: `path.join(DOCS_DIR, 'CLAUDE.md')` のように変数を挟むと、変数の指す先が字では分からないので直下の `CLAUDE.md` に当たる。一時の木に同じ名前のファイルを書くだけの試験も `[text]` に出る。
+
+契約を作る側は `scope-pins.mjs` を子の node（`--max-old-space-size=512`、時間切れ 10 秒、`SIGKILL`、maxBuffer 4 MB、環境変数は足さない）で起こし、時間切れ・signal・0 以外の exit・maxBuffer 超え・起動の失敗・JSON でない出力・行の頭の違いは「調べていない: <理由>」の 1 行にして exit は変えない。子の stderr はそのまま流さない。1 MB（1,048,576 bytes）を超える試験は解析せず、最初の行に `大きい試験=<数>` を出す。
 
 実測（L1、2026-12-25。土台は各契約の作られた develop。試験の本数で、重なりは 1 と数える）:
 
 | 契約 | [sha] | [size] | [text] | 計 | 名前だけ（組） |
 |---|---|---|---|---|---|
 | #4981 の 1 回目 | 1 | 0 | 20 | 21 | 51 |
-| #4878 | 0 | 4 | 54 | 56 | 10 |
+| #4878 | 0 | 5 | 54 | 56 | 10 |
 | #4868 | 0 | 1 | 15 | 16 | 4 |
-| #4974 B | 0 | 4 | 46 | 49 | 9 |
+| #4974 B | 0 | 5 | 46 | 49 | 9 |
 | #4950 | 0 | 0 | 28 | 28 | 4 |
 
 - 見落としていた 3 本: #4981 の `full-unit-reason-4875.oracle` が `[sha]`、`contract-message-goal-coherence` が `[text]`、#4878 の `orchestrate-size-headroom-4276` が `[size]`（残り 8）に出る。
-- 関係の無い当たり: #4981 の 21 本を 1 本ずつ見て 6 本（verify-draft・contract-lint-sh-4527・require-commit-conformance・record-scenes・lint-sh-notice-3478・table-contract-4664。どれも scope の本物のファイルを読まない）。ほかの 4 件は数えていない。
-- 所要: 試験 約 3,770 本で 0.4〜1.3 秒（引くファイルの数で変わる）。
+- 関係の無い当たり: #4981 の 21 本を 1 本ずつ見て 5 本（verify-draft・contract-lint-sh-4527・require-commit-conformance・record-scenes・lint-sh-notice-3478。どれも scope の本物のファイルを読まない）。ほかの 4 件は数えていない。table-contract-4664 は全部のコードを歩いて本物を読むので関係が在る。
+- 所要: 試験 約 3,770 本で、子の node の起動も入れて 0.3〜1.4 秒（引くファイルの数で変わる。load1 15〜20 の時の値）。

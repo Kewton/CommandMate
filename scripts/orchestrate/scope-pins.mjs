@@ -11,6 +11,8 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { expandBraces, hasBalancedBraces, matchesPath } from './glob-path.mjs';
 
 const TEST_FILE = /\.(?:test|spec|oracle)\.tsx?$/;
@@ -20,7 +22,7 @@ const MAX_GLOB_FILES = 40;
 const TEXT_BYTES_LIMIT = 1024 * 1024;
 
 const NOT_SHOWN =
-  'フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験は、ここに出ない。0 件は『無い』ではない';
+  'フォルダごと読む試験、複数のファイルをまとめた hash、組み立てたパス、関数や表の名前だけで固定する試験、import だけの試験、根の印が無く相対のパスで読む試験、正規表現や 12 字より短い字だけで固定する試験、上の比べの形でない大きさの上限は、ここに出ない。0 件は『無い』ではない';
 const NOT_FOUND = '見つからなかった（無い事の証拠ではない）';
 
 const isExcludedPath = (rel) =>
@@ -266,6 +268,24 @@ function scanSource(source) {
               at += 2;
               continue;
             }
+            if (inner === '/' && source[at + 1] === '/') {
+              at += 2;
+              while (at < length && source[at] !== '\n' && source[at] !== '\r') at += 1;
+              continue;
+            }
+            if (inner === '/' && source[at + 1] === '*') {
+              at += 2;
+              while (at < length && !(source[at] === '*' && source[at + 1] === '/')) at += 1;
+              if (at < length) at += 2;
+              continue;
+            }
+            if (inner === '/') {
+              const next = skipRegexLiteral(source, at);
+              if (next !== -1) {
+                at = next;
+                continue;
+              }
+            }
             if (inner === "'" || inner === '"' || inner === '`') {
               const quote = inner;
               at += 1;
@@ -296,28 +316,10 @@ function scanSource(source) {
       at = end;
       continue;
     }
-    if (ch === '/' && looksLikeRegexStart(source, at)) {
-      let probe = at + 1;
-      let inClass = false;
-      let closed = false;
-      while (probe < length) {
-        const c = source[probe];
-        if (c === '\\') {
-          probe += 2;
-          continue;
-        }
-        if (c === '\n' || c === '\r') break;
-        if (c === '[') inClass = true;
-        else if (c === ']') inClass = false;
-        else if (c === '/' && !inClass) {
-          closed = true;
-          break;
-        }
-        probe += 1;
-      }
-      if (closed) {
-        at = probe + 1;
-        while (at < length && /[A-Za-z]/.test(source[at])) at += 1;
+    if (ch === '/') {
+      const next = skipRegexLiteral(source, at);
+      if (next !== -1) {
+        at = next;
         continue;
       }
     }
@@ -377,6 +379,7 @@ function scanSource(source) {
     values,
     joinPaths: connectors.joinPaths,
     numbers: extractNumbers(code),
+    sizeLimits: sizeComparisonLimits(code),
     hasRoot: /process\s*\.\s*cwd\s*\(\s*\)|__dirname|\bimport\s*\.\s*meta\b/.test(code),
     hasSize: /\.size\b|\bbyteLength\b/.test(code),
     hasToBeLessThan: /\btoBeLessThan(?:OrEqual)?\b/.test(code),
@@ -394,6 +397,29 @@ function looksLikeRegexStart(source, at) {
   while (wordEnd >= 0 && /[A-Za-z0-9_$]/.test(source[wordEnd])) wordEnd -= 1;
   const word = source.slice(wordEnd + 1, probe + 1);
   return ['return', 'case', 'throw', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'yield', 'await'].includes(word);
+}
+
+function skipRegexLiteral(source, at) {
+  if (!looksLikeRegexStart(source, at)) return -1;
+  let probe = at + 1;
+  let inClass = false;
+  while (probe < source.length) {
+    const c = source[probe];
+    if (c === '\\') {
+      probe += 2;
+      continue;
+    }
+    if (c === '\n' || c === '\r') return -1;
+    if (c === '[') inClass = true;
+    else if (c === ']') inClass = false;
+    else if (c === '/' && !inClass) {
+      probe += 1;
+      while (probe < source.length && /[A-Za-z]/.test(source[probe])) probe += 1;
+      return probe;
+    }
+    probe += 1;
+  }
+  return -1;
 }
 
 function decodeEscapes(raw) {
@@ -631,6 +657,25 @@ function extractNumbers(code) {
   return numbers;
 }
 
+function sizeComparisonLimits(code) {
+  const constants = new Map();
+  for (const match of code.matchAll(/\bconst\s+([A-Z][A-Z0-9_]*)\s*=\s*(\d[\d_]*)\s*;?/g)) {
+    constants.set(match[1], Number(match[2].replace(/_/g, '')));
+  }
+  const limits = new Set();
+  const compare = /(?:(?<![\w$])(?:[\w$]+\.)?(?:bytes|size)\b|(?<![\w$])byteLength\s*\([^()]*\))\s*(?:<=|>=|<|>)\s*(\d[\d_]*|[A-Z][A-Z0-9_]*)/g;
+  for (const match of code.matchAll(compare)) {
+    const operand = match[1];
+    if (/^\d/.test(operand)) {
+      const digits = operand.replace(/_/g, '');
+      if (digits.length >= 4) limits.add(Number(digits));
+    } else if (constants.has(operand)) {
+      limits.add(constants.get(operand));
+    }
+  }
+  return [...limits];
+}
+
 function prefixAllowsPath(before) {
   if (before.length === 0) return true;
   const last = before[before.length - 1];
@@ -688,7 +733,8 @@ function sizeLimit(numbers, size) {
 
 function mentionedTest(rel, scope, goal) {
   const base = rel.split('/').pop() ?? rel;
-  if (goal.includes(base)) return true;
+  const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`(?<![\\w.-])${escaped}(?![\\w-])`).test(goal)) return true;
   return scope.some((pattern) => {
     if (typeof pattern !== 'string') return false;
     try {
@@ -736,15 +782,19 @@ export function scopePins(config, { worktree, goal = '' } = {}) {
       if (skipText) textSkipped += 1;
       files.push({ rel, size, sha, text: skipText ? null : buffer.toString('utf8') });
     }
+    let largeTests = 0;
     const allTests = testFiles.map((rel) => {
-      const source = fs.readFileSync(path.join(root, rel), 'utf8');
-      return { rel, source, isMentioned: mentionedTest(rel, scope, goalText) };
+      const bytes = fs.readFileSync(path.join(root, rel));
+      const tooLarge = bytes.length > TEXT_BYTES_LIMIT;
+      if (tooLarge) largeTests += 1;
+      const source = tooLarge ? '' : bytes.toString('utf8');
+      return { rel, source, tooLarge, isMentioned: mentionedTest(rel, scope, goalText) };
     });
     const mentioned = allTests.filter((test) => test.isMentioned).length;
     const shaList = files.map((file) => file.sha);
     const names = [...new Set(files.map((file) => path.posix.basename(file.rel)))].filter((name) => name !== '');
     const tests = allTests
-      .filter(({ source }) => names.some((name) => source.includes(name)) || shaList.some((sha) => source.includes(sha)))
+      .filter(({ source, tooLarge }) => !tooLarge && (names.some((name) => source.includes(name)) || shaList.some((sha) => source.includes(sha))))
       .map(({ rel, source, isMentioned }) => ({ rel, isMentioned, ...scanSource(source) }));
     let nameOnly = 0;
     let anyHit = false;
@@ -760,8 +810,9 @@ export function scopePins(config, { worktree, goal = '' } = {}) {
           continue;
         }
         if (!pathNamed(test, file.rel)) continue;
-        if (test.hasRoot && test.hasSize && test.hasToBeLessThan) {
-          const limit = sizeLimit(test.numbers, file.size);
+        if (test.hasRoot && test.hasSize && (test.hasToBeLessThan || test.sizeLimits.length > 0)) {
+          let limit = test.hasToBeLessThan ? sizeLimit(test.numbers, file.size) : null;
+          if (limit === null && test.sizeLimits.length > 0) limit = sizeLimit(test.sizeLimits, file.size);
           if (limit !== null) {
             anyHit = true;
             sizeHits.push({
@@ -795,7 +846,7 @@ export function scopePins(config, { worktree, goal = '' } = {}) {
     const notExpanded = expansion.unsafe + expansion.overLimit + skippedLinks.size;
     const unmentioned = testFiles.length - mentioned;
     const lines = [
-      `${at} 引いたファイル=${files.length} まだ無いファイル=${expansion.missing} 引いていない=${notExpanded} 見た試験=${testFiles.length} 言及の無い試験=${unmentioned} 言及の在る試験=${mentioned} 名前だけ=${nameOnly} 飛ばした=${textSkipped}（1 MB 超または NUL を含むファイルは [text] を見ない）`,
+      `${at} 引いたファイル=${files.length} まだ無いファイル=${expansion.missing} 引いていない=${notExpanded} 見た試験=${testFiles.length} 言及の無い試験=${unmentioned} 言及の在る試験=${mentioned} 名前だけ=${nameOnly} 飛ばした=${textSkipped} 大きい試験=${largeTests}（1 MB 超または NUL を含むファイルは [text] を見ない）`,
     ];
     shaHits.sort((left, right) => (left.file + left.test < right.file + right.test ? -1 : 1));
     for (const hit of shaHits) lines.push(`${at} [sha] ${hit.file} — ${hit.test}`);
@@ -814,4 +865,16 @@ export function scopePins(config, { worktree, goal = '' } = {}) {
   } catch (error) {
     return [`${at} 調べていない: ${readError(error)}`];
   }
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  let lines;
+  try {
+    const input = JSON.parse(process.argv[2] ?? 'null');
+    lines = scopePins(input, { worktree: input?.worktree, goal: input?.goal });
+  } catch (error) {
+    lines = [`contract: pins: #undefined: 調べていない: ${readError(error)}`];
+  }
+  process.stdout.write(JSON.stringify(lines));
 }
