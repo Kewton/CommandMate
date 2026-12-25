@@ -231,7 +231,7 @@ describe('[#4622] around the table', () => {
     state.answers = ['unknown'];
     act(() => hook.result.current.sendOptimistic('hello', TO_X));
     await wait(15);
-    const [older, newer] = hook.result.current.pending.map((p) => p.tempId);
+    const [older] = hook.result.current.pending.map((p) => p.tempId);
     expect(hook.result.current.pending.map((p) => p.status)).toEqual(['unknown', 'unknown']);
     hook.rerender({ serverMessages: [], timeoutMs: 60_000 });
     await wait(5);
