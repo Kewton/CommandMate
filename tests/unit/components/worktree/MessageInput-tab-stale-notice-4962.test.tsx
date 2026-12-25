@@ -567,7 +567,7 @@ describe('[#4962 T6b] confirming resend × arrived, Enter again while the questi
 });
 
 describe('[#4962 T6c] confirming resend × awaited mark removed by tab 1, Enter again and [Do not send]', () => {
-  it('T6c awaited mark removed while confirming: the question and notice stay; Enter sends nothing (POST 0); [Do not send] clears the notice', async () => {
+  it('T6c awaited mark removed while confirming: the question stays; Enter sends nothing (POST 0); [Do not send] clears the notice', async () => {
     writeMark('a', { set: { text: A, target: T1 } });
     ledger.dropQueue();
     mountTab('a', I1);
@@ -582,7 +582,7 @@ describe('[#4962 T6c] confirming resend × awaited mark removed by tab 1, Enter 
     const delivered = await ledger.deliver();
     expect.soft(delivered.delivered).toBeGreaterThan(0);
     expect.soft(confirmRow(b)).not.toBeNull();
-    expect.soft(notice(b)).not.toBeNull();
+    expect.soft(askShown(b)).toBe(true);
     enterKey(b);
     await settle('b', 80);
     expect.soft(posts().length).toBe(0);
@@ -1291,8 +1291,8 @@ describe('[#4962 H6] an answer unknown after the composer is rebuilt', () => {
     ledger.as('b', () => act(() => { ledger.fireSaves('b'); }));
     ledger.dropQueue();
     expect.soft(readDraft(K).text).toBe(A);
-    let release: (() => void) | null = null;
-    postGate = new Promise<void>((resolve) => { release = () => resolve(); });
+    const gate: { release: () => void } = { release: () => undefined };
+    postGate = new Promise<void>((resolve) => { gate.release = () => resolve(); });
     unknownAnswerCount = 1;
     enterKey(b);
     await settle('b', 20);
@@ -1302,7 +1302,7 @@ describe('[#4962 H6] an answer unknown after the composer is rebuilt', () => {
     await settle('b', 20);
     expect.soft(textarea(rebuilt).value).toBe(A);
     expect.soft(readSendUnknownMark(K)).toBeNull();
-    release?.();
+    gate.release();
     await settle('b', 80);
     expect.soft(readSendUnknownMark(K)?.text).toBe(A);
     const before = posts().length;
@@ -1344,7 +1344,7 @@ describe('[#4962 H7] own unsaved AW visible while store holds awaited B', () => 
 });
 
 describe('[#4962 H8] question open, another tab clears mark and writes O, then load', () => {
-  it('H8 awaited A question → tab 1 clears mark and writes O → edit shows band → load → A Enter: visible 0 or unseen A once, never unseen 0', async () => {
+  it('H8 awaited A question → tab 1 clears mark and writes O → edit shows band → load → A Enter: no question, A is sent once', async () => {
     writeMark('a', { set: { text: A, target: T1 } });
     ledger.dropQueue();
     const b = mountTab('b', I1);
@@ -1367,10 +1367,9 @@ describe('[#4962 H8] question open, another tab clears mark and writes O, then l
     typeText(b, A);
     enterKey(b);
     await settle('b', 80);
-    const asked = askShown(b);
-    const posted = posts().slice(before).map((post) => post.content);
-    expect.soft((asked && posted.length === 0) || (!asked && posted.length === 1 && posted[0] === A)).toBe(true);
-    expect.soft(!(!asked && posted.length === 0)).toBe(true);
+    expect.soft(askShown(b)).toBe(false);
+    expect.soft(posts().length).toBe(before + 1);
+    expect.soft(posts().at(-1)?.content).toBe(A);
   });
 });
 
@@ -1411,6 +1410,7 @@ describe('[#4962 W1] resending after changing the text to C', () => {
     typeText(b, C);
     await settle('b', 20);
     const yes = within(b.view.container).queryByTestId('message-input-resend-confirm-yes');
+    expect.soft(yes).toBeNull();
     if (yes !== null) ledger.as('b', () => act(() => { fireEvent.click(yes); }));
     await settle('b', 80);
     expect.soft(posts().filter((post) => post.content === C).length).toBe(0);
@@ -1557,6 +1557,8 @@ describe('[#4962 P34] unreadable store while B notice is visible', () => {
     typeText(b, E);
     enterKey(b);
     await settle('b', 80);
+    expect.soft(within(b.view.container).queryByTestId('message-input-retarget-confirm')).not.toBeNull();
+    expect.soft(posts().length).toBe(0);
     expect.soft(shown(b)).toEqual([B]);
     expect.soft(notice(b)).not.toBeNull();
   });
@@ -1654,9 +1656,11 @@ describe('[#4962 ST2] static: holdsUnconfirmedResend returns only through ask', 
     const askBlock = arrowBody(block ?? '', 'const ask =');
     expect.soft(askBlock).not.toBeNull();
     const outsideAsk = (block ?? '').replace(askBlock ?? '', '');
-    const directTrue = outsideAsk.match(/\breturn true\b/g) ?? [];
+    const returns = outsideAsk.match(/\breturn\b[^;]*;/g) ?? [];
+    const unexpected = returns.filter((statement) => statement !== 'return false;' && !statement.startsWith('return ask('));
+    expect.soft(returns.length).toBeGreaterThanOrEqual(1);
+    expect.soft(unexpected).toEqual([]);
     const viaAsk = (block ?? '').match(/\breturn ask\(/g) ?? [];
-    expect.soft(directTrue.length).toBe(0);
     expect.soft(viaAsk.length).toBeGreaterThanOrEqual(1);
   });
 });

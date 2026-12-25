@@ -873,7 +873,8 @@ export const MessageInput = memo(function MessageInput({ worktreeId, onMessageSe
     // before wrote is asked about too; what is found is held here first, so the question is seen.
     // Issue #4962: an entry shown before a storage event (or just removed in the store) is still visible.
     // The first item found (this key, then the splits in order) is the one asked about and the one a yes
-    // passes — the same store gives the same item, so one yes never asks twice.
+    // passes — the same store gives the same item. A yes names that item's key: when the store changed in
+    // between and another key's item is found first, it asks once more.
     if (!paneUnknownMarksRef.current) return false;
     const shownPane = paneMarksRef.current.key === key ? paneMarksRef.current.entries : [];
     const now = readDraft(key);
