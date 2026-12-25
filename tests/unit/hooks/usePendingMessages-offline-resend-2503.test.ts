@@ -28,7 +28,7 @@ const ONLINE: PendingConnectivity = { offline: false, reachable: true };
 /** The device claims a network but nothing has answered yet (captive portal). */
 const UNCONFIRMED: PendingConnectivity = { offline: false, reachable: false };
 
-function serverUserMessage(content: string, id: string, timeMs: number): ChatMessage {
+function serverUserMessage(content: string, id: string, timeMs: number, operationKeys?: string[]): ChatMessage {
   return {
     id,
     worktreeId: 'w1',
@@ -37,7 +37,18 @@ function serverUserMessage(content: string, id: string, timeMs: number): ChatMes
     timestamp: new Date(timeMs),
     messageType: 'normal',
     archived: false,
+    ...(operationKeys === undefined ? {} : { operationKeys }),
   };
+}
+
+/** The keys a send call carried in its options: `[operationKey]` when it is a string, else undefined. */
+function sentKeys(sendFn: { mock: { calls: ReadonlyArray<readonly unknown[]> } }, call: number): string[] | undefined {
+  const options = sendFn.mock.calls[call]?.[1];
+  const key =
+    typeof options === 'object' && options !== null && 'operationKey' in options
+      ? options.operationKey
+      : undefined;
+  return typeof key === 'string' ? [key] : undefined;
 }
 
 /**
@@ -204,13 +215,17 @@ describe('usePendingMessages — automatic resend on recovery (Issue #2503)', ()
     await flush();
 
     expect(sendFn).toHaveBeenCalledTimes(2);
-    expect(sendFn).toHaveBeenLastCalledWith('あとで送る', { cliToolId: 'claude' });
+    expect(sendFn).toHaveBeenLastCalledWith('あとで送る', {
+      cliToolId: 'claude',
+      operationKey: expect.stringMatching(/^[A-Za-z0-9_-]{16,128}$/),
+    });
+    expect(sentKeys(sendFn, 1)).toEqual(sentKeys(sendFn, 0));
     expect(result.current.pending[0].queued).toBe(false);
     expect(result.current.messages[0].optimisticState).toBe('sending');
 
     // …and the echo retires the bubble as an ordinary message.
     rerender({
-      serverMessages: [serverUserMessage('あとで送る', 's1', 1000)],
+      serverMessages: [serverUserMessage('あとで送る', 's1', 1000, sentKeys(sendFn, 0))],
       connectivity: ONLINE,
     });
     expect(result.current.pending).toHaveLength(0);
@@ -406,7 +421,6 @@ describe('usePendingMessages — resend never duplicates (Issue #2503)', () => {
     // The lost-response case: the server accepted the POST and the reply never
     // made it home, so the client saw a transport error.
     const sendFn = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
-    const echo = serverUserMessage('landed anyway', 's1', 1000);
 
     let serverMessages: ChatMessage[] = [];
     const { result, rerender } = renderHook(
@@ -418,7 +432,7 @@ describe('usePendingMessages — resend never duplicates (Issue #2503)', () => {
           // The caller's refetch: the recovery pass awaits it, and this is the
           // render the resend decision is made on.
           onSent: async () => {
-            serverMessages = [echo];
+            serverMessages = [serverUserMessage('landed anyway', 's1', 1000, sentKeys(sendFn, 0))];
           },
           connectivity,
         }),
