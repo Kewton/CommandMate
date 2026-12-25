@@ -5,6 +5,7 @@ import {
   isSendOutcomeUnknown,
   type OptimisticResendOf,
   type OptimisticSendOptions,
+  type ResendAnswered,
   type UsePendingMessagesResult,
 } from '@/hooks/usePendingMessages';
 import { useToast } from '@/components/common/Toast';
@@ -28,12 +29,6 @@ export interface UseOptimisticPaneMessagesArgs {
   worktreeId: string;
   /** The server-side transcript the pending bubbles are merged into. */
   serverMessages: ChatMessage[];
-  /**
-   * Issue #4962: the seat `serverMessages` is the transcript of (instance id, else the tool id). A pane
-   * keeps its mount when its seat is switched: pass it always, so another seat's message of the same text
-   * never confirms a row.
-   */
-  seat?: string;
   /** Refetch after a send resolves, so reconciliation is prompt. */
   onSent: () => void | Promise<void>;
   /**
@@ -70,12 +65,11 @@ export interface UseOptimisticPaneMessagesArgs {
  * way (`TerminalSplitPaneContent`) — the send is `worktreeApi.sendMessage` and
  * `onSent` refetches so the bubble reconciles promptly rather than waiting for
  * the next poll. The push from #2195 usually beats that refetch; both land on
- * the same row id, and `usePendingMessages` consumes one echo per bubble.
+ * the same row id, and a bubble ends by its send's key.
  */
 export function useOptimisticPaneMessages({
   worktreeId,
   serverMessages,
-  seat,
   onSent,
   onNotSent,
   retargetDraftKey,
@@ -125,15 +119,16 @@ export function useOptimisticPaneMessages({
   const { readRoleRefusal, onRoleRefused, readTargetChanged, onTargetChanged, onTargetChangedDiscard } =
     useSendRefusalNotice(onNotSent, returnRetargeted);
   const onAttachmentNotReturned = useAttachmentNotReturnedNotice();
+  const onResendAnswered = useResendAnsweredNotice();
   // Issue #4638: the fact goes into this split's draft value only (one place, one write); the composers
   // read it from there (this split's, and the same worktree's other splits when they ask).
   const markKey = recordUnknownMarks ? retargetDraftKey : undefined;
   const onOutcomeUnknown = useCallback(
-    (content: string, options: OptimisticSendOptions) => {
+    (content: string, options: OptimisticSendOptions, { operationKeys }: { operationKeys: string[] }) => {
       if (markKey === undefined) return;
       const target = sendUnknownMarkTarget(worktreeId, options.instanceId ?? options.cliToolId);
       // A confirmed resend that did not arrive is unknown again: its yes went with its row (the next asks).
-      writeSendUnknownMark(markKey, { add: { text: content, target, via: 'pane' } });
+      writeSendUnknownMark(markKey, { add: { text: content, target, via: 'pane', operationKeys } });
     },
     [markKey, worktreeId],
   );
@@ -157,7 +152,6 @@ export function useOptimisticPaneMessages({
   return usePendingMessages({
     worktreeId,
     serverMessages,
-    seat,
     sendFn: sendMessageFn,
     onSent,
     connectivity: pendingConnectivity,
@@ -175,6 +169,7 @@ export function useOptimisticPaneMessages({
     onAttachmentNotReturned,
     onOutcomeUnknown: markKey === undefined ? undefined : onOutcomeUnknown,
     onDelivered: markKey === undefined ? undefined : onDelivered,
+    onResendAnswered,
   });
 }
 
@@ -189,6 +184,24 @@ export function useAttachmentNotReturnedNotice(): (imagePath: string) => void {
   return useCallback(() => {
     showToast(t('conversation.attachmentNotReturned'), 'warning');
   }, [showToast, t]);
+}
+
+/**
+ * Issue #4962: what a resend found about its earlier send — it had arrived (nothing was sent again), it arrived
+ * in the previous session, or the server could not tell either. Shared with the `/sessions` tile.
+ */
+export function useResendAnsweredNotice(): (kind: ResendAnswered) => void {
+  const t = useTranslations('worktree');
+  const { showToast } = useToast();
+  return useCallback(
+    (kind: ResendAnswered) => {
+      if (kind === 'arrived') showToast(t('conversation.resendAnswered.arrived'), 'info');
+      else if (kind === 'arrived-before-session') {
+        showToast(t('conversation.resendAnswered.arrivedBeforeSession'), 'info');
+      } else showToast(t('conversation.resendAnswered.stillUnknown'), 'warning');
+    },
+    [showToast, t],
+  );
 }
 
 /**
