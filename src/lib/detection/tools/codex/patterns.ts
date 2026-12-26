@@ -132,6 +132,10 @@ const CODEX_COMPOSER_SEARCH_ROWS = 8;
  * overlay is up, or the pane is mid-redraw), so signal 2 falls back to the whole
  * tail window — the pre-#1671 behaviour, which errs towards "still active".
  *
+ * Issue #4839 PR-3: a confirmed box is read from {@link readCodexTurnScreen}
+ * over the whole current turn — `tailLineCount` is not used then; the signals
+ * above apply only when no box is confirmed.
+ *
  * @param lines - Captured pane lines with trailing blank rows already trimmed
  * @param tailLineCount - Size of the tail window completion detection looks at
  * @returns True while Codex is still generating

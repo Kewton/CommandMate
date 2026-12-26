@@ -221,8 +221,8 @@ const W1_RAW_FULL =
   `${BOLD}${RULE_SGR}•${RESET} ${DIM}Working${RESET} ${DIM}(15s • ${RESET}${BOLD}esc${RESET}${DIM} to interrupt) · 1 background terminal running · /ps to view · /stop to close${RESET}`;
 
 const DIMLESS_WORKING = `${BOLD}${RULE_SGR}•${RESET} Working (3s • esc to interrupt)`;
-const W1_LOG_ROW = `${BOLD}${RULE_SGR}•${RESET} ${DIM}Working${RESET} ${DIM}(58s • ${RESET}${BOLD}esc${RESET}${DIM} to interrupt)${RESET}`;
-const DIMLESS_LOG_ROW = `${BOLD}${RULE_SGR}•${RESET} Working (57s • esc to interrupt)`;
+const W1_LOG_ROW = `${BOLD}${RULE_SGR}•${RESET} ${DIM}Working on the dim log row${RESET} ${DIM}(58s • ${RESET}${BOLD}esc${RESET}${DIM} to interrupt)${RESET}`;
+const DIMLESS_LOG_ROW = `${BOLD}${RULE_SGR}•${RESET} Working on the plain log row (57s • esc to interrupt)`;
 const workingRowWithoutDim = (index: number): string =>
   `${BOLD}${RULE_SGR}•${RESET} Working (57s • esc to interrupt) row ${index}`;
 
@@ -1286,7 +1286,8 @@ export const T6_ALIKE = alikeEntries(
 );
 
 // ---------------------------------------------------------------------------
-// Logging test material (distinct line text between screens on purpose)
+// Logging test material (distinct line text between screens on purpose).
+// The key normalizes elapsed time, so these differ by words, not by seconds.
 // ---------------------------------------------------------------------------
 
 export const LOG_FRAMES = {
@@ -1294,14 +1295,14 @@ export const LOG_FRAMES = {
   dim: fullFrame([W1_LOG_ROW], DEFAULT_DRAFT, DEFAULT_FOOTER),
   draft: fullFrame(
     [REPLY_OK],
-    [`${GLYPH} x`, '  • Working (59s • esc to interrupt)'],
+    [`${GLYPH} x`, '  • Working on the draft log row (59s • esc to interrupt)'],
     DEFAULT_FOOTER
   ),
 };
 
 export const LOG_THINKING_FRAMES: readonly string[] = ['3s', '4s', '1m 5s'].map((elapsed) =>
   fullFrame(
-    [`${BOLD}${RULE_SGR}•${RESET} Thinking (${elapsed} • esc to interrupt)`],
+    [`${BOLD}${RULE_SGR}•${RESET} Thinking about the log rows (${elapsed} • esc to interrupt)`],
     DEFAULT_DRAFT,
     DEFAULT_FOOTER
   )

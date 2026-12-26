@@ -205,12 +205,38 @@ function locateWithRows(raw: string): { region: CodexTurnRegion; rows: ScannedRo
   };
 }
 
+type TurnAnswer = Readonly<{
+  region: Readonly<CodexTurnRegion>;
+  reading: Readonly<CodexTurnScreenReading>;
+}>;
+
+let lastRaw: string | null = null;
+let lastAnswer: TurnAnswer | null = null;
+
+/** Build the region and its three answers once for the last raw capture. */
+function turnAnswer(raw: string): TurnAnswer | null {
+  if (lastRaw === raw) return lastAnswer;
+  const located = locateWithRows(raw);
+  if (located === null) {
+    lastRaw = raw;
+    lastAnswer = null;
+    return null;
+  }
+  const region = Object.freeze({ ...located.region });
+  const reading = Object.freeze(readRows(located.rows, region));
+  const answer = Object.freeze({ region, reading });
+  lastRaw = raw;
+  lastAnswer = answer;
+  return answer;
+}
+
 /**
  * Locate the confirmed codex box and the rows that belong to the current turn.
- * Returns null when no box is confirmed (`findCodexRuleClosingRow` finds no closing rule).
+ * Returns null when no box is confirmed: there is no closing rule, or the box is
+ * the stale box of Issue #4573.
  */
-export function locateCodexTurnRegion(raw: string): CodexTurnRegion | null {
-  return locateWithRows(raw)?.region ?? null;
+export function locateCodexTurnRegion(raw: string): Readonly<CodexTurnRegion> | null {
+  return turnAnswer(raw)?.region ?? null;
 }
 
 function hasE1(rows: readonly ScannedRow[], turnStart: number, turnEnd: number): boolean {
@@ -256,7 +282,7 @@ function hasE2(rows: readonly ScannedRow[], turnTop: number, turnEnd: number): b
     markCount++;
     if (markCount === 1) reply = j;
   }
-  if (markCount !== 1 || reply < 0 || !rows[reply].text.startsWith('• ')) return false;
+  if (markCount !== 1 || reply < 0 || !rows[reply].text.startsWith('• ') || rows[reply].chars[0]?.dim !== true) return false;
   if (hasCancelingColumn0Line(rows, worked, turnEnd)) return false;
   return true;
 }
@@ -308,24 +334,20 @@ const loggedWorkingRows = new Set<string>();
 const LOGGED_WORKING_ROW_CAP = 64;
 
 function reportCodexWorkingRowWithoutDim(line: string): void {
-  const key = line.slice(0, 200);
+  const key = line.replace(ELAPSED, '(…').slice(0, 200);
   if (loggedWorkingRows.has(key)) return;
   if (loggedWorkingRows.size >= LOGGED_WORKING_ROW_CAP) return;
   loggedWorkingRows.add(key);
   logger.warn('codexWorkingRowWithoutDim', {
-    line: key,
+    line: line.slice(0, 200),
     hint: 'a working-looking row whose elapsed time is not dim is not W1',
   });
 }
 
-/**
- * Read a confirmed codex box's screen once. Returns null when the box is not
- * confirmed, leaving the old reading to the caller.
- */
-export function readCodexTurnScreen(raw: string): CodexTurnScreenReading | null {
-  const located = locateWithRows(raw);
-  if (located === null) return null;
-  const { region, rows } = located;
+function readRows(
+  rows: readonly ScannedRow[],
+  region: Readonly<CodexTurnRegion>
+): CodexTurnScreenReading {
   const { turnTop, fenceTop, fenceBottom, footerEnd } = region;
   const turnStart = turnTop >= 0 ? turnTop + 1 : 0;
   const turnEnd = fenceTop;
@@ -366,4 +388,12 @@ export function readCodexTurnScreen(raw: string): CodexTurnScreenReading | null 
     turnActive: working || !hasEnd,
     interrupted: e3 && !working,
   };
+}
+
+/**
+ * Read a confirmed codex box's screen once from the same answer as the region.
+ * Returns null when the box is not confirmed, leaving the old reading to the caller.
+ */
+export function readCodexTurnScreen(raw: string): Readonly<CodexTurnScreenReading> | null {
+  return turnAnswer(raw)?.reading ?? null;
 }

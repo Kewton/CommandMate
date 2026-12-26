@@ -363,6 +363,10 @@ export const codexStatusDetector = createToolStatusDetector({
     });
   },
 
+  // Issue #4839 PR-3: this branch is kept at priority 1.5, before shared stage
+  // 2's five-line window. A working-shaped line in the draft can enter that
+  // window; moving this to afterThinking would let stage 2 answer running first
+  // and break the confirmed box reading.
   afterPrompt(frame): ToolStatusVerdict | null {
     const reading = readCodexTurnScreen(frame.raw);
     if (reading === null) return null;
