@@ -188,6 +188,7 @@ export function reportStartLogReason(logPath: string, startCalledAt: number): vo
     return;
   }
 
+  logger.info(`Last lines of ${logPath}:`);
   for (const rawLine of afterSeparator.slice(-LOG_REASON_MAX_LINES)) {
     const cleaned = rawLine.replace(CONTROL_CHARACTERS, '');
     logger.info(cleaned.slice(0, LOG_REASON_MAX_LINE_LENGTH));

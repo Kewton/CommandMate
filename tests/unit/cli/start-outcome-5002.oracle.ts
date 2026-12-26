@@ -93,7 +93,7 @@ const UPDATE_ROWS: Record<StartScene, StartOutcomeObservation> = {
   'opens-after-40s': o(0, { success: true, ready: true, still: true }, { stop: 1 }),
   'exits-before-open': o(3, { reason: true }, { stop: 1 }),
   'exits-after-40s': o(3, { reason: true, still: true }, { stop: 1 }),
-  'other-process-answers': o(3, {}, { stop: 1 }),
+  'other-process-answers': o(3, { reason: true }, { stop: 1 }),
   'stays-alive': o(3, { still: true }, { stop: 1 }),
 };
 

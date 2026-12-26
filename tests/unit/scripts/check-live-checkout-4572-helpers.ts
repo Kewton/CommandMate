@@ -127,7 +127,7 @@ const FAKES: Record<string, string> = {
   pm2: LOGGED('pm2', 'exit 0'),
   kill: LOGGED('kill', 'exit 0'),
   sleep: '#!/bin/bash\nexec /bin/sleep 0.05\n',
-  nohup: LOGGED('nohup', 'echo $$ > "$FAKE_CALLS.nohup"\nexec /bin/sleep 2'),
+  nohup: LOGGED('nohup', 'echo $$ > "$FAKE_CALLS.nohup"\nexec /bin/sleep 10'),
   ps: '#!/bin/bash\nPATH=/usr/bin:/bin exec ps "$@"\n',
   lsof: [
     '#!/bin/bash',

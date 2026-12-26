@@ -75,6 +75,7 @@ function allocatePort(): Promise<number> {
 const BASH_ENV_SCRIPT = `
 unset SECONDS
 SECONDS=0
+_cm_sleep_calls=0
 
 sleep() {
   _cm_dur="$1"
@@ -91,6 +92,10 @@ sleep() {
       ''|*[!0-9]*) ;;
       *) SECONDS=$((SECONDS + _cm_dur)) ;;
     esac
+  fi
+  _cm_sleep_calls=$((_cm_sleep_calls + 1))
+  if [ -n "\${FAKE_SLEEP_REWIND_AT:-}" ] && [ "$_cm_sleep_calls" = "$FAKE_SLEEP_REWIND_AT" ]; then
+    SECONDS=$((SECONDS - 3600))
   fi
 }
 
@@ -132,7 +137,7 @@ lsof() {
     open) printf '%s\\n' "$_cm_pid" ;;
     other) printf '%s\\n' "\${FAKE_OTHER_PID:-999999}" ;;
     never) ;;
-    five)
+    from)
       _cm_cf="$FAKE_STATE_DIR/lsof-count"
       _cm_n=0
       if [ -f "$_cm_cf" ]; then
@@ -140,7 +145,7 @@ lsof() {
       fi
       _cm_n=$((_cm_n + 1))
       printf '%s\\n' "$_cm_n" > "$_cm_cf"
-      if [ "$_cm_n" -ge 5 ]; then
+      if [ "$_cm_n" -ge "\${FAKE_LSOF_OPEN_AT:-1}" ]; then
         printf '%s\\n' "$_cm_pid"
       fi
       ;;
@@ -167,6 +172,9 @@ if [ "$1" = "start" ]; then
   fi
   if [ -n "\${FAKE_TRUNCATE_LOG:-}" ]; then
     : > "$FAKE_TRUNCATE_LOG"
+  fi
+  if [ -n "\${FAKE_UNLINK_LOG:-}" ]; then
+    rm -f "$FAKE_UNLINK_LOG"
   fi
   if [ -n "\${FAKE_LOG_CONTENT_FILE:-}" ]; then
     cat "$FAKE_LOG_CONTENT_FILE"
@@ -402,14 +410,17 @@ function observe(world: World, result: { status: number | null; stdout: string; 
 interface Scenario {
   name: string;
   lsofPresent?: boolean;
-  lsofMode?: 'open' | 'five' | 'never' | 'unknown' | 'other';
+  lsofMode?: 'open' | 'from' | 'never' | 'unknown' | 'other';
+  lsofOpenAt?: number;
   removeLsofOnStart?: boolean;
   advance?: boolean;
+  rewindSleepAt?: number;
   killFalseFrom?: number;
   killFalseAt?: number;
   initialLog?: string;
   npmOutput?: string;
   truncateLog?: boolean;
+  unlinkLog?: boolean;
   otherPid?: string;
   expected: (spec: ScriptSpec) => Expected;
 }
@@ -478,7 +489,6 @@ const FIVE_CALLS = [
   ...repeatCalls([KILL_CALL, LSOF_CALL, 'sleep 1'], 4),
   KILL_CALL,
   LSOF_CALL,
-  'sleep 3',
   KILL_CALL,
 ];
 const UNKNOWN_WAIT_CALLS = [
@@ -492,8 +502,26 @@ const MISSING_LSOF_WAIT_CALLS = [
   KILL_CALL,
   KILL_CALL,
 ];
-const CAP_WAIT_CALLS = repeatCalls([KILL_CALL, LSOF_CALL, 'sleep 1'], 300);
-const NOTICE_WAIT_CALLS = repeatCalls([KILL_CALL, LSOF_CALL, 'sleep 1'], 299);
+const CAP_GROUPS = repeatCalls([KILL_CALL, LSOF_CALL, 'sleep 1'], 300);
+const NOTICE_GROUPS = repeatCalls([KILL_CALL, LSOF_CALL, 'sleep 1'], 299);
+const CAP_WAIT_CALLS = [...CAP_GROUPS, KILL_CALL, LSOF_CALL];
+const NOTICE_WAIT_CALLS = [...NOTICE_GROUPS, KILL_CALL, LSOF_CALL];
+const CAP_EXITED_WAIT_CALLS = [...CAP_GROUPS, KILL_CALL];
+const CAP_OPEN_WAIT_CALLS = [
+  ...NOTICE_GROUPS,
+  KILL_CALL,
+  LSOF_CALL,
+  KILL_CALL,
+];
+const REWIND_WAIT_CALLS = [
+  KILL_CALL,
+  LSOF_CALL,
+  'sleep 1',
+  KILL_CALL,
+  LSOF_CALL,
+  'sleep 3',
+  KILL_CALL,
+];
 
 function reasonInputLines(): string[] {
   const lines: string[] = [];
@@ -521,7 +549,9 @@ const SCENARIOS: readonly Scenario[] = [
   },
   {
     name: '5 回目で開く',
-    lsofMode: 'five',
+    lsofMode: 'from',
+    lsofOpenAt: 5,
+    advance: true,
     expected: (spec) => successExpected(spec, FIVE_CALLS),
   },
   {
@@ -546,6 +576,29 @@ const SCENARIOS: readonly Scenario[] = [
     name: 'ずっと開かず生きている（上限）',
     lsofMode: 'never',
     expected: (spec) => stillStartingExpected(spec, CAP_WAIT_CALLS, 0),
+  },
+  {
+    name: '上限に来た時に終わっている',
+    lsofMode: 'never',
+    killFalseFrom: 301,
+    npmOutput: 'SCRIPT_REASON: server exited at the cap\n',
+    expected: (spec) =>
+      failureExpected(spec, CAP_EXITED_WAIT_CALLS, ['SCRIPT_REASON: server exited at the cap']),
+  },
+  {
+    name: '上限に来た時に開いている',
+    lsofMode: 'from',
+    lsofOpenAt: 300,
+    advance: true,
+    expected: (spec) => successExpected(spec, CAP_OPEN_WAIT_CALLS),
+  },
+  {
+    name: '待つ間に時計が 1 時間戻っても、開いた後の待ちは 3 秒',
+    lsofMode: 'from',
+    lsofOpenAt: 2,
+    advance: true,
+    rewindSleepAt: 2,
+    expected: (spec) => successExpected(spec, REWIND_WAIT_CALLS),
   },
   {
     name: 'lsof が無い',
@@ -593,6 +646,21 @@ const SCENARIOS: readonly Scenario[] = [
     killFalseFrom: 1,
     initialLog: 'OLD_LOG_LINE\n',
     npmOutput: '\n\n',
+    expected: (spec) => failureExpected(spec, FAILED_BEFORE_OPEN_CALLS, [WROTE_NOTHING_LINE]),
+  },
+  {
+    name: 'ログのファイルが無くなった時は見つからないと言う',
+    lsofMode: 'never',
+    killFalseFrom: 1,
+    initialLog: 'OLD_LOG_LINE\n',
+    unlinkLog: true,
+    expected: (spec) => failureExpected(spec, FAILED_BEFORE_OPEN_CALLS, [NOT_FOUND_LINE]),
+  },
+  {
+    name: 'ログに 1 バイトも書かない時は書かなかったと言う',
+    lsofMode: 'never',
+    killFalseFrom: 1,
+    initialLog: 'OLD_LOG_LINE\n',
     expected: (spec) => failureExpected(spec, FAILED_BEFORE_OPEN_CALLS, [WROTE_NOTHING_LINE]),
   },
   {
@@ -657,6 +725,15 @@ describe('Issue #5002: start scripts distinguish listening, exited and still sta
     }
     if (scenario.removeLsofOnStart === true) {
       env.FAKE_REMOVE_LSOF_PATH = path.join(world.bin, 'lsof');
+    }
+    if (scenario.lsofOpenAt !== undefined) {
+      env.FAKE_LSOF_OPEN_AT = String(scenario.lsofOpenAt);
+    }
+    if (scenario.rewindSleepAt !== undefined) {
+      env.FAKE_SLEEP_REWIND_AT = String(scenario.rewindSleepAt);
+    }
+    if (scenario.unlinkLog === true) {
+      env.FAKE_UNLINK_LOG = world.logPath;
     }
     if (scenario.killFalseFrom !== undefined) {
       env.FAKE_KILL_FALSE_FROM = String(scenario.killFalseFrom);

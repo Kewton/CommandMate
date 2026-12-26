@@ -530,10 +530,6 @@ wait_for_server_start() {
             settle_until=$((now + 3))
         fi
         elapsed=$((now - started_at))
-        if [ "$attempts" -ge 300 ] || [ "$elapsed" -ge 300 ]; then
-            result=starting
-            break
-        fi
         if [ -z "$(still_alive "$pid")" ]; then
             result=failed
             break
@@ -543,6 +539,9 @@ wait_for_server_start() {
         lookup_out=$(LISTEN_LOOKUP_STRICT=1 find_listen_pids_by_port "$port" 2>/dev/null) || lookup_rc=$?
         if [ -n "$lookup_out" ]; then
             remaining=$((settle_until - now))
+            if [ "$remaining" -gt 3 ]; then
+                remaining=3
+            fi
             if [ "$remaining" -gt 0 ]; then
                 sleep "$remaining"
             fi
@@ -565,6 +564,10 @@ wait_for_server_start() {
             fi
             unverified=1
             result=listening
+            break
+        fi
+        if [ "$attempts" -ge 300 ] || [ "$elapsed" -ge 300 ]; then
+            result=starting
             break
         fi
         while [ "$elapsed" -ge "$next_notice" ]; do

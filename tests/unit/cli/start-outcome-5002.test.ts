@@ -60,6 +60,7 @@ interface StartResultShape {
   url?: string;
   pid?: number;
   foreground?: boolean;
+  outcome?: string;
 }
 
 interface StartCallRecord {
@@ -124,6 +125,7 @@ const h = vi.hoisted(() => ({
     args: readonly string[],
     options: SpawnOptions
   ) => ChildProcess,
+  actualSpawnSync: null as unknown as typeof import('node:child_process').spawnSync,
   actualWaitForServer: null as unknown as (
     host: string,
     port: number,
@@ -139,6 +141,7 @@ const h = vi.hoisted(() => ({
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   h.actualSpawn = actual.spawn as unknown as typeof h.actualSpawn;
+  h.actualSpawnSync = actual.spawnSync as unknown as typeof h.actualSpawnSync;
   return {
     ...actual,
     spawn: ((command: string, args: readonly string[], options?: SpawnOptions) => {
@@ -670,6 +673,20 @@ function freePort(): Promise<number> {
   });
 }
 
+function processLstart(pid: number): string {
+  if (pid <= 0) return '';
+  try {
+    const result = h.actualSpawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },
+    });
+    if (result.error) return '';
+    return String(result.stdout ?? '').trim().replace(/ +/g, ' ');
+  } catch {
+    return '';
+  }
+}
+
 class TestWorld {
   readonly root: string;
   readonly configDir: string;
@@ -739,7 +756,7 @@ class TestWorld {
 
   realChildMode: 'open' | 'exit' | 'npm-dies' | null = null;
   realChildScript = '';
-  realChildren: number[] = [];
+  realChildren: Array<{ pid: number; start: string }> = [];
 
   npxSpawnResult: NpxSpawnResult | null = null;
   npxRelaunch = false;
@@ -1021,7 +1038,9 @@ class TestWorld {
       CM_TEST_CHILD_PID_FILE: this.childPidFile,
     };
     const child = h.actualSpawn(process.execPath, [this.realChildScript], { ...options, env });
-    if (typeof child.pid === 'number') this.realChildren.push(child.pid);
+    if (typeof child.pid === 'number') {
+      this.realChildren.push({ pid: child.pid, start: processLstart(child.pid) });
+    }
     return child;
   }
 
@@ -1055,7 +1074,7 @@ class TestWorld {
       'setInterval(() => {}, 1000);',
     ].join('\n');
     const npmScript = [
-      "const { spawn } = require('child_process');",
+      "const { spawn, spawnSync } = require('child_process');",
       "const fs = require('fs');",
       'const mode = process.env.CM_FAKE_NPM_MODE;',
       "if (mode === 'exit') {",
@@ -1064,7 +1083,14 @@ class TestWorld {
       '}',
       `const child = spawn(process.execPath, [${JSON.stringify(serverPath)}], { stdio: 'inherit', env: process.env });`,
       'if (process.env.CM_TEST_CHILD_PID_FILE) {',
-      '  try { fs.writeFileSync(process.env.CM_TEST_CHILD_PID_FILE, String(child.pid)); } catch {}',
+      '  try {',
+      "    const ps = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {",
+      "      encoding: 'utf8',",
+      "      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' },",
+      '    });',
+      "    const start = String(ps.stdout || '').trim().replace(/ +/g, ' ');",
+      '    fs.writeFileSync(process.env.CM_TEST_CHILD_PID_FILE, JSON.stringify({ pid: child.pid, start }));',
+      '  } catch {}',
       '}',
       "if (mode === 'npm-dies') {",
       '  setTimeout(() => process.exit(0), 50);',
@@ -1078,22 +1104,46 @@ class TestWorld {
   }
 
   cleanupRealChildren(): void {
-    const pids: number[] = [...this.realChildren];
+    const npmChildren = [...this.realChildren];
+    let serverChild: { pid: number; start: string } | null = null;
     try {
       if (existsSync(this.childPidFile)) {
-        const pid = parseInt(readFileSync(this.childPidFile, 'utf8'), 10);
-        if (!Number.isNaN(pid)) pids.push(pid);
+        const parsed = JSON.parse(readFileSync(this.childPidFile, 'utf8')) as {
+          pid?: unknown;
+          start?: unknown;
+        };
+        if (
+          typeof parsed.pid === 'number' &&
+          Number.isInteger(parsed.pid) &&
+          parsed.pid > 0 &&
+          typeof parsed.start === 'string' &&
+          parsed.start !== ''
+        ) {
+          serverChild = { pid: parsed.pid, start: parsed.start };
+        }
       }
     } catch {
       // Nothing left to read.
     }
-    for (const pid of pids) {
-      for (const target of [-pid, pid]) {
+    for (const child of npmChildren) {
+      if (child.start === '' || processLstart(child.pid) !== child.start) continue;
+      for (const target of [-child.pid, child.pid]) {
         try {
           process.kill(target, 'SIGKILL');
         } catch {
           // Already gone.
         }
+      }
+    }
+    if (
+      serverChild !== null &&
+      serverChild.start !== '' &&
+      processLstart(serverChild.pid) === serverChild.start
+    ) {
+      try {
+        process.kill(serverChild.pid, 'SIGKILL');
+      } catch {
+        // Already gone.
       }
     }
     this.realChildren = [];
@@ -1367,7 +1417,6 @@ const CONTROL_MAIN: ReadonlyArray<readonly [MainEntry, StartScene]> = [
   ['start-daemon', 'opens-now'],
   ['quickstart', 'opens-now'],
   ['update', 'opens-now'],
-  ['update', 'other-process-answers'],
 ];
 
 defineTableTest<StartOutcomeObservation>(
@@ -1435,6 +1484,7 @@ describe('start --daemon の理由・合言葉・生存の見方（Issue #5002�
     writeFileSync(logsPath, 'not a directory');
     const { result } = await startDaemonUnderModel({ daemon: true });
     expect(result.exitCode).toBe(ExitCode.START_FAILED);
+    expect(world.allOutput()).toContain(`The log of this start was not found: ${world.logPath}`);
     const observation = world.observe(result.exitCode);
     expect(observation.saidSuccess).toBe(false);
     expect(observation.saidReady).toBe(false);
@@ -1448,6 +1498,7 @@ describe('start --daemon の理由・合言葉・生存の見方（Issue #5002�
     try {
       const { result } = await startDaemonUnderModel({ daemon: true });
       expect(result.exitCode).toBe(ExitCode.START_FAILED);
+      expect(world.allOutput()).toContain(`The log of this start was not found: ${world.logPath}`);
     } finally {
       try {
         chmodSync(world.logPath, 0o600);
@@ -1481,6 +1532,8 @@ describe('start --daemon の理由・合言葉・生存の見方（Issue #5002�
     expect(output).not.toContain('Y'.repeat(501));
     expect(world.stdout.join('\n')).toContain('KEPT_LINE_23');
     expect(world.stderr.join('\n')).not.toContain('KEPT_LINE_23');
+    const header = `Last lines of ${world.logPath}:`;
+    expect(world.stdout.join('\n').split(header).length - 1).toBe(1);
     expect(world.securityEvents.some((event) => event.action === 'failure')).toBe(true);
     expect(
       world.securityEvents.every((event) => !(event.details ?? '').includes('KEPT_LINE_23'))
@@ -1498,6 +1551,29 @@ describe('start --daemon の理由・合言葉・生存の見方（Issue #5002�
     expect(output).not.toContain(FAKE_LOG_REASON);
     expect(output).toMatch(/not found|could not|no .{0,40}log|見つから|見つかりません/i);
     expect(output).toContain(world.logPath);
+  });
+
+  it('--issue 135 で開く前に終わると、Issue #135 の失敗と server-135.log の理由を出す', async () => {
+    const world = freshWorld('exits-before-open');
+    world.writeIssueEnv(135, `CM_PORT=${FAKE_PORT}\nCM_BIND=127.0.0.1\n`);
+    const issueLogPath = world.serverLogPathFor(135);
+    const { result } = await startDaemonUnderModel({ daemon: true, issue: 135 });
+    const output = world.allOutput();
+    const summary = {
+      exitCode: result.exitCode,
+      failureCount:
+        output.split(`Issue #135 server failed to start (PID: ${FAKE_PID}).`).length - 1,
+      headerCount: output.split(`Last lines of ${issueLogPath}:`).length - 1,
+      reasonCount: output.split(FAKE_LOG_REASON).length - 1,
+      oldShown: output.includes(OLD_LOG_LINE),
+    };
+    expect(summary).toStrictEqual({
+      exitCode: ExitCode.START_FAILED,
+      failureCount: 1,
+      headerCount: 1,
+      reasonCount: 1,
+      oldShown: false,
+    });
   });
 
   it('start --daemon --auth は終わった時に合言葉を出さない', async () => {
@@ -1789,6 +1865,32 @@ describe('update の起動の見分け（Issue #5002）', () => {
     expect(elapsed).toBeLessThanOrEqual(305_000);
   });
 
+  it('起こした直後に終わり、今回の区切りが無く前の起動の行だけが在る時は 3 と見つからないと場所を出す', async () => {
+    const world = freshWorld('stays-alive');
+    world.scene = { listenAfterMs: null, exitAfterMs: 0 };
+    world.startOldServer({ listening: false, auth: false });
+    world.replaceLogWithOldOnSpawn = true;
+    const { exitCode } = await runUpdateUnderModel();
+    const output = world.allOutput();
+    const notFound = `The log of this start was not found: ${world.logPath}`;
+    const summary = {
+      exitCode,
+      failureCount: output.split('サーバプロセスが再起動後に検出できませんでした').length - 1,
+      notFoundCount: output.split(notFound).length - 1,
+      lastHeaderCount: output.split('Last lines of ').length - 1,
+      oldShown: output.includes(OLD_LOG_LINE),
+      stopCalls: world.stopCalls,
+    };
+    expect(summary).toStrictEqual({
+      exitCode: ExitCode.START_FAILED,
+      failureCount: 1,
+      notFoundCount: 1,
+      lastHeaderCount: 0,
+      oldShown: false,
+      stopCalls: 1,
+    });
+  });
+
   it('待つ間の知らせは Ctrl+C を出さない', async () => {
     const world = prepareUpdateWorld('stays-alive');
     const { exitCode } = await runUpdateUnderModel();
@@ -1835,6 +1937,7 @@ interface AddressCase {
   name: string;
   mainEnv: string;
   issueEnv?: { issueNo: number; content: string };
+  portOption?: number;
   expectedHost: string;
   expectedPort: number;
   expectedUrl: string;
@@ -1889,6 +1992,14 @@ describe('待つ番地（Issue #5002）', () => {
       expectedPort: 34116,
       expectedUrl: 'http://127.0.0.1:34117',
     },
+    {
+      name: '本体の .env と違う --port はその口で待ち、URL もその口',
+      mainEnv: 'CM_PORT=34118\nCM_BIND=127.0.0.1\n',
+      portOption: 34119,
+      expectedHost: '127.0.0.1',
+      expectedPort: 34119,
+      expectedUrl: 'http://127.0.0.1:34119',
+    },
   ];
 
   for (const addressCase of CASES) {
@@ -1901,8 +2012,15 @@ describe('待つ番地（Issue #5002）', () => {
       world.mainPort = addressCase.expectedPort;
       const startOptions: StartOptions =
         addressCase.issueEnv !== undefined
-          ? { daemon: true, issue: addressCase.issueEnv.issueNo }
-          : { daemon: true };
+          ? {
+              daemon: true,
+              issue: addressCase.issueEnv.issueNo,
+              ...(addressCase.portOption !== undefined ? { port: addressCase.portOption } : {}),
+            }
+          : {
+              daemon: true,
+              ...(addressCase.portOption !== undefined ? { port: addressCase.portOption } : {}),
+            };
       const { result } = await startDaemonUnderModel(startOptions);
       expect(result.exitCode).toBe(ExitCode.SUCCESS);
 
@@ -1985,6 +2103,72 @@ describe('引数なしの起動の見分け（Issue #5002）', () => {
     expect(observation.gaveReason).toBe(true);
     const elapsed = world.finishTime - world.spawnTime;
     expect(elapsed).toBeGreaterThanOrEqual(329_000);
+  });
+
+  it('5 分を過ぎた後の 30 秒の待ちの間に開くと、0 で ready と言う', async () => {
+    const world = freshWorld('stays-alive');
+    world.scene = { listenAfterMs: 310_000, exitAfterMs: null };
+    const { exitCode } = await runQuickstartUnderModel();
+    const observation = world.observe(exitCode);
+    const lastWait = world.waitForServerCalls[world.waitForServerCalls.length - 1];
+    const elapsed = world.finishTime - world.spawnTime;
+    const output = world.allOutput();
+    const summary = {
+      exitCode,
+      saidReady: observation.saidReady,
+      readyLineCount:
+        output.split(`CommandMate is ready: http://127.0.0.1:${FAKE_PORT}`).length - 1,
+      browserOpenCount: observation.browserOpenCount,
+      elapsedInRange: elapsed >= 309_500 && elapsed <= 312_000,
+      lastWaitHost: lastWait?.host ?? null,
+      lastWaitPort: lastWait?.port ?? null,
+      lastWaitTimeoutMs: lastWait?.options?.timeoutMs ?? null,
+      waitPorts: [...new Set(world.waitForServerCalls.map((call) => call.port))],
+    };
+    expect(summary).toStrictEqual({
+      exitCode: ExitCode.SUCCESS,
+      saidReady: true,
+      readyLineCount: 1,
+      browserOpenCount: 1,
+      elapsedInRange: true,
+      lastWaitHost: '127.0.0.1',
+      lastWaitPort: FAKE_PORT,
+      lastWaitTimeoutMs: null,
+      waitPorts: [FAKE_PORT],
+    });
+  });
+
+  it('MCBD_PORT だけの設定では outcome は listening、出る URL の番地では開かず 0 で ready', async () => {
+    const world = freshWorld('opens-now');
+    world.writeMainEnv('MCBD_PORT=34121\nMCBD_BIND=127.0.0.1\n');
+    world.mainPort = 34121;
+    const { exitCode } = await runQuickstartUnderModel();
+    const observation = world.observe(exitCode);
+    const elapsed = world.finishTime - world.spawnTime;
+    const output = world.allOutput();
+    const summary = {
+      exitCode,
+      outcome: world.startCalls[0]?.result?.outcome ?? null,
+      saidReady: observation.saidReady,
+      saidStillStarting: observation.saidStillStarting,
+      browserOpenCount: observation.browserOpenCount,
+      readyLineCount:
+        output.split('CommandMate is ready: http://127.0.0.1:3000').length - 1,
+      waitPorts: [...new Set(world.waitForServerCalls.map((call) => call.port))].sort(
+        (left, right) => left - right
+      ),
+      elapsedInRange: elapsed >= 29_500 && elapsed <= 31_000,
+    };
+    expect(summary).toStrictEqual({
+      exitCode: ExitCode.SUCCESS,
+      outcome: 'listening',
+      saidReady: true,
+      saidStillStarting: false,
+      browserOpenCount: 1,
+      readyLineCount: 1,
+      waitPorts: [3000, 34121],
+      elapsedInRange: true,
+    });
   });
 });
 

@@ -35,7 +35,11 @@ import {
 import { warmNpxLatest, spawnNpxDaemon } from '../utils/npx-runner';
 import { compareVersions, isComparableVersion } from '../utils/semver';
 import { waitForReady } from '../utils/health-check';
-import { reportStartFailure, scheduleStillStartingNotices } from '../utils/start-outcome';
+import {
+  reportStartFailure,
+  reportStartLogReason,
+  scheduleStillStartingNotices,
+} from '../utils/start-outcome';
 import { listRunningWorktreeServers } from '../utils/worktree-servers';
 import { confirm, isInteractive, closeReadline } from '../utils/prompt';
 import { resolveAuthToken } from '../utils/api-client';
@@ -261,6 +265,7 @@ export async function updateCommand(options: UpdateOptions = {}): Promise<void> 
     // (a) PID liveness is a precondition for the HTTP probe
     if (!(await daemonManager.isRunning())) {
       logger.error('サーバプロセスが再起動後に検出できませんでした');
+      reportStartLogReason(getServerLogPath(), startCalledAt);
       printManualRestartGuidance();
       process.exit(ExitCode.START_FAILED);
       return;
