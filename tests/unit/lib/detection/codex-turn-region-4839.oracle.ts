@@ -668,6 +668,16 @@ function t5(
   return { key, label, frame: fullFrame(turnRows, draftRows, footer), expected };
 }
 
+// Without coloured rules the box is not confirmed, so these screens stay on the old reading.
+function withoutColouredRules(scene: T5Scene): T5Scene {
+  const plainRule = '─'.repeat(30);
+  const parts = scene.frame.split(RULE);
+  if (parts.length - 1 !== 2) {
+    throw new Error(`expected 2 coloured rules in ${scene.key}, found ${parts.length - 1}`);
+  }
+  return { ...scene, frame: parts.join(plainRule) };
+}
+
 function buildT5Scenes(): T5Scene[] {
   const scenes: T5Scene[] = [];
   scenes.push(t5('e1-baseline', '[先に赤] E1: dim Worked for and nothing else -> ready', [E1_LINE], ready()));
@@ -1065,6 +1075,22 @@ function buildT5Scenes(): T5Scene[] {
       '[対照] E2 followed by an inverse › Working (3s) row -> running',
       [SENT_ECHO, WORKED_FOR_TRIANGLE, REPLY_OK, `${BOLD}\u001b[7m› Working (3s)${RESET}`],
       running()
+    ),
+    withoutColouredRules(
+      t5(
+        'plain-rules-e1',
+        '[対照] E1 above a box whose rules have no colour or dim -> running, turnActive stays false',
+        [E1_LINE],
+        runningWithInactiveTurn()
+      )
+    ),
+    withoutColouredRules(
+      t5(
+        'plain-rules-no-evidence',
+        '[対照] no end evidence above a box whose rules have no colour or dim -> running, turnActive stays false',
+        [SENT_ECHO, WORKED_FOR_TRIANGLE],
+        runningWithInactiveTurn()
+      )
     )
   );
 
