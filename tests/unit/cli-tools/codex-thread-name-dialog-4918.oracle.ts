@@ -19,8 +19,8 @@ export interface Observation {
   sends: string[];
   /** `done`, or the whole message of what was thrown. */
   outcome: string;
-  /** Pane reads of a start; null for a send, whose liveness probe reads as well. */
-  reads: number | null;
+  /** Pane reads of the wait. A send's liveness probe, made before its wait, is left out. */
+  reads: number;
 }
 
 export const BODY = 'hello from 4918';
@@ -29,14 +29,16 @@ export const TRUSTS: readonly Trust[] = ['granted', 'withheld'];
 
 /** Polls a launch spends on a screen that never becomes ready. */
 const LAUNCH_POLLS = 30;
+/** Polls of a send that runs out of time: one each 500 ms, for 15 seconds. */
+const SEND_TIMEOUT_POLLS = 30;
 const NOT_READY = 'Failed to send message to Codex: Codex prompt not ready: ';
 
 function started(keys: string[], reads: number): Observation {
   return { keys, sends: [], outcome: 'done', reads };
 }
 
-function sent(keys: string[]): Observation {
-  return { keys, sends: [BODY], outcome: 'done', reads: null };
+function sent(keys: string[], reads: number): Observation {
+  return { keys, sends: [BODY], outcome: 'done', reads };
 }
 
 /** A send refused with no hooks screen up; `dialog` is the one the message names. */
@@ -46,7 +48,7 @@ function refused(dialog: StartupDialog | null): Observation {
     keys: [],
     sends: [],
     outcome: `${NOT_READY}timed out waiting for the input prompt before sending${named}`,
-    reads: null,
+    reads: SEND_TIMEOUT_POLLS,
   };
 }
 
@@ -58,16 +60,16 @@ function refusedByHooks(keys: string[], screen: HooksScreen): Observation {
     outcome:
       `${NOT_READY}codex's hook review (${screen}) did not respond to its keys. ` +
       'Answer it in the terminal, or set CM_CODEX_HOOK_TRUST=bypass',
-    reads: null,
+    reads: SEND_TIMEOUT_POLLS,
   };
 }
 
 type StartupDialog = 'update' | 'press-enter' | 'trust';
 type HooksScreen = 'hooks-review' | 'hooks-list' | 'hooks-detail' | 'hooks-settled';
 
-/** The composer is what the pane shows: one read ends a launch, and a send goes out. */
+/** The composer is what the pane shows: one read ends a launch, and one lets a send out. */
 function composerAnswer(entry: Entry): Observation {
-  return entry === 'start' ? started([], 1) : sent([]);
+  return entry === 'start' ? started([], 1) : sent([], 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -174,12 +176,13 @@ export const DIALOG_KEYS: Readonly<Record<RealDialog, Readonly<Record<Trust, str
 /** The dialogs only a launch answers; a send stops at them and names them. */
 export const LAUNCH_ONLY_DIALOGS: readonly string[] = ['trust', 'update', 'press-enter'];
 
+/** An answered dialog takes two reads: the one that names it, and the one that finds the composer. */
 export function realDialogOracle(row: TableRow): Observation {
   const dialog = row.dialog as RealDialog;
   const key = DIALOG_KEYS[dialog][row.trust as Trust];
   if (row.entry === 'start') return started([key], 2);
   if (LAUNCH_ONLY_DIALOGS.includes(dialog)) return refused(dialog as StartupDialog);
-  return sent([key]);
+  return sent([key], 2);
 }
 
 /** 0.166.0, trust withheld: the digit moves the cursor, Enter confirms the row it is on. */
@@ -253,6 +256,7 @@ export const RECHECKED_DIALOGS = [
   'hooks-review',
   'hooks-list',
   'hooks-detail',
+  'hooks-settled',
   'update',
   'press-enter',
   'trust',
@@ -260,7 +264,7 @@ export const RECHECKED_DIALOGS = [
 export type RecheckedDialog = (typeof RECHECKED_DIALOGS)[number];
 
 /** The thread name that says what the dialog says. */
-export const NAME_OF_DIALOG: Readonly<Record<RecheckedDialog, ThreadName>> = {
+export const NAME_OF_DIALOG: Readonly<Record<Exclude<RecheckedDialog, 'hooks-settled'>, ThreadName>> = {
   'hooks-review': 'Hooks need review / Continue without trusting',
   'hooks-list': 'Press t to trust all; enter',
   'hooks-detail': 'Press t to trust; esc to go back',
@@ -269,13 +273,20 @@ export const NAME_OF_DIALOG: Readonly<Record<RecheckedDialog, ThreadName>> = {
   trust: 'Do you trust the files',
 };
 
+/** `hooks-settled` is read off a whole row, so the name has to wrap to say it. */
+export const SETTLED_NAME: WrappedName = {
+  first: 'List the hook events,',
+  second: 'enter details · esc close',
+  redFirst: true,
+};
+
 export const PANES_UNDER_LOCK = ['same-dialog', 'named-composer'] as const;
 export type PaneUnderLock = (typeof PANES_UNDER_LOCK)[number];
 
 /** The read that chose the key, the read under the lock, and the one that finds the composer. */
 export function recheckOracle(row: TableRow): Observation {
   const keys = row.underLock === 'named-composer' ? [] : [DIALOG_KEYS[row.dialog as RecheckedDialog].granted];
-  return row.entry === 'start' ? started(keys, 3) : sent(keys);
+  return row.entry === 'start' ? started(keys, 3) : sent(keys, 3);
 }
 
 // ---------------------------------------------------------------------------

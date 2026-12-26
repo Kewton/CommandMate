@@ -879,7 +879,7 @@ export class CodexTool extends BaseCLITool {
    * Numbered options are a menu position codex is free to renumber (this method
    * has been re-pinned for that twice already), so if `2`/`3` did not move the
    * screen, `1` descends into the list, whose footer NAMES the key that closes
-   * it and which `getCodexLifecycleDialog` matched to get here.
+   * it and by which `readCodexEntryScreen` tells that screen.
    *
    * @param sessionName - tmux session name
    * @param screen - The bottom-most active hooks screen, from {@link readCodexEntryScreen}

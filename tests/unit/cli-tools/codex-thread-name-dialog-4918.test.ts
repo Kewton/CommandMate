@@ -75,6 +75,7 @@ import {
   REAL_DIALOGS,
   RECHECKED_DIALOGS,
   SCREENS_BELOW,
+  SETTLED_NAME,
   TRUSTS,
   UNCONFIRMED_FRAMES,
   WRAPPED_NAMES,
@@ -151,12 +152,13 @@ function renamed(screen: string, name: string): string {
   return after.join('\n');
 }
 
-/** `screen` with a thread name that wraps onto a row of its own. */
+/** `screen` with a thread name that wraps onto a row of its own, in the colour the name has there. */
 function renamedWrapped(screen: string, name: WrappedName): string {
+  const { rows: before, index, captured } = findNameRow(screen);
+  const colour = /\x1b\[[\d;]+m$/.exec(before[index].split(captured)[0])?.[0];
+  if (colour === undefined) throw new Error('no colour right before the name');
   const rows = renamed(screen, name.first).split('\n');
-  const index = findNameRow(screen).index;
-  if (!rows[index].includes(`${NAME_COLOUR}${name.first}`)) throw new Error('the name has another colour');
-  rows.splice(index + 1, 0, `  ${NAME_COLOUR}${name.second}\x1b[39m`);
+  rows.splice(index + 1, 0, `  ${colour}${name.second}\x1b[39m`);
   return rows.join('\n');
 }
 
@@ -181,6 +183,21 @@ function namedScreen(captureName: string, text: string | null): string {
   if (screen === undefined) throw new Error(`no screen for ${captureName} with ${text}`);
   return screen;
 }
+
+/** Up to three rows under the closing rule are taken for the footer by their number; more are read one by one. */
+const FOOTER_ROWS_READ_ONE_BY_ONE = 4;
+
+/** 30 columns wide: the status bar was wrapped already, and the name wraps too. */
+function narrowWrapped(name: WrappedName): string {
+  const screen = renamedWrapped(capture('26-w30-idle-after-interrupt'), name);
+  const rows = screen.split('\n').map(plain);
+  const rule = rows.findLastIndex((row) => /^─+$/.test(row));
+  const footer = rows.slice(rule + 1).filter((row) => row.trim() !== '').length;
+  if (rule < 0 || footer < FOOTER_ROWS_READ_ONE_BY_ONE) throw new Error(`only ${footer} rows under the closing rule`);
+  return screen;
+}
+
+const NARROW_WRAPPED = narrowWrapped(WRAPPED_NAMES[0]);
 
 function unconfirmedScreen(frame: UnconfirmedFrame, name: ThreadName): string {
   if (frame === 'no-colour') return plain(renamed(IDLE, name));
@@ -301,9 +318,9 @@ async function observe(scene: Scene): Promise<Observation> {
     vi.mocked(hasSession).mockResolvedValue(entry === 'send');
     vi.mocked(getSessionWorkingDirectory).mockResolvedValue(worktree);
     vi.mocked(capturePane).mockImplementation(async (_session: string, range?: unknown) => {
-      reads++;
-      const shown = current.text;
       // A poll asks for a number of rows; the liveness probe of a send does not.
+      if (entry === 'start' || typeof range === 'number') reads++;
+      const shown = current.text;
       if (underLock !== undefined && typeof range === 'number') {
         const next = underLock;
         underLock = undefined;
@@ -336,7 +353,7 @@ async function observe(scene: Scene): Promise<Observation> {
     await vi.runAllTimersAsync();
     const outcome = await settled;
     if (underLock !== undefined) throw new Error('the other writer never took the lock');
-    return { keys, sends, outcome, reads: entry === 'start' ? reads : null };
+    return { keys, sends, outcome, reads };
   } finally {
     resetInstanceInputLocks();
     vi.useRealTimers();
@@ -510,11 +527,13 @@ defineTableTest<Observation>({
   run: (row) => {
     const dialog = row.dialog as RecheckedDialog;
     const pane = dialogPane(dialog, 'granted');
+    const named =
+      dialog === 'hooks-settled' ? renamedWrapped(IDLE, SETTLED_NAME) : renamed(IDLE, NAME_OF_DIALOG[dialog]);
     return observe({
       entry: row.entry as Entry,
       trust: 'granted',
       pane,
-      underLock: row.underLock === 'same-dialog' ? pane : still(renamed(IDLE, NAME_OF_DIALOG[dialog])),
+      underLock: row.underLock === 'same-dialog' ? pane : still(named),
     });
   },
 });
@@ -547,6 +566,11 @@ describe('Issue #4918: single screens', () => {
   it.each(ENTRIES)('[対照] a draft whose second row is a numbered option is not ready: %s', async (entry) => {
     const observed = await observe({ entry, trust: 'granted', pane: still(capture('54-nobar-typed-both')) });
     expect(observed).toStrictEqual(NUMBERED_DRAFT_EXPECTED[entry]);
+  });
+
+  it.each(ENTRIES)('[先に赤] a thread name wrapped onto a second row of a narrow pane: %s', async (entry) => {
+    const observed = await observe({ entry, trust: 'granted', pane: still(NARROW_WRAPPED) });
+    expect(observed).toStrictEqual(wrappedNameOracle({ entry }));
   });
 
   it('[対照] 0.166.0 with trust withheld: moves the cursor to the third row, then confirms it', async () => {
