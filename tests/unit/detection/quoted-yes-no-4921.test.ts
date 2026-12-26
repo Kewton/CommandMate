@@ -19,9 +19,9 @@
  * suite says of the 611 is only that none holds a yes/no candidate; it does not
  * compare the three readings before and after the fix.
  *
- * Two holes are known, both in codex's own files and both older than this fix:
- * Issue #4933 and #4839 PR-3. Ordinary tests hold what the product does there
- * TODAY, whole; a fix turns them red, and their expectation is then reversed.
+ * One hole is known in codex's own files, older than this fix: Issue #4933.
+ * Ordinary tests hold what the product does there TODAY, whole; a fix turns
+ * them red, and their expectation is then reversed.
  *
  * Comparisons are made at the product's own grain: a reading with its whole
  * `promptData` (question, options, default, and the capture's rows it carries)
@@ -271,7 +271,11 @@ describe('[#4921] quoted in the reply, above the input box', () => {
       for (const { form, distance, raw } of rows(base)) {
         const reach = SET_ASIDE[base.name]?.quoted[distance];
         const aside = reach === undefined ? null : whole('status', raw, base.tool, CONFIRMATION[form.name](SUBJECT), reach);
-        expect(READ[reader](raw, base.tool), `${form.name} @${distance}`).toEqual(silent(base, aside)[reader]);
+        const expected = silent(base, aside);
+        if (reader === 'status' && (base.belowInterruptedDistances ?? []).includes(distance)) {
+          expected.status = { ...expected.status, status: 'running' };
+        }
+        expect(READ[reader](raw, base.tool), `${form.name} @${distance}`).toEqual(expected[reader]);
       }
     });
   });
@@ -595,12 +599,13 @@ describe('[#4921] the routes', () => {
       expect(await answerOver('codex', foldedCodexDraft('continued (y/n)'))).toEqual(refusedAnswer);
     });
 
-    // Known hole, #4839 PR-3: with four rows or more under codex's box
-    // `findCodexComposerEndRow` cannot measure where it ends and answers its first
-    // row, so the draft's second row reads as drawn under the box. When PR-3
-    // closes it, reverse this: `refusedAnswer`, as for one row.
-    it('two rows: prompt-response still types the answer', async () => {
-      expect(await answerOver('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(typedAnswer('codex'));
+    // Issue #4839 PR-3: the box's end is measured on the same box the send uses.
+    it('two rows: prompt-response refuses it as gone', async () => {
+      expect(await answerOver('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(refusedAnswer);
+    });
+
+    it('a status-bar-shaped first draft row with (y/n) below it refuses as gone', async () => {
+      expect(await answerOver('codex', foldedCodexDraft('compare a · ~/repo\n  continued (y/n)'))).toEqual(refusedAnswer);
     });
   });
 });
@@ -797,11 +802,15 @@ describe('[#4921] Auto-Yes, through the real poller', () => {
       expect(await tick('codex', foldedCodexDraft('continued (y/n)'))).toEqual(noPrompt);
     });
 
-    // The same hole as in the routes above. When #4839 PR-3 closes it, reverse
-    // this: `noPrompt`, as for one row.
-    it('codex=legacy, footer folded to four rows: a two-row draft is still answered', async () => {
+    // Issue #4839 PR-3: the draft's second row stays inside the composer.
+    it('codex=legacy, footer folded to four rows: a two-row draft is no prompt', async () => {
       vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
-      expect(await tick('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(typedY);
+      expect(await tick('codex', foldedCodexDraft(TWO_ROW_DRAFT))).toEqual(noPrompt);
+    });
+
+    it('codex=legacy, footer folded to four rows: a status-bar-shaped first draft row is no prompt', async () => {
+      vi.stubEnv('CM_AUTOYES_DIALOG_GATE', 'codex=legacy');
+      expect(await tick('codex', foldedCodexDraft('compare a · ~/repo\n  continued (y/n)'))).toEqual(noPrompt);
     });
   });
 });

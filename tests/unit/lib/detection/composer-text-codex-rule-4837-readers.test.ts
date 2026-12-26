@@ -267,15 +267,15 @@ describe('Issue #4837: a send into the rule-bounded composer', () => {
 });
 
 describe('Issue #4837: the session status and Auto-Yes', () => {
-  // A record of today's verdict, not a claim that it is right: the closing rule is the
-  // last row above the status bar, which `detect.ts` branch 2.7 C reads as codex
-  // working. Same before and after #4837, which does not touch the detector.
-  // Issue #4839 fixes the verdict and changes this row to `ready/input_prompt`.
+  // `detect.ts` branch 2.7 C used to read the closing rule above the status bar
+  // as codex working. Issue #4839 PR-3 reads the confirmed box instead, so an
+  // idle codex is `ready/input_prompt`. Same before and after #4837, which does
+  // not touch the detector.
   it.each(['placeholder', 'one-line', 'multi-line'] as ContentId[])(
-    'the session verdict of an idle codex does not move with this fix (%s)',
+    'the session verdict of an idle codex is ready after #4839 PR-3 (%s)',
     (content) => {
       const status = detectSessionStatus(frameOf('conversation-above', content), 'codex');
-      expect(`${status.status}/${status.reason}`).toBe('running/thinking_indicator');
+      expect(`${status.status}/${status.reason}`).toBe('ready/input_prompt');
       expect(status.hasActivePrompt).toBe(false);
     }
   );

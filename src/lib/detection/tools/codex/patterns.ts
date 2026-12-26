@@ -7,6 +7,7 @@ import type { NormalizedFrame } from '../types';
 import { stripAnsi } from '../../ansi';
 import { THINKING_TAIL_LINE_COUNT } from '@/config/thinking-constants';
 import { readCodexGlyphRowKind } from './cli-patterns';
+import { readCodexTurnScreen } from './turn-region';
 
 /**
  * Codex activity-marker pattern
@@ -131,11 +132,17 @@ const CODEX_COMPOSER_SEARCH_ROWS = 8;
  * overlay is up, or the pane is mid-redraw), so signal 2 falls back to the whole
  * tail window — the pre-#1671 behaviour, which errs towards "still active".
  *
+ * Issue #4839 PR-3: a confirmed box is read from {@link readCodexTurnScreen}
+ * over the whole current turn — `tailLineCount` is not used then; the signals
+ * above apply only when no box is confirmed.
+ *
  * @param lines - Captured pane lines with trailing blank rows already trimmed
  * @param tailLineCount - Size of the tail window completion detection looks at
  * @returns True while Codex is still generating
  */
 export function isCodexTurnActive(lines: string[], tailLineCount: number): boolean {
+  const reading = readCodexTurnScreen(lines.join('\n'));
+  if (reading !== null) return reading.turnActive;
   const tailWindow = stripAnsi(lines.slice(Math.max(0, lines.length - tailLineCount)).join('\n'));
 
   // 1. Live status line — unambiguous, never survives the end of a turn.
