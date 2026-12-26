@@ -38,6 +38,7 @@ import { STATUS_CHECK_LINE_COUNT, liveRegionOf, normalizeFrame, withLiveRegion }
 import { findNumberedOptionBlock } from '../dialog-block';
 import { CODEX_LIVE_REGION, findCodexContentEnd, findCodexFooterBoundary } from './live-region';
 import { CODEX_LIVE_STATUS_ROW_PATTERN } from './patterns';
+import { readCodexTurnScreen } from './turn-region';
 import { createToolStatusDetector } from '../run-detection';
 import { CODEX_VERIFIED_AGAINST } from '../verified-against';
 import { THINKING_TAIL_LINE_COUNT } from '@/config/thinking-constants';
@@ -360,6 +361,19 @@ export const codexStatusDetector = createToolStatusDetector({
       stalePrompt: isCodexStalePrompt(frame.contentLines),
       lifecycleDialog: getCodexLifecycleDialog(withLiveRegion(frame, 'codex')),
     });
+  },
+
+  // Issue #4839 PR-3: this branch is kept at priority 1.5, before shared stage
+  // 2's five-line window. A working-shaped line in the draft can enter that
+  // window; moving this to afterThinking would let stage 2 answer running first
+  // and break the confirmed box reading.
+  afterPrompt(frame): ToolStatusVerdict | null {
+    const reading = readCodexTurnScreen(frame.raw);
+    if (reading === null) return null;
+    return positiveVerdict(
+      reading.status,
+      reading.status === 'ready' ? STATUS_REASON.INPUT_PROMPT : STATUS_REASON.THINKING_INDICATOR
+    );
   },
 
   afterThinking(frame): ToolStatusVerdict | null {

@@ -7,9 +7,9 @@
  *    which rows it takes were read off the screens by eye.
  *  - {@link FOOTERS} x {@link CONTENTS}: composed frames. The expectation is the rows
  *    that were put in, never a reading of the frame.
- *  - {@link STATE_BEFORE} and the `status` of the captures: what the code BEFORE the fix
- *    (develop 544060c49) answered, written out. A record, not a claim that it is right:
- *    `running` on an idle screen is the rest of #4839, for the later PRs.
+ *  - {@link STATE_AFTER} and the `status`/`turnActive` of the captures: what
+ *    Issue #4839 PR-3 answers from the confirmed box, written down from the
+ *    rules and the screen material.
  */
 
 import { readFileSync } from 'node:fs';
@@ -81,19 +81,19 @@ const wraps = (count: number): string => Array.from({ length: count }, () => 'wr
 const RUNNING = 'running/thinking_indicator';
 const READY = 'ready/input_prompt';
 
-/** name: [the `›` row, the composer's last row, what it holds, status before the fix, turnActive before the fix]. */
+/** name: [the `›` row, the composer's last row, what it holds, status after PR-3, turnActive after PR-3]. */
 const CAPTURE_ROWS: Record<string, [number, number, Reading, string, boolean]> = {
-  '00-startup-recap': [57, 57, GHOST, RUNNING, false],
-  '01-composer-empty': [57, 57, GHOST, RUNNING, false],
-  '02-composer-1line': [57, 57, typed('hello one line'), RUNNING, false],
-  '03-composer-2line': [56, 57, typed('hello one line', 'second line here'), RUNNING, false],
-  '04-slash-popup': [57, 57, typed('/quit'), RUNNING, false],
-  '05-idle-after-turn': [62, 62, GHOST, RUNNING, false],
-  '06-idle-1line': [62, 62, typed('hello one line'), RUNNING, false],
-  '07-idle-2line': [61, 62, typed('hello one line', 'second line here'), RUNNING, false],
+  '00-startup-recap': [57, 57, GHOST, READY, false],
+  '01-composer-empty': [57, 57, GHOST, READY, false],
+  '02-composer-1line': [57, 57, typed('hello one line'), READY, false],
+  '03-composer-2line': [56, 57, typed('hello one line', 'second line here'), READY, false],
+  '04-slash-popup': [57, 57, typed('/quit'), READY, false],
+  '05-idle-after-turn': [62, 62, GHOST, READY, false],
+  '06-idle-1line': [62, 62, typed('hello one line'), READY, false],
+  '07-idle-2line': [61, 62, typed('hello one line', 'second line here'), READY, false],
   '08-paste-small': [58, 62, typed('pasted line 1', '', '', 'pasted line 4', '  indented 5'), READY, false],
-  '09-paste-large': [62, 62, typed('[Pasted Content 1590 chars]'), RUNNING, false],
-  '10-wrap': [61, 62, typed(wraps(39), wraps(21)), RUNNING, false],
+  '09-paste-large': [62, 62, typed('[Pasted Content 1590 chars]'), READY, false],
+  '10-wrap': [61, 62, typed(wraps(39), wraps(21)), READY, false],
   '11-working-early': [62, 62, GHOST, RUNNING, true],
   '11b-working-tool': [62, 62, GHOST, RUNNING, true],
   '12-working-queue-draft': [62, 62, typed('draft while working'), RUNNING, true],
@@ -101,39 +101,38 @@ const CAPTURE_ROWS: Record<string, [number, number, Reading, string, boolean]> =
   '13-working-queue4-tab': [62, 62, GHOST, RUNNING, true],
   '13b-working-queue': [62, 62, GHOST, RUNNING, true],
   '14-working-queue3-steer1': [62, 62, GHOST, RUNNING, true],
-  '15-interrupt-0.3s': [62, 62, GHOST, RUNNING, false],
+  '15-interrupt-0.3s': [62, 62, GHOST, READY, false],
   '15-interrupt-1st-esc': [
-    60, 62, typed('Queued note 2, reply ok', 'Queued note 3, reply ok', 'Queued note 4, reply ok'), RUNNING, false,
+    60, 62, typed('Queued note 2, reply ok', 'Queued note 3, reply ok', 'Queued note 4, reply ok'), READY, false,
   ],
   '16-interrupt-after-queue': [
-    60, 62, typed('Queued note 2, reply ok', 'Queued note 3, reply ok', 'Queued note 4, reply ok'), RUNNING, false,
+    60, 62, typed('Queued note 2, reply ok', 'Queued note 3, reply ok', 'Queued note 4, reply ok'), READY, false,
   ],
-  '16b-interrupt-empty-composer': [62, 62, GHOST, RUNNING, false],
-  '17-idle-quoted-status': [62, 62, GHOST, RUNNING, true],
-  '20-w40-idle': [70, 70, GHOST, RUNNING, false],
+  '16b-interrupt-empty-composer': [62, 62, GHOST, READY, false],
+  '17-idle-quoted-status': [62, 62, GHOST, READY, false],
+  '20-w40-idle': [70, 70, GHOST, READY, false],
   '21-w40-working': [70, 70, GHOST, RUNNING, true],
   '22-w40-working-queue3': [70, 70, GHOST, RUNNING, true],
   '23-w40-interrupt-queue': [
-    68, 70, typed('Queued note 1, reply ok', 'Queued note 2, reply ok', 'Queued note 3, reply ok'), RUNNING, false,
+    68, 70, typed('Queued note 1, reply ok', 'Queued note 2, reply ok', 'Queued note 3, reply ok'), READY, false,
   ],
-  '24-w40-interrupt-empty': [70, 70, GHOST, RUNNING, false],
-  '25-w40-draft-wrap': [69, 70, typed('a draft that wraps at forty columns', 'ok'), RUNNING, false],
-  // The two screens with four rows under the closing rule: refused before the fix.
-  '26-w30-idle-after-interrupt': [69, 69, GHOST, RUNNING, false],
+  '24-w40-interrupt-empty': [70, 70, GHOST, READY, false],
+  '25-w40-draft-wrap': [69, 70, typed('a draft that wraps at forty columns', 'ok'), READY, false],
+  '26-w30-idle-after-interrupt': [69, 69, GHOST, READY, false],
   '27-w24-idle-after-interrupt': [69, 69, GHOST, READY, false],
   '30-noanim-working': [56, 56, GHOST, RUNNING, true],
   '31-noanim-working-queue3': [56, 56, GHOST, RUNNING, true],
-  '32-noanim-interrupt': [56, 56, GHOST, RUNNING, false],
+  '32-noanim-interrupt': [56, 56, GHOST, READY, false],
   '40-reorder-working': [67, 67, GHOST, RUNNING, true],
-  '41-reorder-idle': [67, 67, GHOST, RUNNING, false],
-  '42-reorder-draft': [67, 67, typed('a draft'), RUNNING, false],
+  '41-reorder-idle': [67, 67, GHOST, READY, false],
+  '42-reorder-draft': [67, 67, typed('a draft'), READY, false],
   '50-nobar-working': [76, 76, GHOST, RUNNING, true],
   '51-nobar-idle': [76, 76, GHOST, READY, false],
-  '52-nobar-typed-bar': [76, 76, typed('  gpt-5 default · ~/repo'), RUNNING, false],
+  '52-nobar-typed-bar': [76, 76, typed('  gpt-5 default · ~/repo'), READY, false],
   '53-nobar-typed-option': [76, 76, typed('  › 1. Yes, proceed (y)'), READY, false],
   '54-nobar-typed-both': [74, 76, typed('x', '  gpt-5 default · ~/repo', '  › 1. Yes, proceed (y)'), READY, false],
-  '60-w40-noanim-nopath-warn-working': [55, 55, GHOST, READY, true],
-  '61-w40-noanim-warn-queue6': [55, 55, GHOST, READY, false],
+  '60-w40-noanim-nopath-warn-working': [55, 55, GHOST, RUNNING, true],
+  '61-w40-noanim-warn-queue6': [55, 55, GHOST, RUNNING, true],
   '62-w40-noanim-warn-interrupt': [55, 55, GHOST, READY, false],
 };
 export const CAPTURES = Object.keys(CAPTURE_ROWS);
@@ -526,7 +525,7 @@ export const manyRuledRows = (count: number, rows: number): string[] => [
 ];
 
 // ---------------------------------------------------------------------------
-// The state side: written down from the code before the fix
+// The state side: after Issue #4839 PR-3 (confirmed box)
 // ---------------------------------------------------------------------------
 
 export const STATE_FOOTERS: FooterId[] = [
@@ -541,29 +540,34 @@ export const STATE_FOOTERS: FooterId[] = [
  * One line per draft, one code per footer of {@link STATE_FOOTERS}:
  * `<status> <dialog> <lifecycle>`, with `*` when the turn is read as active.
  * `run` running/thinking_indicator, `ready` ready/input_prompt.
+ *
+ * The first four footers confirm the box after PR-3: idle/working are `run*`
+ * (no end evidence) and interrupted is `ready` (E3); the working footer (`esc
+ * to interrupt`) is W2, so interrupted stays `run*` there. The fifth footer
+ * does not confirm the box and keeps what the old chain answered.
  */
-const STATE_BEFORE: Record<AboveId, Record<ContentId, string[]>> = {
+const STATE_AFTER: Record<AboveId, Record<ContentId, string[]>> = {
   idle: {
-    placeholder: ['run', 'run', 'run', 'run*', 'run'],
-    bare: ['run', 'run', 'run', 'run*', 'run'],
-    'one line': ['run', 'run', 'run', 'run*', 'run'],
-    'two lines': ['run', 'run', 'run', 'run*', 'run'],
-    'one blank row': ['run', 'run', 'run', 'run*', 'run'],
-    'two blank rows': ['ready', 'run', 'run', 'run*', 'run'],
-    'tall, two blank rows': ['ready', 'run', 'run', 'run*', 'run'],
-    'press enter to continue': ['run', 'run press-enter', 'run press-enter', 'run* press-enter', 'run press-enter'],
-    'press enter to confirm': ['run', 'run', 'run', 'run*', 'run'],
-    'two blank rows, press enter': ['ready', 'run press-enter', 'run press-enter', 'run* press-enter', 'run press-enter'],
-    '(y/n)': ['run', 'run', 'run', 'run*', 'run'],
-    'numbered options': ['run', 'run', 'run', 'run*', 'run'],
-    'a › option': ['run', 'run', 'run', 'run*', 'run'],
-    'a whole approval': ['run', 'run', 'run', 'run*', 'run'],
-    trust: ['run', 'run trust trust', 'run trust trust', 'run* trust trust', 'run trust trust'],
-    update: ['run', 'run update update', 'run update update', 'run* update update', 'run update update'],
-    'hooks review': ['run', 'run - hooks-list', 'run - hooks-list', 'run* - hooks-list', 'run - hooks-list'],
-    pager: ['run', 'run', 'run', 'run*', 'run'],
+    placeholder: ['run*', 'run*', 'run*', 'run*', 'run'],
+    bare: ['run*', 'run*', 'run*', 'run*', 'run'],
+    'one line': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'two lines': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'one blank row': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'two blank rows': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'tall, two blank rows': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'press enter to continue': ['run*', 'run*', 'run*', 'run*', 'run press-enter'],
+    'press enter to confirm': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'two blank rows, press enter': ['run*', 'run*', 'run*', 'run*', 'run press-enter'],
+    '(y/n)': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'numbered options': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'a › option': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'a whole approval': ['run*', 'run*', 'run*', 'run*', 'run'],
+    trust: ['run*', 'run*', 'run*', 'run*', 'run trust trust'],
+    update: ['run*', 'run*', 'run*', 'run*', 'run update update'],
+    'hooks review': ['run*', 'run*', 'run*', 'run*', 'run - hooks-list'],
+    pager: ['run*', 'run*', 'run*', 'run*', 'run'],
     'a working row': ['run*', 'run*', 'run*', 'run*', 'run*'],
-    'an interrupted row': ['run', 'run', 'run', 'run*', 'run'],
+    'an interrupted row': ['run*', 'run*', 'run*', 'run*', 'run'],
   },
   working: {
     placeholder: ['run*', 'run*', 'run*', 'run*', 'run*'],
@@ -572,47 +576,47 @@ const STATE_BEFORE: Record<AboveId, Record<ContentId, string[]>> = {
     'two lines': ['run*', 'run*', 'run*', 'run*', 'run*'],
     'one blank row': ['run*', 'run*', 'run*', 'run*', 'run*'],
     'two blank rows': ['run*', 'run*', 'run*', 'run*', 'run*'],
-    'tall, two blank rows': ['run', 'run', 'run', 'run*', 'run'],
-    'press enter to continue': ['run*', 'run* press-enter', 'run* press-enter', 'run* press-enter', 'run* press-enter'],
+    'tall, two blank rows': ['run*', 'run*', 'run*', 'run*', 'run'],
+    'press enter to continue': ['run*', 'run*', 'run*', 'run*', 'run* press-enter'],
     'press enter to confirm': ['run*', 'run*', 'run*', 'run*', 'run*'],
-    'two blank rows, press enter': ['run*', 'run* press-enter', 'run* press-enter', 'run* press-enter', 'run* press-enter'],
+    'two blank rows, press enter': ['run*', 'run*', 'run*', 'run*', 'run* press-enter'],
     '(y/n)': ['run*', 'run*', 'run*', 'run*', 'run*'],
     'numbered options': ['run*', 'run*', 'run*', 'run*', 'run*'],
     'a › option': ['run*', 'run*', 'run*', 'run*', 'run*'],
     'a whole approval': ['run*', 'run*', 'run*', 'run*', 'run*'],
-    trust: ['run*', 'run* trust trust', 'run* trust trust', 'run* trust trust', 'run* trust trust'],
-    update: ['run*', 'run* update update', 'run* update update', 'run* update update', 'run* update update'],
-    'hooks review': ['run*', 'run* - hooks-list', 'run* - hooks-list', 'run* - hooks-list', 'run* - hooks-list'],
+    trust: ['run*', 'run*', 'run*', 'run*', 'run* trust trust'],
+    update: ['run*', 'run*', 'run*', 'run*', 'run* update update'],
+    'hooks review': ['run*', 'run*', 'run*', 'run*', 'run* - hooks-list'],
     pager: ['run*', 'run*', 'run*', 'run*', 'run*'],
     'a working row': ['run*', 'run*', 'run*', 'run*', 'run*'],
     'an interrupted row': ['run*', 'run*', 'run*', 'run*', 'run*'],
   },
   interrupted: {
-    placeholder: ['run', 'run', 'run', 'run*', 'run'],
-    bare: ['run', 'run', 'run', 'run*', 'run'],
-    'one line': ['run', 'run', 'run', 'run*', 'run'],
-    'two lines': ['run', 'run', 'run', 'run*', 'run'],
-    'one blank row': ['run', 'run', 'run', 'run*', 'run'],
-    'two blank rows': ['ready', 'run', 'run', 'run*', 'run'],
-    'tall, two blank rows': ['ready', 'run', 'run', 'run*', 'run'],
-    'press enter to continue': ['run', 'run press-enter', 'run press-enter', 'run* press-enter', 'run press-enter'],
-    'press enter to confirm': ['run', 'run', 'run', 'run*', 'run'],
-    'two blank rows, press enter': ['ready', 'run press-enter', 'run press-enter', 'run* press-enter', 'run press-enter'],
-    '(y/n)': ['run', 'run', 'run', 'run*', 'run'],
-    'numbered options': ['run', 'run', 'run', 'run*', 'run'],
-    'a › option': ['run', 'run', 'run', 'run*', 'run'],
-    'a whole approval': ['run', 'run', 'run', 'run*', 'run'],
-    trust: ['run', 'run trust trust', 'run trust trust', 'run* trust trust', 'run trust trust'],
-    update: ['run', 'run update update', 'run update update', 'run* update update', 'run update update'],
-    'hooks review': ['run', 'run - hooks-list', 'run - hooks-list', 'run* - hooks-list', 'run - hooks-list'],
-    pager: ['run', 'run', 'run', 'run*', 'run'],
-    'a working row': ['run*', 'run*', 'run*', 'run*', 'run*'],
-    'an interrupted row': ['run', 'run', 'run', 'run*', 'run'],
+    placeholder: ['ready', 'ready', 'ready', 'run*', 'run'],
+    bare: ['ready', 'ready', 'ready', 'run*', 'run'],
+    'one line': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'two lines': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'one blank row': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'two blank rows': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'tall, two blank rows': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'press enter to continue': ['ready', 'ready', 'ready', 'run*', 'run press-enter'],
+    'press enter to confirm': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'two blank rows, press enter': ['ready', 'ready', 'ready', 'run*', 'run press-enter'],
+    '(y/n)': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'numbered options': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'a › option': ['ready', 'ready', 'ready', 'run*', 'run'],
+    'a whole approval': ['ready', 'ready', 'ready', 'run*', 'run'],
+    trust: ['ready', 'ready', 'ready', 'run*', 'run trust trust'],
+    update: ['ready', 'ready', 'ready', 'run*', 'run update update'],
+    'hooks review': ['ready', 'ready', 'ready', 'run*', 'run - hooks-list'],
+    pager: ['ready', 'ready', 'ready', 'run*', 'run'],
+    'a working row': ['ready', 'ready', 'ready', 'run*', 'run*'],
+    'an interrupted row': ['ready', 'ready', 'ready', 'run*', 'run'],
   },
 };
 
 export function expectedState(row: Record<string, unknown>): StateReading {
-  const code = STATE_BEFORE[row.above as AboveId][row.content as ContentId][STATE_FOOTERS.indexOf(row.footer as FooterId)];
+  const code = STATE_AFTER[row.above as AboveId][row.content as ContentId][STATE_FOOTERS.indexOf(row.footer as FooterId)];
   const [status, dialog = '', lifecycle = ''] = code.replace('*', '').split(' ');
   return {
     status: status === 'ready' ? READY : RUNNING,

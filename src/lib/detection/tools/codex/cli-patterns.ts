@@ -505,7 +505,7 @@ export const CODEX_COMPOSER_CLOSING_STATUS_BAR_PATTERNS: readonly RegExp[] = [
  * bottom-most bar within the last 10 content rows; this one takes the
  * bottom-most bar among ALL the rows below the composer.
  */
-function isStaleComposerRow(rawRows: string[], composerRow: number): boolean {
+export function isStaleComposerRow(rawRows: string[], composerRow: number): boolean {
   let bar = -1;
   for (let i = rawRows.length - 1; i > composerRow; i--) {
     const text = stripAnsi(rawRows[i]);
